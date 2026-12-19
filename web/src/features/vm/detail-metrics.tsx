@@ -1,5 +1,5 @@
 import type { Vm, VmDetailPayload } from '@/types/panel-vm'
-import { BarChart3, Gauge, Layers } from 'lucide-react'
+import { ChartColumn, Layers } from 'lucide-react'
 import {
   expiresAtToMs,
   fableCap,
@@ -8,40 +8,25 @@ import {
   resetCountdown,
 } from '@/lib/fable-status'
 import { fmtNum, fmtUsd } from '@/lib/format'
+import { cn } from '@/lib/utils'
 import { isCodexVm } from '@/lib/vm-kind'
-import { vmWeekOutcome } from '@/lib/vm-usage'
 import { Button } from '@/components/ui/button'
-import { ringToneForPct } from '@/features/vm/detail-events'
+import { quotaEvidence, ringToneForPct } from '@/features/vm/detail-events'
 import {
   QuotaRing,
   SevenDayRequestsChart,
   type DailyRequestPoint,
 } from '@/features/vm/detail-visuals'
 import { describeCodexCredits } from '@/features/vm/openai-credits'
-import { vmWindows, type WindowReadout } from '@/features/vm/vm-rack-model'
+import { summaryWindows, type WindowReadout } from '@/features/vm/vm-rack-model'
 import { summarizeUsageStats } from '@/features/vm/vm-stats-model'
-
-function latestSampleClock(
-  vm: Vm,
-  acc: Record<string, unknown>
-): string | null {
-  const raw =
-    (acc.last_probe_check as { at?: string } | undefined)?.at ??
-    vm.last_probe_check?.at ??
-    (acc.last_probe as { at?: string } | undefined)?.at ??
-    vm.last_probe?.at ??
-    vm.quota_observations?.official?.updated_at ??
-    vm.codex_credits?.fetched_at ??
-    vm.reset_credits?.fetched_at
-  if (raw == null || raw === '') return null
-  return fmtResetClock(raw) ?? null
-}
 
 function windowSubLabel(
   w: WindowReadout | undefined,
   hasToken: boolean,
   now: number,
-  sampleClock: string | null
+  sampleClock: string | null,
+  passive: boolean
 ): string {
   if (!hasToken) return '未绑定凭据'
   if (!w) return '未提供'
@@ -54,8 +39,9 @@ function windowSubLabel(
   if (resetMs > 0 && resetMs <= now) {
     return sampleClock ? `已过期 · 采样于 ${sampleClock}` : '已过期'
   }
-  if (w.pct == null) return sampleClock ? `采样于 ${sampleClock}` : '未探测'
-  return sampleClock ? `采样于 ${sampleClock}` : '已同步'
+  const prefix = passive ? '被动采样于' : '采样于'
+  if (w.pct == null) return sampleClock ? `${prefix} ${sampleClock}` : '未探测'
+  return sampleClock ? `${prefix} ${sampleClock}` : '已同步'
 }
 
 /**
@@ -71,52 +57,60 @@ export function VmDetailMetrics({
   vm: Vm
   detail?: VmDetailPayload | null
   now: number
-  onOpenQuotaDetail: () => void
-  onOpenStats: () => void
+  onOpenQuotaDetail: (trigger: HTMLElement) => void
+  onOpenStats: (trigger: HTMLElement) => void
 }) {
   const acc = (detail?.account as Record<string, unknown> | undefined) || {}
   const gpt = isCodexVm(vm)
   const hasToken = Boolean(vm.has_token)
-  const windows = vmWindows(vm, now)
-  const w5 = windows.find((w) => w.key === '5h') ?? windows[0]
-  const w7 = windows.find((w) => w.key === '7d') ?? windows[1]
-  const sampleClock = latestSampleClock(vm, acc)
+  const ringWindows = summaryWindows(vm, now)
+  const sample = quotaEvidence(vm, acc)
+  const sampleClock = sample.sampledAt
+    ? (fmtResetClock(new Date(sample.sampledAt).toISOString()) ?? null)
+    : null
 
   const fable = !gpt ? fableCardInfo(vm, fableCap(undefined)) : null
   const creditView = gpt ? describeCodexCredits(vm, now) : null
   const anyStale =
-    w5?.note === '待刷新' ||
-    w7?.note === '待刷新' ||
+    ringWindows.some((r) => r.window?.note === '待刷新') ||
     Boolean(
       vm.quota_observations?.official?.['5h']?.stale ||
       vm.quota_observations?.official?.['7d']?.stale
     )
 
   const usageStats = detail?.billing?.usage_stats
-  const recent7 = usageStats?.history
+  const recent7 = usageStats?.history?.length
     ? summarizeUsageStats({ days: 7, history: usageStats.history }, now)
     : null
-  const points: DailyRequestPoint[] = recent7
-    ? recent7.points.map((p) => ({
-        day: p.day,
-        label: p.label.replace('-', '/'),
-        requests: p.requests,
-        errors: p.errors,
-      }))
-    : []
+  const hasHistory =
+    recent7 &&
+    usageStats?.history.some((row) =>
+      recent7.points.some((p) => p.day === row.day)
+    )
+  const points: DailyRequestPoint[] =
+    hasHistory && Number.isFinite(recent7.summary.requests)
+      ? recent7.points.map((p) => ({
+          day: p.day,
+          label: p.label.replace('-', '/'),
+          requests: p.requests,
+          errors: p.errors,
+        }))
+      : []
 
-  const weekFallback = vmWeekOutcome(vm)
-  const totalRequests = recent7 ? recent7.summary.requests : weekFallback.req
-  const totalErrors = recent7
-    ? recent7.summary.errors
-    : weekFallback.known
-      ? weekFallback.fail
-      : null
-  const successRate =
-    totalRequests > 0 && totalErrors != null && Number.isFinite(totalErrors)
-      ? `${Math.max(0, Math.min(100, ((totalRequests - totalErrors) / totalRequests) * 100)).toFixed(1)}%`
+  const totalRequestsText =
+    hasHistory && Number.isFinite(recent7.summary.requests)
+      ? fmtNum(recent7.summary.requests)
       : '—'
-  const totalCost = recent7 ? recent7.summary.cost : weekFallback.cost
+  const successRate =
+    hasHistory &&
+    recent7.summary.requests > 0 &&
+    Number.isFinite(recent7.summary.errors)
+      ? `${Math.max(0, Math.min(100, ((recent7.summary.requests - recent7.summary.errors) / recent7.summary.requests) * 100)).toFixed(1)}%`
+      : '—'
+  const totalCostText =
+    hasHistory && Number.isFinite(recent7.summary.cost)
+      ? fmtUsd(recent7.summary.cost, 2)
+      : '—'
 
   return (
     <div className='grid grid-cols-1 gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.18fr)]'>
@@ -128,42 +122,40 @@ export function VmDetailMetrics({
             variant='ghost'
             size='sm'
             className='h-8 gap-1.5 px-2 text-xs text-[color:var(--select-fg)] hover:bg-[color:var(--select-surface)] hover:text-[color:var(--select-fg)]'
-            onClick={onOpenQuotaDetail}
+            onClick={(e) => onOpenQuotaDetail(e.currentTarget)}
           >
-            <Gauge className='size-3.5' aria-hidden='true' />
+            <ChartColumn className='size-3.5' aria-hidden='true' />
             查看明细
           </Button>
         </div>
 
         <div className='my-3 grid grid-cols-2 items-start text-center'>
-          <QuotaRing
-            label={w5?.key === '5h' || !w5 ? '5 小时已用' : `${w5.label} 已用`}
-            pct={w5?.pct ?? null}
-            note={w5?.note}
-            tone={
-              w5?.pct != null
-                ? ringToneForPct(w5.pct)
-                : w5?.note === '待刷新'
-                  ? 'caution'
-                  : 'none'
-            }
-            subLabel={windowSubLabel(w5, hasToken, now, sampleClock)}
-            className='px-2'
-          />
-          <QuotaRing
-            label={w7?.key === '7d' || !w7 ? '7 天已用' : `${w7.label} 已用`}
-            pct={w7?.pct ?? null}
-            note={w7?.note}
-            tone={
-              w7?.pct != null
-                ? ringToneForPct(w7.pct)
-                : w7?.note === '待刷新'
-                  ? 'caution'
-                  : 'none'
-            }
-            subLabel={windowSubLabel(w7, hasToken, now, sampleClock)}
-            className='border-l border-[color:var(--hairline)] px-2'
-          />
+          {ringWindows.map((item, idx) => (
+            <QuotaRing
+              key={item.key}
+              label={item.label}
+              pct={item.window?.pct ?? null}
+              note={item.window?.note}
+              tone={
+                item.window?.pct != null
+                  ? ringToneForPct(item.window.pct)
+                  : item.window?.note === '待刷新'
+                    ? 'caution'
+                    : 'none'
+              }
+              subLabel={windowSubLabel(
+                item.window,
+                hasToken,
+                now,
+                sampleClock,
+                sample.passive
+              )}
+              className={cn(
+                'px-2',
+                idx > 0 && 'border-l border-[color:var(--hairline)]'
+              )}
+            />
+          ))}
         </div>
 
         <div className='mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-[color:var(--hairline)] pt-3.5 text-[13px]'>
@@ -180,7 +172,7 @@ export function VmDetailMetrics({
           </span>
           <span className='text-xs text-muted-foreground tabular-nums'>
             {sampleClock
-              ? `${anyStale ? '已过期 · 最近采样' : '采样于'} ${sampleClock}`
+              ? `${anyStale ? '已过期 · 最近采样' : sample.passive ? '被动采样于' : '采样于'} ${sampleClock}`
               : '尚未采样'}
           </span>
         </div>
@@ -194,9 +186,9 @@ export function VmDetailMetrics({
             variant='ghost'
             size='sm'
             className='h-8 gap-1.5 px-2 text-xs text-[color:var(--select-fg)] hover:bg-[color:var(--select-surface)] hover:text-[color:var(--select-fg)]'
-            onClick={onOpenStats}
+            onClick={(e) => onOpenStats(e.currentTarget)}
           >
-            <BarChart3 className='size-3.5' aria-hidden='true' />
+            <ChartColumn className='size-3.5' aria-hidden='true' />
             查看统计
           </Button>
         </div>
@@ -205,7 +197,7 @@ export function VmDetailMetrics({
           <div className='min-w-0'>
             <span className='text-xs text-muted-foreground'>请求总数</span>
             <b className='mt-1 block truncate text-xl leading-tight font-semibold tracking-tight tabular-nums sm:text-[26px]'>
-              {fmtNum(totalRequests)}
+              {totalRequestsText}
             </b>
           </div>
           <div className='min-w-0'>
@@ -217,7 +209,7 @@ export function VmDetailMetrics({
           <div className='min-w-0'>
             <span className='text-xs text-muted-foreground'>费用 · 官方价</span>
             <b className='mt-1 block truncate text-xl leading-tight font-semibold tracking-tight tabular-nums sm:text-2xl'>
-              {fmtUsd(totalCost, 2)}
+              {totalCostText}
             </b>
           </div>
         </div>

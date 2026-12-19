@@ -84,7 +84,7 @@ export function ClaudeLogin({
     <div className='space-y-2'>
       <p className='text-xs text-muted-foreground'>
         使用随 CRAG 发布的官方 Claude Code 交互登录，凭证由面板保存与同步。
-        授权面板内嵌在本页：生成链接后可先切到「桌面」标签页完成登录，再切回粘贴授权码。
+        授权面板会保留当前会话草稿：生成链接后可先打开「浏览器桌面」弹窗完成登录，再切回粘贴授权码。
       </p>
       <Button
         type='button'
@@ -164,7 +164,7 @@ export function ClaudeLogin({
                 ) : null}
               </div>
               <p className='text-xs text-muted-foreground'>
-                请在使用当前实例所绑代理出口的浏览器中打开链接（「桌面」标签页内置浏览器默认走当前实例出口）。
+                请在使用当前实例所绑代理出口的浏览器中打开链接（「浏览器桌面」内置浏览器默认走当前实例出口）。
               </p>
             </div>
             <form

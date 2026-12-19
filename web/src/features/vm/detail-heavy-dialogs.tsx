@@ -8,6 +8,7 @@ import type {
 } from '@/types/panel-vm'
 import { cn } from '@/lib/utils'
 import { isCodexVm, isRemoteVm } from '@/lib/vm-kind'
+import { Button } from '@/components/ui/button'
 import {
   Dialog,
   DialogContent,
@@ -23,6 +24,8 @@ import { SeedPolicyCard } from '@/features/vm/seed-policy-card'
 import { VmDesktopCard } from '@/features/vm/vm-desktop-card'
 import { VmMemoryBlock } from '@/features/vm/vm-memory-block'
 import { VmShellCard } from '@/features/vm/vm-shell-card'
+import { restoreDialogFocus } from './dialog-focus'
+import { useSessionPanel } from './use-session-panel'
 
 export type VmHeavyModalKind = 'ops' | 'seed' | 'license' | 'desktop' | 'shell'
 
@@ -45,13 +48,7 @@ function HeavyModalShell({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
         className={cn('flex max-h-[88vh] flex-col gap-3 sm:max-w-3xl')}
-        onCloseAutoFocus={(e) => {
-          const target = returnFocusRef?.current
-          if (target?.isConnected) {
-            e.preventDefault()
-            target.focus({ preventScroll: true })
-          }
-        }}
+        onCloseAutoFocus={restoreDialogFocus(returnFocusRef)}
       >
         <DialogHeader>
           <DialogTitle>{title}</DialogTitle>
@@ -106,6 +103,8 @@ export function DetailHeavyDialogs(props: {
   onRefresh: () => void
   onReset: () => void
   onDelete: () => void
+  onSwitchToReauth?: () => void
+  desktopSupported: boolean
 }) {
   const {
     modal,
@@ -131,10 +130,17 @@ export function DetailHeavyDialogs(props: {
     onRefresh,
     onReset,
     onDelete,
+    onSwitchToReauth,
+    desktopSupported,
   } = props
 
   const gpt = isCodexVm(vm)
   const remote = isRemoteVm(vm)
+  const desktop = useSessionPanel(
+    desktopSupported ? (
+      <VmDesktopCard vm={vm} active={modal === 'desktop'} />
+    ) : null
+  )
   const cragTelemetry =
     kernel?.telemetry?.state === 'launch_policy' ||
     vm.resolved_dataplane === 'crag'
@@ -234,8 +240,20 @@ export function DetailHeavyDialogs(props: {
         description={`${vm.name || vm.id} · 共享出口的远程浏览器`}
         returnFocusRef={returnFocusRef}
       >
-        <VmDesktopCard vm={vm} active={modal === 'desktop'} />
+        {onSwitchToReauth ? (
+          <Button
+            type='button'
+            size='sm'
+            className='mb-3'
+            variant='outline'
+            onClick={onSwitchToReauth}
+          >
+            返回重新授权
+          </Button>
+        ) : null}
+        {desktop.outlet}
       </HeavyModalShell>
+      {desktop.panel}
 
       <HeavyModalShell
         open={modal === 'shell'}

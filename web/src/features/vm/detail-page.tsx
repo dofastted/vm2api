@@ -19,6 +19,7 @@ import ClaudeColor from '@lobehub/icons/es/Claude/components/Color'
 import OpenAI from '@lobehub/icons/es/OpenAI/components/Mono'
 import {
   Activity,
+  Archive,
   CalendarClock,
   Copy,
   Cpu,
@@ -29,18 +30,16 @@ import {
   KeyRound,
   Layers,
   LifeBuoy,
-  Link2,
   Monitor,
   MoreHorizontal,
   Network,
-  Package,
   Pencil,
   Play,
   Power,
   RefreshCw,
   RotateCcw,
   Route,
-  Settings2,
+  SlidersHorizontal,
   Ticket,
   Trash2,
 } from 'lucide-react'
@@ -53,7 +52,7 @@ import {
   credTypeOf,
   supportsOfficialCc,
 } from '@/lib/cred-type'
-import { fableCap, fableCardInfo } from '@/lib/fable-status'
+import { concInfo, fableCap, fableCardInfo, rpmInfo } from '@/lib/fable-status'
 import { fmtExpiresAt, fmtNum } from '@/lib/format'
 import { consumeSubmitEnter } from '@/lib/submit-enter'
 import { resolveSubscriptionExpiry } from '@/lib/subscription-expiry'
@@ -62,8 +61,8 @@ import {
   isCodexVm,
   isRemoteVm,
   platformLabel,
-  REMOTE_UNSUPPORTED_TEXT,
   slotCodeOf,
+  slotCustomName,
   slotDisplayTitle,
   slotRawEmail,
   vmRuntimeTypeOf,
@@ -82,7 +81,6 @@ import {
   vmRunning,
   vmSessionOccupancy,
 } from '@/lib/vm-status'
-import { kernelHopReady, kernelProcessUp } from '@/lib/wrap-health'
 import { useNow } from '@/hooks/use-now'
 import { Button } from '@/components/ui/button'
 import {
@@ -176,6 +174,7 @@ import {
   type VmDetailModalKind,
 } from '@/features/vm/detail-more-dialogs'
 import { VmDetailSkeleton } from '@/features/vm/detail-skeleton'
+import { bootOutcome } from '@/features/vm/detail-today'
 import { EventIcon } from '@/features/vm/detail-visuals'
 import { OfficialCcCard } from '@/features/vm/official-cc-card'
 import {
@@ -185,6 +184,7 @@ import {
 } from '@/features/vm/openai-credits'
 import { OpenAiDegradationBadge } from '@/features/vm/openai-degradation-badge'
 import { OpenaiPlanBadge } from '@/features/vm/openai-plan-badge'
+import { probeOutcome, type ProbeCheck } from '@/features/vm/probe-status'
 import { proxyHealthOf } from '@/features/vm/proxy-health'
 import {
   vmQueryOptions,
@@ -199,11 +199,13 @@ import { usePoolSeatStream } from '@/features/vm/use-pool-seat-stream'
 import { resolveOwnerUsername, vmOriginLabel } from '@/features/vm/vm-owner'
 import { pickBindTarget, useVmPerms } from '@/features/vm/vm-perms'
 import { vmWindows } from '@/features/vm/vm-rack-model'
-import { VmSchedulingEditor } from '@/features/vm/vm-scheduling'
+import { VmSchedulingBlock } from '@/features/vm/vm-scheduling'
+import { restoreDialogFocus } from './dialog-focus'
+import { batchActionPermissions } from './vm-action-permissions'
 
-const VmStatsDialog = lazy(() =>
+const StatsBody = lazy(() =>
   import('@/features/vm/vm-stats-dialog').then((m) => ({
-    default: m.VmStatsDialog,
+    default: m.StatsBody,
   }))
 )
 
@@ -264,30 +266,6 @@ function KvRow({ label, value }: { label: string; value: React.ReactNode }) {
   )
 }
 
-function DialogLoadingFallback({
-  open,
-  onOpenChange,
-  title,
-}: {
-  open: boolean
-  onOpenChange: (open: boolean) => void
-  title: string
-}) {
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className='sm:max-w-lg'>
-        <DialogHeader>
-          <DialogTitle>{title}</DialogTitle>
-          <DialogDescription>正在加载弹窗内容…</DialogDescription>
-        </DialogHeader>
-        <div className='py-8 text-center text-sm text-muted-foreground'>
-          加载中…
-        </div>
-      </DialogContent>
-    </Dialog>
-  )
-}
-
 /** 页签留在外层：切槽位时主体按 id 重挂清掉上一个槽的输入，但停在同一页签。 */
 export function VmDetailPage() {
   const { id } = useParams({ from: '/_authenticated/vm/$id' })
@@ -309,7 +287,6 @@ export function VmDetailBody({
   const perms = useVmPerms()
   const me = useQuery(meQueryOptions())
   const [modal, setModal] = useState<VmDetailModalKind | null>(null)
-  const [statsMounted, setStatsMounted] = useState(false)
   const [seedDebug, setSeedDebug] = useState(false)
   const [bindId, setBindId] = useState('')
   const [confirmDel, setConfirmDel] = useState(false)
@@ -330,10 +307,11 @@ export function VmDetailBody({
   const returnFocusRef = useRef<HTMLElement | null>(null)
   const moreBtnRef = useRef<HTMLButtonElement>(null)
   const testBtnRef = useRef<HTMLButtonElement>(null)
+  const deleteInputRef = useRef<HTMLInputElement>(null)
+  const resetInputRef = useRef<HTMLInputElement>(null)
 
   const openModal = (kind: VmDetailModalKind, trigger?: HTMLElement | null) => {
     returnFocusRef.current = trigger ?? moreBtnRef.current
-    if (kind === 'stats') setStatsMounted(true)
     setModal(kind)
   }
 
@@ -405,11 +383,14 @@ export function VmDetailBody({
   const tab = normalizeDetailTab(wantedTab, perms.proxy)
   const gpt = isCodexVm(vm)
   const remote = isRemoteVm(vm)
+  const native = vm.node_platform === 'darwin' || vmRuntimeTypeOf(vm) === 'host'
   const desktopSupported =
-    detail.data?.desktop_supported ?? (!!detail.data?.vm && !gpt)
+    perms.admin &&
+    (data.desktop_supported ??
+      (!!detailVm && !gpt && !native && vmRuntimeTypeOf(vm) === 'docker'))
   const now = useNow()
 
-  const title = slotDisplayTitle(vm)
+  const title = slotCustomName(vm) || slotDisplayTitle(vm)
   useEffect(() => {
     if (typeof document !== 'undefined' && title) {
       document.title = `${title} · vm2api`
@@ -454,13 +435,12 @@ export function VmDetailBody({
       run: () => postVm(id, path, body),
       done: (res) => {
         if (path === '/probe') {
-          const ok = (res as { ok?: boolean } | null)?.ok === true
-          toast[ok ? 'success' : 'error'](ok ? '探测完成' : '探测失败')
+          const probe = res as ProbeCheck | null
+          if (probe?.ok === true) toast.success(probeOutcome(probe))
+          else toast.error(probeOutcome({ ...probe, ok: false }))
         } else if (path === '/start') {
-          const ok = (res as { ok?: boolean } | null)?.ok !== false
-          toast[ok ? 'success' : 'warning'](
-            ok ? '已开机' : '开机请求已发送，请检查状态'
-          )
+          const boot = bootOutcome(res)
+          toast[boot.ok ? 'success' : 'warning'](boot.message)
         } else if (path === '/stop') {
           setConfirmStop(false)
           toast.success('已关机，调度已关闭')
@@ -551,6 +531,7 @@ export function VmDetailBody({
       }),
     onSuccess: async () => {
       toast.success('已保存名称')
+      setModal((current) => (current === 'name' ? null : current))
       await refreshAll()
     },
     onError: (error: Error) => toast.error(error.message),
@@ -702,14 +683,17 @@ export function VmDetailBody({
   const schedProps = vmSchedulableProps(vm)
 
   const proxyHealth = proxyHealthOf(vm, proxy)
-  const hop = kernel?.rust_health
-  const hopReadyText = hop
-    ? kernelHopReady(hop)
-      ? '内核就绪'
-      : kernelProcessUp(hop)
-        ? 'CLI 未就绪'
-        : '内核未运行'
-    : '内核待确认'
+  const hop = gpt ? kernel?.codex_health : kernel?.rust_health
+  const hopReadyText =
+    hop?.process_up === false
+      ? '内核未运行'
+      : hop?.reachable === false
+        ? hop.process_up
+          ? 'CLI 未就绪'
+          : '内核不可达'
+        : hop?.reachable === true
+          ? '内核就绪'
+          : '内核待确认'
   const pathTone: StatusTone = useMemo(() => {
     if (
       vm.has_token &&
@@ -718,11 +702,18 @@ export function VmDetailBody({
     ) {
       return { key: 'bad', text: '出口不可用', cls: 'bad' }
     }
+    if (
+      hop?.process_up === false ||
+      hop?.reachable === false ||
+      hop?.proxy_ok === false
+    ) {
+      return { key: 'bad', text: '不可用', cls: 'bad' }
+    }
     if (gpt && vm.openai_degradation?.status === 'degraded') {
       return { key: 'warn', text: '已降级', cls: 'warn' }
     }
-    if (hop && kernelProcessUp(hop) && !kernelHopReady(hop)) {
-      return { key: 'caution', text: '待就绪', cls: 'caution' }
+    if (hop?.reachable !== true) {
+      return { key: 'caution', text: '待确认', cls: 'caution' }
     }
     return { key: 'ok', text: '可用', cls: 'ok' }
   }, [vm.has_token, vm.openai_degradation?.status, proxyHealth, gpt, hop])
@@ -762,21 +753,22 @@ export function VmDetailBody({
     perms.credential &&
     Boolean(vm.can_claude_reset || vm.claude_reset_credits?.eligible)
   const canUseCodexResetCredits = gpt && perms.credential
+  const actions = batchActionPermissions(me.data?.role)
+  // 内核故障的清理链还会调用 /recover，仅有调度权限时不能发起。
+  const canRecover =
+    actions.recover &&
+    (vm.restriction_reason !== 'kernel_faulted' || perms.power)
+  const canClear = canRecover && restrictedTitleText != null
+  const hasRegularItems = perms.admin || perms.test || perms.power
   const hasDangerItems =
     canUseClaudeResetCards ||
     canUseCodexResetCredits ||
-    ((perms.power || perms.admin) && restrictedTitleText != null) ||
+    canClear ||
     perms.admin ||
     (perms.power && vmRunning(vm)) ||
     perms.remove
 
-  const isAdmin = me.data?.role === 'admin' || perms.admin
-  const pageTitle = slotDisplayTitle(vm)
-  useEffect(() => {
-    if (typeof document !== 'undefined' && pageTitle) {
-      document.title = `${pageTitle} · vm2api`
-    }
-  }, [pageTitle])
+  const isAdmin = perms.admin
 
   return (
     <main
@@ -952,164 +944,170 @@ export function VmDetailBody({
               )
             ) : null}
 
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <Button
-                  ref={moreBtnRef}
-                  type='button'
-                  size='sm'
-                  variant='outline'
-                >
-                  <MoreHorizontal className='size-4' aria-hidden='true' />
-                  更多操作
-                </Button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align='end' className='w-52'>
-                {isAdmin ? (
-                  <DropdownMenuItem onSelect={() => openModal('name')}>
-                    <Pencil />
-                    编辑名称
-                  </DropdownMenuItem>
-                ) : null}
-                {isAdmin ? (
-                  <DropdownMenuItem onSelect={() => openModal('owner')}>
-                    <Layers />
-                    管理归属
-                  </DropdownMenuItem>
-                ) : null}
-                {isAdmin ? (
-                  <DropdownMenuItem onSelect={() => openModal('package')}>
-                    <Package />
-                    管理数据包
-                  </DropdownMenuItem>
-                ) : null}
-                {isAdmin ? (
-                  <DropdownMenuItem onSelect={() => openModal('ops')}>
-                    <Settings2 />
-                    运行维护
-                  </DropdownMenuItem>
-                ) : null}
-                {isAdmin && !gpt ? (
-                  <DropdownMenuItem onSelect={() => openModal('credential')}>
-                    <KeyRound />
-                    编辑凭据
-                  </DropdownMenuItem>
-                ) : null}
-                {isAdmin && !gpt ? (
-                  <DropdownMenuItem onSelect={() => openModal('seed')}>
-                    <FileCog />
-                    初始化配置
-                  </DropdownMenuItem>
-                ) : null}
-                {perms.test ? (
-                  <DropdownMenuItem onSelect={() => openModal('schedule-test')}>
-                    <CalendarClock />
-                    定时测试
-                  </DropdownMenuItem>
-                ) : null}
-                {isAdmin && !gpt && vm.node_platform !== 'darwin' ? (
-                  <DropdownMenuItem onSelect={() => openModal('license')}>
-                    <Ticket />
-                    管理宿主订阅
-                  </DropdownMenuItem>
-                ) : null}
-                {isAdmin && desktopSupported ? (
-                  <DropdownMenuItem onSelect={() => openModal('desktop')}>
-                    <Monitor />
-                    浏览器桌面
-                  </DropdownMenuItem>
-                ) : null}
-                {isAdmin && !gpt ? (
-                  <DropdownMenuItem onSelect={() => openModal('shell')}>
-                    <Cpu />
-                    槽位终端
-                  </DropdownMenuItem>
-                ) : null}
-                {perms.power ? (
-                  <DropdownMenuItem
-                    disabled={busy('/probe')}
-                    onSelect={() => void act('/probe', {})}
+            {hasRegularItems || hasDangerItems ? (
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button
+                    ref={moreBtnRef}
+                    type='button'
+                    size='sm'
+                    variant='outline'
                   >
-                    <Activity />
-                    探测槽位
-                  </DropdownMenuItem>
-                ) : null}
-                {perms.power ? (
-                  <DropdownMenuItem onSelect={() => openModal('recovery')}>
-                    <LifeBuoy />
-                    恢复服务
-                  </DropdownMenuItem>
-                ) : null}
-                {hasDangerItems ? <DropdownMenuSeparator /> : null}
-                {canUseClaudeResetCards ? (
-                  <DropdownMenuItem
-                    variant='destructive'
-                    onSelect={() => openModal('reset-cards')}
-                  >
-                    <RotateCcw />
-                    使用重置卡
-                  </DropdownMenuItem>
-                ) : null}
-                {canUseCodexResetCredits ? (
-                  <DropdownMenuItem
-                    variant='destructive'
-                    onSelect={() => openModal('reset-cards')}
-                  >
-                    <RotateCcw />
-                    使用重置券
-                  </DropdownMenuItem>
-                ) : null}
-                {(perms.power || perms.admin) && restrictedTitleText != null ? (
-                  <DropdownMenuItem
-                    variant='destructive'
-                    onSelect={() => {
-                      returnFocusRef.current = moreBtnRef.current
-                      setConfirmClearRestriction(true)
-                    }}
-                  >
-                    <RotateCcw />
-                    清除冷却 / 熔断
-                  </DropdownMenuItem>
-                ) : null}
-                {isAdmin ? (
-                  <DropdownMenuItem
-                    variant='destructive'
-                    onSelect={() => {
-                      returnFocusRef.current = moreBtnRef.current
-                      setResetInput('')
-                      setConfirmReset(true)
-                    }}
-                  >
-                    <RotateCcw />
-                    重建槽位
-                  </DropdownMenuItem>
-                ) : null}
-                {perms.power && vmRunning(vm) ? (
-                  <DropdownMenuItem
-                    variant='destructive'
-                    onSelect={() => {
-                      returnFocusRef.current = moreBtnRef.current
-                      setConfirmStop(true)
-                    }}
-                  >
-                    <Power />
-                    关闭槽位
-                  </DropdownMenuItem>
-                ) : null}
-                {perms.remove ? (
-                  <DropdownMenuItem
-                    variant='destructive'
-                    onSelect={() => {
-                      returnFocusRef.current = moreBtnRef.current
-                      setConfirmDel(true)
-                    }}
-                  >
-                    <Trash2 />
-                    删除槽位
-                  </DropdownMenuItem>
-                ) : null}
-              </DropdownMenuContent>
-            </DropdownMenu>
+                    <MoreHorizontal className='size-4' aria-hidden='true' />
+                    更多操作
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align='end' className='w-52'>
+                  {isAdmin ? (
+                    <DropdownMenuItem onSelect={() => openModal('name')}>
+                      <Pencil />
+                      编辑名称
+                    </DropdownMenuItem>
+                  ) : null}
+                  {isAdmin ? (
+                    <DropdownMenuItem onSelect={() => openModal('owner')}>
+                      <Layers />
+                      管理归属
+                    </DropdownMenuItem>
+                  ) : null}
+                  {isAdmin ? (
+                    <DropdownMenuItem onSelect={() => openModal('package')}>
+                      <Archive />
+                      管理数据包
+                    </DropdownMenuItem>
+                  ) : null}
+                  {isAdmin ? (
+                    <DropdownMenuItem onSelect={() => openModal('ops')}>
+                      <SlidersHorizontal />
+                      运行维护
+                    </DropdownMenuItem>
+                  ) : null}
+                  {isAdmin && !gpt ? (
+                    <DropdownMenuItem onSelect={() => openModal('credential')}>
+                      <KeyRound />
+                      编辑凭据
+                    </DropdownMenuItem>
+                  ) : null}
+                  {isAdmin && !gpt ? (
+                    <DropdownMenuItem onSelect={() => openModal('seed')}>
+                      <FileCog />
+                      初始化配置
+                    </DropdownMenuItem>
+                  ) : null}
+                  {perms.test ? (
+                    <DropdownMenuItem
+                      onSelect={() => openModal('schedule-test')}
+                    >
+                      <CalendarClock />
+                      定时测试
+                    </DropdownMenuItem>
+                  ) : null}
+                  {isAdmin && !gpt && vm.node_platform !== 'darwin' ? (
+                    <DropdownMenuItem onSelect={() => openModal('license')}>
+                      <Ticket />
+                      管理宿主订阅
+                    </DropdownMenuItem>
+                  ) : null}
+                  {desktopSupported ? (
+                    <DropdownMenuItem onSelect={() => openModal('desktop')}>
+                      <Monitor />
+                      浏览器桌面
+                    </DropdownMenuItem>
+                  ) : null}
+                  {isAdmin && !gpt && !native ? (
+                    <DropdownMenuItem onSelect={() => openModal('shell')}>
+                      <Cpu />
+                      槽位终端
+                    </DropdownMenuItem>
+                  ) : null}
+                  {perms.power ? (
+                    <DropdownMenuItem
+                      disabled={busy('/probe')}
+                      onSelect={() => void act('/probe', {})}
+                    >
+                      <Activity />
+                      探测槽位
+                    </DropdownMenuItem>
+                  ) : null}
+                  {perms.power ? (
+                    <DropdownMenuItem onSelect={() => openModal('recovery')}>
+                      <LifeBuoy />
+                      恢复服务
+                    </DropdownMenuItem>
+                  ) : null}
+                  {hasRegularItems && hasDangerItems ? (
+                    <DropdownMenuSeparator />
+                  ) : null}
+                  {canUseClaudeResetCards ? (
+                    <DropdownMenuItem
+                      variant='destructive'
+                      onSelect={() => openModal('reset-cards')}
+                    >
+                      <RotateCcw />
+                      使用重置卡
+                    </DropdownMenuItem>
+                  ) : null}
+                  {canUseCodexResetCredits ? (
+                    <DropdownMenuItem
+                      variant='destructive'
+                      onSelect={() => openModal('reset-cards')}
+                    >
+                      <RotateCcw />
+                      使用重置券
+                    </DropdownMenuItem>
+                  ) : null}
+                  {canClear ? (
+                    <DropdownMenuItem
+                      variant='destructive'
+                      onSelect={() => {
+                        returnFocusRef.current = moreBtnRef.current
+                        setConfirmClearRestriction(true)
+                      }}
+                    >
+                      <RotateCcw />
+                      清除冷却 / 熔断
+                    </DropdownMenuItem>
+                  ) : null}
+                  {isAdmin ? (
+                    <DropdownMenuItem
+                      variant='destructive'
+                      onSelect={() => {
+                        returnFocusRef.current = moreBtnRef.current
+                        setResetInput('')
+                        setConfirmReset(true)
+                      }}
+                    >
+                      <RotateCcw />
+                      重建槽位
+                    </DropdownMenuItem>
+                  ) : null}
+                  {perms.power && vmRunning(vm) ? (
+                    <DropdownMenuItem
+                      variant='destructive'
+                      onSelect={() => {
+                        returnFocusRef.current = moreBtnRef.current
+                        setConfirmStop(true)
+                      }}
+                    >
+                      <Power />
+                      关闭槽位
+                    </DropdownMenuItem>
+                  ) : null}
+                  {perms.remove ? (
+                    <DropdownMenuItem
+                      variant='destructive'
+                      onSelect={() => {
+                        returnFocusRef.current = moreBtnRef.current
+                        setConfirmDel(true)
+                      }}
+                    >
+                      <Trash2 />
+                      删除槽位
+                    </DropdownMenuItem>
+                  ) : null}
+                </DropdownMenuContent>
+              </DropdownMenu>
+            ) : null}
           </div>
         </header>
 
@@ -1128,8 +1126,8 @@ export function VmDetailBody({
           vm={vm}
           detail={data}
           now={now}
-          onOpenQuotaDetail={() => openModal('quota')}
-          onOpenStats={() => openModal('stats')}
+          onOpenQuotaDetail={(trigger) => openModal('quota', trigger)}
+          onOpenStats={(trigger) => openModal('stats', trigger)}
         />
 
         {/* 三页签主体 */}
@@ -1164,7 +1162,9 @@ export function VmDetailBody({
                     variant='ghost'
                     size='sm'
                     className='h-8 gap-1.5 px-2 text-xs text-[color:var(--select-fg)] hover:bg-[color:var(--select-surface)] hover:text-[color:var(--select-fg)]'
-                    onClick={() => openModal('diagnostics')}
+                    onClick={(event) =>
+                      openModal('diagnostics', event.currentTarget)
+                    }
                   >
                     <Activity className='size-3.5' aria-hidden='true' />
                     查看诊断
@@ -1213,8 +1213,15 @@ export function VmDetailBody({
                       </strong>
                       <p className='mt-0.5 truncate text-xs text-muted-foreground tabular-nums'>
                         {gpt
-                          ? `Codex kernel · ${vm.openai_degradation?.status === 'degraded' ? '已降级' : '未降级'}${proxy.latency_ms != null ? ` · ${proxy.latency_ms} ms` : ''}`
-                          : `${kernelRouteLabel(vm.resolved_dataplane, vm.resolved_crag_kernel_version)} · ${hopReadyText}${proxy.latency_ms != null ? ` · ${proxy.latency_ms} ms` : ''}`}
+                          ? 'Codex kernel'
+                          : kernelRouteLabel(
+                              vm.resolved_dataplane,
+                              vm.resolved_crag_kernel_version
+                            )}{' '}
+                        · {hopReadyText}
+                        {proxy.latency_ms != null
+                          ? ` · ${proxy.latency_ms} ms`
+                          : ''}
                       </p>
                     </div>
                     <StatusMark tone={pathTone} variant='pill' />
@@ -1230,7 +1237,9 @@ export function VmDetailBody({
                     variant='ghost'
                     size='sm'
                     className='h-8 gap-1.5 px-2 text-xs text-[color:var(--select-fg)] hover:bg-[color:var(--select-surface)] hover:text-[color:var(--select-fg)]'
-                    onClick={() => openModal('history')}
+                    onClick={(event) =>
+                      openModal('history', event.currentTarget)
+                    }
                   >
                     <History className='size-3.5' aria-hidden='true' />
                     查看历史
@@ -1296,7 +1305,9 @@ export function VmDetailBody({
                       variant='ghost'
                       size='sm'
                       className='h-8 gap-1.5 px-2 text-xs text-[color:var(--select-fg)] hover:bg-[color:var(--select-surface)] hover:text-[color:var(--select-fg)]'
-                      onClick={() => openModal('name')}
+                      onClick={(event) =>
+                        openModal('name', event.currentTarget)
+                      }
                     >
                       <Pencil className='size-3.5' aria-hidden='true' />
                       编辑名称
@@ -1339,9 +1350,11 @@ export function VmDetailBody({
                       type='button'
                       size='sm'
                       variant='outline'
-                      onClick={() => openModal('reauth')}
+                      onClick={(event) =>
+                        openModal('reauth', event.currentTarget)
+                      }
                     >
-                      <Link2 className='size-4' aria-hidden='true' />
+                      <KeyRound className='size-4' aria-hidden='true' />
                       重新授权
                     </Button>
                   ) : null}
@@ -1350,7 +1363,9 @@ export function VmDetailBody({
                       type='button'
                       size='sm'
                       variant='outline'
-                      onClick={() => openModal('expiry')}
+                      onClick={(event) =>
+                        openModal('expiry', event.currentTarget)
+                      }
                     >
                       <CalendarClock className='size-4' aria-hidden='true' />
                       编辑到期日
@@ -1373,7 +1388,7 @@ export function VmDetailBody({
                     variant='ghost'
                     size='sm'
                     className='h-8 gap-1.5 px-2 text-xs text-[color:var(--select-fg)] hover:bg-[color:var(--select-surface)] hover:text-[color:var(--select-fg)]'
-                    onClick={() => openModal('quota')}
+                    onClick={(event) => openModal('quota', event.currentTarget)}
                   >
                     <Gauge className='size-3.5' aria-hidden='true' />
                     查看额度
@@ -1429,16 +1444,18 @@ export function VmDetailBody({
                         </span>
                       }
                     />
-                    <KvRow
-                      label='官方初装'
-                      value={
-                        officialCc
-                          ? vm.official_cc?.hello_ok
-                            ? '已完成'
-                            : vm.official_cc?.status || '待初装'
-                          : '不支持'
-                      }
-                    />
+                    {!remote ? (
+                      <KvRow
+                        label='官方初装'
+                        value={
+                          officialCc
+                            ? vm.official_cc?.hello_ok
+                              ? '已完成'
+                              : vm.official_cc?.status || '待初装'
+                            : '不支持'
+                        }
+                      />
+                    ) : null}
                     <KvRow
                       label='Fable 周额度'
                       value={
@@ -1491,12 +1508,8 @@ export function VmDetailBody({
               </section>
             </div>
 
-            {gpt || !isAdmin ? null : officialCc ? (
-              <OfficialCcCard
-                vmId={id}
-                enabled={tab === 'account'}
-                blockedReason={remote ? REMOTE_UNSUPPORTED_TEXT : ''}
-              />
+            {gpt || !isAdmin || remote ? null : officialCc ? (
+              <OfficialCcCard vmId={id} enabled={tab === 'account'} />
             ) : credType !== 'none' ? (
               <p className='text-xs text-muted-foreground'>
                 官方 Claude Code 初装仅支持完整 OAuth 凭证，当前槽为{' '}
@@ -1532,7 +1545,9 @@ export function VmDetailBody({
                         variant='ghost'
                         size='sm'
                         className='h-8 gap-1.5 px-2 text-xs text-[color:var(--select-fg)] hover:bg-[color:var(--select-surface)] hover:text-[color:var(--select-fg)]'
-                        onClick={() => openModal('proxy')}
+                        onClick={(event) =>
+                          openModal('proxy', event.currentTarget)
+                        }
                       >
                         <Pencil className='size-3.5' aria-hidden='true' />
                         编辑出口
@@ -1642,32 +1657,17 @@ export function VmDetailBody({
               <section className='min-w-0 rounded-xl border bg-card p-5'>
                 <div className='mb-3 flex min-h-8 items-center justify-between gap-2'>
                   <h2 className='text-[17px] font-semibold'>调度配置</h2>
-                  {isAdmin ? <VmSchedulingEditor vm={vm} /> : null}
                 </div>
+                <VmSchedulingBlock
+                  vm={vm}
+                  conc={concInfo(vm, undefined, fableCap(undefined))}
+                  rpm={rpmInfo(vm, acc)}
+                />
                 <dl className='divide-y divide-[color:var(--hairline)]'>
                   <KvRow label='调度状态' value={scheduleStateLabel(vm)} />
-                  <KvRow
-                    label='当前负载'
-                    value={
-                      gpt
-                        ? `在途请求 ${requesting} / ${vm.max_concurrency ?? '不限'} · 活跃对话 ${vm.max_sessions || '不限'}`
-                        : `会话占位 ${occ?.used ?? '—'} / ${occ?.max ?? '不限'}`
-                    }
-                  />
                   <KvRow label='排队请求' value={fmtNum(queued)} />
-                  <KvRow
-                    label='优先级'
-                    value={`${vm.schedule_level_mode === 'manual' ? '手动' : '自动'} · P${vm.schedule_level ?? '—'}`}
-                  />
-                  <KvRow label='同级权重' value={String(vm.weight ?? 10)} />
-                  {vm.active_hours ? (
-                    <KvRow
-                      label='工作时段'
-                      value={`${vm.active_hours.start} – ${vm.active_hours.end}`}
-                    />
-                  ) : null}
                 </dl>
-                {perms.power || isAdmin ? (
+                {actions.schedule ? (
                   <div className='mt-4 flex flex-wrap gap-2'>
                     {schedProps.schedulable ? (
                       <Button
@@ -1699,24 +1699,35 @@ export function VmDetailBody({
         </Tabs>
 
         {/* 统计弹窗 & 更多弹窗（常驻 Dialog 外壳以便关闭时平滑还原焦点） */}
-        {statsMounted ? (
-          <Suspense
-            fallback={
-              <DialogLoadingFallback
-                open={modal === 'stats'}
-                onOpenChange={(open) => !open && setModal(null)}
-                title='查看统计'
-              />
-            }
+        <Dialog
+          open={modal === 'stats'}
+          onOpenChange={(open) => !open && setModal(null)}
+        >
+          <DialogContent
+            className='flex max-h-[90dvh] flex-col gap-3 p-4 sm:max-h-[92vh] sm:max-w-4xl sm:p-6'
+            onCloseAutoFocus={restoreDialogFocus(returnFocusRef)}
           >
-            <VmStatsDialog
-              vm={modal === 'stats' ? vm : null}
-              onOpenChange={(open) => !open && setModal(null)}
-            />
-          </Suspense>
-        ) : null}
+            <DialogHeader>
+              <DialogTitle className='flex items-center gap-2 text-base'>
+                查看统计 <SlotIdentity vm={vm} compact showSlotCode />
+              </DialogTitle>
+              <DialogDescription className='sr-only'>
+                近 30 天用量、费用与分布
+              </DialogDescription>
+            </DialogHeader>
+            <div className='-me-3 min-h-0 flex-1 overflow-y-auto pe-3'>
+              <Suspense fallback={<p role='status'>正在加载统计…</p>}>
+                <StatsBody vm={vm} />
+              </Suspense>
+            </div>
+          </DialogContent>
+        </Dialog>
 
         <DetailHeavyDialogs
+          desktopSupported={desktopSupported}
+          onSwitchToReauth={
+            perms.credential ? () => setModal('reauth') : undefined
+          }
           modal={isHeavyModal(modal) ? modal : null}
           onClose={() => setModal(null)}
           returnFocusRef={returnFocusRef}
@@ -1767,6 +1778,9 @@ export function VmDetailBody({
           proxy={proxy}
           now={now}
           perms={perms}
+          canRecover={canRecover}
+          canResetCircuit={actions.recover}
+          desktopSupported={desktopSupported}
           events={events}
           lifecycle={lifecycle}
           aggregate={data.credential_aggregate ?? vm.credential_aggregate}
@@ -1815,7 +1829,7 @@ export function VmDetailBody({
             setSessionTest({
               ok: Boolean(res.ok),
               model,
-              durationMs: res.duration_ms ?? 0,
+              durationMs: res.duration_ms ?? null,
               errorMessage: res.error?.message,
               atMs: Date.now(),
             })
@@ -1911,6 +1925,7 @@ export function VmDetailBody({
           destructive
           disabled={deletePlan.kind === 'blocked' || deleteInput.trim() !== id}
           isLoading={remove.isPending}
+          initialFocusRef={deleteInputRef}
           returnFocusRef={returnFocusRef}
           handleConfirm={submitDelete}
         >
@@ -1922,6 +1937,7 @@ export function VmDetailBody({
                 onCheckedChange={setForceDel}
               />
               <Input
+                ref={deleteInputRef}
                 autoComplete='off'
                 spellCheck={false}
                 placeholder={id}
@@ -1956,6 +1972,7 @@ export function VmDetailBody({
           destructive={resetMode === 'traits'}
           disabled={resetInput.trim() !== id}
           isLoading={resetVm.isPending}
+          initialFocusRef={resetInputRef}
           returnFocusRef={returnFocusRef}
           handleConfirm={submitReset}
         >
@@ -1978,6 +1995,7 @@ export function VmDetailBody({
             ]}
           />
           <Input
+            ref={resetInputRef}
             autoComplete='off'
             spellCheck={false}
             placeholder={id}

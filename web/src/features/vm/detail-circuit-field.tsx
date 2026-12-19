@@ -12,7 +12,15 @@ import { ConfirmDialog } from '@/components/confirm-dialog'
 import { Field } from '@/features/vm/detail-section-primitives'
 
 /** 详情状态板里的 Claude 单元熔断行：状态、连续失败次数、恢复时间、手动重置。 */
-export function CircuitField({ vm, now: pageNow }: { vm: Vm; now: number }) {
+export function CircuitField({
+  vm,
+  now: pageNow,
+  canReset = true,
+}: {
+  vm: Vm
+  now: number
+  canReset?: boolean
+}) {
   const qc = useQueryClient()
   const [confirmReset, setConfirmReset] = useState(false)
   // 熔断窗口通常只有几十秒，页面 30s 心跳太粗；打开期间单独按秒走。
@@ -57,7 +65,7 @@ export function CircuitField({ vm, now: pageNow }: { vm: Vm; now: number }) {
             {Math.max(1, Math.ceil(c.left / 1000))}s 后放行探测
           </span>
         ) : null}
-        {c ? (
+        {c && canReset ? (
           <Button
             size='sm'
             variant='destructive-outline'

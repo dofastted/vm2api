@@ -1,5 +1,4 @@
-import { useState, type ReactNode, type RefObject } from 'react'
-import { useMutation, useQueryClient } from '@tanstack/react-query'
+import type { ReactNode, RefObject } from 'react'
 import type {
   CredentialLifecycleAggregate,
   CredentialLifecycleSummary,
@@ -7,10 +6,9 @@ import type {
   VmDetailPayload,
   VmProxySnap,
 } from '@/types/panel-vm'
-import { LifeBuoy, RotateCcw } from 'lucide-react'
-import { toast } from 'sonner'
-import { api } from '@/lib/api'
+import { LifeBuoy } from 'lucide-react'
 import {
+  extraUsageText,
   fableCap,
   fableCardInfo,
   weeklySplitInfo,
@@ -18,9 +16,14 @@ import {
   type RpmInfo,
   type VmCostSummary,
 } from '@/lib/fable-status'
+import { fmtExpiresAt, pct } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { isCodexVm } from '@/lib/vm-kind'
-import { vmCircuit } from '@/lib/vm-status'
+import {
+  restrictionCopy,
+  restrictionUntilOf,
+  restrictionBadgeText,
+} from '@/lib/vm-status'
 import { formatWindowSpend } from '@/lib/vm-usage'
 import { Button } from '@/components/ui/button'
 import {
@@ -30,17 +33,19 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
-import { ConfirmDialog } from '@/components/confirm-dialog'
 import { ClaudeResetActions } from '@/features/vm/claude-reset-actions'
 import { CredentialDialog } from '@/features/vm/credential-editor'
 import { CredentialLifecyclePanel } from '@/features/vm/credential-lifecycle-panel'
-import { EVENT_DOT_CLS, type VmRecentEvent } from '@/features/vm/detail-events'
+import {
+  quotaEvidence,
+  EVENT_DOT_CLS,
+  type VmRecentEvent,
+} from '@/features/vm/detail-events'
 import { VmProxyPanel } from '@/features/vm/detail-proxy-tab'
-import { Meter } from '@/features/vm/detail-section-primitives'
+import { Field, ResetAt, Meter } from '@/features/vm/detail-section-primitives'
 import { EventIcon } from '@/features/vm/detail-visuals'
 import { HealthEvidenceDialog } from '@/features/vm/health-status-badges'
 import { OpenaiQuotaPanel } from '@/features/vm/openai-quota-panel'
-import { vmQueryOptions, vmsListQueryOptions } from '@/features/vm/queries'
 import { SubscriptionExpiryDialog } from '@/features/vm/subscription-expiry-dialog'
 import type { TestChatResult } from '@/features/vm/test-chat-types'
 import {
@@ -57,6 +62,10 @@ import { VmReauthDialog } from '@/features/vm/vm-reauth-dialog'
 import { VmRecoveryDialog } from '@/features/vm/vm-recovery-dialog'
 import { VmTestDialog } from '@/features/vm/vm-test-dialog'
 import { VmTestSchedule } from '@/features/vm/vm-test-schedule'
+import { CodexKernelHealthFields } from './codex-kernel-health-card'
+import { CircuitField } from './detail-circuit-field'
+import { restoreDialogFocus } from './dialog-focus'
+import { probeOutcome, probeSourceLabel } from './probe-status'
 
 export type VmDetailModalKind =
   | 'test'
@@ -104,13 +113,7 @@ function ModalShell({
           'flex max-h-[88vh] flex-col gap-3',
           wide ? 'sm:max-w-3xl' : 'sm:max-w-xl'
         )}
-        onCloseAutoFocus={(e) => {
-          const target = returnFocusRef?.current
-          if (target?.isConnected) {
-            e.preventDefault()
-            target.focus({ preventScroll: true })
-          }
-        }}
+        onCloseAutoFocus={restoreDialogFocus(returnFocusRef)}
       >
         <DialogHeader>
           <DialogTitle>{title}</DialogTitle>
@@ -142,16 +145,45 @@ function QuotaDetailBody({
   const split = !gpt
     ? weeklySplitInfo((acc.weekly_split ? acc : vm) as Record<string, unknown>)
     : null
-  const cost5 = Number(vm.window_5h_cost ?? acc.window_5h_cost ?? 0) || 0
-  const cost7 = Number(vm.window_7d_cost ?? acc.window_7d_cost ?? 0) || 0
+  const cost5 = Number(
+    vm.window_5h_cost ??
+      acc.window_5h_cost ??
+      detail?.billing?.window_5h?.total_cost ??
+      0
+  )
+  const cost7 = Number(
+    vm.window_7d_cost ??
+      acc.window_7d_cost ??
+      detail?.billing?.window_7d?.total_cost ??
+      0
+  )
   const prev5 = detail?.billing?.prev_window_5h
 
   if (gpt) {
     return <OpenaiQuotaPanel vm={vm} now={now} cost5={cost5} cost7={cost7} />
   }
 
+  const sonnet = acc.utilization_7d_sonnet ?? vm.utilization_7d_sonnet
+  const { probe, passiveAt } = quotaEvidence(vm, acc)
   return (
     <div className='space-y-4'>
+      <div className='divide-y'>
+        <Field compact label='来源'>
+          {probeSourceLabel(
+            probe.source || String(acc.probe_source ?? vm.probe_source ?? '')
+          )}
+        </Field>
+        <Field compact label='最近探测'>
+          {probeOutcome(probe)}
+        </Field>
+        <Field compact label='上次被动采样'>
+          {passiveAt ? fmtExpiresAt(new Date(passiveAt).toISOString()) : '未知'}
+        </Field>
+        <Field compact label='超额'>
+          {extraUsageText(acc.extra_usage ?? vm.extra_usage)}
+        </Field>
+      </div>
+      <Meter label='7 天 Sonnet' value={sonnet == null ? null : pct(sonnet)} />
       <Meter
         label='本窗口 5H 已用'
         value={w5?.pct ?? null}
@@ -226,6 +258,9 @@ export type DetailMoreDialogsProps = {
   proxy: VmProxySnap
   now: number
   perms: VmPerms
+  canRecover: boolean
+  canResetCircuit: boolean
+  desktopSupported: boolean
   events: VmRecentEvent[]
   lifecycle?: CredentialLifecycleSummary | null
   aggregate?: CredentialLifecycleAggregate | null
@@ -263,6 +298,9 @@ export function DetailMoreDialogs(props: DetailMoreDialogsProps) {
     proxy,
     now,
     perms,
+    canRecover,
+    canResetCircuit,
+    desktopSupported,
     events,
     lifecycle,
     aggregate,
@@ -281,27 +319,8 @@ export function DetailMoreDialogs(props: DetailMoreDialogsProps) {
     onTestResult,
   } = props
 
-  const qc = useQueryClient()
-  const [confirmCircuit, setConfirmCircuit] = useState(false)
   const gpt = isCodexVm(vm)
-  const circuit = vmCircuit(vm, now)
-
-  const resetCircuit = useMutation({
-    mutationFn: () =>
-      api(`/api/panel/vms/${encodeURIComponent(vm.id)}/circuit/reset`, {
-        method: 'POST',
-        body: JSON.stringify({}),
-      }),
-    onSuccess: async () => {
-      setConfirmCircuit(false)
-      toast.success('熔断已重置')
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: vmsListQueryOptions().queryKey }),
-        qc.invalidateQueries({ queryKey: vmQueryOptions(vm.id).queryKey }),
-      ])
-    },
-    onError: (error: Error) => toast.error(error.message),
-  })
+  const until = restrictionUntilOf(vm)
 
   return (
     <>
@@ -364,63 +383,71 @@ export function DetailMoreDialogs(props: DetailMoreDialogsProps) {
         </div>
       </ModalShell>
 
-      {modal === 'diagnostics' ? (
-        <HealthEvidenceDialog
-          vm={vm}
-          open
-          onOpenChange={(open) => !open && onClose()}
-          canRecover={Boolean(perms.power || perms.admin)}
-          canUnban={Boolean(perms.admin)}
-          extraActions={
-            <>
-              {perms.power ? (
-                <Button
-                  size='sm'
-                  variant='outline'
-                  onClick={() => onSwitchModal('recovery')}
-                >
-                  <LifeBuoy className='mr-1.5 size-3.5' aria-hidden='true' />
-                  恢复服务
-                </Button>
-              ) : null}
-              {!gpt && circuit && (perms.power || perms.admin) ? (
-                <Button
-                  size='sm'
-                  variant='destructive-outline'
-                  onClick={() => setConfirmCircuit(true)}
-                >
-                  <RotateCcw className='mr-1.5 size-3.5' aria-hidden='true' />
-                  重置熔断
-                </Button>
-              ) : null}
-            </>
-          }
-        />
-      ) : null}
-
-      <ConfirmDialog
-        open={confirmCircuit}
-        onOpenChange={setConfirmCircuit}
-        title='重置熔断'
-        desc={`重置 ${vm.id} 熔断并放行，异常会再触发。`}
-        confirmText='重置熔断'
-        destructive
-        isLoading={resetCircuit.isPending}
-        handleConfirm={() => resetCircuit.mutate()}
+      <HealthEvidenceDialog
+        vm={vm}
+        open={modal === 'diagnostics'}
+        returnFocusRef={returnFocusRef}
+        onOpenChange={(open) => !open && onClose()}
+        canRecover={canRecover}
+        extraEvidence={
+          <div className='divide-y'>
+            {gpt ? (
+              <CodexKernelHealthFields health={detail?.kernel?.codex_health} />
+            ) : null}
+            <Field label='限制原因' compact>
+              {restrictionBadgeText(vm) || restrictionCopy(vm)}
+            </Field>
+            <Field label='限制至' compact>
+              {until ? <ResetAt value={until} now={now} /> : '—'}
+            </Field>
+            {restrictionBadgeText(vm) &&
+            restrictionBadgeText(vm) !== restrictionCopy(vm) ? (
+              <Field label='冷却' compact>
+                {restrictionCopy(vm)}
+              </Field>
+            ) : null}
+            {!gpt ? (
+              <CircuitField vm={vm} now={now} canReset={canResetCircuit} />
+            ) : null}
+          </div>
+        }
+        canUnban={Boolean(perms.admin)}
+        extraActions={
+          <>
+            {perms.power ? (
+              <Button
+                size='sm'
+                variant='outline'
+                onClick={() => onSwitchModal('recovery')}
+              >
+                <LifeBuoy className='mr-1.5 size-3.5' aria-hidden='true' />
+                恢复服务
+              </Button>
+            ) : null}
+          </>
+        }
       />
 
       <VmRecoveryDialog
+        returnFocusRef={returnFocusRef}
         vm={vm}
         open={modal === 'recovery'}
         onOpenChange={(open) => !open && onClose()}
       />
 
       <VmReauthDialog
-        vm={modal === 'reauth' ? vm : null}
+        returnFocusRef={returnFocusRef}
+        vm={perms.credential ? vm : null}
+        open={modal === 'reauth' && perms.credential}
+        onNeedProxy={perms.admin ? () => onSwitchModal('proxy') : undefined}
+        onOpenDesktop={
+          desktopSupported ? () => onSwitchModal('desktop') : undefined
+        }
         onOpenChange={(open) => !open && onClose()}
       />
 
       <SubscriptionExpiryDialog
+        returnFocusRef={returnFocusRef}
         vm={vm}
         open={modal === 'expiry'}
         onOpenChange={(open) => !open && onClose()}
@@ -428,7 +455,7 @@ export function DetailMoreDialogs(props: DetailMoreDialogsProps) {
 
       <ModalShell
         open={modal === 'name'}
-        onOpenChange={(open) => !open && onClose()}
+        onOpenChange={(open) => !open && !savingName && onClose()}
         title='编辑名称'
         description={`${vm.id} · 修改面板展示名称`}
         returnFocusRef={returnFocusRef}
@@ -437,10 +464,7 @@ export function DetailMoreDialogs(props: DetailMoreDialogsProps) {
           vm={vm}
           canEdit={perms.admin}
           saving={savingName}
-          onSave={(name) => {
-            onSaveName(name)
-            onClose()
-          }}
+          onSave={onSaveName}
         />
       </ModalShell>
 
@@ -456,6 +480,7 @@ export function DetailMoreDialogs(props: DetailMoreDialogsProps) {
 
       {perms.admin ? (
         <VmPackageDialog
+          returnFocusRef={returnFocusRef}
           vmId={vm.id}
           open={modal === 'package'}
           onOpenChange={(open) => !open && onClose()}
@@ -464,6 +489,7 @@ export function DetailMoreDialogs(props: DetailMoreDialogsProps) {
 
       {perms.admin && !gpt ? (
         <CredentialDialog
+          returnFocusRef={returnFocusRef}
           vmId={vm.id}
           open={modal === 'credential'}
           onOpenChange={(open) => !open && onClose()}
@@ -535,7 +561,7 @@ export function DetailMoreDialogs(props: DetailMoreDialogsProps) {
         returnFocusRef={returnFocusRef}
       >
         {gpt ? (
-          <OpenaiQuotaPanel vm={vm} now={now} />
+          <QuotaDetailBody vm={vm} detail={detail} now={now} />
         ) : (
           <ClaudeResetActions
             vm={vm}

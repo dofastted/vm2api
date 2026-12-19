@@ -312,24 +312,25 @@ export function VmOpsPanel(
         <>
           <Separator />
           <div className='flex flex-wrap items-center gap-2'>
-            <div className='space-y-1'>
-              <Button
-                size='sm'
-                variant='outline'
-                disabled={remote}
-                loading={busy('/wrap-cli/promote')}
-                aria-describedby='wrap-template-help'
-                onClick={() => onAction('/wrap-cli/promote')}
-              >
-                设为 Wrap CLI 模板
-              </Button>
-              <p
-                id='wrap-template-help'
-                className='text-xs text-muted-foreground'
-              >
-                用当前实例的 Wrap CLI 文件替换现有模板。
-              </p>
-            </div>
+            {remote ? null : (
+              <div className='space-y-1'>
+                <Button
+                  size='sm'
+                  variant='outline'
+                  loading={busy('/wrap-cli/promote')}
+                  aria-describedby='wrap-template-help'
+                  onClick={() => onAction('/wrap-cli/promote')}
+                >
+                  设为 Wrap CLI 模板
+                </Button>
+                <p
+                  id='wrap-template-help'
+                  className='text-xs text-muted-foreground'
+                >
+                  用当前实例的 Wrap CLI 文件替换现有模板。
+                </p>
+              </div>
+            )}
             <Button
               size='sm'
               variant='outline'

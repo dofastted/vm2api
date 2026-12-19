@@ -11,7 +11,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError, api } from '@/lib/api'
 import { useCreateExit } from './create-exit-field'
-import { buildVmRecentEvents } from './detail-events'
+import { buildVmRecentEvents, quotaEvidence } from './detail-events'
 import { VmDetailBody, VmDetailPage } from './detail-page'
 import { VmListEmptyState, VmListPage } from './list-page'
 import {
@@ -2487,8 +2487,9 @@ describe('unified VM detail skeleton and quick look', () => {
 
   it('filters tabs and more-menu actions by user vs admin, GPT vs Claude, and platform runtime', () => {
     const setupClient = (
-      role: 'admin' | 'user',
-      vmPatch: Record<string, unknown>
+      role: 'admin' | 'user' | 'super',
+      vmPatch: Record<string, unknown>,
+      desktopSupported?: boolean
     ) => {
       const client = new QueryClient({
         defaultOptions: { queries: { retry: false } },
@@ -2504,7 +2505,11 @@ describe('unified VM detail skeleton and quick look', () => {
         ...vmPatch,
       }
       client.setQueryData(['panel', 'vms'], { items: [vm] })
-      client.setQueryData(['panel', 'vm', 'vm-01'], { vm, account: {} })
+      client.setQueryData(['panel', 'vm', 'vm-01'], {
+        vm,
+        account: {},
+        desktop_supported: desktopSupported,
+      })
 
       detailHarness.hooks = { values: [], cursor: 0 }
       detailHarness.hooks.cursor = 0
@@ -2532,13 +2537,16 @@ describe('unified VM detail skeleton and quick look', () => {
     expect(userView.labels).not.toContain('运行维护')
     expect(userView.labels).not.toContain('删除槽位')
 
-    const gptAdmin = setupClient('admin', {
-      platform: 'openai',
-      credential_mode: 'codex_oauth',
-      runtime_type: 'remote',
-      node_platform: 'linux',
-      desktop_supported: false,
-    })
+    const gptAdmin = setupClient(
+      'admin',
+      {
+        platform: 'openai',
+        credential_mode: 'codex_oauth',
+        runtime_type: 'remote',
+        node_platform: 'linux',
+      },
+      false
+    )
     expect(gptAdmin.html).toContain('网络与调度')
     expect(gptAdmin.labels).toContain('使用重置券')
     expect(gptAdmin.labels).not.toContain('编辑凭据')
@@ -2547,15 +2555,35 @@ describe('unified VM detail skeleton and quick look', () => {
     expect(gptAdmin.labels).not.toContain('浏览器桌面')
     expect(gptAdmin.labels).not.toContain('槽位终端')
 
-    const macClaudeAdmin = setupClient('admin', {
-      platform: 'anthropic',
-      credential_mode: 'oauth',
-      runtime_type: 'host',
-      node_platform: 'darwin',
-      desktop_supported: true,
-    })
+    const macClaudeAdmin = setupClient(
+      'admin',
+      {
+        platform: 'anthropic',
+        credential_mode: 'oauth',
+        runtime_type: 'host',
+        node_platform: 'darwin',
+      },
+      true
+    )
     expect(macClaudeAdmin.labels).toContain('编辑凭据')
     expect(macClaudeAdmin.labels).toContain('浏览器桌面')
+    expect(macClaudeAdmin.labels).not.toContain('槽位终端')
+    const native = setupClient('admin', { node_platform: 'darwin' })
+    expect(native.labels).not.toContain('浏览器桌面')
+    expect(native.labels).not.toContain('槽位终端')
+    expect(setupClient('admin', { runtime_type: 'kvm' }).labels).not.toContain(
+      '浏览器桌面'
+    )
+    const restricted = setupClient('super', {
+      circuit: {
+        state: 'open',
+        failures: 3,
+        threshold: 3,
+        open_until: Date.now() + 30000,
+      },
+    })
+    expect(restricted.labels).toEqual(['清除冷却 / 熔断'])
+    expect(setupClient('super', {}).html).not.toContain('更多操作')
     expect(macClaudeAdmin.labels).not.toContain('管理宿主订阅')
     expect(macClaudeAdmin.labels).not.toContain('使用重置券')
   })
@@ -2589,6 +2617,51 @@ describe('unified VM detail skeleton and quick look', () => {
     })
     expect(events.map((e) => e.kind)).toEqual(['test', 'quota', 'credential'])
     expect(events[0]?.detail).toContain('首字耗时 180 ms')
+  })
+
+  it('compares sample times across quota sources without treating cache reads or credit lookups as samples', () => {
+    const older = '2026-12-19T08:00:00Z'
+    const newer = '2026-12-19T09:00:00Z'
+    const readAt = '2026-12-19T10:00:00Z'
+    const vm = {
+      id: 'vm-01',
+      platform: 'openai',
+      codex_credits: { fetched_at: readAt },
+      reset_credits: { fetched_at: readAt },
+    }
+    expect(buildVmRecentEvents({ vm })).toEqual([])
+    const acc = {
+      last_probe_check: {
+        via: 'passive-headers',
+        at: readAt,
+        data_at: older,
+        ok: true,
+      },
+      last_probe: { at: newer, ok: true },
+    }
+    expect(quotaEvidence(vm, acc)).toMatchObject({
+      sampledAt: Date.parse(newer),
+      passive: false,
+      passiveAt: Date.parse(older),
+    })
+    expect(
+      buildVmRecentEvents({ vm, acc }).map((event) => event.timeMs)
+    ).toEqual([Date.parse(newer)])
+    const events = buildVmRecentEvents({
+      vm: {
+        ...vm,
+        openai_degradation: {
+          status: 'unknown',
+          consecutive_degraded: 0,
+          last_probe_at: readAt,
+          last_probe_result: 'error',
+          last_probe_detail: 'timeout',
+        },
+      },
+    })
+    expect(events).toMatchObject([
+      { tone: 'warn', detail: 'timeout', title: 'Codex 降级检查失败' },
+    ])
   })
 
   it('renders compact quick-look summary strip in VmRowDetail for non-Gemini VMs', () => {

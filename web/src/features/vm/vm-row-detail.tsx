@@ -55,7 +55,7 @@ import {
 } from './usage-windows'
 import type { VmPageTheme } from './vm-page-theme'
 import { useVmPerms } from './vm-perms'
-import { vmWindows } from './vm-rack-model'
+import { summaryWindows, vmWindows } from './vm-rack-model'
 import { windowTiming } from './window-timing'
 
 const CARD = 'min-w-0 rounded-lg border bg-card p-3'
@@ -664,15 +664,15 @@ function QuickLookSummary({
   onOpenDetail: () => void
 }) {
   if (vm.gemini) return null
-  const windows = vmWindows(vm, now)
-  const w5 = windows.find((w) => w.key === '5h')
-  const w7 = windows.find((w) => w.key === '7d')
+  const quickWindows = summaryWindows(vm, now)
   const today = vmTodayStats(vm, accounts)
   const occ = vmSessionOccupancy(vm)
   const tier = claudeTier(vm)
   const statusTone = poolStatus(vm)
 
-  const renderBar = (label: string, pct: number | null | undefined) => {
+  const renderBar = ({ key, label, window }: (typeof quickWindows)[number]) => {
+    const pct = window?.pct
+    const reset = resetCountdown(window?.reset, now)
     const valid = pct != null && Number.isFinite(pct)
     const clamped = valid ? Math.max(0, Math.min(100, pct)) : 0
     const toneColor = !valid
@@ -685,11 +685,11 @@ function QuickLookSummary({
             ? 'var(--status-caution)'
             : 'var(--status-ok)'
     return (
-      <div className='min-w-0 space-y-1'>
+      <div key={key} className='min-w-0 space-y-1'>
         <div className='flex items-baseline justify-between gap-2 text-xs'>
           <span className='text-muted-foreground'>{label}</span>
           <b className='font-mono tabular-nums'>
-            {valid ? `${Math.round(clamped)}%` : '未提供'}
+            {valid ? `${Math.round(clamped)}%` : window?.note || '未提供'}
           </b>
         </div>
         <div
@@ -704,6 +704,9 @@ function QuickLookSummary({
             }}
           />
         </div>
+        {reset ? (
+          <p className='text-xs text-muted-foreground'>{reset}后重置</p>
+        ) : null}
       </div>
     )
   }
@@ -715,8 +718,7 @@ function QuickLookSummary({
     >
       <StatusMark tone={statusTone} variant='pill' />
       <div className='grid min-w-[14rem] flex-1 grid-cols-2 gap-4 sm:max-w-xs'>
-        {renderBar('5 小时已用', w5?.pct)}
-        {renderBar('7 天已用', w7?.pct)}
+        {quickWindows.map(renderBar)}
       </div>
       <dl className='flex flex-wrap items-center gap-x-5 gap-y-1 text-xs'>
         <div className='flex items-center gap-1.5'>

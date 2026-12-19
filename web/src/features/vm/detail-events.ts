@@ -7,7 +7,11 @@ import { credTypeLabel, credTypeOf } from '@/lib/cred-type'
 import { fmtResetClock } from '@/lib/fable-status'
 import { isCodexVm } from '@/lib/vm-kind'
 import { restrictReasonLabel } from '@/lib/vm-status'
-import { latestProbe, probeOutcome } from '@/features/vm/probe-status'
+import {
+  latestProbe,
+  probeOutcome,
+  type ProbeCheck,
+} from '@/features/vm/probe-status'
 
 export type RecentEventTone = 'ok' | 'info' | 'caution' | 'warn' | 'bad'
 export type RecentEventKind =
@@ -26,7 +30,7 @@ export type VmRecentEvent = {
 export type SessionTestRecord = {
   ok: boolean
   model: string
-  durationMs: number
+  durationMs: number | null
   ttftMs?: number | null
   errorMessage?: string
   atMs: number
@@ -46,6 +50,50 @@ function parseTs(value: unknown): number | null {
 
 function fmtClock(ms: number): string {
   return fmtResetClock(new Date(ms).toISOString()) || '—'
+}
+
+export function quotaEvidence(vm: Vm, acc: Record<string, unknown>) {
+  const probes: (ProbeCheck | undefined | null)[] = [
+    acc.last_probe_check as ProbeCheck | undefined,
+    vm.last_probe_check,
+    acc.last_probe as ProbeCheck | undefined,
+    vm.last_probe,
+  ]
+  const observations = vm.quota_observations
+  let passiveAt = 0
+  let officialAt = parseTs(observations?.official?.updated_at) ?? 0
+  for (const key of ['5h', '7d'] as const) {
+    passiveAt = Math.max(
+      passiveAt,
+      parseTs(observations?.passive?.[key]?.sampled_at) ?? 0
+    )
+    officialAt = Math.max(
+      officialAt,
+      parseTs(observations?.official?.[key]?.sampled_at) ?? 0
+    )
+  }
+  for (const probe of probes) {
+    if (!probe || probe.ok === false || probe.error) continue
+    if (
+      probe.via === 'passive-headers' ||
+      probe.source === 'messages-headers'
+    ) {
+      // at 是读取缓存的时间，只有 data_at 才是用量样本的时间。
+      passiveAt = Math.max(passiveAt, parseTs(probe.data_at) ?? 0)
+    } else if (probe.ok === true) {
+      officialAt = Math.max(
+        officialAt,
+        parseTs(probe.at) ?? parseTs(probe.probed_at) ?? 0
+      )
+    }
+  }
+  const sampledAt = Math.max(passiveAt, officialAt)
+  return {
+    probe: latestProbe(...probes),
+    passiveAt,
+    sampledAt,
+    passive: passiveAt > officialAt,
+  }
 }
 
 /**
@@ -68,81 +116,91 @@ export function buildVmRecentEvents(params: {
 
   if (sessionTest) {
     const latency =
-      sessionTest.ttftMs != null
+      sessionTest.ttftMs != null && Number.isFinite(sessionTest.ttftMs)
         ? `首字耗时 ${sessionTest.ttftMs} ms`
-        : `耗时 ${sessionTest.durationMs} ms`
+        : sessionTest.durationMs != null &&
+            Number.isFinite(sessionTest.durationMs)
+          ? `耗时 ${sessionTest.durationMs} ms`
+          : null
     events.push({
       id: `session-test-${sessionTest.atMs}`,
       kind: 'test',
       tone: sessionTest.ok ? 'info' : 'bad',
       title: sessionTest.ok ? '连接测试通过' : '连接测试失败',
       detail: sessionTest.ok
-        ? `${sessionTest.model || '默认模型'} · ${latency}`
+        ? [sessionTest.model || '默认模型', latency].filter(Boolean).join(' · ')
         : sessionTest.errorMessage || '请检查凭据与出口链路',
       timeMs: sessionTest.atMs,
       timeText: fmtClock(sessionTest.atMs),
     })
   }
 
-  const probe = latestProbe(
-    acc.last_probe_check as Parameters<typeof latestProbe>[0],
-    vm.last_probe_check,
-    acc.last_probe as Parameters<typeof latestProbe>[0],
-    vm.last_probe
-  )
-  const probeAt =
-    parseTs(probe.at) ??
-    parseTs(probe.probed_at) ??
-    parseTs(vm.quota_observations?.official?.updated_at) ??
-    parseTs(vm.codex_credits?.fetched_at) ??
-    parseTs(vm.reset_credits?.fetched_at)
-  if (probeAt != null) {
-    const ok = probe.ok !== false
-    const u7 =
-      vm.utilization_7d != null ? Math.round(vm.utilization_7d * 100) : null
-    const tone: RecentEventTone = !ok
-      ? 'bad'
-      : u7 != null && u7 >= 85
-        ? 'caution'
-        : 'ok'
+  const { probe, sampledAt, passive } = quotaEvidence(vm, acc)
+  const probeAt = parseTs(probe.at) ?? parseTs(probe.probed_at)
+  if (probeAt && (probe.ok === false || probe.error)) {
     events.push({
-      id: `probe-${probeAt}`,
+      id: `probe-error-${probeAt}`,
       kind: 'quota',
-      tone,
-      title: ok ? '额度已更新' : '额度探测异常',
-      detail: ok
-        ? u7 != null && u7 >= 85
-          ? `7 天额度已用 ${u7}%，请留意余量。`
-          : '已同步可用窗口与采样状态。'
-        : probeOutcome(probe),
+      tone: 'bad',
+      title: '额度探测异常',
+      detail: probeOutcome({ ...probe, ok: false }),
       timeMs: probeAt,
       timeText: fmtClock(probeAt),
     })
   }
+  if (sampledAt) {
+    events.push({
+      id: `quota-${sampledAt}`,
+      kind: 'quota',
+      tone: 'info',
+      title: passive ? '额度被动采样' : '额度采样记录',
+      detail: passive ? '请求响应头' : '官方用量探测',
+      timeMs: sampledAt,
+      timeText: fmtClock(sampledAt),
+    })
+  }
 
-  const degAt =
-    parseTs(vm.openai_degradation?.last_probe_at) ??
-    parseTs(vm.openai_degradation?.last_error_at)
-  if (gpt && degAt != null && vm.openai_degradation) {
-    const degraded = vm.openai_degradation.status === 'degraded'
+  const deg = vm.openai_degradation
+  const lastProbeAt = parseTs(deg?.last_probe_at)
+  const lastErrorAt = parseTs(deg?.last_error_at)
+  const errorIsLatest =
+    lastErrorAt && (!lastProbeAt || lastErrorAt > lastProbeAt)
+  const degAt = errorIsLatest ? lastErrorAt : lastProbeAt
+  const result = errorIsLatest ? 'error' : deg?.last_probe_result
+  if (
+    gpt &&
+    degAt &&
+    deg &&
+    (result === 'normal' || result === 'degraded' || result === 'error')
+  ) {
     events.push({
       id: `codex-deg-${degAt}`,
       kind: 'health',
-      tone: degraded ? 'warn' : 'ok',
-      title: degraded ? '检测到模型降级' : 'Codex 内核检查正常',
-      detail:
-        vm.openai_degradation.last_probe_detail ||
-        vm.openai_degradation.last_error ||
-        (degraded ? '模型响应异常' : '未发现降级'),
+      tone: result === 'normal' ? 'ok' : 'warn',
+      title:
+        result === 'error'
+          ? 'Codex 降级检查失败'
+          : result === 'degraded'
+            ? '检测到模型降级'
+            : 'Codex 降级检查正常',
+      detail: errorIsLatest
+        ? deg.last_error || ''
+        : deg.last_probe_detail ||
+          (result === 'error' && lastErrorAt === lastProbeAt
+            ? deg.last_error || ''
+            : ''),
       timeMs: degAt,
       timeText: fmtClock(degAt),
     })
   }
 
-  const refreshAt =
-    parseTs(vm.refreshed_at) ?? parseTs(lifecycle?.last_refreshed_at)
-  if (refreshAt != null) {
-    const hasErr = Boolean(vm.refresh_error)
+  const slotRefreshAt = parseTs(vm.refreshed_at)
+  const refreshAt = Math.max(
+    slotRefreshAt ?? 0,
+    parseTs(lifecycle?.last_refreshed_at) ?? 0
+  )
+  if (refreshAt) {
+    const hasErr = refreshAt === slotRefreshAt && Boolean(vm.refresh_error)
     events.push({
       id: `refresh-${refreshAt}`,
       kind: 'credential',
@@ -169,19 +227,34 @@ export function buildVmRecentEvents(params: {
     }
   }
 
-  const proxyProbeAt =
-    parseTs(proxy?.last_probe_at) ?? parseTs(proxy?.anthropic?.checked_at)
-  if (proxyProbeAt != null && proxy) {
-    const ok = proxy.status === 'ok' || proxy.anthropic?.ok === true
+  const proxyAt = parseTs(proxy?.last_probe_at)
+  const anthropicAt = parseTs(proxy?.anthropic?.checked_at)
+  const useAnthropic = anthropicAt && (!proxyAt || anthropicAt > proxyAt)
+  const proxyProbeAt = useAnthropic ? anthropicAt : proxyAt
+  if (proxyProbeAt && proxy) {
+    const ok = useAnthropic ? proxy.anthropic?.ok : proxy.status === 'ok'
+    const error = ok
+      ? null
+      : useAnthropic
+        ? proxy.anthropic?.error
+        : proxy.last_error
     events.push({
       id: `proxy-${proxyProbeAt}`,
       kind: 'proxy',
-      tone: ok ? 'ok' : 'warn',
-      title: ok ? '代理出口探测通过' : '代理出口异常',
+      tone: ok ? 'ok' : error ? 'warn' : 'info',
+      title: ok
+        ? '代理出口探测通过'
+        : error
+          ? '代理出口异常'
+          : '代理出口探测记录',
       detail:
-        ok && proxy.latency_ms != null
-          ? `${proxy.label || proxy.id || '出口'} · ${proxy.latency_ms} ms`
-          : proxy.last_error || proxy.anthropic?.error || '请检查出口连通性',
+        error ||
+        [
+          proxy.label || proxy.id || '出口',
+          !useAnthropic && proxy.latency_ms != null && `${proxy.latency_ms} ms`,
+        ]
+          .filter(Boolean)
+          .join(' · '),
       timeMs: proxyProbeAt,
       timeText: fmtClock(proxyProbeAt),
     })
@@ -236,12 +309,16 @@ export function buildVmRecentEvents(params: {
 
   const warmupAt = parseTs(vm.warmup?.started_at)
   if (warmupAt != null) {
+    const targetRpm = vm.warmup?.target_rpm
     events.push({
       id: `warmup-${warmupAt}`,
       kind: 'health',
       tone: 'info',
       title: '进入预热阶段',
-      detail: `目标 ${vm.warmup?.target_rpm ?? 0} RPM`,
+      detail:
+        typeof targetRpm === 'number' && targetRpm > 0
+          ? `目标 ${targetRpm} RPM`
+          : '预热运行中',
       timeMs: warmupAt,
       timeText: fmtClock(warmupAt),
     })
