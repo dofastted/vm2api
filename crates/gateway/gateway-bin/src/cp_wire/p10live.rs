@@ -464,6 +464,8 @@ fn build_seat_entry(node: &Value, rank: Option<&SeatRank>, default_main_pool: &s
     .into_iter()
     .find(|v| *v != 0.0)
     .unwrap_or(0.0);
+    let live_max_subagents = num0(node.get("max_subagents_per_session"));
+    let live_max_subagents = (live_max_subagents > 0.0).then_some(live_max_subagents);
     let sessions: Vec<Value> = node
         .get("sessions")
         .and_then(Value::as_array)
@@ -474,15 +476,16 @@ fn build_seat_entry(node: &Value, rank: Option<&SeatRank>, default_main_pool: &s
                     let inflight = num0(s.get("inflight"));
                     let held = num0(s.get("held_until_ms"));
                     let held = (held > 0.0).then_some(held);
+                    let subagents_running = num0(s.get("subagents_running"));
                     json!({
                         "index": i + 1,
                         "session_id": s.get("session_id").filter(|v| truthy(v)).map(to_js_string).unwrap_or_default(),
                         "state": if inflight > 0.0 { "active" } else if held.is_some() { "held" } else { "occupied" },
                         "inflight": n(inflight),
                         "is_primary": s.get("is_primary").is_some_and(truthy),
-                        "subagents_running": 0,
+                        "subagents_running": n(subagents_running),
                         "subagents_queued": 0,
-                        "subagents_max": null,
+                        "subagents_max": live_max_subagents.map_or(Value::Null, n),
                         "held_until": held.map_or(Value::Null, n),
                     })
                 })
@@ -596,6 +599,8 @@ fn build_gemini_seat_entry(node: &Value, rank: Option<&SeatRank>) -> Value {
         "queue_depth".into(),
         n(node_queue.unwrap_or_else(|| rank.map_or(0.0, |r| r.depth))),
     );
+    let live_max_subagents = num0(node.get("max_subagents_per_session"));
+    let live_max_subagents = (live_max_subagents > 0.0).then_some(live_max_subagents);
     let sessions: Vec<Value> = node
         .get("sessions")
         .and_then(Value::as_array)
@@ -606,15 +611,16 @@ fn build_gemini_seat_entry(node: &Value, rank: Option<&SeatRank>) -> Value {
                     let inflight = num0(s.get("inflight"));
                     let held = num0(s.get("held_until_ms"));
                     let held = (held > 0.0).then_some(held);
+                    let subagents_running = num0(s.get("subagents_running"));
                     json!({
                         "index": i + 1,
                         "session_id": s.get("session_id").filter(|v| truthy(v)).map(to_js_string).unwrap_or_default(),
                         "state": if inflight > 0.0 { "active" } else if held.is_some() { "held" } else { "occupied" },
                         "inflight": n(inflight),
                         "is_primary": s.get("is_primary").is_some_and(truthy),
-                        "subagents_running": 0,
+                        "subagents_running": n(subagents_running),
                         "subagents_queued": 0,
-                        "subagents_max": null,
+                        "subagents_max": live_max_subagents.map_or(Value::Null, n),
                         "held_until": held.map_or(Value::Null, n),
                     })
                 })
@@ -1821,5 +1827,38 @@ mod codex_routing_summary_tests {
         assert_eq!(snap["gemini_seats"]["gem-1"]["rpm"], json!(8));
         assert_eq!(snap["gemini_seats"]["gem-1"]["weight_tier"], json!(4));
         assert_eq!(snap["gemini_seats"]["gem-1"]["queue_depth"], json!(1));
+    }
+
+    #[test]
+    fn seat_snapshot_projects_live_subagent_counts_and_cap() {
+        let live = json!({
+            "pools": [],
+            "nodes": [
+                {
+                    "node_key": "claude_vm:vm-1",
+                    "node_type": "claude_vm",
+                    "node_id": "vm-1",
+                    "schedulable": true,
+                    "in_flight": 4,
+                    "active_sessions": 1,
+                    "max_sessions": 4,
+                    "max_concurrency": 8,
+                    "max_subagents_per_session": 3,
+                    "sessions": [
+                        {
+                            "session_id": "p1",
+                            "inflight": 1,
+                            "is_primary": true,
+                            "subagents_running": 3,
+                            "held_until_ms": null
+                        }
+                    ]
+                }
+            ]
+        });
+        let snap = seat_snapshot(Some(&live), 50.0);
+        let p1 = &snap["seats"]["vm-1"]["sessions"][0];
+        assert_eq!(p1["subagents_running"], json!(3));
+        assert_eq!(p1["subagents_max"], json!(3));
     }
 }

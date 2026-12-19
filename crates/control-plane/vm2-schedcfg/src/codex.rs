@@ -1486,17 +1486,33 @@ pub fn build_codex_node(
         256.0,
         fallback_max_sessions,
     );
-    let max_primary = optional_positive_int(coalesce(&[
-        prop(policy, "max_primary_sessions"),
-        prop(policy, "maxPrimarySessions"),
-        prop(v, "max_primary_sessions"),
-    ]))
+    let primary_ov_off = coalesce(&[
+        prop(policy, "maxPrimarySessionsOverride"),
+        prop(v, "max_primary_sessions_override"),
+    ]) == Some(&Value::Bool(false));
+    let max_primary = if primary_ov_off {
+        None
+    } else {
+        optional_positive_int(coalesce(&[
+            prop(policy, "max_primary_sessions"),
+            prop(policy, "maxPrimarySessions"),
+            prop(v, "max_primary_sessions"),
+        ]))
+    }
     .or(ctx.default_primary_sessions);
-    let raw_sub = coalesce(&[
-        prop(policy, "max_subagents_per_session"),
-        prop(policy, "maxSubagentsPerSession"),
-        prop(v, "max_subagents_per_session"),
-    ]);
+    let sub_ov_off = coalesce(&[
+        prop(policy, "maxSubagentsPerSessionOverride"),
+        prop(v, "max_subagents_per_session_override"),
+    ]) == Some(&Value::Bool(false));
+    let raw_sub = if sub_ov_off {
+        None
+    } else {
+        coalesce(&[
+            prop(policy, "max_subagents_per_session"),
+            prop(policy, "maxSubagentsPerSession"),
+            prop(v, "max_subagents_per_session"),
+        ])
+    };
     let max_subagents = if !is_nullish(raw_sub) && is_integer_number(raw_sub) {
         Some(to_number(raw_sub).max(0.0))
     } else {
@@ -2325,5 +2341,42 @@ mod codex_credits_tests {
         let (lvl, auto) = codex_schedule_level(&vm_stale, now, true, None);
         assert!(auto);
         assert_eq!(lvl, 5.0);
+    }
+
+    #[test]
+    fn codex_session_seat_overrides_respect_override_flags() {
+        let now = 1_800_000_000_000.0;
+        let input = crate::TopologyInput::default();
+        let routing_js = vm2_sched_helpers::slot::json_bridge::from_serde(&input.routing);
+        let ctx = SlotCtx {
+            routing: &input.routing,
+            routing_js: &routing_js,
+            env: &input.slot_env,
+            project_root: &input.project_root,
+            process_arch: "x86_64",
+            manifest_fs: input.manifest_fs.as_ref(),
+            health: None,
+            now,
+            reset_priority: true,
+            default_vm_conc: 4.0,
+            default_vm_rpm: None,
+            default_primary_sessions: Some(2.0),
+            default_subagents: Some(3.0),
+        };
+        let vm = json!({
+            "id": "cx-stale-ov",
+            "platform": "openai",
+            "codex_kernel": true,
+            "status": "running",
+            "policy": {
+                "maxPrimarySessionsOverride": false,
+                "maxPrimarySessions": 9,
+                "maxSubagentsPerSessionOverride": false,
+                "maxSubagentsPerSession": 8
+            }
+        });
+        let out = build_codex_node(&vm, None, 0, None, None, &ctx).expect("codex node");
+        assert_eq!(out.node["capacity"]["max_primary_sessions"], json!(2));
+        assert_eq!(out.node["capacity"]["max_subagents_per_session"], json!(3));
     }
 }

@@ -2523,6 +2523,7 @@ mod tests {
             max_sessions: 20,
             active_primary_sessions: 0,
             max_primary_sessions: 0,
+            max_subagents_per_session: 0,
             sessions: Vec::new(),
             session_queue_depth: 0,
             recent_rpm: 0,
