@@ -579,10 +579,10 @@ async fn handle_unified_http_inner(
     let inflight_token: Arc<dyn std::any::Any + Send + Sync> =
         Arc::clone(&inflight) as Arc<dyn std::any::Any + Send + Sync>;
     let failover = Arc::clone(&dp.failover);
-    let pre_commit_keepalive = keepalive_plan.is_some();
+    let pre_commit_keepalive = keepalive_plan.as_ref().map(|plan| plan.committed.clone());
     let exec = async move {
         failover
-            .execute_unified_with_options(
+            .execute_unified_with_keepalive(
                 u_ctx,
                 Some(ingress_started_at),
                 Some(req_deadline_std),
@@ -927,6 +927,8 @@ where
         _ = tokio::time::sleep(plan.delay) => {}
     }
     let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(32);
+    plan.committed
+        .store(true, std::sync::atomic::Ordering::Release);
     let _ = tx.try_send(plan.frame.clone());
     tokio::spawn(async move {
         let interval = plan.interval.max(std::time::Duration::from_millis(1));

@@ -1973,6 +1973,16 @@ pub(crate) fn resolve_live_effective_weight_tier(
         .clamp(1, 10)
 }
 
+pub(crate) fn audio_exclusion(pool: &PoolConfig, node: &BackendNodeConfig) -> ExcludedEntry {
+    ExcludedEntry {
+        pool_id: pool.id.clone(),
+        node: node.node_key.clone(),
+        reason: ExcludeReason::ModelUnsupported,
+        detail: crate::health::CODEX_AUDIO_UNSUPPORTED_SIGNATURE.to_owned(),
+        transient_ban: None,
+    }
+}
+
 /// Stage 0 filter that suppresses premature `probeOne` for cooldowns expiring within
 /// `suppress_short_probe_window_ms` so requests enter `RecoveryWaitable` queuing cleanly.
 #[allow(clippy::too_many_arguments)]
@@ -2189,6 +2199,19 @@ pub fn filter_members_detailed_with_recovery_window<'a>(
             })
             .or_else(|| snap.get_node_rt(&node.node_key).cloned())
             .or_else(|| nodes.get(&node.node_key).map(|r| Arc::clone(&r)));
+
+        // A capability mismatch must never enter the all-cooled probeOne path.
+        if req.input_audio
+            && node.node_type == NodeType::CodexVm
+            && node_rt
+                .as_ref()
+                .is_some_and(|rt| rt.inner.lock().audio_unsupported(&req.model, now_ms))
+        {
+            if collect_explain {
+                excluded.push(audio_exclusion(pool, node));
+            }
+            continue;
+        }
 
         let effective_weight_tier =
             resolve_live_effective_weight_tier(member, node, node_rt.as_deref(), now_ms);

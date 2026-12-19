@@ -168,6 +168,7 @@ use gateway_store::{
 use http::header::{CONTENT_TYPE, HeaderName, HeaderValue};
 use http::{HeaderMap, StatusCode};
 use scheduler_core::SchedulerEngine;
+use scheduler_core::health::CODEX_AUDIO_UNSUPPORTED_SIGNATURE;
 use scheduler_proto::{
     AcquireRequest, ApiKeyScope, ClientSystemPolicy, ErrorClass, FailureReport, HeartbeatRequest,
     ModelFamily, NodeKey, NodeTelemetryUpdate, NodeType, PoolBindingMode, PoolId, PromptMaskMode,
@@ -316,6 +317,24 @@ impl FailoverRunner {
         inflight_token: Option<Arc<dyn std::any::Any + Send + Sync>>,
         pre_commit_keepalive: bool,
     ) -> Result<UnifiedExecutionOutcome, GatewayError> {
+        self.execute_unified_with_keepalive(
+            ctx,
+            ingress_started_at,
+            ingress_deadline,
+            inflight_token,
+            pre_commit_keepalive.then(Arc::default),
+        )
+        .await
+    }
+
+    pub async fn execute_unified_with_keepalive(
+        &self,
+        ctx: UnifiedRequestContext,
+        ingress_started_at: Option<Instant>,
+        ingress_deadline: Option<Instant>,
+        inflight_token: Option<Arc<dyn std::any::Any + Send + Sync>>,
+        pre_commit_keepalive: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<UnifiedExecutionOutcome, GatewayError> {
         let started_at = Instant::now();
         let mut cancel_guard = ClientCancelDropGuard::new(
             Arc::clone(self.engine()),
@@ -353,7 +372,7 @@ impl FailoverRunner {
         ingress_started_at: Option<Instant>,
         ingress_deadline: Option<Instant>,
         inflight_token: Option<Arc<dyn std::any::Any + Send + Sync>>,
-        pre_commit_keepalive: bool,
+        pre_commit_keepalive: Option<Arc<std::sync::atomic::AtomicBool>>,
         cancel_state: &mut ClientCancelDropState,
     ) -> Result<UnifiedExecutionOutcome, GatewayError> {
         let inbound_proto = ctx.endpoint_kind.wire_protocol();
@@ -468,7 +487,7 @@ impl FailoverRunner {
                 started_at,
                 ingress_started_at,
                 ingress_deadline,
-                pre_commit_keepalive,
+                pre_commit_keepalive: pre_commit_keepalive.is_some(),
             })
             .await?
         {
@@ -579,6 +598,10 @@ impl FailoverRunner {
         let mut total_hops: usize = 0;
         let mut pinned_anthropic_cache_ttl: Option<ProtoCacheTtl> = None;
         let mut attempt_model_gated_nodes: Vec<NodeKey> = Vec::new();
+        let (input_body, _) =
+            gateway_proto::session_identity::unwrap_ws_response_envelope(inbound_body_json);
+        let input_audio = model_family == ModelFamily::Openai
+            && attempt_prep::request_contains_input_audio(input_body, inbound_proto);
         let acq_req_ctx = attempt_prep::AcquireRequestBuildCtx {
             ctx: &ctx,
             facts: &facts,
@@ -596,6 +619,7 @@ impl FailoverRunner {
             gemini_transport_override,
             inbound_body_json,
             has_previous_response_id,
+            input_audio,
             is_ephemeral_probe,
             has_stable_scheduler_session,
             codex_skip_session_gate,
@@ -631,7 +655,12 @@ impl FailoverRunner {
             )
         };
 
-        for attempt_idx in 1..=max_attempts {
+        let heartbeat_sent = || {
+            pre_commit_keepalive
+                .as_ref()
+                .is_some_and(|sent| sent.load(std::sync::atomic::Ordering::Acquire))
+        };
+        'attempts: for attempt_idx in 1..=max_attempts {
             if active_lease.is_none() && Instant::now() >= deadline {
                 let err = CanonicalStreamError {
                     code: CompactString::const_new("gateway_timeout"),
@@ -802,6 +831,27 @@ impl FailoverRunner {
                             started_at,
                             &sched_err,
                         );
+                        if input_audio
+                            && sched_err.explain().is_some_and(|e| {
+                                e.order.is_empty()
+                                    && e.excluded.iter().any(|entry| {
+                                        entry.detail == CODEX_AUDIO_UNSUPPORTED_SIGNATURE
+                                    })
+                            })
+                        {
+                            return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
+                                inbound_proto,
+                                &CanonicalStreamError {
+                                    code: "invalid_value".into(),
+                                    status: 400,
+                                    message:
+                                        "No available slot supports audio input for this model."
+                                            .into(),
+                                    retryable: false,
+                                    is_context_length_exceeded: false,
+                                },
+                            )));
+                        }
                         return Err(GatewayError::Schedule(sched_err));
                     }
                 }
@@ -1383,6 +1433,19 @@ impl FailoverRunner {
                     }
                 };
 
+                // The HTTP heartbeat may have committed while switch_to waited for a slot.
+                if hop_in_slot == 1
+                    && heartbeat_sent()
+                    && last_attempt_failure
+                        .as_ref()
+                        .and_then(|f| f.scheduler_signature.as_deref())
+                        == Some(CODEX_AUDIO_UNSUPPORTED_SIGNATURE)
+                {
+                    if let Some((guard, _)) = active_lease.take() {
+                        let _ = guard.release_aborted(None);
+                    }
+                    break 'attempts;
+                }
                 // Step 4: Strongly-typed PlatformBuilder::fill & Upstream Dispatch.
                 let dispatched = match tokio::time::timeout_at(
                     tokio::time::Instant::from_std(deadline),
@@ -2067,8 +2130,16 @@ impl FailoverRunner {
                         }
                     };
                     let mut cc_error = None;
+                    let mut audio_unsupported = false;
                     if let Ok(body) = serde_json::from_slice::<Value>(&err_bytes) {
                         diagnostics.observe_body(&body);
+                        audio_unsupported = input_audio
+                            && target_channel == TargetChannel::CodexOAuth
+                            && up_status == StatusCode::BAD_REQUEST
+                            && up_headers
+                                .get("x-kin-upstream-sent")
+                                .is_some_and(|v| v == "1")
+                            && failure_and_retry::is_codex_audio_unsupported(&body);
                         if let Some(identity) = cc_identity {
                             let root = body.as_object().and_then(|obj| identity.project(obj));
                             let nested = body
@@ -2461,7 +2532,9 @@ impl FailoverRunner {
                         class.retry_same_account = false;
                         class.reason = reason;
                     }
-                    if should_failover_header_or_body(&up_headers, Some(&err_text)) == Some(false) {
+                    let failover_veto =
+                        should_failover_header_or_body(&up_headers, Some(&err_text)) == Some(false);
+                    if failover_veto {
                         class.retryable = false;
                         class.retry_same_account = false;
                     }
@@ -2630,7 +2703,24 @@ impl FailoverRunner {
                     // to another node.
                     let account_model_unsupported =
                         is_codex_account_model_unsupported(target_channel, &canonical);
-                    if account_model_unsupported {
+                    if audio_unsupported {
+                        canonical.retryable = !failover_veto
+                            && !has_previous_response_id
+                            && active_lease
+                                .as_ref()
+                                .is_some_and(|(guard, _)| !guard.is_committed())
+                            && !heartbeat_sent()
+                            && effective_parent_session_id.is_none()
+                            && crate::codex_uds::extract_referenced_file_ids(input_body).is_empty()
+                            && extract_trailing_tool_result_call_ids(inbound_proto, input_body).1
+                                == 0
+                            && can_switch_next(distinct_nodes.len())
+                            && total_hops < max_attempts;
+                        canonical.message = "Audio input is not supported by this model.".into();
+                        canonical.code = "invalid_value".into();
+                        class.error_class = ErrorClass::Client4xx;
+                        class.retry_same_account = false;
+                    } else if account_model_unsupported {
                         canonical.retryable = true;
                     }
                     let raw_upstream_error_message = canonical.message.clone();
@@ -2668,6 +2758,7 @@ impl FailoverRunner {
                     if matches!(up_status.as_u16(), 400 | 403 | 422)
                         && !is_ctx_overflow
                         && !canonical.retryable
+                        && !audio_unsupported
                         && !skip_gap_refusal
                         && !is_auto_mode_classifier
                     {
@@ -2791,11 +2882,13 @@ impl FailoverRunner {
                             class.error_class
                         };
                     let pending = PendingAttemptFailure {
-                        scheduler_signature: account_model_unsupported.then(|| {
-                            CompactString::const_new(
-                                scheduler_core::health::ACCOUNT_MODEL_UNSUPPORTED_SIGNATURE,
-                            )
-                        }),
+                        scheduler_signature: if audio_unsupported {
+                            Some(CODEX_AUDIO_UNSUPPORTED_SIGNATURE.into())
+                        } else {
+                            account_model_unsupported.then(|| {
+                                scheduler_core::health::ACCOUNT_MODEL_UNSUPPORTED_SIGNATURE.into()
+                            })
+                        },
                         canonical: canonical.clone(),
                         error_class: failure_error_class,
                         retry_after_sec: class.retry_after_sec,
@@ -2862,11 +2955,13 @@ impl FailoverRunner {
                     {
                         UnifiedAttemptFailureAction::RetrySameSlot => continue,
                         UnifiedAttemptFailureAction::SwitchToNextNode => {
-                            if (is_upstream_model_gate_error(
-                                up_status.as_u16(),
-                                class.reason.as_str(),
-                                &err_text,
-                            ) || class.reason.as_str() == "gemini_model_unavailable")
+                            if (audio_unsupported
+                                || is_upstream_model_gate_error(
+                                    up_status.as_u16(),
+                                    class.reason.as_str(),
+                                    &err_text,
+                                )
+                                || class.reason.as_str() == "gemini_model_unavailable")
                                 && !attempt_model_gated_nodes.contains(&node.node_key)
                             {
                                 attempt_model_gated_nodes.push(node.node_key.clone());

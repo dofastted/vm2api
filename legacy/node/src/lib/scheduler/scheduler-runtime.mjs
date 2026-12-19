@@ -5235,6 +5235,7 @@ export class SchedulerRuntime {
       jev_downgrade_pool_id: jevDowngradePoolId,
       api_key_scope,
       model: dispatchModel,
+      ...(params.inputAudio === true || params.input_audio === true ? { input_audio: true } : {}),
       ...(quotaGroup ? { quota_group: quotaGroup } : {}),
       model_family: modelFamily,
       protocol: resolvedProtocol,

@@ -53,6 +53,7 @@ pub(super) struct AcquireRequestBuildCtx<'a> {
     pub(super) gemini_transport_override: Option<GeminiTransportOverride>,
     pub(super) inbound_body_json: &'a Value,
     pub(super) has_previous_response_id: bool,
+    pub(super) input_audio: bool,
     pub(super) is_ephemeral_probe: bool,
     pub(super) has_stable_scheduler_session: bool,
     pub(super) codex_skip_session_gate: bool,
@@ -968,6 +969,7 @@ impl FailoverRunner {
                 allowed_node_keys,
             },
             model: CompactString::from(acq.sched_model),
+            input_audio: acq.input_audio,
             model_family: acq.model_family,
             protocol: CompactString::from(acq.inbound_proto.as_str()),
             // On failover `switch_to` (`attempt_no > 1`), clear sticky `machine_id` so a bad/full
@@ -1010,4 +1012,30 @@ impl FailoverRunner {
             ),
         }
     }
+}
+
+pub(super) fn request_contains_input_audio(body: &Value, protocol: WireProtocol) -> bool {
+    let items = match protocol {
+        WireProtocol::OpenAiResponses => body.get("input"),
+        WireProtocol::OpenAiChat => body.get("messages"),
+        _ => return false,
+    };
+    let audio = |part: &Value| {
+        matches!(
+            part.get("type").and_then(Value::as_str),
+            Some("input_audio" | "audio_url" | "audio")
+        )
+    };
+    items.and_then(Value::as_array).is_some_and(|items| {
+        items.iter().any(|item| {
+            audio(item)
+                || (matches!(
+                    item.get("type").and_then(Value::as_str),
+                    None | Some("message")
+                ) && item
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .is_some_and(|parts| parts.iter().any(audio)))
+        })
+    })
 }

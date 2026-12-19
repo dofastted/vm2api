@@ -222,6 +222,27 @@ function codexPolicyBase({ status, code, message }) {
   }
 }
 
+export const CODEX_AUDIO_UNSUPPORTED = 'codex_audio_unsupported'
+
+function audioUnsupported(error) {
+  // HTTP errors embed the upstream body, WS validation errors retain the original fields.
+  const prefix = 'upstream status 400: '
+  if (error?.code === 'upstream_status' && typeof error.message === 'string' && error.message.startsWith(prefix)) {
+    try {
+      error = JSON.parse(error.message.slice(prefix.length))?.error
+    } catch {
+      return false
+    }
+  }
+  return (
+    error?.type === 'invalid_request_error' &&
+    error.code === 'invalid_value' &&
+    error.param === 'input' &&
+    typeof error.message === 'string' &&
+    /audio input is not supported by this model|this model does not support audio input\.?$/i.test(error.message.trim())
+  )
+}
+
 /**
  * Unified Codex failure classifier shared by main inference, /search, and /images.
  * Preserves legacy failover semantics, emits canonical FailureDecision + stateEffect,
@@ -229,7 +250,7 @@ function codexPolicyBase({ status, code, message }) {
  */
 export function classifyCodexFailure(
   result,
-  { now = Date.now(), allow402Failover = false, failoverAny5xx = false } = {},
+  { now = Date.now(), allow402Failover = false, failoverAny5xx = false, inputAudio = false } = {},
 ) {
   if (!result || result.ok === true) return null
   const status = Number(result.status) || 0
@@ -254,6 +275,22 @@ export function classifyCodexFailure(
       cooldownUntil: null,
       // No more failover after downstream commit. Keep the lease report valid for Rust ErrorClass.
       errorClass: 'unknown',
+    })
+  }
+
+  if (inputAudio && status === 400 && sent === '1' && !result.transportError && audioUnsupported(bodyErr)) {
+    const failoverable =
+      !/^(false|0)$/i.test(result.headers?.['x-should-failover']) &&
+      bodyErr.failoverable !== false &&
+      result.body.failoverable !== false
+    return attachFailureDecision({
+      ...base,
+      scope: 'model',
+      action: failoverable ? 'continue' : 'stop',
+      reason: CODEX_AUDIO_UNSUPPORTED,
+      cooldownUntil: null,
+      failoverable,
+      errorClass: 'client4xx',
     })
   }
 
