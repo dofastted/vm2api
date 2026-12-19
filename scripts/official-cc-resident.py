@@ -41,7 +41,7 @@ def build_argv() -> list[str]:
         "-e", f"LC_ALL={lang}",
         "-e", f"PATH={slot_home}/.local/bin:/usr/bin:/bin",
         "-e", "CLAUDE_CODE_HOST_REFRESH=1",
-        "-e", f"CLAUDE_CODE_VERSION={os.environ.get('KIN_CLI_VERSION', '2.1.296')}",
+        "-e", f"CLAUDE_CODE_VERSION={os.environ.get('KIN_CLI_VERSION', '2.1.348')}",
         "-e", "USER_TYPE=external",
         "-e", "KIN_OFFICIAL_CC=1",
         "-e", "CLAUDE_CODE_USE_BEDROCK=0",

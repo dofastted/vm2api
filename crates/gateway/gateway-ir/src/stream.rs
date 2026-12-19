@@ -311,6 +311,9 @@ pub struct CollectedFlatResponse {
     /// Anthropic `text.citations[]` keyed by position in `blocks`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub text_citations: BTreeMap<usize, Vec<Value>>,
+    /// Upstream Responses reasoning IDs keyed by position in `blocks`, including unsealed summaries.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub reasoning_item_ids: BTreeMap<usize, String>,
     /// Positions in `blocks` whose `FlatBlock::ToolCall` originated from an upstream `custom_tool_call`.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub custom_tool_blocks: BTreeSet<usize>,
@@ -322,6 +325,7 @@ pub struct CollectedFlatResponse {
 #[derive(Debug)]
 enum BlockAccumulator {
     Thinking {
+        item_id: Option<String>,
         text: String,
         has_text: bool,
         signature: Option<VendorSignature>,
@@ -343,6 +347,18 @@ enum BlockAccumulator {
         closed: bool,
     },
     Media(FlatMedia),
+}
+
+impl BlockAccumulator {
+    fn thinking() -> Self {
+        Self::Thinking {
+            item_id: None,
+            text: String::new(),
+            has_text: false,
+            signature: None,
+            sealed: None,
+        }
+    }
 }
 
 /// Deterministic event-to-response aggregator ensuring `stream=false` responses undergo the
@@ -399,26 +415,22 @@ impl FlatResultCollector {
                 }
                 self.role = role;
             }
-            FlatStreamEvent::ThinkingStart { index, .. } => {
-                self.slots
+            FlatStreamEvent::ThinkingStart { index, item_id } => {
+                let entry = self
+                    .slots
                     .entry(index)
-                    .or_insert(BlockAccumulator::Thinking {
-                        text: String::new(),
-                        has_text: false,
-                        signature: None,
-                        sealed: None,
-                    });
+                    .or_insert_with(BlockAccumulator::thinking);
+                if let BlockAccumulator::Thinking { item_id: id, .. } = entry
+                    && id.is_none()
+                {
+                    *id = item_id.filter(|id| !id.trim().is_empty());
+                }
             }
             FlatStreamEvent::ThinkingDelta { index, text } => {
                 let entry = self
                     .slots
                     .entry(index)
-                    .or_insert(BlockAccumulator::Thinking {
-                        text: String::new(),
-                        has_text: false,
-                        signature: None,
-                        sealed: None,
-                    });
+                    .or_insert_with(BlockAccumulator::thinking);
                 if let BlockAccumulator::Thinking {
                     text: buf,
                     has_text,
@@ -433,12 +445,7 @@ impl FlatResultCollector {
                 let entry = self
                     .slots
                     .entry(index)
-                    .or_insert(BlockAccumulator::Thinking {
-                        text: String::new(),
-                        has_text: false,
-                        signature: None,
-                        sealed: None,
-                    });
+                    .or_insert_with(BlockAccumulator::thinking);
                 if let BlockAccumulator::Thinking {
                     signature: sig_slot,
                     ..
@@ -455,12 +462,7 @@ impl FlatResultCollector {
                 let entry = self
                     .slots
                     .entry(index)
-                    .or_insert(BlockAccumulator::Thinking {
-                        text: String::new(),
-                        has_text: false,
-                        signature: None,
-                        sealed: None,
-                    });
+                    .or_insert_with(BlockAccumulator::thinking);
                 if let BlockAccumulator::Thinking {
                     sealed: sealed_slot,
                     ..
@@ -469,6 +471,7 @@ impl FlatResultCollector {
                     *sealed_slot = Some(sealed);
                 } else {
                     *entry = BlockAccumulator::Thinking {
+                        item_id: None,
                         text: String::new(),
                         has_text: false,
                         signature: None,
@@ -616,6 +619,7 @@ impl FlatResultCollector {
 
         let mut blocks = Vec::with_capacity(self.slots.len());
         let mut text_citations = BTreeMap::new();
+        let mut reasoning_item_ids = BTreeMap::new();
         let mut custom_tool_blocks = BTreeSet::new();
         let mut tool_namespaces = BTreeMap::new();
         let mut has_valid_tool_call = false;
@@ -623,11 +627,15 @@ impl FlatResultCollector {
         for (idx, slot) in self.slots {
             match slot {
                 BlockAccumulator::Thinking {
+                    item_id,
                     text,
                     has_text,
                     signature,
                     sealed,
                 } => {
+                    if let Some(id) = item_id {
+                        reasoning_item_ids.insert(blocks.len(), id);
+                    }
                     blocks.push(FlatBlock::Thinking {
                         text: has_text.then_some(text),
                         signature,
@@ -711,6 +719,7 @@ impl FlatResultCollector {
             usage_iterations: self.usage_iterations,
             safeguard_results: self.safeguard_results,
             text_citations,
+            reasoning_item_ids,
             custom_tool_blocks,
             tool_namespaces,
         })

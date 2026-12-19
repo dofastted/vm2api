@@ -33,6 +33,7 @@ SERVICE_NAME="vm2api"
 DEFAULT_PORT="${PORT:-8787}"
 TARGET_VERSION=""
 CRAG_TARGET_VERSION=""
+DEFAULT_CLAUDE_CODE_VERSION="2.1.348"
 ASSUME_YES=0
 NO_START=0
 SYNC_WRAP=1
@@ -969,7 +970,7 @@ fetch_file() {
 # 镜像安装：只落部署文件，不 clone 仓库，不在本机构建。
 fetch_release_files() {
   local tag="$1"
-  mkdir -p "${INSTALL_DIR}/deploy" "${INSTALL_DIR}/scripts" "${INSTALL_DIR}/legacy/scripts"
+  mkdir -p "${INSTALL_DIR}/deploy" "${INSTALL_DIR}/scripts" "${INSTALL_DIR}/legacy/scripts" "${INSTALL_DIR}/config"
   info "下载部署文件 ${tag} → ${INSTALL_DIR}"
   if [ -f "${INSTALL_DIR}/docker-compose.yml" ]; then
     fetch_file "$tag" docker-compose.yml "${INSTALL_DIR}/docker-compose.yml.upstream"
@@ -1000,6 +1001,7 @@ fetch_release_files() {
     fetch_file "$tag" scripts/migrate-sqlite-to-pg.mjs "${INSTALL_DIR}/scripts/migrate-sqlite-to-pg.mjs" 1
   fi
   fetch_file "$tag" deploy/payload.json "${INSTALL_DIR}/deploy/payload.json" 1
+  fetch_file "$tag" config/claude-code-spec.json "${INSTALL_DIR}/config/claude-code-spec.json" 1
   fetch_file "$tag" scripts/fetch-payload.mjs "${INSTALL_DIR}/scripts/fetch-payload.mjs" 1
   chmod +x "${INSTALL_DIR}/deploy/install.sh" "${INSTALL_DIR}/deploy/install-pg.sh" "${INSTALL_DIR}/deploy/replace-db-to-pg.sh" 2>/dev/null || true
   if [ "$HOST_ARCH" = arm64 ]; then
@@ -2894,6 +2896,77 @@ cmd_sync_crag_os() {
   sync_crag_debian13_os
 }
 
+read_spec_claude_version() {
+  local file="$1"
+  [ -f "$file" ] || return 1
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c '
+import json, sys
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    ver = str(data.get("claude_version") or "").strip()
+    if ver:
+        print(ver)
+except Exception:
+    sys.exit(1)
+' "$file" 2>/dev/null
+    return $?
+  fi
+  grep -m1 -oE '"claude_version"[[:space:]]*:[[:space:]]*"[0-9]+\.[0-9]+\.[0-9]+[^"]*"' "$file" 2>/dev/null \
+    | sed -E 's/.*"([0-9]+\.[0-9]+\.[0-9]+[^"]*)"/\1/'
+}
+
+# Keep Tier-2 share/crag/kernels/v2/protocol-spec.json aligned with the release's
+# config/claude-code-spec.json (monotonic: upgrades stale <= release specs such as
+# 2.1.337 -> 2.1.348, while preserving any strictly newer cloud-pushed spec).
+sync_crag_protocol_spec() {
+  local src="" tmp_src="" dest="${INSTALL_DIR}/share/crag/kernels/v2/protocol-spec.json"
+  local src_ver="" dst_ver="" tmp_dest=""
+  if [ -f "${INSTALL_DIR}/config/claude-code-spec.json" ]; then
+    src="${INSTALL_DIR}/config/claude-code-spec.json"
+  elif [ -f "${INSTALL_DIR}/src/config/claude-code-spec.json" ]; then
+    src="${INSTALL_DIR}/src/config/claude-code-spec.json"
+  elif [ "$(docker inspect --format '{{.State.Running}}' "$SERVICE_NAME" 2>/dev/null || true)" = true ]; then
+    tmp_src="$(mktemp "${INSTALL_DIR}/.claude-code-spec.XXXXXX")" || return 0
+    if docker exec "$SERVICE_NAME" cat /opt/vm2api/image-config/claude-code-spec.json > "$tmp_src" 2>/dev/null \
+      && [ -s "$tmp_src" ]; then
+      src="$tmp_src"
+    else
+      rm -f "$tmp_src"
+      return 0
+    fi
+  else
+    return 0
+  fi
+
+  src_ver="$(read_spec_claude_version "$src" || true)"
+  if [ -z "$src_ver" ]; then
+    [ -n "$tmp_src" ] && rm -f "$tmp_src"
+    return 0
+  fi
+
+  if [ -f "$dest" ]; then
+    dst_ver="$(read_spec_claude_version "$dest" || true)"
+    if [ -n "$dst_ver" ] && ! semver_ge "$src_ver" "$dst_ver"; then
+      [ -n "$tmp_src" ] && rm -f "$tmp_src"
+      return 0
+    fi
+    if cmp -s "$src" "$dest"; then
+      [ -n "$tmp_src" ] && rm -f "$tmp_src"
+      return 0
+    fi
+  fi
+
+  mkdir -p "$(dirname "$dest")"
+  tmp_dest="$(mktemp "${dest}.XXXXXX")" || { [ -n "$tmp_src" ] && rm -f "$tmp_src"; return 1; }
+  cp "$src" "$tmp_dest"
+  chmod 644 "$tmp_dest"
+  mv -f "$tmp_dest" "$dest"
+  [ -n "$tmp_src" ] && rm -f "$tmp_src"
+  ok "Claude Code 协议基线已对齐 ${src_ver} (${dest})"
+}
+
 cmd_update_crag() {
   need_root
   if [ "$NO_START" = 1 ]; then
@@ -2906,12 +2979,14 @@ cmd_update_crag() {
       docker exec "$SERVICE_NAME" test -f /opt/vm2api/scripts/update-crag.mjs >/dev/null 2>&1; then
       update_script=/opt/vm2api/scripts/update-crag.mjs
     fi
-    docker exec "$SERVICE_NAME" node "$update_script" /opt/vm2api "$CRAG_TARGET_VERSION"
+    docker exec "$SERVICE_NAME" node "$update_script" /opt/vm2api "$CRAG_TARGET_VERSION" || return $?
+    sync_crag_protocol_spec
     return
   fi
   local host_update_script="${INSTALL_DIR}/legacy/scripts/update-crag.mjs"
   [ -f "$host_update_script" ] || host_update_script="${INSTALL_DIR}/scripts/update-crag.mjs"
-  node "$host_update_script" "$INSTALL_DIR" "$CRAG_TARGET_VERSION"
+  node "$host_update_script" "$INSTALL_DIR" "$CRAG_TARGET_VERSION" || return $?
+  sync_crag_protocol_spec
 }
 
 update_default_crag() {
@@ -2926,7 +3001,10 @@ update_default_crag() {
   # still reports the failure.
   sync_crag_debian13_os ||
     warn "crag-debian13 OS 资产同步失败：在同步完成前 KVM 槽位无法启动，请稍后运行 install.sh crag-os-sync 重试"
-  info "获取 CRAG ${CRAG_TARGET_VERSION:-最新正式版}（保留槽位内核选择）"
+  local aligned_cc
+  aligned_cc="$(read_spec_claude_version "${INSTALL_DIR}/config/claude-code-spec.json" || true)"
+  aligned_cc="${aligned_cc:-$DEFAULT_CLAUDE_CODE_VERSION}"
+  info "获取 CRAG ${CRAG_TARGET_VERSION:-最新正式版}（对齐 Claude Code ${aligned_cc}，保留槽位内核选择）"
   cmd_update_crag
 }
 
@@ -3385,6 +3463,11 @@ cmd_status() {
   fi
   if [ -f "${INSTALL_DIR}/.env" ] && [ -n "$(env_get VM2API_DB_DRIVER)" ]; then
     echo "数据库:  $(env_get VM2API_DB_DRIVER)"
+  fi
+  local cc_spec_ver=""
+  cc_spec_ver="$(read_spec_claude_version "${INSTALL_DIR}/share/crag/kernels/v2/protocol-spec.json" || read_spec_claude_version "${INSTALL_DIR}/config/claude-code-spec.json" || true)"
+  if [ -n "$cc_spec_ver" ]; then
+    echo "Claude:  ${cc_spec_ver}"
   fi
   if command -v docker >/dev/null 2>&1; then
     docker ps --filter "name=${SERVICE_NAME}" --format '容器:    {{.Names}}  {{.Status}}' || true

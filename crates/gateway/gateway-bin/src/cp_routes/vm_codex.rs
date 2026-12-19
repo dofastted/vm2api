@@ -911,9 +911,11 @@ fn mirror_refreshed_codex_metadata_to(
                 ] {
                     codex.remove(key);
                 }
+                // The summary falls back to the top-level email: it is the old account's too.
                 for key in [
                     "codex_extra", "codex_usage", "codex_credits", "reset_credits",
-                    "temp_unschedulable_until", "temp_unschedulable_reason",
+                    "temp_unschedulable_until", "temp_unschedulable_reason", "email",
+                    "plan_type", "chatgpt_plan_type",
                 ] {
                     rec.remove(key);
                 }
@@ -1276,18 +1278,18 @@ fn patch_vm_quota_record(
             );
             written = merged.applied.contains(&true);
             if !written {
-                if !merged.credits_clock_changed {
+                if !merged.future_clock_changed {
                     return Patch::Skip;
                 }
                 // A higher producer stamp can tie the held field after clamping. Record only
                 // its ordering information, without refreshing usage or clearing an error.
-                let key = vm2_schedcfg::codex_quota_record::CREDITS_FUTURE_KEY;
-                let mut extra = match codex.get("extra") {
-                    Some(JsValue::Object(o)) => o.clone(),
-                    _ => JsObject::new(),
-                };
-                extra.set(key, from_serde(&merged.extra[key]));
-                codex.set("extra", JsValue::Object(extra));
+                let mut extra = codex_val
+                    .get("extra")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                vm2_schedcfg::codex_quota_record::copy_future_clocks(&mut extra, &merged.extra);
+                codex.set("extra", from_serde(&Value::Object(extra)));
                 rec.set("codex", JsValue::Object(codex));
                 return Patch::Mutated;
             }
@@ -1422,7 +1424,8 @@ pub(crate) fn persist_probe_answer_for_test(
 /// from older mixed rows without transferring the previous owner's limits or errors.
 pub(crate) fn prepare_codex_runtime_row(row: &mut CodexSlotRuntimeRecord, owner: Option<&str>) {
     use vm2_schedcfg::codex_quota_record::{
-        ACCOUNT_KEY, identify_runtime_extra, is_window_key, runtime_metadata_matches,
+        ACCOUNT_KEY, REFRESH_ERROR_ACCOUNT_KEY, identify_runtime_extra, is_window_key,
+        runtime_metadata_matches,
     };
     if !row.extra.is_object() {
         row.extra = json!({});
@@ -1438,6 +1441,12 @@ pub(crate) fn prepare_codex_runtime_row(row: &mut CodexSlotRuntimeRecord, owner:
         extra: json!({}),
         ..Default::default()
     };
+    // An error recorded for this very account stays with it.
+    let own_error = row.extra[REFRESH_ERROR_ACCOUNT_KEY].as_str() == owner;
+    if own_error {
+        clean.refresh_error = row.refresh_error.take();
+        clean.refresh_error_at = row.refresh_error_at.take();
+    }
     if row.extra[ACCOUNT_KEY].as_str() == owner {
         if let Some(extra) = row.extra.as_object_mut() {
             extra.retain(|key, _| is_window_key(key));
@@ -1448,6 +1457,9 @@ pub(crate) fn prepare_codex_runtime_row(row: &mut CodexSlotRuntimeRecord, owner:
         clean.used_7d_pct = row.used_7d_pct;
         clean.reset_5h_at = row.reset_5h_at.take();
         clean.reset_7d_at = row.reset_7d_at.take();
+    }
+    if own_error {
+        clean.extra[REFRESH_ERROR_ACCOUNT_KEY] = json!(owner);
     }
     *row = clean;
 }
@@ -1485,9 +1497,10 @@ fn probe_runtime_record(
     if !merged.applied.contains(&true)
         && let Some(mut row) = existing
     {
-        if merged.credits_clock_changed {
-            let key = vm2_schedcfg::codex_quota_record::CREDITS_FUTURE_KEY;
-            row.extra[key] = merged.extra[key].clone();
+        if merged.future_clock_changed
+            && let Some(extra) = row.extra.as_object_mut()
+        {
+            vm2_schedcfg::codex_quota_record::copy_future_clocks(extra, &merged.extra);
         }
         return row;
     }
@@ -1655,10 +1668,19 @@ async fn persist_quota_snapshot_and_runtime(
     cp.notify_topology_resync("openai_quota_updated", &["codex_slot_runtime", "vms"]);
 }
 
+/// The account key (`account_session_key`) of a vm.json record's ChatGPT account.
+pub(crate) fn codex_record_account(rec: &JsObject) -> Option<String> {
+    vm2_schedcfg::codex::codex_chatgpt_account_session_key(&json!({
+        "codex": rec.get("codex").map(to_serde).unwrap_or(Value::Null)
+    }))
+}
+
 async fn mark_refresh_error(cp: &CpRoutesState, vm_id: &str, code: &str) {
     let now_iso = CpRoutesState::now_iso();
     let is_revoked = code == "oauth_revoked";
+    let mut account = None;
     let _ = cp.vm_store.patch(vm_id, |rec| {
+        account = codex_record_account(rec);
         rec.set("refresh_error", JsValue::String(code.to_owned()));
         let mut codex = match rec.get("codex") {
             Some(JsValue::Object(o)) => o.clone(),
@@ -1691,7 +1713,7 @@ async fn mark_refresh_error(cp: &CpRoutesState, vm_id: &str, code: &str) {
     match cp
         .vm2_store
         .codex_slot_runtime()
-        .set_refresh_error(vm_id, code, &now_iso)
+        .set_refresh_error(vm_id, code, &now_iso, account.as_deref())
         .await
     {
         Ok(committed) => {
@@ -3613,6 +3635,57 @@ mod tests {
             Some(("refresh_failed".to_owned(), 502))
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #4663 review P2-2: a refresh that switches the account and carries only the new account
+    /// ID leaves neither the nested nor the top-level email (or plan) of the old account.
+    #[test]
+    fn switch_mirror_drops_the_old_top_level_identity() {
+        use base64::Engine as _;
+        let root = std::env::temp_dir().join(format!("codex-mirror-switch-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("vms")).unwrap();
+        let store = vm2_slot::vm_file::VmStore::new(
+            root.to_string_lossy().into_owned(),
+            std::sync::Arc::new(vm2_slot::util::FixedClock(1_800_000_000_000)),
+        );
+        let old = json!({
+            "id": "vm-test", "platform": "openai", "status": "running",
+            "email": "fake-b@example.invalid", "plan_type": "fake-plan",
+            "codex": {"chatgpt_account_id": "fake-b", "email": "fake-b@example.invalid",
+                      "chatgpt_plan_type": "fake-plan"}
+        });
+        std::fs::write(
+            root.join("vms/vm-test.json"),
+            serde_json::to_vec(&old).unwrap(),
+        )
+        .unwrap();
+        let claims = json!({"https://api.openai.com/auth": {"chatgpt_account_id": "fake-a"}});
+        let b = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&claims).unwrap());
+        let outcome = RefreshOutcome {
+            access_token: format!("h.{b}.s"),
+            refresh_token: String::new(),
+            id_token: String::new(),
+            expires_at: 0,
+        };
+        mirror_refreshed_codex_metadata_to(&store, None, "vm-test", &outcome);
+        let vm = to_serde(&JsValue::Object(store.read("vm-test").unwrap().unwrap()));
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(vm["codex"]["chatgpt_account_id"], "fake-a");
+        for path in [
+            "/email",
+            "/plan_type",
+            "/codex/email",
+            "/codex/chatgpt_plan_type",
+        ] {
+            assert!(vm.pointer(path).is_none(), "{path} kept: {vm}");
+        }
+        let summary = vm2_schedcfg::list_vms(std::slice::from_ref(&vm), &json!({}), 0.0);
+        assert!(
+            summary[0]["email"].is_null(),
+            "summary email {}",
+            summary[0]["email"]
+        );
     }
 
     #[test]

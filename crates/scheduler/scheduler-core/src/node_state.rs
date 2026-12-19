@@ -349,6 +349,9 @@ pub struct NodeMutable {
     /// The last future sample time clamped per field (`codex_quota::FutureClamp`): the same
     /// skewed reading re-sent keeps the time it got the first time.
     pub quota_future_clamps: [Option<FutureClamp>; 5],
+    /// Whether the field's `quota_reading_sampled_ms` came from a passive traffic frame this node
+    /// observed itself (a persisted seed does not replace it on a tie).
+    pub quota_reading_passive: [bool; 5],
     pub host_memory_pressure: bool,
     pub new_sessions_blocked: bool,
     pub daily_sessions_used: u32,
@@ -505,6 +508,7 @@ impl Default for NodeMutable {
             quota_samples: [None; 2],
             quota_reading_sampled_ms: [None; 5],
             quota_future_clamps: [None; 5],
+            quota_reading_passive: [false; 5],
             host_memory_pressure: false,
             new_sessions_blocked: false,
             daily_sessions_used: 0,
@@ -1296,6 +1300,7 @@ impl NodeMutable {
                 }
                 if let Some(at) = cp_credits_at {
                     self.quota_reading_sampled_ms[2] = Some(at);
+                    self.quota_reading_passive[2] = false;
                     if self.codex_credits_expires_at_ms.is_some() {
                         self.codex_credits_expires_at_ms =
                             Some(at.saturating_add(scheduler_proto::CODEX_CREDITS_TTL_MS));
@@ -1787,6 +1792,7 @@ impl NodeRuntimeState {
                 st.quota_samples = [None; 2];
                 st.quota_reading_sampled_ms = [None; 5];
                 st.quota_future_clamps = [None; 5];
+                st.quota_reading_passive = [false; 5];
             }
             if switched {
                 st.quota_util_5h_pct = 0.0;
@@ -1831,7 +1837,13 @@ impl NodeRuntimeState {
             scheduler_proto::codex_quota::SampleOrder::Timestamp
         };
         if codex && official {
-            FutureClamp::restore(&mut st.quota_future_clamps[2], upd.codex_credits_future);
+            for (memo, stored) in st
+                .quota_future_clamps
+                .iter_mut()
+                .zip(upd.codex_quota_future)
+            {
+                FutureClamp::restore(memo, stored);
+            }
         }
         let mut skip = [false; 5];
         for (i, stamp) in stamps.iter_mut().enumerate() {
@@ -1850,12 +1862,20 @@ impl NodeRuntimeState {
             } else {
                 FutureClamp::apply(&mut st.quota_future_clamps[i], raw, now_ms)
             };
-            if codex && !order.accepts(Some(at), st.quota_reading_sampled_ms[i], now_ms) {
+            // A cold start picks the committed reading on a tie, so the seed replaces a held
+            // official copy of the same time; it never replaces this node's own passive frame.
+            let field_order = if upd.codex_persisted_seed && !st.quota_reading_passive[i] {
+                scheduler_proto::codex_quota::SampleOrder::PassiveFrame
+            } else {
+                order
+            };
+            if codex && !field_order.accepts(Some(at), st.quota_reading_sampled_ms[i], now_ms) {
                 skip[i] = true;
                 continue;
             }
             *stamp = Some(at);
             st.quota_reading_sampled_ms[i] = Some(at);
+            st.quota_reading_passive[i] = passive;
         }
         let mut trimmed;
         let upd = if skip.contains(&true) {

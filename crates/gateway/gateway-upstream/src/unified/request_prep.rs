@@ -318,67 +318,6 @@ pub fn classify_model_family_and_virtual_pool(
     None
 }
 
-pub(super) fn pool_is_gemini_oauth_scoped(routing_raw: &Value, pool_id: &str) -> bool {
-    if pool_id.is_empty() {
-        return false;
-    }
-    if pool_id == "__virtual_gemini__" {
-        return true;
-    }
-    let check_entry = |entry: &Value| -> bool {
-        if entry
-            .get("group_type")
-            .or_else(|| entry.get("platform"))
-            .and_then(Value::as_str)
-            .is_some_and(|g| g.trim().eq_ignore_ascii_case("gemini"))
-        {
-            return true;
-        }
-        let has_gemini_envs = entry
-            .get("gemini_env_ids")
-            .or_else(|| entry.get("allowed_gemini_envs"))
-            .and_then(Value::as_array)
-            .is_some_and(|a| !a.is_empty());
-        let has_vms = entry
-            .get("vm_ids")
-            .or_else(|| entry.get("allowed_vms"))
-            .and_then(Value::as_array)
-            .is_some_and(|a| !a.is_empty());
-        has_gemini_envs && !has_vms
-    };
-    match routing_raw.get("pools") {
-        Some(Value::Array(arr)) => arr.iter().any(|p| {
-            p.get("id").and_then(Value::as_str).unwrap_or("") == pool_id && check_entry(p)
-        }),
-        Some(Value::Object(map)) => map.get(pool_id).is_some_and(check_entry),
-        _ => false,
-    }
-}
-
-pub(super) fn is_gemini_oauth_scoped_request(
-    api_key: &ApiKeyAuthRecord,
-    explicit_pool_id: Option<&str>,
-    routing_raw: &Value,
-) -> bool {
-    if api_key.effective_category() == "api" {
-        return false;
-    }
-    if api_key.effective_group_type() == "gemini" {
-        return true;
-    }
-    if let Some(pid) = explicit_pool_id {
-        if pool_is_gemini_oauth_scoped(routing_raw, pid) {
-            return true;
-        }
-    }
-    if api_key.allowed_pool_ids.len() == 1
-        && pool_is_gemini_oauth_scoped(routing_raw, api_key.allowed_pool_ids[0].as_str())
-    {
-        return true;
-    }
-    false
-}
-
 pub(super) fn push_unique_node_key(keys: &mut Vec<NodeKey>, nk: NodeKey) {
     if !keys.contains(&nk) {
         keys.push(nk);
@@ -444,6 +383,82 @@ pub(super) fn effective_target_model_family(
         WireProtocol::OpenAiChat | WireProtocol::OpenAiResponses => ModelFamily::Openai,
         WireProtocol::Gemini => ModelFamily::Gemini,
     })
+}
+
+fn member_supports_model_family(
+    snap: &scheduler_core::snapshot::IndexedSnapshot,
+    member: &scheduler_proto::PoolMemberConfig,
+    want_family: ModelFamily,
+    fleet_store: &dyn FleetSnapshotStore,
+) -> bool {
+    if !member.enabled {
+        return false;
+    }
+    match member.node_type {
+        NodeType::ClaudeVm => want_family == ModelFamily::Claude,
+        NodeType::CodexVm => want_family == ModelFamily::Openai,
+        NodeType::GeminiEnv => want_family == ModelFamily::Gemini,
+        NodeType::ApiEndpoint => {
+            if let Some(node) = snap.get_node(member.node_key.as_str()) {
+                if let Some(proto) = node.protocol.as_deref() {
+                    if let Some(fam) = api_endpoint_protocol_family(proto) {
+                        return fam == want_family;
+                    }
+                }
+                return match node.provider {
+                    scheduler_proto::Provider::Anthropic => want_family == ModelFamily::Claude,
+                    scheduler_proto::Provider::Openai => want_family == ModelFamily::Openai,
+                    scheduler_proto::Provider::Google => want_family == ModelFamily::Gemini,
+                    scheduler_proto::Provider::ApiCustom => true,
+                };
+            }
+            fleet_store
+                .get_api_endpoint(member.node_id.as_str())
+                .is_some_and(|ep| {
+                    api_endpoint_protocol_family(ep.protocol.as_str()) == Some(want_family)
+                })
+        }
+    }
+}
+
+/// Returns `true` when `start_pool` or any authorized fallback pool in its chain (max depth 3,
+/// matching `SchedulerEngine::plan_and_reserve_holding_gate`) contains at least one enabled member
+/// capable of serving `want_family`.
+pub(super) fn pool_chain_supports_model_family(
+    snap: &scheduler_core::snapshot::IndexedSnapshot,
+    start_pool: &scheduler_proto::PoolConfig,
+    scope: &scheduler_proto::ApiKeyScope,
+    want_family: ModelFamily,
+    fleet_store: &dyn FleetSnapshotStore,
+) -> bool {
+    if want_family == ModelFamily::Other {
+        return true;
+    }
+    let mut visited: Vec<&str> = Vec::with_capacity(3);
+    let mut cur = start_pool;
+    loop {
+        visited.push(cur.id.as_str());
+        if cur
+            .members
+            .iter()
+            .any(|m| member_supports_model_family(snap, m, want_family, fleet_store))
+        {
+            return true;
+        }
+        let Some(next_id) = cur.fallback_pool_id.as_deref() else {
+            return false;
+        };
+        if visited.len() >= 3 || visited.contains(&next_id) {
+            return false;
+        }
+        let Ok(next_pool) = snap.resolve_authorized_pool(next_id, scope) else {
+            return false;
+        };
+        if !snap.fallback_prompt_allowed(cur, next_pool) {
+            return false;
+        }
+        cur = next_pool;
+    }
 }
 
 pub(super) fn api_endpoint_matches_request(
@@ -1020,24 +1035,22 @@ pub(super) fn estimate_anthropic_large_cold(
     }
 }
 
-/// Request-scoped model family classifier (#70 B2 fix):
-/// Unprefixed 3P `claude-*` / `gpt-*` models ONLY route into `GeminiEnv` when the caller's
-/// `api_key.group_type == "gemini"` or the request is explicitly bound to a Gemini OAuth pool;
-/// otherwise model names strictly govern family selection regardless of inbound wire protocol!
+/// Request-scoped model family classifier:
+/// Model names strictly govern family selection regardless of inbound wire protocol or API key
+/// `group_type`. Explicit Antigravity 3P models (`anti-claude-*`, `ag-gpt-*`, `ag-*`,
+/// `nano-banana-*`) already classify as `(ModelFamily::Gemini, "__virtual_gemini__")` inside
+/// `classify_model_family_and_virtual_pool`, whereas bare `claude-*` and `gpt-*` / `codex*` /
+/// `o1`/`o3`/`o4` MUST NEVER silently redirect into `__virtual_gemini__` on `group_type == "gemini"`
+/// keys (they must keep their true family so `group_type` / pool checks reject mismatches with 403
+/// and `strict_pool` OpenAI pools with stale `group_type == "gemini"` still match `codex_vm` nodes).
 pub fn classify_model_family_for_request(
     endpoint_kind: &InboundEndpointKind,
     model: &str,
-    api_key: &ApiKeyAuthRecord,
-    explicit_pool_id: Option<&str>,
-    routing_raw: &Value,
+    _api_key: &ApiKeyAuthRecord,
+    _explicit_pool_id: Option<&str>,
+    _routing_raw: &Value,
 ) -> Option<(ModelFamily, &'static str)> {
-    let base = classify_model_family_and_virtual_pool(endpoint_kind, model)?;
-    if base.0 == ModelFamily::Openai
-        && is_gemini_oauth_scoped_request(api_key, explicit_pool_id, routing_raw)
-    {
-        return Some((ModelFamily::Gemini, "__virtual_gemini__"));
-    }
-    Some(base)
+    classify_model_family_and_virtual_pool(endpoint_kind, model)
 }
 
 pub fn build_redactor_from_routing(routing: &Value) -> (bool, NativeRedactor) {

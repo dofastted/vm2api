@@ -44,6 +44,7 @@ pub mod terminal;
 pub mod terminal_ws;
 pub mod testchat;
 pub mod usage_probe;
+pub mod validation_probe;
 pub mod view;
 
 pub use answer::PanelAnswer;

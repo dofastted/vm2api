@@ -3309,7 +3309,7 @@ pub struct GeminiUpstreamEventDecoder {
     next_block_index: u32,
     active_thinking_idx: Option<u32>,
     active_text_idx: Option<u32>,
-    tool_call_seq: u32,
+    ids: gateway_proto::wire::ResponseIds,
     saw_tool_call: bool,
     saw_finish_reason: bool,
     saw_terminal_error: bool,
@@ -3816,16 +3816,13 @@ impl GeminiUpstreamEventDecoder {
             }
 
             let idx = self.alloc_block_index();
-            self.tool_call_seq += 1;
             let raw_id = fc
                 .get("id")
                 .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let mut call_id = match raw_id {
-                Some(id) => id.to_owned(),
-                None => format!("call_gem_{}_{idx}", self.tool_call_seq),
-            };
+                .filter(|s| !s.trim().is_empty());
+            let mut call_id = self
+                .ids
+                .resolve(raw_id.unwrap_or_default(), "call_", idx as usize);
             let mut observed_call_id = call_id.clone();
             if let Some(ref map) = self.id_map {
                 let from_table = map.to_client_tool_id(&call_id);

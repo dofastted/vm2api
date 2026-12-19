@@ -180,9 +180,16 @@ pub struct NodeTelemetryUpdate {
     /// `quota_sampled_at_ms`; a control-plane tick without it keeps the expiry comparison.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_credits_sampled_at_ms: Option<u64>,
-    /// Local restart/promotion seed only. The producer clock never determines the credits TTL.
+    /// Local restart/promotion seed only: the persisted per-field future high-water marks
+    /// (indexed by `QuotaField`). The producer clock never determines a field's order or TTL.
     #[serde(skip)]
-    pub codex_credits_future: Option<crate::codex_quota::FutureClamp>,
+    pub codex_quota_future: [Option<crate::codex_quota::FutureClamp>; 5],
+    /// Local restart/promotion seed only: the update re-enters the committed reading (vm.json and
+    /// the runtime row). At an equal sample time it replaces a held official copy, as a cold
+    /// start would pick it, but never a passive frame this node took itself and may not have
+    /// flushed yet.
+    #[serde(skip)]
+    pub codex_persisted_seed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_memory_pressure: Option<bool>,
     /// 238 exhaustion_guard `continuing` band: only sessions already pinned to

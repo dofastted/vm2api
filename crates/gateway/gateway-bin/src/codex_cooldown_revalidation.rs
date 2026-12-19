@@ -351,14 +351,15 @@ fn push_fresh_quota_sample(
     node_key: NodeKey,
     sample: &QuotaSample,
 ) -> bool {
-    push_quota_sample(engine, node_key, sample, None)
+    push_quota_sample(engine, node_key, sample, [None; 5], false)
 }
 
 fn push_quota_sample(
     engine: &SchedulerEngine,
     node_key: NodeKey,
     sample: &QuotaSample,
-    credits_future: Option<scheduler_proto::codex_quota::FutureClamp>,
+    future: [Option<scheduler_proto::codex_quota::FutureClamp>; 5],
+    persisted_seed: bool,
 ) -> bool {
     // Not owned by the Rust dataplane: the control-plane telemetry carries the dynamic Codex
     // quota itself, a second writer would only race it.
@@ -368,7 +369,8 @@ fn push_quota_sample(
     let Some(mut update) = quota_telemetry_from_sample(node_key, sample) else {
         return false;
     };
-    update.codex_credits_future = credits_future;
+    update.codex_quota_future = future;
+    update.codex_persisted_seed = persisted_seed;
     let source = TelemetrySource::DataPlane;
     engine
         .update_telemetry_from(
@@ -508,7 +510,7 @@ pub(crate) fn seed_scheduler_from_codex_slots(
         let node_key = NodeKey::from(format!("{CODEX_NODE_TYPE}:{vm_id}"));
         let mut accepted = false;
         for sample in &samples {
-            accepted |= push_quota_sample(engine, node_key.clone(), sample, picked.credits_future);
+            accepted |= push_quota_sample(engine, node_key.clone(), sample, picked.future, true);
         }
         if accepted {
             seeded += 1;

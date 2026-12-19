@@ -451,6 +451,20 @@ impl ControlPlaneRuntime {
                 Arc::clone(&wired.price_catalog),
             ))),
         );
+        // The embedded panel reads this process's live requests even without Redis.
+        let logs = Arc::clone(&wired.store.logs);
+        usage_deps
+            .live
+            .gateway_inflight
+            .get_or_init(|| Box::new(move || logs.panel_inflight()));
+        let live = Arc::downgrade(&usage_deps.live);
+        wired.store.logs.panel_recent.get_or_init(|| {
+            Box::new(move |id, summary, at| {
+                if let Some(live) = live.upgrade() {
+                    live.finish(id, Some(summary), at as i64);
+                }
+            })
+        });
         {
             let sup_for_metrics = Arc::clone(&codex_supervisor);
             *usage_deps.codex_metrics.write() =

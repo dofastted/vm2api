@@ -8,8 +8,8 @@ use vm2_slot::jscompat_local::path as jspath;
 use vm2_slot::json_bridge::from_serde;
 use vm2_slot::kind::ModeOpts;
 
-/// `CRAG_CLAUDE_VERSION` (`CLAUDE_CODE_SPEC_VERSION || '2.1.337'`).
-pub const DEFAULT_CRAG_CLAUDE_VERSION: &str = "2.1.337";
+/// `CRAG_CLAUDE_VERSION` (`CLAUDE_CODE_SPEC_VERSION || '2.1.348'`).
+pub const DEFAULT_CRAG_CLAUDE_VERSION: &str = "2.1.348";
 
 fn js(vm: &Value) -> JsValue {
     from_serde(vm)
