@@ -342,6 +342,20 @@
   animation: vm-row-detail-in 160ms var(--ease-out-expo) both;
 }
 
+@keyframes log-row-enter {
+  from {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+.animate-log-row-enter {
+  animation: log-row-enter 180ms var(--ease-out-expo) both;
+}
+
 .prompt-sliding-thumb {
   transition: none;
 }
@@ -375,6 +389,9 @@
   .animate-prompt-json-in,
   .animate-vm-row-detail-in {
     animation: none;
+  }
+  .animate-log-row-enter {
+    animation: none !important;
   }
   .prompt-sliding-thumb,
   .prompt-sliding-thumb[data-animate='true'],
