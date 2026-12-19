@@ -1,0 +1,583 @@
+//! Static eligibility shared by the image catalog, key validation and inference planning.
+use super::codex_vm_is_free_plan;
+use crate::proxy::GatewayDataPlane;
+use axum::Json;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use compact_str::CompactString;
+use gateway_ir::{
+    IMAGE_MODELS, ImageModelSpec, ImageOperation, ImageProvider, resolve_image_model,
+};
+use gateway_store::{ApiKeyAuthRecord, KeyMode};
+use scheduler_core::admission::{
+    PLATFORM_OWNER_SENTINEL, image_free_plan, image_member_matches, image_pool_supports_family,
+    image_rules_match,
+};
+use scheduler_core::snapshot::IndexedSnapshot;
+use scheduler_proto::{ModelFamily, NodeKey, NodeType, PoolId, ProviderScope};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ImageRouteError {
+    InvalidHeader,
+    PoolDenied,
+    PoolModelMismatch,
+    ModelDenied,
+    Free,
+    Unavailable,
+    PolicyConflict,
+    PolicyUnavailable,
+}
+
+impl IntoResponse for ImageRouteError {
+    fn into_response(self) -> Response {
+        let (status, code) = match self {
+            Self::InvalidHeader => (StatusCode::BAD_REQUEST, "invalid_pool_header"),
+            Self::PoolDenied => (StatusCode::FORBIDDEN, "image_pool_not_allowed"),
+            Self::ModelDenied => (StatusCode::FORBIDDEN, "model_not_allowed"),
+            Self::Free => (StatusCode::FORBIDDEN, "image_generation_unavailable"),
+            Self::Unavailable | Self::PoolModelMismatch => {
+                (StatusCode::SERVICE_UNAVAILABLE, "image_route_unavailable")
+            }
+            Self::PolicyConflict => (StatusCode::FORBIDDEN, "image_policy_conflict"),
+            Self::PolicyUnavailable => {
+                (StatusCode::SERVICE_UNAVAILABLE, "image_policy_unavailable")
+            }
+        };
+        (status, Json(json!({"error":{"code":code,"message":code}}))).into_response()
+    }
+}
+
+pub(super) fn requested_image_pool<'a>(
+    key: &ApiKeyAuthRecord,
+    headers: &'a HeaderMap,
+) -> Result<Option<&'a str>, ImageRouteError> {
+    let mut values = headers.get_all("x-vm2api-pool").iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    let id = value.to_str().map_err(|_| ImageRouteError::InvalidHeader)?;
+    if values.next().is_some() || !vm2_panel::handlers::keyscope::valid_image_pool_id(id) {
+        return Err(ImageRouteError::InvalidHeader);
+    }
+    if !key.allowed_pool_ids.iter().any(|p| p == id) {
+        return Err(ImageRouteError::PoolDenied);
+    }
+    Ok(Some(id))
+}
+
+#[derive(Default)]
+struct ImageNode {
+    free: bool,
+    fleet_models: Vec<CompactString>,
+    live_models: Vec<CompactString>,
+    capabilities: BTreeMap<String, bool>,
+}
+
+pub(super) struct ImageSnapshot {
+    config: Arc<IndexedSnapshot>,
+    nodes: HashMap<NodeKey, ImageNode>,
+    disabled: HashSet<&'static str>,
+    requested: Option<PoolId>,
+}
+
+fn disabled_models(
+    policy: Option<Value>,
+    provider: ImageProvider,
+) -> Result<HashSet<&'static str>, ImageRouteError> {
+    let mut disabled = HashSet::new();
+    let Some(doc) = policy else {
+        return Ok(disabled);
+    };
+    let section = match provider {
+        ImageProvider::Openai => "image_tools",
+        ImageProvider::Google => "models",
+    };
+    let Some(rows) = doc
+        .as_object()
+        .ok_or(ImageRouteError::PolicyUnavailable)?
+        .get(section)
+    else {
+        return Ok(disabled);
+    };
+    let mut seen = HashSet::new();
+    for (id, row) in rows.as_object().ok_or(ImageRouteError::PolicyUnavailable)? {
+        let Some(spec) = resolve_image_model(id) else {
+            continue;
+        };
+        if spec.provider != provider
+            || !seen.insert(spec.id)
+            || row
+                .get("id")
+                .is_some_and(|v| v.as_str().and_then(resolve_image_model) != Some(spec))
+        {
+            return Err(ImageRouteError::PolicyUnavailable);
+        }
+        let enabled = match row {
+            Value::Bool(enabled) => *enabled,
+            Value::Object(obj) => match obj.get("enabled") {
+                None => true,
+                Some(v) => v.as_bool().ok_or(ImageRouteError::PolicyUnavailable)?,
+            },
+            _ => return Err(ImageRouteError::PolicyUnavailable),
+        };
+        if !enabled {
+            disabled.insert(spec.id);
+        }
+    }
+    Ok(disabled)
+}
+
+impl ImageSnapshot {
+    pub(super) async fn load(
+        dp: &GatewayDataPlane,
+        key: &ApiKeyAuthRecord,
+        headers: &HeaderMap,
+    ) -> Result<Self, ImageRouteError> {
+        let requested = requested_image_pool(key, headers)?.map(PoolId::from);
+        let (gpt, google) = dp
+            .auth_store
+            .image_model_policies()
+            .await
+            .map_err(|_| ImageRouteError::PolicyUnavailable)?;
+        let mut disabled = disabled_models(gpt, ImageProvider::Openai)?;
+        disabled.extend(disabled_models(google, ImageProvider::Google)?);
+        let config = dp.engine.config_snapshot();
+        let mut nodes = HashMap::new();
+        for pool in key
+            .allowed_pool_ids
+            .iter()
+            .filter_map(|id| config.get_pool(id))
+        {
+            for member in &pool.members {
+                if nodes.contains_key(&member.node_key) {
+                    continue;
+                }
+                let Some(node) = config.get_node(&member.node_key) else {
+                    continue;
+                };
+                if !matches!(node.node_type, NodeType::CodexVm | NodeType::GeminiEnv) {
+                    continue;
+                }
+                let Some(vm) = dp.fleet_store.get_vm(&node.node_id) else {
+                    continue;
+                };
+                if vm.node_key != node.node_key
+                    || !vm.schedulable
+                    || vm.account_id.as_ref().is_none_or(|id| id.trim().is_empty())
+                    || vm.owner_id != node.owner_id
+                {
+                    continue;
+                }
+                let mut facts = ImageNode {
+                    fleet_models: vm.allowed_models.clone(),
+                    ..Default::default()
+                };
+                if node.node_type == NodeType::CodexVm {
+                    facts.free =
+                        image_free_plan(node.plan_tier.as_deref()) || codex_vm_is_free_plan(&vm);
+                    if !facts.free
+                        && ![node.plan_tier.as_deref(), vm.plan_tier.as_deref()]
+                            .into_iter()
+                            .flatten()
+                            .any(|t| !t.trim().is_empty() && !t.eq_ignore_ascii_case("unknown"))
+                    {
+                        continue;
+                    }
+                }
+                if let Some(runtime) = config.get_node_rt(&node.node_key) {
+                    let live = runtime.inner.lock();
+                    if live.model_allowlist_live_authoritative {
+                        facts.live_models.clone_from(&live.model_allowlist_live);
+                    }
+                    if node.node_type == NodeType::CodexVm && live.plan_tier_live_authoritative {
+                        facts.free |= image_free_plan(live.plan_tier_override.as_deref());
+                    }
+                    facts.capabilities.clone_from(&live.runtime_capabilities);
+                }
+                nodes.insert(node.node_key.clone(), facts);
+            }
+        }
+        Ok(Self {
+            config,
+            nodes,
+            disabled,
+            requested,
+        })
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct ImageRoute {
+    pub canonical_id: &'static str,
+    pub family: ModelFamily,
+    pub chosen_pool_id: PoolId,
+    pub eligible_node_keys: Vec<NodeKey>,
+    pub config_version: u64,
+    pub model_ids: Vec<String>,
+    pub owner: CompactString,
+}
+
+impl ImageRoute {
+    pub(super) fn check_downgrade(
+        &self,
+        pool: Option<&str>,
+        model: Option<&str>,
+    ) -> Result<(), ImageRouteError> {
+        if pool.is_some_and(|id| id != self.chosen_pool_id)
+            || model.is_some_and(|id| id != self.canonical_id)
+        {
+            return Err(ImageRouteError::PolicyConflict);
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn eligible_image_routes(
+    key: &ApiKeyAuthRecord,
+    spec: &ImageModelSpec,
+    op: ImageOperation,
+    snapshot: &ImageSnapshot,
+) -> Result<Vec<ImageRoute>, ImageRouteError> {
+    let default = key
+        .policy_str("default_pool_id")
+        .ok_or(ImageRouteError::PolicyConflict)?;
+    if key.key_mode != KeyMode::ImageOnly
+        || key.policy_str("category") != Some("oauth")
+        || key.policy_str("group_type") != Some("all")
+        || key.policy_str("pool_binding_mode") != Some("strict_pool")
+        || !key.allowed_pool_ids.iter().any(|p| p == default)
+        || key
+            .allowed_pool_ids
+            .iter()
+            .any(|p| !vm2_panel::handlers::keyscope::valid_image_pool_id(p))
+    {
+        return Err(ImageRouteError::PolicyConflict);
+    }
+    let owner = match key.policy_str("permission_tier") {
+        Some("platform") => PLATFORM_OWNER_SENTINEL,
+        Some("tenant") => key
+            .policy_str("owner_id")
+            .filter(|id| !id.starts_with("__"))
+            .ok_or(ImageRouteError::PolicyConflict)?,
+        _ => return Err(ImageRouteError::PolicyConflict),
+    };
+    if !key.allowed_models.iter().any(|id| id == spec.id)
+        || !spec.operations.contains(&op)
+        || snapshot.disabled.contains(spec.id)
+    {
+        return Err(ImageRouteError::ModelDenied);
+    }
+    let family = match spec.provider {
+        ImageProvider::Openai => ModelFamily::Openai,
+        ImageProvider::Google => ModelFamily::Gemini,
+    };
+    let ids: Vec<_> = std::iter::once(spec.id)
+        .chain(spec.aliases.iter().copied())
+        .chain(spec.snapshots.iter().copied())
+        .map(str::to_owned)
+        .collect();
+    let mut routes = Vec::new();
+    let mut free = false;
+    let mut model_filtered = false;
+    let mut model_allowed = false;
+    for id in &key.allowed_pool_ids {
+        if snapshot.requested.as_ref().is_some_and(|p| p != id) {
+            continue;
+        }
+        let Some(pool) = snapshot.config.get_pool(id) else {
+            continue;
+        };
+        let compatible = image_pool_supports_family(pool, family);
+        if !compatible || !image_rules_match(&pool.allowed_models, &ids) {
+            if snapshot.requested.is_some() {
+                return Err(ImageRouteError::PoolDenied);
+            }
+            model_filtered |= pool.enabled && compatible;
+            continue;
+        }
+        if !pool.enabled {
+            continue;
+        }
+        model_allowed = true;
+        let mut eligible_node_keys = Vec::new();
+        for member in &pool.members {
+            let Some(node) = snapshot.config.get_node(&member.node_key) else {
+                continue;
+            };
+            let Some(facts) = snapshot.nodes.get(&member.node_key) else {
+                continue;
+            };
+            if !image_member_matches(member, node, family, &ids, owner)
+                || !image_rules_match(&facts.fleet_models, &ids)
+                || !image_rules_match(&facts.live_models, &ids)
+                || !pool
+                    .required_runtime_capabilities
+                    .iter()
+                    .all(|cap| facts.capabilities.get(cap) == Some(&true))
+            {
+                continue;
+            }
+            if facts.free {
+                free = true;
+                continue;
+            }
+            eligible_node_keys.push(node.node_key.clone());
+        }
+        if eligible_node_keys.is_empty() {
+            continue;
+        }
+        eligible_node_keys.sort();
+        eligible_node_keys.dedup();
+        routes.push((
+            id != default,
+            pool.provider_scope == ProviderScope::Mixed,
+            ImageRoute {
+                canonical_id: spec.id,
+                family,
+                chosen_pool_id: id.clone(),
+                eligible_node_keys,
+                config_version: snapshot.config.config_version(),
+                model_ids: ids.clone(),
+                owner: owner.into(),
+            },
+        ));
+    }
+    if routes.is_empty() {
+        if model_filtered && !model_allowed {
+            return Err(ImageRouteError::PoolModelMismatch);
+        }
+        return Err(if free {
+            ImageRouteError::Free
+        } else {
+            ImageRouteError::Unavailable
+        });
+    }
+    routes.sort_by(|a, b| (a.0, a.1, &a.2.chosen_pool_id).cmp(&(b.0, b.1, &b.2.chosen_pool_id)));
+    Ok(routes.into_iter().map(|(_, _, route)| route).collect())
+}
+
+pub(super) fn visible_image_models(
+    key: &ApiKeyAuthRecord,
+    snapshot: &ImageSnapshot,
+) -> Vec<&'static ImageModelSpec> {
+    let mut models: Vec<_> = IMAGE_MODELS
+        .iter()
+        .filter(|spec| {
+            spec.operations
+                .iter()
+                .any(|&op| eligible_image_routes(key, spec, op, snapshot).is_ok())
+        })
+        .collect();
+    models.sort_by_key(|spec| (spec.provider == ImageProvider::Google, spec.sort, spec.id));
+    models
+}
+
+/// Internal panel port. Recheck pool rules and membership under the write locks before
+/// committing. If the scheduler hasn't consumed a pool edit yet, validation fails closed.
+pub async fn validate_and_save_image_policy(
+    dp: &GatewayDataPlane,
+    store: &vm2_store::Store,
+    record: &vm2_store::repos::api_keys::ApiKeyRecord,
+    pools: &[String],
+    create: bool,
+) -> Result<vm2_store::repos::api_keys::ApiKeyRecord, vm2_panel::handlers::keyscope::KeyError> {
+    use vm2_panel::handlers::keyscope::KeyError;
+    use vm2_store::StoreError;
+    let invalid = || KeyError::new("invalid_image_policy", "生图密钥配置无效").with_status(422);
+    let key = ApiKeyAuthRecord {
+        key_mode: KeyMode::ImageOnly,
+        allowed_pool_ids: pools.iter().map(PoolId::from).collect(),
+        allowed_models: serde_json::from_str(record.allowed_models.as_deref().ok_or_else(invalid)?)
+            .map_err(|_| invalid())?,
+        image_billing: Some(
+            serde_json::from_value(record.image_billing.clone().ok_or_else(invalid)?)
+                .map_err(|_| invalid())?,
+        ),
+        tier_policy: Some(
+            json!({"category":record.category, "group_type":record.group_type, "permission_tier":record.permission_tier, "owner_id":record.owner_id, "pool_binding_mode":record.pool_binding_mode, "default_pool_id":record.default_pool_id}),
+        ),
+        ..Default::default()
+    };
+    if !key.valid_key_policy() {
+        return Err(invalid());
+    }
+    let snapshot = ImageSnapshot::load(dp, &key, &HeaderMap::new())
+        .await
+        .map_err(|_| {
+            KeyError::new("image_policy_unavailable", "无法读取生图策略").with_status(503)
+        })?;
+    vm2_panel::handlers::keys::save_image_policy(store, record, pools, create, |_, locked| {
+        let stale =
+            || StoreError::rejected("image_key_binding_conflict", "账号池配置已更新，请重新加载");
+        for row in locked {
+            let pool = snapshot.config.get_pool(&row.id).ok_or_else(stale)?;
+            if !row.enabled
+                || !pool.enabled
+                || pool.image_model_rules_invalid
+                || serde_json::from_value::<scheduler_proto::ProviderScope>(json!(
+                    row.provider_scope
+                ))
+                .ok()
+                    != Some(pool.provider_scope)
+                || serde_json::from_value::<scheduler_proto::PoolRole>(json!(row.pool_role)).ok()
+                    != Some(pool.pool_role)
+                || serde_json::from_str::<Vec<CompactString>>(&row.allowed_models_json)
+                    .ok()
+                    .as_ref()
+                    != Some(&pool.allowed_models)
+                || serde_json::from_str::<Vec<String>>(&row.required_runtime_capabilities_json)
+                    .ok()
+                    .as_ref()
+                    != Some(&pool.required_runtime_capabilities)
+                || pool.members.iter().any(|m| {
+                    m.enabled
+                        && m.member_role == scheduler_proto::MemberRole::Active
+                        && !row.members.iter().any(|r| {
+                            r.enabled
+                                && r.node_id == m.node_id.as_str()
+                                && r.node_type == m.node_type.as_str()
+                                && r.member_role == "active"
+                        })
+                })
+            {
+                return Err(stale());
+            }
+        }
+        for id in &key.allowed_models {
+            let spec = resolve_image_model(id).ok_or_else(stale)?;
+            let mut mismatch = false;
+            let routed = spec.operations.iter().any(|&op| {
+                let result = eligible_image_routes(&key, spec, op, &snapshot);
+                mismatch |= matches!(result, Err(ImageRouteError::PoolModelMismatch));
+                result.is_ok()
+            });
+            if !routed {
+                return Err(StoreError::rejected(
+                    if mismatch {
+                        "image_pool_model_mismatch"
+                    } else {
+                        "image_model_unroutable"
+                    },
+                    format!("没有可用的生图池成员: {}", spec.id),
+                ));
+            }
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> (ApiKeyAuthRecord, ImageSnapshot) {
+        let node = json!({"node_type":"codex_vm", "node_id":"a", "node_key":"codex_vm:a", "provider":"openai", "plan_tier":"plus", "owner_id":"tenant-a"});
+        let key = ApiKeyAuthRecord {
+            key_mode: KeyMode::ImageOnly,
+            owner_id: Some("creator".into()),
+            allowed_models: vec!["gpt-image-2".into()],
+            allowed_pool_ids: vec!["z".into(), "mixed".into(), "a".into()],
+            tier_policy: Some(
+                json!({"category":"oauth","group_type":"all","permission_tier":"tenant","owner_id":"tenant-a","pool_binding_mode":"strict_pool","default_pool_id":"mixed"}),
+            ),
+            ..Default::default()
+        };
+        let config = serde_json::from_value(json!({
+            "config_version":8, "nodes":[node],
+            "pools":[{"id":"mixed","members":[node]}, {"id":"z","provider_scope":"openai","members":[node]}, {"id":"a","provider_scope":"openai","members":[node]}]
+        })).unwrap();
+        let snapshot = ImageSnapshot {
+            config: Arc::new(IndexedSnapshot::from_config(config)),
+            nodes: HashMap::from([("codex_vm:a".into(), ImageNode::default())]),
+            disabled: HashSet::new(),
+            requested: None,
+        };
+        (key, snapshot)
+    }
+
+    #[test]
+    fn image_route_order_owner_scope_and_policy_are_strict() {
+        let (mut key, mut snapshot) = fixture();
+        let spec = resolve_image_model("gpt-image-2").unwrap();
+        let routes = |k: &ApiKeyAuthRecord, s: &ImageSnapshot| {
+            eligible_image_routes(k, spec, ImageOperation::Generations, s)
+        };
+        let candidates = routes(&key, &snapshot).unwrap();
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|r| r.chosen_pool_id.as_str())
+                .collect::<Vec<_>>(),
+            ["mixed", "a", "z"]
+        );
+        assert_eq!(candidates[0].owner, "tenant-a");
+        key.tier_policy.as_mut().unwrap()["default_pool_id"] = json!("z");
+        assert_eq!(
+            routes(&key, &snapshot)
+                .unwrap()
+                .iter()
+                .map(|r| r.chosen_pool_id.as_str())
+                .collect::<Vec<_>>(),
+            ["z", "a", "mixed"]
+        );
+        key.tier_policy.as_mut().unwrap()["default_pool_id"] = json!("mixed");
+        assert!(
+            candidates[0]
+                .check_downgrade(Some("mixed"), Some(spec.id))
+                .is_ok()
+        );
+        assert_eq!(
+            candidates[0].check_downgrade(Some("a"), None),
+            Err(ImageRouteError::PolicyConflict)
+        );
+        assert_eq!(
+            candidates[0].check_downgrade(None, Some("gpt-image-2.6-flare")),
+            Err(ImageRouteError::PolicyConflict)
+        );
+        let config = Arc::get_mut(&mut snapshot.config).unwrap();
+        config.raw.pools[0].allowed_models = vec!["gpt-image-2.6-flare".into()];
+        assert_eq!(routes(&key, &snapshot).unwrap()[0].chosen_pool_id, "a");
+        snapshot.requested = Some("mixed".into());
+        assert_eq!(
+            routes(&key, &snapshot).unwrap_err(),
+            ImageRouteError::PoolDenied
+        );
+        snapshot.requested = None;
+        let mut single = key.clone();
+        single.allowed_pool_ids = vec!["mixed".into()];
+        assert_eq!(
+            routes(&single, &snapshot).unwrap_err(),
+            ImageRouteError::PoolModelMismatch
+        );
+        let config = Arc::get_mut(&mut snapshot.config).unwrap();
+        config.raw.pools[2].members[0].enabled = false;
+        config.raw.pools[1].image_model_rules_invalid = true;
+        assert_eq!(
+            routes(&key, &snapshot).unwrap_err(),
+            ImageRouteError::Unavailable
+        );
+        let config = Arc::get_mut(&mut snapshot.config).unwrap();
+        config.raw.pools[1].image_model_rules_invalid = false;
+        config.raw.nodes[0].plan_tier = Some("free".into());
+        snapshot.nodes.get_mut("codex_vm:a").unwrap().free = true;
+        assert_eq!(routes(&key, &snapshot).unwrap_err(), ImageRouteError::Free);
+        for (tier, owner) in [("tenant", "creator"), ("platform", "tenant-a")] {
+            let policy = key.tier_policy.as_mut().unwrap();
+            policy["permission_tier"] = json!(tier);
+            policy["owner_id"] = json!(owner);
+            assert_eq!(
+                routes(&key, &snapshot).unwrap_err(),
+                ImageRouteError::Unavailable
+            );
+        }
+        key.allowed_pool_ids.clear();
+        assert_eq!(
+            routes(&key, &snapshot).unwrap_err(),
+            ImageRouteError::PolicyConflict
+        );
+    }
+}

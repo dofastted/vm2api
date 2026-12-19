@@ -789,6 +789,11 @@ async fn authorize_self_service(
     if !crate::proxy::authorize_key_operation(&api_key, operation) {
         return Err(crate::proxy::image_forbidden());
     }
+    if api_key.key_mode == gateway_store::KeyMode::ImageOnly
+        && headers.contains_key("x-vm2api-pool")
+    {
+        return Err(super::ImageRouteError::InvalidHeader.into_response());
+    }
     if api_key.is_master_session() || api_key.id.starts_with("__panel:") {
         return Err((
             StatusCode::BAD_REQUEST,

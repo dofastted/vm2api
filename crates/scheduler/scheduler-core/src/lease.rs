@@ -14,6 +14,7 @@ pub const IDEMPOTENCY_TTL_MS: u64 = 60_000;
 /// without ever releasing `SessionGate` or recomputing `gate_key`.
 #[derive(Clone, Debug)]
 pub struct ActiveLease {
+    pub image_scope: Option<Box<scheduler_proto::ApiKeyScope>>,
     pub lease_id: LeaseId,
     pub request_id: RequestId,
     pub attempt_no: u32,
