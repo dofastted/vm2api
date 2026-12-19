@@ -11,7 +11,11 @@ import {
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from 'react'
-import { QueryClientContext, useInfiniteQuery } from '@tanstack/react-query'
+import {
+  QueryClientContext,
+  useInfiniteQuery,
+  type InfiniteData,
+} from '@tanstack/react-query'
 import type {
   UsageLogFilters,
   UsageLogRow,
@@ -105,10 +109,19 @@ type UsageLogsBatchQueryKey = ReturnType<
   typeof usageLogsBatchQueryOptions
 >['queryKey']
 
+type HeadStateRef = {
+  current: {
+    epoch: number
+    filtersKey: string
+    firstPage: UsageLogsBatchResult | undefined
+  }
+}
+
 function startUsageLogsHeadInterval({
   queryClient,
   queryKeyRef,
   filtersRef,
+  headStateRef,
   intervalMs,
   shouldContinue,
   onPage,
@@ -116,11 +129,14 @@ function startUsageLogsHeadInterval({
   queryClient: NonNullable<React.ContextType<typeof QueryClientContext>>
   queryKeyRef: { current: UsageLogsBatchQueryKey }
   filtersRef: { current: UsageLogFilters }
+  headStateRef: HeadStateRef
   intervalMs: number
   shouldContinue: () => boolean
   onPage: (
     freshFirstPage: UsageLogsBatchResult,
-    targetKey: UsageLogsBatchQueryKey
+    targetKey: UsageLogsBatchQueryKey,
+    probeEpoch: number,
+    probeFirstPage: UsageLogsBatchResult | undefined
   ) => void
 }) {
   let cancelled = false
@@ -137,10 +153,19 @@ function startUsageLogsHeadInterval({
     if (state && state.fetchStatus !== 'idle') return
     inFlight = true
     const targetKey = queryKeyRef.current
+    const probeEpoch = headStateRef.current.epoch
+    const probeFirstPage = headStateRef.current.firstPage
     void fetchUsageLogsPage(filtersRef.current, null)
       .then((freshFirstPage) => {
-        if (cancelled || !shouldContinue()) return
-        onPage(freshFirstPage, targetKey)
+        if (
+          cancelled ||
+          !shouldContinue() ||
+          probeEpoch !== headStateRef.current.epoch ||
+          probeFirstPage !== headStateRef.current.firstPage
+        ) {
+          return
+        }
+        onPage(freshFirstPage, targetKey, probeEpoch, probeFirstPage)
       })
       .catch(() => {
         // 静默失败不打断阅读，下个周期重试。
@@ -1117,11 +1142,15 @@ export function VirtualizedLogsTable({
   const queryKeyRef = useRef(batchQueryOptions.queryKey)
   queryKeyRef.current = batchQueryOptions.queryKey
 
+  const currentFirstPage = !isPlaceholderData ? pages?.[0] : undefined
+
   // 已加载多页且停在顶部时静默合并第 1 页；滚下浏览时按相同节拍探测顶部新日志并提示。
   const [pendingNewLogs, setPendingNewLogs] = useState<{
     snapshot: UsageLogsBatchResult
     count: number
     filtersKey: string
+    epoch: number
+    baseFirstPage: UsageLogsBatchResult | undefined
   } | null>(null)
   const pendingNewLogsRef = useRef(pendingNewLogs)
   pendingNewLogsRef.current = pendingNewLogs
@@ -1129,12 +1158,43 @@ export function VirtualizedLogsTable({
   filtersKeyRef.current = filtersKey
   const autoRefreshRef = useRef(autoRefreshEnabled)
   autoRefreshRef.current = autoRefreshEnabled
+  const headStateRef = useRef({
+    epoch: 0,
+    filtersKey,
+    firstPage: currentFirstPage,
+  })
 
   const resetRef = useRef(resetScrollPosition)
   resetRef.current = resetScrollPosition
+
+  const clearPendingNewLogs = useCallback(() => {
+    pendingNewLogsRef.current = null
+    setPendingNewLogs((prev) => (prev ? null : prev))
+  }, [])
+
+  // 同 key 重置或首页更新时作废旧快照与在途探测结果；仅追加历史尾页时保留首页基准与提示。
   useEffect(() => {
-    resetRef.current()
-  }, [filtersKey])
+    const head = headStateRef.current
+    if (head.filtersKey !== filtersKey || query.isLoading) {
+      head.epoch += 1
+      head.filtersKey = filtersKey
+      head.firstPage = query.isLoading ? undefined : currentFirstPage
+      clearPendingNewLogs()
+      resetRef.current()
+      return
+    }
+    if (!isPlaceholderData && head.firstPage !== currentFirstPage) {
+      head.epoch += 1
+      head.firstPage = currentFirstPage
+      clearPendingNewLogs()
+    }
+  }, [
+    filtersKey,
+    query.isLoading,
+    isPlaceholderData,
+    currentFirstPage,
+    clearPendingNewLogs,
+  ])
 
   const commitFirstPage = useCallback(
     (targetKey: UsageLogsBatchQueryKey, snapshot: UsageLogsBatchResult) => {
@@ -1153,26 +1213,42 @@ export function VirtualizedLogsTable({
   const applyPendingNewLogs = useCallback(
     (shouldScrollTop: boolean) => {
       const pending = pendingNewLogsRef.current
-      pendingNewLogsRef.current = null
-      setPendingNewLogs((prev) => (prev ? null : prev))
-      if (pending && pending.filtersKey === filtersKeyRef.current) {
+      clearPendingNewLogs()
+      const cachedFirstPage = queryClient?.getQueryData<
+        InfiniteData<UsageLogsBatchResult>
+      >(queryKeyRef.current)?.pages[0]
+      if (
+        pending &&
+        pending.filtersKey === filtersKeyRef.current &&
+        pending.epoch === headStateRef.current.epoch &&
+        (!queryClient || cachedFirstPage === pending.baseFirstPage)
+      ) {
         commitFirstPage(queryKeyRef.current, pending.snapshot)
       }
       if (shouldScrollTop) scrollToTop()
     },
-    [commitFirstPage, scrollToTop]
+    [clearPendingNewLogs, commitFirstPage, queryClient, scrollToTop]
   )
 
   useEffect(() => {
     const pending = pendingNewLogsRef.current
     if (!pending) return
-    if (!autoRefreshEnabled || pending.filtersKey !== filtersKey) {
-      pendingNewLogsRef.current = null
-      setPendingNewLogs((prev) => (prev ? null : prev))
+    if (
+      !autoRefreshEnabled ||
+      pending.filtersKey !== filtersKey ||
+      pending.epoch !== headStateRef.current.epoch
+    ) {
+      clearPendingNewLogs()
       return
     }
     if (!showScrollToTop) applyPendingNewLogs(false)
-  }, [showScrollToTop, autoRefreshEnabled, filtersKey, applyPendingNewLogs])
+  }, [
+    showScrollToTop,
+    autoRefreshEnabled,
+    filtersKey,
+    clearPendingNewLogs,
+    applyPendingNewLogs,
+  ])
 
   const [enteringKeys, setEnteringKeys] = useState<ReadonlySet<string>>(
     () => new Set()
@@ -1276,12 +1352,13 @@ export function VirtualizedLogsTable({
       queryClient,
       queryKeyRef,
       filtersRef,
+      headStateRef,
       intervalMs: autoRefreshIntervalMs,
       shouldContinue: () =>
         autoRefreshRef.current &&
         filtersKeyRef.current === probeFiltersKey &&
         (isProbe ? scrolledDownRef.current : !scrolledDownRef.current),
-      onPage: (freshFirstPage, targetKey) => {
+      onPage: (freshFirstPage, targetKey, probeEpoch, probeFirstPage) => {
         if (!isProbe) {
           commitFirstPage(targetKey, freshFirstPage)
           return
@@ -1292,7 +1369,13 @@ export function VirtualizedLogsTable({
         ).length
         const next =
           count > 0
-            ? { snapshot: freshFirstPage, count, filtersKey: probeFiltersKey }
+            ? {
+                snapshot: freshFirstPage,
+                count,
+                filtersKey: probeFiltersKey,
+                epoch: probeEpoch,
+                baseFirstPage: probeFirstPage,
+              }
             : null
         pendingNewLogsRef.current = next
         setPendingNewLogs(next)
