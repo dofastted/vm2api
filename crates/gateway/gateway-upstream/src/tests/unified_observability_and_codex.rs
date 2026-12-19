@@ -1714,7 +1714,9 @@ pub(super) async fn codex_per_slot_401_token_expired_refreshes_and_replays_once_
     }));
 
     // 1. Shared kernel target MUST NEVER invoke host-side OAuth refresh hook!
-    let shared_res = runner.refresh_codex_per_slot_if_eligible(&vm_shared).await;
+    let shared_res = runner
+        .refresh_codex_per_slot_if_eligible(&vm_shared, &Default::default())
+        .await;
     assert!(matches!(
         shared_res,
         CodexAccessRefreshOutcome::Skipped { ref reason }

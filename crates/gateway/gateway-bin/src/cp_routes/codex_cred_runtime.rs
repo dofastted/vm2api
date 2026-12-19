@@ -3624,6 +3624,15 @@ pub(crate) mod tests {
     }
 
     pub(crate) async fn late_grant(id: &str, owner: Option<&str>, success: bool) -> Value {
+        late_grant_with(id, owner, success, async || {}).await
+    }
+
+    pub(crate) async fn late_grant_with(
+        id: &str,
+        owner: Option<&str>,
+        success: bool,
+        step: impl AsyncFn(),
+    ) -> Value {
         let (dir, mut runtime) = grant_fixture().await;
         let rt = Arc::get_mut(&mut runtime).unwrap();
         Arc::get_mut(&mut rt.codex_supervisor)
@@ -3634,6 +3643,7 @@ pub(crate) mod tests {
             "codex":{"_token_version":1,"chatgpt_account_id":initial}});
         seed_codex_vm(rt, id, vm.clone());
         let request = refresh_grant(&vm);
+        step().await;
         let tokens = |account: Option<&str>| ParsedCodexTokens {
             account_id: account.map(str::to_owned),
             ..Default::default()
@@ -3642,6 +3652,7 @@ pub(crate) mod tests {
             rt.commit_codex_tokens(id, &tokens(Some("fake-a")), "codex-import", None)
                 .await
                 .unwrap();
+            step().await;
         }
         rt.commit_codex_tokens(id, &tokens(owner), "codex-edit", None)
             .await
@@ -3649,6 +3660,7 @@ pub(crate) mod tests {
         let store = Vm2Store::from_gateway(&rt.gateway_store);
         let pg = std::env::var_os("QUOTA_TEST_DATABASE_URL").is_some();
         let before = read_codex_accounts(&dir, id);
+        step().await;
         if success {
             if pg {
                 let _ = store

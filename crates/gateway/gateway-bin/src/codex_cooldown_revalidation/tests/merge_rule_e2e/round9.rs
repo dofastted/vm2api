@@ -3,6 +3,8 @@ use crate::cp_routes::codex_cred_runtime::tests::late_grant;
 use gateway_upstream::FailoverRunner;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+mod model;
+
 async fn write_five(
     engine: &Arc<SchedulerEngine>,
     pg: Option<&vm2_store::Store>,
@@ -368,9 +370,15 @@ async fn extra4703_owner_lock() {
 async fn extra4703_failed_old() {
     let _guard = PG_SLOT.lock().await;
     let pg = fresh_database(U).await;
+    failed_then_healthy(pg, async || {}).await;
+}
+
+async fn failed_then_healthy(pg: Option<vm2_store::Store>, step: impl AsyncFn()) {
     let (vm, _, latest, standby) = credit_schedule(pg.as_ref(), true).await;
     for engine in [standby, boot_standby(&vm, None, U).0] {
+        step().await;
         promote(&engine, &vm, None).await;
+        step().await;
         control_plane_tick(&engine, &vm, Some(&latest));
         let snap = engine.config_snapshot();
         crate::wiring::seed_newly_configured_codex_slots(
@@ -404,6 +412,11 @@ async fn extra4703_clock() {
     let _guard = PG_SLOT.lock().await;
     let t = CLOCK_T0;
     let pg = fresh_database(t + 1).await;
+    cross_millisecond(pg, async || {}).await;
+}
+
+async fn cross_millisecond(pg: Option<vm2_store::Store>, step: impl AsyncFn()) {
+    let t = CLOCK_T0;
     let vm = codex_vm_with_account("fake-a");
     let clock = Arc::new(StepClock(AtomicU64::new(t)));
     let engine = Arc::new(SchedulerEngine::with_clock(
@@ -428,6 +441,7 @@ async fn extra4703_clock() {
     );
     flush_test_frames(&engine, pg.as_ref(), &mut row, drain(&mut rx)).await;
     let (root, store) = temp_vm_store("round9-clock");
+    step().await;
     write_vm(&root, &vm);
     let usage = probe(
         pg.as_ref(),
