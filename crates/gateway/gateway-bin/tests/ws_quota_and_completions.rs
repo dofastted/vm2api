@@ -331,8 +331,7 @@ async fn seed_minimal_pg(pool: &PgPool, raw_api_key: &str, quota_usd: f64) {
                 expires_at_ms BIGINT NOT NULL,
                 hits BIGINT NOT NULL DEFAULT 1,
                 generation BIGINT NOT NULL DEFAULT 1,
-                is_primary BOOLEAN NOT NULL DEFAULT TRUE, idle_since_ms BIGINT, api_key_id TEXT NOT NULL DEFAULT '', stand_in_node TEXT,
-                PRIMARY KEY (scope_kind, pool_id, model_family, identity_id, api_key_id)
+                PRIMARY KEY (scope_kind, pool_id, model_family, identity_id)
             );
             CREATE TABLE IF NOT EXISTS scheduler_node_penalties (
                 node_type TEXT NOT NULL,
@@ -529,6 +528,14 @@ async fn seed_minimal_pg(pool: &PgPool, raw_api_key: &str, quota_usd: f64) {
         )
         .await
         .expect("seed pg ws schema");
+    client
+        .batch_execute(concat!(
+            include_str!("../../../../migrations/043_scheduler_session_seats.sql"),
+            include_str!("../../../../migrations/044_scheduler_sticky_callers.sql"),
+            include_str!("../../../../migrations/045_scheduler_stand_in.sql"),
+        ))
+        .await
+        .unwrap();
     client
         .execute(
             "INSERT INTO api_keys (id, name, key, key_hash, status, category, group_type, quota, quota_used) VALUES ('ak_ws_1', 'ws-key', $1, $2, 'active', 'oauth', 'all', $3, 0.0)",

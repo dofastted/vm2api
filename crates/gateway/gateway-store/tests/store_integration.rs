@@ -4597,6 +4597,11 @@ async fn sticky_batch_preserves_callers_and_scopes_deletes() {
         .find("CREATE TABLE IF NOT EXISTS scheduler_node_penalties")
         .unwrap();
     client.batch_execute(&schema[start..end]).await.unwrap();
+    let legacy = "INSERT INTO scheduler_sticky_bindings
+        (scope_kind,pool_id,model_family,identity_id,node_type,node_id,bound_at_ms,last_seen_ms,expires_at_ms)
+        VALUES ('session','pool','claude','P','claude_vm','A',1,2,60003)
+        ON CONFLICT(scope_kind,pool_id,model_family,identity_id) DO UPDATE SET last_seen_ms=excluded.last_seen_ms";
+    client.execute(legacy, &[]).await.unwrap();
     client
         .batch_execute(include_str!(
             "../../../../migrations/043_scheduler_session_seats.sql"
@@ -4628,6 +4633,15 @@ async fn sticky_batch_preserves_callers_and_scopes_deletes() {
     )
     .unwrap();
     store.persist_drain_batch(&batch).await.unwrap();
+    // Old leader flushes after standby migration, then deletes its own hint on rollback.
+    client.execute(legacy, &[]).await.unwrap();
+    let mixed = store.load_active_sticky_bindings(10).await.unwrap();
+    assert_eq!(mixed.len(), 3);
+    assert_eq!(
+        mixed.iter().filter(|row| row.api_key_id.is_empty()).count(),
+        1
+    );
+    assert_eq!(client.execute("DELETE FROM scheduler_sticky_bindings WHERE scope_kind='session' AND pool_id='pool' AND model_family='claude' AND identity_id='P'", &[]).await.unwrap(), 1);
     assert_eq!(
         store.load_active_sticky_bindings(10).await.unwrap().len(),
         2

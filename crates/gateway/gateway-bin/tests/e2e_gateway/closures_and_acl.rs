@@ -891,8 +891,7 @@ pub(crate) async fn closure_1_4_sticky_persistence_handover_and_cold_restart_hyd
                     expires_at_ms BIGINT NOT NULL,
                     hits BIGINT NOT NULL DEFAULT 1,
                     generation BIGINT NOT NULL DEFAULT 1,
-                    is_primary BOOLEAN NOT NULL DEFAULT TRUE, idle_since_ms BIGINT, api_key_id TEXT NOT NULL DEFAULT '', stand_in_node TEXT,
-                    PRIMARY KEY (scope_kind, pool_id, model_family, identity_id, api_key_id)
+                    PRIMARY KEY (scope_kind, pool_id, model_family, identity_id)
                 );
                 CREATE TABLE IF NOT EXISTS scheduler_node_penalties (
                     node_type TEXT NOT NULL,
@@ -1075,7 +1074,7 @@ pub(crate) async fn closure_1_4_sticky_persistence_handover_and_cold_restart_hyd
         let client = pg.pool.get().await.unwrap();
         client
             .query_one(
-                "SELECT COUNT(*) FROM scheduler_sticky_bindings
+                "SELECT COUNT(*) FROM scheduler_seat_bindings
                  WHERE identity_id = 'sess_durable_42' AND node_id = 'ep1'",
                 &[],
             )

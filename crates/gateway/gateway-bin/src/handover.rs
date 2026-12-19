@@ -1466,8 +1466,7 @@ mod tests {
                    machine_id TEXT, stood_in INTEGER NOT NULL DEFAULT 0, bound_at_ms BIGINT NOT NULL,
                    last_seen_ms BIGINT NOT NULL, expires_at_ms BIGINT NOT NULL,
                    hits BIGINT NOT NULL DEFAULT 0, generation BIGINT NOT NULL DEFAULT 1,
-                   is_primary BOOLEAN NOT NULL DEFAULT TRUE, idle_since_ms BIGINT, api_key_id TEXT NOT NULL DEFAULT '', stand_in_node TEXT,
-                   PRIMARY KEY (scope_kind, pool_id, model_family, identity_id, api_key_id)
+                   PRIMARY KEY (scope_kind, pool_id, model_family, identity_id)
                  );
                  INSERT INTO scheduler_sticky_bindings
                    (scope_kind, pool_id, model_family, identity_id, node_type, node_id,
@@ -1478,6 +1477,14 @@ mod tests {
             ))
             .await
             .expect("seed sticky binding in an isolated schema");
+        client
+            .batch_execute(concat!(
+                include_str!("../../../../migrations/043_scheduler_session_seats.sql"),
+                include_str!("../../../../migrations/044_scheduler_sticky_callers.sql"),
+                include_str!("../../../../migrations/045_scheduler_stand_in.sql"),
+            ))
+            .await
+            .unwrap();
         drop(client);
 
         let sep = if base_pg.contains('?') { '&' } else { '?' };

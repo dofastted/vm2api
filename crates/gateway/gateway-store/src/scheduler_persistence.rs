@@ -4,7 +4,7 @@
 //! `#persistDrainBatch` / `saveResetWatermarks*`), `src/lib/db/repos/scheduler-pools-repo.mjs`,
 //! `src/lib/db/repos/settings-repo.mjs`, and `src/lib/db/repos/cluster-nodes-repo.mjs`:
 //! - PostgreSQL 18 (`UNNEST` inside a transaction).
-//! - Persists `scheduler_sticky_bindings` (17 cols), `scheduler_node_penalties` (7 cols), and
+//! - Persists `scheduler_seat_bindings` (17 cols), `scheduler_node_penalties` (7 cols), and
 //!   `settings['scheduler_sticky_reset_watermarks']` (7d TTL, max 4096 entries).
 //! - Reads `settings['model_price_overrides']` & `settings['price_catalog_modelsdev']` for
 //!   3-layer `PriceCatalog` hot-reload, and `cluster_node_direct_links` for `ClusterDirectDialer`.
@@ -71,7 +71,7 @@ impl SchedulerPersistenceStore {
         &self.db
     }
 
-    /// Load all unexpired `scheduler_sticky_bindings` rows (gracefully empty if table is absent).
+    /// Load all unexpired `scheduler_seat_bindings` rows (gracefully empty if table is absent).
     pub async fn load_active_sticky_bindings(
         &self,
         now_ms: u64,
@@ -87,7 +87,7 @@ impl SchedulerPersistenceStore {
                     .query(
                         "SELECT scope_kind, pool_id, model_family, identity_id, node_type, node_id,
                                 machine_id, stood_in, bound_at_ms, last_seen_ms, expires_at_ms, hits, generation, is_primary, idle_since_ms, api_key_id, stand_in_node
-                         FROM scheduler_sticky_bindings
+                         FROM scheduler_binding_hints
                          WHERE expires_at_ms > $1
                          ORDER BY scope_kind, pool_id, model_family, identity_id",
                         &[&now_i64],
@@ -547,7 +547,7 @@ impl SchedulerPersistenceStore {
                         .collect();
 
                     tx.execute(
-                        "INSERT INTO scheduler_sticky_bindings (
+                        "INSERT INTO scheduler_seat_bindings (
                             scope_kind, pool_id, model_family, identity_id, node_type, node_id, machine_id,
                             stood_in, bound_at_ms, last_seen_ms, expires_at_ms, hits, generation, is_primary, idle_since_ms, api_key_id, stand_in_node
                          )
@@ -559,7 +559,7 @@ impl SchedulerPersistenceStore {
                          ON CONFLICT (scope_kind, pool_id, model_family, identity_id, api_key_id) DO UPDATE SET
                             node_type = EXCLUDED.node_type,
                             node_id = EXCLUDED.node_id,
-                            machine_id = COALESCE(EXCLUDED.machine_id, scheduler_sticky_bindings.machine_id),
+                            machine_id = COALESCE(EXCLUDED.machine_id, scheduler_seat_bindings.machine_id),
                             is_primary = EXCLUDED.is_primary,
                             idle_since_ms = EXCLUDED.idle_since_ms,
                             stood_in = EXCLUDED.stood_in,
@@ -612,7 +612,7 @@ impl SchedulerPersistenceStore {
                         .map(|d| d.api_key_id.as_str())
                         .collect();
                     tx.execute(
-                        "DELETE FROM scheduler_sticky_bindings AS t
+                        "DELETE FROM scheduler_seat_bindings AS t
                          USING UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[])
                            AS d(scope_kind, pool_id, model_family, identity_id, api_key_id)
                          WHERE t.scope_kind = d.scope_kind
