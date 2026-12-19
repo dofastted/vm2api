@@ -14,30 +14,28 @@ import type {
   StatsRange,
   StatsSeries,
 } from '@/types/panel-statistics'
-import {
-  Area,
-  AreaChart,
-  CartesianGrid,
-  ResponsiveContainer,
-  Tooltip,
-  XAxis,
-  YAxis,
-} from 'recharts'
 import { formatCurrency, formatTokenAmount } from '@/lib/usage-format'
 import { cn } from '@/lib/utils'
-import { Skeleton } from '@/components/ui/skeleton'
 import { ModelVendorIcon } from '@/components/model-vendor-icon'
+import { ChartSkeleton } from '@/components/page-skeletons'
 import { BentoCard } from './bento'
 import { statisticsQueryOptions } from './queries'
 import {
+  getResolvedStatisticsAreaChart,
+  preloadStatisticsAreaChart,
+} from './statistics-area-chart-loader'
+import {
   COARSE_TAP,
   STATS_RANGES,
-  formatBucketTick,
   formatBucketTitle,
   seriesColor,
 } from './stats-format'
 
 const LazyChartTable = lazy(() => import('./statistics-chart-table'))
+
+const LazyAreaChart = lazy(() => preloadStatisticsAreaChart())
+// 模块加载时并行拉取 recharts 分包，既避免阻塞 /statistics 首屏渲染，也不延迟图表首帧可用。
+void preloadStatisticsAreaChart()
 
 const METRIC_TABS: { id: StatsMetric; label: string }[] = [
   { id: 'cost', label: '总消耗金额' },
@@ -343,11 +341,7 @@ export function StatisticsChartCard({
       <div ref={chartWrapperRef} className='px-4 py-2'>
         {awaitingSelection ? (
           <div role='status' aria-busy='true' aria-label='加载图表'>
-            <Skeleton
-              aria-hidden='true'
-              className='w-full'
-              style={{ height: chartHeight }}
-            />
+            <ChartSkeleton height={chartHeight} showTabs={false} />
           </div>
         ) : failed || series.length === 0 || visibleTotal === 0 ? (
           <div
@@ -375,147 +369,53 @@ export function StatisticsChartCard({
               formatValue={(v) => formatMetric(metric, v)}
             />
           </Suspense>
+        ) : getResolvedStatisticsAreaChart() ? (
+          (() => {
+            const AreaChartImpl = getResolvedStatisticsAreaChart()!
+            return (
+              <AreaChartImpl
+                ariaLabel={`${dimLabel}统计图`}
+                chartHeight={chartHeight}
+                rows={data?.metrics[metric] ?? []}
+                series={series}
+                drawOrder={drawOrder}
+                byDataKey={byDataKey}
+                metric={metric}
+                chartMode={chartMode}
+                resolution={resolution}
+                tz={tz}
+                activeDimension={activeDimension}
+                tooltipScrollRef={tooltipScrollRef}
+                seriesLabel={seriesLabel}
+                formatMetric={formatMetric}
+              />
+            )
+          })()
         ) : (
-          <div role='img' aria-label={`${dimLabel}统计图`}>
-            <ResponsiveContainer width='100%' height={chartHeight}>
-              <AreaChart
-                data={data?.metrics[metric] ?? []}
-                margin={{ left: 8, right: 8, top: 8, bottom: 0 }}
-              >
-                <defs>
-                  {series.map((s, index) => (
-                    <linearGradient
-                      key={s.dataKey}
-                      id={`fill-stats-${s.dataKey}`}
-                      x1='0'
-                      y1='0'
-                      x2='0'
-                      y2='1'
-                    >
-                      <stop
-                        offset='5%'
-                        stopColor={seriesColor(index)}
-                        stopOpacity={0.8}
-                      />
-                      <stop
-                        offset='95%'
-                        stopColor={seriesColor(index)}
-                        stopOpacity={0.1}
-                      />
-                    </linearGradient>
-                  ))}
-                </defs>
-                <CartesianGrid
-                  vertical={false}
-                  strokeDasharray='3 3'
-                  className='stroke-border/30 dark:stroke-white/[0.06]'
-                />
-                <XAxis
-                  dataKey='date'
-                  tickLine={false}
-                  axisLine={false}
-                  tickMargin={8}
-                  minTickGap={24}
-                  tickFormatter={(value: string) =>
-                    formatBucketTick(value, resolution, tz)
-                  }
-                  tick={{ fontSize: 10, fill: 'var(--muted-foreground)' }}
-                />
-                <YAxis
-                  tickLine={false}
-                  axisLine={false}
-                  tickMargin={8}
-                  width={56}
-                  domain={[0, 'dataMax']}
-                  tickFormatter={(value: number) => formatMetric(metric, value)}
-                  tick={{ fontSize: 10, fill: 'var(--muted-foreground)' }}
-                />
-                <Tooltip
-                  cursor={{
-                    stroke: 'var(--primary)',
-                    strokeWidth: 1,
-                    strokeDasharray: '4 4',
-                  }}
-                  reverseDirection={{ x: false, y: true }}
-                  wrapperStyle={{ zIndex: 1000 }}
-                  content={({ active, payload, label }) => {
-                    if (!active || !payload?.length) return null
-                    const rows = payload
-                      .map((entry) => ({
-                        entry,
-                        value: Number(entry.value ?? 0),
-                        meta: byDataKey.get(String(entry.dataKey ?? '')),
-                      }))
-                      .filter(
-                        (row) => !Number.isNaN(row.value) && row.value !== 0
-                      )
-                      .sort((a, b) => b.value - a.value)
-                    if (!rows.length) return null
-                    return (
-                      <div
-                        ref={tooltipScrollRef}
-                        className='min-w-[180px] overflow-y-auto rounded-lg border bg-background shadow-sm'
-                        style={{ maxHeight: 'min(80vh, 720px)' }}
-                      >
-                        <div className='sticky top-0 z-10 border-b border-border/50 bg-background px-3 py-2 text-center text-xs font-medium'>
-                          {formatBucketTitle(
-                            String(label ?? ''),
-                            resolution,
-                            tz
-                          )}
-                        </div>
-                        <div className='space-y-1.5 p-3'>
-                          {rows.map(({ entry, value, meta }) => (
-                            <div
-                              key={String(entry.dataKey)}
-                              className='flex items-center justify-between gap-3 text-xs'
-                            >
-                              <div className='flex min-w-0 items-center gap-2'>
-                                <div
-                                  className='h-2 w-2 flex-shrink-0 rounded-full'
-                                  style={{ backgroundColor: entry.color }}
-                                />
-                                {meta ? (
-                                  <SeriesName
-                                    series={meta.s}
-                                    dimension={activeDimension}
-                                    className='truncate'
-                                  />
-                                ) : (
-                                  <span className='truncate'>
-                                    {String(entry.dataKey)}
-                                  </span>
-                                )}
-                              </div>
-                              <span className='font-mono font-medium'>
-                                {formatMetric(metric, value)}
-                              </span>
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-                    )
-                  }}
-                />
-                {drawOrder.map((s) => {
-                  const index = byDataKey.get(s.dataKey)?.index ?? 0
-                  return (
-                    <Area
-                      key={s.dataKey}
-                      dataKey={s.dataKey}
-                      name={seriesLabel(s)}
-                      type='monotone'
-                      fill={`url(#fill-stats-${s.dataKey})`}
-                      stroke={seriesColor(index)}
-                      strokeWidth={2}
-                      stackId={chartMode === 'stacked' ? 'a' : undefined}
-                      isAnimationActive={false}
-                    />
-                  )
-                })}
-              </AreaChart>
-            </ResponsiveContainer>
-          </div>
+          <Suspense
+            fallback={
+              <div role='status' aria-busy='true' aria-label='加载图表'>
+                <ChartSkeleton height={chartHeight} showTabs={false} />
+              </div>
+            }
+          >
+            <LazyAreaChart
+              ariaLabel={`${dimLabel}统计图`}
+              chartHeight={chartHeight}
+              rows={data?.metrics[metric] ?? []}
+              series={series}
+              drawOrder={drawOrder}
+              byDataKey={byDataKey}
+              metric={metric}
+              chartMode={chartMode}
+              resolution={resolution}
+              tz={tz}
+              activeDimension={activeDimension}
+              tooltipScrollRef={tooltipScrollRef}
+              seriesLabel={seriesLabel}
+              formatMetric={formatMetric}
+            />
+          </Suspense>
         )}
         {stats.error && data ? (
           <p className='pt-2 text-xs text-destructive'>获取统计数据失败</p>
