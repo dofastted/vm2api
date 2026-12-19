@@ -3085,6 +3085,13 @@ mod tests {
     async fn build_test_runtime(
         routing_doc: Value,
     ) -> (PathBuf, Arc<GatewaySlotCredRuntime>, Arc<Notify>) {
+        build_runtime_with_database(routing_doc, "postgres://127.0.0.1:1/nonexistent".to_owned()).await
+    }
+
+    async fn build_runtime_with_database(
+        routing_doc: Value,
+        url: String,
+    ) -> (PathBuf, Arc<GatewaySlotCredRuntime>, Arc<Notify>) {
         let dir = std::env::temp_dir().join(format!("vm2api-codex-cred-test-{}", Uuid::new_v4()));
         std::fs::create_dir_all(dir.join("vms")).unwrap();
         let vm_store = Arc::new(VmStore::new(
@@ -3104,7 +3111,7 @@ mod tests {
             project_root: dir.clone(),
             data_dir: dir.clone(),
             db_driver: gateway_store::DbBackend::Postgres,
-            database_url: Some("postgres://127.0.0.1:1/nonexistent".to_owned()),
+            database_url: Some(url),
             redis_url: None,
             pg_pool_max: 1,
             routing_file: dir.join("routing.json"),
@@ -3563,6 +3570,35 @@ mod tests {
         assert_eq!(saved["policy"]["sessionsOverride"], json!(false));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn extra4680_grant_switch() {
+        let pg = std::env::var("QUOTA_TEST_DATABASE_URL").ok();
+        let (dir, rt, _) = match pg {
+            Some(url) => build_runtime_with_database(json!({}), url).await,
+            None => build_test_runtime(json!({})).await,
+        };
+        let id = "fake-grant-switch";
+        let vm = |account| json!({"id":id,"platform":"openai","status":"running",
+            "schedulable":true,"codex":{"chatgpt_account_id":account}});
+        seed_codex_vm(&rt, id, vm("fake-a"));
+        let request = rt.vm_store.read(id).unwrap().unwrap();
+        let account = crate::cp_routes::vm_codex::codex_record_account(&request);
+        assert!(account.is_some());
+        seed_codex_vm(&rt, id, vm("fake-b"));
+        let err = rt.handle_shared_refresh_error(id, "reauth_required", 401, "fake grant revoked");
+        assert_eq!(err.code, "oauth_revoked");
+        let after = to_serde(&JsValue::Object(rt.vm_store.read(id).unwrap().unwrap()));
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(after["status"], "running");
+        assert_eq!(after["schedulable"], true);
+        assert!(after.get("refresh_error").is_none());
+        assert!(after.get("unschedulable").is_none());
+        if std::env::var_os("QUOTA_TEST_DATABASE_URL").is_some() {
+            let store = Vm2Store::from_gateway(&rt.gateway_store);
+            assert!(store.codex_slot_runtime().get(id).await.unwrap().is_none());
+        }
     }
 
     #[tokio::test]
