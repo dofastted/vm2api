@@ -1750,7 +1750,13 @@ impl NodeRuntimeState {
             scheduler_proto::codex_quota::SampleOrder::Timestamp
         };
         if codex && official {
-            FutureClamp::restore(&mut st.quota_future_clamps[2], upd.codex_credits_future);
+            for (memo, stored) in st
+                .quota_future_clamps
+                .iter_mut()
+                .zip(upd.codex_quota_future)
+            {
+                FutureClamp::restore(memo, stored);
+            }
         }
         let mut skip = [false; 5];
         for (i, stamp) in stamps.iter_mut().enumerate() {

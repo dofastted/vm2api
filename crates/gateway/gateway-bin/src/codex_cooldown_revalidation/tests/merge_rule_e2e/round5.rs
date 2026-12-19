@@ -72,6 +72,8 @@ enum Event {
     Future,
     Gate,
     FutureSample(u64, bool),
+    /// A probe whose 5h / 7d windows are sampled a day ahead (+ offset) of the base, 5h = pct.
+    FutureWindow(u64, u64),
     Restart,
     /// The standby boots now from the committed disk and row (no time passes).
     StandbyBoot,
@@ -88,15 +90,16 @@ type Values = [Option<u64>; 5];
 fn replay(log: &[(u64, u64, bool, Values)]) -> Values {
     let mut times = [None; 5];
     let mut result = [None; 5];
-    let mut highest_future_credit = None;
+    // Per field: a future stamp at or below the highest one seen keeps its first clamp.
+    let mut highest_future = [None; 5];
     for &(raw, now, passive, fields) in log {
         let at = raw.min(now);
         for (i, value) in fields.into_iter().enumerate() {
-            if i == 4 && value.is_some() && raw > now {
-                if highest_future_credit.is_some_and(|highest| raw <= highest) {
+            if value.is_some() && raw > now {
+                if highest_future[i].is_some_and(|highest| raw <= highest) {
                     continue;
                 }
-                highest_future_credit = Some(raw);
+                highest_future[i] = Some(raw);
             }
             if value.is_some() && times[i].is_none_or(|old| at > old || (at == old && passive)) {
                 times[i] = Some(at);
@@ -292,14 +295,16 @@ async fn run(seed: u64, events: &[Event], pg: Option<&vm2_store::Store>) {
                 flush_test_frames(&engine, pg, &mut row, frames).await;
             }
             Probe | Opening | TiedProbe | CreditProbe | Credits | Weekly | Future | Gate
-            | FutureSample(..) => {
+            | FutureSample(..) | FutureWindow(..) => {
                 at = match event {
                     Opening | TiedProbe | CreditProbe => now,
                     Gate => {
                         future_base = now;
                         now
                     }
-                    FutureSample(offset, _) => future_base + 86_400_000 + offset,
+                    FutureSample(offset, _) | FutureWindow(offset, _) => {
+                        future_base + 86_400_000 + offset
+                    }
                     Future => now + 86_400_000,
                     Credits | Weekly => now - 1500,
                     _ => now - 250,
@@ -309,23 +314,30 @@ async fn run(seed: u64, events: &[Event], pg: Option<&vm2_store::Store>) {
                     FutureSample(_, flag) => flag,
                     _ => pct % 2 == 0,
                 };
-                if matches!(event, Probe | Opening | TiedProbe | Gate) {
+                if matches!(event, Probe | Opening | TiedProbe | Gate | FutureWindow(..)) {
                     values[0] = Some(match event {
                         Opening => 30,
                         Gate => 100,
+                        FutureWindow(_, pct) => pct,
                         _ => pct,
                     });
                     values[2] = Some(at / 1000 * 1000 + 3_600_000);
                 }
-                if matches!(event, Probe | Opening | TiedProbe | Weekly | Gate) {
-                    values[1] = Some(if matches!(event, Opening | Gate) {
+                if matches!(
+                    event,
+                    Probe | Opening | TiedProbe | Weekly | Gate | FutureWindow(..)
+                ) {
+                    values[1] = Some(if matches!(event, Opening | Gate | FutureWindow(..)) {
                         40
                     } else {
                         100 - pct
                     });
                     values[3] = Some(at / 1000 * 1000 + 86_400_000);
                 }
-                if !matches!(event, Weekly | Opening | TiedProbe | Gate) {
+                if !matches!(
+                    event,
+                    Weekly | Opening | TiedProbe | Gate | FutureWindow(..)
+                ) {
                     values[4] = Some(u64::from(has));
                 }
                 let payload = wham_payload(
@@ -640,6 +652,26 @@ async fn database() -> Option<vm2_store::Store> {
     } else {
         None
     }
+}
+
+/// #4663 review P2-3: three probes sampled a day ahead at writer clocks T, T+1s, T+2s; the third
+/// re-sends the first one's stamp. Persistence keeps the node's high-water rule for windows too.
+#[tokio::test]
+async fn review_future_window() {
+    let _guard = PG_SLOT.lock().await;
+    run(
+        10010,
+        &[
+            FutureWindow(0, 30),
+            FutureWindow(2000, 100),
+            FutureWindow(0, 30),
+            Restart,
+            FutureWindow(0, 30),
+            Promotion,
+        ],
+        database().await.as_ref(),
+    )
+    .await;
 }
 
 /// #4663 review P2-1: a refresh error of an empty row's account, then B's row, a switch to A, A's
@@ -985,6 +1017,9 @@ async fn deterministic_quota_interleavings() {
                 FutureSample(0, true),
                 Restart,
                 FutureSample(0, true),
+                FutureWindow(0, 30),
+                FutureWindow(2000, 100),
+                FutureWindow(0, 30),
             ]);
             events.extend([CreditProbe, StandbyBoot, TiedCreditFrame, Tick, Promotion]);
             events.extend([Switch, RefreshError, SwitchBack, Restart]);

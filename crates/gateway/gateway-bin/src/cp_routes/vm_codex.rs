@@ -1278,18 +1278,18 @@ fn patch_vm_quota_record(
             );
             written = merged.applied.contains(&true);
             if !written {
-                if !merged.credits_clock_changed {
+                if !merged.future_clock_changed {
                     return Patch::Skip;
                 }
                 // A higher producer stamp can tie the held field after clamping. Record only
                 // its ordering information, without refreshing usage or clearing an error.
-                let key = vm2_schedcfg::codex_quota_record::CREDITS_FUTURE_KEY;
-                let mut extra = match codex.get("extra") {
-                    Some(JsValue::Object(o)) => o.clone(),
-                    _ => JsObject::new(),
-                };
-                extra.set(key, from_serde(&merged.extra[key]));
-                codex.set("extra", JsValue::Object(extra));
+                let mut extra = codex_val
+                    .get("extra")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                vm2_schedcfg::codex_quota_record::copy_future_clocks(&mut extra, &merged.extra);
+                codex.set("extra", from_serde(&Value::Object(extra)));
                 rec.set("codex", JsValue::Object(codex));
                 return Patch::Mutated;
             }
@@ -1497,9 +1497,10 @@ fn probe_runtime_record(
     if !merged.applied.contains(&true)
         && let Some(mut row) = existing
     {
-        if merged.credits_clock_changed {
-            let key = vm2_schedcfg::codex_quota_record::CREDITS_FUTURE_KEY;
-            row.extra[key] = merged.extra[key].clone();
+        if merged.future_clock_changed
+            && let Some(extra) = row.extra.as_object_mut()
+        {
+            vm2_schedcfg::codex_quota_record::copy_future_clocks(extra, &merged.extra);
         }
         return row;
     }

@@ -305,7 +305,8 @@ pub struct Stamped<T> {
 pub struct QuotaFields<T> {
     /// The account key the fields belong to (`account_session_key`); `None` = not recorded.
     pub account: Option<String>,
-    pub credits_future: Option<FutureClamp>,
+    /// Per field, the high-water mark of a skewed producer ([`FutureClamp`]).
+    pub future: [Option<FutureClamp>; 5],
     pub fields: [Option<Stamped<T>>; 5],
 }
 
@@ -313,7 +314,7 @@ impl<T> Default for QuotaFields<T> {
     fn default() -> Self {
         Self {
             account: None,
-            credits_future: None,
+            future: [None; 5],
             fields: Default::default(),
         }
     }
@@ -345,7 +346,7 @@ pub fn merge_fields<T>(
     let switched = matches!((&out.account, &incoming.account), (Some(a), Some(b)) if a != b);
     if switched {
         out.fields = Default::default();
-        out.credits_future = None;
+        out.future = [None; 5];
     }
     if incoming.account.is_some() {
         out.account = incoming.account;
@@ -354,8 +355,9 @@ pub fn merge_fields<T>(
     for (i, inc) in incoming.fields.into_iter().enumerate() {
         let Some(mut inc) = inc else { continue };
         inc.at = inc.at.map(|at| {
-            if i == QuotaField::Credits as usize && matches!(order, SampleOrder::Timestamp) {
-                FutureClamp::apply(&mut out.credits_future, at, now_ms)
+            // Like the node, a timed writer keeps the first clamp of a re-sent future stamp.
+            if matches!(order, SampleOrder::Timestamp) {
+                FutureClamp::apply(&mut out.future[i], at, now_ms)
             } else {
                 clamp_sample_time(at, now_ms)
             }
@@ -391,7 +393,9 @@ pub fn newest_fields<T: Clone>(
         {
             continue;
         }
-        FutureClamp::restore(&mut out.credits_future, src.credits_future);
+        for (memo, stored) in out.future.iter_mut().zip(src.future) {
+            FutureClamp::restore(memo, stored);
+        }
         for f in QuotaField::ALL {
             let Some(cand) = src.get(f) else { continue };
             let rank = cand.at.map(|at| held_rank(at, now_ms));
@@ -429,7 +433,7 @@ mod tests {
         QuotaFields {
             account: account.map(str::to_owned),
             fields: [w5, w7, credits, None, None],
-            credits_future: None,
+            future: [None; 5],
         }
     }
 
