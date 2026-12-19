@@ -495,7 +495,9 @@ export function pruneUnusedVersions(
   { retainCount = DEFAULT_RETAIN_VERSIONS, isProcessAlive = defaultIsProcessAlive } = {},
 ) {
   const p = storePaths(storeRoot)
+  checkSharedStorePath(p.root, ['claude', 'versions'])
   if (!fs.existsSync(p.versionsDir)) return { removed: [], kept: [] }
+  checkSharedStorePath(p.root, ['claude', 'locks'])
 
   const currentVer = readSymlinkVersion(p.currentLink)
   const previousVer = readSymlinkVersion(p.previousLink)
@@ -533,12 +535,9 @@ export function pruneUnusedVersions(
       kept.push(item.version)
       continue
     }
+    checkSharedStorePath(p.root, ['claude', 'versions', item.version])
     try {
-      // Restore write bit temporarily on the retired version directory/file so rm succeeds cleanly.
-      const binPath = path.join(item.dirPath, 'claude')
-      if (process.platform !== 'win32' && fs.lstatSync(binPath, { throwIfNoEntry: false })?.isFile()) {
-        fs.chmodSync(binPath, 0o600)
-      }
+      // Unlink needs a writable directory. Never change the executable's mode through an alias.
       fs.rmSync(item.dirPath, { recursive: true, force: true })
       removed.push(item.version)
     } catch {

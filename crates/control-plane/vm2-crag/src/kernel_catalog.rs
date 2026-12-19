@@ -959,18 +959,19 @@ impl CatalogEnv {
     }
 
     pub fn describe_for_slot(&self, digests: &DigestCache, vm: Option<&Value>) -> Value {
-        let arch = match vm {
-            Some(vm) => self.package.slot_arch(vm),
-            None => self.package.target_arch(),
-        };
-        let mut opts = VerifyOpts::new(&arch);
-        if vm.is_some() && self.package.is_custom_os_slot(vm) {
+        let (arch, custom) = self.package.catalog_target(vm);
+        self.describe_for_target(digests, &arch, custom)
+    }
+
+    pub fn describe_for_target(&self, digests: &DigestCache, arch: &str, custom: bool) -> Value {
+        let mut opts = VerifyOpts::new(arch);
+        if custom {
             opts.allow_unbundled_store = true;
-            opts.shared_claude_store_root = self.package.store_for_arch(&arch);
+            opts.shared_claude_store_root = self.package.store_for_arch(arch);
         }
         json!([
             self.describe_cli(),
-            self.describe_crag(digests, &arch, &opts)
+            self.describe_crag(digests, arch, &opts)
         ])
     }
 

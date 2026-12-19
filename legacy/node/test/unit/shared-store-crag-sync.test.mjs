@@ -6,10 +6,11 @@ import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { stageBundledAuthClaude } from '../../src/lib/oauth/claude-auth-login.mjs'
+import { pruneUnusedVersions } from '../../src/lib/vm/claude-store-updater.mjs'
 import { activateCragLicense } from '../../src/lib/vm/crag-license.mjs'
 import { buildHostMap, mapHostPath } from '../../src/lib/vm/host-path.mjs'
 import { installKernelTargets } from '../../src/lib/vm/kernel-install.mjs'
-import { buildKvmRunArgs, cragCustomOsDockerMountArgs } from '../../src/lib/vm/vm-runtime.mjs'
+import { buildKvmRunArgs, cragCustomOsDockerMountArgs, startVmRuntime } from '../../src/lib/vm/vm-runtime.mjs'
 import {
   inspectKernelChanges,
   materializeCragV2,
@@ -19,7 +20,7 @@ import {
   syncSharedStoreCrag,
   verifyCragV2Tree,
 } from '../../src/lib/vm/wrap-cli-runtime.mjs'
-import { fixtureAuthority, issueUniversalCode } from '../../../../test/fixtures/crag-license.mjs'
+import { fixtureAuthority, issueUniversalCode, seedEncryptedPackage } from '../../../../test/fixtures/crag-license.mjs'
 
 const unixTest = process.platform === 'win32' ? test.skip : test
 const sha = (bytes) => crypto.createHash('sha256').update(bytes).digest('hex')
@@ -169,6 +170,51 @@ function seedSharedClaudeCurrent(storeDir, claudeElf, claudeVersion = '2.1.321')
   fs.rmSync(link, { force: true })
   fs.symlinkSync(`versions/${claudeVersion}/claude`, link)
 }
+
+unixTest('ARM prune and Docker recreation reject links into the active amd64 store', async (t) => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'kin-store-arch-')))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const store = path.join(root, 'store')
+  const arm = path.join(store, 'arm64')
+  const bin = path.join(store, 'claude/versions/2.1.337/claude')
+  seedSharedClaudeCurrent(store, 'amd64', '2.1.337')
+  fs.mkdirSync(path.join(arm, 'claude'), { recursive: true })
+  fs.symlinkSync('../../claude/versions', path.join(arm, 'claude/versions'))
+  assert.throws(() => pruneUnusedVersions(arm, { retainCount: 0 }), { code: 'shared_store_symlink_rejected' })
+  assert.equal(fs.readFileSync(bin, 'utf8'), 'amd64')
+  assert.equal(fs.statSync(bin).mode & 0o777, 0o555)
+
+  const vm = {
+    id: 'vm-52',
+    kernel: 'crag-debian13',
+    dataplane: 'crag',
+    crag_kernel_version: 'v2',
+    runtime: { type: 'docker', arch: 'arm64', container: 'kin-52' },
+  }
+  fs.rmSync(arm, { recursive: true })
+  seedEncryptedPackage(root, { arch: 'arm64' })
+  const installed = materializeCragV2(root, vm, { select: true })
+  assert.equal(installed.ok, true, installed.error)
+  fs.renameSync(arm, `${arm}.saved`)
+  fs.symlinkSync('.', arm)
+  const dockerTrace = path.join(root, 'docker-trace')
+  const oldPath = process.env.PATH
+  fs.writeFileSync(
+    path.join(root, 'docker'),
+    `#!${process.execPath}\nrequire('node:fs').appendFileSync(${JSON.stringify(dockerTrace)}, process.argv.slice(2).join(' ') + '\\n')\n`,
+    { mode: 0o755 },
+  )
+  process.env.PATH = `${root}${path.delimiter}${oldPath}`
+  t.after(() => {
+    process.env.PATH = oldPath
+  })
+  assert.throws(() => cragCustomOsDockerMountArgs(vm, { projectRoot: root, headlessBridge: true }), {
+    code: 'shared_store_arch_mismatch',
+  })
+  const result = await startVmRuntime(vm, root, { recreate: true, useInstalledCrag: true, routing: {} })
+  assert.equal(result.code, 'shared_store_arch_mismatch', JSON.stringify(result))
+  assert.equal(fs.existsSync(dockerTrace), false, 'invalid store must fail before Docker removal or creation')
+})
 
 unixTest(
   'syncSharedStoreCrag installs read-only immutable versions, flips relative symlinks, and prunes old copies',

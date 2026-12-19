@@ -735,8 +735,16 @@ pub fn prune_unused_versions(
     alive: &dyn Fn(i64) -> bool,
 ) -> Value {
     let p = store_paths(store_root);
+    let versions = Path::new("claude/versions");
+    if let Err(e) = crate::shared_store::check_store_path(&p.root, versions, false) {
+        return fail("store_unavailable", e.to_string());
+    }
     if !p.versions_dir.exists() {
         return json!({ "removed": [], "kept": [] });
+    }
+    if let Err(e) = crate::shared_store::check_store_path(&p.root, Path::new("claude/locks"), false)
+    {
+        return fail("store_unavailable", e.to_string());
     }
     let current = read_symlink_version(&p.current_link);
     let previous = read_symlink_version(&p.previous_link);
@@ -787,9 +795,9 @@ pub fn prune_unused_versions(
             kept.push(v);
             continue;
         }
-        let bin = dir.join("claude");
-        if std::fs::symlink_metadata(&bin).is_ok_and(|st| st.is_file()) {
-            let _ = std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o600));
+        let relative = Path::new("claude/versions").join(&v);
+        if let Err(e) = crate::shared_store::check_store_path(&p.root, &relative, false) {
+            return fail("store_unavailable", e.to_string());
         }
         match std::fs::remove_dir_all(&dir) {
             Ok(()) => removed.push(v),

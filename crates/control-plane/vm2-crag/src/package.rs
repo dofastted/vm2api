@@ -1191,6 +1191,14 @@ impl PackageEnv {
         self.target_arch()
     }
 
+    /// The catalogue pin and shared-store verification both depend on this target.
+    pub fn catalog_target(&self, vm: Option<&Value>) -> (String, bool) {
+        match vm {
+            Some(slot) => (self.slot_arch(slot), self.is_custom_os_slot(vm)),
+            None => (self.target_arch(), false),
+        }
+    }
+
     /// `cragV2PackageRoot(projectRoot, arch)` (`Err` = `kernel_cache_invalid`).
     pub fn package_root(&self, arch: &str) -> Result<Option<PathBuf>, String> {
         let env = js_trim_owned(&self.crag_v2_root);
@@ -1696,6 +1704,26 @@ mod tests {
             env.slot_arch(&serde_json::json!({"node_id":"remote"})),
             "amd64"
         );
+    }
+
+    #[test]
+    fn arm_fleet_catalog_keeps_legacy_kvm_and_docker_pins_separate() {
+        let env = PackageEnv {
+            host_arch: "arm64".into(),
+            docker_default_platform: "linux/amd64".into(),
+            os_runtime_mode: String::new(),
+            ..PackageEnv::from_process(PathBuf::new())
+        };
+        let kvm = serde_json::json!({"runtime_type": "kvm", "kernel": "crag-debian13"});
+        let docker = serde_json::json!({"runtime": {"type": "docker"}, "kernel": "crag-debian13"});
+        let mut entries = std::collections::HashMap::new();
+        for (vm, expected) in [(&kvm, "amd64"), (&docker, "arm64")] {
+            let pin = entries
+                .entry(env.catalog_target(Some(vm)))
+                .or_insert_with_key(|(arch, _)| format!("release-{arch}"));
+            assert_eq!(pin, &format!("release-{expected}"));
+        }
+        assert_eq!(entries.len(), 2);
     }
 
     #[test]

@@ -41,8 +41,9 @@ pub trait FleetOps: Send + Sync {
     fn inspect(&self, vm: &JsObject) -> Option<crate::naming::InspectInfo>;
     /// The image id the slot's container should run (`slotContainerImageMismatch`'s target).
     fn target_image_id(&self, vm: &JsObject) -> Option<String>;
-    /// The CRAG catalogue entry (`describeKernelCatalog(...).find(id === 'crag')`).
-    fn crag_entry(&self, vm: Option<&JsObject>) -> Option<JsObject>;
+    /// Resolve the architecture and custom OS mode once for both cache lookup and verification.
+    fn crag_target(&self, vm: Option<&JsObject>) -> (String, bool);
+    fn crag_entry(&self, arch: &str, custom: bool) -> Option<JsObject>;
     /// `materializeSlotDataplane(project, vm, dataplane, ...)` (sync) →
     /// `{ ok, kernel_changed, code?, error?, ... }`.
     fn lay_out<'a>(&'a self, vm: &'a JsObject, dataplane: &'a str) -> BoxFut<'a, JsObject>;
@@ -678,12 +679,9 @@ pub async fn reconcile_fleet(
         .iter()
         .map(|vm| {
             let (action, reason) = if want_crag {
-                let slot = JsValue::Object(vm.clone());
-                let arch = crate::kernel_config::slot_crag_arch(&slot, env, std::env::consts::ARCH);
-                let custom = crate::kind::is_custom_os_slot(&slot, &Default::default(), env);
                 let entry = entries
-                    .entry((arch, custom))
-                    .or_insert_with(|| ops.crag_entry(Some(vm)));
+                    .entry(ops.crag_target(Some(vm)))
+                    .or_insert_with_key(|(arch, custom)| ops.crag_entry(arch, *custom));
                 let pin = target_pin(entry.as_ref(), &req.crag_tag);
                 let mismatch = pin.as_ref().is_some_and(|(k, v)| {
                     let field = if *k == "expected_tag" {
@@ -907,7 +905,9 @@ pub async fn reconcile_fleet(
     out.set("recreate_outdated_images", req.recreate_outdated_images);
     if want_crag {
         if entries.is_empty() {
-            entries.insert(("", false), ops.crag_entry(None));
+            let target = ops.crag_target(None);
+            let entry = ops.crag_entry(&target.0, target.1);
+            entries.insert(target, entry);
         }
         let ready = entries
             .values()
@@ -1148,7 +1148,8 @@ impl SlotLifecycle {
     /// `refreshSyncedCragInstallation(project, id, vm)`.
     async fn refresh_crag_installation(&self, ops: &dyn FleetOps, id: &str, vm: &JsObject) {
         let manifest = ops.crag_manifest(vm);
-        let catalog = ops.crag_entry(Some(vm));
+        let (arch, custom) = ops.crag_target(Some(vm));
+        let catalog = ops.crag_entry(&arch, custom);
         let inst = vm
             .get("kernel_installation")
             .and_then(JsValue::as_object)

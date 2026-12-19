@@ -780,10 +780,8 @@ export function prepareCragSubscriptionBinding(projectRoot, vm, { preferInstalle
     subscriptionSlot(vm)
     slotAuthority(projectRoot, vm, preferInstalled)
     if (isKvmRuntime(vm) && !vm.node_id) {
-      kvmSubscriptionMachineId(vm)
-      const machineFile = path.join(projectRoot, 'vms', vm.id, 'machine-id')
-      const stat = fs.lstatSync(machineFile, { throwIfNoEntry: false })
-      if (stat && !stat.isFile()) fail('license_unconfigured')
+      // Validate existing identity before initialization can overwrite a mismatch.
+      readKvmSubscriptionMachineId(projectRoot, vm, { allowMissingFile: true })
     }
     ensureGuestMachineIdFile(
       projectRoot,

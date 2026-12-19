@@ -1031,13 +1031,16 @@ impl vm2_slot::fleet::FleetOps for HostFleetOps {
     fn target_image_id(&self, vm: &JsObject) -> Option<String> {
         (self.deps.target_image_id)(&val(vm))
     }
-    fn crag_entry(&self, vm: Option<&JsObject>) -> Option<JsObject> {
+    fn crag_target(&self, vm: Option<&JsObject>) -> (String, bool) {
+        self.deps.package.env().catalog_target(vm.map(val).as_ref())
+    }
+    fn crag_entry(&self, arch: &str, custom: bool) -> Option<JsObject> {
         let cat = vm2_crag::kernel_catalog::CatalogEnv {
             package: self.deps.package.env().clone(),
             wrap_cli_root: self.deps.wrap.catalog.wrap_cli_root.clone(),
             kernel_bin: self.deps.wrap.catalog.kernel_bin.clone(),
         };
-        cat.describe_for_slot(self.deps.package.digests(), vm.map(val).as_ref())
+        cat.describe_for_target(self.deps.package.digests(), arch, custom)
             .as_array()?
             .iter()
             .find(|e| e.get("id").and_then(Value::as_str) == Some("crag"))

@@ -754,8 +754,7 @@ pub fn slot_crag_arch(vm: &JsValue, env: &SlotEnv, process_arch: &str) -> &'stat
     ])
     .map(|v| js_trim(&v.to_js_string()).to_lowercase())
     .unwrap_or_default();
-    let remote = vm.get("node_id").is_some_and(JsValue::truthy)
-        || get(vm.get("runtime"), "type").and_then(JsValue::as_str) == Some("kvm");
+    let remote = vm.get("node_id").is_some_and(JsValue::truthy) || crate::kind::is_kvm_runtime(vm);
     vm2_core::crag_target::slot_arch(
         process_arch,
         env.get_or_empty("DOCKER_DEFAULT_PLATFORM"),
