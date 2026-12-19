@@ -488,12 +488,20 @@ fn live_seat_sessions(node: &Value) -> Vec<Value> {
 
 fn build_seat_entry(node: &Value, rank: Option<&SeatRank>, default_main_pool: &str) -> Value {
     let live_max = [
+        num0(node.get("max_primary_sessions")),
         num0(node.get("max_sessions")),
-        num0(node.get("effective_max_concurrency")),
-        num0(node.get("max_concurrency")),
     ]
     .into_iter()
-    .find(|v| *v != 0.0)
+    .filter(|v| *v > 0.0)
+    .reduce(f64::min)
+    .or_else(|| {
+        [
+            num0(node.get("effective_max_concurrency")),
+            num0(node.get("max_concurrency")),
+        ]
+        .into_iter()
+        .find(|v| *v > 0.0)
+    })
     .unwrap_or(0.0);
     let sessions = live_seat_sessions(node);
     let in_flight = num0(node.get("in_flight"));
@@ -1753,6 +1761,18 @@ mod codex_routing_summary_tests {
         assert_eq!(one["quota_policy"]["max_sessions"], json!(7));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn primary_limit_bounds_live_denominator() {
+        let row = build_seat_entry(
+            &json!({"max_sessions":6,"max_primary_sessions":2,
+            "max_subagents_per_session":3,"active_sessions":2}),
+            None,
+            "anthropic",
+        );
+        assert_eq!(row["seats_used"], 2);
+        assert_eq!(row["seats_max"], 2);
     }
 
     #[test]

@@ -167,8 +167,8 @@ export function VmSchedulingBlock({
   const concMax = conc?.max ?? Number(vm.max_concurrency ?? 0)
   const rpmMax = rpm?.max ?? Number(vm.max_rpm ?? 0)
   const rpmNow = rpm?.n ?? (Number(vm.rpm) || 0)
-  const seatsMax = Number(vm.seats_max ?? vm.session_slots ?? 0)
   const occ = vmSessionOccupancy(vm)
+  const seatsMax = codex ? (occ?.max ?? '不限') : (vm.seats_max ?? vm.session_slots ?? '—')
   const queued = Number(vm.queue_depth) || 0
   const custom = overrideCount(vm)
   const policy = codex

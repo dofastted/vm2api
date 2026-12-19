@@ -1839,6 +1839,9 @@ pub fn enrich_vm_with(
     } else {
         0.0
     };
+    let codex_limit = (codex_session_cap > 0.0).then_some(codex_session_cap);
+    let lim_primary = lim_primary.or(codex_limit);
+    let inh_primary = inh_primary.or(codex_limit);
     let codex_active = number_or0(coalesce(&[
         at(codex_seat_row, "seats_used"),
         at(live_node, "active_sessions"),
@@ -1884,15 +1887,14 @@ pub fn enrich_vm_with(
     };
     let seats_max: Option<f64> = if is_codex {
         None
-    } else if lim_sub.is_none() {
+    } else {
         let from_seat = number_or0(at(seat_row, "seats_max"));
-        Some(if from_seat > 0.0 {
+        let capacity = if from_seat > 0.0 {
             from_seat
         } else {
             resolve_session_slots(&v, routing)
-        })
-    } else {
-        Some(lim_primary.unwrap_or(0.0))
+        };
+        Some(capacity.min(lim_primary.unwrap_or(capacity)))
     };
     let is_anthropic = is_anthropic_session_vm(&v);
     let mut daily_vm = v.clone();
@@ -3081,6 +3083,26 @@ fn live_credential(i: &ListInputs, vid: &str, now: f64) -> Option<Value> {
 #[cfg(test)]
 mod codex_computer_profile_tests {
     use super::*;
+
+    #[test]
+    fn primary_limit_uses_codex_capacity_and_claude_root_limit() {
+        let codex = json!({"id":"cx", "platform":"openai", "codex":{},
+            "policy":{"maxSessions":4, "sessionsOverride":true}});
+        let out = enrich_vm(&codex, &ListInputs::default(), "admin", 0.0);
+        assert_eq!(out["max_primary_sessions"], 4);
+        let inputs = ListInputs {
+            routing: json!({"pool":{"max_primary_sessions":2,"max_subagents_per_session":3}}),
+            pool: json!({"seats":{"cc":{"seats_used":2,"seats_max":6}}}),
+            ..Default::default()
+        };
+        let out = enrich_vm(
+            &json!({"id":"cc","platform":"anthropic","session_slots":6}),
+            &inputs,
+            "admin",
+            0.0,
+        );
+        assert_eq!(out["seats_max"], 2);
+    }
 
     #[test]
     fn listed_codex_slot_carries_its_sanitized_computer_profile() {
