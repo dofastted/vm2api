@@ -34,6 +34,9 @@ enum StagedMessage {
         directive: Box<SystemDirective>,
         extra_inline_blocks: Vec<Value>,
     },
+    /// Reminder block relocated out of a stripped `OfficialEnvBlock` (`messages[1]`) into the
+    /// nearest preceding `user` turn so `messages[1]` stays pure-control for CRAG `# Environment` rebuild.
+    FoldReminder(Value),
     CarryBreakpoint(CacheControlMark),
 }
 
@@ -174,6 +177,7 @@ fn staged_has_preceding_content(staged: &[StagedMessage]) -> bool {
                     .as_ref()
                     .is_some_and(|tc| tc.is_pure_output_control(&directive.text))
         }
+        StagedMessage::FoldReminder(_) => true,
         StagedMessage::CarryBreakpoint(_) => false,
     })
 }
@@ -359,6 +363,39 @@ pub(super) fn assemble_cc_messages(
             }
             DirectiveOrigin::OfficialHarness(OfficialHarnessKind::OfficialEnvBlock) => {
                 if is_shm_channel || !is_official_cc_inbound {
+                    let env_stripped =
+                        gateway_proto::body_prep::strip_official_env_section_from_directive(
+                            &dir.text,
+                        );
+                    let remaining = match strip_official_boilerplate_from_text(&env_stripped) {
+                        Some(cleaned) => cleaned,
+                        None => env_stripped,
+                    };
+                    let effective = remaining.trim();
+                    if effective.is_empty() {
+                        if let Some(pure_dir) = stripped_directive_as_pure_control(dir) {
+                            leading_mid_directives.push(pure_dir);
+                        }
+                        continue;
+                    }
+                    // Surgical `# Environment` stripping: preserve co-located non-environment
+                    // sections (e.g. `# MCP Server Instructions`, `# Language`, `# Advisor Tool`, Skills).
+                    let wrapped = ReminderWrapper::wrap_bare_idempotent(effective, true);
+                    if !wrapped.trim().is_empty() {
+                        let cc = if matches!(
+                            prompt_mode,
+                            CcPromptMode::Official | CcPromptMode::OfficialFull
+                        ) {
+                            None
+                        } else {
+                            dir.cache_control.as_ref()
+                        };
+                        leading_reminder_blocks.push(make_text_block_no_global_scope(
+                            wrapped,
+                            cc,
+                            default_ttl,
+                        ));
+                    }
                     if let Some(pure_dir) = stripped_directive_as_pure_control(dir) {
                         leading_mid_directives.push(pure_dir);
                     }
@@ -495,11 +532,73 @@ pub(super) fn assemble_cc_messages(
                     continue;
                 }
                 DirectiveOrigin::OfficialHarness(OfficialHarnessKind::OfficialEnvBlock)
-                | DirectiveOrigin::OfficialHarness(OfficialHarnessKind::OfficialAttributionBlock)
+                    if is_shm_channel || !is_official_cc_inbound =>
+                {
+                    let env_stripped =
+                        gateway_proto::body_prep::strip_official_env_section_from_directive(
+                            &dir.text,
+                        );
+                    let remaining = match strip_official_boilerplate_from_text(&env_stripped) {
+                        Some(cleaned) => cleaned,
+                        None => env_stripped,
+                    };
+                    let effective = remaining.trim();
+                    if effective.is_empty() {
+                        // #74 cascade guard + #4195 carry-over: never swallow per-turn
+                        // `output_config` or `cache_control` when stripping pure `# Environment`!
+                        if let Some(cc) = directive_cache_control(dir) {
+                            after_item_dirs
+                                .entry(idx)
+                                .or_default()
+                                .push(StagedMessage::CarryBreakpoint(cc));
+                        }
+                        if let Some(pure_dir) = stripped_directive_as_pure_control(dir) {
+                            after_item_dirs.entry(idx).or_default().push(
+                                StagedMessage::MidSystem {
+                                    directive: Box::new(pure_dir),
+                                    extra_inline_blocks: Vec::new(),
+                                },
+                            );
+                        }
+                        continue;
+                    }
+                    // Surgical `# Environment` stripping on mixed `messages[1]` `role: "system"`
+                    // turns: drop ONLY `# Environment` / model / date / `<total_tokens>`, fold the
+                    // surviving non-environment sections (`# MCP Server Instructions`, `# Language`,
+                    // `# Advisor Tool`, deferred tools, Skills) into the preceding `user` turn as a
+                    // `<system-reminder>`, and keep `messages[1]` pure-control so CRAG rebuilds the
+                    // slot-aligned `# Environment` (with `caller_cwd`) in `messages[1]`!
+                    let wrapped = ReminderWrapper::wrap_bare_idempotent(effective, false);
+                    if !wrapped.trim().is_empty() {
+                        let cc = directive_cache_control(dir);
+                        let reminder_blk =
+                            make_text_block_no_global_scope(wrapped, cc.as_ref(), default_ttl);
+                        after_item_dirs
+                            .entry(idx)
+                            .or_default()
+                            .push(StagedMessage::FoldReminder(reminder_blk));
+                    } else if let Some(cc) = directive_cache_control(dir) {
+                        after_item_dirs
+                            .entry(idx)
+                            .or_default()
+                            .push(StagedMessage::CarryBreakpoint(cc));
+                    }
+                    if let Some(pure_dir) = stripped_directive_as_pure_control(dir) {
+                        after_item_dirs
+                            .entry(idx)
+                            .or_default()
+                            .push(StagedMessage::MidSystem {
+                                directive: Box::new(pure_dir),
+                                extra_inline_blocks: Vec::new(),
+                            });
+                    }
+                    continue;
+                }
+                DirectiveOrigin::OfficialHarness(OfficialHarnessKind::OfficialAttributionBlock)
                     if is_shm_channel || !is_official_cc_inbound =>
                 {
                     // #74 cascade guard + #4195 carry-over: never swallow per-turn
-                    // `output_config` or `cache_control` when stripping `# Environment`!
+                    // `output_config` or `cache_control` when stripping attribution!
                     if let Some(cc) = directive_cache_control(dir) {
                         after_item_dirs
                             .entry(idx)
@@ -935,6 +1034,9 @@ pub(super) fn assemble_cc_messages(
                     "content": wire_blocks,
                 }));
             }
+            StagedMessage::FoldReminder(blk) => {
+                fold_reminder_into_nearest_user(&mut out_messages, blk.clone());
+            }
             StagedMessage::CarryBreakpoint(mark) => {
                 attach_carried_breakpoint_to_out_messages(&mut out_messages, mark, default_ttl);
             }
@@ -1115,7 +1217,7 @@ fn find_next_non_pure_role(rest: &[StagedMessage]) -> Option<FlatRole> {
                 }
                 // Another non-empty MidSystem merges into the same system slot; keep looking ahead.
             }
-            StagedMessage::CarryBreakpoint(_) => continue,
+            StagedMessage::FoldReminder(_) | StagedMessage::CarryBreakpoint(_) => continue,
             _ => {}
         }
     }
