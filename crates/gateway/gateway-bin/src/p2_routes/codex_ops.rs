@@ -91,6 +91,7 @@ pub(super) async fn execute_codex_account_op_with_failover(
             api_key,
             headers,
             ActionAcquireSpec {
+                image_route: None,
                 request_id: request_id.clone(),
                 codex_body: Some(outbound_body),
                 attempt_no: attempt_idx as u32,
@@ -105,7 +106,8 @@ pub(super) async fn execute_codex_account_op_with_failover(
                 session_id_override: session_override.clone(),
                 max_wait_ms: Some(attempt_rem_ms),
             },
-        );
+        )
+        .map_err(IntoResponse::into_response)?;
         let acquired = if let Some(prev_guard) = active_lease.take() {
             let (st_code, fail_code, fail_msg, ra, prev_qh) = last_outcome
                 .as_ref()
@@ -655,6 +657,7 @@ pub(super) async fn execute_codex_account_op_stream_with_failover(
             api_key,
             headers,
             ActionAcquireSpec {
+                image_route: None,
                 request_id: request_id.clone(),
                 codex_body: Some(outbound_body),
                 attempt_no: attempt_idx as u32,
@@ -669,7 +672,8 @@ pub(super) async fn execute_codex_account_op_stream_with_failover(
                 session_id_override: session_override.clone(),
                 max_wait_ms: Some(attempt_rem_ms),
             },
-        );
+        )
+        .map_err(IntoResponse::into_response)?;
         let acquired = if let Some(prev_guard) = active_lease.take() {
             let prev_exit_id = prev_guard.exit_id().map(str::to_owned);
             let fail = action_failure_report(

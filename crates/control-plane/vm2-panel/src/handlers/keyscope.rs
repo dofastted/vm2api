@@ -772,6 +772,32 @@ pub struct PoolBinding {
     pub allowed_pool_ids: Vec<String>,
 }
 
+pub fn valid_image_pool_id(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id.as_bytes()[0].is_ascii_alphanumeric()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+/// Validate the submitted set before legacy normalization can add a missing default.
+pub fn image_pool_binding(default: &str, pools: &[String]) -> KResult<PoolBinding> {
+    if !pools.iter().any(|id| id == default) || pools.iter().any(|id| !valid_image_pool_id(id)) {
+        return Err(
+            KeyError::new("invalid_image_pool_binding", "默认池必须在已选生图池中")
+                .with_status(422),
+        );
+    }
+    let mut allowed_pool_ids = pools.to_vec();
+    allowed_pool_ids.sort();
+    allowed_pool_ids.dedup();
+    Ok(PoolBinding {
+        pool_binding_mode: "strict_pool".into(),
+        default_pool_id: Some(default.into()),
+        allowed_pool_ids,
+    })
+}
+
 /// `cur_bindings` = `poolsRepo.listBindingsByKey(current.id)` pool ids; `pool_exists` = `poolsRepo.get`.
 pub fn normalize_key_pool_binding_input(
     body: &Value,

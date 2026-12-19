@@ -940,9 +940,13 @@ pub(super) fn build_api_endpoints_catalog(
     out
 }
 
-/// PR1 exposes only canonical authorized identities. No fallback to the general catalogs.
-pub(crate) fn image_models_response(key: &ApiKeyAuthRecord, uri: &Uri) -> Response {
-    use gateway_ir::{IMAGE_MODELS, ImageProvider, resolve_image_model};
+pub(crate) async fn image_models_response(
+    dp: &GatewayDataPlane,
+    key: &ApiKeyAuthRecord,
+    headers: &HeaderMap,
+    uri: &Uri,
+) -> Response {
+    use gateway_ir::{ImageOperation, ImageProvider, resolve_image_model};
     let Some((route, single)) = parse_models_route(uri.path()) else {
         return crate::proxy::image_forbidden();
     };
@@ -950,16 +954,31 @@ pub(crate) fn image_models_response(key: &ApiKeyAuthRecord, uri: &Uri) -> Respon
         route,
         ModelsEndpointRoute::ListGeminiV1Beta | ModelsEndpointRoute::Single { v1beta: true }
     );
-    let mut models = IMAGE_MODELS.iter().filter(|spec| {
-        (!google_only || spec.provider == ImageProvider::Google)
-            && key
-                .allowed_models
-                .iter()
-                .any(|id| resolve_image_model(id) == Some(*spec))
-    });
+    let snapshot = match super::image_routes::ImageSnapshot::load(dp, key, headers).await {
+        Ok(snapshot) => snapshot,
+        Err(err) => {
+            let mut response = err.into_response();
+            response.headers_mut().insert(
+                http::header::CACHE_CONTROL,
+                http::HeaderValue::from_static("private, no-store"),
+            );
+            return response;
+        }
+    };
+    let mut models = super::image_routes::visible_image_models(key, &snapshot)
+        .into_iter()
+        .filter(|spec| !google_only || spec.provider == ImageProvider::Google);
     let render = |spec: &gateway_ir::ImageModelSpec| {
         if google_only {
-            json!({"name": format!("models/{}", spec.id), "displayName": spec.display_name, "supportedGenerationMethods": []})
+            let operations: Vec<_> = spec
+                .operations
+                .iter()
+                .map(|op| match op {
+                    ImageOperation::Generations => "/v1/images/generations",
+                    ImageOperation::Edits => "/v1/images/edits",
+                })
+                .collect();
+            json!({"name": format!("models/{}", spec.id), "displayName": spec.display_name, "supportedGenerationMethods": [], "imageOperations":operations})
         } else {
             let provider = match spec.provider {
                 ImageProvider::Openai => "openai",
@@ -1019,6 +1038,9 @@ pub async fn handle_models_route(
             Err(resp) => return resp,
         };
 
+    if api_key.key_mode == gateway_store::KeyMode::ImageOnly {
+        return image_models_response(dp, &api_key, headers, uri).await;
+    }
     let snap = dp.engine.config_snapshot();
     let is_v1beta = matches!(
         route,

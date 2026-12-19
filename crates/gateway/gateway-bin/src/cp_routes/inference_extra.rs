@@ -1993,11 +1993,12 @@ async fn handle_codex_files_upload_inner(
                 "Codex file upload deadline exceeded",
             );
         }
-        let acq_req = crate::p2_routes::build_action_acquire_request(
+        let acq_req = match crate::p2_routes::build_action_acquire_request(
             dp,
             &api_key,
             &parts.headers,
             crate::p2_routes::ActionAcquireSpec {
+                image_route: None,
                 request_id: req_id.clone(),
                 codex_body: None,
                 attempt_no: attempt_idx as u32,
@@ -2014,7 +2015,10 @@ async fn handle_codex_files_upload_inner(
                     .map(CompactString::from),
                 max_wait_ms: Some(rem_ms),
             },
-        );
+        ) {
+            Ok(req) => req,
+            Err(err) => return err.into_response(),
+        };
         let acquired = if let Some(prev_guard) = active_lease.take() {
             let fail = FailureReport {
                 http_status: 503,
@@ -2412,11 +2416,12 @@ async fn handle_codex_realtime_create_inner(
                 "Codex realtime call deadline exceeded",
             );
         }
-        let acq_req = crate::p2_routes::build_action_acquire_request(
+        let acq_req = match crate::p2_routes::build_action_acquire_request(
             dp,
             &api_key,
             &parts.headers,
             crate::p2_routes::ActionAcquireSpec {
+                image_route: None,
                 request_id: req_id.clone(),
                 codex_body: None,
                 attempt_no: attempt_idx as u32,
@@ -2433,7 +2438,10 @@ async fn handle_codex_realtime_create_inner(
                     .map(CompactString::from),
                 max_wait_ms: Some(rem_ms),
             },
-        );
+        ) {
+            Ok(req) => req,
+            Err(err) => return err.into_response(),
+        };
         let acquired = if let Some(prev_guard) = active_lease.take() {
             let fail = FailureReport {
                 http_status: 503,
