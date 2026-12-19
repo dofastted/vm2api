@@ -114,7 +114,8 @@ impl SchedulerEngine {
         // Every child lease stores the final root. A running child keeps that root
         // online even after its own parent's HTTP turn ends.
         if let Some(lease) = self.leases.iter().find(|lease| {
-            !lease.is_ephemeral_probe && lease.expires_at_ms > now
+            !lease.is_ephemeral_probe
+                && lease.expires_at_ms > now
                 && (lease.session_key == key || lease.parent_session_key.as_ref() == Some(&key))
         }) {
             let root = lease.parent_session_key.as_ref().unwrap_or(&key);

@@ -853,11 +853,7 @@ impl NodeMutable {
         let mid = machine_id
             .filter(|s| !s.is_empty())
             .map(CompactString::from);
-        if let Some(slot) = self
-            .recent_sessions
-            .iter_mut()
-            .find(|s| s.key == *key)
-        {
+        if let Some(slot) = self.recent_sessions.iter_mut().find(|s| s.key == *key) {
             if mid.is_some() {
                 slot.machine_id = mid;
             }
@@ -899,11 +895,7 @@ impl NodeMutable {
     }
 
     pub fn remove_recent_session(&mut self, key: &ScopedSessionKey, fast: &AtomicNodeFast) {
-        if let Some(pos) = self
-            .recent_sessions
-            .iter()
-            .position(|s| s.key == *key)
-        {
+        if let Some(pos) = self.recent_sessions.iter().position(|s| s.key == *key) {
             self.recent_sessions.swap_remove(pos);
             let max_recent = self
                 .recent_sessions

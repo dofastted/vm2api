@@ -4585,24 +4585,51 @@ async fn vm_prompt_mask_override_pg_overlay_and_pre032_fallback() {
 
 #[tokio::test]
 async fn sticky_batch_preserves_callers_and_scopes_deletes() {
-    let Some(pg) = TestPg::open("seat_scope").await else { return };
+    let Some(pg) = TestPg::open("seat_scope").await else {
+        return;
+    };
     let client = pg.pool.get().await.unwrap();
     let schema = include_str!("../../../../migrations/008_scheduler_center.sql");
-    let start = schema.find("CREATE TABLE IF NOT EXISTS scheduler_sticky_bindings").unwrap();
-    let end = schema.find("CREATE TABLE IF NOT EXISTS scheduler_node_penalties").unwrap();
+    let start = schema
+        .find("CREATE TABLE IF NOT EXISTS scheduler_sticky_bindings")
+        .unwrap();
+    let end = schema
+        .find("CREATE TABLE IF NOT EXISTS scheduler_node_penalties")
+        .unwrap();
     client.batch_execute(&schema[start..end]).await.unwrap();
-    client.batch_execute(include_str!("../../../../migrations/042_scheduler_session_seats.sql")).await.unwrap();
-    client.batch_execute(include_str!("../../../../migrations/043_scheduler_sticky_callers.sql")).await.unwrap();
+    client
+        .batch_execute(include_str!(
+            "../../../../migrations/042_scheduler_session_seats.sql"
+        ))
+        .await
+        .unwrap();
+    client
+        .batch_execute(include_str!(
+            "../../../../migrations/043_scheduler_sticky_callers.sql"
+        ))
+        .await
+        .unwrap();
     let store = SchedulerPersistenceStore::new(pg.db());
-    let row = |caller: &str| serde_json::json!({
-        "scope_kind":"session", "pool_id":"pool", "model_family":"claude", "identity_id":"P",
-        "node_key":"claude_vm:A", "node_type":"claude_vm", "node_id":"A", "api_key_id":caller,
-        "bound_at_ms":1, "last_seen_ms":2, "idle_since_ms":3, "expires_at_ms":60003
-    });
-    let batch = serde_json::from_value(serde_json::json!({"ok":true,"remaining":0,"sticky_upserts":[row("A"),row("B"),row("B")]})).unwrap();
+    let row = |caller: &str| {
+        serde_json::json!({
+            "scope_kind":"session", "pool_id":"pool", "model_family":"claude", "identity_id":"P",
+            "node_key":"claude_vm:A", "node_type":"claude_vm", "node_id":"A", "api_key_id":caller,
+            "bound_at_ms":1, "last_seen_ms":2, "idle_since_ms":3, "expires_at_ms":60003
+        })
+    };
+    let batch = serde_json::from_value(
+        serde_json::json!({"ok":true,"remaining":0,"sticky_upserts":[row("A"),row("B"),row("B")]}),
+    )
+    .unwrap();
     store.persist_drain_batch(&batch).await.unwrap();
-    assert_eq!(store.load_active_sticky_bindings(10).await.unwrap().len(), 2);
-    let delete = serde_json::from_value(serde_json::json!({"ok":true,"remaining":0,"sticky_deletes":[row("B")]})).unwrap();
+    assert_eq!(
+        store.load_active_sticky_bindings(10).await.unwrap().len(),
+        2
+    );
+    let delete = serde_json::from_value(
+        serde_json::json!({"ok":true,"remaining":0,"sticky_deletes":[row("B")]}),
+    )
+    .unwrap();
     store.persist_drain_batch(&delete).await.unwrap();
     let rows = store.load_active_sticky_bindings(10).await.unwrap();
     assert_eq!(rows.len(), 1);

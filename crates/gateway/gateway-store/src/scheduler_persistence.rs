@@ -601,7 +601,10 @@ impl SchedulerPersistenceStore {
                         .iter()
                         .map(|d| d.identity_id.to_string())
                         .collect();
-                    let key_ids: Vec<_> = sticky_deletes.iter().map(|d| d.api_key_id.as_str()).collect();
+                    let key_ids: Vec<_> = sticky_deletes
+                        .iter()
+                        .map(|d| d.api_key_id.as_str())
+                        .collect();
                     tx.execute(
                         "DELETE FROM scheduler_sticky_bindings AS t
                          USING UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[])
@@ -610,7 +613,13 @@ impl SchedulerPersistenceStore {
                            AND t.pool_id = d.pool_id
                            AND t.model_family = d.model_family
                            AND t.identity_id = d.identity_id AND t.api_key_id = d.api_key_id",
-                        &[&scope_kinds, &pool_ids, &model_families, &identity_ids, &key_ids],
+                        &[
+                            &scope_kinds,
+                            &pool_ids,
+                            &model_families,
+                            &identity_ids,
+                            &key_ids,
+                        ],
                     )
                     .await
                     .map_err(|e| StoreError::Database(e.to_string()))?;

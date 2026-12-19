@@ -1833,7 +1833,7 @@ async function persistDrainBatchToPg(pgPool, batch, permanentThresholdMs) {
            $1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[],
            $8::integer[], $9::bigint[], $10::bigint[], $11::bigint[], $12::bigint[], $13::bigint[]
          )
-         ON CONFLICT (scope_kind, pool_id, model_family, identity_id, api_key_id) DO UPDATE SET
+         ON CONFLICT (scope_kind, pool_id, model_family, identity_id) DO UPDATE SET
            node_type = EXCLUDED.node_type,
            node_id = EXCLUDED.node_id,
            machine_id = COALESCE(EXCLUDED.machine_id, scheduler_sticky_bindings.machine_id),
@@ -1869,7 +1869,7 @@ async function persistDrainBatchToPg(pgPool, batch, permanentThresholdMs) {
          WHERE t.scope_kind = d.scope_kind
            AND t.pool_id = d.pool_id
            AND t.model_family = d.model_family
-           AND t.identity_id = d.identity_id AND t.api_key_id = ''`,
+           AND t.identity_id = d.identity_id`,
         [
           rawStickyDeletes.map((d) => String(d.scope_kind)),
           rawStickyDeletes.map((d) => String(d.pool_id)),
