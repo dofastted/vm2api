@@ -561,6 +561,7 @@ fn ws_input_contains_prior_assistant_turn(items: &[serde_json::Value]) -> bool {
             Some(
                 "function_call"
                     | "custom_tool_call"
+                    | "tool_search_call"
                     | "reasoning"
                     | "compaction"
                     | "compaction_summary"

@@ -348,6 +348,337 @@ fn responses_video_added_alone_is_not_a_completed_callback() {
 }
 
 #[test]
+fn responses_client_tool_search_call_survives_json_sse_and_websocket_with_tool_use_stop() {
+    use gateway_proto::wire::anthropic::{AnthropicResponseRenderer, AnthropicStreamEncoder};
+    use gateway_proto::wire::openai_chat::{OpenAiChatResponseRenderer, OpenAiChatStreamEncoder};
+    use gateway_proto::wire::openai_responses::{
+        OpenAiResponsesResponseRenderer, OpenAiResponsesStreamEncoder,
+    };
+    use gateway_proto::wire::{ClientResponseRenderer, ClientStreamEncoder};
+
+    let reasoning = json!({
+        "type": "reasoning",
+        "id": "rs_ts_1",
+        "summary": [],
+        "encrypted_content": "enc_ts_1"
+    });
+    let search_call = json!({
+        "type": "tool_search_call",
+        "id": "tsc_1",
+        "call_id": "call_ts_1",
+        "execution": "client",
+        "status": "completed",
+        "arguments": {"paths": ["mcp__docs__"], "query": "responses api"}
+    });
+    let response = json!({
+        "id": "resp_ts_client",
+        "status": "completed",
+        "output": [reasoning, search_call]
+    });
+
+    for mode in ["json", "stream", "compact", "terminal_only"] {
+        let mut decoder = ResponsesUpstreamEventDecoder::new();
+        let mut events = Vec::new();
+        if mode == "json" {
+            decoder.decode_json_events(&response, &mut events).unwrap();
+        } else {
+            let mut frames =
+                vec![json!({"type":"response.created","response":{"id":"resp_ts_client"}})];
+            if mode != "terminal_only" {
+                let call_done = if mode == "compact" {
+                    search_call.clone()
+                } else {
+                    json!({"type": "tool_search_call", "status": "completed"})
+                };
+                frames.extend([
+                    json!({"type":"response.output_item.added","output_index":0,
+                        "item":{"type":"reasoning","id":"rs_ts_1","summary":[]}}),
+                    json!({"type":"response.output_item.done","output_index":0,"item":reasoning}),
+                    json!({"type":"response.output_item.added","output_index":1,
+                        "item":{"type":"tool_search_call","id":"tsc_1","execution":"client","status":"in_progress"}}),
+                    json!({"type":"response.output_item.done","item_id":"tsc_1","item":call_done}),
+                ]);
+            }
+            let mut terminal = response.clone();
+            if mode == "compact" {
+                terminal["output"] = json!([]);
+            }
+            frames.push(json!({"type":"response.completed","response":terminal}));
+            for frame in frames {
+                decoder
+                    .decode_chunk(None, &frame.to_string(), &mut events)
+                    .unwrap();
+            }
+            decoder.finish(&mut events).unwrap();
+        }
+
+        let mut collector = FlatResultCollector::new();
+        let mut sse = OpenAiResponsesStreamEncoder::new_sse();
+        let mut ws = OpenAiResponsesStreamEncoder::new_websocket();
+        let mut anthropic_sse = AnthropicStreamEncoder::new();
+        let mut chat_sse = OpenAiChatStreamEncoder::new();
+        let mut sse_bytes = bytes::BytesMut::new();
+        let mut anthropic_bytes = bytes::BytesMut::new();
+        let mut chat_bytes = bytes::BytesMut::new();
+        let mut ws_frames = Vec::<Value>::new();
+        for event in events {
+            collector.push(event.clone());
+            sse.encode(event.clone(), &mut sse_bytes).unwrap();
+            anthropic_sse
+                .encode(event.clone(), &mut anthropic_bytes)
+                .unwrap();
+            chat_sse.encode(event.clone(), &mut chat_bytes).unwrap();
+            for frame in ws.encode_ws_frames(event).unwrap() {
+                ws_frames.push(serde_json::from_str(&frame).unwrap());
+            }
+        }
+        let sse_frames: Vec<Value> = std::str::from_utf8(&sse_bytes)
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .map(|data| serde_json::from_str(data).unwrap())
+            .collect();
+
+        let collected = collector.finish().unwrap();
+        assert_eq!(collected.stop_reason, FlatStopReason::ToolUse, "{mode}");
+
+        let rendered = OpenAiResponsesResponseRenderer.render(&collected).unwrap();
+        let aggregate: Value = serde_json::from_slice(&rendered.body).unwrap();
+        for frames in [&sse_frames, &ws_frames] {
+            let terminal = frames.last().unwrap();
+            assert_eq!(terminal["type"], "response.completed");
+            let mut pair = frames.iter().filter(|frame| frame["output_index"] == 1);
+            assert_eq!(pair.next().unwrap()["type"], "response.output_item.added");
+            let done = pair.next().unwrap();
+            assert_eq!(done["type"], "response.output_item.done");
+            assert_eq!(done["item"], search_call, "{mode}");
+            assert!(pair.next().is_none(), "duplicate tool_search_call: {mode}");
+            for result in [&aggregate, &terminal["response"]] {
+                let output = result["output"].as_array().unwrap();
+                assert_eq!(output.len(), 2, "{mode}");
+                assert_eq!(output[0], reasoning, "{mode}");
+                assert_eq!(output[1], search_call, "{mode}");
+            }
+        }
+
+        let anthropic_json = AnthropicResponseRenderer.render(&collected).unwrap();
+        let chat_json = OpenAiChatResponseRenderer.render(&collected).unwrap();
+        for bytes in [
+            anthropic_bytes.as_ref(),
+            anthropic_json.body.as_ref(),
+            chat_bytes.as_ref(),
+            chat_json.body.as_ref(),
+        ] {
+            let text = std::str::from_utf8(bytes).unwrap();
+            assert!(
+                !text.contains("tool_search_call") && !text.contains("call_ts_1"),
+                "leaked tool_search_call to foreign protocol in {mode}: {text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn responses_server_tool_search_call_and_output_preserve_order_and_end_turn() {
+    use gateway_proto::wire::anthropic::{AnthropicResponseRenderer, AnthropicStreamEncoder};
+    use gateway_proto::wire::openai_responses::{
+        OpenAiResponsesResponseRenderer, OpenAiResponsesStreamEncoder,
+    };
+    use gateway_proto::wire::{ClientResponseRenderer, ClientStreamEncoder};
+
+    let srv_call = json!({
+        "type": "tool_search_call",
+        "id": "tsc_srv_1",
+        "call_id": "call_srv_1",
+        "execution": "server",
+        "status": "completed",
+        "arguments": {"query": "weather"}
+    });
+    let srv_output = json!({
+        "type": "tool_search_output",
+        "id": "tso_srv_1",
+        "call_id": "call_srv_1",
+        "execution": "server",
+        "status": "completed",
+        "tools": [{"type": "function", "name": "get_weather"}]
+    });
+    let paired_call = json!({
+        "type": "tool_search_call",
+        "id": "tsc_paired_2",
+        "call_id": "call_paired_2",
+        "status": "completed",
+        "arguments": {"query": "calendar"}
+    });
+    let paired_output = json!({
+        "type": "tool_search_output",
+        "id": "tso_paired_2",
+        "call_id": "call_paired_2",
+        "status": "completed",
+        "tools": [{"type": "function", "name": "list_events"}]
+    });
+    let no_exec_output = json!({
+        "type": "tool_search_output",
+        "id": "tso_srv_3",
+        "status": "completed",
+        "tools": [{"type": "function", "name": "lookup_timezone"}]
+    });
+    let message = json!({
+        "type": "message",
+        "role": "assistant",
+        "id": "msg_srv_1",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": "Found matching tools."}]
+    });
+    let response = json!({
+        "id": "resp_ts_server",
+        "status": "completed",
+        "output": [srv_call, srv_output, paired_call, paired_output, no_exec_output, message]
+    });
+
+    for mode in ["json", "stream", "compact", "terminal_only"] {
+        let mut decoder = ResponsesUpstreamEventDecoder::new();
+        let mut events = Vec::new();
+        if mode == "json" {
+            decoder.decode_json_events(&response, &mut events).unwrap();
+        } else {
+            let mut frames =
+                vec![json!({"type":"response.created","response":{"id":"resp_ts_server"}})];
+            if mode != "terminal_only" {
+                frames.extend([
+                    json!({"type":"response.output_item.added","output_index":0,
+                        "item":{"type":"tool_search_call","id":"tsc_srv_1","call_id":"call_srv_1","execution":"server","status":"in_progress"}}),
+                    json!({"type":"response.output_item.done","output_index":0,"item":srv_call}),
+                    json!({"type":"response.output_item.added","output_index":1,
+                        "item":{"type":"tool_search_output","id":"tso_srv_1","call_id":"call_srv_1","execution":"server","status":"in_progress"}}),
+                    json!({"type":"response.output_item.done","output_index":1,"item":srv_output}),
+                    json!({"type":"response.output_item.done","output_index":2,"item":paired_call}),
+                    json!({"type":"response.output_item.done","output_index":3,"item":paired_output}),
+                    json!({"type":"response.output_item.done","output_index":4,"item":no_exec_output}),
+                    json!({"type":"response.output_item.done","output_index":5,"item":message}),
+                ]);
+            }
+            let mut terminal = response.clone();
+            if mode == "compact" {
+                terminal["output"] = json!([]);
+            }
+            frames.push(json!({"type":"response.completed","response":terminal}));
+            for frame in frames {
+                decoder
+                    .decode_chunk(None, &frame.to_string(), &mut events)
+                    .unwrap();
+            }
+            decoder.finish(&mut events).unwrap();
+        }
+
+        let mut collector = FlatResultCollector::new();
+        let mut sse = OpenAiResponsesStreamEncoder::new_sse();
+        let mut ws = OpenAiResponsesStreamEncoder::new_websocket();
+        let mut foreign = AnthropicStreamEncoder::new();
+        let mut sse_bytes = bytes::BytesMut::new();
+        let mut foreign_bytes = bytes::BytesMut::new();
+        let mut ws_frames = Vec::<Value>::new();
+        for event in events {
+            collector.push(event.clone());
+            sse.encode(event.clone(), &mut sse_bytes).unwrap();
+            foreign.encode(event.clone(), &mut foreign_bytes).unwrap();
+            for frame in ws.encode_ws_frames(event).unwrap() {
+                ws_frames.push(serde_json::from_str(&frame).unwrap());
+            }
+        }
+        let sse_frames: Vec<Value> = std::str::from_utf8(&sse_bytes)
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .map(|data| serde_json::from_str(data).unwrap())
+            .collect();
+
+        let collected = collector.finish().unwrap();
+        assert_eq!(collected.stop_reason, FlatStopReason::EndTurn, "{mode}");
+
+        let rendered = OpenAiResponsesResponseRenderer.render(&collected).unwrap();
+        let aggregate: Value = serde_json::from_slice(&rendered.body).unwrap();
+        for frames in [&sse_frames, &ws_frames] {
+            let terminal = frames.last().unwrap();
+            assert_eq!(terminal["type"], "response.completed");
+            for index in 0..5 {
+                let mut pair = frames.iter().filter(|frame| frame["output_index"] == index);
+                assert_eq!(pair.next().unwrap()["type"], "response.output_item.added");
+                let done = pair.next().unwrap();
+                assert_eq!(done["type"], "response.output_item.done");
+                assert_eq!(done["item"], response["output"][index], "{mode} {index}");
+                assert!(pair.next().is_none(), "duplicate event: {mode} {index}");
+            }
+            for result in [&aggregate, &terminal["response"]] {
+                let output = result["output"].as_array().unwrap();
+                assert_eq!(output.len(), 6, "{mode}");
+                for index in 0..5 {
+                    assert_eq!(output[index], response["output"][index], "{mode} {index}");
+                }
+                assert_eq!(output[5]["content"][0]["text"], "Found matching tools.");
+            }
+        }
+
+        let other = AnthropicResponseRenderer.render(&collected).unwrap();
+        for bytes in [foreign_bytes.as_ref(), other.body.as_ref()] {
+            let text = std::str::from_utf8(bytes).unwrap();
+            assert!(text.contains("Found matching tools."));
+            assert!(!text.contains("tool_search_") && !text.contains("call_srv_1"));
+        }
+    }
+}
+
+#[test]
+fn responses_tool_search_added_alone_is_not_a_completed_callback() {
+    use gateway_proto::wire::openai_responses::OpenAiResponsesStreamEncoder;
+
+    for (terminal_type, expected_stop) in [
+        ("response.incomplete", FlatStopReason::MaxTokens),
+        ("response.completed", FlatStopReason::EndTurn),
+    ] {
+        let mut decoder = ResponsesUpstreamEventDecoder::new();
+        let mut events = Vec::new();
+        for frame in [
+            json!({"type":"response.output_item.added","output_index":0,
+                "item":{"type":"tool_search_call","id":"tsc_1","call_id":"call_ts_1","execution":"client","status":"in_progress"}}),
+            json!({"type":terminal_type,"response":{"output":[]}}),
+        ] {
+            decoder
+                .decode_chunk(None, &frame.to_string(), &mut events)
+                .unwrap();
+        }
+        let mut collector = FlatResultCollector::new();
+        let mut ws = OpenAiResponsesStreamEncoder::new_websocket();
+        let mut frames = Vec::<Value>::new();
+        for event in events {
+            collector.push(event.clone());
+            for frame in ws.encode_ws_frames(event).unwrap() {
+                frames.push(serde_json::from_str(&frame).unwrap());
+            }
+        }
+        let collected = collector.finish().unwrap();
+        assert!(collected.blocks.is_empty());
+        assert_eq!(collected.stop_reason, expected_stop);
+        assert!(
+            !frames
+                .iter()
+                .any(|frame| frame["type"] == "response.output_item.done")
+        );
+        assert_eq!(frames.last().unwrap()["type"], terminal_type);
+        assert_eq!(frames.last().unwrap()["response"]["output"], json!([]));
+    }
+
+    let legacy_blob: SealedBlob = serde_json::from_value(json!({
+        "kind": "responses_video_item_added",
+        "item": {"type": "video_read_call", "id": "vr_legacy"}
+    }))
+    .unwrap();
+    assert!(matches!(
+        legacy_blob,
+        SealedBlob::ResponsesCallbackItemAdded { .. }
+    ));
+}
+
+#[test]
 fn codex_oauth_builder_enforces_c2_field_omissions_fast_alias_mid_turn_developer_and_envelope() {
     let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
         WireProtocol::Anthropic,

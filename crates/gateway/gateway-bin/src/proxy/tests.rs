@@ -1376,3 +1376,68 @@ async fn agent_session_billing_ctx_passes_extra_fields_and_writes_none_when_unpr
     assert_eq!(r1.actual_cost, None);
     assert_eq!(r1.pricing_model.as_deref(), Some("unpriced"));
 }
+
+#[test]
+fn ws_connection_replay_recognizes_tool_search_call_as_prior_assistant_turn() {
+    let user_turn = json!({"type":"message","role":"user","content":[{"type":"input_text","text":"find docs tool"}]});
+    let search_call = json!({
+        "type": "tool_search_call",
+        "id": "tsc_1",
+        "call_id": "call_ts_1",
+        "execution": "client",
+        "status": "completed",
+        "arguments": {"query": "docs"}
+    });
+    let search_output = json!({
+        "type": "tool_search_output",
+        "call_id": "call_ts_1",
+        "execution": "client",
+        "status": "completed",
+        "tools": [{"type": "function", "name": "resolve_docs"}]
+    });
+
+    let mut replay = WsConnectionReplay::new(4, 65536);
+    replay.remember(
+        "resp_ts_1",
+        json!([user_turn]),
+        vec![search_call.clone()],
+        None,
+        None,
+        Some("chain_ts".to_owned()),
+        false,
+    );
+
+    let mut full_history_turn2 = decode_ws_response_create_frame(
+        &serde_json::to_vec(&json!({
+            "type": "response.create",
+            "model": "gpt-5.4",
+            "input": [user_turn, search_call, search_output]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    replay
+        .apply_to_turn(&mut full_history_turn2, false)
+        .unwrap();
+    assert_eq!(
+        full_history_turn2["input"].as_array().unwrap().len(),
+        3,
+        "full history containing tool_search_call must not be double-prepended"
+    );
+
+    let mut delta_turn2 = decode_ws_response_create_frame(
+        &serde_json::to_vec(&json!({
+            "type": "response.create",
+            "model": "gpt-5.4",
+            "input": [search_output]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let chain = replay.apply_to_turn(&mut delta_turn2, false).unwrap();
+    assert_eq!(chain.as_deref(), Some("chain_ts"));
+    let expanded = delta_turn2["input"].as_array().unwrap();
+    assert_eq!(expanded.len(), 3);
+    assert_eq!(expanded[1]["type"], "tool_search_call");
+    assert_eq!(expanded[2]["type"], "tool_search_output");
+}
