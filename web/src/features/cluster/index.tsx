@@ -110,7 +110,7 @@ export function ClusterPage() {
   const me = useQuery(meQueryOptions())
   const canManage = me.data?.role === 'admin'
   const creatorAccount = canManage ? me.data?.user : undefined
-  const cluster = useQuery(clusterNodesQueryOptions(5000, creatorAccount))
+  const cluster = useQuery(clusterNodesQueryOptions('adaptive', creatorAccount))
   const localLink = useQuery(clusterLocalQueryOptions())
   const pools = useQuery(vmPoolsQueryOptions())
   const apiNodes = useMemo(() => cluster.data || [], [cluster.data])
@@ -213,6 +213,12 @@ export function ClusterPage() {
   )
   const total = dash.data?.billing?.total?.total_cost
 
+  const initialLoading =
+    (dash.isLoading && !dash.data) ||
+    (cluster.isLoading && !cluster.data) ||
+    (localLink.isLoading && !localLink.data) ||
+    (pools.isLoading && !pools.data)
+
   return (
     <PageHeader
       title={VIEW_TITLES.cluster}
@@ -226,8 +232,9 @@ export function ClusterPage() {
       }
     >
       <QueryGate
-        loading={dash.isLoading && !dash.data}
+        loading={initialLoading}
         error={null}
+        isPlaceholderData={cluster.isPlaceholderData}
         skeleton={<ClusterSkeleton />}
       >
         <div className='space-y-3'>
