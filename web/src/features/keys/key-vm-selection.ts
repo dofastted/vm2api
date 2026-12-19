@@ -8,11 +8,33 @@ export function vmsInGroup(vms: Vm[], group: KeyGroupType): Vm[] {
   return []
 }
 
+export function vmsInScope(
+  vms: Vm[],
+  group: KeyGroupType,
+  options: {
+    permissionTier?: 'platform' | 'tenant' | 'resource'
+    ownerId?: string | null
+    filterByOwner?: boolean
+  } = {}
+): Vm[] {
+  const base =
+    group === 'all' && options.permissionTier === 'resource'
+      ? vms
+      : vmsInGroup(vms, group)
+  if (!options.filterByOwner) return base
+  const wantOwner = String(options.ownerId || '').trim()
+  return base.filter((vm) => {
+    const vmOwner = String(vm.owner_user_id || '').trim()
+    return wantOwner ? vmOwner === wantOwner : !vmOwner
+  })
+}
+
 /** Derive the visible selection without resetting other fields during a refetch. */
 export function keyVmSelection(
   draft: KeyLimitsDraft,
   vms: Vm[],
-  inventoryReady: boolean
+  inventoryReady: boolean,
+  options: { isAdmin?: boolean } = {}
 ) {
   if (draft.pool_binding_mode === 'strict_pool') {
     return { draft, removed: [] as string[], blocked: false }
@@ -20,14 +42,25 @@ export function keyVmSelection(
   const allowTenantEmpty =
     draft.permission_tier === 'tenant' &&
     Boolean(String(draft.owner_id || '').trim())
-  const requiresVms = draft.category === 'oauth' && !allowTenantEmpty
+  const isResourceAll =
+    draft.group_type === 'all' && draft.permission_tier === 'resource'
+  const requiresVms =
+    draft.category === 'oauth' && !allowTenantEmpty && !isResourceAll
   const scoped =
     (draft.category === 'oauth' || draft.category === 'all') &&
-    (draft.group_type === 'anthropic' || draft.group_type === 'openai')
+    (draft.group_type === 'anthropic' ||
+      draft.group_type === 'openai' ||
+      isResourceAll)
   if (!scoped || !inventoryReady) {
     return { draft, removed: [] as string[], blocked: scoped && requiresVms }
   }
-  const visible = new Set(vmsInGroup(vms, draft.group_type).map((vm) => vm.id))
+  const visible = new Set(
+    vmsInScope(vms, draft.group_type, {
+      permissionTier: draft.permission_tier,
+      ownerId: draft.owner_id,
+      filterByOwner: Boolean(options.isAdmin),
+    }).map((vm) => vm.id)
+  )
   const allowed = [...new Set(draft.allowed_vms)].filter((id) =>
     visible.has(id)
   )

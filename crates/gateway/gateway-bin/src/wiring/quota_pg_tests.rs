@@ -25,6 +25,7 @@ pub(crate) async fn flush_test_frames(
             &mut pending,
             None,
             &Arc::default(),
+            &Arc::default(),
             &mut None,
         )
         .await;
@@ -156,6 +157,7 @@ async fn passive_comparison_clock_follows_lock_wait() {
             &writer,
             &mut batch,
             None,
+            &Arc::default(),
             &Arc::default(),
             &mut None,
         )

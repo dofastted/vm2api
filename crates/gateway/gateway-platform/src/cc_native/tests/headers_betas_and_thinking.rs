@@ -1221,3 +1221,142 @@ pub(super) fn cc_native_converts_gemini_enum_response_format_to_directive_withou
         "enum directive must be injected into Anthropic prompt/messages: {payload_str}"
     );
 }
+
+pub(super) fn cc_native_normalizes_between_tools_thinking_and_dotted_claude_model_aliases() {
+    use gateway_proto::wire::{InboundParser, anthropic::AnthropicWireParser};
+
+    let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-cc348");
+    let headers = HeaderMap::new();
+
+    // 1. `thinking: {"type": "between_tools"}` on `claude-sonnet-5-5` normalizes
+    //    to CC native `adaptive` thinking so `clear_thinking_20251015` and strict CC/Anthropic
+    //    wire parity both hold while preserving explicit `output_config.effort`.
+    for (effort, expected_effort) in [(Some("low"), "low"), (None, "medium")] {
+        let mut body = json!({
+            "model": "claude-sonnet-5-5",
+            "max_tokens": 8192,
+            "stream": true,
+            "thinking": { "type": "between_tools" },
+            "messages": [{ "role": "user", "content": [{ "type": "text", "text": "hi" }] }]
+        });
+        if let Some(eff) = effort {
+            body["output_config"] = json!({ "effort": eff });
+        }
+        let raw = serde_json::to_vec(&body).unwrap();
+        let parsed = AnthropicWireParser
+            .parse_normalized(&raw, &headers)
+            .unwrap();
+        let out = CcNativeBuilder
+            .fill(&AttemptDraft::from_shared(Arc::new(parsed)), &ctx)
+            .unwrap();
+        assert_eq!(
+            out.payload.thinking,
+            Some(json!({ "type": "adaptive", "display": "updates" })),
+            "between_tools on adaptive-capable model must normalize to adaptive"
+        );
+        assert_eq!(
+            out.payload.context_management,
+            Some(json!({
+                "edits": [{ "type": "clear_thinking_20251015", "keep": "all" }]
+            }))
+        );
+        assert_eq!(
+            out.payload.output_config,
+            Some(json!({ "effort": expected_effort }))
+        );
+        let betas = out.headers["anthropic-beta"].to_str().unwrap();
+        assert!(betas.contains(BETA_THINKING_DISPLAY_UPDATES));
+    }
+
+    // 1b. Non-adaptive model (`claude-sonnet-4-5`) with `between_tools` downgrades to `enabled`.
+    let raw_45 = serde_json::to_vec(&json!({
+        "model": "claude-sonnet-4-5",
+        "max_tokens": 4096,
+        "thinking": { "type": "between_tools" },
+        "messages": [{ "role": "user", "content": "hi" }]
+    }))
+    .unwrap();
+    let parsed_45 = AnthropicWireParser
+        .parse_normalized(&raw_45, &headers)
+        .unwrap();
+    let out_45 = CcNativeBuilder
+        .fill(&AttemptDraft::from_shared(Arc::new(parsed_45)), &ctx)
+        .unwrap();
+    assert_eq!(
+        out_45
+            .payload
+            .thinking
+            .as_ref()
+            .and_then(|t| t.get("type"))
+            .and_then(Value::as_str),
+        Some("enabled")
+    );
+    assert!(out_45.payload.context_management.is_some());
+
+    // 1c. Unknown `thinking.type` + `thinking: disabled` with caller `clear_thinking_20251015`:
+    //     disabled drops `clear_thinking_20251015`; unknown falls back to `Unspecified` -> adaptive on 5.5.
+    let raw_disabled_cm = serde_json::to_vec(&json!({
+        "model": "claude-sonnet-5-5",
+        "max_tokens": 4096,
+        "thinking": { "type": "disabled" },
+        "context_management": { "edits": [{ "type": "clear_thinking_20251015", "keep": "all" }] },
+        "messages": [{ "role": "user", "content": "hi" }]
+    }))
+    .unwrap();
+    let parsed_dis = AnthropicWireParser
+        .parse_normalized(&raw_disabled_cm, &headers)
+        .unwrap();
+    let out_dis = CcNativeBuilder
+        .fill(&AttemptDraft::from_shared(Arc::new(parsed_dis)), &ctx)
+        .unwrap();
+    assert!(out_dis.payload.thinking.is_none());
+    assert!(out_dis.payload.context_management.is_none());
+
+    let raw_unknown_th = serde_json::to_vec(&json!({
+        "model": "claude-sonnet-5-5",
+        "max_tokens": 4096,
+        "thinking": { "type": "experimental_custom" },
+        "messages": [{ "role": "user", "content": "hi" }]
+    }))
+    .unwrap();
+    let parsed_unk = AnthropicWireParser
+        .parse_normalized(&raw_unknown_th, &headers)
+        .unwrap();
+    let out_unk = CcNativeBuilder
+        .fill(&AttemptDraft::from_shared(Arc::new(parsed_unk)), &ctx)
+        .unwrap();
+    assert_eq!(
+        out_unk.payload.thinking,
+        Some(json!({ "type": "adaptive", "display": "updates" }))
+    );
+
+    // 2. Dotted Claude model aliases normalize to canonical hyphenated IDs on wire.
+    for (raw_model, expected_model, expected_max_tokens) in [
+        ("claude-opus-5.5", "claude-opus-5-5", 128_000),
+        ("claude-sonnet-5.5", "claude-sonnet-5-5", 128_000),
+        ("claude-haiku-5.5", "claude-haiku-5-5", 128_000),
+        ("claude-fable-5.2", "claude-fable-5-2", 128_000),
+        ("claude-opus-4.6[1m]", "claude-opus-4-6", 64_000),
+        ("claude-sonnet-4.6", "claude-sonnet-4-6", 32_000),
+        ("claude-haiku-4.5", "claude-haiku-4-5", 32_000),
+    ] {
+        let raw = serde_json::to_vec(&json!({
+            "model": raw_model,
+            "max_tokens": 256,
+            "stream": false,
+            "messages": [{ "role": "user", "content": "hello" }]
+        }))
+        .unwrap();
+        let parsed = AnthropicWireParser
+            .parse_normalized(&raw, &headers)
+            .unwrap();
+        let out = CcNativeBuilder
+            .fill(&AttemptDraft::from_shared(Arc::new(parsed)), &ctx)
+            .unwrap();
+        assert_eq!(out.payload.model, expected_model, "raw_model={raw_model}");
+        assert_eq!(
+            out.payload.max_tokens, expected_max_tokens,
+            "raw_model={raw_model}"
+        );
+    }
+}

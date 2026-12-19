@@ -258,6 +258,7 @@ const NESTED_SCHEMAS = {
     'tool_search_tool_result',
     'container_upload',
     'advisor_tool_result',
+    'advisor_redacted_result',
   ],
   block_keys_by_type: {
     text: ['type', 'text', 'citations', 'cache_control'],

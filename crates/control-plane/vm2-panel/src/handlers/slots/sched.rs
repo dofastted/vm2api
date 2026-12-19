@@ -134,9 +134,21 @@ pub async fn schedulable(
                 return json(StatusCode::BAD_REQUEST, &json!({ "ok": false, "error": { "message": "schedulable required" } }));
             };
             let cur = obj_value(&current);
+            let is_codex = super::summary::is_codex_vm_val(&cur);
+            let refresh_err = if is_codex {
+                or(&[
+                    cur.get("refresh_error"),
+                    super::js::path(Some(&cur), &["codex", "refresh_error"]),
+                ])
+            } else {
+                or(&[
+                    super::js::path(Some(&cur), &["claude", "refresh_error"]),
+                    cur.get("refresh_error"),
+                ])
+            };
             let blob = format!(
                 "{} {}",
-                string_or_empty(super::js::path(Some(&cur), &["claude", "refresh_error"])),
+                string_or_empty(refresh_err),
                 string_or_empty(cur.get("schedule_disabled_reason"))
             );
             if on && CREDENTIAL_FAILURE.is_match(&blob) {
@@ -169,16 +181,17 @@ pub async fn schedulable(
                 r.lifecycle_event("record_event", auto_close_event(&saved, &id2, p, "schedule_reopened", &actor));
             }
             let clear_ban = body.get("clear_ban").and_then(Value::as_bool).unwrap_or(false);
-            if on && summary.get("schedulable") != Some(&Value::Bool(false)) {
-                if let Some(r) = rt.as_ref() {
-                    r.unrest_node_with_options(&id2, clear_ban).await;
-                }
-            }
             let healthy = summary.get("schedulable") != Some(&Value::Bool(false));
             if let Some(r) = rt.as_ref() {
+                if on && healthy {
+                    r.unrest_node_with_options(&id2, clear_ban).await;
+                } else {
+                    r.notify_capacity(&id2);
+                }
+                let provider = if is_codex { "openai" } else { "anthropic" };
                 r.lifecycle_event(
                     "credential_state_change",
-                    json!({ "slotId": id2, "provider": "anthropic", "isHealthy": healthy, "state": if healthy { "ok" } else { "disabled" }, "actor": actor }),
+                    json!({ "slotId": id2, "provider": provider, "isHealthy": healthy, "state": if healthy { "ok" } else { "disabled" }, "actor": actor }),
                 );
             }
             json(
@@ -652,12 +665,7 @@ pub async fn cooldown_clear(
                 lc2.deps
                     .store
                     .patch(&id2, |r| {
-                        if let Some(JsValue::Object(c)) = r.get_mut("claude") {
-                            c.remove("temp_unschedulable_until");
-                            c.remove("temp_unschedulable_reason");
-                        }
-                        r.remove("temp_unschedulable_until");
-                        r.remove("temp_unschedulable_reason");
+                        strip_vm_record_cooldown_fields(r);
                         Patch::Mutated
                     })
                     .ok()
@@ -679,8 +687,18 @@ pub async fn cooldown_clear(
                 StatusCode::OK,
                 &json!({ "ok": true, "data": {
                     "id": id2, "cleared": true, "refreshed": true, "cooldown_until": null, "cooldown_reason": null,
-                    "temp_unschedulable_until": super::js::or_null(&[rv.get("temp_unschedulable_until"), super::js::path(Some(&rv), &["claude", "temp_unschedulable_until"])]),
-                    "temp_unschedulable_reason": super::js::or_null(&[rv.get("temp_unschedulable_reason"), super::js::path(Some(&rv), &["claude", "temp_unschedulable_reason"])]),
+                    "temp_unschedulable_until": super::js::or_null(&[
+                        rv.get("temp_unschedulable_until"),
+                        super::js::path(Some(&rv), &["claude", "temp_unschedulable_until"]),
+                        super::js::path(Some(&rv), &["codex", "temp_unschedulable_until"]),
+                        super::js::path(Some(&rv), &["codex", "extra", "temp_unschedulable_until"]),
+                    ]),
+                    "temp_unschedulable_reason": super::js::or_null(&[
+                        rv.get("temp_unschedulable_reason"),
+                        super::js::path(Some(&rv), &["claude", "temp_unschedulable_reason"]),
+                        super::js::path(Some(&rv), &["codex", "temp_unschedulable_reason"]),
+                        super::js::path(Some(&rv), &["codex", "extra", "temp_unschedulable_reason"]),
+                    ]),
                     "runtime_cleared": rc, "usage_flag_cleared": uf, "headers_refreshed": hr,
                 }}),
             )
@@ -748,4 +766,79 @@ pub async fn fleet_status(State(state): State<PanelState>) -> Response {
         StatusCode::OK,
         &json!({ "ok": true, "data": { "items": items } }),
     )
+}
+
+/// Remove recoverable cooldown / temporary-park fields from both Claude and Codex VM records.
+fn strip_vm_record_cooldown_fields(r: &mut vm2_slot::jscompat_local::json::JsObject) {
+    if let Some(JsValue::Object(c)) = r.get_mut("claude") {
+        c.remove("temp_unschedulable_until");
+        c.remove("temp_unschedulable_reason");
+    }
+    if let Some(JsValue::Object(cx)) = r.get_mut("codex") {
+        cx.remove("temp_unschedulable_until");
+        cx.remove("temp_unschedulable_reason");
+        cx.remove("limited_until");
+        cx.remove("codex_limited_until");
+        if let Some(JsValue::Object(ex)) = cx.get_mut("extra") {
+            ex.remove("codex_limited_until");
+            ex.remove("temp_unschedulable_until");
+            ex.remove("temp_unschedulable_reason");
+        }
+    }
+    r.remove("temp_unschedulable_until");
+    r.remove("temp_unschedulable_reason");
+    r.remove("codex_limited_until");
+}
+
+#[cfg(test)]
+mod cooldown_clear_tests {
+    use super::strip_vm_record_cooldown_fields;
+    use serde_json::json;
+    use vm2_slot::jscompat_local::json::JsValue;
+    use vm2_slot::json_bridge::{from_serde, to_serde};
+
+    #[test]
+    fn strip_vm_record_cooldown_fields_clears_codex_extra_and_preserves_usage_windows() {
+        let JsValue::Object(mut rec) = from_serde(&json!({
+            "id": "cx-1",
+            "platform": "openai",
+            "temp_unschedulable_until": 1_800_000_060_000_i64,
+            "temp_unschedulable_reason": "rate_limited",
+            "codex_limited_until": "2026-12-19T00:01:00.000Z",
+            "codex": {
+                "limited_until": "2026-12-19T00:01:00.000Z",
+                "temp_unschedulable_until": 1_800_000_060_000_i64,
+                "temp_unschedulable_reason": "rate_limited",
+                "extra": {
+                    "codex_limited_until": "2026-12-19T00:01:00.000Z",
+                    "temp_unschedulable_until": 1_800_000_060_000_i64,
+                    "temp_unschedulable_reason": "rate_limited",
+                    "codex_7d_reset_at": "2026-12-25T00:00:00.000Z"
+                }
+            }
+        })) else {
+            panic!("expected JsObject");
+        };
+        strip_vm_record_cooldown_fields(&mut rec);
+        let out = to_serde(&JsValue::Object(rec));
+        assert!(out.get("temp_unschedulable_until").is_none());
+        assert!(out.get("temp_unschedulable_reason").is_none());
+        assert!(out.get("codex_limited_until").is_none());
+        assert!(out.pointer("/codex/limited_until").is_none());
+        assert!(out.pointer("/codex/temp_unschedulable_until").is_none());
+        assert!(out.pointer("/codex/temp_unschedulable_reason").is_none());
+        assert!(out.pointer("/codex/extra/codex_limited_until").is_none());
+        assert!(
+            out.pointer("/codex/extra/temp_unschedulable_until")
+                .is_none()
+        );
+        assert!(
+            out.pointer("/codex/extra/temp_unschedulable_reason")
+                .is_none()
+        );
+        assert_eq!(
+            out.pointer("/codex/extra/codex_7d_reset_at"),
+            Some(&json!("2026-12-25T00:00:00.000Z"))
+        );
+    }
 }

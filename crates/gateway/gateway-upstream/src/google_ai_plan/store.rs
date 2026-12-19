@@ -156,8 +156,11 @@ pub struct StandaloneGoogleAiPlanEnv {
     pub proxy_url: Option<String>,
     #[serde(default = "default_true")]
     pub schedulable: bool,
-    #[serde(default = "default_schedule_level")]
-    pub schedule_level: u16,
+    /// Optional manual schedule priority tier (`1..=10`). `None` uses automatic 7d-reset weight
+    /// mode (`auto7d_reset` when global `routing.pool.reset_priority` is enabled, or tier `1` when
+    /// disabled), matching CRAGGemini / Claude / Codex slots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_level: Option<u16>,
     #[serde(default = "default_weight")]
     pub weight: u32,
     /// Explicit custom (non-virtual) group pool memberships. When non-empty, sync injects
@@ -174,10 +177,6 @@ pub struct StandaloneGoogleAiPlanEnv {
 
 fn default_true() -> bool {
     true
-}
-
-fn default_schedule_level() -> u16 {
-    5
 }
 
 fn default_weight() -> u32 {
@@ -885,7 +884,7 @@ impl GoogleAiPlanStore {
         if clean.name.len() > 80 {
             return Err("account name must be at most 80 characters".to_owned());
         }
-        clean.schedule_level = clean.schedule_level.clamp(1, 10);
+        clean.schedule_level = clean.schedule_level.map(|lvl| lvl.clamp(1, 10));
         clean.weight = clean.weight.clamp(1, 100);
         clean.proxy_id = clean
             .proxy_id
@@ -959,6 +958,38 @@ impl GoogleAiPlanStore {
         Ok(true)
     }
 
+    /// Whether global `routing.pool.reset_priority` is enabled (defaults to `true`).
+    pub fn reset_priority_enabled(&self) -> bool {
+        self.fleet_store()
+            .map(|f| f.routing().raw.pointer("/pool/reset_priority") != Some(&Value::Bool(false)))
+            .unwrap_or(true)
+    }
+
+    /// Resolve `(weight_tier_mode, weight_tier, auto_weight_tier)` for a standalone Google AI Plan
+    /// account using its optional manual `schedule_level`, global `routing.pool.reset_priority`,
+    /// and the scheduler's live `quota_reset_7d_at_ms`.
+    pub fn resolve_standalone_schedule_tier(
+        &self,
+        env: &StandaloneGoogleAiPlanEnv,
+        live_reset_7d_at_ms: Option<u64>,
+        now_ms: u64,
+    ) -> (WeightTierMode, u16, Option<u16>) {
+        if let Some(manual_level) = env.schedule_level {
+            return (WeightTierMode::Manual, manual_level.clamp(1, 10), None);
+        }
+        if !self.reset_priority_enabled() {
+            return (WeightTierMode::Manual, 1, None);
+        }
+        let tier = match live_reset_7d_at_ms.filter(|&ms| ms > now_ms) {
+            Some(reset_ms) => {
+                let full_days = (reset_ms - now_ms) / scheduler_proto::AUTO_WEIGHT_TIER_DAY_MS;
+                7u64.saturating_sub(full_days).clamp(1, 7) as u16
+            }
+            None => 1,
+        };
+        (WeightTierMode::Auto7dReset, tier, Some(tier))
+    }
+
     /// Registers all standalone Google AI Plan accounts AND augments ready shared CRAGGemini
     /// accounts into `SchedulerEngine` via the version-neutral external overlay
     /// (`sync_external_nodes_with_augments`) inside `__virtual_gemini__` and `__virtual_all__`.
@@ -972,6 +1003,7 @@ impl GoogleAiPlanStore {
     ///   `transport_mode = google_ai_plan` (while still strictly honoring manual `schedulable == false`).
     /// - Immediately removes deleted standalone accounts and evicts their sticky bindings.
     pub fn sync_standalone_envs_to_scheduler(&self, engine: &SchedulerEngine) {
+        let now_ms = engine.now_ms();
         let official_models: Vec<CompactString> = GOOGLE_AI_PLAN_MODELS
             .iter()
             .map(|m| CompactString::const_new(m.id))
@@ -984,6 +1016,9 @@ impl GoogleAiPlanStore {
                 let node_key = CompactString::from(format!("gemini_env:{}", env.id));
                 let cred_ready = self.is_account_ready(&env.id);
                 let node_enabled = env.schedulable && cred_ready;
+                let live_reset_7d_at_ms = engine.node_live_quota_reset_7d_at_ms(node_key.as_str());
+                let (weight_tier_mode, weight_tier, auto_weight_tier) =
+                    self.resolve_standalone_schedule_tier(env, live_reset_7d_at_ms, now_ms);
                 BackendNodeConfig {
                     node_key,
                     node_type: NodeType::GeminiEnv,
@@ -992,9 +1027,9 @@ impl GoogleAiPlanStore {
                     protocol: Some(CompactString::const_new("gemini")),
                     owner_id: None,
                     plan_tier: Some(CompactString::const_new("google_ai_ultra")),
-                    weight_tier_mode: WeightTierMode::Manual,
-                    weight_tier: env.schedule_level.clamp(1, 10),
-                    auto_weight_tier: None,
+                    weight_tier_mode,
+                    weight_tier,
+                    auto_weight_tier,
                     sub_weight: env.weight.clamp(1, 100),
                     supported_models: official_models.clone(),
                     capacity: NodeCapacityConfig {
@@ -2215,7 +2250,7 @@ mod tests {
                 proxy_id: Some("px-raw".to_owned()),
                 proxy_url: None,
                 schedulable: true,
-                schedule_level: 8,
+                schedule_level: Some(8),
                 weight: 25,
                 created_at_ms: 0,
                 updated_at_ms: 0,
@@ -2616,7 +2651,7 @@ mod tests {
                     proxy_id: None,
                     proxy_url: None,
                     schedulable: true,
-                    schedule_level: 5,
+                    schedule_level: Some(5),
                     weight: 10,
                     created_at_ms: 0,
                     updated_at_ms: 0,
@@ -2672,7 +2707,7 @@ mod tests {
                 proxy_id: Some("px-disabled".to_owned()),
                 proxy_url: None,
                 schedulable: true,
-                schedule_level: 5,
+                schedule_level: Some(5),
                 weight: 10,
                 created_at_ms: 0,
                 updated_at_ms: 0,
@@ -2824,7 +2859,7 @@ mod tests {
                 proxy_id: Some("px-pool-2".to_owned()),
                 proxy_url: None,
                 schedulable: true,
-                schedule_level: 5,
+                schedule_level: Some(5),
                 weight: 10,
                 created_at_ms: 0,
                 updated_at_ms: 0,
@@ -2855,7 +2890,7 @@ mod tests {
                 proxy_id: None,
                 proxy_url: None,
                 schedulable: true,
-                schedule_level: 5,
+                schedule_level: Some(5),
                 weight: 10,
                 created_at_ms: 0,
                 updated_at_ms: 0,
@@ -3030,6 +3065,167 @@ mod tests {
             1,
             "token expiring in 45s MUST proactively refresh inside 60s window"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn standalone_env_supports_auto_7d_reset_mode_and_respects_reset_priority() {
+        struct RoutingFleet {
+            routing: parking_lot::RwLock<Value>,
+        }
+        impl FleetSnapshotStore for RoutingFleet {
+            fn routing(&self) -> Arc<gateway_store::RoutingSnapshot> {
+                Arc::new(gateway_store::RoutingSnapshot {
+                    raw: self.routing.read().clone(),
+                    ..Default::default()
+                })
+            }
+            fn get_vm(&self, _id: &str) -> Option<Arc<VmRuntimeRecord>> {
+                None
+            }
+            fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>> {
+                vec![]
+            }
+            fn get_api_endpoint(&self, _id: &str) -> Option<Arc<gateway_store::ApiEndpointRecord>> {
+                None
+            }
+            fn read_token_cached(&self, _: &Path) -> Result<Arc<str>, gateway_store::StoreError> {
+                Err(gateway_store::StoreError::NotFound("none".into()))
+            }
+        }
+
+        let dir = temp_data_dir("standalone-auto-weight");
+        let store = GoogleAiPlanStore::new(dir.clone(), None).unwrap();
+        let fleet = Arc::new(RoutingFleet {
+            routing: parking_lot::RwLock::new(serde_json::json!({
+                "pool": { "reset_priority": true }
+            })),
+        });
+        store.set_fleet_store(fleet.clone());
+
+        let clock = Arc::new(scheduler_core::ManualClock::new(1_700_000_000_000));
+        let engine =
+            SchedulerEngine::with_clock(scheduler_core::EngineOptions::default(), clock.clone());
+        engine.set_dataplane_owned_node_types(&[NodeType::GeminiEnv]);
+        let now = clock.current_ms();
+
+        // 1. Legacy JSON with numeric schedule_level deserializes as manual Some(7); omitted is auto None.
+        let legacy: StandaloneGoogleAiPlanEnv = serde_json::from_value(serde_json::json!({
+            "id": "legacy-man",
+            "name": "Legacy Manual",
+            "schedule_level": 7
+        }))
+        .unwrap();
+        assert_eq!(legacy.schedule_level, Some(7));
+        let modern_auto: StandaloneGoogleAiPlanEnv = serde_json::from_value(serde_json::json!({
+            "id": "auto-1",
+            "name": "Auto One"
+        }))
+        .unwrap();
+        assert_eq!(modern_auto.schedule_level, None);
+
+        store.upsert_standalone_env(modern_auto).await.unwrap();
+        store.upsert_standalone_env(legacy).await.unwrap();
+        for env_id in ["auto-1", "legacy-man"] {
+            store
+                .save_credential(
+                    env_id,
+                    StoredGoogleAiPlanCredential {
+                        access_token: "tok".to_owned(),
+                        refresh_token: "rt".to_owned(),
+                        expires_at_ms: now + 3_600_000,
+                        dpop_key: generate_dpop_key().unwrap(),
+                        dpop_nonce: None,
+                        granted_scopes: vec!["openid".to_owned()],
+                        email: None,
+                        sub: None,
+                        reauth_required: false,
+                        last_error: None,
+                        updated_at_ms: now,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        store.sync_standalone_envs_to_scheduler(&engine);
+
+        let snap1 = engine.config_snapshot();
+        let auto_node = snap1
+            .raw
+            .nodes
+            .iter()
+            .find(|n| n.node_key == "gemini_env:auto-1")
+            .unwrap();
+        let man_node = snap1
+            .raw
+            .nodes
+            .iter()
+            .find(|n| n.node_key == "gemini_env:legacy-man")
+            .unwrap();
+        assert_eq!(auto_node.weight_tier_mode, WeightTierMode::Auto7dReset);
+        assert_eq!(auto_node.weight_tier, 1);
+        assert_eq!(auto_node.auto_weight_tier, Some(1));
+        assert_eq!(man_node.weight_tier_mode, WeightTierMode::Manual);
+        assert_eq!(man_node.weight_tier, 7);
+        assert_eq!(man_node.auto_weight_tier, None);
+
+        // 2. Pushing live quota_reset_7d_at_ms (2d remaining -> tier 5) raises auto-1's live tier.
+        let reset_2d = now + 2 * scheduler_proto::AUTO_WEIGHT_TIER_DAY_MS + 3_600_000;
+        engine.update_telemetry_from(
+            scheduler_proto::TelemetrySource::ControlPlane,
+            scheduler_proto::TelemetryBatchRequest {
+                source: scheduler_proto::TelemetrySource::ControlPlane,
+                nodes: vec![scheduler_proto::NodeTelemetryUpdate {
+                    node_key: CompactString::const_new("gemini_env:auto-1"),
+                    quota_reset_7d_at_ms: Some(Some(reset_2d)),
+                    ..Default::default()
+                }],
+            },
+        );
+        let live_after_tel = engine.live_snapshot();
+        let n_live = live_after_tel
+            .nodes
+            .iter()
+            .find(|n| n.node_key == "gemini_env:auto-1")
+            .unwrap();
+        assert_eq!(n_live.quota_reset_7d_at_ms, Some(reset_2d));
+        assert_eq!(n_live.weight_tier, 5);
+
+        // Re-syncing captures computed auto_weight_tier = Some(5).
+        store.sync_standalone_envs_to_scheduler(&engine);
+        let snap2 = engine.config_snapshot();
+        let auto_node2 = snap2
+            .raw
+            .nodes
+            .iter()
+            .find(|n| n.node_key == "gemini_env:auto-1")
+            .unwrap();
+        assert_eq!(auto_node2.weight_tier_mode, WeightTierMode::Auto7dReset);
+        assert_eq!(auto_node2.weight_tier, 5);
+        assert_eq!(auto_node2.auto_weight_tier, Some(5));
+
+        // 3. Disabling routing.pool.reset_priority flattens auto-1 to Manual tier 1 while leaving manual tier 7 intact.
+        *fleet.routing.write() = serde_json::json!({ "pool": { "reset_priority": false } });
+        store.sync_standalone_envs_to_scheduler(&engine);
+        let snap3 = engine.config_snapshot();
+        let auto_off = snap3
+            .raw
+            .nodes
+            .iter()
+            .find(|n| n.node_key == "gemini_env:auto-1")
+            .unwrap();
+        let man_off = snap3
+            .raw
+            .nodes
+            .iter()
+            .find(|n| n.node_key == "gemini_env:legacy-man")
+            .unwrap();
+        assert_eq!(auto_off.weight_tier_mode, WeightTierMode::Manual);
+        assert_eq!(auto_off.weight_tier, 1);
+        assert_eq!(auto_off.auto_weight_tier, None);
+        assert_eq!(man_off.weight_tier_mode, WeightTierMode::Manual);
+        assert_eq!(man_off.weight_tier, 7);
 
         let _ = fs::remove_dir_all(&dir);
     }

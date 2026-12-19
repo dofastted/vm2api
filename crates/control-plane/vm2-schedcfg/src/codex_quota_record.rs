@@ -383,8 +383,10 @@ pub fn newest_codex_reading(
             .and_then(|c| c.get("credits"))
             .or_else(|| vm.get("codex_credits")),
     );
+    let runtime_extra =
+        runtime.map(|r| Value::Object(crate::codex::backfill_codex_runtime_extra(r, None)));
     let mut row = codex_reading_fields(
-        runtime.and_then(|r| r.get("extra")),
+        runtime_extra.as_ref(),
         runtime.and_then(|r| r.get("credits")),
     );
     if row.account.is_none() {

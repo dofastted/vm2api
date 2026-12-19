@@ -468,7 +468,8 @@
       "text_editor_code_execution_tool_result",
       "tool_search_tool_result",
       "container_upload",
-      "advisor_tool_result"
+      "advisor_tool_result",
+      "advisor_redacted_result"
     ],
     "block_keys_by_type": {
       "text": [
