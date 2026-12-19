@@ -236,6 +236,18 @@ describe('vendor icon files', () => {
     expect(coreEntry.lazyIcon).toBeNull()
     expect(coreEntry.iconFile?.file).toBe('anthropic.svg')
 
+    for (const slug of [
+      'zhipuai',
+      'zhipuai-coding-plan',
+      'moonshotai',
+      'moonshotai-cn',
+    ]) {
+      const entry = getVendorEntry(slug)
+      expect(entry.icon).not.toBeNull()
+      expect(entry.iconLoader).toBeNull()
+      expect(entry.lazyIcon).toBeNull()
+    }
+
     const lazyEntry = getVendorEntry('mistral')
     expect(lazyEntry.vendor).toBe('mistral')
     expect(lazyEntry.icon).toBeNull()

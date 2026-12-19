@@ -3,9 +3,11 @@ import AlibabaColor from '@lobehub/icons/es/Alibaba/components/Color'
 import ClaudeColor from '@lobehub/icons/es/Claude/components/Color'
 import DeepSeekColor from '@lobehub/icons/es/DeepSeek/components/Color'
 import GoogleColor from '@lobehub/icons/es/Google/components/Color'
+import Moonshot from '@lobehub/icons/es/Moonshot/components/Mono'
 import OpenAI from '@lobehub/icons/es/OpenAI/components/Mono'
 import QwenColor from '@lobehub/icons/es/Qwen/components/Color'
 import RwkvColor from '@lobehub/icons/es/Rwkv/components/Color'
+import ZhipuColor from '@lobehub/icons/es/Zhipu/components/Color'
 import { resolveByDashPrefix } from './dash-prefix-lookup'
 import {
   iconFileForVendor,
@@ -18,8 +20,8 @@ export type LazyVendorIconComponent = LazyExoticComponent<VendorIconComponent>
 
 // 按变体深导入：根入口每个图标会挂上 Avatar/Combine（依赖 @lobehub/ui + antd-style），
 // 打包器摇不掉，日志页因此多拉 1.2MB。
-// 1. 高频核心厂商与无静态 SVG 备份的 useFillId 图标保持同步引入：消除首屏多厂商动态分片、
-//    避免 useFillId 跨静态/动态边界被拆成独立请求波及 12 条无关路由；
+// 1. 高频主力厂商（含智谱、月之暗面）与无静态 SVG 备份的 useFillId 图标保持同步引入：
+//    消除首屏主流多厂商样本的动态分片，同时避免 useFillId 跨静态/动态边界被拆成独立请求波及 12 条无关路由；
 // 2. 其余 18 个依赖 useFillId 的品牌已在 public/model-icons/*-color.svg 内置同源 LobeHub 彩色 SVG，
 //    直接走静态 SVG 兜底即可保持视觉一致且不产生额外 useFillId 公共块；
 // 3. 剩余非 useFillId 品牌保留深导入按需 lazy 加载，共用 loader 的别名复用同一引用以便 Promise 去重。
@@ -32,6 +34,8 @@ const VENDOR_ICON_COMPONENTS: Record<string, VendorIconComponent> = {
   alibaba: AlibabaColor,
   qwen: QwenColor,
   rwkv: RwkvColor,
+  zhipuai: ZhipuColor,
+  moonshotai: Moonshot,
 }
 
 const loadFireworksColor: VendorIconLoader = () =>
@@ -50,8 +54,6 @@ const VENDOR_ICON_LOADERS: Record<string, VendorIconLoader> = {
   xai: () => import('@lobehub/icons/es/Grok/components/Mono'),
   cohere: () => import('@lobehub/icons/es/Cohere/components/Color'),
   ai21: () => import('@lobehub/icons/es/Ai21/components/BrandColor'),
-  moonshotai: () => import('@lobehub/icons/es/Moonshot/components/Mono'),
-  zhipuai: () => import('@lobehub/icons/es/Zhipu/components/Color'),
   perplexity: () => import('@lobehub/icons/es/Perplexity/components/Color'),
   stepfun: () => import('@lobehub/icons/es/Stepfun/components/Mono'),
   baidu: () => import('@lobehub/icons/es/Baidu/components/Color'),
