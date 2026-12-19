@@ -707,6 +707,88 @@ impl ApiKeysRepo {
         row.as_ref().map(ApiKeyRecord::from_row).transpose()
     }
 
+    async fn write_in_tx(
+        &self,
+        tx: &tokio_postgres::Transaction<'_>,
+        rec: &ApiKeyRecord,
+        sql: &str,
+        params: Vec<Param>,
+        update: bool,
+    ) -> Result<Option<ApiKeyRecord>> {
+        let refs: Vec<&(dyn ToSql + Sync)> = params
+            .iter()
+            .map(|p| p.as_ref() as &(dyn ToSql + Sync))
+            .collect();
+        if let Some(pool_ref) = advisory_pool_ref(rec) {
+            tx.execute(
+                "SELECT pg_advisory_xact_lock(hashtext('vm2api:vm_pool_ref'), hashtext($1))",
+                &[&pool_ref],
+            )
+            .await?;
+            let ok: bool = if update {
+                tx.query_one(
+                    "SELECT (EXISTS (SELECT 1 FROM vm_pools WHERE id = $1) OR EXISTS (SELECT 1 FROM scheduler_pools WHERE id = $1) \
+                     OR EXISTS (SELECT 1 FROM api_keys WHERE id = $2 AND vm_pool_id = $1 AND deleted_at IS NULL)) AS ok",
+                    &[&pool_ref, &rec.id],
+                )
+                .await?
+                .get(0)
+            } else {
+                tx.query_one(
+                    "SELECT (EXISTS (SELECT 1 FROM vm_pools WHERE id = $1) OR EXISTS (SELECT 1 FROM scheduler_pools WHERE id = $1)) AS ok",
+                    &[&pool_ref],
+                )
+                .await?
+                .get(0)
+            };
+            if !ok {
+                return Err(StoreError::Rejected {
+                    code: "vm_pool_unknown",
+                    message: "账号池不存在".to_string(),
+                });
+            }
+        }
+        let row = tx.query_opt(sql, &refs).await?;
+        row.as_ref().map(ApiKeyRecord::from_row).transpose()
+    }
+
+    /// Insert an API key row inside a caller-managed PG transaction (caller must call
+    /// [`Self::mark_structural_change`] after `tx.commit()`).
+    pub async fn insert_in_tx(
+        &self,
+        tx: &tokio_postgres::Transaction<'_>,
+        rec: &ApiKeyRecord,
+    ) -> Result<Option<ApiKeyRecord>> {
+        self.write_in_tx(tx, rec, &insert_sql(), to_params(rec), false)
+            .await
+    }
+
+    /// Update non-usage metadata columns inside a caller-managed PG transaction (caller must call
+    /// [`Self::mark_structural_change`] after `tx.commit()`).
+    pub async fn update_metadata_in_tx(
+        &self,
+        tx: &tokio_postgres::Transaction<'_>,
+        rec: &ApiKeyRecord,
+        reset_quota: bool,
+    ) -> Result<Option<ApiKeyRecord>> {
+        let mut params: Vec<Param> = METADATA_UPDATE_COLUMNS
+            .iter()
+            .map(|c| column_param(rec, c))
+            .collect();
+        if reset_quota {
+            params.push(Box::new(0_i64));
+            params.push(Box::new(0.0_f64));
+        }
+        params.push(Box::new(rec.id.clone()));
+        self.write_in_tx(tx, rec, &metadata_update_sql(reset_quota), params, true)
+            .await
+    }
+
+    /// Publish structural cache invalidation after a caller-managed transaction commits.
+    pub fn mark_structural_change(&self) {
+        self.structural_change();
+    }
+
     /// `insertAsync`.
     pub async fn insert(&self, rec: &ApiKeyRecord) -> Result<Option<ApiKeyRecord>> {
         self.write_with_pool_check(rec, &insert_sql(), to_params(rec), false)

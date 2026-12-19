@@ -1248,6 +1248,59 @@ impl SchedulerPoolsRepo {
         Ok(committed_if(n, n > 0, &["api_key_pool_bindings"]))
     }
 
+    /// Apply key-to-pool bindings inside a caller-managed PG transaction (P1-G atomic tx).
+    pub async fn set_key_bindings_in_tx(
+        &self,
+        tx: &tokio_postgres::Transaction<'_>,
+        api_key_id: &str,
+        pool_ids: &[String],
+        default_pool_id: Option<&str>,
+        binding_mode: Option<&str>,
+    ) -> Result<()> {
+        let mut unique: Vec<String> = Vec::new();
+        for p in pool_ids {
+            let t = js_trim(p).to_string();
+            if !t.is_empty() && !unique.contains(&t) {
+                unique.push(t);
+            }
+        }
+        let resolved: Option<String> = match default_pool_id.filter(|d| !d.is_empty()) {
+            Some(d) if unique.iter().any(|u| u == d) => Some(d.to_string()),
+            _ => unique.first().cloned(),
+        };
+        let now = self.store.now_iso();
+        tx.execute(
+            "DELETE FROM api_key_pool_bindings WHERE api_key_id = $1",
+            &[&api_key_id],
+        )
+        .await?;
+        for pid in &unique {
+            let is_default = (Some(pid) == resolved.as_ref()) as i32;
+            tx.execute(
+                "INSERT INTO api_key_pool_bindings (api_key_id, pool_id, is_default, created_at) VALUES ($1, $2, $3, $4)",
+                &[&api_key_id, pid, &is_default, &now],
+            )
+            .await?;
+        }
+        match binding_mode {
+            Some(mode) => {
+                tx.execute(
+                    "UPDATE api_keys SET default_pool_id = $1, pool_binding_mode = $2 WHERE id = $3",
+                    &[&resolved, &mode, &api_key_id],
+                )
+                .await?;
+            }
+            None => {
+                tx.execute(
+                    "UPDATE api_keys SET default_pool_id = $1 WHERE id = $2",
+                    &[&resolved, &api_key_id],
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
     /// `setKeyBindings(apiKeyId, poolIds, { defaultPoolId, bindingMode })`.
     pub async fn set_key_bindings(
         &self,

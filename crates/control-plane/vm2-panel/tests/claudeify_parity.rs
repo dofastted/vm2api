@@ -353,7 +353,8 @@ fn p1_3_archive_slot_from_package_requires_expected_credential() {
     let good_pkg = json!({
         "type": "vm2api-vm-package",
         "version": 2,
-        "credential": { "access_token": "tok-test", "refresh_token": "ref-test" }
+        "credential": { "access_token": "tok-test", "refresh_token": "ref-test" },
+        "environment": { "fingerprint": { "os": "linux" } }
     });
     let res = archive_slot_from_package(
         &tmp,
@@ -367,7 +368,6 @@ fn p1_3_archive_slot_from_package_requires_expected_credential() {
     .unwrap();
     assert!(res.missing.is_empty());
     assert!(res.credential_sha256.is_some());
-    assert!(res.dir.join("package.json").is_file());
     assert!(res.dir.join("credential.pkg.json").is_file());
     assert!(res.dir.join("record.json").is_file());
 
@@ -662,5 +662,165 @@ async fn p1_7_afo_key_meta_concurrent_no_lost_update_and_error_propagation() {
     assert!(
         store.get("key-a").await.unwrap().is_some(),
         "active key meta must remain intact when archive write fails"
+    );
+
+    // 4. P1-G: Refresh barrier failure MUST propagate instead of being silently swallowed.
+    let failing_hook: vm2_panel::afo_key_meta::AfoMetaChangeHook =
+        Arc::new(|| Box::pin(async { Err("simulated_refresh_barrier_failure".to_owned()) }));
+    let store_with_barrier = AfoKeyMetaStore::new(settings.clone(), Some(failing_hook));
+    let barrier_err = store_with_barrier
+        .set("key-barrier", &m1)
+        .await
+        .unwrap_err();
+    assert!(
+        barrier_err.contains("simulated_refresh_barrier_failure"),
+        "expected refresh barrier error to propagate, got: {barrier_err}"
+    );
+}
+
+#[tokio::test]
+async fn p1_c_partial_unreadable_vm_json_detected_and_unsupported_classes_classified() {
+    let tmp = std::env::temp_dir().join(format!("vm2-p1c-partial-{}", std::process::id()));
+    let vms = tmp.join("vms");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&vms).unwrap();
+
+    // 9 readable valid VM JSON files + 1 malformed JSON file.
+    for i in 1..=9 {
+        std::fs::write(
+            vms.join(format!("vm-ok-{i}.json")),
+            serde_json::to_string(&json!({ "id": format!("vm-ok-{i}") })).unwrap(),
+        )
+        .unwrap();
+    }
+    std::fs::write(vms.join("vm-corrupt-10.json"), b"{not-valid-json").unwrap();
+
+    let (records, skipped) = vm2_slot::vm_file::scan_vm_records(&vms.to_string_lossy());
+    assert_eq!(records.len(), 9);
+    assert_eq!(
+        skipped.len(),
+        1,
+        "malformed JSON file must be reported in skipped so reconciler aborts scan safely"
+    );
+    assert!(
+        format!("{:?}", skipped[0]).contains("vm-corrupt-10"),
+        "got {:?}",
+        skipped[0]
+    );
+
+    // Verify SUPPORTED_REPAIR_CLASSES excludes E1 and unimplemented Node classes.
+    assert!(vm2_panel::slot_reconciler::SUPPORTED_REPAIR_CLASSES.contains(&"A1"));
+    assert!(vm2_panel::slot_reconciler::SUPPORTED_REPAIR_CLASSES.contains(&"A2"));
+    assert!(vm2_panel::slot_reconciler::SUPPORTED_REPAIR_CLASSES.contains(&"D3"));
+    assert!(vm2_panel::slot_reconciler::SUPPORTED_REPAIR_CLASSES.contains(&"H1"));
+    assert!(!vm2_panel::slot_reconciler::SUPPORTED_REPAIR_CLASSES.contains(&"E1"));
+    assert!(!vm2_panel::slot_reconciler::SUPPORTED_REPAIR_CLASSES.contains(&"A2_full"));
+    assert!(!vm2_panel::slot_reconciler::SUPPORTED_REPAIR_CLASSES.contains(&"D1"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn p1_f_viewer_sse_narrows_live_and_disconnects_on_revoke_all() {
+    use parking_lot::RwLock;
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::time::Duration;
+    use vm2_panel::streams::{
+        PoolHubTiming, PoolSeatSource, PoolStreamHub, SeatSnapshot, TenantView,
+    };
+
+    struct TwoSlotSource;
+    #[async_trait::async_trait]
+    impl PoolSeatSource for TwoSlotSource {
+        fn has_live_runtime(&self) -> bool {
+            false
+        }
+        async fn seat_snapshot(&self) -> SeatSnapshot {
+            let mut s = SeatSnapshot::default();
+            s.seats.insert("vm-1".into(), json!({ "inflight": 1 }));
+            s.seats.insert("vm-2".into(), json!({ "inflight": 2 }));
+            s
+        }
+        fn has_proxy_pool(&self) -> bool {
+            false
+        }
+        fn proxy_status(&self) -> serde_json::Map<String, Value> {
+            serde_json::Map::new()
+        }
+    }
+
+    let hub = PoolStreamHub::new(
+        Arc::new(TwoSlotSource),
+        Arc::new(vm2_panel::streams::NoVisibleSlots),
+        Arc::new(|| 1_750_000_000_000),
+        PoolHubTiming {
+            throttle: Duration::from_millis(10),
+            poll: Duration::ZERO,
+            ping: Duration::ZERO,
+        },
+    );
+
+    let live_ids = Arc::new(RwLock::new(Arc::new(HashSet::from([
+        "vm-1".to_owned(),
+        "vm-2".to_owned(),
+    ]))));
+    let not_before_ms = Arc::new(AtomicI64::new(0));
+    let token_iat_ms = 1_750_000_000_000_i64;
+
+    let live_ref = Arc::clone(&live_ids);
+    let nb_ref = Arc::clone(&not_before_ms);
+    let mut sub = hub.subscribe(Some(TenantView::for_dynamic_viewer(
+        "pool_viewer",
+        Arc::new(move || {
+            let nb = nb_ref.load(Ordering::Acquire);
+            if nb > 0 && token_iat_ms < nb {
+                return None;
+            }
+            Some(Arc::clone(&*live_ref.read()))
+        }),
+    )));
+
+    // 1. Initial seats frame includes BOTH vm-1 and vm-2.
+    let f1 = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+        .await
+        .expect("initial frame")
+        .expect("stream open");
+    let f1_txt = String::from_utf8(f1.to_vec()).unwrap();
+    assert!(
+        f1_txt.contains("vm-1") && f1_txt.contains("vm-2"),
+        "{f1_txt}"
+    );
+
+    // 2. Narrow live scope to ONLY vm-1 -> subsequent quota & seat frames MUST drop vm-2!
+    *live_ids.write() = Arc::new(HashSet::from(["vm-1".to_owned()]));
+    let mut q = serde_json::Map::new();
+    q.insert("vm-1".into(), json!({ "utilization_5h": 0.25 }));
+    q.insert("vm-2".into(), json!({ "utilization_5h": 0.99 }));
+    hub.push_quota(&q);
+    let f2 = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+        .await
+        .expect("quota frame")
+        .expect("stream open");
+    let f2_txt = String::from_utf8(f2.to_vec()).unwrap();
+    assert!(f2_txt.contains("vm-1"), "{f2_txt}");
+    assert!(
+        !f2_txt.contains("vm-2"),
+        "narrowed scope must NOT leak removed vm-2: {f2_txt}"
+    );
+
+    // 3. Advance not_before past token_iat and enforce policies -> open SSE stream MUST close!
+    not_before_ms.store(token_iat_ms + 1_000, Ordering::Release);
+    let dropped = hub.enforce_viewer_policies();
+    assert_eq!(
+        dropped, 1,
+        "revoked viewer must be immediately disconnected"
+    );
+    let closed = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+        .await
+        .expect("recv after revoke");
+    assert!(
+        closed.is_none(),
+        "revoked viewer SSE stream must terminate (None)"
     );
 }

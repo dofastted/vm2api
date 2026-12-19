@@ -1241,11 +1241,25 @@ async fn reset_quota(
         Ok(r) => r,
         Err(r) => return *r,
     };
-    match apply_update(data, &rec, &json!({ "reset_quota": true })).await {
-        Ok(Some(updated)) => json(
-            StatusCode::OK,
-            &json!({ "ok": true, "item": Value::Object(public_key_view(&updated, false, data)) }),
-        ),
+    let (rec_t, reset_quota) = match apply_update(data, &rec, &json!({ "reset_quota": true })).await
+    {
+        Ok(v) => v,
+        Err(e) => return key_failure(e, None),
+    };
+    match data
+        .store
+        .api_keys()
+        .update_metadata(&rec_t, reset_quota)
+        .await
+        .map_err(store_err)
+    {
+        Ok(Some(updated)) => {
+            let v = rec_json(&updated);
+            json(
+                StatusCode::OK,
+                &json!({ "ok": true, "item": Value::Object(public_key_view(&v, false, data)) }),
+            )
+        }
         Ok(None) => not_found(),
         Err(e) => key_failure(e, None),
     }
@@ -1408,12 +1422,7 @@ async fn create_record(
         return Err(KeyError::new("key_exists", "key already exists"));
     }
     let rec_t = coerce_record(&rec)?;
-    let stored = repo
-        .insert(&rec_t)
-        .await
-        .map_err(store_err)?
-        .ok_or_else(|| KeyError::plain("insert returned no row"))?;
-    Ok((stored, key))
+    Ok((rec_t, key))
 }
 
 /// Build the typed row; values PostgreSQL would reject surface with node-pg's message.
@@ -1789,36 +1798,84 @@ async fn create_inner(
     if let Some(e) = expires {
         create_in.insert("expires_at".into(), e);
     }
-    let (stored, plain) = create_record(state, data, &Value::Object(create_in)).await?;
+    let (rec_t, plain) = create_record(state, data, &Value::Object(create_in)).await?;
     let pools = data.store.scheduler_pools();
-    if let (true, Some(b)) = (admin, &binding) {
-        pools
-            .set_key_bindings(
-                &stored.id,
-                &b.allowed_pool_ids,
-                b.default_pool_id.as_deref(),
-                Some(&b.pool_binding_mode),
-            )
+    let now_iso = data.store.now_iso();
+    // P1-G: Commit key row + pool bindings + `afo_key_meta` in a single serialized PG transaction
+    // so any metadata or binding error rolls back the entire creation atomically.
+    let (stored, saved_afo_meta) = {
+        let _meta_guard = if parsed_afo_meta.present {
+            Some(state.afo_key_meta.lock_meta().await)
+        } else {
+            None
+        };
+        let mut conn = data.store.db().write().await.map_err(store_err)?;
+        let tx = conn.transaction().await.map_err(|e| store_err(e.into()))?;
+        let stored = data
+            .store
+            .api_keys()
+            .insert_in_tx(&tx, &rec_t)
             .await
             .map_err(store_err)?
-            .publish(data.store.cache().as_ref());
-    } else if admin {
-        if let Some(p) = scope
-            .vm_pool_id
-            .as_ref()
-            .filter(|p| scope.group_type != "gemini" && sched_exists(p))
-        {
+            .ok_or_else(|| KeyError::plain("insert returned no row"))?;
+        if let (true, Some(b)) = (admin, &binding) {
             pools
-                .set_key_bindings(
+                .set_key_bindings_in_tx(
+                    &tx,
                     &stored.id,
-                    std::slice::from_ref(p),
-                    Some(p),
-                    Some("legacy_scope"),
+                    &b.allowed_pool_ids,
+                    b.default_pool_id.as_deref(),
+                    Some(&b.pool_binding_mode),
                 )
                 .await
-                .map_err(store_err)?
-                .publish(data.store.cache().as_ref());
+                .map_err(store_err)?;
+        } else if admin {
+            if let Some(p) = scope
+                .vm_pool_id
+                .as_ref()
+                .filter(|p| scope.group_type != "gemini" && sched_exists(p))
+            {
+                pools
+                    .set_key_bindings_in_tx(
+                        &tx,
+                        &stored.id,
+                        std::slice::from_ref(p),
+                        Some(p),
+                        Some("legacy_scope"),
+                    )
+                    .await
+                    .map_err(store_err)?;
+            }
         }
+        let saved_afo_meta = if parsed_afo_meta.present {
+            let op = match parsed_afo_meta.meta.as_ref() {
+                Some(meta) => crate::afo_key_meta::AfoMetaTxOp::Set(meta),
+                None => crate::afo_key_meta::AfoMetaTxOp::Remove,
+            };
+            state
+                .afo_key_meta
+                .apply_meta_in_tx(&tx, &stored.id, op, &now_iso)
+                .await
+                .map_err(|e| KeyError::new("afo_key_meta_persist_failed", e).with_status(500))?
+        } else {
+            None
+        };
+        tx.commit().await.map_err(|e| store_err(e.into()))?;
+        (stored, saved_afo_meta)
+    };
+    data.store.api_keys().mark_structural_change();
+    data.store
+        .cache()
+        .invalidate(vm2_store::cache::Invalidation::prefixes([
+            "api_key_pool_bindings",
+            "entity:api_key",
+        ]));
+    if parsed_afo_meta.present {
+        state
+            .afo_key_meta
+            .finish_pg_mutation(&data.store, true)
+            .await
+            .map_err(|e| KeyError::new("afo_runtime_refresh_failed", e).with_status(500))?;
     }
     let latest = data
         .store
@@ -1831,29 +1888,6 @@ async fn create_inner(
     if let Some(o) = latest_json.as_object_mut() {
         o.insert("_plain_key".into(), json!(plain));
     }
-    let saved_afo_meta = if parsed_afo_meta.present {
-        let meta_res = if let Some(ref meta) = parsed_afo_meta.meta {
-            state
-                .afo_key_meta
-                .set_pg(&data.store, &latest.id, meta)
-                .await
-        } else {
-            state.afo_key_meta.remove_pg(&data.store, &latest.id).await
-        };
-        match meta_res {
-            Ok(out) => {
-                invalidate_afo_cache(data);
-                out
-            }
-            Err(e) => {
-                tracing::error!(key_id = %latest.id, error = %e, "afo_key_meta write failed; rolling back created api_key");
-                let _ = data.store.api_keys().remove(&latest.id).await;
-                return Err(KeyError::new("afo_key_meta_persist_failed", e).with_status(500));
-            }
-        }
-    } else {
-        None
-    };
     let view = public_key_view(&latest_json, true, data);
     let raw = HashMap::from([(latest.id.clone(), rec_json(&latest))]);
     let item = enrich_with_pools(data, vec![view], &raw)
@@ -1889,7 +1923,7 @@ async fn apply_update(
     data: &PanelData,
     current: &Value,
     patch: &Value,
-) -> Result<Option<Value>, KeyError> {
+) -> Result<(ApiKeyRecord, bool), KeyError> {
     let id = js_string(get(current, "id"));
     let mut rec = current.as_object().cloned().unwrap_or_default();
     let p = |k: &str| get(patch, k);
@@ -2034,14 +2068,8 @@ async fn apply_update(
     set(&mut rec, "updated_at", json!(data.store.now_iso()));
     let reset_quota = p("reset_quota") == Some(&Value::Bool(true));
     let rec_t = coerce_record(&Value::Object(rec))?;
-    let updated = data
-        .store
-        .api_keys()
-        .update_metadata(&rec_t, reset_quota)
-        .await
-        .map_err(store_err)?;
     let _ = id;
-    Ok(updated.as_ref().map(rec_json))
+    Ok((rec_t, reset_quota))
 }
 
 /// `PATCH /api/panel/api-keys/:id`.
@@ -2413,73 +2441,136 @@ async fn update_inner(
             )?;
         }
     }
-    let Some(rec) = apply_update(data, current, &input).await? else {
-        return Ok(not_found());
-    };
-    let rec_id = js_string(get(&rec, "id"));
-    if let (true, Some(b)) = (admin, &binding) {
-        pools
-            .set_key_bindings(
-                &rec_id,
-                &b.allowed_pool_ids,
-                b.default_pool_id.as_deref(),
-                Some(&b.pool_binding_mode),
-            )
+    let (rec_t, reset_quota) = apply_update(data, current, &input).await?;
+    let now_iso = data.store.now_iso();
+    // P1-G: Commit key row update + pool bindings + `afo_key_meta` in a single serialized PG
+    // transaction so failed metadata rolls back key/binding edits AND a delayed PATCH after delete
+    // sees 0 updated rows (or `api_key_not_found`) and can NEVER resurrect metadata or erase archive.
+    let tx_out = {
+        let _meta_guard = if parsed_afo_meta.present {
+            Some(state.afo_key_meta.lock_meta().await)
+        } else {
+            None
+        };
+        let mut conn = data.store.db().write().await.map_err(store_err)?;
+        let tx = conn.transaction().await.map_err(|e| store_err(e.into()))?;
+        let Some(updated_rec) = data
+            .store
+            .api_keys()
+            .update_metadata_in_tx(&tx, &rec_t, reset_quota)
             .await
             .map_err(store_err)?
-            .publish(data.store.cache().as_ref());
-    } else if admin && has_own(body, "vm_pool_id") {
-        let legacy = match &scope {
-            Some(sc) if sc.group_type != "gemini" => sc.vm_pool_id.clone(),
-            _ => None,
+        else {
+            let _ = tx.rollback().await;
+            return Ok(not_found());
         };
-        let cur_mode = get(current, "pool_binding_mode")
-            .filter(|v| truthy(Some(v)))
-            .map(|v| js_string(Some(v)))
-            .unwrap_or_else(|| "legacy_scope".into());
-        match legacy {
-            Some(l) if sched_exists(&l) => {
-                pools
-                    .set_key_bindings(&rec_id, std::slice::from_ref(&l), Some(&l), Some(&cur_mode))
-                    .await
-                    .map_err(store_err)?
-                    .publish(data.store.cache().as_ref());
-            }
-            Some(_) => {}
-            None => {
-                let mode = if cur_mode == "strict_pool" {
-                    "strict_pool"
-                } else {
-                    "legacy_scope"
-                };
-                pools
-                    .set_key_bindings(&rec_id, &[], None, Some(mode))
-                    .await
-                    .map_err(store_err)?
-                    .publish(data.store.cache().as_ref());
+        let rec_id = updated_rec.id.clone();
+        if let (true, Some(b)) = (admin, &binding) {
+            pools
+                .set_key_bindings_in_tx(
+                    &tx,
+                    &rec_id,
+                    &b.allowed_pool_ids,
+                    b.default_pool_id.as_deref(),
+                    Some(&b.pool_binding_mode),
+                )
+                .await
+                .map_err(store_err)?;
+        } else if admin && has_own(body, "vm_pool_id") {
+            let legacy = match &scope {
+                Some(sc) if sc.group_type != "gemini" => sc.vm_pool_id.clone(),
+                _ => None,
+            };
+            let cur_mode = get(current, "pool_binding_mode")
+                .filter(|v| truthy(Some(v)))
+                .map(|v| js_string(Some(v)))
+                .unwrap_or_else(|| "legacy_scope".into());
+            match legacy {
+                Some(l) if sched_exists(&l) => {
+                    pools
+                        .set_key_bindings_in_tx(
+                            &tx,
+                            &rec_id,
+                            std::slice::from_ref(&l),
+                            Some(&l),
+                            Some(&cur_mode),
+                        )
+                        .await
+                        .map_err(store_err)?;
+                }
+                Some(_) => {}
+                None => {
+                    let mode = if cur_mode == "strict_pool" {
+                        "strict_pool"
+                    } else {
+                        "legacy_scope"
+                    };
+                    pools
+                        .set_key_bindings_in_tx(&tx, &rec_id, &[], None, Some(mode))
+                        .await
+                        .map_err(store_err)?;
+                }
             }
         }
-    }
-    let saved_afo_meta = if parsed_afo_meta.present {
-        let meta_res = if parsed_afo_meta.clear {
-            state.afo_key_meta.remove_pg(&data.store, &rec_id).await
-        } else if let Some(ref meta) = parsed_afo_meta.meta {
-            state.afo_key_meta.set_pg(&data.store, &rec_id, meta).await
+        let saved_afo_meta = if parsed_afo_meta.present {
+            if parsed_afo_meta.clear {
+                state
+                    .afo_key_meta
+                    .apply_meta_in_tx(
+                        &tx,
+                        &rec_id,
+                        crate::afo_key_meta::AfoMetaTxOp::Remove,
+                        &now_iso,
+                    )
+                    .await
+                    .map_err(|e| {
+                        if e == "api_key_not_found" {
+                            KeyError::new("not_found", "API key not found").with_status(404)
+                        } else {
+                            KeyError::new("afo_key_meta_persist_failed", e).with_status(500)
+                        }
+                    })?
+            } else if let Some(ref meta) = parsed_afo_meta.meta {
+                state
+                    .afo_key_meta
+                    .apply_meta_in_tx(
+                        &tx,
+                        &rec_id,
+                        crate::afo_key_meta::AfoMetaTxOp::Set(meta),
+                        &now_iso,
+                    )
+                    .await
+                    .map_err(|e| {
+                        if e == "api_key_not_found" {
+                            KeyError::new("not_found", "API key not found").with_status(404)
+                        } else {
+                            KeyError::new("afo_key_meta_persist_failed", e).with_status(500)
+                        }
+                    })?
+            } else {
+                existing_afo_meta
+            }
         } else {
-            Ok(existing_afo_meta)
+            existing_afo_meta
         };
-        match meta_res {
-            Ok(out) => {
-                invalidate_afo_cache(data);
-                out
-            }
-            Err(e) => {
-                return Err(KeyError::new("afo_key_meta_persist_failed", e).with_status(500));
-            }
-        }
-    } else {
-        existing_afo_meta
+        tx.commit().await.map_err(|e| store_err(e.into()))?;
+        (rec_json(&updated_rec), rec_id, saved_afo_meta)
     };
+    let (rec, rec_id, saved_afo_meta) = tx_out;
+    data.store.api_keys().mark_structural_change();
+    data.store
+        .cache()
+        .invalidate(vm2_store::cache::Invalidation::prefixes([
+            "api_key_pool_bindings",
+            "entity:api_key",
+        ]));
+    if parsed_afo_meta.present {
+        state
+            .afo_key_meta
+            .finish_pg_mutation(&data.store, true)
+            .await
+            .map_err(|e| KeyError::new("afo_runtime_refresh_failed", e).with_status(500))?;
+    }
     let latest = load(data, &rec_id).await.ok().flatten().unwrap_or(rec);
     let view = public_key_view(&latest, false, data);
     let raw = HashMap::from([(rec_id, latest)]);

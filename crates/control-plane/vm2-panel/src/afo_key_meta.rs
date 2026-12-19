@@ -17,7 +17,13 @@ pub const AFO_BUYER_OWNER_PREFIX: &str = "afo-buyer:";
 pub const MAX_ARCHIVE_ENTRIES: usize = 5000;
 const PG_AFO_KEY_META_LOCK_ID: i64 = 0x6166_6f5f_6b65_796d; // "afo_keym"
 
-pub type AfoMetaChangeHook = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
+pub type AfoMetaChangeHook = Arc<dyn Fn() -> BoxFuture<'static, Result<(), String>> + Send + Sync>;
+
+/// Operation applied inside a caller-managed PG transaction alongside `api_keys` / bindings (P1-G).
+pub enum AfoMetaTxOp<'a> {
+    Set(&'a Value),
+    Remove,
+}
 
 const VALID_ROLES: [&str; 2] = ["supplier_self", "buyer"];
 const VALID_FORMATS: [&str; 5] = ["anthropic", "openai", "gemini", "api", "all"];
@@ -474,10 +480,97 @@ impl AfoKeyMetaStore {
         }
     }
 
-    async fn notify_changed(&self) {
+    pub async fn lock_meta(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.lock.lock().await
+    }
+
+    async fn notify_changed(&self) -> Result<(), String> {
         if let Some(cb) = &self.on_change {
-            cb().await;
+            cb().await?;
         }
+        Ok(())
+    }
+
+    /// Apply `afo_key_meta` mutation inside an existing PG transaction (P1-G).
+    ///
+    /// Acquires the advisory lock + `SELECT ... FOR UPDATE` on `settings`, verifies the target
+    /// `api_keys` row still exists (`deleted_at IS NULL`) inside the same transaction so a
+    /// delayed PATCH can NEVER resurrect metadata or erase `afo_key_meta_archive` for a deleted
+    /// key, and stages updates atomically alongside key + pool-binding mutations.
+    pub async fn apply_meta_in_tx(
+        &self,
+        tx: &tokio_postgres::Transaction<'_>,
+        key_id: &str,
+        op: AfoMetaTxOp<'_>,
+        now: &str,
+    ) -> Result<Option<Value>, String> {
+        let id = key_id.trim();
+        if id.is_empty() {
+            return Ok(None);
+        }
+        let exists = tx
+            .query_opt(
+                "SELECT 1 FROM api_keys WHERE id = $1 AND deleted_at IS NULL FOR SHARE",
+                &[&id],
+            )
+            .await
+            .map_err(|e| format!("afo_key_meta check api_key failed: {e}"))?;
+        if exists.is_none() {
+            return Err("api_key_not_found".to_owned());
+        }
+        let (mut active, mut arch) = pg_load_locked_maps(tx).await?;
+        match op {
+            AfoMetaTxOp::Set(meta) => {
+                let mut merged = meta.as_object().cloned().unwrap_or_default();
+                merged.insert("updated_at".into(), json!(now));
+                let Some(normalized) = sanitize_stored_meta(Some(&Value::Object(merged))) else {
+                    if active.remove(id).is_some() {
+                        pg_upsert_setting_tx(tx, AFO_KEY_META_KEY, &active, now).await?;
+                    }
+                    return Ok(None);
+                };
+                active.insert(id.to_owned(), normalized.clone());
+                pg_upsert_setting_tx(tx, AFO_KEY_META_KEY, &active, now).await?;
+                if arch.remove(id).is_some() {
+                    pg_upsert_setting_tx(tx, AFO_KEY_META_ARCHIVE_KEY, &arch, now).await?;
+                }
+                Ok(Some(normalized))
+            }
+            AfoMetaTxOp::Remove => {
+                if active.remove(id).is_some() {
+                    pg_upsert_setting_tx(tx, AFO_KEY_META_KEY, &active, now).await?;
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    /// Invalidate settings/AFO caches and execute the synchronous local runtime refresh barrier
+    /// after a PG transaction commits (propagating refresh errors instead of swallowing them).
+    pub async fn finish_pg_mutation(
+        &self,
+        store: &vm2_store::Store,
+        notify: bool,
+    ) -> Result<(), String> {
+        store
+            .cache()
+            .invalidate(vm2_store::cache::Invalidation::keys([
+                format!("{}{AFO_KEY_META_KEY}", vm2_store::cache::SETTING_PREFIX),
+                format!(
+                    "{}{AFO_KEY_META_ARCHIVE_KEY}",
+                    vm2_store::cache::SETTING_PREFIX
+                ),
+            ]));
+        store
+            .cache()
+            .invalidate(vm2_store::cache::Invalidation::prefixes([
+                "entity:api_key",
+                "afo:",
+            ]));
+        if notify {
+            self.notify_changed().await?;
+        }
+        Ok(())
     }
 
     async fn read_map(&self, key: &str) -> Result<Map<String, Value>, String> {
@@ -555,12 +648,12 @@ impl AfoKeyMetaStore {
                 self.write_map(AFO_KEY_META_ARCHIVE_KEY, arch).await?;
             }
         }
-        self.notify_changed().await;
+        self.notify_changed().await?;
         Ok(Some(normalized))
     }
 
-    /// Transactional PG set (`SELECT ... FOR UPDATE` + advisory lock) with cache invalidation and
-    /// synchronous local runtime refresh.
+    /// Transactional PG set (`SELECT ... FOR UPDATE` + advisory lock + `api_keys` existence check)
+    /// with cache invalidation and synchronous local runtime refresh barrier.
     pub async fn set_pg(
         &self,
         store: &vm2_store::Store,
@@ -571,13 +664,8 @@ impl AfoKeyMetaStore {
         if id.is_empty() {
             return Ok(None);
         }
-        let mut merged = meta.as_object().cloned().unwrap_or_default();
         let now = now_iso();
-        merged.insert("updated_at".into(), json!(now));
-        let Some(normalized) = sanitize_stored_meta(Some(&Value::Object(merged))) else {
-            return self.remove_pg(store, id).await;
-        };
-        {
+        let saved = {
             let _g = self.lock.lock().await;
             let mut conn = store
                 .db()
@@ -588,30 +676,16 @@ impl AfoKeyMetaStore {
                 .transaction()
                 .await
                 .map_err(|e| format!("afo_key_meta begin tx failed: {e}"))?;
-            let (mut active, mut arch) = pg_load_locked_maps(&tx).await?;
-            active.insert(id.to_owned(), normalized.clone());
-            pg_upsert_setting_tx(&tx, AFO_KEY_META_KEY, &active, &now).await?;
-            if arch.remove(id).is_some() {
-                pg_upsert_setting_tx(&tx, AFO_KEY_META_ARCHIVE_KEY, &arch, &now).await?;
-            }
+            let res = self
+                .apply_meta_in_tx(&tx, id, AfoMetaTxOp::Set(meta), &now)
+                .await?;
             tx.commit()
                 .await
                 .map_err(|e| format!("afo_key_meta commit failed: {e}"))?;
-        }
-        store
-            .cache()
-            .invalidate(vm2_store::cache::Invalidation::keys([
-                format!("{}{AFO_KEY_META_KEY}", vm2_store::cache::SETTING_PREFIX),
-                format!(
-                    "{}{AFO_KEY_META_ARCHIVE_KEY}",
-                    vm2_store::cache::SETTING_PREFIX
-                ),
-            ]));
-        store
-            .cache()
-            .invalidate(vm2_store::cache::Invalidation::prefixes(["afo:"]));
-        self.notify_changed().await;
-        Ok(Some(normalized))
+            res
+        };
+        self.finish_pg_mutation(store, true).await?;
+        Ok(saved)
     }
 
     pub async fn remove(&self, key_id: &str) -> Result<Option<Value>, String> {
@@ -629,7 +703,7 @@ impl AfoKeyMetaStore {
             }
         }
         if changed {
-            self.notify_changed().await;
+            self.notify_changed().await?;
         }
         Ok(None)
     }
@@ -644,7 +718,6 @@ impl AfoKeyMetaStore {
             return Ok(None);
         }
         let now = now_iso();
-        let mut changed = false;
         {
             let _g = self.lock.lock().await;
             let mut conn = store
@@ -656,27 +729,14 @@ impl AfoKeyMetaStore {
                 .transaction()
                 .await
                 .map_err(|e| format!("afo_key_meta begin tx failed: {e}"))?;
-            let (mut active, _) = pg_load_locked_maps(&tx).await?;
-            if active.remove(id).is_some() {
-                pg_upsert_setting_tx(&tx, AFO_KEY_META_KEY, &active, &now).await?;
-                changed = true;
-            }
+            let _ = self
+                .apply_meta_in_tx(&tx, id, AfoMetaTxOp::Remove, &now)
+                .await?;
             tx.commit()
                 .await
                 .map_err(|e| format!("afo_key_meta commit failed: {e}"))?;
         }
-        if changed {
-            store
-                .cache()
-                .invalidate(vm2_store::cache::Invalidation::keys([format!(
-                    "{}{AFO_KEY_META_KEY}",
-                    vm2_store::cache::SETTING_PREFIX
-                )]));
-            store
-                .cache()
-                .invalidate(vm2_store::cache::Invalidation::prefixes(["afo:"]));
-            self.notify_changed().await;
-        }
+        self.finish_pg_mutation(store, true).await?;
         Ok(None)
     }
 
@@ -705,13 +765,13 @@ impl AfoKeyMetaStore {
             }
             self.write_map(AFO_KEY_META_KEY, all).await?;
         }
-        self.notify_changed().await;
+        self.notify_changed().await?;
         Ok(())
     }
 
     /// Atomically delete `api_keys` row AND archive `afo_key_meta[id]` -> `afo_key_meta_archive[id]`
     /// inside a single PostgreSQL transaction, then invalidate caches and synchronously refresh
-    /// the local AFO runtime snapshot.
+    /// the local AFO runtime snapshot (propagating refresh barrier failures).
     pub async fn delete_key_and_archive_pg(
         &self,
         store: &vm2_store::Store,
@@ -741,6 +801,12 @@ impl AfoKeyMetaStore {
                 let _ = tx.rollback().await;
                 return Ok(false);
             }
+            let _ = tx
+                .execute(
+                    "DELETE FROM api_key_pool_bindings WHERE api_key_id = $1",
+                    &[&id],
+                )
+                .await;
             let (mut active, mut arch) = pg_load_locked_maps(&tx).await?;
             if let Some(raw) = active.remove(id) {
                 if let Some(mut normalized) = sanitize_stored_meta(Some(&raw)) {
@@ -759,22 +825,7 @@ impl AfoKeyMetaStore {
             true
         };
         if deleted {
-            store
-                .cache()
-                .invalidate(vm2_store::cache::Invalidation::keys([
-                    format!("{}{AFO_KEY_META_KEY}", vm2_store::cache::SETTING_PREFIX),
-                    format!(
-                        "{}{AFO_KEY_META_ARCHIVE_KEY}",
-                        vm2_store::cache::SETTING_PREFIX
-                    ),
-                ]));
-            store
-                .cache()
-                .invalidate(vm2_store::cache::Invalidation::prefixes([
-                    "entity:api_key",
-                    "afo:",
-                ]));
-            self.notify_changed().await;
+            self.finish_pg_mutation(store, true).await?;
         }
         Ok(deleted)
     }

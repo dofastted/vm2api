@@ -92,17 +92,35 @@ impl Default for PoolHubTiming {
     }
 }
 
+/// Dynamic authorization + scope resolver for read-only viewers (`pool_viewer` / `gemini_viewer`).
+/// Returning `None` indicates the viewer's session/share link has been revoked and the hub MUST
+/// disconnect the SSE stream immediately; returning `Some(set)` projects events to that live set.
+pub type ViewerPolicyResolver = Arc<dyn Fn() -> Option<Arc<HashSet<String>>> + Send + Sync>;
+
 /// A scoped SSE subscriber (`user`, `pool_viewer`, or `gemini_viewer`):
 /// - `role == user`: cache key `user:<id>` and `owner` passed to [`VisibleSlots::visible_vm_ids`].
-/// - `role == pool_viewer` / `gemini_viewer`: explicit `allowlist` + `hide_proxies = true` so
-///   initial snapshots and every subsequent `seats` / `proxy` / `quota` update never leak
-///   unscoped slots or proxy infrastructure metadata.
-#[derive(Clone, Debug)]
+/// - `role == pool_viewer` / `gemini_viewer`: dynamic `viewer_policy` + `hide_proxies = true` so
+///   initial snapshots and every subsequent `seats` / `proxy` / `quota` update re-check revocation
+///   and current share scope without leaking unscoped slots or proxy infrastructure metadata.
+#[derive(Clone)]
 pub struct TenantView {
     pub cache_key: String,
     pub owner: Option<String>,
     pub allowlist: Option<Arc<HashSet<String>>>,
+    pub viewer_policy: Option<ViewerPolicyResolver>,
     pub hide_proxies: bool,
+}
+
+impl std::fmt::Debug for TenantView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TenantView")
+            .field("cache_key", &self.cache_key)
+            .field("owner", &self.owner)
+            .field("allowlist", &self.allowlist)
+            .field("has_viewer_policy", &self.viewer_policy.is_some())
+            .field("hide_proxies", &self.hide_proxies)
+            .finish()
+    }
 }
 
 impl TenantView {
@@ -111,6 +129,7 @@ impl TenantView {
             cache_key: format!("user:{}", user_id.unwrap_or("")),
             owner: user_id.map(str::to_owned),
             allowlist: None,
+            viewer_policy: None,
             hide_proxies: false,
         }
     }
@@ -120,6 +139,19 @@ impl TenantView {
             cache_key: format!("viewer:{role_key}"),
             owner: None,
             allowlist: Some(Arc::new(allowed_vm_ids)),
+            viewer_policy: None,
+            hide_proxies: true,
+        }
+    }
+
+    /// Construct a viewer whose authorization and visible slot scope are re-evaluated on every
+    /// SSE event, tick, and explicit policy-enforcement sweep (P1-F).
+    pub fn for_dynamic_viewer(role_key: &str, policy: ViewerPolicyResolver) -> Self {
+        Self {
+            cache_key: format!("viewer:{role_key}"),
+            owner: None,
+            allowlist: None,
+            viewer_policy: Some(policy),
             hide_proxies: true,
         }
     }
@@ -275,7 +307,8 @@ impl PoolStreamHub {
 
     /// `quotaFeed` listener (`pool-seat-stream.mjs:281`): write one coalesced `event: quota`
     /// frame (`{ <vm_id>: { utilization_5h, reset_5h, ... } }`) to every viewer, scoped to the
-    /// slots each tenant can see. Viewers that see none of the changed slots get nothing.
+    /// slots each tenant can see. Revoked viewers are disconnected immediately; viewers that see
+    /// none of the changed slots get nothing.
     pub fn push_quota(&self, changes: &Map<String, Value>) {
         let sh = &self.shared;
         if changes.is_empty() || !sh.has_subs() {
@@ -283,26 +316,54 @@ impl PoolStreamHub {
         }
         let now = (sh.clock)();
         let mut frames: Vec<(u64, Bytes)> = Vec::new();
+        let mut revoked: Vec<u64> = Vec::new();
         {
             let g = sh.inner.lock();
             let admin = sse_event("quota", &Value::Object(changes.clone()));
             for (id, sub) in &g.subs {
                 match &sub.tenant {
                     None => frames.push((*id, admin.clone())),
-                    Some(t) => {
-                        let scoped = scope_by_visible(changes, Some(&sh.visible_for(t, now)));
-                        if !scoped.is_empty() {
-                            frames.push((*id, sse_event("quota", &Value::Object(scoped))));
+                    Some(t) => match sh.visible_for(t, now) {
+                        None => revoked.push(*id),
+                        Some(visible) => {
+                            let scoped = scope_by_visible(changes, Some(&visible));
+                            if !scoped.is_empty() {
+                                frames.push((*id, sse_event("quota", &Value::Object(scoped))));
+                            }
                         }
-                    }
+                    },
                 }
             }
+        }
+        for id in revoked {
+            sh.remove(id);
         }
         let targets: Vec<u64> = frames.iter().map(|(id, _)| *id).collect();
         let mut by_id: BTreeMap<u64, Bytes> = frames.into_iter().collect();
         sh.write_each_id(Some(&targets), |id, _| {
             by_id.remove(&id).unwrap_or_default()
         });
+    }
+
+    /// Re-evaluate every active viewer's dynamic authorization policy and immediately drop
+    /// (disconnect) any subscriber whose policy now returns `None` (e.g. after `revoke-all`).
+    pub fn enforce_viewer_policies(&self) -> usize {
+        let sh = &self.shared;
+        let revoked: Vec<u64> = {
+            let g = sh.inner.lock();
+            g.subs
+                .iter()
+                .filter_map(|(id, sub)| {
+                    let policy = sub.tenant.as_ref()?.viewer_policy.as_ref()?;
+                    policy().is_none().then_some(*id)
+                })
+                .collect()
+        };
+        let n = revoked.len();
+        for id in revoked {
+            sh.remove(id);
+        }
+        n
     }
 
     pub fn subscriber_count(&self) -> usize {
@@ -340,23 +401,53 @@ impl Shared {
         }
     }
 
-    /// `resolveSubscriberVisible(sub, now)`.
-    fn visible_for(&self, tenant: &TenantView, now: i64) -> Arc<HashSet<String>> {
+    /// `resolveSubscriberVisible(sub, now)`. Returns `None` if a dynamic viewer policy reports
+    /// that the viewer has been revoked (caller must disconnect the subscriber).
+    fn visible_for(&self, tenant: &TenantView, now: i64) -> Option<Arc<HashSet<String>>> {
+        if let Some(ref policy) = tenant.viewer_policy {
+            return policy();
+        }
         if let Some(ref set) = tenant.allowlist {
-            return Arc::clone(set);
+            return Some(Arc::clone(set));
         }
         let slots = &self.visible_slots;
-        self.visible.get_or_load(
+        Some(self.visible.get_or_load(
             &tenant.cache_key,
             now,
             TENANT_VISIBLE_VM_CACHE_TTL_MS,
             || slots.visible_vm_ids(tenant.owner.as_deref()),
-        )
+        ))
     }
 
-    /// Write to the given viewers (`None` = all); viewers whose queue is full or gone are dropped.
-    fn write_each(&self, targets: Option<&[u64]>, mut render: impl FnMut(&Sub) -> Bytes) {
-        self.write_each_id(targets, |_, sub| render(sub));
+    /// Write to the given viewers (`None` = all); viewers whose renderer returns `None` (revoked)
+    /// or whose queue is full/gone are dropped and disconnected.
+    fn write_each_opt(
+        &self,
+        targets: Option<&[u64]>,
+        mut render: impl FnMut(&Sub) -> Option<Bytes>,
+    ) {
+        let mut dead = Vec::new();
+        {
+            let g = self.inner.lock();
+            let mut each = |id: u64, sub: &Sub| match render(sub) {
+                None => dead.push(id),
+                Some(frame) => {
+                    if sub.tx.try_send(frame).is_err() {
+                        dead.push(id);
+                    }
+                }
+            };
+            match targets {
+                None => g.subs.iter().for_each(|(id, s)| each(*id, s)),
+                Some(ids) => ids
+                    .iter()
+                    .filter_map(|id| g.subs.get(id).map(|s| (*id, s)))
+                    .for_each(|(id, s)| each(id, s)),
+            }
+        }
+        for id in dead {
+            self.remove(id);
+        }
     }
 
     /// [`Self::write_each`] whose renderer also receives the viewer id.
@@ -386,13 +477,18 @@ impl Shared {
     fn deliver_seats(&self, snap: &SeatSnapshot, targets: Option<&[u64]>) {
         let now = (self.clock)();
         let mut admin: Option<Bytes> = None;
-        self.write_each(targets, |sub| match &sub.tenant {
-            None => admin
-                .get_or_insert_with(|| sse_event("seats", &build_seat_frame(snap, None, now)))
-                .clone(),
+        self.write_each_opt(targets, |sub| match &sub.tenant {
+            None => Some(
+                admin
+                    .get_or_insert_with(|| sse_event("seats", &build_seat_frame(snap, None, now)))
+                    .clone(),
+            ),
             Some(t) => {
-                let visible = self.visible_for(t, now);
-                sse_event("seats", &build_seat_frame(snap, Some(&visible), now))
+                let visible = self.visible_for(t, now)?;
+                Some(sse_event(
+                    "seats",
+                    &build_seat_frame(snap, Some(&visible), now),
+                ))
             }
         });
     }
@@ -402,21 +498,36 @@ impl Shared {
         let now = (self.clock)();
         let raw = self.source.proxy_status();
         let mut admin: Option<Bytes> = None;
-        self.write_each(targets, |sub| match &sub.tenant {
-            None => admin
-                .get_or_insert_with(|| sse_event("proxy", &json!({ "proxies": raw, "ts": now })))
-                .clone(),
-            Some(t) if t.hide_proxies => sse_event("proxy", &json!({ "proxies": {}, "ts": now })),
+        self.write_each_opt(targets, |sub| match &sub.tenant {
+            None => Some(
+                admin
+                    .get_or_insert_with(|| {
+                        sse_event("proxy", &json!({ "proxies": raw, "ts": now }))
+                    })
+                    .clone(),
+            ),
+            Some(t) if t.hide_proxies => {
+                let _ = self.visible_for(t, now)?;
+                Some(sse_event("proxy", &json!({ "proxies": {}, "ts": now })))
+            }
             Some(t) => {
-                let visible = self.visible_for(t, now);
+                let visible = self.visible_for(t, now)?;
                 let scoped = scope_by_visible(&raw, Some(&visible));
-                sse_event("proxy", &json!({ "proxies": scoped, "ts": now }))
+                Some(sse_event("proxy", &json!({ "proxies": scoped, "ts": now })))
             }
         });
     }
 
     fn ping_all(&self) {
-        self.write_each(None, |_| Bytes::from_static(PING));
+        let now = (self.clock)();
+        self.write_each_opt(None, |sub| {
+            if let Some(ref t) = sub.tenant
+                && t.viewer_policy.is_some()
+            {
+                let _ = self.visible_for(t, now)?;
+            }
+            Some(Bytes::from_static(PING))
+        });
     }
 
     fn has_subs(&self) -> bool {

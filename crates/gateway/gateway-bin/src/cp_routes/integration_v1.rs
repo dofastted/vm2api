@@ -1710,6 +1710,9 @@ struct IntegrationReadCache {
     generation: u64,
     entries: HashMap<String, CachedListEntry>,
     refreshing: std::collections::HashSet<String>,
+    /// Per-key monotonic write epoch (P2-1): bumped before every foreground write (`refresh=1`
+    /// or miss) so an older in-flight background SWR refresh can NEVER overwrite a newer result.
+    key_epochs: HashMap<String, u64>,
 }
 
 impl IntegrationReadCache {
@@ -1719,6 +1722,7 @@ impl IntegrationReadCache {
             generation: 0,
             entries: HashMap::new(),
             refreshing: std::collections::HashSet::new(),
+            key_epochs: HashMap::new(),
         }
     }
 
@@ -1730,6 +1734,87 @@ impl IntegrationReadCache {
         self.generation = self.generation.wrapping_add(1);
         self.entries.clear();
         self.refreshing.clear();
+        self.key_epochs.clear();
+    }
+
+    fn current_key_epoch(&self, key: &str) -> u64 {
+        self.key_epochs.get(key).copied().unwrap_or(0)
+    }
+
+    /// Start a deduplicated background SWR refresh, returning `Some((generation, epoch))` if this
+    /// caller won the refresh slot, or `None` if a background refresh is already in flight.
+    fn begin_bg_refresh(&mut self, key: &str) -> Option<(u64, u64)> {
+        if !self.refreshing.insert(key.to_owned()) {
+            return None;
+        }
+        Some((self.generation, self.current_key_epoch(key)))
+    }
+
+    /// Bump the per-key write epoch BEFORE executing a foreground refresh (`refresh=1` or cache
+    /// miss) so any already-in-flight background SWR refresh sees a stale epoch and cannot commit.
+    fn begin_fg_write(&mut self, key: &str) -> (u64, u64) {
+        let next = self.current_key_epoch(key).wrapping_add(1);
+        self.key_epochs.insert(key.to_owned(), next);
+        (self.generation, next)
+    }
+
+    /// Commit a background SWR refresh result ONLY if neither global `generation` nor the key's
+    /// write epoch advanced while the refresh was in flight. Returns `true` if committed.
+    fn commit_bg_refresh(
+        &mut self,
+        key: String,
+        generation: u64,
+        epoch: u64,
+        at_ms: i64,
+        status: StatusCode,
+        body: Value,
+    ) -> bool {
+        self.refreshing.remove(&key);
+        if status.is_success()
+            && self.generation == generation
+            && self.current_key_epoch(&key) == epoch
+        {
+            self.entries.insert(
+                key,
+                CachedListEntry {
+                    at_ms,
+                    status,
+                    body,
+                },
+            );
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Commit a foreground write (`refresh=1` or miss) ONLY if neither global `generation` nor
+    /// a newer foreground write superseded `epoch`. Returns `true` if committed.
+    fn commit_fg_write(
+        &mut self,
+        key: String,
+        generation: u64,
+        epoch: u64,
+        at_ms: i64,
+        status: StatusCode,
+        body: Value,
+    ) -> bool {
+        if status.is_success()
+            && self.generation == generation
+            && self.current_key_epoch(&key) == epoch
+        {
+            self.entries.insert(
+                key,
+                CachedListEntry {
+                    at_ms,
+                    status,
+                    body,
+                },
+            );
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -2520,6 +2605,20 @@ impl IntegrationRuntime {
                     self.read_cache.lock().clear();
                 }
 
+                // P2-3: Uncached owner-scoped GETs on covered list routes MUST still share the
+                // exact `?fields=...` projection, weak ETag, `If-None-Match` (304), and gzip/br
+                // renderer used by cached list GETs.
+                if method == HttpMethod::GET && CACHED_LIST_PATHS.contains(&panel_path.as_str()) {
+                    return self.render_projected_list_response(
+                        status,
+                        &body,
+                        query.as_deref(),
+                        &req_headers,
+                        Some("bypass"),
+                        None,
+                    );
+                }
+
                 json_response(status, &body, &req_headers, self.public_base_url.as_deref())
             }
         }
@@ -2540,10 +2639,7 @@ impl IntegrationRuntime {
         let force = query_param(query, "refresh").as_deref() == Some("1");
         let now = now_ms();
 
-        let (existing, generation) = {
-            let guard = self.read_cache.lock();
-            (guard.entries.get(&key).cloned(), guard.generation)
-        };
+        let existing = self.read_cache.lock().entries.get(&key).cloned();
         let age_ms = existing.as_ref().map(|e| now.saturating_sub(e.at_ms));
 
         let (status, body, cache_label, reported_age) =
@@ -2552,10 +2648,10 @@ impl IntegrationRuntime {
                     let label = if age < READ_CACHE_FRESH_MS {
                         "hit"
                     } else {
-                        // Stale-while-revalidate: serve stale entry immediately and spawn a
-                        // single deduplicated background refresh matching Node `integration-routes.mjs`.
-                        let should_spawn = self.read_cache.lock().refreshing.insert(key.clone());
-                        if should_spawn {
+                        // Stale-while-revalidate (P2-1): record `(generation, epoch)` so a newer
+                        // foreground `refresh=1` cannot be overwritten by this older SWR refresh.
+                        let bg_ticket = self.read_cache.lock().begin_bg_refresh(&key);
+                        if let Some((bg_gen, bg_epoch)) = bg_ticket {
                             let panel_router = self.panel_router.clone();
                             let afo = Arc::clone(&self.afo);
                             let cache = Arc::clone(&self.read_cache);
@@ -2578,24 +2674,23 @@ impl IntegrationRuntime {
                                     unwrap_item,
                                 )
                                 .await;
-                                let mut guard = cache.lock();
-                                guard.refreshing.remove(&bg_key);
-                                if st.is_success() && guard.generation == generation {
-                                    guard.entries.insert(
-                                        bg_key,
-                                        CachedListEntry {
-                                            at_ms: now_ms(),
-                                            status: st,
-                                            body: val,
-                                        },
-                                    );
-                                }
+                                cache.lock().commit_bg_refresh(
+                                    bg_key,
+                                    bg_gen,
+                                    bg_epoch,
+                                    now_ms(),
+                                    st,
+                                    val,
+                                );
                             });
                         }
                         "stale"
                     };
                     (hit.status, hit.body.clone(), label, Some(age))
                 } else {
+                    // Bump per-key epoch BEFORE running delegated fetch so any in-flight SWR
+                    // refresh started earlier can never overwrite this `refresh=1`/miss result.
+                    let (fg_gen, fg_epoch) = self.read_cache.lock().begin_fg_write(&key);
                     let cleaned_q = strip_refresh_query(query);
                     let (st, val) = self
                         .run_delegated(
@@ -2610,17 +2705,14 @@ impl IntegrationRuntime {
                         )
                         .await;
                     if st.is_success() {
-                        let mut guard = self.read_cache.lock();
-                        if guard.generation == generation {
-                            guard.entries.insert(
-                                key,
-                                CachedListEntry {
-                                    at_ms: now_ms(),
-                                    status: st,
-                                    body: val.clone(),
-                                },
-                            );
-                        }
+                        self.read_cache.lock().commit_fg_write(
+                            key,
+                            fg_gen,
+                            fg_epoch,
+                            now_ms(),
+                            st,
+                            val.clone(),
+                        );
                         (st, val, if force { "bypass" } else { "miss" }, None)
                     } else if age < READ_CACHE_STALE_MS {
                         (hit.status, hit.body.clone(), "stale-error", Some(age))
@@ -2629,6 +2721,7 @@ impl IntegrationRuntime {
                     }
                 }
             } else {
+                let (fg_gen, fg_epoch) = self.read_cache.lock().begin_fg_write(&key);
                 let cleaned_q = strip_refresh_query(query);
                 let (st, val) = self
                     .run_delegated(
@@ -2643,32 +2736,50 @@ impl IntegrationRuntime {
                     )
                     .await;
                 if st.is_success() {
-                    let mut guard = self.read_cache.lock();
-                    if guard.generation == generation {
-                        guard.entries.insert(
-                            key,
-                            CachedListEntry {
-                                at_ms: now_ms(),
-                                status: st,
-                                body: val.clone(),
-                            },
-                        );
-                    }
+                    self.read_cache.lock().commit_fg_write(
+                        key,
+                        fg_gen,
+                        fg_epoch,
+                        now_ms(),
+                        st,
+                        val.clone(),
+                    );
                 }
                 (st, val, if force { "bypass" } else { "miss" }, None)
             };
 
+        self.render_projected_list_response(
+            status,
+            &body,
+            query,
+            req_headers,
+            Some(cache_label),
+            reported_age,
+        )
+    }
+
+    fn render_projected_list_response(
+        &self,
+        status: StatusCode,
+        body: &Value,
+        query: Option<&str>,
+        req_headers: &HeaderMap,
+        cache_label: Option<&'static str>,
+        reported_age: Option<i64>,
+    ) -> Response {
         if !status.is_success() {
             let mut resp =
-                json_response(status, &body, req_headers, self.public_base_url.as_deref());
-            resp.headers_mut()
-                .insert("x-integration-cache", HeaderValue::from_static(cache_label));
+                json_response(status, body, req_headers, self.public_base_url.as_deref());
+            if let Some(label) = cache_label {
+                resp.headers_mut()
+                    .insert("x-integration-cache", HeaderValue::from_static(label));
+            }
             return resp;
         }
 
         // Apply `?fields=...` projection, compute weak ETag, honor `If-None-Match` -> 304, compress >1KB.
         let fields = integration_fields_param(query);
-        let projected = project_list_fields(&body, &fields);
+        let projected = project_list_fields(body, &fields);
         let raw_bytes = serde_json::to_vec(&projected).unwrap_or_default();
         let hash = sha256_hex(&raw_bytes);
         let etag = format!("W/\"{}\"", &hash[..22.min(hash.len())]);
@@ -2689,7 +2800,9 @@ impl IntegrationRuntime {
                 h.insert(header::ETAG, ev);
             }
             h.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
-            h.insert("x-integration-cache", HeaderValue::from_static(cache_label));
+            if let Some(label) = cache_label {
+                h.insert("x-integration-cache", HeaderValue::from_static(label));
+            }
             if let Some(age) = reported_age {
                 if let Ok(av) = HeaderValue::from_str(&((age + 500) / 1000).to_string()) {
                     h.insert("x-integration-cache-age", av);
@@ -2751,7 +2864,9 @@ impl IntegrationRuntime {
         if let Ok(lv) = HeaderValue::from_str(&len.to_string()) {
             h.insert(header::CONTENT_LENGTH, lv);
         }
-        h.insert("x-integration-cache", HeaderValue::from_static(cache_label));
+        if let Some(label) = cache_label {
+            h.insert("x-integration-cache", HeaderValue::from_static(label));
+        }
         if let Some(age) = reported_age {
             if let Ok(av) = HeaderValue::from_str(&((age + 500) / 1000).to_string()) {
                 h.insert("x-integration-cache-age", av);
@@ -3124,5 +3239,82 @@ mod tests {
             cache_key_for("/api/panel/vms", Some("refresh=1&fields=id&a=2&a=1")),
             "/api/panel/vms?a=2&a=1"
         );
+    }
+
+    #[test]
+    fn p2_1_swr_background_refresh_cannot_overwrite_newer_force_refresh() {
+        let mut cache = IntegrationReadCache::new(true);
+        let key = "/api/panel/vms".to_owned();
+
+        // Seed initial stale entry (v0).
+        let (g0, e0) = cache.begin_fg_write(&key);
+        assert!(cache.commit_fg_write(
+            key.clone(),
+            g0,
+            e0,
+            1_000,
+            StatusCode::OK,
+            json!({ "v": 0 }),
+        ));
+
+        // 1. Background SWR starts while key is at epoch e0.
+        let (bg_gen, bg_epoch) = cache.begin_bg_refresh(&key).expect("won bg refresh slot");
+        assert!(
+            cache.begin_bg_refresh(&key).is_none(),
+            "duplicate concurrent SWR must be deduplicated"
+        );
+
+        // 2. Concurrent `refresh=1` starts (bumps epoch to e1) and commits newer v2!
+        let (fg_gen, fg_epoch) = cache.begin_fg_write(&key);
+        assert!(fg_epoch > bg_epoch);
+        assert!(cache.commit_fg_write(
+            key.clone(),
+            fg_gen,
+            fg_epoch,
+            2_000,
+            StatusCode::OK,
+            json!({ "v": 2 }),
+        ));
+
+        // 3. Slow SWR finishes later with older v1 -> MUST NOT overwrite v2!
+        assert!(
+            !cache.commit_bg_refresh(
+                key.clone(),
+                bg_gen,
+                bg_epoch,
+                2_500,
+                StatusCode::OK,
+                json!({ "v": 1 }),
+            ),
+            "older SWR refresh must not overwrite newer refresh=1 result"
+        );
+        assert_eq!(cache.entries.get(&key).unwrap().body, json!({ "v": 2 }));
+    }
+
+    #[tokio::test]
+    async fn p2_3_owner_scoped_list_shares_fields_projection_and_etag_304() {
+        let body = json!({
+            "ok": true,
+            "data": {
+                "vms": [
+                    { "id": "vm-1", "name": "alpha", "secret_extra": "drop-me" },
+                    { "id": "vm-2", "name": "beta", "secret_extra": "drop-me" }
+                ]
+            }
+        });
+        let fields = integration_fields_param(Some("owner_user_id=sup-1&fields=id"));
+        assert_eq!(fields, vec!["id".to_owned()]);
+        let projected = project_list_fields(&body, &fields);
+        let items = projected["data"]["vms"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0], json!({ "id": "vm-1" }));
+        assert_eq!(items[1], json!({ "id": "vm-2" }));
+
+        // Verify weak ETag + If-None-Match 304 parity using the shared renderer.
+        let raw_bytes = serde_json::to_vec(&projected).unwrap();
+        let hash = sha256_hex(&raw_bytes);
+        let etag = format!("W/\"{}\"", &hash[..22.min(hash.len())]);
+        assert!(etag_matches(Some(&etag), &etag));
+        assert!(!etag_matches(Some("W/\"different\""), &etag));
     }
 }

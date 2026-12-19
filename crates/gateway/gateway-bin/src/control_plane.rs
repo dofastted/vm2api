@@ -1302,7 +1302,13 @@ impl ControlPlaneRuntime {
             handle.abort();
         }
         let _ = self.jobs.shutdown(Duration::from_secs(3)).await;
-        self.codex_supervisor.stop_all_codex_kernels().await;
+        // P0: An unpromoted Standby instance shares `/opt/vm2api/vms` with the live color and must
+        // NEVER tear down or unlink the active color's shared Codex socket on SIGTERM.
+        if self.handover.role() == GatewayRole::Standby {
+            self.codex_supervisor.mark_shutting_down();
+        } else {
+            self.codex_supervisor.stop_all_codex_kernels().await;
+        }
         let _ = self.quota_flusher.flush().await;
         let _ = self.lifecycle_flusher.flush().await;
         self.host.flush_stores().await;

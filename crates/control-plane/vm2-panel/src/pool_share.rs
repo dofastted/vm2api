@@ -37,14 +37,15 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hmac::{Hmac, Mac};
 use http::{HeaderValue, StatusCode, header};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use regex::Regex;
 use serde_json::{Map, Value, json};
 use sha2::Sha256;
 use std::collections::{HashMap, HashSet};
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, LazyLock};
 use subtle::ConstantTimeEq;
+use tokio::sync::Mutex as AsyncMutex;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -668,11 +669,28 @@ pub struct PoolShareState {
     used_nonces: Mutex<HashMap<String, i64>>,
     trace_budget: Mutex<HashMap<String, (i64, u32)>>,
     not_before_ms: AtomicI64,
+    /// Live visible VM IDs for active `pool_viewer` SSE subscribers (updated on scope load &
+    /// `PUT /api/panel/pool-share/config` so open SSE streams reflect narrowed scope immediately).
+    live_viewer_vm_ids: RwLock<Arc<HashSet<String>>>,
+    /// Serializes concurrent `revoke-all` writes in-process (complementing PG `GREATEST` upsert).
+    revoke_lock: AsyncMutex<()>,
 }
 
 impl PoolShareState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn current_not_before_ms(&self) -> i64 {
+        self.not_before_ms.load(Ordering::Acquire)
+    }
+
+    pub fn current_live_viewer_vm_ids(&self) -> Arc<HashSet<String>> {
+        Arc::clone(&*self.live_viewer_vm_ids.read())
+    }
+
+    pub fn set_live_viewer_vm_ids(&self, ids: HashSet<String>) {
+        *self.live_viewer_vm_ids.write() = Arc::new(ids);
     }
 
     fn consume_nonce(&self, nonce: &str, exp_s: i64, now_ms: i64) -> bool {
@@ -787,8 +805,91 @@ pub async fn pool_viewer_scope(state: &PanelState) -> PoolViewerScope {
         }
     }
     let scope = PoolViewerScope { keys, vm_ids };
+    state
+        .pool_share
+        .set_live_viewer_vm_ids(scope.vm_ids.clone());
     *state.pool_share.scope_cache.lock() = Some((now, scope.clone()));
     scope
+}
+
+/// Parse `(iat_ms, exp_ms)` from a stateless `kin-panel-pv.<b64u>.<sig>` token so open SSE
+/// streams can re-verify against live `pool_share.not_before_ms` and expiration on every event.
+pub fn parse_stateless_pv_claims_ms(token: &str) -> Option<(i64, i64)> {
+    let rest = token.strip_prefix("kin-panel-pv.")?;
+    let (body, _sig) = rest.split_once('.')?;
+    let bytes = URL_SAFE_NO_PAD.decode(body).ok()?;
+    let doc: Value = serde_json::from_slice(&bytes).ok()?;
+    let iat_s = doc.get("iat").and_then(Value::as_f64)?;
+    let exp_s = doc.get("exp").and_then(Value::as_f64)?;
+    if !iat_s.is_finite() || !exp_s.is_finite() {
+        return None;
+    }
+    Some(((iat_s * 1000.0) as i64, (exp_s * 1000.0) as i64))
+}
+
+/// Persist a strictly monotonic `pool_share.not_before` cutoff (P2-4):
+/// - On PG, executes an atomic `INSERT ... ON CONFLICT (key) DO UPDATE SET value = GREATEST(...) RETURNING`
+///   so concurrent revokes across requests or processes can never regress `not_before`.
+/// - On non-PG `SettingsStore` (unit tests), serializes RMW under `revoke_lock`.
+pub async fn persist_monotonic_not_before(
+    state: &PanelState,
+    candidate_ms: i64,
+) -> Result<i64, String> {
+    let _guard = state.pool_share.revoke_lock.lock().await;
+    let at_iso = iso_from_ms(candidate_ms);
+    if let Some(data) = state.data.as_ref() {
+        let client = data
+            .store
+            .db()
+            .heavy()
+            .await
+            .map_err(|e| format!("pg_connect_failed: {e}"))?;
+        let candidate_str = candidate_ms.to_string();
+        let row = client
+            .query_one(
+                "INSERT INTO settings (key, value, updated_at) VALUES ($1, $2, $3) \
+                 ON CONFLICT (key) DO UPDATE SET \
+                   value = GREATEST(\
+                     COALESCE(NULLIF(TRIM(BOTH '\"' FROM settings.value), '')::bigint, 0), \
+                     EXCLUDED.value::bigint\
+                   )::text, \
+                   updated_at = CASE \
+                     WHEN EXCLUDED.value::bigint >= COALESCE(NULLIF(TRIM(BOTH '\"' FROM settings.value), '')::bigint, 0) \
+                     THEN EXCLUDED.updated_at \
+                     ELSE settings.updated_at \
+                   END \
+                 RETURNING COALESCE(NULLIF(TRIM(BOTH '\"' FROM value), '')::bigint, 0) AS committed",
+                &[&POOL_SHARE_NOT_BEFORE_KEY, &candidate_str, &at_iso],
+            )
+            .await
+            .map_err(|e| format!("pg_revoke_monotonic_failed: {e}"))?;
+        let committed: i64 = row.get("committed");
+        return Ok(committed);
+    }
+
+    let existing = match state.settings.get(POOL_SHARE_NOT_BEFORE_KEY).await {
+        Ok(Some(Value::Number(n))) => n.as_i64().unwrap_or(0),
+        Ok(Some(Value::String(s))) => s
+            .trim()
+            .parse::<i64>()
+            .ok()
+            .or_else(|| parse_iso_ms(&s))
+            .unwrap_or(0),
+        Ok(_) => 0,
+        Err(e) => return Err(e.to_string()),
+    };
+    let committed = existing.max(candidate_ms);
+    let committed_iso = iso_from_ms(committed);
+    state
+        .settings
+        .set(
+            POOL_SHARE_NOT_BEFORE_KEY,
+            &Value::from(committed),
+            &committed_iso,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(committed)
 }
 
 async fn load_traffic(
@@ -1526,33 +1627,34 @@ pub async fn handle_pool_share(
 
     if p == "/api/panel/pool-share/revoke-all" && m == "POST" {
         let at = state.now();
-        let at_iso = iso_from_ms(at);
-        if let Err(e) = state
-            .settings
-            .set(POOL_SHARE_NOT_BEFORE_KEY, &Value::from(at), &at_iso)
-            .await
-        {
-            tracing::error!(error = %e, "[pool-share] revoke-all persistence failed");
-            return no_store_json(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &json!({
-                    "ok": false,
-                    "error": {
-                        "code": "revoke_failed",
-                        "message": "撤销链接失败，请稍后重试",
-                    }
-                }),
-            );
-        }
+        let committed = match persist_monotonic_not_before(state, at).await {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::error!(error = %e, "[pool-share] revoke-all persistence failed");
+                return no_store_json(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &json!({
+                        "ok": false,
+                        "error": {
+                            "code": "revoke_failed",
+                            "message": "撤销链接失败，请稍后重试",
+                        }
+                    }),
+                );
+            }
+        };
+        let committed_iso = iso_from_ms(committed);
         state
             .pool_share
             .not_before_ms
-            .fetch_max(at, Ordering::AcqRel);
-        state.sessions.advance_pool_share_not_before(at);
-        tracing::warn!(by = %auth.user.as_deref().unwrap_or("master"), not_before = %at_iso, "[pool-share] all links revoked");
+            .fetch_max(committed, Ordering::AcqRel);
+        state.sessions.advance_pool_share_not_before(committed);
+        // P1-F: Immediately disconnect any open viewer SSE streams revoked by this cutoff.
+        state.pool_stream.enforce_viewer_policies();
+        tracing::warn!(by = %auth.user.as_deref().unwrap_or("master"), not_before = %committed_iso, "[pool-share] all links revoked");
         return no_store_json(
             StatusCode::OK,
-            &json!({ "ok": true, "data": { "not_before": at_iso } }),
+            &json!({ "ok": true, "data": { "not_before": committed_iso } }),
         );
     }
 
@@ -1605,6 +1707,11 @@ pub async fn handle_pool_share(
         }
         *state.pool_share.pool_cache.lock() = None;
         *state.pool_share.scope_cache.lock() = None;
+        // P1-F: Immediately refresh live viewer scope so open SSE streams pick up narrowed keys.
+        let _ = pool_viewer_scope(state).await;
+        state.pool_stream.invalidate_visible_cache();
+        state.pool_stream.enforce_viewer_policies();
+        state.pool_stream.notify_seat_change();
         return no_store_json(
             StatusCode::OK,
             &json!({ "ok": true, "data": { "keys": keys } }),

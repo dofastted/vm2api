@@ -38,13 +38,42 @@ async fn pool_stream(
     let tenant = match identity.role {
         PanelRole::User => Some(TenantView::for_user(auth.user_id.as_deref())),
         PanelRole::PoolViewer => {
-            let scope = crate::pool_share::pool_viewer_scope(&state).await;
-            Some(TenantView::for_viewer("pool_viewer", scope.vm_ids))
+            // Refresh live scope before subscribing so `live_viewer_vm_ids` is populated.
+            let _ = crate::pool_share::pool_viewer_scope(&state).await;
+            let state_ref = state.clone();
+            let stateless_claims = crate::pool_share::parse_stateless_pv_claims_ms(&auth.token);
+            Some(TenantView::for_dynamic_viewer(
+                "pool_viewer",
+                std::sync::Arc::new(move || {
+                    let now = state_ref.now();
+                    if let Some((iat_ms, exp_ms)) = stateless_claims {
+                        let nb = state_ref.pool_share.current_not_before_ms();
+                        if (nb > 0 && iat_ms < nb) || now >= exp_ms {
+                            return None;
+                        }
+                    }
+                    Some(state_ref.pool_share.current_live_viewer_vm_ids())
+                }),
+            ))
         }
-        PanelRole::GeminiViewer => Some(TenantView::for_viewer(
-            "gemini_viewer",
-            std::collections::HashSet::new(),
-        )),
+        PanelRole::GeminiViewer => {
+            let state_ref = state.clone();
+            let stateless_claims = crate::pool_share::parse_stateless_pv_claims_ms(&auth.token);
+            let empty = std::sync::Arc::new(std::collections::HashSet::new());
+            Some(TenantView::for_dynamic_viewer(
+                "gemini_viewer",
+                std::sync::Arc::new(move || {
+                    let now = state_ref.now();
+                    if let Some((iat_ms, exp_ms)) = stateless_claims {
+                        let nb = state_ref.pool_share.current_not_before_ms();
+                        if (nb > 0 && iat_ms < nb) || now >= exp_ms {
+                            return None;
+                        }
+                    }
+                    Some(std::sync::Arc::clone(&empty))
+                }),
+            ))
+        }
         PanelRole::Admin | PanelRole::Super => None,
     };
     let ticket = state.streams.register();

@@ -8,7 +8,8 @@
 //! - `2.0.214-retire-recheck` egress release verification (`only_if_lost: true`) before erasing records.
 
 use crate::slot_archive::{
-    archive_slot_from_package, is_retiring, lifecycle_view, slot_expects_credential,
+    archive_slot_from_package, is_retiring, lifecycle_view, slot_disk_credential_presence,
+    slot_expects_credential,
 };
 use async_trait::async_trait;
 use parking_lot::Mutex as SyncMutex;
@@ -120,6 +121,160 @@ fn is_remote_slot(vm: &Value) -> bool {
         .is_some_and(|s| !s.is_empty())
 }
 
+fn slot_provider(vm: &Value) -> &'static str {
+    if vm.get("platform").and_then(Value::as_str) == Some("openai")
+        || vm.get("codex_kernel").and_then(Value::as_bool) == Some(true)
+    {
+        "openai"
+    } else {
+        "anthropic"
+    }
+}
+
+fn slot_email(vm: &Value) -> Option<String> {
+    vm.pointer("/claude/email")
+        .or_else(|| vm.pointer("/codex/email"))
+        .or_else(|| vm.get("email"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+}
+
+fn slot_account_uuid(vm: &Value) -> Option<String> {
+    vm.pointer("/claude/account_uuid")
+        .or_else(|| vm.pointer("/codex/account_id"))
+        .or_else(|| vm.get("account_uuid"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn build_retired_event(id: &str, vm: &Value, actor: &str, source: &str) -> Value {
+    let mut ev = json!({
+        "slotId": id,
+        "eventType": "slot_retired",
+        "provider": slot_provider(vm),
+        "actor": actor,
+        "reason": source,
+    });
+    if let Some(obj) = ev.as_object_mut() {
+        if let Some(em) = slot_email(vm) {
+            obj.insert("email".into(), json!(em));
+        }
+        if let Some(sc) = vm
+            .get("slot_code")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            obj.insert("slot_code".into(), json!(sc));
+        }
+        if let Some(uuid) = slot_account_uuid(vm) {
+            obj.insert("account_uuid".into(), json!(uuid));
+        }
+    }
+    ev
+}
+
+/// Check whether a retire step is complete in EITHER Rust (`lifecycle.retire.steps.<name>.ok`)
+/// OR mounted Node (`lifecycle.retire.done[]` array, including `"destroy"` <-> `"destroy_and_release"`).
+fn step_is_done(vm: &Value, name: &str) -> bool {
+    let single = [name];
+    let aliases: &[&str] = match name {
+        "destroy_and_release" | "destroy" => &["destroy_and_release", "destroy"],
+        _ => &single,
+    };
+    for &alias in aliases {
+        if vm
+            .pointer(&format!("/lifecycle/retire/steps/{alias}/ok"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    if let Some(done_arr) = vm
+        .pointer("/lifecycle/retire/done")
+        .and_then(Value::as_array)
+    {
+        for item in done_arr {
+            if let Some(s) = item.as_str()
+                && aliases.contains(&s)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Detect an active Node/external retire lease (`lease_until` / `lease_expires_at` / `lease.until`)
+/// so Rust never replays or cancels an in-flight leased Node retirement.
+fn active_external_lease(vm: &Value, now_ms: i64) -> Option<(String, i64)> {
+    let r = vm.pointer("/lifecycle/retire")?;
+    let until_val = r
+        .get("lease_until")
+        .or_else(|| r.get("lease_expires_at"))
+        .or_else(|| r.pointer("/lease/until"))
+        .or_else(|| r.pointer("/lease/expires_at"))?;
+    let until_ms = until_val
+        .as_i64()
+        .or_else(|| until_val.as_f64().map(|f| f as i64))
+        .or_else(|| {
+            until_val
+                .as_str()
+                .and_then(crate::jscompat_local::parse_iso_ms)
+        })?;
+    if until_ms <= now_ms {
+        return None;
+    }
+    let owner = r
+        .get("lease_owner")
+        .or_else(|| r.pointer("/lease/owner"))
+        .and_then(Value::as_str)
+        .unwrap_or("external")
+        .to_owned();
+    Some((owner, until_ms))
+}
+
+fn pending_retire_dir(data_dir: &std::path::Path) -> PathBuf {
+    data_dir.join("slot-retire-pending")
+}
+
+fn pending_retire_path(data_dir: &std::path::Path, id: &str) -> PathBuf {
+    pending_retire_dir(data_dir).join(format!("{id}.json"))
+}
+
+fn save_pending_post_trash(
+    data_dir: &std::path::Path,
+    id: &str,
+    vm_snapshot: &Value,
+    actor: &str,
+    source: &str,
+    now_ms: i64,
+) -> Result<(), String> {
+    let dir = pending_retire_dir(data_dir);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("create pending retire dir failed: {e}"))?;
+    let path = pending_retire_path(data_dir, id);
+    let tmp = dir.join(format!(".{id}.json.tmp.{}", std::process::id()));
+    let doc = json!({
+        "slot_id": id,
+        "actor": actor,
+        "source": source,
+        "created_at_ms": now_ms,
+        "vm_snapshot": vm_snapshot,
+    });
+    let bytes = serde_json::to_vec_pretty(&doc).map_err(|e| e.to_string())?;
+    std::fs::write(&tmp, &bytes).map_err(|e| format!("write pending retire temp failed: {e}"))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("rename pending retire file failed: {e}"))?;
+    Ok(())
+}
+
+fn remove_pending_post_trash(data_dir: &std::path::Path, id: &str) {
+    let _ = std::fs::remove_file(pending_retire_path(data_dir, id));
+}
+
 pub struct SlotRetirer {
     lifecycle: Arc<SlotLifecycle>,
     runtime: Arc<dyn SlotRetireRuntime>,
@@ -180,6 +335,14 @@ impl SlotRetirer {
                     let steps = r_obj.entry("steps").or_insert_with(|| json!({}));
                     if let Some(s_obj) = steps.as_object_mut() {
                         s_obj.insert(step.to_owned(), info.clone());
+                    }
+                    if info.get("ok").and_then(Value::as_bool) == Some(true) {
+                        let done = r_obj.entry("done").or_insert_with(|| json!([]));
+                        if let Some(arr) = done.as_array_mut()
+                            && !arr.iter().any(|x| x.as_str() == Some(step))
+                        {
+                            arr.push(json!(step));
+                        }
                     }
                     r_obj.insert("updated_at".into(), json!(now_iso));
                 }
@@ -276,6 +439,14 @@ impl SlotRetirer {
         let now = self.now_ms();
         let now_iso = crate::jscompat_local::iso_from_ms(now);
         if !is_retiring(&vm) {
+            let prev_schedule_off = vm
+                .get("schedule_off")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let prev_schedule_off_reason = vm
+                .get("schedule_off_reason")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
             let retire_meta = json!({
                 "started_at": now_iso,
                 "updated_at": now_iso,
@@ -287,6 +458,11 @@ impl SlotRetirer {
                     "skip_drain": opts.skip_drain,
                     "drain_timeout_sec": opts.drain_timeout_sec,
                 },
+                "prev_schedule": {
+                    "schedule_off": prev_schedule_off,
+                    "schedule_off_reason": prev_schedule_off_reason,
+                },
+                "done": ["lock"],
                 "steps": {
                     "lock": { "ok": true, "at": now_iso }
                 }
@@ -310,6 +486,7 @@ impl SlotRetirer {
                 .record_event(json!({
                     "slotId": id,
                     "eventType": "lifecycle_retiring",
+                    "provider": slot_provider(&vm),
                     "actor": opts.actor,
                     "reason": opts.source,
                     "meta": {
@@ -342,7 +519,8 @@ impl SlotRetirer {
         self.begin_locked(id, opts).await
     }
 
-    /// Cancel an in-flight retirement if the `archive` step has not completed yet.
+    /// Cancel an in-flight retirement if neither `archive` nor `destroy` has completed and no
+    /// active external lease holds the retirement. Restores the slot's prior `schedule_off` state.
     pub async fn cancel(&self, id: &str, actor: &str) -> RetireOutcome {
         let lock = self.slot_lock(id);
         let _guard = lock.lock().await;
@@ -352,18 +530,32 @@ impl SlotRetirer {
         if !is_retiring(&vm) {
             return RetireOutcome::err(409, "not_retiring", "slot is not retiring");
         }
-        let archived = vm
-            .pointer("/lifecycle/retire/steps/archive/ok")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        if archived {
+        let now = self.now_ms();
+        if let Some((owner, until_ms)) = active_external_lease(&vm, now) {
+            return RetireOutcome::err(
+                409,
+                "retire_leased",
+                format!("slot retirement is leased by {owner} until {until_ms}"),
+            );
+        }
+        if step_is_done(&vm, "archive")
+            || step_is_done(&vm, "destroy_and_release")
+            || step_is_done(&vm, "proxy")
+            || step_is_done(&vm, "records")
+        {
             return RetireOutcome::err(
                 409,
                 "retire_past_point_of_no_return",
-                "slot retirement already archived; cannot cancel",
+                "slot retirement already archived or past destruction; cannot cancel",
             );
         }
-        let now = self.now_ms();
+        let prev_schedule_off = vm
+            .pointer("/lifecycle/retire/prev_schedule/schedule_off")
+            .and_then(Value::as_bool);
+        let prev_schedule_reason = vm
+            .pointer("/lifecycle/retire/prev_schedule/schedule_off_reason")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         let now_iso = crate::jscompat_local::iso_from_ms(now);
         let lc_js = from_serde(&json!({
             "state": "active",
@@ -380,6 +572,22 @@ impl SlotRetirer {
                 == Some("retiring")
             {
                 rec.remove("unschedulable");
+            }
+            match prev_schedule_off {
+                Some(true) => {
+                    apply_schedule_off(rec, true, prev_schedule_reason.as_deref(), now, true);
+                }
+                Some(false) => {
+                    apply_schedule_off(rec, false, None, now, true);
+                }
+                None => {
+                    // Legacy Node record without `prev_schedule`: clear `schedule_off` when it
+                    // was set by retirement (`schedule_off_reason == "retiring"`).
+                    if rec.get("schedule_off_reason").and_then(JsValue::as_str) == Some("retiring")
+                    {
+                        apply_schedule_off(rec, false, None, now, true);
+                    }
+                }
             }
             Patch::Mutated
         });
@@ -428,12 +636,17 @@ impl SlotRetirer {
         if !is_retiring(&vm) {
             return RetireOutcome::err(409, "not_retiring", "slot is not retiring");
         }
+        // P1-A: Respect active external/Node retire lease so we never concurrently replay a
+        // leased retirement.
+        if let Some((owner, until_ms)) = active_external_lease(&vm, self.now_ms()) {
+            return self.pending_outcome(
+                id,
+                step_is_done(&vm, "archive"),
+                Some("retire_leased"),
+                format!("slot retirement leased by {owner} until {until_ms}"),
+            );
+        }
         let opts = self.effective_opts(&vm, fallback);
-        let step_done = |v: &Value, name: &str| {
-            v.pointer(&format!("/lifecycle/retire/steps/{name}/ok"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-        };
         let proxy_id = vm
             .pointer("/proxy/id")
             .and_then(Value::as_str)
@@ -441,7 +654,7 @@ impl SlotRetirer {
             .filter(|s| !s.is_empty());
 
         // Step 2: drain (never overrides persisted skip_drain / drain_timeout_sec).
-        if !step_done(&vm, "drain") {
+        if !step_is_done(&vm, "drain") {
             if opts.skip_drain {
                 self.set_step(
                     id,
@@ -488,9 +701,29 @@ impl SlotRetirer {
             }
         }
 
-        // Step 3: archive — export via package export service and verify expected credential.
-        let mut archived = step_done(&vm, "archive");
+        // Step 3: archive — verify disk credential readability (P1-D), export via package export
+        // service, and write complete `credential.pkg.json` before any destructive teardown.
+        let mut archived = step_is_done(&vm, "archive");
         if !archived {
+            let disk_has_cred = match slot_disk_credential_presence(
+                &self.runtime.project_root(),
+                &vm,
+            ) {
+                Ok(present) => present,
+                Err(err) => {
+                    self.set_step(
+                        id,
+                        "archive",
+                        json!({ "ok": false, "code": "archive_credential_unreadable", "error": err }),
+                    );
+                    return self.pending_outcome(
+                        id,
+                        false,
+                        Some("archive_credential_unreadable"),
+                        err,
+                    );
+                }
+            };
             let pkg = match self.runtime.export_package(id).await {
                 Ok(p) => p,
                 Err(err) => {
@@ -509,7 +742,7 @@ impl SlotRetirer {
                 .pointer("/lifecycle/retire")
                 .cloned()
                 .unwrap_or_else(|| json!({ "actor": opts.actor, "source": opts.source }));
-            let expect_cred = slot_expects_credential(&vm);
+            let expect_cred = slot_expects_credential(&vm) || disk_has_cred;
             match archive_slot_from_package(
                 &self.runtime.data_dir(),
                 &vm,
@@ -549,8 +782,22 @@ impl SlotRetirer {
             }
         }
 
-        // Step 4: destroy_and_release — fail-closed teardown before any proxy release or DB delete.
-        if !step_done(&vm, "destroy_and_release") {
+        // Step 4: destroy_and_release — recheck `active_vm` & local-force guard right before
+        // teardown (protects resumed/swept retirements as well as direct requests).
+        if !step_is_done(&vm, "destroy_and_release") {
+            if opts.force && !is_remote_slot(&vm) {
+                return RetireOutcome::err(400, "force_delete_local_slot", "本机槽位不能强制删除");
+            }
+            if !opts.force
+                && self.runtime.active_vm_id().as_deref() == Some(id)
+                && self.other_slot_exists(id)
+            {
+                return RetireOutcome::err(
+                    409,
+                    "active_vm",
+                    "cannot delete active VM, switch active first",
+                );
+            }
             let effective_force = opts.force && is_remote_slot(&vm);
             match self.runtime.teardown_slot(id, &vm, effective_force).await {
                 Ok(info) => {
@@ -575,7 +822,7 @@ impl SlotRetirer {
         }
 
         // Step 5: proxy — reserve `retired_for` + unbind + PG persist + stop egress if empty.
-        if !step_done(&vm, "proxy") {
+        if !step_is_done(&vm, "proxy") {
             match self.runtime.release_proxy(id, &vm, false).await {
                 Ok(info) => {
                     self.set_step(id, "proxy", json!({ "ok": true, "release": info }));
@@ -596,8 +843,8 @@ impl SlotRetirer {
 
         // Step 6: records — CRUCIAL `2.0.214-retire-recheck` delta: re-check egress binding &
         // `retired_for` reservation (`only_if_lost: true`), repair & persist to PG + stop egress
-        // if lost, then atomically remove slot files and confirm they are gone BEFORE deleting
-        // 7-table PG records.
+        // if lost, persist durable post-trash cleanup intent (P1-I), atomically remove slot files
+        // and confirm they are gone BEFORE deleting 7-table PG records.
         if let Err(err) = self.runtime.release_proxy(id, &vm, true).await {
             self.set_step(
                 id,
@@ -607,7 +854,23 @@ impl SlotRetirer {
             return self.pending_outcome(id, archived, Some("proxy_recheck_failed"), err);
         }
 
+        // Persist durable post-trash cleanup intent BEFORE removing `vms/<id>.json` so a crash or
+        // PG outage after trash commit is always retried by `sweep_in_flight()` with the retained
+        // pre-trash VM snapshot (P1-I + P2-2).
+        let data_dir = self.runtime.data_dir();
+        if let Err(err) =
+            save_pending_post_trash(&data_dir, id, &vm, &opts.actor, &opts.source, self.now_ms())
+        {
+            self.set_step(
+                id,
+                "records",
+                json!({ "ok": false, "code": "pending_retire_persist_failed", "error": err }),
+            );
+            return self.pending_outcome(id, archived, Some("pending_retire_persist_failed"), err);
+        }
+
         if let Err(err) = self.runtime.remove_slot_files(id, &opts.actor).await {
+            remove_pending_post_trash(&data_dir, id);
             self.set_step(
                 id,
                 "records",
@@ -618,6 +881,7 @@ impl SlotRetirer {
 
         // Confirm the slot record file is actually gone before erasing 7-table PG state.
         if self.read_vm(id).is_some() {
+            remove_pending_post_trash(&data_dir, id);
             let err = format!("slot record file for {id} still present after remove_slot_files");
             self.set_step(
                 id,
@@ -627,7 +891,7 @@ impl SlotRetirer {
             return self.pending_outcome(id, archived, Some("slot_file_still_present"), err);
         }
 
-        // Confirm atomic 7-table DB delete.
+        // Confirm atomic 7-table DB delete (coordinated with pg_mirror flush interlock).
         if let Err(err) = self.runtime.delete_vm_db(id).await {
             return RetireOutcome {
                 ok: true,
@@ -641,14 +905,11 @@ impl SlotRetirer {
         }
 
         self.runtime.cleanup_after_retire(id, &vm).await;
+        // P2-2: Include retained pre-trash provider, email, slot_code, account_uuid directly.
         self.runtime
-            .record_event(json!({
-                "slotId": id,
-                "eventType": "slot_retired",
-                "actor": opts.actor,
-                "reason": opts.source,
-            }))
+            .record_event(build_retired_event(id, &vm, &opts.actor, &opts.source))
             .await;
+        remove_pending_post_trash(&data_dir, id);
 
         RetireOutcome {
             ok: true,
@@ -661,7 +922,47 @@ impl SlotRetirer {
         }
     }
 
-    /// Background sweep for any slots left in `retiring` state. Always reuses each slot's
+    /// Retry a durable post-trash pending cleanup entry after `vms/<id>.json` was already trashed
+    /// but the subsequent 7-table PG delete failed (P1-I).
+    async fn finish_pending_post_trash(&self, path: &std::path::Path) -> bool {
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return false;
+        };
+        let Ok(doc) = serde_json::from_str::<Value>(&raw) else {
+            return false;
+        };
+        let Some(id) = doc
+            .get("slot_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return false;
+        };
+        let lock = self.slot_lock(id);
+        let _guard = lock.lock().await;
+        if self.read_vm(id).is_some() {
+            // Slot file still/again present on disk; normal `vms/` scan owns it.
+            return false;
+        }
+        let vm = doc.get("vm_snapshot").cloned().unwrap_or_else(|| json!({}));
+        let actor = doc
+            .get("actor")
+            .and_then(Value::as_str)
+            .unwrap_or("operator");
+        let source = doc.get("source").and_then(Value::as_str).unwrap_or("sweep");
+        if self.runtime.delete_vm_db(id).await.is_err() {
+            return false;
+        }
+        self.runtime.cleanup_after_retire(id, &vm).await;
+        self.runtime
+            .record_event(build_retired_event(id, &vm, actor, source))
+            .await;
+        let _ = std::fs::remove_file(path);
+        true
+    }
+
+    /// Background sweep for any slots left in `retiring` state AND any durable post-trash
+    /// pending PG-delete entries (`data/slot-retire-pending/*.json`). Always reuses each slot's
     /// persisted `lifecycle.retire.opts` (never forces `force: true` or `drain_timeout_sec: 0`).
     pub async fn sweep_in_flight(&self) -> usize {
         let ids: Vec<String> =
@@ -679,6 +980,25 @@ impl SlotRetirer {
             let _guard = lock.lock().await;
             let _ = self.advance_locked(&id, None).await;
             advanced += 1;
+        }
+        let pending_dir = pending_retire_dir(&self.runtime.data_dir());
+        if let Ok(entries) = std::fs::read_dir(&pending_dir) {
+            let mut files: Vec<PathBuf> = entries
+                .filter_map(|e| e.ok().map(|x| x.path()))
+                .filter(|p| {
+                    p.extension().and_then(|s| s.to_str()) == Some("json")
+                        && !p
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(|n| n.starts_with('.'))
+                })
+                .collect();
+            files.sort();
+            for path in files {
+                if self.finish_pending_post_trash(&path).await {
+                    advanced += 1;
+                }
+            }
         }
         advanced
     }
@@ -705,10 +1025,12 @@ mod tests {
         fail_teardown: AtomicBool,
         fail_recheck_proxy: AtomicBool,
         fail_remove_files: AtomicBool,
+        fail_delete_db: AtomicBool,
         inflight: AtomicUsize,
         teardown_force_seen: SyncMutex<Vec<bool>>,
         remove_files_calls: AtomicUsize,
         delete_db_calls: AtomicUsize,
+        cleanup_calls: AtomicUsize,
         events: SyncMutex<Vec<Value>>,
     }
 
@@ -772,9 +1094,14 @@ mod tests {
         }
         async fn delete_vm_db(&self, _vm_id: &str) -> Result<(), String> {
             self.delete_db_calls.fetch_add(1, Ordering::AcqRel);
+            if self.fail_delete_db.load(Ordering::Acquire) {
+                return Err("simulated_pg_delete_failure".into());
+            }
             Ok(())
         }
-        async fn cleanup_after_retire(&self, _vm_id: &str, _vm_snapshot: &Value) {}
+        async fn cleanup_after_retire(&self, _vm_id: &str, _vm_snapshot: &Value) {
+            self.cleanup_calls.fetch_add(1, Ordering::AcqRel);
+        }
         async fn record_event(&self, event: Value) {
             self.events.lock().push(event);
         }
@@ -819,10 +1146,12 @@ mod tests {
             fail_teardown: AtomicBool::new(true),
             fail_recheck_proxy: AtomicBool::new(false),
             fail_remove_files: AtomicBool::new(false),
+            fail_delete_db: AtomicBool::new(false),
             inflight: AtomicUsize::new(0),
             teardown_force_seen: SyncMutex::new(Vec::new()),
             remove_files_calls: AtomicUsize::new(0),
             delete_db_calls: AtomicUsize::new(0),
+            cleanup_calls: AtomicUsize::new(0),
             events: SyncMutex::new(Vec::new()),
         });
         let retirer = SlotRetirer::new(lc.clone(), rt.clone());
@@ -857,10 +1186,12 @@ mod tests {
             fail_teardown: AtomicBool::new(true),
             fail_recheck_proxy: AtomicBool::new(false),
             fail_remove_files: AtomicBool::new(false),
+            fail_delete_db: AtomicBool::new(false),
             inflight: AtomicUsize::new(0),
             teardown_force_seen: SyncMutex::new(Vec::new()),
             remove_files_calls: AtomicUsize::new(0),
             delete_db_calls: AtomicUsize::new(0),
+            cleanup_calls: AtomicUsize::new(0),
             events: SyncMutex::new(Vec::new()),
         });
         let retirer2 = SlotRetirer::new(lc.clone(), rt2.clone());
@@ -905,6 +1236,218 @@ mod tests {
         retirer2.sweep_in_flight().await;
         assert_eq!(rt2.delete_db_calls.load(Ordering::Acquire), 1);
         assert!(!tmp.join("vms/vm-local-1.json").exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn p1_a_p1_i_p2_2_node_done_lease_cancel_restore_post_trash_retry_and_openai_attribution()
+    {
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-slot-retire-r2-{}-{}",
+            std::process::id(),
+            crate::jscompat_local::now_ms()
+        ));
+        let _ = std::fs::create_dir_all(tmp.join("vms"));
+        let _ = std::fs::create_dir_all(tmp.join("data"));
+
+        let lc =
+            crate::handlers::slots::credw::refresh::admin_refresh_tests::stub_lifecycle_for_test(
+                &tmp,
+            );
+        let rt = Arc::new(StubRetireRuntime {
+            project_root: tmp.clone(),
+            data_dir: tmp.join("data"),
+            active_vm: Some("vm-active-recheck".into()),
+            fail_teardown: AtomicBool::new(false),
+            fail_recheck_proxy: AtomicBool::new(false),
+            fail_remove_files: AtomicBool::new(false),
+            fail_delete_db: AtomicBool::new(false),
+            inflight: AtomicUsize::new(0),
+            teardown_force_seen: SyncMutex::new(Vec::new()),
+            remove_files_calls: AtomicUsize::new(0),
+            delete_db_calls: AtomicUsize::new(0),
+            cleanup_calls: AtomicUsize::new(0),
+            events: SyncMutex::new(Vec::new()),
+        });
+        let retirer = SlotRetirer::new(lc, rt.clone());
+
+        // 1. P1-A: Node-format `done[]` + active lease prevents replay and blocks cancel (409 retire_leased).
+        let future_ms = crate::jscompat_local::now_ms() + 600_000;
+        std::fs::write(
+            tmp.join("vms/vm-node-leased.json"),
+            serde_json::to_string(&json!({
+                "id": "vm-node-leased",
+                "lifecycle": {
+                    "state": "retiring",
+                    "retire": {
+                        "done": ["lock", "drain", "archive"],
+                        "lease_owner": "node-green",
+                        "lease_until": future_ms
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let adv = retirer
+            .advance("vm-node-leased", &RetireOptions::default())
+            .await;
+        assert_eq!(adv.code.as_deref(), Some("retire_leased"));
+        assert_eq!(rt.teardown_force_seen.lock().len(), 0);
+        let can_leased = retirer.cancel("vm-node-leased", "op").await;
+        assert_eq!(can_leased.status, 409);
+        assert_eq!(can_leased.code.as_deref(), Some("retire_leased"));
+
+        // Once lease expires, Node `done: ["archive"]` STILL blocks cancel (`retire_past_point_of_no_return`).
+        std::fs::write(
+            tmp.join("vms/vm-node-leased.json"),
+            serde_json::to_string(&json!({
+                "id": "vm-node-leased",
+                "lifecycle": {
+                    "state": "retiring",
+                    "retire": {
+                        "done": ["lock", "drain", "archive"],
+                        "lease_owner": "node-green",
+                        "lease_until": 1000
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let can_archived = retirer.cancel("vm-node-leased", "op").await;
+        assert_eq!(can_archived.status, 409);
+        assert_eq!(
+            can_archived.code.as_deref(),
+            Some("retire_past_point_of_no_return")
+        );
+        let _ = std::fs::remove_file(tmp.join("vms/vm-node-leased.json"));
+
+        // 2. P1-A: Cancel restores prior `schedule_off` state (false -> cleared, true -> preserved).
+        std::fs::write(
+            tmp.join("vms/vm-cancel-clean.json"),
+            serde_json::to_string(&json!({ "id": "vm-cancel-clean" })).unwrap(),
+        )
+        .unwrap();
+        let b1 = retirer
+            .begin("vm-cancel-clean", RetireOptions::default())
+            .await;
+        assert!(b1.ok);
+        assert_eq!(
+            retirer.read_vm("vm-cancel-clean").unwrap()["schedule_off"],
+            json!(true)
+        );
+        let c1 = retirer.cancel("vm-cancel-clean", "op").await;
+        assert!(c1.ok && c1.status == 200);
+        let after_c1 = retirer.read_vm("vm-cancel-clean").unwrap();
+        assert!(
+            after_c1.get("schedule_off").is_none() || after_c1["schedule_off"] == json!(false),
+            "cancel must clear retiring schedule_off when slot was previously schedulable: {after_c1}"
+        );
+
+        std::fs::write(
+            tmp.join("vms/vm-cancel-was-off.json"),
+            serde_json::to_string(&json!({
+                "id": "vm-cancel-was-off",
+                "schedule_off": true,
+                "schedule_off_reason": "manual_maintenance"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let _ = retirer
+            .begin("vm-cancel-was-off", RetireOptions::default())
+            .await;
+        let c2 = retirer.cancel("vm-cancel-was-off", "op").await;
+        assert!(c2.ok);
+        let after_c2 = retirer.read_vm("vm-cancel-was-off").unwrap();
+        assert_eq!(after_c2["schedule_off"], json!(true));
+        assert_eq!(after_c2["schedule_off_reason"], json!("manual_maintenance"));
+
+        // 3. P1-A: Active slot recheck before teardown inside `advance` (even if already `retiring`!).
+        std::fs::write(
+            tmp.join("vms/vm-active-recheck.json"),
+            serde_json::to_string(&json!({
+                "id": "vm-active-recheck",
+                "lifecycle": {
+                    "state": "retiring",
+                    "retire": { "done": ["lock", "drain", "archive"] }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let active_blocked = retirer
+            .advance("vm-active-recheck", &RetireOptions::default())
+            .await;
+        assert!(!active_blocked.ok);
+        assert_eq!(active_blocked.status, 409);
+        assert_eq!(active_blocked.code.as_deref(), Some("active_vm"));
+        assert_eq!(rt.teardown_force_seen.lock().len(), 0);
+
+        // 4. P1-I + P2-2: Post-trash PG delete failure persists durable pending file, and next
+        // `sweep_in_flight()` finishes 7-table DB delete + cleanup + emits `slot_retired` with
+        // retained pre-trash OpenAI provider/email/slot_code (NOT defaulting to anthropic!).
+        std::fs::write(
+            tmp.join("vms/vm-codex-posttrash.json"),
+            serde_json::to_string(&json!({
+                "id": "vm-codex-posttrash",
+                "platform": "openai",
+                "codex_kernel": true,
+                "slot_code": "vm-c-42",
+                "codex": { "email": "Codex@Example.COM", "account_id": "acc-42" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        rt.fail_delete_db.store(true, Ordering::Release);
+        let r_fail = retirer
+            .retire_now(
+                "vm-codex-posttrash",
+                RetireOptions {
+                    actor: "op".into(),
+                    source: "api".into(),
+                    force: false,
+                    skip_drain: true,
+                    drain_timeout_sec: 15,
+                },
+            )
+            .await;
+        assert!(r_fail.ok && !r_fail.finished);
+        assert_eq!(r_fail.code.as_deref(), Some("pg_delete_failed"));
+        assert!(
+            !tmp.join("vms/vm-codex-posttrash.json").exists(),
+            "slot file was already trashed"
+        );
+        assert!(
+            pending_retire_path(&tmp.join("data"), "vm-codex-posttrash").is_file(),
+            "durable post-trash pending file must persist when PG delete fails"
+        );
+        assert_eq!(rt.cleanup_calls.load(Ordering::Acquire), 0);
+
+        // Next leader sweep recovers PG delete + cleanup + removes pending file + attributes OpenAI!
+        rt.fail_delete_db.store(false, Ordering::Release);
+        let swept = retirer.sweep_in_flight().await;
+        assert!(swept >= 1);
+        assert!(
+            !pending_retire_path(&tmp.join("data"), "vm-codex-posttrash").is_file(),
+            "pending file must be cleaned once PG delete succeeds"
+        );
+        assert_eq!(rt.cleanup_calls.load(Ordering::Acquire), 1);
+        let retired_ev = rt
+            .events
+            .lock()
+            .iter()
+            .find(|e| {
+                e["slotId"] == json!("vm-codex-posttrash")
+                    && e["eventType"] == json!("slot_retired")
+            })
+            .cloned()
+            .expect("slot_retired event must be recorded");
+        assert_eq!(retired_ev["provider"], json!("openai"));
+        assert_eq!(retired_ev["email"], json!("codex@example.com"));
+        assert_eq!(retired_ev["slot_code"], json!("vm-c-42"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

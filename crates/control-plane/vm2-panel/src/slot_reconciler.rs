@@ -36,6 +36,11 @@ const HOUR_MS: i64 = 60 * 60 * 1000;
 /// Exact set of Node autofixable check classes (`E1` is NEVER in this set).
 pub const AUTOFIX_CLASSES: &[&str] = &["A1", "A2", "A2_full", "B4", "C2", "D1", "D3", "H1"];
 
+/// Subset of `AUTOFIX_CLASSES` with full Rust scanner + repair implementations.
+/// Requests for unimplemented classes (`A2_full`, `B4`, `C2`, `D1`) are explicitly rejected
+/// instead of silently dropped.
+pub const SUPPORTED_REPAIR_CLASSES: &[&str] = &["A1", "A2", "D3", "H1"];
+
 const D1_FIX_TABLES: &[&str] = &[
     "quota_snapshots",
     "slot_identities",

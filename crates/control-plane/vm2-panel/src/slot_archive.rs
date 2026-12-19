@@ -181,35 +181,131 @@ pub fn slot_expects_credential(vm: &Value) -> bool {
         || has_str("/email")
 }
 
+/// Inspect actual credential files on disk for `vm` (`vms/<id>/cli-home/.claude/.credentials.json`,
+/// `.slot-credentials.json`, `home/.claude/.credentials.json`, `codex/auth.json`, `data/codex-auth/<id>/auth.json`).
+///
+/// P1-D: Never swallows unreadable/corrupt credential files as `None` — returns `Err` when a
+/// credential file exists on disk but cannot be read or parsed as non-empty JSON/text, and returns
+/// `Ok(true)` when a readable credential file exists on disk even if VM metadata lacks an email.
+pub fn slot_disk_credential_presence(project_root: &Path, vm: &Value) -> Result<bool, String> {
+    let Some(id) = vm
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(false);
+    };
+    let candidates = [
+        project_root
+            .join("vms")
+            .join(id)
+            .join("cli-home")
+            .join(".claude")
+            .join(".credentials.json"),
+        project_root
+            .join("vms")
+            .join(id)
+            .join("cli-home")
+            .join(".claude")
+            .join(".slot-credentials.json"),
+        project_root
+            .join("vms")
+            .join(id)
+            .join("home")
+            .join(".claude")
+            .join(".credentials.json"),
+        project_root
+            .join("vms")
+            .join(id)
+            .join("codex")
+            .join("auth.json"),
+        project_root
+            .join("data")
+            .join("codex-auth")
+            .join(id)
+            .join("auth.json"),
+    ];
+    let mut found = false;
+    for path in &candidates {
+        match fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(format!(
+                    "credential_file_unreadable: stat {} failed: {e}",
+                    path.display()
+                ));
+            }
+            Ok(meta) => {
+                if !meta.is_file() {
+                    return Err(format!(
+                        "credential_file_unreadable: {} is not a regular file",
+                        path.display()
+                    ));
+                }
+                let raw = fs::read(path).map_err(|e| {
+                    format!(
+                        "credential_file_unreadable: read {} failed: {e}",
+                        path.display()
+                    )
+                })?;
+                if raw.iter().all(|b| b.is_ascii_whitespace()) {
+                    continue;
+                }
+                if path.extension().and_then(|s| s.to_str()) == Some("json")
+                    && serde_json::from_slice::<Value>(&raw).is_err()
+                {
+                    return Err(format!(
+                        "credential_file_unreadable: invalid JSON in {}",
+                        path.display()
+                    ));
+                }
+                found = true;
+            }
+        }
+    }
+    Ok(found)
+}
+
 fn package_has_credential(pkg: &Value) -> bool {
-    if pkg
-        .get("credential")
-        .is_some_and(|v| !v.is_null() && v.as_object().is_none_or(|m| !m.is_empty()))
-    {
-        return true;
+    for key in ["credential", "credentials", "claude_cred", "claude"] {
+        if pkg
+            .get(key)
+            .is_some_and(|v| !v.is_null() && v.as_object().is_none_or(|m| !m.is_empty()))
+        {
+            return true;
+        }
     }
-    if pkg
-        .get("credentials")
-        .is_some_and(|v| !v.is_null() && v.as_object().is_none_or(|m| !m.is_empty()))
-    {
-        return true;
-    }
-    if pkg
-        .get("accounts")
-        .and_then(Value::as_array)
-        .is_some_and(|a| !a.is_empty())
-    {
-        return true;
+    for key in ["accounts", "codex_accounts"] {
+        if pkg
+            .get(key)
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+        {
+            return true;
+        }
     }
     false
 }
 
+fn package_has_fingerprint(pkg: &Value) -> bool {
+    pkg.pointer("/environment/fingerprint")
+        .is_some_and(|v| !v.is_null())
+        || pkg
+            .pointer("/environment/machine_profile")
+            .is_some_and(|v| !v.is_null())
+        || pkg
+            .pointer("/vm/computer_profile")
+            .is_some_and(|v| !v.is_null())
+}
+
 /// Archive a slot using the exported portable package (`vm2_slot::package::export_vm_package`),
-/// writing and SHA-256 verifying `package.json`, optional `credential.pkg.json`, and `record.json`.
+/// writing and SHA-256 verifying the complete portable package into **`credential.pkg.json`**
+/// (exact Node `2.0.214-slot-lifecycle/vm/slot-archive.mjs:49,59,89` filename & schema for BOTH
+/// credential-bearing and credential-free slots) alongside `record.json`.
 ///
 /// When `expect_credential` is true and the exported package lacks a credential payload, fails with
-/// `archive_missing_credential` and removes the partial archive directory so retirement halts
-/// before any destructive teardown.
+/// `archive_missing_credential` and removes any partial archive directory so retirement halts
+/// before destructive teardown.
 pub fn archive_slot_from_package(
     data_dir: &Path,
     vm: &Value,
@@ -242,30 +338,27 @@ pub fn archive_slot_from_package(
     set_mode(&target_dir, 0o700);
 
     let mut missing = Vec::new();
+    if !has_cred {
+        missing.push("credential".into());
+    }
+    if !package_has_fingerprint(pkg) {
+        missing.push("fingerprint".into());
+    }
+
     let mut total_bytes: u64 = 0;
 
+    // P1-D: Write the complete portable package export into `credential.pkg.json` matching Node's
+    // exact filename and restore schema for both credential-bearing and credential-free slots.
     let pkg_bytes = serde_json::to_vec_pretty(pkg).map_err(|e| e.to_string())?;
     total_bytes += pkg_bytes.len() as u64;
-    let package_sha256 = write_verified(&target_dir.join("package.json"), &pkg_bytes)?;
-
-    let credential_sha256 = if has_cred {
-        let cred_doc = json!({
-            "slot_id": id,
-            "archived_at": iso_utc(now_ms),
-            "source": "package_export",
-            "credential": pkg.get("credential").or_else(|| pkg.get("credentials")).cloned().unwrap_or(Value::Null),
-            "accounts": pkg.get("accounts").cloned().unwrap_or(Value::Null),
-        });
-        let bytes = serde_json::to_vec_pretty(&cred_doc).map_err(|e| e.to_string())?;
-        total_bytes += bytes.len() as u64;
-        Some(write_verified(
-            &target_dir.join("credential.pkg.json"),
-            &bytes,
-        )?)
-    } else {
-        missing.push("credential".into());
-        None
+    let package_sha256 = match write_verified(&target_dir.join("credential.pkg.json"), &pkg_bytes) {
+        Ok(h) => h,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&target_dir);
+            return Err(e);
+        }
     };
+    let credential_sha256 = has_cred.then(|| package_sha256.clone());
 
     let record = json!({
         "slot_id": id,
@@ -275,13 +368,20 @@ pub fn archive_slot_from_package(
         "vm": redact_value(vm),
         "proxy": proxy.map(redact_value).unwrap_or(Value::Null),
         "missing": missing,
+        "package_file": "credential.pkg.json",
         "package_sha256": package_sha256,
         "credential_sha256": credential_sha256,
         "bytes": total_bytes,
     });
     let rec_bytes = serde_json::to_vec_pretty(&record).map_err(|e| e.to_string())?;
     total_bytes += rec_bytes.len() as u64;
-    let record_sha256 = write_verified(&target_dir.join("record.json"), &rec_bytes)?;
+    let record_sha256 = match write_verified(&target_dir.join("record.json"), &rec_bytes) {
+        Ok(h) => h,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&target_dir);
+            return Err(e);
+        }
+    };
 
     Ok(ArchiveResult {
         dir: target_dir,
@@ -337,15 +437,9 @@ pub fn archive_slot(
         "vm": redact_value(vm),
         "credential": cred_val,
     });
-    archive_slot_from_package(
-        data_dir,
-        vm,
-        &pkg,
-        proxy,
-        retire_meta,
-        slot_expects_credential(vm),
-        now_ms,
-    )
+    let disk_has_cred = slot_disk_credential_presence(project_root, vm)?;
+    let expect_cred = slot_expects_credential(vm) || disk_has_cred;
+    archive_slot_from_package(data_dir, vm, &pkg, proxy, retire_meta, expect_cred, now_ms)
 }
 
 /// One parsed entry from `<data_dir>/archive/slots/`.
@@ -534,6 +628,47 @@ mod tests {
             json!("[redacted]")
         );
         assert_eq!(listed[0].record["proxy"]["password"], json!("[redacted]"));
+        // P1-D: Complete portable package export lives at `credential.pkg.json` matching Node schema!
+        assert!(res.dir.join("credential.pkg.json").is_file());
+        let pkg_on_disk: Value =
+            serde_json::from_slice(&fs::read(res.dir.join("credential.pkg.json")).unwrap())
+                .unwrap();
+        assert_eq!(pkg_on_disk["type"], json!("vm2api-vm-package"));
+        assert!(pkg_on_disk["credential"].is_object());
+
+        // P1-D: Credential-free slot STILL writes complete portable export into `credential.pkg.json`.
+        let free_vm = json!({ "id": "vm-free-1", "name": "empty" });
+        let free_pkg =
+            json!({ "type": "vm2api-vm-package", "version": 2, "vm": { "id": "vm-free-1" } });
+        let free_res = archive_slot_from_package(
+            &tmp,
+            &free_vm,
+            &free_pkg,
+            None,
+            &json!({ "actor": "admin" }),
+            false,
+            1_750_000_000_001,
+        )
+        .unwrap();
+        assert!(free_res.dir.join("credential.pkg.json").is_file());
+        assert!(free_res.missing.contains(&"credential".to_owned()));
+        assert!(free_res.missing.contains(&"fingerprint".to_owned()));
+
+        // P1-D: Corrupt/unreadable credential file on disk MUST fail hard (never swallowed as None).
+        let bad_dir = tmp
+            .join("vms")
+            .join("vm-badcred-1")
+            .join("cli-home")
+            .join(".claude");
+        fs::create_dir_all(&bad_dir).unwrap();
+        fs::write(bad_dir.join(".credentials.json"), b"{corrupt json").unwrap();
+        let bad_vm = json!({ "id": "vm-badcred-1" });
+        let err = slot_disk_credential_presence(&tmp, &bad_vm).unwrap_err();
+        assert!(
+            err.contains("credential_file_unreadable"),
+            "expected credential_file_unreadable, got: {err}"
+        );
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

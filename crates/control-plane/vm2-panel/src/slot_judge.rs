@@ -89,7 +89,9 @@ fn has_credential(vm: &Value) -> bool {
 fn is_terminal_reason(reason: &str) -> bool {
     let lower = reason.to_ascii_lowercase();
     lower.contains("permanent_ban")
+        || lower.contains("account_disabled")
         || lower.contains("account_suspended")
+        || lower.contains("org_disabled")
         || lower.contains("organization_disabled")
         || lower.contains("account_tos_disabled")
         || lower.contains("tos_disabled")
@@ -194,13 +196,14 @@ pub fn classify_slot(vm: &Value, live: Option<&Value>) -> SlotVerdict {
     let combined = format!("{unsched} {refresh_err}");
 
     if is_terminal_reason(&combined) {
+        let lower = combined.to_ascii_lowercase();
         let exclusive_or_ban = refresh_exclusive
-            || combined.to_ascii_lowercase().contains("ban")
-            || combined.to_ascii_lowercase().contains("suspended")
-            || combined
-                .to_ascii_lowercase()
-                .contains("organization_disabled")
-            || combined.to_ascii_lowercase().contains("revoked");
+            || lower.contains("ban")
+            || lower.contains("suspended")
+            || lower.contains("account_disabled")
+            || lower.contains("org_disabled")
+            || lower.contains("organization_disabled")
+            || lower.contains("revoked");
         return SlotVerdict {
             class: "terminal",
             reason: Some(if !unsched.is_empty() {
@@ -568,15 +571,60 @@ impl SlotJudge {
         } else {
             self.runtime.probe_slot(&id).await
         };
-        let ok = r.get("ok").and_then(Value::as_bool).unwrap_or(false);
+        // P1-E: Handle both pre-decoded probe shapes and raw `probe_one` envelopes
+        // (`{ ok: true, data: { ok: false, rate_limited, via, source, error } }`).
+        let inner = r.get("data").filter(|v| v.is_object());
+        let rate_limited = inner
+            .and_then(|d| d.get("rate_limited"))
+            .or_else(|| r.get("rate_limited"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let usage_scope_missing = inner
+            .and_then(|d| d.get("usage_scope_missing"))
+            .or_else(|| r.get("usage_scope_missing"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let via = inner
+            .and_then(|d| d.get("via"))
+            .or_else(|| r.get("via"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let src = inner
+            .and_then(|d| d.get("source"))
+            .or_else(|| r.get("source"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let passive_or_cached = via == "passive-headers"
+            || via.contains("passive")
+            || via.contains("cache")
+            || src.contains("passive")
+            || src.contains("cache");
+        let outer_ok = r.get("ok").and_then(Value::as_bool).unwrap_or(false);
+        let inner_ok = inner.and_then(|d| d.get("ok")).and_then(Value::as_bool);
+        let ok = if let Some(iok) = inner_ok {
+            outer_ok && iok
+        } else {
+            outer_ok
+        };
         let inconclusive = r
             .get("inconclusive")
             .and_then(Value::as_bool)
-            .unwrap_or(false);
+            .unwrap_or(false)
+            || rate_limited
+            || usage_scope_missing
+            || passive_or_cached;
         let exclusive = r.get("exclusive").and_then(Value::as_bool).unwrap_or(false);
-        let code = r.get("code").and_then(Value::as_str).unwrap_or("");
-        let err = r
-            .get("error")
+        let code = inner
+            .and_then(|d| d.pointer("/error/code").or_else(|| d.get("code")))
+            .or_else(|| r.get("code"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let err = inner
+            .and_then(|d| d.get("error"))
+            .filter(|v| !v.is_null())
+            .or_else(|| r.get("error"))
             .and_then(|v| {
                 v.as_str()
                     .or_else(|| v.get("message").and_then(Value::as_str))
@@ -872,18 +920,38 @@ impl SlotJudge {
                     && verdict.terminal_account_level
                     && let Some(retirer) = self.retirer.as_ref()
                 {
-                    let _ = retirer
-                        .begin(
-                            id,
-                            RetireOptions {
-                                actor: "slot-judge".into(),
-                                source: "auto_retire".into(),
-                                force: false,
-                                skip_drain: false,
-                                drain_timeout_sec: 15,
-                            },
-                        )
-                        .await;
+                    // P1-E: Perform Node's pre-retire fresh recheck (`slot-judge.mjs:421,426`)
+                    // before initiating automatic retirement; only retire when confirmed `"dead"`.
+                    let fresh_vm = self.read_vm(id).unwrap_or_else(|| vm.clone());
+                    let recheck = self.recheck(&fresh_vm).await;
+                    let recheck_res = recheck
+                        .get("result")
+                        .and_then(Value::as_str)
+                        .unwrap_or("inconclusive");
+                    if recheck_res == "dead" {
+                        let _ = retirer
+                            .begin(
+                                id,
+                                RetireOptions {
+                                    actor: "slot-judge".into(),
+                                    source: "auto_retire".into(),
+                                    force: false,
+                                    skip_drain: false,
+                                    drain_timeout_sec: 15,
+                                },
+                            )
+                            .await;
+                    } else {
+                        self.runtime
+                            .record_event(json!({
+                                "slotId": id,
+                                "eventType": "auto_retire_skipped",
+                                "actor": "slot-judge",
+                                "reason": format!("recheck_{recheck_res}"),
+                                "meta": { "recheck": recheck },
+                            }))
+                            .await;
+                    }
                 }
             }
         }
@@ -1019,6 +1087,185 @@ mod tests {
         assert_eq!(rt.events.lock().len(), 2);
         assert_eq!(rt.events.lock()[1]["eventType"], json!("lifecycle_active"));
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn p1_e_nested_probe_failure_and_auto_retire_pre_retire_recheck() {
+        use crate::store::MemorySettings;
+        use std::path::PathBuf;
+        struct RawProbeJudgeRt {
+            probe_response: Mutex<Value>,
+            events: Mutex<Vec<Value>>,
+        }
+        #[async_trait]
+        impl SlotJudgeRuntime for RawProbeJudgeRt {
+            async fn live_nodes(&self) -> HashMap<String, Value> {
+                HashMap::new()
+            }
+            async fn unrest_node(&self, _vm_id: &str) {}
+            async fn probe_slot(&self, _vm_id: &str) -> Value {
+                self.probe_response.lock().clone()
+            }
+            async fn refresh_slot(&self, _vm_id: &str) -> Value {
+                json!({ "ok": false, "exclusive": true, "code": "invalid_grant" })
+            }
+            async fn record_event(&self, event: Value) {
+                self.events.lock().push(event);
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-slot-judge-p1e-{}-{}",
+            std::process::id(),
+            crate::jscompat_local::now_ms()
+        ));
+        let _ = std::fs::create_dir_all(tmp.join("vms"));
+        let _ = std::fs::create_dir_all(tmp.join("data"));
+        std::fs::write(
+            tmp.join("vms/vm-p1e.json"),
+            serde_json::to_string(&json!({
+                "id": "vm-p1e",
+                "status": "running",
+                "unschedulable": { "reason": "account_disabled" },
+                "claude": { "email": "p1e@example.com", "authenticated": true }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let lc =
+            crate::handlers::slots::credw::refresh::admin_refresh_tests::stub_lifecycle_for_test(
+                &tmp,
+            );
+        let settings = Arc::new(MemorySettings::default());
+        settings
+            .set(
+                "slot_lifecycle",
+                &json!({ "judge": { "auto_quarantine": false, "auto_retire": "account_level" } }),
+                "2026-01-01T00:00:00Z",
+            )
+            .await
+            .unwrap();
+
+        // Raw `probe_one` nested envelope: outer ok:true, inner data.ok:false -> MUST NOT be alive!
+        let rt = Arc::new(RawProbeJudgeRt {
+            probe_response: Mutex::new(json!({
+                "ok": true,
+                "data": { "ok": false, "error": "401 account_disabled", "via": "oauth-api" }
+            })),
+            events: Mutex::new(Vec::new()),
+        });
+        let judge = SlotJudge::new(lc.clone(), settings.clone(), rt.clone(), None);
+        let _ = judge
+            .quarantine_with_mode("vm-p1e", "slot-judge", "account_disabled", None, false)
+            .await;
+        let res_nested_fail = judge.restore("vm-p1e", "op", false).await;
+        assert_eq!(res_nested_fail["status"], json!(409));
+        assert_eq!(res_nested_fail["code"], json!("recheck_failed"));
+
+        // Rate-limited / passive probe -> MUST be inconclusive and MUST block restore (409)!
+        *rt.probe_response.lock() = json!({
+            "ok": true,
+            "data": { "ok": true, "rate_limited": true, "via": "passive-headers" }
+        });
+        let res_rl = judge.restore("vm-p1e", "op", false).await;
+        assert_eq!(res_rl["status"], json!(409));
+        assert_eq!(res_rl["recheck"]["result"], json!("inconclusive"));
+
+        // Reset slot back to active + terminal `account_disabled`, seed 9 healthy peer slots so
+        // the fleet breaker does not trip on a single terminal slot, wire a stub retirer, and
+        // prove `run_once` skips auto_retire when pre-retire recheck is inconclusive!
+        for i in 1..=9 {
+            std::fs::write(
+                tmp.join(format!("vms/vm-healthy-{i}.json")),
+                serde_json::to_string(&json!({
+                    "id": format!("vm-healthy-{i}"),
+                    "status": "running",
+                    "claude": { "email": format!("h{i}@example.com"), "authenticated": true }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        }
+        struct NoopRetireRt(PathBuf);
+        #[async_trait]
+        impl crate::slot_retire::SlotRetireRuntime for NoopRetireRt {
+            fn project_root(&self) -> PathBuf {
+                self.0.clone()
+            }
+            fn data_dir(&self) -> PathBuf {
+                self.0.join("data")
+            }
+            fn active_vm_id(&self) -> Option<String> {
+                None
+            }
+            fn proxy_row(&self, _id: &str) -> Option<Value> {
+                None
+            }
+            async fn wait_drain(&self, _id: &str, _ms: u64) -> (bool, u64) {
+                (true, 0)
+            }
+            async fn export_package(&self, _id: &str) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            async fn teardown_slot(
+                &self,
+                _id: &str,
+                _vm: &Value,
+                _f: bool,
+            ) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            async fn release_proxy(
+                &self,
+                _id: &str,
+                _vm: &Value,
+                _o: bool,
+            ) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            async fn remove_slot_files(&self, _id: &str, _a: &str) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            async fn delete_vm_db(&self, _id: &str) -> Result<(), String> {
+                Ok(())
+            }
+            async fn cleanup_after_retire(&self, _id: &str, _vm: &Value) {}
+            async fn record_event(&self, _ev: Value) {}
+        }
+        std::fs::write(
+            tmp.join("vms/vm-p1e.json"),
+            serde_json::to_string(&json!({
+                "id": "vm-p1e",
+                "status": "running",
+                "unschedulable": { "reason": "account_disabled" },
+                "claude": { "email": "p1e@example.com", "authenticated": true }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let retirer = Arc::new(SlotRetirer::new(
+            lc.clone(),
+            Arc::new(NoopRetireRt(tmp.clone())),
+        ));
+        let judge_auto = SlotJudge::new(lc, settings, rt.clone(), Some(retirer));
+        // Still rate-limited/inconclusive -> MUST NOT begin retirement!
+        judge_auto.run_once().await;
+        assert!(
+            !is_retiring(&judge_auto.read_vm("vm-p1e").unwrap()),
+            "auto_retire must skip retirement when pre-retire recheck is inconclusive"
+        );
+        // Once probe confirms `account_disabled` (dead), auto_retire begins!
+        *rt.probe_response.lock() = json!({
+            "ok": true,
+            "data": { "ok": false, "error": "401 account_disabled", "via": "oauth-api" }
+        });
+        judge_auto.run_once().await;
+        assert!(
+            is_retiring(&judge_auto.read_vm("vm-p1e").unwrap()),
+            "auto_retire must begin retirement once pre-retire recheck confirms dead"
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

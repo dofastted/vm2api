@@ -1365,9 +1365,14 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
         Arc::new(move || {
             let s = gw_store.clone();
             Box::pin(async move {
-                if let Err(e) = s.runtime_view.refresh_afo_runtime_from_db().await {
-                    tracing::warn!(error = %e, "synchronous afo runtime refresh after key meta write failed");
-                }
+                s.runtime_view
+                    .refresh_afo_runtime_from_db()
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| {
+                        tracing::error!(error = %e, "synchronous afo runtime refresh after key meta write failed");
+                        format!("afo_runtime_refresh_failed: {e}")
+                    })
             })
         })
     })

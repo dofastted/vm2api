@@ -988,6 +988,23 @@ impl HandoverCoordinator {
         let mut mark_fut = Some(mark_exclusive);
         let mut wrap_opt = wrap_sync;
         let deferred_for_retry = deferred_keys.clone();
+        let is_codex_verified = |v: &Value| -> bool {
+            if let Some(verified) = v.get("verified").and_then(Value::as_bool) {
+                return verified;
+            }
+            let failed_empty = v
+                .get("failed")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty);
+            let deferred_empty = v
+                .get("deferred")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty);
+            let no_skip = v
+                .get("skipped_reason")
+                .is_none_or(|s| s.is_null() || s.as_str().is_some_and(|x| x.is_empty()));
+            failed_empty && deferred_empty && no_skip
+        };
         self.exclusive_pass
             .get_or_init(|| async {
                 ran_primary = true;
@@ -997,10 +1014,7 @@ impl HandoverCoordinator {
                     Some(f) => f.await,
                     None => events::empty_codex_recycled(),
                 };
-                let codex_ok = codex_recycled
-                    .get("failed")
-                    .and_then(Value::as_array)
-                    .is_none_or(Vec::is_empty);
+                let codex_ok = is_codex_verified(&codex_recycled);
                 self.codex_recovery_succeeded
                     .store(codex_ok, Ordering::Release);
                 let done = match mark_fut.take() {
@@ -1027,10 +1041,7 @@ impl HandoverCoordinator {
         if !ran_primary && !self.codex_recovery_succeeded.load(Ordering::Acquire) {
             if let Some(f) = recycle_fut.take() {
                 let codex_recycled = f.await;
-                let codex_ok = codex_recycled
-                    .get("failed")
-                    .and_then(Value::as_array)
-                    .is_none_or(Vec::is_empty);
+                let codex_ok = is_codex_verified(&codex_recycled);
                 self.codex_recovery_succeeded
                     .store(codex_ok, Ordering::Release);
                 self.events.stdout(&events::handover_exclusive(
@@ -1733,6 +1744,103 @@ mod tests {
         assert_eq!(mark_calls.load(Ordering::Acquire), 1);
         assert_eq!(codex_calls.load(Ordering::Acquire), 2);
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn p1_h_sighup_keeps_retry_armed_on_missing_binary_and_deferred_until_verified() {
+        use serde_json::json;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-handover-p1h-{}-{}",
+            std::process::id(),
+            vm2_jscompat::time::now_millis()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let coord =
+            HandoverCoordinator::with_options(GatewayRole::Leader, None, tmp.clone(), false, 100);
+        let codex_calls = Arc::new(AtomicUsize::new(0));
+
+        // 1st SIGHUP: binary_missing -> failed=[] but verified=false -> MUST stay armed!
+        let c1 = Arc::clone(&codex_calls);
+        coord
+            .run_exclusive_pass(
+                vec![],
+                async move {
+                    c1.fetch_add(1, Ordering::AcqRel);
+                    json!({
+                        "recycled": [],
+                        "deferred": [],
+                        "failed": [],
+                        "checked": false,
+                        "skipped_reason": "binary_missing",
+                        "verified": false
+                    })
+                },
+                async { vec![] },
+                None,
+            )
+            .await;
+        assert_eq!(codex_calls.load(Ordering::Acquire), 1);
+
+        // 2nd SIGHUP: inflight_busy (deferred=["shared"]) -> MUST stay armed!
+        let c2 = Arc::clone(&codex_calls);
+        coord
+            .run_exclusive_pass(
+                vec![],
+                async move {
+                    c2.fetch_add(1, Ordering::AcqRel);
+                    json!({
+                        "recycled": [],
+                        "deferred": ["shared"],
+                        "failed": [],
+                        "checked": false,
+                        "skipped_reason": "inflight_busy",
+                        "verified": false
+                    })
+                },
+                async { vec![] },
+                None,
+            )
+            .await;
+        assert_eq!(codex_calls.load(Ordering::Acquire), 2);
+
+        // 3rd SIGHUP: verified=true -> latches completion!
+        let c3 = Arc::clone(&codex_calls);
+        coord
+            .run_exclusive_pass(
+                vec![],
+                async move {
+                    c3.fetch_add(1, Ordering::AcqRel);
+                    json!({
+                        "recycled": ["shared"],
+                        "deferred": [],
+                        "failed": [],
+                        "checked": true,
+                        "skipped_reason": null,
+                        "verified": true
+                    })
+                },
+                async { vec![] },
+                None,
+            )
+            .await;
+        assert_eq!(codex_calls.load(Ordering::Acquire), 3);
+
+        // 4th SIGHUP: already verified -> does not re-run.
+        let c4 = Arc::clone(&codex_calls);
+        coord
+            .run_exclusive_pass(
+                vec![],
+                async move {
+                    c4.fetch_add(1, Ordering::AcqRel);
+                    json!({ "verified": true })
+                },
+                async { vec![] },
+                None,
+            )
+            .await;
+        assert_eq!(codex_calls.load(Ordering::Acquire), 3);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

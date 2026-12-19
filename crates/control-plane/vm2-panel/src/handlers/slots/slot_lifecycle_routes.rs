@@ -513,23 +513,49 @@ pub async fn lifecycle_reconcile_fix(State(state): State<PanelState>, body: Body
         Err(r) => return r,
     };
     let body = read_json_body_or_empty(body, 8192).await;
-    let classes: Vec<String> = body
+    let raw_classes: Vec<String> = body
         .get("classes")
         .and_then(Value::as_array)
         .map(|arr| {
             arr.iter()
                 .filter_map(Value::as_str)
-                .filter(|c| crate::slot_reconciler::AUTOFIX_CLASSES.contains(c))
-                .map(str::to_owned)
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
                 .collect()
         })
         .unwrap_or_default();
-    if classes.is_empty() {
+    if raw_classes.is_empty() {
         return json(
             StatusCode::BAD_REQUEST,
             &json!({ "ok": false, "error": { "code": "classes_required", "message": "classes required" } }),
         );
     }
+    let unsupported: Vec<String> = raw_classes
+        .iter()
+        .filter(|c| !crate::slot_reconciler::SUPPORTED_REPAIR_CLASSES.contains(&c.as_str()))
+        .cloned()
+        .collect();
+    if !unsupported.is_empty() {
+        let report_only = unsupported.iter().all(|c| c == "E1");
+        let code = if report_only {
+            "classes_required"
+        } else {
+            "unsupported_reconcile_class"
+        };
+        return json(
+            StatusCode::BAD_REQUEST,
+            &json!({
+                "ok": false,
+                "error": {
+                    "code": code,
+                    "message": format!("unsupported or report-only reconcile class(es): {}", unsupported.join(", ")),
+                    "unsupported": unsupported,
+                    "supported": crate::slot_reconciler::SUPPORTED_REPAIR_CLASSES,
+                }
+            }),
+        );
+    }
+    let classes = raw_classes;
     if body.get("dry_run").and_then(Value::as_bool) != Some(false) {
         let (last, _, _) = b.reconciler.read_last();
         let items: Vec<Value> = last
