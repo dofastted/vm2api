@@ -143,7 +143,7 @@ fn strip_cc_1m_suffix(raw: &str) -> &str {
 }
 
 impl ApiKeyAuthRecord {
-    pub(crate) fn valid_key_policy(&self) -> bool {
+    pub fn valid_key_policy(&self) -> bool {
         match self.key_mode {
             KeyMode::Standard => self.image_billing.is_none(),
             KeyMode::ImageOnly => {

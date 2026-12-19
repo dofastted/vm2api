@@ -71,10 +71,20 @@ pub fn js_keys(map: &Map<String, Value>) -> Vec<&String> {
 }
 
 pub fn parse(text: &str) -> Result<Value, JsonError> {
+    parse_inner(text, false)
+}
+
+/// For patches where an explicit `null` resets a setting, overflow must stay distinguishable.
+pub fn parse_finite(text: &str) -> Result<Value, JsonError> {
+    parse_inner(text, true)
+}
+
+fn parse_inner(text: &str, reject_overflow: bool) -> Result<Value, JsonError> {
     let mut p = Parser {
         s: text.as_bytes(),
         src: text,
         i: 0,
+        reject_overflow,
     };
     p.ws();
     let v = p.value(0)?;
@@ -89,6 +99,7 @@ struct Parser<'a> {
     s: &'a [u8],
     src: &'a str,
     i: usize,
+    reject_overflow: bool,
 }
 
 impl Parser<'_> {
@@ -233,6 +244,12 @@ impl Parser<'_> {
             }
         }
         let x: f64 = self.src[start..self.i].parse().unwrap_or(f64::NAN);
+        if self.reject_overflow && !x.is_finite() {
+            return Err(JsonError {
+                message: format!("Number out of range in JSON at position {start}"),
+                position: start,
+            });
+        }
         Ok(num(x))
     }
 

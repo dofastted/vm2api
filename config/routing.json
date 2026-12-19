@@ -61,6 +61,7 @@
     "mode": "normal",
     "retain_days": 7,
     "debug_retain_days": 3,
+    "debug_body_chars": null,
     "max_mb": 2048
   },
   "pool": {

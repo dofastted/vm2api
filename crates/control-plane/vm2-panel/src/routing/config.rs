@@ -146,6 +146,20 @@ pub fn sync_tier_defaults(r: &mut Obj) {
 
 // ------------------------------------------------------------------------------ logging
 
+/// Preserve inheritance when editing another logging field, even after a manual file edit.
+pub fn present_logging(raw: &Value) -> Obj {
+    let mut out = spread(Some(raw));
+    set(
+        &mut out,
+        "debug_body_chars",
+        json!(
+            raw.get("debug_body_chars")
+                .and_then(gateway_store::debug_body_chars_override)
+        ),
+    );
+    out
+}
+
 /// request-log.mjs:189 `clampInt` (null / '' → fallback; truncates).
 fn clamp_trunc(v: Js<'_>, min: f64, max: f64, fb: f64) -> f64 {
     if is_nullish(v) || matches!(v, Some(Value::String(s)) if s.is_empty()) {
@@ -182,7 +196,7 @@ pub fn normalize_logging_config(raw: &Value) -> Obj {
     if debug > retain {
         debug = retain;
     }
-    let mut out = spread(r);
+    let mut out = present_logging(raw);
     set(&mut out, "mode", s(&mode));
     set(&mut out, "retain_days", num(retain));
     set(&mut out, "debug_retain_days", num(debug));

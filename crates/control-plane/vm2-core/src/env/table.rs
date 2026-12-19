@@ -914,7 +914,7 @@ pub static ENV_TABLE: &[EnvSpec] = &[
         name: "KIN_REQUEST_LOG_DEBUG_CHARS",
         group: "admin",
         default_hint: Some("200000"),
-        purpose: "debug 截断字符数",
+        purpose: "单条 Debug 各正文字符上限（1000–500000，logging.debug_body_chars 优先）",
         node_ref: "src/lib/admin/request-log.mjs:730",
     },
     EnvSpec {
