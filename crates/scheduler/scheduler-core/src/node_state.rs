@@ -1172,20 +1172,25 @@ impl NodeMutable {
             let fetched = |expires: Option<u64>| {
                 expires.and_then(|ms| ms.checked_sub(scheduler_proto::CODEX_CREDITS_TTL_MS))
             };
-            let cp_credits_at = if source == TelemetrySource::ControlPlane {
-                upd.codex_credits_sampled_at_ms
-                    .or_else(|| fetched(upd.codex_credits_expires_at_ms.flatten()))
-                    .map(|at| FutureClamp::apply(&mut self.quota_future_clamps[2], at, now_ms))
-            } else {
-                None
-            };
+            let cp_raw = (source == TelemetrySource::ControlPlane)
+                .then(|| {
+                    upd.codex_credits_sampled_at_ms
+                        .or_else(|| fetched(upd.codex_credits_expires_at_ms.flatten()))
+                })
+                .flatten();
+            // A heartbeat re-reads storage. Its first future stamp has no reliable
+            // ordering against an already observed data-plane answer.
+            let skewed_tick =
+                cp_raw.is_some_and(|at| at > now_ms) && self.dataplane_reported_codex_credits;
+            let cp_credits_at =
+                cp_raw.map(|at| FutureClamp::apply(&mut self.quota_future_clamps[2], at, now_ms));
             let allow_credits = if source == TelemetrySource::DataPlane {
                 self.dataplane_reported_codex_credits = true;
                 true
             } else if let Some(at) = cp_credits_at {
                 let held = self.quota_reading_sampled_ms[2]
                     .or_else(|| fetched(self.codex_credits_expires_at_ms));
-                incoming_wins(Some(at), held, now_ms)
+                !skewed_tick && incoming_wins(Some(at), held, now_ms)
             } else {
                 !control_plane_only
                     || (!self.dataplane_reported_codex_credits

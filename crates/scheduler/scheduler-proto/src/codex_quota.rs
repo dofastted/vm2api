@@ -231,9 +231,8 @@ impl SampleOrder {
     }
 }
 
-/// Per-field memory of the last future sample time a long-lived writer clamped, so the same
-/// future reading sent again (the control-plane tick re-reading a skewed `fetched_at`) keeps the
-/// time it got the first time instead of being clamped to a newer "now" on every send.
+/// High-water mark of a skewed producer. Replaying any earlier future stamp cannot
+/// move the comparison clock forward, even if another future stamp intervened.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FutureClamp {
     raw: u64,
@@ -244,7 +243,7 @@ impl FutureClamp {
     /// The incoming time `at` as stored and compared at `now_ms`, remembering a clamp.
     pub fn apply(memo: &mut Option<FutureClamp>, at: u64, now_ms: u64) -> u64 {
         match memo {
-            Some(m) if m.raw == at => {
+            Some(m) if m.raw == at || (at > now_ms && at < m.raw) => {
                 m.clamped = clamp_sample_time(m.clamped, now_ms);
                 m.clamped
             }
