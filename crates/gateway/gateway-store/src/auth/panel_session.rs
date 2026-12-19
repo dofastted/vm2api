@@ -229,6 +229,7 @@ impl GatewayAuthStore {
             return None;
         }
         Some(ApiKeyAuthRecord {
+            key_mode: crate::KeyMode::Standard,
             id: CompactString::const_new(MASTER_API_KEY_ID),
             key_hash: CompactString::from(sha256_hex(raw_key.as_bytes())),
             owner_id: None,
@@ -474,6 +475,7 @@ impl GatewayAuthStore {
             CompactString::const_new("panel_user")
         };
         Some(ApiKeyAuthRecord {
+            key_mode: crate::KeyMode::Standard,
             id: CompactString::from(format!("{PANEL_SESSION_KEY_PREFIX}{}__", subject.user)),
             key_hash: CompactString::from(token_hash),
             owner_id: Some(CompactString::from(subject.user)),

@@ -91,13 +91,20 @@ fn is_migration_name(name: &str) -> bool {
         && !name.contains('\n')
 }
 
+// Both branches shipped a 042. Keep the original SQL and checksum for upgrades.
+const SEAT_MIGRATION: &str = "042_scheduler_session_seats.sql";
+
 /// Order like `Array.prototype.sort` and reject duplicate version prefixes.
 fn order_and_check(mut items: Vec<(String, String)>, origin: &str) -> Result<Vec<MigrationFile>> {
     items.sort_by(|a, b| cmp_utf16(&a.0, &b.0));
     let mut seen: HashMap<String, String> = HashMap::new();
     let mut out = Vec::with_capacity(items.len());
     for (name, sql) in items {
-        let version = name.split('_').next().unwrap_or(&name).to_string();
+        let version = if name == SEAT_MIGRATION {
+            "042b".to_string()
+        } else {
+            name.split('_').next().unwrap_or(&name).to_string()
+        };
         if let Some(prev) = seen.get(&version) {
             return Err(StoreError::Migration(format!(
                 "duplicate pg migration version prefix \"{version}\" in {origin}: {prev} vs {name}"
@@ -467,6 +474,14 @@ async fn run_locked(
             "CREATE TABLE IF NOT EXISTS schema_migrations (\n        version TEXT PRIMARY KEY,\n        name TEXT,\n        checksum TEXT,\n        applied_at TEXT\n      )",
         )
         .await?;
+    if files.iter().any(|file| file.name == SEAT_MIGRATION) {
+        client
+            .execute(
+                "UPDATE schema_migrations SET version = '042b' WHERE version = '042' AND name = $1",
+                &[&SEAT_MIGRATION],
+            )
+            .await?;
+    }
     let applied = read_ledger(client).await?;
 
     let mut results = Vec::new();

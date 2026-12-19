@@ -36,7 +36,7 @@ pub const POOL_PREFIX: &str = "entity:pool:";
 /// Rust-only: `vm_pools.claude_client_policy` (Node read it uncached on every request).
 pub const POOL_POLICY_PREFIX: &str = "entity:pool:client_policy:";
 pub const APIKEY_PREFIX: &str = "apikey:";
-pub const APIKEY_AUTH_PREFIX: &str = "apikey:auth:";
+pub use gateway_store::APIKEY_AUTH_PREFIX;
 pub const RISK_GUARDS_PREFIX: &str = "risk:guards:";
 pub const RISK_BANS_SESSION_PREFIX: &str = "risk:bans:session:";
 pub const RISK_BANS_DEVICE_PREFIX: &str = "risk:bans:device:";
@@ -173,7 +173,7 @@ impl CacheHub {
     }
 
     /// Bridge the hub to the process's data-plane cache without sharing its L1 (the same
-    /// `apikey:auth:<hash>` key holds a `vm2_store` `ApiKeyRecord` here and a `gateway_store`
+    /// `apikey:auth:v2:<hash>` key holds a `vm2_store` `ApiKeyRecord` here and a `gateway_store`
     /// `ApiKeyAuthRecord` there).
     /// - Outbound: every [`CacheHub::invalidate`] is also applied to `cache` (L1 + listeners
     ///   synchronously, Redis + peers asynchronously, see `GatewayCache::invalidate_and_publish`).

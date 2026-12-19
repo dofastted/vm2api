@@ -39,13 +39,32 @@ pub(super) fn resolve_unified_scheduler_identity(
     inbound_parent_session_id: Option<&CompactString>,
     is_anthropic_count_tokens: bool,
 ) -> UnifiedSchedulerIdentityResolution {
+    // Responses facts may contain the previous response ID. Let the identity resolver
+    // prefer the caller's session so an uncached ID still follows its slot binding.
+    let mut metadata_session = facts.session_key.as_deref().unwrap_or("");
+    if ctx.endpoint_kind.wire_protocol() == WireProtocol::OpenAiResponses {
+        let (body, outer) =
+            gateway_proto::session_identity::unwrap_ws_response_envelope(inbound_body_json);
+        if body
+            .get("previous_response_id")
+            .or_else(|| outer.and_then(|o| o.get("previous_response_id")))
+            .and_then(Value::as_str)
+            .is_some_and(|id| id.trim() == metadata_session)
+            && super::attempt_prep::request_contains_input_audio(
+                body,
+                WireProtocol::OpenAiResponses,
+            )
+        {
+            metadata_session = "";
+        }
+    }
     let resolved = resolve_scheduler_session_identity_with_model(
         &SessionIdentityInput {
             request_id: ctx.request_id.as_str(),
             pool_id: origin_pool_id.as_str(),
             api_key_id: ctx.api_key.id.as_str(),
             machine_id: machine_id.map(CompactString::as_str),
-            explicit_metadata_session_id: facts.session_key.as_deref().unwrap_or(""),
+            explicit_metadata_session_id: metadata_session,
             explicit_parent_session_id: inbound_parent_session_id.map(CompactString::as_str),
             headers: &ctx.headers,
             body_json: inbound_body_json,

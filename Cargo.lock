@@ -1317,6 +1317,7 @@ dependencies = [
  "dashmap",
  "deadpool-postgres",
  "flate2",
+ "gateway-ir",
  "hex",
  "notify",
  "parking_lot",

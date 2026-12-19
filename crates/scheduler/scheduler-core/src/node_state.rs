@@ -430,6 +430,8 @@ pub struct NodeMutable {
     /// because this node was the last dispatchable one in its pool. Reset on healthy recovery.
     pub anti_avalanche_soft_sinks: u32,
     pub model_cooldowns: HashMap<CompactString, ModelCooldownEntry>,
+    /// Checked only for audio, independent of node health and rate-limit probes.
+    pub codex_audio_unsupported_until: HashMap<CompactString, u64>,
     pub model_group_cooldowns: HashMap<CompactString, ModelCooldownEntry>,
     pub probe_in_flight: bool,
     pub last_probe_at_ms: u64,
@@ -564,6 +566,7 @@ impl Default for NodeMutable {
             consecutive_failures: 0,
             anti_avalanche_soft_sinks: 0,
             model_cooldowns: HashMap::new(),
+            codex_audio_unsupported_until: HashMap::new(),
             model_group_cooldowns: HashMap::new(),
             probe_in_flight: false,
             last_probe_at_ms: 0,
@@ -578,6 +581,12 @@ impl Default for NodeMutable {
 }
 
 impl NodeMutable {
+    pub(crate) fn audio_unsupported(&self, model: &str, now_ms: u64) -> bool {
+        self.codex_audio_unsupported_until
+            .get(model)
+            .is_some_and(|until| *until > now_ms)
+    }
+
     /// Clearing a credential restriction must leave a separate operator stop in force.
     pub(crate) fn clear_credential_lock(&mut self) {
         self.dataplane_locked_unschedulable = false;

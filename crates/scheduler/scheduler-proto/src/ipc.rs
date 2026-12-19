@@ -436,6 +436,9 @@ pub struct AcquireRequest {
     #[serde(default)]
     pub api_key_scope: ApiKeyScope,
     pub model: CompactString,
+    /// True when the request contains input audio and requires audio-capable Codex nodes.
+    #[serde(default)]
+    pub input_audio: bool,
     #[serde(default)]
     pub model_family: ModelFamily,
     #[serde(default)]
@@ -530,6 +533,7 @@ impl Default for AcquireRequest {
             jev_downgrade_pool_id: None,
             api_key_scope: ApiKeyScope::default(),
             model: CompactString::default(),
+            input_audio: false,
             model_family: ModelFamily::default(),
             protocol: CompactString::default(),
             machine_id: None,
