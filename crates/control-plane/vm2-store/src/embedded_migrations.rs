@@ -1,4 +1,4 @@
-// Every file of migrations/ (001..045), embedded byte for byte from the single
+// Every file of migrations/ (001..046), embedded byte for byte from the single
 // source of truth. build.rs fails the build when this list and that directory disagree.
 pub const EMBEDDED_MIGRATIONS: &[(&str, &str)] = &[
     ("001_init.sql", include_str!("../../../../migrations/001_init.sql")),
@@ -43,7 +43,8 @@ pub const EMBEDDED_MIGRATIONS: &[(&str, &str)] = &[
     ("040_risk_dynamic_rules.sql", include_str!("../../../../migrations/040_risk_dynamic_rules.sql")),
     ("041_billing_split_and_penalty_indexes_notx.sql", include_str!("../../../../migrations/041_billing_split_and_penalty_indexes_notx.sql")),
     ("042_api_keys_image_policy.sql", include_str!("../../../../migrations/042_api_keys_image_policy.sql")),
-    ("043_scheduler_session_seats.sql", include_str!("../../../../migrations/043_scheduler_session_seats.sql")),
-    ("044_scheduler_sticky_callers.sql", include_str!("../../../../migrations/044_scheduler_sticky_callers.sql")),
-    ("045_scheduler_stand_in.sql", include_str!("../../../../migrations/045_scheduler_stand_in.sql")),
+    ("043_codex_slot_revision.sql", include_str!("../../../../migrations/043_codex_slot_revision.sql")),
+    ("044_scheduler_session_seats.sql", include_str!("../../../../migrations/044_scheduler_session_seats.sql")),
+    ("045_scheduler_sticky_callers.sql", include_str!("../../../../migrations/045_scheduler_sticky_callers.sql")),
+    ("046_scheduler_stand_in.sql", include_str!("../../../../migrations/046_scheduler_stand_in.sql")),
 ];

@@ -673,6 +673,10 @@ pub async fn refresh_codex_slot_tokens(
     user_agent: Option<&str>,
 ) -> Result<RefreshOutcome, (String, u16)> {
     if cp.codex_supervisor.mode() == CodexKernelMode::Shared {
+        let lock = cp.codex_per_slot_refresher.slot_lock(vm_id);
+        let _guard = lock.lock().await;
+        let grant = refresh_grant(vm);
+        verify_grant(&cp.vm_store, vm_id, &grant)?;
         let routing_cur = cp.routing.current();
         let ack = cp
             .codex_supervisor
@@ -683,7 +687,9 @@ pub async fn refresh_codex_slot_tokens(
                 shared_refresh_error(&e)
             })?;
         let outcome = shared_refresh_outcome(&cp.project_root, vm_id, ack.expires_at)?;
-        mirror_refreshed_codex_metadata(cp, vm_id, &outcome);
+        verify_grant(&cp.vm_store, vm_id, &grant)?;
+        mirror_refreshed_codex_metadata_to(&cp.vm_store, Some(&cp.vm2_store), vm_id, &outcome)
+            .await?;
         return Ok(outcome);
     }
     // Share the data plane's per-slot refresh mutex so concurrent panel probes/catalog syncs
@@ -720,6 +726,10 @@ async fn refresh_codex_slot_tokens_per_slot(
     let _guard = lock.lock().await;
     let current =
         load_codex_slot_from(project_root, vm_store, vm_id).map_err(|e| (e.code, e.status))?;
+    let grant = refresh_grant(vm);
+    if grant != refresh_grant(&current.vm) {
+        return Err(("account_changed".into(), 409));
+    }
     let old_acct = vm
         .pointer("/codex/chatgpt_account_id")
         .and_then(Value::as_str)
@@ -764,7 +774,8 @@ async fn refresh_codex_slot_tokens_per_slot(
         user_agent,
     )
     .await?;
-    persist_refreshed_codex_tokens_to(project_root, vm_store, vm2_store, vm_id, &outcome);
+    verify_grant(vm_store, vm_id, &grant)?;
+    persist_refreshed_codex_tokens_to(project_root, vm_store, vm2_store, vm_id, &outcome).await?;
     refresher.record_rotation(vm_id, &outcome.access_token);
     Ok(outcome)
 }
@@ -813,13 +824,28 @@ fn shared_refresh_error(e: &crate::codex_supervisor::CodexKernelOpError) -> (Str
     (e.code.clone(), if e.status == 0 { 502 } else { e.status })
 }
 
-fn persist_refreshed_codex_tokens_to(
+fn verify_grant(
+    store: &vm2_slot::vm_file::VmStore,
+    id: &str,
+    grant: &scheduler_proto::CodexGrant,
+) -> Result<(), (String, u16)> {
+    let vm = store
+        .read(id)
+        .map_err(|_| ("vm_read_failed".into(), 500))?
+        .ok_or_else(|| ("vm_not_found".into(), 404))?;
+    if record_grant(&vm) != *grant {
+        return Err(("account_changed".into(), 409));
+    }
+    Ok(())
+}
+
+async fn persist_refreshed_codex_tokens_to(
     project_root: &Path,
     vm_store: &vm2_slot::vm_file::VmStore,
     vm2_store: Option<&vm2_store::Store>,
     vm_id: &str,
     outcome: &RefreshOutcome,
-) {
+) -> Result<(), (String, u16)> {
     let mut accounts = read_codex_accounts(project_root, vm_id);
     let (jwt_acct, jwt_email, jwt_plan, jwt_until) =
         decode_openai_jwt_claims(&outcome.access_token);
@@ -866,23 +892,19 @@ fn persist_refreshed_codex_tokens_to(
     }
     if let Err(e) = write_codex_accounts(project_root, vm_id, &accounts) {
         tracing::error!(vm_id = %vm_id, error = %e, "persisting refreshed codex tokens failed");
-        return;
+        return Err(("credential_write_failed".into(), 500));
     }
-    mirror_refreshed_codex_metadata_to(vm_store, vm2_store, vm_id, outcome);
+    mirror_refreshed_codex_metadata_to(vm_store, vm2_store, vm_id, outcome).await
 }
 
 /// `vm.codex` mirror of a refreshed credential (expiry, email, account, plan) — the credential
 /// file stays the source of truth; the record is what the panel reads.
-fn mirror_refreshed_codex_metadata(cp: &CpRoutesState, vm_id: &str, outcome: &RefreshOutcome) {
-    mirror_refreshed_codex_metadata_to(&cp.vm_store, Some(&cp.vm2_store), vm_id, outcome);
-}
-
-fn mirror_refreshed_codex_metadata_to(
+async fn mirror_refreshed_codex_metadata_to(
     vm_store: &vm2_slot::vm_file::VmStore,
     vm2_store: Option<&vm2_store::Store>,
     vm_id: &str,
     outcome: &RefreshOutcome,
-) {
+) -> Result<(), (String, u16)> {
     let (jwt_acct, jwt_email, jwt_plan, jwt_until) =
         decode_openai_jwt_claims(&outcome.access_token);
     let (id_acct, id_email, id_plan, id_until) = if outcome.id_token.is_empty() {
@@ -895,7 +917,7 @@ fn mirror_refreshed_codex_metadata_to(
     let plan_type = jwt_plan.or(id_plan);
     let active_until = jwt_until.or(id_until);
     let now_iso = CpRoutesState::now_iso();
-    let _ = vm_store.patch(vm_id, |rec| {
+    vm_store.patch(vm_id, |rec| {
         let mut codex = match rec.get("codex") {
             Some(JsValue::Object(o)) => o.clone(),
             _ => JsObject::new(),
@@ -941,31 +963,22 @@ fn mirror_refreshed_codex_metadata_to(
         rec.set("codex", JsValue::Object(codex));
         rec.set("updated_at", JsValue::String(now_iso.clone()));
         Patch::Mutated
-    });
-    if let Some(vm2_store) = vm2_store
-        && let Ok(handle) = tokio::runtime::Handle::try_current()
-    {
-        let store = vm2_store.clone();
-        let vm_id_owned = vm_id.to_owned();
-        handle.spawn(async move {
-            match store
-                .codex_slot_runtime()
-                .clear_refresh_error(&vm_id_owned, &now_iso)
-                .await
-            {
-                Ok(c) => {
-                    let _ = c.publish(store.cache().as_ref());
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        vm_id = %vm_id_owned,
-                        error = %e,
-                        "codex_slot_runtime.clear_refresh_error failed after metadata mirror"
-                    );
-                }
+    }).map_err(|_|("vm_patch_failed".into(),500))?.ok_or_else(||("vm_not_found".into(),404))?;
+    if let Some(store) = vm2_store {
+        match store
+            .codex_slot_runtime()
+            .clear_refresh_error(vm_id, &now_iso)
+            .await
+        {
+            Ok(c) => {
+                let _ = c.publish(store.cache().as_ref());
             }
-        });
+            Err(e) => {
+                tracing::warn!(vm_id,error=%e,"codex_slot_runtime.clear_refresh_error failed after metadata mirror")
+            }
+        }
     }
+    Ok(())
 }
 
 fn build_quota_headers(
@@ -1606,6 +1619,13 @@ async fn persist_quota_snapshot_and_runtime(
     email: Option<&str>,
     now_ms: i64,
 ) {
+    let lock = cp.codex_per_slot_refresher.slot_lock(vm_id);
+    let _guard = lock.lock().await;
+    let grant = refresh_grant(&slot.vm);
+    if verify_grant(&cp.vm_store, vm_id, &grant).is_err() {
+        tracing::warn!(vm_id, "discarding quota sample without a matching grant");
+        return;
+    }
     let requested_account = (!slot.account_id.is_empty()).then_some(slot.account_id.as_str());
     let mut updated_vm_opt = None;
 
@@ -1674,17 +1694,32 @@ async fn persist_quota_snapshot_and_runtime(
             );
         }
     }
-    crate::codex_cooldown_revalidation::push_persisted_quota_reading(
-        &cp.engine, vm_id, usage, credits, now_ms,
+    let selected = scheduler_proto::CodexGrant {
+        account_key: vm2_schedcfg::codex::resolve_codex_account_session_key(&slot.vm).into(),
+        version: grant.version,
+    };
+    crate::codex_cooldown_revalidation::push_grant_quota_reading(
+        &cp.engine,
+        vm_id,
+        usage,
+        credits,
+        now_ms,
+        Some(&selected),
     );
     cp.notify_topology_resync("openai_quota_updated", &["codex_slot_runtime", "vms"]);
 }
 
-/// The account key (`account_session_key`) of a vm.json record's ChatGPT account.
-pub(crate) fn codex_record_account(rec: &JsObject) -> Option<String> {
-    vm2_schedcfg::codex::codex_chatgpt_account_session_key(&json!({
-        "codex": rec.get("codex").map(to_serde).unwrap_or(Value::Null)
-    }))
+pub(crate) fn refresh_grant(vm: &Value) -> scheduler_proto::CodexGrant {
+    scheduler_proto::CodexGrant {
+        account_key: vm2_schedcfg::codex::codex_chatgpt_account_session_key(vm)
+            .unwrap_or_default()
+            .into(),
+        version: vm2_schedcfg::codex::grant_version(vm),
+    }
+}
+
+pub(crate) fn record_grant(rec: &JsObject) -> scheduler_proto::CodexGrant {
+    refresh_grant(&json!({"codex":rec.get("codex").map(to_serde)}))
 }
 
 /// Check ownership under the same record lock as the mutation. A skipped patch returns the
@@ -1692,12 +1727,12 @@ pub(crate) fn codex_record_account(rec: &JsObject) -> Option<String> {
 pub(crate) fn patch_refresh_for_owner(
     store: &vm2_slot::vm_file::VmStore,
     vm_id: &str,
-    requested: Option<&str>,
+    requested: &scheduler_proto::CodexGrant,
     patch: impl FnOnce(&mut JsObject),
 ) -> bool {
     let mut matched = false;
     let result = store.patch(vm_id, |rec| {
-        if codex_record_account(rec).as_deref() != requested {
+        if record_grant(rec) != *requested {
             return Patch::Skip;
         }
         matched = true;
@@ -1707,13 +1742,20 @@ pub(crate) fn patch_refresh_for_owner(
     if result.is_err() {
         tracing::warn!(vm_id, "Codex refresh error VM record write failed");
     }
-    matched
+    matched && result.is_ok()
 }
 
-async fn mark_refresh_error(cp: &CpRoutesState, vm_id: &str, code: &str, account: Option<&str>) {
+async fn mark_refresh_error(
+    cp: &CpRoutesState,
+    vm_id: &str,
+    code: &str,
+    grant: &scheduler_proto::CodexGrant,
+) {
+    let lock = cp.codex_per_slot_refresher.slot_lock(vm_id);
+    let _guard = lock.lock().await;
     let now_iso = CpRoutesState::now_iso();
     let is_revoked = code == "oauth_revoked";
-    if !patch_refresh_for_owner(&cp.vm_store, vm_id, account, |rec| {
+    if !patch_refresh_for_owner(&cp.vm_store, vm_id, grant, |rec| {
         rec.set("refresh_error", JsValue::String(code.to_owned()));
         let mut codex = match rec.get("codex") {
             Some(JsValue::Object(o)) => o.clone(),
@@ -1747,7 +1789,12 @@ async fn mark_refresh_error(cp: &CpRoutesState, vm_id: &str, code: &str, account
     match cp
         .vm2_store
         .codex_slot_runtime()
-        .set_refresh_error(vm_id, code, &now_iso, account)
+        .set_refresh_error(
+            vm_id,
+            code,
+            &now_iso,
+            scheduler_proto::codex_quota::quota_account(&grant.account_key),
+        )
         .await
     {
         Ok(committed) => {
@@ -1840,7 +1887,7 @@ async fn query_openai_quota_upstream(
         match fetch_pair(slot.access.clone(), slot.account_id.clone()).await {
             Ok(pair) => pair,
             Err(err) if err.code == "upstream_auth" && rotate && !slot.refresh.is_empty() => {
-                let requested = vm2_schedcfg::codex::chatgpt_id_key(Some(&slot.account_id));
+                let requested = refresh_grant(&slot.vm);
                 match refresh_codex_slot_tokens(
                     cp,
                     vm_id,
@@ -1865,7 +1912,7 @@ async fn query_openai_quota_upstream(
                                 | "missing_refresh_token"
                                 | "oauth_revoked"
                         ) {
-                            mark_refresh_error(cp, vm_id, &code, requested.as_deref()).await;
+                            mark_refresh_error(cp, vm_id, &code, &requested).await;
                         }
                         let msg = if code == "oauth_revoked" {
                             "GPT OAuth 凭证已被吊销，需重新授权导入"
@@ -2045,7 +2092,7 @@ async fn openai_quota_reset(
             Err(e) => return e.into_response(),
         };
     if (status == 401 || status == 403) && !slot.refresh.is_empty() {
-        let requested = vm2_schedcfg::codex::chatgpt_id_key(Some(&slot.account_id));
+        let requested = refresh_grant(&slot.vm);
         match refresh_codex_slot_tokens(
             &cp,
             &id,
@@ -2076,7 +2123,7 @@ async fn openai_quota_reset(
                         | "missing_refresh_token"
                         | "oauth_revoked"
                 ) {
-                    mark_refresh_error(&cp, &id, &code, requested.as_deref()).await;
+                    mark_refresh_error(&cp, &id, &code, &requested).await;
                 }
                 let msg = if code == "oauth_revoked" {
                     "GPT OAuth 凭证已被吊销，需重新授权导入"
@@ -3675,8 +3722,8 @@ mod tests {
 
     /// #4663 review P2-2: a refresh that switches the account and carries only the new account
     /// ID leaves neither the nested nor the top-level email (or plan) of the old account.
-    #[test]
-    fn switch_mirror_drops_the_old_top_level_identity() {
+    #[tokio::test]
+    async fn switch_mirror_drops_the_old_top_level_identity() {
         use base64::Engine as _;
         let root = std::env::temp_dir().join(format!("codex-mirror-switch-{}", std::process::id()));
         std::fs::create_dir_all(root.join("vms")).unwrap();
@@ -3704,7 +3751,9 @@ mod tests {
             id_token: String::new(),
             expires_at: 0,
         };
-        mirror_refreshed_codex_metadata_to(&store, None, "vm-test", &outcome);
+        mirror_refreshed_codex_metadata_to(&store, None, "vm-test", &outcome)
+            .await
+            .unwrap();
         let vm = to_serde(&JsValue::Object(store.read("vm-test").unwrap().unwrap()));
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(vm["codex"]["chatgpt_account_id"], "fake-a");

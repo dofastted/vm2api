@@ -1721,6 +1721,7 @@ impl SchedulerPersistenceStore {
             pools,
             nodes,
             gemini_turn_bindings: Default::default(),
+            codex_grant_versions: Default::default(),
             codex_quota: Default::default(),
             anthropic_quota: None,
             credential_health,

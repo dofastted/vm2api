@@ -580,8 +580,16 @@ impl Default for AcquireRequest {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CodexGrant {
+    pub account_key: CompactString,
+    pub version: Option<u64>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SelectedNodeInfo {
+    #[serde(skip)]
+    pub codex_grant: CodexGrant,
     pub node_key: NodeKey,
     pub node_type: NodeType,
     pub node_id: CompactString,

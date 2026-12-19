@@ -4598,19 +4598,19 @@ async fn seat_schema(pg: &TestPg, legacy: Option<&str>) {
     }
     client
         .batch_execute(include_str!(
-            "../../../../migrations/043_scheduler_session_seats.sql"
+            "../../../../migrations/044_scheduler_session_seats.sql"
         ))
         .await
         .unwrap();
     client
         .batch_execute(include_str!(
-            "../../../../migrations/044_scheduler_sticky_callers.sql"
+            "../../../../migrations/045_scheduler_sticky_callers.sql"
         ))
         .await
         .unwrap();
     client
         .batch_execute(include_str!(
-            "../../../../migrations/045_scheduler_stand_in.sql"
+            "../../../../migrations/046_scheduler_stand_in.sql"
         ))
         .await
         .unwrap();

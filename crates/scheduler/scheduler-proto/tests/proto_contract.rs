@@ -226,6 +226,7 @@ fn acquire_response_has_no_fallback_candidates_field() {
         lease_id: CompactString::const_new("ls_1"),
         lease_ttl_ms: 120_000,
         selected_node: SelectedNodeInfo {
+            codex_grant: Default::default(),
             node_key: CompactString::const_new("claude_vm:vm-01"),
             node_type: NodeType::ClaudeVm,
             node_id: CompactString::const_new("vm-01"),

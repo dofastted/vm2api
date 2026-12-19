@@ -1479,9 +1479,9 @@ mod tests {
             .expect("seed sticky binding in an isolated schema");
         client
             .batch_execute(concat!(
-                include_str!("../../../../migrations/043_scheduler_session_seats.sql"),
-                include_str!("../../../../migrations/044_scheduler_sticky_callers.sql"),
-                include_str!("../../../../migrations/045_scheduler_stand_in.sql"),
+                include_str!("../../../../migrations/044_scheduler_session_seats.sql"),
+                include_str!("../../../../migrations/045_scheduler_sticky_callers.sql"),
+                include_str!("../../../../migrations/046_scheduler_stand_in.sql"),
             ))
             .await
             .unwrap();

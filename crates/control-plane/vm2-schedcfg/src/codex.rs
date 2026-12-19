@@ -77,6 +77,11 @@ pub fn resolve_codex_account_session_key(vm: &Value) -> String {
     String::new()
 }
 
+pub fn grant_version(vm: &Value) -> Option<u64> {
+    let version = vm.pointer("/codex/_token_version")?.as_f64()?;
+    (version >= 0.0 && version.fract() == 0.0).then_some(version as u64)
+}
+
 /// `isCodexVm(vm)` (vm/vm-kind.mjs:57).
 pub fn is_codex_vm(vm: &Value) -> bool {
     vm2_sched_helpers::slot::kind::is_codex_vm(&vm2_sched_helpers::slot::json_bridge::from_serde(
