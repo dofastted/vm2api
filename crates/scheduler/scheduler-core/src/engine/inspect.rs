@@ -59,7 +59,7 @@ impl SchedulerEngine {
         account: &str,
         gens: [u64; 5],
         applied: [bool; 5],
-        rev: u64,
+        rev: Option<u64>,
     ) {
         use scheduler_proto::codex_quota::QuotaOrigin;
         let Some(rt) = self.nodes.get(node_key) else {
@@ -71,7 +71,7 @@ impl SchedulerEngine {
         }
         for (i, origin) in st.quota_reading_origin.iter_mut().enumerate() {
             if applied[i] && gens[i] > 0 && *origin == QuotaOrigin::Local(gens[i]) {
-                *origin = QuotaOrigin::Row(rev);
+                *origin = rev.map_or(QuotaOrigin::Copy, QuotaOrigin::Row);
             }
         }
     }

@@ -2076,15 +2076,13 @@ pub(crate) fn ack_committed_codex_event(
     applied: scheduler_proto::codex_quota::Applied,
     rev: u64,
 ) {
-    if let Some(account) = passive_account(ev) {
-        engine.ack_codex_passive(
-            &format!("codex_vm:{}", ev.vm_id),
-            account,
-            ev.passive_gens,
-            applied,
-            rev,
-        );
-    }
+    engine.ack_codex_passive(
+        &format!("codex_vm:{}", ev.vm_id),
+        &ev.account_key,
+        ev.passive_gens,
+        applied,
+        Some(rev),
+    );
 }
 
 #[cfg(test)]
@@ -2347,6 +2345,15 @@ async fn flush_codex_runtime_batch(
                 batch_critical |= ev.critical || credits_changed;
             }
             Err(e) => {
+                // This batch is terminal. Release only its own pending generations
+                // so a later seed can reconcile them without inventing a commit.
+                engine.ack_codex_passive(
+                    &format!("codex_vm:{vm_id}"),
+                    &ev.account_key,
+                    ev.passive_gens,
+                    [true; 5],
+                    None,
+                );
                 warn!(
                     vm_id = %vm_id,
                     error = %e,

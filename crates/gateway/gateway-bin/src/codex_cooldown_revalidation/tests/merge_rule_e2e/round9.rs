@@ -3,6 +3,97 @@ use crate::cp_routes::codex_cred_runtime::tests::late_grant;
 use gateway_upstream::FailoverRunner;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+async fn write_five(
+    engine: &Arc<SchedulerEngine>,
+    pg: Option<&vm2_store::Store>,
+    row: &mut Row,
+    pct: u32,
+) -> Value {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    stream_frame(
+        &mut stream_tap(engine, &tx),
+        json!({"primary":{"window_minutes":300,"used_percent":pct}}),
+    );
+    flush_test_frames(engine, pg, row, drain(&mut rx)).await;
+    committed(pg, row).await
+}
+
+#[tokio::test]
+async fn extra4703_ack_control() {
+    use scheduler_proto::codex_quota::QuotaOrigin;
+    let _guard = PG_SLOT.lock().await;
+    let pg = fresh_database(CLOCK_T0).await;
+    for account in ["fake-b", ""] {
+        let vm = codex_vm_with_account(account);
+        let (engine, _) = boot_standby(&vm, None, CLOCK_T0);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        let mut tap = stream_tap(&engine, &tx);
+        let mut row = None;
+        for pct in [30, 100] {
+            stream_frame(
+                &mut tap,
+                json!({"primary":{"window_minutes":300,"used_percent":pct}}),
+            );
+        }
+        let first = rx.try_recv().unwrap();
+        let second = rx.try_recv().unwrap();
+        flush_test_frames(&engine, pg.as_ref(), &mut row, vec![first.clone()]).await;
+        let old = committed(pg.as_ref(), &mut row).await;
+        seed_scheduler_from_codex_slots(&engine, [(vm, Some(old))], CLOCK_T0 as i64);
+        assert_eq!(
+            engine.codex_quota_origins(NODE_KEY).1[0],
+            QuotaOrigin::Local(2)
+        );
+        flush_test_frames(&engine, pg.as_ref(), &mut row, vec![second]).await;
+        let latest = committed(pg.as_ref(), &mut row).await;
+        crate::wiring::ack_committed_codex_event(&engine, &first, [true; 5], 1);
+        assert_eq!(
+            engine.codex_quota_origins(NODE_KEY).1[0],
+            QuotaOrigin::Row(vm2_schedcfg::codex_quota_record::runtime_revision(&latest))
+        );
+        assert!(gate_reached(&engine));
+    }
+}
+
+#[tokio::test]
+async fn extra4703_lost_ack() {
+    let _guard = PG_SLOT.lock().await;
+    let pg = fresh_database(CLOCK_T0 + 1000).await;
+    let vm = codex_vm_with_account("fake-b");
+    let (engine, clock) = boot_standby(&vm, None, CLOCK_T0);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let mut tap = stream_tap(&engine, &tx);
+    let mut row = None;
+    stream_frame(
+        &mut tap,
+        json!({"secondary":{"window_minutes":10080,"used_percent":40}}),
+    );
+    stream_frame(
+        &mut tap,
+        json!({"primary":{"window_minutes":300,"used_percent":30}}),
+    );
+    flush_test_frames(&engine, pg.as_ref(), &mut row, drain(&mut rx)).await;
+    clock.set(CLOCK_T0 + 1000);
+    stream_frame(
+        &mut tap,
+        json!({"secondary":{"window_minutes":10080,"used_percent":42}}),
+    );
+    flush_test_frames(&engine, pg.as_ref(), &mut row, drain(&mut rx)).await;
+    let first = committed(pg.as_ref(), &mut row).await;
+    assert_eq!(first["used_5h_pct"], 30.0);
+    let other = boot_standby(&vm, None, CLOCK_T0).0;
+    let saved = write_five(&other, pg.as_ref(), &mut row, 100).await;
+    seed_scheduler_from_codex_slots(
+        &engine,
+        [(vm.clone(), Some(saved.clone()))],
+        (CLOCK_T0 + 1000) as i64,
+    );
+    assert_eq!(windows(&engine), (100.0, 42.0));
+    assert!(gate_reached(
+        &boot_standby(&vm, Some(&saved), CLOCK_T0 + 1000).0
+    ));
+}
+
 #[tokio::test]
 async fn extra4703_grant() {
     let _guard = PG_SLOT.lock().await;

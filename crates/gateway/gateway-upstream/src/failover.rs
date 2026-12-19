@@ -565,6 +565,7 @@ impl FailoverRunner {
         let sink = Arc::clone(&cell);
         // Per field (`QuotaField` order): when the stream last sampled it.
         let mut sampled = [None; 5];
+        let mut generations = [0; 5];
         let clock = engine.clone();
         let tap = CodexRateLimitTap::with_delta(
             Box::new(move || clock.now_ms()),
@@ -609,9 +610,11 @@ impl FailoverRunner {
                         delta.quota_reset_5h_at_ms.is_some(),
                         delta.quota_reset_7d_at_ms.is_some(),
                     ];
+                    let installed = frame_gens(&engine, node_key.as_str(), before);
                     for (i, present) in present.into_iter().enumerate() {
                         if present {
                             sampled[i] = Some(now_ms);
+                            generations[i] = installed[i];
                         }
                     }
                     for (id, used, reset) in [("5h", 0, 3), ("7d", 1, 4)] {
@@ -623,7 +626,7 @@ impl FailoverRunner {
                         }
                     }
                     ev.carried = present.map(|p| !p);
-                    ev.passive_gens = frame_gens(&engine, node_key.as_str(), before);
+                    ev.passive_gens = generations;
                     if let (Some(c), Some(at)) = (&mut ev.credits, sampled[2]) {
                         c.fetched_at_ms = at;
                     }
