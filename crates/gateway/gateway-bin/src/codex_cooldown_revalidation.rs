@@ -3239,6 +3239,7 @@ mod tests {
                 "id": "vm-test", "platform": "openai", "status": "running",
                 "codex": {
                     "chatgpt_account_id": "acct-fixture-4",
+                    "extra": { "codex_quota_account": vm2_schedcfg::codex::resolve_codex_account_session_key(&codex_vm_with_account("acct-fixture-4")) },
                     "credits": { "has_credits": true, "unlimited": false,
                                  "fetched_at": iso(CLOCK_T0 + 86_400_000) },
                 },
@@ -3286,6 +3287,7 @@ mod tests {
                 "id": "vm-test", "platform": "openai", "status": "running",
                 "codex": {
                     "chatgpt_account_id": "acct-fixture-5",
+                    "extra": { "codex_quota_account": vm2_schedcfg::codex::resolve_codex_account_session_key(&codex_vm_with_account("acct-fixture-5")) },
                     "credits": { "has_credits": false, "unlimited": false,
                                  "fetched_at": (CLOCK_T0 + 30_000).to_string() },
                 },

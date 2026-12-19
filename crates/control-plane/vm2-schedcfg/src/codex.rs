@@ -556,14 +556,50 @@ fn to_iso(ms: Js<'_>) -> Value {
 /// `mergeCodexRuntimeIntoVm(vm, rt)` (pool/codex-runtime-store.mjs:129): the pure overlay of the
 /// live `codex_slot_runtime` record (see [`build_codex_node`] for its shape) onto a raw record or a
 /// `summarizeVm()` summary. `now` is the clock `buildCodexUsageView` reads (`Date.now()` in Node).
-/// Not a Codex slot, no record: the slot unchanged.
 pub fn merge_codex_runtime_into_vm(vm: &Value, rt: Option<&Value>, now: f64) -> Value {
-    let Some(rt) = rt.filter(|r| truthy(Some(r))) else {
-        return vm.clone();
-    };
     if !truthy(Some(vm)) || !is_codex_vm(vm) {
         return vm.clone();
     }
+    let owner = codex_chatgpt_account_session_key(vm);
+    let disk_extra = vm.pointer("/codex/extra").or_else(|| vm.get("codex_extra"));
+    let disk_key = disk_extra
+        .and_then(|e| e.get(codex_quota_record::ACCOUNT_KEY))
+        .and_then(Value::as_str);
+    let mut filtered;
+    let vm = if owner.is_some() && disk_key != owner.as_deref() {
+        filtered = vm.clone();
+        if let Some(block) = filtered.get_mut("codex").and_then(Value::as_object_mut) {
+            for key in [
+                "extra",
+                "usage",
+                "credits",
+                "reset_credits",
+                "window_history",
+            ] {
+                block.remove(key);
+            }
+        }
+        if let Some(summary) = filtered.as_object_mut() {
+            for key in [
+                "codex_extra",
+                "codex_usage",
+                "codex_credits",
+                "reset_credits",
+                "utilization_5h",
+                "utilization_7d",
+                "reset_5h",
+                "reset_7d",
+            ] {
+                summary.remove(key);
+            }
+        }
+        &filtered
+    } else {
+        vm
+    };
+    let Some(rt) = rt.filter(|r| truthy(Some(r))) else {
+        return vm.clone();
+    };
     let r = Some(rt);
     let v = Some(vm);
     let picked = newest_codex_reading(vm, r, now as u64);
@@ -582,7 +618,11 @@ pub fn merge_codex_runtime_into_vm(vm: &Value, rt: Option<&Value>, now: f64) -> 
         {
             continue;
         }
-        merged_extra.extend(js_spread(Some(source)));
+        merged_extra.extend(
+            js_spread(Some(source))
+                .into_iter()
+                .filter(|(k, _)| !codex_quota_record::is_window_key(k)),
+        );
     }
     if let Some(account) = &picked.account {
         merged_extra.insert(codex_quota_record::ACCOUNT_KEY.into(), json!(account));

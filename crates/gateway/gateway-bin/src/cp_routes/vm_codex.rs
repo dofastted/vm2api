@@ -907,6 +907,14 @@ fn mirror_refreshed_codex_metadata_to(
             codex.set("email", JsValue::String(e.clone()));
         }
         if let Some(ref a) = account_id {
+            if !matches!(codex.get("chatgpt_account_id"), Some(JsValue::String(old)) if old.trim() == a.trim()) {
+                for key in ["extra", "usage", "credits", "reset_credits", "window_history"] {
+                    codex.remove(key);
+                }
+                for key in ["codex_extra", "codex_usage", "codex_credits", "reset_credits"] {
+                    rec.remove(key);
+                }
+            }
             codex.set("chatgpt_account_id", JsValue::String(a.clone()));
         }
         if let Some(ref p) = plan_type {

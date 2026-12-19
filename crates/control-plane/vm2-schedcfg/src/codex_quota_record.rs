@@ -139,10 +139,14 @@ pub fn merge_codex_reading(
     let patch_value = Value::Object(patch.clone());
     let mut incoming = codex_reading_fields(Some(&patch_value), credits);
     incoming.account = account.filter(|a| !a.is_empty()).map(str::to_owned);
-    let switched = matches!(
-        (&held.account, &incoming.account),
-        (Some(a), Some(b)) if a != b
-    );
+    // A pre-marker disk reading has no owner. Assigning the slot's current ID to it
+    // would also assign that account every field missing from its first probe.
+    let switched = incoming.account.is_some() && held.account != incoming.account;
+    let held = if switched {
+        QuotaFields::default()
+    } else {
+        held
+    };
     let (merged, applied) = merge_fields(held, incoming, now_ms, order);
 
     let mut extra = held_extra
@@ -305,13 +309,14 @@ pub fn newest_codex_reading(
         row.account =
             runtime.and_then(|r| crate::codex::chatgpt_account_key(r.get("chatgpt_account_id")));
     }
-    let account = crate::codex::codex_chatgpt_account_session_key(vm);
-    newest_fields(
-        &[&disk, &row],
-        account
-            .as_deref()
-            .or(row.account.as_deref())
-            .or(disk.account.as_deref()),
-        now_ms,
-    )
+    let owner = crate::codex::codex_chatgpt_account_session_key(vm);
+    let account = owner
+        .as_deref()
+        .or(row.account.as_deref())
+        .or(disk.account.as_deref());
+    let sources: Vec<_> = [&disk, &row]
+        .into_iter()
+        .filter(|src| src.account.as_deref() == account)
+        .collect();
+    newest_fields(&sources, account, now_ms)
 }
