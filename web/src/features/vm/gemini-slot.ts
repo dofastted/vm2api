@@ -6,11 +6,11 @@ import {
   geminiHostBlocker,
   geminiUnschedulableLabel,
 } from '@/lib/gemini-account-status'
-import {
-  geminiPayloadIssue,
-  type GeminiEnvironment,
-  type GeminiInventory,
+import type {
+  GeminiEnvironment,
+  GeminiInventory,
 } from '@/features/import/gemini-environments'
+import { geminiPayloadIssue } from '@/features/import/gemini-operations'
 
 function isValidFraction(value: unknown): value is number {
   return (

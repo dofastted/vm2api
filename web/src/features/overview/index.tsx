@@ -27,7 +27,7 @@ import { Card, CardContent } from '@/components/ui/card'
 import { PageHeader } from '@/components/page-header'
 import { QueryGate } from '@/components/query-gate'
 import { meQueryOptions } from '@/features/auth/queries'
-import { geminiInventoryOptions } from '@/features/import/gemini-environments'
+import { geminiInventoryOptions } from '@/features/import/gemini-operations'
 import { ErrorCollectionSummary } from '@/features/overview/error-collection-summary'
 import {
   HealthBar,

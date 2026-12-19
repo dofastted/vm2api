@@ -59,11 +59,13 @@ import {
 import { meQueryOptions } from '@/features/auth/queries'
 import {
   GeminiStartupStatus,
-  geminiInventoryOptions,
-  geminiPayloadIssue,
   type GeminiEnvironment,
 } from '@/features/import/gemini-environments'
-import { geminiResource } from '@/features/import/gemini-operations'
+import {
+  geminiInventoryOptions,
+  geminiPayloadIssue,
+  geminiResource,
+} from '@/features/import/gemini-operations'
 import { buildNodePoolsIndex } from '@/features/pools/node-pool-badges'
 import { schedulerPoolsQueryOptions } from '@/features/pools/queries'
 import { proxiesQueryOptions } from '@/features/proxies/queries'
