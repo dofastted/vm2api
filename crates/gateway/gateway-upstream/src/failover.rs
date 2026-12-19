@@ -534,73 +534,78 @@ impl FailoverRunner {
         let account = codex_node_account_key(&engine, &vm_id);
         // Per field (`QuotaField` order): when the stream last sampled it.
         let mut sampled = [None; 5];
-        let tap = CodexRateLimitTap::with_delta(Box::new(move |headers, merged| {
-            if account != codex_node_account_key(&engine, &vm_id) {
-                return;
-            }
-            let _order = codex_quota_order_lock(&vm_id);
-            let now_ms = engine.now_ms();
-            let before = engine.codex_quota_origins(node_key.as_str()).0;
-            let _ = apply_upstream_response_telemetry(
-                &engine,
-                node_key.clone(),
-                StatusCode::OK,
-                headers,
-                None,
-            );
-            if let Some(hook) = hook.as_ref()
-                && let Some(mut ev) = extract_codex_runtime_persist_event(
-                    &vm_id,
-                    StatusCode::OK,
-                    merged,
-                    None,
-                    now_ms,
-                )
-            {
-                // The write-behind event includes the whole turn so a dropped earlier event
-                // does not lose a window. Only the fields the delta carries (what the node just
-                // took) advance their own sampling clock and can win a same-ms tie in PG; a
-                // utilization and a reset of the same window are dated independently.
-                let delta = crate::quota_headers::parse_codex_ratelimit_headers(headers, now_ms)
-                    .unwrap_or_default();
-                let credits = crate::quota_headers::parse_codex_credits_headers(headers, now_ms);
-                let present = [
-                    delta.quota_util_5h_pct.is_some(),
-                    delta.quota_util_7d_pct.is_some(),
-                    credits.is_some(),
-                    delta.quota_reset_5h_at_ms.is_some(),
-                    delta.quota_reset_7d_at_ms.is_some(),
-                ];
-                for (i, present) in present.into_iter().enumerate() {
-                    if present {
-                        sampled[i] = Some(now_ms);
-                    }
+        let clock = engine.clone();
+        let tap = CodexRateLimitTap::with_delta(
+            Box::new(move || clock.now_ms()),
+            Box::new(move |headers, merged, now_ms| {
+                if account != codex_node_account_key(&engine, &vm_id) {
+                    return;
                 }
-                for (id, used, reset) in [("5h", 0, 3), ("7d", 1, 4)] {
-                    for (suffix, i) in [("sampled_at", used), ("reset_sampled_at", reset)] {
-                        if let Some(at) = sampled[i] {
-                            ev.extra_patch
-                                .insert(format!("codex_{id}_{suffix}"), serde_json::json!(at));
+                let _order = codex_quota_order_lock(&vm_id);
+                let before = engine.codex_quota_origins(node_key.as_str()).0;
+                let _ = apply_upstream_response_telemetry(
+                    &engine,
+                    node_key.clone(),
+                    StatusCode::OK,
+                    headers,
+                    None,
+                );
+                if let Some(hook) = hook.as_ref()
+                    && let Some(mut ev) = extract_codex_runtime_persist_event(
+                        &vm_id,
+                        StatusCode::OK,
+                        merged,
+                        None,
+                        now_ms,
+                    )
+                {
+                    // The write-behind event includes the whole turn so a dropped earlier event
+                    // does not lose a window. Only the fields the delta carries (what the node just
+                    // took) advance their own sampling clock and can win a same-ms tie in PG; a
+                    // utilization and a reset of the same window are dated independently.
+                    let delta =
+                        crate::quota_headers::parse_codex_ratelimit_headers(headers, now_ms)
+                            .unwrap_or_default();
+                    let credits =
+                        crate::quota_headers::parse_codex_credits_headers(headers, now_ms);
+                    let present = [
+                        delta.quota_util_5h_pct.is_some(),
+                        delta.quota_util_7d_pct.is_some(),
+                        credits.is_some(),
+                        delta.quota_reset_5h_at_ms.is_some(),
+                        delta.quota_reset_7d_at_ms.is_some(),
+                    ];
+                    for (i, present) in present.into_iter().enumerate() {
+                        if present {
+                            sampled[i] = Some(now_ms);
                         }
                     }
+                    for (id, used, reset) in [("5h", 0, 3), ("7d", 1, 4)] {
+                        for (suffix, i) in [("sampled_at", used), ("reset_sampled_at", reset)] {
+                            if let Some(at) = sampled[i] {
+                                ev.extra_patch
+                                    .insert(format!("codex_{id}_{suffix}"), serde_json::json!(at));
+                            }
+                        }
+                    }
+                    ev.carried = present.map(|p| !p);
+                    ev.passive_gens = frame_gens(&engine, node_key.as_str(), before);
+                    if let (Some(c), Some(at)) = (&mut ev.credits, sampled[2]) {
+                        c.fetched_at_ms = at;
+                    }
+                    ev.account_key = account.clone();
+                    hook(ev);
                 }
-                ev.carried = present.map(|p| !p);
-                ev.passive_gens = frame_gens(&engine, node_key.as_str(), before);
-                if let (Some(c), Some(at)) = (&mut ev.credits, sampled[2]) {
-                    c.fetched_at_ms = at;
+                let quota = to_scheduler_quota_headers_with_context(merged, None, now_ms);
+                let retry_after_sec = parse_retry_after_sec(merged, now_ms);
+                if quota.is_some() || retry_after_sec.is_some() {
+                    *sink.lock() = Some(FrameQuotaObservation {
+                        quota,
+                        retry_after_sec,
+                    });
                 }
-                ev.account_key = account.clone();
-                hook(ev);
-            }
-            let quota = to_scheduler_quota_headers_with_context(merged, None, now_ms);
-            let retry_after_sec = parse_retry_after_sec(merged, now_ms);
-            if quota.is_some() || retry_after_sec.is_some() {
-                *sink.lock() = Some(FrameQuotaObservation {
-                    quota,
-                    retry_after_sec,
-                });
-            }
-        }));
+            }),
+        );
         (tap, cell)
     }
 

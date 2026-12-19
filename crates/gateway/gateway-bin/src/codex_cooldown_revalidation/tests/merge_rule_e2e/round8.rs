@@ -10,6 +10,9 @@ use std::time::Duration;
 
 const U: u64 = 1_797_667_527_015;
 
+#[path = "round9.rs"]
+mod round9;
+
 async fn fresh_database(now: u64) -> Option<vm2_store::Store> {
     let store = database().await?;
     let _ = store
