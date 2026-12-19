@@ -13,7 +13,6 @@ type AuthState = {
   token: string
   user: string
   me: MeResponse | null
-  sessionVersion: number
   setMe: (me: MeResponse | null) => void
   signIn: (token: string, user: string) => void
   signOut: () => void
@@ -23,7 +22,6 @@ export const useAuthStore = create<AuthState>()((set) => ({
   token: sessionToken(),
   user: storedUser(),
   me: null,
-  sessionVersion: 0,
   setMe: (me) =>
     set({
       me,
@@ -31,22 +29,12 @@ export const useAuthStore = create<AuthState>()((set) => ({
     }),
   signIn: (token, user) => {
     setSession(token, user)
-    set((state) => ({
-      token,
-      user,
-      me: null,
-      sessionVersion: state.sessionVersion + 1,
-    }))
+    set({ token, user, me: null })
   },
   signOut: () => {
     logoutRequest()
     clearSession()
-    set((state) => ({
-      token: '',
-      user: '',
-      me: null,
-      sessionVersion: state.sessionVersion + 1,
-    }))
+    set({ token: '', user: '', me: null })
   },
 }))
 

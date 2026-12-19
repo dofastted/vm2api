@@ -44,7 +44,7 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
       }
       if (
         key[0] === 'panel' &&
-        key[1] === 'usage-logs' &&
+        key[1] === 'statistics' &&
         key[2] === 'overview'
       ) {
         return statsTestState.overviewLoading
@@ -140,14 +140,14 @@ describe('statistics concurrent queries with me (§4.6 ④)', () => {
     ).toBe(true)
     expect(
       statsTestState.capturedKeys.some(
-        (k) => k[0] === 'panel' && k[1] === 'usage-logs' && k[2] === 'overview'
+        (k) => k[0] === 'panel' && k[1] === 'statistics' && k[2] === 'overview'
       )
     ).toBe(true)
     expect(
       statsTestState.capturedKeys.some(
         (k) =>
           k[0] === 'panel' &&
-          k[1] === 'usage-logs' &&
+          k[1] === 'statistics' &&
           k[2] === 'active-sessions'
       )
     ).toBe(true)

@@ -9,6 +9,7 @@ import {
   panelFetch,
 } from './api'
 import {
+  clearSession,
   hasSession,
   onPanelSessionExpired,
   sessionToken,
@@ -95,6 +96,81 @@ describe('panelFetch 401', () => {
     expect(res.status).toBe(401)
     expect(hasSession()).toBe(true)
     expect(expired).not.toHaveBeenCalled()
+  })
+
+  it('ignores a late 401 from a previous session so it does not sign out the active session', async () => {
+    const expired = vi.fn()
+    const unsubscribe = onPanelSessionExpired(expired)
+    let resolveLateWrite!: (res: Response) => void
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveLateWrite = resolve
+          })
+      )
+    )
+
+    try {
+      // Session A starts a write request
+      const inflight = panelFetch('/api/panel/vms/v1', {
+        method: 'PATCH',
+        body: JSON.stringify({ weight: 20 }),
+      })
+
+      // Before it responds, Session A logs out and Session B logs in
+      clearSession()
+      setSession('kin-panel-session-b', 'bob')
+
+      // Session A's late write returns 401
+      resolveLateWrite(new Response('{}', { status: 401 }))
+      const res = await inflight
+
+      expect(res.status).toBe(401)
+      expect(hasSession()).toBe(true)
+      expect(sessionToken()).toBe('kin-panel-session-b')
+      expect(expired).not.toHaveBeenCalled()
+    } finally {
+      unsubscribe()
+    }
+  })
+
+  it('aborts a late 401 in api() when session changed without signing out the active session', async () => {
+    const expired = vi.fn()
+    const unsubscribe = onPanelSessionExpired(expired)
+    let resolveLateWrite!: (res: Response) => void
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveLateWrite = resolve
+          })
+      )
+    )
+
+    try {
+      const inflight = api('/api/panel/vms/v1', {
+        method: 'PATCH',
+        body: JSON.stringify({ weight: 20 }),
+      })
+
+      clearSession()
+      setSession('kin-panel-session-b', 'bob')
+
+      resolveLateWrite(new Response('{}', { status: 401 }))
+      await expect(inflight).rejects.toMatchObject({
+        name: 'AbortError',
+        message: 'Session changed',
+      })
+
+      expect(hasSession()).toBe(true)
+      expect(sessionToken()).toBe('kin-panel-session-b')
+      expect(expired).not.toHaveBeenCalled()
+    } finally {
+      unsubscribe()
+    }
   })
 })
 

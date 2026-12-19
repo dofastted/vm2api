@@ -185,17 +185,30 @@ function isPanelApiPath(path: string): boolean {
   return path.startsWith('/api/panel/') && path !== '/api/panel/login'
 }
 
-export async function panelFetch(
+async function fetchPanelWithStamp(
   path: string,
   opts: RequestInit = {}
-): Promise<Response> {
+): Promise<{ res: Response; staleSession: boolean; stamp: string }> {
   const url = `${apiBase() || ''}${path}`
+  const stamp = readSessionStamp()
   const res = await fetch(url, {
     ...opts,
     credentials: 'include',
     headers: buildRequestHeaders(authHeaders(), opts.headers, opts.body),
   })
-  if (res.status === 401 && isPanelApiPath(path)) expirePanelSession()
+  const panelPath = isPanelApiPath(path)
+  const staleSession = panelPath && readSessionStamp() !== stamp
+  if (res.status === 401 && panelPath && !staleSession) {
+    expirePanelSession()
+  }
+  return { res, staleSession, stamp }
+}
+
+export async function panelFetch(
+  path: string,
+  opts: RequestInit = {}
+): Promise<Response> {
+  const { res } = await fetchPanelWithStamp(path, opts)
   return res
 }
 
@@ -204,9 +217,11 @@ export async function api<T = unknown>(
   opts: RequestInit = {}
 ): Promise<T> {
   if (!hasSession()) throw new ApiError('未登录', 401)
-  const stamp = readSessionStamp()
-  const res = await panelFetch(path, opts)
+  const { res, staleSession, stamp } = await fetchPanelWithStamp(path, opts)
   const json = (await res.json().catch(() => ({}))) as Json
+  if (staleSession) {
+    throw new DOMException('Session changed', 'AbortError')
+  }
   if (res.status === 401) {
     throw apiErrorFrom(json, res.status, '登录已过期')
   }

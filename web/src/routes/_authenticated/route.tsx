@@ -80,13 +80,14 @@ function Authenticated() {
   const isAdmin = meQuery.data?.role === 'admin'
   const setMe = useAuthStore((s) => s.setMe)
   const signOut = useAuthStore((s) => s.signOut)
-  const sessionVersion = useAuthStore((s) => s.sessionVersion ?? 0)
   useEffect(() => {
     if (meQuery.data) setMe(meQuery.data)
   }, [meQuery.data, setMe])
   useEffect(() => {
     if (meQuery.error instanceof ApiError && meQuery.error.status === 401) {
-      signOut()
+      if (hasSession()) {
+        signOut()
+      }
       void resetPanelQuerySession(queryClient)
       navigate({ to: '/login' })
     }
@@ -96,7 +97,6 @@ function Authenticated() {
   }
   return (
     <AuthenticatedLayout
-      key={sessionVersion}
       headerActions={
         onKernelPage ? null : (
           <FleetActions
