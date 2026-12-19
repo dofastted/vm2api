@@ -51,10 +51,11 @@ pub fn codex_chatgpt_account_session_key(vm: &Value) -> Option<String> {
 }
 
 pub(crate) fn chatgpt_account_key(id: Option<&Value>) -> Option<String> {
-    let id = id
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?;
+    chatgpt_id_key(id.and_then(Value::as_str))
+}
+
+pub(crate) fn chatgpt_id_key(id: Option<&str>) -> Option<String> {
+    let id = id.map(str::trim).filter(|s| !s.is_empty())?;
     use sha2::{Digest, Sha256};
     Some(format!("openai:{:x}", Sha256::digest(id.as_bytes())))
 }
@@ -582,6 +583,154 @@ fn to_iso(ms: Js<'_>) -> Value {
     iso_millis(x.min(8.64e15)).map_or(Value::Null, Value::String)
 }
 
+/// Backfill top-level `codex_slot_runtime` SQL columns (`reset_7d_at`, `used_7d_pct`, `reset_5h_at`,
+/// `used_5h_pct`, `limited_until_ms`, `usage_updated_at`) into an `extra` map even when `extra_json`
+/// already contains explicit `null` `codex_primary_*`/`codex_secondary_*` keys or only one window
+/// (e.g. a 5h passive header without 7d).
+pub fn backfill_codex_runtime_extra(
+    rt: &Value,
+    fallback_extra: Option<&Value>,
+) -> Map<String, Value> {
+    let r = Some(rt);
+    let rt_extra = prop(r, "extra");
+    let has_sql_window_fields = !is_nullish(prop(r, "reset_7d_at"))
+        || !is_nullish(prop(r, "reset_5h_at"))
+        || !is_nullish(prop(r, "used_7d_pct"))
+        || !is_nullish(prop(r, "used_5h_pct"));
+    let has_authoritative_usage = !is_nullish(prop(r, "usage_updated_at"))
+        || (truthy(rt_extra) && !js_spread(rt_extra).is_empty())
+        || has_sql_window_fields;
+    let mut merged_extra = if has_authoritative_usage {
+        js_spread(rt_extra.filter(|x| truthy(Some(x))))
+    } else {
+        js_spread(fallback_extra.filter(|x| truthy(Some(x))))
+    };
+
+    let existing_limits = normalize_codex_limits(&extra_to_codex_snapshot(Some(&Value::Object(
+        merged_extra.clone(),
+    ))));
+    #[allow(clippy::too_many_arguments)]
+    let backfill_window = |extra: &mut Map<String, Value>,
+                           target_id: &str,
+                           target_mins: f64,
+                           preferred_role: &str,
+                           alt_role: &str,
+                           legacy_prefix: &str,
+                           sql_reset: Js<'_>,
+                           sql_used: Js<'_>,
+                           has_reset: bool,
+                           has_used: bool|
+     -> bool {
+        let need_reset = !is_nullish(sql_reset) && !has_reset;
+        let need_used = !is_nullish(sql_used) && !has_used;
+        if !need_reset && !need_used {
+            return false;
+        }
+        let role_id = |m: &Map<String, Value>, role: &str| {
+            codex_window_id_from_minutes(int_of(m.get(&format!("codex_{role}_window_minutes"))))
+        };
+        let role_empty = |m: &Map<String, Value>, role: &str| {
+            let mins = int_of(m.get(&format!("codex_{role}_window_minutes")));
+            let used = num_of(m.get(&format!("codex_{role}_used_percent")));
+            let reset_at = truthy_or_null(m.get(&format!("codex_{role}_reset_at")));
+            let reset_after = int_of(m.get(&format!("codex_{role}_reset_after_seconds")));
+            mins.is_none() && used.is_none() && reset_at.is_null() && reset_after.is_none()
+        };
+        let target_role = if role_id(extra, preferred_role).as_deref() == Some(target_id) {
+            Some(preferred_role)
+        } else if role_id(extra, alt_role).as_deref() == Some(target_id) {
+            Some(alt_role)
+        } else if role_empty(extra, preferred_role) {
+            Some(preferred_role)
+        } else if role_empty(extra, alt_role) {
+            Some(alt_role)
+        } else {
+            None
+        };
+        let mut changed = false;
+        if let Some(role) = target_role {
+            let mins_key = format!("codex_{role}_window_minutes");
+            if int_of(extra.get(&mins_key)).is_none() {
+                js_set(extra, &mins_key, n(target_mins));
+            }
+            if need_reset {
+                if let Some(v) = sql_reset {
+                    js_set(extra, &format!("codex_{role}_reset_at"), v.clone());
+                    changed = true;
+                }
+            }
+            if need_used {
+                if let Some(v) = sql_used {
+                    js_set(extra, &format!("codex_{role}_used_percent"), v.clone());
+                    changed = true;
+                }
+            }
+        }
+        if need_reset && !truthy(extra.get(&format!("{legacy_prefix}_reset_at"))) {
+            if let Some(v) = sql_reset {
+                js_set(extra, &format!("{legacy_prefix}_reset_at"), v.clone());
+                changed = true;
+            }
+        }
+        if need_used && is_nullish(extra.get(&format!("{legacy_prefix}_used_percent"))) {
+            if let Some(v) = sql_used {
+                js_set(extra, &format!("{legacy_prefix}_used_percent"), v.clone());
+                changed = true;
+            }
+        }
+        changed
+    };
+
+    let mut backfilled = false;
+    if backfill_window(
+        &mut merged_extra,
+        "7d",
+        10080.0,
+        "primary",
+        "secondary",
+        "codex_7d",
+        prop(r, "reset_7d_at"),
+        prop(r, "used_7d_pct"),
+        truthy(prop(Some(&existing_limits), "reset_7d_at")),
+        !is_nullish(prop(Some(&existing_limits), "used_7d_percent")),
+    ) {
+        backfilled = true;
+    }
+    if backfill_window(
+        &mut merged_extra,
+        "5h",
+        300.0,
+        "secondary",
+        "primary",
+        "codex_5h",
+        prop(r, "reset_5h_at"),
+        prop(r, "used_5h_pct"),
+        truthy(prop(Some(&existing_limits), "reset_5h_at")),
+        !is_nullish(prop(Some(&existing_limits), "used_5h_percent")),
+    ) {
+        backfilled = true;
+    }
+    if backfilled
+        && !truthy(merged_extra.get("codex_usage_updated_at"))
+        && !truthy(merged_extra.get("updated_at"))
+    {
+        if let Some(ts) = crate::js::or(prop(r, "usage_updated_at"), prop(r, "updated_at"))
+            .filter(|v| truthy(Some(v)))
+        {
+            js_set(&mut merged_extra, "codex_usage_updated_at", ts.clone());
+        }
+    }
+    if !is_nullish(prop(r, "limited_until_ms")) && !truthy(merged_extra.get("codex_limited_until"))
+    {
+        js_set(
+            &mut merged_extra,
+            "codex_limited_until",
+            to_iso(prop(r, "limited_until_ms")),
+        );
+    }
+    merged_extra
+}
+
 /// `mergeCodexRuntimeIntoVm(vm, rt)` (pool/codex-runtime-store.mjs:129): the pure overlay of the
 /// live `codex_slot_runtime` record (see [`build_codex_node`] for its shape) onto a raw record or a
 /// `summarizeVm()` summary. `now` is the clock `buildCodexUsageView` reads (`Date.now()` in Node).
@@ -629,9 +778,25 @@ pub fn merge_codex_runtime_into_vm(vm: &Value, rt: Option<&Value>, now: f64) -> 
     let Some(rt) = rt.filter(|r| truthy(Some(r))) else {
         return vm.clone();
     };
-    let r = Some(rt);
+    // Rows written before the switch fix may contain B's marked quota alongside A's
+    // identity. Keep the individually attributed quota, never A's metadata or limits.
+    let r = Some(rt).filter(|row| {
+        codex_quota_record::runtime_metadata_matches(
+            owner.as_deref(),
+            row.get("extra"),
+            row.get("chatgpt_account_id").and_then(Value::as_str),
+        )
+    });
+    if r.is_none()
+        && rt
+            .pointer("/extra/codex_quota_account")
+            .and_then(Value::as_str)
+            != owner.as_deref()
+    {
+        return vm.clone();
+    }
     let v = Some(vm);
-    let picked = newest_codex_reading(vm, r, now as u64);
+    let picked = newest_codex_reading(vm, Some(rt), now as u64);
     let mut merged_extra = Map::new();
     for source in [
         path(v, &["codex", "extra"]).or_else(|| prop(v, "codex_extra")),
@@ -729,7 +894,7 @@ pub fn merge_codex_runtime_into_vm(vm: &Value, rt: Option<&Value>, now: f64) -> 
             next_codex.get("refresh_error_at"),
         ));
         js_set(&mut next_codex, "refresh_error_at", at);
-    } else {
+    } else if r.is_some() {
         js_delete(&mut next, "refresh_error");
         js_delete(&mut next_codex, "refresh_error");
         js_delete(&mut next_codex, "refresh_error_at");
@@ -747,7 +912,7 @@ pub fn merge_codex_runtime_into_vm(vm: &Value, rt: Option<&Value>, now: f64) -> 
                 Some(x) => js_set(m, "temp_unschedulable_reason", x.clone()),
                 None => js_delete(m, "temp_unschedulable_reason"),
             }
-        } else {
+        } else if r.is_some() {
             js_delete(m, "temp_unschedulable_until");
             js_delete(m, "temp_unschedulable_reason");
         }
@@ -928,17 +1093,36 @@ fn extra_from_summary(vm: &Value) -> Value {
     })
 }
 
-/// `quotaReset7dAt(vm)` (codex-slot-pool.mjs:102).
-fn quota_reset_7d_at(vm: &Value) -> Option<f64> {
+/// `quotaReset7dAt(vm)` (codex-slot-pool.mjs:102): prefers the first valid future (`> now`)
+/// candidate across normalized limits, summary fields, and usage views (accepting ISO strings and
+/// numeric epoch timestamps) so a stale expired `vm.reset_7d` cannot shadow a fresher `codex_usage`.
+fn quota_reset_7d_at(vm: &Value, now: f64) -> Option<f64> {
+    let v = Some(vm);
     let limits = normalize_codex_limits(&extra_to_codex_snapshot(Some(&extra_from_summary(vm))));
-    let src = crate::js::or(
+    let candidates = [
         prop(Some(&limits), "reset_7d_at"),
-        prop(Some(vm), "reset_7d"),
-    );
-    if !truthy(src) {
-        return None;
+        prop(v, "reset_7d"),
+        path(v, &["codex_usage", "limits", "reset_7d_at"]),
+        path(v, &["codex_usage", "quota", "reset_7d"]),
+        path(v, &["codex", "usage", "limits", "reset_7d_at"]),
+        path(v, &["codex", "usage", "quota", "reset_7d"]),
+    ];
+    let mut fallback: Option<f64> = None;
+    for cand in candidates {
+        if is_nullish(cand) {
+            continue;
+        }
+        let ms = parse_reset_ms(cand);
+        if ms.is_finite() && ms > 0.0 {
+            if ms > now {
+                return Some(ms);
+            }
+            if fallback.is_none() {
+                fallback = Some(ms);
+            }
+        }
     }
-    date_parse(&to_js_string(src)).filter(|ms| ms.is_finite())
+    fallback
 }
 
 /// `codexScheduleLevel(vm, now, undefined, { resetPriority, fallbackResetAt })`
@@ -950,7 +1134,7 @@ pub fn codex_schedule_level(
     reset_priority: bool,
     fallback_reset_at: Option<f64>,
 ) -> (f64, bool) {
-    let local = quota_reset_7d_at(vm);
+    let local = quota_reset_7d_at(vm, now);
     let reset = match local {
         Some(l) if l > now => n(l),
         _ => match fallback_reset_at {
@@ -1963,5 +2147,164 @@ mod codex_credits_tests {
                 "telemetry: {status}"
             );
         }
+    }
+
+    #[test]
+    fn codex_sql_reset_7d_backfills_extra_and_drives_auto_weight_tier() {
+        let now = 1_800_000_000_000.0;
+        let reset_7d =
+            vm2_core::jscompat_local::time::iso_millis(now + 2.5 * 86_400_000.0).unwrap();
+        let reset_5h = vm2_core::jscompat_local::time::iso_millis(now + 3.0 * 3_600_000.0).unwrap();
+        let vm = json!({
+            "id": "cx-auto-sql",
+            "platform": "openai",
+            "codex_kernel": true,
+            "status": "running",
+            "schedulable": true
+        });
+        // Empty extra JSON, only top-level SQL columns populated.
+        let rt = json!({
+            "vm_id": "cx-auto-sql",
+            "extra": {},
+            "used_5h_pct": 25.0,
+            "used_7d_pct": 40.0,
+            "reset_5h_at": reset_5h,
+            "reset_7d_at": reset_7d
+        });
+        let input = crate::TopologyInput::default();
+        let routing_js = vm2_sched_helpers::slot::json_bridge::from_serde(&input.routing);
+        let mut ctx = SlotCtx {
+            routing: &input.routing,
+            routing_js: &routing_js,
+            env: &input.slot_env,
+            project_root: &input.project_root,
+            process_arch: "x86_64",
+            manifest_fs: input.manifest_fs.as_ref(),
+            health: None,
+            now,
+            reset_priority: true,
+            default_vm_conc: 4.0,
+            default_vm_rpm: None,
+            default_primary_sessions: None,
+            default_subagents: None,
+        };
+        let out = build_codex_node(&vm, Some(&rt), 0, None, None, &ctx).expect("codex node");
+        // 2.5 days -> full_days = 2 -> tier = 7 - 2 = 5.
+        assert_eq!(out.node["weight_tier_mode"], json!("auto7d_reset"));
+        assert_eq!(out.node["weight_tier"], json!(5));
+        assert_eq!(out.node["auto_weight_tier"], json!(5));
+
+        ctx.reset_priority = false;
+        let off = build_codex_node(&vm, Some(&rt), 0, None, None, &ctx).expect("codex node off");
+        assert_eq!(off.node["weight_tier_mode"], json!("manual"));
+        assert_eq!(off.node["weight_tier"], json!(1));
+        assert_eq!(off.node["auto_weight_tier"], Value::Null);
+    }
+
+    #[test]
+    fn codex_sql_reset_7d_backfills_even_when_extra_has_null_or_5h_only_primary_keys() {
+        let now = 1_800_000_000_000.0;
+        let reset_7d =
+            vm2_core::jscompat_local::time::iso_millis(now + 2.5 * 86_400_000.0).unwrap();
+        let reset_5h = vm2_core::jscompat_local::time::iso_millis(now + 3.0 * 3_600_000.0).unwrap();
+        let vm = json!({
+            "id": "cx-partial-extra",
+            "platform": "openai",
+            "codex_kernel": true,
+            "status": "running",
+            "schedulable": true
+        });
+        let input = crate::TopologyInput::default();
+        let routing_js = vm2_sched_helpers::slot::json_bridge::from_serde(&input.routing);
+        let ctx = SlotCtx {
+            routing: &input.routing,
+            routing_js: &routing_js,
+            env: &input.slot_env,
+            project_root: &input.project_root,
+            process_arch: "x86_64",
+            manifest_fs: input.manifest_fs.as_ref(),
+            health: None,
+            now,
+            reset_priority: true,
+            default_vm_conc: 4.0,
+            default_vm_rpm: None,
+            default_primary_sessions: None,
+            default_subagents: None,
+        };
+
+        // Case A: explicit null primary/secondary keys (exact shape from build_extra_and_usage).
+        let rt_nulls = json!({
+            "vm_id": "cx-partial-extra",
+            "extra": {
+                "codex_primary_used_percent": null,
+                "codex_primary_reset_at": null,
+                "codex_primary_window_minutes": null,
+                "codex_secondary_used_percent": null,
+                "codex_secondary_reset_at": null,
+                "codex_secondary_window_minutes": null
+            },
+            "used_7d_pct": 42.0,
+            "reset_7d_at": reset_7d,
+            "usage_updated_at": vm2_core::jscompat_local::time::iso_millis(now - 10_000.0).unwrap()
+        });
+        let out_nulls =
+            build_codex_node(&vm, Some(&rt_nulls), 0, None, None, &ctx).expect("node nulls");
+        assert_eq!(out_nulls.node["weight_tier_mode"], json!("auto7d_reset"));
+        assert_eq!(out_nulls.node["weight_tier"], json!(5));
+        assert_eq!(out_nulls.node["auto_weight_tier"], json!(5));
+
+        // Case B: 5h-only primary in extra + 7d in SQL columns (must preserve BOTH windows!).
+        let rt_5h_only = json!({
+            "vm_id": "cx-partial-extra",
+            "extra": {
+                "codex_primary_window_minutes": 300,
+                "codex_primary_used_percent": 18.0,
+                "codex_primary_reset_at": reset_5h,
+                "codex_secondary_used_percent": null,
+                "codex_secondary_reset_at": null,
+                "codex_secondary_window_minutes": null
+            },
+            "used_7d_pct": 42.0,
+            "reset_7d_at": reset_7d
+        });
+        let merged = merge_codex_runtime_into_vm(&vm, Some(&rt_5h_only), now);
+        assert_eq!(
+            merged.pointer("/codex/usage/limits/used_5h_percent"),
+            Some(&json!(18))
+        );
+        assert_eq!(
+            merged.pointer("/codex/usage/limits/reset_5h_at"),
+            Some(&json!(reset_5h))
+        );
+        assert_eq!(
+            merged.pointer("/codex/usage/limits/used_7d_percent"),
+            Some(&json!(42))
+        );
+        assert_eq!(
+            merged.pointer("/codex/usage/limits/reset_7d_at"),
+            Some(&json!(reset_7d))
+        );
+        let out_5h =
+            build_codex_node(&vm, Some(&rt_5h_only), 0, None, None, &ctx).expect("node 5h");
+        assert_eq!(out_5h.node["weight_tier"], json!(5));
+
+        // Case C: stale expired vm.reset_7d does NOT shadow fresh codex.usage.limits.reset_7d_at.
+        let expired = vm2_core::jscompat_local::time::iso_millis(now - 3_600_000.0).unwrap();
+        let vm_stale = json!({
+            "id": "cx-stale",
+            "platform": "openai",
+            "codex_kernel": true,
+            "reset_7d": expired,
+            "codex": {
+                "usage": {
+                    "limits": {
+                        "reset_7d_at": reset_7d
+                    }
+                }
+            }
+        });
+        let (lvl, auto) = codex_schedule_level(&vm_stale, now, true, None);
+        assert!(auto);
+        assert_eq!(lvl, 5.0);
     }
 }

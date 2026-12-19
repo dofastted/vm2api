@@ -602,10 +602,43 @@ fn canonicalize_gemini_catalog_lookup(raw: &str) -> String {
     }
 }
 
+fn is_codex_image_model(model_id: &str) -> bool {
+    gateway_ir::canonical_image_tool_model(model_id).is_some()
+        || model_id
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("gpt-image-")
+}
+
+fn is_gemini_catalog_model(model_id: &str) -> bool {
+    let lower = model_id.trim().to_ascii_lowercase();
+    lower.starts_with("gemini-")
+        || lower.starts_with("anti-claude-")
+        || (lower.starts_with("ag-") && !lower.starts_with("ag-claude-"))
+        || lower.starts_with("nano-banana-")
+}
+
+fn is_claude_catalog_model(model_id: &str) -> bool {
+    let lower = model_id.trim().to_ascii_lowercase();
+    lower == "auto" || lower.starts_with("claude-")
+}
+
+fn is_openai_catalog_model(model_id: &str) -> bool {
+    let lower = model_id.trim().to_ascii_lowercase();
+    lower.starts_with("gpt-")
+        || lower.starts_with("chatgpt-")
+        || lower == "codex"
+        || lower.starts_with("codex-")
+        || lower.starts_with("o1")
+        || lower.starts_with("o3")
+        || lower.starts_with("o4")
+}
+
 fn node_serves_model(node: &scheduler_proto::BackendNodeConfig, model_id: &str) -> bool {
     if !node.enabled {
         return false;
     }
+    let has_explicit_models = !node.model_allowlist.is_empty() || !node.supported_models.is_empty();
     if !node.model_allowlist.is_empty()
         && !model_allowed_by_pattern_list(&node.model_allowlist, model_id)
     {
@@ -618,40 +651,58 @@ fn node_serves_model(node: &scheduler_proto::BackendNodeConfig, model_id: &str) 
     }
     let lower = model_id.to_ascii_lowercase();
     match node.node_type {
-        NodeType::ClaudeVm => lower == "auto" || lower.starts_with("claude-"),
+        NodeType::ClaudeVm => is_claude_catalog_model(&lower),
         NodeType::CodexVm => {
-            lower.starts_with("gpt-")
-                || lower.starts_with("codex-")
-                || lower.starts_with("o1")
-                || lower.starts_with("o3")
-                || lower.starts_with("o4")
+            if is_codex_image_model(&lower)
+                && node
+                    .plan_tier
+                    .as_deref()
+                    .is_some_and(|t| t.eq_ignore_ascii_case("free"))
+            {
+                return false;
+            }
+            is_openai_catalog_model(&lower)
         }
-        NodeType::GeminiEnv => {
-            lower.starts_with("gemini-")
-                || lower.starts_with("anti-claude-")
-                || (lower.starts_with("ag-") && !lower.starts_with("ag-claude-"))
-                || lower.starts_with("nano-banana-")
-        }
+        NodeType::GeminiEnv => is_gemini_catalog_model(&lower),
         NodeType::ApiEndpoint => {
+            if has_explicit_models {
+                return true;
+            }
             let bare = lower
                 .split('/')
                 .rfind(|s| !s.is_empty())
                 .unwrap_or(lower.as_str());
             let proto = node.protocol.as_deref().unwrap_or("anthropic");
             if proto.eq_ignore_ascii_case("anthropic") {
-                bare == "auto" || bare.starts_with("claude-")
+                is_claude_catalog_model(bare)
             } else if proto.eq_ignore_ascii_case("openai") {
-                bare.starts_with("gpt-") || bare.starts_with("codex-")
+                is_openai_catalog_model(bare)
             } else if proto.eq_ignore_ascii_case("gemini") {
-                bare.starts_with("gemini-")
-                    || bare.starts_with("anti-claude-")
-                    || (bare.starts_with("ag-") && !bare.starts_with("ag-claude-"))
-                    || bare.starts_with("nano-banana-")
+                is_gemini_catalog_model(bare)
             } else {
                 true
             }
         }
     }
+}
+
+fn resolve_pinned_vm_nodes<'a>(
+    pins: &[CompactString],
+    nodes: &'a [scheduler_proto::BackendNodeConfig],
+) -> Option<Vec<&'a scheduler_proto::BackendNodeConfig>> {
+    if pins.is_empty() {
+        return None;
+    }
+    let mut resolved = Vec::with_capacity(pins.len());
+    for pin in pins {
+        let raw = pin.as_str().trim();
+        let hit = nodes.iter().find(|n| {
+            matches!(n.node_type, NodeType::ClaudeVm | NodeType::CodexVm)
+                && (n.node_key.as_str() == raw || n.node_id.as_str() == raw)
+        })?;
+        resolved.push(hit);
+    }
+    Some(resolved)
 }
 
 pub(super) fn resolve_pool_for_models_or_usage<'a>(
@@ -1036,26 +1087,116 @@ pub async fn handle_models_route(
         }
     };
 
+    let pool_has_api_endpoints = pool_bound
+        && bound_pool.is_some_and(|p| {
+            p.members
+                .iter()
+                .any(|m| m.enabled && m.node_type == NodeType::ApiEndpoint)
+        });
+    let pool_grants_gemini = pool_bound
+        && bound_pool.is_some_and(|p| {
+            p.members.iter().any(|m| {
+                m.enabled
+                    && (m.node_type == NodeType::GeminiEnv
+                        || (m.node_type == NodeType::ApiEndpoint
+                            && snap
+                                .raw
+                                .nodes
+                                .iter()
+                                .find(|n| n.node_key == m.node_key)
+                                .and_then(|n| n.protocol.as_deref())
+                                .is_some_and(|pr| pr.eq_ignore_ascii_case("gemini"))))
+            })
+        });
+
     if is_gemini_sessions {
-        for m in gemini_models {
-            push_unique(m);
+        for m in &gemini_models {
+            push_unique(m.clone());
         }
-    } else if backend_api {
-        let api_items = build_api_endpoints_catalog(
-            &dp.fleet_store.list_api_endpoints(),
-            group_type,
-            endpoint_pins.as_deref(),
-            &claude_models,
-            &gpt_public_models,
-            &gemini_models,
-            api_force_prefix,
-        );
-        for m in api_items {
-            push_unique(m);
+    } else if backend_api && !pool_bound {
+        let ep_group = if is_v1beta {
+            if api_key.is_master_session() || group_type == "all" || group_type == "gemini" {
+                "gemini"
+            } else {
+                "__none__"
+            }
+        } else {
+            group_type
+        };
+        if ep_group != "__none__" {
+            let api_items = build_api_endpoints_catalog(
+                &dp.fleet_store.list_api_endpoints(),
+                ep_group,
+                endpoint_pins.as_deref(),
+                &claude_models,
+                &gpt_public_models,
+                &gemini_models,
+                api_force_prefix,
+            );
+            for m in api_items {
+                push_unique(m);
+            }
         }
-    } else if is_v1beta || group_type == "gemini" {
-        for m in gemini_models {
-            push_unique(m);
+    } else if is_v1beta {
+        let can_use_gemini = api_key.is_master_session()
+            || pool_grants_gemini
+            || (!pool_bound && matches!(group_type, "all" | "gemini"));
+        if can_use_gemini {
+            for m in &gemini_models {
+                push_unique(m.clone());
+            }
+            if backend_all || pool_has_api_endpoints {
+                let api_items = build_api_endpoints_catalog(
+                    &dp.fleet_store.list_api_endpoints(),
+                    "gemini",
+                    if pool_bound {
+                        None
+                    } else {
+                        endpoint_pins.as_deref()
+                    },
+                    &claude_models,
+                    &gpt_public_models,
+                    &gemini_models,
+                    api_force_prefix,
+                );
+                for m in api_items {
+                    push_unique(m);
+                }
+            }
+        }
+    } else if pool_bound {
+        // Pool-bound keys authorize via resolved pool membership (aligned with pre_dispatch.rs);
+        // start from the full candidate set so stale group_type never masks pool members, then
+        // `filterModelsForPoolAccess` below retains only models served by enabled pool members.
+        for m in &gpt_public_models {
+            push_unique(m.clone());
+        }
+        for m in &gpt_image_models {
+            push_unique(m.clone());
+        }
+        for m in &claude_models {
+            push_unique(m.clone());
+        }
+        for m in &gemini_models {
+            push_unique(m.clone());
+        }
+        if pool_has_api_endpoints || backend_api || backend_all {
+            let api_items = build_api_endpoints_catalog(
+                &dp.fleet_store.list_api_endpoints(),
+                "all",
+                None,
+                &claude_models,
+                &gpt_public_models,
+                &gemini_models,
+                api_force_prefix,
+            );
+            for m in api_items {
+                push_unique(m);
+            }
+        }
+    } else if group_type == "gemini" {
+        for m in &gemini_models {
+            push_unique(m.clone());
         }
     } else {
         if group_type != "anthropic" {
@@ -1099,6 +1240,76 @@ pub async fn handle_models_route(
                 .and_then(Value::as_str)
                 .is_some_and(|id| model_allowed_by_pattern_list(&api_key.allowed_models, id))
         });
+    }
+
+    // 1b. Unbound legacy-scope resource / VM pin filtering:
+    // - For `permission_tier = "resource"`, restrict families to pinned VMs / Gemini envs / endpoints.
+    // - For pinned OpenAI VMs, if every pinned VM resolves to a known Free-plan CodexVm, omit `gpt-image-*`.
+    if !pool_bound && !api_key.is_master_session() && !backend_api && !is_gemini_sessions {
+        let vm_pins = api_key.constrained_vm_pins();
+        let gem_pins = api_key.constrained_gemini_env_pins();
+        if api_key.is_resource_tier() {
+            let resolved_vms = vm_pins
+                .as_deref()
+                .and_then(|pins| resolve_pinned_vm_nodes(pins, &snap.raw.nodes));
+            let has_vm_pins = vm_pins.as_ref().is_none_or(|v| !v.is_empty());
+            let has_gem_pins = gem_pins.as_ref().is_none_or(|v| !v.is_empty());
+            let api_endpoint_ids: HashSet<String> = if backend_all {
+                build_api_endpoints_catalog(
+                    &dp.fleet_store.list_api_endpoints(),
+                    group_type,
+                    endpoint_pins.as_deref(),
+                    &claude_models,
+                    &gpt_public_models,
+                    &gemini_models,
+                    api_force_prefix,
+                )
+                .into_iter()
+                .filter_map(|v| {
+                    v.get("id")
+                        .and_then(Value::as_str)
+                        .map(|s| s.to_ascii_lowercase())
+                })
+                .collect()
+            } else {
+                HashSet::new()
+            };
+            catalog.retain(|item| {
+                let Some(id) = item.get("id").and_then(Value::as_str) else {
+                    return false;
+                };
+                if api_endpoint_ids.contains(&id.to_ascii_lowercase()) {
+                    return true;
+                }
+                if is_gemini_catalog_model(id) {
+                    return has_gem_pins;
+                }
+                if !has_vm_pins {
+                    return false;
+                }
+                if let Some(ref nodes) = resolved_vms {
+                    return nodes.iter().any(|node| node_serves_model(node, id));
+                }
+                true
+            });
+        } else if let Some(ref pins) = vm_pins {
+            if let Some(resolved_vms) = resolve_pinned_vm_nodes(pins, &snap.raw.nodes) {
+                let all_codex_free = !resolved_vms.is_empty()
+                    && resolved_vms.iter().all(|n| {
+                        n.node_type == NodeType::CodexVm
+                            && n.plan_tier
+                                .as_deref()
+                                .is_some_and(|t| t.eq_ignore_ascii_case("free"))
+                    });
+                if all_codex_free {
+                    catalog.retain(|item| {
+                        item.get("id")
+                            .and_then(Value::as_str)
+                            .is_none_or(|id| !is_codex_image_model(id))
+                    });
+                }
+            }
+        }
     }
 
     // 2. Pool-bound member model filtering (`filterModelsForPoolAccess`)

@@ -589,6 +589,12 @@ async fn gemini_control_plane_dynamic_telemetry_applies_until_dataplane_reports(
 }
 
 #[tokio::test]
+async fn gemini_control_plane_shared_quota_and_reset_7d_applies_until_dataplane_reports() {
+    gemini_pool_and_quota::gemini_control_plane_shared_quota_and_reset_7d_applies_until_dataplane_reports()
+        .await;
+}
+
+#[tokio::test]
 async fn anti_avalanche_last_node_429_breaks_after_three_soft_sinks() {
     anti_avalanche::anti_avalanche_last_node_429_breaks_after_three_soft_sinks().await;
 }

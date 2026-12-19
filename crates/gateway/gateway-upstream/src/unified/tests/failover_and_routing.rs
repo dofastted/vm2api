@@ -67,6 +67,16 @@ pub(super) fn collect_model_gated_nodes_checks_denied_states_and_allowlist() {
         ]
     );
 
+    // Dotted Claude alias `claude-opus-5.5` must match canonical `claude-opus-5-5` gates & allowlist.
+    let gated_dotted = collect_model_gated_nodes_for_request(
+        &fleet,
+        "claude-opus-5.5",
+        None,
+        ModelFamily::Claude,
+        now,
+    );
+    assert_eq!(gated_dotted, gated);
+
     // Explicit admin pin skips model-gate exclusion on the pinned node.
     let pin = NodeKey::from("claude_vm:vm-denied");
     let gated_with_pin = collect_model_gated_nodes_for_request(

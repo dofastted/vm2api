@@ -9,18 +9,21 @@
 //! - `codex_5h_sampled_at` / `codex_7d_sampled_at`: each window's own sample time (epoch ms);
 //! - `codex_usage_updated_at`: the newest window time (what Node and the usage view read);
 //! - `codex_quota_account`: the account key (`account_session_key`) the windows belong to;
-//! - credits: `fetched_at` as epoch ms, already clamped to the writer's clock.
+//! - credits: `fetched_at` clamped to the writer's clock, with the producer high-water mark
+//!   in `extra.codex_credits_future` so a replay cannot extend the credits TTL.
 
 use crate::codex::{CodexWindowReading, codex_window_id_from_minutes, codex_window_reading};
 use crate::js::opt_num;
 use scheduler_proto::codex_quota::{
-    Applied, QuotaField, QuotaFields, Stamped, merge_fields, newest_fields, parse_sample_time,
+    Applied, FutureClamp, QuotaField, QuotaFields, Stamped, merge_fields, newest_fields,
+    parse_sample_time,
 };
 use serde_json::{Map, Value, json};
 use vm2_core::jscompat_local::time::iso_millis;
 
 /// The extra key holding the account key of the stored windows.
 pub const ACCOUNT_KEY: &str = "codex_quota_account";
+pub const CREDITS_FUTURE_KEY: &str = "codex_credits_future";
 
 /// A stored or incoming field value: a window reading, or the credits object.
 #[derive(Clone, Debug, PartialEq)]
@@ -35,6 +38,9 @@ pub fn codex_reading_fields(
     credits: Option<&Value>,
 ) -> QuotaFields<FieldValue> {
     let mut out = QuotaFields {
+        credits_future: extra
+            .and_then(|e| e.get(CREDITS_FUTURE_KEY))
+            .and_then(FutureClamp::from_record),
         account: extra
             .and_then(|e| e.get(ACCOUNT_KEY))
             .and_then(Value::as_str)
@@ -140,6 +146,7 @@ pub fn is_window_key(k: &str) -> bool {
         )
     }) || k == "codex_usage_updated_at"
         || k == ACCOUNT_KEY
+        || k == CREDITS_FUTURE_KEY
 }
 
 /// The result of merging one incoming reading onto a stored one.
@@ -149,6 +156,7 @@ pub struct MergedReading {
     pub credits: Option<Value>,
     /// Which utilization, credits and reset fields the incoming reading replaced.
     pub applied: Applied,
+    pub credits_clock_changed: bool,
 }
 
 /// Merge an incoming reading (`patch` in the role-keyed shape the probe parser and the passive
@@ -177,6 +185,7 @@ pub fn merge_codex_reading(
     } else {
         held
     };
+    let previous_clock = held.credits_future;
     let (merged, applied) = merge_fields(held, incoming, now_ms, order);
 
     let mut extra = held_extra
@@ -239,6 +248,7 @@ pub fn merge_codex_reading(
         extra,
         credits,
         applied,
+        credits_clock_changed: merged.credits_future != previous_clock,
     }
 }
 
@@ -248,6 +258,9 @@ pub(crate) fn write_windows(
     applied: Applied,
     reversed: bool,
 ) {
+    if let Some(clock) = merged.credits_future {
+        extra.insert(CREDITS_FUTURE_KEY.into(), json!(clock));
+    }
     let mut newest: Option<u64> = None;
     let roles = if reversed {
         ["secondary", "primary"]
@@ -332,11 +345,25 @@ pub fn stored_windows(codex: &Value) -> Option<&Value> {
 pub fn identify_runtime_extra(extra: &mut Value, account_id: Option<&str>) {
     if let Some(fields) = extra.as_object_mut()
         && !fields.contains_key(ACCOUNT_KEY)
-        && let Some(id) = account_id
-        && let Some(key) = crate::codex::chatgpt_account_key(Some(&json!(id)))
+        && let Some(key) = crate::codex::chatgpt_id_key(account_id)
     {
         fields.insert(ACCOUNT_KEY.into(), Value::String(key));
     }
+}
+
+/// Older rows can have only the raw ID, only the quota marker, or (after a switch) a stale
+/// ID alongside the new marker. A marker alone can vouch for quota but cannot override an ID.
+pub fn runtime_metadata_matches(
+    owner: Option<&str>,
+    extra: Option<&Value>,
+    account_id: Option<&str>,
+) -> bool {
+    let marker = extra
+        .and_then(|v| v.get(ACCOUNT_KEY))
+        .and_then(Value::as_str);
+    let id = crate::codex::chatgpt_id_key(account_id);
+    let key = id.as_deref().or(marker);
+    owner.is_none_or(|want| key == Some(want)) && marker.is_none_or(|m| key == Some(m))
 }
 
 /// The seed and control plane use the same sources and account identity, including rows
@@ -356,8 +383,10 @@ pub fn newest_codex_reading(
             .and_then(|c| c.get("credits"))
             .or_else(|| vm.get("codex_credits")),
     );
+    let runtime_extra =
+        runtime.map(|r| Value::Object(crate::codex::backfill_codex_runtime_extra(r, None)));
     let mut row = codex_reading_fields(
-        runtime.and_then(|r| r.get("extra")),
+        runtime_extra.as_ref(),
         runtime.and_then(|r| r.get("credits")),
     );
     if row.account.is_none() {

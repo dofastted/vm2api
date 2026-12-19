@@ -664,14 +664,18 @@ fn parse_quota_reset_ms(raw: Js<'_>) -> Option<f64> {
 fn normalize_window_period(win: &Value) -> Option<&'static str> {
     let raw = lower_trim_or(or(win.get("period"), win.get("window")));
     match raw.as_str() {
-        "5h" => return Some("5h"),
-        "weekly" => return Some("weekly"),
+        "5h" | "5hr" | "300m" => return Some("5h"),
+        "weekly" | "week" | "7d" | "1w" | "168h" => return Some("weekly"),
         _ => {}
     }
     let id = lower_trim_or(win.get("id"));
-    if id.ends_with("-5h") {
+    if id.ends_with("-5h") || id.ends_with("_5h") {
         Some("5h")
-    } else if id.ends_with("-weekly") {
+    } else if id.ends_with("-weekly")
+        || id.ends_with("_weekly")
+        || id.ends_with("-7d")
+        || id.ends_with("_7d")
+    {
         Some("weekly")
     } else {
         None
@@ -892,30 +896,128 @@ fn to_js_string_or_empty(v: Js<'_>) -> String {
 }
 
 /// `resolveGeminiAutoResetAtMs(env, now)` (:1004).
+///
+/// Prefers weekly / long-horizon (> 6h) future resets so automatic weight allocation (`P1–P7`)
+/// differentiates Gemini accounts by their weekly reset countdown instead of collapsing every
+/// account with a 5h window onto P7. Falls back to the earliest future quota reset when only
+/// single-window / short-horizon resets are present.
 pub fn resolve_gemini_auto_reset_at_ms(env: Js<'_>, now: f64) -> Option<f64> {
     let Some(Value::Object(_)) = env else {
         return None;
-    };
-    let mut earliest: Option<f64> = None;
-    let mut consider = |ms: f64| {
-        if ms.is_finite() && ms > now {
-            let f = ms.floor();
-            earliest = Some(earliest.map_or(f, |e: f64| e.min(f)));
-        }
     };
     let ms_of = |raw: Js<'_>| match raw {
         Some(Value::String(s)) if !s.is_empty() => date_parse(s).unwrap_or(f64::NAN),
         other => to_number(other),
     };
+    let push_min = |slot: &mut Option<f64>, ms: f64| {
+        if ms.is_finite() && ms > now {
+            let f = ms.floor();
+            *slot = Some(slot.map_or(f, |e: f64| e.min(f)));
+        }
+    };
+
+    // 1. Explicit weekly reset field or weekly quota windows.
+    // 2. Long-horizon (> 6h) resets inside `quota_groups` (when period/id omits "weekly") or `quotas`.
+    let mut weekly_shared: Option<f64> = None;
+    let mut weekly_any: Option<f64> = None;
+    let mut long_shared: Option<f64> = None;
+    let mut long_any: Option<f64> = None;
+    push_min(&mut weekly_shared, ms_of(prop(env, "reset_7d")));
+    let account = prop(env, "account");
+    push_min(&mut weekly_shared, ms_of(prop(account, "reset_7d")));
+    if let Some(Value::Array(groups)) = prop(account, "quota_groups") {
+        for group in groups {
+            if !group.is_object() {
+                continue;
+            }
+            let (group_name, windows): (String, Vec<&Value>) = match group.get("windows") {
+                Some(Value::Array(ws)) => (
+                    group
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    ws.iter().collect(),
+                ),
+                _ if group
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty()) =>
+                {
+                    (
+                        group
+                            .get("group")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned(),
+                        vec![group],
+                    )
+                }
+                _ => continue,
+            };
+            for win in windows {
+                if !win.is_object() {
+                    continue;
+                }
+                let period = normalize_window_period(win);
+                let ms = ms_of(win.get("reset_at"));
+                if !ms.is_finite() || ms <= now {
+                    continue;
+                }
+                let id = win.get("id").and_then(Value::as_str).unwrap_or_default();
+                if period == Some("weekly") {
+                    if is_shared_gemini_window(id, &group_name, "weekly") {
+                        push_min(&mut weekly_shared, ms);
+                    } else {
+                        push_min(&mut weekly_any, ms);
+                    }
+                } else if period != Some("5h") && ms - now > LONG_HORIZON_WINDOW_MS {
+                    if !DEDICATED_QUOTA_RE.is_match(&group_name) && !DEDICATED_QUOTA_RE.is_match(id)
+                    {
+                        push_min(&mut long_shared, ms);
+                    } else {
+                        push_min(&mut long_any, ms);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(ms) = weekly_shared.or(weekly_any) {
+        return Some(ms);
+    }
+
+    // 2. Long-horizon (> 6h) per-model quota resets when structured `quota_groups` lacks weekly.
+    if let Some(Value::Array(qs)) = prop(account, "quotas") {
+        for q in qs {
+            let ms = ms_of(q.get("reset_at"));
+            if !ms.is_finite() || ms - now <= LONG_HORIZON_WINDOW_MS {
+                continue;
+            }
+            let model = q.get("model").and_then(Value::as_str).unwrap_or_default();
+            if GEMINI_MODEL_RE.is_match(model) && !DEDICATED_QUOTA_RE.is_match(model) {
+                push_min(&mut long_shared, ms);
+            } else {
+                push_min(&mut long_any, ms);
+            }
+        }
+    }
+    if let Some(ms) = long_shared.or(long_any) {
+        return Some(ms);
+    }
+
+    // 3. Fallback: earliest future reset across all quota entries and legacy single-reset fields.
+    let mut earliest: Option<f64> = None;
     let models = prop(env, "models").filter(|m| truthy(Some(m)));
     let empty = json!([]);
-    for r in gemini_quota_resets(prop(env, "account"), models.or(Some(&empty)), now) {
-        consider(r);
+    for r in gemini_quota_resets(account, models.or(Some(&empty)), now) {
+        push_min(&mut earliest, r);
     }
-    consider(ms_of(path(env, &["account", "quota", "reset_at"])));
-    consider(ms_of(prop(env, "quota_reset_at")));
-    consider(ms_of(prop(env, "reset_7d")));
-    consider(ms_of(prop(env, "reset_at")));
+    push_min(
+        &mut earliest,
+        ms_of(path(env, &["account", "quota", "reset_at"])),
+    );
+    push_min(&mut earliest, ms_of(prop(env, "quota_reset_at")));
+    push_min(&mut earliest, ms_of(prop(env, "reset_at")));
     earliest
 }
 
@@ -926,8 +1028,27 @@ pub fn gemini_schedule_level(
     now: f64,
     reset_priority: bool,
 ) -> (f64, bool) {
-    let manual = if !is_nullish(prop(pref, "schedule_level")) {
-        prop(pref, "schedule_level")
+    gemini_schedule_level_at(env, pref, None, now, reset_priority)
+}
+
+/// [`gemini_schedule_level`] with optional engine-live `quota_reset_7d_at_ms` fallback.
+pub fn gemini_schedule_level_at(
+    env: Js<'_>,
+    pref: Js<'_>,
+    live_reset_7d_ms: Option<f64>,
+    now: f64,
+    reset_priority: bool,
+) -> (f64, bool) {
+    let pref_mode = prop(pref, "schedule_level_mode").and_then(Value::as_str);
+    let pref_manual = if pref_mode == Some("auto") {
+        None
+    } else {
+        prop(pref, "schedule_level").filter(|v| !is_nullish(Some(*v)))
+    };
+    let manual = if let Some(lvl) = pref_manual {
+        Some(lvl)
+    } else if pref_mode == Some("auto") {
+        None
     } else {
         let mode = prop(env, "schedule_level_mode");
         let level = prop(env, "schedule_level");
@@ -939,8 +1060,6 @@ pub fn gemini_schedule_level(
             None
         }
     };
-    // `resetAt` is given: a weekly reset is not looked up in `unified`.
-    let reset_at = resolve_gemini_auto_reset_at_ms(env, now);
     let (level, mode) = vm2_sched_helpers::panel::slots::quota::resolve_credential_schedule_level(
         manual, None, false, now,
     );
@@ -951,6 +1070,8 @@ pub fn gemini_schedule_level(
     if !reset_priority {
         return (1.0, true);
     }
+    let reset_at = resolve_gemini_auto_reset_at_ms(env, now)
+        .or_else(|| live_reset_7d_ms.filter(|r| r.is_finite() && *r > now));
     match reset_at {
         Some(r) if r > now => {
             let full_days = ((r - now) / 86_400_000.0).floor();

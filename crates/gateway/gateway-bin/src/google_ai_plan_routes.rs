@@ -1852,7 +1852,7 @@ pub async fn handle_panel_google_ai_plan(
     if sub == "/environments" {
         if method == Method::GET {
             let cfg = gap_client.current_config();
-            let list = build_standalone_env_views(&gap_client, &cfg);
+            let list = build_standalone_env_views(&gap_client, &cfg, &dp.engine);
             return (
                 StatusCode::OK,
                 Json(json!({ "ok": true, "environments": list })),
@@ -1975,7 +1975,7 @@ async fn handle_panel_status(
     let store = gap_client.store();
     let creds = store.list_credential_statuses();
     let modes = store.list_transport_modes();
-    let standalone_list = build_standalone_env_views(gap_client, &cfg);
+    let standalone_list = build_standalone_env_views(gap_client, &cfg, &dp.engine);
 
     // Collect union of all known Gemini env IDs (scheduler nodes + bound credentials + transport prefs + standalone).
     let mut all_env_ids = std::collections::BTreeSet::<String>::new();
@@ -2053,8 +2053,10 @@ async fn handle_panel_status(
 fn build_standalone_env_views(
     gap_client: &Arc<GoogleAiPlanClient>,
     cfg: &GoogleAiPlanConfig,
+    engine: &scheduler_core::SchedulerEngine,
 ) -> Vec<Value> {
     let store = gap_client.store();
+    let now_ms = engine.now_ms();
     store
         .list_standalone_envs()
         .into_iter()
@@ -2062,13 +2064,23 @@ fn build_standalone_env_views(
             let cred = store.get_credential_status(&env.id);
             let mode = store.get_transport_mode(&env.id);
             let eff = store.resolve_effective_transport(&env.id, cfg);
+            let node_key = format!("gemini_env:{}", env.id);
+            let live_reset = engine.node_live_quota_reset_7d_at_ms(&node_key);
+            let (_, resolved_level, _) =
+                store.resolve_standalone_schedule_tier(&env, live_reset, now_ms);
+            let schedule_level_mode = if env.schedule_level.is_some() {
+                "manual"
+            } else {
+                "auto"
+            };
             json!({
                 "id": env.id,
                 "name": env.name,
                 "proxy_id": env.proxy_id,
                 "proxy_configured": env.proxy_url.is_some() || env.proxy_id.is_some(),
                 "schedulable": env.schedulable,
-                "schedule_level": env.schedule_level,
+                "schedule_level": resolved_level,
+                "schedule_level_mode": schedule_level_mode,
                 "weight": env.weight,
                 "standalone": true,
                 "transport_mode": mode.as_str(),
@@ -2327,11 +2339,8 @@ async fn handle_panel_create_standalone_env(
         .get("schedulable")
         .and_then(Value::as_bool)
         .unwrap_or_else(|| existing.as_ref().is_none_or(|e| e.schedulable));
-    let schedule_level = body
-        .get("schedule_level")
-        .and_then(Value::as_u64)
-        .map(|v| v.clamp(1, 10) as u16)
-        .unwrap_or_else(|| existing.as_ref().map_or(5, |e| e.schedule_level));
+    let schedule_level =
+        resolve_upsert_schedule_level(&body, existing.as_ref().and_then(|e| e.schedule_level));
     let weight = body
         .get("weight")
         .and_then(Value::as_u64)
@@ -2369,6 +2378,18 @@ async fn handle_panel_create_standalone_env(
                 .store()
                 .sync_standalone_envs_to_scheduler(&dp.engine);
             let cred = gap_client.store().get_credential_status(&saved.id);
+            let node_key = format!("gemini_env:{}", saved.id);
+            let live_reset = dp.engine.node_live_quota_reset_7d_at_ms(&node_key);
+            let (_, resolved_level, _) = gap_client.store().resolve_standalone_schedule_tier(
+                &saved,
+                live_reset,
+                dp.engine.now_ms(),
+            );
+            let schedule_level_mode = if saved.schedule_level.is_some() {
+                "manual"
+            } else {
+                "auto"
+            };
             (
                 StatusCode::OK,
                 Json(json!({
@@ -2379,7 +2400,8 @@ async fn handle_panel_create_standalone_env(
                         "proxy_id": saved.proxy_id,
                         "proxy_configured": saved.proxy_url.is_some() || saved.proxy_id.is_some(),
                         "schedulable": saved.schedulable,
-                        "schedule_level": saved.schedule_level,
+                        "schedule_level": resolved_level,
+                        "schedule_level_mode": schedule_level_mode,
                         "weight": saved.weight,
                         "standalone": true,
                         "transport_mode": gap_client.store().get_transport_mode(&saved.id).as_str(),
@@ -2391,6 +2413,32 @@ async fn handle_panel_create_standalone_env(
         }
         Err(e) => panel_error(StatusCode::BAD_REQUEST, "invalid_environment", e),
     }
+}
+
+fn resolve_upsert_schedule_level(body: &Value, existing: Option<u16>) -> Option<u16> {
+    let requested_mode = body
+        .get("schedule_level_mode")
+        .and_then(Value::as_str)
+        .map(str::trim);
+    let parsed_level = body
+        .get("schedule_level")
+        .and_then(Value::as_u64)
+        .map(|v| v.clamp(1, 10) as u16);
+    if requested_mode.is_some_and(|m| m.eq_ignore_ascii_case("auto")) {
+        return None;
+    }
+    if requested_mode.is_some_and(|m| m.eq_ignore_ascii_case("manual")) {
+        return parsed_level.or(existing).or(Some(5));
+    }
+    if let Some(raw_level) = body.get("schedule_level") {
+        if raw_level.is_null() {
+            return None;
+        }
+        if let Some(v) = parsed_level {
+            return Some(v);
+        }
+    }
+    existing
 }
 
 async fn handle_panel_set_transport(
@@ -2899,5 +2947,57 @@ mod first_byte_window_tests {
             Some("tenant-owner-9")
         );
         assert!(lc_deltas[0].total_cost > 0.0);
+    }
+
+    #[test]
+    fn resolve_upsert_schedule_level_honors_explicit_mode_over_null_level() {
+        use super::resolve_upsert_schedule_level;
+        use serde_json::json;
+
+        // Explicit manual mode with null or missing schedule_level must stay manual (not silently flip to auto).
+        assert_eq!(
+            resolve_upsert_schedule_level(
+                &json!({ "schedule_level_mode": "manual", "schedule_level": null }),
+                None,
+            ),
+            Some(5)
+        );
+        assert_eq!(
+            resolve_upsert_schedule_level(
+                &json!({ "schedule_level_mode": "MANUAL", "schedule_level": null }),
+                Some(8),
+            ),
+            Some(8)
+        );
+        assert_eq!(
+            resolve_upsert_schedule_level(
+                &json!({ "schedule_level_mode": "manual", "schedule_level": 12 }),
+                None,
+            ),
+            Some(10)
+        );
+        // Explicit auto mode always clears manual override even if numeric level is also sent.
+        assert_eq!(
+            resolve_upsert_schedule_level(
+                &json!({ "schedule_level_mode": "auto", "schedule_level": 7 }),
+                Some(7),
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_upsert_schedule_level(&json!({ "schedule_level_mode": "AUTO" }), Some(6)),
+            None
+        );
+        // Without explicit mode: null clears to auto, number sets manual, absent preserves existing.
+        assert_eq!(
+            resolve_upsert_schedule_level(&json!({ "schedule_level": null }), Some(7)),
+            None
+        );
+        assert_eq!(
+            resolve_upsert_schedule_level(&json!({ "schedule_level": 3 }), None),
+            Some(3)
+        );
+        assert_eq!(resolve_upsert_schedule_level(&json!({}), Some(7)), Some(7));
+        assert_eq!(resolve_upsert_schedule_level(&json!({}), None), None);
     }
 }
