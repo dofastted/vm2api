@@ -45,3 +45,21 @@ async fn nonexistent_or_foreign_parent_cannot_share_a_seat() {
     assert!(node.sessions[0].is_primary);
     assert_eq!(node.sessions[0].subagents_running, 0);
 }
+
+#[tokio::test]
+async fn grandchildren_charge_the_original_root() {
+    for limit in [3, 1] {
+        let engine = SchedulerEngine::new(EngineOptions::default());
+        engine.bootstrap(boot(limit));
+        let parent = engine.acquire(request("A", "P", None)).await.unwrap();
+        if limit == 1 {
+            engine.commit(scheduler_proto::CommitRequest { lease_id: parent.lease_id });
+        }
+        engine.acquire(request("A", "C", Some("P"))).await.unwrap();
+        engine.acquire(request("A", "G", Some("C"))).await.unwrap();
+        let node = &engine.live_snapshot().nodes[0];
+        assert_eq!((node.online_sessions, node.in_flight), (1, 3));
+        let root = node.sessions.iter().find(|s| s.is_primary).unwrap();
+        assert_eq!((root.session_id.as_str(), root.subagents_running), ("P", 2));
+    }
+}

@@ -111,10 +111,14 @@ impl SchedulerEngine {
             &req.api_key_scope.api_key_id,
             parent,
         );
-        if self.leases.iter().any(|lease| {
-            lease.session_key == key && !lease.is_ephemeral_probe && lease.expires_at_ms > now
+        // Every child lease stores the final root. A running child keeps that root
+        // online even after its own parent's HTTP turn ends.
+        if let Some(lease) = self.leases.iter().find(|lease| {
+            !lease.is_ephemeral_probe && lease.expires_at_ms > now
+                && (lease.session_key == key || lease.parent_session_key.as_ref() == Some(&key))
         }) {
-            return Some(key);
+            let root = lease.parent_session_key.as_ref().unwrap_or(&key);
+            return (root.session_id != req.session_id).then(|| root.clone());
         }
         let retained = self.session_sticks.get(&key).is_some_and(|stick| {
             pool.session_sticky_enabled && stick.is_primary && stick.expires_at_ms > now
