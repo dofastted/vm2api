@@ -304,6 +304,8 @@ pub struct PreCommitKeepalivePlan {
     pub delay: Duration,
     pub interval: Duration,
     pub frame: Bytes,
+    /// Set by ingress before sending the first heartbeat, which commits HTTP 200.
+    pub committed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// `None` when the client cannot be kept alive before the first byte: non-streaming,
@@ -350,6 +352,7 @@ pub fn plan_pre_commit_keepalive(
         delay: Duration::from_millis(delay_ms),
         interval: Duration::from_millis(interval_ms),
         frame,
+        committed: Arc::default(),
     })
 }
 

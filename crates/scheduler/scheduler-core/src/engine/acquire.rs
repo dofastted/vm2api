@@ -1026,6 +1026,7 @@ impl SchedulerEngine {
             let continuing_node = own_continuing_node
                 .clone()
                 .or_else(|| parent_stick.as_ref().map(|s| s.pinned_node.clone()));
+            let bound_audio = admission::bound_audio_home(req, continuing_node.as_ref()).is_some();
 
             let eff_recovery_wait_ms = if !dry_run && !req.no_queue && cur_pool.queue_wait_ms > 0 {
                 cur_pool.recovery_wait_ms
@@ -1102,6 +1103,20 @@ impl SchedulerEngine {
             let pool_excluded_start = explain.excluded.len();
             if !excluded.is_empty() {
                 explain.excluded.extend(excluded);
+            }
+            // With no live binding (e.g. after a restart), an audio exclusion cannot
+            // establish that a different slot owns the continuation.
+            if req.input_audio
+                && req.is_tool_continuation
+                && continuing_node.is_none()
+                && explain.excluded[pool_excluded_start..]
+                    .iter()
+                    .any(|entry| entry.detail == health::CODEX_AUDIO_UNSUPPORTED_SIGNATURE)
+            {
+                return Err(ScheduleError::PoolExhausted {
+                    retry_after_sec: None,
+                    explain: Box::new(explain),
+                });
             }
 
             if !admitted.is_empty() {
@@ -2136,7 +2151,7 @@ impl SchedulerEngine {
 
             // Stage 4: Pool-level ordered fallback chain (max depth 3, cycle-safe, auth + prompt guard)
             let mut advanced_fallback = false;
-            if let Some(next_id) = cur_pool.fallback_pool_id.as_ref() {
+            if let Some(next_id) = cur_pool.fallback_pool_id.as_ref().filter(|_| !bound_audio) {
                 if !is_downgraded && visited_pools.len() < 3 && !visited_pools.contains(next_id) {
                     if let Ok(next_pool) = snap.resolve_authorized_pool(next_id, &req.api_key_scope)
                     {

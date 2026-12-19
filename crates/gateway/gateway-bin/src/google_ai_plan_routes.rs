@@ -842,6 +842,7 @@ pub async fn handle_native_interactions(
                 allowed_node_keys: allowed_node_keys.clone(),
             },
             model: CompactString::from(spec.id),
+            input_audio: false,
             model_family: ModelFamily::Gemini,
             protocol: CompactString::const_new("gemini"),
             machine_id: if attempt_no > 1 {
