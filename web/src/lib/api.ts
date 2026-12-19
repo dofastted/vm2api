@@ -103,8 +103,9 @@ function buildRequestHeaders(
   return headers
 }
 
-function authHeaders(token = sessionToken()): Record<string, string> {
+function authHeaders(): Record<string, string> {
   const headers: Record<string, string> = {}
+  const token = sessionToken()
   if (token) headers.Authorization = `Bearer ${token}`
   return headers
 }
@@ -176,23 +177,12 @@ export async function panelFetch(
   opts: RequestInit = {}
 ): Promise<Response> {
   const url = `${apiBase() || ''}${path}`
-  const requestToken = sessionToken()
   const res = await fetch(url, {
     ...opts,
     credentials: 'include',
-    headers: buildRequestHeaders(
-      authHeaders(requestToken),
-      opts.headers,
-      opts.body
-    ),
+    headers: buildRequestHeaders(authHeaders(), opts.headers, opts.body),
   })
-  if (
-    res.status === 401 &&
-    isPanelApiPath(path) &&
-    sessionToken() === requestToken
-  ) {
-    expirePanelSession()
-  }
+  if (res.status === 401 && isPanelApiPath(path)) expirePanelSession()
   return res
 }
 

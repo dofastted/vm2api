@@ -1,6 +1,15 @@
 import { QueryClient } from '@tanstack/react-query'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { clearSession, LS_TOKEN, LS_USER, setSession } from '@/lib/session'
+import {
+  clearSession,
+  hasSession,
+  LS_TOKEN,
+  LS_USER,
+  onPanelSessionExpired,
+  sessionToken,
+  setSession,
+} from '@/lib/session'
+import { meQueryOptions } from '@/features/auth/queries'
 import { apiKeysQueryOptions } from '@/features/keys/queries'
 
 let storage: Map<string, string>
@@ -179,5 +188,81 @@ describe('P1: account switch isolates query cache and cancels in-flight prefetch
 
     const dataB = await queryClient.ensureQueryData(apiKeysQueryOptions())
     expect(dataB.keys?.[0]?.name).toBe('Bob Key')
+  })
+
+  it('aborts pending prefetch and /me on same-tab account switch so no late 401 reaches panelFetch', async () => {
+    setSession('token-account-a', 'alice')
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: 30_000 } },
+    })
+
+    const expired = vi.fn()
+    const unsubscribe = onPanelSessionExpired(expired)
+    let prefetchSignal: AbortSignal | undefined
+    let meSignal: AbortSignal | undefined
+    let resolveLatePrefetch: ((res: Response) => void) | undefined
+    let resolveLateMe: ((res: Response) => void) | undefined
+
+    const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.includes('/api/panel/api-keys')) {
+        prefetchSignal = init?.signal ?? undefined
+        return new Promise<Response>((resolve, reject) => {
+          resolveLatePrefetch = resolve
+          init?.signal?.addEventListener('abort', () => {
+            reject(new DOMException('Aborted', 'AbortError'))
+          })
+        })
+      }
+      if (url.includes('/api/panel/me')) {
+        meSignal = init?.signal ?? undefined
+        return new Promise<Response>((resolve, reject) => {
+          resolveLateMe = resolve
+          init?.signal?.addEventListener('abort', () => {
+            reject(new DOMException('Aborted', 'AbortError'))
+          })
+        })
+      }
+      return Promise.resolve(jsonResponse({}))
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    try {
+      const pendingMe = queryClient
+        .fetchQuery(meQueryOptions())
+        .catch(() => undefined)
+      const pendingPrefetch = queryClient
+        .fetchQuery(apiKeysQueryOptions())
+        .catch(() => undefined)
+
+      await vi.waitFor(() => {
+        expect(prefetchSignal).toBeDefined()
+        expect(meSignal).toBeDefined()
+      })
+
+      // Same-tab account switch: logout A and login B
+      const { resetPanelQuerySession } = await import('@/lib/query-session')
+      clearSession()
+      await resetPanelQuerySession(queryClient)
+      setSession('token-account-b', 'bob')
+      await resetPanelQuerySession(queryClient)
+
+      // Both in-flight requests were aborted before any 401 response could be processed by panelFetch
+      expect(prefetchSignal?.aborted).toBe(true)
+      expect(meSignal?.aborted).toBe(true)
+
+      // Late 401 settlement attempts after abort are no-ops and cannot expire B's session
+      resolveLatePrefetch?.(
+        jsonResponse({ error: { message: 'expired' } }, 401)
+      )
+      resolveLateMe?.(jsonResponse({ error: { message: 'expired' } }, 401))
+      await Promise.all([pendingMe, pendingPrefetch])
+
+      expect(expired).not.toHaveBeenCalled()
+      expect(hasSession()).toBe(true)
+      expect(sessionToken()).toBe('token-account-b')
+    } finally {
+      unsubscribe()
+    }
   })
 })

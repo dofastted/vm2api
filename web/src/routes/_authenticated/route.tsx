@@ -85,9 +85,7 @@ function Authenticated() {
   }, [meQuery.data, setMe])
   useEffect(() => {
     if (meQuery.error instanceof ApiError && meQuery.error.status === 401) {
-      if (hasSession()) {
-        signOut()
-      }
+      signOut()
       void resetPanelQuerySession(queryClient)
       navigate({ to: '/login' })
     }

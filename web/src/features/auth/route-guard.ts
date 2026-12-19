@@ -4,7 +4,7 @@ import { canOpenPath } from '@/config/nav'
 import type { MeResponse } from '@/types/panel-auth'
 import { toast } from 'sonner'
 import { ApiError } from '@/lib/api'
-import { sessionToken } from '@/lib/session'
+import { hasSession } from '@/lib/session'
 import { homePathFor } from '@/components/layout/data/sidebar-data'
 import { meQueryOptions } from './queries'
 
@@ -20,22 +20,16 @@ async function resolveCurrentMe(
   queryClient: QueryClient,
   location: Pick<ParsedLocation, 'pathname' | 'href'>
 ): Promise<MeResponse> {
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    const requestToken = sessionToken()
+  for (let attempt = 0; ; attempt += 1) {
     try {
       return await queryClient.ensureQueryData(meQueryOptions())
     } catch (error) {
-      const currentToken = sessionToken()
+      // panelFetch already cleared the expired session on 401.
       if (error instanceof ApiError && error.status === 401) {
-        if (!currentToken || currentToken === requestToken) {
-          throw redirectToLogin(location)
-        }
-        if (attempt === 0) {
-          queryClient.removeQueries({ queryKey: meQueryOptions().queryKey })
-          continue
-        }
-      } else if (isCancelledError(error)) {
-        if (!currentToken) throw redirectToLogin(location)
+        throw redirectToLogin(location)
+      }
+      if (isCancelledError(error)) {
+        if (!hasSession()) throw redirectToLogin(location)
         if (attempt === 0) {
           queryClient.removeQueries({ queryKey: meQueryOptions().queryKey })
           continue
@@ -44,7 +38,6 @@ async function resolveCurrentMe(
       throw error
     }
   }
-  throw new Error('Failed to validate panel session')
 }
 
 /**

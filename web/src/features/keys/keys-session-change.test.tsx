@@ -338,4 +338,113 @@ describe('P2①: KeysPage create mutation during cross-tab session changes', () 
     })
     expect(fetchMock).toHaveBeenCalledTimes(1)
   })
+
+  it('posts once and refreshes the key list with the new account token when another tab switches accounts during create', async () => {
+    const storage = installBrowser()
+    setSession('token-a', 'alice')
+
+    let resolvePost!: (res: Response) => void
+    const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      const method = (init?.method || 'GET').toUpperCase()
+      const auth = new Headers(init?.headers).get('Authorization')
+      if (url.includes('/api/panel/api-keys') && method === 'POST') {
+        return new Promise<Response>((resolve) => {
+          resolvePost = resolve
+        })
+      }
+      if (
+        url.includes('/api/panel/api-keys') &&
+        method === 'GET' &&
+        auth === 'Bearer token-b'
+      ) {
+        return Promise.resolve(
+          Response.json({
+            ok: true,
+            data: { keys: [{ id: 'k-bob-1', name: 'Bob Existing Key' }] },
+          })
+        )
+      }
+      return Promise.resolve(Response.json({ ok: true, data: { keys: [] } }))
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    // Seed an active query entry so invalidateQueries triggers a real refetch.
+    await qc.prefetchQuery(apiKeysQueryOptions())
+    const unsub = qc
+      .getQueryCache()
+      .find({ queryKey: apiKeysQueryOptions().queryKey })
+    expect(unsub).toBeDefined()
+
+    const renderPage = () => {
+      harness.hooks!.cursor = 0
+      harness.mutations = []
+      renderToStaticMarkup(
+        <QueryClientProvider client={qc}>
+          <KeysPage />
+        </QueryClientProvider>
+      )
+    }
+
+    renderPage()
+    harness.hooks!.values[0] = true
+    renderPage()
+    expect(harness.createDialogProps?.open).toBe(true)
+
+    const createMutation = harness.mutations[0]
+    const inflight = createMutation.run(makeDraft('Alice Cross-Tab Key'))
+
+    await vi.waitFor(() =>
+      expect(
+        fetchMock.mock.calls.filter(
+          ([u, init]) =>
+            String(u).includes('/api/panel/api-keys') &&
+            (init?.method || 'GET').toUpperCase() === 'POST'
+        )
+      ).toHaveLength(1)
+    )
+
+    // Another tab switches to a different account (bob) while POST is in flight.
+    storage.set(LS_TOKEN, 'token-b')
+    storage.set(LS_USER, 'bob')
+
+    resolvePost(
+      Response.json({
+        ok: true,
+        data: {
+          id: 'k-alice-new',
+          name: 'Alice Cross-Tab Key',
+          key: 'sk-vm-alice-cross',
+        },
+      })
+    )
+    await inflight
+
+    // Trigger fetch for the invalidated api-keys query to verify new token is used.
+    const refreshed = await qc.fetchQuery(apiKeysQueryOptions())
+
+    const postCalls = fetchMock.mock.calls.filter(
+      ([u, init]) =>
+        String(u).includes('/api/panel/api-keys') &&
+        (init?.method || 'GET').toUpperCase() === 'POST'
+    )
+    const getCalls = fetchMock.mock.calls.filter(
+      ([u, init]) =>
+        String(u).includes('/api/panel/api-keys') &&
+        (init?.method || 'GET').toUpperCase() === 'GET'
+    )
+    const lastGetAuth = new Headers(
+      getCalls[getCalls.length - 1]?.[1]?.headers
+    ).get('Authorization')
+
+    // Independent assertions preserved: single POST & list refreshed with new token.
+    expect(postCalls).toHaveLength(1)
+    expect(lastGetAuth).toBe('Bearer token-b')
+    expect(refreshed.keys).toEqual([
+      { id: 'k-bob-1', name: 'Bob Existing Key' },
+    ])
+  })
 })
