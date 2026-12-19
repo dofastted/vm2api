@@ -194,3 +194,29 @@ async fn obs_race() {
     let _guard = PG_SLOT.lock().await;
     raced_frames(fresh_database(CLOCK_T0 + 1).await.as_ref(), CLOCK_T0).await;
 }
+
+#[tokio::test]
+async fn obs_role() {
+    let _guard = PG_SLOT.lock().await;
+    let pg = fresh_database(CLOCK_T0 + 1).await;
+    let vm = codex_vm_with_account("fake-b");
+    let (engine, clock) = boot_standby(&vm, None, CLOCK_T0);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let mut tap = stream_tap(&engine, &tx);
+    let mut row = None;
+    stream_frame(
+        &mut tap,
+        json!({"primary":{"window_minutes":300,"used_percent":100}}),
+    );
+    flush_test_frames(&engine, pg.as_ref(), &mut row, drain(&mut rx)).await;
+    clock.set(CLOCK_T0 + 1);
+    stream_frame(&mut tap, json!({"secondary":{"used_percent":30}}));
+    flush_test_frames(&engine, pg.as_ref(), &mut row, drain(&mut rx)).await;
+    let saved = committed(pg.as_ref(), &mut row).await;
+    assert_eq!(windows(&engine), (100.0, 30.0));
+    assert_eq!(
+        windows(&boot_standby(&vm, Some(&saved), CLOCK_T0 + 1).0),
+        (100.0, 30.0)
+    );
+    assert!(gate_reached(&engine));
+}

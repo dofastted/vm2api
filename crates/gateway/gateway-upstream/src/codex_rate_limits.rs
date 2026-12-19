@@ -427,12 +427,33 @@ impl CodexRateLimitTap {
         // Only the fields in this frame were sampled now. A partial window recovers its
         // identity (the length) from the turn, never an earlier utilization or reset: those
         // keep their own sample time in the merged reading (#4680 review P1-1).
-        for (frame, merged) in [
-            (&mut delta.primary, self.merged.primary),
-            (&mut delta.secondary, self.merged.secondary),
+        let primary = self.merged.primary.and_then(|w| w.window_minutes);
+        let secondary = self.merged.secondary.and_then(|w| w.window_minutes);
+        for (frame, merged, sibling, fallback) in [
+            (
+                &mut delta.primary,
+                &mut self.merged.primary,
+                secondary,
+                10080,
+            ),
+            (
+                &mut delta.secondary,
+                &mut self.merged.secondary,
+                primary,
+                300,
+            ),
         ] {
-            if let Some(w) = frame.as_mut() {
-                w.window_minutes = w.window_minutes.or(merged.and_then(|m| m.window_minutes));
+            if let (Some(w), Some(held)) = (frame, merged) {
+                // Freeze the inferred role too. A later partial frame may omit its sibling.
+                use scheduler_proto::codex_quota::QuotaField;
+                held.window_minutes.get_or_insert_with(|| {
+                    match sibling.and_then(QuotaField::window_from_minutes) {
+                        Some(QuotaField::Window5h) => 10080,
+                        Some(QuotaField::Window7d) => 300,
+                        _ => fallback,
+                    }
+                });
+                w.window_minutes = held.window_minutes;
             }
         }
         (self.on_update)(&delta.to_headers(), &self.merged.to_headers(), now_ms);
