@@ -19,6 +19,7 @@ enum Event {
     Limited,
     RefreshError,
     Switch,
+    SwitchParked,
     OldFrame,
     Future,
     Restart,
@@ -114,7 +115,7 @@ async fn run(seed: u64, events: &[Event], pg: Option<&vm2_store::Store>) {
     let mut previous = codex_vm_with_account("fake-previous");
     let mut now = CLOCK_T0;
     for (i, &event) in events.iter().enumerate() {
-        if i > 0 && !matches!(event, TiedPassive | TiedProbe | Tick) {
+        if i > 0 && !matches!(event, TiedPassive | TiedProbe | Tick | SwitchParked) {
             now += 1000;
         }
         clock.set(now);
@@ -268,9 +269,24 @@ async fn run(seed: u64, events: &[Event], pg: Option<&vm2_store::Store>) {
                     saved.updated_at = iso(now);
                 }
             }
-            Switch => {
+            Switch | SwitchParked => {
                 previous = vm.clone();
-                vm["codex"]["chatgpt_account_id"] = json!(format!("fake-b-{i}"));
+                if matches!(event, SwitchParked) {
+                    merge_row(pg, &mut row, |held| {
+                        let mut old = held.expect("probe wrote the old account");
+                        old.email = Some("fake-a@example.invalid".into());
+                        old.refresh_error = Some("fake-error".into());
+                        old.refresh_error_at = Some(iso(now));
+                        old.limited_until_ms = Some((now + 90_000) as i64);
+                        old.temp_unschedulable_until_ms = old.limited_until_ms;
+                        old.temp_unschedulable_reason = Some("fake-hard-park".into());
+                        Some(old)
+                    })
+                    .await;
+                    vm = codex_vm_with_account(&format!("fake-b-{i}"));
+                } else {
+                    vm["codex"]["chatgpt_account_id"] = json!(format!("fake-b-{i}"));
+                }
                 write_vm(&root, &vm);
                 log.clear();
                 disk_log.clear();
@@ -316,12 +332,62 @@ async fn run(seed: u64, events: &[Event], pg: Option<&vm2_store::Store>) {
         } else {
             assert_eq!(expected, [None; 5], "{context} missing row");
         }
-        if matches!(event, Restart | Switch | Promotion) {
+        if matches!(event, Restart | Switch | SwitchParked | Promotion) {
             if !matches!(event, Promotion) {
                 (engine, clock) = boot_codex_engine_from_records(&vm, persisted.as_ref());
                 clock.set(now);
             }
             seed_scheduler_from_codex_slots(&engine, [(vm.clone(), persisted.clone())], now as i64);
+        }
+        if matches!(event, SwitchParked) || (i > 0 && matches!(events[i - 1], SwitchParked)) {
+            control_plane_tick(&engine, &vm, persisted.as_ref());
+            let view = vm2_schedcfg::codex::merge_codex_runtime_into_vm(
+                &vm,
+                persisted.as_ref(),
+                now as f64,
+            );
+            assert!(
+                live_node(&engine).schedulable,
+                "{context} new account parked"
+            );
+            for path in [
+                "/codex/email",
+                "/refresh_error",
+                "/codex/refresh_error",
+                "/codex/refresh_error_at",
+                "/codex/extra/codex_limited_until",
+                "/temp_unschedulable_until",
+                "/temp_unschedulable_reason",
+            ] {
+                assert!(
+                    view.pointer(path).is_none_or(Value::is_null),
+                    "{context} leaked {path}"
+                );
+            }
+            if matches!(event, Passive) {
+                let saved = row.as_ref().unwrap();
+                assert_eq!(
+                    saved.extra["codex_quota_account"],
+                    vm2_schedcfg::codex::resolve_codex_account_session_key(&vm),
+                    "{context} marker"
+                );
+                assert!(
+                    saved
+                        .chatgpt_account_id
+                        .as_deref()
+                        .is_none_or(|id| vm["codex"]["chatgpt_account_id"] == id),
+                    "{context} row identity"
+                );
+                assert!(
+                    saved.email.is_none()
+                        && saved.refresh_error.is_none()
+                        && saved.refresh_error_at.is_none()
+                        && saved.limited_until_ms.is_none()
+                        && saved.temp_unschedulable_until_ms.is_none()
+                        && saved.temp_unschedulable_reason.is_none(),
+                    "{context} old metadata in row"
+                );
+            }
         }
         check_node(&engine, expected, &context);
         let (restart, restart_clock) = boot_codex_engine_from_records(&vm, persisted.as_ref());
@@ -383,6 +449,17 @@ async fn database() -> Option<vm2_store::Store> {
     } else {
         None
     }
+}
+
+#[tokio::test]
+async fn observe_metadata() {
+    let _guard = PG_SLOT.lock().await;
+    run(
+        10005,
+        &[Opening, SwitchParked, Passive, Restart, Promotion],
+        database().await.as_ref(),
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -607,6 +684,7 @@ async fn deterministic_quota_interleavings() {
                 block.swap(i, (rng % (i + 1) as u64) as usize);
             }
             events.extend([Opening, TiedPassive, Tick, TiedProbe]);
+            events.extend([SwitchParked, Passive]);
             events.extend(block);
         }
         run(seed, &events, pg.as_ref()).await;

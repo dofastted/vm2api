@@ -332,11 +332,25 @@ pub fn stored_windows(codex: &Value) -> Option<&Value> {
 pub fn identify_runtime_extra(extra: &mut Value, account_id: Option<&str>) {
     if let Some(fields) = extra.as_object_mut()
         && !fields.contains_key(ACCOUNT_KEY)
-        && let Some(id) = account_id
-        && let Some(key) = crate::codex::chatgpt_account_key(Some(&json!(id)))
+        && let Some(key) = crate::codex::chatgpt_id_key(account_id)
     {
         fields.insert(ACCOUNT_KEY.into(), Value::String(key));
     }
+}
+
+/// Older rows can have only the raw ID, only the quota marker, or (after a switch) a stale
+/// ID alongside the new marker. A marker alone can vouch for quota but cannot override an ID.
+pub fn runtime_metadata_matches(
+    owner: Option<&str>,
+    extra: Option<&Value>,
+    account_id: Option<&str>,
+) -> bool {
+    let marker = extra
+        .and_then(|v| v.get(ACCOUNT_KEY))
+        .and_then(Value::as_str);
+    let id = crate::codex::chatgpt_id_key(account_id);
+    let key = id.as_deref().or(marker);
+    owner.is_none_or(|want| key == Some(want)) && marker.is_none_or(|m| key == Some(m))
 }
 
 /// The seed and control plane use the same sources and account identity, including rows
