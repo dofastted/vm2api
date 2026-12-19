@@ -12,9 +12,34 @@ import {
   DEFAULT_GEMINI_WAF_CONFIG,
   cragGeminiPersonaFromCompat,
   cragGeminiSystemPlacementFromCompat,
+  setCragGeminiPersona,
 } from './google-prompt'
 
 describe('system prompt save body', () => {
+  it('resends an explicit Google preset after undo during an in-flight legacy save', () => {
+    for (const persona_preset of ['official_full', 'zero']) {
+      const server = { persona_preset }
+      const submitted = setCragGeminiPersona(server, 'zero', server)
+      const edited = setCragGeminiPersona(submitted, 'official_full', server)
+      const nextServer = {
+        compatibility: { ...server, craggemini_persona_preset: 'zero' },
+      }
+      const merged = mergeRoutingDraftFromServer({
+        prevDraft: { compatibility: edited },
+        prevServer: { compatibility: server },
+        submittedDraft: { compatibility: submitted },
+        nextServer,
+      })
+      expect(merged.compatibility).toMatchObject({
+        craggemini_persona_preset: 'official_full',
+      })
+      expect(
+        systemPromptSaveBody(merged, nextServer).compatibility
+          .craggemini_persona_preset
+      ).toBe('official_full')
+    }
+  })
+
   it('patches just the changed Google preset and preserves in-flight edits on refresh', () => {
     const field = 'craggemini_usage_passthrough_presets'
     const server = {

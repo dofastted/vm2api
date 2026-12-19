@@ -35,8 +35,8 @@ use compact_str::CompactString;
 use gateway_ir::{
     AttemptDraft, AttemptIdMap, CanonicalStreamError, DirectiveOrigin, DirectivePos, FlatBlock,
     FlatMedia, FlatRole, FlatStopReason, FlatStreamEvent, FlatUsage, MediaKind, MediaSource,
-    ReminderWrapper, SealedBlob, SlotContext, TargetChannel, ThinkingMode, ToolChoice, VendorProto,
-    VendorSignature,
+    ReminderWrapper, SealedBlob, SlotContext, SystemDirective, TargetChannel, ThinkingMode,
+    ToolChoice, VendorProto, VendorSignature,
 };
 use gateway_proto::{PersonaHideConfig, PersonaResponseMaskConfig};
 use http::{HeaderMap, HeaderValue};
@@ -48,23 +48,56 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 static GEMINI_RESPONSE_ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
+pub enum GeminiPromptPayload<'a> {
+    Crag(&'a GeminiNativePayload),
+    Plan(&'a GoogleAiPlanConfig, &'a GoogleInteractionsPayload),
+}
+
+// Keep part numbering identical in the builder and audit even when the draft includes
+// empty envelopes, official harness blocks or mid-turn reminders.
+fn rendered_directives(
+    draft: &AttemptDraft,
+    is_crag: bool,
+) -> impl Iterator<Item = (usize, &SystemDirective)> {
+    draft
+        .directives()
+        .iter()
+        .enumerate()
+        .filter(move |(_, dir)| {
+            if is_crag && matches!(dir.origin, DirectiveOrigin::OfficialHarness(_)) {
+                return false;
+            }
+            let (_, inner) = ReminderWrapper::detect_and_unwrap(dir.text.trim());
+            !inner.trim().is_empty()
+        })
+}
+
 /// The shared request is the pre-pool, pre-WAF parse of all inbound wire formats. It retains
 /// caller directives even when placement has since moved them to contents or stripped them.
 pub fn build_gemini_persona_mask_audit(
     draft: &AttemptDraft,
-    plan: Option<(&GoogleAiPlanConfig, &GoogleInteractionsPayload)>,
+    payload: GeminiPromptPayload<'_>,
 ) -> (Option<PersonaHideConfig>, Option<PersonaResponseMaskConfig>) {
     if draft.gateway_injected_system_indices.is_empty() {
         return (None, None);
     }
     // An override replaces the entire source, even if its replacement happens to contain
     // a copy of the previous prompt. Prepend/append retain the original instruction.
-    let plan_system = match plan {
-        Some((cfg, _)) if cfg.system_prompt_mode == GoogleAiPlanSystemPromptMode::Override => {
+    let mut crag_parts = match payload {
+        GeminiPromptPayload::Plan(cfg, _)
+            if cfg.system_prompt_mode == GoogleAiPlanSystemPromptMode::Override =>
+        {
             return (None, None);
         }
-        Some((_, payload)) => Some(payload.system_instruction.as_deref().unwrap_or_default()),
-        None => None,
+        GeminiPromptPayload::Plan(..) => None,
+        GeminiPromptPayload::Crag(body) => Some(
+            body.system_instruction
+                .as_ref()
+                .and_then(|sys| sys.get("parts"))
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten(),
+        ),
     };
     let mut caller_texts: HashSet<_> = draft
         .shared_base()
@@ -80,8 +113,18 @@ pub fn build_gemini_persona_mask_audit(
     let mut injected_texts = Vec::new();
     let mut injected_chars = 0;
     let mut caller_chars = 0;
-    for (index, dir) in draft.directives().iter().enumerate() {
-        let wire = dir.text.trim();
+    for (index, dir) in rendered_directives(draft, crag_parts.is_some()) {
+        // ACP trimming rewrites parts in place. It can shorten multiple parts in one
+        // pass, so consume one final part for every emitted leading directive.
+        let wire = match (&mut crag_parts, dir.position) {
+            (Some(parts), DirectivePos::Leading) => parts
+                .next()
+                .and_then(|p| p.get("text"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim(),
+            _ => dir.text.trim(),
+        };
         if wire.is_empty() {
             continue;
         }
@@ -89,10 +132,16 @@ pub fn build_gemini_persona_mask_audit(
         // measured on the exact redacted text that reached the provider.
         let restored = draft.id_map.restore_mapped_text_cow(wire).into_owned();
         if draft.gateway_injected_system_indices.contains(&index) {
-            if plan_system.is_none_or(|system| system.contains(wire)) {
-                injected_chars += wire.encode_utf16().count();
-                injected_texts.push(restored);
+            if let GeminiPromptPayload::Plan(_, body) = payload
+                && !body
+                    .system_instruction
+                    .as_deref()
+                    .is_some_and(|system| system.contains(wire))
+            {
+                continue;
             }
+            injected_chars += wire.encode_utf16().count();
+            injected_texts.push(restored);
         } else {
             caller_chars += wire.encode_utf16().count();
             caller_texts.insert(restored);
@@ -370,20 +419,7 @@ impl PlatformBuilder for GeminiNativeBuilder {
         let mut sys_parts: Vec<Value> = Vec::new();
         let mut mid_turn_reminders: HashMap<usize, Vec<String>> = HashMap::new();
 
-        for dir in draft.directives() {
-            // Defense-in-depth (`BUG-G1`): never forward or wrap inbound `OfficialHarness`
-            // directives (or WAF-stripped empty / empty-envelope directives) onto `GeminiCrag`.
-            if is_crag && matches!(dir.origin, DirectiveOrigin::OfficialHarness(_)) {
-                continue;
-            }
-            let trimmed = dir.text.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let (_, unwrapped_inner) = ReminderWrapper::detect_and_unwrap(trimmed);
-            if unwrapped_inner.trim().is_empty() {
-                continue;
-            }
+        for (_, dir) in rendered_directives(draft, is_crag) {
             match dir.position {
                 DirectivePos::Leading => {
                     let rendered = if dir.wrapper == ReminderWrapper::Plain {

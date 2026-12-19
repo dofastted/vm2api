@@ -1752,17 +1752,6 @@ pub(super) fn pool_prompt_mode_str(mode: SystemPromptMode) -> &'static str {
     }
 }
 
-pub(super) fn insert_leading_directive_tail(
-    directives: &mut Vec<SystemDirective>,
-    dir: SystemDirective,
-) {
-    let idx = directives
-        .iter()
-        .rposition(|d| d.position == DirectivePos::Leading)
-        .map_or(0, |pos| pos + 1);
-    directives.insert(idx, dir);
-}
-
 pub(super) fn make_pool_custom_directive(text: &str) -> SystemDirective {
     SystemDirective {
         origin: DirectiveOrigin::CustomSystem,
@@ -1975,49 +1964,46 @@ pub(super) fn apply_pool_prompt_policy_to_draft(
             Value::String(pool_prompt_mode_str(policy.mode).to_owned()),
         );
     }
-    match policy.mode {
-        SystemPromptMode::Override => {
-            let merge_policy = policy
-                .client_system_policy
-                .unwrap_or(ClientSystemPolicy::PrependPool);
-            if merge_policy == ClientSystemPolicy::ReplaceClient {
-                draft.directives_mut().retain(|d| {
-                    !(d.position == DirectivePos::Leading
-                        && matches!(d.origin, DirectiveOrigin::CustomSystem))
-                });
-            }
-            let txt = policy.text.as_deref().unwrap_or("").trim();
-            if !txt.is_empty() {
-                draft
-                    .passthrough_mut()
-                    .extra_fields
-                    .insert("pool_prompt_text".to_owned(), Value::String(txt.to_owned()));
-                let dir = make_pool_custom_directive(txt);
-                match merge_policy {
-                    ClientSystemPolicy::AppendPool => {
-                        insert_leading_directive_tail(draft.directives_mut(), dir);
-                    }
-                    ClientSystemPolicy::PrependPool | ClientSystemPolicy::ReplaceClient => {
-                        draft.directives_mut().insert(0, dir);
-                    }
-                }
-            }
-        }
-        SystemPromptMode::Append => {
-            let txt = policy.text.as_deref().unwrap_or("").trim();
-            if !txt.is_empty() {
-                draft
-                    .passthrough_mut()
-                    .extra_fields
-                    .insert("pool_prompt_text".to_owned(), Value::String(txt.to_owned()));
-                insert_leading_directive_tail(
-                    draft.directives_mut(),
-                    make_pool_custom_directive(txt),
-                );
-            }
-        }
-        _ => {}
+    let merge = match policy.mode {
+        SystemPromptMode::Override => policy
+            .client_system_policy
+            .unwrap_or(ClientSystemPolicy::PrependPool),
+        SystemPromptMode::Append => ClientSystemPolicy::AppendPool,
+        _ => return,
+    };
+    if merge == ClientSystemPolicy::ReplaceClient {
+        draft.retain_directives_mut(|d| {
+            !(d.position == DirectivePos::Leading
+                && matches!(d.origin, DirectiveOrigin::CustomSystem))
+        });
     }
+    let Some(text) = policy
+        .text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    let index = if merge == ClientSystemPolicy::AppendPool {
+        draft
+            .directives()
+            .iter()
+            .rposition(|d| d.position == DirectivePos::Leading)
+            .map_or(0, |pos| pos + 1)
+    } else {
+        0
+    };
+    draft.passthrough_mut().extra_fields.insert(
+        "pool_prompt_text".to_owned(),
+        Value::String(text.to_owned()),
+    );
+    draft
+        .directives_mut()
+        .insert(index, make_pool_custom_directive(text));
+    // The pool policy runs once per fresh attempt. Text alone cannot identify its origin
+    // after harness stripping, or distinguish an identical caller directive on cache hits.
+    draft.gateway_injected_system_indices.push(index);
 }
 
 pub(super) fn proto_to_ir_cache_ttl(ttl: ProtoCacheTtl) -> gateway_ir::CacheTtl {
@@ -2321,12 +2307,31 @@ pub(super) fn run_sanitizer_with_prefix_cache(
             .then(|| serde_json::to_value(draft.tools()).ok())
             .flatten();
         let raw_turns = group_draft_items_by_turn(draft.items());
-        let sys_digest = raw_sys.as_ref().map(compute_segment_digest);
+        let sys_digest = raw_sys.as_ref().map(|system| {
+            let digest = compute_segment_digest(system);
+            if target_channel == TargetChannel::GeminiCrag
+                && !draft.gateway_injected_system_indices.is_empty()
+            {
+                compute_segment_digest(&serde_json::json!([
+                    digest,
+                    draft.gateway_injected_system_indices
+                ]))
+            } else {
+                digest
+            }
+        });
         let tools_digest = raw_tools.as_ref().map(compute_segment_digest);
-        let turn_digests: Vec<String> = raw_turns
+        let mut turn_digests: Vec<String> = raw_turns
             .iter()
             .map(|(_, v, _)| compute_segment_digest(v))
             .collect();
+        // Gemini may attach caller directives to turn one. Its frozen prefix must
+        // follow the same source boundary as the system segment.
+        if target_channel == TargetChannel::GeminiCrag
+            && let (Some(system), Some(first)) = (&sys_digest, turn_digests.first_mut())
+        {
+            *first = compute_segment_digest(&serde_json::json!([system, first]));
+        }
         let prepared = cache_mutex.lock().unwrap().prepare_for_channel(
             *ch,
             ns,

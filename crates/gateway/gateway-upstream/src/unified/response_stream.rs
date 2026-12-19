@@ -147,6 +147,8 @@ pub(super) fn decode_upstream_json_events(
 // Model Routing, Token Estimation & Redactor Config Helpers
 // ============================================================================
 
+const MAX_PENDING_SIGNATURES: usize = 64;
+
 /// A Gemini part signature may occur inside a still-open text or thinking block.
 struct SignedBlockMasker {
     text: PersonaTextStreamMasker,
@@ -161,16 +163,21 @@ impl SignedBlockMasker {
         }
     }
 
-    fn marker(&mut self, event: FlatStreamEvent, out: &mut Vec<FlatStreamEvent>) {
+    fn marker(
+        &mut self,
+        event: FlatStreamEvent,
+        delta: impl Fn(String) -> FlatStreamEvent,
+        out: &mut Vec<FlatStreamEvent>,
+    ) {
+        // End this matching window before accepting another signature. Emitting only the
+        // oldest marker would let it overtake earlier text if the prefix later mismatches.
+        if self.markers.len() == MAX_PENDING_SIGNATURES {
+            self.emit("", true, delta, out);
+        }
         let pending = self.text.pending_bytes();
         if pending == 0 {
             out.push(event);
             return;
-        }
-        // Repeated metadata without text must never grow the queue indefinitely.
-        // At saturation forward the oldest signature, keeping the prefix private.
-        if self.markers.len() == 64 {
-            out.push(self.markers.remove(0).1);
         }
         self.markers.push((pending, event));
     }
@@ -378,7 +385,11 @@ impl GenericStreamMaskState {
             | FlatStreamEvent::SealedThinking { index, .. } => {
                 if let Some(block) = self.thinking_maskers.get_mut(&index) {
                     self.signed_index = Some(index);
-                    block.marker(event, out);
+                    block.marker(
+                        event,
+                        |text| FlatStreamEvent::ThinkingDelta { index, text },
+                        out,
+                    );
                 } else {
                     out.push(event);
                 }
@@ -386,7 +397,15 @@ impl GenericStreamMaskState {
             FlatStreamEvent::TextSignature { index, .. } => {
                 if let Some(block) = self.text_maskers.get_mut(&index) {
                     self.signed_index = Some(index);
-                    block.marker(event, out);
+                    block.marker(
+                        event,
+                        |text| FlatStreamEvent::TextDelta {
+                            index,
+                            text,
+                            phase: self.text_phases.get(&index).cloned(),
+                        },
+                        out,
+                    );
                 } else {
                     out.push(event);
                 }

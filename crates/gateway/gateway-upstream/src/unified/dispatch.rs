@@ -194,7 +194,8 @@ impl FailoverRunner {
         ),
         GatewayError,
     > {
-        let gemini_prompt_audit = |plan| {
+        use gateway_platform::gemini_native::GeminiPromptPayload;
+        let gemini_prompt_audit = |payload| {
             if super::request_prep::resolve_effective_gemini_prompt_mask_enabled(
                 slot_ctx,
                 draft.facts().client_origin.is_agy_cli(),
@@ -202,7 +203,7 @@ impl FailoverRunner {
                 vm_rec,
                 routing_raw,
             ) {
-                gateway_platform::gemini_native::build_gemini_persona_mask_audit(draft, plan)
+                gateway_platform::gemini_native::build_gemini_persona_mask_audit(draft, payload)
             } else {
                 (None, None)
             }
@@ -921,6 +922,8 @@ impl FailoverRunner {
                             e.to_string(),
                         ))
                     })?;
+                let (persona_hide, persona_mask) =
+                    gemini_prompt_audit(GeminiPromptPayload::Crag(&outbound.payload));
                 // Internal per-request kernel policy from the live `routing.gemini.pool` (the
                 // inbound `gateway_policy` key is stripped at parse time, so it is never the
                 // caller's). The kernel's first-byte deadline sits just below ours, so the kernel
@@ -1049,7 +1052,6 @@ impl FailoverRunner {
                             .and_then(|v| v.to_str().ok())
                             .and_then(|s| session_id_for_log(Some(s)))
                     });
-                let (persona_hide, persona_mask) = gemini_prompt_audit(None);
                 let attempt_meta = DispatchedAttemptMeta {
                     upstream_model,
                     outbound_session_id,
@@ -1117,7 +1119,7 @@ impl FailoverRunner {
                 let dec = GoogleInteractionsUpstreamEventDecoder::new(upstream_model.clone())
                     .with_account_id(slot_ctx.account_id.clone());
                 let (persona_hide, persona_mask) =
-                    gemini_prompt_audit(Some((&gap_cfg, &outbound.payload)));
+                    gemini_prompt_audit(GeminiPromptPayload::Plan(&gap_cfg, &outbound.payload));
                 let attempt_meta = DispatchedAttemptMeta {
                     upstream_model,
                     outbound_session_id: session_id_for_log(fallback_session_seed),

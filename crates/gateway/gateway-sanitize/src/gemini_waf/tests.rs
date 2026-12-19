@@ -896,6 +896,7 @@ fn strict_pure_preserves_pool_override_and_append_while_stripping_caller_after_i
         draft
             .directives_mut()
             .insert(index, SystemDirective::custom_leading(prompt));
+        draft.gateway_injected_system_indices.push(index);
         strict.sanitize(&mut draft, &make_gemini_ctx()).unwrap();
         assert_eq!(draft.directives().len(), 1);
         assert_eq!(draft.directives()[0].position, DirectivePos::Leading);
@@ -2702,19 +2703,18 @@ fn pool_override_mask_marks_the_first_leading_match_not_a_later_caller_copy() {
             serde_json::json!("POOL OPERATOR TEXT"),
         );
     }
-    let ctx = make_gemini_ctx();
-    let cfg = GeminiWafConfig::default();
-    let mask = compute_pool_operator_directive_mask(&draft, &ctx, &cfg);
-    assert_eq!(mask, vec![true, false]);
+    assert_eq!(compute_pool_operator_directive_mask(&draft), [false, false]);
+    draft.gateway_injected_system_indices.push(0);
+    assert_eq!(compute_pool_operator_directive_mask(&draft), [true, false]);
+    draft.gateway_injected_system_indices[0] = 1;
+    assert_eq!(compute_pool_operator_directive_mask(&draft), [false, true]);
+    draft.gateway_injected_system_indices.clear();
     for text in [json!(" "), Value::Null] {
         draft
             .passthrough_mut()
             .extra_fields
             .insert("pool_prompt_text".into(), text);
-        assert_eq!(
-            compute_pool_operator_directive_mask(&draft, &ctx, &cfg),
-            [false, false]
-        );
+        assert_eq!(compute_pool_operator_directive_mask(&draft), [false, false]);
     }
 }
 

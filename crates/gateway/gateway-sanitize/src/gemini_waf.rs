@@ -136,11 +136,11 @@ impl GeminiWafPreSanitizer {
     pub fn apply_replacement_rules(
         &self,
         draft: &mut AttemptDraft,
-        ctx: &SlotContext,
+        _ctx: &SlotContext,
     ) -> Result<(), SanitizeError> {
         let cfg = self.resolve_effective_config(draft);
         let compiled = placement::compile_replacement_rules(&cfg.replacement_rules)?;
-        let op_mask = placement::compute_pool_operator_directive_mask(draft, ctx, &cfg);
+        let op_mask = placement::compute_pool_operator_directive_mask(draft);
         placement::apply_compiled_rules_to_directives(draft, &compiled, &op_mask)?;
         placement::apply_compiled_rules_to_body_and_tools(draft, &compiled)
     }
@@ -199,9 +199,9 @@ impl PlatformPreSanitizer for GeminiWafPreSanitizer {
     }
 
     fn sanitize(&self, draft: &mut AttemptDraft, ctx: &SlotContext) -> Result<(), SanitizeError> {
-        draft.gateway_injected_system_indices.clear();
         // Hard exemption (#3026 / C4): Gemini API-Direct is 100% exempt from WAF v2 & placement.
         if ctx.is_exempt_api_direct() {
+            draft.gateway_injected_system_indices.clear();
             return Ok(());
         }
 
@@ -288,15 +288,8 @@ impl PlatformPreSanitizer for GeminiWafPreSanitizer {
         // prompts BEFORE Policy/WAF mutates identities.
         let is_compact_exempt = placement::is_gemini_compact_exempt(draft);
         let existing_gp = placement::detach_existing_global_prompt(draft, ctx, &cfg);
-        // Reusing the first caller directive for idempotence added no new copy. An
-        // operator directive separately inserted alongside it is still billable overhead.
-        let reused_caller = existing_gp.as_ref().is_some_and(|gp| {
-            draft.shared_base().directives.iter().any(|dir| {
-                dir.position == DirectivePos::Leading && dir.text.trim() == gp.text.trim()
-            })
-        });
         let had_caller_leading_system =
-            placement::has_caller_leading_system_before_policy(draft, ctx, &cfg);
+            placement::has_caller_leading_system_before_policy(draft, &cfg);
         let is_official_agy = agy_strip::apply_agy_cli_strip_with_config(draft, &cfg);
         let official_agy_passthrough = ctx.official_passthrough && is_official_agy;
 
@@ -306,7 +299,6 @@ impl PlatformPreSanitizer for GeminiWafPreSanitizer {
         let compiled_rules = placement::compile_replacement_rules(&cfg.replacement_rules)?;
         let mut is_operator_leading = placement::apply_step_b1_policy_with_compiled(
             draft,
-            ctx,
             &cfg,
             &compiled_rules,
             existing_gp,
@@ -339,7 +331,9 @@ impl PlatformPreSanitizer for GeminiWafPreSanitizer {
         // Bypassed for verified official `agycli` passthrough traffic (`official_passthrough=true`)
         // so user text & tool descriptions are not mangled by third-party WAF rules while Step A/C/E/F
         // still enforce official tag/envelope stripping and wire hygiene.
-        if !official_agy_passthrough {
+        if official_agy_passthrough {
+            draft.gateway_injected_system_indices.clear();
+        } else {
             waf_v2::apply_waf_v2_internal(
                 draft,
                 ctx,
@@ -348,21 +342,6 @@ impl PlatformPreSanitizer for GeminiWafPreSanitizer {
                 had_caller_leading_system,
                 Some(&mut is_operator_leading),
             )?;
-
-            // Identical caller and operator copies still occupy distinct input positions.
-            draft.gateway_injected_system_indices = draft
-                .directives()
-                .iter()
-                .zip(&is_operator_leading)
-                .enumerate()
-                .skip(usize::from(reused_caller))
-                .filter(|(_, (dir, operator))| {
-                    **operator
-                        && dir.position == DirectivePos::Leading
-                        && !dir.text.trim().is_empty()
-                })
-                .map(|(index, _)| index)
-                .collect();
         }
 
         // Step B2 (Place post-WAF): relocate post-WAF caller leading directives into Turn-1

@@ -19,6 +19,7 @@ import {
   cragGeminiUsageMaskEnabled,
   geminiWafConfigFromRouting,
   normalizeGeminiWafConfig,
+  setCragGeminiPersona,
   setCragGeminiUsageMask,
   type GeminiWafSanitizerConfig,
 } from './google-prompt'
@@ -282,7 +283,20 @@ export function mergeRoutingDraftFromServer({
     const nextCompat = asRecord(nextServer.compatibility)
     if (!prevCompat) return nextCompat
     const baseCompat = asRecord(baseline.compatibility)
-    const merged = mergeObjectKeys(prevCompat, baseCompat, nextCompat)
+    let merged = mergeObjectKeys(prevCompat, baseCompat, nextCompat)
+    // Undo can remove the field on a legacy draft. Once the submitted preset is
+    // persisted, omission no longer reverses it in a shallow PUT patch.
+    if (
+      submittedDraft &&
+      prevCompat.craggemini_persona_preset === undefined &&
+      baseCompat?.craggemini_persona_preset !== undefined
+    ) {
+      merged = setCragGeminiPersona(
+        merged,
+        cragGeminiPersonaFromCompat(prevCompat),
+        nextCompat
+      )
+    }
     // A save or background refresh can change the other preset independently.
     let masks = nextCompat ?? {}
     for (const preset of CRAGGEMINI_PERSONA_PRESETS) {

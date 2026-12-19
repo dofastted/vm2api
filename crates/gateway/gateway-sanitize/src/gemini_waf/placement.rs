@@ -58,7 +58,7 @@ pub(super) fn apply_step_b_with_config(
     let compiled = compile_replacement_rules(&cfg.replacement_rules)?;
     let existing_gp = detach_existing_global_prompt(draft, ctx, cfg);
     let is_operator_leading =
-        apply_step_b1_policy_with_compiled(draft, ctx, cfg, &compiled, existing_gp)?;
+        apply_step_b1_policy_with_compiled(draft, cfg, &compiled, existing_gp)?;
     if compiled.iter().any(|r| r.scope == ReplacementScope::All) {
         apply_compiled_rules_to_body_and_tools(draft, &compiled)?;
     }
@@ -216,23 +216,44 @@ pub(super) fn detach_existing_global_prompt(
     draft: &mut AttemptDraft,
     ctx: &SlotContext,
     cfg: &GeminiWafConfig,
-) -> Option<SystemDirective> {
-    let raw_gp = cfg
+) -> (Option<SystemDirective>, bool) {
+    let Some(raw_gp) = cfg
         .global_prompt
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())?;
+        .filter(|s| !s.is_empty())
+    else {
+        return (None, false);
+    };
     let scrubbed_gp = preview_scrubbed_global_prompt(raw_gp, draft, ctx, cfg);
     let scrubbed_opt = (!scrubbed_gp.is_empty()).then_some(scrubbed_gp.as_str());
-    let first_non_empty_leading = draft
+    let Some(first_non_empty_leading) = draft
         .directives()
         .iter()
-        .position(|d| d.position == DirectivePos::Leading && !d.text.trim().is_empty())?;
+        .position(|d| d.position == DirectivePos::Leading && !d.text.trim().is_empty())
+    else {
+        return (None, false);
+    };
     let candidate = &draft.directives()[first_non_empty_leading];
     if is_matching_global_prompt_directive(candidate, raw_gp, scrubbed_opt) {
-        Some(draft.directives_mut().remove(first_non_empty_leading))
+        let reused_caller = !draft
+            .gateway_injected_system_indices
+            .contains(&first_non_empty_leading);
+        draft.gateway_injected_system_indices.retain_mut(|index| {
+            if *index == first_non_empty_leading {
+                return false;
+            }
+            if *index > first_non_empty_leading {
+                *index -= 1;
+            }
+            true
+        });
+        (
+            Some(draft.directives_mut().remove(first_non_empty_leading)),
+            reused_caller,
+        )
     } else {
-        None
+        (None, false)
     }
 }
 
@@ -329,70 +350,23 @@ fn strip_turn1_attached_envelopes_for_strict_pure(draft: &mut AttemptDraft, tag:
     }
 }
 
-pub(super) fn compute_pool_operator_directive_mask(
-    draft: &AttemptDraft,
-    ctx: &SlotContext,
-    cfg: &GeminiWafConfig,
-) -> Vec<bool> {
+pub(super) fn compute_pool_operator_directive_mask(draft: &AttemptDraft) -> Vec<bool> {
     let mut mask = vec![false; draft.directives().len()];
-    let extra = &draft.passthrough().extra_fields;
-    let pool_mode = extra
-        .get("pool_prompt_mode")
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase());
-    let Some(mode) = pool_mode.as_deref() else {
-        return mask;
-    };
-    if mode != "override" && mode != "append" {
-        return mask;
-    }
-    let pool_text = extra
-        .get("pool_prompt_text")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-
-    let Some(pt) = pool_text else {
-        return mask;
-    };
-
-    let scrubbed_pt = preview_scrubbed_global_prompt(&pt, draft, ctx, cfg);
-    let matches_pool = |d: &SystemDirective| -> bool {
-        if d.position != DirectivePos::Leading {
-            return false;
+    for &index in &draft.gateway_injected_system_indices {
+        if let Some(flag) = mask.get_mut(index) {
+            *flag = true;
         }
-        let trimmed = d.text.trim();
-        trimmed == pt || (!scrubbed_pt.is_empty() && trimmed == scrubbed_pt)
-    };
-
-    let dirs = draft.directives();
-    if mode == "override" {
-        if let Some(first_leading) = dirs
-            .iter()
-            .position(|d| d.position == DirectivePos::Leading && !d.text.trim().is_empty())
-        {
-            if matches_pool(&dirs[first_leading]) {
-                mask[first_leading] = true;
-                return mask;
-            }
-        }
-    }
-    if let Some(last_match) = dirs.iter().rposition(&matches_pool) {
-        mask[last_match] = true;
     }
     mask
 }
 
 pub(super) fn has_caller_leading_system_before_policy(
     draft: &AttemptDraft,
-    ctx: &SlotContext,
     cfg: &GeminiWafConfig,
 ) -> bool {
     let strip_billing = cfg.waf_enabled && cfg.strip_billing_headers;
-    let pool_mask = compute_pool_operator_directive_mask(draft, ctx, cfg);
     let has_caller_dir = draft.directives().iter().enumerate().any(|(idx, d)| {
-        if pool_mask.get(idx).copied().unwrap_or(false)
+        if draft.gateway_injected_system_indices.contains(&idx)
             || d.position != DirectivePos::Leading
             || d.text.trim().is_empty()
         {
@@ -420,12 +394,11 @@ pub(super) fn has_caller_leading_system_before_policy(
 
 pub(super) fn apply_step_b1_policy_with_compiled(
     draft: &mut AttemptDraft,
-    ctx: &SlotContext,
     cfg: &GeminiWafConfig,
     compiled: &[CompiledReplacementRule],
-    existing_gp: Option<SystemDirective>,
+    (existing_gp, reused_caller): (Option<SystemDirective>, bool),
 ) -> Result<Vec<bool>, SanitizeError> {
-    let mut is_operator_leading = compute_pool_operator_directive_mask(draft, ctx, cfg);
+    let mut is_operator_leading = compute_pool_operator_directive_mask(draft);
 
     // 0. Run production `craggemini_inbound_system_mode == keyword_replace` rules strictly
     //    on inbound caller `Leading` directives BEFORE `global_prompt` is prepended.
@@ -490,6 +463,14 @@ pub(super) fn apply_step_b1_policy_with_compiled(
         is_operator_leading.insert(0, true);
     }
 
+    // A caller directive reused as the global prompt stays in system for placement,
+    // but only separately inserted copies are billable. Record this before WAF pruning.
+    draft.gateway_injected_system_indices = is_operator_leading
+        .iter()
+        .enumerate()
+        .skip(usize::from(reused_caller))
+        .filter_map(|(index, operator)| operator.then_some(index))
+        .collect();
     Ok(is_operator_leading)
 }
 
