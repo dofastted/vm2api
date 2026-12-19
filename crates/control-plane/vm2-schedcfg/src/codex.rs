@@ -13,11 +13,13 @@ use crate::claude::{
     is_concurrency_pinned, is_soft_quota_temp_park_reason, normalize_model_allowlist,
     temp_unschedulable_state,
 };
+use crate::codex_quota_record::{self, FieldValue, newest_codex_reading};
 use crate::credential_weight::resolve_credential_schedule_level;
 use crate::js::{
     Js, clamp_int, coalesce, is_integer_number, is_nullish, n, opt_num, optional_positive_int,
     path, positive_int_or_null, prop, to_js_string, to_number, truthy,
 };
+use scheduler_proto::codex_quota::QuotaField;
 use serde_json::{Map, Value, json};
 use vm2_core::jscompat_local::math_round;
 use vm2_core::jscompat_local::string::js_trim;
@@ -111,11 +113,6 @@ fn or_null(v: Js<'_>) -> Value {
     v.filter(|x| !x.is_null()).cloned().unwrap_or(Value::Null)
 }
 
-/// `Object.keys(v).length > 0` for an object source of a spread.
-fn has_keys(v: Js<'_>) -> bool {
-    !js_spread(v).is_empty()
-}
-
 fn empty_snapshot() -> Value {
     json!({
         "primary_used_percent": null,
@@ -169,19 +166,19 @@ pub fn codex_window_id_from_minutes(minutes: Option<f64>) -> Option<String> {
         return None;
     }
     let s = |x: f64| to_js_string(Some(&n(x)));
-    Some(if mins == 300.0 {
-        "5h".to_owned()
-    } else if mins == 10080.0 {
-        "7d".to_owned()
-    } else if mins == 1440.0 {
-        "24h".to_owned()
-    } else if mins > 1440.0 && mins % 1440.0 == 0.0 {
-        format!("{}d", s(mins / 1440.0))
-    } else if mins % 60.0 == 0.0 {
-        format!("{}h", s(mins / 60.0))
-    } else {
-        format!("{}m", s(mins))
-    })
+    Some(
+        if let Some(field) = QuotaField::window_from_minutes(mins as i64) {
+            field.id().to_owned()
+        } else if mins == 1440.0 {
+            "24h".to_owned()
+        } else if mins > 1440.0 && mins % 1440.0 == 0.0 {
+            format!("{}d", s(mins / 1440.0))
+        } else if mins % 60.0 == 0.0 {
+            format!("{}h", s(mins / 60.0))
+        } else {
+            format!("{}m", s(mins))
+        },
+    )
 }
 
 /// One entry of `extractCodexWindows`.
@@ -489,118 +486,19 @@ pub fn codex_window_reading(reading: &Value, id: &str) -> Option<CodexWindowRead
     })
 }
 
-/// Whether `extra` carries data (a used percent or a reset) in the `codex_<role>_*` keys.
-fn role_has_data(extra: &Map<String, Value>, role: &str) -> bool {
-    ["used_percent", "reset_at", "reset_after_seconds"]
-        .iter()
-        .any(|f| truthy_or_null(extra.get(&format!("codex_{role}_{f}"))) != Value::Null)
-        || num_of(extra.get(&format!("codex_{role}_used_percent"))).is_some()
-}
-
-/// Overlay a newer Codex reading `patch` (role-keyed `codex_primary_*` / `codex_secondary_*`,
-/// `codex_usage_updated_at`) on the extra it lands on (vm.json `codex.extra` or a runtime row's
-/// `extra`), window by window (#4635 review P1-3). A standard window (5h / 7d) the patch does not
-/// carry keeps the older reading instead of being dropped: a frame or an answer with only the 7d
-/// window, or one that files its 7d under the role the older reading used for 5h (the probe files
-/// 5h as `primary`, the passive headers default `primary` to 7d), must not zero the 5h window.
-/// A window kept this way keeps its own sample time (`codex_<id>_sampled_at`), so the restart
-/// seed does not take it for as new as the patch.
-///
-/// Plain key overlay (Node's `{ ...extra, ...patch }`) when nothing is lost; when the overlay
-/// would lose a window, both standard windows are written back under their canonical roles
-/// (`primary` = 5h, `secondary` = 7d, explicit `window_minutes`). A patch with a non-standard
-/// window (24h, …) in both roles keeps the plain overlay.
+/// Compatibility overlay for callers that already supply a newer patch. The latest
+/// windows use the shared snapshot timestamp, older windows keep their individual clocks.
 pub fn merge_codex_extra(older: Option<&Value>, patch: &Map<String, Value>) -> Map<String, Value> {
-    let mut merged = older
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    for (k, v) in patch {
-        merged.insert(k.clone(), v.clone());
-    }
-    let Some(older) = older.filter(|o| o.as_object().is_some_and(|m| !m.is_empty())) else {
-        return merged;
-    };
-    let patch_value = Value::Object(patch.clone());
-    let patch_moves_time = truthy(patch.get("codex_usage_updated_at"));
-    let mut kept: Vec<(&str, CodexWindowReading)> = Vec::new();
-    let mut lost = false;
-    for id in ["5h", "7d"] {
-        if codex_window_reading(&patch_value, id).is_some() {
-            merged.remove(&format!("codex_{id}_sampled_at"));
-            continue;
-        }
-        let Some(old) = codex_window_reading(older, id) else {
-            continue;
-        };
-        let still = codex_window_reading(&Value::Object(merged.clone()), id);
-        if still.as_ref().map(|w| (w.used_percent, &w.reset_at))
-            != Some((old.used_percent, &old.reset_at))
-        {
-            lost = true;
-        }
-        if patch_moves_time && let Some(at) = old.sampled_ms {
-            merged.insert(format!("codex_{id}_sampled_at"), json!(at));
-        }
-        kept.push((id, old));
-    }
-    if !lost {
-        return merged;
-    }
-    let patch_role = |role: &str| role_has_data(patch, role);
-    let patch_custom = ["primary", "secondary"].iter().any(|role| {
-        patch_role(role)
-            && num_of(patch.get(&format!("codex_{role}_window_minutes")))
-                .and_then(|m| codex_window_id_from_minutes(Some(m)))
-                .is_some_and(|id| id != "5h" && id != "7d")
-    });
-    if patch_custom {
-        return merged;
-    }
-    let mut windows: Vec<(&str, CodexWindowReading)> = Vec::new();
-    for id in ["5h", "7d"] {
-        if let Some(w) = codex_window_reading(&patch_value, id) {
-            windows.push((id, w));
-        } else if let Some((_, w)) = kept.iter().find(|(k, _)| *k == id) {
-            windows.push((id, w.clone()));
+    let mut extra =
+        codex_quota_record::merge_codex_reading(older, None, patch, None, None, u64::MAX).extra;
+    let newest = codex_sample_time_ms(extra.get("codex_usage_updated_at"));
+    for field in QuotaField::WINDOWS {
+        let key = format!("codex_{}_sampled_at", field.id());
+        if codex_sample_time_ms(extra.get(&key)) == newest {
+            extra.remove(&key);
         }
     }
-    for (role, id) in [("primary", "5h"), ("secondary", "7d")] {
-        let w = windows.iter().find(|(k, _)| *k == id).map(|(_, w)| w);
-        let minutes = if id == "5h" { 300 } else { 10080 };
-        let carried = kept.iter().any(|(k, _)| *k == id);
-        merged.insert(
-            format!("codex_{role}_used_percent"),
-            opt_num(w.and_then(|w| w.used_percent)),
-        );
-        merged.insert(
-            format!("codex_{role}_window_minutes"),
-            if w.is_some() {
-                json!(minutes)
-            } else {
-                Value::Null
-            },
-        );
-        merged.insert(
-            format!("codex_{role}_reset_at"),
-            w.map_or(Value::Null, CodexWindowReading::absolute_reset),
-        );
-        // A carried window's relative reset counted from its own, older sample time.
-        merged.insert(
-            format!("codex_{role}_reset_after_seconds"),
-            opt_num(w.filter(|_| !carried).and_then(|w| w.reset_after_seconds)),
-        );
-        // The normalized `codex_<id>_*` copy the probe writes next to the role keys (the patch
-        // writes it as null for the window it lacks).
-        if carried && merged.contains_key(&format!("codex_{id}_used_percent")) {
-            let w = w.expect("a carried window is present");
-            merged.insert(format!("codex_{id}_used_percent"), opt_num(w.used_percent));
-            merged.insert(format!("codex_{id}_window_minutes"), json!(minutes));
-            merged.insert(format!("codex_{id}_reset_at"), w.absolute_reset());
-            merged.insert(format!("codex_{id}_reset_after_seconds"), Value::Null);
-        }
-    }
-    merged
+    extra
 }
 
 /// `codexUnifiedForUsageProbe(viewOrExtra)` (codex-usage.mjs:238): the account-shaped `unified` the
@@ -660,17 +558,28 @@ pub fn merge_codex_runtime_into_vm(vm: &Value, rt: Option<&Value>, now: f64) -> 
     }
     let r = Some(rt);
     let v = Some(vm);
-    let rt_extra = prop(r, "extra");
-    let has_authoritative_usage =
-        !is_nullish(prop(r, "usage_updated_at")) || (truthy(rt_extra) && has_keys(rt_extra));
-    let mut merged_extra = if has_authoritative_usage {
-        js_spread(rt_extra.filter(|x| truthy(Some(x))))
-    } else {
-        js_spread(
-            crate::js::or(path(v, &["codex", "extra"]), prop(v, "codex_extra"))
-                .filter(|x| truthy(Some(x))),
-        )
-    };
+    let picked = newest_codex_reading(vm, r, now as u64);
+    let mut merged_extra = Map::new();
+    for source in [
+        path(v, &["codex", "extra"]).or_else(|| prop(v, "codex_extra")),
+        prop(r, "extra"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if source
+            .get(codex_quota_record::ACCOUNT_KEY)
+            .and_then(Value::as_str)
+            .is_some_and(|key| Some(key) != picked.account.as_deref())
+        {
+            continue;
+        }
+        merged_extra.extend(js_spread(Some(source)));
+    }
+    if let Some(account) = &picked.account {
+        merged_extra.insert(codex_quota_record::ACCOUNT_KEY.into(), json!(account));
+    }
+    codex_quota_record::write_windows(&mut merged_extra, &picked, [false; 3]);
     if !is_nullish(prop(r, "limited_until_ms")) && !truthy(merged_extra.get("codex_limited_until"))
     {
         js_set(
@@ -704,7 +613,6 @@ pub fn merge_codex_runtime_into_vm(vm: &Value, rt: Option<&Value>, now: f64) -> 
     js_set(&mut next_codex, "usage", usage.clone());
     for (rt_key, codex_key) in [
         ("email", "email"),
-        ("chatgpt_account_id", "chatgpt_account_id"),
         ("plan_type", "plan_type"),
         ("chatgpt_plan_type", "chatgpt_plan_type"),
         (
@@ -716,14 +624,14 @@ pub fn merge_codex_runtime_into_vm(vm: &Value, rt: Option<&Value>, now: f64) -> 
             js_set(&mut next_codex, codex_key, x.clone());
         }
     }
-    let credits = prop(r, "credits").filter(|x| truthy(Some(x)));
-    if has_authoritative_usage {
-        match credits {
-            Some(c) => js_set(&mut next_codex, "credits", c.clone()),
-            None => js_delete(&mut next_codex, "credits"),
-        }
-    } else if let Some(c) = credits {
-        js_set(&mut next_codex, "credits", c.clone());
+    if codex_chatgpt_account_session_key(vm).is_none()
+        && let Some(id) = prop(r, "chatgpt_account_id").filter(|x| truthy(Some(x)))
+    {
+        js_set(&mut next_codex, "chatgpt_account_id", id.clone());
+    }
+    match picked.get(QuotaField::Credits).map(|s| &s.value) {
+        Some(FieldValue::Credits(c)) => js_set(&mut next_codex, "credits", c.clone()),
+        _ => js_delete(&mut next_codex, "credits"),
     }
     for k in ["reset_credits", "window_history"] {
         if let Some(x) = prop(r, k).filter(|x| truthy(Some(x))) {
@@ -1574,11 +1482,32 @@ pub fn codex_telemetry_update(
         m.insert("daily_sessions_used".into(), json!(used));
     }
     if !omit_dynamic_quota {
-        let q = codex_quota_details(vm, acct);
+        let mut q = codex_quota_details(vm, acct);
+        let picked = newest_codex_reading(raw_vm, runtime, now as u64);
+        let stamps = QuotaField::WINDOWS.map(|field| picked.get(field).and_then(|s| s.at));
+        if stamps.iter().any(Option::is_some) {
+            m.insert("codex_window_sampled_at_ms".into(), json!(stamps));
+            for (field, used, reset) in [
+                (QuotaField::Window5h, &mut q.u5, &mut q.reset_5h_ms),
+                (QuotaField::Window7d, &mut q.u7, &mut q.reset_7d_ms),
+            ] {
+                if let Some(FieldValue::Window(w)) = picked.get(field).map(|s| &s.value) {
+                    *used = w.used_percent;
+                    *reset = codex_sample_time_ms(Some(&w.absolute_reset())).map(|ms| ms as f64);
+                } else {
+                    *used = None;
+                    *reset = None;
+                }
+            }
+        }
         // `newSessionsBlocked = !codex && dailyGateFailClosed`.
         m.insert("new_sessions_blocked".into(), json!(false));
-        m.insert("quota_reset_5h_at_ms".into(), opt_num(q.reset_5h_ms));
-        m.insert("quota_reset_7d_at_ms".into(), opt_num(q.reset_7d_ms));
+        if q.reset_5h_ms.is_some() || q.u5.is_some() {
+            m.insert("quota_reset_5h_at_ms".into(), opt_num(q.reset_5h_ms));
+        }
+        if q.reset_7d_ms.is_some() || q.u7.is_some() {
+            m.insert("quota_reset_7d_at_ms".into(), opt_num(q.reset_7d_ms));
+        }
         if let Some(u5) = q.u5 {
             m.insert("quota_util_5h_pct".into(), n(u5));
         }

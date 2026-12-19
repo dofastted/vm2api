@@ -1015,39 +1015,13 @@ impl UsageMonitorHost for MonitorHost {
 /// a Codex record is overlaid with its `codex_slot_runtime` row first (`mergeVmRuntime`), then
 /// gets its credential presence.
 ///
-/// The merge takes the row's `extra` whenever the row has one, even when vm.json holds the newer
-/// window reading (a probe whose PG upsert failed after the file write). The due check then reads
-/// the row's elapsed window and its old sample clock and probes again right away. The window
-/// reading the monitor judges is the newer of the two by window sample time, the same rule the
-/// restart seed uses (`codex_window_reading_sampled_ms`); everything else the merge overlays
-/// (revocation, temp park, credits) still comes from the row.
 fn monitor_slot_view(
     project_root: &std::path::Path,
     vm: Value,
     runtime: Option<&Value>,
     now: f64,
 ) -> Value {
-    let mut vm = if vm2_schedcfg::codex::is_codex_vm(&vm) {
-        let mut merged = vm2_schedcfg::codex::merge_codex_runtime_into_vm(&vm, runtime, now);
-        let vm_extra = vm.get("codex").and_then(|c| c.get("extra"));
-        let window_at = |e: Option<&Value>| {
-            e.and_then(|e| vm2_schedcfg::codex::codex_window_reading_sampled_ms(e, now))
-        };
-        let merged_extra = merged.get("codex").and_then(|c| c.get("extra"));
-        if let Some(vm_extra) = vm_extra
-            && window_at(Some(vm_extra)) > window_at(merged_extra)
-            && let Some(codex) = merged.get_mut("codex").and_then(Value::as_object_mut)
-        {
-            codex.insert("extra".into(), vm_extra.clone());
-            codex.insert(
-                "usage".into(),
-                vm2_schedcfg::codex::build_codex_usage_view(Some(vm_extra), now),
-            );
-        }
-        merged
-    } else {
-        vm
-    };
+    let mut vm = vm2_schedcfg::codex::merge_codex_runtime_into_vm(&vm, runtime, now);
     codex_target_presence(project_root, &mut vm);
     vm
 }

@@ -178,7 +178,7 @@ pub fn merge_codex_reading(
     }
 }
 
-fn write_windows(
+pub(crate) fn write_windows(
     extra: &mut Map<String, Value>,
     merged: &QuotaFields<FieldValue>,
     applied: Applied,

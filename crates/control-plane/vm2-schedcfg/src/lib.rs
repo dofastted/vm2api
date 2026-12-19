@@ -124,9 +124,8 @@ fn openai_own(vm: &Value, raw_keys: [&[&str]; 2], own_keys: &[&[&str]], global: 
 /// `buildConfigSnapshot` / `buildTelemetryBatch` read off a Codex summary: identity
 /// (`codex_kernel`, `email`, `account_uuid`, `org_uuid`, `account_tier`), the effective OpenAI
 /// policy (`effectiveOpenAIPolicy(vm, normalizeOpenAIQuotaPolicy(routing.codex.quota))`) and the
-/// Claude-only fields Codex nulls out. `codex_usage` (`summarizeCodexSlot` reads the slot's
-/// credential files) is not produced: the builder takes Codex usage from the merged
-/// `codex_slot_runtime` row instead (`mergeCodexRuntimeIntoVm`).
+/// Claude-only fields Codex nulls out. Retain the disk reading so the builder can compare
+/// individual field times with the runtime row, including after a failed PG write.
 pub fn codex_summary_overlay(summary: &mut Value, raw: &Value, routing: &Value) {
     let Value::Object(m) = summary else {
         return;
@@ -196,11 +195,16 @@ pub fn codex_summary_overlay(summary: &mut Value, raw: &Value, routing: &Value) 
         .filter(|v| crate::js::truthy(Some(v)))
         .cloned()
         .unwrap_or(Value::Null);
-    // The slot's own ChatGPT account, for the node's `account_session_key`: the merged runtime
-    // row overrides it when it carries one, and a row without it (a passive frame created the
-    // row) must not leave the node keyless.
-    if !org.is_null() {
-        m.insert("codex".into(), json!({ "chatgpt_account_id": org.clone() }));
+    if let Some(codex) = codex_obj {
+        let mut quota = serde_json::Map::new();
+        for key in ["chatgpt_account_id", "credits", "extra", "usage"] {
+            if let Some(value) = codex.get(key) {
+                quota.insert(key.into(), value.clone());
+            }
+        }
+        if !quota.is_empty() {
+            m.insert("codex".into(), Value::Object(quota));
+        }
     }
     m.insert("codex_kernel".into(), Value::Bool(true));
     m.insert("email".into(), email);
