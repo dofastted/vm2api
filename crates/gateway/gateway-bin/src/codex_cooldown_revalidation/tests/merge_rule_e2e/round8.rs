@@ -118,3 +118,51 @@ async fn extra4680_flushed() {
     assert_eq!(live_spendable(&standby), Some(false));
     assert!(gate_reached(&standby));
 }
+
+async fn promote(engine: &SchedulerEngine, vm: &Value, row: Option<&Value>) {
+    let store = if let Some(latest) = row {
+        let Ok(url) = std::env::var("QUOTA_TEST_DATABASE_URL") else {
+            seed_scheduler_from_codex_slots(engine, [(vm.clone(), Some(latest.clone()))], U as i64);
+            return;
+        };
+        let pool = gateway_store::build_pg_pool(&url, 2).unwrap();
+        Arc::new(gateway_store::SchedulerPersistenceStore::new(
+            gateway_store::StoreDatabase::Postgres(pool),
+        ))
+    } else {
+        unreachable_scheduler_store()
+    };
+    let dir = vms_dir_with("round8-promotion", vm);
+    crate::control_plane::reseed_scheduler_quota_on_promotion(
+        engine,
+        crate::config::DataplanePlatforms {
+            codex: true,
+            ..crate::config::DataplanePlatforms::off()
+        },
+        &crate::cp_wire::p6r::AccountQuotaBook::new(None),
+        &store,
+        dir.to_str().unwrap(),
+    ).await;
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+async fn promotion_schedule(pg: Option<&vm2_store::Store>, context: &str) {
+    let (vm, old, latest, standby) = credit_schedule(pg, true).await;
+    promote(&standby, &vm, Some(&latest)).await;
+    assert!(gate_reached(&standby), "{context} healthy promotion");
+    let (cold, _) = boot_standby(&vm, Some(&latest), U);
+    promote(&cold, &vm, None).await;
+    let fallback = gate_reached(&cold);
+    control_plane_tick(&cold, &vm, Some(&latest));
+    seed_scheduler_from_codex_slots(&standby, [(vm.clone(), Some(old))], U as i64);
+    let delayed = gate_reached(&standby);
+    seed_scheduler_from_codex_slots(&standby, [(vm, None)], U as i64);
+    assert_eq!([fallback, gate_reached(&cold), delayed, gate_reached(&standby)], [true; 4],
+        "{context} failed read, recovered tick, delayed row, absent row");
+}
+
+#[tokio::test]
+async fn extra4680_promotion() {
+    let _guard = PG_SLOT.lock().await;
+    promotion_schedule(fresh_database(U).await.as_ref(), "promotion").await;
+}
