@@ -528,16 +528,11 @@ async fn cross_vm_gate_ticket_is_counted_once() {
     assert_eq!(queued(), 0);
 }
 
-#[tokio::test]
-async fn codex_unlimited_window_counts_and_expires_300_sessions() {
-    let clock = Arc::new(crate::ManualClock::new(1_800_000_000_000));
-    let engine = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
-    let mut cfg = boot(0);
+fn codex_boot(limit: u32) -> BootstrapRequest {
+    let mut cfg = boot(limit);
     let pool = &mut cfg.config_snapshot.pools[0];
     pool.provider_scope = ProviderScope::Openai;
     pool.main_pool = Some(MainPoolKind::Openai);
-    pool.unbound_idle_first_window_seconds = 300;
-    pool.session_ttl_seconds = 600;
     pool.members[0].node_type = NodeType::CodexVm;
     pool.members[0].node_key = "codex_vm:A".into();
     let node = &mut cfg.config_snapshot.nodes[0];
@@ -545,15 +540,89 @@ async fn codex_unlimited_window_counts_and_expires_300_sessions() {
     node.provider = Provider::Openai;
     node.protocol = Some("openai".into());
     node.node_key = "codex_vm:A".into();
-    node.capacity.max_primary_sessions = None;
+    cfg
+}
+
+fn codex_request(session: &str, parent: Option<&str>) -> AcquireRequest {
+    let mut req = request("A", session, parent);
+    req.model = "gpt-5.4".into();
+    req.model_family = ModelFamily::Openai;
+    req.protocol = "openai".into();
+    req.session_id_source = Some("explicit".into());
+    req
+}
+
+#[tokio::test]
+async fn online_shrink_trims_each_successful_release() {
+    for codex in [false, true] {
+        let engine = SchedulerEngine::new(EngineOptions::default());
+        let config = if codex { codex_boot } else { boot };
+        engine.bootstrap(config(3));
+        let mut leases = Vec::new();
+        for id in ["P", "Q", "R"] {
+            let req = if codex {
+                codex_request(id, None)
+            } else {
+                request("A", id, None)
+            };
+            let lease = engine.acquire(req).await.unwrap();
+            assert!(
+                engine
+                    .commit(scheduler_proto::CommitRequest {
+                        lease_id: lease.lease_id.clone()
+                    })
+                    .committed
+            );
+            leases.push(lease.lease_id);
+        }
+        let mut config_snapshot = config(1).config_snapshot;
+        config_snapshot.config_version = 2;
+        assert!(
+            engine
+                .sync_config(scheduler_proto::ConfigSyncRequest {
+                    config_version: 2,
+                    config_snapshot
+                })
+                .applied
+        );
+        for (lease_id, expected) in leases.into_iter().zip([(2, 0), (1, 0), (0, 1)]) {
+            engine.release(ReleaseRequest {
+                lease_id,
+                outcome: ReleaseOutcome::Ok,
+                ..Default::default()
+            });
+            let node = &engine.live_snapshot().nodes[0];
+            assert_eq!(
+                (node.online_sessions.unwrap(), node.held_sessions.unwrap()),
+                expected
+            );
+        }
+        let rows = engine
+            .drain_persistence(DrainRequest::default())
+            .unwrap()
+            .sticky_upserts;
+        assert_eq!(
+            rows.iter()
+                .filter(|r| r.held_until_ms.is_some())
+                .map(|r| r.identity_id.as_str())
+                .collect::<Vec<_>>(),
+            ["R"]
+        );
+    }
+}
+
+#[tokio::test]
+async fn codex_unlimited_window_counts_and_expires_300_sessions() {
+    let clock = Arc::new(crate::ManualClock::new(1_800_000_000_000));
+    let engine = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
+    let mut cfg = codex_boot(0);
+    cfg.config_snapshot.pools[0].unbound_idle_first_window_seconds = 300;
+    cfg.config_snapshot.pools[0].session_ttl_seconds = 600;
+    cfg.config_snapshot.nodes[0].capacity.max_primary_sessions = None;
     engine.bootstrap(cfg);
     let started = std::time::Instant::now();
     for id in 0..300 {
-        let mut req = request("A", &format!("session-{id}"), None);
-        req.model = "gpt-5.4".into();
-        req.model_family = ModelFamily::Openai;
-        req.protocol = "openai".into();
-        req.session_id_source = Some("explicit".into());
+        let req = codex_request(&format!("session-{id}"), None);
         turn(&engine, req, ReleaseOutcome::Ok).await;
         clock.advance_ms(1);
     }

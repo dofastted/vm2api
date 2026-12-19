@@ -932,5 +932,8 @@ impl SchedulerEngine {
             // the account reservation is engine-global and is released exactly once per lease.
             self.account_caps.release(key);
         }
+        // The last turn (including a child) can make a previously online root
+        // evictable for the first time since a capacity reduction.
+        self.trim_idle_capacity(&lease.node_key, self.now_ms());
     }
 }

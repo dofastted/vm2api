@@ -875,7 +875,7 @@ impl SchedulerEngine {
         out
     }
 
-    fn trim_idle_capacity(&self, node: &NodeKey, now: u64) {
+    pub(super) fn trim_idle_capacity(&self, node: &NodeKey, now: u64) {
         let config = self.config.load();
         let Some(cfg) = config.get_node(node) else {
             return;
