@@ -999,6 +999,40 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
                 | "tos_violation"
                 | "suspended"
         );
+    let sanitized_onboarding = crate::onboarding::sanitized(value.get("onboarding"));
+    let (onboarding_validation, onboarding_appeal) = sanitized_onboarding
+        .as_ref()
+        .filter(|ob| ob.get("status").and_then(Value::as_str) == Some("failed"))
+        .and_then(|ob| ob.get("steps"))
+        .and_then(Value::as_object)
+        .map(|steps| {
+            let mut v: Option<Value> = None;
+            let mut a: Option<Value> = None;
+            for step in steps.values() {
+                if step.get("status").and_then(Value::as_str) != Some("failed") {
+                    continue;
+                }
+                let code = step.get("error_code").and_then(Value::as_str);
+                if !matches!(
+                    code,
+                    Some(
+                        "gemini_account_verification_required"
+                            | "gemini_account_suspended"
+                            | "gemini_account_ineligible"
+                    )
+                ) {
+                    continue;
+                }
+                if v.is_none() {
+                    v = step.get("validation_url").filter(|u| truthy(u)).cloned();
+                }
+                if a.is_none() {
+                    a = step.get("appeal_url").filter(|u| truthy(u)).cloned();
+                }
+            }
+            (v, a)
+        })
+        .unwrap_or((None, None));
     let effective_validation = safe_google_validation_url(or(
         or(
             or(
@@ -1008,24 +1042,33 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
             live_verdict_action_url,
         ),
         or(
-            f(&raw_account_v, "validation_url"),
-            f(&raw_last_v, "validation_url"),
+            or(
+                f(&raw_account_v, "validation_url"),
+                f(&raw_last_v, "validation_url"),
+            ),
+            onboarding_validation.as_ref(),
         ),
     ));
     let effective_appeal = safe_google_appeal_url(or(
         or(
-            or(f(&eu, "appeal_url"), f(&o.live_unschedulable, "appeal_url")),
             or(
-                f(&raw_account_v, "appeal_url"),
-                f(&raw_last_v, "appeal_url"),
+                or(f(&eu, "appeal_url"), f(&o.live_unschedulable, "appeal_url")),
+                or(
+                    f(&raw_account_v, "appeal_url"),
+                    f(&raw_last_v, "appeal_url"),
+                ),
             ),
+            onboarding_appeal.as_ref(),
         ),
         or(
             or(
                 f(&eu, "validation_url"),
                 f(&o.live_unschedulable, "validation_url"),
             ),
-            or(live_verdict_action_url, f(&raw_account_v, "validation_url")),
+            or(
+                or(live_verdict_action_url, f(&raw_account_v, "validation_url")),
+                onboarding_validation.as_ref(),
+            ),
         ),
     ));
     if is_verification
@@ -1560,7 +1603,7 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
         summarize_auto_stop(f(pref, "auto_stop"), o.now_ms),
     );
     // Post-login onboarding (absent on environments authorized before it existed).
-    if let Some(ob) = crate::onboarding::sanitized(value.get("onboarding")) {
+    if let Some(ob) = sanitized_onboarding {
         m.insert("onboarding".into(), ob);
         m.insert(
             "onboarding_gate".into(),
