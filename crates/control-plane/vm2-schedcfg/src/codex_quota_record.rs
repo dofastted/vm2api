@@ -50,7 +50,7 @@ pub fn refresh_error_owned(
         .and_then(|e| e.get(REFRESH_ERROR_ACCOUNT_KEY))
         .and_then(Value::as_str)
     {
-        Some(account) => owner.is_none_or(|o| o == account),
+        Some(account) => owner == Some(account),
         None => metadata_matches,
     }
 }
