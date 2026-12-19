@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useState, type ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import type {
   DailySessionTierKey,
@@ -50,6 +50,7 @@ import {
   PaneSection,
   SliderSetting,
   StepperSetting,
+  handleRovingKeyDown,
 } from './scheduler-controls'
 import { SettingsDialog } from './settings-dialog'
 import { useSettingsDialog } from './use-settings-dialog'
@@ -123,38 +124,66 @@ function tierSummary(
 }
 
 function TierTabs({
+  idPrefix,
   tier,
   onTier,
+  children,
 }: {
+  idPrefix: string
   tier: QuotaTierKey
   onTier: (next: QuotaTierKey) => void
+  children: ReactNode
 }) {
+  const selectedIndex = TIERS.findIndex((item) => item.key === tier)
   return (
-    <div className='space-y-2'>
-      <div className='text-xs font-medium'>Claude 账号层级</div>
-      <div
-        className='flex flex-wrap gap-2'
-        role='tablist'
-        aria-label='Claude 账号层级'
-      >
-        {TIERS.map((item) => (
-          <Button
-            key={item.key}
-            type='button'
-            size='sm'
-            variant={item.key === tier ? 'default' : 'outline'}
-            role='tab'
-            aria-selected={item.key === tier}
-            className='min-h-11'
-            onClick={() => onTier(item.key)}
-          >
-            {item.label}
-          </Button>
-        ))}
+    <div className='space-y-4'>
+      <div className='space-y-2'>
+        <div className='text-xs font-medium'>Claude 账号层级</div>
+        <div
+          className='flex flex-wrap gap-2'
+          role='tablist'
+          aria-label='Claude 账号层级'
+        >
+          {TIERS.map((item, index) => {
+            const active = item.key === tier
+            return (
+              <Button
+                key={item.key}
+                id={`${idPrefix}-tab-${item.key}`}
+                type='button'
+                size='sm'
+                variant={active ? 'default' : 'outline'}
+                role='tab'
+                aria-selected={active}
+                tabIndex={active ? 0 : -1}
+                className='min-h-11'
+                onClick={() => onTier(item.key)}
+                onKeyDown={(event) =>
+                  handleRovingKeyDown(
+                    event,
+                    TIERS,
+                    selectedIndex >= 0 ? selectedIndex : index,
+                    (next) => onTier(next.key),
+                    false
+                  )
+                }
+              >
+                {item.label}
+              </Button>
+            )
+          })}
+        </div>
+        <p className='text-xs text-muted-foreground'>
+          {TIERS.find((item) => item.key === tier)?.hint}
+        </p>
       </div>
-      <p className='text-xs text-muted-foreground'>
-        {TIERS.find((item) => item.key === tier)?.hint}
-      </p>
+      <div
+        role='tabpanel'
+        aria-labelledby={`${idPrefix}-tab-${tier}`}
+        className='space-y-4'
+      >
+        {children}
+      </div>
     </div>
   )
 }
@@ -184,49 +213,58 @@ function ClaudeGates({
   const exhaustionError = exhaustionGuardOrderError(quota)
   return (
     <div className='space-y-4'>
-      <TierTabs tier={tier} onTier={onTier} />
-      <div className='grid gap-4 sm:grid-cols-2'>
-        <RatioSetting
-          id={`claude-${tier}-5h`}
-          label='5h 闸线'
-          value={numberOf(policy.limit_5h, fallback.limit_5h)}
-          fallback={fallback.limit_5h}
-          onChange={(value) => onTierChange({ limit_5h: value })}
-        />
-        <RatioSetting
-          id={`claude-${tier}-7d`}
-          label='7d 闸线'
-          value={numberOf(policy.limit_7d, fallback.limit_7d)}
-          fallback={fallback.limit_7d}
-          onChange={(value) => onTierChange({ limit_7d: value })}
-        />
-      </div>
+      <TierTabs idPrefix='claude-gates' tier={tier} onTier={onTier}>
+        <div className='grid gap-4 sm:grid-cols-2'>
+          <RatioSetting
+            id={`claude-${tier}-5h`}
+            label='5h 闸线'
+            value={numberOf(policy.limit_5h, fallback.limit_5h)}
+            fallback={fallback.limit_5h}
+            onChange={(value) => onTierChange({ limit_5h: value })}
+          />
+          <RatioSetting
+            id={`claude-${tier}-7d`}
+            label='7d 闸线'
+            value={numberOf(policy.limit_7d, fallback.limit_7d)}
+            fallback={fallback.limit_7d}
+            onChange={(value) => onTierChange({ limit_7d: value })}
+          />
+        </div>
+      </TierTabs>
       <div className='grid gap-3 sm:grid-cols-2'>
         <div className='flex items-center justify-between gap-4 rounded-lg border p-3'>
-          <Label>5h 闸生效</Label>
+          <Label htmlFor='claude-block-5h'>5h 闸生效</Label>
           <Switch
+            id='claude-block-5h'
             checked={quota.block_on_5h !== false}
             onCheckedChange={(block_on_5h) => onQuotaChange({ block_on_5h })}
           />
         </div>
         <div className='flex items-center justify-between gap-4 rounded-lg border p-3'>
-          <Label>7d 闸生效</Label>
+          <Label htmlFor='claude-block-7d'>7d 闸生效</Label>
           <Switch
+            id='claude-block-7d'
             checked={quota.block_on_7d !== false}
             onCheckedChange={(block_on_7d) => onQuotaChange({ block_on_7d })}
           />
         </div>
       </div>
-      <div className='space-y-3 rounded-lg border p-3'>
+      <div
+        className='space-y-3 rounded-lg border p-3'
+        aria-describedby={
+          exhaustionError ? 'claude-exhaustion-error' : undefined
+        }
+      >
         <div className='flex items-center justify-between gap-4'>
           <div>
-            <Label>额度耗尽保护</Label>
+            <Label htmlFor='claude-exhaustion-guard'>额度耗尽保护</Label>
             <p className='text-xs text-muted-foreground'>
               不把账号的 5h / 周额度用到底（用尽时有额外风险）。取 5h
               与周用量较高者：到「不接新对话」线后只让已绑在该账号上的老会话继续（保住缓存），新对话去别的账号；到「完全停用」线后该账号不再接任何请求，直到窗口重置。关闭时，已被上游判为用尽（rejected）的窗口仍会停用到重置。
             </p>
           </div>
           <Switch
+            id='claude-exhaustion-guard'
             checked={quota.exhaustion_guard === true}
             onCheckedChange={(exhaustion_guard) =>
               onQuotaChange({ exhaustion_guard })
@@ -266,7 +304,11 @@ function ClaudeGates({
           }
         />
         {exhaustionError ? (
-          <p role='alert' className='text-xs text-destructive'>
+          <p
+            id='claude-exhaustion-error'
+            aria-live='polite'
+            className='text-xs text-destructive'
+          >
             {exhaustionError}
           </p>
         ) : null}
@@ -289,13 +331,16 @@ function ClaudeGates({
       <div className='space-y-3 rounded-lg border p-3'>
         <div className='flex items-center justify-between gap-4'>
           <div>
-            <Label>临界区大额冷请求保护</Label>
+            <Label htmlFor='claude-guard-large-cold'>
+              临界区大额冷请求保护
+            </Label>
             <p className='text-xs text-muted-foreground'>
               用量进入闸线下最后几个百分点时，评估本请求规模。缓存命中与最终输出无法精确预知，这是尽力保护，不保证绝对不超过闸线，也不会截短上下文或下调
               max_tokens。
             </p>
           </div>
           <Switch
+            id='claude-guard-large-cold'
             checked={quota.guard_large_cold !== false}
             onCheckedChange={(guard_large_cold) =>
               onQuotaChange({ guard_large_cold })
@@ -357,13 +402,16 @@ function ClaudeGates({
           <div className='space-y-3 border-t px-3 py-3'>
             <div className='flex items-center justify-between gap-4'>
               <div>
-                <Label>启用周仓拆分</Label>
+                <Label htmlFor='claude-weekly-split-enabled'>
+                  启用周仓拆分
+                </Label>
                 <p className='text-xs text-muted-foreground'>
                   Fable 占周额度的 x，常规模型占 1−x；0% 表示不允许 Fable，100%
                   表示只允许 Fable。
                 </p>
               </div>
               <Switch
+                id='claude-weekly-split-enabled'
                 checked={weekly.enabled === true}
                 onCheckedChange={(enabled) =>
                   onQuotaChange({
@@ -412,8 +460,7 @@ function ClaudeConcurrency({
     TIER_DEFAULTS[tier].max_concurrency
   )
   return (
-    <div className='space-y-4'>
-      <TierTabs tier={tier} onTier={onTier} />
+    <TierTabs idPrefix='claude-concurrency' tier={tier} onTier={onTier}>
       <StepperSetting
         id={`claude-${tier}-concurrency`}
         label='同时请求数'
@@ -433,7 +480,7 @@ function ClaudeConcurrency({
         )}
         onChange={(max_concurrency) => onChange({ max_concurrency })}
       />
-    </div>
+    </TierTabs>
   )
 }
 
@@ -451,8 +498,7 @@ function ClaudeRpm({
   const policy = tiers[tier] || {}
   const value = numberOf(policy.max_rpm, TIER_DEFAULTS[tier].max_rpm)
   return (
-    <div className='space-y-4'>
-      <TierTabs tier={tier} onTier={onTier} />
+    <TierTabs idPrefix='claude-rpm' tier={tier} onTier={onTier}>
       <StepperSetting
         id={`claude-${tier}-rpm`}
         label='请求速率'
@@ -470,7 +516,7 @@ function ClaudeRpm({
         options={withCurrent(RPM_STEPS, value)}
         onChange={(max_rpm) => onChange({ max_rpm })}
       />
-    </div>
+    </TierTabs>
   )
 }
 
@@ -528,7 +574,10 @@ function ClaudeDailySessionGate({
         />
       </div>
 
-      <div className='space-y-2 rounded-lg border p-3'>
+      <div
+        className='space-y-2 rounded-lg border p-3'
+        aria-describedby={!tzValid ? 'claude-daily-tz-error' : undefined}
+      >
         <div className='flex flex-wrap items-center justify-between gap-2'>
           <div className='space-y-0.5'>
             <Label>自然日重置时区</Label>
@@ -549,13 +598,22 @@ function ClaudeDailySessionGate({
           onChange={(reset_timezone) => patchGate({ reset_timezone })}
         />
         {!tzValid ? (
-          <p role='alert' className='text-xs text-destructive'>
+          <p
+            id='claude-daily-tz-error'
+            aria-live='polite'
+            className='text-xs text-destructive'
+          >
             重置时区无效，请填写合法的 IANA 时区名称（例如 UTC、Asia/Shanghai）
           </p>
         ) : null}
       </div>
 
-      <div className='rounded-lg border'>
+      <div
+        className='rounded-lg border'
+        aria-describedby={
+          gateError && tzValid ? 'claude-daily-gate-error' : undefined
+        }
+      >
         <div className='border-b px-3 py-2.5'>
           <div className='text-sm font-medium'>按账号等级配置每日上限</div>
           <p className='text-xs leading-5 text-muted-foreground'>
@@ -593,7 +651,11 @@ function ClaudeDailySessionGate({
       </div>
 
       {gateError && tzValid ? (
-        <p role='alert' className='text-xs text-destructive'>
+        <p
+          id='claude-daily-gate-error'
+          aria-live='polite'
+          className='text-xs text-destructive'
+        >
           {gateError}
         </p>
       ) : null}
@@ -635,6 +697,7 @@ export function RequestSizePane({
       desc='Claude 与 GPT 共用，Gemini 使用独立的宿主限制。图片和工具写入的大文件都计入请求体，超过上限返回 413。保存后 Claude 实例在无进行中请求时重载 kernel，GPT 实例的 codex-kernel 在下次空闲请求时应用新上限。'
     >
       <fieldset disabled={saving} className='min-w-0 border-0 p-0'>
+        <legend className='sr-only'>请求体上限设置</legend>
         <SliderSetting
           id='quota-max-request'
           label='允许的最大请求体'

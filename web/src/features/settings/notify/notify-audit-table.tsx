@@ -1,10 +1,15 @@
-import { useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import type { NotifyDeliveryItem } from '@/types/panel-routing'
 import { RefreshCw, X } from 'lucide-react'
 import { fmtExpiresAt } from '@/lib/format'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@/components/ui/tooltip'
 import { StatusMark } from '@/components/status-mark'
 import { notifyDeliveriesQueryOptions } from '@/features/settings/queries'
 
@@ -51,6 +56,16 @@ export function NotifyAuditTable({
   const selected =
     controlledSelected !== undefined ? controlledSelected : localSelected
   const setSelected = onSelect ?? setLocalSelected
+  const detailId = useId()
+  const detailHeadingRef = useRef<HTMLDivElement>(null)
+  const lastRowTriggerRef = useRef<HTMLButtonElement | null>(null)
+  const openedByClickRef = useRef(false)
+  useEffect(() => {
+    if (selected && openedByClickRef.current) {
+      openedByClickRef.current = false
+      detailHeadingRef.current?.focus()
+    }
+  }, [selected])
   const deliveriesQuery = useQuery(
     notifyDeliveriesQueryOptions({
       decision: filter || undefined,
@@ -79,8 +94,9 @@ export function NotifyAuditTable({
               <button
                 key={opt.key || 'all'}
                 type='button'
+                aria-pressed={filter === opt.key}
                 onClick={() => onFilterChange(opt.key)}
-                className={`rounded-xs px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring ${
+                className={`min-h-7 rounded-xs px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring pointer-coarse:min-h-11 ${
                   filter === opt.key
                     ? 'bg-background text-foreground shadow-xs'
                     : 'text-muted-foreground hover:text-foreground'
@@ -90,15 +106,24 @@ export function NotifyAuditTable({
               </button>
             ))}
           </div>
-          <Button
-            type='button'
-            size='sm'
-            variant='outline'
-            disabled={deliveriesQuery.isFetching}
-            onClick={() => deliveriesQuery.refetch()}
-          >
-            <RefreshCw className='h-3.5 w-3.5' aria-hidden='true' />
-          </Button>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                type='button'
+                size='sm'
+                variant='outline'
+                aria-label='刷新审计日志'
+                disabled={deliveriesQuery.isFetching}
+                onClick={() => deliveriesQuery.refetch()}
+              >
+                <RefreshCw
+                  className={`h-3.5 w-3.5 ${deliveriesQuery.isFetching ? 'motion-safe:animate-spin' : ''}`}
+                  aria-hidden='true'
+                />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>刷新审计日志</TooltipContent>
+          </Tooltip>
         </div>
       </CardHeader>
 
@@ -147,16 +172,27 @@ export function NotifyAuditTable({
         ) : (
           <div className='overflow-x-auto rounded-md border'>
             <table className='w-full text-xs'>
+              <caption className='sr-only'>推送审计日志列表</caption>
               <thead>
                 <tr className='border-b bg-muted/35 text-muted-foreground'>
-                  <th className='px-3 py-2 text-left font-medium'>时间</th>
-                  <th className='px-3 py-2 text-left font-medium'>
+                  <th scope='col' className='px-3 py-2 text-left font-medium'>
+                    时间
+                  </th>
+                  <th scope='col' className='px-3 py-2 text-left font-medium'>
                     事件 / 标题
                   </th>
-                  <th className='px-2.5 py-2 text-left font-medium'>级别</th>
-                  <th className='px-2.5 py-2 text-left font-medium'>决策</th>
-                  <th className='px-3 py-2 text-left font-medium'>原因说明</th>
-                  <th className='px-3 py-2 text-right font-medium'>耗时</th>
+                  <th scope='col' className='px-2.5 py-2 text-left font-medium'>
+                    级别
+                  </th>
+                  <th scope='col' className='px-2.5 py-2 text-left font-medium'>
+                    决策
+                  </th>
+                  <th scope='col' className='px-3 py-2 text-left font-medium'>
+                    原因说明
+                  </th>
+                  <th scope='col' className='px-3 py-2 text-right font-medium'>
+                    耗时
+                  </th>
                 </tr>
               </thead>
               <tbody className='divide-y'>
@@ -169,8 +205,7 @@ export function NotifyAuditTable({
                   return (
                     <tr
                       key={row.id}
-                      onClick={() => setSelected(isActive ? null : row)}
-                      className={`cursor-pointer transition-colors hover:bg-muted/35 ${
+                      className={`transition-colors hover:bg-muted/35 ${
                         isActive ? 'bg-muted/50' : ''
                       }`}
                     >
@@ -178,7 +213,19 @@ export function NotifyAuditTable({
                         {fmtExpiresAt(row.created_at)}
                       </td>
                       <td className='max-w-[220px] truncate px-3 py-2 font-medium text-foreground'>
-                        {row.title || row.event_type}
+                        <button
+                          type='button'
+                          aria-expanded={isActive}
+                          aria-controls={detailId}
+                          onClick={(e) => {
+                            lastRowTriggerRef.current = e.currentTarget
+                            openedByClickRef.current = !isActive
+                            setSelected(isActive ? null : row)
+                          }}
+                          className='max-w-full truncate text-left underline-offset-2 hover:underline focus-visible:rounded-xs focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring'
+                        >
+                          {row.title || row.event_type}
+                        </button>
                       </td>
                       <td className='px-2.5 py-2 text-muted-foreground uppercase tabular-nums'>
                         {row.severity}
@@ -209,9 +256,16 @@ export function NotifyAuditTable({
 
         {/* Detail Drawer */}
         {selected && (
-          <div className='rounded-lg border bg-muted/25 p-3.5 text-xs'>
+          <div
+            id={detailId}
+            className='rounded-lg border bg-muted/25 p-3.5 text-xs'
+          >
             <div className='mb-2 flex items-center justify-between gap-2'>
-              <div className='font-medium text-foreground'>
+              <div
+                ref={detailHeadingRef}
+                tabIndex={-1}
+                className='font-medium text-foreground focus:outline-none'
+              >
                 审计详情 · {selected.title || selected.event_type}
               </div>
               <Button
@@ -219,9 +273,12 @@ export function NotifyAuditTable({
                 size='sm'
                 variant='ghost'
                 aria-label='关闭详情'
-                onClick={() => setSelected(null)}
+                onClick={() => {
+                  setSelected(null)
+                  lastRowTriggerRef.current?.focus()
+                }}
               >
-                <X className='h-3.5 w-3.5' />
+                <X className='h-3.5 w-3.5' aria-hidden='true' />
               </Button>
             </div>
             <div className='grid gap-2 text-muted-foreground tabular-nums sm:grid-cols-3'>

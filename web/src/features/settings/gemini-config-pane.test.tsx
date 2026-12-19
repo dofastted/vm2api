@@ -643,7 +643,7 @@ describe('settings Gemini entry & scheduling config pane', () => {
     expect(customRoutingHtml).toContain('aria-valuemax="604800"')
     expect(customRoutingHtml).not.toContain('id="gemini-account-cooldown"')
     expect(customRoutingHtml).toMatch(
-      /data-slot="slider"[^>]*id="gemini-quota-cooldown"/
+      /data-slot="slider-thumb"[^>]*id="gemini-quota-cooldown"/
     )
     expect(customRoutingHtml).toContain('aria-valuemax="3600000"')
     const customIdleSlice = customRoutingHtml.slice(
@@ -1369,7 +1369,7 @@ describe('GoogleAiPlanConfigSection loading, error, and single-observer guard', 
       renderSection()
       expect(
         slotFixture.inputs.find((i) => i.id === 'gap-hdr-timeout')?.value
-      ).toBe(180_000)
+      ).toBe('180000')
 
       // Second save must compare against confirmed server snapshot (90000) and send 180000
       const saveBtn3 = slotFixture.buttonClicks.find(
@@ -1526,5 +1526,91 @@ describe('GeminiConfigPane scheduling strategy inherit (null) support', () => {
       enabled: true,
       pool: { strategy: 'fill', accounts_per_daemon: 50 },
     })
+  })
+
+  it('gates unbindOAuth behind shared ConfirmDialog and uses destructive-outline buttons', () => {
+    const apiSpy = vi
+      .spyOn(apiModule, 'api')
+      .mockResolvedValue({ ok: true } as never)
+    const standaloneEnv = {
+      id: 'gap-standalone-1',
+      name: 'Ultra-01',
+      proxy_configured: false,
+      schedulable: true,
+      schedule_level: 0,
+      weight: 10,
+      standalone: true as const,
+      transport_mode: 'google_ai_plan' as const,
+      effective_transport: 'google_ai_plan' as const,
+      credential: {
+        bound: true,
+        ready: true,
+        email: 'gap-1@example.com',
+        reauth_required: false,
+        has_dpop_key: true,
+      },
+    }
+    slotFixture.googleAiPlanStatus = {
+      ok: true,
+      runtime: 'rust',
+      config: DEFAULT_GOOGLE_AI_PLAN_CONFIG,
+      endpoints: {
+        base: '/v1/google-ai-plan',
+        anthropic_messages: '/v1/google-ai-plan/v1/messages',
+        openai_chat: '/v1/google-ai-plan/v1/chat/completions',
+        openai_responses: '/v1/google-ai-plan/v1/responses',
+        gemini_v1beta:
+          '/v1/google-ai-plan/v1beta/models/{model}:streamGenerateContent',
+        interactions:
+          '/v1/google-ai-plan/v1beta/interactions:createPerUserQuota',
+        interactions_root: '/v1beta/interactions:createPerUserQuota',
+        models: '/v1/google-ai-plan/v1/models',
+      },
+      ready_account_count: 1,
+      accounts: {
+        'gap-standalone-1': standaloneEnv,
+      },
+      standalone_environments: [standaloneEnv],
+    }
+    slotFixture.hookHarness = { values: [], cursor: 0 }
+
+    const renderSection = () => {
+      slotFixture.hookHarness!.cursor = 0
+      slotFixture.confirmDialogs.length = 0
+      slotFixture.buttonClicks.length = 0
+      slotFixture.inputs.length = 0
+      slotFixture.mutations.length = 0
+      return renderToStaticMarkup(<GoogleAiPlanConfigSection />)
+    }
+
+    try {
+      const html = renderSection()
+      expect(html).toContain('解绑 OAuth')
+      expect(html).toContain('删除账号')
+      expect(slotFixture.confirmDialogs).toHaveLength(1)
+
+      const unbindBtn = slotFixture.buttonClicks.find(
+        (b) => b.label === '解绑 OAuth'
+      )
+      expect(unbindBtn).toBeDefined()
+      unbindBtn?.onClick?.()
+      expect(apiSpy).not.toHaveBeenCalled()
+
+      renderSection()
+      const dialog = slotFixture.confirmDialogs[0]
+      expect(dialog?.open).toBe(true)
+      expect(String(dialog?.title)).toContain('解绑 Google AI Plan OAuth')
+      expect(String(dialog?.desc)).toContain('gap-standalone-1')
+
+      dialog?.handleConfirm?.()
+      expect(apiSpy).toHaveBeenCalledWith(
+        '/api/panel/gemini/google-ai-plan/environments/gap-standalone-1/oauth',
+        { method: 'DELETE' }
+      )
+    } finally {
+      slotFixture.hookHarness = null
+      slotFixture.googleAiPlanStatus = null
+      apiSpy.mockRestore()
+    }
   })
 })

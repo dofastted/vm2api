@@ -9,6 +9,11 @@ import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@/components/ui/tooltip'
 import { SettingRow } from '@/components/setting-row'
 import {
   healthProbeQueryOptions,
@@ -744,14 +749,19 @@ function ProbeDefaultsAndMatchCard({
               >
                 <span>{item}</span>
                 {prompts.length > 1 ? (
-                  <button
-                    type='button'
-                    className='rounded-sm hover:text-destructive focus:ring-1 focus:ring-ring focus:outline-none'
-                    aria-label={`移除探针词 ${item}`}
-                    onClick={() => removePromptKeyword(item)}
-                  >
-                    <X className='size-3' aria-hidden />
-                  </button>
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <button
+                        type='button'
+                        className='relative inline-flex size-6 items-center justify-center rounded-sm hover:text-destructive focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:size-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2'
+                        aria-label={`移除探针词 ${item}`}
+                        onClick={() => removePromptKeyword(item)}
+                      >
+                        <X className='size-3' aria-hidden />
+                      </button>
+                    </TooltipTrigger>
+                    <TooltipContent>移除探针词 {item}</TooltipContent>
+                  </Tooltip>
                 ) : null}
               </Badge>
             ))}
@@ -896,7 +906,7 @@ function PlatformHealthCacheSection({
             onClick={() => probeNow.mutate({ platform: 'all' })}
           >
             <RefreshCw
-              className={`mr-1.5 size-3.5 ${probingTarget === 'all' ? 'animate-spin' : ''}`}
+              className={`mr-1.5 size-3.5 ${probingTarget === 'all' ? 'motion-safe:animate-spin' : ''}`}
               aria-hidden
             />
             {probingTarget === 'all' ? '探测中…' : '立即探测全部'}
@@ -1065,7 +1075,7 @@ function PlatformHealthCard({
           onClick={onProbePlatform}
         >
           <RefreshCw
-            className={`mr-1.5 size-3.5 ${isThisPlatformProbing ? 'animate-spin' : ''}`}
+            className={`mr-1.5 size-3.5 ${isThisPlatformProbing ? 'motion-safe:animate-spin' : ''}`}
             aria-hidden
           />
           {isThisPlatformProbing ? '探测中…' : '立即探测'}
@@ -1159,7 +1169,7 @@ function PlatformHealthCard({
                   disabled={effectiveAllCatalog.length === 0}
                   onClick={selectAllCatalog}
                 >
-                  全选目录
+                  全选目录<span className='sr-only'>（{meta.name}）</span>
                 </Button>
                 <Button
                   type='button'
@@ -1168,7 +1178,7 @@ function PlatformHealthCard({
                   disabled={draft.models.length === 0}
                   onClick={() => onChange({ models: [] })}
                 >
-                  清空
+                  清空<span className='sr-only'> {meta.name} 模型</span>
                 </Button>
               </div>
             ) : null}
@@ -1252,14 +1262,19 @@ function PlatformHealthCard({
                       className='gap-1 font-mono text-[11px] font-normal'
                     >
                       <span>{id}</span>
-                      <button
-                        type='button'
-                        className='rounded-sm hover:text-destructive focus:ring-1 focus:ring-ring focus:outline-none'
-                        aria-label={`移除模型 ${id}`}
-                        onClick={() => toggleModel(id, false)}
-                      >
-                        <X className='size-3' aria-hidden />
-                      </button>
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <button
+                            type='button'
+                            className='relative inline-flex size-6 items-center justify-center rounded-sm hover:text-destructive focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:size-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2'
+                            aria-label={`移除模型 ${id}`}
+                            onClick={() => toggleModel(id, false)}
+                          >
+                            <X className='size-3' aria-hidden />
+                          </button>
+                        </TooltipTrigger>
+                        <TooltipContent>移除模型 {id}</TooltipContent>
+                      </Tooltip>
                     </Badge>
                   ))}
                 </div>
@@ -1368,33 +1383,33 @@ function ModelSnapshotRow({
           ) : null}
         </div>
         {detailErr ? (
-          <p
-            className='truncate text-[11px] text-destructive'
-            title={detailErr}
-          >
+          <p className='text-[11px] leading-4 break-words text-destructive'>
             {detailErr}
           </p>
         ) : null}
       </div>
       <div className='flex items-center gap-2'>
-        <Badge variant={tone} title={detailErr}>
-          {statusText}
-        </Badge>
+        <Badge variant={tone}>{statusText}</Badge>
         {item.model ? (
-          <Button
-            type='button'
-            size='sm'
-            variant='ghost'
-            className='h-7 px-2 text-xs'
-            disabled={disabled}
-            aria-label={`重新探测 ${platform} ${item.model}`}
-            onClick={onReprobe}
-          >
-            <RefreshCw
-              className={`size-3 ${probing ? 'animate-spin' : ''}`}
-              aria-hidden
-            />
-          </Button>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                type='button'
+                size='icon'
+                variant='ghost'
+                className='size-7 text-xs'
+                disabled={disabled}
+                aria-label={`重新探测 ${platform} ${item.model}`}
+                onClick={onReprobe}
+              >
+                <RefreshCw
+                  className={`size-3 ${probing ? 'motion-safe:animate-spin' : ''}`}
+                  aria-hidden
+                />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>重新探测 {item.model}</TooltipContent>
+          </Tooltip>
         ) : null}
       </div>
     </div>

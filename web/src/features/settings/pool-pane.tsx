@@ -28,9 +28,11 @@ import {
 } from './routing-draft'
 import {
   ChipGroup,
+  DraftIntInput,
   FamilyLimitSelect,
   SliderSetting,
   StepperSetting,
+  handleRovingKeyDown,
 } from './scheduler-controls'
 import { SettingsDialog } from './settings-dialog'
 import { useSettingsDialog } from './use-settings-dialog'
@@ -114,7 +116,7 @@ function StrategyCards({
       aria-label='分配策略'
       className='grid gap-3 sm:grid-cols-3'
     >
-      {STRATEGIES.map((strategy) => {
+      {STRATEGIES.map((strategy, index) => {
         const selected = strategy.id === value
         return (
           <button
@@ -122,7 +124,13 @@ function StrategyCards({
             type='button'
             role='radio'
             aria-checked={selected}
+            tabIndex={selected ? 0 : -1}
             onClick={() => onChange(strategy.id)}
+            onKeyDown={(event) =>
+              handleRovingKeyDown(event, STRATEGIES, index, (next) =>
+                onChange(next.id)
+              )
+            }
             className={cn(
               'flex cursor-pointer flex-col gap-3 rounded-lg border p-3 text-left transition-colors duration-150 outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50',
               selected
@@ -557,30 +565,23 @@ export function PoolPane({
                       关闭空闲优先，各分组池可独立覆盖）。
                     </p>
                   </div>
-                  <input
+                  <DraftIntInput
                     id='pool-idle-first-window'
-                    type='number'
+                    step={60}
                     min={0}
                     max={86400}
-                    step={60}
-                    className='h-9 w-32 rounded-md border bg-background px-2.5 font-mono text-sm tabular-nums'
+                    fallback={POOL_DEFAULTS.unbound_idle_first_window_seconds}
+                    className='h-9 w-32 font-mono tabular-nums'
                     value={numOf(
                       poolDraft,
                       'unbound_idle_first_window_seconds',
                       POOL_DEFAULTS.unbound_idle_first_window_seconds
                     )}
-                    onChange={(event) => {
-                      const raw = event.target.value.trim()
+                    onCommit={(unbound_idle_first_window_seconds) =>
                       updateDraft('pool', {
-                        unbound_idle_first_window_seconds:
-                          raw === ''
-                            ? POOL_DEFAULTS.unbound_idle_first_window_seconds
-                            : Math.min(
-                                86400,
-                                Math.max(0, Math.round(Number(raw) || 0))
-                              ),
+                        unbound_idle_first_window_seconds,
                       })
-                    }}
+                    }
                   />
                 </div>
               </div>
@@ -623,8 +624,9 @@ export function PoolPane({
               />
             </div>
             <div className='flex items-center justify-between gap-4 rounded-md border px-3 py-2.5'>
-              <Label>主会话上限</Label>
+              <Label htmlFor='pool-max-primary-sessions'>主会话上限</Label>
               <FamilyLimitSelect
+                id='pool-max-primary-sessions'
                 label='主会话上限'
                 min={1}
                 emptyText='跟随实例物理会话占位上限'
@@ -639,8 +641,9 @@ export function PoolPane({
               />
             </div>
             <div className='flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2.5'>
-              <Label>每会话子代理上限</Label>
+              <Label htmlFor='pool-max-subagents'>每会话子代理上限</Label>
               <FamilyLimitSelect
+                id='pool-max-subagents'
                 label='每会话子代理上限'
                 min={0}
                 emptyText='不限（每个子代理单独占用 1 个会话占位）'
@@ -704,13 +707,16 @@ export function PoolPane({
             </div>
             <div className='flex flex-wrap items-center justify-between gap-3 rounded-md border px-3 py-2.5'>
               <div className='min-w-44 flex-1'>
-                <Label>CRAG Mode B 最大 Builder 并发上限</Label>
+                <Label htmlFor='crag-mode-b-max-builders'>
+                  CRAG Mode B 最大 Builder 并发上限
+                </Label>
                 <p className='text-xs leading-5 text-muted-foreground'>
                   可选 1–20
                   硬上限；留空则由上方策略结合服务器核数与负载自动决定。
                 </p>
               </div>
               <FamilyLimitSelect
+                id='crag-mode-b-max-builders'
                 label='CRAG Mode B 最大 Builder 并发上限'
                 min={1}
                 emptyText='跟随策略自动调整'
