@@ -9,7 +9,7 @@
 //!   (`window_minutes`: 300 = 5h, 10080 = 7d), never by the `primary` / `secondary` role it was
 //!   filed under. Credits are a field of their own.
 //! - **Each value carries its own sample time**; a value replaces the held one only when it was
-//!   sampled at or after it (a tie re-applies the incoming value). No whole-record time.
+//!   sampled strictly later. A tie keeps the held value.
 //! - **Missing means no information**, not zero: a field the incoming reading does not carry
 //!   keeps the held value.
 //! - **An account change resets**: the held fields of another account are dropped, a field the
@@ -205,7 +205,7 @@ pub fn held_rank(at: u64, now_ms: u64) -> u64 {
 pub fn incoming_wins(incoming: Option<u64>, held: Option<u64>, now_ms: u64) -> bool {
     match held {
         None => true,
-        Some(h) => incoming.unwrap_or(0) >= held_rank(h, now_ms),
+        Some(h) => incoming.is_some_and(|at| clamp_sample_time(at, now_ms) > held_rank(h, now_ms)),
     }
 }
 
@@ -221,11 +221,12 @@ pub struct FutureClamp {
 impl FutureClamp {
     /// The incoming time `at` as stored and compared at `now_ms`, remembering a clamp.
     pub fn apply(memo: &mut Option<FutureClamp>, at: u64, now_ms: u64) -> u64 {
-        if at <= now_ms {
-            return at;
-        }
         match memo {
-            Some(m) if m.raw == at && m.clamped <= now_ms => m.clamped,
+            Some(m) if m.raw == at => {
+                m.clamped = clamp_sample_time(m.clamped, now_ms);
+                m.clamped
+            }
+            _ if at <= now_ms => at,
             _ => {
                 *memo = Some(FutureClamp {
                     raw: at,
@@ -294,7 +295,11 @@ pub fn merge_fields<T>(
     for (i, inc) in incoming.fields.into_iter().enumerate() {
         let Some(mut inc) = inc else { continue };
         inc.at = inc.at.map(|at| clamp_sample_time(at, now_ms));
-        if incoming_wins(inc.at, out.fields[i].as_ref().and_then(|h| h.at), now_ms) {
+        if incoming_wins(
+            inc.at,
+            out.fields[i].as_ref().map(|h| h.at.unwrap_or(0)),
+            now_ms,
+        ) {
             out.fields[i] = Some(inc);
             applied[i] = true;
         }
@@ -322,8 +327,11 @@ pub fn newest_fields<T: Clone>(
         }
         for f in QuotaField::ALL {
             let Some(cand) = src.get(f) else { continue };
-            let rank = |s: &Stamped<T>| s.at.map_or(0, |at| held_rank(at, now_ms));
-            if out.get(f).is_none_or(|best| rank(cand) > rank(best)) {
+            let rank = cand.at.map(|at| held_rank(at, now_ms));
+            if out
+                .get(f)
+                .is_none_or(|best| incoming_wins(rank, Some(best.at.unwrap_or(0)), now_ms))
+            {
                 out.set(f, Some(cand.clone()));
             }
         }
@@ -403,22 +411,34 @@ mod tests {
                 Case::Merge {
                     writes: vec![
                         (rec(a, st(100.0, NOW), st(40.0, NOW), None), NOW),
-                        (rec(a, st(30.0, NOW - 5_000), st(12.0, NOW - 5_000), None), NOW + 1),
+                        (
+                            rec(a, st(30.0, NOW - 5_000), st(12.0, NOW - 5_000), None),
+                            NOW + 1,
+                        ),
                     ],
                     expect: [Some(100.0), Some(40.0), None],
                 },
             ),
             (
                 "4578-P1-2 a window is identified by its length: 300 = 5h",
-                Case::Window { minutes: 300, expect: Some(QuotaField::Window5h) },
+                Case::Window {
+                    minutes: 300,
+                    expect: Some(QuotaField::Window5h),
+                },
             ),
             (
                 "4578-P1-2 a window is identified by its length: 10080 = 7d",
-                Case::Window { minutes: 10_080, expect: Some(QuotaField::Window7d) },
+                Case::Window {
+                    minutes: 10_080,
+                    expect: Some(QuotaField::Window7d),
+                },
             ),
             (
                 "4578-P1-2 a custom 1440-minute window is neither standard window",
-                Case::Window { minutes: 1_440, expect: None },
+                Case::Window {
+                    minutes: 1_440,
+                    expect: None,
+                },
             ),
             (
                 "4578-P1-3 the seed takes the newer vm.json reading over a stale row",
@@ -436,8 +456,14 @@ mod tests {
                 "4578-P1-4 the promotion seed takes what the old leader persisted later",
                 Case::Merge {
                     writes: vec![
-                        (rec(a, st(30.0, NOW - 600_000), st(10.0, NOW - 600_000), None), NOW - 500_000),
-                        (rec(a, st(88.0, NOW - 60_000), st(41.0, NOW - 60_000), None), NOW),
+                        (
+                            rec(a, st(30.0, NOW - 600_000), st(10.0, NOW - 600_000), None),
+                            NOW - 500_000,
+                        ),
+                        (
+                            rec(a, st(88.0, NOW - 60_000), st(41.0, NOW - 60_000), None),
+                            NOW,
+                        ),
                     ],
                     expect: [Some(88.0), Some(41.0), None],
                 },
@@ -448,7 +474,10 @@ mod tests {
                 Case::Merge {
                     writes: vec![
                         (rec(None, st(100.0, NOW), st(40.0, NOW), None), NOW),
-                        (rec(a, st(30.0, NOW - 5_000), st(12.0, NOW - 5_000), None), NOW + 1),
+                        (
+                            rec(a, st(30.0, NOW - 5_000), st(12.0, NOW - 5_000), None),
+                            NOW + 1,
+                        ),
                     ],
                     expect: [Some(100.0), Some(40.0), None],
                 },
@@ -467,8 +496,14 @@ mod tests {
                 "4598-P1-3 two official probes answering out of order keep the newer one",
                 Case::Merge {
                     writes: vec![
-                        (rec(a, st(100.0, NOW - 1_000), st(50.0, NOW - 1_000), None), NOW),
-                        (rec(a, st(30.0, NOW - 2_000), st(20.0, NOW - 2_000), None), NOW + 1),
+                        (
+                            rec(a, st(100.0, NOW - 1_000), st(50.0, NOW - 1_000), None),
+                            NOW,
+                        ),
+                        (
+                            rec(a, st(30.0, NOW - 2_000), st(20.0, NOW - 2_000), None),
+                            NOW + 1,
+                        ),
                     ],
                     expect: [Some(100.0), Some(50.0), None],
                 },
@@ -477,7 +512,10 @@ mod tests {
                 "4598-P1-4 a 429 with only limited_until carries no field and takes nothing",
                 Case::Merge {
                     writes: vec![
-                        (rec(a, st(100.0, NOW - 60_000), st(50.0, NOW - 60_000), None), NOW - 60_000),
+                        (
+                            rec(a, st(100.0, NOW - 60_000), st(50.0, NOW - 60_000), None),
+                            NOW - 60_000,
+                        ),
                         (rec(a, None, None, None), NOW),
                     ],
                     expect: [Some(100.0), Some(50.0), None],
@@ -488,8 +526,18 @@ mod tests {
                 "4635-P1-1 the seed picks credits by their own time, not the window time",
                 Case::Seed {
                     sources: vec![
-                        rec(a, st(100.0, NOW - 120_000), st(100.0, NOW - 120_000), st(1.0, NOW - 120_000)),
-                        rec(None, st(100.0, NOW - 120_000), st(100.0, NOW - 120_000), st(0.0, NOW - 60_000)),
+                        rec(
+                            a,
+                            st(100.0, NOW - 120_000),
+                            st(100.0, NOW - 120_000),
+                            st(1.0, NOW - 120_000),
+                        ),
+                        rec(
+                            None,
+                            st(100.0, NOW - 120_000),
+                            st(100.0, NOW - 120_000),
+                            st(0.0, NOW - 60_000),
+                        ),
                     ],
                     account: a,
                     now: NOW,
@@ -510,7 +558,10 @@ mod tests {
                 "4635-P1-3 a 7d-only reading does not zero the 5h window",
                 Case::Merge {
                     writes: vec![
-                        (rec(a, st(100.0, NOW - 120_000), st(40.0, NOW - 120_000), None), NOW - 120_000),
+                        (
+                            rec(a, st(100.0, NOW - 120_000), st(40.0, NOW - 120_000), None),
+                            NOW - 120_000,
+                        ),
                         (rec(a, None, st(50.0, NOW - 60_000), None), NOW),
                     ],
                     expect: [Some(100.0), Some(50.0), None],
@@ -518,26 +569,53 @@ mod tests {
             ),
             (
                 "4635-P2-1 a numeric millisecond string parses",
-                Case::Parse { input: json!("1800000000000"), expect: Some(NOW) },
+                Case::Parse {
+                    input: json!("1800000000000"),
+                    expect: Some(NOW),
+                },
             ),
             (
                 "4635-P2-2 a future-stamped reading does not block a later normal one",
                 Case::Merge {
                     writes: vec![
                         (rec(a, st(100.0, NOW + DAY), st(40.0, NOW + DAY), None), NOW),
-                        (rec(a, st(30.0, NOW + 60_000), st(12.0, NOW + 60_000), None), NOW + 60_000),
+                        (
+                            rec(a, st(30.0, NOW + 60_000), st(12.0, NOW + 60_000), None),
+                            NOW + 60_000,
+                        ),
                     ],
                     expect: [Some(30.0), Some(12.0), None],
                 },
             ),
             // ---- #4649 review ----
             (
+                "4649 equal timestamps keep held fields and fill missing windows",
+                Case::Merge {
+                    writes: vec![
+                        (rec(a, st(100.0, NOW), None, st(0.0, NOW)), NOW),
+                        (rec(a, st(20.0, NOW), st(50.0, NOW), st(1.0, NOW)), NOW + 1),
+                    ],
+                    expect: [Some(100.0), Some(50.0), Some(0.0)],
+                },
+            ),
+            (
                 "4649-P1-1 a probe without credits keeps the held credits=false",
                 Case::Merge {
                     writes: vec![
-                        (rec(a, st(100.0, NOW - 300_000), st(100.0, NOW - 300_000), st(1.0, NOW - 300_000)), NOW - 300_000),
+                        (
+                            rec(
+                                a,
+                                st(100.0, NOW - 300_000),
+                                st(100.0, NOW - 300_000),
+                                st(1.0, NOW - 300_000),
+                            ),
+                            NOW - 300_000,
+                        ),
                         (rec(a, None, None, st(0.0, NOW - 200_000)), NOW - 200_000),
-                        (rec(a, st(100.0, NOW - 100_000), st(100.0, NOW - 100_000), None), NOW - 100_000),
+                        (
+                            rec(a, st(100.0, NOW - 100_000), st(100.0, NOW - 100_000), None),
+                            NOW - 100_000,
+                        ),
                     ],
                     expect: [Some(100.0), Some(100.0), Some(0.0)],
                 },
@@ -546,7 +624,10 @@ mod tests {
                 "4649-P1-2 a 5h sampled between two readings lands: (30, 50)",
                 Case::Merge {
                     writes: vec![
-                        (rec(a, st(100.0, NOW - 300_000), st(40.0, NOW - 300_000), None), NOW - 300_000),
+                        (
+                            rec(a, st(100.0, NOW - 300_000), st(40.0, NOW - 300_000), None),
+                            NOW - 300_000,
+                        ),
                         (rec(a, None, st(50.0, NOW - 100_000), None), NOW - 100_000),
                         (rec(a, st(30.0, NOW - 200_000), None, None), NOW),
                     ],
@@ -578,7 +659,15 @@ mod tests {
                 "4649-P1-4 an account switch drops the old account's 5h",
                 Case::Merge {
                     writes: vec![
-                        (rec(a, st(100.0, NOW - 300_000), st(40.0, NOW - 300_000), st(1.0, NOW - 300_000)), NOW - 300_000),
+                        (
+                            rec(
+                                a,
+                                st(100.0, NOW - 300_000),
+                                st(40.0, NOW - 300_000),
+                                st(1.0, NOW - 300_000),
+                            ),
+                            NOW - 300_000,
+                        ),
                         (rec(b, None, st(20.0, NOW - 100_000), None), NOW),
                     ],
                     expect: [None, Some(20.0), None],
@@ -634,7 +723,15 @@ mod tests {
                 Case::Merge {
                     writes: vec![
                         (rec(a, st(100.0, NOW), st(40.0, NOW), None), NOW),
-                        (rec(a, st(30.0, NOW - 3_540_000), st(12.0, NOW - 3_540_000), None), NOW - 3_539_000),
+                        (
+                            rec(
+                                a,
+                                st(30.0, NOW - 3_540_000),
+                                st(12.0, NOW - 3_540_000),
+                                None,
+                            ),
+                            NOW - 3_539_000,
+                        ),
                     ],
                     expect: [Some(30.0), Some(12.0), None],
                 },
@@ -650,29 +747,53 @@ mod tests {
             ),
             (
                 "4649-P2-2 a numeric string fetched_at parses",
-                Case::Parse { input: json!("1800000030000"), expect: Some(NOW + 30_000) },
+                Case::Parse {
+                    input: json!("1800000030000"),
+                    expect: Some(NOW + 30_000),
+                },
             ),
             (
                 "4649-P2-2 epoch seconds as a number parse as seconds",
-                Case::Parse { input: json!(1_800_000_000), expect: Some(NOW) },
+                Case::Parse {
+                    input: json!(1_800_000_000),
+                    expect: Some(NOW),
+                },
             ),
             (
                 "4649-P2-2 epoch seconds as a numeric string parse as seconds",
-                Case::Parse { input: json!("1800000000"), expect: Some(NOW) },
+                Case::Parse {
+                    input: json!("1800000000"),
+                    expect: Some(NOW),
+                },
             ),
             (
                 "4649-P2-2 an ISO string parses",
-                Case::Parse { input: json!("2027-01-15T08:00:00.000Z"), expect: Some(NOW) },
+                Case::Parse {
+                    input: json!("2027-01-15T08:00:00.000Z"),
+                    expect: Some(NOW),
+                },
             ),
             (
                 "4649-P2-2 an ISO string with an offset parses",
-                Case::Parse { input: json!("2027-01-15T16:00:00+08:00"), expect: Some(NOW) },
+                Case::Parse {
+                    input: json!("2027-01-15T16:00:00+08:00"),
+                    expect: Some(NOW),
+                },
             ),
             (
                 "4649-P2-2 garbage, zero and negatives do not parse",
-                Case::Parse { input: json!("soon"), expect: None },
+                Case::Parse {
+                    input: json!("soon"),
+                    expect: None,
+                },
             ),
-            ("4649-P2-2 zero does not parse", Case::Parse { input: json!(0), expect: None }),
+            (
+                "4649-P2-2 zero does not parse",
+                Case::Parse {
+                    input: json!(0),
+                    expect: None,
+                },
+            ),
         ];
 
         let mut failures = Vec::new();
@@ -684,14 +805,27 @@ mod tests {
                         held = merge_fields(held, w, now).0;
                     }
                     let got = values(&held);
-                    (got == expect).then_some(()).ok_or(format!("{got:?} != {expect:?}"))
+                    (got == expect)
+                        .then_some(())
+                        .ok_or(format!("{got:?} != {expect:?}"))
                 }
-                Case::Seed { sources, account, now, expect } => {
+                Case::Seed {
+                    sources,
+                    account,
+                    now,
+                    expect,
+                } => {
                     let refs: Vec<&QuotaFields<f64>> = sources.iter().collect();
                     let got = values(&newest_fields(&refs, account, now));
-                    (got == expect).then_some(()).ok_or(format!("{got:?} != {expect:?}"))
+                    (got == expect)
+                        .then_some(())
+                        .ok_or(format!("{got:?} != {expect:?}"))
                 }
-                Case::FutureResend { sends, held_after_first, expect_wins } => {
+                Case::FutureResend {
+                    sends,
+                    held_after_first,
+                    expect_wins,
+                } => {
                     let mut memo = None;
                     let mut held: Option<u64> = None;
                     let mut got = Vec::new();
@@ -706,21 +840,31 @@ mod tests {
                             held = Some(held_after_first);
                         }
                     }
-                    (got == expect_wins).then_some(()).ok_or(format!("{got:?} != {expect_wins:?}"))
+                    (got == expect_wins)
+                        .then_some(())
+                        .ok_or(format!("{got:?} != {expect_wins:?}"))
                 }
                 Case::Parse { input, expect } => {
                     let got = parse_sample_time(&input);
-                    (got == expect).then_some(()).ok_or(format!("{input} -> {got:?} != {expect:?}"))
+                    (got == expect)
+                        .then_some(())
+                        .ok_or(format!("{input} -> {got:?} != {expect:?}"))
                 }
                 Case::Window { minutes, expect } => {
                     let got = QuotaField::window_from_minutes(minutes);
-                    (got == expect).then_some(()).ok_or(format!("{got:?} != {expect:?}"))
+                    (got == expect)
+                        .then_some(())
+                        .ok_or(format!("{got:?} != {expect:?}"))
                 }
             };
             if let Err(e) = ok {
                 failures.push(format!("{name}: {e}"));
             }
         }
-        assert!(failures.is_empty(), "rule table failures:\n{}", failures.join("\n"));
+        assert!(
+            failures.is_empty(),
+            "rule table failures:\n{}",
+            failures.join("\n")
+        );
     }
 }
