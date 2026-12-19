@@ -61,17 +61,6 @@ pub(super) fn resolve_ws_turn_replay(
 ) -> Result<WsTurnReplayResolution, serde_json::Value> {
     // Fall back only on a connection miss. A rejected snapshot must never
     // resolve to a different process-wide turn with the same response ID.
-    if body_map
-        .get("previous_response_id")
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(|id| {
-            id.trim()
-                .starts_with(PreviousResponseStore::WS_WARMUP_PREFIX)
-                && !prev_store.contains_fresh(id)
-        })
-    {
-        return Err(ws_previous_not_found());
-    }
     let implicit = replay.implicit_global(body_map, is_warmup);
     if let Some(id) = body_map
         .get("previous_response_id")
