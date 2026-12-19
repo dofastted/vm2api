@@ -139,6 +139,7 @@ const RECENT_ENTRY_WHITELIST = [
 const SESSION_BATCH_LUA = `
 local expiry, owners = KEYS[1], KEYS[2]
 local now, ttl = tonumber(ARGV[1]), tonumber(ARGV[2])
+local indexTtl = 0
 -- Legacy counters have no membership information. Mirror only verified members.
 local function update(key, id, op)
   local members = owners .. ':v2:' .. key
@@ -147,8 +148,10 @@ local function update(key, id, op)
   if count == 0 then
     redis.call('DEL', key)
   else
-    redis.call('PEXPIRE', members, ttl)
-    redis.call('SET', key, count, 'PX', ttl)
+    local memberTtl = math.max(ttl, redis.call('PTTL', members))
+    redis.call('PEXPIRE', members, memberTtl)
+    redis.call('SET', key, count, 'PX', memberTtl)
+    indexTtl = math.max(indexTtl, memberTtl)
   end
 end
 local function remove(id)
@@ -174,9 +177,11 @@ for i = 3, #ARGV, 3 do
     redis.call('ZADD', expiry, deadline, id)
   end
 end
-if #ARGV > 2 then
-  redis.call('PEXPIRE', expiry, ttl)
-  redis.call('PEXPIRE', owners, ttl)
+-- Pruning can renew a surviving set. Other sessions may have longer leases.
+if indexTtl > 0 then
+  indexTtl = math.max(indexTtl, redis.call('PTTL', expiry), redis.call('PTTL', owners))
+  redis.call('PEXPIRE', expiry, indexTtl)
+  redis.call('PEXPIRE', owners, indexTtl)
 end
 local counts = {}
 for i = 3, #KEYS do counts[i-2] = redis.call('SCARD', owners .. ':v2:' .. KEYS[i]) end

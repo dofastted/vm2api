@@ -978,6 +978,7 @@ export function VirtualizedLogsTable({
     data,
     fetchNextPage,
     hasNextPage,
+    isFetchNextPageError,
     isFetchingNextPage,
     isPlaceholderData,
   } = query
@@ -989,6 +990,9 @@ export function VirtualizedLogsTable({
   const pageCount = pages?.length ?? 0
   const lastPageEmpty =
     !!pages?.length && pages[pages.length - 1].logs.length === 0
+  // 翻页失败时 TanStack 保留上一页的游标，须等用户刷新或切换筛选后再翻页。
+  const canAutoFetch =
+    hasNextPage && !isFetchNextPageError && !isPlaceholderData
 
   const {
     parentRef,
@@ -1000,7 +1004,7 @@ export function VirtualizedLogsTable({
     resetScrollPosition,
   } = useVirtualizedInfiniteList({
     itemCount: allLogs.length,
-    hasNextPage,
+    hasNextPage: canAutoFetch && !lastPageEmpty,
     isFetchingNextPage,
     fetchNextPage,
     estimateSize: () => rowHeight,
@@ -1022,19 +1026,14 @@ export function VirtualizedLogsTable({
   // 后端在屏蔽类 / 错误类的 JS 后过滤扫到上限时会回一页空数据但 hasMore=true：
   // 这时虚拟列表里没有新行可触发「接近末尾」，需要主动接着拉。
   useEffect(() => {
-    if (
-      !isPlaceholderData &&
-      lastPageEmpty &&
-      hasNextPage &&
-      !isFetchingNextPage
-    )
+    if (canAutoFetch && lastPageEmpty && !isFetchingNextPage)
       void fetchNextPage()
   }, [
-    isPlaceholderData,
+    canAutoFetch,
     lastPageEmpty,
-    hasNextPage,
     isFetchingNextPage,
     fetchNextPage,
+    pageCount,
   ])
 
   const filtersKey = JSON.stringify(filters)
@@ -1049,6 +1048,7 @@ export function VirtualizedLogsTable({
     if (
       !queryClient ||
       !autoRefreshEnabled ||
+      isFetchNextPageError ||
       showScrollToTop ||
       pageCount <= 1 ||
       !(autoRefreshIntervalMs > 0)
@@ -1071,7 +1071,12 @@ export function VirtualizedLogsTable({
       const targetKey = queryKeyRef.current
       void fetchUsageLogsPage(filtersRef.current, null)
         .then((freshFirstPage) => {
-          if (cancelled) return
+          // 已经发出的首页轮询也不能用 setQueryData 清掉翻页错误。
+          if (
+            cancelled ||
+            queryClient.getQueryState(targetKey)?.status === 'error'
+          )
+            return
           queryClient.setQueryData(targetKey, (prev) =>
             mergeFirstUsageLogsPage(prev, freshFirstPage)
           )
@@ -1090,6 +1095,7 @@ export function VirtualizedLogsTable({
   }, [
     queryClient,
     autoRefreshEnabled,
+    isFetchNextPageError,
     showScrollToTop,
     pageCount,
     autoRefreshIntervalMs,
@@ -1223,7 +1229,28 @@ export function VirtualizedLogsTable({
       </div>
     )
   }
-  if (query.error) {
+  const nextPageError = isFetchNextPageError ? (
+    <div
+      role='alert'
+      className='flex items-center justify-center gap-2 py-2 text-sm text-destructive'
+    >
+      {query.error instanceof Error ? query.error.message : '下一页加载失败'}
+      <Button
+        variant='outline'
+        size='sm'
+        onClick={() =>
+          void queryClient?.resetQueries({
+            queryKey: batchQueryOptions.queryKey,
+            exact: true,
+          })
+        }
+      >
+        刷新列表
+      </Button>
+    </div>
+  ) : null
+  if (nextPageError && !allLogs.length) return nextPageError
+  if (query.error && !isFetchNextPageError) {
     return (
       <div className='py-8 text-center text-destructive'>
         {query.error instanceof Error ? query.error.message : '加载失败'}
@@ -1277,7 +1304,8 @@ export function VirtualizedLogsTable({
         getLogsThemeClass(appearance.colorTheme)
       )}
     >
-      {hideStatusBar ? null : (
+      {nextPageError}
+      {hideStatusBar || nextPageError ? null : (
         <div className='flex flex-wrap items-center justify-between gap-2 px-3 pt-2 text-xs text-muted-foreground/70'>
           <div className='flex items-center gap-2'>
             <span>已加载 {allLogs.length} 条记录</span>
