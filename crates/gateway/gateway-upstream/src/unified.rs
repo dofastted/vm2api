@@ -279,6 +279,19 @@ use gateway_proto::convert::{
 
 pub use crate::craggemini_client::GEMINI_FIRST_BYTE_TIMEOUT_CODE;
 
+fn previous_response_not_found(protocol: WireProtocol) -> UnifiedExecutionOutcome {
+    UnifiedExecutionOutcome::Immediate(write_error_as(
+        protocol,
+        &CanonicalStreamError {
+            code: "previous_response_not_found".into(),
+            status: 400,
+            message: "Cannot resume the previous response on this slot.".into(),
+            retryable: false,
+            is_context_length_exceeded: false,
+        },
+    ))
+}
+
 impl FailoverRunner {
     pub async fn execute_unified(
         &self,
@@ -525,7 +538,8 @@ impl FailoverRunner {
             global_persona_preset,
             materialize_images_cfg,
             session_id,
-            active_file_pin,
+            codex_slot_pin,
+            codex_response_owner,
             pinned_node_key,
             effective_node_cap,
             max_attempts,
@@ -574,7 +588,7 @@ impl FailoverRunner {
         let mut shared_flat_opt: Option<Arc<NormalizedFlatRequest>> = None;
         let can_switch_next = |distinct_count: usize| -> bool {
             pinned_node_key.is_none()
-                && active_file_pin.is_none()
+                && codex_slot_pin.is_none()
                 && distinct_count < effective_node_cap
                 && Instant::now() < deadline
         };
@@ -616,7 +630,7 @@ impl FailoverRunner {
             jev_downgrade_pool_id: jev_downgrade_pool_id.as_ref(),
             panel_diagnostics,
             pinned_node_key: pinned_node_key.as_ref(),
-            active_file_pin: active_file_pin.as_ref(),
+            codex_slot_pin: codex_slot_pin.as_ref(),
             sched_model,
             gap_canonical_model,
             gap_client: gap_client.as_ref(),
@@ -955,7 +969,7 @@ impl FailoverRunner {
                 &attempt_model_gated_nodes,
                 &attempt_allowed_node_keys,
                 allow_queue,
-                pinned_node_key.is_some() || active_file_pin.is_some(),
+                pinned_node_key.is_some() || codex_slot_pin.is_some(),
             );
             *node_attempt_counts
                 .entry(node.node_key.clone())
@@ -1139,6 +1153,7 @@ impl FailoverRunner {
                     .normalize_and_materialize_request(
                         &parsed_inbound,
                         &ctx.headers,
+                        codex_response_owner.as_ref(),
                         materialize_images_cfg,
                         deadline,
                         eff_deadline_ms,
@@ -1188,27 +1203,22 @@ impl FailoverRunner {
                 }
             }
             let shared_flat = Arc::clone(shared_flat_opt.as_ref().unwrap());
-            // Codex strips a previous ID on a purified session. Without expanded
-            // history that would silently start a different conversation.
-            if target_channel == TargetChannel::CodexOAuth
-                && input_audio
+            // A sticky slot need not own the previous response (e.g. a borrowed
+            // audio turn). Only replay materialized history across Codex turns.
+            if (target_channel == TargetChannel::CodexOAuth
                 && has_previous_response_id
-                && session_purified
-                && !shared_flat.passthrough.responses_prev_expanded
+                && !shared_flat.passthrough.responses_prev_expanded)
+                || codex_response_owner.as_ref().is_some_and(|owner| {
+                    owner.node_key != node.node_key || owner.account_id != account_id
+                })
             {
+                if let Some(hb) = lease_heartbeat_guard.as_mut() {
+                    hb.stop();
+                }
                 if let Some((guard, _)) = active_lease.take() {
                     let _ = guard.release_aborted(None);
                 }
-                return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
-                    inbound_proto,
-                    &CanonicalStreamError {
-                        code: "previous_response_not_found".into(),
-                        status: 400,
-                        message: "Cannot resume the previous response on this slot.".into(),
-                        retryable: false,
-                        is_context_length_exceeded: false,
-                    },
-                )));
+                return Ok(previous_response_not_found(inbound_proto));
             }
 
             // Inner same-slot loop supporting Codex `Unsatisfiable schema` -> `strict: false`

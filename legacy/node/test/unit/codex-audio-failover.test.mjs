@@ -6,7 +6,7 @@ import test from 'node:test'
 import { handleCodexProtocol } from '../../src/lib/protocol/handle-codex.mjs'
 import { SchedulerRuntime } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 
-test('Codex switches only on an uncommitted audio capability rejection and replays the audio intact', async (t) => {
+function audioFixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-audio-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const nodes = ['vm-gpt-a', 'vm-gpt-b']
@@ -32,6 +32,11 @@ test('Codex switches only on an uncommitted audio capability rejection and repla
     param: 'input',
     message: 'Audio input is not supported by this model.',
   }
+  return { root, nodes, audio, input, error }
+}
+
+test('Codex switches only on an uncommitted audio capability rejection and replays the audio intact', async (t) => {
+  const { root, nodes, audio, input, error } = audioFixture(t)
   const wrapped = { code: 'upstream_status', message: `upstream status 400: ${JSON.stringify({ error })}` }
   for (const [payload, rejection, committed, expected, pin, previous] of [
     [input, error, false, 200],
@@ -115,4 +120,70 @@ test('Codex switches only on an uncommitted audio capability rejection and repla
       expected === 200 ? ['codex_audio_unsupported'] : [],
     )
   }
+})
+
+test('a borrowed audio response belongs to B while ordinary text stays on A', async (t) => {
+  const {
+    root,
+    nodes: [a, b],
+    input,
+    error,
+  } = audioFixture(t)
+  const hops = []
+  const lease = (id) => ({ lease_id: id, selected_node: { node_type: 'codex_vm', node_id: id } })
+  const schedulerRuntime = new SchedulerRuntime({
+    routingConfig: { pool: { keep_pin_on_model_gate: true } },
+    client: {
+      acquire(params) {
+        const allowed = params.api_key_scope.allowed_node_keys
+        if (allowed.length === 1 && allowed[0] === `codex_vm:${b}`) {
+          return { ...lease(b), prior_node_key: `codex_vm:${a}`, stood_in: true }
+        }
+        return lease(a)
+      },
+      switchLease: () => ({ ...lease(b), prior_node_key: `codex_vm:${a}`, stood_in: true }),
+      commit() {},
+      release() {},
+    },
+  })
+  const turn = (payload, previous) =>
+    handleCodexProtocol({
+      req: { headers: { 'session-id': 'audio-home' }, apiKeyKind: 'user' },
+      res: { headersSent: false },
+      protocol: 'openai.responses',
+      ctx: {
+        path: '/v1/responses',
+        body: { model: 'gpt-6.3-astra', input: payload, stream: false, previous_response_id: previous },
+      },
+      inbound: { stream: false },
+      logBag: {},
+      stats: { errors: 0, requests: 0, by_route: {} },
+      json: (_res, status, body) => ({ status, body }),
+      projectRoot: root,
+      schedulerRuntime,
+      routing: {},
+      ops: {
+        writeCodexKernelConfig() {},
+        ensureCodexKernel: async () => ({ ok: true }),
+        streamCodexKernel: async ({ exec, envelope, onEvent }) => {
+          const slot = exec.vm.id
+          hops.push([slot, envelope.session.previous_response_id])
+          if (slot === a && payload === input) return { ok: false, status: 400, upstreamSent: '1', body: { error } }
+          const response = { id: slot === b ? 'resp_B' : 'resp_A', status: 'completed' }
+          await onEvent(`data: ${JSON.stringify({ type: 'response.completed', response })}`)
+          return { ok: true, status: 200, terminalState: 'verified' }
+        },
+      },
+    })
+  assert.equal((await turn('bind')).status, 200)
+  assert.equal((await turn(input)).status, 200)
+  assert.equal((await turn('resume', 'resp_B')).status, 200)
+  assert.equal((await turn('ordinary')).status, 200)
+  assert.deepEqual(hops, [
+    [a, null],
+    [a, null],
+    [b, null],
+    [b, 'resp_B'],
+    [a, null],
+  ])
 })

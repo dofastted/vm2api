@@ -54,8 +54,26 @@ fn estimate_turn_bytes(
     cw.0.max(64)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CodexResponseOwner {
+    pub api_key_id: CompactString,
+    pub node_key: CompactString,
+    pub account_id: CompactString,
+}
+
+impl CodexResponseOwner {
+    pub(super) fn new(api_key_id: &CompactString, slot_id: &str, account_id: &str) -> Self {
+        Self {
+            api_key_id: api_key_id.clone(),
+            node_key: format!("codex_vm:{slot_id}").into(),
+            account_id: account_id.into(),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct StoredResponseTurn {
+    codex_owner: Option<CodexResponseOwner>,
     pub(super) directives: Vec<SystemDirective>,
     pub(super) items: Vec<FlatItem>,
     pub(super) tools: Vec<FlatToolDef>,
@@ -294,6 +312,35 @@ impl PreviousResponseStore {
         namespaced_tools: BTreeMap<String, (CompactString, String)>,
         root_session_id: Option<CompactString>,
     ) {
+        self.record_turn_with_owner(
+            response_id,
+            directives,
+            items,
+            tools,
+            custom_tool_call_ids,
+            custom_tool_names,
+            namespaced_tools,
+            root_session_id,
+            None,
+        );
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Store response ownership atomically with history"
+    )]
+    pub(super) fn record_turn_with_owner(
+        &self,
+        response_id: impl Into<String>,
+        directives: Vec<SystemDirective>,
+        items: Vec<FlatItem>,
+        tools: Vec<FlatToolDef>,
+        custom_tool_call_ids: BTreeSet<String>,
+        custom_tool_names: BTreeSet<String>,
+        namespaced_tools: BTreeMap<String, (CompactString, String)>,
+        root_session_id: Option<CompactString>,
+        codex_owner: Option<CodexResponseOwner>,
+    ) {
         let id = response_id.into();
         if id.trim().is_empty() {
             return;
@@ -369,6 +416,7 @@ impl PreviousResponseStore {
         guard.map.insert(
             id,
             StoredResponseTurn {
+                codex_owner,
                 directives,
                 items,
                 tools,
@@ -380,6 +428,15 @@ impl PreviousResponseStore {
                 stored_at: now,
             },
         );
+    }
+
+    pub(super) fn codex_owner(&self, id: &str) -> Option<CodexResponseOwner> {
+        let guard = self.inner.lock().ok()?;
+        let entry = guard.map.get(id.trim())?;
+        if entry.stored_at.elapsed() > PREV_RESPONSE_TTL {
+            return None;
+        }
+        entry.codex_owner.clone()
     }
 
     pub fn lookup_session_root(&self, response_id: &str) -> Option<CompactString> {
@@ -443,6 +500,14 @@ impl PreviousResponseStore {
 
     /// Expands `req.passthrough.previous_response_id` in-place if cached in memory.
     pub fn expand_into_request(&self, req: &mut NormalizedFlatRequest) -> bool {
+        self.expand_if(req, |_| true)
+    }
+
+    pub(super) fn expand_if(
+        &self,
+        req: &mut NormalizedFlatRequest,
+        accepts_owner: impl FnOnce(Option<&CodexResponseOwner>) -> bool,
+    ) -> bool {
         let Some(prev_id) = req
             .passthrough
             .previous_response_id
@@ -460,7 +525,7 @@ impl PreviousResponseStore {
             let now = Instant::now();
             if let Some(entry) = guard.map.get(&prev_id) {
                 if now.duration_since(entry.stored_at) <= PREV_RESPONSE_TTL {
-                    Some(entry.clone())
+                    accepts_owner(entry.codex_owner.as_ref()).then(|| entry.clone())
                 } else {
                     guard.remove_id(&prev_id);
                     None

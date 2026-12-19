@@ -1700,23 +1700,44 @@ impl FailoverRunner {
         } else {
             None
         };
-        let effective_node_cap = if pinned_node_key.is_some() || active_file_pin.is_some() {
+        let (eff_body, outer_body) =
+            gateway_proto::session_identity::unwrap_ws_response_envelope(inbound_body_json);
+        let previous_id = eff_body
+            .get("previous_response_id")
+            .or_else(|| outer_body.and_then(|o| o.get("previous_response_id")))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty());
+        let has_previous_response_id = previous_id.is_some();
+        let codex_response_owner = previous_id
+            .filter(|_| model_family == ModelFamily::Openai)
+            .and_then(|id| self.previous_responses().codex_owner(id));
+        if let Some(owner) = &codex_response_owner {
+            if owner.api_key_id != ctx.api_key.id
+                || active_file_pin
+                    .as_ref()
+                    .is_some_and(|key| key != owner.node_key)
+                || pinned_node_key
+                    .as_ref()
+                    .is_some_and(|key| key != owner.node_key)
+            {
+                return Err(super::previous_response_not_found(inbound_proto));
+            }
+        }
+        let codex_slot_pin = active_file_pin.or_else(|| {
+            codex_response_owner
+                .as_ref()
+                .map(|owner| owner.node_key.clone())
+        });
+        let effective_node_cap = if pinned_node_key.is_some() || codex_slot_pin.is_some() {
             1
         } else {
             account_cap.min(max_switches.saturating_add(1))
         };
-        let max_attempts = if pinned_node_key.is_some() || active_file_pin.is_some() {
+        let max_attempts = if pinned_node_key.is_some() || codex_slot_pin.is_some() {
             1
         } else {
             eff_cfg.max_total_attempts.max(1)
         };
-        let (eff_body, outer_body) =
-            gateway_proto::session_identity::unwrap_ws_response_envelope(inbound_body_json);
-        let has_previous_response_id = eff_body
-            .get("previous_response_id")
-            .or_else(|| outer_body.and_then(|o| o.get("previous_response_id")))
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty());
         let codex_skip_session_gate = model_family == ModelFamily::Openai
             && routing_snap
                 .raw
@@ -1869,7 +1890,8 @@ impl FailoverRunner {
             global_persona_preset,
             materialize_images_cfg,
             session_id,
-            active_file_pin,
+            codex_slot_pin,
+            codex_response_owner,
             pinned_node_key,
             effective_node_cap,
             max_attempts,
@@ -1979,7 +2001,8 @@ pub(super) struct UnifiedLoopPolicy<'a> {
     pub(super) global_persona_preset: Option<String>,
     pub(super) materialize_images_cfg: bool,
     pub(super) session_id: CompactString,
-    pub(super) active_file_pin: Option<NodeKey>,
+    pub(super) codex_slot_pin: Option<NodeKey>,
+    pub(super) codex_response_owner: Option<super::session_stores::CodexResponseOwner>,
     pub(super) pinned_node_key: Option<NodeKey>,
     pub(super) effective_node_cap: usize,
     pub(super) max_attempts: usize,

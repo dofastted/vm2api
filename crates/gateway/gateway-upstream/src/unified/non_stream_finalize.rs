@@ -555,7 +555,7 @@ impl FailoverRunner {
             );
             let full_namespaced_tools =
                 collect_response_namespaced_tools(&namespaced_tools, &collected);
-            self.previous_responses().record_turn(
+            self.previous_responses().record_turn_with_owner(
                 gateway_proto::wire::openai_responses::responses_wire_id(&collected.message_id),
                 response_history_directives(shared_flat),
                 full_items,
@@ -564,6 +564,13 @@ impl FailoverRunner {
                 custom_tool_names.clone(),
                 full_namespaced_tools,
                 effective_pre_session_id.clone(),
+                (slot_ctx.channel == TargetChannel::CodexOAuth).then(|| {
+                    super::session_stores::CodexResponseOwner::new(
+                        &ctx.api_key.id,
+                        &slot_ctx.slot_id,
+                        &slot_ctx.account_id,
+                    )
+                }),
             );
         }
 

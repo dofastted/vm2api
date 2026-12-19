@@ -1975,11 +1975,15 @@ pub(crate) fn resolve_live_effective_weight_tier(
 
 /// A continuation can only use its existing session or parent binding. Applying
 /// this before model gates also keeps fallback and queued reservations on that node.
-pub(crate) fn bound_audio_home<'a>(
+pub(crate) fn bound_continuation_home<'a>(
     req: &AcquireRequest,
     continuing_node: Option<&'a NodeKey>,
 ) -> Option<&'a NodeKey> {
-    continuing_node.filter(|_| req.input_audio && req.is_tool_continuation)
+    continuing_node.filter(|_| {
+        req.is_tool_continuation
+            && (req.input_audio
+                || (req.model_family == ModelFamily::Openai && req.parent_session_id.is_some()))
+    })
 }
 
 pub(crate) fn audio_exclusion(pool: &PoolConfig, node: &BackendNodeConfig) -> ExcludedEntry {
@@ -2024,10 +2028,10 @@ pub fn filter_members_detailed_with_recovery_window<'a>(
     };
 
     let compiled_opt = snap.get_pool_compiled(&pool.id);
-    let audio_home = bound_audio_home(req, continuing_node);
+    let continuation_home = bound_continuation_home(req, continuing_node);
 
     for (member_idx, member) in pool.members.iter().enumerate() {
-        if audio_home.is_some_and(|home| *home != member.node_key) {
+        if continuation_home.is_some_and(|home| *home != member.node_key) {
             continue;
         }
         if !member.enabled {

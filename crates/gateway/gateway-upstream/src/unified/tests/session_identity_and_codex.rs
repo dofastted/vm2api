@@ -1867,6 +1867,7 @@ fn codex_two_slot_runner(
     url_a: String,
     url_b: String,
     clock: Arc<dyn scheduler_core::Clock>,
+    keep_pin: bool,
 ) -> (FailoverRunner, ApiKeyAuthRecord, Arc<Mutex<Vec<String>>>) {
     use scheduler_core::{EngineOptions, SchedulerEngine};
     use scheduler_proto::{
@@ -2022,7 +2023,7 @@ fn codex_two_slot_runner(
     let fleet = Arc::new(VmFleetStore {
         routing: json!({
             "failover": { "max_account_switches": 3 },
-            "pool": { "keep_pin_on_model_gate": true }
+            "pool": { "keep_pin_on_model_gate": keep_pin, "session_affinity_first": true }
         }),
         vms: vec![
             gateway_store::VmRuntimeRecord {
@@ -2123,15 +2124,23 @@ async fn codex_audio_400_switches_with_audio_and_only_gates_audio_until_expiry()
                         .header("content-type", "application/json")
                         .body(Full::new(Bytes::from_static(br#"{"error":{"type":"invalid_request_error","code":"invalid_value","param":"input","message":"Audio input is not supported by this model."}}"#))).unwrap();
                 }
-                http::Response::builder().status(200).header("content-type", "text/event-stream")
-                    .body(Full::new(Bytes::from_static(b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ok\",\"status\":\"completed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n"))).unwrap()
+                let event = json!({"type":"response.completed", "response":{
+                    "id":format!("resp_{slot}"), "status":"completed", "usage":{"input_tokens":1,"output_tokens":1}
+                }});
+                http::Response::builder()
+                    .status(200)
+                    .header("content-type", "text/event-stream")
+                    .body(Full::new(Bytes::from(format!(
+                        "event: response.completed\ndata: {event}\n\n"
+                    ))))
+                    .unwrap()
             }
         })
     };
     let (a, server_a) = server("a").await;
     let (b, server_b) = server("b").await;
     let clock = Arc::new(scheduler_core::ManualClock::new(1_800_000_000_000));
-    let (runner, api_key, bans) = codex_two_slot_runner(a, b, clock.clone());
+    let (runner, api_key, bans) = codex_two_slot_runner(a.clone(), b.clone(), clock.clone(), true);
     let run = async |request, expected| {
         let outcome = runner.execute_unified(request).await.unwrap();
         match outcome {
@@ -2160,6 +2169,11 @@ async fn codex_audio_400_switches_with_audio_and_only_gates_audio_until_expiry()
     };
     run(home_turn("bind-a", false), StatusCode::OK).await;
     run(home_turn("borrow-b", true), StatusCode::OK).await;
+    let mut resume_b = home_turn("resume-b", false);
+    let mut body: Value = serde_json::from_slice(&resume_b.raw_body).unwrap();
+    body["previous_response_id"] = json!("resp_b");
+    resume_b.raw_body = Bytes::from(body.to_string());
+    run(resume_b, StatusCode::OK).await;
     run(home_turn("text-on-a", false), StatusCode::OK).await;
     let mut continuation = home_turn("continue-a", true);
     let mut body: Value = serde_json::from_slice(&continuation.raw_body).unwrap();
@@ -2191,6 +2205,7 @@ async fn codex_audio_400_switches_with_audio_and_only_gates_audio_until_expiry()
             ("a", false),
             ("a", true),
             ("b", true),
+            ("b", true),
             ("a", false),
             ("b", true),
             ("a", true),
@@ -2198,6 +2213,35 @@ async fn codex_audio_400_switches_with_audio_and_only_gates_audio_until_expiry()
         ]
     );
     assert!(bans.lock().unwrap().is_empty());
+    // A permanent switch raises the generation even on the next, same-slot text turn.
+    hits.lock().unwrap().clear();
+    let (rebound, _, _) = codex_two_slot_runner(a, b, clock, false);
+    for (id, audio) in [("initial", false), ("switch", true), ("resume", false)] {
+        let mut turn = home_turn(id, audio);
+        let mut body: Value = serde_json::from_slice(&turn.raw_body).unwrap();
+        body["prompt_cache_key"] = json!("audio-home");
+        if id == "resume" {
+            body["previous_response_id"] = json!("resp_uncached_b");
+        }
+        turn.raw_body = Bytes::from(body.to_string());
+        match rebound.execute_unified(turn).await.unwrap() {
+            UnifiedExecutionOutcome::Stream(mut response) if id != "resume" => {
+                assert_eq!(response.status, StatusCode::OK);
+                while response.body_rx.recv().await.is_some() {}
+            }
+            UnifiedExecutionOutcome::Immediate(response) if id == "resume" => {
+                assert_eq!(response.status, StatusCode::BAD_REQUEST);
+                assert!(
+                    String::from_utf8_lossy(&response.body).contains("previous_response_not_found")
+                );
+            }
+            other => panic!("{id}: {other:?}"),
+        }
+    }
+    assert_eq!(
+        *hits.lock().unwrap(),
+        [("a", false), ("a", true), ("b", true)]
+    );
     server_a.abort();
     server_b.abort();
 }
@@ -2222,8 +2266,12 @@ async fn codex_audio_format_400_stops_and_exhausted_audio_pool_keeps_capability_
                 .body(http_body_util::Full::new(Bytes::from(body.to_string()))).unwrap()
         }
     }).await;
-    let (runner, api_key, _) =
-        codex_two_slot_runner(url.clone(), url, Arc::new(scheduler_core::SystemClock));
+    let (runner, api_key, _) = codex_two_slot_runner(
+        url.clone(),
+        url,
+        Arc::new(scheduler_core::SystemClock),
+        true,
+    );
     for (turn, expected_calls) in [1, 2, 4, 4].into_iter().enumerate() {
         let request = codex_audio_request(
             &api_key,
@@ -2353,7 +2401,7 @@ pub(super) async fn codex_cross_account_switch_strips_foreign_encrypted_content_
     .await;
 
     let (runner, api_key, bans) =
-        codex_two_slot_runner(url_a, url_b, Arc::new(scheduler_core::SystemClock));
+        codex_two_slot_runner(url_a, url_b, Arc::new(scheduler_core::SystemClock), true);
     let mut hdrs = HeaderMap::new();
     hdrs.insert("session-id", HeaderValue::from_static("sess-codex-sw-1"));
     hdrs.insert("thread-id", HeaderValue::from_static("old-caller-thread"));

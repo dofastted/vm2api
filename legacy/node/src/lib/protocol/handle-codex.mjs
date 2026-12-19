@@ -89,6 +89,7 @@ import {
 } from '../pool/codex-slot-pool.mjs'
 import { getActiveCodexRuntimeStore } from '../pool/codex-runtime-store.mjs'
 import { getCacheRuntime } from '../cache/index.mjs'
+import { BoundedLruCache } from '../cache/cache-client.mjs'
 import { deriveCredentialKey } from '../stats/credential-lifecycle-tracker.mjs'
 import { applyOpenaiWashLog } from './openai-wash.mjs'
 import { canonicalImageToolModel, imageGenerationTools } from './image-tool-models.mjs'
@@ -213,6 +214,9 @@ function codexKernelHeaders(reqHeaders = {}, body = {}, session = null) {
   }
   return headers
 }
+
+// A borrowed slot can own a response without owning the session's sticky pin.
+const codexResponseOwners = new BoundedLruCache(2048)
 
 function sessionFrom(req, body) {
   const headers = req.headers || {}
@@ -1088,9 +1092,30 @@ export async function handleCodexProtocol({
     resolvedSessionIdSource === 'derived_first_turn' ||
     resolvedSessionIdSource === 'derived_multi_turn' ||
     resolvedSessionIdSource === 'derived_digest'
-  const hasPreviousResponseId = Boolean(
-    body?.previous_response_id || inboundSession.previous_response_id || req?._responsesWsReplay?.previous_response_id,
-  )
+  const rawPreviousId = inboundSession.previous_response_id || body?.previous_response_id
+  const previousId = rawPreviousId || req?._responsesWsReplay?.previous_response_id
+  const hasPreviousResponseId = Boolean(previousId)
+  const ownerKey = (id) => JSON.stringify([projectRoot, req.apiKeyKind, req.apiKeyRecord?.id, id])
+  const responseOwner = previousId && codexResponseOwners.get(ownerKey(previousId)).value
+  const ownerNode = responseOwner && formatNodeKey('codex_vm', responseOwner.vmId)
+  const rejectContinuation = () => {
+    stats.errors++
+    logBag.error_code = hasPreviousResponseId ? 'previous_response_not_found' : 'state_reference_invalid'
+    logBag.final_state = 'failed'
+    return json(res, 400, {
+      error: {
+        type: 'invalid_request_error',
+        code: logBag.error_code,
+        message: 'Cannot resume the conversation on this slot.',
+      },
+    })
+  }
+  if (
+    (rawPreviousId && !responseOwner) ||
+    (ownerNode && resolvedAllowedNodeKeys && !resolvedAllowedNodeKeys.includes(ownerNode))
+  ) {
+    return rejectContinuation()
+  }
   const gateDerivedCodexSessions = codex?.gate_derived_sessions === true
   const input = Array.isArray(converted.body?.input) ? converted.body.input : []
   const isAudio = (part) => part?.type === 'input_audio' || part?.type === 'audio_url'
@@ -1124,11 +1149,11 @@ export async function handleCodexProtocol({
     apiKeyKind: req.apiKeyKind || null,
     poolAccess: effectivePoolAccess,
     ownerScope: preCheck.owner,
-    allowedNodeKeys: resolvedAllowedNodeKeys,
+    allowedNodeKeys: ownerNode ? [ownerNode] : resolvedAllowedNodeKeys,
     nodeTypes: ['codex_vm'],
     model: String(converted.body?.model || ''),
     inputAudio,
-    isToolContinuation: boundAudio,
+    isToolContinuation: boundAudio || hasPreviousResponseId,
     modelFamily: 'openai',
     protocol: protocol || 'openai.responses',
     machineId: effectiveIdentity?.machineId || null,
@@ -1237,25 +1262,16 @@ export async function handleCodexProtocol({
     activeVmId = String(acquired.selected_node?.node_id || '')
     activeStoodIn = acquired.stood_in === true
     activeResetGeneration = Number(acquired.reset_generation) || 0
-    const priorNodeKey = String(acquired.prior_node_key || '').trim()
+    const priorNodeKey = String(acquired.prior_node_key || acquired.parent_node_key || '').trim()
     const selectedNodeKey = activeVmId ? formatNodeKey('codex_vm', activeVmId) : ''
     activeSlotSwitched = Boolean(
       activeStoodIn ||
         acquired.sticky_rebound === true ||
         (priorNodeKey && selectedNodeKey && priorNodeKey !== selectedNodeKey),
     )
-    if (boundAudio && activeSlotSwitched) {
+    if ((ownerNode && selectedNodeKey !== ownerNode) || (boundAudio && activeSlotSwitched)) {
       await releaseActiveLeaseNow({ outcome: 'aborted' })
-      stats.errors++
-      logBag.error_code = hasPreviousResponseId ? 'previous_response_not_found' : 'state_reference_invalid'
-      logBag.final_state = 'failed'
-      return json(res, 400, {
-        error: {
-          type: 'invalid_request_error',
-          code: logBag.error_code,
-          message: 'Cannot resume the conversation on this slot.',
-        },
-      })
+      return rejectContinuation()
     }
     if (acquired.resolved_pool_id) logBag.resolved_pool_id = acquired.resolved_pool_id
 
@@ -1274,7 +1290,8 @@ export async function handleCodexProtocol({
         switches > failoverBudget.maxSwitches ||
         attempts >= failoverBudget.maxAttempts ||
         preCheck.pin ||
-        boundAudio
+        boundAudio ||
+        hasPreviousResponseId
       ) {
         await releaseActiveLeaseNow({
           outcome: failureReport.error_class === 'timeout' ? 'timeout' : 'error',
@@ -1429,6 +1446,15 @@ export async function handleCodexProtocol({
 
       hops += 1
       const codexIdent = resolveCodexAccountIdentity(projectRoot, vm, effectiveSlotRegistry)
+      if (responseOwner && responseOwner.accountId !== codexIdent.accountId) {
+        await releaseActiveLeaseNow({ outcome: 'aborted' })
+        return rejectContinuation()
+      }
+      const rememberOwner = (id) => {
+        if (protocol === 'openai.responses' && typeof id === 'string' && id.length > 0 && id.length <= 256) {
+          codexResponseOwners.set(ownerKey(id), { vmId: vm.id, accountId: codexIdent.accountId }, 30 * 60_000)
+        }
+      }
       logBag.vm_id = vm.id
       logBag.account_id = codexIdent.accountId
       logBag.final_account_id = codexIdent.accountId
@@ -1546,8 +1572,8 @@ export async function handleCodexProtocol({
             }
           }
         : undefined
-      const wsReplay =
-        req?._responsesWsReplay && typeof req._responsesWsReplay === 'object' ? req._responsesWsReplay : undefined
+      // WS already expanded the connection history. Only pass an upstream replay hint to its owner.
+      const wsReplay = isResponsesWs && responseOwner ? req._responsesWsReplay : undefined
       const recordTimingAttempt = (attemptResult, startedAt) => {
         if (routing.notify?.enabled === true && routing.notify.events?.account_upstream_error_burst === true) {
           recordCodexOverloadAttempt(attemptsRepo, attemptResult, {
@@ -1639,6 +1665,14 @@ export async function handleCodexProtocol({
               })
             }
             if (conversionError) return
+            if (
+              line.startsWith('data:') &&
+              (line.includes('response.completed') || line.includes('response.incomplete'))
+            ) {
+              const event = parseJson(line.slice(5))
+              if (event?.type === 'response.completed' || event?.type === 'response.incomplete')
+                rememberOwner(event.response?.id)
+            }
             const tier = serviceTierFromSseLine(line)
             if (tier) responseServiceTier = tier
             const seen = usageFromSseLine(line)
@@ -1827,6 +1861,7 @@ export async function handleCodexProtocol({
       const delivered = !policyRefusal && !conversionError && result?.ok
 
       if (delivered) {
+        rememberOwner(result.body?.response?.id || result.body?.id)
         const serviceTier = normalizeServiceTier(outboundBody.service_tier)
         logBag.upstream_service_tier = responseServiceTier
         const logged = disjointOpenaiUsage(usage ? { ...usage, service_tier: serviceTier } : usage)
