@@ -12,7 +12,11 @@ import {
   type ReactNode,
 } from 'react'
 import { QueryClientContext, useInfiniteQuery } from '@tanstack/react-query'
-import type { UsageLogFilters, UsageLogRow } from '@/types/panel-usage-logs'
+import type {
+  UsageLogFilters,
+  UsageLogRow,
+  UsageLogsBatchResult,
+} from '@/types/panel-usage-logs'
 import { ArrowRight, ArrowUp, Loader2 } from 'lucide-react'
 import {
   calculateOutputRate,
@@ -95,6 +99,60 @@ function collectTopUnseenKeys(
     keys.push(key)
   }
   return keys
+}
+
+type UsageLogsBatchQueryKey = ReturnType<
+  typeof usageLogsBatchQueryOptions
+>['queryKey']
+
+function startUsageLogsHeadInterval({
+  queryClient,
+  queryKeyRef,
+  filtersRef,
+  intervalMs,
+  shouldContinue,
+  onPage,
+}: {
+  queryClient: NonNullable<React.ContextType<typeof QueryClientContext>>
+  queryKeyRef: { current: UsageLogsBatchQueryKey }
+  filtersRef: { current: UsageLogFilters }
+  intervalMs: number
+  shouldContinue: () => boolean
+  onPage: (
+    freshFirstPage: UsageLogsBatchResult,
+    targetKey: UsageLogsBatchQueryKey
+  ) => void
+}) {
+  let cancelled = false
+  let inFlight = false
+  const timer = window.setInterval(() => {
+    if (cancelled || inFlight || !shouldContinue()) return
+    if (
+      typeof document !== 'undefined' &&
+      document.visibilityState === 'hidden'
+    ) {
+      return
+    }
+    const state = queryClient.getQueryState(queryKeyRef.current)
+    if (state && state.fetchStatus !== 'idle') return
+    inFlight = true
+    const targetKey = queryKeyRef.current
+    void fetchUsageLogsPage(filtersRef.current, null)
+      .then((freshFirstPage) => {
+        if (cancelled || !shouldContinue()) return
+        onPage(freshFirstPage, targetKey)
+      })
+      .catch(() => {
+        // 静默失败不打断阅读，下个周期重试。
+      })
+      .finally(() => {
+        inFlight = false
+      })
+  }, intervalMs)
+  return () => {
+    cancelled = true
+    window.clearInterval(timer)
+  }
 }
 
 function readTimeMode(): 'relative' | 'absolute' {
@@ -1071,38 +1129,18 @@ export function VirtualizedLogsTable({
     ) {
       return
     }
-    let cancelled = false
-    let refreshing = false
-    const timer = window.setInterval(() => {
-      if (cancelled || refreshing || scrolledDownRef.current) return
-      if (
-        typeof document !== 'undefined' &&
-        document.visibilityState === 'hidden'
-      ) {
-        return
-      }
-      const state = queryClient.getQueryState(queryKeyRef.current)
-      if (state && state.fetchStatus !== 'idle') return
-      refreshing = true
-      const targetKey = queryKeyRef.current
-      void fetchUsageLogsPage(filtersRef.current, null)
-        .then((freshFirstPage) => {
-          if (cancelled) return
-          queryClient.setQueryData(targetKey, (prev) =>
-            mergeFirstUsageLogsPage(prev, freshFirstPage)
-          )
-        })
-        .catch(() => {
-          // 静默刷新失败不打断浏览，下个周期重试。
-        })
-        .finally(() => {
-          refreshing = false
-        })
-    }, autoRefreshIntervalMs)
-    return () => {
-      cancelled = true
-      window.clearInterval(timer)
-    }
+    return startUsageLogsHeadInterval({
+      queryClient,
+      queryKeyRef,
+      filtersRef,
+      intervalMs: autoRefreshIntervalMs,
+      shouldContinue: () => !scrolledDownRef.current,
+      onPage: (freshFirstPage, targetKey) => {
+        queryClient.setQueryData(targetKey, (prev) =>
+          mergeFirstUsageLogsPage(prev, freshFirstPage)
+        )
+      },
+    })
   }, [
     queryClient,
     autoRefreshEnabled,
@@ -1116,6 +1154,61 @@ export function VirtualizedLogsTable({
   resetRef.current = resetScrollPosition
   useEffect(() => {
     resetRef.current()
+  }, [filtersKey])
+
+  const [pendingNewLogs, setPendingNewLogs] = useState<{
+    snapshot: UsageLogsBatchResult
+    count: number
+    filtersKey: string
+  } | null>(null)
+  const pendingNewLogsRef = useRef(pendingNewLogs)
+  pendingNewLogsRef.current = pendingNewLogs
+  const filtersKeyRef = useRef(filtersKey)
+  filtersKeyRef.current = filtersKey
+  const autoRefreshRef = useRef(autoRefreshEnabled)
+  autoRefreshRef.current = autoRefreshEnabled
+
+  const applyPendingNewLogs = useCallback(
+    (shouldScrollTop: boolean) => {
+      const pending = pendingNewLogsRef.current
+      pendingNewLogsRef.current = null
+      setPendingNewLogs(null)
+      if (
+        pending &&
+        queryClient &&
+        pending.filtersKey === filtersKeyRef.current
+      ) {
+        const targetKey = queryKeyRef.current
+        queryClient.setQueryData(targetKey, (prev) =>
+          mergeFirstUsageLogsPage(prev, pending.snapshot)
+        )
+      }
+      if (shouldScrollTop) {
+        scrollToTop()
+      }
+    },
+    [queryClient, scrollToTop]
+  )
+
+  useEffect(() => {
+    if (!autoRefreshEnabled) {
+      pendingNewLogsRef.current = null
+      setPendingNewLogs((prev) => (prev === null ? prev : null))
+      return
+    }
+    if (!showScrollToTop && pendingNewLogsRef.current) {
+      if (pendingNewLogsRef.current.filtersKey === filtersKey) {
+        applyPendingNewLogs(false)
+      } else {
+        pendingNewLogsRef.current = null
+        setPendingNewLogs((prev) => (prev === null ? prev : null))
+      }
+    }
+  }, [showScrollToTop, autoRefreshEnabled, filtersKey, applyPendingNewLogs])
+
+  useEffect(() => {
+    pendingNewLogsRef.current = null
+    setPendingNewLogs((prev) => (prev === null ? prev : null))
   }, [filtersKey])
 
   const [enteringKeys, setEnteringKeys] = useState<ReadonlySet<string>>(
@@ -1249,6 +1342,58 @@ export function VirtualizedLogsTable({
     allLogs,
     clearEnterAnimations,
   ])
+
+  useEffect(() => {
+    if (
+      !queryClient ||
+      !autoRefreshEnabled ||
+      !showScrollToTop ||
+      !(autoRefreshIntervalMs > 0)
+    ) {
+      return
+    }
+    const probeFiltersKey = filtersKey
+    return startUsageLogsHeadInterval({
+      queryClient,
+      queryKeyRef,
+      filtersRef,
+      intervalMs: autoRefreshIntervalMs,
+      shouldContinue: () =>
+        scrolledDownRef.current &&
+        autoRefreshRef.current &&
+        filtersKeyRef.current === probeFiltersKey,
+      onPage: (freshFirstPage) => {
+        const count = collectTopUnseenKeys(
+          freshFirstPage.logs,
+          seenBaselineRef.current.keys
+        ).length
+        const next =
+          count > 0
+            ? {
+                snapshot: freshFirstPage,
+                count,
+                filtersKey: probeFiltersKey,
+              }
+            : null
+        pendingNewLogsRef.current = next
+        setPendingNewLogs(next)
+      },
+    })
+  }, [
+    queryClient,
+    autoRefreshEnabled,
+    showScrollToTop,
+    autoRefreshIntervalMs,
+    filtersKey,
+  ])
+
+  const visiblePendingNewCount =
+    showScrollToTop &&
+    autoRefreshEnabled &&
+    pendingNewLogs &&
+    pendingNewLogs.filtersKey === filtersKey
+      ? pendingNewLogs.count
+      : 0
 
   const isHidden = useCallback(
     (column: LogsTableColumn) => hiddenColumns?.includes(column) ?? false,
@@ -1455,322 +1600,355 @@ export function VirtualizedLogsTable({
           ) : null}
         </div>
       )}
-      <div
-        tabIndex={isMobile ? undefined : 0}
-        role={isMobile ? undefined : 'region'}
-        aria-label={isMobile ? undefined : '请求日志表格'}
-        className={cn(
-          !isMobile && `overflow-x-auto focus-visible:ring-inset ${FOCUS_RING}`,
-          isPlaceholderData &&
-            'opacity-60 transition-opacity duration-150 motion-reduce:transition-none'
-        )}
-      >
+      <div className='relative'>
         <div
-          style={isMobile ? undefined : { minWidth: `${tableMinWidth}px` }}
-          role={isMobile ? undefined : 'table'}
-          aria-rowcount={isMobile ? undefined : allLogs.length + 1}
-          aria-colcount={isMobile ? undefined : visibleCols.length}
+          aria-live='polite'
+          className={cn(
+            'pointer-events-none absolute inset-x-0 z-20 flex justify-center px-3',
+            isMobile ? 'top-2' : 'top-10'
+          )}
         >
-          {/* Same scrollbar gutter as the body below so flex columns resolve to the same widths. */}
-          {isMobile ? null : (
-            <div
-              data-logs-header=''
-              role='rowgroup'
-              className='sticky top-0 z-10 [scrollbar-gutter:stable] overflow-y-hidden border-b'
+          {visiblePendingNewCount > 0 ? (
+            <Button
+              type='button'
+              variant='outline'
+              size='sm'
+              data-new-logs-banner=''
+              onClick={() => applyPendingNewLogs(true)}
+              className='animate-log-row-enter pointer-events-auto rounded-full border-primary/40 bg-card/95 text-xs shadow-md backdrop-blur-xs motion-reduce:animate-none'
             >
+              <ArrowUp
+                className='h-3.5 w-3.5 text-primary'
+                aria-hidden='true'
+              />
+              <span className='field-count'>
+                {visiblePendingNewCount} 条新日志
+              </span>
+            </Button>
+          ) : null}
+        </div>
+        <div
+          tabIndex={isMobile ? undefined : 0}
+          role={isMobile ? undefined : 'region'}
+          aria-label={isMobile ? undefined : '请求日志表格'}
+          className={cn(
+            !isMobile &&
+              `overflow-x-auto focus-visible:ring-inset ${FOCUS_RING}`,
+            isPlaceholderData &&
+              'opacity-60 transition-opacity duration-150 motion-reduce:transition-none'
+          )}
+        >
+          <div
+            style={isMobile ? undefined : { minWidth: `${tableMinWidth}px` }}
+            role={isMobile ? undefined : 'table'}
+            aria-rowcount={isMobile ? undefined : allLogs.length + 1}
+            aria-colcount={isMobile ? undefined : visibleCols.length}
+          >
+            {/* Same scrollbar gutter as the body below so flex columns resolve to the same widths. */}
+            {isMobile ? null : (
               <div
-                role='row'
-                aria-rowindex={1}
-                className='logs-text-meta flex h-8 items-center font-medium tracking-wide'
+                data-logs-header=''
+                role='rowgroup'
+                className='sticky top-0 z-10 [scrollbar-gutter:stable] overflow-y-hidden border-b'
               >
-                <HeadCell
-                  col='time'
-                  style={columnStyles.time}
-                  className='pr-1.5 pl-3'
-                  title={
-                    timeMode === 'relative'
-                      ? '当前相对时间，点击切换为精确时刻 (HH:mm:ss)'
-                      : '当前精确时刻，点击切换为相对时间'
-                  }
-                  isResizing={resizingCol === 'time'}
-                  onResizePointerDown={handleResizePointerDown}
-                  onResizeDoubleClick={handleResizeDoubleClick}
-                  onResizeKeyDown={handleResizeKeyDown}
+                <div
+                  role='row'
+                  aria-rowindex={1}
+                  className='logs-text-meta flex h-8 items-center font-medium tracking-wide'
                 >
-                  <button
-                    type='button'
-                    onClick={toggleTimeMode}
+                  <HeadCell
+                    col='time'
+                    style={columnStyles.time}
+                    className='pr-1.5 pl-3'
                     title={
                       timeMode === 'relative'
                         ? '当前相对时间，点击切换为精确时刻 (HH:mm:ss)'
                         : '当前精确时刻，点击切换为相对时间'
                     }
-                    className='cursor-pointer hover:text-foreground'
-                  >
-                    {timeMode === 'absolute' ? '时刻' : '时间'}
-                  </button>
-                </HeadCell>
-                {isHidden('user') ? null : (
-                  <HeadCell
-                    col='user'
-                    style={columnStyles.user}
-                    isResizing={resizingCol === 'user'}
+                    isResizing={resizingCol === 'time'}
                     onResizePointerDown={handleResizePointerDown}
                     onResizeDoubleClick={handleResizeDoubleClick}
                     onResizeKeyDown={handleResizeKeyDown}
                   >
-                    用户
-                  </HeadCell>
-                )}
-                {isHidden('key') ? null : (
-                  <HeadCell
-                    col='key'
-                    style={columnStyles.key}
-                    isResizing={resizingCol === 'key'}
-                    onResizePointerDown={handleResizePointerDown}
-                    onResizeDoubleClick={handleResizeDoubleClick}
-                    onResizeKeyDown={handleResizeKeyDown}
-                  >
-                    密钥
-                  </HeadCell>
-                )}
-                {isHidden('sessionId') ? null : (
-                  <HeadCell
-                    col='sessionId'
-                    style={columnStyles.sessionId}
-                    title='实际发往上游的会话 id'
-                    isResizing={resizingCol === 'sessionId'}
-                    onResizePointerDown={handleResizePointerDown}
-                    onResizeDoubleClick={handleResizeDoubleClick}
-                    onResizeKeyDown={handleResizeKeyDown}
-                  >
-                    出站 Session
-                  </HeadCell>
-                )}
-                {isHidden('ip') ? null : (
-                  <HeadCell
-                    col='ip'
-                    style={columnStyles.ip}
-                    isResizing={resizingCol === 'ip'}
-                    onResizePointerDown={handleResizePointerDown}
-                    onResizeDoubleClick={handleResizeDoubleClick}
-                    onResizeKeyDown={handleResizeKeyDown}
-                  >
-                    IP
-                  </HeadCell>
-                )}
-                {isHidden('provider') ? null : (
-                  <HeadCell
-                    col='provider'
-                    style={columnStyles.provider}
-                    isResizing={resizingCol === 'provider'}
-                    onResizePointerDown={handleResizePointerDown}
-                    onResizeDoubleClick={handleResizeDoubleClick}
-                    onResizeKeyDown={handleResizeKeyDown}
-                  >
-                    虚拟机
-                  </HeadCell>
-                )}
-                <HeadCell
-                  col='model'
-                  style={columnStyles.model}
-                  isResizing={resizingCol === 'model'}
-                  onResizePointerDown={handleResizePointerDown}
-                  onResizeDoubleClick={handleResizeDoubleClick}
-                  onResizeKeyDown={handleResizeKeyDown}
-                >
-                  计费模型
-                </HeadCell>
-                {isHidden('reasoningEffort') ? null : (
-                  <HeadCell
-                    col='reasoningEffort'
-                    style={columnStyles.reasoningEffort}
-                    title='思考强度（传入与实际不一致时显示 传入/实际，含模型缺省）'
-                    isResizing={resizingCol === 'reasoningEffort'}
-                    onResizePointerDown={handleResizePointerDown}
-                    onResizeDoubleClick={handleResizeDoubleClick}
-                    onResizeKeyDown={handleResizeKeyDown}
-                  >
-                    思考强度
-                  </HeadCell>
-                )}
-                {isHidden('tokens') ? null : (
-                  <HeadCell
-                    col='tokens'
-                    style={columnStyles.tokens}
-                    className='text-right'
-                    isResizing={resizingCol === 'tokens'}
-                    onResizePointerDown={handleResizePointerDown}
-                    onResizeDoubleClick={handleResizeDoubleClick}
-                    onResizeKeyDown={handleResizeKeyDown}
-                  >
-                    Tokens
-                  </HeadCell>
-                )}
-                {isHidden('cache') ? null : (
-                  <HeadCell
-                    col='cache'
-                    style={columnStyles.cache}
-                    className='text-right'
-                    isResizing={resizingCol === 'cache'}
-                    onResizePointerDown={handleResizePointerDown}
-                    onResizeDoubleClick={handleResizeDoubleClick}
-                    onResizeKeyDown={handleResizeKeyDown}
-                  >
-                    缓存
-                  </HeadCell>
-                )}
-                {isHidden('cost') ? null : (
-                  <HeadCell
-                    col='cost'
-                    style={columnStyles.cost}
-                    className='text-right'
-                    isResizing={resizingCol === 'cost'}
-                    onResizePointerDown={handleResizePointerDown}
-                    onResizeDoubleClick={handleResizeDoubleClick}
-                    onResizeKeyDown={handleResizeKeyDown}
-                  >
-                    成本
-                  </HeadCell>
-                )}
-                {isHidden('performance') ? null : (
-                  <HeadCell
-                    col='performance'
-                    style={columnStyles.performance}
-                    className='text-right'
-                    isResizing={resizingCol === 'performance'}
-                    onResizePointerDown={handleResizePointerDown}
-                    onResizeDoubleClick={handleResizeDoubleClick}
-                    onResizeKeyDown={handleResizeKeyDown}
-                  >
-                    性能
-                  </HeadCell>
-                )}
-                <HeadCell
-                  col='status'
-                  style={columnStyles.status}
-                  className='pr-3 pl-1.5'
-                  isResizing={resizingCol === 'status'}
-                  onResizePointerDown={handleResizePointerDown}
-                  onResizeDoubleClick={handleResizeDoubleClick}
-                  onResizeKeyDown={handleResizeKeyDown}
-                >
-                  状态
-                </HeadCell>
-              </div>
-            </div>
-          )}
-          <div
-            ref={parentRef}
-            className={cn(
-              isMobile
-                ? 'h-[min(65dvh,600px)] scroll-pb-14 overflow-x-hidden overflow-y-auto overscroll-y-auto sm:h-[600px]'
-                : 'h-[min(65dvh,600px)] scroll-pb-14 [scrollbar-gutter:stable] overflow-auto overscroll-y-auto sm:h-[600px]',
-              bodyClassName
-            )}
-            onScroll={handleScroll}
-          >
-            <div
-              role={isMobile ? 'list' : 'rowgroup'}
-              aria-label={isMobile ? '请求日志列表' : undefined}
-              style={{
-                height: `${rowVirtualizer.getTotalSize()}px`,
-                width: '100%',
-                position: 'relative',
-              }}
-            >
-              {virtualItems.map((virtualRow) => {
-                const row = allLogs[virtualRow.index]
-                const style = {
-                  position: 'absolute',
-                  top: 0,
-                  left: 0,
-                  width: '100%',
-                  height: `${virtualRow.size}px`,
-                  transform: `translateY(${virtualRow.start}px)`,
-                } as const
-                if (!row) {
-                  return (
-                    <div
-                      key='loader'
-                      style={style}
-                      role={isMobile ? 'listitem' : 'row'}
-                      className='flex items-center justify-center'
+                    <button
+                      type='button'
+                      onClick={toggleTimeMode}
+                      title={
+                        timeMode === 'relative'
+                          ? '当前相对时间，点击切换为精确时刻 (HH:mm:ss)'
+                          : '当前精确时刻，点击切换为相对时间'
+                      }
+                      className='cursor-pointer hover:text-foreground'
                     >
-                      <div role={isMobile ? undefined : 'cell'}>
-                        <Loader2 className='h-4 w-4 animate-spin text-muted-foreground motion-reduce:animate-none' />
+                      {timeMode === 'absolute' ? '时刻' : '时间'}
+                    </button>
+                  </HeadCell>
+                  {isHidden('user') ? null : (
+                    <HeadCell
+                      col='user'
+                      style={columnStyles.user}
+                      isResizing={resizingCol === 'user'}
+                      onResizePointerDown={handleResizePointerDown}
+                      onResizeDoubleClick={handleResizeDoubleClick}
+                      onResizeKeyDown={handleResizeKeyDown}
+                    >
+                      用户
+                    </HeadCell>
+                  )}
+                  {isHidden('key') ? null : (
+                    <HeadCell
+                      col='key'
+                      style={columnStyles.key}
+                      isResizing={resizingCol === 'key'}
+                      onResizePointerDown={handleResizePointerDown}
+                      onResizeDoubleClick={handleResizeDoubleClick}
+                      onResizeKeyDown={handleResizeKeyDown}
+                    >
+                      密钥
+                    </HeadCell>
+                  )}
+                  {isHidden('sessionId') ? null : (
+                    <HeadCell
+                      col='sessionId'
+                      style={columnStyles.sessionId}
+                      title='实际发往上游的会话 id'
+                      isResizing={resizingCol === 'sessionId'}
+                      onResizePointerDown={handleResizePointerDown}
+                      onResizeDoubleClick={handleResizeDoubleClick}
+                      onResizeKeyDown={handleResizeKeyDown}
+                    >
+                      出站 Session
+                    </HeadCell>
+                  )}
+                  {isHidden('ip') ? null : (
+                    <HeadCell
+                      col='ip'
+                      style={columnStyles.ip}
+                      isResizing={resizingCol === 'ip'}
+                      onResizePointerDown={handleResizePointerDown}
+                      onResizeDoubleClick={handleResizeDoubleClick}
+                      onResizeKeyDown={handleResizeKeyDown}
+                    >
+                      IP
+                    </HeadCell>
+                  )}
+                  {isHidden('provider') ? null : (
+                    <HeadCell
+                      col='provider'
+                      style={columnStyles.provider}
+                      isResizing={resizingCol === 'provider'}
+                      onResizePointerDown={handleResizePointerDown}
+                      onResizeDoubleClick={handleResizeDoubleClick}
+                      onResizeKeyDown={handleResizeKeyDown}
+                    >
+                      虚拟机
+                    </HeadCell>
+                  )}
+                  <HeadCell
+                    col='model'
+                    style={columnStyles.model}
+                    isResizing={resizingCol === 'model'}
+                    onResizePointerDown={handleResizePointerDown}
+                    onResizeDoubleClick={handleResizeDoubleClick}
+                    onResizeKeyDown={handleResizeKeyDown}
+                  >
+                    计费模型
+                  </HeadCell>
+                  {isHidden('reasoningEffort') ? null : (
+                    <HeadCell
+                      col='reasoningEffort'
+                      style={columnStyles.reasoningEffort}
+                      title='思考强度（传入与实际不一致时显示 传入/实际，含模型缺省）'
+                      isResizing={resizingCol === 'reasoningEffort'}
+                      onResizePointerDown={handleResizePointerDown}
+                      onResizeDoubleClick={handleResizeDoubleClick}
+                      onResizeKeyDown={handleResizeKeyDown}
+                    >
+                      思考强度
+                    </HeadCell>
+                  )}
+                  {isHidden('tokens') ? null : (
+                    <HeadCell
+                      col='tokens'
+                      style={columnStyles.tokens}
+                      className='text-right'
+                      isResizing={resizingCol === 'tokens'}
+                      onResizePointerDown={handleResizePointerDown}
+                      onResizeDoubleClick={handleResizeDoubleClick}
+                      onResizeKeyDown={handleResizeKeyDown}
+                    >
+                      Tokens
+                    </HeadCell>
+                  )}
+                  {isHidden('cache') ? null : (
+                    <HeadCell
+                      col='cache'
+                      style={columnStyles.cache}
+                      className='text-right'
+                      isResizing={resizingCol === 'cache'}
+                      onResizePointerDown={handleResizePointerDown}
+                      onResizeDoubleClick={handleResizeDoubleClick}
+                      onResizeKeyDown={handleResizeKeyDown}
+                    >
+                      缓存
+                    </HeadCell>
+                  )}
+                  {isHidden('cost') ? null : (
+                    <HeadCell
+                      col='cost'
+                      style={columnStyles.cost}
+                      className='text-right'
+                      isResizing={resizingCol === 'cost'}
+                      onResizePointerDown={handleResizePointerDown}
+                      onResizeDoubleClick={handleResizeDoubleClick}
+                      onResizeKeyDown={handleResizeKeyDown}
+                    >
+                      成本
+                    </HeadCell>
+                  )}
+                  {isHidden('performance') ? null : (
+                    <HeadCell
+                      col='performance'
+                      style={columnStyles.performance}
+                      className='text-right'
+                      isResizing={resizingCol === 'performance'}
+                      onResizePointerDown={handleResizePointerDown}
+                      onResizeDoubleClick={handleResizeDoubleClick}
+                      onResizeKeyDown={handleResizeKeyDown}
+                    >
+                      性能
+                    </HeadCell>
+                  )}
+                  <HeadCell
+                    col='status'
+                    style={columnStyles.status}
+                    className='pr-3 pl-1.5'
+                    isResizing={resizingCol === 'status'}
+                    onResizePointerDown={handleResizePointerDown}
+                    onResizeDoubleClick={handleResizeDoubleClick}
+                    onResizeKeyDown={handleResizeKeyDown}
+                  >
+                    状态
+                  </HeadCell>
+                </div>
+              </div>
+            )}
+            <div
+              ref={parentRef}
+              className={cn(
+                isMobile
+                  ? 'h-[min(65dvh,600px)] scroll-pb-14 overflow-x-hidden overflow-y-auto overscroll-y-auto sm:h-[600px]'
+                  : 'h-[min(65dvh,600px)] scroll-pb-14 [scrollbar-gutter:stable] overflow-auto overscroll-y-auto sm:h-[600px]',
+                bodyClassName
+              )}
+              onScroll={handleScroll}
+            >
+              <div
+                role={isMobile ? 'list' : 'rowgroup'}
+                aria-label={isMobile ? '请求日志列表' : undefined}
+                style={{
+                  height: `${rowVirtualizer.getTotalSize()}px`,
+                  width: '100%',
+                  position: 'relative',
+                }}
+              >
+                {virtualItems.map((virtualRow) => {
+                  const row = allLogs[virtualRow.index]
+                  const style = {
+                    position: 'absolute',
+                    top: 0,
+                    left: 0,
+                    width: '100%',
+                    height: `${virtualRow.size}px`,
+                    transform: `translateY(${virtualRow.start}px)`,
+                  } as const
+                  if (!row) {
+                    return (
+                      <div
+                        key='loader'
+                        style={style}
+                        role={isMobile ? 'listitem' : 'row'}
+                        className='flex items-center justify-center'
+                      >
+                        <div role={isMobile ? undefined : 'cell'}>
+                          <Loader2 className='h-4 w-4 animate-spin text-muted-foreground motion-reduce:animate-none' />
+                        </div>
+                      </div>
+                    )
+                  }
+                  const realRowKey = logRowKey(row)
+                  const rowKey = realRowKey || `row-${virtualRow.index}`
+                  const isEntering =
+                    realRowKey !== '' && enteringKeys.has(realRowKey)
+                  const inFlight = isInFlightLog(row)
+                  const committedFail = isCommittedFailure(
+                    row.statusCode,
+                    row.finalState
+                  )
+                  const isFatalError =
+                    !inFlight && row.statusCode != null && row.statusCode >= 500
+                  const isWarnError =
+                    !inFlight &&
+                    !isFatalError &&
+                    ((row.statusCode != null && row.statusCode >= 400) ||
+                      committedFail)
+                  const isNonBilling = isNonBillingEndpoint(row.endpoint)
+                  return (
+                    <div key={rowKey} style={style} role='presentation'>
+                      <div
+                        role={isMobile ? 'listitem' : 'row'}
+                        aria-rowindex={
+                          isMobile ? undefined : virtualRow.index + 2
+                        }
+                        data-logs-row=''
+                        data-log-entering={isEntering ? 'true' : undefined}
+                        data-row-even={
+                          virtualRow.index % 2 === 1 && !isNonBilling
+                            ? 'true'
+                            : undefined
+                        }
+                        data-in-flight={inFlight ? 'true' : undefined}
+                        data-error-row={
+                          isFatalError
+                            ? '5xx'
+                            : isWarnError
+                              ? 'warn'
+                              : undefined
+                        }
+                        className={cn(
+                          'logs-text-body relative flex h-full w-full cursor-pointer items-center border-b transition-colors outline-none focus-within:bg-accent/50',
+                          isEntering && 'animate-log-row-enter',
+                          inFlight && 'bg-sky-50/40 dark:bg-sky-950/20',
+                          isFatalError && 'bg-[color:var(--status-bad-bg)]/35',
+                          isWarnError && 'bg-[color:var(--status-warn-bg)]/35',
+                          !inFlight &&
+                            !isFatalError &&
+                            !isWarnError &&
+                            isNonBilling &&
+                            'bg-muted/30 text-muted-foreground dark:bg-muted/15'
+                        )}
+                      >
+                        {isMobile ? (
+                          <MobileLogRow
+                            row={row}
+                            hidden={isHidden}
+                            timeMode={timeMode}
+                            onOpenDetail={onOpenDetail}
+                          />
+                        ) : (
+                          <LogRow
+                            row={row}
+                            hidden={isHidden}
+                            timeMode={timeMode}
+                            columnStyles={columnStyles}
+                            onOpenDetail={onOpenDetail}
+                          />
+                        )}
                       </div>
                     </div>
                   )
-                }
-                const realRowKey = logRowKey(row)
-                const rowKey = realRowKey || `row-${virtualRow.index}`
-                const isEntering =
-                  realRowKey !== '' && enteringKeys.has(realRowKey)
-                const inFlight = isInFlightLog(row)
-                const committedFail = isCommittedFailure(
-                  row.statusCode,
-                  row.finalState
-                )
-                const isFatalError =
-                  !inFlight && row.statusCode != null && row.statusCode >= 500
-                const isWarnError =
-                  !inFlight &&
-                  !isFatalError &&
-                  ((row.statusCode != null && row.statusCode >= 400) ||
-                    committedFail)
-                const isNonBilling = isNonBillingEndpoint(row.endpoint)
-                return (
-                  <div key={rowKey} style={style} role='presentation'>
-                    <div
-                      role={isMobile ? 'listitem' : 'row'}
-                      aria-rowindex={
-                        isMobile ? undefined : virtualRow.index + 2
-                      }
-                      data-logs-row=''
-                      data-log-entering={isEntering ? 'true' : undefined}
-                      data-row-even={
-                        virtualRow.index % 2 === 1 && !isNonBilling
-                          ? 'true'
-                          : undefined
-                      }
-                      data-in-flight={inFlight ? 'true' : undefined}
-                      data-error-row={
-                        isFatalError ? '5xx' : isWarnError ? 'warn' : undefined
-                      }
-                      className={cn(
-                        'logs-text-body relative flex h-full w-full cursor-pointer items-center border-b transition-colors outline-none focus-within:bg-accent/50',
-                        isEntering && 'animate-log-row-enter',
-                        inFlight && 'bg-sky-50/40 dark:bg-sky-950/20',
-                        isFatalError && 'bg-[color:var(--status-bad-bg)]/35',
-                        isWarnError && 'bg-[color:var(--status-warn-bg)]/35',
-                        !inFlight &&
-                          !isFatalError &&
-                          !isWarnError &&
-                          isNonBilling &&
-                          'bg-muted/30 text-muted-foreground dark:bg-muted/15'
-                      )}
-                    >
-                      {isMobile ? (
-                        <MobileLogRow
-                          row={row}
-                          hidden={isHidden}
-                          timeMode={timeMode}
-                          onOpenDetail={onOpenDetail}
-                        />
-                      ) : (
-                        <LogRow
-                          row={row}
-                          hidden={isHidden}
-                          timeMode={timeMode}
-                          columnStyles={columnStyles}
-                          onOpenDetail={onOpenDetail}
-                        />
-                      )}
-                    </div>
-                  </div>
-                )
-              })}
+                })}
+              </div>
             </div>
           </div>
         </div>
