@@ -2637,6 +2637,178 @@ async fn traffic_guard_enforces_rpm_raii_concurrency_and_100x_duplicate_flood() 
 }
 
 #[tokio::test]
+async fn pre_dispatch_duplicate_guard_allows_agent_tool_loops_and_exempts_master_bypass_keys() {
+    let key = base_api_key();
+    let mut snap = RefusalPolicySnapshot {
+        jev_config: serde_json::json!({
+            "bypass_api_key_id": "ak-bypass-dup"
+        }),
+        ..RefusalPolicySnapshot::default()
+    };
+    snap.settings.insert(
+        "risk_audit_policy".to_owned(),
+        serde_json::json!({
+            "hard_rules_enabled": true,
+            "hard_rules": {
+                "max_rpm": 500,
+                "max_concurrency": 32,
+                "duplicate_window_sec": 60,
+                "duplicate_max_repeats": 5
+            }
+        }),
+    );
+    let gate = UnifiedPreDispatchGate::new(Arc::new(MockRiskStore::new(snap)));
+
+    // 1. Anthropic Claude Code 8-step tool loop: `refusal_user_text(&body)` & `messages_tail_text`
+    //    stay frozen on the initial prompt, yet every turn appends a new tool_use + tool_result.
+    let mut msgs = vec![serde_json::json!({
+        "role": "user",
+        "content": "Inspect the codebase and fix the bug"
+    })];
+    for step in 0..8 {
+        let body = serde_json::json!({
+            "model": "claude-opus-5-5",
+            "messages": msgs,
+        });
+        let body_ctx = PreDispatchBodyContext {
+            inbound_json: Some(&body),
+            raw_body: None,
+            method: "POST",
+            path: "/v1/messages",
+            official_client: true,
+            zero_inject: false,
+            panel_diagnostics: false,
+            routing_raw: None,
+            normalized_flat: None,
+        };
+        let mut inp = base_input(&key, "Inspect the codebase and fix the bug");
+        inp.request_id = CompactString::new(format!("cc-step-{step}"));
+        inp.refusal_text = crate::refusal_user_text(&body);
+        assert_eq!(
+            inp.refusal_text.as_deref(),
+            Some("Inspect the codebase and fix the bug"),
+            "refusal_user_text intentionally ignores tool_result, reproducing PH24 bug"
+        );
+        let (out, _guard) = gate
+            .evaluate_for_selection_with_guard(&inp, &body_ctx)
+            .await
+            .unwrap();
+        assert_eq!(
+            out.decision,
+            PreDispatchDecision::Allow,
+            "tool loop step #{step} must NOT trigger duplicate_request_blocked"
+        );
+        msgs.push(serde_json::json!({
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": format!("toolu_{step}"), "name": "Bash", "input": {"cmd": format!("ls {step}")}}]
+        }));
+        msgs.push(serde_json::json!({
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": format!("toolu_{step}"), "content": format!("out-{step}")}]
+        }));
+    }
+
+    // 1b. OpenAI Responses WS/HTTP `previous_response_id` delta loop (8 steps)
+    for step in 0..8 {
+        let ws_body = serde_json::json!({
+            "model": "gpt-6.3-astra",
+            "previous_response_id": format!("resp_ws_{step}"),
+            "input": [{
+                "type": "function_call_output",
+                "call_id": format!("call_ws_{step}"),
+                "output": "ok"
+            }]
+        });
+        let ws_ctx = PreDispatchBodyContext {
+            inbound_json: Some(&ws_body),
+            raw_body: None,
+            method: "POST",
+            path: "/v1/responses",
+            official_client: false,
+            zero_inject: false,
+            panel_diagnostics: false,
+            routing_raw: None,
+            normalized_flat: None,
+        };
+        let mut ws_inp = base_input(&key, "Inspect the codebase and fix the bug");
+        ws_inp.protocol = CompactString::const_new("openai.responses");
+        ws_inp.model = CompactString::const_new("gpt-6.3-astra");
+        ws_inp.request_id = CompactString::new(format!("ws-step-{step}"));
+        ws_inp.refusal_text = crate::refusal_user_text(&ws_body);
+        let (out, _guard) = gate
+            .evaluate_for_selection_with_guard(&ws_inp, &ws_ctx)
+            .await
+            .unwrap();
+        assert_eq!(
+            out.decision,
+            PreDispatchDecision::Allow,
+            "OpenAI Responses WS delta step #{step} must NOT trigger duplicate_request_blocked"
+        );
+    }
+
+    // 2. Same identical body repeated 6 times still blocks on #6.
+    let spam_body = serde_json::json!({
+        "model": "claude-opus-5-5",
+        "messages": [{"role": "user", "content": "Exact repeated spam question"}]
+    });
+    let spam_ctx = PreDispatchBodyContext {
+        inbound_json: Some(&spam_body),
+        raw_body: None,
+        method: "POST",
+        path: "/v1/messages",
+        official_client: false,
+        zero_inject: false,
+        panel_diagnostics: false,
+        routing_raw: None,
+        normalized_flat: None,
+    };
+    for i in 1..=6 {
+        let mut inp = base_input(&key, "Exact repeated spam question");
+        inp.request_id = CompactString::new(format!("spam-{i}"));
+        inp.refusal_text = crate::refusal_user_text(&spam_body);
+        let (out, _guard) = gate
+            .evaluate_for_selection_with_guard(&inp, &spam_ctx)
+            .await
+            .unwrap();
+        if i <= 5 {
+            assert_eq!(out.decision, PreDispatchDecision::Allow);
+        } else {
+            assert!(
+                matches!(
+                    out.decision,
+                    PreDispatchDecision::Block { http_status: 400, ref code, .. }
+                    if code == "duplicate_request_blocked"
+                ),
+                "6th exact duplicate must block, got {:?}",
+                out.decision
+            );
+        }
+    }
+
+    // 3. `__master__` internal probe key & configured `bypass_api_key_id` are exempt.
+    let mut master_key = base_api_key();
+    master_key.id = CompactString::const_new("__master__");
+    master_key.role = CompactString::const_new("master");
+    let mut bypass_key = base_api_key();
+    bypass_key.id = CompactString::const_new("ak-bypass-dup");
+    for (label, k) in [("master", &master_key), ("bypass", &bypass_key)] {
+        for i in 1..=8 {
+            let mut inp = base_input(k, "Exact repeated spam question");
+            inp.request_id = CompactString::new(format!("{label}-{i}"));
+            let (out, _guard) = gate
+                .evaluate_for_selection_with_guard(&inp, &spam_ctx)
+                .await
+                .unwrap();
+            assert_eq!(
+                out.decision,
+                PreDispatchDecision::Allow,
+                "{label} key request #{i} must not be blocked as duplicate"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn jev_uses_pure_user_first_8000_tokens_and_routes_pool_and_model() {
     struct CapturingClassifier {
         seen_docs: std::sync::Mutex<Vec<String>>,
