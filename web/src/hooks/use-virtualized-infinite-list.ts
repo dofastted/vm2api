@@ -13,6 +13,13 @@ interface UseVirtualizedInfiniteListOptions {
   getItemKey?: (index: number) => string | number
 }
 
+export function prefersReducedMotion(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches)
+  )
+}
+
 export function useVirtualizedInfiniteList({
   itemCount,
   hasNextPage,
@@ -63,12 +70,9 @@ export function useVirtualizedInfiniteList({
   }, [scrollTopThreshold])
 
   const scrollToTop = useCallback(() => {
-    const reduceMotion =
-      typeof window !== 'undefined' &&
-      window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches
     parentRef.current?.scrollTo({
       top: 0,
-      behavior: reduceMotion ? 'auto' : 'smooth',
+      behavior: prefersReducedMotion() ? 'auto' : 'smooth',
     })
   }, [])
 

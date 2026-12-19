@@ -45,66 +45,37 @@ export function refreshUsageLogsQueries(qc: QueryClient) {
 export const USAGE_LOGS_BATCH_SIZE = 50
 const MAX_MERGED_FIRST_PAGE_LOGS = USAGE_LOGS_BATCH_SIZE * 2
 
-const inFlightFirstPageCounts = new Map<string, number>()
-const firstPageIdleListeners = new Map<string, Set<() => void>>()
-
-function firstPageKey(filters: UsageLogFilters): string {
-  return usageLogFiltersQuery(filters).toString()
-}
+const firstPageInFlight = new Map<string, Promise<UsageLogsBatchResult>>()
 
 export function isUsageLogsFirstPageFetching(
   filters: UsageLogFilters
 ): boolean {
-  return (inFlightFirstPageCounts.get(firstPageKey(filters)) ?? 0) > 0
-}
-
-export function subscribeUsageLogsFirstPageIdle(
-  filters: UsageLogFilters,
-  listener: () => void
-): () => void {
-  const key = firstPageKey(filters)
-  let listeners = firstPageIdleListeners.get(key)
-  if (!listeners) {
-    listeners = new Set()
-    firstPageIdleListeners.set(key, listeners)
-  }
-  listeners.add(listener)
-  return () => {
-    listeners.delete(listener)
-    if (listeners.size === 0) firstPageIdleListeners.delete(key)
-  }
+  return firstPageInFlight.has(usageLogFiltersQuery(filters).toString())
 }
 
 export function fetchUsageLogsPage(
   filters: UsageLogFilters,
   pageParam: UsageLogCursor | null,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  joinExisting = false
 ) {
   const qs = usageLogFiltersQuery(filters)
+  const key = qs.toString()
   qs.set('limit', String(USAGE_LOGS_BATCH_SIZE))
   if (pageParam) {
     qs.set('cursor_created_at', pageParam.createdAt)
     qs.set('cursor_id', pageParam.id)
   }
-  const req = api<UsageLogsBatchResult>(
-    `/api/panel/usage-logs?${qs}`,
-    signal ? { signal } : undefined
-  )
-  if (pageParam != null) return req
-  const key = firstPageKey(filters)
-  inFlightFirstPageCounts.set(key, (inFlightFirstPageCounts.get(key) ?? 0) + 1)
-  return req.finally(() => {
-    const next = (inFlightFirstPageCounts.get(key) ?? 1) - 1
-    if (next > 0) {
-      inFlightFirstPageCounts.set(key, next)
-      return
-    }
-    inFlightFirstPageCounts.delete(key)
-    const listeners = firstPageIdleListeners.get(key)
-    if (listeners) {
-      for (const listener of [...listeners]) listener()
-    }
+  const url = `/api/panel/usage-logs?${qs}`
+  const opts = signal ? { signal } : undefined
+  if (pageParam != null) return api<UsageLogsBatchResult>(url, opts)
+  const existing = joinExisting ? firstPageInFlight.get(key) : undefined
+  if (existing) return existing
+  const req = api<UsageLogsBatchResult>(url, opts).finally(() => {
+    if (firstPageInFlight.get(key) === req) firstPageInFlight.delete(key)
   })
+  firstPageInFlight.set(key, req)
+  return req
 }
 
 /**
@@ -219,8 +190,13 @@ export function usageLogsBatchQueryOptions({
 }) {
   return infiniteQueryOptions({
     queryKey: [...USAGE_LOGS_QUERY_KEY, 'batch', filters] as const,
-    queryFn: ({ pageParam, signal }) =>
-      fetchUsageLogsPage(filters, pageParam, signal),
+    queryFn: ({ pageParam, signal, client, queryKey }) =>
+      fetchUsageLogsPage(
+        filters,
+        pageParam,
+        signal,
+        pageParam == null && !!client.getQueryState(queryKey)?.data
+      ),
     initialPageParam: null as UsageLogCursor | null,
     getNextPageParam: (last) =>
       last.hasMore && last.nextCursor ? last.nextCursor : undefined,

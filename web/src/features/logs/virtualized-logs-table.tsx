@@ -31,7 +31,10 @@ import {
 } from '@/lib/usage-format'
 import { cn } from '@/lib/utils'
 import { useIsMobile } from '@/hooks/use-mobile'
-import { useVirtualizedInfiniteList } from '@/hooks/use-virtualized-infinite-list'
+import {
+  prefersReducedMotion,
+  useVirtualizedInfiniteList,
+} from '@/hooks/use-virtualized-infinite-list'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
@@ -83,7 +86,6 @@ import {
   fetchUsageLogsPage,
   isUsageLogsFirstPageFetching,
   mergeFirstUsageLogsPage,
-  subscribeUsageLogsFirstPageIdle,
   usageLogsBatchQueryOptions,
 } from './queries'
 import { RelativeTime } from './relative-time'
@@ -92,18 +94,11 @@ const SCROLL_TOP_THRESHOLD = 500
 const TIME_MODE_STORAGE_KEY = 'kin.logs.time-mode'
 const MAX_ENTER_ANIMATION_ROWS = 20
 const ENTER_ANIMATION_CLEANUP_MS = 220
-
-function prefersReducedMotion(): boolean {
-  return (
-    typeof window !== 'undefined' &&
-    !!window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches
-  )
-}
+const EMPTY_SET: ReadonlySet<string> = new Set()
 
 type PendingNewLogsTuple = readonly [
   snapshot: UsageLogsBatchResult,
   count: number,
-  filtersKey: string,
   epoch: number,
   baseFirstPage: UsageLogsBatchResult | undefined,
 ]
@@ -1006,19 +1001,10 @@ export function VirtualizedLogsTable({
   const rowHeights = getLogsRowHeights(appearance.fontSize)
   const rowHeight = isMobile ? rowHeights.mobile : rowHeights.desktop
   const scrolledDownRef = useRef(false)
-  const blockedPollRef = useRef(false)
-  const autoRefreshRef = useRef(autoRefreshEnabled)
-  autoRefreshRef.current = autoRefreshEnabled
-  const pageCountRef = useRef(0)
-  const probeAbortRef = useRef<AbortController | null>(null)
-  const unmountedRef = useRef(false)
-  const [, setPollWakeTick] = useState(0)
   const [resizingCol, setResizingCol] = useState<LogsColumnId | null>(null)
   const resizeCleanupRef = useRef<(() => void) | null>(null)
   useEffect(() => {
-    unmountedRef.current = false
     return () => {
-      unmountedRef.current = true
       resizeCleanupRef.current?.()
     }
   }, [])
@@ -1040,19 +1026,9 @@ export function VirtualizedLogsTable({
   const batchQueryOptions = usageLogsBatchQueryOptions({
     filters,
     pollMs: autoRefreshIntervalMs,
-    shouldPoll: () => {
-      if (!autoRefreshEnabled || scrolledDownRef.current) {
-        blockedPollRef.current = false
-        return false
-      }
-      if (isUsageLogsFirstPageFetching(filters)) {
-        blockedPollRef.current = true
-        return false
-      }
-      blockedPollRef.current = false
-      return true
-    },
+    shouldPoll: () => autoRefreshEnabled && !scrolledDownRef.current,
   })
+  const qk = batchQueryOptions.queryKey
   const query = useInfiniteQuery(batchQueryOptions)
   const {
     data,
@@ -1067,7 +1043,6 @@ export function VirtualizedLogsTable({
   )
   const pages = data?.pages
   const pageCount = pages?.length ?? 0
-  pageCountRef.current = pageCount
   const lastPageEmpty =
     !!pages?.length && pages[pages.length - 1].logs.length === 0
 
@@ -1123,67 +1098,47 @@ export function VirtualizedLogsTable({
 
   const [pendingNewLogs, setPendingNewLogs] =
     useState<PendingNewLogsTuple | null>(null)
-  const [enteringKeys, setEnteringKeys] = useState<ReadonlySet<string>>(
-    () => new Set()
-  )
+  const [enteringKeys, setEnteringKeys] =
+    useState<ReadonlySet<string>>(EMPTY_SET)
 
   const stateRef = useRef<
     [
       number,
       string,
       UsageLogsBatchResult | undefined,
-      Set<string>,
+      null,
       Set<string> | null,
       boolean,
-      null,
+      AbortController | null,
       Set<string>,
       Set<ReturnType<typeof setTimeout>>,
-      UsageLogFilters,
-      typeof batchQueryOptions.queryKey,
     ]
   >(null!)
-  if (!stateRef.current) {
-    stateRef.current = [
-      0,
-      filtersKey,
-      currentFirstPage,
-      new Set(),
-      null,
-      false,
-      null,
-      new Set(),
-      new Set(),
-      filters,
-      batchQueryOptions.queryKey,
-    ]
+  const s = (stateRef.current ??= [
+    0,
+    filtersKey,
+    currentFirstPage,
+    null,
+    null,
+    false,
+    null,
+    new Set(),
+    new Set(),
+  ])
+
+  const abortProbe = () => {
+    s[6]?.abort()
+    s[6] = null
   }
-  stateRef.current[9] = filters
-  stateRef.current[10] = batchQueryOptions.queryKey
 
   const cancelQueryIf = (onlyPoll: boolean) => {
-    const key = stateRef.current[10]
-    const st = queryClient?.getQueryState(key)
+    const st = queryClient?.getQueryState(qk)
     if (
       st?.fetchStatus === 'fetching' &&
       (!onlyPoll || (!st.fetchMeta?.fetchMore && st.data !== undefined))
     ) {
-      void queryClient!.cancelQueries({ queryKey: key, exact: true })
+      void queryClient!.cancelQueries({ queryKey: qk, exact: true })
     }
-  }
-
-  const triggerEnter = (batch: string[]) => {
-    if (!batch.length) return
-    setEnteringKeys((p) => new Set([...p, ...batch]))
-    const t = setTimeout(() => {
-      const s = stateRef.current
-      s[8].delete(t)
-      batch.forEach((k) => s[7].delete(k))
-      setEnteringKeys((p) => {
-        const n = new Set([...p].filter((k) => !batch.includes(k)))
-        return n.size < p.size ? n : p
-      })
-    }, ENTER_ANIMATION_CLEANUP_MS)
-    stateRef.current[8].add(t)
   }
 
   const onBodyScroll = () => {
@@ -1196,9 +1151,7 @@ export function VirtualizedLogsTable({
   const commitFirstPage = (snap: UsageLogsBatchResult) => {
     if (!queryClient) return
     cancelQueryIf(false)
-    queryClient.setQueryData(stateRef.current[10], (prev) =>
-      mergeFirstUsageLogsPage(prev, snap)
-    )
+    queryClient.setQueryData(qk, (prev) => mergeFirstUsageLogsPage(prev, snap))
   }
 
   const applyPendingNewLogs = (goTop: boolean) => {
@@ -1207,99 +1160,71 @@ export function VirtualizedLogsTable({
     if (goTop) scrollToTop()
     if (
       !p ||
-      p[2] !== filtersKey ||
-      p[3] !== stateRef.current[0] ||
-      (queryClient &&
-        queryClient.getQueryData<InfiniteData<UsageLogsBatchResult>>(
-          batchQueryOptions.queryKey
-        )?.pages[0] !== p[4])
+      p[2] !== s[0] ||
+      queryClient?.getQueryData<InfiniteData<UsageLogsBatchResult>>(qk)
+        ?.pages[0] !== p[3]
     ) {
       return
     }
-    if (goTop) stateRef.current[5] = true
+    if (goTop) s[5] = true
     commitFirstPage(p[0])
   }
 
   useEffect(() => {
     if (showScrollToTop) cancelQueryIf(true)
-    if (!pendingNewLogs) return
-    if (!autoRefreshEnabled) setPendingNewLogs(null)
-    else if (!showScrollToTop) applyPendingNewLogs(false)
+    if (!autoRefreshEnabled) {
+      s[0] += 1
+      abortProbe()
+      setPendingNewLogs(null)
+    } else if (pendingNewLogs && !showScrollToTop) {
+      applyPendingNewLogs(false)
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pendingNewLogs, showScrollToTop, autoRefreshEnabled])
 
   useEffect(
     () => () => {
-      stateRef.current[8].forEach(clearTimeout)
-      probeAbortRef.current?.abort()
-      probeAbortRef.current = null
+      s[0] += 1
+      s[8].forEach(clearTimeout)
+      abortProbe()
     },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
     []
   )
 
-  useEffect(() => {
-    return subscribeUsageLogsFirstPageIdle(filters, () => {
-      if (
-        blockedPollRef.current &&
-        autoRefreshRef.current &&
-        !scrolledDownRef.current
-      ) {
-        blockedPollRef.current = false
-        setPollWakeTick((n) => n + 1)
-      }
-    })
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [filtersKey])
-
-  useEffect(() => {
-    return () => {
-      probeAbortRef.current?.abort()
-      probeAbortRef.current = null
-    }
-  }, [filtersKey, autoRefreshEnabled])
-
-  const reduceMotion = prefersReducedMotion()
-  const yNow = parentRef.current?.scrollTop ?? 0
   const shouldAnimateTop =
-    !reduceMotion &&
-    (stateRef.current[5] ||
-      (parentRef.current ? yNow <= rowHeight : !showScrollToTop))
+    !prefersReducedMotion() &&
+    (s[5] ||
+      (parentRef.current
+        ? parentRef.current.scrollTop <= rowHeight
+        : !showScrollToTop))
   const renderTop =
     shouldAnimateTop &&
-    stateRef.current[4] &&
-    stateRef.current[1] === filtersKey &&
-    !query.isLoading &&
+    s[4] &&
+    s[1] === filtersKey &&
     !isPlaceholderData &&
     allLogs.length > 0
-      ? collectTopUnseenKeys(allLogs, stateRef.current[4]).slice(
-          0,
-          MAX_ENTER_ANIMATION_ROWS
-        )
+      ? collectTopUnseenKeys(allLogs, s[4]).slice(0, MAX_ENTER_ANIMATION_ROWS)
       : []
 
   useEffect(() => {
-    const s = stateRef.current
-    if (s[1] !== filtersKey || query.isLoading) {
-      probeAbortRef.current?.abort()
-      probeAbortRef.current = null
-      s[8].forEach(clearTimeout)
-      s[8].clear()
-      s[5] = false
-      s[7].clear()
-      setEnteringKeys((p) => (p.size ? new Set() : p))
+    const reset = s[1] !== filtersKey || query.isLoading
+    if (reset || (!isPlaceholderData && s[2] !== currentFirstPage)) {
+      abortProbe()
       s[0] += 1
       s[1] = filtersKey
       s[2] = query.isLoading ? undefined : currentFirstPage
       setPendingNewLogs(null)
-      resetScrollPosition()
-      s[4] = null
-      if (query.isLoading) return
-    } else if (!isPlaceholderData && s[2] !== currentFirstPage) {
-      probeAbortRef.current?.abort()
-      probeAbortRef.current = null
-      s[0] += 1
-      s[2] = currentFirstPage
-      setPendingNewLogs(null)
+      if (reset) {
+        s[8].forEach(clearTimeout)
+        s[8].clear()
+        s[5] = false
+        s[7].clear()
+        setEnteringKeys(EMPTY_SET)
+        resetScrollPosition()
+        s[4] = null
+        if (query.isLoading) return
+      }
     }
     if (isPlaceholderData || allLogs.length === 0) return
 
@@ -1311,7 +1236,17 @@ export function VirtualizedLogsTable({
     }
     s[5] = false
     if (!renderTop.length) return
-    triggerEnter(renderTop)
+    setEnteringKeys((p) => new Set([...p, ...renderTop]))
+    const t = setTimeout(() => {
+      s[8].delete(t)
+      renderTop.forEach((k) => s[7].delete(k))
+      setEnteringKeys((p) => {
+        const n = new Set(p)
+        renderTop.forEach((k) => n.delete(k))
+        return n.size < p.size ? n : p
+      })
+    }, ENTER_ANIMATION_CLEANUP_MS)
+    s[8].add(t)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     filtersKey,
@@ -1323,23 +1258,15 @@ export function VirtualizedLogsTable({
 
   useEffect(() => {
     if (!enteringKeys.size) return
-    const m = stateRef.current[7]
-    const vis = new Set(
-      virtualItems.map((v) =>
-        allLogs[v.index] ? logRowKey(allLogs[v.index]) : ''
-      )
-    )
+    const m = s[7]
+    const vis = new Set(virtualItems.map((v) => v.key))
     const keep = new Set<string>()
-    for (const k of enteringKeys) {
-      if (vis.has(k)) {
-        m.add(k)
-        keep.add(k)
-      } else if (!m.delete(k)) {
-        keep.add(k)
-      }
-    }
+    enteringKeys.forEach((k) => {
+      if (vis.has(k) ? m.add(k) : !m.delete(k)) keep.add(k)
+    })
     if (keep.size < enteringKeys.size) setEnteringKeys(keep)
-  }, [virtualItems, allLogs, enteringKeys])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [virtualItems, enteringKeys])
 
   const headActive = showScrollToTop || pageCount > 1
 
@@ -1352,54 +1279,38 @@ export function VirtualizedLogsTable({
     ) {
       return
     }
-    const fk = filtersKey
+    const isIdle = () => {
+      const f = queryClient.getQueryState(qk)?.fetchStatus
+      return !f || f === 'idle'
+    }
     const timer = setInterval(() => {
       const s = stateRef.current
-      const isProbe = scrolledDownRef.current
       if (
-        (!isProbe && pageCountRef.current <= 1) ||
-        s[3].has(fk) ||
-        isUsageLogsFirstPageFetching(s[9]) ||
-        (typeof document !== 'undefined' &&
-          document.visibilityState === 'hidden')
+        isUsageLogsFirstPageFetching(filters) ||
+        !isIdle() ||
+        (typeof document !== 'undefined' && document.hidden)
       ) {
         return
       }
-      const st = queryClient.getQueryState(s[10])
-      if (st && st.fetchStatus !== 'idle') return
-      s[3].add(fk)
-      const controller =
-        typeof AbortController !== 'undefined' ? new AbortController() : null
-      probeAbortRef.current = controller
+      const controller = new AbortController()
+      s[6] = controller
       const pEpoch = s[0]
       const pPage = s[2]
-      void fetchUsageLogsPage(s[9], null, controller?.signal)
+      void fetchUsageLogsPage(filters, null, controller.signal)
         .then((fresh) => {
-          if (
-            unmountedRef.current ||
-            !autoRefreshRef.current ||
-            fk !== s[1] ||
-            pEpoch !== s[0] ||
-            pPage !== s[2]
-          ) {
+          if (pEpoch !== s[0] || pPage !== s[2]) {
             return
           }
           if (!scrolledDownRef.current) {
-            const curSt = queryClient.getQueryState(s[10])
-            if (!curSt || curSt.fetchStatus === 'idle') {
-              commitFirstPage(fresh)
-            }
+            if (isIdle()) commitFirstPage(fresh)
             return
           }
           const cnt = s[4] ? collectTopUnseenKeys(fresh.logs, s[4]).length : 0
-          setPendingNewLogs(cnt > 0 ? [fresh, cnt, fk, pEpoch, pPage] : null)
+          setPendingNewLogs(cnt > 0 ? [fresh, cnt, pEpoch, pPage] : null)
         })
         .catch(() => {})
         .finally(() => {
-          if (probeAbortRef.current === controller) {
-            probeAbortRef.current = null
-          }
-          s[3].delete(fk)
+          if (s[6] === controller) s[6] = null
         })
     }, autoRefreshIntervalMs)
     return () => {
@@ -1415,7 +1326,10 @@ export function VirtualizedLogsTable({
   ])
 
   const visiblePendingNewCount =
-    showScrollToTop && autoRefreshEnabled && pendingNewLogs?.[2] === filtersKey
+    showScrollToTop &&
+    autoRefreshEnabled &&
+    s[1] === filtersKey &&
+    pendingNewLogs
       ? pendingNewLogs[1]
       : 0
 
@@ -1612,29 +1526,24 @@ export function VirtualizedLogsTable({
       <div className='relative'>
         <div
           aria-live='polite'
-          className={cn(
-            'pointer-events-none absolute inset-x-0 z-20 flex justify-center px-3',
-            isMobile ? 'top-2' : 'top-10'
-          )}
+          className='pointer-events-none absolute inset-x-0 top-2 z-20 flex justify-center px-3 md:top-10'
         >
-          {visiblePendingNewCount > 0 ? (
+          {visiblePendingNewCount > 0 && (
             <Button
               type='button'
               variant='outline'
               size='sm'
               data-new-logs-banner=''
               onClick={() => applyPendingNewLogs(true)}
-              className='animate-log-row-enter pointer-events-auto rounded-full border-primary/40 bg-card text-xs shadow-md'
+              className='animate-log-row-enter field-count pointer-events-auto rounded-full border-primary/40 bg-card text-xs shadow-md'
             >
               <ArrowUp
                 className='h-3.5 w-3.5 text-primary'
                 aria-hidden='true'
               />
-              <span className='field-count'>
-                {visiblePendingNewCount} 条新日志
-              </span>
+              {visiblePendingNewCount} 条新日志
             </Button>
-          ) : null}
+          )}
         </div>
         <div
           tabIndex={isMobile ? undefined : 0}
@@ -1742,7 +1651,7 @@ export function VirtualizedLogsTable({
                   const realRowKey = logRowKey(row)
                   const rowKey = realRowKey || `row-${virtualRow.index}`
                   const isEntering =
-                    realRowKey !== '' &&
+                    !!realRowKey &&
                     (enteringKeys.has(realRowKey) ||
                       renderTop.includes(realRowKey))
                   const inFlight = isInFlightLog(row)

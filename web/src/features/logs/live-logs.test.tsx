@@ -51,7 +51,6 @@ import {
   mergeFirstUsageLogsPage,
   refreshUsageLogsQueries,
   requestLogQueryOptions,
-  subscribeUsageLogsFirstPageIdle,
   usageLogsBatchQueryOptions,
   usageLogsSummaryQueryOptions,
 } from './queries'
@@ -258,37 +257,44 @@ vi.mock('@/hooks/use-mobile', () => ({
   useIsMobile: () => mockState.isMobile,
 }))
 
-vi.mock('@/hooks/use-virtualized-infinite-list', () => ({
-  useVirtualizedInfiniteList: (opts: {
-    itemCount: number
-    estimateSize: (index: number) => number
-    getItemKey?: (index: number) => string | number
-  }) => {
-    const size = opts.estimateSize(0)
-    mockState.capturedRowHeight = size
-    const indices =
-      mockState.visibleIndices ??
-      Array.from({ length: opts.itemCount }, (_, index) => index)
-    const keys: Array<string | number> = []
-    const virtualItems = indices
-      .filter((index) => index >= 0 && index < opts.itemCount)
-      .map((index) => {
-        const key = opts.getItemKey ? opts.getItemKey(index) : index
-        keys.push(key)
-        return { index, key, start: index * size, size }
-      })
-    mockState.capturedItemKeys = keys
-    return {
-      parentRef: { current: mockState.parentEl },
-      rowVirtualizer: { getTotalSize: () => opts.itemCount * size },
-      virtualItems,
-      showScrollToTop: mockState.showScrollToTop,
-      handleScroll: () => {},
-      scrollToTop: mockState.stableScrollToTop,
-      resetScrollPosition: () => {},
-    }
-  },
-}))
+vi.mock('@/hooks/use-virtualized-infinite-list', async (importOriginal) => {
+  const actual =
+    await importOriginal<
+      typeof import('@/hooks/use-virtualized-infinite-list')
+    >()
+  return {
+    ...actual,
+    useVirtualizedInfiniteList: (opts: {
+      itemCount: number
+      estimateSize: (index: number) => number
+      getItemKey?: (index: number) => string | number
+    }) => {
+      const size = opts.estimateSize(0)
+      mockState.capturedRowHeight = size
+      const indices =
+        mockState.visibleIndices ??
+        Array.from({ length: opts.itemCount }, (_, index) => index)
+      const keys: Array<string | number> = []
+      const virtualItems = indices
+        .filter((index) => index >= 0 && index < opts.itemCount)
+        .map((index) => {
+          const key = opts.getItemKey ? opts.getItemKey(index) : index
+          keys.push(key)
+          return { index, key, start: index * size, size }
+        })
+      mockState.capturedItemKeys = keys
+      return {
+        parentRef: { current: mockState.parentEl },
+        rowVirtualizer: { getTotalSize: () => opts.itemCount * size },
+        virtualItems,
+        showScrollToTop: mockState.showScrollToTop,
+        handleScroll: () => {},
+        scrollToTop: mockState.stableScrollToTop,
+        resetScrollPosition: () => {},
+      }
+    },
+  }
+})
 
 function makeLogRow(overrides: Partial<UsageLogRow> = {}): UsageLogRow {
   return {
@@ -3133,8 +3139,8 @@ describe('logs waterfall entrance animation and scrolled-down new-logs banner', 
     resolveNativePoll({ logs: [rowOld], nextCursor: null, hasMore: false })
     await slowNative
 
-    // 3. 滚下发出慢探测后反复滚动切换（下 -> 上 -> 下 -> 上），原生 refetchInterval 暂停；
-    //    探测返回后在顶部自动提交并唤醒原生轮询（at most 1 in-flight）。
+    // 3. 滚下发出慢探测后反复滚动切换（下 -> 上 -> 下 -> 上），原生 refetchInterval 触发时复用同一在途探测；
+    //    探测返回后在顶部自动提交，期间始终最多 1 个实际在途请求。
     let resolveSlowProbe!: (v: UsageLogsBatchResult) => void
     apiSpy.mockImplementation(
       (_p, opts) =>
@@ -3147,7 +3153,7 @@ describe('logs waterfall entrance animation and scrolled-down new-logs banner', 
     expect(apiSpy).toHaveBeenCalledTimes(2)
     expect(isUsageLogsFirstPageFetching(filters)).toBe(true)
 
-    // 慢响应期间切回顶部 -> 滚下 -> 再回顶部：原生 refetchInterval 返回 false 不重叠，探测亦不重发。
+    // 慢响应期间切回顶部 -> 原生 queryFn 若在探测在途时触发，直接复用同一在途 Promise 而不发第 3 次 api 请求。
     mockState.parentEl = { scrollTop: 0 }
     mockState.showScrollToTop = false
     stepTable(
@@ -3155,12 +3161,24 @@ describe('logs waterfall entrance animation and scrolled-down new-logs banner', 
       { filters, autoRefreshEnabled: true, onOpenDetail: () => {} },
       qc
     )
-    const refetchFn = mockState.lastInfiniteOptions?.refetchInterval as (q: {
-      state: { fetchStatus: string; data?: { pages: unknown[] } }
-    }) => number | false
-    expect(
-      refetchFn({ state: { fetchStatus: 'idle', data: { pages: [{}] } } })
-    ).toBe(false)
+    const liveOpts = mockState.lastInfiniteOptions as ReturnType<
+      typeof usageLogsBatchQueryOptions
+    >
+    qc.getQueryCache()
+      .find({ queryKey: baseOpts.queryKey, exact: true })
+      ?.setOptions(liveOpts as never)
+    const refetchPromise = qc.refetchQueries({
+      queryKey: baseOpts.queryKey,
+      exact: true,
+    })
+    expect(apiSpy).toHaveBeenCalledTimes(2)
+    expect(qc.getQueryState(baseOpts.queryKey)?.fetchStatus).toBe('fetching')
+
+    // 若用户再次滚下取消原生轮询，仅取消 TanStack Query 状态而不中止探测本身；探测仍不重发。
+    await qc.cancelQueries({ queryKey: baseOpts.queryKey, exact: true })
+    await refetchPromise
+    expect(qc.getQueryState(baseOpts.queryKey)?.fetchStatus).toBe('idle')
+    expect(observedSignals[observedSignals.length - 1]?.aborted).toBe(false)
 
     mockState.parentEl = { scrollTop: 900 }
     mockState.showScrollToTop = true
@@ -3179,23 +3197,13 @@ describe('logs waterfall entrance animation and scrolled-down new-logs banner', 
       { filters, autoRefreshEnabled: true, onOpenDetail: () => {} },
       qc
     )
-    expect(
-      refetchFn({ state: { fetchStatus: 'idle', data: { pages: [{}] } } })
-    ).toBe(false)
-
-    let idleNotified = 0
-    const unsub = subscribeUsageLogsFirstPageIdle(filters, () => {
-      idleNotified += 1
-    })
     resolveSlowProbe({
       logs: [rowNew, rowOld],
       nextCursor: null,
       hasMore: false,
     })
     await vi.advanceTimersByTimeAsync(0)
-    unsub()
 
-    expect(idleNotified).toBe(1)
     expect(isUsageLogsFirstPageFetching(filters)).toBe(false)
     expect(
       qc
@@ -3204,9 +3212,6 @@ describe('logs waterfall entrance animation and scrolled-down new-logs banner', 
         >(baseOpts.queryKey)
         ?.pages[0]?.logs.map((r) => r.requestId)
     ).toEqual(['req_s2', 'req_s1'])
-    expect(
-      refetchFn({ state: { fetchStatus: 'idle', data: { pages: [{}] } } })
-    ).toBe(5000)
 
     apiSpy.mockRestore()
     unmountTableHarness(harness)
