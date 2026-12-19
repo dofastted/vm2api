@@ -104,6 +104,12 @@ pub async fn snapshot(d: &UsageDeps) -> Value {
             max_mb: 2048.0,
             debug_body_chars: gateway_store::resolve_debug_body_chars(None),
         });
+    let pg_log_writer = d
+        .pg_log_writer_stats
+        .read()
+        .as_ref()
+        .map(|f| f())
+        .unwrap_or(Value::Null);
     json!({
         "mode": d.mode(),
         "retain_days": number_value(limits.retain_days),
@@ -116,7 +122,7 @@ pub async fn snapshot(d: &UsageDeps) -> Value {
         "jsonl_mirror": false,
         "total_rows": total_rows,
         "inflight_count": d.live.inflight_count(d.store.now_ms()),
-        "pg_log_writer": null,
+        "pg_log_writer": pg_log_writer,
     })
 }
 

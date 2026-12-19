@@ -1022,6 +1022,23 @@ pub fn apply_boot_logging(
     }
 }
 
+/// Resolve default per-key concurrency from live `routing.json` (`default_key_concurrency` →
+/// `default_max_per_account` → `20.0`).
+pub fn resolve_default_key_concurrency(routing: &Value) -> f64 {
+    for ptr in [
+        "/concurrency/default_key_concurrency",
+        "/concurrency/default_max_per_account",
+    ] {
+        if let Some(v) = routing.pointer(ptr).filter(|v| !v.is_null()) {
+            let n = vm2_store::jscompat_local::to_number(v);
+            if n.is_finite() && n > 0.0 {
+                return n;
+            }
+        }
+    }
+    20.0
+}
+
 /// Resolve `max_body_bytes` (default 128 MiB matching Node / `KIN_MAX_BODY`, falling back to
 /// `cfg_max_body_bytes` when larger or explicitly configured).
 pub fn resolve_panel_max_body_bytes(env: &vm2_core::EnvMap, cfg_max_body_bytes: usize) -> f64 {
@@ -1077,6 +1094,7 @@ pub struct PanelInputs<'a> {
     pub spec_registry: Arc<SpecRegistry>,
     pub host_memory: Arc<HostMemoryPressure>,
     pub risk: Arc<vm2_risk::writer::RiskWriter>,
+    pub distill_factory: Option<vm2_review::distill::DistillRules>,
     pub jev_builtins: Arc<vm2_review::jev::builtins::JevBuiltins>,
     pub jev_runtime: Arc<dyn vm2_panel::p5::JevRuntime>,
     pub jev_models: Arc<dyn vm2_panel::p5::JevModelLister>,
@@ -1255,18 +1273,20 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
         backup: Some(backup.clone()),
         routing: Some(i.routing.clone()),
         notify: Some(i.notify.clone()),
-        distill_factory: None,
+        distill_factory: i.distill_factory.clone(),
         evidence: Some(evidence_store(
             &i.data_dir,
             i.env,
             &i.routing_doc,
             Some(Arc::clone(&i.gateway_store.observability)),
+            Some(i.live_routing.clone()),
         )),
     });
 
     let gemini_inventory: Arc<std::sync::OnceLock<Arc<dyn vm2_gemini_admin::host_api::HostApi>>> =
         Arc::new(std::sync::OnceLock::new());
     let _ = gemini_inventory.set(i.gemini_host.clone());
+    let migration_registry = vm2_cluster::migration::Migrations::new();
     let p7 = Arc::new(vm2_panel::p7::P7Deps {
         store: i.store.clone(),
         slots: dir.clone(),
@@ -1290,6 +1310,7 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
                 i.engine.clone(),
                 i.host.routing.clone(),
                 i.host.env.clone(),
+                Arc::clone(&migration_registry),
             ),
             // Aligned with PG migration 030 (`created_by`, `created_by_role`).
             creator_columns: true,
@@ -1478,11 +1499,19 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
             gateway_store: i.gateway_store.clone(),
             live: usage.live.clone(),
         });
+        let routing_for_keys = i.live_routing.clone();
+        data.live_default_key_concurrency = Some(Arc::new(move || {
+            resolve_default_key_concurrency(&routing_for_keys())
+        }));
         data
     })
     .ownership(Arc::new(SlotOwnership {
         vm_store: i.slots.vm_store.clone(),
         proxies: i.slots.proxies.clone(),
+    }))
+    .migrations(Arc::new(crate::cp_wire::p6::VmStoreMigrationGate {
+        store: i.slots.vm_store.clone(),
+        registry: migration_registry,
     }))
     .usage(usage)
     .managed_keys(Arc::new(DataPlaneManagedKeys(i.gateway_store.clone())))

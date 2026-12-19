@@ -828,12 +828,19 @@ pub fn gate_settings_path(path: &str) -> bool {
     .any(|p| path == *p || path.starts_with(&format!("{p}/")))
 }
 
-/// Synchronously refresh `GatewayStore::risk` and rebuild `Vm2RiskEngine`'s compiled `GateConfig`.
+/// Synchronously refresh `GatewayStore::risk`, reload `config/distill-rules.json` from disk, and
+/// unconditionally rebuild `Vm2RiskEngine`'s compiled `GateConfig`.
 pub async fn rebuild_gate(gateway_store: &GatewayStore, risk_engine: &Vm2RiskEngine) {
     if let Err(e) = gateway_store.risk.refresh_all().await {
         tracing::warn!(error = %e, "[hot] risk snapshot refresh failed");
     }
-    let _ = risk_engine.current_gate_config();
+    risk_engine.reload_distill_rules_from_disk();
+}
+
+fn is_distill_file_write_path(path: &str) -> bool {
+    ["/api/panel/distill", "/api/panel/onboarding"]
+        .iter()
+        .any(|p| path == *p || path.starts_with(&format!("{p}/")))
 }
 
 /// `MutationObserver` wrapper that rebuilds `Vm2RiskEngine`'s `GateConfig` synchronously after
@@ -842,6 +849,8 @@ pub struct GateRebuild {
     pub inner: Arc<dyn vm2_panel::services::MutationObserver>,
     pub gateway_store: Arc<GatewayStore>,
     pub risk_engine: Arc<Vm2RiskEngine>,
+    pub store: Option<vm2_store::Store>,
+    sync_lock: Arc<tokio::sync::Mutex<()>>,
     pub rebuilds: AtomicU64,
 }
 
@@ -855,9 +864,35 @@ impl GateRebuild {
             inner,
             gateway_store,
             risk_engine,
+            store: None,
+            sync_lock: Arc::new(tokio::sync::Mutex::new(())),
             rebuilds: AtomicU64::new(0),
         }
     }
+
+    pub fn with_store(mut self, store: vm2_store::Store) -> Self {
+        self.store = Some(store);
+        self
+    }
+}
+
+async fn sync_distill_and_rebuild_gate(
+    sync_lock: Arc<tokio::sync::Mutex<()>>,
+    store: Option<vm2_store::Store>,
+    gw: Arc<GatewayStore>,
+    re: Arc<Vm2RiskEngine>,
+) {
+    // Serialize distill-file -> legacy PG sync + gate rebuild so concurrent panel writes
+    // never overwrite a newer PG override row with an older disk snapshot.
+    let _guard = sync_lock.lock().await;
+    if let Some(st) = store {
+        if let Ok(Some(_)) = st.settings().get("distill_rules").await {
+            if let Some(disk_json) = re.read_disk_distill_rules_json() {
+                let _ = st.settings().set("distill_rules", &disk_json).await;
+            }
+        }
+    }
+    rebuild_gate(&gw, &re).await;
 }
 
 impl vm2_panel::services::MutationObserver for GateRebuild {
@@ -872,12 +907,18 @@ impl vm2_panel::services::MutationObserver for GateRebuild {
         if !gate_settings_path(path) {
             return;
         }
+        let sync_store = is_distill_file_write_path(path)
+            .then(|| self.store.clone())
+            .flatten();
+        let lock = Arc::clone(&self.sync_lock);
         let gw = Arc::clone(&self.gateway_store);
         let re = Arc::clone(&self.risk_engine);
-        let gw2 = Arc::clone(&gw);
-        let re2 = Arc::clone(&re);
-        if block(async move { rebuild_gate(&gw2, &re2).await }).is_none() {
-            tokio::spawn(async move { rebuild_gate(&gw, &re).await });
+        let lock_fb = Arc::clone(&lock);
+        let st_fb = sync_store.clone();
+        let gw_fb = Arc::clone(&gw);
+        let re_fb = Arc::clone(&re);
+        if block(sync_distill_and_rebuild_gate(lock, sync_store, gw, re)).is_none() {
+            tokio::spawn(sync_distill_and_rebuild_gate(lock_fb, st_fb, gw_fb, re_fb));
         }
         self.rebuilds.fetch_add(1, Ordering::AcqRel);
     }

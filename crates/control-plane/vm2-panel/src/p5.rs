@@ -111,13 +111,15 @@ pub struct P5Deps {
 pub struct EvidenceStore {
     pub root: PathBuf,
     pub config: Value,
+    /// Optional live config reader reflecting hot `routing.evidence` updates with env overrides.
+    pub live_config: Option<Arc<dyn Fn() -> Value + Send + Sync>>,
     /// `stats()` of the capture side (vm2d's dataplane writer fills it).
     pub stats: Arc<dyn Fn() -> Value + Send + Sync>,
 }
 
 impl EvidenceStore {
     /// `normalizeEvidenceConfig(raw, env)` (evidence-store.mjs:111).
-    pub fn new(root: PathBuf, raw: &Value, env_enabled: Option<&str>) -> Self {
+    pub fn normalize_evidence_config(raw: &Value, env_enabled: Option<&str>) -> Value {
         let clamp = |k: &str, min: f64, max: f64, fb: f64| {
             let n = crate::handlers::risk::js_to_number(raw.get(k));
             if n.is_finite() {
@@ -135,7 +137,7 @@ impl EvidenceStore {
             enabled = true;
         }
         let num = |x: f64| serde_json::json!(x as i64);
-        let config = serde_json::json!({
+        serde_json::json!({
             "enabled": enabled,
             "pin_days": num(clamp("pin_days", 30.0, 90.0, 60.0)),
             "pin_window_days": num(clamp("pin_window_days", 1.0, 30.0, 7.0)),
@@ -145,10 +147,23 @@ impl EvidenceStore {
             "max_total_mb": num(clamp("max_total_mb", 64.0, 1_048_576.0, 10_240.0)),
             "snapshot_flush_ms": num(clamp("snapshot_flush_ms", 1000.0, 3_600_000.0, 60_000.0)),
             "max_pending_mb": num(clamp("max_pending_mb", 16.0, 8192.0, 128.0)),
-        });
+        })
+    }
+
+    pub fn effective_config(&self) -> Value {
+        self.live_config
+            .as_ref()
+            .map(|f| f())
+            .unwrap_or_else(|| self.config.clone())
+    }
+
+    /// `normalizeEvidenceConfig(raw, env)` (evidence-store.mjs:111).
+    pub fn new(root: PathBuf, raw: &Value, env_enabled: Option<&str>) -> Self {
+        let config = Self::normalize_evidence_config(raw, env_enabled);
         Self {
             root,
             config,
+            live_config: None,
             stats: Arc::new(
                 || serde_json::json!({ "written": 0, "failed": 0, "dropped_pending": 0, "pinned": 0, "pending_sessions": 0, "pending_chars": 0 }),
             ),

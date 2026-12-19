@@ -486,6 +486,25 @@ impl ControlPlaneRuntime {
                 rv.refresh_files_now();
             }));
         }
+        {
+            let logs_for_stats = Arc::clone(&wired.store.logs);
+            *usage_deps.pg_log_writer_stats.write() = Some(Arc::new(move || {
+                let s = logs_for_stats.stats();
+                json!({
+                    "pending_usage": s.pending_usage,
+                    "pending_attempts": s.pending_attempts,
+                    "pending_debug": s.pending_debug,
+                    "flushed_usage": s.flushed_usage,
+                    "flushed_attempts": s.flushed_attempts,
+                    "flushed_debug": s.flushed_debug,
+                    "dropped_usage": s.dropped_usage,
+                    "dropped_attempts": s.dropped_attempts,
+                    "dropped_debug": s.dropped_debug,
+                    "errors": s.errors,
+                    "inflight": s.inflight,
+                })
+            }));
+        }
 
         // 4. Routing runtime (`cfg.routing_file`) backed by real `ProcessRoutingHooks` (hot
         //    kernel persona/idle reload, tier concurrency/RPM/session-slots, monitors, usage
@@ -543,18 +562,6 @@ impl ControlPlaneRuntime {
                     }
                 })
             });
-            let usage = Arc::downgrade(&usage_deps);
-            *retention.on_cleaned.write() = Some(Arc::new(move |res: &Value| {
-                let Some(u) = usage.upgrade() else {
-                    return;
-                };
-                if res.get("usage_logs").and_then(Value::as_i64).unwrap_or(0) > 0 {
-                    for ns in vm2_panel::aggregator::INVALIDATE_NAMESPACES {
-                        u.cache.invalidate_namespace(ns);
-                    }
-                    u.agg.mark_dirty();
-                }
-            }));
         }
 
         // 5. Real `SlotPlane` (VmStore, SlotTrash, PgVmMirror, Docker Engine, ProxyService +
@@ -755,6 +762,24 @@ impl ControlPlaneRuntime {
         let billing = vm2_panel::billing_stats::BillingStats::new(Arc::clone(&usage_deps));
         let _ = p6_runtime.billing.set(Arc::clone(&billing));
         {
+            let usage = Arc::downgrade(&usage_deps);
+            let bill = Arc::downgrade(&billing);
+            *retention.on_cleaned.write() = Some(Arc::new(move |res: &Value| {
+                let Some(u) = usage.upgrade() else {
+                    return;
+                };
+                if res.get("usage_logs").and_then(Value::as_i64).unwrap_or(0) > 0 {
+                    for ns in vm2_panel::aggregator::INVALIDATE_NAMESPACES {
+                        u.cache.invalidate_namespace(ns);
+                    }
+                    if let Some(b) = bill.upgrade() {
+                        b.invalidate();
+                    }
+                    u.agg.mark_dirty();
+                }
+            }));
+        }
+        {
             let vm_store_b = Arc::clone(&vm_store);
             let root_b = cfg.project_root.clone();
             billing.set_slot_accounts(Arc::new(move || {
@@ -847,18 +872,25 @@ impl ControlPlaneRuntime {
         // 9. Scheduler event hub, `GateRebuild` mutation observer, `LateMonitors`, and full
         //    `cp_wire::panel::build` assembly.
         let sched_hub = Arc::new(SchedulerEventHub::new(engine.health().epoch.to_string()));
-        let event_bridge =
-            spawn_event_forwarder(&tokio_handle, Arc::clone(&engine), Arc::clone(&sched_hub));
+        let event_bridge = spawn_event_forwarder(
+            &tokio_handle,
+            Arc::clone(&engine),
+            Arc::clone(&sched_hub),
+            Some(Arc::clone(&panel_state_slot)),
+        );
         let late_monitors = Arc::new(LateMonitors::default());
         let late_plugins = Arc::new(LatePlugins::default());
-        let gate_rebuild = Arc::new(GateRebuild::new(
-            Arc::new(GatewayMutationObserver {
-                trigger: Arc::clone(&trigger),
-                billing: Some(Arc::clone(&billing)),
-            }),
-            Arc::clone(&wired.store),
-            wired.vm2_risk_engine(),
-        ));
+        let gate_rebuild = Arc::new(
+            GateRebuild::new(
+                Arc::new(GatewayMutationObserver {
+                    trigger: Arc::clone(&trigger),
+                    billing: Some(Arc::clone(&billing)),
+                }),
+                Arc::clone(&wired.store),
+                wired.vm2_risk_engine(),
+            )
+            .with_store(vm2_store.clone()),
+        );
         let database_url = cfg
             .database_url
             .clone()
@@ -895,6 +927,7 @@ impl ControlPlaneRuntime {
             spec_registry: Arc::clone(&wired.spec_registry),
             host_memory: Arc::clone(&host_memory),
             risk: Arc::clone(wired.vm2_risk_engine().writer()),
+            distill_factory: Some(wired.vm2_risk_engine().distill_factory().clone()),
             jev_builtins,
             jev_runtime: Arc::new(GatewayJevRuntime::new(Arc::clone(&jev_health))),
             jev_models: Arc::new(GatewayJevModelLister::new(http_direct.clone())),
@@ -1909,5 +1942,50 @@ mod tests {
         assert!((node.quota_util_5h_pct - 15.0).abs() < 0.01);
         assert!((node.quota_util_7d_pct - 40.0).abs() < 0.01);
         assert_eq!(node.weight_tier, 4);
+    }
+
+    #[tokio::test]
+    async fn resolve_default_key_concurrency_and_migration_gate_work() {
+        use vm2_panel::services::MigrationGate as _;
+
+        let r1 = json!({ "concurrency": { "default_key_concurrency": 42, "default_max_per_account": 8 } });
+        assert_eq!(
+            crate::cp_wire::panel::resolve_default_key_concurrency(&r1),
+            42.0
+        );
+        let r2 = json!({ "concurrency": { "default_max_per_account": 6 } });
+        assert_eq!(
+            crate::cp_wire::panel::resolve_default_key_concurrency(&r2),
+            6.0
+        );
+        let r3 = json!({ "concurrency": { "default_key_concurrency": 0, "default_max_per_account": -1 } });
+        assert_eq!(
+            crate::cp_wire::panel::resolve_default_key_concurrency(&r3),
+            20.0
+        );
+
+        let dir =
+            std::env::temp_dir().join(format!("vm2-mig-gate-{}", uuid::Uuid::new_v4().simple()));
+        let vms_dir = dir.join("vms");
+        std::fs::create_dir_all(&vms_dir).unwrap();
+        let vm_store = Arc::new(VmStore::new(
+            dir.to_string_lossy().into_owned(),
+            Arc::new(vm2_slot::util::SystemClock),
+        ));
+        let registry = vm2_cluster::migration::Migrations::new();
+        let gate = crate::cp_wire::p6::VmStoreMigrationGate {
+            store: Arc::clone(&vm_store),
+            registry,
+        };
+        assert!(!gate.migration_busy("vm-mig-1").await);
+        let rec = vm2_slot::json_bridge::from_serde(&json!({
+            "id": "vm-mig-1",
+            "slot_migration": { "status": "needs_attention" }
+        }));
+        if let JsValue::Object(obj) = rec {
+            vm_store.write("vm-mig-1", &obj).unwrap();
+        }
+        assert!(gate.migration_busy("vm-mig-1").await);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
