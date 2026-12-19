@@ -1245,13 +1245,18 @@ mod codex_monitor_tests {
             "proxy": { "id": "px-local" }, "codex": {},
             "refresh_error": "refresh_token_reused",
         });
-        assert!(vm2_oauth::usage_monitor::is_usage_probe_target(&anthropic, false));
+        assert!(vm2_oauth::usage_monitor::is_usage_probe_target(
+            &anthropic, false
+        ));
         let codex_kind = json!({
             "id": "vm-ck", "kind": "codex_vm", "status": "running", "has_refresh": true,
             "proxy": { "id": "px-local" },
             "refresh_error": "refresh_token_reused",
         });
-        assert!(!vm2_oauth::usage_monitor::is_usage_probe_target(&codex_kind, false));
+        assert!(!vm2_oauth::usage_monitor::is_usage_probe_target(
+            &codex_kind,
+            false
+        ));
     }
 
     /// A healthy runtime row (the shape `codex_slot_runtime().get` decodes to) keeps the slot a
