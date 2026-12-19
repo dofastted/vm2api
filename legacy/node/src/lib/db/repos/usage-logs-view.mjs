@@ -37,6 +37,8 @@ import { disjointOpenaiUsage } from '../../protocol/openai-usage.mjs'
 
 const LIST_LIMIT_DEFAULT = 50
 const LIST_LIMIT_MAX = 100
+// A live cursor precedes every persisted row with the same timestamp.
+const INFLIGHT_CURSOR = '~inflight:'
 /** Rows read per round trip when classes must be filtered in JS. */
 const SCAN_CHUNK = 500
 /** Rows one list call may read before handing the cursor back to the client. */
@@ -861,9 +863,12 @@ function sessionLookup(filters, pg) {
     [],
     { pg },
   )
-  const sql = `SELECT DISTINCT user_id, api_key_id, vm_owner_user_id, session_id, outbound_session_id
+  const sql = `SELECT user_id, api_key_id, vm_owner_user_id, session_id, outbound_session_id
     FROM usage_logs ${whereSql(where)} AND session_id IS NOT NULL AND outbound_session_id IS NOT NULL
-    AND session_id <> outbound_session_id`
+    AND session_id <> outbound_session_id AND session_id NOT IN ('', '第三方') AND outbound_session_id NOT IN ('', '第三方')
+    GROUP BY user_id, api_key_id, vm_owner_user_id, session_id, outbound_session_id
+    ORDER BY MAX(created_at) DESC, session_id, outbound_session_id, user_id, api_key_id, vm_owner_user_id
+    LIMIT ${SCAN_CAP}`
   return { sql, params }
 }
 
@@ -1507,6 +1512,15 @@ function formatOverviewResult(today, yesterday, activeSessions, rpm) {
   }
 }
 
+function comparePageRows(a, b) {
+  const ta = a.created_at ?? a.createdAt
+  const tb = b.created_at ?? b.createdAt
+  if (ta !== tb) return ta > tb ? -1 : 1
+  const flight = Number(Boolean(b.in_flight)) - Number(Boolean(a.in_flight))
+  if (flight || a.id === b.id) return flight
+  return a.id > b.id ? -1 : 1
+}
+
 export class UsageLogsView {
   /**
    * @param {import('../pg/pg-sync-db.mjs').PgSyncDb} db
@@ -1536,21 +1550,21 @@ export class UsageLogsView {
 
   async withSessionMappings(filters) {
     if (!filters.session_id && !filters.session_key) return filters
-    const { sessions } = await this._liveContext(filters, this._resolvePgPool(), this._cache, Date.now(), 0)
+    const { sessions } = await this._liveContext(filters, this._resolvePgPool(), this._cache, Date.now())
     return { ...filters, _sessions: sessions }
   }
 
-  async _liveContext(filters, pool, cache, now, limit) {
+  async _liveContext(filters, pool, cache, now, includeLive = false) {
     const owner = filters.owner_user_id
     const filtered = Boolean(filters.session_id || filters.session_key)
+    if (!includeLive && !filtered) return { sessions: null }
     const liveLogs = resolveCacheRuntime(cache)?.liveLogs
-    const fetchLimit = owner ? Math.min(500, Math.max(limit * 4, 200)) : Math.min(500, Math.max(limit * 2, 50))
     const loadLive = async () => {
-      if ((!limit && !filtered) || !liveLogs?.listLiveAndRecent) return []
+      if (!liveLogs?.listLiveAndRecent) return []
       try {
         const entries = await liveLogs.listLiveAndRecent({
-          limit: fetchLimit,
-          sessionScan: filtered,
+          // A pre-filter top-N would make older streams unreachable on later pages.
+          sessionScan: true,
           includeRecent: true,
           now,
         })
@@ -1561,7 +1575,7 @@ export class UsageLogsView {
     }
     const [live, keys, history] = await Promise.all([
       loadLive(),
-      owner && (limit || filtered) ? loadOwnerKeyIdsAsync(this.db, owner, { cache, pgPool: pool }) : null,
+      owner ? loadOwnerKeyIdsAsync(this.db, owner, { cache, pgPool: pool }) : null,
       filtered ? this._sessionHistory(filters, pool) : [],
     ])
     const getOwnerKeyIds = () => keys
@@ -1591,7 +1605,10 @@ export class UsageLogsView {
       const want = keep ? SCAN_CHUNK : limit + 1 - matches.length
       const w = where.slice()
       const p = params.slice()
-      if (cursor) {
+      if (cursor && !scanned && cursor.id.startsWith(INFLIGHT_CURSOR)) {
+        w.push('created_at <= ?')
+        p.push(cursor.createdAt)
+      } else if (cursor) {
         w.push('(created_at < ? OR (created_at = ? AND id < ?))')
         p.push(cursor.createdAt, cursor.createdAt, cursor.id)
       }
@@ -1692,7 +1709,7 @@ export class UsageLogsView {
     const limit = clampInt(filters.limit, 1, LIST_LIMIT_MAX, LIST_LIMIT_DEFAULT)
     const sessions =
       filters._sessions === undefined
-        ? (await this._liveContext(filters, pgPool, this._cache, Date.now(), 0)).sessions
+        ? (await this._liveContext(filters, pgPool, this._cache, Date.now())).sessions
         : filters._sessions
     const { where, params, orSplit, keep } = buildFilter(filters, this.mutedErrorClasses, {
       splitOr: true,
@@ -1711,7 +1728,9 @@ export class UsageLogsView {
       const want = keep ? SCAN_CHUNK : limit + 1 - matches.length
       const w = where.slice()
       const p = params.slice()
-      if (cursor) {
+      if (cursor && !scanned && cursor.id.startsWith(INFLIGHT_CURSOR)) {
+        w.push(`created_at <= $${p.push(cursor.createdAt)}`)
+      } else if (cursor) {
         const pCurTs = `$${p.push(cursor.createdAt)}`
         const pCurId = `$${p.push(cursor.id)}`
         w.push(`(created_at, id) < (${pCurTs}, ${pCurId})`)
@@ -1808,10 +1827,8 @@ export class UsageLogsView {
 
   /**
    * Async list endpoint powering `GET /api/panel/usage-logs`:
-   * - Page 1 (no cursor): merges Redis/local `LiveLogCache` in-flight + 15s recent
-   *   bridge entries with PG/DB page 1 (PG wins on `request_id` dedup), applying
-   *   strict tenant isolation and active filter predicates.
-   * - Page 2+ (with cursor): pure DB keyset pagination with zero cross-source drift.
+   * - Every page uses one cursor across live, recent and persisted rows. PG wins
+   *   on request_id before live hydration and the same tenant filters apply throughout.
    * - Resolves display names via `EntityCache.getEntityNames` (L1 + Redis L2, 60s TTL),
    *   collapsing 5s polling from 6+ PG queries down to 1–2.
    */
@@ -1820,7 +1837,15 @@ export class UsageLogsView {
     { baseLoader = null, cache = this._cache, now = Date.now(), pgPool = this._pgPool } = {},
   ) {
     const limit = clampInt(filters.limit, 1, LIST_LIMIT_MAX, LIST_LIMIT_DEFAULT)
-    const hasCursor = Boolean(filters.cursor_created_at && filters.cursor_id)
+    const cursorId = String(filters.cursor_id || '')
+    const cursor =
+      filters.cursor_created_at && cursorId
+        ? {
+            createdAt: filters.cursor_created_at,
+            in_flight: cursorId.startsWith(INFLIGHT_CURSOR),
+            id: cursorId.startsWith(INFLIGHT_CURSOR) ? cursorId.slice(INFLIGHT_CURSOR.length) : cursorId,
+          }
+        : null
     const pool = this._resolvePgPool(pgPool)
 
     const loadBase = async (sessions) => {
@@ -1831,14 +1856,14 @@ export class UsageLogsView {
     }
 
     // Only a session query needs mappings before it can fetch its PG page.
-    const context = this._liveContext(filters, pool, cache, now, hasCursor ? 0 : limit)
+    const context = this._liveContext(filters, pool, cache, now, true)
     const [baseRes, { live: rawLiveEntries, getOwnerKeyIds, sessions }] = await Promise.all([
       filters.session_id || filters.session_key ? context.then(({ sessions }) => loadBase(sessions)) : loadBase(null),
       context,
     ])
 
     // Deduplicate against persisted PG page request_ids BEFORE filtering/normalizing live
-    // entries, and keep each normalized row so `_mergeFirstPageWithLive` never enriches twice.
+    // entries, and keep each normalized row so the merge never enriches twice.
     const pgRequestIds = new Set()
     if (baseRes && baseRes._rawRows === true) {
       for (const r of Array.isArray(baseRes.rows) ? baseRes.rows : []) {
@@ -1853,7 +1878,7 @@ export class UsageLogsView {
     }
 
     const filteredLive = []
-    if (!hasCursor) {
+    if (rawLiveEntries.length) {
       const seenLive = new Set()
       for (const entry of rawLiveEntries) {
         const reqId = String(entry?.request_id || '')
@@ -1864,9 +1889,14 @@ export class UsageLogsView {
           sessions,
         })
         if (!normalizedRow) continue
+        if (cursor && comparePageRows(normalizedRow, cursor) <= 0) continue
+        // A partially scanned DB page may still have unseen matches before older live rows.
+        if (baseRes?.nextCursor && comparePageRows(normalizedRow, baseRes.nextCursor) > 0) continue
         seenLive.add(reqId)
         filteredLive.push({ entry, row: normalizedRow })
       }
+      filteredLive.sort((a, b) => comparePageRows(a.row, b.row))
+      filteredLive.splice(limit + 1)
     }
 
     // Hydrate DB rows + deduplicated filtered live/recent entries using ONE batched EntityCache lookup.
@@ -1909,7 +1939,7 @@ export class UsageLogsView {
           hasMore: Boolean(baseRes.hasMore),
         }
       }
-      return this._mergeFirstPageWithLive({
+      return this._mergePageWithLive({
         pgLogs,
         filteredLive,
         names,
@@ -1944,7 +1974,7 @@ export class UsageLogsView {
       },
       { cache, pgPool: pool },
     )
-    return this._mergeFirstPageWithLive({
+    return this._mergePageWithLive({
       pgLogs,
       filteredLive,
       names: liveNames,
@@ -1954,66 +1984,17 @@ export class UsageLogsView {
     })
   }
 
-  _mergeFirstPageWithLive({ pgLogs, filteredLive, names, limit, baseRes, now }) {
-    // PG persisted rows ALWAYS win over Redis recent/in_flight rows for the same request_id.
-    const pgRequestIds = new Set(pgLogs.map((r) => r.requestId).filter(Boolean))
-    const liveRows = []
-    const seenLive = new Set()
-    for (const item of filteredLive) {
-      const entry = item?.entry ?? item
-      const normalizedRow = item?.row ?? null
-      const reqId = String(entry?.request_id || '')
-      if (!reqId || pgRequestIds.has(reqId) || seenLive.has(reqId)) continue
-      seenLive.add(reqId)
-      liveRows.push(liveEntryToUsageLogRow(entry, names, now, normalizedRow))
+  _mergePageWithLive({ pgLogs, filteredLive, names, limit, baseRes, now }) {
+    const logs = filteredLive.map(({ entry, row }) => liveEntryToUsageLogRow(entry, names, now, row))
+    logs.push(...pgLogs)
+    logs.sort(comparePageRows)
+    if (logs.length <= limit) {
+      return { logs, nextCursor: baseRes?.nextCursor ?? null, hasMore: Boolean(baseRes?.hasMore) }
     }
-
-    if (!liveRows.length) {
-      return {
-        logs: pgLogs,
-        nextCursor: baseRes?.nextCursor ?? null,
-        hasMore: Boolean(baseRes?.hasMore),
-      }
-    }
-
-    const tagged = [...liveRows.map((row) => ({ row, fromDb: false })), ...pgLogs.map((row) => ({ row, fromDb: true }))]
-    tagged.sort((a, b) => {
-      const ta = Date.parse(a.row.createdAt || '') || 0
-      const tb = Date.parse(b.row.createdAt || '') || 0
-      if (tb !== ta) return tb - ta
-      const fa = a.row.in_flight ? 1 : 0
-      const fb = b.row.in_flight ? 1 : 0
-      if (fb !== fa) return fb - fa
-      return String(b.row.id || '').localeCompare(String(a.row.id || ''))
-    })
-
-    const sliced = tagged.slice(0, limit)
-    const keptDb = sliced.filter((item) => item.fromDb)
-    const droppedDbCount = pgLogs.length - keptDb.length
-
-    let nextCursor = baseRes?.nextCursor ?? null
-    let hasMore = Boolean(baseRes?.hasMore)
-    if (droppedDbCount > 0) {
-      hasMore = true
-      if (keptDb.length > 0) {
-        const lastDb = keptDb[keptDb.length - 1].row
-        nextCursor = { createdAt: lastDb.createdAt, id: lastDb.id }
-      } else if (pgLogs.length > 0) {
-        // All page-1 slots were filled by live Redis rows; point cursor just above the first PG row
-        // with a non-empty `id` so `usageLogFilters` preserves `cursor_id` and page 2 advances cleanly.
-        const firstDbMs = Date.parse(pgLogs[0].createdAt)
-        const fallbackId = String(pgLogs[0].id || 'z')
-        nextCursor = Number.isFinite(firstDbMs)
-          ? { createdAt: new Date(firstDbMs + 1).toISOString(), id: fallbackId }
-          : { createdAt: pgLogs[0].createdAt, id: `${fallbackId}\uffff` }
-      }
-    }
-
-    return {
-      logs: sliced.map((item) => item.row),
-      nextCursor,
-      hasMore,
-    }
+    logs.length = limit
+    const last = logs.at(-1)
+    const id = last.in_flight ? `${INFLIGHT_CURSOR}${last.id}` : last.id
+    return { logs, nextCursor: { createdAt: last.createdAt, id }, hasMore: true }
   }
 
   _hydrateWithNames(rows, attempts, names, continuations = null) {
@@ -2084,7 +2065,7 @@ export class UsageLogsView {
   }
 
   async _summaryPgAsync(pgPool, filters = {}) {
-    const { sessions } = await this._liveContext(filters, pgPool, this._cache, Date.now(), 0)
+    const { sessions } = await this._liveContext(filters, pgPool, this._cache, Date.now())
     const { where, params, keep, sqlOnlySummary } = buildFilter(filters, this.mutedErrorClasses, { pg: true, sessions })
     const cond = whereSql(where)
     if (sqlOnlySummary) {

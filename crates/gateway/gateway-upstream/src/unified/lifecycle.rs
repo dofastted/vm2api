@@ -43,6 +43,12 @@ impl UnifiedInflightGuard {
         }
     }
 
+    pub(super) fn refresh(&self) {
+        if let Some(meta) = self.meta.lock().as_ref() {
+            self.log_sink.mark_inflight(meta.request_id.as_str(), meta);
+        }
+    }
+
     pub(super) fn clear_now(&mut self) {
         if let Some(meta) = self.meta.lock().take() {
             self.log_sink.clear_inflight(meta.request_id.as_str());

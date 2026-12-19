@@ -57,19 +57,16 @@ pub(super) async fn session_context(
     d: &UsageDeps,
     view: &UsageLogsView,
     filters: &Filters,
-    fetch: usize,
+    include_live: bool,
     now: i64,
 ) -> vm2_store::Result<(SessionFilter, Vec<Value>, HashSet<String>)> {
     let owner = filters
         .get("owner_user_id")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty());
-    // A mapping can live outside the first page, including on cursor reads. Only
-    // the first page displays live rows, but all pages need the same PG predicate.
-    let live = if SessionFilter::from_filters(filters).active() {
+    // Resolve mappings before applying the cursor. Older pages can still contain live rows.
+    let live = if include_live || SessionFilter::from_filters(filters).active() {
         d.live.list_live_and_recent(usize::MAX, true, now)
-    } else if fetch > 0 {
-        d.live.list_live_and_recent(fetch, true, now)
     } else {
         Vec::new()
     };
@@ -90,11 +87,11 @@ pub(super) async fn session_context(
             }
         }
     }
-    Ok((sessions, if fetch == 0 { Vec::new() } else { live }, keys))
+    Ok((sessions, if include_live { live } else { Vec::new() }, keys))
 }
 
 /// `UsageLogsView.listBatchAsync(filters)`: the PG page (F5 raw rows) hydrated with names and
-/// merged with the live in-flight / recent entries on the first page.
+/// merged with the live in-flight / recent entries at the same keyset boundary.
 pub async fn list_batch(
     d: &UsageDeps,
     filters: &serde_json::Map<String, Value>,
@@ -109,18 +106,9 @@ pub async fn list_batch(
             _ => 50,
         }
     };
-    let has_cursor = filters.get("cursor_created_at").is_some_and(truthy)
-        && filters.get("cursor_id").is_some_and(truthy);
     let now = d.store.now_ms();
     let view = d.store.usage_logs_view(Some(d.muted()));
-    let fetch = if has_cursor {
-        0
-    } else if filters.get("owner_user_id").is_some_and(truthy) {
-        (limit * 4).clamp(200, 500)
-    } else {
-        (limit * 2).clamp(50, 500)
-    };
-    let (sessions, raw_live, owner_keys) = session_context(d, &view, filters, fetch, now).await?;
+    let (sessions, raw_live, owner_keys) = session_context(d, &view, filters, true, now).await?;
     let page = view.list_batch_with_sessions(filters, &sessions).await?;
     let pg_ids: std::collections::HashSet<String> = page
         .rows
@@ -130,7 +118,7 @@ pub async fn list_batch(
     let mut filtered_live: Vec<(Value, Value)> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let muted = d.muted();
-    for e in &raw_live {
+    for e in raw_live {
         let id = e
             .get("request_id")
             .filter(|v| truthy(v))
@@ -139,13 +127,20 @@ pub async fn list_batch(
         if id.is_empty() || pg_ids.contains(&id) || seen.contains(&id) {
             continue;
         }
-        if let Some(row) =
-            crate::live_logs::match_with_sessions(e, filters, &muted, now, &owner_keys, &sessions)
-        {
+        let Some(row) =
+            crate::live_logs::match_with_sessions(&e, filters, &muted, now, &owner_keys, &sessions)
+        else {
+            continue;
+        };
+        if crate::live_logs::in_page(&row, filters, page.next_cursor.as_ref()) {
             seen.insert(id);
-            filtered_live.push((e.clone(), row));
+            filtered_live.push((e, row));
         }
     }
+    filtered_live.sort_by(|(_, a), (_, b)| {
+        crate::live_logs::page_key(b).cmp(&crate::live_logs::page_key(a))
+    });
+    filtered_live.truncate(limit + 1);
     let mut ids = logview::page_name_ids(&page.rows, &page.attempts);
     for (e, _) in &filtered_live {
         let live = e.get("_live");
@@ -192,7 +187,7 @@ pub async fn list_batch(
     if filtered_live.is_empty() {
         return Ok(json!({ "logs": logs, "nextCursor": cursor, "hasMore": page.has_more }));
     }
-    Ok(crate::live_logs::merge_first_page(
+    Ok(crate::live_logs::merge_page(
         logs,
         &filtered_live,
         &names,
@@ -242,9 +237,10 @@ mod tests {
              ('3','partial','2025-01-02T00:00:00.000Z','A',NULL,'new',200)"
         ).await.unwrap();
         let sink = GatewayLogSink::new(db.store_database(), Default::default());
+        let clock = vm2_store::time::ManualClock::new(1_800_000_000_000);
         let d = UsageDeps::new(vm2_store::Store::new(
             db,
-            Arc::new(vm2_store::time::SystemClock),
+            clock.clone(),
             vm2_store::config::CacheConfig {
                 disabled: true,
                 ..vm2_store::config::CacheConfig::from_env()
@@ -302,6 +298,44 @@ mod tests {
             list(json!({"session_id":"C","status_code":"200","owner_user_id":"A"})).await,
             [json!(["partial", false]), json!(["H", false])]
         );
+        sink.clear_inflight("L");
+        // Two streams and a persisted row at the same instant. The unrefreshed
+        // `pair` expires, and every remaining row must be reachable exactly once.
+        d.store
+            .db()
+            .heavy()
+            .await
+            .unwrap()
+            .execute(
+                "UPDATE usage_logs SET created_at = $1 WHERE request_id = 'H'",
+                &[&d.store.now_iso()],
+            )
+            .await
+            .unwrap();
+        for id in ["L1", "L2"] {
+            let row = json!({"user_id":"A", "session_id":"C"});
+            d.live
+                .start(id, row.as_object().unwrap().clone(), d.store.now_ms());
+        }
+        clock.advance(290_000);
+        for id in ["L1", "L2"] {
+            d.live
+                .update_phase_at(id, &Filters::new(), d.store.now_ms());
+        }
+        clock.advance(10_001);
+        let mut filters = json!({"limit":1,"owner_user_id":"A","session_id":"S"});
+        for id in ["L2", "L1", "H"] {
+            let page = list_batch(&d, filters.as_object().unwrap()).await.unwrap();
+            assert_eq!(page["logs"][0]["requestId"], id);
+            assert_eq!(page["hasMore"], id != "H");
+            if id != "H" {
+                assert_eq!(page["logs"][0]["durationMs"], 300_001);
+            }
+            filters["cursor_created_at"] = page["nextCursor"]["createdAt"].clone();
+            filters["cursor_id"] = page["nextCursor"]["id"].clone();
+        }
+        clock.advance(300_001);
+        assert_eq!(d.live.inflight_count(d.store.now_ms()), 1); // only the gateway's foreign request
         conn.batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
             .await
             .unwrap();

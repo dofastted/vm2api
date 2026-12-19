@@ -22,6 +22,9 @@ pub const LIST_LIMIT_DEFAULT: i64 = 50;
 pub const LIST_LIMIT_MAX: i64 = 100;
 pub const SCAN_CHUNK: i64 = 500;
 pub const SCAN_CAP: usize = 2000;
+/// At equal timestamps in-flight rows precede every persisted row. Mark that
+/// boundary in the existing opaque cursor so the next PG read includes ties.
+pub const INFLIGHT_CURSOR: &str = "~inflight:";
 
 /// Query-string filters (`UsageLogFilters`, snake_case) as a JSON object.
 pub type Filters = Map<String, Value>;
@@ -662,9 +665,12 @@ impl UsageLogsView {
                 scope.insert("owner_user_id".into(), owner.clone());
             }
             let b = build_filter(&scope, &[], false, &sessions);
-            let sql = format!("SELECT DISTINCT user_id, api_key_id, vm_owner_user_id, session_id, outbound_session_id
+            let sql = format!("SELECT user_id, api_key_id, vm_owner_user_id, session_id, outbound_session_id
                 FROM usage_logs {} AND session_id IS NOT NULL AND outbound_session_id IS NOT NULL
-                AND session_id <> outbound_session_id", b.where_sql());
+                AND session_id <> outbound_session_id AND session_id NOT IN ('', '第三方') AND outbound_session_id NOT IN ('', '第三方')
+                GROUP BY user_id, api_key_id, vm_owner_user_id, session_id, outbound_session_id
+                ORDER BY MAX(created_at) DESC, session_id, outbound_session_id, user_id, api_key_id, vm_owner_user_id
+                LIMIT {SCAN_CAP}", b.where_sql());
             let c = self.store.db().heavy().await?;
             for row in c.query(&sql, &b.param_refs()).await? {
                 sessions.learn(&Value::Object(crate::repos::row_json(&row)));
@@ -705,8 +711,12 @@ impl UsageLogsView {
             };
             if let Some((ts, id)) = &cursor {
                 let pt = b.bind(ts.clone());
-                let pi = b.bind(id.clone());
-                b.where_.push(format!("(created_at, id) < ({pt}, {pi})"));
+                if scanned == 0 && id.starts_with(INFLIGHT_CURSOR) {
+                    b.where_.push(format!("created_at <= {pt}"));
+                } else {
+                    let pi = b.bind(id.clone());
+                    b.where_.push(format!("(created_at, id) < ({pt}, {pi})"));
+                }
             }
             let sql = match b.or_split.clone() {
                 Some((col_a, col_b, val)) => {

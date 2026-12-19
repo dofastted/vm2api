@@ -761,7 +761,7 @@ impl Default for Counters {
 
 enum LiveInflightOp {
     Start {
-        started_at_ms: u64,
+        updated_at_ms: u64,
         payload_json: String,
         session_key: Option<String>,
     },
@@ -850,8 +850,15 @@ fn live_inflight_row(req_id: &str, meta: &InflightMeta, started_at_ms: u64) -> s
     })
 }
 
-fn format_live_inflight_json(req_id: &str, meta: &InflightMeta, started_at_ms: u64) -> String {
-    live_inflight_row(req_id, meta, started_at_ms).to_string()
+fn format_live_inflight_json(req_id: &str, meta: &InflightMeta, updated_at_ms: u64) -> String {
+    let started_at_ms = if meta.started_at_ms == 0 {
+        updated_at_ms
+    } else {
+        meta.started_at_ms
+    };
+    let mut row = live_inflight_row(req_id, meta, started_at_ms);
+    row["updated_at"] = serde_json::json!(updated_at_ms);
+    row.to_string()
 }
 
 fn schedule_stale_finishes(
@@ -1085,7 +1092,7 @@ impl GatewayLogSink {
             let req_key = cache.redis_key(&format!("{LIVE_REQ_KEY_PREFIX}{req_id}"));
             match op {
                 LiveInflightOp::Start {
-                    started_at_ms,
+                    updated_at_ms,
                     payload_json,
                     session_key,
                 } => {
@@ -1095,7 +1102,7 @@ impl GatewayLogSink {
                         .arg(&payload_json);
                     pipe.cmd("ZADD")
                         .arg(&inflight_zset)
-                        .arg(started_at_ms)
+                        .arg(updated_at_ms)
                         .arg(&req_id);
                     let incremented_sess = if !already_incremented_sessions.contains(&req_id) {
                         if let Some(ref sk) = session_key {
@@ -1360,7 +1367,7 @@ impl GatewayLogSink {
             let req_key = cache.redis_key(&format!("{LIVE_REQ_KEY_PREFIX}{req_id}"));
             match op {
                 LiveInflightOp::Start {
-                    started_at_ms,
+                    updated_at_ms,
                     payload_json,
                     session_key,
                 } => {
@@ -1373,7 +1380,7 @@ impl GatewayLogSink {
                         cache_pipe
                             .cmd("ZADD")
                             .arg(&inflight_zset)
-                            .arg(started_at_ms)
+                            .arg(updated_at_ms)
                             .arg(&req_id);
                         has_cache_start = true;
                         cache_has_cmds = true;
@@ -2094,12 +2101,10 @@ impl LogSink for GatewayLogSink {
             return;
         }
         if self.cache.is_some() {
-            let started_at_ms = if meta.started_at_ms > 0 {
-                meta.started_at_ms
-            } else {
-                current_time_ms()
-            };
-            let payload_json = format_live_inflight_json(req_id, meta, started_at_ms);
+            // Redis orphan pruning uses the last update; duration and pagination
+            // keep using the original start time carried in the payload.
+            let updated_at_ms = current_time_ms();
+            let payload_json = format_live_inflight_json(req_id, meta, updated_at_ms);
             let session_key = normalize_session_key(meta.session_id.as_deref());
             let should_wake = {
                 let mut state = self.live_sync.lock();
@@ -2108,7 +2113,7 @@ impl LogSink for GatewayLogSink {
                 state.pending.insert(
                     req_id.to_string(),
                     LiveInflightOp::Start {
-                        started_at_ms,
+                        updated_at_ms,
                         payload_json,
                         session_key,
                     },

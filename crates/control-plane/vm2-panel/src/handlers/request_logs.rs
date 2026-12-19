@@ -1178,7 +1178,7 @@ async fn plan_export(d: &UsageDeps, filters: &Map<String, Value>) -> Result<Expo
         }
     };
     let view = d.store.usage_logs_view(Some(d.muted()));
-    let (sessions, _, _) = super::logs::session_context(d, &view, filters, 0, d.store.now_ms())
+    let (sessions, _, _) = super::logs::session_context(d, &view, filters, false, d.store.now_ms())
         .await
         .map_err(|e| e.to_string())?;
     let b = build_filter(filters, &d.muted(), false, &sessions);

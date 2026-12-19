@@ -218,6 +218,7 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
                         &tx_watch,
                         &mut lease_heartbeat,
                         || {
+                            inflight_guard.refresh();
                             let _ = hb_engine.heartbeat(HeartbeatRequest {
                                 controller_epoch: CompactString::default(),
                                 lease_ids: vec![lease_guard.lease_id().clone()],
@@ -751,6 +752,7 @@ struct CodexCancelDrainCtx<'a> {
     debug_resp_tap: &'a mut Option<DebugResponseCapture>,
     tx: &'a mpsc::Sender<Bytes>,
     lease_heartbeat: &'a mut tokio::time::Interval,
+    inflight_guard: &'a UnifiedInflightGuard,
     hb_engine: &'a SchedulerEngine,
     lease_id: &'a CompactString,
 }
@@ -845,6 +847,7 @@ async fn drain_codex_on_cancel(ctx: CodexCancelDrainCtx<'_>, mut forward_to_down
 
         match ev {
             DrainEvent::Heartbeat => {
+                ctx.inflight_guard.refresh();
                 let _ = ctx.hb_engine.heartbeat(HeartbeatRequest {
                     controller_epoch: CompactString::default(),
                     lease_ids: vec![ctx.lease_id.clone()],
@@ -1242,6 +1245,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                         debug_resp_tap: &mut debug_resp_tap,
                         tx: &tx,
                         lease_heartbeat: &mut lease_heartbeat,
+                        inflight_guard: &inflight_guard,
                         hb_engine: hb_engine.as_ref(),
                         lease_id: lease_guard.lease_id(),
                     },
@@ -1313,6 +1317,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                     &tx,
                     &mut lease_heartbeat,
                     || {
+                        inflight_guard.refresh();
                         let _ = hb_engine.heartbeat(HeartbeatRequest {
                             controller_epoch: CompactString::default(),
                             lease_ids: vec![lease_guard.lease_id().clone()],
@@ -1356,6 +1361,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                             debug_resp_tap: &mut debug_resp_tap,
                             tx: &tx,
                             lease_heartbeat: &mut lease_heartbeat,
+                            inflight_guard: &inflight_guard,
                             hb_engine: hb_engine.as_ref(),
                             lease_id: lease_guard.lease_id(),
                         },
@@ -1516,6 +1522,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                                         debug_resp_tap: &mut debug_resp_tap,
                                         tx: &tx,
                                         lease_heartbeat: &mut lease_heartbeat,
+                                        inflight_guard: &inflight_guard,
                                         hb_engine: hb_engine.as_ref(),
                                         lease_id: lease_guard.lease_id(),
                                     },

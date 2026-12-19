@@ -6,7 +6,7 @@
  *
  * Key layout (under cacheClient keyPrefix, default `vm2api:`):
  * - `live:req:{id}`             String JSON (TTL 300s) — in-flight request snapshot + `_live`
- * - `live:inflight`             ZSET (score = started_at ms, member = requestId)
+ * - `live:inflight`             ZSET (score = updated_at ms, member = requestId)
  * - `live:sess:conc:{session}`  String counter (INCR / atomic DECR->DEL when <=0, TTL 600s)
  * - `live:recent`               ZSET (score = completed_at ms, member = requestId, periodically trimmed to 2000)
  * - `live:recent:req:{id}`      String JSON (TTL 15s) — bridges 200ms async write-behind flush window
@@ -28,6 +28,7 @@ const RECENT_ZSET = 'live:recent'
 const RECENT_REQ_PREFIX = 'live:recent:req:'
 
 const DEFAULT_REQ_TTL_MS = 300_000
+const MAX_REQ_TTL_MS = 3_600_000
 const DEFAULT_RECENT_TTL_MS = 15_000
 const DEFAULT_RECENT_MAX_ENTRIES = 2_000
 const DEFAULT_MAX_LOCAL_INFLIGHT = 15_000
@@ -218,6 +219,11 @@ function buildLivePayload(entry) {
   }
 }
 
+function lastActivity(entry) {
+  // Redis readers can still see payloads from gateways predating updated_at.
+  return Number(entry.updated_at) || Number(entry.started_at ?? entry._live?.started_at) || 0
+}
+
 function formatInflightEntry(raw, now) {
   if (!raw || typeof raw !== 'object') return null
   const live = buildLivePayload(raw)
@@ -282,7 +288,7 @@ export class LiveLogCache {
   ) {
     this.cache = cacheClient
     this.stateCache = stateClient || cacheClient
-    this.reqTtlMs = Math.max(5_000, Number(reqTtlMs) || DEFAULT_REQ_TTL_MS)
+    this.reqTtlMs = Math.min(MAX_REQ_TTL_MS, Math.max(5_000, Number(reqTtlMs) || DEFAULT_REQ_TTL_MS))
     this.recentTtlMs = Math.max(1_000, Number(recentTtlMs) || DEFAULT_RECENT_TTL_MS)
     this.recentMaxEntries = Math.max(10, Number(recentMaxEntries) || DEFAULT_RECENT_MAX_ENTRIES)
     this.maxLocalInflight = Math.max(64, Number(maxLocalInflight) || DEFAULT_MAX_LOCAL_INFLIGHT)
@@ -310,7 +316,7 @@ export class LiveLogCache {
 
     /** In-flight requests started by this process (also serves as bounded local fallback). */
     this._localInflight = new Map() // requestId -> normalized entry
-    this._lastInflightStartedAt = -Infinity
+    this._lastInflightUpdate = -Infinity
     this._inflightOrderDirty = false
     /** Completed recent requests for fallback when Redis is unavailable. */
     this._localRecent = new Map() // requestId -> { entry, completedAt }
@@ -378,35 +384,43 @@ export class LiveLogCache {
     }
   }
 
+  _trackInflight(id, entry) {
+    const updated = lastActivity(entry)
+    if (updated < this._lastInflightUpdate) this._inflightOrderDirty = true
+    else this._lastInflightUpdate = updated
+    // Reinsert on heartbeat to preserve the expiry-ordered fast path.
+    this._localInflight.delete(id)
+    this._localInflight.set(id, entry)
+  }
+
   _pruneLocalInflight(maxAgeMs = this.reqTtlMs, now = Date.now()) {
     const cutoff = now - maxAgeMs
     if (!this._inflightOrderDirty) {
-      // Map insertion order follows monotonic `started_at`, so break on the first
+      // Map insertion order follows monotonic `updated_at`, so break on the first
       // non-expired entry: O(expired).
       for (const [id, entry] of this._localInflight) {
-        const started = Number(entry.started_at) || 0
-        if (started >= cutoff) break
+        if (lastActivity(entry) >= cutoff) break
         this._localInflight.delete(id)
         if (entry._sessionKey) this._decrLocalSessionConc(entry._sessionKey)
       }
     } else {
-      // Out-of-order `started_at` or wall-clock step-back detected: scan full Map
+      // Out-of-order updates or wall-clock step-back detected: scan full Map
       // so expired entries behind fresher ones are never stranded, and reset the
       // dirty flag once remaining entries are monotonic again.
-      let prevStarted = -Infinity
+      let prevUpdated = -Infinity
       let stillDirty = false
       for (const [id, entry] of this._localInflight) {
-        const started = Number(entry.started_at) || 0
-        if (started < cutoff) {
+        const updated = lastActivity(entry)
+        if (updated < cutoff) {
           this._localInflight.delete(id)
           if (entry._sessionKey) this._decrLocalSessionConc(entry._sessionKey)
           continue
         }
-        if (started < prevStarted) stillDirty = true
-        else prevStarted = started
+        if (updated < prevUpdated) stillDirty = true
+        else prevUpdated = updated
       }
       this._inflightOrderDirty = stillDirty
-      this._lastInflightStartedAt = prevStarted
+      this._lastInflightUpdate = prevUpdated
     }
     while (this._localInflight.size > this.maxLocalInflight) {
       const oldest = this._localInflight.keys().next().value
@@ -417,7 +431,7 @@ export class LiveLogCache {
     }
     if (this._localInflight.size === 0) {
       this._inflightOrderDirty = false
-      this._lastInflightStartedAt = -Infinity
+      this._lastInflightUpdate = -Infinity
     }
   }
 
@@ -600,7 +614,7 @@ export class LiveLogCache {
             const reqKey = this.cache.redisKey(`${REQ_PREFIX}${op.id}`)
             const serialized = JSON.stringify(formatInflightEntry(current, op.startedAt))
             pipe.set(reqKey, serialized, 'PX', this.reqTtlMs)
-            pipe.zadd(inflightKey, op.startedAt, op.id)
+            pipe.zadd(inflightKey, lastActivity(current), op.id)
             hasInflightWrite = true
             queuedCommands += 2
           } else if (op.kind === 'phase') {
@@ -610,7 +624,9 @@ export class LiveLogCache {
             const reqKey = this.cache.redisKey(`${REQ_PREFIX}${op.id}`)
             const payload = JSON.stringify(formatInflightEntry(current, now))
             pipe.set(reqKey, payload, 'PX', this.reqTtlMs)
-            queuedCommands += 1
+            pipe.zadd(inflightKey, lastActivity(current), op.id)
+            hasInflightWrite = true
+            queuedCommands += 2
           } else if (op.kind === 'finish_unflushed') {
             if (op.sampled && op.recentEntry) {
               const recentReqKey = this.cache.redisKey(`${RECENT_REQ_PREFIX}${op.id}`)
@@ -773,7 +789,7 @@ export class LiveLogCache {
             const reqKey = this.cache.redisKey(`${REQ_PREFIX}${op.id}`)
             const serialized = JSON.stringify(formatInflightEntry(current, op.startedAt))
             pipe.set(reqKey, serialized, 'PX', this.reqTtlMs)
-            pipe.zadd(inflightKey, op.startedAt, op.id)
+            pipe.zadd(inflightKey, lastActivity(current), op.id)
             hasInflightWrite = true
             queuedCommands += 2
           }
@@ -792,7 +808,9 @@ export class LiveLogCache {
           const reqKey = this.cache.redisKey(`${REQ_PREFIX}${op.id}`)
           const payload = JSON.stringify(formatInflightEntry(current, now))
           pipe.set(reqKey, payload, 'PX', this.reqTtlMs)
-          queuedCommands += 1
+          pipe.zadd(inflightKey, lastActivity(current), op.id)
+          hasInflightWrite = true
+          queuedCommands += 2
         } else if (op.kind === 'finish_unflushed') {
           // Request started and finished within the same 50ms micro-batch: skip
           // inflight ZADD/ZREM & sess INCR/DECR churn; only persist recent bridge.
@@ -959,6 +977,7 @@ export class LiveLogCache {
       vm_owner_user_id: entry.vm_owner_user_id ?? null,
       api_key_id: entry.api_key_id ?? null,
       started_at: startedAt,
+      updated_at: Math.min(now, Number(entry.updated_at) || startedAt),
       created_at: entry.created_at || new Date(startedAt).toISOString(),
       vm_id: live.vm_id,
       account_id: live.account_id,
@@ -975,13 +994,7 @@ export class LiveLogCache {
 
     // Track locally (used for coalescing + Fail-Open fallback)
     const existedLocally = this._localInflight.has(id)
-    if (startedAt < this._lastInflightStartedAt) {
-      this._inflightOrderDirty = true
-    } else {
-      this._lastInflightStartedAt = startedAt
-    }
-    this._localInflight.delete(id)
-    this._localInflight.set(id, stored)
+    this._trackInflight(id, stored)
     if (sessionKey && !existedLocally) {
       this._localSessionConc.set(sessionKey, (this._localSessionConc.get(sessionKey) || 0) + 1)
     }
@@ -1006,7 +1019,7 @@ export class LiveLogCache {
    * Non-blocking phase/attempt/TTFT update coalesced into the 50ms micro-batch pipeline.
    * Automatically skips `live:req:*` Redis writes when `highConcurrencyMode` is active.
    */
-  updatePhase(requestId, patch = {}) {
+  updatePhase(requestId, patch = {}, heartbeat = false) {
     if (!requestId || !patch || typeof patch !== 'object') return
     const id = String(requestId)
     if (this._finishedGuard.has(id)) return
@@ -1043,6 +1056,7 @@ export class LiveLogCache {
         patch.vm_owner_user_id !== undefined ? patch.vm_owner_user_id : (existing.vm_owner_user_id ?? null),
       api_key_id: patch.api_key_id !== undefined ? patch.api_key_id : (existing.api_key_id ?? null),
       started_at: existing.started_at,
+      updated_at: Date.now(),
       vm_id: nextLive.vm_id,
       account_id: nextLive.account_id,
       attempt_count: nextLive.attempt_count,
@@ -1055,10 +1069,10 @@ export class LiveLogCache {
       _redisSampled: existing._redisSampled,
       _stateConcFlushed: existing._stateConcFlushed,
     }
-    this._localInflight.set(id, next)
+    this._trackInflight(id, next)
 
     if (!this.cache?.hasRedis) return
-    if (this.isHighConcurrencyMode() || existing._redisSampled === false) {
+    if ((!heartbeat && this.isHighConcurrencyMode()) || existing._redisSampled === false) {
       this._stats.skippedPhaseWrites += 1
       return
     }
@@ -1189,7 +1203,7 @@ export class LiveLogCache {
       const pipe = this.cache.redis.pipeline()
       let idx = 0
       if (shouldPrune) {
-        pipe.zremrangebyscore(inflightKey, '-inf', inflightCutoff)
+        pipe.zremrangebyscore(inflightKey, '-inf', inflightCutoff - 1)
         idx += 1
       }
       const inflightIdx = idx
@@ -1227,28 +1241,19 @@ export class LiveLogCache {
       const inflightItems = []
       const recentItems = []
 
-      const orphanInflightIds = []
+      // Leave orphan removal to score-based pruning. A blind ZREM after MGET
+      // can undo a concurrent heartbeat that recreated the payload.
       for (let i = 0; i < inflightIds.length; i += 1) {
         const raw = rawValues[i]
-        if (!raw) {
-          orphanInflightIds.push(inflightIds[i])
-          continue
-        }
+        if (!raw) continue
         try {
           const parsed = JSON.parse(raw)
-          const started = Number(parsed.started_at ?? parsed._live?.started_at) || 0
-          if (started < inflightCutoff) {
-            orphanInflightIds.push(inflightIds[i])
-            continue
-          }
+          if (lastActivity(parsed) < inflightCutoff) continue
           const formatted = formatInflightEntry(parsed, now)
           if (formatted) inflightItems.push(formatted)
         } catch {
-          orphanInflightIds.push(inflightIds[i])
+          this.cache.l2Errors += 1
         }
-      }
-      if (orphanInflightIds.length) {
-        this.cache.redis.zrem(inflightKey, ...orphanInflightIds).catch(() => {})
       }
 
       const offset = inflightIds.length
@@ -1288,7 +1293,7 @@ export class LiveLogCache {
     const cap = sessionScan
       ? this.maxLocalInflight + this.recentMaxEntries
       : Math.max(1, Math.min(500, Number(limit) || 50))
-    const ageLimit = Math.max(1_000, Number(maxAgeMs) || this.reqTtlMs)
+    const ageLimit = Math.min(MAX_REQ_TTL_MS, Math.max(1_000, Number(maxAgeMs) || this.reqTtlMs))
     const ownerFilter = ownerUserId != null && ownerUserId !== '' ? String(ownerUserId).trim() || null : null
     const ownerKeySet =
       ownerKeyIds instanceof Set
@@ -1347,7 +1352,7 @@ export class LiveLogCache {
       this._pruneLocalInflight(ageLimit, now)
       inflightItems = [...(inflightItems || [])]
       for (const entry of this._localInflight.values()) {
-        if (now - (Number(entry.started_at) || 0) <= ageLimit) {
+        if (now - lastActivity(entry) <= ageLimit) {
           const formatted = formatInflightEntry(entry, now)
           if (formatted) inflightItems.push(formatted)
         }
@@ -1384,7 +1389,7 @@ export class LiveLogCache {
     // Deduplicate by request_id (recent completed wins over in-flight on race)
     const byId = new Map()
     for (const item of inflightItems) {
-      if (!matchesOwner(item)) continue
+      if (lastActivity(item) < now - ageLimit || !matchesOwner(item)) continue
       byId.set(item.request_id, item)
     }
     for (const item of recentItems || []) {
@@ -1403,7 +1408,7 @@ export class LiveLogCache {
 
   /** Total currently in-flight requests (after pruning timed-out orphans). */
   async getInflightCount({ maxAgeMs = this.reqTtlMs, now = Date.now() } = {}) {
-    const ageLimit = Math.max(1_000, Number(maxAgeMs) || this.reqTtlMs)
+    const ageLimit = Math.min(MAX_REQ_TTL_MS, Math.max(1_000, Number(maxAgeMs) || this.reqTtlMs))
     if (this.cache?.hasRedis && this._pendingOps.size > 0) {
       await this.flushPending()
     }
@@ -1411,7 +1416,7 @@ export class LiveLogCache {
       try {
         const inflightKey = this.cache.redisKey(INFLIGHT_ZSET)
         const pipe = this.cache.redis.pipeline()
-        pipe.zremrangebyscore(inflightKey, '-inf', now - ageLimit)
+        pipe.zremrangebyscore(inflightKey, '-inf', now - ageLimit - 1)
         pipe.zcard(inflightKey)
         const results = await pipe.exec()
         const [err, card] = results?.[1] || []
@@ -1471,7 +1476,7 @@ export class LiveLogCache {
     this._clearFlushTimer()
     this._pendingOps.clear()
     this._localInflight.clear()
-    this._lastInflightStartedAt = -Infinity
+    this._lastInflightUpdate = -Infinity
     this._inflightOrderDirty = false
     this._localRecent.clear()
     this._localSessionConc.clear()
