@@ -223,13 +223,17 @@ impl SchedulerEngine {
                 let (k, v) = (e.key(), e.value());
                 pool_filter.is_none_or(|p| *p == k.pool_id)
                     && v.pinned_node != *node_key
-                    && v.stand_in_node.as_ref() == Some(node_key)
+                    && (v.stand_in_node.as_ref() == Some(node_key)
+                        || v.model_gate_hint.as_ref() == Some(node_key))
             })
             .map(|e| e.key().clone())
             .collect();
         for k in stand_in_keys {
             let mut cleared_dto = None;
             if let Some(mut entry) = self.session_sticks.get_mut(&k) {
+                if entry.model_gate_hint.as_ref() == Some(node_key) {
+                    entry.model_gate_hint = None;
+                }
                 if entry.stand_in_node.as_ref() == Some(node_key) {
                     entry.stand_in_node = None;
                     entry.stood_in = false;
