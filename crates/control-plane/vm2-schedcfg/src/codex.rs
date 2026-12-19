@@ -411,6 +411,21 @@ pub fn build_codex_usage_view(input: Js<'_>, now: f64) -> Value {
     })
 }
 
+/// A persisted sample time: epoch milliseconds as a number or as a numeric string (older writers
+/// stringify epoch ms, which the restart seed parsed before #4635), or a date string. `None` for
+/// anything else, non-finite or not positive.
+pub fn codex_sample_time_ms(v: Option<&Value>) -> Option<i64> {
+    let ms = match v? {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => {
+            let t = s.trim();
+            t.parse::<f64>().ok().or_else(|| date_parse(t))
+        }
+        _ => None,
+    }?;
+    (ms.is_finite() && ms > 0.0).then_some(ms as i64)
+}
+
 /// When the 5h / 7d windows of a persisted reading (`codex.extra`, a runtime row's `extra`, a
 /// snapshot or a built view) were sampled. `None` when it has no window reading or no sample
 /// time: such a reading (a 429 that only left `codex_limited_until`, a credits-only patch) cannot
@@ -425,13 +440,7 @@ pub fn codex_window_reading_sampled_ms(reading: &Value, now: f64) -> Option<i64>
     if !has_window {
         return None;
     }
-    let at = path(Some(&view), &["snapshot", "updated_at"])?;
-    let ms = match at {
-        Value::Number(n) => n.as_f64(),
-        Value::String(s) => date_parse(s),
-        _ => None,
-    }?;
-    (ms.is_finite() && ms > 0.0).then_some(ms as i64)
+    codex_sample_time_ms(path(Some(&view), &["snapshot", "updated_at"]))
 }
 
 /// `codexUnifiedForUsageProbe(viewOrExtra)` (codex-usage.mjs:238): the account-shaped `unified` the
