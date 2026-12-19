@@ -9,7 +9,7 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
     ...actual,
     useQuery: (options: { queryKey: readonly unknown[] }) => {
       if (
-        options.queryKey[1] === 'usage-logs' &&
+        options.queryKey[1] === 'statistics' &&
         options.queryKey[2] === 'overview'
       ) {
         return {

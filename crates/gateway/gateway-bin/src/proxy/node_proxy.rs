@@ -61,6 +61,16 @@ pub(crate) async fn proxy_http_streaming(
     mut req: Request,
     inflight: InflightGuard,
 ) -> Response {
+    if let Err(resp) = super::image_key::check_credentials(
+        state,
+        req.headers(),
+        req.uri(),
+        super::KeyOperation::Other,
+    )
+    .await
+    {
+        return resp;
+    }
     state
         .route_ownership
         .observe_forward(req.method().as_str(), req.uri().path());
@@ -126,6 +136,16 @@ pub(super) async fn proxy_websocket_upgrade(
     mut req: Request,
     inflight: InflightGuard,
 ) -> Response {
+    if let Err(resp) = super::image_key::check_credentials(
+        state,
+        req.headers(),
+        req.uri(),
+        super::KeyOperation::Other,
+    )
+    .await
+    {
+        return resp;
+    }
     state
         .route_ownership
         .observe_forward("WS", req.uri().path());

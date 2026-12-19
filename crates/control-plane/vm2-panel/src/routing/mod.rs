@@ -286,7 +286,8 @@ impl RoutingRuntime {
             "quota": quota,
             "concurrency": or_obj(g("concurrency")),
             "tiers": config::normalize_tiers(g("tiers")),
-            "logging": or_obj(g("logging")),
+            "logging": config::present_logging(g("logging").unwrap_or(&Value::Null)),
+            "debug_body_chars_fallback": gateway_store::resolve_debug_body_chars(None),
             "pool": vm2_core::routing::normalize::normalize_pool_routing(g("pool")),
             "batch_group": vm2_core::routing::normalize::merge_batch_group_config(g("batch_group")),
             "failover": or_obj(g("failover")),
@@ -338,6 +339,11 @@ impl RoutingRuntime {
         self.persist(body).await.map(|_| ()).map_err(|b| b.message)
     }
 
+    async fn persist(&self, body: &Value) -> Result<Applied, Bad> {
+        let _turn = self.queue.lock().await;
+        self.persist_locked(body, self.current()).await
+    }
+
     /// `applyValidatedRoutingPatch(body)` → the 200 data or the rejection.
     pub async fn put(&self, mut body: Value) -> Result<Value, Rejected> {
         if let Some(c) = prop(Some(&body), "compatibility")
@@ -351,6 +357,7 @@ impl RoutingRuntime {
                 );
             }
         }
+        let _turn = self.queue.lock().await;
         let cur = self.current();
         let reject400 = |b: Bad| Rejected {
             status: 400,
@@ -389,11 +396,9 @@ impl RoutingRuntime {
             });
         }
         // `prepareInheritedInferenceEngine`: the engine is always `rust` (no switch to run).
-        let applied = match self.persist(&body).await {
+        let applied = match self.persist_locked(&body, cur).await {
             Ok(a) => a,
             Err(b) => {
-                // `restoreRoutingRuntime(previousRoutingConfig)` (panel-routes.mjs:2349).
-                self.restore(&cur).await;
                 let status = if b.code == "routing_persist_failed" {
                     503
                 } else {
@@ -431,42 +436,6 @@ impl RoutingRuntime {
         Ok(Value::Object(data))
     }
 
-    /// `restoreRoutingRuntime(previous)`: republish the previous document and re-apply every
-    /// live config holder from it.
-    async fn restore(&self, prev: &Arc<Value>) {
-        *self.doc.write() = prev.clone();
-        let r = prev.as_ref();
-        let g = |k: &str| r.get(k).cloned().unwrap_or(Value::Null);
-        self.hooks.health_probe(&g("health_probe"));
-        self.record("health_probe", g("health_probe"));
-        self.hooks.usage_probe(&g("usage_probe"));
-        self.record("usage_probe", g("usage_probe"));
-        let qcr =
-            config::normalize_quota_cooldown_revalidation(r.get("quota_cooldown_revalidation"));
-        self.hooks.quota_cooldown_revalidation(&qcr);
-        self.record("quota_cooldown_revalidation", qcr);
-        self.hooks.warmup(&g("warmup"));
-        self.record("warmup", g("warmup"));
-        self.hooks.crag_zombie_guard(&g("crag_zombie_guard"));
-        self.record("crag_zombie_guard", g("crag_zombie_guard"));
-        self.hooks.dead_slot_reap(&g("dead_slot_reap"));
-        self.record("dead_slot_reap", g("dead_slot_reap"));
-        if let Some(n) = &self.notify {
-            n.set_config(&g("notify"));
-        }
-        self.hooks.notify(&g("notify"));
-        self.record("notify", g("notify"));
-        if truthy(r.get("logging")) {
-            self.apply_logging(&g("logging"));
-        }
-        let pool_cfg = pool_scheduler_config(r);
-        self.hooks.scheduler_reload(r, &pool_cfg);
-        self.record("scheduler_reload", pool_cfg);
-        self.hooks.scheduler_telemetry();
-        let red = r.get("redaction").cloned().unwrap_or(Value::Null);
-        let _ = self.hooks.ensure_redaction(&red).await;
-    }
-
     /// `requestLog.setConfig({ mode, retainDays, debugRetainDays, maxMb, mutedErrorClasses })`.
     fn apply_logging(&self, l: &Value) {
         if let Some(u) = &self.usage {
@@ -493,12 +462,10 @@ impl RoutingRuntime {
         self.record("request_log", Value::Object(rec));
     }
 
-    /// `_persistRoutingPatchImpl(body)`, serialized like Node's `persistQueue`.
-    async fn persist(&self, body: &Value) -> Result<Applied, Bad> {
-        let _turn = self.queue.lock().await;
+    /// Both callers hold `queue` from the snapshot through publication and hot-apply.
+    async fn persist_locked(&self, body: &Value, cur: Arc<Value>) -> Result<Applied, Bad> {
         let b = Some(body);
         let bm = plain_object(b);
-        let cur = self.current();
         let c = Some(cur.as_ref());
         let sc = prop(b, "slot_capacity");
         if !is_nullish(sc) {
@@ -858,11 +825,8 @@ impl RoutingRuntime {
                 Value::Object(config::normalize_logging_config(&Value::Object(m))),
             );
         }
+        let touches_redaction = next_redaction.is_some();
         if let Some(r) = next_redaction {
-            self.hooks
-                .ensure_redaction(&r)
-                .await
-                .map_err(|(code, msg)| validate::bad(&code, msg))?;
             draft.insert("redaction".into(), r);
         }
         if let Some(scv) = sc.filter(|v| truthy(Some(v))) {
@@ -883,9 +847,31 @@ impl RoutingRuntime {
             std::fs::create_dir_all(dir)
                 .map_err(|e| validate::bad("routing_persist_failed", e.to_string()))?;
         }
-        let text = vm2_core::routing::serialize_routing(&next);
-        vm2_core::routing::atomic_write(&self.path, text.as_bytes(), 0o600)
-            .map_err(|e| validate::bad("routing_persist_failed", e.to_string()))?;
+        // Only the redaction helper can change before commit. Replaying other hooks on
+        // rejection would advance the routing version and override the startup log mode.
+        let write = async {
+            if touches_redaction {
+                self.hooks
+                    .ensure_redaction(&next["redaction"])
+                    .await
+                    .map_err(|(code, msg)| validate::bad(&code, msg))?;
+            }
+            let text = vm2_core::routing::serialize_routing(&next);
+            vm2_core::routing::atomic_write(&self.path, text.as_bytes(), 0o600)
+                .map_err(|e| validate::bad("routing_persist_failed", e.to_string()))
+        };
+        if let Err(err) = write.await {
+            if touches_redaction
+                && self
+                    .hooks
+                    .ensure_redaction(&cur["redaction"])
+                    .await
+                    .is_err()
+            {
+                tracing::warn!("failed to restore redaction after rejected routing save");
+            }
+            return Err(err);
+        }
         *self.doc.write() = Arc::new(next.clone());
         Ok(self
             .hot_apply(
@@ -1278,6 +1264,75 @@ fn present_inference(inf: Js<'_>) -> Value {
 mod tests {
     use super::*;
     use std::sync::Mutex as StdMutex;
+
+    #[tokio::test]
+    async fn rejected_put_never_refreshes_logging_or_reverts_a_queued_commit() {
+        let path = std::env::temp_dir().join(format!("vm2-log-queue-{}.json", std::process::id()));
+        let seed = json!({"logging":{"mode":"debug","debug_body_chars":50000}});
+        std::fs::write(&path, seed.to_string()).unwrap();
+        let rt = RoutingRuntime::load(path.clone(), Arc::new(NoRoutingHooks)).unwrap();
+        let invalid = json!({"slot_capacity":{"enabled":1}});
+        assert_eq!(rt.put(invalid.clone()).await.unwrap_err().status, 400);
+        // A request_log or scheduler_reload hook can override KIN_REQUEST_LOG_MODE=off.
+        assert!(rt.apply_log().is_empty());
+
+        // Poll both PUTs into the FIFO before releasing the lock.
+        let turn = rt.queue.lock().await;
+        let (saved, rejected, ()) = tokio::join!(biased;
+            rt.put(json!({"logging":{"debug_body_chars":null}})),
+            rt.put(invalid),
+            async { drop(turn) },
+        );
+        saved.unwrap();
+        assert_eq!(rejected.unwrap_err().status, 400);
+        assert_eq!(
+            rt.current()["logging"].get("debug_body_chars"),
+            Some(&Value::Null)
+        );
+        rt.put(json!({"slot_capacity":{"enabled":true}}))
+            .await
+            .unwrap();
+        let stored: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            stored["logging"].get("debug_body_chars"),
+            Some(&Value::Null)
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn debug_body_chars_round_trips_independently_of_retention() {
+        let path =
+            std::env::temp_dir().join(format!("vm2-debug-chars-{}.json", std::process::id()));
+        let rt = RoutingRuntime::new(
+            path.clone(),
+            json!({"logging":{"max_mb":128}}),
+            Arc::new(NoRoutingHooks),
+        );
+        rt.put(json!({"logging":{"debug_body_chars":500_000}}))
+            .await
+            .unwrap();
+        let stored = std::fs::read(&path).unwrap();
+        for invalid in [json!(999), json!(500_001), json!(1234.5), json!("50000")] {
+            let err = rt
+                .put(json!({"logging":{"debug_body_chars":invalid}}))
+                .await
+                .unwrap_err();
+            assert_eq!(err.status, 400);
+            assert_eq!(err.body["error"]["code"], "invalid_logging_config");
+            assert_eq!(std::fs::read(&path).unwrap(), stored);
+        }
+        let reloaded = RoutingRuntime::load(path.clone(), Arc::new(NoRoutingHooks)).unwrap();
+        let logging = &reloaded.view().await["data"]["logging"];
+        assert_eq!(logging["debug_body_chars"], 500_000);
+        assert_eq!(logging["max_mb"].as_f64(), Some(128.0));
+        reloaded
+            .put(json!({"logging":{"debug_body_chars":null}}))
+            .await
+            .unwrap();
+        assert!(reloaded.view().await["data"]["logging"]["debug_body_chars"].is_null());
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[tokio::test]
     async fn account_cap_round_trips_and_invalid_updates_leave_routing_untouched() {

@@ -19,6 +19,7 @@ compact_str.workspace = true
 dashmap.workspace = true
 deadpool-postgres.workspace = true
 flate2.workspace = true
+gateway-ir.workspace = true
 hex.workspace = true
 notify.workspace = true
 parking_lot.workspace = true

@@ -771,7 +771,7 @@ async fn api_key_auth_quota_cap_hit_flushes_immediately_and_invalidates_cache() 
     );
     assert!(
         cache
-            .get_l1_raw(&format!("apikey:auth:{key_hash}"))
+            .get_l1_raw(&format!("apikey:auth:v2:{key_hash}"))
             .is_some()
     );
 
@@ -832,7 +832,7 @@ async fn api_key_auth_quota_cap_hit_flushes_immediately_and_invalidates_cache() 
     // L1 entry was immediately invalidated on cap-hit!
     assert!(
         cache
-            .get_l1_raw(&format!("apikey:auth:{key_hash}"))
+            .get_l1_raw(&format!("apikey:auth:v2:{key_hash}"))
             .is_none()
     );
     assert_eq!(auth.pending_local_dirty_count(), 0);
@@ -984,7 +984,7 @@ async fn api_key_expiry_and_request_quota_overlay_and_cap_hit_enforcement() {
     assert_eq!(auth.pending_local_dirty_count(), 0);
     assert!(
         cache
-            .get_l1_raw(&format!("apikey:auth:{}", auth.hash_api_key(req_raw)))
+            .get_l1_raw(&format!("apikey:auth:v2:{}", auth.hash_api_key(req_raw)))
             .is_none()
     );
 
@@ -1906,7 +1906,7 @@ async fn circuit_breaker_fail_open_remote_invalidation_and_health_stats() {
     let remote_payload = serde_json::json!({
         "origin": "node-control-1",
         "prefixes": ["apikey:"],
-        "keys": [format!("apikey:auth:{key_hash}")],
+        "keys": [format!("apikey:auth:v2:{key_hash}")],
         "epochs": {"apikey:": 5},
     })
     .to_string();
@@ -2780,7 +2780,7 @@ async fn live_dual_redis_isolation_and_single_redis_fallback_integration() {
     assert_eq!(rec.id.as_str(), "k_dual");
     let auth_rkey = cache
         .resolve_redis_key(
-            &format!("apikey:auth:{key_hash}"),
+            &format!("apikey:auth:v2:{key_hash}"),
             &["apikey:", "apikey:auth:"],
         )
         .await;

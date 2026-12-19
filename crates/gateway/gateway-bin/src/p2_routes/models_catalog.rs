@@ -940,6 +940,60 @@ pub(super) fn build_api_endpoints_catalog(
     out
 }
 
+/// PR1 exposes only canonical authorized identities. No fallback to the general catalogs.
+pub(crate) fn image_models_response(key: &ApiKeyAuthRecord, uri: &Uri) -> Response {
+    use gateway_ir::{IMAGE_MODELS, ImageProvider, resolve_image_model};
+    let Some((route, single)) = parse_models_route(uri.path()) else {
+        return crate::proxy::image_forbidden();
+    };
+    let google_only = matches!(
+        route,
+        ModelsEndpointRoute::ListGeminiV1Beta | ModelsEndpointRoute::Single { v1beta: true }
+    );
+    let mut models = IMAGE_MODELS.iter().filter(|spec| {
+        (!google_only || spec.provider == ImageProvider::Google)
+            && key
+                .allowed_models
+                .iter()
+                .any(|id| resolve_image_model(id) == Some(*spec))
+    });
+    let render = |spec: &gateway_ir::ImageModelSpec| {
+        if google_only {
+            json!({"name": format!("models/{}", spec.id), "displayName": spec.display_name, "supportedGenerationMethods": []})
+        } else {
+            let provider = match spec.provider {
+                ImageProvider::Openai => "openai",
+                ImageProvider::Google => "google",
+            };
+            json!({"id":spec.id, "object":"model", "owned_by":provider, "created":0})
+        }
+    };
+    let (status, body) = if let Some(id) = single {
+        let requested = resolve_image_model(&id);
+        match models.find(|spec| Some(*spec) == requested) {
+            Some(spec) => (StatusCode::OK, render(spec)),
+            None => (
+                StatusCode::NOT_FOUND,
+                json!({"error":{"code":"model_not_found", "message":"Model not found"}}),
+            ),
+        }
+    } else {
+        let items: Vec<_> = models.map(render).collect();
+        let body = if google_only {
+            json!({"models":items})
+        } else {
+            json!({"object":"list", "data":items})
+        };
+        (StatusCode::OK, body)
+    };
+    (
+        status,
+        [(http::header::CACHE_CONTROL, "private, no-store")],
+        Json(body),
+    )
+        .into_response()
+}
+
 pub async fn handle_models_route(
     state: &GatewayHttpState,
     dp: &GatewayDataPlane,

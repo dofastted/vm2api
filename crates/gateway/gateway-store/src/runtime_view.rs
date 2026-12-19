@@ -618,14 +618,13 @@ impl RuntimeViewInner {
     }
 
     fn reload_routing_inner(&self, force: bool) {
+        // A watcher that read the previous file must not publish it after a panel save.
+        let mut previous = self.routing_sig.lock();
         let Some(sig) = FileStatSig::from_path(&self.routing_file) else {
             return;
         };
-        if !force {
-            let prev = self.routing_sig.lock();
-            if *prev == Some(sig) {
-                return;
-            }
+        if !force && *previous == Some(sig) {
+            return;
         }
         let Ok(raw_text) = fs::read_to_string(&self.routing_file) else {
             return;
@@ -634,7 +633,7 @@ impl RuntimeViewInner {
             return;
         };
         let version = self.routing_version.fetch_add(1, Ordering::AcqRel) + 1;
-        *self.routing_sig.lock() = Some(sig);
+        *previous = Some(sig);
         let inherited_dataplane_changed = inherited_kernel_dataplane(&self.routing.load().raw)
             != inherited_kernel_dataplane(&parsed);
         self.routing.store(Arc::new(RoutingSnapshot {
@@ -642,6 +641,7 @@ impl RuntimeViewInner {
             loaded_at_ms: current_time_ms(),
             raw: parsed,
         }));
+        drop(previous);
         if inherited_dataplane_changed {
             // VM records that omit `dataplane` inherit `routing.inference.dataplane`: re-parse them.
             self.vm_sigs.clear();

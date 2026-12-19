@@ -959,6 +959,9 @@ pub(super) async fn acquire_action_conc_and_recheck_quota(
             ));
         }
     };
+    if !crate::proxy::authorize_key_operation(&fresh, crate::proxy::KeyOperation::Other) {
+        return Err(crate::proxy::image_forbidden());
+    }
     let now_ms = current_time_ms();
     match check_api_key_quota(&fresh, now_ms) {
         QuotaCheckVerdict::Allowed => Ok((permit, fresh)),
