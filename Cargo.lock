@@ -4287,6 +4287,7 @@ dependencies = [
  "futures-util",
  "gateway-ir",
  "gateway-sanitize",
+ "gateway-store",
  "getrandom 0.2.17",
  "hex",
  "hmac 0.12.1",

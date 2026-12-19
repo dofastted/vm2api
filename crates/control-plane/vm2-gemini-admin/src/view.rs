@@ -775,20 +775,26 @@ pub fn index_billing(billing: Option<&Value>, env_ids: &[String]) -> (Rows, Rows
     let Some(b) = billing else {
         return (by_env, lifetime);
     };
+    // Position of each key in the ordered rows: one lookup per billing row instead of a scan.
+    let mut at: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     if let Some(list) = b.get("lifetime_accounts").and_then(Value::as_array) {
         for row in list {
             if let Some(id) = row.get("account_id").filter(|v| !v.is_null()) {
                 let key = jsv::to_js_string(id);
-                match lifetime.iter_mut().find(|(k, _)| *k == key) {
-                    Some(slot) => slot.1 = row.clone(),
-                    None => lifetime.push((key, row.clone())),
+                match at.get(&key) {
+                    Some(&i) => lifetime[i].1 = row.clone(),
+                    None => {
+                        at.insert(key.clone(), lifetime.len());
+                        lifetime.push((key, row.clone()));
+                    }
                 }
             }
         }
     }
-    let known: Vec<String> = env_ids
+    at.clear();
+    let known: std::collections::HashSet<&str> = env_ids
         .iter()
-        .map(|x| trim(x).to_owned())
+        .map(|x| trim(x))
         .filter(|x| !x.is_empty())
         .collect();
     if let Some(list) = b.get("accounts").and_then(Value::as_array) {
@@ -803,7 +809,7 @@ pub fn index_billing(billing: Option<&Value>, env_ids: &[String]) -> (Rows, Rows
             }
             let env_id = if let Some(rest) = vm_id.strip_prefix("gemini:") {
                 trim(rest).to_owned()
-            } else if known.iter().any(|k| k == vm_id) {
+            } else if known.contains(vm_id) {
                 vm_id.to_owned()
             } else {
                 String::new()
@@ -811,10 +817,14 @@ pub fn index_billing(billing: Option<&Value>, env_ids: &[String]) -> (Rows, Rows
             if env_id.is_empty() {
                 continue;
             }
-            match by_env.iter_mut().find(|(k, _)| *k == env_id) {
-                Some(slot) => slot.1 = merge_billing_rows(Some(&slot.1), row, &env_id),
+            match at.get(&env_id) {
+                Some(&i) => {
+                    let slot = &mut by_env[i];
+                    slot.1 = merge_billing_rows(Some(&slot.1), row, &env_id);
+                }
                 None => {
                     let merged = merge_billing_rows(None, row, &env_id);
+                    at.insert(env_id.clone(), by_env.len());
                     by_env.push((env_id, merged));
                 }
             }

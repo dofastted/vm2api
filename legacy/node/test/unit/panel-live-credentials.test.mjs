@@ -129,6 +129,17 @@ test('live collect reads slot credentials.json when vm.json TTL is stale', async
   const mirrored = JSON.parse(fs.readFileSync(path.join(vms, 'vm-06.json'), 'utf8'))
   assert.ok(Number(mirrored.claude.expires_at) > Date.now() / 1000 - 10)
   assert.ok(!JSON.stringify(mirrored).includes('test-access'))
+  // A stopped slot skips kernel UDS health probing, but still reads its local credential file
+  // fallback so latest credential expiry stays visible in the panel.
+  const stopped = await collectLivePanelCredentials(project, [{ id: 'vm-06', status: 'stopped' }], {
+    cacheMs: 0,
+    mirror: false,
+  })
+  const stoppedCred = stopped.get('vm-06')
+  assert.ok(stoppedCred)
+  assert.equal(stoppedCred.has_access, true)
+  assert.equal(stoppedCred.source, 'slot-credentials')
+  assert.ok(stoppedCred.expires_at >= freshMs - 1000)
 })
 
 test('per-VM live credential cache isolates single-VM cacheMs=0 refresh and mirror=false skips disk write', async () => {
