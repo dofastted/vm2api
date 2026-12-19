@@ -984,6 +984,16 @@
   },
   {
    "method": "GET",
+   "path": "/api/panel/usage-logs/stream",
+   "aliases": [],
+   "group": "panel",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "GET",
    "path": "/api/panel/usage-logs/summary",
    "aliases": [],
    "group": "panel",

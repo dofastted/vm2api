@@ -8,13 +8,13 @@ use crate::models::{
 };
 use crate::observability::{
     LIVE_RECENT_MAX_ENTRIES, LIVE_RECENT_REQ_PREFIX, LIVE_RECENT_TRIM_INTERVAL_MS,
-    LIVE_RECENT_TTL_MS, LIVE_RECENT_ZSET_KEY, live_recent_row,
+    LIVE_RECENT_TTL_MS, LIVE_RECENT_ZSET_KEY, live_recent_row, live_recent_row_with_mode,
 };
 use crate::traits::LogSink;
 use async_trait::async_trait;
 use compact_str::CompactString;
 use dashmap::DashMap;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -658,20 +658,21 @@ fn prepare_usage_batch(items: Vec<UsageLogRow>) -> Vec<UsageLogRow> {
     out
 }
 
-fn prepare_debug_batch(
-    items: Vec<RequestDebugRow>,
-    max_debug_bytes: usize,
-) -> Vec<RequestDebugRow> {
-    let mut by_req: BTreeMap<String, RequestDebugRow> = BTreeMap::new();
+fn prepare_debug_batch(items: Vec<QueuedDebugRow>, max_debug_bytes: usize) -> Vec<QueuedDebugRow> {
+    let mut by_req: BTreeMap<String, QueuedDebugRow> = BTreeMap::new();
     for mut item in items {
-        item.request_id = strip_nul(&item.request_id);
-        item.ts = if item.ts.is_empty() {
+        item.row.request_id = strip_nul(&item.row.request_id);
+        item.row.ts = if item.row.ts.is_empty() {
             now_iso()
         } else {
-            strip_nul(&item.ts)
+            strip_nul(&item.row.ts)
         };
-        item.record_json = truncate_debug_record_json(&item.record_json, max_debug_bytes);
-        by_req.insert(item.request_id.clone(), item);
+        item.row.record_json = truncate_debug_record_json(&item.row.record_json, max_debug_bytes);
+        let key = item.row.request_id.clone();
+        if let Some(prev) = by_req.get(&key) {
+            item.notify_parent = item.notify_parent || prev.notify_parent;
+        }
+        by_req.insert(key, item);
     }
     by_req.into_values().collect()
 }
@@ -720,10 +721,17 @@ struct PendingToolContinuationMerge {
     continuation: ToolContinuationRecord,
 }
 
+struct QueuedDebugRow {
+    row: RequestDebugRow,
+    /// Set when a queued `merge_tool_continuation` wrote or updated this debug row so committing
+    /// it in a later batch still notifies observers of the parent `request_id`.
+    notify_parent: bool,
+}
+
 struct Queues {
     usage: VecDeque<UsageLogRow>,
     attempts: VecDeque<RequestAttemptRow>,
-    debug: VecDeque<RequestDebugRow>,
+    debug: VecDeque<QueuedDebugRow>,
     merges: VecDeque<PendingToolContinuationMerge>,
 }
 
@@ -733,6 +741,39 @@ impl Queues {
     }
 }
 
+/// Batch of request IDs (and primary-key `row_ids` for rows committed with `request_id IS NULL`)
+/// confirmed committed to PostgreSQL in a single `COMMIT`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommittedLogBatch {
+    pub request_ids: Vec<String>,
+    pub row_ids: Vec<String>,
+    pub committed_at_ms: u64,
+}
+
+/// Non-blocking local live-request lifecycle event emitted by [`GatewayLogSink`].
+#[derive(Clone, Debug)]
+pub enum LocalLogLifecycleEvent {
+    Inflight {
+        request_id: String,
+        meta: InflightMeta,
+        started_at_ms: u64,
+        entry_json: String,
+    },
+    ClearInflight {
+        request_id: String,
+    },
+    LiveRecentOnly {
+        request_id: String,
+        completed_at_ms: u64,
+        payload_json: String,
+    },
+}
+
+pub type LogCommitObserver = Arc<dyn Fn(CommittedLogBatch) + Send + Sync>;
+pub type LogLifecycleObserver = Arc<dyn Fn(LocalLogLifecycleEvent) + Send + Sync>;
+
+const REDIS_HINT_CHANNEL_CAP: usize = 256;
+
 struct Counters {
     flushed_usage: AtomicUsize,
     flushed_attempts: AtomicUsize,
@@ -741,6 +782,7 @@ struct Counters {
     dropped_attempts: AtomicUsize,
     dropped_debug: AtomicUsize,
     live_recent_enqueued: AtomicUsize,
+    redis_hint_dropped: AtomicUsize,
     errors: AtomicUsize,
 }
 
@@ -754,6 +796,7 @@ impl Default for Counters {
             dropped_attempts: AtomicUsize::new(0),
             dropped_debug: AtomicUsize::new(0),
             live_recent_enqueued: AtomicUsize::new(0),
+            redis_hint_dropped: AtomicUsize::new(0),
             errors: AtomicUsize::new(0),
         }
     }
@@ -767,11 +810,12 @@ enum LiveInflightOp {
     },
     Finish {
         session_key: Option<String>,
-        recent: Option<(u64, String)>,
+        recent: Option<(u64, String, bool)>,
     },
     RecentOnly {
         completed_at_ms: u64,
         payload_json: String,
+        notify_hint: bool,
     },
 }
 
@@ -780,7 +824,7 @@ struct LiveSyncState {
     pending: HashMap<String, LiveInflightOp>,
     flushed_in_redis: HashSet<String>,
     flushed_sessions: HashMap<String, String>,
-    pending_recent: HashMap<String, (u64, String)>,
+    pending_recent: HashMap<String, (u64, String, bool)>,
     last_recent_trim_ms: u64,
     recent_writes_since_trim: usize,
 }
@@ -858,7 +902,7 @@ fn schedule_stale_finishes(
     inflight: &DashMap<CompactString, InflightMeta>,
     flushed_in_redis: &HashSet<String>,
     flushed_sessions: &HashMap<String, String>,
-    pending_recent: &mut HashMap<String, (u64, String)>,
+    pending_recent: &mut HashMap<String, (u64, String, bool)>,
     target: &mut HashMap<String, LiveInflightOp>,
 ) {
     let mut stale_ids: HashSet<String> = flushed_in_redis
@@ -884,13 +928,19 @@ fn schedule_stale_finishes(
                 }
                 if existing_recent.is_none() {
                     *existing_recent = recent;
+                } else if let (Some((_, _, ex_hint)), Some((_, _, new_hint))) =
+                    (existing_recent.as_mut(), recent.as_ref())
+                {
+                    *ex_hint = *ex_hint || *new_hint;
                 }
             }
             Some(LiveInflightOp::RecentOnly {
                 completed_at_ms,
                 payload_json,
+                notify_hint,
             }) => {
-                let upgraded_recent = Some((*completed_at_ms, std::mem::take(payload_json)));
+                let upgraded_recent =
+                    Some((*completed_at_ms, std::mem::take(payload_json), *notify_hint));
                 target.insert(
                     id,
                     LiveInflightOp::Finish {
@@ -929,18 +979,40 @@ pub struct GatewayLogSink {
     inflight: DashMap<CompactString, InflightMeta>,
     pub panel_recent: OnceLock<PanelRecent>,
     live_sync: Mutex<LiveSyncState>,
-    live_wake: Notify,
+    live_wake: Arc<Notify>,
     live_flush_lock: tokio::sync::Mutex<()>,
+    commit_observers: RwLock<Vec<LogCommitObserver>>,
+    lifecycle_observers: RwLock<Vec<LogLifecycleObserver>>,
+    redis_hint_tx: Option<tokio::sync::mpsc::Sender<RedisHintMessage>>,
+    redis_hint_gap_pending: AtomicBool,
+    redis_hint_gap_wake: Arc<Notify>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    worker_handles: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     counters: Counters,
-    wake: Notify,
+    wake: Arc<Notify>,
     flush_done: Notify,
     flush_lock: tokio::sync::Mutex<()>,
     closing: AtomicBool,
     closed: AtomicBool,
 }
 
+type RedisHintMessage = (Vec<String>, Vec<String>, u64, bool);
+
 pub type PanelRecent =
     Box<dyn Fn(&str, &serde_json::Map<String, serde_json::Value>, u64) + Send + Sync>;
+
+impl Drop for GatewayLogSink {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
+        let _ = self.shutdown_tx.send(true);
+        self.wake.notify_waiters();
+        self.live_wake.notify_waiters();
+        self.redis_hint_gap_wake.notify_waiters();
+        for h in self.worker_handles.get_mut().drain(..) {
+            h.abort();
+        }
+    }
+}
 
 impl GatewayLogSink {
     pub fn new(db: StoreDatabase, config: LogSinkConfig) -> Arc<Self> {
@@ -953,6 +1025,16 @@ impl GatewayLogSink {
         config: LogSinkConfig,
     ) -> Arc<Self> {
         let has_cache = cache.is_some();
+        let (redis_hint_tx, redis_hint_rx) = if has_cache
+            && config.auto_spawn_worker
+            && tokio::runtime::Handle::try_current().is_ok()
+        {
+            let (tx, rx) = tokio::sync::mpsc::channel(REDIS_HINT_CHANNEL_CAP);
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        let (shutdown_tx, _) = tokio::sync::watch::channel(false);
         let sink = Arc::new(Self {
             db,
             cache,
@@ -970,10 +1052,17 @@ impl GatewayLogSink {
             inflight: DashMap::new(),
             panel_recent: OnceLock::new(),
             live_sync: Mutex::new(LiveSyncState::default()),
-            live_wake: Notify::new(),
+            live_wake: Arc::new(Notify::new()),
             live_flush_lock: tokio::sync::Mutex::new(()),
+            commit_observers: RwLock::new(Vec::new()),
+            lifecycle_observers: RwLock::new(Vec::new()),
+            redis_hint_tx,
+            redis_hint_gap_pending: AtomicBool::new(false),
+            redis_hint_gap_wake: Arc::new(Notify::new()),
+            shutdown_tx,
+            worker_handles: Mutex::new(Vec::new()),
             counters: Counters::default(),
-            wake: Notify::new(),
+            wake: Arc::new(Notify::new()),
             flush_done: Notify::new(),
             flush_lock: tokio::sync::Mutex::new(()),
             closing: AtomicBool::new(false),
@@ -981,31 +1070,265 @@ impl GatewayLogSink {
         });
 
         if config.auto_spawn_worker && tokio::runtime::Handle::try_current().is_ok() {
-            let worker_sink = Arc::clone(&sink);
-            tokio::spawn(async move {
-                worker_sink.run_flush_loop().await;
-            });
+            let mut handles = Vec::new();
+            let weak_flush = Arc::downgrade(&sink);
+            let flush_wake = Arc::clone(&sink.wake);
+            let flush_interval = sink.flush_interval;
+            let flush_shutdown = sink.shutdown_tx.subscribe();
+            handles.push(tokio::spawn(async move {
+                Self::run_flush_loop(weak_flush, flush_wake, flush_interval, flush_shutdown).await;
+            }));
             if has_cache {
-                let live_sink = Arc::clone(&sink);
-                tokio::spawn(async move {
-                    live_sink.run_live_flush_loop().await;
-                });
+                let weak_live = Arc::downgrade(&sink);
+                let live_wake = Arc::clone(&sink.live_wake);
+                let live_shutdown = sink.shutdown_tx.subscribe();
+                handles.push(tokio::spawn(async move {
+                    Self::run_live_flush_loop(weak_live, live_wake, live_shutdown).await;
+                }));
+                if let Some(rx) = redis_hint_rx {
+                    let weak_hint = Arc::downgrade(&sink);
+                    let gap_wake = Arc::clone(&sink.redis_hint_gap_wake);
+                    let hint_shutdown = sink.shutdown_tx.subscribe();
+                    handles.push(tokio::spawn(async move {
+                        Self::run_redis_hint_loop(weak_hint, rx, gap_wake, hint_shutdown).await;
+                    }));
+                }
             }
+            *sink.worker_handles.lock() = handles;
         }
         sink
     }
 
-    async fn run_live_flush_loop(self: Arc<Self>) {
+    /// Attach a non-blocking observer invoked after a PG `COMMIT` succeeds with the exact set of
+    /// request IDs that became visible in PostgreSQL.
+    pub fn attach_commit_observer(&self, observer: LogCommitObserver) {
+        self.commit_observers.write().push(observer);
+    }
+
+    /// Attach a non-blocking observer for local `mark_inflight` / `clear_inflight` /
+    /// `record_live_recent` lifecycle events.
+    pub fn attach_lifecycle_observer(&self, observer: LogLifecycleObserver) {
+        self.lifecycle_observers.write().push(observer);
+    }
+
+    /// Number of Redis Pub/Sub commit hint batches dropped due to channel backpressure.
+    pub fn redis_hint_dropped_count(&self) -> usize {
+        self.counters.redis_hint_dropped.load(Ordering::Relaxed)
+    }
+
+    fn emit_committed_batch(&self, ids: Vec<String>, row_ids: Vec<String>) {
+        if ids.is_empty() && row_ids.is_empty() {
+            return;
+        }
+        let committed_at_ms = current_time_ms();
+        let observers = self.commit_observers.read().clone();
+        if !observers.is_empty() {
+            let batch = CommittedLogBatch {
+                request_ids: ids.clone(),
+                row_ids: row_ids.clone(),
+                committed_at_ms,
+            };
+            for obs in observers {
+                obs(batch.clone());
+            }
+        }
+        self.enqueue_redis_hint(ids, row_ids, committed_at_ms, false);
+    }
+
+    fn emit_lifecycle_event(&self, event: LocalLogLifecycleEvent) {
+        let observers = self.lifecycle_observers.read().clone();
+        for obs in observers {
+            obs(event.clone());
+        }
+    }
+
+    fn mark_redis_hint_gap(&self) {
+        self.redis_hint_gap_pending.store(true, Ordering::Release);
+        self.redis_hint_gap_wake.notify_one();
+    }
+
+    fn enqueue_redis_hint(
+        &self,
+        ids: Vec<String>,
+        row_ids: Vec<String>,
+        ts_ms: u64,
+        live_recent_only: bool,
+    ) {
+        if ids.is_empty() && row_ids.is_empty() {
+            return;
+        }
+        let Some(ref tx) = self.redis_hint_tx else {
+            return;
+        };
+        if tx
+            .try_send((ids, row_ids, ts_ms, live_recent_only))
+            .is_err()
+        {
+            self.counters
+                .redis_hint_dropped
+                .fetch_add(1, Ordering::Relaxed);
+            self.mark_redis_hint_gap();
+        }
+    }
+
+    async fn run_redis_hint_loop(
+        weak_sink: std::sync::Weak<Self>,
+        mut rx: tokio::sync::mpsc::Receiver<RedisHintMessage>,
+        gap_wake: Arc<Notify>,
+        mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    ) {
+        const HINT_CHUNK_MAX_IDS: usize = 128;
+        const GAP_RETRY_BASE_MS: u64 = 200;
+        const GAP_RETRY_MAX_MS: u64 = 5_000;
+        let mut gap_retry_failures: u32 = 0;
+
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            let gap_pending = {
+                let Some(sink) = weak_sink.upgrade() else {
+                    break;
+                };
+                if sink.closed.load(Ordering::Acquire) || sink.cache.is_none() {
+                    break;
+                }
+                sink.redis_hint_gap_pending.load(Ordering::Acquire)
+            };
+
+            let item: Option<RedisHintMessage> = if gap_pending {
+                let delay_ms =
+                    (GAP_RETRY_BASE_MS << gap_retry_failures.min(5)).min(GAP_RETRY_MAX_MS);
+                tokio::select! {
+                    biased;
+                    res = shutdown_rx.changed() => {
+                        if res.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                    msg = rx.recv() => {
+                        match msg {
+                            Some(m) => Some(m),
+                            None => break,
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => None,
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    res = shutdown_rx.changed() => {
+                        if res.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                    msg = rx.recv() => {
+                        match msg {
+                            Some(m) => Some(m),
+                            None => break,
+                        }
+                    }
+                    _ = gap_wake.notified() => None,
+                }
+            };
+
+            let Some(sink) = weak_sink.upgrade() else {
+                break;
+            };
+            if sink.closed.load(Ordering::Acquire) {
+                break;
+            }
+            let Some(ref cache) = sink.cache else {
+                break;
+            };
+
+            let mut gap_flag = sink.redis_hint_gap_pending.swap(false, Ordering::AcqRel);
+            if let Some((ids, row_ids, ts_ms, live_recent_only)) = item {
+                let mut id_chunks = ids.chunks(HINT_CHUNK_MAX_IDS).peekable();
+                let mut row_chunks = row_ids.chunks(HINT_CHUNK_MAX_IDS).peekable();
+                let mut published_any = false;
+                let mut failed = false;
+                while id_chunks.peek().is_some() || row_chunks.peek().is_some() {
+                    let id_slice = id_chunks.next().unwrap_or(&[]);
+                    let row_slice = row_chunks.next().unwrap_or(&[]);
+                    let ok = cache
+                        .publish_usage_logs_event(
+                            id_slice,
+                            row_slice,
+                            ts_ms as i64,
+                            live_recent_only,
+                            gap_flag,
+                        )
+                        .await
+                        .is_some();
+                    published_any = true;
+                    if ok {
+                        gap_flag = false;
+                    } else {
+                        sink.redis_hint_gap_pending.store(true, Ordering::Release);
+                        failed = true;
+                        break;
+                    }
+                }
+                if !published_any && gap_flag {
+                    if cache
+                        .publish_usage_logs_event(&[], &[], ts_ms as i64, false, true)
+                        .await
+                        .is_none()
+                    {
+                        sink.redis_hint_gap_pending.store(true, Ordering::Release);
+                        failed = true;
+                    }
+                }
+                if failed {
+                    gap_retry_failures = gap_retry_failures.saturating_add(1);
+                } else {
+                    gap_retry_failures = 0;
+                }
+            } else if gap_flag {
+                // Independent gap retry backoff: notify remote subscribers without waiting for
+                // subsequent traffic after a failed last-batch publish.
+                if cache
+                    .publish_usage_logs_event(&[], &[], current_time_ms() as i64, false, true)
+                    .await
+                    .is_some()
+                {
+                    gap_retry_failures = 0;
+                } else {
+                    sink.redis_hint_gap_pending.store(true, Ordering::Release);
+                    gap_retry_failures = gap_retry_failures.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    async fn run_live_flush_loop(
+        weak_sink: std::sync::Weak<Self>,
+        live_wake: Arc<Notify>,
+        mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    ) {
         let interval = Duration::from_millis(LIVE_FLUSH_INTERVAL_MS);
         loop {
-            if self.closed.load(Ordering::Acquire) {
+            if *shutdown_rx.borrow() {
                 break;
             }
-            let _ = tokio::time::timeout(interval, self.live_wake.notified()).await;
-            if self.closed.load(Ordering::Acquire) {
+            let waited_shutdown = tokio::select! {
+                biased;
+                res = shutdown_rx.changed() => res.is_err() || *shutdown_rx.borrow(),
+                _ = tokio::time::timeout(interval, live_wake.notified()) => false,
+            };
+            if waited_shutdown {
                 break;
             }
-            let _ = self.flush_live_inflight().await;
+            let Some(sink) = weak_sink.upgrade() else {
+                break;
+            };
+            if sink.closed.load(Ordering::Acquire) {
+                break;
+            }
+            let _ = sink.flush_live_inflight().await;
         }
     }
 
@@ -1032,8 +1355,25 @@ impl GatewayLogSink {
             // memory growth during an outage, but preserve `flushed_in_redis` + `flushed_sessions`
             // so any request that ALREADY succeeded `ZADD` gets atomic `ZREM`+`DEL`+`DECR` on recovery.
             let mut state = self.live_sync.lock();
+            let dropped_notify_hint =
+                state.pending.values().any(|op| {
+                    matches!(
+                        op,
+                        LiveInflightOp::Finish {
+                            recent: Some((_, _, true)),
+                            ..
+                        } | LiveInflightOp::RecentOnly {
+                            notify_hint: true,
+                            ..
+                        }
+                    )
+                }) || state.pending_recent.values().any(|(_, _, notify)| *notify);
             state.pending.clear();
             state.pending_recent.clear();
+            drop(state);
+            if dropped_notify_hint {
+                self.mark_redis_hint_gap();
+            }
             return 0;
         };
         let now_ms = current_time_ms();
@@ -1080,6 +1420,7 @@ impl GatewayLogSink {
         let mut recent_writes = 0usize;
         let mut started_ids: Vec<(String, Option<String>)> = Vec::new();
         let mut finished_ids = Vec::new();
+        let mut notify_recent_ids: Vec<String> = Vec::new();
 
         for (req_id, op) in ops {
             let req_key = cache.redis_key(&format!("{LIVE_REQ_KEY_PREFIX}{req_id}"));
@@ -1125,8 +1466,11 @@ impl GatewayLogSink {
                     let recent_req_key =
                         cache.redis_key(&format!("{LIVE_RECENT_REQ_PREFIX}{req_id}"));
                     let (completed_at_ms, recent_json) = match recent {
-                        Some((ts, json)) => {
+                        Some((ts, json, notify_hint)) => {
                             recent_writes += 1;
+                            if notify_hint {
+                                notify_recent_ids.push(req_id.clone());
+                            }
                             (ts, json)
                         }
                         None => (now_ms, String::new()),
@@ -1149,6 +1493,7 @@ impl GatewayLogSink {
                 LiveInflightOp::RecentOnly {
                     completed_at_ms,
                     payload_json,
+                    notify_hint,
                 } => {
                     let recent_req_key =
                         cache.redis_key(&format!("{LIVE_RECENT_REQ_PREFIX}{req_id}"));
@@ -1162,6 +1507,9 @@ impl GatewayLogSink {
                         .arg(completed_at_ms)
                         .arg(&req_id);
                     recent_writes += 1;
+                    if notify_hint {
+                        notify_recent_ids.push(req_id);
+                    }
                 }
             }
         }
@@ -1235,9 +1583,13 @@ impl GatewayLogSink {
                         Some(LiveInflightOp::RecentOnly {
                             completed_at_ms,
                             payload_json,
+                            notify_hint,
                         }) => {
-                            let upgraded_recent =
-                                Some((*completed_at_ms, std::mem::take(payload_json)));
+                            let upgraded_recent = Some((
+                                *completed_at_ms,
+                                std::mem::take(payload_json),
+                                *notify_hint,
+                            ));
                             state.pending.insert(
                                 id,
                                 LiveInflightOp::Finish {
@@ -1263,8 +1615,15 @@ impl GatewayLogSink {
                 state.flushed_sessions.remove(&id);
                 state.pending_recent.remove(&id);
             }
+            drop(state);
+            if !notify_recent_ids.is_empty() {
+                self.enqueue_redis_hint(notify_recent_ids, Vec::new(), now_ms, true);
+            }
             count
         } else {
+            if !notify_recent_ids.is_empty() {
+                self.mark_redis_hint_gap();
+            }
             // Pipeline failed (e.g. Redis mid-restart): preserve `flushed_in_redis` and record
             // uncertain `started_ids` (bounded by circuit-breaker threshold) so idempotent
             // ZREM+DEL+DECR cleans up any half-committed ZADD once Redis reconnects.
@@ -1353,6 +1712,7 @@ impl GatewayLogSink {
         let mut recent_writes = 0usize;
         let mut cache_started_ids: Vec<String> = Vec::new();
         let mut cache_finished_ids: Vec<String> = Vec::new();
+        let mut notify_recent_ids: Vec<String> = Vec::new();
         let mut state_started_sessions: Vec<(String, String)> = Vec::new();
         let mut state_finished_sessions: Vec<String> = Vec::new();
 
@@ -1402,8 +1762,11 @@ impl GatewayLogSink {
                         let recent_req_key =
                             cache.redis_key(&format!("{LIVE_RECENT_REQ_PREFIX}{req_id}"));
                         let (completed_at_ms, recent_json) = match recent {
-                            Some((ts, json)) => {
+                            Some((ts, json, notify_hint)) => {
                                 recent_writes += 1;
+                                if notify_hint {
+                                    notify_recent_ids.push(req_id.clone());
+                                }
                                 (ts, json)
                             }
                             None => (now_ms, String::new()),
@@ -1441,6 +1804,7 @@ impl GatewayLogSink {
                 LiveInflightOp::RecentOnly {
                     completed_at_ms,
                     payload_json,
+                    notify_hint,
                 } => {
                     if cache_conn.is_some() {
                         let recent_req_key =
@@ -1458,6 +1822,9 @@ impl GatewayLogSink {
                             .arg(&req_id);
                         recent_writes += 1;
                         cache_has_cmds = true;
+                        if notify_hint {
+                            notify_recent_ids.push(req_id);
+                        }
                     }
                 }
             }
@@ -1600,8 +1967,10 @@ impl GatewayLogSink {
                 Some(LiveInflightOp::RecentOnly {
                     completed_at_ms,
                     payload_json,
+                    notify_hint,
                 }) => {
-                    let upgraded_recent = Some((*completed_at_ms, std::mem::take(payload_json)));
+                    let upgraded_recent =
+                        Some((*completed_at_ms, std::mem::take(payload_json), *notify_hint));
                     state.pending.insert(
                         id,
                         LiveInflightOp::Finish {
@@ -1620,6 +1989,12 @@ impl GatewayLogSink {
                     );
                 }
             }
+        }
+        drop(state);
+        if cache_res == Some(true) && !notify_recent_ids.is_empty() {
+            self.enqueue_redis_hint(notify_recent_ids, Vec::new(), now_ms, true);
+        } else if cache_res == Some(false) && !notify_recent_ids.is_empty() {
+            self.mark_redis_hint_gap();
         }
 
         if cache_res == Some(true) || state_res == Some(true) {
@@ -1657,20 +2032,35 @@ impl GatewayLogSink {
             .collect()
     }
 
-    async fn run_flush_loop(self: Arc<Self>) {
+    async fn run_flush_loop(
+        weak_sink: std::sync::Weak<Self>,
+        wake: Arc<Notify>,
+        flush_interval: Duration,
+        mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    ) {
         let mut consecutive_failures: u32 = 0;
         loop {
-            if self.closed.load(Ordering::Acquire) {
+            if *shutdown_rx.borrow() {
                 break;
             }
-            let _ = tokio::time::timeout(self.flush_interval, self.wake.notified()).await;
-            if self.closed.load(Ordering::Acquire) {
+            let waited_shutdown = tokio::select! {
+                biased;
+                res = shutdown_rx.changed() => res.is_err() || *shutdown_rx.borrow(),
+                _ = tokio::time::timeout(flush_interval, wake.notified()) => false,
+            };
+            if waited_shutdown {
+                break;
+            }
+            let Some(sink) = weak_sink.upgrade() else {
+                break;
+            };
+            if sink.closed.load(Ordering::Acquire) {
                 break;
             }
             let mut made_progress = false;
             let mut saw_error = false;
             loop {
-                let flushed = self.flush_one_batch_inner().await;
+                let flushed = sink.flush_one_batch_inner().await;
                 if flushed.0 + flushed.1 + flushed.2 + flushed.3 > 0 {
                     made_progress = true;
                 } else {
@@ -1680,14 +2070,23 @@ impl GatewayLogSink {
                     break;
                 }
             }
+            drop(sink);
             if made_progress {
                 consecutive_failures = 0;
             } else if saw_error {
                 consecutive_failures = consecutive_failures.saturating_add(1);
-                let base_ms = self.flush_interval.as_millis().clamp(50, 1_000) as u64;
+                let base_ms = flush_interval.as_millis().clamp(50, 1_000) as u64;
                 let shift = (consecutive_failures - 1).min(6);
                 let backoff = Duration::from_millis((base_ms << shift).min(5_000));
-                tokio::time::sleep(backoff).await;
+                tokio::select! {
+                    biased;
+                    res = shutdown_rx.changed() => {
+                        if res.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep(backoff) => {}
+                }
             } else {
                 consecutive_failures = 0;
             }
@@ -1698,7 +2097,7 @@ impl GatewayLogSink {
         &self,
         usage_batch: Vec<UsageLogRow>,
         attempt_batch: Vec<RequestAttemptRow>,
-        debug_batch: Vec<RequestDebugRow>,
+        debug_batch: Vec<QueuedDebugRow>,
         merge_items: Vec<PendingToolContinuationMerge>,
     ) {
         let mut q = self.queues.lock();
@@ -1755,11 +2154,18 @@ impl GatewayLogSink {
     /// Flush a single micro-batch across usage/attempts/debug queues (and any queued tool-continuation merges).
     /// Returns `(usage_flushed, attempts_flushed, debug_flushed, errors)`.
     pub async fn flush_one_batch(&self) -> (usize, usize, usize, usize) {
-        let (u, a, d, _m, e) = self.flush_one_batch_inner().await;
+        let (u, a, d, _m, e, _ids) = self.flush_one_batch_inner().await;
         (u, a, d, e)
     }
 
-    async fn flush_one_batch_inner(&self) -> (usize, usize, usize, usize, usize) {
+    /// Flush a single micro-batch and also return the deduplicated list of `request_id`s
+    /// confirmed committed to PostgreSQL in this batch.
+    pub async fn flush_one_batch_with_ids(&self) -> (usize, usize, usize, usize, Vec<String>) {
+        let (u, a, d, _m, e, ids) = self.flush_one_batch_inner().await;
+        (u, a, d, e, ids)
+    }
+
+    async fn flush_one_batch_inner(&self) -> (usize, usize, usize, usize, usize, Vec<String>) {
         let _guard = self.flush_lock.lock().await;
         let (usage_items, attempt_items, debug_items, merge_items) = {
             let mut q = self.queues.lock();
@@ -1804,7 +2210,7 @@ impl GatewayLogSink {
             && merge_items.is_empty()
         {
             self.flush_done.notify_waiters();
-            return (0, 0, 0, 0, 0);
+            return (0, 0, 0, 0, 0, Vec::new());
         }
 
         let usage_batch = prepare_usage_batch(usage_items);
@@ -1831,7 +2237,7 @@ impl GatewayLogSink {
             let err_count = outcome.errors.max(1);
             self.counters.errors.fetch_add(err_count, Ordering::Relaxed);
             self.flush_done.notify_waiters();
-            return (0, 0, 0, 0, err_count);
+            return (0, 0, 0, 0, err_count, Vec::new());
         }
 
         self.counters
@@ -1846,6 +2252,9 @@ impl GatewayLogSink {
         self.counters
             .errors
             .fetch_add(outcome.errors, Ordering::Relaxed);
+        let committed_ids = outcome.committed_request_ids;
+        let committed_row_ids = outcome.committed_row_ids;
+        self.emit_committed_batch(committed_ids.clone(), committed_row_ids);
         self.flush_done.notify_waiters();
         (
             outcome.usage_ok,
@@ -1853,6 +2262,7 @@ impl GatewayLogSink {
             outcome.debug_ok,
             outcome.merges_ok,
             outcome.errors,
+            committed_ids,
         )
     }
     /// Total `live:recent` entries enqueued into this sink's single-writer Redis bridge.
@@ -1867,7 +2277,11 @@ impl GatewayLogSink {
             u64,
             serde_json::Map<String, serde_json::Value>,
         ),
+        notify_hint: bool,
     ) {
+        if req_id.trim().is_empty() {
+            return;
+        }
         if let Some(publish) = self.panel_recent.get() {
             publish(&req_id, &summary, completed_at_ms);
         }
@@ -1881,12 +2295,12 @@ impl GatewayLogSink {
         let should_wake_live = {
             let mut state = self.live_sync.lock();
             if let Some(LiveInflightOp::Finish { recent, .. }) = state.pending.get_mut(&req_id) {
-                *recent = Some((completed_at_ms, payload_json));
-                false
+                *recent = Some((completed_at_ms, payload_json, notify_hint));
+                notify_hint
             } else if self.inflight.contains_key(req_id.as_str()) {
                 state
                     .pending_recent
-                    .insert(req_id, (completed_at_ms, payload_json));
+                    .insert(req_id, (completed_at_ms, payload_json, notify_hint));
                 false
             } else {
                 state.pending.insert(
@@ -1894,9 +2308,10 @@ impl GatewayLogSink {
                     LiveInflightOp::RecentOnly {
                         completed_at_ms,
                         payload_json,
+                        notify_hint,
                     },
                 );
-                state.pending.len() >= LIVE_BATCH_SIZE
+                notify_hint || state.pending.len() >= LIVE_BATCH_SIZE
             }
         };
         if should_wake_live {
@@ -1936,7 +2351,7 @@ impl LogSink for GatewayLogSink {
             q.total_len() >= self.batch_size
         };
         if let Some(entry) = recent_bridge {
-            self.enqueue_live_recent_entry(entry);
+            self.enqueue_live_recent_entry(entry, false);
         }
         if should_wake {
             self.wake.notify_one();
@@ -1944,15 +2359,24 @@ impl LogSink for GatewayLogSink {
     }
 
     fn record_live_recent(&self, row: &UsageLogRow, completed_at_ms: u64) {
-        if (self.cache.is_none() && self.panel_recent.get().is_none())
-            || self.closed.load(Ordering::Acquire)
-        {
+        if self.closed.load(Ordering::Acquire) {
             return;
         }
         if row.request_id.trim().is_empty() && row.id.trim().is_empty() {
             return;
         }
-        self.enqueue_live_recent_entry(live_recent_row(row, completed_at_ms));
+        let (req_id, entry_ts, summary) = live_recent_row_with_mode(row, completed_at_ms, true);
+        let payload_json = serde_json::Value::Object(summary.clone()).to_string();
+        if self.cache.is_some() || self.panel_recent.get().is_some() {
+            // Two-phase ordering: publish Redis Pub/Sub hint ONLY after `flush_live_inflight`
+            // successfully commits `live:recent:req:{id}` to Redis.
+            self.enqueue_live_recent_entry((req_id.clone(), entry_ts, summary), true);
+        }
+        self.emit_lifecycle_event(LocalLogLifecycleEvent::LiveRecentOnly {
+            request_id: req_id,
+            completed_at_ms: entry_ts,
+            payload_json,
+        });
     }
 
     fn enqueue_attempt(&self, row: RequestAttemptRow) {
@@ -1998,7 +2422,8 @@ impl LogSink for GatewayLogSink {
                 self.wake.notify_one();
                 return;
             }
-            q.debug.push_back(row);
+            let notify_parent = row.record_json.contains("\"tool_continuations\"");
+            q.debug.push_back(QueuedDebugRow { row, notify_parent });
             q.total_len() >= self.batch_size
         };
         if should_wake {
@@ -2027,7 +2452,7 @@ impl LogSink for GatewayLogSink {
                 let debug_idx = q
                     .debug
                     .iter()
-                    .rposition(|item| item.request_id == target_id);
+                    .rposition(|item| item.row.request_id == target_id);
                 let is_debug_parent = q.usage[u_idx].log_mode.as_deref() == Some("debug");
                 // If parent was logged in debug mode but its debug row already left the queue,
                 // fall back to the queued DB merge path so debug continuation is not lost.
@@ -2038,12 +2463,13 @@ impl LogSink for GatewayLogSink {
                     }
                     if let Some(d_idx) = debug_idx {
                         if let Some(updated) = apply_tool_continuation_to_debug_json(
-                            &q.debug[d_idx].record_json,
+                            &q.debug[d_idx].row.record_json,
                             delta_ms,
                             &continuation,
                             self.max_debug_bytes,
                         ) {
-                            q.debug[d_idx].record_json = updated;
+                            q.debug[d_idx].row.record_json = updated;
+                            q.debug[d_idx].notify_parent = true;
                         }
                     } else {
                         let ts = if !q.usage[u_idx].created_at.is_empty() {
@@ -2061,10 +2487,13 @@ impl LogSink for GatewayLogSink {
                             &continuation,
                             self.max_debug_bytes,
                         );
-                        q.debug.push_back(RequestDebugRow {
-                            request_id: target_id.to_owned(),
-                            ts,
-                            record_json,
+                        q.debug.push_back(QueuedDebugRow {
+                            row: RequestDebugRow {
+                                request_id: target_id.to_owned(),
+                                ts,
+                                record_json,
+                            },
+                            notify_parent: true,
                         });
                     }
                     return;
@@ -2093,13 +2522,21 @@ impl LogSink for GatewayLogSink {
         if req_id.is_empty() {
             return;
         }
+        let started_at_ms = if meta.started_at_ms > 0 {
+            meta.started_at_ms
+        } else {
+            current_time_ms()
+        };
+        let has_lifecycle = !self.lifecycle_observers.read().is_empty();
+        let payload_json = if self.cache.is_some() || has_lifecycle {
+            Some(format_live_inflight_json(req_id, meta, started_at_ms))
+        } else {
+            None
+        };
         if self.cache.is_some() {
-            let started_at_ms = if meta.started_at_ms > 0 {
-                meta.started_at_ms
-            } else {
-                current_time_ms()
-            };
-            let payload_json = format_live_inflight_json(req_id, meta, started_at_ms);
+            let redis_payload = payload_json
+                .clone()
+                .unwrap_or_else(|| format_live_inflight_json(req_id, meta, started_at_ms));
             let session_key = normalize_session_key(meta.session_id.as_deref());
             let should_wake = {
                 let mut state = self.live_sync.lock();
@@ -2109,7 +2546,7 @@ impl LogSink for GatewayLogSink {
                     req_id.to_string(),
                     LiveInflightOp::Start {
                         started_at_ms,
-                        payload_json,
+                        payload_json: redis_payload,
                         session_key,
                     },
                 );
@@ -2121,6 +2558,16 @@ impl LogSink for GatewayLogSink {
         } else {
             self.inflight
                 .insert(CompactString::from(req_id), meta.clone());
+        }
+        if has_lifecycle {
+            if let Some(entry_json) = payload_json {
+                self.emit_lifecycle_event(LocalLogLifecycleEvent::Inflight {
+                    request_id: req_id.to_owned(),
+                    meta: meta.clone(),
+                    started_at_ms,
+                    entry_json,
+                });
+            }
         }
     }
 
@@ -2139,15 +2586,16 @@ impl LogSink for GatewayLogSink {
                 if !was_flushed && matches!(prev_op, Some(LiveInflightOp::Start { .. })) {
                     // Coalesce start + finish within the same micro-batch window (zero inflight/session churn);
                     // keep recent bridge write if usage was recorded.
-                    if let Some((completed_at_ms, payload_json)) = recent {
+                    if let Some((completed_at_ms, payload_json, notify_hint)) = recent {
                         state.pending.insert(
                             req_id.to_string(),
                             LiveInflightOp::RecentOnly {
                                 completed_at_ms,
                                 payload_json,
+                                notify_hint,
                             },
                         );
-                        state.pending.len() >= LIVE_BATCH_SIZE
+                        notify_hint || state.pending.len() >= LIVE_BATCH_SIZE
                     } else {
                         false
                     }
@@ -2161,39 +2609,45 @@ impl LogSink for GatewayLogSink {
                         }) => {
                             let session_key =
                                 prev_sess.or_else(|| state.flushed_sessions.get(req_id).cloned());
+                            let merged_recent = recent.or(prev_recent);
+                            let wake_hint = merged_recent.as_ref().is_some_and(|(_, _, h)| *h);
                             state.pending.insert(
                                 req_id.to_string(),
                                 LiveInflightOp::Finish {
                                     session_key,
-                                    recent: recent.or(prev_recent),
+                                    recent: merged_recent,
                                 },
                             );
-                            state.pending.len() >= LIVE_BATCH_SIZE
+                            wake_hint || state.pending.len() >= LIVE_BATCH_SIZE
                         }
                         Some(LiveInflightOp::RecentOnly {
                             completed_at_ms,
                             payload_json,
+                            notify_hint,
                         }) => {
-                            let (ts, json) = recent.unwrap_or((completed_at_ms, payload_json));
+                            let (ts, json, hint) =
+                                recent.unwrap_or((completed_at_ms, payload_json, notify_hint));
                             state.pending.insert(
                                 req_id.to_string(),
                                 LiveInflightOp::RecentOnly {
                                     completed_at_ms: ts,
                                     payload_json: json,
+                                    notify_hint: hint,
                                 },
                             );
-                            state.pending.len() >= LIVE_BATCH_SIZE
+                            hint || state.pending.len() >= LIVE_BATCH_SIZE
                         }
                         _ => {
-                            if let Some((completed_at_ms, payload_json)) = recent {
+                            if let Some((completed_at_ms, payload_json, notify_hint)) = recent {
                                 state.pending.insert(
                                     req_id.to_string(),
                                     LiveInflightOp::RecentOnly {
                                         completed_at_ms,
                                         payload_json,
+                                        notify_hint,
                                     },
                                 );
-                                state.pending.len() >= LIVE_BATCH_SIZE
+                                notify_hint || state.pending.len() >= LIVE_BATCH_SIZE
                             } else {
                                 false
                             }
@@ -2210,18 +2664,21 @@ impl LogSink for GatewayLogSink {
                         Some(LiveInflightOp::RecentOnly {
                             completed_at_ms,
                             payload_json,
-                        }) => (None, Some((completed_at_ms, payload_json))),
+                            notify_hint,
+                        }) => (None, Some((completed_at_ms, payload_json, notify_hint))),
                         _ => (None, None),
                     };
                     let session_key = state.flushed_sessions.get(req_id).cloned().or(prev_sess);
+                    let merged_recent = recent.or(prev_recent);
+                    let wake_hint = merged_recent.as_ref().is_some_and(|(_, _, h)| *h);
                     state.pending.insert(
                         req_id.to_string(),
                         LiveInflightOp::Finish {
                             session_key,
-                            recent: recent.or(prev_recent),
+                            recent: merged_recent,
                         },
                     );
-                    state.pending.len() >= LIVE_BATCH_SIZE
+                    wake_hint || state.pending.len() >= LIVE_BATCH_SIZE
                 }
             };
             if should_wake {
@@ -2230,14 +2687,21 @@ impl LogSink for GatewayLogSink {
         } else {
             self.inflight.remove(req_id);
         }
+        if !self.lifecycle_observers.read().is_empty() {
+            self.emit_lifecycle_event(LocalLogLifecycleEvent::ClearInflight {
+                request_id: req_id.to_owned(),
+            });
+        }
     }
 
     async fn drain(&self, timeout: Duration) -> Result<DrainStats, StoreError> {
         self.closing.store(true, Ordering::Release);
         let stats = self.flush_queued(timeout).await;
         self.closed.store(true, Ordering::Release);
+        let _ = self.shutdown_tx.send(true);
         self.wake.notify_waiters();
         self.live_wake.notify_waiters();
+        self.redis_hint_gap_wake.notify_waiters();
         Ok(stats)
     }
 
@@ -2828,6 +3292,8 @@ struct PgBatchFlushOutcome {
     merges_ok: usize,
     errors: usize,
     committed: bool,
+    committed_request_ids: Vec<String>,
+    committed_row_ids: Vec<String>,
 }
 
 impl PgBatchFlushOutcome {
@@ -2839,7 +3305,34 @@ impl PgBatchFlushOutcome {
             merges_ok: 0,
             errors: errors.max(1),
             committed: false,
+            committed_request_ids: Vec::new(),
+            committed_row_ids: Vec::new(),
         }
+    }
+}
+
+fn push_committed_id(out: &mut Vec<String>, seen: &mut HashSet<String>, raw_id: &str) {
+    let trimmed = raw_id.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if seen.insert(trimmed.to_owned()) {
+        out.push(trimmed.to_owned());
+    }
+}
+
+fn record_usage_row_locator(
+    row: &UsageLogRow,
+    req_ids: &mut Vec<String>,
+    req_seen: &mut HashSet<String>,
+    row_ids: &mut Vec<String>,
+    row_seen: &mut HashSet<String>,
+) {
+    let rid = row.request_id.trim();
+    if !rid.is_empty() {
+        push_committed_id(req_ids, req_seen, rid);
+    } else {
+        push_committed_id(row_ids, row_seen, &row.id);
     }
 }
 
@@ -2847,7 +3340,7 @@ async fn flush_batch_pg(
     pool: &deadpool_postgres::Pool,
     usage_rows: &[UsageLogRow],
     attempt_rows: &[RequestAttemptRow],
-    debug_rows: &[RequestDebugRow],
+    debug_rows: &[QueuedDebugRow],
     merge_items: &[PendingToolContinuationMerge],
     max_debug_bytes: usize,
     synchronous_commit: bool,
@@ -2865,6 +3358,10 @@ async fn flush_batch_pg(
     let mut debug_ok = 0usize;
     let mut merges_ok = 0usize;
     let mut errors = 0usize;
+    let mut committed_request_ids: Vec<String> = Vec::new();
+    let mut committed_seen: HashSet<String> = HashSet::new();
+    let mut committed_row_ids: Vec<String> = Vec::new();
+    let mut committed_row_seen: HashSet<String> = HashSet::new();
 
     if let Err(err) = client.batch_execute("BEGIN").await {
         tracing::warn!(error = %err, "pg log sink BEGIN failed");
@@ -2903,6 +3400,15 @@ async fn flush_batch_pg(
                     return PgBatchFlushOutcome::uncommitted(errors + 1);
                 }
                 usage_ok = usage_rows.len();
+                for row in usage_rows {
+                    record_usage_row_locator(
+                        row,
+                        &mut committed_request_ids,
+                        &mut committed_seen,
+                        &mut committed_row_ids,
+                        &mut committed_row_seen,
+                    );
+                }
             }
             Err(err) => {
                 errors += 1;
@@ -2937,6 +3443,13 @@ async fn flush_batch_pg(
                                 return PgBatchFlushOutcome::uncommitted(errors + 1);
                             }
                             usage_ok += 1;
+                            record_usage_row_locator(
+                                row,
+                                &mut committed_request_ids,
+                                &mut committed_seen,
+                                &mut committed_row_ids,
+                                &mut committed_row_seen,
+                            );
                         }
                         Err(_) => {
                             errors += 1;
@@ -2971,6 +3484,13 @@ async fn flush_batch_pg(
                     return PgBatchFlushOutcome::uncommitted(errors + 1);
                 }
                 attempts_ok = attempt_rows.len();
+                for row in attempt_rows {
+                    push_committed_id(
+                        &mut committed_request_ids,
+                        &mut committed_seen,
+                        &row.request_id,
+                    );
+                }
             }
             Err(err) => {
                 errors += 1;
@@ -3003,6 +3523,11 @@ async fn flush_batch_pg(
                                 return PgBatchFlushOutcome::uncommitted(errors + 1);
                             }
                             attempts_ok += 1;
+                            push_committed_id(
+                                &mut committed_request_ids,
+                                &mut committed_seen,
+                                &row.request_id,
+                            );
                         }
                         Err(_) => {
                             errors += 1;
@@ -3024,12 +3549,13 @@ async fn flush_batch_pg(
 
     // 3. request_log_debug strictly isolated inside SAVEPOINT so debug errors never abort usage/attempts.
     if !debug_rows.is_empty() {
+        let plain_debug: Vec<RequestDebugRow> = debug_rows.iter().map(|d| d.row.clone()).collect();
         if let Err(err) = client.batch_execute("SAVEPOINT sp_debug").await {
             let _ = client.batch_execute("ROLLBACK").await;
             tracing::warn!(error = %err, "pg log sink SAVEPOINT sp_debug failed");
             return PgBatchFlushOutcome::uncommitted(errors + 1);
         }
-        match exec_debug_unnest_pg(&client, debug_rows).await {
+        match exec_debug_unnest_pg(&client, &plain_debug).await {
             Ok(()) => {
                 if let Err(err) = client.batch_execute("RELEASE SAVEPOINT sp_debug").await {
                     let _ = client.batch_execute("ROLLBACK").await;
@@ -3037,6 +3563,15 @@ async fn flush_batch_pg(
                     return PgBatchFlushOutcome::uncommitted(errors + 1);
                 }
                 debug_ok = debug_rows.len();
+                for item in debug_rows {
+                    if item.notify_parent {
+                        push_committed_id(
+                            &mut committed_request_ids,
+                            &mut committed_seen,
+                            &item.row.request_id,
+                        );
+                    }
+                }
             }
             Err(err) => {
                 errors += 1;
@@ -3051,12 +3586,12 @@ async fn flush_batch_pg(
                     return PgBatchFlushOutcome::uncommitted(errors);
                 }
                 tracing::warn!(error = %err, count = debug_rows.len(), "request_log_debug batch failed, isolating poison rows");
-                for row in debug_rows {
+                for item in debug_rows {
                     if client.batch_execute("SAVEPOINT sp_dbg_row").await.is_err() {
                         let _ = client.batch_execute("ROLLBACK").await;
                         return PgBatchFlushOutcome::uncommitted(errors + 1);
                     }
-                    match exec_debug_unnest_pg(&client, std::slice::from_ref(row)).await {
+                    match exec_debug_unnest_pg(&client, std::slice::from_ref(&item.row)).await {
                         Ok(()) => {
                             if client
                                 .batch_execute("RELEASE SAVEPOINT sp_dbg_row")
@@ -3067,6 +3602,13 @@ async fn flush_batch_pg(
                                 return PgBatchFlushOutcome::uncommitted(errors + 1);
                             }
                             debug_ok += 1;
+                            if item.notify_parent {
+                                push_committed_id(
+                                    &mut committed_request_ids,
+                                    &mut committed_seen,
+                                    &item.row.request_id,
+                                );
+                            }
                         }
                         Err(_) => {
                             errors += 1;
@@ -3107,6 +3649,11 @@ async fn flush_batch_pg(
                     return PgBatchFlushOutcome::uncommitted(errors + 1);
                 }
                 merges_ok += 1;
+                push_committed_id(
+                    &mut committed_request_ids,
+                    &mut committed_seen,
+                    &merge.parent_request_id,
+                );
             }
             Err(err) => {
                 tracing::warn!(
@@ -3143,6 +3690,8 @@ async fn flush_batch_pg(
         merges_ok,
         errors,
         committed: true,
+        committed_request_ids,
+        committed_row_ids,
     }
 }
 
@@ -3509,7 +4058,7 @@ mod tests {
                     state.pending.get("req-flushed-idem"),
                     Some(LiveInflightOp::Finish {
                         session_key: Some(sk),
-                        recent: Some((_, json)),
+                        recent: Some((_, json, _)),
                     }) if sk == "sess-idem" && !json.is_empty()
                 ),
                 "duplicate clear_inflight on flushed request must preserve session_key and recent payload"
@@ -3677,7 +4226,7 @@ mod tests {
             assert_eq!(q.usage[0].duration_ms, Some(1700));
             assert!(q.merges.is_empty());
             assert_eq!(q.debug.len(), 1);
-            let dbg: serde_json::Value = serde_json::from_str(&q.debug[0].record_json).unwrap();
+            let dbg: serde_json::Value = serde_json::from_str(&q.debug[0].row.record_json).unwrap();
             assert_eq!(dbg["request_id"], "req_parent_norm");
             assert_eq!(dbg["duration_ms"], 1700);
             let list = dbg["hop_meta"]["tool_continuations"].as_array().unwrap();
@@ -3732,9 +4281,9 @@ mod tests {
             let dbg_row = q
                 .debug
                 .iter()
-                .find(|d| d.request_id == "req_parent_dbg")
+                .find(|d| d.row.request_id == "req_parent_dbg")
                 .unwrap();
-            let dbg: serde_json::Value = serde_json::from_str(&dbg_row.record_json).unwrap();
+            let dbg: serde_json::Value = serde_json::from_str(&dbg_row.row.record_json).unwrap();
             assert_eq!(dbg["inbound_body"]["hello"], "world");
             assert_eq!(dbg["hop_meta"]["via"], "craggemini");
             assert_eq!(dbg["duration_ms"], 1100);
@@ -3905,10 +4454,13 @@ mod tests {
         bounded.requeue_uncommitted_batch(
             vec![usage_row("req_old_1"), usage_row("req_old_2")],
             vec![],
-            vec![RequestDebugRow {
-                request_id: "req_old_dbg".to_string(),
-                ts: "2026-12-17T00:00:00.000Z".to_string(),
-                record_json: "{}".to_string(),
+            vec![QueuedDebugRow {
+                row: RequestDebugRow {
+                    request_id: "req_old_dbg".to_string(),
+                    ts: "2026-12-17T00:00:00.000Z".to_string(),
+                    record_json: "{}".to_string(),
+                },
+                notify_parent: false,
             }],
             vec![],
         );
@@ -3926,5 +4478,341 @@ mod tests {
             let ids: Vec<&str> = q.usage.iter().map(|r| r.request_id.as_str()).collect();
             assert_eq!(ids, vec!["req_old_1", "req_old_2", "req_new_1"]);
         }
+    }
+
+    #[tokio::test]
+    async fn lifecycle_observer_and_redis_usage_logs_pubsub_channel() {
+        let sink = GatewayLogSink::new(
+            lazy_test_pg_db(),
+            LogSinkConfig {
+                auto_spawn_worker: false,
+                ..LogSinkConfig::default()
+            },
+        );
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let ev_clone = Arc::clone(&events);
+        sink.attach_lifecycle_observer(Arc::new(move |ev| match ev {
+            LocalLogLifecycleEvent::Inflight { request_id, .. } => {
+                ev_clone.lock().push(format!("inflight:{request_id}"));
+            }
+            LocalLogLifecycleEvent::ClearInflight { request_id } => {
+                ev_clone.lock().push(format!("clear:{request_id}"));
+            }
+            LocalLogLifecycleEvent::LiveRecentOnly { request_id, .. } => {
+                ev_clone.lock().push(format!("recent:{request_id}"));
+            }
+        }));
+
+        sink.mark_inflight(
+            "req-obs-1",
+            &InflightMeta {
+                request_id: CompactString::from("req-obs-1"),
+                model: CompactString::from("claude-sonnet-4-6"),
+                protocol: CompactString::from("anthropic"),
+                ..InflightMeta::default()
+            },
+        );
+        sink.clear_inflight("req-obs-1");
+        sink.record_live_recent(
+            &UsageLogRow {
+                id: "row-obs-2".into(),
+                request_id: "req-obs-2".into(),
+                status: Some(429),
+                ..UsageLogRow::default()
+            },
+            1_796_612_400_000,
+        );
+        assert_eq!(
+            *events.lock(),
+            vec![
+                "inflight:req-obs-1".to_owned(),
+                "clear:req-obs-1".to_owned(),
+                "recent:req-obs-2".to_owned()
+            ]
+        );
+
+        let Some(redis_url) = ["TEST_REDIS_URL", "VM2API_TEST_REDIS_URL"]
+            .iter()
+            .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))
+        else {
+            return;
+        };
+        let prefix = format!("test-ul-sse-{}:", std::process::id());
+        let cache = Arc::new(
+            GatewayCache::connect(GatewayCacheConfig {
+                key_prefix: prefix,
+                redis_url: Some(redis_url.clone()),
+                ..GatewayCacheConfig::default()
+            })
+            .await,
+        );
+        assert!(
+            cache
+                .usage_logs_notify_channel()
+                .ends_with("usage_logs:committed")
+        );
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (shut_tx, shut_rx) = tokio::sync::watch::channel(false);
+        let sub = crate::cache::spawn_redis_usage_logs_subscriber(
+            redis_url,
+            Arc::clone(&cache),
+            Arc::new(move |ev| {
+                let _ = tx.send(ev);
+            }),
+            shut_rx,
+        );
+
+        // Wait for Connected.
+        let conn_ev = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("connected timeout")
+            .expect("connected ev");
+        assert_eq!(
+            conn_ev,
+            crate::cache::RedisUsageLogsEvent::Connected { reconnected: false }
+        );
+
+        // Publish a hint and verify subscriber receives it.
+        let payload = serde_json::json!({
+            "source": "peer-instance",
+            "ts": 1_796_612_400_123i64,
+            "ids": ["req-peer-1", "req-peer-2"],
+            "live_recent_only": false
+        })
+        .to_string();
+        assert!(cache.publish_usage_logs_hint(&payload).await);
+
+        let hint_ev = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("hint timeout")
+            .expect("hint ev");
+        assert_eq!(
+            hint_ev,
+            crate::cache::RedisUsageLogsEvent::Hint {
+                source: "peer-instance".into(),
+                generation: None,
+                seq: None,
+                ts_ms: 1_796_612_400_123,
+                ids: vec!["req-peer-1".into(), "req-peer-2".into()],
+                row_ids: Vec::new(),
+                live_recent_only: false,
+                gap: false,
+            }
+        );
+
+        let _ = shut_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), sub).await;
+    }
+
+    #[tokio::test]
+    async fn p2_3_log_sink_drop_terminates_redis_hint_loop_without_arc_leak() {
+        let pool = crate::build_pg_pool("postgres://localhost/unused", 1).expect("pool");
+        let cache = Arc::new(
+            GatewayCache::connect(GatewayCacheConfig {
+                key_prefix: format!("test-leak-{}:", std::process::id()),
+                redis_url: None,
+                ..GatewayCacheConfig::default()
+            })
+            .await,
+        );
+        let sink = GatewayLogSink::new_with_cache(
+            StoreDatabase::Postgres(pool),
+            Some(cache),
+            LogSinkConfig {
+                auto_spawn_worker: true,
+                ..LogSinkConfig::default()
+            },
+        );
+        let weak = Arc::downgrade(&sink);
+        let _ = sink.drain(Duration::from_millis(100)).await;
+        drop(sink);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            weak.strong_count(),
+            0,
+            "dropping GatewayLogSink must terminate run_redis_hint_loop without self-sender Arc cycle leak"
+        );
+    }
+
+    #[tokio::test]
+    async fn p1_6_redis_live_recent_write_completes_before_pubsub_hint() {
+        let Some(redis_url) = ["TEST_REDIS_URL", "VM2API_TEST_REDIS_URL"]
+            .iter()
+            .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))
+        else {
+            eprintln!("skip: TEST_REDIS_URL not set");
+            return;
+        };
+        let prefix = format!("test-p1-6-order-{}:", std::process::id());
+        let cache = Arc::new(
+            GatewayCache::connect(GatewayCacheConfig {
+                key_prefix: prefix,
+                redis_url: Some(redis_url.clone()),
+                ..GatewayCacheConfig::default()
+            })
+            .await,
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (shut_tx, shut_rx) = tokio::sync::watch::channel(false);
+        let sub = crate::cache::spawn_redis_usage_logs_subscriber(
+            redis_url,
+            Arc::clone(&cache),
+            Arc::new(move |ev| {
+                let _ = tx.send(ev);
+            }),
+            shut_rx,
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("connected timeout");
+
+        let pool = crate::build_pg_pool("postgres://localhost/unused", 1).expect("pool");
+        let sink = GatewayLogSink::new_with_cache(
+            StoreDatabase::Postgres(pool),
+            Some(Arc::clone(&cache)),
+            LogSinkConfig {
+                auto_spawn_worker: true,
+                ..LogSinkConfig::default()
+            },
+        );
+        let req_id = format!("req-p1-6-order-{}", current_time_ms());
+        sink.record_live_recent(
+            &UsageLogRow {
+                id: req_id.clone(),
+                request_id: req_id.clone(),
+                model: Some("claude-sonnet-4-6".into()),
+                status: Some(200),
+                ..UsageLogRow::default()
+            },
+            current_time_ms(),
+        );
+
+        // The instant the Pub/Sub hint arrives, MGET MUST already see the written live:recent key!
+        let hint_ev = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match rx.recv().await {
+                    Some(crate::cache::RedisUsageLogsEvent::Hint {
+                        ids,
+                        live_recent_only,
+                        ..
+                    }) if ids.contains(&req_id) => return (ids, live_recent_only),
+                    Some(_) => continue,
+                    None => panic!("subscriber closed"),
+                }
+            }
+        })
+        .await
+        .expect("hint timeout");
+        assert!(hint_ev.1, "expected live_recent_only=true hint");
+
+        let mget = cache
+            .mget_live_recent_entries(std::slice::from_ref(&req_id))
+            .await
+            .expect("mget ok");
+        assert!(
+            mget.contains_key(&req_id),
+            "Redis live:recent:req:{req_id} MUST be written BEFORE Pub/Sub hint is published; mget was empty!"
+        );
+
+        let _ = shut_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), sub).await;
+    }
+
+    #[tokio::test]
+    async fn p2_2_pg_queued_tool_continuation_in_later_debug_batch_notifies_parent_id() {
+        let Some(base_url) = ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
+            std::env::var(k)
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        }) else {
+            eprintln!("skip: VM2API_TEST_PG_URL not set");
+            return;
+        };
+        let schema = format!("log_sink_p2_2_{}_{}", std::process::id(), current_time_ms());
+        let (admin_client, admin_conn) = tokio_postgres::connect(&base_url, tokio_postgres::NoTls)
+            .await
+            .expect("connect pg");
+        tokio::spawn(async move {
+            let _ = admin_conn.await;
+        });
+        admin_client
+            .batch_execute(&format!("CREATE SCHEMA \"{schema}\""))
+            .await
+            .expect("create schema");
+        let sep = if base_url.contains('?') { '&' } else { '?' };
+        let scoped_url = format!("{base_url}{sep}options=-csearch_path%3D{schema}");
+        let pool = crate::build_pg_pool(&scoped_url, 2).expect("pg pool");
+        let c = pool.get().await.expect("pg client");
+        let cols_ddl: String = USAGE_LOG_COLUMNS
+            .iter()
+            .map(|(name, ty)| format!("{name} {ty}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        c.batch_execute(&format!(
+            "CREATE TABLE usage_logs ({cols_ddl}, PRIMARY KEY (id), UNIQUE (request_id));
+             CREATE TABLE request_log_debug (
+                 request_id TEXT PRIMARY KEY,
+                 ts TEXT,
+                 record_json TEXT
+             );"
+        ))
+        .await
+        .expect("create minimal tables");
+
+        let sink = GatewayLogSink::new(
+            StoreDatabase::Postgres(pool),
+            LogSinkConfig {
+                batch_size: 2,
+                auto_spawn_worker: false,
+                ..LogSinkConfig::default()
+            },
+        );
+        sink.enqueue_usage(UsageLogRow {
+            id: "ul-p22-parent".into(),
+            request_id: "req-p22-parent".into(),
+            created_at: "2026-12-19T09:22:00.000Z".into(),
+            model: Some("gemini-2.5-pro".into()),
+            status: Some(200),
+            ..UsageLogRow::default()
+        });
+        // Fill batch 1 of q.debug with 2 unrelated rows so parent's continuation debug lands in batch 2!
+        sink.enqueue_debug(RequestDebugRow {
+            request_id: "req-other-1".into(),
+            ts: "2026-12-19T09:22:00.001Z".into(),
+            record_json: "{}".into(),
+        });
+        sink.enqueue_debug(RequestDebugRow {
+            request_id: "req-other-2".into(),
+            ts: "2026-12-19T09:22:00.002Z".into(),
+            record_json: "{}".into(),
+        });
+        sink.merge_tool_continuation(
+            "req-p22-parent",
+            50,
+            ToolContinuationRecord {
+                request_id: "req-p22-child".into(),
+                ts: "2026-12-19T09:22:00.050Z".into(),
+                duration_ms: 50,
+                ..ToolContinuationRecord::default()
+            },
+        );
+
+        let (u1, _, d1, e1, ids1) = sink.flush_one_batch_with_ids().await;
+        assert_eq!((u1, d1, e1), (1, 2, 0));
+        assert!(ids1.contains(&"req-p22-parent".to_owned()));
+
+        // Batch 2 commits parent's continuation debug row -> MUST emit parent request_id again!
+        let (u2, _, d2, e2, ids2) = sink.flush_one_batch_with_ids().await;
+        assert_eq!((u2, d2, e2), (0, 1, 0));
+        assert!(
+            ids2.contains(&"req-p22-parent".to_owned()),
+            "later debug batch containing queued tool continuation must notify parent_request_id, got {ids2:?}"
+        );
+
+        let _ = admin_client
+            .batch_execute(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
+            .await;
     }
 }
