@@ -3591,15 +3591,25 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn extra4680_grant_switch() {
-        grant_switch_schedule(1, "extra4680").await;
+        let (dir, rt) = grant_fixture().await;
+        grant_switch_schedule(&rt, 1, "extra4680").await;
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
-    pub(crate) async fn grant_switch_schedule(seed: u64, context: &str) {
+    pub(crate) async fn grant_fixture() -> (PathBuf, Arc<GatewaySlotCredRuntime>) {
         let pg = std::env::var("QUOTA_TEST_DATABASE_URL").ok();
         let (dir, rt, _) = match pg {
             Some(url) => build_runtime_with_database(json!({}), url).await,
             None => build_test_runtime(json!({})).await,
         };
+        (dir, rt)
+    }
+
+    pub(crate) async fn grant_switch_schedule(
+        rt: &GatewaySlotCredRuntime,
+        seed: u64,
+        context: &str,
+    ) {
         let id = &format!("fake-grant-switch-{seed}");
         let vm = |account| {
             json!({"id":id,"platform":"openai","status":"running",
@@ -3610,11 +3620,11 @@ pub(crate) mod tests {
         } else {
             ("fake-b", "fake-a")
         };
-        seed_codex_vm(&rt, id, vm(a));
+        seed_codex_vm(rt, id, vm(a));
         let request = rt.vm_store.read(id).unwrap().unwrap();
         let account = crate::cp_routes::vm_codex::codex_record_account(&request);
         assert!(account.is_some());
-        seed_codex_vm(&rt, id, vm(b));
+        seed_codex_vm(rt, id, vm(b));
         let err = rt.handle_shared_refresh_error(
             id,
             account,
@@ -3624,7 +3634,6 @@ pub(crate) mod tests {
         );
         assert_eq!(err.code, "oauth_revoked");
         let after = to_serde(&JsValue::Object(rt.vm_store.read(id).unwrap().unwrap()));
-        std::fs::remove_dir_all(dir).unwrap();
         assert_eq!(after["status"], "running", "{context} grant switch");
         assert_eq!(after["schedulable"], true);
         assert!(after.get("refresh_error").is_none());

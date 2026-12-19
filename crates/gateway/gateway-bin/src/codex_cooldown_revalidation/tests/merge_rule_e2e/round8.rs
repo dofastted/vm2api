@@ -628,27 +628,42 @@ async fn partial_schedule(pg: Option<&vm2_store::Store>, t: u64, seed: u64, cont
 
 #[tokio::test]
 async fn deterministic_round8_interleavings() {
+    use crate::cp_routes::codex_cred_runtime::tests::{grant_fixture, grant_switch_schedule};
     let _guard = PG_SLOT.lock().await;
     let seeds = std::env::var("CODEX_QUOTA_SEEDS")
         .map(|s| s.parse::<u64>().unwrap())
         .unwrap_or(16);
+    // Share the pools for the entire run. Only the slot row and writer clock are per schedule.
+    let writer = vm2_store::time::ManualClock::new(CLOCK_T0 as i64);
+    let pg = database().await.map(|store| {
+        vm2_store::Store::new(
+            store.db().clone(),
+            writer.clone(),
+            vm2_store::config::CacheConfig::from_env(),
+            Default::default(),
+        )
+    });
+    let pg = pg.as_ref();
+    let (dir, grants) = grant_fixture().await;
     for seed in 1..=seeds {
-        let t = CLOCK_T0 + seed * 1000;
+        let t = CLOCK_T0 + (seed - 1) * 1000;
         for step in 0..6 {
             let context = format!("seed={seed} step={step}");
             let schedule = (step + seed - 1) % 6;
-            let pg = fresh_database(if schedule == 2 { U } else { t + 5000 }).await;
-            let pg = pg.as_ref();
+            writer.set(if schedule == 2 { U } else { t + 5000 } as i64);
+            if let Some(db) = pg {
+                let _ = db
+                    .codex_slot_runtime()
+                    .delete("vm-test")
+                    .await
+                    .unwrap()
+                    .into_parts();
+            }
             match schedule {
                 0 => partial_schedule(pg, t, seed, &context).await,
                 1 => reverse_schedule(pg, t, &context).await,
                 2 => promotion_schedule(pg, &context).await,
-                3 => {
-                    crate::cp_routes::codex_cred_runtime::tests::grant_switch_schedule(
-                        seed, &context,
-                    )
-                    .await
-                }
+                3 => grant_switch_schedule(&grants, seed, &context).await,
                 4 => future_schedule(pg, t, &context).await,
                 _ => {
                     if let Some(db) = pg {
@@ -658,4 +673,5 @@ async fn deterministic_round8_interleavings() {
             }
         }
     }
+    std::fs::remove_dir_all(dir).unwrap();
 }
