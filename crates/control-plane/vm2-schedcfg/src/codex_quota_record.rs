@@ -221,7 +221,7 @@ pub fn merge_codex_reading(
     } else {
         held
     };
-    let previous_clock = held.future;
+    let previous_clock = held.future.clone();
     let (merged, applied) = merge_fields(held, incoming, now_ms, order);
 
     let mut extra = held_extra

@@ -351,7 +351,7 @@ fn push_fresh_quota_sample(
     node_key: NodeKey,
     sample: &QuotaSample,
 ) -> bool {
-    push_quota_sample(engine, node_key, sample, [None; 5], None)
+    push_quota_sample(engine, node_key, sample, Default::default(), None)
 }
 
 fn push_quota_sample(
@@ -558,7 +558,7 @@ pub(crate) fn seed_scheduler_from_codex_slots_read(
                 engine,
                 node_key.clone(),
                 sample,
-                picked.future,
+                picked.future.clone(),
                 Some(*origin),
             );
         }

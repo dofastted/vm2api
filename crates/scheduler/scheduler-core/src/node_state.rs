@@ -510,7 +510,7 @@ impl Default for NodeMutable {
             quota_sample_account: None,
             quota_samples: [None; 2],
             quota_reading_sampled_ms: [None; 5],
-            quota_future_clamps: [None; 5],
+            quota_future_clamps: Default::default(),
             quota_reading_origin: [QuotaOrigin::Copy; 5],
             quota_passive_gen: 0,
             host_memory_pressure: false,
@@ -1795,7 +1795,7 @@ impl NodeRuntimeState {
             if switched || !codex {
                 st.quota_samples = [None; 2];
                 st.quota_reading_sampled_ms = [None; 5];
-                st.quota_future_clamps = [None; 5];
+                st.quota_future_clamps = Default::default();
                 st.quota_reading_origin = [QuotaOrigin::Copy; 5];
             }
             if switched {
@@ -1844,7 +1844,7 @@ impl NodeRuntimeState {
             for (memo, stored) in st
                 .quota_future_clamps
                 .iter_mut()
-                .zip(upd.codex_quota_future)
+                .zip(upd.codex_quota_future.iter().cloned())
             {
                 FutureClamp::restore(memo, stored);
             }

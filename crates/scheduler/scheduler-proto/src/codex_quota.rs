@@ -285,44 +285,59 @@ impl QuotaOrigin {
 
 /// High-water mark of a skewed producer. Replaying any earlier future stamp cannot
 /// move the comparison clock forward, even if another future stamp intervened.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct FutureClamp {
     raw: u64,
     clamped: u64,
+    // Remember only actual skewed stamps still above the effective sample time. A normal
+    // observation between two producer stamps must still advance the reading.
+    #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    earlier: std::collections::BTreeSet<u64>,
 }
 
 impl FutureClamp {
     pub fn from_record(value: &Value) -> Option<Self> {
         let raw = value.get("raw")?.as_u64()?;
         let clamped = value.get("clamped")?.as_u64()?;
-        (raw > clamped && clamped > 0).then_some(Self { raw, clamped })
+        let earlier = value.get("earlier").and_then(Value::as_array).into_iter().flatten()
+            .filter_map(Value::as_u64).filter(|at| *at > clamped && *at < raw).collect();
+        (raw > clamped && clamped > 0).then_some(Self { raw, clamped, earlier })
     }
 
     /// A promotion can race live traffic. Restore the highest producer stamp and keep
     /// its first observation time even if another writer observed it later.
     pub fn restore(memo: &mut Option<Self>, stored: Option<Self>) {
-        if let Some(next) = stored
-            && memo.is_none_or(|old| {
-                next.raw > old.raw || (next.raw == old.raw && next.clamped < old.clamped)
-            })
-        {
-            *memo = Some(next);
+        let Some(mut next) = stored else { return };
+        if let Some(old) = memo {
+            if old.raw > next.raw || (old.raw == next.raw && old.clamped < next.clamped) {
+                std::mem::swap(old, &mut next);
+            }
+            next.earlier.insert(old.raw);
+            next.earlier.append(&mut old.earlier);
+            next.earlier.retain(|at| *at > next.clamped && *at < next.raw);
         }
+        *memo = Some(next);
     }
 
     /// The incoming time `at` as stored and compared at `now_ms`, remembering a clamp.
     pub fn apply(memo: &mut Option<FutureClamp>, at: u64, now_ms: u64) -> u64 {
         match memo {
-            Some(m) if m.raw == at || (at > now_ms && at < m.raw) => {
+            Some(m) if m.raw == at || m.earlier.contains(&at) || (at > now_ms && at < m.raw) => {
                 m.clamped = clamp_sample_time(m.clamped, now_ms);
+                if at < m.raw && at > m.clamped {
+                    m.earlier.insert(at);
+                }
                 m.clamped
             }
             _ if at <= now_ms => at,
             _ => {
-                *memo = Some(FutureClamp {
-                    raw: at,
-                    clamped: now_ms,
-                });
+                let mut earlier = std::collections::BTreeSet::new();
+                if let Some(old) = memo.take().filter(|old| old.raw > now_ms) {
+                    earlier = old.earlier;
+                    earlier.retain(|stamp| *stamp > now_ms);
+                    earlier.insert(old.raw);
+                }
+                *memo = Some(FutureClamp {raw: at, clamped: now_ms, earlier});
                 now_ms
             }
         }
@@ -350,7 +365,7 @@ impl<T> Default for QuotaFields<T> {
     fn default() -> Self {
         Self {
             account: None,
-            future: [None; 5],
+            future: Default::default(),
             fields: Default::default(),
         }
     }
@@ -382,7 +397,7 @@ pub fn merge_fields<T>(
     let switched = matches!((&out.account, &incoming.account), (Some(a), Some(b)) if a != b);
     if switched {
         out.fields = Default::default();
-        out.future = [None; 5];
+        out.future = Default::default();
     }
     if incoming.account.is_some() {
         out.account = incoming.account;
@@ -439,7 +454,7 @@ pub fn newest_fields_sourced<T: Clone>(
         {
             continue;
         }
-        for (memo, stored) in out.future.iter_mut().zip(src.future) {
+        for (memo, stored) in out.future.iter_mut().zip(src.future.iter().cloned()) {
             FutureClamp::restore(memo, stored);
         }
         for f in QuotaField::ALL {
@@ -480,7 +495,7 @@ mod tests {
         QuotaFields {
             account: account.map(str::to_owned),
             fields: [w5, w7, credits, None, None],
-            future: [None; 5],
+            future: Default::default(),
         }
     }
 
