@@ -1124,13 +1124,24 @@ describe('request log detail fetch, log stats key, and batch-only reset refresh'
       cacheCreationInputTokens: null,
       cacheReadInputTokens: 0,
       in_flight: true,
-      _live: { phase: 'streaming', started_at: Date.now() - 1000 },
+      _live: {
+        phase: 'streaming',
+        started_at: Date.now() - 1000,
+        attempt_count: 2,
+      },
+    })
+    const errDesktopRow = makeLogRow({
+      id: 'log_desktop_err',
+      requestId: 'req_desktop_err',
+      statusCode: 429,
+      errorCode: 'rate_limit_error',
+      errorLabel: '触发限流',
     })
     mockState.infiniteResult = {
       data: {
         pages: [
           {
-            logs: [codexRow, geminiWriteRow, inFlightRow],
+            logs: [codexRow, geminiWriteRow, inFlightRow, errDesktopRow],
             nextCursor: null,
             hasMore: false,
           },
@@ -1158,6 +1169,9 @@ describe('request log detail fetch, log stats key, and batch-only reset refresh'
     // Tokens column displays actual total loaded input tokens (uncached + cache write + cache read).
     expect(html).toContain('↑</span>240.95K</span>')
     expect(html).toContain('↑</span>2.5K</span>')
+    // Desktop rows keep status tooltips for both in-flight (phase + attempt) and error rows.
+    expect(html).toContain('请求进行中 · 输出中（第 2 次尝试）')
+    expect(html).toContain('触发限流（rate_limit_error）')
   })
 
   it('displays actualInputTokens in Tokens column when persona prompt tokens are hidden from billed inputTokens', () => {
@@ -1199,6 +1213,7 @@ describe('request log detail fetch, log stats key, and batch-only reset refresh'
       id: 'log_mobile_1',
       requestId: 'req_mobile_1',
       statusCode: 429,
+      errorCode: 'rate_limit_error',
       errorLabel: '限流',
       model: 'claude-opus-4-6',
       originalModel: 'claude-opus-4-6',
@@ -1210,8 +1225,23 @@ describe('request log detail fetch, log stats key, and batch-only reset refresh'
       costUsd: 0.025,
       actualCostUsd: 0.025,
     })
+    const liveMobileRow = makeLogRow({
+      id: 'log_mobile_live',
+      requestId: 'req_mobile_live',
+      statusCode: null,
+      in_flight: true,
+      _live: {
+        phase: 'retrying',
+        started_at: Date.now() - 1000,
+        attempt_count: 3,
+      },
+    })
     mockState.infiniteResult = {
-      data: { pages: [{ logs: [errRow], nextCursor: null, hasMore: false }] },
+      data: {
+        pages: [
+          { logs: [errRow, liveMobileRow], nextCursor: null, hasMore: false },
+        ],
+      },
       error: null,
       isLoading: false,
       hasNextPage: false,
@@ -1232,6 +1262,9 @@ describe('request log detail fetch, log stats key, and batch-only reset refresh'
     expect(html).not.toContain('min-w-[900px]')
     expect(html).toContain('429')
     expect(html).toContain('限流')
+    expect(html).toContain('限流（rate_limit_error）')
+    expect(html).toContain('请求进行中 · 重试中（第 3 次尝试）')
+    expect(html).not.toMatch(/<button\b[^>]*>(?:(?!<\/button>).)*<button\b/s)
     expect(html).toContain('claude-opus-4-6')
     expect(html).toContain('slot-m1')
     expect(html).toContain('1.85s')
@@ -1391,6 +1424,10 @@ describe('VirtualizedLogsTable column resize, appearance, and progressive cache-
 
     expect(mockState.capturedRowHeight).toBe(66)
     expect(claudeHtml).toContain('data-logs-table=""')
+    expect(claudeHtml).toContain('role="table"')
+    expect(claudeHtml).toContain('role="columnheader"')
+    expect(claudeHtml).toContain('role="cell"')
+    expect(claudeHtml).not.toContain('role="button"')
     expect(claudeHtml).toContain('data-logs-font-size="lg"')
     expect(claudeHtml).toContain('logs-theme-claude')
     expect(claudeHtml).toContain('data-logs-header=""')

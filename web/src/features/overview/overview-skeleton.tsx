@@ -36,6 +36,7 @@ export function OverviewSkeleton() {
             {repeat(3, (i) => (
               <Sk key={i} className='h-4 w-full' />
             ))}
+            <Sk className='h-3.5 w-4/5' />
           </div>
         </CardContent>
       </Card>
@@ -51,7 +52,7 @@ export function OverviewSkeleton() {
           ))}
         </div>
       </PanelCard>
-      <div className='grid grid-cols-2 gap-3 xl:grid-cols-4'>
+      <div className='grid grid-cols-1 gap-3 min-[420px]:grid-cols-2 xl:grid-cols-4'>
         {repeat(4, (i) => (
           <Sk key={i} className='h-32 rounded-xl min-[440px]:h-24' />
         ))}

@@ -72,50 +72,79 @@ export function StepCard({
       </div>
       <div className={cn('min-w-0 flex-1', !isLast && 'pb-4')}>
         <div
-          role={details ? 'button' : undefined}
-          tabIndex={details ? 0 : undefined}
-          onClick={toggle}
-          onKeyDown={(event) => {
-            if (event.key === 'Enter' || event.key === ' ') {
-              event.preventDefault()
-              toggle()
-            }
-          }}
           className={cn(
             'rounded-lg border p-3 transition-colors sm:p-4',
             style.bg,
-            details && 'cursor-pointer hover:shadow-sm'
+            details && 'hover:shadow-sm'
           )}
         >
-          <div className='flex items-start gap-2'>
-            <Icon className={cn('mt-0.5 h-4 w-4 shrink-0', style.text)} />
-            <div className='min-w-0 flex-1'>
-              <div className='flex items-center justify-between gap-2'>
-                <span className={cn('text-sm font-medium', style.text)}>
-                  {title}
-                </span>
-                <div className='flex items-center gap-1'>
+          {details ? (
+            <button
+              type='button'
+              aria-expanded={expanded}
+              onClick={toggle}
+              className='flex w-full cursor-pointer items-start gap-2 rounded-xs text-left focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none'
+            >
+              <Icon
+                className={cn('mt-0.5 h-4 w-4 shrink-0', style.text)}
+                aria-hidden='true'
+              />
+              <div className='min-w-0 flex-1'>
+                <div className='flex items-center justify-between gap-2'>
+                  <span className={cn('text-sm font-medium', style.text)}>
+                    {title}
+                  </span>
+                  <div className='flex items-center gap-1'>
+                    {offsetMs != null ? (
+                      <span className='font-mono text-xs text-muted-foreground'>
+                        +{Math.round(offsetMs)}ms
+                      </span>
+                    ) : null}
+                    {expanded ? (
+                      <ChevronDown
+                        className='h-4 w-4 text-muted-foreground'
+                        aria-hidden='true'
+                      />
+                    ) : (
+                      <ChevronRight
+                        className='h-4 w-4 text-muted-foreground'
+                        aria-hidden='true'
+                      />
+                    )}
+                  </div>
+                </div>
+                {subtitle ? (
+                  <p className='mt-0.5 line-clamp-2 text-xs text-muted-foreground'>
+                    {subtitle}
+                  </p>
+                ) : null}
+              </div>
+            </button>
+          ) : (
+            <div className='flex items-start gap-2'>
+              <Icon
+                className={cn('mt-0.5 h-4 w-4 shrink-0', style.text)}
+                aria-hidden='true'
+              />
+              <div className='min-w-0 flex-1'>
+                <div className='flex items-center justify-between gap-2'>
+                  <span className={cn('text-sm font-medium', style.text)}>
+                    {title}
+                  </span>
                   {offsetMs != null ? (
                     <span className='font-mono text-xs text-muted-foreground'>
                       +{Math.round(offsetMs)}ms
                     </span>
                   ) : null}
-                  {details ? (
-                    expanded ? (
-                      <ChevronDown className='h-4 w-4 text-muted-foreground' />
-                    ) : (
-                      <ChevronRight className='h-4 w-4 text-muted-foreground' />
-                    )
-                  ) : null}
                 </div>
+                {subtitle ? (
+                  <p className='mt-0.5 line-clamp-2 text-xs text-muted-foreground'>
+                    {subtitle}
+                  </p>
+                ) : null}
               </div>
-              {subtitle ? (
-                <p className='mt-0.5 line-clamp-2 text-xs text-muted-foreground'>
-                  {subtitle}
-                </p>
-              ) : null}
             </div>
-          </div>
+          )}
           {expanded && details ? (
             <div className='mt-3 border-t border-current/10 pt-3'>
               {details}
