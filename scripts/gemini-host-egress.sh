@@ -11,7 +11,9 @@ octet3=$((252 + $2 / 64))
 base=$((4 * ($2 % 64)))
 gateway=198.18.$octet3.$((base + 1))
 guest=198.18.$octet3.$((base + 2))
-rule_pref=$((50 + $2))
+# Keep every environment ahead of host VPN policy routing. Each rule is
+# scoped to its unique guest /32, so priorities can share the legacy band.
+rule_pref=$((50 + $2 % 8))
 namespace=$prefix
 host_link=${prefix}h
 peer_link=${prefix}p
