@@ -526,19 +526,7 @@ describe('vendor icon files', () => {
     expect(cohereMonogram?.textContent).toBe('C')
     expect(cohereMonogram?.attributes.class).toContain('size-5')
 
-    // 切换到另一个静态图标厂商时按 file 重置失败状态
-    await act(async () => {
-      root.render(
-        createElement(ModelVendorIcon, {
-          modelId: 'mimo-v2-flash',
-          className: 'size-5',
-        })
-      )
-    })
-    const xiaomiImg = findNode(container, (n) => n.tagName === 'IMG')
-    expect(xiaomiImg).not.toBeNull()
-    expect(xiaomiImg?.attributes.src).toContain('xiaomi')
-
+    // 失败的 Cohere 直接切到成功的 Grok：保持同一错误边界挂载，按 resetKey 恢复渲染
     await act(async () => {
       root.render(
         createElement(ModelVendorIcon, {
@@ -553,6 +541,19 @@ describe('vendor icon files', () => {
     )
     expect(grokSvg).not.toBeNull()
     expect(grokSvg?.attributes.class).toContain('size-7')
+
+    // 切换到纯静态图标厂商时渲染静态 SVG
+    await act(async () => {
+      root.render(
+        createElement(ModelVendorIcon, {
+          modelId: 'mimo-v2-flash',
+          className: 'size-5',
+        })
+      )
+    })
+    const xiaomiImg = findNode(container, (n) => n.tagName === 'IMG')
+    expect(xiaomiImg).not.toBeNull()
+    expect(xiaomiImg?.attributes.src).toContain('xiaomi')
 
     act(() => {
       root.unmount()
