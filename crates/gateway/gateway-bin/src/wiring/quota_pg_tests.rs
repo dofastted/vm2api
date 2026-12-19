@@ -33,9 +33,13 @@ pub(crate) async fn flush_test_frames(
     } else if let Some(frame) = pending.remove("vm-test") {
         // Without a database the fixture substitutes only the locked row write; the merge run
         // under the lock, ownership re-check included, is the production one.
-        if let Some((saved, _)) =
+        if let Some((mut saved, _, applied)) =
             apply_queued_codex_event(engine, row.clone(), &frame, engine.now_ms())
         {
+            // The revision `merge_with` stamps under the lock.
+            let rev = vm2_store::repos::codex_slot_runtime::row_revision(row.as_ref()) + 1;
+            vm2_store::repos::codex_slot_runtime::set_row_revision(&mut saved, rev);
+            ack_committed_codex_event(engine, &frame, applied, rev);
             *row = Some(saved);
         }
     }
