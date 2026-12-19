@@ -595,6 +595,24 @@ impl PriceEngine for GatewayPriceEngine {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
+            if via.to_ascii_lowercase().starts_with("codex") {
+                let has_fast_alias = [
+                    Some(model),
+                    row.get("requested_model").and_then(Value::as_str),
+                    row.get("model").and_then(Value::as_str),
+                    row.get("upstream_model").and_then(Value::as_str),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|m| {
+                    gateway_platform::codex_oauth::resolve_codex_fast_alias(m)
+                        .1
+                        .is_some()
+                });
+                if has_fast_alias {
+                    input.service_tier = Some("priority".to_owned());
+                }
+            }
             input.channel = PricingChannelContext {
                 via: Some(via.to_owned()),
                 auth_method: row
@@ -1345,6 +1363,21 @@ mod tests {
         let fb_cols = engine.cost_columns(&fb_row, "custom-unpriced-vendor-id", 0);
         assert_eq!(fb_cols.pricing_model, "claude-sonnet-5");
         close(fb_cols.total_cost.expect("total_cost"), expected_base);
+
+        // 5. Historical Codex `-fast` row with stale `service_tier = "standard"` reprices at priority.
+        let codex_fast_row = json!({
+            "via": "codex-kernel",
+            "requested_model": "gpt-5.5-fast",
+            "model": "gpt-5.5-fast",
+            "upstream_model": "gpt-5.5",
+            "service_tier": "standard",
+            "input_tokens": 100_000,
+            "output_tokens": 10_000,
+            "cache_read_tokens": 20_000,
+        });
+        let fast_cols = engine.cost_columns(&codex_fast_row, "gpt-5.5", 0);
+        assert_eq!(fast_cols.pricing_model, "gpt-5.5");
+        close(fast_cols.total_cost.expect("total_cost"), 2.025);
     }
 
     #[test]

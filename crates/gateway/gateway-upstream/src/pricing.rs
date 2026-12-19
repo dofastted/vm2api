@@ -3380,8 +3380,13 @@ impl PriceCatalog {
         let req_speed = billed_speed_str(input.speed.as_deref());
         let (mode, service_tier): (&'static str, Option<String>) =
             if resolved.platform == PricingPlatform::OpenAi {
-                let Some(norm_tier) = normalize_openai_service_tier(input.service_tier.as_deref())
-                else {
+                let effective_tier_raw = input
+                    .service_tier
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| strip_model_decorations(model).1.then_some("priority"));
+                let Some(norm_tier) = normalize_openai_service_tier(effective_tier_raw) else {
                     return UnifiedCostBreakdown {
                         known: false,
                         pricing_model: Some(resolved.id),
@@ -4560,5 +4565,43 @@ mod tests {
         assert!(!ov_cost.long_context);
         close(ov_cost.input_cost, round8(usd(150_000, 0.2)));
         close(ov_cost.web_search_cost, 0.02);
+    }
+
+    #[test]
+    fn openai_fast_alias_bills_priority_when_service_tier_omitted() {
+        let cat = PriceCatalog::new();
+        let usage = UnifiedPricingInput {
+            input_tokens: 100_000,
+            output_tokens: 10_000,
+            cache_read_tokens: 20_000,
+            ..Default::default()
+        };
+        let std_cost = cat.calculate_cost("gpt-5.5", &usage, 1.0, 0);
+        assert!(std_cost.known);
+        assert_eq!(std_cost.mode, "standard");
+        assert_eq!(std_cost.service_tier.as_deref(), Some("standard"));
+        close(std_cost.total_cost, round8(0.81));
+
+        // `-fast` suffix with omitted service_tier bills at OpenAI priority (2.5x on gpt-5.5).
+        for alias in ["gpt-5.5-fast", "openai/gpt-5.5-fast"] {
+            let fast_cost = cat.calculate_cost(alias, &usage, 1.0, 0);
+            assert!(fast_cost.known, "{alias} must be known");
+            assert_eq!(fast_cost.pricing_model.as_deref(), Some("gpt-5.5"));
+            assert_eq!(fast_cost.mode, "priority");
+            assert_eq!(fast_cost.service_tier.as_deref(), Some("fast"));
+            close(fast_cost.input_cost, round8(1.25));
+            close(fast_cost.output_cost, round8(0.75));
+            close(fast_cost.cache_read_cost, round8(0.025));
+            close(fast_cost.total_cost, round8(2.025));
+        }
+
+        // Explicit service_tier (e.g. flex) is still respected when provided directly.
+        let flex_usage = UnifiedPricingInput {
+            service_tier: Some("flex".to_owned()),
+            ..usage
+        };
+        let flex_cost = cat.calculate_cost("gpt-5.5-fast", &flex_usage, 1.0, 0);
+        assert!(flex_cost.known);
+        assert_eq!(flex_cost.mode, "flex");
     }
 }

@@ -194,6 +194,28 @@ pub(super) fn canonical_logged_usage_account_id(
     }
 }
 
+/// Align billed `service_tier` with outbound Codex `-fast` alias rewriting
+/// (`codex_oauth.rs:resolve_codex_fast_alias` sends `service_tier: "priority"` whenever the
+/// target model ends with `-fast`, overriding any omitted/default inbound `service_tier`).
+pub(super) fn resolve_effective_billing_service_tier<'a>(
+    target_channel: TargetChannel,
+    req_model: &str,
+    up_model: &str,
+    service_tier: Option<&'a str>,
+) -> Option<&'a str> {
+    if matches!(target_channel, TargetChannel::CodexOAuth)
+        && (gateway_platform::codex_oauth::resolve_codex_fast_alias(req_model)
+            .1
+            .is_some()
+            || gateway_platform::codex_oauth::resolve_codex_fast_alias(up_model)
+                .1
+                .is_some())
+    {
+        return Some("priority");
+    }
+    service_tier
+}
+
 pub(super) struct DispatchedAttemptMeta {
     pub(super) upstream_model: String,
     pub(super) outbound_session_id: Option<String>,
@@ -387,6 +409,8 @@ pub(super) async fn record_usage_and_billing_impl(
         }
         cloned
     });
+    let effective_service_tier =
+        resolve_effective_billing_service_tier(target_channel, req_model, up_model, service_tier);
     let pricing_in = UnifiedPricingInput {
         input_tokens: in_tok,
         output_tokens: out_tok,
@@ -397,7 +421,7 @@ pub(super) async fn record_usage_and_billing_impl(
         cache_ttl,
         web_search_requests: extra_billing.web_search_requests,
         speed: fast_mode.then(|| "fast".to_owned()),
-        service_tier: service_tier.map(str::to_owned),
+        service_tier: effective_service_tier.map(str::to_owned),
         advisor_usage: extra_billing.advisor_usage.clone(),
         image: pricing_image,
         channel: PricingChannelContext {
