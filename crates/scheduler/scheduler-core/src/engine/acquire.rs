@@ -22,6 +22,29 @@ use smallvec::SmallVec;
 use std::time::{Duration, Instant};
 
 impl SchedulerEngine {
+    fn check_image_attempt(
+        &self,
+        req: &AcquireRequest,
+        lease_id: &LeaseId,
+    ) -> Result<(), ScheduleError> {
+        if let Some(lease) = self.leases.get(lease_id) {
+            let scope = req
+                .api_key_scope
+                .image_model_ids
+                .as_ref()
+                .map(|_| &req.api_key_scope);
+            if lease.image_scope.as_deref() != scope
+                || (scope.is_some()
+                    && (lease.resolved_pool_id != req.origin_pool_id
+                        || lease.model != req.model
+                        || lease.model_family != req.model_family))
+            {
+                return Err(ScheduleError::Forbidden("image_policy_conflict".into()));
+            }
+        }
+        Ok(())
+    }
+
     /// `/internal/v1/schedule/acquire`
     pub async fn acquire(&self, req: AcquireRequest) -> Result<AcquireResponse, ScheduleError> {
         self.acquire_with_deadline(req, None).await
@@ -73,11 +96,13 @@ impl SchedulerEngine {
 
     fn cached_acquire_reply(
         &self,
-        request_id: &RequestId,
-        attempt_no: u32,
+        req: &AcquireRequest,
     ) -> Result<Option<AcquireResponse>, ScheduleError> {
         let now = self.now_ms();
-        let Some(hit) = self.idempotency.get(&(request_id.clone(), attempt_no)) else {
+        let Some(hit) = self
+            .idempotency
+            .get(&(req.request_id.clone(), req.attempt_no))
+        else {
             return Ok(None);
         };
         if now > hit.expires_at_ms {
@@ -92,6 +117,12 @@ impl SchedulerEngine {
                 "Cached attempt lease is no longer active; use a new request or attempt".to_owned(),
             ));
         }
+        self.check_image_attempt(req, &hit.response.lease_id)?;
+        if req.api_key_scope.image_model_ids.is_some()
+            && hit.response.explain.config_version != self.config_snapshot().config_version()
+        {
+            return Err(ScheduleError::Forbidden("image_policy_conflict".into()));
+        }
         Ok(Some(hit.response.clone()))
     }
 
@@ -104,8 +135,11 @@ impl SchedulerEngine {
         let t_total = Instant::now();
         let req_deadline = combine_req_deadline(explicit_deadline, req.max_wait_ms);
 
+        if !admission::valid_image_scope(&req) {
+            return Err(ScheduleError::Forbidden("image_policy_conflict".into()));
+        }
         if !dry_run {
-            if let Some(reply) = self.cached_acquire_reply(&req.request_id, req.attempt_no)? {
+            if let Some(reply) = self.cached_acquire_reply(&req)? {
                 return Ok(reply);
             }
         }
@@ -116,7 +150,11 @@ impl SchedulerEngine {
 
         // 1. Fail-Closed authorization on origin_pool_id + trusted JEV downgrade pool check.
         let origin_pool = snap.resolve_authorized_pool(&req.origin_pool_id, &req.api_key_scope)?;
-        let (start_pool, is_downgraded) = match req.jev_downgrade_pool_id.as_deref() {
+        let (start_pool, is_downgraded) = match req
+            .jev_downgrade_pool_id
+            .as_deref()
+            .filter(|_| req.api_key_scope.image_model_ids.is_none())
+        {
             Some(dp_id) if !dp_id.is_empty() => (
                 snap.resolve_trusted_downgrade_pool(dp_id, &req.api_key_scope)?,
                 true,
@@ -390,9 +428,11 @@ impl SchedulerEngine {
         let t_total = Instant::now();
         let now = self.now_ms();
         let req_deadline = combine_req_deadline(explicit_deadline, req.next_attempt.max_wait_ms);
-        if let Some(reply) =
-            self.cached_acquire_reply(&req.next_attempt.request_id, req.next_attempt.attempt_no)?
-        {
+        if !admission::valid_image_scope(&req.next_attempt) {
+            return Err(ScheduleError::Forbidden("image_policy_conflict".into()));
+        }
+        self.check_image_attempt(&req.next_attempt, &req.release_lease_id)?;
+        if let Some(reply) = self.cached_acquire_reply(&req.next_attempt)? {
             return Ok(reply);
         }
 
@@ -489,7 +529,12 @@ impl SchedulerEngine {
             &req.next_attempt.origin_pool_id,
             &req.next_attempt.api_key_scope,
         )?;
-        let (start_pool, is_downgraded) = match req.next_attempt.jev_downgrade_pool_id.as_deref() {
+        let (start_pool, is_downgraded) = match req
+            .next_attempt
+            .jev_downgrade_pool_id
+            .as_deref()
+            .filter(|_| req.next_attempt.api_key_scope.image_model_ids.is_none())
+        {
             Some(dp_id) if !dp_id.is_empty() => (
                 snap.resolve_trusted_downgrade_pool(dp_id, &req.next_attempt.api_key_scope)?,
                 true,
@@ -736,7 +781,11 @@ impl SchedulerEngine {
             if has_other_member {
                 return Some(holder_node_key);
             }
-            if let Some(next_id) = cur_pool.fallback_pool_id.as_ref() {
+            if let Some(next_id) = cur_pool
+                .fallback_pool_id
+                .as_ref()
+                .filter(|_| req.api_key_scope.image_model_ids.is_none())
+            {
                 if visited.len() < 3 && !visited.contains(next_id) {
                     if let Ok(next_pool) = snap.resolve_authorized_pool(next_id, &req.api_key_scope)
                     {
@@ -939,8 +988,8 @@ impl SchedulerEngine {
             self.process_due_cooldown_wakeups();
         }
         let now = self.now_ms();
-        // Resolve the same cross-pool parent as the lease before admitting or queuing
-        // any candidate. Walk the authorized chain from its root when bound.
+        // Walk the authorized pool chain from its root when a response or parent
+        // determines the only slot eligible for admission and queueing.
         let continuation_home = req.codex_response_node.clone().or_else(|| {
             req.parent_session_id
                 .as_deref()
@@ -959,19 +1008,22 @@ impl SchedulerEngine {
                     self.resolve_parent_node_key(Some(&key), &req.origin_pool_id, now)
                 })
         });
-        let mut cur_pool =
-            if !is_downgraded && !req.is_ephemeral_probe && continuation_home.is_none() {
-                affinity::locate_existing_session_pool(
-                    snap,
-                    start_pool,
-                    req,
-                    &self.session_sticks,
-                    &self.nodes,
-                    now,
-                )
-            } else {
-                start_pool
-            };
+        let mut cur_pool = if !is_downgraded
+            && !req.is_ephemeral_probe
+            && continuation_home.is_none()
+            && req.api_key_scope.image_model_ids.is_none()
+        {
+            affinity::locate_existing_session_pool(
+                snap,
+                start_pool,
+                req,
+                &self.session_sticks,
+                &self.nodes,
+                now,
+            )
+        } else {
+            start_pool
+        };
 
         let mut visited_pools = SmallVec::<[PoolId; 4]>::new();
         let mut earliest_restricted_until_ms: Option<u64> = None;
@@ -979,6 +1031,11 @@ impl SchedulerEngine {
         let mut waitable_pools: SmallVec<[WaitablePoolPlan; 3]> = SmallVec::new();
 
         loop {
+            if req.api_key_scope.image_model_ids.is_some()
+                && snap.config_version() != self.config_snapshot().config_version()
+            {
+                return Err(ScheduleError::Forbidden("image_policy_conflict".into()));
+            }
             visited_pools.push(cur_pool.id.clone());
             explain.resolved_pool_id = cur_pool.id.clone();
 
@@ -2177,7 +2234,11 @@ impl SchedulerEngine {
 
             // Stage 4: Pool-level ordered fallback chain (max depth 3, cycle-safe, auth + prompt guard)
             let mut advanced_fallback = false;
-            if let Some(next_id) = cur_pool.fallback_pool_id.as_ref().filter(|_| !bound_here) {
+            if let Some(next_id) = cur_pool
+                .fallback_pool_id
+                .as_ref()
+                .filter(|_| !bound_here && req.api_key_scope.image_model_ids.is_none())
+            {
                 if !is_downgraded && visited_pools.len() < 3 && !visited_pools.contains(next_id) {
                     if let Ok(next_pool) = snap.resolve_authorized_pool(next_id, &req.api_key_scope)
                     {

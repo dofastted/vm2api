@@ -184,12 +184,13 @@ pub struct NodeTelemetryUpdate {
     /// (indexed by `QuotaField`). The producer clock never determines a field's order or TTL.
     #[serde(skip)]
     pub codex_quota_future: [Option<crate::codex_quota::FutureClamp>; 5],
-    /// Local restart/promotion seed only: the update re-enters the committed reading (vm.json and
-    /// the runtime row). At an equal sample time it replaces a held official copy, as a cold
-    /// start would pick it, but never a passive frame this node took itself and may not have
-    /// flushed yet.
+    /// Local restart/promotion seed only: the update re-enters a persisted reading of this origin
+    /// (vm.json or the runtime row at a revision). At an equal sample time
+    /// [`crate::codex_quota::QuotaOrigin::seed_wins_tie`] decides whether it replaces the held
+    /// value: a held official copy yes, as a cold start would pick it; a passive frame this node
+    /// took itself and has not seen committed, or a newer row revision, never.
     #[serde(skip)]
-    pub codex_persisted_seed: bool,
+    pub codex_seed_origin: Option<crate::codex_quota::QuotaOrigin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_memory_pressure: Option<bool>,
     /// 238 exhaustion_guard `continuing` band: only sessions already pinned to

@@ -470,15 +470,27 @@ impl FailoverRunner {
         self
     }
 
-    /// Emit parsed Codex runtime telemetry (`x-codex-*` windows/credits/park) to the non-blocking
-    /// PG `codex_slot_runtime` write-behind channel (`P1-1`).
-    pub fn record_codex_runtime_response(
+    /// Apply a Codex upstream response to the scheduler node and emit its parsed runtime
+    /// telemetry (`x-codex-*` windows/credits/park) to the non-blocking PG `codex_slot_runtime`
+    /// write-behind channel (`P1-1`), both under the slot's quota order lock
+    /// ([`codex_quota_order_lock`]).
+    pub fn apply_codex_response(
         &self,
+        node_key: NodeKey,
         vm_id: &str,
         status: StatusCode,
         headers: &HeaderMap,
         body_snippet: Option<&str>,
     ) {
+        let _order = codex_quota_order_lock(vm_id);
+        let before = self.engine.codex_quota_origins(node_key.as_str()).0;
+        let _ = apply_upstream_response_telemetry(
+            &self.engine,
+            node_key.clone(),
+            status,
+            headers,
+            body_snippet,
+        );
         let Some(ref hook) = self.codex_runtime_persist_hook else {
             return;
         };
@@ -487,6 +499,7 @@ impl FailoverRunner {
             extract_codex_runtime_persist_event(vm_id, status, headers, body_snippet, now_ms)
         {
             ev.account_key = codex_node_account_key(&self.engine, vm_id);
+            ev.passive_gens = frame_gens(&self.engine, node_key.as_str(), before);
             hook(ev);
         }
     }
@@ -521,12 +534,15 @@ impl FailoverRunner {
         let vm_id = vm_id.to_owned();
         let sink = Arc::clone(&cell);
         let account = codex_node_account_key(&engine, &vm_id);
-        let mut sampled = [None; 3];
+        // Per field (`QuotaField` order): when the stream last sampled it.
+        let mut sampled = [None; 5];
         let tap = CodexRateLimitTap::with_delta(Box::new(move |headers, merged| {
             if account != codex_node_account_key(&engine, &vm_id) {
                 return;
             }
+            let _order = codex_quota_order_lock(&vm_id);
             let now_ms = engine.now_ms();
+            let before = engine.codex_quota_origins(node_key.as_str()).0;
             let _ = apply_upstream_response_telemetry(
                 &engine,
                 node_key.clone(),
@@ -544,40 +560,34 @@ impl FailoverRunner {
                 )
             {
                 // The write-behind event includes the whole turn so a dropped earlier event
-                // does not lose a window. Only the delta advances its sampling clock, and only
-                // the delta's fields (what the node just took) can win a same-ms tie in PG.
+                // does not lose a window. Only the fields the delta carries (what the node just
+                // took) advance their own sampling clock and can win a same-ms tie in PG; a
+                // utilization and a reset of the same window are dated independently.
                 let delta = crate::quota_headers::parse_codex_ratelimit_headers(headers, now_ms)
                     .unwrap_or_default();
-                let mut fresh = [false; 5];
-                for (i, (id, present)) in [
-                    (
-                        "5h",
-                        delta.quota_util_5h_pct.is_some() || delta.quota_reset_5h_at_ms.is_some(),
-                    ),
-                    (
-                        "7d",
-                        delta.quota_util_7d_pct.is_some() || delta.quota_reset_7d_at_ms.is_some(),
-                    ),
-                ]
-                .into_iter()
-                .enumerate()
-                {
+                let credits = crate::quota_headers::parse_codex_credits_headers(headers, now_ms);
+                let present = [
+                    delta.quota_util_5h_pct.is_some(),
+                    delta.quota_util_7d_pct.is_some(),
+                    credits.is_some(),
+                    delta.quota_reset_5h_at_ms.is_some(),
+                    delta.quota_reset_7d_at_ms.is_some(),
+                ];
+                for (i, present) in present.into_iter().enumerate() {
                     if present {
                         sampled[i] = Some(now_ms);
-                        // A window's reset is dated by the window's own time here.
-                        fresh[i] = true;
-                        fresh[i + 3] = true;
-                    }
-                    if let Some(at) = sampled[i] {
-                        ev.extra_patch
-                            .insert(format!("codex_{id}_sampled_at"), serde_json::json!(at));
                     }
                 }
-                if crate::quota_headers::parse_codex_credits_headers(headers, now_ms).is_some() {
-                    sampled[2] = Some(now_ms);
-                    fresh[2] = true;
+                for (id, used, reset) in [("5h", 0, 3), ("7d", 1, 4)] {
+                    for (suffix, i) in [("sampled_at", used), ("reset_sampled_at", reset)] {
+                        if let Some(at) = sampled[i] {
+                            ev.extra_patch
+                                .insert(format!("codex_{id}_{suffix}"), serde_json::json!(at));
+                        }
+                    }
                 }
-                ev.carried = fresh.map(|f| !f);
+                ev.carried = present.map(|p| !p);
+                ev.passive_gens = frame_gens(&engine, node_key.as_str(), before);
                 if let (Some(c), Some(at)) = (&mut ev.credits, sampled[2]) {
                     c.fetched_at_ms = at;
                 }
@@ -1089,8 +1099,36 @@ pub(crate) fn extract_rejected_betas_from_error_body(
     found
 }
 
-/// The `account_session_key` of slot `vm_id`'s Codex node right now: the account a passive
-/// reading of this response belongs to (the quota merge rule keys on it).
+/// Stripes of the per-slot Codex quota order lock.
+const CODEX_QUOTA_ORDER_STRIPES: usize = 64;
+static CODEX_QUOTA_ORDER: [parking_lot::Mutex<()>; CODEX_QUOTA_ORDER_STRIPES] =
+    [const { parking_lot::const_mutex(()) }; CODEX_QUOTA_ORDER_STRIPES];
+
+/// The slot's Codex quota order lock. A passive reading is applied to the scheduler node and
+/// handed to the write-behind queue under it, so the node and the queue (and through it PG)
+/// order two readings of the same millisecond the same way (#4680 review P1-2). Neither step
+/// blocks: the node update is in memory and the queue send is `try_send`.
+fn codex_quota_order_lock(vm_id: &str) -> parking_lot::MutexGuard<'static, ()> {
+    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+    let hash = BuildHasherDefault::<DefaultHasher>::default().hash_one(vm_id.trim());
+    CODEX_QUOTA_ORDER[(hash % CODEX_QUOTA_ORDER_STRIPES as u64) as usize].lock()
+}
+
+/// Per field, the node's passive frame counter value of a frame applied after the counter read
+/// `before` (under the order lock: the frame just applied), `0` for a field it did not install.
+fn frame_gens(engine: &SchedulerEngine, node_key: &str, before: u64) -> [u64; 5] {
+    engine
+        .codex_quota_origins(node_key)
+        .1
+        .map(|origin| match origin {
+            scheduler_proto::codex_quota::QuotaOrigin::Local(generation) if generation > before => {
+                generation
+            }
+            _ => 0,
+        })
+}
+
+/// Account a passive reading of this response belongs to.
 fn codex_node_account_key(engine: &SchedulerEngine, vm_id: &str) -> CompactString {
     engine
         .config_snapshot()

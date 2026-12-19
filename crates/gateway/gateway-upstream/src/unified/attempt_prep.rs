@@ -974,6 +974,7 @@ impl FailoverRunner {
             origin_pool_id: acq.origin_pool_id.clone(),
             jev_downgrade_pool_id: acq.jev_downgrade_pool_id.cloned(),
             api_key_scope: ApiKeyScope {
+                image_model_ids: None,
                 api_key_id: acq.ctx.api_key.id.clone(),
                 pool_binding_mode,
                 default_pool_id,

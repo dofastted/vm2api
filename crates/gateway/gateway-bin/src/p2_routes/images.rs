@@ -38,6 +38,100 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// Plan an authenticated Images or restricted Chat/Responses bridge request. The HTTP
+/// gate remains closed until settlement is available. This never acquires a lease.
+pub async fn prepare_image_acquire(
+    dp: &GatewayDataPlane,
+    key: &ApiKeyAuthRecord,
+    headers: &HeaderMap,
+    body: &Value,
+    path: &str,
+    request_id: CompactString,
+    deadline: tokio::time::Instant,
+) -> Result<scheduler_proto::AcquireRequest, Response> {
+    use super::image_routes::{ImageRouteError, ImageSnapshot, eligible_image_routes};
+    use gateway_ir::ImageOperation;
+    if crate::proxy::contains_forbidden(body) {
+        return Err(crate::proxy::image_forbidden());
+    }
+    let operation = match path {
+        "/v1/images/generations" => ImageOperation::Generations,
+        "/v1/images/edits" => ImageOperation::Edits,
+        "/v1/chat/completions" | "/v1/responses" => {
+            let protocol = if path == "/v1/responses" {
+                WireProtocol::OpenAiResponses
+            } else {
+                WireProtocol::OpenAiChat
+            };
+            let turn = images_request_from_turn(protocol, body)
+                .map_err(|e| localized_error_response(protocol, 400, e.code, e.message))?;
+            if turn.kind == "edits" {
+                ImageOperation::Edits
+            } else {
+                ImageOperation::Generations
+            }
+        }
+        _ => return Err(crate::proxy::image_forbidden()),
+    };
+    let spec = body
+        .get("model")
+        .and_then(Value::as_str)
+        .and_then(gateway_ir::resolve_image_model)
+        .ok_or_else(|| ImageRouteError::ModelDenied.into_response())?;
+    let snapshot = tokio::time::timeout_at(deadline, ImageSnapshot::load(dp, key, headers))
+        .await
+        .map_err(|_| ImageRouteError::PolicyUnavailable.into_response())?
+        .map_err(IntoResponse::into_response)?;
+    let route = eligible_image_routes(key, spec, operation, &snapshot)
+        .map_err(IntoResponse::into_response)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| ImageRouteError::Unavailable.into_response())?;
+    let default_pool = route.chosen_pool_id.as_str();
+    let (jev_downgrade_pool_id, _) = tokio::time::timeout_at(
+        deadline,
+        super::action_common::run_pre_dispatch_gate(
+            dp,
+            key,
+            headers,
+            &request_id,
+            "openai.images",
+            route.canonical_id,
+            default_pool,
+            body,
+            Some(&route),
+        ),
+    )
+    .await
+    .map_err(|_| ImageRouteError::PolicyUnavailable.into_response())??;
+    build_action_acquire_request(
+        dp,
+        key,
+        headers,
+        ActionAcquireSpec {
+            request_id,
+            image_route: Some(&route),
+            codex_body: Some(body),
+            attempt_no: 1,
+            model_family: route.family,
+            protocol: "openai.images",
+            model: route.canonical_id,
+            default_pool,
+            jev_downgrade_pool_id,
+            exclude_nodes: Vec::new(),
+            transient_tried_nodes: Vec::new(),
+            force_no_queue: false,
+            session_id_override: None,
+            max_wait_ms: Some(
+                deadline
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .as_millis() as u64,
+            ),
+        },
+    )
+    .map_err(IntoResponse::into_response)
+}
+
 enum ImagesAuthorizedOutcome {
     DirectResponse(Response),
     Json {
@@ -601,11 +695,12 @@ async fn execute_images_authorized(
             let attempt_rem =
                 action_deadline.saturating_duration_since(tokio::time::Instant::now());
             let attempt_rem_ms = attempt_rem.as_millis().min(u64::MAX as u128) as u64;
-            let req_acq = build_action_acquire_request(
+            let req_acq = match build_action_acquire_request(
                 dp,
                 &api_key,
                 &parts.headers,
                 ActionAcquireSpec {
+                    image_route: None,
                     request_id: req_id.clone(),
                     codex_body: None,
                     attempt_no: attempt_idx as u32,
@@ -620,7 +715,10 @@ async fn execute_images_authorized(
                     session_id_override: None,
                     max_wait_ms: Some(attempt_rem_ms),
                 },
-            );
+            ) {
+                Ok(req) => req,
+                Err(err) => return ImagesAuthorizedOutcome::DirectResponse(err.into_response()),
+            };
             let acquired = if let Some(prev_guard) = active_lease.take() {
                 let (st_code, fail_code, fail_msg, ra, prev_qh) = last_outcome
                     .as_ref()

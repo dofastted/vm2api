@@ -60,6 +60,10 @@ pub struct CodexRuntimePersistEvent {
     /// Indexed by [`scheduler_proto::codex_quota::QuotaField`]: a field the stream repeated from
     /// an earlier frame instead of sampling it in this one. It fills a gap but never wins a tie.
     pub carried: scheduler_proto::codex_quota::Applied,
+    /// Indexed like `carried`: the scheduler node's passive frame counter value of the frame that
+    /// installed the field on the node (`QuotaOrigin::Local`), `0` when the node did not take it.
+    /// Once the write-behind committed the field, the node learns it is the committed row value.
+    pub passive_gens: [u64; 5],
     pub extra_patch: serde_json::Map<String, serde_json::Value>,
     pub used_5h_pct: Option<f64>,
     pub used_7d_pct: Option<f64>,
@@ -878,6 +882,7 @@ pub fn extract_codex_runtime_persist_event(
         account_key: CompactString::default(),
         observed_at_ms: now_ms,
         carried: [false; 5],
+        passive_gens: [0; 5],
         extra_patch: extra,
         used_5h_pct: parsed_rl
             .as_ref()

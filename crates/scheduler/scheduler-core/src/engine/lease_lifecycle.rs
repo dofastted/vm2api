@@ -110,6 +110,11 @@ impl SchedulerEngine {
                     .as_ref()
                     .is_some_and(|prior| prior != slot.node_key));
         let lease = ActiveLease {
+            image_scope: req
+                .api_key_scope
+                .image_model_ids
+                .as_ref()
+                .map(|_| Box::new(req.api_key_scope.clone())),
             lease_id: slot.lease_id.clone(),
             request_id: req.request_id.clone(),
             attempt_no: req.attempt_no,

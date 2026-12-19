@@ -262,7 +262,7 @@ pub(super) async fn dispatch(
                 Ok(result) => result,
                 Err(resp) => return resp,
             };
-            return p2_routes::image_models_response(&key, req.uri());
+            return p2_routes::image_models_response(dp, &key, req.headers(), req.uri()).await;
         }
         KeyOperation::Other => return image_forbidden(),
         KeyOperation::Bridge | KeyOperation::Images(_) => {}
@@ -306,11 +306,7 @@ pub(super) async fn dispatch(
     {
         return image_forbidden();
     }
-    if !key
-        .allowed_models
-        .iter()
-        .any(|id| resolve_image_model(id) == Some(model))
-    {
+    if !key.allowed_models.iter().any(|id| id == model.id) {
         return error(
             StatusCode::FORBIDDEN,
             "model_not_allowed",
@@ -333,7 +329,7 @@ const FORBIDDEN: &[&str] = &[
     "audio",
 ];
 
-fn contains_forbidden(value: &Value) -> bool {
+pub(crate) fn contains_forbidden(value: &Value) -> bool {
     match value {
         Value::Object(map) => {
             matches!(
