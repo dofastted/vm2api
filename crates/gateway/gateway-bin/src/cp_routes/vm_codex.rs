@@ -1414,7 +1414,7 @@ fn probe_runtime_record(
     now_ms: i64,
     wall_now_ms: i64,
 ) -> CodexSlotRuntimeRecord {
-    let now_iso = vm2_store::jscompat_local::iso_from_ms(now_ms);
+    let now_iso = vm2_store::jscompat_local::iso_from_ms(now_ms.min(wall_now_ms));
     let account = vm_after.and_then(vm2_schedcfg::codex::codex_chatgpt_account_session_key);
     let held_extra = existing.map(|r| {
         let mut extra = r.extra.clone();
@@ -1443,6 +1443,24 @@ fn probe_runtime_record(
     let usage = &merged_usage;
     let codex_ref = vm_after.and_then(|v| v.get("codex"));
     let quota = usage.get("quota");
+    // Quota sample ordering is independent of the modification watermark, 429 park
+    // and refresh status. A late answer can contribute credits without clearing any of them.
+    let updated_at = existing
+        .map_or(now_iso.as_str(), |r| r.updated_at.as_str().max(&now_iso))
+        .to_owned();
+    let same_account = existing.filter(|_| {
+        held_extra
+            .as_ref()
+            .and_then(|e| e.get(vm2_schedcfg::codex_quota_record::ACCOUNT_KEY))
+            .and_then(Value::as_str)
+            == account.as_deref()
+    });
+    let keep_error = same_account.filter(|row| {
+        row.refresh_error_at.as_deref().unwrap_or(&row.updated_at) >= now_iso.as_str()
+    });
+    let usage_updated_at = same_account
+        .and_then(|r| r.usage_updated_at.clone())
+        .max(Some(now_iso));
     CodexSlotRuntimeRecord {
         vm_id: vm_id.to_owned(),
         chatgpt_account_id: codex_ref
@@ -1472,7 +1490,7 @@ fn probe_runtime_record(
         extra: extra_val,
         credits: merged.credits,
         reset_credits: Some(reset_credits.clone()),
-        window_history: None,
+        window_history: same_account.and_then(|r| r.window_history.clone()),
         used_5h_pct: quota
             .and_then(|q| q.get("used_5h_percent"))
             .and_then(Value::as_f64),
@@ -1487,13 +1505,13 @@ fn probe_runtime_record(
             .and_then(|q| q.get("reset_7d_at"))
             .and_then(Value::as_str)
             .map(str::to_owned),
-        limited_until_ms: None,
-        temp_unschedulable_until_ms: None,
-        temp_unschedulable_reason: None,
-        refresh_error: None,
-        refresh_error_at: None,
-        usage_updated_at: Some(now_iso.clone()),
-        updated_at: now_iso,
+        limited_until_ms: same_account.and_then(|r| r.limited_until_ms),
+        temp_unschedulable_until_ms: same_account.and_then(|r| r.temp_unschedulable_until_ms),
+        temp_unschedulable_reason: same_account.and_then(|r| r.temp_unschedulable_reason.clone()),
+        refresh_error: keep_error.and_then(|r| r.refresh_error.clone()),
+        refresh_error_at: keep_error.and_then(|r| r.refresh_error_at.clone()),
+        usage_updated_at,
+        updated_at,
     }
 }
 
