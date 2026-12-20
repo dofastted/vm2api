@@ -48,6 +48,7 @@ export type GoogleAiPlanConfigView = {
   base_url: string
   oauth_client_id: string
   oauth_client_secret: string
+  oauth_client_configured?: boolean
   using_default_oauth_client: boolean
   has_custom_oauth_secret: boolean
   user_agent: string
@@ -168,6 +169,7 @@ export const DEFAULT_GOOGLE_AI_PLAN_CONFIG: GoogleAiPlanConfigView = {
   base_url: 'https://generativelanguage.googleapis.com/v1beta',
   oauth_client_id: '',
   oauth_client_secret: '',
+  oauth_client_configured: false,
   using_default_oauth_client: false,
   has_custom_oauth_secret: false,
   user_agent: 'pi/0.68.0',
@@ -309,6 +311,7 @@ export function mergeGoogleAiPlanDraft(
       currentDraft.oauth_client_secret === prevServer.oauth_client_secret
         ? nextServer.oauth_client_secret
         : currentDraft.oauth_client_secret,
+    oauth_client_configured: nextServer.oauth_client_configured,
     using_default_oauth_client: nextServer.using_default_oauth_client,
     has_custom_oauth_secret: nextServer.has_custom_oauth_secret,
     user_agent:
@@ -339,16 +342,44 @@ export function mergeGoogleAiPlanDraft(
   }
 }
 
+export function isGoogleAiPlanOAuthConfigured(
+  config?: GoogleAiPlanConfigView | null
+): boolean {
+  if (!config) return false
+  if (typeof config.oauth_client_configured === 'boolean') {
+    return config.oauth_client_configured
+  }
+  return Boolean(
+    config.using_default_oauth_client ||
+    (config.oauth_client_id.trim().length > 0 &&
+      (config.has_custom_oauth_secret ||
+        config.oauth_client_secret.trim().length > 0))
+  )
+}
+
 export function normalizeGoogleAiPlanStatus(
   raw: unknown
 ): GoogleAiPlanStatusResponse | null {
   if (!raw || typeof raw !== 'object') return null
   const obj = raw as Partial<GoogleAiPlanStatusResponse>
   if (!obj.config || typeof obj.config !== 'object') return null
+  const rawConfig = obj.config as Partial<GoogleAiPlanConfigView>
+  const mergedConfig: GoogleAiPlanConfigView = {
+    ...DEFAULT_GOOGLE_AI_PLAN_CONFIG,
+    ...rawConfig,
+  }
+  if (typeof rawConfig.oauth_client_configured !== 'boolean') {
+    mergedConfig.oauth_client_configured = Boolean(
+      mergedConfig.using_default_oauth_client ||
+      (mergedConfig.oauth_client_id.trim().length > 0 &&
+        (mergedConfig.has_custom_oauth_secret ||
+          mergedConfig.oauth_client_secret.trim().length > 0))
+    )
+  }
   return {
     ok: obj.ok !== false,
     runtime: typeof obj.runtime === 'string' ? obj.runtime : 'rust',
-    config: { ...DEFAULT_GOOGLE_AI_PLAN_CONFIG, ...obj.config },
+    config: mergedConfig,
     models: Array.isArray(obj.models)
       ? obj.models
       : [...GOOGLE_AI_PLAN_DEFAULT_MODELS],
@@ -516,6 +547,7 @@ type GoogleAiPlanAccountCardProps = {
   title?: string
   onDeleteStandalone?: (id: string) => void
   onRequestUnbind?: (request: UnbindRequest) => void
+  onRegularReauth?: () => void
 }
 
 export function GoogleAiPlanAccountCard(props: GoogleAiPlanAccountCardProps) {
@@ -531,10 +563,14 @@ function GoogleAiPlanAccountCardBody({
   title,
   onDeleteStandalone,
   onRequestUnbind,
+  onRegularReauth,
 }: GoogleAiPlanAccountCardProps) {
   const queryClient = useQueryClient()
   const statusQuery = useQuery(googleAiPlanStatusQueryOptions())
   const status = normalizeGoogleAiPlanStatus(statusQuery.data)
+  const oauthClientMissing = status
+    ? !isGoogleAiPlanOAuthConfigured(status.config)
+    : false
   const summary = status?.accounts[envId]
   const credential: GoogleAiPlanCredentialStatus = summary?.credential ?? {
     bound: false,
@@ -618,6 +654,12 @@ function GoogleAiPlanAccountCardBody({
   }
 
   const startOAuth = async () => {
+    if (oauthClientMissing) {
+      toast.info(
+        'Google AI Plan OAuth 未配置（仅用于独立 Google AI Plan 模式，不影响常规 Antigravity / CRAGGemini 授权）'
+      )
+      return
+    }
     const finish = beginWrite?.('生成官方 OAuth 授权链接')
     setBusyAction('oauth_start')
     setTestResult(null)
@@ -677,6 +719,12 @@ function GoogleAiPlanAccountCardBody({
   }
 
   const refreshToken = async () => {
+    if (oauthClientMissing) {
+      toast.info(
+        'Google AI Plan OAuth 未配置，请先在「设置 → Gemini → 官方转发链路」配置 OAuth Client ID 与 Secret'
+      )
+      return
+    }
     const finish = beginWrite?.('刷新官方访问令牌')
     setBusyAction('oauth_refresh')
     try {
@@ -816,6 +864,8 @@ function GoogleAiPlanAccountCardBody({
             </Badge>
           ) : credential.reauth_required ? (
             <Badge variant='destructive'>需重新授权</Badge>
+          ) : oauthClientMissing ? (
+            <Badge variant='outline'>未配置 OAuth 客户端</Badge>
           ) : (
             <Badge variant='outline'>未绑定官方 OAuth</Badge>
           )}
@@ -864,14 +914,48 @@ function GoogleAiPlanAccountCardBody({
         </p>
       ) : null}
 
+      {oauthClientMissing ? (
+        <div
+          role='status'
+          data-google-ai-plan-oauth-unconfigured=''
+          className='flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-500/35 bg-amber-500/5 px-2.5 py-2 text-xs text-amber-800 dark:text-amber-200'
+        >
+          <p className='min-w-0 flex-1 leading-relaxed'>
+            Google AI Plan OAuth 未配置（仅用于独立 Google AI Plan
+            模式，不影响常规 Antigravity / craggemini 授权）。
+            {standalone
+              ? '请先在上方填写并保存 OAuth Client ID / Client Secret，或通过环境变量 VM2API_GOOGLE_AI_PLAN_OAUTH_CLIENT_ID / VM2API_GOOGLE_AI_PLAN_OAUTH_CLIENT_SECRET 注入后再授权。'
+              : '常规 Antigravity / craggemini 账号请使用页面顶部或「账号与授权」中的「重新授权」入口；如需启用官方 Google AI Plan 模式，请先在「设置 → Gemini → 官方转发链路」或通过 VM2API_GOOGLE_AI_PLAN_OAUTH_CLIENT_ID / VM2API_GOOGLE_AI_PLAN_OAUTH_CLIENT_SECRET 配置。'}
+          </p>
+          {!standalone && onRegularReauth ? (
+            <Button
+              type='button'
+              size='sm'
+              variant='outline'
+              className='h-7 shrink-0 text-xs'
+              onClick={onRegularReauth}
+            >
+              前往常规重新授权
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
+
       {/* OAuth Actions */}
       <div className='flex flex-wrap gap-2'>
         <Button
           type='button'
           size='sm'
-          variant={credential.ready ? 'outline' : 'default'}
+          variant={
+            credential.ready || oauthClientMissing ? 'outline' : 'default'
+          }
           onClick={startOAuth}
-          disabled={busyAction !== null}
+          disabled={busyAction !== null || oauthClientMissing}
+          title={
+            oauthClientMissing
+              ? 'Google AI Plan OAuth 未配置（仅用于独立 Google AI Plan 模式，不影响常规 Antigravity / craggemini 授权）'
+              : undefined
+          }
         >
           <KeyRound className='mr-1.5 size-3.5' />
           {credential.bound
@@ -885,7 +969,12 @@ function GoogleAiPlanAccountCardBody({
               size='sm'
               variant='outline'
               onClick={refreshToken}
-              disabled={busyAction !== null}
+              disabled={busyAction !== null || oauthClientMissing}
+              title={
+                oauthClientMissing
+                  ? '需先配置 Google AI Plan OAuth Client ID 与 Secret 才可刷新官方令牌'
+                  : undefined
+              }
             >
               <RefreshCw
                 aria-hidden

@@ -160,11 +160,15 @@ export function GeminiOverview({
   env,
   stale,
   onAccount,
+  onReauth,
+  reauthLabel,
 }: {
   vm: Vm
   env: GeminiEnvironment
   stale: boolean
   onAccount: () => void
+  onReauth?: React.MouseEventHandler<HTMLButtonElement>
+  reauthLabel?: string
 }) {
   // 账号检查可能只读取了缓存，不能替代上游额度的采样时间。
   const events = buildVmRecentEvents({
@@ -228,9 +232,16 @@ export function GeminiOverview({
       <section className='min-w-0 rounded-xl border bg-card p-5'>
         <div className='mb-2 flex min-h-8 items-center justify-between gap-2'>
           <h2 className='text-[17px] font-semibold'>健康检查</h2>
-          <Button variant='ghost' size='sm' onClick={onAccount}>
-            查看账号
-          </Button>
+          <div className='flex items-center gap-1.5'>
+            {onReauth ? (
+              <Button variant='outline' size='sm' onClick={onReauth}>
+                {reauthLabel || '重新授权'}
+              </Button>
+            ) : null}
+            <Button variant='ghost' size='sm' onClick={onAccount}>
+              查看账号
+            </Button>
+          </div>
         </div>
         <dl className='divide-y'>
           {checks.map(([name, detail, status]) => (

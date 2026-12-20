@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useMemo, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import type {
@@ -33,8 +33,8 @@ import {
   WsTerminal,
 } from '@/components/ws-terminal-lazy'
 import type { SupplierTag } from '@/features/afo/types'
-import { GeminiRedeemDialog } from '@/features/billing/gemini-redeem-dialog'
 import { GeminiMaintenanceLink } from '@/features/settings/gemini-maintenance-link'
+import { VmDialogActions } from '@/features/vm/vm-dialog-actions'
 import { useVmPerms } from '@/features/vm/vm-perms'
 import {
   GEMINI_IMPORT_FORMAT_LABELS,
@@ -73,6 +73,12 @@ import {
   type BeginGeminiWrite,
 } from './gemini-operations'
 import { GeminiStartupStatus, OAUTH_ISSUES } from './gemini-startup-status'
+
+const GeminiRedeemDialog = lazy(() =>
+  import('@/features/billing/gemini-redeem-dialog').then((m) => ({
+    default: m.GeminiRedeemDialog,
+  }))
+)
 
 type QuotaReading = {
   remaining_fraction: number | null
@@ -808,6 +814,7 @@ export function GeminiReauthPanel({
         <form
           autoComplete='off'
           className='space-y-3'
+          id={`gemini-rt-form-${environmentId}`}
           onSubmit={handleRtSubmit}
         >
           <div className='flex flex-wrap items-center justify-between gap-2'>
@@ -898,16 +905,16 @@ export function GeminiReauthPanel({
               当前绑定的代理不可用，请先修复或更换代理再进行 RT 重新授权。
             </p>
           ) : null}
-          <div className='flex flex-wrap items-center gap-2'>
+          <VmDialogActions pending={submittingRt}>
             <Button
               type='submit'
-              size='sm'
+              form={`gemini-rt-form-${environmentId}`}
               loading={submittingRt}
               disabled={busy || !proxyReady || !selectedAccount}
             >
               使用 RT 重新授权
             </Button>
-          </div>
+          </VmDialogActions>
         </form>
       ) : null}
       {startedOAuth ? (
@@ -1391,25 +1398,27 @@ export function GeminiEnvironments() {
       ) : null}
       {awaitingRedemption || isCragSubscription ? (
         <div className='flex flex-wrap items-center gap-2'>
-          <GeminiRedeemDialog
-            mode={isCragSubscription ? 'crag_subscription' : 'legacy_release'}
-            triggerVisible={awaitingRedemption || isCragSubscription}
-            onRedeemed={() => {
-              if (!isCragSubscription) {
-                client.setQueryData<GeminiInventory>(
-                  QUERY_KEY,
-                  (current) =>
-                    current && {
-                      ...current,
-                      payload_state: 'installed',
-                      payload_issue: null,
-                      release_activated: true,
-                    }
-                )
-              }
-              void client.invalidateQueries({ queryKey: QUERY_KEY })
-            }}
-          />
+          <Suspense fallback={<span role='status'>正在加载兑换入口…</span>}>
+            <GeminiRedeemDialog
+              mode={isCragSubscription ? 'crag_subscription' : 'legacy_release'}
+              triggerVisible={awaitingRedemption || isCragSubscription}
+              onRedeemed={() => {
+                if (!isCragSubscription) {
+                  client.setQueryData<GeminiInventory>(
+                    QUERY_KEY,
+                    (current) =>
+                      current && {
+                        ...current,
+                        payload_state: 'installed',
+                        payload_issue: null,
+                        release_activated: true,
+                      }
+                  )
+                }
+                void client.invalidateQueries({ queryKey: QUERY_KEY })
+              }}
+            />
+          </Suspense>
           {isCragSubscription ? (
             <Button type='button' size='sm' variant='outline' asChild>
               <Link to='/crag-subscription' search={{ product: 'craggemini' }}>

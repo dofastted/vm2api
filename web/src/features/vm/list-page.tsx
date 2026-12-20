@@ -1,6 +1,6 @@
 import {
-  Suspense,
   lazy,
+  Suspense,
   useCallback,
   useEffect,
   useMemo,
@@ -27,13 +27,6 @@ import { consumeSubmitEnter } from '@/lib/submit-enter'
 import { cn } from '@/lib/utils'
 import { useNow } from '@/hooks/use-now'
 import { Button } from '@/components/ui/button'
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import {
   Select,
@@ -115,11 +108,10 @@ import {
 import { GeminiDeleteDialog } from './gemini-delete-dialog'
 import { resetNotice } from './reset-start-copy'
 import { VmDeleteDialog } from './vm-delete-dialog'
+import { VmDialog } from './vm-dialog'
 
-const LazyCreateVmBody = lazy(() =>
-  import('@/features/vm/create-vm-dialog').then((m) => ({
-    default: m.CreateVmBody,
-  }))
+const CreateVmDialog = lazy(() =>
+  import('./create-vm-dialog').then((m) => ({ default: m.CreateVmDialog }))
 )
 
 const SORT_CHIPS = [
@@ -370,7 +362,7 @@ export function VmListPage() {
   const [resetMode, setResetMode] = useState<'keep' | 'traits'>('keep')
   const [resetInput, setResetInput] = useState('')
   const [deleteTarget, setDeleteTarget] = useState<Vm | null>(null)
-  const [createOpen, setCreateOpen] = useState(false)
+  const [createOpen, setCreateOpen] = useState<boolean | null>(null)
   const createTriggerRef = useRef<HTMLElement | null>(null)
   const actionReturnRef = useRef<HTMLElement | null>(null)
   const openCreate = (e?: { currentTarget?: EventTarget | null }) => {
@@ -384,6 +376,8 @@ export function VmListPage() {
   const [batchMode, setBatchMode] = useState(false)
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
   const [selectAnchor, setSelectAnchor] = useState<string | null>(null)
+  const batchTrigger = useRef<HTMLButtonElement | null>(null)
+  const batchExit = useRef<HTMLButtonElement | null>(null)
   const [batchAction, setBatchAction] = useState<VmBatchAction | null>(null)
   const resetVm = useMutation({
     mutationFn: ({ id, mode }: { id: string; mode: 'keep' | 'traits' }) =>
@@ -1000,8 +994,12 @@ export function VmListPage() {
               setSelectedIds(new Set())
               setSelectAnchor(null)
             }}
-            onTrigger={(nextAction) => setBatchAction(nextAction)}
+            onTrigger={(nextAction, button) => {
+              batchTrigger.current = button
+              setBatchAction(nextAction)
+            }}
             onExit={exitBatchMode}
+            exitRef={batchExit}
           />
         ) : null}
         <VmActionsProvider
@@ -1122,56 +1120,54 @@ export function VmListPage() {
           returnFocusRef={actionReturnRef}
         />
       ) : null}
-      <VmBatchDialog
-        action={batchAction}
-        selectedVms={selectedVms}
-        allNormalVms={vms}
-        onOpenChange={(open) => {
-          if (!open) setBatchAction(null)
-        }}
-        onFinished={(succeededIds) => {
-          if (!succeededIds.length) return
-          const done = new Set(succeededIds)
-          setSelectedIds((prev) => {
-            const next = new Set<string>()
-            for (const id of prev) {
-              if (!done.has(id)) next.add(id)
-            }
-            return next
-          })
-        }}
-      />
-      <Dialog open={createOpen} onOpenChange={setCreateOpen}>
-        <DialogContent
-          className='max-h-[90vh] overflow-y-auto sm:max-w-2xl'
-          onCloseAutoFocus={(e) => {
-            if (!createTriggerRef.current) return
-            e.preventDefault()
-            createTriggerRef.current.focus()
+      {batchAction && (
+        <VmBatchDialog
+          key={batchAction}
+          action={batchAction}
+          perms={batchPerms}
+          returnFocusRef={batchTrigger}
+          selectedVms={selectedVms}
+          allNormalVms={vms}
+          onOpenChange={(open) => {
+            if (!open) setBatchAction(null)
           }}
-        >
-          <DialogHeader>
-            <DialogTitle>创建槽位</DialogTitle>
-            <DialogDescription>
-              只建槽。完整导入请用「导入」页。
-            </DialogDescription>
-          </DialogHeader>
-          {createOpen ? (
-            <Suspense
-              fallback={
-                <p
-                  role='status'
-                  className='py-6 text-center text-sm text-muted-foreground'
-                >
-                  加载中…
-                </p>
+          onFinished={(succeededIds, allSucceeded) => {
+            if (!succeededIds.length) return
+            if (allSucceeded) batchTrigger.current = batchExit.current
+            const done = new Set(succeededIds)
+            setSelectedIds((prev) => {
+              const next = new Set<string>()
+              for (const id of prev) {
+                if (!done.has(id)) next.add(id)
               }
-            >
-              <LazyCreateVmBody onDone={() => setCreateOpen(false)} />
-            </Suspense>
-          ) : null}
-        </DialogContent>
-      </Dialog>
+              return next
+            })
+          }}
+        />
+      )}
+      {createOpen !== null && (
+        <Suspense
+          fallback={
+            createOpen ? (
+              <VmDialog
+                title='创建槽位'
+                description='正在加载创建表单…'
+                open
+                onOpenChange={setCreateOpen}
+                returnFocusRef={createTriggerRef}
+              >
+                {null}
+              </VmDialog>
+            ) : null
+          }
+        >
+          <CreateVmDialog
+            open={createOpen}
+            onOpenChange={setCreateOpen}
+            returnFocusRef={createTriggerRef}
+          />
+        </Suspense>
+      )}
     </>
   )
 

@@ -657,7 +657,13 @@ pub fn backfill_codex_runtime_extra(
     // A custom role can hide a standard window whose normalized copy still owns
     // its original clock. Its SQL projection is not a new observation.
     let stored = Value::Object(merged_extra.clone());
-    let existing_limits = limits_of(&stored_windows_and_roles(&stored, &snapshot_of(&stored)));
+    let fields = codex_quota_record::codex_reading_fields(Some(&stored), None);
+    // Resolve against the original reset/window clock before introducing the
+    // SQL clock. A relative offset alone cannot supersede an absolute column.
+    let has_boundary = |reset| {
+        matches!(fields.get(reset).map(|field| &field.value),
+            Some(FieldValue::Window(w)) if !w.absolute_reset().is_null())
+    };
     #[allow(clippy::too_many_arguments)]
     let backfill_window = |extra: &mut Map<String, Value>,
                            target_id: &str,
@@ -738,6 +744,13 @@ pub fn backfill_codex_runtime_extra(
         }
         if need_reset && !truthy(extra.get(&format!("{legacy_prefix}_reset_at"))) {
             if let Some(v) = sql_reset {
+                // The preferred role falls back to this normalized key. When the
+                // other role owns the reset, don't give both windows its deadline.
+                if target_role == Some(alt_role) {
+                    extra
+                        .entry(format!("codex_{preferred_role}_reset_at"))
+                        .or_insert(Value::Null);
+                }
                 js_set(extra, &format!("{legacy_prefix}_reset_at"), v.clone());
                 changed = true;
             }
@@ -761,9 +774,8 @@ pub fn backfill_codex_runtime_extra(
         "codex_7d",
         prop(r, "reset_7d_at"),
         prop(r, "used_7d_pct"),
-        truthy(prop(Some(&existing_limits), "reset_7d_at"))
-            || !existing_limits["reset_7d_seconds"].is_null(),
-        !is_nullish(prop(Some(&existing_limits), "used_7d_percent")),
+        has_boundary(QuotaField::Reset7d),
+        fields.get(QuotaField::Window7d).is_some(),
     ) {
         backfilled = true;
     }
@@ -776,9 +788,8 @@ pub fn backfill_codex_runtime_extra(
         "codex_5h",
         prop(r, "reset_5h_at"),
         prop(r, "used_5h_pct"),
-        truthy(prop(Some(&existing_limits), "reset_5h_at"))
-            || !existing_limits["reset_5h_seconds"].is_null(),
-        !is_nullish(prop(Some(&existing_limits), "used_5h_percent")),
+        has_boundary(QuotaField::Reset5h),
+        fields.get(QuotaField::Window5h).is_some(),
     ) {
         backfilled = true;
     }
