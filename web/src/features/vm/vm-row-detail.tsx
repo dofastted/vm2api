@@ -16,6 +16,7 @@ import {
   geminiInferenceErrorAction,
   geminiInferenceErrorLabel,
   geminiQuotaLabel,
+  isGeminiQuotaUnprobeable,
 } from '@/lib/gemini-account-status'
 import { geminiPlanLabel } from '@/lib/gemini-plan'
 import { cn } from '@/lib/utils'
@@ -254,8 +255,10 @@ function WindowsCard({
 }) {
   const hasToken = Boolean(vm.has_token)
   const windows = vmWindows(vm, now)
+  const geminiUnprobeable =
+    vm.gemini?.auth_method === 'oauth' && isGeminiQuotaUnprobeable(vm.gemini)
   const geminiGroups =
-    vm.gemini?.auth_method === 'oauth'
+    vm.gemini?.auth_method === 'oauth' && !geminiUnprobeable
       ? (vm.gemini.account?.quota_groups ?? [])
       : []
   return (
@@ -265,13 +268,21 @@ function WindowsCard({
         <span className={CARD_NOTE}>
           {vm.gemini?.auth_method === 'api_key'
             ? 'API Key 按量计费'
-            : '竖线 = 时间进度 · 节奏 = 用量% ÷ 时间%'}
+            : geminiUnprobeable
+              ? '不支持前置额度探测 · 按实际请求判定'
+              : '竖线 = 时间进度 · 节奏 = 用量% ÷ 时间%'}
         </span>
       </div>
       {vm.gemini?.auth_method === 'api_key' ? (
         <p className='text-xs text-muted-foreground'>
           Gemini API Key 不提供 Antigravity
           订阅额度窗口，费用与请求统计见右侧成本卡。
+        </p>
+      ) : geminiUnprobeable ? (
+        <p className='text-xs text-muted-foreground'>
+          当前计划（Business / Workspace Team
+          等）不支持前置额度探测，额度可用性按实际请求上游返回（如
+          429）判定，请求统计见右侧成本卡。
         </p>
       ) : (
         <div className='grid gap-3'>

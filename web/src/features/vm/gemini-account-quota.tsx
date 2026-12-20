@@ -4,6 +4,7 @@ import ClaudeColor from '@lobehub/icons/es/Claude/components/Color'
 import GeminiColor from '@lobehub/icons/es/Gemini/components/Color'
 import { ChevronDown, Coins, FolderKanban, Sparkles } from 'lucide-react'
 import { fmtResetClock, resetCountdown } from '@/lib/fable-status'
+import { isGeminiQuotaUnprobeable } from '@/lib/gemini-account-status'
 import {
   formatGeminiCredits,
   remainingQuotaTone,
@@ -367,6 +368,22 @@ export function GeminiHeatQuotaRow({ vm, now }: { vm: Vm; now: number }) {
   const families = summarizeGeminiQuotaFamilies(env, now)
   const knownFamilies = families.filter((f) => f.remainingPct != null)
   if (!knownFamilies.length) {
+    if (isGeminiQuotaUnprobeable(env)) {
+      return (
+        <div
+          data-gemini-heat-quota
+          className='vm-heat-q vm-heat-q-na h-[22px] justify-between'
+          title='该计划不支持前置额度探测，额度可用性按实际请求上游返回判定'
+        >
+          <span className='font-sans text-[10px] font-medium text-muted-foreground'>
+            配额
+          </span>
+          <span className='font-sans text-[10.5px] text-[color:var(--text-tertiary)]'>
+            按实际请求判定
+          </span>
+        </div>
+      )
+    }
     const state = env.quota_status?.state
     const label =
       state === 'exhausted'

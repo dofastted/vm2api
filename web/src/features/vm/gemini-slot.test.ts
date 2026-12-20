@@ -706,4 +706,43 @@ describe('Gemini quota window freshness', () => {
       geminiSlot(env, undefined, undefined, afterReset).utilization_5h
     ).toBeNull()
   })
+
+  it('does not synthesize 5h/7d utilization from tab_* autocomplete quotas on Workspace Business plans', () => {
+    const env = environment()
+    env.account!.plan = 'Gemini Teams Premium'
+    env.account!.plan_id = 'ws-gemini-teams-premium-tier'
+    env.account!.quota_groups = []
+    env.account!.quotas = [
+      {
+        model: 'tab_flash_lite_preview',
+        remaining_fraction: 1,
+        reset_at: null,
+      },
+      {
+        model: 'tab_jump_flash_lite_preview',
+        remaining_fraction: 1,
+        reset_at: null,
+      },
+    ]
+    env.quota_status = {
+      state: 'unprobeable',
+      probe_supported: false,
+      model_count: 2,
+      exhausted_models: [],
+      unknown_count: 0,
+      reset_at: null,
+      checked_at: '2026-12-20T05:55:35Z',
+      snapshot_state: 'fresh',
+    }
+    const vm = geminiSlot(
+      env,
+      undefined,
+      undefined,
+      Date.parse('2026-12-20T06:00:00Z')
+    )
+    expect(vm.availability_state).toBe('available')
+    expect(vm.restricted).toBe(false)
+    expect(vm.utilization_5h).toBeNull()
+    expect(vm.utilization_7d).toBeNull()
+  })
 })

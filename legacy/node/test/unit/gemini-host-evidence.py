@@ -1037,3 +1037,140 @@ with tempfile.TemporaryDirectory(prefix="gemini-business-evidence-") as temporar
         assert host.environments[OAUTH]["account"]["quotas"][0]["remaining_fraction"] == 0.77
         assert host.environments[OAUTH]["account"]["usage_probe_error"]["code"] == "gemini_inference_timeout"
         assert host.environments[OAUTH]["account"]["usage_probe_error"]["at"] == timeout_ts
+
+        # 5. _sync_profile_token must NOT clobber a concurrently rotated token on disk when
+        #    subprocess did not change its copy (initial_bytes == new_bytes) or has an older expiry.
+        token_dir = directory / OAUTH / PROFILE / "home" / ".gemini" / "antigravity-cli"
+        token_dir.mkdir(parents=True, exist_ok=True)
+        run_dir = directory / "usage-run-sync-test"
+        run_token_dir = run_dir / "home" / ".gemini" / "antigravity-cli"
+        run_token_dir.mkdir(parents=True, exist_ok=True)
+        old_bytes = json.dumps(
+            {
+                "token": {
+                    "access_token": "ya29.old-access",
+                    "refresh_token": "1//old-refresh",
+                    "expiry": "2030-01-01T01:00:00Z",
+                }
+            }
+        ).encode()
+        newer_bytes = json.dumps(
+            {
+                "token": {
+                    "access_token": "ya29.new-access",
+                    "refresh_token": "1//rotated-refresh",
+                    "expiry": "2030-01-01T02:00:00Z",
+                }
+            }
+        ).encode()
+        newest_bytes = json.dumps(
+            {
+                "token": {
+                    "access_token": "ya29.newest-access",
+                    "refresh_token": "1//newest-refresh",
+                    "expiry": "2030-01-01T03:00:00Z",
+                }
+            }
+        ).encode()
+        (token_dir / impl.TOKEN_NAME).write_bytes(newer_bytes)
+        (run_token_dir / impl.TOKEN_NAME).write_bytes(old_bytes)
+        fake_run = SimpleNamespace(directory=run_dir)
+        env_obj = host.environments[OAUTH]
+        with (
+            patch.object(
+                impl,
+                "profile_secrets",
+                side_effect=lambda p, uid, include_raw=False: (
+                    (("tok",), (p / "home" / ".gemini" / "antigravity-cli" / impl.TOKEN_NAME).read_bytes())
+                    if include_raw
+                    else ("tok",)
+                ),
+            ),
+            patch.object(impl, "profile_token_name", return_value=impl.TOKEN_NAME),
+            patch.object(impl.os, "chown"),
+            patch.object(impl.os, "fchown"),
+        ):
+            # 5a. Subprocess did not touch token (new_bytes == initial_bytes): must NOT clobber newer disk token.
+            assert host._sync_profile_token(env_obj, fake_run, initial_bytes=old_bytes) is False
+            assert (token_dir / impl.TOKEN_NAME).read_bytes() == newer_bytes
+
+            # 5b. Subprocess rotated to a token that is still older than concurrent disk refresh: keep disk token.
+            slightly_newer = json.dumps(
+                {
+                    "token": {
+                        "access_token": "ya29.mid-access",
+                        "refresh_token": "1//mid-refresh",
+                        "expiry": "2030-01-01T01:30:00Z",
+                    }
+                }
+            ).encode()
+            (run_token_dir / impl.TOKEN_NAME).write_bytes(slightly_newer)
+            assert host._sync_profile_token(env_obj, fake_run, initial_bytes=old_bytes) is False
+            assert (token_dir / impl.TOKEN_NAME).read_bytes() == newer_bytes
+
+            # 5c. Subprocess rotated to a strictly newer expiry: persist to disk.
+            (run_token_dir / impl.TOKEN_NAME).write_bytes(newest_bytes)
+            assert host._sync_profile_token(env_obj, fake_run, initial_bytes=old_bytes) is True
+            assert (token_dir / impl.TOKEN_NAME).read_bytes() == newest_bytes
+
+        # 6. refresh_account preserves agy_usage usage_groups on same tier and does NOT spawn
+        #    pull_models (kin-egress) when OAuth refresh fails with grant_revoked.
+        ws_groups = [
+            {"name": "Gemini Models", "description": "Admin managed", "buckets": []},
+            {"name": "Third-Party Models", "description": "Pay-as-you-go", "buckets": []},
+        ]
+        host.environments[OAUTH]["account"] = {
+            "state": "ok",
+            "plan": "Gemini Teams Premium",
+            "plan_id": "ws-gemini-teams-premium-tier",
+            "checked_at": "2030-01-01T00:00:00Z",
+            "usage_source": "agy_usage",
+            "usage_probed_at": "2030-01-01T00:05:00Z",
+            "quota_groups": [],
+            "usage_groups": ws_groups,
+        }
+        with (
+            patch.object(host, "_profile_token_state", return_value=(True, False)),
+            patch.object(
+                impl,
+                "read_account",
+                return_value={
+                    "state": "ok",
+                    "plan": "Gemini Teams Premium",
+                    "plan_id": "ws-gemini-teams-premium-tier",
+                    "checked_at": "2030-01-01T00:10:00Z",
+                    "quota_groups": [],
+                    "quotas": [{"model": "tab_flash_lite_preview", "remaining_fraction": 1}],
+                    "models": ["gemini-4-neon"],
+                },
+            ),
+        ):
+            host.refresh_account(host.environments[OAUTH], PROXY, auto_pull_models=False)
+        assert host.environments[OAUTH]["account"]["usage_source"] == "agy_usage"
+        assert host.environments[OAUTH]["account"]["usage_groups"] == ws_groups
+        assert host.environments[OAUTH]["account"]["usage_probed_at"] == "2030-01-01T00:05:00Z"
+
+        # 6b. Confirmed grant_revoked must NEVER spawn pull_models (no kin-egress churn),
+        #     and periodic refresh on already reauth_required must skip redundant 2nd confirm.
+        host.environments[OAUTH]["auth_state"] = "reauth_required"
+        pull_mock = Mock(side_effect=AssertionError("pull_models must not run on grant_revoked"))
+        read_mock = Mock(
+            return_value={
+                "state": "reauth_required",
+                "error_code": "gemini_oauth_required",
+                "error_kind": "grant_revoked",
+                "http_status": 400,
+                "checked_at": "2030-01-01T00:15:00Z",
+            }
+        )
+        with (
+            patch.object(host, "_profile_token_state", return_value=(True, False)),
+            patch.object(host, "pull_models", pull_mock),
+            patch.object(impl, "read_account", read_mock),
+        ):
+            host.refresh_account(
+                host.environments[OAUTH], PROXY, auto_pull_models=False, periodic=True
+            )
+        assert pull_mock.call_count == 0
+        assert read_mock.call_count == 1
+        assert host.environments[OAUTH]["account"]["error_kind"] == "grant_revoked"

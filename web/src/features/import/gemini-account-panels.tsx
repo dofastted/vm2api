@@ -14,6 +14,7 @@ import {
   geminiInferenceErrorLabel,
   geminiModelAvailability,
   geminiUnschedulableLabel,
+  isGeminiQuotaUnprobeable,
   safeGoogleAppealUrl,
   safeGoogleValidationUrl,
 } from '@/lib/gemini-account-status'
@@ -163,8 +164,9 @@ export function AntigravityUsage({
   const account = environment.account
   const isOAuth = environment.auth_method === 'oauth'
   const unknown = environment.quota_status?.snapshot_state === 'unknown'
+  const unprobeable = isGeminiQuotaUnprobeable(environment)
   const groups =
-    isOAuth && !unknown
+    isOAuth && !unknown && !unprobeable
       ? (account?.quota_groups?.filter((group) => group.windows.length) ?? [])
       : []
   const now = Date.now()
@@ -228,6 +230,10 @@ export function AntigravityUsage({
                 </div>
               ))}
             </div>
+          ) : unprobeable ? (
+            <p className='text-sm text-muted-foreground'>
+              当前计划不支持前置额度探测，额度可用性按实际请求上游返回判定。
+            </p>
           ) : (
             <p className='text-sm text-muted-foreground'>
               共享额度窗口未提供。

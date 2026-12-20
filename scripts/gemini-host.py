@@ -10643,7 +10643,38 @@ class Host:
             raise Failure(503, issue)
         return uid, None, auth
 
-    def _sync_profile_token(self, env, run):
+    @staticmethod
+    def _token_expiry_ts(raw_bytes):
+        if not isinstance(raw_bytes, (bytes, bytearray)) or not raw_bytes:
+            return None
+        try:
+            data = json.loads(raw_bytes)
+        except (ValueError, UnicodeDecodeError):
+            return None
+        token = (
+            data.get("token")
+            if isinstance(data, dict) and isinstance(data.get("token"), dict)
+            else data
+        )
+        if not isinstance(token, dict):
+            return None
+        expiry = token.get("expiry") or token.get("expires_at") or token.get("expiresAt")
+        if isinstance(expiry, (int, float)) and not isinstance(expiry, bool) and expiry > 0:
+            return expiry / 1000.0 if expiry >= 10_000_000_000 else float(expiry)
+        if isinstance(expiry, str) and expiry.strip():
+            normalized = re.sub(r"\.[0-9]+", "", expiry.strip())
+            if normalized.endswith("Z"):
+                normalized = normalized[:-1] + "+00:00"
+            try:
+                parsed = datetime.fromisoformat(normalized)
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+                return parsed.timestamp()
+            except ValueError:
+                return None
+        return None
+
+    def _sync_profile_token(self, env, run, *, initial_bytes=None):
         profile_name = env.get("profile")
         if not profile_name or env.get("auth_method", "oauth") != "oauth":
             return False
@@ -10652,29 +10683,84 @@ class Host:
         if not updated:
             return False
         _, new_bytes = updated
+        if initial_bytes is not None and new_bytes == initial_bytes:
+            return False
         profile_dir = self.directory / env["id"] / profile_name
-        current = profile_secrets(profile_dir, uid, include_raw=True)
-        if current and current[1] == new_bytes:
-            return False
         token_dir = profile_dir / "home" / ".gemini" / "antigravity-cli"
-        token_name = profile_token_name(profile_dir, uid)
-        target = token_dir / token_name
-        staging = token_dir / f".{token_name}.{secrets.token_hex(8)}"
+        lock_fd = None
+        dir_fd = None
         try:
-            with os.fdopen(
-                os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb"
-            ) as out:
-                out.write(new_bytes)
-                out.flush()
-                os.fsync(out.fileno())
-            os.chown(staging, uid, uid)
-            os.chmod(staging, 0o600)
-            staging.replace(target)
-            return True
-        except OSError:
-            return False
+            dir_flags = (
+                os.O_RDONLY
+                | getattr(os, "O_DIRECTORY", 0)
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_CLOEXEC", 0)
+            )
+            file_flags = (
+                os.O_RDWR
+                | os.O_CREAT
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_CLOEXEC", 0)
+            )
+            try:
+                dir_fd = os.open(os.fspath(token_dir), dir_flags)
+                lock_fd = os.open(".oauth-refresh.lock", file_flags, 0o600, dir_fd=dir_fd)
+                try:
+                    os.fchown(lock_fd, uid, uid)
+                except OSError:
+                    pass
+                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            except OSError:
+                if lock_fd is not None:
+                    try:
+                        os.close(lock_fd)
+                    except OSError:
+                        pass
+                    lock_fd = None
+            finally:
+                if dir_fd is not None:
+                    try:
+                        os.close(dir_fd)
+                    except OSError:
+                        pass
+                    dir_fd = None
+
+            current = profile_secrets(profile_dir, uid, include_raw=True)
+            if current and current[1] == new_bytes:
+                return False
+            if initial_bytes is not None and current and current[1] != initial_bytes:
+                new_exp = self._token_expiry_ts(new_bytes)
+                cur_exp = self._token_expiry_ts(current[1])
+                if new_exp is None or (cur_exp is not None and new_exp <= cur_exp):
+                    return False
+            token_name = profile_token_name(profile_dir, uid)
+            target = token_dir / token_name
+            staging = token_dir / f".{token_name}.{secrets.token_hex(8)}"
+            try:
+                with os.fdopen(
+                    os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb"
+                ) as out:
+                    out.write(new_bytes)
+                    out.flush()
+                    os.fsync(out.fileno())
+                os.chown(staging, uid, uid)
+                os.chmod(staging, 0o600)
+                staging.replace(target)
+                return True
+            except OSError:
+                return False
+            finally:
+                staging.unlink(missing_ok=True)
         finally:
-            staging.unlink(missing_ok=True)
+            if lock_fd is not None:
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                try:
+                    os.close(lock_fd)
+                except OSError:
+                    pass
 
     def _profile_credential_health(self, env, *, skew_seconds=TOKEN_REFRESH_SKEW_SECONDS):
         profile_name = env.get("profile")
@@ -10863,12 +10949,23 @@ class Host:
                     "checked_at": now(),
                 }
             finally:
+                synced_token = False
+                sync_env = None
                 try:
                     with self.lock:
                         live = self._refresh_target_locked(env, refresh_target)
-                        self._sync_profile_token(live, run)
+                        initial_bytes = (
+                            auth[1] if isinstance(auth, tuple) and len(auth) >= 2 else None
+                        )
+                        synced_token = self._sync_profile_token(
+                            live, run, initial_bytes=initial_bytes
+                        )
+                        if synced_token:
+                            sync_env = live
                 finally:
                     run.close()
+                if synced_token and sync_env is not None:
+                    self._sync_live_runtime_token(sync_env)
         if not models:
             raise Failure(502, "gemini_models_empty")
         with self.lock:
@@ -11054,7 +11151,9 @@ class Host:
             normalized_groups = _normalize_usage_quota_groups(parsed)
             parsed_groups = parsed.get("groups") if isinstance(parsed.get("groups"), list) else []
             # Persist refreshed OAuth token back to profile before tearing down temp HOME.
-            self._sync_profile_token(env_snapshot, run)
+            initial_bytes = auth[1] if isinstance(auth, tuple) and len(auth) >= 2 else None
+            if self._sync_profile_token(env_snapshot, run, initial_bytes=initial_bytes):
+                self._sync_live_runtime_token(env_snapshot)
         except Failure:
             raise
         except (OSError, subprocess.SubprocessError) as err:
@@ -13533,6 +13632,7 @@ class Host:
             )
             if (
                 account.get("state") == "reauth_required"
+                and account.get("error_kind") != "grant_revoked"
                 and has_refresh
                 and not agy_refreshed
                 and can_run_agy
@@ -13562,6 +13662,7 @@ class Host:
                 account.get("state") == "reauth_required"
                 and has_refresh
                 and account.get("error_kind") == "grant_revoked"
+                and not (periodic and env.get("auth_state") == "reauth_required")
             ):
                 if REAUTH_CONFIRM_DELAY_SECS > 0:
                     time.sleep(REAUTH_CONFIRM_DELAY_SECS)
@@ -13770,6 +13871,17 @@ class Host:
                                     merged_catalog.append(entry)
                     if merged_catalog:
                         account["model_catalog"] = merged_catalog
+                if not tier_changed and prev_account.get("usage_source") == "agy_usage":
+                    if not account.get("quota_groups"):
+                        if isinstance(prev_account.get("quota_groups"), list):
+                            account["quota_groups"] = prev_account["quota_groups"]
+                        if isinstance(prev_account.get("usage_groups"), list):
+                            account["usage_groups"] = prev_account["usage_groups"]
+                        account["usage_source"] = "agy_usage"
+                        if prev_account.get("usage_probed_at"):
+                            account["usage_probed_at"] = prev_account["usage_probed_at"]
+                        if prev_account.get("usage_probe_error") is not None:
+                            account["usage_probe_error"] = prev_account["usage_probe_error"]
                 env["account"] = account
             previous_auth_state = env["auth_state"]
             if account.get("state") == "reauth_required":
@@ -14353,7 +14465,7 @@ class Host:
                         acc["data_at"] = acc.get("checked_at")
                     acc["state"] = "reauth_required"
                     acc["checked_at"] = res.get("checked_at") or now()
-                    for err_key in ("error_code", "error_message", "http_status"):
+                    for err_key in ("error_code", "error_message", "error_kind", "http_status"):
                         if res.get(err_key) is not None:
                             acc[err_key] = res[err_key]
                     current["account"] = acc
