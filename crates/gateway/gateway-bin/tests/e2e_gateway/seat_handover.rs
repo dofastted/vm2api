@@ -150,6 +150,7 @@ async fn flush(engine: &SchedulerEngine, store: &SchedulerPersistenceStore) -> u
 const HELD: [u32; 4] = [0, 1, 0, 0];
 const DENIED: ([u32; 4], u16, [u32; 4]) = (HELD, 503, HELD);
 
+mod equivalence;
 mod legacy_hints;
 mod panel;
 mod reset_filters;

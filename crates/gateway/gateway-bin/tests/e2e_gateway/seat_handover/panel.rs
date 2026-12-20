@@ -11,7 +11,7 @@ use vm2_panel::{
 
 const T: u64 = 1_800_000_000_000;
 
-fn hooks(
+pub(super) fn hooks(
     engine: &Arc<SchedulerEngine>,
     store: &Arc<SchedulerPersistenceStore>,
 ) -> Arc<dyn p7::SchedulerHooks> {
@@ -33,14 +33,18 @@ impl p7::SchedulerHooks for Gateway {
     }
 }
 
-fn web_path(codex: bool) -> String {
+pub(super) fn web_path(codex: bool) -> String {
     let family = if codex { "openai" } else { "claude" };
     format!(
         "/api/panel/scheduler/sticky?pool_id=p&scope_kind=session&model_family={family}&identity_id=P"
     )
 }
 
-async fn panel(pg: &TestPg, scheduler: Arc<dyn p7::SchedulerHooks>, path: &str) -> Value {
+pub(super) async fn panel(
+    pg: &TestPg,
+    scheduler: Arc<dyn p7::SchedulerHooks>,
+    path: &str,
+) -> Value {
     let (status, result) = panel_response(pg, scheduler, path).await;
     assert_eq!(status, 200, "{path} {result}");
     result

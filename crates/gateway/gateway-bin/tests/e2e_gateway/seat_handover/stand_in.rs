@@ -3,14 +3,14 @@ use super::*;
 const T: u64 = 1_800_000_000_000;
 
 #[derive(Clone, Copy, Debug)]
-enum Route {
+pub(super) enum Route {
     Spill { affinity_first: bool },
     Downgrade,
     Direct,
 }
 
 impl Route {
-    fn topology(self, codex: bool) -> Value {
+    pub(super) fn topology(self, codex: bool) -> Value {
         if matches!(self, Self::Spill { .. }) {
             let mut topology = seat_topology(codex, 4, true, &[]);
             let config = &mut topology["config_snapshot"];
@@ -24,7 +24,7 @@ impl Route {
         topology
     }
 
-    fn request(self, codex: bool, id: &str) -> AcquireRequest {
+    pub(super) fn request(self, codex: bool, id: &str) -> AcquireRequest {
         let mut req = seat_request(codex, id);
         req.session_affinity_first = true;
         match self {
