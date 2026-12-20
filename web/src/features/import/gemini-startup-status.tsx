@@ -1,5 +1,5 @@
 import { Link } from '@tanstack/react-router'
-import { LifeBuoy, Power, Unlink } from 'lucide-react'
+import { Clock, LifeBuoy, Minus, Power, Unlink } from 'lucide-react'
 import { fmtCountdown } from '@/lib/format'
 import { useNow } from '@/hooks/use-now'
 import { GeminiMaintenanceLink } from '@/features/settings/gemini-maintenance-link'
@@ -23,6 +23,7 @@ function SubscriptionExpiry({ seconds }: { seconds: number }) {
   if (!Number.isFinite(new Date(expires).getTime())) return null
   return (
     <Field label='订阅到期' compact>
+      <Clock className='me-1 inline size-3.5' aria-hidden />
       {localTime(new Date(expires).toISOString())} ·{' '}
       {expires > now ? `剩余 ${fmtCountdown(expires - now)}` : '已到期'}
     </Field>
@@ -74,7 +75,10 @@ export function GeminiStartupStatus({
               {inventory.crag_subscription.slot_limit === 'unlimited'
                 ? '不限'
                 : inventory.crag_subscription.slot_limit}
-              ，剩余 {inventory.crag_subscription.available_slots ?? '—'}
+              ，剩余{' '}
+              {inventory.crag_subscription.available_slots ?? (
+                <Minus className='inline size-4' aria-label='剩余名额未知' />
+              )}
               ）。
             </p>
             {inventory.crag_subscription.expires_at ? (

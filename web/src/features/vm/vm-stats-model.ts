@@ -1,4 +1,4 @@
-import { queryOptions } from '@tanstack/react-query'
+import { keepPreviousData, queryOptions } from '@tanstack/react-query'
 import type { WindowEstimate } from '@/types/panel-pricing'
 import type {
   VmDetailPayload,
@@ -199,4 +199,44 @@ export function projectionView(
     total: null,
     basis: `${why}；${hasPrev ? '上个窗口数据不足以推算' : '上个窗口暂无记录'}`,
   }
+}
+
+export type VmHealthRange = '24h' | '7d'
+
+export type VmHealthPayload = {
+  range: VmHealthRange
+  slot_min: number
+  start: string
+  buckets: Array<[number, number]> | null
+  top_errors: Array<{
+    code: string
+    status: number | null
+    count: number
+    last_at: string
+  }>
+}
+
+/** 展开明细的请求健康：按需取，30 秒内复用。 */
+export function vmHealthQueryOptions(
+  id: string,
+  range: VmHealthRange,
+  isGemini = false
+) {
+  return queryOptions({
+    queryKey: [
+      'panel',
+      isGemini ? 'gemini' : 'vm',
+      id,
+      'health',
+      range,
+    ] as const,
+    queryFn: () =>
+      api<VmHealthPayload>(
+        isGemini
+          ? `/api/panel/gemini/environments/${encodeURIComponent(id)}/health?range=${range}`
+          : `/api/panel/vms/${encodeURIComponent(id)}/health?range=${range}`
+      ),
+    placeholderData: keepPreviousData,
+    staleTime: 30_000,
+  })
 }

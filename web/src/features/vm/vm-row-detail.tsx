@@ -47,7 +47,6 @@ import { AutoStopBadge } from './auto-stop-badge'
 import { CredentialLifecycleStrip } from './credential-lifecycle-panel'
 import { GeminiRowDetailQuota } from './gemini-account-quota'
 import { geminiCapacity } from './gemini-slot'
-import { vmHealthQueryOptions, type VmHealthRange } from './queries'
 import { riskFg } from './usage-meter'
 import {
   ClaudeQuotaObservations,
@@ -57,6 +56,7 @@ import {
 import type { VmPageTheme } from './vm-page-theme'
 import { useVmPerms } from './vm-perms'
 import { summaryWindows, vmWindows } from './vm-rack-model'
+import { vmHealthQueryOptions, type VmHealthRange } from './vm-stats-model'
 import { windowTiming } from './window-timing'
 
 const CARD = 'min-w-0 rounded-lg border bg-card p-3'

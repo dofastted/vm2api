@@ -8,8 +8,8 @@ import { describe, expect, it, vi } from 'vitest'
 import * as useNowMod from '@/hooks/use-now'
 import { AllowedModelsCard } from './allowed-models-card'
 import { HealthScopePills } from './health-status-badges'
-import { vmHealthQueryOptions } from './queries'
 import { HealthAxis, VmRowDetail } from './vm-row-detail'
+import { vmHealthQueryOptions } from './vm-stats-model'
 
 describe('request health axis marks', () => {
   it('places seven-day marks by elapsed fractions of the rolling window', () => {
@@ -30,6 +30,20 @@ describe('request health axis marks', () => {
     expect(vmHealthQueryOptions('vm-01', '7d').placeholderData).toBe(
       keepPreviousData
     )
+    expect(vmHealthQueryOptions('vm-01', '7d', true).queryKey).toEqual([
+      'panel',
+      'gemini',
+      'vm-01',
+      'health',
+      '7d',
+    ])
+    expect(vmHealthQueryOptions('vm-01', '7d').queryKey).toEqual([
+      'panel',
+      'vm',
+      'vm-01',
+      'health',
+      '7d',
+    ])
   })
 
   it('renders error alert and retry button when model policy fails to load', async () => {

@@ -16,10 +16,12 @@ import {
 } from '@tanstack/react-router'
 import Gemini from '@lobehub/icons/es/Gemini/components/Color'
 import {
-  Monitor,
   Activity,
+  CircleX,
   Copy,
+  Fingerprint,
   KeyRound,
+  Monitor,
   MoreHorizontal,
   Network,
   Play,
@@ -596,6 +598,7 @@ function GeminiWorkspace({
               </DropdownMenuItem>
               {oauth ? (
                 <DropdownMenuItem disabled={busy} onSelect={() => run('json')}>
+                  <Fingerprint aria-hidden />
                   下载原始 JSON（含凭据）
                 </DropdownMenuItem>
               ) : null}
@@ -641,6 +644,7 @@ function GeminiWorkspace({
                   variant='destructive'
                   onSelect={() => open('release')}
                 >
+                  <CircleX aria-hidden />
                   释放 CRAG 授权名额
                 </DropdownMenuItem>
               ) : null}
