@@ -530,7 +530,7 @@ fn scrub_metadata_map(obj: &mut serde_json::Map<String, Value>) {
 fn is_foreign_sealed_blob(blob: &SealedBlob) -> bool {
     match blob {
         SealedBlob::AnthropicRedactedThinking { .. } => true,
-        SealedBlob::ResponsesVideoItemAdded { .. } => true, // Stream-only, not replayable.
+        SealedBlob::ResponsesCallbackItemAdded { .. } => true,
         SealedBlob::ResponsesEncryptedContent { item_id, .. } => item_id
             .as_deref()
             .is_some_and(CodexPreSanitizer::is_gateway_marked_gemini_reasoning_id),
