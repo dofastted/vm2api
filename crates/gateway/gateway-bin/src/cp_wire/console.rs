@@ -168,6 +168,7 @@ pub(crate) fn mirror_refreshed_credential(
     vm_id: &str,
     home: &std::path::Path,
     mirror: &RefreshMirror,
+    refreshed: bool,
     now_ms: i64,
 ) -> Result<bool, String> {
     let Some(cred) = vm2_oauth::credfile::read_worker_credential_file(home) else {
@@ -179,6 +180,7 @@ pub(crate) fn mirror_refreshed_credential(
     }
     let mut calls = Vec::new();
     let opts = vm2_oauth::import::PersistOptions {
+        accept_live_grant: refreshed,
         machine_profile: mirror.machine_profile.clone(),
         ..Default::default()
     };
@@ -260,13 +262,19 @@ pub(crate) struct MirroringRefreshPublisher {
 
 #[async_trait::async_trait]
 impl vm2_oauth::worker::RefreshPublisher for MirroringRefreshPublisher {
-    async fn after_refresh(&self, vm_id: &str, slot_dir: &std::path::Path) -> Result<(), String> {
+    async fn after_refresh(
+        &self,
+        vm_id: &str,
+        slot_dir: &std::path::Path,
+        refreshed: bool,
+    ) -> Result<(), String> {
         // slot-oauth.mjs:540-546: seal (done by the worker), mirror to vm.json, then project.
         mirror_refreshed_credential(
             &self.vm_store,
             vm_id,
             &slot_dir.join("cli-home"),
             &self.mirror,
+            refreshed,
             vm2_oauth::js::now_ms(),
         )?;
         let Some(delegate) = self.delegate.get() else {
@@ -276,7 +284,7 @@ impl vm2_oauth::worker::RefreshPublisher for MirroringRefreshPublisher {
             );
             return Err("credential refresh publisher delegate not attached".into());
         };
-        delegate.after_refresh(vm_id, slot_dir).await
+        delegate.after_refresh(vm_id, slot_dir, refreshed).await
     }
 }
 
