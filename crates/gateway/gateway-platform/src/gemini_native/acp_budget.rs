@@ -75,10 +75,14 @@ pub(super) fn enforce_crag_acp_prompt_budget(
         AcpPromptOverflowPolicy::Truncate => max_oom,
     };
     let max_turn_bytes = measure_max_user_turn_text_bytes(payload);
-    let total_bytes = measure_acp_prompt_text_bytes(payload);
+    // `/compact` keeps its whole-payload trim. Otherwise the ACP kernel bounds only the user turn
+    // text sent in `session/prompt` (prior history stays in the live session or is spilled to
+    // `systemPrompt.append`), so reject checks the largest single user turn.
     let checked_bytes = match overflow_policy {
-        AcpPromptOverflowPolicy::Reject => total_bytes.max(max_turn_bytes),
-        AcpPromptOverflowPolicy::Truncate => max_turn_bytes,
+        AcpPromptOverflowPolicy::Reject if is_compact => {
+            measure_acp_prompt_text_bytes(payload).max(max_turn_bytes)
+        }
+        _ => max_turn_bytes,
     };
     if checked_bytes > effective_limit {
         if is_compact {

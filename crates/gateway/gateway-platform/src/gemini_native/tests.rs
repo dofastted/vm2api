@@ -3589,4 +3589,27 @@ fn admin_acp_reject_override_rejects_turn_over_worker_ceiling() {
         msg.contains("(260000)") && msg.contains("limit (190000, policy=Reject)"),
         "{msg}"
     );
+
+    // Reject is per user turn: history totalling > 190000 with every turn under it still passes.
+    let mut multi = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Gemini,
+        "gemini-3-pro",
+        true,
+    ));
+    multi
+        .items
+        .push(FlatItem::user_text(0, "a".repeat(150_000)));
+    multi
+        .items
+        .push(FlatItem::assistant_text(1, "b".repeat(150_000)));
+    multi
+        .items
+        .push(FlatItem::user_text(2, "c".repeat(150_000)));
+    multi.after_parse();
+    assert!(
+        GeminiNativeBuilder::default()
+            .with_routing_acp_overrides(&routing)
+            .fill(&AttemptDraft::from_shared(Arc::new(multi)), &ctx)
+            .is_ok()
+    );
 }
