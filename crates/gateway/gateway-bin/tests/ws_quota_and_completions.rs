@@ -539,7 +539,8 @@ async fn seed_minimal_pg(pool: &PgPool, raw_api_key: &str, quota_usd: f64) {
             include_str!("../../../../migrations/052_scheduler_stand_in.sql"),
             include_str!("../../../../migrations/053_scheduler_seat_retirement.sql"),
             include_str!("../../../../migrations/054_scheduler_seat_generations.sql"),
-            include_str!("../../../../migrations/055_scheduler_admission.sql"),
+            include_str!("../../../../migrations/055_codex_drain_order.sql"),
+            include_str!("../../../../migrations/056_scheduler_admission.sql"),
         ))
         .await
         .unwrap();

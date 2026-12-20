@@ -86,6 +86,11 @@
     "rust"
    ]
   },
+  "codex_drain_order": {
+   "writers": [
+    "rust"
+   ]
+  },
   "codex_slot_revision": {
    "writers": [
     "rust"
@@ -243,6 +248,11 @@
    ]
   },
   "risk_dynamic_rules": {
+   "writers": [
+    "rust"
+   ]
+  },
+  "scheduler_admission_state": {
    "writers": [
     "rust"
    ]

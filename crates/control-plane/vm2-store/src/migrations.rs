@@ -714,7 +714,17 @@ async fn gateway_verifies_full_scheduler_ledger() {
         lock_scope: LockScope::Schema,
         ..Default::default()
     };
-    for prefix in std::iter::once(0).chain(41..files.len()) {
+    // dev shipped 055 while 050–054 were reserved for the seat branch.
+    let dev: Vec<_> = files
+        .iter()
+        .filter(|file| file.version.as_str() <= "049" || file.version == "055")
+        .cloned()
+        .collect();
+    let prefixes = std::iter::once(0)
+        .chain(41..files.len())
+        .map(|n| &files[..n])
+        .chain(std::iter::once(dev.as_slice()));
+    for (prefix, initial) in prefixes.enumerate() {
         let schema = format!("seat_{}_{}", std::process::id(), prefix);
         client
             .batch_execute(&format!(
@@ -722,7 +732,7 @@ async fn gateway_verifies_full_scheduler_ledger() {
             ))
             .await
             .unwrap();
-        run_locked(&client, &files[..prefix], &opts, &SystemClock)
+        run_locked(&client, initial, &opts, &SystemClock)
             .await
             .unwrap();
         run_locked(&client, &files, &opts, &SystemClock)

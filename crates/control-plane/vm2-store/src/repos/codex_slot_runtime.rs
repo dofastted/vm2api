@@ -430,6 +430,51 @@ async fn lock_slot(tx: &deadpool_postgres::Transaction<'_>, id: &str) -> Result<
     Ok(())
 }
 
+/// Keep the generation reserved through the kernel/file write. Dropping the
+/// guard on a failed write rolls back without retiring the previous grant.
+pub struct CodexReplacement<'a> {
+    tx: deadpool_postgres::Transaction<'a>,
+    id: &'a str,
+    version: f64,
+}
+
+impl<'a> CodexReplacement<'a> {
+    pub async fn begin(
+        connection: &'a mut deadpool_postgres::Object,
+        id: &'a str,
+        candidate: f64,
+    ) -> Result<Self> {
+        let tx = connection.transaction().await?;
+        lock_slot(&tx, id).await?;
+        let row = tx
+            .query_opt(
+                "SELECT (grant_version + 1)::float8 FROM codex_slot_revision
+             WHERE vm_id=$1 AND grant_version IS NOT NULL FOR UPDATE",
+                &[&id],
+            )
+            .await?;
+        let version = row.map_or(candidate, |row| candidate.max(row.get(0)));
+        // vm.json passes through a JS number, so an increment must remain exact.
+        if !(1.0..=9_007_199_254_740_991.0).contains(&version) || version.fract() != 0.0 {
+            return Err(crate::StoreError::Invalid(
+                "invalid Codex grant generation".into(),
+            ));
+        }
+        Ok(Self { tx, id, version })
+    }
+
+    pub fn version(&self) -> f64 {
+        self.version
+    }
+
+    pub async fn commit(self, grant: &CodexGrant) -> Result<Committed<bool>> {
+        let accepted = grant.version == Some(self.version as u64)
+            && gateway_store::codex_grant::replace_codex_grant(&self.tx, self.id, grant).await?;
+        self.tx.commit().await?;
+        Ok(committed_if(accepted, accepted, &["codex_slot_runtime"]))
+    }
+}
+
 impl CodexSlotRuntimeRepo {
     pub fn new(store: Store) -> Self {
         Self { store }
@@ -664,25 +709,12 @@ impl CodexSlotRuntimeRepo {
         Ok(row.get(0))
     }
 
-    /// Called under the slot refresh mutex before writing replacement credentials. The
-    /// transaction in replace_grant still fences the result against concurrent writers.
+    /// Preview only. Writers must keep `CodexReplacement` until commit.
     pub async fn replacement_version(&self, id: &str, candidate: f64) -> Result<f64> {
-        let db = self.store.db().write().await?;
-        let row = db
-            .query_opt(
-                "SELECT (grant_version + 1)::float8 FROM codex_slot_revision
-             WHERE vm_id=$1 AND grant_version IS NOT NULL",
-                &[&id],
-            )
-            .await?;
-        let version = row.map_or(candidate, |row| candidate.max(row.get(0)));
-        // vm.json passes through a JS number, so an increment must remain exact.
-        if !(1.0..=9_007_199_254_740_991.0).contains(&version) || version.fract() != 0.0 {
-            return Err(crate::StoreError::Invalid(
-                "invalid Codex grant generation".into(),
-            ));
-        }
-        Ok(version)
+        let mut db = self.store.db().write().await?;
+        Ok(CodexReplacement::begin(&mut db, id, candidate)
+            .await?
+            .version())
     }
 
     pub async fn replace_grant(&self, id: &str, grant: &CodexGrant) -> Result<Committed<bool>> {

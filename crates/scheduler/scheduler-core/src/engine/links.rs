@@ -132,7 +132,7 @@ impl SchedulerEngine {
         });
     }
 
-    // Pre-055 producers only supplied the normalized root and optional raw ID.
+    // Pre-056 producers only supplied the normalized root and optional raw ID.
     pub(super) fn import_binding_link(&self, key: &ScopedSessionKey, stick: &SessionStick) {
         let root = stick.root_session_id.as_ref();
         let raw = stick

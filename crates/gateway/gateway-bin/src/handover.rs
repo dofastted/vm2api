@@ -51,6 +51,17 @@ pub async fn hydrate_scheduler_state_from_store(
         }
     };
     let snapshot = engine.config_snapshot();
+    // A standby may boot long before promotion. It cannot reserve a writer
+    // epoch until SIGUSR2 owns the data-dir lock.
+    if (engine.role() != Role::Standby || context == "SIGUSR2")
+        && snapshot
+            .raw
+            .nodes
+            .iter()
+            .any(|node| node.node_type == scheduler_proto::NodeType::CodexVm)
+    {
+        store.prepare_codex_writer().await?;
+    }
     let penalties = match store
         .load_penalties_for_topology(now_ms, |key| snapshot.codex_grant(key))
         .await
@@ -1531,7 +1542,8 @@ mod tests {
                 include_str!("../../../../migrations/052_scheduler_stand_in.sql"),
                 include_str!("../../../../migrations/053_scheduler_seat_retirement.sql"),
                 include_str!("../../../../migrations/054_scheduler_seat_generations.sql"),
-                include_str!("../../../../migrations/055_scheduler_admission.sql"),
+                include_str!("../../../../migrations/055_codex_drain_order.sql"),
+                include_str!("../../../../migrations/056_scheduler_admission.sql"),
             ))
             .await
             .unwrap();

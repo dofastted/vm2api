@@ -4639,7 +4639,13 @@ async fn seat_schema(pg: &TestPg, legacy: Option<&str>) {
         .unwrap();
     client
         .batch_execute(include_str!(
-            "../../../../migrations/055_scheduler_admission.sql"
+            "../../../../migrations/055_codex_drain_order.sql"
+        ))
+        .await
+        .unwrap();
+    client
+        .batch_execute(include_str!(
+            "../../../../migrations/056_scheduler_admission.sql"
         ))
         .await
         .unwrap();
