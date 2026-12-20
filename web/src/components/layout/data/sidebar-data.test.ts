@@ -1,5 +1,6 @@
+import { normalizeMeViews } from '@/config/nav'
 import { describe, expect, it } from 'vitest'
-import { homePathFor, navGroupsFor } from './sidebar-data'
+import { homePathFor, navGroupsFor, visibleNavGroups } from './sidebar-data'
 
 describe('sidebar permissions', () => {
   it('does not treat an explicit empty view list as unrestricted', () => {
@@ -61,6 +62,29 @@ describe('sidebar permissions', () => {
     ]).flatMap((group) => group.items.map((item) => item.url))
     expect(nonAdmin).not.toContain('/gemini-audit')
     expect(nonAdmin).not.toContain('/slot-lifecycle')
+  })
+
+  // P2-2：`/me` 未返回（store 里 me === null）时不渲染任何分组，不能先闪出全部管理入口。
+  it('defers every privileged link while /me is pending', () => {
+    expect(visibleNavGroups(null)).toEqual([])
+    expect(visibleNavGroups(undefined)).toEqual([])
+    const all = navGroupsFor(null).flatMap((g) => g.items.map((i) => i.url))
+    expect(all).toContain('/gemini-audit')
+    expect(all).toContain('/slot-lifecycle')
+    // 已知角色、后端没给 views（旧服务端）仍按原规则全部放行。
+    expect(visibleNavGroups({ views: undefined })).toEqual(navGroupsFor(null))
+  })
+
+  it('caps a known viewer to 日志 / 虚拟机 even when /me omits views', () => {
+    for (const role of ['gemini_viewer', 'pool_viewer']) {
+      // 与 meQueryOptions 的 queryFn 用同一个归一化。
+      const me = { role, views: normalizeMeViews(role, undefined) }
+      expect(me.views).toEqual(['vm', 'logs'])
+      const urls = visibleNavGroups(me).flatMap((g) =>
+        g.items.map((i) => i.url)
+      )
+      expect(urls).toEqual(['/logs', '/vm'])
+    }
   })
 
   it('lands each role on 总览, else 虚拟机, else its first page', () => {

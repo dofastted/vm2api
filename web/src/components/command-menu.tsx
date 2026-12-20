@@ -13,15 +13,15 @@ import {
   CommandList,
   CommandSeparator,
 } from '@/components/ui/command'
-import { navGroupsFor } from './layout/data/sidebar-data'
+import { visibleNavGroups } from './layout/data/sidebar-data'
 import { ScrollArea } from './ui/scroll-area'
 
 export function CommandMenu() {
   const navigate = useNavigate()
   const { setTheme } = useTheme()
   const { open, setOpen } = useSearch()
-  const views = useAuthStore((s) => s.me?.views)
-  const navGroups = navGroupsFor(views)
+  const me = useAuthStore((s) => s.me)
+  const navGroups = visibleNavGroups(me)
 
   const runCommand = React.useCallback(
     (command: () => unknown) => {

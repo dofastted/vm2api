@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { READ_ONLY_ROLE, isReadOnlyRole } from './read-only'
+import { READ_ONLY_ROLE, isReadOnlyRole, isViewerRole } from './read-only'
 
 describe('read-only panel roles', () => {
   it('treats gemini_viewer and pool_viewer as read-only', () => {
@@ -8,14 +8,32 @@ describe('read-only panel roles', () => {
     expect(isReadOnlyRole('pool_viewer')).toBe(true)
   })
 
-  it('keeps operator roles and unknown values writable', () => {
-    for (const role of ['admin', 'super', 'user', '', null, undefined]) {
+  it('keeps only known operator roles writable', () => {
+    for (const role of ['admin', 'super', 'user']) {
       expect(isReadOnlyRole(role)).toBe(false)
     }
   })
 
-  it('matches the role string exactly', () => {
-    expect(isReadOnlyRole('Gemini_Viewer')).toBe(false)
-    expect(isReadOnlyRole(' pool_viewer')).toBe(false)
+  // P2-1：身份缺失或角色未知一律按只读处理（fail closed），不默认展示可写操作。
+  it('fails closed for missing or unknown roles', () => {
+    for (const role of ['', null, undefined, 'guest', 'Admin', ' admin']) {
+      expect(isReadOnlyRole(role)).toBe(true)
+    }
+  })
+
+  it('identifies viewer roles by exact match for data decisions', () => {
+    expect(isViewerRole('gemini_viewer')).toBe(true)
+    expect(isViewerRole('pool_viewer')).toBe(true)
+    for (const role of [
+      'Gemini_Viewer',
+      ' pool_viewer',
+      '',
+      null,
+      undefined,
+      'admin',
+      'user',
+    ]) {
+      expect(isViewerRole(role)).toBe(false)
+    }
   })
 })

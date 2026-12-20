@@ -82,6 +82,18 @@ export function navGroupsFor(views?: readonly string[] | null): NavGroup[] {
   })).filter((group) => group.items.length > 0)
 }
 
+/**
+ * Sidebar / command menu for the signed-in account. `me === null` means
+ * `/api/panel/me` is still pending: show nothing rather than every group, so a
+ * read-only viewer never sees admin links flash before its role arrives.
+ */
+export function visibleNavGroups(
+  me: { views?: readonly string[] | null } | null | undefined
+): NavGroup[] {
+  if (!me) return []
+  return navGroupsFor(me.views)
+}
+
 /** Landing page for a role: 总览, else 虚拟机, else its first sidebar page. */
 export function homePathFor(views?: readonly string[] | null): string {
   const preferred = ['/overview', '/vm'].find((path) =>

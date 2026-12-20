@@ -2,8 +2,10 @@ import { describe, expect, it } from 'vitest'
 import { navGroupsFor } from '@/components/layout/data/sidebar-data'
 import {
   ROUTE_VIEWS,
+  backendSupportsViewerRoles,
   canOpenPath,
   hasPanelView,
+  normalizeMeViews,
   viewForPath,
   type ViewId,
 } from './nav'
@@ -242,5 +244,148 @@ describe('pages each role can open', () => {
     expect(openPages(null)).toEqual(PAGE_PATHS)
     expect(openPages([])).toEqual(['/', '/account'])
     expect(hasPanelView(['/keys'], 'keys')).toBe(true)
+  })
+})
+
+// 与后端 `/api/panel/me` 实际下发的 views 逐字对齐（vm2-panel `acl.rs`），
+// 不用上面那张提前加了新视图的镜像表，免得掩盖新旧后端差异（P1-3）。
+const BASELINE_PANEL_VIEWS = [
+  'overview',
+  'cluster',
+  'vm',
+  'import',
+  'pools',
+  'specs',
+  'proxies',
+  'models',
+  'risk',
+  'system',
+  'keys',
+  'api',
+  'anthropic',
+  'logs',
+  'statistics',
+  'database',
+  'settings',
+  'plugins',
+  'users',
+  'wrap',
+  'billing',
+  'crag-subscription',
+]
+/** 基线 feat-afo-runway（edea91bbd）`acl.rs`：没有 lifecycles / gemini-audit / slots，也没有 viewer 角色。 */
+const BASELINE_ME_VIEWS = {
+  admin: BASELINE_PANEL_VIEWS,
+  super: [
+    'overview',
+    'cluster',
+    'logs',
+    'statistics',
+    'vm',
+    'specs',
+    'crag-subscription',
+  ],
+  user: [
+    'vm',
+    'specs',
+    'keys',
+    'billing',
+    'logs',
+    'statistics',
+    'crag-subscription',
+  ],
+}
+/** 配套后端 #4645 `acl.rs`：PANEL_VIEWS 加 slots / gemini-audit / lifecycles，USER / SUPER 加 lifecycles。 */
+const PR4645_ME_VIEWS = {
+  admin: [...BASELINE_PANEL_VIEWS, 'slots', 'gemini-audit', 'lifecycles'],
+  super: [
+    'overview',
+    'cluster',
+    'logs',
+    'statistics',
+    'vm',
+    'lifecycles',
+    'specs',
+    'crag-subscription',
+  ],
+  user: [
+    'vm',
+    'lifecycles',
+    'specs',
+    'keys',
+    'billing',
+    'logs',
+    'statistics',
+    'crag-subscription',
+  ],
+  gemini_viewer: ['vm', 'logs'],
+  pool_viewer: ['vm', 'logs'],
+}
+
+describe('/me views from the baseline backend (no AFO ACL yet)', () => {
+  it.each(['admin', 'super', 'user'] as const)(
+    '%s keeps 账号生命周期 on the sidebar and through the guard',
+    (role) => {
+      const views = normalizeMeViews(role, BASELINE_ME_VIEWS[role])!
+      expect(views).toContain('lifecycles')
+      expect(canOpenPath(views, '/lifecycles')).toBe(true)
+      const urls = navGroupsFor(views).flatMap((g) =>
+        g.items.map((i) => String(i.url))
+      )
+      expect(urls).toContain('/lifecycles')
+    }
+  )
+
+  it('does not invent the AFO admin pages on the baseline backend', () => {
+    const views = normalizeMeViews('admin', BASELINE_ME_VIEWS.admin)!
+    expect(canOpenPath(views, '/gemini-audit')).toBe(false)
+    expect(canOpenPath(views, '/slot-lifecycle')).toBe(false)
+    expect(backendSupportsViewerRoles(BASELINE_ME_VIEWS.admin)).toBe(false)
+  })
+
+  it('never grants 账号生命周期 to a role without the vm view', () => {
+    expect(normalizeMeViews('user', ['logs'])).toEqual(['logs'])
+  })
+})
+
+describe('/me views from the companion backend (#4645)', () => {
+  it.each(['admin', 'super', 'user'] as const)(
+    '%s gets 账号生命周期 exactly as advertised',
+    (role) => {
+      const views = normalizeMeViews(role, PR4645_ME_VIEWS[role])!
+      expect(views).toEqual(PR4645_ME_VIEWS[role])
+      expect(canOpenPath(views, '/lifecycles')).toBe(true)
+    }
+  )
+
+  it('admin gets 只读客户 / 槽位生命周期 when advertised', () => {
+    const views = normalizeMeViews('admin', PR4645_ME_VIEWS.admin)!
+    expect(canOpenPath(views, '/gemini-audit')).toBe(true)
+    expect(canOpenPath(views, '/slot-lifecycle')).toBe(true)
+    expect(backendSupportsViewerRoles(PR4645_ME_VIEWS.admin)).toBe(true)
+  })
+
+  it.each(['gemini_viewer', 'pool_viewer'] as const)(
+    '%s never opens /lifecycles, even if views are omitted or overbroad',
+    (role) => {
+      for (const raw of [
+        PR4645_ME_VIEWS[role],
+        undefined,
+        null,
+        [...BASELINE_PANEL_VIEWS, 'lifecycles', 'slots', 'gemini-audit'],
+      ]) {
+        const views = normalizeMeViews(role, raw)!
+        expect(views.every((v) => v === 'vm' || v === 'logs')).toBe(true)
+        expect(canOpenPath(views, '/lifecycles')).toBe(false)
+        expect(canOpenPath(views, '/slot-lifecycle')).toBe(false)
+        expect(canOpenPath(views, '/users')).toBe(false)
+        expect(canOpenPath(views, '/vm')).toBe(true)
+      }
+    }
+  )
+
+  it('keeps a missing view list unrestricted only for non-viewer roles', () => {
+    expect(normalizeMeViews('admin', undefined)).toBeUndefined()
+    expect(normalizeMeViews('pool_viewer', undefined)).toEqual(['vm', 'logs'])
   })
 })

@@ -1,7 +1,7 @@
 import { useCallback, useId, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { getRouteApi } from '@tanstack/react-router'
-import { VIEW_TITLES } from '@/config/nav'
+import { VIEW_TITLES, backendSupportsViewerRoles } from '@/config/nav'
 import type { PanelRole } from '@/types/panel-auth'
 import type { PanelUser } from '@/types/panel-users'
 import { KeyRound, Pencil, Plus, ShieldOff, Trash2 } from 'lucide-react'
@@ -86,6 +86,24 @@ const ROLE_LABELS: Record<PanelRole, string> = {
   user: '租户',
   gemini_viewer: 'Gemini 只读客户',
   pool_viewer: '号池只读（商务站）',
+}
+
+const BASE_ROLES: PanelRole[] = ['admin', 'super', 'user']
+
+/**
+ * 角色下拉可选的值。老后端的 `assert_role` 只认 admin / super / user，
+ * 只有 `/me` 下发了新版 AFO 视图（后端已支持只读客户）时才列出两个只读角色；
+ * 编辑一个本来就是只读客户的账号时，保留他现有的角色。
+ */
+export function selectableRoles(
+  views: readonly string[] | null | undefined,
+  current?: PanelRole
+): PanelRole[] {
+  const roles = backendSupportsViewerRoles(views)
+    ? (Object.keys(ROLE_LABELS) as PanelRole[])
+    : [...BASE_ROLES]
+  if (current && !roles.includes(current)) roles.push(current)
+  return roles
 }
 
 function userErrText(raw: string): string {
@@ -1058,6 +1076,8 @@ export function RoleFields({
   concurrencyInvalid: boolean
   lockSelf?: boolean
 }) {
+  const views = useAuthStore((s) => s.me?.views)
+  const roles = selectableRoles(views, role)
   return (
     <>
       <Field id='user-role' label='角色'>
@@ -1070,7 +1090,7 @@ export function RoleFields({
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
-            {(Object.keys(ROLE_LABELS) as PanelRole[]).map((r) => (
+            {roles.map((r) => (
               <SelectItem key={r} value={r}>
                 {ROLE_LABELS[r]} ({r})
               </SelectItem>

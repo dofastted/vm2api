@@ -7,6 +7,12 @@ import { ApiError } from '@/lib/api'
 import { hasSession } from '@/lib/session'
 import { homePathFor } from '@/components/layout/data/sidebar-data'
 import { meQueryOptions } from './queries'
+import { isViewerRole } from './read-only'
+
+/** `/vm/<id>`（单槽详情），不含 `/vm` 列表本身。 */
+export function isVmDetailPath(pathname: string): boolean {
+  return /^\/vm\/[^/?#]+/.test(pathname)
+}
 
 // Welcome, the sidebar logo and the error pages all link here as the console
 // entry, so roles without 总览 are sent to their own home without a warning.
@@ -55,6 +61,10 @@ export async function guardPanelRoute({
   preload: boolean
 }): Promise<MeResponse> {
   const me = await resolveCurrentMe(queryClient, location)
+  // 只读客户没有单槽详情接口（/api/panel/vms/:id、…/health 都会 403），回到列表页。
+  if (isViewerRole(me.role) && isVmDetailPath(location.pathname)) {
+    throw redirect({ to: '/vm', replace: true })
+  }
   if (canOpenPath(me.views, location.pathname)) return me
   if (!preload && location.pathname !== CONSOLE_ENTRY) {
     toast.error('无权访问该页面', { id: 'panel-route-forbidden' })

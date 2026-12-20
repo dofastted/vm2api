@@ -20,6 +20,16 @@ const SUPER: MeResponse = {
   role: 'super',
   views: ['overview', 'cluster', 'logs', 'statistics', 'vm'],
 }
+// 经 `/api/panel/me` 取回时按旧后端（未下发 lifecycles / gemini-audit / slots）补齐：
+// 有 `vm` 的非 viewer 角色保留「账号生命周期」（P1-3）。
+const TENANT_FETCHED: MeResponse = {
+  ...TENANT,
+  views: [...TENANT.views!, 'lifecycles'],
+}
+const SUPER_FETCHED: MeResponse = {
+  ...SUPER,
+  views: [...SUPER.views!, 'lifecycles'],
+}
 
 let storage: Map<string, string>
 
@@ -76,6 +86,31 @@ describe('panel route guard', () => {
     expect(toastError).not.toHaveBeenCalled()
   })
 
+  // P2-4：viewer 没有 `/api/panel/vms/:id`，直达 `/vm/<id>` 在守卫里就退回列表，不发详情请求。
+  it('redirects viewer roles from /vm/<id> back to /vm before the detail loads', async () => {
+    for (const role of ['gemini_viewer', 'pool_viewer'] as const) {
+      const viewer: MeResponse = { user: 'cust', role, views: ['vm', 'logs'] }
+      const options = await redirectOf(guard(client(viewer), '/vm/vm-01'))
+      expect(options).toMatchObject({ to: '/vm', replace: true })
+      await expect(guard(client(viewer), '/vm')).resolves.toEqual(viewer)
+    }
+  })
+
+  it('redirects a viewer whose /me omits views off privileged pages', async () => {
+    const fetchMock = vi.fn(() =>
+      Promise.resolve(meResponse(200, { user: 'pv', role: 'pool_viewer' }))
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    const queryClient = client()
+    const options = await redirectOf(guard(queryClient, '/lifecycles/slots'))
+    expect(options).toMatchObject({ to: '/vm' })
+    expect(queryClient.getQueryData(meQueryOptions().queryKey)).toEqual({
+      user: 'pv',
+      role: 'pool_viewer',
+      views: ['vm', 'logs'],
+    })
+  })
+
   it('sends a blocked page to the role home with one warning', async () => {
     const options = await redirectOf(guard(client(TENANT), '/users'))
     expect(options).toMatchObject({ to: '/vm', replace: true })
@@ -121,8 +156,10 @@ describe('panel route guard', () => {
     expect(settled).toBe(false)
 
     answer(meResponse(200, TENANT))
-    await expect(pending).resolves.toEqual(TENANT)
-    await expect(guard(queryClient, '/proxies')).resolves.toEqual(TENANT)
+    await expect(pending).resolves.toEqual(TENANT_FETCHED)
+    await expect(guard(queryClient, '/proxies')).resolves.toEqual(
+      TENANT_FETCHED
+    )
     expect(fetchMock).toHaveBeenCalledTimes(1)
     expect(String(fetchMock.mock.calls[0])).toContain('/api/panel/me')
   })
@@ -164,13 +201,15 @@ describe('panel route guard', () => {
     vi.stubGlobal('fetch', fetchMock)
 
     const queryClient = client()
-    await expect(guard(queryClient, '/vm')).resolves.toEqual(TENANT)
-    await expect(guard(queryClient, '/keys')).resolves.toEqual(TENANT)
+    await expect(guard(queryClient, '/vm')).resolves.toEqual(TENANT_FETCHED)
+    await expect(guard(queryClient, '/keys')).resolves.toEqual(TENANT_FETCHED)
     expect(fetchMock).toHaveBeenCalledTimes(1)
 
     // Login, logout, and 401 expiry clear `['panel', 'me']` directly so staleTime does not linger.
     queryClient.removeQueries({ queryKey: meQueryOptions().queryKey })
-    await expect(guard(queryClient, '/overview')).resolves.toEqual(SUPER)
+    await expect(guard(queryClient, '/overview')).resolves.toEqual(
+      SUPER_FETCHED
+    )
     expect(fetchMock).toHaveBeenCalledTimes(2)
   })
 
@@ -196,7 +235,7 @@ describe('panel route guard', () => {
 
     resolveMe(meResponse(200, TENANT))
 
-    await expect(pending).resolves.toEqual(TENANT)
+    await expect(pending).resolves.toEqual(TENANT_FETCHED)
     expect(fetchMock).toHaveBeenCalledTimes(1)
     expect(storage.get(LS_TOKEN)).toBe('token-b')
   })
@@ -285,7 +324,7 @@ describe('panel route guard', () => {
     storage.set(LS_TOKEN, 'token-b')
     await queryClient.cancelQueries({ queryKey: meQueryOptions().queryKey })
 
-    await expect(pending).resolves.toEqual(TENANT)
+    await expect(pending).resolves.toEqual(TENANT_FETCHED)
     expect(fetchMock).toHaveBeenCalledTimes(2)
   })
 
