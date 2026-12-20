@@ -108,8 +108,8 @@ async fn claim(
         let mut extra = runtime
             .get::<_, Option<String>>(0)
             .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
-        // 013 may have only the dedicated column. Neither identifier can
-        // overrule conflicting evidence from the other one.
+        // 013 may have only the dedicated column. Contradictory metadata
+        // fences unassigned P/H, but cannot disown a marked quota window.
         let column = runtime.get::<_, Option<&str>>(1).map(str::trim)
             .filter(|id| !id.is_empty()).map(|id| {
                 use sha2::{Digest, Sha256};
@@ -137,7 +137,7 @@ async fn claim(
             return Ok(true);
         };
         if adopt_legacy
-            && previous.is_none()
+            && held.is_none()
             && extra
                 .as_ref()
                 .is_some_and(|e| scheduler_proto::codex_quota::legacy_quota_owned(e, account))

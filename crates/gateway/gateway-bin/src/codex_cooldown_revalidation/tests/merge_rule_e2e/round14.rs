@@ -474,3 +474,88 @@ async fn review4725_mid_commit() {
     let _guard = PG_SLOT.lock().await;
     interrupted(&fresh_database(CLOCK_T0 + 3).await.unwrap(), false).await;
 }
+
+pub(super) async fn evidence(pg: &vm2_store::Store, column: &str, marker: Option<&str>) {
+    let t = CLOCK_T0;
+    let _store = persistence(pg).await;
+    let b = versioned("fake-b", 2);
+    let (root, _files) = temp_vm_store("fake-evidence");
+    write_vm(&root, &b);
+    if let Some(account) = marker {
+        let legacy = boot_standby(&codex_vm_with_account(account), None, t).0;
+        write_five(&legacy, Some(pg), &mut None, 100).await;
+        assert_eq!(
+            pg.db()
+                .write()
+                .await
+                .unwrap()
+                .execute(
+                    "UPDATE codex_slot_runtime SET chatgpt_account_id=$1 WHERE vm_id='vm-test'",
+                    &[&column]
+                )
+                .await
+                .unwrap(),
+            1
+        );
+    } else {
+        pg.db().write().await.unwrap().execute(
+            "INSERT INTO codex_slot_runtime(vm_id,chatgpt_account_id,used_5h_pct,usage_updated_at,updated_at)
+             VALUES ('vm-test',$1,100,'2027-01-15T08:00:00Z','2027-01-15T08:00:00Z')", &[&column]
+        ).await.unwrap();
+    }
+    let disk = read_vm(&root, "vm-test");
+    assert_eq!(disk, b);
+    std::fs::remove_dir_all(root).unwrap();
+    let before = committed(Some(pg), &mut None).await;
+    let (online, clock) = boot_standby(&disk, Some(&before), t + 1);
+    control_plane_tick(&online, &disk, Some(&before));
+    let owned = marker.filter(|key| !key.is_empty()).unwrap_or(column) == "fake-b";
+    let expected = if owned { (100.0, 0.0) } else { (0.0, 0.0) };
+    assert_eq!(windows(&online), expected, "before claim");
+    assert_eq!(round13::can_acquire(&online).await, !owned);
+    let _ = pg
+        .codex_slot_runtime()
+        .clear_refresh_error("vm-test", "2026-12-20T00:00:00Z", &quota_grant(&disk))
+        .await
+        .unwrap()
+        .into_parts();
+    let after = pg
+        .codex_slot_runtime()
+        .get("vm-test")
+        .await
+        .unwrap()
+        .map(|row| serde_json::to_value(row).unwrap());
+    clock.set(t + 2);
+    control_plane_tick(&online, &disk, after.as_ref());
+    assert_eq!(windows(&online), expected);
+    let cold = boot_standby(&disk, after.as_ref(), t + 4).0;
+    control_plane_tick(&cold, &disk, after.as_ref());
+    assert_eq!(
+        (windows(&cold), round13::can_acquire(&cold).await),
+        (expected, !owned),
+        "cold {column}/{marker:?}"
+    );
+    assert_eq!(after.is_some(), owned);
+    if let Some(row) = after {
+        assert_eq!(row["extra"]["codex_grant_version"], 2);
+        assert_eq!(
+            row["extra"]["codex_quota_account"],
+            quota_grant(&b).account_key.as_str()
+        );
+    }
+    reset_fixture(pg).await;
+}
+
+#[tokio::test]
+#[ignore = "isolated PG18"]
+async fn review4725_evidence() {
+    let _guard = PG_SLOT.lock().await;
+    let pg = fresh_database(CLOCK_T0 + 4).await.unwrap();
+    for (column, marker) in [
+        ("fake-b", "fake-b"),
+        ("fake-b", "fake-a"),
+        ("fake-a", "fake-b"),
+    ] {
+        evidence(&pg, column, Some(marker)).await;
+    }
+}
