@@ -15,7 +15,7 @@ use super::RequestMeta;
 use super::jsval::{is_nullish, js_len, search_param, to_number};
 use super::keyscope::{self as ks, KeyError, PoolBinding, Scope, get, has_own, normalize_owner_id};
 use crate::auth::AuthContext;
-use crate::body::read_json_body;
+use crate::body::read_finite_json_body;
 use crate::jscompat_local::{js_string, js_trim, truthy};
 use crate::response::json;
 use crate::routes::spec::Method;
@@ -31,7 +31,9 @@ use http::{HeaderValue, StatusCode, header};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
-use vm2_store::repos::api_keys::ApiKeyRecord;
+use vm2_store::repos::api_keys::{ApiKeyRecord, ImageWrite};
+
+pub mod image;
 
 pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
     vec![
@@ -345,6 +347,9 @@ fn public_key_view(rec: &Value, reveal: bool, data: &PanelData) -> Map<String, V
         "key_mode".into(),
         json!(rec["key_mode"].as_str().unwrap_or("standard")),
     );
+    if rec["key_mode"] == "image_only" {
+        o.insert("image_billing".into(), rec["image_billing"].clone());
+    }
     o
 }
 
@@ -397,6 +402,17 @@ async fn enrich_with_pools(
         .map(|mut item| {
             let id = js_string(item.get("id"));
             let raw = raw_by_id.get(&id);
+            if item
+                .get("key_mode")
+                .is_some_and(|mode| mode == "image_only")
+            {
+                let name = item
+                    .get("default_pool_id")
+                    .and_then(Value::as_str)
+                    .and_then(|id| pool_name.get(id));
+                item.insert("default_pool_name".into(), json!(name));
+                return item;
+            }
             let mine: Vec<_> = bindings.iter().filter(|b| b.api_key_id == id).collect();
             let mut allowed: Vec<String> = mine.iter().map(|b| b.pool_id.clone()).collect();
             let from_binding = mine
@@ -479,36 +495,43 @@ fn forbidden(code: &str, message: &str) -> Response {
     )
 }
 
-fn image_key_issuance_blocked(input: &Value) -> bool {
-    input.get("key_mode").is_some_and(|v| v != "standard")
-        || input.get("image_billing").is_some_and(|v| !v.is_null())
-}
-
-#[test]
-fn image_mode_is_preserved_on_read_and_blocked_on_write() {
-    let legacy = json!({"id":"legacy", "key":"redacted"});
-    let mut record = rec_from_json(&legacy).unwrap();
-    assert_eq!(record.key_mode, "standard");
-    assert!(!image_key_issuance_blocked(&legacy));
-    assert!(!image_key_issuance_blocked(&rec_json(&record)));
-    record.key_mode = "image_only".to_owned();
-    record.image_billing = Some(json!({"mode":"per_image"}));
-    let image = rec_json(&record);
-    assert!(image_key_issuance_blocked(&image));
-    assert_eq!(rec_from_json(&image).unwrap(), record);
-    assert!(image_key_issuance_blocked(
-        &json!({"key_mode":"image_only"})
-    ));
-    assert_eq!(image_key_not_ready().status(), StatusCode::CONFLICT);
-}
-
-fn image_key_not_ready() -> Response {
-    json(
-        StatusCode::CONFLICT,
-        &json!({"ok":false, "error":{
-            "code":"image_key_issuance_not_ready", "message":"生图专属密钥暂未开放签发或修改"
-        }}),
-    )
+/// The gateway validates the policy against the locked pool projection.
+pub async fn save_image_policy(
+    store: &vm2_store::Store,
+    record: &ApiKeyRecord,
+    pools: &[String],
+    write: ImageWrite,
+    validate: impl FnOnce(
+        &ApiKeyRecord,
+        &[vm2_store::repos::scheduler_pools::SchedulerPool],
+    ) -> Result<(), vm2_store::StoreError>,
+) -> Result<ApiKeyRecord, KeyError> {
+    let binding =
+        ks::image_pool_binding(record.default_pool_id.as_deref().unwrap_or_default(), pools)?;
+    store
+        .api_keys()
+        .write_image_policy(record, &binding.allowed_pool_ids, write, validate)
+        .await
+        .map_err(|err| {
+            if !matches!(err, vm2_store::StoreError::Rejected { .. }) {
+                return image::unavailable();
+            }
+            let err = store_err(err);
+            match err.code.as_deref() {
+                Some("image_key_binding_conflict" | "image_config_conflict") => {
+                    err.with_status(409)
+                }
+                Some("image_owner_forbidden") => err.with_status(403),
+                Some(
+                    "invalid_image_pool_binding"
+                    | "image_price_missing"
+                    | "image_usage_not_supported"
+                    | "image_model_unroutable"
+                    | "image_pool_model_mismatch",
+                ) => err.with_status(422),
+                _ => err,
+            }
+        })
 }
 
 fn is_master_req(auth: &AuthContext) -> bool {
@@ -521,6 +544,9 @@ fn is_delegated(auth: &AuthContext) -> bool {
 
 /// `panelOwnsKey(req, rec)`.
 fn panel_owns_key(auth: &AuthContext, rec: &Value) -> bool {
+    if rec["key_mode"] == "image_only" && !image::admin(auth) {
+        return false;
+    }
     if is_delegated(auth) {
         return true;
     }
@@ -593,6 +619,10 @@ fn key_failure(e: KeyError, default_code: Option<&str>) -> Response {
 
 fn store_err(e: vm2_store::StoreError) -> KeyError {
     match e {
+        vm2_store::StoreError::Rejected {
+            code: code @ ("image_billing_inflight" | "image_key_binding_conflict"),
+            message,
+        } => KeyError::new(code, message).with_status(409),
         vm2_store::StoreError::Rejected { code, message } => KeyError::new(code, message),
         other => {
             let code = other.sqlstate().map(str::to_owned);
@@ -1042,17 +1072,25 @@ async fn build_key_list(
         .get_all_map(false)
         .await
         .map_err(|_| NoData)?;
-    let rows = data.store.api_keys().list().await.map_err(|_| NoData)?;
+    let rows = data
+        .store
+        .api_keys()
+        .panel_keys(None)
+        .await
+        .map_err(|_| NoData)?;
     let mut legacy_names: Option<HashMap<String, String>> = None;
     let mut raw_by_id = HashMap::new();
     let mut mine = Vec::new();
-    for r in &rows {
+    for (r, pools) in &rows {
         let rec = rec_json(r);
         if !panel_owns_key(auth, &rec) {
             continue;
         }
         let mut view = public_key_view(&rec, false, data);
         let afo_meta = afo_meta_map.get(&r.id);
+        if r.key_mode == "image_only" {
+            image::add_policy(&mut view, r, pools);
+        }
         if let Some(f) = filter_owner {
             if normalize_owner_id(view.get("owner_id")).as_deref() != Some(f) {
                 continue;
@@ -1298,6 +1336,7 @@ async fn delete_key(
     {
         Ok(true) => {}
         Ok(false) => return not_found(),
+        Err(e @ vm2_store::StoreError::Rejected { .. }) => return key_failure(store_err(e), None),
         Err(e) => {
             data.key_list_cache.clear();
             tracing::error!(key_id = %id, error = %e, "atomic api_key delete + afo archive failed");
@@ -1321,7 +1360,7 @@ async fn delete_key(
 // ------------------------------------------------------------------------------- create
 
 /// `ApiKeyStore._buildCreateRecord(input)` + `createAsync`.
-async fn create_record(
+fn build_record(
     state: &PanelState,
     data: &PanelData,
     input: &Value,
@@ -1430,12 +1469,24 @@ async fn create_record(
         "key_mode": "standard",
         "pool_binding_mode": "legacy_scope",
     });
+    Ok((coerce_record(&rec)?, key))
+}
+
+async fn create_record(
+    state: &PanelState,
+    data: &PanelData,
+    input: &Value,
+) -> Result<(ApiKeyRecord, String), KeyError> {
+    let (rec_t, key) = build_record(state, data, input)?;
+    let key_hash = rec_t
+        .key_hash
+        .as_deref()
+        .ok_or_else(|| KeyError::plain("missing key hash"))?;
     let repo = data.store.api_keys();
-    let (by_hash, by_key) = tokio::join!(repo.get_by_hash(&key_hash), repo.get_by_key(&key));
+    let (by_hash, by_key) = tokio::join!(repo.get_by_hash(key_hash), repo.get_by_key(&key));
     if by_hash.map_err(store_err)?.is_some() || by_key.map_err(store_err)?.is_some() {
         return Err(KeyError::new("key_exists", "key already exists"));
     }
-    let rec_t = coerce_record(&rec)?;
     Ok((rec_t, key))
 }
 
@@ -1487,11 +1538,17 @@ async fn create_key(
         Ok(d) => d,
         Err(e) => return e.into_response(),
     };
-    let body = read_json_body(body, API_KEY_BODY_MAX)
-        .await
-        .unwrap_or_else(|_| json!({}));
-    if image_key_issuance_blocked(&body) {
-        return image_key_not_ready();
+    let body = match image::read_body(body).await {
+        Ok(body) => body,
+        Err(e) => return key_failure(e, None),
+    };
+    if body["key_mode"] == "image_only" {
+        return image::save(&state, data, &auth, body, None)
+            .await
+            .unwrap_or_else(|e| key_failure(e, None));
+    }
+    if let Err(e) = image::standard(&body) {
+        return key_failure(e, None);
     }
     let ident = auth.identity();
     let admin = ident.role.as_str() == "admin";
@@ -1515,10 +1572,6 @@ async fn create_key(
     let cat = category_text(get(&body, "category"));
     if !admin && (cat == "api" || cat == "all") {
         return forbidden("key_category_forbidden", "只有管理员可以创建 API 直连密钥");
-    }
-    if body.is_null() {
-        // `Object.hasOwn(null)` in Node -> TypeError -> server 500.
-        return crate::response::internal_error();
     }
     let input = normalize_panel_api_key_input(&body, &auth, admin);
     if is_nullish(get(&input, "user_id")) && !is_master_req(&auth) {
@@ -1737,7 +1790,7 @@ async fn create_inner(
             &owner_scope,
         )?;
     }
-    let default_conc = data.default_key_concurrency;
+    let default_conc = data.effective_default_key_concurrency();
     let mut create_in = Map::new();
     create_in.insert(
         "name".into(),
@@ -1935,13 +1988,12 @@ async fn gemini_owner_map(data: &PanelData) -> Result<BTreeMap<String, String>, 
 
 // ------------------------------------------------------------------------------- update
 
-/// `ApiKeyStore._applyUpdatePatch(id, rec, patch)` + `updateAsync`: `Ok(None)` = row gone.
-async fn apply_update(
+/// Prepare the patch before the caller's standard or image-specific write transaction.
+fn apply_update(
     data: &PanelData,
     current: &Value,
     patch: &Value,
 ) -> Result<(ApiKeyRecord, bool), KeyError> {
-    let id = js_string(get(current, "id"));
     let mut rec = current.as_object().cloned().unwrap_or_default();
     let p = |k: &str| get(patch, k);
     let set = |rec: &mut Map<String, Value>, k: &str, v: Value| {
@@ -2031,6 +2083,10 @@ async fn apply_update(
             set(&mut rec, "status", json!("active"));
         }
     }
+    if current["key_mode"] == "image_only" {
+        let record = coerce_record(&Value::Object(rec))?;
+        return Ok((record, p("reset_quota") == Some(&Value::Bool(true))));
+    }
     let current_v = Value::Object(rec.clone());
     let tier = ks::normalize_multi_tier_key_config(patch, true, Some(&current_v))?;
     set(&mut rec, "category", json!(tier.category));
@@ -2085,7 +2141,6 @@ async fn apply_update(
     set(&mut rec, "updated_at", json!(data.store.now_iso()));
     let reset_quota = p("reset_quota") == Some(&Value::Bool(true));
     let rec_t = coerce_record(&Value::Object(rec))?;
-    let _ = id;
     Ok((rec_t, reset_quota))
 }
 
@@ -2093,6 +2148,7 @@ async fn apply_update(
 async fn update_key(
     State(state): State<PanelState>,
     Extension(auth): Extension<AuthContext>,
+    Extension(meta): Extension<RequestMeta>,
     Path(id): Path<String>,
     body: Body,
 ) -> Response {
@@ -2100,15 +2156,58 @@ async fn update_key(
         Ok(d) => d,
         Err(e) => return e.into_response(),
     };
-    let body = read_json_body(body, API_KEY_BODY_MAX)
-        .await
-        .unwrap_or_else(|_| json!({}));
     let current = match owned(data, &auth, &id).await {
         Ok(r) => r,
         Err(r) => return *r,
     };
-    if image_key_issuance_blocked(&body) || current["key_mode"] == "image_only" {
-        return image_key_not_ready();
+    let body = match image::read_body(body).await {
+        Ok(body) => body,
+        Err(e) => return key_failure(e, None),
+    };
+    if body
+        .get("key_mode")
+        .is_some_and(|mode| mode != &current["key_mode"])
+    {
+        return key_failure(
+            KeyError::new("key_mode_reissue_required", "密钥用途不可修改，请另行签发")
+                .with_status(409),
+            None,
+        );
+    }
+    if current["key_mode"] == "image_only" {
+        // PR3's legacy quota-only PATCH uses USD here. It cannot alter the model or price policy.
+        if body.as_object().is_some_and(|map| map.len() == 1)
+            && body["quota"].as_f64().is_some_and(|v| v >= 0.)
+            && meta.headers.get("if-match").is_none()
+        {
+            let (record, reset) = match apply_update(data, &current, &body) {
+                Ok(record) => record,
+                Err(e) => return key_failure(e, None),
+            };
+            return match data.store.api_keys().update_metadata(&record, reset).await {
+                Ok(Some(updated)) => {
+                    data.key_list_cache.clear();
+                    json(
+                        StatusCode::OK,
+                        &json!({"ok":true,"item":public_key_view(&rec_json(&updated),false,data)}),
+                    )
+                }
+                Ok(None) => not_found(),
+                Err(e) => key_failure(store_err(e), None),
+            };
+        }
+        return image::save(
+            &state,
+            data,
+            &auth,
+            body,
+            Some((&id, meta.headers.get("if-match"))),
+        )
+        .await
+        .unwrap_or_else(|e| key_failure(e, None));
+    }
+    if let Err(e) = image::standard(&body) {
+        return key_failure(e, None);
     }
     let ident = auth.identity();
     let admin = ident.role.as_str() == "admin";
@@ -2592,7 +2691,7 @@ async fn update_inner(
                     )?;
                 }
             }
-            let (rec_t, reset_quota) = apply_update(data, &current, &input).await?;
+            let (rec_t, reset_quota) = apply_update(data, &current, &input)?;
             // P1-G / P1-8: Collect EVERY pool touched by this tx (legacy mirror + current bindings
             // + next bindings). If ANY touched pool wasn't in our Level-1 `pre_locked_pools`,
             // rollback and retry acquiring Level-1 locks FIRST so we NEVER invert lock order!

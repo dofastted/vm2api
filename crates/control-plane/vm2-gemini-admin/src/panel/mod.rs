@@ -520,16 +520,26 @@ pub(crate) fn quota_status_unknown(
         .and_then(crate::jsv::date_parse)
         .filter(|t| t.is_finite())
         .map(|t| t as i64);
-    let snapshot_state = match at {
-        None => "unknown",
-        Some(t) if t > now_ms => "unknown",
-        Some(t)
-            if now_ms - t > STALE_AFTER_MS
-                || matches!(get("state"), Some("error" | "reauth_required")) =>
-        {
+    let unprobeable =
+        vm2_catalog::gemini_policy::quota_admission::is_gemini_quota_unprobeable(account);
+    let snapshot_state = if unprobeable {
+        if matches!(get("state"), Some("error" | "reauth_required")) {
             "stale"
+        } else {
+            "fresh"
         }
-        Some(_) => "fresh",
+    } else {
+        match at {
+            None => "unknown",
+            Some(t) if t > now_ms => "unknown",
+            Some(t)
+                if now_ms - t > STALE_AFTER_MS
+                    || matches!(get("state"), Some("error" | "reauth_required")) =>
+            {
+                "stale"
+            }
+            Some(_) => "fresh",
+        }
     };
     let mut models: Vec<String> = Vec::new();
     for m in enabled {
@@ -538,11 +548,24 @@ pub(crate) fn quota_status_unknown(
         }
     }
     let mut out = serde_json::Map::new();
-    out.insert("state".into(), Value::from("unknown"));
+    out.insert(
+        "state".into(),
+        Value::from(if unprobeable {
+            "unprobeable"
+        } else {
+            "unknown"
+        }),
+    );
+    if unprobeable {
+        out.insert("probe_supported".into(), Value::Bool(false));
+    }
     out.insert("model_count".into(), Value::from(models.len()));
     out.insert("exhausted_models".into(), Value::Array(Vec::new()));
-    out.insert("unknown_count".into(), Value::from(models.len()));
-    if !models.is_empty() {
+    out.insert(
+        "unknown_count".into(),
+        Value::from(if unprobeable { 0 } else { models.len() }),
+    );
+    if !unprobeable && !models.is_empty() {
         out.insert(
             "unknown_models".into(),
             Value::Array(models.into_iter().map(Value::from).collect()),

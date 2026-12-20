@@ -427,6 +427,7 @@ pub struct P10Deps {
     pub persona: Arc<dyn PersonaPreview>,
     /// Model policy store (`None`: those routes answer 503 `model_catalog_unavailable`).
     pub models: Option<Arc<dyn ModelCatalog>>,
+    pub image_keys: Option<Arc<dyn crate::handlers::keys::image::ImageKeys>>,
     /// D4 price catalogue (`None`: pricing routes answer 503 `price_catalog_unavailable`).
     pub prices: Option<Arc<dyn PriceCatalog>>,
     /// Live state of the pool views.
@@ -454,6 +455,7 @@ impl P10Deps {
             intercept: Arc::new(FileInterceptRules::new(root)),
             persona: Arc::new(NoPersonaPreview),
             models: None,
+            image_keys: None,
             prices: None,
             pool_live: Arc::new(NoPoolLive),
             pool_cache: Arc::new(crate::swr::PanelCache::new(Arc::new(

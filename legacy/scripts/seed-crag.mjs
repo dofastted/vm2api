@@ -3,20 +3,19 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { cragArchive } from '../node/src/lib/admin/artifact-grant.mjs'
 import { CRAG_PINNED_RELEASES } from '../node/src/lib/admin/kernel-catalog.mjs'
 import { compareSemver, normalizeVersion } from '../node/src/lib/admin/release.mjs'
 import { resolveHostSharedStoreDir } from '../node/src/lib/vm/custom-os-runtime.mjs'
 import { resolveManifestClaudePath } from '../node/src/lib/vm/slot-engine.mjs'
 import {
   cragV2Arch,
-  sharedStoreCragWouldChange,
   stageCragV2Tree,
   syncSharedStoreCrag,
   verifyCragV2Tree,
 } from '../node/src/lib/vm/wrap-cli-runtime.mjs'
 
 const MAX_CACHED_RELEASES = 6
-const CRAG_V2_RELEASE_ASSET = 'crag-v2-linux-amd64.tar.gz'
 
 function packageRelRe(arch) {
   return new RegExp(`^packages/${arch}-[a-f0-9-]{36}$`)
@@ -90,7 +89,7 @@ function inferImageRelease(root, imageRoot, imagePkg, arch, manifest) {
   } catch {}
   return {
     ...(version ? { tag: `v${version}`, version } : {}),
-    asset: CRAG_V2_RELEASE_ASSET,
+    asset: cragArchive(arch),
     ...(payloadTag ? { payload_tag: payloadTag } : {}),
     source: 'image',
   }
@@ -134,18 +133,14 @@ function updateReleaseIndex(base, arch, current, added) {
 }
 
 function syncSharedStoreIfPresent(root, arch, srcDir) {
-  const storeRoot = resolveHostSharedStoreDir(root)
-  if (!storeRoot || !fs.existsSync(storeRoot)) return { changed: false, skipped: true, claude_version: null }
-  const verifyOpts = { allowUnbundledStore: true, sharedClaudeStoreRoot: storeRoot }
-  if (!sharedStoreCragWouldChange(srcDir, storeRoot, arch, verifyOpts)) {
-    return { changed: false, skipped: false, claude_version: null }
-  }
-  const synced = syncSharedStoreCrag(root, { arch, srcDir, createIfMissing: false })
+  const storeRoot = resolveHostSharedStoreDir(root, { storeArch: arch })
+  if (!storeRoot || !fs.existsSync(resolveHostSharedStoreDir(root))) return { changed: false, skipped: true, claude_version: null }
+  const synced = syncSharedStoreCrag(root, { arch, srcDir, createIfMissing: arch === 'arm64' })
   if (!synced.ok) throw new Error(synced.code || 'crag_v2_store_sync_failed')
   return {
     changed: synced.changed === true,
     skipped: false,
-    claude_version: synced.claude_version || null,
+    claude_version: synced.changed ? synced.claude_version || null : null,
   }
 }
 
@@ -163,7 +158,7 @@ function sameIssuer(dirA, manifestA, dirB, manifestB) {
 }
 
 export function seedCragFactory(root, imageRoot, { arch = cragV2Arch() } = {}) {
-  if (arch !== 'amd64') {
+  if (!['amd64', 'arm64'].includes(arch)) {
     return {
       ok: true,
       seeded: false,
@@ -180,6 +175,9 @@ export function seedCragFactory(root, imageRoot, { arch = cragV2Arch() } = {}) {
   const destination = path.join(base, arch)
   const imagePkg = path.join(imageRoot, 'kernels/v2', arch)
   const pointer = readPointer(base, arch)
+  if (arch === 'arm64' && !fs.existsSync(imagePkg)) {
+    return { ok: true, seeded: false, changed: false, reason: 'image_package_missing', asset: cragArchive(arch) }
+  }
 
   if (!fs.existsSync(destination) && !pointer.exists) {
     fs.mkdirSync(path.dirname(destination), { recursive: true })
@@ -328,7 +326,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
   const root = path.resolve(process.argv[2] || process.env.KIN_PROJECT_ROOT || '/opt/vm2api')
   const imageRoot = path.resolve(process.argv[3] || '/opt/vm2api/image-crag')
   try {
-    console.log(JSON.stringify(seedCragFactory(root, imageRoot)))
+    const arch = cragV2Arch()
+    const other = arch === 'arm64' ? 'amd64' : 'arm64'
+    if (fs.existsSync(path.join(imageRoot, 'kernels/v2', other))) seedCragFactory(root, imageRoot, { arch: other })
+    console.log(JSON.stringify(seedCragFactory(root, imageRoot, { arch })))
   } catch (error) {
     console.error(`CRAG factory initialization failed: ${error.message}`)
     process.exitCode = 1

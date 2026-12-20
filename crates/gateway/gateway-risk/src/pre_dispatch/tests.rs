@@ -3590,3 +3590,38 @@ fn commercial_400_notice_presets_distinguish_unblocked_and_blocked_upstream_400(
         );
     }
 }
+
+#[test]
+fn craggemini_state_mismatch_classifies_as_state_reference_invalid() {
+    for (code, msg) in [
+        (
+            Some("state_reference_invalid"),
+            "tool result has no matching call in this conversation",
+        ),
+        (
+            Some("state_reference_invalid"),
+            "no matching pending tool for functionResponse",
+        ),
+        (
+            Some("state_reference_invalid"),
+            "a tool batch requires exactly one result for each tool_use id",
+        ),
+    ] {
+        let verdict = classify_upstream_400_error(400, code, msg, None).expect("400 verdict");
+        assert_eq!(verdict.category, "state_reference_invalid", "msg={msg}");
+        assert!(!verdict.block_session, "msg={msg}");
+        assert!(!verdict.is_policy_refusal, "msg={msg}");
+    }
+
+    for msg in [
+        "a tool batch requires exactly one result for each tool_use id",
+        "tool result has no matching call in this conversation",
+        "no matching pending tool for functionResponse",
+    ] {
+        let genuine_broken =
+            classify_upstream_400_error(400, Some("unmatched_tool_result"), msg, None)
+                .expect("tool_pair_broken verdict");
+        assert_eq!(genuine_broken.category, "tool_pair_broken", "msg={msg}");
+        assert!(genuine_broken.block_session, "msg={msg}");
+    }
+}

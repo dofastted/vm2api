@@ -205,14 +205,15 @@ pub struct CcPromptSectionsConfig {
 
 impl CcPromptSectionsConfig {
     /// Default sections for a normalized preset when no explicit `routing.compatibility` toggles are provided:
-    /// - Config 1 (`official`): `core_prompt=true, behavior_guidance=true, environment.enabled=true`
-    ///   (matches CC 2.1.337 `-strict-v337` 4-block `system[]` + 5.x `# Environment` requirement;
-    ///   explicit `routing.compatibility` toggles can still disable individual sections).
-    /// - Config 2 (`official_full`): `core_prompt=true, behavior_guidance=true, environment.enabled=true`
+    /// - Config 1 (`official`, 最简提示词): `core_prompt=false, behavior_guidance=false, environment.enabled=false`
+    ///   (emits minimal `[billing, CLI_IDENTITY]` by default; explicit `routing.compatibility` toggles
+    ///   can enable individual sections).
+    /// - Config 2 (`official_full`, 完整版): `core_prompt=true, behavior_guidance=true, environment.enabled=true`
+    ///   (full 4-block `system[0..3]` + 5.x `# Environment`).
     /// - `zero` / `custom` / `passthrough`: all `false`.
     pub fn default_for_preset(preset: &str) -> Self {
         match normalize_cc_preset_name(Some(preset)) {
-            "official" | "official_full" => Self {
+            "official_full" => Self {
                 core_prompt: true,
                 behavior_guidance: true,
                 environment: CcPromptEnvConfig {
@@ -251,18 +252,18 @@ impl CcPromptSectionsConfig {
                 .and_then(Value::as_bool)
         };
 
-        let default_on = matches!(key, "official" | "official_full");
+        let is_full = key == "official_full";
         let core_prompt = block_map
             .and_then(|m| m.get("harness"))
             .and_then(Value::as_bool)
             .or_else(|| map_bool("persona_harness_presets"))
-            .unwrap_or(default_on);
+            .unwrap_or(is_full);
         let behavior_guidance = block_map
             .and_then(|m| m.get("guidance"))
             .and_then(Value::as_bool)
             .or_else(|| map_bool("persona_guidance_presets"))
-            .unwrap_or(default_on);
-        let env_master = map_bool("persona_env_presets").unwrap_or(default_on);
+            .unwrap_or(is_full);
+        let env_master = map_bool("persona_env_presets").unwrap_or(is_full);
         let primary_env = env_master
             && block_map
                 .and_then(|m| m.get("env"))
@@ -310,41 +311,136 @@ impl Default for CcZeroBillingConfig {
     }
 }
 
+fn sanitize_zero_billing_key(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty()
+        || s.len() > 64
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        || matches!(
+            s.to_ascii_lowercase().as_str(),
+            "cc_version"
+                | "cc_entrypoint"
+                | "cch"
+                | "cc_prompt_id"
+                | "cc_turn_origin"
+                | "cc_prompt_index"
+                | "cc_turn_index"
+                | "cc_is_subagent"
+                | "cc_prev_req"
+                | "cc_prev_msg"
+                | "cc_prev_prompt_index"
+                | "cc_prev_turn_index"
+                | "cc_dispatch_entrypoint"
+                | "cc_workload"
+        )
+    {
+        return None;
+    }
+    Some(s.to_owned())
+}
+
+fn sanitize_zero_billing_value(raw: &str) -> Option<String> {
+    let val = raw.trim();
+    if val.is_empty() || val.len() > 512 || val.contains(['\r', '\n', '\0', ';']) {
+        return None;
+    }
+    let unwrapped = val
+        .strip_prefix('<')
+        .and_then(|s| s.strip_suffix('>'))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(val);
+    Some(unwrapped.to_owned())
+}
+
+/// Parses optional fallback zero-billing field from `compatibility.persona_templates.zero`'s
+/// billing block (e.g. `{{billing_semi}} prompt_version=<{{identity_cli}}>`), matching
+/// `legacy/node/src/lib/identity/persona-template.mjs::parseZeroBillingFromTemplate`.
+fn parse_zero_billing_from_template(blocks: &[Value]) -> Option<(String, String, Option<String>)> {
+    for block in blocks {
+        let Some(text) = block.get("text").and_then(Value::as_str) else {
+            continue;
+        };
+        let is_billing_id = block.get("id").and_then(Value::as_str) == Some("billing");
+        let lower = text.to_ascii_lowercase();
+        let has_macro = lower.contains("{{") && lower.contains("billing");
+        if !is_billing_id && !has_macro {
+            continue;
+        }
+        // Strip leading `{{billing}}` / `{{billing_semi}}` macro (allowing inner spaces).
+        let mut rest = text.trim();
+        while let Some(open) = rest.find("{{") {
+            let Some(close_rel) = rest[open..].find("}}") else {
+                break;
+            };
+            let inner = rest[open + 2..open + close_rel].trim().to_ascii_lowercase();
+            if inner == "billing" || inner == "billing_semi" {
+                rest = rest[open + close_rel + 2..].trim_start();
+            } else {
+                break;
+            }
+        }
+        for seg in rest.split(';') {
+            let seg = seg.trim();
+            let Some((raw_k, raw_v)) = seg.split_once('=') else {
+                continue;
+            };
+            let Some(key) = sanitize_zero_billing_key(raw_k) else {
+                continue;
+            };
+            let v_trim = raw_v.trim();
+            let (fmt, inner_v) =
+                if let Some(inner) = v_trim.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
+                    ("angle".to_owned(), inner.trim())
+                } else {
+                    ("bare".to_owned(), v_trim)
+                };
+            let value = if inner_v.starts_with("{{") && inner_v.ends_with("}}") {
+                let macro_name = inner_v[2..inner_v.len() - 2].trim().to_ascii_lowercase();
+                if macro_name == "identity_cli" || macro_name == "identity" {
+                    Some(CC_CLI_IDENTITY.to_owned())
+                } else {
+                    None
+                }
+            } else if inner_v.contains("{{") {
+                None
+            } else {
+                sanitize_zero_billing_value(inner_v)
+            };
+            return Some((key, fmt, value));
+        }
+    }
+    None
+}
+
 impl CcZeroBillingConfig {
+    /// Precedence: explicit `compatibility.zero_billing_*` > `compatibility.persona_templates.zero`
+    /// billing block > built-in defaults (`prompt`, `angle`, `CC_CLI_IDENTITY`).
     pub fn from_routing_compat(routing_raw: &Value) -> Self {
         let mut cfg = Self::default();
         let Some(compat) = routing_raw.get("compatibility") else {
             return cfg;
         };
+        if let Some((tpl_k, tpl_fmt, tpl_val)) = compat
+            .get("persona_templates")
+            .and_then(|pt| pt.get("zero"))
+            .and_then(Value::as_array)
+            .and_then(|arr| parse_zero_billing_from_template(arr))
+        {
+            cfg.key = tpl_k;
+            cfg.format = tpl_fmt;
+            if let Some(v) = tpl_val {
+                cfg.value = v;
+            }
+        }
         if let Some(k) = compat
             .get("zero_billing_key")
             .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| {
-                !s.is_empty()
-                    && s.len() <= 64
-                    && s.bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-                    && !matches!(
-                        s.to_ascii_lowercase().as_str(),
-                        "cc_version"
-                            | "cc_entrypoint"
-                            | "cch"
-                            | "cc_prompt_id"
-                            | "cc_turn_origin"
-                            | "cc_prompt_index"
-                            | "cc_turn_index"
-                            | "cc_is_subagent"
-                            | "cc_prev_req"
-                            | "cc_prev_msg"
-                            | "cc_prev_prompt_index"
-                            | "cc_prev_turn_index"
-                            | "cc_dispatch_entrypoint"
-                            | "cc_workload"
-                    )
-            })
+            .and_then(sanitize_zero_billing_key)
         {
-            cfg.key = k.to_owned();
+            cfg.key = k;
         }
         if let Some(fmt) = compat
             .get("zero_billing_format")
@@ -358,16 +454,9 @@ impl CcZeroBillingConfig {
         if let Some(val) = compat
             .get("zero_billing_value")
             .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && s.len() <= 512 && !s.contains(['\r', '\n', '\0', ';']))
+            .and_then(sanitize_zero_billing_value)
         {
-            let unwrapped = val
-                .strip_prefix('<')
-                .and_then(|s| s.strip_suffix('>'))
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(val);
-            cfg.value = unwrapped.to_owned();
+            cfg.value = val;
         }
         cfg
     }
@@ -786,7 +875,9 @@ impl CcNativeBuilder {
         } else {
             gateway_ir::extract_caller_cwd_from_draft(draft)
         };
-        let strip_caller_env_region = is_crag_native_channel && builtin_task_kind.is_none();
+        let strip_caller_env_region = is_crag_native_channel
+            && builtin_task_kind.is_none()
+            && prompt_mode != CcPromptMode::Zero;
         let cleaned_draft = strip_caller_env_region
             .then(|| strip_caller_region(draft))
             .flatten();
@@ -867,7 +958,7 @@ impl CcNativeBuilder {
             && (!is_count_tokens || opts.crag_count_tokens_prompt_spec_v1);
         let mut system_blocks = match prompt_mode {
             CcPromptMode::Zero | CcPromptMode::Custom => {
-                build_custom_or_zero_system_blocks(draft, default_ttl)
+                build_custom_or_zero_system_blocks(draft, prompt_mode, default_ttl)
             }
             CcPromptMode::Official | CcPromptMode::OfficialFull => {
                 if delegate_system_to_crag {
@@ -884,7 +975,7 @@ impl CcNativeBuilder {
                     let fp3 =
                         compute_fingerprint_from_text_utf16(fp3_source_text, CC_NATIVE_VERSION);
                     if resolved_sections.core_prompt || resolved_sections.behavior_guidance {
-                        let mut blocks = build_cc_2_1_337_fixed_system_blocks_with_options(
+                        let full = build_cc_2_1_337_fixed_system_blocks_with_options(
                             &fp3,
                             &model_lower,
                             local_render_cwd,
@@ -893,6 +984,15 @@ impl CcNativeBuilder {
                             entrypoint,
                             subagent_telemetry.is_subagent,
                         );
+                        let mut blocks = Vec::with_capacity(full.len());
+                        blocks.push(full[0].clone());
+                        blocks.push(full[1].clone());
+                        if resolved_sections.core_prompt {
+                            blocks.push(full[2].clone());
+                        }
+                        if resolved_sections.behavior_guidance {
+                            blocks.push(full[3].clone());
+                        }
                         if opts.cache_breakpoints_none {
                             for block in &mut blocks {
                                 if let Some(obj) = block.as_object_mut() {

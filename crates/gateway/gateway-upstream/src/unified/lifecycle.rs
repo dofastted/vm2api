@@ -57,7 +57,7 @@ impl Drop for UnifiedInflightGuard {
 }
 
 /// RAII background heartbeat keeping an acquired scheduler lease AND Redis `live:req:{id}` TTL
-/// alive across long pre-TTFB waits (up to 600s) and non-streaming upstream body reads.
+/// alive through pre-TTFB, upstream reads and downstream backpressure.
 pub(super) struct ActiveLeaseHeartbeatGuard {
     pub(super) handle: Option<tokio::task::JoinHandle<()>>,
 }
@@ -150,8 +150,6 @@ impl StreamKeepalive {
         &mut self,
         read: impl Future<Output = T>,
         tx: &mpsc::Sender<Bytes>,
-        lease_heartbeat: &mut tokio::time::Interval,
-        mut renew: impl FnMut(),
         mut target: KeepaliveTarget<'_>,
     ) -> Result<T, ()> {
         tokio::pin!(read);
@@ -159,7 +157,6 @@ impl StreamKeepalive {
             tokio::select! {
                 biased;
                 _ = tx.closed() => return Err(()),
-                _ = lease_heartbeat.tick() => renew(),
                 _ = self.tick() => {
                     match &mut target {
                         KeepaliveTarget::Raw(processor, protocol, ua) => {
@@ -698,6 +695,13 @@ pub(super) fn enqueue_client_cancelled_usage_log(
                 cloned
             });
             let channel_via = target_channel_via(b.target_channel);
+            let effective_service_tier =
+                super::billing_and_logging::resolve_effective_billing_service_tier(
+                    b.target_channel,
+                    requested_model,
+                    up_model_str,
+                    b.service_tier,
+                );
             let pricing_in = UnifiedPricingInput {
                 input_tokens: in_tok,
                 output_tokens: out_tok,
@@ -708,7 +712,7 @@ pub(super) fn enqueue_client_cancelled_usage_log(
                 cache_ttl: b.cache_ttl,
                 web_search_requests: extra.web_search_requests,
                 speed: b.fast_mode.then(|| "fast".to_owned()),
-                service_tier: b.service_tier.map(str::to_owned),
+                service_tier: effective_service_tier.map(str::to_owned),
                 advisor_usage: extra.advisor_usage.clone(),
                 image: pricing_image,
                 channel: PricingChannelContext {
@@ -804,7 +808,9 @@ pub(super) fn enqueue_client_cancelled_usage_log(
         vm_id: logged_vm_id.map(str::to_owned),
         account_id: account_id.map(str::to_owned),
         final_account_id: account_id.map(str::to_owned),
-        usage_account_id: logged_usage_account_id.map(str::to_owned),
+        usage_account_id: logged_usage_account_id
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
         attempt_count: Some(attempt_count.max(1)),
         via: via_str.map(str::to_owned),
         final_state: Some("cancelled".to_owned()),

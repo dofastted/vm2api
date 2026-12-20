@@ -43,7 +43,9 @@ pub(crate) use auth_quota::{
     extract_api_key_token_with_uri, extract_client_ip, extract_device_id,
     flatten_headers_lowercase, is_model_allowed_by_key, rollback_rpm_bounded,
 };
-pub(crate) use image_key::{KeyOperation, authorize_key_operation, image_forbidden};
+pub(crate) use image_key::{
+    KeyOperation, authorize_key_operation, contains_forbidden, image_forbidden,
+};
 pub(crate) use internal_meta::is_internal_token_authorized;
 use internal_meta::{
     handle_healthz, handle_internal_gateway_restoring, handle_internal_gateway_routes,
@@ -256,6 +258,14 @@ async fn handle_gateway_request(
     mut req: Request,
 ) -> Response {
     // Classify the original request before any rewrites, upgrades or forwarding decisions.
+    if let Some(info) = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<crate::image_transport::GatewayConnection>>()
+    {
+        let peer = info.0.peer;
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(peer));
+    }
     req.extensions_mut().insert(IngressStart(
         std::time::Instant::now(),
         tokio::time::Instant::now(),

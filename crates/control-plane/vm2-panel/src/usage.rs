@@ -35,6 +35,8 @@ pub struct UsageDeps {
     pub cache: Arc<crate::swr::PanelCache>,
     /// In-flight and just-finished requests (`getCacheRuntime().liveLogs`).
     pub live: Arc<crate::live_logs::LiveLogs>,
+    /// Real-time SSE hub for `GET /api/panel/usage-logs/stream`.
+    pub log_stream: Arc<crate::usage_log_stream::UsageLogStreamHub>,
     /// Aggregator idle state (`localUsageDirty` / `lastReconcileAt`).
     pub agg: Arc<crate::aggregator::AggState>,
     /// `requestLog.mode` (`off` / `normal` / `debug`).
@@ -54,6 +56,8 @@ pub struct UsageDeps {
     pub usage_cache_stats: parking_lot::RwLock<Option<Arc<dyn Fn() -> Value + Send + Sync>>>,
     /// Optional Codex kernel supervisor metrics hook (`{ codex_runtime, codex_kernel_supervisor, codex_kernel_shared }`).
     pub codex_metrics: parking_lot::RwLock<Option<Arc<dyn Fn() -> Value + Send + Sync>>>,
+    /// Optional live PG request-log writer stats hook (`pg_log_writer` in `request-logs` snapshot).
+    pub pg_log_writer_stats: parking_lot::RwLock<Option<Arc<dyn Fn() -> Value + Send + Sync>>>,
 }
 
 /// Persisted cost columns of one row (`costColumnsFromUsage(...)` result, pricing.mjs:553-593).
@@ -82,7 +86,23 @@ pub trait PriceEngine: Send + Sync {
 
 impl UsageDeps {
     pub fn new(store: Store) -> Self {
+        Self::with_stream_config(
+            store,
+            crate::usage_log_stream::UsageLogStreamConfig::default(),
+        )
+    }
+
+    pub fn with_stream_config(
+        store: Store,
+        stream_cfg: crate::usage_log_stream::UsageLogStreamConfig,
+    ) -> Self {
         let clock_store = store.clone();
+        let live = Arc::new(crate::live_logs::LiveLogs::new());
+        let log_stream = crate::usage_log_stream::UsageLogStreamHub::new(
+            store.clone(),
+            Arc::clone(&live),
+            stream_cfg,
+        );
         Self {
             muted_error_classes: parking_lot::RwLock::new(
                 vm2_core::errors::class::DEFAULT_MUTED_ERROR_CLASSES
@@ -93,7 +113,8 @@ impl UsageDeps {
             cache: Arc::new(crate::swr::PanelCache::new(Arc::new(move || {
                 clock_store.now_ms()
             }))),
-            live: Arc::new(crate::live_logs::LiveLogs::new()),
+            live,
+            log_stream,
             agg: Arc::new(crate::aggregator::AggState::new()),
             mode: parking_lot::RwLock::new("normal".into()),
             mode_sink: std::sync::OnceLock::new(),
@@ -103,6 +124,7 @@ impl UsageDeps {
             reprice_running: std::sync::atomic::AtomicBool::new(false),
             usage_cache_stats: parking_lot::RwLock::new(None),
             codex_metrics: parking_lot::RwLock::new(None),
+            pg_log_writer_stats: parking_lot::RwLock::new(None),
             store,
         }
     }

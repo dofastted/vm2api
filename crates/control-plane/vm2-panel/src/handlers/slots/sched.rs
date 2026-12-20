@@ -39,6 +39,9 @@ use vm2_slot::vm_file::Patch;
 /// Scheduler / account side effects of the schedule routes (vm2d glue).
 #[async_trait]
 pub trait SlotSchedRuntime: Send + Sync {
+    async fn lock_codex_schedule(&self, id: &str) -> Option<tokio::sync::OwnedMutexGuard<()>>;
+    fn owns_codex(&self, vm: &Value) -> bool;
+    fn unrest_codex(&self, vm: &Value, clear_ban: bool) -> bool;
     /// `schedulerRuntime.unrestNode(formatNodeKey('claude_vm', id))`.
     async fn unrest_node(&self, vm_id: &str);
     /// `schedulerRuntime.unrestNode(formatNodeKey(nodeType, id), { clearBan })`.
@@ -52,7 +55,11 @@ pub trait SlotSchedRuntime: Send + Sync {
     async fn wait_drained(&self, ids: &[String]) -> (bool, f64);
     /// `clearVmCooldown`'s runtime part: clear account cooldowns / usage 429 flags / stale header
     /// blocks for these keys, release sticky sessions → `(runtime_cleared, usage_flag_cleared, headers_refreshed)`.
-    async fn clear_account_cooldowns(&self, vm: &Value, keys: &[String]) -> (u32, u32, u32);
+    async fn clear_account_cooldowns(
+        &self,
+        vm: &Value,
+        keys: &[String],
+    ) -> Result<(u32, u32, u32), StatusCode>;
     /// `panelUsers.getById(id)` exists.
     fn user_exists(&self, id: &str) -> bool;
     /// `afoBackendModeStore.getConfig().allow_external_owner_ids`.
@@ -71,6 +78,32 @@ fn seg4(p: &str) -> String {
 
 fn obj_value(o: &JsObject) -> Value {
     to_serde(&JsValue::Object(o.clone()))
+}
+
+fn changed_grant() -> Response {
+    json(
+        StatusCode::CONFLICT,
+        &json!({"ok":false,"error":{"code":"account_changed","message":"授权已变更，请刷新后重试"}}),
+    )
+}
+
+fn same_grant(expected: &Value, current: &JsObject) -> bool {
+    let actual = obj_value(current);
+    super::summary::is_codex_vm_val(&actual)
+        && ["/codex/_token_version", "/codex/chatgpt_account_id"]
+            .iter()
+            .all(|path| expected.pointer(path) == actual.pointer(path))
+}
+
+async fn lock_schedule(
+    rt: Option<&dyn SlotSchedRuntime>,
+    id: &str,
+    codex: bool,
+) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    if codex {
+        return rt?.lock_codex_schedule(id).await;
+    }
+    None
 }
 
 fn actor_of(auth: &AuthContext) -> String {
@@ -141,6 +174,11 @@ pub async fn schedulable(
                 );
             }
             let is_codex = super::summary::is_codex_vm_val(&cur);
+            let _guard = lock_schedule(rt.as_deref(), &id2, is_codex).await;
+            if is_codex && on && (cur["id"].as_str() != Some(id2.as_str())
+                || rt.as_ref().is_some_and(|r| !r.owns_codex(&cur))) {
+                return changed_grant();
+            }
             let refresh_err = if is_codex {
                 or(&[
                     cur.get("refresh_error"),
@@ -170,7 +208,10 @@ pub async fn schedulable(
             };
             let now = now_ms(&lc2);
             let mut cancelled: Option<JsObject> = None;
+            let mut before = None;
             let saved = lc2.deps.store.patch(&id2, |vm| {
+                if is_codex && !same_grant(&cur, vm) { return Patch::Skip; }
+                if is_codex && on { before = Some(vm.clone()); }
                 migrate_schedule_record(vm);
                 let pending = vm2_slot::lifecycle::pending_auto_stop(vm);
                 apply_schedule_off(vm, !on, reason.as_deref(), now, true);
@@ -182,15 +223,37 @@ pub async fn schedulable(
             let Some(saved) = saved.ok().flatten() else {
                 return vm_not_found_make();
             };
+            if is_codex && !same_grant(&cur, &saved) { return changed_grant(); }
             let summary = summarize_vm(&obj_value(&saved), now as f64);
+            let clear_ban = body.get("clear_ban").and_then(Value::as_bool).unwrap_or(false);
+            let healthy = summary.get("schedulable") != Some(&Value::Bool(false));
+            if let Some(original) = before && healthy && rt.as_ref().is_some_and(|r| !r.unrest_codex(&cur, clear_ban)) {
+                // Topology can advance independently of the refresh mutex. Undo
+                // only fields still carrying our values, never a replacement.
+                let undo = lc2.deps.store.update(&id2, |vm| {
+                    if !same_grant(&cur, vm) { return false; }
+                    for key in original.keys().chain(saved.keys()) {
+                        if vm.get(key) == saved.get(key) && saved.get(key) != original.get(key) {
+                            if let Some(value) = original.get(key) {
+                                vm.set(key, value.clone());
+                            } else {
+                                vm.remove(key);
+                            }
+                        }
+                    }
+                    true
+                });
+                if undo.is_err() { return crate::response::internal_error(); }
+                return changed_grant();
+            }
             if let (Some(p), Some(r)) = (&cancelled, rt.as_ref()) {
                 r.lifecycle_event("record_event", auto_close_event(&saved, &id2, p, "schedule_reopened", &actor));
             }
-            let clear_ban = body.get("clear_ban").and_then(Value::as_bool).unwrap_or(false);
-            let healthy = summary.get("schedulable") != Some(&Value::Bool(false));
             if let Some(r) = rt.as_ref() {
                 if on && healthy {
-                    r.unrest_node_with_options(&id2, clear_ban).await;
+                    if !is_codex {
+                        r.unrest_node_with_options(&id2, clear_ban).await;
+                    }
                 } else {
                     r.notify_capacity(&id2);
                 }
@@ -639,6 +702,77 @@ pub async fn deactivate(
     )
 }
 
+pub async fn clear_cooldown_for_vm(
+    store: &vm2_slot::vm_file::VmStore,
+    id: &str,
+    vm: JsObject,
+    rt: Option<&dyn SlotSchedRuntime>,
+    keys: &[String],
+    clear_ban: bool,
+) -> Result<(JsObject, (u32, u32, u32)), Response> {
+    let v = obj_value(&vm);
+    let codex = super::summary::is_codex_vm_val(&v);
+    if codex && v["id"].as_str() != Some(id) {
+        return Err(changed_grant());
+    }
+    let _guard = lock_schedule(rt, id, codex).await;
+    if codex
+        && !store
+            .read(id)
+            .ok()
+            .flatten()
+            .is_some_and(|r| same_grant(&v, &r))
+    {
+        return Err(changed_grant());
+    }
+    let counts = match rt {
+        Some(r) => r
+            .clear_account_cooldowns(&v, keys)
+            .await
+            .map_err(|status| {
+                if status == StatusCode::CONFLICT {
+                    changed_grant()
+                } else {
+                    crate::response::internal_error()
+                }
+            })?,
+        None => (0, 0, 0),
+    };
+    let (_, park_reason) = super::summary::read_vm_temp_park(&v, store.now_ms() as f64);
+    let dead = RECOVERABLE_DEAD.is_match(&string_or_empty(Some(&park_reason)));
+    let refreshed = if codex {
+        let record = store
+            .patch(id, |r| {
+                if !same_grant(&v, r) || dead {
+                    return Patch::Skip;
+                }
+                strip_vm_record_cooldown_fields(r);
+                Patch::Mutated
+            })
+            .map_err(|_| crate::response::internal_error())?
+            .ok_or_else(vm_not_found_make)?;
+        if !same_grant(&v, &record) || rt.is_some_and(|r| !r.unrest_codex(&v, clear_ban)) {
+            return Err(changed_grant());
+        }
+        record
+    } else if dead {
+        vm
+    } else {
+        store
+            .patch(id, |r| {
+                strip_vm_record_cooldown_fields(r);
+                Patch::Mutated
+            })
+            .ok()
+            .flatten()
+            .unwrap_or(vm)
+    };
+    if !codex && let Some(r) = rt {
+        r.unrest_node_with_options(id, clear_ban).await;
+    }
+    Ok((refreshed, counts))
+}
+
 /// `POST /api/panel/vms/:id/cooldown/clear` (`clearVmCooldown`, panel-api.mjs:392).
 pub async fn cooldown_clear(
     State(state): State<PanelState>,
@@ -680,30 +814,11 @@ pub async fn cooldown_clear(
                     }
                 }
             }
-            let (rc, uf, hr) = match rt.as_ref() {
-                Some(r) => r.clear_account_cooldowns(&v, &keys).await,
-                None => (0, 0, 0),
-            };
-            // clearRecoverableVmCooldown(vmPath) (oauth-credentials.mjs:1568): a recoverable park
-            // (anything but a dead grant) is dropped and the record rewritten.
-            let (_, park_reason) = super::summary::read_vm_temp_park(&v, now_ms(&lc2) as f64);
-            let reason = string_or_empty(Some(&park_reason));
-            let dead = RECOVERABLE_DEAD.is_match(&reason);
-            let refreshed = if dead {
-                vm
-            } else {
-                lc2.deps
-                    .store
-                    .patch(&id2, |r| {
-                        strip_vm_record_cooldown_fields(r);
-                        Patch::Mutated
-                    })
-                    .ok()
-                    .flatten()
-                    .unwrap_or(vm)
+            let (refreshed, (rc, uf, hr)) = match clear_cooldown_for_vm(&lc2.deps.store, &id2, vm, rt.as_deref(), &keys, clear_ban).await {
+                Ok(result) => result,
+                Err(response) => return response,
             };
             if let Some(r) = rt.as_ref() {
-                r.unrest_node_with_options(&id2, clear_ban).await;
                 let key = acc
                     .as_ref()
                     .and_then(|a| a.get("account_id"))
@@ -768,7 +883,22 @@ pub async fn circuit_reset(
         .unwrap_or_else(|| id.clone());
     let unrested = match svc.sched_runtime.as_ref() {
         Some(r) => {
-            r.unrest_node(&id).await;
+            if super::summary::is_codex_vm_val(&v) {
+                let _guard = r.lock_codex_schedule(&id).await;
+                if !lc
+                    .deps
+                    .store
+                    .read(&id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|rec| same_grant(&v, &rec))
+                    || !r.unrest_codex(&v, false)
+                {
+                    return changed_grant();
+                }
+            } else {
+                r.unrest_node(&id).await;
+            }
             r.notify_capacity(&account_id);
             true
         }

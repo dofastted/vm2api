@@ -449,7 +449,11 @@ pub fn classify_upstream_400_error(
 
     if matches!(
         code.as_str(),
-        "previous_response_not_found" | "state_reference_invalid"
+        "previous_response_not_found"
+            | "state_reference_invalid"
+            | "item_not_found"
+            | "conversation_not_found"
+            | "thread_not_found"
     ) || combined.contains("previous_response_not_found")
         || combined.contains("previous response not found")
     {

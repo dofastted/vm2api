@@ -120,6 +120,7 @@ import { SubscriptionExpiryBadge } from '@/features/vm/subscription-expiry-badge
 import { riskFg, RISK_SOLID, riskLevel } from '@/features/vm/usage-meter'
 import { PlatformMark, SlotCodeBadge } from '@/features/vm/vm-account-identity'
 import { VmActionMenu } from '@/features/vm/vm-action-menu'
+import { canRecoverVm } from '@/features/vm/vm-action-permissions'
 import { useVmActions } from '@/features/vm/vm-actions-context'
 import type { VmBatchSelection } from '@/features/vm/vm-batch-model'
 import {
@@ -757,7 +758,11 @@ function SchedCell({ vm, now }: { vm: Vm; now: number }) {
         vm={vm}
         now={now}
         compact
-        canRecover={Boolean(perms.power || perms.admin)}
+        canRecover={
+          vm.gemini
+            ? Boolean(perms.power || perms.admin)
+            : canRecoverVm(vm, actions.recoverAllowed, perms.power)
+        }
         canUnban={Boolean(perms.admin)}
       />
       <OpenAiDegradationBadge vm={vm} compact />

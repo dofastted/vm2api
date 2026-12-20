@@ -193,11 +193,24 @@ describe('Codex quota readings after a quota error', () => {
     expect(html).toContain('32%')
     expect(html).not.toContain('>—<')
   })
+
+  it('omits the empty 5H row for weekly-only Codex accounts', () => {
+    const html = render(null, 28)
+    expect(html).toContain('7D')
+    expect(html).toContain('28%')
+    expect(html).not.toContain('5H')
+    expect(html).not.toContain('未探测')
+    expect(html).not.toContain('>—<')
+  })
 })
 
 describe('GeminiQuotaActions', () => {
   it('renders agy /usage probe button enabled for authorized OAuth and disabled for api_key', () => {
     const client = new QueryClient()
+    client.setQueryData(['panel', 'gemini-environments'], {
+      available: true,
+      payload_state: 'installed',
+    })
     const renderActions = (
       auth_method: 'oauth' | 'api_key',
       auth_state: 'authorized' | 'pending' = 'authorized'
@@ -243,6 +256,11 @@ describe('GeminiQuotaActions', () => {
       expect(apiKeyHtml).toContain(
         '仅已授权且代理就绪的 OAuth 账号支持 agy /usage 探测'
       )
+      client.setQueryData(['panel', 'gemini-environments'], {
+        available: true,
+        payload_state: 'unknown',
+      })
+      expect(renderActions('oauth')).not.toMatch(/探测额度|刷新数据|拉取模型/)
     } finally {
       client.clear()
     }

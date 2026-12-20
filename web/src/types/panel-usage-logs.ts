@@ -46,6 +46,7 @@ export type ProviderChainItem = {
   errorScope: string | null
   errorCode?: string | null
   upstreamType?: string | null
+  codexDegradation?: CodexDegradationLogMeta | null
   errorDetails?: LogErrorDetails | null
   /** 本次尝试的终态（success / exhausted / cooldown / …）。 */
   terminalState: string | null
@@ -73,6 +74,25 @@ export type ProviderChainItem = {
  * 各项来自 `input_cost / output_cost / cache_read_cost / cache_creation_cost`。
  */
 export type CostBreakdown = {
+  imageBilling?: {
+    mode: 'actual' | 'per_image' | 'per_request'
+    requested_n?: number
+    delivered_images?: number
+    charged_requests?: number
+    billed_units?: number
+    unit_price_usd?: number | null
+    actual_usd?: number | null
+    base_usd?: number | null
+    price_source?: string
+    price_version?: string | null
+    rate_multiplier?: number
+    outcome?: string
+    usage_present?: boolean
+    delivery?: string
+    model?: string
+    operation?: string
+    usage?: Record<string, number>
+  }
   input: number | null
   output: number | null
   cacheRead: number | null
@@ -96,9 +116,22 @@ export type SpecialSetting = {
     | 'priority'
     | 'context1m'
     | 'via'
+    | 'codex_degraded'
   label: string
   /** 原始值，供 tooltip 展示（例如 via 的路由标签、service_tier 的原值）。 */
   value?: string | null
+}
+
+/** 上游 Codex 实时被动检测到的模型降级指纹。 */
+export type CodexDegradationLogMeta = {
+  degraded: boolean
+  reason?: string | null
+  detail?: string | null
+  model?: string | null
+  safetyBufferingEnabled?: boolean | null
+  safetyBufferingFasterModel?: string | null
+  observedTopP?: number | null
+  transport?: string | null
 }
 
 /** 缓存写入 TTL 口径，由 5m / 1h 写入量派生。`mixed` = 两者都写了。 */
@@ -242,6 +275,7 @@ export type UsageLogRow = {
   errorCode: string | null
   errorMessage: string | null
   upstreamType?: string | null
+  codexDegradation?: CodexDegradationLogMeta | null
   errorDetails?: LogErrorDetails | null
   /** 网关裁决 JSON（via / keyword / rule / route）。 */
   intercept?: InterceptVerdict | null

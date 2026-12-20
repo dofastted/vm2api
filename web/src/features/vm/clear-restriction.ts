@@ -57,5 +57,8 @@ export function restrictionTitle(vm: Vm): string | null {
   if (isRestrictedSchedule(vm)) {
     return vm.restriction_text?.trim() || restrictionBadgeText(vm)
   }
+  if (vm.openai_degradation?.restricted) {
+    return '模型降级（受限，可手动恢复）'
+  }
   return null
 }

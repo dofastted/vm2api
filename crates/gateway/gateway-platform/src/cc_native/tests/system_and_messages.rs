@@ -487,14 +487,14 @@ pub(super) fn cc_2_1_337_guidance_deltas_model_catalog_1m_and_live_utc_date_matc
 }
 
 pub(super) fn config1_vs_config2_section_flags_shm_dedup_zero_billing_and_entrypoint_coherence() {
-    // 1. Config 1 (`official`) and Config 2 (`official_full`) both default to 4-block CC 2.1.337
-    //    sections (`core_prompt=true, behavior_guidance=true, environment.enabled=true`) so
-    //    `persona_preset=official` passes `-strict-v337`; Web toggles still override cleanly.
+    // 1. Config 1 (`official`, 最简提示词) defaults to minimal (`core_prompt=false,
+    //    behavior_guidance=false, environment.enabled=false`); Config 2 (`official_full`, 完整版)
+    //    defaults to full 4-block CC 2.1.337 sections (`true, true, true`); Web toggles override cleanly.
     let empty_routing = json!({});
     let c1_default = CcPromptSectionsConfig::from_routing_compat(&empty_routing, "official");
-    assert!(c1_default.core_prompt);
-    assert!(c1_default.behavior_guidance);
-    assert!(c1_default.environment.enabled);
+    assert!(!c1_default.core_prompt);
+    assert!(!c1_default.behavior_guidance);
+    assert!(!c1_default.environment.enabled);
 
     let c2_default = CcPromptSectionsConfig::from_routing_compat(&empty_routing, "official_full");
     assert!(c2_default.core_prompt);
@@ -503,17 +503,17 @@ pub(super) fn config1_vs_config2_section_flags_shm_dedup_zero_billing_and_entryp
 
     let toggled_routing = json!({
         "compatibility": {
-            "persona_harness_presets": { "official": false, "official_full": false },
-            "persona_guidance_presets": { "official": false, "official_full": true },
-            "persona_env_presets": { "official": false, "official_full": false },
+            "persona_harness_presets": { "official": true, "official_full": false },
+            "persona_guidance_presets": { "official": true, "official_full": true },
+            "persona_env_presets": { "official": true, "official_full": false },
             "persona_timezone_presets": { "official": true }
         }
     });
     let c1_toggled = CcPromptSectionsConfig::from_routing_compat(&toggled_routing, "official");
-    assert!(!c1_toggled.core_prompt);
-    assert!(!c1_toggled.behavior_guidance);
-    assert!(!c1_toggled.environment.enabled);
-    assert!(!c1_toggled.environment.timezone);
+    assert!(c1_toggled.core_prompt);
+    assert!(c1_toggled.behavior_guidance);
+    assert!(c1_toggled.environment.enabled);
+    assert!(c1_toggled.environment.timezone);
 
     let c2_toggled = CcPromptSectionsConfig::from_routing_compat(&toggled_routing, "official_full");
     assert!(!c2_toggled.core_prompt);
@@ -521,7 +521,7 @@ pub(super) fn config1_vs_config2_section_flags_shm_dedup_zero_billing_and_entryp
     assert!(!c2_toggled.environment.enabled);
 
     // 2. Config 1 (`official`) on `CcNativeCrag` emits CLI identity + `cc_entrypoint=cli` + `(external, cli)` UA
-    //    and full 4-block `system[]` + 5.x `# Environment` by default (opt-out falls back to 2 blocks).
+    //    and minimal 2-block `system[]` by default (opt-in toggles expand to 4 blocks).
     let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
         WireProtocol::Anthropic,
         "claude-sonnet-5-5",
@@ -561,7 +561,7 @@ pub(super) fn config1_vs_config2_section_flags_shm_dedup_zero_billing_and_entryp
         )
         .unwrap();
     let c1_sys = c1_out.payload.system.as_ref().unwrap();
-    assert_eq!(c1_sys.len(), 4);
+    assert_eq!(c1_sys.len(), 2);
     assert!(
         c1_sys[0]["text"]
             .as_str()
@@ -582,12 +582,12 @@ pub(super) fn config1_vs_config2_section_flags_shm_dedup_zero_billing_and_entryp
     assert_eq!(c1_spec["mode"], "official");
     assert_eq!(c1_spec["passthrough"], false);
     assert_eq!(c1_spec["caller_system"]["policy"], "replace");
-    assert_eq!(c1_spec["sections"]["core_prompt"], true);
-    assert_eq!(c1_spec["sections"]["behavior_guidance"], true);
-    assert_eq!(c1_spec["sections"]["environment"]["enabled"], true);
+    assert_eq!(c1_spec["sections"]["core_prompt"], false);
+    assert_eq!(c1_spec["sections"]["behavior_guidance"], false);
+    assert_eq!(c1_spec["sections"]["environment"]["enabled"], false);
 
-    // Explicit opt-out still allows minimal 2-block mode when configured via routing toggles.
-    let c1_minimal = CcNativeBuilder
+    // Explicit opt-in expands Config 1 to full 4-block mode when configured via routing toggles.
+    let c1_expanded = CcNativeBuilder
         .fill_with_options(
             &draft,
             &c1_ctx,
@@ -598,7 +598,24 @@ pub(super) fn config1_vs_config2_section_flags_shm_dedup_zero_billing_and_entryp
             },
         )
         .unwrap();
-    assert_eq!(c1_minimal.payload.system.as_ref().unwrap().len(), 2);
+    assert_eq!(c1_expanded.payload.system.as_ref().unwrap().len(), 4);
+
+    // Partial toggle on Config 2 (`core_prompt=false, behavior_guidance=true`) emits exact 3 blocks.
+    let mut c2_ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-c2");
+    c2_ctx.fixed_official = true;
+    c2_ctx.persona_preset = Some(CompactString::const_new("official_full"));
+    let c2_partial = CcNativeBuilder
+        .fill_with_options(
+            &draft,
+            &c2_ctx,
+            &CcNativeBuildOptions {
+                emit_fixed_system_on_crag: true,
+                prompt_sections: Some(c2_toggled),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(c2_partial.payload.system.as_ref().unwrap().len(), 3);
 
     // 3. `TargetChannel::CcNativeShm` emits `crag_prompt_spec` AND omits `payload.system` (zero 6-block dual prompt!).
     let mut shm_ctx = SlotContext::new(TargetChannel::CcNativeShm, "slot-shm-c2");
@@ -625,27 +642,106 @@ pub(super) fn config1_vs_config2_section_flags_shm_dedup_zero_billing_and_entryp
     assert_eq!(shm_spec["sections"]["behavior_guidance"], true);
     assert_eq!(shm_spec["sections"]["environment"]["enabled"], true);
 
-    // 4. `Zero` mode emits valid `"angle"` / `"bare"` `billing_format`, NEVER `"kv"`!
+    // 4. `Zero` mode emits valid `"angle"` / `"bare"` `billing_format`, NEVER `"kv"`,
+    //    supports `persona_templates.zero` fallback (e.g. `prompt_version`), preserves caller system
+    //    (including caller Timezone/Language & co-located custom rules from leading `# Environment`)
+    //    directly in `payload.system` instead of `messages[0]`, and strips official CC boilerplate.
     let mut zero_ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-zero");
     zero_ctx.persona_preset = Some(CompactString::const_new("zero"));
     let zero_cfg = CcZeroBillingConfig::from_routing_compat(&json!({
         "compatibility": { "zero_billing_format": "kv", "zero_billing_key": "prompt" }
     }));
     assert_eq!(zero_cfg.format, "angle");
+
+    let zero_from_tpl = CcZeroBillingConfig::from_routing_compat(&json!({
+        "compatibility": {
+            "persona_templates": {
+                "zero": [
+                    { "id": "billing", "type": "text", "text": "{{billing_semi}} prompt_version=<{{identity_cli}}>" }
+                ]
+            }
+        }
+    }));
+    assert_eq!(zero_from_tpl.key, "prompt_version");
+    assert_eq!(zero_from_tpl.format, "angle");
+    assert_eq!(zero_from_tpl.value, CC_CLI_IDENTITY);
+
+    let mut zero_req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-5-5",
+        true,
+    ));
+    zero_req.directives.push(SystemDirective {
+        origin: DirectiveOrigin::OfficialHarness(OfficialHarnessKind::TopSystemBoilerplate),
+        role_hint: DirectiveRole::System,
+        position: DirectivePos::Leading,
+        wrapper: ReminderWrapper::Plain,
+        text: CC_CLI_IDENTITY.to_owned(),
+        cache_control: None,
+        turn_controls: None,
+    });
+    zero_req.directives.push(SystemDirective::custom_leading(
+        "My Custom System\n - Timezone: Asia/Shanghai\n - Language: zh-CN",
+    ));
+    zero_req.directives.push(SystemDirective {
+        origin: DirectiveOrigin::OfficialHarness(OfficialHarnessKind::OfficialEnvBlock),
+        role_hint: DirectiveRole::System,
+        position: DirectivePos::Leading,
+        wrapper: ReminderWrapper::Plain,
+        text: "# Environment\n - Primary working directory: /tmp/cc\n - Platform: linux\n\n# MCP Server Instructions\nKeep this in system".to_owned(),
+        cache_control: None,
+        turn_controls: None,
+    });
+    zero_req.items.push(FlatItem::user_text(0, "hello zero"));
+    zero_req.after_parse();
+    let zero_draft = AttemptDraft::from_shared(Arc::new(zero_req));
+
     let zero_out = CcNativeBuilder
         .fill_with_options(
-            &draft,
+            &zero_draft,
             &zero_ctx,
             &CcNativeBuildOptions {
-                zero_billing: Some(zero_cfg),
+                zero_billing: Some(zero_from_tpl),
                 ..Default::default()
             },
         )
         .unwrap();
     let zero_spec = &zero_out.transport_envelope.as_ref().unwrap()["crag_prompt_spec"];
     assert_eq!(zero_spec["mode"], "zero");
+    assert_eq!(zero_spec["identity"]["in_system"], false);
+    assert_eq!(zero_spec["identity"]["in_billing"], true);
+    assert_eq!(zero_spec["identity"]["billing_key"], "prompt_version");
     assert_eq!(zero_spec["identity"]["billing_format"], "angle");
-    assert_ne!(zero_spec["identity"]["billing_format"], "kv");
+    assert_eq!(zero_spec["sections"]["core_prompt"], false);
+    assert_eq!(zero_spec["sections"]["behavior_guidance"], false);
+    assert_eq!(zero_spec["sections"]["environment"]["enabled"], false);
+    let zero_sys = zero_out
+        .payload
+        .system
+        .as_ref()
+        .expect("zero keeps caller system");
+    assert_eq!(zero_sys.len(), 2, "zero system blocks: {zero_sys:?}");
+    assert_eq!(
+        zero_sys[0]["text"], "My Custom System\n - Timezone: Asia/Shanghai\n - Language: zh-CN",
+        "Zero mode must NOT strip caller Timezone/Language"
+    );
+    assert!(
+        zero_sys[1]["text"]
+            .as_str()
+            .unwrap()
+            .contains("# MCP Server Instructions")
+            && !zero_sys[1]["text"]
+                .as_str()
+                .unwrap()
+                .contains("# Environment"),
+        "Zero mode must keep co-located custom text in system[] and strip official # Environment: {zero_sys:?}"
+    );
+    assert_eq!(zero_out.payload.messages.len(), 1);
+    assert_eq!(
+        zero_out.payload.messages[0]["content"],
+        json!([{ "type": "text", "text": "hello zero" }]),
+        "Zero mode must NOT relocate leading custom/co-located system blocks into messages[0]"
+    );
 }
 
 pub(super) fn universal_boilerplate_strip_tool_result_anchor_empty_system_and_turn1_turn2_prefix() {

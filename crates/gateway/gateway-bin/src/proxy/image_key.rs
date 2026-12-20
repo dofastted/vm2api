@@ -7,7 +7,6 @@ use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use gateway_ir::{ImageOperation, WireProtocol, resolve_image_model};
 use gateway_store::{ApiKeyAuthRecord, KeyMode};
-use serde::Deserialize;
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -262,7 +261,7 @@ pub(super) async fn dispatch(
                 Ok(result) => result,
                 Err(resp) => return resp,
             };
-            return p2_routes::image_models_response(&key, req.uri());
+            return p2_routes::image_models_response(dp, &key, req.headers(), req.uri()).await;
         }
         KeyOperation::Other => return image_forbidden(),
         KeyOperation::Bridge | KeyOperation::Images(_) => {}
@@ -287,18 +286,21 @@ pub(super) async fn dispatch(
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default();
-    let raw = match requested_model(operation, content_type, &bytes) {
-        Ok(model) => model,
+    let mut body = match image_body(operation, content_type, &bytes) {
+        Ok(body) => body,
         Err(resp) => return resp,
     };
-    let Some(raw) = raw.filter(|s| !s.trim_matches(' ').is_empty()) else {
+    let Some(raw) = body["model"]
+        .as_str()
+        .filter(|s| !s.trim_matches(' ').is_empty())
+    else {
         return error(
             StatusCode::BAD_REQUEST,
             "image_model_required",
             "An explicit image model is required",
         );
     };
-    let Some(model) = resolve_image_model(&raw) else {
+    let Some(model) = resolve_image_model(raw) else {
         return image_forbidden();
     };
     if let KeyOperation::Images(op) = operation
@@ -306,22 +308,79 @@ pub(super) async fn dispatch(
     {
         return image_forbidden();
     }
-    if !key
-        .allowed_models
-        .iter()
-        .any(|id| resolve_image_model(id) == Some(model))
-    {
+    if !key.allowed_models.iter().any(|id| id == model.id) {
         return error(
             StatusCode::FORBIDDEN,
             "model_not_allowed",
             "Image model is outside the key allowlist",
         );
     }
-    error(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "image_key_feature_not_ready",
-        "Image-only routing and billing are not available yet",
-    )
+    body["model"] = json!(model.id);
+    let request = match p2_routes::ImageRequest::parse(body, model, parts.uri.path()) {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    // Hyper can coalesce HTTP/2 DATA frames. Reject before RPM or a lease
+    // until the transport can confirm individual writes for each stream.
+    if parts.version != http::Version::HTTP_11 {
+        return error(
+            StatusCode::HTTP_VERSION_NOT_SUPPORTED,
+            "image_transport_unsupported",
+            "Use HTTP/1.1 for image delivery",
+        );
+    }
+    if parts
+        .extensions
+        .get::<axum::extract::ConnectInfo<crate::image_transport::GatewayConnection>>()
+        .is_none()
+    {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "image_transport_unavailable",
+            "Image delivery tracking unavailable",
+        );
+    }
+    let id = format!("img_{}", uuid::Uuid::new_v4().simple());
+    let execute = async {
+        let (key, _) = super::auth_quota::authenticate_and_gate_quota_inner(
+            dp,
+            state.rate_limiter.as_ref(),
+            &parts.headers,
+            &parts.uri,
+            request.protocol,
+            true,
+            Some((
+                &state.handover,
+                deadline,
+                "Image admission timed out".into(),
+            )),
+            Some(key),
+            operation,
+        )
+        .await?;
+        request
+            .execute(
+                dp,
+                key,
+                parts,
+                &id,
+                state.handover.track_request(),
+                deadline,
+            )
+            .await
+    };
+    let mut response = match tokio::time::timeout_at(deadline, execute).await {
+        Ok(Ok(r) | Err(r)) => r,
+        Err(_) => error(
+            StatusCode::GATEWAY_TIMEOUT,
+            "gateway_timeout",
+            "Image request timed out",
+        ),
+    };
+    if let Ok(value) = id.parse() {
+        response.headers_mut().insert("x-request-id", value);
+    }
+    response
 }
 
 const FORBIDDEN: &[&str] = &[
@@ -333,7 +392,7 @@ const FORBIDDEN: &[&str] = &[
     "audio",
 ];
 
-fn contains_forbidden(value: &Value) -> bool {
+pub(crate) fn contains_forbidden(value: &Value) -> bool {
     match value {
         Value::Object(map) => {
             matches!(
@@ -354,11 +413,11 @@ fn contains_forbidden(value: &Value) -> bool {
     }
 }
 
-fn requested_model(
+fn image_body(
     operation: KeyOperation,
     content_type: &str,
     bytes: &[u8],
-) -> Result<Option<String>, Response> {
+) -> Result<Value, Response> {
     let invalid = || {
         error(
             StatusCode::BAD_REQUEST,
@@ -369,34 +428,45 @@ fn requested_model(
     if operation == KeyOperation::Images(ImageOperation::Edits)
         && p2_routes::is_multipart_form_data(content_type)
     {
-        let mut model = None;
+        let mut fields = std::collections::HashSet::new();
         for field in p2_routes::split_multipart_form(bytes, content_type).ok_or_else(invalid)? {
             if FORBIDDEN.contains(&field.name.as_str()) {
                 return Err(image_forbidden());
             }
-            if field.name == "model" {
-                if field.is_file || model.is_some() {
-                    return Err(invalid());
-                }
-                model = Some(
-                    std::str::from_utf8(field.data)
-                        .map_err(|_| invalid())?
-                        .to_owned(),
-                );
+            if !matches!(field.name.as_str(), "image" | "image[]")
+                && !fields.insert(field.name.clone())
+            {
+                return Err(invalid());
+            }
+            if field.name == "n" && serde_json::from_slice::<u32>(field.data).is_err() {
+                return Err(invalid());
             }
         }
-        return Ok(model);
+        return p2_routes::normalize_image_edit_body(bytes, content_type, false)
+            .map_err(|_| invalid());
     }
-    // Serde struct fields reject duplicate model keys, including JSON-escaped spellings.
-    #[derive(Deserialize)]
-    struct Input {
-        model: Option<String>,
-        #[serde(flatten)]
-        fields: serde_json::Map<String, Value>,
+    struct UniqueFields;
+    impl<'de> serde::de::Visitor<'de> for UniqueFields {
+        type Value = Value;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("image request object")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+            let mut fields = serde_json::Map::new();
+            while let Some((key, value)) = map.next_entry::<String, Value>()? {
+                if fields.insert(key, value).is_some() {
+                    return Err(serde::de::Error::custom("duplicate field"));
+                }
+            }
+            Ok(Value::Object(fields))
+        }
     }
-    let input: Input = serde_json::from_slice(bytes).map_err(|_| invalid())?;
-    if contains_forbidden(&Value::Object(input.fields)) {
+    let mut reader = serde_json::Deserializer::from_slice(bytes);
+    let body =
+        serde::Deserializer::deserialize_map(&mut reader, UniqueFields).map_err(|_| invalid())?;
+    reader.end().map_err(|_| invalid())?;
+    if contains_forbidden(&body) {
         return Err(image_forbidden());
     }
-    Ok(input.model)
+    Ok(body)
 }

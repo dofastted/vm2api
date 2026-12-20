@@ -178,6 +178,10 @@ function isRiskAuditDetailKey(key: string) {
   return key.startsWith('jev_score_') || RISK_AUDIT_DETAIL_KEYS.has(key)
 }
 
+function isCodexDegradedDetailKey(key: string) {
+  return key.startsWith('codex_')
+}
+
 const RISK_BUCKET_LABELS: Record<string, string> = {
   policy: '上游政策拒答',
   policy_suspect: '疑似上游误拒（仅精确指纹）',
@@ -398,6 +402,7 @@ export function SummaryTab({
     row.cacheReadInputTokens
   const totalTokens = displayTotalTokens(row)
   const breakdown = row.costBreakdown
+  const image = breakdown?.imageBilling
   const tokenSplit = cacheWriteSplit({
     total: row.cacheCreationInputTokens,
     fiveM: row.cacheCreation5mInputTokens,
@@ -417,12 +422,46 @@ export function SummaryTab({
   const visibleErrorDetails = Object.entries(row.errorDetails || {}).filter(
     ([key]) =>
       !isRiskAuditDetailKey(key) &&
+      !isCodexDegradedDetailKey(key) &&
       !(
         key === 'upstream_type' &&
         (row.upstreamType === row.errorDetails?.upstream_type ||
           row.errorCode === row.errorDetails?.upstream_type)
       )
   )
+  const codexDeg =
+    row.codexDegradation?.degraded === true
+      ? row.codexDegradation
+      : row.errorDetails?.codex_degraded === true
+        ? {
+            degraded: true,
+            reason:
+              typeof row.errorDetails.codex_degraded_reason === 'string'
+                ? row.errorDetails.codex_degraded_reason
+                : null,
+            detail:
+              typeof row.errorDetails.codex_degraded_detail === 'string'
+                ? row.errorDetails.codex_degraded_detail
+                : null,
+            model:
+              typeof row.errorDetails.codex_degraded_model === 'string'
+                ? row.errorDetails.codex_degraded_model
+                : null,
+            safetyBufferingEnabled:
+              typeof row.errorDetails.codex_safety_buffering_enabled ===
+              'boolean'
+                ? row.errorDetails.codex_safety_buffering_enabled
+                : null,
+            observedTopP:
+              typeof row.errorDetails.codex_observed_top_p === 'number'
+                ? row.errorDetails.codex_observed_top_p
+                : null,
+            transport:
+              typeof row.errorDetails.codex_transport === 'string'
+                ? row.errorDetails.codex_transport
+                : null,
+          }
+        : null
 
   useEffect(() => {
     if (!scrollToRedirect) return
@@ -780,7 +819,48 @@ export function SummaryTab({
         </div>
       ) : null}
 
-      {row.costUsd != null ? (
+      {image ? (
+        <div className='space-y-2'>
+          <SectionTitle icon={DollarSign} color='text-primary'>
+            生图账单 · 已锁定
+          </SectionTitle>
+          <div className='space-y-2 rounded-lg border p-4 text-sm'>
+            <BillingRow label='模型'>
+              {image.model} · {image.operation}
+            </BillingRow>
+            <BillingRow label='交付'>
+              申请 {image.requested_n ?? '—'} 张 · 交付{' '}
+              {image.delivered_images ?? '—'} 张 · 扣{' '}
+              {image.charged_requests ?? '—'} 次额度
+            </BillingRow>
+            <BillingRow label='计价'>
+              {image.mode === 'actual'
+                ? '按实际用量'
+                : `${image.billed_units ?? '—'} ${image.mode === 'per_image' ? '张' : '次'} × $${image.unit_price_usd ?? '—'}`}
+            </BillingRow>
+            <BillingRow label='价格来源'>
+              {image.price_source} · {image.price_version ?? '—'}
+            </BillingRow>
+            <BillingRow label='基础费用'>
+              {image.base_usd == null ? '—' : `$${image.base_usd}`} · 倍率{' '}
+              {image.rate_multiplier ?? '—'}
+            </BillingRow>
+            <BillingRow label='实扣'>
+              {image.actual_usd == null ? '未扣费' : `$${image.actual_usd}`}
+            </BillingRow>
+            <BillingRow label='结算状态'>
+              {image.outcome} · {image.delivery}
+            </BillingRow>
+            <BillingRow label='上游用量'>
+              {image.usage_present
+                ? Object.entries(image.usage ?? {})
+                    .map(([key, n]) => `${key} ${n}`)
+                    .join(' · ') || '已回报'
+                : '未回报完整用量'}
+            </BillingRow>
+          </div>
+        </div>
+      ) : row.costUsd != null ? (
         <div className='space-y-2'>
           <SectionTitle icon={DollarSign} color='text-emerald-600'>
             计费信息
@@ -973,6 +1053,52 @@ export function SummaryTab({
               </code>
             </div>
             <p className='mt-2 text-xs text-muted-foreground'>计费: 实际</p>
+          </div>
+        </div>
+      ) : null}
+
+      {codexDeg ? (
+        <div className='space-y-2' data-slot='codex-degradation-card'>
+          <SectionTitle icon={ShieldAlert} color='text-amber-600'>
+            上游模型降级指纹
+          </SectionTitle>
+          <div className='space-y-2 rounded-lg border border-amber-500/35 bg-amber-50/70 p-3 text-xs dark:bg-amber-950/20'>
+            <div className='flex flex-wrap items-center gap-1.5'>
+              <Badge
+                variant='outline'
+                className='border-amber-500/40 bg-amber-500/15 font-mono text-[11px] text-amber-700 dark:text-amber-300'
+              >
+                命中降级
+              </Badge>
+              {codexDeg.model ? (
+                <Badge variant='outline' className='font-mono text-[11px]'>
+                  model={codexDeg.model}
+                </Badge>
+              ) : null}
+              <Badge variant='outline' className='font-mono text-[11px]'>
+                safety_buffering=
+                {codexDeg.safetyBufferingEnabled === true
+                  ? 'true'
+                  : codexDeg.safetyBufferingEnabled === false
+                    ? 'false'
+                    : '缺失'}
+              </Badge>
+              {typeof codexDeg.observedTopP === 'number' ? (
+                <Badge variant='outline' className='font-mono text-[11px]'>
+                  top_p={codexDeg.observedTopP}
+                </Badge>
+              ) : null}
+              {codexDeg.transport ? (
+                <Badge variant='outline' className='font-mono text-[11px]'>
+                  transport={codexDeg.transport}
+                </Badge>
+              ) : null}
+            </div>
+            {codexDeg.detail ? (
+              <p className='text-xs text-amber-900 dark:text-amber-200'>
+                {codexDeg.detail}
+              </p>
+            ) : null}
           </div>
         </div>
       ) : null}

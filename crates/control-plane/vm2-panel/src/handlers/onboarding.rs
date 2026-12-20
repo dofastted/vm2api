@@ -339,7 +339,14 @@ async fn onboarding_put(
         // rules, JEV, refusal guards); without P5 the onboarding facts port answers.
         let applied = match state.p5.clone() {
             Some(d) if d.routing.is_some() => {
-                crate::usage_profile::apply_usage_profile(&d, profile).await
+                let result = crate::usage_profile::apply_usage_profile(&d, profile).await;
+                // Only the admin profile action saves distill rules during onboarding.
+                if result.is_ok() {
+                    state
+                        .mutations
+                        .on_mutation("PUT", "/api/panel/distill", None, false);
+                }
+                result
             }
             _ => data.facts.apply_usage_profile(profile).await,
         };

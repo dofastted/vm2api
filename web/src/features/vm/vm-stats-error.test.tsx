@@ -1,11 +1,12 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import type { Vm } from '@/types/panel-vm'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import { VmStatsDialog } from './vm-stats-dialog'
 
 const state = { isLoading: false, isError: false, data: undefined as unknown }
-vi.mock('./queries', () => ({
-  vmQueryOptions: () => ({ queryKey: ['vm'], queryFn: async () => state.data }),
+vi.mock('./vm-stats-model', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./vm-stats-model')>()),
   vmStatsDetailQueryOptions: () => ({
     queryKey: ['vm-stats'],
     queryFn: async () => state.data,
@@ -21,18 +22,49 @@ vi.mock('@/components/ui/dialog', async (importOriginal) => {
   return { ...actual, DialogContent: Pass }
 })
 
-function renderDialog() {
+function renderDialog(vm: Vm = { id: 'vm-a', name: 'VM A' }) {
   return renderToStaticMarkup(
     <QueryClientProvider client={new QueryClient()}>
-      <VmStatsDialog
-        vm={{ id: 'vm-a', name: 'VM A' } as never}
-        onOpenChange={() => {}}
-      />
+      <VmStatsDialog vm={vm} onOpenChange={() => {}} />
     </QueryClientProvider>
   )
 }
 
 describe('VM stats error wording', () => {
+  it('keeps stale Gemini quota and missing charges out of the current windows', () => {
+    state.isLoading = false
+    state.isError = false
+    state.data = { billing: {} }
+    const vm = {
+      id: 'gemini',
+      has_token: true,
+      utilization_5h: 0.23,
+      utilization_7d: 0.59,
+      gemini: {
+        auth_method: 'oauth',
+        auth_state: 'authorized',
+        quota_status: { snapshot_state: 'stale' },
+        account: {
+          usage_probed_at: '2026-12-15T01:34:56Z',
+          data_at: '2026-12-20T02:20:00Z',
+          quota_groups: [
+            {
+              name: 'Gemini',
+              windows: [
+                { id: 'gemini-5h', period: '5h', remaining_fraction: 0.77 },
+              ],
+            },
+          ],
+        },
+      },
+    } as Vm
+    const html = renderDialog(vm)
+    expect(html).toContain('12-15 09:34:56')
+    expect(html).toContain('待刷新')
+    expect(html).not.toMatch(/23%|59%|\$0/)
+    expect(renderDialog({ ...vm, window_5h_cost: 0 })).toContain('$0')
+  })
+
   it('renders a failed first load separately from an empty result', () => {
     state.isLoading = false
     state.isError = true

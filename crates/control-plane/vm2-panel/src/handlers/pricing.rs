@@ -46,6 +46,7 @@ pub struct RepriceResult {
     pub rows: i64,
     pub changed: i64,
     pub still_unpriced: i64,
+    pub skipped_locked: i64,
     pub delta_usd: f64,
 }
 
@@ -55,6 +56,7 @@ const REPRICE_SELECT_COLUMNS: &str = "id, created_at, model, upstream_model, req
                input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
                cache_creation_5m_tokens, cache_creation_1h_tokens, web_search_requests,
                rate_multiplier, service_tier, speed, protocol, via, image_model, image_usage,
+               image_billing_snapshot IS NOT NULL AS image_locked,
                image_input_tokens, image_output_tokens,
                advisor_usage, input_cost, output_cost, cache_read_cost, cache_creation_cost,
                web_search_cost, image_cost, advisor_cost, total_cost, pricing_model,
@@ -87,12 +89,14 @@ fn opt_f64(v: Option<&Value>) -> Option<f64> {
 
 /// `_computeRepriceBatch(rows, { writeActualCost: false })`.
 fn compute_batch(engine: &dyn PriceEngine, rows: &[Value]) -> (RepriceResult, Vec<Update>) {
-    let mut out = RepriceResult {
-        rows: rows.len() as i64,
-        ..Default::default()
-    };
+    let mut out = RepriceResult::default();
     let mut updates = Vec::new();
     for r in rows {
+        if r["image_locked"] == true || !r["image_billing_snapshot"].is_null() {
+            out.skipped_locked += 1;
+            continue;
+        }
+        out.rows += 1;
         let mut model_candidates: Vec<&str> = Vec::with_capacity(3);
         for k in ["upstream_model", "model", "requested_model"] {
             if let Some(m) = r
@@ -216,7 +220,7 @@ const UPDATE_SQL: &str = "
               price_version,
               long_context
             )
-           WHERE u.id = v.id
+           WHERE u.id = v.id AND u.image_billing_snapshot IS NULL
         ";
 
 /// `_applyPgRepriceUpdatesAsync(pool, updates)` (id-sorted, one statement).
@@ -298,6 +302,7 @@ pub async fn reprice_range(
         let (part, updates) = compute_batch(engine, &rows);
         apply_updates(d, updates).await?;
         out.rows += part.rows;
+        out.skipped_locked += part.skipped_locked;
         out.changed += part.changed;
         out.still_unpriced += part.still_unpriced;
         out.delta_usd += part.delta_usd;
@@ -384,6 +389,7 @@ async fn reprice(
                 "rows": r.rows,
                 "changed": r.changed,
                 "still_unpriced": r.still_unpriced,
+                "skipped_locked": r.skipped_locked,
                 "delta_usd": vm2_store::jscompat_local::number_value(r.delta_usd),
             })),
         ),

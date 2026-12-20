@@ -451,6 +451,7 @@ pub(crate) fn normalize_ws_responses_input(
 
 #[derive(Clone, Debug)]
 pub(crate) struct WsReplaySnapshot {
+    pub(crate) metadata: gateway_upstream::ResponseMetadata,
     pub(crate) input: serde_json::Value,
     pub(crate) output: Vec<serde_json::Value>,
     pub(crate) session_fields: Option<serde_json::Map<String, serde_json::Value>>,
@@ -561,6 +562,7 @@ fn ws_input_contains_prior_assistant_turn(items: &[serde_json::Value]) -> bool {
             Some(
                 "function_call"
                     | "custom_tool_call"
+                    | "tool_search_call"
                     | "reasoning"
                     | "compaction"
                     | "compaction_summary"
@@ -574,7 +576,7 @@ pub(crate) struct WsConnectionReplay {
     max_bytes: usize,
     items: HashMap<String, WsReplaySnapshot>,
     order: VecDeque<String>,
-    last_id: Option<String>,
+    latest_global: Option<(String, gateway_upstream::ResponseMetadata)>,
     total_bytes: usize,
 }
 
@@ -585,7 +587,7 @@ impl WsConnectionReplay {
             max_bytes,
             items: HashMap::new(),
             order: VecDeque::new(),
-            last_id: None,
+            latest_global: None,
             total_bytes: 0,
         }
     }
@@ -595,9 +597,6 @@ impl WsConnectionReplay {
             self.total_bytes = self.total_bytes.saturating_sub(prev.bytes);
             if let Some(pos) = self.order.iter().position(|x| x == id) {
                 self.order.remove(pos);
-            }
-            if self.last_id.as_deref() == Some(id) {
-                self.last_id = self.order.back().cloned();
             }
         }
     }
@@ -611,9 +610,6 @@ impl WsConnectionReplay {
             if let Some(oldest) = self.order.pop_front() {
                 if let Some(prev) = self.items.remove(&oldest) {
                     self.total_bytes = self.total_bytes.saturating_sub(prev.bytes);
-                }
-                if self.last_id.as_deref() == Some(oldest.as_str()) {
-                    self.last_id = self.order.back().cloned();
                 }
             }
         }
@@ -632,6 +628,7 @@ impl WsConnectionReplay {
         request_defaults: Option<serde_json::Map<String, serde_json::Value>>,
         ws_chain_session_id: Option<String>,
         is_warmup: bool,
+        metadata: gateway_upstream::ResponseMetadata,
     ) {
         let id = id.into();
         if id.is_empty() {
@@ -652,6 +649,7 @@ impl WsConnectionReplay {
             .saturating_add(ws_chain_session_id.as_ref().map_or(0, String::len))
             .saturating_add(64);
         let snap = WsReplaySnapshot {
+            metadata,
             input,
             output,
             session_fields,
@@ -661,32 +659,56 @@ impl WsConnectionReplay {
             bytes: entry_bytes,
         };
         self.items.insert(id.clone(), snap);
-        self.order.push_back(id.clone());
-        self.last_id = Some(id);
+        self.order.push_back(id);
+        self.latest_global = None;
         self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
         self.evict();
+    }
+
+    pub(super) fn contains(&self, id: &str) -> bool {
+        self.items.contains_key(id)
     }
 
     pub(crate) fn resolve_explicit(
         &self,
         previous_id: &str,
-    ) -> Result<WsReplaySnapshot, serde_json::Value> {
-        self.items.get(previous_id).cloned().ok_or_else(|| {
-            ws_error_frame_value(
-                400,
-                "invalid_request_error",
-                "previous_response_not_found",
-                "previous_response_id is not from this WebSocket connection; resend the full input history without it",
-                None,
-                None,
-                None,
-            )
-        })
+    ) -> Result<&WsReplaySnapshot, serde_json::Value> {
+        self.items
+            .get(previous_id)
+            .ok_or_else(ws_previous_not_found)
     }
 
-    pub(crate) fn latest(&self) -> Option<WsReplaySnapshot> {
-        let id = self.last_id.as_deref()?;
-        self.items.get(id).cloned()
+    pub(super) fn remember_global(
+        &mut self,
+        id: String,
+        metadata: gateway_upstream::ResponseMetadata,
+    ) {
+        self.forget(&id);
+        self.latest_global = Some((id, metadata));
+    }
+
+    pub(super) fn implicit_global(
+        &self,
+        body: &serde_json::Map<String, serde_json::Value>,
+        is_warmup: bool,
+    ) -> Option<(&str, &gateway_upstream::ResponseMetadata)> {
+        let (id, metadata) = self.latest_global.as_ref()?;
+        if is_warmup
+            || body.contains_key("previous_response_id")
+            || ws_input_contains_prior_assistant_turn(&normalize_ws_responses_input(
+                body.get("input"),
+            ))
+        {
+            return None;
+        }
+        Some((id, metadata))
+    }
+
+    pub(crate) fn latest(&self) -> Option<&WsReplaySnapshot> {
+        if self.latest_global.is_some() {
+            return None;
+        }
+        self.items.get(self.order.back()?)
     }
 
     /// Expands `body` using either explicit `previous_response_id` (400 if unknown on this
@@ -696,6 +718,7 @@ impl WsConnectionReplay {
         &self,
         body: &mut serde_json::Map<String, serde_json::Value>,
         is_warmup: bool,
+        authorize: impl FnOnce(&gateway_upstream::ResponseMetadata) -> Result<(), serde_json::Value>,
     ) -> Result<Option<String>, serde_json::Value> {
         let explicit_prev_key = body.contains_key("previous_response_id");
         let explicit_prev_id = body
@@ -706,8 +729,9 @@ impl WsConnectionReplay {
             .map(str::to_owned);
         if let Some(prev_id) = explicit_prev_id {
             let snap = self.resolve_explicit(&prev_id)?;
+            authorize(&snap.metadata)?;
             let chain_sid = snap.ws_chain_session_id.clone();
-            expand_ws_previous_response(body, &snap, snap.is_warmup);
+            expand_ws_previous_response(body, snap, snap.is_warmup);
             return Ok(chain_sid);
         }
         if !explicit_prev_key && !is_warmup {
@@ -735,14 +759,27 @@ impl WsConnectionReplay {
                     && incoming_input.starts_with(&prev_input))
                     || ws_input_contains_prior_assistant_turn(&incoming_input);
                 if !already_full {
+                    authorize(&last_snap.metadata)?;
                     let chain_sid = last_snap.ws_chain_session_id.clone();
-                    expand_ws_previous_response(body, &last_snap, true);
+                    expand_ws_previous_response(body, last_snap, true);
                     return Ok(chain_sid);
                 }
             }
         }
         Ok(None)
     }
+}
+
+pub(super) fn ws_previous_not_found() -> serde_json::Value {
+    ws_error_frame_value(
+        400,
+        "invalid_request_error",
+        "previous_response_not_found",
+        "Cannot resume previous_response_id; resend the full input history without it",
+        None,
+        None,
+        None,
+    )
 }
 
 #[derive(Default)]

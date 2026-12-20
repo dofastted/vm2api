@@ -89,6 +89,7 @@
    "scripts/ci/",
    "scripts/fetch-artifact-grant.mjs",
    "scripts/fetch-payload.mjs",
+   "scripts/perf/pg-redis-inheritance/",
    "scripts/run-isolated-tests.mjs",
    "scripts/rust-cache-gc.sh",
    "scripts/sync-agy-acp-spec.mjs",
@@ -357,7 +358,9 @@
     "api_key_pool_bindings",
     "api_keys",
     "auth_cache_invalidation_outbox",
+    "billing_applied_ops",
     "groups",
+    "image_billing_holds",
     "users"
    ],
    "node_paths": [
@@ -474,6 +477,7 @@
     "oauth"
    ],
    "tables": [
+    "codex_slot_revision",
     "codex_slot_runtime",
     "credential_lifecycle_events",
     "credential_lifecycles"

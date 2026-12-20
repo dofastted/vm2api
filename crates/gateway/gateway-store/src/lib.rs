@@ -1,6 +1,7 @@
 pub mod afo;
 pub mod auth;
 pub mod cache;
+pub mod codex_grant;
 pub mod config;
 pub mod crypto;
 pub mod db;
@@ -113,8 +114,14 @@ impl GatewayStore {
             Some(db.clone()),
             Some(Arc::clone(&cache)),
         )?;
-        let risk =
-            RiskSnapshotStore::new(db.clone(), Arc::clone(&cache), RiskStoreConfig::default());
+        let risk = RiskSnapshotStore::new(
+            db.clone(),
+            Arc::clone(&cache),
+            RiskStoreConfig {
+                distill_rules_root: Some(config.project_root.clone()),
+                ..RiskStoreConfig::default()
+            },
+        );
         let observability = GatewayObservabilityStore::new(
             db.clone(),
             Some(Arc::clone(&cache)),

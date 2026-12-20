@@ -157,6 +157,12 @@ impl SchedulerEngine {
         explain: Option<&mut DecisionExplain>,
         now: u64,
     ) -> Option<ReservedSlot> {
+        if req.api_key_scope.image_model_ids.is_some()
+            && (snap.config_version() != self.config_snapshot().config_version()
+                || !admission::request_matches_static_node(pool, member, node, req))
+        {
+            return None;
+        }
         let is_admin_pin =
             req.is_admin_diagnostic && req.pin_node_key.as_deref().is_some_and(|k| !k.is_empty());
         let cap = &node.capacity;
@@ -299,6 +305,9 @@ impl SchedulerEngine {
                         || !st.active_hours_ok
                         || !st.proxy_ready
                         || !st.effective_crag_license_ok()
+                        || (node.node_type == NodeType::CodexVm
+                            && st.openai_degraded_restricted
+                            && !admission::openai_degraded_request_exempt(req, node))
                         || st.transient_ban_blocks_dispatch(now)
                         || (st.host_memory_pressure && !continuing)
                         || (st.new_sessions_blocked && !continuing_known_session)

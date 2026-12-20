@@ -38,6 +38,7 @@ import {
   syncGeminiEnvironment,
   useGeminiBusy,
   useGeminiMutation,
+  useGeminiWrite,
 } from './gemini-operations'
 import { useGeminiTestChat } from './use-gemini-test-chat'
 
@@ -156,8 +157,10 @@ function ErrorMessage({ error }: { error: GeminiError }) {
 
 export function GeminiTestPanel({
   environment,
+  blocked = false,
 }: {
   environment: GeminiEnvironment
+  blocked?: boolean
 }) {
   const client = useQueryClient()
   const busy = useGeminiBusy()
@@ -168,7 +171,8 @@ export function GeminiTestPanel({
   const [effort, setEffort] = useState('')
   const [prompt, setPrompt] = useState(DEFAULT_GEMINI_TEST_PROMPT)
   const resource = geminiResource(environment.id)
-  const test = useGeminiTestChat(resource)
+  const begin = useGeminiWrite()
+  const test = useGeminiTestChat(resource, begin)
   const isOAuth = environment.auth_method === 'oauth'
   const eligibilityNotice = geminiEligibilityNotice(
     environment.account,
@@ -184,7 +188,9 @@ export function GeminiTestPanel({
         ? '已导入 OAuth 凭据，仍需在「账号」完成官方 Google 授权后再测试。'
         : !environment.proxy_id || environment.proxy_ready === false
           ? '请在「代理」绑定可用的 SOCKS5 / HTTP 代理。'
-          : null
+          : blocked
+            ? '当前环境暂不可测试，请检查宿主与授权状态。'
+            : null
   const licenseBlocked =
     !unavailable &&
     isOAuth &&
@@ -193,6 +199,7 @@ export function GeminiTestPanel({
       ? '请先在「账号」绑定 CRAGGemini 订阅授权名额，再发起 OAuth 测试对话。'
       : null
   const pull = useGeminiMutation({
+    write: '拉取模型',
     mutationFn: () =>
       api<GeminiEnvironment>(`${resource}/models`, { method: 'POST' }),
     onSuccess: (updated) => syncGeminiEnvironment(client, updated),
@@ -231,7 +238,7 @@ export function GeminiTestPanel({
   const trimmedPrompt = prompt.trim()
   const promptBytes = promptEncoder.encode(trimmedPrompt).length
   const promptTooLong = promptBytes > MAX_PROMPT_BYTES
-  const inputDisabled = busy || !!unavailable
+  const inputDisabled = busy || test.running || !!unavailable
   const startDisabled =
     inputDisabled ||
     Boolean(licenseBlocked) ||

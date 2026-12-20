@@ -1,4 +1,4 @@
-import { useId, useState } from 'react'
+import { useEffect, useId, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { api } from '@/lib/api'
 import { Button } from '@/components/ui/button'
@@ -12,11 +12,13 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { Field } from '@/features/vm/detail-section-primitives'
+import { VmDialogActions } from '@/features/vm/vm-dialog-actions'
 import type { GeminiEnvironment } from './gemini-environments'
 import {
   GEMINI_INVENTORY_KEY,
   geminiError,
   geminiProxyAddress,
+  type GeminiProxy,
   geminiProxyHasSeat,
   geminiProxyOptionLabel,
   geminiProxyOptions,
@@ -30,6 +32,25 @@ import {
 } from './gemini-operations'
 
 type Probe = { ok: boolean; latency_ms: number | null; code?: string }
+
+export function GeminiProxyBindingStatus({
+  environment,
+  bound,
+}: {
+  environment: GeminiEnvironment
+  bound?: GeminiProxy
+}) {
+  if (
+    environment.proxy_ready === false ||
+    (bound &&
+      !isGeminiProxy(bound, {
+        ownerUserId: environment.owner_user_id,
+        allowFail: true,
+      }))
+  )
+    return '不可用'
+  return environment.proxy_ready === true ? '可用' : '未确认'
+}
 
 export function GeminiProxyPanel({
   environment,
@@ -50,6 +71,7 @@ export function GeminiProxyPanel({
   const pool = proxies.data?.proxies ?? []
   const boundId = environment.proxy_id
   const envOwnerId = environment.owner_user_id ?? null
+  useEffect(() => setSelection(''), [boundId, envOwnerId])
   const bound = pool.find((proxy) => proxy.id === boundId)
   const eligible = pool.filter(
     (proxy) =>
@@ -60,6 +82,7 @@ export function GeminiProxyPanel({
   )
   const selected = candidates.find((proxy) => proxy.id === selection)
   const probe = useGeminiMutation({
+    write: '探测绑定代理',
     mutationFn: (proxyId: string) =>
       api<Probe>(`${resource}/proxy/probe`, { method: 'POST' }).then(
         (result) => ({
@@ -71,6 +94,7 @@ export function GeminiProxyPanel({
       client.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY }),
   })
   const rebind = useGeminiMutation({
+    write: '更换代理',
     mutationFn: (proxyId: string) =>
       api<GeminiEnvironment>(`${resource}/proxy`, {
         method: 'PUT',
@@ -123,16 +147,10 @@ export function GeminiProxyPanel({
             ) : null}
             {boundId ? (
               <Field label='绑定状态'>
-                {environment.proxy_ready === false ||
-                (bound &&
-                  !isGeminiProxy(bound, {
-                    ownerUserId: envOwnerId,
-                    allowFail: true,
-                  }))
-                  ? '不可用'
-                  : environment.proxy_ready === true
-                    ? '可用'
-                    : '未确认'}
+                <GeminiProxyBindingStatus
+                  environment={environment}
+                  bound={bound}
+                />
               </Field>
             ) : null}
           </div>
@@ -202,20 +220,21 @@ export function GeminiProxyPanel({
                 : '没有其他符合条件的 SOCKS5 / HTTP 代理（支持 IPv4 或域名，不支持 IPv6 / HTTPS）。'}
             </p>
           ) : null}
-          <Button
-            type='button'
-            size='sm'
-            loading={rebind.isPending}
-            disabled={busy || proxies.isError || !selected}
-            onClick={() => {
-              if (selected) {
-                probe.reset()
-                rebind.mutate(selected.id)
-              }
-            }}
-          >
-            更换代理
-          </Button>
+          <VmDialogActions pending={rebind.isPending || probe.isPending}>
+            <Button
+              type='button'
+              loading={rebind.isPending}
+              disabled={busy || proxies.isError || !selected}
+              onClick={() => {
+                if (selected) {
+                  probe.reset()
+                  rebind.mutate(selected.id)
+                }
+              }}
+            >
+              更换代理
+            </Button>
+          </VmDialogActions>
           {bindError ? (
             <p role='alert' className='text-sm text-destructive'>
               {bindError.message}
@@ -223,7 +242,7 @@ export function GeminiProxyPanel({
             </p>
           ) : rebind.isSuccess && rebind.data.proxy_id === boundId ? (
             <p role='status' className='text-sm'>
-              代理已更换。请在「测试」重新拉取模型。
+              代理已更换。请在「测试连接」重新拉取模型。
             </p>
           ) : null}
         </CardContent>

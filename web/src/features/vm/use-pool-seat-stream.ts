@@ -46,7 +46,7 @@ export function mergeQuotaVm(vm: Vm, changes: Record<string, QuotaDelta>): Vm {
 
 const RETRY_MS = 5000
 
-type SseFrame = { event: string; data: string }
+export type SseFrame = { event: string; data: string; id?: string }
 
 /** 解析 `text/event-stream` 缓冲区；返回完整帧与未结束的尾部。 */
 export function parseSseFrames(buffer: string): {
@@ -58,6 +58,7 @@ export function parseSseFrames(buffer: string): {
   const frames: SseFrame[] = []
   for (const block of blocks) {
     let event = 'message'
+    let id: string | undefined
     const data: string[] = []
     for (const line of block.split('\n')) {
       if (!line || line.startsWith(':')) continue
@@ -66,8 +67,15 @@ export function parseSseFrames(buffer: string): {
       const value = colon < 0 ? '' : line.slice(colon + 1).replace(/^ /, '')
       if (field === 'event') event = value
       else if (field === 'data') data.push(value)
+      else if (field === 'id' && !value.includes('\0')) id = value
     }
-    if (data.length) frames.push({ event, data: data.join('\n') })
+    if (data.length) {
+      frames.push(
+        id !== undefined
+          ? { event, data: data.join('\n'), id }
+          : { event, data: data.join('\n') }
+      )
+    }
   }
   return { frames, rest }
 }

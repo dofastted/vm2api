@@ -616,6 +616,18 @@ impl VmsRepo {
         .collect())
     }
 
+    /// Candidates only: the mirror can lag behind an ownership change on disk.
+    pub async fn ids_by_owner(&self, owner: &str) -> Result<Vec<String>> {
+        let c = self.store.db().hot().await?;
+        Ok(
+            c.query("SELECT id FROM vms WHERE owner_user_id = $1", &[&owner])
+                .await?
+                .iter()
+                .map(|row| row.get(0))
+                .collect(),
+        )
+    }
+
     pub async fn ids(&self) -> Result<Vec<String>> {
         let c = self.store.db().hot().await?;
         Ok(c.query("SELECT id FROM vms ORDER BY id", &[])

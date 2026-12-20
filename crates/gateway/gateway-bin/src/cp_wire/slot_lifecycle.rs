@@ -4767,7 +4767,7 @@ mod tests {
                 .delete_key_and_archive_pg(&store, kid)
                 .await
                 .expect_err("forced refresh failure must surface as Err");
-            assert!(del_err.contains("forced_refresh_failure"));
+            assert!(del_err.to_string().contains("forced_refresh_failure"));
             {
                 let got = seen_prefixes.lock();
                 assert!(

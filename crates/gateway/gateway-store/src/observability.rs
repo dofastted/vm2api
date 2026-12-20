@@ -719,6 +719,28 @@ pub fn canonical_gemini_usage_account_id(raw_slot_id: &str, account_id: &str) ->
     acct.to_owned()
 }
 
+/// Canonicalize OpenAI/Codex `usage_account_id` (`codex-slot.mjs:52` `openaiUsageAccountId` /
+/// `handle-codex.mjs:778` `resolveCodexAccountIdentity`):
+/// - Already prefixed `openai:...` -> preserve verbatim;
+/// - Non-empty account identifier distinct from `raw_slot_id` -> `openai:email:<lower>` if it
+///   looks like an email, otherwise `openai:<acct>`;
+/// - Missing or equal to `raw_slot_id` -> empty string so `LIFETIME_ACCOUNT_SQL` does not record
+///   a bare slot ID (`vm-XX`) as a lifetime account identity.
+pub fn canonical_openai_usage_account_id(raw_slot_id: &str, account_id: &str) -> String {
+    let slot = raw_slot_id.trim();
+    let acct = account_id.trim();
+    if acct.starts_with("openai:") {
+        return acct.to_owned();
+    }
+    if !acct.is_empty() && acct != slot {
+        if acct.contains('@') {
+            return format!("openai:email:{}", acct.to_ascii_lowercase());
+        }
+        return format!("openai:{acct}");
+    }
+    String::new()
+}
+
 /// Canonicalize `slot_id`: Claude/Codex use raw `vm_id`, Gemini uses `gemini:<raw_id>`.
 pub fn canonical_lifecycle_slot_id(slot_id: &str, provider: &str) -> String {
     let trimmed = slot_id.trim();
@@ -770,13 +792,20 @@ fn classify_status_buckets(code: u16) -> (i64, i64, i64, i64, i64) {
 }
 
 fn derive_fallback_credential_key(d: &CoalescedSlotDelta) -> String {
-    if let Some(ck) = clean_opt_str(d.credential_key.as_deref()) {
-        return ck;
-    }
     let raw_slot = d
         .slot_id
         .strip_prefix("gemini:")
         .unwrap_or(d.slot_id.as_str());
+    if let Some(ck) = clean_opt_str(d.credential_key.as_deref()) {
+        if d.provider == "openai" && !ck.starts_with("openai:") {
+            let normalized = canonical_openai_usage_account_id(raw_slot, &ck);
+            if !normalized.is_empty() {
+                return normalized;
+            }
+        } else {
+            return ck;
+        }
+    }
     if d.provider == "gemini" {
         return canonical_gemini_usage_account_id(raw_slot, d.account_id.as_deref().unwrap_or(""));
     }
@@ -2086,7 +2115,19 @@ pub fn format_live_recent_from_usage_log(
     row: &UsageLogRow,
     completed_at_ms: u64,
 ) -> LiveRecentEntry {
-    let (request_id, completed_at_ms, summary) = live_recent_row(row, completed_at_ms);
+    format_live_recent_from_usage_log_with_mode(row, completed_at_ms, false)
+}
+
+/// Variant of [`format_live_recent_from_usage_log`] that explicitly marks non-persisted
+/// (`record_live_recent`) entries with `"_live_recent_only": true` so SSE recheck fallbacks never
+/// emit fake terminal frames for normal PG-bound rows.
+pub fn format_live_recent_from_usage_log_with_mode(
+    row: &UsageLogRow,
+    completed_at_ms: u64,
+    live_recent_only: bool,
+) -> LiveRecentEntry {
+    let (request_id, completed_at_ms, summary) =
+        live_recent_row_with_mode(row, completed_at_ms, live_recent_only);
     LiveRecentEntry {
         request_id,
         completed_at_ms,
@@ -2097,6 +2138,14 @@ pub fn format_live_recent_from_usage_log(
 pub(crate) fn live_recent_row(
     row: &UsageLogRow,
     completed_at_ms: u64,
+) -> (String, u64, Map<String, Value>) {
+    live_recent_row_with_mode(row, completed_at_ms, false)
+}
+
+pub(crate) fn live_recent_row_with_mode(
+    row: &UsageLogRow,
+    completed_at_ms: u64,
+    live_recent_only: bool,
 ) -> (String, u64, Map<String, Value>) {
     let req_id = if row.request_id.trim().is_empty() {
         row.id.clone()
@@ -2113,6 +2162,10 @@ pub(crate) fn live_recent_row(
     } else {
         current_time_ms()
     };
+    let started_ms = match row.duration_ms.filter(|&d| d >= 0) {
+        Some(d) => completed_ms.saturating_sub(d as u64),
+        None => completed_ms,
+    };
     let created_iso = if row.created_at.trim().is_empty() {
         ms_to_iso(completed_ms)
     } else {
@@ -2122,8 +2175,12 @@ pub(crate) fn live_recent_row(
     let mut m = Map::with_capacity(64);
     m.insert("request_id".to_string(), Value::String(req_id.clone()));
     m.insert("in_flight".to_string(), Value::Bool(false));
+    if live_recent_only {
+        m.insert("_live_recent_only".to_string(), Value::Bool(true));
+    }
     m.insert("id".to_string(), Value::String(row_id));
     m.insert("created_at".to_string(), Value::String(created_iso));
+    m.insert("started_at".to_string(), json!(started_ms));
     m.insert("completed_at".to_string(), json!(completed_ms));
 
     insert_opt(&mut m, "log_mode", row.log_mode.as_deref());
@@ -2772,6 +2829,66 @@ mod tests {
         assert_eq!(
             canonical_gemini_usage_account_id("celly131417", "gemini:email:already@ok.test"),
             "gemini:email:already@ok.test"
+        );
+    }
+
+    #[test]
+    fn canonical_openai_ids_and_lifecycle_fallback_enforce_openai_prefix() {
+        assert_eq!(
+            canonical_openai_usage_account_id("vm-09", "acct-uuid-9"),
+            "openai:acct-uuid-9"
+        );
+        assert_eq!(
+            canonical_openai_usage_account_id("vm-09", "openai:acct-uuid-9"),
+            "openai:acct-uuid-9"
+        );
+        assert_eq!(
+            canonical_openai_usage_account_id("vm-09", "User@Example.COM"),
+            "openai:email:user@example.com"
+        );
+        assert_eq!(canonical_openai_usage_account_id("vm-09", "vm-09"), "");
+        assert_eq!(canonical_openai_usage_account_id("vm-09", ""), "");
+
+        // Legacy unprefixed credential_key on OpenAI rows normalizes to `openai:<acct>`, while a
+        // bare slot id falls back to `openai:slot:<slot>` instead of polluting with `vm-09`.
+        let mut by_slot = BTreeMap::new();
+        let row_raw = UsageLogRow {
+            vm_id: Some("vm-09".to_owned()),
+            via: Some("codex-kernel".to_owned()),
+            account_id: Some("acct-uuid-9".to_owned()),
+            final_account_id: Some("acct-uuid-9".to_owned()),
+            usage_account_id: Some("acct-uuid-9".to_owned()),
+            status: Some(200),
+            ..UsageLogRow::default()
+        };
+        merge_raw_delta_into_map(
+            &mut by_slot,
+            CredentialLifecycleDelta::from_usage_log(&row_raw).unwrap(),
+            16,
+        );
+        assert_eq!(
+            derive_fallback_credential_key(&by_slot["vm-09"]),
+            "openai:acct-uuid-9"
+        );
+
+        let mut by_slot_vm = BTreeMap::new();
+        let row_vm = UsageLogRow {
+            vm_id: Some("vm-09".to_owned()),
+            via: Some("codex-kernel".to_owned()),
+            account_id: Some("vm-09".to_owned()),
+            final_account_id: Some("vm-09".to_owned()),
+            usage_account_id: Some("vm-09".to_owned()),
+            status: Some(200),
+            ..UsageLogRow::default()
+        };
+        merge_raw_delta_into_map(
+            &mut by_slot_vm,
+            CredentialLifecycleDelta::from_usage_log(&row_vm).unwrap(),
+            16,
+        );
+        assert_eq!(
+            derive_fallback_credential_key(&by_slot_vm["vm-09"]),
+            "openai:slot:vm-09"
         );
     }
 

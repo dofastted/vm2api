@@ -413,6 +413,70 @@ impl SessionService {
         }))
     }
 
+    /// Read-only session verification for background/long-lived streams (e.g. SSE re-checks).
+    /// Unlike [`Self::verify`], this NEVER performs sliding renewal, NEVER writes/prunes PG, and
+    /// NEVER mutates `neg_cache` or `fallback`.
+    pub async fn verify_readonly(&self, token: &str, now: i64) -> Option<SessionEntry> {
+        self.verify_readonly_with_subject(token, now)
+            .await
+            .map(|v| v.session)
+    }
+
+    /// Read-only counterpart of [`Self::verify_with_subject`]: reuses the backend's single-query
+    /// `read_with_subject` LEFT JOIN to return both [`SessionEntry`] and [`SessionUserLookup`]
+    /// without sliding renewal, PG writes/prunes, or cache mutation.
+    pub async fn verify_readonly_with_subject(
+        &self,
+        token: &str,
+        now: i64,
+    ) -> Option<VerifiedSession> {
+        if !token.starts_with(PANEL_TOKEN_PREFIX) {
+            return None;
+        }
+        if token.starts_with(STATELESS_PANEL_TOKEN_PREFIX) {
+            // Stateless verification only reads the sharing secret and revocation cutoff.
+            return self.verify_with_subject(token, now).await.ok().flatten();
+        }
+        let hash = panel_session_key(token);
+        if self
+            .neg_cache
+            .lock()
+            .get(&hash)
+            .copied()
+            .is_some_and(|exp| now < exp)
+        {
+            return None;
+        }
+        let (mut entry, mut subject) = match self.backend.read_with_subject(&hash).await {
+            Ok(Some(sws)) => {
+                if now > sws.session.exp_ms {
+                    return None;
+                }
+                (Some(from_row(sws.session)), sws.subject)
+            }
+            Ok(None) => (None, SessionUserLookup::NotLoaded),
+            Err(e) => {
+                tracing::warn!(error = %e, "panel session pg read degraded (readonly)");
+                (None, SessionUserLookup::NotLoaded)
+            }
+        };
+        if entry.is_none() {
+            entry = self
+                .fallback
+                .lock()
+                .get(&hash)
+                .cloned()
+                .filter(|e| now <= e.exp);
+            subject = SessionUserLookup::NotLoaded;
+        }
+        let mut entry = entry?;
+        self.resolve_role(&mut entry, &subject).await;
+        Some(VerifiedSession {
+            session: entry,
+            subject,
+        })
+    }
+
     async fn revoke_hash(&self, hash: &str, _known_user: Option<&str>) -> bool {
         match self.backend.delete(hash).await {
             Ok(user) => user.is_some(),

@@ -22,9 +22,10 @@ import { execFileSync } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+import { nativeCragArch } from '../admin/artifact-grant.mjs'
 import { decodeLicenseBytes } from './crag-license.mjs'
 import { CRAG_CLAUDE_SEMVER_RE, CRAG_CLAUDE_VERSION } from './slot-engine.mjs'
-import { validateReadOnlyNoFollowPath } from './custom-os-runtime.mjs'
+import { checkSharedStorePath, validateReadOnlyNoFollowPath } from './custom-os-runtime.mjs'
 
 export const INITIAL_CLAUDE_VERSION = CRAG_CLAUDE_VERSION // '2.1.321'
 export const MAX_SUPPORTED_GLIBC = Object.freeze([2, 41])
@@ -51,9 +52,12 @@ export function storePaths(storeRoot) {
   }
 }
 
-export function ensureStoreLayout(storeRoot) {
+export function ensureStoreLayout(storeRoot, version = '') {
   const p = storePaths(storeRoot)
-  for (const dir of [p.root, p.claudeDir, p.versionsDir, p.stagingDir, p.locksDir, p.profilesDir, p.manifestsDir]) {
+  const dirs = [p.root, p.claudeDir, p.versionsDir, p.stagingDir, p.locksDir, p.profilesDir, p.manifestsDir]
+  for (const dir of dirs) checkSharedStorePath(p.root, path.relative(p.root, dir).split(path.sep))
+  if (version) checkSharedStorePath(p.root, ['claude', 'versions', version], 'claude')
+  for (const dir of dirs) {
     fs.mkdirSync(dir, { recursive: true, mode: 0o755 })
   }
   return p
@@ -84,7 +88,7 @@ function parseGlibcStrings(text) {
 
 export function inspectElfAndGlibc(
   binaryPath,
-  { arch = 'amd64', maxGlibc = MAX_SUPPORTED_GLIBC, inspectGlibc = null } = {},
+  { arch = nativeCragArch, maxGlibc = MAX_SUPPORTED_GLIBC, inspectGlibc = null } = {},
 ) {
   let bytes
   try {
@@ -175,7 +179,7 @@ export function inspectElfAndGlibc(
 
 export function verifyOfficialClaudeLightManifest(
   manifest,
-  { issuerPublicKeyPem, expectedIssuerPublicKeyId = null, expectedArch = 'amd64' } = {},
+  { issuerPublicKeyPem, expectedIssuerPublicKeyId = null, expectedArch = nativeCragArch } = {},
 ) {
   if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
     return { ok: false, code: 'manifest_invalid', error: 'official Claude light manifest must be an object' }
@@ -453,7 +457,7 @@ export function atomicSwitchCurrent(storeRoot, nextVersion) {
   if (!CRAG_CLAUDE_SEMVER_RE.test(String(nextVersion || ''))) {
     return { ok: false, code: 'invalid_version', error: `invalid version: ${nextVersion}` }
   }
-  const p = ensureStoreLayout(storeRoot)
+  const p = ensureStoreLayout(storeRoot, nextVersion)
   const targetRel = `versions/${nextVersion}/claude`
   const targetAbs = path.join(p.claudeDir, targetRel)
   if (!fs.existsSync(targetAbs)) {
@@ -491,7 +495,9 @@ export function pruneUnusedVersions(
   { retainCount = DEFAULT_RETAIN_VERSIONS, isProcessAlive = defaultIsProcessAlive } = {},
 ) {
   const p = storePaths(storeRoot)
+  checkSharedStorePath(p.root, ['claude', 'versions'])
   if (!fs.existsSync(p.versionsDir)) return { removed: [], kept: [] }
+  checkSharedStorePath(p.root, ['claude', 'locks'])
 
   const currentVer = readSymlinkVersion(p.currentLink)
   const previousVer = readSymlinkVersion(p.previousLink)
@@ -529,12 +535,9 @@ export function pruneUnusedVersions(
       kept.push(item.version)
       continue
     }
+    checkSharedStorePath(p.root, ['claude', 'versions', item.version])
     try {
-      // Restore write bit temporarily on the retired version directory/file so rm succeeds cleanly.
-      const binPath = path.join(item.dirPath, 'claude')
-      if (process.platform !== 'win32' && fs.existsSync(binPath)) {
-        fs.chmodSync(binPath, 0o600)
-      }
+      // Unlink needs a writable directory. Never change the executable's mode through an alias.
       fs.rmSync(item.dirPath, { recursive: true, force: true })
       removed.push(item.version)
     } catch {
@@ -572,11 +575,10 @@ export function seedInitialClaudeVersion({
   manifest,
   issuerPublicKeyPem,
   expectedIssuerPublicKeyId = null,
-  arch = 'amd64',
+  arch = nativeCragArch,
   wireProfile = null,
   inspectGlibc = null,
 } = {}) {
-  const p = ensureStoreLayout(storeRoot)
   const manifestCheck = verifyOfficialClaudeLightManifest(
     { ...manifest, version: manifest?.version || version, arch: manifest?.arch || arch },
     { issuerPublicKeyPem, expectedIssuerPublicKeyId, expectedArch: arch },
@@ -593,6 +595,7 @@ export function seedInitialClaudeVersion({
     }
   }
 
+  const p = ensureStoreLayout(storeRoot, manifestCheck.version)
   const destBin = path.join(p.versionsDir, manifestCheck.version, 'claude')
   installBinaryReadOnly(sourceBinaryPath, destBin)
   writeJsonAtomic(
@@ -635,7 +638,7 @@ export async function upgradeClaudeStore({
   manifest,
   issuerPublicKeyPem,
   expectedIssuerPublicKeyId = null,
-  arch = 'amd64',
+  arch = nativeCragArch,
   runShadowProbe,
   maxIdlePssMib = DEFAULT_MAX_IDLE_PSS_MIB,
   workerReadyTimeoutMs = DEFAULT_WORKER_READY_TIMEOUT_MS,
@@ -651,7 +654,6 @@ export async function upgradeClaudeStore({
     }
   }
 
-  const p = ensureStoreLayout(storeRoot)
   const manifestCheck = verifyOfficialClaudeLightManifest(manifest, {
     issuerPublicKeyPem,
     expectedIssuerPublicKeyId,
@@ -659,6 +661,7 @@ export async function upgradeClaudeStore({
   })
   if (!manifestCheck.ok) return manifestCheck
 
+  const p = ensureStoreLayout(storeRoot, manifestCheck.version)
   const stageDir = fs.mkdtempSync(path.join(p.stagingDir, `${manifestCheck.version}-`))
   const stagedBin = path.join(stageDir, 'claude')
   try {
@@ -701,6 +704,7 @@ export async function upgradeClaudeStore({
     if (!gateCheck.ok) return gateCheck
 
     // All 4 shadow gates passed: promote binary, read-only WireProfile cache, and signed manifest.
+    checkSharedStorePath(p.root, ['claude', 'versions', manifestCheck.version], 'claude')
     const destBin = path.join(p.versionsDir, manifestCheck.version, 'claude')
     installBinaryReadOnly(stagedBin, destBin)
 

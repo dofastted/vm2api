@@ -798,7 +798,8 @@ impl AfoKeyMetaStore {
         &self,
         store: &vm2_store::Store,
         key_id: &str,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, vm2_store::StoreError> {
+        use vm2_store::StoreError;
         let id = key_id.trim();
         if id.is_empty() {
             return Ok(false);
@@ -806,30 +807,24 @@ impl AfoKeyMetaStore {
         let now = now_iso();
         let deleted = {
             let _g = self.lock.lock().await;
-            let mut conn = store
-                .db()
-                .heavy()
-                .await
-                .map_err(|e| format!("afo delete_key db connect failed: {e}"))?;
-            let tx = conn
-                .transaction()
-                .await
-                .map_err(|e| format!("afo delete_key begin tx failed: {e}"))?;
+            let mut conn = store.db().heavy().await?;
+            let tx = conn.transaction().await?;
+            store.api_keys().lock_and_check_image_idle(&tx, id).await?;
             let n = tx
                 .execute("DELETE FROM api_keys WHERE id = $1", &[&id])
-                .await
-                .map_err(|e| format!("delete api_keys failed: {e}"))?;
+                .await?;
             if n == 0 {
                 let _ = tx.rollback().await;
                 return Ok(false);
             }
-            let _ = tx
-                .execute(
-                    "DELETE FROM api_key_pool_bindings WHERE api_key_id = $1",
-                    &[&id],
-                )
-                .await;
-            let (mut active, mut arch) = pg_load_locked_maps(&tx).await?;
+            tx.execute(
+                "DELETE FROM api_key_pool_bindings WHERE api_key_id = $1",
+                &[&id],
+            )
+            .await?;
+            let (mut active, mut arch) = pg_load_locked_maps(&tx)
+                .await
+                .map_err(StoreError::Invalid)?;
             if let Some(raw) = active.remove(id) {
                 if let Some(mut normalized) = sanitize_stored_meta(Some(&raw)) {
                     if let Some(m) = normalized.as_object_mut() {
@@ -837,17 +832,21 @@ impl AfoKeyMetaStore {
                     }
                     arch.insert(id.to_owned(), normalized);
                     arch = trim_archive_map(arch);
-                    pg_upsert_setting_tx(&tx, AFO_KEY_META_ARCHIVE_KEY, &arch, &now).await?;
+                    pg_upsert_setting_tx(&tx, AFO_KEY_META_ARCHIVE_KEY, &arch, &now)
+                        .await
+                        .map_err(StoreError::Invalid)?;
                 }
-                pg_upsert_setting_tx(&tx, AFO_KEY_META_KEY, &active, &now).await?;
+                pg_upsert_setting_tx(&tx, AFO_KEY_META_KEY, &active, &now)
+                    .await
+                    .map_err(StoreError::Invalid)?;
             }
-            tx.commit()
-                .await
-                .map_err(|e| format!("afo delete_key commit failed: {e}"))?;
+            tx.commit().await?;
             true
         };
         if deleted {
-            self.finish_pg_mutation(store, true).await?;
+            self.finish_pg_mutation(store, true)
+                .await
+                .map_err(StoreError::Invalid)?;
         }
         Ok(deleted)
     }

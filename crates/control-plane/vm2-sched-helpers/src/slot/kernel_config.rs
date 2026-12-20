@@ -123,6 +123,24 @@ fn is_package_pointer(value: &str, arch: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b) || b == b'-')
 }
 
+pub fn slot_crag_arch(vm: &JsValue, env: &SlotEnv, process_arch: &str) -> &'static str {
+    let arch_raw = first_truthy([
+        get(vm.get("runtime"), "arch"),
+        vm.get("node_arch"),
+        vm.get("arch"),
+    ])
+    .map(|v| js_trim(&v.to_js_string()).to_lowercase())
+    .unwrap_or_default();
+    let remote =
+        vm.get("node_id").is_some_and(JsValue::truthy) || crate::slot::kind::is_kvm_runtime(vm);
+    vm2_core::crag_target::slot_arch(
+        process_arch,
+        env.get_or_empty("DOCKER_DEFAULT_PLATFORM"),
+        &arch_raw,
+        remote,
+    )
+}
+
 /// `activeCragManifestForSlot(projectRoot, vm, homeDir)`. `process_arch` is
 /// Node's `process.arch` of the control plane (`arm64` / `x64`).
 pub fn active_crag_manifest_for_slot(
@@ -152,45 +170,26 @@ pub fn active_crag_manifest_for_slot(
         dirs.push(env_root);
     }
     if !project_root.is_empty() {
-        let arch_raw = first_truthy([
-            get(vm.get("runtime"), "arch"),
-            vm.get("node_arch"),
-            vm.get("arch"),
-        ])
-        .map(|v| js_trim(&v.to_js_string()).to_lowercase())
-        .unwrap_or_default();
-        let arch = match arch_raw.as_str() {
-            "arm64" | "aarch64" => "arm64",
-            "x64" | "x86_64" | "amd64" => "amd64",
-            _ if process_arch == "arm64" => "arm64",
-            _ => "amd64",
-        };
+        let arch = slot_crag_arch(vm, env, process_arch);
         let base = jspath::join(&[project_root, "share", "crag", "kernels", "v2"]);
-        let candidates: &[&str] = if arch == "amd64" {
-            &["amd64"]
-        } else {
-            &["arm64", "amd64"]
-        };
-        for cand in candidates {
-            let ptr = jspath::join(&[&base, &format!("current-{cand}.json")]);
-            if let Some(st) = fs.lstat(&ptr)
-                && st.is_file
-                && !st.is_symlink
-                && st.len <= 4096
-                && let Some(pkg) = fs
-                    .read_to_string(&ptr)
-                    .and_then(|t| jsjson::parse(&t).ok())
-                    .and_then(|v| {
-                        v.get("package")
-                            .and_then(JsValue::as_str)
-                            .map(str::to_string)
-                    })
-                && is_package_pointer(&pkg, cand)
-            {
-                dirs.push(jspath::join(&[&base, &pkg]));
-            }
-            dirs.push(jspath::join(&[&base, cand]));
+        let ptr = jspath::join(&[&base, &format!("current-{arch}.json")]);
+        if let Some(st) = fs.lstat(&ptr)
+            && st.is_file
+            && !st.is_symlink
+            && st.len <= 4096
+            && let Some(pkg) = fs
+                .read_to_string(&ptr)
+                .and_then(|t| jsjson::parse(&t).ok())
+                .and_then(|v| {
+                    v.get("package")
+                        .and_then(JsValue::as_str)
+                        .map(str::to_string)
+                })
+            && is_package_pointer(&pkg, arch)
+        {
+            dirs.push(jspath::join(&[&base, &pkg]));
         }
+        dirs.push(jspath::join(&[&base, arch]));
     }
     for dir in dirs {
         if let Some(m) = read_manifest_json_from_dir(fs, &dir)

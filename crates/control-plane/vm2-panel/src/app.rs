@@ -595,11 +595,12 @@ pub async fn gate(State(state): State<PanelState>, mut req: Request, next: Next)
     if let Some(ctx) = auth {
         req.extensions_mut().insert(ctx);
     }
-    // `panelStreams.add(res)` (server.mjs:2756-2763); the two stream handlers register themselves.
+    // `panelStreams.add(res)` (server.mjs:2756-2763); the dedicated stream handlers register themselves.
     let stream_ticket =
         (crate::sse::is_panel_stream_request(&path, headers.get("accept").unwrap_or(""))
             && path != "/api/panel/pool/stream"
-            && path != "/api/panel/scheduler/events")
+            && path != "/api/panel/scheduler/events"
+            && path != "/api/panel/usage-logs/stream")
             .then(|| state.streams.register());
     let mut res = next.run(req).await;
     if let Some(ticket) = stream_ticket {
@@ -675,6 +676,22 @@ pub async fn gate(State(state): State<PanelState>, mut req: Request, next: Next)
 
     let is_mutating = matches!(method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE");
     if res.status().as_u16() < 400 {
+        if method != "GET"
+            && (path == "/api/panel/logout"
+                || path.starts_with("/api/panel/users")
+                || path.starts_with("/api/panel/2fa"))
+        {
+            if let Some(u) = state.usage.as_ref() {
+                u.log_stream.bump_auth_revision();
+            }
+        }
+        if method != "GET"
+            && (path.starts_with("/api/panel/api-keys") || path.starts_with("/api/panel/keys"))
+        {
+            if let Some(u) = state.usage.as_ref() {
+                u.log_stream.notify_key_ownership_changed();
+            }
+        }
         let (plan, sync) = match mutation_plan(&method, &path) {
             Ok(p) => (p, should_sync_scheduler(&method, &path)),
             Err(_) => (None, false),

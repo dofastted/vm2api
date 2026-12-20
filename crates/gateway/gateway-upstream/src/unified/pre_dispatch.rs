@@ -50,6 +50,8 @@ pub(super) struct PreDispatchIngressState {
     pub(super) machine_id: Option<CompactString>,
     pub(super) inbound_body_json_arc: Option<Arc<Value>>,
     pub(super) caller_identity: Option<Arc<CcIdentity>>,
+    pub(super) previous_metadata: Option<super::ResponseMetadata>,
+    pub(super) has_raw_previous_id: bool,
     pub(super) effective_pre_session_id: Option<CompactString>,
     pub(super) effective_legacy_session_id: Option<CompactString>,
     pub(super) effective_client_session_id: Option<String>,
@@ -80,6 +82,7 @@ impl FailoverRunner {
         inbound_proto: WireProtocol,
         started_at: Instant,
         cancel_state: &mut ClientCancelDropState,
+        ws_replay: Option<super::ResponseMetadata>,
     ) -> Result<PreDispatchIngressOutcome, GatewayError> {
         // Step 1a: Lightweight zero-full-history `RoutingFacts` extraction. The `ParsedInbound`
         // envelope also owns the per-request JSON DOM / normalized-IR caches so every later
@@ -593,10 +596,47 @@ impl FailoverRunner {
             machine_id = identity.machine_id;
         }
 
+        // Verify the snapshot before restoring any part of the previous turn.
+        let (eff_body, outer_body) = gateway_proto::session_identity::unwrap_ws_response_envelope(
+            parsed_inbound.raw_json().unwrap_or(&Value::Null),
+        );
+        let previous_id = eff_body
+            .get("previous_response_id")
+            .or_else(|| outer_body.and_then(|o| o.get("previous_response_id")))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let has_raw_previous_id = previous_id.is_some();
+        let previous_metadata =
+            ws_replay.or_else(|| previous_id.and_then(|id| self.previous_responses().metadata(id)));
+        let codex_subscription =
+            model_family == ModelFamily::Openai && !prefer_virtual_api_pool && key_cat != "api";
+        let unpinned_miss = codex_subscription
+            && has_raw_previous_id
+            && previous_metadata.is_none()
+            && !panel_diagnostics
+            && ctx.api_key.allowed_vms.len() != 1;
+        if unpinned_miss
+            || previous_id.is_some_and(|id| {
+                id.starts_with(super::PreviousResponseStore::WS_WARMUP_PREFIX)
+                    && !self.previous_responses().contains_fresh(id)
+            })
+            || previous_metadata.as_ref().is_some_and(|meta| {
+                !meta.matches_owner(&ctx.api_key.id, |id| {
+                    self.fleet_store().get_vm(id)?.account_id.clone()
+                })
+            })
+        {
+            return Ok(PreDispatchIngressOutcome::ShortCircuit(
+                super::previous_response_not_found(inbound_proto),
+            ));
+        }
+
         // Step 1c1d: When global `health_probe.cache_default` is enabled, short-circuit probes
         // BEFORE client/protocol routing gates (`codex`, `gemini`, `blocked_client`, `claude_code_only`)
         // while preserving API key authz (`group_type`, `allowed_models`) and official-CC exclusions.
         if !panel_diagnostics
+            && previous_metadata.is_none()
             && hp_cfg.cache_default.enabled
             && hp_cfg.intercept_unofficial
             && ctx.api_key.allows_model(&facts.requested_model)
@@ -668,7 +708,7 @@ impl FailoverRunner {
         // Step 1c1e: Enforce `gpt_model_policy.image_tools` on Codex requests carrying an
         // `image_generation` / `image_gen` builtin tool (`handle-codex.mjs:456-464, 920-932`),
         // including continuation turns that omit `tools` and inherit them from `PreviousResponseStore`.
-        if model_family == ModelFamily::Openai && !prefer_virtual_api_pool && key_cat != "api" {
+        if codex_subscription {
             if let Some(raw_json) = parsed_inbound.raw_json().filter(|v| v.is_object()) {
                 let mut image_tool_models =
                     gateway_ir::collect_image_generation_tool_models(raw_json);
@@ -1131,7 +1171,7 @@ impl FailoverRunner {
         }
 
         // Step 1c2b: Fallback health-probe short-circuit for non-default paths.
-        if !panel_diagnostics {
+        if !panel_diagnostics && previous_metadata.is_none() {
             let official_traffic =
                 matches!(facts.client_origin, ClientOrigin::OfficialClaudeCode { .. })
                     .then_some(true);
@@ -1243,15 +1283,15 @@ impl FailoverRunner {
         let mut is_ephemeral_probe = sched_identity.is_ephemeral_probe;
         let mut has_stable_scheduler_session = sched_identity.has_stable_session;
         // Collapse `resp_1 -> resp_2 -> resp_3` `previous_response_id` chains back to the root session.
-        if effective_session_id_source.as_deref() == Some("explicit") {
-            if let Some(prev_id) = effective_pre_session_id
-                .as_deref()
-                .filter(|s| is_valid_previous_response_id(s))
-            {
-                if let Some(root_sid) = self.previous_responses().lookup_session_root(prev_id) {
-                    effective_pre_session_id = Some(root_sid);
-                }
-            }
+        if let Some(root_sid) = previous_metadata
+            .as_ref()
+            .and_then(|meta| meta.root_session_id.as_ref())
+            && (previous_id.is_none()
+                || (effective_session_id_source.as_deref() == Some("explicit")
+                    && previous_id == effective_pre_session_id.as_deref()
+                    && previous_id.is_some_and(is_valid_previous_response_id)))
+        {
+            effective_pre_session_id = Some(root_sid.clone());
         }
         // Resolve Gemini tool-continuation binding BEFORE `AcquireRequest` so tool-result
         // turns reuse the bound sticky `session_id` and stay on the same CRAGGemini account.
@@ -1348,6 +1388,8 @@ impl FailoverRunner {
                 machine_id,
                 inbound_body_json_arc,
                 caller_identity,
+                previous_metadata,
+                has_raw_previous_id,
                 effective_pre_session_id,
                 effective_legacy_session_id,
                 effective_client_session_id,
@@ -1683,6 +1725,8 @@ impl FailoverRunner {
     ) -> Result<UnifiedLoopPolicy<'a>, UnifiedExecutionOutcome> {
         let UnifiedLoopPolicyInput {
             ctx,
+            previous_metadata,
+            has_previous_response_id,
             parsed_inbound,
             facts,
             routing_snap,
@@ -1744,23 +1788,31 @@ impl FailoverRunner {
         } else {
             None
         };
-        let effective_node_cap = if pinned_node_key.is_some() || active_file_pin.is_some() {
+        let codex_response_owner = previous_metadata.and_then(|meta| meta.codex_owner.as_ref());
+        if let Some(owner) = codex_response_owner {
+            if model_family != ModelFamily::Openai
+                || active_file_pin
+                    .as_ref()
+                    .is_some_and(|key| key != owner.node_key)
+                || pinned_node_key
+                    .as_ref()
+                    .is_some_and(|key| key != owner.node_key)
+            {
+                return Err(super::previous_response_not_found(inbound_proto));
+            }
+        }
+        let codex_slot_pin =
+            active_file_pin.or_else(|| codex_response_owner.map(|owner| owner.node_key.clone()));
+        let effective_node_cap = if pinned_node_key.is_some() || codex_slot_pin.is_some() {
             1
         } else {
             account_cap.min(max_switches.saturating_add(1))
         };
-        let max_attempts = if pinned_node_key.is_some() || active_file_pin.is_some() {
+        let max_attempts = if pinned_node_key.is_some() || codex_slot_pin.is_some() {
             1
         } else {
             eff_cfg.max_total_attempts.max(1)
         };
-        let (eff_body, outer_body) =
-            gateway_proto::session_identity::unwrap_ws_response_envelope(inbound_body_json);
-        let has_previous_response_id = eff_body
-            .get("previous_response_id")
-            .or_else(|| outer_body.and_then(|o| o.get("previous_response_id")))
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty());
         let codex_skip_session_gate = model_family == ModelFamily::Openai
             && routing_snap
                 .raw
@@ -1913,11 +1965,10 @@ impl FailoverRunner {
             global_persona_preset,
             materialize_images_cfg,
             session_id,
-            active_file_pin,
+            codex_slot_pin,
             pinned_node_key,
             effective_node_cap,
             max_attempts,
-            has_previous_response_id,
             codex_skip_session_gate,
             derived_skip_session_gate,
             keep_pin_on_model_gate,
@@ -1993,6 +2044,8 @@ pub(super) enum PreDispatchGateOutcome {
 
 pub(super) struct UnifiedLoopPolicyInput<'a> {
     pub(super) ctx: &'a UnifiedRequestContext,
+    pub(super) previous_metadata: Option<&'a super::ResponseMetadata>,
+    pub(super) has_previous_response_id: bool,
     pub(super) parsed_inbound: &'a ParsedInbound,
     pub(super) facts: &'a gateway_ir::RoutingFacts,
     pub(super) routing_snap: &'a gateway_store::RoutingSnapshot,
@@ -2023,11 +2076,10 @@ pub(super) struct UnifiedLoopPolicy<'a> {
     pub(super) global_persona_preset: Option<String>,
     pub(super) materialize_images_cfg: bool,
     pub(super) session_id: CompactString,
-    pub(super) active_file_pin: Option<NodeKey>,
+    pub(super) codex_slot_pin: Option<NodeKey>,
     pub(super) pinned_node_key: Option<NodeKey>,
     pub(super) effective_node_cap: usize,
     pub(super) max_attempts: usize,
-    pub(super) has_previous_response_id: bool,
     pub(super) codex_skip_session_gate: bool,
     pub(super) derived_skip_session_gate: bool,
     pub(super) keep_pin_on_model_gate: bool,

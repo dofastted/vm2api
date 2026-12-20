@@ -58,6 +58,21 @@ pub struct Recovered {
     pub post_verify: Option<JsValue>,
 }
 
+fn changed_grant() -> StepError {
+    StepError::new(409, "account_changed", "授权已变更，请刷新后重试")
+}
+
+fn same_owner(original: &JsObject, current: &JsObject) -> bool {
+    let codex = is_codex_vm(&JsValue::Object(original.clone()));
+    codex == is_codex_vm(&JsValue::Object(current.clone()))
+        && (!codex
+            || (original.get("id") == current.get("id")
+                && ["_token_version", "chatgpt_account_id"].iter().all(|key| {
+                    original.get("codex").and_then(|v| v.get(key))
+                        == current.get("codex").and_then(|v| v.get(key))
+                })))
+}
+
 fn boot_kind(by: StartBy) -> BootKind {
     match by {
         StartBy::Start => BootKind::Start,
@@ -119,9 +134,24 @@ impl SlotLifecycle {
         bind_subscription: bool,
         pinned_image_id: Option<String>,
     ) -> Result<PoweredOn, StepError> {
+        self.power_on_checked(id, by, bind_subscription, pinned_image_id, None)
+            .await
+    }
+
+    async fn power_on_checked(
+        &self,
+        id: &str,
+        by: StartBy,
+        bind_subscription: bool,
+        pinned_image_id: Option<String>,
+        recovery: Option<&JsObject>,
+    ) -> Result<PoweredOn, StepError> {
         let vm = self
             .read(id)
             .ok_or_else(|| StepError::new(404, "vm_not_found", "vm not found"))?;
+        if recovery.is_some_and(|old| !same_owner(old, &vm)) {
+            return Err(changed_grant());
+        }
         let vm_val = JsValue::Object(vm.clone());
         if !is_kvm_runtime(&vm_val) && !is_host_runtime(&vm_val) {
             self.deps.runtime.validate_machine(&vm)?;
@@ -138,9 +168,18 @@ impl SlotLifecycle {
             return Err(exit_error(e));
         }
         // Node `bindVmProxy` always rewrites the record (same exit → same fields).
-        self.patch(id, |_| Patch::Mutated).await;
+        self.patch(id, |record| {
+            if recovery.is_some_and(|old| !same_owner(old, record)) {
+                return Patch::Skip;
+            }
+            Patch::Mutated
+        })
+        .await;
         self.deps.runtime.fill_timezone(id).await;
         let vm = self.read(id).unwrap_or(vm);
+        if recovery.is_some_and(|old| !same_owner(old, &vm)) {
+            return Err(changed_grant());
+        }
         let runtime_before = vm
             .get("runtime")
             .and_then(JsValue::as_object)
@@ -181,6 +220,9 @@ impl SlotLifecycle {
         let runtime = boot.runtime.clone();
         let updated = self
             .patch(id, |record| {
+                if recovery.is_some_and(|old| !same_owner(old, record)) {
+                    return Patch::Skip;
+                }
                 migrate_schedule_record(record);
                 if matches!(by, StartBy::Start | StartBy::Restart)
                     && record.get("schedule_off_reason").and_then(JsValue::as_str)
@@ -229,6 +271,9 @@ impl SlotLifecycle {
             })
             .await
             .unwrap_or(vm);
+        if recovery.is_some_and(|old| !same_owner(old, &updated)) {
+            return Err(changed_grant());
+        }
         Ok(PoweredOn { vm: updated, boot })
     }
 
@@ -600,14 +645,17 @@ impl SlotLifecycle {
             .is_none_or(|p| p.get("ok") != Some(&JsValue::Bool(false)));
         if report.get("ok") == Some(&JsValue::Bool(true)) && verified {
             let recovered = self.read(id);
-            let is_codex = recovered
-                .as_ref()
-                .is_some_and(|v| is_codex_vm(&JsValue::Object(v.clone())))
-                || is_codex_vm(&vm_val);
-            let node_prefix = if is_codex { "codex_vm" } else { "claude_vm" };
-            self.deps
-                .scheduler
-                .unrest_node(&format!("{node_prefix}:{id}"));
+            let is_codex = is_codex_vm(&vm_val);
+            if recovered.as_ref().is_some_and(|cur| !same_owner(&vm, cur)) {
+                return Err(changed_grant());
+            }
+            if is_codex {
+                if recovered.is_none() || !self.deps.scheduler.unrest_codex(id, &vm) {
+                    return Err(changed_grant());
+                }
+            } else {
+                self.deps.scheduler.unrest_node(&format!("claude_vm:{id}"));
+            }
             let key = recovered
                 .as_ref()
                 .and_then(|v| {
@@ -828,6 +876,10 @@ impl SlotLifecycle {
                 .recover_report(id, vm, steps, false, started, after)
                 .await;
         }
+        let recovery = is_codex_vm(&JsValue::Object(vm.clone())).then_some(&vm);
+        if recovery.is_some() && !self.read(id).is_some_and(|cur| same_owner(&vm, &cur)) {
+            return Err(changed_grant());
+        }
         let halt = self.deps.runtime.stop(&vm).await;
         proceed = step(
             &mut steps,
@@ -849,7 +901,11 @@ impl SlotLifecycle {
             },
         );
         if proceed {
-            let r = match self.power_on(id, StartBy::Auto, false).await {
+            let r = match self
+                .power_on_checked(id, StartBy::Auto, false, None, recovery)
+                .await
+            {
+                Err(e) if e.code == "account_changed" => return Err(e),
                 Err(e) => Err((e.code, e.message)),
                 Ok(p) => match p.boot.kernel_skipped.as_deref() {
                     Some("no_credential") => Ok("已开机（未导入凭证，内核未启动）".to_string()),
@@ -860,6 +916,9 @@ impl SlotLifecycle {
             if !proceed {
                 let now = self.now();
                 self.patch(id, |record| {
+                    if !same_owner(&vm, record) {
+                        return Patch::Skip;
+                    }
                     if !record.get("unschedulable").is_some_and(JsValue::truthy) {
                         let _ = apply_unschedulable(record, "runtime_start_failed", None, now);
                     }
@@ -906,8 +965,16 @@ impl SlotLifecycle {
             ))
             .await;
         }
-        let current = self.read(id).unwrap_or(vm);
+        let current = self.read(id).unwrap_or_else(|| vm.clone());
+        if !same_owner(&vm, &current) {
+            return Err(changed_grant());
+        }
         let diagnosis = self.deps.runtime.diagnose(&current).await;
+        if is_codex_vm(&JsValue::Object(vm.clone()))
+            && !self.read(id).is_some_and(|cur| same_owner(&vm, &cur))
+        {
+            return Err(changed_grant());
+        }
         let errors: Vec<_> = diagnosis.checks.iter().filter(|c| c.1 == "error").collect();
         let only_old_fault = errors.len() == 1
             && errors[0].0 == "watchdog"
@@ -945,6 +1012,9 @@ impl SlotLifecycle {
         if ok && !keep_unschedulable {
             let now = self.now();
             self.patch(id, |record| {
+                if !same_owner(&vm, record) {
+                    return Patch::Skip;
+                }
                 let _ = apply_clear_unschedulable(record, "recover_ok", now);
                 Patch::Mutated
             })

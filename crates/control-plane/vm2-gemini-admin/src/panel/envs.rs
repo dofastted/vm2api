@@ -368,6 +368,7 @@ fn row_needs_reproject(kept: &Value, id: &str, rendered: i64, ctx: &InvCtx) -> b
             return true;
         }
         if q.get("snapshot_state").and_then(Value::as_str) == Some("fresh")
+            && q.get("state").and_then(Value::as_str) != Some("unprobeable")
             && q.get("checked_at")
                 .and_then(Value::as_str)
                 .and_then(crate::jsv::date_parse)
@@ -381,7 +382,7 @@ fn row_needs_reproject(kept: &Value, id: &str, rendered: i64, ctx: &InvCtx) -> b
 
 impl GeminiPanel {
     /// `envOwnerOf(envId)`.
-    pub(crate) fn env_owner_of(&self, env_id: &str) -> Option<String> {
+    pub fn env_owner_of(&self, env_id: &str) -> Option<String> {
         self.deps.owners.as_ref().and_then(|o| o.get_owner(env_id))
     }
 

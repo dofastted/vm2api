@@ -5237,6 +5237,7 @@ export class SchedulerRuntime {
       model: dispatchModel,
       ...(params.inputAudio === true || params.input_audio === true ? { input_audio: true } : {}),
       ...(params.isToolContinuation || params.is_tool_continuation ? { is_tool_continuation: true } : {}),
+      ...(params.codexResponseNode ? { codex_response_node: params.codexResponseNode } : {}),
       ...(quotaGroup ? { quota_group: quotaGroup } : {}),
       model_family: modelFamily,
       protocol: resolvedProtocol,

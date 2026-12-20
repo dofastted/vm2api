@@ -751,6 +751,11 @@ pub async fn slot_policy(
         return no_lifecycle();
     };
     let results = lc.apply_slot_policy_many(&ids, &patch, &sctx).await;
+    if results.iter().any(|r| r.ok) {
+        if let Some(pr) = svc.patch_runtime.as_deref() {
+            pr.scheduler_changed();
+        }
+    }
     let now = lc.deps.clock.now_ms() as f64;
     let failed: Vec<&vm2_slot::lifecycle::kernel_switch::PolicyResult> =
         results.iter().filter(|r| !r.ok).collect();

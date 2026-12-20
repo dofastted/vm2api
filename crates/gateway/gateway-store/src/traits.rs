@@ -15,6 +15,10 @@ use std::time::Duration;
 
 #[async_trait]
 pub trait AuthStore: Send + Sync {
+    fn image_billing_pool(&self) -> Option<&crate::PgPool> {
+        None
+    }
+
     async fn authenticate_api_key(
         &self,
         raw_key: &str,
@@ -123,6 +127,15 @@ pub trait AuthStore: Send + Sync {
         _before: Option<&KeyRecentCursor>,
     ) -> Result<KeyRecentRequestsPage, StoreError> {
         Ok(KeyRecentRequestsPage::default())
+    }
+
+    async fn image_model_policies(
+        &self,
+    ) -> Result<(Option<serde_json::Value>, Option<serde_json::Value>), StoreError> {
+        Ok((
+            self.read_setting_json("gpt_model_policy").await?,
+            self.read_setting_json("gemini_model_policy").await?,
+        ))
     }
 
     async fn read_setting_json(&self, _key: &str) -> Result<Option<serde_json::Value>, StoreError> {

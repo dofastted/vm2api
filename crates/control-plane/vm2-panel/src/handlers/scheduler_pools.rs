@@ -70,9 +70,10 @@ fn key_not_found() -> Response {
 fn pool_error_status(code: &str) -> StatusCode {
     match code {
         "pool_not_found" | "vm_pool_not_found" => StatusCode::NOT_FOUND,
-        "scheduler_pool_name_taken" | "scheduler_pool_slug_taken" | "scheduler_pool_in_use" => {
-            StatusCode::CONFLICT
-        }
+        "scheduler_pool_name_taken"
+        | "scheduler_pool_slug_taken"
+        | "scheduler_pool_in_use"
+        | "image_key_binding_conflict" => StatusCode::CONFLICT,
         _ => StatusCode::BAD_REQUEST,
     }
 }
@@ -423,7 +424,7 @@ async fn keys_bind(
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "strict_pool".into())
         });
-        if repo
+        if let Err(e) = repo
             .set_key_bindings_in_tx(
                 &tx,
                 &api_key_id,
@@ -432,8 +433,10 @@ async fn keys_bind(
                 Some(&mode),
             )
             .await
-            .is_err()
         {
+            if e.code() == Some("image_key_binding_conflict") {
+                return pool_failure(&e, "bind_failed");
+            }
             return crate::response::internal_error();
         }
         if key.group_type.as_deref() != Some("gemini") {
@@ -574,7 +577,7 @@ async fn keys_unbind(
             Some(m) if !m.is_empty() => m.to_owned(),
             _ => "legacy_scope".to_owned(),
         };
-        if repo
+        if let Err(e) = repo
             .set_key_bindings_in_tx(
                 &tx,
                 &api_key_id,
@@ -583,8 +586,10 @@ async fn keys_unbind(
                 Some(&next_mode),
             )
             .await
-            .is_err()
         {
+            if e.code() == Some("image_key_binding_conflict") {
+                return pool_failure(&e, "unbind_failed");
+            }
             return crate::response::internal_error();
         }
         if key.group_type.as_deref() != Some("gemini") {

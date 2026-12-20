@@ -1866,7 +1866,7 @@ pub async fn push_kernel_selection(
     let kvm = is_kvm_runtime(vm);
     let require_crag = kernel == "crag" || kvm;
     let pushed = async {
-        let payload = env.crag_payload(require_crag)?;
+        let payload = env.crag_payload_for(vm, require_crag)?;
         push_crag_slot(
             bs.s(),
             bs.rng,
@@ -1945,7 +1945,7 @@ pub async fn refresh_docker_slot_payload(
     let crag_required = resolve_kernel_dataplane(vm, &routing) == Some("crag");
     let slot_gen = vm_slot_generation(vm);
     let pushed = async {
-        let payload = env.crag_payload(crag_required)?;
+        let payload = env.crag_payload_for(vm, crag_required)?;
         if payload.is_some() {
             st.prepared
                 .ensure(bs.s(), &dir, &id, owner, slot_gen.as_deref())

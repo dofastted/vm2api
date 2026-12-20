@@ -17,14 +17,14 @@
 //! 5. Hot-configurable via `routing.quota_cooldown_revalidation` and strictly Leader-only.
 
 use crate::cp_routes::CpRoutesState;
-use crate::cp_routes::vm_codex::query_openai_quota_for_slot;
+use crate::cp_routes::vm_codex::query_quota_for_grant;
 use compact_str::CompactString;
 use gateway_upstream::quota_headers::CodexCreditsHeaders;
 use parking_lot::Mutex;
 use scheduler_core::SchedulerEngine;
 use scheduler_proto::codex_quota::{QuotaField, Stamped};
 use scheduler_proto::{
-    NodeKey, NodeTelemetryUpdate, NodeType, TelemetryBatchRequest, TelemetrySource, UnrestRequest,
+    NodeKey, NodeTelemetryUpdate, NodeType, TelemetryBatchRequest, TelemetrySource,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -346,12 +346,16 @@ fn quota_telemetry_from_sample(
 /// Push a revalidated probe sample into the scheduler node state. `unrest` only drops the
 /// penalty; the quota reading that closed the gate stays in memory and a cleared slot gets no
 /// traffic to refresh it. Returns whether the engine accepted an update.
+#[cfg(test)]
 fn push_fresh_quota_sample(
     engine: &SchedulerEngine,
     node_key: NodeKey,
     sample: &QuotaSample,
 ) -> bool {
-    push_quota_sample(engine, node_key, sample, [None; 5], false)
+    let Some(grant) = engine.config_snapshot().codex_grant(&node_key) else {
+        return false;
+    };
+    push_quota_sample(engine, node_key, sample, Default::default(), None, &grant)
 }
 
 fn push_quota_sample(
@@ -359,7 +363,8 @@ fn push_quota_sample(
     node_key: NodeKey,
     sample: &QuotaSample,
     future: [Option<scheduler_proto::codex_quota::FutureClamp>; 5],
-    persisted_seed: bool,
+    seed_origin: Option<scheduler_proto::codex_quota::QuotaOrigin>,
+    grant: &scheduler_proto::CodexGrant,
 ) -> bool {
     // Not owned by the Rust dataplane: the control-plane telemetry carries the dynamic Codex
     // quota itself, a second writer would only race it.
@@ -370,15 +375,17 @@ fn push_quota_sample(
         return false;
     };
     update.codex_quota_future = future;
-    update.codex_persisted_seed = persisted_seed;
+    update.codex_seed_origin = seed_origin;
     let source = TelemetrySource::DataPlane;
     engine
-        .update_telemetry_from(
+        .update_telemetry_from_at(
             source,
             TelemetryBatchRequest {
                 source,
                 nodes: vec![update],
             },
+            engine.now_ms(),
+            grant,
         )
         .updated
         > 0
@@ -389,12 +396,13 @@ fn push_quota_sample(
 /// the control-plane telemetry omits dynamic quota (`omit_codex_dynamic`), so without this push
 /// the reading reaches vm.json and `codex_slot_runtime` but never the scheduler node; only live
 /// traffic headers would move it. `usage` is the persisted `build_codex_usage_view` shape.
-pub(crate) fn push_persisted_quota_reading(
+pub(crate) fn push_grant_quota_reading(
     engine: &SchedulerEngine,
     vm_id: &str,
     usage: &Value,
     credits: Option<&Value>,
     fetched_at_ms: i64,
+    grant: &scheduler_proto::CodexGrant,
 ) -> bool {
     let sample = QuotaSample {
         snapshot: usage.get("snapshot").filter(|v| v.is_object()).cloned(),
@@ -402,11 +410,31 @@ pub(crate) fn push_persisted_quota_reading(
         credits: credits.filter(|v| v.is_object()).cloned(),
         updated_at_ms: Some(fetched_at_ms),
     };
-    push_fresh_quota_sample(
+    push_quota_sample(
         engine,
         NodeKey::from(format!("{CODEX_NODE_TYPE}:{vm_id}")),
         &sample,
+        Default::default(),
+        None,
+        grant,
     )
+}
+
+#[cfg(test)]
+fn push_persisted_quota_reading(
+    engine: &SchedulerEngine,
+    vm_id: &str,
+    usage: &Value,
+    credits: Option<&Value>,
+    fetched_at_ms: i64,
+) -> bool {
+    let Some(grant) = engine
+        .config_snapshot()
+        .codex_grant(&format!("{CODEX_NODE_TYPE}:{vm_id}"))
+    else {
+        return false;
+    };
+    push_grant_quota_reading(engine, vm_id, usage, credits, fetched_at_ms, &grant)
 }
 
 /// A probe sample carrying only the given standard windows, filed under their canonical roles
@@ -455,11 +483,35 @@ fn window_sample(
 /// `usage_updated_at` is not a window time: the data plane advances it on every event, a 429 that
 /// only left `codex_limited_until` included. `slots` yields `(vm record, runtime row)`; returns
 /// how many nodes accepted a reading.
+#[cfg(test)]
 pub(crate) fn seed_scheduler_from_codex_slots(
     engine: &SchedulerEngine,
     slots: impl IntoIterator<Item = (Value, Option<Value>)>,
     now_ms: i64,
 ) -> usize {
+    seed_scheduler_from_codex_slots_read(engine, slots, now_ms, RuntimeRows::Loaded)
+}
+
+/// Whether the seed's runtime rows were read. A `None` row of a [`Self::Loaded`] read means the
+/// slot has no row; after a [`Self::Failed`] read nothing is known about the row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RuntimeRows {
+    Loaded,
+    Failed,
+}
+
+/// [`seed_scheduler_from_codex_slots`] stating whether the runtime rows were read. Each field is
+/// pushed with its origin (`QuotaOrigin`): the row at its commit revision, or vm.json. vm.json
+/// read because the rows failed is not known to be the committed reading, so on a same-time tie
+/// it never replaces a held value (#4680 review P1-3).
+pub(crate) fn seed_scheduler_from_codex_slots_read(
+    engine: &SchedulerEngine,
+    slots: impl IntoIterator<Item = (Value, Option<Value>)>,
+    now_ms: i64,
+    rows: RuntimeRows,
+) -> usize {
+    use scheduler_proto::codex_quota::QuotaOrigin;
+    use vm2_schedcfg::codex_quota_record::ReadingSource;
     let mut seeded = 0;
     for (vm, runtime) in slots {
         if !vm2_schedcfg::codex::is_codex_vm(&vm) {
@@ -478,39 +530,70 @@ pub(crate) fn seed_scheduler_from_codex_slots(
         let Ok(now_ms) = u64::try_from(now_ms) else {
             continue;
         };
-        let picked =
-            vm2_schedcfg::codex_quota_record::newest_codex_reading(&vm, runtime.as_ref(), now_ms);
-        // Keep equal-time utilization and reset fields in the same telemetry update.
-        let mut by_time = std::collections::BTreeMap::<u64, Vec<_>>::new();
+        let (picked, from) = vm2_schedcfg::codex_quota_record::newest_codex_reading_sourced(
+            &vm,
+            runtime.as_ref(),
+            now_ms,
+        );
+        let revision = runtime
+            .as_ref()
+            .map_or(0, vm2_schedcfg::codex_quota_record::runtime_revision);
+        let origin = |f: QuotaField| match (from[f as usize], rows) {
+            (Some(ReadingSource::Row), _) => QuotaOrigin::Row(revision),
+            (_, RuntimeRows::Loaded) => QuotaOrigin::Disk,
+            (_, RuntimeRows::Failed) => QuotaOrigin::DiskFallback,
+        };
+        // Keep equal-time utilization and reset fields of one origin in the same update.
+        let mut by_time = std::collections::BTreeMap::<(u64, u8), (QuotaOrigin, Vec<_>)>::new();
         for f in QuotaField::WINDOWS.into_iter().chain(QuotaField::RESETS) {
             if let Some(Stamped {
                 value: FieldValue::Window(w),
                 at: Some(at),
             }) = picked.get(f)
             {
-                by_time.entry(*at).or_default().push((f.id(), w));
+                let origin = origin(f);
+                let group = u8::from(matches!(origin, QuotaOrigin::Row(_)));
+                by_time
+                    .entry((*at, group))
+                    .or_insert((origin, Vec::new()))
+                    .1
+                    .push((f.id(), w));
             }
         }
         let mut samples: Vec<_> = by_time
             .into_iter()
-            .map(|(at, windows)| window_sample(&windows, at))
+            .map(|((at, _), (origin, windows))| (window_sample(&windows, at), origin))
             .collect();
         if let Some(Stamped {
             value: FieldValue::Credits(credits),
             at: Some(at),
         }) = picked.get(QuotaField::Credits)
         {
-            samples.push(QuotaSample {
-                snapshot: None,
-                quota: None,
-                credits: Some(credits.clone()),
-                updated_at_ms: Some(*at as i64),
-            });
+            samples.push((
+                QuotaSample {
+                    snapshot: None,
+                    quota: None,
+                    credits: Some(credits.clone()),
+                    updated_at_ms: Some(*at as i64),
+                },
+                origin(QuotaField::Credits),
+            ));
         }
         let node_key = NodeKey::from(format!("{CODEX_NODE_TYPE}:{vm_id}"));
+        if rows == RuntimeRows::Failed {
+            engine.set_codex_seed_pending(&node_key, true);
+        }
+        let grant = vm2_schedcfg::codex::quota_grant(&vm);
         let mut accepted = false;
-        for sample in &samples {
-            accepted |= push_quota_sample(engine, node_key.clone(), sample, picked.future, true);
+        for (sample, origin) in &samples {
+            accepted |= push_quota_sample(
+                engine,
+                node_key.clone(),
+                sample,
+                picked.future.clone(),
+                Some(*origin),
+                &grant,
+            );
         }
         if accepted {
             seeded += 1;
@@ -632,6 +715,7 @@ struct ActivePenaltyView {
 
 #[derive(Clone, Debug)]
 struct TrackedPenalty {
+    grant: scheduler_proto::CodexGrant,
     first_seen_ms: i64,
     until_ms: i64,
     last_attempt_ms: i64,
@@ -640,6 +724,7 @@ struct TrackedPenalty {
 
 #[derive(Clone, Debug)]
 struct Candidate {
+    grant: scheduler_proto::CodexGrant,
     vm_id: String,
     node_key: String,
     first_seen_ms: i64,
@@ -709,7 +794,15 @@ impl CodexCooldownRevalidator {
             .unwrap_or_default();
         let mut db_by_vm: HashMap<String, (i64, String, Option<i64>)> = HashMap::new();
         for row in db_rows {
-            if row.node_type == CODEX_NODE_TYPE && row.model_scope == "*" {
+            if row.node_type == CODEX_NODE_TYPE
+                && row.model_scope == "*"
+                && row.codex_grant.is_some()
+                && row.codex_grant
+                    == cp
+                        .engine
+                        .config_snapshot()
+                        .codex_grant(&format!("codex_vm:{}", row.node_id))
+            {
                 let updated_ms = vm2_core::jscompat_local::time::date_parse(&row.updated_at)
                     .filter(|x| x.is_finite())
                     .map(|x| x as i64);
@@ -830,10 +923,15 @@ impl CodexCooldownRevalidator {
                 }
                 quota_penalties_count += 1;
                 let node_key = format!("{CODEX_NODE_TYPE}:{}", view.vm_id);
+                let Some(grant) = cp.engine.config_snapshot().codex_grant(&node_key) else {
+                    continue;
+                };
                 seen_keys.insert(node_key.clone());
 
                 let prev = tracked.get(&node_key).cloned();
-                let same_penalty = prev.as_ref().is_some_and(|p| p.until_ms == view.until_ms);
+                let same_penalty = prev
+                    .as_ref()
+                    .is_some_and(|p| p.until_ms == view.until_ms && p.grant == grant);
                 let first_seen_ms = view.updated_at_ms.unwrap_or_else(|| {
                     if same_penalty {
                         prev.as_ref().map(|p| p.first_seen_ms).unwrap_or(started_ms)
@@ -854,6 +952,7 @@ impl CodexCooldownRevalidator {
                 tracked.insert(
                     node_key.clone(),
                     TrackedPenalty {
+                        grant: grant.clone(),
                         first_seen_ms,
                         until_ms: view.until_ms,
                         last_attempt_ms,
@@ -898,6 +997,7 @@ impl CodexCooldownRevalidator {
                     continue;
                 }
                 candidates.push(Candidate {
+                    grant,
                     vm_id: view.vm_id.clone(),
                     node_key,
                     first_seen_ms,
@@ -936,7 +1036,7 @@ impl CodexCooldownRevalidator {
 
             let probe_result = match tokio::time::timeout(
                 Duration::from_secs(PROBE_TIMEOUT_SECS),
-                query_openai_quota_for_slot(cp, &cand.vm_id),
+                query_quota_for_grant(cp, &cand.vm_id, &cand.grant),
             )
             .await
             {
@@ -966,7 +1066,12 @@ impl CodexCooldownRevalidator {
                 let now_check = CpRoutesState::now_ms();
                 let fresh_penalties = Self::list_active_codex_penalties(cp, now_check).await;
                 let still_same = fresh_penalties.get(&cand.vm_id).is_some_and(|cur| {
-                    cur.reason == QUOTA_REASON
+                    cp.engine
+                        .config_snapshot()
+                        .codex_grant(&cand.node_key)
+                        .as_ref()
+                        == Some(&cand.grant)
+                        && cur.reason == QUOTA_REASON
                         && !cur.permanent
                         && expected_until.is_none_or(|exp| cur.until_ms == exp)
                 });
@@ -977,21 +1082,21 @@ impl CodexCooldownRevalidator {
                         "quota cooldown penalty changed during probe; refusing to unrest"
                     );
                 } else {
-                    let unrest_resp = cp.engine.unrest(UnrestRequest {
-                        node_key: NodeKey::from(cand.node_key.as_str()),
-                        model_scope: None,
-                        permanent_only: false,
-                        clear_ban: false,
-                        credential_replaced: false,
-                    });
+                    let until = fresh_penalties[&cand.vm_id].until_ms;
+                    let engine_cleared = cp.engine.clear_codex_quota_penalty(
+                        &cand.node_key,
+                        &cand.grant,
+                        until as u64,
+                    );
                     let db_deleted = cp
                         .vm2_store
                         .scheduler_pools()
-                        .delete_node_penalty(CODEX_NODE_TYPE, &cand.vm_id, Some("*"))
+                        .clear_codex_quota_penalty(&cand.vm_id, &cand.grant, until)
                         .await
-                        .unwrap_or(false);
-                    let engine_cleared = unrest_resp.ok
-                        && (unrest_resp.cleared_cooldowns > 0 || unrest_resp.sink_cleared);
+                        .unwrap_or_else(|err| {
+                            warn!(error=%err,"failed to clear Codex quota penalty");
+                            false
+                        });
                     if engine_cleared || db_deleted {
                         action = "cleared";
                         cleared_count += 1;
@@ -1220,7 +1325,7 @@ mod tests {
             snapshot
                 .nodes
                 .iter()
-                .any(|n| n.node_key.as_str() == NODE_KEY),
+                .any(|n| n.node_key.as_str() == format!("codex_vm:{}", vm["id"].as_str().unwrap())),
             "the builder made the Codex node"
         );
         engine.bootstrap(scheduler_proto::BootstrapRequest {
@@ -1249,6 +1354,7 @@ mod tests {
     fn passive_runtime_row(now_ms: u64, used_5h: &str, used_7d: &str) -> Value {
         let headers = codex_rate_limit_headers(used_5h, used_7d);
         let ev = gateway_upstream::quota_headers::extract_codex_runtime_persist_event(
+            &scheduler_proto::CodexGrant::default(),
             "vm-test",
             http::StatusCode::OK,
             &headers,
@@ -1282,12 +1388,16 @@ mod tests {
     /// The in-stream traffic path (`apply_passive_quota_headers`, the same engine entry the
     /// `codex.rate_limits` tap uses) at the engine clock's current time.
     fn push_traffic_headers(engine: &SchedulerEngine, headers: &http::HeaderMap) {
-        gateway_upstream::quota_headers::apply_passive_quota_headers(
+        let grant = engine.config_snapshot().codex_grant(NODE_KEY).unwrap();
+        gateway_upstream::FailoverRunner::apply_codex_response_on(
             engine,
+            None,
             NodeKey::from(NODE_KEY),
+            ("vm-test", &grant),
+            http::StatusCode::OK,
             headers,
-        )
-        .expect("traffic headers apply");
+            None,
+        );
     }
 
     fn codex_bootstrap_request() -> scheduler_proto::BootstrapRequest {
@@ -1381,7 +1491,7 @@ mod tests {
         reset_7d_at_ms: Option<u64>,
     ) {
         let source = TelemetrySource::DataPlane;
-        engine.update_telemetry_from(
+        engine.update_telemetry_from_at(
             source,
             TelemetryBatchRequest {
                 source,
@@ -1394,6 +1504,8 @@ mod tests {
                     ..Default::default()
                 }],
             },
+            engine.now_ms(),
+            &engine.config_snapshot().codex_grant(NODE_KEY).unwrap(),
         );
     }
 
@@ -1916,6 +2028,7 @@ mod tests {
         let now = engine.now_ms();
         let vm = persisted_codex_vm("vm-test", now - 600_000, 100.0, 40.0);
         let ev = gateway_upstream::quota_headers::extract_codex_runtime_persist_event(
+            &scheduler_proto::CodexGrant::default(),
             "vm-test",
             http::StatusCode::TOO_MANY_REQUESTS,
             &http::HeaderMap::new(),
@@ -1939,7 +2052,8 @@ mod tests {
 
     #[test]
     fn restart_seed_accepts_sql_only_codex_slot_runtime_window_columns() {
-        let (engine, _clock) = boot_codex_engine_with_clock();
+        let (engine, _clock) =
+            boot_codex_engine_from_records(&codex_vm_with_account("acct-sql-seed"), None);
         let now = engine.now_ms();
         let reset_7d_ms = now + 2 * 86_400_000 + 12 * 3_600_000;
         let reset_7d_iso = vm2_core::jscompat_local::time::iso_millis(reset_7d_ms as f64).unwrap();
@@ -2281,6 +2395,7 @@ mod tests {
         observed_at_ms: u64,
     ) -> vm2_store::repos::codex_slot_runtime::CodexSlotRuntimeRecord {
         let ev = gateway_upstream::quota_headers::extract_codex_runtime_persist_event(
+            &scheduler_proto::CodexGrant::default(),
             "vm-test",
             http::StatusCode::OK,
             headers,
@@ -2920,6 +3035,7 @@ mod tests {
         use super::*;
 
         mod round5;
+        mod round8;
 
         fn header_map(pairs: &[(&str, &str)]) -> http::HeaderMap {
             let mut headers = http::HeaderMap::new();
@@ -2937,6 +3053,7 @@ mod tests {
             observed_at_ms: u64,
         ) -> gateway_upstream::quota_headers::CodexRuntimePersistEvent {
             gateway_upstream::quota_headers::extract_codex_runtime_persist_event(
+                &scheduler_proto::CodexGrant::default(),
                 "vm-test",
                 http::StatusCode::OK,
                 headers,

@@ -115,6 +115,7 @@ fn rules() -> &'static Rules {
                 (re(r"^worker_unhealthy$"), "槽服务异常"),
                 (re(r"^maintenance$"), "维护中"),
                 (re(r"^rest_period$"), "休息时段"),
+                (re(r"^openai_degraded$"), "模型降级"),
                 (re(r"^(cooldown|account_cooldown|restricted)$"), "冷却中"),
             ],
             quota_any: re(r"^quota_(\d+[mhd])"),

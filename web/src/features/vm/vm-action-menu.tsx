@@ -53,10 +53,12 @@ function AdminOwnerMenuItems({
   admin,
   vm,
   actions,
+  onExpiry,
 }: {
   admin: boolean
   vm: Vm
   actions: ReturnType<typeof useVmActions>
+  onExpiry: () => void
 }) {
   if (!admin) return null
   return (
@@ -77,7 +79,7 @@ function AdminOwnerMenuItems({
         </DropdownMenuItem>
       ) : null}
       {actions.openSubscriptionExpiry ? (
-        <DropdownMenuItem onSelect={() => actions.openSubscriptionExpiry?.(vm)}>
+        <DropdownMenuItem onSelect={onExpiry}>
           <CalendarClock />
           设置订阅到期
         </DropdownMenuItem>
@@ -223,7 +225,12 @@ export function VmActionMenu({
                 拉取模型
               </DropdownMenuItem>
             ) : null}
-            <AdminOwnerMenuItems admin={admin} vm={vm} actions={actions} />
+            <AdminOwnerMenuItems
+              admin={admin}
+              vm={vm}
+              actions={actions}
+              onExpiry={() => withTrigger(actions.openSubscriptionExpiry)}
+            />
             {admin && actions.reclaimOwner && canReclaimVm(vm) ? (
               <DropdownMenuItem
                 disabled={actions.ownerBusyId === vm.id}
@@ -288,7 +295,7 @@ export function VmActionMenu({
           onClick={(e) => e.stopPropagation()}
         >
           {perms.test ? (
-            <DropdownMenuItem onSelect={() => actions.openTest(vm)}>
+            <DropdownMenuItem onSelect={() => withTrigger(actions.openTest)}>
               <Play className='text-[color:var(--status-ok)]' />
               连通性测试
             </DropdownMenuItem>
@@ -299,7 +306,9 @@ export function VmActionMenu({
           </DropdownMenuItem>
           {perms.credential ? (
             <>
-              <DropdownMenuItem onSelect={() => actions.openReauth(vm)}>
+              <DropdownMenuItem
+                onSelect={() => withTrigger(actions.openReauth)}
+              >
                 <Link2 />
                 重新授权
               </DropdownMenuItem>
@@ -319,7 +328,12 @@ export function VmActionMenu({
               打包 JSON
             </DropdownMenuItem>
           ) : null}
-          <AdminOwnerMenuItems admin={admin} vm={vm} actions={actions} />
+          <AdminOwnerMenuItems
+            admin={admin}
+            vm={vm}
+            actions={actions}
+            onExpiry={() => withTrigger(actions.openSubscriptionExpiry)}
+          />
           {admin && actions.reclaimOwner && canReclaimVm(vm) ? (
             <DropdownMenuItem
               disabled={actions.ownerBusyId === vm.id}
@@ -353,22 +367,28 @@ export function VmActionMenu({
           {perms.power ? (
             <>
               <DropdownMenuSeparator />
-              <DropdownMenuItem onSelect={() => actions.openRecovery(vm)}>
+              <DropdownMenuItem
+                onSelect={() => withTrigger(actions.openRecovery)}
+              >
                 <LifeBuoy />
                 恢复服务
               </DropdownMenuItem>
             </>
           ) : null}
-          <DropdownMenuSeparator />
-          <DropdownMenuItem
-            variant='destructive'
-            disabled={!restricted || actions.recoveringId === vm.id}
-            title={restrictedHint}
-            onSelect={() => withTrigger(actions.recover)}
-          >
-            <RotateCcw />
-            恢复状态
-          </DropdownMenuItem>
+          {vm.restriction_reason !== 'kernel_faulted' || perms.power ? (
+            <>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem
+                variant='destructive'
+                disabled={!restricted || actions.recoveringId === vm.id}
+                title={restrictedHint}
+                onSelect={() => withTrigger(actions.recover)}
+              >
+                <RotateCcw />
+                恢复状态
+              </DropdownMenuItem>
+            </>
+          ) : null}
           {actions.reset ? (
             <DropdownMenuItem
               variant='destructive'

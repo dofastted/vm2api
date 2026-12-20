@@ -187,9 +187,33 @@ pub(super) fn canonical_logged_usage_account_id(
 ) -> String {
     if matches!(ch, TargetChannel::GeminiCrag | TargetChannel::GoogleAiPlan) {
         gateway_store::canonical_gemini_usage_account_id(slot_id, account_id)
+    } else if matches!(ch, TargetChannel::CodexOAuth) {
+        gateway_store::canonical_openai_usage_account_id(slot_id, account_id)
     } else {
         account_id.trim().to_owned()
     }
+}
+
+/// Align billed `service_tier` with outbound Codex `-fast` alias rewriting
+/// (`codex_oauth.rs:resolve_codex_fast_alias` sends `service_tier: "priority"` whenever the
+/// target model ends with `-fast`, overriding any omitted/default inbound `service_tier`).
+pub(super) fn resolve_effective_billing_service_tier<'a>(
+    target_channel: TargetChannel,
+    req_model: &str,
+    up_model: &str,
+    service_tier: Option<&'a str>,
+) -> Option<&'a str> {
+    if matches!(target_channel, TargetChannel::CodexOAuth)
+        && (gateway_platform::codex_oauth::resolve_codex_fast_alias(req_model)
+            .1
+            .is_some()
+            || gateway_platform::codex_oauth::resolve_codex_fast_alias(up_model)
+                .1
+                .is_some())
+    {
+        return Some("priority");
+    }
+    service_tier
 }
 
 pub(super) struct DispatchedAttemptMeta {
@@ -203,6 +227,7 @@ pub(super) struct DispatchedAttemptMeta {
     pub(super) persona_hide: Option<PersonaHideConfig>,
     pub(super) persona_mask: Option<PersonaResponseMaskConfig>,
     pub(super) codex_interrupt_transport: Option<super::stream_tasks::CodexInterruptTransport>,
+    pub(super) codex_kernel_account: Option<gateway_platform::codex_oauth::CodexKernelAccount>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -231,6 +256,7 @@ pub(super) struct UnifiedUsageLogMeta {
     pub(super) outbound_capture: Option<DebugOutboundCapture>,
     pub(super) response_capture: Option<DebugResponseCapture>,
     pub(super) intercept: Option<String>,
+    pub(super) codex_degradation: Option<crate::codex_degraded::CodexDegradedObservation>,
 }
 
 pub(super) fn committed_stream_log_outcome(
@@ -385,6 +411,8 @@ pub(super) async fn record_usage_and_billing_impl(
         }
         cloned
     });
+    let effective_service_tier =
+        resolve_effective_billing_service_tier(target_channel, req_model, up_model, service_tier);
     let pricing_in = UnifiedPricingInput {
         input_tokens: in_tok,
         output_tokens: out_tok,
@@ -395,7 +423,7 @@ pub(super) async fn record_usage_and_billing_impl(
         cache_ttl,
         web_search_requests: extra_billing.web_search_requests,
         speed: fast_mode.then(|| "fast".to_owned()),
-        service_tier: service_tier.map(str::to_owned),
+        service_tier: effective_service_tier.map(str::to_owned),
         advisor_usage: extra_billing.advisor_usage.clone(),
         image: pricing_image,
         channel: PricingChannelContext {
@@ -560,6 +588,10 @@ pub(super) async fn record_usage_and_billing_impl(
                 upstream_type: None,
                 final_state: Some(final_state.to_owned()),
                 error_code: meta.error_code,
+                error_details: meta
+                    .codex_degradation
+                    .as_ref()
+                    .and_then(|obs| obs.merge_into_error_details_json(None)),
                 input_tokens: in_tok as i64,
                 output_tokens: out_tok as i64,
                 cache_read_tokens: cache_read as i64,
@@ -634,7 +666,11 @@ pub(super) async fn record_usage_and_billing_impl(
                         inbound_body: inbound_val,
                         outbound: meta.outbound_capture,
                         response: meta.response_capture,
-                        hop_meta: None,
+                        hop_meta: meta.codex_degradation.as_ref().map(|obs| {
+                            serde_json::json!({
+                                "codex_degradation": obs.signals_json(),
+                            })
+                        }),
                     },
                 ));
             }
@@ -823,6 +859,10 @@ impl FailoverRunner {
                 headers,
                 body_rx: rx,
                 selected_node: None,
+                response_metadata: super::ResponseMetadata {
+                    api_key_id: ctx.api_key.id.clone(),
+                    ..Default::default()
+                },
                 cancel_token: None,
             }));
         }
@@ -1084,7 +1124,8 @@ impl FailoverRunner {
             vm_id: Some(snap.logged_vm_id),
             account_id: Some(snap.account_id.clone()),
             final_account_id: Some(snap.account_id),
-            usage_account_id: Some(snap.logged_usage_account_id),
+            usage_account_id: (!snap.logged_usage_account_id.is_empty())
+                .then_some(snap.logged_usage_account_id),
             attempt_count: Some(snap.attempt_count),
             via: Some(snap.via_str.to_owned()),
             upstream_type: snap.upstream_type,
@@ -1672,7 +1713,8 @@ impl FailoverRunner {
                 vm_id: Some(log_ctx.logged_vm_id.to_owned()),
                 account_id: Some(log_ctx.account_id.to_owned()),
                 final_account_id: Some(log_ctx.account_id.to_owned()),
-                usage_account_id: Some(log_ctx.logged_usage_account_id.to_owned()),
+                usage_account_id: (!log_ctx.logged_usage_account_id.is_empty())
+                    .then(|| log_ctx.logged_usage_account_id.to_owned()),
                 attempt_count: Some(log_ctx.attempt_idx as i32),
                 via: Some(target_channel_via(log_ctx.target_channel).to_owned()),
                 upstream_type: upstream_type.clone(),

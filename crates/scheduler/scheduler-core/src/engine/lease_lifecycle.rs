@@ -101,7 +101,21 @@ impl SchedulerEngine {
             gate_guard.take().map(GateHoldGuard::disarm_into_parts)
         };
 
+        // Continuing a response on its issuing slot must not move the text pin,
+        // including when the remembered stand-in wins a queued reservation.
+        let keep_session_pin = keep_session_pin
+            || (slot.node_type == NodeType::CodexVm
+                && req.is_tool_continuation
+                && prior_node_key
+                    .as_ref()
+                    .is_some_and(|prior| prior != slot.node_key));
         let lease = ActiveLease {
+            codex_grant: snap.codex_grant(&slot.node_key).unwrap_or_default(),
+            image_scope: req
+                .api_key_scope
+                .image_model_ids
+                .as_ref()
+                .map(|_| Box::new(req.api_key_scope.clone())),
             lease_id: slot.lease_id.clone(),
             request_id: req.request_id.clone(),
             attempt_no: req.attempt_no,
@@ -171,6 +185,7 @@ impl SchedulerEngine {
             lease_id: lease_id.clone(),
             lease_ttl_ms: self.opts.lease_ttl_ms,
             selected_node: SelectedNodeInfo {
+                codex_grant: snap.codex_grant(&slot.node_key).unwrap_or_default(),
                 node_key: slot.node_key.clone(),
                 node_type: slot.node_type,
                 node_id: slot.node_id,
@@ -276,6 +291,7 @@ impl SchedulerEngine {
         let mut cleared_cooldown = false;
         if let Some(rt) = self.nodes.get(&lease_snapshot.node_key) {
             cleared_cooldown = health::record_healthy_recovery(
+                &lease_snapshot.codex_grant,
                 &lease_snapshot.node_key,
                 &lease_snapshot.model,
                 lease_snapshot.quota_group.as_deref(),
@@ -573,12 +589,16 @@ impl SchedulerEngine {
                 if let Some(lease) = self.leases.get(&req.lease_id) {
                     let node_type = lease.node_type;
                     let node_key = lease.node_key.clone();
-                    if !qh.skip_live_telemetry
+                    // Codex headers and frames were applied under the request grant at ingress.
+                    if node_type != NodeType::CodexVm
+                        && !qh.skip_live_telemetry
                         && let Some(rt) = self.nodes.get(&node_key)
                     {
                         health::apply_quota_headers(&rt, &qh);
                     }
-                    if !qh.rejected_fable_7d && qh.quota_util_fable_7d_pct.is_some_and(|u| u < 95.0)
+                    if node_type != NodeType::CodexVm
+                        && !qh.rejected_fable_7d
+                        && qh.quota_util_fable_7d_pct.is_some_and(|u| u < 95.0)
                     {
                         let snap = self.config.load();
                         if snap.raw.credential_health.mode_for_node_type(node_type)
@@ -683,6 +703,7 @@ impl SchedulerEngine {
             self.record_quality(&lease.node_key, true, ttft_ms);
             if let Some(rt) = self.nodes.get(&lease.node_key) {
                 let _ = health::record_healthy_recovery(
+                    &lease.codex_grant,
                     &lease.node_key,
                     &lease.model,
                     lease.quota_group.as_deref(),
@@ -704,7 +725,12 @@ impl SchedulerEngine {
                     .raw
                     .credential_health
                     .mode_for_node_type(lease.node_type);
-                if mode != CredentialHealthMode::Off {
+                let _guard = self.health_tracker.lock_codex(&lease.node_key);
+                if mode != CredentialHealthMode::Off
+                    && self
+                        .health_tracker
+                        .accepts(&lease.node_key, &lease.codex_grant)
+                {
                     // Never hold the node mutex while updating the health tracker.
                     let lock_generation = if mode == CredentialHealthMode::Enforce
                         && lease.node_type == NodeType::GeminiEnv

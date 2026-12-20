@@ -35,6 +35,7 @@ enum CredentialHealthDeltaOp {
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 struct CredentialHealthKey {
+    codex_grant: scheduler_proto::CodexGrant,
     node_key: NodeKey,
     axis: CompactString,
     scope_kind: CompactString,
@@ -129,6 +130,7 @@ impl DirtyDeltaRing {
 
     pub fn record_penalty_upsert(&self, dto: NodePenaltyDto) {
         let key = PenaltyDeleteKeyDto {
+            codex_grant: dto.codex_grant.clone(),
             node_key: dto.node_key.clone(),
             model_scope: dto.model_scope.clone(),
         };
@@ -189,6 +191,7 @@ impl DirtyDeltaRing {
 
     pub fn record_credential_health_upsert(&self, dto: PersistedCredentialHealthDto) {
         let key = CredentialHealthKey {
+            codex_grant: dto.codex_grant.clone(),
             node_key: dto.node_key.clone(),
             axis: dto.axis.clone(),
             scope_kind: dto.scope_kind.clone(),
@@ -208,6 +211,7 @@ impl DirtyDeltaRing {
 
     pub fn record_credential_health_delete(&self, key_dto: CredentialHealthDeleteKeyDto) {
         let key = CredentialHealthKey {
+            codex_grant: key_dto.codex_grant.clone(),
             node_key: key_dto.node_key.clone(),
             axis: key_dto.axis.clone(),
             scope_kind: key_dto.scope_kind.clone(),
@@ -283,6 +287,8 @@ impl DirtyDeltaRing {
                 daily_session_creations: Vec::new(),
                 credential_health_upserts: Vec::new(),
                 credential_health_deletes: Vec::new(),
+                penalty_revisions: Vec::new(),
+                credential_health_revisions: Vec::new(),
                 remaining: g.sticky.len()
                     + g.penalties.len()
                     + g.reset_watermarks.len()
@@ -314,18 +320,31 @@ impl DirtyDeltaRing {
             taken += 1;
         }
 
-        for (k, v) in &g.penalties {
+        // Drain earlier operations first even if the limit splits two aliases
+        // across batches. Retain the original revision across the DTO split.
+        let mut penalties: Vec<_> = g.penalties.iter().collect();
+        penalties.sort_unstable_by_key(|(_, v)| v.rev);
+        let mut penalty_revisions = Vec::new();
+        let mut delete_revisions = Vec::new();
+        for (k, v) in penalties {
             if taken >= max_items {
                 break;
             }
             match &v.op {
-                PenaltyDeltaOp::Upsert(dto) => penalty_upserts.push(dto.clone()),
-                PenaltyDeltaOp::Delete(dk) => penalty_deletes.push(dk.clone()),
+                PenaltyDeltaOp::Upsert(dto) => {
+                    penalty_upserts.push(dto.clone());
+                    penalty_revisions.push(v.rev);
+                }
+                PenaltyDeltaOp::Delete(dk) => {
+                    penalty_deletes.push(dk.clone());
+                    delete_revisions.push(v.rev);
+                }
             }
             markers.push(BatchMarker::Penalty(k.clone(), v.rev));
             taken += 1;
         }
 
+        penalty_revisions.append(&mut delete_revisions);
         for (k, v) in &g.reset_watermarks {
             if taken >= max_items {
                 break;
@@ -344,18 +363,28 @@ impl DirtyDeltaRing {
             taken += 1;
         }
 
-        for (k, v) in &g.credential_health {
+        let mut health: Vec<_> = g.credential_health.iter().collect();
+        health.sort_unstable_by_key(|(_, v)| v.rev);
+        let mut credential_health_revisions = Vec::new();
+        for (k, v) in health {
             if taken >= max_items {
                 break;
             }
             match &v.op {
-                CredentialHealthDeltaOp::Upsert(dto) => credential_health_upserts.push(dto.clone()),
-                CredentialHealthDeltaOp::Delete(dk) => credential_health_deletes.push(dk.clone()),
+                CredentialHealthDeltaOp::Upsert(dto) => {
+                    credential_health_upserts.push(dto.clone());
+                    credential_health_revisions.push(v.rev);
+                }
+                CredentialHealthDeltaOp::Delete(dk) => {
+                    credential_health_deletes.push(dk.clone());
+                    delete_revisions.push(v.rev);
+                }
             }
             markers.push(BatchMarker::CredentialHealth(k.clone(), v.rev));
             taken += 1;
         }
 
+        credential_health_revisions.append(&mut delete_revisions);
         let batch_id = if markers.is_empty() {
             None
         } else {
@@ -387,6 +416,8 @@ impl DirtyDeltaRing {
             daily_session_creations,
             credential_health_upserts,
             credential_health_deletes,
+            penalty_revisions,
+            credential_health_revisions,
             remaining: total_pending.saturating_sub(taken),
         }
     }
