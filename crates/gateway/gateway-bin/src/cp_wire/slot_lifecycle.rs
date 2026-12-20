@@ -19,7 +19,7 @@ use std::time::Duration;
 use vm2_jobs::{JobOutcome, JobRunner, JobSpec, job};
 use vm2_panel::handlers::slots::slot_lifecycle_routes::SlotLifecycleBundle;
 use vm2_panel::slot_archive::{
-    DEFAULT_ARCHIVE_MAX_AGE_DAYS, DEFAULT_ARCHIVE_MAX_BYTES, slot_archive_root, slot_archive_usage,
+    DEFAULT_ARCHIVE_MAX_AGE_DAYS, DEFAULT_ARCHIVE_MAX_BYTES, slot_archive_root,
 };
 use vm2_panel::slot_judge::{SlotJudge, SlotJudgeRuntime};
 use vm2_panel::slot_reconciler::{SlotReconcileRuntime, SlotReconciler};
@@ -2084,7 +2084,20 @@ fn inventory_tables() -> Vec<(&'static str, String)> {
         ),
     ]
 }
-const INVENTORY_SETTINGS_SQL: &str = "SELECT key, value FROM settings WHERE key IN ('afo_supplier_tags','gemini_slot_prefs','active_vm') OR key LIKE 'vm_test_schedule:%'";
+/// Node's settings read plus the scoped `active_vm:<scope>` pointers (literal prefix, never a
+/// `LIKE` pattern whose `_` would match any character).
+const INVENTORY_SETTINGS_SQL: &str = "SELECT key, value FROM settings WHERE key IN ('afo_supplier_tags','gemini_slot_prefs','active_vm') OR key LIKE 'vm_test_schedule:%' OR starts_with(key, 'active_vm:')";
+
+/// Whole read-only collection (files, PG, CRAG, hosts, residue, Gemini, archive): well under the
+/// 180 s `slot-reconciler` job deadline, which aborts the task, so a slow source leaves time to
+/// publish a report and run the fixes.
+const INVENTORY_COLLECT_BUDGET: Duration = Duration::from_secs(120);
+/// Every host's Docker listing together; a host not done by then is reported `timed out`.
+const INVENTORY_HOSTS_BUDGET: Duration = Duration::from_secs(60);
+/// One Docker GET of one host.
+const INVENTORY_HOST_READ: Duration = Duration::from_secs(25);
+/// Hosts listed at once.
+const INVENTORY_HOST_PARALLELISM: usize = 4;
 
 /// `readDb`: one READ ONLY transaction with short lock/statement timeouts; each read behind a
 /// savepoint, so a failed table comes back `null` (listed in `errors`) and the rest go on.
@@ -2156,48 +2169,43 @@ fn inventory_parse_json(v: Option<&Value>, fallback: Value) -> Value {
 }
 
 /// `readSlotFiles(root)`: slot records, slot dirs, chat files, the `active.json` pointer.
+///
+/// Records go through the same strict [`vm2_slot::vm_file::scan_vm_records`] as every other slot
+/// reader: an unreadable or non-object file, one without an id, or one whose id differs from its
+/// name is an `errors` entry (never a slot, never silently dropped), and so is any directory entry
+/// that cannot be enumerated. A non-empty `errors` makes the scan unsafe for fixes.
 fn inventory_read_slot_files(root: &std::path::Path) -> Value {
     let dir = root.join("vms");
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return json!({
-            "vms": null, "vmDirs": null, "chatFiles": [], "active": null,
-            "errors": [format!("cannot read {}", dir.display())],
-        });
-    };
-    let entries: Vec<std::fs::DirEntry> = entries.filter_map(Result::ok).collect();
-    let dir_s = dir.to_string_lossy().into_owned();
-    let mut vms = Vec::new();
-    let mut errors = Vec::new();
-    for name in vm2_slot::vm_file::list_vm_record_files(&dir_s) {
-        let base = &name[..name.len() - 5];
-        match std::fs::read_to_string(dir.join(&name))
-            .map_err(|e| e.to_string())
-            .and_then(|t| serde_json::from_str::<Value>(&t).map_err(|e| e.to_string()))
-        {
-            Ok(Value::Object(mut o)) => {
-                let id_ok = o.get("id").is_some_and(|v| match v {
-                    Value::Null => false,
-                    Value::Bool(b) => *b,
-                    Value::String(t) => !t.is_empty(),
-                    Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0),
-                    _ => true,
-                });
-                if !id_ok {
-                    o.insert("id".into(), json!(base));
-                }
-                vms.push(Value::Object(o));
-            }
-            Ok(_) => {}
-            Err(e) => errors.push(json!(format!("{name}: {e}"))),
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(rd) => rd,
+        Err(e) => {
+            return json!({
+                "vms": null, "vmDirs": null, "chatFiles": [], "active": null,
+                "errors": [format!("cannot read {}: {e}", dir.display())],
+            });
         }
-    }
+    };
+    let mut errors = Vec::new();
     let mut vm_dirs = Vec::new();
     let mut chat_files = Vec::new();
-    for e in &entries {
+    for e in entries {
+        let e = match e {
+            Ok(e) => e,
+            Err(err) => {
+                errors.push(json!(format!("{}: {err}", dir.display())));
+                continue;
+            }
+        };
         let Ok(name) = e.file_name().into_string() else {
             continue;
         };
-        let Ok(ft) = e.file_type() else { continue };
+        let ft = match e.file_type() {
+            Ok(ft) => ft,
+            Err(err) => {
+                errors.push(json!(format!("{name}: {err}")));
+                continue;
+            }
+        };
         if ft.is_dir()
             && !name.starts_with('.')
             && !vm2_slot::vm_file::is_reserved_vm_id(&name)
@@ -2210,15 +2218,129 @@ fn inventory_read_slot_files(root: &std::path::Path) -> Value {
             chat_files.push(json!(id));
         }
     }
+    let (records, skipped) = vm2_slot::vm_file::scan_vm_records(&dir.to_string_lossy());
+    let vms: Vec<Value> = records
+        .into_iter()
+        .map(|(_, o)| to_serde(&JsValue::Object(o)))
+        .collect();
+    for sk in skipped {
+        use vm2_slot::vm_file::SkippedRecord;
+        errors.push(json!(match sk {
+            SkippedRecord::Unreadable(f) => format!("{f}: unreadable or not a JSON object"),
+            SkippedRecord::NoId(f) => format!("{f}: no id"),
+            SkippedRecord::IdMismatch { file, id } => {
+                format!("{file}: id {id:?} differs from the file name")
+            }
+        }));
+    }
     let active_raw = std::fs::read_to_string(dir.join("active.json")).ok();
+    // The same parser as the D3 repair (`active_vm` or the legacy `vm_id` alias).
     let active = active_raw
         .as_deref()
-        .and_then(|t| serde_json::from_str::<Value>(t).ok())
-        .and_then(|v| v.get("active_vm").cloned())
-        .unwrap_or(Value::Null);
+        .and_then(parse_active_vm_file_id)
+        .map_or(Value::Null, Value::String);
     json!({
         "vms": vms, "vmDirs": vm_dirs, "chatFiles": chat_files, "active": active,
         "active_raw": active_raw, "errors": errors,
+    })
+}
+
+/// The slot target of an `active_vm` / `active_vm:<scope>` setting value as the D3 repair reads
+/// it ([`parse_active_vm_setting_target`]: JSON string, `{active_vm}` / `{vm_id}` object, or the
+/// raw text), or `None` when the value names no slot (`null`, numbers, objects without an id).
+fn active_vm_setting_pointer(raw: &str) -> Option<String> {
+    if let Ok(v) = serde_json::from_str::<Value>(raw) {
+        let names_slot = match &v {
+            Value::String(_) | Value::Number(_) => true,
+            Value::Object(o) => {
+                o.get("active_vm").is_some_and(Value::is_string)
+                    || o.get("vm_id").is_some_and(Value::is_string)
+            }
+            _ => false,
+        };
+        if !names_slot {
+            return None;
+        }
+    }
+    Some(parse_active_vm_setting_target(raw)).filter(|t| !t.trim().is_empty())
+}
+
+/// `snap.activeVm`: the `active.json` pointer and the global `active_vm` setting, each parsed
+/// by the helper the D3 repair uses, so a raw (non-JSON) id or an object setting is judged by
+/// its slot id, never dropped or stringified.
+fn inventory_active_vm(files: &Value, settings: Option<&Value>) -> Value {
+    let mut out = Map::new();
+    out.insert("file".into(), files["active"].clone());
+    if let Some(st) = settings {
+        let target = st
+            .get("active_vm")
+            .and_then(Value::as_str)
+            .and_then(active_vm_setting_pointer);
+        out.insert("settings".into(), target.map_or(Value::Null, Value::String));
+    }
+    Value::Object(out)
+}
+
+/// D3 for the scoped `active_vm:<scope>` settings (the global key is `buildInventory`'s
+/// `active_vm:settings`): one item per pointer to a slot that has no record, carrying the exact
+/// key and raw value the compare-and-delete repair needs. `None` slot list: not judged.
+fn scoped_active_vm_items(settings: &Value, vms: Option<&Vec<Value>>) -> Vec<Value> {
+    let (Some(st), Some(vms)) = (settings.as_object(), vms) else {
+        return Vec::new();
+    };
+    let live: HashSet<&str> = vms
+        .iter()
+        .filter_map(|v| v.get("id").and_then(Value::as_str))
+        .collect();
+    let mut out = Vec::new();
+    for (key, raw) in st {
+        if key == "active_vm" || !is_active_vm_setting_key(key) {
+            continue;
+        }
+        let Some(raw) = raw.as_str() else { continue };
+        let Some(target) = active_vm_setting_pointer(raw) else {
+            continue;
+        };
+        if live.contains(target.as_str())
+            || target.starts_with("gemini-")
+            || target.starts_with("gemini:")
+        {
+            continue;
+        }
+        out.push(json!({
+            "check": "D3",
+            "id": target,
+            "kind": "active_vm_setting",
+            "source": "pg_setting",
+            "setting_key": key,
+            "raw_value": raw,
+        }));
+    }
+    out
+}
+
+/// The egress residue live set: complete only when every slot record was read. `Err` names the
+/// source that was not (the scan is then reported unavailable rather than run on a partial set,
+/// where every exit of an unread slot would look orphaned).
+fn egress_live_set(
+    files: &Value,
+    proxies: &[Value],
+) -> Result<vm2_slot::egress::residue::LiveSet, &'static str> {
+    let files_ok = files["errors"].as_array().is_none_or(Vec::is_empty);
+    let Some(vms) = files["vms"].as_array().filter(|_| files_ok) else {
+        return Err("slot_files");
+    };
+    Ok(vm2_slot::egress::residue::LiveSet {
+        proxy_ids: proxies
+            .iter()
+            .filter_map(|p| p.get("id").and_then(Value::as_str).map(str::to_owned))
+            .collect(),
+        vm_ids: vms
+            .iter()
+            .filter_map(|v| v.get("id").and_then(Value::as_str).map(str::to_owned))
+            .collect(),
+        complete: true,
+        reason: String::new(),
     })
 }
 
@@ -2275,29 +2397,97 @@ fn inventory_read_crag_scope(base: &std::path::Path, scope: &str) -> Value {
 }
 
 /// `readHosts(socketDir)`: container and image listings (GET only) on this host and each node.
+///
+/// At most [`INVENTORY_HOST_PARALLELISM`] hosts are read at once, each Docker GET is bounded by
+/// [`INVENTORY_HOST_READ`], and the whole phase by [`INVENTORY_HOSTS_BUDGET`]: a host that has
+/// not answered by then is `{ id, error: "timed out" }` (incomplete coverage, never an orphan).
 async fn inventory_read_hosts(
     local: &vm2_slot::docker_engine::Engine<vm2_slot::docker_engine::UnixConnector>,
     socket_dir: &std::path::Path,
 ) -> Vec<Value> {
     use vm2_slot::docker_engine::Engine;
-    let mut nodes: Vec<(String, PathBuf)> = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(socket_dir) {
-        for e in rd.filter_map(Result::ok) {
-            let sock = e.path().join("docker.sock");
-            if e.file_type().is_ok_and(|t| t.is_dir())
-                && sock.exists()
-                && let Ok(name) = e.file_name().into_string()
-            {
-                nodes.push((name, sock));
+    let dir = socket_dir.to_path_buf();
+    let nodes = tokio::task::spawn_blocking(move || {
+        let mut nodes: Vec<(String, PathBuf)> = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for e in rd.filter_map(Result::ok) {
+                let sock = e.path().join("docker.sock");
+                if e.file_type().is_ok_and(|t| t.is_dir())
+                    && sock.exists()
+                    && let Ok(name) = e.file_name().into_string()
+                {
+                    nodes.push((name, sock));
+                }
             }
         }
+        nodes.sort();
+        nodes
+    })
+    .await
+    .unwrap_or_default();
+    let mut ids = vec!["local".to_owned()];
+    ids.extend(nodes.iter().map(|(id, _)| id.clone()));
+    let socks: HashMap<String, PathBuf> = nodes.into_iter().collect();
+    collect_hosts(
+        ids,
+        |id| {
+            let sock = socks.get(&id).cloned();
+            async move {
+                match sock {
+                    None => list_one(id, local).await,
+                    Some(sock) => list_one(id, &Engine::unix(&sock, "")).await,
+                }
+            }
+        },
+        INVENTORY_HOST_PARALLELISM,
+        INVENTORY_HOSTS_BUDGET,
+    )
+    .await
+}
+
+/// Read every host with at most `parallel` in flight and all of them within `budget`, in `ids`
+/// order; a host not finished in time is `{ id, error: "timed out" }`.
+async fn collect_hosts<F, Fut>(
+    ids: Vec<String>,
+    read: F,
+    parallel: usize,
+    budget: Duration,
+) -> Vec<Value>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Value>,
+{
+    use futures_util::StreamExt as _;
+    let mut done: HashMap<usize, Value> = HashMap::new();
+    let reads = futures_util::stream::iter(ids.clone().into_iter().enumerate())
+        .map(|(i, id)| {
+            let fut = read(id);
+            async move { (i, fut.await) }
+        })
+        .buffer_unordered(parallel.max(1));
+    let deadline = tokio::time::Instant::now() + budget;
+    {
+        let mut reads = std::pin::pin!(reads);
+        while let Ok(Some((i, v))) = tokio::time::timeout_at(deadline, reads.next()).await {
+            done.insert(i, v);
+        }
     }
-    nodes.sort();
-    async fn list_one(
-        id: String,
-        docker: &vm2_slot::docker_engine::Engine<vm2_slot::docker_engine::UnixConnector>,
-    ) -> Value {
-        let t = Duration::from_secs(60);
+    ids.into_iter()
+        .enumerate()
+        .map(|(i, id)| {
+            done.remove(&i)
+                .unwrap_or_else(|| json!({ "id": id, "error": "timed out" }))
+        })
+        .collect()
+}
+
+/// One host's container and image listings (GET only).
+async fn list_one(
+    id: String,
+    docker: &vm2_slot::docker_engine::Engine<vm2_slot::docker_engine::UnixConnector>,
+) -> Value {
+    {
+        let t = INVENTORY_HOST_READ;
         let read = |path: &'static str| async move {
             vm2_cluster::node_containers::docker_json(docker, path, t)
                 .await
@@ -2370,19 +2560,24 @@ async fn inventory_read_hosts(
             }
         }
     }
-    let mut hosts = vec![list_one("local".into(), local).await];
-    for (id, sock) in nodes {
-        let eng = Engine::unix(&sock, "");
-        hosts.push(list_one(id, &eng).await);
-    }
-    hosts
+}
+
+/// What [`GatewaySlotReconcileRuntime::collect_snapshot`] read.
+struct CollectedSnapshot {
+    snap: Value,
+    errors: Value,
+    /// D3 items of the scoped `active_vm:<scope>` settings ([`scoped_active_vm_items`]).
+    scoped_d3: Vec<Value>,
+    /// The exact `vms/active.json` and global `active_vm` setting texts the D3 repair compares.
+    active_file_raw: Option<String>,
+    settings_raw: Option<String>,
 }
 
 impl GatewaySlotReconcileRuntime {
     /// `collectSnapshot` + `buildInventory` + the in-process checks (`addInProcessChecks`),
     /// all read-only. A source that cannot be read is `null` in the snapshot, so its checks are
     /// reported as skipped (never as orphans); fixes re-read the live state on their own.
-    async fn collect_snapshot(&self) -> (Value, Value, Option<String>, Option<String>) {
+    async fn collect_snapshot(&self) -> CollectedSnapshot {
         let root = self.slots.project_root.clone();
         let root2 = root.clone();
         let files = tokio::task::spawn_blocking(move || inventory_read_slot_files(&root2))
@@ -2410,13 +2605,7 @@ impl GatewaySlotReconcileRuntime {
                     .filter_map(|(k, _)| k.strip_prefix("vm_test_schedule:").map(|id| json!(id)))
                     .collect();
                 snap.insert("testSchedules".into(), Value::Array(schedules));
-                snap.insert(
-                    "activeVm".into(),
-                    json!({
-                        "file": files["active"],
-                        "settings": inventory_parse_json(st.get("active_vm"), Value::Null),
-                    }),
-                );
+                snap.insert("activeVm".into(), inventory_active_vm(&files, Some(&st)));
                 let prefs = inventory_parse_json(st.get("gemini_slot_prefs"), json!({}));
                 snap.insert(
                     "gemini".into(),
@@ -2428,7 +2617,7 @@ impl GatewaySlotReconcileRuntime {
                 snap.insert("db".into(), db);
             }
             Err(e) => {
-                snap.insert("activeVm".into(), json!({ "file": files["active"] }));
+                snap.insert("activeVm".into(), inventory_active_vm(&files, None));
                 errors.insert("db".into(), json!(e));
             }
         }
@@ -2455,32 +2644,27 @@ impl GatewaySlotReconcileRuntime {
             .and_then(|d| d.get("proxies"))
             .and_then(Value::as_array)
             .cloned();
-        let vm_ids: Option<Vec<String>> = snap.get("vms").and_then(Value::as_array).map(|a| {
-            a.iter()
-                .filter_map(|v| v.get("id").and_then(Value::as_str).map(str::to_owned))
-                .collect()
-        });
-        if let (Some(proxies), Some(vm_ids), Some(exec)) =
-            (pg_proxies, vm_ids, self.slots.egress_runner.exec.get())
-        {
-            let live = vm2_slot::egress::residue::LiveSet {
-                proxy_ids: proxies
-                    .iter()
-                    .filter_map(|p| p.get("id").and_then(Value::as_str).map(str::to_owned))
-                    .collect(),
-                vm_ids,
-                complete: true,
-                reason: String::new(),
-            };
-            let scan = exec.scan_egress_residue(&live).await;
-            let items: Vec<Value> = vm2_slot::egress::residue::residue_items(&scan, true)
-                .into_iter()
-                .map(|it| json!({ "kind": it.kind, "name": it.name, "reason": it.reason }))
-                .collect();
-            snap.insert(
-                "egressResidue".into(),
-                json!({ "items": items, "unavailable": scan.unavailable }),
-            );
+        if let (Some(proxies), Some(exec)) = (pg_proxies, self.slots.egress_runner.exec.get()) {
+            match egress_live_set(&files, &proxies) {
+                Ok(live) => {
+                    let scan = exec.scan_egress_residue(&live).await;
+                    let items: Vec<Value> = vm2_slot::egress::residue::residue_items(&scan, true)
+                        .into_iter()
+                        .map(|it| json!({ "kind": it.kind, "name": it.name, "reason": it.reason }))
+                        .collect();
+                    snap.insert(
+                        "egressResidue".into(),
+                        json!({ "items": items, "unavailable": scan.unavailable }),
+                    );
+                }
+                // A partial slot list would make every exit of an unread slot look orphaned.
+                Err(source) => {
+                    snap.insert(
+                        "egressResidue".into(),
+                        json!({ "items": [], "unavailable": [source] }),
+                    );
+                }
+            }
         }
         if let Some(host) = self.inventory.gemini_host.as_ref() {
             match tokio::time::timeout(Duration::from_secs(30), host.call("list", json!({}))).await
@@ -2502,29 +2686,36 @@ impl GatewaySlotReconcileRuntime {
                 }
             }
         }
-        let active_file_raw = files["active_raw"].as_str().map(str::to_owned);
-        let settings_raw = snap
+        let settings = snap
             .get("db")
             .and_then(|d| d.get("settings"))
-            .and_then(|st| st.get("active_vm"))
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        (
-            Value::Object(snap),
-            Value::Object(errors),
-            active_file_raw,
-            settings_raw,
-        )
+            .cloned()
+            .unwrap_or(Value::Null);
+        CollectedSnapshot {
+            scoped_d3: scoped_active_vm_items(&settings, snap.get("vms").and_then(Value::as_array)),
+            active_file_raw: files["active_raw"].as_str().map(str::to_owned),
+            settings_raw: settings
+                .get("active_vm")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            snap: Value::Object(snap),
+            errors: Value::Object(errors),
+        }
     }
 
     /// The whole Node report: `buildInventory(collectSnapshot())` + `root` + `collect_errors` +
     /// `duration_ms`, with the in-process checks merged (`addInProcessChecks`).
     async fn inventory_report(&self, now: i64) -> Result<Value, String> {
         let started = std::time::Instant::now();
-        let (snap, errors, active_file_raw, settings_raw) =
-            tokio::time::timeout(Duration::from_secs(300), self.collect_snapshot())
-                .await
-                .map_err(|_| "inventory_timeout".to_owned())?;
+        let CollectedSnapshot {
+            snap,
+            errors,
+            mut scoped_d3,
+            active_file_raw,
+            settings_raw,
+        } = tokio::time::timeout(INVENTORY_COLLECT_BUDGET, self.collect_snapshot())
+            .await
+            .map_err(|_| "inventory_timeout".to_owned())?;
         let live: HashSet<String> = snap["vms"]
             .as_array()
             .into_iter()
@@ -2548,22 +2739,43 @@ impl GatewaySlotReconcileRuntime {
                 json!(started.elapsed().as_millis() as u64),
             );
         }
-        self.add_in_process_checks(&mut report, &live, now);
+        // The archive traversals stat every archived file: on the blocking pool, bounded by
+        // what is left of the collection budget.
+        let archive_root = slot_archive_root(&self.data_dir);
+        let left = INVENTORY_COLLECT_BUDGET.saturating_sub(started.elapsed());
+        let archives = tokio::time::timeout(
+            left,
+            tokio::task::spawn_blocking(move || {
+                vm2_panel::slot_archive::list_slot_archive_records(&archive_root, false, 0)
+            }),
+        )
+        .await
+        .map_err(|_| "inventory_timeout".to_owned())?
+        .map_err(|e| format!("inventory_archive_failed: {e}"))?;
+        self.add_in_process_checks(&mut report, &live, &archives, now);
+        if let Some(items) = report["items"].as_array_mut() {
+            items.append(&mut scoped_d3);
+        }
         self.attach_fixer_fields(&mut report, active_file_raw, settings_raw);
         Ok(report)
     }
 
     /// `addInProcessChecks`: B4 (force-retired slots whose node kept its copy), C2 (watchdog
     /// state of slots that are gone), H1 (archive above its cap) — only this process sees them.
-    fn add_in_process_checks(&self, report: &mut Value, live: &HashSet<String>, now: i64) {
+    fn add_in_process_checks(
+        &self,
+        report: &mut Value,
+        live: &HashSet<String>,
+        archives: &[vm2_panel::slot_archive::ArchiveEntry],
+        now: i64,
+    ) {
         let mut extra = Vec::new();
         for id in self.slots.lifecycle.deps.watchdog.tracked_ids() {
             if !live.contains(&id) && !id.starts_with("gemini-") && !id.starts_with("gemini:") {
                 extra.push(json!({ "check": "C2", "id": id }));
             }
         }
-        let archive_root = slot_archive_root(&self.data_dir);
-        for dr in vm2_panel::slot_archive::list_deferred_remote_records(&archive_root) {
+        for dr in vm2_panel::slot_archive::deferred_remote_records_of(archives.iter().rev()) {
             // A reused slot id is live again: its archive is not a leftover.
             if dr["id"]
                 .as_str()
@@ -2579,10 +2791,9 @@ impl GatewaySlotReconcileRuntime {
                 "since": dr.get("since").cloned().unwrap_or(Value::Null),
             }));
         }
-        let usage = slot_archive_usage(&archive_root);
+        let usage = vm2_panel::slot_archive::slot_archive_usage_of(archives);
         let total_bytes = usage.get("bytes").and_then(Value::as_u64).unwrap_or(0);
         let cutoff = now - (DEFAULT_ARCHIVE_MAX_AGE_DAYS as i64) * 86_400_000;
-        let archives = vm2_panel::slot_archive::list_slot_archive_records(&archive_root, false, 0);
         let expired = archives.iter().filter(|e| e.at_ms < cutoff).count();
         if total_bytes > DEFAULT_ARCHIVE_MAX_BYTES || expired > 0 {
             extra.push(json!({
@@ -2716,6 +2927,10 @@ mod tests {
                 "INSERT INTO settings (key, value) VALUES
                    ('afo_supplier_tags', '{{\"vm:vm-gone\":{{\"supplier_id\":\"s1\"}}}}'),
                    ('active_vm', '\"vm-gone\"'),
+                   ('active_vm:u-raw', 'vm-raw-gone'),
+                   ('active_vm:u-obj', '{{\"vm_id\":\"vm-obj-gone\"}}'),
+                   ('active_vm:u-live', '\"vm-live\"'),
+                   ('activeXvm:wild', '\"vm-wild\"'),
                    ('vm_test_schedule:vm-gone', '{{}}');
                  INSERT INTO vm_pools (id, name, created_at, updated_at) VALUES ('pool-x', 'X', 'now', 'now');
                  INSERT INTO vm_pool_members (pool_id, vm_id, created_at) VALUES ('pool-x', 'vm-gone', 'now');
@@ -2776,6 +2991,66 @@ mod tests {
         assert!(has("D3", &|it| it["kind"] == json!("supplier_tag:vm")));
         assert!(has("D3", &|it| it["kind"] == json!("test_schedule")));
         assert!(has("D3", &|it| it["kind"] == json!("active_vm:settings")));
+
+        // R25 P2-4: the production settings read selects the scoped `active_vm:*` pointers by
+        // literal prefix (never `activeXvm:*`), and each one with no slot becomes a repairable D3
+        // item carrying its exact key and raw value (raw ids, object settings, JSON strings).
+        assert!(st.get("active_vm:u-raw").is_some(), "{st}");
+        assert!(
+            st.get("activeXvm:wild").is_none(),
+            "LIKE wildcard leaked: {st}"
+        );
+        let vms = vec![json!({ "id": "vm-live" })];
+        let scoped = scoped_active_vm_items(st, Some(&vms));
+        let by_key = |k: &str| {
+            scoped
+                .iter()
+                .find(|it| it["setting_key"] == json!(k))
+                .cloned()
+        };
+        let raw = by_key("active_vm:u-raw").expect("raw scoped pointer");
+        assert_eq!(raw["id"], json!("vm-raw-gone"));
+        assert_eq!(raw["raw_value"], json!("vm-raw-gone"));
+        assert_eq!(raw["kind"], json!("active_vm_setting"));
+        let obj = by_key("active_vm:u-obj").expect("object scoped pointer");
+        assert_eq!(obj["id"], json!("vm-obj-gone"));
+        assert_eq!(obj["raw_value"], json!("{\"vm_id\":\"vm-obj-gone\"}"));
+        assert!(
+            by_key("active_vm:u-live").is_none(),
+            "live target is not an orphan"
+        );
+        assert!(
+            by_key("active_vm").is_none(),
+            "the global key stays buildInventory's"
+        );
+        let db_row_ids = HashSet::new();
+        for it in &scoped {
+            assert!(
+                vm2_panel::slot_reconciler::fixable_item(it, &db_row_ids),
+                "{it}"
+            );
+        }
+        // The repair's compare-and-delete accepts exactly the scanned key + raw value.
+        assert!(
+            d3_delete_pg_setting_if_matches(
+                &store,
+                "active_vm:u-raw",
+                "vm-raw-gone",
+                "vm-raw-gone"
+            )
+            .await
+            .expect("cas raw")
+        );
+        assert!(
+            d3_delete_pg_setting_if_matches(
+                &store,
+                "active_vm:u-obj",
+                "vm-obj-gone",
+                "{\"vm_id\":\"vm-obj-gone\"}"
+            )
+            .await
+            .expect("cas object")
+        );
 
         drop(pool);
         admin
@@ -4470,5 +4745,196 @@ mod tests {
             std::panic::resume_unwind(payload);
         }
         teardown_res.expect("P2-1: isolated PG18 schema teardown must succeed cleanly");
+    }
+
+    fn r25_tmp(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "r25-{tag}-{}-{}",
+            std::process::id(),
+            vm2_jscompat::time::now_millis()
+        ));
+        std::fs::create_dir_all(dir.join("vms")).unwrap();
+        dir
+    }
+
+    /// R25 P2-3: the collector reads slot records as strictly as every other slot reader: a
+    /// non-object, id-less or id-mismatched record is an error (never a synthesized or silently
+    /// dropped slot), so the scan is unsafe for fixes and the egress live set is not complete.
+    #[test]
+    fn r25_p2_3_malformed_slot_records_are_collect_errors_and_block_the_live_set() {
+        let root = r25_tmp("files");
+        let vms = root.join("vms");
+        std::fs::write(
+            vms.join("vm-ok.json"),
+            r#"{"id":"vm-ok","status":"running"}"#,
+        )
+        .unwrap();
+        std::fs::write(vms.join("vm-noid.json"), r#"{"status":"running"}"#).unwrap();
+        std::fs::write(vms.join("vm-a.json"), r#"{"id":"vm-b"}"#).unwrap();
+        std::fs::write(vms.join("vm-arr.json"), "[1,2]").unwrap();
+        std::fs::write(vms.join("vm-bad.json"), "{not json").unwrap();
+        std::fs::write(vms.join("active.json"), r#"{"vm_id":"vm-alias"}"#).unwrap();
+        let files = inventory_read_slot_files(&root);
+        let ids: Vec<&str> = files["vms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["vm-ok"], "only the well-formed record is a slot");
+        let errors = files["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 4, "{errors:?}");
+        for name in ["vm-noid.json", "vm-a.json", "vm-arr.json", "vm-bad.json"] {
+            assert!(
+                errors.iter().any(|e| e.as_str().unwrap().starts_with(name)),
+                "{name} not reported: {errors:?}"
+            );
+        }
+        // The legacy `vm_id` alias of `active.json` is read like the repair reads it.
+        assert_eq!(files["active"], json!("vm-alias"));
+        assert_eq!(
+            egress_live_set(&files, &[json!({ "id": "px-1" })]),
+            Err("slot_files"),
+            "a partial slot list must not be a complete live set"
+        );
+        std::fs::remove_file(vms.join("vm-noid.json")).unwrap();
+        std::fs::remove_file(vms.join("vm-a.json")).unwrap();
+        std::fs::remove_file(vms.join("vm-arr.json")).unwrap();
+        std::fs::remove_file(vms.join("vm-bad.json")).unwrap();
+        let clean = inventory_read_slot_files(&root);
+        let live = egress_live_set(&clean, &[json!({ "id": "px-1" })]).expect("complete");
+        assert!(live.complete);
+        assert_eq!(live.vm_ids, vec!["vm-ok".to_owned()]);
+        assert_eq!(live.proxy_ids, vec!["px-1".to_owned()]);
+
+        let missing = inventory_read_slot_files(&root.join("nope"));
+        assert!(missing["vms"].is_null());
+        assert_eq!(egress_live_set(&missing, &[]), Err("slot_files"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// R25 P2-4: `snap.activeVm` and the scoped pointers go through the repair's parsers, so a
+    /// raw (non-JSON) id, an object setting and the file's `vm_id` alias are all judged by their
+    /// slot id, and every pointer item keeps the exact raw text for compare-and-delete.
+    #[test]
+    fn r25_p2_4_active_vm_pointers_use_the_shared_parsers() {
+        for (raw, want) in [
+            ("\"vm-1\"", Some("vm-1")),
+            ("vm-raw", Some("vm-raw")),
+            ("{\"active_vm\":\"vm-2\"}", Some("vm-2")),
+            ("{\"vm_id\":\"vm-3\"}", Some("vm-3")),
+            ("{\"other\":1}", None),
+            ("null", None),
+            ("\"\"", None),
+            ("  ", None),
+        ] {
+            assert_eq!(active_vm_setting_pointer(raw).as_deref(), want, "{raw}");
+            if let Some(w) = want {
+                assert_eq!(parse_active_vm_setting_target(raw), w, "{raw}");
+            }
+        }
+        let files = json!({ "active": "vm-file" });
+        let settings = json!({ "active_vm": "{\"vm_id\":\"vm-obj\"}" });
+        let av = inventory_active_vm(&files, Some(&settings));
+        assert_eq!(av, json!({ "file": "vm-file", "settings": "vm-obj" }));
+        assert_eq!(
+            inventory_active_vm(&files, Some(&json!({ "active_vm": "raw-id" })))["settings"],
+            json!("raw-id")
+        );
+        assert_eq!(
+            inventory_active_vm(&files, None),
+            json!({ "file": "vm-file" })
+        );
+
+        // buildInventory + attach_fixer_fields: the global setting and the file pointer.
+        let snap = json!({
+            "vms": [], "db": { "settings": settings },
+            "activeVm": av, "testSchedules": [], "gemini": { "prefs": {} },
+        });
+        let report = vm2_panel::slot_inventory::build_inventory(&snap, 0, false);
+        let kinds: Vec<&str> = report["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|it| it["check"] == json!("D3"))
+            .filter_map(|it| it["kind"].as_str())
+            .collect();
+        assert!(kinds.contains(&"active_vm:file") && kinds.contains(&"active_vm:settings"));
+
+        let scoped = scoped_active_vm_items(
+            &json!({
+                "active_vm": "\"vm-global\"",
+                "active_vm:a": "vm-a-raw",
+                "active_vm:b": "{\"active_vm\":\"vm-b\"}",
+                "active_vm:c": "\"gemini-x\"",
+                "active_vm:d": "{\"other\":1}",
+                "vm_test_schedule:x": "{}",
+            }),
+            Some(&vec![]),
+        );
+        let keys: Vec<&str> = scoped
+            .iter()
+            .filter_map(|it| it["setting_key"].as_str())
+            .collect();
+        assert_eq!(keys, vec!["active_vm:a", "active_vm:b"]);
+        assert_eq!(scoped[0]["raw_value"], json!("vm-a-raw"));
+        assert_eq!(scoped[1]["raw_value"], json!("{\"active_vm\":\"vm-b\"}"));
+        assert!(scoped_active_vm_items(&json!({ "active_vm:a": "x" }), None).is_empty());
+    }
+
+    /// R25 P2-5: hosts are read with bounded parallelism inside one budget; a hung host is a
+    /// `timed out` host (incomplete coverage) and the phase ends on time, so the scheduled scan
+    /// publishes well before the 180 s job deadline.
+    #[tokio::test(start_paused = true)]
+    async fn r25_p2_5_slow_hosts_finish_within_the_budget_as_timed_out() {
+        let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ids: Vec<String> = (0..10).map(|i| format!("node-{i}")).collect();
+        let started = tokio::time::Instant::now();
+        let hosts = collect_hosts(
+            ids,
+            |id: String| {
+                let (in_flight, peak) = (Arc::clone(&in_flight), Arc::clone(&peak));
+                async move {
+                    use std::sync::atomic::Ordering::SeqCst;
+                    let now = in_flight.fetch_add(1, SeqCst) + 1;
+                    peak.fetch_max(now, SeqCst);
+                    let n: u64 = id.trim_start_matches("node-").parse().unwrap();
+                    // Three hosts never answer; the rest take 5 s each.
+                    if n % 4 == 1 {
+                        std::future::pending::<()>().await;
+                    }
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    in_flight.fetch_sub(1, SeqCst);
+                    json!({ "id": id, "containers": [], "images": [] })
+                }
+            },
+            INVENTORY_HOST_PARALLELISM,
+            INVENTORY_HOSTS_BUDGET,
+        )
+        .await;
+        let took = started.elapsed();
+        assert!(took <= INVENTORY_HOSTS_BUDGET, "{took:?}");
+        assert!(INVENTORY_COLLECT_BUDGET < Duration::from_secs(180));
+        assert!(peak.load(std::sync::atomic::Ordering::SeqCst) <= INVENTORY_HOST_PARALLELISM);
+        assert_eq!(hosts.len(), 10);
+        for (i, h) in hosts.iter().enumerate() {
+            assert_eq!(h["id"], json!(format!("node-{i}")), "order kept");
+            if i % 4 == 1 {
+                assert_eq!(h["error"], json!("timed out"), "{h}");
+            } else {
+                assert!(h["containers"].is_array(), "{h}");
+            }
+        }
+        // A timed-out host is incomplete coverage for its checks, never an orphan source.
+        let snap = json!({ "vms": [], "hosts": hosts });
+        let report = vm2_panel::slot_inventory::build_inventory(&snap, 0, false);
+        let b1: Vec<&Value> = report["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|it| it["check"] == json!("B1"))
+            .collect();
+        assert_eq!(b1.len(), 3, "{b1:?}");
     }
 }

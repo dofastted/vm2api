@@ -712,7 +712,11 @@ pub fn list_slot_archive_records(
 
 /// Summarize total archive count and footprint.
 pub fn slot_archive_usage(root: &Path) -> Value {
-    let all = list_slot_archive_records(root, true, 0);
+    slot_archive_usage_of(&list_slot_archive_records(root, true, 0))
+}
+
+/// [`slot_archive_usage`] of an archive listing already taken.
+pub fn slot_archive_usage_of(all: &[ArchiveEntry]) -> Value {
     let total_bytes: u64 = all.iter().map(|e| e.bytes).sum();
     json!({
         "count": all.len(),
@@ -983,8 +987,15 @@ pub fn prune_slot_archives(
 
 /// List archived slots that still have an uncleared `deferred_remote` marker (`B4` reconciler).
 pub fn list_deferred_remote_records(archive_root: &Path) -> Vec<Value> {
+    deferred_remote_records_of(&list_slot_archive_records(archive_root, true, 0))
+}
+
+/// [`list_deferred_remote_records`] of an archive listing already taken.
+pub fn deferred_remote_records_of<'a>(
+    entries: impl IntoIterator<Item = &'a ArchiveEntry>,
+) -> Vec<Value> {
     let mut out = Vec::new();
-    for entry in list_slot_archive_records(archive_root, true, 0) {
+    for entry in entries {
         let Ok(ref record) = entry.record else {
             continue;
         };

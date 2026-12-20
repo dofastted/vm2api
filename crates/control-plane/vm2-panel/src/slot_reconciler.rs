@@ -491,6 +491,45 @@ struct ReconcilerInner {
     last_tick: Option<Value>,
 }
 
+/// Write `<data_dir>/slot-inventory/last.json` (blocking; see `persist_last_report`).
+fn persist_last_blocking(
+    data_dir: &Path,
+    bytes: &[u8],
+    leader_check: &(dyn Fn() -> bool + Send + Sync),
+) {
+    if !leader_check() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        if let Err(e) = safe_inventory_io::write_last_json(data_dir, bytes, leader_check) {
+            tracing::warn!(error = %e, "[slot-reconciler] failed to persist last.json safely");
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let parent = data_dir.join("slot-inventory");
+        if let Err(e) = std::fs::create_dir_all(&parent) {
+            tracing::warn!(error = %e, "[slot-reconciler] failed to create slot-inventory dir");
+            return;
+        }
+        let seq = LAST_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(".last.json.tmp.{}.{seq}", std::process::id()));
+        if let Err(e) = std::fs::write(&tmp, bytes) {
+            tracing::warn!(error = %e, "[slot-reconciler] failed to write last.json.tmp");
+            return;
+        }
+        if !leader_check() {
+            let _ = std::fs::remove_file(&tmp);
+            return;
+        }
+        if let Err(e) = std::fs::rename(&tmp, parent.join("last.json")) {
+            let _ = std::fs::remove_file(&tmp);
+            tracing::warn!(error = %e, "[slot-reconciler] failed to rename last.json");
+        }
+    }
+}
+
 pub struct SlotReconciler {
     settings: Arc<dyn SettingsStore>,
     judge: Arc<SlotJudge>,
@@ -498,7 +537,8 @@ pub struct SlotReconciler {
     clock: Arc<dyn Fn() -> i64 + Send + Sync>,
     leader_check: Arc<dyn Fn() -> bool + Send + Sync>,
     data_dir: Option<PathBuf>,
-    publish_lock: Mutex<()>,
+    /// Serializes `last.json` publication (held on the blocking pool, never on an async worker).
+    publish_lock: Arc<Mutex<()>>,
     running: AtomicBool,
     inner: Mutex<ReconcilerInner>,
 }
@@ -517,7 +557,7 @@ impl SlotReconciler {
             clock,
             leader_check: Arc::new(|| true),
             data_dir: None,
-            publish_lock: Mutex::new(()),
+            publish_lock: Arc::new(Mutex::new(())),
             running: AtomicBool::new(false),
             inner: Mutex::new(ReconcilerInner::default()),
         }
@@ -538,8 +578,11 @@ impl SlotReconciler {
         self
     }
 
-    fn persist_last_report(&self, report: &Value) {
-        let Some(data_dir) = self.data_dir.as_ref() else {
+    /// Publish `last.json` on the blocking pool (`sync_all` and the rename are file I/O). The
+    /// caller awaits it, so a run keeps its single-flight `running` ownership until the report
+    /// is on disk, and the leader check still runs right before the rename.
+    async fn persist_last_report(&self, report: &Value) {
+        let Some(data_dir) = self.data_dir.clone() else {
             return;
         };
         if !(self.leader_check)() {
@@ -548,39 +591,14 @@ impl SlotReconciler {
         let Ok(bytes) = serde_json::to_vec(report) else {
             return;
         };
-        let _pub_guard = self.publish_lock.lock();
-        if !(self.leader_check)() {
-            return;
-        }
-        #[cfg(unix)]
-        {
-            if let Err(e) =
-                safe_inventory_io::write_last_json(data_dir, &bytes, self.leader_check.as_ref())
-            {
-                tracing::warn!(error = %e, "[slot-reconciler] failed to persist last.json safely");
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            let parent = data_dir.join("slot-inventory");
-            if let Err(e) = std::fs::create_dir_all(&parent) {
-                tracing::warn!(error = %e, "[slot-reconciler] failed to create slot-inventory dir");
-                return;
-            }
-            let seq = LAST_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let tmp = parent.join(format!(".last.json.tmp.{}.{seq}", std::process::id()));
-            if let Err(e) = std::fs::write(&tmp, &bytes) {
-                tracing::warn!(error = %e, "[slot-reconciler] failed to write last.json.tmp");
-                return;
-            }
-            if !(self.leader_check)() {
-                let _ = std::fs::remove_file(&tmp);
-                return;
-            }
-            if let Err(e) = std::fs::rename(&tmp, parent.join("last.json")) {
-                let _ = std::fs::remove_file(&tmp);
-                tracing::warn!(error = %e, "[slot-reconciler] failed to rename last.json");
-            }
+        let lock = Arc::clone(&self.publish_lock);
+        let leader_check = Arc::clone(&self.leader_check);
+        let job = tokio::task::spawn_blocking(move || {
+            let _pub_guard = lock.lock();
+            persist_last_blocking(&data_dir, &bytes, leader_check.as_ref());
+        });
+        if let Err(e) = job.await {
+            tracing::warn!(error = %e, "[slot-reconciler] last.json publication job failed");
         }
     }
 
@@ -775,7 +793,34 @@ impl SlotReconciler {
 
         let mut enriched = Vec::with_capacity(raw_items.len());
         let mut fresh = 0usize;
-        {
+        if unsafe_reason.is_some() {
+            // An incomplete or implausible scan (unreadable slot files, a slot count drop) neither
+            // counts as a sighting nor resets one: its items are reported unconfirmed, and the
+            // pending table and scan counter stay as the last sane scan left them.
+            let mut g = self.inner.lock();
+            for mut item in raw_items {
+                let key = Self::item_key(&item);
+                let (scans, first_seen_ms) = match g.pending.get(&key) {
+                    Some(before) => (before.scans, before.first_seen_ms),
+                    None => {
+                        fresh += 1;
+                        (0, now)
+                    }
+                };
+                let fixable = fixable_item(&item, &db_row_ids);
+                if let Some(o) = item.as_object_mut() {
+                    o.insert("seen_count".into(), json!(scans));
+                    o.insert(
+                        "first_seen".into(),
+                        json!(crate::jscompat_local::iso_from_ms(first_seen_ms)),
+                    );
+                    o.insert("confirmed".into(), json!(false));
+                    o.insert("fixable".into(), json!(fixable));
+                }
+                enriched.push(item);
+            }
+            g.last_unsafe = unsafe_reason;
+        } else {
             let mut g = self.inner.lock();
             let prev_scan = g.scan_seq;
             let scan = prev_scan + 1;
@@ -826,11 +871,9 @@ impl SlotReconciler {
                 v.last_scan = scan;
                 true
             });
-            // Only advance the baseline on a sane scan (a zero-slot glitch cannot reset the guard).
-            if unsafe_reason.is_none() {
-                g.prev_total_slots = Some(total_slots);
-            }
-            g.last_unsafe = unsafe_reason;
+            // Only a sane scan advances the baseline (a zero-slot glitch cannot reset the guard).
+            g.prev_total_slots = Some(total_slots);
+            g.last_unsafe = None;
         }
 
         obj.insert(
@@ -862,7 +905,7 @@ impl SlotReconciler {
                 "new_orphans": fresh,
             }));
         }
-        self.persist_last_report(&report);
+        self.persist_last_report(&report).await;
         Ok(report)
     }
 
@@ -933,14 +976,16 @@ impl SlotReconciler {
         let mut unsafe_now = self.inner.lock().last_unsafe;
 
         if allowed_classes.is_empty() || self.judge.breaker_tripped() {
-            return Ok(self.publish_fix_block(
-                last_report,
-                &allowed_classes,
-                is_explicit,
-                started,
-                unsafe_now,
-                None,
-            ));
+            return Ok(self
+                .publish_fix_block(
+                    last_report,
+                    &allowed_classes,
+                    is_explicit,
+                    started,
+                    unsafe_now,
+                    None,
+                )
+                .await);
         }
 
         for round in 0..max_rounds {
@@ -1076,14 +1121,16 @@ impl SlotReconciler {
                 )
             })
             .collect();
-        let mut last_report = self.publish_fix_block(
-            last_report,
-            &allowed_classes,
-            is_explicit,
-            started,
-            unsafe_now,
-            Some(Value::Object(fixed_classes)),
-        );
+        let mut last_report = self
+            .publish_fix_block(
+                last_report,
+                &allowed_classes,
+                is_explicit,
+                started,
+                unsafe_now,
+                Some(Value::Object(fixed_classes)),
+            )
+            .await;
         if let Some(rec) = last_report
             .get_mut("reconcile")
             .and_then(Value::as_object_mut)
@@ -1100,14 +1147,14 @@ impl SlotReconciler {
             rec.insert("rounds".into(), json!(rounds));
         }
         self.inner.lock().last_report = Some(last_report.clone());
-        self.persist_last_report(&last_report);
+        self.persist_last_report(&last_report).await;
         Ok(last_report)
     }
 
     /// Node's `reconcile` block after a fix pass: `fixed` is the per-class count object over
     /// [`AUTOFIX_CLASSES`] (`null` when the scan was unsafe and no fix ran), `autofix` the classes
     /// this pass may fix, `operator_fix` the explicit classes of an operator run.
-    fn publish_fix_block(
+    async fn publish_fix_block(
         &self,
         mut report: Value,
         allowed: &HashSet<String>,
@@ -1169,7 +1216,7 @@ impl SlotReconciler {
                 "new_orphans": new_orphans,
             }));
         }
-        self.persist_last_report(&report);
+        self.persist_last_report(&report).await;
         report
     }
 }
@@ -1335,6 +1382,156 @@ mod p1_4_d3_reconciler_tests {
                 .any(|it| it["setting_key"] == json!("active_vm:u2"))
         );
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// R25 P2-6: `last.json` publication (`sync_all` + rename) runs on the blocking pool, and its
+    /// pre-rename leader check runs there too, never on the async worker that drives the scan.
+    #[tokio::test(flavor = "current_thread")]
+    async fn r25_p2_6_last_json_is_published_off_the_async_worker() {
+        struct Sane;
+        #[async_trait]
+        impl SlotReconcileRuntime for Sane {
+            async fn scan_inventory(&self) -> Result<(usize, Vec<Value>), String> {
+                Ok((4, Vec::new()))
+            }
+            async fn fix_item(&self, _item: &Value) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+        }
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-reconciler-r25-p26-{}-{}",
+            std::process::id(),
+            crate::jscompat_local::now_ms()
+        ));
+        let data = tmp.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let _ = std::fs::create_dir_all(tmp.join("vms"));
+        let lc =
+            crate::handlers::slots::credw::refresh::admin_refresh_tests::stub_lifecycle_for_test(
+                &tmp,
+            );
+        let settings: Arc<dyn SettingsStore> = Arc::new(MemorySettings::default());
+        let judge = Arc::new(SlotJudge::new(
+            lc,
+            settings.clone(),
+            Arc::new(NoopJudgeRt),
+            None,
+        ));
+        let checks: Arc<Mutex<Vec<std::thread::ThreadId>>> = Arc::default();
+        let seen = Arc::clone(&checks);
+        let rec = SlotReconciler::new(
+            settings,
+            judge,
+            Arc::new(Sane),
+            Arc::new(|| 1_800_000_000_000),
+        )
+        .with_data_dir(data.clone())
+        .with_leader_check(Arc::new(move || {
+            seen.lock().push(std::thread::current().id());
+            true
+        }));
+        rec.scan_once_guarded().await.expect("scan");
+        let worker = std::thread::current().id();
+        let ids = checks.lock().clone();
+        assert!(ids.len() >= 2, "{ids:?}");
+        assert_ne!(
+            *ids.last().unwrap(),
+            worker,
+            "the pre-rename leader check (and the write) must run on the blocking pool"
+        );
+        let disk: Value =
+            serde_json::from_slice(&std::fs::read(data.join("slot-inventory/last.json")).unwrap())
+                .unwrap();
+        assert_eq!(disk["totals"]["vms"], json!(4));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// R25 P2-3: a scan whose slot files could not all be read (or whose slot count collapsed)
+    /// neither counts toward nor resets a sighting: its items are unconfirmed, the confirmation
+    /// clock keeps the last sane scan's state, and a later sane scan continues from there.
+    #[tokio::test]
+    async fn r25_p2_3_incomplete_scans_do_not_advance_confirmations() {
+        struct FlakyFiles {
+            unreadable: Mutex<Vec<bool>>,
+        }
+        #[async_trait]
+        impl SlotReconcileRuntime for FlakyFiles {
+            async fn scan_inventory(&self) -> Result<(usize, Vec<Value>), String> {
+                unreachable!()
+            }
+            async fn collect_inventory(&self, _now_ms: i64) -> Result<Value, String> {
+                let bad = self.unreadable.lock().remove(0);
+                Ok(json!({
+                    "totals": { "vms": 5 },
+                    "coverage": { "D3": "ok" },
+                    "items": [{ "check": "D3", "id": "vm-x", "kind": "test_schedule" }],
+                    "collect_errors": { "files": if bad { json!(["vm-y.json: no id"]) } else { json!([]) } },
+                }))
+            }
+            async fn fix_item(&self, _item: &Value) -> Result<Value, String> {
+                Ok(json!({ "fixed": true }))
+            }
+        }
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-reconciler-r25-{}-{}",
+            std::process::id(),
+            crate::jscompat_local::now_ms()
+        ));
+        let _ = std::fs::create_dir_all(tmp.join("vms"));
+        let lc =
+            crate::handlers::slots::credw::refresh::admin_refresh_tests::stub_lifecycle_for_test(
+                &tmp,
+            );
+        let settings: Arc<dyn SettingsStore> = Arc::new(MemorySettings::default());
+        let judge = Arc::new(SlotJudge::new(
+            lc,
+            settings.clone(),
+            Arc::new(NoopJudgeRt),
+            None,
+        ));
+        let clock = Arc::new(AtomicI64::new(1_750_000_000_000));
+        let c = Arc::clone(&clock);
+        let rec = SlotReconciler::new(
+            settings,
+            judge,
+            Arc::new(FlakyFiles {
+                // unreadable, unreadable, sane, unreadable, sane
+                unreadable: Mutex::new(vec![true, true, false, true, false]),
+            }),
+            Arc::new(move || c.load(Ordering::Acquire)),
+        );
+        let step = CONFIRM_AGE_MS + 1_000;
+        let item = |r: &Value| r["items"][0].clone();
+
+        // Two incomplete scans 10+ minutes apart: never a sighting, never confirmed.
+        let r1 = rec.scan_once().await.unwrap();
+        clock.fetch_add(step, Ordering::AcqRel);
+        let r2 = rec.scan_once().await.unwrap();
+        assert_eq!(
+            r1["reconcile"]["fixes_skipped"],
+            json!("slot_files_unreadable")
+        );
+        assert_eq!(item(&r2)["confirmed"], json!(false));
+        assert_eq!(item(&r2)["seen_count"], json!(0));
+        assert!(rec.inner.lock().pending.is_empty(), "no sighting recorded");
+        assert_eq!(rec.inner.lock().scan_seq, 0, "scan counter not advanced");
+
+        // First sane scan: sighting #1.
+        clock.fetch_add(step, Ordering::AcqRel);
+        let r3 = rec.scan_once().await.unwrap();
+        assert_eq!(item(&r3)["seen_count"], json!(1));
+        assert_eq!(item(&r3)["confirmed"], json!(false));
+        // An incomplete scan in between: still unconfirmed, sighting #1 kept as it was.
+        clock.fetch_add(step, Ordering::AcqRel);
+        let r4 = rec.scan_once().await.unwrap();
+        assert_eq!(item(&r4)["seen_count"], json!(1));
+        assert_eq!(item(&r4)["confirmed"], json!(false));
+        // The next sane scan continues the streak: sighting #2, confirmed.
+        clock.fetch_add(step, Ordering::AcqRel);
+        let r5 = rec.scan_once().await.unwrap();
+        assert_eq!(item(&r5)["seen_count"], json!(2));
+        assert_eq!(item(&r5)["confirmed"], json!(true));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
