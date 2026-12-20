@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import type { UsageAccountRow } from '@/types/panel-usage'
 import type { Vm } from '@/types/panel-vm'
-import { ExternalLink } from 'lucide-react'
+import { ExternalLink, KeyRound } from 'lucide-react'
 import {
   expiresAtToMs,
   fmtResetClock,
@@ -54,6 +54,7 @@ import {
   VmQuotaActions,
   WindowBar,
 } from './usage-windows'
+import { useVmActions } from './vm-actions-context'
 import type { VmPageTheme } from './vm-page-theme'
 import { useVmPerms } from './vm-perms'
 import { summaryWindows, vmWindows } from './vm-rack-model'
@@ -664,6 +665,73 @@ function RowDetailAccountStatus({ vm }: { vm: Vm }) {
   )
 }
 
+function GeminiQuickLookSummary({
+  vm,
+  onOpenDetail,
+}: {
+  vm: Vm
+  onOpenDetail: () => void
+}) {
+  const env = vm.gemini!
+  const actions = useVmActions()
+  const perms = useVmPerms(actions.perms)
+  const showReauth =
+    typeof actions.openReauth === 'function' &&
+    perms.credential &&
+    env.auth_method !== 'api_key' &&
+    env.auth_state !== 'disabled' &&
+    (env.auth_state === 'reauth_required' ||
+      env.auth_state === 'unverified' ||
+      Boolean(env.oauth_imported))
+  const reauthText = env.oauth_imported
+    ? '完成官方 Google 授权'
+    : env.auth_state === 'reauth_required'
+      ? '重新授权'
+      : '去授权'
+  return (
+    <div
+      data-vm-quick-summary=''
+      className='mb-3 flex flex-wrap items-center gap-x-5 gap-y-2 rounded-lg border bg-card px-3 py-2.5 text-xs tabular-nums'
+    >
+      <span>
+        {env.auth_method === 'oauth'
+          ? geminiPlanLabel(env.account) || 'Google OAuth'
+          : 'API Key'}
+      </span>
+      <span>在途 {geminiCapacity(vm)}</span>
+      <span>排队 {vm.queue_depth ?? '—'}</span>
+      <span>
+        今日请求{' '}
+        {env.usage?.today_requests == null
+          ? '—'
+          : fmtNum(env.usage.today_requests)}
+      </span>
+      <div className='ms-auto flex items-center gap-2'>
+        {showReauth ? (
+          <Button
+            type='button'
+            size='sm'
+            className='h-7 text-xs'
+            onClick={(event) => actions.openReauth(vm, event.currentTarget)}
+          >
+            <KeyRound className='size-3.5' aria-hidden='true' />
+            {reauthText}
+          </Button>
+        ) : null}
+        <Button
+          type='button'
+          variant='link'
+          size='sm'
+          className='h-7 px-0 text-xs'
+          onClick={onOpenDetail}
+        >
+          打开完整详情 →
+        </Button>
+      </div>
+    </div>
+  )
+}
+
 function QuickLookSummary({
   vm,
   accounts,
@@ -676,36 +744,7 @@ function QuickLookSummary({
   onOpenDetail: () => void
 }) {
   if (vm.gemini) {
-    const env = vm.gemini
-    return (
-      <div
-        data-vm-quick-summary=''
-        className='mb-3 flex flex-wrap items-center gap-x-5 gap-y-2 rounded-lg border bg-card px-3 py-2.5 text-xs tabular-nums'
-      >
-        <span>
-          {env.auth_method === 'oauth'
-            ? geminiPlanLabel(env.account) || 'Google OAuth'
-            : 'API Key'}
-        </span>
-        <span>在途 {geminiCapacity(vm)}</span>
-        <span>排队 {vm.queue_depth ?? '—'}</span>
-        <span>
-          今日请求{' '}
-          {env.usage?.today_requests == null
-            ? '—'
-            : fmtNum(env.usage.today_requests)}
-        </span>
-        <Button
-          type='button'
-          variant='link'
-          size='sm'
-          className='ms-auto h-7 px-0 text-xs'
-          onClick={onOpenDetail}
-        >
-          打开完整详情 →
-        </Button>
-      </div>
-    )
+    return <GeminiQuickLookSummary vm={vm} onOpenDetail={onOpenDetail} />
   }
   const quickWindows = summaryWindows(vm, now)
   const today = vmTodayStats(vm, accounts)

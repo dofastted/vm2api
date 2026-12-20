@@ -3211,3 +3211,153 @@ test('importGeminiProxyText handles cached panel/proxies payload with undefined 
     client.clear()
   }
 })
+
+test('GeminiDetail exposes prominent regular reauth entry for reauth_required environments and bridges from unconfigured Google AI Plan card', () => {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  client.setQueryData(['panel', 'me'], { role: 'admin' })
+  client.setQueryData(['panel', 'gemini-environments'], {
+    available: true,
+    payload_state: 'installed',
+    release_activated: true,
+    environments: [
+      {
+        id: 'gemini-reauth-1',
+        name: 'tom@yibisuo.com',
+        proxy_id: 'px-one',
+        proxy_ready: true,
+        auth_state: 'reauth_required',
+        auth_method: 'oauth',
+        runtime_ready: false,
+        billing_ready: false,
+        kernel_version: '0.6.1',
+        models: [],
+        account: {
+          state: 'reauth_required',
+          checked_at: '2026-12-20T00:00:00Z',
+          email: 'tom@yibisuo.com',
+          project_id: 'proj-1',
+          region: null,
+          plan: 'Google Workspace',
+          plan_id: 'ws-gemini-teams-premium-tier',
+          expires_at: null,
+          quotas: [],
+          credits: [],
+        },
+      },
+    ],
+  })
+  client.setQueryData(GOOGLE_AI_PLAN_STATUS_KEY, {
+    ok: true,
+    runtime: 'rust',
+    config: {
+      enabled: false,
+      default_transport: 'craggemini',
+      base_url: 'https://generativelanguage.googleapis.com/v1beta',
+      oauth_client_id: '',
+      oauth_client_secret: '',
+      oauth_client_configured: false,
+      using_default_oauth_client: false,
+      has_custom_oauth_secret: false,
+      user_agent: 'pi/0.68.0',
+      custom_headers: {},
+      system_prompt_mode: 'passthrough',
+      system_prompt_text: '',
+      header_timeout_ms: 180_000,
+      stream_idle_timeout_ms: 180_000,
+      oauth_timeout_ms: 600_000,
+    },
+    ready_account_count: 0,
+    accounts: {
+      'gemini-reauth-1': {
+        credential: {
+          bound: false,
+          ready: false,
+          reauth_required: false,
+          has_dpop_key: false,
+        },
+        transport_mode: 'craggemini',
+        effective_transport: 'craggemini',
+        standalone: false,
+      },
+    },
+    standalone_environments: [],
+  })
+
+  // 1) Direct action='reauth' opens GeminiReauthPanel immediately on agy CLI OAuth mode
+  const directHtml = renderToStaticMarkup(
+    <QueryClientProvider client={client}>
+      <GeminiDetail id='gemini-reauth-1' action='reauth' />
+    </QueryClientProvider>
+  )
+  expect(directHtml).toContain('data-gemini-reauth-banner=""')
+  expect(directHtml).toContain('data-gemini-reauth-panel=""')
+  expect(directHtml).toContain('data-gemini-cli-login=""')
+  expect(directHtml).toContain('RT / JSON 登录')
+  expect(directHtml).toContain('agy CLI 终端授权')
+  expect(directHtml).not.toContain('>Google 授权<')
+
+  // 2) Normal detail entry (without ?action=reauth) still exposes prominent 重新授权 CTA and opens panel on click
+  geminiHarness.hooks = { values: [], cursor: 0 }
+  const renderDetail = () => {
+    geminiHarness.hooks!.cursor = 0
+    geminiHarness.buttonClicks.length = 0
+    return renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <GeminiDetail id='gemini-reauth-1' />
+      </QueryClientProvider>
+    )
+  }
+  try {
+    const initialHtml = renderDetail()
+    expect(initialHtml).toContain('data-gemini-reauth-banner=""')
+    const reauthButtons = geminiHarness.buttonClicks.filter(
+      (b) => b.label === '重新授权'
+    )
+    // Header primary CTA + Overview health card CTA + Account tab CTA
+    expect(reauthButtons.length).toBeGreaterThanOrEqual(3)
+
+    // Opening 编辑转发链路 shows unconfigured Google AI Plan warning + regular reauth shortcut
+    const planTrigger = geminiHarness.buttonClicks.find(
+      (b) => b.label === '编辑转发链路'
+    )
+    expect(planTrigger).toBeDefined()
+    planTrigger?.onClick?.()
+    const withPlanHtml = renderDetail()
+    expect(withPlanHtml).toContain('data-google-ai-plan-oauth-unconfigured=""')
+    expect(withPlanHtml).toContain(
+      'Google AI Plan OAuth 未配置（仅用于独立 Google AI Plan 模式，不影响常规 Antigravity / craggemini 授权）'
+    )
+    const goRegularBtn = geminiHarness.buttonClicks.find(
+      (b) => b.label === '前往常规重新授权'
+    )
+    expect(goRegularBtn).toBeDefined()
+    goRegularBtn?.onClick?.()
+
+    const afterRegularHtml = renderDetail()
+    expect(afterRegularHtml).toContain('data-gemini-reauth-panel=""')
+    expect(afterRegularHtml).toContain('RT / JSON 登录')
+    expect(afterRegularHtml).toContain('agy CLI 终端授权')
+  } finally {
+    geminiHarness.hooks = null
+  }
+
+  // 3) Clicking header 重新授权 directly from default view opens GeminiReauthPanel
+  geminiHarness.hooks = { values: [], cursor: 0 }
+  try {
+    renderDetail()
+    const headerReauth = geminiHarness.buttonClicks.find(
+      (b) => b.label === '重新授权'
+    )
+    expect(headerReauth).toBeDefined()
+    headerReauth?.onClick?.()
+    const reopenedHtml = renderDetail()
+    expect(reopenedHtml).toContain('data-gemini-reauth-panel=""')
+    expect(reopenedHtml).toContain('RT / JSON 登录')
+    expect(reopenedHtml).toContain('agy CLI 终端授权')
+  } finally {
+    geminiHarness.hooks = null
+    client.clear()
+  }
+})
