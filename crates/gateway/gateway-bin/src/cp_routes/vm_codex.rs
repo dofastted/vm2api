@@ -1849,13 +1849,7 @@ async fn persist_quota_snapshot_and_runtime(
 }
 
 pub(crate) fn refresh_grant(vm: &Value) -> scheduler_proto::CodexGrant {
-    scheduler_proto::CodexGrant {
-        account_key: vm2_schedcfg::codex::codex_chatgpt_account_session_key(vm)
-            .unwrap_or_default()
-            .into(),
-        version: vm2_schedcfg::codex::grant_version(vm),
-    }
-    .for_slot(vm["id"].as_str().unwrap_or_default())
+    vm2_schedcfg::codex::quota_grant(vm)
 }
 
 pub(crate) fn record_grant(rec: &JsObject) -> scheduler_proto::CodexGrant {
@@ -4148,20 +4142,34 @@ mod tests {
     #[tokio::test]
     #[ignore = "isolated PG18"]
     async fn review4722_coalesce() {
+        rotation_cases(false).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "isolated PG18"]
+    async fn review4725_legacy() {
+        rotation_cases(true).await;
+    }
+
+    async fn rotation_cases(dataplane: bool) {
         use axum::{Router, routing::post};
         use base64::Engine as _;
         use gateway_upstream::CodexAccessRefreshOutcome;
         use std::sync::atomic::{AtomicUsize, Ordering};
         let pg = crate::wiring::quota_pg_tests::isolated_store().await;
-        for (version, account) in [(1, ""), (2, "fake-a")] {
-            let id = "vm-race";
+        let cases = [(Some(1), ""), (Some(2), "fake-a"), (None, "")];
+        for (version, account) in cases.into_iter().take(if dataplane { 3 } else { 2 }) {
+            let id = if dataplane { "vm-race-abi1" } else { "vm-race" };
             let dir = std::env::temp_dir().join(format!("fake-coalesce-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(dir.join("vms")).unwrap();
             let files = vm2_slot::vm_file::VmStore::new(
                 dir.to_string_lossy().into_owned(),
                 Arc::new(vm2_slot::util::SystemClock),
             );
-            let vm = json!({"id":id,"platform":"openai","status":"running","schedulable":true,"codex":{"_token_version":version,"chatgpt_account_id":account}});
+            let mut vm = json!({"id":id,"platform":"openai","status":"running","schedulable":true,"codex":{"chatgpt_account_id":account}});
+            if let Some(v) = version {
+                vm["codex"]["_token_version"] = json!(v);
+            }
             files
                 .write(
                     id,
@@ -4170,13 +4178,22 @@ mod tests {
                 .unwrap();
             let initial = json!({"access_token":"fake-rejected","refresh_token":"fake-old","chatgpt_account_id":account});
             write_codex_accounts(&dir, id, std::slice::from_ref(&initial)).unwrap();
-            pg.db().write().await.unwrap().batch_execute("DELETE FROM codex_slot_revision WHERE vm_id='vm-race'; DELETE FROM codex_slot_runtime WHERE vm_id='vm-race'").await.unwrap();
-            let _ = pg
-                .codex_slot_runtime()
-                .replace_grant(id, &refresh_grant(&vm))
+            let db = pg.db().write().await.unwrap();
+            db.execute("DELETE FROM codex_slot_revision WHERE vm_id=$1", &[&id])
                 .await
-                .unwrap()
-                .into_parts();
+                .unwrap();
+            db.execute("DELETE FROM codex_slot_runtime WHERE vm_id=$1", &[&id])
+                .await
+                .unwrap();
+            drop(db);
+            if version.is_some() {
+                let _ = pg
+                    .codex_slot_runtime()
+                    .replace_grant(id, &refresh_grant(&vm))
+                    .await
+                    .unwrap()
+                    .into_parts();
+            }
             let mut slot = load_codex_slot_from(&dir, &files, id).unwrap();
             let hits = Arc::new(AtomicUsize::new(0));
             let count = hits.clone();
@@ -4199,12 +4216,37 @@ mod tests {
                 Some(pg.clone()),
             )
             .with_token_url(format!("http://{addr}/oauth/token"));
-            let result = refresher.refresh_per_slot(id).await;
+            let refresher = Arc::new(refresher);
+            let result = if dataplane {
+                refresher.clone().as_hook()(id.into(), vm2_schedcfg::codex::quota_grant(&vm)).await
+            } else {
+                refresher.refresh_per_slot(id).await
+            };
             srv.abort();
             assert_eq!(hits.load(Ordering::SeqCst), 1);
             let saved = read_codex_accounts(&dir, id);
             if account.is_empty() {
                 assert_eq!(result, CodexAccessRefreshOutcome::Rotated);
+                if version.is_none() {
+                    assert_eq!(saved[0]["chatgpt_account_id"], "fake-b");
+                    let actual = files.read(id).unwrap().unwrap();
+                    assert_eq!(
+                        record_grant(&actual),
+                        refresh_grant(&json!({"id":id,"codex":{"chatgpt_account_id":"fake-b"}}))
+                    );
+                    assert!(
+                        pg.db()
+                            .write()
+                            .await
+                            .unwrap()
+                            .query_opt("SELECT 1 FROM codex_slot_revision WHERE vm_id=$1", &[&id])
+                            .await
+                            .unwrap()
+                            .is_none()
+                    );
+                    std::fs::remove_dir_all(dir).unwrap();
+                    continue;
+                }
                 let answer = refresh_codex_slot_tokens_per_slot(
                     &dir,
                     &files,

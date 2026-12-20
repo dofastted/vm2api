@@ -79,9 +79,12 @@ pub fn resolve_codex_account_session_key(vm: &Value) -> String {
 
 pub fn quota_grant(vm: &Value) -> scheduler_proto::CodexGrant {
     scheduler_proto::CodexGrant {
-        account_key: resolve_codex_account_session_key(vm).into(),
+        account_key: codex_chatgpt_account_session_key(vm)
+            .unwrap_or_default()
+            .into(),
         version: grant_version(vm),
     }
+    .for_slot(vm["id"].as_str().unwrap_or_default().trim())
 }
 
 pub fn grant_version(vm: &Value) -> Option<u64> {

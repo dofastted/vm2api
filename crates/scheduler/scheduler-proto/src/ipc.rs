@@ -578,10 +578,10 @@ pub struct CodexGrant {
     pub version: Option<u64>,
 }
 impl CodexGrant {
-    /// Older refresh writers used an empty key for a versioned, unidentified slot.
-    /// An entirely empty grant still means no ownership evidence.
+    /// An empty account in a known Codex slot is its fallback, including ABI 1
+    /// records written before grant versions. Outside a slot it stays empty.
     pub fn for_slot(mut self, id: &str) -> Self {
-        if self.version.is_some() && self.account_key.is_empty() && !id.is_empty() {
+        if self.account_key.is_empty() && !id.is_empty() {
             self.account_key = format!("codex_vm:{id}").into();
         }
         self

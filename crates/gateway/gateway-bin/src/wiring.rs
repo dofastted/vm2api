@@ -2630,8 +2630,8 @@ impl CodexPerSlotRefresher {
 
         let lock = self.slot_lock(vm_id);
         let _guard = lock.lock().await;
+        let grant = grant.for_slot(vm_id);
         let current = || {
-            let expected = &grant;
             let store = vm2_slot::vm_file::VmStore::new(
                 self.project_root.to_string_lossy().into_owned(),
                 Arc::new(vm2_slot::util::SystemClock),
@@ -2640,9 +2640,7 @@ impl CodexPerSlotRefresher {
                 return false;
             };
             let actual = crate::cp_routes::vm_codex::record_grant(&record);
-            actual.version == expected.version
-                && scheduler_proto::codex_quota::quota_account(&actual.account_key)
-                    == scheduler_proto::codex_quota::quota_account(&expected.account_key)
+            actual == grant
         };
         let stale = || CodexAccessRefreshOutcome::Skipped {
             reason: CompactString::const_new("account_changed"),
