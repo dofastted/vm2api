@@ -50,4 +50,5 @@ pub const EMBEDDED_MIGRATIONS: &[(&str, &str)] = &[
     ("047_codex_penalty_grant.sql", include_str!("../../../../migrations/047_codex_penalty_grant.sql")),
     ("048_codex_health_grant.sql", include_str!("../../../../migrations/048_codex_health_grant.sql")),
     ("049_remove_system_refusal_chunks.sql", include_str!("../../../../migrations/049_remove_system_refusal_chunks.sql")),
+    ("055_codex_drain_order.sql", include_str!("../../../../migrations/055_codex_drain_order.sql")),
 ];

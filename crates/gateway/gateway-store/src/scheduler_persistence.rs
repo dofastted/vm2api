@@ -27,6 +27,7 @@ use scheduler_proto::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicI64, Ordering};
 
 pub const PERMANENT_PENALTY_THRESHOLD_MS: u64 = 8_000_000_000_000_000;
 pub const RESET_WATERMARKS_SETTING_KEY: &str = "scheduler_sticky_reset_watermarks";
@@ -38,12 +39,14 @@ pub const SETTINGS_KEY_MODELS_DEV: &str = "price_catalog_modelsdev";
 /// Keep the final operation for each resolved business key. For older
 /// senders the two arrays retain their historical upserts-then-deletes order.
 /// Non-Codex keys keep the two SQL phases independent for compatibility.
-fn coalesce_deltas<U, D, K: Eq + std::hash::Hash>(
+async fn coalesce_deltas<U, D, K: Eq + std::hash::Hash + Serialize>(
+    tx: &deadpool_postgres::Transaction<'_>,
+    epoch: i64,
     upserts: &mut Vec<U>,
     deletes: &mut Vec<D>,
     revisions: &[u64],
-    upsert_key: impl FnMut(&mut U) -> Option<K>,
-    delete_key: impl FnMut(&mut D) -> Option<K>,
+    upsert_key: impl FnMut(&mut U) -> Option<DeltaKey<K>>,
+    delete_key: impl FnMut(&mut D) -> Option<DeltaKey<K>>,
 ) -> Result<usize, StoreError> {
     let len = upserts.len() + deletes.len();
     if !revisions.is_empty() && revisions.len() != len {
@@ -65,13 +68,87 @@ fn coalesce_deltas<U, D, K: Eq + std::hash::Hash>(
         *held = order.max(*held);
     }
     let mut keep = vec![false; len];
-    for (_, index) in latest.into_values() {
-        keep[index] = true;
+    let mut ids = Vec::new();
+    let mut scopes = Vec::new();
+    let mut versions = Vec::new();
+    let mut operations = Vec::new();
+    let mut indices = Vec::new();
+    for (key, (rev, index)) in latest {
+        if key.node_type != "codex_vm" {
+            keep[index] = true;
+            continue;
+        }
+        ids.push(key.id);
+        scopes.push(serde_json::to_string(&key.scope)?);
+        versions.push(key.version.map(|v| v.to_string()));
+        operations.push(
+            i64::try_from(rev.unwrap_or(0))
+                .map_err(|_| StoreError::Database("invalid Codex drain revision".into()))?,
+        );
+        indices.push(index);
+    }
+    if !ids.is_empty() {
+        // The scope tuple is a string for P and a three-element array for H.
+        // Revision zero is the old wire format. It can only follow another
+        // unsequenced writer, never a sequenced write or tombstone.
+        let rows = tx.query(
+            "WITH incoming AS (
+                SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::bigint[])
+                  WITH ORDINALITY AS d(vm_id,scope_key,version,rev,ord)
+             ), advanced AS (
+                INSERT INTO codex_drain_order AS held(vm_id,scope_key,grant_version,writer_epoch,operation_rev)
+                SELECT vm_id,scope_key,version::numeric,$5,rev FROM incoming
+                ON CONFLICT (vm_id,scope_key) DO UPDATE SET
+                    grant_version=excluded.grant_version,writer_epoch=excluded.writer_epoch,
+                    operation_rev=excluded.operation_rev
+                WHERE held.grant_version IS DISTINCT FROM excluded.grant_version
+                   OR (excluded.operation_rev=0 AND held.operation_rev=0)
+                   OR (excluded.operation_rev>0 AND (held.writer_epoch,held.operation_rev)
+                       < (excluded.writer_epoch,excluded.operation_rev))
+                RETURNING vm_id,scope_key
+             ) SELECT ord FROM incoming JOIN advanced USING(vm_id,scope_key)",
+            &[&ids, &scopes, &versions, &operations, &epoch],
+        ).await.map_err(|e| StoreError::Database(e.to_string()))?;
+        rejected += indices.len() - rows.len();
+        for row in rows {
+            keep[indices[row.get::<_, i64>(0) as usize - 1]] = true;
+        }
     }
     let mut keep = keep.into_iter();
     upserts.retain(|_| keep.next() == Some(true));
     deletes.retain(|_| keep.next() == Some(true));
     Ok(rejected)
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct DeltaKey<K> {
+    node_type: String,
+    id: String,
+    scope: K,
+    version: Option<u64>,
+    delete_phase: bool,
+}
+
+impl<K> DeltaKey<K> {
+    fn new(
+        nt: &str,
+        id: &str,
+        scope: K,
+        grant: &scheduler_proto::CodexGrant,
+        delete: bool,
+    ) -> Self {
+        Self {
+            node_type: nt.to_owned(),
+            id: id.to_owned(),
+            scope,
+            version: if nt == "codex_vm" {
+                grant.version
+            } else {
+                None
+            },
+            delete_phase: delete && nt != "codex_vm",
+        }
+    }
 }
 
 /// Raw row loaded from `cluster_node_direct_links`.
@@ -108,11 +185,52 @@ pub struct DrainOutcome {
 /// reset watermarks, pricing settings, and cluster direct-link targets.
 pub struct SchedulerPersistenceStore {
     db: StoreDatabase,
+    codex_epoch: AtomicI64,
 }
 
 impl SchedulerPersistenceStore {
     pub fn new(db: StoreDatabase) -> Self {
-        Self { db }
+        Self {
+            db,
+            codex_epoch: AtomicI64::new(0),
+        }
+    }
+
+    // A store belongs to one gateway writer. Reserve its epoch before accepting
+    // traffic so a deferred first drain cannot outrank the next leader.
+    pub async fn prepare_codex_writer(&self) -> Result<(), StoreError> {
+        let StoreDatabase::Postgres(pool) = &self.db;
+        let client = pool
+            .get()
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        self.writer_epoch(&client).await.map(|_| ())
+    }
+
+    async fn writer_epoch(
+        &self,
+        client: &impl deadpool_postgres::GenericClient,
+    ) -> Result<i64, StoreError> {
+        let epoch = self.codex_epoch.load(Ordering::Acquire);
+        if epoch != 0 {
+            return Ok(epoch);
+        }
+        let next = client
+            .query_one(
+                "SELECT nextval(pg_get_serial_sequence('codex_drain_order','writer_epoch'))",
+                &[],
+            )
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?
+            .try_get(0)
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        match self
+            .codex_epoch
+            .compare_exchange(0, next, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => Ok(next),
+            Err(current) => Ok(current),
+        }
     }
 
     pub fn db(&self) -> &StoreDatabase {
@@ -772,6 +890,11 @@ impl SchedulerPersistenceStore {
                             grant.clone().for_slot(id),
                         );
                 }
+                let epoch = if grants.is_empty() {
+                    0
+                } else {
+                    self.writer_epoch(&tx).await?
+                };
                 let mut accepted = HashMap::new();
                 for (id, candidates) in grants {
                     // A higher generation retires all older ones. For a tie, prefer
@@ -810,56 +933,61 @@ impl SchedulerPersistenceStore {
                 // Reject stale evidence before comparing revisions per SQL key.
                 let resolve = |nt: &str, id: &str, grant: &mut scheduler_proto::CodexGrant| {
                     if nt == "codex_vm" {
-                        *grant = accepted.get(id)?.resolve(id, grant)?;
+                        *grant = accepted.get(id)?.resolve(id, grant)?.for_slot(id);
                     }
                     Some(())
                 };
                 rejected += coalesce_deltas(
+                    &tx,
+                    epoch,
                     &mut penalty_upserts,
                     &mut penalty_deletes,
                     &batch.penalty_revisions,
                     |p| {
                         let nt = p.node_type.as_str();
                         resolve(nt, &p.node_id, &mut p.codex_grant)?;
-                        Some((
-                            nt.to_owned(),
-                            p.node_id.to_string(),
+                        Some(DeltaKey::new(
+                            nt,
+                            &p.node_id,
                             p.model_scope.to_string(),
+                            &p.codex_grant,
                             false,
                         ))
                     },
                     |d| {
                         resolve(&d.0, &d.1, &mut d.3)?;
-                        Some((d.0.clone(), d.1.clone(), d.2.clone(), d.0 != "codex_vm"))
+                        Some(DeltaKey::new(&d.0, &d.1, d.2.clone(), &d.3, true))
                     },
-                )?;
+                )
+                .await?;
                 rejected += coalesce_deltas(
+                    &tx,
+                    epoch,
                     &mut health_upserts,
                     &mut health_deletes,
                     &batch.credential_health_revisions,
                     |h| {
                         resolve(h.node_type.as_str(), &h.node_id, &mut h.codex_grant)?;
-                        Some((
-                            h.node_type,
-                            h.node_id.clone(),
-                            h.axis.clone(),
-                            h.scope_kind.clone(),
-                            h.scope_id.clone(),
+                        Some(DeltaKey::new(
+                            h.node_type.as_str(),
+                            &h.node_id,
+                            (h.axis.clone(), h.scope_kind.clone(), h.scope_id.clone()),
+                            &h.codex_grant,
                             false,
                         ))
                     },
                     |h| {
                         resolve(h.node_type.as_str(), &h.node_id, &mut h.codex_grant)?;
-                        Some((
-                            h.node_type,
-                            h.node_id.clone(),
-                            h.axis.clone(),
-                            h.scope_kind.clone(),
-                            h.scope_id.clone(),
-                            h.node_type != NodeType::CodexVm,
+                        Some(DeltaKey::new(
+                            h.node_type.as_str(),
+                            &h.node_id,
+                            (h.axis.clone(), h.scope_kind.clone(), h.scope_id.clone()),
+                            &h.codex_grant,
+                            true,
                         ))
                     },
-                )?;
+                )
+                .await?;
                 if !penalty_upserts.is_empty() {
                     let node_types: Vec<String> = penalty_upserts
                         .iter()
@@ -965,7 +1093,9 @@ impl SchedulerPersistenceStore {
                            AS d(node_type, node_id, model_scope, grant_json)
                          WHERE t.node_type = d.node_type
                            AND t.node_id = d.node_id
-                           AND (t.node_type <> 'codex_vm' OR t.codex_grant::jsonb=d.grant_json::jsonb)
+                           AND (t.node_type <> 'codex_vm' OR t.codex_grant::jsonb=d.grant_json::jsonb
+                                OR (t.codex_grant::jsonb->>'account_key' = '' AND
+                                    jsonb_set(t.codex_grant::jsonb,'{account_key}',to_jsonb('codex_vm:' || t.node_id))=d.grant_json::jsonb))
                            AND t.model_scope = d.model_scope",
                         &[&node_types, &node_ids, &scopes, &grants],
                     )
@@ -1202,7 +1332,9 @@ impl SchedulerPersistenceStore {
                                    AS d(node_type, node_id, axis, scope_kind, scope_id, grant_json)
                                  WHERE t.node_type = d.node_type
                                    AND t.node_id = d.node_id
-                                   AND (t.node_type <> 'codex_vm' OR t.codex_grant::jsonb=d.grant_json::jsonb)
+                                   AND (t.node_type <> 'codex_vm' OR t.codex_grant::jsonb=d.grant_json::jsonb
+                                        OR (t.codex_grant::jsonb->>'account_key' = '' AND
+                                            jsonb_set(t.codex_grant::jsonb,'{account_key}',to_jsonb('codex_vm:' || t.node_id))=d.grant_json::jsonb))
                                    AND t.axis = d.axis
                                    AND t.scope_kind = d.scope_kind
                                    AND t.scope_id = d.scope_id",

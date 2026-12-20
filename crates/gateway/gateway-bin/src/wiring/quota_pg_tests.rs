@@ -100,7 +100,7 @@ pub(crate) async fn isolated_store() -> vm2_store::Store {
 }
 
 // Observe the wait itself, so a slow scheduler cannot accidentally reverse the two writes.
-async fn wait_for_blocked_writer(tx: &deadpool_postgres::Transaction<'_>) {
+pub(crate) async fn wait_for_blocked_writer(tx: &deadpool_postgres::Transaction<'_>) {
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             let blocked: bool = tx.query_one(

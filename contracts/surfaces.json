@@ -190,6 +190,7 @@
    "state": "rust",
    "route_groups": [],
    "tables": [
+    "codex_drain_order",
     "scheduler_credential_health_states",
     "scheduler_node_penalties",
     "scheduler_outbox",

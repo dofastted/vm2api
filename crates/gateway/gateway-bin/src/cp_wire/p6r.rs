@@ -39,6 +39,7 @@ use vm2_panel::p8::wiring::KernelInstaller as _;
 use vm2_sched_helpers::dataplane::{quota_oauth, window};
 use vm2_slot::jscompat_local::json::{JsObject, JsValue};
 use vm2_slot::json_bridge::{from_serde, to_serde};
+use vm2_slot::package_import::{Committed as CommittedPackage, PkgError};
 use vm2_store::flushers::QuotaFlusher;
 use vm2_store::repos::credential_lifecycles::LifecycleScope;
 
@@ -3152,36 +3153,30 @@ impl vm2_slot::package_import::PackageCredentials for GatewayPackageCredentials 
         )
     }
 
-    fn replacement_version(
+    fn with_codex_replacement(
         &self,
         id: &str,
         record: &JsObject,
-    ) -> Result<f64, vm2_slot::package_import::PkgError> {
+        apply: &mut dyn FnMut(f64) -> Result<CommittedPackage, PkgError>,
+    ) -> Result<CommittedPackage, PkgError> {
+        use vm2_store::repos::codex_slot_runtime::CodexReplacement;
         let handle = package_runtime()?;
         let candidate = vm2_slot::package_import::next_codex_version(record);
-        tokio::task::block_in_place(|| {
-            handle.block_on(
-                self.store
-                    .codex_slot_runtime()
-                    .replacement_version(id, candidate),
-            )
-        })
-        .map_err(|_| vm2_slot::package_import::PkgError {
+        let failed = |_| vm2_slot::package_import::PkgError {
             status: 503,
             code: "codex_grant_failed".into(),
             message: "读取槽位授权代次失败".into(),
+        };
+        let mut conn = tokio::task::block_in_place(|| handle.block_on(self.store.db().write()))
+            .map_err(failed)?;
+        let pending = tokio::task::block_in_place(|| {
+            handle.block_on(CodexReplacement::begin(&mut conn, id, candidate))
         })
-    }
-
-    fn commit_codex(
-        &self,
-        id: &str,
-        record: &JsObject,
-    ) -> Result<(), vm2_slot::package_import::PkgError> {
-        let handle = package_runtime()?;
-        let vm = to_serde(&JsValue::Object(record.clone()));
+        .map_err(failed)?;
+        let saved = apply(pending.version())?;
+        let vm = to_serde(&JsValue::Object(saved.vm.clone()));
         let result = tokio::task::block_in_place(|| {
-            handle.block_on(commit_package_grant(&self.store, id, &vm))
+            handle.block_on(pending.commit(&vm2_schedcfg::codex::quota_grant(&vm)))
         });
         if !handle_codex_runtime_delete_after_import(id, result, self.store.cache().as_ref()) {
             return Err(vm2_slot::package_import::PkgError {
@@ -3190,7 +3185,7 @@ impl vm2_slot::package_import::PackageCredentials for GatewayPackageCredentials 
                 message: "提交槽位授权失败".into(),
             });
         }
-        Ok(())
+        Ok(saved)
     }
 
     fn write(
