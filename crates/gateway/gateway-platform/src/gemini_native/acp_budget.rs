@@ -33,13 +33,15 @@ pub(super) fn effective_acp_limits(
         .get("acp_policy")
         .or_else(|| extra.get("gateway_policy"))
         .and_then(Value::as_object);
-    let max_acp = extra
-        .get("max_acp_prompt_text_bytes")
-        .or_else(|| acp_obj.and_then(|o| o.get("max_acp_prompt_text_bytes")))
-        .and_then(Value::as_u64)
-        .map(|v| v as usize)
-        .filter(|&v| v > 0)
-        .unwrap_or(config.max_acp_prompt_text_bytes);
+    let max_acp = config.admin_max_acp_prompt_text_bytes.unwrap_or_else(|| {
+        extra
+            .get("max_acp_prompt_text_bytes")
+            .or_else(|| acp_obj.and_then(|o| o.get("max_acp_prompt_text_bytes")))
+            .and_then(Value::as_u64)
+            .map(|v| v as usize)
+            .filter(|&v| v > 0)
+            .unwrap_or(config.max_acp_prompt_text_bytes)
+    });
     let max_oom = extra
         .get("max_acp_system_prompt_append_bytes")
         .or_else(|| acp_obj.and_then(|o| o.get("max_acp_system_prompt_append_bytes")))

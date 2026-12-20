@@ -3670,4 +3670,39 @@ fn legacy_acp_policy_reject_without_acp_overrides_is_unchanged() {
         build(&three, 190_000, false),
         Err(BuildError::InvalidDraft(_))
     ));
+
+    // Admin `acp_overrides` and a legacy `acp_policy` together: the admin byte ceiling wins in
+    // both directions, for plain and `/compact` requests.
+    let both = |admin_max: u64, legacy_max: u64, compact: bool| {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Gemini,
+            "gemini-3-pro",
+            true,
+        ));
+        req.items.push(FlatItem::user_text(0, "a".repeat(260_000)));
+        req.passthrough.extra_fields.insert(
+            "acp_policy".to_owned(),
+            json!({ "max_acp_prompt_text_bytes": legacy_max, "prompt_overflow_policy": "truncate" }),
+        );
+        if compact {
+            req.passthrough
+                .extra_fields
+                .insert("is_compact".to_owned(), json!(true));
+        }
+        req.after_parse();
+        let routing = json!({ "gemini": { "acp_overrides": {
+            "max_acp_prompt_text_bytes": admin_max,
+            "prompt_overflow_policy": "reject",
+        } } });
+        GeminiNativeBuilder::default()
+            .with_routing_acp_overrides(&routing)
+            .fill(&AttemptDraft::from_shared(Arc::new(req)), &ctx)
+    };
+    assert!(matches!(
+        both(200_000, 1_048_576, false),
+        Err(BuildError::InvalidDraft(_))
+    ));
+    assert!(both(1_048_576, 190_000, false).is_ok());
+    let compact = both(1_048_576, 190_000, true).unwrap();
+    assert!(measure_acp_prompt_text_bytes(&compact.payload) >= 260_000);
 }
