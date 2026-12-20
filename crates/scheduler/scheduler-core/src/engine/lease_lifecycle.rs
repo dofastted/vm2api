@@ -385,25 +385,27 @@ impl SchedulerEngine {
                 let s_key = lease_snapshot.session_key.clone();
                 // Serialize the binding, node indexes and delta with same-key removal.
                 let mut prev_pinned: Option<NodeKey> = None;
-                let mut entry = slot.or_insert_with(|| SessionStick {
-                    is_primary: lease_snapshot.parent_session_key.is_none(),
-                    raw_session_id: None,
-                    root_session_id: None,
-                    idle_since_ms: Some(0),
-                    held_until_ms: None,
-                    pinned_node: lease_snapshot.node_key.clone(),
-                    node_type: lease_snapshot.node_type,
-                    node_id: lease_snapshot.node_id.clone(),
-                    machine_id: lease_snapshot.machine_id.clone(),
-                    stood_in: lease_snapshot.stood_in,
-                    bound_at_ms: now,
-                    last_seen_ms: now,
-                    expires_at_ms: now.saturating_add(sess_ttl_ms),
-                    hits: 0,
-                    generation: lease_snapshot.target_generation.max(1),
-                    stand_in_node: None,
-                    model_gate_hint: None,
-                });
+                let mut entry = slot
+                    .and_modify(|stick| stick.advance_activity(now))
+                    .or_insert_with(|| SessionStick {
+                        is_primary: lease_snapshot.parent_session_key.is_none(),
+                        raw_session_id: None,
+                        root_session_id: None,
+                        idle_since_ms: Some(0),
+                        held_until_ms: None,
+                        pinned_node: lease_snapshot.node_key.clone(),
+                        node_type: lease_snapshot.node_type,
+                        node_id: lease_snapshot.node_id.clone(),
+                        machine_id: lease_snapshot.machine_id.clone(),
+                        stood_in: lease_snapshot.stood_in,
+                        bound_at_ms: now,
+                        last_seen_ms: now,
+                        expires_at_ms: now.saturating_add(sess_ttl_ms),
+                        hits: 0,
+                        generation: lease_snapshot.target_generation.max(1),
+                        stand_in_node: None,
+                        model_gate_hint: None,
+                    });
                 entry.is_primary = lease_snapshot.parent_session_key.is_none();
                 entry.raw_session_id = lease_snapshot.raw_session_id.clone();
                 entry.root_session_id = lease_snapshot
@@ -433,7 +435,6 @@ impl SchedulerEngine {
                 if entry.stand_in_node.is_some() {
                     entry.model_gate_hint = entry.stand_in_node.clone();
                 }
-                entry.last_seen_ms = now;
                 entry.expires_at_ms = now.saturating_add(sess_ttl_ms);
                 self.index_session_link(
                     &s_key,
@@ -470,7 +471,7 @@ impl SchedulerEngine {
                     &s_key.pool_id,
                     pinned_node,
                     entry.generation,
-                    now,
+                    entry.last_seen_ms,
                     entry.expires_at_ms,
                 );
                 self.record_node_recent_session(
@@ -939,7 +940,7 @@ impl SchedulerEngine {
                 && stick.stand_in_node.as_ref().unwrap_or(&stick.pinned_node) == lease.node_key
             {
                 stick.expires_at_ms = expires;
-                stick.last_seen_ms = now;
+                stick.advance_activity(now);
                 self.index_session_link(
                     &lease.session_key,
                     stick.raw_session_id.as_ref(),
@@ -1003,16 +1004,15 @@ impl SchedulerEngine {
         let Some(mut stick) = stick else { return };
         st.upsert_held_seat(key.clone(), true, now, window);
         let seat = &st.held_seats[key];
-        stick.idle_since_ms = Some(seat.last_seen_ms);
+        let start = seat.last_seen_ms;
+        stick.idle_since_ms = Some(start);
         stick.held_until_ms = Some(seat.held_until_ms);
-        stick.last_seen_ms = seat.last_seen_ms;
-        stick.expires_at_ms = seat
-            .last_seen_ms
-            .saturating_add(pool.session_ttl_seconds.saturating_mul(1000));
+        stick.advance_activity(start);
+        stick.expires_at_ms = start.saturating_add(pool.session_ttl_seconds.saturating_mul(1000));
         st.record_recent_session(
             key,
             lease.machine_id.as_deref(),
-            stick.last_seen_ms,
+            start,
             stick.expires_at_ms,
             &rt.fast,
         );

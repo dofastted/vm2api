@@ -46,6 +46,28 @@ fn dirty_delta_ring_deduplicates_updates_to_same_key() {
 }
 
 #[test]
+fn dirty_delta_ring_keeps_tighter_session_turn_across_late_upserts() {
+    let ring = DirtyDeltaRing::new();
+    let mut row = sample_sticky("P", "A", 1);
+    row.scope_kind = StickyScopeKind::Session;
+    row.api_key_id = "A".into();
+    row.machine_id = None;
+    row.idle_since_ms = Some(row.last_seen_ms);
+    row.held_until_ms = Some(row.last_seen_ms + 30_000);
+    let mut revoked = row.clone();
+    revoked.idle_since_ms = Some(0);
+    revoked.held_until_ms = None;
+    ring.record_sticky_upsert(revoked);
+    let batch = ring.drain(1, None, false);
+    ring.record_sticky_upsert(row.clone());
+    row.last_seen_ms -= 50;
+    ring.record_sticky_upsert(row);
+    let resend = ring.drain(1, None, false);
+    assert_eq!(resend.sticky_upserts[0].idle_since_ms, Some(0));
+    assert_eq!(ring.drain(1, batch.batch_id, true).remaining, 0);
+}
+
+#[test]
 fn dirty_delta_ring_retains_unacked_batch_on_db_write_failure() {
     let ring = DirtyDeltaRing::new();
     ring.record_sticky_upsert(sample_sticky("m1", "vm1", 1));

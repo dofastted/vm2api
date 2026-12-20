@@ -69,6 +69,12 @@ pub struct StickyBindingDto {
 }
 
 impl StickyBindingDto {
+    pub fn is_older_seat_than(&self, other: &Self) -> bool {
+        self.scope_kind == StickyScopeKind::Session
+            && !self.api_key_id.is_empty()
+            && self.seat_order() < other.seat_order()
+    }
+
     /// For the same scoped session, newer activity wins. Ties use the pin
     /// generation and serving VM, then prefer revocation or the shorter hold.
     /// Keep the conflict guard in scheduler_persistence in the same order.

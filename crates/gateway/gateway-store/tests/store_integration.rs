@@ -4696,6 +4696,65 @@ async fn sticky_retired_writer_reclaims_revisions_and_fences_delayed_batches() {
 }
 
 #[tokio::test]
+async fn sticky_later_batches_cannot_extend_or_rewind_a_corrected_turn() {
+    let Some(pg) = TestPg::open("seat_order").await else {
+        return;
+    };
+    seat_schema(&pg, None).await;
+    let store = SchedulerPersistenceStore::new(pg.db());
+    let row = |seen: i64, idle: i64, end: Option<i64>| {
+        serde_json::json!({
+            "scope_kind":"session","pool_id":"p","model_family":"claude","identity_id":"P",
+            "node_key":"claude_vm:A","node_type":"claude_vm","node_id":"A","api_key_id":"A",
+            "bound_at_ms":1,"last_seen_ms":seen,"idle_since_ms":idle,"held_until_ms":end,"expires_at_ms":60003
+        })
+    };
+    let long = row(52, 52, Some(30052));
+    let short = row(52, 52, Some(1052));
+    let revoked = row(52, 0, None);
+    let mut observed = Vec::new();
+    for (id, rows) in [
+        vec![short.clone(), long.clone()],
+        vec![short],
+        vec![long.clone()],
+        vec![revoked],
+        vec![long],
+        vec![row(2, 2, Some(30002))],
+        vec![row(53, 53, Some(30053))],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let batch = serde_json::from_value(serde_json::json!({
+            "batch_id":id+1,"ok":true,"remaining":0,"sticky_upserts":rows
+        }))
+        .unwrap();
+        store.persist_drain_batch(&batch).await.unwrap();
+        let saved = store.load_active_sticky_bindings(10).await.unwrap();
+        observed.push((
+            saved[0].last_seen_ms,
+            saved[0].idle_since_ms,
+            saved[0].held_until_ms,
+        ));
+    }
+    pg.cleanup().await;
+    let short = (52, Some(52), Some(1052));
+    let revoked = (52, Some(0), None);
+    assert_eq!(
+        observed,
+        [
+            short,
+            short,
+            short,
+            revoked,
+            revoked,
+            revoked,
+            (53, Some(53), Some(30053))
+        ]
+    );
+}
+
+#[tokio::test]
 async fn sticky_reverse_batches_do_not_resurrect_holds() {
     let Some(pg) = TestPg::open("reverse").await else {
         return;

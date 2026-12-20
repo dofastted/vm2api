@@ -563,6 +563,50 @@ async fn repeated_bootstrap_rejects_an_earlier_success_after_window_reopens() {
 }
 
 #[tokio::test]
+async fn bootstrap_correction_supersedes_unacked_hold_on_redrain() {
+    let mut failures = Vec::new();
+    for codex in [false, true] {
+        for window in [0, 1] {
+            let source = Scheduler::start().await;
+            let editor = Scheduler::start().await;
+            let mut snap = snapshot(codex, 1);
+            source.bootstrap(&snap, json!([])).await;
+            let parent = source.commit(direct_request(codex, "first", true)).await;
+            source.release(parent).await;
+            let pending = source.call("persistence/drain", json!({})).await;
+            assert_eq!(pending["batch_id"], 1);
+            editor
+                .bootstrap(&snap, pending["sticky_upserts"].clone())
+                .await;
+            snap.config_version = 2;
+            snap.pools[0].unbound_idle_first_window_seconds = window;
+            editor.sync(&snap).await;
+            let correction = editor.drain_binding().await;
+            snap.config_version = 3;
+            snap.pools[0].unbound_idle_first_window_seconds = 30;
+            source.bootstrap(&snap, correction.clone()).await;
+            tokio::time::sleep(Duration::from_millis(1350)).await;
+            assert_eq!(counts(&source.live().await.nodes[0]), [0; 4]);
+            let resend = source.call("persistence/drain", json!({})).await;
+            let cold = Scheduler::start().await;
+            cold.bootstrap(&snap, resend["sticky_upserts"].clone())
+                .await;
+            let outcome = child_admission(&cold, codex, "ep-3").await;
+            // ACKing batch 1 after the correction must leave the new revision dirty.
+            let late = source
+                .call("persistence/drain", json!({"ack_batch_id":1}))
+                .await;
+            let preserved =
+                late["sticky_upserts"] == correction && resend["sticky_upserts"] == correction;
+            if !preserved || outcome != ([0; 4], StatusCode::OK, [1, 0, 0, 0]) {
+                failures.push((codex, window, preserved, outcome));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[tokio::test]
 async fn repeated_bootstrap_matches_cold_start_and_sync() {
     let mut failures = Vec::new();
     for codex in [false, true] {

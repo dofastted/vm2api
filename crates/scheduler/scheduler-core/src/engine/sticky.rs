@@ -247,6 +247,7 @@ impl SchedulerEngine {
                     entry.model_gate_hint = None;
                 }
                 if entry.stand_in_node.as_ref() == Some(node_key) {
+                    entry.advance_activity(now);
                     entry.stand_in_node = None;
                     entry.stood_in = false;
                     entry.idle_since_ms = Some(0);

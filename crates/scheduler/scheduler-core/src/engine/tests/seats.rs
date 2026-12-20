@@ -398,6 +398,45 @@ async fn external_capacity_changes_match_config_sync() {
 }
 
 #[tokio::test]
+async fn same_millisecond_success_follows_inflight_commit_and_prior_revocation() {
+    let now = 1_800_000_000_000;
+    let clock = Arc::new(crate::ManualClock::new(now));
+    let engine = SchedulerEngine::with_clock(EngineOptions::default(), clock);
+    engine.bootstrap(boot(3));
+    let drain = || {
+        engine
+            .drain_persistence(DrainRequest::default())
+            .unwrap()
+            .sticky_upserts
+            .remove(0)
+    };
+    turn(&engine, request("A", "P", None), ReleaseOutcome::Ok).await;
+    let mut revoked = drain();
+    revoked.idle_since_ms = Some(0);
+    revoked.held_until_ms = None;
+    engine.hydrate_persisted_state(std::slice::from_ref(&revoked), &[], &[]);
+    let mut next = request("A", "P", None);
+    next.request_id = "second".into();
+    let lease = engine.acquire(next).await.unwrap();
+    engine.commit(scheduler_proto::CommitRequest {
+        lease_id: lease.lease_id.clone(),
+    });
+    let running = drain();
+    engine.release(ReleaseRequest {
+        lease_id: lease.lease_id,
+        outcome: ReleaseOutcome::Ok,
+        ..Default::default()
+    });
+    let success = drain();
+    assert!(revoked.seat_order() < running.seat_order());
+    assert!(running.seat_order() < success.seat_order());
+    assert_eq!(success.idle_since_ms, Some(now));
+    assert_eq!(success.held_until_ms, Some(now + 30_000));
+    engine.hydrate_persisted_state(&[running, revoked], &[], &[]);
+    assert_eq!(seat_counts(&engine), (0, 1, 0, 0));
+}
+
+#[tokio::test]
 async fn repeated_db_hydration_shrinks_idle_window_like_sync() {
     let mut failures = Vec::new();
     for codex in [false, true] {

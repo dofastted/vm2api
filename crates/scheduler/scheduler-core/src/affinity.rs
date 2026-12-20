@@ -35,6 +35,12 @@ pub struct SessionStick {
 }
 
 impl SessionStick {
+    // Commit and release can share a clock tick. Only advance the ordering
+    // stamp, leaving idle start, expiry and the configured window on wall time.
+    pub(crate) fn advance_activity(&mut self, now: u64) {
+        self.last_seen_ms = now.max(self.last_seen_ms.saturating_add(1));
+    }
+
     pub fn to_dto(&self, key: &ScopedSessionKey) -> StickyBindingDto {
         StickyBindingDto {
             stand_in_node: self.stand_in_node.clone(),

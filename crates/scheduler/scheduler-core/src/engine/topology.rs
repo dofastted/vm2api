@@ -737,9 +737,12 @@ impl SchedulerEngine {
                         .entry(key.clone())
                         .or_insert_with(|| stick.clone());
                     // Reject stale replays before touching either VM's indexes.
-                    if !key.api_key_id.is_empty()
-                        && binding.seat_order() < current.to_dto(&key).seat_order()
-                    {
+                    let order = if key.api_key_id.is_empty() {
+                        std::cmp::Ordering::Equal
+                    } else {
+                        binding.seat_order().cmp(&current.to_dto(&key).seat_order())
+                    };
+                    if order.is_lt() {
                         continue;
                     }
                     let prior = current
@@ -774,11 +777,18 @@ impl SchedulerEngine {
                     let deadline =
                         bounded_idle_deadline(config.get_pool(&binding.pool_id), true, start, end)
                             .filter(|until| start > 0 && *until > now);
-                    if binding.held_until_ms.is_some() && deadline != binding.held_until_ms {
+                    let trimmed =
+                        binding.held_until_ms.is_some() && deadline != binding.held_until_ms;
+                    if trimmed {
                         if deadline.is_none() {
                             stick.idle_since_ms = Some(0);
                         }
                         stick.held_until_ms = deadline;
+                    }
+                    // Advance the dirty revision under the binding lock even if
+                    // the incoming row already carries the exact correction. An
+                    // ACK for a previously drained long hold must not erase it.
+                    if trimmed || order.is_gt() {
                         self.delta_ring.record_sticky_upsert(stick.to_dto(&key));
                     }
                     // Unscoped legacy rows are routing hints only.

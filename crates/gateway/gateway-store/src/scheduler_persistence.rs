@@ -486,22 +486,25 @@ impl SchedulerPersistenceStore {
             return Ok(0);
         }
 
-        // Deduplicate by primary key (last-write-wins) to prevent PG SQLSTATE 21000 on UNNEST.
+        // Deduplicate before UNNEST (SQLSTATE 21000) using the same order as the ring.
         let mut sticky_map: HashMap<
             (StickyScopeKind, String, ModelFamily, String, String),
             StickyBindingDto,
         > = HashMap::with_capacity(batch.sticky_upserts.len());
         for s in &batch.sticky_upserts {
-            sticky_map.insert(
-                (
-                    s.scope_kind,
-                    s.pool_id.to_string(),
-                    s.model_family,
-                    s.identity_id.to_string(),
-                    s.api_key_id.to_string(),
-                ),
-                s.clone(),
+            let key = (
+                s.scope_kind,
+                s.pool_id.to_string(),
+                s.model_family,
+                s.identity_id.to_string(),
+                s.api_key_id.to_string(),
             );
+            if !sticky_map
+                .get(&key)
+                .is_some_and(|old| s.is_older_seat_than(old))
+            {
+                sticky_map.insert(key, s.clone());
+            }
         }
         let mut sticky_upserts: Vec<StickyBindingDto> = sticky_map.into_values().collect();
         let mut sticky_deletes = batch.sticky_deletes.clone();
@@ -748,8 +751,10 @@ impl SchedulerPersistenceStore {
                         .map(|s| s.generation.max(1) as i64)
                         .collect();
 
+                    // A later batch can still contain an earlier turn. Mirror
+                    // StickyBindingDto::seat_order, including bytewise VM order.
                     tx.execute(
-                        "INSERT INTO scheduler_seat_bindings (
+                        "INSERT INTO scheduler_seat_bindings AS old (
                             scope_kind, pool_id, model_family, identity_id, node_type, node_id, machine_id,
                             stood_in, bound_at_ms, last_seen_ms, expires_at_ms, hits, generation, is_primary, idle_since_ms, api_key_id, stand_in_node, held_until_ms, raw_session_id, root_session_id
                          )
@@ -761,7 +766,7 @@ impl SchedulerPersistenceStore {
                          ON CONFLICT (scope_kind, pool_id, model_family, identity_id, api_key_id) DO UPDATE SET
                             node_type = EXCLUDED.node_type,
                             node_id = EXCLUDED.node_id,
-                            machine_id = COALESCE(EXCLUDED.machine_id, scheduler_seat_bindings.machine_id),
+                            machine_id = COALESCE(EXCLUDED.machine_id, old.machine_id),
                             is_primary = EXCLUDED.is_primary,
                             idle_since_ms = EXCLUDED.idle_since_ms,
                             held_until_ms = EXCLUDED.held_until_ms,
@@ -773,7 +778,15 @@ impl SchedulerPersistenceStore {
                             last_seen_ms = EXCLUDED.last_seen_ms,
                             expires_at_ms = EXCLUDED.expires_at_ms,
                             hits = EXCLUDED.hits,
-                            generation = EXCLUDED.generation",
+                            generation = EXCLUDED.generation
+                         WHERE EXCLUDED.scope_kind <> 'session' OR EXCLUDED.api_key_id = '' OR
+                            (EXCLUDED.last_seen_ms, EXCLUDED.generation,
+                             COALESCE(EXCLUDED.stand_in_node, EXCLUDED.node_type || ':' || EXCLUDED.node_id) COLLATE \"C\",
+                             CASE WHEN EXCLUDED.idle_since_ms = 0 THEN 0 ELSE -LEAST(EXCLUDED.held_until_ms, EXCLUDED.expires_at_ms) END)
+                            >=
+                            (old.last_seen_ms, GREATEST(old.generation, 1),
+                             COALESCE(old.stand_in_node, old.node_type || ':' || old.node_id) COLLATE \"C\",
+                             CASE WHEN old.idle_since_ms = 0 THEN 0 ELSE -LEAST(old.held_until_ms, old.expires_at_ms) END)",
                         &[
                             &scope_kinds,
                             &pool_ids,

@@ -116,6 +116,14 @@ impl DirtyDeltaRing {
             identity_id: dto.identity_id.clone(),
         };
         let mut g = self.inner.lock();
+        if let Some(Versioned {
+            op: StickyDeltaOp::Upsert(pending),
+            ..
+        }) = g.sticky.get(&key)
+            && dto.is_older_seat_than(pending)
+        {
+            return;
+        }
         g.next_rev += 1;
         let rev = g.next_rev;
         g.sticky.insert(
