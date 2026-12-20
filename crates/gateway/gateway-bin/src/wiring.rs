@@ -693,6 +693,8 @@ const DEFAULT_GEMINI_HOST_SOCKET: &str = "/run/vm2api-gemini/control.sock";
 const GEMINI_HOST_LIST_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(unix)]
 const GEMINI_HOST_LIST_MAX_BYTES: usize = 8 * 1024 * 1024;
+// Cover a slow account check, but never keep renewing a disconnected host's inventory.
+const GEMINI_HOST_LIST_MAX_AGE: Duration = Duration::from_secs(60);
 
 /// `std::fs` implementation of `vm2_schedcfg::ManifestFs` for CRAG manifest capability lookup.
 #[derive(Clone, Copy, Debug, Default)]
@@ -790,6 +792,48 @@ struct GeminiHostListView {
     environments: Vec<Value>,
     payload_mode_subscription: bool,
     oauth_runtime_issue: bool,
+}
+
+#[cfg(any(unix, test))]
+fn parse_gemini_host_list(body: &[u8]) -> Option<GeminiHostListView> {
+    let mut parsed: Value = serde_json::from_slice(body).ok()?;
+    let Value::Array(environments) = parsed.get_mut("environments")?.take() else {
+        return None;
+    };
+    for env in &environments {
+        if !vm2_gemini_admin::panel::valid_id(env.get("id")?.as_str()?) {
+            return None;
+        }
+    }
+    Some(GeminiHostListView {
+        environments,
+        payload_mode_subscription: parsed.get("payload_mode").and_then(Value::as_str)
+            == Some("crag_subscription"),
+        oauth_runtime_issue: parsed.get("oauth_runtime_issue") == Some(&Value::Bool(true)),
+    })
+}
+
+#[derive(Default)]
+struct GeminiHostInventory {
+    last: Option<(tokio::time::Instant, Arc<GeminiHostListView>)>,
+}
+
+impl GeminiHostInventory {
+    fn resolve(
+        &mut self,
+        fetched: Option<GeminiHostListView>,
+        now: tokio::time::Instant,
+    ) -> Option<Arc<GeminiHostListView>> {
+        if let Some(view) = fetched {
+            // A successful empty list is authoritative, including after the last slot is removed.
+            self.last = Some((now, Arc::new(view)));
+        } else if let Some((at, _)) = &self.last {
+            if now.duration_since(*at) >= GEMINI_HOST_LIST_MAX_AGE {
+                self.last = None;
+            }
+        }
+        self.last.as_ref().map(|(_, view)| Arc::clone(view))
+    }
 }
 
 struct GatheredTopology {
@@ -1027,20 +1071,7 @@ async fn fetch_gemini_host_list() -> Option<GeminiHostListView> {
         }
     }
 
-    let parsed: Value = serde_json::from_slice(&body_bytes).ok()?;
-    let environments = parsed
-        .get("environments")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let payload_mode_subscription =
-        parsed.get("payload_mode").and_then(Value::as_str) == Some("crag_subscription");
-    let oauth_runtime_issue = parsed.get("oauth_runtime_issue") == Some(&Value::Bool(true));
-    Some(GeminiHostListView {
-        environments,
-        payload_mode_subscription,
-        oauth_runtime_issue,
-    })
+    parse_gemini_host_list(&body_bytes)
 }
 
 #[cfg(not(unix))]
@@ -1073,6 +1104,7 @@ struct RustTopologyInner {
     live_sources: OnceLock<Arc<LiveSources>>,
     version: AtomicU64,
     last: Mutex<Option<LastTopologyBuild>>,
+    gemini_inventory: Mutex<GeminiHostInventory>,
     auto_tier_checked_at: AtomicU64,
     retry: Mutex<Option<(u64, u64)>>,
     pushed: Mutex<PushedTelemetryState>,
@@ -1108,6 +1140,7 @@ impl RustTopologyController {
                 live_sources: OnceLock::new(),
                 version: AtomicU64::new(initial_ver),
                 last: Mutex::new(None),
+                gemini_inventory: Mutex::new(GeminiHostInventory::default()),
                 auto_tier_checked_at: AtomicU64::new(0),
                 retry: Mutex::new(None),
                 pushed: Mutex::new(PushedTelemetryState::default()),
@@ -1257,7 +1290,13 @@ impl RustTopologyController {
             }
         }
 
-        // Project Gemini host environments through `vm2_schedcfg::gemini_envs::list_environments`.
+        // Both drift detection and full sync use this path. Re-project the raw inventory
+        // against current preferences, proxy health and ownership even on a failed read.
+        let gemini_host_opt = self
+            .inner
+            .gemini_inventory
+            .lock()
+            .resolve(gemini_host_opt, tokio::time::Instant::now());
         let gemini_envs = if let Some(host) = gemini_host_opt {
             let gemini_routing =
                 vm2_core::routing::normalize::normalize_gemini_routing(routing.get("gemini"));
@@ -3738,6 +3777,52 @@ fn is_active_leader(eng: &SchedulerEngine, coord: &Option<Arc<HandoverCoordinato
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gemini_host_list_failure_is_bounded_and_never_extends_freshness() {
+        let mut inventory = GeminiHostInventory::default();
+        let start = tokio::time::Instant::now();
+        assert!(inventory.resolve(None, start).is_none());
+        let list = br#"{"environments":[{"id":"slot-a"}],"payload_mode":"crag_subscription"}"#;
+        inventory.resolve(parse_gemini_host_list(list), start);
+        let before_expiry = start + GEMINI_HOST_LIST_MAX_AGE - Duration::from_millis(1);
+        let cached = inventory.resolve(None, before_expiry).unwrap();
+        assert_eq!(cached.environments[0]["id"], "slot-a");
+        assert!(cached.payload_mode_subscription);
+        let expiry = start + GEMINI_HOST_LIST_MAX_AGE;
+        assert!(inventory.resolve(None, expiry).is_none());
+        let later = expiry + Duration::from_secs(1);
+        assert!(inventory.resolve(None, later).is_none());
+        let recovered = inventory
+            .resolve(parse_gemini_host_list(list), later)
+            .unwrap();
+        assert_eq!(recovered.environments.len(), 1);
+    }
+
+    #[test]
+    fn gemini_host_list_distinguishes_invalid_and_authoritative_empty() {
+        let mut inventory = GeminiHostInventory::default();
+        let now = tokio::time::Instant::now();
+        let list = br#"{"environments":[{"id":"slot-a"}]}"#;
+        inventory.resolve(parse_gemini_host_list(list), now);
+        for invalid in [
+            "{",
+            "{}",
+            r#"{"environments":null}"#,
+            r#"{"environments":[{}]}"#,
+            r#"{"environments":[{"id":"slot-b"},{"id":"?"}]}"#,
+        ] {
+            let view = inventory
+                .resolve(parse_gemini_host_list(invalid.as_bytes()), now)
+                .unwrap();
+            assert_eq!(view.environments[0]["id"], "slot-a");
+        }
+        let empty = parse_gemini_host_list(br#"{"environments":[]}"#);
+        let cleared = inventory.resolve(empty, now).unwrap();
+        assert!(cleared.environments.is_empty());
+        let cached = inventory.resolve(None, now).unwrap();
+        assert!(cached.environments.is_empty());
+    }
 
     /// The write-behind's clock in these tests: after every sample time they use.
     const WRITER_NOW: u64 = 2_000_000_000_000;
