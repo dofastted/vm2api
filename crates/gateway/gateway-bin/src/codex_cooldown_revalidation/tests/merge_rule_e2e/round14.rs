@@ -397,3 +397,80 @@ async fn review4725_manual_429() {
     let _guard = PG_SLOT.lock().await;
     manual(&fresh_database(CLOCK_T0 + 3).await.unwrap(), true).await;
 }
+
+pub(super) async fn interrupted(pg: &vm2_store::Store, io_failure: bool) {
+    use crate::cp_routes::codex_cred_runtime::tests::{late_grant_fixture, refresh_identity};
+    let t = CLOCK_T0;
+    let x = versioned("", 1);
+    let a = versioned("fake-a", 1);
+    let (store, engine) = restricted(pg, &x, false).await;
+    let (dir, mut rt) = late_grant_fixture().await;
+    Arc::get_mut(&mut rt).unwrap().engine = engine.clone();
+    write_vm(&dir, &x);
+    if io_failure {
+        let conflict = dir.join("vms/vm-test/codex-credentials.json");
+        std::fs::create_dir_all(&conflict).unwrap();
+        let error = refresh_identity(&rt, "vm-test", &x, "fake-a")
+            .await
+            .unwrap_err();
+        std::fs::remove_dir(conflict).unwrap();
+        assert_eq!(error, 500);
+    } else {
+        bind(pg, &a).await;
+    }
+    let disk = read_vm(&dir, "vm-test");
+    assert_eq!(quota_grant(&disk), quota_grant(&x));
+    let revision = pg.db().write().await.unwrap().query_one(
+        "SELECT grant_account FROM codex_slot_revision WHERE vm_id='vm-test' AND grant_version=1", &[]
+    ).await.unwrap();
+    assert_eq!(
+        revision.get::<_, String>(0),
+        quota_grant(&a).account_key.as_str()
+    );
+    assert!(
+        pg.codex_slot_runtime()
+            .get("vm-test")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let penalties = store.load_active_node_penalties(t + 2).await.unwrap();
+    let health = store.load_credential_health_states(t + 2).await.unwrap();
+    assert_eq!((penalties.len(), health.len()), (1, 1));
+    assert_eq!(penalties[0].codex_grant, quota_grant(&a));
+    assert_eq!(health[0].codex_grant, quota_grant(&a));
+    control_plane_tick(&engine, &disk, None);
+    assert!(live_node(&engine).permanent_unschedulable && !round13::can_acquire(&engine).await);
+    settle(&engine, &store).await;
+    let cold = boot_standby(&disk, None, t + 3).0;
+    crate::handover::hydrate_scheduler_state_from_store(&cold, &store, "fake-mid-commit")
+        .await
+        .unwrap();
+    control_plane_tick(&cold, &disk, None);
+    check_guard(&cold, true, true).await;
+    sync(&cold, &disk, t + 4);
+    check_guard(&cold, true, true).await;
+    write_vm(&dir, &a);
+    sync(&cold, &read_vm(&dir, "vm-test"), t + 5);
+    check_guard(&cold, true, true).await;
+    restore(&store, &a, t + 6, true, true).await;
+    let b = versioned("fake-b", 2);
+    sync(&cold, &b, t + 7);
+    check_guard(&cold, false, false).await;
+    std::fs::remove_dir_all(dir).unwrap();
+    reset_fixture(pg).await;
+}
+
+#[tokio::test]
+#[ignore = "isolated PG18"]
+async fn review4725_mid_io() {
+    let _guard = PG_SLOT.lock().await;
+    interrupted(&fresh_database(CLOCK_T0 + 3).await.unwrap(), true).await;
+}
+
+#[tokio::test]
+#[ignore = "isolated PG18"]
+async fn review4725_mid_commit() {
+    let _guard = PG_SLOT.lock().await;
+    interrupted(&fresh_database(CLOCK_T0 + 3).await.unwrap(), false).await;
+}

@@ -1010,12 +1010,39 @@ impl SchedulerEngine {
             .store(mask, Ordering::Release);
     }
 
+    /// Complete the runtime identity only. The file still owns configuration
+    /// and billing, and may be mirrored after this engine has already started.
+    pub fn restore_codex_binding(
+        &self,
+        key: &scheduler_proto::NodeKey,
+        owner: &scheduler_proto::CodexGrant,
+    ) {
+        let _guard = self.health_tracker.lock_codex(key);
+        let Some(current) = self.config.load().codex_grant(key) else {
+            return;
+        };
+        if !owner.completes(&current)
+            || owner.resolve(key, &current).is_none()
+            || self.health_tracker.resolve(key, &current).as_ref() != Some(&current)
+        {
+            return;
+        }
+        self.health_tracker.bind_codex(key, owner);
+        self.get_or_ensure_node_state(key)
+            .bind_codex_grant(owner.clone());
+    }
+
     fn publish_snapshot(&self, indexed: IndexedSnapshot) {
         // Bind under each node lock before publishing. Old snapshots must pass both
         // the node and snapshot checks during this interval.
         for node in &indexed.raw.nodes {
             if let Some(grant) = indexed.codex_grant(&node.node_key) {
                 let _guard = self.health_tracker.lock_codex(&node.node_key);
+                // Re-reading an unmirrored file must not undo a PG binding.
+                let grant = self
+                    .health_tracker
+                    .resolve(&node.node_key, &grant)
+                    .unwrap_or(grant);
                 self.health_tracker.bind_codex(&node.node_key, &grant);
                 self.get_or_ensure_node_state(&node.node_key)
                     .bind_codex_grant(grant);
@@ -1135,11 +1162,13 @@ impl SchedulerEngine {
                 |state| match ingress {
                     TelemetryIngress::Codex(expected) => {
                         let current = snap.codex_grant(&upd.node_key);
-                        current
-                            .as_ref()
-                            .is_some_and(|g| g.resolve(&upd.node_key, expected).is_some())
-                            && state.codex_grant == current
-                            && self.config.load().codex_grant(&upd.node_key) == current
+                        self.config.load().codex_grant(&upd.node_key) == current
+                            && state.codex_grant.as_ref().is_some_and(|owner| {
+                                current
+                                    .as_ref()
+                                    .is_some_and(|g| owner.resolve(&upd.node_key, g).is_some())
+                                    && owner.resolve(&upd.node_key, expected).is_some()
+                            })
                     }
                     TelemetryIngress::Batch => {
                         source != TelemetrySource::DataPlane

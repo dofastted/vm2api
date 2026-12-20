@@ -184,6 +184,45 @@ impl SchedulerPersistenceStore {
         }
     }
 
+    /// Only the revision row proves a committed binding while vm.json still
+    /// has a slot fallback. A penalty alone could belong to a retired account.
+    pub async fn load_codex_bindings(
+        &self,
+        ids: &[String],
+    ) -> Result<Vec<(String, scheduler_proto::CodexGrant)>, StoreError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let StoreDatabase::Postgres(pool) = &self.db;
+        let client = pool
+            .get()
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let rows = client
+            .query(
+                "SELECT vm_id,grant_account,grant_version::text FROM codex_slot_revision
+             WHERE vm_id=ANY($1) AND grant_version IS NOT NULL AND grant_account IS NOT NULL",
+                &[&ids],
+            )
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        rows.into_iter()
+            .map(|row| {
+                let version = row
+                    .get::<_, &str>(2)
+                    .parse()
+                    .map_err(|_| StoreError::Database("invalid Codex revision version".into()))?;
+                Ok((
+                    row.get(0),
+                    scheduler_proto::CodexGrant {
+                        account_key: row.get::<_, String>(1).into(),
+                        version: Some(version),
+                    },
+                ))
+            })
+            .collect()
+    }
+
     /// Bootstrap and promotion both run this fence before loading health. Include
     /// health-only slots: a pre-048 revocation may be their only admission guard.
     pub async fn load_penalties_for_topology(
