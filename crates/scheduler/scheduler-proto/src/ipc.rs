@@ -68,6 +68,28 @@ pub struct StickyBindingDto {
     pub generation: u64,
 }
 
+impl StickyBindingDto {
+    /// For the same scoped session, newer activity wins. Ties use the pin
+    /// generation and serving VM, then prefer revocation or the shorter hold.
+    /// Keep the conflict guard in scheduler_persistence in the same order.
+    pub fn seat_order(&self) -> (u64, u64, &str, std::cmp::Reverse<u64>) {
+        let serving = self.stand_in_node.as_ref().unwrap_or(&self.node_key);
+        let end = if self.idle_since_ms == Some(0) {
+            0
+        } else {
+            self.held_until_ms
+                .unwrap_or(self.expires_at_ms)
+                .min(self.expires_at_ms)
+        };
+        (
+            self.last_seen_ms,
+            self.generation.max(1),
+            serving.as_str(),
+            std::cmp::Reverse(end),
+        )
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub struct StickyDeleteKeyDto {
     #[serde(default, skip_serializing_if = "CompactString::is_empty")]

@@ -736,6 +736,12 @@ impl SchedulerEngine {
                         .session_sticks
                         .entry(key.clone())
                         .or_insert_with(|| stick.clone());
+                    // Reject stale replays before touching either VM's indexes.
+                    if !key.api_key_id.is_empty()
+                        && binding.seat_order() < current.to_dto(&key).seat_order()
+                    {
+                        continue;
+                    }
                     let prior = current
                         .stand_in_node
                         .as_ref()
@@ -760,23 +766,11 @@ impl SchedulerEngine {
                         stick.last_seen_ms,
                         stick.expires_at_ms,
                     );
-                    // Replaying an older copy of the same turn cannot undo a
-                    // local shrink or revocation. A new turn owns a new interval.
                     let start = binding.idle_since_ms.unwrap_or(stick.last_seen_ms);
-                    let mut end = binding
+                    let end = binding
                         .held_until_ms
                         .unwrap_or(stick.expires_at_ms)
                         .min(stick.expires_at_ms);
-                    if prior == serving
-                        && current.generation == stick.generation
-                        && current.last_seen_ms == stick.last_seen_ms
-                    {
-                        if current.idle_since_ms == Some(0) {
-                            end = 0;
-                        } else if let Some(limit) = current.held_until_ms {
-                            end = end.min(limit);
-                        }
-                    }
                     let deadline =
                         bounded_idle_deadline(config.get_pool(&binding.pool_id), true, start, end)
                             .filter(|until| start > 0 && *until > now);

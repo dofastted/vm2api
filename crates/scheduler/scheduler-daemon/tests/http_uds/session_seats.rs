@@ -502,6 +502,66 @@ async fn corrected_binding_bounds_repeated_bootstrap_like_cold_start_and_sync() 
     );
 }
 
+fn direct_request(codex: bool, id: &str, parent: bool) -> AcquireRequest {
+    let mut req = acquire(codex, "p", false);
+    req.request_id = id.into();
+    req.session_id = if parent { "P" } else { "C" }.into();
+    req.parent_session_id = (!parent).then(|| "P".into());
+    req
+}
+
+async fn child_admission(
+    daemon: &Scheduler,
+    codex: bool,
+    epoch: &str,
+) -> ([u32; 4], StatusCode, [u32; 4]) {
+    let before = counts(&daemon.live().await.nodes[0]);
+    let mut child = direct_request(codex, "child", false);
+    child.controller_epoch = epoch.into();
+    let (status, _) = daemon.request("schedule/acquire", json!(child)).await;
+    (before, status, counts(&daemon.live().await.nodes[0]))
+}
+
+#[tokio::test]
+async fn repeated_bootstrap_rejects_an_earlier_success_after_window_reopens() {
+    let mut failures = Vec::new();
+    for codex in [false, true] {
+        for window in [0, 1] {
+            let daemon = Scheduler::start().await;
+            let mut snap = snapshot(codex, 1);
+            daemon.bootstrap(&snap, json!([])).await;
+            let first = daemon.commit(direct_request(codex, "first", true)).await;
+            daemon.release(first).await;
+            let old = daemon.drain_binding().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let second = daemon.commit(direct_request(codex, "second", true)).await;
+            daemon.release(second).await;
+            let current = daemon.drain_binding().await;
+            assert!(
+                current[0]["last_seen_ms"].as_u64().unwrap()
+                    > old[0]["last_seen_ms"].as_u64().unwrap()
+            );
+            snap.config_version = 2;
+            snap.pools[0].unbound_idle_first_window_seconds = window;
+            daemon.sync(&snap).await;
+            let corrected = daemon.drain_binding().await;
+            assert_eq!(current[0]["last_seen_ms"], corrected[0]["last_seen_ms"]);
+            snap.config_version = 3;
+            snap.pools[0].unbound_idle_first_window_seconds = 30;
+            daemon.sync(&snap).await;
+            tokio::time::sleep(Duration::from_millis(1350)).await;
+            assert_eq!(counts(&daemon.live().await.nodes[0]), [0; 4]);
+            snap.config_version = 4;
+            daemon.bootstrap(&snap, old).await;
+            let outcome = child_admission(&daemon, codex, "ep-4").await;
+            if outcome != ([0; 4], StatusCode::OK, [1, 0, 0, 0]) {
+                failures.push((codex, window, outcome));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
 #[tokio::test]
 async fn repeated_bootstrap_matches_cold_start_and_sync() {
     let mut failures = Vec::new();
