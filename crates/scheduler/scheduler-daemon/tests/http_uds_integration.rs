@@ -1731,6 +1731,48 @@ async fn http_sticky_delete_record_reset_and_acquire_ssot_fields() {
 }
 
 #[cfg(unix)]
+fn uds_error_chain(error: &hyper::Error) -> String {
+    use std::error::Error;
+    let mut detail = format!("{error:?}");
+    let mut source = error.source();
+    while let Some(cause) = source {
+        detail.push_str(&format!(" -> {cause}"));
+        source = cause.source();
+    }
+    detail
+}
+
+#[cfg(unix)]
+async fn pooled_uds_request(
+    sender: &mut http1::SendRequest<http_body_util::Full<bytes::Bytes>>,
+    req: Request<http_body_util::Full<bytes::Bytes>>,
+    index: usize,
+) -> Result<bytes::Bytes, String> {
+    let path = req.uri().path().to_owned();
+    let failure = |phase: &str, error: hyper::Error| {
+        format!(
+            "request {index} {path} {phase}: {}",
+            uds_error_chain(&error)
+        )
+    };
+    sender.ready().await.map_err(|e| failure("ready", e))?;
+    let response = sender
+        .send_request(req)
+        .await
+        .map_err(|e| failure("send", e))?;
+    let status = response.status();
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .map_err(|e| failure("body", e))?;
+    if status != StatusCode::OK {
+        return Err(format!("request {index} {path} returned {status}"));
+    }
+    Ok(body.to_bytes())
+}
+
+#[cfg(unix)]
 #[test]
 fn s2_stress_12k_sticky_and_saturated_200_waiter_burst_zero_leaks() {
     let sock_path =
@@ -1897,57 +1939,71 @@ fn s2_stress_12k_sticky_and_saturated_200_waiter_burst_zero_leaks() {
             handles.push(tokio::spawn(async move {
                 let stream = tokio::net::UnixStream::connect(&sp).await.unwrap();
                 let (mut sender, conn) = http1::handshake(TokioIo::new(stream)).await.unwrap();
-                let conn_task = tokio::spawn(async move {
-                    let _ = conn.await;
-                });
+                let conn_task = tokio::spawn(conn);
                 rb.wait().await;
                 let mut local = Vec::new();
-                loop {
-                    let i = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if i >= total {
-                        break;
-                    }
-                    let mut req_dto = make_acquire(
-                        &format!("s2_uds_{i}"),
-                        &format!("s2_usid_{i}"),
-                        Some(&format!("s2_umid_{}", i % 50)),
-                    );
-                    req_dto.controller_epoch = CompactString::const_new("ep_s2");
-                    let acq_bytes = serde_json::to_vec(&req_dto).unwrap();
-                    let req = Request::builder()
-                        .method(Method::POST)
-                        .uri("/internal/v1/schedule/acquire")
-                        .header("host", "localhost")
-                        .header("content-type", "application/json")
-                        .header(INTERNAL_TOKEN_HEADER, TEST_TOKEN)
-                        .body(http_body_util::Full::new(bytes::Bytes::from(acq_bytes)))
-                        .unwrap();
-                    let t0 = Instant::now();
-                    let resp = sender.send_request(req).await.unwrap();
-                    assert_eq!(resp.status(), StatusCode::OK);
-                    let body = resp.into_body().collect().await.unwrap().to_bytes();
-                    let us = t0.elapsed().as_micros() as u64;
-                    let acq: AcquireResponse = serde_json::from_slice(&body).unwrap();
-                    local.push(us);
+                let result: Result<(), String> = async {
+                    loop {
+                        let i = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= total {
+                            break;
+                        }
+                        let mut req_dto = make_acquire(
+                            &format!("s2_uds_{i}"),
+                            &format!("s2_usid_{i}"),
+                            Some(&format!("s2_umid_{}", i % 50)),
+                        );
+                        req_dto.controller_epoch = CompactString::const_new("ep_s2");
+                        let acq_bytes = serde_json::to_vec(&req_dto).unwrap();
+                        let req = Request::builder()
+                            .method(Method::POST)
+                            .uri("/internal/v1/schedule/acquire")
+                            .header("host", "localhost")
+                            .header("content-type", "application/json")
+                            .header(INTERNAL_TOKEN_HEADER, TEST_TOKEN)
+                            .body(http_body_util::Full::new(bytes::Bytes::from(acq_bytes)))
+                            .unwrap();
+                        let t0 = Instant::now();
+                        let body = pooled_uds_request(&mut sender, req, i).await?;
+                        let us = t0.elapsed().as_micros() as u64;
+                        let acq: AcquireResponse = serde_json::from_slice(&body).unwrap();
+                        local.push(us);
 
-                    let rel_bytes = serde_json::to_vec(&serde_json::json!({
-                        "lease_id": acq.lease_id,
-                        "outcome": "ok"
-                    }))
-                    .unwrap();
-                    let rel_req = Request::builder()
-                        .method(Method::POST)
-                        .uri("/internal/v1/schedule/release")
-                        .header("host", "localhost")
-                        .header("content-type", "application/json")
-                        .header(INTERNAL_TOKEN_HEADER, TEST_TOKEN)
-                        .body(http_body_util::Full::new(bytes::Bytes::from(rel_bytes)))
+                        let rel_bytes = serde_json::to_vec(&serde_json::json!({
+                            "lease_id": acq.lease_id,
+                            "outcome": "ok"
+                        }))
                         .unwrap();
-                    let rel_resp = sender.send_request(rel_req).await.unwrap();
-                    assert_eq!(rel_resp.status(), StatusCode::OK);
-                    let _ = rel_resp.into_body().collect().await.unwrap();
+                        let rel_req = Request::builder()
+                            .method(Method::POST)
+                            .uri("/internal/v1/schedule/release")
+                            .header("host", "localhost")
+                            .header("content-type", "application/json")
+                            .header(INTERNAL_TOKEN_HEADER, TEST_TOKEN)
+                            .body(http_body_util::Full::new(bytes::Bytes::from(rel_bytes)))
+                            .unwrap();
+                        let body = pooled_uds_request(&mut sender, rel_req, i).await?;
+                        let released: ReleaseResponse = serde_json::from_slice(&body)
+                            .map_err(|e| format!("release {i}: {e}"))?;
+                        if !released.ok || !released.released {
+                            return Err(format!("release {i} did not free its lease"));
+                        }
+                    }
+                    Ok(())
                 }
-                conn_task.abort();
+                .await;
+                drop(sender);
+                let driver = tokio::time::timeout(Duration::from_secs(5), conn_task).await;
+                let driver = match driver {
+                    Ok(Ok(Ok(()))) => Ok(()),
+                    Ok(Ok(Err(err))) => Err(uds_error_chain(&err)),
+                    Ok(Err(err)) => Err(err.to_string()),
+                    Err(err) => Err(err.to_string()),
+                };
+                assert!(
+                    result.is_ok() && driver.is_ok(),
+                    "UDS request={result:?}, driver={driver:?}"
+                );
                 local
             }));
         }
