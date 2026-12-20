@@ -124,6 +124,7 @@ impl SchedulerEngine {
                                 .active_session_parents
                                 .get(sk)
                                 .map(|pk| pk.session_id.clone()),
+                            recent_until_ms: None,
                             held_until_ms: st
                                 .held_seats
                                 .get(sk)
@@ -140,6 +141,7 @@ impl SchedulerEngine {
                                 subagents_running: running,
                                 subagents_queued: queued.remove(parent).unwrap_or(0),
                                 parent_session_id: None,
+                                recent_until_ms: None,
                                 held_until_ms: None,
                             });
                         }
@@ -154,6 +156,7 @@ impl SchedulerEngine {
                                 subagents_queued: queued.remove(sk).unwrap_or(0),
                                 subagents_running: 0,
                                 parent_session_id: None,
+                                recent_until_ms: None,
                                 held_until_ms: Some(h.held_until_ms),
                             });
                         }
@@ -169,7 +172,7 @@ impl SchedulerEngine {
                                     subagents_queued: queued.remove(key).unwrap_or(0),
                                     subagents_running: 0,
                                     parent_session_id: None,
-                                    // Recent history has a display TTL, never a seat deadline.
+                                    recent_until_ms: Some(recent.held_until_ms),
                                     held_until_ms: None,
                                 });
                             }
@@ -368,6 +371,7 @@ impl SchedulerEngine {
                     subagents_running: 0,
                     subagents_queued: count,
                     parent_session_id: None,
+                    recent_until_ms: None,
                     held_until_ms: None,
                 });
             }

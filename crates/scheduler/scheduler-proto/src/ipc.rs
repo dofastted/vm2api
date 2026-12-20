@@ -933,6 +933,9 @@ pub struct LiveSessionEntry {
     pub subagents_queued: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_session_id: Option<CompactString>,
+    /// Codex history display deadline. This entry consumes no idle seat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recent_until_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_until_ms: Option<u64>,
 }

@@ -837,8 +837,10 @@ async fn codex_live_snapshot_retains_uncommitted_ok_release_and_non_sticky_sessi
     assert!(serde_json::to_value(n1).unwrap()["max_subagents_per_session"].is_null());
     assert_eq!(n1.sessions[0].session_id, "sess-uncommitted");
     assert_eq!(n1.sessions[0].inflight, 0);
+    assert_eq!(n1.held_sessions, Some(0));
+    assert_eq!(n1.sessions[0].held_until_ms, None);
     assert_eq!(
-        n1.sessions[0].held_until_ms,
+        n1.sessions[0].recent_until_ms,
         Some(clock.current_ms() + 15_000)
     );
 

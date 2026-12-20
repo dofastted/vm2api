@@ -463,6 +463,7 @@ fn live_seat_sessions(node: &Value) -> Vec<Value> {
         .and_then(Value::as_array)
         .map(|ss| {
             ss.iter()
+                .filter(|s| num0(s.get("recent_until_ms")) == 0.0)
                 .enumerate()
                 .map(|(i, s)| {
                     let inflight = num0(s.get("inflight"));
