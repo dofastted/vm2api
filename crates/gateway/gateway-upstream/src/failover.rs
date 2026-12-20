@@ -572,7 +572,10 @@ impl FailoverRunner {
             crate::quota_headers::ResponseSample::Codex(now_ms, grant),
         );
         if result.is_some_and(|batch| batch.updated == 0)
-            || engine.config_snapshot().codex_grant(&node_key).as_ref() != Some(grant)
+            || !engine
+                .config_snapshot()
+                .codex_grant(&node_key)
+                .is_some_and(|g| g.accepts_quota(grant))
         {
             return None;
         }
@@ -642,7 +645,10 @@ impl FailoverRunner {
                     crate::quota_headers::ResponseSample::Codex(now_ms, &grant),
                 );
                 if result.is_some_and(|batch| batch.updated == 0)
-                    || engine.config_snapshot().codex_grant(&node_key).as_ref() != Some(&grant)
+                    || !engine
+                        .config_snapshot()
+                        .codex_grant(&node_key)
+                        .is_some_and(|g| g.accepts_quota(&grant))
                 {
                     return;
                 }

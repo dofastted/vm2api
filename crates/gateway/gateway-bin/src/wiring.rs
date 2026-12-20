@@ -2059,29 +2059,32 @@ fn codex_runtime_event_observed_after_refresh_error(
     }
 }
 
-fn current_codex_frame(engine: &SchedulerEngine, ev: &CodexRuntimePersistEvent) -> bool {
+fn current_codex_frame(
+    engine: &SchedulerEngine,
+    ev: &CodexRuntimePersistEvent,
+) -> Option<scheduler_proto::CodexGrant> {
     let snapshot = engine.config_snapshot();
     let key = format!("codex_vm:{}", ev.vm_id);
-    let current = snapshot
-        .get_node(&key)
-        .and_then(|node| node.account_session_key.as_deref())
-        .and_then(scheduler_proto::codex_quota::quota_account);
-    passive_account(ev) == current
-        && ev.grant.version == snapshot.raw.codex_grant_versions.get(key.as_str()).copied()
+    let current = snapshot.codex_grant(&key)?;
+    (current.accepts_quota(&ev.grant)
+        || (current.version == ev.grant.version
+            && passive_account(ev).is_none()
+            && scheduler_proto::codex_quota::quota_account(&current.account_key).is_none()))
+    .then_some(current)
 }
 
 fn queue_codex_event(
     engine: &SchedulerEngine,
     pending: &mut HashMap<String, CodexRuntimePersistEvent>,
-    ev: CodexRuntimePersistEvent,
+    mut ev: CodexRuntimePersistEvent,
 ) {
-    if !current_codex_frame(engine, &ev) {
+    let Some(current) = current_codex_frame(engine, &ev) else {
         return;
-    }
+    };
+    ev.grant = current;
     // The new owner wins even on a millisecond tie with the previous owner's queued frame.
     if let Some(held) = pending.get_mut(ev.vm_id.as_str())
-        && passive_account(held) == passive_account(&ev)
-        && held.grant.version == ev.grant.version
+        && ev.grant.accepts_quota(&held.grant)
     {
         merge_codex_runtime_event(held, ev);
         return;
@@ -2093,6 +2096,7 @@ pub(crate) fn apply_queued_codex_event(
     engine: &SchedulerEngine,
     existing: Option<vm2_store::repos::codex_slot_runtime::CodexSlotRuntimeRecord>,
     ev: &CodexRuntimePersistEvent,
+    owner: &scheduler_proto::CodexGrant,
     writer_now_ms: u64,
 ) -> Option<(
     vm2_store::repos::codex_slot_runtime::CodexSlotRuntimeRecord,
@@ -2100,9 +2104,18 @@ pub(crate) fn apply_queued_codex_event(
     scheduler_proto::codex_quota::Applied,
 )> {
     // Ownership may change while the batch waits for the PG lock.
-    if !current_codex_frame(engine, ev) {
+    let current = current_codex_frame(engine, ev)?;
+    if !owner.accepts_quota(&current) {
         return None;
     }
+    let mut resolved;
+    let ev = if owner != &ev.grant {
+        resolved = ev.clone();
+        resolved.grant = owner.clone();
+        &resolved
+    } else {
+        ev
+    };
     Some(apply_codex_runtime_event_to_record_applied(
         existing,
         ev,
@@ -2378,11 +2391,11 @@ async fn flush_codex_runtime_batch(
         let mut credits_changed = false;
         let mut applied = [false; 5];
         let merged = repo
-            .merge_with(&vm_id, &ev.grant, |existing| {
+            .merge_passive(&vm_id, &ev.grant, |existing, owner| {
                 // A pre-lock clock would rank writes committed during our wait as future.
                 let writer_now_ms = vm2_store.now_ms() as u64;
                 let (next, changed, landed) =
-                    apply_queued_codex_event(engine, existing, &ev, writer_now_ms)?;
+                    apply_queued_codex_event(engine, existing, &ev, owner, writer_now_ms)?;
                 credits_changed = changed;
                 applied = landed;
                 Some(next)

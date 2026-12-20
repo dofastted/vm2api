@@ -7,7 +7,7 @@ import {
   environmentManager,
   type useMutation as UseMutationFn,
 } from '@tanstack/react-query'
-import { renderToStaticMarkup } from 'react-dom/server'
+import { renderToReadableStream, renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError, api } from '@/lib/api'
 import { useCreateExit } from './create-exit-field'
@@ -17,6 +17,7 @@ import {
   windowSample,
 } from './detail-events'
 import { VmDetailBody, VmDetailPage } from './detail-page'
+import { keepFocusOnDisable } from './dialog-focus'
 import { VmListEmptyState, VmListPage } from './list-page'
 import {
   geminiCragSubscriptionQueryOptions,
@@ -546,13 +547,17 @@ describe('VM today sort wording and query convergence', () => {
     )
     expectDesktopInactive()
 
-    const { VmDesktopCard } = await import('./vm-desktop-card')
+    const desktopCard = vi.spyOn(
+      await import('./vm-desktop-card'),
+      'VmDesktopCard'
+    )
     const panels = vi.spyOn(
       await import('./use-session-panel'),
       'useSessionPanel'
     )
     detailHarness.hooks = { values: [], cursor: 0 }
-    const renderOverview = () => {
+    const renderOverview = async () => {
+      desktopCard.mockClear()
       detailHarness.hooks!.cursor = 0
       detailHarness.menuItems.length = 0
       panels.mockClear()
@@ -563,31 +568,42 @@ describe('VM today sort wording and query convergence', () => {
         </QueryClientProvider>
       )
       // SSR 没有 portal 宿主，直接渲染详情传给会话面板的真实元素。
-      const desktop = panels.mock.calls.find(
-        ([child]) => (child as ReactElement | null)?.type === VmDesktopCard
-      )?.[0]
+      const desktop = panels.mock.calls.find(([child]) => {
+        const panel = (
+          child as ReactElement<{
+            children?: ReactElement<{ active?: boolean }>
+          }> | null
+        )?.props.children
+        return typeof panel?.props?.active === 'boolean'
+      })?.[0]
       expect(desktop).toBeDefined()
       expect(findQuery(['panel', 'vm', 'vm-01', 'official-cc'])?.enabled).toBe(
         false
       )
       recordedQueries.length = 0
-      renderToStaticMarkup(
+      expect(desktopCard).not.toHaveBeenCalled()
+      const stream = await renderToReadableStream(
         <QueryClientProvider client={client}>{desktop}</QueryClientProvider>
       )
+      await stream.allReady
+      await stream.cancel()
+      expect(desktopCard).toHaveBeenCalled()
+      expect(desktopCard.mock.lastCall?.[0].vm.id).toBe('vm-01')
       expect(findQuery(['panel', 'vm', 'vm-01', 'official-cc'])).toBeUndefined()
     }
     try {
-      renderOverview()
+      await renderOverview()
       expect(findQuery(desktopKey)?.enabled).toBe(false)
       const item = detailHarness.menuItems.find(
         ({ label }) => label === '浏览器桌面'
       )
       expect(item?.onSelect).toBeDefined()
       item?.onSelect?.()
-      renderOverview()
+      await renderOverview()
       expect(findQuery(desktopKey)?.enabled).toBe(true)
     } finally {
       detailHarness.hooks = null
+      desktopCard.mockRestore()
       panels.mockRestore()
     }
   })
@@ -789,6 +805,23 @@ describe('VM today sort wording and query convergence', () => {
     }
   })
 })
+
+// 浅渲染继续核对最内层的 ConfirmDialog，覆盖模板转发的危险样式和对象标识。
+async function renderVmConfirmation(
+  element: ReactElement<Record<string, unknown>>
+) {
+  const { VmConfirmDialog } = await import('./vm-confirm-dialog')
+  expect(element.type).toBe(VmConfirmDialog)
+  const dialog = VmConfirmDialog(
+    element.props as React.ComponentProps<typeof VmConfirmDialog>
+  )
+  expect(dialog.type).toBe(
+    (await import('@/components/confirm-dialog')).ConfirmDialog
+  )
+  expect(dialog.props.destructive).toBe(true)
+  expect(dialog.props.title).toContain('vm-01')
+  return dialog
+}
 
 const defaultIsServer = environmentManager.isServer()
 
@@ -1822,8 +1855,15 @@ describe('VM destructive action confirmations', () => {
         onDelete: vi.fn(),
         children: null,
       })
+      const { VmConfirmDialog } = await import('./vm-confirm-dialog')
+      const recoverTree = await renderVmConfirmation(
+        findNodes(
+          providerTree,
+          (el) => el.type === VmConfirmDialog && el.props.open === true
+        )[0]
+      )
       const recoverDialog = findNodes(
-        providerTree,
+        recoverTree,
         (el) => el.type === ConfirmDialog && el.props.open === true
       )[0]
       expect(recoverDialog).toBeDefined()
@@ -1881,8 +1921,20 @@ describe('VM destructive action confirmations', () => {
           ) => void
         )(vm1, row1Trigger)
         listTree = hList.render(VmListPage, {})
-        const delDlg = findNodes(
+        const { VmDeleteDialog } = await import('./vm-delete-dialog')
+        const deletion = findNodes(
           listTree,
+          (el) => el.type === VmDeleteDialog
+        )[0]
+        expect(deletion).toBeDefined()
+        const deleteTree = await renderVmConfirmation(
+          VmDeleteDialog(
+            deletion.props as React.ComponentProps<typeof VmDeleteDialog>
+          )
+        )
+        expect(deleteTree.props.initialFocusRef).toBeDefined()
+        const delDlg = findNodes(
+          deleteTree,
           (el) => el.type === ListConfirmDialog && el.props.open === true
         )[0]
         expect(delDlg).toBeDefined()
@@ -1915,6 +1967,197 @@ describe('VM destructive action confirmations', () => {
     walk(node)
     return out
   }
+
+  it('keeps focus in the dialog only when a disabled control loses it to the body', () => {
+    class Control {
+      disabled = false
+      matches(selector: string) {
+        return selector === ':disabled' && this.disabled
+      }
+    }
+    vi.stubGlobal('HTMLElement', Control)
+    const target = new Control()
+    const body = new Control()
+    const ownerDocument = { body, activeElement: body }
+    const dialog = Object.assign(new EventTarget(), {
+      ownerDocument,
+      dataset: { state: 'open' },
+      ariaBusy: 'false',
+      ariaHidden: 'false',
+    })
+    const focus = vi.fn()
+    const detach = keepFocusOnDisable(dialog as unknown as HTMLElement, {
+      current: { focus } as unknown as HTMLButtonElement,
+    })
+    const blur = (relatedTarget: Control | null = null) => {
+      const event = new Event('focusout')
+      Object.defineProperties(event, {
+        target: { value: target },
+        relatedTarget: { value: relatedTarget },
+      })
+      dialog.dispatchEvent(event)
+    }
+    blur()
+    target.disabled = true
+    blur(new Control())
+    ownerDocument.activeElement = new Control()
+    blur()
+    ownerDocument.activeElement = body
+    dialog.ariaHidden = 'true'
+    blur()
+    dialog.ariaHidden = 'false'
+    dialog.ariaBusy = 'true'
+    blur()
+    dialog.ariaBusy = 'false'
+    dialog.dataset.state = 'closed'
+    blur()
+    expect(focus).not.toHaveBeenCalled()
+
+    dialog.dataset.state = 'open'
+    blur()
+    expect(focus).toHaveBeenCalledWith({ preventScroll: true })
+    detach()
+    blur()
+    expect(focus).toHaveBeenCalledTimes(1)
+  })
+
+  it('blocks stale GPT imports while reading and retains the last usable draft on read failure', async () => {
+    const h = await setupStatefulQueryHarness()
+    const { CodexCredentialPanel } = await import('./codex-credential-panel')
+    const render = () =>
+      h.render(CodexCredentialPanel, { vm: { id: 'vm-b', platform: 'openai' } })
+    const field = (id: string) =>
+      findScheduleNodes(render(), (el) => el.props.id === id)[0].props
+    const select = (name: string, text: () => Promise<string>) => {
+      const file = findScheduleNodes(
+        render(),
+        (el) => el.props.type === 'file'
+      )[0]
+      ;(file.props.onChange as (event: unknown) => void)({
+        target: { files: [{ name, size: 3, text }] },
+      })
+    }
+    const submit = () =>
+      findScheduleNodes(
+        render(),
+        (el) => el.props.children === '导入 GPT OAuth'
+      )[0].props
+    try {
+      const mode = findScheduleNodes(
+        render(),
+        (el) => el.props.value === 'oauth'
+      )[0]
+      ;(mode.props.onChange as (value: string) => void)('json')
+      ;(field('codex-import-text').onChange as (event: unknown) => void)({
+        target: { value: 'OLD' },
+      })
+      select('broken.json', async () => {
+        throw new Error('mock')
+      })
+      await Promise.resolve()
+      expect(field('codex-import-text').value).toBe('OLD')
+      expect(JSON.stringify(render())).toContain('文件读取失败')
+      const oldClick = submit().onClick as () => void
+      let finish!: (value: string) => void
+      select(
+        'new.json',
+        () =>
+          new Promise((resolve) => {
+            finish = resolve
+          })
+      )
+      expect(submit().disabled).toBe(true)
+      expect(JSON.stringify(render())).toContain('new.json')
+      oldClick()
+      await Promise.resolve()
+      expect(h.apiMock).not.toHaveBeenCalled()
+      finish('NEW')
+      await Promise.resolve()
+      expect(submit().disabled).toBe(false)
+      select('bad.json', async () => {
+        throw new Error('mock')
+      })
+      await Promise.resolve()
+      expect(JSON.stringify(render())).toContain('文件读取失败')
+      expect(JSON.stringify(render())).toContain('new.json')
+      expect(h.apiMock).not.toHaveBeenCalled()
+      h.apiMock.mockRejectedValue(new Error('mock import failure'))
+      const click = submit().onClick as () => void
+      click()
+      click()
+      await vi.waitFor(() => expect(h.apiMock).toHaveBeenCalledTimes(1))
+      expect(h.apiMock).toHaveBeenCalledWith('/api/panel/vms/import', {
+        method: 'POST',
+        body: JSON.stringify({
+          vm_id: 'vm-b',
+          type: 'codex',
+          mode: 'json',
+          auth_json: 'NEW',
+        }),
+      })
+    } finally {
+      h.unmount()
+    }
+  })
+
+  it.each(['test', 'recovery'])(
+    'suppresses a cached healthy sample during and after a failed %s recheck',
+    async (surface) => {
+      const h = await setupStatefulQueryHarness({ retry: false })
+      const { TestChatResultCard } = await import('./test-chat-result-card')
+      const { default: VmRecoveryPanel } = await import('./vm-recovery-panel')
+      const { firstFailingCheck, firstRecoverFailure } =
+        await import('./vm-recovery-types')
+      const { LifeBuoy } = await import('lucide-react')
+      const { VmRecoveryDialog } = await import('./vm-recovery-dialog')
+      const vm = { id: 'vm-a' }
+      const queryKey = ['panel', 'vm', vm.id, 'diagnose']
+      const checked_at = '2026-12-11T10:00:00Z'
+      h.client.setQueryDefaults(queryKey, { staleTime: Infinity })
+      h.client.setQueryData(queryKey, { ok: true, checked_at, checks: [] })
+      const view = () =>
+        JSON.stringify(
+          surface === 'test'
+            ? h.render(TestChatResultCard, {
+                bindings: { LifeBuoy, VmRecoveryDialog, firstFailingCheck },
+                vm,
+                running: false,
+                result: {
+                  ok: false,
+                  status: 503,
+                  error: { message: '503 failure' },
+                  log: [],
+                },
+              })
+            : h.render(VmRecoveryPanel, {
+                vm,
+                firstFailingCheck,
+                firstRecoverFailure,
+              })
+        )
+      try {
+        expect(view()).toContain(checked_at)
+        expect(view()).toContain('正常')
+        let reject!: (error: Error) => void
+        h.apiMock.mockImplementation(
+          () =>
+            new Promise((_, fail) => {
+              reject = fail
+            })
+        )
+        const recheck = h.client.refetchQueries({ queryKey })
+        expect(view()).toContain('正在检查')
+        expect(view()).not.toContain('正常')
+        reject(new Error('MOCK error'))
+        await recheck
+        expect(h.client.getQueryData(queryKey)).toMatchObject({ ok: true })
+        expect(view()).toContain('MOCK error')
+        expect(view()).not.toContain('正常')
+      } finally {
+        h.unmount()
+      }
+    }
+  )
 
   it.each([
     ['anthropic', 'onModelChange', 'another', 'first'],
@@ -2437,8 +2680,15 @@ describe('VM destructive action confirmations', () => {
         ;(resetBtn.props.onClick as () => void)()
         expect(h.apiMock).not.toHaveBeenCalled()
         circuitTree = h.render(CircuitField, circuitProps)
+        const { VmConfirmDialog } = await import('./vm-confirm-dialog')
+        const circuitConfirm = await renderVmConfirmation(
+          findElements(
+            circuitTree,
+            (el) => el.type === VmConfirmDialog && el.props.open === true
+          )[0]
+        )
         const circuitDialog = findElements(
-          circuitTree,
+          circuitConfirm,
           (el) => el.type === ConfirmDialog && el.props.open === true
         )[0]
         expect(circuitDialog).toBeDefined()
@@ -2484,8 +2734,15 @@ describe('VM destructive action confirmations', () => {
           slots: [slot],
           children: null,
         })
+        const { VmConfirmDialog } = await import('./vm-confirm-dialog')
+        const recoverTree = await renderVmConfirmation(
+          findElements(
+            providerTree,
+            (el) => el.type === VmConfirmDialog && el.props.open === true
+          )[0]
+        )
         const recoverDialog = findElements(
-          providerTree,
+          recoverTree,
           (el) =>
             el.type === ConfirmDialog &&
             el.props.open === true &&

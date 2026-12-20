@@ -189,8 +189,8 @@ impl SchedulerPersistenceStore {
         }
     }
 
-    /// A seven-column penalty belongs to the first topology observed at upgrade.
-    /// Once a generation has been claimed, never attach a late legacy write to it.
+    /// Bootstrap and promotion both run this fence before loading health. Include
+    /// health-only slots: a pre-048 revocation may be their only admission guard.
     pub async fn load_penalties_for_topology(
         &self,
         now_ms: u64,
@@ -204,11 +204,8 @@ impl SchedulerPersistenceStore {
                 && let Some(grant) = grant_for(&p.node_key)
                 && !grant.is_empty()
             {
-                legacy.insert(p.node_id.as_str(), grant);
+                legacy.insert(p.node_id.to_string(), grant);
             }
-        }
-        if legacy.is_empty() {
-            return Ok(rows);
         }
         let StoreDatabase::Postgres(pool) = &self.db;
         let mut client = pool
@@ -216,28 +213,35 @@ impl SchedulerPersistenceStore {
             .await
             .map_err(|e| StoreError::Database(e.to_string()))?;
         let db_error = |e: tokio_postgres::Error| StoreError::Database(e.to_string());
+        let health = match client.query("SELECT DISTINCT node_id FROM scheduler_credential_health_states
+            WHERE node_type='codex_vm' AND codex_grant IS NULL AND NOT (axis='capacity' AND until_ms <= $1)", &[&(now_ms as i64)]).await {
+            Ok(rows) => rows,
+            Err(e) if is_pg_missing_table(&e) => Vec::new(),
+            Err(e) => return Err(db_error(e)),
+        };
+        for row in &health {
+            let id: String = row.get(0);
+            if let Some(grant) = grant_for(&format!("codex_vm:{id}")).filter(|g| !g.is_empty()) {
+                legacy.insert(id, grant);
+            }
+        }
+        if legacy.is_empty() {
+            return Ok(rows);
+        }
         for (id, grant) in legacy {
             let tx = client.transaction().await.map_err(db_error)?;
-            tx.query_one(
-                "SELECT pg_advisory_xact_lock(hashtext('codex_slot_runtime'),hashtext($1))",
-                &[&id],
-            )
-            .await
-            .map_err(db_error)?;
-            let claimed = tx.query_opt(
-                "SELECT 1 FROM codex_slot_revision WHERE vm_id=$1 AND grant_version IS NOT NULL FOR UPDATE",
-                &[&id],
-            ).await.map_err(db_error)?.is_some();
-            if !claimed
-                && crate::codex_grant::claim_codex_grant(&tx, id, &grant)
-                    .await
-                    .map_err(db_error)?
+            if crate::codex_grant::claim_codex_grant(&tx, &id, &grant)
+                .await
+                .map_err(db_error)?
             {
-                tx.execute("UPDATE scheduler_node_penalties SET codex_grant=$2,
-                    codex_penalty=jsonb_build_object('reason',reason,'cooldown_until_ms',cooldown_until_ms,
-                        'ladder_step',ladder_step,'updated_at',updated_at)
-                    WHERE node_type='codex_vm' AND node_id=$1 AND codex_grant IS NULL",
-                    &[&id,&serde_json::json!(grant).to_string()]).await.map_err(db_error)?;
+                // The revision may predate this legacy row (rolling upgrade).
+                crate::codex_grant::adopt_legacy_state(
+                    &tx,
+                    &id,
+                    &serde_json::json!(grant).to_string(),
+                )
+                .await
+                .map_err(db_error)?;
             }
             tx.commit().await.map_err(db_error)?;
         }
@@ -832,8 +836,8 @@ impl SchedulerPersistenceStore {
                     .map_err(|e| StoreError::Database(e.to_string()))?;
                 }
 
-                // A drain may contain the same slot in several generations. Take all
-                // advisory locks in slot order and keep only the newest accepted grant.
+                // Keep all identities until the slot lock is held. A stale key in one
+                // delta must not veto its sibling's already claimed account.
                 let mut grants = BTreeMap::new();
                 for (id, grant) in penalty_upserts
                     .iter()
@@ -858,18 +862,26 @@ impl SchedulerPersistenceStore {
                             .map(|h| (h.node_id.as_str(), &h.codex_grant)),
                     )
                 {
-                    let current = grants.entry(id.to_owned()).or_insert_with(|| grant.clone());
-                    if grant.version > current.version {
-                        *current = grant.clone();
-                    }
+                    grants
+                        .entry(id.to_owned())
+                        .or_insert_with(BTreeMap::new)
+                        .insert((grant.version, grant.account_key.clone()), grant.clone());
                 }
                 let mut accepted = HashMap::new();
-                for (id, grant) in grants {
-                    if crate::codex_grant::claim_codex_grant(&tx, &id, &grant)
-                        .await
-                        .map_err(|e| StoreError::Database(e.to_string()))?
-                    {
-                        accepted.insert(id, grant);
+                for (id, candidates) in grants {
+                    // A higher generation retires all older ones. For a tie, prefer
+                    // the identified account on first claim. A held revision always
+                    // wins, including an as-yet unbound slot fallback.
+                    let mut candidates = candidates.into_values().rev().peekable();
+                    let newest = candidates.peek().and_then(|g| g.version);
+                    for grant in candidates.take_while(|g| g.version == newest) {
+                        if crate::codex_grant::claim_codex_grant(&tx, &id, &grant)
+                            .await
+                            .map_err(|e| StoreError::Database(e.to_string()))?
+                        {
+                            accepted.insert(id, grant);
+                            break;
+                        }
                     }
                 }
                 penalty_upserts.retain(|p| {

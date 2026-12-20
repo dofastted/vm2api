@@ -431,6 +431,25 @@ pub struct LoadedCodexSlot {
     pub direct: bool,
 }
 
+impl LoadedCodexSlot {
+    fn apply_refresh(&mut self, outcome: RefreshOutcome) {
+        // Follow only the identity returned by this refresh. Reloading the slot
+        // here could attribute the retry to a concurrent replacement.
+        let requested = refresh_grant(&self.vm);
+        if requested.account_key.is_empty()
+            && let Some(account) = decode_openai_jwt_claims(&outcome.access_token)
+                .0
+                .or_else(|| decode_openai_jwt_claims(&outcome.id_token).0)
+            && let Some(codex) = self.vm.get_mut("codex").and_then(Value::as_object_mut)
+        {
+            codex.insert("chatgpt_account_id".into(), json!(account));
+            self.account_id = account;
+        }
+        self.access = outcome.access_token;
+        self.refresh = outcome.refresh_token;
+    }
+}
+
 #[derive(Debug)]
 struct QuotaFail {
     status: u16,
@@ -959,6 +978,33 @@ pub(crate) async fn mirror_identity_for_test(
     to_serde(&JsValue::Object(store.read(id).unwrap().unwrap()))
 }
 
+/// The reader prefers nonempty extra over usage. Copy the existing reading before
+/// stamping its owner so that an owner-only extra cannot hide usage-only windows.
+pub(super) fn bind_disk_quota(
+    rec: &JsObject,
+    codex: &mut JsObject,
+    owner: &scheduler_proto::CodexGrant,
+) {
+    use vm2_schedcfg::codex_quota_record::ACCOUNT_KEY;
+    let source = [
+        codex.get("extra"),
+        codex.get("usage"),
+        rec.get("codex_extra"),
+        rec.get("codex_usage"),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|v| match v {
+        JsValue::Object(obj) if !obj.is_empty() => Some(obj.clone()),
+        _ => None,
+    });
+    let mut extra = source.unwrap_or_default();
+    if extra.get(ACCOUNT_KEY).is_none() {
+        extra.set(ACCOUNT_KEY, JsValue::String(owner.account_key.to_string()));
+        codex.set("extra", JsValue::Object(extra));
+    }
+}
+
 /// `vm.codex` mirror of a refreshed credential (expiry, email, account, plan) — the credential
 /// file stays the source of truth; the record is what the panel reads.
 async fn mirror_refreshed_codex_metadata_to(
@@ -995,7 +1041,9 @@ async fn mirror_refreshed_codex_metadata_to(
             codex.set("expires_at", JsValue::Number(outcome.expires_at as f64));
         }
         if let Some(ref a) = account_id {
-            if !matches!(codex.get("chatgpt_account_id"), Some(JsValue::String(old)) if old.trim() == a.trim()) {
+            if resolved.completes(grant) {
+                bind_disk_quota(rec, &mut codex, &resolved);
+            } else if !matches!(codex.get("chatgpt_account_id"), Some(JsValue::String(old)) if old.trim() == a.trim()) {
                 for key in [
                     "extra", "usage", "credits", "reset_credits", "window_history",
                     "email", "plan_type", "chatgpt_plan_type", "chatgpt_subscription_active_until",
@@ -1694,11 +1742,15 @@ async fn persist_quota_snapshot_and_runtime(
             .map_err(|(code, status)| QuotaFail::new(status, code, "无法绑定探测授权"))?;
     if resolved != grant
         && !patch_refresh_for_owner(&cp.vm_store, vm_id, &grant, |rec| {
-            if let Some(JsValue::Object(codex)) = rec.get_mut("codex") {
+            if let Some(JsValue::Object(mut codex)) = rec.get("codex").cloned() {
+                if resolved.completes(&grant) {
+                    bind_disk_quota(rec, &mut codex, &resolved);
+                }
                 codex.set(
                     "chatgpt_account_id",
                     JsValue::String(slot.account_id.clone()),
                 );
+                rec.set("codex", JsValue::Object(codex));
             }
         })
     {
@@ -1963,8 +2015,7 @@ async fn query_openai_quota_upstream(
                 .await
                 {
                     Ok(outcome) => {
-                        slot.access = outcome.access_token;
-                        slot.refresh = outcome.refresh_token;
+                        slot.apply_refresh(outcome);
                         fetch_pair(slot.access.clone(), slot.account_id.clone()).await?
                     }
                     Err((code, _)) => {
@@ -2186,8 +2237,7 @@ async fn openai_quota_reset(
         .await
         {
             Ok(outcome) => {
-                slot.access = outcome.access_token;
-                slot.refresh = outcome.refresh_token;
+                slot.apply_refresh(outcome);
                 match consume_once(slot.access.clone(), slot.account_id.clone()).await {
                     Ok(r) => {
                         status = r.0;
@@ -3567,6 +3617,55 @@ async fn codex_kernel_post(Extension(cp): Extension<Arc<CpRoutesState>>, body: B
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn audit_probe_4720_refresh_completes_retry_owner() {
+        use base64::Engine as _;
+        let dir = std::env::temp_dir().join(format!("fake-probe-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("vms")).unwrap();
+        let files = vm2_slot::vm_file::VmStore::new(
+            dir.to_string_lossy().into_owned(),
+            Arc::new(vm2_slot::util::SystemClock),
+        );
+        let vm = json!({"id":"vm-test","platform":"openai","codex":{"_token_version":1,"access_token":"fake-rejected","refresh_token":"fake-refresh"}});
+        let JsValue::Object(record) = from_serde(&vm) else {
+            unreachable!()
+        };
+        files.write("vm-test", &record).unwrap();
+        let mut slot = load_codex_slot_from(&dir, &files, "vm-test").unwrap();
+        let claims = json!({"https://api.openai.com/auth":{"chatgpt_account_id":"fake-a"}});
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string());
+        let answer = RefreshOutcome {
+            access_token: format!("fake.{encoded}.fake"),
+            refresh_token: "fake-next".into(),
+            id_token: String::new(),
+            expires_at: 0,
+        };
+        persist_refreshed_codex_tokens_to(
+            &dir,
+            &files,
+            None,
+            "vm-test",
+            &answer,
+            &refresh_grant(&slot.vm),
+        )
+        .await
+        .unwrap();
+        slot.apply_refresh(answer);
+        verify_grant(&files, "vm-test", &refresh_grant(&slot.vm)).unwrap();
+        assert_eq!(slot.account_id, "fake-a");
+        let t = 1_800_000_000_000;
+        let (_, row, _) = persist_probe_answer_for_test(
+            &files,
+            "vm-test",
+            &json!({"rate_limit":{"primary_window":{"used_percent":100,"limit_window_seconds":18000}}}),
+            t,
+            t,
+            None,
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(row.used_5h_pct, Some(100.));
+    }
 
     #[test]
     fn quota_refresh_and_runtime_use_the_same_window_ids() {
