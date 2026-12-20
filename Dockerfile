@@ -52,7 +52,7 @@ COPY config ./config
 COPY deploy/payload.json deploy/payload.json
 COPY scripts/fetch-payload.mjs scripts/fetch-payload.mjs
 COPY scripts/panel-upgrade.sh scripts/panel-upgrade.sh
-RUN node scripts/fetch-payload.mjs --dest /payload --skip-os
+RUN node scripts/fetch-payload.mjs --dest /payload --skip-os --crag-arch all
 
 FROM node:24-bookworm-slim
 RUN apt-get update \
@@ -79,6 +79,7 @@ COPY --from=scheduler /out/kin-gateway /opt/vm2api/image-bin/kin-gateway
 COPY --from=scheduler /out/kin-proxy /opt/vm2api/image-bin/kin-proxy
 COPY share/wrap-cli /opt/vm2api/image-wrap-cli
 COPY --from=payload /payload/share/wrap-cli/ /opt/vm2api/image-wrap-cli/
+COPY --from=payload /payload/share/crag/ /opt/vm2api/image-crag/
 COPY scripts/docker-entrypoint.sh /usr/local/bin/vm2api-entrypoint
 RUN chmod 755 /usr/local/bin/vm2api-entrypoint /opt/vm2api/image-bin/* \
   && /opt/vm2api/image-bin/kin-proxy --version \

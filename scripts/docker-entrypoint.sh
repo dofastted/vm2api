@@ -224,7 +224,19 @@ sync_shared() {
       fi
     done
   fi
-  # Public images acquire CRAG at runtime. Keep local factory seeding for private images.
+  # The crag kernel no longer comes from a repo checkout; refresh it from the image like the wrap ELFs.
+  if [ -f /opt/vm2api/image-crag/kin-kernel ]; then
+    mkdir -p "$ROOT/share/crag"
+    dest="$ROOT/share/crag/kin-kernel"
+    if [ ! -f "$dest" ] || ! cmp -s /opt/vm2api/image-crag/kin-kernel "$dest"; then
+      cp /opt/vm2api/image-crag/kin-kernel "$dest.new"
+      chmod 755 "$dest.new"
+      mv -f "$dest.new" "$dest"
+      WRAP_CHANGED=1
+    fi
+  fi
+  # Bind-mounted share starts empty on first boot, and upgrades may ship a newer
+  # signed CRAG + native Claude Code package for the same issuer.
   GW_CLI="${KIN_GATEWAY_BIN:-$ROOT/bin/kin-gateway}"
   if [ ! -x "$GW_CLI" ] && [ -x "$IMAGE_BIN/kin-gateway" ]; then
     GW_CLI="$IMAGE_BIN/kin-gateway"

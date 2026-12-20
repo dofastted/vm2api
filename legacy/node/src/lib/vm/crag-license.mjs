@@ -2,8 +2,6 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { runtimeFileOwner } from '../oauth/oauth-credentials.mjs'
-import { cragIssuerPin } from '../admin/artifact-grant.mjs'
-import { readArtifactIssuer } from '../admin/artifact-download.mjs'
 import { resolveKernelDataplane } from './slot-engine.mjs'
 import {
   cragSlotArch,
@@ -476,22 +474,6 @@ function trust(projectRoot, installedRoot, arch, { allowUnbundledStore = false, 
 function slotAuthority(projectRoot, vm, preferInstalled = true) {
   const customOs = isCustomOsSlot(vm)
   const arch = vm ? cragSlotArch(projectRoot, vm) : cragTargetArch(projectRoot)
-  // A host must be able to redeem before its first licensed download. A slot
-  // or a damaged local package still requires the normal tree verification.
-  if (!vm && !process.env.KIN_CRAG_V2_ROOT && !cragV2PackageRoot(projectRoot, arch) &&
-      !fs.lstatSync(path.join(projectRoot, 'share/crag/kernels/v2', arch), { throwIfNoEntry: false })) {
-    try {
-      const descriptor = JSON.parse(fs.readFileSync(path.join(projectRoot, 'deploy/payload.json'), 'utf8'))
-      const auth = descriptor.crag_authorization
-      const publicKey = readArtifactIssuer(projectRoot, 'crag', arch, descriptor)
-      if (auth.family !== 'crag' || auth.product !== 'crag-v2' || !/^[0-9a-f]{64}$/.test(auth.payload_key_id) ||
-          cragIssuerPin(descriptor, arch) !== crypto.createHash('sha256').update(auth.issuer_public_key_pem).digest('hex'))
-        fail('license_unconfigured')
-      return { publicKey, keyId: auth.payload_key_id, issuerId: auth.issuer_public_key_id }
-    } catch {
-      fail('license_unconfigured')
-    }
-  }
   return trust(
     projectRoot,
     preferInstalled ? installedCragV2Root(projectRoot, vm) : undefined,

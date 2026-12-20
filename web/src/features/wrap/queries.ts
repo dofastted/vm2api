@@ -3,6 +3,7 @@ import type { CragLicenseStatus } from '@/types/panel-vm'
 import { ApiError, api, isApiError } from '@/lib/api'
 
 export type KernelId = 'cli-node' | 'crag'
+export type CragDownloadSource = 'github' | 'cf_r2'
 
 export type KernelProduct = {
   id: KernelId
@@ -38,7 +39,6 @@ export type KernelCatalog = {
 
 export type KernelVersions = Record<KernelId, string[]> & {
   craggemini?: string[]
-  crag_error?: string
 }
 
 export type KernelTarget = {
@@ -92,6 +92,8 @@ export function pullKernelRelease(body: {
   tag?: string
   /** Pass false to fetch the payload this deployment pins instead of the newest release. */
   latest?: boolean
+  /** CRAG download channel: GitHub Releases (default) or Cloudflare R2 (cloud-authenticated). */
+  source?: CragDownloadSource
 }) {
   return api<{
     kernel: KernelProduct
@@ -100,13 +102,11 @@ export function pullKernelRelease(body: {
       version: string
       asset: string
       payload_tag?: string
-      source?: 'cf_r2'
+      source?: CragDownloadSource
     }
   }>('/api/panel/kernels/pull', {
     method: 'POST',
-    body: JSON.stringify(
-      body.kernel === 'crag' ? { ...body, source: 'cf_r2' } : body
-    ),
+    body: JSON.stringify(body),
   })
 }
 
