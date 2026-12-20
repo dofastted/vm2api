@@ -114,6 +114,129 @@ fn sample_codex_envelope() -> CodexKernelEnvelope {
 }
 
 #[tokio::test]
+async fn codex_uds_continuation_rechecks_dedicated_workspace_after_dial() {
+    assert_dedicated_workspace_swap_blocked(false).await;
+}
+
+#[tokio::test]
+async fn codex_uds_continuation_blocks_remote_only_workspace_swap_with_stale_fleet() {
+    assert_dedicated_workspace_swap_blocked(true).await;
+}
+
+async fn assert_dedicated_workspace_swap_blocked(remote_only: bool) {
+    use gateway_store::{RuntimeViewConfig, RuntimeViewStore};
+    use sha2::{Digest, Sha256};
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let slot = root.join("vms/remote");
+    std::fs::create_dir_all(&slot).unwrap();
+    let write_workspace = move |workspace: &str| {
+        if !remote_only {
+            std::fs::write(
+                slot.join("codex-credentials.json"),
+                serde_json::json!({"accounts":[{"access_token":"test","chatgpt_account_id":workspace}]}).to_string(),
+            ).unwrap();
+        }
+        std::fs::write(
+            slot.with_extension("json"),
+            serde_json::json!({"id":"remote","codex":{"chatgpt_account_id":workspace}}).to_string(),
+        )
+        .unwrap();
+    };
+    write_workspace("W1");
+    let fleet = RuntimeViewStore::new(
+        RuntimeViewConfig {
+            project_root: root.clone(),
+            routing_file: root.join("routing.json"),
+            enable_watcher: false,
+            mtime_fallback_interval: Duration::ZERO,
+        },
+        None,
+        None,
+    )
+    .unwrap();
+    let vm = fleet.get_vm("remote").unwrap();
+    let owner = CodexResponseOwner {
+        node_key: vm.node_key.clone(),
+        account_id: Some("W1".into()),
+        kernel_account: None,
+    };
+    let (cert, key, pin) = make_mock_gate_tls_identity(8001);
+    let acceptor = build_mock_gate_acceptor(cert, key);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dialer = Arc::new(ClusterDirectDialer::new());
+    dialer.upsert_link(ClusterDirectLinkConfig {
+        node_id: "node-1".into(),
+        address: "127.0.0.1".into(),
+        port: listener.local_addr().unwrap().port(),
+        token: "c".repeat(64),
+        cert_sha256: pin,
+    });
+    dialer.register_vm_node("remote", "node-1");
+    let client = CodexUdsClient::new(
+        root.clone(),
+        fleet.clone(),
+        Arc::new(ApiDirectClient::default()),
+    )
+    .with_direct_dialer(dialer);
+    let gate = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut tls = BufReader::new(acceptor.accept(tcp).await.unwrap());
+        let mut line = String::new();
+        tls.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with("KSG1 "));
+        let active_workspace = "W2";
+        if !remote_only {
+            write_workspace(active_workspace);
+            fleet.refresh_files_now();
+        }
+        assert_eq!(
+            fleet.get_vm("remote").unwrap().account_id.as_deref(),
+            Some(if remote_only { "W1" } else { "W2" })
+        );
+        tls.write_all(b"OK\n").await.unwrap();
+        if line.ends_with(" codex-continuation\n") {
+            tls.write_all(&Sha256::digest(active_workspace))
+                .await
+                .unwrap();
+        }
+        tls.flush().await.unwrap();
+        tls.read(&mut [0]).await
+    });
+    let mut envelope = sample_codex_envelope();
+    envelope.account = None;
+    let timeout = Duration::from_secs(3);
+    let result = client
+        .dispatch_responses_in_place(
+            &vm,
+            &mut envelope,
+            Some(&owner),
+            false,
+            timeout,
+            timeout,
+            None,
+        )
+        .await;
+    let read = tokio::time::timeout(timeout, gate).await.unwrap().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+    assert!(
+        matches!(read, Ok(0))
+            || read
+                .as_ref()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::UnexpectedEof),
+        "unexpected bytes sent to W2: {read:?}"
+    );
+    assert!(matches!(
+        result,
+        Err(GatewayError::Blocked {
+            http_status: 400,
+            ..
+        })
+    ));
+}
+
+#[tokio::test]
 async fn codex_uds_routes_remote_slot_via_tls13_gate_and_local_slot_via_uds() {
     let (cert, key, pin) = make_mock_gate_tls_identity(8001);
     let acceptor = build_mock_gate_acceptor(cert, key);

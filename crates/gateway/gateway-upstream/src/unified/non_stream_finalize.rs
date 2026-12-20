@@ -198,6 +198,7 @@ pub(super) struct NativeAnthropicFinalizeArgs<'a> {
 }
 
 pub(super) struct CollectedNonStreamFinalizeArgs<'a> {
+    pub(super) response_metadata: super::session_stores::ResponseMetadata,
     pub(super) ctx: &'a UnifiedRequestContext,
     pub(super) parsed_inbound: &'a ParsedInbound,
     pub(super) inbound_body_json: &'a Value,
@@ -482,6 +483,7 @@ impl FailoverRunner {
         args: CollectedNonStreamFinalizeArgs<'_>,
     ) -> Result<RenderedClientResponse, GatewayError> {
         let CollectedNonStreamFinalizeArgs {
+            response_metadata,
             ctx,
             parsed_inbound,
             inbound_body_json,
@@ -555,7 +557,7 @@ impl FailoverRunner {
             );
             let full_namespaced_tools =
                 collect_response_namespaced_tools(&namespaced_tools, &collected);
-            self.previous_responses().record_turn(
+            self.previous_responses().record_turn_with_metadata(
                 gateway_proto::wire::openai_responses::responses_wire_id(&collected.message_id),
                 response_history_directives(shared_flat),
                 full_items,
@@ -563,7 +565,8 @@ impl FailoverRunner {
                 full_custom_ids,
                 custom_tool_names.clone(),
                 full_namespaced_tools,
-                effective_pre_session_id.clone(),
+                response_metadata,
+                shared_flat.passthrough.previous_response_id.is_none(),
             );
         }
 

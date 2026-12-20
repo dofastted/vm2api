@@ -467,6 +467,9 @@ pub struct AcquireRequest {
     /// that should preserve degraded (`Standby`) session affinity until the next fresh user turn.
     #[serde(default)]
     pub is_tool_continuation: bool,
+    /// Verified issuing slot for this response, independent of the session's text affinity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_response_node: Option<NodeKey>,
     /// 238 `pool.keep_pin_on_model_gate`: when the session's pinned node is out
     /// only because it cannot serve this model, the request borrows another node
     /// and the session / machine pins stay home.
@@ -542,6 +545,7 @@ impl Default for AcquireRequest {
             exclude_nodes: Vec::new(),
             transient_tried_nodes: Vec::new(),
             is_tool_continuation: false,
+            codex_response_node: None,
             keep_pin_on_model_gate: false,
             model_gated_node_keys: Vec::new(),
             skip_session_gate: false,

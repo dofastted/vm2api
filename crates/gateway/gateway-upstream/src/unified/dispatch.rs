@@ -56,6 +56,7 @@ impl FailoverRunner {
             draft,
             slot_ctx,
             vm_rec,
+            None,
             ep_rec,
             None,
             eff_cfg,
@@ -172,6 +173,7 @@ impl FailoverRunner {
         draft: &AttemptDraft,
         slot_ctx: &SlotContext,
         vm_rec: Option<&gateway_store::VmRuntimeRecord>,
+        codex_response_owner: Option<&super::CodexResponseOwner>,
         ep_rec: Option<&ApiEndpointRecord>,
         selected_sub_key: Option<&SelectedSubKey>,
         eff_cfg: &FailoverConfig,
@@ -470,6 +472,7 @@ impl FailoverRunner {
                         outbound_max_tokens: Some(outbound.payload.max_tokens),
                         persona_hide: attempt_persona_hide.clone(),
                         persona_mask: attempt_persona_mask.clone(),
+                        codex_kernel_account: None,
                         codex_interrupt_transport: None,
                     };
                     let ep = ApiEndpointRecord {
@@ -572,6 +575,7 @@ impl FailoverRunner {
                     outbound_max_tokens: Some(outbound.payload.max_tokens),
                     persona_hide: attempt_persona_hide,
                     persona_mask: attempt_persona_mask,
+                    codex_kernel_account: None,
                     codex_interrupt_transport: None,
                 };
                 let mut hdr_map = BTreeMap::new();
@@ -852,6 +856,7 @@ impl FailoverRunner {
                     outbound_max_tokens: None,
                     persona_hide: None,
                     persona_mask: None,
+                    codex_kernel_account: None,
                     codex_interrupt_transport: None,
                 };
 
@@ -873,12 +878,14 @@ impl FailoverRunner {
                     .dispatch_responses_in_place(
                         vm,
                         &mut envelope,
+                        codex_response_owner,
                         false,
                         fb_timeout,
                         idle_timeout,
                         Some(direct_ws_cancel.clone()),
                     )
                     .await?;
+                attempt_meta.codex_kernel_account = envelope.account;
                 attempt_meta.outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
                     body: serde_json::to_value(&envelope.body).ok(),
                     body_source: Some(if envelope.body.is_raw_passthrough() {
@@ -1074,6 +1081,7 @@ impl FailoverRunner {
                     outbound_max_tokens: None,
                     persona_hide,
                     persona_mask,
+                    codex_kernel_account: None,
                     codex_interrupt_transport: None,
                 };
                 Ok((
@@ -1144,6 +1152,7 @@ impl FailoverRunner {
                     outbound_max_tokens: None,
                     persona_hide,
                     persona_mask,
+                    codex_kernel_account: None,
                     codex_interrupt_transport: None,
                 };
                 Ok((
@@ -1232,6 +1241,7 @@ impl FailoverRunner {
                             outbound_max_tokens: None,
                             persona_hide: None,
                             persona_mask: None,
+                            codex_kernel_account: None,
                             codex_interrupt_transport: None,
                         };
                         publish_session(attempt_meta.outbound_session_id.as_deref());
@@ -1311,6 +1321,7 @@ impl FailoverRunner {
                             outbound_max_tokens: None,
                             persona_hide: None,
                             persona_mask: None,
+                            codex_kernel_account: None,
                             codex_interrupt_transport: None,
                         };
                         publish_session(attempt_meta.outbound_session_id.as_deref());
@@ -1401,6 +1412,7 @@ impl FailoverRunner {
                             outbound_max_tokens: None,
                             persona_hide: None,
                             persona_mask: None,
+                            codex_kernel_account: None,
                             codex_interrupt_transport: None,
                         };
                         publish_session(attempt_meta.outbound_session_id.as_deref());
@@ -1473,6 +1485,7 @@ impl FailoverRunner {
                             outbound_max_tokens: None,
                             persona_hide: None,
                             persona_mask: None,
+                            codex_kernel_account: None,
                             codex_interrupt_transport: None,
                         };
                         publish_session(attempt_meta.outbound_session_id.as_deref());
