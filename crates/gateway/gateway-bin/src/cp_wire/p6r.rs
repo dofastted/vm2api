@@ -1727,7 +1727,16 @@ fn mark_slot_inactive(store: &vm2_store::Store, slot_id: &str) -> Result<(), Str
     .map_err(|e| e.to_string())
 }
 
-/// A rolled-back create gives its registry row back; a PG failure is retried in the
+pub(super) fn registry_release(
+    store: vm2_store::Store,
+) -> vm2_hostports::create_env::ReleaseSlotFn {
+    Arc::new(move |id, provider| {
+        let slot_id = vm2_slot::slot_code::canonical_slot_id(id, provider);
+        release_slot_row(&store, &slot_id);
+    })
+}
+
+/// A delete or rolled-back create gives its registry row back; a PG failure is retried in the
 /// background until the row is inactive or the slot is activated again.
 fn release_slot_row(store: &vm2_store::Store, slot_id: &str) {
     let _g = REGISTRY_LOCK.lock();
@@ -1770,7 +1779,13 @@ fn ensure_slot_code(
         created_at: created_at.map(str::to_owned),
         ..Default::default()
     };
-    vm2_slot::slot_code::ensure_slot(&mut repo, &args, &vm2_jscompat::time::now_iso()).ok()
+    // Only HostCreateEnv supplies created_at. Refresh and backfill are partial updates.
+    let ensure = if created_at.is_some() {
+        vm2_slot::slot_code::ensure_created_slot
+    } else {
+        vm2_slot::slot_code::ensure_slot
+    };
+    ensure(&mut repo, &args, &vm2_jscompat::time::now_iso()).ok()
 }
 
 // ----------------------------------------------------------------------------- tenant gate
@@ -2260,10 +2275,7 @@ impl P6Runtime {
             // retry under the same id). Synchronous like `ensure_slot`, before the id is free
             // again, so it can never land on the row a retry has just activated. A PG failure
             // is logged and retried; a later activation of the id cancels that retry.
-            release_slot: Some(Arc::new(move |id: &str, provider: &str| {
-                let slot_id = vm2_slot::slot_code::canonical_slot_id(id, provider);
-                release_slot_row(&store_release, &slot_id);
-            })),
+            release_slot: Some(registry_release(store_release)),
             proxy_row: Arc::new({
                 let svc = proxies_c.clone();
                 move |proxy_id: &str| {

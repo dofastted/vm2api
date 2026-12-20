@@ -273,6 +273,7 @@ impl vm2_oauth::lifecycle::LifecycleStore for FlusherLifecycleStore {
 pub struct EngineSchedulerPort {
     pub engine: Arc<SchedulerEngine>,
     pub on_resync: ResyncCallback,
+    pub release_slot: vm2_hostports::create_env::ReleaseSlotFn,
 }
 
 impl SchedulerPort for EngineSchedulerPort {
@@ -309,7 +310,8 @@ impl SchedulerPort for EngineSchedulerPort {
     fn delete_sticky(&self, _node_type: &str, _node_id: &str) {
         (self.on_resync)("delete_sticky");
     }
-    fn mark_slot_inactive(&self, _vm_id: &str, _provider: &str) {
+    fn mark_slot_inactive(&self, vm_id: &str, provider: &str) {
+        (self.release_slot)(vm_id, provider);
         (self.on_resync)("slot_inactive");
     }
     fn reset_session_state(&self, _vm_id: &str, _account_id: Option<&str>, _epoch: Option<f64>) {}
@@ -1163,6 +1165,7 @@ pub async fn assemble(i: SlotAssembleInputs<'_>) -> Result<SlotPlane, String> {
         scheduler: Arc::new(EngineSchedulerPort {
             engine: i.sched,
             on_resync: i.on_resync,
+            release_slot: super::p6r::registry_release(store.clone()),
         }),
         watchdog: Arc::new(HoldsWatchdog(holds.clone())),
         credentials: Arc::new(FileCredentials {
