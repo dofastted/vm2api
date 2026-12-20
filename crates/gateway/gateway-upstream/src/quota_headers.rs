@@ -2504,6 +2504,9 @@ pub fn apply_passive_quota_headers(
     node_key: NodeKey,
     headers: &HeaderMap,
 ) -> Option<TelemetryBatchResponse> {
+    if node_key.starts_with("codex_vm:") {
+        return None;
+    }
     let now_ms = engine.now_ms();
     let parsed = parse_anthropic_ratelimit_headers(headers)
         .or_else(|| parse_codex_ratelimit_headers(headers, now_ms));

@@ -2747,7 +2747,7 @@ impl CodexPerSlotRefresher {
                 let inv_slot = Arc::clone(&self.list_cache_invalidator);
                 let vm_id_owned = vm_id.to_owned();
                 let reason_owned = Some(reason.to_string());
-                let at = store.now_iso();
+                let at = vm2_store::jscompat_local::iso_from_ms(observed_at_ms as i64);
                 if persist_refresh_result_inner(store, vm_id_owned, reason_owned, at, &grant).await
                     && let Some(invalidate) = inv_slot.get()
                 {

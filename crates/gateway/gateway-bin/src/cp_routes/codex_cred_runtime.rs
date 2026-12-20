@@ -351,6 +351,11 @@ fn parse_codex_oauth_callback(raw: &str) -> (String, String) {
     (text.to_owned(), String::new())
 }
 
+enum TokenCommit<'a> {
+    Replace,
+    Refresh(&'a scheduler_proto::CodexGrant),
+}
+
 #[derive(Clone, Debug, Default)]
 struct ParsedCodexTokens {
     access_token: String,
@@ -1632,10 +1637,10 @@ impl GatewaySlotCredRuntime {
         vm_id: &str,
         tokens: &ParsedCodexTokens,
         source: &str,
-        refresh: Option<&scheduler_proto::CodexGrant>,
+        commit: TokenCommit<'_>,
     ) -> Result<Value, CodexCredError> {
-        let replace_credentials = refresh.is_none();
-        if let Some(request) = refresh {
+        let replace_credentials = matches!(commit, TokenCommit::Replace);
+        if let TokenCommit::Refresh(request) = commit {
             self.check_grant(vm_id, request)?;
         }
         // A refresh already holds this mutex across the exchange. Replacement
@@ -2014,11 +2019,15 @@ impl GatewaySlotCredRuntime {
             .ok_or_else(|| CodexCredError::new(404, "vm_not_found", "VM not found"))?;
 
         let updated_val = to_serde(&JsValue::Object(updated));
+        let committed_grant = match commit {
+            TokenCommit::Replace => refresh_grant(&updated_val),
+            TokenCommit::Refresh(request) => request.clone(),
+        };
         self.sync_codex_slot_runtime_after_commit(
             vm_id,
             replace_credentials,
             &commit_iso,
-            &refresh_grant(&updated_val),
+            &committed_grant,
         )
         .await;
 
@@ -2586,7 +2595,7 @@ impl SlotCredRuntime for GatewaySlotCredRuntime {
             expires_at,
             ..Default::default()
         };
-        self.commit_codex_tokens(vm_id, &tokens, "codex-oauth", None)
+        self.commit_codex_tokens(vm_id, &tokens, "codex-oauth", TokenCommit::Replace)
             .await
     }
 
@@ -2656,7 +2665,7 @@ impl SlotCredRuntime for GatewaySlotCredRuntime {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("codex-import");
-        self.commit_codex_tokens(vm_id, &tokens, load_source, None)
+        self.commit_codex_tokens(vm_id, &tokens, load_source, TokenCommit::Replace)
             .await
     }
 
@@ -2675,7 +2684,7 @@ impl SlotCredRuntime for GatewaySlotCredRuntime {
             return Err(CodexCredError::new(400, "vm_required", "vm_id required"));
         }
         let tokens = parse_codex_import_tokens(body)?;
-        self.commit_codex_tokens(vm_id, &tokens, "codex-edit", None)
+        self.commit_codex_tokens(vm_id, &tokens, "codex-edit", TokenCommit::Replace)
             .await
     }
 
@@ -2781,7 +2790,12 @@ impl GatewaySlotCredRuntime {
         };
 
         let mut out = self
-            .commit_codex_tokens(vm_id, &tokens, "codex-refresh", Some(&account))
+            .commit_codex_tokens(
+                vm_id,
+                &tokens,
+                "codex-refresh",
+                TokenCommit::Refresh(&account),
+            )
             .await?;
         if let Some(ref refresher) = self.codex_per_slot_refresher {
             refresher.record_rotation(vm_id, &tokens.access_token);
@@ -3661,11 +3675,16 @@ pub(crate) mod tests {
             ..Default::default()
         };
         if !success {
-            rt.commit_codex_tokens(id, &tokens(Some("fake-a")), "codex-import", None)
-                .await
-                .unwrap();
+            rt.commit_codex_tokens(
+                id,
+                &tokens(Some("fake-a")),
+                "codex-import",
+                TokenCommit::Replace,
+            )
+            .await
+            .unwrap();
         }
-        rt.commit_codex_tokens(id, &tokens(owner), "codex-edit", None)
+        rt.commit_codex_tokens(id, &tokens(owner), "codex-edit", TokenCommit::Replace)
             .await
             .unwrap();
         let store = Vm2Store::from_gateway(&rt.gateway_store);
@@ -3688,7 +3707,12 @@ pub(crate) mod tests {
                     .into_parts();
             }
             let _ = rt
-                .commit_codex_tokens(id, &tokens(initial), "codex-refresh", Some(&request))
+                .commit_codex_tokens(
+                    id,
+                    &tokens(initial),
+                    "codex-refresh",
+                    TokenCommit::Refresh(&request),
+                )
                 .await;
         } else {
             rt.handle_shared_refresh_error(id, request, "reauth_required", 401, "fake revoked")

@@ -351,6 +351,9 @@ async fn generated_model_segments_are_free_to_interleave() {
     let mut at = CLOCK_T0;
     let pg = fresh_database(at + count * 100000).await;
     if let Some(store) = &pg {
+        // The independent promotion slot starts unversioned, even if a prior
+        // fault-injection run stopped between replacement and fixture teardown.
+        round10::reset_fixture(store).await;
         let _ = store
             .codex_slot_runtime()
             .delete(ID)

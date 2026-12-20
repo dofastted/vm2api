@@ -230,7 +230,7 @@ pub(super) fn versioned(account: &str, version: u64) -> Value {
     vm
 }
 
-async fn reset_fixture(pg: &vm2_store::Store) {
+pub(super) async fn reset_fixture(pg: &vm2_store::Store) {
     pg.db()
         .write()
         .await
