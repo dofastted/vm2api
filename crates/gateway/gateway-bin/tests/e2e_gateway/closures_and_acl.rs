@@ -908,6 +908,7 @@ pub(crate) async fn closure_1_4_sticky_persistence_handover_and_cold_restart_hyd
             .unwrap();
         client
             .batch_execute(concat!(
+                include_str!("../../../../../migrations/047_codex_penalty_grant.sql"),
                 include_str!("../../../../../migrations/048_scheduler_session_seats.sql"),
                 include_str!("../../../../../migrations/049_scheduler_sticky_callers.sql"),
                 include_str!("../../../../../migrations/050_scheduler_stand_in.sql"),
