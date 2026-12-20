@@ -298,6 +298,7 @@ pub(super) struct ClearRuntime {
     pub(super) entered: tokio::sync::Notify,
     pub(super) resume: tokio::sync::Notify,
     pub(super) pause_schedule: bool,
+    pub(super) advance_after_check: bool,
 }
 
 fn unrest_request(clear_ban: bool) -> scheduler_proto::UnrestRequest {
@@ -313,7 +314,12 @@ fn unrest_request(clear_ban: bool) -> scheduler_proto::UnrestRequest {
 #[async_trait::async_trait]
 impl vm2_panel::handlers::slots::sched::SlotSchedRuntime for ClearRuntime {
     fn owns_codex(&self, vm: &Value) -> bool {
-        self.engine.config_snapshot().codex_grant(NODE_KEY) == Some(quota_grant(vm))
+        let matches = self.engine.config_snapshot().codex_grant(NODE_KEY) == Some(quota_grant(vm));
+        if self.advance_after_check {
+            assert!(matches);
+            rotate(&self.engine, &versioned("fake-c", 3), None, CLOCK_T0 + 2);
+        }
+        matches
     }
     async fn lock_codex_schedule(&self, _: &str) -> Option<tokio::sync::OwnedMutexGuard<()>> {
         if self.pause_schedule {
@@ -397,6 +403,7 @@ pub(super) async fn stale_clear(db: Option<&vm2_store::Store>, clear_ban: bool, 
     let (engine, clock) = boot_standby(&a, None, t);
     let rt = ClearRuntime {
         pause_schedule: false,
+        advance_after_check: false,
         engine: engine.clone(),
         pg: pg.clone(),
         entered: Default::default(),

@@ -572,6 +572,10 @@ async fn review4722_ack() {
 }
 
 pub(super) async fn schedule(pg: &vm2_store::Store, swap: bool) {
+    schedule_at(pg, swap, false).await;
+}
+
+async fn schedule_at(pg: &vm2_store::Store, swap: bool, advance_after_check: bool) {
     let store = persistence(pg).await;
     let a = versioned("fake-a", 1);
     let mut b = versioned("fake-b", 2);
@@ -582,13 +586,14 @@ pub(super) async fn schedule(pg: &vm2_store::Store, swap: bool) {
     let original = if swap { &a } else { &b };
     write_vm(&root, original);
     replace(pg, original).await;
-    let engine = boot_standby(&a, None, CLOCK_T0).0;
+    let engine = boot_standby(if advance_after_check { &b } else { &a }, None, CLOCK_T0).0;
     let rt = Arc::new(round12::ClearRuntime {
         engine: engine.clone(),
         pg: pg.clone(),
         entered: Default::default(),
         resume: Default::default(),
         pause_schedule: true,
+        advance_after_check,
     });
     let state = panel::state(&root, engine.clone(), Default::default(), Some(rt.clone()));
     let request = vm2_panel::handlers::slots::sched::schedulable(
@@ -647,4 +652,52 @@ async fn review4722_schedule() {
     let pg = fresh_database(CLOCK_T0 + 4).await.unwrap();
     schedule(&pg, false).await;
     schedule(&pg, true).await;
+    schedule_at(&pg, false, true).await;
+}
+
+#[tokio::test]
+#[ignore = "isolated PG18"]
+async fn review4722_races() {
+    let _guard = PG_SLOT.lock().await;
+    let pg = fresh_database(CLOCK_T0 + 4).await.unwrap();
+    let runtime = pg.codex_slot_runtime();
+    let x = versioned("", 1);
+    let a = quota_grant(&versioned("fake-a", 1));
+    let b = quota_grant(&versioned("fake-b", 1));
+    let next = quota_grant(&versioned("fake-b", 2));
+    let id = "vm-test";
+    for _ in 0..32 {
+        let store = persistence(&pg).await;
+        replace(&pg, &x).await;
+        legacy(&pg, true, true).await;
+        let (left, right) = tokio::join!(
+            runtime.bind_refresh_account(id, &a),
+            runtime.bind_refresh_account(id, &b)
+        );
+        let winner = match (left.unwrap(), right.unwrap()) {
+            (true, false) => &a,
+            (false, true) => &b,
+            _ => panic!("binding must have exactly one winner"),
+        };
+        assert!(runtime.bind_refresh_account(id, winner).await.unwrap());
+        assert_eq!(
+            &store.load_active_node_penalties(CLOCK_T0).await.unwrap()[0].codex_grant,
+            winner
+        );
+        assert_eq!(
+            &store.load_credential_health_states(CLOCK_T0).await.unwrap()[0].codex_grant,
+            winner
+        );
+        reset_fixture(&pg).await;
+        replace(&pg, &x).await;
+        let (bind, replace) = tokio::join!(
+            runtime.bind_refresh_account(id, &a),
+            runtime.replace_grant(id, &next)
+        );
+        bind.unwrap();
+        assert!(*replace.unwrap().value());
+        assert!(runtime.bind_refresh_account(id, &next).await.unwrap());
+        assert!(!runtime.bind_refresh_account(id, &a).await.unwrap());
+    }
+    reset_fixture(&pg).await;
 }
