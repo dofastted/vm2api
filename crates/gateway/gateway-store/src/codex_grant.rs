@@ -94,48 +94,58 @@ async fn claim(
             return Ok(row.get(2));
         }
     }
-    let Some(version) = version else {
-        return Ok(true);
-    };
     // This is the first writer for this generation. A later replacement notification
     // for the same generation must preserve any row already committed by this writer.
     let mut revision = 0_i64;
     let mut previous = held.as_ref().map(|row| row.get::<_, String>(3));
     if let Some(runtime) = tx
         .query_opt(
-            "SELECT extra_json FROM codex_slot_runtime WHERE vm_id=$1 FOR UPDATE",
+            "SELECT extra_json,chatgpt_account_id FROM codex_slot_runtime WHERE vm_id=$1 FOR UPDATE",
             &[&id],
         )
         .await?
     {
-        let extra = runtime
+        let mut extra = runtime
             .get::<_, Option<String>>(0)
             .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+        // 013 may have only the dedicated column. Neither identifier can
+        // overrule conflicting evidence from the other one.
+        let column = runtime.get::<_, Option<&str>>(1).map(str::trim)
+            .filter(|id| !id.is_empty()).map(|id| {
+                use sha2::{Digest, Sha256};
+                format!("openai:{:x}", Sha256::digest(id.as_bytes()))
+            });
+        if let (Some(serde_json::Value::Object(fields)), Some(key)) = (&mut extra, &column) {
+            fields.entry("codex_quota_account").or_insert_with(|| key.clone().into());
+        }
+        let marker = extra.as_ref().and_then(|e| e["codex_quota_account"].as_str())
+            .filter(|key| key.starts_with("openai:"));
         if previous.is_none()
-            && let Some(extra) = &extra
-            && let Some(key) = extra["codex_quota_account"]
-                .as_str()
-                .filter(|key| key.starts_with("openai:"))
-            && (Some(key) != account || !adopt_legacy)
+            && let Some(key) = [column.as_deref(), marker].into_iter().flatten()
+                .find(|key| Some(*key) != account || !adopt_legacy)
         {
             previous = Some(
                 serde_json::json!(CodexGrant {
                     account_key: key.into(),
-                    version: extra["codex_grant_version"].as_u64()
+                    version: extra.as_ref().and_then(|e| e["codex_grant_version"].as_u64())
                 })
                 .to_string(),
             );
         }
+        let Some(version) = &version else {
+            if let Some(owner) = previous { adopt_legacy_state(tx, id, &owner).await?; }
+            return Ok(true);
+        };
         if adopt_legacy
-            && held.is_none()
+            && previous.is_none()
             && extra
                 .as_ref()
                 .is_some_and(|e| scheduler_proto::codex_quota::legacy_quota_owned(e, account))
         {
             tx.execute(
-                "UPDATE codex_slot_runtime SET extra_json=jsonb_set(extra_json::jsonb,
-                '{codex_grant_version}', to_jsonb($2::text::numeric))::text WHERE vm_id=$1",
-                &[&id, &version],
+                "UPDATE codex_slot_runtime SET extra_json=(extra_json::jsonb || jsonb_build_object(
+                'codex_grant_version',$2::text::numeric,'codex_quota_account',$3::text))::text WHERE vm_id=$1",
+                &[&id, &version, &account],
             )
             .await?;
         } else {
@@ -144,10 +154,20 @@ async fn claim(
                 .await?;
         }
     }
+    let Some(version) = version else {
+        return Ok(true);
+    };
     // With no contradictory owner, the first observed topology takes over the
     // slot-level restriction. A real replacement retires the old grant instead.
-    let owner =
-        previous.unwrap_or_else(|| serde_json::json!(grant.clone().for_slot(id)).to_string());
+    let owner = previous.unwrap_or_else(|| {
+        if !adopt_legacy && account.is_some() {
+            // Explicit import with no earlier revision: retain the old slot
+            // restriction under its unversioned key, never under the new ID.
+            return serde_json::json!({"account_key": format!("codex_vm:{id}"), "version": null})
+                .to_string();
+        }
+        serde_json::json!(grant.clone().for_slot(id)).to_string()
+    });
     adopt_legacy_state(tx, id, &owner).await?;
     tx.execute(
         "INSERT INTO codex_slot_revision AS held(vm_id,last_deleted,grant_version,grant_account)

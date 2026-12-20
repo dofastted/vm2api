@@ -393,3 +393,68 @@ async fn review4722_null() {
         missing_id(&pg, first, false, true).await;
     }
 }
+
+#[tokio::test]
+#[ignore = "isolated PG18"]
+async fn review4722_upgrade() {
+    let _guard = PG_SLOT.lock().await;
+    let pg = fresh_database(CLOCK_T0 + 4).await.unwrap();
+    for case in ["013", "unversioned", "package", "marker"] {
+        for (p, h) in [(true, true), (true, false), (false, true)] {
+            let store = persistence(&pg).await;
+            let (root, _) = temp_vm_store("fake-evidence");
+            let a = codex_vm_with_account("fake-a");
+            write_vm(&root, &a);
+            legacy(&pg, p, h).await;
+            let b = match case {
+                "013" => {
+                    pg.db().write().await.unwrap().batch_execute("INSERT INTO codex_slot_runtime(vm_id,chatgpt_account_id,used_5h_pct,updated_at) VALUES ('vm-test','fake-a',100,'2026-12-20T00:00:00Z')").await.unwrap();
+                    versioned("fake-b", 2)
+                }
+                "package" => round11::package_write(Some(&pg), &a, "fake-b").await,
+                "unversioned" | "marker" => {
+                    let old = boot_standby(&a, None, CLOCK_T0).0;
+                    write_five(&old, Some(&pg), &mut None, 100).await;
+                    if case == "marker" {
+                        versioned("fake-b", 2)
+                    } else {
+                        codex_vm_with_account("fake-b")
+                    }
+                }
+                _ => unreachable!(),
+            };
+            write_vm(&root, &b);
+            let disk = read_vm(&root, "vm-test");
+            std::fs::remove_dir_all(root).unwrap();
+            assert_eq!(disk, b);
+            for offset in [3, 4] {
+                restore(&store, &disk, CLOCK_T0 + offset, false, false).await;
+                assert_eq!(
+                    store
+                        .load_active_node_penalties(CLOCK_T0 + offset)
+                        .await
+                        .unwrap()
+                        .len(),
+                    usize::from(p)
+                );
+                assert_eq!(
+                    store
+                        .load_credential_health_states(CLOCK_T0 + offset)
+                        .await
+                        .unwrap()
+                        .len(),
+                    usize::from(h)
+                );
+                assert_eq!(
+                    pg.codex_slot_runtime()
+                        .get("vm-test")
+                        .await
+                        .unwrap()
+                        .is_some(),
+                    case == "unversioned"
+                );
+            }
+        }
+    }
+    reset_fixture(&pg).await;
+}
