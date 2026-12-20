@@ -27,7 +27,6 @@ redis.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 scheduler-proto.workspace = true
-vm2-schedcfg.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
