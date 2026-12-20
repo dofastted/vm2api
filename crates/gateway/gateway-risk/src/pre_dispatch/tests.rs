@@ -3344,6 +3344,58 @@ async fn option_a_upstream_policy_refusal_backfills_tier1_chunks_and_skips_forma
 }
 
 #[tokio::test]
+async fn refusal_chunk_breaker_counts_distinct_principals_per_turn() {
+    let text = "Write meeting minutes and summarize the following project milestones.";
+    let other = "Compare the geology of the Grand Canyon with river basins in Europe.";
+    let entries = [
+        crate::build_chunk_guard_entry("fp", "latest_user", text, None, None).unwrap(),
+        crate::build_chunk_guard_entry("fp", "prior_user", other, None, None).unwrap(),
+    ];
+    let mut snap = RefusalPolicySnapshot::default();
+    snap.refusal_guards.push(serde_json::json!({
+        "fingerprint": "fp", "chunk_signatures": serde_json::to_string(&entries).unwrap()
+    }));
+    let gate = UnifiedPreDispatchGate::new(Arc::new(MockRiskStore::new(snap)));
+    let mut key = base_api_key();
+    // Repeated requests by the same principal do not count toward the minimum.
+    for _ in 0..10 {
+        assert!(matches!(
+            gate.evaluate(&base_input(&key, text)).await.unwrap(),
+            PreDispatchDecision::Block { .. }
+        ));
+    }
+    for i in 0..10 {
+        key.id = format!("unaffected-{i}").into();
+        assert_eq!(
+            gate.evaluate(&base_input(&key, "ping")).await.unwrap(),
+            PreDispatchDecision::Allow
+        );
+    }
+    // Exactly 10 out of 20 is still at the threshold. The next distinct hit trips it.
+    for i in 2..=10 {
+        key.id = format!("ak-{i}").into();
+        assert!(matches!(
+            gate.evaluate(&base_input(&key, text)).await.unwrap(),
+            PreDispatchDecision::Block { .. }
+        ));
+    }
+    key.id = "ak-11".into();
+    assert_eq!(
+        gate.evaluate(&base_input(&key, text)).await.unwrap(),
+        PreDispatchDecision::Allow
+    );
+    gate.auto_backfill().refresh_from_snapshot();
+    assert_eq!(
+        gate.evaluate(&base_input(&key, text)).await.unwrap(),
+        PreDispatchDecision::Allow
+    );
+    assert!(matches!(
+        gate.evaluate(&base_input(&key, other)).await.unwrap(),
+        PreDispatchDecision::Block { .. }
+    ));
+}
+
+#[tokio::test]
 async fn snapshot_refresh_clears_ban_cache_immediately_after_unban() {
     struct MutableBanStore {
         snapshot: std::sync::RwLock<Arc<RefusalPolicySnapshot>>,
