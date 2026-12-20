@@ -563,7 +563,7 @@ impl CodexSlotRuntimeRepo {
     pub async fn replace_grant(&self, id: &str, grant: &CodexGrant) -> Result<Committed<bool>> {
         let mut c = self.store.db().write().await?;
         let tx = c.transaction().await?;
-        let accepted = claim_codex_grant(&tx, id, grant).await?;
+        let accepted = gateway_store::codex_grant::replace_codex_grant(&tx, id, grant).await?;
         tx.commit().await?;
         Ok(committed_if(accepted, accepted, &["codex_slot_runtime"]))
     }

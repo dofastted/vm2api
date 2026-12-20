@@ -155,3 +155,73 @@ async fn reused_before_topology() {
 async fn revoked_other_engine() {
     late_401(None).await;
 }
+
+const AT: &str = "2026-12-20T00:00:00Z";
+
+#[tokio::test]
+#[ignore = "isolated PG18"]
+async fn legacy_runtime_first_claim() {
+    let _guard = PG_SLOT.lock().await;
+    let t = CLOCK_T0;
+    let vm = versioned("fake-a", 1);
+    let (root, _store) = temp_vm_store("fake-upgrade");
+    write_vm(&root, &vm);
+    for first in ["clear", "drain", "reading"] {
+        let pg = fresh_database(t + 1).await.unwrap();
+        let store = persistence(&pg).await;
+        let old = boot_standby(&codex_vm_with_account("fake-a"), None, t).0;
+        let legacy = write_five(&old, Some(&pg), &mut None, 100).await;
+        assert!(legacy["extra"].get("codex_grant_version").is_none());
+        let engine = boot_standby(&vm, Some(&legacy), t + 1).0;
+        control_plane_tick(&engine, &vm, Some(&legacy));
+        let panel = round5::panel_windows(&engine, &vm, Some(&legacy), t + 1).0;
+        let repo = pg.codex_slot_runtime();
+        match first {
+            "clear" => {
+                let _ = repo
+                    .clear_refresh_error("vm-test", AT, &quota_grant(&vm))
+                    .await
+                    .unwrap()
+                    .into_parts();
+            }
+            "drain" => {
+                let writer = boot_standby(&vm, None, t + 1).0;
+                revoke(acquire(&writer).await, None);
+                store
+                    .persist_drain_batch(&health_batch(&writer))
+                    .await
+                    .unwrap();
+            }
+            _ => {
+                let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+                stream_frame(
+                    &mut stream_tap(&engine, &tx),
+                    json!({"secondary":{"window_minutes":10080,"used_percent":40}}),
+                );
+                flush_test_frames(&engine, Some(&pg), &mut None, drain(&mut rx)).await;
+            }
+        }
+        let saved = repo
+            .get("vm-test")
+            .await
+            .unwrap()
+            .map(|r| serde_json::to_value(r).unwrap());
+        let disk = read_vm(&root, "vm-test");
+        assert_eq!(disk, vm);
+        let cold = boot_standby(&disk, saved.as_ref(), t + 2).0;
+        reset_fixture(&pg).await;
+        assert_eq!(
+            (
+                gate_reached(&engine),
+                panel,
+                saved.is_some(),
+                gate_reached(&cold)
+            ),
+            (true, Some(100.0), true, true),
+            "{first}"
+        );
+        assert_eq!(saved.unwrap()["extra"]["codex_grant_version"], 1);
+        assert_eq!(windows(&cold).0, 100.0);
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
