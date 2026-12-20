@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
 import { Tag, Undo2, UserRoundPlus } from 'lucide-react'
@@ -34,6 +34,7 @@ export function VmOwnerAdminCard({ vm }: { vm: Vm }) {
   const qc = useQueryClient()
   const [assignOpen, setAssignOpen] = useState(false)
   const [supplierOpen, setSupplierOpen] = useState(false)
+  const supplierTrigger = useRef<HTMLButtonElement>(null)
   const [reclaimOpen, setReclaimOpen] = useState(false)
 
   const invalidate = async () => {
@@ -96,6 +97,7 @@ export function VmOwnerAdminCard({ vm }: { vm: Vm }) {
               <UserRoundPlus /> 分配给租户
             </Button>
             <Button
+              ref={supplierTrigger}
               size='sm'
               variant='outline'
               disabled={isPending}
@@ -125,6 +127,8 @@ export function VmOwnerAdminCard({ vm }: { vm: Vm }) {
       />
       <SupplierTagDialog
         vm={vm}
+        preserveDraft={Boolean(vm.gemini)}
+        returnFocusRef={vm.gemini ? supplierTrigger : undefined}
         open={supplierOpen}
         onOpenChange={setSupplierOpen}
       />

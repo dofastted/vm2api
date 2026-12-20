@@ -1,6 +1,6 @@
 import { useMemo, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { Link } from '@tanstack/react-router'
+import { Link, useBlocker } from '@tanstack/react-router'
 import { Copy, ExternalLink } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
@@ -24,6 +24,7 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Progress } from '@/components/ui/progress'
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import { WsTerminal } from '@/components/ws-terminal-lazy'
 import {
   buildNodePoolsIndex,
@@ -39,6 +40,7 @@ import { geminiSlot } from '@/features/vm/gemini-slot'
 import { SubscriptionExpiryDialog } from '@/features/vm/subscription-expiry-dialog'
 import { resolveOwnerUsername } from '@/features/vm/vm-owner'
 import { useVmPerms } from '@/features/vm/vm-perms'
+import { fmtClock, geminiSampleTime } from '@/features/vm/vm-stats-model'
 import type { GeminiEnvironment } from './gemini-environments'
 import { GeminiOnboardingNotice } from './gemini-onboarding'
 import {
@@ -89,9 +91,11 @@ function QuotaRow({
   label,
   reading,
   badge,
+  independent,
 }: {
   label: string
   reading: QuotaReading
+  independent?: number | null
   badge?: { text: string; tone: 'ok' | 'bad' | 'muted' } | null
 }) {
   const fraction = reading.remaining_fraction
@@ -105,6 +109,16 @@ function QuotaRow({
     <li className='grid gap-x-4 gap-y-1 py-2.5 text-sm sm:grid-cols-[minmax(0,1fr)_auto]'>
       <span className='flex flex-wrap items-center gap-1.5 break-all'>
         <span>{label}</span>
+        {independent !== undefined &&
+        remaining != null &&
+        (independent == null || independent > remaining) ? (
+          <span className='text-xs text-muted-foreground'>
+            {independent == null
+              ? '单项未上报'
+              : `单项剩余 ${percent.format(independent)}`}{' '}
+            · 受共享额度限制
+          </span>
+        ) : null}
         {badge ? (
           <span
             className={cn(
@@ -139,15 +153,6 @@ function QuotaRow({
   )
 }
 
-export function geminiSnapshotStale(environment: GeminiEnvironment) {
-  return (
-    environment.auth_state === 'reauth_required' ||
-    environment.account?.state === 'error' ||
-    environment.account?.state === 'reauth_required' ||
-    environment.quota_status?.snapshot_state === 'stale'
-  )
-}
-
 export function AntigravityUsage({
   environment,
   stale,
@@ -162,7 +167,20 @@ export function AntigravityUsage({
     isOAuth && !unknown
       ? (account?.quota_groups?.filter((group) => group.windows.length) ?? [])
       : []
-  const availability = geminiModelAvailability(environment)
+  const now = Date.now()
+  const availability = geminiModelAvailability(environment, now)
+  const independent = new Map<string, number | null>()
+  if (groups.length) {
+    const readings = geminiModelAvailability(
+      {
+        ...environment,
+        account: { ...account, quota_groups: [] },
+      },
+      now
+    )
+    for (const item of readings.models)
+      independent.set(item.publicId, item.remainingFraction)
+  }
   const count = (rows: typeof availability.models) =>
     rows.filter((item) => item.remainingFraction != null && !item.exhausted)
       .length
@@ -185,10 +203,7 @@ export function AntigravityUsage({
               {account.state === 'error' || account.state === 'reauth_required'
                 ? ACCOUNT_LABELS[account.state]
                 : '额度快照已过期，显示上次成功的数据'}{' '}
-              · 数据时间{' '}
-              {localTime(
-                account.data_at || environment.quota_status?.checked_at
-              )}
+              · 数据时间 {fmtClock(geminiSampleTime(environment))}
             </p>
           ) : null}
           {groups.length ? (
@@ -260,6 +275,7 @@ export function AntigravityUsage({
                   <QuotaRow
                     key={item.publicId}
                     label={item.publicId}
+                    independent={independent.get(item.publicId)}
                     reading={{
                       remaining_fraction:
                         isOAuth && !unknown ? item.remainingFraction : null,
@@ -337,6 +353,21 @@ export function GeminiBasicPrefs({
   const level = manualLevel ?? 5
 
   const isApiKeyEnv = environment.auth_method === 'api_key'
+  const dirty =
+    name !== (environment.name ?? '') ||
+    (isApiKeyEnv &&
+      concurrency !== String(environment.max_concurrency ?? '')) ||
+    weight !== String(environment.weight ?? '') ||
+    manualLevel !==
+      (environment.schedule_level_mode === 'manual'
+        ? environment.schedule_level
+        : null)
+  const leave = useBlocker({
+    disabled: !dirty,
+    enableBeforeUnload: dirty,
+    withResolver: true,
+    shouldBlockFn: ({ current, next }) => current.pathname !== next.pathname,
+  })
   const save = useGeminiMutation({
     mutationFn: async () => {
       const payload: Record<string, unknown> = {
@@ -402,6 +433,18 @@ export function GeminiBasicPrefs({
           权重 {environment.weight ?? 10} · 属主 {ownerLabel}
         </span>
       </summary>
+      <ConfirmDialog
+        open={leave.status === 'blocked'}
+        title='放弃未保存的修改？'
+        desc='离开详情页后，未保存的名称和调度配置将丢失。'
+        cancelBtnText='继续编辑'
+        confirmText='放弃并离开'
+        destructive
+        onOpenChange={(open) => {
+          if (!open) leave.reset?.()
+        }}
+        handleConfirm={() => leave.proceed?.()}
+      />
       <div className='mt-3 space-y-3 border-t pt-3' aria-label='基础与调度配置'>
         <div className='grid gap-3 sm:grid-cols-3'>
           <div className='space-y-1.5'>
@@ -866,6 +909,7 @@ export function GeminiTerminal({
       {open ? (
         <div
           id={terminalId}
+          data-gemini-terminal=''
           role='region'
           aria-label='Gemini 终端'
           className='h-[min(420px,65dvh)]'

@@ -1,6 +1,79 @@
+import { queryOptions } from '@tanstack/react-query'
 import type { WindowEstimate } from '@/types/panel-pricing'
-import type { VmUsageStatsDay, VmWindowProjection } from '@/types/panel-vm'
+import type {
+  VmDetailPayload,
+  VmUsageStatsDay,
+  VmWindowProjection,
+} from '@/types/panel-vm'
+import { api } from '@/lib/api'
 import { ESTIMATE_STATUS_ZH } from '@/lib/vm-usage'
+import type { GeminiEnvironment } from '@/features/import/gemini-environments'
+import { geminiQuotaWindows } from './gemini-slot'
+import type { WindowReadout } from './vm-rack-model'
+
+export function vmStatsDetailQueryOptions(id: string, isGemini = false) {
+  return queryOptions({
+    queryKey: ['panel', isGemini ? 'gemini-stats' : 'vm', id] as const,
+    queryFn: () =>
+      api<VmDetailPayload>(
+        isGemini
+          ? `/api/panel/gemini/environments/${encodeURIComponent(id)}/stats`
+          : `/api/panel/vms/${encodeURIComponent(id)}`
+      ),
+  })
+}
+
+export function geminiSnapshotStale(environment: GeminiEnvironment) {
+  return (
+    environment.auth_state === 'reauth_required' ||
+    environment.account?.state === 'error' ||
+    environment.account?.state === 'reauth_required' ||
+    environment.quota_status?.snapshot_state === 'stale'
+  )
+}
+
+export function geminiSampleTime({ account, quota_status }: GeminiEnvironment) {
+  // 账号检查可以命中缓存，优先采用上游探测或额度策略报告的采样时间。
+  for (const value of [
+    account?.usage_probed_at,
+    quota_status?.checked_at,
+    account?.data_at,
+    account?.checked_at,
+  ]) {
+    const time = Date.parse(value || '')
+    if (time > 0) return time
+  }
+  return NaN
+}
+
+/** 详情及统计只展示对应周期的共享采样，单模型读数留在明细中。 */
+export function geminiSharedWindows(
+  env: GeminiEnvironment,
+  now: number,
+  stale: boolean
+): WindowReadout[] {
+  if (env.auth_method !== 'oauth') return []
+  const { fiveHour, weekly } = geminiQuotaWindows(env, now, true)
+  return [fiveHour, weekly].map(({ utilization, resetAt }, index) => ({
+    key: index ? '7d' : '5h',
+    label: index ? '7D' : '5H',
+    pct: stale || utilization == null ? null : utilization * 100,
+    reset: stale ? null : resetAt,
+    note: stale
+      ? '快照已过期，待刷新'
+      : utilization == null && !resetAt
+        ? '共享窗口未提供'
+        : null,
+  }))
+}
+
+/** 与上海自然日统计一致，避免浏览器本地时区改变事件和采样时间。 */
+export function fmtClock(ms: number): string {
+  const local = new Date(ms + 8 * 3_600_000)
+  return Number.isFinite(local.getTime())
+    ? local.toISOString().slice(5, 19).replace('T', ' ')
+    : '—'
+}
 
 const DAY_MS = 86_400_000
 

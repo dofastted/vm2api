@@ -55,7 +55,6 @@ import {
   cragLicenseSeatActionBlocked,
   EnvironmentData,
   GeminiBasicPrefs,
-  geminiSnapshotStale,
   GeminiTerminal,
 } from '@/features/import/gemini-account-panels'
 import {
@@ -74,7 +73,6 @@ import {
   GEMINI_INVENTORY_KEY,
   GEMINI_ROOT,
   geminiInventoryOptions,
-  geminiPayloadIssue,
   geminiProxyOptions,
   geminiResource,
   geminiSeats,
@@ -90,21 +88,26 @@ import {
   OAUTH_ISSUES,
 } from '@/features/import/gemini-startup-status'
 import { dashboardQueryOptions } from '@/features/overview/queries'
-import { GoogleAiPlanAccountCard } from '@/features/settings/google-ai-plan-section'
+import {
+  GoogleAiPlanAccountCard,
+  googleAiPlanStatusQueryOptions,
+  isGoogleAiPlanUnsupported,
+} from '@/features/settings/google-ai-plan-section'
 import { clearVmRestriction } from './clear-restriction'
 import { VmDetailSkeleton } from './detail-skeleton'
 import { restoreDialogFocus } from './dialog-focus'
 import { GeminiDeleteDialog } from './gemini-delete-dialog'
 import { GeminiMetrics, GeminiOverview } from './gemini-detail-summary'
-import { geminiSlot } from './gemini-slot'
+import { geminiCapacity, geminiPayloadReady, geminiSlot } from './gemini-slot'
 import { vmSchedulableProps } from './schedulable-switch'
 import { usePoolSeatStream } from './use-pool-seat-stream'
 import { useSessionPanel } from './use-session-panel'
 import { batchActionPermissions } from './vm-action-permissions'
-import { VmOwnerAdminCard as OwnerCard } from './vm-owner-admin-card'
+import { VmOwnerAdminCard } from './vm-owner-admin-card'
 import { VmPackageDialog } from './vm-package-dialog'
 import { vmPermsFor } from './vm-perms'
 import { VmSeats } from './vm-rack-blade'
+import { geminiSnapshotStale } from './vm-stats-model'
 
 const GeminiTestPanel = lazy(() =>
   import('@/features/import/gemini-test-panel').then((m) => ({
@@ -247,10 +250,9 @@ function GeminiWorkspace({
   const authorized = env.auth_state === 'authorized'
   const disabled = env.auth_state === 'disabled'
   const proxyReady = Boolean(env.proxy_id) && env.proxy_ready !== false
-  const payloadReady =
-    host.payload_state === 'installed' &&
-    host.release_activated !== false &&
-    !geminiPayloadIssue(host)
+  const payloadReady = geminiPayloadReady(host)
+  const planStatus = useQuery(googleAiPlanStatusQueryOptions())
+  const planSupported = !isGoogleAiPlanUnsupported(planStatus.data)
   const runtimeIssue = host.oauth_runtime_issue
     ? OAUTH_ISSUES[host.oauth_runtime_issue]
     : null
@@ -291,11 +293,15 @@ function GeminiWorkspace({
     authorized &&
     proxyReady &&
     payloadReady &&
-    (!oauth || (!env.oauth_imported && license?.valid !== false))
+    (!oauth ||
+      (!env.oauth_imported &&
+        (license ? license.valid === true : !subscription)))
   const sched = vmSchedulableProps(vm)
   // 调度开关与账号可用性分开上报，操作以手工开关为准。
   const scheduleEnabled = env.schedulable ?? sched.schedulable
-  const geo = env.computer_profile?.egress?.geo
+  const egress = env.computer_profile?.egress
+  const geo = egress?.geo
+  const ip = egress?.request_ip_address || egress?.bound_ip
   const [tab, setTab] = useState(
     action === 'proxy'
       ? 'network'
@@ -407,7 +413,6 @@ function GeminiWorkspace({
       toast.success(
         kind === 'usage' ? '已通过 agy /usage 更新额度' : 'Gemini 环境已更新'
       )
-      setModal((current) => (current === kind ? null : current))
     },
     onSettled: async (_, __, kind) => {
       if (kind !== 'json')
@@ -419,11 +424,20 @@ function GeminiWorkspace({
         ])
     },
   })
-  const run = (kind: Operation) => operation.mutate(kind)
+  // 失效查询刷新完毕、触发按钮解除禁用后，再关闭确认框并还焦。
+  const run = (kind: Operation) =>
+    operation.mutate(kind, {
+      onSuccess: () =>
+        setModal((current) => (current === kind ? null : current)),
+    })
   const confirm =
     modal && modal in confirmations
       ? (modal as keyof typeof confirmations)
       : null
+  const releaseNotice =
+    confirm === 'disable' && subscription && oauth && license?.scope === 'host'
+      ? '停用时将尝试释放宿主授权名额。若已释放，恢复推理需有效订阅并重新绑定名额。'
+      : ''
   const testing = useSessionPanel(
     <Suspense fallback={<p role='status'>正在加载测试表单…</p>}>
       <GeminiTestPanel
@@ -433,6 +447,12 @@ function GeminiWorkspace({
       />
     </Suspense>
   )
+  const terminal = useSessionPanel(
+    canTerminal ? (
+      <GeminiTerminal key={env.proxy_id} environmentId={id} busy={busy} />
+    ) : null
+  )
+  const owner = useSessionPanel(<VmOwnerAdminCard vm={vm} />)
   const canConfirm = {
     release: canRelease,
     disable: !disabled,
@@ -559,20 +579,22 @@ function GeminiWorkspace({
                   下载原始 JSON（含凭据）
                 </DropdownMenuItem>
               ) : null}
-              {canTerminal || geo ? (
+              {canTerminal || geo || ip ? (
                 <DropdownMenuItem onSelect={() => open('maintenance')}>
                   <Monitor />
                   查看运行维护{canTerminal ? '与终端' : ''}
                 </DropdownMenuItem>
               ) : null}
-              <DropdownMenuItem
-                onSelect={() => {
-                  menuJump.current = 'plan'
-                  setPlan(true)
-                }}
-              >
-                编辑转发链路
-              </DropdownMenuItem>
+              {planSupported ? (
+                <DropdownMenuItem
+                  onSelect={() => {
+                    menuJump.current = 'plan'
+                    setPlan(true)
+                  }}
+                >
+                  编辑转发链路
+                </DropdownMenuItem>
+              ) : null}
               {subscription || host.payload_state === 'awaiting_redemption' ? (
                 <DropdownMenuItem onSelect={() => open('subscription')}>
                   管理宿主订阅
@@ -625,7 +647,7 @@ function GeminiWorkspace({
         </div>
       </header>
       {!confirm && modal !== 'subscription' ? error : null}
-      {plan !== null ? (
+      {planSupported && plan !== null ? (
         <div
           hidden={!plan}
           className='scroll-mt-16 space-y-2'
@@ -803,7 +825,13 @@ function GeminiWorkspace({
           <section className='min-w-0 space-y-4 rounded-xl border bg-card p-5'>
             <h2 className='text-[17px] font-semibold'>调度配置</h2>
             <p className='text-sm'>
-              {scheduling} · <VmSeats vm={vm} /> · 排队 {env.queue_depth ?? '—'}
+              {scheduling} ·{' '}
+              {vm.seats_max != null ? (
+                <VmSeats vm={{ ...vm, queue_depth: undefined }} />
+              ) : (
+                `在途 ${geminiCapacity(vm)}`
+              )}{' '}
+              · 排队 {vm.queue_depth ?? '—'}
             </p>
             <GeminiBasicPrefs
               environment={env}
@@ -829,6 +857,8 @@ function GeminiWorkspace({
         </TabsContent>
       </Tabs>
       {testing.panel}
+      {terminal.panel}
+      {owner.panel}
       <Dialog
         open={modal === 'test'}
         onOpenChange={(next) => {
@@ -860,7 +890,14 @@ function GeminiWorkspace({
         }}
       >
         <DialogContent
-          className='sm:max-w-3xl'
+          className='grid-cols-1 sm:max-w-3xl'
+          onEscapeKeyDown={(event) => {
+            if (
+              event.target instanceof HTMLTextAreaElement &&
+              event.target.closest('[data-gemini-terminal]')
+            )
+              event.preventDefault()
+          }}
           onCloseAutoFocus={restoreDialogFocus(trigger)}
         >
           <DialogHeader>
@@ -878,8 +915,10 @@ function GeminiWorkspace({
             </DialogDescription>
           </DialogHeader>
           <Suspense fallback={<p role='status'>正在加载…</p>}>
-            {modal === 'stats' ? <StatsBody vm={vm} /> : null}
-            {modal === 'owner' ? <OwnerCard vm={vm} /> : null}
+            {modal === 'stats' ? (
+              <StatsBody vm={vm} stale={snapshotStale} />
+            ) : null}
+            {modal === 'owner' ? owner.outlet : null}
           </Suspense>
           {modal === 'subscription' ? (
             <>
@@ -892,6 +931,7 @@ function GeminiWorkspace({
               ) : (
                 <div className='flex flex-wrap gap-2'>
                   <GeminiRedeemDialog
+                    confirmDiscard
                     mode={subscription ? 'crag_subscription' : 'legacy_release'}
                     triggerLabel={
                       sub?.active ? '叠加/续费 CRAGGemini 订阅' : undefined
@@ -914,6 +954,7 @@ function GeminiWorkspace({
           ) : null}
           {modal === 'maintenance' ? (
             <>
+              {ip ? <p>出口 IP {ip}</p> : null}
               {geo ? (
                 <p>
                   出口 {formatGeminiGeoLocation(geo)} ·{' '}
@@ -921,9 +962,7 @@ function GeminiWorkspace({
                   {geo.timezone || '时区未知'}
                 </p>
               ) : null}
-              {canTerminal ? (
-                <GeminiTerminal environmentId={id} busy={busy} />
-              ) : null}
+              {canTerminal ? terminal.outlet : null}
             </>
           ) : null}
         </DialogContent>
@@ -942,7 +981,9 @@ function GeminiWorkspace({
       <ConfirmDialog
         open={!!confirm}
         title={confirm ? confirmations[confirm][0] : ''}
-        desc={confirm ? `${id} · ${confirmations[confirm][1]}` : ''}
+        desc={
+          confirm ? `${id} · ${confirmations[confirm][1]}${releaseNotice}` : ''
+        }
         confirmText={confirm ? confirmations[confirm][0] : ''}
         destructive
         isLoading={operation.isPending}
@@ -965,7 +1006,9 @@ function GeminiWorkspace({
           vm={vm}
           open={modal === 'delete'}
           onClose={close}
-          onDeleted={() => void navigate({ to: '/vm', replace: true })}
+          onDeleted={() =>
+            void navigate({ to: '/vm', replace: true, ignoreBlocker: true })
+          }
           returnFocusRef={more}
         />
       ) : null}

@@ -64,12 +64,14 @@ export function GeminiRedeemDialog({
   triggerVisible = true,
   triggerLabel,
   returnFocusTo,
+  confirmDiscard = false,
   onRedeemed,
 }: {
   mode?: 'legacy_release' | 'crag_subscription'
   triggerVisible?: boolean
   triggerLabel?: string
   returnFocusTo?: RefObject<HTMLElement | null>
+  confirmDiscard?: boolean
   onRedeemed: () => void
 }) {
   const isSubscriptionMode = mode === 'crag_subscription'
@@ -90,6 +92,8 @@ export function GeminiRedeemDialog({
   const redeeming = useRef(false)
   const rebuildingRef = useRef(false)
   const done = useRef<HTMLButtonElement>(null)
+  const [discardOpen, setDiscardOpen] = useState(false)
+  const codeInput = useRef<HTMLInputElement>(null)
   const codeId = useId()
 
   useEffect(() => {
@@ -201,20 +205,25 @@ export function GeminiRedeemDialog({
     }
   }
 
+  function close() {
+    setDiscardOpen(false)
+    setCode('')
+    setError(null)
+    setConfirmRebuild(false)
+    setRebuildError(null)
+    setRebuildNotice(undefined)
+    setSuccessMessage(undefined)
+    setOpen(false)
+  }
+
   return (
     <Dialog
       open={open}
       onOpenChange={(next) => {
         if (redeeming.current || rebuildingRef.current) return
-        if (!next) {
-          setCode('')
-          setError(null)
-          setConfirmRebuild(false)
-          setRebuildError(null)
-          setRebuildNotice(undefined)
-          setSuccessMessage(undefined)
-        }
-        setOpen(next)
+        if (next) return setOpen(true)
+        if (confirmDiscard && code) return setDiscardOpen(true)
+        close()
       }}
     >
       {triggerVisible ? (
@@ -269,6 +278,7 @@ export function GeminiRedeemDialog({
               </Label>
               <Input
                 id={codeId}
+                ref={codeInput}
                 type='password'
                 autoComplete='off'
                 spellCheck={false}
@@ -348,6 +358,19 @@ export function GeminiRedeemDialog({
           </form>
         )}
       </DialogContent>
+      {confirmDiscard ? (
+        <ConfirmDialog
+          open={discardOpen}
+          onOpenChange={setDiscardOpen}
+          title='放弃兑换码？'
+          desc='关闭后将清空已输入的兑换码。'
+          cancelBtnText='继续编辑'
+          confirmText='放弃并关闭'
+          returnFocusRef={codeInput}
+          destructive
+          handleConfirm={close}
+        />
+      ) : null}
       <ConfirmDialog
         open={confirmRebuild}
         onOpenChange={(next) => {

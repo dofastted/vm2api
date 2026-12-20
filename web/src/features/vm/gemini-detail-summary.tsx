@@ -12,12 +12,12 @@ import { Button } from '@/components/ui/button'
 import type { GeminiEnvironment } from '@/features/import/gemini-environments'
 import { buildVmRecentEvents, fmtClock } from './detail-events'
 import { SevenDayRequestsCard, QuotaRing, RecentEvents } from './detail-visuals'
-import { geminiQuotaWindows } from './gemini-slot'
-import { vmStatsDetailQueryOptions } from './queries'
-
-function sampleTime(env: GeminiEnvironment) {
-  return Date.parse(env.account?.data_at || env.quota_status?.checked_at || '')
-}
+import { geminiCapacity } from './gemini-slot'
+import {
+  geminiSampleTime,
+  geminiSharedWindows,
+  vmStatsDetailQueryOptions,
+} from './vm-stats-model'
 
 export function GeminiMetrics({
   env,
@@ -33,8 +33,8 @@ export function GeminiMetrics({
   onStats: (trigger: HTMLElement) => void
 }) {
   const stats = useQuery(vmStatsDetailQueryOptions(env.id, true))
-  const { fiveHour, weekly } = geminiQuotaWindows(env, now, true)
-  const sampled = sampleTime(env)
+  const windows = geminiSharedWindows(env, now, stale)
+  const sampled = geminiSampleTime(env)
   const oauth = env.auth_method === 'oauth'
   const unknown = env.quota_status?.snapshot_state === 'unknown'
   return (
@@ -57,15 +57,13 @@ export function GeminiMetrics({
         {oauth ? (
           <>
             <div className='my-3 grid grid-cols-2 items-start text-center'>
-              {[fiveHour, weekly].map((w, i) => {
-                const reset = resetCountdown(w.resetAt, now)
-                const pct =
-                  !stale && w.utilization != null ? w.utilization * 100 : null
+              {windows.map((w, i) => {
+                const reset = resetCountdown(w.reset, now)
                 return (
                   <QuotaRing
                     key={i}
                     label={i ? '7 天已用' : '5 小时已用'}
-                    pct={pct}
+                    pct={w.pct}
                     note={stale ? '待刷新' : null}
                     subLabel={
                       stale
@@ -145,7 +143,7 @@ export function GeminiOverview({
     vm: { ...vm, last_probe: undefined },
     lifecycle: env.credential_lifecycle,
   })
-  const sampled = sampleTime(env)
+  const sampled = geminiSampleTime(env)
   if (
     env.auth_method === 'oauth' &&
     env.quota_status?.snapshot_state !== 'unknown' &&
@@ -173,11 +171,7 @@ export function GeminiOverview({
       timeText: fmtClock(time),
     })
   events.sort((a, b) => b.timeMs - a.timeMs)
-  const max =
-    env.auth_method === 'oauth'
-      ? 1
-      : (env.effective_max_concurrency ?? env.max_concurrency ?? '—')
-  const usage = `在途请求 ${vm.seats_used ?? '—'} / ${max} · 排队 ${env.queue_depth ?? '—'}`
+  const usage = `在途请求 ${geminiCapacity(vm)} · 排队 ${vm.queue_depth ?? '—'}`
   const checks = [
     [
       '账号凭据',

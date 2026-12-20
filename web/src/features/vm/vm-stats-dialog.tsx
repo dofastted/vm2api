@@ -46,6 +46,7 @@ import { accountStatus, vmRunning } from '@/lib/vm-status'
 import {
   fmtHitPct,
   fmtWindowSpan,
+  usageAccountForVm,
   vmTodayStats,
   vmWeekOutcome,
   vmWindowCosts,
@@ -66,7 +67,6 @@ import { VmCostByModel } from '@/features/vm/detail-cost-by-model'
 import { OpenaiWindowStats, periodOf } from '@/features/vm/detail-overview-tab'
 import { VmLifetimeMetric } from '@/features/vm/detail-section-primitives'
 import { vmTodayCounts } from '@/features/vm/detail-today'
-import { vmStatsDetailQueryOptions } from '@/features/vm/queries'
 import { riskFg, UsageMeter } from '@/features/vm/usage-meter'
 import {
   ClaudeQuotaObservations,
@@ -74,6 +74,11 @@ import {
 } from '@/features/vm/usage-windows'
 import { vmWindows } from '@/features/vm/vm-rack-model'
 import {
+  geminiSharedWindows,
+  geminiSampleTime,
+  geminiSnapshotStale,
+  fmtClock,
+  vmStatsDetailQueryOptions,
   projectionView,
   summarizeUsageStats,
   type StatsDayPoint,
@@ -488,7 +493,7 @@ type WindowCell = {
   pct: number | null
   /** 起止或重置时刻。 */
   when: string
-  cost: number
+  cost: number | null
   requests: number | null
   tokens: number | null
 }
@@ -503,7 +508,7 @@ const periodTokens = (p: VmBillingPeriod) =>
 function WindowLine({ cell }: { cell: WindowCell }) {
   const { pct } = cell
   const nums = [
-    fmtUsd(cell.cost, 2),
+    cell.cost == null ? '—' : fmtUsd(cell.cost, 2),
     cell.requests == null ? null : `${fmtNum(cell.requests)} req`,
     cell.tokens == null ? null : `${fmtTokens(cell.tokens)} tok`,
   ].filter(Boolean)
@@ -590,23 +595,36 @@ function closedCell(label: string, w: VmClosedWindow | null | undefined) {
  */
 function QuotaWindows({
   vm,
+  stale,
   accounts,
   billing,
   loading,
 }: {
   vm: Vm
+  stale: boolean
   accounts?: UsageAccountRow[]
   billing: VmDetailPayload['billing']
   loading: boolean
 }) {
   const now = useNow()
   const hasToken = Boolean(vm.has_token)
-  const fallback = vmWindowCosts(vm, accounts)
+  const account = vm.gemini && usageAccountForVm(vm, accounts)
+  const fallback = vm.gemini
+    ? {
+        h5: account?.window_5h_cost ?? vm.window_5h_cost ?? null,
+        d7: account?.window_7d_cost ?? vm.window_7d_cost ?? null,
+      }
+    : vmWindowCosts(vm, accounts)
+  const windows = vm.gemini
+    ? geminiSharedWindows(vm.gemini, now, stale)
+    : vmWindows(vm, now)
+  const sampled =
+    vm.gemini && windows.length ? geminiSampleTime(vm.gemini) : null
   const live: Record<string, VmBillingPeriod | null | undefined> = {
     '5h': billing?.window_5h,
     '7d': billing?.window_7d,
   }
-  const current: WindowCell[] = vmWindows(vm, now).map((w) => {
+  const current: WindowCell[] = windows.map((w) => {
     const period = live[w.key]
     const clock = hasToken ? fmtResetClock(w.reset) : null
     const left = hasToken ? resetCountdown(w.reset, now) : null
@@ -671,6 +689,11 @@ function QuotaWindows({
         title='当前窗口'
         meta='官方价'
       >
+        {sampled != null ? (
+          <p className='text-xs text-muted-foreground'>
+            最近采样 {fmtClock(sampled)}
+          </p>
+        ) : null}
         {current.length ? (
           current.map((cell) => <WindowLine key={cell.key} cell={cell} />)
         ) : (
@@ -709,7 +732,9 @@ function QuotaWindows({
             <dl className='space-y-1.5 text-xs'>
               <div className='flex justify-between gap-3'>
                 <dt className='text-muted-foreground'>本窗口已花</dt>
-                <dd className='font-mono tabular-nums'>{fmtUsd(spent5, 2)}</dd>
+                <dd className='font-mono tabular-nums'>
+                  {spent5 == null ? '—' : fmtUsd(spent5, 2)}
+                </dd>
               </div>
               <div className='flex justify-between gap-3'>
                 <dt className='text-muted-foreground'>窗口总额度</dt>
@@ -731,9 +756,11 @@ function QuotaWindows({
 export function StatsBody({
   vm: slot,
   accounts,
+  stale = Boolean(slot.gemini && geminiSnapshotStale(slot.gemini)),
 }: {
   vm: Vm
   accounts?: UsageAccountRow[]
+  stale?: boolean
 }) {
   const detail = useQuery(
     vmStatsDetailQueryOptions(slot.id, Boolean(slot.gemini))
@@ -833,6 +860,7 @@ export function StatsBody({
 
       <QuotaWindows
         vm={vm}
+        stale={stale}
         accounts={accounts}
         billing={billing}
         loading={detail.isLoading}

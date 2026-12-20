@@ -294,6 +294,7 @@ export type GeminiEnvironment = GeminiPanelEvidence & {
     state: 'ok' | 'partial' | 'error' | 'reauth_required'
     checked_at: string | null
     data_at?: string | null
+    usage_probed_at?: string | null
     usage_source?: string | null
     email: string | null
     principal_email?: string | null
@@ -736,6 +737,7 @@ export function GeminiReauthPanel({
             type='button'
             role='tab'
             aria-selected={mode === 'rt'}
+            disabled={submittingRt}
             onClick={() => setMode('rt')}
             className={cn(
               'inline-flex items-center gap-1.5 rounded px-2.5 py-1 text-xs font-medium transition-colors',
@@ -751,6 +753,7 @@ export function GeminiReauthPanel({
             type='button'
             role='tab'
             aria-selected={mode === 'oauth'}
+            disabled={submittingRt}
             onClick={() => {
               setStartedOAuth(true)
               setMode('oauth')
@@ -798,6 +801,7 @@ export function GeminiReauthPanel({
                 ref={fileRef}
                 aria-label='选择重新授权 JSON 文件'
                 type='file'
+                disabled={busy || submittingRt}
                 accept='.json,application/json,text/plain'
                 className='sr-only'
                 onChange={(e) => {

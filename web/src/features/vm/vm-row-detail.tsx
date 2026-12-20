@@ -46,6 +46,7 @@ import { StatusMark } from '@/components/status-mark'
 import { AutoStopBadge } from './auto-stop-badge'
 import { CredentialLifecycleStrip } from './credential-lifecycle-panel'
 import { GeminiRowDetailQuota } from './gemini-account-quota'
+import { geminiCapacity } from './gemini-slot'
 import { vmHealthQueryOptions, type VmHealthRange } from './queries'
 import { riskFg } from './usage-meter'
 import {
@@ -665,10 +666,6 @@ function QuickLookSummary({
 }) {
   if (vm.gemini) {
     const env = vm.gemini
-    const capacity =
-      env.auth_method === 'oauth'
-        ? 1
-        : (env.effective_max_concurrency ?? env.max_concurrency)
     return (
       <div
         data-vm-quick-summary=''
@@ -679,10 +676,8 @@ function QuickLookSummary({
             ? geminiPlanLabel(env.account) || 'Google OAuth'
             : 'API Key'}
         </span>
-        <span>
-          在途 {vm.seats_used ?? '—'} / {capacity ?? '—'}
-        </span>
-        <span>排队 {env.queue_depth ?? '—'}</span>
+        <span>在途 {geminiCapacity(vm)}</span>
+        <span>排队 {vm.queue_depth ?? '—'}</span>
         <span>
           今日请求{' '}
           {env.usage?.today_requests == null

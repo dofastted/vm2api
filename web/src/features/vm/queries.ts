@@ -408,15 +408,3 @@ export function vmHealthQueryOptions(
     staleTime: 30_000,
   })
 }
-
-export function vmStatsDetailQueryOptions(id: string, isGemini = false) {
-  return queryOptions({
-    queryKey: ['panel', isGemini ? 'gemini-stats' : 'vm', id] as const,
-    queryFn: () =>
-      api<VmDetailPayload>(
-        isGemini
-          ? `/api/panel/gemini/environments/${encodeURIComponent(id)}/stats`
-          : `/api/panel/vms/${encodeURIComponent(id)}`
-      ),
-  })
-}

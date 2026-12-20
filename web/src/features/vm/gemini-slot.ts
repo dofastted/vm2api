@@ -12,6 +12,19 @@ import type {
 } from '@/features/import/gemini-environments'
 import { geminiPayloadIssue } from '@/features/import/gemini-operations'
 
+export function geminiPayloadReady(host: GeminiInventory) {
+  return (
+    host.available &&
+    host.payload_state === 'installed' &&
+    host.release_activated !== false &&
+    !geminiPayloadIssue(host)
+  )
+}
+
+export function geminiCapacity(vm: Vm) {
+  return `${vm.seats_used ?? vm.inflight ?? '—'} / ${vm.seats_max ?? '—'}`
+}
+
 function isValidFraction(value: unknown): value is number {
   return (
     typeof value === 'number' &&

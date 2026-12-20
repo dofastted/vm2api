@@ -12,6 +12,7 @@ import * as apiModule from '@/lib/api'
 import { ApiError } from '@/lib/api'
 import { setSession } from '@/lib/session'
 import { proxiesQueryOptions } from '@/features/proxies/queries'
+import { GOOGLE_AI_PLAN_STATUS_KEY } from '@/features/settings/google-ai-plan-section'
 import { patchGeminiConfig } from '@/features/settings/queries'
 import { GeminiDetail } from '@/features/vm/gemini-detail-page'
 import {
@@ -148,6 +149,7 @@ const routerSearch = vi.hoisted(() => ({
 vi.mock('@tanstack/react-router', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@tanstack/react-router')>()),
   useNavigate: () => vi.fn(),
+  useBlocker: () => ({ status: 'idle' }),
   Link: ({ children }: { children: string }) => <a>{children}</a>,
   useSearch: ({
     select,
@@ -322,9 +324,11 @@ function showGemini(
   view: 'import' | 'vm' = 'import',
   kind: 'oauth' | 'api_key' = 'oauth',
   status: Partial<GeminiInventory> = {},
-  role: 'admin' | 'user' = view === 'vm' ? 'admin' : 'user'
+  role: 'admin' | 'user' = view === 'vm' ? 'admin' : 'user',
+  supported = true
 ) {
   const client = new QueryClient()
+  client.setQueryData(GOOGLE_AI_PLAN_STATUS_KEY, { supported })
   client.setQueryData(['panel', 'me'], { role })
   client.setQueryData(['panel', 'gemini-environments'], {
     available,
@@ -477,6 +481,9 @@ test('VM details distinguish missing Antigravity files from OAuth host prerequis
     payload_state: 'installed',
     release_activated: true,
   }
+  expect(
+    showGemini(true, 'vm', 'oauth', planStatus, 'admin', false)
+  ).not.toContain('编辑转发链路')
   geminiHarness.hooks = { values: [], cursor: 0 }
   try {
     geminiHarness.buttonClicks.length = 0
@@ -541,6 +548,13 @@ test('VM page renders Gemini inventory and measured data without treating the ho
     release_activated: true,
   })
   expect(html).toContain('测试连接')
+  const unbound = {
+    payload_state: 'installed',
+    release_activated: true,
+    payload_mode: 'crag_subscription',
+  } as const
+  expect(showGemini(true, 'vm', 'oauth', unbound)).not.toContain('测试连接')
+  expect(showGemini(true, 'vm', 'api_key', unbound)).toContain('测试连接')
   expect(showGemini(true, 'vm')).not.toContain('测试连接')
   expect(html).toContain('近 7 天请求')
   expect(html).toContain('共享额度')
@@ -1902,6 +1916,19 @@ test('VM Gemini detail renders raw JSON download + RT reauth panel and calls exa
   expect(reauthHtml).toContain('agy CLI 终端授权')
   expect(reauthHtml).toContain('选择 JSON 文件')
   expect(reauthHtml).toContain('使用 RT 重新授权')
+  const pending = renderToStaticMarkup(
+    <GeminiReauthPanel
+      environmentId='gemini-one'
+      oauthAvailable
+      proxyReady
+      busy
+      submittingRt
+      onLoggedIn={() => {}}
+      onSubmitRt={() => {}}
+    />
+  )
+  expect(pending.match(/role="tab"[^>]*disabled=""/g)).toHaveLength(2)
+  expect(pending).toMatch(/type="file"[^>]*disabled=""/)
 
   const reauthOauthHtml = renderToStaticMarkup(
     <GeminiReauthPanel

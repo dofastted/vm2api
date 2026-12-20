@@ -1,6 +1,9 @@
 import { Link } from '@tanstack/react-router'
-import { Power, Unlink } from 'lucide-react'
+import { LifeBuoy, Power, Unlink } from 'lucide-react'
+import { fmtCountdown } from '@/lib/format'
+import { useNow } from '@/hooks/use-now'
 import { GeminiMaintenanceLink } from '@/features/settings/gemini-maintenance-link'
+import { Field } from '@/features/vm/detail-section-primitives'
 import type { GeminiInventory } from './gemini-environments'
 import { geminiPayloadIssue } from './gemini-operations'
 
@@ -12,6 +15,18 @@ export const OAUTH_ISSUES = {
     '宿主机 AppArmor 限制了非特权 user namespace，导致 Gemini 沙箱无法启动，请前往「设置 → Gemini 维护」修复或在宿主机运行 prepare-gemini。',
   gemini_sandbox_unavailable:
     '宿主机非特权沙箱（bwrap）不可用，无法启动 Gemini 隔离进程。',
+}
+
+function SubscriptionExpiry({ seconds }: { seconds: number }) {
+  const now = useNow(60_000)
+  const expires = seconds * 1000
+  if (!Number.isFinite(new Date(expires).getTime())) return null
+  return (
+    <Field label='订阅到期' compact>
+      {localTime(new Date(expires).toISOString())} ·{' '}
+      {expires > now ? `剩余 ${fmtCountdown(expires - now)}` : '已到期'}
+    </Field>
+  )
 }
 
 export function GeminiStartupStatus({
@@ -32,7 +47,12 @@ export function GeminiStartupStatus({
   const payloadIssue = geminiPayloadIssue(inventory)
   return (
     <div className='space-y-1 text-sm'>
-      {payloadIssue ? <p role='status'>{payloadIssue}</p> : null}
+      {payloadIssue ? (
+        <p role='status'>
+          <LifeBuoy className='me-1 inline size-4' aria-hidden />
+          {payloadIssue}
+        </p>
+      ) : null}
       {inventory.payload_state === 'awaiting_redemption' ? (
         <p role='status'>
           CRAGGemini 内核已安装，等待兑换。请前往{' '}
@@ -47,18 +67,22 @@ export function GeminiStartupStatus({
       ) : null}
       {inventory.payload_mode === 'crag_subscription' ? (
         inventory.crag_subscription?.active ? (
-          <p role='status'>
-            CRAGGemini 宿主订阅已激活（授权名额{' '}
-            {inventory.crag_subscription.used_slots ?? '—'} /{' '}
-            {inventory.crag_subscription.slot_limit === 'unlimited'
-              ? '不限'
-              : inventory.crag_subscription.slot_limit}
-            ，剩余 {inventory.crag_subscription.available_slots ?? '—'}
-            {inventory.crag_subscription.expires_at
-              ? ` · 到期 ${localTime(new Date(inventory.crag_subscription.expires_at * 1000).toISOString())}`
-              : ''}
-            ）。
-          </p>
+          <>
+            <p role='status'>
+              CRAGGemini 宿主订阅已激活（授权名额{' '}
+              {inventory.crag_subscription.used_slots ?? '—'} /{' '}
+              {inventory.crag_subscription.slot_limit === 'unlimited'
+                ? '不限'
+                : inventory.crag_subscription.slot_limit}
+              ，剩余 {inventory.crag_subscription.available_slots ?? '—'}
+              ）。
+            </p>
+            {inventory.crag_subscription.expires_at ? (
+              <SubscriptionExpiry
+                seconds={inventory.crag_subscription.expires_at}
+              />
+            ) : null}
+          </>
         ) : inventory.crag_subscription?.sync_pending ? (
           <p role='status'>
             CRAGGemini

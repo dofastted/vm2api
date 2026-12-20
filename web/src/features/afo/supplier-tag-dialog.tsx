@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useState, type RefObject } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
 import { toast } from 'sonner'
@@ -23,26 +23,35 @@ export function SupplierTagDialog({
   vm,
   open,
   onOpenChange,
+  preserveDraft = false,
+  returnFocusRef,
 }: {
   vm: Vm | null
   open: boolean
   onOpenChange: (open: boolean) => void
+  preserveDraft?: boolean
+  returnFocusRef?: RefObject<HTMLElement | null>
 }) {
   const qc = useQueryClient()
   const existing = vm ? supplierOfSlot(vm) : null
-  const [supplierId, setSupplierId] = useState('')
-  const [supplierName, setSupplierName] = useState('')
-  const [supplierEmail, setSupplierEmail] = useState('')
-  const [supplierTier, setSupplierTier] = useState('')
+  const [draft, setDraft] = useState<{
+    id?: string
+    name?: string
+    email?: string
+    tier?: string
+  }>({})
+  const supplierId =
+    draft.id ?? (existing?.supplier_id || vm?.owner_user_id || '')
+  const supplierName = draft.name ?? existing?.supplier_name ?? ''
+  const supplierEmail = draft.email ?? existing?.supplier_email ?? ''
+  const supplierTier = draft.tier ?? existing?.supplier_tier ?? ''
 
+  // Gemini 详情定时更新库存。只保留当前环境已改过的字段，其余字段跟随库存。
+  const source = preserveDraft ? vm?.id : vm
+  const visible = preserveDraft || open
   useEffect(() => {
-    if (!open || !vm) return
-    const current = supplierOfSlot(vm)
-    setSupplierId(current?.supplier_id || vm.owner_user_id || '')
-    setSupplierName(current?.supplier_name || '')
-    setSupplierEmail(current?.supplier_email || '')
-    setSupplierTier(current?.supplier_tier || '')
-  }, [open, vm])
+    if (visible) setDraft({})
+  }, [visible, source])
 
   const { mutate: saveTag, isPending } = useMutation({
     mutationFn: (payload: SupplierPatchInput) => {
@@ -51,6 +60,7 @@ export function SupplierTagDialog({
     },
     onSuccess: async (_data, payload) => {
       toast.success(payload.supplier ? '已更新供应商标记' : '已清除供应商标记')
+      if (preserveDraft) setDraft({})
       onOpenChange(false)
       if (!vm) return
       await Promise.all([
@@ -86,7 +96,14 @@ export function SupplierTagDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className='sm:max-w-md'>
+      <DialogContent
+        className='sm:max-w-md'
+        onCloseAutoFocus={(event) => {
+          if (!returnFocusRef?.current) return
+          event.preventDefault()
+          returnFocusRef.current.focus()
+        }}
+      >
         <DialogHeader>
           <DialogTitle>供应商归属标记</DialogTitle>
           <DialogDescription>
@@ -104,7 +121,7 @@ export function SupplierTagDialog({
               id='afo-supplier-id'
               placeholder='例如 sup-001 或 AFO 供应商 ID'
               value={supplierId}
-              onChange={(e) => setSupplierId(e.target.value)}
+              onChange={(e) => setDraft({ ...draft, id: e.target.value })}
               disabled={isPending}
               autoFocus
             />
@@ -115,7 +132,7 @@ export function SupplierTagDialog({
               id='afo-supplier-name'
               placeholder='例如 供应商 A / 渠道简称'
               value={supplierName}
-              onChange={(e) => setSupplierName(e.target.value)}
+              onChange={(e) => setDraft({ ...draft, name: e.target.value })}
               disabled={isPending}
             />
           </div>
@@ -126,7 +143,7 @@ export function SupplierTagDialog({
                 id='afo-supplier-email'
                 placeholder='name@example.com'
                 value={supplierEmail}
-                onChange={(e) => setSupplierEmail(e.target.value)}
+                onChange={(e) => setDraft({ ...draft, email: e.target.value })}
                 disabled={isPending}
               />
             </div>
@@ -136,7 +153,7 @@ export function SupplierTagDialog({
                 id='afo-supplier-tier'
                 placeholder='例如 vip / partner'
                 value={supplierTier}
-                onChange={(e) => setSupplierTier(e.target.value)}
+                onChange={(e) => setDraft({ ...draft, tier: e.target.value })}
                 disabled={isPending}
               />
             </div>
@@ -162,7 +179,10 @@ export function SupplierTagDialog({
               variant='outline'
               size='sm'
               disabled={isPending}
-              onClick={() => onOpenChange(false)}
+              onClick={() => {
+                if (preserveDraft) setDraft({})
+                onOpenChange(false)
+              }}
             >
               取消
             </Button>
