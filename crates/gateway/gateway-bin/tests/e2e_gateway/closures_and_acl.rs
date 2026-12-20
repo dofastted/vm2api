@@ -446,6 +446,72 @@ pub(crate) async fn mode_all_parity_master_panel_auth_rate_limit_count_tokens_re
     pg.cleanup().await;
 }
 
+pub(crate) async fn migrated_cluster_node_without_a_live_link_is_offline() {
+    use vm2_cluster::repo::NodeRepo;
+    use vm2_store::migrations::{LockScope, MigrateOptions, MigrationSource, apply_migrations};
+
+    let Some(pg) = TestPg::open("cluster_offline").await else {
+        return;
+    };
+    let tmp = TempDir::new("cluster-offline");
+    let cfg = GatewayConfig {
+        project_root: tmp.path.clone(),
+        data_dir: tmp.path.join("data"),
+        routing_file: tmp.path.join("routing.json"),
+        database_url: Some(pg.url.clone()),
+        manage_node: false,
+        ..Default::default()
+    };
+    apply_migrations(
+        &cfg.to_store_config(),
+        &MigrateOptions {
+            source: MigrationSource::Embedded,
+            lock_scope: LockScope::Schema,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let client = pg.pool.get().await.unwrap();
+    client.batch_execute(
+        "INSERT INTO cluster_nodes (id, label, host, username, auth_type, host_key_alg,
+                                    host_key_sha256, created_at, updated_at)
+         VALUES ('remote', 'Remote', '127.0.0.1', 'test', 'key', 'ssh-ed25519', 'test', 'now', 'now')",
+    ).await.unwrap();
+    drop(client);
+    fs::create_dir_all(&cfg.data_dir).unwrap();
+    fs::create_dir_all(tmp.path.join("vms")).unwrap();
+    fs::write(&cfg.routing_file, "{}").unwrap();
+    fs::write(
+        tmp.path.join("vms/vm-1.json"),
+        json!({
+            "id": "vm-1", "status": "running", "node_id": "remote",
+            "proxy_cli_enabled": true, "proxy": { "scheme": "local" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    let mut wired = WiredGatewayRuntime::open(&cfg, engine.clone())
+        .await
+        .unwrap();
+    let store = vm2_store::Store::from_gateway(&wired.store);
+    let repo = vm2_cluster::store_repo::StoreRepo::new(store);
+    let nodes = repo.list().await.unwrap();
+    assert_eq!(nodes[0].id(), "remote");
+    let live = engine.live_snapshot();
+    let slot = live
+        .nodes
+        .iter()
+        .find(|n| n.node_key.as_str() == "claude_vm:vm-1")
+        .unwrap();
+    assert!(!slot.schedulable);
+    assert_eq!(slot.unschedulable_reason.as_deref(), Some("node_offline"));
+    wired.stop_background_jobs();
+    drop(wired);
+    pg.cleanup().await;
+}
+
 /// Closure 1.2 E2E: `cluster_node_direct_links` DB load + hot cache-invalidation refresh into
 /// the shared `ClusterDirectDialer` wired across `CragUdsClient`, `CodexUdsClient`,
 /// `CragGeminiClient`, and `AgentSessionClient`.

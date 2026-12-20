@@ -528,28 +528,6 @@ impl SchedulerPersistenceStore {
         Ok(out)
     }
 
-    /// Cluster node id -> status (`cluster_nodes`) so remote slot `DataPath` detects offline nodes.
-    pub async fn load_topology_cluster_node_statuses(
-        &self,
-    ) -> Result<HashMap<String, String>, StoreError> {
-        let client = self.topology_client().await?;
-        let rows = query_json_rows(&client, "SELECT id, status FROM cluster_nodes").await?;
-        let mut out = HashMap::with_capacity(rows.len());
-        for r in rows {
-            let id = r.get("id").map(value_to_key).unwrap_or_default();
-            if id.is_empty() {
-                continue;
-            }
-            let status = r
-                .get("status")
-                .and_then(Value::as_str)
-                .map(|s| s.trim().to_ascii_lowercase())
-                .unwrap_or_default();
-            out.insert(id, status);
-        }
-        Ok(out)
-    }
-
     /// Codex VM ids currently placed in `openai_degraded` scheduling restriction by the
     /// `openai-degraded` plugin (`plugin_slot_states.restricted = TRUE`).
     /// Tolerates pre-migration databases (`42P01` undefined_table / `42703` undefined_column).
