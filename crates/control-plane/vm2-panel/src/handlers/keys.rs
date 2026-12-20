@@ -1588,7 +1588,7 @@ async fn create_inner(
             &owner_scope,
         )?;
     }
-    let default_conc = data.default_key_concurrency;
+    let default_conc = data.effective_default_key_concurrency();
     let mut create_in = Map::new();
     create_in.insert(
         "name".into(),

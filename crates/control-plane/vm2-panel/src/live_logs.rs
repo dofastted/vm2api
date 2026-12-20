@@ -431,22 +431,28 @@ impl LiveLogs {
     /// `listLiveAndRecent({ limit, includeRecent, now })` (unscoped, as every panel caller asks).
     pub fn list_live_and_recent(&self, limit: usize, include_recent: bool, now: i64) -> Vec<Value> {
         let cap = limit.max(1);
+        let gateway_entries = self
+            .gateway_inflight
+            .get()
+            .map(|snapshot| snapshot())
+            .unwrap_or_default();
         let mut by_id: IndexMap<String, Value> = IndexMap::new();
-        if let Some(snapshot) = self.gateway_inflight.get() {
-            for entry in snapshot() {
-                if let Some(id) = entry.get("request_id").and_then(Value::as_str) {
+        let mut g = self.inner.lock();
+        prune_inflight(&mut g, REQ_TTL_MS, now);
+        prune_recent(&mut g, now);
+        let recent_ids = recent_request_ids(&g);
+        for entry in gateway_entries {
+            if let Some(id) = entry.get("request_id").and_then(Value::as_str) {
+                if !recent_ids.contains(id) {
                     by_id.insert(id.to_owned(), entry);
                 }
             }
         }
-        let mut g = self.inner.lock();
-        prune_inflight(&mut g, REQ_TTL_MS, now);
         for e in g.inflight.values() {
             let f = format_inflight(e, now);
             let id = f.get("request_id").map(to_js_string).unwrap_or_default();
             by_id.insert(id, Value::Object(f));
         }
-        prune_recent(&mut g, now);
         if include_recent {
             for (entry, at) in &g.recent {
                 if now - at <= RECENT_TTL_MS {
@@ -476,6 +482,11 @@ impl LiveLogs {
             ts(b)
                 .partial_cmp(&ts(a))
                 .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| {
+                    let id_a = a.get("request_id").and_then(Value::as_str).unwrap_or("");
+                    let id_b = b.get("request_id").and_then(Value::as_str).unwrap_or("");
+                    id_b.cmp(id_a)
+                })
         });
         merged.truncate(cap);
         merged
@@ -483,26 +494,60 @@ impl LiveLogs {
 
     /// `getInflightCount({ now })`.
     pub fn inflight_count(&self, now: i64) -> usize {
-        let gateway = self
+        let gateway_entries = self
             .gateway_inflight
             .get()
-            .map_or(0, |snapshot| snapshot().len());
+            .map(|snapshot| snapshot())
+            .unwrap_or_default();
         let mut g = self.inner.lock();
         prune_inflight(&mut g, REQ_TTL_MS, now);
-        g.inflight.len() + gateway
+        prune_recent(&mut g, now);
+        let mut seen = recent_request_ids(&g);
+        let gw_extra = gateway_entries
+            .iter()
+            .filter_map(|e| e.get("request_id").and_then(Value::as_str))
+            .filter(|id| !g.inflight.contains_key(*id) && seen.insert(*id))
+            .count();
+        g.inflight.len() + gw_extra
     }
 
     /// `getActiveSessionCounts(keys)`.
     pub fn session_counts(&self, keys: &[String]) -> HashMap<String, i64> {
-        let g = self.inner.lock();
-        keys.iter()
+        let gateway_entries = self
+            .gateway_inflight
+            .get()
+            .map(|snapshot| snapshot())
+            .unwrap_or_default();
+        let now = vm2_store::time::system_now_ms();
+        let mut g = self.inner.lock();
+        prune_recent(&mut g, now);
+        let mut out: HashMap<String, i64> = keys
+            .iter()
             .map(|k| {
                 (
                     k.clone(),
                     g.session_conc.get(k).copied().unwrap_or(0).max(0),
                 )
             })
-            .collect()
+            .collect();
+        let mut seen = recent_request_ids(&g);
+        for entry in &gateway_entries {
+            let Some(obj) = entry.as_object() else {
+                continue;
+            };
+            let Some(id) = obj.get("request_id").and_then(Value::as_str) else {
+                continue;
+            };
+            if g.inflight.contains_key(id) || !seen.insert(id) {
+                continue;
+            }
+            if let Some(sk) = resolve_session_key(obj) {
+                if let Some(slot) = out.get_mut(&sk) {
+                    *slot += 1;
+                }
+            }
+        }
+        out
     }
 }
 
@@ -537,6 +582,13 @@ fn prune_inflight(g: &mut Inner, max_age: i64, now: i64) {
             }
         }
     }
+}
+
+fn recent_request_ids(g: &Inner) -> HashSet<&str> {
+    g.recent
+        .iter()
+        .filter_map(|(entry, _)| entry.get("request_id").and_then(Value::as_str))
+        .collect()
 }
 
 fn prune_recent(g: &mut Inner, now: i64) {
@@ -1527,5 +1579,68 @@ mod tests {
                 "200 row with final_state={fail_state} must match failed_only"
             );
         }
+    }
+
+    #[test]
+    fn gateway_inflight_counts_sessions_dedups_and_suppresses_recent() {
+        let live = LiveLogs::new();
+        let now = vm2_store::time::system_now_ms();
+        let gw_rows = std::sync::Arc::new(parking_lot::Mutex::new(vec![
+            json!({
+                "request_id": "gw-1",
+                "in_flight": true,
+                "started_at": now - 500,
+                "session_id": "sess-a"
+            }),
+            json!({
+                "request_id": "gw-2",
+                "in_flight": true,
+                "started_at": now - 500,
+                "session_id": "sess-a"
+            }),
+            json!({
+                "request_id": "gw-dup",
+                "in_flight": true,
+                "started_at": now - 400,
+                "session_id": "sess-b"
+            }),
+        ]));
+        let gw_reader = std::sync::Arc::clone(&gw_rows);
+        live.gateway_inflight
+            .get_or_init(|| Box::new(move || gw_reader.lock().clone()));
+
+        let mut local = Map::new();
+        local.insert("session_id".into(), json!("sess-b"));
+        live.start("gw-dup", local, now - 400);
+
+        // gw-dup must not double-count, and sess-a must include gw-1 + gw-2.
+        assert_eq!(live.inflight_count(now), 3);
+        let counts = live.session_counts(&["sess-a".into(), "sess-b".into()]);
+        assert_eq!(counts.get("sess-a").copied(), Some(2));
+        assert_eq!(counts.get("sess-b").copied(), Some(1));
+
+        // Deterministic tie-breaking on equal started_at (gw-2 before gw-1).
+        let listed = live.list_live_and_recent(10, false, now);
+        let ids: Vec<&str> = listed
+            .iter()
+            .filter_map(|v| v.get("request_id").and_then(Value::as_str))
+            .collect();
+        assert_eq!(ids, vec!["gw-dup", "gw-2", "gw-1"]);
+
+        // Once gw-1 is recorded in recent, it is suppressed from inflight counts/lists.
+        let mut summary = Map::new();
+        summary.insert("request_id".into(), json!("gw-1"));
+        summary.insert("status".into(), json!(200));
+        live.finish("gw-1", Some(&summary), now);
+        assert_eq!(live.inflight_count(now), 2);
+        let counts_after = live.session_counts(&["sess-a".into(), "sess-b".into()]);
+        assert_eq!(counts_after.get("sess-a").copied(), Some(1));
+        assert_eq!(counts_after.get("sess-b").copied(), Some(1));
+        let listed_no_recent = live.list_live_and_recent(10, false, now);
+        assert!(
+            !listed_no_recent
+                .iter()
+                .any(|v| v.get("request_id") == Some(&json!("gw-1")))
+        );
     }
 }

@@ -2816,14 +2816,24 @@ fn distill_file(d: &P5Deps) -> std::path::PathBuf {
 }
 
 /// distill-detect.mjs:428 `loadDistillRules(file)` (missing / unreadable → factory defaults).
+/// Tries `config/distill-rules.json` then legacy `src/config/distill-rules.json` (skipping
+/// unreadable/malformed files so panel matches `Vm2RiskEngine` / `RiskSnapshotStore`).
 fn load_distill(d: &P5Deps) -> vm2_review::distill::DistillRules {
     let factory = d
         .distill_factory
         .clone()
         .unwrap_or_else(vm2_review::distill::DistillRules::blank);
-    let raw = std::fs::read_to_string(distill_file(d))
-        .ok()
-        .and_then(|t| vm2_jscompat::json::parse(&t).ok());
+    let primary = d.config_root.join("config").join("distill-rules.json");
+    let legacy = d
+        .config_root
+        .join("src")
+        .join("config")
+        .join("distill-rules.json");
+    let raw = [primary, legacy].into_iter().find_map(|path| {
+        std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|t| vm2_jscompat::json::parse(&t).ok())
+    });
     match raw {
         Some(v) => vm2_review::distill::normalize_distill_rules(Some(&v), Some(&factory)),
         None => {
@@ -3092,7 +3102,9 @@ async fn evidence_list(
     match d.store.evidence_files().list(&f).await {
         Ok(items) => json(
             StatusCode::OK,
-            &ok(json!({ "items": items, "stats": (store.stats)(), "config": store.config })),
+            &ok(
+                json!({ "items": items, "stats": (store.stats)(), "config": store.effective_config() }),
+            ),
         ),
         Err(e) => store_failed(&e),
     }
@@ -3134,7 +3146,9 @@ async fn evidence_pin(
     let Some(id) = evidence_id_of(&meta, "/pin") else {
         return crate::response::internal_error();
     };
-    let cfg_days = store.config["pin_days"].as_f64().unwrap_or(60.0);
+    let cfg_days = store.effective_config()["pin_days"]
+        .as_f64()
+        .unwrap_or(60.0);
     let raw_days = body.get("days").filter(|v| !v.is_null());
     let n = match raw_days {
         Some(v) => js_to_number(Some(v)),
@@ -3280,7 +3294,11 @@ async fn evidence_read(
         Ok(b) => b,
         Err(e) => return unreadable(e.to_string()),
     };
-    let max = (store.config["max_body_mb"].as_f64().unwrap_or(64.0) * 4.0).max(128.0) as u64
+    let max = (store.effective_config()["max_body_mb"]
+        .as_f64()
+        .unwrap_or(64.0)
+        * 4.0)
+        .max(128.0) as u64
         * 1024
         * 1024;
     let text = {

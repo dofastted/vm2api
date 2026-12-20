@@ -1467,6 +1467,7 @@ async fn risk_snapshot_store_caches_policy_and_escalates_device_violations() {
         RiskStoreConfig {
             refresh_interval: Duration::from_secs(60),
             ban_steps_min: vec![10, 10, 0],
+            ..RiskStoreConfig::default()
         },
     );
 
