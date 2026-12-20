@@ -641,6 +641,35 @@ impl SchedulerEngine {
             .map(|(_, lease)| lease)
     }
 
+    fn finish_successful_lease(
+        &self,
+        lease_id: &str,
+        before_publish: impl FnOnce(),
+    ) -> Option<ActiveLease> {
+        let lifecycle = self.leases.get(lease_id)?.lifecycle.clone();
+        let _published = lifecycle.lock();
+        // Parent verification reads leases before held seats. Keep the lease visible
+        // through publication, without nesting a leases shard with the sticky shard.
+        let root = {
+            let lease = self.leases.get(lease_id)?;
+            (!lease.is_ephemeral_probe && lease.parent_session_key.is_none()).then(|| lease.clone())
+        };
+        if let Some(root) = root {
+            if root.node_type != NodeType::CodexVm
+                || is_codex_recent_session_trackable(root.session_id_source.as_deref())
+            {
+                self.publish_idle_turn(&root, self.now_ms(), before_publish);
+            } else {
+                self.clear_held_seat_if_last_turn(
+                    &root.node_key,
+                    &root.session_key,
+                    root.node_type,
+                );
+            }
+        }
+        self.leases.remove(lease_id).map(|(_, lease)| lease)
+    }
+
     /// Release ONLY the node concurrency/session slot while extracting the immutable
     /// `(gate_key, gate_token)` back into a live `GateHoldGuard` for `/schedule/switch`.
     pub(super) fn release_node_slot_keeping_gate(
@@ -710,7 +739,12 @@ impl SchedulerEngine {
         expired_at: Option<u64>,
         before_publish: impl FnOnce(),
     ) -> bool {
-        let Some(lease) = self.take_lease(lease_id, expired_at) else {
+        let lease = if outcome == ReleaseOutcome::Ok {
+            self.finish_successful_lease(lease_id, before_publish)
+        } else {
+            self.take_lease(lease_id, expired_at)
+        };
+        let Some(lease) = lease else {
             return false;
         };
 
@@ -877,19 +911,11 @@ impl SchedulerEngine {
                     .record_sticky_upsert(stick.to_dto(&lease.session_key));
             }
         }
-        if !lease.is_ephemeral_probe && lease.parent_session_key.is_none() {
-            if outcome == ReleaseOutcome::Ok
-                && (lease.node_type != NodeType::CodexVm
-                    || is_codex_recent_session_trackable(lease.session_id_source.as_deref()))
-            {
-                self.publish_idle_turn(&lease, now, before_publish);
-            } else {
-                self.clear_held_seat_if_last_turn(
-                    &lease.node_key,
-                    &lease.session_key,
-                    lease.node_type,
-                );
-            }
+        if outcome != ReleaseOutcome::Ok
+            && !lease.is_ephemeral_probe
+            && lease.parent_session_key.is_none()
+        {
+            self.clear_held_seat_if_last_turn(&lease.node_key, &lease.session_key, lease.node_type);
         }
         self.decrement_node_slot(&lease, failed_probe_ts);
         self.try_handoff_for_node(&lease.node_key);

@@ -1,5 +1,116 @@
 use super::*;
 
+#[derive(Debug)]
+struct PauseClock {
+    time: crate::ManualClock,
+    pause: std::sync::atomic::AtomicBool,
+    barrier: std::sync::Barrier,
+}
+
+impl PauseClock {
+    fn new() -> Self {
+        Self {
+            time: crate::ManualClock::new(1_800_000_000_000),
+            pause: false.into(),
+            barrier: std::sync::Barrier::new(2),
+        }
+    }
+}
+
+impl crate::Clock for PauseClock {
+    fn now_ms(&self) -> u64 {
+        let now = self.time.current_ms();
+        if self.pause.swap(false, Ordering::SeqCst) {
+            self.barrier.wait();
+            self.barrier.wait();
+        }
+        now
+    }
+}
+
+#[tokio::test]
+async fn parent_handoff_before_sticky_lock() {
+    race_parent_handoff(1, true).await;
+}
+
+#[tokio::test]
+async fn parent_handoff_concurrent_acquire() {
+    race_parent_handoff(1024, false).await;
+}
+
+async fn race_parent_handoff(rounds: usize, controlled: bool) {
+    let runtime = tokio::runtime::Handle::current();
+    for codex in [false, true] {
+        for limit in [0, 1] {
+            let clock = Arc::new(PauseClock::new());
+            let engine = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
+            let mut cfg = if codex { codex_boot(3) } else { boot(3) };
+            cfg.config_snapshot.nodes[0]
+                .capacity
+                .max_subagents_per_session = Some(limit);
+            engine.bootstrap(cfg);
+            for round in 1..=rounds {
+                let mut parent = platform_request(codex, "P", None);
+                parent.request_id = format!("parent-{round}").into();
+                parent.session_id_source = Some("explicit".into());
+                let lease_id = committed(&engine, parent).await;
+                let mut child = platform_request(codex, "C", Some("P"));
+                child.request_id = format!("child-{round}").into();
+                if !codex {
+                    child.session_id_source = Some("subagent".into());
+                }
+                let result = std::thread::scope(|scope| {
+                    let acquire = scope.spawn(|| {
+                        clock.barrier.wait();
+                        let result = runtime.block_on(engine.acquire(child));
+                        if controlled {
+                            clock.barrier.wait();
+                        }
+                        result
+                    });
+                    if controlled {
+                        // The release timestamp was sampled after removing the lease,
+                        // before taking the sticky shard. Finish C in that interval.
+                        clock.pause.store(true, Ordering::SeqCst);
+                    } else {
+                        clock.barrier.wait();
+                        for _ in 0..(round * 37) % 12000 {
+                            std::hint::spin_loop();
+                        }
+                    }
+                    assert!(
+                        engine
+                            .release(ReleaseRequest {
+                                lease_id,
+                                outcome: ReleaseOutcome::Ok,
+                                ..Default::default()
+                            })
+                            .released
+                    );
+                    acquire.join().unwrap()
+                });
+                let expected = if limit == 0 {
+                    (0, 1, 0, 0)
+                } else {
+                    (1, 0, 1, 0)
+                };
+                assert_eq!(
+                    (result.is_ok(), seat_counts(&engine)),
+                    (limit == 1, expected),
+                    "codex={codex}, limit={limit}, round={round}"
+                );
+                if let Ok(child) = result {
+                    engine.release(ReleaseRequest {
+                        lease_id: child.lease_id,
+                        outcome: ReleaseOutcome::Aborted,
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn legacy_live_round_trip_preserves_total_without_inventing_split() {
     let engine = SchedulerEngine::new(EngineOptions::default());
