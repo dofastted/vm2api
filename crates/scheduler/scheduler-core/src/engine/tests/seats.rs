@@ -113,6 +113,132 @@ async fn grandchildren_follow_raw_or_finished_child() {
 }
 
 #[tokio::test]
+async fn renewed_child_alias_and_long_stream_keep_caller_roots() {
+    let clock = Arc::new(crate::ManualClock::new(1_800_000_000_000));
+    let engine = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
+    engine.bootstrap(boot(3));
+    let child = |caller| {
+        let mut req = request(caller, "b1927721-6a8d-4f8c-aab6-dde718785598", Some("P"));
+        req.raw_session_id = Some("C".into());
+        req
+    };
+    let mut leases = Vec::new();
+    for req in [request("A", "P", None), request("B", "P", None), child("B")] {
+        let lease = engine.acquire(req).await.unwrap();
+        assert!(
+            engine
+                .commit(scheduler_proto::CommitRequest {
+                    lease_id: lease.lease_id.clone()
+                })
+                .committed
+        );
+        leases.push(lease.lease_id);
+    }
+    turn(&engine, child("A"), ReleaseOutcome::Ok).await;
+    for tick in 1..=4 {
+        clock.advance_ms(15_250);
+        assert_eq!(
+            engine
+                .heartbeat(scheduler_proto::HeartbeatRequest {
+                    controller_epoch: "ep-1".into(),
+                    lease_ids: leases.clone()
+                })
+                .renewed,
+            3
+        );
+        engine.reap_expired();
+        if tick == 2 {
+            let mut next = child("A");
+            next.request_id = "renew".into();
+            turn(&engine, next, ReleaseOutcome::Ok).await;
+        }
+    }
+    engine.release(ReleaseRequest {
+        lease_id: leases.pop().unwrap(),
+        outcome: ReleaseOutcome::Ok,
+        ..Default::default()
+    });
+    let mut results = Vec::new();
+    for caller in ["A", "B"] {
+        let g = engine
+            .acquire(request(caller, "G", Some("C")))
+            .await
+            .unwrap();
+        results.push(seat_counts(&engine));
+        engine.release(ReleaseRequest {
+            lease_id: g.lease_id,
+            outcome: ReleaseOutcome::Aborted,
+            ..Default::default()
+        });
+    }
+    assert_eq!(results, [(2, 0, 1, 0); 2]);
+}
+
+#[tokio::test]
+async fn running_grandchild_keeps_intermediate_parent_resolvable() {
+    let clock = Arc::new(crate::ManualClock::new(1_800_000_000_000));
+    let engine = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
+    let mut cfg = boot(3);
+    cfg.config_snapshot.pools[0].session_ttl_seconds = 2;
+    engine.bootstrap(cfg);
+    engine.acquire(request("A", "P", None)).await.unwrap();
+    turn(&engine, request("A", "C", Some("P")), ReleaseOutcome::Ok).await;
+    engine.acquire(request("A", "G", Some("C"))).await.unwrap();
+    clock.advance_ms(2_100);
+    engine.reap_expired();
+    engine.acquire(request("A", "H", Some("C"))).await.unwrap();
+    assert_eq!(seat_counts(&engine), (1, 0, 2, 0));
+}
+
+#[tokio::test]
+async fn nonsticky_grandchildren_share_the_root_and_its_child_limit() {
+    let mut results = Vec::new();
+    for codex in [false, true] {
+        for limit in [1, 3] {
+            let engine = SchedulerEngine::new(EngineOptions::default());
+            let mut cfg = if codex {
+                codex_boot(limit)
+            } else {
+                boot(limit)
+            };
+            cfg.config_snapshot.pools[0].session_sticky_enabled = false;
+            cfg.config_snapshot.nodes[0]
+                .capacity
+                .max_subagents_per_session = Some(1);
+            engine.bootstrap(cfg);
+            let input = |id, parent| {
+                if codex {
+                    codex_request(id, parent)
+                } else {
+                    request("A", id, parent)
+                }
+            };
+            let p = engine.acquire(input("P", None)).await.unwrap();
+            engine.commit(scheduler_proto::CommitRequest {
+                lease_id: p.lease_id,
+            });
+            turn(&engine, input("C", Some("P")), ReleaseOutcome::Ok).await;
+            if limit == 3 {
+                engine.acquire(input("D", Some("P"))).await.unwrap();
+            }
+            let g = engine.acquire(input("G", Some("C"))).await;
+            results.push((g.is_ok(), seat_counts(&engine)));
+            assert!(
+                engine
+                    .drain_persistence(DrainRequest::default())
+                    .unwrap()
+                    .sticky_upserts
+                    .is_empty()
+            );
+        }
+    }
+    assert_eq!(
+        results,
+        [(true, (1, 0, 1, 0)), (false, (1, 0, 1, 0))].repeat(2)
+    );
+}
+
+#[tokio::test]
 async fn finished_codex_child_cannot_bypass_root_limit() {
     let engine = SchedulerEngine::new(EngineOptions::default());
     let mut cfg = codex_boot(3);

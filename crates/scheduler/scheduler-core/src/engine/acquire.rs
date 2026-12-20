@@ -148,7 +148,9 @@ impl SchedulerEngine {
                 && lease.expires_at_ms > now
                 && (lease.session_key == key
                     || lease.parent_session_key.as_ref() == Some(&key)
-                    || (lease.raw_session_id.as_ref() == Some(&key.session_id)
+                    || ((lease.raw_session_id.as_ref() == Some(&key.session_id)
+                        || (lease.parent_session_key.is_some()
+                            && lease.direct_parent_id.as_ref() == Some(&key.session_id)))
                         && lease.session_key.pool_id == key.pool_id
                         && lease.session_key.model_family == key.model_family
                         && lease.session_key.api_key_id == key.api_key_id))
@@ -159,32 +161,17 @@ impl SchedulerEngine {
                 .unwrap_or(&lease.session_key);
             return (root.session_id != req.session_id).then(|| root.clone());
         }
-        // A completed child can be named by either ID. Recheck the binding so a
-        // stale alias cannot outlive a reset or point to a different caller.
-        let derived = self
-            .session_aliases
+        // A completed intermediate is only a link. Authority comes from the
+        // root's live leases (including descendants) or actual idle seat.
+        let root = self
+            .session_links
             .get(&key)
-            .filter(|v| v.1 > now)
-            .map(|v| v.0.clone());
-        let child = derived.as_ref().unwrap_or(&key);
-        let root_id = self.session_sticks.get(child).and_then(|stick| {
-            if stick.expires_at_ms <= now
-                || (child != &key && stick.raw_session_id.as_ref() != Some(&key.session_id))
-            {
-                return None;
-            }
-            stick
-                .root_session_id
-                .clone()
-                .or_else(|| stick.is_primary.then(|| child.session_id.clone()))
-        })?;
-        if root_id == req.session_id {
+            .filter(|link| link.expires_at_ms > now)
+            .map(|link| link.root.clone())
+            .unwrap_or(key);
+        if root.session_id == req.session_id {
             return None;
         }
-        let root = ScopedSessionKey {
-            session_id: root_id,
-            ..key
-        };
         if self.leases.iter().any(|lease| {
             !lease.is_ephemeral_probe
                 && lease.expires_at_ms > now
@@ -244,9 +231,15 @@ impl SchedulerEngine {
             _ => (origin_pool, false),
         };
 
+        let direct_parent = req.parent_session_id.clone();
         req.parent_session_id = self
             .verified_parent(&req, start_pool, self.now_ms())
             .map(|key| key.session_id);
+        let intermediate = direct_parent.filter(|id| {
+            req.parent_session_id
+                .as_ref()
+                .is_some_and(|root| root != id)
+        });
 
         // 2. Admin diagnostic pin_node_key bypass (strictly requires is_admin_diagnostic=true).
         if let Some(pin_key) = req.pin_node_key.as_deref().filter(|s| !s.is_empty()) {
@@ -454,6 +447,9 @@ impl SchedulerEngine {
                 )
                 .await;
             if !matches!(overflow, Err(ScheduleError::PoolExhausted { .. })) {
+                if let Ok(reply) = &overflow {
+                    self.remember_intermediate(reply, intermediate, &gate_key);
+                }
                 return overflow;
             }
 
@@ -477,21 +473,39 @@ impl SchedulerEngine {
             gate_wait_ms = t_gate.elapsed().as_millis() as u64;
         }
 
-        self.plan_and_reserve_holding_gate(
-            &snap,
-            start_pool,
-            is_downgraded,
-            &req,
-            gate_guard,
-            gate_wait_ms,
-            None,
-            dry_run,
-            t_total,
-            SchedulerEventKind::LeaseAcquired,
-            None,
-            req_deadline,
-        )
-        .await
+        let reply = self
+            .plan_and_reserve_holding_gate(
+                &snap,
+                start_pool,
+                is_downgraded,
+                &req,
+                gate_guard,
+                gate_wait_ms,
+                None,
+                dry_run,
+                t_total,
+                SchedulerEventKind::LeaseAcquired,
+                None,
+                req_deadline,
+            )
+            .await?;
+        self.remember_intermediate(&reply, intermediate, &gate_key);
+        Ok(reply)
+    }
+
+    fn remember_intermediate(
+        &self,
+        reply: &AcquireResponse,
+        intermediate: Option<CompactString>,
+        key: &ScopedSessionKey,
+    ) {
+        if let Some(parent) = intermediate
+            && let Some(mut lease) = self.leases.get_mut(&reply.lease_id)
+            && lease.session_key == *key
+            && lease.parent_session_key.is_some()
+        {
+            lease.direct_parent_id = Some(parent);
+        }
     }
 
     /// `/internal/v1/schedule/switch`: Single-RTT atomic slot switch during Try Loop.
@@ -1057,7 +1071,8 @@ impl SchedulerEngine {
             if req.api_key_scope.image_model_ids.is_some() {
                 return Err(ScheduleError::Forbidden("image_policy_conflict".into()));
             }
-            let origin = current.resolve_authorized_pool(&req.origin_pool_id, &req.api_key_scope)?;
+            let origin =
+                current.resolve_authorized_pool(&req.origin_pool_id, &req.api_key_scope)?;
             let pool = if is_downgraded {
                 current.resolve_trusted_downgrade_pool(&start_pool.id, &req.api_key_scope)?
             } else {

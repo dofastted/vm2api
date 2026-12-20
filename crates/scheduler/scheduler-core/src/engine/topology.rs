@@ -657,7 +657,7 @@ impl SchedulerEngine {
     ) -> (usize, usize) {
         if self.role() == scheduler_proto::Role::Standby {
             self.session_sticks.clear();
-            self.session_aliases.clear();
+            self.session_links.clear();
             self.session_latest_stick.clear();
             self.machine_sticks.clear();
             self.reset_watermarks.clear();
@@ -766,7 +766,14 @@ impl SchedulerEngine {
                             hold_ms,
                         );
                     }
-                    self.index_session_alias(&key, &stick);
+                    if !key.api_key_id.is_empty() {
+                        self.index_session_link(
+                            &key,
+                            stick.raw_session_id.as_ref(),
+                            stick.root_session_id.as_ref(),
+                            stick.expires_at_ms,
+                        );
+                    }
                     self.session_sticks.insert(key, stick);
                     sticky_loaded += 1;
                 }

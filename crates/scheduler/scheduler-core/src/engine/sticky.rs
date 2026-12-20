@@ -15,18 +15,32 @@ use scheduler_proto::{
 use std::collections::BTreeMap;
 
 impl SchedulerEngine {
-    pub(super) fn index_session_alias(
+    pub(super) fn index_session_link(
         &self,
         key: &ScopedSessionKey,
-        stick: &affinity::SessionStick,
+        raw: Option<&CompactString>,
+        root: Option<&CompactString>,
+        expires_at_ms: u64,
     ) {
-        if let Some(raw) = &stick.raw_session_id {
+        let link = super::SessionLink {
+            session_id: key.session_id.clone(),
+            root: ScopedSessionKey {
+                session_id: root.unwrap_or(&key.session_id).clone(),
+                ..key.clone()
+            },
+            expires_at_ms,
+        };
+        if let Some(raw) = raw.filter(|id| **id != key.session_id) {
             let alias = ScopedSessionKey {
                 session_id: raw.clone(),
                 ..key.clone()
             };
-            self.session_aliases
-                .insert(alias, (key.clone(), stick.expires_at_ms));
+            self.session_links.insert(alias, link.clone());
+        }
+        if root.is_some() {
+            self.session_links.insert(key.clone(), link);
+        } else {
+            self.session_links.remove(key);
         }
     }
 
@@ -371,6 +385,15 @@ impl SchedulerEngine {
         self.session_sticks.remove_if(key, |key, stick| {
             if !matches(stick) {
                 return false;
+            }
+            self.session_links.remove(key);
+            if let Some(raw) = &stick.raw_session_id {
+                let alias = ScopedSessionKey {
+                    session_id: raw.clone(),
+                    ..key.clone()
+                };
+                self.session_links
+                    .remove_if(&alias, |_, link| link.session_id == key.session_id);
             }
             if reset_prior {
                 let idx = (

@@ -134,6 +134,7 @@ impl SchedulerEngine {
             session_key: slot.session_key,
             raw_session_id: req.raw_session_id.clone(),
             session_id_source: req.session_id_source.clone(),
+            direct_parent_id: req.parent_session_id.clone(),
             parent_session_key: slot.parent_session_key,
             machine_id: req.machine_id.clone(),
             daily_account_key: slot.daily_account_key,
@@ -392,7 +393,6 @@ impl SchedulerEngine {
                     .parent_session_key
                     .as_ref()
                     .map(|root| root.session_id.clone());
-                self.index_session_alias(&s_key, &entry);
                 entry.idle_since_ms = Some(0);
                 entry.held_until_ms = None;
                 let prev_stand_in = entry.stand_in_node.clone();
@@ -418,6 +418,12 @@ impl SchedulerEngine {
                 }
                 entry.last_seen_ms = now;
                 entry.expires_at_ms = now.saturating_add(sess_ttl_ms);
+                self.index_session_link(
+                    &s_key,
+                    entry.raw_session_id.as_ref(),
+                    entry.root_session_id.as_ref(),
+                    entry.expires_at_ms,
+                );
                 entry.hits = entry.hits.saturating_add(1);
                 let pinned_node = &entry.pinned_node;
                 if let Some(old_node) = prev_pinned.as_ref() {
@@ -466,6 +472,16 @@ impl SchedulerEngine {
                     );
                 }
                 self.delta_ring.record_sticky_upsert(entry.to_dto(&s_key));
+            } else {
+                self.index_session_link(
+                    &lease_snapshot.session_key,
+                    lease_snapshot.raw_session_id.as_ref(),
+                    lease_snapshot
+                        .parent_session_key
+                        .as_ref()
+                        .map(|key| &key.session_id),
+                    now.saturating_add(sess_ttl_ms),
+                );
             }
             // L2 machine_sticks write ONLY when `!preserve_machine_home && !stood_in`!
             if mach_enabled && !lease_snapshot.preserve_machine_home && !lease_snapshot.stood_in {
@@ -812,6 +828,38 @@ impl SchedulerEngine {
 
         // Step 2: Refresh sticky held seat from turn completion (so idle window counts from turn end)
         // and release VM concurrency slot + O(1) direct handoff to PoolAdmissionQueue.
+        if !lease.is_ephemeral_probe
+            && lease.committed
+            && outcome == ReleaseOutcome::Ok
+            && let Some(root) = &lease.parent_session_key
+            && let Some(pool) = self.config.load().get_pool(&lease.resolved_pool_id)
+        {
+            // A heartbeat can keep the stream alive past its commit-time TTL.
+            // Renew the intermediate from completion without reserving a seat.
+            let expires = now.saturating_add(pool.session_ttl_seconds.saturating_mul(1000));
+            if !pool.session_sticky_enabled {
+                self.index_session_link(
+                    &lease.session_key,
+                    lease.raw_session_id.as_ref(),
+                    Some(&root.session_id),
+                    expires,
+                );
+            } else if let Some(mut stick) = self.session_sticks.get_mut(&lease.session_key)
+                && stick.root_session_id.as_ref() == Some(&root.session_id)
+                && stick.stand_in_node.as_ref().unwrap_or(&stick.pinned_node) == &lease.node_key
+            {
+                stick.expires_at_ms = expires;
+                stick.last_seen_ms = now;
+                self.index_session_link(
+                    &lease.session_key,
+                    stick.raw_session_id.as_ref(),
+                    stick.root_session_id.as_ref(),
+                    expires,
+                );
+                self.delta_ring
+                    .record_sticky_upsert(stick.to_dto(&lease.session_key));
+            }
+        }
         if !lease.is_ephemeral_probe && lease.parent_session_key.is_none() {
             let snap = self.config.load();
             let pool = snap.get_pool(&lease.resolved_pool_id);
@@ -831,6 +879,12 @@ impl SchedulerEngine {
                     stick.last_seen_ms = now;
                     stick.expires_at_ms =
                         now.saturating_add(pool.session_ttl_seconds.saturating_mul(1000));
+                    self.index_session_link(
+                        &lease.session_key,
+                        stick.raw_session_id.as_ref(),
+                        None,
+                        stick.expires_at_ms,
+                    );
                     let dto = stick.to_dto(&lease.session_key);
                     before_publish();
                     self.record_latest_session_stick(

@@ -208,6 +208,13 @@ enum UnbindScope {
     SessionAndDevice,
 }
 
+#[derive(Clone)]
+struct SessionLink {
+    session_id: CompactString,
+    root: ScopedSessionKey,
+    expires_at_ms: u64,
+}
+
 pub struct SchedulerEngine {
     opts: EngineOptions,
     clock: Arc<dyn Clock>,
@@ -221,7 +228,9 @@ pub struct SchedulerEngine {
     config_notify: Arc<Notify>,
     pub session_gates: Arc<SessionGateTable>,
     nodes: DashMap<NodeKey, Arc<NodeRuntimeState>>,
-    session_aliases: DashMap<ScopedSessionKey, (ScopedSessionKey, u64)>,
+    // Parent identity is independent of routing affinity. Both raw and derived
+    // names resolve to a scoped root, which must still be online or held.
+    session_links: DashMap<ScopedSessionKey, SessionLink>,
     session_sticks: DashMap<ScopedSessionKey, SessionStick>,
     /// O(1) secondary index `(model_family, api_key_id, session_id) -> latest stick`,
     /// eliminating full-table `session_sticks` scans in `resolve_prior_session_stick`
@@ -281,7 +290,7 @@ impl SchedulerEngine {
             config_notify: Arc::new(Notify::new()),
             session_gates: Arc::new(SessionGateTable::new()),
             nodes: DashMap::new(),
-            session_aliases: DashMap::new(),
+            session_links: DashMap::new(),
             session_sticks: DashMap::new(),
             session_latest_stick: DashMap::new(),
             machine_sticks: DashMap::new(),
@@ -535,7 +544,8 @@ impl SchedulerEngine {
         }
 
         self.idempotency.retain(|_, v| now <= v.expires_at_ms);
-        self.session_aliases.retain(|_, (_, until)| now < *until);
+        self.session_links
+            .retain(|_, link| now < link.expires_at_ms);
         self.poison_tracker.retain(|_, v| now <= v.expires_at_ms);
         // Release removes the lease before publishing the new idle start. The node
         // still owns the turn until both operations are complete.

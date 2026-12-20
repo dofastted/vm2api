@@ -39,6 +39,9 @@ pub struct ActiveLease {
     pub session_id_source: Option<CompactString>,
     /// Optional parent session key `(resolved_pool_id, model_family, parent_session_id)`.
     pub parent_session_key: Option<ScopedSessionKey>,
+    /// Direct parent before flattening. A live descendant keeps this path valid
+    /// even when the intermediate's own idle TTL has elapsed.
+    pub direct_parent_id: Option<CompactString>,
     pub machine_id: Option<CompactString>,
     /// Optional canonical account key reserved in `DailySessionLedger` (committed on commit, rolled back on pre-commit abort).
     pub daily_account_key: Option<CompactString>,
