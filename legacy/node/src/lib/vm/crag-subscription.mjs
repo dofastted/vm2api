@@ -475,8 +475,8 @@ function hostPackageDigest(projectRoot) {
   // The verified manifest covers every file; issuer and payload key IDs alone can span multiple releases.
   const readManifest = () => {
     const root = cragV2PackageRoot(projectRoot)
-    if (!root) throw hostPackageUnready()
-    const file = path.join(root, 'manifest.json')
+    // Before the first grant, pin the same descriptor validated by cragTargetIds.
+    const file = root ? path.join(root, 'manifest.json') : path.join(projectRoot, 'deploy/payload.json')
     const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
     try {
       const st = fs.fstatSync(fd)

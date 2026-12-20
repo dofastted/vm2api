@@ -11,7 +11,7 @@ KVM 和远程 amd64 节点仍需各自的 amd64 载荷。
 发布时先将 `crag_release` 和 amd64 条目对齐到目标版本，再用
 `node scripts/fetch-payload.mjs --pin-crag-arm64 DIR` 导入同一版本的 `package-linux.sh`
 输出目录。脚本按 `SHA256SUMS-arm64` 和 `manifest.json` 校验归档与独立附件，
-将独立附件钉在 `share/crag/kernels/v2/arm64/`。用 `--crag-arch all` 下载或暂存两套附件。
+将独立附件钉在 `share/crag/kernels/v2/arm64/`。`--check --crag-arch all` 可校验本地两套附件。运行时按架构向 CF R2 申请授权下载。
 
 ## 发布物与命名
 

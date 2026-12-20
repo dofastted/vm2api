@@ -41,7 +41,10 @@ fn artifact_arch(product: &str) -> &'static str {
         "linux-amd64"
     }
 }
-pub const CRAG_OPTIONAL_ASSETS: &[&str] = &["manifest.json"];
+pub const CRAG_OPTIONAL_ASSETS: &[&str] = &[
+    "manifest.json",
+    crate::release_kernel::KERNEL_CRAG_RELEASE_ASSET,
+];
 pub const CRAGGEMINI_REQUIRED_ASSETS: &[&str] = &[
     "craggemini",
     "craggemini.payload.enc",
@@ -133,7 +136,12 @@ pub fn is_valid_product(product: &str) -> bool {
 
 pub fn is_valid_asset(product: &str, asset: &str) -> bool {
     match product {
-        "crag" => asset == crag_asset() || asset == "manifest.json",
+        "crag" => {
+            asset == crag_asset()
+                || asset == "manifest.json"
+                || (asset == crate::release_kernel::KERNEL_CRAG_RELEASE_ASSET
+                    && artifact_arch(product) == "linux-amd64")
+        }
         "craggemini" => CRAGGEMINI_REQUIRED_ASSETS.contains(&asset),
         _ => false,
     }
@@ -184,7 +192,13 @@ pub fn read_artifact_issuer(
         .map_err(|_| ArtifactError::new("artifact_authority_unconfigured", 503))?;
     let descriptor: Value = serde_json::from_str(&raw_text)
         .map_err(|_| ArtifactError::new("artifact_authority_unconfigured", 503))?;
+    descriptor_issuer(&descriptor, product)
+}
 
+pub(crate) fn descriptor_issuer(
+    descriptor: &Value,
+    product: &str,
+) -> Result<VerifyingKey, ArtifactError> {
     let auth = if product == "crag" {
         descriptor.get("crag_authorization")
     } else if descriptor
@@ -224,7 +238,7 @@ pub fn read_artifact_issuer(
             .get(key)
             .and_then(|v| v.get("issuer_public_key_sha256"))
             .and_then(Value::as_str)
-            .or_else(|| crate::package::issuer_pin(&descriptor, arch))
+            .or_else(|| crate::package::issuer_pin(descriptor, arch))
     } else {
         descriptor
             .get("geminiPublicKeyPin")
@@ -683,7 +697,10 @@ fn normalize_catalog_release(product: &str, row: &Value) -> Option<Value> {
     }
 
     if product == "crag" {
-        if !is_crag_payload_tag(tag) {
+        if !is_crag_payload_tag(tag)
+            || obj.get("arch").is_some_and(|a| a != artifact_arch(product))
+            || obj.get("channel").is_some_and(|c| c != "stable")
+        {
             return None;
         }
         let ver_match = tag.split("-crag-").nth(1)?.to_owned();
@@ -696,6 +713,9 @@ fn normalize_catalog_release(product: &str, row: &Value) -> Option<Value> {
         }
         assets.insert(name.to_owned(), json!({ "size": size, "sha256": sha }));
         for name in CRAG_OPTIONAL_ASSETS {
+            if !is_valid_asset(product, name) {
+                continue;
+            }
             if let Some(entry) = raw_assets.get(*name).and_then(Value::as_object) {
                 if let (Some(size), Some(sha)) = (
                     entry.get("size").and_then(Value::as_i64),
@@ -707,20 +727,10 @@ fn normalize_catalog_release(product: &str, row: &Value) -> Option<Value> {
                 }
             }
         }
-        let version = obj
-            .get("version")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&ver_match);
-        let channel = obj
-            .get("channel")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("stable");
         let mut out = Map::new();
         out.insert("tag".into(), json!(tag));
-        out.insert("version".into(), json!(version));
-        out.insert("channel".into(), json!(channel));
+        out.insert("version".into(), json!(ver_match));
+        out.insert("channel".into(), json!("stable"));
         if let Some(msha) = obj
             .get("manifest_sha256")
             .and_then(Value::as_str)
@@ -741,6 +751,13 @@ pub async fn list_purchased_artifact_releases(
     product: &str,
 ) -> Result<Value, ArtifactError> {
     let broker = get_purchased_artifact_broker(project_root, data_dir, product, None).await?;
+    list_broker_releases(&broker, product).await
+}
+
+pub async fn list_broker_releases(
+    broker: &ArtifactBroker,
+    product: &str,
+) -> Result<Value, ArtifactError> {
     let fetch = NodeFetch;
     let url = format!(
         "{}/v1/catalog?product={}&arch={}",
@@ -1142,7 +1159,7 @@ fi
     )
 }
 
-async fn download_broker_asset(
+pub async fn download_broker_asset(
     fetch: &dyn Fetch,
     broker: &ArtifactBroker,
     product: &str,
@@ -1150,6 +1167,9 @@ async fn download_broker_asset(
     asset: &str,
     max_bytes: usize,
 ) -> Result<Vec<u8>, ArtifactError> {
+    if !is_valid_tag(product, tag) || !is_valid_asset(product, asset) {
+        return Err(ArtifactError::new("artifact_request_invalid", 400));
+    }
     let url = format!(
         "{}/v1/download/{}/{}/{}/{}",
         broker.broker_url,

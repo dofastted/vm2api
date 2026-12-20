@@ -13,42 +13,20 @@ import { runFetchPayload } from '../../../../scripts/fetch-payload.mjs'
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../..')
 const execFileAsync = promisify(execFile)
 
-test('ARM64 download rejects a late digest mismatch or corrupt archive before publishing', async (t) => {
-  const dest = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-arm64-'))
+test('public fetch skips CRAG on both architectures even with an explicit arch', async (t) => {
+  const dest = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-public-'))
   t.after(() => fs.rmSync(dest, { recursive: true, force: true }))
   const manifest = path.join(dest, 'payload.json')
-  const args = ['--manifest', manifest, '--dest', dest, '--skip-os', '--crag-arch', 'arm64']
   const doc = JSON.parse(fs.readFileSync(path.join(root, 'deploy/payload.json')))
-  doc.files = doc.files.filter((f) => f.asset.startsWith('crag-v2-') && f.asset.includes('amd64'))
+  doc.files = doc.files.filter((file) => file.asset.startsWith('crag-v2-') || file.asset === 'kin-kernel-crag')
+  assert.ok(doc.files.length)
   fs.writeFileSync(manifest, JSON.stringify(doc))
-  const seen = []
-  const fetchImpl = async (url) => {
-    seen.push(url)
-    return new Response('test')
+  for (const arch of ['amd64', 'arm64', 'all']) {
+    await runFetchPayload(['--manifest', manifest, '--dest', dest, '--skip-os', '--crag-arch', arch], {
+      fetchImpl: () => assert.fail('licensed assets cannot be fetched from a public release'),
+    })
   }
-  await assert.rejects(runFetchPayload(args, { fetchImpl }), /crag-v2-licensed-arm64/)
-  assert.equal(seen.length, 0)
-  const arm = doc.files.map((file) => ({
-    path: file.path.replace('amd64', 'arm64'),
-    asset: file.asset.replace('amd64', 'arm64'),
-    size: 4,
-    sha256: crypto.createHash('sha256').update('test').digest('hex'),
-  }))
-  doc.files.push(...arm)
-  const first = path.join(dest, arm[0].path)
-  fs.mkdirSync(path.dirname(first), { recursive: true })
-  fs.writeFileSync(first, 'previous')
-  const digest = arm[1].sha256
-  arm[1].sha256 = '0'.repeat(64)
-  fs.writeFileSync(manifest, JSON.stringify(doc))
-  await assert.rejects(runFetchPayload(args, { fetchImpl }), /does not match/)
-  assert.equal(fs.readFileSync(first, 'utf8'), 'previous')
-  arm[1].sha256 = digest
-  seen.length = 0
-  fs.writeFileSync(manifest, JSON.stringify(doc))
-  await assert.rejects(runFetchPayload(args, { fetchImpl }), { code: 'Z_DATA_ERROR' })
-  assert.equal(fs.readFileSync(first, 'utf8'), 'previous')
-  assert.deepEqual(seen, arm.map((f) => `https://github.com/${doc.repo}/releases/download/${doc.crag_release}/${f.asset}`))
+  await assert.rejects(runFetchPayload(['--manifest', manifest, '--check', '--crag-arch', 'arm64']), /crag-v2-licensed-arm64/)
 })
 
 test('installation payload verifies and stages without cc-node', (t) => {
@@ -63,8 +41,8 @@ test('installation payload verifies and stages without cc-node', (t) => {
   const dest = fs.mkdtempSync(path.join(os.tmpdir(), 'install-payload-'))
   t.after(() => fs.rmSync(dest, { recursive: true, force: true }))
   // Exercise the real checker and stager without depending on proprietary binaries.
-  manifest.files = manifest.files.filter((f) => !f.asset.startsWith('crag-v2-'))
   for (const file of manifest.files) {
+    if (file.asset.startsWith('crag-v2-') || file.asset === 'kin-kernel-crag') continue
     const bytes = Buffer.from(file.asset)
     file.size = bytes.length
     file.sha256 = crypto.createHash('sha256').update(bytes).digest('hex')
@@ -106,6 +84,8 @@ test('installation payload verifies and stages without cc-node', (t) => {
     )
     assert.equal(result.status, 0, result.stderr)
   }
+  assert.equal(fs.readdirSync(stage).some((name) => name.startsWith('crag-v2-')), false)
+  assert.equal(fs.existsSync(path.join(stage, 'kin-kernel-crag')), false)
   assert.equal(fs.existsSync(path.join(stage, 'cc-node')), false)
   assert.equal(fs.existsSync(path.join(stage, 'cli-node')), true)
   if (manifest.crag_debian13_release?.tag) {
