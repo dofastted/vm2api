@@ -210,6 +210,71 @@ fn acquire(codex: bool, pool: &str, child: bool) -> AcquireRequest {
 }
 
 #[tokio::test]
+async fn joint_wait_survives_removal_of_either_pool() {
+    let mut failures = Vec::new();
+    for codex in [false, true] {
+        for sticky in [false, true] {
+            for (entry, fallback) in [("q", "p"), ("p", "q")] {
+                let daemon = Scheduler::start().await;
+                let mut snap = snapshot(codex, 2);
+                for node in &mut snap.nodes {
+                    node.capacity.max_concurrency = 1;
+                    node.capacity.max_subagents_per_session = Some(3);
+                }
+                let p = &mut snap.pools[0];
+                p.session_sticky_enabled = sticky;
+                p.queue_max = 8;
+                p.queue_wait_ms = 3000;
+                let mut q = p.clone();
+                q.id = "q".into();
+                q.members.remove(0);
+                p.members.pop();
+                snap.pools.push(q);
+                let origin = snap.pools.iter_mut().find(|pool| pool.id == entry).unwrap();
+                origin.fallback_pool_id = Some(fallback.into());
+                daemon.bootstrap(&snap, json!([])).await;
+                let first = daemon.parent(codex, entry).await;
+                let second = daemon.parent(codex, fallback).await;
+                let b = if entry == "q" { first } else { second };
+                let mut child = acquire(codex, entry, true);
+                child.no_queue = false;
+                let mut pending = std::pin::pin!(daemon.call("schedule/acquire", json!(child)));
+                for removed in [false, true] {
+                    if removed {
+                        snap.config_version = 2;
+                        snap.pools.remove(0);
+                        snap.nodes.remove(0);
+                        snap.pools[0].fallback_pool_id = None;
+                        daemon.sync(&snap).await;
+                    }
+                    tokio::select! {
+                        result = &mut pending => panic!("early admission: {result:?}"),
+                        _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+                    }
+                    let live = daemon.live().await;
+                    assert_eq!(live.pools.len(), snap.pools.len());
+                    assert!(live.pools.iter().all(|pool| pool.queue_depth == 1));
+                    let actual: Vec<_> = live.nodes.iter().map(counts).collect();
+                    if !removed {
+                        assert_eq!(actual, [[1, 0, 0, 1], [1, 0, 0, 0]]);
+                    } else if actual != [[1, 0, 0, 1]] {
+                        failures.push((codex, sticky, entry, actual));
+                    }
+                }
+                daemon.release(b).await;
+                let lease = pending.await;
+                assert_eq!(lease["selected_node"]["node_id"], "B");
+                let live = daemon.live().await;
+                assert_eq!(live.pools[0].queue_depth, 0);
+                assert_eq!(live.nodes[0].in_flight, 1);
+                assert_eq!(counts(&live.nodes[0]), [1, 0, u32::from(sticky), 0]);
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[tokio::test]
 async fn zero_window_drain_revokes_idle_start_on_cold_start_and_sync() {
     let mut corrections = Vec::new();
     for codex in [false, true] {

@@ -81,6 +81,15 @@ impl SchedulerEngine {
         let mut waiting_pools = self.pool_queues.waiting_pool_ids();
         waiting_pools.sort_unstable();
         for pool_id in waiting_pools {
+            // Queue entries outlive topology changes. Leave the shared ticket
+            // for another pool if this one has no row in the current snapshot.
+            if !snap.get_pool(&pool_id).is_some_and(|pool| {
+                pool.members
+                    .iter()
+                    .any(|member| member.enabled && snap.get_node(&member.node_key).is_some())
+            }) {
+                continue;
+            }
             if let Some(queue) = self.pool_queues.get(&pool_id) {
                 let inner = queue.inner.lock();
                 for ticket in inner.continuing.iter().chain(&inner.normal) {
