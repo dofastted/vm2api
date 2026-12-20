@@ -172,7 +172,7 @@ fn prune_inflight(pipe: &mut redis::Pipeline, key: &str, now_ms: u64) {
     pipe.cmd("PEXPIRE").arg(key).arg(LIVE_REQ_TTL_MS * 2);
 }
 
-/// Exact 78 columns matching `USAGE_LOG_COLUMN_SPECS` in `src/lib/db/pg/pg-log-writer.mjs`.
+/// Keep the legacy column order, appending the image settlement snapshot.
 pub const USAGE_LOG_COLUMNS: &[(&str, &str)] = &[
     ("id", "text"),
     ("request_id", "text"),
@@ -252,6 +252,7 @@ pub const USAGE_LOG_COLUMNS: &[(&str, &str)] = &[
     ("advisor_cost", "double precision"),
     ("upstream_type", "text"),
     ("error_details", "text"),
+    ("image_billing_snapshot", "jsonb"),
 ];
 
 /// Exact 29 columns matching `REQUEST_ATTEMPT_COLUMN_SPECS` in `src/lib/db/pg/pg-log-writer.mjs`.
@@ -2347,10 +2348,10 @@ impl GatewayLogSink {
 // PostgreSQL 18 UNNEST batch writer with SAVEPOINT debug isolation & poison-row fallback
 // ============================================================================
 
-async fn exec_usage_unnest_pg(
-    client: &deadpool_postgres::Client,
+pub(crate) async fn exec_usage_unnest_pg(
+    client: &impl deadpool_postgres::GenericClient,
     rows: &[UsageLogRow],
-) -> Result<(), tokio_postgres::Error> {
+) -> Result<u64, tokio_postgres::Error> {
     let stmt = client.prepare_cached(usage_unnest_sql()).await?;
     let n = rows.len();
     let mut id = Vec::with_capacity(n);
@@ -2528,7 +2529,11 @@ async fn exec_usage_unnest_pg(
         error_details.push(strip_nul_opt(&r.error_details));
     }
 
-    let params: [&(dyn ToSql + Sync); 78] = [
+    let snapshots: Vec<_> = rows
+        .iter()
+        .map(|r| r.image_billing_snapshot.as_ref())
+        .collect();
+    let params: [&(dyn ToSql + Sync); 79] = [
         &id,
         &request_id,
         &created_at,
@@ -2607,9 +2612,9 @@ async fn exec_usage_unnest_pg(
         &advisor_cost,
         &upstream_type,
         &error_details,
+        &snapshots,
     ];
-    client.execute(&stmt, &params).await?;
-    Ok(())
+    client.execute(&stmt, &params).await
 }
 
 async fn exec_attempts_unnest_pg(
@@ -2894,7 +2899,7 @@ async fn flush_batch_pg(
             tracing::warn!(error = %err, "pg log sink SAVEPOINT sp_usage failed");
             return PgBatchFlushOutcome::uncommitted(errors + 1);
         }
-        match exec_usage_unnest_pg(&client, usage_rows).await {
+        match exec_usage_unnest_pg(&client, usage_rows).await.map(|_| ()) {
             Ok(()) => {
                 if let Err(err) = client.batch_execute("RELEASE SAVEPOINT sp_usage").await {
                     let _ = client.batch_execute("ROLLBACK").await;
@@ -2925,7 +2930,10 @@ async fn flush_batch_pg(
                         let _ = client.batch_execute("ROLLBACK").await;
                         return PgBatchFlushOutcome::uncommitted(errors + 1);
                     }
-                    match exec_usage_unnest_pg(&client, std::slice::from_ref(row)).await {
+                    match exec_usage_unnest_pg(&client, std::slice::from_ref(row))
+                        .await
+                        .map(|_| ())
+                    {
                         Ok(()) => {
                             if client
                                 .batch_execute("RELEASE SAVEPOINT sp_usage_row")

@@ -1099,7 +1099,7 @@ pub struct RoutingSnapshot {
     pub raw: serde_json::Value,
 }
 
-/// 78-column `usage_logs` row aligned 1:1 with `src/lib/db/pg/pg-log-writer.mjs` (`USAGE_LOG_COLUMN_SPECS`).
+/// `usage_logs` row, including the immutable image settlement when present.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct UsageLogRow {
     pub id: String,
@@ -1173,6 +1173,7 @@ pub struct UsageLogRow {
     pub vm_owner_user_id: Option<String>,
     pub image_model: Option<String>,
     pub image_usage: Option<String>,
+    pub image_billing_snapshot: Option<serde_json::Value>,
     pub image_input_tokens: i64,
     pub image_output_tokens: i64,
     pub image_cost: Option<f64>,

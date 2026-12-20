@@ -484,7 +484,7 @@ pub(super) async fn load_api_key_pg_with_client(
 // 1:1 parity with `src/lib/admin/api-keys.mjs` `_applyUsageBatchToPg`, hardened with per-op
 // idempotent ledger deduplication (`billing_applied_ops`) so duplicate Redis fallback/lease replay
 // never double-charges PostgreSQL.
-const APPLY_BILLING_OPS_PG_SQL: &str = r#"
+pub(super) const APPLY_BILLING_OPS_PG_SQL: &str = r#"
   WITH incoming AS (
     SELECT * FROM UNNEST(
       $2::text[],
@@ -511,6 +511,7 @@ const APPLY_BILLING_OPS_PG_SQL: &str = r#"
   agg AS (
     SELECT
       i.key_id AS id,
+      bool_and(i.op_id LIKE 'img:%') AS image_only,
       SUM(i.requests)::bigint AS requests,
       SUM(i.quota_requests_used)::bigint AS quota_requests_used,
       SUM(i.tokens_in)::bigint AS tokens_in,
@@ -532,11 +533,13 @@ const APPLY_BILLING_OPS_PG_SQL: &str = r#"
     tokens_out = COALESCE(k.tokens_out, 0) + v.tokens_out,
     cache_read_tokens = COALESCE(k.cache_read_tokens, 0) + v.cache_read_tokens,
     cache_creation_tokens = COALESCE(k.cache_creation_tokens, 0) + v.cache_creation_tokens,
-    quota_used = COALESCE(k.quota_used, 0) + v.cost,
+    quota_used = CASE WHEN v.image_only THEN round(COALESCE(k.quota_used, 0)::numeric + v.cost::numeric, 8)::float8
+                      ELSE COALESCE(k.quota_used, 0) + v.cost END,
     usage_5h = CASE
       WHEN k.window_5h_start IS NULL OR k.window_5h_start = ''
         OR (EXTRACT(EPOCH FROM (($1::text)::timestamptz - NULLIF(k.window_5h_start, '')::timestamptz)) * 1000) >= 18000000
       THEN v.cost
+      WHEN v.image_only THEN round(COALESCE(k.usage_5h, 0)::numeric + v.cost::numeric, 8)::float8
       ELSE COALESCE(k.usage_5h, 0) + v.cost
     END,
     window_5h_start = CASE
@@ -549,6 +552,7 @@ const APPLY_BILLING_OPS_PG_SQL: &str = r#"
       WHEN k.window_1d_start IS NULL OR k.window_1d_start = ''
         OR (EXTRACT(EPOCH FROM (($1::text)::timestamptz - NULLIF(k.window_1d_start, '')::timestamptz)) * 1000) >= 86400000
       THEN v.cost
+      WHEN v.image_only THEN round(COALESCE(k.usage_1d, 0)::numeric + v.cost::numeric, 8)::float8
       ELSE COALESCE(k.usage_1d, 0) + v.cost
     END,
     window_1d_start = CASE
@@ -561,6 +565,7 @@ const APPLY_BILLING_OPS_PG_SQL: &str = r#"
       WHEN k.window_7d_start IS NULL OR k.window_7d_start = ''
         OR (EXTRACT(EPOCH FROM (($1::text)::timestamptz - NULLIF(k.window_7d_start, '')::timestamptz)) * 1000) >= 604800000
       THEN v.cost
+      WHEN v.image_only THEN round(COALESCE(k.usage_7d, 0)::numeric + v.cost::numeric, 8)::float8
       ELSE COALESCE(k.usage_7d, 0) + v.cost
     END,
     window_7d_start = CASE
@@ -571,7 +576,9 @@ const APPLY_BILLING_OPS_PG_SQL: &str = r#"
     END,
     status = CASE
       WHEN k.status = 'active' AND (
-        (COALESCE(k.quota, 0) > 0 AND (COALESCE(k.quota_used, 0) + v.cost) >= k.quota)
+        (COALESCE(k.quota, 0) > 0 AND CASE WHEN v.image_only
+            THEN round(COALESCE(k.quota_used, 0)::numeric + v.cost::numeric, 8) >= round(k.quota::numeric, 8)
+            ELSE (COALESCE(k.quota_used, 0) + v.cost) >= k.quota END)
         OR (COALESCE(k.quota_requests, 0) > 0 AND (COALESCE(k.quota_requests_used, 0) + v.quota_requests_used) >= k.quota_requests)
       )
       THEN 'quota_exhausted'

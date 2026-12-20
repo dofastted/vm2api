@@ -375,7 +375,7 @@ impl vm2_panel::p10::PriceCatalog for PanelPrices {
 
     fn resolve(&self, id: &str) -> Option<Value> {
         let now = vm2_jscompat::time::now_millis() as i64;
-        let r = self.prices.resolve_price(id, now)?;
+        let r = self.prices.resolve_panel_price(id, now)?;
         Some(json!({
             "id": r.id,
             "platform": r.platform.as_str(),
@@ -436,35 +436,46 @@ impl vm2_panel::p10::PriceCatalog for PanelPrices {
         block(async {
             let _writer = self.prices.lock_settings_writer().await;
             let snap = self.prices.snapshot();
-            let mut next_overrides = snap.overrides_raw.clone();
-            if price.is_null() {
-                next_overrides.remove(clean_key);
+            let next = if price.is_null() {
+                None
             } else {
                 let validated = validate_price_json(price, platform_hint)?;
                 let mut row = validated_override_object(&validated);
                 row.insert("updated_at".into(), json!(now_iso()));
-                next_overrides.insert(clean_key.to_owned(), Value::Object(row));
-            }
+                Some(Value::Object(row))
+            };
 
-            let next_json = Value::Object(
-                next_overrides
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect(),
-            );
-
-            self.store
+            let saved = self
+                .store
                 .settings()
-                .set(SETTINGS_KEY_OVERRIDES, &next_json)
+                .set_price_override(
+                    SETTINGS_KEY_OVERRIDES,
+                    clean_key,
+                    snap.overrides_raw.get(clean_key),
+                    next.as_ref(),
+                )
                 .await
                 .map_err(|e| {
                     tracing::warn!(error = %e, "[pricing] price override not persisted");
-                    "failed to persist price override"
+                    "price_catalog_unavailable"
                 })?;
-            self.prices.update_snapshot(PriceCatalogSnapshot {
-                overrides_raw: next_overrides,
-                models_dev_raw: snap.models_dev_raw.clone(),
-            });
+            let seq = self.prices.begin_refresh();
+            let Some(saved) = saved else {
+                let latest = self
+                    .store
+                    .settings()
+                    .read_entry(SETTINGS_KEY_OVERRIDES)
+                    .await
+                    .map_err(|_| "price_catalog_unavailable")?;
+                self.prices.commit_settings_json(
+                    seq,
+                    Some(&latest.value),
+                    snap.models_dev_raw.as_ref(),
+                );
+                return Err("image_config_conflict".to_owned());
+            };
+            self.prices
+                .commit_settings_json(seq, Some(&saved), snap.models_dev_raw.as_ref());
             self.invalidate_settings_cache();
             Ok(())
         })
@@ -528,8 +539,8 @@ fn validated_override_object(spec: &ModelPriceSpec) -> Map<String, Value> {
         }
         out.insert("modes".into(), Value::Object(modes));
     }
-    if let Some(ws) = spec.per_call.and_then(|pc| pc.web_search) {
-        out.insert("per_call".into(), json!({ "web_search": ws }));
+    if let Some(rates) = spec.per_call {
+        out.insert("per_call".into(), json!(rates));
     }
     if let Some(img) = spec.image {
         out.insert(
@@ -635,6 +646,7 @@ impl PriceEngine for GatewayPriceEngine {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
+            let img_model = img_model.or_else(|| only.then(|| model.to_owned()));
             let parsed_img = raw_image_usage
                 .and_then(parse_json_column)
                 .unwrap_or(Value::Null);
@@ -1225,6 +1237,28 @@ mod tests {
 
     fn close(a: f64, b: f64) {
         assert!((a - b).abs() < 1e-9, "expected {a} == {b}");
+    }
+
+    #[test]
+    fn image_price_overrides_round_trip_without_losing_search_or_modality() {
+        let value = json!({"input":0.5,"output":3,"cache_read":0,"image":{"input":0.5,"output":60,"cache_read":0},"per_call":{"image_request":0.07,"image_output":0.03,"web_search":0.01}});
+        let price = validate_price_json(&value, Some(PricingPlatform::Google)).unwrap();
+        let saved = Value::Object(validated_override_object(&price));
+        assert_eq!(saved["per_call"], value["per_call"]);
+        assert_eq!(
+            validate_price_json(&saved, Some(PricingPlatform::Google)).unwrap(),
+            price
+        );
+        let catalog = PriceCatalog::new();
+        catalog
+            .update_from_settings_json(Some(&json!({"google/gemini-3.1-flash-image":saved})), None);
+        assert_eq!(
+            catalog
+                .resolve_price("gemini-3.1-flash-image", 0)
+                .unwrap()
+                .price,
+            price
+        );
     }
 
     #[test]

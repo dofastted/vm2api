@@ -74,7 +74,7 @@ pub(crate) async fn isolated_store() -> vm2_store::Store {
         .batch_execute(concat!(
             include_str!("../../../../../migrations/013_codex_slot_runtime.sql"),
             include_str!("../../../../../migrations/043_codex_slot_revision.sql"),
-            include_str!("../../../../../migrations/044_codex_grant.sql")
+            include_str!("../../../../../migrations/045_codex_grant.sql")
         ))
         .await
         .unwrap();

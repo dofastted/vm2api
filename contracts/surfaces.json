@@ -357,7 +357,9 @@
     "api_key_pool_bindings",
     "api_keys",
     "auth_cache_invalidation_outbox",
+    "billing_applied_ops",
     "groups",
+    "image_billing_holds",
     "users"
    ],
    "node_paths": [

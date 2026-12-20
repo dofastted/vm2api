@@ -9,6 +9,8 @@
 mod action_common;
 mod codex_ops;
 mod image_bridge;
+mod image_only;
+pub(crate) use image_only::ImageRequest;
 mod image_params;
 mod image_routes;
 pub use image_routes::{ImageRouteError, validate_and_save_image_policy};

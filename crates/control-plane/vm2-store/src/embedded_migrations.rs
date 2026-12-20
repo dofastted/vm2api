@@ -44,6 +44,7 @@ pub const EMBEDDED_MIGRATIONS: &[(&str, &str)] = &[
     ("041_billing_split_and_penalty_indexes_notx.sql", include_str!("../../../../migrations/041_billing_split_and_penalty_indexes_notx.sql")),
     ("042_api_keys_image_policy.sql", include_str!("../../../../migrations/042_api_keys_image_policy.sql")),
     ("043_codex_slot_revision.sql", include_str!("../../../../migrations/043_codex_slot_revision.sql")),
-    ("044_codex_grant.sql", include_str!("../../../../migrations/044_codex_grant.sql")),
-    ("045_codex_penalty_grant.sql", include_str!("../../../../migrations/045_codex_penalty_grant.sql")),
+    ("044_image_billing.sql", include_str!("../../../../migrations/044_image_billing.sql")),
+    ("045_codex_grant.sql", include_str!("../../../../migrations/045_codex_grant.sql")),
+    ("046_codex_penalty_grant.sql", include_str!("../../../../migrations/046_codex_penalty_grant.sql")),
 ];
