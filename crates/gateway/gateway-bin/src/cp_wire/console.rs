@@ -443,7 +443,7 @@ pub(crate) fn stage_auth_claude_with(
     };
     if env.is_custom_os_slot(Some(vm)) {
         let arch = env.slot_arch(vm);
-        let store_root_str = env.shared_store_dir();
+        let store_root_str = env.store_for_arch(&arch);
         let store_root = std::path::PathBuf::from(&store_root_str);
         let resolve_tree = || {
             env.installed_root(vm)

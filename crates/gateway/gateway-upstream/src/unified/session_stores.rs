@@ -54,15 +54,52 @@ fn estimate_turn_bytes(
     cw.0.max(64)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodexResponseOwner {
+    pub node_key: CompactString,
+    pub account_id: Option<CompactString>,
+    /// The exact ABI2 generation sent on the successful hop. Dedicated slots have no ABI2 account.
+    pub kernel_account: Option<gateway_platform::codex_oauth::CodexKernelAccount>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResponseMetadata {
+    pub api_key_id: CompactString,
+    pub root_session_id: Option<CompactString>,
+    pub codex_owner: Option<CodexResponseOwner>,
+    pub input_audio: bool,
+}
+
+impl ResponseMetadata {
+    pub fn matches_owner(
+        &self,
+        api_key_id: &str,
+        account_for_vm: impl FnOnce(&str) -> Option<CompactString>,
+    ) -> bool {
+        if api_key_id.is_empty() || self.api_key_id != api_key_id {
+            return false;
+        }
+        let Some(owner) = &self.codex_owner else {
+            return true;
+        };
+        let Some(vm_id) = owner.node_key.strip_prefix("codex_vm:") else {
+            return false;
+        };
+        account_for_vm(vm_id).is_some_and(|account| {
+            !account.trim().is_empty() && owner.account_id.as_deref() == Some(account.trim())
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct StoredResponseTurn {
+    metadata: ResponseMetadata,
     pub(super) directives: Vec<SystemDirective>,
     pub(super) items: Vec<FlatItem>,
     pub(super) tools: Vec<FlatToolDef>,
     pub(super) custom_tool_call_ids: BTreeSet<String>,
     pub(super) custom_tool_names: BTreeSet<String>,
     pub(super) namespaced_tools: BTreeMap<String, (CompactString, String)>,
-    pub(super) root_session_id: Option<CompactString>,
     pub(super) estimated_bytes: usize,
     pub(super) stored_at: Instant,
 }
@@ -72,7 +109,7 @@ pub(super) struct PreviousResponseStoreState {
     pub(super) map: HashMap<String, StoredResponseTurn>,
     pub(super) order: VecDeque<String>,
     pub(super) session_turns: HashMap<CompactString, VecDeque<String>>,
-    pub(super) session_roots: HashMap<String, (CompactString, Instant)>,
+    pub(super) session_roots: HashMap<String, (ResponseMetadata, Instant)>,
     pub(super) session_root_order: VecDeque<String>,
     pub(super) total_bytes: usize,
     pub(super) max_items: usize,
@@ -104,7 +141,7 @@ impl PreviousResponseStoreState {
             return false;
         };
         self.total_bytes = self.total_bytes.saturating_sub(prev.estimated_bytes);
-        if let Some(sid) = prev.root_session_id.as_ref() {
+        if let Some(sid) = prev.metadata.root_session_id.as_ref() {
             if let Some(queue) = self.session_turns.get_mut(sid) {
                 if let Some(pos) = queue.iter().position(|x| x == id) {
                     queue.remove(pos);
@@ -127,8 +164,11 @@ impl PreviousResponseStoreState {
         removed
     }
 
-    fn record_session_root(&mut self, id: &str, sid: CompactString, now: Instant) {
+    fn record_metadata(&mut self, id: &str, metadata: &ResponseMetadata, now: Instant) {
         self.remove_session_root(id);
+        if metadata.root_session_id.is_none() && metadata.codex_owner.is_none() {
+            return;
+        }
         while self.session_roots.len() >= self.max_items {
             let Some(oldest) = self.session_root_order.pop_front() else {
                 break;
@@ -136,7 +176,8 @@ impl PreviousResponseStoreState {
             self.session_roots.remove(&oldest);
         }
         self.session_root_order.push_back(id.to_owned());
-        self.session_roots.insert(id.to_owned(), (sid, now));
+        self.session_roots
+            .insert(id.to_owned(), (metadata.clone(), now));
     }
 
     fn prune_expired(&mut self, now: Instant) -> usize {
@@ -192,6 +233,8 @@ pub struct PreviousResponseStore {
 }
 
 impl PreviousResponseStore {
+    pub const WS_WARMUP_PREFIX: &'static str = "resp_warmup_";
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -294,45 +337,76 @@ impl PreviousResponseStore {
         namespaced_tools: BTreeMap<String, (CompactString, String)>,
         root_session_id: Option<CompactString>,
     ) {
+        self.record_turn_with_metadata(
+            response_id,
+            directives,
+            items,
+            tools,
+            custom_tool_call_ids,
+            custom_tool_names,
+            namespaced_tools,
+            ResponseMetadata {
+                root_session_id,
+                ..Default::default()
+            },
+            true,
+        );
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Store response ownership atomically with history"
+    )]
+    pub fn record_turn_with_metadata(
+        &self,
+        response_id: impl Into<String>,
+        directives: Vec<SystemDirective>,
+        items: Vec<FlatItem>,
+        tools: Vec<FlatToolDef>,
+        custom_tool_call_ids: BTreeSet<String>,
+        custom_tool_names: BTreeSet<String>,
+        namespaced_tools: BTreeMap<String, (CompactString, String)>,
+        mut metadata: ResponseMetadata,
+        history_complete: bool,
+    ) {
         let id = response_id.into();
         if id.trim().is_empty() {
             return;
         }
-        let estimated_bytes = estimate_turn_bytes(
-            &directives,
-            &items,
-            &tools,
-            &custom_tool_call_ids,
-            &custom_tool_names,
-            &namespaced_tools,
-        );
+        metadata.root_session_id = metadata.root_session_id.filter(|s| !s.trim().is_empty());
+        // Local WS warmups have no upstream owner but can still contribute audio.
+        metadata.input_audio |= items.iter().any(|item| {
+            matches!(&item.block, FlatBlock::Media(media) if media.kind == gateway_ir::MediaKind::Audio)
+        });
+        let estimated_bytes = history_complete.then(|| {
+            estimate_turn_bytes(
+                &directives,
+                &items,
+                &tools,
+                &custom_tool_call_ids,
+                &custom_tool_names,
+                &namespaced_tools,
+            )
+        });
         let Ok(mut guard) = self.inner.lock() else {
             return;
         };
         let now = Instant::now();
         guard.prune_expired(now);
-        let clean_sid = root_session_id.filter(|s| !s.trim().is_empty());
-        if let Some(ref sid) = clean_sid {
-            guard.record_session_root(&id, sid.clone(), now);
-        } else {
-            guard.remove_session_root(&id);
-        }
-        if estimated_bytes > guard.max_entry_bytes || estimated_bytes > guard.max_bytes {
-            if guard.remove_id(&id) {
-                if let Some(pos) = guard.order.iter().position(|x| x == &id) {
-                    guard.order.remove(pos);
-                }
-            }
-            return;
-        }
-
+        guard.record_metadata(&id, &metadata, now);
         if guard.remove_id(&id) {
             if let Some(pos) = guard.order.iter().position(|x| x == &id) {
                 guard.order.remove(pos);
             }
         }
 
-        if let Some(ref sid) = clean_sid {
+        // A delta following a raw upstream ID is never a complete replay snapshot.
+        let Some(estimated_bytes) =
+            estimated_bytes.filter(|n| *n <= guard.max_entry_bytes && *n <= guard.max_bytes)
+        else {
+            return;
+        };
+        if let Some(ref sid) = metadata.root_session_id {
             let max_per_session = guard.max_per_session;
             let mut to_evict: Vec<String> = Vec::new();
             if let Some(queue) = guard.session_turns.get_mut(sid) {
@@ -357,7 +431,7 @@ impl PreviousResponseStore {
             guard.remove_id(&oldest);
         }
 
-        if let Some(ref sid) = clean_sid {
+        if let Some(ref sid) = metadata.root_session_id {
             guard
                 .session_turns
                 .entry(sid.clone())
@@ -369,20 +443,20 @@ impl PreviousResponseStore {
         guard.map.insert(
             id,
             StoredResponseTurn {
+                metadata,
                 directives,
                 items,
                 tools,
                 custom_tool_call_ids,
                 custom_tool_names,
                 namespaced_tools,
-                root_session_id: clean_sid,
                 estimated_bytes,
                 stored_at: now,
             },
         );
     }
 
-    pub fn lookup_session_root(&self, response_id: &str) -> Option<CompactString> {
+    pub fn metadata(&self, response_id: &str) -> Option<ResponseMetadata> {
         let trimmed = response_id.trim();
         if trimmed.is_empty() {
             return None;
@@ -391,19 +465,28 @@ impl PreviousResponseStore {
             return None;
         };
         let now = Instant::now();
-        if let Some((sid, stored_at)) = guard.session_roots.get(trimmed) {
+        if let Some((metadata, stored_at)) = guard.session_roots.get(trimmed) {
             if now.duration_since(*stored_at) <= PREV_RESPONSE_TTL {
-                return Some(sid.clone());
+                return Some(metadata.clone());
             }
             guard.remove_session_root(trimmed);
         }
         if let Some(entry) = guard.map.get(trimmed) {
             if now.duration_since(entry.stored_at) <= PREV_RESPONSE_TTL {
-                return entry.root_session_id.clone();
+                return Some(entry.metadata.clone());
             }
         }
         guard.remove_id(trimmed);
         None
+    }
+
+    pub fn has_codex_owner(&self, id: &str) -> bool {
+        self.metadata(id)
+            .is_some_and(|meta| meta.codex_owner.is_some())
+    }
+
+    pub fn lookup_session_root(&self, response_id: &str) -> Option<CompactString> {
+        self.metadata(response_id)?.root_session_id
     }
 
     /// Returns any `image_generation`/`image_gen` tool `model` values cached on a non-expired
@@ -443,6 +526,14 @@ impl PreviousResponseStore {
 
     /// Expands `req.passthrough.previous_response_id` in-place if cached in memory.
     pub fn expand_into_request(&self, req: &mut NormalizedFlatRequest) -> bool {
+        self.expand_if(req, |_| true)
+    }
+
+    pub fn expand_if(
+        &self,
+        req: &mut NormalizedFlatRequest,
+        accepts_metadata: impl FnOnce(&ResponseMetadata) -> bool,
+    ) -> bool {
         let Some(prev_id) = req
             .passthrough
             .previous_response_id
@@ -460,7 +551,7 @@ impl PreviousResponseStore {
             let now = Instant::now();
             if let Some(entry) = guard.map.get(&prev_id) {
                 if now.duration_since(entry.stored_at) <= PREV_RESPONSE_TTL {
-                    Some(entry.clone())
+                    accepts_metadata(&entry.metadata).then(|| entry.clone())
                 } else {
                     guard.remove_id(&prev_id);
                     None

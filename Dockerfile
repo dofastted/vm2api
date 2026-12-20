@@ -45,9 +45,14 @@ RUN RUSTUP_TOOLCHAIN="${RUST_VERSION}" cargo build --release --locked --bin kin-
 
 FROM --platform=$BUILDPLATFORM node:24-bookworm-slim AS payload
 WORKDIR /src
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+COPY legacy/node/src ./legacy/node/src
+COPY config ./config
 COPY deploy/payload.json deploy/payload.json
 COPY scripts/fetch-payload.mjs scripts/fetch-payload.mjs
-RUN node scripts/fetch-payload.mjs --dest /payload --skip-os
+COPY scripts/panel-upgrade.sh scripts/panel-upgrade.sh
+RUN node scripts/fetch-payload.mjs --dest /payload --skip-os --crag-arch all
 
 FROM node:24-bookworm-slim
 RUN apt-get update \
