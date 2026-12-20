@@ -1128,10 +1128,10 @@ impl SchedulerEngine {
                 node_cfg.and_then(|node| node.account_session_key.as_ref()),
                 |state| match ingress {
                     TelemetryIngress::Codex(expected) => {
-                        state.codex_grant.as_ref() == Some(expected)
-                            && snap.codex_grant(&upd.node_key).as_ref() == Some(expected)
-                            && self.config.load().codex_grant(&upd.node_key).as_ref()
-                                == Some(expected)
+                        let current = snap.codex_grant(&upd.node_key);
+                        current.as_ref().is_some_and(|g| g.accepts_quota(expected))
+                            && state.codex_grant == current
+                            && self.config.load().codex_grant(&upd.node_key) == current
                     }
                     TelemetryIngress::Batch => {
                         source != TelemetrySource::DataPlane

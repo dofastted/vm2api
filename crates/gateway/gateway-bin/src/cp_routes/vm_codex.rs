@@ -959,6 +959,33 @@ pub(crate) async fn mirror_identity_for_test(
     to_serde(&JsValue::Object(store.read(id).unwrap().unwrap()))
 }
 
+/// The reader prefers nonempty extra over usage. Copy the existing reading before
+/// stamping its owner so that an owner-only extra cannot hide usage-only windows.
+pub(super) fn bind_disk_quota(
+    rec: &JsObject,
+    codex: &mut JsObject,
+    owner: &scheduler_proto::CodexGrant,
+) {
+    use vm2_schedcfg::codex_quota_record::ACCOUNT_KEY;
+    let source = [
+        codex.get("extra"),
+        codex.get("usage"),
+        rec.get("codex_extra"),
+        rec.get("codex_usage"),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|v| match v {
+        JsValue::Object(obj) if !obj.is_empty() => Some(obj.clone()),
+        _ => None,
+    });
+    let mut extra = source.unwrap_or_default();
+    if extra.get(ACCOUNT_KEY).is_none() {
+        extra.set(ACCOUNT_KEY, JsValue::String(owner.account_key.to_string()));
+        codex.set("extra", JsValue::Object(extra));
+    }
+}
+
 /// `vm.codex` mirror of a refreshed credential (expiry, email, account, plan) — the credential
 /// file stays the source of truth; the record is what the panel reads.
 async fn mirror_refreshed_codex_metadata_to(
@@ -995,7 +1022,9 @@ async fn mirror_refreshed_codex_metadata_to(
             codex.set("expires_at", JsValue::Number(outcome.expires_at as f64));
         }
         if let Some(ref a) = account_id {
-            if !matches!(codex.get("chatgpt_account_id"), Some(JsValue::String(old)) if old.trim() == a.trim()) {
+            if resolved.completes(grant) {
+                bind_disk_quota(rec, &mut codex, &resolved);
+            } else if !matches!(codex.get("chatgpt_account_id"), Some(JsValue::String(old)) if old.trim() == a.trim()) {
                 for key in [
                     "extra", "usage", "credits", "reset_credits", "window_history",
                     "email", "plan_type", "chatgpt_plan_type", "chatgpt_subscription_active_until",
@@ -1694,11 +1723,15 @@ async fn persist_quota_snapshot_and_runtime(
             .map_err(|(code, status)| QuotaFail::new(status, code, "无法绑定探测授权"))?;
     if resolved != grant
         && !patch_refresh_for_owner(&cp.vm_store, vm_id, &grant, |rec| {
-            if let Some(JsValue::Object(codex)) = rec.get_mut("codex") {
+            if let Some(JsValue::Object(mut codex)) = rec.get("codex").cloned() {
+                if resolved.completes(&grant) {
+                    bind_disk_quota(rec, &mut codex, &resolved);
+                }
                 codex.set(
                     "chatgpt_account_id",
                     JsValue::String(slot.account_id.clone()),
                 );
+                rec.set("codex", JsValue::Object(codex));
             }
         })
     {

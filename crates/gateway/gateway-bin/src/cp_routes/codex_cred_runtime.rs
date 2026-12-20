@@ -1545,6 +1545,9 @@ impl GatewaySlotCredRuntime {
                 if let Some(ref e) = email {
                     codex.set("email", JsValue::String(e.clone()));
                 }
+                if resolved.completes(&account) {
+                    super::vm_codex::bind_disk_quota(rec, &mut codex, &resolved);
+                }
                 if let Some(ref a) = account_id {
                     codex.set("chatgpt_account_id", JsValue::String(a.clone()));
                 }
@@ -1697,10 +1700,14 @@ impl GatewaySlotCredRuntime {
             .clone()
             .or(id_claims.chatgpt_account_id)
             .or(access_claims.chatgpt_account_id);
-        if let TokenCommit::Refresh(request) = commit {
-            self.bind_account(vm_id, request, account_id.as_deref())
+        let binding = if let TokenCommit::Refresh(request) = commit {
+            let owner = self
+                .bind_account(vm_id, request, account_id.as_deref())
                 .await?;
-        }
+            owner.completes(request).then_some(owner)
+        } else {
+            None
+        };
         let plan_type = if id_claims.has_plan_type {
             id_claims.chatgpt_plan_type
         } else {
@@ -1947,6 +1954,9 @@ impl GatewaySlotCredRuntime {
                     if let Some(ref e) = email {
                         codex.set("email", JsValue::String(e.clone()));
                         rec.set("email", JsValue::String(e.clone()));
+                    }
+                    if let Some(owner) = &binding {
+                        super::vm_codex::bind_disk_quota(rec, &mut codex, owner);
                     }
                     if let Some(ref a) = account_id {
                         codex.set("chatgpt_account_id", JsValue::String(a.clone()));

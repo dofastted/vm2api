@@ -515,16 +515,61 @@ impl CodexSlotRuntimeRepo {
     where
         F: FnOnce(Option<CodexSlotRuntimeRecord>) -> Option<CodexSlotRuntimeRecord>,
     {
+        self.merge_locked(vm_id, grant, false, |held, _| merge(held))
+            .await
+    }
+
+    /// A queued passive observation can predate the authenticated binding. Resolve
+    /// it against the locked revision before merging even if no runtime row exists.
+    pub async fn merge_passive<F>(
+        &self,
+        vm_id: &str,
+        grant: &CodexGrant,
+        merge: F,
+    ) -> Result<Committed<Option<CodexSlotRuntimeRecord>>>
+    where
+        F: FnOnce(Option<CodexSlotRuntimeRecord>, &CodexGrant) -> Option<CodexSlotRuntimeRecord>,
+    {
+        self.merge_locked(vm_id, grant, true, merge).await
+    }
+
+    async fn merge_locked<F>(
+        &self,
+        vm_id: &str,
+        grant: &CodexGrant,
+        passive: bool,
+        merge: F,
+    ) -> Result<Committed<Option<CodexSlotRuntimeRecord>>>
+    where
+        F: FnOnce(Option<CodexSlotRuntimeRecord>, &CodexGrant) -> Option<CodexSlotRuntimeRecord>,
+    {
         let id = vm_id.trim();
         if id.is_empty() {
             return Ok(Committed::new(None, super::Invalidation::none()));
         }
         let mut c = self.store.db().write().await?;
         let tx = c.transaction().await?;
-        if !claim_codex_grant(&tx, id, grant).await? {
+        let owner = if claim_codex_grant(&tx, id, grant).await? {
+            Some(grant.clone())
+        } else if passive && let Some(version) = grant.version {
+            tx.query_opt(
+                "SELECT grant_account FROM codex_slot_revision WHERE vm_id=$1
+                AND grant_version=$2::text::numeric AND grant_account IS NOT NULL FOR UPDATE",
+                &[&id, &version.to_string()],
+            )
+            .await?
+            .map(|row| CodexGrant {
+                account_key: row.get::<_, String>(0).into(),
+                version: Some(version),
+            })
+            .filter(|g| g.completes(grant))
+        } else {
+            None
+        };
+        let Some(owner) = owner else {
             tx.rollback().await?;
             return Ok(Committed::new(None, super::Invalidation::none()));
-        }
+        };
         let row = tx
             .query_opt(
                 "SELECT vm_id, chatgpt_account_id, email, plan_type, chatgpt_plan_type, \
@@ -538,7 +583,7 @@ impl CodexSlotRuntimeRepo {
             .await?;
         let held = row.as_ref().map(decode_row);
         let mut revision = row_revision(held.as_ref());
-        let Some(mut next) = merge(held) else {
+        let Some(mut next) = merge(held, &owner) else {
             tx.rollback().await?;
             return Ok(Committed::new(None, super::Invalidation::none()));
         };
@@ -554,7 +599,7 @@ impl CodexSlotRuntimeRepo {
             revision = high.get::<_, i64>(0) as u64;
         }
         set_row_revision(&mut next, revision.saturating_add(1));
-        stamp_grant(&mut next, grant);
+        stamp_grant(&mut next, &owner);
         let saved = write_row(&tx, UPSERT_LOCKED_SQL, &next, || self.store.now_iso()).await?;
         tx.commit().await?;
         Ok(committed(Some(saved), &["codex_slot_runtime"]))
