@@ -2012,6 +2012,28 @@ describe('VM table first-column resize and Gemini presentation', () => {
     )
     expect(blockHtml).toContain('每日新会话上限')
     expect(blockHtml).toContain('>12/50</span>')
+    expect(blockHtml).not.toContain('每小时新会话')
+
+    const hourlyVm: Vm = {
+      ...baseVm,
+      daily_sessions: {
+        ...baseVm.daily_sessions!,
+        hourly_active: true,
+        hourly_used: 3,
+        hourly_limit: 3,
+        hourly_remaining: 0,
+        hourly_blocked: true,
+        hourly_release_at_ms: Date.now() + 600_000,
+      },
+    }
+    const hourlyHtml = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <VmSchedulingBlock vm={hourlyVm} />
+      </QueryClientProvider>
+    )
+    expect(hourlyHtml).toContain('每小时新会话')
+    expect(hourlyHtml).toContain('>3/3</span>')
+    expect(hourlyHtml).toContain('>12/50</span>')
 
     // Per-VM override stays active even when global daily_session_gate.enabled is false
     const perVmActiveWhileGlobalOff: Vm = {

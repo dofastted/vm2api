@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { Fragment, useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
 import { SlidersHorizontal } from 'lucide-react'
@@ -414,7 +414,7 @@ export function VmSchedulingBlock({
                 : dailyInfo
                   ? ' · 全局闸门未启用'
                   : ''
-              return (
+              const tile = (
                 <Tile
                   key={key}
                   label={label}
@@ -426,6 +426,27 @@ export function VmSchedulingBlock({
                       : `跟随全局${tzHint}`
                   }
                 />
+              )
+              if (!daily?.hourly_active) return tile
+              return (
+                <Fragment key={key}>
+                  {tile}
+                  <Tile
+                    label='每小时新会话'
+                    value={
+                      <span
+                        className={
+                          daily.hourly_blocked
+                            ? 'text-[color:var(--status-caution)]'
+                            : undefined
+                        }
+                      >
+                        {daily.hourly_used ?? 0}/{daily.hourly_limit}
+                      </span>
+                    }
+                    title='滚动 60 分钟内新建会话数（含在途），跟随全局等级上限'
+                  />
+                </Fragment>
               )
             })}
       </div>

@@ -832,15 +832,20 @@ function restrictionTone(vm: Vm | undefined): StatusTone | null {
     const reason = String(
       vm.restriction_reason || vm.availability?.reason || reasons[0] || ''
     )
-    // 只拦新会话（每日新会话上限 / 会话占位已满 / 窗口已满 / 临近闸线）：已入座会话照常在跑。
+    // 只拦新会话（每日 / 每小时新会话上限 / 会话占位已满 / 窗口已满 / 临近闸线）：已入座会话照常在跑。
     if (
       vm.restriction_scope === 'new_session' ||
       reasons.includes('new_sessions_blocked')
     ) {
-      if (/daily_session/.test(reason)) {
+      if (/daily_session|hourly_session/.test(reason)) {
         return {
           key: 'daily_session',
-          text: restrictionLabel(vm, '今日新会话上限'),
+          text: restrictionLabel(
+            vm,
+            /hourly_session/.test(reason)
+              ? '近 1 小时新会话上限'
+              : '今日新会话上限'
+          ),
           cls: 'caution',
         }
       }

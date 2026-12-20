@@ -1180,6 +1180,22 @@ describe('custom quota window restriction labels (#1744)', () => {
       cls: 'caution',
     })
   })
+
+  it('maps hourly_session_limit new_session restriction to its own label', () => {
+    const hourly = liveVm({
+      schedule_state: 'restricted',
+      restriction_scope: 'new_session',
+      restriction_reason: 'hourly_session_limit',
+      restrict_reasons: ['new_sessions_blocked'],
+      availability: undefined,
+    })
+    expect(poolStatus(hourly)).toMatchObject({
+      key: 'daily_session',
+      text: '近 1 小时新会话上限',
+      cls: 'caution',
+    })
+    expect(isRestrictedSchedule(hourly)).toBe(true)
+  })
 })
 
 describe('vmRunning', () => {

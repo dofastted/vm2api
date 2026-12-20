@@ -910,6 +910,7 @@ pub fn anthropic_quota_policy(routing: &Value, daily_gate_override: Option<&Valu
                 "enabled": is_true(gate.get("enabled")),
                 "reset_timezone": gate.get("reset_timezone").cloned().unwrap_or(s("UTC")),
                 "tier_limits": gate.get("tier_limits").cloned().unwrap_or(json!({})),
+                "hourly_tier_limits": gate.get("hourly_tier_limits").cloned().unwrap_or(json!({})),
             },
         },
     })

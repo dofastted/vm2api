@@ -1209,9 +1209,13 @@ pub fn build_daily_sessions_map(
             acc_key.as_str()
         };
         let (used, pending) = engine.daily_session_counts(lookup_key, &node_key, reset_tz, now_u64);
-        if let Some(view) = vm2_panel::handlers::slots::view::build_daily_session_view(
+        if let Some(mut view) = vm2_panel::handlers::slots::view::build_daily_session_view(
             vm, routing, used, pending, now_f,
         ) {
+            let (h_used, h_release) = engine.hourly_session_counts(lookup_key, now_u64);
+            vm2_panel::handlers::slots::view::attach_hourly_session_view(
+                &mut view, vm, routing, h_used, h_release,
+            );
             out.insert(id.to_owned(), view);
         }
     }

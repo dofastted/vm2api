@@ -335,6 +335,9 @@ pub struct AnthropicDailySessionGatePolicy {
     /// Tier key (`default`, `pro`, `max_5x`, `max_20x`, `team`, `enterprise`) -> daily new session limit (`0` = unlimited).
     #[serde(default)]
     pub tier_limits: BTreeMap<CompactString, u32>,
+    /// Tier key -> new sessions allowed per rolling 60-minute window (`0` / absent = unlimited).
+    #[serde(default)]
+    pub hourly_tier_limits: BTreeMap<CompactString, u32>,
 }
 
 impl Default for AnthropicDailySessionGatePolicy {
@@ -343,6 +346,7 @@ impl Default for AnthropicDailySessionGatePolicy {
             enabled: false,
             reset_timezone: default_utc_timezone(),
             tier_limits: BTreeMap::new(),
+            hourly_tier_limits: BTreeMap::new(),
         }
     }
 }
