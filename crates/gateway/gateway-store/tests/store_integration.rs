@@ -3744,8 +3744,12 @@ async fn daily_session_creations_persist_drain_load_and_prune() {
         daily_session_creations: vec![row_old.clone(), row_recent.clone(), row_recent.clone()],
         ..Default::default()
     };
-    assert_eq!(store.persist_drain_batch(&batch).await.unwrap(), 3);
-    assert_eq!(store.persist_drain_batch(&batch).await.unwrap(), 3);
+    // Both transactions settle three inputs. Deduplication and ON CONFLICT
+    // DO NOTHING must not be counted as physical inserts.
+    for expected in [(2, 0, 1), (0, 0, 3)] {
+        let result = store.persist_drain_outcome(&batch).await.unwrap();
+        assert_eq!((result.written, result.rejected, result.no_op), expected);
+    }
 
     let all = store.load_daily_session_creations(0).await.unwrap();
     assert_eq!(all, vec![row_old, row_recent.clone()]);

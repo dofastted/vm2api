@@ -56,6 +56,15 @@ pub enum ProxyIdLookup {
     Unavailable,
 }
 
+/// Terminal dispositions for one committed drain. Rejections retire stale
+/// grants, while duplicates and unmatched deletes require no further work.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrainOutcome {
+    pub written: usize,
+    pub rejected: usize,
+    pub no_op: usize,
+}
+
 /// Dual-engine persistence layer for scheduler sticky bindings, node penalties,
 /// reset watermarks, pricing settings, and cluster direct-link targets.
 pub struct SchedulerPersistenceStore {
@@ -433,6 +442,13 @@ impl SchedulerPersistenceStore {
     /// `penalty_deletes`, `sticky_reset_watermarks`, `daily_session_creations`,
     /// `credential_health_upserts`, `credential_health_deletes`) atomically to PostgreSQL 18.
     pub async fn persist_drain_batch(&self, batch: &DrainResponse) -> Result<usize, StoreError> {
+        Ok(self.persist_drain_outcome(batch).await?.written)
+    }
+
+    pub async fn persist_drain_outcome(
+        &self,
+        batch: &DrainResponse,
+    ) -> Result<DrainOutcome, StoreError> {
         let total = batch.sticky_upserts.len()
             + batch.sticky_deletes.len()
             + batch.penalty_upserts.len()
@@ -442,8 +458,11 @@ impl SchedulerPersistenceStore {
             + batch.credential_health_upserts.len()
             + batch.credential_health_deletes.len();
         if total == 0 {
-            return Ok(0);
+            return Ok(DrainOutcome::default());
         }
+
+        let mut written = 0_u64;
+        let mut rejected = 0;
 
         // Deduplicate by primary key (last-write-wins) to prevent PG SQLSTATE 21000 on UNNEST.
         let mut sticky_map: HashMap<
@@ -621,7 +640,7 @@ impl SchedulerPersistenceStore {
                         .map(|s| s.generation.max(1) as i64)
                         .collect();
 
-                    tx.execute(
+                    written += tx.execute(
                         "INSERT INTO scheduler_sticky_bindings (
                             scope_kind, pool_id, model_family, identity_id, node_type, node_id, machine_id,
                             stood_in, bound_at_ms, last_seen_ms, expires_at_ms, hits, generation
@@ -677,18 +696,19 @@ impl SchedulerPersistenceStore {
                         .iter()
                         .map(|d| d.identity_id.to_string())
                         .collect();
-                    tx.execute(
-                        "DELETE FROM scheduler_sticky_bindings AS t
+                    written += tx
+                        .execute(
+                            "DELETE FROM scheduler_sticky_bindings AS t
                          USING UNNEST($1::text[], $2::text[], $3::text[], $4::text[])
                            AS d(scope_kind, pool_id, model_family, identity_id)
                          WHERE t.scope_kind = d.scope_kind
                            AND t.pool_id = d.pool_id
                            AND t.model_family = d.model_family
                            AND t.identity_id = d.identity_id",
-                        &[&scope_kinds, &pool_ids, &model_families, &identity_ids],
-                    )
-                    .await
-                    .map_err(|e| StoreError::Database(e.to_string()))?;
+                            &[&scope_kinds, &pool_ids, &model_families, &identity_ids],
+                        )
+                        .await
+                        .map_err(|e| StoreError::Database(e.to_string()))?;
                 }
 
                 // Keep all identities until the slot lock is held. A stale key in one
@@ -758,8 +778,9 @@ impl SchedulerPersistenceStore {
                         }
                     }
                 }
-                let resolve = |id: &str, grant: &mut scheduler_proto::CodexGrant| {
+                let mut resolve = |id: &str, grant: &mut scheduler_proto::CodexGrant| {
                     if accepted.get(id) != Some(grant) {
+                        rejected += 1;
                         return false;
                     }
                     if let Some(owner) = completed.get(id) {
@@ -835,7 +856,7 @@ impl SchedulerPersistenceStore {
                         .map_err(|_| {
                             StoreError::Database("cannot encode Codex penalty grant".into())
                         })?;
-                    tx.execute(
+                    written += tx.execute(
                         "INSERT INTO scheduler_node_penalties (
                             node_type, node_id, model_scope, reason, cooldown_until_ms, ladder_step, updated_at,codex_grant,codex_penalty
                          )
@@ -876,7 +897,7 @@ impl SchedulerPersistenceStore {
                         .iter()
                         .map(|d| serde_json::json!(d.3).to_string())
                         .collect();
-                    tx.execute(
+                    written += tx.execute(
                         "DELETE FROM scheduler_node_penalties AS t
                          USING UNNEST($1::text[], $2::text[], $3::text[], $4::text[])
                            AS d(node_type, node_id, model_scope, grant_json)
@@ -905,7 +926,7 @@ impl SchedulerPersistenceStore {
                     let existing = parse_and_filter_watermarks(existing_val.as_ref(), now_ms);
                     let merged = merge_reset_watermarks(&existing, &watermarks, now_ms);
                     let encoded = serde_json::to_string(&merged)?;
-                    tx.execute(
+                    written += tx.execute(
                         "INSERT INTO settings (key, value, updated_at) VALUES ($1, $2, $3)
                          ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at",
                         &[&RESET_WATERMARKS_SETTING_KEY, &encoded, &now_iso],
@@ -948,7 +969,7 @@ impl SchedulerPersistenceStore {
                             .iter()
                             .map(|d| d.created_at_ms as i64)
                             .collect();
-                        tx.execute(
+                        written += tx.execute(
                             "INSERT INTO vm_daily_session_creations (
                                 platform, account_key, day_key, session_id, vm_id, created_at
                              )
@@ -1050,7 +1071,7 @@ impl SchedulerPersistenceStore {
                                 .map_err(|_| {
                                     StoreError::Database("cannot encode Codex health grant".into())
                                 })?;
-                            tx.execute(
+                            written += tx.execute(
                                 "INSERT INTO scheduler_credential_health_states (
                                     node_type, node_id, axis, scope_kind, scope_id, channel, code,
                                     source, observed_at_ms, until_ms, confirm_deadline_ms, history_json, updated_at, codex_grant
@@ -1113,7 +1134,7 @@ impl SchedulerPersistenceStore {
                                 .iter()
                                 .map(|h| serde_json::json!(h.codex_grant).to_string())
                                 .collect();
-                            tx.execute(
+                            written += tx.execute(
                                 "DELETE FROM scheduler_credential_health_states AS t
                                  USING UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[])
                                    AS d(node_type, node_id, axis, scope_kind, scope_id, grant_json)
@@ -1137,10 +1158,18 @@ impl SchedulerPersistenceStore {
                     }
                 }
 
+                let written = written as usize;
+                let no_op = total.checked_sub(written + rejected).ok_or_else(|| {
+                    StoreError::Database("drain affected more rows than submitted".into())
+                })?;
                 tx.commit()
                     .await
                     .map_err(|e| StoreError::Database(e.to_string()))?;
-                Ok(total)
+                Ok(DrainOutcome {
+                    written,
+                    rejected,
+                    no_op,
+                })
             }
         }
     }

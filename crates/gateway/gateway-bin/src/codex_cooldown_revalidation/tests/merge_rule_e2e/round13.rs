@@ -458,3 +458,52 @@ async fn review4722_upgrade() {
     }
     reset_fixture(&pg).await;
 }
+
+#[tokio::test]
+#[ignore = "isolated PG18"]
+async fn review4722_ack() {
+    use crate::handover::drain_and_persist_scheduler_state;
+    let _guard = PG_SLOT.lock().await;
+    let pg = fresh_database(CLOCK_T0 + 4).await.unwrap();
+    for same_generation in [true, false] {
+        let store = persistence(&pg).await;
+        let x = versioned("", 1);
+        replace(&pg, &x).await;
+        let engine = boot_standby(&x, None, CLOCK_T0).0;
+        round12::observe_revocation(&engine, &x);
+        let owner = if same_generation {
+            versioned("fake-a", 1)
+        } else {
+            versioned("fake-b", 2)
+        };
+        if same_generation {
+            assert!(
+                pg.codex_slot_runtime()
+                    .bind_refresh_account("vm-test", &quota_grant(&owner))
+                    .await
+                    .unwrap()
+            );
+        } else {
+            replace(&pg, &owner).await;
+        }
+        rotate(&engine, &owner, None, CLOCK_T0 + 1);
+        let n = drain_and_persist_scheduler_state(&engine, Some(&store), "fake-ack").await;
+        assert_eq!(n, usize::from(same_generation));
+        assert!(health_batch(&engine).credential_health_upserts.is_empty());
+        assert_eq!(
+            drain_and_persist_scheduler_state(&engine, Some(&store), "fake-empty").await,
+            0
+        );
+        restore(&store, &owner, CLOCK_T0 + 3, false, same_generation).await;
+        let batch = scheduler_proto::DrainResponse {
+            penalty_deletes: vec![scheduler_proto::PenaltyDeleteKeyDto {
+                node_key: NODE_KEY.into(),
+                model_scope: "*".into(),
+                codex_grant: quota_grant(&owner),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(store.persist_drain_batch(&batch).await.unwrap(), 0);
+    }
+    reset_fixture(&pg).await;
+}

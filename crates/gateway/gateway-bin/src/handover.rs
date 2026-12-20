@@ -165,28 +165,37 @@ pub async fn drain_and_persist_scheduler_state(
         }
 
         if let Some(st) = store {
-            match st.persist_drain_batch(&drained).await {
-                Ok(n) => {
-                    total_persisted += n;
-                    if let Some(batch_id) = drained.batch_id {
-                        let _ = engine.drain_persistence(DrainRequest {
+            match st.persist_drain_outcome(&drained).await {
+                Ok(outcome) => {
+                    total_persisted += outcome.written;
+                    // Retire only a fully accounted transaction. The ring checks
+                    // each marker revision, preserving concurrent replacements.
+                    if outcome.written + outcome.rejected + outcome.no_op != batch_items {
+                        warn!(
+                            context,
+                            batch_items,
+                            ?outcome,
+                            "incomplete drain outcome; keeping markers"
+                        );
+                        break;
+                    }
+                    if let Some(batch_id) = drained.batch_id
+                        && let Err(error) = engine.drain_persistence(DrainRequest {
                             max_items: 0,
                             ack_batch_id: Some(batch_id),
                             ack_only: true,
-                        });
+                        })
+                    {
+                        warn!(context, %error, ?outcome, "committed drain could not be acknowledged");
+                        break;
                     }
                     info!(
                         context,
-                        persisted = n,
-                        sticky_upserts = drained.sticky_upserts.len(),
-                        sticky_deletes = drained.sticky_deletes.len(),
-                        penalty_upserts = drained.penalty_upserts.len(),
-                        penalty_deletes = drained.penalty_deletes.len(),
-                        health_upserts = drained.credential_health_upserts.len(),
-                        health_deletes = drained.credential_health_deletes.len(),
-                        reset_watermarks = drained.sticky_reset_watermarks.len(),
+                        persisted = outcome.written,
+                        rejected = outcome.rejected,
+                        no_op = outcome.no_op,
                         remaining = drained.remaining,
-                        "persisted DirtyDeltaRing batch to DB"
+                        "settled DirtyDeltaRing batch"
                     );
                 }
                 Err(e) => {
