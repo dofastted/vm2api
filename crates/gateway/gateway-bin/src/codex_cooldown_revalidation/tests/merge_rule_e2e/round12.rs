@@ -430,3 +430,70 @@ async fn audit_clear4720_default() {
     let _guard = PG_SLOT.lock().await;
     stale_clear(false, false).await;
 }
+
+pub(super) async fn upgrade_health() {
+    let t = CLOCK_T0;
+    let pg = fresh_database(t + 3).await.unwrap();
+    let _ = persistence(&pg).await;
+    let a = versioned("fake-a", 1);
+    replace(&pg, &a).await;
+    let schema = format!("fake_upgrade_{}", uuid::Uuid::new_v4().simple());
+    let url = std::env::var("QUOTA_TEST_DATABASE_URL").unwrap();
+    let sep = if url.contains('?') { '&' } else { '?' };
+    let url = format!("{url}{sep}options=-csearch_path%3D{schema}%2Cpublic");
+    let pool = gateway_store::build_pg_pool(&url, 2).unwrap();
+    let c = pool.get().await.unwrap();
+    c.batch_execute(&format!("CREATE SCHEMA {schema}"))
+        .await
+        .unwrap();
+    c.batch_execute(include_str!(
+        "../../../../../../../migrations/034_credential_health_states.sql"
+    ))
+    .await
+    .unwrap();
+    let parent = boot_standby(&a, None, t).0;
+    revoke(round10::acquire(&parent).await, Some("oauth_revoked"));
+    let health = health_batch(&parent).credential_health_upserts.remove(0);
+    assert_eq!(health.code, "credential_revoked");
+    let legacy = "INSERT INTO scheduler_credential_health_states(node_type,node_id,axis,scope_kind,scope_id,channel,code,source,observed_at_ms,updated_at)
+        VALUES ('codex_vm','vm-test','credential','account','','codex_kernel','credential_revoked','inference',1800000000000,'2026-12-20T00:00:00Z')
+        ON CONFLICT(node_type,node_id,axis,scope_kind,scope_id) DO UPDATE SET code=EXCLUDED.code";
+    c.batch_execute(legacy).await.unwrap();
+    assert_eq!(c.query_one("SELECT count(*) FROM pg_attribute WHERE attrelid='scheduler_credential_health_states'::regclass AND attname='codex_grant'",&[]).await.unwrap().get::<_,i64>(0),0);
+    c.batch_execute(include_str!(
+        "../../../../../../../migrations/048_codex_health_grant.sql"
+    ))
+    .await
+    .unwrap();
+    let store =
+        gateway_store::SchedulerPersistenceStore::new(gateway_store::StoreDatabase::Postgres(pool));
+    let mut results = Vec::new();
+    for offset in [1, 2] {
+        let cold = boot_standby(&a, None, t + offset).0;
+        let penalties = store
+            .load_penalties_for_topology(t + offset, |key| cold.config_snapshot().codex_grant(key))
+            .await
+            .unwrap();
+        assert!(penalties.is_empty());
+        let rows = store
+            .load_credential_health_states(t + offset)
+            .await
+            .unwrap();
+        let n = cold.hydrate_credential_health_states(&rows);
+        control_plane_tick(&cold, &a, None);
+        results.push((rows.len(), n, live_node(&cold).schedulable));
+        c.batch_execute(legacy).await.unwrap();
+    }
+    c.batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .await
+        .unwrap();
+    reset_fixture(&pg).await;
+    assert_eq!(results, vec![(1, 1, false); 2]);
+}
+
+#[tokio::test]
+#[ignore = "isolated PG18"]
+async fn audit_upgrade_4720() {
+    let _guard = PG_SLOT.lock().await;
+    upgrade_health().await;
+}

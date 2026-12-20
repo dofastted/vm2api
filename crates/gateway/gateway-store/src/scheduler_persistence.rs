@@ -136,8 +136,8 @@ impl SchedulerPersistenceStore {
         }
     }
 
-    /// A seven-column penalty belongs to the first topology observed at upgrade.
-    /// Once a generation has been claimed, never attach a late legacy write to it.
+    /// Bootstrap and promotion both run this fence before loading health. Include
+    /// health-only slots: a pre-048 revocation may be their only admission guard.
     pub async fn load_penalties_for_topology(
         &self,
         now_ms: u64,
@@ -151,11 +151,8 @@ impl SchedulerPersistenceStore {
                 && let Some(grant) = grant_for(&p.node_key)
                 && !grant.is_empty()
             {
-                legacy.insert(p.node_id.as_str(), grant);
+                legacy.insert(p.node_id.to_string(), grant);
             }
-        }
-        if legacy.is_empty() {
-            return Ok(rows);
         }
         let StoreDatabase::Postgres(pool) = &self.db;
         let mut client = pool
@@ -163,6 +160,21 @@ impl SchedulerPersistenceStore {
             .await
             .map_err(|e| StoreError::Database(e.to_string()))?;
         let db_error = |e: tokio_postgres::Error| StoreError::Database(e.to_string());
+        let health = match client.query("SELECT DISTINCT node_id FROM scheduler_credential_health_states
+            WHERE node_type='codex_vm' AND codex_grant IS NULL AND NOT (axis='capacity' AND until_ms <= $1)", &[&(now_ms as i64)]).await {
+            Ok(rows) => rows,
+            Err(e) if is_pg_missing_table(&e) => Vec::new(),
+            Err(e) => return Err(db_error(e)),
+        };
+        for row in &health {
+            let id: String = row.get(0);
+            if let Some(grant) = grant_for(&format!("codex_vm:{id}")).filter(|g| !g.is_empty()) {
+                legacy.insert(id, grant);
+            }
+        }
+        if legacy.is_empty() {
+            return Ok(rows);
+        }
         for (id, grant) in legacy {
             let tx = client.transaction().await.map_err(db_error)?;
             tx.query_one(
@@ -175,16 +187,26 @@ impl SchedulerPersistenceStore {
                 "SELECT 1 FROM codex_slot_revision WHERE vm_id=$1 AND grant_version IS NOT NULL FOR UPDATE",
                 &[&id],
             ).await.map_err(db_error)?.is_some();
-            if !claimed
-                && crate::codex_grant::claim_codex_grant(&tx, id, &grant)
-                    .await
-                    .map_err(db_error)?
+            if crate::codex_grant::claim_codex_grant(&tx, &id, &grant)
+                .await
+                .map_err(db_error)?
             {
-                tx.execute("UPDATE scheduler_node_penalties SET codex_grant=$2,
+                if !health.is_empty() {
+                    tx.execute(
+                        "UPDATE scheduler_credential_health_states SET codex_grant=$2
+                        WHERE node_type='codex_vm' AND node_id=$1 AND codex_grant IS NULL",
+                        &[&id, &serde_json::json!(grant).to_string()],
+                    )
+                    .await
+                    .map_err(db_error)?;
+                }
+                if !claimed {
+                    tx.execute("UPDATE scheduler_node_penalties SET codex_grant=$2,
                     codex_penalty=jsonb_build_object('reason',reason,'cooldown_until_ms',cooldown_until_ms,
                         'ladder_step',ladder_step,'updated_at',updated_at)
                     WHERE node_type='codex_vm' AND node_id=$1 AND codex_grant IS NULL",
                     &[&id,&serde_json::json!(grant).to_string()]).await.map_err(db_error)?;
+                }
             }
             tx.commit().await.map_err(db_error)?;
         }
