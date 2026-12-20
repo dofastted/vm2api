@@ -740,6 +740,22 @@ async fn remove(
     let Some(id) = decode_last_segment(&meta.path) else {
         return crate::response::internal_error();
     };
+    // Reject missing and in-use pools before revoking any live bindings.
+    // delete_if_unused repeats both checks under the pool reference lock.
+    let repo = deps.store.vm_pools();
+    match repo.get(&id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return delete_rejected("vm_pool_not_found", None),
+        Err(e) => return fail(&PoolErr::from(e), "delete_failed"),
+    }
+    match repo.count_keys(&id).await {
+        Ok(0) => {}
+        Ok(keys) => return delete_rejected("vm_pool_in_use", Some(keys)),
+        Err(e) => return fail(&PoolErr::from(e), "delete_failed"),
+    }
+    if let Err(response) = super::scheduler_pools::revoke_pool(&deps, &id).await {
+        return response;
+    }
     let hook_id = id.clone();
     let hook = tx_hook(move |tx, _out: &DeleteOutcome| {
         let id = hook_id.clone();
@@ -749,39 +765,37 @@ async fn remove(
                 .map_err(|e| map_scheduler_sync_constraint(e, true))
         })
     });
-    let result = deps
-        .store
-        .vm_pools()
-        .delete_if_unused(&id, Some(&hook))
-        .await;
+    let result = repo.delete_if_unused(&id, Some(&hook)).await;
     match result {
         Ok(committed) => {
             let outcome = committed.publish(deps.store.cache().as_ref());
             if !outcome.ok {
-                let code = outcome.error.clone().unwrap_or_default();
-                let message = if code == "vm_pool_in_use" {
-                    "仍有密钥绑定该账号池"
-                } else {
-                    "账号池不存在"
-                };
-                let mut err = Map::new();
-                err.insert("message".into(), json!(message));
-                err.insert("code".into(), json!(code));
-                if let Some(k) = outcome.keys {
-                    err.insert("keys".into(), json!(k));
-                }
-                return json(
-                    vm_pool_http_status(&code),
-                    &json!({ "ok": false, "error": Value::Object(err) }),
+                return delete_rejected(
+                    outcome.error.as_deref().unwrap_or("delete_failed"),
+                    outcome.keys,
                 );
             }
-            let revoked = super::scheduler_pools::revoke_pool(&deps, &id).await;
             deps.scheduler.config_changed("panel_vm_pool_delete");
-            if let Err(response) = revoked {
-                return response;
-            }
             json(StatusCode::OK, &json!({ "ok": true, "deleted": id }))
         }
         Err(e) => fail(&PoolErr::from(e), "delete_failed"),
     }
+}
+
+fn delete_rejected(code: &str, keys: Option<i64>) -> Response {
+    let message = if code == "vm_pool_in_use" {
+        "仍有密钥绑定该账号池"
+    } else {
+        "账号池不存在"
+    };
+    let mut err = Map::new();
+    err.insert("message".into(), json!(message));
+    err.insert("code".into(), json!(code));
+    if let Some(k) = keys {
+        err.insert("keys".into(), json!(k));
+    }
+    json(
+        vm_pool_http_status(code),
+        &json!({ "ok": false, "error": Value::Object(err) }),
+    )
 }

@@ -229,6 +229,17 @@ async fn pool_delete(
             } }),
         );
     }
+    if let Some(target) = &migrate
+        && (target == &id || !db!(pool_exists(&deps, target).await))
+    {
+        return pool_failure(
+            &StoreError::rejected("invalid_migrate_target", "迁移目标分组池不存在或无效"),
+            "delete_pool_failed",
+        );
+    }
+    if let Err(response) = revoke_pool(&deps, &id).await {
+        return response;
+    }
     let deleted = match repo.force_remove(&id, migrate.as_deref()).await {
         Ok(c) => c.publish(deps.store.cache().as_ref()),
         Err(e) => return pool_failure(&e, "delete_pool_failed"),
@@ -246,11 +257,7 @@ async fn pool_delete(
         "api_keys",
         "vm_pools",
     ]);
-    let revoked = revoke_pool(&deps, &id).await;
     deps.scheduler.config_changed("panel_pool_delete");
-    if let Err(response) = revoked {
-        return response;
-    }
     json(
         StatusCode::OK,
         &json!({ "ok": true, "deleted": deleted, "id": id }),
@@ -592,6 +599,18 @@ async fn sticky_delete(
 }
 
 pub(super) async fn revoke_pool(deps: &P7Deps, id: &str) -> Result<usize, Response> {
+    // Check protected bindings before touching live seats. Both delete transactions
+    // recheck under lock. Release the shared PG connection before the P7 flush.
+    let check = async {
+        let mut conn = deps.store.db().write().await?;
+        let tx = conn.transaction().await?;
+        vm2_store::repos::scheduler_pools::check_image_pool_delete(&tx, id).await?;
+        tx.commit().await?;
+        Ok::<_, StoreError>(())
+    };
+    check
+        .await
+        .map_err(|e| pool_failure(&e, "delete_pool_failed"))?;
     revoke(
         deps,
         StickyQuery {
