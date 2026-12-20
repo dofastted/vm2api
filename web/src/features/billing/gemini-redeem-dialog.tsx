@@ -61,6 +61,10 @@ function isDisplayableRedeemError(code?: string) {
   )
 }
 
+function startHostTracking(id?: string | null) {
+  return { id, lastId: id, changes: 0 }
+}
+
 export function GeminiRedeemDialog({
   mode = 'legacy_release',
   triggerVisible = true,
@@ -100,9 +104,23 @@ export function GeminiRedeemDialog({
   const [confirmRebuild, setConfirmRebuild] = useState(false)
   const [rebuildError, setRebuildError] = useState<string | null>(null)
   const [rebuildNotice, setRebuildNotice] = useState<string>()
-  const [requestHost, setRequestHost] = useState({ id: hostId, changed: false })
-  const hostChanged = requestHost.changed || requestHost.id !== hostId
-  const originalHost = requestHost.id || success?.hostId || '（ID 未提供）'
+  const [requestHost, setRequestHost] = useState(startHostTracking(hostId))
+  const changes = requestHost.changes + Number(requestHost.lastId !== hostId)
+  const hostChanged = changes > 0
+  const originalHost = requestHost.id || '（ID 未提供）'
+  let successMessage = success?.message
+  if (success && (hostChanged || hostId)) {
+    // 重建后的兑换回执可能比库存更早拿到新 ID。库存追上回执后才能显示名额。
+    const resultHost = success.hostId || requestHost.id
+    const matches = resultHost === hostId
+    const label = !matches && resultHost === requestHost.id ? '原宿主' : '宿主'
+    const receipt = `兑换已成功。该结果属于${label} ${resultHost || '（ID 未提供）'}。`
+    if (!matches || changes > 1) {
+      successMessage = `${receipt}请在「管理宿主订阅」查看当前宿主的状态和剩余名额。`
+    } else if (hostChanged) {
+      successMessage = `${receipt}${success.message}`
+    }
+  }
   const error = hostChanged ? null : redeemError
   let notice = rebuildNotice
   if (hostChanged && !rebuilding) {
@@ -133,11 +151,11 @@ export function GeminiRedeemDialog({
     if (success) done.current?.focus()
   }, [success])
   useEffect(() => {
-    // 保留发起时的 ID。切回原 ID 也不能让旧结果重新代表当前库存。
-    if (!requestHost.changed && requestHost.id !== hostId) {
-      setRequestHost({ ...requestHost, changed: true })
+    // 区分库存首次追上重建后的宿主与多次切换后重新出现的相同 ID。
+    if (requestHost.lastId !== hostId) {
+      setRequestHost({ ...requestHost, lastId: hostId, changes })
     }
-  }, [hostId, requestHost])
+  }, [hostId, requestHost, changes])
   useEffect(() => {
     if (!hostChanged || rebuilding || !redeemError) return
     setConfirmRebuild(false)
@@ -156,7 +174,7 @@ export function GeminiRedeemDialog({
     )
       return
     rebuildingRef.current = true
-    setRequestHost({ id: hostId, changed: false })
+    setRequestHost(startHostTracking(hostId))
     const finish = begin?.('重建设备标识')
     setRebuilding(true)
     setRebuildError(null)
@@ -203,7 +221,7 @@ export function GeminiRedeemDialog({
     // 提交按钮即将禁用，详情内的只读输入仍能接住焦点，失败后可直接重试。
     if (begin) codeInput.current?.focus({ preventScroll: true })
     setPending(true)
-    setRequestHost({ id: hostId, changed: false })
+    setRequestHost(startHostTracking(hostId))
     setError(null)
     setRebuildError(null)
     setRebuildNotice(undefined)
@@ -229,7 +247,7 @@ export function GeminiRedeemDialog({
             : ''
         setCode('')
         setSuccess({
-          hostId: result.host_id,
+          hostId: result.host_id?.trim(),
           message: `CRAGGemini 宿主订阅已激活（授权额度 ${limitLabel}，可用授权名额 ${availableLabel}${stackedSuffix}）。请为需要的 Google OAuth 环境绑定授权名额。`,
         })
       } else {
@@ -329,9 +347,7 @@ export function GeminiRedeemDialog({
         {success ? (
           <>
             <p role='status' className='text-sm wrap-anywhere'>
-              {hostChanged
-                ? `兑换已成功。该结果属于原宿主 ${originalHost}。请在「管理宿主订阅」查看当前宿主的状态和剩余名额。`
-                : success.message}
+              {successMessage}
             </p>
             <DialogFooter>
               <DialogClose asChild>
