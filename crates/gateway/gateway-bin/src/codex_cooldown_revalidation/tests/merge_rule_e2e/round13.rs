@@ -1,5 +1,6 @@
 use super::*;
 use round10::{replace, reset_fixture, rotate, versioned};
+use round11::{health_batch, persistence, revoke};
 use vm2_schedcfg::codex::quota_grant;
 
 async fn can_acquire(engine: &SchedulerEngine) -> bool {
@@ -119,4 +120,145 @@ async fn review4722_pending() {
         }
     }
     pending(&pg, BindAt::BeforeSecondStream, 100, false).await;
+}
+
+const OLD_HEALTH: &str = "INSERT INTO scheduler_credential_health_states(node_type,node_id,axis,scope_kind,scope_id,channel,code,source,observed_at_ms,updated_at)
+    VALUES ('codex_vm','vm-test','credential','account','','codex_kernel','credential_revoked','inference',1800000000000,'2026-12-20T00:00:00Z')";
+
+async fn legacy(pg: &vm2_store::Store, p: bool, h: bool) {
+    let c = pg.db().write().await.unwrap();
+    if p {
+        c.batch_execute(round12::OLD_BAN).await.unwrap();
+    }
+    if h {
+        c.batch_execute(OLD_HEALTH).await.unwrap();
+    }
+}
+
+async fn restore(
+    store: &gateway_store::SchedulerPersistenceStore,
+    vm: &Value,
+    now: u64,
+    p: bool,
+    h: bool,
+) -> Arc<SchedulerEngine> {
+    let engine = boot_standby(vm, None, now).0;
+    let penalties = store
+        .load_penalties_for_topology(now, |key| engine.config_snapshot().codex_grant(key))
+        .await
+        .unwrap();
+    let health = store.load_credential_health_states(now).await.unwrap();
+    engine.hydrate_persisted_state(&[], &penalties, &[]);
+    let loaded = engine.hydrate_credential_health_states(&health);
+    control_plane_tick(&engine, vm, None);
+    check_guard(&engine, p, h).await;
+    let owner = quota_grant(vm);
+    assert_eq!(
+        penalties
+            .iter()
+            .filter(|row| row.codex_grant == owner)
+            .count(),
+        usize::from(p)
+    );
+    assert_eq!(
+        health.iter().filter(|row| row.codex_grant == owner).count(),
+        usize::from(h)
+    );
+    assert_eq!(loaded, usize::from(h));
+    engine
+}
+
+async fn check_guard(engine: &SchedulerEngine, p: bool, h: bool) {
+    let node = live_node(engine);
+    assert_eq!(
+        (
+            node.permanent_unschedulable,
+            node.schedulable,
+            can_acquire(engine).await
+        ),
+        (p, !h, !p && !h)
+    );
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum GuardAt {
+    Committed,
+    Delayed,
+    Restored,
+    BindFirst,
+}
+
+pub(super) async fn only_guard(pg: &vm2_store::Store, at: GuardAt, p: bool, h: bool) {
+    let store = persistence(pg).await;
+    let t = CLOCK_T0;
+    let x = versioned("", 1);
+    let a = versioned("fake-a", 1);
+    let (root, _files) = temp_vm_store("fake-only-guard");
+    write_vm(&root, &x);
+    let mut delayed = None;
+    let online = match at {
+        GuardAt::Committed | GuardAt::Delayed => {
+            replace(pg, &x).await;
+            let engine = boot_standby(&x, None, t).0;
+            revoke(round10::acquire(&engine).await, Some("oauth_revoked"));
+            let batch = health_batch(&engine);
+            if matches!(at, GuardAt::Committed) {
+                store.persist_drain_batch(&batch).await.unwrap();
+            } else {
+                delayed = Some(batch);
+            }
+            Some(engine)
+        }
+        GuardAt::Restored | GuardAt::BindFirst => {
+            legacy(pg, p, h).await;
+            if matches!(at, GuardAt::Restored) {
+                Some(restore(&store, &x, t, p, h).await)
+            } else {
+                None
+            }
+        }
+    };
+    assert!(
+        pg.codex_slot_runtime()
+            .bind_refresh_account("vm-test", &quota_grant(&a))
+            .await
+            .unwrap()
+    );
+    write_vm(&root, &a);
+    let disk = read_vm(&root, "vm-test");
+    std::fs::remove_dir_all(root).unwrap();
+    assert_eq!(disk, a);
+    if let Some(engine) = &online {
+        rotate(engine, &a, None, t + 1);
+        control_plane_tick(engine, &a, None);
+    }
+    if let Some(batch) = delayed {
+        store.persist_drain_batch(&batch).await.unwrap();
+    }
+    for offset in [3, 4] {
+        restore(&store, &disk, t + offset, p, h).await;
+    }
+    if let Some(engine) = online {
+        check_guard(&engine, p, h).await;
+    }
+    reset_fixture(pg).await;
+}
+
+#[tokio::test]
+#[ignore = "isolated PG18"]
+async fn review4722_only_guard() {
+    let _guard = PG_SLOT.lock().await;
+    let pg = fresh_database(CLOCK_T0 + 3).await.unwrap();
+    for at in [
+        GuardAt::Committed,
+        GuardAt::Delayed,
+        GuardAt::Restored,
+        GuardAt::BindFirst,
+    ] {
+        only_guard(&pg, at, true, true).await;
+    }
+    for at in [GuardAt::Restored, GuardAt::BindFirst] {
+        only_guard(&pg, at, false, true).await;
+        only_guard(&pg, at, true, false).await;
+    }
 }

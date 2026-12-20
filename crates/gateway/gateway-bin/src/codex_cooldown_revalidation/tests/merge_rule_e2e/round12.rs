@@ -459,7 +459,7 @@ async fn audit_clear4720_default() {
     stale_clear(None, false, false).await;
 }
 
-const OLD_BAN: &str = "INSERT INTO scheduler_node_penalties(node_type,node_id,model_scope,reason,cooldown_until_ms,ladder_step,updated_at)
+pub(super) const OLD_BAN: &str = "INSERT INTO scheduler_node_penalties(node_type,node_id,model_scope,reason,cooldown_until_ms,ladder_step,updated_at)
     VALUES ('codex_vm','vm-test','*','permanent_ban',4611686018427387903,0,'2026-12-20T00:00:00Z')";
 
 pub(super) async fn upgrade_health(db: Option<&vm2_store::Store>) {

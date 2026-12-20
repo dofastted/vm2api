@@ -33,8 +33,9 @@ pub async fn replace_codex_grant(
 
 /// Called under the revision fence, before a first writer can discard evidence
 /// of the old owner. Partial stores (including quota-only tools) may lack either
-/// scheduler table. Never modify a row which already has a grant.
-pub(crate) async fn adopt_legacy_state(
+/// scheduler table. Keep the original penalty snapshot when completing a
+/// versioned fallback, even if a legacy writer changed compatibility columns.
+pub async fn adopt_legacy_state(
     tx: &Transaction<'_>,
     id: &str,
     owner: &str,
@@ -45,9 +46,11 @@ pub(crate) async fn adopt_legacy_state(
     if tables.get::<_, bool>(0) {
         tx.execute(
             "UPDATE scheduler_node_penalties SET codex_grant=$2,
-            codex_penalty=jsonb_build_object('reason',reason,'cooldown_until_ms',cooldown_until_ms,
-                'ladder_step',ladder_step,'updated_at',updated_at)
-            WHERE node_type='codex_vm' AND node_id=$1 AND codex_grant IS NULL",
+            codex_penalty=COALESCE(codex_penalty,jsonb_build_object('reason',reason,'cooldown_until_ms',cooldown_until_ms,
+                'ladder_step',ladder_step,'updated_at',updated_at))
+            WHERE node_type='codex_vm' AND node_id=$1 AND (codex_grant IS NULL OR
+              (codex_grant::jsonb->>'version'=$2::text::jsonb->>'version'
+               AND codex_grant::jsonb->>'account_key' IN ('','codex_vm:' || node_id)))",
             &[&id, &owner],
         )
         .await?;
@@ -55,7 +58,9 @@ pub(crate) async fn adopt_legacy_state(
     if tables.get::<_, bool>(1) {
         tx.execute(
             "UPDATE scheduler_credential_health_states SET codex_grant=$2
-            WHERE node_type='codex_vm' AND node_id=$1 AND codex_grant IS NULL",
+            WHERE node_type='codex_vm' AND node_id=$1 AND (codex_grant IS NULL OR
+              (codex_grant::jsonb->>'version'=$2::text::jsonb->>'version'
+               AND codex_grant::jsonb->>'account_key' IN ('','codex_vm:' || node_id)))",
             &[&id, &owner],
         )
         .await?;

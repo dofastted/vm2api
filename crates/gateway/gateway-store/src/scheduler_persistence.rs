@@ -147,9 +147,9 @@ impl SchedulerPersistenceStore {
         let mut legacy = BTreeMap::new();
         for p in &rows {
             if p.node_type == NodeType::CodexVm
-                && p.codex_grant.is_empty()
                 && let Some(grant) = grant_for(&p.node_key)
                 && !grant.is_empty()
+                && (p.codex_grant.is_empty() || grant.completes(&p.codex_grant))
             {
                 legacy.insert(p.node_id.to_string(), grant);
             }
@@ -160,15 +160,23 @@ impl SchedulerPersistenceStore {
             .await
             .map_err(|e| StoreError::Database(e.to_string()))?;
         let db_error = |e: tokio_postgres::Error| StoreError::Database(e.to_string());
-        let health = match client.query("SELECT DISTINCT node_id FROM scheduler_credential_health_states
-            WHERE node_type='codex_vm' AND codex_grant IS NULL AND NOT (axis='capacity' AND until_ms <= $1)", &[&(now_ms as i64)]).await {
+        let health = match client.query("SELECT DISTINCT node_id,codex_grant FROM scheduler_credential_health_states
+            WHERE node_type='codex_vm' AND (codex_grant IS NULL OR codex_grant::jsonb->>'account_key' IN ('','codex_vm:' || node_id))
+            AND NOT (axis='capacity' AND until_ms <= $1)", &[&(now_ms as i64)]).await {
             Ok(rows) => rows,
             Err(e) if is_pg_missing_table(&e) => Vec::new(),
             Err(e) => return Err(db_error(e)),
         };
         for row in &health {
             let id: String = row.get(0);
-            if let Some(grant) = grant_for(&format!("codex_vm:{id}")).filter(|g| !g.is_empty()) {
+            let previous = row
+                .get::<_, Option<String>>(1)
+                .map(|s| serde_json::from_str(&s))
+                .transpose()
+                .map_err(|_| StoreError::Database("invalid Codex health grant".into()))?;
+            if let Some(grant) = grant_for(&format!("codex_vm:{id}")).filter(|g| !g.is_empty())
+                && previous.as_ref().is_none_or(|old| grant.completes(old))
+            {
                 legacy.insert(id, grant);
             }
         }
@@ -701,6 +709,7 @@ impl SchedulerPersistenceStore {
                         .insert((grant.version, grant.account_key.clone()), grant.clone());
                 }
                 let mut accepted = HashMap::new();
+                let mut completed = HashMap::new();
                 for (id, candidates) in grants {
                     // A higher generation retires all older ones. For a tie, prefer
                     // the identified account on first claim. A held revision always
@@ -715,20 +724,44 @@ impl SchedulerPersistenceStore {
                             accepted.insert(id, grant);
                             break;
                         }
+                        // A batch containing only pre-bind observations may arrive
+                        // after the CAS. An exact owner in a mixed batch wins first.
+                        if let Some(version) = grant.version
+                            && scheduler_proto::codex_quota::quota_account(&grant.account_key).is_none()
+                            && let Some(row) = tx.query_opt(
+                                "SELECT grant_account FROM codex_slot_revision WHERE vm_id=$1
+                                 AND grant_version=$2::text::numeric AND grant_account IS NOT NULL FOR UPDATE",
+                                &[&id, &version.to_string()],
+                            ).await.map_err(|e| StoreError::Database(e.to_string()))?
+                        {
+                            let mut owner = grant.clone();
+                            owner.account_key = row.get::<_, String>(0).into();
+                            if owner.completes(&grant) {
+                                completed.insert(id.clone(), owner);
+                                accepted.insert(id, grant);
+                                break;
+                            }
+                        }
                     }
                 }
-                penalty_upserts.retain(|p| {
-                    p.node_type != NodeType::CodexVm
-                        || accepted.get(p.node_id.as_str()) == Some(&p.codex_grant)
+                let resolve = |id: &str, grant: &mut scheduler_proto::CodexGrant| {
+                    if accepted.get(id) != Some(grant) {
+                        return false;
+                    }
+                    if let Some(owner) = completed.get(id) {
+                        grant.clone_from(owner);
+                    }
+                    true
+                };
+                penalty_upserts.retain_mut(|p| {
+                    p.node_type != NodeType::CodexVm || resolve(&p.node_id, &mut p.codex_grant)
                 });
-                penalty_deletes.retain(|d| d.0 != "codex_vm" || accepted.get(&d.1) == Some(&d.3));
-                health_upserts.retain(|h| {
-                    h.node_type != NodeType::CodexVm
-                        || accepted.get(h.node_id.as_str()) == Some(&h.codex_grant)
+                penalty_deletes.retain_mut(|d| d.0 != "codex_vm" || resolve(&d.1, &mut d.3));
+                health_upserts.retain_mut(|h| {
+                    h.node_type != NodeType::CodexVm || resolve(&h.node_id, &mut h.codex_grant)
                 });
-                health_deletes.retain(|h| {
-                    h.node_type != NodeType::CodexVm
-                        || accepted.get(h.node_id.as_str()) == Some(&h.codex_grant)
+                health_deletes.retain_mut(|h| {
+                    h.node_type != NodeType::CodexVm || resolve(&h.node_id, &mut h.codex_grant)
                 });
                 if !penalty_upserts.is_empty() {
                     let node_types: Vec<String> = penalty_upserts
