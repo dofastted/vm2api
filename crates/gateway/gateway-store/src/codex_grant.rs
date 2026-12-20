@@ -35,11 +35,7 @@ pub async fn replace_codex_grant(
 /// of the old owner. Partial stores (including quota-only tools) may lack either
 /// scheduler table. Keep the original penalty snapshot when completing a
 /// versioned fallback, even if a legacy writer changed compatibility columns.
-pub async fn adopt_legacy_state(
-    tx: &Transaction<'_>,
-    id: &str,
-    owner: &str,
-) -> Result<(), Error> {
+pub async fn adopt_legacy_state(tx: &Transaction<'_>, id: &str, owner: &str) -> Result<(), Error> {
     let tables = tx.query_one("SELECT
         EXISTS(SELECT FROM pg_attribute WHERE attrelid=to_regclass('scheduler_node_penalties') AND attname='codex_penalty' AND NOT attisdropped),
         EXISTS(SELECT FROM pg_attribute WHERE attrelid=to_regclass('scheduler_credential_health_states') AND attname='codex_grant' AND NOT attisdropped)", &[]).await?;
@@ -150,7 +146,8 @@ async fn claim(
     }
     // With no contradictory owner, the first observed topology takes over the
     // slot-level restriction. A real replacement retires the old grant instead.
-    let owner = previous.unwrap_or_else(|| serde_json::json!(grant).to_string());
+    let owner =
+        previous.unwrap_or_else(|| serde_json::json!(grant.clone().for_slot(id)).to_string());
     adopt_legacy_state(tx, id, &owner).await?;
     tx.execute(
         "INSERT INTO codex_slot_revision AS held(vm_id,last_deleted,grant_version,grant_account)

@@ -149,7 +149,7 @@ impl SchedulerPersistenceStore {
             if p.node_type == NodeType::CodexVm
                 && let Some(grant) = grant_for(&p.node_key)
                 && !grant.is_empty()
-                && (p.codex_grant.is_empty() || grant.completes(&p.codex_grant))
+                && (p.codex_grant.account_key.is_empty() || grant.completes(&p.codex_grant))
             {
                 legacy.insert(p.node_id.to_string(), grant);
             }
@@ -175,7 +175,11 @@ impl SchedulerPersistenceStore {
                 .transpose()
                 .map_err(|_| StoreError::Database("invalid Codex health grant".into()))?;
             if let Some(grant) = grant_for(&format!("codex_vm:{id}")).filter(|g| !g.is_empty())
-                && previous.as_ref().is_none_or(|old| grant.completes(old))
+                && previous
+                    .as_ref()
+                    .is_none_or(|old: &scheduler_proto::CodexGrant| {
+                        old.account_key.is_empty() || grant.completes(old)
+                    })
             {
                 legacy.insert(id, grant);
             }
@@ -193,7 +197,7 @@ impl SchedulerPersistenceStore {
                 crate::codex_grant::adopt_legacy_state(
                     &tx,
                     &id,
-                    &serde_json::json!(grant).to_string(),
+                    &serde_json::json!(grant.for_slot(&id)).to_string(),
                 )
                 .await
                 .map_err(db_error)?;
@@ -470,12 +474,13 @@ impl SchedulerPersistenceStore {
             };
             let mut normalized = p.clone();
             normalized.model_scope = CompactString::from(scope.as_str());
+            normalized.codex_grant = normalized.codex_grant.for_slot(&p.node_id);
             penalty_map.insert(
                 (
                     p.node_type,
                     p.node_id.to_string(),
                     scope,
-                    p.codex_grant.clone(),
+                    normalized.codex_grant.clone(),
                 ),
                 normalized,
             );
@@ -492,7 +497,12 @@ impl SchedulerPersistenceStore {
                 } else {
                     d.model_scope.to_string()
                 };
-                Some((nt.to_owned(), nid.to_owned(), scope, d.codex_grant.clone()))
+                Some((
+                    nt.to_owned(),
+                    nid.to_owned(),
+                    scope,
+                    d.codex_grant.clone().for_slot(nid),
+                ))
             })
             .collect();
 
@@ -512,6 +522,8 @@ impl SchedulerPersistenceStore {
         let daily_creations: Vec<DailySessionCreationDto> = daily_map.into_values().collect();
         let mut health_upsert_map = HashMap::with_capacity(batch.credential_health_upserts.len());
         for h in &batch.credential_health_upserts {
+            let mut h = h.clone();
+            h.codex_grant = h.codex_grant.for_slot(&h.node_id);
             health_upsert_map.insert(
                 (
                     h.node_type,
@@ -521,13 +533,15 @@ impl SchedulerPersistenceStore {
                     h.scope_id.to_string(),
                     h.codex_grant.clone(),
                 ),
-                h.clone(),
+                h,
             );
         }
         let mut health_upserts: Vec<PersistedCredentialHealthDto> =
             health_upsert_map.into_values().collect();
         let mut health_delete_map = HashMap::with_capacity(batch.credential_health_deletes.len());
         for d in &batch.credential_health_deletes {
+            let mut d = d.clone();
+            d.codex_grant = d.codex_grant.for_slot(&d.node_id);
             health_delete_map.insert(
                 (
                     d.node_type.as_str().to_owned(),
@@ -537,7 +551,7 @@ impl SchedulerPersistenceStore {
                     d.scope_id.to_string(),
                     d.codex_grant.clone(),
                 ),
-                d.clone(),
+                d,
             );
         }
         let mut health_deletes: Vec<CredentialHealthDeleteKeyDto> =

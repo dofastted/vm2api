@@ -436,7 +436,7 @@ impl LoadedCodexSlot {
         // Follow only the identity returned by this refresh. Reloading the slot
         // here could attribute the retry to a concurrent replacement.
         let requested = refresh_grant(&self.vm);
-        if requested.account_key.is_empty()
+        if scheduler_proto::codex_quota::quota_account(&requested.account_key).is_none()
             && let Some(account) = decode_openai_jwt_claims(&outcome.access_token)
                 .0
                 .or_else(|| decode_openai_jwt_claims(&outcome.id_token).0)
@@ -1836,10 +1836,11 @@ pub(crate) fn refresh_grant(vm: &Value) -> scheduler_proto::CodexGrant {
             .into(),
         version: vm2_schedcfg::codex::grant_version(vm),
     }
+    .for_slot(vm["id"].as_str().unwrap_or_default())
 }
 
 pub(crate) fn record_grant(rec: &JsObject) -> scheduler_proto::CodexGrant {
-    refresh_grant(&json!({"codex":rec.get("codex").map(to_serde)}))
+    refresh_grant(&json!({"id":rec.get("id").map(to_serde),"codex":rec.get("codex").map(to_serde)}))
 }
 
 /// Check ownership under the same record lock as the mutation. A skipped patch returns the

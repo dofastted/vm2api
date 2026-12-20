@@ -348,3 +348,48 @@ async fn review4722_recover() {
     recover(&pg, true).await;
     recover(&pg, false).await;
 }
+
+pub(super) async fn missing_id(pg: &vm2_store::Store, first: &str, p: bool, h: bool) {
+    let store = persistence(pg).await;
+    let x = versioned("", 1);
+    legacy(pg, p, h).await;
+    let mut grant = quota_grant(&x);
+    if first != "slot" {
+        grant.account_key.clear();
+    }
+    match first {
+        "clear" | "slot" => {
+            let _ = pg
+                .codex_slot_runtime()
+                .clear_refresh_error("vm-test", "2026-12-20T00:00:00Z", &grant)
+                .await
+                .unwrap()
+                .into_parts();
+        }
+        "replace" => {
+            let _ = pg
+                .codex_slot_runtime()
+                .replace_grant("vm-test", &grant)
+                .await
+                .unwrap()
+                .into_parts();
+        }
+        "restore" => (),
+        _ => unreachable!(),
+    }
+    for offset in [3, 4] {
+        restore(&store, &x, CLOCK_T0 + offset, p, h).await;
+    }
+    reset_fixture(pg).await;
+}
+
+#[tokio::test]
+#[ignore = "isolated PG18"]
+async fn review4722_null() {
+    let _guard = PG_SLOT.lock().await;
+    let pg = fresh_database(CLOCK_T0 + 4).await.unwrap();
+    for first in ["clear", "replace", "restore", "slot"] {
+        missing_id(&pg, first, true, true).await;
+        missing_id(&pg, first, false, true).await;
+    }
+}
