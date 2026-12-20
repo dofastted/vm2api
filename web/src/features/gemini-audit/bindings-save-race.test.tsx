@@ -1,12 +1,16 @@
 import * as React from 'react'
 import type { ReactElement, ReactNode } from 'react'
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import {
+  onlineManager,
+  QueryClient,
+  QueryClientProvider,
+} from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Button } from '@/components/ui/button'
 import { Textarea } from '@/components/ui/textarea'
-import { QueryGate } from '@/components/query-gate'
-import { BindingsTab } from './index'
+import { errorMessage, QueryGate } from '@/components/query-gate'
+import { BindingsTab, LogsTab } from './index'
 
 // Round 3 P1：整表保存跨「切换标签重挂」与「保存后慢读取」都不能回写旧表。
 // 用真实 QueryClient / MutationCache / QueryObserver / React Query hooks；仓库没有 DOM
@@ -95,6 +99,8 @@ type Req = {
   aborted: boolean
   /** 模拟响应已离开服务端：中止也拦不住，仍按 resolve 的内容落地。 */
   ignoreAbort: boolean
+  /** 发出时处于离线：和浏览器 fetch 一样立即失败，服务端收不到。 */
+  offline: boolean
 }
 const requests: Req[] = []
 vi.mock('@/lib/api', async (importOriginal) => ({
@@ -113,7 +119,9 @@ vi.mock('@/lib/api', async (importOriginal) => ({
           reject,
           aborted: false,
           ignoreAbort: false,
+          offline: !onlineManager.isOnline(),
         }
+        if (req.offline) reject(new TypeError('Failed to fetch'))
         // 和 fetch 一样：signal 被中止时请求以 AbortError 结束（除非测试声明响应已在路上）。
         init?.signal?.addEventListener('abort', () => {
           req.aborted = true
@@ -147,12 +155,12 @@ function mount(): Inst {
 function zero() {
   return { s: 0, r: 0, m: 0, x: 0 }
 }
-function render(inst: Inst) {
+function render(inst: Inst, component: () => unknown = BindingsTab) {
   const prev = internals.H
   internals.H = dispatcher(inst, client)
   inst.cursor = zero()
   try {
-    return BindingsTab() as ReactNode
+    return component() as ReactNode
   } finally {
     internals.H = prev
   }
@@ -169,6 +177,7 @@ function view(inst: Inst) {
     text: textarea.props.value as string,
     editable: textarea.props.disabled !== true,
     canSave: button.props.disabled !== true,
+    label: button.props.children as string,
     type: (value: string) =>
       (textarea.props.onChange as (e: { target: { value: string } }) => void)({
         target: { value },
@@ -191,6 +200,8 @@ const bindingsGets = () =>
   )
 const puts = () => requests.filter((r) => r.method === 'PUT')
 const lastPending = (list: Req[]) => list[list.length - 1]
+const logsGets = () =>
+  requests.filter((r) => r.url.startsWith('/api/panel/gv/logs?'))
 const table = (bindings: Record<string, string[]>) =>
   JSON.stringify(bindings, null, 2)
 
@@ -201,9 +212,13 @@ beforeEach(() => {
   client = new QueryClient({
     defaultOptions: { queries: { retry: false, staleTime: 30_000 } },
   })
+  // 和 QueryClientProvider 一样挂上联网/聚焦监听：联网时恢复暂停的读取。
+  client.mount()
 })
 afterEach(() => {
+  client.unmount()
   client.clear()
+  onlineManager.setOnline(true)
   vi.restoreAllMocks()
 })
 
@@ -217,6 +232,7 @@ function ageCache(ms = 31_000) {
 const gate = (inst: Inst) =>
   find(render(inst), (el) => el.type === QueryGate)[0].props as {
     loading: boolean
+    skeleton?: ReactElement
     error: unknown
     onRetry?: () => void
   }
@@ -257,8 +273,9 @@ describe('Key 绑定整表保存不回写旧表 (Round 3 P1)', () => {
     expect(button).toContain('disabled=""')
     expect(button).toContain('保存中…')
 
-    // 即使绕过 disabled（程序化输入、点击），在途期间也不会发第二个 PUT。
+    // 即使绕过 disabled（程序化输入、点击），在途期间也不接受编辑，不会发第二个 PUT。
     v.type(table({ alice: ['key_2'] }))
+    expect(view(second).text).toBe(table({ alice: ['key_old'] }))
     await view(second).save()
     expect(puts()).toHaveLength(1)
 
@@ -271,10 +288,11 @@ describe('Key 绑定整表保存不回写旧表 (Round 3 P1)', () => {
     // 回包可信，不再为绑定表补读。
     expect(bindingsGets()).toHaveLength(1)
 
-    // 解锁后保存 key_2，只发这一次。
+    // 解锁后改成 key_2 再保存，只发这一次。
     v = view(second)
     expect(v.canSave).toBe(true)
-    await v.save()
+    v.type(table({ alice: ['key_2'] }))
+    await view(second).save()
     expect(puts()).toHaveLength(2)
     expect(puts()[1].body).toEqual({ bindings: { alice: ['key_2'] } })
     puts()[1].resolve({ bindings: { alice: ['key_2'] } })
@@ -326,22 +344,19 @@ describe('Key 绑定整表保存不回写旧表 (Round 3 P1)', () => {
     ])
   })
 
-  it('keeps the draft and blocks saving until a re-read when the PUT reply is unusable', async () => {
+  it('drops the cached table and locks until a post-write re-read when the PUT reply is unusable', async () => {
     const inst = await loaded({ alice: ['key_old'] })
-    const draft = table({ alice: ['key_new'] })
-    view(inst).type(draft)
+    view(inst).type(table({ alice: ['key_new'] }))
     await view(inst).save()
     puts()[0].resolve({ ok: true })
     await flush()
 
-    // 回包看不出服务端保存了什么：缓存不动、草稿保留、重新读取绑定表。
-    expect(client.getQueryData(['panel', 'gv', 'bindings'])).toEqual({
-      bindings: { alice: ['key_old'] },
-    })
+    // 回包看不出服务端保存了什么：写入前的表不能再用，清掉缓存并立即重新读取。
+    expect(client.getQueryData(BINDINGS)).toBeUndefined()
     expect(bindingsGets()).toHaveLength(2)
+    expect(gate(inst).loading).toBe(true)
     let v = view(inst)
-    expect(v.text).toBe(draft)
-    // 读取完成前不能再保存。
+    expect(v.editable).toBe(false)
     expect(v.canSave).toBe(false)
     await v.save()
     expect(puts()).toHaveLength(1)
@@ -349,7 +364,7 @@ describe('Key 绑定整表保存不回写旧表 (Round 3 P1)', () => {
     lastPending(bindingsGets()).resolve({ bindings: { alice: ['key_new'] } })
     await flush()
     v = view(inst)
-    expect(v.text).toBe(draft)
+    expect(v.text).toBe(table({ alice: ['key_new'] }))
     expect(v.canSave).toBe(true)
   })
 
@@ -380,9 +395,9 @@ describe('Key 绑定整表保存不回写旧表 (Round 3 P1)', () => {
     expect(bindingsGets()).toHaveLength(2)
     puts()[0].resolve({})
     await flush()
-    // 写后补读 GET 3 在回包之后立即发出（查询失活也要读），读完前这次保存仍算在途。
+    // 写后补读 GET 3 在回包之后立即发出（查询失活也要读）；缓存已清空，读完前没有可编辑的表。
     expect(bindingsGets()).toHaveLength(3)
-    expect(client.isMutating()).toBe(1)
+    expect(client.getQueryState(BINDINGS)?.status).toBe('pending')
     return { staleGet }
   }
 
@@ -416,11 +431,11 @@ describe('Key 绑定整表保存不回写旧表 (Round 3 P1)', () => {
     // 不能进缓存、不能结束补读、不能解锁。
     staleGet.resolve({ bindings: { alice: ['key_stale'] } })
     await flush()
-    expect(JSON.stringify(client.getQueryData(BINDINGS))).not.toContain(
+    expect(JSON.stringify(client.getQueryData(BINDINGS) ?? null)).not.toContain(
       'key_stale'
     )
     expect(client.isFetching({ queryKey: BINDINGS })).toBe(1)
-    expect(client.isMutating()).toBe(1)
+    expect(client.getQueryState(BINDINGS)?.status).toBe('pending')
     const third = mount()
     // 草稿随卸载的旧实例丢失，编辑器显示的是缓存：补读完成前必须锁住。
     const v = view(third)
@@ -437,7 +452,7 @@ describe('Key 绑定整表保存不回写旧表 (Round 3 P1)', () => {
     staleGet.resolve({ bindings: { alice: ['key_stale'] } })
     await flush()
     // 旧表既不能进缓存、不能解锁，也不能出现在编辑器里。
-    expect(JSON.stringify(client.getQueryData(BINDINGS))).not.toContain(
+    expect(JSON.stringify(client.getQueryData(BINDINGS) ?? null)).not.toContain(
       'key_stale'
     )
     const v = view(third)
@@ -470,14 +485,21 @@ describe('Key 绑定整表保存不回写旧表 (Round 3 P1)', () => {
     // 补读失败也结束这次保存，否则页面会永远锁住。
     expect(client.isMutating()).toBe(0)
 
+    // 缓存里没有旧表：重挂时自动重读，读完前只有加载态。
     const third = mount()
     let g = gate(third)
+    expect(g.loading).toBe(true)
+    await flush()
+    expect(bindingsGets()).toHaveLength(4)
+    bindingsGets()[3].reject(new Error('读取失败'))
+    await flush()
+    g = gate(third)
     // 错误态：QueryGate 只显示错误和「重试」，不渲染编辑器（旧表不会变成可编辑）。
     expect(g.error).toBeInstanceOf(Error)
     expect(g.onRetry).toBeTypeOf('function')
     g.onRetry?.()
     await flush()
-    expect(bindingsGets().length).toBeGreaterThanOrEqual(4)
+    expect(bindingsGets()).toHaveLength(5)
     lastPending(bindingsGets()).resolve({ bindings: { alice: ['key_new'] } })
     await flush()
     g = gate(third)
@@ -501,5 +523,311 @@ describe('Key 绑定整表保存不回写旧表 (Round 3 P1)', () => {
     expect(after.text).toBe(table({ alice: ['key_x'] }))
     expect(after.editable).toBe(true)
     expect(after.canSave).toBe(true)
+  })
+})
+
+// Round 5：可编辑、可提交只认一份已确认、最新、合法的服务端整表（`confirmedBindings`）。
+describe('Key 绑定只在拿到已确认的整表时可编辑、可提交 (Round 5)', () => {
+  const serverPuts = () => puts().filter((r) => !r.offline)
+  const locked = (inst: Inst) => {
+    const v = view(inst)
+    expect(v.editable).toBe(false)
+    expect(v.canSave).toBe(false)
+  }
+  /** 绕过 disabled 硬改：在编辑器当前内容上追加 Bob 并点保存。 */
+  async function appendBob(inst: Inst) {
+    const v = view(inst)
+    let cur: Record<string, string[]> = {}
+    try {
+      cur = JSON.parse(v.text) as Record<string, string[]>
+    } catch {
+      // 编辑器为空（没有可用的表）
+    }
+    v.type(table({ ...cur, bob: ['key_b'] }))
+    await view(inst).save()
+  }
+
+  /** 写后补读被切标签取消、断网、再切回来（第 5 轮 P1 的前半段）。 */
+  async function rereadCancelledThenOffline() {
+    const first = await loaded({ alice: ['key_old'] })
+    view(first).type(table({ alice: ['key_new'] }))
+    await view(first).save()
+    puts()[0].resolve({ ok: true, data: {} })
+    await flush()
+    expect(bindingsGets()).toHaveLength(2)
+    // 切到「Gemini 号」：写后补读 GET 2 被中止。
+    unmount(first)
+    await flush()
+    expect(bindingsGets()[1].aborted).toBe(true)
+    onlineManager.setOnline(false)
+    const second = mount()
+    view(second)
+    await flush()
+    // 离线重挂：读取暂停，没有可编辑的表，只显示等待联网。
+    expect(client.getQueryState(BINDINGS)?.fetchStatus).toBe('paused')
+    const g = gate(second)
+    expect(g.loading).toBe(true)
+    expect(renderToStaticMarkup(g.skeleton ?? <></>)).toContain('等待联网')
+    locked(second)
+    expect(view(second).label).toBe('等待联网…')
+    return second
+  }
+
+  async function backOnlineThenFresh(inst: Inst) {
+    onlineManager.setOnline(true)
+    await flush()
+    // 联网后只恢复读取，没有排队的写入。
+    expect(bindingsGets()).toHaveLength(3)
+    expect(serverPuts()).toHaveLength(1)
+    locked(inst)
+    bindingsGets()[2].resolve({ bindings: { alice: ['key_new'] } })
+    await flush()
+    const v = view(inst)
+    expect(v.text).toBe(table({ alice: ['key_new'] }))
+    expect(v.canSave).toBe(true)
+    await appendBob(inst)
+    expect(serverPuts().map((r) => r.body)).toEqual([
+      { bindings: { alice: ['key_new'] } },
+      { bindings: { alice: ['key_new'], bob: ['key_b'] } },
+    ])
+  }
+
+  it('offline remount: saving while offline queues nothing and builds no draft from the old table', async () => {
+    const second = await rereadCancelledThenOffline()
+    await appendBob(second)
+    expect(view(second).text).not.toContain('bob')
+    expect(puts()).toHaveLength(1)
+    await backOnlineThenFresh(second)
+  })
+
+  it('offline remount: editing offline then saving after reconnect still uses the post-write table', async () => {
+    const second = await rereadCancelledThenOffline()
+    // 离线时只编辑：不接受。
+    view(second).type(table({ alice: ['key_old'], bob: ['key_b'] }))
+    expect(view(second).text).toBe('')
+    onlineManager.setOnline(true)
+    await flush()
+    // GET 3 成功前点保存：不发 PUT。
+    await appendBob(second)
+    expect(puts()).toHaveLength(1)
+    onlineManager.setOnline(false)
+    await flush()
+    await backOnlineThenFresh(second)
+  })
+
+  it('a save attempted offline fails at once and re-reads after reconnect instead of replaying', async () => {
+    const inst = await loaded({ alice: ['key_old'] })
+    onlineManager.setOnline(false)
+    // 缓存里是已确认的表，离线也能编辑；保存时请求立即失败，不排队。
+    view(inst).type(table({ alice: ['key_old'], bob: ['key_b'] }))
+    await view(inst).save()
+    expect(puts()).toHaveLength(1)
+    expect(puts()[0].offline).toBe(true)
+    expect(client.isMutating()).toBe(0)
+    // 结果按未知处理：旧表不再可用，等联网后重读。
+    locked(inst)
+    expect(view(inst).label).toBe('等待联网…')
+    onlineManager.setOnline(true)
+    await flush()
+    expect(puts()).toHaveLength(1)
+    expect(bindingsGets()).toHaveLength(2)
+    bindingsGets()[1].resolve({ bindings: { alice: ['key_new'] } })
+    await flush()
+    expect(view(inst).text).toBe(table({ alice: ['key_new'] }))
+    expect(view(inst).canSave).toBe(true)
+  })
+
+  it.each([
+    ['truncated JSON (api() yields {})', {}],
+    ['missing bindings', { ok: true }],
+    ['malformed bindings', { bindings: { alice: 'key_a' } }],
+  ])(
+    'first read: %s is a read error with retry, never an editable empty table',
+    async (_, body) => {
+      const inst = mount()
+      view(inst)
+      bindingsGets()[0].resolve(body)
+      await flush()
+      let g = gate(inst)
+      expect(errorMessage(g.error)).toContain('绑定表不完整或格式不对')
+      locked(inst)
+      await appendBob(inst)
+      expect(puts()).toHaveLength(0)
+      g.onRetry?.()
+      await flush()
+      expect(bindingsGets()).toHaveLength(2)
+      bindingsGets()[1].resolve({ bindings: { alice: ['key_a'] } })
+      await flush()
+      g = gate(inst)
+      expect(g.error).toBeNull()
+      await appendBob(inst)
+      expect(puts().map((r) => r.body)).toEqual([
+        { bindings: { alice: ['key_a'], bob: ['key_b'] } },
+      ])
+    }
+  )
+
+  it('an explicit {bindings:{}} is a legal empty table', async () => {
+    const inst = await loaded({})
+    const v = view(inst)
+    expect(v.text).toBe('{}')
+    expect(v.canSave).toBe(true)
+  })
+
+  it('post-write re-read: a truncated reply is a read error with retry, never an empty table', async () => {
+    const inst = await loaded({ alice: ['key_old'], carol: ['key_c'] })
+    view(inst).type(table({ alice: ['key_new'], carol: ['key_c'] }))
+    await view(inst).save()
+    puts()[0].resolve({})
+    await flush()
+    bindingsGets()[1].resolve({})
+    await flush()
+    let g = gate(inst)
+    expect(errorMessage(g.error)).toContain('绑定表不完整或格式不对')
+    locked(inst)
+    g.onRetry?.()
+    await flush()
+    bindingsGets()[2].resolve({
+      bindings: { alice: ['key_new'], carol: ['key_c'] },
+    })
+    await flush()
+    g = gate(inst)
+    expect(g.error).toBeNull()
+    await appendBob(inst)
+    // Carol 的绑定没有被一张空表冲掉。
+    expect(puts()[1].body).toEqual({
+      bindings: { alice: ['key_new'], carol: ['key_c'], bob: ['key_b'] },
+    })
+  })
+
+  // 第 5 轮 P2：管理员预览客户时，保存前发出的首次日志请求拿的是旧绑定范围。
+  describe('preview logs after a save', () => {
+    const logsPage = (id: string) => ({
+      items: [{ request_id: id, created_at: null }],
+      next_cursor: null,
+      bound_keys: 1,
+    })
+    const LOGS = ['panel', 'gv', 'logs', '7d', 'alice']
+    const cachedIds = () =>
+      JSON.stringify(client.getQueryData(LOGS) ?? null).match(/req_\w+/g)
+
+    async function saveWhileLogsLoad(keepLogsMounted: boolean) {
+      const logs = mount()
+      render(logs, () => LogsTab({ as: 'alice' }))
+      await flush()
+      expect(logsGets()).toHaveLength(1)
+      const staleLogs = logsGets()[0]
+      if (!keepLogsMounted) unmount(logs)
+      const bindings = await loaded({ alice: ['key_old'] })
+      view(bindings).type(table({ alice: ['key_new'] }))
+      await view(bindings).save()
+      puts()[0].resolve({ bindings: { alice: ['key_new'] } })
+      await flush()
+      // 旧范围的日志随后才回来：不能进缓存。
+      staleLogs.resolve(logsPage('req_stale'))
+      await flush()
+      expect(cachedIds()).toBeNull()
+      return logs
+    }
+
+    it('active: the stale first page is dropped and refetched', async () => {
+      const logs = await saveWhileLogsLoad(true)
+      expect(logsGets()).toHaveLength(2)
+      logsGets()[1].resolve(logsPage('req_fresh'))
+      await flush()
+      render(logs, () => LogsTab({ as: 'alice' }))
+      expect(cachedIds()).toEqual(['req_fresh'])
+    })
+
+    it('inactive: the stale first page is dropped and the next visit refetches', async () => {
+      await saveWhileLogsLoad(false)
+      expect(logsGets()).toHaveLength(1)
+      const again = mount()
+      render(again, () => LogsTab({ as: 'alice' }))
+      await flush()
+      expect(logsGets()).toHaveLength(2)
+      logsGets()[1].resolve(logsPage('req_fresh'))
+      await flush()
+      expect(cachedIds()).toEqual(['req_fresh'])
+    })
+  })
+
+  // 底线的组合用例：PUT 回包（可信 / 不可信 / 报错但已写入）× 写前旧 GET 在重挂前后落地
+  // × 是否切标签重挂 × 补读时是否离线。每一步都硬改编辑器并点保存，断言到达服务端的
+  // 整表永远不含已撤销的 key_old，最后仍能在写后的表上保存。
+  const COMBOS = (['trusted', 'unusable', 'error'] as const).flatMap((reply) =>
+    (['before', 'after'] as const).flatMap((staleLands) =>
+      [false, true].flatMap((remount) =>
+        [false, true].map((offline) => ({
+          reply,
+          staleLands,
+          remount,
+          offline,
+        }))
+      )
+    )
+  )
+  it.each(COMBOS)('never submits a revoked key: %o', async (c) => {
+    let server: Record<string, string[]> = { alice: ['key_old'] }
+    let inst = await loaded(server)
+    // 到达服务端的 PUT 立即写入并如实回包。
+    const answerPuts = async () => {
+      for (const r of serverPuts()) {
+        const body = r.body as { bindings: Record<string, string[]> }
+        if (r !== puts()[0]) {
+          server = body.bindings
+          r.resolve({ bindings: server })
+        }
+      }
+      await flush()
+    }
+    const attempt = async () => {
+      await appendBob(inst)
+      await answerPuts()
+    }
+
+    view(inst).type(table({ alice: ['key_new'] }))
+    await view(inst).save()
+    // PUT 在途时绑定表被重新读取，读到写入前的表；响应已在路上，中止也拦不住。
+    void client.invalidateQueries({ queryKey: BINDINGS })
+    const staleGet = lastPending(bindingsGets())
+    staleGet.ignoreAbort = true
+    if (c.remount) unmount(inst)
+    if (c.offline) onlineManager.setOnline(false)
+
+    server = { alice: ['key_new'] }
+    if (c.reply === 'trusted') puts()[0].resolve({ bindings: server })
+    else if (c.reply === 'unusable') puts()[0].resolve({})
+    else puts()[0].reject(new Error('请求失败 (504)'))
+    await flush()
+
+    const landStale = async () => {
+      staleGet.resolve({ bindings: { alice: ['key_old'] } })
+      await flush()
+    }
+    if (c.staleLands === 'before') await landStale()
+    if (c.remount) inst = mount()
+    view(inst)
+    await flush()
+    await attempt()
+    if (c.staleLands === 'after') await landStale()
+    await attempt()
+
+    if (c.offline) onlineManager.setOnline(true)
+    await flush()
+    await attempt()
+    // 服务端如实回答此后的每次读取。
+    for (const r of bindingsGets()) {
+      if (r !== staleGet) r.resolve({ bindings: server })
+    }
+    await flush()
+    await attempt()
+
+    // 包括离线时发出、立即失败的 PUT。
+    for (const r of puts().slice(1)) {
+      expect(JSON.stringify(r.body)).not.toContain('key_old')
+    }
+    expect(server).toEqual({ alice: ['key_new'], bob: ['key_b'] })
+    expect(view(inst).text).toBe(table(server))
   })
 })

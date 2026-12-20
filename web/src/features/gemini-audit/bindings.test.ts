@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest'
 import {
   MAX_BINDINGS_BODY_BYTES,
   bindingsBodyBytes,
+  confirmedBindings,
   diffSavedBindings,
   findDuplicateTopLevelKey,
   parseBindingsDraft,
@@ -156,6 +157,32 @@ describe('diffSavedBindings (P1-4)', () => {
     expect(diffSavedBindings({ alice: ['k1'] }, undefined)).toEqual([
       '客户「alice」没有被保存',
     ])
+  })
+})
+
+describe('confirmedBindings (Round 5)', () => {
+  const ok = {
+    status: 'success',
+    fetchStatus: 'idle',
+    data: { bindings: { alice: ['k1'] } },
+  }
+  it('returns the table only for an idle, successful, well-formed read with no save in flight', () => {
+    expect(confirmedBindings(ok, false)).toEqual({ alice: ['k1'] })
+    expect(confirmedBindings({ ...ok, data: { bindings: {} } }, false)).toEqual(
+      {}
+    )
+  })
+  it.each([
+    ['a save in flight', ok, true],
+    ['a fetch in flight', { ...ok, fetchStatus: 'fetching' }, false],
+    ['a fetch paused offline', { ...ok, fetchStatus: 'paused' }, false],
+    ['an error', { ...ok, status: 'error' }, false],
+    ['no data yet', { status: 'pending', fetchStatus: 'idle' }, false],
+    ['no cache entry', undefined, false],
+    ['missing bindings', { ...ok, data: {} }, false],
+    ['malformed bindings', { ...ok, data: { bindings: { a: 'k' } } }, false],
+  ])('is null with %s', (_, state, saving) => {
+    expect(confirmedBindings(state, saving)).toBeNull()
   })
 })
 

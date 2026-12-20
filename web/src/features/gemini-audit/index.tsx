@@ -1,5 +1,8 @@
 import { useState } from 'react'
 import {
+  type QueryClient,
+  type QueryFilters,
+  queryOptions,
   useInfiniteQuery,
   useIsMutating,
   useMutation,
@@ -32,6 +35,7 @@ import { QueryGate } from '@/components/query-gate'
 import { meQueryOptions } from '@/features/auth/queries'
 import {
   bindingsRequestBody,
+  confirmedBindings,
   diffSavedBindings,
   parseBindingsDraft,
   savedBindingsOf,
@@ -668,77 +672,122 @@ const BINDINGS_KEY = ['panel', 'gv', 'bindings'] as const
  */
 const BINDINGS_SAVE_KEY = ['panel', 'gv', 'bindings', 'save'] as const
 
+/**
+ * 读绑定整表。`api()` 会把读不全的正文（HTTP 200 但 JSON 被截断）变成 `{}`，缺了
+ * `bindings` 也照样算成功；这样的空表一旦可编辑，下一次整表保存就会删掉其他客户的绑定。
+ * 所以在这里校验形状，不合法就当读取失败，页面只给「重试」。显式的 `{bindings: {}}` 是合法空表。
+ */
+async function fetchBindings(signal: AbortSignal) {
+  const res = await api<{ bindings?: unknown }>('/api/panel/gv/bindings', {
+    signal,
+  })
+  const bindings = savedBindingsOf(res?.bindings)
+  if (!bindings) {
+    throw new Error(
+      '读到的绑定表不完整或格式不对；为免覆盖其他客户的绑定，暂不能编辑，请重试'
+    )
+  }
+  return { bindings }
+}
+
+const bindingsQuery = queryOptions({
+  queryKey: BINDINGS_KEY,
+  // 消费 signal：最后一个观察者卸载（切走标签）时取消在途读取。
+  queryFn: ({ signal }) => fetchBindings(signal),
+})
+
+/**
+ * 绑定保存后（不论结果）刷新绑定表以外的 gv 查询。请求记录、调度过程、统计在管理员「预览为」
+ * 客户时按该客户的绑定取数，保存前发出的读取拿的是旧范围：先取消再失效，否则首次加载时失效
+ * 会复用那个在途请求、失活查询的旧结果也照样落地，旧数据进了新鲜缓存。绑定表由保存流程处理。
+ */
+async function refreshAfterBindingsSave(qc: QueryClient) {
+  const filters: QueryFilters = {
+    queryKey: ['panel', 'gv'],
+    predicate: (query) => query.queryKey[2] !== 'bindings',
+  }
+  await qc.cancelQueries(filters)
+  await qc.invalidateQueries(filters)
+}
+
 export function BindingsTab() {
   const qc = useQueryClient()
-  const q = useQuery({
-    queryKey: BINDINGS_KEY,
-    // 消费 signal：最后一个观察者卸载（切走标签）时取消在途读取，旧表不会再落进缓存。
-    queryFn: ({ signal }) =>
-      api<{ bindings: Record<string, string[]> }>('/api/panel/gv/bindings', {
-        signal,
-      }),
-  })
-  const [draft, setDraft] = useState<string | null>(null)
+  const q = useQuery(bindingsQuery)
+  // 跨重挂共享：任何一次整表 PUT 在途都算保存中。
+  const saving = useIsMutating({ mutationKey: BINDINGS_SAVE_KEY }) > 0
+  // 唯一的「可编辑、可提交」判定（见 `confirmedBindings`）；不满足时只能等待或重试。
+  const confirmed = confirmedBindings(q, saving)
+  // 读取因离线暂停：只能等联网。
+  const waitingForNetwork = q.fetchStatus === 'paused'
+  const table = q.data ? JSON.stringify(q.data.bindings, null, 2) : ''
+  // 草稿记着它是在哪张表上改的：缓存换成另一张表（保存、重新读取），草稿随之作废。
+  const [draft, setDraft] = useState<{ text: string; base: string } | null>(
+    null
+  )
   const [draftError, setDraftError] = useState<string | null>(null)
   const [saveIssues, setSaveIssues] = useState<string[]>([])
-  const text = draft ?? JSON.stringify(q.data?.bindings || {}, null, 2)
-  // 跨重挂共享：任何一次整表 PUT 在途都锁住编辑和保存。
-  const saving = useIsMutating({ mutationKey: BINDINGS_SAVE_KEY }) > 0
-  // 正在从服务端重新读取：保存要等读完；没有草稿时编辑器显示的是旧缓存，也不能编辑。
-  const refreshing = q.isFetching
+  const draftStale = draft !== null && draft.base !== table
+  const text = draft && !draftStale ? draft.text : table
+  // 草稿作废且与现在的表不同：提示用户核对（结果相同就不打扰）。
+  const draftDropped = draftStale && draft.text !== table
+  // 输入和提交在事件发生时按缓存现状同步复核：渲染之后开始了读取或保存、或缓存换了一张表，
+  // 都不接受这次操作（随后的渲染会给出新状态）。
+  const confirmedNow = () => {
+    const state = qc.getQueryState(BINDINGS_KEY)
+    const busy = qc.isMutating({ mutationKey: BINDINGS_SAVE_KEY }) > 0
+    return state?.data === q.data && confirmedBindings(state, busy) !== null
+  }
+  // 保存结束（成功回包也好、失败也好）时决定缓存里放什么；组件已卸载时照样执行。
+  // 这一步做完之前保存仍算在途，判定不会满足。
+  const settle = async (saved: Bindings | null) => {
+    // 先丢掉写入前就发出、可能还在途的读取，旧表不能在写入之后落进缓存。
+    await qc.cancelQueries({ queryKey: BINDINGS_KEY, exact: true })
+    if (saved) {
+      qc.setQueryData(BINDINGS_KEY, { bindings: saved })
+      setDraft(null)
+      return
+    }
+    // 不知道服务端现在存的是哪张表：清空缓存（连同在途读取）并立即重新读取。此后只有写入之后
+    // 才发出的读取能让判定重新满足；离线时这次读取暂停，页面显示等待联网。读回的表与草稿
+    // 所基于的表相同（这次没写进去）时草稿保留，否则作废。
+    void qc.resetQueries({ queryKey: BINDINGS_KEY, exact: true })
+    void qc.prefetchQuery(bindingsQuery)
+  }
   const save = useMutation({
     mutationKey: BINDINGS_SAVE_KEY,
-    mutationFn: ({ bindings }: { bindings: Bindings; text: string }) =>
+    // 不排队到联网后再写：排队期间缓存里的表可能已经过时。
+    networkMode: 'always',
+    mutationFn: ({ bindings }: { bindings: Bindings }) =>
       api<{ bindings?: unknown }>('/api/panel/gv/bindings', {
         method: 'PUT',
         body: bindingsRequestBody(bindings),
       }),
-    // 组件已卸载时这里照样执行：缓存更新只依赖 QueryClient，不依赖组件状态。
-    // 整个回调结束前这次保存仍算在途（`saving`），编辑和保存都锁着。
     onSuccess: async (res, submitted) => {
-      // 不管回包能不能用，先丢掉 PUT 之前发出、可能还在途的读取（含标签已卸载、
-      // 查询已失活的情况），旧表不能在写入之后落进缓存或被当成补读结果。
-      await qc.cancelQueries({ queryKey: BINDINGS_KEY, exact: true })
-      // 后端会静默规整/丢弃不合约的项再整表覆盖：核对它实际收下的内容。
-      const issues = diffSavedBindings(submitted.bindings, res?.bindings)
       const saved = savedBindingsOf(res?.bindings)
-      if (saved) qc.setQueryData(BINDINGS_KEY, { bindings: saved })
-      setSaveIssues(issues)
-      if (saved) {
-        // 缓存已是服务端实际保存的整表，再清掉与提交时相同的草稿；保存期间又改过的保留。
-        setDraft((cur) => (cur === submitted.text ? null : cur))
-        if (issues.length) {
-          toast.warning('已保存，但服务端收下的内容与提交不一致')
-        } else toast.success('已保存')
-      } else {
-        // 回包无法识别：保留草稿，重新读取完成前不开放保存。
-        toast.warning('保存结果无法确认，已保留草稿并重新读取')
-      }
-      // 绑定表以外的 gv 查询照常失效；不等它们读完，免得保存锁被拖长。
-      void qc.invalidateQueries({
-        queryKey: ['panel', 'gv'],
-        predicate: (query) => query.queryKey[2] !== 'bindings',
-      })
+      await settle(saved)
       if (!saved) {
-        // 回包不可信：绑定表必须在写入之后重新读一次。标签已卸载时查询是失活的，
-        // 默认的失效不会重读，所以用 `refetchType: 'all'`；等读完才结束这次保存、解锁。
-        // 读取失败时查询进入错误态，页面只显示错误和「重试」，不显示可编辑的旧表。
-        await qc.invalidateQueries({
-          queryKey: BINDINGS_KEY,
-          exact: true,
-          refetchType: 'all',
-        })
+        setSaveIssues([])
+        toast.warning('保存结果无法确认，正在重新读取绑定，请核对')
+        return
       }
+      // 后端会静默规整/丢弃不合约的项再整表覆盖：核对它实际收下的内容。
+      const issues = diffSavedBindings(submitted.bindings, saved)
+      setSaveIssues(issues)
+      if (issues.length) {
+        toast.warning('已保存，但服务端收下的内容与提交不一致')
+      } else toast.success('已保存')
     },
-    onError: (e: Error) => toast.error(e.message),
+    // 失败也可能已经写入（如网关超时）：同样按结果未知处理。
+    onError: async (e: Error) => {
+      await settle(null)
+      setSaveIssues([])
+      toast.error(`保存出错：${e.message}；正在重新读取绑定，请核对`)
+    },
+    // 独立流程，不等它完成，免得保存锁被拖长。
+    onSettled: () => void refreshAfterBindingsSave(qc),
   })
   const submit = () => {
-    if (
-      qc.isMutating({ mutationKey: BINDINGS_SAVE_KEY }) > 0 ||
-      qc.isFetching({ queryKey: BINDINGS_KEY }) > 0
-    ) {
-      return
-    }
+    if (!confirmedNow()) return
     const parsed = parseBindingsDraft(text)
     if (!parsed.ok) {
       setDraftError(parsed.error)
@@ -746,11 +795,19 @@ export function BindingsTab() {
     }
     setDraftError(null)
     setSaveIssues([])
-    save.mutate({ bindings: parsed.bindings, text })
+    save.mutate({ bindings: parsed.bindings })
   }
   return (
     <QueryGate
-      loading={q.isLoading}
+      // 没有可用的表（首读、保存结果未知后的重读）时不渲染编辑器；离线时说明在等网络。
+      loading={q.status === 'pending'}
+      skeleton={
+        waitingForNetwork ? (
+          <p role='status' className='text-sm text-muted-foreground'>
+            等待联网…读到服务端的绑定表之前不能编辑。
+          </p>
+        ) : undefined
+      }
       error={q.error}
       onRetry={() => void q.refetch()}
     >
@@ -762,17 +819,21 @@ export function BindingsTab() {
         <Textarea
           className='min-h-48 font-mono text-xs'
           value={text}
-          // 保存中锁定输入，避免慢回包把期间的修改冲掉；重新读取时没有草稿也锁定，
-          // 不能在旧缓存上改出一份旧表。
-          disabled={saving || (draft == null && refreshing)}
-          aria-busy={saving || refreshing || undefined}
+          disabled={!confirmed}
+          aria-busy={!confirmed || undefined}
           aria-invalid={draftError ? true : undefined}
           aria-describedby={draftError ? 'gv-bindings-error' : undefined}
           onChange={(e) => {
-            setDraft(e.target.value)
+            if (!confirmedNow()) return
+            setDraft({ text: e.target.value, base: table })
             setDraftError(null)
           }}
         />
+        {draftDropped ? (
+          <p role='status' className='text-sm text-muted-foreground'>
+            编辑器已换成服务端当前的绑定表，之前的草稿已作废，请核对后再编辑。
+          </p>
+        ) : null}
         {draftError ? (
           <p
             id='gv-bindings-error'
@@ -797,8 +858,14 @@ export function BindingsTab() {
             </ul>
           </div>
         ) : null}
-        <Button disabled={saving || refreshing} onClick={submit}>
-          {saving ? '保存中…' : refreshing ? '读取中…' : '保存'}
+        <Button disabled={!confirmed} onClick={submit}>
+          {saving
+            ? '保存中…'
+            : waitingForNetwork
+              ? '等待联网…'
+              : confirmed
+                ? '保存'
+                : '读取中…'}
         </Button>
       </div>
     </QueryGate>

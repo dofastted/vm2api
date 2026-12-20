@@ -169,6 +169,31 @@ export function savedBindingsOf(saved: unknown): Bindings | null {
   return out
 }
 
+/** 绑定查询的缓存状态：`useQuery` 的结果和 `qc.getQueryState()` 都满足。 */
+export type BindingsQueryState =
+  { status: string; fetchStatus: string; data?: unknown } | undefined
+
+/**
+ * 绑定表「可编辑、可提交」的唯一判定，渲染、输入、提交共用。满足时返回那份整表，
+ * 否则 null（只能等待或重试）：
+ * - 查询状态为 success，且数据是合法整表（读取时已校验，这里再校验一次）；
+ * - 没有在途读取：`fetching` 与 `paused`（离线等待）都不行；
+ * - 没有在途保存。
+ * 「本次保存之后已读到写后数据」由保存流程在保存结束前落实：回包可信时先取消在途读取再把
+ * 回包写进缓存；否则清空缓存（连同在途读取）再重新读取，能让本判定重新满足的只有写后才
+ * 发出的读取。
+ */
+export function confirmedBindings(
+  state: BindingsQueryState,
+  saving: boolean
+): Bindings | null {
+  if (saving || state?.status !== 'success' || state.fetchStatus !== 'idle') {
+    return null
+  }
+  const data = state.data
+  return savedBindingsOf(isPlainObject(data) ? data.bindings : undefined)
+}
+
 /**
  * 比对提交的绑定与服务端返回的 `bindings`。返回差异说明，空数组表示完全一致
  * （Key 顺序不计）。

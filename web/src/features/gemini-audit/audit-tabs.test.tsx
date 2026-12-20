@@ -52,10 +52,19 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
       setQueryData: vi.fn(),
       isMutating: () => (h.pending ? 1 : 0),
       isFetching: () => 0,
+      prefetchQuery: vi.fn(async () => {}),
+      resetQueries: vi.fn(async () => {}),
+      getQueryState: (key: readonly unknown[]) => ({
+        status: 'success',
+        fetchStatus: 'idle',
+        data: h.queryData[String(key[2])],
+      }),
     }),
     useIsMutating: () => (h.pending ? 1 : 0),
     useQuery: (opts: { queryKey: readonly unknown[] }) => ({
       data: h.queryData[String(opts.queryKey[2])],
+      status: 'success',
+      fetchStatus: 'idle',
       isLoading: false,
       isFetching: false,
       error: null,
@@ -110,7 +119,8 @@ function renderFn<P>(C: (p: P) => ReactNode, props: P) {
 
 beforeEach(() => {
   h.states = []
-  h.queryData = {}
+  // 已读到的绑定表（合法空表）；可编辑判定要求有一份已确认的整表。
+  h.queryData = { bindings: { bindings: {} } }
   h.pending = false
   apiMock.mockReset()
   toast.success.mockReset()
@@ -278,19 +288,18 @@ describe('BindingsTab slow save (Round 2 P2-6)', () => {
     expect(saveBtn[0].props.disabled).toBe(true)
   })
 
-  it('never reverts an edit made while a delayed PUT is in flight', async () => {
+  it('refuses edits made while a PUT is in flight and shows the saved table', async () => {
     type('{"alice":["key_1"]}')
     clickSave()
     const { mutate, options } = h.mutations[0]
     const vars = mutate.mock.calls[0][0]
-    expect(vars).toEqual({
-      bindings: { alice: ['key_1'] },
-      text: '{"alice":["key_1"]}',
-    })
-    // 即使绕过 disabled（如程序化输入），保存期间的修改也不能被回包冲掉。
+    expect(vars).toEqual({ bindings: { alice: ['key_1'] } })
+    // 即使绕过 disabled（如程序化输入），保存期间的修改也不接受：它基于的表马上就过时了。
     h.pending = true
     type('{"alice":["key_2"]}')
+    expect(textarea().props.value).toBe('{"alice":["key_1"]}')
     h.pending = false
+    h.queryData.bindings = { bindings: { alice: ['key_1'] } }
     h.active = true
     h.cursor = 0
     try {
@@ -298,7 +307,9 @@ describe('BindingsTab slow save (Round 2 P2-6)', () => {
     } finally {
       h.active = false
     }
-    expect(textarea().props.value).toBe('{"alice":["key_2"]}')
+    expect(textarea().props.value).toBe(
+      JSON.stringify({ alice: ['key_1'] }, null, 2)
+    )
     expect(mutate).toHaveBeenCalledTimes(1)
   })
 
