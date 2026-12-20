@@ -39,6 +39,7 @@ import { ClaudeLogin } from '@/features/vm/claude-login'
 import { CodexCredentialPanel } from '@/features/vm/codex-credential-panel'
 import { ConvertOauthToSetupButton } from '@/features/vm/convert-oauth-button'
 import { vmQueryOptions } from '@/features/vm/queries'
+import { supportsVmTerminal } from './vm-action-permissions'
 
 export type CommitResult = LoginCommit & {
   oauth_email?: string
@@ -123,9 +124,11 @@ function Hint({ children }: { children: React.ReactNode }) {
 export function CredentialPanel({
   vm,
   onCommitted,
+  desktopSupported,
   showConvert = true,
 }: {
   vm: Vm
+  desktopSupported?: boolean
   /** 凭证落盘后回调，交由调用方决定跳转 / 追踪初装。 */
   onCommitted?: (data: CommitResult, vmId: string, what: string) => void
   showConvert?: boolean
@@ -137,6 +140,7 @@ export function CredentialPanel({
     <ClaudeCredentialPanel
       key={vm.id}
       vm={vm}
+      desktopSupported={desktopSupported}
       onCommitted={onCommitted}
       showConvert={showConvert}
     />
@@ -145,10 +149,12 @@ export function CredentialPanel({
 
 function ClaudeCredentialPanel({
   vm,
+  desktopSupported,
   onCommitted,
   showConvert = true,
 }: {
   vm: Vm
+  desktopSupported?: boolean
   onCommitted?: (data: CommitResult, vmId: string, what: string) => void
   showConvert?: boolean
 }) {
@@ -167,11 +173,17 @@ function ClaudeCredentialPanel({
   const [code, setCode] = useState('')
   const [sessionKey, setSessionKey] = useState('')
   const [apiKey, setApiKey] = useState('')
-  const activeMethod = resolveImportMethod(kind, method)
+  const canUseTerminal = supportsVmTerminal(vm)
+  const methods = importMethodsFor(kind).filter(
+    ({ id }) => id !== 'cc' || canUseTerminal
+  )
+  const activeMethod = resolveImportMethod(
+    kind,
+    !canUseTerminal && method === 'cc' ? 'link' : method
+  )
   const sig = `${kind}:${activeMethod}`
   const linkReady = !!(link.sessionId && link.authUrl && link.sig === sig)
   const remaining = useCountdown(linkReady ? link.expiresAt : 0)
-  const methods = importMethodsFor(kind)
 
   function switchKind(next: ImportKind) {
     if (next === kind) return
@@ -377,6 +389,7 @@ function ClaudeCredentialPanel({
       ) : activeMethod === 'cc' ? (
         <ClaudeLogin
           vm={vm}
+          desktopSupported={desktopSupported}
           disabled={busy}
           onLogin={async (result) => {
             await invalidate()
