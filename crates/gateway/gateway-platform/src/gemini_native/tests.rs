@@ -3558,3 +3558,35 @@ fn gemini_helium_and_alias_normalize_and_preserve_minimal_and_xhigh() {
         );
     }
 }
+
+#[test]
+fn admin_acp_reject_override_rejects_turn_over_worker_ceiling() {
+    // #4579: admin `acp_overrides` 1 MiB + `reject` against the worker's 190000 / `truncate`.
+    let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Gemini,
+        "gemini-3-pro",
+        true,
+    ));
+    req.items.push(FlatItem::user_text(0, "a".repeat(260_000)));
+    req.after_parse();
+    let draft = AttemptDraft::from_shared(Arc::new(req));
+    let ctx = SlotContext::new(TargetChannel::GeminiCrag, "slot-1");
+
+    assert!(GeminiNativeBuilder::default().fill(&draft, &ctx).is_ok());
+
+    let routing = json!({ "gemini": { "acp_overrides": {
+        "max_acp_prompt_text_bytes": 1_048_576,
+        "prompt_overflow_policy": "reject",
+    } } });
+    let err = GeminiNativeBuilder::default()
+        .with_routing_acp_overrides(&routing)
+        .fill(&draft, &ctx)
+        .unwrap_err();
+    let BuildError::InvalidDraft(msg) = err else {
+        panic!("expected InvalidDraft, got {err:?}");
+    };
+    assert!(
+        msg.contains("(260000)") && msg.contains("limit (190000, policy=Reject)"),
+        "{msg}"
+    );
+}

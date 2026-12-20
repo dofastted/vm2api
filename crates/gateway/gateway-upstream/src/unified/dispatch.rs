@@ -946,6 +946,7 @@ impl FailoverRunner {
                 let default_google_search = resolve_gemini_default_google_search(routing_raw);
                 let mut outbound = GeminiNativeBuilder::default()
                     .with_default_google_search(default_google_search)
+                    .with_routing_acp_overrides(routing_raw)
                     .fill(draft, slot_ctx)
                     .map_err(|e| {
                         GatewayError::Proto(gateway_proto::ProtoError::InvalidRequest(

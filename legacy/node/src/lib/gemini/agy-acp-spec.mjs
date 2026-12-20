@@ -9,6 +9,8 @@
  * 2. Panel routing config `routing.gemini.acp_overrides` (hot-editable via PUT /api/panel/routing).
  * 3. External spec JSON override via `process.env.KIN_AGY_ACP_SPEC_PATH`.
  * 4. Bundled `config/agy-acp-spec.json`.
+ * Exception: when both 1 and 2 set them, `max_acp_prompt_text_bytes` takes the smaller value and
+ * `prompt_overflow_policy` is `reject` if either side says `reject`, so neither side can loosen the other.
  */
 
 import crypto from 'node:crypto'
@@ -385,16 +387,21 @@ export function resolveEffectiveAgyAcpPolicy({
 
   const extraDecodableTextMimes = new Set(overrides.extra_decodable_text_mimes)
 
+  const overrideMaxBytes = overrides.max_acp_prompt_text_bytes
   const maxAcpPromptTextBytes =
-    capMaxBytes ??
-    overrides.max_acp_prompt_text_bytes ??
-    spec?.limits?.max_acp_prompt_text_bytes ??
-    DEFAULT_MAX_ACP_PROMPT_TEXT_BYTES
+    capMaxBytes !== null && overrideMaxBytes !== null
+      ? Math.min(capMaxBytes, overrideMaxBytes)
+      : (capMaxBytes ??
+        overrideMaxBytes ??
+        spec?.limits?.max_acp_prompt_text_bytes ??
+        DEFAULT_MAX_ACP_PROMPT_TEXT_BYTES)
 
   const promptOverflowPolicy =
-    capPolicy ??
-    overrides.prompt_overflow_policy ??
-    (spec?.limits?.prompt_overflow_policy === 'reject' ? 'reject' : DEFAULT_PROMPT_OVERFLOW_POLICY)
+    capPolicy === 'reject' || overrides.prompt_overflow_policy === 'reject'
+      ? 'reject'
+      : (capPolicy ??
+        overrides.prompt_overflow_policy ??
+        (spec?.limits?.prompt_overflow_policy === 'reject' ? 'reject' : DEFAULT_PROMPT_OVERFLOW_POLICY))
 
   const maxSystemPromptAppendBytes =
     spec?.limits?.max_system_prompt_append_bytes ?? DEFAULT_MAX_ACP_SYSTEM_PROMPT_APPEND_BYTES

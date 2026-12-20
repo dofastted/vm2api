@@ -363,6 +363,34 @@ impl GeminiNativeBuilder {
         self
     }
 
+    /// Applies admin `routing.gemini.acp_overrides`: `max_acp_prompt_text_bytes` can only lower the
+    /// builder's ceiling (the worker ACP capability), and `reject` overrides `truncate`.
+    pub fn with_routing_acp_overrides(mut self, routing: &Value) -> Self {
+        let root = routing
+            .get("routing")
+            .filter(|v| v.is_object())
+            .unwrap_or(routing);
+        let Some(overrides) = root.get("gemini").and_then(|g| g.get("acp_overrides")) else {
+            return self;
+        };
+        if let Some(max) = overrides
+            .get("max_acp_prompt_text_bytes")
+            .and_then(Value::as_u64)
+            .filter(|&v| v > 0)
+        {
+            self.config.max_acp_prompt_text_bytes =
+                self.config.max_acp_prompt_text_bytes.min(max as usize);
+        }
+        if overrides
+            .get("prompt_overflow_policy")
+            .and_then(Value::as_str)
+            == Some("reject")
+        {
+            self.config.prompt_overflow_policy = AcpPromptOverflowPolicy::Reject;
+        }
+        self
+    }
+
     /// Creates a builder with an explicit byte ceiling enforced under [`AcpPromptOverflowPolicy::Reject`].
     pub fn with_max_acp_prompt_text_bytes(max_bytes: usize) -> Self {
         Self {

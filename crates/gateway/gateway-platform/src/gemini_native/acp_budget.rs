@@ -39,7 +39,9 @@ pub(super) fn effective_acp_limits(
         .and_then(Value::as_u64)
         .map(|v| v as usize)
         .filter(|&v| v > 0)
-        .unwrap_or(config.max_acp_prompt_text_bytes);
+        .map_or(config.max_acp_prompt_text_bytes, |v| {
+            v.min(config.max_acp_prompt_text_bytes)
+        });
     let max_oom = extra
         .get("max_acp_system_prompt_append_bytes")
         .or_else(|| acp_obj.and_then(|o| o.get("max_acp_system_prompt_append_bytes")))
@@ -56,6 +58,7 @@ pub(super) fn effective_acp_limits(
             "truncate" => AcpPromptOverflowPolicy::Truncate,
             _ => config.prompt_overflow_policy,
         })
+        .filter(|_| config.prompt_overflow_policy != AcpPromptOverflowPolicy::Reject)
         .unwrap_or(config.prompt_overflow_policy);
     (max_acp, max_oom, policy)
 }
