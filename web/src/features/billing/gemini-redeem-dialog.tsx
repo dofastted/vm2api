@@ -85,7 +85,7 @@ export function GeminiRedeemDialog({
   const [open, setOpen] = useState(false)
   const [code, setCode] = useState('')
   const [successMessage, setSuccessMessage] = useState<string>()
-  const [error, setError] = useState<{
+  const [redeemError, setError] = useState<{
     message: string
     code?: string
     recovery?: string
@@ -96,8 +96,16 @@ export function GeminiRedeemDialog({
   const [confirmRebuild, setConfirmRebuild] = useState(false)
   const [rebuildError, setRebuildError] = useState<string | null>(null)
   const [rebuildNotice, setRebuildNotice] = useState<string>()
-  const [rebuildHost, setRebuildHost] = useState(hostId)
-  const hostChanged = confirmRebuild && hostId !== rebuildHost
+  const [redeemHost, setRedeemHost] = useState<{ id?: string | null } | null>({
+    id: hostId,
+  })
+  const hostChanged = !redeemHost || redeemHost.id !== hostId
+  const staleCollision =
+    hostChanged && redeemError?.recovery === 'host_id_collision'
+  const error = staleCollision ? null : redeemError
+  const notice = staleCollision
+    ? '宿主已变化，请重新提交兑换码。'
+    : rebuildNotice
   const redeeming = useRef(false)
   const rebuildingRef = useRef(false)
   const done = useRef<HTMLButtonElement>(null)
@@ -115,16 +123,22 @@ export function GeminiRedeemDialog({
     if (successMessage) done.current?.focus()
   }, [successMessage])
   useEffect(() => {
-    if (!hostChanged || rebuilding) return
+    // 库存切换后，即使原 ID 在响应前又出现，也必须重新兑换。
+    if (redeemHost && redeemHost.id !== hostId) setRedeemHost(null)
+  }, [hostId, redeemHost])
+  useEffect(() => {
+    if (!staleCollision || rebuilding) return
     setConfirmRebuild(false)
-    setError(null)
-    setRebuildNotice('设备标识已变化，请重新提交兑换码。')
-  }, [hostChanged, rebuilding])
+    setRebuildError(null)
+    if (document.activeElement === document.body) codeInput.current?.focus()
+  }, [staleCollision, rebuilding])
 
   async function rebuildIdentity() {
     if (
       !confirmRebuild ||
       hostChanged ||
+      error?.code !== 'auth_forbidden' ||
+      error.recovery !== 'host_id_collision' ||
       rebuildingRef.current ||
       redeeming.current ||
       pending
@@ -177,6 +191,7 @@ export function GeminiRedeemDialog({
     // 提交按钮即将禁用，详情内的只读输入仍能接住焦点，失败后可直接重试。
     if (begin) codeInput.current?.focus({ preventScroll: true })
     setPending(true)
+    setRedeemHost({ id: hostId })
     setError(null)
     setRebuildNotice(undefined)
     const useSubscriptionEndpoint =
@@ -344,9 +359,9 @@ export function GeminiRedeemDialog({
                 aria-describedby={error ? `${codeId}-error` : undefined}
                 required
               />
-              {rebuildNotice ? (
+              {notice ? (
                 <p role='status' className='text-sm text-muted-foreground'>
-                  {rebuildNotice}
+                  {notice}
                 </p>
               ) : null}
               {error ? (
@@ -368,7 +383,6 @@ export function GeminiRedeemDialog({
                       disabled={pending || rebuilding}
                       onClick={() => {
                         setRebuildError(null)
-                        setRebuildHost(hostId)
                         setConfirmRebuild(true)
                       }}
                     >
@@ -425,7 +439,7 @@ export function GeminiRedeemDialog({
         />
       ) : null}
       <ConfirmDialog
-        open={confirmRebuild}
+        open={confirmRebuild && (!staleCollision || rebuilding)}
         onOpenChange={(next) => {
           if (!rebuildingRef.current) {
             setConfirmRebuild(next)

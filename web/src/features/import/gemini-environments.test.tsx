@@ -980,6 +980,77 @@ test('Gemini redemption reports pending until settlement and preserves failed in
   }
 })
 
+test.each(['before response', 'before confirmation', 'during confirmation'])(
+  'a host change %s invalidates the original redemption conflict',
+  async (timing) => {
+    let rejectRedeem!: (error: Error) => void
+    const api = vi.spyOn(apiModule, 'api').mockImplementationOnce(
+      () =>
+        new Promise((_, reject) => {
+          rejectRedeem = reject
+        })
+    )
+    const conflict = new ApiError('collision', 403, {
+      code: 'auth_forbidden',
+      details: { recovery: 'host_id_collision' },
+    })
+    geminiHarness.hooks = { values: [], cursor: 0 }
+    geminiHarness.renderDialogs = true
+    const render = (hostId: string) => {
+      geminiHarness.hooks!.cursor = 0
+      geminiHarness.buttonClicks.length = 0
+      geminiHarness.inputs.length = 0
+      geminiHarness.confirmDialogs.length = 0
+      return renderToStaticMarkup(
+        <GeminiRedeemDialog
+          mode='crag_subscription'
+          hostId={hostId}
+          onRedeemed={vi.fn()}
+        />
+      )
+    }
+    const rebuild = () =>
+      geminiHarness.buttonClicks.find((b) => b.label === '重建设备标识')
+    try {
+      render('host1')
+      geminiHarness.inputs[0].onChange!({ target: { value: 'sample' } })
+      render('host1')
+      geminiHarness.submitForm!({ preventDefault: vi.fn() })
+      if (timing === 'before response') {
+        expect(render('host2')).toContain('正在验签并兑换')
+      }
+      rejectRedeem(conflict)
+      await Promise.resolve()
+      if (timing !== 'before response') {
+        expect(render('host1')).toContain('设备标识与其他主机冲突')
+        expect(rebuild()).toBeDefined()
+        if (timing === 'during confirmation') {
+          rebuild()!.onClick!()
+          render('host1')
+          expect(geminiHarness.confirmDialogs[0].open).toBe(true)
+        }
+      }
+      const html = render('host2')
+      expect(html).toContain('宿主已变化，请重新提交兑换码')
+      expect(html).not.toContain('设备标识与其他主机冲突')
+      expect(geminiHarness.inputs[0].value).toBe('sample')
+      expect(rebuild()).toBeUndefined()
+      const confirm = geminiHarness.confirmDialogs[0]
+      expect(confirm.open).toBe(false)
+      expect(confirm.disabled).toBe(true)
+      confirm.handleConfirm!()
+      expect(api.mock.calls.map(([path]) => path)).toEqual([
+        '/api/panel/gemini/crag-subscription/redeem',
+      ])
+    } finally {
+      geminiHarness.hooks = null
+      geminiHarness.renderDialogs = false
+      geminiHarness.submitForm = undefined
+      api.mockRestore()
+    }
+  }
+)
+
 test('detached supplier clear and identity rebuild report the original environment and result', async () => {
   const api = vi
     .spyOn(apiModule, 'api')
