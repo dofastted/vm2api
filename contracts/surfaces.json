@@ -100,8 +100,12 @@
    "scripts/verify-init-telemetry-sync.mjs",
    "scripts/verify-oauth-egress.mjs",
    "scripts/verify-os-image-secrets.mjs",
-   "scripts/verify-pg-migration-e2e.mjs",
    "scripts/wt-gc.mjs"
+  ],
+  "sqlite_migration_scripts": [
+   "legacy/scripts/migrate-sqlite-to-pg.mjs",
+   "legacy/scripts/seed-mock-sqlite.mjs",
+   "legacy/scripts/verify-pg-migration-e2e.mjs"
   ],
   "legacy_node_scripts": [
    "legacy/scripts/align-remaining-slots.mjs",
@@ -114,14 +118,12 @@
    "legacy/scripts/issue-gemini-release-code.mjs",
    "legacy/scripts/jev-replay.mjs",
    "legacy/scripts/migrate-legacy-cluster-slots.mjs",
-   "legacy/scripts/migrate-sqlite-to-pg.mjs",
    "legacy/scripts/outbound-replay.mjs",
    "legacy/scripts/outbound-shape.mjs",
    "legacy/scripts/protocol-baseline/",
    "legacy/scripts/redaction-replay.mjs",
    "legacy/scripts/replay-schedule-state.mjs",
    "legacy/scripts/seed-crag.mjs",
-   "legacy/scripts/seed-mock-sqlite.mjs",
    "legacy/scripts/seed-required-env.mjs",
    "legacy/scripts/shot-vm-body.mjs",
    "legacy/scripts/slot-inventory.mjs",

@@ -430,7 +430,7 @@ if [ -n "${DATABASE_URL:-}" ] || [ -n "${VM2API_DATABASE_URL:-}" ] || [ -n "${DA
       done
     fi
     if [ "$pg_ready" != 1 ]; then
-      echo "vm2api: PostgreSQL not ready after 25s pre-wait; handing off to Node pool retry." >&2
+      echo "vm2api: PostgreSQL not ready after 25s pre-wait; continuing to control-plane startup." >&2
     fi
   fi
 fi

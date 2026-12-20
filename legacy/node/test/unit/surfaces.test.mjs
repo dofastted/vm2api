@@ -115,6 +115,25 @@ test('validateRegistry catches unclassified src/script files, missing crates/fea
   assert.match(errors, /unclassified scripts file: scripts\/unclassified\.mjs/)
 })
 
+test('SQLite drivers are confined to explicitly listed offline migration tools', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'surfaces-sqlite-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const offline = 'legacy/scripts/import.mjs'
+  writeFile(root, offline, "import { DatabaseSync } from 'node:sqlite'")
+  writeFile(root, 'legacy/node/src/runtime.mjs', "await import('node:sqlite')")
+  writeFile(root, 'scripts/check.cjs', "require('better-sqlite3')")
+  writeJson(root, 'contracts/routes.json', { routes: [] })
+  writeJson(root, 'contracts/data-ownership.json', { tables: {} })
+  writeJson(root, 'contracts/surfaces.json', {
+    shared_runtime: { sqlite_migration_scripts: [offline], repo_tooling_and_ci: ['scripts/check.cjs'] },
+    surfaces: [{ id: 'S1', state: 'rust', node_paths: ['legacy/node/src/'] }],
+  })
+  assert.deepEqual(validateRegistry(root), [
+    'SQLite driver outside offline migration tools: legacy/node/src/runtime.mjs',
+    'SQLite driver outside offline migration tools: scripts/check.cjs',
+  ])
+})
+
 test('unclassified files warn by default and only fail under strict; registry inconsistencies always fail', (t) => {
   const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'surfaces-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
