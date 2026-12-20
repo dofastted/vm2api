@@ -1325,6 +1325,68 @@ fn platform_request(codex: bool, session: &str, parent: Option<&str>) -> Acquire
 }
 
 #[tokio::test]
+async fn long_child_renews_only_its_own_link_after_sticky_enable_or_reset() {
+    for codex in [false, true] {
+        for reset in [false, true] {
+            let clock = Arc::new(crate::ManualClock::new(1_800_000_000_000));
+            let engine = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
+            let mut cfg = if codex { codex_boot(2) } else { boot(2) };
+            cfg.config_snapshot.pools[0].session_sticky_enabled = false;
+            engine.bootstrap(cfg.clone());
+            let p = committed(&engine, platform_request(codex, "P", None)).await;
+            let child = platform_request(codex, "C", Some("P"));
+            let c = committed(&engine, child.clone()).await;
+            for _ in 0..4 {
+                clock.advance_ms(15_250);
+                engine.heartbeat(scheduler_proto::HeartbeatRequest {
+                    controller_epoch: "ep-1".into(),
+                    lease_ids: vec![p.clone(), c.clone()],
+                });
+                engine.reap_expired();
+            }
+            cfg.config_snapshot.pools[0].session_sticky_enabled = true;
+            engine.bootstrap(cfg);
+            if reset {
+                engine.delete_sticky(&StickyQuery {
+                    session_id: Some(child.session_id),
+                    ..Default::default()
+                });
+            }
+            engine.release(ReleaseRequest {
+                lease_id: c,
+                outcome: ReleaseOutcome::Ok,
+                ..Default::default()
+            });
+            committed(&engine, platform_request(codex, "G", Some("C"))).await;
+            let expected = if reset { (2, 0, 0, 0) } else { (1, 0, 1, 0) };
+            assert_eq!(seat_counts(&engine), expected);
+        }
+    }
+}
+
+#[tokio::test]
+async fn reset_before_first_commit_allows_the_new_turn_to_publish() {
+    let engine = SchedulerEngine::new(EngineOptions::default());
+    engine.bootstrap(boot(1));
+    let lease = engine.acquire(request("A", "P", None)).await.unwrap();
+    engine.delete_sticky(&StickyQuery {
+        node_key: Some(lease.selected_node.node_key),
+        ..Default::default()
+    });
+    engine.commit(scheduler_proto::CommitRequest {
+        lease_id: lease.lease_id.clone(),
+    });
+    engine.release(ReleaseRequest {
+        lease_id: lease.lease_id,
+        outcome: ReleaseOutcome::Ok,
+        ..Default::default()
+    });
+    assert_eq!(seat_counts(&engine), (0, 1, 0, 0));
+    let rows = engine.query_sticky(&StickyQuery::default());
+    assert_eq!(rows.bindings[0].generation, 2);
+}
+
+#[tokio::test]
 async fn replay_is_routing_only_and_unverified_children_leave_no_hold() {
     for codex in [false, true] {
         let before = SchedulerEngine::new(EngineOptions::default());

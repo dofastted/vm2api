@@ -986,6 +986,14 @@ pub(crate) async fn closure_1_4_sticky_persistence_handover_and_cold_restart_hyd
         ..Default::default()
     };
 
+    pg.pool
+        .get()
+        .await
+        .unwrap()
+        .batch_execute(super::fixtures::pg::SCHEDULER_HEALTH_SCHEMA)
+        .await
+        .unwrap();
+
     // Instance 1: boot, create sticky binding, persist via `finalize_sigterm_with_persistence`
     let engine1 = Arc::new(SchedulerEngine::new(EngineOptions::default()));
     let mut wired1 = WiredGatewayRuntime::open(&cfg, Arc::clone(&engine1))
