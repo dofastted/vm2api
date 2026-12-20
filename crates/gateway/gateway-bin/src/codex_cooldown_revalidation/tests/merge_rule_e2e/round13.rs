@@ -1,10 +1,22 @@
 use super::*;
 use round10::{replace, reset_fixture, rotate, versioned};
-use round11::{health_batch, persistence, revoke};
+use round11::{health_batch, revoke};
 use vm2_schedcfg::codex::quota_grant;
 
 #[path = "round13_panel.rs"]
 mod panel;
+
+async fn persistence(pg: &vm2_store::Store) -> gateway_store::SchedulerPersistenceStore {
+    // The auxiliary slot can follow a prior model segment with a known owner.
+    // These upgrade inputs start with no runtime evidence or revision.
+    let _ = pg
+        .codex_slot_runtime()
+        .delete("vm-test")
+        .await
+        .unwrap()
+        .into_parts();
+    round11::persistence(pg).await
+}
 
 async fn can_acquire(engine: &SchedulerEngine) -> bool {
     let id = format!("fake-check-{}", uuid::Uuid::new_v4());
@@ -38,14 +50,25 @@ pub(super) enum BindAt {
     AfterBoth,
 }
 
-pub(super) async fn pending(pg: &vm2_store::Store, at: BindAt, pct: u32, explicit: bool) {
-    use crate::cp_routes::codex_cred_runtime::tests::{late_grant_fixture, refresh_identity};
+pub(super) async fn pending(
+    pg: Option<&vm2_store::Store>,
+    creds: (
+        &std::path::Path,
+        &crate::cp_routes::codex_cred_runtime::GatewaySlotCredRuntime,
+    ),
+    at: BindAt,
+    pct: u32,
+    explicit: bool,
+) {
+    use crate::cp_routes::codex_cred_runtime::tests::refresh_identity;
     use crate::wiring::quota_pg_tests::{enqueue, flush_pending};
     let t = CLOCK_T0;
-    reset_fixture(pg).await;
-    let (dir, rt) = late_grant_fixture().await;
+    let (dir, rt) = creds;
     let x = versioned("", 1);
-    replace(pg, &x).await;
+    if let Some(pg) = pg {
+        reset_fixture(pg).await;
+        replace(pg, &x).await;
+    }
     let (engine, clock) = boot_standby(&x, None, t);
     let (tx, mut rx) = tokio::sync::mpsc::channel(2);
     let mut pending = std::collections::HashMap::new();
@@ -68,9 +91,16 @@ pub(super) async fn pending(pg: &vm2_store::Store, at: BindAt, pct: u32, explici
         enqueue(&engine, &mut pending, rx.try_recv().unwrap());
         assert_eq!(pending["vm-test"].grant, quota_grant(&x));
     }
-    let a = refresh_identity(&rt, "vm-test", &x, "fake-a")
-        .await
-        .unwrap();
+    let a = if pg.is_some() {
+        refresh_identity(rt, "vm-test", &x, "fake-a").await.unwrap()
+    } else {
+        write_vm(dir, &x);
+        let files = vm2_slot::vm_file::VmStore::new(
+            dir.to_string_lossy().into_owned(),
+            Arc::new(vm2_slot::util::FixedClock(t as i64)),
+        );
+        crate::cp_routes::vm_codex::mirror_identity_for_test(&files, &x, "fake-a").await
+    };
     clock.set(t + 1);
     rotate(&engine, &a, None, t + 1);
     if explicit {
@@ -85,17 +115,19 @@ pub(super) async fn pending(pg: &vm2_store::Store, at: BindAt, pct: u32, explici
         enqueue(&engine, &mut pending, second);
     }
     let held = pending["vm-test"].used_5h_pct;
-    flush_pending(&engine, Some(pg), &mut None, pending).await;
-    let row = committed(Some(pg), &mut None).await;
+    let mut record = None;
+    flush_pending(&engine, pg, &mut record, pending).await;
+    let row = committed(pg, &mut record).await;
     control_plane_tick(&engine, &a, Some(&row));
-    let disk = read_vm(&dir, "vm-test");
-    std::fs::remove_dir_all(dir).unwrap();
+    let disk = read_vm(dir, "vm-test");
     assert_eq!(disk, a);
     let cold = boot_standby(&disk, Some(&row), t + 3).0;
     if explicit {
         threshold(&cold);
     }
-    reset_fixture(pg).await;
+    if let Some(pg) = pg {
+        reset_fixture(pg).await;
+    }
     let expected = (pct as f32, 40.);
     assert_eq!(
         (held, windows(&engine), windows(&cold)),
@@ -114,16 +146,25 @@ pub(super) async fn pending(pg: &vm2_store::Store, at: BindAt, pct: u32, explici
 async fn review4722_pending() {
     let _guard = PG_SLOT.lock().await;
     let pg = fresh_database(CLOCK_T0 + 3).await.unwrap();
+    let (dir, rt) = crate::cp_routes::codex_cred_runtime::tests::late_grant_fixture().await;
     for pct in [99, 100] {
         for at in [
             BindAt::BeforeSecondStream,
             BindAt::BeforeSecondEnqueue,
             BindAt::AfterBoth,
         ] {
-            pending(&pg, at, pct, true).await;
+            pending(Some(&pg), (&dir, &rt), at, pct, true).await;
         }
     }
-    pending(&pg, BindAt::BeforeSecondStream, 100, false).await;
+    pending(
+        Some(&pg),
+        (&dir, &rt),
+        BindAt::BeforeSecondStream,
+        100,
+        false,
+    )
+    .await;
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 const OLD_HEALTH: &str = "INSERT INTO scheduler_credential_health_states(node_type,node_id,axis,scope_kind,scope_id,channel,code,source,observed_at_ms,updated_at)
@@ -239,6 +280,28 @@ pub(super) async fn only_guard(pg: &vm2_store::Store, at: GuardAt, p: bool, h: b
     if let Some(batch) = delayed {
         store.persist_drain_batch(&batch).await.unwrap();
     }
+    // A later topology repair must not mask a missing transactional migration.
+    let owner = quota_grant(&disk);
+    assert_eq!(
+        store
+            .load_active_node_penalties(t + 2)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.codex_grant == owner)
+            .count(),
+        usize::from(p)
+    );
+    assert_eq!(
+        store
+            .load_credential_health_states(t + 2)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.codex_grant == owner)
+            .count(),
+        usize::from(h)
+    );
     for offset in [3, 4] {
         restore(&store, &disk, t + offset, p, h).await;
     }
