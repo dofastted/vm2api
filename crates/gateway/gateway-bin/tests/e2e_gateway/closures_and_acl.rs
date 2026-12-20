@@ -849,10 +849,10 @@ pub(crate) async fn closure_1_3_three_layer_pricing_override_and_multiplatform_e
 }
 
 /// Closure 1.4 E2E: Sticky bindings & penalties durably persisted on SIGTERM/background flush into
-/// PostgreSQL `scheduler_sticky_bindings`, ACKed cleanly, and automatically hydrated on restart by a
+/// PostgreSQL `scheduler_seat_bindings`, ACKed cleanly, and automatically hydrated on restart by a
 /// fresh `SchedulerEngine` + `WiredGatewayRuntime::open` without Node push.
 #[cfg(unix)]
-pub(crate) async fn closure_1_4_sticky_persistence_handover_and_cold_restart_hydration_e2e() {
+pub(crate) async fn sticky_cold_restart(remove_member: bool) {
     use scheduler_proto::{
         AcquireRequest, ApiKeyScope, CommitRequest, ModelFamily, PoolBindingMode, ReleaseOutcome,
         ReleaseRequest, StickyQuery,
@@ -868,57 +868,18 @@ pub(crate) async fn closure_1_4_sticky_persistence_handover_and_cold_restart_hyd
     fs::create_dir_all(&config_dir).unwrap();
     fs::write(config_dir.join("routing.json"), "{}").unwrap();
 
-    {
-        let client = pg.pool.get().await.unwrap();
-        client
-            .batch_execute(
-                "CREATE TABLE IF NOT EXISTS settings (
-                    key TEXT PRIMARY KEY,
-                    value TEXT NOT NULL,
-                    updated_at TEXT
-                );
-                CREATE TABLE IF NOT EXISTS scheduler_sticky_bindings (
-                    scope_kind TEXT NOT NULL,
-                    pool_id TEXT NOT NULL,
-                    model_family TEXT NOT NULL,
-                    identity_id TEXT NOT NULL,
-                    node_type TEXT NOT NULL,
-                    node_id TEXT NOT NULL,
-                    machine_id TEXT,
-                    stood_in INTEGER NOT NULL DEFAULT 0,
-                    bound_at_ms BIGINT NOT NULL,
-                    last_seen_ms BIGINT NOT NULL,
-                    expires_at_ms BIGINT NOT NULL,
-                    hits BIGINT NOT NULL DEFAULT 1,
-                    generation BIGINT NOT NULL DEFAULT 1,
-                    PRIMARY KEY (scope_kind, pool_id, model_family, identity_id)
-                );
-                CREATE TABLE IF NOT EXISTS scheduler_node_penalties (
-                    node_type TEXT NOT NULL,
-                    node_id TEXT NOT NULL,
-                    model_scope TEXT NOT NULL,
-                    reason TEXT NOT NULL,
-                    cooldown_until_ms BIGINT NOT NULL,
-                    ladder_step INTEGER NOT NULL DEFAULT 0,
-                    updated_at TEXT,
-                    PRIMARY KEY (node_type, node_id, model_scope)
-                );",
-            )
-            .await
-            .unwrap();
-        client
-            .batch_execute(concat!(
-                include_str!("../../../../../migrations/034_credential_health_states.sql"),
-                include_str!("../../../../../migrations/047_codex_penalty_grant.sql"),
-                include_str!("../../../../../migrations/048_codex_health_grant.sql"),
-                include_str!("../../../../../migrations/049_scheduler_session_seats.sql"),
-                include_str!("../../../../../migrations/050_scheduler_sticky_callers.sql"),
-                include_str!("../../../../../migrations/051_scheduler_stand_in.sql"),
-                include_str!("../../../../../migrations/052_scheduler_seat_retirement.sql"),
-            ))
-            .await
-            .unwrap();
-    }
+    seed_e2e_pg(&pg.pool, "fake-seat-key", "http://127.0.0.1:1").await;
+    // The startup topology reader also projects proxy and image metadata.
+    pg.pool
+        .get()
+        .await
+        .unwrap()
+        .batch_execute(
+            "ALTER TABLE api_endpoint_keys ADD COLUMN proxy_id TEXT;
+         ALTER TABLE api_endpoint_models ADD COLUMN image INTEGER DEFAULT 0;",
+        )
+        .await
+        .unwrap();
 
     let cfg = GatewayConfig {
         project_root: tmp.path.clone(),
@@ -938,63 +899,17 @@ pub(crate) async fn closure_1_4_sticky_persistence_handover_and_cold_restart_hyd
         .await
         .expect("open wired runtime 1");
 
-    engine1.bootstrap(BootstrapRequest {
-        controller_epoch: CompactString::const_new("ep-persist-1"),
-        role: Role::Leader,
-        config_version: Some(1),
-        config_snapshot: ConfigSnapshot {
-            config_version: 1,
-            nodes: vec![BackendNodeConfig {
-                node_key: CompactString::const_new("api_endpoint:ep1"),
-                node_type: NodeType::ApiEndpoint,
-                node_id: CompactString::const_new("ep1"),
-                provider: Provider::Anthropic,
-                protocol: Some(CompactString::const_new("anthropic")),
-                owner_id: None,
-                plan_tier: None,
-                weight_tier_mode: WeightTierMode::Manual,
-                weight_tier: 9,
-                auto_weight_tier: None,
-                sub_weight: 10,
-                supported_models: vec![],
-                capacity: NodeCapacityConfig {
-                    max_concurrency: 4,
-                    ..Default::default()
-                },
-                enabled: true,
-                temp_unschedulable_until_ms: None,
-                temp_unschedulable_reason: None,
-                quota_override: None,
-                model_allowlist: vec![],
-                active_hours_window: None,
-                account_session_key: None,
-                has_spendable_credits: None,
-                codex_credits_expires_at_ms: None,
-                codex_credits_balance: None,
-            }],
-            pools: vec![PoolConfig {
-                id: CompactString::const_new("__virtual_claude__"),
-                members: vec![PoolMemberConfig {
-                    node_key: CompactString::const_new("api_endpoint:ep1"),
-                    node_type: NodeType::ApiEndpoint,
-                    node_id: CompactString::const_new("ep1"),
-                    enabled: true,
-                    member_role: MemberRole::Active,
-                    weight_tier_override: None,
-                    sub_weight_override: None,
-                    prompt_mask_override: None,
-                    member_order: 1,
-                }],
-                ..Default::default()
-            }],
-            ..Default::default()
-        },
-        active_sticky_bindings: vec![],
-        active_penalties: vec![],
-        initial_telemetry: vec![],
-        sticky_reset_watermarks: vec![],
-        ..Default::default()
-    });
+    let pool = "__virtual_api__";
+    let has_endpoint = |engine: &SchedulerEngine| {
+        engine
+            .config_snapshot()
+            .get_pool(pool)
+            .unwrap()
+            .members
+            .iter()
+            .any(|member| member.enabled && member.node_key == "api_endpoint:ep1")
+    };
+    assert!(has_endpoint(&engine1));
 
     // Stop bg flusher before acquire so we prove `finalize_sigterm_with_persistence` persists it!
     wired1
@@ -1005,9 +920,9 @@ pub(crate) async fn closure_1_4_sticky_persistence_handover_and_cold_restart_hyd
         .acquire(AcquireRequest {
             request_id: CompactString::const_new("req_sticky_persist_1"),
             attempt_no: 1,
-            controller_epoch: CompactString::const_new("ep-persist-1"),
-            min_config_version: 1,
-            origin_pool_id: CompactString::const_new("__virtual_claude__"),
+            controller_epoch: engine1.health().epoch,
+            min_config_version: engine1.health().config_version,
+            origin_pool_id: pool.into(),
             jev_downgrade_pool_id: None,
             api_key_scope: ApiKeyScope {
                 pool_binding_mode: PoolBindingMode::LegacyScope,
@@ -1097,6 +1012,17 @@ pub(crate) async fn closure_1_4_sticky_persistence_handover_and_cold_restart_hyd
     };
     assert_eq!(persisted_count, 1);
 
+    if remove_member {
+        let client = pg.pool.get().await.unwrap();
+        assert_eq!(
+            client
+                .execute("DELETE FROM api_endpoints WHERE id='ep1'", &[])
+                .await
+                .unwrap(),
+            1
+        );
+    }
+
     // Instance 2 (cold restart): opens SAME PostgreSQL schema -> auto-hydrates sticky binding at startup!
     let engine2 = Arc::new(SchedulerEngine::new(EngineOptions::default()));
     let mut wired2 = WiredGatewayRuntime::open(&cfg, Arc::clone(&engine2))
@@ -1106,17 +1032,28 @@ pub(crate) async fn closure_1_4_sticky_persistence_handover_and_cold_restart_hyd
         session_id: Some(CompactString::const_new("sess_durable_42")),
         ..Default::default()
     });
-    assert_eq!(
-        hydrated.bindings.len(),
-        1,
-        "cold-restarted SchedulerEngine must auto-hydrate persisted sticky binding from DB"
-    );
-    assert_eq!(hydrated.bindings[0].node_key.as_str(), "api_endpoint:ep1");
-    assert_eq!(
-        engine2.health().dirty_deltas,
-        0,
-        "startup hydration must not re-mark DirtyDeltaRing dirty"
-    );
+    if remove_member {
+        assert!(!has_endpoint(&engine2));
+        assert!(hydrated.bindings.is_empty());
+        let batch = engine2
+            .drain_persistence(scheduler_proto::DrainRequest::default())
+            .unwrap();
+        assert_eq!(batch.sticky_deletes.len(), 1);
+        assert_eq!(batch.sticky_deletes[0].identity_id, "sess_durable_42");
+    } else {
+        assert!(has_endpoint(&engine2));
+        assert_eq!(
+            hydrated.bindings.len(),
+            1,
+            "cold-restarted SchedulerEngine must auto-hydrate persisted sticky binding from DB"
+        );
+        assert_eq!(hydrated.bindings[0].node_key.as_str(), "api_endpoint:ep1");
+        assert_eq!(
+            engine2.health().dirty_deltas,
+            0,
+            "startup hydration must not re-mark DirtyDeltaRing dirty"
+        );
+    }
 
     wired2.stop_background_jobs();
     drop(wired2);
