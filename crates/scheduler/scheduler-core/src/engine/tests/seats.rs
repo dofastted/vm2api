@@ -282,6 +282,122 @@ fn request(caller: &str, session: &str, parent: Option<&str>) -> AcquireRequest 
 }
 
 #[tokio::test]
+async fn removed_member_cannot_verify_parent_or_republish_on_late_commit() {
+    for codex in [false, true] {
+        for external in [false, true] {
+            let engine = SchedulerEngine::new(EngineOptions::default());
+            let mut cfg = two_vms(codex, true);
+            let mut a = cfg.config_snapshot.nodes.remove(0);
+            a.capacity.max_concurrency = 8;
+            cfg.config_snapshot.pools[0].members.remove(0);
+            cfg.config_snapshot.nodes[0]
+                .capacity
+                .max_subagents_per_session = Some(0);
+            let next = cfg.config_snapshot.clone();
+            if external {
+                engine.bootstrap(cfg);
+                assert!(engine.sync_external_nodes("test", vec![a.clone()], &["p"]));
+            } else {
+                engine.bootstrap(if codex { codex_boot(3) } else { boot(3) });
+            }
+            let mut parent = platform_request(codex, "P", None);
+            parent.exclude_nodes.push(next.nodes[0].node_key.clone());
+            let lease = engine.acquire(parent).await.unwrap();
+            assert_eq!(lease.selected_node.node_key, a.node_key);
+            if external {
+                assert!(engine.sync_external_nodes("test", vec![], &["p"]));
+            } else {
+                assert!(
+                    engine
+                        .sync_config(scheduler_proto::ConfigSyncRequest {
+                            config_version: 2,
+                            config_snapshot: next,
+                        })
+                        .applied
+                );
+            }
+            let child = engine
+                .acquire(platform_request(codex, "C", Some("P")))
+                .await;
+            assert!(
+                engine
+                    .commit(scheduler_proto::CommitRequest {
+                        lease_id: lease.lease_id.clone()
+                    })
+                    .committed
+            );
+            assert!(
+                engine
+                    .release(ReleaseRequest {
+                        lease_id: lease.lease_id,
+                        outcome: ReleaseOutcome::Ok,
+                        ..Default::default()
+                    })
+                    .released
+            );
+            assert_eq!(
+                (
+                    child.is_ok(),
+                    engine.query_sticky(&StickyQuery::default()).total,
+                    seat_counts(&engine)
+                ),
+                (true, 0, (1, 0, 0, 0))
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn external_capacity_changes_match_config_sync() {
+    for codex in [false, true] {
+        for external in [false, true] {
+            let engine = SchedulerEngine::new(EngineOptions::default());
+            let mut cfg = if codex { codex_boot(3) } else { boot(3) };
+            let mut snapshot = cfg.config_snapshot.clone();
+            if external {
+                cfg.config_snapshot.nodes.clear();
+                cfg.config_snapshot.pools[0].members.clear();
+            }
+            engine.bootstrap(cfg);
+            let apply = |snapshot: &ConfigSnapshot, version| {
+                if external {
+                    assert!(engine.sync_external_nodes("test", snapshot.nodes.clone(), &["p"]));
+                } else {
+                    assert!(
+                        engine
+                            .sync_config(scheduler_proto::ConfigSyncRequest {
+                                config_version: version,
+                                config_snapshot: snapshot.clone(),
+                            })
+                            .applied
+                    );
+                }
+            };
+            apply(&snapshot, 2);
+            turn(
+                &engine,
+                platform_request(codex, "P", None),
+                ReleaseOutcome::Ok,
+            )
+            .await;
+            assert_eq!(seat_counts(&engine), (0, 1, 0, 0));
+            snapshot.nodes[0].capacity.max_subagents_per_session = Some(0);
+            apply(&snapshot, 3);
+            assert!(
+                engine
+                    .acquire(platform_request(codex, "C", Some("P")))
+                    .await
+                    .is_err()
+            );
+            assert_eq!(seat_counts(&engine), (0, 1, 0, 0));
+            snapshot.nodes[0].capacity.max_primary_sessions = Some(0);
+            apply(&snapshot, 4);
+            assert_eq!(seat_counts(&engine), (0, 0, 0, 0));
+        }
+    }
+}
+
+#[tokio::test]
 async fn repeated_db_hydration_shrinks_idle_window_like_sync() {
     let mut failures = Vec::new();
     for codex in [false, true] {

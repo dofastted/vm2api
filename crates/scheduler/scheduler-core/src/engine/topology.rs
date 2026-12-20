@@ -408,6 +408,11 @@ impl SchedulerEngine {
                                 && a.sub_weight == b.sub_weight
                                 && a.supported_models == b.supported_models
                                 && a.capacity.max_concurrency == b.capacity.max_concurrency
+                                && a.capacity.max_sessions == b.capacity.max_sessions
+                                && a.capacity.max_primary_sessions
+                                    == b.capacity.max_primary_sessions
+                                && a.capacity.max_subagents_per_session
+                                    == b.capacity.max_subagents_per_session
                         })
                 }
             };

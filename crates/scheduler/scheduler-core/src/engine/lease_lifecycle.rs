@@ -356,54 +356,54 @@ impl SchedulerEngine {
             }
         }
 
-        if !lease_snapshot.is_ephemeral_probe {
-            let (sess_enabled, sess_ttl_ms, mach_enabled, mach_ttl_ms) = snap
-                .get_pool(&lease_snapshot.resolved_pool_id)
-                .map(|p| {
-                    let s_ttl = p.session_ttl_seconds.saturating_mul(1000);
-                    (
-                        p.session_sticky_enabled,
-                        s_ttl,
-                        p.machine_sticky_enabled,
-                        p.machine_ttl_seconds.saturating_mul(1000),
-                    )
-                })
-                .unwrap_or((true, 86_400_000, true, 604_800_000));
+        if !lease_snapshot.is_ephemeral_probe
+            && let Some(pool) = snap.get_pool(&lease_snapshot.resolved_pool_id)
+            && snap.is_enabled_member(&pool.id, &lease_snapshot.node_key)
+        {
+            let sess_ttl_ms = pool.session_ttl_seconds.saturating_mul(1000);
+            let mach_ttl_ms = pool.machine_ttl_seconds.saturating_mul(1000);
+            // Recheck under each binding shard. A competing topology eviction
+            // either sees this write or has already published the removal.
+            let still_member = || {
+                self.config
+                    .load()
+                    .is_enabled_member(&pool.id, &lease_snapshot.node_key)
+            };
 
             // L1 session_sticks write + O(1) secondary, held-seat, and recent-session index updates
-            if let Some(state) = publication.as_deref_mut() {
-                *state = if sess_enabled {
-                    SessionPublication::Sticky
-                } else {
-                    SessionPublication::LinkOnly
-                };
-            }
-            if sess_enabled {
+            if let Some(slot) = pool
+                .session_sticky_enabled
+                .then(|| {
+                    self.session_sticks
+                        .entry(lease_snapshot.session_key.clone())
+                })
+                .filter(|_| still_member())
+            {
+                if let Some(state) = publication.as_deref_mut() {
+                    *state = SessionPublication::Sticky;
+                }
                 let s_key = lease_snapshot.session_key.clone();
                 // Serialize the binding, node indexes and delta with same-key removal.
                 let mut prev_pinned: Option<NodeKey> = None;
-                let mut entry =
-                    self.session_sticks
-                        .entry(s_key.clone())
-                        .or_insert_with(|| SessionStick {
-                            is_primary: lease_snapshot.parent_session_key.is_none(),
-                            raw_session_id: None,
-                            root_session_id: None,
-                            idle_since_ms: Some(0),
-                            held_until_ms: None,
-                            pinned_node: lease_snapshot.node_key.clone(),
-                            node_type: lease_snapshot.node_type,
-                            node_id: lease_snapshot.node_id.clone(),
-                            machine_id: lease_snapshot.machine_id.clone(),
-                            stood_in: lease_snapshot.stood_in,
-                            bound_at_ms: now,
-                            last_seen_ms: now,
-                            expires_at_ms: now.saturating_add(sess_ttl_ms),
-                            hits: 0,
-                            generation: lease_snapshot.target_generation.max(1),
-                            stand_in_node: None,
-                            model_gate_hint: None,
-                        });
+                let mut entry = slot.or_insert_with(|| SessionStick {
+                    is_primary: lease_snapshot.parent_session_key.is_none(),
+                    raw_session_id: None,
+                    root_session_id: None,
+                    idle_since_ms: Some(0),
+                    held_until_ms: None,
+                    pinned_node: lease_snapshot.node_key.clone(),
+                    node_type: lease_snapshot.node_type,
+                    node_id: lease_snapshot.node_id.clone(),
+                    machine_id: lease_snapshot.machine_id.clone(),
+                    stood_in: lease_snapshot.stood_in,
+                    bound_at_ms: now,
+                    last_seen_ms: now,
+                    expires_at_ms: now.saturating_add(sess_ttl_ms),
+                    hits: 0,
+                    generation: lease_snapshot.target_generation.max(1),
+                    stand_in_node: None,
+                    model_gate_hint: None,
+                });
                 entry.is_primary = lease_snapshot.parent_session_key.is_none();
                 entry.raw_session_id = lease_snapshot.raw_session_id.clone();
                 entry.root_session_id = lease_snapshot
@@ -490,7 +490,10 @@ impl SchedulerEngine {
                     );
                 }
                 self.delta_ring.record_sticky_upsert(entry.to_dto(&s_key));
-            } else {
+            } else if !pool.session_sticky_enabled {
+                if let Some(state) = publication.as_deref_mut() {
+                    *state = SessionPublication::LinkOnly;
+                }
                 self.index_session_link(
                     &lease_snapshot.session_key,
                     lease_snapshot.raw_session_id.as_ref(),
@@ -503,7 +506,10 @@ impl SchedulerEngine {
                 );
             }
             // L2 machine_sticks write ONLY when `!preserve_machine_home && !stood_in`!
-            if mach_enabled && !lease_snapshot.preserve_machine_home && !lease_snapshot.stood_in {
+            if pool.machine_sticky_enabled
+                && !lease_snapshot.preserve_machine_home
+                && !lease_snapshot.stood_in
+            {
                 if let Some(mid) = lease_snapshot
                     .machine_id
                     .as_deref()
@@ -520,22 +526,18 @@ impl SchedulerEngine {
                     let held_elsewhere = self.machine_sticks.get(&m_key).is_some_and(|e| {
                         e.home_node != lease_snapshot.node_key && now <= e.expires_at_ms
                     });
-                    let dto = if held_elsewhere {
-                        None
-                    } else {
-                        let mut entry =
-                            self.machine_sticks.entry(m_key.clone()).or_insert_with(|| {
-                                MachineStick {
-                                    home_node: lease_snapshot.node_key.clone(),
-                                    node_type: lease_snapshot.node_type,
-                                    node_id: lease_snapshot.node_id.clone(),
-                                    bound_at_ms: now,
-                                    last_seen_ms: now,
-                                    expires_at_ms: now.saturating_add(mach_ttl_ms),
-                                    hits: 0,
-                                    generation: 1,
-                                }
-                            });
+                    let slot = self.machine_sticks.entry(m_key.clone());
+                    if !held_elsewhere && still_member() {
+                        let mut entry = slot.or_insert_with(|| MachineStick {
+                            home_node: lease_snapshot.node_key.clone(),
+                            node_type: lease_snapshot.node_type,
+                            node_id: lease_snapshot.node_id.clone(),
+                            bound_at_ms: now,
+                            last_seen_ms: now,
+                            expires_at_ms: now.saturating_add(mach_ttl_ms),
+                            hits: 0,
+                            generation: 1,
+                        });
                         if entry.home_node != lease_snapshot.node_key {
                             entry.home_node = lease_snapshot.node_key.clone();
                             entry.node_type = lease_snapshot.node_type;
@@ -545,10 +547,7 @@ impl SchedulerEngine {
                         entry.last_seen_ms = now;
                         entry.expires_at_ms = now.saturating_add(mach_ttl_ms);
                         entry.hits = entry.hits.saturating_add(1);
-                        Some(entry.to_dto(&m_key))
-                    };
-                    if let Some(dto) = dto {
-                        self.delta_ring.record_sticky_upsert(dto);
+                        self.delta_ring.record_sticky_upsert(entry.to_dto(&m_key));
                     }
                 }
             }
@@ -916,10 +915,10 @@ impl SchedulerEngine {
     ) {
         if let Some(root) = &lease.parent_session_key {
             let config = self.config.load();
-            let Some(pool) = config
-                .get_pool(&lease.resolved_pool_id)
-                .filter(|_| published != SessionPublication::None)
-            else {
+            let Some(pool) = config.get_pool(&lease.resolved_pool_id).filter(|pool| {
+                published != SessionPublication::None
+                    && config.is_enabled_member(&pool.id, &lease.node_key)
+            }) else {
                 return;
             };
             // A heartbeat can keep the stream alive past its commit-time TTL.
@@ -976,7 +975,9 @@ impl SchedulerEngine {
         // observes our seat or we observe its new window, including zero.
         let snap = self.config.load();
         let pool = snap.get_pool(&lease.resolved_pool_id);
-        let Some(pool) = pool.filter(|p| p.idle_window_ms() > 0) else {
+        let Some(pool) = pool
+            .filter(|p| p.idle_window_ms() > 0 && snap.is_enabled_member(&p.id, &lease.node_key))
+        else {
             if st.active_sessions.get(key).copied().unwrap_or(0) <= 1 {
                 st.codex_recent_sessions.remove(key);
                 if st.remove_held_seat(key) {

@@ -153,6 +153,8 @@ impl SchedulerEngine {
             &req.api_key_scope.api_key_id,
             parent,
         );
+        // Removed VMs can still have draining leases, but no longer own parents in this pool.
+        let config = self.config.load();
         // Before commit only the lease can link the caller's raw ID to a derived ID.
         for lease in self.leases.iter() {
             if lease.is_ephemeral_probe
@@ -160,6 +162,7 @@ impl SchedulerEngine {
                 || lease.session_key.pool_id != key.pool_id
                 || lease.session_key.model_family != key.model_family
                 || lease.session_key.api_key_id != key.api_key_id
+                || !config.is_enabled_member(&pool.id, &lease.node_key)
             {
                 continue;
             }
@@ -198,13 +201,14 @@ impl SchedulerEngine {
             !lease.is_ephemeral_probe
                 && lease.expires_at_ms > now
                 && (lease.session_key == root || lease.parent_session_key.as_ref() == Some(&root))
+                && config.is_enabled_member(&pool.id, &lease.node_key)
         }) {
             return Some((root, path));
         }
         let retained = self.session_sticks.get(&root).is_some_and(|stick| {
             let serving = stick.stand_in_node.as_ref().unwrap_or(&stick.pinned_node);
             pool.session_sticky_enabled
-                && self.config.load().is_enabled_member(&pool.id, serving)
+                && config.is_enabled_member(&pool.id, serving)
                 && stick.is_primary
                 && stick.expires_at_ms > now
                 && self.nodes.get(serving).is_some_and(|node| {
