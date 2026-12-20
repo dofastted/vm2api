@@ -507,3 +507,81 @@ async fn review4722_ack() {
     }
     reset_fixture(&pg).await;
 }
+
+pub(super) async fn schedule(pg: &vm2_store::Store, swap: bool) {
+    let store = persistence(pg).await;
+    let a = versioned("fake-a", 1);
+    let mut b = versioned("fake-b", 2);
+    b["schedule_off"] = json!(true);
+    b["schedulable"] = json!(false);
+    b["proxy"] = json!({"id":"fake-exit","host":"127.0.0.1","port":1080});
+    let (root, _) = temp_vm_store("fake-schedule");
+    let original = if swap { &a } else { &b };
+    write_vm(&root, original);
+    replace(pg, original).await;
+    let engine = boot_standby(&a, None, CLOCK_T0).0;
+    let rt = Arc::new(round12::ClearRuntime {
+        engine: engine.clone(),
+        pg: pg.clone(),
+        entered: Default::default(),
+        resume: Default::default(),
+        pause_schedule: true,
+    });
+    let state = panel::state(&root, engine.clone(), Default::default(), Some(rt.clone()));
+    let request = vm2_panel::handlers::slots::sched::schedulable(
+        axum::extract::State(state),
+        panel::meta("schedulable"),
+        panel::auth(),
+        axum::body::Body::from(r#"{"schedulable":true}"#),
+    );
+    tokio::pin!(request);
+    tokio::select! {
+        _ = rt.entered.notified() => (),
+        response = &mut request => panic!("early schedule response {:?}",response.status()),
+    }
+    if swap {
+        write_vm(&root, &b);
+        replace(pg, &b).await;
+        rotate(&engine, &b, None, CLOCK_T0 + 1);
+    }
+    rt.resume.notify_one();
+    let response = request.await;
+    let disk = read_vm(&root, "vm-test");
+    std::fs::remove_dir_all(root).unwrap();
+    assert_eq!(response.status(), http::StatusCode::CONFLICT);
+    assert_eq!(disk, b);
+    assert!(
+        store
+            .load_active_node_penalties(CLOCK_T0 + 3)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .load_credential_health_states(CLOCK_T0 + 3)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        pg.codex_slot_runtime()
+            .get("vm-test")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let cold = boot_standby(&disk, None, CLOCK_T0 + 3).0;
+    control_plane_tick(&cold, &disk, None);
+    assert!(!can_acquire(&cold).await);
+    reset_fixture(pg).await;
+}
+
+#[tokio::test]
+#[ignore = "isolated PG18"]
+async fn review4722_schedule() {
+    let _guard = PG_SLOT.lock().await;
+    let pg = fresh_database(CLOCK_T0 + 4).await.unwrap();
+    schedule(&pg, false).await;
+    schedule(&pg, true).await;
+}

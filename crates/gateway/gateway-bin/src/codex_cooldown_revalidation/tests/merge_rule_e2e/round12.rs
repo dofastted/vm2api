@@ -292,11 +292,12 @@ async fn audit_exhausted_4720() {
     mixed_batch(None, Some(ErrorClass::QuotaExhausted), 32).await;
 }
 
-struct ClearRuntime {
-    engine: Arc<SchedulerEngine>,
-    pg: vm2_store::Store,
-    entered: tokio::sync::Notify,
-    resume: tokio::sync::Notify,
+pub(super) struct ClearRuntime {
+    pub(super) engine: Arc<SchedulerEngine>,
+    pub(super) pg: vm2_store::Store,
+    pub(super) entered: tokio::sync::Notify,
+    pub(super) resume: tokio::sync::Notify,
+    pub(super) pause_schedule: bool,
 }
 
 fn unrest_request(clear_ban: bool) -> scheduler_proto::UnrestRequest {
@@ -311,7 +312,14 @@ fn unrest_request(clear_ban: bool) -> scheduler_proto::UnrestRequest {
 
 #[async_trait::async_trait]
 impl vm2_panel::handlers::slots::sched::SlotSchedRuntime for ClearRuntime {
+    fn owns_codex(&self, vm: &Value) -> bool {
+        self.engine.config_snapshot().codex_grant(NODE_KEY) == Some(quota_grant(vm))
+    }
     async fn lock_codex_schedule(&self, _: &str) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        if self.pause_schedule {
+            self.entered.notify_one();
+            self.resume.notified().await;
+        }
         None
     }
     fn unrest_codex(&self, vm: &Value, clear_ban: bool) -> bool {
@@ -388,6 +396,7 @@ pub(super) async fn stale_clear(db: Option<&vm2_store::Store>, clear_ban: bool, 
     replace(&pg, &a).await;
     let (engine, clock) = boot_standby(&a, None, t);
     let rt = ClearRuntime {
+        pause_schedule: false,
         engine: engine.clone(),
         pg: pg.clone(),
         entered: Default::default(),
