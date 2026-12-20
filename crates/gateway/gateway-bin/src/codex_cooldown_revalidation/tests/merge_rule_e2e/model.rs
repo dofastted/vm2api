@@ -225,6 +225,7 @@ async fn generated(
     let column_step = 1 + next(&mut reuse) % 25;
     let mut legacy = seed ^ 0x4731;
     let legacy_step = 1 + next(&mut legacy) % 25;
+    let relative_step = 1 + next(&mut legacy) % 25;
     let [
         late_step,
         scopes_step,
@@ -274,6 +275,12 @@ async fn generated(
             round13::pending(db, creds, at, pct, true).await;
         }
         if let Some(pg) = db {
+            if step == relative_step {
+                let seconds = 60 + next(&mut legacy) % 3600;
+                eprintln!("model seed={seed} step={step} op=RelativeNoClock seconds={seconds}");
+                round16::relative(pg, seconds, None).await;
+                let _ = round13::persistence(pg).await;
+            }
             if step == legacy_step {
                 let path = if seed.is_multiple_of(2) {
                     round16::Replacement::Package
