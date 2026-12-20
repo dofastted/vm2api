@@ -203,6 +203,13 @@ async fn generated(
     let mut lease = None;
     let mut pending: Option<(Arc<SchedulerEngine>, Vec<CodexRuntimePersistEvent>)> = None;
     let mut step = 0;
+    // Separate draw stream keeps the previous regression seeds replayable. The
+    // auxiliary slot can run while the main slot holds a lease or a stale batch.
+    let mut schedule = seed ^ 0x4720;
+    let disk_step = 1 + next(&mut schedule) % 25;
+    let mixed_step = 1 + next(&mut schedule) % 25;
+    let clear_step = 1 + next(&mut schedule) % 25;
+    let upgrade_step = 1 + next(&mut schedule) % 25;
     // Each list is a causal chain. Lists can be suspended at any edge. A lease
     // remains valid for settlement across replacements, its readings do not.
     let mut chains = vec![
@@ -233,6 +240,33 @@ async fn generated(
         *at += 1000 + next(&mut rng) % 500;
         let t = *at;
         clock.set(t);
+        if step == disk_step {
+            eprintln!("model seed={seed} step={step} op=DiskBind");
+            round12::disk_bind().await;
+        }
+        if db.is_some() && step == mixed_step {
+            let first = match next(&mut schedule) % 3 {
+                0 => Some(scheduler_proto::ErrorClass::RateLimit429),
+                1 => Some(scheduler_proto::ErrorClass::QuotaExhausted),
+                _ => None,
+            };
+            eprintln!("model seed={seed} step={step} op=MixedBatch first={first:?}");
+            round12::mixed_batch(first, 1).await;
+        }
+        if db.is_some() && step == clear_step {
+            let clear_ban = next(&mut schedule).is_multiple_of(2);
+            eprintln!("model seed={seed} step={step} op=StaleClear ban={clear_ban}");
+            round12::stale_clear(clear_ban, false).await;
+        }
+        if db.is_some() && step == upgrade_step {
+            let operations = [
+                "clear", "restore", "frame", "health", "other", "claimed", "foreign",
+            ];
+            let first = operations[next(&mut schedule) as usize % operations.len()];
+            eprintln!("model seed={seed} step={step} op=UpgradeLegacy first={first}");
+            round12::first_operation(first).await;
+            round12::upgrade_health().await;
+        }
         eprintln!("model seed={seed} step={step} t={t} op={op:?}");
         match op {
             CaptureHealth => {
@@ -253,6 +287,15 @@ async fn generated(
             }
             Bind => {
                 let previous = vm2_schedcfg::codex::grant_version(&vm);
+                // Hold an actual full-window event from the unnamed generation
+                // across the refresh, independently of the old-engine queue.
+                stream_frame(
+                    &mut stream,
+                    json!({"primary":{"window_minutes":300,"used_percent":100}}),
+                );
+                let pending = drain(&mut rx);
+                assert_eq!(pending.len(), 1);
+                let sync_first = db.is_none() || next(&mut schedule).is_multiple_of(2);
                 vm = if db.is_some() {
                     crate::cp_routes::codex_cred_runtime::tests::refresh_identity(
                         creds.1, ID, &vm, "fake-b",
@@ -272,7 +315,19 @@ async fn generated(
                         json!(vm2_schedcfg::codex::quota_grant(&vm).account_key);
                 }
                 write_vm(&root, &vm);
-                rotate_model(&engine, &vm, t);
+                eprintln!("model seed={seed} step={step} op=PendingBind sync_first={sync_first}");
+                if sync_first {
+                    rotate_model(&engine, &vm, t);
+                }
+                flush_test_frames(&engine, db, &mut row, pending).await;
+                if let Some(pg) = db {
+                    row = pg.codex_slot_runtime().get(ID).await.unwrap();
+                }
+                assert_eq!(row.as_ref().and_then(|r| r.used_5h_pct), Some(100.));
+                if !sync_first {
+                    rotate_model(&engine, &vm, t);
+                }
+                clock.set(t + 1);
                 stream = tap(&engine, hook.clone(), vm2_schedcfg::codex::quota_grant(&vm));
                 stream_frame(
                     &mut stream,

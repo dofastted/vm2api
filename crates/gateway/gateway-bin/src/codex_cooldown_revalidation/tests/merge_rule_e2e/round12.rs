@@ -81,35 +81,39 @@ async fn audit4720_flush_then_sync() {
 
 pub(super) async fn disk_bind() {
     let t = CLOCK_T0;
-    let pg = fresh_database(t + 2).await.unwrap();
-    reset_fixture(&pg).await;
+    let pg = fresh_database(t + 2).await;
     let (root, store) = temp_vm_store("fake-disk-bind");
     let mut x = versioned("", 1);
     x["codex"]["usage"] = refreshed_usage(t, 100., 40.).0;
     write_vm(&root, &x);
-    replace(&pg, &x).await;
     let engine = boot_standby(&x, None, t).0;
     let grant = quota_grant(&versioned("fake-a", 1));
-    assert!(
-        pg.codex_slot_runtime()
-            .bind_refresh_account("vm-test", &grant)
-            .await
-            .unwrap()
-    );
+    if let Some(pg) = &pg {
+        reset_fixture(pg).await;
+        replace(pg, &x).await;
+        assert!(
+            pg.codex_slot_runtime()
+                .bind_refresh_account("vm-test", &grant)
+                .await
+                .unwrap()
+        );
+    }
     let a = crate::cp_routes::vm_codex::mirror_identity_for_test(&store, &x, "fake-a").await;
     assert_eq!(quota_grant(&a), grant);
     rotate(&engine, &a, None, t + 1);
     control_plane_tick(&engine, &a, None);
-    assert!(
-        pg.codex_slot_runtime()
-            .get("vm-test")
-            .await
-            .unwrap()
-            .is_none()
-    );
+    if let Some(pg) = &pg {
+        assert!(
+            pg.codex_slot_runtime()
+                .get("vm-test")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        reset_fixture(pg).await;
+    }
     let disk = read_vm(&root, "vm-test");
     std::fs::remove_dir_all(root).unwrap();
-    reset_fixture(&pg).await;
     let cold = boot_standby(&disk, None, t + 2).0;
     assert_eq!(
         (windows(&engine), windows(&cold)),
