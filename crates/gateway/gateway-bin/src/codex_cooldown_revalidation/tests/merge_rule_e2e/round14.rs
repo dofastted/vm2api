@@ -304,3 +304,96 @@ async fn review4725_same_scope_order() {
         reset_fixture(&pg).await;
     }
 }
+
+async fn restricted(
+    pg: &vm2_store::Store,
+    vm: &Value,
+    quota: bool,
+) -> (SchedulerPersistenceStore, Arc<SchedulerEngine>) {
+    let store = persistence(pg).await;
+    replace(pg, vm).await;
+    let (engine, clock) = boot_standby(vm, None, CLOCK_T0);
+    let lease = acquire(&engine).await;
+    if quota {
+        round12::exhaust(lease, scheduler_proto::ErrorClass::QuotaExhausted, false);
+        assert_eq!(
+            live_node(&engine).node_cooldown_until_ms,
+            CLOCK_T0 + 3_600_000
+        );
+    } else {
+        revoke(lease, Some("oauth_revoked"));
+        assert!(live_node(&engine).permanent_unschedulable);
+        assert!(!round13::can_acquire(&engine).await);
+    }
+    settle(&engine, &store).await;
+    assert_eq!(
+        store
+            .load_active_node_penalties(CLOCK_T0)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        store
+            .load_credential_health_states(CLOCK_T0)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    clock.set(CLOCK_T0 + 1);
+    (store, engine)
+}
+
+pub(super) async fn manual(pg: &vm2_store::Store, quota: bool) {
+    use crate::cp_routes::codex_cred_runtime::tests::{late_grant_fixture, refresh_identity};
+    let x = versioned("", 1);
+    let (store, engine) = restricted(pg, &x, quota).await;
+    let (dir, mut rt) = late_grant_fixture().await;
+    Arc::get_mut(&mut rt).unwrap().engine = engine.clone();
+    let a = refresh_identity(&rt, "vm-test", &x, "fake-a")
+        .await
+        .unwrap();
+    assert_eq!(quota_grant(&a), quota_grant(&versioned("fake-a", 1)));
+    assert_eq!(a, read_vm(&dir, "vm-test"));
+    std::fs::remove_dir_all(dir).unwrap();
+    sync(&engine, &a, CLOCK_T0 + 2);
+    settle(&engine, &store).await;
+    let now = CLOCK_T0 + 3;
+    let cold = boot_standby(&a, None, now).0;
+    let penalties = store.load_active_node_penalties(now).await.unwrap();
+    let health = store.load_credential_health_states(now).await.unwrap();
+    cold.hydrate_persisted_state(&[], &penalties, &[]);
+    cold.hydrate_credential_health_states(&health);
+    control_plane_tick(&cold, &a, None);
+    for current in [&engine, &cold] {
+        if quota {
+            assert_eq!(
+                live_node(current).node_cooldown_until_ms,
+                CLOCK_T0 + 3_600_000
+            );
+            check_probe(current, 0).await;
+        } else {
+            check_guard(current, true, true).await;
+        }
+    }
+    assert_eq!((penalties.len(), health.len()), (1, 1));
+    assert_eq!(penalties[0].codex_grant, quota_grant(&a));
+    assert_eq!(health[0].codex_grant, quota_grant(&a));
+    reset_fixture(pg).await;
+}
+
+#[tokio::test]
+#[ignore = "isolated PG18"]
+async fn review4725_manual() {
+    let _guard = PG_SLOT.lock().await;
+    manual(&fresh_database(CLOCK_T0 + 3).await.unwrap(), false).await;
+}
+
+#[tokio::test]
+#[ignore = "isolated PG18"]
+async fn review4725_manual_429() {
+    let _guard = PG_SLOT.lock().await;
+    manual(&fresh_database(CLOCK_T0 + 3).await.unwrap(), true).await;
+}
