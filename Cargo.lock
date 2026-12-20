@@ -4302,6 +4302,7 @@ dependencies = [
  "parking_lot",
  "percent-encoding",
  "regex",
+ "scheduler-proto",
  "scrypt 0.11.0",
  "serde",
  "serde_json",

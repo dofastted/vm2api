@@ -7,9 +7,7 @@
 //! * `POST /api/panel/pools/:id/reset-machine-sticky` (:1898-1943);
 //! * `GET|DELETE /api/panel/scheduler/sticky` (:2472-2575).
 //!
-//! The scheduler runtime is in-process in vm2d (architecture §6.3): when a [`SchedulerSticky`]
-//! port is wired, sticky reads / deletes go through it (Node's `rt.querySticky` / `rt.deleteSticky`
-//! branch); otherwise the PG table is used (Node's no-runtime branch, which the goldens record).
+//! Reads use PG. Deletions must retire the corresponding live generations through P7.
 
 use super::RequestMeta;
 use super::p7util::deps_or_500;
@@ -24,6 +22,7 @@ use axum::extract::State;
 use axum::response::Response;
 use axum::routing::{MethodRouter, delete, get, post};
 use http::StatusCode;
+use scheduler_proto::{StickyQuery, StickyScopeKind};
 use serde_json::{Value, json};
 use vm2_store::error::StoreError;
 use vm2_store::repos::scheduler_pools::{BoundKeySummary, KeyPoolBinding, StickyFilter};
@@ -247,7 +246,11 @@ async fn pool_delete(
         "api_keys",
         "vm_pools",
     ]);
+    let revoked = revoke_pool(&deps, &id).await;
     deps.scheduler.config_changed("panel_pool_delete");
+    if let Err(response) = revoked {
+        return response;
+    }
     json(
         StatusCode::OK,
         &json!({ "ok": true, "deleted": deleted, "id": id }),
@@ -488,18 +491,18 @@ async fn reset_machine_sticky(
             }
         }
     }
-    let node = match (&node_type, &node_id) {
-        (Some(t), Some(i)) => Some((t.as_str(), i.as_str())),
-        _ => None,
+    let filter = StickyQuery {
+        pool_id: Some(id.into()),
+        scope_kind: Some(StickyScopeKind::Machine),
+        node_key: node_type
+            .zip(node_id)
+            .map(|(t, i)| format!("{t}:{i}").into()),
+        ..Default::default()
     };
-    let cleared = db!(deps
-        .store
-        .scheduler_pools()
-        .reset_machine_sticky_for_pool(&id, node)
-        .await);
-    deps.store
-        .cache()
-        .on_tables_mutated(&["scheduler_sticky_bindings"]);
+    let cleared = match revoke(&deps, filter).await {
+        Ok(count) => count,
+        Err(response) => return response,
+    };
     json(
         StatusCode::OK,
         &json!({ "ok": true, "cleared": cleared, "count": cleared, "data": { "cleared": cleared, "count": cleared } }),
@@ -549,50 +552,65 @@ async fn sticky_delete(
     let deps = deps!(state);
     let body = read_json_body_or_empty(body, 16 * 1024).await;
     let f = |k: &str| first_truthy(&meta, &body, k);
-    let filter = StickyFilter {
-        pool_id: f("pool_id"),
-        scope_kind: f("scope_kind"),
-        model_family: f("model_family"),
-        identity_id: f("identity_id"),
-        machine_id: f("machine_id"),
-        session_id: f("session_id"),
-        node_type: f("node_type"),
-        node_id: f("node_id"),
-        allow_all: query(&meta, "all").as_deref() == Some("1")
-            || body.get("all") == Some(&Value::Bool(true)),
-        ..Default::default()
-    };
-    let node_key = f("node_key");
-    let has_filter = filter.pool_id.is_some()
-        || filter.scope_kind.is_some()
-        || filter.model_family.is_some()
-        || filter.identity_id.is_some()
-        || filter.machine_id.is_some()
-        || filter.session_id.is_some()
-        || filter.node_type.is_some()
-        || filter.node_id.is_some()
-        || node_key.is_some();
-    if !has_filter && !filter.allow_all {
+    let mut fields = serde_json::Map::new();
+    for name in [
+        "pool_id",
+        "scope_kind",
+        "model_family",
+        "identity_id",
+        "machine_id",
+        "session_id",
+        "node_type",
+        "node_id",
+        "node_key",
+    ] {
+        if let Some(value) = f(name) {
+            fields.insert(name.into(), Value::String(value));
+        }
+    }
+    let all =
+        query(&meta, "all").as_deref() == Some("1") || body.get("all") == Some(&Value::Bool(true));
+    if fields.is_empty() && !all {
         return json(
             StatusCode::BAD_REQUEST,
             &json!({ "ok": false, "error": { "message": "删除粘性绑定至少需要一个过滤条件", "code": "sticky_filter_required" } }),
         );
     }
-    match deps
-        .store
-        .scheduler_pools()
-        .delete_sticky_bindings(&filter)
-        .await
-    {
-        Ok(deleted) => {
-            deps.store
-                .cache()
-                .on_tables_mutated(&["scheduler_sticky_bindings"]);
-            json(
-                StatusCode::OK,
-                &json!({ "ok": true, "deleted": deleted, "data": { "deleted": deleted } }),
-            )
-        }
-        Err(e) => pool_failure(&e, "delete_sticky_failed"),
+    let Ok(filter) = serde_json::from_value(Value::Object(fields)) else {
+        return json(
+            StatusCode::BAD_REQUEST,
+            &json!({"ok":false,"error":{"code":"invalid_sticky_filter","message":"粘性绑定过滤条件无效"}}),
+        );
+    };
+    match revoke(&deps, filter).await {
+        Ok(deleted) => json(
+            StatusCode::OK,
+            &json!({ "ok": true, "deleted": deleted, "data": { "deleted": deleted } }),
+        ),
+        Err(response) => response,
     }
+}
+
+pub(super) async fn revoke_pool(deps: &P7Deps, id: &str) -> Result<usize, Response> {
+    revoke(
+        deps,
+        StickyQuery {
+            pool_id: Some(id.into()),
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+async fn revoke(deps: &P7Deps, filter: StickyQuery) -> Result<usize, Response> {
+    let result = deps.scheduler.delete_sticky(filter).await;
+    deps.store
+        .cache()
+        .on_tables_mutated(&["scheduler_sticky_bindings"]);
+    result.map_err(|code| {
+        json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({"ok":false,"error":{"code":code,"message":"调度器未确认粘性绑定撤销"}}),
+        )
+    })
 }

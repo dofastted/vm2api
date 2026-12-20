@@ -666,7 +666,7 @@ impl SchedulerEngine {
                 {
                     continue;
                 }
-                if q.node_key.as_ref().is_some_and(|n| *n != v.pinned_node) {
+                if !q.matches_binding(&k.session_id, v.node_type, &v.node_id, &v.pinned_node) {
                     continue;
                 }
                 out.push(v.to_dto(k));
@@ -694,7 +694,7 @@ impl SchedulerEngine {
                 if q.session_id.is_some() {
                     continue;
                 }
-                if q.node_key.as_ref().is_some_and(|n| *n != v.home_node) {
+                if !q.matches_binding(&k.machine_id, v.node_type, &v.node_id, &v.home_node) {
                     continue;
                 }
                 out.push(v.to_dto(k));
@@ -715,6 +715,8 @@ impl SchedulerEngine {
         // identifiers are opaque, including case and any surrounding whitespace.
         if [
             q.pool_id.as_deref(),
+            q.identity_id.as_deref(),
+            q.node_id.as_deref(),
             q.node_key.as_deref(),
             q.machine_id.as_deref(),
             q.session_id.as_deref(),
@@ -733,6 +735,8 @@ impl SchedulerEngine {
         let now = self.now_ms();
         let mut deleted = 0usize;
         let record_reset = q.should_record_reset();
+        // Partial node and identity filters can only fence the exact pins removed.
+        let exact_only = q.identity_id.is_some() || q.node_type.is_some() || q.node_id.is_some();
         let mut bumped: BTreeMap<CompactString, StickyResetWatermarkDto> = BTreeMap::new();
         let mut max_removed_gen: u64 = 0;
 
@@ -751,7 +755,7 @@ impl SchedulerEngine {
                         && q.machine_id
                             .as_ref()
                             .is_none_or(|m| v.machine_id.as_ref() == Some(m))
-                        && q.node_key.as_ref().is_none_or(|n| *n == v.pinned_node)
+                        && q.matches_binding(&k.session_id, v.node_type, &v.node_id, &v.pinned_node)
                 })
                 .map(|e| e.key().clone())
                 .collect();
@@ -761,7 +765,7 @@ impl SchedulerEngine {
                     q.machine_id
                         .as_ref()
                         .is_none_or(|m| v.machine_id.as_ref() == Some(m))
-                        && q.node_key.as_ref().is_none_or(|n| *n == v.pinned_node)
+                        && q.matches_binding(&k.session_id, v.node_type, &v.node_id, &v.pinned_node)
                 }) {
                     deleted += 1;
                     max_removed_gen = max_removed_gen.max(removed_v.generation);
@@ -776,7 +780,11 @@ impl SchedulerEngine {
                     }
                 }
             }
-            if q.pool_id.is_none() && q.model_family.is_none() && q.machine_id.is_none() {
+            if !exact_only
+                && q.pool_id.is_none()
+                && q.model_family.is_none()
+                && q.machine_id.is_none()
+            {
                 if let Some(nk) = q.node_key.as_ref() {
                     if let Some(rt) = self.nodes.get(nk) {
                         let mut st = rt.inner.lock();
@@ -793,7 +801,7 @@ impl SchedulerEngine {
                 }
             }
 
-            if record_reset {
+            if record_reset && !exact_only {
                 if let Some(sid) = q.session_id.as_deref() {
                     // A quiet delete followed by an explicit reset can still
                     // identify its retired keys. Never infer a VM or device.
@@ -827,9 +835,9 @@ impl SchedulerEngine {
                         self.bump_reset_watermark(&scope, max_removed_gen, now, &mut bumped);
                     }
                 }
-                if !bumped.is_empty() {
-                    self.prune_reset_watermarks(now);
-                }
+            }
+            if !bumped.is_empty() {
+                self.prune_reset_watermarks(now);
             }
         }
 
@@ -842,7 +850,7 @@ impl SchedulerEngine {
                     q.pool_id.as_ref().is_none_or(|p| *p == k.pool_id)
                         && q.model_family.is_none_or(|mf| mf == k.model_family)
                         && q.machine_id.as_ref().is_none_or(|m| *m == k.machine_id)
-                        && q.node_key.as_ref().is_none_or(|n| *n == v.home_node)
+                        && q.matches_binding(&k.machine_id, v.node_type, &v.node_id, &v.home_node)
                 })
                 .map(|e| e.key().clone())
                 .collect();

@@ -775,7 +775,11 @@ async fn remove(
                     &json!({ "ok": false, "error": Value::Object(err) }),
                 );
             }
+            let revoked = super::scheduler_pools::revoke_pool(&deps, &id).await;
             deps.scheduler.config_changed("panel_vm_pool_delete");
+            if let Err(response) = revoked {
+                return response;
+            }
             json(StatusCode::OK, &json!({ "ok": true, "deleted": id }))
         }
         Err(e) => fail(&PoolErr::from(e), "delete_failed"),

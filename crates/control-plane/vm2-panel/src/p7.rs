@@ -24,9 +24,16 @@ pub trait GeminiInventory: Send + Sync {
 }
 
 /// Scheduler side effects of pool writes.
+#[async_trait]
 pub trait SchedulerHooks: Send + Sync {
     /// `notifySchedulerConfigChanged(reason)` (vm-pools routes).
     fn config_changed(&self, reason: &str);
+
+    /// A successful response includes persistence of the engine's exact revocations.
+    async fn delete_sticky(
+        &self,
+        query: scheduler_proto::StickyQuery,
+    ) -> Result<usize, &'static str>;
 }
 
 /// Values that depend on the live routing config.
@@ -85,8 +92,13 @@ impl GeminiInventory for NoGemini {
 /// Scheduler hooks that do nothing.
 pub struct NoSchedulerHooks;
 
+#[async_trait]
 impl SchedulerHooks for NoSchedulerHooks {
     fn config_changed(&self, _reason: &str) {}
+
+    async fn delete_sticky(&self, _: scheduler_proto::StickyQuery) -> Result<usize, &'static str> {
+        Err("scheduler_unavailable")
+    }
 }
 
 /// The panel was built without P7 deps: Node's generic 500.

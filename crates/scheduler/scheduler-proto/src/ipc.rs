@@ -929,6 +929,12 @@ pub struct DrainResponse {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct StickyQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_id: Option<CompactString>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_type: Option<NodeType>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<CompactString>,
     #[serde(default)]
     pub pool_id: Option<PoolId>,
     #[serde(default)]
@@ -948,6 +954,13 @@ pub struct StickyQuery {
 }
 
 impl StickyQuery {
+    pub fn matches_binding(&self, identity: &str, kind: NodeType, id: &str, key: &str) -> bool {
+        self.identity_id.as_deref().is_none_or(|s| s == identity)
+            && self.node_type.is_none_or(|t| t == kind)
+            && self.node_id.as_deref().is_none_or(|s| s == id)
+            && self.node_key.as_deref().is_none_or(|s| s == key)
+    }
+
     pub fn should_record_reset(&self) -> bool {
         self.record_reset.unwrap_or(true)
     }
