@@ -97,7 +97,7 @@ impl SchedulerEngine {
             expires_at_ms,
         };
         if let Some(mut cur) = self.session_latest_stick.get_mut(&idx_key) {
-            if last_seen_ms >= cur.last_seen_ms {
+            if (generation, last_seen_ms) >= (cur.generation, cur.last_seen_ms) {
                 *cur = next;
             }
             return;
@@ -361,6 +361,18 @@ impl SchedulerEngine {
         self.session_sticks.remove_if(key, |key, stick| {
             if !matches(stick) {
                 return false;
+            }
+            if !key.api_key_id.is_empty() {
+                let until = stick
+                    .expires_at_ms
+                    .max(self.now_ms().saturating_add(RESET_WATERMARK_TTL_MS));
+                self.retired_sessions
+                    .entry(key.clone())
+                    .and_modify(|(generation, expiry)| {
+                        *generation = (*generation).max(stick.generation);
+                        *expiry = (*expiry).max(until);
+                    })
+                    .or_insert((stick.generation, until));
             }
             self.session_links.remove(key);
             if let Some(raw) = &stick.raw_session_id {

@@ -75,8 +75,8 @@ impl StickyBindingDto {
             && self.seat_order() < other.seat_order()
     }
 
-    /// For the same scoped session, newer activity wins. Ties use the pin
-    /// generation and serving VM, then prefer revocation or the shorter hold.
+    /// Pin generations survive a clock rollback across a rebind. Within a
+    /// generation compare activity, serving VM, then revocation or shorter hold.
     /// Keep the conflict guard in scheduler_persistence in the same order.
     pub fn seat_order(&self) -> (u64, u64, &str, std::cmp::Reverse<u64>) {
         let serving = self.stand_in_node.as_ref().unwrap_or(&self.node_key);
@@ -88,8 +88,8 @@ impl StickyBindingDto {
                 .min(self.expires_at_ms)
         };
         (
-            self.last_seen_ms,
             self.generation.max(1),
+            self.last_seen_ms,
             serving.as_str(),
             std::cmp::Reverse(end),
         )

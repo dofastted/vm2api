@@ -46,6 +46,26 @@ fn dirty_delta_ring_deduplicates_updates_to_same_key() {
 }
 
 #[test]
+fn dirty_delta_ring_prefers_recreated_generation_despite_clock_rollback() {
+    let ring = DirtyDeltaRing::new();
+    let mut old = sample_sticky("P", "A", 1);
+    old.scope_kind = StickyScopeKind::Session;
+    old.api_key_id = "A".into();
+    old.idle_since_ms = Some(0);
+    let mut new = old.clone();
+    new.generation = 2;
+    new.last_seen_ms -= 5000;
+    new.idle_since_ms = Some(new.last_seen_ms);
+    ring.record_sticky_upsert(old.clone());
+    let first = ring.drain(1, None, false);
+    ring.record_sticky_upsert(new);
+    ring.record_sticky_upsert(old);
+    let next = ring.drain(1, first.batch_id, false);
+    assert_eq!(next.sticky_upserts.len(), 1);
+    assert_eq!(next.sticky_upserts[0].generation, 2);
+}
+
+#[test]
 fn dirty_delta_ring_keeps_tighter_session_turn_across_late_upserts() {
     let ring = DirtyDeltaRing::new();
     let mut row = sample_sticky("P", "A", 1);

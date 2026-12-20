@@ -402,7 +402,13 @@ impl SchedulerEngine {
                         last_seen_ms: now,
                         expires_at_ms: now.saturating_add(sess_ttl_ms),
                         hits: 0,
-                        generation: lease_snapshot.target_generation.max(1),
+                        // A removal can race a lease acquired before the reset.
+                        // Read the floor under the same shard as publication.
+                        generation: lease_snapshot.target_generation.max(
+                            self.retired_sessions
+                                .get(&s_key)
+                                .map_or(1, |floor| floor.0.saturating_add(1)),
+                        ),
                         stand_in_node: None,
                         model_gate_hint: None,
                     });
@@ -417,6 +423,8 @@ impl SchedulerEngine {
                 let prev_stand_in = entry.stand_in_node.clone();
                 if !lease_snapshot.keep_session_pin {
                     if entry.pinned_node != lease_snapshot.node_key {
+                        // A concurrent repin can supersede the acquire-time target.
+                        entry.generation = entry.generation.saturating_add(1);
                         prev_pinned = Some(entry.pinned_node.clone());
                         entry.pinned_node = lease_snapshot.node_key.clone();
                         entry.node_type = lease_snapshot.node_type;

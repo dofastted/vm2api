@@ -58,10 +58,10 @@ impl Scheduler {
         let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await.unwrap();
         let driver = tokio::spawn(connection);
         let request = Request::builder()
-            .method(if path == "live" {
-                Method::GET
-            } else {
-                Method::POST
+            .method(match path {
+                "live" => Method::GET,
+                "sticky" => Method::DELETE,
+                _ => Method::POST,
             })
             .uri(format!("/internal/v1/{path}"))
             .header("host", "localhost")
@@ -520,6 +520,59 @@ async fn child_admission(
     child.controller_epoch = epoch.into();
     let (status, _) = daemon.request("schedule/acquire", json!(child)).await;
     (before, status, counts(&daemon.live().await.nodes[0]))
+}
+
+#[tokio::test]
+async fn recreated_parent_beats_a_future_dated_revocation_on_bootstrap() {
+    for codex in [false, true] {
+        for moving in [true, false] {
+            let daemon = Scheduler::start().await;
+            let mut snap = snapshot(codex, 1);
+            daemon.bootstrap(&snap, json!([])).await;
+            for id in ["first", "second"] {
+                let lease = daemon.commit(direct_request(codex, id, true)).await;
+                daemon.release(lease).await;
+                if id == "first" {
+                    daemon.drain_binding().await;
+                }
+            }
+            snap.config_version = 2;
+            snap.pools[0].unbound_idle_first_window_seconds = 0;
+            daemon.sync(&snap).await;
+            let mut revoked = daemon.drain_binding().await;
+            assert_eq!(revoked[0]["idle_since_ms"], 0);
+            // The daemon uses SystemClock. Replay the same skew as ManualClock
+            // by dating the old controller's activity relative to the new row.
+            let size = if moving { 2 } else { 1 };
+            let mut next = snapshot(codex, size);
+            next.config_version = 3;
+            if moving {
+                next.pools[0].members.remove(0);
+            } else {
+                daemon.call("sticky", json!({"session_id":"P"})).await;
+            }
+            daemon.bootstrap(&next, json!([])).await;
+            let mut parent = direct_request(codex, "third", true);
+            parent.controller_epoch = "ep-3".into();
+            let lease = daemon.commit(parent).await;
+            daemon.release(lease).await;
+            let fresh = daemon.drain_binding().await;
+            assert_eq!(fresh[0]["generation"], 2);
+            revoked[0]["last_seen_ms"] = json!(fresh[0]["last_seen_ms"].as_u64().unwrap() + 5002);
+            let mut restored = snapshot(codex, size);
+            restored.config_version = 4;
+            daemon.bootstrap(&restored, revoked).await;
+            let mut child = direct_request(codex, "child", false);
+            child.controller_epoch = "ep-4".into();
+            let (status, _) = daemon.request("schedule/acquire", json!(child)).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            let live = daemon.live().await;
+            assert_eq!(counts(&live.nodes[size - 1]), [0, 1, 0, 0]);
+            if moving {
+                assert_eq!(counts(&live.nodes[0]), [0; 4]);
+            }
+        }
+    }
 }
 
 #[tokio::test]

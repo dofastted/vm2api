@@ -232,6 +232,9 @@ pub struct SchedulerEngine {
     // names resolve to a scoped root, which must still be online or held.
     session_links: DashMap<ScopedSessionKey, SessionLink>,
     session_sticks: DashMap<ScopedSessionKey, SessionStick>,
+    // Removed pins have no routing authority. Keep their generation independently
+    // of the dirty ring until even the last replayable binding has expired.
+    retired_sessions: DashMap<ScopedSessionKey, (u64, u64)>,
     /// O(1) secondary index `(model_family, api_key_id, session_id) -> latest stick`,
     /// eliminating full-table `session_sticks` scans in `resolve_prior_session_stick`
     /// and `resolve_parent_node_key`.
@@ -292,6 +295,7 @@ impl SchedulerEngine {
             nodes: DashMap::new(),
             session_links: DashMap::new(),
             session_sticks: DashMap::new(),
+            retired_sessions: DashMap::new(),
             session_latest_stick: DashMap::new(),
             machine_sticks: DashMap::new(),
             reset_watermarks: DashMap::new(),
@@ -557,6 +561,7 @@ impl SchedulerEngine {
         });
         self.session_latest_stick
             .retain(|_, v| now <= v.expires_at_ms);
+        self.retired_sessions.retain(|_, (_, until)| now <= *until);
         self.machine_sticks.retain(|_, v| now <= v.expires_at_ms);
         self.session_escape_cooldowns
             .retain(|_, until_ms| now < *until_ms);

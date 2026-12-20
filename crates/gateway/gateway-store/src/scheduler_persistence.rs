@@ -58,7 +58,7 @@ pub enum ProxyIdLookup {
 }
 
 /// Terminal dispositions for one committed drain. Rejections retire stale
-/// grants, while duplicates and unmatched deletes require no further work.
+/// grants and stale seat turns. Duplicates and unmatched deletes are no-ops.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DrainOutcome {
     pub written: usize,
@@ -693,18 +693,21 @@ impl SchedulerPersistenceStore {
                             ])
                         }))
                         .collect();
-                    // Lock keys in a consistent order. The fence and the actual writes share
-                    // one transaction, including deletes whose rows no longer exist.
+                    // A delete fences even an absent binding. For upserts only lock the
+                    // revision here (batch zero precedes all ring batches). Advance it
+                    // from RETURNING below, so a rejected turn cannot fence a valid one.
                     let accepted = tx.query(
                         "WITH input AS (SELECT * FROM jsonb_array_elements($1::text::jsonb) WITH ORDINALITY),
                          accepted AS (
                          INSERT INTO scheduler_seat_revisions AS r (binding_key,writer_epoch,batch_id)
-                         SELECT DISTINCT value,$2::bigint,$3::bigint FROM input ORDER BY value
-                         ON CONFLICT (binding_key) DO UPDATE SET writer_epoch=$2,batch_id=$3
+                         SELECT value,$2::bigint,CASE WHEN max(ordinality) > $4::bigint THEN $3::bigint ELSE 0 END
+                         FROM input GROUP BY value ORDER BY value
+                         ON CONFLICT (binding_key) DO UPDATE SET writer_epoch=$2,
+                            batch_id=CASE WHEN EXCLUDED.batch_id=0 THEN r.batch_id ELSE EXCLUDED.batch_id END
                          WHERE (r.writer_epoch,r.batch_id) < ($2,$3)
                          RETURNING binding_key)
                          SELECT ordinality FROM input JOIN accepted ON binding_key=value",
-                        &[&Value::Array(keys).to_string(),&epoch,&(id as i64)]
+                        &[&Value::Array(keys).to_string(),&epoch,&(id as i64),&(sticky_upserts.len() as i64)]
                     ).await.map_err(|e| StoreError::Database(e.to_string()))?;
                     let accepted: HashSet<i64> = accepted.iter().map(|row| row.get(0)).collect();
                     let mut index = 0;
@@ -794,8 +797,8 @@ impl SchedulerPersistenceStore {
 
                     // A later batch can still contain an earlier turn. Mirror
                     // StickyBindingDto::seat_order, including bytewise VM order.
-                    written += tx.execute(
-                        "INSERT INTO scheduler_seat_bindings AS old (
+                    let counts = tx.query_one(
+                        "WITH applied AS (INSERT INTO scheduler_seat_bindings AS old (
                             scope_kind, pool_id, model_family, identity_id, node_type, node_id, machine_id,
                             stood_in, bound_at_ms, last_seen_ms, expires_at_ms, hits, generation, is_primary, idle_since_ms, api_key_id, stand_in_node, held_until_ms, raw_session_id, root_session_id
                          )
@@ -821,13 +824,19 @@ impl SchedulerPersistenceStore {
                             hits = EXCLUDED.hits,
                             generation = EXCLUDED.generation
                          WHERE EXCLUDED.scope_kind <> 'session' OR EXCLUDED.api_key_id = '' OR
-                            (EXCLUDED.last_seen_ms, EXCLUDED.generation,
+                            (EXCLUDED.generation, EXCLUDED.last_seen_ms,
                              COALESCE(EXCLUDED.stand_in_node, EXCLUDED.node_type || ':' || EXCLUDED.node_id) COLLATE \"C\",
                              CASE WHEN EXCLUDED.idle_since_ms = 0 THEN 0 ELSE -LEAST(EXCLUDED.held_until_ms, EXCLUDED.expires_at_ms) END)
                             >=
-                            (old.last_seen_ms, GREATEST(old.generation, 1),
+                            (GREATEST(old.generation, 1), old.last_seen_ms,
                              COALESCE(old.stand_in_node, old.node_type || ':' || old.node_id) COLLATE \"C\",
-                             CASE WHEN old.idle_since_ms = 0 THEN 0 ELSE -LEAST(old.held_until_ms, old.expires_at_ms) END)",
+                             CASE WHEN old.idle_since_ms = 0 THEN 0 ELSE -LEAST(old.held_until_ms, old.expires_at_ms) END)
+                         RETURNING jsonb_build_array(scope_kind,pool_id,model_family,identity_id,api_key_id) AS key),
+                         settled AS (
+                            UPDATE scheduler_seat_revisions AS r SET batch_id=$21::bigint
+                            FROM applied WHERE $21::bigint IS NOT NULL AND r.binding_key=applied.key
+                            RETURNING r.binding_key
+                         ) SELECT (SELECT count(*) FROM applied), (SELECT count(*) FROM settled)",
                         &[
                             &scope_kinds,
                             &pool_ids,
@@ -843,10 +852,20 @@ impl SchedulerPersistenceStore {
                             &hits,
                             &generations,
                             &roles, &idle_since, &key_ids, &stand_ins, &deadlines, &aliases, &roots,
+                            &batch.batch_id.map(|id| id as i64),
                         ],
                     )
                     .await
                     .map_err(|e| StoreError::Database(e.to_string()))?;
+                    let applied: i64 = counts.get(0);
+                    let settled: i64 = counts.get(1);
+                    if batch.batch_id.is_some() && applied != settled {
+                        return Err(StoreError::Database(
+                            "scheduler seat revision count differs from applied rows".into(),
+                        ));
+                    }
+                    written += applied as u64;
+                    rejected += sticky_upserts.len() - applied as usize;
                 }
 
                 if !sticky_deletes.is_empty() {

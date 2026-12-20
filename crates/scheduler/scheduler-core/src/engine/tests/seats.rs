@@ -398,6 +398,35 @@ async fn external_capacity_changes_match_config_sync() {
 }
 
 #[tokio::test]
+async fn quiet_delete_keeps_the_scoped_generation_floor_for_recommit() {
+    let clock = Arc::new(crate::ManualClock::new(1_800_000_000_000));
+    let engine = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
+    engine.bootstrap(boot(3));
+    for round in 1..=3 {
+        let mut req = request("A", "P", None);
+        req.request_id = format!("parent-{round}").into();
+        turn(&engine, req, ReleaseOutcome::Ok).await;
+        let batch = engine.drain_persistence(DrainRequest::default()).unwrap();
+        assert_eq!(batch.sticky_upserts[0].generation, round);
+        assert!(batch.sticky_reset_watermarks.is_empty());
+        assert_eq!(
+            engine
+                .delete_sticky(&scheduler_proto::StickyQuery {
+                    session_id: Some("P".into()),
+                    record_reset: Some(false),
+                    ..Default::default()
+                })
+                .deleted,
+            1
+        );
+        clock.set(clock.current_ms() - 5000);
+    }
+    turn(&engine, request("B", "P", None), ReleaseOutcome::Ok).await;
+    let batch = engine.drain_persistence(DrainRequest::default()).unwrap();
+    assert_eq!(batch.sticky_upserts[0].generation, 1);
+}
+
+#[tokio::test]
 async fn same_millisecond_success_follows_inflight_commit_and_prior_revocation() {
     let now = 1_800_000_000_000;
     let clock = Arc::new(crate::ManualClock::new(now));

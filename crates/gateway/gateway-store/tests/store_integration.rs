@@ -4759,6 +4759,38 @@ async fn sticky_later_batches_cannot_extend_or_rewind_a_corrected_turn() {
 }
 
 #[tokio::test]
+async fn sticky_rejected_generation_cannot_fence_a_delayed_new_turn() {
+    let Some(pg) = TestPg::open("seat_rejected").await else {
+        return;
+    };
+    seat_schema(&pg, None).await;
+    let store = SchedulerPersistenceStore::new(pg.db());
+    let batch = |id, generation, seen| {
+        serde_json::from_value::<scheduler_proto::DrainResponse>(serde_json::json!({
+            "batch_id":id,"ok":true,"remaining":0,"sticky_upserts":[{
+            "scope_kind":"session","pool_id":"p","model_family":"claude","identity_id":"P",
+            "node_key":"claude_vm:A","node_type":"claude_vm","node_id":"A","api_key_id":"A",
+            "bound_at_ms":1,"last_seen_ms":seen,"generation":generation,"expires_at_ms":60003}]
+        }))
+        .unwrap()
+    };
+    let mut results = Vec::new();
+    for input in [
+        batch(1, 2, 5002),
+        batch(3, 1, 5003),
+        batch(2, 3, 2),
+        batch(2, 3, 2),
+    ] {
+        let outcome = store.persist_drain_outcome(&input).await.unwrap();
+        results.push((outcome.written, outcome.rejected, outcome.no_op));
+    }
+    let rows = store.load_active_sticky_bindings(0).await.unwrap();
+    pg.cleanup().await;
+    assert_eq!(results, [(1, 0, 0), (0, 1, 0), (1, 0, 0), (0, 0, 1)]);
+    assert_eq!(rows[0].generation, 3);
+}
+
+#[tokio::test]
 async fn sticky_reverse_batches_do_not_resurrect_holds() {
     let Some(pg) = TestPg::open("reverse").await else {
         return;

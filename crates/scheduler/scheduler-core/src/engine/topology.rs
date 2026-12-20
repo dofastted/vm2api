@@ -649,6 +649,7 @@ impl SchedulerEngine {
         let _topology = self.topology_overlay.lock();
         if self.role() == scheduler_proto::Role::Standby {
             self.session_sticks.clear();
+            self.retired_sessions.clear();
             self.session_links.clear();
             self.session_latest_stick.clear();
             self.machine_sticks.clear();
