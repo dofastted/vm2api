@@ -961,7 +961,10 @@ fn apply_oauth_usage(
         let last_official = window::parse_timestamp_ms(u["quota_observed_at"]["official"].get(key));
         let recent = sample.into_iter().chain(latest_activity).reduce(f64::max);
         let remaining = recent.map_or(0.0, |t| (300_000.0 - (start - t)).max(0.0));
-        let large_drop = live && current.is_some_and(|v| v >= 0.4 && used <= 0.15);
+        // As in Node's extraIsLiveOpen, a fresh official reading can reopen a limited window.
+        let live_open =
+            live && !window::is_limited(header.get("status"), header.get("utilization"));
+        let large_drop = live_open && current.is_some_and(|v| v >= 0.4 && used <= 0.15);
         let reason = if !chk.allowed {
             Some("reset_boundary")
         } else if active && opts.inflight > 0.0 {
@@ -970,7 +973,7 @@ fn apply_oauth_usage(
             || recent.is_some_and(|t| t >= start || t > probed_ms.unwrap_or(now_ms))
         {
             Some("newer_headers")
-        } else if live && used >= 1.0 && reset > window::parse_reset_ms(off_obj.get("reset")) {
+        } else if live_open && used >= 1.0 && reset > window::parse_reset_ms(off_obj.get("reset")) {
             Some("official_leftover_limit")
         } else if large_drop && remaining > 0.0 && !opts.force_reconcile {
             Some("settle_window")
@@ -1000,11 +1003,10 @@ fn apply_oauth_usage(
             off_obj["reset"] = header["reset"].clone();
         }
         let same_reset = header["reset"] == off_obj["reset"];
-        let was_limited = window::is_official_window_limited(header, now_ms);
         write_official_win(acc, key, off_obj.clone(), &now_iso);
         // Background probes can advance a live counter. A decrease in the same
         // window needs explicit calibration or a new reset boundary.
-        if !active && live && current.is_some_and(|v| v > used) && same_reset && !was_limited {
+        if !active && live_open && current.is_some_and(|v| v > used) && same_reset {
             continue;
         }
         store_header(acc, key, off_obj, &now_iso);
@@ -5214,6 +5216,74 @@ fn import_start_opts() -> vm2_slot::lifecycle::StartOpts {
 #[cfg(test)]
 mod usage_window_tests {
     use super::*;
+
+    fn five_hour_drop(previous: f64, active: bool) -> (Value, Value, Value) {
+        let book = AccountQuotaBook::new(None);
+        book.load(
+            json!({"account_id":"acct", "vm_id":"slot"})
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        let now = 1_800_000_000_000_i64;
+        let ingest = |at: i64, used: f64| {
+            let probe = json!({
+                "ok":true, "limits_present":true, "usage_status":200,
+                "probed_at":window::iso(at as f64),
+                "five_hour":{"utilization":used, "resets_at":window::iso((now + 3600000) as f64)},
+                "seven_day":{"utilization":0.24, "resets_at":window::iso((now + 86400000) as f64)}
+            });
+            let opts = OauthIngestOpts {
+                started_at: Some(json!(at - 10)),
+                active_calibration: active,
+                ..Default::default()
+            };
+            book.ingest_oauth_usage("acct", &probe, &opts, at as f64)
+                .unwrap()
+        };
+        let (before, _) = ingest(now, previous);
+        assert_eq!(before["unified"]["headers"]["5h"]["utilization"], previous);
+        let at = now + 200;
+        let (row, result) = ingest(at, 0.12);
+        let unified = &row["unified"];
+        assert_eq!(unified["official"]["5h"]["utilization"], 0.12);
+        let admission = quota_oauth::official_quota_admission(Some(unified), at as u64).unwrap();
+        assert_eq!(admission.util_5h_pct, Some(12.0));
+        let snapshot = crate::cp_wire::p10live::format_account(&row, None, 0.0, at as f64);
+        let quota =
+            vm2_panel::handlers::slots::quota::quota_from_account(Some(&snapshot), None, at as f64);
+        (unified["headers"]["5h"].clone(), quota, result.calibration)
+    }
+
+    #[test]
+    fn usage_query_reconciles_a_full_window_immediately() {
+        let (header, quota, cal) = five_hour_drop(1.0, true);
+        assert_eq!(cal["retained_windows"], json!([]));
+        assert_eq!(cal["reconciled"], true);
+        assert_eq!(cal["can_force_reconcile"], false);
+        assert_eq!(header["utilization"], 0.12);
+        assert_eq!(header["status"], "active");
+        assert_eq!(quota["utilization_5h"], 0.12);
+    }
+
+    #[test]
+    fn single_and_fleet_probes_reopen_a_full_window_immediately() {
+        // build_probe_all delegates each slot to build_probe_one with active calibration off.
+        let (header, quota, _) = five_hour_drop(1.0, false);
+        assert_eq!(quota["utilization_5h"], 0.12);
+        assert_eq!(header["utilization"], 0.12);
+        assert_eq!(header["status"], "active");
+    }
+
+    #[test]
+    fn usage_query_retains_a_recent_open_window_on_large_drop() {
+        let (header, quota, cal) = five_hour_drop(0.55, true);
+        assert_eq!(cal["retained_windows"][0]["reason"], "settle_window");
+        assert_eq!(cal["reconciled"], false);
+        assert_eq!(cal["can_force_reconcile"], true);
+        assert_eq!(header["utilization"], 0.55);
+        assert_eq!(quota["utilization_5h"], 0.55);
+    }
 
     #[test]
     fn live_quota_reaches_vm_list_and_detail_per_window() {
