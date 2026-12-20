@@ -56,7 +56,8 @@ export type SlotRow = {
   evidence?: Evidence[]
 }
 
-export type JudgeStats = {
+/** Node 版 `JudgeStats`。 */
+export type LegacyJudgeStats = {
   rechecks: number
   false_death: number
   breaker: {
@@ -73,6 +74,25 @@ export type JudgeStats = {
   heal_stopped: { id: string; stopped: string }[]
 }
 
+/** Rust 版 `SlotJudge::stats()`（#4645）。 */
+export type RustJudgeStats = {
+  running?: boolean
+  last_run_at: string | null
+  last_tick_ms?: number | null
+  total_runs?: number
+  counts?: Record<string, number>
+  last_error?: string | null
+  last_error_count?: number
+  breaker?: {
+    tripped: boolean
+    tripped_at?: string | null
+    reason?: string | null
+    incidents_1h?: number
+    reset_at?: string | null
+    reset_by?: string | null
+  } | null
+}
+
 export type SlotsResponse = {
   items: SlotRow[]
   counts: {
@@ -80,18 +100,117 @@ export type SlotsResponse = {
     classes: Record<string, number>
     on_but_unavailable: number
   }
-  judge: JudgeStats
+  judge: LegacyJudgeStats | RustJudgeStats | null
+}
+
+/**
+ * 判定器摘要，两代后端统一成一个形状。拿不到的指标是 `null`（界面写「—」），
+ * 不拿 0 冒充「没有」。`lastRunAt`：字符串 = 上次判定时间，`null` = 尚未判定，
+ * `undefined` = 后端没给这个字段（未知）。
+ */
+export type JudgeView = {
+  lastRunAt?: string | null
+  rechecks: number | null
+  falseDeath: number | null
+  breaker: {
+    tripped: boolean
+    at: string | null
+    incidents: number | null
+    limit: number | null
+    reason: string | null
+  } | null
+  /** `null` = 后端不报这一项（Rust 版），不是「没有停下的」。 */
+  healStopped: { id: string; stopped: string }[] | null
+  lastError: string | null
+}
+
+function rec(v: unknown): Record<string, unknown> | null {
+  return v && typeof v === 'object' && !Array.isArray(v)
+    ? (v as Record<string, unknown>)
+    : null
+}
+function num(v: unknown): number | null {
+  return typeof v === 'number' && Number.isFinite(v) ? v : null
+}
+function str(v: unknown): string | null {
+  return typeof v === 'string' && v ? v : null
+}
+
+export function normalizeJudge(raw: unknown): JudgeView | null {
+  const j = rec(raw)
+  if (!j) return null
+  const b = rec(j.breaker)
+  const lastTick = rec(j.last_tick)
+  let lastRunAt: string | null | undefined
+  if ('last_run_at' in j) lastRunAt = str(j.last_run_at)
+  else if ('last_tick' in j) lastRunAt = lastTick ? str(lastTick.at) : null
+  const heal = Array.isArray(j.heal_stopped)
+    ? j.heal_stopped.flatMap((h) => {
+        const o = rec(h)
+        const id = o ? str(o.id) : null
+        return id ? [{ id, stopped: str(o?.stopped) ?? '' }] : []
+      })
+    : null
+  return {
+    lastRunAt,
+    rechecks: num(j.rechecks),
+    falseDeath: num(j.false_death),
+    breaker: b
+      ? {
+          tripped: b.tripped === true,
+          at: str(b.tripped_at) ?? str(b.at),
+          incidents: num(b.incidents_1h) ?? num(b.count),
+          limit: num(b.limit),
+          reason: str(b.reason),
+        }
+      : null,
+    healStopped: heal,
+    lastError: str(j.last_error),
+  }
 }
 
 export type ArchivedRow = {
   slot_id: string
+  /** Rust：记录文件读不出来时 `invalid: true`，只带 `record_error`，没有 `missing` 等字段。 */
+  invalid?: boolean
+  record_error?: string | null
   archived_at: string | null
-  email: string | null
-  slot_code: string | null
-  source: string | null
-  actor: string | null
-  missing: string[]
-  deferred_remote: { node_id: string; destroyed_at?: string } | null
+  email?: string | null
+  slot_code?: string | null
+  source?: string | null
+  actor?: string | null
+  missing?: string[] | null
+  bytes?: number
+  /** Rust 写 `cleared_at`，Node 写 `destroyed_at`。 */
+  deferred_remote?: {
+    node_id?: string
+    at?: string | null
+    cleared_at?: string | null
+    destroyed_at?: string | null
+  } | null
+}
+
+export type ArchivedResponse = {
+  items: ArchivedRow[]
+  /** Rust：`count`；Node：`archives`。 */
+  usage?: {
+    count?: number
+    archives?: number
+    bytes?: number
+    max_bytes?: number
+    max_age_days?: number
+  } | null
+}
+
+export function archiveCount(data: ArchivedResponse): number {
+  return (
+    num(data.usage?.count) ?? num(data.usage?.archives) ?? data.items.length
+  )
+}
+
+export function remotePending(row: ArchivedRow): boolean {
+  const d = row.deferred_remote
+  return Boolean(d && !(d.cleared_at ?? d.destroyed_at))
 }
 
 export type ReconcileItem = {

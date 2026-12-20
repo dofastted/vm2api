@@ -24,6 +24,13 @@ export function SlotDetail({
 }) {
   const qc = useQueryClient()
   const [note, setNote] = useState('')
+  // 备注草稿只属于当前打开的这一个槽：换槽或关闭（id → null）后清空，
+  // 不能把 A 的备注带进 B 的隔离请求。
+  const [noteFor, setNoteFor] = useState(id)
+  if (noteFor !== id) {
+    setNoteFor(id)
+    setNote('')
+  }
   const detail = useQuery({
     queryKey: ['panel', 'slot-lifecycle', 'slot', id],
     queryFn: ({ signal }) =>
@@ -33,11 +40,18 @@ export function SlotDetail({
     enabled: !!id,
   })
   const act = useMutation({
-    mutationFn: (v: { action: 'quarantine' | 'restore' | 'retire' }) =>
-      api(`/api/panel/lifecycle/slots/${encodeURIComponent(id!)}/${v.action}`, {
-        method: 'POST',
-        body: JSON.stringify({ note: note || undefined }),
-      }),
+    mutationFn: (v: {
+      id: string
+      action: 'quarantine' | 'restore' | 'retire'
+      note: string
+    }) =>
+      api(
+        `/api/panel/lifecycle/slots/${encodeURIComponent(v.id)}/${v.action}`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ note: v.note || undefined }),
+        }
+      ),
     onSuccess: (_d, v) => {
       toast.success(
         {
@@ -52,6 +66,9 @@ export function SlotDetail({
   })
   const row = detail.data
   const lc = row?.lifecycle
+  const runAction = (action: 'quarantine' | 'restore' | 'retire') => {
+    if (id) act.mutate({ id, action, note })
+  }
   return (
     <Sheet open={!!id} onOpenChange={(o) => !o && onClose()}>
       <SheetContent className='w-full overflow-y-auto sm:max-w-xl'>
@@ -61,6 +78,24 @@ export function SlotDetail({
             {row?.email || '—'} · {id}
           </SheetDescription>
         </SheetHeader>
+        {detail.isError ? (
+          <div
+            role='alert'
+            className='mx-4 flex flex-wrap items-center justify-between gap-2 rounded-md border border-red-500/40 bg-red-500/5 p-3 text-sm'
+          >
+            <span>
+              {row ? '刷新失败，下面是上次读到的数据：' : '读取槽位失败：'}
+              {errMessage(detail.error)}
+            </span>
+            <Button
+              size='sm'
+              variant='outline'
+              onClick={() => void detail.refetch()}
+            >
+              重试
+            </Button>
+          </div>
+        ) : null}
         {row && lc ? (
           <div className='space-y-4 px-4 pb-6 text-sm'>
             <div className='grid grid-cols-2 gap-2'>
@@ -184,7 +219,7 @@ export function SlotDetail({
                     <Button
                       size='sm'
                       disabled={act.isPending}
-                      onClick={() => act.mutate({ action: 'restore' })}
+                      onClick={() => runAction('restore')}
                     >
                       复核并恢复
                     </Button>
@@ -193,7 +228,7 @@ export function SlotDetail({
                       size='sm'
                       variant='outline'
                       disabled={act.isPending}
-                      onClick={() => act.mutate({ action: 'quarantine' })}
+                      onClick={() => runAction('quarantine')}
                     >
                       隔离
                     </Button>
@@ -208,7 +243,7 @@ export function SlotDetail({
                           '退役会先归档凭据包，再销毁槽并释放资源，不能撤回（拆除前可在虚拟机页取消）。继续？'
                         )
                       )
-                        act.mutate({ action: 'retire' })
+                        runAction('retire')
                     }}
                   >
                     退役
@@ -217,7 +252,7 @@ export function SlotDetail({
               </div>
             ) : null}
           </div>
-        ) : (
+        ) : detail.isError ? null : (
           <div className='p-4 text-sm text-muted-foreground'>加载中…</div>
         )}
       </SheetContent>

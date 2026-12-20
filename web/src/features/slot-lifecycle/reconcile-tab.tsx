@@ -1,7 +1,7 @@
 import { useMemo } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
-import { api } from '@/lib/api'
+import { ApiError, api } from '@/lib/api'
 import { fmtAgo } from '@/lib/format'
 import { Button } from '@/components/ui/button'
 import {
@@ -11,19 +11,28 @@ import {
   type ReconcileReport,
 } from './shared'
 
+/**
+ * 404 `inventory_not_run` = 还没扫描过，返回 `null`；其它失败照常抛出，
+ * 不能伪装成「没有发现孤儿」。
+ */
+export function fetchReconcileReport({
+  signal,
+}: { signal?: AbortSignal } = {}): Promise<ReconcileReport | null> {
+  return api<ReconcileReport>('/api/panel/lifecycle/reconcile', {
+    signal,
+  }).catch((e: unknown) => {
+    if (e instanceof ApiError && e.status === 404) return null
+    throw e
+  })
+}
+
 export function ReconcileTab() {
   const qc = useQueryClient()
   const q = useQuery({
     queryKey: ['panel', 'slot-lifecycle', 'reconcile'],
-    // 404 = no scan yet.
-    queryFn: ({ signal }) =>
-      api<ReconcileReport>('/api/panel/lifecycle/reconcile', { signal }).catch(
-        (e: { status?: number }) => {
-          if (e?.status === 404) return { items: [] } as ReconcileReport
-          throw e
-        }
-      ),
+    queryFn: fetchReconcileReport,
   })
+  const neverScanned = q.data === null
   const run = useMutation({
     mutationFn: () => api('/api/panel/lifecycle/reconcile?run=1'),
     onSuccess: () => {
@@ -78,11 +87,34 @@ export function ReconcileTab() {
     return [...m.entries()].sort(([a], [b]) => a.localeCompare(b))
   }, [q.data])
   const rc = q.data?.reconcile
+  const scannedAt = rc?.at ?? q.data?.at
   return (
     <div className='space-y-3'>
+      {q.isError ? (
+        <div
+          role='alert'
+          className='flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-500/40 bg-red-500/5 p-3 text-sm'
+        >
+          <span>
+            {q.data ? '刷新失败，下面是上次读到的结果：' : '读取对账结果失败：'}
+            {errMessage(q.error)}
+          </span>
+          <Button size='sm' variant='outline' onClick={() => void q.refetch()}>
+            重试
+          </Button>
+        </div>
+      ) : null}
       <div className='flex flex-wrap items-center gap-2 text-sm'>
         <span className='text-muted-foreground'>
-          {rc ? `上次对账 ${fmtAgo(rc.at)}` : '尚未对账'}
+          {q.data
+            ? scannedAt
+              ? `上次对账 ${fmtAgo(scannedAt)}`
+              : '上次对账时间未知'
+            : neverScanned
+              ? '尚未扫描，点「立即扫描」开始一次（只读）'
+              : q.isError
+                ? '对账状态未知'
+                : '加载中…'}
           {rc?.fixes_skipped ? `（本轮不修：${rc.fixes_skipped}）` : ''}
           {rc?.rounds && rc.rounds > 1 ? `（连续 ${rc.rounds} 轮清积压）` : ''}
         </span>
@@ -97,7 +129,13 @@ export function ReconcileTab() {
       </div>
       {groups.length === 0 ? (
         <div className='rounded-lg border p-6 text-center text-sm text-muted-foreground'>
-          没有发现孤儿
+          {q.data
+            ? '没有发现孤儿'
+            : neverScanned
+              ? '还没有扫描结果'
+              : q.isError
+                ? '加载失败'
+                : '加载中…'}
         </div>
       ) : (
         groups.map(([check, list]) => {

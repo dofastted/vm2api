@@ -20,6 +20,7 @@ import {
   STATES,
   STATE_META,
   errMessage,
+  normalizeJudge,
   type LifecycleState,
   type SlotRow,
   type SlotsResponse,
@@ -65,10 +66,27 @@ export function SlotsTab() {
         }),
     [q.data, state, onUnavailable]
   )
-  const judge = q.data?.judge
-  const counts = q.data?.counts.states ?? {}
+  // 两代后端（Node JudgeStats / Rust SlotJudge::stats）统一归一化；缺的指标显示「—」。
+  const judge = q.data ? normalizeJudge(q.data.judge) : null
+  const counts = q.data?.counts?.states
+  const fmtCount = (n: number | null | undefined) =>
+    n == null ? '—' : String(n)
   return (
     <div className='space-y-4'>
+      {q.isError ? (
+        <div
+          role='alert'
+          className='flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-500/40 bg-red-500/5 p-3 text-sm'
+        >
+          <span>
+            {q.data ? '刷新失败，下面是上次读到的数据：' : '读取槽位失败：'}
+            {errMessage(q.error)}
+          </span>
+          <Button size='sm' variant='outline' onClick={() => void q.refetch()}>
+            重试
+          </Button>
+        </div>
+      ) : null}
       <div className='grid grid-cols-2 gap-3 sm:grid-cols-6'>
         {(['active', 'degraded', 'quarantined', 'retiring'] as const).map(
           (s) => (
@@ -85,7 +103,7 @@ export function SlotsTab() {
                 {STATE_META[s].label}
               </div>
               <div className={cn('text-2xl font-semibold', STATE_META[s].tone)}>
-                {counts[s] ?? 0}
+                {counts ? (counts[s] ?? 0) : '—'}
               </div>
             </button>
           )
@@ -100,26 +118,31 @@ export function SlotsTab() {
         >
           <div className='text-xs text-muted-foreground'>开着但用不了</div>
           <div className='text-2xl font-semibold text-amber-600 dark:text-amber-400'>
-            {q.data?.counts.on_but_unavailable ?? 0}
+            {fmtCount(q.data?.counts?.on_but_unavailable)}
           </div>
         </button>
         <div className='rounded-lg border p-3 text-xs'>
           <div className='text-muted-foreground'>早复核 / 推翻</div>
           <div className='text-lg font-semibold'>
-            {judge?.rechecks ?? 0} / {judge?.false_death ?? 0}
+            {fmtCount(judge?.rechecks)} / {fmtCount(judge?.falseDeath)}
           </div>
           <div className='text-muted-foreground'>
-            {judge?.last_tick
-              ? `上次判定 ${fmtAgo(judge.last_tick.at)}`
-              : '尚未判定'}
+            {!judge || judge.lastRunAt === undefined
+              ? '判定时间未知'
+              : judge.lastRunAt
+                ? `上次判定 ${fmtAgo(judge.lastRunAt)}`
+                : '尚未判定'}
           </div>
         </div>
       </div>
       {judge?.breaker?.tripped ? (
         <div className='flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-500/40 bg-red-500/5 p-3 text-sm'>
-          <span>
-            熔断中：1 小时内新增隔离 {judge.breaker.count} 个（上限{' '}
-            {judge.breaker.limit}）。自动停机和自动修复已暂停。
+          <span title={judge.breaker.reason ?? undefined}>
+            熔断中：1 小时内新增隔离 {fmtCount(judge.breaker.incidents)} 个
+            {judge.breaker.limit != null
+              ? `（上限 ${judge.breaker.limit}）`
+              : ''}
+            。自动停机和自动修复已暂停。
           </span>
           <Button
             size='sm'
@@ -131,10 +154,10 @@ export function SlotsTab() {
           </Button>
         </div>
       ) : null}
-      {judge && judge.heal_stopped.length > 0 ? (
+      {judge?.healStopped?.length ? (
         <div className='rounded-lg border border-amber-500/40 bg-amber-500/5 p-3 text-sm'>
           自愈已停止、需要人工处理：
-          {judge.heal_stopped.map((h) => (
+          {judge.healStopped.map((h) => (
             <button
               key={h.id}
               type='button'
@@ -227,7 +250,13 @@ export function SlotsTab() {
                   colSpan={8}
                   className='text-center text-muted-foreground'
                 >
-                  {q.isLoading ? '加载中…' : '没有槽位'}
+                  {!q.data
+                    ? q.isError
+                      ? '加载失败'
+                      : '加载中…'
+                    : q.data.items.length
+                      ? '没有符合筛选的槽位'
+                      : '没有槽位'}
                 </TableCell>
               </TableRow>
             ) : null}
