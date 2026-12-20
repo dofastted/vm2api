@@ -981,6 +981,12 @@ pub fn apply_failure(
                 }
             }
             ErrorClass::Overloaded529 => {
+                // Short cooldowns also gate VM seat probes after promotion.
+                // Other providers keep their long-cooldown persistence policy.
+                let persist_threshold = match lease.node_type {
+                    NodeType::ClaudeVm | NodeType::CodexVm => 0,
+                    _ => LONG_COOLDOWN_PERSIST_THRESHOLD_MS,
+                };
                 let deterministic_overload = failure
                     .quota_headers
                     .as_ref()
@@ -1046,8 +1052,7 @@ pub fn apply_failure(
                     }
                     emit_cooldown_detail =
                         Some(format!("node dur_ms={dur_ms} reason=overloaded_529"));
-                    // Even the first short 529 step blocks seat admission after promotion.
-                    if st.node_cooldown_until_ms > now_ms {
+                    if dur_ms > persist_threshold {
                         pre_snap.persisted_node_penalty = true;
                         penalty_to_persist = Some(NodePenaltyDto {
                             codex_grant: lease.codex_grant.clone(),
@@ -1106,7 +1111,7 @@ pub fn apply_failure(
                         }
                     }
                     emit_cooldown_detail = Some(format!("model={scope} dur_ms={dur_ms}"));
-                    if entry.until_ms > now_ms {
+                    if dur_ms > persist_threshold {
                         pre_snap.persisted_model_penalty = true;
                         penalty_to_persist = Some(NodePenaltyDto {
                             codex_grant: lease.codex_grant.clone(),
