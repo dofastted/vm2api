@@ -1,22 +1,27 @@
 /**
- * #4669 gate v6 — 257 tests. Copy to web/src/features/logs/item62-4669-gate-v6-invariant.test.tsx
- * From web/ run ./node_modules/.bin/vitest run src/features/logs/item62-4669-gate-v6-invariant.test.tsx
- * No new exports or options. All deadlines are virtual and all counters are HTTP requests.
+ * #4669 gate v7 — 447 tests. Replaces v6. Copy to web/src/features/logs/item62-4669-gate-v7-invariant.test.tsx
+ * From web/ run ./node_modules/.bin/vitest run src/features/logs/item62-4669-gate-v7-invariant.test.tsx
+ * No new production exports or options. All deadlines are virtual.
  * A: T=45s (v4 normal maximum 43.25s) + 5s main / 3s fullscreen + 1.5s slack.
- * Includes a first GET stuck at headers or mid-body. The individual request never
- * completes by itself. Other requests can succeed throughout the 60s/150s fault,
- * so the client must abort and recover by the same visibility deadline.
+ * A held transport fails at 60/150s if still open. Like dev, a first GET may stay
+ * pending throughout. Check D during the hold and start A on release. Handshake
+ * snapshots are SSE-only, so apply the same recovery budget without prescribing
+ * cancellation. v2-v5 separately cover their watchdog and obsolete generations.
+ * A successful native read owns first paint through headers AND body, even past T.
+ * No client deadline or competing read. Allow 500ms after completion for React.
  * B: 125s after service restoration covers an old 40s watchdog, 18s max jittered
  * backoff, 38s headers, 6.5s snapshot, 15s heartbeat and 7.5s slack. Then require
  * live delivery, 16s with zero polls, and an applied cursor on a forced reconnect.
- * C: v5's ten normal paths and manual Retry control remain in force.
+ * A superseded response must not undo newer cache rows or their applied cursor.
+ * C: retain v5 normal paths and manual Retry. Fragmented heartbeat comments are
+ * valid. Every explicit reset owns a fresh T even in a single React commit.
  * D: per rolling 60s during failure allow 10 subscriptions (1/2/4/8/15s capped
  * backoff with -20% jitter gives at most 8 starts, plus two transition slots),
  * 24 main / 32 fullscreen list GETs (12/20 polls + 10 handshakes + 2 retries).
  * From the third EOF, gaps must exceed initial jitter (1.2s) even for 15s streams.
- * Per seed: 20 EOF + 12 recovery + 8 hanging reads and 3 families x 14 staggered
+ * Per seed: 20 EOF + 12 recovery + 8 held reads and 3 families x 14 staggered
  * v5 prefixes. Slow probes start only after observing a fallback GET. A resumed
- * probe uses replay; only a fresh probe needs a post-connect snapshot.
+ * probe uses replay. Only a fresh probe needs a post-connect snapshot.
  */
 import { act, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
@@ -29,7 +34,9 @@ import {
 } from '@tanstack/react-query'
 import type { UsageLogRow } from '@/types/panel-usage-logs'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { USAGE_LOGS_BATCH_QUERY_KEY } from './queries'
+import { resetPanelQuerySession } from '@/lib/query-session'
+import { setSession, clearSession, onPanelSessionChanged } from '@/lib/session'
+import { USAGE_LOGS_BATCH_QUERY_KEY, refreshUsageLogsQueries } from './queries'
 import { useLiveUsageLogs } from './use-live-usage-logs'
 import { VirtualizedLogsTable } from './virtualized-logs-table'
 
@@ -300,18 +307,31 @@ async function delay(ms: number, signal?: AbortSignal) {
   })
 }
 
-// An individual TCP exchange can wedge while independent requests still work.
-// There is no server timer. Only the caller's AbortSignal can end this exchange.
-function wedge(part: Hang['part'], signal?: AbortSignal) {
-  if (part === 'headers') return waitForAbort(signal)
+// Pause either side of HTTP 200. A broken connection eventually rejects. A
+// healthy one resumes the original JSON body, including its initial bytes.
+async function heldRead(
+  part: Hang['part'],
+  duration: number,
+  signal?: AbortSignal,
+  page?: Page
+) {
+  const finish = async () => {
+    await delay(duration, signal)
+    if (!page) throw new TypeError('Transport reset')
+    return page
+  }
+  if (part === 'headers') return json(await finish())
+  const encoder = new TextEncoder()
   return new Response(
     new ReadableStream<Uint8Array>({
       start(controller) {
-        controller.enqueue(new TextEncoder().encode('{"ok":true,"data":'))
-        signal?.addEventListener(
-          'abort',
-          () => controller.error(new DOMException('Aborted', 'AbortError')),
-          { once: true }
+        controller.enqueue(encoder.encode('{"ok":true,"data":'))
+        void finish().then(
+          (data) => {
+            controller.enqueue(encoder.encode(JSON.stringify(data) + '}'))
+            controller.close()
+          },
+          (error) => controller.error(error)
         )
       },
     }),
@@ -335,6 +355,9 @@ class Backend {
   private snapshotFailures = 0
   private timeout = false
   outage?: Outage
+  slowFirst?: Pick<Hang, 'part' | 'duration'>
+  pingChunks = [': ping\n\n']
+  invalidFrame = ''
   hang?: Hang
   wedged?: Call
   lifetime = 100
@@ -390,10 +413,14 @@ class Backend {
       this.nextSnapshot = !after && outage !== 'ping-only'
       stream.push(outage === 'ping-only' ? ': ping\n\n' : ': connected\n\n')
       if (outage) {
+        if (this.invalidFrame) stream.push(this.invalidFrame)
         setTimeout(stream.close, this.lifetime)
         return
       }
-      const heartbeat = setInterval(() => stream.push(': ping\n\n'), 15000)
+      const heartbeat = setInterval(
+        () => this.pingChunks.forEach(stream.push),
+        15000
+      )
       signal?.addEventListener('abort', () => clearInterval(heartbeat), {
         once: true,
       })
@@ -427,6 +454,13 @@ class Backend {
     if (url.pathname !== path || url.searchParams.has('cursor_id'))
       throw Error(`Unexpected request ${url}`)
     this.lists.push(call)
+    if (this.slowFirst && this.lists.length === 1) {
+      return heldRead(this.slowFirst.part, this.slowFirst.duration, signal, {
+        logs: [...this.rows],
+        hasMore: false,
+        nextCursor: null,
+      })
+    }
     const snapshot = this.nextSnapshot
     this.nextSnapshot = false
     if (
@@ -435,7 +469,7 @@ class Backend {
       (this.hang.phase === 'snapshot') === snapshot
     ) {
       this.wedged = call
-      return wedge(this.hang.part, signal)
+      return heldRead(this.hang.part, this.hang.duration, signal)
     }
     // A reset must commit the empty query state before its fresh page arrives.
     if (this.hang?.phase === 'snapshot' && !this.wedged && !snapshot)
@@ -560,7 +594,11 @@ async function mount(api: Backend, fullscreen: boolean, autoRefresh = true) {
     },
   })
   const root = createRoot(node('div') as unknown as HTMLDivElement)
+  let currentFilters = filters
+  let currentKey = key
   function Host() {
+    const filters = currentFilters
+    const key = currentKey
     const scrollRef = useRef<HTMLDivElement>(null)
     const [mainReady, setMainReady] = useState(false)
     const [fullReady, setFullReady] = useState(false)
@@ -612,23 +650,53 @@ async function mount(api: Backend, fullscreen: boolean, autoRefresh = true) {
     act(() => root.unmount())
     qc.clear()
   }
-  await act(async () =>
-    root.render(
-      <QueryClientProvider client={qc}>
-        <Host />
-      </QueryClientProvider>
+  const render = () =>
+    act(async () =>
+      root.render(
+        <QueryClientProvider client={qc}>
+          <Host />
+        </QueryClientProvider>
+      )
     )
-  )
+  await render()
   await tick(10)
   await tick(50)
   const rows = () =>
     qc
-      .getQueryData<InfiniteData<Page, Cursor | null>>(key)
+      .getQueryData<InfiniteData<Page, Cursor | null>>(currentKey)
       ?.pages[0]?.logs.map((r) => r.requestId) ?? []
   return {
     api,
     rows,
     pollMs: fullscreen ? 3000 : 5000,
+    changeFilter: async () => {
+      currentFilters = { model: 'test' }
+      currentKey = [...USAGE_LOGS_BATCH_QUERY_KEY, currentFilters]
+      await render()
+    },
+    // Await even the native GET within act: React can commit just the final
+    // state. Never force an intermediate snapshotReady=false render here.
+    refresh: () =>
+      act(async () => {
+        await refreshUsageLogsQueries(qc)
+      }),
+    loginAgain: async () => {
+      const unsubscribe = onPanelSessionChanged(() => {
+        void resetPanelQuerySession(qc)
+      })
+      try {
+        await act(async () => {
+          clearSession()
+          await resetPanelQuerySession(qc)
+          root.render(null)
+        })
+        setSession('fixture-b', 'bob')
+        await resetPanelQuerySession(qc)
+        await render()
+      } finally {
+        unsubscribe()
+      }
+    },
     retry: () => tick(5, () => retryClick?.()),
     // Exercise a new native read on the same mounted page, as after a reset.
     reset: () =>
@@ -808,17 +876,16 @@ async function exercise(test: Case) {
     await until(Date.now() + 3000, () => Boolean(api.wedged))
     const stuck = api.wedged
     if (!stuck) throw Error('expected a wedged HTTP request')
-    await advance(50 + Math.floor(random() * 300))
-    await insertDuring(h, 'early')
-    expect.soft(stuck.signal?.aborted, 'A: wedged GET still pending').toBe(true)
     const end = stuck.at + fault.hang.duration
-    await advance(end - Date.now() - 2000)
-    api.insert('late')
-    const deadline = Date.now() + visibilityMs(h)
+    await advance(50 + Math.floor(random() * 300))
+    api.insert('during-hold')
     await advance(end - Date.now())
     budget(h, stuck.at, end)
     api.hang = undefined
-    await visible(h, 'late', deadline)
+    api.insert('after-release')
+    const deadline = end + visibilityMs(h)
+    await visible(h, 'during-hold', deadline)
+    await visible(h, 'after-release', deadline)
     await recover(h, null, -1)
     return
   }
@@ -865,7 +932,264 @@ async function exercise(test: Case) {
   budget(h, start, Date.now())
   await recover(h, anchor, firstStream)
 }
-describe('#4669 v6', () => {
+// An old exchange may already have completed below the cancellation boundary.
+// Deliver its captured payload even after abort to exercise the write guard.
+function holdObsolete(
+  api: Backend,
+  kind: 'poll' | 'snapshot' | 'probe',
+  pollMs: number
+) {
+  const start = Date.now()
+  const original = api.fetch
+  let release: (() => void) | undefined
+  api.fetch = async (input, init) => {
+    const url = new URL(
+      input instanceof Request ? input.url : String(input),
+      'http://localhost'
+    )
+    const stream = url.pathname === `${path}/stream`
+    const elapsed = Date.now() - start
+    const target =
+      kind === 'probe'
+        ? stream && elapsed >= 60000
+        : !stream &&
+          (kind === 'snapshot'
+            ? api.streams.length === 1
+            : elapsed >= 60000 - pollMs)
+    if (!target || release) return original(input, init)
+    const call = { url, signal: init?.signal ?? undefined, at: Date.now() }
+    if (stream) api.streams.push(call)
+    else api.lists.push(call)
+    const stale = row('superseded', 0)
+    const response = stream
+      ? new Response(': connected\n\n' + log(999, stale), {
+          headers: { 'Content-Type': 'text/event-stream' },
+        })
+      : json({ logs: [stale, base], hasMore: false, nextCursor: null })
+    return new Promise<Response>((resolve) => {
+      release = () => resolve(response)
+    })
+  }
+  return {
+    pending: () => Boolean(release),
+    deliver: () => {
+      if (!release) throw Error('Old exchange was not captured')
+      release()
+    },
+  }
+}
+
+function sessionStorageFixture() {
+  const values = new Map([
+    ['kin_console_token', 'fixture'],
+    ['kin_console_user', 'alice'],
+  ])
+  vi.stubGlobal('localStorage', {
+    getItem: (name: string) => values.get(name) ?? null,
+    setItem: (name: string, value: string) => values.set(name, value),
+    removeItem: (name: string) => values.delete(name),
+  })
+}
+
+for (const view of ['main', 'fullscreen'] as const) {
+  const fullscreen = view === 'fullscreen'
+  describe(`#4669 v7 ${view}`, () => {
+    const modes = [
+      { name: 'live', outage: undefined, lifetime: 0 },
+      { name: '404', outage: '404' as const, lifetime: 0 },
+      { name: '503', outage: '503' as const, lifetime: 0 },
+      ...lifetimes.map((lifetime) => ({
+        name: `EOF-${lifetime}`,
+        outage: 'short' as const,
+        lifetime,
+      })),
+    ]
+    for (const part of ['headers', 'body'] as const) {
+      for (const duration of [31000, 45000, 60000, 90000]) {
+        it.each(modes)(
+          `slow first ${part} ${duration} $name`,
+          async ({ outage, lifetime }) => {
+            const api = new Backend()
+            api.slowFirst = { part, duration }
+            api.outage = outage
+            api.lifetime = lifetime
+            api.insert('first-page')
+            const h = await mount(api, fullscreen)
+            const first = api.lists[0]
+            const arrival = first.at + duration
+            await advance(arrival - Date.now() - 1)
+            expect
+              .soft(api.lists.length, 'A: native read is still the sole owner')
+              .toBe(1)
+            expect
+              .soft(
+                first.signal?.aborted ?? false,
+                'A: interrupted before completion'
+              )
+              .toBe(false)
+            await advance(501)
+            expect
+              .soft(
+                first.signal?.aborted ?? false,
+                'A: normal first response was cancelled'
+              )
+              .toBe(false)
+            expect
+              .soft(h.rows(), 'A: first paint within 500ms')
+              .toContain('first-page')
+            expect
+              .soft(
+                api.lists.filter((c) => c.at < arrival),
+                'A: overlapping first GETs'
+              )
+              .toHaveLength(1)
+            await advance(10000)
+            budget(h, first.at, Date.now())
+            expect
+              .soft(api.streams.length, 'stream mode reached after first paint')
+              .toBeGreaterThan(0)
+          }
+        )
+      }
+    }
+    for (const kind of ['poll', 'snapshot', 'probe'] as const) {
+      it.each([200, 3000, 11000])(
+        `late ${kind} -> current snapshot + SSE, lag %ims`,
+        async (lag) => {
+          const api = new Backend()
+          if (kind !== 'snapshot') api.outage = '503'
+          const start = Date.now()
+          const old = holdObsolete(api, kind, fullscreen ? 3000 : 5000)
+          const h = await mount(api, fullscreen)
+          await until(start + 61000, old.pending)
+          expect(old.pending(), 'superseded HTTP exchange reached').toBe(true)
+          api.outage = undefined
+          if (kind === 'snapshot') {
+            await tick(0, () => api.disconnect())
+          } else if (kind === 'probe') {
+            await h.changeFilter()
+          } else {
+            // A pre-probe polling response is still on the wire. The new stream
+            // registers at 60s, then a row arrives inside its 1s handshake window.
+            api.snapshotMs = 1000
+            await advance(start + 60500 - Date.now())
+          }
+          if (kind !== 'poll')
+            await until(Date.now() + 4000, () =>
+              h.rows().some((id) => id?.startsWith('snapshot-'))
+            )
+          await h.insert('handed-off')
+          await advance(1500)
+          expect(h.rows(), 'new owner must apply the handoff').toEqual(
+            api.expected
+          )
+          const applied = api.cursor
+          await advance(lag)
+          await tick(1, old.deliver)
+          expect
+            .soft(h.rows(), 'B: stale response rewrote current rows')
+            .toEqual(api.expected)
+          await advance(1000)
+          expect
+            .soft(h.rows(), 'B: stale stream data committed later')
+            .toEqual(api.expected)
+          const index = api.streams.length
+          await tick(0, () => api.disconnect())
+          await advance(2000)
+          expect
+            .soft(
+              api.streams[index]?.url.searchParams.get('after'),
+              'B: handoff lost its cursor'
+            )
+            .toBe(applied)
+          expect
+            .soft(h.rows(), 'B: cache and applied cursor must agree')
+            .toEqual(api.expected)
+        }
+      )
+    }
+    for (const action of ['refresh', 'changeFilter', 'loginAgain'] as const) {
+      it.each([500, 12000, 36000, 44000])(
+        `reset ${action} at %ims`,
+        async (offset) => {
+          sessionStorageFixture()
+          const api = new Backend()
+          const h = await mount(api, fullscreen)
+          await h.insert('anchor')
+          api.outage = 'reject'
+          await tick(0, () => api.disconnect())
+          await advance(offset - 1)
+          const resetAt = Date.now()
+          await h[action]()
+          await advance(500)
+          expect(h.rows(), 'reset must finish its own page one').toContain(
+            'anchor'
+          )
+          const initialReads = api.lists.length
+          api.insert('after-reset')
+          await advance(resetAt + 45000 - Date.now() - 1)
+          expect
+            .soft(api.lists.length, 'C: previous clock leaked through reset')
+            .toBe(initialReads)
+          await visible(h, 'after-reset', resetAt + visibilityMs(h))
+          budget(h, resetAt, Date.now())
+        }
+      )
+    }
+    const ping = ': ping\n\n'
+    it.each([1, 2, 3, 4, 5, 6])(
+      'fragmented ping split at byte %i',
+      async (cut) => {
+        const api = new Backend()
+        api.pingChunks = [ping.slice(0, cut), ping.slice(cut)]
+        const h = await mount(api, fullscreen)
+        await advance(110000)
+        expect(
+          api.lists,
+          'C: healthy fragmented heartbeat triggered polling'
+        ).toHaveLength(2)
+        expect(api.streams).toHaveLength(1)
+        await h.insert('after-heartbeat')
+        expect(h.rows()).toEqual(api.expected)
+      }
+    )
+    for (const event of ['log', 'log_remove'] as const) {
+      it.each(['{broken', '[]'])(
+        `invalid ${event} %s across EOF`,
+        async (payload) => {
+          const api = new Backend()
+          const h = await mount(api, fullscreen)
+          await h.insert('anchor')
+          api.outage = 'short'
+          api.invalidFrame = `event: ${event}\ndata: ${payload}\n\n`
+          const start = Date.now()
+          await tick(0, () => api.disconnect())
+          await advance(120000)
+          budget(h, start, Date.now())
+          const attempts = api.streams.slice(1)
+          expect(attempts.length).toBeGreaterThan(3)
+          expect
+            .soft(
+              attempts
+                .slice(3)
+                .every(
+                  (c, i) => c.at - attempts[i + 2].at - api.lifetime >= 1500
+                ),
+              'D: invalid data reset backoff'
+            )
+            .toBe(true)
+          expect(
+            attempts.every(
+              (c) => c.url.searchParams.get('after') === api.cursor
+            )
+          ).toBe(true)
+        }
+      )
+    }
+  })
+}
+
+describe('#4669 v7', () => {
   it.each(matrix.map((test) => [test.name, test] as const))(
     '%s',
     (_name, test) => exercise(test)
