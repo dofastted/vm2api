@@ -5,6 +5,7 @@ import {
   type UseMutationOptions,
   type useMutation as UseMutationFn,
 } from '@tanstack/react-query'
+import { Route as GeminiRoute } from '@/routes/_authenticated/vm/gemini/$id/route'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { expect, test, vi } from 'vitest'
 import * as apiModule from '@/lib/api'
@@ -12,6 +13,7 @@ import { ApiError } from '@/lib/api'
 import { setSession } from '@/lib/session'
 import { proxiesQueryOptions } from '@/features/proxies/queries'
 import { patchGeminiConfig } from '@/features/settings/queries'
+import { GeminiDetail } from '@/features/vm/gemini-detail-page'
 import {
   GeminiEnvironments,
   GeminiLogin,
@@ -143,7 +145,9 @@ const routerSearch = vi.hoisted(() => ({
   tab: undefined as string | undefined,
 }))
 
-vi.mock('@tanstack/react-router', () => ({
+vi.mock('@tanstack/react-router', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@tanstack/react-router')>()),
+  useNavigate: () => vi.fn(),
   Link: ({ children }: { children: string }) => <a>{children}</a>,
   useSearch: ({
     select,
@@ -236,6 +240,31 @@ vi.mock('@/components/ui/alert-dialog', () => ({
   ),
 }))
 
+// 在服务端渲染时也遍历菜单项，沿用按钮的点击与禁用状态检查。
+vi.mock('@/components/ui/dropdown-menu', async () => {
+  const { Button } = await import('@/components/ui/button')
+  const Group = ({ children }: { children: ReactNode }) => <>{children}</>
+  return {
+    DropdownMenu: Group,
+    DropdownMenuTrigger: Group,
+    DropdownMenuContent: Group,
+    DropdownMenuSeparator: () => null,
+    DropdownMenuItem: ({
+      children,
+      onSelect,
+      disabled,
+    }: {
+      children: ReactNode
+      onSelect: () => void
+      disabled?: boolean
+    }) => (
+      <Button disabled={disabled} onClick={onSelect}>
+        {children}
+      </Button>
+    ),
+  }
+})
+
 vi.mock('@/components/ui/button', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/components/ui/button')>()
   const textOf = (node: unknown): string => {
@@ -262,12 +291,38 @@ vi.mock('@/components/ui/button', async (importOriginal) => {
   }
 })
 
+test('Gemini host route guards every entry before loading inventory', () => {
+  expect(GeminiRoute.options.component).toBeDefined()
+  const queryClient = new QueryClient()
+  const guard = () =>
+    GeminiRoute.options.beforeLoad!({ context: { queryClient } } as never)
+  for (const role of [undefined, 'super', 'user']) {
+    queryClient.setQueryData(['panel', 'me'], { role })
+    expect(guard).toThrow(
+      expect.objectContaining({
+        options: expect.objectContaining({ to: '/vm', replace: true }),
+      })
+    )
+    expect(
+      queryClient.getQueryData(['panel', 'gemini-environments'])
+    ).toBeUndefined()
+  }
+  queryClient.setQueryData(['panel', 'me'], { role: 'admin' })
+  expect(guard).not.toThrow()
+  const validate = GeminiRoute.options.validateSearch!
+  if (typeof validate !== 'function') throw new Error('缺少 Gemini 入口校验')
+  for (const action of ['test', 'proxy', 'reauth'])
+    expect(validate({ action })).toEqual({ action })
+  expect(validate({ action: 'delete' })).toEqual({})
+  queryClient.clear()
+})
+
 function showGemini(
   available: boolean,
   view: 'import' | 'vm' = 'import',
   kind: 'oauth' | 'api_key' = 'oauth',
   status: Partial<GeminiInventory> = {},
-  role: 'admin' | 'user' = 'user'
+  role: 'admin' | 'user' = view === 'vm' ? 'admin' : 'user'
 ) {
   const client = new QueryClient()
   client.setQueryData(['panel', 'me'], { role })
@@ -349,9 +404,11 @@ function showGemini(
   })
   return renderToStaticMarkup(
     <QueryClientProvider client={client}>
-      <GeminiEnvironments
-        environmentId={view === 'vm' ? 'gemini-one' : undefined}
-      />
+      {view === 'vm' ? (
+        <GeminiDetail id='gemini-one' />
+      ) : (
+        <GeminiEnvironments />
+      )}
     </QueryClientProvider>
   )
 }
@@ -420,9 +477,32 @@ test('VM details distinguish missing Antigravity files from OAuth host prerequis
     payload_state: 'installed',
     release_activated: true,
   }
-  expect(showGemini(true, 'vm', 'oauth', planStatus, 'admin')).toContain(
-    '未绑定官方 OAuth'
-  )
+  geminiHarness.hooks = { values: [], cursor: 0 }
+  try {
+    geminiHarness.buttonClicks.length = 0
+    const first = showGemini(true, 'vm', 'oauth', planStatus, 'admin')
+    expect(first).not.toContain('未绑定官方 OAuth')
+    const plan = geminiHarness.buttonClicks.find(
+      (b) => b.label === '编辑转发链路'
+    )
+    expect(plan).toBeDefined()
+    plan?.onClick?.()
+    geminiHarness.hooks.cursor = 0
+    expect(showGemini(true, 'vm', 'oauth', planStatus, 'admin')).toContain(
+      '未绑定官方 OAuth'
+    )
+  } finally {
+    geminiHarness.hooks = null
+  }
+  geminiHarness.queries.length = 0
+  const user = showGemini(true, 'vm', 'oauth', planStatus, 'user')
+  expect(user).not.toContain('编辑转发链路')
+  expect(user).not.toContain('fixture@example.test')
+  expect(
+    geminiHarness.queries.find((q) =>
+      q.queryKey?.includes('gemini-environments')
+    )?.enabled
+  ).toBe(false)
   expect(showGemini(true, 'vm', 'oauth', planStatus, 'user')).not.toContain(
     '未绑定官方 OAuth'
   )
@@ -456,7 +536,19 @@ test('Gemini import renders streamlined 2-choice OAuth / RT-JSON flow without AP
 })
 
 test('VM page renders Gemini inventory and measured data without treating the host as a VM slot', () => {
-  const html = showGemini(true, 'vm')
+  const html = showGemini(true, 'vm', 'oauth', {
+    payload_state: 'installed',
+    release_activated: true,
+  })
+  expect(html).toContain('测试连接')
+  expect(showGemini(true, 'vm')).not.toContain('测试连接')
+  expect(html).toContain('近 7 天请求')
+  expect(html).toContain('共享额度')
+  expect(html).toContain('健康检查')
+  expect(html).toContain('近期事件')
+  expect(html).toContain('网络与调度')
+  expect(html).toContain('账号与授权')
+  expect(html).not.toContain('role="dialog"')
   expect(html).toContain('Gemini 宿主环境')
   expect(html).toContain('fixture@example.test')
   expect(html).toContain('fixture-project')
@@ -556,7 +648,7 @@ test('CRAGGemini subscription mode renders subscription status and seat bind/rel
   })
   const unboundHtml = renderToStaticMarkup(
     <QueryClientProvider client={unboundClient}>
-      <GeminiEnvironments environmentId='gemini-unbound' />
+      <GeminiDetail id='gemini-unbound' />
     </QueryClientProvider>
   )
   expect(unboundHtml).toContain('CRAGGemini 宿主订阅已激活')
@@ -565,7 +657,7 @@ test('CRAGGemini subscription mode renders subscription status and seat bind/rel
 
   const boundHtml = renderToStaticMarkup(
     <QueryClientProvider client={unboundClient}>
-      <GeminiEnvironments environmentId='gemini-bound' />
+      <GeminiDetail id='gemini-bound' />
     </QueryClientProvider>
   )
   expect(boundHtml).toContain('已绑定授权名额 #1')
@@ -618,7 +710,7 @@ test('CRAGGemini subscription mode renders subscription status and seat bind/rel
   })
   const syncPendingHtml = renderToStaticMarkup(
     <QueryClientProvider client={syncPendingClient}>
-      <GeminiEnvironments environmentId='gemini-mismatch' />
+      <GeminiDetail id='gemini-mismatch' />
     </QueryClientProvider>
   )
   expect(syncPendingHtml).toContain('CRAGGemini 宿主订阅正在同步上次变更')
@@ -676,7 +768,7 @@ test('CRAG host resource exhaustion does not offer seat rebind', () => {
   })
   const html = renderToStaticMarkup(
     <QueryClientProvider client={client}>
-      <GeminiEnvironments environmentId='gemini-emfile' />
+      <GeminiDetail id='gemini-emfile' />
     </QueryClientProvider>
   )
   expect(html).toContain('宿主机文件描述符耗尽')
@@ -864,7 +956,7 @@ test('Gemini import selector and proxy panel render proxy IP and exit IP for unl
 
   const vmHtml = renderToStaticMarkup(
     <QueryClientProvider client={client}>
-      <GeminiEnvironments environmentId='gemini-ip' />
+      <GeminiDetail id='gemini-ip' />
     </QueryClientProvider>
   )
   expect(vmHtml).toContain(
@@ -1296,7 +1388,7 @@ test('Gemini detail omits identity/telemetry/reset/diagnostic walls while keepin
 
   const detailHtml = renderToStaticMarkup(
     <QueryClientProvider client={client}>
-      <GeminiEnvironments environmentId='gemini-win' />
+      <GeminiDetail id='gemini-win' />
     </QueryClientProvider>
   )
   // Core account & action controls remain available
@@ -1650,11 +1742,13 @@ test('EnvironmentData defensively folds Google tiered models and accepts model_e
 
   const html = renderToStaticMarkup(
     <QueryClientProvider client={client}>
-      <GeminiEnvironments environmentId='gemini-folded' />
+      <GeminiDetail id='gemini-folded' />
     </QueryClientProvider>
   )
   expect(html).toContain('Google Gemini（2）：')
-  expect(html).toContain('gemini-4-neon、gemini-3-flash')
+  expect(html).not.toContain('gemini-4-neon、gemini-3-flash')
+  expect(html.match(/>gemini-4-neon</g)).toHaveLength(1)
+  expect(html.match(/>gemini-3-flash</g)).toHaveLength(1)
   expect(html).not.toContain('gemini-4-neon-high')
   expect(html).not.toContain('gemini-3-flash-high')
   expect(html).toContain('anti-claude-sonnet-4-6')
@@ -1725,15 +1819,64 @@ test('EnvironmentData defensively folds Google tiered models and accepts model_e
   })
   const quotaHtml = renderToStaticMarkup(
     <QueryClientProvider client={client}>
-      <GeminiEnvironments environmentId='gemini-folded-quota' />
+      <GeminiDetail id='gemini-folded-quota' />
     </QueryClientProvider>
   )
-  expect(quotaHtml).toContain('按模型查看（可用 2/3）')
+  expect(quotaHtml).toContain('按模型查看（可用 1/3）')
+  expect(quotaHtml).toContain('未上报额度')
+  expect(quotaHtml).not.toContain('可用 2/3')
   expect(quotaHtml).toContain('Google Gemini（1/2）：')
-  expect(quotaHtml).toContain('gemini-4-neon（已耗尽）')
+  expect(quotaHtml).toMatch(
+    />gemini-4-neon<[^]*?已耗尽[^]*?已用 100% · 剩余 0%/
+  )
   expect(quotaHtml).toContain('已耗尽')
   expect(quotaHtml).toContain('同级权重（1–100）')
   expect(quotaHtml).not.toContain('gemini-4-neon-high')
+
+  const inventory = client.getQueryData<GeminiInventory>([
+    'panel',
+    'gemini-environments',
+  ])!
+  const env = inventory.environments[0]
+  const renderQuota = (state: 'fresh' | 'stale' | 'unknown') => {
+    client.setQueryData(['panel', 'gemini-environments'], {
+      ...inventory,
+      environments: [
+        {
+          ...env,
+          quota_status: { ...env.quota_status, snapshot_state: state },
+          account: {
+            ...env.account,
+            quotas: [
+              ...env.account!.quotas,
+              { model: 'claude-sonnet-4-6-high', remaining_fraction: 0.75 },
+            ],
+          },
+        },
+      ],
+    })
+    return renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <GeminiDetail id={env.id} />
+      </QueryClientProvider>
+    )
+  }
+  const fresh = renderQuota('fresh')
+  expect(fresh).toContain('按模型查看（可用 2/3）')
+  expect(fresh).toContain('已用 25% · 剩余 75%')
+  // 只有模型分项时，两个共享窗口均不得代填。
+  expect(
+    fresh
+      .slice(fresh.indexOf('共享额度'), fresh.indexOf('AI Credits'))
+      .match(/>未提供</g)
+  ).toHaveLength(2)
+  const stale = renderQuota('stale')
+  expect(stale).toContain('快照已过期')
+  expect(stale).not.toContain('按模型查看（可用')
+  expect(stale).toContain('最近采样')
+  const unknown = renderQuota('unknown')
+  expect(unknown).not.toContain('已用 25%')
+  expect(unknown).not.toContain('按模型查看（可用')
 })
 
 test('VM Gemini detail renders raw JSON download + RT reauth panel and calls exact backend contracts', async () => {
@@ -1836,7 +1979,7 @@ test('VM Gemini detail renders raw JSON download + RT reauth panel and calls exa
   }
 })
 
-test('GeminiEnvironments delete action uses ConfirmDialog with ID gate, cancel, target reset, and isLoading lock', () => {
+test('GeminiDetail delete action uses ConfirmDialog with ID gate, cancel, target reset, and isLoading lock', () => {
   const apiSpy = vi
     .spyOn(apiModule, 'api')
     .mockResolvedValue({ ok: true } as never)
@@ -1879,7 +2022,7 @@ test('GeminiEnvironments delete action uses ConfirmDialog with ID gate, cancel, 
     geminiHarness.inputs.length = 0
     return renderToStaticMarkup(
       <QueryClientProvider client={client}>
-        <GeminiEnvironments environmentId={envId} />
+        <GeminiDetail id={envId} />
       </QueryClientProvider>
     )
   }
@@ -1893,7 +2036,9 @@ test('GeminiEnvironments delete action uses ConfirmDialog with ID gate, cancel, 
 
   try {
     renderVmView()
-    const deleteBtn = geminiHarness.buttonClicks.find((b) => b.label === '删除')
+    const deleteBtn = geminiHarness.buttonClicks.find(
+      (b) => b.label === '删除环境'
+    )
     expect(deleteBtn).toBeDefined()
     deleteBtn?.onClick?.()
     expect(apiSpy).not.toHaveBeenCalled()
@@ -1938,7 +2083,7 @@ test('GeminiEnvironments delete action uses ConfirmDialog with ID gate, cancel, 
 
     // Switch target clears previous input
     renderVmView('gemini-two')
-    geminiHarness.buttonClicks.find((b) => b.label === '删除')?.onClick?.()
+    geminiHarness.buttonClicks.find((b) => b.label === '删除环境')?.onClick?.()
     renderVmView('gemini-two')
     expect(
       geminiHarness.inputs.find((i) => i.ariaLabel === '确认 ID')?.value

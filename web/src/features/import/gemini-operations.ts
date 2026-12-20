@@ -277,9 +277,13 @@ export function useGeminiMutation<T, V>(
   })
   return {
     ...mutation,
-    mutate: (variables: V) => {
+    mutate: (
+      variables: V,
+      callbacks?: Parameters<typeof mutation.mutate>[1]
+    ) => {
       // The mutation cache marks pending synchronously, including before a UI rerender.
-      if (!client.isMutating(mutationFilter)) mutation.mutate(variables)
+      if (!client.isMutating(mutationFilter))
+        mutation.mutate(variables, callbacks)
     },
   }
 }

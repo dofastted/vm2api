@@ -110,9 +110,14 @@ export function SubscriptionExpiryDialog({
   const [dateValue, setDateValue] = useState('')
   const initializedVmIdRef = useRef<string | null>(null)
   const vmId = vm?.id ?? null
+  const [geminiDraft, setGeminiDraft] = useState<{
+    id: string
+    date: string
+    manualAtStart: boolean
+  } | null>(null)
 
   useEffect(() => {
-    if (!open || !vm || !vmId) {
+    if (!open || !vm || !vmId || vm.gemini) {
       initializedVmIdRef.current = null
       return
     }
@@ -141,6 +146,7 @@ export function SubscriptionExpiryDialog({
       return { kind: 'vm' as const }
     },
     onSuccess: async (res, nextValue) => {
+      if (res.kind === 'gemini') setGeminiDraft(null)
       toast.success(nextValue ? '已保存订阅到期时间' : '已清除手工订阅到期时间')
       onOpenChange(false)
       if (!vm) return
@@ -165,15 +171,35 @@ export function SubscriptionExpiryDialog({
   if (!vm) return null
 
   const email = slotRawEmail(vm)
-  const trimmedDate = dateValue.trim()
+  const date = vm.gemini
+    ? geminiDraft?.id === vm.id
+      ? geminiDraft.date
+      : subscriptionDateInputValue(vm)
+    : dateValue
   const hasManual = vm.subscription_expires_source === 'manual'
+  const changeDate = (value: string) => {
+    if (vm.gemini)
+      setGeminiDraft({
+        id: vm.id,
+        date: value,
+        manualAtStart:
+          geminiDraft?.id === vm.id ? geminiDraft.manualAtStart : hasManual,
+      })
+    else setDateValue(value)
+  }
+  const trimmedDate = date.trim()
+  const removed =
+    vm.gemini &&
+    geminiDraft?.id === vm.id &&
+    geminiDraft.manualAtStart &&
+    !hasManual
   const oauthUntil =
     isCodexVm(vm) && !vm.gemini ? vm.chatgpt_subscription_active_until : null
 
   const applyPreset = (days: number) => {
     const today = formatLocalCalendarDate(new Date())
     const anchor = trimmedDate && trimmedDate > today ? trimmedDate : today
-    setDateValue(shiftCalendarDate(anchor, days))
+    changeDate(shiftCalendarDate(anchor, days))
   }
 
   const stop = (e: Event) => isPending && e.preventDefault()
@@ -200,6 +226,11 @@ export function SubscriptionExpiryDialog({
           </DialogDescription>
         </DialogHeader>
         <div className='grid gap-3 py-1'>
+          {removed ? (
+            <p role='alert' className='text-sm text-destructive'>
+              手工日期已被清除。下方保留本地草稿，保存将重新设置到期日期。
+            </p>
+          ) : null}
           <div className='grid gap-1.5'>
             <Label htmlFor='vm-subscription-expiry-date'>到期日期</Label>
             <Input
@@ -207,10 +238,9 @@ export function SubscriptionExpiryDialog({
               type='date'
               min='2000-01-01'
               max='2100-12-31'
-              value={dateValue}
-              onChange={(e) => setDateValue(e.target.value)}
+              value={date}
+              onChange={(e) => changeDate(e.target.value)}
               disabled={isPending}
-              autoFocus
             />
           </div>
           <div className='flex flex-wrap items-center gap-1.5'>
@@ -263,7 +293,10 @@ export function SubscriptionExpiryDialog({
               variant='outline'
               size='sm'
               disabled={isPending}
-              onClick={() => onOpenChange(false)}
+              onClick={() => {
+                if (vm.gemini) setGeminiDraft(null)
+                onOpenChange(false)
+              }}
             >
               取消
             </Button>
@@ -273,7 +306,7 @@ export function SubscriptionExpiryDialog({
               loading={isPending}
               onClick={() => void saveExpiry(trimmedDate).catch(() => {})}
             >
-              保存
+              {removed ? '重新设置到期日期' : '保存'}
             </Button>
           </div>
         </DialogFooter>

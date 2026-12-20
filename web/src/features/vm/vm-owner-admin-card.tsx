@@ -9,6 +9,7 @@ import { ConfirmDialog } from '@/components/confirm-dialog'
 import { SupplierBadge } from '@/features/afo/supplier-badge'
 import { SupplierTagDialog } from '@/features/afo/supplier-tag-dialog'
 import { meQueryOptions } from '@/features/auth/queries'
+import { GEMINI_INVENTORY_KEY } from '@/features/import/gemini-operations'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { usersQueryOptions } from '@/features/users/queries'
 import { Field } from '@/features/vm/detail-section-primitives'
@@ -37,14 +38,19 @@ export function VmOwnerAdminCard({ vm }: { vm: Vm }) {
 
   const invalidate = async () => {
     await Promise.all([
-      qc.invalidateQueries({ queryKey: vmQueryOptions(vm.id).queryKey }),
+      qc.invalidateQueries({
+        queryKey: vm.gemini
+          ? GEMINI_INVENTORY_KEY
+          : vmQueryOptions(vm.id).queryKey,
+      }),
       qc.invalidateQueries({ queryKey: vmsListQueryOptions().queryKey }),
       qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey }),
     ])
   }
 
   const { mutate: setOwner, isPending } = useMutation({
-    mutationFn: (user_id: string | null) => patchVmOwner(vm.id, user_id),
+    mutationFn: (user_id: string | null) =>
+      patchVmOwner(vm.id, user_id, Boolean(vm.gemini)),
     onSuccess: async (_data, user_id) => {
       toast.success(user_id ? '已分配给租户' : '已收回进平台池')
       setAssignOpen(false)

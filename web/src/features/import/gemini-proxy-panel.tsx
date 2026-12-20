@@ -223,7 +223,7 @@ export function GeminiProxyPanel({
             </p>
           ) : rebind.isSuccess && rebind.data.proxy_id === boundId ? (
             <p role='status' className='text-sm'>
-              代理已更换。请在「测试」重新拉取模型。
+              代理已更换。请在「测试连接」重新拉取模型。
             </p>
           ) : null}
         </CardContent>

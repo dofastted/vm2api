@@ -663,7 +663,44 @@ function QuickLookSummary({
   now: number
   onOpenDetail: () => void
 }) {
-  if (vm.gemini) return null
+  if (vm.gemini) {
+    const env = vm.gemini
+    const capacity =
+      env.auth_method === 'oauth'
+        ? 1
+        : (env.effective_max_concurrency ?? env.max_concurrency)
+    return (
+      <div
+        data-vm-quick-summary=''
+        className='mb-3 flex flex-wrap items-center gap-x-5 gap-y-2 rounded-lg border bg-card px-3 py-2.5 text-xs tabular-nums'
+      >
+        <span>
+          {env.auth_method === 'oauth'
+            ? geminiPlanLabel(env.account) || 'Google OAuth'
+            : 'API Key'}
+        </span>
+        <span>
+          在途 {vm.seats_used ?? '—'} / {capacity ?? '—'}
+        </span>
+        <span>排队 {env.queue_depth ?? '—'}</span>
+        <span>
+          今日请求{' '}
+          {env.usage?.today_requests == null
+            ? '—'
+            : fmtNum(env.usage.today_requests)}
+        </span>
+        <Button
+          type='button'
+          variant='link'
+          size='sm'
+          className='ms-auto h-7 px-0 text-xs'
+          onClick={onOpenDetail}
+        >
+          打开完整详情 →
+        </Button>
+      </div>
+    )
+  }
   const quickWindows = summaryWindows(vm, now)
   const today = vmTodayStats(vm, accounts)
   const occ = vmSessionOccupancy(vm)
@@ -788,17 +825,6 @@ export function VmRowDetail({
     >
       <div className='mb-2 flex flex-wrap items-center justify-between gap-2'>
         <RowDetailAccountStatus vm={vm} />
-        {vm.gemini ? (
-          <Button
-            type='button'
-            variant='link'
-            size='sm'
-            className='h-6 px-0 text-xs'
-            onClick={onOpenDetail}
-          >
-            打开完整详情 →
-          </Button>
-        ) : null}
       </div>
       <QuickLookSummary
         vm={vm}

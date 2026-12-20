@@ -1,0 +1,974 @@
+import {
+  lazy,
+  Suspense,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from 'react'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { Link, useNavigate, useParams, useSearch } from '@tanstack/react-router'
+import Gemini from '@lobehub/icons/es/Gemini/components/Color'
+import {
+  Monitor,
+  Activity,
+  Copy,
+  KeyRound,
+  MoreHorizontal,
+  Network,
+  Play,
+  Power,
+  RefreshCw,
+  Trash2,
+} from 'lucide-react'
+import { toast } from 'sonner'
+import { api } from '@/lib/api'
+import { copyText } from '@/lib/clipboard'
+import { geminiPlanLabel } from '@/lib/gemini-plan'
+import { slotCodeOf } from '@/lib/vm-kind'
+import { poolStatus } from '@/lib/vm-status'
+import { useNow } from '@/hooks/use-now'
+import { Button } from '@/components/ui/button'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { ConfirmDialog } from '@/components/confirm-dialog'
+import { QueryGate } from '@/components/query-gate'
+import { StatusMark } from '@/components/status-mark'
+import { meQueryOptions } from '@/features/auth/queries'
+import { GeminiRedeemDialog } from '@/features/billing/gemini-redeem-dialog'
+import type { GeminiOAuthImportPayload } from '@/features/import/gemini-account-import'
+import {
+  AntigravityUsage,
+  cragLicenseSeatActionBlocked,
+  EnvironmentData,
+  GeminiBasicPrefs,
+  geminiSnapshotStale,
+  GeminiTerminal,
+} from '@/features/import/gemini-account-panels'
+import {
+  type GeminiEnvironment,
+  type GeminiInventory,
+  GeminiOperationError,
+  GeminiReauthPanel,
+} from '@/features/import/gemini-environments'
+import {
+  classifyGeoSource,
+  formatGeminiGeoLocation,
+} from '@/features/import/gemini-identity-section'
+import {
+  enableGeminiEnvironment,
+  fetchGeminiCredentialJson,
+  GEMINI_INVENTORY_KEY,
+  GEMINI_ROOT,
+  geminiInventoryOptions,
+  geminiPayloadIssue,
+  geminiProxyOptions,
+  geminiResource,
+  geminiSeats,
+  probeGeminiEnvironmentUsage,
+  reauthorizeGeminiWithRt,
+  triggerGeminiCredentialJsonDownload,
+  useGeminiBusy,
+  useGeminiMutation,
+} from '@/features/import/gemini-operations'
+import { GeminiProxyPanel } from '@/features/import/gemini-proxy-panel'
+import {
+  GeminiStartupStatus,
+  OAUTH_ISSUES,
+} from '@/features/import/gemini-startup-status'
+import { dashboardQueryOptions } from '@/features/overview/queries'
+import { GoogleAiPlanAccountCard } from '@/features/settings/google-ai-plan-section'
+import { clearVmRestriction } from './clear-restriction'
+import { VmDetailSkeleton } from './detail-skeleton'
+import { restoreDialogFocus } from './dialog-focus'
+import { GeminiDeleteDialog } from './gemini-delete-dialog'
+import { GeminiMetrics, GeminiOverview } from './gemini-detail-summary'
+import { geminiSlot } from './gemini-slot'
+import { vmSchedulableProps } from './schedulable-switch'
+import { usePoolSeatStream } from './use-pool-seat-stream'
+import { useSessionPanel } from './use-session-panel'
+import { batchActionPermissions } from './vm-action-permissions'
+import { VmOwnerAdminCard as OwnerCard } from './vm-owner-admin-card'
+import { VmPackageDialog } from './vm-package-dialog'
+import { vmPermsFor } from './vm-perms'
+import { VmSeats } from './vm-rack-blade'
+
+const GeminiTestPanel = lazy(() =>
+  import('@/features/import/gemini-test-panel').then((m) => ({
+    default: m.GeminiTestPanel,
+  }))
+)
+const StatsBody = lazy(() =>
+  import('./vm-stats-dialog').then((m) => ({ default: m.StatsBody }))
+)
+
+type Entry = 'test' | 'proxy' | 'reauth'
+type Modal =
+  | 'test'
+  | 'stats'
+  | 'package'
+  | 'maintenance'
+  | 'subscription'
+  | 'owner'
+  | 'delete'
+  | 'release'
+  | 'disable'
+  | 'pause'
+  | 'recover'
+type Operation =
+  | 'usage'
+  | 'refresh'
+  | 'sync'
+  | 'bind'
+  | 'release'
+  | 'disable'
+  | 'enable'
+  | 'pause'
+  | 'resume'
+  | 'recover'
+  | 'json'
+
+const confirmations = {
+  release: [
+    '释放 CRAG 授权名额',
+    '释放当前宿主授权名额后，需重新绑定才能使用 CRAGGemini 推理。',
+  ],
+  disable: ['停用环境', '环境将退出调度，启用后才可恢复使用。'],
+  pause: ['停用调度', '暂停分配新请求，已在进行中的请求不受影响。'],
+  recover: [
+    '清除冷却 / 熔断',
+    '清除当前限制并尝试恢复调度。上游仍可能拒绝请求。',
+  ],
+} as const
+
+export function GeminiDetailPage() {
+  const from = '/_authenticated/vm/gemini/$id'
+  const { id } = useParams({ from })
+  const { action } = useSearch({ from })
+  return <GeminiDetail key={id} id={id} action={action} />
+}
+
+export function GeminiDetail({ id, action }: { id: string; action?: Entry }) {
+  const me = useQuery(meQueryOptions())
+  const perms = vmPermsFor(me.data?.role)
+  const inventory = useQuery({
+    ...geminiInventoryOptions(),
+    enabled: perms.admin,
+  })
+  const host = inventory.data
+  const env = host?.environments?.find((item) => item.id === id)
+  useEffect(() => {
+    document.title = `${(perms.admin && env?.name) || 'Gemini 宿主环境'} · vm2api`
+  }, [env?.name, perms.admin])
+  return (
+    <main
+      id='main-content'
+      tabIndex={-1}
+      data-layout='auto'
+      className='mx-auto w-full max-w-[1160px] min-w-0 space-y-5 px-3 pt-4 pb-6 [overflow-wrap:anywhere] outline-none sm:px-4 sm:pt-6'
+    >
+      <Button variant='ghost' size='sm' className='h-8 gap-1.5 px-2' asChild>
+        <Link to='/vm'>← 虚拟机列表</Link>
+      </Button>
+      <QueryGate
+        loading={me.isPending || (perms.admin && inventory.isPending)}
+        error={me.error || (perms.admin && !host ? inventory.error : null)}
+        skeleton={<VmDetailSkeleton />}
+        onRetry={() => void (me.error ? me.refetch() : inventory.refetch())}
+      >
+        {!perms.admin ? (
+          <h1>仅管理员可查看 Gemini 宿主环境</h1>
+        ) : !host?.available || !env ? (
+          <section className='space-y-3'>
+            <h1>Gemini 环境已删除或不可用。</h1>
+            {host && !host.available ? (
+              <GeminiStartupStatus inventory={host} />
+            ) : null}
+            <Button variant='outline' onClick={() => void inventory.refetch()}>
+              重试
+            </Button>
+          </section>
+        ) : (
+          <GeminiWorkspace
+            key={id}
+            role={me.data?.role}
+            env={env}
+            host={host}
+            action={action}
+            stale={Boolean(host.stale || inventory.isError)}
+          />
+        )}
+      </QueryGate>
+    </main>
+  )
+}
+
+function GeminiWorkspace({
+  role,
+  env,
+  host,
+  action,
+  stale,
+}: {
+  role?: string
+  env: GeminiEnvironment
+  host: GeminiInventory
+  action?: Entry
+  stale: boolean
+}) {
+  const client = useQueryClient()
+  const navigate = useNavigate()
+  const now = useNow(60_000)
+  const busy = useGeminiBusy()
+  const proxies = useQuery(geminiProxyOptions)
+  const proxy = proxies.data?.proxies?.find((item) => item.id === env.proxy_id)
+  const seats = geminiSeats(
+    proxies.data?.config?.bind_limit_gemini,
+    host.environments
+  )
+  const vm = geminiSlot(env, host, undefined, now)
+  const { id } = env
+  const perms = vmPermsFor(role)
+  const actions = batchActionPermissions(role)
+  const oauth = env.auth_method === 'oauth'
+  const authorized = env.auth_state === 'authorized'
+  const disabled = env.auth_state === 'disabled'
+  const proxyReady = Boolean(env.proxy_id) && env.proxy_ready !== false
+  const payloadReady =
+    host.payload_state === 'installed' &&
+    host.release_activated !== false &&
+    !geminiPayloadIssue(host)
+  const runtimeIssue = host.oauth_runtime_issue
+    ? OAUTH_ISSUES[host.oauth_runtime_issue]
+    : null
+  const loginIssue =
+    runtimeIssue ||
+    (!payloadReady && host.payload_state !== 'install_on_create'
+      ? '请先安装并激活 Gemini 载荷后再使用 agy CLI 终端授权。'
+      : null)
+  const subscription = host.payload_mode === 'crag_subscription'
+  const sub = host.crag_subscription
+  const license = env.crag_license
+  const canRelease =
+    subscription &&
+    oauth &&
+    license?.valid &&
+    license.scope === 'host' &&
+    sub?.reclaim_supported
+  const canBind =
+    subscription &&
+    oauth &&
+    !license?.valid &&
+    !cragLicenseSeatActionBlocked(license?.code)
+  const canTerminal =
+    oauth &&
+    authorized &&
+    !env.oauth_imported &&
+    proxyReady &&
+    payloadReady &&
+    !runtimeIssue
+  const canRefresh =
+    payloadReady &&
+    proxyReady &&
+    (authorized || env.auth_state === 'reauth_required')
+  const canProbe =
+    perms.usageQuery && oauth && authorized && proxyReady && payloadReady
+  const canTest =
+    perms.test &&
+    authorized &&
+    proxyReady &&
+    payloadReady &&
+    (!oauth || (!env.oauth_imported && license?.valid !== false))
+  const sched = vmSchedulableProps(vm)
+  // 调度开关与账号可用性分开上报，操作以手工开关为准。
+  const scheduleEnabled = env.schedulable ?? sched.schedulable
+  const geo = env.computer_profile?.egress?.geo
+  const [tab, setTab] = useState(
+    action === 'proxy'
+      ? 'network'
+      : action === 'reauth'
+        ? 'account'
+        : 'overview'
+  )
+  const [modal, setModal] = useState<Modal | null>(
+    action === 'test' && canTest ? 'test' : null
+  )
+  const [reauth, setReauth] = useState<boolean | null>(
+    action === 'reauth' && oauth ? true : null
+  )
+  const authTrigger = useRef<HTMLButtonElement>(null)
+  const [plan, setPlan] = useState<boolean | null>(null)
+  const [jump, setJump] = useState<
+    'prefs' | 'quota' | 'account' | 'plan' | 'proxy' | 'reauth' | null
+  >(action === 'proxy' || action === 'reauth' ? action : null)
+  const prefs = useRef<HTMLDetailsElement>(null)
+  const account = useRef<HTMLElement>(null)
+  const network = useRef<HTMLElement>(null)
+  const quota = useRef<HTMLElement>(null)
+  const auth = useRef<HTMLDivElement>(null)
+  const official = useRef<HTMLDivElement>(null)
+  const more = useRef<HTMLButtonElement>(null)
+  const test = useRef<HTMLButtonElement>(null)
+  const trigger = useRef<HTMLElement | null>(null)
+  const menuJump = useRef<'prefs' | 'plan' | null>(null)
+  const open = (next: Modal, from?: HTMLElement) => {
+    trigger.current = from ?? more.current
+    if (!operation.isPending) operation.reset()
+    setModal(next)
+  }
+  const close = () => setModal(null)
+  usePoolSeatStream()
+  useLayoutEffect(() => {
+    if (!jump) return
+    const target = {
+      account,
+      quota,
+      proxy: network,
+      reauth: auth,
+      plan: official,
+      prefs,
+    }[jump].current
+    if (jump === 'prefs' && prefs.current) prefs.current.open = true
+    const focus = jump === 'prefs' ? target?.querySelector('input') : target
+    focus?.focus({ preventScroll: true })
+    target?.scrollIntoView({ block: 'start' })
+    setJump(null)
+  }, [jump])
+  const showAccount = (area: 'account' | 'reauth' | 'quota') => {
+    setTab('account')
+    if (area === 'reauth') setReauth(true)
+    setJump(area)
+  }
+  const refresh = () =>
+    client.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY })
+  const login = useGeminiMutation({
+    mutationFn: (value: GeminiOAuthImportPayload) =>
+      reauthorizeGeminiWithRt(id, value),
+    onSettled: refresh,
+    onSuccess: () => toast.success('已通过 RT 完成重新授权'),
+  })
+  const operation = useGeminiMutation({
+    mutationFn: async (kind: Operation) => {
+      const post = (path: string) =>
+        api(`${geminiResource(id)}/${path}`, { method: 'POST' })
+      switch (kind) {
+        case 'json': {
+          const payload = await fetchGeminiCredentialJson(id)
+          const file = triggerGeminiCredentialJsonDownload(payload, id)
+          toast.success(
+            `已下载原始 JSON（${payload.has_refresh_token ? '含' : '不含'} RT）：${file}`
+          )
+          return
+        }
+        case 'usage':
+          await probeGeminiEnvironmentUsage(id)
+          break
+        case 'sync':
+          await api(`${GEMINI_ROOT}/crag-subscription/sync`, { method: 'POST' })
+          break
+        case 'bind':
+        case 'release':
+          await post(`crag-license/${kind}`)
+          break
+        case 'enable':
+          await enableGeminiEnvironment(id)
+          break
+        case 'pause':
+        case 'resume':
+          await api(`${geminiResource(id)}/schedulable`, {
+            method: 'POST',
+            body: JSON.stringify({ schedulable: kind === 'resume' }),
+          })
+          break
+        case 'recover':
+          await clearVmRestriction(vm)
+          break
+        case 'refresh':
+        case 'disable':
+          await post(kind)
+          break
+      }
+    },
+    onSuccess: (_, kind) => {
+      if (kind === 'json') return
+      toast.success(
+        kind === 'usage' ? '已通过 agy /usage 更新额度' : 'Gemini 环境已更新'
+      )
+      setModal((current) => (current === kind ? null : current))
+    },
+    onSettled: async (_, __, kind) => {
+      if (kind !== 'json')
+        await Promise.all([
+          refresh(),
+          client.invalidateQueries({
+            queryKey: dashboardQueryOptions().queryKey,
+          }),
+        ])
+    },
+  })
+  const run = (kind: Operation) => operation.mutate(kind)
+  const confirm =
+    modal && modal in confirmations
+      ? (modal as keyof typeof confirmations)
+      : null
+  const testing = useSessionPanel(
+    <Suspense fallback={<p role='status'>正在加载测试表单…</p>}>
+      <GeminiTestPanel
+        key={env.proxy_id}
+        environment={env}
+        blocked={!canTest}
+      />
+    </Suspense>
+  )
+  const canConfirm = {
+    release: canRelease,
+    disable: !disabled,
+    pause: actions.schedule && scheduleEnabled && !disabled,
+    recover:
+      actions.recover &&
+      !disabled &&
+      (sched.restricted || vm.unschedulable_text),
+  }
+  const snapshotStale = stale || geminiSnapshotStale(env)
+  const scheduling =
+    env.schedulable == null
+      ? '调度状态未知'
+      : env.schedulable
+        ? '调度已开启'
+        : '调度已关闭'
+  const error = operation.error ? (
+    <GeminiOperationError error={operation.error} />
+  ) : null
+  return (
+    <>
+      <header className='flex flex-wrap items-start justify-between gap-4'>
+        <div className='flex min-w-0 items-center gap-4'>
+          <span
+            aria-hidden
+            className='grid size-12 shrink-0 place-items-center rounded-xl bg-[color:var(--tier-gemini-surface-hover)]'
+          >
+            <Gemini size={28} />
+          </span>
+          <div className='min-w-0'>
+            <div className='flex flex-wrap items-center gap-2.5'>
+              <h1 className='text-2xl font-bold tracking-tight sm:text-[28px]'>
+                {env.name || id}
+              </h1>
+              {snapshotStale ? (
+                <span role='status'>
+                  {stale ? '宿主数据已过期' : '额度快照待刷新'}
+                </span>
+              ) : (
+                <StatusMark tone={poolStatus(vm)} variant='pill' />
+              )}
+            </div>
+            <div className='mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[13px] text-muted-foreground'>
+              <span className='inline-flex min-w-0 items-center gap-1'>
+                <code>{id}</code>
+                <Button
+                  variant='ghost'
+                  size='icon'
+                  aria-label='复制槽位 ID'
+                  title='复制槽位 ID'
+                  className='size-7 pointer-coarse:size-11'
+                  onClick={async () => {
+                    if (await copyText(id)) toast.success('已复制槽位 ID')
+                    else toast.error('复制失败，请手动复制')
+                  }}
+                >
+                  <Copy aria-hidden />
+                </Button>
+              </span>
+              {slotCodeOf(vm) && slotCodeOf(vm) !== id ? (
+                <span>{slotCodeOf(vm)}</span>
+              ) : null}
+              <span>
+                {oauth
+                  ? geminiPlanLabel(env.account) || 'Google OAuth'
+                  : 'API Key'}
+              </span>
+              <span>Gemini 宿主环境 · {disabled ? '已停用' : scheduling}</span>
+            </div>
+          </div>
+        </div>
+        <div className='flex flex-wrap items-center gap-2'>
+          {canTest ? (
+            <Button ref={test} onClick={(e) => open('test', e.currentTarget)}>
+              <Play aria-hidden />
+              测试连接
+            </Button>
+          ) : null}
+          {canProbe ? (
+            <Button
+              variant='outline'
+              disabled={busy}
+              loading={operation.isPending && operation.variables === 'usage'}
+              title='探测额度 (agy /usage)'
+              onClick={() => run('usage')}
+            >
+              <RefreshCw aria-hidden />
+              刷新额度
+            </Button>
+          ) : null}
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button ref={more} variant='outline'>
+                <MoreHorizontal aria-hidden />
+                更多操作
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent
+              align='end'
+              className='max-h-[65dvh] w-56 overflow-y-auto'
+              onCloseAutoFocus={(event) => {
+                if (modal || menuJump.current) event.preventDefault()
+                // 等菜单释放焦点锁后，再将焦点移到页内表单。
+                if (menuJump.current) setJump(menuJump.current)
+                menuJump.current = null
+              }}
+            >
+              <DropdownMenuItem
+                onSelect={() => {
+                  menuJump.current = 'prefs'
+                  setTab('network')
+                }}
+              >
+                编辑名称与调度
+              </DropdownMenuItem>
+              <DropdownMenuItem onSelect={() => open('owner')}>
+                管理归属
+              </DropdownMenuItem>
+              <DropdownMenuItem onSelect={() => open('package')}>
+                导出完整包
+              </DropdownMenuItem>
+              {oauth ? (
+                <DropdownMenuItem disabled={busy} onSelect={() => run('json')}>
+                  下载原始 JSON（含凭据）
+                </DropdownMenuItem>
+              ) : null}
+              {canTerminal || geo ? (
+                <DropdownMenuItem onSelect={() => open('maintenance')}>
+                  <Monitor />
+                  查看运行维护{canTerminal ? '与终端' : ''}
+                </DropdownMenuItem>
+              ) : null}
+              <DropdownMenuItem
+                onSelect={() => {
+                  menuJump.current = 'plan'
+                  setPlan(true)
+                }}
+              >
+                编辑转发链路
+              </DropdownMenuItem>
+              {subscription || host.payload_state === 'awaiting_redemption' ? (
+                <DropdownMenuItem onSelect={() => open('subscription')}>
+                  管理宿主订阅
+                </DropdownMenuItem>
+              ) : null}
+              {disabled ? (
+                <DropdownMenuItem
+                  disabled={busy}
+                  onSelect={() => run('enable')}
+                >
+                  启用环境
+                </DropdownMenuItem>
+              ) : null}
+              <DropdownMenuSeparator />
+              {actions.recover &&
+              !disabled &&
+              (sched.restricted || vm.unschedulable_text) ? (
+                <DropdownMenuItem onSelect={() => open('recover')}>
+                  清除冷却 / 熔断
+                </DropdownMenuItem>
+              ) : null}
+              {canRelease ? (
+                <DropdownMenuItem
+                  variant='destructive'
+                  onSelect={() => open('release')}
+                >
+                  释放 CRAG 授权名额
+                </DropdownMenuItem>
+              ) : null}
+              {!disabled ? (
+                <DropdownMenuItem
+                  variant='destructive'
+                  onSelect={() => open('disable')}
+                >
+                  <Power />
+                  停用环境
+                </DropdownMenuItem>
+              ) : null}
+              {actions.delete && perms.remove ? (
+                <DropdownMenuItem
+                  variant='destructive'
+                  onSelect={() => open('delete')}
+                >
+                  <Trash2 />
+                  删除环境
+                </DropdownMenuItem>
+              ) : null}
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </div>
+      </header>
+      {!confirm && modal !== 'subscription' ? error : null}
+      {plan !== null ? (
+        <div
+          hidden={!plan}
+          className='scroll-mt-16 space-y-2'
+          tabIndex={-1}
+          ref={official}
+        >
+          <Button
+            size='sm'
+            variant='outline'
+            onClick={() => {
+              setPlan(false)
+              more.current?.focus()
+            }}
+          >
+            收起转发链路
+          </Button>
+          <GoogleAiPlanAccountCard envId={id} />
+        </div>
+      ) : null}
+      <GeminiMetrics
+        env={env}
+        now={now}
+        stale={snapshotStale}
+        onQuota={() => showAccount('quota')}
+        onStats={(el) => open('stats', el)}
+      />
+      <Tabs value={tab} onValueChange={setTab} className='min-w-0'>
+        <TabsList
+          aria-label='Gemini 环境详情'
+          className='w-full justify-start sm:w-fit'
+        >
+          <TabsTrigger value='overview'>
+            <Activity className='hidden sm:block' />
+            运行概览
+          </TabsTrigger>
+          <TabsTrigger value='account'>
+            <KeyRound className='hidden sm:block' />
+            账号与授权
+          </TabsTrigger>
+          <TabsTrigger value='network'>
+            <Network className='hidden sm:block' />
+            网络与调度
+          </TabsTrigger>
+        </TabsList>
+        <TabsContent value='overview' className='pt-4'>
+          <GeminiOverview
+            vm={vm}
+            env={env}
+            stale={snapshotStale}
+            onAccount={() => showAccount('account')}
+          />
+        </TabsContent>
+        <TabsContent
+          value='account'
+          forceMount
+          className='space-y-4 pt-4 data-[state=inactive]:hidden'
+        >
+          <section
+            tabIndex={-1}
+            ref={account}
+            className='scroll-mt-16 space-y-4 rounded-xl border bg-card p-5'
+          >
+            <h2 className='text-[17px] font-semibold'>账号与授权</h2>
+            <GeminiStartupStatus inventory={host} />
+            <div className='flex flex-wrap gap-2'>
+              {oauth && perms.credential ? (
+                <Button
+                  ref={authTrigger}
+                  variant='outline'
+                  size='sm'
+                  onClick={() => showAccount('reauth')}
+                >
+                  {env.oauth_imported
+                    ? '完成官方 Google 授权'
+                    : authorized
+                      ? '重新授权'
+                      : 'Google 授权'}
+                </Button>
+              ) : null}
+              {canRefresh ? (
+                <Button
+                  variant='outline'
+                  size='sm'
+                  disabled={busy}
+                  onClick={() => run('refresh')}
+                >
+                  刷新数据
+                </Button>
+              ) : null}
+              {subscription && sub?.sync_pending ? (
+                <Button
+                  variant='outline'
+                  size='sm'
+                  disabled={busy}
+                  onClick={() => run('sync')}
+                >
+                  继续同步订阅
+                </Button>
+              ) : null}
+              {canBind ? (
+                <Button
+                  variant='outline'
+                  size='sm'
+                  disabled={busy || !sub?.active || !payloadReady}
+                  onClick={() => run('bind')}
+                >
+                  {license?.code && license.code !== 'license_required'
+                    ? '重新绑定 CRAG 授权名额'
+                    : '绑定 CRAG 授权名额'}
+                </Button>
+              ) : null}
+            </div>
+            <div
+              ref={auth}
+              tabIndex={-1}
+              className='scroll-mt-16'
+              hidden={!reauth}
+            >
+              {oauth && perms.credential && reauth !== null ? (
+                <GeminiReauthPanel
+                  key={env.proxy_id}
+                  environmentId={id}
+                  busy={busy}
+                  proxyReady={proxyReady}
+                  oauthAvailable={!loginIssue}
+                  oauthBlockedReason={loginIssue}
+                  submittingRt={login.isPending}
+                  defaultMode={
+                    !authorized || env.oauth_imported ? 'oauth' : 'rt'
+                  }
+                  onClose={() => {
+                    setReauth(false)
+                    authTrigger.current?.focus()
+                  }}
+                  onLoggedIn={() => {
+                    void refresh()
+                  }}
+                  onSubmitRt={(value) =>
+                    login.mutate(value, {
+                      onSuccess: () => {
+                        if (auth.current?.contains(document.activeElement))
+                          authTrigger.current?.focus()
+                        setReauth(null)
+                      },
+                    })
+                  }
+                />
+              ) : null}
+              {login.error ? (
+                <GeminiOperationError error={login.error} />
+              ) : null}
+            </div>
+            <EnvironmentData environment={env} proxy={proxy} now={now} />
+          </section>
+          <section
+            ref={quota}
+            tabIndex={-1}
+            className='scroll-mt-16 rounded-xl border bg-card p-5'
+          >
+            <AntigravityUsage environment={env} stale={snapshotStale} />
+          </section>
+        </TabsContent>
+        <TabsContent
+          value='network'
+          forceMount
+          className='grid grid-cols-1 gap-4 pt-4 data-[state=inactive]:hidden lg:grid-cols-2'
+        >
+          <section ref={network} tabIndex={-1} className='min-w-0 scroll-mt-16'>
+            <GeminiProxyPanel
+              environment={env}
+              active={tab === 'network'}
+              seats={seats}
+            />
+          </section>
+          <section className='min-w-0 space-y-4 rounded-xl border bg-card p-5'>
+            <h2 className='text-[17px] font-semibold'>调度配置</h2>
+            <p className='text-sm'>
+              {scheduling} · <VmSeats vm={vm} /> · 排队 {env.queue_depth ?? '—'}
+            </p>
+            <GeminiBasicPrefs
+              environment={env}
+              busy={busy}
+              detailsRef={prefs}
+            />
+            {actions.schedule && !disabled ? (
+              <Button
+                size='sm'
+                variant={scheduleEnabled ? 'destructive-outline' : 'outline'}
+                disabled={busy}
+                onClick={(e) =>
+                  scheduleEnabled
+                    ? open('pause', e.currentTarget)
+                    : run('resume')
+                }
+              >
+                <Power />
+                {scheduleEnabled ? '停用调度' : '启用调度'}
+              </Button>
+            ) : null}
+          </section>
+        </TabsContent>
+      </Tabs>
+      {testing.panel}
+      <Dialog
+        open={modal === 'test'}
+        onOpenChange={(next) => {
+          if (!next) close()
+        }}
+      >
+        <DialogContent
+          className='sm:max-w-2xl'
+          onCloseAutoFocus={restoreDialogFocus(test)}
+        >
+          <DialogHeader>
+            <DialogTitle>测试连接</DialogTitle>
+            <DialogDescription>
+              {id} · 开始测试会消耗少量配额。
+            </DialogDescription>
+          </DialogHeader>
+          {testing.outlet}
+        </DialogContent>
+      </Dialog>
+      <Dialog
+        open={
+          modal === 'stats' ||
+          modal === 'subscription' ||
+          modal === 'maintenance' ||
+          modal === 'owner'
+        }
+        onOpenChange={(next) => {
+          if (!next) close()
+        }}
+      >
+        <DialogContent
+          className='sm:max-w-3xl'
+          onCloseAutoFocus={restoreDialogFocus(trigger)}
+        >
+          <DialogHeader>
+            <DialogTitle>
+              {modal === 'stats'
+                ? '查看统计'
+                : modal === 'owner'
+                  ? '管理归属'
+                  : modal === 'subscription'
+                    ? '管理宿主订阅'
+                    : '运行维护'}
+            </DialogTitle>
+            <DialogDescription>
+              {env.name} · {id}
+            </DialogDescription>
+          </DialogHeader>
+          <Suspense fallback={<p role='status'>正在加载…</p>}>
+            {modal === 'stats' ? <StatsBody vm={vm} /> : null}
+            {modal === 'owner' ? <OwnerCard vm={vm} /> : null}
+          </Suspense>
+          {modal === 'subscription' ? (
+            <>
+              <GeminiStartupStatus inventory={host} />
+              {error}
+              {sub?.sync_pending ? (
+                <Button disabled={busy} onClick={() => run('sync')}>
+                  继续同步订阅
+                </Button>
+              ) : (
+                <div className='flex flex-wrap gap-2'>
+                  <GeminiRedeemDialog
+                    mode={subscription ? 'crag_subscription' : 'legacy_release'}
+                    triggerLabel={
+                      sub?.active ? '叠加/续费 CRAGGemini 订阅' : undefined
+                    }
+                    onRedeemed={() => void refresh()}
+                  />
+                  {subscription ? (
+                    <Button asChild variant='outline' size='sm'>
+                      <Link
+                        to='/crag-subscription'
+                        search={{ product: 'craggemini' }}
+                      >
+                        购买 CRAGGemini 订阅
+                      </Link>
+                    </Button>
+                  ) : null}
+                </div>
+              )}
+            </>
+          ) : null}
+          {modal === 'maintenance' ? (
+            <>
+              {geo ? (
+                <p>
+                  出口 {formatGeminiGeoLocation(geo)} ·{' '}
+                  {classifyGeoSource(geo.source)?.label || '来源未知'} ·{' '}
+                  {geo.timezone || '时区未知'}
+                </p>
+              ) : null}
+              {canTerminal ? (
+                <GeminiTerminal environmentId={id} busy={busy} />
+              ) : null}
+            </>
+          ) : null}
+        </DialogContent>
+      </Dialog>
+      {modal === 'package' ? (
+        <VmPackageDialog
+          kind='gemini'
+          vmId={id}
+          open
+          returnFocusRef={more}
+          onOpenChange={(next) => {
+            if (!next) close()
+          }}
+        />
+      ) : null}
+      <ConfirmDialog
+        open={!!confirm}
+        title={confirm ? confirmations[confirm][0] : ''}
+        desc={confirm ? `${id} · ${confirmations[confirm][1]}` : ''}
+        confirmText={confirm ? confirmations[confirm][0] : ''}
+        destructive
+        isLoading={operation.isPending}
+        disabled={busy || Boolean(confirm && !canConfirm[confirm])}
+        returnFocusRef={trigger}
+        onOpenChange={(next) => {
+          if (!next) {
+            operation.reset()
+            close()
+          }
+        }}
+        handleConfirm={() => {
+          if (confirm && canConfirm[confirm]) run(confirm)
+        }}
+      >
+        {error}
+      </ConfirmDialog>
+      {actions.delete && perms.remove ? (
+        <GeminiDeleteDialog
+          vm={vm}
+          open={modal === 'delete'}
+          onClose={close}
+          onDeleted={() => void navigate({ to: '/vm', replace: true })}
+          returnFocusRef={more}
+        />
+      ) : null}
+    </>
+  )
+}

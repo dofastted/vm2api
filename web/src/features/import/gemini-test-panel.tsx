@@ -156,8 +156,10 @@ function ErrorMessage({ error }: { error: GeminiError }) {
 
 export function GeminiTestPanel({
   environment,
+  blocked = false,
 }: {
   environment: GeminiEnvironment
+  blocked?: boolean
 }) {
   const client = useQueryClient()
   const busy = useGeminiBusy()
@@ -184,7 +186,9 @@ export function GeminiTestPanel({
         ? '已导入 OAuth 凭据，仍需在「账号」完成官方 Google 授权后再测试。'
         : !environment.proxy_id || environment.proxy_ready === false
           ? '请在「代理」绑定可用的 SOCKS5 / HTTP 代理。'
-          : null
+          : blocked
+            ? '当前环境暂不可测试，请检查宿主与授权状态。'
+            : null
   const licenseBlocked =
     !unavailable &&
     isOAuth &&
@@ -231,7 +235,7 @@ export function GeminiTestPanel({
   const trimmedPrompt = prompt.trim()
   const promptBytes = promptEncoder.encode(trimmedPrompt).length
   const promptTooLong = promptBytes > MAX_PROMPT_BYTES
-  const inputDisabled = busy || !!unavailable
+  const inputDisabled = busy || test.running || !!unavailable
   const startDisabled =
     inputDisabled ||
     Boolean(licenseBlocked) ||
