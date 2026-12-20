@@ -1074,6 +1074,8 @@ pub struct LiveSnapshotResponse {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistedCredentialHealthDto {
+    #[serde(default, skip_serializing_if = "CodexGrant::is_empty")]
+    pub codex_grant: CodexGrant,
     pub node_key: NodeKey,
     pub node_type: NodeType,
     pub node_id: CompactString,
@@ -1096,6 +1098,8 @@ pub struct PersistedCredentialHealthDto {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CredentialHealthDeleteKeyDto {
+    #[serde(default, skip_serializing_if = "CodexGrant::is_empty")]
+    pub codex_grant: CodexGrant,
     pub node_key: NodeKey,
     pub node_type: NodeType,
     pub node_id: CompactString,
@@ -1106,6 +1110,8 @@ pub struct CredentialHealthDeleteKeyDto {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct HealthObserveRequest {
+    #[serde(default, skip_serializing_if = "CodexGrant::is_empty")]
+    pub codex_grant: CodexGrant,
     pub node_key: NodeKey,
     #[serde(default)]
     pub channel: Option<CompactString>,

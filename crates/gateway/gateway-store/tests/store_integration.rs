@@ -3769,6 +3769,7 @@ async fn credential_health_states_persist_drain_and_load_roundtrip() {
     };
     let store = SchedulerPersistenceStore::new(pg.db());
     let dto_ban = scheduler_proto::PersistedCredentialHealthDto {
+        codex_grant: Default::default(),
         node_key: CompactString::const_new("claude_vm:vm1"),
         node_type: scheduler_proto::NodeType::ClaudeVm,
         node_id: CompactString::const_new("vm1"),
@@ -3786,6 +3787,7 @@ async fn credential_health_states_persist_drain_and_load_roundtrip() {
         updated_at_ms: 10_000,
     };
     let dto_cap_expired = scheduler_proto::PersistedCredentialHealthDto {
+        codex_grant: Default::default(),
         node_key: CompactString::const_new("claude_vm:vm1"),
         node_type: scheduler_proto::NodeType::ClaudeVm,
         node_id: CompactString::const_new("vm1"),
@@ -3816,6 +3818,7 @@ async fn credential_health_states_persist_drain_and_load_roundtrip() {
     let del_batch = scheduler_proto::DrainResponse {
         ok: true,
         credential_health_deletes: vec![scheduler_proto::CredentialHealthDeleteKeyDto {
+            codex_grant: Default::default(),
             node_key: CompactString::const_new("claude_vm:vm1"),
             node_type: scheduler_proto::NodeType::ClaudeVm,
             node_id: CompactString::const_new("vm1"),

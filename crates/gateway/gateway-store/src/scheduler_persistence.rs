@@ -303,7 +303,7 @@ impl SchedulerPersistenceStore {
                 let rows = match client
                     .query(
                         "SELECT node_type, node_id, axis, scope_kind, scope_id, channel, code,
-                                source, observed_at_ms, until_ms, confirm_deadline_ms, history_json
+                                source, observed_at_ms, until_ms, confirm_deadline_ms, history_json, codex_grant
                          FROM scheduler_credential_health_states
                          WHERE NOT (axis = 'capacity' AND until_ms <= $1)
                          ORDER BY node_type ASC, node_id ASC, axis ASC, scope_kind ASC, scope_id ASC",
@@ -334,6 +334,13 @@ impl SchedulerPersistenceStore {
                     let history_json: String = r.get(11);
                     let obs_u64 = observed_at_ms.max(0) as u64;
                     out.push(PersistedCredentialHealthDto {
+                        codex_grant: r
+                            .get::<_, Option<String>>(12)
+                            .as_deref()
+                            .map(serde_json::from_str)
+                            .transpose()
+                            .map_err(|_| StoreError::Database("invalid Codex health grant".into()))?
+                            .unwrap_or_default(),
                         node_key: CompactString::from(format!("{nt_raw}:{node_id}")),
                         node_type,
                         node_id: CompactString::from(node_id),
@@ -440,10 +447,7 @@ impl SchedulerPersistenceStore {
                 .or_insert_with(|| d.clone());
         }
         let daily_creations: Vec<DailySessionCreationDto> = daily_map.into_values().collect();
-        let mut health_upsert_map: HashMap<
-            (NodeType, String, String, String, String),
-            PersistedCredentialHealthDto,
-        > = HashMap::with_capacity(batch.credential_health_upserts.len());
+        let mut health_upsert_map = HashMap::with_capacity(batch.credential_health_upserts.len());
         for h in &batch.credential_health_upserts {
             health_upsert_map.insert(
                 (
@@ -452,16 +456,14 @@ impl SchedulerPersistenceStore {
                     h.axis.to_string(),
                     h.scope_kind.to_string(),
                     h.scope_id.to_string(),
+                    h.codex_grant.clone(),
                 ),
                 h.clone(),
             );
         }
-        let health_upserts: Vec<PersistedCredentialHealthDto> =
+        let mut health_upserts: Vec<PersistedCredentialHealthDto> =
             health_upsert_map.into_values().collect();
-        let mut health_delete_map: HashMap<
-            (String, String, String, String, String),
-            CredentialHealthDeleteKeyDto,
-        > = HashMap::with_capacity(batch.credential_health_deletes.len());
+        let mut health_delete_map = HashMap::with_capacity(batch.credential_health_deletes.len());
         for d in &batch.credential_health_deletes {
             health_delete_map.insert(
                 (
@@ -470,11 +472,12 @@ impl SchedulerPersistenceStore {
                     d.axis.to_string(),
                     d.scope_kind.to_string(),
                     d.scope_id.to_string(),
+                    d.codex_grant.clone(),
                 ),
                 d.clone(),
             );
         }
-        let health_deletes: Vec<CredentialHealthDeleteKeyDto> =
+        let mut health_deletes: Vec<CredentialHealthDeleteKeyDto> =
             health_delete_map.into_values().collect();
         let now_ms = current_time_ms();
         let now_iso = ms_to_iso(now_ms);
@@ -624,6 +627,18 @@ impl SchedulerPersistenceStore {
                             .filter(|d| d.0 == "codex_vm")
                             .map(|d| (d.1.as_str(), &d.3)),
                     )
+                    .chain(
+                        health_upserts
+                            .iter()
+                            .filter(|h| h.node_type == NodeType::CodexVm)
+                            .map(|h| (h.node_id.as_str(), &h.codex_grant)),
+                    )
+                    .chain(
+                        health_deletes
+                            .iter()
+                            .filter(|h| h.node_type == NodeType::CodexVm)
+                            .map(|h| (h.node_id.as_str(), &h.codex_grant)),
+                    )
                 {
                     let current = grants.entry(id.to_owned()).or_insert_with(|| grant.clone());
                     if grant.version > current.version {
@@ -644,6 +659,14 @@ impl SchedulerPersistenceStore {
                         || accepted.get(p.node_id.as_str()) == Some(&p.codex_grant)
                 });
                 penalty_deletes.retain(|d| d.0 != "codex_vm" || accepted.get(&d.1) == Some(&d.3));
+                health_upserts.retain(|h| {
+                    h.node_type != NodeType::CodexVm
+                        || accepted.get(h.node_id.as_str()) == Some(&h.codex_grant)
+                });
+                health_deletes.retain(|h| {
+                    h.node_type != NodeType::CodexVm
+                        || accepted.get(h.node_id.as_str()) == Some(&h.codex_grant)
+                });
                 if !penalty_upserts.is_empty() {
                     let node_types: Vec<String> = penalty_upserts
                         .iter()
@@ -898,15 +921,26 @@ impl SchedulerPersistenceStore {
                                     }
                                 })
                                 .collect();
+                            let grant_json = health_upserts
+                                .iter()
+                                .map(|h| {
+                                    (h.node_type == NodeType::CodexVm)
+                                        .then(|| serde_json::to_string(&h.codex_grant))
+                                        .transpose()
+                                })
+                                .collect::<Result<Vec<_>, _>>()
+                                .map_err(|_| {
+                                    StoreError::Database("cannot encode Codex health grant".into())
+                                })?;
                             tx.execute(
                                 "INSERT INTO scheduler_credential_health_states (
                                     node_type, node_id, axis, scope_kind, scope_id, channel, code,
-                                    source, observed_at_ms, until_ms, confirm_deadline_ms, history_json, updated_at
+                                    source, observed_at_ms, until_ms, confirm_deadline_ms, history_json, updated_at, codex_grant
                                  )
                                  SELECT * FROM UNNEST(
                                     $1::text[], $2::text[], $3::text[], $4::text[], $5::text[],
                                     $6::text[], $7::text[], $8::text[], $9::bigint[], $10::bigint[],
-                                    $11::bigint[], $12::text[], $13::text[]
+                                    $11::bigint[], $12::text[], $13::text[], $14::text[]
                                  )
                                  ON CONFLICT (node_type, node_id, axis, scope_kind, scope_id) DO UPDATE SET
                                     channel = EXCLUDED.channel,
@@ -916,6 +950,7 @@ impl SchedulerPersistenceStore {
                                     until_ms = EXCLUDED.until_ms,
                                     confirm_deadline_ms = EXCLUDED.confirm_deadline_ms,
                                     history_json = EXCLUDED.history_json,
+                                    codex_grant = EXCLUDED.codex_grant,
                                     updated_at = EXCLUDED.updated_at",
                                 &[
                                     &node_types,
@@ -931,6 +966,7 @@ impl SchedulerPersistenceStore {
                                     &confirm_deadlines,
                                     &histories,
                                     &updated_ats,
+                                    &grant_json,
                                 ],
                             )
                             .await

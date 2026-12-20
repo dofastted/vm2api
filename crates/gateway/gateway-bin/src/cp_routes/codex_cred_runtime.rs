@@ -1424,6 +1424,7 @@ impl GatewaySlotCredRuntime {
         }
 
         let _ = self.engine.observe_health(HealthObserveRequest {
+            codex_grant: grant,
             node_key: NodeKey::from(format!("codex_vm:{vm_id}")),
             channel: None,
             source: "refresh".into(),
@@ -1585,6 +1586,7 @@ impl GatewaySlotCredRuntime {
             credential_replaced: true,
         });
         let _ = self.engine.observe_health(HealthObserveRequest {
+            codex_grant: account,
             node_key: NodeKey::from(format!("codex_vm:{vm_id}")),
             channel: None,
             source: "refresh".into(),
@@ -2801,6 +2803,7 @@ impl GatewaySlotCredRuntime {
             refresher.record_rotation(vm_id, &tokens.access_token);
         }
         let _ = self.engine.observe_health(HealthObserveRequest {
+            codex_grant: account,
             node_key: NodeKey::from(format!("codex_vm:{vm_id}")),
             channel: None,
             source: "refresh".into(),

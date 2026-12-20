@@ -1009,6 +1009,8 @@ impl SchedulerEngine {
         // the node and snapshot checks during this interval.
         for node in &indexed.raw.nodes {
             if let Some(grant) = indexed.codex_grant(&node.node_key) {
+                let _guard = self.health_tracker.lock_codex(&node.node_key);
+                self.health_tracker.bind_codex(&node.node_key, &grant);
                 self.get_or_ensure_node_state(&node.node_key)
                     .bind_codex_grant(grant);
             }
@@ -1143,6 +1145,7 @@ impl SchedulerEngine {
             if health_mode == CredentialHealthMode::Enforce
                 && (source == TelemetrySource::ControlPlane || gemini_full)
             {
+                let _guard = self.health_tracker.lock_codex(&upd.node_key);
                 if let Some(v) = self.health_tracker.verdict_for(&upd.node_key, now) {
                     if self
                         .apply_health_verdict_to_node(&upd.node_key, &v)

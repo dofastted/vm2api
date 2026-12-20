@@ -80,6 +80,7 @@ impl SchedulerEngine {
         if policy.mode_for_node_type(node_type) != CredentialHealthMode::Enforce {
             return None;
         }
+        let _guard = self.health_tracker.lock_codex(node_key);
         let verdict = self.health_tracker.verdict_for(node_key, now_ms)?;
         self.apply_health_verdict_to_node(node_key, &verdict)
     }
@@ -102,6 +103,7 @@ impl SchedulerEngine {
                 {
                     continue;
                 }
+                let _guard = self.health_tracker.lock_codex(&dto.node_key);
                 if let Some(v) = self.health_tracker.verdict_for(dto.node_key.as_str(), now) {
                     self.apply_health_verdict_to_node(dto.node_key.as_str(), &v);
                 }
@@ -111,6 +113,16 @@ impl SchedulerEngine {
     }
 
     pub fn observe_health(&self, req: HealthObserveRequest) -> HealthObserveResponse {
+        let _guard = self.health_tracker.lock_codex(&req.node_key);
+        if !self.health_tracker.accepts(&req.node_key, &req.codex_grant) {
+            return HealthObserveResponse {
+                ok: false,
+                accepted: 0,
+                mode: self.credential_health_mode_for(&req.node_key),
+                breaker_tripped: false,
+                verdict: None,
+            };
+        }
         let now = self.now_ms();
         let snap = self.config.load();
         let resp = self
@@ -147,6 +159,7 @@ impl SchedulerEngine {
         &self,
         req: HealthCredentialReplacedRequest,
     ) -> HealthCredentialReplacedResponse {
+        let guard = self.health_tracker.lock_codex(&req.node_key);
         let now = self.now_ms();
         let resp = self
             .health_tracker
@@ -170,6 +183,7 @@ impl SchedulerEngine {
                     st.sync_fast(&rt.fast);
                 }
             }
+            drop(guard);
             self.try_handoff_for_node(&req.node_key);
         }
         resp
@@ -210,8 +224,13 @@ impl SchedulerEngine {
         snap: &IndexedSnapshot,
         now: u64,
     ) -> FailureVerdict {
+        let _guard = self.health_tracker.lock_codex(&lease.node_key);
         if lease.node_type == NodeType::CodexVm
-            && self.config.load().codex_grant(&lease.node_key).as_ref() != Some(&lease.codex_grant)
+            && (!self
+                .health_tracker
+                .accepts(&lease.node_key, &lease.codex_grant)
+                || self.config.load().codex_grant(&lease.node_key).as_ref()
+                    != Some(&lease.codex_grant))
         {
             return FailureVerdict::Recorded;
         }
@@ -657,6 +676,7 @@ impl SchedulerEngine {
 
     /// `POST /internal/v1/admin/unrest`
     pub fn unrest(&self, req: UnrestRequest) -> UnrestResponse {
+        let guard = self.health_tracker.lock_codex(&req.node_key);
         let now = self.now_ms();
         let resp = health::unrest_node(
             &self.nodes,
@@ -688,6 +708,7 @@ impl SchedulerEngine {
         if resp.cleared_cooldowns > 0 {
             self.persistence_wake.notify_one();
         }
+        drop(guard);
         self.try_handoff_for_node(&req.node_key);
         resp
     }

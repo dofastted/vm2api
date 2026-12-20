@@ -723,7 +723,12 @@ impl SchedulerEngine {
                     .raw
                     .credential_health
                     .mode_for_node_type(lease.node_type);
-                if mode != CredentialHealthMode::Off {
+                let _guard = self.health_tracker.lock_codex(&lease.node_key);
+                if mode != CredentialHealthMode::Off
+                    && self
+                        .health_tracker
+                        .accepts(&lease.node_key, &lease.codex_grant)
+                {
                     // Never hold the node mutex while updating the health tracker.
                     let lock_generation = if mode == CredentialHealthMode::Enforce
                         && lease.node_type == NodeType::GeminiEnv
