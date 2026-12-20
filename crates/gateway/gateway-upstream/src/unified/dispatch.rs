@@ -328,21 +328,33 @@ impl FailoverRunner {
                 if matches!(
                     slot_ctx.channel,
                     TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
-                ) {
+                ) && matches!(effective_preset_for_sections, "official" | "official_full")
+                {
                     let env = &mut resolved_sections.environment;
                     let compat = &routing_raw["compatibility"];
-                    let enabled = |key: &str| {
-                        compat[key][effective_preset_for_sections]
-                            .as_bool()
-                            .unwrap_or(true)
-                    };
-                    // The panel's two switches select slot facts even for a pool preset.
-                    let master = enabled("persona_env_presets");
-                    env.timezone = master && enabled("persona_timezone_presets");
-                    env.locale = master && enabled("persona_locale_presets");
-                    if let Some(vm) = vm_rec {
-                        env.timezone_value = vm.slot_timezone.clone();
-                        env.locale_value = vm.slot_locale.clone();
+                    let env_default = effective_preset_for_sections == "official_full";
+                    // The panel's two switches select slot facts even for a pool preset;
+                    // `official` defaults `persona_env_presets` to `false` (minimal prompt),
+                    // whereas `official_full` defaults to `true`.
+                    let master = compat["persona_env_presets"][effective_preset_for_sections]
+                        .as_bool()
+                        .unwrap_or(env_default);
+                    let tz_on = compat["persona_timezone_presets"][effective_preset_for_sections]
+                        .as_bool()
+                        .unwrap_or(true);
+                    let loc_on = compat["persona_locale_presets"][effective_preset_for_sections]
+                        .as_bool()
+                        .unwrap_or(true);
+                    env.timezone = master && tz_on;
+                    env.locale = master && loc_on;
+                    if master {
+                        if let Some(vm) = vm_rec {
+                            env.timezone_value = vm.slot_timezone.clone();
+                            env.locale_value = vm.slot_locale.clone();
+                        }
+                    } else {
+                        env.timezone_value = None;
+                        env.locale_value = None;
                     }
                 }
                 let supports_ct_prompt_spec =
