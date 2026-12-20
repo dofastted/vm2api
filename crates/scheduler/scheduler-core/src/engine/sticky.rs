@@ -245,7 +245,6 @@ impl SchedulerEngine {
             .map(|e| e.key().clone())
             .collect();
         for k in stand_in_keys {
-            let mut cleared_dto = None;
             if let Some(mut entry) = self.session_sticks.get_mut(&k) {
                 if entry.model_gate_hint.as_ref() == Some(node_key) {
                     entry.model_gate_hint = None;
@@ -255,12 +254,9 @@ impl SchedulerEngine {
                     entry.stood_in = false;
                     entry.idle_since_ms = Some(0);
                     entry.held_until_ms = None;
-                    cleared_dto = Some(entry.to_dto(&k));
+                    self.remove_node_recent_session(node_key, &k);
+                    self.delta_ring.record_sticky_upsert(entry.to_dto(&k));
                 }
-            }
-            if let Some(dto) = cleared_dto {
-                self.remove_node_recent_session(node_key, &k);
-                self.delta_ring.record_sticky_upsert(dto);
             }
         }
 
@@ -277,22 +273,9 @@ impl SchedulerEngine {
             .map(|e| e.key().clone())
             .collect();
         for k in session_keys {
-            if let Some((removed_k, removed_v)) = self
-                .session_sticks
-                .remove_if(&k, |_, v| v.pinned_node == *node_key)
+            if let Some((removed_k, removed_v)) =
+                self.remove_session_binding(&k, false, |v| v.pinned_node == *node_key)
             {
-                self.remove_node_held_seat(&removed_v.pinned_node, &removed_k);
-                self.remove_node_recent_session(&removed_v.pinned_node, &removed_k);
-                if let Some(sn) = removed_v.stand_in_node.as_ref() {
-                    self.remove_node_recent_session(sn, &removed_k);
-                }
-                self.delta_ring.record_sticky_delete(StickyDeleteKeyDto {
-                    api_key_id: removed_k.api_key_id.clone(),
-                    scope_kind: StickyScopeKind::Session,
-                    pool_id: removed_k.pool_id.clone(),
-                    model_family: removed_k.model_family,
-                    identity_id: removed_k.session_id.clone(),
-                });
                 if record_watermark && !removed_k.session_id.is_empty() {
                     let scope_key =
                         CompactString::from(format!("session:{}", removed_k.session_id));
@@ -374,22 +357,44 @@ impl SchedulerEngine {
         session_key: &ScopedSessionKey,
         node_key: &NodeKey,
     ) {
-        if let Some((_, removed_v)) = self
-            .session_sticks
-            .remove_if(session_key, |_, v| v.pinned_node == *node_key)
-        {
-            self.remove_node_recent_session(node_key, session_key);
-            if let Some(sn) = removed_v.stand_in_node.as_ref() {
-                self.remove_node_recent_session(sn, session_key);
+        self.remove_session_binding(session_key, false, |v| v.pinned_node == *node_key);
+    }
+
+    // The session shard is the publication lock. Keep it through all node and
+    // delta updates, so neither a late upsert nor a late delete can win.
+    fn remove_session_binding(
+        &self,
+        key: &ScopedSessionKey,
+        reset_prior: bool,
+        matches: impl FnOnce(&affinity::SessionStick) -> bool,
+    ) -> Option<(ScopedSessionKey, affinity::SessionStick)> {
+        self.session_sticks.remove_if(key, |key, stick| {
+            if !matches(stick) {
+                return false;
+            }
+            if reset_prior {
+                let idx = (
+                    key.model_family,
+                    key.api_key_id.clone(),
+                    key.session_id.clone(),
+                );
+                self.session_latest_stick
+                    .remove_if(&idx, |_, v| v.pool_id == key.pool_id);
+                self.session_escape_cooldowns.remove(key);
+            }
+            self.remove_node_recent_session(&stick.pinned_node, key);
+            if let Some(sn) = &stick.stand_in_node {
+                self.remove_node_recent_session(sn, key);
             }
             self.delta_ring.record_sticky_delete(StickyDeleteKeyDto {
-                api_key_id: session_key.api_key_id.clone(),
+                api_key_id: key.api_key_id.clone(),
                 scope_kind: StickyScopeKind::Session,
-                pool_id: session_key.pool_id.clone(),
-                model_family: session_key.model_family,
-                identity_id: session_key.session_id.clone(),
+                pool_id: key.pool_id.clone(),
+                model_family: key.model_family,
+                identity_id: key.session_id.clone(),
             });
-        }
+            true
+        })
     }
 
     fn unbind_session_stick_for_node(
@@ -397,29 +402,8 @@ impl SchedulerEngine {
         session_key: &ScopedSessionKey,
         node_key: &NodeKey,
     ) -> u64 {
-        if let Some((_, removed_v)) = self
-            .session_sticks
-            .remove_if(session_key, |_, v| v.pinned_node == *node_key)
-        {
-            // Preserve `session_latest_stick` (matching `unbind_sticks_matching`) so the replacement
-            // attempt & subsequent turns still see `prior_node_key` and monotonic `sticky_generation`.
-            self.remove_node_held_seat(node_key, session_key);
-            self.remove_node_recent_session(node_key, session_key);
-            if let Some(sn) = removed_v.stand_in_node.as_ref() {
-                self.remove_node_recent_session(sn, session_key);
-            }
-            self.delta_ring.record_sticky_delete(StickyDeleteKeyDto {
-                api_key_id: session_key.api_key_id.clone(),
-                scope_kind: StickyScopeKind::Session,
-                pool_id: session_key.pool_id.clone(),
-                model_family: session_key.model_family,
-                identity_id: session_key.session_id.clone(),
-            });
-            removed_v.generation
-        } else {
-            self.remove_node_held_seat(node_key, session_key);
-            0
-        }
+        self.remove_session_binding(session_key, false, |v| v.pinned_node == *node_key)
+            .map_or(0, |(_, removed)| removed.generation)
     }
 
     /// Slot switch after a node fault: release the L1 session pin (+ held seat) and bump the
@@ -752,28 +736,14 @@ impl SchedulerEngine {
                 .collect();
 
             for k in keys {
-                if let Some((removed_k, removed_v)) = self.session_sticks.remove(&k) {
+                if let Some((removed_k, removed_v)) = self.remove_session_binding(&k, true, |v| {
+                    q.machine_id
+                        .as_ref()
+                        .is_none_or(|m| v.machine_id.as_ref() == Some(m))
+                        && q.node_key.as_ref().is_none_or(|n| *n == v.pinned_node)
+                }) {
                     deleted += 1;
                     max_removed_gen = max_removed_gen.max(removed_v.generation);
-                    let idx_key = (
-                        removed_k.model_family,
-                        removed_k.api_key_id.clone(),
-                        removed_k.session_id.clone(),
-                    );
-                    self.session_latest_stick
-                        .remove_if(&idx_key, |_, v| v.pool_id == removed_k.pool_id);
-                    self.remove_node_recent_session(&removed_v.pinned_node, &removed_k);
-                    if let Some(sn) = removed_v.stand_in_node.as_ref() {
-                        self.remove_node_recent_session(sn, &removed_k);
-                    }
-                    self.session_escape_cooldowns.remove(&removed_k);
-                    self.delta_ring.record_sticky_delete(StickyDeleteKeyDto {
-                        api_key_id: removed_k.api_key_id.clone(),
-                        scope_kind: StickyScopeKind::Session,
-                        pool_id: removed_k.pool_id,
-                        model_family: removed_k.model_family,
-                        identity_id: removed_k.session_id.clone(),
-                    });
                     if record_reset && !removed_k.session_id.is_empty() {
                         let scope_key =
                             CompactString::from(format!("session:{}", removed_k.session_id));

@@ -362,96 +362,79 @@ impl SchedulerEngine {
             // L1 session_sticks write + O(1) secondary, held-seat, and recent-session index updates
             if sess_enabled {
                 let s_key = lease_snapshot.session_key.clone();
-                let (
-                    dto,
-                    pinned_node,
-                    prev_pinned_node,
-                    prev_stand_in_node,
-                    stand_in_node,
-                    generation,
-                    expires_at_ms,
-                ) = {
-                    let mut prev_pinned: Option<NodeKey> = None;
-                    let mut entry =
-                        self.session_sticks
-                            .entry(s_key.clone())
-                            .or_insert_with(|| SessionStick {
-                                is_primary: lease_snapshot.parent_session_key.is_none(),
-                                raw_session_id: None,
-                                root_session_id: None,
-                                idle_since_ms: Some(0),
-                                held_until_ms: None,
-                                pinned_node: lease_snapshot.node_key.clone(),
-                                node_type: lease_snapshot.node_type,
-                                node_id: lease_snapshot.node_id.clone(),
-                                machine_id: lease_snapshot.machine_id.clone(),
-                                stood_in: lease_snapshot.stood_in,
-                                bound_at_ms: now,
-                                last_seen_ms: now,
-                                expires_at_ms: now.saturating_add(sess_ttl_ms),
-                                hits: 0,
-                                generation: lease_snapshot.target_generation.max(1),
-                                stand_in_node: None,
-                                model_gate_hint: None,
-                            });
-                    entry.is_primary = lease_snapshot.parent_session_key.is_none();
-                    entry.raw_session_id = lease_snapshot.raw_session_id.clone();
-                    entry.root_session_id = lease_snapshot
-                        .parent_session_key
-                        .as_ref()
-                        .map(|root| root.session_id.clone());
-                    self.index_session_alias(&s_key, &entry);
-                    entry.idle_since_ms = Some(0);
-                    entry.held_until_ms = None;
-                    let prev_stand_in = entry.stand_in_node.clone();
-                    if !lease_snapshot.keep_session_pin {
-                        if entry.pinned_node != lease_snapshot.node_key {
-                            prev_pinned = Some(entry.pinned_node.clone());
-                            entry.pinned_node = lease_snapshot.node_key.clone();
-                            entry.node_type = lease_snapshot.node_type;
-                            entry.node_id = lease_snapshot.node_id.clone();
-                            entry.model_gate_hint = None;
-                        }
-                        entry.generation = lease_snapshot
-                            .target_generation
-                            .max(entry.generation)
-                            .max(1);
-                        entry.machine_id = lease_snapshot.machine_id.clone();
-                        entry.stood_in = lease_snapshot.stood_in;
+                // Serialize the binding, node indexes and delta with same-key removal.
+                let mut prev_pinned: Option<NodeKey> = None;
+                let mut entry =
+                    self.session_sticks
+                        .entry(s_key.clone())
+                        .or_insert_with(|| SessionStick {
+                            is_primary: lease_snapshot.parent_session_key.is_none(),
+                            raw_session_id: None,
+                            root_session_id: None,
+                            idle_since_ms: Some(0),
+                            held_until_ms: None,
+                            pinned_node: lease_snapshot.node_key.clone(),
+                            node_type: lease_snapshot.node_type,
+                            node_id: lease_snapshot.node_id.clone(),
+                            machine_id: lease_snapshot.machine_id.clone(),
+                            stood_in: lease_snapshot.stood_in,
+                            bound_at_ms: now,
+                            last_seen_ms: now,
+                            expires_at_ms: now.saturating_add(sess_ttl_ms),
+                            hits: 0,
+                            generation: lease_snapshot.target_generation.max(1),
+                            stand_in_node: None,
+                            model_gate_hint: None,
+                        });
+                entry.is_primary = lease_snapshot.parent_session_key.is_none();
+                entry.raw_session_id = lease_snapshot.raw_session_id.clone();
+                entry.root_session_id = lease_snapshot
+                    .parent_session_key
+                    .as_ref()
+                    .map(|root| root.session_id.clone());
+                self.index_session_alias(&s_key, &entry);
+                entry.idle_since_ms = Some(0);
+                entry.held_until_ms = None;
+                let prev_stand_in = entry.stand_in_node.clone();
+                if !lease_snapshot.keep_session_pin {
+                    if entry.pinned_node != lease_snapshot.node_key {
+                        prev_pinned = Some(entry.pinned_node.clone());
+                        entry.pinned_node = lease_snapshot.node_key.clone();
+                        entry.node_type = lease_snapshot.node_type;
+                        entry.node_id = lease_snapshot.node_id.clone();
+                        entry.model_gate_hint = None;
                     }
-                    entry.stand_in_node = (entry.pinned_node != lease_snapshot.node_key)
-                        .then(|| lease_snapshot.node_key.clone());
-                    if entry.stand_in_node.is_some() {
-                        entry.model_gate_hint = entry.stand_in_node.clone();
-                    }
-                    entry.last_seen_ms = now;
-                    entry.expires_at_ms = now.saturating_add(sess_ttl_ms);
-                    entry.hits = entry.hits.saturating_add(1);
-                    (
-                        entry.to_dto(&s_key),
-                        entry.pinned_node.clone(),
-                        prev_pinned,
-                        prev_stand_in,
-                        entry.stand_in_node.clone(),
-                        entry.generation,
-                        entry.expires_at_ms,
-                    )
-                };
-                if let Some(old_node) = prev_pinned_node.as_ref() {
+                    entry.generation = lease_snapshot
+                        .target_generation
+                        .max(entry.generation)
+                        .max(1);
+                    entry.machine_id = lease_snapshot.machine_id.clone();
+                    entry.stood_in = lease_snapshot.stood_in;
+                }
+                entry.stand_in_node = (entry.pinned_node != lease_snapshot.node_key)
+                    .then(|| lease_snapshot.node_key.clone());
+                if entry.stand_in_node.is_some() {
+                    entry.model_gate_hint = entry.stand_in_node.clone();
+                }
+                entry.last_seen_ms = now;
+                entry.expires_at_ms = now.saturating_add(sess_ttl_ms);
+                entry.hits = entry.hits.saturating_add(1);
+                let pinned_node = &entry.pinned_node;
+                if let Some(old_node) = prev_pinned.as_ref() {
                     self.remove_node_held_seat(old_node, &s_key);
                     self.remove_node_codex_recent_session(old_node, &s_key);
                 }
-                if let Some(old_sn) = prev_stand_in_node.as_ref() {
+                if let Some(old_sn) = prev_stand_in.as_ref() {
                     if *old_sn != lease_snapshot.node_key {
                         self.remove_node_held_seat(old_sn, &s_key);
                         self.remove_node_codex_recent_session(old_sn, &s_key);
                     }
                 }
-                if pinned_node != lease_snapshot.node_key {
+                if *pinned_node != lease_snapshot.node_key {
                     // When a Codex session is temporarily served by a stand-in node, show the
                     // occupied session only on the active serving node (no double-counting).
-                    self.remove_node_held_seat(&pinned_node, &s_key);
-                    self.remove_node_codex_recent_session(&pinned_node, &s_key);
+                    self.remove_node_held_seat(pinned_node, &s_key);
+                    self.remove_node_codex_recent_session(pinned_node, &s_key);
                 }
                 // A running request already owns the online seat. Only successful release
                 // may start an idle interval, including across a controller restart.
@@ -461,28 +444,28 @@ impl SchedulerEngine {
                     &s_key.api_key_id,
                     &s_key.session_id,
                     &s_key.pool_id,
-                    &pinned_node,
-                    generation,
+                    pinned_node,
+                    entry.generation,
                     now,
-                    expires_at_ms,
+                    entry.expires_at_ms,
                 );
                 self.record_node_recent_session(
-                    &pinned_node,
+                    pinned_node,
                     &s_key,
                     lease_snapshot.machine_id.as_deref(),
                     now,
-                    expires_at_ms,
+                    entry.expires_at_ms,
                 );
-                if let Some(sn) = stand_in_node.as_ref() {
+                if let Some(sn) = entry.stand_in_node.as_ref() {
                     self.record_node_recent_session(
                         sn,
                         &s_key,
                         lease_snapshot.machine_id.as_deref(),
                         now,
-                        expires_at_ms,
+                        entry.expires_at_ms,
                     );
                 }
-                self.delta_ring.record_sticky_upsert(dto);
+                self.delta_ring.record_sticky_upsert(entry.to_dto(&s_key));
             }
             // L2 machine_sticks write ONLY when `!preserve_machine_home && !stood_in`!
             if mach_enabled && !lease_snapshot.preserve_machine_home && !lease_snapshot.stood_in {
@@ -685,6 +668,18 @@ impl SchedulerEngine {
         ttft_ms: Option<u64>,
         expired_at: Option<u64>,
     ) -> bool {
+        self.release_with_publish_hook(lease_id, outcome, failure, ttft_ms, expired_at, || {})
+    }
+
+    pub(super) fn release_with_publish_hook(
+        &self,
+        lease_id: &str,
+        outcome: ReleaseOutcome,
+        failure: Option<&FailureReport>,
+        ttft_ms: Option<u64>,
+        expired_at: Option<u64>,
+        before_publish: impl FnOnce(),
+    ) -> bool {
         let Some(lease) = self.take_lease(lease_id, expired_at) else {
             return false;
         };
@@ -826,22 +821,18 @@ impl SchedulerEngine {
                 && (lease.node_type != NodeType::CodexVm
                     || is_codex_recent_session_trackable(lease.session_id_source.as_deref()));
             if retain && lease.committed && pool.is_some_and(|p| p.session_sticky_enabled) {
-                let dto = self
-                    .session_sticks
-                    .get_mut(&lease.session_key)
-                    .and_then(|mut stick| {
-                        let serving = stick.stand_in_node.as_ref().unwrap_or(&stick.pinned_node);
-                        if serving != lease.node_key || !stick.is_primary {
-                            return None;
-                        }
-                        stick.idle_since_ms = Some(now);
-                        stick.held_until_ms = Some(now.saturating_add(window));
-                        stick.last_seen_ms = now;
-                        stick.expires_at_ms =
-                            now.saturating_add(pool?.session_ttl_seconds.saturating_mul(1000));
-                        Some(stick.to_dto(&lease.session_key))
-                    });
-                if let Some(dto) = dto {
+                if let Some(mut stick) = self.session_sticks.get_mut(&lease.session_key)
+                    && stick.is_primary
+                    && stick.stand_in_node.as_ref().unwrap_or(&stick.pinned_node) == &lease.node_key
+                    && let Some(pool) = pool
+                {
+                    stick.idle_since_ms = Some(now);
+                    stick.held_until_ms = Some(now.saturating_add(window));
+                    stick.last_seen_ms = now;
+                    stick.expires_at_ms =
+                        now.saturating_add(pool.session_ttl_seconds.saturating_mul(1000));
+                    let dto = stick.to_dto(&lease.session_key);
+                    before_publish();
                     self.record_latest_session_stick(
                         dto.model_family,
                         &dto.api_key_id,

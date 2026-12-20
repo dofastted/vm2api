@@ -684,6 +684,106 @@ fn seat_counts(engine: &SchedulerEngine) -> (u32, u32, u32, u32) {
     )
 }
 
+async fn race_release_and_delete(engine: &SchedulerEngine, round: usize, controlled: bool) {
+    use scheduler_proto::{ScopedSessionKey, StickyQuery, StickyScopeKind};
+    let mut req = request("A", "P", None);
+    req.request_id = format!("round-{round}").into();
+    let lease_id = engine.acquire(req).await.unwrap().lease_id;
+    assert!(
+        engine
+            .commit(scheduler_proto::CommitRequest {
+                lease_id: lease_id.clone()
+            })
+            .committed
+    );
+    let query = StickyQuery {
+        pool_id: Some("p".into()),
+        scope_kind: Some(StickyScopeKind::Session),
+        session_id: Some("P".into()),
+        ..Default::default()
+    };
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let delete = scope.spawn(|| {
+            barrier.wait();
+            // If publication owns the shard, let it finish first. Otherwise
+            // force deletion to complete inside the old publication gap.
+            let key = ScopedSessionKey::for_api_key("p", ModelFamily::Claude, "A", "P");
+            let locked = controlled && engine.session_sticks.try_get(&key).is_locked();
+            if locked {
+                barrier.wait();
+            }
+            let deleted = engine.delete_sticky(&query).deleted;
+            if controlled && !locked {
+                barrier.wait();
+            }
+            deleted
+        });
+        if controlled {
+            assert!(engine.release_with_publish_hook(
+                &lease_id,
+                ReleaseOutcome::Ok,
+                None,
+                None,
+                None,
+                || {
+                    barrier.wait();
+                    barrier.wait();
+                }
+            ));
+        } else {
+            barrier.wait();
+            for _ in 0..round % 160 {
+                std::hint::spin_loop();
+            }
+            assert!(
+                engine
+                    .release(ReleaseRequest {
+                        lease_id,
+                        outcome: ReleaseOutcome::Ok,
+                        ..Default::default()
+                    })
+                    .released
+            );
+        }
+        assert_eq!(delete.join().unwrap(), 1);
+    });
+    assert_eq!(engine.query_sticky(&query).total, 0);
+    let batch = engine.drain_persistence(DrainRequest::default()).unwrap();
+    assert_eq!(
+        (
+            seat_counts(engine),
+            batch.sticky_upserts.len(),
+            batch.sticky_deletes.len()
+        ),
+        ((0, 0, 0, 0), 0, 1),
+        "round {round}"
+    );
+    engine
+        .drain_persistence(DrainRequest {
+            ack_batch_id: batch.batch_id,
+            ack_only: true,
+            ..Default::default()
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn delete_during_success_publication_wins() {
+    let engine = SchedulerEngine::new(EngineOptions::default());
+    engine.bootstrap(boot(1));
+    race_release_and_delete(&engine, 0, true).await;
+}
+
+#[tokio::test]
+async fn release_delete_race_stress() {
+    let engine = SchedulerEngine::new(EngineOptions::default());
+    engine.bootstrap(boot(1));
+    for round in 0..1024 {
+        race_release_and_delete(&engine, round, false).await;
+    }
+}
+
 #[tokio::test]
 async fn session_gate_waiters_observe_shrunk_vm_limits() {
     let mut results = Vec::new();
