@@ -16,6 +16,7 @@ use indexmap::IndexMap;
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use vm2_core::errors::class as ec;
 use vm2_store::jscompat_local::{
     iso_from_ms, js_trim, parse_date_ms, to_js_string, to_number, truthy, utf16_prefix,
@@ -116,13 +117,17 @@ const RECENT_ENTRY_WHITELIST: &[&str] = &[
 struct Inner {
     inflight: IndexMap<String, Map<String, Value>>,
     recent: VecDeque<(Map<String, Value>, i64)>,
+    recent_counts: HashMap<String, usize>,
     session_conc: HashMap<String, i64>,
+    #[cfg(test)]
+    recent_lookup_steps: usize,
 }
 
 /// Live in-flight and recently finished requests.
 #[derive(Default)]
 pub struct LiveLogs {
     inner: Mutex<Inner>,
+    inflight_len: AtomicUsize,
     /// The gateway's RAII guards own these entries until completion, even on long streams.
     pub gateway_inflight: std::sync::OnceLock<Box<dyn Fn() -> Vec<Value> + Send + Sync>>,
 }
@@ -215,67 +220,25 @@ impl LiveLogs {
         Self::default()
     }
 
+    #[inline]
+    fn sync_inflight_len(&self, g: &Inner) {
+        self.inflight_len.store(g.inflight.len(), Ordering::Release);
+    }
+
+    /// Lock-free check for whether `LiveLogs`'s local `inflight` map currently holds any entries.
+    pub fn has_local_inflight(&self) -> bool {
+        self.inflight_len.load(Ordering::Acquire) > 0
+    }
+
     /// `startRequest(requestId, entry)`.
     pub fn start(&self, request_id: &str, entry: Map<String, Value>, now: i64) {
         if request_id.is_empty() {
             return;
         }
-        let started = n_or(entry.get("started_at"))
-            .or_else(|| n_or(entry.get("t0")))
-            .unwrap_or(now as f64);
-        let session_key = resolve_session_key(&entry);
-        let mut seed = entry.clone();
-        seed.insert("started_at".into(), json!(started));
-        if !seed.get("phase").is_some_and(truthy) {
-            seed.insert("phase".into(), json!("routing"));
-        }
-        if seed.get("attempt_count").is_none_or(Value::is_null) {
-            seed.insert("attempt_count".into(), json!(0));
-        }
-        let live = build_live(&seed, now);
-        let mut stored = entry;
-        stored.insert("request_id".into(), json!(request_id));
-        for k in ["user_id", "owner_user_id", "vm_owner_user_id", "api_key_id"] {
-            let v = stored.get(k).cloned().unwrap_or(Value::Null);
-            stored.insert(k.into(), v);
-        }
-        stored.insert("started_at".into(), json!(started));
-        let updated = n_or(stored.get("updated_at"))
-            .unwrap_or(started)
-            .min(now as f64);
-        stored.insert("updated_at".into(), json!(updated));
-        if !stored.get("created_at").is_some_and(truthy) {
-            stored.insert("created_at".into(), json!(iso_from_ms(started as i64)));
-        }
-        for (k, lk) in [
-            ("vm_id", "vm_id"),
-            ("account_id", "account_id"),
-            ("attempt_count", "attempt_count"),
-            ("ttft_ms", "ttft_ms"),
-            ("active_provider", "active_provider"),
-            ("phase", "phase"),
-        ] {
-            stored.insert(k.into(), live.get(lk).cloned().unwrap_or(Value::Null));
-        }
-        stored.insert("in_flight".into(), json!(true));
-        stored.insert("_live".into(), Value::Object(live));
-        stored.insert(
-            "_sessionKey".into(),
-            session_key
-                .clone()
-                .map(Value::String)
-                .unwrap_or(Value::Null),
-        );
+        let (stored, session_key) = build_start_entry(request_id, entry, now);
         let mut g = self.inner.lock();
-        if let Some(previous) = g.inflight.insert(request_id.to_owned(), stored) {
-            if let Some(k) = previous.get("_sessionKey").and_then(Value::as_str) {
-                decr(&mut g.session_conc, k);
-            }
-        }
-        if let Some(k) = session_key {
-            *g.session_conc.entry(k).or_default() += 1;
-        }
-        prune_inflight(&mut g, REQ_TTL_MS, now);
+        apply_start_locked(&mut g, request_id, stored, session_key, now);
+        self.sync_inflight_len(&g);
     }
 
     /// `updatePhase(requestId, patch)`.
@@ -287,77 +250,14 @@ impl LiveLogs {
         let mut g = self.inner.lock();
         // finish removes the entry under this same lock. A late update cannot
         // recreate it, so no separate history of finished IDs is needed.
-        let Some(existing) = g.inflight.get(request_id).cloned() else {
-            return;
-        };
-        let mut live = existing
-            .get("_live")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        let s = |v: &Value| {
-            if v.is_null() {
-                Value::Null
-            } else {
-                json!(to_js_string(v))
-            }
-        };
-        if let Some(p) = patch.get("phase") {
-            live.insert("phase".into(), json!(to_js_string(p)));
-        }
-        if let Some(a) = patch.get("attempt_count") {
-            let n = to_number(a);
-            live.insert(
-                "attempt_count".into(),
-                json!(if n.is_finite() { n } else { 0.0 }),
-            );
-        }
-        if let Some(t) = patch.get("ttft_ms").or(patch.get("first_token_ms")) {
-            live.insert(
-                "ttft_ms".into(),
-                if t.is_null() {
-                    Value::Null
-                } else {
-                    json!(to_number(t))
-                },
-            );
-        }
-        for k in ["vm_id", "account_id", "active_provider"] {
-            if let Some(v) = patch.get(k) {
-                live.insert(k.into(), s(v));
-            }
-        }
-        let mut next = existing.clone();
-        for (k, v) in patch {
-            next.insert(k.clone(), v.clone());
-        }
-        next.insert("request_id".into(), json!(request_id));
-        next.insert("updated_at".into(), json!(now));
-        next.insert(
-            "started_at".into(),
-            existing.get("started_at").cloned().unwrap_or(Value::Null),
-        );
-        for k in [
-            "vm_id",
-            "account_id",
-            "attempt_count",
-            "ttft_ms",
-            "active_provider",
-            "phase",
-        ] {
-            next.insert(k.into(), live.get(k).cloned().unwrap_or(Value::Null));
-        }
-        next.insert("in_flight".into(), json!(true));
-        next.insert("_live".into(), Value::Object(live));
-        next.insert(
-            "_sessionKey".into(),
-            existing.get("_sessionKey").cloned().unwrap_or(Value::Null),
-        );
-        g.inflight.insert(request_id.to_owned(), next);
+        apply_update_phase_locked(&mut g, request_id, patch, now);
     }
 
     /// `finishRequest(requestId, completedSummary)`.
     pub fn finish(&self, request_id: &str, summary: Option<&Map<String, Value>>, now: i64) {
+        if summary.is_none() && self.inflight_len.load(Ordering::Acquire) == 0 {
+            return;
+        }
         let mut g = self.inner.lock();
         let prev = g.inflight.swap_remove(request_id);
         if let Some(k) = prev
@@ -367,6 +267,7 @@ impl LiveLogs {
         {
             decr(&mut g.session_conc, k);
         }
+        self.sync_inflight_len(&g);
         let Some(summary) = summary else { return };
         let completed = n_or(summary.get("completed_at")).unwrap_or(now as f64);
         let mut merged = prev.clone().unwrap_or_default();
@@ -403,13 +304,112 @@ impl LiveLogs {
             .unwrap_or_else(|| json!(iso_from_ms(completed as i64)));
         merged.insert("created_at".into(), created);
         let entry = format_recent(&merged);
-        g.recent.push_back((entry, completed as i64));
+        push_recent(&mut g, entry, completed as i64);
         prune_recent(&mut g, completed as i64);
     }
 
     /// `clearLocal()`.
     pub fn clear(&self) {
-        *self.inner.lock() = Inner::default();
+        let mut g = self.inner.lock();
+        *g = Inner::default();
+        self.inflight_len.store(0, Ordering::Release);
+    }
+
+    /// Number of entries currently retained in the bounded `recent` ring.
+    pub fn recent_len(&self) -> usize {
+        self.inner.lock().recent.len()
+    }
+
+    #[cfg(test)]
+    fn take_recent_lookup_steps(&self) -> usize {
+        std::mem::take(&mut self.inner.lock().recent_lookup_steps)
+    }
+
+    #[cfg(test)]
+    fn recent_distinct_count(&self) -> usize {
+        self.inner.lock().recent_counts.len()
+    }
+
+    #[cfg(test)]
+    fn recent_refcount(&self, request_id: &str) -> usize {
+        self.inner
+            .lock()
+            .recent_counts
+            .get(request_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Upsert an in-flight request from gateway `mark_inflight`: starts it if new, updates phase
+    /// if already in-flight, and ignores late updates for an already-finished request.
+    /// Returns the formatted in-flight raw entry when applied (ready for SSE projection).
+    pub fn upsert_inflight(
+        &self,
+        request_id: &str,
+        entry: Map<String, Value>,
+        now: i64,
+    ) -> Option<Value> {
+        if request_id.is_empty() {
+            return None;
+        }
+        let snapshot = {
+            let mut g = self.inner.lock();
+            prune_recent(&mut g, now);
+            if recent_contains(&mut g, request_id) {
+                return None;
+            }
+            if g.inflight.contains_key(request_id) {
+                apply_update_phase_locked(&mut g, request_id, &entry, now);
+            } else {
+                let (stored, session_key) = build_start_entry(request_id, entry, now);
+                apply_start_locked(&mut g, request_id, stored, session_key, now);
+                self.sync_inflight_len(&g);
+            }
+            g.inflight.get(request_id).cloned()
+        };
+        snapshot.map(|e| Value::Object(format_inflight_owned(e, now)))
+    }
+
+    /// Check in O(1) that `request_id` is not already in `recent`, and if not, return the
+    /// formatted in-flight entry for SSE projection WITHOUT duplicating the entry into
+    /// `LiveLogs.inflight` (used when `gateway_inflight` is already the single authoritative
+    /// in-flight source).
+    pub fn format_inflight_if_not_recent(
+        &self,
+        request_id: &str,
+        entry: Map<String, Value>,
+        now: i64,
+    ) -> Option<Value> {
+        if request_id.is_empty() {
+            return None;
+        }
+        {
+            let mut g = self.inner.lock();
+            prune_recent(&mut g, now);
+            if recent_contains(&mut g, request_id) {
+                return None;
+            }
+        }
+        let (stored, _) = build_start_entry(request_id, entry, now);
+        Some(Value::Object(format_inflight_owned(stored, now)))
+    }
+
+    /// Snapshot all currently active in-flight raw entries (merging `gateway_inflight` and local
+    /// `LiveLogs.inflight`, excluding already-finished `recent` entries, with no limit truncation).
+    pub fn snapshot_inflight(&self, now: i64) -> Vec<Value> {
+        let gateway_entries = self
+            .gateway_inflight
+            .get()
+            .map(|snapshot| snapshot())
+            .unwrap_or_default();
+        let mut by_id: IndexMap<String, Value> = IndexMap::new();
+        let mut g = self.inner.lock();
+        prune_inflight(&mut g, REQ_TTL_MS, now);
+        self.sync_inflight_len(&g);
+        prune_recent(&mut g, now);
+        merge_inflight_sources(&mut by_id, gateway_entries, &g, now);
+        drop(g);
+        by_id.into_values().collect()
     }
 
     /// `GET /api-keys`'s `liveInflightByKey` (panel-routes.mjs:3655): the first 500 live rows
@@ -439,20 +439,9 @@ impl LiveLogs {
         let mut by_id: IndexMap<String, Value> = IndexMap::new();
         let mut g = self.inner.lock();
         prune_inflight(&mut g, REQ_TTL_MS, now);
+        self.sync_inflight_len(&g);
         prune_recent(&mut g, now);
-        let recent_ids = recent_request_ids(&g);
-        for entry in gateway_entries {
-            if let Some(id) = entry.get("request_id").and_then(Value::as_str) {
-                if !recent_ids.contains(id) {
-                    by_id.insert(id.to_owned(), entry);
-                }
-            }
-        }
-        for e in g.inflight.values() {
-            let f = format_inflight(e, now);
-            let id = f.get("request_id").map(to_js_string).unwrap_or_default();
-            by_id.insert(id, Value::Object(f));
-        }
+        merge_inflight_sources(&mut by_id, gateway_entries, &g, now);
         if include_recent {
             for (entry, at) in &g.recent {
                 if now - at <= RECENT_TTL_MS {
@@ -501,12 +490,17 @@ impl LiveLogs {
             .unwrap_or_default();
         let mut g = self.inner.lock();
         prune_inflight(&mut g, REQ_TTL_MS, now);
+        self.sync_inflight_len(&g);
         prune_recent(&mut g, now);
-        let mut seen = recent_request_ids(&g);
+        let mut seen: HashSet<&str> = HashSet::new();
         let gw_extra = gateway_entries
             .iter()
             .filter_map(|e| e.get("request_id").and_then(Value::as_str))
-            .filter(|id| !g.inflight.contains_key(*id) && seen.insert(*id))
+            .filter(|id| {
+                !g.recent_counts.contains_key(*id)
+                    && !g.inflight.contains_key(*id)
+                    && seen.insert(*id)
+            })
             .count();
         g.inflight.len() + gw_extra
     }
@@ -530,7 +524,7 @@ impl LiveLogs {
                 )
             })
             .collect();
-        let mut seen = recent_request_ids(&g);
+        let mut seen: HashSet<&str> = HashSet::new();
         for entry in &gateway_entries {
             let Some(obj) = entry.as_object() else {
                 continue;
@@ -538,7 +532,7 @@ impl LiveLogs {
             let Some(id) = obj.get("request_id").and_then(Value::as_str) else {
                 continue;
             };
-            if g.inflight.contains_key(id) || !seen.insert(id) {
+            if g.recent_counts.contains_key(id) || g.inflight.contains_key(id) || !seen.insert(id) {
                 continue;
             }
             if let Some(sk) = resolve_session_key(obj) {
@@ -549,6 +543,180 @@ impl LiveLogs {
         }
         out
     }
+}
+
+fn entry_freshness_ms(v: &Value) -> f64 {
+    n_or(v.get("updated_at"))
+        .or_else(|| n_or(v.get("started_at")))
+        .unwrap_or(0.0)
+}
+
+fn merge_inflight_sources(
+    by_id: &mut IndexMap<String, Value>,
+    gateway_entries: Vec<Value>,
+    g: &Inner,
+    now: i64,
+) {
+    for entry in gateway_entries {
+        if let Some(id) = entry.get("request_id").and_then(Value::as_str) {
+            if !g.recent_counts.contains_key(id) {
+                by_id.insert(id.to_owned(), entry);
+            }
+        }
+    }
+    for e in g.inflight.values() {
+        let f = format_inflight(e, now);
+        let id = f.get("request_id").map(to_js_string).unwrap_or_default();
+        let local_val = Value::Object(f);
+        let should_insert = match by_id.get(&id) {
+            Some(existing) => entry_freshness_ms(&local_val) > entry_freshness_ms(existing),
+            None => true,
+        };
+        if should_insert {
+            by_id.insert(id, local_val);
+        }
+    }
+}
+
+fn build_start_entry(
+    request_id: &str,
+    entry: Map<String, Value>,
+    now: i64,
+) -> (Map<String, Value>, Option<String>) {
+    let started = n_or(entry.get("started_at"))
+        .or_else(|| n_or(entry.get("t0")))
+        .unwrap_or(now as f64);
+    let session_key = resolve_session_key(&entry);
+    let mut seed = entry.clone();
+    seed.insert("started_at".into(), json!(started));
+    if !seed.get("phase").is_some_and(truthy) {
+        seed.insert("phase".into(), json!("routing"));
+    }
+    if seed.get("attempt_count").is_none_or(Value::is_null) {
+        seed.insert("attempt_count".into(), json!(0));
+    }
+    let live = build_live(&seed, now);
+    let mut stored = entry;
+    stored.insert("request_id".into(), json!(request_id));
+    for k in ["user_id", "owner_user_id", "vm_owner_user_id", "api_key_id"] {
+        let v = stored.get(k).cloned().unwrap_or(Value::Null);
+        stored.insert(k.into(), v);
+    }
+    stored.insert("started_at".into(), json!(started));
+    let updated = n_or(stored.get("updated_at"))
+        .unwrap_or(started)
+        .min(now as f64);
+    stored.insert("updated_at".into(), json!(updated));
+    if !stored.get("created_at").is_some_and(truthy) {
+        stored.insert("created_at".into(), json!(iso_from_ms(started as i64)));
+    }
+    for (k, lk) in [
+        ("vm_id", "vm_id"),
+        ("account_id", "account_id"),
+        ("attempt_count", "attempt_count"),
+        ("ttft_ms", "ttft_ms"),
+        ("active_provider", "active_provider"),
+        ("phase", "phase"),
+    ] {
+        stored.insert(k.into(), live.get(lk).cloned().unwrap_or(Value::Null));
+    }
+    stored.insert("in_flight".into(), json!(true));
+    stored.insert("_live".into(), Value::Object(live));
+    stored.insert(
+        "_sessionKey".into(),
+        session_key
+            .clone()
+            .map(Value::String)
+            .unwrap_or(Value::Null),
+    );
+    (stored, session_key)
+}
+
+fn apply_start_locked(
+    g: &mut Inner,
+    request_id: &str,
+    stored: Map<String, Value>,
+    session_key: Option<String>,
+    now: i64,
+) {
+    if let Some(previous) = g.inflight.insert(request_id.to_owned(), stored) {
+        if let Some(k) = previous.get("_sessionKey").and_then(Value::as_str) {
+            decr(&mut g.session_conc, k);
+        }
+    }
+    if let Some(k) = session_key {
+        *g.session_conc.entry(k).or_default() += 1;
+    }
+    prune_inflight(g, REQ_TTL_MS, now);
+}
+
+fn apply_update_phase_locked(
+    g: &mut Inner,
+    request_id: &str,
+    patch: &Map<String, Value>,
+    now: i64,
+) {
+    let Some(existing) = g.inflight.get_mut(request_id) else {
+        return;
+    };
+    let mut live = existing
+        .get("_live")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let s = |v: &Value| {
+        if v.is_null() {
+            Value::Null
+        } else {
+            json!(to_js_string(v))
+        }
+    };
+    if let Some(p) = patch.get("phase") {
+        live.insert("phase".into(), json!(to_js_string(p)));
+    }
+    if let Some(a) = patch.get("attempt_count") {
+        let n = to_number(a);
+        live.insert(
+            "attempt_count".into(),
+            json!(if n.is_finite() { n } else { 0.0 }),
+        );
+    }
+    if let Some(t) = patch.get("ttft_ms").or(patch.get("first_token_ms")) {
+        live.insert(
+            "ttft_ms".into(),
+            if t.is_null() {
+                Value::Null
+            } else {
+                json!(to_number(t))
+            },
+        );
+    }
+    for k in ["vm_id", "account_id", "active_provider"] {
+        if let Some(v) = patch.get(k) {
+            live.insert(k.into(), s(v));
+        }
+    }
+    let orig_started = existing.get("started_at").cloned().unwrap_or(Value::Null);
+    let orig_session_key = existing.get("_sessionKey").cloned().unwrap_or(Value::Null);
+    for (k, v) in patch {
+        existing.insert(k.clone(), v.clone());
+    }
+    existing.insert("request_id".into(), json!(request_id));
+    existing.insert("updated_at".into(), json!(now));
+    existing.insert("started_at".into(), orig_started);
+    for k in [
+        "vm_id",
+        "account_id",
+        "attempt_count",
+        "ttft_ms",
+        "active_provider",
+        "phase",
+    ] {
+        existing.insert(k.into(), live.get(k).cloned().unwrap_or(Value::Null));
+    }
+    existing.insert("in_flight".into(), json!(true));
+    existing.insert("_live".into(), Value::Object(live));
+    existing.insert("_sessionKey".into(), orig_session_key);
 }
 
 fn decr(map: &mut HashMap<String, i64>, k: &str) {
@@ -584,31 +752,55 @@ fn prune_inflight(g: &mut Inner, max_age: i64, now: i64) {
     }
 }
 
-fn recent_request_ids(g: &Inner) -> HashSet<&str> {
-    g.recent
-        .iter()
-        .filter_map(|(entry, _)| entry.get("request_id").and_then(Value::as_str))
-        .collect()
+fn push_recent(g: &mut Inner, entry: Map<String, Value>, completed: i64) {
+    if let Some(id) = entry.get("request_id").and_then(Value::as_str) {
+        *g.recent_counts.entry(id.to_owned()).or_insert(0) += 1;
+    }
+    g.recent.push_back((entry, completed));
+}
+
+fn pop_recent_front(g: &mut Inner) {
+    if let Some((entry, _)) = g.recent.pop_front() {
+        if let Some(id) = entry.get("request_id").and_then(Value::as_str) {
+            if let Some(count) = g.recent_counts.get_mut(id) {
+                if *count <= 1 {
+                    g.recent_counts.remove(id);
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
+    }
+}
+
+fn recent_contains(g: &mut Inner, request_id: &str) -> bool {
+    #[cfg(test)]
+    {
+        g.recent_lookup_steps = g.recent_lookup_steps.saturating_add(1);
+    }
+    g.recent_counts.contains_key(request_id)
 }
 
 fn prune_recent(g: &mut Inner, now: i64) {
     let cutoff = now - RECENT_TTL_MS;
     while g.recent.len() > RECENT_MAX || g.recent.front().is_some_and(|(_, at)| *at < cutoff) {
-        g.recent.pop_front();
+        pop_recent_front(g);
     }
 }
 
 /// `formatInflightEntry(raw, now)`.
 fn format_inflight(raw: &Map<String, Value>, now: i64) -> Map<String, Value> {
-    let live = build_live(raw, now);
+    format_inflight_owned(raw.clone(), now)
+}
+
+fn format_inflight_owned(mut out: Map<String, Value>, now: i64) -> Map<String, Value> {
+    let live = build_live(&out, now);
     let started = live.get("started_at").map(to_number).unwrap_or(now as f64);
-    let mut out = raw.clone();
-    out.insert(
-        "request_id".into(),
-        json!(raw.get("request_id").map(to_js_string).unwrap_or_default()),
-    );
+    let req_id = out.get("request_id").map(to_js_string).unwrap_or_default();
+    let has_created_at = out.get("created_at").is_some_and(truthy);
+    out.insert("request_id".into(), json!(req_id));
     out.insert("started_at".into(), json!(started));
-    if !raw.get("created_at").is_some_and(truthy) {
+    if !has_created_at {
         out.insert("created_at".into(), json!(iso_from_ms(started as i64)));
     }
     out.insert(
@@ -804,18 +996,12 @@ pub fn normalize_live_raw_entry(e: &Value, now: i64) -> Value {
     }
 }
 
-fn s_of(row: &Value, k: &str) -> String {
-    row.get(k)
-        .filter(|v| truthy(v))
-        .map(to_js_string)
-        .unwrap_or_default()
-}
-
-fn fstr(fl: &Map<String, Value>, k: &str) -> Option<String> {
-    fl.get(k).filter(|v| truthy(v)).map(to_js_string)
-}
-
 /// `matchAndNormalizeLiveEntry(rawEntry, filters, defaultMuted, { now, getOwnerKeyIds })`.
+///
+/// Reuses `vm2_store::usage_logs_view::build_filter_with(...).matches_row(...)` so first-page
+/// live/in-flight merging shares one single source of truth with list SQL (including PostgreSQL
+/// `LIKE` wildcards/escapes for `q`, `risk_events`, `errors_only`, `failed_only`, and muted
+/// classes) and SSE filtering.
 pub fn match_and_normalize(
     raw: &Value,
     fl: &Map<String, Value>,
@@ -844,185 +1030,13 @@ pub(crate) fn match_with_sessions(
     if !raw.get("request_id").is_some_and(truthy) {
         return None;
     }
-    let owner = fstr(fl, "owner_user_id");
-    if !entry_belongs_to_owner(raw, owner.as_deref(), owner_keys) || !sessions.matches(raw) {
-        return None;
-    }
     let in_flight = raw.get("in_flight") == Some(&Value::Bool(true));
     let row = normalize_live_raw_entry(raw, now);
-    let eq = |fk: &str, rk: &str| fstr(fl, fk).is_none_or(|v| s_of(&row, rk) == v);
-    if !eq("user_id", "user_id") {
-        return None;
-    }
-    let key = fl
-        .get("key_id")
-        .filter(|v| !v.is_null())
-        .or(fl.get("api_key_id"))
-        .filter(|v| truthy(v))
-        .map(to_js_string);
-    if key.is_some_and(|k| s_of(&row, "api_key_id") != k) {
-        return None;
-    }
-    if !eq("vm_id", "vm_id") {
-        return None;
-    }
-    if let Some(a) = fstr(fl, "account_id") {
-        if s_of(&row, "account_id") != a && s_of(&row, "final_account_id") != a {
-            return None;
-        }
-    }
-    if !eq("endpoint", "path") || !eq("protocol", "protocol") || !eq("via", "via") {
-        return None;
-    }
-    if let Some(fs) = fstr(fl, "final_state") {
-        if in_flight || s_of(&row, "final_state") != fs {
-            return None;
-        }
-    }
-    if !eq("request_id", "request_id") {
-        return None;
-    }
-    if let Some(m) = fstr(fl, "model") {
-        if s_of(&row, "model") != m && s_of(&row, "requested_model") != m {
-            return None;
-        }
-    }
-    let status_n = |r: &Value| r.get("status").filter(|v| !v.is_null()).map(to_number);
-    let clamp = |k: &str, max: i64| -> Option<i64> {
-        let v = fl
-            .get(k)
-            .filter(|v| !v.is_null() && v.as_str() != Some(""))?;
-        let n = to_number(v).trunc();
-        n.is_finite().then(|| (n as i64).clamp(0, max))
-    };
-    if let Some(code) = clamp("status_code", 999) {
-        if in_flight || status_n(&row) != Some(code as f64) {
-            return None;
-        }
-    } else if fl.get("exclude_status_200").is_some_and(truthy) {
-        if in_flight {
-            return None;
-        }
-        if status_n(&row).is_some_and(|s| (200.0..300.0).contains(&s)) {
-            return None;
-        }
-    }
-    let up = row
-        .get("upstream_status")
-        .map(to_number)
-        .unwrap_or(f64::NAN);
-    if fl.get("upstream_risk_errors").is_some_and(truthy) {
-        // `UPSTREAM_RISK_STATUSES` (400 / 401 / 403 / 422): upstream statuses stored on the row.
-        if in_flight || !UPSTREAM_RISK_STATUSES.contains(&up) {
-            return None;
-        }
-    } else if fl.get("upstream_400").is_some_and(truthy) && (in_flight || up != 400.0) {
-        return None;
-    }
-    if fl.get("model_mismatch").is_some_and(truthy)
-        && (in_flight || logview::effective_model_mismatch(&row) != json!(1))
-    {
-        return None;
-    }
-    if let Some(min) = clamp("min_attempt_count", 1000) {
-        let a = row
-            .get("attempt_count")
-            .map(to_number)
-            .filter(|n| n.is_finite())
-            .unwrap_or(0.0);
-        if a < min as f64 {
-            return None;
-        }
-    }
-    if fl.get("debug_only").is_some_and(truthy)
-        && row.get("log_mode").and_then(Value::as_str) != Some("debug")
-    {
-        return None;
-    }
-    if fl.get("errors_only").is_some_and(truthy) && (in_flight || !ec::is_error_row(Some(&row))) {
-        return None;
-    }
-    if fl.get("failed_only").is_some_and(truthy) {
-        if in_flight {
-            return None;
-        }
-        let st = status_n(&row);
-        let non2xx = st.is_none_or(|s| !(200.0..300.0).contains(&s));
-        let fs = s_of(&row, "final_state");
-        let bad_final = !fs.is_empty() && !ec::is_ok_final_state(&fs);
-        if !non2xx && !bad_final && !ec::is_error_row(Some(&row)) {
-            return None;
-        }
-    }
-    let iso = |k: &str| {
-        fl.get(k)
-            .filter(|v| truthy(v))
-            .and_then(|v| parse_date_ms(&to_js_string(v)))
-    };
-    let (start, end) = (iso("start_time"), iso("end_time"));
-    if start.is_some() || end.is_some() {
-        let ms = row
-            .get("created_at")
-            .and_then(|v| parse_date_ms(&to_js_string(v)))?;
-        if start.is_some_and(|s| ms < s) || end.is_some_and(|e| ms >= e) {
-            return None;
-        }
-    }
-    if let Some(q) = fstr(fl, "q") {
-        let needle = utf16_prefix(&q, 100).to_lowercase();
-        let hay = [
-            "path",
-            "error_code",
-            "error_message",
-            "request_id",
-            "upstream_type",
-        ];
-        if !hay.iter().any(|k| {
-            row.get(*k)
-                .filter(|v| !v.is_null() && v.as_str() != Some(""))
-                .is_some_and(|v| to_js_string(v).to_lowercase().contains(&needle))
-        }) {
-            return None;
-        }
-    }
-    let class = row
-        .get("error_class")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty());
-    if let Some(ecf) = fstr(fl, "error_class") {
-        if in_flight || class != Some(ecf.as_str()) {
-            return None;
-        }
-    } else {
-        let muted = muted_for(fl, muted_default);
-        if !in_flight && class.is_some_and(|c| muted.iter().any(|m| m == c)) {
-            return None;
-        }
-    }
-    Some(row)
+    let built = vm2_store::usage_logs_view::build_filter(fl, muted_default, false, sessions);
+    built
+        .matches_row(&row, in_flight, |kid| owner_keys.contains(kid))
+        .then_some(row)
 }
-
-/// `mutedClasses(filters, defaults)`.
-fn muted_for(fl: &Map<String, Value>, defaults: &[String]) -> Vec<String> {
-    if fl.get("error_class").is_some_and(truthy) || fl.get("include_muted").is_some_and(truthy) {
-        return Vec::new();
-    }
-    let raw = fstr(fl, "exclude_error_class").unwrap_or_default();
-    let mut explicit: Vec<String> = Vec::new();
-    for p in raw.split(',').map(|s| js_trim(s).to_owned()) {
-        if !p.is_empty() && !explicit.contains(&p) {
-            explicit.push(p);
-        }
-    }
-    if explicit.is_empty() {
-        defaults.to_vec()
-    } else {
-        explicit
-    }
-}
-
-/// Upstream statuses of `upstream_risk_errors` (data values, never a panel response).
-const UPSTREAM_RISK_STATUSES: [f64; 4] = [400.0, 400.0 + 1.0, 403.0, 422.0];
 
 const GENERIC_LIVE_PROVIDERS: [&str; 5] = ["claude", "anthropic", "openai", "codex", "gemini"];
 
@@ -1582,6 +1596,57 @@ mod tests {
     }
 
     #[test]
+    fn p2_1_live_inflight_q_wildcard_matches_sql_like_semantics() {
+        let owner_keys = HashSet::new();
+        let now = 1_700_000_000_000i64;
+        let entry_a = json!({
+            "request_id": "req-live-like-1",
+            "in_flight": true,
+            "path": "/v1/messages",
+            "created_at": now,
+        });
+        let entry_b = json!({
+            "request_id": "req-live-like-2",
+            "in_flight": true,
+            "path": "/v1/axb/messages",
+            "created_at": now,
+        });
+
+        // q=% is a PostgreSQL LIKE wildcard (`%%%`) matching all non-empty paths/request_ids,
+        // matching both PG SQL and SSE Built::matches_row.
+        let mut fl_pct = Map::new();
+        fl_pct.insert("q".into(), json!("%"));
+        assert!(
+            match_and_normalize(&entry_a, &fl_pct, &[], now, &owner_keys).is_some(),
+            "in-flight entry_a must match q=% via PG LIKE semantics"
+        );
+        assert!(
+            match_and_normalize(&entry_b, &fl_pct, &[], now, &owner_keys).is_some(),
+            "in-flight entry_b must match q=% via PG LIKE semantics"
+        );
+
+        // q=a_b matches /v1/axb/messages via LIKE `_` single-char wildcard, not /v1/messages.
+        let mut fl_under = Map::new();
+        fl_under.insert("q".into(), json!("a_b"));
+        assert!(
+            match_and_normalize(&entry_a, &fl_under, &[], now, &owner_keys).is_none(),
+            "entry_a must not match q=a_b"
+        );
+        assert!(
+            match_and_normalize(&entry_b, &fl_under, &[], now, &owner_keys).is_some(),
+            "entry_b must match q=a_b via PG LIKE `_` wildcard"
+        );
+
+        // Escaped `\%` matches literal `%` only.
+        let mut fl_esc = Map::new();
+        fl_esc.insert("q".into(), json!(r"\%"));
+        assert!(
+            match_and_normalize(&entry_a, &fl_esc, &[], now, &owner_keys).is_none(),
+            "escaped \\% must NOT match path without literal %"
+        );
+    }
+
+    #[test]
     fn gateway_inflight_counts_sessions_dedups_and_suppresses_recent() {
         let live = LiveLogs::new();
         let now = vm2_store::time::system_now_ms();
@@ -1641,6 +1706,122 @@ mod tests {
             !listed_no_recent
                 .iter()
                 .any(|v| v.get("request_id") == Some(&json!("gw-1")))
+        );
+    }
+
+    #[test]
+    fn r8_p1_upsert_inflight_recent_check_is_o1_and_preserves_refcount_semantics() {
+        let live = LiveLogs::new();
+        let t0 = 1_700_000_000_000i64;
+
+        let make_inflight = |phase: &str| {
+            let mut m = Map::new();
+            m.insert("phase".into(), json!(phase));
+            m.insert("started_at".into(), json!(t0));
+            m
+        };
+        let make_summary = |id: &str, completed_at: i64| {
+            let mut m = Map::new();
+            m.insert("request_id".into(), json!(id));
+            m.insert("status".into(), json!(200));
+            m.insert("completed_at".into(), json!(completed_at));
+            m
+        };
+
+        // 1. Baseline at 0 recent entries.
+        let _ = live.take_recent_lookup_steps();
+        assert!(
+            live.upsert_inflight("req-probe-0", make_inflight("routing"), t0)
+                .is_some()
+        );
+        let steps_at_0 = live.take_recent_lookup_steps();
+        assert!(
+            steps_at_0 <= 1,
+            "expected O(1) recent lookup at 0 recent entries, got {steps_at_0} steps"
+        );
+
+        // 2. Populate 1,500 distinct recent entries and verify upsert lookup stays O(1).
+        for i in 0..1_500usize {
+            let id = format!("req-recent-{i:04}");
+            live.finish(&id, Some(&make_summary(&id, t0)), t0);
+        }
+        let _ = live.take_recent_lookup_steps();
+        assert!(
+            live.upsert_inflight("req-probe-1500", make_inflight("routing"), t0)
+                .is_some()
+        );
+        let steps_at_1500 = live.take_recent_lookup_steps();
+        assert!(
+            steps_at_1500 <= 1,
+            "upsert_inflight recent membership check must be O(1) independent of recent size (got {steps_at_1500} steps at 1500 recent entries)"
+        );
+
+        // 3. Late heartbeat for an already-finished ID in recent MUST NOT resurrect it.
+        assert!(
+            live.upsert_inflight("req-recent-0042", make_inflight("streaming"), t0 + 100)
+                .is_none(),
+            "late heartbeat must not resurrect a finished ID present in recent"
+        );
+
+        // 4. Duplicate IDs in recent: first copy expires by TTL while second copy is still alive ->
+        //    refcount decrements from 2 to 1 and ID remains blocked until second copy expires.
+        live.clear();
+        live.finish("req-dup", Some(&make_summary("req-dup", t0)), t0);
+        live.finish(
+            "req-dup",
+            Some(&make_summary("req-dup", t0 + 5_000)),
+            t0 + 5_000,
+        );
+        assert_eq!(live.recent_len(), 2);
+        assert_eq!(live.recent_distinct_count(), 1);
+        assert_eq!(live.recent_refcount("req-dup"), 2);
+        // At t0 + RECENT_TTL_MS + 1, first copy expires, second copy (t0 + 5_000) is still valid.
+        assert!(
+            live.upsert_inflight(
+                "req-dup",
+                make_inflight("streaming"),
+                t0 + RECENT_TTL_MS + 1
+            )
+            .is_none(),
+            "second recent copy must keep req-dup blocked after first copy expires"
+        );
+        assert_eq!(live.recent_len(), 1);
+        assert_eq!(live.recent_distinct_count(), 1);
+        assert_eq!(live.recent_refcount("req-dup"), 1);
+        // Once second copy expires too, req-dup is no longer blocked and recent index is empty.
+        assert!(
+            live.upsert_inflight(
+                "req-dup",
+                make_inflight("routing"),
+                t0 + 5_000 + RECENT_TTL_MS + 1
+            )
+            .is_some(),
+            "once all recent copies expire, new upsert must succeed"
+        );
+        assert_eq!(live.recent_len(), 0);
+        assert_eq!(live.recent_distinct_count(), 0);
+        assert_eq!(live.recent_refcount("req-dup"), 0);
+
+        // 5. Capacity eviction (> RECENT_MAX): evicted ID is removed without leaking.
+        live.clear();
+        for i in 0..=RECENT_MAX {
+            let id = format!("req-cap-{i:04}");
+            live.finish(&id, Some(&make_summary(&id, t0)), t0);
+        }
+        assert_eq!(live.recent_len(), RECENT_MAX);
+        assert_eq!(live.recent_distinct_count(), RECENT_MAX);
+        assert_eq!(live.recent_refcount("req-cap-0000"), 0);
+        assert_eq!(live.recent_refcount("req-cap-0001"), 1);
+        // req-cap-0000 was evicted by capacity, while req-cap-0001..=2000 remain.
+        assert!(
+            live.upsert_inflight("req-cap-0000", make_inflight("routing"), t0)
+                .is_some(),
+            "capacity-evicted ID must be removed from recent index"
+        );
+        assert!(
+            live.upsert_inflight("req-cap-0001", make_inflight("streaming"), t0)
+                .is_none(),
+            "non-evicted ID must still be blocked by recent index"
         );
     }
 }

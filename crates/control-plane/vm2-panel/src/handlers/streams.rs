@@ -86,6 +86,7 @@ async fn scheduler_events(
             preamble: Some("connected".to_owned()),
             heartbeat: Duration::from_millis(state.stream_ping_ms),
             heartbeat_comment: "keep-alive".to_owned(),
+            ..SseOptions::default()
         },
     )
 }

@@ -2115,7 +2115,19 @@ pub fn format_live_recent_from_usage_log(
     row: &UsageLogRow,
     completed_at_ms: u64,
 ) -> LiveRecentEntry {
-    let (request_id, completed_at_ms, summary) = live_recent_row(row, completed_at_ms);
+    format_live_recent_from_usage_log_with_mode(row, completed_at_ms, false)
+}
+
+/// Variant of [`format_live_recent_from_usage_log`] that explicitly marks non-persisted
+/// (`record_live_recent`) entries with `"_live_recent_only": true` so SSE recheck fallbacks never
+/// emit fake terminal frames for normal PG-bound rows.
+pub fn format_live_recent_from_usage_log_with_mode(
+    row: &UsageLogRow,
+    completed_at_ms: u64,
+    live_recent_only: bool,
+) -> LiveRecentEntry {
+    let (request_id, completed_at_ms, summary) =
+        live_recent_row_with_mode(row, completed_at_ms, live_recent_only);
     LiveRecentEntry {
         request_id,
         completed_at_ms,
@@ -2126,6 +2138,14 @@ pub fn format_live_recent_from_usage_log(
 pub(crate) fn live_recent_row(
     row: &UsageLogRow,
     completed_at_ms: u64,
+) -> (String, u64, Map<String, Value>) {
+    live_recent_row_with_mode(row, completed_at_ms, false)
+}
+
+pub(crate) fn live_recent_row_with_mode(
+    row: &UsageLogRow,
+    completed_at_ms: u64,
+    live_recent_only: bool,
 ) -> (String, u64, Map<String, Value>) {
     let req_id = if row.request_id.trim().is_empty() {
         row.id.clone()
@@ -2155,6 +2175,9 @@ pub(crate) fn live_recent_row(
     let mut m = Map::with_capacity(64);
     m.insert("request_id".to_string(), Value::String(req_id.clone()));
     m.insert("in_flight".to_string(), Value::Bool(false));
+    if live_recent_only {
+        m.insert("_live_recent_only".to_string(), Value::Bool(true));
+    }
     m.insert("id".to_string(), Value::String(row_id));
     m.insert("created_at".to_string(), Value::String(created_iso));
     m.insert("started_at".to_string(), json!(started_ms));
