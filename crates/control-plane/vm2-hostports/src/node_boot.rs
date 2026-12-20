@@ -52,9 +52,18 @@ pub fn crag_slot_payload(
     required: bool,
     custom_os: bool,
 ) -> ClusterResult<Option<(Vec<CragFile>, String)>> {
+    crag_slot_payload_for_arch(package, required, custom_os, "amd64")
+}
+
+fn crag_slot_payload_for_arch(
+    package: &vm2_crag::package::FsPackageTrust,
+    required: bool,
+    custom_os: bool,
+    arch: &str,
+) -> ClusterResult<Option<(Vec<CragFile>, String)>> {
     let env = package.env();
     let root = env
-        .package_root("amd64")
+        .package_root(arch)
         .map_err(|e| ClusterError::new(500, "slot_payload_invalid", e))?;
     let Some(root) = root else {
         if !required {
@@ -66,10 +75,10 @@ pub fn crag_slot_payload(
             "CRAG v2 缺失",
         ));
     };
-    let mut opts = vm2_crag::package::VerifyOpts::new("amd64");
+    let mut opts = vm2_crag::package::VerifyOpts::new(arch);
     if custom_os {
         opts.allow_unbundled_store = true;
-        opts.shared_claude_store_root = env.shared_store_dir();
+        opts.shared_claude_store_root = env.store_for_arch(arch);
     }
     let verified = vm2_crag::package::verify_crag_v2_tree(&root, &opts, package.digests())
         .map_err(|e| {
@@ -264,27 +273,30 @@ impl HostNodeBootEnv {
         &self,
         required: bool,
         custom: bool,
+        arch: &str,
     ) -> ClusterResult<Option<(Vec<BinFile>, String)>> {
         Ok(
-            crag_slot_payload(&self.package, required, custom)?.map(|(files, digest)| {
-                (
-                    files
-                        .into_iter()
-                        .map(|f| BinFile {
-                            rel: f
-                                .name
-                                .strip_prefix("opt/kin/")
-                                .unwrap_or(&f.name)
-                                .to_owned(),
-                            body: f.body,
-                            src: f.src,
-                            mode: f.mode,
-                            sha256: Some(f.sha256),
-                        })
-                        .collect(),
-                    digest,
-                )
-            }),
+            crag_slot_payload_for_arch(&self.package, required, custom, arch)?.map(
+                |(files, digest)| {
+                    (
+                        files
+                            .into_iter()
+                            .map(|f| BinFile {
+                                rel: f
+                                    .name
+                                    .strip_prefix("opt/kin/")
+                                    .unwrap_or(&f.name)
+                                    .to_owned(),
+                                body: f.body,
+                                src: f.src,
+                                mode: f.mode,
+                                sha256: Some(f.sha256),
+                            })
+                            .collect(),
+                        digest,
+                    )
+                },
+            ),
         )
     }
 }
@@ -354,7 +366,7 @@ impl NodeBootEnv for HostNodeBootEnv {
     }
     fn crag_payload(&self, required: bool) -> ClusterResult<Option<(Vec<BinFile>, String)>> {
         let custom = self.package.env().custom_os_runtime_mode();
-        self.crag_payload_with_custom(required, custom)
+        self.crag_payload_with_custom(required, custom, "amd64")
     }
     fn crag_payload_for(
         &self,
@@ -362,7 +374,8 @@ impl NodeBootEnv for HostNodeBootEnv {
         required: bool,
     ) -> ClusterResult<Option<(Vec<BinFile>, String)>> {
         let custom = self.package.env().is_custom_os_slot(Some(&to_serde(vm)));
-        self.crag_payload_with_custom(required, custom)
+        let arch = vm2_slot::kernel_config::slot_crag_arch(vm, self.env(), "amd64");
+        self.crag_payload_with_custom(required, custom, arch)
     }
     /// `pushSlotBinaries`' `SLOT_BINARIES` (remote-slot-files.mjs:74) minus `kin-worker` (H-22:
     /// no node slot runs it). An old `slot-bin/kin-worker` on a node is left as it is: the push

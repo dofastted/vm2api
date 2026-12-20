@@ -4437,6 +4437,7 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "url",
+ "vm2-core",
  "vm2-oauth",
 ]
 

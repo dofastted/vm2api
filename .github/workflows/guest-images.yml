@@ -27,12 +27,13 @@ permissions:
 
 jobs:
   guest:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        include:
+        arch: [amd64, arm64]
+        guest:
           - directory: ubuntu-24.04
             image: ubuntu:24.04
           - directory: debian-12
@@ -43,6 +44,11 @@ jobs:
             image: fedora:41
           - directory: debian-13
             image: debian:13-baked
+        exclude:
+          - arch: arm64
+            guest:
+              directory: archlinux
+              image: arch:latest
     steps:
       - uses: actions/checkout@v7
       - uses: docker/setup-buildx-action@v4
@@ -55,17 +61,17 @@ jobs:
         id: meta
         env:
           REPOSITORY_OWNER: ${{ github.repository_owner }}
-          IMAGE: ${{ matrix.image }}
+          IMAGE: ${{ matrix.guest.image }}${{ matrix.arch == 'arm64' && '-arm64' || '' }}
         run: echo "tag=ghcr.io/${REPOSITORY_OWNER,,}/kin-os-${IMAGE}" >> "$GITHUB_OUTPUT"
       - name: build and push guest image
         uses: docker/build-push-action@v7
         with:
-          context: docker/kin-os/${{ matrix.directory }}
-          platforms: linux/amd64
+          context: docker/kin-os/${{ matrix.guest.directory }}
+          platforms: linux/${{ matrix.arch }}
           push: true
           tags: ${{ steps.meta.outputs.tag }}
-          cache-from: type=gha,scope=kin-os-${{ matrix.directory }}
-          cache-to: type=gha,scope=kin-os-${{ matrix.directory }},mode=max
+          cache-from: type=gha,scope=kin-os-${{ matrix.guest.directory }}-${{ matrix.arch }}
+          cache-to: type=gha,scope=kin-os-${{ matrix.guest.directory }}-${{ matrix.arch }},mode=max
 
   # Optional slot desktop companion (src/lib/vm/slot-desktop.mjs DESKTOP_IMAGE).
   desktop:

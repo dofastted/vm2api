@@ -45,7 +45,8 @@ pub(super) struct AcquireRequestBuildCtx<'a> {
     pub(super) jev_downgrade_pool_id: Option<&'a PoolId>,
     pub(super) panel_diagnostics: bool,
     pub(super) pinned_node_key: Option<&'a NodeKey>,
-    pub(super) active_file_pin: Option<&'a NodeKey>,
+    pub(super) codex_slot_pin: Option<&'a NodeKey>,
+    pub(super) codex_response_node: Option<&'a NodeKey>,
     pub(super) sched_model: &'a str,
     pub(super) gap_canonical_model: Option<&'static str>,
     pub(super) gap_client: Option<&'a Arc<crate::google_ai_plan::GoogleAiPlanClient>>,
@@ -516,6 +517,7 @@ impl FailoverRunner {
 }
 
 pub(super) struct SlotContextAssemblyInput<'a> {
+    pub(super) resumes_codex_owner: bool,
     pub(super) ctx: &'a UnifiedRequestContext,
     pub(super) facts: &'a gateway_ir::RoutingFacts,
     pub(super) acquired: &'a scheduler_proto::AcquireResponse,
@@ -555,6 +557,7 @@ impl FailoverRunner {
         input: SlotContextAssemblyInput<'_>,
     ) -> AssembledAttemptSlotContext {
         let SlotContextAssemblyInput {
+            resumes_codex_owner,
             ctx,
             facts,
             acquired,
@@ -575,15 +578,19 @@ impl FailoverRunner {
             && direct_continuation_binding
                 .as_ref()
                 .is_some_and(|b| b.account_id != *account_id);
-        let sticky_switched = acquired
-            .prior_node_key
-            .as_ref()
-            .is_some_and(|pk| pk != node.node_key)
-            || acquired.stood_in
+        let mut prior_node = acquired.prior_node_key.as_ref();
+        if target_channel == TargetChannel::CodexOAuth {
+            prior_node = prior_node.or(acquired.parent_node_key.as_ref());
+        }
+        // A borrowed slot can resume its own response, including a metadata-only
+        // turn whose raw ID would otherwise be stripped by session purification.
+        let sticky_switched = (!resumes_codex_owner
+            && (prior_node.is_some_and(|pk| pk != node.node_key) || acquired.stood_in))
             || attempt_idx > 1
             || continuation_account_changed;
-        let session_purified =
-            sticky_switched || acquired.sticky_generation > 1 || acquired.reset_generation > 0;
+        let session_purified = sticky_switched
+            || (!resumes_codex_owner && acquired.sticky_generation > 1)
+            || acquired.reset_generation > 0;
         let stable_epoch_generation = resolve_stable_outbound_epoch_generation(
             acquired.sticky_generation,
             acquired.reset_generation,
@@ -715,6 +722,7 @@ impl FailoverRunner {
         &self,
         parsed_inbound: &ParsedInbound,
         headers: &HeaderMap,
+        previous_metadata: Option<&super::session_stores::ResponseMetadata>,
         materialize_images_cfg: bool,
         deadline: Instant,
         eff_deadline_ms: u64,
@@ -722,7 +730,14 @@ impl FailoverRunner {
         let mut parsed = parsed_inbound
             .parse_owned(headers)
             .map_err(Step2NormalizeAbort::ParseError)?;
-        self.previous_responses().expand_and_finalize(&mut parsed);
+        // The admission queue can outlive a cache entry. Verify ownership on
+        // the exact snapshot we expand, including a miss followed by a fill.
+        if !self
+            .previous_responses()
+            .expand_if(&mut parsed, |metadata| Some(metadata) == previous_metadata)
+        {
+            parsed.after_parse();
+        }
         if parsed.facts.has_remote_images && materialize_images_cfg {
             let mat_rem = deadline.saturating_duration_since(Instant::now());
             if mat_rem.is_zero() {
@@ -815,11 +830,11 @@ impl FailoverRunner {
             )
         };
         if acq.pinned_node_key.is_none() {
-            if let Some(file_nk) = acq.active_file_pin {
+            if let Some(owner) = acq.codex_slot_pin {
                 if allowed_node_keys.is_empty() {
-                    allowed_node_keys.push(file_nk.clone());
-                } else if allowed_node_keys.contains(file_nk) {
-                    allowed_node_keys.retain(|nk| nk == file_nk);
+                    allowed_node_keys.push(owner.clone());
+                } else if allowed_node_keys.contains(owner) {
+                    allowed_node_keys.retain(|nk| nk == owner);
                 } else {
                     allowed_node_keys = vec![CompactString::const_new(
                         gateway_store::NO_ELIGIBLE_NODE_SENTINEL,
@@ -1000,6 +1015,7 @@ impl FailoverRunner {
             estimated_uncached_tokens: anthropic_uncached_tokens,
             verified_quota_read: acq.quota_turn.and_then(|turn| turn.read.clone()),
             is_tool_continuation: acq.is_tool_continuation,
+            codex_response_node: acq.codex_response_node.cloned(),
             // Matches `isFableModel` in `src/lib/pool/upstream-error-policy.mjs:208` (`cc_native.rs:939`):
             // never misclassify `claude-opus-*` as Max-only Fable!
             is_fable_model: lower_model.contains("fable") || lower_model.contains("mythos"),

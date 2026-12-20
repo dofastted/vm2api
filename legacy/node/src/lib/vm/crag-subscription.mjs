@@ -21,7 +21,7 @@ import { isKvmRuntime } from './runtime-kind.mjs'
 import { publishKvmCragLicense } from './kvm-crag-license.mjs'
 import { publishClusterSubscription } from '../cluster/crag-subscription-files.mjs'
 import { blockKvmCragSubscription, holdKvmCragSubscriptionPublications } from './kvm-crag-subscription.mjs'
-import { validateArtifactGrantResponse } from '../admin/artifact-grant.mjs'
+import { artifactArch, validateArtifactGrantResponse } from '../admin/artifact-grant.mjs'
 import { readArtifactIssuer } from '../admin/artifact-download.mjs'
 
 const AUTHORITY = 'https://www.vm2api.org'
@@ -3249,8 +3249,8 @@ export function createCragSubscription({
         await bindForStart(vm, previous, hostId, payloadKeyId, { install: true })
       })
     },
-    async requestArtifactGrant({ arch = 'linux-amd64' } = {}) {
-      if (arch !== 'linux-amd64') throw fail('invalid_request', 400)
+    async requestArtifactGrant({ arch = artifactArch('crag') } = {}) {
+      if (!['linux-amd64', 'linux-arm64'].includes(arch)) throw fail('invalid_request', 400)
       const hostId = identity()
       await ensureCredential(hostId).catch(() => {})
       let key = optionalCredential(hostId)
@@ -3299,8 +3299,9 @@ export function createCragSubscription({
       }
       return validateArtifactGrantResponse(data, {
         product: 'crag',
+        arch,
         hostId,
-        publicKey: readArtifactIssuer(projectRoot, 'crag'),
+        publicKey: readArtifactIssuer(projectRoot, 'crag', arch.slice(6)),
       })
     },
   }

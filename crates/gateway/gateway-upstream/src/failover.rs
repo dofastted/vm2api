@@ -63,6 +63,8 @@ pub struct GatewayStreamResponse {
     pub headers: HeaderMap,
     pub body_rx: mpsc::Receiver<Bytes>,
     pub selected_node: Option<NodeKey>,
+    /// Captured when the upstream was selected, before any workspace rotation.
+    pub response_metadata: crate::ResponseMetadata,
     /// Graceful turn-interrupt signal shared with the background stream pump.
     pub cancel_token: Option<crate::codex_ws::CancelToken>,
 }

@@ -454,13 +454,13 @@ impl InstallOps for HostInstallOps {
     fn is_custom_kvm(&self, vm: &Value) -> bool {
         vm2_slot::kind::is_custom_kvm_mode(&from_serde(vm), &Default::default(), &self.deps.env)
     }
-    fn catalog(&self, _desired: &Value) -> Vec<Value> {
+    fn catalog(&self, desired: &Value) -> Vec<Value> {
         let cat = vm2_crag::kernel_catalog::CatalogEnv {
             package: self.deps.package.env().clone(),
             wrap_cli_root: self.deps.wrap.catalog.wrap_cli_root.clone(),
             kernel_bin: self.deps.wrap.catalog.kernel_bin.clone(),
         };
-        cat.describe(self.deps.package.digests())
+        cat.describe_for_slot(self.deps.package.digests(), Some(desired))
             .as_array()
             .cloned()
             .unwrap_or_default()
@@ -1031,13 +1031,16 @@ impl vm2_slot::fleet::FleetOps for HostFleetOps {
     fn target_image_id(&self, vm: &JsObject) -> Option<String> {
         (self.deps.target_image_id)(&val(vm))
     }
-    fn crag_entry(&self) -> Option<JsObject> {
+    fn crag_target(&self, vm: Option<&JsObject>) -> (String, bool) {
+        self.deps.package.env().catalog_target(vm.map(val).as_ref())
+    }
+    fn crag_entry(&self, arch: &str, custom: bool) -> Option<JsObject> {
         let cat = vm2_crag::kernel_catalog::CatalogEnv {
             package: self.deps.package.env().clone(),
             wrap_cli_root: self.deps.wrap.catalog.wrap_cli_root.clone(),
             kernel_bin: self.deps.wrap.catalog.kernel_bin.clone(),
         };
-        cat.describe(self.deps.package.digests())
+        cat.describe_for_target(self.deps.package.digests(), arch, custom)
             .as_array()?
             .iter()
             .find(|e| e.get("id").and_then(Value::as_str) == Some("crag"))
