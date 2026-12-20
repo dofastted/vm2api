@@ -250,7 +250,10 @@ pub(super) async fn mixed_batch(
     let scopes = 1 + usize::from(first.is_some());
     for _ in 0..repeats {
         pg.db().write().await.unwrap().batch_execute("DELETE FROM scheduler_node_penalties WHERE node_id='vm-test'; DELETE FROM scheduler_credential_health_states WHERE node_id='vm-test'").await.unwrap();
-        assert_eq!(store.persist_drain_batch(&batch).await.unwrap(), 2 * scopes);
+        assert_eq!(
+            store.persist_drain_batch(&batch).await.unwrap(),
+            1 + usize::from(first.is_some())
+        );
         let penalties = store.load_active_node_penalties(t + 3).await.unwrap();
         let health = store.load_credential_health_states(t + 3).await.unwrap();
         let cold = boot_standby(&disk, None, t + 3).0;

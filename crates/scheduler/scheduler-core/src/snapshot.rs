@@ -271,7 +271,6 @@ impl IndexedSnapshot {
                 account_key: node.account_session_key.clone().unwrap_or_default(),
                 version: self.raw.codex_grant_versions.get(key).copied(),
             }
-            .for_slot(&node.node_id)
         })
     }
 

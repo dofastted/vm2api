@@ -603,7 +603,14 @@ impl CodexGrant {
         if self.version != sampled.version {
             return None;
         }
+        if self == sampled {
+            return Some(self.clone());
+        }
         let id = slot.strip_prefix("codex_vm:").unwrap_or(slot);
+        if self.account_key.strip_prefix("codex_vm:") == Some(id) && sampled.account_key.is_empty()
+        {
+            return Some(sampled.clone());
+        }
         let owner = self.clone().for_slot(id);
         if owner == *sampled {
             return Some(owner);

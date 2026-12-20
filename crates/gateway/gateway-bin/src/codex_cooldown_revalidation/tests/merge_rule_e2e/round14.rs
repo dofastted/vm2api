@@ -1,4 +1,8 @@
 use super::*;
+use crate::cp_routes::codex_cred_runtime::{
+    GatewaySlotCredRuntime,
+    tests::{late_grant_fixture, refresh_identity},
+};
 use crate::handover::drain_and_persist_scheduler_state;
 use gateway_store::SchedulerPersistenceStore;
 use round10::{acquire, replace, reset_fixture, rotate, versioned};
@@ -346,18 +350,15 @@ async fn restricted(
     (store, engine)
 }
 
-pub(super) async fn manual(pg: &vm2_store::Store, quota: bool) {
-    use crate::cp_routes::codex_cred_runtime::tests::{late_grant_fixture, refresh_identity};
+pub(super) async fn manual(pg: &vm2_store::Store, rt: &mut GatewaySlotCredRuntime, quota: bool) {
     let x = versioned("", 1);
     let (store, engine) = restricted(pg, &x, quota).await;
-    let (dir, mut rt) = late_grant_fixture().await;
-    Arc::get_mut(&mut rt).unwrap().engine = engine.clone();
-    let a = refresh_identity(&rt, "vm-test", &x, "fake-a")
-        .await
-        .unwrap();
+    rt.engine = engine.clone();
+    let dir = &rt.project_root;
+    let a = refresh_identity(rt, "vm-test", &x, "fake-a").await.unwrap();
     assert_eq!(quota_grant(&a), quota_grant(&versioned("fake-a", 1)));
-    assert_eq!(a, read_vm(&dir, "vm-test"));
-    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(a, read_vm(dir, "vm-test"));
+    std::fs::remove_file(dir.join("vms/vm-test/codex-credentials.json")).unwrap();
     sync(&engine, &a, CLOCK_T0 + 2);
     settle(&engine, &store).await;
     let now = CLOCK_T0 + 3;
@@ -388,29 +389,46 @@ pub(super) async fn manual(pg: &vm2_store::Store, quota: bool) {
 #[ignore = "isolated PG18"]
 async fn review4725_manual() {
     let _guard = PG_SLOT.lock().await;
-    manual(&fresh_database(CLOCK_T0 + 3).await.unwrap(), false).await;
+    let (dir, mut rt) = late_grant_fixture().await;
+    manual(
+        &fresh_database(CLOCK_T0 + 3).await.unwrap(),
+        Arc::get_mut(&mut rt).unwrap(),
+        false,
+    )
+    .await;
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]
 #[ignore = "isolated PG18"]
 async fn review4725_manual_429() {
     let _guard = PG_SLOT.lock().await;
-    manual(&fresh_database(CLOCK_T0 + 3).await.unwrap(), true).await;
+    let (dir, mut rt) = late_grant_fixture().await;
+    manual(
+        &fresh_database(CLOCK_T0 + 3).await.unwrap(),
+        Arc::get_mut(&mut rt).unwrap(),
+        true,
+    )
+    .await;
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
-pub(super) async fn interrupted(pg: &vm2_store::Store, io_failure: bool) {
-    use crate::cp_routes::codex_cred_runtime::tests::{late_grant_fixture, refresh_identity};
+pub(super) async fn interrupted(
+    pg: &vm2_store::Store,
+    rt: &mut GatewaySlotCredRuntime,
+    io_failure: bool,
+) {
     let t = CLOCK_T0;
     let x = versioned("", 1);
     let a = versioned("fake-a", 1);
     let (store, engine) = restricted(pg, &x, false).await;
-    let (dir, mut rt) = late_grant_fixture().await;
-    Arc::get_mut(&mut rt).unwrap().engine = engine.clone();
-    write_vm(&dir, &x);
+    rt.engine = engine.clone();
+    let dir = &rt.project_root;
+    write_vm(dir, &x);
     if io_failure {
         let conflict = dir.join("vms/vm-test/codex-credentials.json");
         std::fs::create_dir_all(&conflict).unwrap();
-        let error = refresh_identity(&rt, "vm-test", &x, "fake-a")
+        let error = refresh_identity(rt, "vm-test", &x, "fake-a")
             .await
             .unwrap_err();
         std::fs::remove_dir(conflict).unwrap();
@@ -418,7 +436,7 @@ pub(super) async fn interrupted(pg: &vm2_store::Store, io_failure: bool) {
     } else {
         bind(pg, &a).await;
     }
-    let disk = read_vm(&dir, "vm-test");
+    let disk = read_vm(dir, "vm-test");
     assert_eq!(quota_grant(&disk), quota_grant(&x));
     let revision = pg.db().write().await.unwrap().query_one(
         "SELECT grant_account FROM codex_slot_revision WHERE vm_id='vm-test' AND grant_version=1", &[]
@@ -450,14 +468,13 @@ pub(super) async fn interrupted(pg: &vm2_store::Store, io_failure: bool) {
     check_guard(&cold, true, true).await;
     sync(&cold, &disk, t + 4);
     check_guard(&cold, true, true).await;
-    write_vm(&dir, &a);
-    sync(&cold, &read_vm(&dir, "vm-test"), t + 5);
+    write_vm(dir, &a);
+    sync(&cold, &read_vm(dir, "vm-test"), t + 5);
     check_guard(&cold, true, true).await;
     restore(&store, &a, t + 6, true, true).await;
     let b = versioned("fake-b", 2);
     sync(&cold, &b, t + 7);
     check_guard(&cold, false, false).await;
-    std::fs::remove_dir_all(dir).unwrap();
     reset_fixture(pg).await;
 }
 
@@ -465,14 +482,28 @@ pub(super) async fn interrupted(pg: &vm2_store::Store, io_failure: bool) {
 #[ignore = "isolated PG18"]
 async fn review4725_mid_io() {
     let _guard = PG_SLOT.lock().await;
-    interrupted(&fresh_database(CLOCK_T0 + 3).await.unwrap(), true).await;
+    let (dir, mut rt) = late_grant_fixture().await;
+    interrupted(
+        &fresh_database(CLOCK_T0 + 3).await.unwrap(),
+        Arc::get_mut(&mut rt).unwrap(),
+        true,
+    )
+    .await;
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]
 #[ignore = "isolated PG18"]
 async fn review4725_mid_commit() {
     let _guard = PG_SLOT.lock().await;
-    interrupted(&fresh_database(CLOCK_T0 + 3).await.unwrap(), false).await;
+    let (dir, mut rt) = late_grant_fixture().await;
+    interrupted(
+        &fresh_database(CLOCK_T0 + 3).await.unwrap(),
+        Arc::get_mut(&mut rt).unwrap(),
+        false,
+    )
+    .await;
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 pub(super) async fn evidence(pg: &vm2_store::Store, column: &str, marker: Option<&str>) {

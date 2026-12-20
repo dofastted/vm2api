@@ -2067,7 +2067,15 @@ fn current_codex_frame(
     let snapshot = engine.config_snapshot();
     let key = format!("codex_vm:{}", ev.vm_id);
     let current = snapshot.codex_grant(&key)?;
-    current.resolve(&ev.vm_id, &ev.grant)
+    current.resolve(&ev.vm_id, &ev.grant).map(|resolved| {
+        if scheduler_proto::codex_quota::quota_account(&current.account_key).is_none()
+            && scheduler_proto::codex_quota::quota_account(&ev.grant.account_key).is_none()
+        {
+            ev.grant.clone()
+        } else {
+            resolved
+        }
+    })
 }
 
 fn queue_codex_event(
