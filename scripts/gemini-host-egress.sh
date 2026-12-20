@@ -11,7 +11,10 @@ octet3=$((252 + $2 / 64))
 base=$((4 * ($2 % 64)))
 gateway=198.18.$octet3.$((base + 1))
 guest=198.18.$octet3.$((base + 2))
-rule_pref=$((50 + $2))
+# Keep every environment ahead of host VPN policy routing. Each rule is
+# scoped to its unique guest /32, so priorities can share the legacy band.
+rule_pref=$((50 + $2 % 8))
+legacy_pref=$((50 + $2))
 namespace=$prefix
 host_link=${prefix}h
 peer_link=${prefix}p
@@ -58,9 +61,17 @@ allow_host_relay_input() {
     iptables_rule -I INPUT 1 -i "$host_link" -j "$input_chain"
 }
 
+cleanup_guest_rules() {
+    local pref
+    for pref in "$rule_pref" "$legacy_pref"; do
+        while ip -4 rule del pref "$pref" to "$guest/32" lookup main 2>/dev/null; do :; done
+        while ip -4 rule del pref "$pref" from "$guest/32" lookup main 2>/dev/null; do :; done
+        if (( rule_pref == legacy_pref )); then break; fi
+    done
+}
+
 cleanup() {
-    while ip -4 rule del pref "$rule_pref" to "$guest/32" lookup main 2>/dev/null; do :; done
-    while ip -4 rule del pref "$rule_pref" from "$guest/32" lookup main 2>/dev/null; do :; done
+    cleanup_guest_rules
     if ip link show "$host_link" >/dev/null 2>&1; then ip link delete "$host_link"; fi
     if [[ -e /run/netns/$namespace ]]; then ip netns delete "$namespace"; fi
     if nft list table inet "$prefix" >/dev/null 2>&1; then nft delete table inet "$prefix"; fi
@@ -181,8 +192,7 @@ if [[ -w /proc/sys/net/ipv4/conf/$host_link/rp_filter ]]; then
 fi
 # Bypass host TUN / fake-ip policy rules (e.g. Clash/Mihomo/sing-box 198.18.0.0/15)
 # so traffic between the host gateway and isolated slot guest stays in the main table.
-while ip -4 rule del pref "$rule_pref" to "$guest/32" lookup main 2>/dev/null; do :; done
-while ip -4 rule del pref "$rule_pref" from "$guest/32" lookup main 2>/dev/null; do :; done
+cleanup_guest_rules
 ip -4 rule add pref "$rule_pref" to "$guest/32" lookup main
 ip -4 rule add pref "$rule_pref" from "$guest/32" lookup main
 ip -n "$namespace" link set "$peer_link" up

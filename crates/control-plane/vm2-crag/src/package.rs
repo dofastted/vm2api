@@ -581,6 +581,19 @@ pub fn verify_crag_v2_tree(
         ));
     }
     let manifest_arch = arch.unwrap_or("").to_string();
+    let v6 = manifest["kernel_generation"] == 6
+        || s("software_version").is_some_and(|v| v.starts_with("6."));
+    if manifest_arch == "arm64"
+        && v6
+        && (s("target") != Some("aarch64-unknown-linux-gnu")
+            || manifest["elf"]["machine"] != 183
+            || manifest["officialClaude"]["elf"]["machine"] != 183)
+    {
+        return Err(te(
+            "crag_v2_arch_mismatch",
+            "CRAG 6 requires Linux ARM64 binaries",
+        ));
+    }
     if m.get("encrypted") != Some(&Value::Bool(true))
         || s("runtime") != Some("native")
         || s("entrypoint") != Some(CRAG_V2_ENTRY)
@@ -618,6 +631,9 @@ pub fn verify_crag_v2_tree(
         ));
     };
     let official_obj = m.get("officialClaude").and_then(Value::as_object);
+    if (v6 || manifest_arch == "arm64") && !manifest["officialClaude"]["signature"].is_string() {
+        return Err(invalid_auth());
+    }
     let unbundled = official_obj.is_some_and(|o| o.get("bundled") == Some(&Value::Bool(false)));
     if unbundled && !opts.allow_unbundled_store {
         return Err(invalid_auth());
@@ -943,20 +959,12 @@ fn authorize(
         return Ok(Some(checked));
     }
     let expected_sha = sha.get(claude_path).and_then(Value::as_str).unwrap_or("");
-    let has = |k: &str| official.contains_key(k);
-    let require_sha =
-        has("sha256") || (official.get("bundled") == Some(&Value::Bool(true)) && has("signature"));
-    if require_sha
-        && !official
-            .get("sha256")
-            .and_then(Value::as_str)
-            .is_some_and(|s| is_hex64(s) && s == expected_sha)
-    {
-        return Err(invalid_auth());
-    }
-    if has("signature") {
+    // Pre-v6 manifests could contain just a Claude path and version.
+    if bundled.is_some() || official.contains_key("sha256") || official.contains_key("signature") {
         let sig = official.get("signature").unwrap_or(&Value::Null);
-        if !sig.is_string() {
+        if official.get("sha256").and_then(Value::as_str) != Some(expected_sha)
+            || !is_hex64(expected_sha)
+        {
             return Err(invalid_auth());
         }
         if !verify_domain(
@@ -1080,14 +1088,19 @@ impl PackageEnv {
 
     /// `cragTargetArch(projectRoot)`.
     pub fn target_arch(&self) -> String {
+        // A legacy Docker default or staged wrap binary cannot run CRAG's user namespaces.
+        if matches!(self.host_arch.as_str(), "arm64" | "amd64") {
+            return vm2_core::crag_target::local_arch(
+                &self.host_arch,
+                &self.docker_default_platform,
+            )
+            .into();
+        }
         let pa = docker_platform_arch(&self.docker_default_platform);
         if !pa.is_empty() {
             return pa;
         }
         let host = self.host_arch.clone();
-        if host == "amd64" {
-            return host;
-        }
         if self.has_selection_for_arch(&host) {
             return host;
         }
@@ -1150,6 +1163,17 @@ impl PackageEnv {
             return "darwin".into();
         }
         let explicit = explicit_arch(vm);
+        let remote =
+            crate::js::truthy(vm.get("node_id")) || crate::subscription::is_kvm_runtime(vm);
+        if remote || matches!(self.host_arch.as_str(), "arm64" | "amd64") {
+            return vm2_core::crag_target::slot_arch(
+                &self.host_arch,
+                &self.docker_default_platform,
+                &explicit,
+                remote,
+            )
+            .into();
+        }
         if !explicit.is_empty() {
             return explicit;
         }
@@ -1160,14 +1184,19 @@ impl PackageEnv {
         if self.host_arch != "amd64" && self.has_selection_for_arch(&self.host_arch) {
             return self.host_arch.clone();
         }
-        if crate::js::truthy(vm.get("node_id")) || crate::subscription::is_kvm_runtime(vm) {
-            return "amd64".into();
-        }
         let staged = self.staged_slot_binary_arch(&str_of(vm, "id"));
         if !staged.is_empty() {
             return staged;
         }
         self.target_arch()
+    }
+
+    /// The catalogue pin and shared-store verification both depend on this target.
+    pub fn catalog_target(&self, vm: Option<&Value>) -> (String, bool) {
+        match vm {
+            Some(slot) => (self.slot_arch(slot), self.is_custom_os_slot(vm)),
+            None => (self.target_arch(), false),
+        }
     }
 
     /// `cragV2PackageRoot(projectRoot, arch)` (`Err` = `kernel_cache_invalid`).
@@ -1246,6 +1275,10 @@ impl PackageEnv {
         crate::fsx::resolve(&self.project_root.join("store"))
             .to_string_lossy()
             .into_owned()
+    }
+
+    pub fn store_for_arch(&self, arch: &str) -> String {
+        vm2_core::crag_target::store_dir(self.shared_store_dir(), arch)
     }
 
     /// `isCustomOsRuntimeMode()` (global env only).
@@ -1416,17 +1449,19 @@ pub fn matches_crag_issuer(env: &PackageEnv, issuer_id: &str, pem: &[u8], arch: 
     else {
         return false;
     };
+    issuer_pin(&release, arch) == Some(hex::encode(Sha256::digest(pem)).as_str())
+}
+
+/// Before dual-arch publication the shared issuer was pinned only under amd64.
+pub fn issuer_pin<'a>(release: &'a Value, arch: &str) -> Option<&'a str> {
+    let files = release.get("files")?.as_array()?;
     let rel = format!("share/crag/kernels/v2/{arch}/crag-license-public.pem");
-    let Some(files) = release.get("files").and_then(Value::as_array) else {
-        return false;
-    };
-    let pins: Vec<&Value> = files
-        .iter()
-        .filter(|f| f.get("path").and_then(Value::as_str) == Some(rel.as_str()))
-        .collect();
-    pins.len() == 1
-        && pins[0].get("sha256").and_then(Value::as_str)
-            == Some(hex::encode(Sha256::digest(pem)).as_str())
+    let mut pins = files.iter().filter(|f| f["path"] == rel);
+    match pins.next() {
+        None if arch == "arm64" => issuer_pin(release, "amd64"),
+        Some(pin) if pins.next().is_none() => pin["sha256"].as_str(),
+        _ => None,
+    }
 }
 
 /// `packageFingerprint(root)`: every member's identity, sorted walk.
@@ -1625,7 +1660,7 @@ impl PackageTrust for FsPackageTrust {
             Some(v) => self.env.slot_arch(v),
             None => self.env.target_arch(),
         };
-        let store = custom_os.then(|| self.env.shared_store_dir());
+        let store = custom_os.then(|| self.env.store_for_arch(&arch));
         self.trust(installed.as_deref(), &arch, store.as_deref())
     }
 
@@ -1648,6 +1683,48 @@ impl PackageTrust for FsPackageTrust {
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn crag_arm64_local_docker_ignores_legacy_x86_defaults() {
+        let env = PackageEnv {
+            host_arch: normalize_crag_arch("aarch64"),
+            docker_default_platform: "linux/amd64".into(),
+            ..PackageEnv::from_process(PathBuf::new())
+        };
+        assert_eq!(env.target_arch(), "arm64");
+        assert_eq!(
+            env.slot_arch(&serde_json::json!({"runtime":{"type":"docker", "arch":"amd64"}})),
+            "arm64"
+        );
+        assert_eq!(
+            env.slot_arch(&serde_json::json!({"runtime":{"type":"kvm"}})),
+            "amd64"
+        );
+        assert_eq!(
+            env.slot_arch(&serde_json::json!({"node_id":"remote"})),
+            "amd64"
+        );
+    }
+
+    #[test]
+    fn arm_fleet_catalog_keeps_legacy_kvm_and_docker_pins_separate() {
+        let env = PackageEnv {
+            host_arch: "arm64".into(),
+            docker_default_platform: "linux/amd64".into(),
+            os_runtime_mode: String::new(),
+            ..PackageEnv::from_process(PathBuf::new())
+        };
+        let kvm = serde_json::json!({"runtime_type": "kvm", "kernel": "crag-debian13"});
+        let docker = serde_json::json!({"runtime": {"type": "docker"}, "kernel": "crag-debian13"});
+        let mut entries = std::collections::HashMap::new();
+        for (vm, expected) in [(&kvm, "amd64"), (&docker, "arm64")] {
+            let pin = entries
+                .entry(env.catalog_target(Some(vm)))
+                .or_insert_with_key(|(arch, _)| format!("release-{arch}"));
+            assert_eq!(pin, &format!("release-{expected}"));
+        }
+        assert_eq!(entries.len(), 2);
+    }
 
     #[test]
     fn validate_read_only_no_follow_handles_symlink_ancestor_and_rejects_escape_or_inner_symlink() {

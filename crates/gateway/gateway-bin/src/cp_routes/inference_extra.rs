@@ -1465,6 +1465,7 @@ pub(crate) enum RealtimeSidebandPath {
 fn record_codex_extra_route_telemetry(
     dp: &GatewayDataPlane,
     node_key: &NodeKey,
+    grant: &scheduler_proto::CodexGrant,
     vm_id: &str,
     status: StatusCode,
     headers: &HeaderMap,
@@ -1474,14 +1475,10 @@ fn record_codex_extra_route_telemetry(
     dp.failover.apply_codex_response(
         node_key.clone(),
         vm_id,
+        grant,
         status,
         headers,
         body_snippet.as_deref(),
-    );
-    gateway_upstream::quota_headers::to_scheduler_quota_headers_with_context(
-        headers,
-        body_snippet.as_deref(),
-        dp.engine.now_ms(),
     )
 }
 
@@ -2154,6 +2151,7 @@ async fn handle_codex_files_upload_inner(
                 let qh = record_codex_extra_route_telemetry(
                     dp,
                     &node.node_key,
+                    &node.codex_grant,
                     vm.vm_id.as_str(),
                     outcome.response.status,
                     &outcome.response.headers,
@@ -2587,6 +2585,7 @@ async fn handle_codex_realtime_create_inner(
                 let qh = record_codex_extra_route_telemetry(
                     dp,
                     &node.node_key,
+                    &node.codex_grant,
                     vm.vm_id.as_str(),
                     outcome.response.status,
                     &outcome.response.headers,
@@ -2606,6 +2605,7 @@ async fn handle_codex_realtime_create_inner(
                             CompactString::from(acct_ref.as_str()),
                             outcome.env_generation,
                             outcome.binding_generation,
+                            node.codex_grant.clone(),
                         );
                     }
                     let mut resp = forward_codex_json_or_raw_response(
@@ -3067,6 +3067,7 @@ async fn handle_codex_realtime_hangup_inner(
     let _ = record_codex_extra_route_telemetry(
         dp,
         &binding.node_key,
+        &binding.grant,
         vm.vm_id.as_str(),
         resp.status,
         &resp.headers,
@@ -3585,8 +3586,15 @@ mod tests {
             HeaderValue::from_static("10080"),
         );
 
-        let qh =
-            record_codex_extra_route_telemetry(&dp, &nk, "vm-rt-1", StatusCode::OK, &hdrs, b"{}");
+        let qh = record_codex_extra_route_telemetry(
+            &dp,
+            &nk,
+            &engine.config_snapshot().codex_grant(&nk).unwrap(),
+            "vm-rt-1",
+            StatusCode::OK,
+            &hdrs,
+            b"{}",
+        );
         let qh = qh.expect("quota headers extracted for lease release");
         assert_eq!(qh.quota_util_5h_pct, Some(64.0));
         assert_eq!(qh.quota_util_7d_pct, Some(28.0));

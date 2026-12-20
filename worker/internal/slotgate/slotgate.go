@@ -32,7 +32,8 @@ type Config struct {
 	TLSDir string `json:"tls_dir"`
 }
 
-// Preface: "KSG1 <token> <vm> <kernel|worker|ping>\n"; reply "OK\n" or "ERR <code>\n".
+// Preface: "KSG1 <token> <vm> <kernel|worker|ping|codex-continuation>\n".
+// Only codex-continuation appends a 32-byte workspace digest to "OK\n".
 const (
 	Magic          = "KSG1"
 	prefaceMax     = 512
@@ -43,7 +44,7 @@ const (
 
 var (
 	vmIDRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
-	kinds  = map[string]string{"kernel": "kernel.sock", "worker": "worker.sock"}
+	kinds  = map[string]string{"kernel": "kernel.sock", "worker": "worker.sock", "codex-continuation": "kernel.sock"}
 )
 
 type Server struct {
@@ -158,7 +159,8 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 		io.WriteString(conn, "OK\n")
 		return
 	}
-	target, err := dialSlotSocket(filepath.Join(s.cfg.Root, "vms", vm, "run", kinds[kind]))
+	slot := filepath.Join(s.cfg.Root, "vms", vm)
+	target, err := dialSlotSocket(filepath.Join(slot, "run", kinds[kind]))
 	if err != nil {
 		fmt.Fprintf(conn, "ERR no_socket\n")
 		return
@@ -168,7 +170,17 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 		return
 	}
 	defer s.untrackConn(target)
-	if _, err = io.WriteString(conn, "OK\n"); err != nil {
+	reply := []byte("OK\n")
+	if kind == "codex-continuation" {
+		workspace := codexWorkspace(slot)
+		if workspace == "" {
+			io.WriteString(conn, "ERR bad_request\n")
+			return
+		}
+		digest := sha256.Sum256([]byte(workspace))
+		reply = append(reply, digest[:]...)
+	}
+	if _, err = conn.Write(reply); err != nil {
 		return
 	}
 	conn.SetDeadline(time.Time{})

@@ -103,9 +103,8 @@ impl HostPlane {
     }
 }
 
-/// `process.platform === 'linux' && cragTargetArch(project) === 'amd64'`.
 pub fn crag_supported(package: &FsPackageTrust) -> bool {
-    cfg!(target_os = "linux") && package.env().host_arch == "amd64"
+    cfg!(target_os = "linux") && matches!(package.env().host_arch.as_str(), "amd64" | "arm64")
 }
 
 /// `hasCragDebian13ErofsAssets(projectRoot)`.

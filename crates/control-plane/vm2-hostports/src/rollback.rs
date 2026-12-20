@@ -41,7 +41,7 @@ pub fn verify_opts_for_vm(env: &PackageEnv, vm: &Value) -> VerifyOpts {
     let mut o = VerifyOpts::new(&env.slot_arch(vm));
     if env.is_custom_os_slot(Some(vm)) {
         o.allow_unbundled_store = true;
-        o.shared_claude_store_root = env.shared_store_dir();
+        o.shared_claude_store_root = env.store_for_arch(&env.slot_arch(vm));
     }
     o
 }
@@ -265,7 +265,7 @@ pub async fn restore_crag_rollback(
         .get("node_id")
         .is_some_and(|n| !matches!(n, Value::Null | Value::Bool(false)) && n != "");
     if env.is_custom_os_slot(Some(vm)) && !node {
-        let store = env.shared_store_dir();
+        let store = env.store_for_arch(&env.slot_arch(vm));
         let kernel = vm.get("kernel").and_then(Value::as_str).unwrap_or("");
         let is_debian13 = vm2_slot::kind::is_crag_debian13_kernel(kernel);
         if !store.is_empty() && (fs::symlink_metadata(&store).is_ok() || is_debian13) {

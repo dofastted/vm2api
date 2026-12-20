@@ -13,6 +13,7 @@ pub struct SlotEnv {
 
 /// Variables the slot layer consults (documented for the deployment package).
 pub const SLOT_ENV_KEYS: &[&str] = &[
+    "DOCKER_DEFAULT_PLATFORM",
     "KIN_VM_UID_BASE",
     "KIN_VM_GID",
     "KIN_SLOT_RUN_ROOT",

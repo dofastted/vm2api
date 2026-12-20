@@ -1,5 +1,24 @@
 import crypto from 'node:crypto'
 
+export function localCragArch({ arch = process.arch, platform = process.platform, dockerDefaultPlatform = process.env.DOCKER_DEFAULT_PLATFORM } = {}) {
+  if (platform === 'linux' && ['arm64', 'aarch64'].includes(arch)) return 'arm64'
+  const target = String(dockerDefaultPlatform || '').trim().toLowerCase()
+  if (/^(?:linux\/)?(?:arm64|aarch64)(?:\/|$)/.test(target)) return 'arm64'
+  return 'amd64'
+}
+
+export const nativeCragArch = localCragArch()
+export const cragArchive = (arch = nativeCragArch) => `crag-v2-licensed-${arch}.tar.gz`
+export const artifactArch = (product) => (product === 'crag' ? `linux-${nativeCragArch}` : 'linux-amd64')
+
+// Older descriptors pin the common issuer under amd64 only.
+export function cragIssuerPin(descriptor, arch = nativeCragArch) {
+  if (!Array.isArray(descriptor?.files)) return undefined
+  const pins = descriptor.files.filter((file) => file?.path === `share/crag/kernels/v2/${arch}/crag-license-public.pem`)
+  if (!pins.length && arch === 'arm64') return cragIssuerPin(descriptor, 'amd64')
+  return pins.length === 1 ? pins[0].sha256 : undefined
+}
+
 export const DEFAULT_ARTIFACT_BROKER_URL = 'https://dl.vm2api.org'
 
 export function isAllowedBrokerOrigin(url) {
@@ -36,6 +55,7 @@ export function validateArtifactGrantResponse(
   data,
   {
     product,
+    arch = artifactArch(product),
     hostId,
     publicKeyPem,
     publicKey,
@@ -77,7 +97,8 @@ export function validateArtifactGrantResponse(
     claims.v !== 1 ||
     claims.product !== product ||
     claims.host_id !== hostId ||
-    claims.arch !== 'linux-amd64' ||
+    claims.arch !== arch ||
+    (arch !== 'linux-amd64' && !(product === 'crag' && arch === 'linux-arm64')) ||
     typeof claims.jti !== 'string' ||
     !/^[A-Za-z0-9_-]{8,64}$/.test(claims.jti) ||
     !Number.isSafeInteger(claims.iat) ||

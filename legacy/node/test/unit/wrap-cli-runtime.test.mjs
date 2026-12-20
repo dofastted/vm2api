@@ -918,14 +918,14 @@ test('CRAG v2 restores the previous tree if staged directory promotion fails', (
   }
 })
 
-test('slot runtime arch resolves x86_64 Docker/KVM/cluster targets on ARM64 hosts and rejects non-amd64 slots', (t) => {
+test('native ARM64 CRAG ignores legacy Docker defaults and keeps remote and KVM targets', (t) => {
   const project = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-crag-slot-arch-'))
   t.after(() => fs.rmSync(project, { recursive: true, force: true }))
 
   assert.equal(dockerPlatformArch('linux/amd64', 'linux'), 'amd64')
   assert.equal(dockerPlatformArch('linux/x86_64', 'linux'), 'amd64')
   assert.equal(dockerPlatformArch('linux/arm64/v8', 'linux'), 'arm64')
-  assert.equal(cragV2Arch({ arch: 'arm64', platform: 'linux', dockerDefaultPlatform: 'linux/amd64' }), 'amd64')
+  assert.equal(cragV2Arch({ arch: 'arm64', platform: 'linux', dockerDefaultPlatform: 'linux/amd64' }), 'arm64')
   assert.equal(cragV2Arch({ arch: 'arm64', platform: 'linux', dockerDefaultPlatform: '' }), 'arm64')
   assert.equal(
     cragSlotArch(
@@ -943,7 +943,7 @@ test('slot runtime arch resolves x86_64 Docker/KVM/cluster targets on ARM64 host
       { id: 'vm-unstaged-after-pull', dataplane: 'wrap' },
       { arch: 'arm64', platform: 'linux', dockerDefaultPlatform: '' },
     ),
-    'amd64',
+    'arm64',
   )
   assert.equal(
     cragSlotArch(
@@ -951,7 +951,7 @@ test('slot runtime arch resolves x86_64 Docker/KVM/cluster targets on ARM64 host
       { id: 'vm-docker-emulated', dataplane: 'crag' },
       { arch: 'arm64', platform: 'linux', dockerDefaultPlatform: 'linux/amd64' },
     ),
-    'amd64',
+    'arm64',
   )
   assert.equal(
     cragSlotArch(
@@ -975,7 +975,7 @@ test('slot runtime arch resolves x86_64 Docker/KVM/cluster targets on ARM64 host
     { id: 'vm-docker-emulated', dataplane: 'wrap' },
     { select: false, arch: 'arm64', platform: 'linux', dockerDefaultPlatform: 'linux/amd64' },
   )
-  assert.equal(ok.ok, true, ok.error)
+  assert.equal(ok.code, 'crag_v2_arch_mismatch')
 
   const armSlot = { id: 'vm-arm-native', dataplane: 'crag', crag_kernel_version: 'v2', runtime: { arch: 'arm64' } }
   const rejected = materializeCragV2(project, armSlot, {

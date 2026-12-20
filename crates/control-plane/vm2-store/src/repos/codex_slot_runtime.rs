@@ -515,12 +515,22 @@ impl CodexSlotRuntimeRepo {
             )
             .await?;
         let held = row.as_ref().map(decode_row);
-        let revision = row_revision(held.as_ref());
+        let mut revision = row_revision(held.as_ref());
         let Some(mut next) = merge(held) else {
             tx.rollback().await?;
             return Ok(Committed::new(None, super::Invalidation::none()));
         };
         next.vm_id = id.to_owned();
+        if revision == 0
+            && let Some(high) = tx
+                .query_opt(
+                    "SELECT last_deleted FROM codex_slot_revision WHERE vm_id = $1",
+                    &[&id],
+                )
+                .await?
+        {
+            revision = high.get::<_, i64>(0) as u64;
+        }
         set_row_revision(&mut next, revision.saturating_add(1));
         let saved = write_row(&tx, UPSERT_LOCKED_SQL, &next, || self.store.now_iso()).await?;
         tx.commit().await?;
@@ -532,11 +542,32 @@ impl CodexSlotRuntimeRepo {
         if id.is_empty() {
             return Ok(Committed::new(false, super::Invalidation::none()));
         }
-        let c = self.store.db().write().await?;
-        let n = c
-            .execute("DELETE FROM codex_slot_runtime WHERE vm_id = $1", &[&id])
+        let mut c = self.store.db().write().await?;
+        let tx = c.transaction().await?;
+        lock_slot(&tx, id).await?;
+        let deleted = tx
+            .query_opt(
+                "DELETE FROM codex_slot_runtime WHERE vm_id = $1 RETURNING extra_json",
+                &[&id],
+            )
             .await?;
-        Ok(committed_if(n > 0, n > 0, &["codex_slot_runtime"]))
+        if let Some(row) = &deleted {
+            let extra = row.get::<_, Option<String>>(0);
+            if let Some(rev) = extra
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .and_then(|extra| extra[ROW_REVISION_KEY].as_i64())
+                .filter(|v| *v > 0)
+            {
+                tx.execute("INSERT INTO codex_slot_revision (vm_id,last_deleted) VALUES ($1,$2) ON CONFLICT (vm_id) DO UPDATE SET last_deleted=GREATEST(codex_slot_revision.last_deleted,EXCLUDED.last_deleted)", &[&id,&rev]).await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(committed_if(
+            deleted.is_some(),
+            deleted.is_some(),
+            &["codex_slot_runtime"],
+        ))
     }
 
     pub async fn clear_refresh_error(&self, vm_id: &str, at_iso: &str) -> Result<Committed<bool>> {

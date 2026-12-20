@@ -125,7 +125,7 @@ async fn seed(pg: &TestPg) {
     client.batch_execute("ALTER TABLE usage_logs DROP COLUMN image_billing_snapshot; CREATE TABLE scheduler_pools(id text primary key,jev_profile text)").await.unwrap();
     client
         .batch_execute(include_str!(
-            "../../../../../migrations/043_image_billing.sql"
+            "../../../../../migrations/044_image_billing.sql"
         ))
         .await
         .unwrap();

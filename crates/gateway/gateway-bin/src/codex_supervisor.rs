@@ -514,6 +514,11 @@ impl CodexKernelSupervisor {
         self.mode
     }
 
+    #[cfg(test)]
+    pub(crate) fn use_per_slot_fixture(&mut self) {
+        self.mode = CodexKernelMode::PerSlot;
+    }
+
     pub fn shared_paths(&self) -> SharedCodexKernelPaths {
         SharedCodexKernelPaths::for_project(&self.project_root)
     }

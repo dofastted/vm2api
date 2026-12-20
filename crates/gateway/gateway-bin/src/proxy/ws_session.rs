@@ -5,7 +5,7 @@ use super::ws_codec::{
     interrupt_target_response_id, is_responses_websocket_enabled, is_ws_protocol_warmup,
     peek_ws_control_frame_kind, response_interrupt_accepted_frame, ws_error_frame,
     ws_extract_request_defaults, ws_frame_body_session_fields, ws_frame_body_session_id,
-    ws_http_error_to_frame, ws_upgrade_header_session_id,
+    ws_http_error_to_frame, ws_previous_not_found, ws_upgrade_header_session_id,
 };
 use super::{
     GatewayDataPlane, GatewayHttpState, GatewayRateLimiter, authenticate_and_check_quota,
@@ -27,7 +27,7 @@ use gateway_proto::wire::openai_responses::{OpenAiResponsesWireParser, render_ws
 use gateway_store::{ApiKeyAuthRecord, QuotaCheckVerdict, check_api_key_quota};
 use gateway_upstream::{
     EnabledTargetPlatforms, GatewayError, InboundEndpointKind, PreviousResponseStore,
-    UnifiedExecutionOutcome, UnifiedRequestContext,
+    ResponseMetadata, UnifiedExecutionOutcome, UnifiedRequestContext,
 };
 use serde_json::json;
 use std::collections::VecDeque;
@@ -48,6 +48,7 @@ async fn close_ws_with_code(socket: &mut WebSocket, code: u16, reason: &'static 
 pub(super) struct WsTurnReplayResolution {
     pub(super) ws_chain_session_id: Option<String>,
     pub(super) used_prev_store_fallback: bool,
+    pub(super) metadata: Option<ResponseMetadata>,
 }
 
 pub(super) fn resolve_ws_turn_replay(
@@ -55,39 +56,60 @@ pub(super) fn resolve_ws_turn_replay(
     prev_store: &PreviousResponseStore,
     body_map: &mut serde_json::Map<String, serde_json::Value>,
     is_warmup: bool,
+    api_key_id: &str,
+    account_for_vm: impl FnOnce(&str) -> Option<CompactString>,
 ) -> Result<WsTurnReplayResolution, serde_json::Value> {
-    match replay.apply_to_turn(body_map, is_warmup) {
-        Ok(ws_chain_session_id) => Ok(WsTurnReplayResolution {
-            ws_chain_session_id,
-            used_prev_store_fallback: false,
-        }),
-        Err(err_val) => {
-            // After a WS reconnect or slot failover, allow explicit `previous_response_id`
-            // to fall back to the process-wide `PreviousResponseStore` (expanded by
-            // `execute_unified`) instead of immediately rejecting with 400.
-            let fallback_prev_id = body_map
-                .get("previous_response_id")
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            if let Some(prev_id) = fallback_prev_id {
-                if prev_store.contains_fresh(prev_id) {
-                    return Ok(WsTurnReplayResolution {
-                        ws_chain_session_id: prev_store
-                            .lookup_session_root(prev_id)
-                            .map(|s| s.to_string()),
-                        used_prev_store_fallback: true,
-                    });
-                }
-            }
-            Err(err_val)
+    // Fall back only on a connection miss. A rejected snapshot must never
+    // resolve to a different process-wide turn with the same response ID.
+    let implicit = replay.implicit_global(body_map, is_warmup);
+    if let Some(id) = body_map
+        .get("previous_response_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && !replay.contains(id))
+        .or_else(|| implicit.map(|(id, _)| id))
+    {
+        let metadata = prev_store.metadata(id).ok_or_else(ws_previous_not_found)?;
+        // The store derives input_audio from expanded items, including new warmup audio.
+        if implicit.is_some_and(|(_, expected)| {
+            expected.api_key_id != metadata.api_key_id
+                || expected.root_session_id != metadata.root_session_id
+                || expected.codex_owner != metadata.codex_owner
+        }) || !metadata.matches_owner(api_key_id, account_for_vm)
+            || ((is_warmup
+                || metadata.codex_owner.is_none()
+                || id.starts_with(PreviousResponseStore::WS_WARMUP_PREFIX))
+                && !prev_store.contains_fresh(id))
+        {
+            return Err(ws_previous_not_found());
         }
+        if implicit.is_some() {
+            body_map.insert("previous_response_id".into(), json!(id));
+        }
+        return Ok(WsTurnReplayResolution {
+            ws_chain_session_id: metadata.root_session_id.as_ref().map(ToString::to_string),
+            used_prev_store_fallback: true,
+            metadata: Some(metadata),
+        });
     }
+    let mut metadata = None;
+    let ws_chain_session_id = replay.apply_to_turn(body_map, is_warmup, |snapshot| {
+        if !snapshot.matches_owner(api_key_id, account_for_vm) {
+            return Err(ws_previous_not_found());
+        }
+        metadata = Some(snapshot.clone());
+        Ok(())
+    })?;
+    Ok(WsTurnReplayResolution {
+        ws_chain_session_id,
+        used_prev_store_fallback: false,
+        metadata,
+    })
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Forwards WS replay snapshot fields while skipping unexpanded process-store fallback turns"
+    reason = "Forwards WS replay snapshot fields or records a process-store reference"
 )]
 pub(super) fn remember_ws_turn_replay(
     replay: &mut WsConnectionReplay,
@@ -99,13 +121,15 @@ pub(super) fn remember_ws_turn_replay(
     request_defaults: Option<serde_json::Map<String, serde_json::Value>>,
     ws_chain_session_id: Option<String>,
     is_warmup: bool,
+    metadata: ResponseMetadata,
 ) {
     // A turn admitted via `PreviousResponseStore` fallback keeps its raw delta `input` and
     // omits prior defaults (`tools`, etc.) in `body_map` because `execute_unified` expands them
     // in Flat IR. Recording that unexpanded delta into `WsConnectionReplay` would cause Turn 3
     // to hit the truncated connection snapshot, strip `previous_response_id`, and silently drop
-    // Turn 1 history/defaults. Leave subsequent turns on `PreviousResponseStore` instead.
+    // Turn 1 history/defaults. Advance the implicit chain using only the global reference.
     if used_prev_store_fallback {
+        replay.remember_global(id.into(), metadata);
         return;
     }
     replay.remember(
@@ -116,6 +140,7 @@ pub(super) fn remember_ws_turn_replay(
         request_defaults,
         ws_chain_session_id,
         is_warmup,
+        metadata,
     );
 }
 
@@ -583,11 +608,14 @@ async fn run_responses_ws_session(
         let WsTurnReplayResolution {
             mut ws_chain_session_id,
             used_prev_store_fallback,
+            metadata,
         } = match resolve_ws_turn_replay(
             &replay,
             dp.failover.previous_responses(),
             &mut body_map,
             is_warmup,
+            &live_key.id,
+            |id| dp.fleet_store.get_vm(id)?.account_id.clone(),
         ) {
             Ok(res) => res,
             Err(err_val) => {
@@ -684,18 +712,41 @@ async fn run_responses_ws_session(
                     continue;
                 }
             };
-            dp.failover
-                .previous_responses()
-                .expand_and_finalize(&mut parsed);
+            if used_prev_store_fallback {
+                if !dp
+                    .failover
+                    .previous_responses()
+                    .expand_if(&mut parsed, |stored| Some(stored) == metadata.as_ref())
+                {
+                    if socket
+                        .send(WsMessage::Text(ws_previous_not_found().to_string().into()))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
+            } else {
+                parsed.after_parse();
+            }
+            let metadata = metadata.unwrap_or_else(|| ResponseMetadata {
+                api_key_id: live_key.id.clone(),
+                root_session_id: ws_chain_session_id.as_deref().map(CompactString::from),
+                ..Default::default()
+            });
             let now_ns = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_nanos())
                 .unwrap_or(0);
-            let warmup_id = format!("resp_warmup_{now_ns:x}_{turn_counter}");
+            let warmup_id = format!(
+                "{}{now_ns:x}_{turn_counter}",
+                PreviousResponseStore::WS_WARMUP_PREFIX
+            );
             let frames = render_ws_warmup_events(&parsed.facts.requested_model, Some(&warmup_id));
             let custom_names = parsed.effective_custom_tool_names();
             let namespaced_tools = parsed.effective_namespaced_tools();
-            dp.failover.previous_responses().record_turn(
+            dp.failover.previous_responses().record_turn_with_metadata(
                 warmup_id.clone(),
                 parsed.directives,
                 parsed.items,
@@ -703,7 +754,8 @@ async fn run_responses_ws_session(
                 parsed.passthrough.custom_tool_call_ids,
                 custom_names,
                 namespaced_tools,
-                None,
+                metadata.clone(),
+                true,
             );
             remember_ws_turn_replay(
                 &mut replay,
@@ -715,6 +767,7 @@ async fn run_responses_ws_session(
                 turn_request_defaults,
                 ws_chain_session_id,
                 true,
+                metadata,
             );
             let mut send_failed = false;
             for frame in frames {
@@ -779,7 +832,10 @@ async fn run_responses_ws_session(
             enabled_platforms,
         };
 
-        let mut exec_fut = Box::pin(dp.failover.execute_unified(u_ctx));
+        let mut exec_fut = Box::pin(
+            dp.failover
+                .execute_unified_with_replay(u_ctx, None, None, None, None, metadata),
+        );
         let mut client_closed = false;
         let mut turn_cancelled = false;
         let exec_outcome = loop {
@@ -923,9 +979,8 @@ async fn run_responses_ws_session(
                         }
                     }
                 }
-                // Drop `stream_resp` before any further await so `body_rx` closes immediately,
-                // waking `tx.closed()` in the stream pump if it has not already exited.
-                drop(stream_resp);
+                // Wake tx.closed() in the pump before any further await.
+                drop(stream_resp.body_rx);
                 if !stream_closed && observer.terminal.is_none() && !line_buf.is_empty() {
                     let rem = String::from_utf8_lossy(&line_buf);
                     let trimmed = rem.trim();
@@ -959,6 +1014,7 @@ async fn run_responses_ws_session(
                             turn_request_defaults,
                             ws_chain_session_id,
                             false,
+                            stream_resp.response_metadata,
                         );
                     }
                 }
