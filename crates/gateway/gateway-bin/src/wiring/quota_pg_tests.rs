@@ -29,7 +29,7 @@ pub(crate) async fn flush_test_frames(
         )
         .await;
         assert!(pending.is_empty());
-    } else if let Some(frame) = pending.remove("vm-test") {
+    } else if let Some(frame) = pending.into_values().next() {
         // Without a database the fixture substitutes only the locked row write; the merge run
         // under the lock, ownership re-check included, is the production one.
         if let Some((mut saved, _, applied)) =
@@ -39,6 +39,9 @@ pub(crate) async fn flush_test_frames(
             let rev = vm2_store::repos::codex_slot_runtime::row_revision(row.as_ref()) + 1;
             vm2_store::repos::codex_slot_runtime::set_row_revision(&mut saved, rev);
             ack_committed_codex_event(engine, &frame, applied, rev);
+            if let Some(version) = frame.grant.version {
+                saved.extra["codex_grant_version"] = serde_json::json!(version);
+            }
             *row = Some(saved);
         }
     }

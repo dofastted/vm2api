@@ -458,6 +458,10 @@ impl FailoverRunner {
         self
     }
 
+    pub fn codex_runtime_persist_hook(&self) -> Option<&CodexRuntimePersistHook> {
+        self.codex_runtime_persist_hook.as_ref()
+    }
+
     pub fn with_codex_runtime_persist_hook(mut self, hook: CodexRuntimePersistHook) -> Self {
         self.codex_runtime_persist_hook = Some(hook);
         self

@@ -110,19 +110,20 @@ async fn reverse_schedule(pg: Option<&vm2_store::Store>, t: u64, context: &str) 
 async fn credit_schedule(
     pg: Option<&vm2_store::Store>,
     initial: bool,
+    t: u64,
 ) -> (Value, Value, Value, Arc<SchedulerEngine>) {
     let (root, store) = temp_vm_store("round8-credits");
     write_vm(&root, &codex_vm_with_account("fake-b"));
     let mut row = None;
     merge_row(pg, &mut row, |held| {
-        let payload = wham_payload(U, Some(100.0), Some(40.0), initial.then_some((true, false)));
+        let payload = wham_payload(t, Some(100.0), Some(40.0), initial.then_some((true, false)));
         Some(
             persist_probe_answer_for_test(
                 &store,
                 "vm-test",
                 &payload,
-                U as i64,
-                U as i64,
+                t as i64,
+                t as i64,
                 held.as_ref(),
             )
             .1,
@@ -132,8 +133,8 @@ async fn credit_schedule(
     let vm = read_vm(&root, "vm-test");
     std::fs::remove_dir_all(root).unwrap();
     let old = committed(pg, &mut row).await;
-    let (standby, _) = boot_standby(&vm, Some(&old), U);
-    let (leader, _) = boot_standby(&vm, Some(&old), U);
+    let (standby, _) = boot_standby(&vm, Some(&old), t);
+    let (leader, _) = boot_standby(&vm, Some(&old), t);
     let (tx, mut rx) = tokio::sync::mpsc::channel(2);
     for (engine, has) in [(&standby, true), (&leader, false)] {
         if initial && has {
@@ -149,7 +150,7 @@ async fn credit_schedule(
     let latest = committed(pg, &mut row).await;
     control_plane_tick(&standby, &vm, Some(&latest));
     assert_eq!(live_spendable(&standby), Some(true));
-    assert!(gate_reached(&boot_standby(&vm, Some(&latest), U).0));
+    assert!(gate_reached(&boot_standby(&vm, Some(&latest), t).0));
     (vm, old, latest, standby)
 }
 
@@ -157,7 +158,7 @@ async fn credit_schedule(
 async fn extra4680_flushed() {
     let _guard = PG_SLOT.lock().await;
     let pg = fresh_database(U).await;
-    let (vm, _, latest, standby) = credit_schedule(pg.as_ref(), false).await;
+    let (vm, _, latest, standby) = credit_schedule(pg.as_ref(), false, U).await;
     promote(&standby, &vm, Some(&latest)).await;
     assert_eq!(live_spendable(&standby), Some(false));
     assert!(gate_reached(&standby));
@@ -192,7 +193,7 @@ async fn promote(engine: &SchedulerEngine, vm: &Value, row: Option<&Value>) {
 }
 
 async fn promotion_schedule(pg: Option<&vm2_store::Store>, context: &str) {
-    let (vm, old, latest, standby) = credit_schedule(pg, true).await;
+    let (vm, old, latest, standby) = credit_schedule(pg, true, U).await;
     promote(&standby, &vm, Some(&latest)).await;
     assert!(gate_reached(&standby), "{context} healthy promotion");
     let (cold, _) = boot_standby(&vm, Some(&latest), U);

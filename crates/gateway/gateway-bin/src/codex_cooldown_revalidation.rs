@@ -1317,7 +1317,7 @@ mod tests {
             snapshot
                 .nodes
                 .iter()
-                .any(|n| n.node_key.as_str() == NODE_KEY),
+                .any(|n| n.node_key.as_str() == format!("codex_vm:{}", vm["id"].as_str().unwrap())),
             "the builder made the Codex node"
         );
         engine.bootstrap(scheduler_proto::BootstrapRequest {

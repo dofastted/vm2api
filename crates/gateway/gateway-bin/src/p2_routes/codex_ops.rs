@@ -598,6 +598,22 @@ pub(super) async fn execute_codex_account_op_with_failover(
     }
 }
 
+/// Both image stream outcomes share the grant captured by acquisition. A success
+/// hands the body to the caller immediately, so only its opening headers are sampled.
+pub(crate) fn observe_image_response(
+    engine: &scheduler_core::SchedulerEngine,
+    hook: Option<&gateway_upstream::CodexRuntimePersistHook>,
+    key: scheduler_proto::NodeKey,
+    selected: (&str, &scheduler_proto::CodexGrant),
+    status: http::StatusCode,
+    headers: &http::HeaderMap,
+    body: Option<&str>,
+) -> Option<scheduler_proto::QuotaHeaders> {
+    gateway_upstream::FailoverRunner::apply_codex_response_on(
+        engine, hook, key, selected, status, headers, body,
+    )
+}
+
 pub(super) struct CodexImageStreamStart {
     pub(super) status: StatusCode,
     pub(super) headers: HeaderMap,
@@ -826,10 +842,11 @@ pub(super) async fn execute_codex_account_op_stream_with_failover(
         match dispatch_res {
             Ok(mut resp) => {
                 let observe = |body| {
-                    dp.failover.apply_codex_response(
+                    observe_image_response(
+                        &dp.engine,
+                        dp.failover.codex_runtime_persist_hook(),
                         node.node_key.clone(),
-                        &vm_id,
-                        &node.codex_grant,
+                        (&vm_id, &node.codex_grant),
                         resp.status,
                         &resp.headers,
                         body,

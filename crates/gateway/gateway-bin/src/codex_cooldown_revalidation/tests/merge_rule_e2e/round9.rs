@@ -371,15 +371,13 @@ async fn extra4703_owner_lock() {
 async fn extra4703_failed_old() {
     let _guard = PG_SLOT.lock().await;
     let pg = fresh_database(U).await;
-    failed_then_healthy(pg, async || {}).await;
+    failed_then_healthy(pg, U).await;
 }
 
-async fn failed_then_healthy(pg: Option<vm2_store::Store>, step: impl AsyncFn()) {
-    let (vm, _, latest, standby) = credit_schedule(pg.as_ref(), true).await;
-    for engine in [standby, boot_standby(&vm, None, U).0] {
-        step().await;
+async fn failed_then_healthy(pg: Option<vm2_store::Store>, t: u64) {
+    let (vm, _, latest, standby) = credit_schedule(pg.as_ref(), true, t).await;
+    for engine in [standby, boot_standby(&vm, None, t).0] {
         promote(&engine, &vm, None).await;
-        step().await;
         control_plane_tick(&engine, &vm, Some(&latest));
         let snap = engine.config_snapshot();
         crate::wiring::seed_newly_configured_codex_slots(
@@ -389,7 +387,7 @@ async fn failed_then_healthy(pg: Option<vm2_store::Store>, step: impl AsyncFn())
             &HashMap::from([("vm-test".into(), vm.clone())]),
             &HashMap::from([("vm-test".into(), latest.clone())]),
             RuntimeRows::Loaded,
-            U as i64,
+            t as i64,
         );
         assert!(
             gate_reached(&engine),
@@ -400,11 +398,11 @@ async fn failed_then_healthy(pg: Option<vm2_store::Store>, step: impl AsyncFn())
 }
 
 #[derive(Debug)]
-struct StepClock(AtomicU64);
+struct StepClock(AtomicU64, u64);
 
 impl scheduler_core::Clock for StepClock {
     fn now_ms(&self) -> u64 {
-        self.0.swap(CLOCK_T0 + 1, Ordering::SeqCst)
+        self.0.swap(self.1 + 1, Ordering::SeqCst)
     }
 }
 
@@ -413,13 +411,12 @@ async fn extra4703_clock() {
     let _guard = PG_SLOT.lock().await;
     let t = CLOCK_T0;
     let pg = fresh_database(t + 1).await;
-    cross_millisecond(pg, async || {}).await;
+    cross_millisecond(pg, t).await;
 }
 
-async fn cross_millisecond(pg: Option<vm2_store::Store>, step: impl AsyncFn()) {
-    let t = CLOCK_T0;
+async fn cross_millisecond(pg: Option<vm2_store::Store>, t: u64) {
     let vm = codex_vm_with_account("fake-a");
-    let clock = Arc::new(StepClock(AtomicU64::new(t)));
+    let clock = Arc::new(StepClock(AtomicU64::new(t), t));
     let engine = Arc::new(SchedulerEngine::with_clock(
         Default::default(),
         clock.clone(),
@@ -442,7 +439,6 @@ async fn cross_millisecond(pg: Option<vm2_store::Store>, step: impl AsyncFn()) {
     );
     flush_test_frames(&engine, pg.as_ref(), &mut row, drain(&mut rx)).await;
     let (root, store) = temp_vm_store("round9-clock");
-    step().await;
     write_vm(&root, &vm);
     let usage = probe(
         pg.as_ref(),

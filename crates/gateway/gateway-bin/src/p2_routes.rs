@@ -36,6 +36,8 @@ use action_common::{
 };
 
 pub use codex_ops::handle_alpha_search;
+#[cfg(test)]
+pub(crate) use codex_ops::observe_image_response;
 use codex_ops::{
     CodexAccountOpSpec, execute_codex_account_op_stream_with_failover,
     execute_codex_account_op_with_failover,

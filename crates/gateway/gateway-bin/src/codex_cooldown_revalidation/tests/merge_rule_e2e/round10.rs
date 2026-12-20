@@ -1,7 +1,7 @@
 use super::*;
 use gateway_upstream::lease_guard::LeaseGuard;
 
-async fn acquire(engine: &Arc<SchedulerEngine>) -> LeaseGuard {
+pub(super) async fn acquire(engine: &Arc<SchedulerEngine>) -> LeaseGuard {
     let request = serde_json::from_value(json!({
         "request_id":"fake-request", "origin_pool_id":"__virtual_codex__",
         "api_key_scope":{"api_key_id":"fake-key","allowed_pool_ids":["__virtual_codex__"]},
@@ -12,7 +12,7 @@ async fn acquire(engine: &Arc<SchedulerEngine>) -> LeaseGuard {
     LeaseGuard::with_node(engine.clone(), lease.lease_id, lease.selected_node.node_key)
 }
 
-fn opening() -> http::HeaderMap {
+pub(super) fn opening() -> http::HeaderMap {
     header_map(&[
         ("x-codex-primary-window-minutes", "300"),
         ("x-codex-primary-used-percent", "30"),
@@ -97,7 +97,7 @@ async fn obs_stream_image() {
     let hook = crate::wiring::build_codex_runtime_persist_hook(engine.clone(), tx);
     for status in [http::StatusCode::BAD_REQUEST, http::StatusCode::OK] {
         assert!(
-            FailoverRunner::apply_codex_response_on(
+            crate::p2_routes::observe_image_response(
                 &engine,
                 Some(&hook),
                 NODE_KEY.into(),
@@ -142,7 +142,7 @@ impl scheduler_core::Clock for PausedClock {
     }
 }
 
-async fn raced_frames(pg: Option<&vm2_store::Store>, t: u64) {
+pub(super) async fn raced_frames(pg: Option<&vm2_store::Store>, t: u64) {
     let vm = codex_vm_with_account("fake-a");
     let (sampled, ready) = std::sync::mpsc::channel();
     let clock = Arc::new(PausedClock {
@@ -224,7 +224,7 @@ async fn obs_role() {
     assert!(gate_reached(&engine));
 }
 
-fn versioned(account: &str, version: u64) -> Value {
+pub(super) fn versioned(account: &str, version: u64) -> Value {
     let mut vm = codex_vm_with_account(account);
     vm["codex"]["_token_version"] = json!(version);
     vm
@@ -345,7 +345,7 @@ async fn obs_lagged_engine() {
     lagged(&pg, CLOCK_T0, "fake-a", "fake-b", true).await;
 }
 
-async fn foreign_promotion(pg: Option<&vm2_store::Store>, t: u64) {
+pub(super) async fn foreign_promotion(pg: Option<&vm2_store::Store>, t: u64) {
     let b = codex_vm_with_account("fake-b");
     let leader = boot_standby(&b, None, t).0;
     let saved = write_five(&leader, pg, &mut None, 100).await;
@@ -410,7 +410,7 @@ fn deliver_dead(
     );
 }
 
-async fn delayed_dead(pg: Option<&vm2_store::Store>, t: u64) {
+pub(super) async fn delayed_dead(pg: Option<&vm2_store::Store>, t: u64) {
     let a = versioned("fake-a", 1);
     let b = versioned("fake-b", 2);
     let (engine, clock) = boot_standby(&a, None, t);
@@ -519,7 +519,7 @@ async fn obs_dead_pg() {
     delayed_dead(Some(&fresh_database(CLOCK_T0 + 1).await.unwrap()), CLOCK_T0).await;
 }
 
-async fn terminal_drop(pg: Option<&vm2_store::Store>, t: u64) {
+pub(super) async fn terminal_drop(pg: Option<&vm2_store::Store>, t: u64) {
     let vm = codex_vm_with_account("fake-b");
     let (engine, _) = boot_standby(&vm, None, t);
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
