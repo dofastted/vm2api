@@ -35,6 +35,7 @@ enum CredentialHealthDeltaOp {
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 struct CredentialHealthKey {
+    codex_grant: scheduler_proto::CodexGrant,
     node_key: NodeKey,
     axis: CompactString,
     scope_kind: CompactString,
@@ -190,6 +191,7 @@ impl DirtyDeltaRing {
 
     pub fn record_credential_health_upsert(&self, dto: PersistedCredentialHealthDto) {
         let key = CredentialHealthKey {
+            codex_grant: dto.codex_grant.clone(),
             node_key: dto.node_key.clone(),
             axis: dto.axis.clone(),
             scope_kind: dto.scope_kind.clone(),
@@ -209,6 +211,7 @@ impl DirtyDeltaRing {
 
     pub fn record_credential_health_delete(&self, key_dto: CredentialHealthDeleteKeyDto) {
         let key = CredentialHealthKey {
+            codex_grant: key_dto.codex_grant.clone(),
             node_key: key_dto.node_key.clone(),
             axis: key_dto.axis.clone(),
             scope_kind: key_dto.scope_kind.clone(),

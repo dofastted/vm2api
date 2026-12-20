@@ -87,6 +87,15 @@ pub fn quota_account(session_key: &str) -> Option<&str> {
     (!k.is_empty() && !k.starts_with("codex_vm:")).then_some(k)
 }
 
+/// Before grant versions, passive rows already carried the hashed account. A slot
+/// fallback cannot establish ownership, nor can an explicitly versioned row.
+pub fn legacy_quota_owned(extra: &Value, account: Option<&str>) -> bool {
+    extra.get("codex_grant_version").is_none()
+        && account.is_some_and(|key| {
+            key.starts_with("openai:") && extra["codex_quota_account"].as_str() == Some(key)
+        })
+}
+
 /// Below this a positive epoch number is seconds, at or above it milliseconds (1e12 ms is
 /// 2001-09-09; 1e12 s is the year 33658).
 const SECONDS_BELOW: f64 = 1e12;

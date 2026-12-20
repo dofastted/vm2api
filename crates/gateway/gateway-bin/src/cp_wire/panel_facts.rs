@@ -6,7 +6,7 @@
 //! Key adaptations for `vm2api`:
 //! - Zero `vm2-dataplane` and zero `vm2-gemini` imports;
 //! - Zero raw SQL DML (unrest penalty deletion goes through `vm2_store::Store::scheduler_pools()`
-//!   `delete_node_penalty` / `delete_node_penalties_all_scopes`);
+//!   `delete_node_penalties`);
 //! - Real key authentication via `gateway_store::AuthStore::authenticate_api_key`;
 //! - Real key-pool access resolution over PG `scheduler_pools`, `key_pool_bindings`,
 //!   `scheduler_pool_members`, `VmStore` owners, and `gemini_owners` (replacing the old stub!).
@@ -932,24 +932,20 @@ impl SchedulerControl for EngineSchedulerControl {
             "clear_ban": true,
         }))
         .map_err(|e| SchedulerFailure::Unavailable(e.to_string()))?;
-        let res = self.engine.unrest(req);
+        let grant = self
+            .engine
+            .config_snapshot()
+            .codex_grant(&key)
+            .unwrap_or_default();
+        let res = self.engine.unrest_for_grant(req, &grant);
         let mut db_cleared: u64 = 0;
         if self.role.is_leader() {
             if let Some((node_type, node_id)) = key.split_once(':') {
-                let deleted = match model_scope.as_deref() {
-                    Some(scope) => self
-                        .store
-                        .scheduler_pools()
-                        .delete_node_penalty(node_type, node_id, Some(scope))
-                        .await
-                        .map(u64::from),
-                    None => {
-                        self.store
-                            .scheduler_pools()
-                            .delete_node_penalties_all_scopes(node_type, node_id)
-                            .await
-                    }
-                };
+                let deleted = self
+                    .store
+                    .scheduler_pools()
+                    .delete_node_penalties(node_type, node_id, model_scope.as_deref(), &grant)
+                    .await;
                 match deleted {
                     Ok(n) => db_cleared = n,
                     Err(e) => {

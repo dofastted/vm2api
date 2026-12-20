@@ -794,7 +794,15 @@ impl CodexCooldownRevalidator {
             .unwrap_or_default();
         let mut db_by_vm: HashMap<String, (i64, String, Option<i64>)> = HashMap::new();
         for row in db_rows {
-            if row.node_type == CODEX_NODE_TYPE && row.model_scope == "*" {
+            if row.node_type == CODEX_NODE_TYPE
+                && row.model_scope == "*"
+                && row.codex_grant.is_some()
+                && row.codex_grant
+                    == cp
+                        .engine
+                        .config_snapshot()
+                        .codex_grant(&format!("codex_vm:{}", row.node_id))
+            {
                 let updated_ms = vm2_core::jscompat_local::time::date_parse(&row.updated_at)
                     .filter(|x| x.is_finite())
                     .map(|x| x as i64);

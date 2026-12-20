@@ -39,6 +39,10 @@ impl Expected {
                 self.used.map(|pct| pct.unwrap_or(0) as f32)
             );
             assert!(!node.permanent_unschedulable);
+            assert!(
+                node.schedulable,
+                "retired credential locked the current node"
+            );
         }
         let mut panel = vm2_schedcfg::codex::merge_codex_runtime_into_vm(vm, row, at as f64);
         let samples = engine.codex_panel_samples(KEY, &vm2_schedcfg::codex::quota_grant(vm));
@@ -57,8 +61,8 @@ impl Expected {
         }
         if let Some(r) = row {
             assert_eq!(
-                r["extra"]["codex_grant_version"],
-                vm["codex"]["_token_version"]
+                r["extra"]["codex_grant_version"].as_u64(),
+                vm2_schedcfg::codex::grant_version(vm)
             );
             assert_eq!(
                 r["reset_5h_at"]
@@ -90,6 +94,11 @@ enum Action {
     Revoked,
     Import,
     Refresh,
+    CaptureHealth,
+    Package,
+    LateHealth,
+    DrainHealth,
+    Bind,
     Sample(u32),
 }
 use Action::*;
@@ -108,23 +117,83 @@ async fn generated(
     creds: (&std::path::Path, &GatewaySlotCredRuntime),
 ) {
     let mut rng = seed;
-    let (root, _store) = temp_vm_store("fake-model");
-    let initial = if seed.is_multiple_of(3) { "" } else { "fake-b" };
+    let (root, vm_store) = temp_vm_store("fake-model");
+    let initial = "fake-b";
     let mut vm = versioned(initial, seed * 16 + 1);
     vm["id"] = json!(ID);
     write_vm(&root, &vm);
-    let (engine, clock) = boot_standby(&vm, None, *at);
-    let mut expected = Expected::default();
+    // Construct the pre-046 data shape using a passive write without a generation.
+    // The file already has a version. Only the PG row is unversioned.
+    let mut legacy = vm.clone();
+    legacy["codex"]
+        .as_object_mut()
+        .unwrap()
+        .remove("_token_version");
+    let legacy_engine = boot_standby(&legacy, None, *at).0;
+    let (old_tx, mut old_rx) = tokio::sync::mpsc::channel(1);
+    let mut old_tap = FailoverRunner::codex_rate_limit_tap_on(
+        legacy_engine.clone(),
+        Some(crate::wiring::build_codex_runtime_persist_hook(
+            legacy_engine.clone(),
+            old_tx,
+        )),
+        KEY.into(),
+        ID,
+        vm2_schedcfg::codex::quota_grant(&legacy),
+    )
+    .0;
+    stream_frame(
+        &mut old_tap,
+        json!({"primary":{"window_minutes":300,"used_percent":100}}),
+    );
     let mut row = None;
+    let persistence = if let Some(pg) = db {
+        let store = round11::persistence(pg).await;
+        pg.db()
+            .write()
+            .await
+            .unwrap()
+            .batch_execute(
+                "DELETE FROM codex_slot_runtime WHERE vm_id='fake-model';
+             DELETE FROM codex_slot_revision WHERE vm_id='fake-model';
+             DELETE FROM scheduler_node_penalties WHERE node_id='fake-model';
+             DELETE FROM scheduler_credential_health_states WHERE node_id='fake-model';",
+            )
+            .await
+            .unwrap();
+        Some(store)
+    } else {
+        None
+    };
+    eprintln!("model seed={seed} step=0 op=Upgrade");
+    flush_test_frames(&legacy_engine, db, &mut row, drain(&mut old_rx)).await;
+    if let Some(pg) = db {
+        row = pg.codex_slot_runtime().get(ID).await.unwrap();
+    }
+    let legacy_row = serde_json::to_value(row.as_ref().unwrap()).unwrap();
+    let (engine, clock) = boot_standby(&vm, Some(&legacy_row), *at + 1);
+    let mut expected = Expected {
+        used: [Some(100), None],
+        reset: None,
+    };
     let mut selected = vm2_schedcfg::codex::quota_grant(&vm);
     if let Some(pg) = db {
         let _ = pg
             .codex_slot_runtime()
-            .replace_grant(ID, &selected)
+            .clear_refresh_error(ID, "2026-12-20T00:00:00Z", &selected)
             .await
             .unwrap()
             .into_parts();
+    } else {
+        row.as_mut().unwrap().extra["codex_grant_version"] = json!(selected.version);
     }
+    if let Some(pg) = db {
+        row = pg.codex_slot_runtime().get(ID).await.unwrap();
+    }
+    let claimed = serde_json::to_value(row.as_ref().unwrap()).unwrap();
+    expected.check(&engine, &vm, Some(&claimed), *at + 1);
+    let mut health_lease = None;
+    let mut delayed_health = None;
     let (tx, mut rx) = tokio::sync::mpsc::channel(4);
     let hook = crate::wiring::build_codex_runtime_persist_hook(engine.clone(), tx);
     let tap = |owner: &Arc<SchedulerEngine>, hook, grant| {
@@ -149,6 +218,7 @@ async fn generated(
         vec![Revoked],
         vec![Import],
         vec![Refresh],
+        vec![CaptureHealth, Package, LateHealth, DrainHealth],
     ];
     for _ in 0..6 {
         chains.push(vec![Sample((next(&mut rng) % 94) as u32)]);
@@ -165,6 +235,87 @@ async fn generated(
         clock.set(t);
         eprintln!("model seed={seed} step={step} t={t} op={op:?}");
         match op {
+            CaptureHealth => {
+                let other = boot_standby(&vm, None, t).0;
+                let guard = acquire(&other).await;
+                health_lease = Some((other, guard));
+            }
+            Package => {
+                let previous = vm2_schedcfg::codex::grant_version(&vm).unwrap();
+                vm = round11::package_write(db, &vm, "").await;
+                assert_eq!(vm2_schedcfg::codex::grant_version(&vm), Some(previous + 1));
+                write_vm(&root, &vm);
+                row = None;
+                expected = Expected::default();
+                rotate_model(&engine, &vm, t);
+                stream = tap(&engine, hook.clone(), vm2_schedcfg::codex::quota_grant(&vm));
+                chains.push(vec![Bind]);
+            }
+            Bind => {
+                let previous = vm2_schedcfg::codex::grant_version(&vm);
+                vm = if db.is_some() {
+                    crate::cp_routes::codex_cred_runtime::tests::refresh_identity(
+                        creds.1, ID, &vm, "fake-b",
+                    )
+                    .await
+                    .unwrap()
+                } else {
+                    crate::cp_routes::vm_codex::mirror_identity_for_test(&vm_store, &vm, "fake-b")
+                        .await
+                };
+                assert_eq!(vm2_schedcfg::codex::grant_version(&vm), previous);
+                assert_eq!(vm["codex"]["chatgpt_account_id"], "fake-b");
+                if db.is_none()
+                    && let Some(r) = row.as_mut()
+                {
+                    r.extra["codex_quota_account"] =
+                        json!(vm2_schedcfg::codex::quota_grant(&vm).account_key);
+                }
+                write_vm(&root, &vm);
+                rotate_model(&engine, &vm, t);
+                stream = tap(&engine, hook.clone(), vm2_schedcfg::codex::quota_grant(&vm));
+                stream_frame(
+                    &mut stream,
+                    json!({"primary":{"window_minutes":300,"used_percent":80}}),
+                );
+                expected.used[0] = Some(80);
+            }
+            LateHealth => {
+                let (other, guard) = health_lease.take().unwrap();
+                round11::revoke(
+                    guard,
+                    Some(if seed.is_multiple_of(2) {
+                        "refresh_token_reused"
+                    } else {
+                        "oauth_revoked"
+                    }),
+                );
+                let batch = round11::health_batch(&other);
+                assert_eq!(batch.credential_health_upserts.len(), 1);
+                assert_eq!(
+                    engine.hydrate_credential_health_states(&batch.credential_health_upserts),
+                    0
+                );
+                delayed_health = Some(batch);
+            }
+            DrainHealth => {
+                let batch = delayed_health.take().unwrap();
+                if let Some(store) = &persistence {
+                    store.persist_drain_batch(&batch).await.unwrap();
+                    let health = store.load_credential_health_states(t).await.unwrap();
+                    let penalties = store.load_active_node_penalties(t).await.unwrap();
+                    assert!(health.iter().all(|h| h.node_key != KEY));
+                    assert!(penalties.iter().all(|p| p.node_key != KEY));
+                    let cold = boot_standby(&vm, None, t).0;
+                    cold.hydrate_credential_health_states(&health);
+                    assert!(
+                        cold.live_snapshot()
+                            .nodes
+                            .iter()
+                            .any(|n| n.node_key == KEY && n.schedulable)
+                    );
+                }
+            }
             Header => {
                 let grant = vm2_schedcfg::codex::quota_grant(&vm);
                 let qh = FailoverRunner::apply_codex_response_on(
@@ -227,8 +378,11 @@ async fn generated(
                 pending = Some((other, drain(&mut queue)));
             }
             Replace => {
-                let account = if seed % 2 == 1 { initial } else { "fake-a" };
-                vm = versioned(account, seed * 16 + 2);
+                let account = vm["codex"]["chatgpt_account_id"].as_str().unwrap_or("");
+                vm = versioned(
+                    account,
+                    vm2_schedcfg::codex::grant_version(&vm).unwrap() + 1,
+                );
                 vm["id"] = json!(ID);
                 write_vm(&root, &vm);
                 let grant = vm2_schedcfg::codex::quota_grant(&vm);
@@ -350,25 +504,6 @@ async fn generated_model_segments_are_free_to_interleave() {
         .unwrap_or(4);
     let mut at = CLOCK_T0;
     let pg = fresh_database(at + count * 100000).await;
-    if let Some(store) = &pg {
-        // The independent promotion slot starts unversioned, even if a prior
-        // fault-injection run stopped between replacement and fixture teardown.
-        round10::reset_fixture(store).await;
-        let _ = store
-            .codex_slot_runtime()
-            .delete(ID)
-            .await
-            .unwrap()
-            .into_parts();
-        store
-            .db()
-            .write()
-            .await
-            .unwrap()
-            .execute("DELETE FROM codex_slot_revision WHERE vm_id=$1", &[&ID])
-            .await
-            .unwrap();
-    }
     let (dir, runtime) = late_grant_fixture().await;
     for seed in 1..=count {
         generated(seed, &mut at, pg.as_ref(), (&dir, &runtime)).await;

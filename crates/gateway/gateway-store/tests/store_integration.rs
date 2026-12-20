@@ -449,6 +449,7 @@ async fn init_test_pg_schema(pool: &PgPool) {
                 confirm_deadline_ms BIGINT NOT NULL DEFAULT 0,
                 history_json TEXT NOT NULL DEFAULT '[]',
                 updated_at TEXT NOT NULL,
+                codex_grant TEXT,
                 PRIMARY KEY (node_type, node_id, axis, scope_kind, scope_id)
             );
             "#,
@@ -3769,6 +3770,7 @@ async fn credential_health_states_persist_drain_and_load_roundtrip() {
     };
     let store = SchedulerPersistenceStore::new(pg.db());
     let dto_ban = scheduler_proto::PersistedCredentialHealthDto {
+        codex_grant: Default::default(),
         node_key: CompactString::const_new("claude_vm:vm1"),
         node_type: scheduler_proto::NodeType::ClaudeVm,
         node_id: CompactString::const_new("vm1"),
@@ -3786,6 +3788,7 @@ async fn credential_health_states_persist_drain_and_load_roundtrip() {
         updated_at_ms: 10_000,
     };
     let dto_cap_expired = scheduler_proto::PersistedCredentialHealthDto {
+        codex_grant: Default::default(),
         node_key: CompactString::const_new("claude_vm:vm1"),
         node_type: scheduler_proto::NodeType::ClaudeVm,
         node_id: CompactString::const_new("vm1"),
@@ -3816,6 +3819,7 @@ async fn credential_health_states_persist_drain_and_load_roundtrip() {
     let del_batch = scheduler_proto::DrainResponse {
         ok: true,
         credential_health_deletes: vec![scheduler_proto::CredentialHealthDeleteKeyDto {
+            codex_grant: Default::default(),
             node_key: CompactString::const_new("claude_vm:vm1"),
             node_type: scheduler_proto::NodeType::ClaudeVm,
             node_id: CompactString::const_new("vm1"),
