@@ -813,14 +813,19 @@ impl SchedulerPersistenceStore {
                     let node_ids: Vec<String> =
                         penalty_deletes.iter().map(|d| d.1.clone()).collect();
                     let scopes: Vec<String> = penalty_deletes.iter().map(|d| d.2.clone()).collect();
+                    let grants: Vec<_> = penalty_deletes
+                        .iter()
+                        .map(|d| serde_json::json!(d.3).to_string())
+                        .collect();
                     tx.execute(
                         "DELETE FROM scheduler_node_penalties AS t
-                         USING UNNEST($1::text[], $2::text[], $3::text[])
-                           AS d(node_type, node_id, model_scope)
+                         USING UNNEST($1::text[], $2::text[], $3::text[], $4::text[])
+                           AS d(node_type, node_id, model_scope, grant_json)
                          WHERE t.node_type = d.node_type
                            AND t.node_id = d.node_id
+                           AND (t.node_type <> 'codex_vm' OR t.codex_grant::jsonb=d.grant_json::jsonb)
                            AND t.model_scope = d.model_scope",
-                        &[&node_types, &node_ids, &scopes],
+                        &[&node_types, &node_ids, &scopes, &grants],
                     )
                     .await
                     .map_err(|e| StoreError::Database(e.to_string()))?;
@@ -1045,16 +1050,21 @@ impl SchedulerPersistenceStore {
                                 .iter()
                                 .map(|d| d.scope_id.to_string())
                                 .collect();
+                            let grants: Vec<_> = health_deletes
+                                .iter()
+                                .map(|h| serde_json::json!(h.codex_grant).to_string())
+                                .collect();
                             tx.execute(
                                 "DELETE FROM scheduler_credential_health_states AS t
-                                 USING UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[])
-                                   AS d(node_type, node_id, axis, scope_kind, scope_id)
+                                 USING UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[])
+                                   AS d(node_type, node_id, axis, scope_kind, scope_id, grant_json)
                                  WHERE t.node_type = d.node_type
                                    AND t.node_id = d.node_id
+                                   AND (t.node_type <> 'codex_vm' OR t.codex_grant::jsonb=d.grant_json::jsonb)
                                    AND t.axis = d.axis
                                    AND t.scope_kind = d.scope_kind
                                    AND t.scope_id = d.scope_id",
-                                &[&node_types, &node_ids, &axes, &scope_kinds, &scope_ids],
+                                &[&node_types, &node_ids, &axes, &scope_kinds, &scope_ids, &grants],
                             )
                             .await
                             .map_err(|e| StoreError::Database(e.to_string()))?;

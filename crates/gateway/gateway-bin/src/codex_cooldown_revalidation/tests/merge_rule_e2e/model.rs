@@ -117,7 +117,7 @@ async fn generated(
     creds: (&std::path::Path, &GatewaySlotCredRuntime),
 ) {
     let mut rng = seed;
-    let (root, _store) = temp_vm_store("fake-model");
+    let (root, vm_store) = temp_vm_store("fake-model");
     let initial = "fake-b";
     let mut vm = versioned(initial, seed * 16 + 1);
     vm["id"] = json!(ID);
@@ -148,10 +148,20 @@ async fn generated(
     );
     let mut row = None;
     let persistence = if let Some(pg) = db {
-        let c = pg.db().write().await.unwrap();
-        c.batch_execute("DELETE FROM codex_slot_runtime WHERE vm_id='fake-model';DELETE FROM codex_slot_revision WHERE vm_id='fake-model';").await.unwrap();
-        drop(c);
-        Some(round11::persistence(pg).await)
+        let store = round11::persistence(pg).await;
+        pg.db()
+            .write()
+            .await
+            .unwrap()
+            .batch_execute(
+                "DELETE FROM codex_slot_runtime WHERE vm_id='fake-model';
+             DELETE FROM codex_slot_revision WHERE vm_id='fake-model';
+             DELETE FROM scheduler_node_penalties WHERE node_id='fake-model';
+             DELETE FROM scheduler_credential_health_states WHERE node_id='fake-model';",
+            )
+            .await
+            .unwrap();
+        Some(store)
     } else {
         None
     };
@@ -243,11 +253,16 @@ async fn generated(
             }
             Bind => {
                 let previous = vm2_schedcfg::codex::grant_version(&vm);
-                vm = crate::cp_routes::codex_cred_runtime::tests::refresh_identity(
-                    creds.1, ID, &vm, "fake-b",
-                )
-                .await
-                .unwrap();
+                vm = if db.is_some() {
+                    crate::cp_routes::codex_cred_runtime::tests::refresh_identity(
+                        creds.1, ID, &vm, "fake-b",
+                    )
+                    .await
+                    .unwrap()
+                } else {
+                    crate::cp_routes::vm_codex::mirror_identity_for_test(&vm_store, &vm, "fake-b")
+                        .await
+                };
                 assert_eq!(vm2_schedcfg::codex::grant_version(&vm), previous);
                 assert_eq!(vm["codex"]["chatgpt_account_id"], "fake-b");
                 if db.is_none()
@@ -489,25 +504,6 @@ async fn generated_model_segments_are_free_to_interleave() {
         .unwrap_or(4);
     let mut at = CLOCK_T0;
     let pg = fresh_database(at + count * 100000).await;
-    if let Some(store) = &pg {
-        // The independent promotion slot starts unversioned, even if a prior
-        // fault-injection run stopped between replacement and fixture teardown.
-        round10::reset_fixture(store).await;
-        let _ = store
-            .codex_slot_runtime()
-            .delete(ID)
-            .await
-            .unwrap()
-            .into_parts();
-        store
-            .db()
-            .write()
-            .await
-            .unwrap()
-            .execute("DELETE FROM codex_slot_revision WHERE vm_id=$1", &[&ID])
-            .await
-            .unwrap();
-    }
     let (dir, runtime) = late_grant_fixture().await;
     for seed in 1..=count {
         generated(seed, &mut at, pg.as_ref(), (&dir, &runtime)).await;

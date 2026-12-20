@@ -937,7 +937,7 @@ impl SchedulerControl for EngineSchedulerControl {
             .config_snapshot()
             .codex_grant(&key)
             .unwrap_or_default();
-        let res = self.engine.unrest(req);
+        let res = self.engine.unrest_for_grant(req, &grant);
         let mut db_cleared: u64 = 0;
         if self.role.is_leader() {
             if let Some((node_type, node_id)) = key.split_once(':') {

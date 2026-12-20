@@ -596,7 +596,9 @@ impl SchedulerEngine {
                     {
                         health::apply_quota_headers(&rt, &qh);
                     }
-                    if !qh.rejected_fable_7d && qh.quota_util_fable_7d_pct.is_some_and(|u| u < 95.0)
+                    if node_type != NodeType::CodexVm
+                        && !qh.rejected_fable_7d
+                        && qh.quota_util_fable_7d_pct.is_some_and(|u| u < 95.0)
                     {
                         let snap = self.config.load();
                         if snap.raw.credential_health.mode_for_node_type(node_type)

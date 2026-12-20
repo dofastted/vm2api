@@ -937,6 +937,28 @@ async fn persist_refreshed_codex_tokens_to(
     mirror_refreshed_codex_metadata_to(vm_store, vm2_store, vm_id, outcome, grant).await
 }
 
+#[cfg(test)]
+pub(crate) async fn mirror_identity_for_test(
+    store: &vm2_slot::vm_file::VmStore,
+    vm: &Value,
+    account: &str,
+) -> Value {
+    use base64::Engine as _;
+    let claims = json!({"https://api.openai.com/auth":{"chatgpt_account_id":account}});
+    let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string());
+    let outcome = RefreshOutcome {
+        access_token: format!("fake.{encoded}.fake"),
+        refresh_token: String::new(),
+        id_token: String::new(),
+        expires_at: 0,
+    };
+    let id = vm["id"].as_str().unwrap();
+    mirror_refreshed_codex_metadata_to(store, None, id, &outcome, &refresh_grant(vm))
+        .await
+        .unwrap();
+    to_serde(&JsValue::Object(store.read(id).unwrap().unwrap()))
+}
+
 /// `vm.codex` mirror of a refreshed credential (expiry, email, account, plan) — the credential
 /// file stays the source of truth; the record is what the panel reads.
 async fn mirror_refreshed_codex_metadata_to(
@@ -961,7 +983,9 @@ async fn mirror_refreshed_codex_metadata_to(
     let now_iso = CpRoutesState::now_iso();
     let mut matched = false;
     vm_store.patch(vm_id, |rec| {
-        if !grant.is_empty() && record_grant(rec) != *grant {return Patch::Skip;}
+        if (vm2_store.is_some() || !grant.is_empty()) && record_grant(rec) != *grant {
+            return Patch::Skip;
+        }
         matched = true;
         let mut codex = match rec.get("codex") {
             Some(JsValue::Object(o)) => o.clone(),

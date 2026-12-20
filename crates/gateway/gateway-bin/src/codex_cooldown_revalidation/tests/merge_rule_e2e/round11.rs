@@ -165,7 +165,11 @@ async fn legacy_seven_column_ban() {
     for vm in [versioned("fake-a", 1), codex_vm_with_account("fake-a")] {
         let pg = fresh_database(CLOCK_T0 + 1).await.unwrap();
         let store = persistence(&pg).await;
-        pg.db().write().await.unwrap().execute("INSERT INTO scheduler_node_penalties(node_type,node_id,model_scope,reason,cooldown_until_ms,ladder_step,updated_at) VALUES ('codex_vm','vm-test','*','permanent_ban',4611686018427387903,0,$1)",&[&AT]).await.unwrap();
+        pg.db().write().await.unwrap().execute(
+            "INSERT INTO scheduler_node_penalties(node_type,node_id,model_scope,reason,cooldown_until_ms,ladder_step,updated_at)
+             VALUES ('codex_vm','vm-test','*','permanent_ban',4611686018427387903,0,$1)",
+            &[&AT],
+        ).await.unwrap();
         let engine = boot_standby(&vm, None, CLOCK_T0 + 1).0;
         let rows = store
             .load_penalties_for_topology(CLOCK_T0 + 1, |key| {
@@ -203,7 +207,11 @@ async fn old_update_cannot_inherit_grant() {
     let batch = health_batch(&engine);
     store.persist_drain_batch(&batch).await.unwrap();
     let c = pg.db().write().await.unwrap();
-    assert_eq!(c.execute("UPDATE scheduler_node_penalties SET reason='quota_exhausted', cooldown_until_ms=1800003600000 WHERE node_type='codex_vm' AND node_id='vm-test'", &[]).await.unwrap(),1);
+    let updated=c.execute(
+        "UPDATE scheduler_node_penalties SET reason='quota_exhausted', cooldown_until_ms=1800003600000
+         WHERE node_type='codex_vm' AND node_id='vm-test'", &[],
+    ).await.unwrap();
+    assert_eq!(updated, 1);
     let rows = store
         .load_active_node_penalties(CLOCK_T0 + 1)
         .await
@@ -213,6 +221,53 @@ async fn old_update_cannot_inherit_grant() {
     reset_fixture(&pg).await;
     assert_eq!(rows[0].reason, "permanent_ban");
     assert!(live_node(&cold).permanent_unschedulable);
+}
+
+#[tokio::test]
+#[ignore = "isolated PG18"]
+async fn stale_health_delete_keeps_current_ban() {
+    let _guard = PG_SLOT.lock().await;
+    let pg = fresh_database(CLOCK_T0 + 1).await.unwrap();
+    let store = persistence(&pg).await;
+    let mut deletes = Vec::new();
+    for vm in [versioned("fake-a", 1), versioned("fake-b", 2)] {
+        let engine = boot_standby(&vm, None, CLOCK_T0).0;
+        revoke(acquire(&engine).await, Some("oauth_revoked"));
+        store
+            .persist_drain_batch(&health_batch(&engine))
+            .await
+            .unwrap();
+        engine.unrest(scheduler_proto::UnrestRequest {
+            node_key: NODE_KEY.into(),
+            model_scope: None,
+            permanent_only: false,
+            clear_ban: true,
+            credential_replaced: true,
+        });
+        let batch = health_batch(&engine);
+        assert_eq!(batch.credential_health_deletes.len(), 1);
+        deletes.push(batch);
+    }
+    store.persist_drain_batch(&deletes[0]).await.unwrap();
+    let saved = store
+        .load_credential_health_states(CLOCK_T0 + 1)
+        .await
+        .unwrap();
+    assert_eq!(saved.len(), 1);
+    let b = versioned("fake-b", 2);
+    assert_eq!(saved[0].codex_grant, quota_grant(&b));
+    let cold = boot_standby(&b, None, CLOCK_T0 + 1).0;
+    cold.hydrate_credential_health_states(&saved);
+    assert!(!live_node(&cold).schedulable);
+    store.persist_drain_batch(&deletes[1]).await.unwrap();
+    assert!(
+        store
+            .load_credential_health_states(CLOCK_T0 + 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    reset_fixture(&pg).await;
 }
 
 pub(super) async fn package_write(

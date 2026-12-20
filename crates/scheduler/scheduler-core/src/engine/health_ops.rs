@@ -676,7 +676,28 @@ impl SchedulerEngine {
 
     /// `POST /internal/v1/admin/unrest`
     pub fn unrest(&self, req: UnrestRequest) -> UnrestResponse {
+        let grant = self
+            .config
+            .load()
+            .codex_grant(&req.node_key)
+            .unwrap_or_default();
+        self.unrest_for_grant(req, &grant)
+    }
+
+    pub fn unrest_for_grant(
+        &self,
+        req: UnrestRequest,
+        grant: &scheduler_proto::CodexGrant,
+    ) -> UnrestResponse {
         let guard = self.health_tracker.lock_codex(&req.node_key);
+        if !self.health_tracker.accepts(&req.node_key, grant) {
+            return UnrestResponse {
+                ok: false,
+                node_key: req.node_key,
+                cleared_cooldowns: 0,
+                sink_cleared: false,
+            };
+        }
         let now = self.now_ms();
         let resp = health::unrest_node(
             &self.nodes,

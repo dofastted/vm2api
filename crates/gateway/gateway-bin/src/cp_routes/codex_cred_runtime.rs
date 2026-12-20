@@ -3761,6 +3761,16 @@ pub(crate) mod tests {
                     TokenCommit::Refresh(&request),
                 )
                 .await;
+            // A refresh response without account claims cannot rely on the ID binder
+            // for protection. Its original grant must still guard the credential file.
+            let opaque = ParsedCodexTokens {
+                access_token: "fake-late-opaque-token".into(),
+                ..Default::default()
+            };
+            let stale = rt
+                .commit_codex_tokens(id, &opaque, "codex-refresh", TokenCommit::Refresh(&request))
+                .await;
+            assert!(matches!(stale,Err(e) if e.status==409));
         } else {
             rt.handle_shared_refresh_error(id, request, "reauth_required", 401, "fake revoked")
                 .await;

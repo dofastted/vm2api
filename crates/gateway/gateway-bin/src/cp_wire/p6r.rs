@@ -3037,7 +3037,20 @@ impl SlotSchedRuntime for P6Runtime {
             }
         }
         self.engine_delete_sticky(&vm_id);
-        self.engine_unrest(&vm_id);
+        if vm2_schedcfg::codex::is_codex_vm(vm) {
+            self.engine.unrest_for_grant(
+                UnrestRequest {
+                    node_key: format!("codex_vm:{vm_id}").into(),
+                    model_scope: None,
+                    permanent_only: false,
+                    clear_ban: false,
+                    credential_replaced: false,
+                },
+                &vm2_schedcfg::codex::quota_grant(vm),
+            );
+        } else {
+            self.engine_unrest(&vm_id);
+        }
         (rc, uf, hr)
     }
 
