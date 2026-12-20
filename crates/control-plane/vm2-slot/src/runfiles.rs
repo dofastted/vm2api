@@ -739,7 +739,7 @@ mod stage3_telemetry_cadence_tests {
             credential_path: "/home/user/.claude/credentials.json".to_string(),
             internal_token: "tok-1".to_string(),
             idle_timeout_seconds: 300.0,
-            session_idle_ttl_seconds: JsValue::from(3600.0),
+            session_idle_ttl_seconds: JsValue::from(crate::kernel_config::SESSION_IDLE_TTL_DEFAULT),
             max_request_bytes: 16_777_216.0,
             runtime_kind: "docker".to_string(),
             test_endpoints: false,

@@ -530,6 +530,15 @@ async fn seed_minimal_pg(pool: &PgPool, raw_api_key: &str, quota_usd: f64) {
         .await
         .expect("seed pg ws schema");
     client
+        .batch_execute(concat!(
+            include_str!("../../../../migrations/034_credential_health_states.sql"),
+            include_str!("../../../../migrations/047_codex_penalty_grant.sql"),
+            include_str!("../../../../migrations/048_codex_health_grant.sql"),
+            include_str!("../../../../migrations/055_codex_drain_order.sql"),
+        ))
+        .await
+        .unwrap();
+    client
         .execute(
             "INSERT INTO api_keys (id, name, key, key_hash, status, category, group_type, quota, quota_used) VALUES ('ak_ws_1', 'ws-key', $1, $2, 'active', 'oauth', 'all', $3, 0.0)",
             &[&raw_api_key, &key_hash, &quota_usd],
