@@ -1,4 +1,4 @@
-import { Suspense, type ReactNode, type RefObject } from 'react'
+import { useState, Suspense, type RefObject } from 'react'
 import type {
   CredentialLifecycleAggregate,
   CredentialLifecycleSummary,
@@ -26,13 +26,6 @@ import {
 } from '@/lib/vm-status'
 import { formatWindowSpend } from '@/lib/vm-usage'
 import { Button } from '@/components/ui/button'
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog'
 import { ClaudeResetActions } from '@/features/vm/claude-reset-actions'
 import { CredentialDialog } from '@/features/vm/credential-editor'
 import { CredentialLifecyclePanel } from '@/features/vm/credential-lifecycle-panel'
@@ -62,9 +55,10 @@ import { VmRecoveryDialog } from '@/features/vm/vm-recovery-dialog'
 import { VmTestDialog, VmTestSchedule } from '@/features/vm/vm-test-dialog'
 import { CodexKernelHealthFields } from './codex-kernel-health-card'
 import { CircuitField } from './detail-circuit-field'
-import { restoreDialogFocus } from './dialog-focus'
 import { probeOutcome, probeSourceLabel } from './probe-status'
 import { useSessionPanel } from './use-session-panel'
+import { VmDialog } from './vm-dialog'
+import { VmDialogPending } from './vm-dialog-actions'
 
 export type VmDetailModalKind =
   | 'test'
@@ -88,44 +82,6 @@ export type VmDetailModalKind =
   | 'reset-cards'
   | 'stats'
 
-function ModalShell({
-  open,
-  onOpenChange,
-  title,
-  description,
-  wide = false,
-  returnFocusRef,
-  children,
-}: {
-  open: boolean
-  onOpenChange: (open: boolean) => void
-  title: string
-  description: string
-  wide?: boolean
-  returnFocusRef?: RefObject<HTMLElement | null>
-  children: ReactNode
-}) {
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent
-        className={cn(
-          'flex max-h-[88vh] flex-col gap-3',
-          wide ? 'sm:max-w-3xl' : 'sm:max-w-xl'
-        )}
-        onCloseAutoFocus={restoreDialogFocus(returnFocusRef)}
-      >
-        <DialogHeader>
-          <DialogTitle>{title}</DialogTitle>
-          <DialogDescription>{description}</DialogDescription>
-        </DialogHeader>
-        <div className='-me-3 min-h-0 flex-1 overflow-y-auto pe-3 pb-1'>
-          {children}
-        </div>
-      </DialogContent>
-    </Dialog>
-  )
-}
-
 function QuotaDetailBody({
   vm,
   detail,
@@ -148,13 +104,13 @@ function QuotaDetailBody({
     vm.window_5h_cost ??
       acc.window_5h_cost ??
       detail?.billing?.window_5h?.total_cost ??
-      0
+      Number.NaN
   )
   const cost7 = Number(
     vm.window_7d_cost ??
       acc.window_7d_cost ??
       detail?.billing?.window_7d?.total_cost ??
-      0
+      Number.NaN
   )
   const prev5 = detail?.billing?.prev_window_5h
 
@@ -260,6 +216,7 @@ export type DetailMoreDialogsProps = {
   aggregate?: CredentialLifecycleAggregate | null
   history?: CredentialLifecycleSummary[]
   savingName: boolean
+  savingProxy: boolean
   onSaveName: (name: string) => void
   onAction: (path: string, body?: unknown) => Promise<boolean> | void
   busy: (key: string) => boolean
@@ -316,6 +273,7 @@ export function DetailMoreDialogs(props: DetailMoreDialogsProps) {
   const gpt = isCodexVm(vm)
   const until = restrictionUntilOf(vm)
   // 两个入口共享当前槽位的计划草稿和在途保存，弹窗关闭只拆掉挂载点。
+  const [schedulePending, setSchedulePending] = useState(false)
   const schedule = useSessionPanel(
     perms.test ? (
       <Suspense fallback={<p role='status'>正在加载定时测试…</p>}>
@@ -323,6 +281,7 @@ export function DetailMoreDialogs(props: DetailMoreDialogsProps) {
           key={vm.id}
           vm={vm}
           models={testChat.models}
+          onPendingChange={setSchedulePending}
           active={modal === 'test' || modal === 'schedule-test'}
         />
       </Suspense>
@@ -336,26 +295,27 @@ export function DetailMoreDialogs(props: DetailMoreDialogsProps) {
         open={modal === 'test' && perms.test}
         onOpenChange={(open) => !open && onClose()}
         chat={testChat}
+        schedulePending={schedulePending}
         schedule={schedule.outlet}
         returnFocusRef={returnFocusRef}
       />
       {schedule.panel}
 
-      <ModalShell
+      <VmDialog
+        vm={vm}
         open={modal === 'quota'}
         onOpenChange={(open) => !open && onClose()}
         title='官方额度明细'
-        description={`${vm.name || vm.id} · 官方窗口读数、估算与校准确认`}
         returnFocusRef={returnFocusRef}
       >
         <QuotaDetailBody vm={vm} detail={detail} now={now} />
-      </ModalShell>
+      </VmDialog>
 
-      <ModalShell
+      <VmDialog
+        vm={vm}
         open={modal === 'history'}
         onOpenChange={(open) => !open && onClose()}
         title='近期事件与凭据历史'
-        description={`${vm.name || vm.id} · 现有探测、凭据与诊断记录`}
         wide
         returnFocusRef={returnFocusRef}
       >
@@ -391,7 +351,7 @@ export function DetailMoreDialogs(props: DetailMoreDialogsProps) {
             history={history}
           />
         </div>
-      </ModalShell>
+      </VmDialog>
 
       <HealthEvidenceDialog
         vm={vm}
@@ -459,15 +419,17 @@ export function DetailMoreDialogs(props: DetailMoreDialogsProps) {
       <SubscriptionExpiryDialog
         returnFocusRef={returnFocusRef}
         vm={vm}
-        open={modal === 'expiry'}
+        preserveDraft
+        open={modal === 'expiry' && perms.admin}
         onOpenChange={(open) => !open && onClose()}
       />
 
-      <ModalShell
-        open={modal === 'name'}
+      <VmDialog
+        vm={vm}
+        keepAlive
+        open={modal === 'name' && perms.admin}
         onOpenChange={(open) => !open && !savingName && onClose()}
         title='编辑名称'
-        description={`${vm.id} · 修改面板展示名称`}
         returnFocusRef={returnFocusRef}
       >
         <VmNameField
@@ -476,21 +438,23 @@ export function DetailMoreDialogs(props: DetailMoreDialogsProps) {
           saving={savingName}
           onSave={onSaveName}
         />
-      </ModalShell>
+      </VmDialog>
 
-      <ModalShell
-        open={modal === 'owner'}
+      <VmDialog
+        vm={vm}
+        keepAlive
+        open={modal === 'owner' && perms.admin}
         onOpenChange={(open) => !open && onClose()}
         title='管理归属'
-        description={`${vm.id} · 租户归属与供应商标记`}
         returnFocusRef={returnFocusRef}
       >
         <VmOwnerAdminCard vm={vm} />
-      </ModalShell>
+      </VmDialog>
 
       {perms.admin ? (
         <VmPackageDialog
           returnFocusRef={returnFocusRef}
+          vm={vm}
           vmId={vm.id}
           open={modal === 'package'}
           onOpenChange={(open) => !open && onClose()}
@@ -500,30 +464,34 @@ export function DetailMoreDialogs(props: DetailMoreDialogsProps) {
       {perms.admin && !gpt ? (
         <CredentialDialog
           returnFocusRef={returnFocusRef}
+          vm={vm}
           vmId={vm.id}
           open={modal === 'credential'}
           onOpenChange={(open) => !open && onClose()}
         />
       ) : null}
 
-      <ModalShell
-        open={modal === 'schedule-test'}
+      <VmDialog
+        vm={vm}
+        open={modal === 'schedule-test' && perms.test}
         onOpenChange={(open) => !open && onClose()}
         title='定时测试'
-        description={`${vm.name || vm.id} · 自动测活与续热计划`}
         returnFocusRef={returnFocusRef}
       >
+        <VmDialogPending pending={schedulePending} />
         {schedule.outlet}
-      </ModalShell>
+      </VmDialog>
 
-      <ModalShell
-        open={modal === 'proxy'}
+      <VmDialog
+        vm={vm}
+        keepAlive
+        open={modal === 'proxy' && perms.admin}
         onOpenChange={(open) => !open && onClose()}
         title='编辑网络出口'
-        description={`${vm.name || vm.id} · 代理分配、绑定、探测与解绑`}
         wide
         returnFocusRef={returnFocusRef}
       >
+        <VmDialogPending pending={props.savingProxy} />
         <VmProxyPanel
           vm={vm}
           proxy={proxy}
@@ -561,13 +529,17 @@ export function DetailMoreDialogs(props: DetailMoreDialogsProps) {
           }
           onGeo={onGeoJob}
         />
-      </ModalShell>
+      </VmDialog>
 
-      <ModalShell
-        open={modal === 'reset-cards'}
+      <VmDialog
+        vm={vm}
+        open={
+          modal === 'reset-cards' &&
+          perms.credential &&
+          (gpt || !!vm.can_claude_reset || !!vm.claude_reset_credits?.eligible)
+        }
         onOpenChange={(open) => !open && onClose()}
         title={gpt ? '使用重置券' : '使用重置卡'}
-        description={`${vm.name || vm.id} · 查看并消费可用重置${gpt ? '券' : '卡'}`}
         returnFocusRef={returnFocusRef}
       >
         {gpt ? (
@@ -590,7 +562,7 @@ export function DetailMoreDialogs(props: DetailMoreDialogsProps) {
             }}
           />
         )}
-      </ModalShell>
+      </VmDialog>
     </>
   )
 }

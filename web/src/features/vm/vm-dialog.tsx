@@ -45,6 +45,7 @@ export function VmDialog({
   keepAlive,
   blocked,
   wide,
+  expanded,
 }: Omit<VmDialogProps, 'vm'> &
   (
     { vm: Vm; description?: never } | { vm?: undefined; description: ReactNode }
@@ -58,6 +59,7 @@ export function VmDialog({
     keepAlive?: boolean
     blocked?: boolean
     wide?: boolean
+    expanded?: boolean
   }) {
   const [actions, setActions] = useState<HTMLDivElement | null>(null)
   const [pending, setPending] = useState(false)
@@ -122,7 +124,7 @@ export function VmDialog({
           onEscapeKeyDown={onEscapeKeyDown}
           className={cn(
             'flex flex-col gap-0 overflow-hidden p-0 text-sm wrap-anywhere outline-none',
-            wide ? 'sm:max-w-2xl' : 'sm:max-w-xl'
+            expanded ? 'sm:max-w-4xl' : wide ? 'sm:max-w-2xl' : 'sm:max-w-xl'
           )}
           onClick={(event) => event.stopPropagation()}
           onKeyDown={(event) => {
