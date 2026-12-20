@@ -28,6 +28,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::io::Write as _;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tower::ServiceExt as _;
 use vm2_crag::artifacts::sha256_hex;
@@ -53,6 +54,19 @@ const READ_CACHE_STALE_MS: i64 = 120_000;
 /// the last copy (or a 504): under AFO's 30 s client timeout, so a slow build never leaves
 /// requests parked behind the proxy (HAProxy keeps the backend request when the client leaves).
 const READ_CACHE_WAIT_MS: u64 = 25_000;
+/// How long one shared list build may run: past it the delegated panel request is dropped and
+/// the build unregistered, so a hung build never pins its key for later callers.
+const READ_CACHE_BUILD_MS: u64 = 30_000;
+/// Cached lists kept at once (least recently used evicted first).
+const READ_CACHE_MAX_ENTRIES: usize = 32;
+/// Distinct list keys building at once; past it a list read is answered uncached.
+const READ_CACHE_MAX_INFLIGHT: usize = 16;
+/// `?fields=` variants kept per cached list (least recently used evicted first).
+const READ_CACHE_MAX_VARIANTS: usize = 8;
+/// Bytes charged for the variants of one cached list.
+const READ_CACHE_MAX_ENTRY_BYTES: usize = 16 << 20;
+/// Bytes charged for every cached variant together.
+const READ_CACHE_MAX_TOTAL_BYTES: usize = 64 << 20;
 const COMPRESS_MIN_BYTES: usize = 1024;
 
 const INTEGRATION_PREFIX: &str = "/api/integration/v1";
@@ -1708,11 +1722,15 @@ type ListAnswer = (StatusCode, Arc<Value>);
 type ListLoad = futures_util::future::Shared<futures_util::future::BoxFuture<'static, ListAnswer>>;
 
 /// One cached answer as it goes on the wire, per `?fields=` list (`integrationListVariant`):
-/// projected once, serialized once, ETag'd once, and compressed once per encoding.
+/// projected once, serialized once, ETag'd once, and compressed once per encoding, all off the
+/// async workers (lists run to hundreds of rows).
 struct ListVariant {
     raw: Bytes,
     etag: String,
-    encoded: Mutex<HashMap<&'static str, Option<Bytes>>>,
+    br: tokio::sync::OnceCell<Option<Bytes>>,
+    gzip: tokio::sync::OnceCell<Option<Bytes>>,
+    #[cfg(test)]
+    compressions: AtomicUsize,
 }
 
 impl ListVariant {
@@ -1724,18 +1742,38 @@ impl ListVariant {
         Self {
             raw,
             etag,
-            encoded: Mutex::new(HashMap::new()),
+            br: tokio::sync::OnceCell::new(),
+            gzip: tokio::sync::OnceCell::new(),
+            #[cfg(test)]
+            compressions: AtomicUsize::new(0),
         }
     }
 
-    /// The body compressed with `enc` (`None` = not smaller / failed), memoized.
-    fn encoded(&self, enc: &'static str) -> Option<Bytes> {
-        if let Some(hit) = self.encoded.lock().get(enc) {
-            return hit.clone();
-        }
-        let out = compress_body(&self.raw, enc);
-        self.encoded.lock().insert(enc, out.clone());
-        out
+    /// [`Self::build`] on the blocking pool (`None` only when that job died).
+    async fn build_blocking(body: Arc<Value>, fields: Vec<String>) -> Option<Arc<Self>> {
+        tokio::task::spawn_blocking(move || Arc::new(Self::build(&body, &fields)))
+            .await
+            .ok()
+    }
+
+    /// The body compressed with `enc` (`None` = not smaller / failed): compressed once per
+    /// encoding on the blocking pool, however many callers ask at once.
+    async fn encoded(&self, enc: &'static str) -> Option<Bytes> {
+        let cell = match enc {
+            "br" => &self.br,
+            "gzip" => &self.gzip,
+            _ => return None,
+        };
+        let raw = self.raw.clone();
+        cell.get_or_try_init(|| async move {
+            #[cfg(test)]
+            self.compressions.fetch_add(1, Ordering::SeqCst);
+            tokio::task::spawn_blocking(move || compress_body(&raw, enc)).await
+        })
+        .await
+        .ok()
+        .cloned()
+        .flatten()
     }
 }
 
@@ -1759,25 +1797,203 @@ fn compress_body(payload: &[u8], enc: &str) -> Option<Bytes> {
     (!out.is_empty() && out.len() < payload.len()).then(|| Bytes::from(out))
 }
 
+/// The item keys of a list body (`None` = no list array, so `?fields=` leaves it whole).
+fn list_item_fields(body: &Value) -> Option<BTreeSet<String>> {
+    let data = body.get("data")?.as_object()?;
+    let mut out: Option<BTreeSet<String>> = None;
+    for &arr_key in LIST_ARRAYS {
+        let Some(Value::Array(items)) = data.get(arr_key) else {
+            continue;
+        };
+        let set = out.get_or_insert_with(BTreeSet::new);
+        for m in items.iter().filter_map(Value::as_object) {
+            for k in m.keys() {
+                if !set.contains(k) {
+                    set.insert(k.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A `?fields=` list reduced to the fields the body can answer: fields no item has project to
+/// nothing, so `?fields=a,zz1` and `?fields=a,zz2` share one variant, and a body without a list
+/// array shares the whole-body variant. The projected bytes are the same as for `requested`.
+fn canonical_fields(requested: &[String], known: Option<&BTreeSet<String>>) -> Vec<String> {
+    match known {
+        Some(known) if !requested.is_empty() => requested
+            .iter()
+            .filter(|f| *f == "id" || known.contains(*f))
+            .cloned()
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+type VariantSlot = Arc<tokio::sync::OnceCell<Arc<ListVariant>>>;
+
+struct VariantRec {
+    slot: VariantSlot,
+    /// Bytes charged once built (raw plus worst-case `br` and `gzip` copies).
+    charged: usize,
+    used: u64,
+}
+
+#[derive(Default)]
+struct VariantSet {
+    recs: HashMap<String, VariantRec>,
+    bytes: usize,
+    clock: u64,
+}
+
+/// The `?fields=` variants of one cached list: at most [`READ_CACHE_MAX_VARIANTS`] and
+/// [`READ_CACHE_MAX_ENTRY_BYTES`], least recently used evicted first, and every table together
+/// at most [`READ_CACHE_MAX_TOTAL_BYTES`] (`total`, shared by the whole cache).
+struct VariantTable {
+    set: Mutex<VariantSet>,
+    total: Arc<AtomicUsize>,
+    fields: std::sync::OnceLock<Option<BTreeSet<String>>>,
+    #[cfg(test)]
+    builds: AtomicUsize,
+}
+
+impl Drop for VariantTable {
+    fn drop(&mut self) {
+        self.total
+            .fetch_sub(self.set.get_mut().bytes, Ordering::Relaxed);
+    }
+}
+
+impl VariantTable {
+    fn new(total: Arc<AtomicUsize>) -> Self {
+        Self {
+            set: Mutex::new(VariantSet::default()),
+            total,
+            fields: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            builds: AtomicUsize::new(0),
+        }
+    }
+
+    /// The once-cell of variant `key`, registered (and the variant count bounded) if missing.
+    fn slot(&self, key: &str) -> VariantSlot {
+        let mut set = self.set.lock();
+        set.clock += 1;
+        let clock = set.clock;
+        if let Some(rec) = set.recs.get_mut(key) {
+            rec.used = clock;
+            return Arc::clone(&rec.slot);
+        }
+        let slot = VariantSlot::default();
+        set.recs.insert(
+            key.to_owned(),
+            VariantRec {
+                slot: Arc::clone(&slot),
+                charged: 0,
+                used: clock,
+            },
+        );
+        while set.recs.len() > READ_CACHE_MAX_VARIANTS && self.evict_lru(&mut set, key) {}
+        slot
+    }
+
+    fn evict_lru(&self, set: &mut VariantSet, keep: &str) -> bool {
+        let Some(victim) = set
+            .recs
+            .iter()
+            .filter(|(k, _)| k.as_str() != keep)
+            .min_by_key(|(_, r)| r.used)
+            .map(|(k, _)| k.clone())
+        else {
+            return false;
+        };
+        if let Some(rec) = set.recs.remove(&victim) {
+            set.bytes -= rec.charged;
+            self.total.fetch_sub(rec.charged, Ordering::Relaxed);
+        }
+        true
+    }
+
+    /// Charge a freshly built variant once. Older variants make room first; one that still does
+    /// not fit the whole-cache budget is answered but not kept.
+    fn charge(&self, key: &str, slot: &VariantSlot, bytes: usize) {
+        let mut set = self.set.lock();
+        if !set
+            .recs
+            .get(key)
+            .is_some_and(|r| Arc::ptr_eq(&r.slot, slot) && r.charged == 0)
+        {
+            return;
+        }
+        if bytes > READ_CACHE_MAX_ENTRY_BYTES {
+            set.recs.remove(key);
+            return;
+        }
+        while (set.bytes + bytes > READ_CACHE_MAX_ENTRY_BYTES
+            || self.total.load(Ordering::Relaxed) + bytes > READ_CACHE_MAX_TOTAL_BYTES)
+            && self.evict_lru(&mut set, key)
+        {}
+        let fits = self
+            .total
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                (cur + bytes <= READ_CACHE_MAX_TOTAL_BYTES).then_some(cur + bytes)
+            })
+            .is_ok();
+        if !fits {
+            set.recs.remove(key);
+            return;
+        }
+        set.bytes += bytes;
+        if let Some(rec) = set.recs.get_mut(key) {
+            rec.charged = bytes;
+        }
+    }
+}
+
 #[derive(Clone)]
 struct CachedListEntry {
+    /// The build that produced it: a later build only replaces it with a higher `seq`.
+    seq: u64,
     at_ms: i64,
+    used: u64,
     status: StatusCode,
     body: Arc<Value>,
-    /// Wire variants by `?fields=` list, dropped with the entry.
-    variants: Arc<Mutex<HashMap<String, Arc<ListVariant>>>>,
+    /// Wire variants by canonical `?fields=` list, dropped with the entry.
+    variants: Arc<VariantTable>,
 }
 
 impl CachedListEntry {
-    fn variant(&self, fields: &[String]) -> Arc<ListVariant> {
+    /// The wire variant for `requested` fields: built once however many callers ask at once
+    /// (`None` only when the blocking build job died; the next caller builds it again).
+    async fn variant(&self, requested: &[String]) -> Option<Arc<ListVariant>> {
+        let table = &self.variants;
+        let known = table.fields.get_or_init(|| list_item_fields(&self.body));
+        let fields = canonical_fields(requested, known.as_ref());
         let key = fields.join(",");
-        if let Some(v) = self.variants.lock().get(&key) {
-            return v.clone();
-        }
-        let v = Arc::new(ListVariant::build(&self.body, fields));
-        self.variants.lock().insert(key, v.clone());
-        v
+        let slot = table.slot(&key);
+        let variant = slot
+            .get_or_try_init(|| async {
+                #[cfg(test)]
+                table.builds.fetch_add(1, Ordering::SeqCst);
+                ListVariant::build_blocking(Arc::clone(&self.body), fields)
+                    .await
+                    .ok_or(())
+            })
+            .await
+            .ok()?
+            .clone();
+        table.charge(&key, &slot, variant.raw.len().saturating_mul(3));
+        Some(variant)
     }
+}
+
+/// One registered build of a key.
+struct InflightBuild {
+    seq: u64,
+    /// Registered by `refresh=1`: only such a build answers another `refresh=1`.
+    forced: bool,
+    fut: ListLoad,
 }
 
 /// Shared copies of the integration list reads (`createIntegrationReadCache`, int-read-cache-v2):
@@ -1785,15 +2001,22 @@ impl CachedListEntry {
 /// - younger than [`READ_CACHE_STALE_MS`]: answered as is, and one background rebuild started;
 /// - older or missing: the caller waits for the rebuild, and concurrent callers share it.
 ///
-/// There is at most one build per key at a time (foreground, background and `refresh=1` alike),
-/// so N pollers never fan out into N panel builds. A build runs as its own task: a caller that
-/// gives up does not cancel it for the others, and its result still fills the cache.
+/// There is at most one build per key at a time (foreground and background alike; `refresh=1`
+/// replaces a build registered before it), so N pollers never fan out into N panel builds. A
+/// build runs as its own task under [`READ_CACHE_BUILD_MS`]: a caller that gives up does not
+/// cancel it for the others, and it unregisters itself on every exit (answer, deadline, panic).
+///
+/// Memory is bounded: [`READ_CACHE_MAX_ENTRIES`] lists (least recently used evicted, expired ones
+/// swept on every read and insert), [`READ_CACHE_MAX_INFLIGHT`] keys building at once, and the
+/// variant caps of [`VariantTable`].
 struct IntegrationReadCache {
     enabled: bool,
     generation: u64,
     entries: HashMap<String, CachedListEntry>,
-    inflight: HashMap<String, (u64, ListLoad)>,
+    inflight: HashMap<String, InflightBuild>,
     next_seq: u64,
+    clock: u64,
+    variant_bytes: Arc<AtomicUsize>,
 }
 
 impl IntegrationReadCache {
@@ -1804,6 +2027,8 @@ impl IntegrationReadCache {
             entries: HashMap::new(),
             inflight: HashMap::new(),
             next_seq: 0,
+            clock: 0,
+            variant_bytes: Arc::default(),
         }
     }
 
@@ -1819,8 +2044,24 @@ impl IntegrationReadCache {
         self.inflight.clear();
     }
 
-    /// A finished build `seq` that started at `generation`: unregister it, and publish its answer
-    /// only when it succeeded and no write cleared the cache since it started.
+    fn sweep(&mut self, now: i64) {
+        self.entries
+            .retain(|_, e| now.saturating_sub(e.at_ms) < READ_CACHE_STALE_MS);
+    }
+
+    /// The servable copy of `key` (expired copies are swept first), marked recently used.
+    fn lookup(&mut self, key: &str, now: i64) -> Option<CachedListEntry> {
+        self.sweep(now);
+        self.clock += 1;
+        let clock = self.clock;
+        let entry = self.entries.get_mut(key)?;
+        entry.used = clock;
+        Some(entry.clone())
+    }
+
+    /// A finished build `seq` that started at `generation`: publish its answer only when it
+    /// succeeded, no write cleared the cache since it started, and no later build of the key
+    /// already published.
     fn commit(
         &mut self,
         key: &str,
@@ -1830,46 +2071,96 @@ impl IntegrationReadCache {
         status: StatusCode,
         body: Arc<Value>,
     ) -> bool {
-        if self.inflight.get(key).is_some_and(|(s, _)| *s == seq) {
-            self.inflight.remove(key);
-        }
-        if !status.is_success() || self.generation != generation {
+        if !status.is_success()
+            || self.generation != generation
+            || self.entries.get(key).is_some_and(|e| e.seq >= seq)
+        {
             return false;
         }
+        self.sweep(at_ms);
+        self.clock += 1;
         self.entries.insert(
             key.to_owned(),
             CachedListEntry {
+                seq,
                 at_ms,
+                used: self.clock,
                 status,
                 body,
-                variants: Arc::default(),
+                variants: Arc::new(VariantTable::new(Arc::clone(&self.variant_bytes))),
             },
         );
+        while self.entries.len() > READ_CACHE_MAX_ENTRIES {
+            let Some(victim) = self
+                .entries
+                .iter()
+                .filter(|(k, _)| k.as_str() != key)
+                .min_by_key(|(_, e)| e.used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&victim);
+        }
         true
     }
 }
 
-/// `rebuild(key, load)`: join the key's build in flight, or start it.
+/// Unregisters build `seq` of `key` when its task ends however it ends (answer, deadline, panic
+/// unwind, runtime shutdown); a newer registration of the key is left alone.
+struct BuildRegistration {
+    cache: Arc<Mutex<IntegrationReadCache>>,
+    key: String,
+    seq: u64,
+}
+
+impl Drop for BuildRegistration {
+    fn drop(&mut self) {
+        let mut g = self.cache.lock();
+        if g.inflight.get(&self.key).is_some_and(|b| b.seq == self.seq) {
+            g.inflight.remove(&self.key);
+        }
+    }
+}
+
+/// `rebuild(key, load)`: join the key's build in flight, or start it. `forced` (`refresh=1`)
+/// joins only a build that was itself forced, so it never answers from a build registered
+/// before the refresh. `None`: [`READ_CACHE_MAX_INFLIGHT`] other keys are building.
 fn rebuild_list(
     cache: &Arc<Mutex<IntegrationReadCache>>,
     key: &str,
+    forced: bool,
     load: impl FnOnce() -> futures_util::future::BoxFuture<'static, (StatusCode, Value)>,
-) -> ListLoad {
+) -> Option<ListLoad> {
     use futures_util::FutureExt as _;
     let mut g = cache.lock();
-    if let Some((_, f)) = g.inflight.get(key) {
-        return f.clone();
+    match g.inflight.get(key) {
+        Some(b) if b.forced || !forced => return Some(b.fut.clone()),
+        Some(_) => {}
+        None if g.inflight.len() >= READ_CACHE_MAX_INFLIGHT => return None,
+        None => {}
     }
     g.next_seq = g.next_seq.wrapping_add(1);
     let (seq, generation) = (g.next_seq, g.generation);
     let fut = load();
     let (c, k) = (Arc::clone(cache), key.to_owned());
+    // Registered below before this lock is released, so the guard always finds its own entry.
     let task = tokio::spawn(async move {
-        let (status, body) = fut.await;
-        let body = Arc::new(body);
-        c.lock()
-            .commit(&k, seq, generation, now_ms(), status, body.clone());
-        (status, body)
+        let _registration = BuildRegistration {
+            cache: Arc::clone(&c),
+            key: k.clone(),
+            seq,
+        };
+        let deadline = std::time::Duration::from_millis(READ_CACHE_BUILD_MS);
+        match tokio::time::timeout(deadline, fut).await {
+            Ok((status, body)) => {
+                let body = Arc::new(body);
+                c.lock()
+                    .commit(&k, seq, generation, now_ms(), status, Arc::clone(&body));
+                (status, body)
+            }
+            Err(_) => (StatusCode::GATEWAY_TIMEOUT, Arc::new(list_timeout_body())),
+        }
     });
     let shared = async move {
         task.await.unwrap_or_else(|_| {
@@ -1881,8 +2172,19 @@ fn rebuild_list(
     }
     .boxed()
     .shared();
-    g.inflight.insert(key.to_owned(), (seq, shared.clone()));
-    shared
+    g.inflight.insert(
+        key.to_owned(),
+        InflightBuild {
+            seq,
+            forced,
+            fut: shared.clone(),
+        },
+    );
+    Some(shared)
+}
+
+fn list_timeout_body() -> Value {
+    json!({ "ok": false, "error": { "code": "upstream_timeout", "message": "列表仍在生成，请稍后重试" } })
 }
 
 fn cache_key_for(panel_path: &str, query: Option<&str>) -> String {
@@ -2676,14 +2978,16 @@ impl IntegrationRuntime {
                 // exact `?fields=...` projection, weak ETag, `If-None-Match` (304), and gzip/br
                 // renderer used by cached list GETs.
                 if method == HttpMethod::GET && CACHED_LIST_PATHS.contains(&panel_path.as_str()) {
-                    return self.render_projected_list_response(
-                        status,
-                        &body,
-                        query.as_deref(),
-                        &req_headers,
-                        Some("bypass"),
-                        None,
-                    );
+                    return self
+                        .render_projected_list_response(
+                            status,
+                            Arc::new(body),
+                            query.as_deref(),
+                            &req_headers,
+                            Some("bypass"),
+                            None,
+                        )
+                        .await;
                 }
 
                 json_response(status, &body, &req_headers, self.public_base_url.as_deref())
@@ -2705,7 +3009,7 @@ impl IntegrationRuntime {
         let key = cache_key_for(panel_path, query);
         let force = query_param(query, "refresh") == Some("1".to_owned());
         let now = now_ms();
-        let existing = self.read_cache.lock().entries.get(&key).cloned();
+        let existing = self.read_cache.lock().lookup(&key, now);
         let age_ms = existing.as_ref().map(|e| now.saturating_sub(e.at_ms));
         let load = || {
             let panel_router = self.panel_router.clone();
@@ -2732,6 +3036,7 @@ impl IntegrationRuntime {
                 });
             fut
         };
+        let wait = std::time::Duration::from_millis(READ_CACHE_WAIT_MS);
 
         if let (Some(hit), Some(age)) = (&existing, age_ms)
             && !force
@@ -2741,16 +3046,31 @@ impl IntegrationRuntime {
                 "hit"
             } else {
                 // Stale-while-revalidate: at most one background rebuild per key.
-                drop(rebuild_list(&self.read_cache, &key, load));
+                drop(rebuild_list(&self.read_cache, &key, false, load));
                 "stale"
             };
-            return self.render_list_entry(hit, query, req_headers, label, Some(age));
+            return self
+                .render_list_entry(hit, query, req_headers, label, Some(age))
+                .await;
         }
 
-        let shared = rebuild_list(&self.read_cache, &key, load);
-        let waited =
-            tokio::time::timeout(std::time::Duration::from_millis(READ_CACHE_WAIT_MS), shared)
+        let Some(shared) = rebuild_list(&self.read_cache, &key, force, load) else {
+            // Too many distinct lists building at once: this one is answered without the cache.
+            let (status, body) = tokio::time::timeout(wait, load())
+                .await
+                .unwrap_or_else(|_| (StatusCode::GATEWAY_TIMEOUT, list_timeout_body()));
+            return self
+                .render_projected_list_response(
+                    status,
+                    Arc::new(body),
+                    query,
+                    req_headers,
+                    Some("bypass"),
+                    None,
+                )
                 .await;
+        };
+        let waited = tokio::time::timeout(wait, shared).await;
         let label = if force { "bypass" } else { "miss" };
         match waited {
             Ok((status, body)) if status.is_success() => {
@@ -2762,47 +3082,44 @@ impl IntegrationRuntime {
                     .filter(|e| Arc::ptr_eq(&e.body, &body))
                     .cloned()
                     .unwrap_or_else(|| CachedListEntry {
+                        seq: 0,
                         at_ms: now_ms(),
+                        used: 0,
                         status,
                         body,
-                        variants: Arc::default(),
+                        variants: Arc::new(VariantTable::new(Arc::default())),
                     });
                 self.render_list_entry(&entry, query, req_headers, label, None)
+                    .await
             }
             outcome => {
                 // A failed or still-running build keeps the last copy until it is stale-old.
                 if let (Some(hit), Some(age)) = (&existing, age_ms)
                     && age < READ_CACHE_STALE_MS
                 {
-                    return self.render_list_entry(
-                        hit,
-                        query,
-                        req_headers,
-                        "stale-error",
-                        Some(age),
-                    );
+                    return self
+                        .render_list_entry(hit, query, req_headers, "stale-error", Some(age))
+                        .await;
                 }
                 let (status, body) = match outcome {
-                    Ok((status, body)) => (status, (*body).clone()),
-                    Err(_) => (
-                        StatusCode::GATEWAY_TIMEOUT,
-                        json!({ "ok": false, "error": { "code": "upstream_timeout", "message": "列表仍在生成，请稍后重试" } }),
-                    ),
+                    Ok(answer) => answer,
+                    Err(_) => (StatusCode::GATEWAY_TIMEOUT, Arc::new(list_timeout_body())),
                 };
                 self.render_projected_list_response(
                     status,
-                    &body,
+                    body,
                     query,
                     req_headers,
                     Some(label),
                     None,
                 )
+                .await
             }
         }
     }
 
     /// A cached list entry on the wire through its memoized `?fields=` variant.
-    fn render_list_entry(
+    async fn render_list_entry(
         &self,
         entry: &CachedListEntry,
         query: Option<&str>,
@@ -2811,16 +3128,20 @@ impl IntegrationRuntime {
         reported_age: Option<i64>,
     ) -> Response {
         if !entry.status.is_success() {
-            return self.render_projected_list_response(
-                entry.status,
-                &entry.body,
-                query,
-                req_headers,
-                Some(cache_label),
-                reported_age,
-            );
+            return self
+                .render_projected_list_response(
+                    entry.status,
+                    Arc::clone(&entry.body),
+                    query,
+                    req_headers,
+                    Some(cache_label),
+                    reported_age,
+                )
+                .await;
         }
-        let variant = entry.variant(&integration_fields_param(query));
+        let Some(variant) = entry.variant(&integration_fields_param(query)).await else {
+            return self.list_render_failed(req_headers);
+        };
         self.render_variant(
             entry.status,
             &variant,
@@ -2828,12 +3149,13 @@ impl IntegrationRuntime {
             Some(cache_label),
             reported_age,
         )
+        .await
     }
 
-    fn render_projected_list_response(
+    async fn render_projected_list_response(
         &self,
         status: StatusCode,
-        body: &Value,
+        body: Arc<Value>,
         query: Option<&str>,
         req_headers: &HeaderMap,
         cache_label: Option<&'static str>,
@@ -2841,7 +3163,7 @@ impl IntegrationRuntime {
     ) -> Response {
         if !status.is_success() {
             let mut resp =
-                json_response(status, body, req_headers, self.public_base_url.as_deref());
+                json_response(status, &body, req_headers, self.public_base_url.as_deref());
             if let Some(label) = cache_label {
                 resp.headers_mut()
                     .insert("x-integration-cache", HeaderValue::from_static(label));
@@ -2849,11 +3171,26 @@ impl IntegrationRuntime {
             return resp;
         }
         // Apply `?fields=...` projection, compute weak ETag, honor `If-None-Match` -> 304, compress >1KB.
-        let variant = ListVariant::build(body, &integration_fields_param(query));
+        let Some(variant) =
+            ListVariant::build_blocking(body, integration_fields_param(query)).await
+        else {
+            return self.list_render_failed(req_headers);
+        };
         self.render_variant(status, &variant, req_headers, cache_label, reported_age)
+            .await
     }
 
-    fn render_variant(
+    /// The projection or serialization job of a list answer died.
+    fn list_render_failed(&self, req_headers: &HeaderMap) -> Response {
+        json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &json!({ "ok": false, "error": { "code": "request_failed", "message": "Request failed" } }),
+            req_headers,
+            self.public_base_url.as_deref(),
+        )
+    }
+
+    async fn render_variant(
         &self,
         status: StatusCode,
         variant: &ListVariant,
@@ -2875,7 +3212,7 @@ impl IntegrationRuntime {
                     .get(header::ACCEPT_ENCODING)
                     .and_then(|v| v.to_str().ok());
                 if let Some(enc @ ("br" | "gzip")) = negotiate_encoding(ae)
-                    && let Some(out) = variant.encoded(enc)
+                    && let Some(out) = variant.encoded(enc).await
                 {
                     payload = out;
                     content_encoding = Some(enc);
@@ -3287,7 +3624,6 @@ mod tests {
     /// not cancel it; and a write (`clear`) during a build keeps that older answer out of the cache.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn int_read_cache_v2_single_flight_collapses_concurrent_builds() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
         let cache = Arc::new(Mutex::new(IntegrationReadCache::new(true)));
         let builds = Arc::new(AtomicUsize::new(0));
         let key = cache_key_for("/api/panel/gemini", Some("fields=id,status"));
@@ -3313,7 +3649,7 @@ mod tests {
             let (c, b, k) = (cache.clone(), builds.clone(), key.clone());
             let load = make(b);
             joins.push(tokio::spawn(async move {
-                let f = rebuild_list(&c, &k, load);
+                let f = rebuild_list(&c, &k, false, load).expect("registered");
                 if i % 8 == 0 {
                     // A caller that gives up early (client timeout / disconnect).
                     let _ = tokio::time::timeout(std::time::Duration::from_millis(5), f).await;
@@ -3347,7 +3683,7 @@ mod tests {
 
         // A write while a build runs: the (older) answer must not be published.
         let slow = make(builds.clone());
-        let f = rebuild_list(&cache, &key, slow);
+        let f = rebuild_list(&cache, &key, false, slow).expect("registered");
         cache.lock().clear();
         let (st, _) = f.await;
         assert_eq!(st, StatusCode::OK);
@@ -3358,33 +3694,323 @@ mod tests {
         assert_eq!(builds.load(Ordering::SeqCst), 2);
     }
 
-    #[test]
-    fn int_read_cache_v2_variant_is_projected_and_compressed_once() {
-        let mut envs = Vec::new();
-        for i in 0..126 {
-            envs.push(
-                json!({ "id": format!("gemini-{i}"), "status": "ready", "blob": "x".repeat(400) }),
-            );
-        }
-        let entry = CachedListEntry {
+    fn test_entry(body: Value) -> CachedListEntry {
+        CachedListEntry {
+            seq: 1,
             at_ms: 0,
+            used: 0,
             status: StatusCode::OK,
-            body: Arc::new(json!({ "ok": true, "data": { "environments": envs } })),
-            variants: Arc::default(),
-        };
+            body: Arc::new(body),
+            variants: Arc::new(VariantTable::new(Arc::default())),
+        }
+    }
+
+    fn big_env_list(n: usize) -> Value {
+        let envs: Vec<Value> = (0..n)
+            .map(|i| json!({ "id": format!("gemini-{i}"), "status": "ready", "blob": "x".repeat(400) }))
+            .collect();
+        json!({ "ok": true, "data": { "environments": envs } })
+    }
+
+    #[tokio::test]
+    async fn int_read_cache_v2_variant_is_projected_and_compressed_once() {
+        let entry = test_entry(big_env_list(126));
         let fields = integration_fields_param(Some("fields=status"));
-        let a = entry.variant(&fields);
-        let b = entry.variant(&fields);
+        let a = entry.variant(&fields).await.unwrap();
+        let b = entry.variant(&fields).await.unwrap();
         assert!(Arc::ptr_eq(&a, &b), "one projection per ?fields= list");
-        let full = entry.variant(&[]);
+        let full = entry.variant(&[]).await.unwrap();
         assert!(
             a.raw.len() * 10 < full.raw.len(),
             "projection drops the unrequested fields"
         );
-        let gz1 = full.encoded("gzip").expect("gzip smaller");
-        let gz2 = full.encoded("gzip").expect("memoized");
+        let gz1 = full.encoded("gzip").await.expect("gzip smaller");
+        let gz2 = full.encoded("gzip").await.expect("memoized");
         assert_eq!(gz1.as_ptr(), gz2.as_ptr(), "compressed once per encoding");
-        assert!(full.encoded("br").is_some());
+        assert!(full.encoded("br").await.is_some());
+    }
+
+    /// R25 P2-1: synchronized cold callers of one `?fields=` variant (and of one encoding) on a
+    /// multi-thread runtime project, serialize and compress exactly once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn r25_p2_1_concurrent_cold_callers_build_each_variant_and_encoding_once() {
+        let entry = test_entry(big_env_list(400));
+        let start = Arc::new(tokio::sync::Barrier::new(32));
+        let mut joins = Vec::new();
+        for i in 0..32 {
+            let (e, start) = (entry.clone(), Arc::clone(&start));
+            joins.push(tokio::spawn(async move {
+                start.wait().await;
+                // Same canonical variant: `zz_*` are unknown, so they project to nothing.
+                let q = format!("fields=status,zz_{i}");
+                let v = e
+                    .variant(&integration_fields_param(Some(&q)))
+                    .await
+                    .unwrap();
+                let gz = v.encoded("gzip").await.expect("gzip smaller");
+                (v, gz)
+            }));
+        }
+        let mut outs = Vec::new();
+        for j in joins {
+            outs.push(j.await.unwrap());
+        }
+        assert_eq!(
+            entry.variants.builds.load(Ordering::SeqCst),
+            1,
+            "32 cold callers => exactly 1 projection"
+        );
+        let (v0, gz0) = &outs[0];
+        assert_eq!(v0.compressions.load(Ordering::SeqCst), 1, "1 gzip pass");
+        for (v, gz) in &outs {
+            assert!(Arc::ptr_eq(v, v0));
+            assert_eq!(gz.as_ptr(), gz0.as_ptr());
+        }
+        assert_eq!(entry.variants.set.lock().recs.len(), 1);
+    }
+
+    /// R25 P1-3: `?fields=` is canonicalized against the fields the list has, variants are capped
+    /// per list, and arbitrary query pairs cannot grow the cache past its entry cap; expired lists
+    /// are swept.
+    #[tokio::test]
+    async fn r25_p1_3_thousand_distinct_queries_and_field_sets_stay_bounded() {
+        let known = Some(BTreeSet::from(["id".to_owned(), "status".to_owned()]));
+        assert_eq!(
+            canonical_fields(
+                &integration_fields_param(Some("fields=status,nope")),
+                known.as_ref()
+            ),
+            vec!["id".to_owned(), "status".to_owned()],
+            "unknown fields canonicalize away"
+        );
+        assert!(canonical_fields(&["id".to_owned()], None).is_empty());
+
+        let entry = test_entry(big_env_list(20));
+        for i in 0..1000 {
+            let q = format!("fields=status,zz{i}");
+            entry
+                .variant(&integration_fields_param(Some(&q)))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            entry.variants.builds.load(Ordering::SeqCst),
+            1,
+            "1,000 unknown-field combos share one variant"
+        );
+        // Distinct real field sets: count-capped (LRU).
+        let entry = test_entry(json!({ "ok": true, "data": { "items": (0..40).map(|i| {
+            let mut m = Map::new();
+            for k in 0..12 { m.insert(format!("f{k}"), json!(i)); }
+            m.insert("id".into(), json!(i));
+            Value::Object(m)
+        }).collect::<Vec<_>>() } }));
+        for mask in 1u32..1000 {
+            let fs: Vec<String> = (0..12)
+                .filter(|k| mask & (1 << k) != 0)
+                .map(|k| format!("f{k}"))
+                .collect();
+            let q = format!("fields={}", fs.join(","));
+            entry
+                .variant(&integration_fields_param(Some(&q)))
+                .await
+                .unwrap();
+        }
+        let set = entry.variants.set.lock();
+        assert!(
+            set.recs.len() <= READ_CACHE_MAX_VARIANTS,
+            "{}",
+            set.recs.len()
+        );
+        assert!(set.bytes <= READ_CACHE_MAX_ENTRY_BYTES);
+        assert_eq!(
+            entry.variants.total.load(Ordering::Relaxed),
+            set.bytes,
+            "the shared byte budget follows evictions"
+        );
+        drop(set);
+
+        // Distinct query pairs: entry count capped (LRU), expired lists swept.
+        let mut cache = IntegrationReadCache::new(true);
+        let now = now_ms();
+        for i in 0..1000u64 {
+            let key = cache_key_for("/api/panel/vms", Some(&format!("x={i}")));
+            let body = Arc::new(json!({ "ok": true, "data": { "vms": [] } }));
+            assert!(cache.commit(&key, i + 1, 0, now, StatusCode::OK, body));
+            assert!(cache.entries.len() <= READ_CACHE_MAX_ENTRIES);
+        }
+        assert_eq!(cache.entries.len(), READ_CACHE_MAX_ENTRIES);
+        assert!(
+            cache
+                .lookup(&cache_key_for("/api/panel/vms", Some("x=999")), now)
+                .is_some(),
+            "the most recent list survives"
+        );
+        assert!(
+            cache.lookup("/api/panel/vms?x=0", now).is_none(),
+            "LRU evicted"
+        );
+        assert!(
+            cache
+                .lookup("/api/panel/vms?x=999", now + READ_CACHE_STALE_MS)
+                .is_none()
+        );
+        assert!(cache.entries.is_empty(), "expired lists are swept on read");
+    }
+
+    /// R25 P1-3: a variant larger than one list's byte budget is answered but not kept.
+    #[tokio::test]
+    async fn r25_p1_3_oversized_variant_is_served_but_not_retained() {
+        let entry = test_entry(big_env_list(15_000));
+        let v = entry.variant(&[]).await.unwrap();
+        assert!(v.raw.len() * 3 > READ_CACHE_MAX_ENTRY_BYTES);
+        let set = entry.variants.set.lock();
+        assert!(set.recs.is_empty());
+        assert_eq!(set.bytes, 0);
+        assert_eq!(entry.variants.total.load(Ordering::Relaxed), 0);
+    }
+
+    fn ok_list(tag: &str) -> (StatusCode, Value) {
+        (
+            StatusCode::OK,
+            json!({ "ok": true, "data": { "vms": [ { "id": tag } ] } }),
+        )
+    }
+
+    /// R25 P1-2: a build that panics unregisters itself on unwind; the next caller rebuilds.
+    #[tokio::test]
+    async fn r25_p1_2_panicking_build_unregisters_and_the_retry_succeeds() {
+        let cache = Arc::new(Mutex::new(IntegrationReadCache::new(true)));
+        let key = "/api/panel/vms".to_owned();
+        let boom = || -> futures_util::future::BoxFuture<'static, (StatusCode, Value)> {
+            Box::pin(async { panic!("builder panicked") })
+        };
+        let (st, _) = rebuild_list(&cache, &key, false, boom).unwrap().await;
+        assert_eq!(st, StatusCode::BAD_GATEWAY);
+        assert!(
+            cache.lock().inflight.is_empty(),
+            "panicked build unregistered"
+        );
+        let ok = || -> futures_util::future::BoxFuture<'static, (StatusCode, Value)> {
+            Box::pin(async { ok_list("v2") })
+        };
+        let (st, body) = rebuild_list(&cache, &key, false, ok).unwrap().await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body["data"]["vms"][0]["id"], "v2");
+        assert!(cache.lock().entries.contains_key(&key));
+    }
+
+    /// R25 P1-2: a hung build is bounded by its own deadline (not only its waiters'), drops the
+    /// delegated future, unregisters, and the retry succeeds.
+    #[tokio::test(start_paused = true)]
+    async fn r25_p1_2_hung_build_times_out_internally_and_the_retry_succeeds() {
+        struct Dropped(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let cache = Arc::new(Mutex::new(IntegrationReadCache::new(true)));
+        let key = "/api/panel/gemini".to_owned();
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let d = Arc::clone(&dropped);
+        let hang = move || -> futures_util::future::BoxFuture<'static, (StatusCode, Value)> {
+            Box::pin(async move {
+                let _held = Dropped(d);
+                std::future::pending::<()>().await;
+                unreachable!()
+            })
+        };
+        // The only waiter gives up early; nobody else ever polls the shared future.
+        let f = rebuild_list(&cache, &key, false, hang).unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(10), f)
+                .await
+                .is_err()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(
+            READ_CACHE_BUILD_MS + 1_000,
+        ))
+        .await;
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "the hung delegated build was dropped"
+        );
+        assert!(cache.lock().inflight.is_empty(), "hung build unregistered");
+        let ok = || -> futures_util::future::BoxFuture<'static, (StatusCode, Value)> {
+            Box::pin(async { ok_list("fresh") })
+        };
+        let (st, body) = rebuild_list(&cache, &key, false, ok).unwrap().await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body["data"]["vms"][0]["id"], "fresh");
+    }
+
+    /// R25 P1-2: `refresh=1` never joins a build registered before it, a late pre-refresh build
+    /// cannot overwrite the refreshed copy, and concurrent refreshes share one build.
+    #[tokio::test(start_paused = true)]
+    async fn r25_p1_2_refresh_does_not_join_or_get_overwritten_by_a_pre_refresh_build() {
+        use std::sync::atomic::AtomicUsize;
+        let cache = Arc::new(Mutex::new(IntegrationReadCache::new(true)));
+        let key = "/api/panel/vms".to_owned();
+        let builds = Arc::new(AtomicUsize::new(0));
+        let slow = |tag: &'static str, ms: u64, builds: Arc<AtomicUsize>| {
+            move || -> futures_util::future::BoxFuture<'static, (StatusCode, Value)> {
+                Box::pin(async move {
+                    builds.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                    ok_list(tag)
+                })
+            }
+        };
+        let old = rebuild_list(&cache, &key, false, slow("old", 5_000, builds.clone())).unwrap();
+        let old_task = tokio::spawn(old);
+        tokio::task::yield_now().await;
+        let r1 = rebuild_list(&cache, &key, true, slow("new", 100, builds.clone())).unwrap();
+        let r2 = rebuild_list(&cache, &key, true, slow("dup", 100, builds.clone())).unwrap();
+        let plain = rebuild_list(&cache, &key, false, slow("dup", 100, builds.clone())).unwrap();
+        assert!(r1.ptr_eq(&r2), "concurrent refreshes coalesce");
+        assert!(r1.ptr_eq(&plain), "a plain read joins the refresh");
+        let (_, body) = r1.await;
+        assert_eq!(
+            body["data"]["vms"][0]["id"], "new",
+            "refresh=1 is not the old build"
+        );
+        let (_, late) = old_task.await.unwrap();
+        assert_eq!(late["data"]["vms"][0]["id"], "old");
+        assert_eq!(builds.load(Ordering::SeqCst), 2);
+        let now = now_ms();
+        let kept = cache.lock().lookup(&key, now).unwrap();
+        assert_eq!(
+            kept.body["data"]["vms"][0]["id"], "new",
+            "the late pre-refresh build must not overwrite the refreshed copy"
+        );
+        assert!(cache.lock().inflight.is_empty());
+    }
+
+    /// R25 P1-3: at most [`READ_CACHE_MAX_INFLIGHT`] distinct keys build at once.
+    #[tokio::test(start_paused = true)]
+    async fn r25_p1_3_concurrent_distinct_loads_are_capped() {
+        let cache = Arc::new(Mutex::new(IntegrationReadCache::new(true)));
+        let mut held = Vec::new();
+        for i in 0..READ_CACHE_MAX_INFLIGHT + 5 {
+            let key = format!("/api/panel/vms?x={i}");
+            let wait = || -> futures_util::future::BoxFuture<'static, (StatusCode, Value)> {
+                Box::pin(async {
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    ok_list("x")
+                })
+            };
+            match rebuild_list(&cache, &key, false, wait) {
+                Some(f) => held.push(f),
+                None => assert!(i >= READ_CACHE_MAX_INFLIGHT),
+            }
+        }
+        assert_eq!(held.len(), READ_CACHE_MAX_INFLIGHT);
+        assert_eq!(cache.lock().inflight.len(), READ_CACHE_MAX_INFLIGHT);
+        for f in held {
+            f.await;
+        }
+        assert!(cache.lock().inflight.is_empty());
     }
 
     #[tokio::test]
