@@ -1056,7 +1056,6 @@ export function VmStatsDialog({
   if (!vm) return null
   return (
     <VmDialog
-      trackWrites
       vm={vm}
       open
       expanded

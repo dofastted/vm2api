@@ -5,8 +5,13 @@ import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { Textarea } from '@/components/ui/textarea'
-import { vmCredentialQueryOptions, vmQueryOptions } from '@/features/vm/queries'
 import {
+  type SlotAccount,
+  vmCredentialQueryOptions,
+  vmQueryOptions,
+} from '@/features/vm/queries'
+import {
+  exportBaseline,
   useJsonDraft,
   type JsonDrafts,
   editorReturnFocus,
@@ -46,7 +51,7 @@ export default function CredentialBody({
   open: boolean
   onOpenChange: (open: boolean) => void
   drafts: JsonDrafts
-  account: string
+  account: SlotAccount
 }) {
   const qc = useQueryClient()
   const [visible, setVisible] = useState(false)
@@ -57,10 +62,10 @@ export default function CredentialBody({
   } | null>(null)
   const [parseError, setParseError] = useState('')
 
-  const cred = useQuery(vmCredentialQueryOptions(vmId, open, account))
+  const cred = useQuery(vmCredentialQueryOptions(vmId, open, account.key))
 
   const source = JSON.stringify(cred.data?.export ?? cred.data, null, 2) ?? ''
-  const baseline = JSON.stringify(cred.data)
+  const baseline = exportBaseline(cred.data, 'credential')
   const { text, expired, setDraft } = useJsonDraft(
     drafts,
     vmId,
@@ -81,7 +86,7 @@ export default function CredentialBody({
       toast.success('凭证已写入。此接口不会触发官方初装')
       qc.invalidateQueries({ queryKey: vmQueryOptions(vmId).queryKey })
       qc.removeQueries({
-        queryKey: vmCredentialQueryOptions(vmId, true, account).queryKey,
+        queryKey: vmCredentialQueryOptions(vmId, true, account.key).queryKey,
       })
     },
     // never echo the payload back — only the server's own message
@@ -98,6 +103,7 @@ export default function CredentialBody({
     }
     setParseError('')
     save.reset()
+    if (baseline === undefined) return
     setConfirm({
       returnFocusRef: editorReturnFocus(event.currentTarget),
       value: parsed,

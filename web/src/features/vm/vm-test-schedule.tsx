@@ -237,12 +237,14 @@ export function VmTestSchedule({
   clockIcon,
   saveIcon,
   active = true,
+  onPendingChange,
 }: {
   vm: Vm
   models: { id: string }[]
   clockIcon?: React.ReactNode
   saveIcon?: React.ReactNode
   active?: boolean
+  onPendingChange?: (pending: boolean) => void
 }) {
   const codex = isCodexVm(vm)
   const qc = useQueryClient()
@@ -489,6 +491,11 @@ export function VmTestSchedule({
     remove.isPending ||
     saveDefault.isPending ||
     syncSchedule.isPending
+  useEffect(() => {
+    if (!busy || !onPendingChange) return
+    onPendingChange(true)
+    return () => onPendingChange(false)
+  }, [busy, onPendingChange])
 
   const invalid = !!confirmKind && confirmation !== version
   useEffect(() => {

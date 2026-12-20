@@ -7,6 +7,7 @@ import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import type { SlashCommand } from '@/components/ws-terminal-lazy'
 import { useVmWrite } from './use-vm-write'
+import { VmDialogPending } from './vm-dialog-actions'
 import type { shellBindings } from './vm-shell-bindings'
 
 const RED = '\x1b[31m'
@@ -135,7 +136,7 @@ export function VmShellCard({
   )
 
   // 票据由共享终端发起。只观察本次请求，避免回调变化触发重连。
-  const { mutate: trackTicket } = useMutation({
+  const { mutate: trackTicket, isPending: ticketPending } = useMutation({
     meta: { vmWrite: id },
     mutationFn: (ticket: Promise<void>) => ticket,
   })
@@ -227,6 +228,7 @@ export function VmShellCard({
 
   return (
     <Card className='min-w-0 overflow-hidden'>
+      <VmDialogPending pending={ticketPending || command.isPending} />
       <CardHeader className='flex flex-row items-center justify-between space-y-0 pb-2'>
         <CardTitle className='text-sm'>终端</CardTitle>
         {open ? (

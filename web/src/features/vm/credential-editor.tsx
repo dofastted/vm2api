@@ -69,7 +69,7 @@ export function CredentialDialog({
       onOpenChange={onOpenChange}
     >
       <CredentialBody
-        key={account}
+        key={account.key}
         vm={vm}
         vmId={vmId}
         account={account}

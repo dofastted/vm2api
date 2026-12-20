@@ -1,4 +1,4 @@
-import { lazy, Suspense, type RefObject } from 'react'
+import { lazy, Suspense, useState, type RefObject } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import type {
   Vm,
@@ -13,6 +13,7 @@ import { isActiveVmPointer } from './active-vm'
 import { NodeChip } from './node-chip'
 import { useSessionPanel } from './use-session-panel'
 import { VmDialog } from './vm-dialog'
+import { VmDialogPending } from './vm-dialog-actions'
 import { shellBindings } from './vm-shell-bindings'
 
 const CragLicenseEditor = lazy(() =>
@@ -67,6 +68,7 @@ export function DetailHeavyDialogs(props: {
   seedUploadError?: string | null
   onSaveSeed: (next: Record<string, unknown>) => Promise<unknown>
   savingSeed: boolean
+  savingOps: boolean
   savingTimezone: boolean
   onTimezoneSave: (timezone: string) => void
   onTimezoneFollowProxy: () => void
@@ -107,10 +109,15 @@ export function DetailHeavyDialogs(props: {
   } = props
 
   const remote = isRemoteVm(vm)
+  const [desktopPending, setDesktopPending] = useState(false)
   const desktop = useSessionPanel(
     desktopSupported ? (
       <Suspense fallback={<p role='status'>正在加载浏览器桌面…</p>}>
-        <VmDesktopCard vm={vm} active={modal === 'desktop'} />
+        <VmDesktopCard
+          vm={vm}
+          active={modal === 'desktop'}
+          onPendingChange={setDesktopPending}
+        />
       </Suspense>
     ) : null
   )
@@ -132,7 +139,6 @@ export function DetailHeavyDialogs(props: {
   return (
     <>
       <VmDialog
-        trackWrites
         vm={vm}
         expanded
         open={modal === 'ops'}
@@ -141,6 +147,7 @@ export function DetailHeavyDialogs(props: {
         title='运行维护'
         returnFocusRef={returnFocusRef}
       >
+        <VmDialogPending pending={props.savingOps || savingTimezone} />
         <VmMaintenance
           VmDialog={VmDialog}
           vm={vm}
@@ -159,7 +166,6 @@ export function DetailHeavyDialogs(props: {
       </VmDialog>
 
       <VmDialog
-        trackWrites
         vm={vm}
         expanded
         open={modal === 'seed'}
@@ -168,6 +174,7 @@ export function DetailHeavyDialogs(props: {
         title='初始化配置'
         returnFocusRef={returnFocusRef}
       >
+        <VmDialogPending pending={savingSeed} />
         {seed ? (
           <SeedPolicyCard
             vmId={vm.id}
@@ -194,7 +201,6 @@ export function DetailHeavyDialogs(props: {
       </VmDialog>
 
       <VmDialog
-        trackWrites
         vm={vm}
         expanded
         keepAlive
@@ -213,7 +219,6 @@ export function DetailHeavyDialogs(props: {
       </VmDialog>
 
       <VmDialog
-        trackWrites
         vm={vm}
         expanded
         open={modal === 'desktop'}
@@ -232,12 +237,12 @@ export function DetailHeavyDialogs(props: {
             返回重新授权
           </Button>
         ) : null}
+        <VmDialogPending pending={desktopPending} />
         {desktop.outlet}
       </VmDialog>
       {desktop.panel}
 
       <VmDialog
-        trackWrites
         vm={vm}
         expanded
         open={modal === 'shell'}

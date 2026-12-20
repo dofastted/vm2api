@@ -161,7 +161,7 @@ import { probeOutcome, type ProbeCheck } from '@/features/vm/probe-status'
 import { proxyHealthOf } from '@/features/vm/proxy-health'
 import {
   vmQueryOptions,
-  slotAccount,
+  useSlotAccount,
   vmSeedQueryOptions,
   vmSeedUploadLogQueryOptions,
   vmsListQueryOptions,
@@ -234,6 +234,7 @@ function postVm<T = unknown>(id: string, path: string, body?: unknown) {
 }
 
 type VmJob = {
+  modal?: VmDetailModalKind | null
   key: string
   run: () => Promise<unknown>
   done?: (data: unknown) => void
@@ -403,7 +404,7 @@ export function VmDetailBody({
   const busy = (key: string) => pendingKeys.includes(key)
   const runJob = (j: VmJob): Promise<boolean> => {
     if (busy(j.key)) return Promise.resolve(false)
-    return job.mutateAsync(j).then(
+    return job.mutateAsync({ ...j, modal }).then(
       () => true,
       () => false
     )
@@ -560,7 +561,7 @@ export function VmDetailBody({
   })
 
   const [confirmReset, setConfirmReset] = useBoundConfirm(
-    slotAccount(vm),
+    useSlotAccount(vm).key,
     resetVm.isPending
   )
   const pool = proxies.data?.proxies || []
@@ -1599,7 +1600,6 @@ export function VmDetailBody({
 
         {/* 统计弹窗 & 更多弹窗（常驻 Dialog 外壳以便关闭时平滑还原焦点） */}
         <VmDialog
-          trackWrites
           vm={vm}
           open={modal === 'stats'}
           expanded
@@ -1633,6 +1633,7 @@ export function VmDetailBody({
             }
             onSaveSeed={(next) => saveSeed.mutateAsync(next)}
             savingSeed={saveSeed.isPending}
+            savingOps={job.isPending && job.variables?.modal === 'ops'}
             savingTimezone={saveTimezone.isPending}
             onTimezoneSave={(timezone) => saveTimezone.mutate({ timezone })}
             onTimezoneFollowProxy={() =>
@@ -1678,6 +1679,7 @@ export function VmDetailBody({
           aggregate={data.credential_aggregate ?? vm.credential_aggregate}
           history={data.credential_history ?? vm.credential_history}
           savingName={saveName.isPending}
+          savingProxy={job.isPending && job.variables?.modal === 'proxy'}
           onSaveName={(name) => saveName.mutate(name)}
           onAction={act}
           busy={busy}

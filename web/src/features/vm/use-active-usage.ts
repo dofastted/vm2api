@@ -11,13 +11,13 @@ import {
 import {
   vmQueryOptions,
   vmsListQueryOptions,
-  slotAccount,
+  useSlotAccount,
   receiptId,
 } from './queries'
 
 export function useActiveUsage(vm: Vm, refreshAll?: () => Promise<void>) {
   const qc = useQueryClient()
-  const account = JSON.stringify(slotAccount(vm))
+  const account = useSlotAccount(vm).key
   const [conflict, setConflict] = useState<{
     account: string
     result: ActiveUsageQueryResult
@@ -36,7 +36,7 @@ export function useActiveUsage(vm: Vm, refreshAll?: () => Promise<void>) {
   const mutationKey = ['active-usage', vm.id]
   const query = useMutation({
     mutationKey,
-    meta: { vmWrite: refreshAll ? true : vm.id },
+    meta: { vmWrite: vm.id },
     onMutate: () => account,
     mutationFn: (opts?: { forceReconcile?: boolean }) =>
       api<ActiveUsageQueryResult>(

@@ -23,7 +23,6 @@ import { clearVmRestriction } from '@/features/vm/clear-restriction'
 import {
   vmQueryOptions,
   vmsListQueryOptions,
-  slotAccount,
   receiptId,
 } from '@/features/vm/queries'
 import { SubscriptionExpiryDialog } from '@/features/vm/subscription-expiry-dialog'
@@ -475,7 +474,7 @@ export function VmActionsProvider({
   useEffect(() => {
     for (const id of drafts.keys()) {
       const vm = items?.find((item) => item.id === id)
-      expireSlotDraft(drafts, id, vm && JSON.stringify(slotAccount(vm)))
+      expireSlotDraft(drafts, id, vm)
     }
   }, [items, drafts])
   const current = byId(target?.id ?? null)
@@ -515,7 +514,6 @@ export function VmActionsProvider({
       )}
       {statsVm && (
         <VmDialog
-          trackWrites
           vm={statsVm}
           expanded
           open

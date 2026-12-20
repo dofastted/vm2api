@@ -1,7 +1,6 @@
 import {
   Suspense,
   useCallback,
-  useContext,
   useLayoutEffect,
   useRef,
   useState,
@@ -22,7 +21,6 @@ import {
 import { SlotIdentity } from '@/components/platform-chip'
 import { keepFocusOnDisable, restoreDialogFocus } from './dialog-focus'
 import { useSessionPanel } from './use-session-panel'
-import { VmWritesContext } from './vm-confirm-dialog'
 import { VmDialogContext } from './vm-dialog-actions'
 
 export type VmDialogProps = {
@@ -48,7 +46,6 @@ export function VmDialog({
   blocked,
   wide,
   expanded,
-  trackWrites,
 }: Omit<VmDialogProps, 'vm'> &
   (
     { vm: Vm; description?: never } | { vm?: undefined; description: ReactNode }
@@ -63,13 +60,9 @@ export function VmDialog({
     blocked?: boolean
     wide?: boolean
     expanded?: boolean
-    trackWrites?: boolean
   }) {
   const [actions, setActions] = useState<HTMLDivElement | null>(null)
-  const [submitting, setPending] = useState(false)
-  const writes = useContext(VmWritesContext)
-  const pending =
-    submitting || Boolean(trackWrites && vm && writes.includes(vm.id))
+  const [pending, setPending] = useState(false)
   const content = useRef<HTMLDivElement>(null)
   const close = useRef<HTMLButtonElement>(null)
   const attachContent = useCallback((dialog: HTMLDivElement | null) => {
@@ -172,7 +165,7 @@ export function VmDialog({
           >
             {keepAlive ? session.outlet : body}
           </div>
-          <DialogFooter className='max-h-[40dvh] shrink-0 flex-row flex-wrap items-center justify-end overflow-y-auto border-t p-4 pb-[max(1rem,env(safe-area-inset-bottom))] sm:px-6'>
+          <DialogFooter className='shrink-0 flex-row flex-wrap items-center justify-end border-t p-4 pb-[max(1rem,env(safe-area-inset-bottom))] sm:px-6'>
             <Button
               ref={close}
               variant='outline'

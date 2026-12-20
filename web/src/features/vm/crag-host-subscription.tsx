@@ -19,6 +19,7 @@ import {
   vmCragLicenseQueryOptions,
   type CragHostStatus,
 } from './queries'
+import { VmDialogPending } from './vm-dialog-actions'
 
 const root = '/api/panel/crag-subscription'
 
@@ -47,19 +48,28 @@ export function CragHostSubscription({
   const [notice, setNotice] = useState<{ text: string; error?: boolean }>()
   const status = host.data
   const pending = status?.state === 'sync_pending'
+  // 订阅状态变化需要重新确认，但迁移表单只在宿主变化时重置。
+  const lastHost = useRef<{ key?: string; uuid?: string }>({})
+  const uuid = status?.device_uuid
+  const hostKey =
+    status?.host_id ||
+    (uuid && uuid !== lastHost.current.uuid ? uuid : lastHost.current.key)
+  useEffect(() => {
+    lastHost.current = {
+      key: hostKey,
+      uuid:
+        uuid ||
+        (lastHost.current.key === hostKey ? lastHost.current.uuid : undefined),
+    }
+  }, [hostKey, uuid])
   const identity = JSON.stringify([
-    status?.host_id,
-    status?.device_uuid,
+    hostKey,
     status?.credential_recovery,
     status?.state,
     status?.expires_at,
   ])
   const [resultHost, setResultHost] = useState<string>()
-  const report = (
-    action: Action,
-    success: boolean,
-    hostId = status?.host_id
-  ) => {
+  const report = (action: Action, success: boolean, hostId?: string) => {
     if (slotDialog)
       toast[success ? 'success' : 'error'](
         `${hostId || vmId} · ${operations[action]}${success ? '成功' : '失败'}（槽位 ${vmId}）`
@@ -73,6 +83,7 @@ export function CragHostSubscription({
       payload,
     }: {
       action: Action
+      origin?: string
       payload?: Record<string, unknown>
     }) => {
       if (action === 'bind') {
@@ -86,7 +97,7 @@ export function CragHostSubscription({
         setNotice({
           text: '本槽已绑定，开始运行调度后计入使用中的槽位。如内核尚未加载授权，请重启本槽。',
         })
-        return result.host_id ?? status?.host_id
+        return result.host_id
       } else if (action === 'migrate') {
         const result = await api<{
           migrated_vouchers: number
@@ -131,14 +142,14 @@ export function CragHostSubscription({
         return next.host_id
       }
     },
-    onSuccess: (hostId, { action }) => {
+    onSuccess: (hostId, { action, origin }) => {
       setRebuild(null)
-      setResultHost(hostId ?? status?.host_id)
-      report(action, true, hostId)
+      setResultHost(hostId ?? origin)
+      report(action, true, hostId ?? origin)
     },
-    onError: (error, { action }) => {
-      setResultHost(status?.host_id)
-      report(action, false)
+    onError: (error, { action, origin }) => {
+      setResultHost(origin)
+      report(action, false, origin)
       setNotice({
         text:
           (isApiError(error) &&
@@ -174,7 +185,11 @@ export function CragHostSubscription({
     setNotice(undefined)
     setResultHost(undefined)
     try {
-      await mutation.mutateAsync({ action, payload })
+      await mutation.mutateAsync({
+        action,
+        payload,
+        origin: slotDialog ? hostKey : status?.host_id,
+      })
       return true
     } catch {
       // 具体错误由 mutation 的 onError 映射并显示。
@@ -190,6 +205,7 @@ export function CragHostSubscription({
       aria-labelledby={`${id}-heading`}
       aria-busy={busy}
     >
+      <VmDialogPending pending={slotDialog && mutation.isPending} />
       <div className='flex flex-wrap items-center justify-between gap-2'>
         <h4 id={`${id}-heading`} className='text-sm font-medium'>
           宿主订阅（按槽位计）
@@ -235,7 +251,9 @@ export function CragHostSubscription({
           读取失败。请刷新订阅后重试。
         </p>
       ) : null}
-      {notice && (!resultHost || resultHost === status?.host_id) ? (
+      {notice &&
+      (!resultHost ||
+        resultHost === (slotDialog ? hostKey : status?.host_id)) ? (
         <p
           role={notice.error ? 'alert' : 'status'}
           className={notice.error ? 'text-sm text-destructive' : 'text-sm'}
@@ -266,7 +284,8 @@ export function CragHostSubscription({
         </ConfirmDialog>
       )}
       <CragDeviceIdentity
-        key={slotDialog ? identity : undefined}
+        key={slotDialog ? hostKey : undefined}
+        confirmationVersion={slotDialog ? identity : undefined}
         slotDialog={slotDialog}
         error={notice?.error ? notice.text : undefined}
         onStart={() => setNotice(undefined)}

@@ -1,3 +1,4 @@
+import { useEffect, useRef } from 'react'
 import { queryOptions } from '@tanstack/react-query'
 import type {
   OfficialCcBootstrapPayload,
@@ -332,13 +333,52 @@ export function vmSeedUploadLogQueryOptions(id: string) {
   })
 }
 
-export function slotAccount(vm: Vm) {
-  return [
-    vm.id,
-    vm.account_uuid,
-    vm.credential_lifecycle?.credential_key,
-    vm.email,
-  ]
+export type SlotAccount = {
+  id: string
+  uuid?: string
+  credential?: string
+  key: string
+}
+
+// 轮询可暂缺账号字段。保留同槽最后一次看到的稳定标识，避免缺值丢稿或掩盖换号。
+export function slotAccount(vm: Vm, previous?: SlotAccount): SlotAccount {
+  const id = vm.id
+  const uuid = vm.account_uuid || undefined
+  const credential = vm.credential_lifecycle?.credential_key || undefined
+  const newAccount = () => ({
+    id,
+    uuid,
+    credential,
+    key: JSON.stringify([id, uuid, credential]),
+  })
+  if (!previous || previous.id !== id) return newAccount()
+  if (uuid && previous.uuid && uuid !== previous.uuid) return newAccount()
+  if (credential && previous.credential && credential !== previous.credential)
+    return newAccount()
+  // Gemini 库存可在首次加载后才补齐凭据键。同一环境的首次补齐不代表换号。
+  if (
+    !vm.gemini &&
+    !previous.uuid &&
+    !previous.credential &&
+    (uuid || credential)
+  )
+    return newAccount()
+  if ((!uuid || previous.uuid) && (!credential || previous.credential))
+    return previous
+  return {
+    ...previous,
+    uuid: uuid ?? previous.uuid,
+    credential: credential ?? previous.credential,
+  }
+}
+
+export function useSlotAccount(vm: Vm | null, initial?: SlotAccount) {
+  const previous = useRef(initial)
+  const account = slotAccount(vm ?? { id: '' }, previous.current)
+  useEffect(() => {
+    previous.current = account
+  }, [account])
+  return account
 }
 
 export function receiptId(result: unknown, fallback: string) {

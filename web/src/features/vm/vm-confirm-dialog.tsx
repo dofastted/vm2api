@@ -1,4 +1,3 @@
-import { createContext } from 'react'
 import type { Vm } from '@/types/panel-vm'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 
@@ -32,5 +31,3 @@ export function VmConfirmDialog({
     </ConfirmDialog>
   )
 }
-
-export const VmWritesContext = createContext<readonly string[]>([])

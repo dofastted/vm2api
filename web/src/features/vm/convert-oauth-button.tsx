@@ -8,7 +8,7 @@ import { importErrorMessage } from '@/lib/import-errors'
 import { isCodexVm } from '@/lib/vm-kind'
 import { Button } from '@/components/ui/button'
 import { dashboardQueryOptions } from '@/features/overview/queries'
-import { vmQueryOptions } from '@/features/vm/queries'
+import { useSlotAccount, vmQueryOptions } from '@/features/vm/queries'
 import { useVmPerms } from '@/features/vm/vm-perms'
 import { VmConfirmDialog } from './vm-confirm-dialog'
 
@@ -51,13 +51,7 @@ export function ConvertOauthToSetupButton({
       toast.error(`${vm.id} 转换失败：${importErrorMessage(e)}`),
   })
 
-  const identity = JSON.stringify([
-    vm.id,
-    vm.account_uuid,
-    vm.credential_lifecycle?.credential_key,
-    vm.email,
-    credTypeOf(vm),
-  ])
+  const identity = JSON.stringify([useSlotAccount(vm).key, credTypeOf(vm)])
   const [target, setTarget] = useState<string | null>(null)
   const open = !!target && (target === identity || convert.isPending)
   const setOpen = (next: boolean) => setTarget(next ? identity : null)

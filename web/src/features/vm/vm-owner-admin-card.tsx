@@ -26,6 +26,7 @@ import {
 } from '@/features/vm/vm-owner'
 import { useVmWrite } from './use-vm-write'
 import { VmConfirmDialog } from './vm-confirm-dialog'
+import { VmDialogPending } from './vm-dialog-actions'
 
 /** 完整详情页（不在 VmActionsProvider 内）上的 admin 属主操作。 */
 export function VmOwnerAdminCard({ vm }: { vm: Vm }) {
@@ -110,6 +111,7 @@ export function VmOwnerAdminCard({ vm }: { vm: Vm }) {
 
   return (
     <>
+      <VmDialogPending pending={!vm.gemini && isPending} />
       <Card>
         <CardHeader className='pb-2'>
           <CardTitle className='text-sm'>租户属主</CardTitle>

@@ -1638,6 +1638,103 @@ describe('VM destructive action confirmations', () => {
     vi.doUnmock('@/lib/api')
   })
 
+  it('ignores only the generated export timestamps when comparing JSON drafts', async () => {
+    const { exportBaseline } = await import('./use-json-draft')
+    const credential = (time: string) => ({
+      source: 'oauth',
+      export: {
+        exported_at: time,
+        account: { exported_at: 'saved', token: 'a' },
+      },
+    })
+    const pack = (time: string) => ({
+      exported_at: time,
+      credential: credential(time),
+      other: { exported_at: 'saved' },
+    })
+    const original = pack('first')
+    const baseline = exportBaseline(original, 'package')
+    expect(exportBaseline(credential('first'), 'credential')).toBe(
+      exportBaseline(credential('next'), 'credential')
+    )
+    expect(baseline).toBe(exportBaseline(pack('next'), 'package'))
+    expect(original).toEqual(pack('first'))
+    const changed = pack('next')
+    changed.credential.export.account.token = 'b'
+    expect(exportBaseline(changed, 'package')).not.toBe(baseline)
+    expect(exportBaseline(changed.credential, 'credential')).not.toBe(
+      exportBaseline(credential('first'), 'credential')
+    )
+    expect(
+      exportBaseline(
+        { ...original, other: { exported_at: 'changed' } },
+        'package'
+      )
+    ).not.toBe(baseline)
+  })
+
+  it('keeps the original owner-derived supplier ID with the edited name until explicitly reloaded', async () => {
+    const h = await setupStatefulQueryHarness()
+    const write = vi
+      .spyOn(
+        await import('@/features/import/gemini-operations'),
+        'useGeminiWrite'
+      )
+      .mockReturnValue(undefined)
+    const { SupplierTagDialog } =
+      await import('@/features/afo/supplier-tag-dialog')
+    const render = (owner: string, open = true) =>
+      h.render(SupplierTagDialog, {
+        vm: { id: 'cc-01', owner_user_id: owner },
+        slotDialog: true,
+        preserveDraft: true,
+        open,
+        onOpenChange: vi.fn(),
+      })
+    type Element = ReactElement<{
+      id?: string
+      value?: string
+      children?: ReactNode
+      disabled?: boolean
+      onClick?: () => void
+      onChange?: (event: { target: { value: string } }) => void
+    }>
+    function get(node: ReactNode, label: string): Element['props'] | undefined {
+      if (Array.isArray(node))
+        return node.map((child) => get(child, label)).find(Boolean)
+      const props = (node as Element | null)?.props
+      if (!props) return
+      if (props.id === label || props.children === label) return props
+      return get(props.children, label)
+    }
+    try {
+      const initial = render('bob')
+      expect(get(initial, 'afo-supplier-id')?.value).toBe('bob')
+      get(initial, 'afo-supplier-name')?.onChange?.({
+        target: { value: 'BobName' },
+      })
+      get(render('bob'), 'afo-supplier-email')?.onChange?.({
+        target: { value: 'bob@example.test' },
+      })
+      render('alice', false)
+      const stale = render('alice')
+      expect(get(stale, 'afo-supplier-id')?.value).toBe('bob')
+      expect(get(stale, 'afo-supplier-name')?.value).toBe('BobName')
+      expect(get(stale, 'afo-supplier-email')?.value).toBe('bob@example.test')
+      expect(get(stale, '保存标记')?.disabled).toBe(true)
+      get(stale, '保存标记')?.onClick?.()
+      expect(h.client.isMutating()).toBe(0)
+      get(stale, '放弃旧草稿并载入最新标记')?.onClick?.()
+      const latest = render('alice')
+      expect(get(latest, 'afo-supplier-id')?.value).toBe('alice')
+      expect(get(latest, 'afo-supplier-name')?.value).toBe('')
+      expect(get(latest, 'afo-supplier-email')?.value).toBe('')
+    } finally {
+      write.mockRestore()
+      h.unmount()
+    }
+  })
+
   it.each([
     ['other', 'source'],
     ['account', 'new source'],
@@ -1648,7 +1745,13 @@ describe('VM destructive action confirmations', () => {
       const { useJsonDraft } = await import('./use-json-draft')
       const drafts = new Map()
       function Host({ account, source }: { account: string; source: string }) {
-        const draft = useJsonDraft(drafts, 'vm', account, source, source)
+        const draft = useJsonDraft(
+          drafts,
+          'vm',
+          { id: 'vm', key: account },
+          source,
+          source
+        )
         return (
           <button
             disabled={draft.expired}

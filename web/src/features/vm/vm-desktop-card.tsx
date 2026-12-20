@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
 import { toast } from 'sonner'
@@ -40,7 +40,9 @@ const STATE_TEXT: Record<DesktopStatus['state'], string> = {
 export function VmDesktopCard({
   vm,
   active,
+  onPendingChange,
 }: {
+  onPendingChange?: (pending: boolean) => void
   vm: Vm
   /**
    * 「桌面」页签当前是否选中。页签改为 forceMount 保活连接后本卡片在任意
@@ -91,6 +93,12 @@ export function VmDesktopCard({
       onError: (e) => toast.error(e instanceof Error ? e.message : String(e)),
     }
   )
+
+  useEffect(() => {
+    if (!toggle.isPending || !onPendingChange) return
+    onPendingChange(true)
+    return () => onPendingChange(false)
+  }, [toggle.isPending, onPendingChange])
 
   const s = status.data
   if (status.isError || (s && !s.supported)) {

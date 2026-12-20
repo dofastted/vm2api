@@ -13,9 +13,14 @@ import {
   type CodexCreditsStatusKey,
   type OpenaiQuotaPayload,
 } from '@/features/vm/openai-credits'
-import { vmQueryOptions, vmsListQueryOptions } from '@/features/vm/queries'
+import {
+  useSlotAccount,
+  vmQueryOptions,
+  vmsListQueryOptions,
+} from '@/features/vm/queries'
 import { useVmPerms } from '@/features/vm/vm-perms'
 import { VmConfirmDialog } from './vm-confirm-dialog'
+import { VmDialogPending } from './vm-dialog-actions'
 
 function creditStatusTone(statusKey: CodexCreditsStatusKey): string {
   switch (statusKey) {
@@ -101,13 +106,7 @@ export function useOpenaiQuotaActions(vm: Vm) {
   }
   const queryQuota = { ...refresh, mutate: submit(refresh) }
   const resetQuota = { ...reset, mutate: submit(reset) }
-  const version = JSON.stringify([
-    vm.id,
-    vm.account_uuid,
-    vm.email,
-    vm.credential_lifecycle?.credential_key,
-    resetCredits,
-  ])
+  const version = JSON.stringify([useSlotAccount(vm).key, resetCredits])
   const [target, setTarget] = useState<string | null>(null)
   const confirm =
     target !== null && (target === version || resetQuota.isPending)
@@ -182,6 +181,7 @@ export function OpenaiQuotaActions({
       onClick={(event) => event.stopPropagation()}
       onKeyDown={(event) => event.stopPropagation()}
     >
+      <VmDialogPending pending={busy} />
       {hasSnapshot ? (
         <div className='flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-muted-foreground'>
           <span>

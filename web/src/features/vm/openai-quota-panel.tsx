@@ -12,6 +12,7 @@ import { useVmPerms } from '@/features/vm/vm-perms'
 import { codexWindowMeterLabel, vmWindows } from '@/features/vm/vm-rack-model'
 import { useOpenaiQuotaActions } from './openai-quota-actions'
 import { VmConfirmDialog } from './vm-confirm-dialog'
+import { VmDialogPending } from './vm-dialog-actions'
 
 function creditStatusTone(statusKey: CodexCreditsStatusKey): string {
   switch (statusKey) {
@@ -51,6 +52,7 @@ export function OpenaiQuotaPanel({
   const creditView = describeCodexCredits(vm, now)
   return (
     <div className='grid gap-3'>
+      <VmDialogPending pending={busy} />
       <p className='m-0 text-xs text-muted-foreground'>Codex 额度</p>
       {vmWindows(vm, now).map((w) => {
         const hint =

@@ -8,6 +8,7 @@ import {
   formatQuotaRatioPct,
 } from './active-usage-model'
 import { useActiveUsage } from './use-active-usage'
+import { VmDialogPending } from './vm-dialog-actions'
 import { useVmPerms } from './vm-perms'
 
 export function ActiveUsageAction({ vm }: { vm: Vm }) {
@@ -36,6 +37,7 @@ export function ActiveUsageAction({ vm }: { vm: Vm }) {
       onClick={(event) => event.stopPropagation()}
       onKeyDown={(event) => event.stopPropagation()}
     >
+      <VmDialogPending pending={query.isPending} />
       <Button
         type='button'
         size='sm'

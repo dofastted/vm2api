@@ -84,13 +84,14 @@ describe('SubscriptionExpiryDialog', () => {
       },
     }))
 
+    const mutate = vi.fn()
     const actualReactQuery = await vi.importActual<
       typeof import('@tanstack/react-query')
     >('@tanstack/react-query')
     vi.doMock('@tanstack/react-query', () => ({
       ...actualReactQuery,
       useQueryClient: () => ({ invalidateQueries: vi.fn() }),
-      useMutation: () => ({ mutate: vi.fn(), isPending: false }),
+      useMutation: () => ({ mutate, isPending: false }),
     }))
 
     const { SubscriptionExpiryDialog } =
@@ -212,5 +213,52 @@ describe('SubscriptionExpiryDialog', () => {
       vm: { ...vm1, account_uuid: 'next-account' },
     })
     expect(field()?.props.value).toBe('2026-12-20')
+    expect(findElement(tree, (el) => el.props?.role === 'alert')).not.toBeNull()
+
+    const environment: Vm = {
+      ...vm1,
+      id: 'g1',
+      gemini: { id: 'g1' } as Vm['gemini'],
+      email: 'g1@example.test',
+      credential_lifecycle: {
+        credential_key: 'same',
+      } as Vm['credential_lifecycle'],
+    }
+    const editDate = () => {
+      ;(field()?.props.onChange as (e: { target: { value: string } }) => void)({
+        target: { value: '2027-06-06' },
+      })
+    }
+    tree = renderStep({ vm: environment, open: true })
+    editDate()
+    tree = renderStep({
+      vm: { ...environment, email: undefined, credential_lifecycle: null },
+      open: true,
+    })
+    expect(field()?.props.value).toBe('2027-06-06')
+    expect(
+      findElement(tree, (el) => el.props?.children === '放弃修改')
+    ).not.toBeNull()
+    tree = renderStep({
+      vm: {
+        ...environment,
+        credential_lifecycle: {
+          credential_key: 'changed',
+        } as Vm['credential_lifecycle'],
+      },
+      open: true,
+    })
+    const save = () => findElement(tree, (el) => el.props?.children === '保存')
+    expect(save()?.props.disabled).toBe(true)
+    ;(save()?.props.onClick as () => void)()
+    expect(mutate).not.toHaveBeenCalled()
+    editDate()
+    tree = renderStep({
+      vm: { ...environment, email: undefined, credential_lifecycle: null },
+      open: true,
+    })
+    expect(field()?.props.value).toBe('2027-06-06')
+    ;(save()?.props.onClick as () => void)()
+    expect(mutate).toHaveBeenCalledWith('2027-06-06', expect.any(Object))
   })
 })

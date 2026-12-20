@@ -41,6 +41,7 @@ import {
 import { useVmPerms } from '@/features/vm/vm-perms'
 import { useVmWrite } from './use-vm-write'
 import { VmConfirmDialog } from './vm-confirm-dialog'
+import { VmDialogPending } from './vm-dialog-actions'
 
 export function VmEngineEditor({
   id,
@@ -91,6 +92,7 @@ export function VmEngineEditor({
 
   return (
     <CardSection title='推理内核'>
+      <VmDialogPending pending={inherit.isPending} />
       <div className='grid gap-2 text-sm sm:grid-cols-3'>
         <EngineValue label='已配置' value={status.configured} />
         <EngineValue label='解析后' value={status.resolved} />
@@ -420,6 +422,7 @@ function SlotKernelSwitch({
     switching || checkingJob || needsCheck || (remote && jobQuery.isFetching)
   return (
     <div className='mt-3 space-y-2'>
+      <VmDialogPending pending={switchKernel.isPending} />
       <div className='flex flex-wrap gap-2'>
         <Button
           variant='outline'

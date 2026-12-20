@@ -7,9 +7,10 @@ import { copyText } from '@/lib/clipboard'
 import { Button } from '@/components/ui/button'
 import { Textarea } from '@/components/ui/textarea'
 import { fetchGeminiPackage } from '@/features/import/gemini-operations'
-import { vmQueryOptions } from '@/features/vm/queries'
+import { type SlotAccount, vmQueryOptions } from '@/features/vm/queries'
 import { PackageFacts } from '@/features/vm/vm-package-view'
 import {
+  exportBaseline,
   useJsonDraft,
   type JsonDrafts,
   editorReturnFocus,
@@ -52,7 +53,7 @@ export default function VmPackageEditor({
   onOpenChange: (v: boolean) => void
   vm?: Vm
   drafts: JsonDrafts
-  account: string
+  account: SlotAccount
 }) {
   const isGemini = kind === 'gemini'
   const qc = useQueryClient()
@@ -86,7 +87,7 @@ export default function VmPackageEditor({
     'panel',
     isGemini ? 'gemini-package' : 'vm-package',
     vmId,
-    ...(isGemini ? [] : [account]),
+    ...(isGemini ? [] : [account.key]),
   ] as const
   const pack = useQuery({
     queryKey,
@@ -102,9 +103,7 @@ export default function VmPackageEditor({
   })
 
   const source = JSON.stringify(pack.data, null, 2) ?? ''
-  // 每次导出都生成新时间，比较时仅忽略顶层导出时间，提交仍用原始 JSON。
-  const baseline =
-    pack.data && JSON.stringify({ ...pack.data, exported_at: undefined })
+  const baseline = exportBaseline(pack.data, 'package')
   const { text, setDraft, expired } = useJsonDraft(
     drafts,
     vmId,
@@ -144,10 +143,11 @@ export default function VmPackageEditor({
     setParseError('')
     generation.current++
     save.reset()
+    if (baseline === undefined) return
     setConfirm({
       returnFocusRef: editorReturnFocus(event.currentTarget),
       value: parsed,
-      source: baseline ?? '',
+      source: baseline,
     })
   }
 

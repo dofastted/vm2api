@@ -21,7 +21,7 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { dashboardQueryOptions } from '@/features/overview/queries'
-import { vmQueryOptions, slotAccount } from '@/features/vm/queries'
+import { vmQueryOptions, useSlotAccount } from '@/features/vm/queries'
 import { useVmPerms } from '@/features/vm/vm-perms'
 import { useVmWrite, useBoundConfirm } from './use-vm-write'
 import { VmDialog } from './vm-dialog'
@@ -37,7 +37,7 @@ export function AuthSchemeEditor({ vm }: { vm: Vm }) {
   const explicit = normalizeAuthScheme(vm.auth_scheme)
   const effective = authSchemeOf(vm)
   const fallback = defaultAuthScheme(credTypeOf(vm))
-  const account = JSON.stringify(slotAccount(vm))
+  const account = useSlotAccount(vm).key
   const [previous, setPrevious] = useState(account)
   const [draft, setValue] = useState<string | null>(null)
   if (account !== previous) {
@@ -76,7 +76,7 @@ export function AuthSchemeEditor({ vm }: { vm: Vm }) {
   })
 
   const [open, setOpen] = useBoundConfirm(
-    [slotAccount(vm), explicit, fallback],
+    [account, explicit, fallback],
     save.isPending
   )
   if (!canEdit || isRemoteVm(vm)) return null

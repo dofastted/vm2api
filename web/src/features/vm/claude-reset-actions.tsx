@@ -27,9 +27,14 @@ import {
   type ResetUsage,
 } from '@/features/vm/claude-reset-cards'
 import { ResetAt } from '@/features/vm/detail-section-primitives'
-import { vmQueryOptions, vmsListQueryOptions } from '@/features/vm/queries'
+import {
+  useSlotAccount,
+  vmQueryOptions,
+  vmsListQueryOptions,
+} from '@/features/vm/queries'
 import { useVmPerms } from '@/features/vm/vm-perms'
 import { VmConfirmDialog } from './vm-confirm-dialog'
+import { VmDialogPending } from './vm-dialog-actions'
 
 function useResetMutations(vm: Vm) {
   const qc = useQueryClient()
@@ -88,6 +93,7 @@ function CompactResetActions({ vm }: { vm: Vm }) {
       onClick={(event) => event.stopPropagation()}
       onKeyDown={(event) => event.stopPropagation()}
     >
+      <VmDialogPending pending={queryCredits.isPending} />
       <Button
         size='sm'
         variant='ghost'
@@ -168,8 +174,7 @@ function FullResetActions({
       toast.error(`${vm.id} 使用重置卡失败：${error.message}`),
   })
 
-  const account =
-    vm.account_uuid || vm.credential_lifecycle?.credential_key || vm.email
+  const account = useSlotAccount(vm).key
   const pickedAccount = useRef<string | null | undefined>(null)
   const current = cards.find((card) => card.ref === picked?.ref)
   const stale =
@@ -210,6 +215,7 @@ function FullResetActions({
       onClick={(event) => event.stopPropagation()}
       onKeyDown={(event) => event.stopPropagation()}
     >
+      <VmDialogPending pending={busy} />
       <div className='flex flex-wrap items-center justify-between gap-2'>
         <span className='text-xs text-muted-foreground'>
           重置卡{' '}

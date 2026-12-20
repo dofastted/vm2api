@@ -1,7 +1,28 @@
 import { useEffect, useState } from 'react'
+import type { SlotAccount } from './queries'
 import type { JsonDrafts } from './slot-drafts'
 
 export type { JsonDrafts }
+
+// 仅跳过后端每次生成的导出时间。其他同名业务字段、提交和下载原文都保留。
+export function exportBaseline(
+  data: Record<string, unknown> | undefined,
+  kind: 'credential' | 'package'
+) {
+  if (!data) return undefined
+  const credential =
+    kind === 'package'
+      ? (data.credential as Record<string, unknown> | undefined)
+      : data
+  return JSON.stringify(data, function (key, value) {
+    if (
+      key === 'exported_at' &&
+      (this === credential?.export || (kind === 'package' && this === data))
+    )
+      return undefined
+    return value
+  })
+}
 
 // 换号会卸载整个编辑器与提交按钮，外层对话框仍在。让确认框关闭时选择还焦目标。
 export function editorReturnFocus(button: HTMLButtonElement) {
@@ -16,7 +37,7 @@ export function editorReturnFocus(button: HTMLButtonElement) {
 export function useJsonDraft(
   drafts: JsonDrafts,
   id: string,
-  account: string,
+  account: SlotAccount,
   baseline: string | undefined,
   source: string
 ) {
@@ -25,7 +46,7 @@ export function useJsonDraft(
     draft === 'expired' ||
     Boolean(
       draft &&
-      (draft.account !== account ||
+      (draft.account.key !== account.key ||
         (baseline !== undefined && draft.baseline !== baseline))
     )
   useEffect(() => {

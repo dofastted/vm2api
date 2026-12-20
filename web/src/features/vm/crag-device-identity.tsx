@@ -25,6 +25,7 @@ const validHostOrUuid = (value: string) => {
 
 export function CragDeviceIdentity({
   slotDialog,
+  confirmationVersion,
   error,
   onStart,
   status,
@@ -34,6 +35,7 @@ export function CragDeviceIdentity({
   onMigrateHost,
 }: {
   slotDialog?: boolean
+  confirmationVersion?: string
   error?: string
   onStart?: () => void
   status?: CragHostStatus
@@ -44,6 +46,12 @@ export function CragDeviceIdentity({
 }) {
   const [confirming, setConfirming] = useState(false)
   const [claiming, setClaiming] = useState(false)
+  const [previousVersion, setPreviousVersion] = useState(confirmationVersion)
+  if (slotDialog && previousVersion !== confirmationVersion) {
+    setPreviousVersion(confirmationVersion)
+    setConfirming(false)
+    setClaiming(false)
+  }
   const [migrateMode, setMigrateMode] = useState<'host' | 'order'>(
     onMigrateHost ? 'host' : 'order'
   )

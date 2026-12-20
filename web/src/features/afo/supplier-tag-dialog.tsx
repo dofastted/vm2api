@@ -57,6 +57,7 @@ export function SupplierTagDialog({
   type Fields = ReturnType<typeof supplierFields>
   const [draft, setDraft] = useState<Partial<Fields>>({})
   const [original, setOriginal] = useState<SupplierTag | null>(existing)
+  const [originalDefault, setOriginalDefault] = useState('')
   const [clearTarget, setClearTarget] = useState<SupplierTag | null>(null)
   const clearReturn = useRef<HTMLElement | null>(null)
   const clearChanged = Boolean(
@@ -70,19 +71,25 @@ export function SupplierTagDialog({
   const saving = useRef(false)
   const edited = preserveDraft && Object.keys(draft).length > 0
   const removed = edited && !existing && original
+  const defaultId = vm?.owner_user_id || ''
   const rebound = Boolean(
     slotDialog &&
     edited &&
-    existing &&
-    JSON.stringify(existing) !== JSON.stringify(original)
+    (existing
+      ? JSON.stringify(existing) !== JSON.stringify(original)
+      : !original && originalDefault !== defaultId)
   )
   const baseline = supplierFields(
     removed || rebound ? original : existing,
-    vm?.owner_user_id
+    rebound ? originalDefault : defaultId
   )
   const fields = { ...baseline, ...draft }
   const edit = (key: keyof Fields, value: string) => {
-    if (slotDialog && !edited) setOriginal(existing)
+    if (slotDialog && !edited) {
+      // 无标记时也要保存首次编辑所见的默认 ID，不能用后续轮询的属主拼接草稿。
+      setOriginal(existing)
+      setOriginalDefault(baseline.id)
+    }
     const next = { ...draft, [key]: value }
     if (preserveDraft && value === baseline[key]) delete next[key]
     setDraft(next)
@@ -194,8 +201,10 @@ export function SupplierTagDialog({
       {rebound && (
         <div role='alert' className='space-y-2'>
           <p>
-            供应商标记已变更为 {existing?.supplier_id}
-            ，下方仍是原草稿。请先核对最新标记。
+            {existing
+              ? `供应商标记已变更为 ${existing.supplier_id}`
+              : `槽位属主已变更，当前默认供应商 ID 为 ${defaultId || '空'}`}
+            。下方仍是原草稿，请先核对新对象。
           </p>
           <Button
             type='button'

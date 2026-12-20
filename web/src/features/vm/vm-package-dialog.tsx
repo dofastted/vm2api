@@ -73,7 +73,7 @@ export function VmPackageDialog({
       onOpenChange={onOpenChange}
     >
       <VmPackageEditor
-        key={account}
+        key={account.key}
         account={account}
         vmId={vmId}
         vm={vm}

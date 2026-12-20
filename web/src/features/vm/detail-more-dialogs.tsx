@@ -1,4 +1,4 @@
-import { Suspense, type RefObject } from 'react'
+import { useState, Suspense, type RefObject } from 'react'
 import type {
   CredentialLifecycleAggregate,
   CredentialLifecycleSummary,
@@ -58,6 +58,7 @@ import { CircuitField } from './detail-circuit-field'
 import { probeOutcome, probeSourceLabel } from './probe-status'
 import { useSessionPanel } from './use-session-panel'
 import { VmDialog } from './vm-dialog'
+import { VmDialogPending } from './vm-dialog-actions'
 
 export type VmDetailModalKind =
   | 'test'
@@ -215,6 +216,7 @@ export type DetailMoreDialogsProps = {
   aggregate?: CredentialLifecycleAggregate | null
   history?: CredentialLifecycleSummary[]
   savingName: boolean
+  savingProxy: boolean
   onSaveName: (name: string) => void
   onAction: (path: string, body?: unknown) => Promise<boolean> | void
   busy: (key: string) => boolean
@@ -271,6 +273,7 @@ export function DetailMoreDialogs(props: DetailMoreDialogsProps) {
   const gpt = isCodexVm(vm)
   const until = restrictionUntilOf(vm)
   // 两个入口共享当前槽位的计划草稿和在途保存，弹窗关闭只拆掉挂载点。
+  const [schedulePending, setSchedulePending] = useState(false)
   const schedule = useSessionPanel(
     perms.test ? (
       <Suspense fallback={<p role='status'>正在加载定时测试…</p>}>
@@ -278,6 +281,7 @@ export function DetailMoreDialogs(props: DetailMoreDialogsProps) {
           key={vm.id}
           vm={vm}
           models={testChat.models}
+          onPendingChange={setSchedulePending}
           active={modal === 'test' || modal === 'schedule-test'}
         />
       </Suspense>
@@ -291,13 +295,13 @@ export function DetailMoreDialogs(props: DetailMoreDialogsProps) {
         open={modal === 'test' && perms.test}
         onOpenChange={(open) => !open && onClose()}
         chat={testChat}
+        schedulePending={schedulePending}
         schedule={schedule.outlet}
         returnFocusRef={returnFocusRef}
       />
       {schedule.panel}
 
       <VmDialog
-        trackWrites
         vm={vm}
         open={modal === 'quota'}
         onOpenChange={(open) => !open && onClose()}
@@ -437,7 +441,6 @@ export function DetailMoreDialogs(props: DetailMoreDialogsProps) {
       </VmDialog>
 
       <VmDialog
-        trackWrites
         vm={vm}
         keepAlive
         open={modal === 'owner' && perms.admin}
@@ -469,18 +472,17 @@ export function DetailMoreDialogs(props: DetailMoreDialogsProps) {
       ) : null}
 
       <VmDialog
-        trackWrites
         vm={vm}
         open={modal === 'schedule-test' && perms.test}
         onOpenChange={(open) => !open && onClose()}
         title='定时测试'
         returnFocusRef={returnFocusRef}
       >
+        <VmDialogPending pending={schedulePending} />
         {schedule.outlet}
       </VmDialog>
 
       <VmDialog
-        trackWrites
         vm={vm}
         keepAlive
         open={modal === 'proxy' && perms.admin}
@@ -489,6 +491,7 @@ export function DetailMoreDialogs(props: DetailMoreDialogsProps) {
         wide
         returnFocusRef={returnFocusRef}
       >
+        <VmDialogPending pending={props.savingProxy} />
         <VmProxyPanel
           vm={vm}
           proxy={proxy}
@@ -529,7 +532,6 @@ export function DetailMoreDialogs(props: DetailMoreDialogsProps) {
       </VmDialog>
 
       <VmDialog
-        trackWrites
         vm={vm}
         open={
           modal === 'reset-cards' &&

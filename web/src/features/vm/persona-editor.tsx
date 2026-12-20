@@ -32,6 +32,7 @@ import { vmQueryOptions } from '@/features/vm/queries'
 import { useVmPerms } from '@/features/vm/vm-perms'
 import { useVmWrite, useBoundConfirm } from './use-vm-write'
 import { VmConfirmDialog } from './vm-confirm-dialog'
+import { VmDialogPending } from './vm-dialog-actions'
 
 export function VmPersonaEditor({ id, vm }: { id: string; vm: Vm }) {
   const qc = useQueryClient()
@@ -93,6 +94,9 @@ export function VmPersonaEditor({ id, vm }: { id: string; vm: Vm }) {
 
   return (
     <section className='rounded-lg border bg-card p-4'>
+      <VmDialogPending
+        pending={updatePersona.isPending || updateMask.isPending}
+      />
       <div className='flex flex-wrap items-center justify-between gap-2'>
         <div>
           <h3 className='text-sm font-medium'>出站协议</h3>

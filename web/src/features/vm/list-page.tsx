@@ -68,7 +68,7 @@ import {
   hasGeminiPendingExpiry,
 } from '@/features/vm/gemini-slot'
 import { VmListSkeleton } from '@/features/vm/list-skeleton'
-import { vmsListQueryOptions } from '@/features/vm/queries'
+import { slotAccount, vmsListQueryOptions } from '@/features/vm/queries'
 import { usePoolSeatStream } from '@/features/vm/use-pool-seat-stream'
 import { VmActionsProvider } from '@/features/vm/vm-actions-provider'
 import { VmBatchBar } from '@/features/vm/vm-batch-bar'
@@ -700,13 +700,14 @@ export function VmListPage() {
   )
 
   const resetCurrent = vms.find((vm) => vm.id === resetTarget?.id)
+  const resetAccount = resetTarget && slotAccount(resetTarget)
   const staleReset =
     !!resetTarget &&
+    !!resetAccount &&
     (!resetCurrent ||
-      resetCurrent.account_uuid !== resetTarget.account_uuid ||
+      slotAccount(resetCurrent, resetAccount).key !== resetAccount.key ||
       resetCurrent.node_id !== resetTarget.node_id ||
-      resetCurrent.runtime_type !== resetTarget.runtime_type ||
-      resetCurrent.email !== resetTarget.email)
+      resetCurrent.runtime_type !== resetTarget.runtime_type)
   useEffect(() => {
     if (staleReset && !resetVm.isPending) {
       setResetTarget(null)
