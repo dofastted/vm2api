@@ -9,7 +9,7 @@
 
 use compact_str::CompactString;
 use parking_lot::Mutex;
-use scheduler_proto::codex_quota::{FutureClamp, incoming_wins, quota_account};
+use scheduler_proto::codex_quota::{FutureClamp, QuotaOrigin, incoming_wins, quota_account};
 use scheduler_proto::{
     ActiveHoursWindow, BackendNodeConfig, LeaseId, ModelGroupQuotaTelemetry, NodeCapacityConfig,
     NodeQuotaOverride, NodeTelemetryUpdate, RestrictReason, ScopedSessionKey, TelemetrySource,
@@ -314,6 +314,15 @@ pub struct QuotaSample {
     pub sampled_ms: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CodexPanelSample {
+    /// (value, ingress time) for the two independently sampled fields.
+    pub used: Option<(f32, u64)>,
+    pub reset: Option<(u64, u64)>,
+    pub used_pending: bool,
+    pub reset_pending: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct NodeMutable {
     // Telemetry state (updated in-place via /nodes/telemetry without ArcSwap rebuild)
@@ -349,9 +358,13 @@ pub struct NodeMutable {
     /// The last future sample time clamped per field (`codex_quota::FutureClamp`): the same
     /// skewed reading re-sent keeps the time it got the first time.
     pub quota_future_clamps: [Option<FutureClamp>; 5],
-    /// Whether the field's `quota_reading_sampled_ms` came from a passive traffic frame this node
-    /// observed itself (a persisted seed does not replace it on a tie).
-    pub quota_reading_passive: [bool; 5],
+    /// Where each field's reading came from (`codex_quota::QuotaOrigin`): a passive frame this
+    /// node took itself and has not seen committed, a committed row revision, vm.json, or an
+    /// official / control-plane copy. A persisted seed decides a same-time tie by it.
+    pub quota_reading_origin: [QuotaOrigin; 5],
+    /// Counter of the passive Codex frames this node applied (`QuotaOrigin::Local`).
+    pub quota_passive_gen: u64,
+    pub codex_seed_pending: bool,
     pub host_memory_pressure: bool,
     pub new_sessions_blocked: bool,
     pub daily_sessions_used: u32,
@@ -509,8 +522,10 @@ impl Default for NodeMutable {
             quota_sample_account: None,
             quota_samples: [None; 2],
             quota_reading_sampled_ms: [None; 5],
-            quota_future_clamps: [None; 5],
-            quota_reading_passive: [false; 5],
+            quota_future_clamps: Default::default(),
+            quota_reading_origin: [QuotaOrigin::Copy; 5],
+            quota_passive_gen: 0,
+            codex_seed_pending: false,
             host_memory_pressure: false,
             new_sessions_blocked: false,
             daily_sessions_used: 0,
@@ -1309,7 +1324,7 @@ impl NodeMutable {
                 }
                 if let Some(at) = cp_credits_at {
                     self.quota_reading_sampled_ms[2] = Some(at);
-                    self.quota_reading_passive[2] = false;
+                    self.quota_reading_origin[2] = QuotaOrigin::Copy;
                     if self.codex_credits_expires_at_ms.is_some() {
                         self.codex_credits_expires_at_ms =
                             Some(at.saturating_add(scheduler_proto::CODEX_CREDITS_TTL_MS));
@@ -1780,7 +1795,25 @@ impl NodeRuntimeState {
         now_ms: u64,
         account: Option<&CompactString>,
     ) -> bool {
+        self.apply_telemetry_checked(upd, control_plane_only, source, now_ms, account, || true)
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn apply_telemetry_checked(
+        &self,
+        upd: &NodeTelemetryUpdate,
+        control_plane_only: bool,
+        source: TelemetrySource,
+        now_ms: u64,
+        account: Option<&CompactString>,
+        still_current: impl FnOnce() -> bool,
+    ) -> Option<bool> {
         let mut st = self.inner.lock();
+        // A slot can be reassigned while a response waits for this lock. Validate
+        // against the live snapshot here, before changing any admission fields.
+        if !still_current() {
+            return None;
+        }
         let official = upd.quota_official_probe == Some(true);
         let codex = upd.node_key.as_str().starts_with("codex_vm:");
         let dataplane = source == TelemetrySource::DataPlane && account.is_some();
@@ -1800,8 +1833,8 @@ impl NodeRuntimeState {
             if switched || !codex {
                 st.quota_samples = [None; 2];
                 st.quota_reading_sampled_ms = [None; 5];
-                st.quota_future_clamps = [None; 5];
-                st.quota_reading_passive = [false; 5];
+                st.quota_future_clamps = Default::default();
+                st.quota_reading_origin = [QuotaOrigin::Copy; 5];
             }
             if switched {
                 st.quota_util_5h_pct = 0.0;
@@ -1849,12 +1882,13 @@ impl NodeRuntimeState {
             for (memo, stored) in st
                 .quota_future_clamps
                 .iter_mut()
-                .zip(upd.codex_quota_future)
+                .zip(upd.codex_quota_future.iter().cloned())
             {
                 FutureClamp::restore(memo, stored);
             }
         }
         let mut skip = [false; 5];
+        let mut frame_counted = false;
         for (i, stamp) in stamps.iter_mut().enumerate() {
             if !present[i] {
                 continue;
@@ -1871,12 +1905,14 @@ impl NodeRuntimeState {
             } else {
                 FutureClamp::apply(&mut st.quota_future_clamps[i], raw, now_ms)
             };
-            // A cold start picks the committed reading on a tie, so the seed replaces a held
-            // official copy of the same time; it never replaces this node's own passive frame.
-            let field_order = if upd.codex_persisted_seed && !st.quota_reading_passive[i] {
-                scheduler_proto::codex_quota::SampleOrder::PassiveFrame
-            } else {
-                order
+            // A cold start picks the committed reading on a tie. A seed replaces a held value of
+            // the same time only when its origin is at least as committed (#4680 review P1-3).
+            let field_order = match upd.codex_seed_origin {
+                Some(origin) if origin.seed_wins_tie(st.quota_reading_origin[i]) => {
+                    scheduler_proto::codex_quota::SampleOrder::PassiveFrame
+                }
+                Some(_) => scheduler_proto::codex_quota::SampleOrder::Timestamp,
+                None => order,
             };
             if codex && !field_order.accepts(Some(at), st.quota_reading_sampled_ms[i], now_ms) {
                 skip[i] = true;
@@ -1884,7 +1920,15 @@ impl NodeRuntimeState {
             }
             *stamp = Some(at);
             st.quota_reading_sampled_ms[i] = Some(at);
-            st.quota_reading_passive[i] = passive;
+            if codex && passive && !frame_counted {
+                st.quota_passive_gen += 1;
+                frame_counted = true;
+            }
+            st.quota_reading_origin[i] = if passive {
+                QuotaOrigin::Local(st.quota_passive_gen)
+            } else {
+                upd.codex_seed_origin.unwrap_or_default()
+            };
         }
         let mut trimmed;
         let upd = if skip.contains(&true) {
@@ -1946,7 +1990,7 @@ impl NodeRuntimeState {
             }
         }
         st.sync_fast(&self.fast);
-        freer
+        Some(freer)
     }
 
     pub fn set_cfg_max_concurrency(&self, max_concurrency: u32) {

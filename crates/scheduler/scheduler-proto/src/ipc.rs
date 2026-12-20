@@ -184,12 +184,13 @@ pub struct NodeTelemetryUpdate {
     /// (indexed by `QuotaField`). The producer clock never determines a field's order or TTL.
     #[serde(skip)]
     pub codex_quota_future: [Option<crate::codex_quota::FutureClamp>; 5],
-    /// Local restart/promotion seed only: the update re-enters the committed reading (vm.json and
-    /// the runtime row). At an equal sample time it replaces a held official copy, as a cold
-    /// start would pick it, but never a passive frame this node took itself and may not have
-    /// flushed yet.
+    /// Local restart/promotion seed only: the update re-enters a persisted reading of this origin
+    /// (vm.json or the runtime row at a revision). At an equal sample time
+    /// [`crate::codex_quota::QuotaOrigin::seed_wins_tie`] decides whether it replaces the held
+    /// value: a held official copy yes, as a cold start would pick it; a passive frame this node
+    /// took itself and has not seen committed, or a newer row revision, never.
     #[serde(skip)]
-    pub codex_persisted_seed: bool,
+    pub codex_seed_origin: Option<crate::codex_quota::QuotaOrigin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_memory_pressure: Option<bool>,
     /// 238 exhaustion_guard `continuing` band: only sessions already pinned to
@@ -466,6 +467,9 @@ pub struct AcquireRequest {
     /// that should preserve degraded (`Standby`) session affinity until the next fresh user turn.
     #[serde(default)]
     pub is_tool_continuation: bool,
+    /// Verified issuing slot for this response, independent of the session's text affinity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_response_node: Option<NodeKey>,
     /// 238 `pool.keep_pin_on_model_gate`: when the session's pinned node is out
     /// only because it cannot serve this model, the request borrows another node
     /// and the session / machine pins stay home.
@@ -541,6 +545,7 @@ impl Default for AcquireRequest {
             exclude_nodes: Vec::new(),
             transient_tried_nodes: Vec::new(),
             is_tool_continuation: false,
+            codex_response_node: None,
             keep_pin_on_model_gate: false,
             model_gated_node_keys: Vec::new(),
             skip_session_gate: false,
@@ -558,8 +563,16 @@ impl Default for AcquireRequest {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CodexGrant {
+    pub account_key: CompactString,
+    pub version: Option<u64>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SelectedNodeInfo {
+    #[serde(skip)]
+    pub codex_grant: CodexGrant,
     pub node_key: NodeKey,
     pub node_type: NodeType,
     pub node_id: CompactString,

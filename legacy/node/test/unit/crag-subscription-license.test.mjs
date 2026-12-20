@@ -129,6 +129,7 @@ const fs = require('node:fs')
 const args = process.argv.slice(2)
 fs.appendFileSync(${JSON.stringify(trace)}, JSON.stringify(args) + '\\n')
 if (args[0] === 'network' && args[1] === 'inspect') console.log('172.20.0.0/24|172.20.0.1')
+else if (args[0] === 'image' && args[1] === 'inspect') console.log(JSON.stringify([{ Os: 'linux', Architecture: args[2].endsWith('-arm64') ? 'arm64' : 'amd64' }]))
 else if (args[0] === 'inspect' && args[2] === '{{json .Mounts}}') console.log(fs.readFileSync(${JSON.stringify(mounts)}, 'utf8'))
 else if (args[0] === 'inspect') console.log(${JSON.stringify(`false|0|kin-eg-px-local||ghcr.io/dofastted/kin-os-ubuntu:24.04|fixture|docker||false|unless-stopped|${securityOpts}|true`)})
 `,

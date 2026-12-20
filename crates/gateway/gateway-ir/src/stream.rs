@@ -455,9 +455,9 @@ impl FlatResultCollector {
                 }
             }
             FlatStreamEvent::SealedThinking {
-                sealed: SealedBlob::ResponsesVideoItemAdded { .. },
+                sealed: SealedBlob::ResponsesCallbackItemAdded { .. },
                 ..
-            } => {} // Never turn an unfinished callback into a replayable item.
+            } => {}
             FlatStreamEvent::SealedThinking { index, sealed } => {
                 let entry = self
                     .slots

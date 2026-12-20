@@ -215,11 +215,16 @@ function manifestDigest(root) {
 
 function cragVerifyOptsForVm(projectRoot, vm, slotArch) {
   const customOs = isCustomOsSlot(vm)
-  const storeRoot = customOs ? resolveHostSharedStoreDir(projectRoot) : ''
+  const storeRoot = customOs ? resolveHostSharedStoreDir(projectRoot, { storeArch: slotArch }) : ''
   return {
     arch: slotArch,
     ...(customOs ? { allowUnbundledStore: true, sharedClaudeStoreRoot: storeRoot } : {}),
   }
+}
+
+export function cragCatalogOptions(projectRoot, vm) {
+  const slotArch = cragSlotArch(projectRoot, vm)
+  return { slotArch, ...cragVerifyOptsForVm(projectRoot, vm, slotArch) }
 }
 
 function prepareCragRollback(projectRoot, vm, desired, routing, licenseCheck) {
@@ -289,10 +294,9 @@ async function restoreCragRollback({ projectRoot, vm, rollback, routing, ops, bo
   }
   tree.commit()
   if (isCustomOsSlot(vm) && !vm.node_id) {
-    const storeHost = resolveHostSharedStoreDir(projectRoot)
+    const storeHost = resolveHostSharedStoreDir(projectRoot, { storeArch: slotArch })
     if (storeHost && fs.existsSync(storeHost)) {
       const storeRestored = syncSharedStoreCrag(projectRoot, {
-        sharedStoreHostDir: storeHost,
         arch: slotArch,
         srcDir: rollback.dest,
         allowUnbundledStore: true,
@@ -612,48 +616,12 @@ export async function installKernelTargets({
             active.releaseCache = releaseCache
           }
           const desired = desiredVm(vm, target.kernel)
-          const catalogOpts =
-            target.kernel === 'crag' && isCustomOsSlot(desired)
-              ? cragVerifyOptsForVm(projectRoot, desired, cragSlotArch(projectRoot, desired))
-              : null
-          const readCatalog = () =>
-            catalogOpts
-              ? (ops.describeKernelCatalog || describeKernelCatalog)(projectRoot, catalogOpts)
-              : (ops.describeKernelCatalog || describeKernelCatalog)(projectRoot)
+          const readCatalog = (slot = desired) =>
+            (ops.describeKernelCatalog || describeKernelCatalog)(projectRoot, cragCatalogOptions(projectRoot, slot))
           const catalog = readCatalog()
           const product = catalog.find((item) => item.id === target.kernel)
           if (!product?.ready)
             return failure(target, product?.code || 'kernel_package_missing', product?.error || '请先拉取所选内核')
-          if (target.kernel === 'crag' && !ops.describeKernelCatalog) {
-            const slotArch = cragSlotArch(projectRoot, desired)
-            let slotRoot = ''
-            try {
-              slotRoot = cragV2PackageRoot(projectRoot, slotArch)
-            } catch (error) {
-              return failure(target, error.code || 'kernel_cache_invalid', error.message || '内核缓存选择无效')
-            }
-            if (!slotRoot) {
-              let hasAmd64 = false
-              if (slotArch !== 'amd64') {
-                try {
-                  hasAmd64 = Boolean(cragV2PackageRoot(projectRoot, 'amd64'))
-                } catch {}
-              }
-              return failure(
-                target,
-                hasAmd64 ? 'crag_v2_arch_mismatch' : 'crag_v2_package_missing',
-                hasAmd64 ? '当前发行包仅支持 amd64' : '请先拉取所选内核',
-              )
-            }
-            const verifiedSlot = verifyCragV2Tree(slotRoot, cragVerifyOptsForVm(projectRoot, desired, slotArch))
-            if (!verifiedSlot.ok) {
-              return failure(
-                target,
-                verifiedSlot.code,
-                verifiedSlot.code === 'crag_v2_arch_mismatch' ? '当前发行包仅支持 amd64' : verifiedSlot.error,
-              )
-            }
-          }
           if (isKvmRuntime(vm) && target.kernel !== 'crag') {
             const crag = catalog.find((item) => item.id === 'crag')
             if (!crag?.ready)
@@ -736,7 +704,7 @@ export async function installKernelTargets({
               }
             }
 
-            const currentProduct = () => readCatalog().find((item) => item.id === target.kernel)
+            const currentProduct = (slot) => readCatalog(slot).find((item) => item.id === target.kernel)
             const verifyPin = () => {
               if (!target.expected_tag && !target.payload_tag) return
               const current = currentProduct()
@@ -852,7 +820,7 @@ export async function installKernelTargets({
             phase = 'kernel_materialize_failed'
             // Pull publishes immutable packages by a synchronous pointer swap. Observe the
             // actual version in the same event-loop turn as the synchronous materializer.
-            const installedProduct = currentProduct()
+            const installedProduct = currentProduct(candidate)
             if (!installedProduct?.ready) {
               return failure(
                 target,
