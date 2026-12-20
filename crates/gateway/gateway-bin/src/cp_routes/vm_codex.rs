@@ -1581,6 +1581,13 @@ pub(crate) fn prepare_codex_runtime_row(row: &mut CodexSlotRuntimeRecord, owner:
         row.extra = json!({});
     }
     let id = row.chatgpt_account_id.as_deref();
+    row.extra = vm2_schedcfg::codex::materialize_runtime_windows(
+        row.extra.take(),
+        [row.used_5h_pct, row.used_7d_pct],
+        [row.reset_5h_at.as_deref(), row.reset_7d_at.as_deref()],
+        row.usage_updated_at.as_deref(),
+        &row.updated_at,
+    );
     identify_runtime_extra(&mut row.extra, id);
     if owner.is_none() || runtime_metadata_matches(owner, Some(&row.extra), id) {
         return;
