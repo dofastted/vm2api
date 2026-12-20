@@ -77,7 +77,9 @@ describe('HrEndpointCell', () => {
     expect(html).toContain('text-orange-700 dark:text-orange-300')
     expect(html).toContain('-webkit-line-clamp:2')
     expect(html).toContain('word-break:break-all')
-    expect(html).toContain('内部通道 <span class="font-mono">go-worker-pool</span>')
+    expect(html).toContain(
+      '内部通道 <span class="font-mono">go-worker-pool</span>'
+    )
     expect(html).toContain('title="POST /v1/messages\n内部通道 go-worker-pool"')
   })
 

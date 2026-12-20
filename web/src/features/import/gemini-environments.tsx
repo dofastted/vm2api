@@ -1,7 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
-import type { VmProxySnap } from '@/types/panel-vm'
 import type {
   AutoStopSummary,
   CredentialHealthMode,
@@ -10,6 +9,7 @@ import type {
   HealthVerdict,
   LiveModelCooldown,
   VmCircuit,
+  VmProxySnap,
 } from '@/types/panel-vm'
 import {
   Check,

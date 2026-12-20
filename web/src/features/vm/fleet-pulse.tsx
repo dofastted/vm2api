@@ -1,7 +1,6 @@
 import { useMemo } from 'react'
 import type { UsageAccountRow } from '@/types/panel-usage'
-import type { ViewerUsage } from '@/types/panel-vm'
-import type { Vm } from '@/types/panel-vm'
+import type { ViewerUsage, Vm } from '@/types/panel-vm'
 import { fmtNum, fmtUsd } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { isRestrictedSchedule } from '@/lib/vm-status'

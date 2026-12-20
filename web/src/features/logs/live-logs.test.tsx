@@ -1525,7 +1525,9 @@ describe('VirtualizedLogsTable column resize, appearance, and progressive cache-
     ).toHaveLength(3)
     expect(html).toContain('>POST</span>')
     expect(html).toContain('>/v1/messages</span>')
-    expect(html).toContain('内部通道 <span class="font-mono">go-worker-pool</span>')
+    expect(html).toContain(
+      '内部通道 <span class="font-mono">go-worker-pool</span>'
+    )
     expect(html).toContain(
       '<span class="logs-text-mono font-mono text-muted-foreground">-</span>'
     )

@@ -210,7 +210,12 @@ describe('pages each role can open', () => {
   })
 
   it('keeps the AFO admin pages (只读客户 / 槽位生命周期) admin-only', () => {
-    for (const role of ['super', 'user', 'gemini_viewer', 'pool_viewer'] as const) {
+    for (const role of [
+      'super',
+      'user',
+      'gemini_viewer',
+      'pool_viewer',
+    ] as const) {
       expect(canOpenPath(ROLE_VIEWS[role], '/gemini-audit')).toBe(false)
       expect(canOpenPath(ROLE_VIEWS[role], '/slot-lifecycle')).toBe(false)
     }
