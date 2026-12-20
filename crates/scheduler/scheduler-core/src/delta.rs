@@ -141,6 +141,7 @@ impl DirtyDeltaRing {
 
     pub fn record_penalty_upsert(&self, dto: NodePenaltyDto) {
         let key = PenaltyDeleteKeyDto {
+            codex_grant: dto.codex_grant.clone(),
             node_key: dto.node_key.clone(),
             model_scope: dto.model_scope.clone(),
         };

@@ -111,6 +111,7 @@ impl SchedulerEngine {
                     .is_some_and(|prior| prior != slot.node_key));
         let lease = ActiveLease {
             lifecycle: Default::default(),
+            codex_grant: snap.codex_grant(&slot.node_key).unwrap_or_default(),
             image_scope: req
                 .api_key_scope
                 .image_model_ids
@@ -307,6 +308,7 @@ impl SchedulerEngine {
         let mut cleared_cooldown = false;
         if let Some(rt) = self.nodes.get(&lease_snapshot.node_key) {
             cleared_cooldown = health::record_healthy_recovery(
+                &lease_snapshot.codex_grant,
                 &lease_snapshot.node_key,
                 &lease_snapshot.model,
                 lease_snapshot.quota_group.as_deref(),
@@ -588,7 +590,9 @@ impl SchedulerEngine {
                 if let Some(lease) = self.leases.get(&req.lease_id) {
                     let node_type = lease.node_type;
                     let node_key = lease.node_key.clone();
-                    if !qh.skip_live_telemetry
+                    // Codex headers and frames were applied under the request grant at ingress.
+                    if node_type != NodeType::CodexVm
+                        && !qh.skip_live_telemetry
                         && let Some(rt) = self.nodes.get(&node_key)
                     {
                         health::apply_quota_headers(&rt, &qh);
@@ -730,6 +734,7 @@ impl SchedulerEngine {
             self.record_quality(&lease.node_key, true, ttft_ms);
             if let Some(rt) = self.nodes.get(&lease.node_key) {
                 let _ = health::record_healthy_recovery(
+                    &lease.codex_grant,
                     &lease.node_key,
                     &lease.model,
                     lease.quota_group.as_deref(),

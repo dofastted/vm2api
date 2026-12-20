@@ -218,6 +218,11 @@ fn compute_snapshot_evictions(
     (evict_nodes, evict_pool_nodes)
 }
 
+enum TelemetryIngress<'a> {
+    Batch,
+    Codex(&'a scheduler_proto::CodexGrant),
+}
+
 impl SchedulerEngine {
     /// Populate `SchedulerEngine` topology directly from PG18 (`scheduler_pools`,
     /// `scheduler_pool_members`, `proxies`, `RuntimeViewStore`) before hosted Node pushes
@@ -259,7 +264,7 @@ impl SchedulerEngine {
                 merged.overlay_added_models,
                 bypass_set.clone(),
             );
-            self.config.store(Arc::new(indexed));
+            self.publish_snapshot(indexed);
             self.bootstrapped.store(true, Ordering::Release);
             (node_meta, bypass_set)
         };
@@ -428,7 +433,7 @@ impl SchedulerEngine {
                 bypass_set.clone(),
             );
             let (evict_nodes, evict_pool_nodes) = compute_snapshot_evictions(&cur, &indexed);
-            self.config.store(Arc::new(indexed));
+            self.publish_snapshot(indexed);
             if has_nodes {
                 self.bootstrapped.store(true, Ordering::Release);
             }
@@ -514,7 +519,7 @@ impl SchedulerEngine {
                 .as_ref()
                 .map(|q| q.quota.daily_session_gate.reset_timezone.clone())
                 .unwrap_or_else(|| CompactString::const_new("UTC"));
-            self.config.store(Arc::new(indexed));
+            self.publish_snapshot(indexed);
             (daily_tz, node_meta, bypass_set)
         };
 
@@ -820,6 +825,9 @@ impl SchedulerEngine {
             }
             let rt = self.get_or_ensure_node_state(&p.node_key);
             let mut st = rt.inner.lock();
+            if p.node_type == NodeType::CodexVm && st.codex_grant.as_ref() != Some(&p.codex_grant) {
+                continue;
+            }
             if p.permanent {
                 st.permanent_unschedulable = true;
                 st.permanent_reason = Some(p.reason.clone());
@@ -983,7 +991,7 @@ impl SchedulerEngine {
             );
             let cred_health_policy = indexed.raw.credential_health;
             let (evict_nodes, evict_pool_nodes) = compute_snapshot_evictions(&cur, &indexed);
-            self.config.store(Arc::new(indexed));
+            self.publish_snapshot(indexed);
             self.bootstrapped.store(true, Ordering::Release);
             self.control_plane_bootstrapped
                 .store(true, Ordering::Release);
@@ -1122,6 +1130,18 @@ impl SchedulerEngine {
             .store(mask, Ordering::Release);
     }
 
+    fn publish_snapshot(&self, indexed: IndexedSnapshot) {
+        // Bind under each node lock before publishing. Old snapshots must pass both
+        // the node and snapshot checks during this interval.
+        for node in &indexed.raw.nodes {
+            if let Some(grant) = indexed.codex_grant(&node.node_key) {
+                self.get_or_ensure_node_state(&node.node_key)
+                    .bind_codex_grant(grant);
+            }
+        }
+        self.config.store(Arc::new(indexed));
+    }
+
     #[inline]
     pub fn is_dataplane_owned(&self, node_type: NodeType) -> bool {
         (self.dataplane_owned_node_types.load(Ordering::Acquire) & node_type_mask(node_type)) != 0
@@ -1139,7 +1159,7 @@ impl SchedulerEngine {
         source: TelemetrySource,
         req: TelemetryBatchRequest,
     ) -> TelemetryBatchResponse {
-        self.update_telemetry_from_at(source, req, self.now_ms(), None)
+        self.apply_telemetry_batch(source, req, self.now_ms(), TelemetryIngress::Batch)
     }
 
     /// Passive Codex readings use the ingress clock for parsing, admission and persistence.
@@ -1148,7 +1168,17 @@ impl SchedulerEngine {
         source: TelemetrySource,
         req: TelemetryBatchRequest,
         now: u64,
-        grant: Option<&scheduler_proto::CodexGrant>,
+        grant: &scheduler_proto::CodexGrant,
+    ) -> TelemetryBatchResponse {
+        self.apply_telemetry_batch(source, req, now, TelemetryIngress::Codex(grant))
+    }
+
+    fn apply_telemetry_batch(
+        &self,
+        source: TelemetrySource,
+        req: TelemetryBatchRequest,
+        now: u64,
+        ingress: TelemetryIngress<'_>,
     ) -> TelemetryBatchResponse {
         let snap = self.config.load();
         let daily_tz = snap
@@ -1220,12 +1250,18 @@ impl SchedulerEngine {
                 source,
                 now,
                 node_cfg.and_then(|node| node.account_session_key.as_ref()),
-                || {
-                    grant.is_none_or(|expected| {
-                        snap.codex_grant(&upd.node_key).as_ref() == Some(expected)
+                |state| match ingress {
+                    TelemetryIngress::Codex(expected) => {
+                        state.codex_grant.as_ref() == Some(expected)
+                            && snap.codex_grant(&upd.node_key).as_ref() == Some(expected)
                             && self.config.load().codex_grant(&upd.node_key).as_ref()
                                 == Some(expected)
-                    })
+                    }
+                    TelemetryIngress::Batch => {
+                        source != TelemetrySource::DataPlane
+                            || node_type != Some(NodeType::CodexVm)
+                            || !owned
+                    }
                 },
             ) else {
                 continue;

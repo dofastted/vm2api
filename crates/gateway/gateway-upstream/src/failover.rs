@@ -308,7 +308,11 @@ pub enum CodexAccessRefreshOutcome {
     /// Access token rotated and persisted to `vms/<id>/codex-credentials.json`; replay once on same slot.
     Rotated,
     /// OAuth token endpoint reported explicit revocation/dead grant; park slot and fail over.
-    GrantDead { reason: CompactString },
+    GrantDead {
+        reason: CompactString,
+        grant: scheduler_proto::CodexGrant,
+        observed_at_ms: u64,
+    },
     /// Refresh skipped (e.g. shared kernel mode, missing RT, or transient network failure).
     Skipped { reason: CompactString },
 }
@@ -462,6 +466,10 @@ impl FailoverRunner {
         self
     }
 
+    pub fn codex_runtime_persist_hook(&self) -> Option<&CodexRuntimePersistHook> {
+        self.codex_runtime_persist_hook.as_ref()
+    }
+
     pub fn with_codex_runtime_persist_hook(mut self, hook: CodexRuntimePersistHook) -> Self {
         self.codex_runtime_persist_hook = Some(hook);
         self
@@ -475,6 +483,33 @@ impl FailoverRunner {
     pub fn with_codex_per_slot_refresh_hook(mut self, hook: CodexPerSlotRefreshHook) -> Self {
         self.codex_per_slot_refresh_hook = Some(hook);
         self
+    }
+
+    pub fn report_codex_revocation(
+        engine: &SchedulerEngine,
+        node_key: NodeKey,
+        grant: &scheduler_proto::CodexGrant,
+        observed_at_ms: u64,
+        reason: CompactString,
+    ) -> bool {
+        let source = scheduler_proto::TelemetrySource::DataPlane;
+        engine
+            .update_telemetry_from_at(
+                source,
+                scheduler_proto::TelemetryBatchRequest {
+                    source,
+                    nodes: vec![scheduler_proto::NodeTelemetryUpdate {
+                        node_key,
+                        schedulable: Some(false),
+                        unschedulable_reason: Some(Some(reason)),
+                        ..Default::default()
+                    }],
+                },
+                observed_at_ms,
+                grant,
+            )
+            .updated
+            == 1
     }
 
     pub fn with_codex_degraded_passive_hook(
@@ -525,7 +560,7 @@ impl FailoverRunner {
         body_snippet: Option<&str>,
     ) -> Option<scheduler_proto::QuotaHeaders> {
         let (vm_id, grant) = request;
-        let _order = codex_quota_order_lock(vm_id);
+        let _order = codex_quota_order_lock(vm_id).lock();
         let now_ms = engine.now_ms();
         let before = engine.codex_quota_origins(node_key.as_str()).0;
         let result = crate::quota_headers::apply_response_at(
@@ -534,7 +569,7 @@ impl FailoverRunner {
             status,
             headers,
             body_snippet,
-            Some((now_ms, grant)),
+            crate::quota_headers::ResponseSample::Codex(now_ms, grant),
         );
         if result.is_some_and(|batch| batch.updated == 0)
             || engine.config_snapshot().codex_grant(&node_key).as_ref() != Some(grant)
@@ -542,11 +577,15 @@ impl FailoverRunner {
             return None;
         }
         if let Some(hook) = hook
-            && let Some(mut ev) =
-                extract_codex_runtime_persist_event(vm_id, status, headers, body_snippet, now_ms)
+            && let Some(mut ev) = extract_codex_runtime_persist_event(
+                grant,
+                vm_id,
+                status,
+                headers,
+                body_snippet,
+                now_ms,
+            )
         {
-            ev.account_key = grant.account_key.clone();
-            ev.grant_version = grant.version;
             ev.passive_gens = frame_gens(engine, node_key.as_str(), before);
             hook(ev);
         }
@@ -590,9 +629,9 @@ impl FailoverRunner {
         let mut generations = [0; 5];
         let clock = engine.clone();
         let tap = CodexRateLimitTap::with_delta(
+            Some(codex_quota_order_lock(&vm_id)),
             Box::new(move || clock.now_ms()),
             Box::new(move |headers, merged, now_ms| {
-                let _order = codex_quota_order_lock(&vm_id);
                 let before = engine.codex_quota_origins(node_key.as_str()).0;
                 let result = crate::quota_headers::apply_response_at(
                     &engine,
@@ -600,7 +639,7 @@ impl FailoverRunner {
                     StatusCode::OK,
                     headers,
                     None,
-                    Some((now_ms, &grant)),
+                    crate::quota_headers::ResponseSample::Codex(now_ms, &grant),
                 );
                 if result.is_some_and(|batch| batch.updated == 0)
                     || engine.config_snapshot().codex_grant(&node_key).as_ref() != Some(&grant)
@@ -609,6 +648,7 @@ impl FailoverRunner {
                 }
                 if let Some(hook) = hook.as_ref()
                     && let Some(mut ev) = extract_codex_runtime_persist_event(
+                        &grant,
                         &vm_id,
                         StatusCode::OK,
                         merged,
@@ -652,8 +692,6 @@ impl FailoverRunner {
                     if let (Some(c), Some(at)) = (&mut ev.credits, sampled[2]) {
                         c.fetched_at_ms = at;
                     }
-                    ev.account_key = grant.account_key.clone();
-                    ev.grant_version = grant.version;
                     hook(ev);
                 }
                 let quota = to_scheduler_quota_headers_with_context(merged, None, now_ms);
@@ -1178,10 +1216,10 @@ static CODEX_QUOTA_ORDER: [parking_lot::Mutex<()>; CODEX_QUOTA_ORDER_STRIPES] =
 /// handed to the write-behind queue under it, so the node and the queue (and through it PG)
 /// order two readings of the same millisecond the same way (#4680 review P1-2). Neither step
 /// blocks: the node update is in memory and the queue send is `try_send`.
-fn codex_quota_order_lock(vm_id: &str) -> parking_lot::MutexGuard<'static, ()> {
+fn codex_quota_order_lock(vm_id: &str) -> &'static parking_lot::Mutex<()> {
     use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
     let hash = BuildHasherDefault::<DefaultHasher>::default().hash_one(vm_id.trim());
-    CODEX_QUOTA_ORDER[(hash % CODEX_QUOTA_ORDER_STRIPES as u64) as usize].lock()
+    &CODEX_QUOTA_ORDER[(hash % CODEX_QUOTA_ORDER_STRIPES as u64) as usize]
 }
 
 /// Per field, the node's passive frame counter value of a frame applied after the counter read

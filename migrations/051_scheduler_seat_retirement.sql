@@ -1,5 +1,5 @@
 -- Per-key fences are only needed within the current writer's term. Old
--- binaries using 047 also pass through this INSERT ... RETURNING gate.
+-- binaries using 049 also pass through this INSERT ... RETURNING gate.
 CREATE TABLE scheduler_seat_writer_floor (
     singleton BOOLEAN PRIMARY KEY CHECK (singleton),
     writer_epoch BIGINT NOT NULL

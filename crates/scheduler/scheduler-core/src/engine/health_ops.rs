@@ -210,6 +210,11 @@ impl SchedulerEngine {
         snap: &IndexedSnapshot,
         now: u64,
     ) -> FailureVerdict {
+        if lease.node_type == NodeType::CodexVm
+            && self.config.load().codex_grant(&lease.node_key).as_ref() != Some(&lease.codex_grant)
+        {
+            return FailureVerdict::Recorded;
+        }
         let mode = snap
             .raw
             .credential_health
@@ -339,6 +344,13 @@ impl SchedulerEngine {
                     {
                         if let Some(rt) = self.nodes.get(&lease.node_key) {
                             let mut st = rt.inner.lock();
+                            if st
+                                .codex_grant
+                                .as_ref()
+                                .is_some_and(|g| g != &lease.codex_grant)
+                            {
+                                return FailureVerdict::Recorded;
+                            }
                             if st.node_cooldown_until_ms <= now
                                 || until_ms >= st.node_cooldown_until_ms
                             {
@@ -362,12 +374,20 @@ impl SchedulerEngine {
                     {
                         if let Some(rt) = self.nodes.get(&lease.node_key) {
                             let mut st = rt.inner.lock();
+                            if st
+                                .codex_grant
+                                .as_ref()
+                                .is_some_and(|g| g != &lease.codex_grant)
+                            {
+                                return FailureVerdict::Recorded;
+                            }
                             st.permanent_unschedulable = true;
                             st.permanent_reason = Some(CompactString::const_new("account_banned"));
                             st.sync_fast(&rt.fast);
                         }
                         self.delta_ring
                             .record_penalty_upsert(scheduler_proto::NodePenaltyDto {
+                                codex_grant: lease.codex_grant.clone(),
                                 node_key: lease.node_key.clone(),
                                 node_type: lease.node_type,
                                 node_id: lease.node_id.clone(),
@@ -593,6 +613,46 @@ impl SchedulerEngine {
         }
         self.try_handoff_all_waiting_pools();
         due.len()
+    }
+
+    /// A revalidation can clear only the exact node penalty it probed.
+    pub fn clear_codex_quota_penalty(
+        &self,
+        key: &str,
+        grant: &scheduler_proto::CodexGrant,
+        until: u64,
+    ) -> bool {
+        let Some(rt) = self.nodes.get(key) else {
+            return false;
+        };
+        let mut st = rt.inner.lock();
+        if st.codex_grant.as_ref() != Some(grant)
+            || st.permanent_unschedulable
+            || st.node_cooldown_until_ms != until
+            || st.node_cooldown_reason.as_deref() != Some("quota_exhausted")
+        {
+            return false;
+        }
+        st.node_cooldown_until_ms = 0;
+        st.node_cooldown_reason = None;
+        st.node_cooldown_step = 0;
+        if st.sink_is_rate_limit {
+            st.sink_seq = 0;
+            st.sink_is_rate_limit = false;
+            st.sink_expires_at_ms = 0;
+        }
+        st.sync_fast(&rt.fast);
+        drop(st);
+        drop(rt);
+        let node_key = scheduler_proto::NodeKey::from(key);
+        self.delta_ring
+            .record_penalty_delete(scheduler_proto::PenaltyDeleteKeyDto {
+                node_key: node_key.clone(),
+                model_scope: "*".into(),
+                codex_grant: grant.clone(),
+            });
+        self.try_handoff_for_node(&node_key);
+        true
     }
 
     /// `POST /internal/v1/admin/unrest`

@@ -479,6 +479,7 @@
     "oauth"
    ],
    "tables": [
+    "codex_slot_revision",
     "codex_slot_runtime",
     "credential_lifecycle_events",
     "credential_lifecycles"

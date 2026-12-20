@@ -3001,7 +3001,13 @@ impl SlotSchedRuntime for P6Runtime {
             }
         }
         if vm2_schedcfg::codex::is_codex_vm(vm) && !vm_id.is_empty() {
-            if let Ok(c) = self.store.codex_slot_runtime().clear_cooldown(&vm_id).await {
+            let grant = vm2_schedcfg::codex::quota_grant(vm);
+            if let Ok(c) = self
+                .store
+                .codex_slot_runtime()
+                .clear_cooldown(&vm_id, &grant)
+                .await
+            {
                 if *c.value() {
                     rc += 1;
                 }

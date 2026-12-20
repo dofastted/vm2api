@@ -1764,6 +1764,23 @@ impl SchedulerPoolsRepo {
         Ok(rows.iter().map(NodePenalty::from_row).collect())
     }
 
+    pub async fn clear_codex_quota_penalty(
+        &self,
+        id: &str,
+        grant: &gateway_store::codex_grant::CodexGrant,
+        until: i64,
+    ) -> Result<bool> {
+        let mut c = self.store.db().write().await?;
+        let tx = c.transaction().await?;
+        if !gateway_store::codex_grant::claim_codex_grant(&tx, id, grant).await? {
+            return Ok(false);
+        }
+        let grant_json = serde_json::json!(grant).to_string();
+        let deleted=tx.execute("DELETE FROM scheduler_node_penalties WHERE node_type='codex_vm' AND node_id=$1 AND model_scope='*' AND reason='quota_exhausted' AND cooldown_until_ms=$2 AND codex_grant::jsonb=$3::text::jsonb",&[&id,&until,&grant_json]).await?;
+        tx.commit().await?;
+        Ok(deleted > 0)
+    }
+
     pub async fn delete_node_penalty(
         &self,
         node_type: &str,

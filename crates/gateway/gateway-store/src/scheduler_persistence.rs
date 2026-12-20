@@ -161,7 +161,7 @@ impl SchedulerPersistenceStore {
                     .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
                 let rows = match client
                     .query(
-                        "SELECT node_type, node_id, model_scope, reason, cooldown_until_ms, ladder_step
+                        "SELECT node_type, node_id, model_scope, reason, cooldown_until_ms, ladder_step, codex_grant
                          FROM scheduler_node_penalties
                          WHERE cooldown_until_ms > $1",
                         &[&now_i64],
@@ -180,9 +180,14 @@ impl SchedulerPersistenceStore {
                     let reason: String = r.get(3);
                     let until: i64 = r.get(4);
                     let step: i32 = r.try_get::<_, i32>(5).unwrap_or(0);
-                    if let Some(dto) =
+                    if let Some(mut dto) =
                         decode_penalty_row(&nt, &nid, &scope, &reason, until, step as i64, now_ms)
                     {
+                        if let Some(raw) = r.get::<_, Option<String>>(6) {
+                            dto.codex_grant = serde_json::from_str(&raw).map_err(|_| {
+                                StoreError::Database("invalid Codex penalty grant".into())
+                            })?;
+                        }
                         out.push(dto);
                     }
                 }
@@ -397,7 +402,7 @@ impl SchedulerPersistenceStore {
         let mut sticky_upserts: Vec<StickyBindingDto> = sticky_map.into_values().collect();
         let mut sticky_deletes = batch.sticky_deletes.clone();
 
-        let mut penalty_map: HashMap<(NodeType, String, String), NodePenaltyDto> =
+        let mut penalty_map: HashMap<_, NodePenaltyDto> =
             HashMap::with_capacity(batch.penalty_upserts.len());
         for p in &batch.penalty_upserts {
             let scope = if p.model_scope.trim().is_empty() {
@@ -407,11 +412,19 @@ impl SchedulerPersistenceStore {
             };
             let mut normalized = p.clone();
             normalized.model_scope = CompactString::from(scope.as_str());
-            penalty_map.insert((p.node_type, p.node_id.to_string(), scope), normalized);
+            penalty_map.insert(
+                (
+                    p.node_type,
+                    p.node_id.to_string(),
+                    scope,
+                    p.codex_grant.clone(),
+                ),
+                normalized,
+            );
         }
-        let penalty_upserts: Vec<NodePenaltyDto> = penalty_map.into_values().collect();
+        let mut penalty_upserts: Vec<NodePenaltyDto> = penalty_map.into_values().collect();
 
-        let penalty_deletes: Vec<(String, String, String)> = batch
+        let mut penalty_deletes: Vec<_> = batch
             .penalty_deletes
             .iter()
             .filter_map(|d| {
@@ -421,7 +434,7 @@ impl SchedulerPersistenceStore {
                 } else {
                     d.model_scope.to_string()
                 };
-                Some((nt.to_owned(), nid.to_owned(), scope))
+                Some((nt.to_owned(), nid.to_owned(), scope, d.codex_grant.clone()))
             })
             .collect();
 
@@ -713,6 +726,39 @@ impl SchedulerPersistenceStore {
                     .map_err(|e| StoreError::Database(e.to_string()))?;
                 }
 
+                // A drain may contain the same slot in several generations. Take all
+                // advisory locks in slot order and keep only the newest accepted grant.
+                let mut grants = BTreeMap::new();
+                for (id, grant) in penalty_upserts
+                    .iter()
+                    .filter(|p| p.node_type == NodeType::CodexVm)
+                    .map(|p| (p.node_id.as_str(), &p.codex_grant))
+                    .chain(
+                        penalty_deletes
+                            .iter()
+                            .filter(|d| d.0 == "codex_vm")
+                            .map(|d| (d.1.as_str(), &d.3)),
+                    )
+                {
+                    let current = grants.entry(id.to_owned()).or_insert_with(|| grant.clone());
+                    if grant.version > current.version {
+                        *current = grant.clone();
+                    }
+                }
+                let mut accepted = HashMap::new();
+                for (id, grant) in grants {
+                    if crate::codex_grant::claim_codex_grant(&tx, &id, &grant)
+                        .await
+                        .map_err(|e| StoreError::Database(e.to_string()))?
+                    {
+                        accepted.insert(id, grant);
+                    }
+                }
+                penalty_upserts.retain(|p| {
+                    p.node_type != NodeType::CodexVm
+                        || accepted.get(p.node_id.as_str()) == Some(&p.codex_grant)
+                });
+                penalty_deletes.retain(|d| d.0 != "codex_vm" || accepted.get(&d.1) == Some(&d.3));
                 if !penalty_upserts.is_empty() {
                     let node_types: Vec<String> = penalty_upserts
                         .iter()
@@ -760,17 +806,29 @@ impl SchedulerPersistenceStore {
                             }
                         })
                         .collect();
+                    let grant_json = penalty_upserts
+                        .iter()
+                        .map(|p| {
+                            (p.node_type == NodeType::CodexVm)
+                                .then(|| serde_json::to_string(&p.codex_grant))
+                                .transpose()
+                        })
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|_| {
+                            StoreError::Database("cannot encode Codex penalty grant".into())
+                        })?;
                     tx.execute(
                         "INSERT INTO scheduler_node_penalties (
-                            node_type, node_id, model_scope, reason, cooldown_until_ms, ladder_step, updated_at
+                            node_type, node_id, model_scope, reason, cooldown_until_ms, ladder_step, updated_at,codex_grant
                          )
                          SELECT * FROM UNNEST(
-                            $1::text[], $2::text[], $3::text[], $4::text[], $5::bigint[], $6::integer[], $7::text[]
+                            $1::text[], $2::text[], $3::text[], $4::text[], $5::bigint[], $6::integer[], $7::text[], $8::text[]
                          )
                          ON CONFLICT (node_type, node_id, model_scope) DO UPDATE SET
                             reason = EXCLUDED.reason,
                             cooldown_until_ms = EXCLUDED.cooldown_until_ms,
                             ladder_step = EXCLUDED.ladder_step,
+                            codex_grant = EXCLUDED.codex_grant,
                             updated_at = EXCLUDED.updated_at",
                         &[
                             &node_types,
@@ -780,6 +838,7 @@ impl SchedulerPersistenceStore {
                             &untils,
                             &steps,
                             &updated_ats,
+                            &grant_json,
                         ],
                     )
                     .await
@@ -2167,6 +2226,7 @@ fn decode_penalty_row(
     let nt = parse_node_type(node_type)?;
     let until = cooldown_until_ms.max(0) as u64;
     Some(NodePenaltyDto {
+        codex_grant: Default::default(),
         node_key: CompactString::from(format!("{}:{}", nt.as_str(), node_id)),
         node_type: nt,
         node_id: CompactString::from(node_id),
