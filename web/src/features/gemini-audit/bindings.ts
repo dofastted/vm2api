@@ -9,6 +9,73 @@ export type Bindings = Record<string, string[]>
 /** 与后端 `KEY_ID_RE` 一致。 */
 export const KEY_ID_RE = /^[A-Za-z0-9_\-:.]{1,128}$/
 
+/**
+ * 后端 `gv_bindings_put` 读请求体的上限（`read_json_body(body, 64 * 1024)`）。
+ * 超过时后端读取失败，必须在发 PUT 之前拦下。
+ */
+export const MAX_BINDINGS_BODY_BYTES = 64 * 1024
+
+/** PUT 的请求体；提交与体积校验共用，保证量的就是发出去的。 */
+export function bindingsRequestBody(bindings: Bindings): string {
+  return JSON.stringify({ bindings })
+}
+
+/** 请求体的 UTF-8 字节数（不是字符数：中文用户名一个字占 3 字节）。 */
+export function bindingsBodyBytes(bindings: Bindings): number {
+  return new TextEncoder().encode(bindingsRequestBody(bindings)).length
+}
+
+/**
+ * 在原始 JSON 文本里找顶层对象的重复字段（`JSON.parse` 会让后一项静默覆盖前一项）。
+ * 只认顶层对象的键：跳过字符串内容（含转义），嵌套的对象 / 数组只计深度。
+ * 键按 JSON 字符串解码后比较，`"a\u006cice"` 与 `"alice"` 算同一个。
+ * 文本不完整或不是对象时返回 null，交给 `JSON.parse` 报语法错误。
+ */
+export function findDuplicateTopLevelKey(text: string): string | null {
+  const seen = new Set<string>()
+  let depth = 0
+  let topIsObject = false
+  let expectKey = false
+  let i = 0
+  while (i < text.length) {
+    const c = text[i]
+    if (c === '"') {
+      let j = i + 1
+      while (j < text.length && text[j] !== '"') j += text[j] === '\\' ? 2 : 1
+      if (j >= text.length) return null
+      if (depth === 1 && topIsObject && expectKey) {
+        let key: unknown
+        try {
+          key = JSON.parse(text.slice(i, j + 1))
+        } catch {
+          return null
+        }
+        if (typeof key !== 'string') return null
+        if (seen.has(key)) return key
+        seen.add(key)
+        expectKey = false
+      }
+      i = j + 1
+      continue
+    }
+    if (c === '{' || c === '[') {
+      if (depth === 0) {
+        topIsObject = c === '{'
+        expectKey = topIsObject
+      }
+      depth += 1
+    } else if (c === '}' || c === ']') {
+      depth -= 1
+      // 顶层值已结束（或括号不配对）：后面的内容交给 JSON.parse 判断。
+      if (depth <= 0) return null
+    } else if (c === ',' && depth === 1) {
+      expectKey = topIsObject
+    }
+    i += 1
+  }
+  return null
+}
+
 export type BindingsDraftResult =
   { ok: true; bindings: Bindings } | { ok: false; error: string }
 
@@ -22,6 +89,14 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
 }
 
 export function parseBindingsDraft(text: string): BindingsDraftResult {
+  // 必须在 JSON.parse 之前查：解析后前一项已经被覆盖，回包比对也发现不了。
+  const dup = findDuplicateTopLevelKey(text)
+  if (dup != null) {
+    return {
+      ok: false,
+      error: `客户用户名「${dup}」出现了不止一次，后一项会覆盖前一项；请合并成一项`,
+    }
+  }
   let raw: unknown
   try {
     raw = JSON.parse(text)
@@ -67,7 +142,15 @@ export function parseBindingsDraft(text: string): BindingsDraftResult {
     }
     out.set(name, ids)
   }
-  return { ok: true, bindings: Object.fromEntries(out) }
+  const bindings: Bindings = Object.fromEntries(out)
+  const bytes = bindingsBodyBytes(bindings)
+  if (bytes > MAX_BINDINGS_BODY_BYTES) {
+    return {
+      ok: false,
+      error: `提交内容 ${bytes} 字节，超过服务端上限 ${MAX_BINDINGS_BODY_BYTES} 字节；请精简后再保存（未提交）`,
+    }
+  }
+  return { ok: true, bindings }
 }
 
 /**

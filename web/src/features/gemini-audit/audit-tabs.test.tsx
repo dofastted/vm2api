@@ -19,6 +19,7 @@ const h = vi.hoisted(() => ({
     mutate: ReturnType<typeof vi.fn>
   }>,
   queryData: {} as Record<string, unknown>,
+  pending: false,
 }))
 vi.mock('react', async (importOriginal) => {
   const actual = await importOriginal<typeof import('react')>()
@@ -59,7 +60,7 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
     useMutation: (options: (typeof h.mutations)[number]['options']) => {
       const mutate = vi.fn()
       h.mutations.push({ options, mutate })
-      return { mutate, isPending: false }
+      return { mutate, isPending: h.pending }
     },
   }
 })
@@ -101,6 +102,7 @@ function renderFn<P>(C: (p: P) => ReactNode, props: P) {
 beforeEach(() => {
   h.states = []
   h.queryData = {}
+  h.pending = false
   apiMock.mockReset()
   toast.success.mockReset()
   toast.warning.mockReset()
@@ -143,7 +145,9 @@ describe('BindingsTab (P1-4)', () => {
     clickSave()
     // 提交的是规整后的映射。
     const call = h.mutations[0].mutate.mock.calls[0]
-    expect(call[0]).toEqual({ alice: ['key_demo', 'key_two'] })
+    expect(call[0]).toMatchObject({
+      bindings: { alice: ['key_demo', 'key_two'] },
+    })
 
     // PUT 的请求体就是这份映射。
     apiMock.mockResolvedValueOnce({ bindings: { alice: ['key_demo'] } })
@@ -177,6 +181,128 @@ describe('BindingsTab (P1-4)', () => {
     )
     expect(toast.success).toHaveBeenCalledWith('已保存')
     expect(toast.warning).not.toHaveBeenCalled()
+  })
+})
+
+// Round 2 P1-2 / P2-5：超过后端 64 KiB 读取上限、或顶层客户名重复，都在发 PUT 前拦下。
+describe('BindingsTab pre-submit guards (Round 2)', () => {
+  const type = (text: string) => {
+    const tree = renderFn(BindingsTab, {})
+    ;(
+      find(tree, (el) => el.type === Textarea)[0].props.onChange as (e: {
+        target: { value: string }
+      }) => void
+    )({ target: { value: text } })
+  }
+  const clickSave = () => {
+    const tree = renderFn(BindingsTab, {})
+    ;(find(tree, (el) => el.type === Button)[0].props.onClick as () => void)()
+  }
+
+  it('rejects a valid map whose PUT body exceeds 65,536 bytes, with 0 PUTs', () => {
+    const big: Record<string, string[]> = {}
+    for (let i = 0; i < 1300; i += 1) {
+      big[`customer_${String(i).padStart(5, '0')}`] = [
+        `key_${String(i).padStart(32, '0')}`,
+      ]
+    }
+    const bytes = new TextEncoder().encode(
+      JSON.stringify({ bindings: big })
+    ).length
+    expect(bytes).toBeGreaterThan(65536)
+    type(JSON.stringify(big))
+    clickSave()
+    const tree = renderFn(BindingsTab, {})
+    expect(h.mutations[0].mutate).not.toHaveBeenCalled()
+    expect(apiMock).not.toHaveBeenCalled()
+    const html = renderToStaticMarkup(tree as ReactElement)
+    expect(html).toContain('role="alert"')
+    expect(html).toContain(`提交内容 ${bytes} 字节`)
+    expect(html).toContain('上限 65536 字节')
+  })
+
+  it.each([
+    '{"alice":["key_1"],"alice":["key_2"]}',
+    '{"alice":["key_1"],"a\\u006cice":["key_2"]}',
+  ])('rejects duplicate top-level names in %s, with 0 PUTs', (text) => {
+    type(text)
+    clickSave()
+    const tree = renderFn(BindingsTab, {})
+    expect(h.mutations[0].mutate).not.toHaveBeenCalled()
+    expect(apiMock).not.toHaveBeenCalled()
+    const html = renderToStaticMarkup(tree as ReactElement)
+    expect(html).toContain('role="alert"')
+    expect(html).toContain('客户用户名「alice」出现了不止一次')
+  })
+})
+
+// Round 2 P2-6：慢 PUT 期间锁定输入；回包只清掉与提交时相同的草稿。
+describe('BindingsTab slow save (Round 2 P2-6)', () => {
+  const textarea = () =>
+    find(renderFn(BindingsTab, {}), (el) => el.type === Textarea)[0]
+  const type = (text: string) =>
+    (textarea().props.onChange as (e: { target: { value: string } }) => void)({
+      target: { value: text },
+    })
+  const clickSave = () => {
+    const tree = renderFn(BindingsTab, {})
+    ;(find(tree, (el) => el.type === Button)[0].props.onClick as () => void)()
+  }
+  const succeed = (vars: unknown) => {
+    h.active = true
+    h.cursor = 0
+    try {
+      h.mutations[0].options.onSuccess?.(
+        { bindings: { alice: ['key_1'] } },
+        vars
+      )
+    } finally {
+      h.active = false
+    }
+  }
+
+  it('locks the textarea while the PUT is pending', () => {
+    expect(textarea().props.disabled).toBe(false)
+    h.pending = true
+    expect(textarea().props.disabled).toBe(true)
+    const saveBtn = find(renderFn(BindingsTab, {}), (el) => el.type === Button)
+    expect(saveBtn[0].props.disabled).toBe(true)
+  })
+
+  it('never reverts an edit made while a delayed PUT is in flight', () => {
+    type('{"alice":["key_1"]}')
+    clickSave()
+    const { mutate, options } = h.mutations[0]
+    const vars = mutate.mock.calls[0][0]
+    expect(vars).toEqual({
+      bindings: { alice: ['key_1'] },
+      text: '{"alice":["key_1"]}',
+    })
+    // 即使绕过 disabled（如程序化输入），保存期间的修改也不能被回包冲掉。
+    h.pending = true
+    type('{"alice":["key_2"]}')
+    h.pending = false
+    h.active = true
+    h.cursor = 0
+    try {
+      options.onSuccess?.({ bindings: { alice: ['key_1'] } }, vars)
+    } finally {
+      h.active = false
+    }
+    expect(textarea().props.value).toBe('{"alice":["key_2"]}')
+    expect(mutate).toHaveBeenCalledTimes(1)
+  })
+
+  it('clears the draft when nothing changed during the save', () => {
+    h.queryData.bindings = { bindings: { alice: ['key_1'] } }
+    type('{"alice":["key_1"],"bob":[]}')
+    clickSave()
+    const vars = h.mutations[0].mutate.mock.calls[0][0]
+    succeed(vars)
+    // 草稿清空后回到服务端数据。
+    expect(textarea().props.value).toBe(
+      JSON.stringify({ alice: ['key_1'] }, null, 2)
+    )
   })
 })
 

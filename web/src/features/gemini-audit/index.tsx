@@ -30,6 +30,7 @@ import { PageHeader } from '@/components/page-header'
 import { QueryGate } from '@/components/query-gate'
 import { meQueryOptions } from '@/features/auth/queries'
 import {
+  bindingsRequestBody,
   diffSavedBindings,
   parseBindingsDraft,
   type Bindings,
@@ -670,16 +671,17 @@ export function BindingsTab() {
   const [saveIssues, setSaveIssues] = useState<string[]>([])
   const text = draft ?? JSON.stringify(q.data?.bindings || {}, null, 2)
   const save = useMutation({
-    mutationFn: (bindings: Bindings) =>
+    mutationFn: ({ bindings }: { bindings: Bindings; text: string }) =>
       api<{ bindings?: unknown }>('/api/panel/gv/bindings', {
         method: 'PUT',
-        body: JSON.stringify({ bindings }),
+        body: bindingsRequestBody(bindings),
       }),
     onSuccess: (res, submitted) => {
       // 后端会静默规整/丢弃不合约的项再整表覆盖：核对它实际收下的内容。
-      const issues = diffSavedBindings(submitted, res?.bindings)
+      const issues = diffSavedBindings(submitted.bindings, res?.bindings)
       setSaveIssues(issues)
-      setDraft(null)
+      // 只清掉与提交时相同的草稿：保存期间若又改了内容，保留新内容。
+      setDraft((cur) => (cur === submitted.text ? null : cur))
       if (issues.length) toast.warning('已保存，但服务端收下的内容与提交不一致')
       else toast.success('已保存')
       qc.invalidateQueries({ queryKey: ['panel', 'gv'] })
@@ -694,7 +696,7 @@ export function BindingsTab() {
     }
     setDraftError(null)
     setSaveIssues([])
-    save.mutate(parsed.bindings)
+    save.mutate({ bindings: parsed.bindings, text })
   }
   return (
     <QueryGate loading={q.isLoading} error={q.error}>
@@ -706,6 +708,9 @@ export function BindingsTab() {
         <Textarea
           className='min-h-48 font-mono text-xs'
           value={text}
+          // 保存中锁定输入，避免慢回包把期间的修改冲掉。
+          disabled={save.isPending}
+          aria-busy={save.isPending || undefined}
           aria-invalid={draftError ? true : undefined}
           aria-describedby={draftError ? 'gv-bindings-error' : undefined}
           onChange={(e) => {
