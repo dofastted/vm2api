@@ -34,7 +34,10 @@ import {
   TooltipTrigger,
 } from '@/components/ui/tooltip'
 import { ModelVendorIcon } from '@/components/model-vendor-icon'
+import { TableSkeleton } from '@/components/page-skeletons'
 import type { LogsTableColumn } from './column-visibility'
+import type { LiveMergeMeta } from './live-merge'
+import type { LiveLogsStatus } from './live-stream'
 import {
   LOG_FOCUS_RING as FOCUS_RING,
   ModelDisplayWithRedirect,
@@ -931,6 +934,12 @@ const MobileLogRow = memo(function MobileLogRow({
   )
 })
 
+export type LiveAnimationBus = {
+  subscribe: (listener: (meta: LiveMergeMeta) => void) => () => void
+}
+
+const LIVE_ANNOUNCEMENT_THROTTLE_MS = 5000
+
 /**
  * 键集游标的无限虚拟列表（hub `VirtualizedLogsTable`）。
  * 轮询只在列表停在顶部附近时进行：往下翻时重拉所有已加载页既慢又会打乱阅读。
@@ -948,6 +957,19 @@ export function VirtualizedLogsTable({
   hideScrollToTop = false,
   bodyClassName,
   onOpenDetail,
+  liveStatus,
+  liveActive = false,
+  livePollingFallback,
+  livePendingCount = 0,
+  liveScrolledPastHalfRow = false,
+  livePaginationError = null,
+  onLiveFlush,
+  onRetryLogs,
+  onScrollElementChange,
+  onSnapshotReadyChange,
+  onFetchingChange,
+  liveAnimationBus,
+  onClearFilters,
 }: {
   filters: UsageLogFilters
   autoRefreshEnabled: boolean
@@ -961,11 +983,35 @@ export function VirtualizedLogsTable({
   hideScrollToTop?: boolean
   bodyClassName?: string
   onOpenDetail: OpenDetail
+  liveStatus?: LiveLogsStatus
+  liveActive?: boolean
+  livePollingFallback?: boolean
+  livePendingCount?: number
+  liveScrolledPastHalfRow?: boolean
+  livePaginationError?: Error | null
+  onLiveFlush?: () => void
+  onRetryLogs?: (actions: {
+    refetch: () => void
+    fetchNextPage: () => void
+  }) => void
+  onScrollElementChange?: (el: HTMLDivElement | null) => void
+  onSnapshotReadyChange?: (ready: boolean) => void
+  onFetchingChange?: (fetching: boolean) => void
+  liveAnimationBus?: LiveAnimationBus
+  onClearFilters?: () => void
 }) {
   const isMobile = useIsMobile()
   const rowHeights = getLogsRowHeights(appearance.fontSize)
   const rowHeight = isMobile ? rowHeights.mobile : rowHeights.desktop
+  const tableRootRef = useRef<HTMLDivElement>(null)
   const scrolledDownRef = useRef(false)
+  // 周期 GET 仅在明确处于轮询降级（liveStatus === 'polling'）或未启用 SSE（liveStatus === undefined）时开启；
+  // SSE 建连/重连/握手重试期间（reconnecting/live/paused）一律隔离轮询。
+  const pollingFallback =
+    livePollingFallback ??
+    (!liveActive && (liveStatus === undefined || liveStatus === 'polling'))
+  const pollingFallbackRef = useRef(pollingFallback)
+  pollingFallbackRef.current = pollingFallback
   const [resizingCol, setResizingCol] = useState<LogsColumnId | null>(null)
   const resizeCleanupRef = useRef<(() => void) | null>(null)
   useEffect(() => {
@@ -991,28 +1037,107 @@ export function VirtualizedLogsTable({
   const batchQueryOptions = usageLogsBatchQueryOptions({
     filters,
     pollMs: autoRefreshIntervalMs,
-    shouldPoll: () => autoRefreshEnabled && !scrolledDownRef.current,
+    shouldPoll: () =>
+      autoRefreshEnabled &&
+      !scrolledDownRef.current &&
+      pollingFallbackRef.current,
+    liveActive,
+    pollingFallback,
   })
   const query = useInfiniteQuery(batchQueryOptions)
   const {
     data,
     fetchNextPage,
     hasNextPage,
+    isFetching,
     isFetchNextPageError,
     isFetchingNextPage,
     isPlaceholderData,
+    refetch,
   } = query
+  const snapshotReady = Boolean(data && !isPlaceholderData)
+  const fetchingAny = Boolean(
+    isFetching ||
+    isFetchingNextPage ||
+    query.isPaused ||
+    (query.fetchStatus && query.fetchStatus !== 'idle')
+  )
+  useEffect(() => {
+    onSnapshotReadyChange?.(snapshotReady)
+  }, [snapshotReady, onSnapshotReadyChange])
+  useEffect(() => {
+    onFetchingChange?.(fetchingAny)
+  }, [fetchingAny, onFetchingChange])
   const allLogs = useMemo(
     () => dedupeUsageLogs(data?.pages.flatMap((page) => page.logs) ?? []),
     [data]
+  )
+  const isForwardPaginationError = useMemo(() => {
+    if (livePaginationError) return true
+    if (!query.error) return false
+    const state = queryClient?.getQueryState(batchQueryOptions.queryKey)
+    const fetchMeta = (
+      state as
+        | { fetchMeta?: { fetchMore?: { direction?: string } } | null }
+        | undefined
+    )?.fetchMeta
+    return fetchMeta?.fetchMore?.direction === 'forward'
+  }, [
+    livePaginationError,
+    query.error,
+    queryClient,
+    batchQueryOptions.queryKey,
+  ])
+
+  const handleRetryLogs = useCallback(() => {
+    const actions = {
+      refetch: () => {
+        void refetch?.()
+      },
+      fetchNextPage: () => {
+        void fetchNextPage?.()
+      },
+    }
+    if (onRetryLogs) {
+      onRetryLogs(actions)
+      return
+    }
+    if (isForwardPaginationError && typeof fetchNextPage === 'function') {
+      actions.fetchNextPage()
+    } else if (typeof refetch === 'function') {
+      actions.refetch()
+    } else if (hasNextPage && typeof fetchNextPage === 'function') {
+      actions.fetchNextPage()
+    }
+  }, [
+    onRetryLogs,
+    isForwardPaginationError,
+    fetchNextPage,
+    hasNextPage,
+    refetch,
+  ])
+
+  const paginationError = useMemo(
+    () =>
+      livePaginationError ??
+      (allLogs.length > 0 && query.error
+        ? query.error instanceof Error
+          ? query.error
+          : new Error(String(query.error))
+        : null),
+    [livePaginationError, allLogs.length, query.error]
   )
   const pages = data?.pages
   const pageCount = pages?.length ?? 0
   const lastPageEmpty =
     !!pages?.length && pages[pages.length - 1].logs.length === 0
   // 翻页失败时 TanStack 保留上一页的游标，须等用户刷新或切换筛选后再翻页。
-  const canAutoFetch =
-    hasNextPage && !isFetchNextPageError && !isPlaceholderData
+  const canAutoFetch = Boolean(
+    hasNextPage &&
+    !isFetchNextPageError &&
+    !paginationError &&
+    !isPlaceholderData
+  )
 
   const {
     parentRef,
@@ -1037,11 +1162,116 @@ export function VirtualizedLogsTable({
     },
   })
   scrolledDownRef.current = showScrollToTop
+  const scrollContainerCallbackRef = useCallback(
+    (node: HTMLDivElement | null) => {
+      ;(parentRef as { current: HTMLDivElement | null }).current = node
+      onScrollElementChange?.(node)
+    },
+    [parentRef, onScrollElementChange]
+  )
   const virtualizerRef = useRef(rowVirtualizer)
   virtualizerRef.current = rowVirtualizer
   useEffect(() => {
+    const rootEl = tableRootRef.current
+    if (rootEl) rootEl.dataset.remeasuring = 'true'
     virtualizerRef.current.measure?.()
+    if (typeof requestAnimationFrame === 'undefined') {
+      if (rootEl) delete rootEl.dataset.remeasuring
+      return
+    }
+    const frame = requestAnimationFrame(() => {
+      if (rootEl) delete rootEl.dataset.remeasuring
+    })
+    return () => {
+      cancelAnimationFrame(frame)
+      if (rootEl) delete rootEl.dataset.remeasuring
+    }
   }, [isMobile, rowHeight])
+
+  // 实时新行/终态转换动效通过 DOM 属性直接写入，不走 React state，避免整表重渲。
+  useEffect(() => {
+    if (!liveAnimationBus) return
+    const activeCleanups = new Map<HTMLElement, () => void>()
+    const pendingFrames = new Set<number>()
+    const unsubscribe = liveAnimationBus.subscribe((meta) => {
+      const container = parentRef.current
+      if (!container || typeof requestAnimationFrame === 'undefined') return
+      const kindByKey = new Map<string, string>()
+      for (const key of meta.enteredKeys) kindByKey.set(key, 'enter')
+      for (const item of meta.settledKeys) kindByKey.set(item.key, item.kind)
+      if (kindByKey.size === 0) return
+
+      const frameId = requestAnimationFrame(() => {
+        pendingFrames.delete(frameId)
+        const rows = container.querySelectorAll<HTMLElement>('[data-logs-row]')
+        rows.forEach((el) => {
+          const key = el.dataset.rowKey
+          if (!key) return
+          const kind = kindByKey.get(key)
+          if (!kind) return
+          activeCleanups.get(el)?.()
+          delete el.dataset.liveEnter
+          // 触发一次属性写入以支持同键连续过渡（例如 enter -> settle）。
+          el.dataset.liveEnter = kind
+
+          let cleaned = false
+          const clearAttr = () => {
+            if (cleaned) return
+            cleaned = true
+            el.removeEventListener('animationend', onAnimationEnd)
+            clearTimeout(fallbackTimer)
+            if (activeCleanups.get(el) === clearAttr) {
+              activeCleanups.delete(el)
+            }
+            if (el.dataset.liveEnter === kind) {
+              delete el.dataset.liveEnter
+            }
+          }
+          const onAnimationEnd = (event: AnimationEvent) => {
+            // 仅响应外层 ::after 的 logs-live-flash 结束事件，忽略内层 160ms logs-live-enter 冒泡。
+            if (event.animationName !== 'logs-live-flash') return
+            clearAttr()
+          }
+          el.addEventListener('animationend', onAnimationEnd)
+          const fallbackTimer = setTimeout(clearAttr, 1800)
+          activeCleanups.set(el, clearAttr)
+        })
+      })
+      pendingFrames.add(frameId)
+    })
+    return () => {
+      unsubscribe()
+      for (const id of pendingFrames) cancelAnimationFrame(id)
+      pendingFrames.clear()
+      for (const cleanup of [...activeCleanups.values()]) cleanup()
+      activeCleanups.clear()
+    }
+  }, [liveAnimationBus, parentRef])
+
+  // 屏幕阅读器播报「N 条新日志」计数，节流到 >=5s 一次。
+  const [liveAnnouncement, setLiveAnnouncement] = useState('')
+  const lastAnnouncementAtRef = useRef(0)
+  useEffect(() => {
+    if (livePendingCount <= 0) {
+      setLiveAnnouncement('')
+      return
+    }
+    const label =
+      livePendingCount > 99 ? '99+ 条新日志' : `${livePendingCount} 条新日志`
+    const now = Date.now()
+    const remaining =
+      LIVE_ANNOUNCEMENT_THROTTLE_MS - (now - lastAnnouncementAtRef.current)
+    if (remaining <= 0) {
+      lastAnnouncementAtRef.current = now
+      setLiveAnnouncement(label)
+      return
+    }
+    const timer = setTimeout(() => {
+      lastAnnouncementAtRef.current = Date.now()
+      setLiveAnnouncement(label)
+    }, remaining)
+    return () => clearTimeout(timer)
+  }, [livePendingCount])
 
   // 后端在屏蔽类 / 错误类的 JS 后过滤扫到上限时会回一页空数据但 hasMore=true：
   // 这时虚拟列表里没有新行可触发「接近末尾」，需要主动接着拉。
@@ -1063,11 +1293,12 @@ export function VirtualizedLogsTable({
   queryKeyRef.current = batchQueryOptions.queryKey
 
   // 已加载多页（pages.length > 1）但用户滚回顶部时，仅后台静默拉取第 1 页并原地合并，
-  // 彻底避免每次轮询串行重拉所有历史页造成 PG 查询放大。
+  // 彻底避免每次轮询串行重拉所有历史页造成 PG 查询放大。仅在明确轮询降级时运行。
   useEffect(() => {
     if (
       !queryClient ||
       !autoRefreshEnabled ||
+      !pollingFallback ||
       isFetchNextPageError ||
       showScrollToTop ||
       pageCount <= 1 ||
@@ -1078,7 +1309,13 @@ export function VirtualizedLogsTable({
     let cancelled = false
     let refreshing = false
     const timer = window.setInterval(() => {
-      if (cancelled || refreshing || scrolledDownRef.current) return
+      if (
+        cancelled ||
+        refreshing ||
+        scrolledDownRef.current ||
+        !pollingFallbackRef.current
+      )
+        return
       if (
         typeof document !== 'undefined' &&
         document.visibilityState === 'hidden'
@@ -1115,6 +1352,7 @@ export function VirtualizedLogsTable({
   }, [
     queryClient,
     autoRefreshEnabled,
+    pollingFallback,
     isFetchNextPageError,
     showScrollToTop,
     pageCount,
@@ -1242,56 +1480,109 @@ export function VirtualizedLogsTable({
   )
 
   if (query.isLoading) {
+    const skeletonRows = isMobile
+      ? 8
+      : Math.max(8, Math.round(600 / Math.max(rowHeight, 24)))
+    const skeletonCols = isMobile ? 1 : visibleCols.length
     return (
-      <div className='flex items-center justify-center py-12'>
-        <Loader2 className='h-6 w-6 animate-spin text-muted-foreground motion-reduce:animate-none' />
-        <span className='ml-2 text-muted-foreground'>加载中...</span>
+      <div
+        role='status'
+        aria-busy='true'
+        aria-label='正在加载日志'
+        data-logs-table=''
+        className={cn('p-3 sm:p-4', getLogsThemeClass(appearance.colorTheme))}
+      >
+        <TableSkeleton
+          rows={skeletonRows}
+          columns={skeletonCols}
+          rowHeightClassName={isMobile ? 'h-12' : 'h-6'}
+        />
       </div>
     )
   }
-  const nextPageError = isFetchNextPageError ? (
-    <div
-      role='alert'
-      className='flex items-center justify-center gap-2 py-2 text-sm text-destructive'
-    >
-      {query.error instanceof Error ? query.error.message : '下一页加载失败'}
-      <Button
-        variant='outline'
-        size='sm'
-        onClick={() =>
-          void queryClient?.resetQueries({
-            queryKey: batchQueryOptions.queryKey,
-            exact: true,
-          })
-        }
-      >
-        刷新列表
-      </Button>
-    </div>
-  ) : null
-  if (nextPageError && !allLogs.length) return nextPageError
-  if (query.error && !isFetchNextPageError) {
+  const emptyListError = livePaginationError ?? query.error
+  if (emptyListError && allLogs.length === 0) {
     return (
-      <div className='py-8 text-center text-destructive'>
-        {query.error instanceof Error ? query.error.message : '加载失败'}
+      <div
+        role='alert'
+        className='flex flex-col items-center justify-center gap-3 py-8 text-center'
+      >
+        <p className='text-sm text-destructive'>
+          {emptyListError instanceof Error
+            ? emptyListError.message
+            : isFetchNextPageError
+              ? '下一页加载失败'
+              : '加载失败'}
+        </p>
+        <div className='flex items-center justify-center gap-2'>
+          {typeof fetchNextPage === 'function' ||
+          typeof refetch === 'function' ? (
+            <Button
+              type='button'
+              variant='outline'
+              size='sm'
+              onClick={handleRetryLogs}
+            >
+              重试
+            </Button>
+          ) : null}
+          {isFetchNextPageError ? (
+            <Button
+              type='button'
+              variant='outline'
+              size='sm'
+              onClick={() =>
+                void queryClient?.resetQueries({
+                  queryKey: batchQueryOptions.queryKey,
+                  exact: true,
+                })
+              }
+            >
+              刷新列表
+            </Button>
+          ) : null}
+        </div>
       </div>
     )
   }
   if (!allLogs.length && !hasNextPage) {
+    const hasActiveFilters = Object.entries(filters).some(
+      ([key, value]) => key !== 'excludeErrorClass' && Boolean(value)
+    )
     return (
       <div
         data-placeholder={isPlaceholderData ? 'true' : undefined}
         className={cn(
-          'py-8 text-center text-muted-foreground',
+          'flex flex-col items-center justify-center gap-3 py-8 text-center text-muted-foreground',
           isPlaceholderData &&
             'opacity-60 transition-opacity duration-150 motion-reduce:transition-none'
         )}
       >
-        {Object.entries(filters).some(
-          ([key, value]) => key !== 'excludeErrorClass' && Boolean(value)
-        )
-          ? '没有符合当前筛选条件的日志'
-          : '本次查询未返回日志'}
+        {hasActiveFilters ? (
+          <>
+            <span>没有符合当前筛选条件的日志</span>
+            {onClearFilters ? (
+              <Button
+                type='button'
+                variant='outline'
+                size='sm'
+                onClick={onClearFilters}
+              >
+                清除筛选
+              </Button>
+            ) : null}
+          </>
+        ) : liveStatus === 'live' ? (
+          <span className='inline-flex items-center gap-2'>
+            <span
+              aria-hidden='true'
+              className='inline-flex h-2 w-2 rounded-full bg-[color:var(--status-ok)]'
+            />
+            <span>暂无日志 · 实时监听中</span>
+          </span>
+        ) : (
+          <span>本次查询未返回日志</span>
+        )}
       </div>
     )
   }
@@ -1312,8 +1603,18 @@ export function VirtualizedLogsTable({
     )
   }
 
+  const hasPendingLiveRows = livePendingCount > 0
+  const pendingLogsLabel =
+    livePendingCount > 99 ? '99+ 条新日志' : `${livePendingCount} 条新日志`
+  const isScrolledAway = showScrollToTop || liveScrolledPastHalfRow
+  const showStickyPendingBanner = hasPendingLiveRows && !isScrolledAway
+  const showFixedPendingButton = hasPendingLiveRows && isScrolledAway
+  const showFixedScrollTopButton =
+    !hideScrollToTop && !hasPendingLiveRows && showScrollToTop
+
   return (
     <div
+      ref={tableRootRef}
       data-logs-table=''
       data-logs-font-size={appearance.fontSize}
       data-resizing={resizingCol ? 'true' : undefined}
@@ -1324,8 +1625,7 @@ export function VirtualizedLogsTable({
         getLogsThemeClass(appearance.colorTheme)
       )}
     >
-      {nextPageError}
-      {hideStatusBar || nextPageError ? null : (
+      {hideStatusBar ? null : (
         <div className='flex flex-wrap items-center justify-between gap-2 px-3 pt-2 text-xs text-muted-foreground/70'>
           <div className='flex items-center gap-2'>
             <span>已加载 {allLogs.length} 条记录</span>
@@ -1355,6 +1655,47 @@ export function VirtualizedLogsTable({
           ) : null}
         </div>
       )}
+      {paginationError ? (
+        <div
+          role='alert'
+          className='flex flex-wrap items-center justify-between gap-2 border-y border-destructive/20 bg-destructive/5 px-3 py-2 text-xs text-destructive'
+        >
+          <span>
+            {isForwardPaginationError ? '加载更多失败：' : '刷新失败：'}
+            {paginationError.message || '加载失败'}
+          </span>
+          <div className='flex items-center gap-1.5'>
+            {typeof fetchNextPage === 'function' ||
+            typeof query.refetch === 'function' ? (
+              <Button
+                type='button'
+                variant='outline'
+                size='sm'
+                className='h-6 px-2 text-xs'
+                onClick={handleRetryLogs}
+              >
+                重试
+              </Button>
+            ) : null}
+            {isFetchNextPageError ? (
+              <Button
+                type='button'
+                variant='outline'
+                size='sm'
+                className='h-6 px-2 text-xs'
+                onClick={() =>
+                  void queryClient?.resetQueries({
+                    queryKey: batchQueryOptions.queryKey,
+                    exact: true,
+                  })
+                }
+              >
+                刷新列表
+              </Button>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
       <div
         tabIndex={isMobile ? undefined : 0}
         role={isMobile ? undefined : 'region'}
@@ -1561,7 +1902,7 @@ export function VirtualizedLogsTable({
             </div>
           )}
           <div
-            ref={parentRef}
+            ref={scrollContainerCallbackRef}
             className={cn(
               isMobile
                 ? 'h-[min(65dvh,600px)] scroll-pb-14 overflow-x-hidden overflow-y-auto overscroll-y-auto sm:h-[600px]'
@@ -1570,6 +1911,20 @@ export function VirtualizedLogsTable({
             )}
             onScroll={handleScroll}
           >
+            {showStickyPendingBanner ? (
+              <div className='pointer-events-none sticky top-0 z-20 flex justify-center py-1.5'>
+                <Button
+                  type='button'
+                  variant='default'
+                  size='sm'
+                  className='pointer-events-auto shadow-md active:scale-[0.98] motion-reduce:active:scale-100'
+                  onClick={onLiveFlush}
+                >
+                  <ArrowUp className='mr-1 h-4 w-4' aria-hidden='true' />
+                  {pendingLogsLabel}
+                </Button>
+              </div>
+            ) : null}
             <div
               role={isMobile ? 'list' : 'rowgroup'}
               aria-label={isMobile ? '请求日志列表' : undefined}
@@ -1624,6 +1979,7 @@ export function VirtualizedLogsTable({
                     role={isMobile ? 'listitem' : 'row'}
                     aria-rowindex={isMobile ? undefined : virtualRow.index + 2}
                     data-logs-row=''
+                    data-row-key={rowKey}
                     data-row-even={
                       virtualRow.index % 2 === 1 && !isNonBilling
                         ? 'true'
@@ -1645,22 +2001,27 @@ export function VirtualizedLogsTable({
                         'bg-muted/30 text-muted-foreground dark:bg-muted/15'
                     )}
                   >
-                    {isMobile ? (
-                      <MobileLogRow
-                        row={row}
-                        hidden={isHidden}
-                        timeMode={timeMode}
-                        onOpenDetail={onOpenDetail}
-                      />
-                    ) : (
-                      <LogRow
-                        row={row}
-                        hidden={isHidden}
-                        timeMode={timeMode}
-                        columnStyles={columnStyles}
-                        onOpenDetail={onOpenDetail}
-                      />
-                    )}
+                    <div
+                      data-logs-row-inner=''
+                      className='flex h-full w-full items-center'
+                    >
+                      {isMobile ? (
+                        <MobileLogRow
+                          row={row}
+                          hidden={isHidden}
+                          timeMode={timeMode}
+                          onOpenDetail={onOpenDetail}
+                        />
+                      ) : (
+                        <LogRow
+                          row={row}
+                          hidden={isHidden}
+                          timeMode={timeMode}
+                          columnStyles={columnStyles}
+                          onOpenDetail={onOpenDetail}
+                        />
+                      )}
+                    </div>
                   </div>
                 )
               })}
@@ -1668,15 +2029,39 @@ export function VirtualizedLogsTable({
           </div>
         </div>
       </div>
-      {!hideScrollToTop && showScrollToTop ? (
+      <span role='status' aria-live='polite' className='sr-only'>
+        {liveAnnouncement}
+      </span>
+      {showFixedPendingButton ? (
+        <Button
+          type='button'
+          variant='default'
+          size='sm'
+          className={cn(
+            'fixed z-50 shadow-lg active:scale-[0.98] motion-reduce:active:scale-100',
+            isMobile
+              ? 'inset-x-4 bottom-[max(1rem,env(safe-area-inset-bottom))]'
+              : 'right-4 bottom-[max(1rem,env(safe-area-inset-bottom))] sm:right-8 sm:bottom-8'
+          )}
+          onClick={onLiveFlush}
+        >
+          <ArrowUp className='mr-1 h-4 w-4' aria-hidden='true' />
+          {pendingLogsLabel}
+        </Button>
+      ) : showFixedScrollTopButton ? (
         <Button
           type='button'
           variant='outline'
           size='sm'
-          className='fixed right-4 bottom-[max(1rem,env(safe-area-inset-bottom))] z-50 shadow-lg sm:right-8 sm:bottom-8'
+          className={cn(
+            'fixed z-50 shadow-lg active:scale-[0.98] motion-reduce:active:scale-100',
+            isMobile
+              ? 'inset-x-4 bottom-[max(1rem,env(safe-area-inset-bottom))]'
+              : 'right-4 bottom-[max(1rem,env(safe-area-inset-bottom))] sm:right-8 sm:bottom-8'
+          )}
           onClick={scrollToTop}
         >
-          <ArrowUp className='mr-1 h-4 w-4' />
+          <ArrowUp className='mr-1 h-4 w-4' aria-hidden='true' />
           回到顶部
         </Button>
       ) : null}

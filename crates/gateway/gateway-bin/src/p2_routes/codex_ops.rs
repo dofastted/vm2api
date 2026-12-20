@@ -402,6 +402,8 @@ pub(super) async fn execute_codex_account_op_with_failover(
                             }
                             Ok(gateway_upstream::CodexAccessRefreshOutcome::GrantDead {
                                 reason,
+                                grant,
+                                observed_at_ms,
                             }) => {
                                 tracing::warn!(
                                     request_id = %request_id,
@@ -410,18 +412,15 @@ pub(super) async fn execute_codex_account_op_with_failover(
                                     reason = %reason,
                                     "codex ops per-slot 401 refresh grant dead; marking slot unschedulable"
                                 );
-                                let _ = dp.engine.update_telemetry(
-                                    scheduler_proto::TelemetryBatchRequest {
-                                        source: scheduler_proto::TelemetrySource::DataPlane,
-                                        nodes: vec![scheduler_proto::NodeTelemetryUpdate {
-                                            node_key: node.node_key.clone(),
-                                            schedulable: Some(false),
-                                            unschedulable_reason: Some(Some(reason.clone())),
-                                            ..Default::default()
-                                        }],
-                                    },
-                                );
-                                codex_refresh_grant_dead_reason = Some(reason);
+                                if gateway_upstream::FailoverRunner::report_codex_revocation(
+                                    &dp.engine,
+                                    node.node_key.clone(),
+                                    &grant,
+                                    observed_at_ms,
+                                    reason.clone(),
+                                ) {
+                                    codex_refresh_grant_dead_reason = Some(reason);
+                                }
                             }
                             Ok(gateway_upstream::CodexAccessRefreshOutcome::Skipped { .. })
                             | Err(_) => {}
@@ -597,6 +596,22 @@ pub(super) async fn execute_codex_account_op_with_failover(
             "Codex upstream request failed",
         ))
     }
+}
+
+/// Both image stream outcomes share the grant captured by acquisition. A success
+/// hands the body to the caller immediately, so only its opening headers are sampled.
+pub(crate) fn observe_image_response(
+    engine: &scheduler_core::SchedulerEngine,
+    hook: Option<&gateway_upstream::CodexRuntimePersistHook>,
+    key: scheduler_proto::NodeKey,
+    selected: (&str, &scheduler_proto::CodexGrant),
+    status: http::StatusCode,
+    headers: &http::HeaderMap,
+    body: Option<&str>,
+) -> Option<scheduler_proto::QuotaHeaders> {
+    gateway_upstream::FailoverRunner::apply_codex_response_on(
+        engine, hook, key, selected, status, headers, body,
+    )
 }
 
 pub(super) struct CodexImageStreamStart {
@@ -826,7 +841,19 @@ pub(super) async fn execute_codex_account_op_stream_with_failover(
 
         match dispatch_res {
             Ok(mut resp) => {
+                let observe = |body| {
+                    observe_image_response(
+                        &dp.engine,
+                        dp.failover.codex_runtime_persist_hook(),
+                        node.node_key.clone(),
+                        (&vm_id, &node.codex_grant),
+                        resp.status,
+                        &resp.headers,
+                        body,
+                    )
+                };
                 if resp.status.is_success() {
+                    observe(None);
                     return Ok(CodexImageStreamStart {
                         status: resp.status,
                         headers: resp.headers,
@@ -846,18 +873,7 @@ pub(super) async fn execute_codex_account_op_stream_with_failover(
                 .and_then(Result::ok)
                 .unwrap_or_default();
                 let raw_text = String::from_utf8_lossy(&raw).into_owned();
-                let _ = gateway_upstream::quota_headers::apply_upstream_response_telemetry(
-                    &dp.engine,
-                    node.node_key.clone(),
-                    resp.status,
-                    &resp.headers,
-                    Some(&raw_text),
-                );
-                let qh = gateway_upstream::quota_headers::to_scheduler_quota_headers_with_context(
-                    &resp.headers,
-                    Some(&raw_text),
-                    dp.engine.now_ms(),
-                );
+                let qh = observe(Some(&raw_text));
                 let can_failover = is_failoverable_action_status(resp.status)
                     && gateway_upstream::quota_headers::should_failover_header_or_body(
                         &resp.headers,

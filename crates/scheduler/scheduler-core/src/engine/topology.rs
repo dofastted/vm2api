@@ -218,6 +218,11 @@ fn compute_snapshot_evictions(
     (evict_nodes, evict_pool_nodes)
 }
 
+enum TelemetryIngress<'a> {
+    Batch,
+    Codex(&'a scheduler_proto::CodexGrant),
+}
+
 impl SchedulerEngine {
     /// Populate `SchedulerEngine` topology directly from PG18 (`scheduler_pools`,
     /// `scheduler_pool_members`, `proxies`, `RuntimeViewStore`) before hosted Node pushes
@@ -259,7 +264,7 @@ impl SchedulerEngine {
                 merged.overlay_added_models,
                 bypass_set.clone(),
             );
-            self.config.store(Arc::new(indexed));
+            self.publish_snapshot(indexed);
             self.bootstrapped.store(true, Ordering::Release);
             (node_meta, bypass_set)
         };
@@ -428,7 +433,7 @@ impl SchedulerEngine {
                 bypass_set.clone(),
             );
             let (evict_nodes, evict_pool_nodes) = compute_snapshot_evictions(&cur, &indexed);
-            self.config.store(Arc::new(indexed));
+            self.publish_snapshot(indexed);
             if has_nodes {
                 self.bootstrapped.store(true, Ordering::Release);
             }
@@ -514,7 +519,7 @@ impl SchedulerEngine {
                 .as_ref()
                 .map(|q| q.quota.daily_session_gate.reset_timezone.clone())
                 .unwrap_or_else(|| CompactString::const_new("UTC"));
-            self.config.store(Arc::new(indexed));
+            self.publish_snapshot(indexed);
             (daily_tz, node_meta, bypass_set)
         };
 
@@ -774,6 +779,15 @@ impl SchedulerEngine {
             }
             let rt = self.get_or_ensure_node_state(&p.node_key);
             let mut st = rt.inner.lock();
+            if p.node_type == NodeType::CodexVm
+                && st
+                    .codex_grant
+                    .as_ref()
+                    .and_then(|owner| owner.resolve(&p.node_key, &p.codex_grant))
+                    .is_none()
+            {
+                continue;
+            }
             if p.permanent {
                 st.permanent_unschedulable = true;
                 st.permanent_reason = Some(p.reason.clone());
@@ -906,7 +920,7 @@ impl SchedulerEngine {
             );
             let cred_health_policy = indexed.raw.credential_health;
             let (evict_nodes, evict_pool_nodes) = compute_snapshot_evictions(&cur, &indexed);
-            self.config.store(Arc::new(indexed));
+            self.publish_snapshot(indexed);
             self.bootstrapped.store(true, Ordering::Release);
             self.control_plane_bootstrapped
                 .store(true, Ordering::Release);
@@ -996,6 +1010,47 @@ impl SchedulerEngine {
             .store(mask, Ordering::Release);
     }
 
+    /// Complete the runtime identity only. The file still owns configuration
+    /// and billing, and may be mirrored after this engine has already started.
+    pub fn restore_codex_binding(
+        &self,
+        key: &scheduler_proto::NodeKey,
+        owner: &scheduler_proto::CodexGrant,
+    ) {
+        let _guard = self.health_tracker.lock_codex(key);
+        let Some(current) = self.config.load().codex_grant(key) else {
+            return;
+        };
+        if !owner.completes(&current)
+            || owner.resolve(key, &current).is_none()
+            || self.health_tracker.resolve(key, &current).as_ref() != Some(&current)
+        {
+            return;
+        }
+        self.health_tracker.bind_codex(key, owner);
+        self.get_or_ensure_node_state(key)
+            .bind_codex_grant(owner.clone());
+    }
+
+    fn publish_snapshot(&self, indexed: IndexedSnapshot) {
+        // Bind under each node lock before publishing. Old snapshots must pass both
+        // the node and snapshot checks during this interval.
+        for node in &indexed.raw.nodes {
+            if let Some(grant) = indexed.codex_grant(&node.node_key) {
+                let _guard = self.health_tracker.lock_codex(&node.node_key);
+                // Re-reading an unmirrored file must not undo a PG binding.
+                let grant = self
+                    .health_tracker
+                    .resolve(&node.node_key, &grant)
+                    .unwrap_or(grant);
+                self.health_tracker.bind_codex(&node.node_key, &grant);
+                self.get_or_ensure_node_state(&node.node_key)
+                    .bind_codex_grant(grant);
+            }
+        }
+        self.config.store(Arc::new(indexed));
+    }
+
     #[inline]
     pub fn is_dataplane_owned(&self, node_type: NodeType) -> bool {
         (self.dataplane_owned_node_types.load(Ordering::Acquire) & node_type_mask(node_type)) != 0
@@ -1013,7 +1068,7 @@ impl SchedulerEngine {
         source: TelemetrySource,
         req: TelemetryBatchRequest,
     ) -> TelemetryBatchResponse {
-        self.update_telemetry_from_at(source, req, self.now_ms(), None)
+        self.apply_telemetry_batch(source, req, self.now_ms(), TelemetryIngress::Batch)
     }
 
     /// Passive Codex readings use the ingress clock for parsing, admission and persistence.
@@ -1022,7 +1077,17 @@ impl SchedulerEngine {
         source: TelemetrySource,
         req: TelemetryBatchRequest,
         now: u64,
-        grant: Option<&scheduler_proto::CodexGrant>,
+        grant: &scheduler_proto::CodexGrant,
+    ) -> TelemetryBatchResponse {
+        self.apply_telemetry_batch(source, req, now, TelemetryIngress::Codex(grant))
+    }
+
+    fn apply_telemetry_batch(
+        &self,
+        source: TelemetrySource,
+        req: TelemetryBatchRequest,
+        now: u64,
+        ingress: TelemetryIngress<'_>,
     ) -> TelemetryBatchResponse {
         let snap = self.config.load();
         let daily_tz = snap
@@ -1094,12 +1159,22 @@ impl SchedulerEngine {
                 source,
                 now,
                 node_cfg.and_then(|node| node.account_session_key.as_ref()),
-                || {
-                    grant.is_none_or(|expected| {
-                        snap.codex_grant(&upd.node_key).as_ref() == Some(expected)
-                            && self.config.load().codex_grant(&upd.node_key).as_ref()
-                                == Some(expected)
-                    })
+                |state| match ingress {
+                    TelemetryIngress::Codex(expected) => {
+                        let current = snap.codex_grant(&upd.node_key);
+                        self.config.load().codex_grant(&upd.node_key) == current
+                            && state.codex_grant.as_ref().is_some_and(|owner| {
+                                current
+                                    .as_ref()
+                                    .is_some_and(|g| owner.resolve(&upd.node_key, g).is_some())
+                                    && owner.resolve(&upd.node_key, expected).is_some()
+                            })
+                    }
+                    TelemetryIngress::Batch => {
+                        source != TelemetrySource::DataPlane
+                            || node_type != Some(NodeType::CodexVm)
+                            || !owned
+                    }
                 },
             ) else {
                 continue;
@@ -1107,6 +1182,7 @@ impl SchedulerEngine {
             if health_mode == CredentialHealthMode::Enforce
                 && (source == TelemetrySource::ControlPlane || gemini_full)
             {
+                let _guard = self.health_tracker.lock_codex(&upd.node_key);
                 if let Some(v) = self.health_tracker.verdict_for(&upd.node_key, now) {
                     if self
                         .apply_health_verdict_to_node(&upd.node_key, &v)

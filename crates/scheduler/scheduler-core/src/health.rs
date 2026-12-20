@@ -168,6 +168,7 @@ pub enum FailureVerdict {
 
 #[derive(Clone, Debug)]
 pub struct PoisonNodeSnapshot {
+    pub codex_grant: scheduler_proto::CodexGrant,
     pub node_key: NodeKey,
     pub exit_id: Option<String>,
     pub model: CompactString,
@@ -565,6 +566,14 @@ pub fn apply_failure(
         // A stale host snapshot can advertise a removed or onboarding environment.
         // Give discovery time to catch up without treating it as a revoked account.
         let mut st = node_rt.inner.lock();
+        if lease.node_type == NodeType::CodexVm
+            && st
+                .codex_grant
+                .as_ref()
+                .is_some_and(|g| g != &lease.codex_grant)
+        {
+            return FailureVerdict::Recorded;
+        }
         let until = now_ms.saturating_add(3_000);
         if st.node_cooldown_until_ms < until {
             st.node_cooldown_until_ms = until;
@@ -574,7 +583,8 @@ pub fn apply_failure(
         return FailureVerdict::Recorded;
     }
 
-    if let Some(qh) = &failure.quota_headers
+    if lease.node_type != NodeType::CodexVm
+        && let Some(qh) = &failure.quota_headers
         && !qh.skip_live_telemetry
     {
         apply_quota_headers(&node_rt, qh);
@@ -589,6 +599,14 @@ pub fn apply_failure(
         let scope = lease.model.clone();
         let dur_ms = {
             let mut st = node_rt.inner.lock();
+            if lease.node_type == NodeType::CodexVm
+                && st
+                    .codex_grant
+                    .as_ref()
+                    .is_some_and(|g| g != &lease.codex_grant)
+            {
+                return FailureVerdict::Recorded;
+            }
             let entry = st
                 .model_cooldowns
                 .entry(scope.clone())
@@ -630,6 +648,14 @@ pub fn apply_failure(
     // 2. Permanent account ban / unrecoverable fault
     if effective_class == ErrorClass::PermanentBan {
         let mut st = node_rt.inner.lock();
+        if lease.node_type == NodeType::CodexVm
+            && st
+                .codex_grant
+                .as_ref()
+                .is_some_and(|g| g != &lease.codex_grant)
+        {
+            return FailureVerdict::Recorded;
+        }
         st.permanent_unschedulable = true;
         st.permanent_reason = Some(CompactString::from(
             failure.error_message.as_deref().unwrap_or("permanent_ban"),
@@ -637,6 +663,7 @@ pub fn apply_failure(
         st.sync_fast(&node_rt.fast);
         drop(st);
         delta_ring.record_penalty_upsert(NodePenaltyDto {
+            codex_grant: lease.codex_grant.clone(),
             node_key: lease.node_key.clone(),
             node_type: lease.node_type,
             node_id: lease.node_id.clone(),
@@ -681,6 +708,7 @@ pub fn apply_failure(
                 .is_none_or(|m| m.until_ms <= now_ms);
         (
             PoisonNodeSnapshot {
+                codex_grant: lease.codex_grant.clone(),
                 node_key: lease.node_key.clone(),
                 exit_id: normalize_exit_id(failure.exit_id.as_deref()),
                 model: model_snap_key.clone(),
@@ -722,6 +750,14 @@ pub fn apply_failure(
 
     {
         let mut st = node_rt.inner.lock();
+        if lease.node_type == NodeType::CodexVm
+            && st
+                .codex_grant
+                .as_ref()
+                .is_some_and(|g| g != &lease.codex_grant)
+        {
+            return FailureVerdict::Recorded;
+        }
         let was_ban_probe = st.is_half_open_probe_lease(&lease.lease_id);
         match effective_class {
             ErrorClass::RateLimit429 => {
@@ -855,6 +891,7 @@ pub fn apply_failure(
                             if dur_ms > LONG_COOLDOWN_PERSIST_THRESHOLD_MS {
                                 pre_snap.persisted_node_penalty = true;
                                 penalty_to_persist = Some(NodePenaltyDto {
+                                    codex_grant: lease.codex_grant.clone(),
                                     node_key: lease.node_key.clone(),
                                     node_type: lease.node_type,
                                     node_id: lease.node_id.clone(),
@@ -927,6 +964,7 @@ pub fn apply_failure(
                             if dur_ms > LONG_COOLDOWN_PERSIST_THRESHOLD_MS {
                                 pre_snap.persisted_model_penalty = true;
                                 penalty_to_persist = Some(NodePenaltyDto {
+                                    codex_grant: lease.codex_grant.clone(),
                                     node_key: lease.node_key.clone(),
                                     node_type: lease.node_type,
                                     node_id: lease.node_id.clone(),
@@ -1011,6 +1049,7 @@ pub fn apply_failure(
                     if dur_ms > LONG_COOLDOWN_PERSIST_THRESHOLD_MS {
                         pre_snap.persisted_node_penalty = true;
                         penalty_to_persist = Some(NodePenaltyDto {
+                            codex_grant: lease.codex_grant.clone(),
                             node_key: lease.node_key.clone(),
                             node_type: lease.node_type,
                             node_id: lease.node_id.clone(),
@@ -1069,6 +1108,7 @@ pub fn apply_failure(
                     if dur_ms > LONG_COOLDOWN_PERSIST_THRESHOLD_MS {
                         pre_snap.persisted_model_penalty = true;
                         penalty_to_persist = Some(NodePenaltyDto {
+                            codex_grant: lease.codex_grant.clone(),
                             node_key: lease.node_key.clone(),
                             node_type: lease.node_type,
                             node_id: lease.node_id.clone(),
@@ -1159,6 +1199,7 @@ pub fn apply_failure(
                     if dur_ms > LONG_COOLDOWN_PERSIST_THRESHOLD_MS {
                         pre_snap.persisted_node_penalty = true;
                         penalty_to_persist = Some(NodePenaltyDto {
+                            codex_grant: lease.codex_grant.clone(),
                             node_key: lease.node_key.clone(),
                             node_type: lease.node_type,
                             node_id: lease.node_id.clone(),
@@ -1207,6 +1248,7 @@ pub fn apply_failure(
                     if dur_ms > LONG_COOLDOWN_PERSIST_THRESHOLD_MS {
                         pre_snap.persisted_model_penalty = true;
                         penalty_to_persist = Some(NodePenaltyDto {
+                            codex_grant: lease.codex_grant.clone(),
                             node_key: lease.node_key.clone(),
                             node_type: lease.node_type,
                             node_id: lease.node_id.clone(),
@@ -1260,6 +1302,7 @@ pub fn apply_failure(
                 if dur_ms > LONG_COOLDOWN_PERSIST_THRESHOLD_MS {
                     pre_snap.persisted_node_penalty = true;
                     penalty_to_persist = Some(NodePenaltyDto {
+                        codex_grant: lease.codex_grant.clone(),
                         node_key: lease.node_key.clone(),
                         node_type: lease.node_type,
                         node_id: lease.node_id.clone(),
@@ -1299,6 +1342,7 @@ pub fn apply_failure(
                         if dur_ms > LONG_COOLDOWN_PERSIST_THRESHOLD_MS {
                             pre_snap.persisted_node_penalty = true;
                             penalty_to_persist = Some(NodePenaltyDto {
+                                codex_grant: lease.codex_grant.clone(),
                                 node_key: lease.node_key.clone(),
                                 node_type: lease.node_type,
                                 node_id: lease.node_id.clone(),
@@ -1332,6 +1376,7 @@ pub fn apply_failure(
                         if dur_ms > LONG_COOLDOWN_PERSIST_THRESHOLD_MS {
                             pre_snap.persisted_model_penalty = true;
                             penalty_to_persist = Some(NodePenaltyDto {
+                                codex_grant: lease.codex_grant.clone(),
                                 node_key: lease.node_key.clone(),
                                 node_type: lease.node_type,
                                 node_id: lease.node_id.clone(),
@@ -1376,6 +1421,7 @@ pub fn apply_failure(
                     if dur_ms > LONG_COOLDOWN_PERSIST_THRESHOLD_MS {
                         pre_snap.persisted_node_penalty = true;
                         penalty_to_persist = Some(NodePenaltyDto {
+                            codex_grant: lease.codex_grant.clone(),
                             node_key: lease.node_key.clone(),
                             node_type: lease.node_type,
                             node_id: lease.node_id.clone(),
@@ -1441,6 +1487,7 @@ pub fn apply_failure(
                     if dur_ms > LONG_COOLDOWN_PERSIST_THRESHOLD_MS {
                         pre_snap.persisted_node_penalty = true;
                         penalty_to_persist = Some(NodePenaltyDto {
+                            codex_grant: lease.codex_grant.clone(),
                             node_key: lease.node_key.clone(),
                             node_type: lease.node_type,
                             node_id: lease.node_id.clone(),
@@ -1545,6 +1592,9 @@ pub fn apply_failure(
             for h in &hits {
                 if let Some(rt) = nodes.get(&h.node_key) {
                     let mut st = rt.inner.lock();
+                    if st.codex_grant.as_ref().is_some_and(|g| g != &h.codex_grant) {
+                        continue;
+                    }
                     st.node_cooldown_until_ms = h.prev_node_cooldown_until_ms;
                     st.node_cooldown_reason = h.prev_node_cooldown_reason.clone();
                     st.node_cooldown_step = h.prev_node_cooldown_step;
@@ -1567,12 +1617,14 @@ pub fn apply_failure(
                 }
                 if h.persisted_node_penalty {
                     delta_ring.record_penalty_delete(PenaltyDeleteKeyDto {
+                        codex_grant: h.codex_grant.clone(),
                         node_key: h.node_key.clone(),
                         model_scope: CompactString::const_new("*"),
                     });
                 }
                 if h.persisted_model_penalty {
                     delta_ring.record_penalty_delete(PenaltyDeleteKeyDto {
+                        codex_grant: h.codex_grant.clone(),
                         node_key: h.node_key.clone(),
                         model_scope: h.model.clone(),
                     });
@@ -1821,6 +1873,7 @@ fn is_provider_recently_healthy(
 /// Returns `true` if any active cooldown/restriction was cleared (signaling callers to trigger O(1) handoff).
 #[allow(clippy::too_many_arguments)]
 pub fn record_healthy_recovery(
+    grant: &scheduler_proto::CodexGrant,
     node_key: &NodeKey,
     model: &CompactString,
     quota_group: Option<&str>,
@@ -1835,6 +1888,7 @@ pub fn record_healthy_recovery(
     let mut deleted_model_scopes = smallvec::SmallVec::<[CompactString; 3]>::new();
     let mut cleared_active_cooldown = false;
     let scopes = applicable_cooldown_scopes(model, quota_group);
+    let owner;
     {
         let mut st = node_rt.inner.lock();
         if let Some(lid) = committed_lease_id {
@@ -1842,6 +1896,15 @@ pub fn record_healthy_recovery(
                 st.committed_leases.insert(lid.clone());
             }
         }
+        owner = match &st.codex_grant {
+            Some(current) => {
+                let Some(resolved) = current.resolve(node_key, grant) else {
+                    return false;
+                };
+                resolved
+            }
+            None => grant.clone(),
+        };
         // Q1 = B: the half-open probe succeeded -> the transient ban is released.
         if let Some(lid) = success_lease_id {
             if st.release_transient_ban_on_probe_success(lid) {
@@ -1927,12 +1990,14 @@ pub fn record_healthy_recovery(
     }
     if delete_node_penalty {
         delta_ring.record_penalty_delete(PenaltyDeleteKeyDto {
+            codex_grant: owner.clone(),
             node_key: node_key.clone(),
             model_scope: CompactString::const_new("*"),
         });
     }
     for scope in deleted_model_scopes {
         delta_ring.record_penalty_delete(PenaltyDeleteKeyDto {
+            codex_grant: owner.clone(),
             node_key: node_key.clone(),
             model_scope: scope,
         });
@@ -1950,11 +2015,13 @@ pub fn unrest_node(
     permanent_only: bool,
 ) -> UnrestResponse {
     let mut cleared_cooldowns = 0usize;
+    let mut grant = Default::default();
     let mut sink_cleared = false;
     let mut cleared_scopes: Vec<CompactString> = Vec::new();
 
     if let Some(rt) = nodes.get(node_key) {
         let mut st = rt.inner.lock();
+        grant = st.codex_grant.clone().unwrap_or_default();
         if permanent_only {
             if st.permanent_unschedulable {
                 st.permanent_unschedulable = false;
@@ -2037,6 +2104,7 @@ pub fn unrest_node(
 
     for scope in cleared_scopes {
         delta_ring.record_penalty_delete(PenaltyDeleteKeyDto {
+            codex_grant: grant.clone(),
             node_key: node_key.clone(),
             model_scope: scope,
         });
@@ -2069,6 +2137,7 @@ mod tests {
     fn kernel_busy_records_repeated_failures_without_node_penalty() {
         let node_key = CompactString::const_new("claude_vm:n1");
         let lease = ActiveLease {
+            codex_grant: Default::default(),
             image_scope: None,
             lease_id: CompactString::const_new("lease_1"),
             request_id: CompactString::const_new("req_busy"),
@@ -2195,6 +2264,7 @@ mod tests {
     #[test]
     fn codex_account_model_unsupported_400_cools_only_that_model() {
         let mk_lease = |node_key: &CompactString, node_type: NodeType| ActiveLease {
+            codex_grant: Default::default(),
             image_scope: None,
             lease_id: CompactString::const_new("lease_1"),
             request_id: CompactString::const_new("req_model_unsupported"),
@@ -2400,6 +2470,7 @@ mod tests {
 
         // 3. Delayed `commit` thread now enters `record_healthy_recovery(..., Some(&lid), ...)`
         let _ = record_healthy_recovery(
+            &Default::default(),
             &node_key,
             &model,
             None,
@@ -2419,6 +2490,7 @@ mod tests {
     #[test]
     fn poison_tracker_requires_distinct_exit_id_when_present_and_preserves_none_behavior() {
         let make_lease = |node_id: &str, req_id: &str| ActiveLease {
+            codex_grant: Default::default(),
             image_scope: None,
             lease_id: CompactString::from(format!("ls_{node_id}_{req_id}")),
             request_id: CompactString::from(req_id),
@@ -2635,6 +2707,7 @@ mod tests {
         );
 
         let make_gemini_lease = |id: &str, nk: &NodeKey| ActiveLease {
+            codex_grant: Default::default(),
             image_scope: None,
             lease_id: CompactString::from(format!("l_{id}")),
             request_id: CompactString::const_new("req_gem_timeout_poison"),
@@ -2772,6 +2845,7 @@ mod tests {
     fn out_of_range_hydrated_ladder_step_never_panics_and_overloaded_529_honors_scopes() {
         let node_key = CompactString::const_new("gemini_env:g_step");
         let mut lease = ActiveLease {
+            codex_grant: Default::default(),
             image_scope: None,
             lease_id: CompactString::const_new("lease_step"),
             request_id: CompactString::const_new("req_step"),
@@ -2892,6 +2966,7 @@ mod tests {
             );
         }
         let cleared = record_healthy_recovery(
+            &Default::default(),
             &node_key,
             &lease.model,
             Some("pro"),
@@ -2938,6 +3013,7 @@ mod tests {
     fn api_endpoint_429_retry_after_cools_down_and_recovers_after_expiry() {
         let node_key = CompactString::const_new("api_endpoint:anth-097");
         let lease = ActiveLease {
+            codex_grant: Default::default(),
             image_scope: None,
             lease_id: CompactString::const_new("lease_api_429"),
             request_id: CompactString::const_new("req_api_429"),
@@ -3219,6 +3295,7 @@ mod tests {
             "single-key ApiEndpoint must immediately recover once all_api_keys_cooling expires"
         );
         assert!(record_healthy_recovery(
+            &Default::default(),
             &node_key,
             &lease.model,
             None,

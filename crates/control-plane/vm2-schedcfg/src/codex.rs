@@ -77,6 +77,16 @@ pub fn resolve_codex_account_session_key(vm: &Value) -> String {
     String::new()
 }
 
+pub fn quota_grant(vm: &Value) -> scheduler_proto::CodexGrant {
+    scheduler_proto::CodexGrant {
+        account_key: codex_chatgpt_account_session_key(vm)
+            .unwrap_or_default()
+            .into(),
+        version: grant_version(vm),
+    }
+    .for_slot(vm["id"].as_str().unwrap_or_default().trim())
+}
+
 pub fn grant_version(vm: &Value) -> Option<u64> {
     let version = vm.pointer("/codex/_token_version")?.as_f64()?;
     (version >= 0.0 && version.fract() == 0.0).then_some(version as u64)
@@ -748,10 +758,27 @@ pub fn backfill_codex_runtime_extra(
     merged_extra
 }
 
+pub(crate) fn runtime_grant_matches(vm: &Value, row: &Value) -> bool {
+    match row.pointer("/extra/codex_grant_version") {
+        Some(version) => version
+            .as_u64()
+            .is_some_and(|v| Some(v) == grant_version(vm)),
+        None => {
+            grant_version(vm).is_none()
+                || scheduler_proto::codex_quota::legacy_quota_owned(
+                    &row["extra"],
+                    chatgpt_account_key(row.get("chatgpt_account_id")).as_deref(),
+                    codex_chatgpt_account_session_key(vm).as_deref(),
+                )
+        }
+    }
+}
+
 /// `mergeCodexRuntimeIntoVm(vm, rt)` (pool/codex-runtime-store.mjs:129): the pure overlay of the
 /// live `codex_slot_runtime` record (see [`build_codex_node`] for its shape) onto a raw record or a
 /// `summarizeVm()` summary. `now` is the clock `buildCodexUsageView` reads (`Date.now()` in Node).
 pub fn merge_codex_runtime_into_vm(vm: &Value, rt: Option<&Value>, now: f64) -> Value {
+    let rt = rt.filter(|r| runtime_grant_matches(vm, r));
     if !truthy(Some(vm)) || !is_codex_vm(vm) {
         return vm.clone();
     }

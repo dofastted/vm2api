@@ -2403,6 +2403,16 @@ pub trait PackageExit: Send + Sync {
 /// serialised with refreshes. `refuse_if_newer`: a newer credential on disk is not overwritten
 /// (`Err` code `credential_newer_on_disk`, checked under those locks).
 pub trait PackageCredentials: Send + Sync {
+    /// Keep the gateway refresh mutex across the record read, both credential modes,
+    /// final metadata writes and rollback. Offline writers have no refresh service.
+    fn lock_codex(&self, _id: &str) -> Result<Option<Box<dyn Send>>, PkgError> {
+        Ok(None)
+    }
+
+    fn commit_codex(&self, _id: &str, _record: &JsObject) -> Result<(), PkgError> {
+        Ok(())
+    }
+
     fn write(
         &self,
         vm_id: &str,
@@ -2576,6 +2586,73 @@ pub struct PackageCommit<'a> {
     pub now_ms: i64,
 }
 
+pub fn next_codex_version(record: &JsObject) -> f64 {
+    match record.get("codex").and_then(|c| c.get("_token_version")) {
+        Some(JsValue::Number(n)) if n.is_finite() && *n >= 0.0 => n + 1.0,
+        _ => 1.0,
+    }
+}
+
+/// Retain slot settings but never carry account data across a package replacement.
+pub fn replace_codex_account(record: &mut JsObject, first: &JsObject) {
+    let mut codex = plain(record.get("codex")).cloned().unwrap_or_default();
+    codex.set("_token_version", next_codex_version(record));
+    for key in [
+        "extra",
+        "usage",
+        "credits",
+        "reset_credits",
+        "window_history",
+        "refresh_error",
+        "refresh_error_at",
+        "expires_at",
+        "plan_type",
+        "organization_id",
+        "workspace_id",
+    ] {
+        codex.remove(key);
+    }
+    for key in [
+        "codex_extra",
+        "codex_usage",
+        "codex_credits",
+        "reset_credits",
+        "refresh_error",
+        "refresh_error_at",
+        "email",
+        "plan_type",
+        "chatgpt_plan_type",
+        "workspace_id",
+        "organization_id",
+        "temp_unschedulable_until",
+        "temp_unschedulable_reason",
+    ] {
+        record.remove(key);
+    }
+    for key in [
+        "email",
+        "chatgpt_account_id",
+        "chatgpt_plan_type",
+        "chatgpt_subscription_active_until",
+    ] {
+        codex.remove(key);
+        if let Some(value) = first.get(key).filter(|v| v.truthy()) {
+            codex.set(key, value.clone());
+        }
+    }
+    if let Some(email) = codex.get("email") {
+        record.set("email", email.clone());
+    }
+    codex.set("has_access", truthy(first.get("access_token")));
+    codex.set("has_refresh", truthy(first.get("refresh_token")));
+    let exp = crate::engine::js_number(first.get("expires_at"));
+    if exp.is_finite() && exp > 0.0 {
+        codex.set("expires_at", exp);
+    }
+    codex.set("source", "vm_package_import");
+    record.set("codex", codex);
+}
+
 impl PackageCommit<'_> {
     fn vms_dir(&self) -> PathBuf {
         Path::new(self.project_root).join("vms")
@@ -2714,6 +2791,11 @@ impl PackageCommit<'_> {
         }
         let env = spec.environment.clone().unwrap_or_default();
         let pkg_is_codex = spec.vm.get("platform").and_then(JsValue::as_str) == Some("openai");
+        let _codex_guard = if pkg_is_codex && spec.credential.is_some() {
+            self.credentials.lock_codex(&id)?
+        } else {
+            None
+        };
         let pkg_provider = if pkg_is_codex { "openai" } else { "anthropic" };
         let create_runtime = or(&[spec.vm.get("runtime_type"), env.get("runtime_type")])
             .filter(|v| v.truthy())
@@ -3530,6 +3612,9 @@ impl PackageCommit<'_> {
                 );
                 self.identity.lifecycle(ev);
             }
+            if pkg_is_codex && spec.credential.is_some() {
+                self.credentials.commit_codex(&id, &saved)?;
+            }
             Ok(Committed {
                 status: if create { 201 } else { 200 },
                 vm: saved,
@@ -3612,35 +3697,7 @@ impl PackageCommit<'_> {
                     .map_err(|e| fail("credential_write_failed", &e.to_string()))?;
             }
             if let Some(first) = accounts.first().and_then(JsValue::as_object) {
-                let mut codex = plain(record.get("codex")).cloned().unwrap_or_default();
-                codex.set("has_access", truthy(first.get("access_token")));
-                codex.set("has_refresh", truthy(first.get("refresh_token")));
-                if let Some(v) = first.get("email").filter(|v| v.truthy()) {
-                    codex.set("email", v.clone());
-                    record.set("email", v.clone());
-                }
-                if let Some(v) = first.get("chatgpt_account_id").filter(|v| v.truthy()) {
-                    codex.set("chatgpt_account_id", v.clone());
-                }
-                if let Some(v) = first.get("chatgpt_plan_type").filter(|v| v.truthy()) {
-                    codex.set("chatgpt_plan_type", v.clone());
-                }
-                if let Some(v) = first
-                    .get("chatgpt_subscription_active_until")
-                    .filter(|v| v.truthy())
-                {
-                    codex.set("chatgpt_subscription_active_until", v.clone());
-                }
-                let exp = crate::engine::js_number(first.get("expires_at"));
-                if exp.is_finite() && exp > 0.0 {
-                    codex.set("expires_at", exp);
-                }
-                codex.set("source", "vm_package_import");
-                codex.remove("refresh_error");
-                codex.remove("refresh_error_at");
-                record.remove("refresh_error");
-                record.remove("refresh_error_at");
-                record.set("codex", codex);
+                replace_codex_account(record, first);
                 record.set("updated_at", iso_from_ms(self.now_ms));
                 self.store
                     .write(id, record)
@@ -3986,6 +4043,19 @@ mod codex_credential_writer_tests {
             .join("vm-pkg-01")
             .join("codex-credentials.json");
         (out, cred_path, record, creds)
+    }
+
+    #[test]
+    fn package_starts_new_codex_generation() {
+        for shared in [true, false] {
+            let (out, path, record, _) = run(Ok(shared));
+            out.unwrap();
+            fs::remove_dir_all(path.ancestors().nth(3).unwrap()).unwrap();
+            assert_eq!(
+                record.get("codex").unwrap().get("_token_version"),
+                Some(&JsValue::Number(1.0))
+            );
+        }
     }
 
     #[test]

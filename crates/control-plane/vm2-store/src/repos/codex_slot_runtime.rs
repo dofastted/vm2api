@@ -6,6 +6,7 @@
 use super::{Committed, committed, committed_if};
 use crate::Store;
 use crate::error::Result;
+use gateway_store::codex_grant::{CodexGrant, claim_codex_grant};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -227,7 +228,7 @@ pub const REFRESH_ERROR_ACCOUNT_KEY: &str = "codex_refresh_error_account";
 const SET_REFRESH_ERROR_SQL: &str = "\
 INSERT INTO codex_slot_runtime (vm_id, refresh_error, refresh_error_at, updated_at, extra_json) \
 VALUES ($1, $2, $3, $3, \
-  jsonb_strip_nulls(jsonb_build_object('codex_refresh_error_account', $4::text))::text) \
+  jsonb_strip_nulls(jsonb_build_object('codex_refresh_error_account', $4::text, 'codex_grant_version', $5::text::numeric))::text) \
 ON CONFLICT (vm_id) DO UPDATE SET \
   refresh_error = EXCLUDED.refresh_error, \
   refresh_error_at = EXCLUDED.refresh_error_at, \
@@ -410,6 +411,15 @@ pub struct CodexSlotRuntimeRepo {
     store: Store,
 }
 
+fn stamp_grant(row: &mut CodexSlotRuntimeRecord, grant: &CodexGrant) {
+    if let Some(version) = grant.version {
+        if !row.extra.is_object() {
+            row.extra = Value::Object(Map::new());
+        }
+        row.extra["codex_grant_version"] = Value::from(version);
+    }
+}
+
 // FOR UPDATE cannot lock a missing row. Both paths that can create it must take this lock first.
 async fn lock_slot(tx: &deadpool_postgres::Transaction<'_>, id: &str) -> Result<()> {
     tx.query_one(
@@ -477,10 +487,18 @@ impl CodexSlotRuntimeRepo {
     pub async fn upsert(
         &self,
         rec: &CodexSlotRuntimeRecord,
-    ) -> Result<Committed<CodexSlotRuntimeRecord>> {
-        let c = self.store.db().write().await?;
-        let saved = write_row(&c, UPSERT_SQL, rec, || self.store.now_iso()).await?;
-        Ok(committed(saved, &["codex_slot_runtime"]))
+        grant: &CodexGrant,
+    ) -> Result<Committed<Option<CodexSlotRuntimeRecord>>> {
+        let mut c = self.store.db().write().await?;
+        let tx = c.transaction().await?;
+        if !claim_codex_grant(&tx, rec.vm_id.trim(), grant).await? {
+            return Ok(Committed::new(None, super::Invalidation::none()));
+        }
+        let mut next = rec.clone();
+        stamp_grant(&mut next, grant);
+        let saved = write_row(&tx, UPSERT_SQL, &next, || self.store.now_iso()).await?;
+        tx.commit().await?;
+        Ok(committed(Some(saved), &["codex_slot_runtime"]))
     }
 
     /// Read-modify-write of one row under its row lock: `merge` gets the current row (`None` when
@@ -491,10 +509,39 @@ impl CodexSlotRuntimeRepo {
     pub async fn merge_with<F>(
         &self,
         vm_id: &str,
+        grant: &CodexGrant,
         merge: F,
     ) -> Result<Committed<Option<CodexSlotRuntimeRecord>>>
     where
         F: FnOnce(Option<CodexSlotRuntimeRecord>) -> Option<CodexSlotRuntimeRecord>,
+    {
+        self.merge_locked(vm_id, grant, false, |held, _| merge(held))
+            .await
+    }
+
+    /// A queued passive observation can predate the authenticated binding. Resolve
+    /// it against the locked revision before merging even if no runtime row exists.
+    pub async fn merge_passive<F>(
+        &self,
+        vm_id: &str,
+        grant: &CodexGrant,
+        merge: F,
+    ) -> Result<Committed<Option<CodexSlotRuntimeRecord>>>
+    where
+        F: FnOnce(Option<CodexSlotRuntimeRecord>, &CodexGrant) -> Option<CodexSlotRuntimeRecord>,
+    {
+        self.merge_locked(vm_id, grant, true, merge).await
+    }
+
+    async fn merge_locked<F>(
+        &self,
+        vm_id: &str,
+        grant: &CodexGrant,
+        passive: bool,
+        merge: F,
+    ) -> Result<Committed<Option<CodexSlotRuntimeRecord>>>
+    where
+        F: FnOnce(Option<CodexSlotRuntimeRecord>, &CodexGrant) -> Option<CodexSlotRuntimeRecord>,
     {
         let id = vm_id.trim();
         if id.is_empty() {
@@ -502,7 +549,27 @@ impl CodexSlotRuntimeRepo {
         }
         let mut c = self.store.db().write().await?;
         let tx = c.transaction().await?;
-        lock_slot(&tx, id).await?;
+        let owner = if claim_codex_grant(&tx, id, grant).await? {
+            Some(grant.clone())
+        } else if passive && let Some(version) = grant.version {
+            tx.query_opt(
+                "SELECT grant_account FROM codex_slot_revision WHERE vm_id=$1
+                AND grant_version=$2::text::numeric AND grant_account IS NOT NULL FOR UPDATE",
+                &[&id, &version.to_string()],
+            )
+            .await?
+            .map(|row| CodexGrant {
+                account_key: row.get::<_, String>(0).into(),
+                version: Some(version),
+            })
+            .filter(|g| g.completes(grant))
+        } else {
+            None
+        };
+        let Some(owner) = owner else {
+            tx.rollback().await?;
+            return Ok(Committed::new(None, super::Invalidation::none()));
+        };
         let row = tx
             .query_opt(
                 "SELECT vm_id, chatgpt_account_id, email, plan_type, chatgpt_plan_type, \
@@ -516,7 +583,7 @@ impl CodexSlotRuntimeRepo {
             .await?;
         let held = row.as_ref().map(decode_row);
         let mut revision = row_revision(held.as_ref());
-        let Some(mut next) = merge(held) else {
+        let Some(mut next) = merge(held, &owner) else {
             tx.rollback().await?;
             return Ok(Committed::new(None, super::Invalidation::none()));
         };
@@ -532,9 +599,64 @@ impl CodexSlotRuntimeRepo {
             revision = high.get::<_, i64>(0) as u64;
         }
         set_row_revision(&mut next, revision.saturating_add(1));
+        stamp_grant(&mut next, &owner);
         let saved = write_row(&tx, UPSERT_LOCKED_SQL, &next, || self.store.now_iso()).await?;
         tx.commit().await?;
         Ok(committed(Some(saved), &["codex_slot_runtime"]))
+    }
+
+    /// Only an authenticated refresh/probe may resolve the slot fallback. Never
+    /// let an ordinary observation choose an account for a claimed generation.
+    pub async fn bind_refresh_account(&self, id: &str, grant: &CodexGrant) -> Result<bool> {
+        let Some(version) = grant.version else {
+            return Ok(false);
+        };
+        if !grant.account_key.starts_with("openai:") {
+            return Ok(false);
+        }
+        let mut c = self.store.db().write().await?;
+        let tx = c.transaction().await?;
+        // claim holds both the advisory and revision locks even on mismatch.
+        if claim_codex_grant(&tx, id, grant).await? {
+            tx.commit().await?;
+            return Ok(true);
+        }
+        let accepted = tx
+            .execute(
+                "UPDATE codex_slot_revision SET grant_account=$3 WHERE vm_id=$1
+             AND grant_version=$2::text::numeric AND grant_account IS NULL",
+                &[&id, &version.to_string(), &grant.account_key.as_str()],
+            )
+            .await?
+            == 1;
+        if accepted {
+            gateway_store::codex_grant::adopt_legacy_state(
+                &tx,
+                id,
+                &serde_json::json!(grant).to_string(),
+            )
+            .await?;
+            // Windows accumulated before identity discovery belong to this same
+            // generation. Tag them before a partial frame merges into the row.
+            tx.execute(
+                "UPDATE codex_slot_runtime SET extra_json=jsonb_set(extra_json::jsonb,
+                '{codex_quota_account}',to_jsonb($3::text))::text WHERE vm_id=$1
+                AND extra_json::jsonb->>'codex_grant_version'=$2
+                AND extra_json::jsonb->>'codex_quota_account' IS NULL",
+                &[&id, &version.to_string(), &grant.account_key.as_str()],
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(accepted)
+    }
+
+    pub async fn replace_grant(&self, id: &str, grant: &CodexGrant) -> Result<Committed<bool>> {
+        let mut c = self.store.db().write().await?;
+        let tx = c.transaction().await?;
+        let accepted = gateway_store::codex_grant::replace_codex_grant(&tx, id, grant).await?;
+        tx.commit().await?;
+        Ok(committed_if(accepted, accepted, &["codex_slot_runtime"]))
     }
 
     pub async fn delete(&self, vm_id: &str) -> Result<Committed<bool>> {
@@ -570,16 +692,26 @@ impl CodexSlotRuntimeRepo {
         ))
     }
 
-    pub async fn clear_refresh_error(&self, vm_id: &str, at_iso: &str) -> Result<Committed<bool>> {
+    pub async fn clear_refresh_error(
+        &self,
+        vm_id: &str,
+        at_iso: &str,
+        grant: &CodexGrant,
+    ) -> Result<Committed<bool>> {
         let id = vm_id.trim();
         if id.is_empty() {
             return Ok(Committed::new(false, super::Invalidation::none()));
         }
         let updated_at = resolve_refresh_error_at_iso(at_iso, || self.store.now_iso());
-        let c = self.store.db().write().await?;
-        let n = c
+        let mut c = self.store.db().write().await?;
+        let tx = c.transaction().await?;
+        if !claim_codex_grant(&tx, id, grant).await? {
+            return Ok(committed_if(false, false, &["codex_slot_runtime"]));
+        }
+        let n = tx
             .execute(CLEAR_REFRESH_ERROR_SQL, &[&id, &updated_at])
             .await?;
+        tx.commit().await?;
         Ok(committed_if(n > 0, n > 0, &["codex_slot_runtime"]))
     }
 
@@ -590,7 +722,7 @@ impl CodexSlotRuntimeRepo {
         vm_id: &str,
         code: &str,
         at_iso: &str,
-        account: Option<&str>,
+        grant: &CodexGrant,
     ) -> Result<Committed<bool>> {
         let id = vm_id.trim();
         let err_code = code.trim();
@@ -600,30 +732,63 @@ impl CodexSlotRuntimeRepo {
         let at_val = resolve_refresh_error_at_iso(at_iso, || self.store.now_iso());
         let mut c = self.store.db().write().await?;
         let tx = c.transaction().await?;
-        lock_slot(&tx, id).await?;
+        if !claim_codex_grant(&tx, id, grant).await? {
+            return Ok(committed_if(false, false, &["codex_slot_runtime"]));
+        }
+        let account = grant
+            .account_key
+            .as_str()
+            .strip_prefix("openai:")
+            .map(|_| grant.account_key.as_str());
         let n = tx
-            .execute(SET_REFRESH_ERROR_SQL, &[&id, &err_code, &at_val, &account])
+            .execute(
+                SET_REFRESH_ERROR_SQL,
+                &[
+                    &id,
+                    &err_code,
+                    &at_val,
+                    &account,
+                    &grant.version.map(|v| v.to_string()),
+                ],
+            )
             .await?;
         tx.commit().await?;
         Ok(committed_if(n > 0, n > 0, &["codex_slot_runtime"]))
     }
 
-    pub async fn clear_cooldown(&self, vm_id: &str) -> Result<Committed<bool>> {
+    pub async fn clear_cooldown(&self, vm_id: &str, grant: &CodexGrant) -> Result<Committed<bool>> {
+        Ok(self
+            .clear_cooldown_for_grant(vm_id, grant)
+            .await?
+            .unwrap_or_else(|| Committed::new(false, super::Invalidation::none())))
+    }
+
+    /// Distinguish a rejected grant from an accepted clear with no row to update.
+    pub async fn clear_cooldown_for_grant(
+        &self,
+        vm_id: &str,
+        grant: &CodexGrant,
+    ) -> Result<Option<Committed<bool>>> {
         let id = vm_id.trim();
         if id.is_empty() {
-            return Ok(Committed::new(false, super::Invalidation::none()));
+            return Ok(None);
         }
         let mut c = self.store.db().write().await?;
         let tx = c.transaction().await?;
+        if !claim_codex_grant(&tx, id, grant).await? {
+            return Ok(None);
+        }
         let Some(row) = tx
             .query_opt(CLEAR_COOLDOWN_SELECT_FOR_UPDATE_SQL, &[&id])
             .await?
         else {
-            return Ok(Committed::new(false, super::Invalidation::none()));
+            tx.commit().await?;
+            return Ok(Some(Committed::new(false, super::Invalidation::none())));
         };
         let mut rec = decode_row(&row);
         if !strip_codex_runtime_cooldown_fields(&mut rec) {
-            return Ok(Committed::new(false, super::Invalidation::none()));
+            tx.commit().await?;
+            return Ok(Some(Committed::new(false, super::Invalidation::none())));
         }
         let extra_sanitized = match sanitize_json(&rec.extra, 0) {
             Value::Object(m) => Value::Object(m),
@@ -635,7 +800,7 @@ impl CodexSlotRuntimeRepo {
             .execute(CLEAR_COOLDOWN_SQL, &[&id, &extra_json, &updated_at])
             .await?;
         tx.commit().await?;
-        Ok(committed_if(n > 0, n > 0, &["codex_slot_runtime"]))
+        Ok(Some(committed_if(n > 0, n > 0, &["codex_slot_runtime"])))
     }
 }
 

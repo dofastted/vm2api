@@ -18,8 +18,11 @@ import type {
   UsageLogsSummary,
 } from '@/types/panel-usage-logs'
 import { ApiError, api } from '@/lib/api'
+import { USAGE_LOGS_BATCH_SIZE, partitionFirstPageLogs } from './live-merge'
 import { isInFlightLog, logRowKey } from './log-display'
 import { usageLogFiltersQuery } from './search'
+
+export { USAGE_LOGS_BATCH_SIZE } from './live-merge'
 
 /** 滚动日志页全部查询的前缀：屏蔽集或手动刷新时，batch 重置回第 1 页、其余子查询失效。 */
 export const USAGE_LOGS_QUERY_KEY = ['panel', 'usage-logs'] as const
@@ -42,20 +45,46 @@ export function refreshUsageLogsQueries(qc: QueryClient) {
     }),
   ])
 }
-export const USAGE_LOGS_BATCH_SIZE = 50
 const MAX_MERGED_FIRST_PAGE_LOGS = USAGE_LOGS_BATCH_SIZE * 2
 
-export function fetchUsageLogsPage(
+export async function fetchUsageLogsPage(
   filters: UsageLogFilters,
-  pageParam: UsageLogCursor | null
-) {
+  pageParam: UsageLogCursor | null,
+  signal?: AbortSignal
+): Promise<UsageLogsBatchResult> {
+  if (signal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError')
+  }
   const qs = usageLogFiltersQuery(filters)
   qs.set('limit', String(USAGE_LOGS_BATCH_SIZE))
   if (pageParam) {
     qs.set('cursor_created_at', pageParam.createdAt)
     qs.set('cursor_id', pageParam.id)
   }
-  return api<UsageLogsBatchResult>(`/api/panel/usage-logs?${qs}`)
+  const result = await api<UsageLogsBatchResult>(
+    `/api/panel/usage-logs?${qs}`,
+    signal ? { signal } : undefined
+  )
+  if (signal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError')
+  }
+  if (!result || typeof result !== 'object' || !Array.isArray(result.logs)) {
+    throw new Error('日志响应格式异常')
+  }
+  return result
+}
+
+/** 构造实时日志 SSE 端点路径：与列表共用筛选参数，不包含分页参数。 */
+export function usageLogsStreamQuery(
+  filters: UsageLogFilters,
+  after?: string
+): string {
+  const qs = usageLogFiltersQuery(filters)
+  if (after) qs.set('after', after)
+  const suffix = qs.toString()
+  return suffix
+    ? `/api/panel/usage-logs/stream?${suffix}`
+    : '/api/panel/usage-logs/stream'
 }
 
 /**
@@ -66,19 +95,28 @@ export function mergeFirstUsageLogsPage<TPageParam = UsageLogCursor | null>(
   prev: InfiniteData<UsageLogsBatchResult, TPageParam> | undefined,
   freshFirstPage: UsageLogsBatchResult
 ): InfiniteData<UsageLogsBatchResult, TPageParam> {
+  const partitionedFreshLogs = partitionFirstPageLogs(freshFirstPage.logs)
+  const normalizedFreshFirstPage =
+    partitionedFreshLogs === freshFirstPage.logs
+      ? freshFirstPage
+      : { ...freshFirstPage, logs: partitionedFreshLogs }
+
   if (!prev || prev.pages.length <= 1) {
     return {
-      pages: [freshFirstPage],
+      pages: [normalizedFreshFirstPage],
       pageParams: [null as TPageParam],
     }
   }
   // 后端错误类后过滤命中扫描上限返回空首页时，保留已加载页避免反复触发重扫。
-  if (freshFirstPage.logs.length === 0 && freshFirstPage.hasMore) {
+  if (
+    normalizedFreshFirstPage.logs.length === 0 &&
+    normalizedFreshFirstPage.hasMore
+  ) {
     return prev
   }
   const prevFirst = prev.pages[0]
   const freshKeys = new Set(
-    freshFirstPage.logs.map((row) => logRowKey(row)).filter(Boolean)
+    normalizedFreshFirstPage.logs.map((row) => logRowKey(row)).filter(Boolean)
   )
   const prevSettledTailKeys = new Set(
     [...prevFirst.logs, ...(prev.pages[1]?.logs ?? [])]
@@ -87,14 +125,14 @@ export function mergeFirstUsageLogsPage<TPageParam = UsageLogCursor | null>(
       .filter(Boolean)
   )
   const hadSettledInFirst = prevFirst.logs.some((row) => !isInFlightLog(row))
-  const hasOverlap = freshFirstPage.logs.some((row) => {
+  const hasOverlap = normalizedFreshFirstPage.logs.some((row) => {
     const key = logRowKey(row)
     return key !== '' && prevSettledTailKeys.has(key)
   })
   // 新日志超过一整页、首页已与后续缓存页断档时，直接重置为最新首页避免跳行/缺行。
   if (hadSettledInFirst && !hasOverlap) {
     return {
-      pages: [freshFirstPage],
+      pages: [normalizedFreshFirstPage],
       pageParams: [null as TPageParam],
     }
   }
@@ -104,10 +142,13 @@ export function mergeFirstUsageLogsPage<TPageParam = UsageLogCursor | null>(
     const key = logRowKey(row)
     return !key || !freshKeys.has(key)
   })
-  const mergedFirstLogs = [...freshFirstPage.logs, ...bumpedSettled]
+  const mergedFirstLogs = partitionFirstPageLogs([
+    ...normalizedFreshFirstPage.logs,
+    ...bumpedSettled,
+  ])
   if (mergedFirstLogs.length > MAX_MERGED_FIRST_PAGE_LOGS) {
     return {
-      pages: [freshFirstPage],
+      pages: [normalizedFreshFirstPage],
       pageParams: [null as TPageParam],
     }
   }
@@ -163,14 +204,22 @@ export function usageLogsBatchQueryOptions({
   filters,
   pollMs,
   shouldPoll,
+  liveActive = false,
+  pollingFallback,
 }: {
   filters: UsageLogFilters
   pollMs: number
   shouldPoll: () => boolean
+  liveActive?: boolean
+  /** 明确降级为轮询时才开启周期 GET；传入后优先生效，隔离 SSE 建连/重连/握手重试。 */
+  pollingFallback?: boolean
 }) {
+  const pollingAllowed =
+    pollingFallback !== undefined ? pollingFallback : !liveActive
   return infiniteQueryOptions({
     queryKey: [...USAGE_LOGS_QUERY_KEY, 'batch', filters] as const,
-    queryFn: ({ pageParam }) => fetchUsageLogsPage(filters, pageParam),
+    queryFn: ({ pageParam, signal }) =>
+      fetchUsageLogsPage(filters, pageParam, signal),
     initialPageParam: null as UsageLogCursor | null,
     getNextPageParam: (last) =>
       last.hasMore && last.nextCursor ? last.nextCursor : undefined,
@@ -180,14 +229,25 @@ export function usageLogsBatchQueryOptions({
     staleTime: 30_000,
     placeholderData: keepPreviousData,
     refetchOnWindowFocus: false,
+    refetchOnReconnect: (query) =>
+      pollingAllowed ? true : !query.state.data?.pages.length,
+    refetchOnMount: (query) =>
+      pollingAllowed ? true : !query.state.data?.pages.length,
     refetchIntervalInBackground: false,
     refetchInterval: (query) => {
-      if (!shouldPoll() || query.state.fetchStatus !== 'idle') return false
+      if (
+        !pollingAllowed ||
+        !shouldPoll() ||
+        query.state.fetchStatus !== 'idle'
+      ) {
+        return false
+      }
       if (
         query.state.status === 'error' &&
         query.state.fetchMeta?.fetchMore?.direction === 'forward'
-      )
+      ) {
         return false
+      }
       const pageCount = query.state.data?.pages.length ?? 0
       return pageCount <= 1 ? pollMs : false
     },

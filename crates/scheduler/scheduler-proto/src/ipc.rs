@@ -71,6 +71,8 @@ pub struct StickyResetWatermarkDto {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NodePenaltyDto {
+    #[serde(default, skip_serializing_if = "CodexGrant::is_empty")]
+    pub codex_grant: CodexGrant,
     pub node_key: NodeKey,
     pub node_type: NodeType,
     pub node_id: CompactString,
@@ -87,6 +89,8 @@ pub struct NodePenaltyDto {
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub struct PenaltyDeleteKeyDto {
+    #[serde(default, skip_serializing_if = "CodexGrant::is_empty")]
+    pub codex_grant: CodexGrant,
     pub node_key: NodeKey,
     pub model_scope: CompactString,
 }
@@ -568,10 +572,60 @@ impl Default for AcquireRequest {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CodexGrant {
     pub account_key: CompactString,
     pub version: Option<u64>,
+}
+impl CodexGrant {
+    /// An empty account in a known Codex slot is its fallback, including ABI 1
+    /// records written before grant versions. Outside a slot it stays empty.
+    pub fn for_slot(mut self, id: &str) -> Self {
+        if self.account_key.is_empty() && !id.is_empty() {
+            self.account_key = format!("codex_vm:{id}").into();
+        }
+        self
+    }
+
+    /// Only quota observations captured before a versioned slot learned its ID
+    /// can follow that binding. Administrative writes still require equality.
+    pub fn completes(&self, previous: &Self) -> bool {
+        self.version.is_some()
+            && self.version == previous.version
+            && self.account_key.starts_with("openai:")
+            && crate::codex_quota::quota_account(&previous.account_key).is_none()
+    }
+
+    /// Resolve evidence against the confirmed owner of this slot. Only a
+    /// versioned binding proves that an anonymous observation belongs to a
+    /// known account. Never infer a binding in the opposite direction.
+    pub fn resolve(&self, slot: &str, sampled: &Self) -> Option<Self> {
+        if self.version != sampled.version {
+            return None;
+        }
+        if self == sampled {
+            return Some(self.clone());
+        }
+        let id = slot.strip_prefix("codex_vm:").unwrap_or(slot);
+        if self.account_key.strip_prefix("codex_vm:") == Some(id) && sampled.account_key.is_empty()
+        {
+            return Some(sampled.clone());
+        }
+        let owner = self.clone().for_slot(id);
+        if owner == *sampled {
+            return Some(owner);
+        }
+        let anonymous = sampled.account_key.is_empty()
+            || sampled.account_key.strip_prefix("codex_vm:") == Some(id);
+        (anonymous
+            && (owner.account_key.strip_prefix("codex_vm:") == Some(id)
+                || owner.completes(sampled)))
+        .then_some(owner)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.account_key.is_empty() && self.version.is_none()
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -812,6 +866,12 @@ pub struct DrainResponse {
     pub credential_health_upserts: Vec<PersistedCredentialHealthDto>,
     #[serde(default)]
     pub credential_health_deletes: Vec<CredentialHealthDeleteKeyDto>,
+    /// Ring revisions in upserts-then-deletes order, before grant aliases
+    /// collapse onto the same database key. Legacy batches omit these.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub penalty_revisions: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credential_health_revisions: Vec<u64>,
     pub remaining: usize,
 }
 
@@ -1065,6 +1125,8 @@ pub struct LiveSnapshotResponse {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistedCredentialHealthDto {
+    #[serde(default, skip_serializing_if = "CodexGrant::is_empty")]
+    pub codex_grant: CodexGrant,
     pub node_key: NodeKey,
     pub node_type: NodeType,
     pub node_id: CompactString,
@@ -1087,6 +1149,8 @@ pub struct PersistedCredentialHealthDto {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CredentialHealthDeleteKeyDto {
+    #[serde(default, skip_serializing_if = "CodexGrant::is_empty")]
+    pub codex_grant: CodexGrant,
     pub node_key: NodeKey,
     pub node_type: NodeType,
     pub node_id: CompactString,
@@ -1097,6 +1161,8 @@ pub struct CredentialHealthDeleteKeyDto {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct HealthObserveRequest {
+    #[serde(default, skip_serializing_if = "CodexGrant::is_empty")]
+    pub codex_grant: CodexGrant,
     pub node_key: NodeKey,
     #[serde(default)]
     pub channel: Option<CompactString>,

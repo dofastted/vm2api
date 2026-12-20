@@ -57,31 +57,16 @@ import {
   type SupplierFilterValue,
 } from '@/features/afo/types'
 import { meQueryOptions } from '@/features/auth/queries'
-import {
-  GeminiStartupStatus,
-  type GeminiEnvironment,
-} from '@/features/import/gemini-environments'
+import type { GeminiEnvironment } from '@/features/import/gemini-environments'
 import {
   geminiInventoryOptions,
   geminiPayloadIssue,
-  geminiResource,
 } from '@/features/import/gemini-operations'
+import { GeminiStartupStatus } from '@/features/import/gemini-startup-status'
 import { buildNodePoolsIndex } from '@/features/pools/node-pool-badges'
 import { schedulerPoolsQueryOptions } from '@/features/pools/queries'
 import { proxiesQueryOptions } from '@/features/proxies/queries'
 import { GeminiMaintenanceLink } from '@/features/settings/gemini-maintenance-link'
-import { planDeleteActiveVm } from '@/features/vm/active-vm'
-import {
-  DeleteActiveVmHint,
-  NodeGoneDeleteOption,
-} from '@/features/vm/delete-active-hint'
-import {
-  completeGeminiDeletion,
-  completeVmDeletion,
-  useNodeGone,
-  vmDeletePath,
-  type VmDeleteResult,
-} from '@/features/vm/delete-vm'
 import { FleetPulse } from '@/features/vm/fleet-pulse'
 import {
   buildProxyMap,
@@ -127,7 +112,9 @@ import {
   type VmKindFilter,
   type VmSortKey,
 } from '@/features/vm/vm-table'
+import { GeminiDeleteDialog } from './gemini-delete-dialog'
 import { resetNotice } from './reset-start-copy'
+import { VmDeleteDialog } from './vm-delete-dialog'
 
 const LazyCreateVmBody = lazy(() =>
   import('@/features/vm/create-vm-dialog').then((m) => ({
@@ -383,9 +370,6 @@ export function VmListPage() {
   const [resetMode, setResetMode] = useState<'keep' | 'traits'>('keep')
   const [resetInput, setResetInput] = useState('')
   const [deleteTarget, setDeleteTarget] = useState<Vm | null>(null)
-  const [deleteInput, setDeleteInput] = useState('')
-  const [forceDelete, setForceDelete] = useState(false)
-  const nodeGone = useNodeGone(deleteTarget)
   const [createOpen, setCreateOpen] = useState(false)
   const createTriggerRef = useRef<HTMLElement | null>(null)
   const actionReturnRef = useRef<HTMLElement | null>(null)
@@ -413,48 +397,6 @@ export function VmListPage() {
       setResetTarget(null)
       setResetInput('')
       await qc.invalidateQueries({ queryKey: vmsListQueryOptions().queryKey })
-    },
-    onError: (error: Error) => toast.error(error.message),
-  })
-  const deleteVm = useMutation({
-    mutationFn: async ({
-      id,
-      gemini,
-      switchTo,
-      force,
-    }: {
-      id: string
-      gemini?: boolean
-      switchTo?: string
-      force?: boolean
-    }) => {
-      if (gemini) {
-        return api<VmDeleteResult>(geminiResource(id), {
-          method: 'DELETE',
-        })
-      }
-      if (switchTo) {
-        await api(`/api/panel/vms/${encodeURIComponent(switchTo)}/activate`, {
-          method: 'POST',
-        })
-      }
-      return api<VmDeleteResult>(vmDeletePath(id, force), {
-        method: 'DELETE',
-      })
-    },
-    onSuccess: async (data, { id, gemini, switchTo }) => {
-      setDeleteTarget(null)
-      setDeleteInput('')
-      setForceDelete(false)
-      if (gemini) {
-        await completeGeminiDeletion(qc, data, id)
-        return
-      }
-      await completeVmDeletion(
-        qc,
-        data,
-        switchTo ? `已切换活跃到 ${switchTo} 并删除 ${id}` : '已删除'
-      )
     },
     onError: (error: Error) => toast.error(error.message),
   })
@@ -700,12 +642,10 @@ export function VmListPage() {
       handleToggleManySelect,
     ]
   )
-  const deletePlan = deleteTarget
-    ? planDeleteActiveVm(deleteTarget, vms)
-    : { kind: 'normal' as const }
-  const deleteBlocked = deletePlan.kind === 'blocked'
-  const deleteSwitchId =
-    deletePlan.kind === 'switch' ? deletePlan.replacement.id : undefined
+  const deletingVm =
+    deleteTarget && !deleteTarget.gemini
+      ? vms.find((item) => item.id === deleteTarget.id)
+      : null
 
   const handleOpenReset = useCallback(
     (vm: Vm, trigger?: HTMLElement | null) => {
@@ -718,8 +658,6 @@ export function VmListPage() {
   const handleOpenDelete = useCallback(
     (vm: Vm, trigger?: HTMLElement | null) => {
       actionReturnRef.current = trigger ?? null
-      setDeleteInput('')
-      setForceDelete(false)
       setDeleteTarget(vm)
     },
     []
@@ -763,17 +701,6 @@ export function VmListPage() {
     !resetVm.isPending &&
     resetInput.trim() === resetTarget.id &&
     resetVm.mutate({ id: resetTarget.id, mode: resetMode })
-  const submitDelete = () =>
-    deleteTarget &&
-    !deleteVm.isPending &&
-    !deleteBlocked &&
-    deleteInput.trim() === deleteTarget.id &&
-    deleteVm.mutate({
-      id: deleteTarget.id,
-      gemini: Boolean(deleteTarget.gemini),
-      switchTo: deleteSwitchId,
-      force: forceDelete && !!nodeGone,
-    })
 
   const pageBody = (
     <>
@@ -1168,52 +1095,33 @@ export function VmListPage() {
           onSubmit={submitReset}
         />
       </ConfirmDialog>
-      <ConfirmDialog
-        open={!!deleteTarget}
-        onOpenChange={(open) => {
-          if (!open) {
-            setDeleteTarget(null)
-            setDeleteInput('')
-            setForceDelete(false)
+      {deletingVm && perms.remove ? (
+        <VmDeleteDialog
+          vm={deletingVm}
+          vms={vms}
+          returnFocusRef={actionReturnRef}
+          showSlotCode={showSlotCode}
+          onClose={() =>
+            setDeleteTarget((current) =>
+              current === deleteTarget ? null : current
+            )
           }
-        }}
-        title='删除'
-        desc={
-          deleteTarget ? (
-            <>
-              <SlotTargetHead
-                target={deleteTarget}
-                showSlotCode={showSlotCode}
-              />
-              <DeleteActiveVmHint
-                target={deleteTarget}
-                vms={vms}
-                force={forceDelete && !!nodeGone}
-              />
-            </>
-          ) : (
-            ''
-          )
-        }
-        confirmText={deletePlan.kind === 'switch' ? '切换活跃并删除' : '删除'}
-        destructive
-        disabled={deleteBlocked || deleteInput.trim() !== deleteTarget?.id}
-        isLoading={deleteVm.isPending}
-        returnFocusRef={actionReturnRef}
-        handleConfirm={submitDelete}
-      >
-        <NodeGoneDeleteOption
-          gone={nodeGone}
-          checked={forceDelete}
-          onCheckedChange={setForceDelete}
         />
-        <ConfirmIdInput
-          placeholder={deleteTarget?.id}
-          value={deleteInput}
-          onChange={setDeleteInput}
-          onSubmit={submitDelete}
+      ) : null}
+      {deleteTarget?.gemini && perms.remove ? (
+        <GeminiDeleteDialog
+          key={deleteTarget.id}
+          vm={deleteTarget}
+          open
+          onClose={() => setDeleteTarget(null)}
+          onDeleted={() =>
+            setDeleteTarget((current) =>
+              current === deleteTarget ? null : current
+            )
+          }
+          returnFocusRef={actionReturnRef}
         />
-      </ConfirmDialog>
+      ) : null}
       <VmBatchDialog
         action={batchAction}
         selectedVms={selectedVms}
