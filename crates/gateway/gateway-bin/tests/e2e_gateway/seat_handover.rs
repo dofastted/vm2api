@@ -64,10 +64,14 @@ fn seat_request(codex: bool, id: &str) -> AcquireRequest {
 
 async fn successful_parent(engine: &SchedulerEngine, codex: bool, id: &str) {
     let lease = engine.acquire(seat_request(codex, id)).await.unwrap();
+    finish_parent(engine, lease.lease_id);
+}
+
+fn finish_parent(engine: &SchedulerEngine, lease_id: scheduler_proto::LeaseId) {
     assert!(
         engine
             .commit(CommitRequest {
-                lease_id: lease.lease_id.clone()
+                lease_id: lease_id.clone()
             })
             .committed
     );
@@ -75,7 +79,7 @@ async fn successful_parent(engine: &SchedulerEngine, codex: bool, id: &str) {
         engine
             .release(
                 serde_json::from_value(json!({
-                    "lease_id":lease.lease_id,"outcome":"ok"
+                    "lease_id":lease_id,"outcome":"ok"
                 }))
                 .unwrap()
             )
@@ -84,6 +88,10 @@ async fn successful_parent(engine: &SchedulerEngine, codex: bool, id: &str) {
 }
 
 async fn holds_parent(engine: &SchedulerEngine, codex: bool, moving: bool, id: &str) -> bool {
+    probe_parent(engine, seat_request(codex, id), moving).await
+}
+
+async fn probe_parent(engine: &SchedulerEngine, mut child: AcquireRequest, moving: bool) -> bool {
     let counts = || {
         engine
             .live_snapshot()
@@ -102,11 +110,127 @@ async fn holds_parent(engine: &SchedulerEngine, codex: bool, moving: bool, id: &
     let mut expected = vec![[0; 4]; if moving { 2 } else { 1 }];
     expected[usize::from(moving)] = [0, 1, 0, 0];
     let before = counts();
-    let mut child = seat_request(codex, id);
-    child.session_id = id.into();
+    child.session_id = "C".into();
     child.parent_session_id = Some("P".into());
     let denied = engine.acquire(child).await.is_err();
     before == expected && denied && counts() == expected
+}
+
+fn pinned(codex: bool, id: &str, caller: &str, exclude: &str) -> AcquireRequest {
+    let mut req = seat_request(codex, id);
+    req.api_key_scope.api_key_id = caller.into();
+    let kind = if codex { "codex_vm" } else { "claude_vm" };
+    req.exclude_nodes.push(format!("{kind}:{exclude}").into());
+    req
+}
+
+async fn restore_seats(
+    store: &SchedulerPersistenceStore,
+    clock: Arc<ManualClock>,
+    codex: bool,
+) -> SchedulerEngine {
+    let engine = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
+    bootstrap_seats(&engine, codex, 4, true, &[]);
+    gateway_bin::hydrate_scheduler_state_from_store(&engine, store, "seat-test")
+        .await
+        .unwrap();
+    engine
+}
+
+async fn flush(engine: &SchedulerEngine, store: &SchedulerPersistenceStore) -> usize {
+    gateway_bin::drain_and_persist_scheduler_state(engine, Some(store), "seat-test").await
+}
+
+#[tokio::test]
+async fn expired_repin_survives_reap_and_writer_change() {
+    const T: u64 = 1_800_000_000_000;
+    let mut failures = Vec::new();
+    for codex in [false, true] {
+        for restart in [false, true] {
+            for gateway in [false, true] {
+                let Some(pg) = TestPg::open("seat_expired").await else {
+                    return;
+                };
+                super::fixtures::pg::seed_e2e_pg(&pg.pool, "fake-seat", "http://127.0.0.1:1").await;
+                let mut store =
+                    SchedulerPersistenceStore::new(StoreDatabase::Postgres(pg.pool.clone()));
+                let clock = Arc::new(ManualClock::new(T));
+                let mut engine =
+                    SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
+                bootstrap_seats(&engine, codex, 4, true, &[]);
+                for (exclude, generation) in [("B", 1), ("A", 2)] {
+                    let lease = engine
+                        .acquire(pinned(codex, exclude, "A", exclude))
+                        .await
+                        .unwrap();
+                    finish_parent(&engine, lease.lease_id);
+                    assert_eq!(flush(&engine, &store).await, 1);
+                    let rows = store.load_active_sticky_bindings(T).await.unwrap();
+                    assert_eq!(
+                        (rows[0].generation, rows[0].expires_at_ms),
+                        (generation, T + 60000)
+                    );
+                }
+                clock.set(T + 60001);
+                engine.reap_expired();
+                assert!(
+                    store
+                        .load_active_sticky_bindings(clock.current_ms())
+                        .await
+                        .unwrap()
+                        .is_empty()
+                );
+                if restart {
+                    store =
+                        SchedulerPersistenceStore::new(StoreDatabase::Postgres(pg.pool.clone()));
+                    store.begin_seat_writer_term().await.unwrap();
+                    engine = restore_seats(&store, clock.clone(), codex).await;
+                }
+                let lease = engine
+                    .acquire(pinned(codex, "third", "A", "A"))
+                    .await
+                    .unwrap();
+                finish_parent(&engine, lease.lease_id);
+                assert!(probe_parent(&engine, pinned(codex, "hot", "A", "A"), true).await);
+                let written = if gateway {
+                    flush(&engine, &store).await == 1 && engine.health().dirty_deltas == 0
+                } else {
+                    let batch = engine.drain_persistence(DrainRequest::default()).unwrap();
+                    let outcome = store.persist_drain_outcome(&batch).await.unwrap();
+                    (outcome.written, outcome.rejected, outcome.no_op) == (1, 0, 0)
+                };
+                let cold = restore_seats(&store, clock.clone(), codex).await;
+                let held = probe_parent(&cold, pinned(codex, "cold", "A", "A"), true).await;
+                let rows = store
+                    .load_active_sticky_bindings(clock.current_ms())
+                    .await
+                    .unwrap();
+                if !written || !held || rows.first().map(|r| r.generation) != Some(3) {
+                    failures.push((codex, restart, gateway, written, held));
+                }
+                pg.cleanup().await;
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[tokio::test]
+async fn rejected_seat_retains_gateway_drain_marker() {
+    let Some(pg) = TestPg::open("seat_conflict").await else {
+        return;
+    };
+    super::fixtures::pg::seed_e2e_pg(&pg.pool, "fake-seat", "http://127.0.0.1:1").await;
+    let store = SchedulerPersistenceStore::new(StoreDatabase::Postgres(pg.pool.clone()));
+    let engine = SchedulerEngine::new(EngineOptions::default());
+    bootstrap_seats(&engine, false, 1, false, &[]);
+    successful_parent(&engine, false, "first").await;
+    let mut newer = engine.drain_persistence(DrainRequest::default()).unwrap();
+    newer.sticky_upserts[0].generation = 2;
+    assert_eq!(store.persist_drain_batch(&newer).await.unwrap(), 1);
+    assert_eq!(flush(&engine, &store).await, 0);
+    assert_eq!(engine.health().dirty_deltas, 1);
+    pg.cleanup().await;
 }
 
 #[tokio::test]

@@ -643,6 +643,21 @@ impl SchedulerEngine {
         active_penalties: &[NodePenaltyDto],
         sticky_reset_watermarks: &[StickyResetWatermarkDto],
     ) -> (usize, usize) {
+        self.hydrate_with_retirements(
+            active_sticky_bindings,
+            active_penalties,
+            sticky_reset_watermarks,
+            &[],
+        )
+    }
+
+    pub fn hydrate_with_retirements(
+        &self,
+        active_sticky_bindings: &[StickyBindingDto],
+        active_penalties: &[NodePenaltyDto],
+        sticky_reset_watermarks: &[StickyResetWatermarkDto],
+        retirements: &[(ScopedSessionKey, u64)],
+    ) -> (usize, usize) {
         let _topology = self.topology_overlay.lock();
         if self.role() == scheduler_proto::Role::Standby {
             self.session_sticks.clear();
@@ -664,6 +679,9 @@ impl SchedulerEngine {
             self.delta_ring.discard_standby_state();
         }
         let now = self.now_ms();
+        for (key, generation) in retirements {
+            self.retire_generation(key, *generation);
+        }
         self.hydrate_reset_watermarks(sticky_reset_watermarks, now);
         let (loaded, _) =
             self.reconcile_session_seats(&self.config.load(), active_sticky_bindings, false, now);
@@ -741,7 +759,7 @@ impl SchedulerEngine {
                     if !key.api_key_id.is_empty()
                         && matches!(slot, dashmap::mapref::entry::Entry::Vacant(_))
                     {
-                        let retired = self.retired_sessions.get(&key).map_or(0, |floor| floor.0);
+                        let retired = self.retired_generation(&key);
                         let reset = self.max_reset_watermark(
                             &key,
                             &binding.pool_id,

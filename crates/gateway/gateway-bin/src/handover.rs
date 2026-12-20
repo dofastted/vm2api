@@ -17,7 +17,9 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicUsize, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
+#[cfg(test)]
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::{Notify, OnceCell};
 use tracing::{error, info, warn};
 
@@ -38,10 +40,8 @@ pub async fn hydrate_scheduler_state_from_store(
     store: &SchedulerPersistenceStore,
     context: &str,
 ) -> Result<(usize, usize, usize), gateway_store::StoreError> {
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
+    let now_ms = engine.now_ms();
+    let retirements = store.load_retired_sessions(now_ms).await?;
     let stickies = match store.load_active_sticky_bindings(now_ms).await {
         Ok(rows) => rows,
         Err(e) => {
@@ -99,7 +99,8 @@ pub async fn hydrate_scheduler_state_from_store(
     for (id, owner) in store.load_codex_bindings(&unresolved).await? {
         engine.restore_codex_binding(&format!("codex_vm:{id}").into(), &owner);
     }
-    let (s_cnt, p_cnt) = engine.hydrate_persisted_state(&stickies, &penalties, &watermarks);
+    let (s_cnt, p_cnt) =
+        engine.hydrate_with_retirements(&stickies, &penalties, &watermarks, &retirements);
     if !stickies.is_empty() || !penalties.is_empty() || !watermarks.is_empty() {
         info!(
             context,
@@ -181,6 +182,14 @@ pub async fn drain_and_persist_scheduler_state(
             match st.persist_drain_outcome(&drained).await {
                 Ok(outcome) => {
                     total_persisted += outcome.written;
+                    if outcome.rejected_seats > 0 {
+                        error!(
+                            context,
+                            ?outcome,
+                            "scheduler seat generation conflict; retaining unacknowledged batch"
+                        );
+                        break;
+                    }
                     // Retire only a fully accounted transaction. The ring checks
                     // each marker revision, preserving concurrent replacements.
                     if outcome.written + outcome.rejected + outcome.no_op != batch_items {

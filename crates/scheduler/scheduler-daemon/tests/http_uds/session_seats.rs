@@ -510,6 +510,61 @@ fn direct_request(codex: bool, id: &str, parent: bool) -> AcquireRequest {
     req
 }
 
+fn on_vm(codex: bool, id: &str, caller: &str, excluded: &str) -> AcquireRequest {
+    let mut req = direct_request(codex, id, true);
+    req.api_key_scope.api_key_id = caller.into();
+    let kind = if codex { "codex_vm" } else { "claude_vm" };
+    req.exclude_nodes = vec![format!("{kind}:{excluded}").into()];
+    req
+}
+
+async fn restored_on_b(codex: bool, caller: &str, rows: Value, resets: Value) -> bool {
+    let cold = Scheduler::start().await;
+    let snap = snapshot(codex, 2);
+    cold.call(
+        "bootstrap",
+        json!({
+            "controller_epoch":"ep-1","role":"leader","config_version":1,"config_snapshot":snap,
+            "active_sticky_bindings":rows,"sticky_reset_watermarks":resets
+        }),
+    )
+    .await;
+    let mut child = on_vm(codex, "child", caller, "A");
+    child.session_id = "C".into();
+    child.parent_session_id = Some("P".into());
+    let before = cold.live().await;
+    let (status, _) = cold.request("schedule/acquire", json!(child)).await;
+    let after = cold.live().await;
+    status == StatusCode::SERVICE_UNAVAILABLE
+        && [&before, &after]
+            .iter()
+            .all(|live| counts(&live.nodes[0]) == [0; 4] && counts(&live.nodes[1]) == [0, 1, 0, 0])
+}
+
+#[tokio::test]
+async fn expired_repin_advances_after_daemon_reap() {
+    let mut engines = Vec::new();
+    for codex in [false, true] {
+        let daemon = Scheduler::start().await;
+        daemon.bootstrap(&snapshot(codex, 2), json!([])).await;
+        for (exclude, generation) in [("B", 1), ("A", 2)] {
+            let id = daemon.commit(on_vm(codex, exclude, "A", exclude)).await;
+            daemon.release(id).await;
+            assert_eq!(daemon.drain_binding().await[0]["generation"], generation);
+        }
+        engines.push((daemon, codex));
+    }
+    // Wait one full TTL and two daemon reaper ticks on both platforms.
+    tokio::time::sleep(Duration::from_millis(60250)).await;
+    for (daemon, codex) in engines {
+        let id = daemon.commit(on_vm(codex, "third", "A", "A")).await;
+        daemon.release(id).await;
+        let rows = daemon.drain_binding().await;
+        assert_eq!(rows[0]["generation"], 3);
+        assert!(restored_on_b(codex, "A", rows, json!([])).await);
+    }
+}
+
 async fn child_admission(
     daemon: &Scheduler,
     codex: bool,

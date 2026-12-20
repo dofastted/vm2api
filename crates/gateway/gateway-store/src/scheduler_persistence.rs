@@ -102,6 +102,8 @@ pub enum ProxyIdLookup {
 pub struct DrainOutcome {
     pub written: usize,
     pub rejected: usize,
+    /// Seat conflicts must retain their ring markers. Quota coalescing is terminal.
+    pub rejected_seats: usize,
     pub no_op: usize,
 }
 
@@ -163,6 +165,41 @@ impl SchedulerPersistenceStore {
 
     pub fn retire_seat_writer(&self) {
         self.retired.store(true, Ordering::Release);
+    }
+
+    pub async fn load_retired_sessions(
+        &self,
+        now_ms: u64,
+    ) -> Result<Vec<(scheduler_proto::ScopedSessionKey, u64)>, StoreError> {
+        let client = self
+            .db
+            .pool()
+            .get()
+            .await
+            .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
+        let rows = client
+            .query(
+                "SELECT pool_id, model_family, identity_id, api_key_id, GREATEST(generation, 1)
+             FROM scheduler_seat_bindings
+             WHERE scope_kind='session' AND api_key_id<>'' AND expires_at_ms <= $1",
+                &[&(now_ms as i64)],
+            )
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        rows.into_iter()
+            .map(|row| {
+                let family = parse_model_family(row.get(1)).ok_or_else(|| {
+                    StoreError::Database("invalid retired session model family".into())
+                })?;
+                let key = scheduler_proto::ScopedSessionKey::for_api_key(
+                    row.get::<_, &str>(0),
+                    family,
+                    row.get(3),
+                    row.get::<_, &str>(2),
+                );
+                Ok((key, row.get::<_, i64>(4) as u64))
+            })
+            .collect()
     }
 
     /// Load all unexpired `scheduler_seat_bindings` rows (gracefully empty if table is absent).
@@ -895,6 +932,7 @@ impl SchedulerPersistenceStore {
                     rejected += sticky_upserts.len() - applied as usize;
                 }
 
+                let rejected_seats = rejected;
                 if !sticky_deletes.is_empty() {
                     let scope_kinds: Vec<String> = sticky_deletes
                         .iter()
@@ -1429,6 +1467,7 @@ impl SchedulerPersistenceStore {
                 Ok(DrainOutcome {
                     written,
                     rejected,
+                    rejected_seats,
                     no_op,
                 })
             }

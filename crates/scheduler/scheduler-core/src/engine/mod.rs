@@ -233,8 +233,8 @@ pub struct SchedulerEngine {
     session_links: DashMap<ScopedSessionKey, SessionLink>,
     session_sticks: DashMap<ScopedSessionKey, SessionStick>,
     // Removed pins have no routing authority. Keep their generation independently
-    // of the dirty ring until even the last replayable binding has expired.
-    retired_sessions: DashMap<ScopedSessionKey, (u64, u64)>,
+    // of the dirty ring and the lifetime of the business reset watermark.
+    retired_sessions: DashMap<ScopedSessionKey, u64>,
     /// O(1) secondary index `(model_family, api_key_id, session_id) -> latest stick`,
     /// eliminating full-table `session_sticks` scans in `resolve_prior_session_stick`
     /// and `resolve_parent_node_key`.
@@ -552,16 +552,23 @@ impl SchedulerEngine {
             .retain(|_, link| now < link.expires_at_ms);
         self.poison_tracker.retain(|_, v| now <= v.expires_at_ms);
         // A heartbeat can keep a turn active beyond its commit-time sticky TTL.
-        self.session_sticks.retain(|key, stick| {
-            now <= stick.expires_at_ms
-                || self
-                    .nodes
-                    .get(stick.stand_in_node.as_ref().unwrap_or(&stick.pinned_node))
-                    .is_some_and(|node| node.inner.lock().active_sessions.contains_key(key))
-        });
+        let expired: Vec<_> = self
+            .session_sticks
+            .iter()
+            .filter(|entry| now > entry.expires_at_ms)
+            .map(|entry| entry.key().clone())
+            .collect();
+        for key in expired {
+            self.remove_session_binding(&key, true, |stick| {
+                now > stick.expires_at_ms
+                    && !self
+                        .nodes
+                        .get(stick.stand_in_node.as_ref().unwrap_or(&stick.pinned_node))
+                        .is_some_and(|node| node.inner.lock().active_sessions.contains_key(&key))
+            });
+        }
         self.session_latest_stick
             .retain(|_, v| now <= v.expires_at_ms);
-        self.retired_sessions.retain(|_, (_, until)| now <= *until);
         self.machine_sticks.retain(|_, v| now <= v.expires_at_ms);
         self.session_escape_cooldowns
             .retain(|_, until_ms| now < *until_ms);

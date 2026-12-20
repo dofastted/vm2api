@@ -86,7 +86,7 @@ impl SchedulerEngine {
         } else {
             wm_max
         };
-        let sticky_generation =
+        let mut sticky_generation =
             if prior_node_key.as_ref() == Some(&slot.node_key) && reset_generation == 0 {
                 prior_generation.max(1)
             } else if prior_node_key.is_none() && reset_generation == 0 {
@@ -95,6 +95,8 @@ impl SchedulerEngine {
                 prior_generation.max(reset_generation).saturating_add(1)
             };
 
+        sticky_generation =
+            sticky_generation.max(self.retired_generation(&slot.session_key).saturating_add(1));
         let gate_hold = if dry_run {
             None
         } else {
@@ -386,7 +388,14 @@ impl SchedulerEngine {
                 // Serialize the binding, node indexes and delta with same-key removal.
                 let mut prev_pinned: Option<NodeKey> = None;
                 let mut entry = slot
-                    .and_modify(|stick| stick.advance_activity(now))
+                    .and_modify(|stick| {
+                        // Expiry may precede the next periodic reap.
+                        if now > stick.expires_at_ms && stick.pinned_node == lease_snapshot.node_key
+                        {
+                            stick.generation = stick.generation.saturating_add(1);
+                        }
+                        stick.advance_activity(now);
+                    })
                     .or_insert_with(|| SessionStick {
                         is_primary: lease_snapshot.parent_session_key.is_none(),
                         raw_session_id: None,
@@ -404,11 +413,9 @@ impl SchedulerEngine {
                         hits: 0,
                         // A removal can race a lease acquired before the reset.
                         // Read the floor under the same shard as publication.
-                        generation: lease_snapshot.target_generation.max(
-                            self.retired_sessions
-                                .get(&s_key)
-                                .map_or(1, |floor| floor.0.saturating_add(1)),
-                        ),
+                        generation: lease_snapshot
+                            .target_generation
+                            .max(self.retired_generation(&s_key).saturating_add(1)),
                         stand_in_node: None,
                         model_gate_hint: None,
                     });

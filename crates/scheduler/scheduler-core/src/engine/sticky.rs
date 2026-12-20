@@ -352,7 +352,7 @@ impl SchedulerEngine {
 
     // The session shard is the publication lock. Keep it through all node and
     // delta updates, so neither a late upsert nor a late delete can win.
-    fn remove_session_binding(
+    pub(super) fn remove_session_binding(
         &self,
         key: &ScopedSessionKey,
         reset_prior: bool,
@@ -363,16 +363,7 @@ impl SchedulerEngine {
                 return false;
             }
             if !key.api_key_id.is_empty() {
-                let until = stick
-                    .expires_at_ms
-                    .max(self.now_ms().saturating_add(RESET_WATERMARK_TTL_MS));
-                self.retired_sessions
-                    .entry(key.clone())
-                    .and_modify(|(generation, expiry)| {
-                        *generation = (*generation).max(stick.generation);
-                        *expiry = (*expiry).max(until);
-                    })
-                    .or_insert((stick.generation, until));
+                self.retire_generation(key, stick.generation);
             }
             self.session_links.remove(key);
             if let Some(raw) = &stick.raw_session_id {
@@ -406,6 +397,17 @@ impl SchedulerEngine {
             });
             true
         })
+    }
+
+    pub(super) fn retire_generation(&self, key: &ScopedSessionKey, generation: u64) {
+        self.retired_sessions
+            .entry(key.clone())
+            .and_modify(|floor| *floor = (*floor).max(generation))
+            .or_insert(generation);
+    }
+
+    pub(super) fn retired_generation(&self, key: &ScopedSessionKey) -> u64 {
+        self.retired_sessions.get(key).map_or(0, |floor| *floor)
     }
 
     fn unbind_session_stick_for_node(
