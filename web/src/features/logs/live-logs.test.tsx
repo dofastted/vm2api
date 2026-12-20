@@ -699,7 +699,9 @@ describe('polling guards, multi-page anti-amplification, and summary decoupling'
         nextCursor: { ...page.nextCursor, id: 'fresh' },
       })
       await refreshUsageLogsQueries(qc)
-      expect(api).toHaveBeenLastCalledWith(api.mock.calls[0][0])
+      expect(api).toHaveBeenLastCalledWith(api.mock.calls[0][0], {
+        signal: expect.any(AbortSignal),
+      })
       render()
       expect(fetchNextPage).toHaveBeenCalledTimes(1)
     } finally {
@@ -745,6 +747,118 @@ describe('polling guards, multi-page anti-amplification, and summary decoupling'
     expect(
       intervalFn({ state: { fetchStatus: 'idle', data: { pages: [{}] } } })
     ).toBe(false)
+  })
+
+  it('disables refetchInterval when liveActive is true', () => {
+    const opts = usageLogsBatchQueryOptions({
+      filters: {},
+      pollMs: 5000,
+      shouldPoll: () => true,
+      liveActive: true,
+    })
+    const intervalFn = opts.refetchInterval as (query: {
+      state: { fetchStatus: string; data?: { pages: unknown[] } }
+    }) => number | false
+    expect(
+      intervalFn({ state: { fetchStatus: 'idle', data: { pages: [{}] } } })
+    ).toBe(false)
+  })
+
+  it('renders live empty state, error retry action, pending-logs prompt, and inner animation wrapper', () => {
+    mockState.infiniteResult = {
+      data: { pages: [{ logs: [], nextCursor: null, hasMore: false }] },
+      error: null,
+      isLoading: false,
+      hasNextPage: false,
+      isFetchingNextPage: false,
+      fetchNextPage: () => {},
+    }
+    const emptyLiveHtml = renderToStaticMarkup(
+      <VirtualizedLogsTable
+        filters={{}}
+        autoRefreshEnabled
+        liveStatus='live'
+        liveActive
+        onOpenDetail={() => {}}
+      />
+    )
+    expect(emptyLiveHtml).toContain('暂无日志 · 实时监听中')
+    expect(emptyLiveHtml).not.toContain('animate-ping')
+
+    mockState.infiniteResult = {
+      data: undefined,
+      error: new Error('网络超时'),
+      isLoading: false,
+      hasNextPage: false,
+      isFetchingNextPage: false,
+      fetchNextPage: () => {},
+      refetch: () => {},
+    }
+    const errorHtml = renderToStaticMarkup(
+      <VirtualizedLogsTable
+        filters={{}}
+        autoRefreshEnabled={false}
+        onOpenDetail={() => {}}
+      />
+    )
+    expect(errorHtml).toContain('网络超时')
+    expect(errorHtml).toContain('重试')
+
+    // P2-2: pagination error while rows exist (including SSE rows) keeps rows visible AND shows pagination error + retry
+    const sseRow = makeLogRow({
+      id: 'log_sse_1',
+      requestId: 'req_sse_1',
+      model: 'claude-sonnet-4-6',
+    })
+    mockState.infiniteResult = {
+      data: {
+        pages: [{ logs: [sseRow], nextCursor: null, hasMore: true }],
+      },
+      error: null,
+      isLoading: false,
+      hasNextPage: true,
+      isFetchingNextPage: false,
+      fetchNextPage: () => {},
+      refetch: () => {},
+    }
+    const paginationErrorHtml = renderToStaticMarkup(
+      <VirtualizedLogsTable
+        filters={{}}
+        autoRefreshEnabled
+        liveStatus='live'
+        liveActive
+        livePaginationError={new Error('第 2 页加载失败')}
+        onOpenDetail={() => {}}
+      />
+    )
+    expect(paginationErrorHtml).toContain('第 2 页加载失败')
+    expect(paginationErrorHtml).toContain('重试')
+    expect(paginationErrorHtml).toContain('claude-sonnet-4-6')
+
+    mockState.infiniteResult = {
+      data: {
+        pages: [{ logs: [makeLogRow()], nextCursor: null, hasMore: false }],
+      },
+      error: null,
+      isLoading: false,
+      hasNextPage: false,
+      isFetchingNextPage: false,
+      fetchNextPage: () => {},
+    }
+    const pendingHtml = renderToStaticMarkup(
+      <VirtualizedLogsTable
+        filters={{}}
+        autoRefreshEnabled
+        liveStatus='paused'
+        liveActive
+        livePendingCount={120}
+        liveScrolledPastHalfRow
+        onLiveFlush={() => {}}
+        onOpenDetail={() => {}}
+      />
+    )
+    expect(pendingHtml).toContain('99+ 条新日志')
+    expect(pendingHtml).toContain('data-logs-row-inner=""')
   })
 
   it('merges refreshed page 0 into multi-page cache without dropping bridged rows or retaining vanished in-flight rows', () => {

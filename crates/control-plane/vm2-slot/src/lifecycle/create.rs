@@ -1347,6 +1347,12 @@ impl Drop for Reservation<'_> {
     }
 }
 
+pub fn sanitize_requested_id(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect()
+}
+
 impl SlotLifecycle {
     /// Pick the id: `body.id` or `vm-<pad(nextNumericIndex)>`; reserve it.
     pub fn allocate_id(&self, spec: &CreateSpec) -> Result<(String, u64), StepError> {
@@ -1383,10 +1389,7 @@ impl SlotLifecycle {
             .clone()
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| format!("vm-{}", pad_vm(idx as f64)));
-        let id: String = raw
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-            .collect();
+        let id = sanitize_requested_id(&raw);
         if !is_valid_vm_id(&id) {
             return Err(StepError::new(400, "invalid_id", "invalid id"));
         }

@@ -147,7 +147,6 @@ import { CredentialLifecyclePanel } from '@/features/vm/credential-lifecycle-pan
 import { kernelRouteLabel } from '@/features/vm/dataplane-contract'
 import {
   buildVmRecentEvents,
-  EVENT_DOT_CLS,
   type SessionTestRecord,
 } from '@/features/vm/detail-events'
 import {
@@ -161,7 +160,7 @@ import {
 } from '@/features/vm/detail-more-dialogs'
 import { VmDetailSkeleton } from '@/features/vm/detail-skeleton'
 import { bootOutcome } from '@/features/vm/detail-today'
-import { EventIcon } from '@/features/vm/detail-visuals'
+import { RecentEvents } from '@/features/vm/detail-visuals'
 import { OfficialCcCard } from '@/features/vm/official-cc-card'
 import {
   describeCodexCredits,
@@ -1217,46 +1216,7 @@ export function VmDetailBody({
                     查看历史
                   </Button>
                 </div>
-                {events.length > 0 ? (
-                  <ol className='space-y-4'>
-                    {events.slice(0, 4).map((ev, idx, arr) => (
-                      <li
-                        key={ev.id}
-                        className='relative flex items-start gap-3 text-sm'
-                      >
-                        {idx < arr.length - 1 ? (
-                          <span
-                            aria-hidden='true'
-                            className='absolute top-8 bottom-[-14px] left-[13px] w-px bg-border'
-                          />
-                        ) : null}
-                        <span
-                          className={cn(
-                            'relative z-[1] grid size-7 shrink-0 place-items-center rounded-full',
-                            EVENT_DOT_CLS[ev.tone]
-                          )}
-                        >
-                          <EventIcon kind={ev.kind} />
-                        </span>
-                        <div className='min-w-0 flex-1'>
-                          <strong className='block text-sm font-semibold'>
-                            {ev.title}
-                          </strong>
-                          <p className='mt-0.5 text-xs text-muted-foreground'>
-                            {ev.detail}
-                          </p>
-                        </div>
-                        <time className='shrink-0 pt-0.5 text-xs text-muted-foreground tabular-nums'>
-                          {ev.timeText}
-                        </time>
-                      </li>
-                    ))}
-                  </ol>
-                ) : (
-                  <p className='py-6 text-center text-xs text-muted-foreground'>
-                    暂无近期探测、凭据或诊断时间记录
-                  </p>
-                )}
+                <RecentEvents events={events} />
               </section>
             </div>
           </TabsContent>

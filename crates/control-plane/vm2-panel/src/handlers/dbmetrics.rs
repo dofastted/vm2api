@@ -215,6 +215,7 @@ pub async fn snapshot(d: &UsageDeps) -> Value {
         },
         "usage_cache": d.usage_cache_stats.read().as_ref().map(|f| f()).unwrap_or(Value::Null),
         "cache": cache_metrics,
+        "usage_logs_stream": d.log_stream.metrics_snapshot(),
     });
     if let Some(bundle) = d.codex_metrics.read().as_ref().map(|f| f()) {
         if let (Some(dst), Some(src)) = (out.as_object_mut(), bundle.as_object()) {

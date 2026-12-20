@@ -76,8 +76,8 @@ describe('SubscriptionExpiryDialog', () => {
         return [stateValue, stateSetter] as const
       },
       useRef: (initial: unknown) => {
-        if (refs.length === 0) refs.push({ current: initial })
-        return refs[0]
+        const index = refIndex++
+        return (refs[index] ??= { current: initial })
       },
       useEffect: (effect: () => void) => {
         pendingEffects.push(effect)
@@ -113,13 +113,16 @@ describe('SubscriptionExpiryDialog', () => {
       return findElement(el.props?.children as ReactNode, pred)
     }
 
+    let refIndex = 0
     const renderStep = (props: { vm: Vm | null; open: boolean }) => {
       pendingEffects = []
+      refIndex = 0
       SubscriptionExpiryDialog({
         ...props,
         onOpenChange: vi.fn(),
       })
       for (const eff of pendingEffects) eff()
+      refIndex = 0
       return SubscriptionExpiryDialog({
         ...props,
         onOpenChange: vi.fn(),

@@ -220,6 +220,9 @@ async fn generated(
         fallback_step,
     ] = std::array::from_fn(|_| 1 + next(&mut binding) % 25);
     let mut review = seed ^ 0x4725;
+    let mut reuse = seed ^ 0x4729;
+    let recreate_step = 1 + next(&mut reuse) % 25;
+    let column_step = 1 + next(&mut reuse) % 25;
     let [
         late_step,
         scopes_step,
@@ -269,6 +272,32 @@ async fn generated(
             round13::pending(db, creds, at, pct, true).await;
         }
         if let Some(pg) = db {
+            if step == column_step {
+                use round15::ColumnAt::*;
+                let at = match seed % 3 {
+                    1 => BeforeTap,
+                    2 => DuringLease,
+                    _ => AfterClaim,
+                };
+                let weekly = 40 + next(&mut reuse) % 50;
+                eprintln!(
+                    "model seed={seed} step={step} op=ColumnWeekly at={at:?} weekly={weekly}"
+                );
+                round15::column_weekly(pg, at, weekly).await;
+                let _ = round13::persistence(pg).await;
+            }
+            if step == recreate_step {
+                let (version, known) = match seed % 3 {
+                    1 => (1, true),
+                    2 => (2, true),
+                    _ => (1, false),
+                };
+                eprintln!(
+                    "model seed={seed} step={step} op=Recreate version={version} known={known}"
+                );
+                round15::recreate(pg, refresh, version, known).await;
+                let _ = round13::persistence(pg).await;
+            }
             if step == late_step {
                 let timing = seed % 3;
                 eprintln!("model seed={seed} step={step} op=Late401 timing={timing}");
@@ -615,7 +644,15 @@ async fn generated(
                 } else {
                     "fake-model-import"
                 };
-                let disk = late_grant_on(creds.0, creds.1, id, Some("fake-b"), success).await;
+                // This chain starts at generation one. Give it an independent slot per seed.
+                let disk = late_grant_on(
+                    creds.0,
+                    creds.1,
+                    &format!("{id}-{seed}"),
+                    Some("fake-b"),
+                    success,
+                )
+                .await;
                 assert_eq!(disk["status"], "running");
                 assert_eq!(disk["codex"]["chatgpt_account_id"], "fake-b");
             }

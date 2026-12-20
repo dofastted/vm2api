@@ -371,6 +371,7 @@ pub struct ControlPlaneRuntime {
     gemini_terminal: Arc<TerminalBridge>,
     web_dist: WebDistServer,
     event_bridge: parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    _usage_log_bridge: crate::cp_wire::usage_log_bridge::UsageLogBridgeHandle,
     activation_tasks: parking_lot::Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
@@ -486,6 +487,12 @@ impl ControlPlaneRuntime {
                 rv.refresh_files_now();
             }));
         }
+        let usage_log_bridge = crate::cp_wire::usage_log_bridge::attach_usage_log_bridge(
+            &wired.store.logs,
+            Arc::clone(&wired.store.cache),
+            cfg.redis_url.clone(),
+            Arc::clone(&usage_deps),
+        );
         {
             let logs_for_stats = Arc::clone(&wired.store.logs);
             *usage_deps.pg_log_writer_stats.write() = Some(Arc::new(move || {
@@ -1174,6 +1181,7 @@ impl ControlPlaneRuntime {
             gemini_terminal,
             web_dist: WebDistServer::new(&cfg.project_root, public_base_url),
             event_bridge: parking_lot::Mutex::new(Some(event_bridge)),
+            _usage_log_bridge: usage_log_bridge,
             activation_tasks: parking_lot::Mutex::new(Vec::new()),
         });
 

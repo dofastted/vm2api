@@ -53,6 +53,7 @@ pub mod totp;
 pub mod twofa;
 pub mod tz;
 pub mod usage;
+pub mod usage_log_stream;
 pub mod usage_profile;
 pub mod usage_stats;
 pub mod ws;

@@ -2413,6 +2413,10 @@ pub trait PackageCredentials: Send + Sync {
         Ok(())
     }
 
+    fn replacement_version(&self, _id: &str, record: &JsObject) -> Result<f64, PkgError> {
+        Ok(next_codex_version(record))
+    }
+
     fn write(
         &self,
         vm_id: &str,
@@ -2595,8 +2599,12 @@ pub fn next_codex_version(record: &JsObject) -> f64 {
 
 /// Retain slot settings but never carry account data across a package replacement.
 pub fn replace_codex_account(record: &mut JsObject, first: &JsObject) {
+    replace_codex_account_at(record, first, next_codex_version(record));
+}
+
+pub fn replace_codex_account_at(record: &mut JsObject, first: &JsObject, version: f64) {
     let mut codex = plain(record.get("codex")).cloned().unwrap_or_default();
-    codex.set("_token_version", next_codex_version(record));
+    codex.set("_token_version", version);
     for key in [
         "extra",
         "usage",
@@ -3680,6 +3688,7 @@ impl PackageCommit<'_> {
                 Some(JsValue::Array(items)) => items.clone(),
                 _ => Vec::new(),
             };
+            let version = self.credentials.replacement_version(id, record)?;
             // ABI 2 single-writer red line: in shared mode the kernel commits the credential.
             let via_kernel = match accounts.first().and_then(JsValue::as_object) {
                 Some(first) => self.credentials.write_codex(id, record, first)?,
@@ -3697,7 +3706,7 @@ impl PackageCommit<'_> {
                     .map_err(|e| fail("credential_write_failed", &e.to_string()))?;
             }
             if let Some(first) = accounts.first().and_then(JsValue::as_object) {
-                replace_codex_account(record, first);
+                replace_codex_account_at(record, first, version);
                 record.set("updated_at", iso_from_ms(self.now_ms));
                 self.store
                     .write(id, record)

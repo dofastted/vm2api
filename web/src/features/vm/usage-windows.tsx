@@ -1,4 +1,4 @@
-import { useQueryClient } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import type { UsageAccountRow } from '@/types/panel-usage'
 import type { Vm } from '@/types/panel-vm'
 import { Download, Gauge, RefreshCw } from 'lucide-react'
@@ -18,6 +18,7 @@ import { Button } from '@/components/ui/button'
 import type { GeminiEnvironment } from '@/features/import/gemini-environments'
 import {
   GEMINI_INVENTORY_KEY,
+  geminiInventoryOptions,
   geminiResource,
   probeGeminiEnvironmentUsage,
   syncGeminiEnvironment,
@@ -27,6 +28,7 @@ import {
 } from '@/features/import/gemini-operations'
 import { ActiveUsageAction } from '@/features/vm/active-usage-action'
 import { ClaudeResetActions } from '@/features/vm/claude-reset-actions'
+import { geminiPayloadReady } from '@/features/vm/gemini-slot'
 import { OpenaiQuotaActions } from '@/features/vm/openai-quota-actions'
 import { riskFg, UsageMeter } from '@/features/vm/usage-meter'
 import { vmWindows, type WindowReadout } from '@/features/vm/vm-rack-model'
@@ -179,9 +181,17 @@ export function ClaudeQuotaObservations({ vm, now }: { vm: Vm; now: number }) {
 
 function GeminiQuotaActions({ vm }: { vm: Vm }) {
   const qc = useQueryClient()
+  const payload = useQuery({
+    ...geminiInventoryOptions(),
+    enabled: false,
+    refetchInterval: false,
+    select: geminiPayloadReady,
+  })
   const busy = useGeminiBusy()
   const env = vm.gemini
   const action = useGeminiMutation({
+    write: (kind: 'usage' | 'refresh' | 'models') =>
+      ({ usage: '刷新额度', refresh: '刷新数据', models: '拉取模型' })[kind],
     mutationFn: async (kind: 'usage' | 'refresh' | 'models') => {
       if (kind === 'usage') {
         return probeGeminiEnvironmentUsage(vm.id)
@@ -207,15 +217,13 @@ function GeminiQuotaActions({ vm }: { vm: Vm }) {
     },
     onError: (error: Error) => toast.error(error.message),
   })
-  if (!env) return null
-  const canUsage =
-    env.auth_method === 'oauth' &&
-    env.auth_state === 'authorized' &&
-    env.proxy_ready !== false
+  if (!env || payload.data === false) return null
+  const ready =
+    payload.data && Boolean(env.proxy_id) && env.proxy_ready !== false
+  const canModels = ready && env.auth_state === 'authorized'
+  const canUsage = canModels && env.auth_method === 'oauth'
   const canRefresh =
-    (env.auth_state === 'authorized' || env.auth_state === 'reauth_required') &&
-    env.proxy_ready !== false
-  const canModels = env.auth_state === 'authorized' && env.proxy_ready !== false
+    canModels || (ready && env.auth_state === 'reauth_required')
   return (
     <div
       data-row-actions

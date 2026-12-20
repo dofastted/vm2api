@@ -100,7 +100,8 @@ async fn claim(
     let mut previous = held.as_ref().map(|row| row.get::<_, String>(3));
     if let Some(runtime) = tx
         .query_opt(
-            "SELECT extra_json,chatgpt_account_id FROM codex_slot_runtime WHERE vm_id=$1 FOR UPDATE",
+            "SELECT extra_json,chatgpt_account_id,used_5h_pct,used_7d_pct,reset_5h_at,reset_7d_at,
+                    usage_updated_at,updated_at FROM codex_slot_runtime WHERE vm_id=$1 FOR UPDATE",
             &[&id],
         )
         .await?
@@ -110,39 +111,56 @@ async fn claim(
             .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
         // 013 may have only the dedicated column. Contradictory metadata
         // fences unassigned P/H, but cannot disown a marked quota window.
-        let column = runtime.get::<_, Option<&str>>(1).map(str::trim)
-            .filter(|id| !id.is_empty()).map(|id| {
+        let column = runtime
+            .get::<_, Option<&str>>(1)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(|id| {
                 use sha2::{Digest, Sha256};
                 format!("openai:{:x}", Sha256::digest(id.as_bytes()))
             });
-        let marker = extra.as_ref().and_then(|e| e["codex_quota_account"].as_str())
+        let marker = extra
+            .as_ref()
+            .and_then(|e| e["codex_quota_account"].as_str())
             .filter(|key| key.starts_with("openai:"));
         if previous.is_none()
-            && let Some(key) = [column.as_deref(), marker].into_iter().flatten()
+            && let Some(key) = [column.as_deref(), marker]
+                .into_iter()
+                .flatten()
                 .find(|key| Some(*key) != account || !adopt_legacy)
         {
             previous = Some(
                 serde_json::json!(CodexGrant {
                     account_key: key.into(),
-                    version: extra.as_ref().and_then(|e| e["codex_grant_version"].as_u64())
+                    version: extra
+                        .as_ref()
+                        .and_then(|e| e["codex_grant_version"].as_u64())
                 })
                 .to_string(),
             );
         }
         let Some(version) = &version else {
-            if let Some(owner) = previous { adopt_legacy_state(tx, id, &owner).await?; }
+            if let Some(owner) = previous {
+                adopt_legacy_state(tx, id, &owner).await?;
+            }
             return Ok(true);
         };
         if adopt_legacy
             && held.is_none()
-            && extra
-                .as_ref()
-                .is_some_and(|e| scheduler_proto::codex_quota::legacy_quota_owned(e, column.as_deref(), account))
+            && let Some(legacy) = extra.as_ref()
+            && scheduler_proto::codex_quota::legacy_quota_owned(legacy, column.as_deref(), account)
         {
+            let windows = vm2_schedcfg::codex::materialize_runtime_windows(
+                legacy.clone(),
+                [runtime.get(2), runtime.get(3)],
+                [runtime.get(4), runtime.get(5)],
+                runtime.get(6),
+                runtime.get(7),
+            );
             tx.execute(
-                "UPDATE codex_slot_runtime SET extra_json=(extra_json::jsonb || jsonb_build_object(
+                "UPDATE codex_slot_runtime SET extra_json=($4::text::jsonb || jsonb_build_object(
                 'codex_grant_version',$2::text::numeric,'codex_quota_account',$3::text))::text WHERE vm_id=$1",
-                &[&id, &version, &account],
+                &[&id, &version, &account, &windows.to_string()],
             )
             .await?;
         } else {
