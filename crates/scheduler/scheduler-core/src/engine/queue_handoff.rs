@@ -105,6 +105,8 @@ impl SchedulerEngine {
         queued_req.transient_tried_nodes.clear();
         let queued_req = Arc::new(queued_req);
         let claimed = Arc::new(AtomicBool::new(false));
+        // Cancellation is local to each queue. Live attribution follows the joint claim.
+        let ticket_id = self.pool_queues.alloc_ticket_id();
         let now_enq = self.now_ms();
 
         let mut guards = Vec::with_capacity(plans.len());
@@ -128,7 +130,6 @@ impl SchedulerEngine {
                 } else {
                     TicketPriority::Normal
                 };
-            let ticket_id = self.pool_queues.alloc_ticket_id();
             let (tx, rx) = oneshot::channel();
             let queued_root = self.verified_parent(req, &plan.pool, now_enq);
             queue.waiters_count.fetch_add(1, Ordering::AcqRel);

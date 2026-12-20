@@ -75,20 +75,20 @@ impl SchedulerEngine {
                 *queued.entry(root).or_default() += 1;
             }
         }
-        // Read both queues before taking node locks. A joint ticket is scoped to its pool,
-        // and already handed-off or cancelled tickets no longer count as waiting.
+        // Until a VM claims a joint wait, display the child once on the first
+        // verified parent in pool ID order. An unverified pool cannot consume it.
         let mut seen_tickets = std::collections::HashSet::new();
-        for pool_id in self.pool_queues.waiting_pool_ids() {
+        let mut waiting_pools = self.pool_queues.waiting_pool_ids();
+        waiting_pools.sort_unstable();
+        for pool_id in waiting_pools {
             if let Some(queue) = self.pool_queues.get(&pool_id) {
                 let inner = queue.inner.lock();
                 for ticket in inner.continuing.iter().chain(&inner.normal) {
-                    if ticket.is_claimed()
-                        || ticket.tx.is_closed()
-                        || !seen_tickets.insert(ticket.ticket_id)
+                    if let Some(root) = &ticket.queued_root
+                        && !ticket.is_claimed()
+                        && !ticket.tx.is_closed()
+                        && seen_tickets.insert(ticket.ticket_id)
                     {
-                        continue;
-                    }
-                    if let Some(root) = &ticket.queued_root {
                         *queued.entry(root.clone()).or_default() += 1;
                     }
                 }

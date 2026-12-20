@@ -1199,6 +1199,62 @@ async fn committed(engine: &SchedulerEngine, req: AcquireRequest) -> scheduler_p
 }
 
 #[tokio::test]
+async fn joint_pool_wait_displays_one_child_on_the_first_verified_pool() {
+    for codex in [false, true] {
+        for sticky in [false, true] {
+            for direct in [false, true] {
+                let mut cfg = two_vms(codex, sticky);
+                let snap = &mut cfg.config_snapshot;
+                snap.pools[0].queue_max = 8;
+                snap.pools[0].queue_wait_ms = 3000;
+                let mut q = snap.pools[0].clone();
+                q.id = "q".into();
+                q.main_pool = None;
+                q.members.remove(0);
+                snap.pools[0].members.pop();
+                snap.pools[0].fallback_pool_id = Some(q.id.clone());
+                snap.pools.push(q);
+                let engine = SchedulerEngine::new(EngineOptions::default());
+                engine.bootstrap(cfg);
+                let mut parent = platform_request(codex, "P", None);
+                parent.api_key_scope.allowed_pool_ids.push("q".into());
+                committed(&engine, parent.clone()).await;
+                parent.request_id = "second-parent".into();
+                if direct {
+                    parent.origin_pool_id = "q".into();
+                } else {
+                    parent.skip_session_gate = true;
+                }
+                let second = committed(&engine, parent).await;
+                let mut child = platform_request(codex, "C", Some("P"));
+                child.api_key_scope.allowed_pool_ids.push("q".into());
+                child.no_queue = false;
+                let mut pending = std::pin::pin!(engine.acquire(child));
+                tokio::select! {
+                    biased;
+                    result = &mut pending => panic!("unexpected {result:?}"),
+                    _ = tokio::task::yield_now() => {}
+                }
+                let live = engine.live_snapshot();
+                assert!(live.pools.iter().all(|p| p.queue_depth == 1));
+                assert!(live.nodes.iter().all(|n| n.session_queue_depth == 0));
+                assert_eq!(node_counts(&live.nodes[0]), (1, 0, 0, 1));
+                assert_eq!(node_counts(&live.nodes[1]), (1, 0, 0, 0));
+                engine.release(ReleaseRequest {
+                    lease_id: second,
+                    outcome: ReleaseOutcome::Ok,
+                    ..Default::default()
+                });
+                assert_eq!(pending.await.unwrap().selected_node.node_id, "B");
+                let live = engine.live_snapshot();
+                assert_eq!(node_counts(&live.nodes[0]), (1, 0, 0, 0));
+                assert_eq!(node_counts(&live.nodes[1]), (1, 0, u32::from(sticky), 0));
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn fallback_pool_charges_children_to_its_own_verified_root() {
     let mut results = Vec::new();
     for codex in [false, true] {
