@@ -955,7 +955,24 @@ impl CatalogEnv {
 
     /// `describeKernelCatalog(projectRoot)` → `[cli-node, crag]`.
     pub fn describe(&self, digests: &DigestCache) -> Value {
-        json!([self.describe_cli(), self.describe_crag(digests)])
+        self.describe_for_slot(digests, None)
+    }
+
+    pub fn describe_for_slot(&self, digests: &DigestCache, vm: Option<&Value>) -> Value {
+        let (arch, custom) = self.package.catalog_target(vm);
+        self.describe_for_target(digests, &arch, custom)
+    }
+
+    pub fn describe_for_target(&self, digests: &DigestCache, arch: &str, custom: bool) -> Value {
+        let mut opts = VerifyOpts::new(arch);
+        if custom {
+            opts.allow_unbundled_store = true;
+            opts.shared_claude_store_root = self.package.store_for_arch(arch);
+        }
+        json!([
+            self.describe_cli(),
+            self.describe_crag(digests, arch, &opts)
+        ])
     }
 
     fn describe_cli(&self) -> Value {
@@ -990,21 +1007,22 @@ impl CatalogEnv {
         })
     }
 
-    fn describe_crag(&self, digests: &DigestCache) -> Value {
-        let arch = self.package.target_arch();
-        let root = match self.package.package_root(&arch) {
+    fn describe_crag(&self, digests: &DigestCache, arch: &str, opts: &VerifyOpts) -> Value {
+        let root = match self.package.package_root(arch) {
             Ok(r) => r,
             Err(_) => {
                 return public_product("crag", false, &json!({}), Some("kernel_cache_invalid"));
             }
         };
         let verified = match &root {
-            Some(r) => verified_package(r, &arch, digests),
+            Some(r) => verify_crag_v2_tree(r, opts, digests)
+                .map(|v| v.manifest)
+                .map_err(|e| e.code),
             None => Err("crag_v2_package_missing".to_string()),
         };
         let mut release = root
             .as_ref()
-            .map(|r| self.selected_release_info(r, &arch))
+            .map(|r| self.selected_release_info(r, arch))
             .unwrap_or_default();
         if let (Ok(manifest), Some(r)) = (&verified, &root) {
             if !release.contains_key("payload_tag")
@@ -1095,15 +1113,6 @@ fn elf_file(file: &Path) -> bool {
         && b[4] == 2
         && b[5] == 1
         && u16::from_le_bytes([b[18], b[19]]) == 62
-}
-
-/// `verifiedPackage(root, arch)` → the manifest, or the refusal code.
-fn verified_package(root: &Path, arch: &str, digests: &DigestCache) -> Result<Value, String> {
-    let opts = VerifyOpts::new(arch);
-    match verify_crag_v2_tree(root, &opts, digests) {
-        Ok(v) => Ok(v.manifest),
-        Err(e) => Err(e.code),
-    }
 }
 
 /// `publicProduct(id, ready, meta, code)`.

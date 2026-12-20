@@ -473,11 +473,12 @@ function trust(projectRoot, installedRoot, arch, { allowUnbundledStore = false, 
 
 function slotAuthority(projectRoot, vm, preferInstalled = true) {
   const customOs = isCustomOsSlot(vm)
+  const arch = vm ? cragSlotArch(projectRoot, vm) : cragTargetArch(projectRoot)
   return trust(
     projectRoot,
     preferInstalled ? installedCragV2Root(projectRoot, vm) : undefined,
-    vm ? cragSlotArch(projectRoot, vm) : cragTargetArch(projectRoot),
-    customOs ? { allowUnbundledStore: true, sharedClaudeStoreRoot: resolveHostSharedStoreDir(projectRoot) } : undefined,
+    arch,
+    customOs ? { allowUnbundledStore: true, sharedClaudeStoreRoot: resolveHostSharedStoreDir(projectRoot, { storeArch: arch }) } : undefined,
   )
 }
 
@@ -779,10 +780,8 @@ export function prepareCragSubscriptionBinding(projectRoot, vm, { preferInstalle
     subscriptionSlot(vm)
     slotAuthority(projectRoot, vm, preferInstalled)
     if (isKvmRuntime(vm) && !vm.node_id) {
-      kvmSubscriptionMachineId(vm)
-      const machineFile = path.join(projectRoot, 'vms', vm.id, 'machine-id')
-      const stat = fs.lstatSync(machineFile, { throwIfNoEntry: false })
-      if (stat && !stat.isFile()) fail('license_unconfigured')
+      // Validate existing identity before initialization can overwrite a mismatch.
+      readKvmSubscriptionMachineId(projectRoot, vm, { allowMissingFile: true })
     }
     ensureGuestMachineIdFile(
       projectRoot,

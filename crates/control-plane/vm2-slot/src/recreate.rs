@@ -549,6 +549,7 @@ pub fn crag_host_mount_matches(mounts: &JsValue, host: &HostFacts, env: &SlotEnv
 
 /// Whether a local custom-OS Docker slot carries the read-only `/opt/kin/store` bind mount.
 pub fn custom_os_store_mount_matches(
+    vm: &JsValue,
     mounts: &JsValue,
     host: &HostFacts,
     env: &SlotEnv,
@@ -556,7 +557,7 @@ pub fn custom_os_store_mount_matches(
     let JsValue::Array(items) = mounts else {
         return None;
     };
-    let source = host.host_of(&shared_store_dir(host, env));
+    let source = host.host_of(&shared_store_dir(host, env, vm));
     let mount = items.iter().find(|m| {
         m.get("Destination").and_then(JsValue::as_str) == Some(CUSTOM_OS_STORE_GUEST_DIR)
     });
@@ -578,7 +579,7 @@ fn custom_os_store_mount_missing(c: &InspectedContainer, ctx: &RecreateCtx) -> b
     }
     c.mounts
         .as_ref()
-        .and_then(|m| custom_os_store_mount_matches(m, ctx.host, ctx.env))
+        .and_then(|m| custom_os_store_mount_matches(vm, m, ctx.host, ctx.env))
         == Some(false)
 }
 

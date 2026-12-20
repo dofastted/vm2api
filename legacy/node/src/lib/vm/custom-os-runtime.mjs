@@ -296,15 +296,33 @@ export function isCustomOsSlot(vm = null, options = null) {
 
 export function resolveHostSharedStoreDir(projectRoot = '', options = null) {
   const explicit = String(
-    options?.sharedStoreHostDir ??
+    (options?.sharedStoreHostDir || undefined) ??
       options?.sharedClaudeStoreRoot ??
       options?.env?.KIN_SHARED_STORE_DIR ??
       process.env.KIN_SHARED_STORE_DIR ??
       '',
   ).trim()
-  if (explicit) return path.resolve(explicit)
-  if (projectRoot) return path.resolve(projectRoot, 'store')
-  return ''
+  const base = explicit ? path.resolve(explicit) : projectRoot ? path.resolve(projectRoot, 'store') : ''
+  if (!base || options?.storeArch !== 'arm64') return base
+  return path.join(base, 'arm64')
+}
+
+// Validate the existing prefix before any mkdir, chmod or copy. The current and
+// previous links are published by rename and must never be traversed for writes.
+export function checkSharedStorePath(root, directories, file = '') {
+  let current = root
+  const parts = ['', ...directories]
+  if (file) parts.push(file)
+  for (const [index, name] of parts.entries()) {
+    current = path.join(current, name)
+    const st = fs.lstatSync(current, { throwIfNoEntry: false })
+    if (!st) return
+    if (st.isSymbolicLink()) {
+      throw Object.assign(new Error('Unexpected shared store symlink'), { code: 'shared_store_symlink_rejected' })
+    }
+    const expectFile = file && index === parts.length - 1
+    if (expectFile ? !st.isFile() : !st.isDirectory()) throw new Error('Invalid shared store path')
+  }
 }
 
 export function resolveHostCragDebian13OsDir(projectRoot = '', options = null) {

@@ -337,6 +337,7 @@ import { downloadReleaseKernel, kernelReleaseHttpStatus, listKernelReleaseVersio
 import { createCodexKernelMaintenance } from './codex-kernel-maintenance.mjs'
 import { cragReleasePin, describeKernelCatalog, geminiReleasePin, pullKernelRelease } from './kernel-catalog.mjs'
 import {
+  cragCatalogOptions,
   hasKernelInstallSafetyHold,
   installKernelTargets,
   kernelInstallConcurrency,
@@ -1013,7 +1014,7 @@ async function forgetNodeSlot(vm, subscription, manager) {
 
 function refreshSyncedCragInstallation(project, vmId, vm) {
   const manifest = activeCragManifestForSlot(project, vm)
-  const catalog = describeKernelCatalog(project)?.find((entry) => entry?.id === 'crag') || null
+  const catalog = describeKernelCatalog(project, cragCatalogOptions(project, vm)).find((entry) => entry.id === 'crag')
   const version = manifest?.software_version || catalog?.version || vm?.kernel_installation?.version || null
   const catalogMatchesManifest =
     !manifest?.software_version || !catalog?.version || manifest.software_version === catalog.version
@@ -5505,7 +5506,7 @@ export function createPanelHandler(ctx) {
           panel.ok({
             vm: normalizeVmConfig(ctx.routingConfig?.vm),
             kvm,
-            crag_supported: process.platform === 'linux' && cragTargetArch(cfg.paths.project) === 'amd64',
+            crag_supported: process.platform === 'linux' && ['amd64', 'arm64'].includes(cragTargetArch(cfg.paths.project)),
             crag_debian13_kvm_ready: Boolean(kvm?.ok && hasCragDebian13ErofsAssets(cfg.paths.project)),
             ...afoBackendModeStore.getView(),
           }),
@@ -9082,7 +9083,7 @@ export function createPanelHandler(ctx) {
         }
         const hostCodexCreate = codexCreate && runtime === RUNTIME_HOST
         const explicitKernel = normalizeOsKernel(body.kernel)
-        const wantKernel = hostCodexCreate
+        let wantKernel = hostCodexCreate
           ? null
           : explicitKernel ||
             (!codexCreate && afoCfg.enabled && afoCfg.default_anthropic_kernel
@@ -9132,7 +9133,7 @@ export function createPanelHandler(ctx) {
         const placementPolicy = normalizeAutoPlacement(ctx.routingConfig?.cluster?.auto_placement)
         const wanted = requestedPlacement(body, placementPolicy)
         const exitPinsHost = typeof body.proxy_id === 'string' && isLocalEgressId(body.proxy_id.trim())
-        const localCragSupported = process.platform === 'linux' && cragTargetArch(cfg.paths.project) === 'amd64'
+        const localCragSupported = process.platform === 'linux' && ['amd64', 'arm64'].includes(cragTargetArch(cfg.paths.project))
         const cragCapableNodes = new Set()
         if (
           !hostCodexCreate &&
@@ -9222,7 +9223,17 @@ export function createPanelHandler(ctx) {
         }
         const cragSupported = nodeId ? cragCapableNodes.has(nodeId) : localCragSupported
         if (selectedCrag && !cragSupported) return unsupportedCrag()
-        const preinstallBoth = !codexCreate && cragSupported
+        const localArm = !nodeId && runtime === 'docker' && cragTargetArch(cfg.paths.project) === 'arm64'
+        if (localArm && selectedCrag && wantKernel === 'archlinux') {
+          if (explicitKernel) {
+            return json(res, 409, {
+              ok: false,
+              error: { code: 'crag_v2_unsupported_placement', message: 'Arch Linux 缺少 ARM64 镜像，请选择 Debian 或 Ubuntu' },
+            })
+          }
+          wantKernel = 'debian-12'
+        }
+        const preinstallBoth = !codexCreate && cragSupported && (!localArm || selectedCrag)
         // An explicit exit (e.g. local egress for a node: that VPS's own route) replaces auto-allocation.
         let pickedProxyId = typeof body.proxy_id === 'string' ? body.proxy_id.trim() : ''
         if (pickedProxyId && isLocalEgressId(pickedProxyId)) {
