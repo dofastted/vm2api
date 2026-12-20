@@ -193,24 +193,11 @@ async fn panel_node_pool_identity_and_all_filters_retire_only_matching_seats() {
 
 #[tokio::test]
 async fn panel_machine_reset_and_both_pool_deletes_revoke_live_bindings() {
-    use vm2_store::migrations::{LockScope, MigrateOptions, MigrationSource, apply_migrations};
     for path in ["/api/panel/pools/p", "/api/panel/vm-pools/p"] {
         let Some(pg) = TestPg::open("panel_pool").await else {
             return;
         };
-        apply_migrations(
-            &gateway_store::StoreConfig {
-                database_url: Some(pg.url.clone()),
-                ..Default::default()
-            },
-            &MigrateOptions {
-                source: MigrationSource::Embedded,
-                lock_scope: LockScope::Schema,
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+        prepare_gateway_schema(&pg).await;
         pg.pool.get().await.unwrap().batch_execute("INSERT INTO scheduler_pools (id,slug,name,description,enabled,provider_scope,created_at,updated_at) VALUES ('p','p','first','',1,'mixed','now','now');
             INSERT INTO vm_pools (id,name,created_at,updated_at) VALUES ('p','first','now','now')").await.unwrap();
         let store = Arc::new(SchedulerPersistenceStore::new(StoreDatabase::Postgres(

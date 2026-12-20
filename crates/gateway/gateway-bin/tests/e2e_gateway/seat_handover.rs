@@ -493,10 +493,31 @@ async fn caller_reset_preserves_same_name_peer_in_pg() {
     assert!(failures.is_empty(), "{failures:?}");
 }
 
+// Each case owns a schema, but gateway startup uses a database-wide migration
+// lock. Prepare independent schemas in parallel so the startup lock only needs
+// to verify the ledger, even when several two-process cases start together.
+async fn prepare_gateway_schema(pg: &TestPg) {
+    use vm2_store::migrations::{LockScope, MigrateOptions, MigrationSource, apply_migrations};
+    apply_migrations(
+        &gateway_store::StoreConfig {
+            database_url: Some(pg.url.clone()),
+            ..Default::default()
+        },
+        &MigrateOptions {
+            source: MigrationSource::Embedded,
+            lock_scope: LockScope::Schema,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+}
+
 impl Gateway {
     async fn start(tmp: &TempDir, pg: &TestPg, role: &str) -> Self {
         let marker = tmp.path.join(format!("{role}.active"));
         if role == "leader" {
+            prepare_gateway_schema(pg).await;
             fs::write(&marker, "leader").unwrap();
         }
         let socket = tmp.path.join(format!("{role}.sock"));
@@ -546,7 +567,7 @@ impl Gateway {
             panic!("gateway exited before {event}");
         })
         .await
-        .expect("gateway event deadline");
+        .unwrap_or_else(|_| panic!("gateway event deadline: {event}"));
     }
 
     async fn signal(&mut self, signal: i32, event: &str) {
