@@ -2,11 +2,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { GeminiEnvironment } from '@/features/import/gemini-environments'
 import {
   buildProxyMap,
+  geminiCapacity,
   geminiQuotaWindows,
   geminiSlot,
   geminiSlotExpiryEpoch,
   hasGeminiPendingExpiry,
 } from './gemini-slot'
+import { geminiSampleTime, geminiSharedWindows } from './vm-stats-model'
 
 const now = '2026-11-29T12:00:00Z'
 const future = '2026-11-30T12:00:00Z'
@@ -54,6 +56,45 @@ function environment(): GeminiEnvironment {
 describe('Gemini quota window freshness', () => {
   beforeEach(() => vi.useFakeTimers({ now: new Date(now) }))
   afterEach(() => vi.useRealTimers())
+
+  it('uses quota timestamps and keeps model-only, stale and missing shared periods distinct', () => {
+    const env = environment()
+    const account = env.account!
+    account.usage_probed_at = past
+    account.data_at = future
+    expect(geminiSampleTime(env)).toBe(Date.parse(past))
+    account.usage_probed_at = null
+    expect(geminiSampleTime(env)).toBe(Date.parse(now))
+    account.quotas = [
+      { model: env.models[0], remaining_fraction: 0.6, reset_at: future },
+    ]
+    const read = (stale = false) => geminiSharedWindows(env, Date.now(), stale)
+    expect(read().map(({ pct, reset }) => [pct, reset])).toEqual([
+      [null, null],
+      [null, null],
+    ])
+    account.quota_groups = [
+      {
+        name: 'Gemini',
+        windows: [
+          {
+            id: 'gemini-5h',
+            period: '5h',
+            remaining_fraction: 0.75,
+            reset_at: future,
+          },
+        ],
+      },
+    ]
+    expect(read()).toMatchObject([
+      { pct: 25, reset: future },
+      { pct: null, reset: null },
+    ])
+    expect(read(true)).toMatchObject([
+      { pct: null, reset: null, note: expect.stringContaining('待刷新') },
+      { pct: null, reset: null },
+    ])
+  })
 
   it.each([past, now])(
     'discards reset windows at or before now: %s',
@@ -544,6 +585,10 @@ describe('Gemini quota window freshness', () => {
     expect(oauthSlot.seats_used).toBe(1)
     expect(oauthSlot.seats_max).toBe(20)
     expect(oauthSlot.inflight).toBe(1)
+    expect(geminiCapacity(oauthSlot)).toBe('1 / 20')
+    delete oauthEnv.max_concurrency
+    delete oauthEnv.effective_max_concurrency
+    expect(geminiCapacity(geminiSlot(oauthEnv))).toBe('1 / —')
 
     const apiKeyEnv = environment()
     apiKeyEnv.auth_method = 'api_key'

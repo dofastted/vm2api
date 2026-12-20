@@ -11,6 +11,9 @@ import {
   probeOutcome,
   type ProbeCheck,
 } from '@/features/vm/probe-status'
+import { fmtClock } from './vm-stats-model'
+
+export { fmtClock }
 
 export type RecentEventTone = 'ok' | 'info' | 'caution' | 'warn' | 'bad'
 export type RecentEventKind =
@@ -45,14 +48,6 @@ function parseTs(value: unknown): number | null {
     return Number.isFinite(ms) ? ms : null
   }
   return null
-}
-
-/** 与上海自然日统计一致，避免浏览器本地时区改变事件和采样时间。 */
-export function fmtClock(ms: number): string {
-  const local = new Date(ms + 8 * 3_600_000)
-  return Number.isFinite(local.getTime())
-    ? local.toISOString().slice(5, 19).replace('T', ' ')
-    : '—'
 }
 
 export function windowSample(vm: Vm, key: string) {

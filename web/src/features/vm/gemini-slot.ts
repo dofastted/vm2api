@@ -12,6 +12,19 @@ import type {
 } from '@/features/import/gemini-environments'
 import { geminiPayloadIssue } from '@/features/import/gemini-operations'
 
+export function geminiPayloadReady(host: GeminiInventory) {
+  return (
+    host.available &&
+    host.payload_state === 'installed' &&
+    host.release_activated !== false &&
+    !geminiPayloadIssue(host)
+  )
+}
+
+export function geminiCapacity(vm: Vm) {
+  return `${vm.seats_used ?? vm.inflight ?? '—'} / ${vm.seats_max ?? '—'}`
+}
+
 function isValidFraction(value: unknown): value is number {
   return (
     typeof value === 'number' &&
@@ -81,7 +94,8 @@ const LONG_HORIZON_WINDOW_MS = 6 * 60 * 60 * 1000
 
 export function geminiQuotaWindows(
   environment: GeminiEnvironment,
-  now: number = Date.now()
+  now: number = Date.now(),
+  sharedOnly = false
 ): {
   fiveHour: GeminiWindowPick
   weekly: GeminiWindowPick
@@ -123,6 +137,10 @@ export function geminiQuotaWindows(
   }
   const fiveHour = groupWindow('5h')
   const weekly = groupWindow('weekly')
+  if (sharedOnly) {
+    const missing = { utilization: null, resetAt: null }
+    return { fiveHour: fiveHour ?? missing, weekly: weekly ?? missing }
+  }
   if (fiveHour && weekly) return { fiveHour, weekly }
 
   // Older hosts only send per-model quotas. A partial group snapshot can

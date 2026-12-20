@@ -46,7 +46,7 @@ import { StatusMark } from '@/components/status-mark'
 import { AutoStopBadge } from './auto-stop-badge'
 import { CredentialLifecycleStrip } from './credential-lifecycle-panel'
 import { GeminiRowDetailQuota } from './gemini-account-quota'
-import { vmHealthQueryOptions, type VmHealthRange } from './queries'
+import { geminiCapacity } from './gemini-slot'
 import { riskFg } from './usage-meter'
 import {
   ClaudeQuotaObservations,
@@ -56,6 +56,7 @@ import {
 import type { VmPageTheme } from './vm-page-theme'
 import { useVmPerms } from './vm-perms'
 import { summaryWindows, vmWindows } from './vm-rack-model'
+import { vmHealthQueryOptions, type VmHealthRange } from './vm-stats-model'
 import { windowTiming } from './window-timing'
 
 const CARD = 'min-w-0 rounded-lg border bg-card p-3'
@@ -663,7 +664,38 @@ function QuickLookSummary({
   now: number
   onOpenDetail: () => void
 }) {
-  if (vm.gemini) return null
+  if (vm.gemini) {
+    const env = vm.gemini
+    return (
+      <div
+        data-vm-quick-summary=''
+        className='mb-3 flex flex-wrap items-center gap-x-5 gap-y-2 rounded-lg border bg-card px-3 py-2.5 text-xs tabular-nums'
+      >
+        <span>
+          {env.auth_method === 'oauth'
+            ? geminiPlanLabel(env.account) || 'Google OAuth'
+            : 'API Key'}
+        </span>
+        <span>在途 {geminiCapacity(vm)}</span>
+        <span>排队 {vm.queue_depth ?? '—'}</span>
+        <span>
+          今日请求{' '}
+          {env.usage?.today_requests == null
+            ? '—'
+            : fmtNum(env.usage.today_requests)}
+        </span>
+        <Button
+          type='button'
+          variant='link'
+          size='sm'
+          className='ms-auto h-7 px-0 text-xs'
+          onClick={onOpenDetail}
+        >
+          打开完整详情 →
+        </Button>
+      </div>
+    )
+  }
   const quickWindows = summaryWindows(vm, now)
   const today = vmTodayStats(vm, accounts)
   const occ = vmSessionOccupancy(vm)
@@ -788,17 +820,6 @@ export function VmRowDetail({
     >
       <div className='mb-2 flex flex-wrap items-center justify-between gap-2'>
         <RowDetailAccountStatus vm={vm} />
-        {vm.gemini ? (
-          <Button
-            type='button'
-            variant='link'
-            size='sm'
-            className='h-6 px-0 text-xs'
-            onClick={onOpenDetail}
-          >
-            打开完整详情 →
-          </Button>
-        ) : null}
       </div>
       <QuickLookSummary
         vm={vm}
