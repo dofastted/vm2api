@@ -1029,12 +1029,18 @@ impl SchedulerPersistenceStore {
                                 ON CONFLICT (scope_kind,pool_id,model_family,identity_id,api_key_id) DO UPDATE
                                 SET generation=EXCLUDED.generation,retired=TRUE,legacy_delete=EXCLUDED.legacy_delete
                                 WHERE EXCLUDED.generation >= f.generation
+                            ), legacy AS (
+                                DELETE FROM scheduler_sticky_bindings AS t USING accepted d
+                                WHERE d.api_key_id='' AND (t.scope_kind,t.pool_id,t.model_family,t.identity_id)=
+                                      (d.scope_kind,d.pool_id,d.model_family,d.identity_id)
+                                RETURNING d.scope_kind,d.pool_id,d.model_family,d.identity_id,d.api_key_id
                             ), removed AS (
                                 DELETE FROM scheduler_seat_bindings AS t USING accepted d
                                 WHERE (t.scope_kind,t.pool_id,t.model_family,t.identity_id,t.api_key_id)=
                                       (d.scope_kind,d.pool_id,d.model_family,d.identity_id,d.api_key_id)
-                                RETURNING 1
-                            ) SELECT (SELECT count(*) FROM accepted), (SELECT count(*) FROM removed)",
+                                RETURNING d.scope_kind,d.pool_id,d.model_family,d.identity_id,d.api_key_id
+                            ) SELECT (SELECT count(*) FROM accepted),
+                                (SELECT count(*) FROM (SELECT * FROM legacy UNION SELECT * FROM removed) AS keys)",
                             &[
                                 &scope_kinds,
                                 &pool_ids,
