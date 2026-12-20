@@ -6088,8 +6088,7 @@ mod tests {
             let applied = vm2_store::migrations::apply_migrations(&store_cfg, &opts)
                 .await
                 .map_err(|e| format!("apply_migrations failed: {e}"))?;
-            // Every embedded migration (001..043, incl. upstream 042_api_keys_image_policy and
-            // our renumbered 043_proxies_retired_for) must apply on a fresh PG18 schema.
+            // Check names, since other branches used the same version for different DDL.
             let embedded: Vec<String> = vm2_store::migrations::embedded_migrations()
                 .map_err(|e| format!("embedded migrations: {e}"))?
                 .into_iter()
@@ -6099,7 +6098,10 @@ mod tests {
                 .iter()
                 .filter(|n| !applied.iter().any(|a| a.contains(n.trim_end_matches(".sql"))))
                 .collect();
-            if !missing.is_empty() || !embedded.iter().any(|n| n.starts_with("043_")) {
+            if !missing.is_empty()
+                || !embedded.iter().any(|n| n == "042_api_keys_image_policy.sql")
+                || !embedded.iter().any(|n| n == "056_proxies_retired_for.sql")
+            {
                 return Err(format!(
                     "expected all embedded migrations applied, missing {missing:?} (applied {applied:?})"
                 ));
