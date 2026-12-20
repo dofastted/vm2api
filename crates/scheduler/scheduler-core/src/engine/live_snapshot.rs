@@ -3,13 +3,25 @@ use crate::admission::{self, AdmittedCandidate};
 use crate::idle_first::Occupancy;
 use crate::tier_rank;
 use compact_str::CompactString;
-use dashmap::DashMap;
 use scheduler_proto::{
     CredentialHealthMode, LiveModelCooldownEntry, LiveNodeSnapshot, LivePoolRankEntry,
     LivePoolSnapshot, LiveSessionEntry, LiveSnapshotResponse, MainPoolKind, MainPoolLiveSummary,
     MemberRole, NodeKey, NodeType, PoolAvailabilityState, PoolConfig, PoolMemberConfig,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+
+fn queued_root(session_id: CompactString, count: u32) -> LiveSessionEntry {
+    LiveSessionEntry {
+        session_id,
+        inflight: 0,
+        is_primary: true,
+        subagents_running: 0,
+        subagents_queued: count,
+        parent_session_id: None,
+        recent_until_ms: None,
+        held_until_ms: None,
+    }
+}
 
 impl SchedulerEngine {
     /// `GET /internal/v1/live`: Strictly read-only two-state SSOT snapshot of live node metrics,
@@ -20,25 +32,51 @@ impl SchedulerEngine {
         let snap = self.config.load();
         let dummy_pool = PoolConfig::default();
 
-        // Per-node session-gate waiter attribution: a busy gate pins its queue on the node
-        // its session is sticky to (the panel used to project the pool-level depth onto
-        // every member, so ten idle nodes all read "排队 10" while one node carried it).
-        let node_gate_waiters: DashMap<NodeKey, u32> = DashMap::new();
-        for (gate_key, busy, waiters) in self.session_gates.busy_gate_waiters() {
-            if !busy || waiters == 0 {
-                continue;
+        // The gate is keyed by the waiting session, even when the holder is
+        // serving on a stand-in, in a fallback pool, or without a sticky row.
+        let waiters = self.session_gates.queued_sessions();
+        let mut holders = HashMap::new();
+        if !waiters.is_empty() {
+            for lease in self.leases.iter() {
+                if let Some((gate, _)) = &lease.gate_hold {
+                    holders.insert(
+                        gate.clone(),
+                        (lease.node_key.clone(), lease.parent_session_key.clone()),
+                    );
+                }
             }
-            if let Some(stick) = self.session_sticks.get(&gate_key) {
-                *node_gate_waiters
-                    .entry(stick.pinned_node.clone())
-                    .or_insert(0) += waiters as u32;
+        }
+        let mut node_gate_waiters = HashMap::<NodeKey, u32>::new();
+        let mut gate_children = HashMap::<NodeKey, HashMap<_, u32>>::new();
+        let mut queued = HashMap::new();
+        for (child, parent) in waiters {
+            let serving = holders.get(&child).cloned().or_else(|| {
+                self.session_sticks.get(&child).map(|stick| {
+                    (
+                        stick
+                            .stand_in_node
+                            .as_ref()
+                            .unwrap_or(&stick.pinned_node)
+                            .clone(),
+                        None,
+                    )
+                })
+            });
+            if let Some((node, root)) = serving {
+                *node_gate_waiters.entry(node.clone()).or_default() += 1;
+                if let Some(root) = root.or(parent) {
+                    *gate_children
+                        .entry(node)
+                        .or_default()
+                        .entry(root)
+                        .or_default() += 1;
+                }
+            } else if let Some(root) = parent {
+                *queued.entry(root).or_default() += 1;
             }
         }
         // Read both queues before taking node locks. A joint ticket is scoped to its pool,
         // and already handed-off or cancelled tickets no longer count as waiting.
-        // A root may have a row on several VMs. Consume each scoped count once,
-        // in the snapshot's stable node order, even if its children spilled over.
-        let mut queued = self.session_gates.queued_children();
         let mut seen_tickets = std::collections::HashSet::new();
         for pool_id in self.pool_queues.waiting_pool_ids() {
             if let Some(queue) = self.pool_queues.get(&pool_id) {
@@ -61,6 +99,10 @@ impl SchedulerEngine {
             .nodes
             .iter()
             .map(|cfg| {
+                let mut children = gate_children.remove(&cfg.node_key).unwrap_or_default();
+                let mut queued_for = |key: &scheduler_proto::ScopedSessionKey| {
+                    children.remove(key).unwrap_or(0) + queued.remove(key).unwrap_or(0)
+                };
                 let cap = &cfg.capacity;
                 let max_primary = cap.max_primary_sessions.unwrap_or(0);
                 let max_subagents = cap.max_subagents_per_session;
@@ -109,7 +151,7 @@ impl SchedulerEngine {
                             session_id: sk.session_id.clone(),
                             inflight: cnt,
                             is_primary: st.active_primary_sessions.contains_key(sk),
-                            subagents_queued: queued.remove(sk).unwrap_or(0),
+                            subagents_queued: queued_for(sk),
                             subagents_running: st.active_subagents.get(sk).copied().unwrap_or(0),
                             parent_session_id: st
                                 .active_session_parents
@@ -130,7 +172,7 @@ impl SchedulerEngine {
                                 inflight: 0,
                                 is_primary: true,
                                 subagents_running: running,
-                                subagents_queued: queued.remove(parent).unwrap_or(0),
+                                subagents_queued: queued_for(parent),
                                 parent_session_id: None,
                                 recent_until_ms: None,
                                 held_until_ms: None,
@@ -144,7 +186,7 @@ impl SchedulerEngine {
                                 session_id: sk.session_id.clone(),
                                 inflight: 0,
                                 is_primary: h.is_primary,
-                                subagents_queued: queued.remove(sk).unwrap_or(0),
+                                subagents_queued: queued_for(sk),
                                 subagents_running: 0,
                                 parent_session_id: None,
                                 recent_until_ms: None,
@@ -160,7 +202,7 @@ impl SchedulerEngine {
                                     session_id: key.session_id.clone(),
                                     inflight: 0,
                                     is_primary: true,
-                                    subagents_queued: queued.remove(key).unwrap_or(0),
+                                    subagents_queued: queued_for(key),
                                     subagents_running: 0,
                                     parent_session_id: None,
                                     recent_until_ms: Some(recent.held_until_ms),
@@ -168,6 +210,10 @@ impl SchedulerEngine {
                                 });
                             }
                         }
+                    }
+                    // A holder can exit between the gate and node snapshots.
+                    for (parent, count) in children {
+                        sessions.push(queued_root(parent.session_id, count));
                     }
                     sessions.sort_by(|a, b| {
                         b.inflight
@@ -232,7 +278,7 @@ impl SchedulerEngine {
                         sessions,
                         session_queue_depth: node_gate_waiters
                             .get(&cfg.node_key)
-                            .map(|v| *v)
+                            .copied()
                             .unwrap_or(0),
                         recent_rpm: st.recent_rpm_at(now),
                         weight_tier,
@@ -355,16 +401,9 @@ impl SchedulerEngine {
                     })
                 });
             if let Some(index) = target {
-                nodes[index].sessions.push(LiveSessionEntry {
-                    session_id: key.session_id,
-                    inflight: 0,
-                    is_primary: true,
-                    subagents_running: 0,
-                    subagents_queued: count,
-                    parent_session_id: None,
-                    recent_until_ms: None,
-                    held_until_ms: None,
-                });
+                nodes[index]
+                    .sessions
+                    .push(queued_root(key.session_id, count));
             }
         }
 

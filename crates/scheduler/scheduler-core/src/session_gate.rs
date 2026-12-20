@@ -142,18 +142,16 @@ impl SessionGateTable {
             .await
     }
 
-    pub(crate) fn queued_children(&self) -> std::collections::HashMap<ScopedSessionKey, u32> {
-        let mut counts = std::collections::HashMap::new();
+    pub(crate) fn queued_sessions(&self) -> Vec<(ScopedSessionKey, Option<ScopedSessionKey>)> {
+        let mut sessions = Vec::new();
         for gate in self.gates.iter() {
             for waiter in &gate.waiters {
-                if !waiter.tx.is_closed()
-                    && let Some(parent) = &waiter.parent
-                {
-                    *counts.entry(parent.clone()).or_default() += 1;
+                if gate.holder.is_some() && !waiter.tx.is_closed() {
+                    sessions.push((gate.key().clone(), waiter.parent.clone()));
                 }
             }
         }
-        counts
+        sessions
     }
 
     pub(crate) async fn acquire_for_parent(

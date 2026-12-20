@@ -891,6 +891,53 @@ async fn queued_child_survives_parent_row_expiry() {
 }
 
 #[tokio::test]
+async fn queued_child_follows_gate_holder_in_both_node_orders() {
+    let mut results = Vec::new();
+    for codex in [false, true] {
+        for sticky in [false, true] {
+            for reverse in [false, true] {
+                let mut cfg = two_vms(codex, sticky);
+                let mut parent = platform_request(codex, "P", None);
+                parent
+                    .exclude_nodes
+                    .push(cfg.config_snapshot.nodes[1].node_key.clone());
+                if reverse {
+                    cfg.config_snapshot.nodes.reverse();
+                }
+                let engine = SchedulerEngine::new(EngineOptions::default());
+                engine.bootstrap(cfg);
+                committed(&engine, parent).await;
+                let mut child = platform_request(codex, "C", Some("P"));
+                let running = committed(&engine, child.clone()).await;
+                child.request_id = "waiting".into();
+                child.no_queue = false;
+                let mut pending = std::pin::pin!(engine.acquire(child));
+                tokio::select! { biased; result = &mut pending => panic!("unexpected {result:?}"), _ = tokio::task::yield_now() => {} }
+                let live = engine.live_snapshot();
+                results.push(["A", "B"].map(|id| {
+                    let node = live.nodes.iter().find(|n| n.node_id == id).unwrap();
+                    (node_counts(node), node.session_queue_depth)
+                }));
+                assert!(
+                    engine
+                        .release(ReleaseRequest {
+                            lease_id: running,
+                            outcome: ReleaseOutcome::Aborted,
+                            ..Default::default()
+                        })
+                        .released
+                );
+                assert_eq!(pending.await.unwrap().selected_node.node_id, "B");
+                let live = engine.live_snapshot();
+                assert_eq!(node_counts(&live.nodes[1]), (1, 0, 1, 0));
+                assert_eq!(live.nodes[1].session_queue_depth, 0);
+            }
+        }
+    }
+    assert_eq!(results, [[((1, 0, 0, 0), 0), ((1, 0, 1, 1), 1)]; 8]);
+}
+
+#[tokio::test]
 async fn cross_vm_gate_ticket_is_counted_once() {
     let engine = SchedulerEngine::new(EngineOptions::default());
     engine.bootstrap(pair());
