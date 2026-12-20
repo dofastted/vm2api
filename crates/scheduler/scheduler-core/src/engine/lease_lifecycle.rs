@@ -384,6 +384,7 @@ impl SchedulerEngine {
             };
 
             // L1 session_sticks write + O(1) secondary, held-seat, and recent-session index updates
+            let _reset = self.sticky_reset.read();
             if let Some(slot) = pool
                 .session_sticky_enabled
                 .then(|| {
@@ -422,11 +423,7 @@ impl SchedulerEngine {
                         last_seen_ms: now,
                         expires_at_ms: now.saturating_add(sess_ttl_ms),
                         hits: 0,
-                        // A removal can race a lease acquired before the reset.
-                        // Read the floor under the same shard as publication.
-                        generation: lease_snapshot
-                            .target_generation
-                            .max(self.retired_generation(&s_key).saturating_add(1)),
+                        generation: lease_snapshot.target_generation,
                         stand_in_node: None,
                         model_gate_hint: None,
                     });
@@ -456,6 +453,18 @@ impl SchedulerEngine {
                     entry.machine_id = lease_snapshot.machine_id.clone();
                     entry.stood_in = lease_snapshot.stood_in;
                 }
+                // The reset may have targeted an empty node after acquire. The
+                // pin (including a preserved home) must pass the restore check.
+                let floor = self
+                    .retired_generation(&s_key)
+                    .max(self.max_reset_watermark(
+                        &s_key,
+                        &pool.id,
+                        &entry.pinned_node,
+                        entry.machine_id.as_deref(),
+                        now,
+                    ));
+                entry.generation = entry.generation.max(floor.saturating_add(1));
                 entry.stand_in_node = (entry.pinned_node != lease_snapshot.node_key)
                     .then(|| lease_snapshot.node_key.clone());
                 if entry.stand_in_node.is_some() {

@@ -509,6 +509,42 @@ impl Gateway {
 }
 
 #[tokio::test]
+async fn reset_between_acquire_and_commit_survives_pg_restore() {
+    let mut failures = Vec::new();
+    for codex in [false, true] {
+        let Some(pg) = TestPg::open("seat_inflight").await else {
+            return;
+        };
+        super::fixtures::pg::seed_e2e_pg(&pg.pool, "fake-seat", "http://127.0.0.1:1").await;
+        let store = SchedulerPersistenceStore::new(StoreDatabase::Postgres(pg.pool.clone()));
+        let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+        let engine = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
+        bootstrap_seats(&engine, codex, 4, true, &[]);
+        let lease = engine
+            .acquire(pinned(codex, "first", "B", "A"))
+            .await
+            .unwrap();
+        let deleted = engine.delete_sticky(&StickyQuery {
+            node_key: Some(if codex { "codex_vm:B" } else { "claude_vm:B" }.into()),
+            record_reset: Some(true),
+            ..Default::default()
+        });
+        assert_eq!(deleted.deleted, 0);
+        assert_eq!(deleted.reset_watermarks[0].reset_generation, 1);
+        finish_parent(&engine, lease.lease_id);
+        assert_eq!(flush(&engine, &store).await, 2);
+        assert!(probe_parent(&engine, pinned(codex, "hot", "B", "A"), true).await);
+        let cold = restore_seats(&store, clock, codex).await;
+        let generation = store.load_active_sticky_bindings(0).await.unwrap()[0].generation;
+        if !probe_parent(&cold, pinned(codex, "cold", "B", "A"), true).await || generation <= 1 {
+            failures.push((codex, generation));
+        }
+        pg.cleanup().await;
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[tokio::test]
 async fn automatic_flush_preserves_bootstrap_revocation_through_promotion() {
     let Some(pg) = TestPg::open("seat_flush").await else {
         return;

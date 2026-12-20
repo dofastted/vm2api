@@ -305,8 +305,16 @@ pub(crate) async fn sticky_ssot_generations_reset_spill_and_subagent_parent_node
         .await
         .unwrap();
     assert_eq!(nr2.reset_generation, 0);
-    assert_eq!(nr2.sticky_generation, 1);
+    assert_eq!(nr2.sticky_generation, nr1.sticky_generation + 1);
+    eng.commit(CommitRequest {
+        lease_id: nr2.lease_id.clone(),
+    });
     release_ok(&eng, &nr2.lease_id);
+    let published = eng.query_sticky(&StickyQuery {
+        session_id: Some("s_no_wm".into()),
+        ..Default::default()
+    });
+    assert_eq!(published.bindings[0].generation, nr2.sticky_generation);
 }
 
 pub(crate) async fn unbound_idle_first_prefers_idle_active_skips_occupied_machine_home_and_respects_fill_or_zero_window()

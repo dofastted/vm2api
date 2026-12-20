@@ -683,6 +683,39 @@ async fn recreated_parent_beats_a_future_dated_revocation_on_bootstrap() {
 }
 
 #[tokio::test]
+async fn daemon_commit_after_empty_node_reset_is_restorable() {
+    for codex in [false, true] {
+        let daemon = Scheduler::start().await;
+        let snap = snapshot(codex, 2);
+        daemon.bootstrap(&snap, json!([])).await;
+        let lease = daemon
+            .call("schedule/acquire", json!(on_vm(codex, "first", "B", "A")))
+            .await;
+        let result = daemon
+            .call(
+                "sticky",
+                json!({"node_key":snap.nodes[1].node_key,"record_reset":true}),
+            )
+            .await;
+        assert_eq!(result["deleted"], 0);
+        daemon
+            .call("schedule/commit", json!({"lease_id":lease["lease_id"]}))
+            .await;
+        daemon.release(lease["lease_id"].clone()).await;
+        let batch = daemon.call("persistence/drain", json!({})).await;
+        assert!(
+            restored_on_b(
+                codex,
+                "B",
+                batch["sticky_upserts"].clone(),
+                batch["sticky_reset_watermarks"].clone()
+            )
+            .await
+        );
+    }
+}
+
+#[tokio::test]
 async fn cold_bootstrap_applies_reset_before_the_first_binding() {
     for codex in [false, true] {
         let source = Scheduler::start().await;

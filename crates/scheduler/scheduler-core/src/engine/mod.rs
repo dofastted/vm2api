@@ -37,7 +37,7 @@ use crate::tier_rank::{SwrrRound, TierBucketKey};
 use arc_swap::ArcSwap;
 use compact_str::CompactString;
 use dashmap::DashMap;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use scheduler_proto::{
     BackendNodeConfig, DrainRequest, DrainResponse, HealthResponse, LeaseId, ModelFamily, NodeKey,
     NodeType, PoolConfig, PoolId, Provider, QueueKind, ReleaseOutcome, RequestId, Role,
@@ -224,6 +224,8 @@ pub struct SchedulerEngine {
     control_plane_bootstrapped: AtomicBool,
     role: Mutex<Role>,
     topology_overlay: Mutex<TopologyOverlayState>,
+    // Keep the admin scan and its reset publication indivisible to committing leases.
+    sticky_reset: RwLock<()>,
     config: ArcSwap<IndexedSnapshot>,
     config_notify: Arc<Notify>,
     pub session_gates: Arc<SessionGateTable>,
@@ -289,6 +291,7 @@ impl SchedulerEngine {
             control_plane_bootstrapped: AtomicBool::new(false),
             role: Mutex::new(Role::Leader),
             topology_overlay: Mutex::new(TopologyOverlayState::default()),
+            sticky_reset: RwLock::new(()),
             config: ArcSwap::from_pointee(IndexedSnapshot::default()),
             config_notify: Arc::new(Notify::new()),
             session_gates: Arc::new(SessionGateTable::new()),

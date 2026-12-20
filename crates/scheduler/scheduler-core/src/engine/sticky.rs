@@ -730,6 +730,7 @@ impl SchedulerEngine {
 
     /// `DELETE /internal/v1/sticky`
     pub fn delete_sticky(&self, q: &StickyQuery) -> StickyDeleteResponse {
+        let _reset = self.sticky_reset.write();
         let now = self.now_ms();
         let mut deleted = 0usize;
         let record_reset = q.should_record_reset();
