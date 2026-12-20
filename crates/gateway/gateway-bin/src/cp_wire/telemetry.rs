@@ -302,14 +302,16 @@ fn apply_probe_answer(engine: &SchedulerEngine, update: Value) {
             return;
         }
     };
-    // Convert probe `runtime_capabilities` into an atomic additive delta so the merge happens
-    // inside `NodeRuntimeInner::apply_telemetry` under the node lock (never clobbering concurrent
-    // topology updates or explicit `false` overrides with a stale full-map snapshot).
-    if let Some(live) = health.runtime_capabilities.take() {
-        let add: std::collections::BTreeMap<String, bool> =
-            live.into_iter().filter(|(_, on)| *on).collect();
-        if !add.is_empty() {
-            health.runtime_capabilities_add = Some(add);
+    // Only these gates require the running worker's answer, including withdrawals. Keep
+    // all other probe capabilities additive under the same node lock (#4560).
+    if let Some(mut live) = health.runtime_capabilities.take() {
+        for key in vm2_schedcfg::claude::CRAG_WORKER_CAPS {
+            health
+                .worker_capability_overrides
+                .insert(key.into(), live.remove(key) == Some(true));
+        }
+        if !live.is_empty() {
+            health.runtime_capabilities_add = Some(live);
         }
     }
     let send = |source, node| {
@@ -351,7 +353,7 @@ fn health_runtime_capabilities(kept: &Value) -> Option<Map<String, Value>> {
         .filter(|c| !c.is_empty())
         .map(|c| (c.to_owned(), Value::Bool(true)))
         .collect();
-    (!caps.is_empty()).then_some(caps)
+    Some(caps)
 }
 
 impl PoolHealth {
@@ -724,6 +726,76 @@ mod health_probe_update_tests {
             .clone()
     }
 
+    #[test]
+    fn crag_worker_can_withdraw_installed_capabilities_across_topology_updates() {
+        let engine = crag_engine();
+        let vm = gateway_store::VmRuntimeRecord {
+            dataplane: "crag".into(),
+            kernel_capabilities: vec![
+                gateway_store::CAP_REQUEST_CACHE_TTL_NONE.into(),
+                gateway_store::CAP_CALLER_CWD_MEMORY_ALIGN_V1.into(),
+            ],
+            ..Default::default()
+        };
+        let check = |expected| {
+            let caps = live_caps(&engine);
+            assert_eq!(
+                vm.supports_request_cache_ttl_none_with_runtime(&caps),
+                expected
+            );
+            assert_eq!(
+                vm.supports_caller_cwd_memory_align_with_runtime(&caps),
+                expected
+            );
+        };
+        let probe = |caps: Value| {
+            let health = json!({"ok": true, "capabilities": caps});
+            apply_probe_answer(
+                &engine,
+                health_probe_update("claude_vm:vm1", DataPath::Direct, &health),
+            );
+        };
+        let topology = |kernel_health| {
+            let input = vm2_schedcfg::TopologyInput {
+                vms: vec![
+                    json!({"id": "vm1", "kernel_installation": {"capabilities": vm.kernel_capabilities}}),
+                ],
+                project_root: "/virtual".into(),
+                kernel_health,
+                ..Default::default()
+            };
+            let live = BatchLive {
+                ctx: &LiveCtx::default(),
+                ipv6_enabled: false,
+                proxy_pool: None,
+                omit_codex_dynamic: false,
+                slot_live: &|_| SlotLive::default(),
+                gemini_external: &|_, _| 0.0,
+            };
+            let batch = vm2_schedcfg::telemetry::build_telemetry_batch(&input, &live);
+            engine.update_telemetry(TelemetryBatchRequest {
+                source: TelemetrySource::ControlPlane,
+                nodes: vec![serde_json::from_value(batch[0].clone()).unwrap()],
+            });
+        };
+        check(true); // no probe yet
+        topology(Some(Map::from_iter([(
+            "vm1".into(),
+            json!({"capabilities": ["request_cache_ttl"]}),
+        )])));
+        check(false);
+        probe(json!(vm.kernel_capabilities));
+        check(true);
+        probe(json!(["request_cache_ttl"]));
+        check(false);
+        topology(None); // a stale record-only refresh cannot undo a newer probe
+        check(false);
+        probe(json!(vm.kernel_capabilities));
+        check(true);
+        probe(json!([]));
+        check(false);
+    }
+
     /// dofastted/vm2api#4560: CRAG 6.0.33 / 6.0.34 ship a `manifest.json` without `caller_cwd*`,
     /// while their `/internal/health` already advertises `caller_cwd_env_passthrough_v1`. The
     /// probe answer must reach the scheduler's live capabilities right away, merged with (never
@@ -927,7 +999,10 @@ mod health_probe_update_tests {
                 Ok(gateway_store::DrainStats::default())
             }
         }
-        struct ProbeAllowGate;
+        #[derive(Default)]
+        struct ProbeAllowGate {
+            recorded: Mutex<Vec<String>>,
+        }
         #[async_trait::async_trait]
         impl gateway_risk::PreDispatchGate for ProbeAllowGate {
             async fn evaluate(
@@ -935,6 +1010,18 @@ mod health_probe_update_tests {
                 _: &gateway_risk::PreDispatchInput<'_>,
             ) -> Result<gateway_risk::PreDispatchDecision, gateway_risk::RiskError> {
                 Ok(gateway_risk::PreDispatchDecision::Allow)
+            }
+            async fn record_upstream_400_refusal_or_session_ban(
+                &self,
+                _: &gateway_store::RiskPrincipal,
+                request_id: &str,
+                _: u16,
+                _: Option<&str>,
+                _: &str,
+                _: Option<&str>,
+            ) -> Result<Option<gateway_store::BanRecord>, gateway_risk::RiskError> {
+                self.recorded.lock().push(request_id.to_owned());
+                Ok(None)
             }
         }
         struct ProbeLicense;
@@ -1016,6 +1103,25 @@ mod health_probe_update_tests {
                         let cap = Arc::clone(&cap);
                         async move {
                             let body = req.into_body().collect().await.unwrap().to_bytes();
+                            let envelope: Value = serde_json::from_slice(&body).unwrap();
+                            if matches!(
+                                envelope["request_id"].as_str(),
+                                Some("local-400" | "provider-400")
+                            ) {
+                                let mut resp = http::Response::builder()
+                                    .status(400)
+                                    .header("content-type", "application/json");
+                                if envelope["request_id"] == "provider-400" {
+                                    resp = resp.header(
+                                        "x-kin-provider-result",
+                                        r#"{"schema_version":2,"source":"provider_http","http_status":400}"#,
+                                    );
+                                }
+                                let error = Bytes::from_static(
+                                    br#"{"type":"error","error":{"type":"invalid_request_error","message":"cache_ttl must be 5m or 1h"}}"#,
+                                );
+                                return Ok(resp.body(http_body_util::Full::new(error)).unwrap());
+                            }
                             cap.lock().unwrap().push(body);
                             let resp = http::Response::builder()
                                 .status(StatusCode::OK)
@@ -1093,16 +1199,20 @@ mod health_probe_update_tests {
             kernel_capabilities: vec![
                 CompactString::const_new("headless_claude_bridge_v1"),
                 CompactString::const_new("prompt_spec_v1"),
+                // #4718: installation is ahead of the running worker.
+                CompactString::const_new(gateway_store::CAP_REQUEST_CACHE_TTL_NONE),
+                CompactString::const_new(gateway_store::CAP_CALLER_CWD_MEMORY_ALIGN_V1),
             ],
             ..Default::default()
         };
         let fleet = Arc::new(ProbeFleet(vm));
+        let gate = Arc::new(ProbeAllowGate::default());
         let runner = FailoverRunner::new(
             Arc::clone(&engine),
             Arc::new(ProbeAuthStore),
             fleet.clone(),
             Arc::new(ProbeLogSink),
-            Arc::new(ProbeAllowGate),
+            gate.clone(),
             Arc::new(CragUdsClient::new(
                 std::path::PathBuf::from("/virtual"),
                 fleet,
@@ -1152,6 +1262,10 @@ mod health_probe_update_tests {
 
             let env: Value = serde_json::from_slice(&captured.lock().unwrap()[before]).unwrap();
             assert_eq!(env["caller_cwd"], "/home/alice/repo", "{label}");
+            assert!(
+                matches!(env["cache_ttl"].as_str(), Some("5m" | "1h")),
+                "{label}"
+            );
 
             match out {
                 UnifiedExecutionOutcome::Immediate(r) => {
@@ -1215,6 +1329,43 @@ mod health_probe_update_tests {
                 }
                 UnifiedExecutionOutcome::FallbackToNode => panic!("unexpected fallback"),
             }
+        }
+        // Identical 400 bodies, only the provider response carries CRAG's upstream evidence.
+        for (id, blocked) in [("local-400", false), ("provider-400", true)] {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-claude-code-session-id", "sess-4718".parse().unwrap());
+            let body = Bytes::from_static(
+                br#"{"model":"claude-sonnet-4-6","max_tokens":32,"messages":[{"role":"user","content":"hello"}]}"#,
+            );
+            let result = runner
+                .execute_unified(UnifiedRequestContext {
+                    request_id: id.into(),
+                    method: "POST".into(),
+                    path: "/v1/messages".into(),
+                    endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                    headers,
+                    raw_body: body,
+                    api_key: api_key.clone(),
+                    client_ip: None,
+                    device_id: None,
+                    enabled_platforms: EnabledTargetPlatforms::all(),
+                })
+                .await
+                .unwrap();
+            let UnifiedExecutionOutcome::Immediate(resp) = result else {
+                panic!("expected HTTP 400")
+            };
+            assert_eq!(resp.status, StatusCode::BAD_REQUEST);
+            assert_eq!(
+                String::from_utf8_lossy(&resp.body).contains("refusal_guard"),
+                blocked,
+                "{id}"
+            );
+            assert_eq!(
+                gate.recorded.lock().iter().any(|req| req == id),
+                blocked,
+                "{id}"
+            );
         }
         srv_handle.abort();
     }
