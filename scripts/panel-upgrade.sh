@@ -324,13 +324,9 @@ if [ -e .git ]; then
 else
   IMAGE_TAG=$TAG
   [ "$ARCH" != arm64 ] || IMAGE_TAG=$TAG-arm64
-  touch .env
-  if grep -q '^VM2API_IMAGE_TAG=' .env; then
-    sed -i.bak "s|^VM2API_IMAGE_TAG=.*|VM2API_IMAGE_TAG=$IMAGE_TAG|" .env
-    rm -f .env.bak
-  else
-    printf '\nVM2API_IMAGE_TAG=%s\n' "$IMAGE_TAG" >> .env
-  fi
+  # A release can be visible before its architecture-specific image exists.
+  # Stage the target for Compose without pinning a failed upgrade in .env.
+  export VM2API_IMAGE_TAG="$IMAGE_TAG"
   compose pull vm2api
   # Image upgrades do not refresh Compose files. Add only the bind missing
   # from the effective configuration; leave operator files and mounts alone.
@@ -361,6 +357,13 @@ services:
 EOF
     chmod 0644 "$CRAG_BIND_FILE"
     COMPOSE_FILE_LIST="$COMPOSE_FILE_LIST:$CRAG_BIND_FILE"
+  fi
+  touch .env
+  if grep -q '^VM2API_IMAGE_TAG=' .env; then
+    sed -i.bak "s|^VM2API_IMAGE_TAG=.*|VM2API_IMAGE_TAG=$IMAGE_TAG|" .env
+    rm -f .env.bak
+  else
+    printf '\nVM2API_IMAGE_TAG=%s\n' "$IMAGE_TAG" >> .env
   fi
 fi
 
