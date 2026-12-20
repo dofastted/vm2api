@@ -652,22 +652,9 @@ impl SchedulerEngine {
         let _published = lifecycle.lock();
         // Parent verification reads leases before held seats. Keep the lease visible
         // through publication, without nesting a leases shard with the sticky shard.
-        let root = {
-            let lease = self.leases.get(lease_id)?;
-            (!lease.is_ephemeral_probe && lease.parent_session_key.is_none()).then(|| lease.clone())
-        };
-        if let Some(root) = root {
-            if root.node_type != NodeType::CodexVm
-                || is_codex_recent_session_trackable(root.session_id_source.as_deref())
-            {
-                self.publish_idle_turn(&root, self.now_ms(), before_publish);
-            } else {
-                self.clear_held_seat_if_last_turn(
-                    &root.node_key,
-                    &root.session_key,
-                    root.node_type,
-                );
-            }
+        let lease = self.leases.get(lease_id)?.clone();
+        if !lease.is_ephemeral_probe {
+            self.publish_completed_turn(&lease, self.now_ms(), before_publish);
         }
         self.leases.remove(lease_id).map(|(_, lease)| lease)
     }
@@ -882,42 +869,7 @@ impl SchedulerEngine {
             }
         }
 
-        // Step 2: Refresh sticky held seat from turn completion (so idle window counts from turn end)
-        // and release VM concurrency slot + O(1) direct handoff to PoolAdmissionQueue.
-        if !lease.is_ephemeral_probe
-            && lease.committed
-            && outcome == ReleaseOutcome::Ok
-            && let Some(root) = &lease.parent_session_key
-            && let Some(pool) = self.config.load().get_pool(&lease.resolved_pool_id)
-        {
-            // A heartbeat can keep the stream alive past its commit-time TTL.
-            // Renew the intermediate from completion without reserving a seat.
-            let expires = now.saturating_add(pool.session_ttl_seconds.saturating_mul(1000));
-            if !pool.session_sticky_enabled {
-                self.index_session_link(
-                    &lease.session_key,
-                    lease.raw_session_id.as_ref(),
-                    Some(&root.session_id),
-                    lease.ancestors.clone(),
-                    expires,
-                );
-            } else if let Some(mut stick) = self.session_sticks.get_mut(&lease.session_key)
-                && stick.root_session_id.as_ref() == Some(&root.session_id)
-                && stick.stand_in_node.as_ref().unwrap_or(&stick.pinned_node) == lease.node_key
-            {
-                stick.expires_at_ms = expires;
-                stick.last_seen_ms = now;
-                self.index_session_link(
-                    &lease.session_key,
-                    stick.raw_session_id.as_ref(),
-                    stick.root_session_id.as_ref(),
-                    lease.ancestors.clone(),
-                    expires,
-                );
-                self.delta_ring
-                    .record_sticky_upsert(stick.to_dto(&lease.session_key));
-            }
-        }
+        // Step 2: Release the VM slot before handing off queued requests.
         if outcome != ReleaseOutcome::Ok
             && !lease.is_ephemeral_probe
             && lease.parent_session_key.is_none()
@@ -948,7 +900,50 @@ impl SchedulerEngine {
         true
     }
 
-    fn publish_idle_turn(&self, lease: &ActiveLease, now: u64, before_publish: impl FnOnce()) {
+    fn publish_completed_turn(&self, lease: &ActiveLease, now: u64, before_publish: impl FnOnce()) {
+        if let Some(root) = &lease.parent_session_key {
+            let config = self.config.load();
+            let Some(pool) = config
+                .get_pool(&lease.resolved_pool_id)
+                .filter(|_| lease.committed)
+            else {
+                return;
+            };
+            // A heartbeat can keep the stream alive past its commit-time TTL.
+            // Renew the intermediate from completion without reserving a seat.
+            let expires = now.saturating_add(pool.session_ttl_seconds.saturating_mul(1000));
+            if !pool.session_sticky_enabled {
+                self.index_session_link(
+                    &lease.session_key,
+                    lease.raw_session_id.as_ref(),
+                    Some(&root.session_id),
+                    lease.ancestors.clone(),
+                    expires,
+                );
+            } else if let Some(mut stick) = self.session_sticks.get_mut(&lease.session_key)
+                && stick.root_session_id.as_ref() == Some(&root.session_id)
+                && stick.stand_in_node.as_ref().unwrap_or(&stick.pinned_node) == lease.node_key
+            {
+                stick.expires_at_ms = expires;
+                stick.last_seen_ms = now;
+                self.index_session_link(
+                    &lease.session_key,
+                    stick.raw_session_id.as_ref(),
+                    stick.root_session_id.as_ref(),
+                    lease.ancestors.clone(),
+                    expires,
+                );
+                self.delta_ring
+                    .record_sticky_upsert(stick.to_dto(&lease.session_key));
+            }
+            return;
+        }
+        if lease.node_type == NodeType::CodexVm
+            && !is_codex_recent_session_trackable(lease.session_id_source.as_deref())
+        {
+            self.clear_held_seat_if_last_turn(&lease.node_key, &lease.session_key, lease.node_type);
+            return;
+        }
         let key = &lease.session_key;
         if key.session_id.is_empty() {
             return;

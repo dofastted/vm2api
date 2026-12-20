@@ -4,6 +4,8 @@ use super::*;
 struct PauseClock {
     time: crate::ManualClock,
     pause: std::sync::atomic::AtomicBool,
+    after_removal:
+        std::sync::OnceLock<(std::sync::Weak<SchedulerEngine>, scheduler_proto::LeaseId)>,
     barrier: std::sync::Barrier,
 }
 
@@ -12,6 +14,7 @@ impl PauseClock {
         Self {
             time: crate::ManualClock::new(1_800_000_000_000),
             pause: false.into(),
+            after_removal: Default::default(),
             barrier: std::sync::Barrier::new(2),
         }
     }
@@ -20,12 +23,138 @@ impl PauseClock {
 impl crate::Clock for PauseClock {
     fn now_ms(&self) -> u64 {
         let now = self.time.current_ms();
-        if self.pause.swap(false, Ordering::SeqCst) {
+        if self.pause.load(Ordering::SeqCst)
+            && self
+                .after_removal
+                .get()
+                .is_none_or(|(engine, id)| !engine.upgrade().unwrap().leases.contains_key(id))
+            && self.pause.swap(false, Ordering::SeqCst)
+        {
             self.barrier.wait();
             self.barrier.wait();
         }
         now
     }
+}
+
+#[tokio::test]
+async fn expired_intermediate_after_lease_removal() {
+    race_intermediate_handoff(1, true).await;
+}
+
+#[tokio::test]
+async fn expired_intermediate_concurrent_acquire() {
+    race_intermediate_handoff(1200, false).await;
+}
+
+async fn race_intermediate_handoff(rounds: usize, controlled: bool) {
+    let runtime = tokio::runtime::Handle::current();
+    let mut failures = Vec::new();
+    for codex in [false, true] {
+        for sticky in [false, true] {
+            for limit in [0, 2] {
+                for round in 1..=rounds {
+                    let clock = Arc::new(PauseClock::new());
+                    let opts = EngineOptions {
+                        lease_ttl_ms: 24_000,
+                        ..Default::default()
+                    };
+                    let engine = Arc::new(SchedulerEngine::with_clock(opts, clock.clone()));
+                    let mut cfg = if codex { codex_boot(3) } else { boot(3) };
+                    cfg.config_snapshot.pools[0].session_sticky_enabled = sticky;
+                    cfg.config_snapshot.nodes[0]
+                        .capacity
+                        .max_subagents_per_session = Some(2);
+                    let mut snapshot = cfg.config_snapshot.clone();
+                    engine.bootstrap(cfg);
+                    let (p, c, g) = if codex {
+                        ("P", "C", "G")
+                    } else {
+                        (
+                            "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                            "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+                            "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+                        )
+                    };
+                    let mut child = platform_request(codex, c, Some(p));
+                    let mut grandchild = platform_request(codex, g, Some(c));
+                    if !codex {
+                        for (req, derived) in [
+                            (&mut child, "b1927721-6a8d-4f8c-aab6-dde718785598"),
+                            (&mut grandchild, "beeb8f8e-dfc8-4517-924d-5bb195b8a6dc"),
+                        ] {
+                            req.raw_session_id = Some(req.session_id.clone());
+                            req.session_id = derived.into();
+                            req.session_id_source = Some("subagent".into());
+                        }
+                    }
+                    let parent_id = committed(&engine, platform_request(codex, p, None)).await;
+                    let child_id = committed(&engine, child).await;
+                    for _ in 0..4 {
+                        clock.time.advance_ms(15_250);
+                        let heartbeat = engine.heartbeat(scheduler_proto::HeartbeatRequest {
+                            controller_epoch: "ep-1".into(),
+                            lease_ids: vec![parent_id.clone(), child_id.clone()],
+                        });
+                        assert_eq!(heartbeat.renewed, 2);
+                        engine.reap_expired();
+                    }
+                    if limit == 0 {
+                        snapshot.config_version = 2;
+                        snapshot.nodes[0].capacity.max_subagents_per_session = Some(0);
+                        assert!(
+                            engine
+                                .sync_config(scheduler_proto::ConfigSyncRequest {
+                                    config_version: 2,
+                                    config_snapshot: snapshot,
+                                })
+                                .applied
+                        );
+                    }
+                    assert_eq!(seat_counts(&engine), (1, 0, 1, 0));
+                    let result = std::thread::scope(|scope| {
+                        let acquire = scope.spawn(|| {
+                            clock.barrier.wait();
+                            let result = runtime.block_on(engine.acquire(grandchild));
+                            if controlled {
+                                clock.barrier.wait();
+                            }
+                            result
+                        });
+                        if controlled {
+                            // Stop at the first clock read after C disappears, even if
+                            // publication itself samples time before removing the lease.
+                            clock
+                                .after_removal
+                                .get_or_init(|| (Arc::downgrade(&engine), child_id.clone()));
+                            clock.pause.store(true, Ordering::SeqCst);
+                        } else {
+                            clock.barrier.wait();
+                            for _ in 0..(round * 37) % 12000 {
+                                std::hint::spin_loop();
+                            }
+                        }
+                        assert!(
+                            engine
+                                .release(ReleaseRequest {
+                                    lease_id: child_id,
+                                    outcome: ReleaseOutcome::Ok,
+                                    ..Default::default()
+                                })
+                                .released
+                        );
+                        acquire.join().unwrap()
+                    });
+                    let counts = seat_counts(&engine);
+                    if (result.is_ok(), counts) != (limit > 0, (1, 0, u32::from(limit > 0), 0)) {
+                        failures.push((codex, sticky, limit, round, result.is_ok(), counts));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
 }
 
 #[tokio::test]

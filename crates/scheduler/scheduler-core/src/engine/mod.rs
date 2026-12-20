@@ -547,8 +547,7 @@ impl SchedulerEngine {
         self.session_links
             .retain(|_, link| now < link.expires_at_ms);
         self.poison_tracker.retain(|_, v| now <= v.expires_at_ms);
-        // Release removes the lease before publishing the new idle start. The node
-        // still owns the turn until both operations are complete.
+        // A heartbeat can keep a turn active beyond its commit-time sticky TTL.
         self.session_sticks.retain(|key, stick| {
             now <= stick.expires_at_ms
                 || self
