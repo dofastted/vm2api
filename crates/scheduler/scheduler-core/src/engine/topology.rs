@@ -1020,12 +1020,14 @@ impl SchedulerEngine {
                     let Some(pool) = config.get_pool(&key.pool_id) else {
                         return false;
                     };
-                    if sticky && !pool.session_sticky_enabled {
+                    // A turn can finish after sync sampled `now` but before publication.
+                    let window = pool.idle_window_ms();
+                    if window == 0 || (sticky && !pool.session_sticky_enabled) {
                         return false;
                     }
                     seat.held_until_ms = seat
                         .held_until_ms
-                        .min(seat.last_seen_ms.saturating_add(pool.idle_window_ms()));
+                        .min(seat.last_seen_ms.saturating_add(window));
                     seat.held_until_ms > now
                 };
                 st.held_seats.retain(|key, seat| {

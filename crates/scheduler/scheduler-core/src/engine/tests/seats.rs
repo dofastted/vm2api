@@ -598,6 +598,42 @@ async fn successful_release_observes_zero_window_before_publication() {
 }
 
 #[tokio::test]
+async fn zero_window_revokes_a_turn_finished_after_sync_sampled_time() {
+    let clock = Arc::new(PauseClock::new());
+    let engine = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
+    engine.bootstrap(boot(3));
+    let lease_id = committed(&engine, request("A", "P", None)).await;
+    let mut config_snapshot = boot(3).config_snapshot;
+    config_snapshot.config_version = 2;
+    config_snapshot.pools[0].unbound_idle_first_window_seconds = 0;
+    std::thread::scope(|scope| {
+        clock.pause.store(true, Ordering::SeqCst);
+        let sync = scope.spawn(|| {
+            engine.sync_config(scheduler_proto::ConfigSyncRequest {
+                config_snapshot,
+                config_version: 2,
+            })
+        });
+        clock.barrier.wait();
+        clock.time.advance_ms(1);
+        let release = engine.release(ReleaseRequest {
+            lease_id,
+            outcome: ReleaseOutcome::Ok,
+            ..Default::default()
+        });
+        clock.barrier.wait();
+        assert!(release.released && sync.join().unwrap().applied);
+    });
+    let batch = engine.drain_persistence(DrainRequest::default()).unwrap();
+    assert_eq!(batch.sticky_upserts.len(), 1);
+    let row = &batch.sticky_upserts[0];
+    assert_eq!(
+        (seat_counts(&engine), row.held_until_ms, row.idle_since_ms),
+        ((0, 0, 0, 0), None, Some(0))
+    );
+}
+
+#[tokio::test]
 async fn release_window_sync_race_stress() {
     race_idle_window(1024, false).await;
 }
