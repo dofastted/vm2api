@@ -3,7 +3,9 @@ import { describe, expect, it } from 'vitest'
 import {
   bladeState,
   buildRacks,
+  codexWindowMode,
   rackTotals,
+  summaryWindows,
   vmWindows,
   zoneCounts,
 } from './vm-rack-model'
@@ -323,5 +325,198 @@ describe('Codex custom 24h window (#1744)', () => {
     expect(bladeState(slot)).toBe('live')
     const timing = windowTiming(rows[0], now)
     expect(timing.elapsedPct).toBeCloseTo(50, 5)
+    expect(codexWindowMode(slot)).toBe('custom')
+    expect(summaryWindows(slot, now).map((w) => w.key)).toEqual(['24h'])
+  })
+})
+
+describe('codexWindowMode & weekly-only Codex accounts', () => {
+  const now = Date.parse('2026-12-20T12:00:00Z')
+  const reset5h = '2026-12-20T15:00:00Z'
+  const reset7d = '2026-12-25T12:00:00Z'
+
+  it('shows only 7D for weekly-only pro/prolite accounts (clean and legacy 5h-null payloads)', () => {
+    const clean = vm({
+      platform: 'openai',
+      family: 'codex',
+      utilization_5h: null,
+      utilization_7d: 0.24,
+      reset_5h: undefined,
+      reset_7d: reset7d,
+      codex_usage: {
+        windows: [
+          {
+            id: '7d',
+            label: '7d',
+            used_percent: 24,
+            window_minutes: 10080,
+            reset_at: reset7d,
+          },
+        ],
+      },
+    })
+    expect(codexWindowMode(clean)).toBe('weekly_only')
+    expect(vmWindows(clean, now)).toEqual([
+      {
+        key: '7d',
+        label: '7D',
+        pct: 24,
+        note: null,
+        reset: reset7d,
+        windowMinutes: 10080,
+      },
+    ])
+    expect(summaryWindows(clean, now).map((w) => [w.key, w.label])).toEqual([
+      ['7d', '7 天已用'],
+    ])
+    expect(bladeState(clean)).toBe('live')
+
+    // Legacy / polluted backend payload with empty 5h placeholder (including phantom 300m).
+    const legacy = vm({
+      platform: 'openai',
+      family: 'codex',
+      utilization_5h: null,
+      utilization_7d: 0,
+      reset_5h: undefined,
+      reset_7d: reset7d,
+      codex_usage: {
+        windows: [
+          {
+            id: '5h',
+            label: '5h',
+            used_percent: null,
+            window_minutes: 300,
+            reset_at: null,
+          },
+          {
+            id: '7d',
+            label: '7d',
+            used_percent: 0,
+            window_minutes: 10080,
+            reset_at: reset7d,
+          },
+        ],
+      },
+    })
+    expect(codexWindowMode(legacy)).toBe('weekly_only')
+    expect(vmWindows(legacy, now).map((w) => [w.key, w.pct])).toEqual([
+      ['7d', 0],
+    ])
+
+    // Expired weekly-only 7d stays single-window (pending refresh), never re-adds 5h.
+    const expired = vm({
+      platform: 'openai',
+      family: 'codex',
+      utilization_5h: null,
+      utilization_7d: null,
+      reset_5h: undefined,
+      reset_7d: undefined,
+      codex_usage: {
+        windows: [
+          {
+            id: '7d',
+            label: '7d',
+            used_percent: 24,
+            window_minutes: 10080,
+            reset_at: '2026-12-20T11:00:00Z',
+          },
+        ],
+      },
+    })
+    expect(codexWindowMode(expired)).toBe('weekly_only')
+    expect(vmWindows(expired, now)).toEqual([
+      {
+        key: '7d',
+        label: '7D',
+        pct: null,
+        note: '待刷新',
+        reset: null,
+        windowMinutes: 10080,
+      },
+    ])
+  })
+
+  it('keeps both 5H and 7D for dual-window team accounts', () => {
+    const team = vm({
+      platform: 'openai',
+      family: 'codex',
+      utilization_5h: 0.12,
+      utilization_7d: 0.45,
+      reset_5h: reset5h,
+      reset_7d: reset7d,
+      codex_usage: {
+        windows: [
+          {
+            id: '5h',
+            used_percent: 12,
+            window_minutes: 300,
+            reset_at: reset5h,
+          },
+          {
+            id: '7d',
+            used_percent: 45,
+            window_minutes: 10080,
+            reset_at: reset7d,
+          },
+        ],
+      },
+    })
+    expect(codexWindowMode(team)).toBe('standard')
+    expect(vmWindows(team, now).map((w) => [w.key, w.pct])).toEqual([
+      ['5h', 12],
+      ['7d', 45],
+    ])
+    expect(summaryWindows(team, now).map((w) => w.key)).toEqual(['5h', '7d'])
+  })
+
+  it('keeps both 5H and 7D placeholders for unprobed new accounts', () => {
+    const unprobed = vm({
+      platform: 'openai',
+      family: 'codex',
+      utilization_5h: null,
+      utilization_7d: null,
+      reset_5h: undefined,
+      reset_7d: undefined,
+      codex_usage: {
+        windows: [
+          { id: '5h', used_percent: null, reset_at: null },
+          { id: '7d', used_percent: null, reset_at: null },
+        ],
+      },
+    })
+    expect(codexWindowMode(unprobed)).toBe('standard')
+    expect(vmWindows(unprobed, now).map((w) => [w.key, w.pct])).toEqual([
+      ['5h', null],
+      ['7d', null],
+    ])
+    expect(summaryWindows(unprobed, now).map((w) => w.key)).toEqual([
+      '5h',
+      '7d',
+    ])
+    expect(bladeState(unprobed)).toBe('unprobed')
+  })
+
+  it('keeps custom 24h windows on actual window rows', () => {
+    const custom = vm({
+      platform: 'openai',
+      family: 'codex',
+      utilization_5h: null,
+      utilization_7d: null,
+      codex_usage: {
+        windows: [
+          {
+            id: '24h',
+            label: '24h',
+            used_percent: 15,
+            window_minutes: 1440,
+            reset_at: reset5h,
+          },
+        ],
+      },
+    })
+    expect(codexWindowMode(custom)).toBe('custom')
+    expect(vmWindows(custom, now).map((w) => [w.key, w.pct])).toEqual([
+      ['24h', 15],
+    ])
   })
 })

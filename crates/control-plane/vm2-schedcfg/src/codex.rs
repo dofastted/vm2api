@@ -209,6 +209,10 @@ struct Win {
 }
 
 impl Win {
+    fn has_data(&self) -> bool {
+        self.used.is_some() || self.reset_after.is_some() || !self.reset_at.is_null()
+    }
+
     fn to_json(&self) -> Value {
         json!({
             "id": self.id,
@@ -261,12 +265,12 @@ fn extract_codex_windows(snapshot: &Value) -> Vec<Win> {
     let has = |id: &str| explicit.iter().any(|e| e.as_deref() == Some(id));
     let mut by_id: Vec<Win> = Vec::new();
     for sl in slots {
-        if sl.minutes.is_some_and(|m| m <= 0.0) {
+        if !sl.has_data || sl.minutes.is_some_and(|m| m <= 0.0) {
             continue;
         }
         let (id, window_minutes) = if sl.minutes.is_some() {
             (codex_window_id_from_minutes(sl.minutes), sl.minutes)
-        } else if sl.has_data {
+        } else {
             let id = if sl.role == "primary" {
                 if has("7d") && !has("5h") { "5h" } else { "7d" }
             } else if has("5h") && !has("7d") {
@@ -278,8 +282,6 @@ fn extract_codex_windows(snapshot: &Value) -> Vec<Win> {
                 Some(id.to_owned()),
                 Some(if id == "5h" { 300.0 } else { 10080.0 }),
             )
-        } else {
-            continue;
         };
         let Some(id) = id else {
             continue;
@@ -418,7 +420,10 @@ pub fn build_codex_usage_view(input: Js<'_>, now: f64) -> Value {
     let limits = limits_of(&extracted);
     let quota = codex_limits_to_quota(&limits, now);
     let non_standard = extracted.iter().any(|w| w.id != "5h" && w.id != "7d");
-    let windows = if non_standard {
+    let has_5h = extracted.iter().any(|w| w.id == "5h" && w.has_data());
+    let has_7d = extracted.iter().any(|w| w.id == "7d" && w.has_data());
+    let weekly_only = !non_standard && has_7d && !has_5h;
+    let windows = if non_standard || weekly_only {
         Value::Array(extracted.iter().map(Win::to_json).collect())
     } else {
         let l = Some(&limits);
@@ -710,7 +715,16 @@ pub fn backfill_codex_runtime_extra(
         let owner = extract_codex_windows(&snapshot_of(&stored))
             .into_iter()
             .find(|window| window.id == target_id)
-            .and_then(|window| window.role);
+            .and_then(|window| window.role)
+            .or_else(|| {
+                [preferred_role, alt_role].into_iter().find(|role| {
+                    codex_window_id_from_minutes(int_of(
+                        extra.get(&format!("codex_{role}_window_minutes")),
+                    ))
+                    .as_deref()
+                        == Some(target_id)
+                })
+            });
         let target_role = owner.or_else(|| {
             [preferred_role, alt_role].into_iter().find(|role| {
                 let field = |suffix: &str| extra.get(&format!("codex_{role}_{suffix}"));
@@ -2416,5 +2430,104 @@ mod codex_credits_tests {
         let (lvl, auto) = codex_schedule_level(&vm_stale, now, true, None);
         assert!(auto);
         assert_eq!(lvl, 5.0);
+    }
+
+    #[test]
+    fn build_codex_usage_view_handles_weekly_only_dual_unprobed_and_custom_windows() {
+        let now = 1_800_000_000_000.0;
+        let reset_5h = vm2_core::jscompat_local::time::iso_millis(now + 3_600_000.0).unwrap();
+        let reset_7d =
+            vm2_core::jscompat_local::time::iso_millis(now + 3.0 * 86_400_000.0).unwrap();
+        let reset_24h = vm2_core::jscompat_local::time::iso_millis(now + 43_200_000.0).unwrap();
+
+        // 1. Weekly-only (pro/prolite): primary 7d, secondary null -> outputs only 7d.
+        let weekly = build_codex_usage_view(
+            Some(&json!({
+                "codex_primary_used_percent": 24,
+                "codex_primary_window_minutes": 10080,
+                "codex_primary_reset_at": reset_7d,
+                "codex_secondary_used_percent": null,
+                "codex_secondary_window_minutes": null,
+                "codex_secondary_reset_at": null,
+            })),
+            now,
+        );
+        let weekly_wins = weekly["windows"].as_array().expect("weekly windows");
+        assert_eq!(weekly_wins.len(), 1);
+        assert_eq!(weekly_wins[0]["id"], json!("7d"));
+        assert_eq!(weekly_wins[0]["used_percent"], json!(24));
+        assert_eq!(weekly_wins[0]["window_minutes"], json!(10080));
+        assert_eq!(weekly_wins[0]["reset_at"], json!(reset_7d));
+        assert_eq!(weekly["limits"]["window_5h_minutes"], Value::Null);
+        assert_eq!(weekly["limits"]["used_5h_percent"], Value::Null);
+        assert_eq!(weekly["limits"]["used_7d_percent"], json!(24));
+
+        // 1b. Weekly-only with phantom secondary_window_minutes=300 and all-null 5h fields:
+        // must drop the phantom 300m window and emit only 7d.
+        let polluted = build_codex_usage_view(
+            Some(&json!({
+                "primary_used_percent": 18,
+                "primary_window_minutes": 10080,
+                "primary_reset_at": reset_7d,
+                "secondary_used_percent": null,
+                "secondary_window_minutes": 300,
+                "secondary_reset_at": null,
+                "secondary_reset_after_seconds": null,
+            })),
+            now,
+        );
+        let polluted_wins = polluted["windows"].as_array().expect("polluted windows");
+        assert_eq!(polluted_wins.len(), 1);
+        assert_eq!(polluted_wins[0]["id"], json!("7d"));
+        assert_eq!(polluted["limits"]["window_5h_minutes"], Value::Null);
+        assert_eq!(polluted["limits"]["used_5h_percent"], Value::Null);
+
+        // 2. Dual-window (team): both 5h and 7d -> outputs [5h, 7d].
+        let dual = build_codex_usage_view(
+            Some(&json!({
+                "codex_primary_used_percent": 12,
+                "codex_primary_window_minutes": 300,
+                "codex_primary_reset_at": reset_5h,
+                "codex_secondary_used_percent": 40,
+                "codex_secondary_window_minutes": 10080,
+                "codex_secondary_reset_at": reset_7d,
+            })),
+            now,
+        );
+        let dual_ids: Vec<&str> = dual["windows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|w| w["id"].as_str())
+            .collect();
+        assert_eq!(dual_ids, vec!["5h", "7d"]);
+        assert_eq!(dual["limits"]["window_5h_minutes"], json!(300));
+        assert_eq!(dual["limits"]["window_7d_minutes"], json!(10080));
+
+        // 3. Unprobed new account: no window data -> keeps [5h, 7d] placeholders with nulls.
+        let unprobed = build_codex_usage_view(Some(&json!({})), now);
+        let unprobed_wins = unprobed["windows"].as_array().unwrap();
+        assert_eq!(unprobed_wins.len(), 2);
+        assert_eq!(unprobed_wins[0]["id"], json!("5h"));
+        assert_eq!(unprobed_wins[0]["used_percent"], Value::Null);
+        assert_eq!(unprobed_wins[0]["window_minutes"], Value::Null);
+        assert_eq!(unprobed_wins[1]["id"], json!("7d"));
+        assert_eq!(unprobed_wins[1]["used_percent"], Value::Null);
+        assert_eq!(unprobed_wins[1]["window_minutes"], Value::Null);
+
+        // 4. Custom window (24h): keeps actual custom window only.
+        let custom = build_codex_usage_view(
+            Some(&json!({
+                "codex_primary_used_percent": 7,
+                "codex_primary_window_minutes": 1440,
+                "codex_primary_reset_at": reset_24h,
+            })),
+            now,
+        );
+        let custom_wins = custom["windows"].as_array().unwrap();
+        assert_eq!(custom_wins.len(), 1);
+        assert_eq!(custom_wins[0]["id"], json!("24h"));
+        assert_eq!(custom_wins[0]["used_percent"], json!(7));
+        assert_eq!(custom_wins[0]["window_minutes"], json!(1440));
     }
 }

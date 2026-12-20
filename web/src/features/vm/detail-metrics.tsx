@@ -84,7 +84,12 @@ export function VmDetailMetrics({
           </Button>
         </div>
 
-        <div className='my-3 grid grid-cols-2 items-start text-center'>
+        <div
+          className={cn(
+            'my-3 grid items-start text-center',
+            ringWindows.length === 1 ? 'grid-cols-1' : 'grid-cols-2'
+          )}
+        >
           {ringWindows.map((item, idx) => (
             <QuotaRing
               key={item.key}

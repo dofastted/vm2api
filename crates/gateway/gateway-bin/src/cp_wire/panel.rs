@@ -646,7 +646,12 @@ pub(crate) fn apply_codex_samples(
                 reset = Value::Null;
             }
         }
-        snapshot[format!("{role}_window_minutes")] = json!(minutes);
+        let has_window = !pct.is_null() || !reset.is_null();
+        snapshot[format!("{role}_window_minutes")] = if has_window {
+            json!(minutes)
+        } else {
+            Value::Null
+        };
         snapshot[format!("{role}_used_percent")] = pct;
         snapshot[format!("{role}_reset_at")] = reset;
     }
@@ -1629,6 +1634,52 @@ mod quota_tests {
             assert_eq!(vm["reset_5h"], windows[0]["reset_5h"]);
             assert_eq!(vm["reset_7d"], windows[0]["reset_7d"]);
         }
+    }
+
+    #[test]
+    fn apply_codex_samples_weekly_only_does_not_fabricate_5h_window_minutes() {
+        let now = 1_800_000_000_000.0;
+        let reset_7d_ms = now as u64 + 5 * 86_400_000;
+        let mut raw = json!({
+            "id": "vm-weekly",
+            "platform": "openai",
+            "codex": {
+                "has_access": true,
+                "usage": {
+                    "updated_at": now - 5_000.0,
+                    "windows": [
+                        {"id": "7d", "used_percent": 12, "window_minutes": 10080, "reset_at": "2027-01-17T00:00:00Z"}
+                    ]
+                }
+            }
+        });
+        let sample_7d = CodexPanelSample {
+            used: Some((19.0, now as u64)),
+            reset: Some((reset_7d_ms, now as u64)),
+            used_pending: true,
+            reset_pending: true,
+        };
+        apply_codex_samples(&mut raw, [CodexPanelSample::default(), sample_7d], now);
+
+        let usage = &raw["codex"]["usage"];
+        let windows = usage["windows"].as_array().expect("windows array");
+        assert_eq!(windows.len(), 1, "weekly-only must keep only 7d window");
+        assert_eq!(windows[0]["id"], json!("7d"));
+        assert_eq!(windows[0]["used_percent"], json!(19));
+        assert_eq!(windows[0]["window_minutes"], json!(10080));
+        assert_eq!(usage["limits"]["window_5h_minutes"], Value::Null);
+        assert_eq!(usage["limits"]["used_5h_percent"], Value::Null);
+        assert_eq!(usage["limits"]["reset_5h_at"], Value::Null);
+        assert_eq!(usage["limits"]["window_7d_minutes"], json!(10080));
+        assert_eq!(usage["limits"]["used_7d_percent"], json!(19));
+
+        let listed = summarize_vm(&raw, now);
+        assert_eq!(listed["utilization_5h"], Value::Null);
+        assert_eq!(listed["utilization_7d"], json!(0.19));
+        assert_eq!(
+            listed["codex_usage"]["windows"].as_array().unwrap().len(),
+            1
+        );
     }
 
     #[tokio::test]
