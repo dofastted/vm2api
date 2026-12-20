@@ -644,14 +644,6 @@ pub(crate) fn detect_non_cc_client_origin(
     ClientOrigin::ThirdParty
 }
 
-/// Deterministic fallback wire identifier (`msg_...`, `toolu_...`, `chatcmpl-...`, `resp_...`).
-pub(crate) fn synth_prefixed_id(prefix: &str, seed_a: &str, seed_b: u64) -> String {
-    let preimage = format!("gw-wire-id:{prefix}:{seed_a}:{seed_b}");
-    let digest = sha256(preimage.as_bytes());
-    let hex = hex_encode_lower(&digest[..12]);
-    format!("{prefix}{hex}")
-}
-
 /// Renders `POST /v1/messages/count_tokens` response body (`{"input_tokens": N}`).
 pub fn render_anthropic_count_tokens(input_tokens: u64) -> RenderedClientResponse {
     let body = Bytes::from(serde_json::to_vec(&json!({ "input_tokens": input_tokens })).unwrap());

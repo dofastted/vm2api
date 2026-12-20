@@ -8,7 +8,7 @@
 //! account quota tracker, scheduler snapshot) are the [`super`] ports.
 
 use super::{P10Deps, ProbeFailure, deps};
-use crate::body::{read_json_body, read_json_body_or_empty};
+use crate::body::{read_finite_json_body, read_json_body, read_json_body_or_empty};
 use crate::handlers::RequestMeta;
 use crate::response::{json, ok};
 use crate::routes::spec::Method;
@@ -179,7 +179,7 @@ async fn routing_put(State(state): State<PanelState>, body: Body) -> Response {
         Ok(rt) => rt,
         Err(r) => return *r,
     };
-    let body = match read_json_body(body, rt.max_body_bytes as usize).await {
+    let body = match read_finite_json_body(body, rt.max_body_bytes as usize).await {
         Ok(v) => v,
         Err(e) => return e.into_response(),
     };
@@ -559,6 +559,63 @@ async fn cpu_profile() -> Response {
             "message": "CPU 采样是 Node 进程专用的调试接口；Rust 版请在宿主机上用 perf / tokio-console 采样",
         } }),
     )
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn admin_routing_rejects_overflow_but_accepts_explicit_null() {
+    use crate::config::{Env, PanelConfig};
+    use crate::routing::{NoRoutingHooks, RoutingRuntime};
+    use crate::state::PanelStateBuilder;
+    use crate::store::{MemorySessions, MemorySettings, MemoryUsers};
+    use std::sync::Arc;
+    use tower::ServiceExt as _;
+
+    let tmp = std::env::temp_dir();
+    let path = tmp.join(format!("vm2-admin-routing-{}.json", std::process::id()));
+    let rt = Arc::new(RoutingRuntime::new(
+        path.clone(),
+        json!({}),
+        Arc::new(NoRoutingHooks),
+    ));
+    let mut deps = P10Deps::new(&tmp);
+    deps.routing = Some(rt.clone());
+    let state = PanelStateBuilder::new(
+        PanelConfig::from_env(Env::from_pairs([("VM2API_ADMIN_USER", "admin")])),
+        Arc::new(MemorySettings::new()),
+        Arc::new(MemoryUsers::new()),
+        Arc::new(MemorySessions::new()),
+    )
+    .p10(Arc::new(deps))
+    .build();
+    let mut router = axum::Router::new();
+    for (_, uri, handler) in handlers() {
+        if uri == "/admin/routing" {
+            router = router.route(uri, handler);
+        }
+    }
+    let app = router.with_state(state);
+    for method in ["PUT", "POST"] {
+        for (value, status, expected) in [
+            ("50000", StatusCode::OK, json!(50000)),
+            ("1e400", StatusCode::BAD_REQUEST, json!(50000)),
+            ("null", StatusCode::OK, Value::Null),
+        ] {
+            let body = r#"{"logging":{"debug_body_chars":LIMIT}}"#.replace("LIMIT", value);
+            let req = http::Request::builder()
+                .method(method)
+                .uri("/admin/routing")
+                .body(Body::from(body))
+                .unwrap();
+            let res = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), status, "{method} {value}");
+            let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            for doc in [&*rt.current(), &saved] {
+                assert_eq!(doc["logging"].get("debug_body_chars"), Some(&expected));
+            }
+        }
+    }
+    std::fs::remove_file(path).unwrap();
 }
 
 #[cfg(test)]

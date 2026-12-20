@@ -549,6 +549,12 @@ fn rejects_encoded_redirects_and_quoted_credentials() {
         safe_google_validation_url(Some(&json!(real_continue))).as_deref(),
         Some(real_continue)
     );
+    assert!(
+        safe_google_validation_url(Some(&json!(
+            "https://accounts.google.com/o/oauth2/auth?sarp=1"
+        )))
+        .is_none()
+    );
     let nested_chooser = "https://accounts.google.com/v3/signin/challenge/pwd?TL=abc&ifkv=def&continue=https%3A%2F%2Faccounts.google.com%2FAccountChooser%3Fcontinue%3Dhttps%253A%252F%252Fdevelopers.google.com%252Fgemini-code-assist%252Fauth%252Fauth_success_gemini";
     assert_eq!(
         safe_google_validation_url(Some(&json!(nested_chooser))).as_deref(),
@@ -1053,4 +1059,503 @@ async fn background_reconcile_warm_and_usage_probe_skip_onboarding_gated_environ
     assert_eq!(check_rep["skipped"], json!(1));
     assert_eq!(check_rep["checked"], json!(0));
     assert_eq!(list_host.calls.lock().as_slice(), ["list", "list"]);
+}
+
+#[tokio::test]
+async fn onboarding_status_self_heals_failed_smoke_chat_validation_url() {
+    let verify_url = "https://accounts.google.com/v3/signin/continue?plt=AKgnsbt7&continue=https%3A%2F%2Fdevelopers.google.com%2Fgemini-code-assist%2Fauth%2Fauth_success_gemini&sarp=1&scc=1";
+    let mut env = base_env("authorized");
+    env["onboarding"] = json!({
+        "status": "failed",
+        "current_step": "smoke_chat",
+        "steps": {
+            "token_exchange": {"status": "completed"},
+            "init": {"status": "completed"},
+            "probe_models": {"status": "completed", "models_count": 4},
+            "smoke_chat": {
+                "status": "failed",
+                "error_code": "gemini_account_verification_required",
+                "error_message": "Verify your account to continue.",
+                "model": "gemini-4-hydrogen"
+            }
+        }
+    });
+
+    struct HealHost {
+        env: Value,
+        calls: Mutex<Vec<(String, Value)>>,
+        verify_url: &'static str,
+    }
+
+    #[async_trait]
+    impl HostApi for HealHost {
+        async fn call(&self, op: &str, payload: Value) -> Result<Value, PanelError> {
+            self.calls.lock().push((op.to_owned(), payload.clone()));
+            match op {
+                "onboarding-get" => Ok(json!({
+                    "environment": self.env,
+                    "onboarding": self.env["onboarding"],
+                    "running": false,
+                })),
+                "resolve-validation-url" => {
+                    assert_eq!(payload["id"], json!(ENV));
+                    assert_eq!(payload["model"], json!("gemini-4-hydrogen"));
+                    let mut healed_env = self.env.clone();
+                    healed_env["account"]["eligibility"] = json!("verification_required");
+                    healed_env["account"]["validation_url"] = json!(self.verify_url);
+                    healed_env["onboarding"]["steps"]["smoke_chat"]["validation_url"] =
+                        json!(self.verify_url);
+                    Ok(json!({
+                        "validation_url": self.verify_url,
+                        "onboarding": healed_env["onboarding"],
+                        "environment": healed_env,
+                    }))
+                }
+                other => Err(PanelError::host(&format!("unexpected:{other}"), 500)),
+            }
+        }
+    }
+
+    let heal_host = Arc::new(HealHost {
+        env,
+        calls: Mutex::new(Vec::new()),
+        verify_url,
+    });
+    let mut deps = GeminiPanelDeps::new(heal_host.clone(), Arc::new(NoMaint));
+    deps.proxy_pool = Some(Arc::new(Pool));
+    deps.scheduler = Arc::new(Sched::default());
+    let p = Arc::new(GeminiPanel::new(deps));
+
+    let data = get_onboarding(&p).await;
+    assert_eq!(
+        data["onboarding"]["steps"]["smoke_chat"]["validation_url"],
+        json!(verify_url)
+    );
+    assert_eq!(data["environment"]["validation_url"], json!(verify_url));
+    let calls = heal_host.calls.lock();
+    assert_eq!(calls[0].0, "onboarding-get");
+    assert_eq!(calls[1].0, "resolve-validation-url");
+}
+
+async fn read_http_message(stream: &mut tokio::net::TcpStream) -> (String, Vec<u8>) {
+    use tokio::io::AsyncReadExt;
+
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 2048];
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        let n = stream.read(&mut tmp).await.expect("read http headers");
+        assert!(n > 0, "unexpected eof before http headers complete");
+        buf.extend_from_slice(&tmp[..n]);
+    };
+    let head_str = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let content_len = head_str
+        .lines()
+        .find_map(|line| {
+            let (name, val) = line.split_once(':')?;
+            name.trim()
+                .eq_ignore_ascii_case("content-length")
+                .then(|| val.trim().parse::<usize>().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    while buf.len() < header_end + content_len {
+        let n = stream.read(&mut tmp).await.expect("read http body");
+        assert!(n > 0, "unexpected eof before http body complete");
+        buf.extend_from_slice(&tmp[..n]);
+    }
+    let body = buf[header_end..header_end + content_len].to_vec();
+    (head_str, body)
+}
+
+#[tokio::test]
+async fn onboarding_and_inventory_recover_validation_url_via_rust_bound_proxy_when_host_lacks_resolve_op()
+ {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use vm2_gemini_admin::validation_probe::ValidationProbeConfig;
+
+    let verify_url = "https://accounts.google.com/signin/continue?sarp=1&scc=1&continue=https%3A%2F%2Fdevelopers.google.com%2Fgemini-code-assist%2Fauth%2Fauth_success_gemini&plt=AKgnsbt7_rust_fallback";
+
+    let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    let _upstream_task = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = upstream_listener.accept().await {
+            tokio::spawn(async move {
+                let (head, body) = read_http_message(&mut sock).await;
+                let mut lines = head.lines();
+                let req_line = lines.next().unwrap_or("");
+                let target = req_line.split_whitespace().nth(1).unwrap_or("");
+                let has_auth = head.lines().any(|l| {
+                    l.to_ascii_lowercase()
+                        .starts_with("authorization: bearer ya29.test_access_token")
+                });
+                let has_hub_ua = head.lines().any(|l| {
+                    l.to_ascii_lowercase()
+                        .starts_with("user-agent: antigravity/hub/")
+                });
+
+                let (status, content_type, resp_body) = if !has_auth || !has_hub_ua {
+                    (
+                        "401 Unauthorized",
+                        "application/json",
+                        r#"{"error":{"code":401,"message":"bad headers"}}"#.to_owned(),
+                    )
+                } else if target == "/v1internal:fetchAvailableModels" {
+                    (
+                        "200 OK",
+                        "application/json",
+                        json!({
+                            "models": {
+                                "gemini-4-hydrogen": {
+                                    "displayName": "Gemini 4 Hydrogen",
+                                    "model": "MODEL_PLACEHOLDER_M4_HYDROGEN",
+                                    "modelProvider": "MODEL_PROVIDER_GOOGLE",
+                                    "recommended": false
+                                },
+                                "gemini-3.8-flash-low": {
+                                    "displayName": "Gemini 3.8 Flash (Low)",
+                                    "model": "MODEL_PLACEHOLDER_M38",
+                                    "modelProvider": "MODEL_PROVIDER_GOOGLE",
+                                    "recommended": true
+                                }
+                            }
+                        })
+                        .to_string(),
+                    )
+                } else if target == "/v1internal:streamGenerateContent?alt=sse" {
+                    let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    let valid_envelope = parsed.get("model").and_then(Value::as_str)
+                        == Some("gemini-3.8-flash-low")
+                        && parsed.get("project").and_then(Value::as_str)
+                            == Some("aicode-consumers")
+                        && parsed.get("userAgent").and_then(Value::as_str) == Some("antigravity")
+                        && parsed
+                            .get("requestId")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| s.starts_with("agent/"))
+                        && parsed["request"]["contents"][0]["parts"][0]["text"].as_str()
+                            == Some("hi");
+                    if !valid_envelope {
+                        (
+                            "400 Bad Request",
+                            "application/json",
+                            r#"{"error":{"code":400,"message":"invalid envelope or synthetic model"}}"#
+                                .to_owned(),
+                        )
+                    } else {
+                        let sse_err = json!({
+                            "error": {
+                                "code": 403,
+                                "message": "Verify your account to continue.",
+                                "status": "PERMISSION_DENIED",
+                                "details": [{
+                                    "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                                    "reason": "VALIDATION_REQUIRED",
+                                    "domain": "cloudcode-pa.googleapis.com",
+                                    "metadata": {
+                                        "validation_url": verify_url
+                                    }
+                                }]
+                            }
+                        });
+                        (
+                            "403 Forbidden",
+                            "text/event-stream",
+                            format!("data: {sse_err}\r\n\r\n").replace("\r\n\r\n", "\n\n"),
+                        )
+                    }
+                } else {
+                    (
+                        "404 Not Found",
+                        "application/json",
+                        r#"{"error":{"code":404}}"#.to_owned(),
+                    )
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let proxy_hits = Arc::new(AtomicUsize::new(0));
+    let proxy_hits_srv = Arc::clone(&proxy_hits);
+    let expected_prefix = format!("http://{upstream_addr}");
+    let _proxy_task = tokio::spawn(async move {
+        while let Ok((mut client_sock, _)) = proxy_listener.accept().await {
+            let hits = Arc::clone(&proxy_hits_srv);
+            let exp_prefix = expected_prefix.clone();
+            tokio::spawn(async move {
+                let (head, body) = read_http_message(&mut client_sock).await;
+                hits.fetch_add(1, Ordering::SeqCst);
+                let mut lines = head.lines();
+                let req_line = lines.next().unwrap_or("");
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("POST");
+                let abs_uri = parts.next().unwrap_or("");
+                let path = abs_uri
+                    .strip_prefix(&exp_prefix)
+                    .expect("proxy must target test upstream");
+                let mut outbound = tokio::net::TcpStream::connect(upstream_addr).await.unwrap();
+                let mut rebuilt = format!("{method} {path} HTTP/1.1\r\n");
+                for h in lines {
+                    if h.trim().is_empty()
+                        || h.to_ascii_lowercase().starts_with("connection:")
+                        || h.to_ascii_lowercase().starts_with("proxy-connection:")
+                    {
+                        continue;
+                    }
+                    rebuilt.push_str(h);
+                    rebuilt.push_str("\r\n");
+                }
+                rebuilt.push_str("Connection: close\r\n\r\n");
+                outbound.write_all(rebuilt.as_bytes()).await.unwrap();
+                outbound.write_all(&body).await.unwrap();
+                let mut resp = Vec::new();
+                outbound.read_to_end(&mut resp).await.unwrap();
+                let _ = client_sock.write_all(&resp).await;
+            });
+        }
+    });
+
+    let proxy_url_str = format!("http://proxy.example:{}", proxy_addr.port());
+    struct LocalHttpPool(String);
+    impl ProxyPoolView for LocalHttpPool {
+        fn proxies(&self, _owner: Option<&str>) -> Vec<Value> {
+            vec![json!({"id": "px-1", "enabled": true, "status": "ok"})]
+        }
+        fn with_auth(&self, id: &str) -> Option<Value> {
+            (id == "px-1").then(|| json!({"url": self.0}))
+        }
+    }
+
+    let mut env = base_env("authorized");
+    env["name"] = json!("CRAGGemini");
+    env["account"]["email"] = json!("asdreqwr8@gmail.com");
+    env["account"]["eligibility"] = json!("eligible");
+    env["account"]["project_id"] = json!("aicode-consumers");
+    env["onboarding_gate"] = json!("onboarding_failed");
+    env["onboarding"] = json!({
+        "run_id": "aabbccdd11223344aabbccdd11223344",
+        "status": "failed",
+        "current_step": "smoke_chat",
+        "steps": {
+            "token_exchange": { "status": "completed" },
+            "init": { "status": "completed", "email": "asdreqwr8@gmail.com", "project_id": "aicode-consumers" },
+            "probe_models": { "status": "completed", "models_count": 4 },
+            "smoke_chat": {
+                "status": "failed",
+                "error_code": "gemini_account_verification_required",
+                "error_message": "Verify your account to continue.",
+                "model": "gemini-4-hydrogen"
+            }
+        }
+    });
+
+    struct UnupgradedHost {
+        env: Value,
+        calls: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl HostApi for UnupgradedHost {
+        async fn call(&self, op: &str, _payload: Value) -> Result<Value, PanelError> {
+            self.calls.lock().push(op.to_owned());
+            match op {
+                "resolve-validation-url" => {
+                    Err(PanelError::host("gemini_host_protocol_error", 404))
+                }
+                "credential-json" => Ok(json!({
+                    "id": ENV,
+                    "auth_method": "oauth",
+                    "format": "antigravity_oauth_token",
+                    "has_refresh_token": true,
+                    "credential": {
+                        "token": {
+                            "access_token": "ya29.test_access_token",
+                            "refresh_token": "1//0gtest_refresh_token_123456",
+                            "expiry": "2099-01-01T00:00:00Z"
+                        },
+                        "project_id": "aicode-consumers",
+                        "principal_email": "asdreqwr8@gmail.com"
+                    }
+                })),
+                "onboarding-get" => Ok(json!({
+                    "environment": self.env,
+                    "onboarding": self.env["onboarding"],
+                    "running": false,
+                })),
+                "get" => Ok(self.env.clone()),
+                "list" => Ok(json!({ "environments": [self.env.clone()] })),
+                "usage" => Ok(json!({})),
+                other => Err(PanelError::host(&format!("unexpected:{other}"), 500)),
+            }
+        }
+    }
+
+    let host = Arc::new(UnupgradedHost {
+        env,
+        calls: Mutex::new(Vec::new()),
+    });
+    let mut deps = GeminiPanelDeps::new(host.clone(), Arc::new(NoMaint));
+    deps.proxy_pool = Some(Arc::new(LocalHttpPool(proxy_url_str)));
+    deps.scheduler = Arc::new(Sched::default());
+    deps.validation_probe = Some(
+        ValidationProbeConfig::for_test(
+            vec![format!("http://{upstream_addr}/v1internal:")],
+            format!("http://{upstream_addr}/token"),
+        )
+        .with_test_resolve("proxy.example", proxy_addr),
+    );
+    let p = Arc::new(GeminiPanel::new(deps));
+
+    // 1. Poll onboarding endpoint: host returns 404 on resolve-validation-url -> Rust fallback probes via bound proxy.
+    let ob_data = get_onboarding(&p).await;
+    assert_eq!(
+        ob_data["onboarding"]["steps"]["smoke_chat"]["validation_url"],
+        json!(verify_url)
+    );
+    assert_eq!(ob_data["environment"]["validation_url"], json!(verify_url));
+    assert!(
+        proxy_hits.load(Ordering::SeqCst) >= 2,
+        "expected fetchAvailableModels + streamGenerateContent routed through bound proxy"
+    );
+
+    // 2. Inventory list & environment detail overlay cached URLs without re-probing credential-json.
+    let cred_calls_before = host
+        .calls
+        .lock()
+        .iter()
+        .filter(|op| op.as_str() == "credential-json")
+        .count();
+    assert_eq!(cred_calls_before, 1);
+
+    let inv_ans = p
+        .handle(&PanelRequest::new("GET", "/api/panel/gemini"))
+        .await
+        .unwrap();
+    assert_eq!(inv_ans.status, 200);
+    let inv_env = &inv_ans.body.as_ref().unwrap()["data"]["environments"][0];
+    assert_eq!(inv_env["validation_url"], json!(verify_url));
+    assert_eq!(
+        inv_env["onboarding"]["steps"]["smoke_chat"]["validation_url"],
+        json!(verify_url)
+    );
+
+    let detail_ans = p
+        .handle(&PanelRequest::new(
+            "GET",
+            &format!("/api/panel/gemini/environments/{ENV}"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(detail_ans.status, 200);
+    let detail_env = &detail_ans.body.as_ref().unwrap()["data"];
+    assert_eq!(detail_env["validation_url"], json!(verify_url));
+    assert_eq!(
+        detail_env["onboarding"]["steps"]["smoke_chat"]["validation_url"],
+        json!(verify_url)
+    );
+
+    let cred_calls_after = host
+        .calls
+        .lock()
+        .iter()
+        .filter(|op| op.as_str() == "credential-json")
+        .count();
+    assert_eq!(
+        cred_calls_after, 1,
+        "cached resolved_action_urls must serve inventory/detail without re-probing credential-json"
+    );
+}
+
+#[tokio::test]
+async fn onboarding_status_heals_missing_appeal_url_even_when_validation_url_present() {
+    let appeal_url = "https://support.google.com/accounts/contact/disabled2";
+    let stale_verify_url = "https://accounts.google.com/signin/continue?sarp=1&plt=stale";
+    let mut env = base_env("authorized");
+    env["name"] = json!("acc-suspended");
+    env["account"]["email"] = json!("susp@example.com");
+    env["account"]["eligibility"] = json!("ineligible");
+    env["account"]["error_code"] = json!("gemini_account_suspended");
+    env["account"]["validation_url"] = json!(stale_verify_url);
+    env["onboarding_gate"] = json!("onboarding_failed");
+    env["onboarding"] = json!({
+        "run_id": "run-susp-1",
+        "status": "failed",
+        "current_step": "smoke_chat",
+        "steps": {
+            "token_exchange": { "status": "completed" },
+            "init": { "status": "completed" },
+            "probe_models": { "status": "completed", "models_count": 4 },
+            "smoke_chat": {
+                "status": "failed",
+                "model": "gemini-4-hydrogen",
+                "error_code": "gemini_account_suspended",
+                "error_message": "Your account has been suspended.",
+                "validation_url": stale_verify_url
+            }
+        }
+    });
+
+    struct AppealHealHost {
+        env: Value,
+        calls: Mutex<Vec<String>>,
+        appeal_url: &'static str,
+    }
+
+    #[async_trait]
+    impl HostApi for AppealHealHost {
+        async fn call(&self, op: &str, _payload: Value) -> Result<Value, PanelError> {
+            self.calls.lock().push(op.to_owned());
+            match op {
+                "onboarding-get" => Ok(json!({
+                    "environment": self.env,
+                    "onboarding": self.env["onboarding"],
+                    "running": false,
+                })),
+                "resolve-validation-url" => {
+                    let mut healed_env = self.env.clone();
+                    healed_env["account"]["appeal_url"] = json!(self.appeal_url);
+                    healed_env["onboarding"]["steps"]["smoke_chat"]["appeal_url"] =
+                        json!(self.appeal_url);
+                    Ok(json!({
+                        "appeal_url": self.appeal_url,
+                        "onboarding": healed_env["onboarding"],
+                        "environment": healed_env,
+                    }))
+                }
+                other => Err(PanelError::host(&format!("unexpected:{other}"), 500)),
+            }
+        }
+    }
+
+    let heal_host = Arc::new(AppealHealHost {
+        env,
+        calls: Mutex::new(Vec::new()),
+        appeal_url,
+    });
+    let mut deps = GeminiPanelDeps::new(heal_host.clone(), Arc::new(NoMaint));
+    deps.proxy_pool = Some(Arc::new(Pool));
+    deps.scheduler = Arc::new(Sched::default());
+    let p = Arc::new(GeminiPanel::new(deps));
+
+    let data = get_onboarding(&p).await;
+    assert_eq!(
+        data["onboarding"]["steps"]["smoke_chat"]["appeal_url"],
+        json!(appeal_url)
+    );
+    assert_eq!(data["environment"]["appeal_url"], json!(appeal_url));
+    assert_eq!(
+        *heal_host.calls.lock(),
+        vec!["onboarding-get", "resolve-validation-url"]
+    );
 }

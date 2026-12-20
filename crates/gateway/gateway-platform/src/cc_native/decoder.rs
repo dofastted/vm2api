@@ -6,6 +6,7 @@ use gateway_ir::{
     CanonicalStreamError, FlatRole, FlatStopReason, FlatStreamEvent, FlatUsage, SealedBlob,
     VendorProto, VendorSignature,
 };
+use gateway_proto::wire::ResponseIds;
 use gateway_proto::wire::anthropic::{
     record_advisor_block_owner, record_anthropic_signature_owner,
 };
@@ -43,6 +44,7 @@ enum ActiveAnthropicBlock {
 /// Stateful upstream Anthropic SSE event decoder producing canonical [`FlatStreamEvent`]s.
 #[derive(Debug, Default)]
 pub struct ClaudeUpstreamEventDecoder {
+    ids: ResponseIds,
     cc_identity: Option<std::sync::Arc<gateway_proto::cc_identity::CcIdentity>>,
     cc_echo: Option<gateway_proto::cc_identity::CcMessageEcho>,
     origin_account_id: Option<CompactString>,
@@ -290,11 +292,7 @@ impl UpstreamEventDecoder for ClaudeUpstreamEventDecoder {
                 if let Some(identity) = &self.cc_identity {
                     self.cc_echo = identity.project(msg);
                 }
-                let message_id = msg
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
+                let message_id = msg.get("id").and_then(Value::as_str).unwrap_or_default();
                 if !message_id.trim().is_empty() {
                     self.last_message_id = Some(message_id.trim().to_owned());
                 }
@@ -308,7 +306,7 @@ impl UpstreamEventDecoder for ClaudeUpstreamEventDecoder {
                     _ => FlatRole::Assistant,
                 };
                 out.push(FlatStreamEvent::MessageStart {
-                    message_id,
+                    message_id: self.ids.resolve(message_id, "msg_", 0),
                     model,
                     role,
                 });
@@ -607,19 +605,16 @@ impl UpstreamEventDecoder for ClaudeUpstreamEventDecoder {
         if let (Some(identity), Some(msg)) = (&self.cc_identity, val.as_object()) {
             self.cc_echo = identity.project(msg);
         }
-        let id = val
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or("msg_direct")
-            .to_owned();
+        let ids = ResponseIds::default();
+        let id = val.get("id").and_then(Value::as_str).unwrap_or_default();
         let model = val
             .get("model")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
-        self.last_message_id = Some(id.clone());
+        self.last_message_id = (!id.trim().is_empty()).then(|| id.to_owned());
         out.push(FlatStreamEvent::MessageStart {
-            message_id: id,
+            message_id: ids.resolve(id, "msg_", 0),
             model,
             role: FlatRole::Assistant,
         });
@@ -688,11 +683,8 @@ impl UpstreamEventDecoder for ClaudeUpstreamEventDecoder {
                         }
                     }
                     "tool_use" => {
-                        let cid = blk
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .unwrap_or("toolu_auto")
-                            .to_owned();
+                        let raw_id = blk.get("id").and_then(Value::as_str).unwrap_or_default();
+                        let cid = ids.resolve(raw_id, "toolu_", i);
                         let name = blk
                             .get("name")
                             .and_then(Value::as_str)
@@ -862,11 +854,8 @@ impl ClaudeUpstreamEventDecoder {
                 );
             }
             "tool_use" => {
-                let call_id = cb
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
+                let raw_id = cb.get("id").and_then(Value::as_str).unwrap_or_default();
+                let call_id = self.ids.resolve(raw_id, "toolu_", index as usize);
                 let name = cb
                     .get("name")
                     .and_then(Value::as_str)

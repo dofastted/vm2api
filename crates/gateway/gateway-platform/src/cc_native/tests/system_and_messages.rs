@@ -109,13 +109,13 @@ pub(super) fn third_party_fill_enforces_system_4_blocks_c3_fp3_bare_reminder_and
         ]
     );
 
-    // 2. Verify `system[0..3]` fixed 4 blocks & C3 Rule 1 (`"hello"` -> `2.1.337.946`)
+    // 2. Verify `system[0..3]` fixed 4 blocks & C3 Rule 1 (`"hello"` -> `2.1.348.b98`)
     //    with coherent interactive `cli` entrypoint (`CC_CLI_IDENTITY`).
     let sys = out.payload.system.as_ref().unwrap();
     assert_eq!(sys.len(), 4);
     assert_eq!(
         sys[0]["text"].as_str().unwrap(),
-        "x-anthropic-billing-header: cc_version=2.1.337.946; cc_entrypoint=cli; cch=00000;"
+        "x-anthropic-billing-header: cc_version=2.1.348.b98; cc_entrypoint=cli; cch=00000;"
     );
     assert!(sys[0].get("cache_control").is_none());
     assert_eq!(sys[1]["text"].as_str().unwrap(), CC_CLI_IDENTITY);
@@ -302,7 +302,7 @@ pub(super) fn sys3_templates_pure_control_cascade_guard_neutral_os_and_pasted_co
     let sys = out_pasted.payload.system.as_ref().unwrap();
     assert_eq!(
         sys[0]["text"].as_str().unwrap(),
-        "x-anthropic-billing-header: cc_version=2.1.337.946; cc_entrypoint=cli; cch=00000;"
+        "x-anthropic-billing-header: cc_version=2.1.348.b98; cc_entrypoint=cli; cch=00000;"
     );
     assert_eq!(out_pasted.payload.messages.len(), 1);
 

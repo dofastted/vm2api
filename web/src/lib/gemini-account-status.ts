@@ -1209,6 +1209,7 @@ function passiveGoogleAction(value: string) {
     parsed.port ||
     parsed.hash ||
     !ALLOWED_ACTION_ORIGINS.has(parsed.origin) ||
+    parsed.pathname.toLowerCase().startsWith('/o/oauth2/') ||
     !validateActionPath(parsed.pathname, false) ||
     hasUrlSecretOrBadEncoding(s)
   ) {

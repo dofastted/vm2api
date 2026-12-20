@@ -6,6 +6,7 @@ import { cn } from '@/lib/utils'
 import { isHostRuntimeVm, slotDisplayTitle } from '@/lib/vm-kind'
 import { proxyHostLabel } from '@/lib/vm-status'
 import { Button } from '@/components/ui/button'
+import { Skeleton } from '@/components/ui/skeleton'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import {
   Tooltip,
@@ -191,12 +192,14 @@ function memText(vm: Vm): string {
 function SlotTable({
   m,
   poolNameOf,
+  poolsLoading,
   canManage,
   onCreate,
   onMigrate,
 }: {
   m: ClusterMachine
   poolNameOf: (vmId: string) => string | null
+  poolsLoading?: boolean
   canManage: boolean
   onCreate: () => void
   onMigrate: (vm: Vm) => void
@@ -308,7 +311,14 @@ function SlotTable({
                   className={cn('truncate', !pool && 'text-muted-foreground')}
                   title={pool || undefined}
                 >
-                  {pool || '—'}
+                  {poolsLoading && !pool ? (
+                    <Skeleton
+                      aria-label='正在加载账号池'
+                      className='h-3.5 w-16'
+                    />
+                  ) : (
+                    pool || '—'
+                  )}
                 </div>
                 <div
                   role='cell'
@@ -381,11 +391,13 @@ function ConnectionDetails({
   rows,
   summary,
   checkedAt,
+  loading,
   error,
 }: {
   rows: DetailRow[] | null
   summary: string
   checkedAt: string | null
+  loading?: boolean
   error?: string | null
 }) {
   return (
@@ -397,6 +409,8 @@ function ConnectionDetails({
         连接详情
         {summary ? (
           <span className='truncate text-muted-foreground/80'>· {summary}</span>
+        ) : loading ? (
+          <Skeleton aria-label='正在加载连接详情' className='h-3.5 w-32' />
         ) : null}
         <span className='flex-1' />
         {checkedAt ? (
@@ -408,7 +422,10 @@ function ConnectionDetails({
           {error}
         </p>
       ) : !rows ? (
-        <p className='px-4 pb-3 pl-9 text-xs text-muted-foreground'>加载中…</p>
+        <div aria-busy='true' className='space-y-1.5 px-4 pb-3 pl-9'>
+          <Skeleton className='h-3.5 w-48' />
+          <Skeleton className='h-3.5 w-36' />
+        </div>
       ) : (
         <dl className='grid grid-cols-[92px_1fr] gap-x-3.5 gap-y-1.5 px-4 pb-3.5 pl-9 text-xs'>
           {rows.map((row) => (
@@ -444,6 +461,7 @@ export function MachineDetail({
   selectedId,
   onSelect,
   poolNameOf,
+  poolsLoading,
   canManage,
   localDetails,
   localRefresh,
@@ -456,12 +474,14 @@ export function MachineDetail({
   selectedId: string
   onSelect: (id: string) => void
   poolNameOf: (vmId: string) => string | null
+  poolsLoading?: boolean
   canManage: boolean
   /** 主控的连接详情；节点的同类信息在「连接设置」面板里，不在这里重复。 */
   localDetails: {
     rows: DetailRow[] | null
     summary: string
     checkedAt: string | null
+    loading?: boolean
     error?: string | null
   }
   localRefresh: { pending: boolean; run: () => void }
@@ -579,6 +599,7 @@ export function MachineDetail({
               <SlotTable
                 m={m}
                 poolNameOf={poolNameOf}
+                poolsLoading={poolsLoading}
                 canManage={canManage}
                 onCreate={() => onCreate(m)}
                 onMigrate={onMigrate}

@@ -5,7 +5,7 @@ import { api } from '@/lib/api'
 export function dashboardQueryOptions(refetchInterval?: number) {
   return queryOptions({
     queryKey: ['panel', 'dashboard'] as const,
-    queryFn: () => api<Dashboard>('/api/panel/dashboard'),
+    queryFn: ({ signal }) => api<Dashboard>('/api/panel/dashboard', { signal }),
     ...(refetchInterval
       ? { refetchInterval, refetchOnWindowFocus: false }
       : {}),

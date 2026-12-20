@@ -31,8 +31,13 @@ pub(crate) async fn flush_test_frames(
         .await;
         assert!(pending.is_empty());
     } else if let Some(frame) = pending.remove("vm-test") {
-        // Without a database the fixture substitutes only the locked row write.
-        *row = Some(apply_codex_runtime_event_to_record(row.take(), &frame, engine.now_ms()).0);
+        // Without a database the fixture substitutes only the locked row write; the merge run
+        // under the lock, ownership re-check included, is the production one.
+        if let Some((saved, _)) =
+            apply_queued_codex_event(engine, row.clone(), &frame, engine.now_ms())
+        {
+            *row = Some(saved);
+        }
     }
 }
 
@@ -117,6 +122,7 @@ async fn refresh_result_preserves_concurrent_quota() {
             id.to_owned(),
             error.clone(),
             store.now_iso(),
+            None,
         ));
         wait_for_blocked_writer(&tx).await;
         tx.commit().await.unwrap();
@@ -172,4 +178,130 @@ async fn passive_comparison_clock_follows_lock_wait() {
     task.await.unwrap();
     let row = repo.get(id).await.unwrap().unwrap();
     assert_eq!(row.used_5h_pct, Some(100.0));
+}
+
+/// #4663 review P2-1: the refresh error is stored with its account, next to the row's other
+/// extra keys; a malformed legacy `extra_json` does not fail the write.
+#[tokio::test]
+#[ignore = "requires isolated QUOTA_TEST_DATABASE_URL"]
+async fn refresh_error_records_its_account() {
+    let store = isolated_store().await;
+    let repo = store.codex_slot_runtime();
+    let id = "fake-refresh-owner";
+    let _ = repo.delete(id).await.unwrap().into_parts();
+    let row = CodexSlotRuntimeRecord {
+        vm_id: id.to_owned(),
+        extra: serde_json::json!({"codex_quota_account": "openai:fake-b"}),
+        used_5h_pct: Some(30.0),
+        updated_at: "2027-01-15T08:00:00.000Z".into(),
+        ..Default::default()
+    };
+    let _ = repo
+        .merge_with(id, |_| Some(row))
+        .await
+        .unwrap()
+        .into_parts();
+    for (account, at) in [
+        (Some("openai:fake-a"), "2027-01-15T08:00:01.000Z"),
+        (None, "2027-01-15T08:00:02.000Z"),
+    ] {
+        persist_refresh_result(
+            store.clone(),
+            id.into(),
+            Some("oauth_revoked".into()),
+            at.into(),
+            account.map(str::to_owned),
+        )
+        .await;
+        let saved = repo.get(id).await.unwrap().unwrap();
+        assert_eq!(saved.extra["codex_quota_account"], "openai:fake-b");
+        assert_eq!(
+            saved
+                .extra
+                .get("codex_refresh_error_account")
+                .and_then(serde_json::Value::as_str),
+            account
+        );
+        assert_eq!(
+            (saved.refresh_error.as_deref(), saved.used_5h_pct),
+            (Some("oauth_revoked"), Some(30.0))
+        );
+    }
+    store
+        .db()
+        .write()
+        .await
+        .unwrap()
+        .execute(
+            "UPDATE codex_slot_runtime SET extra_json = 'not json' WHERE vm_id = $1",
+            &[&id],
+        )
+        .await
+        .unwrap();
+    persist_refresh_result(
+        store.clone(),
+        id.into(),
+        Some("oauth_revoked".into()),
+        "2027-01-15T08:00:03.000Z".into(),
+        Some("openai:fake-a".into()),
+    )
+    .await;
+    let saved = repo.get(id).await.unwrap().unwrap();
+    assert_eq!(
+        saved.extra,
+        serde_json::json!({"codex_refresh_error_account": "openai:fake-a"})
+    );
+    let _ = repo.delete(id).await.unwrap().into_parts();
+}
+
+/// The restart / promotion seed reads the runtime row through the topology decoder, not the
+/// repo record: the refresh-error owner and every field's future high-water mark survive it.
+#[tokio::test]
+#[ignore = "requires isolated QUOTA_TEST_DATABASE_URL"]
+async fn seed_decoder_keeps_owner_and_future_marks() {
+    let store = isolated_store().await;
+    let repo = store.codex_slot_runtime();
+    let id = "fake-seed-decode";
+    let _ = repo.delete(id).await.unwrap().into_parts();
+    let mut extra = serde_json::Map::new();
+    for f in scheduler_proto::codex_quota::QuotaField::ALL {
+        extra.insert(
+            vm2_schedcfg::codex_quota_record::future_key(f),
+            serde_json::json!({"raw": 1_800_086_400_000_u64, "clamped": 1_800_000_000_000_u64}),
+        );
+    }
+    let row = CodexSlotRuntimeRecord {
+        vm_id: id.to_owned(),
+        extra: Value::Object(extra.clone()),
+        updated_at: "2027-01-15T08:00:00.000Z".into(),
+        ..Default::default()
+    };
+    let _ = repo
+        .merge_with(id, |_| Some(row))
+        .await
+        .unwrap()
+        .into_parts();
+    persist_refresh_result(
+        store.clone(),
+        id.into(),
+        Some("oauth_revoked".into()),
+        "2027-01-15T08:00:01.000Z".into(),
+        Some("openai:fake-a".into()),
+    )
+    .await;
+    let scheduler =
+        gateway_store::SchedulerPersistenceStore::new(gateway_store::StoreDatabase::Postgres(
+            gateway_store::build_pg_pool(&std::env::var("QUOTA_TEST_DATABASE_URL").unwrap(), 1)
+                .unwrap(),
+        ));
+    let decoded = scheduler.load_topology_codex_runtime().await.unwrap();
+    extra.insert(
+        "codex_refresh_error_account".into(),
+        serde_json::json!("openai:fake-a"),
+    );
+    assert_eq!(decoded[id]["extra"], Value::Object(extra.clone()));
+    let fields =
+        vm2_schedcfg::codex_quota_record::codex_reading_fields(Some(&decoded[id]["extra"]), None);
+    assert!(fields.future.iter().all(Option::is_some));
+    let _ = repo.delete(id).await.unwrap().into_parts();
 }

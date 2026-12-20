@@ -18,13 +18,14 @@ use super::{
     classify_model_family_for_request, claude_code_only_from_routing,
     decide_health_probe_intercept, derive_gemini_prefix_seed_from_json,
     derive_gemini_stateless_session_id, derive_scoped_gemini_conversation_id,
-    detect_warmup_intercept, effective_pre_commit_deadline_ms, estimate_anthropic_large_cold,
-    estimate_calibrated_flat_input_tokens, evaluate_inbound_gates_from_parts,
-    extract_device_id_from_body, extract_inbound_parent_session_id,
-    extract_trailing_tool_result_call_ids, flatten_headers_lowercase, format_warmup_sse,
-    has_compact_header, is_count_tokens_enabled, is_gemini_scope_model, is_google_ai_plan_model,
-    is_panel_diagnostics_request, is_valid_previous_response_id, json,
-    keep_pin_on_model_gate_enabled, keepalive_pre_commit_deadline_ms, quota_group_for_model,
+    detect_warmup_intercept, effective_pre_commit_deadline_ms, effective_target_model_family,
+    estimate_anthropic_large_cold, estimate_calibrated_flat_input_tokens,
+    evaluate_inbound_gates_from_parts, extract_device_id_from_body,
+    extract_inbound_parent_session_id, extract_trailing_tool_result_call_ids,
+    flatten_headers_lowercase, format_warmup_sse, has_compact_header, is_count_tokens_enabled,
+    is_gemini_scope_model, is_google_ai_plan_model, is_panel_diagnostics_request,
+    is_valid_previous_response_id, json, keep_pin_on_model_gate_enabled,
+    keepalive_pre_commit_deadline_ms, pool_chain_supports_model_family, quota_group_for_model,
     quota_reads, render_anthropic_count_tokens, render_gemini_count_tokens,
     render_openai_chat_count_tokens, render_responses_input_tokens, render_wire_error_response,
     request_prep::AnthropicPromptRisk, resolve_codex_inbound_model_mapping,
@@ -458,50 +459,118 @@ impl FailoverRunner {
         }
 
         // Step 1c1b: Unbound key `group_type` platform isolation (`handle-protocol.mjs:2273` &
-        // `src/lib/gemini/routes.mjs:6881`). Pool-bound keys authorize via pool membership.
-        if !panel_diagnostics
-            && !ctx.api_key.is_master_session()
-            && explicit_pool.is_none()
-            && !ctx.api_key.has_pool_binding()
-        {
-            let key_group = ctx.api_key.effective_group_type();
-            let group_allows_family = match key_group {
-                "all" => true,
-                "anthropic" => matches!(model_family, ModelFamily::Claude | ModelFamily::Other),
-                "openai" => matches!(model_family, ModelFamily::Openai | ModelFamily::Other),
-                "gemini" => matches!(model_family, ModelFamily::Gemini | ModelFamily::Other),
-                _ => true,
-            };
-            if !group_allows_family {
-                let (code, message) = if model_family == ModelFamily::Gemini
-                    && key_cat != "api"
-                    && (gemini_transport_override
-                        == Some(GeminiTransportOverride::GoogleAiPlanOnly)
-                        || matches!(
-                            ctx.endpoint_kind,
-                            InboundEndpointKind::Gemini { .. }
-                                | InboundEndpointKind::OpenAiResponsesCompact
-                        )) {
-                    (
-                        CompactString::const_new("gemini_key_required"),
-                        "This endpoint requires a Gemini or all-access API key.".to_owned(),
-                    )
-                } else {
-                    (
-                        CompactString::const_new("key_group_mismatch"),
-                        format!("此密钥仅可调用 {key_group}"),
-                    )
+        // `src/lib/gemini/routes.mjs:6881`), and pool-bound (`strict_pool` / explicit pool)
+        // provider-family validation so mismatched requests fail fast with 403 instead of
+        // entering the scheduler and returning a misleading `503 pool_exhausted`.
+        if !panel_diagnostics && !ctx.api_key.is_master_session() {
+            let effective_family = effective_target_model_family(model_family, Some(inbound_proto))
+                .unwrap_or(model_family);
+            let is_native_gemini_endpoint = gemini_transport_override
+                == Some(GeminiTransportOverride::GoogleAiPlanOnly)
+                || matches!(
+                    ctx.endpoint_kind,
+                    InboundEndpointKind::Gemini { .. }
+                        | InboundEndpointKind::OpenAiResponsesCompact
+                );
+            if explicit_pool.is_none() && !ctx.api_key.has_pool_binding() {
+                let key_group = ctx.api_key.effective_group_type();
+                let group_allows_family = match key_group {
+                    "all" => true,
+                    "anthropic" => {
+                        matches!(effective_family, ModelFamily::Claude | ModelFamily::Other)
+                    }
+                    "openai" => {
+                        matches!(effective_family, ModelFamily::Openai | ModelFamily::Other)
+                    }
+                    "gemini" => {
+                        matches!(effective_family, ModelFamily::Gemini | ModelFamily::Other)
+                    }
+                    _ => true,
                 };
-                let err = CanonicalStreamError {
-                    code,
-                    message,
-                    status: 403,
-                    retryable: false,
-                    is_context_length_exceeded: false,
+                if !group_allows_family {
+                    let (code, message) = if effective_family == ModelFamily::Gemini
+                        && key_cat != "api"
+                        && is_native_gemini_endpoint
+                    {
+                        (
+                            CompactString::const_new("gemini_key_required"),
+                            "This endpoint requires a Gemini or all-access API key.".to_owned(),
+                        )
+                    } else {
+                        (
+                            CompactString::const_new("key_group_mismatch"),
+                            format!("此密钥仅可调用 {key_group}"),
+                        )
+                    };
+                    let err = CanonicalStreamError {
+                        code,
+                        message,
+                        status: 403,
+                        retryable: false,
+                        is_context_length_exceeded: false,
+                    };
+                    return Ok(PreDispatchIngressOutcome::ShortCircuit(
+                        UnifiedExecutionOutcome::Immediate(write_error_as(inbound_proto, &err)),
+                    ));
+                }
+            } else if effective_family != ModelFamily::Other
+                && !scheduler_core::snapshot::IndexedSnapshot::is_builtin_virtual_pool_id(
+                    origin_pool_id.as_str(),
+                )
+            {
+                let (pool_binding_mode, default_pool_id, allowed_pool_ids) =
+                    ctx.api_key.resolve_scheduler_pool_scope(&origin_pool_id);
+                let scope = scheduler_proto::ApiKeyScope {
+                    api_key_id: ctx.api_key.id.clone(),
+                    pool_binding_mode,
+                    default_pool_id,
+                    allowed_pool_ids,
+                    ..Default::default()
                 };
-                return Ok(PreDispatchIngressOutcome::ShortCircuit(
-                    UnifiedExecutionOutcome::Immediate(write_error_as(inbound_proto, &err)),
-                ));
+                let snap = self.engine().config_snapshot();
+                if let Ok(pool) = snap.resolve_authorized_pool(origin_pool_id.as_str(), &scope) {
+                    if !pool_chain_supports_model_family(
+                        &snap,
+                        pool,
+                        &scope,
+                        effective_family,
+                        self.fleet_store().as_ref(),
+                    ) {
+                        let (code, message) = if effective_family == ModelFamily::Gemini
+                            && key_cat != "api"
+                            && is_native_gemini_endpoint
+                        {
+                            (
+                                CompactString::const_new("gemini_key_required"),
+                                format!("Pool '{}' does not provide Gemini access", origin_pool_id),
+                            )
+                        } else {
+                            let family_label = match effective_family {
+                                ModelFamily::Claude => "anthropic",
+                                ModelFamily::Openai => "openai",
+                                ModelFamily::Gemini => "gemini",
+                                ModelFamily::Other => "requested",
+                            };
+                            (
+                                CompactString::const_new("pool_unavailable"),
+                                format!(
+                                    "Pool '{}' has no enabled members for {family_label} models",
+                                    origin_pool_id
+                                ),
+                            )
+                        };
+                        let err = CanonicalStreamError {
+                            code,
+                            message,
+                            status: 403,
+                            retryable: false,
+                            is_context_length_exceeded: false,
+                        };
+                        return Ok(PreDispatchIngressOutcome::ShortCircuit(
+                            UnifiedExecutionOutcome::Immediate(write_error_as(inbound_proto, &err)),
+                        ));
+                    }
+                }
             }
         }
 

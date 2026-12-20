@@ -113,6 +113,7 @@ impl SchedulerEngine {
             origin_pool_id: req.origin_pool_id.clone(),
             resolved_pool_id: pool.id.clone(),
             model: req.model.clone(),
+            input_audio: req.input_audio,
             model_group: req
                 .model_group
                 .as_deref()

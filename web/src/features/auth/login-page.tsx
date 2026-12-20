@@ -7,6 +7,7 @@ import { toast } from 'sonner'
 import { Logo } from '@/assets/logo'
 import { useAuthStore } from '@/stores/auth-store'
 import { ApiError, loginRequest, loginTotpRequest } from '@/lib/api'
+import { resetPanelQuerySession } from '@/lib/query-session'
 import { apiBase, sameOriginPanel, setApiBase } from '@/lib/session'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -18,7 +19,6 @@ import {
 import { Label } from '@/components/ui/label'
 import { ThemeSwitch } from '@/components/theme-switch'
 import { onboardingQueryOptions } from '@/features/welcome/queries'
-import { meQueryOptions } from './queries'
 import { resolveSignInDestination } from './sign-in-destination'
 
 const OTP_SLOTS = [0, 1, 2, 3, 4, 5]
@@ -50,8 +50,8 @@ export function LoginPage() {
 
   async function completeSignIn(result: { token: string; user: string }) {
     signIn(result.token, result.user)
-    // The route guard reads this cache; drop the previous account's views.
-    queryClient.removeQueries({ queryKey: meQueryOptions().queryKey })
+    // Cancel in-flight prefetches and drop all previous account caches before navigating.
+    await resetPanelQuerySession(queryClient)
     // Before anything is awaited: a deep link navigates away right below, so the toast has to come first.
     toast.success('登录成功')
     // A usable `redirect` wins over the welcome guide, so it never waits for the onboarding request.

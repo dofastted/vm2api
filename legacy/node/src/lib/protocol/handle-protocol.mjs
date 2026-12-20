@@ -3634,12 +3634,6 @@ export function createHandleProtocol(deps) {
 
         for (;;) {
           apiAttempts += 1
-          emitRequestPhase(logCtx.request_id, {
-            phase: apiAttempts > 1 ? 'retrying' : 'routing',
-            attempt_count: apiAttempts,
-            account_id: activeApiSelection.accountId || activeApiSelection.endpoint?.id || null,
-            active_provider: platform.platform || 'api',
-          })
           const attemptPrompt = resolveAttemptPoolPromptPolicy(
             activeApiSelection.promptPolicy,
             effectivePool,
@@ -3656,6 +3650,16 @@ export function createHandleProtocol(deps) {
           }
           const rendered = renderApiAttemptBody(attemptPrompt)
           apiFinalConvertedBody = rendered.attemptBody
+          logBag.outbound_session_id = sessionIdForLog(
+            sessionIdFromOutboundBody(apiFinalConvertedBody) || logBag.session_id,
+          )
+          emitRequestPhase(logCtx.request_id, {
+            phase: apiAttempts > 1 ? 'retrying' : 'routing',
+            attempt_count: apiAttempts,
+            account_id: activeApiSelection.accountId || activeApiSelection.endpoint?.id || null,
+            active_provider: platform.platform || 'api',
+            outbound_session_id: logBag.outbound_session_id,
+          })
           personaHideTokens = rendered.hideTokens
           personaResponseMask = rendered.responseMask
 
@@ -3844,8 +3848,6 @@ export function createHandleProtocol(deps) {
         }
       }
       ctx.body = apiFinalConvertedBody
-      // The api backend forwards the converted body untouched: its session is the outbound one.
-      logBag.outbound_session_id = sessionIdForLog(sessionIdFromOutboundBody(ctx.body) || logBag.session_id)
       if (result?.outboundBody != null) {
         if (isDebugLog) logBag.outbound_summary = summarizeBody(result.outboundBody)
         if (logCtx.capture_outbound) {
@@ -4754,6 +4756,7 @@ export function createHandleProtocol(deps) {
               if (!strictPassthrough) hopBody = noteCachePrefix(selected, attemptSessionId, hopBody)
               if (isDebugLog) logBag.outbound_summary = summarizeBody(hopBody)
               logBag.outbound_session_id = sessionIdForLog(sessionIdFromOutboundBody(hopBody) || attemptSessionId)
+              emitRequestPhase(logCtx.request_id, { outbound_session_id: logBag.outbound_session_id })
               return {
                 body: hopBody,
                 meta: {
@@ -5027,6 +5030,7 @@ export function createHandleProtocol(deps) {
             personaHideTokens = cliMask.hideTokens
             personaResponseMask = cliMask.responseMask
             logBag.outbound_session_id = sessionIdForLog(sessionIdFromOutboundBody(hopBody) || attemptSessionId)
+            emitRequestPhase(logCtx.request_id, { outbound_session_id: logBag.outbound_session_id })
             return {
               body: hopBody,
               meta: {
@@ -5236,6 +5240,7 @@ export function createHandleProtocol(deps) {
             })
           }
           logBag.outbound_session_id = sessionIdForLog(sessionIdFromOutboundBody(outbound) || attemptSessionId)
+          emitRequestPhase(logCtx.request_id, { outbound_session_id: logBag.outbound_session_id })
           return {
             body: outbound,
             meta: {

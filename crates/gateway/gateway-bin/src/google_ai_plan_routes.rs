@@ -842,6 +842,7 @@ pub async fn handle_native_interactions(
                 allowed_node_keys: allowed_node_keys.clone(),
             },
             model: CompactString::from(spec.id),
+            input_audio: false,
             model_family: ModelFamily::Gemini,
             protocol: CompactString::const_new("gemini"),
             machine_id: if attempt_no > 1 {
@@ -1736,6 +1737,11 @@ async fn require_panel_admin(
         ));
     };
     match dp.auth_store.authenticate_api_key(&token).await {
+        Ok(Some(rec))
+            if !crate::proxy::authorize_key_operation(&rec, crate::proxy::KeyOperation::Other) =>
+        {
+            Err(crate::proxy::image_forbidden())
+        }
         Ok(Some(rec)) if rec.is_master_session() => Ok(()),
         Ok(Some(_)) => Err(panel_error(
             StatusCode::FORBIDDEN,

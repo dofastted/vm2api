@@ -58,6 +58,7 @@ pub use image_params::{is_multipart_form_data, normalize_image_edit_body};
 pub(crate) use images::handle_image_model_bridge;
 pub use images::handle_images;
 
+pub(crate) use models_catalog::image_models_response;
 use models_catalog::resolve_pool_for_models_or_usage;
 pub use models_catalog::{ModelsEndpointRoute, handle_models_route, parse_models_route};
 #[cfg(test)]
@@ -66,12 +67,13 @@ use models_catalog::{
     model_ids_for_api_endpoint,
 };
 
+pub(crate) use self_service::percent_decode;
 pub use self_service::{
     InvalidCursorError, decode_base64url, decode_cursor, encode_base64_std, encode_base64_with,
     encode_base64url_nopad, encode_cursor, handle_me_quota, handle_me_usage, report_timezone,
     zoned_day_start_ms,
 };
-use self_service::{parse_iso_timestamp, parse_query_params, percent_decode};
+use self_service::{parse_iso_timestamp, parse_query_params};
 
 pub use user_usage::handle_user_usage;
 #[cfg(test)]

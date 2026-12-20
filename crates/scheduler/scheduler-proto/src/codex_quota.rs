@@ -220,6 +220,13 @@ pub fn incoming_wins(incoming: Option<u64>, held: Option<u64>, now_ms: u64) -> b
 pub enum SampleOrder {
     Timestamp,
     PassiveFrame,
+    /// A stream's write-behind event: the fields sampled in its frame order as a
+    /// [`Self::PassiveFrame`]. A field marked `carried` repeats an earlier frame of the stream
+    /// (so a dropped event does not lose it); it had its turn in the arrival order then and only
+    /// replaces a strictly older value.
+    PassiveCarried {
+        carried: Applied,
+    },
 }
 
 impl SampleOrder {
@@ -228,6 +235,15 @@ impl SampleOrder {
         let Some(raw) = incoming else { return false };
         let at = clamp_sample_time(raw, now_ms);
         at > held_rank(old, now_ms) || (matches!(self, Self::PassiveFrame) && at == old)
+    }
+
+    /// The order field `i` of the incoming reading is compared under.
+    pub fn for_field(self, i: usize) -> Self {
+        match self {
+            Self::PassiveCarried { carried } if carried[i] => Self::Timestamp,
+            Self::PassiveCarried { .. } => Self::PassiveFrame,
+            order => order,
+        }
     }
 }
 
@@ -289,7 +305,8 @@ pub struct Stamped<T> {
 pub struct QuotaFields<T> {
     /// The account key the fields belong to (`account_session_key`); `None` = not recorded.
     pub account: Option<String>,
-    pub credits_future: Option<FutureClamp>,
+    /// Per field, the high-water mark of a skewed producer ([`FutureClamp`]).
+    pub future: [Option<FutureClamp>; 5],
     pub fields: [Option<Stamped<T>>; 5],
 }
 
@@ -297,7 +314,7 @@ impl<T> Default for QuotaFields<T> {
     fn default() -> Self {
         Self {
             account: None,
-            credits_future: None,
+            future: [None; 5],
             fields: Default::default(),
         }
     }
@@ -329,7 +346,7 @@ pub fn merge_fields<T>(
     let switched = matches!((&out.account, &incoming.account), (Some(a), Some(b)) if a != b);
     if switched {
         out.fields = Default::default();
-        out.credits_future = None;
+        out.future = [None; 5];
     }
     if incoming.account.is_some() {
         out.account = incoming.account;
@@ -338,13 +355,14 @@ pub fn merge_fields<T>(
     for (i, inc) in incoming.fields.into_iter().enumerate() {
         let Some(mut inc) = inc else { continue };
         inc.at = inc.at.map(|at| {
-            if i == QuotaField::Credits as usize && matches!(order, SampleOrder::Timestamp) {
-                FutureClamp::apply(&mut out.credits_future, at, now_ms)
+            // Like the node, a timed writer keeps the first clamp of a re-sent future stamp.
+            if matches!(order, SampleOrder::Timestamp) {
+                FutureClamp::apply(&mut out.future[i], at, now_ms)
             } else {
                 clamp_sample_time(at, now_ms)
             }
         });
-        if order.accepts(
+        if order.for_field(i).accepts(
             inc.at,
             out.fields[i].as_ref().map(|h| h.at.unwrap_or(0)),
             now_ms,
@@ -375,7 +393,9 @@ pub fn newest_fields<T: Clone>(
         {
             continue;
         }
-        FutureClamp::restore(&mut out.credits_future, src.credits_future);
+        for (memo, stored) in out.future.iter_mut().zip(src.future) {
+            FutureClamp::restore(memo, stored);
+        }
         for f in QuotaField::ALL {
             let Some(cand) = src.get(f) else { continue };
             let rank = cand.at.map(|at| held_rank(at, now_ms));
@@ -413,7 +433,7 @@ mod tests {
         QuotaFields {
             account: account.map(str::to_owned),
             fields: [w5, w7, credits, None, None],
-            credits_future: None,
+            future: [None; 5],
         }
     }
 
@@ -450,6 +470,27 @@ mod tests {
             minutes: i64,
             expect: Option<QuotaField>,
         },
+    }
+
+    /// #4663 review P1-1: a stream event repeats its earlier same-ms 5h reading next to a new
+    /// 7d one. The repeated field fills a gap but cannot retake the tie it already lost.
+    #[test]
+    fn carried_stream_field_does_not_win_a_tie() {
+        let held = rec(None, st(100.0, NOW), None, None);
+        let incoming = rec(None, st(30.0, NOW), st(42.0, NOW + 1000), None);
+        let mut carried = [false; 5];
+        carried[QuotaField::Window5h as usize] = true;
+        let order = SampleOrder::PassiveCarried { carried };
+        let (out, applied) = merge_fields(held, incoming.clone(), NOW + 1000, order);
+        assert_eq!(values(&out), [Some(100.0), Some(42.0), None]);
+        assert_eq!(applied[..2], [false, true]);
+        // Nothing held: the carried value fills the gap.
+        let (out, _) = merge_fields(QuotaFields::default(), incoming.clone(), NOW + 1000, order);
+        assert_eq!(values(&out), [Some(30.0), Some(42.0), None]);
+        // A strictly older held value is still replaced.
+        let older = rec(None, st(100.0, NOW - 1), None, None);
+        let (out, _) = merge_fields(older, incoming, NOW + 1000, order);
+        assert_eq!(values(&out), [Some(30.0), Some(42.0), None]);
     }
 
     #[test]

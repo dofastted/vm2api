@@ -1,6 +1,6 @@
 import { createFileRoute } from '@tanstack/react-router'
 import { canOpenPath } from '@/config/nav'
-import { hasSession } from '@/lib/session'
+import { hasSession, sessionEpoch } from '@/lib/session'
 import { meQueryOptions } from '@/features/auth/queries'
 import { OverviewPage } from '@/features/overview'
 import { dashboardQueryOptions } from '@/features/overview/queries'
@@ -8,9 +8,11 @@ import { dashboardQueryOptions } from '@/features/overview/queries'
 export const Route = createFileRoute('/_authenticated/overview')({
   loader: ({ context }) => {
     if (!hasSession()) return
+    const epoch = sessionEpoch()
+    const isStale = () => !hasSession() || sessionEpoch() !== epoch
     const qc = context.queryClient
     const prefetch = (views?: readonly string[] | null) => {
-      if (!canOpenPath(views, '/overview')) return
+      if (isStale() || !canOpenPath(views, '/overview')) return
       void qc.ensureQueryData(dashboardQueryOptions()).catch(() => undefined)
     }
     const cachedMe = qc.getQueryData(meQueryOptions().queryKey)

@@ -690,6 +690,7 @@ export function RequestSizePane({
     .filter((value) => value < sliderMax)
     .concat(sliderMax)
   const exceedsCeiling = ceilingMib != null && configuredMib > ceilingMib
+  const ingressMib = Math.min(configuredMib, ceilingMib ?? configuredMib)
   return (
     <PaneSection
       icon={HardDrive}
@@ -729,6 +730,11 @@ export function RequestSizePane({
               {ceilingMib < 128 ? '（滑块已按进程上限封顶）' : ''}。
             </p>
           ) : null}
+          {ingressMib > 64 && (
+            <p className='text-xs text-muted-foreground'>
+              Claude CRAG 的 SHM 传输上限为 64 MiB。GPT 不受此限制。
+            </p>
+          )}
         </SliderSetting>
       </fieldset>
     </PaneSection>

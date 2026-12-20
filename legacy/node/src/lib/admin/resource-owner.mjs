@@ -161,14 +161,19 @@ export function ownerScopeFromRequest(req, usersRepo = null) {
 }
 
 /**
- * Slot an operator pinned with `x-kin-vm`. Only the master key may pin: a pinned call is the
+ * Match the Rust gateway's diagnostic pin precedence. Only the master key may pin: a pinned call is the
  * panel's own diagnostics (test chat, health monitor), which the scheduler serves outside key,
  * pool and owner scope. Any other caller's header is ignored.
  */
 export function pinnedVmIdFromRequest(req) {
-  const pin = String(req?.headers?.['x-kin-vm'] || '').trim()
-  if (!isValidVmId(pin)) return null
-  return req?.apiKeyKind === 'master' ? pin : null
+  if (req?.apiKeyKind !== 'master') return null
+  for (const name of ['x-kin-pin-vm', 'x-kin-vm-id', 'x-kin-vm', 'x-vm2api-pin-vm']) {
+    const pin = String(req.headers?.[name] || '')
+      .trim()
+      .replace(/^codex_vm:/, '')
+    if (isValidVmId(pin)) return pin
+  }
+  return null
 }
 
 export function vmMatchesOwnerScope(vm, scope = PLATFORM_SCOPE) {
