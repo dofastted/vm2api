@@ -250,6 +250,19 @@ fn codex_soft_quota_uses_snapshot_fraction_not_hardcoded_95() {
         excluded2[0].reason,
         scheduler_proto::ExcludeReason::QuotaExhausted
     );
+    assert_eq!(excluded2[0].detail, "quota_5h=81.0%>=80.0%(block=true)");
+
+    seed_node(
+        &nodes,
+        &node.node_key,
+        NodeTelemetryUpdate {
+            node_key: node.node_key.clone(),
+            quota_util_7d_pct: Some(100.0),
+            ..Default::default()
+        },
+    );
+    let (_, weekly) = filter_members(&snap, pool, &req, &nodes, 3_000);
+    assert_eq!(weekly[0].detail, "quota_7d=100.0%>=100.0%(block=true)");
 }
 
 #[test]
