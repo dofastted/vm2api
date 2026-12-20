@@ -276,6 +276,23 @@ pub struct EngineSchedulerPort {
 }
 
 impl SchedulerPort for EngineSchedulerPort {
+    fn unrest_codex(&self, id: &str, original: &JsObject) -> bool {
+        let vm = vm2_slot::json_bridge::to_serde(&JsValue::Object(original.clone()));
+        let result = self.engine.unrest_for_grant(
+            UnrestRequest {
+                node_key: format!("codex_vm:{id}").into(),
+                model_scope: None,
+                permanent_only: false,
+                clear_ban: false,
+                credential_replaced: false,
+            },
+            &vm2_schedcfg::codex::quota_grant(&vm),
+        );
+        if result.ok {
+            (self.on_resync)("slot_lifecycle_unrest");
+        }
+        result.ok
+    }
     fn unrest_node(&self, node_key: &str) {
         let _ = self.engine.unrest(UnrestRequest {
             node_key: NodeKey::from(node_key),

@@ -1717,7 +1717,7 @@ impl SchedulerPoolsRepo {
         if !gateway_store::codex_grant::claim_codex_grant(&tx, id, grant).await? {
             return Ok(false);
         }
-        let grant_json = serde_json::json!(grant).to_string();
+        let grant_json = serde_json::json!(grant.clone().for_slot(id)).to_string();
         let deleted=tx.execute("DELETE FROM scheduler_node_penalties WHERE node_type='codex_vm' AND node_id=$1 AND model_scope='*'
             AND COALESCE(codex_penalty->>'reason',reason)='quota_exhausted'
             AND COALESCE((codex_penalty->>'cooldown_until_ms')::bigint,cooldown_until_ms)=$2
@@ -1750,7 +1750,7 @@ impl SchedulerPoolsRepo {
                     &node_type,
                     &node_id,
                     &model_scope,
-                    &serde_json::json!(grant).to_string(),
+                    &serde_json::json!(grant.clone().for_slot(node_id)).to_string(),
                 ],
             )
             .await?;

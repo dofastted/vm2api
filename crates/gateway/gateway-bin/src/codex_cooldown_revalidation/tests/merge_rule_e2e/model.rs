@@ -210,6 +210,14 @@ async fn generated(
     let mixed_step = 1 + next(&mut schedule) % 25;
     let clear_step = 1 + next(&mut schedule) % 25;
     let upgrade_step = 1 + next(&mut schedule) % 25;
+    let mut binding = seed ^ 0x4722;
+    let [
+        pending_step,
+        guard_step,
+        recover_step,
+        schedule_step,
+        fallback_step,
+    ] = std::array::from_fn(|_| 1 + next(&mut binding) % 25);
     // Each list is a causal chain. Lists can be suspended at any edge. A lease
     // remains valid for settlement across replacements, its readings do not.
     let mut chains = vec![
@@ -240,6 +248,47 @@ async fn generated(
         *at += 1000 + next(&mut rng) % 500;
         let t = *at;
         clock.set(t);
+        if step == pending_step {
+            use round13::BindAt::*;
+            let at = match seed % 3 {
+                0 if db.is_some() => AfterBoth,
+                1 => BeforeSecondEnqueue,
+                _ => BeforeSecondStream,
+            };
+            let pct = 99 + (next(&mut binding) % 2) as u32;
+            eprintln!("model seed={seed} step={step} op=PendingMerge {at:?} pct={pct}");
+            round13::pending(db, creds, at, pct, true).await;
+        }
+        if let Some(pg) = db {
+            if step == guard_step {
+                use round13::GuardAt::*;
+                let (at, p, h) = match seed % 5 {
+                    1 => (Committed, true, true),
+                    2 => (Delayed, true, true),
+                    3 => (Restored, false, true),
+                    4 => (Restored, true, false),
+                    _ => (BindFirst, true, true),
+                };
+                eprintln!("model seed={seed} step={step} op=OnlyGuard p={p} h={h}");
+                round13::only_guard(pg, at, p, h).await;
+            }
+            if step == recover_step {
+                let replace_file = seed.is_multiple_of(2);
+                eprintln!("model seed={seed} step={step} op=Recover replace_file={replace_file}");
+                round13::recover(pg, replace_file).await;
+            }
+            if step == schedule_step {
+                let swap = next(&mut binding).is_multiple_of(2);
+                eprintln!("model seed={seed} step={step} op=Schedule swap={swap}");
+                round13::schedule(pg, swap).await;
+            }
+            if step == fallback_step {
+                let first =
+                    ["clear", "slot", "replace", "restore"][(next(&mut binding) % 4) as usize];
+                eprintln!("model seed={seed} step={step} op=MissingId first={first}");
+                round13::missing_id(pg, first, seed.is_multiple_of(2), true).await;
+            }
+        }
         if step == disk_step {
             eprintln!("model seed={seed} step={step} op=DiskBind");
             round12::disk_bind(db).await;

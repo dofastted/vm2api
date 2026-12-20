@@ -630,6 +630,12 @@ impl CodexSlotRuntimeRepo {
             .await?
             == 1;
         if accepted {
+            gateway_store::codex_grant::adopt_legacy_state(
+                &tx,
+                id,
+                &serde_json::json!(grant).to_string(),
+            )
+            .await?;
             // Windows accumulated before identity discovery belong to this same
             // generation. Tag them before a partial frame merges into the row.
             tx.execute(

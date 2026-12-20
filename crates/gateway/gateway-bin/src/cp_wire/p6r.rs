@@ -2943,6 +2943,13 @@ impl P6Runtime {
 
 #[async_trait]
 impl SlotSchedRuntime for P6Runtime {
+    fn owns_codex(&self, vm: &Value) -> bool {
+        self.engine
+            .config_snapshot()
+            .codex_grant(&format!("codex_vm:{}", s(vm, "id")))
+            == Some(vm2_schedcfg::codex::quota_grant(vm))
+    }
+
     async fn lock_codex_schedule(&self, id: &str) -> Option<tokio::sync::OwnedMutexGuard<()>> {
         self.codex_cred.lock_grant(id).await
     }

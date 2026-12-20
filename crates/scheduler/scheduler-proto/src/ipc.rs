@@ -627,6 +627,15 @@ pub struct CodexGrant {
     pub version: Option<u64>,
 }
 impl CodexGrant {
+    /// Older refresh writers used an empty key for a versioned, unidentified slot.
+    /// An entirely empty grant still means no ownership evidence.
+    pub fn for_slot(mut self, id: &str) -> Self {
+        if self.version.is_some() && self.account_key.is_empty() && !id.is_empty() {
+            self.account_key = format!("codex_vm:{id}").into();
+        }
+        self
+    }
+
     /// Only quota observations captured before a versioned slot learned its ID
     /// can follow that binding. Administrative writes still require equality.
     pub fn completes(&self, previous: &Self) -> bool {
