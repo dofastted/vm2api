@@ -56,6 +56,15 @@ pub enum ProxyIdLookup {
     Unavailable,
 }
 
+/// Terminal dispositions for one committed drain. Rejections retire stale
+/// grants, while duplicates and unmatched deletes require no further work.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrainOutcome {
+    pub written: usize,
+    pub rejected: usize,
+    pub no_op: usize,
+}
+
 /// Dual-engine persistence layer for scheduler sticky bindings, node penalties,
 /// reset watermarks, pricing settings, and cluster direct-link targets.
 pub struct SchedulerPersistenceStore {
@@ -147,9 +156,9 @@ impl SchedulerPersistenceStore {
         let mut legacy = BTreeMap::new();
         for p in &rows {
             if p.node_type == NodeType::CodexVm
-                && p.codex_grant.is_empty()
                 && let Some(grant) = grant_for(&p.node_key)
                 && !grant.is_empty()
+                && (p.codex_grant.account_key.is_empty() || grant.completes(&p.codex_grant))
             {
                 legacy.insert(p.node_id.to_string(), grant);
             }
@@ -160,15 +169,27 @@ impl SchedulerPersistenceStore {
             .await
             .map_err(|e| StoreError::Database(e.to_string()))?;
         let db_error = |e: tokio_postgres::Error| StoreError::Database(e.to_string());
-        let health = match client.query("SELECT DISTINCT node_id FROM scheduler_credential_health_states
-            WHERE node_type='codex_vm' AND codex_grant IS NULL AND NOT (axis='capacity' AND until_ms <= $1)", &[&(now_ms as i64)]).await {
+        let health = match client.query("SELECT DISTINCT node_id,codex_grant FROM scheduler_credential_health_states
+            WHERE node_type='codex_vm' AND (codex_grant IS NULL OR codex_grant::jsonb->>'account_key' IN ('','codex_vm:' || node_id))
+            AND NOT (axis='capacity' AND until_ms <= $1)", &[&(now_ms as i64)]).await {
             Ok(rows) => rows,
             Err(e) if is_pg_missing_table(&e) => Vec::new(),
             Err(e) => return Err(db_error(e)),
         };
         for row in &health {
             let id: String = row.get(0);
-            if let Some(grant) = grant_for(&format!("codex_vm:{id}")).filter(|g| !g.is_empty()) {
+            let previous = row
+                .get::<_, Option<String>>(1)
+                .map(|s| serde_json::from_str(&s))
+                .transpose()
+                .map_err(|_| StoreError::Database("invalid Codex health grant".into()))?;
+            if let Some(grant) = grant_for(&format!("codex_vm:{id}")).filter(|g| !g.is_empty())
+                && previous
+                    .as_ref()
+                    .is_none_or(|old: &scheduler_proto::CodexGrant| {
+                        old.account_key.is_empty() || grant.completes(old)
+                    })
+            {
                 legacy.insert(id, grant);
             }
         }
@@ -185,7 +206,7 @@ impl SchedulerPersistenceStore {
                 crate::codex_grant::adopt_legacy_state(
                     &tx,
                     &id,
-                    &serde_json::json!(grant).to_string(),
+                    &serde_json::json!(grant.for_slot(&id)).to_string(),
                 )
                 .await
                 .map_err(db_error)?;
@@ -421,6 +442,13 @@ impl SchedulerPersistenceStore {
     /// `penalty_deletes`, `sticky_reset_watermarks`, `daily_session_creations`,
     /// `credential_health_upserts`, `credential_health_deletes`) atomically to PostgreSQL 18.
     pub async fn persist_drain_batch(&self, batch: &DrainResponse) -> Result<usize, StoreError> {
+        Ok(self.persist_drain_outcome(batch).await?.written)
+    }
+
+    pub async fn persist_drain_outcome(
+        &self,
+        batch: &DrainResponse,
+    ) -> Result<DrainOutcome, StoreError> {
         let total = batch.sticky_upserts.len()
             + batch.sticky_deletes.len()
             + batch.penalty_upserts.len()
@@ -430,8 +458,11 @@ impl SchedulerPersistenceStore {
             + batch.credential_health_upserts.len()
             + batch.credential_health_deletes.len();
         if total == 0 {
-            return Ok(0);
+            return Ok(DrainOutcome::default());
         }
+
+        let mut written = 0_u64;
+        let mut rejected = 0;
 
         // Deduplicate by primary key (last-write-wins) to prevent PG SQLSTATE 21000 on UNNEST.
         let mut sticky_map: HashMap<
@@ -462,12 +493,13 @@ impl SchedulerPersistenceStore {
             };
             let mut normalized = p.clone();
             normalized.model_scope = CompactString::from(scope.as_str());
+            normalized.codex_grant = normalized.codex_grant.for_slot(&p.node_id);
             penalty_map.insert(
                 (
                     p.node_type,
                     p.node_id.to_string(),
                     scope,
-                    p.codex_grant.clone(),
+                    normalized.codex_grant.clone(),
                 ),
                 normalized,
             );
@@ -484,7 +516,12 @@ impl SchedulerPersistenceStore {
                 } else {
                     d.model_scope.to_string()
                 };
-                Some((nt.to_owned(), nid.to_owned(), scope, d.codex_grant.clone()))
+                Some((
+                    nt.to_owned(),
+                    nid.to_owned(),
+                    scope,
+                    d.codex_grant.clone().for_slot(nid),
+                ))
             })
             .collect();
 
@@ -504,6 +541,8 @@ impl SchedulerPersistenceStore {
         let daily_creations: Vec<DailySessionCreationDto> = daily_map.into_values().collect();
         let mut health_upsert_map = HashMap::with_capacity(batch.credential_health_upserts.len());
         for h in &batch.credential_health_upserts {
+            let mut h = h.clone();
+            h.codex_grant = h.codex_grant.for_slot(&h.node_id);
             health_upsert_map.insert(
                 (
                     h.node_type,
@@ -513,13 +552,15 @@ impl SchedulerPersistenceStore {
                     h.scope_id.to_string(),
                     h.codex_grant.clone(),
                 ),
-                h.clone(),
+                h,
             );
         }
         let mut health_upserts: Vec<PersistedCredentialHealthDto> =
             health_upsert_map.into_values().collect();
         let mut health_delete_map = HashMap::with_capacity(batch.credential_health_deletes.len());
         for d in &batch.credential_health_deletes {
+            let mut d = d.clone();
+            d.codex_grant = d.codex_grant.for_slot(&d.node_id);
             health_delete_map.insert(
                 (
                     d.node_type.as_str().to_owned(),
@@ -529,7 +570,7 @@ impl SchedulerPersistenceStore {
                     d.scope_id.to_string(),
                     d.codex_grant.clone(),
                 ),
-                d.clone(),
+                d,
             );
         }
         let mut health_deletes: Vec<CredentialHealthDeleteKeyDto> =
@@ -599,7 +640,7 @@ impl SchedulerPersistenceStore {
                         .map(|s| s.generation.max(1) as i64)
                         .collect();
 
-                    tx.execute(
+                    written += tx.execute(
                         "INSERT INTO scheduler_sticky_bindings (
                             scope_kind, pool_id, model_family, identity_id, node_type, node_id, machine_id,
                             stood_in, bound_at_ms, last_seen_ms, expires_at_ms, hits, generation
@@ -655,18 +696,19 @@ impl SchedulerPersistenceStore {
                         .iter()
                         .map(|d| d.identity_id.to_string())
                         .collect();
-                    tx.execute(
-                        "DELETE FROM scheduler_sticky_bindings AS t
+                    written += tx
+                        .execute(
+                            "DELETE FROM scheduler_sticky_bindings AS t
                          USING UNNEST($1::text[], $2::text[], $3::text[], $4::text[])
                            AS d(scope_kind, pool_id, model_family, identity_id)
                          WHERE t.scope_kind = d.scope_kind
                            AND t.pool_id = d.pool_id
                            AND t.model_family = d.model_family
                            AND t.identity_id = d.identity_id",
-                        &[&scope_kinds, &pool_ids, &model_families, &identity_ids],
-                    )
-                    .await
-                    .map_err(|e| StoreError::Database(e.to_string()))?;
+                            &[&scope_kinds, &pool_ids, &model_families, &identity_ids],
+                        )
+                        .await
+                        .map_err(|e| StoreError::Database(e.to_string()))?;
                 }
 
                 // Keep all identities until the slot lock is held. A stale key in one
@@ -701,6 +743,7 @@ impl SchedulerPersistenceStore {
                         .insert((grant.version, grant.account_key.clone()), grant.clone());
                 }
                 let mut accepted = HashMap::new();
+                let mut completed = HashMap::new();
                 for (id, candidates) in grants {
                     // A higher generation retires all older ones. For a tie, prefer
                     // the identified account on first claim. A held revision always
@@ -715,20 +758,45 @@ impl SchedulerPersistenceStore {
                             accepted.insert(id, grant);
                             break;
                         }
+                        // A batch containing only pre-bind observations may arrive
+                        // after the CAS. An exact owner in a mixed batch wins first.
+                        if let Some(version) = grant.version
+                            && scheduler_proto::codex_quota::quota_account(&grant.account_key).is_none()
+                            && let Some(row) = tx.query_opt(
+                                "SELECT grant_account FROM codex_slot_revision WHERE vm_id=$1
+                                 AND grant_version=$2::text::numeric AND grant_account IS NOT NULL FOR UPDATE",
+                                &[&id, &version.to_string()],
+                            ).await.map_err(|e| StoreError::Database(e.to_string()))?
+                        {
+                            let mut owner = grant.clone();
+                            owner.account_key = row.get::<_, String>(0).into();
+                            if owner.completes(&grant) {
+                                completed.insert(id.clone(), owner);
+                                accepted.insert(id, grant);
+                                break;
+                            }
+                        }
                     }
                 }
-                penalty_upserts.retain(|p| {
-                    p.node_type != NodeType::CodexVm
-                        || accepted.get(p.node_id.as_str()) == Some(&p.codex_grant)
+                let mut resolve = |id: &str, grant: &mut scheduler_proto::CodexGrant| {
+                    if accepted.get(id) != Some(grant) {
+                        rejected += 1;
+                        return false;
+                    }
+                    if let Some(owner) = completed.get(id) {
+                        grant.clone_from(owner);
+                    }
+                    true
+                };
+                penalty_upserts.retain_mut(|p| {
+                    p.node_type != NodeType::CodexVm || resolve(&p.node_id, &mut p.codex_grant)
                 });
-                penalty_deletes.retain(|d| d.0 != "codex_vm" || accepted.get(&d.1) == Some(&d.3));
-                health_upserts.retain(|h| {
-                    h.node_type != NodeType::CodexVm
-                        || accepted.get(h.node_id.as_str()) == Some(&h.codex_grant)
+                penalty_deletes.retain_mut(|d| d.0 != "codex_vm" || resolve(&d.1, &mut d.3));
+                health_upserts.retain_mut(|h| {
+                    h.node_type != NodeType::CodexVm || resolve(&h.node_id, &mut h.codex_grant)
                 });
-                health_deletes.retain(|h| {
-                    h.node_type != NodeType::CodexVm
-                        || accepted.get(h.node_id.as_str()) == Some(&h.codex_grant)
+                health_deletes.retain_mut(|h| {
+                    h.node_type != NodeType::CodexVm || resolve(&h.node_id, &mut h.codex_grant)
                 });
                 if !penalty_upserts.is_empty() {
                     let node_types: Vec<String> = penalty_upserts
@@ -788,7 +856,7 @@ impl SchedulerPersistenceStore {
                         .map_err(|_| {
                             StoreError::Database("cannot encode Codex penalty grant".into())
                         })?;
-                    tx.execute(
+                    written += tx.execute(
                         "INSERT INTO scheduler_node_penalties (
                             node_type, node_id, model_scope, reason, cooldown_until_ms, ladder_step, updated_at,codex_grant,codex_penalty
                          )
@@ -829,7 +897,7 @@ impl SchedulerPersistenceStore {
                         .iter()
                         .map(|d| serde_json::json!(d.3).to_string())
                         .collect();
-                    tx.execute(
+                    written += tx.execute(
                         "DELETE FROM scheduler_node_penalties AS t
                          USING UNNEST($1::text[], $2::text[], $3::text[], $4::text[])
                            AS d(node_type, node_id, model_scope, grant_json)
@@ -858,7 +926,7 @@ impl SchedulerPersistenceStore {
                     let existing = parse_and_filter_watermarks(existing_val.as_ref(), now_ms);
                     let merged = merge_reset_watermarks(&existing, &watermarks, now_ms);
                     let encoded = serde_json::to_string(&merged)?;
-                    tx.execute(
+                    written += tx.execute(
                         "INSERT INTO settings (key, value, updated_at) VALUES ($1, $2, $3)
                          ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at",
                         &[&RESET_WATERMARKS_SETTING_KEY, &encoded, &now_iso],
@@ -901,7 +969,7 @@ impl SchedulerPersistenceStore {
                             .iter()
                             .map(|d| d.created_at_ms as i64)
                             .collect();
-                        tx.execute(
+                        written += tx.execute(
                             "INSERT INTO vm_daily_session_creations (
                                 platform, account_key, day_key, session_id, vm_id, created_at
                              )
@@ -1003,7 +1071,7 @@ impl SchedulerPersistenceStore {
                                 .map_err(|_| {
                                     StoreError::Database("cannot encode Codex health grant".into())
                                 })?;
-                            tx.execute(
+                            written += tx.execute(
                                 "INSERT INTO scheduler_credential_health_states (
                                     node_type, node_id, axis, scope_kind, scope_id, channel, code,
                                     source, observed_at_ms, until_ms, confirm_deadline_ms, history_json, updated_at, codex_grant
@@ -1066,7 +1134,7 @@ impl SchedulerPersistenceStore {
                                 .iter()
                                 .map(|h| serde_json::json!(h.codex_grant).to_string())
                                 .collect();
-                            tx.execute(
+                            written += tx.execute(
                                 "DELETE FROM scheduler_credential_health_states AS t
                                  USING UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[])
                                    AS d(node_type, node_id, axis, scope_kind, scope_id, grant_json)
@@ -1090,10 +1158,18 @@ impl SchedulerPersistenceStore {
                     }
                 }
 
+                let written = written as usize;
+                let no_op = total.checked_sub(written + rejected).ok_or_else(|| {
+                    StoreError::Database("drain affected more rows than submitted".into())
+                })?;
                 tx.commit()
                     .await
                     .map_err(|e| StoreError::Database(e.to_string()))?;
-                Ok(total)
+                Ok(DrainOutcome {
+                    written,
+                    rejected,
+                    no_op,
+                })
             }
         }
     }

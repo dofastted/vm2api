@@ -45,6 +45,7 @@ pub struct ObserveOutcome {
 pub struct CredentialHealthTracker {
     codex_locks: [Mutex<()>; 32],
     grants: DashMap<NodeKey, CodexGrant>,
+    inherited: dashmap::DashSet<NodeKey>,
     states: DashMap<NodeKey, HealthState>,
     persisted_keys: DashMap<NodeKey, HashSet<PersistedSlotKey>>,
     breaker: Mutex<FleetBreaker>,
@@ -69,13 +70,16 @@ impl CredentialHealthTracker {
     }
 
     pub(crate) fn bind_codex(&self, key: &NodeKey, grant: &CodexGrant) {
-        if self
-            .grants
-            .get(key)
-            .is_some_and(|held| held.value() == grant)
+        if let Some(mut held) = self.grants.get_mut(key)
+            && grant.accepts_quota(&held)
         {
+            if grant.completes(&held) && self.persisted_keys.contains_key(key) {
+                self.inherited.insert(key.clone());
+            }
+            held.clone_from(grant);
             return;
         }
+        self.inherited.remove(key);
         self.states.remove(key);
         self.persisted_keys.remove(key);
         self.grants.insert(key.clone(), grant.clone());
@@ -805,6 +809,7 @@ impl CredentialHealthTracker {
                 delta_ring,
                 now_ms,
                 true,
+                |_| true,
             );
             self.states.insert(node_key.clone(), tr.state);
         }
@@ -839,6 +844,7 @@ impl CredentialHealthTracker {
                 delta_ring,
                 now_ms,
                 true,
+                |_| true,
             );
             self.states.insert(node_key.clone(), tr.state);
         }
@@ -888,8 +894,23 @@ impl CredentialHealthTracker {
             dashmap::mapref::entry::Entry::Occupied(e) => e.get().clone(),
             dashmap::mapref::entry::Entry::Vacant(_) => HealthState::new(channel),
         };
+        // Binding transports existing restrictions. Only evidence from the
+        // identified account should be emitted as a new observation. A second
+        // revocation confirms the inherited terminal state without clearing it
+        // or counting a second incident against the fleet breaker.
+        let inherited = node_type == NodeType::CodexVm && self.inherited.contains(node_key);
+        let confirmed = inherited
+            && observation
+                .signals
+                .iter()
+                .any(|s| s.code == ReasonCode::CredentialRevoked)
+            && export_long_lived_slots(&prev, now_ms).iter().any(|s| {
+                s.code == ReasonCode::CredentialRevoked
+                    && s.observed_at_ms <= observation.observed_at_ms
+                    && observation.observed_at_ms <= now_ms
+            });
         let tr = apply(prev, observation, now_ms);
-        let accepted = tr.events.len();
+        let accepted = tr.events.len().max(usize::from(confirmed));
         let entered_quarantine = tr.events.iter().any(|ev| {
             matches!(
                 ev.evidence.code,
@@ -923,6 +944,9 @@ impl CredentialHealthTracker {
         }
         let v = verdict(&tr.state, now_ms);
         if let Some((_, node_id)) = Self::infer_node_type_and_id(node_key.as_str()) {
+            if inherited && accepted > 0 {
+                self.inherited.remove(node_key);
+            }
             self.sync_persisted_slots(
                 node_type,
                 node_key,
@@ -931,6 +955,14 @@ impl CredentialHealthTracker {
                 delta_ring,
                 now_ms,
                 accepted > 0,
+                |slot| {
+                    !inherited
+                        || (confirmed && slot.code == ReasonCode::CredentialRevoked)
+                        || tr
+                            .events
+                            .iter()
+                            .any(|e| e.axis == slot.axis && e.scope == slot.scope)
+                },
             );
         }
         entry.insert(tr.state);
@@ -948,6 +980,7 @@ impl CredentialHealthTracker {
         node_id: &str,
         delta_ring: &DirtyDeltaRing,
     ) {
+        self.inherited.remove(node_key);
         if let Some((_, prev_keys)) = self.persisted_keys.remove(node_key) {
             for (axis, scope_kind, scope_id) in prev_keys {
                 delta_ring.record_credential_health_delete(CredentialHealthDeleteKeyDto {
@@ -973,12 +1006,16 @@ impl CredentialHealthTracker {
         delta_ring: &DirtyDeltaRing,
         now_ms: u64,
         emit_upserts: bool,
+        observed: impl Fn(&PersistedHealthSlot) -> bool,
     ) {
         let slots = export_long_lived_slots(state, now_ms);
         let mut next_keys = HashSet::with_capacity(slots.len());
         let mut next_dtos = Vec::with_capacity(slots.len());
         for s in &slots {
             next_keys.insert(slot_key(s));
+            if !observed(s) {
+                continue;
+            }
             next_dtos.push(slot_to_dto(
                 node_type,
                 node_key,

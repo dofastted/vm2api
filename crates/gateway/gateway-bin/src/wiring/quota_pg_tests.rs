@@ -2,6 +2,14 @@ use super::*;
 use gateway_store::{DbBackend, StoreConfig};
 use vm2_store::repos::codex_slot_runtime::CodexSlotRuntimeRecord;
 
+pub(crate) fn enqueue(
+    engine: &SchedulerEngine,
+    pending: &mut HashMap<String, CodexRuntimePersistEvent>,
+    frame: CodexRuntimePersistEvent,
+) {
+    queue_codex_event(engine, pending, frame);
+}
+
 pub(crate) async fn flush_test_frames(
     engine: &SchedulerEngine,
     store: Option<&vm2_store::Store>,
@@ -17,6 +25,15 @@ pub(crate) async fn flush_test_frames(
     while let Some(frame) = rx.recv().await {
         queue_codex_event(engine, &mut pending, frame);
     }
+    flush_pending(engine, store, row, pending).await;
+}
+
+pub(crate) async fn flush_pending(
+    engine: &SchedulerEngine,
+    store: Option<&vm2_store::Store>,
+    row: &mut Option<CodexSlotRuntimeRecord>,
+    mut pending: HashMap<String, CodexRuntimePersistEvent>,
+) {
     if let Some(store) = store {
         flush_codex_runtime_batch(
             engine,

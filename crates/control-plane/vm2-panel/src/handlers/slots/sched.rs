@@ -40,6 +40,7 @@ use vm2_slot::vm_file::Patch;
 #[async_trait]
 pub trait SlotSchedRuntime: Send + Sync {
     async fn lock_codex_schedule(&self, id: &str) -> Option<tokio::sync::OwnedMutexGuard<()>>;
+    fn owns_codex(&self, vm: &Value) -> bool;
     fn unrest_codex(&self, vm: &Value, clear_ban: bool) -> bool;
     /// `schedulerRuntime.unrestNode(formatNodeKey('claude_vm', id))`.
     async fn unrest_node(&self, vm_id: &str);
@@ -168,6 +169,10 @@ pub async fn schedulable(
             let cur = obj_value(&current);
             let is_codex = super::summary::is_codex_vm_val(&cur);
             let _guard = lock_schedule(rt.as_deref(), &id2, is_codex).await;
+            if is_codex && on && (cur["id"].as_str() != Some(id2.as_str())
+                || rt.as_ref().is_some_and(|r| !r.owns_codex(&cur))) {
+                return changed_grant();
+            }
             let refresh_err = if is_codex {
                 or(&[
                     cur.get("refresh_error"),
@@ -197,8 +202,10 @@ pub async fn schedulable(
             };
             let now = now_ms(&lc2);
             let mut cancelled: Option<JsObject> = None;
+            let mut before = None;
             let saved = lc2.deps.store.patch(&id2, |vm| {
                 if is_codex && !same_grant(&cur, vm) { return Patch::Skip; }
+                if is_codex && on { before = Some(vm.clone()); }
                 migrate_schedule_record(vm);
                 let pending = vm2_slot::lifecycle::pending_auto_stop(vm);
                 apply_schedule_off(vm, !on, reason.as_deref(), now, true);
@@ -212,16 +219,33 @@ pub async fn schedulable(
             };
             if is_codex && !same_grant(&cur, &saved) { return changed_grant(); }
             let summary = summarize_vm(&obj_value(&saved), now as f64);
+            let clear_ban = body.get("clear_ban").and_then(Value::as_bool).unwrap_or(false);
+            let healthy = summary.get("schedulable") != Some(&Value::Bool(false));
+            if let Some(original) = before && healthy && rt.as_ref().is_some_and(|r| !r.unrest_codex(&cur, clear_ban)) {
+                // Topology can advance independently of the refresh mutex. Undo
+                // only fields still carrying our values, never a replacement.
+                let undo = lc2.deps.store.update(&id2, |vm| {
+                    if !same_grant(&cur, vm) { return false; }
+                    for key in original.keys().chain(saved.keys()) {
+                        if vm.get(key) == saved.get(key) && saved.get(key) != original.get(key) {
+                            if let Some(value) = original.get(key) {
+                                vm.set(key, value.clone());
+                            } else {
+                                vm.remove(key);
+                            }
+                        }
+                    }
+                    true
+                });
+                if undo.is_err() { return crate::response::internal_error(); }
+                return changed_grant();
+            }
             if let (Some(p), Some(r)) = (&cancelled, rt.as_ref()) {
                 r.lifecycle_event("record_event", auto_close_event(&saved, &id2, p, "schedule_reopened", &actor));
             }
-            let clear_ban = body.get("clear_ban").and_then(Value::as_bool).unwrap_or(false);
-            let healthy = summary.get("schedulable") != Some(&Value::Bool(false));
             if let Some(r) = rt.as_ref() {
                 if on && healthy {
-                    if is_codex {
-                        if !r.unrest_codex(&cur, clear_ban) { return changed_grant(); }
-                    } else {
+                    if !is_codex {
                         r.unrest_node_with_options(&id2, clear_ban).await;
                     }
                 } else {

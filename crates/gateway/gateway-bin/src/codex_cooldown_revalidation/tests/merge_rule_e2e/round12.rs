@@ -149,7 +149,11 @@ async fn audit_disk_4720() {
     disk_bind(None).await;
 }
 
-fn exhaust(guard: gateway_upstream::lease_guard::LeaseGuard, class: ErrorClass, scoped: bool) {
+pub(super) fn exhaust(
+    guard: gateway_upstream::lease_guard::LeaseGuard,
+    class: ErrorClass,
+    scoped: bool,
+) {
     guard.release_failure(
         ReleaseOutcome::Error,
         FailureReport {
@@ -164,7 +168,7 @@ fn exhaust(guard: gateway_upstream::lease_guard::LeaseGuard, class: ErrorClass, 
     );
 }
 
-fn observe_revocation(engine: &SchedulerEngine, vm: &Value) {
+pub(super) fn observe_revocation(engine: &SchedulerEngine, vm: &Value) {
     assert_eq!(
         engine
             .observe_health(scheduler_proto::HealthObserveRequest {
@@ -243,7 +247,10 @@ pub(super) async fn mixed_batch(
     let mut lost = 0;
     for _ in 0..repeats {
         pg.db().write().await.unwrap().batch_execute("DELETE FROM scheduler_node_penalties WHERE node_id='vm-test'; DELETE FROM scheduler_credential_health_states WHERE node_id='vm-test'").await.unwrap();
-        store.persist_drain_batch(&batch).await.unwrap();
+        assert_eq!(
+            store.persist_drain_batch(&batch).await.unwrap(),
+            1 + usize::from(first.is_some())
+        );
         let penalties = store.load_active_node_penalties(t + 3).await.unwrap();
         let health = store.load_credential_health_states(t + 3).await.unwrap();
         let cold = boot_standby(&disk, None, t + 3).0;
@@ -285,11 +292,13 @@ async fn audit_exhausted_4720() {
     mixed_batch(None, Some(ErrorClass::QuotaExhausted), 32).await;
 }
 
-struct ClearRuntime {
-    engine: Arc<SchedulerEngine>,
-    pg: vm2_store::Store,
-    entered: tokio::sync::Notify,
-    resume: tokio::sync::Notify,
+pub(super) struct ClearRuntime {
+    pub(super) engine: Arc<SchedulerEngine>,
+    pub(super) pg: vm2_store::Store,
+    pub(super) entered: tokio::sync::Notify,
+    pub(super) resume: tokio::sync::Notify,
+    pub(super) pause_schedule: bool,
+    pub(super) advance_after_check: bool,
 }
 
 fn unrest_request(clear_ban: bool) -> scheduler_proto::UnrestRequest {
@@ -304,7 +313,19 @@ fn unrest_request(clear_ban: bool) -> scheduler_proto::UnrestRequest {
 
 #[async_trait::async_trait]
 impl vm2_panel::handlers::slots::sched::SlotSchedRuntime for ClearRuntime {
+    fn owns_codex(&self, vm: &Value) -> bool {
+        let matches = self.engine.config_snapshot().codex_grant(NODE_KEY) == Some(quota_grant(vm));
+        if self.advance_after_check {
+            assert!(matches);
+            rotate(&self.engine, &versioned("fake-c", 3), None, CLOCK_T0 + 2);
+        }
+        matches
+    }
     async fn lock_codex_schedule(&self, _: &str) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        if self.pause_schedule {
+            self.entered.notify_one();
+            self.resume.notified().await;
+        }
         None
     }
     fn unrest_codex(&self, vm: &Value, clear_ban: bool) -> bool {
@@ -381,6 +402,8 @@ pub(super) async fn stale_clear(db: Option<&vm2_store::Store>, clear_ban: bool, 
     replace(&pg, &a).await;
     let (engine, clock) = boot_standby(&a, None, t);
     let rt = ClearRuntime {
+        pause_schedule: false,
+        advance_after_check: false,
         engine: engine.clone(),
         pg: pg.clone(),
         entered: Default::default(),
@@ -459,7 +482,7 @@ async fn audit_clear4720_default() {
     stale_clear(None, false, false).await;
 }
 
-const OLD_BAN: &str = "INSERT INTO scheduler_node_penalties(node_type,node_id,model_scope,reason,cooldown_until_ms,ladder_step,updated_at)
+pub(super) const OLD_BAN: &str = "INSERT INTO scheduler_node_penalties(node_type,node_id,model_scope,reason,cooldown_until_ms,ladder_step,updated_at)
     VALUES ('codex_vm','vm-test','*','permanent_ban',4611686018427387903,0,'2026-12-20T00:00:00Z')";
 
 pub(super) async fn upgrade_health(db: Option<&vm2_store::Store>) {
