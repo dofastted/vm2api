@@ -24,9 +24,13 @@ import {
   trackedGeminiMutationOptions,
 } from '@/features/import/gemini-operations'
 import { dashboardQueryOptions } from '@/features/overview/queries'
-import { vmQueryOptions, vmsListQueryOptions } from '@/features/vm/queries'
+import {
+  vmQueryOptions,
+  vmsListQueryOptions,
+  slotAccount,
+} from '@/features/vm/queries'
 import { vmConfirmClass } from '@/features/vm/vm-confirm-dialog'
-import { slotAccount, useVmWrite } from './use-vm-write'
+import { useVmWrite } from './use-vm-write'
 import { VmDialog } from './vm-dialog'
 import { VmDialogActions } from './vm-dialog-actions'
 

@@ -78,7 +78,7 @@ export default defineConfig({
             },
             {
               name: 'shared-vm-ui',
-              test: /[\\/]src[\\/](?:components[\\/]ui[\\/]progress\.tsx|features[\\/]pools[\\/]pool-badges\.tsx|features[\\/]vm[\\/](?:gemini-slot\.ts|(?:vm-dialog-actions|vm-confirm-dialog|pending-vm-write)\.tsx))$/,
+              test: /[\\/]src[\\/](?:components[\\/]ui[\\/]progress\.tsx|features[\\/]pools[\\/]pool-badges\.tsx|features[\\/]vm[\\/](?:(?:gemini-slot|vm-action-permissions)\.ts|(?:vm-dialog-actions|vm-confirm-dialog|pending-vm-write)\.tsx))$/,
               includeDependenciesRecursively: false,
               priority: 5,
             },

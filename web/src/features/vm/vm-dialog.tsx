@@ -48,6 +48,7 @@ export function VmDialog({
   blocked,
   wide,
   expanded,
+  trackWrites,
 }: Omit<VmDialogProps, 'vm'> &
   (
     { vm: Vm; description?: never } | { vm?: undefined; description: ReactNode }
@@ -62,11 +63,13 @@ export function VmDialog({
     blocked?: boolean
     wide?: boolean
     expanded?: boolean
+    trackWrites?: boolean
   }) {
   const [actions, setActions] = useState<HTMLDivElement | null>(null)
   const [submitting, setPending] = useState(false)
   const writes = useContext(VmWritesContext)
-  const pending = submitting || Boolean(vm && writes.includes(vm.id))
+  const pending =
+    submitting || Boolean(trackWrites && vm && writes.includes(vm.id))
   const content = useRef<HTMLDivElement>(null)
   const close = useRef<HTMLButtonElement>(null)
   const attachContent = useCallback((dialog: HTMLDivElement | null) => {

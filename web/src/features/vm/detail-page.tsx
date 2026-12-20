@@ -7,8 +7,6 @@ import {
 } from '@tanstack/react-query'
 import { Link, useNavigate, useParams } from '@tanstack/react-router'
 import type {
-  ActiveUsageQueryResult,
-  ActiveUsageRetainedWindow,
   Vm,
   VmKernelSnapshot,
   VmProxySnap,
@@ -123,10 +121,7 @@ import {
 } from '@/features/proxies/proxy-sort'
 import { proxiesQueryOptions } from '@/features/proxies/queries'
 import { usersQueryOptions } from '@/features/users/queries'
-import {
-  describeActiveUsageOutcome,
-  formatQuotaRatioPct,
-} from '@/features/vm/active-usage-model'
+import { formatQuotaRatioPct } from '@/features/vm/active-usage-model'
 import { ActiveVmBadge } from '@/features/vm/active-vm-badge'
 import { AllowedModelsCard } from '@/features/vm/allowed-models-card'
 import { AuthSchemeEditor } from '@/features/vm/auth-scheme-editor'
@@ -166,6 +161,7 @@ import { probeOutcome, type ProbeCheck } from '@/features/vm/probe-status'
 import { proxyHealthOf } from '@/features/vm/proxy-health'
 import {
   vmQueryOptions,
+  slotAccount,
   vmSeedQueryOptions,
   vmSeedUploadLogQueryOptions,
   vmsListQueryOptions,
@@ -179,7 +175,8 @@ import { resolveOwnerUsername, vmOriginLabel } from '@/features/vm/vm-owner'
 import { pickBindTarget, useVmPerms } from '@/features/vm/vm-perms'
 import { vmWindows } from '@/features/vm/vm-rack-model'
 import { VmSchedulingBlock } from '@/features/vm/vm-scheduling'
-import { useVmWrite } from './use-vm-write'
+import { useActiveUsage } from './use-active-usage'
+import { useVmWrite, useBoundConfirm } from './use-vm-write'
 import {
   batchActionPermissions,
   canRecoverVm,
@@ -277,16 +274,12 @@ export function VmDetailBody({
   const [seedDebug, setSeedDebug] = useState(false)
   const [bindId, setBindId] = useState('')
   const [confirmDel, setConfirmDel] = useState(false)
-  const [confirmReset, setConfirmReset] = useState(false)
   const [resetMode, setResetMode] = useState<'keep' | 'traits'>('keep')
   const [resetInput, setResetInput] = useState('')
   const [confirmStop, setConfirmStop] = useState(false)
   const [confirmPauseSched, setConfirmPauseSched] = useState(false)
   const [confirmClearRestriction, setConfirmClearRestriction] = useState(false)
-  const [forceReconcileOpen, setForceReconcileOpen] = useState(false)
-  const [retainedWindows, setRetainedWindows] = useState<
-    ActiveUsageRetainedWindow[]
-  >([])
+  const refreshTrigger = useRef<HTMLButtonElement>(null)
   const [sessionTest, setSessionTest] = useState<SessionTestRecord | null>(null)
 
   const returnFocusRef = useRef<HTMLElement | null>(null)
@@ -441,44 +434,15 @@ export function VmDetailBody({
       },
     })
 
-  const refreshClaudeQuota = useMutation({
-    mutationFn: (forceReconcile: boolean) =>
-      api<ActiveUsageQueryResult>(
-        `/api/panel/vms/${encodeURIComponent(id)}/usage/query`,
-        {
-          method: 'POST',
-          ...(forceReconcile
-            ? { body: JSON.stringify({ force_reconcile: true }) }
-            : {}),
-          signal: AbortSignal.timeout(75_000),
-        }
-      ),
-    onSuccess: async (res, forceReconcile) => {
-      await refreshAll()
-      const outcome = describeActiveUsageOutcome(res, Boolean(forceReconcile))
-      if (outcome.kind === 'reconciled') {
-        setForceReconcileOpen(false)
-        setRetainedWindows([])
-        toast.success(outcome.message)
-        return
-      }
-      setForceReconcileOpen(false)
-      if (outcome.canForceReconcile && res) {
-        setRetainedWindows(outcome.retainedWindows)
-        toast.warning(outcome.message, {
-          action: {
-            label: '按官方校准',
-            onClick: () => setForceReconcileOpen(true),
-          },
-        })
-        return
-      }
-      toast.warning(outcome.message)
-    },
-    onError: (error: Error) => toast.error(error.message),
-  })
+  const {
+    query: refreshClaudeQuota,
+    submit: refreshUsage,
+    retainedWindows,
+    confirmOpen: forceReconcileOpen,
+    setConfirmOpen: setForceReconcileOpen,
+  } = useActiveUsage(vm, refreshAll)
 
-  const refreshCodexQuota = useMutation({
+  const refreshCodexQuota = useVmWrite(id, '刷新 GPT 额度', {
     mutationFn: () =>
       api<OpenaiQuotaPayload>(
         `/api/panel/vms/${encodeURIComponent(id)}/openai-quota/refresh`,
@@ -595,6 +559,10 @@ export function VmDetailBody({
     onError: (error: Error) => toast.error(error.message),
   })
 
+  const [confirmReset, setConfirmReset] = useBoundConfirm(
+    slotAccount(vm),
+    resetVm.isPending
+  )
   const pool = proxies.data?.proxies || []
   const boundId = String(proxy.id || vm.proxy_id || '')
   const free = proxiesForVmBind(pool, id, 5, vm.node_id ?? null)
@@ -714,7 +682,11 @@ export function VmDetailBody({
   }, [vm, w7Pct])
 
   const submitReset = () =>
-    !resetVm.isPending && resetInput.trim() === id && resetVm.mutate(resetMode)
+    confirmReset &&
+    perms.admin &&
+    !resetVm.isPending &&
+    resetInput.trim() === id &&
+    resetVm.mutate(resetMode)
 
   const canUseClaudeResetCards =
     !gpt &&
@@ -895,12 +867,11 @@ export function VmDetailBody({
                   size='sm'
                   variant='outline'
                   className='flex-1 sm:flex-initial'
+                  ref={refreshTrigger}
                   loading={quotaRefreshing}
                   disabled={!vm.has_token}
                   onClick={() =>
-                    gpt
-                      ? refreshCodexQuota.mutate()
-                      : refreshClaudeQuota.mutate(false)
+                    gpt ? refreshCodexQuota.mutate() : refreshUsage()
                   }
                 >
                   <RefreshCw className='size-4' aria-hidden='true' />
@@ -1628,6 +1599,7 @@ export function VmDetailBody({
 
         {/* 统计弹窗 & 更多弹窗（常驻 Dialog 外壳以便关闭时平滑还原焦点） */}
         <VmDialog
+          trackWrites
           vm={vm}
           open={modal === 'stats'}
           expanded
@@ -1791,7 +1763,14 @@ export function VmDetailBody({
         />
 
         <ConfirmDialog
-          open={forceReconcileOpen}
+          open={
+            forceReconcileOpen &&
+            !gpt &&
+            canRefreshQuota &&
+            !claudeQuotaUnsupported
+          }
+          returnFocusRef={refreshTrigger}
+          disabled={!vm.has_token || quotaRefreshing}
           onOpenChange={(open) => {
             if (!open && refreshClaudeQuota.isPending) return
             setForceReconcileOpen(open)
@@ -1812,7 +1791,7 @@ export function VmDetailBody({
           confirmText='确认校准'
           destructive
           isLoading={refreshClaudeQuota.isPending}
-          handleConfirm={() => refreshClaudeQuota.mutate(true)}
+          handleConfirm={() => refreshUsage(true)}
         />
 
         {confirmDel && perms.remove && (

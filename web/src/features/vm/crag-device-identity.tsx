@@ -131,8 +131,8 @@ export function CragDeviceIdentity({
         variant='ghost'
         disabled={busy}
         onClick={() => {
-          onStart?.()
-          if (!slotDialog) clear()
+          if (slotDialog) onStart?.()
+          else clear()
           setClaiming(true)
         }}
       >
@@ -141,10 +141,11 @@ export function CragDeviceIdentity({
       {retirable ? (
         <Button
           type='button'
-          variant='destructive-outline'
+          variant={slotDialog ? 'destructive-outline' : 'ghost'}
+          className={slotDialog ? undefined : 'text-destructive'}
           disabled={busy}
           onClick={() => {
-            onStart?.()
+            if (slotDialog) onStart?.()
             setConfirming(true)
           }}
         >
@@ -154,7 +155,7 @@ export function CragDeviceIdentity({
       <ConfirmDialog
         open={claiming}
         destructive={slotDialog}
-        className='wrap-anywhere'
+        className={slotDialog ? 'wrap-anywhere' : undefined}
         onOpenChange={(open) => {
           if (!open && !busy) setClaiming(false)
         }}
@@ -164,7 +165,7 @@ export function CragDeviceIdentity({
         disabled={!canSubmitMigration}
         title='从其他设备迁移订阅'
         handleConfirm={async () => {
-          if (!canSubmitMigration || busy) return
+          if (!canSubmitMigration || (slotDialog && busy)) return
           if (!slotDialog) setClaiming(false)
           const result =
             useHostMode && onMigrateHost
@@ -183,9 +184,9 @@ export function CragDeviceIdentity({
                 <Button
                   type='button'
                   size='sm'
-                  variant='outline'
-                  aria-pressed={useHostMode}
-                  disabled={busy}
+                  variant={!slotDialog && useHostMode ? 'default' : 'outline'}
+                  aria-pressed={slotDialog ? useHostMode : undefined}
+                  disabled={slotDialog && busy}
                   onClick={() => setMigrateMode('host')}
                 >
                   按原宿主机 ID 整机迁移
@@ -193,9 +194,9 @@ export function CragDeviceIdentity({
                 <Button
                   type='button'
                   size='sm'
-                  variant='outline'
-                  aria-pressed={!useHostMode}
-                  disabled={busy}
+                  variant={!slotDialog && !useHostMode ? 'default' : 'outline'}
+                  aria-pressed={slotDialog ? !useHostMode : undefined}
+                  disabled={slotDialog && busy}
                   onClick={() => setMigrateMode('order')}
                 >
                   按单个订单号迁入
@@ -231,7 +232,7 @@ export function CragDeviceIdentity({
         {useHostMode ? (
           <div className='space-y-2'>
             <Input
-              disabled={busy}
+              disabled={slotDialog && busy}
               value={fromHostId}
               onChange={(event) => setFromHostId(event.target.value)}
               placeholder='原宿主机 ID（64 位十六进制）或设备 UUID'
@@ -240,7 +241,7 @@ export function CragDeviceIdentity({
               aria-label='原宿主机 ID'
             />
             <Input
-              disabled={busy}
+              disabled={slotDialog && busy}
               value={migrateProof}
               onChange={(event) => setMigrateProof(event.target.value)}
               placeholder='归属验证：原宿主机任一订单号或 CRAGR1 兑换码'
@@ -251,7 +252,7 @@ export function CragDeviceIdentity({
           </div>
         ) : (
           <Input
-            disabled={busy}
+            disabled={slotDialog && busy}
             value={orderId}
             onChange={(event) => setOrderId(event.target.value)}
             placeholder='订单号，例如 3f8a1c2e-...'
@@ -262,8 +263,8 @@ export function CragDeviceIdentity({
         )}
       </ConfirmDialog>
       <ConfirmDialog
-        open={confirming && retirable}
-        className='wrap-anywhere'
+        open={confirming && (!slotDialog || retirable)}
+        className={slotDialog ? 'wrap-anywhere' : undefined}
         onOpenChange={setConfirming}
         title='注销本机订阅？'
         destructive
@@ -271,9 +272,12 @@ export function CragDeviceIdentity({
         cancelBtnText='取消'
         confirmText='注销'
         handleConfirm={async () => {
-          if (!retirable || busy) return
-          if (!slotDialog) setConfirming(false)
-          if (await onUnbind()) setConfirming(false)
+          if (!slotDialog) {
+            setConfirming(false)
+            onUnbind()
+            return
+          }
+          if (retirable && !busy && (await onUnbind())) setConfirming(false)
         }}
         desc={
           <div className='space-y-2 text-sm'>

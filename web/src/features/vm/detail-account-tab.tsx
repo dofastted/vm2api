@@ -280,8 +280,8 @@ export function VmAccountTab(props: VmAccountTabProps) {
                     onCommitted={onCredentialCommitted}
                   />
                 )}
-                {gpt ? null : <CredentialEditorButton vmId={id} />}
-                <VmPackageButton vmId={id} />
+                {gpt ? null : <CredentialEditorButton vm={vm} vmId={id} />}
+                <VmPackageButton vm={vm} vmId={id} />
                 {perms.credential ? (
                   <Tooltip>
                     <TooltipTrigger asChild>

@@ -11,10 +11,12 @@ export function VmWriteGuard({ children }: { children: ReactNode }) {
     select: (m) =>
       typeof m.meta?.vmWrite === 'function'
         ? String(m.meta.vmWrite(m.state.variables))
-        : String(m.meta?.vmWrite),
+        : m.meta?.vmWrite === true
+          ? null
+          : String(m.meta?.vmWrite),
   })
   return (
-    <VmWritesContext.Provider value={pending}>
+    <VmWritesContext.Provider value={pending.filter((id) => id !== null)}>
       {pending.length > 0 && <BlockNavigation />}
       {children}
     </VmWritesContext.Provider>

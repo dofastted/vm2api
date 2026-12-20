@@ -8,7 +8,8 @@ import { Button } from '@/components/ui/button'
 import { Textarea } from '@/components/ui/textarea'
 import { fetchGeminiPackage } from '@/features/import/gemini-operations'
 import { vmQueryOptions } from '@/features/vm/queries'
-import type { PackageFacts as Facts } from '@/features/vm/vm-package-view'
+import { PackageFacts } from '@/features/vm/vm-package-view'
+import { useJsonDraft, type JsonDrafts } from './use-json-draft'
 import { useVmWrite } from './use-vm-write'
 import { VmConfirmDialog } from './vm-confirm-dialog'
 import { VmDialogActions } from './vm-dialog-actions'
@@ -33,29 +34,27 @@ function downloadJson(name: string, text: string) {
 }
 
 export default function VmPackageEditor({
-  PackageFacts,
   vmId,
   kind = 'vm',
   open,
   onOpenChange,
   vm,
   drafts,
+  account,
 }: {
-  PackageFacts: typeof Facts
   vmId: string
   kind?: 'vm' | 'gemini'
   open: boolean
   onOpenChange: (v: boolean) => void
   vm?: Vm
-  drafts?: Map<string, string>
+  drafts: JsonDrafts
+  account: string
 }) {
   const isGemini = kind === 'gemini'
   const qc = useQueryClient()
   const fileRef = useRef<HTMLInputElement>(null)
   const errorId = useId()
-  const [draft, setDraft] = useState<string | null>(
-    () => drafts?.get(vmId) ?? null
-  )
+  const [reading, setReading] = useState(false)
   const [visible, setVisible] = useState(false)
   const [confirm, setConfirm] = useState<{
     value: unknown
@@ -68,12 +67,14 @@ export default function VmPackageEditor({
   }
   const update = (value: string | null) => {
     generation.current++
+    setReading(false)
     setDraft(value)
-    if (value === null) drafts?.delete(vmId)
-    else drafts?.set(vmId, value)
   }
   useEffect(() => {
-    if (!open) setVisible(false)
+    if (!open) {
+      setVisible(false)
+      setReading(false)
+    }
     return invalidateFile
   }, [open])
   const [parseError, setParseError] = useState('')
@@ -81,6 +82,7 @@ export default function VmPackageEditor({
     'panel',
     isGemini ? 'gemini-package' : 'vm-package',
     vmId,
+    ...(isGemini ? [] : [account]),
   ] as const
   const pack = useQuery({
     queryKey,
@@ -96,8 +98,22 @@ export default function VmPackageEditor({
   })
 
   const source = JSON.stringify(pack.data, null, 2) ?? ''
-  const text = draft ?? source
-  const changed = !!confirm && confirm.source !== source
+  // 每次导出都生成新时间，比较时仅忽略顶层导出时间，提交仍用原始 JSON。
+  const baseline =
+    pack.data && JSON.stringify({ ...pack.data, exported_at: undefined })
+  const { text, setDraft, expired } = useJsonDraft(
+    drafts,
+    vmId,
+    account,
+    baseline,
+    source
+  )
+  const changed =
+    reading ||
+    expired ||
+    pack.isFetching ||
+    pack.isError ||
+    confirm?.source !== baseline
   const save = useVmWrite(vmId, '覆写完整包', {
     gcTime: 0,
     mutationFn: (body: unknown) =>
@@ -109,9 +125,6 @@ export default function VmPackageEditor({
       toast.success('已覆写此槽')
       await qc.invalidateQueries({ queryKey: vmQueryOptions(vmId).queryKey })
       qc.removeQueries({ queryKey })
-      setConfirm(null)
-      update(null)
-      onOpenChange(false)
     },
     onError: (e: Error) => toast.error(e.message || '覆写失败'),
   })
@@ -127,7 +140,7 @@ export default function VmPackageEditor({
     setParseError('')
     generation.current++
     save.reset()
-    setConfirm({ value: parsed, source })
+    setConfirm({ value: parsed, source: baseline ?? '' })
   }
 
   const busy = save.isPending
@@ -139,6 +152,11 @@ export default function VmPackageEditor({
           ? '无状态 v2 完整包，包含当前环境指纹、代理与凭据（不含槽位编号），可在任意节点通过 JSON 包导入按顺序新建环境。'
           : `${vmId} 的无状态 v2 完整包，含环境指纹、代理、邮箱与凭据（不含槽位编号）。导入只填入窗口，覆写才替换这一台。`}
       </p>
+      {expired && (
+        <p role='alert' className='text-destructive'>
+          账号或数据包已变化，旧草稿已失效。请核对最新内容并重新编辑或导入。
+        </p>
+      )}
       {pack.isLoading ? (
         <p className='py-8 text-center text-sm text-muted-foreground'>
           读取中…
@@ -203,6 +221,7 @@ export default function VmPackageEditor({
               e.target.value = ''
               if (!file) return
               const request = ++generation.current
+              setReading(true)
               file
                 .text()
                 .then((raw) => {
@@ -212,8 +231,9 @@ export default function VmPackageEditor({
                   setParseError('')
                 })
                 .catch(() => {
-                  if (request === generation.current)
-                    setParseError('读取文件失败')
+                  if (request !== generation.current) return
+                  setReading(false)
+                  setParseError('读取文件失败')
                 })
             }}
           />
@@ -266,11 +286,18 @@ export default function VmPackageEditor({
               size='sm'
               variant='destructive-outline'
               ref={trigger}
-              disabled={!text || !pack.data || pack.isError}
+              disabled={
+                reading ||
+                expired ||
+                !text ||
+                !pack.data ||
+                pack.isError ||
+                pack.isFetching
+              }
               loading={busy}
               onClick={submit}
             >
-              覆写此槽
+              {reading ? '读取文件中…' : '覆写此槽'}
             </Button>
           ) : null}
         </div>
@@ -289,7 +316,14 @@ export default function VmPackageEditor({
         disabled={changed}
         error={changed ? '远端内容已变化，请取消并重新核对。' : save.error}
         handleConfirm={() => {
-          if (confirm && !changed) save.mutate(confirm.value)
+          if (confirm && !changed)
+            save.mutate(confirm.value, {
+              onSuccess: () => {
+                setConfirm(null)
+                update(null)
+                onOpenChange(false)
+              },
+            })
         }}
       />
     </>

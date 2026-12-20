@@ -297,6 +297,7 @@ export function DetailMoreDialogs(props: DetailMoreDialogsProps) {
       {schedule.panel}
 
       <VmDialog
+        trackWrites
         vm={vm}
         open={modal === 'quota'}
         onOpenChange={(open) => !open && onClose()}
@@ -436,6 +437,7 @@ export function DetailMoreDialogs(props: DetailMoreDialogsProps) {
       </VmDialog>
 
       <VmDialog
+        trackWrites
         vm={vm}
         keepAlive
         open={modal === 'owner' && perms.admin}
@@ -467,6 +469,7 @@ export function DetailMoreDialogs(props: DetailMoreDialogsProps) {
       ) : null}
 
       <VmDialog
+        trackWrites
         vm={vm}
         open={modal === 'schedule-test' && perms.test}
         onOpenChange={(open) => !open && onClose()}
@@ -477,6 +480,7 @@ export function DetailMoreDialogs(props: DetailMoreDialogsProps) {
       </VmDialog>
 
       <VmDialog
+        trackWrites
         vm={vm}
         keepAlive
         open={modal === 'proxy' && perms.admin}
@@ -525,6 +529,7 @@ export function DetailMoreDialogs(props: DetailMoreDialogsProps) {
       </VmDialog>
 
       <VmDialog
+        trackWrites
         vm={vm}
         open={
           modal === 'reset-cards' &&

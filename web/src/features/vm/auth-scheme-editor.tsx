@@ -21,9 +21,9 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { dashboardQueryOptions } from '@/features/overview/queries'
-import { vmQueryOptions } from '@/features/vm/queries'
+import { vmQueryOptions, slotAccount } from '@/features/vm/queries'
 import { useVmPerms } from '@/features/vm/vm-perms'
-import { useVmWrite, useBoundConfirm, slotAccount } from './use-vm-write'
+import { useVmWrite, useBoundConfirm } from './use-vm-write'
 import { VmDialog } from './vm-dialog'
 import { VmDialogActions } from './vm-dialog-actions'
 
@@ -37,7 +37,13 @@ export function AuthSchemeEditor({ vm }: { vm: Vm }) {
   const explicit = normalizeAuthScheme(vm.auth_scheme)
   const effective = authSchemeOf(vm)
   const fallback = defaultAuthScheme(credTypeOf(vm))
+  const account = JSON.stringify(slotAccount(vm))
+  const [previous, setPrevious] = useState(account)
   const [draft, setValue] = useState<string | null>(null)
+  if (account !== previous) {
+    setPrevious(account)
+    setValue(null)
+  }
   const value = draft ?? explicit ?? FOLLOW
   const canEdit = useVmPerms().admin
 

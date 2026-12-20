@@ -3,6 +3,7 @@ import type {
   OfficialCcBootstrapPayload,
   TestModelsPayload,
   VmCreateOptions,
+  Vm,
   VmCredentialResponse,
   VmDetailPayload,
   VmSeedSettings,
@@ -331,9 +332,37 @@ export function vmSeedUploadLogQueryOptions(id: string) {
   })
 }
 
-export function vmCredentialQueryOptions(id: string, enabled = true) {
+export function slotAccount(vm: Vm) {
+  return [
+    vm.id,
+    vm.account_uuid,
+    vm.credential_lifecycle?.credential_key,
+    vm.email,
+  ]
+}
+
+export function receiptId(result: unknown, fallback: string) {
+  const receipt = result as {
+    vm_id?: string
+    vm?: { id?: string }
+    id?: string
+  }
+  return receipt?.vm_id || receipt?.vm?.id || receipt?.id || fallback
+}
+
+export function vmCredentialQueryOptions(
+  id: string,
+  enabled = true,
+  account?: string
+) {
   return queryOptions({
-    queryKey: ['panel', 'vm', id, 'credential'] as const,
+    queryKey: [
+      'panel',
+      'vm',
+      id,
+      'credential',
+      ...(account ? [account] : []),
+    ] as const,
     queryFn: () =>
       api<VmCredentialResponse>(
         `/api/panel/vms/${encodeURIComponent(id)}/oauth/credential`

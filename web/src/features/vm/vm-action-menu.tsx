@@ -355,6 +355,7 @@ export function VmActionMenu({
             <DropdownMenuItem
               disabled={
                 actions.activatingId === vm.id ||
+                actions.activatingIds?.includes(vm.id) ||
                 (isActiveVmPointer(vm) && !actions.deactivate)
               }
               title={

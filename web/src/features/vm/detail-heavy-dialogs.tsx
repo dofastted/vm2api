@@ -132,6 +132,7 @@ export function DetailHeavyDialogs(props: {
   return (
     <>
       <VmDialog
+        trackWrites
         vm={vm}
         expanded
         open={modal === 'ops'}
@@ -158,6 +159,7 @@ export function DetailHeavyDialogs(props: {
       </VmDialog>
 
       <VmDialog
+        trackWrites
         vm={vm}
         expanded
         open={modal === 'seed'}
@@ -192,6 +194,7 @@ export function DetailHeavyDialogs(props: {
       </VmDialog>
 
       <VmDialog
+        trackWrites
         vm={vm}
         expanded
         keepAlive
@@ -210,6 +213,7 @@ export function DetailHeavyDialogs(props: {
       </VmDialog>
 
       <VmDialog
+        trackWrites
         vm={vm}
         expanded
         open={modal === 'desktop'}
@@ -233,6 +237,7 @@ export function DetailHeavyDialogs(props: {
       {desktop.panel}
 
       <VmDialog
+        trackWrites
         vm={vm}
         expanded
         open={modal === 'shell'}

@@ -339,13 +339,15 @@ export function TrendChart({
         </ComposedChart>
       </ResponsiveContainer>
       <div className='-mt-1 flex justify-center gap-4 text-[11px] text-muted-foreground'>
-        <span className='inline-flex items-center gap-1.5'>
-          <span
-            className='size-2 rounded-full'
-            style={{ background: 'var(--chart-2)' }}
-          />
-          费用 (USD)
-        </span>
+        {!requestsOnly && (
+          <span className='inline-flex items-center gap-1.5'>
+            <span
+              className='size-2 rounded-full'
+              style={{ background: 'var(--chart-2)' }}
+            />
+            费用 (USD)
+          </span>
+        )}
         <span className='inline-flex items-center gap-1.5'>
           <span
             className='size-2 rounded-full'
@@ -1054,6 +1056,7 @@ export function VmStatsDialog({
   if (!vm) return null
   return (
     <VmDialog
+      trackWrites
       vm={vm}
       open
       expanded

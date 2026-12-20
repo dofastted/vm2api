@@ -1638,6 +1638,107 @@ describe('VM destructive action confirmations', () => {
     vi.doUnmock('@/lib/api')
   })
 
+  it.each([
+    ['other', 'source'],
+    ['account', 'new source'],
+  ])(
+    'expires JSON drafts on account or source replacement (%s, %s)',
+    async (account, source) => {
+      const h = await setupStatefulQueryHarness()
+      const { useJsonDraft } = await import('./use-json-draft')
+      const drafts = new Map()
+      function Host({ account, source }: { account: string; source: string }) {
+        const draft = useJsonDraft(drafts, 'vm', account, source, source)
+        return (
+          <button
+            disabled={draft.expired}
+            onClick={() => draft.setDraft('edited')}
+          >
+            {draft.text}
+          </button>
+        )
+      }
+      const render = (account: string, source: string) =>
+        (
+          h.render(Host, { account, source }) as ReactElement<{
+            children: string
+            disabled: boolean
+            onClick: () => void
+          }>
+        ).props
+      try {
+        render('account', 'source').onClick()
+        expect(render('account', 'source').children).toBe('edited')
+        expect(render(account, source)).toMatchObject({
+          children: source,
+          disabled: true,
+        })
+        expect(drafts.get('vm')).toBe('expired')
+        expect(render('account', 'source').disabled).toBe(true)
+      } finally {
+        h.unmount()
+      }
+    }
+  )
+
+  it('settles a late owner receipt without locking or closing the next assignment', async () => {
+    const h = await setupStatefulQueryHarness()
+    h.client.setQueryData(['panel', 'me'], { role: 'admin' })
+    const { VmActionsProvider } = await import('./vm-actions-provider')
+    const { VmAssignOwnerDialog } = await import('./vm-assign-owner-dialog')
+    const first = { id: 'cc-02' },
+      second = { id: 'gpt-01' }
+    const render = (slots = [first, second]) =>
+      h.render(VmActionsProvider, { slots, children: null }) as ReactElement<{
+        value: { openAssignOwner: (vm: typeof first) => void }
+        children: ReactNode[]
+      }>
+    const assignment = (tree: ReturnType<typeof render>) => {
+      const elements = tree.props.children.flatMap(
+        (node) =>
+          (node as ReactElement<{ children: ReactNode[] }> | null)?.props
+            ?.children ?? []
+      )
+      return (
+        elements.find(
+          (node) => (node as ReactElement)?.type === VmAssignOwnerDialog
+        ) as ReactElement<React.ComponentProps<typeof VmAssignOwnerDialog>>
+      ).props
+    }
+    let finish!: (response: unknown) => void
+    h.apiMock.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve
+        })
+    )
+    try {
+      render().props.value.openAssignOwner(first)
+      const original = assignment(render())
+      original.onConfirm('alice')
+      original.onConfirm('alice')
+      await vi.waitFor(() => expect(h.apiMock).toHaveBeenCalledTimes(1))
+      render([second]).props.value.openAssignOwner(second)
+      expect(assignment(render([second]))).toMatchObject({
+        vm: second,
+        open: true,
+        pending: false,
+      })
+      finish({ vm: { id: 'receipt-owner' } })
+      await vi.waitFor(() => expect(h.client.isMutating()).toBe(0))
+      expect(h.toastMock.success).toHaveBeenCalledWith(
+        expect.stringContaining('receipt-owner')
+      )
+      expect(assignment(render([second]))).toMatchObject({
+        vm: second,
+        open: true,
+        pending: false,
+      })
+    } finally {
+      h.unmount()
+    }
+  })
+
   it('keeps a submitted VM write in the cache and reports the receipt after unmount', async () => {
     const h = await setupStatefulQueryHarness()
     const { useVmWrite } = await import('./use-vm-write')

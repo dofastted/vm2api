@@ -3,15 +3,17 @@ import { useQuery } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
 import { Button } from '@/components/ui/button'
 import { meQueryOptions } from '@/features/auth/queries'
+import { useSlotDrafts, type JsonDrafts } from './slot-drafts'
 import { VmDialog } from './vm-dialog'
-import { PackageFacts } from './vm-package-view'
 
 const VmPackageEditor = lazy(() => import('./vm-package-editor'))
 export function VmPackageButton({
   vmId,
+  vm,
   className,
 }: {
   vmId: string
+  vm?: Vm
   className?: string
 }) {
   const me = useQuery(meQueryOptions())
@@ -32,6 +34,7 @@ export function VmPackageButton({
       <VmPackageDialog
         returnFocusRef={trigger}
         vmId={vmId}
+        vm={vm}
         open={open}
         onOpenChange={setOpen}
       />
@@ -53,10 +56,13 @@ export function VmPackageDialog({
   open: boolean
   onOpenChange: (v: boolean) => void
   vm?: Vm
-  drafts?: Map<string, string>
+  drafts?: JsonDrafts
   returnFocusRef?: RefObject<HTMLElement | null>
 }) {
-  const [localDrafts] = useState(() => new Map<string, string>())
+  const { account, drafts: localDrafts } = useSlotDrafts(
+    vm ?? { id: vmId },
+    drafts
+  )
   return (
     <VmDialog
       title={kind === 'gemini' ? '导出 Gemini 完整环境包' : '完整虚拟机信息'}
@@ -67,13 +73,14 @@ export function VmPackageDialog({
       onOpenChange={onOpenChange}
     >
       <VmPackageEditor
-        PackageFacts={PackageFacts}
+        key={account}
+        account={account}
         vmId={vmId}
         vm={vm}
         kind={kind}
         open={open}
         onOpenChange={onOpenChange}
-        drafts={drafts ?? localDrafts}
+        drafts={localDrafts}
       />
     </VmDialog>
   )

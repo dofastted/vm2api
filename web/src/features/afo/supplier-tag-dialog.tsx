@@ -68,14 +68,21 @@ export function SupplierTagDialog({
   const content = useRef<HTMLDivElement>(null)
   const idInput = useRef<HTMLInputElement>(null)
   const saving = useRef(false)
-  const removed =
-    preserveDraft && !existing && original && Object.keys(draft).length > 0
+  const edited = preserveDraft && Object.keys(draft).length > 0
+  const removed = edited && !existing && original
+  const rebound = Boolean(
+    slotDialog &&
+    edited &&
+    existing &&
+    JSON.stringify(existing) !== JSON.stringify(original)
+  )
   const baseline = supplierFields(
-    removed ? original : existing,
+    removed || rebound ? original : existing,
     vm?.owner_user_id
   )
   const fields = { ...baseline, ...draft }
   const edit = (key: keyof Fields, value: string) => {
+    if (slotDialog && !edited) setOriginal(existing)
     const next = { ...draft, [key]: value }
     if (preserveDraft && value === baseline[key]) delete next[key]
     setDraft(next)
@@ -93,8 +100,8 @@ export function SupplierTagDialog({
   useEffect(() => {
     if (!preserveDraft || !vm) return
     const current = supplierOfSlot(vm)
-    if (current || !Object.keys(draft).length) setOriginal(current)
-  }, [preserveDraft, vm, draft])
+    if (!edited || (!slotDialog && current)) setOriginal(current)
+  }, [preserveDraft, vm, edited, slotDialog])
 
   const { mutate, isPending, error, reset } = useVmWrite(
     slotDialog ? vm?.id : undefined,
@@ -166,6 +173,7 @@ export function SupplierTagDialog({
   }
   const trimmedId = fields.id.trim()
   const handleSave = () => {
+    if (rebound) return
     if (!trimmedId) {
       toast.error('请填写供应商 ID')
       return
@@ -183,6 +191,27 @@ export function SupplierTagDialog({
 
   const body = (
     <>
+      {rebound && (
+        <div role='alert' className='space-y-2'>
+          <p>
+            供应商标记已变更为 {existing?.supplier_id}
+            ，下方仍是原草稿。请先核对最新标记。
+          </p>
+          <Button
+            type='button'
+            size='sm'
+            variant='outline'
+            disabled={isPending}
+            onClick={() => {
+              setDraft({})
+              setOriginal(existing)
+              idInput.current?.focus()
+            }}
+          >
+            放弃旧草稿并载入最新标记
+          </Button>
+        </div>
+      )}
       {removed ? (
         <p role='alert' className='text-sm text-destructive'>
           原供应商标记已被删除。请核对草稿后重新创建标记，或取消以放弃修改。
@@ -196,6 +225,7 @@ export function SupplierTagDialog({
             ref={idInput}
             placeholder='例如 sup-001 或 AFO 供应商 ID'
             value={fields.id}
+            readOnly={rebound}
             onChange={(e) => edit('id', e.target.value)}
             disabled={isPending}
           />
@@ -206,6 +236,7 @@ export function SupplierTagDialog({
             id='afo-supplier-name'
             placeholder='例如 供应商 A / 渠道简称'
             value={fields.name}
+            readOnly={rebound}
             onChange={(e) => edit('name', e.target.value)}
             disabled={isPending}
           />
@@ -217,6 +248,7 @@ export function SupplierTagDialog({
               id='afo-supplier-email'
               placeholder='name@example.com'
               value={fields.email}
+              readOnly={rebound}
               onChange={(e) => edit('email', e.target.value)}
               disabled={isPending}
             />
@@ -227,6 +259,7 @@ export function SupplierTagDialog({
               id='afo-supplier-tier'
               placeholder='例如 vip / partner'
               value={fields.tier}
+              readOnly={rebound}
               onChange={(e) => edit('tier', e.target.value)}
               disabled={isPending}
             />
@@ -242,7 +275,7 @@ export function SupplierTagDialog({
           type='button'
           variant={preserveDraft ? 'destructive-outline' : 'destructive'}
           size='sm'
-          disabled={isPending}
+          disabled={isPending || rebound}
           onClick={(event) => {
             if (!preserveDraft) return saveTag({ supplier: null })
             clearReturn.current = event.currentTarget
@@ -273,7 +306,7 @@ export function SupplierTagDialog({
           type='button'
           size='sm'
           loading={isPending}
-          disabled={isPending || !trimmedId}
+          disabled={isPending || rebound || !trimmedId}
           onClick={handleSave}
         >
           {removed ? '重新创建标记' : '保存标记'}

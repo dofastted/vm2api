@@ -4,17 +4,8 @@ import {
   type UseMutationOptions,
   type UseMutationResult,
 } from '@tanstack/react-query'
-import type { Vm } from '@/types/panel-vm'
 import { toast } from 'sonner'
-
-export function slotAccount(vm: Vm) {
-  return [
-    vm.id,
-    vm.account_uuid,
-    vm.credential_lifecycle?.credential_key,
-    vm.email,
-  ]
-}
+import { receiptId } from './queries'
 
 /** 轮询换对象但值不变时保留确认；值变更后即使再次恢复也要重新确认。 */
 export function useBoundConfirm(value: unknown, pending = false) {
@@ -30,15 +21,6 @@ export function useBoundConfirm(value: unknown, pending = false) {
     target !== null && (!changed || pending),
     (open: boolean) => setTarget(open ? version : null),
   ] as const
-}
-
-function receiptId(result: unknown, fallback: string) {
-  const receipt = result as {
-    vm_id?: string
-    vm?: { id?: string }
-    id?: string
-  }
-  return receipt?.vm_id || receipt?.vm?.id || receipt?.id || fallback
 }
 
 /** 逐次 mutate 回调在卸载后失效，结果通知必须跟随请求本身。 */
