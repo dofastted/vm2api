@@ -672,8 +672,11 @@ export function BindingsTab() {
   const qc = useQueryClient()
   const q = useQuery({
     queryKey: BINDINGS_KEY,
-    queryFn: () =>
-      api<{ bindings: Record<string, string[]> }>('/api/panel/gv/bindings'),
+    // 消费 signal：最后一个观察者卸载（切走标签）时取消在途读取，旧表不会再落进缓存。
+    queryFn: ({ signal }) =>
+      api<{ bindings: Record<string, string[]> }>('/api/panel/gv/bindings', {
+        signal,
+      }),
   })
   const [draft, setDraft] = useState<string | null>(null)
   const [draftError, setDraftError] = useState<string | null>(null)
@@ -691,15 +694,15 @@ export function BindingsTab() {
         body: bindingsRequestBody(bindings),
       }),
     // 组件已卸载时这里照样执行：缓存更新只依赖 QueryClient，不依赖组件状态。
+    // 整个回调结束前这次保存仍算在途（`saving`），编辑和保存都锁着。
     onSuccess: async (res, submitted) => {
+      // 不管回包能不能用，先丢掉 PUT 之前发出、可能还在途的读取（含标签已卸载、
+      // 查询已失活的情况），旧表不能在写入之后落进缓存或被当成补读结果。
+      await qc.cancelQueries({ queryKey: BINDINGS_KEY, exact: true })
       // 后端会静默规整/丢弃不合约的项再整表覆盖：核对它实际收下的内容。
       const issues = diffSavedBindings(submitted.bindings, res?.bindings)
       const saved = savedBindingsOf(res?.bindings)
-      if (saved) {
-        // 先丢掉 PUT 之前发出的读取，免得旧表在回包之后落进缓存。
-        await qc.cancelQueries({ queryKey: BINDINGS_KEY })
-        qc.setQueryData(BINDINGS_KEY, { bindings: saved })
-      }
+      if (saved) qc.setQueryData(BINDINGS_KEY, { bindings: saved })
       setSaveIssues(issues)
       if (saved) {
         // 缓存已是服务端实际保存的整表，再清掉与提交时相同的草稿；保存期间又改过的保留。
@@ -711,14 +714,21 @@ export function BindingsTab() {
         // 回包无法识别：保留草稿，重新读取完成前不开放保存。
         toast.warning('保存结果无法确认，已保留草稿并重新读取')
       }
-      // 回包可信时绑定表已写回缓存，不必再读；不可信时连绑定表一起重新读取（同步发起，
-      // 读取期间 `isFetching` 锁住保存）。不等其余 gv 查询读完，免得保存锁被拖长。
+      // 绑定表以外的 gv 查询照常失效；不等它们读完，免得保存锁被拖长。
       void qc.invalidateQueries({
         queryKey: ['panel', 'gv'],
-        predicate: saved
-          ? (query) => query.queryKey[2] !== 'bindings'
-          : undefined,
+        predicate: (query) => query.queryKey[2] !== 'bindings',
       })
+      if (!saved) {
+        // 回包不可信：绑定表必须在写入之后重新读一次。标签已卸载时查询是失活的，
+        // 默认的失效不会重读，所以用 `refetchType: 'all'`；等读完才结束这次保存、解锁。
+        // 读取失败时查询进入错误态，页面只显示错误和「重试」，不显示可编辑的旧表。
+        await qc.invalidateQueries({
+          queryKey: BINDINGS_KEY,
+          exact: true,
+          refetchType: 'all',
+        })
+      }
     },
     onError: (e: Error) => toast.error(e.message),
   })
@@ -739,7 +749,11 @@ export function BindingsTab() {
     save.mutate({ bindings: parsed.bindings, text })
   }
   return (
-    <QueryGate loading={q.isLoading} error={q.error}>
+    <QueryGate
+      loading={q.isLoading}
+      error={q.error}
+      onRetry={() => void q.refetch()}
+    >
       <div className='max-w-2xl space-y-2'>
         <p className='text-sm text-muted-foreground'>
           客户账号（角色 gemini_viewer）只能看到这里绑定的 API Key 发出的 Gemini

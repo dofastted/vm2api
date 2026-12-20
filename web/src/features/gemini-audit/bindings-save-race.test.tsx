@@ -5,6 +5,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Button } from '@/components/ui/button'
 import { Textarea } from '@/components/ui/textarea'
+import { QueryGate } from '@/components/query-gate'
 import { BindingsTab } from './index'
 
 // Round 3 P1：整表保存跨「切换标签重挂」与「保存后慢读取」都不能回写旧表。
@@ -90,20 +91,36 @@ type Req = {
   body: unknown
   resolve: (v: unknown) => void
   reject: (e: unknown) => void
+  /** signal 被中止过（客户端已放弃这个请求）。 */
+  aborted: boolean
+  /** 模拟响应已离开服务端：中止也拦不住，仍按 resolve 的内容落地。 */
+  ignoreAbort: boolean
 }
 const requests: Req[] = []
 vi.mock('@/lib/api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/api')>()),
   api: vi.fn(
-    (url: string, init?: { method?: string; body?: string }) =>
+    (
+      url: string,
+      init?: { method?: string; body?: string; signal?: AbortSignal }
+    ) =>
       new Promise((resolve, reject) => {
-        requests.push({
+        const req: Req = {
           url,
           method: init?.method ?? 'GET',
           body: init?.body ? JSON.parse(init.body) : undefined,
           resolve,
           reject,
+          aborted: false,
+          ignoreAbort: false,
+        }
+        // 和 fetch 一样：signal 被中止时请求以 AbortError 结束（除非测试声明响应已在路上）。
+        init?.signal?.addEventListener('abort', () => {
+          req.aborted = true
+          if (!req.ignoreAbort)
+            reject(new DOMException('aborted', 'AbortError'))
         })
+        requests.push(req)
       })
   ),
 }))
@@ -187,7 +204,22 @@ beforeEach(() => {
 })
 afterEach(() => {
   client.clear()
+  vi.restoreAllMocks()
 })
+
+const BINDINGS = ['panel', 'gv', 'bindings']
+
+/** 让已读到的绑定表超过 30 秒新鲜期（重挂时会重新读取）。 */
+function ageCache(ms = 31_000) {
+  const realNow = Date.now.bind(Date)
+  vi.spyOn(Date, 'now').mockImplementation(() => realNow() + ms)
+}
+const gate = (inst: Inst) =>
+  find(render(inst), (el) => el.type === QueryGate)[0].props as {
+    loading: boolean
+    error: unknown
+    onRetry?: () => void
+  }
 
 async function loaded(initial: Record<string, string[]>) {
   const inst = mount()
@@ -319,6 +351,141 @@ describe('Key 绑定整表保存不回写旧表 (Round 3 P1)', () => {
     v = view(inst)
     expect(v.text).toBe(draft)
     expect(v.canSave).toBe(true)
+  })
+
+  // Round 4 P1：PUT 2xx 但回包不可信、绑定页已卸载、写入前的慢 GET 仍在途。
+  // 旧 GET 不论在重挂前还是重挂后落地，都不能被当成补读结果；必须在写入回包之后
+  // 重新读一次（GET 3），并且在拿到写后的表之前一直锁着。
+  async function unusableReplyWhileUnmounted() {
+    const first = await loaded({ alice: ['key_old'] })
+    ageCache()
+    view(first).type(table({ alice: ['key_new'] }))
+    await view(first).save()
+    expect(puts()).toHaveLength(1)
+
+    // 切到「Gemini 号」再切回：缓存已过期，重挂发出写入前的 GET 2（暂扣）。
+    unmount(first)
+    const second = mount()
+    expect(view(second).canSave).toBe(false)
+    await flush()
+    expect(bindingsGets()).toHaveLength(2)
+    const staleGet = bindingsGets()[1]
+    // GET 2 的旧表已经从服务端发出：客户端中止也拦不住它落地（最坏情况）。
+    staleGet.ignoreAbort = true
+    // 再次切走：绑定查询失去最后一个观察者，变成失活查询。
+    unmount(second)
+    await flush()
+
+    // PUT 写完，但回包里没有可信的 bindings（`data:{}`、或截断 JSON 被 api.ts 转成 {}）。
+    expect(bindingsGets()).toHaveLength(2)
+    puts()[0].resolve({})
+    await flush()
+    // 写后补读 GET 3 在回包之后立即发出（查询失活也要读），读完前这次保存仍算在途。
+    expect(bindingsGets()).toHaveLength(3)
+    expect(client.isMutating()).toBe(1)
+    return { staleGet }
+  }
+
+  async function finishWithFreshTable(third: Inst) {
+    // 重挂复用在途的写后补读，不另发请求，也不复用写入前的 GET 2。
+    expect(bindingsGets()).toHaveLength(3)
+    const freshGet = bindingsGets()[2]
+    // 补读完成前一直锁着，编辑器也不能在旧表上改。
+    let v = view(third)
+    expect(v.canSave).toBe(false)
+    expect(v.editable).toBe(false)
+    freshGet.resolve({ bindings: { alice: ['key_new'] } })
+    await flush()
+    v = view(third)
+    expect(v.text).toBe(table({ alice: ['key_new'] }))
+    expect(v.editable).toBe(true)
+    expect(v.canSave).toBe(true)
+
+    // 只追加 Bob：第二次 PUT 保留 key_new，不会把已撤销的 key_old 写回。
+    v.type(table({ alice: ['key_new'], bob: ['key_b'] }))
+    await view(third).save()
+    expect(puts().map((r) => r.body)).toEqual([
+      { bindings: { alice: ['key_new'] } },
+      { bindings: { alice: ['key_new'], bob: ['key_b'] } },
+    ])
+  }
+
+  it('re-reads after an unusable reply even if the stale GET lands before the remount', async () => {
+    const { staleGet } = await unusableReplyWhileUnmounted()
+    // 旧 GET 在用户切回来之前落地（写入前的表，用 key_stale 区分）：
+    // 不能进缓存、不能结束补读、不能解锁。
+    staleGet.resolve({ bindings: { alice: ['key_stale'] } })
+    await flush()
+    expect(JSON.stringify(client.getQueryData(BINDINGS))).not.toContain(
+      'key_stale'
+    )
+    expect(client.isFetching({ queryKey: BINDINGS })).toBe(1)
+    expect(client.isMutating()).toBe(1)
+    const third = mount()
+    // 草稿随卸载的旧实例丢失，编辑器显示的是缓存：补读完成前必须锁住。
+    const v = view(third)
+    expect(v.canSave).toBe(false)
+    expect(v.editable).toBe(false)
+    await finishWithFreshTable(third)
+  })
+
+  it('re-reads after an unusable reply even if the stale GET lands after the remount', async () => {
+    const { staleGet } = await unusableReplyWhileUnmounted()
+    // 用户先切回来，旧 GET 随后才落地。
+    const third = mount()
+    expect(view(third).canSave).toBe(false)
+    staleGet.resolve({ bindings: { alice: ['key_stale'] } })
+    await flush()
+    // 旧表既不能进缓存、不能解锁，也不能出现在编辑器里。
+    expect(JSON.stringify(client.getQueryData(BINDINGS))).not.toContain(
+      'key_stale'
+    )
+    const v = view(third)
+    expect(v.text).not.toContain('key_stale')
+    expect(v.canSave).toBe(false)
+    expect(v.editable).toBe(false)
+    await finishWithFreshTable(third)
+  })
+
+  it('aborts the in-flight bindings GET when the last observer leaves', async () => {
+    const first = await loaded({ alice: ['key_old'] })
+    ageCache()
+    unmount(first)
+    const second = mount()
+    view(second)
+    await flush()
+    expect(bindingsGets()).toHaveLength(2)
+    const pending = bindingsGets()[1]
+    unmount(second)
+    await flush()
+    // 查询消费 signal：切走标签即中止请求（`panelFetch` 把 opts 原样传给 fetch）。
+    expect(pending.aborted).toBe(true)
+    expect(client.isFetching({ queryKey: BINDINGS })).toBe(0)
+  })
+
+  it('shows an error with retry, not the old table, when the post-write re-read fails', async () => {
+    await unusableReplyWhileUnmounted()
+    bindingsGets()[2].reject(new Error('读取失败'))
+    await flush()
+    // 补读失败也结束这次保存，否则页面会永远锁住。
+    expect(client.isMutating()).toBe(0)
+
+    const third = mount()
+    let g = gate(third)
+    // 错误态：QueryGate 只显示错误和「重试」，不渲染编辑器（旧表不会变成可编辑）。
+    expect(g.error).toBeInstanceOf(Error)
+    expect(g.onRetry).toBeTypeOf('function')
+    g.onRetry?.()
+    await flush()
+    expect(bindingsGets().length).toBeGreaterThanOrEqual(4)
+    lastPending(bindingsGets()).resolve({ bindings: { alice: ['key_new'] } })
+    await flush()
+    g = gate(third)
+    expect(g.error).toBeNull()
+    const v = view(third)
+    expect(v.text).toBe(table({ alice: ['key_new'] }))
+    expect(v.canSave).toBe(true)
+    expect(puts()).toHaveLength(1)
   })
 
   it('locks a fresh mount with no draft while the table is being re-read', async () => {
