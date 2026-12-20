@@ -449,6 +449,7 @@ async fn init_test_pg_schema(pool: &PgPool) {
                 confirm_deadline_ms BIGINT NOT NULL DEFAULT 0,
                 history_json TEXT NOT NULL DEFAULT '[]',
                 updated_at TEXT NOT NULL,
+                codex_grant TEXT,
                 PRIMARY KEY (node_type, node_id, axis, scope_kind, scope_id)
             );
             "#,

@@ -191,6 +191,30 @@ async fn legacy_seven_column_ban() {
     }
 }
 
+#[tokio::test]
+#[ignore = "isolated PG18"]
+async fn old_update_cannot_inherit_grant() {
+    let _guard = PG_SLOT.lock().await;
+    let pg = fresh_database(CLOCK_T0 + 1).await.unwrap();
+    let store = persistence(&pg).await;
+    let b = versioned("fake-b", 2);
+    let engine = boot_standby(&b, None, CLOCK_T0).0;
+    revoke(acquire(&engine).await, None);
+    let batch = health_batch(&engine);
+    store.persist_drain_batch(&batch).await.unwrap();
+    let c = pg.db().write().await.unwrap();
+    assert_eq!(c.execute("UPDATE scheduler_node_penalties SET reason='quota_exhausted', cooldown_until_ms=1800003600000 WHERE node_type='codex_vm' AND node_id='vm-test'", &[]).await.unwrap(),1);
+    let rows = store
+        .load_active_node_penalties(CLOCK_T0 + 1)
+        .await
+        .unwrap();
+    let cold = boot_standby(&b, None, CLOCK_T0 + 1).0;
+    cold.hydrate_persisted_state(&[], &rows, &[]);
+    reset_fixture(&pg).await;
+    assert_eq!(rows[0].reason, "permanent_ban");
+    assert!(live_node(&cold).permanent_unschedulable);
+}
+
 pub(super) async fn package_write(
     pg: Option<&vm2_store::Store>,
     vm: &Value,

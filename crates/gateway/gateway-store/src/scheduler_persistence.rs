@@ -171,9 +171,20 @@ impl SchedulerPersistenceStore {
             )
             .await
             .map_err(db_error)?;
-            if tx.query_opt("SELECT 1 FROM codex_slot_revision WHERE vm_id=$1 AND grant_version IS NOT NULL FOR UPDATE",&[&id]).await.map_err(db_error)?.is_none()
-                && crate::codex_grant::claim_codex_grant(&tx,id,&grant).await.map_err(db_error)? {
-                tx.execute("UPDATE scheduler_node_penalties SET codex_grant=$2 WHERE node_type='codex_vm' AND node_id=$1 AND codex_grant IS NULL",&[&id,&serde_json::json!(grant).to_string()]).await.map_err(db_error)?;
+            let claimed = tx.query_opt(
+                "SELECT 1 FROM codex_slot_revision WHERE vm_id=$1 AND grant_version IS NOT NULL FOR UPDATE",
+                &[&id],
+            ).await.map_err(db_error)?.is_some();
+            if !claimed
+                && crate::codex_grant::claim_codex_grant(&tx, id, &grant)
+                    .await
+                    .map_err(db_error)?
+            {
+                tx.execute("UPDATE scheduler_node_penalties SET codex_grant=$2,
+                    codex_penalty=jsonb_build_object('reason',reason,'cooldown_until_ms',cooldown_until_ms,
+                        'ladder_step',ladder_step,'updated_at',updated_at)
+                    WHERE node_type='codex_vm' AND node_id=$1 AND codex_grant IS NULL",
+                    &[&id,&serde_json::json!(grant).to_string()]).await.map_err(db_error)?;
             }
             tx.commit().await.map_err(db_error)?;
         }
@@ -194,12 +205,7 @@ impl SchedulerPersistenceStore {
                     .await
                     .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
                 let rows = match client
-                    .query(
-                        "SELECT node_type, node_id, model_scope, reason, cooldown_until_ms, ladder_step, codex_grant
-                         FROM scheduler_node_penalties
-                         WHERE cooldown_until_ms > $1",
-                        &[&now_i64],
-                    )
+                    .query(crate::codex_grant::ACTIVE_PENALTIES, &[&now_i64])
                     .await
                 {
                     Ok(rows) => rows,
@@ -772,16 +778,19 @@ impl SchedulerPersistenceStore {
                         })?;
                     tx.execute(
                         "INSERT INTO scheduler_node_penalties (
-                            node_type, node_id, model_scope, reason, cooldown_until_ms, ladder_step, updated_at,codex_grant
+                            node_type, node_id, model_scope, reason, cooldown_until_ms, ladder_step, updated_at,codex_grant,codex_penalty
                          )
-                         SELECT * FROM UNNEST(
+                         SELECT d.*, CASE WHEN d.node_type='codex_vm' THEN jsonb_build_object(
+                            'reason',d.reason,'cooldown_until_ms',d.until_ms,'ladder_step',d.step,'updated_at',d.updated_at) END
+                         FROM UNNEST(
                             $1::text[], $2::text[], $3::text[], $4::text[], $5::bigint[], $6::integer[], $7::text[], $8::text[]
-                         )
+                         ) AS d(node_type,node_id,scope,reason,until_ms,step,updated_at,grant_json)
                          ON CONFLICT (node_type, node_id, model_scope) DO UPDATE SET
                             reason = EXCLUDED.reason,
                             cooldown_until_ms = EXCLUDED.cooldown_until_ms,
                             ladder_step = EXCLUDED.ladder_step,
                             codex_grant = EXCLUDED.codex_grant,
+                            codex_penalty = EXCLUDED.codex_penalty,
                             updated_at = EXCLUDED.updated_at",
                         &[
                             &node_types,

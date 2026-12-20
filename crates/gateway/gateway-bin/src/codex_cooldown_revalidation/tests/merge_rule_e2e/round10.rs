@@ -460,6 +460,15 @@ pub(super) async fn delayed_dead(pg: Option<&vm2_store::Store>, t: u64) {
             ))
             .await
             .unwrap();
+        pool.get()
+            .await
+            .unwrap()
+            .batch_execute(concat!(
+                include_str!("../../../../../../../migrations/034_credential_health_states.sql"),
+                include_str!("../../../../../../../migrations/048_codex_health_grant.sql")
+            ))
+            .await
+            .unwrap();
         let store = gateway_store::SchedulerPersistenceStore::new(
             gateway_store::StoreDatabase::Postgres(pool),
         );

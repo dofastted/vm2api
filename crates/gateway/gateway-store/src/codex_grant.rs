@@ -2,6 +2,16 @@ use deadpool_postgres::Transaction;
 pub use scheduler_proto::CodexGrant;
 use tokio_postgres::Error;
 
+/// Keep the reason and deadline inseparable from their grant even after a
+/// seven-column writer has updated the compatibility fields during rollout.
+pub const ACTIVE_PENALTIES: &str = "SELECT node_type,node_id,model_scope,
+    COALESCE(codex_penalty->>'reason',reason) AS reason,
+    COALESCE((codex_penalty->>'cooldown_until_ms')::bigint,cooldown_until_ms) AS cooldown_until_ms,
+    COALESCE((codex_penalty->>'ladder_step')::integer,ladder_step) AS ladder_step,
+    codex_grant,COALESCE(codex_penalty->>'updated_at',updated_at) AS updated_at
+    FROM scheduler_node_penalties
+    WHERE COALESCE((codex_penalty->>'cooldown_until_ms')::bigint,cooldown_until_ms)>$1";
+
 /// Serialize even an absent row. Quota, authorization errors, and penalties share
 /// the fence, so a waiter with an old topology cannot resurrect a retired grant.
 pub async fn claim_codex_grant(
