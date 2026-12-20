@@ -665,8 +665,8 @@ impl SchedulerPersistenceStore {
                     .map_err(|e| StoreError::Database(e.to_string()))?;
                 }
 
-                // A drain may contain the same slot in several generations. Take all
-                // advisory locks in slot order and keep only the newest accepted grant.
+                // Keep all identities until the slot lock is held. A stale key in one
+                // delta must not veto its sibling's already claimed account.
                 let mut grants = BTreeMap::new();
                 for (id, grant) in penalty_upserts
                     .iter()
@@ -691,18 +691,26 @@ impl SchedulerPersistenceStore {
                             .map(|h| (h.node_id.as_str(), &h.codex_grant)),
                     )
                 {
-                    let current = grants.entry(id.to_owned()).or_insert_with(|| grant.clone());
-                    if grant.version > current.version {
-                        *current = grant.clone();
-                    }
+                    grants
+                        .entry(id.to_owned())
+                        .or_insert_with(BTreeMap::new)
+                        .insert((grant.version, grant.account_key.clone()), grant.clone());
                 }
                 let mut accepted = HashMap::new();
-                for (id, grant) in grants {
-                    if crate::codex_grant::claim_codex_grant(&tx, &id, &grant)
-                        .await
-                        .map_err(|e| StoreError::Database(e.to_string()))?
-                    {
-                        accepted.insert(id, grant);
+                for (id, candidates) in grants {
+                    // A higher generation retires all older ones. For a tie, prefer
+                    // the identified account on first claim. A held revision always
+                    // wins, including an as-yet unbound slot fallback.
+                    let mut candidates = candidates.into_values().rev().peekable();
+                    let newest = candidates.peek().and_then(|g| g.version);
+                    for grant in candidates.take_while(|g| g.version == newest) {
+                        if crate::codex_grant::claim_codex_grant(&tx, &id, &grant)
+                            .await
+                            .map_err(|e| StoreError::Database(e.to_string()))?
+                        {
+                            accepted.insert(id, grant);
+                            break;
+                        }
                     }
                 }
                 penalty_upserts.retain(|p| {
