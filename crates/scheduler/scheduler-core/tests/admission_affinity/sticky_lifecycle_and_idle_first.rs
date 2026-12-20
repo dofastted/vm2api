@@ -210,7 +210,10 @@ pub(crate) async fn sticky_ssot_generations_reset_spill_and_subagent_parent_node
     });
     assert_eq!(del_hit.deleted, 1);
     assert_eq!(del_hit.reset_watermarks.len(), 1);
-    assert_eq!(del_hit.reset_watermarks[0].scope_key, "session:s_ssot");
+    assert_eq!(
+        del_hit.reset_watermarks[0].scope_key,
+        r#"seat:["session","pool_ssot","claude","s_ssot","k1"]"#
+    );
     assert_eq!(del_hit.reset_watermarks[0].reset_generation, 3);
 
     // Pre-commit re-acquire after reset sees reset_generation=3, sticky_generation=4 even if dropped without commit
@@ -1768,10 +1771,9 @@ pub(crate) async fn slot_switch_releases_l1_keeps_l2_until_expiry() {
     );
     let drained = eng.drain_persistence(DrainRequest::default()).unwrap();
     assert!(
-        drained
-            .sticky_reset_watermarks
-            .iter()
-            .any(|w| w.scope_key == "session:s_atom" && w.reset_generation >= 1),
+        drained.sticky_reset_watermarks.iter().any(|w| w.scope_key
+            == r#"seat:["session","pool_sw_atom","claude","s_atom","k1"]"#
+            && w.reset_generation >= 1),
         "switch must persist bumped session reset watermark: {:?}",
         drained.sticky_reset_watermarks
     );

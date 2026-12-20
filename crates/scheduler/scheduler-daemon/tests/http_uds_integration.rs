@@ -1718,7 +1718,10 @@ async fn http_sticky_delete_record_reset_and_acquire_ssot_fields() {
     .await;
     assert_eq!(st_d, StatusCode::OK);
     assert_eq!(del_d["deleted"], 0);
-    assert_eq!(del_d["reset_watermarks"][0]["scope_key"], "session:hs_1");
+    assert_eq!(
+        del_d["reset_watermarks"][0]["scope_key"],
+        r#"seat:["session","pool_main","claude","hs_1","k1"]"#
+    );
     assert_eq!(del_d["reset_watermarks"][0]["reset_generation"], 1);
 
     let (st2, acq2) = send_router(

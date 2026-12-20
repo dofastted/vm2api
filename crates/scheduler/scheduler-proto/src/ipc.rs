@@ -108,7 +108,7 @@ pub struct StickyDeleteKeyDto {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StickyResetWatermarkDto {
-    /// "session:<id>" | "machine:<id>" | "node:<node_key>" | "pool:<pool_id>" | "all"
+    /// "seat:<five-column JSON key>" | "machine:<id>" | "node:<node_key>" | "pool:<pool_id>" | "all"
     pub scope_key: CompactString,
     pub reset_generation: u64,
     pub updated_at_ms: u64,

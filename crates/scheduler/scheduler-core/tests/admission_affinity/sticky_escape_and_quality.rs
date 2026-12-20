@@ -1435,7 +1435,7 @@ pub(crate) async fn sticky_escape_error_rate_checks_peer_quality_and_hysteresis(
         !drained_t2
             .sticky_reset_watermarks
             .iter()
-            .any(|w| w.scope_key == "session:s-err"),
+            .any(|w| w.scope_key == r#"seat:["session","pool_err_peer","claude","s-err","k1"]"#),
         "s-err must have 0 reset_watermark increments when peer is also unhealthy: {:?}",
         drained_t2.sticky_reset_watermarks
     );
@@ -1482,7 +1482,7 @@ pub(crate) async fn sticky_escape_error_rate_checks_peer_quality_and_hysteresis(
         !drained_t2b
             .sticky_reset_watermarks
             .iter()
-            .any(|w| w.scope_key == "session:s-err"),
+            .any(|w| w.scope_key == r#"seat:["session","pool_err_peer","claude","s-err","k1"]"#),
         "s-err must have 0 reset_watermark increments when peer is borderline: {:?}",
         drained_t2b.sticky_reset_watermarks
     );

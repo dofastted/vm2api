@@ -471,7 +471,7 @@ async fn bootstrap_hydrates_reset_watermarks_without_dirtying_and_drains_on_dele
     assert_eq!(drained.sticky_reset_watermarks.len(), 1);
     assert_eq!(
         drained.sticky_reset_watermarks[0].scope_key,
-        "session:s_hyd"
+        r#"seat:["session","pool_wm","claude","s_hyd","k1"]"#
     );
     assert_eq!(drained.sticky_reset_watermarks[0].reset_generation, 6);
 

@@ -323,6 +323,69 @@ struct Gateway {
     uds: Client,
 }
 
+#[tokio::test]
+async fn caller_reset_preserves_same_name_peer_in_pg() {
+    let mut failures = Vec::new();
+    for codex in [false, true] {
+        for fault in [false, true] {
+            let Some(pg) = TestPg::open("seat_caller").await else {
+                return;
+            };
+            super::fixtures::pg::seed_e2e_pg(&pg.pool, "fake-seat", "http://127.0.0.1:1").await;
+            let store = SchedulerPersistenceStore::new(StoreDatabase::Postgres(pg.pool.clone()));
+            let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+            let engine = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
+            bootstrap_seats(&engine, codex, 4, true, &[]);
+            for (caller, exclude) in [("A", "B"), ("B", "A")] {
+                let lease = engine
+                    .acquire(pinned(codex, caller, caller, exclude))
+                    .await
+                    .unwrap();
+                finish_parent(&engine, lease.lease_id);
+            }
+            assert_eq!(flush(&engine, &store).await, 2);
+            if fault {
+                let lease = engine
+                    .acquire(pinned(codex, "fault", "A", "B"))
+                    .await
+                    .unwrap();
+                assert!(
+                    engine
+                        .release(scheduler_proto::ReleaseRequest {
+                            lease_id: lease.lease_id,
+                            outcome: scheduler_proto::ReleaseOutcome::Error,
+                            http_status: Some(529),
+                            error_class: Some(scheduler_proto::ErrorClass::Overloaded529),
+                            ..Default::default()
+                        })
+                        .released
+                );
+            } else {
+                let deleted = engine.delete_sticky(&StickyQuery {
+                    node_key: Some(if codex { "codex_vm:A" } else { "claude_vm:A" }.into()),
+                    record_reset: Some(true),
+                    ..Default::default()
+                });
+                assert_eq!(deleted.deleted, 1);
+            }
+            assert!(flush(&engine, &store).await >= 2);
+            assert!(probe_parent(&engine, pinned(codex, "hot", "B", "A"), true).await);
+            let rows = store
+                .load_active_sticky_bindings(clock.current_ms())
+                .await
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].api_key_id, "B");
+            let cold = restore_seats(&store, clock, codex).await;
+            if !probe_parent(&cold, pinned(codex, "cold", "B", "A"), true).await {
+                failures.push((codex, fault));
+            }
+            pg.cleanup().await;
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
 impl Gateway {
     async fn start(tmp: &TempDir, pg: &TestPg, role: &str) -> Self {
         let marker = tmp.path.join(format!("{role}.active"));

@@ -74,13 +74,24 @@ impl SchedulerEngine {
             &req.origin_pool_id,
             now,
         );
-        let wm_max = self.max_reset_watermark(
+        let mut wm_max = self.max_reset_watermark(
             &slot.session_key,
             &pool.id,
             &slot.node_key,
             req.machine_id.as_deref(),
             now,
         );
+        // Legacy resets have no caller identity. They can request a switch
+        // on acquire but cannot revoke another caller's restored seat.
+        if !self.reset_watermarks.is_empty()
+            && !slot.session_key.session_id.is_empty()
+            && let Some(legacy) = self
+                .reset_watermarks
+                .get(format!("session:{}", slot.session_key.session_id).as_str())
+            && now.saturating_sub(legacy.updated_at_ms) <= super::RESET_WATERMARK_TTL_MS
+        {
+            wm_max = wm_max.max(legacy.reset_generation);
+        }
         let reset_generation = if prior_info.as_ref().is_some_and(|(_, pg)| *pg > wm_max) {
             0
         } else {

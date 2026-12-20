@@ -275,8 +275,7 @@ impl SchedulerEngine {
                 self.remove_session_binding(&k, false, |v| v.pinned_node == *node_key)
             {
                 if record_watermark && !removed_k.session_id.is_empty() {
-                    let scope_key =
-                        CompactString::from(format!("session:{}", removed_k.session_id));
+                    let scope_key = removed_k.reset_scope();
                     self.bump_reset_watermark(
                         &scope_key,
                         removed_v.generation.max(1),
@@ -332,12 +331,16 @@ impl SchedulerEngine {
         stick_generation: u64,
         now: u64,
     ) {
-        self.unbind_session_stick_preserving_prior(s_key, node_key);
+        let removed = self.unbind_session_stick_for_node(s_key, node_key);
         self.remove_node_held_seat(node_key, s_key);
         if !s_key.session_id.is_empty() {
             let mut bumped = BTreeMap::new();
-            let scope_key = CompactString::from(format!("session:{}", s_key.session_id));
-            self.bump_reset_watermark(&scope_key, stick_generation.max(1), now, &mut bumped);
+            self.bump_reset_watermark(
+                &s_key.reset_scope(),
+                removed.max(stick_generation).max(1),
+                now,
+                &mut bumped,
+            );
             self.prune_reset_watermarks(now);
         }
     }
@@ -426,8 +429,7 @@ impl SchedulerEngine {
         let removed_gen = self.unbind_session_stick_for_node(&lease.session_key, &lease.node_key);
         if !lease.session_key.session_id.is_empty() {
             let mut bumped = BTreeMap::new();
-            let scope_key =
-                CompactString::from(format!("session:{}", lease.session_key.session_id));
+            let scope_key = lease.session_key.reset_scope();
             let min_gen = removed_gen.max(lease.prior_generation).max(1);
             self.bump_reset_watermark(&scope_key, min_gen, now, &mut bumped);
             self.prune_reset_watermarks(now);
@@ -564,8 +566,7 @@ impl SchedulerEngine {
             }
         };
         if !s_key.session_id.is_empty() {
-            let sk = format!("session:{}", s_key.session_id);
-            check_key(&sk, &mut wm_max);
+            check_key(&s_key.reset_scope(), &mut wm_max);
         }
         if let Some(mid) = machine_id.filter(|m| !m.is_empty()) {
             let mk = format!("machine:{mid}");
@@ -613,10 +614,16 @@ impl SchedulerEngine {
                 scope_key: scope_key.clone(),
                 ..Default::default()
             });
-        current.reset_generation = current
-            .reset_generation
-            .saturating_add(1)
-            .max(min_removed_gen);
+        // A scoped revocation denotes the removed generation. A repeated
+        // fault for that generation must not invalidate its replacement.
+        if scope_key.starts_with("seat:") {
+            current.reset_generation = current.reset_generation.max(min_removed_gen);
+        } else {
+            current.reset_generation = current
+                .reset_generation
+                .saturating_add(1)
+                .max(min_removed_gen);
+        }
         current.updated_at_ms = current.updated_at_ms.max(now);
         let dto = current.clone();
         drop(current);
@@ -759,8 +766,7 @@ impl SchedulerEngine {
                     deleted += 1;
                     max_removed_gen = max_removed_gen.max(removed_v.generation);
                     if record_reset && !removed_k.session_id.is_empty() {
-                        let scope_key =
-                            CompactString::from(format!("session:{}", removed_k.session_id));
+                        let scope_key = removed_k.reset_scope();
                         self.bump_reset_watermark(
                             &scope_key,
                             removed_v.generation,
@@ -789,8 +795,24 @@ impl SchedulerEngine {
 
             if record_reset {
                 if let Some(sid) = q.session_id.as_deref().filter(|s| !s.is_empty()) {
-                    let scope_key = CompactString::from(format!("session:{sid}"));
-                    self.bump_reset_watermark(&scope_key, max_removed_gen, now, &mut bumped);
+                    // A quiet delete followed by an explicit reset can still
+                    // identify its retired keys. Never infer a VM or device.
+                    if deleted == 0 && q.node_key.is_none() && q.machine_id.is_none() {
+                        for retired in self.retired_sessions.iter() {
+                            let key = retired.key();
+                            if key.session_id == sid
+                                && q.pool_id.as_ref().is_none_or(|p| *p == key.pool_id)
+                                && q.model_family.is_none_or(|m| m == key.model_family)
+                            {
+                                self.bump_reset_watermark(
+                                    &key.reset_scope(),
+                                    *retired,
+                                    now,
+                                    &mut bumped,
+                                );
+                            }
+                        }
+                    }
                 } else if let Some(mid) = q.machine_id.as_deref().filter(|m| !m.is_empty()) {
                     let scope_key = CompactString::from(format!("machine:{mid}"));
                     self.bump_reset_watermark(&scope_key, max_removed_gen, now, &mut bumped);

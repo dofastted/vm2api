@@ -578,6 +578,58 @@ async fn child_admission(
 }
 
 #[tokio::test]
+async fn peer_survives_scoped_reset_on_daemon_restore() {
+    for codex in [false, true] {
+        for fault in [false, true] {
+            let daemon = Scheduler::start().await;
+            let snap = snapshot(codex, 2);
+            daemon.bootstrap(&snap, json!([])).await;
+            for (caller, exclude) in [("A", "B"), ("B", "A")] {
+                let id = daemon.commit(on_vm(codex, caller, caller, exclude)).await;
+                daemon.release(id).await;
+            }
+            let batch = daemon.call("persistence/drain", json!({})).await;
+            let peer = batch["sticky_upserts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["api_key_id"] == "B")
+                .unwrap();
+            daemon
+                .call(
+                    "persistence/drain",
+                    json!({"ack_only":true,"ack_batch_id":batch["batch_id"]}),
+                )
+                .await;
+            if fault {
+                let lease = daemon
+                    .call("schedule/acquire", json!(on_vm(codex, "fault", "A", "B")))
+                    .await;
+                daemon.call("schedule/release",json!({"lease_id":lease["lease_id"],"outcome":"error","http_status":529,"error_class":ErrorClass::Overloaded529})).await;
+            } else {
+                daemon
+                    .call(
+                        "sticky",
+                        json!({"node_key":snap.nodes[0].node_key,"record_reset":true}),
+                    )
+                    .await;
+            }
+            let batch = daemon.call("persistence/drain", json!({})).await;
+            assert_eq!(batch["sticky_deletes"][0]["api_key_id"], "A");
+            assert!(
+                restored_on_b(
+                    codex,
+                    "B",
+                    json!([peer]),
+                    batch["sticky_reset_watermarks"].clone()
+                )
+                .await
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn recreated_parent_beats_a_future_dated_revocation_on_bootstrap() {
     for codex in [false, true] {
         for moving in [true, false] {
@@ -700,7 +752,10 @@ async fn deleted_parent_cannot_be_restored_by_a_late_bootstrap() {
                         .unwrap()
                         .iter()
                         .any(|wm| {
-                            wm["scope_key"] == "session:P" && wm["reset_generation"] == 1
+                            let family = if codex { "openai" } else { "claude" };
+                            wm["scope_key"]
+                                == format!("seat:{}", json!(["session", "p", family, "P", "A"]))
+                                && wm["reset_generation"] == 1
                         })
                 );
             }
