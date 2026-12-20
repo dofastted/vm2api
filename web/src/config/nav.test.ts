@@ -4,6 +4,7 @@ import {
   ROUTE_VIEWS,
   backendSupportsViewerRoles,
   canOpenPath,
+  canonicalPath,
   hasPanelView,
   normalizeMeViews,
   viewForPath,
@@ -138,6 +139,41 @@ describe('nested pages follow their parent view', () => {
   ] as const)('%s → %s', (path, view) => {
     expect(viewForPath(path)).toBe(view)
   })
+
+  // Round 2 P1-1：TanStack 路由大小写不敏感，鉴权按同一规范路径查表。
+  it.each([
+    ['/VM/one', 'vm'],
+    ['/Vm', 'vm'],
+    ['/vm/one/', 'vm'],
+    ['//vm//one', 'vm'],
+    ['/Slot-Lifecycle', 'slots'],
+    ['/SLOT-LIFECYCLE/', 'slots'],
+    ['/Gemini-Audit', 'gemini-audit'],
+    ['/Gemini-Audit?tab=bindings', 'gemini-audit'],
+    ['/Users', 'users'],
+  ] as const)('matches %s case-insensitively → %s', (path, view) => {
+    expect(viewForPath(path)).toBe(view)
+  })
+
+  it('canonicalizes paths the way the router matches them', () => {
+    expect(canonicalPath('/VM/One/')).toBe('/vm/one')
+    expect(canonicalPath('/Overview?x=1#y')).toBe('/overview')
+    expect(canonicalPath('//vm//a//')).toBe('/vm/a')
+    expect(canonicalPath('/')).toBe('/')
+    expect(canonicalPath('')).toBe('/')
+  })
+
+  it.each(['gemini_viewer', 'pool_viewer'] as const)(
+    '%s cannot reach admin pages through mixed-case paths',
+    (role) => {
+      const views = normalizeMeViews(role, ['vm', 'logs'])!
+      expect(canOpenPath(views, '/Slot-Lifecycle')).toBe(false)
+      expect(canOpenPath(views, '/Gemini-Audit')).toBe(false)
+      expect(canOpenPath(views, '/USERS')).toBe(false)
+      expect(canOpenPath(views, '/VM')).toBe(true)
+      expect(canOpenPath(views, '/Logs/')).toBe(true)
+    }
+  )
 
   it('leaves unknown paths to the not-found page', () => {
     expect(viewForPath('/nope')).toBeUndefined()
@@ -387,5 +423,90 @@ describe('/me views from the companion backend (#4645)', () => {
   it('keeps a missing view list unrestricted only for non-viewer roles', () => {
     expect(normalizeMeViews('admin', undefined)).toBeUndefined()
     expect(normalizeMeViews('pool_viewer', undefined)).toEqual(['vm', 'logs'])
+  })
+})
+
+// Round 2 P2-1：角色缺失或不认识又没有 views，不能退回「全部放行」。
+describe('/me without a known role', () => {
+  it.each([undefined, null, '', 'guest', 'Admin'])(
+    'role %j without views gets no pages',
+    (role) => {
+      for (const raw of [undefined, null]) {
+        const views = normalizeMeViews(role, raw)
+        expect(views).toEqual([])
+        expect(navGroupsFor(views)).toEqual([])
+        for (const path of [
+          '/slot-lifecycle',
+          '/gemini-audit',
+          '/users',
+          '/settings',
+          '/overview',
+          '/vm',
+        ]) {
+          expect(canOpenPath(views, path)).toBe(false)
+        }
+      }
+    }
+  )
+
+  it('still honours an explicit view list for an unknown role', () => {
+    expect(normalizeMeViews('guest', ['logs'])).toEqual(['logs'])
+    // 未知角色不补「账号生命周期」，补齐只给 admin / super / user 的老后端兼容。
+    expect(normalizeMeViews('guest', ['vm'])).toEqual(['vm'])
+  })
+
+  it('is idempotent, so the guard and the sidebar can re-apply it', () => {
+    for (const [role, raw] of [
+      ['admin', BASELINE_ME_VIEWS.admin],
+      ['user', ['/vm', '/logs']],
+      ['gemini_viewer', ['/vm', '/logs', '/users']],
+      ['guest', undefined],
+      ['admin', undefined],
+    ] as const) {
+      const once = normalizeMeViews(role, raw)
+      expect(normalizeMeViews(role, once)).toEqual(once)
+    }
+  })
+})
+
+// Round 2 P2-2：`hasPanelView` 一直接受 `/vm` 写法，归一化也要先去掉前导斜杠。
+describe('/me views with leading slashes', () => {
+  it.each(['gemini_viewer', 'pool_viewer'] as const)(
+    '%s with ["/vm","/logs"] behaves like bare IDs',
+    (role) => {
+      const views = normalizeMeViews(role, ['/vm', '/logs'])!
+      expect(views).toEqual(['vm', 'logs'])
+      expect(views).toEqual(normalizeMeViews(role, ['vm', 'logs']))
+      expect(canOpenPath(views, '/vm')).toBe(true)
+      expect(canOpenPath(views, '/logs')).toBe(true)
+      expect(canOpenPath(views, '/lifecycles')).toBe(false)
+      expect(navGroupsFor(views)).toEqual(navGroupsFor(['vm', 'logs']))
+    }
+  )
+
+  it('caps slashed overbroad viewer lists the same way', () => {
+    expect(
+      normalizeMeViews('gemini_viewer', ['//vm', '/users', '/slots', 'logs'])
+    ).toEqual(['vm', 'logs'])
+  })
+
+  it('legacy admin ["/overview","/vm","/logs"] keeps 账号生命周期', () => {
+    const slashed = normalizeMeViews('admin', ['/overview', '/vm', '/logs'])!
+    expect(slashed).toEqual(
+      normalizeMeViews('admin', ['overview', 'vm', 'logs'])
+    )
+    expect(slashed).toContain('lifecycles')
+    expect(canOpenPath(slashed, '/lifecycles')).toBe(true)
+    expect(canOpenPath(slashed, '/overview')).toBe(true)
+  })
+
+  it('recognises slashed AFO views as the new backend', () => {
+    expect(backendSupportsViewerRoles(['/slots'])).toBe(true)
+    expect(backendSupportsViewerRoles(['/gemini-audit'])).toBe(true)
+    // 新后端不补 lifecycles：它自己决定下发与否。
+    expect(normalizeMeViews('super', ['/vm', '/slots'])).toEqual([
+      'vm',
+      'slots',
+    ])
   })
 })

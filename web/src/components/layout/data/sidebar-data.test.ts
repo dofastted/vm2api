@@ -71,8 +71,30 @@ describe('sidebar permissions', () => {
     const all = navGroupsFor(null).flatMap((g) => g.items.map((i) => i.url))
     expect(all).toContain('/gemini-audit')
     expect(all).toContain('/slot-lifecycle')
-    // 已知角色、后端没给 views（旧服务端）仍按原规则全部放行。
-    expect(visibleNavGroups({ views: undefined })).toEqual(navGroupsFor(null))
+    // 已知可写角色、后端没给 views（旧服务端）仍按原规则全部放行。
+    for (const role of ['admin', 'super', 'user']) {
+      expect(visibleNavGroups({ role, views: undefined })).toEqual(
+        navGroupsFor(null)
+      )
+    }
+  })
+
+  // Round 2 P2-1：角色缺失或不认识、又没有 views 时不显示任何管理分组。
+  it.each([undefined, null, '', 'guest'])(
+    'shows nothing for role %j when /me omits views',
+    (role) => {
+      expect(visibleNavGroups({ role, views: undefined })).toEqual([])
+      expect(visibleNavGroups({ role, views: null })).toEqual([])
+      expect(visibleNavGroups({ views: undefined })).toEqual([])
+    }
+  )
+
+  it('normalizes slashed view IDs before filtering the sidebar', () => {
+    const urls = visibleNavGroups({
+      role: 'pool_viewer',
+      views: ['/vm', '/logs'],
+    }).flatMap((g) => g.items.map((i) => i.url))
+    expect(urls).toEqual(['/logs', '/vm'])
   })
 
   it('caps a known viewer to 日志 / 虚拟机 even when /me omits views', () => {

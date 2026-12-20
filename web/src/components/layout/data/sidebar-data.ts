@@ -1,4 +1,4 @@
-import { canOpenPath } from '@/config/nav'
+import { canOpenPath, normalizeMeViews } from '@/config/nav'
 import {
   Boxes,
   Cable,
@@ -88,10 +88,14 @@ export function navGroupsFor(views?: readonly string[] | null): NavGroup[] {
  * read-only viewer never sees admin links flash before its role arrives.
  */
 export function visibleNavGroups(
-  me: { views?: readonly string[] | null } | null | undefined
+  me:
+    | { role?: string | null; views?: readonly string[] | null }
+    | null
+    | undefined
 ): NavGroup[] {
   if (!me) return []
-  return navGroupsFor(me.views)
+  // 角色缺失或不认识又没有 views 时归一成空表，不退回「全部分组」。
+  return navGroupsFor(normalizeMeViews(me.role, me.views))
 }
 
 /** Landing page for a role: 总览, else 虚拟机, else its first sidebar page. */

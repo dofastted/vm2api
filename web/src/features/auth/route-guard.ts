@@ -1,6 +1,6 @@
 import { isCancelledError, type QueryClient } from '@tanstack/react-query'
 import { redirect, type ParsedLocation } from '@tanstack/react-router'
-import { canOpenPath } from '@/config/nav'
+import { canonicalPath, canOpenPath, normalizeMeViews } from '@/config/nav'
 import type { MeResponse } from '@/types/panel-auth'
 import { toast } from 'sonner'
 import { ApiError } from '@/lib/api'
@@ -9,9 +9,9 @@ import { homePathFor } from '@/components/layout/data/sidebar-data'
 import { meQueryOptions } from './queries'
 import { isViewerRole } from './read-only'
 
-/** `/vm/<id>`（单槽详情），不含 `/vm` 列表本身。 */
+/** `/vm/<id>`（单槽详情），不含 `/vm` 列表本身；大小写、末尾斜杠与路由匹配口径一致。 */
 export function isVmDetailPath(pathname: string): boolean {
-  return /^\/vm\/[^/?#]+/.test(pathname)
+  return /^\/vm\/[^/]+/.test(canonicalPath(pathname))
 }
 
 // Welcome, the sidebar logo and the error pages all link here as the console
@@ -65,9 +65,11 @@ export async function guardPanelRoute({
   if (isViewerRole(me.role) && isVmDetailPath(location.pathname)) {
     throw redirect({ to: '/vm', replace: true })
   }
-  if (canOpenPath(me.views, location.pathname)) return me
-  if (!preload && location.pathname !== CONSOLE_ENTRY) {
+  // 不依赖缓存里的 me 已经归一过：未知角色缺 views 时这里同样收紧为空表。
+  const views = normalizeMeViews(me.role, me.views)
+  if (canOpenPath(views, location.pathname)) return me
+  if (!preload && canonicalPath(location.pathname) !== CONSOLE_ENTRY) {
     toast.error('无权访问该页面', { id: 'panel-route-forbidden' })
   }
-  throw redirect({ to: homePathFor(me.views), replace: true })
+  throw redirect({ to: homePathFor(views), replace: true })
 }

@@ -110,12 +110,30 @@ export const ROUTE_VIEWS = {
   '/gemini-audit': 'gemini-audit',
 } as const satisfies Record<AuthenticatedPath, ViewId | null>
 
+/**
+ * 路由匹配大小写不敏感（`/VM/one`、`/Slot-Lifecycle` 都能进页面），鉴权也按同一口径：
+ * 去掉查询串和锚点、转小写、合并重复斜杠、去掉末尾斜杠。
+ */
+export function canonicalPath(path: string): string {
+  const bare = path
+    .split(/[?#]/)[0]
+    .toLowerCase()
+    .replace(/\/{2,}/g, '/')
+  const trimmed = bare.replace(/\/+$/, '')
+  return trimmed.startsWith('/') ? trimmed || '/' : `/${trimmed}`
+}
+
 /** `undefined` = not a console page (left to the not-found route). */
 export function viewForPath(path: string): ViewId | null | undefined {
-  const head = `/${path.split(/[?#]/)[0].split('/').find(Boolean) ?? ''}`
+  const head = `/${canonicalPath(path).split('/').find(Boolean) ?? ''}`
   return head in ROUTE_VIEWS
     ? ROUTE_VIEWS[head as keyof typeof ROUTE_VIEWS]
     : undefined
+}
+
+/** 视图 ID 统一成不带前导斜杠的裸 ID（后端历史上两种写法都下发过）。 */
+export function canonicalViewId(view: string): string {
+  return view.replace(/^\/+/, '')
 }
 
 /** Missing views list = server without panel roles (show everything). */
@@ -124,7 +142,7 @@ export function hasPanelView(
   view: ViewId
 ): boolean {
   if (views == null) return true
-  return views.includes(view) || views.includes(`/${view}`)
+  return views.some((v) => canonicalViewId(v) === view)
 }
 
 export function canOpenPath(
@@ -148,33 +166,40 @@ const AFO_ACL_VIEWS: readonly string[] = ['gemini-audit', 'slots']
 export function backendSupportsViewerRoles(
   views: readonly string[] | null | undefined
 ): boolean {
-  return (views ?? []).some((v) => AFO_ACL_VIEWS.includes(v))
+  return (views ?? []).some((v) => AFO_ACL_VIEWS.includes(canonicalViewId(v)))
 }
 
+const WRITABLE_ROLES: readonly string[] = ['admin', 'super', 'user']
+
 /**
- * 把 `/api/panel/me` 下发的视图归一成前端守卫、侧栏共用的那一份：
+ * 把 `/api/panel/me` 下发的视图归一成前端守卫、侧栏共用的那一份（可重复调用，结果不变）：
+ * - 视图 ID 去掉前导斜杠并去重；
  * - 只读客户无论后端给没给 `views`，最多只能看 `vm` / `logs`；
  * - 老后端（`views` 不含任何新版 AFO 视图）里，有 `vm` 的 admin / super / user
  *   继续能打开账号生命周期（旧版 `/lifecycles` 跟随 `vm` 视图）；
- * - 其余角色缺 `views` 时保持 `undefined`（没有角色表的服务端，全部放行）。
+ * - admin / super / user 缺 `views` 时保持 `undefined`（没有角色表的服务端，全部放行）；
+ * - 角色缺失或不认识（`undefined`、空串、`guest`…）又缺 `views` 时一律收紧为空表，
+ *   不能当成「全部放行」。
  */
 export function normalizeMeViews(
   role: string | null | undefined,
   views: readonly string[] | null | undefined
 ): string[] | undefined {
+  const ids =
+    views == null ? undefined : [...new Set(views.map(canonicalViewId))]
   if (role === 'gemini_viewer' || role === 'pool_viewer') {
-    if (views == null) return [...VIEWER_MAX_VIEWS]
-    return views.filter((v) => VIEWER_MAX_VIEWS.includes(v))
+    if (ids == null) return [...VIEWER_MAX_VIEWS]
+    return ids.filter((v) => VIEWER_MAX_VIEWS.includes(v))
   }
-  if (views == null) return undefined
-  const out = [...views]
+  const writable = WRITABLE_ROLES.includes(role ?? '')
+  if (ids == null) return writable ? undefined : []
   if (
-    !backendSupportsViewerRoles(views) &&
-    out.includes('vm') &&
-    !out.includes('lifecycles') &&
-    (role === 'admin' || role === 'super' || role === 'user')
+    writable &&
+    !backendSupportsViewerRoles(ids) &&
+    ids.includes('vm') &&
+    !ids.includes('lifecycles')
   ) {
-    out.push('lifecycles')
+    ids.push('lifecycles')
   }
-  return out
+  return ids
 }

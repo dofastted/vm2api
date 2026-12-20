@@ -96,6 +96,101 @@ describe('panel route guard', () => {
     }
   })
 
+  // Round 2 P1-1：路由大小写不敏感，守卫也按规范路径判断，在任何 loader 之前拦下。
+  it.each(['gemini_viewer', 'pool_viewer'] as const)(
+    '%s is stopped on mixed-case and trailing-slash paths before any loader',
+    async (role) => {
+      const viewer: MeResponse = { user: 'cust', role, views: ['vm', 'logs'] }
+      for (const path of ['/VM/one', '/Vm/One/', '/vm/one/', '//vm//one']) {
+        const options = await redirectOf(guard(client(viewer), path))
+        expect(options).toMatchObject({ to: '/vm', replace: true })
+      }
+      for (const path of [
+        '/Slot-Lifecycle',
+        '/SLOT-LIFECYCLE/',
+        '/Gemini-Audit',
+        '/gemini-audit/',
+        '/Users',
+      ]) {
+        const options = await redirectOf(guard(client(viewer), path))
+        expect(options).toMatchObject({ to: '/vm', replace: true })
+      }
+      await expect(guard(client(viewer), '/VM')).resolves.toEqual(viewer)
+      await expect(guard(client(viewer), '/Logs/')).resolves.toEqual(viewer)
+    }
+  )
+
+  it('keeps mixed-case paths working for roles allowed there', async () => {
+    const admin: MeResponse = {
+      user: 'root',
+      role: 'admin',
+      views: ['overview', 'vm', 'slots', 'gemini-audit'],
+    }
+    await expect(guard(client(admin), '/VM/one')).resolves.toEqual(admin)
+    await expect(guard(client(admin), '/Slot-Lifecycle')).resolves.toEqual(
+      admin
+    )
+    await expect(guard(client(admin), '/Gemini-Audit/')).resolves.toEqual(admin)
+    // 规范后等于 /overview 的入口照样不弹「无权访问」。
+    const options = await redirectOf(guard(client(TENANT), '/Overview/'))
+    expect(options).toMatchObject({ to: '/vm' })
+    expect(toastError).not.toHaveBeenCalled()
+  })
+
+  // Round 2 P2-1：角色缺失或不认识又没有 views，不能当成「全部放行」。
+  it.each([undefined, '', 'guest'])(
+    'fails closed for role %j without views',
+    async (role) => {
+      const me = { user: 'x', role } as unknown as MeResponse
+      for (const path of [
+        '/slot-lifecycle',
+        '/gemini-audit',
+        '/users',
+        '/settings/about',
+        '/overview',
+        '/vm',
+      ]) {
+        const options = await redirectOf(guard(client(me), path))
+        expect(options).toMatchObject({ to: '/welcome', replace: true })
+      }
+      // 不在控制台表里的页面（欢迎页、未知路径）照旧放行，不会循环跳转。
+      await expect(guard(client(me), '/welcome')).resolves.toEqual(me)
+    }
+  )
+
+  it('fails closed for an unknown role fetched from /me without views', async () => {
+    const fetchMock = vi.fn(() =>
+      Promise.resolve(meResponse(200, { user: 'g', role: 'guest' }))
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    const queryClient = client()
+    const options = await redirectOf(guard(queryClient, '/slot-lifecycle'))
+    expect(options).toMatchObject({ to: '/welcome' })
+    expect(queryClient.getQueryData(meQueryOptions().queryKey)).toEqual({
+      user: 'g',
+      role: 'guest',
+      views: [],
+    })
+  })
+
+  // Round 2 P2-2：带前导斜杠的视图 ID 与裸 ID 同样生效。
+  it('accepts slashed view IDs for viewers and legacy admins', async () => {
+    const viewer = {
+      user: 'cust',
+      role: 'pool_viewer',
+      views: ['/vm', '/logs'],
+    } as MeResponse
+    await expect(guard(client(viewer), '/vm')).resolves.toEqual(viewer)
+    const blocked = await redirectOf(guard(client(viewer), '/users'))
+    expect(blocked).toMatchObject({ to: '/vm' })
+    const legacy = {
+      user: 'root',
+      role: 'admin',
+      views: ['/overview', '/vm', '/logs'],
+    } as MeResponse
+    await expect(guard(client(legacy), '/lifecycles')).resolves.toEqual(legacy)
+  })
+
   it('redirects a viewer whose /me omits views off privileged pages', async () => {
     const fetchMock = vi.fn(() =>
       Promise.resolve(meResponse(200, { user: 'pv', role: 'pool_viewer' }))
