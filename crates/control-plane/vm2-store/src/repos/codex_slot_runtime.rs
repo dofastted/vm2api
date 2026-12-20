@@ -560,10 +560,50 @@ impl CodexSlotRuntimeRepo {
         Ok(committed(Some(saved), &["codex_slot_runtime"]))
     }
 
+    /// Only an authenticated refresh/probe may resolve the slot fallback. Never
+    /// let an ordinary observation choose an account for a claimed generation.
+    pub async fn bind_refresh_account(&self, id: &str, grant: &CodexGrant) -> Result<bool> {
+        let Some(version) = grant.version else {
+            return Ok(false);
+        };
+        if !grant.account_key.starts_with("openai:") {
+            return Ok(false);
+        }
+        let mut c = self.store.db().write().await?;
+        let tx = c.transaction().await?;
+        // claim holds both the advisory and revision locks even on mismatch.
+        if claim_codex_grant(&tx, id, grant).await? {
+            tx.commit().await?;
+            return Ok(true);
+        }
+        let accepted = tx
+            .execute(
+                "UPDATE codex_slot_revision SET grant_account=$3 WHERE vm_id=$1
+             AND grant_version=$2::text::numeric AND grant_account IS NULL",
+                &[&id, &version.to_string(), &grant.account_key.as_str()],
+            )
+            .await?
+            == 1;
+        if accepted {
+            // Windows accumulated before identity discovery belong to this same
+            // generation. Tag them before a partial frame merges into the row.
+            tx.execute(
+                "UPDATE codex_slot_runtime SET extra_json=jsonb_set(extra_json::jsonb,
+                '{codex_quota_account}',to_jsonb($3::text))::text WHERE vm_id=$1
+                AND extra_json::jsonb->>'codex_grant_version'=$2
+                AND extra_json::jsonb->>'codex_quota_account' IS NULL",
+                &[&id, &version.to_string(), &grant.account_key.as_str()],
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(accepted)
+    }
+
     pub async fn replace_grant(&self, id: &str, grant: &CodexGrant) -> Result<Committed<bool>> {
         let mut c = self.store.db().write().await?;
         let tx = c.transaction().await?;
-        let accepted = claim_codex_grant(&tx, id, grant).await?;
+        let accepted = gateway_store::codex_grant::replace_codex_grant(&tx, id, grant).await?;
         tx.commit().await?;
         Ok(committed_if(accepted, accepted, &["codex_slot_runtime"]))
     }
