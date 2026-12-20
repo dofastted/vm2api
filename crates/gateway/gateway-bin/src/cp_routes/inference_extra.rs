@@ -326,7 +326,11 @@ pub async fn handle_openai_completions_http(
     let raw_bytes = match axum::body::to_bytes(body, state.max_body_bytes).await {
         Ok(b) => b,
         Err(e) => {
-            let resp = crate::proxy::body_read_error_response(WireProtocol::OpenAiChat, e);
+            let resp = crate::proxy::body_read_error_response(
+                WireProtocol::OpenAiChat,
+                e,
+                state.max_body_bytes,
+            );
             return stamp_dataplane_response(resp, Some(WireProtocol::OpenAiChat), req_id.as_str())
                 .await;
         }
@@ -1636,6 +1640,7 @@ async fn read_bounded_decompressed_body(
             return Err(crate::proxy::body_read_error_response(
                 WireProtocol::OpenAiResponses,
                 e,
+                max_bytes,
             ));
         }
         Err(_) => {

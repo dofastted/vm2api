@@ -1286,14 +1286,23 @@ async fn body_read_error_distinguishes_length_limit_413_from_stream_reset_400() 
     let len_err = axum::body::to_bytes(Body::from(vec![b'a'; 64]), 16)
         .await
         .expect_err("body exceeding limit must error");
-    let resp_413 = body_read_error_response(WireProtocol::OpenAiResponses, len_err);
+    let resp_413 = body_read_error_response(WireProtocol::OpenAiResponses, len_err, 16);
     assert_eq!(resp_413.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let body = axum::body::to_bytes(resp_413.into_body(), 4096)
+        .await
+        .unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("limit: 16 bytes"));
+    assert!(
+        axum::body::to_bytes(Body::from(vec![b'a'; 16]), 16)
+            .await
+            .is_ok()
+    );
 
     let io_err = axum::Error::new(std::io::Error::new(
         std::io::ErrorKind::UnexpectedEof,
         "early eof",
     ));
-    let resp_400 = body_read_error_response(WireProtocol::OpenAiResponses, io_err);
+    let resp_400 = body_read_error_response(WireProtocol::OpenAiResponses, io_err, 16);
     assert_eq!(resp_400.status(), StatusCode::BAD_REQUEST);
 }
 
