@@ -212,11 +212,12 @@ impl SchedulerEngine {
                 && stick.is_primary
                 && stick.expires_at_ms > now
                 && self.nodes.get(serving).is_some_and(|node| {
-                    node.inner
-                        .lock()
-                        .held_seats
-                        .get(&root)
-                        .is_some_and(|seat| seat.is_primary && seat.held_until_ms > now)
+                    let st = node.inner.lock();
+                    !st.active_session_parents.contains_key(&root)
+                        && st
+                            .held_seats
+                            .get(&root)
+                            .is_some_and(|seat| seat.is_primary && seat.held_until_ms > now)
                 })
         });
         retained.then_some((root, path))

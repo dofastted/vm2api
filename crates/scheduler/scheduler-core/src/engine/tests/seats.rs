@@ -1451,6 +1451,41 @@ async fn verified_child_consumes_its_old_root_only_on_successful_reservation() {
             .capacity
             .max_subagents_per_session = Some(1);
         engine.bootstrap(cfg);
+        // Observe the exact interval between queue reservation and final dispatch.
+        let snap = engine.config_snapshot();
+        let pool = &snap.raw.pools[0];
+        let node = &snap.raw.nodes[0];
+        let key = ScopedSessionKey::for_api_key(&pool.id, next.model_family, "A", &next.session_id);
+        let runtime = engine.get_or_ensure_node_state(&node.node_key);
+        let deadline = runtime.inner.lock().held_seats[&key].held_until_ms;
+        let slot = engine
+            .try_reserve_slot(
+                &snap,
+                pool,
+                &pool.members[0],
+                node,
+                &runtime,
+                &next,
+                &key,
+                false,
+                false,
+                true,
+                true,
+                true,
+                false,
+                false,
+                false,
+                None,
+                engine.now_ms(),
+            )
+            .unwrap();
+        assert_eq!(seat_counts(&engine), (1, 0, 1, 0));
+        engine.rollback_reserved_slot(&slot);
+        assert_eq!(seat_counts(&engine), (1, 1, 0, 0));
+        assert_eq!(
+            runtime.inner.lock().held_seats[&key].held_until_ms,
+            deadline
+        );
         next.request_id = "joined".into();
         engine.acquire(next).await.unwrap();
         assert_eq!(seat_counts(&engine), (1, 0, 1, 0));

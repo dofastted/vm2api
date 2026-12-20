@@ -167,11 +167,7 @@ impl SchedulerEngine {
                                 .get(sk)
                                 .map(|pk| pk.session_id.clone()),
                             recent_until_ms: None,
-                            held_until_ms: st
-                                .held_seats
-                                .get(sk)
-                                .filter(|h| h.held_until_ms > now)
-                                .map(|h| h.held_until_ms),
+                            held_until_ms: None,
                         })
                         .collect();
                     for (parent, &running) in &st.active_subagents {
@@ -190,7 +186,7 @@ impl SchedulerEngine {
                     }
                     let mut codex_recent_count = 0u32;
                     for (sk, h) in &st.held_seats {
-                        if h.held_until_ms > now && !st.has_online_root(sk) {
+                        if h.held_until_ms > now && st.can_be_idle(sk) {
                             sessions.push(LiveSessionEntry {
                                 session_id: sk.session_id.clone(),
                                 inflight: 0,

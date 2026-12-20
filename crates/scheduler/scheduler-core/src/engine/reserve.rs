@@ -385,11 +385,17 @@ impl SchedulerEngine {
                 }
                 let root = parent_key.as_ref().unwrap_or(session_key);
                 let already_active = st.has_online_root(root);
+                let merging_idle = parent_key.is_some()
+                    && st.can_be_idle(session_key)
+                    && st
+                        .held_seats
+                        .get(session_key)
+                        .is_some_and(|h| h.held_until_ms > now);
                 if cap.max_sessions > 0 {
                     if !already_active && st.online_root_count() >= cap.max_sessions {
                         return None;
                     }
-                    let has_own_seat = st.has_seat_for(root, now);
+                    let has_own_seat = merging_idle || st.has_seat_for(root, now);
                     if !has_own_seat && st.occupied_seat_count_at(now) >= cap.max_sessions {
                         if !allow_lru_evict || !st.has_evictable_idle_held_seat(now, false) {
                             return None;
@@ -403,7 +409,8 @@ impl SchedulerEngine {
                     if !already_active && st.online_root_count() >= max_primary {
                         return None;
                     }
-                    let has_own_primary = already_active
+                    let has_own_primary = merging_idle
+                        || already_active
                         || st
                             .held_seats
                             .get(root)
@@ -483,6 +490,9 @@ impl SchedulerEngine {
                             .insert(session_key.clone(), pk.clone())
                             .is_none()
                         {
+                            // Hide the old independent seat with the child reservation. Keep
+                            // its original expiry until daily admission and handoff succeed.
+                            st.set_idle(session_key, false);
                             *st.active_subagents.entry(pk.clone()).or_insert(0) += 1;
                         }
                     } else {
@@ -634,6 +644,9 @@ impl SchedulerEngine {
                     st.active_sessions.remove(session_key);
                     st.active_session_machines.remove(session_key);
                     if let Some(pk) = st.active_session_parents.remove(session_key) {
+                        if st.can_be_idle(session_key) {
+                            st.set_idle(session_key, true);
+                        }
                         if let Some(count) = st.active_subagents.get_mut(&pk) {
                             *count -= 1;
                             if *count == 0 {
