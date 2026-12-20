@@ -917,14 +917,12 @@ describe('one-click CRAG upgrade to the pinned payload', () => {
     expect(toast.error).toHaveBeenCalledWith('没有正在运行 CRAG 的槽位')
   })
 
-  it('renders CRAGGemini inside the available kernels section and dual CRAG download channels', () => {
+  it('renders CRAGGemini inside the available kernels section and only the R2 download link for CRAG', () => {
     const html = render(cragVm)
     expect(html).toContain('CRAGGemini')
     expect(html).toContain('宿主服务')
-    expect(html).toContain('CRAG 下载渠道')
-    expect(html).toContain('GitHub')
-    expect(html).toContain('CF R2')
-    expect(html).toContain('下载渠道（GitHub / CF R2）')
+    expect(html).not.toContain('GitHub')
+    expect(html).toContain('CF R2 下载安装包')
   })
 
   it('excludes darwin slots from bulk reinstall count/enabled state and keeps cli-node tags unmangled', () => {

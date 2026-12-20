@@ -51,9 +51,12 @@ jobs:
       - name: stage pinned payload
         run: |
           npm ci --omit=dev --ignore-scripts --no-audit --no-fund
-          # Every amd64 asset, Go helpers included, is the pinned production build.
-          node scripts/fetch-payload.mjs --crag-arch all
-          node scripts/fetch-payload.mjs --crag-arch all --stage dist
+          node scripts/fetch-payload.mjs
+          node scripts/fetch-payload.mjs --stage dist
+          if compgen -G 'dist/crag-v2-*' > /dev/null; then
+            echo 'Licensed CRAG assets cannot be published to GitHub' >&2
+            exit 1
+          fi
       - uses: actions/upload-artifact@v7
         with:
           name: linux-amd64
@@ -68,7 +71,7 @@ jobs:
           fail_on_unmatched_files: true
           name: vm2api ${{ github.ref_name }}
           body: |
-            无后缀附件为 linux amd64，`-linux-arm64` 后缀为 ARM64 控制面原生 helper。ARM64 本机 Docker CRAG 需要 `crag-v2-licensed-arm64.tar.gz`。
+            无后缀附件为 linux amd64，`-linux-arm64` 后缀为 ARM64 控制面原生 helper。CRAG 授权包请在宿主机订阅生效后从「内核」页通过 CF R2 下载。
             控制面镜像：`ghcr.io/dofastted/vm2api:${{ github.ref_name }}`（多架构，ARM64 构建未通过时只含 amd64），`${{ github.ref_name }}-amd64` / `${{ github.ref_name }}-arm64`（单架构）。一键脚本按宿主架构自动选择。
 
             升级见 [CHANGELOG.md](https://github.com/dofastted/vm2api/blob/main/CHANGELOG.md)、[docs/DEPLOY.md](https://github.com/dofastted/vm2api/blob/main/docs/DEPLOY.md) 与 [docs/ARM64.md](https://github.com/dofastted/vm2api/blob/main/docs/ARM64.md)。

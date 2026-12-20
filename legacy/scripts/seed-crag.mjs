@@ -175,8 +175,11 @@ export function seedCragFactory(root, imageRoot, { arch = cragV2Arch() } = {}) {
   const destination = path.join(base, arch)
   const imagePkg = path.join(imageRoot, 'kernels/v2', arch)
   const pointer = readPointer(base, arch)
-  if (arch === 'arm64' && !fs.existsSync(imagePkg)) {
-    return { ok: true, seeded: false, changed: false, reason: 'image_package_missing', asset: cragArchive(arch) }
+  if (!fs.existsSync(imagePkg)) {
+    return {
+      ok: true, seeded: false, upgraded: false, changed: false, store_changed: false,
+      reason: 'image_package_missing', asset: cragArchive(arch),
+    }
   }
 
   if (!fs.existsSync(destination) && !pointer.exists) {
@@ -199,16 +202,6 @@ export function seedCragFactory(root, imageRoot, { arch = cragV2Arch() } = {}) {
 
   // Existing installation: only advance when the image ships a verified newer
   // CRAG or official Claude Code package signed by the exact same issuer.
-  if (!fs.existsSync(imagePkg)) {
-    return {
-      ok: true,
-      seeded: false,
-      upgraded: false,
-      changed: false,
-      store_changed: false,
-      reason: 'image_package_missing',
-    }
-  }
   const imgVerified = verifyCragV2Tree(imagePkg, { arch })
   if (!imgVerified.ok) throw new Error(imgVerified.code)
 

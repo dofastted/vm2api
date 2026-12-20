@@ -322,6 +322,7 @@ test('pull route updates cache only and returns actionable paid asset failure wi
   const options = {
     ctx: {
       fetchImpl: releaseFetch(),
+      cragSubscription: {},
       kernelInstallOps: {
         stopSlot() {
           assert.fail('pull cannot stop VMs')
@@ -338,7 +339,8 @@ test('pull route updates cache only and returns actionable paid asset failure wi
   assert.equal(versions.status, 200)
   assert.deepEqual(versions.body.data, {
     'cli-node': ['v1.2.3', 'v1.2.1'],
-    crag: ['payload-2026.11.14-crag-1.2.1'],
+    crag: [],
+    crag_error: 'crag_purchase_required',
     craggemini: [],
   })
   const historical = await route(root, 'POST', '/pull', { kernel: 'cli-node', tag: 'v1.2.1' }, options)
@@ -346,7 +348,7 @@ test('pull route updates cache only and returns actionable paid asset failure wi
   assert.equal(historical.body.data.release.tag, 'v1.2.1')
   const paid = await route(root, 'POST', '/pull', { kernel: 'crag', tag: 'v1.2.3' }, options)
   assert.notEqual(paid.status, 200)
-  assert.match(paid.body.error.code, /crag.*asset.*missing/)
+  assert.equal(paid.body.error.code, 'crag_purchase_required')
   const inventory = await route(root, 'GET', '')
   assert.equal(inventory.body.data.kernels[0].release_tag, 'v1.2.1')
   assert.equal(inventory.body.data.kernels[1].ready, true, 'missing paid release must preserve local signed package')
@@ -404,36 +406,12 @@ test('catalog reports the deployed CRAG pin and omits an unusable one', async (t
   assert.equal((await route(root, 'GET', '')).body.data.gemini_pin, null, '本地公钥 pin 不提供下载版本')
 })
 
-test('pull route follows the release pin only when the caller asks for it', async (t) => {
+test('pull route validates latest and rejects missing grants even with old GitHub clients', async (t) => {
   const { root } = fixture(t)
-  fs.mkdirSync(path.join(root, 'deploy'))
-  fs.writeFileSync(
-    path.join(root, 'deploy/payload.json'),
-    JSON.stringify({ crag_release: 'payload-2026.11.14-crag-1.2.1' }),
-  )
-  const asked = []
-  const options = {
-    ctx: {
-      fetchImpl: async (url) => {
-        asked.push(String(url))
-        return Response.json([])
-      },
-    },
-  }
-  const pinned = await route(root, 'POST', '/pull', { kernel: 'crag', latest: false }, options)
-  assert.notEqual(pinned.status, 200)
-  assert.ok(
-    asked.some((href) => href.endsWith('/releases/tags/payload-2026.11.14-crag-1.2.1')),
-    `应请求被 pin 的载荷，实际为 ${JSON.stringify(asked)}`,
-  )
-  asked.length = 0
-  // Omitting the flag keeps the existing two-step behaviour: newest release.
-  await route(root, 'POST', '/pull', { kernel: 'crag' }, options)
-  assert.equal(
-    asked.some((href) => href.includes('payload-2026.11.14-crag-1.2.1')),
-    false,
-    '默认不应走 pin',
-  )
+  const options = { ctx: { cragSubscription: {}, fetchImpl: () => assert.fail('unexpected public download') } }
+  const denied = await route(root, 'POST', '/pull', { kernel: 'crag', source: 'github' }, options)
+  assert.equal(denied.status, 403)
+  assert.equal(denied.body.error.code, 'crag_purchase_required')
   for (const latest of ['false', 0, null]) {
     const rejected = await route(root, 'POST', '/pull', { kernel: 'crag', latest }, options)
     if (latest === null) {
@@ -453,7 +431,7 @@ test('removed dead kernel cache routes (/cached and /select) return 404', async 
   assert.equal(selected.status, 404)
 })
 
-test('CRAG pull supports dual channels (GitHub and CF R2) with cloud authorization and issuer pin', async (t) => {
+test('CRAG pull requires CF R2 with cloud authorization and issuer pin', async (t) => {
   const repoRoot = fileURLToPath(new URL('../../../../', import.meta.url))
   const pinnedKey = readArtifactIssuer(repoRoot, 'crag')
   assert.equal(pinnedKey.asymmetricKeyType, 'ed25519')

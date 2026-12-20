@@ -1,14 +1,14 @@
 #!/usr/bin/env node
 /**
- * Slot payloads (closed-source kernels, wrap CLIs, glibc shim) live in a GitHub
- * release, not in git. deploy/payload.json pins every file by size and sha256.
+ * Only public payloads are fetched and staged here. CRAG v2 pins are retained
+ * for local verification and for the authenticated runtime installer.
  * Plaintext `crag_debian13_release` OS base assets (`kin-kvm-debian-13.erofs`,
  * `vmlinuz`, `initrd.img`) and optional `custom_kernel` assets (`vmlinuz-custom`,
  * `initrd.img-custom`) are verified strictly by size + sha256 (no extra
  * encryption or signature layer).
  *
  *   node scripts/fetch-payload.mjs [--dest DIR] [--crag-debian13 [--if-pinned] | --skip-os]
- *   node scripts/fetch-payload.mjs --check [--crag-debian13 [--if-pinned] | --skip-os]
+ *   node scripts/fetch-payload.mjs --check [--crag-arch amd64|arm64|all] [--crag-debian13 [--if-pinned] | --skip-os]
  *   node scripts/fetch-payload.mjs --stage DIR [--crag-debian13 [--if-pinned] | --skip-os]
  *   node scripts/fetch-payload.mjs --pin TAG
  *   node scripts/fetch-payload.mjs --pin-crag-arm64 STAGE1_OUTPUT_DIR
@@ -182,7 +182,6 @@ function matches(buf, file) {
 // OS-only installs copy this script alone. Load the runtime's bounded tar reader
 // and signature/ELF verifier only for releases that actually contain CRAG.
 async function verifyCragArchives(manifest, files, source) {
-  const trees = new Map()
   for (const arch of ['amd64', 'arm64']) {
     const prefix = `share/crag/kernels/v2/${arch}/`
     const archive = `crag-v2-licensed-${arch}.tar.gz`
@@ -218,15 +217,10 @@ async function verifyCragArchives(manifest, files, source) {
           throw new Error(`${archive}: manifest mismatch for ${member}`)
       }
       if (members.size) throw new Error(`${archive}: missing flat attachment for ${members.keys().next().value}`)
-      trees.set(prefix.slice(0, -1), (dir) => {
-        const checked = verifyCragV2Tree(dir, options)
-        return checked.ok && sha256(fs.readFileSync(path.join(dir, 'manifest.json'))) === manifestHash
-      })
     } finally {
       fs.rmSync(stage, { recursive: true, force: true })
     }
   }
-  return trees
 }
 
 async function pinArmCrag(manifest, dir) {
@@ -296,7 +290,7 @@ function siblingStage(target) {
 
 // The project checkout and installed /opt tree contain live data and bind mounts.
 // In those roots the replaceable units are individual factory trees and assets.
-function publishPayload(stage, dest, changed, onlyOs, trees) {
+function publishPayload(stage, dest, changed, onlyOs) {
   const exists = fs.existsSync(dest)
   const inPlace = dest === root || fs.existsSync(path.join(dest, '.git')) || fs.existsSync(path.join(dest, 'deploy/payload.json'))
   if (exists && !onlyOs && !inPlace) {
@@ -305,21 +299,16 @@ function publishPayload(stage, dest, changed, onlyOs, trees) {
       recursive: true, force: false, verbatimSymlinks: true, mode: fs.constants.COPYFILE_FICLONE,
       filter: (file) => {
         const rel = path.relative(dest, file)
-        if (trees.has(rel)) return false
         return !rel || !fs.existsSync(path.join(stage, rel)) || fs.lstatSync(file).isDirectory()
       },
     })
   }
   if (!exists || (!onlyOs && !inPlace)) {
-    for (const [tree, verify] of trees) {
-      if (!verify(path.join(stage, tree))) throw new Error(`Invalid staged CRAG tree: ${tree}`)
-    }
     return publishTree(stage, dest)
   }
   const paths = new Set()
   for (const rel of changed) {
-    const tree = /^share\/crag\/kernels\/v2\/(amd64|arm64)\//.exec(rel)?.[0]
-    paths.add(tree ? tree.slice(0, -1) : onlyOs ? path.dirname(rel) : rel)
+    paths.add(onlyOs ? path.dirname(rel) : rel)
   }
   const pending = []
   try {
@@ -333,7 +322,6 @@ function publishPayload(stage, dest, changed, onlyOs, trees) {
       // The control plane may mount share/, bin/ and the project on different devices.
       if (fs.statSync(temp).dev === fs.statSync(src).dev) fs.renameSync(src, next)
       else fs.cpSync(src, next, { recursive: true })
-      if (trees.has(rel) && !trees.get(rel)(next)) throw new Error(`Invalid staged CRAG tree: ${rel}`)
     }
     for (const entry of pending) {
       publishTree(entry.next, entry.target)
@@ -462,13 +450,15 @@ export async function runFetchPayload(argv = process.argv.slice(2), { fetchImpl 
     }
     throw new Error('crag_debian13_release is not pinned in payload manifest')
   }
-  const arch = opts['crag-arch'] || (process.platform === 'linux' && process.arch === 'arm64' ? 'arm64' : 'amd64')
-  const coreFiles = cragFiles(manifest.files || [], onlyCragDebian13 || opts.pin ? 'all' : arch, opts['if-pinned']).map((file) => ({
+  // Even a locally cached licensed archive must never enter a public --stage.
+  const files = manifest.files || []
+  const selected = opts.check && opts['crag-arch'] && !opts.stage && !onlyCragDebian13
+    ? cragFiles(files, opts['crag-arch'], opts['if-pinned'])
+    : files.filter((file) => !file.asset.startsWith('crag-v2-') &&
+        !file.path.startsWith('share/crag/kernels/v2/') && !file.path.startsWith('dist/crag-v2-'))
+  const coreFiles = selected.map((file) => ({
     ...file,
-    release:
-      file.path.startsWith('share/crag/') || /^dist\/crag-v2-licensed-(amd64|arm64)\.tar\.gz$/.test(file.path)
-        ? manifest.crag_release || manifest.release
-        : manifest.release,
+    release: file.path === 'share/crag/kin-kernel' ? manifest.crag_release || manifest.release : manifest.release,
     mode: 0o755,
   }))
   const targetFiles = onlyCragDebian13 ? osFiles : [...coreFiles, ...osFiles]
@@ -492,7 +482,6 @@ export async function runFetchPayload(argv = process.argv.slice(2), { fetchImpl 
     fs.writeFileSync(opts.manifest, `${JSON.stringify(manifest, null, 2)}\n`)
     console.log(`pinned ${manifest.files.length} files to ${opts.pin}`)
   } else if (opts.stage) {
-    await verifyCragArchives(manifest, targetFiles, (f) => path.join(opts.dest, f.path))
     const publish = path.resolve(opts.stage)
     if (publish === root || publish === path.resolve(opts.dest) || fs.existsSync(path.join(publish, '.git')))
       throw new Error('--stage requires a dedicated output directory')
@@ -562,13 +551,7 @@ export async function runFetchPayload(argv = process.argv.slice(2), { fetchImpl 
           throw new Error(`${url} does not match ${file.path} (size ${buf.length}, sha256 ${sha256(buf)})`)
         }
       }
-      const trees = await verifyCragArchives(manifest, targetFiles, (f) => path.join(stage, f.path))
-      // A previous partial upgrade may have left unlisted files even when every pin matches.
-      for (const [tree, verify] of trees) {
-        const marker = `${tree}/manifest.json`
-        if (!changed.has(marker) && !verify(path.join(dest, tree))) changed.add(marker)
-      }
-      if (changed.size) publishPayload(stage, dest, changed, onlyCragDebian13, trees)
+      if (changed.size) publishPayload(stage, dest, changed, onlyCragDebian13)
     } finally {
       fs.rmSync(stage, { recursive: true, force: true })
     }

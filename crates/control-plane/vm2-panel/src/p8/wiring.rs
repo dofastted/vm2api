@@ -626,7 +626,37 @@ impl crate::handlers::kernels::KernelOps for SlotKernelOps {
             api_origin: "https://api.github.com".into(),
             token: self.github_token.clone(),
         };
-        host.list_versions(false).await.map_err(|_| ())
+        let data_dir = vm2_crag::artifacts::resolve_subscription_data_dir(&self.project_root, None);
+        let (public, purchased) = tokio::join!(
+            host.list_versions(),
+            vm2_crag::artifacts::list_purchased_artifact_releases(
+                &self.project_root,
+                &data_dir,
+                "crag"
+            ),
+        );
+        // A GitHub outage must not hide the purchased catalog, or vice versa.
+        let mut versions = match public {
+            Ok(versions) => versions,
+            Err(_) if purchased.is_ok() => serde_json::json!({"cli-node": [], "craggemini": []}),
+            Err(_) => return Err(()),
+        };
+        match purchased {
+            Ok(catalog) => {
+                versions["crag"] = Value::Array(
+                    catalog["releases"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|row| row["tag"].as_str())
+                        .filter(|tag| !tag.ends_with("-legacy"))
+                        .map(|tag| Value::String(tag.to_owned()))
+                        .collect(),
+                );
+            }
+            Err(error) => versions["crag_error"] = Value::String(error.mapped_code()),
+        }
+        Ok(versions)
     }
     async fn pull(&self, kernel: &str, tag: &str, latest: bool) -> Value {
         self.installer.pull(kernel, tag, latest).await

@@ -218,6 +218,9 @@ jobs:
         run: |
           node scripts/fetch-payload.mjs
           node scripts/fetch-payload.mjs --check
+          node scripts/fetch-payload.mjs --stage "$RUNNER_TEMP/public-payload"
+          test -f "$RUNNER_TEMP/public-payload/kin-kernel-crag"
+          if compgen -G "$RUNNER_TEMP/public-payload/crag-v2-*" > /dev/null; then exit 1; fi
       - name: native CLI & PG installer unit tests
         if: needs.changes.outputs.packaging == 'true'
         run: |

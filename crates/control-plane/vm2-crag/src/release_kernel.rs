@@ -9,7 +9,7 @@
 //! `pullKernelRelease`) stay with the installer that owns the cache.
 
 use crate::fetch::{Fetch, FetchRequest};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use std::time::Duration;
 
 pub const GITHUB_REPO: &str = "dofastted/vm2api";
@@ -45,7 +45,13 @@ const META_TIMEOUT: Duration = Duration::from_millis(8000);
 
 /// `kernelReleaseHttpStatus(code)`.
 pub fn kernel_release_http_status(code: &str) -> u16 {
-    if code == "github_http_404" {
+    if matches!(code, "crag_purchase_required" | "artifact_forbidden") {
+        return 403;
+    }
+    if matches!(
+        code,
+        "github_http_404" | "crag_r2_release_not_found" | "artifact_not_found"
+    ) {
         return 404;
     }
     const FIXED: [&str; 13] = [
@@ -128,6 +134,9 @@ fn release_version_segment(s: &str) -> bool {
 
 /// `isAllowedKernelUrl(raw, { redirect, crag })`.
 pub fn is_allowed_kernel_url(raw: &str, redirect: bool, crag: bool) -> bool {
+    if crag {
+        return false;
+    }
     let Some(u) = host_path(raw) else {
         return false;
     };
@@ -157,17 +166,12 @@ pub fn is_allowed_kernel_url(raw: &str, redirect: bool, crag: bool) -> bool {
         let Some((tag, name)) = rest.split_once('/') else {
             return false;
         };
-        if crag && crate::kernel_catalog::is_crag_payload_tag(tag) && is_crag_archive(name) {
-            return true;
-        }
         return release_version_segment(tag)
             && [
                 KERNEL_RELEASE_ASSET,
                 CLI_NODE_RELEASE_ASSET,
                 CC_NODE_RELEASE_ASSET,
                 KERNEL_CRAG_RELEASE_ASSET,
-                CRAG_AMD64_ASSET,
-                CRAG_ARM64_ASSET,
             ]
             .contains(&name);
     }
@@ -226,12 +230,6 @@ pub fn select_release_asset(
         .iter()
         .find(|a| a.get("name").and_then(Value::as_str) == Some(name))
     else {
-        if name == CRAG_ARM64_ASSET {
-            return Err((
-                missing.into(),
-                format!("所选版本缺少 {name}，请选择提供 Linux ARM64 原生包的 CRAG 版本"),
-            ));
-        }
         return Err((missing.into(), format!("GitHub Release 里没有 {name}")));
     };
     let size = num(asset.get("size"));
@@ -246,25 +244,10 @@ pub fn select_release_asset(
         .get("browser_download_url")
         .and_then(Value::as_str)
         .unwrap_or("");
-    let crag = is_crag_archive(name);
-    let payload_tag = payload
-        .get("payload_tag")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let expected = if crag && crate::kernel_catalog::is_crag_payload_tag(payload_tag) {
-        format!("https://github.com/{GITHUB_REPO}/releases/download/{payload_tag}/{name}")
-    } else {
-        String::new()
-    };
-    let candidates = if crag { [browser, api] } else { [api, browser] };
-    let url = if !expected.is_empty() && !browser.is_empty() {
-        (browser == expected).then(|| browser.to_string())
-    } else {
-        candidates
-            .iter()
-            .find(|c| is_allowed_kernel_url(c, false, crag))
-            .map(|c| c.to_string())
-    };
+    let url = [api, browser]
+        .into_iter()
+        .find(|c| is_allowed_kernel_url(c, false, is_crag_archive(name)))
+        .map(str::to_string);
     let Some(url) = url else {
         let code = match name {
             CLI_NODE_RELEASE_ASSET => "cli_node_asset_url",
@@ -383,10 +366,9 @@ impl ReleaseHost<'_> {
             .ok_or_else(|| "github_bad_json".to_string())
     }
 
-    /// `listKernelReleaseVersions({ includeLegacy })` → `{ 'cli-node', crag, craggemini }`.
-    pub async fn list_versions(&self, include_legacy: bool) -> Result<Value, String> {
+    /// Public releases only. The panel fills CRAG from the purchased catalog.
+    pub async fn list_versions(&self) -> Result<Value, String> {
         let mut cli: Vec<String> = Vec::new();
-        let mut crag: Vec<String> = Vec::new();
         let mut gem: Vec<String> = Vec::new();
         let push = |v: &mut Vec<String>, s: &str| {
             if !v.iter().any(|x| x == s) {
@@ -409,25 +391,7 @@ impl ReleaseHost<'_> {
                     continue;
                 }
                 let tag = row.get("tag_name").and_then(Value::as_str).unwrap_or("");
-                if let Some((base, legacy)) = parse_crag_payload_tag(tag) {
-                    if legacy && !include_legacy {
-                        continue;
-                    }
-                    let mut rel: Map<String, Value> = row.as_object().cloned().unwrap_or_default();
-                    rel.insert("tag_name".into(), json!(format!("v{base}")));
-                    rel.insert("payload_tag".into(), json!(tag));
-                    let rel = Value::Object(rel);
-                    let spec = select_release_asset(
-                        &rel,
-                        crate::artifacts::crag_asset(),
-                        MAX_CRAG_V2_DOWNLOAD_BYTES,
-                        "crag_v2_asset_missing",
-                        "crag_v2_too_large",
-                    );
-                    if has_unique(&rel, &[spec]) {
-                        push(&mut crag, tag);
-                    }
-                } else if !crate::kernel_catalog::gemini_payload_version(tag).is_empty() {
+                if !crate::kernel_catalog::gemini_payload_version(tag).is_empty() {
                     if valid_gemini_assets(row, tag) {
                         push(&mut gem, tag);
                     }
@@ -456,6 +420,6 @@ impl ReleaseHost<'_> {
                 break;
             }
         }
-        Ok(json!({ "cli-node": cli, "crag": crag, "craggemini": gem }))
+        Ok(json!({ "cli-node": cli, "crag": [], "craggemini": gem }))
     }
 }

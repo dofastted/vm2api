@@ -49,11 +49,11 @@ function compareSemverDesc(left, right) {
   return 0
 }
 
-export function readArtifactIssuer(projectRoot, product, arch = nativeCragArch) {
+export function readArtifactIssuer(projectRoot, product, arch = nativeCragArch, descriptor = null) {
   const spec = specs[product]
   if (!spec) throw failure('artifact_product_invalid', 400)
   try {
-    const descriptor = JSON.parse(fs.readFileSync(path.join(projectRoot, 'deploy/payload.json'), 'utf8'))
+    descriptor ??= JSON.parse(fs.readFileSync(path.join(projectRoot, 'deploy/payload.json'), 'utf8'))
     const auth =
       product === 'crag'
         ? descriptor.crag_authorization
@@ -149,7 +149,7 @@ function normalizeCatalogRelease(product, row, arch) {
   }
   if (product === 'crag') {
     const match = CRAG_TAG_RE.exec(row.tag)
-    if (!match) return null
+    if (!match || (row.channel !== undefined && row.channel !== 'stable')) return null
     const assets = {}
     const archive = cragArchive(arch.slice(6))
     const file = row.assets[archive]
@@ -170,7 +170,7 @@ function normalizeCatalogRelease(product, row, arch) {
     }
     return {
       tag: row.tag,
-      version: typeof row.version === 'string' && row.version ? row.version : match[1],
+      version: match[1],
       channel: typeof row.channel === 'string' && row.channel ? row.channel : 'stable',
       ...(typeof row.manifest_sha256 === 'string' && HEX64_RE.test(row.manifest_sha256)
         ? { manifest_sha256: row.manifest_sha256 }

@@ -1,6 +1,6 @@
 //! Kernel release downloads (admin/release-kernel.mjs, admin/kernel-catalog.mjs):
 //! `openKernelReleaseAsset` (:232, GitHub-only redirects, ≤3 hops), `readCappedBody` (:195),
-//! `fetchReleaseJson` (:274), `kernelReleasePages` (:289), `fetchCragPayloadRelease` (:359),
+//! `fetchReleaseJson` (:274), CRAG v2 via the purchased artifact broker,
 //! `fetchKernelReleaseMetadata` (:378), `downloadReleaseKernel` (:411), and the cache writer
 //! `pullKernelRelease` (kernel-catalog.mjs:1246) with `PackageTar` (:790), `limitBytes` (:741),
 //! `downloadFile` (:764), `makeReadonly` / `removeStaged` (:965-983), the cache index
@@ -12,7 +12,7 @@
 
 use crate::install::InstallRegistry;
 use crate::wrap::inspect_linux_amd64_elf;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{Read, Write};
@@ -20,21 +20,19 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+use vm2_crag::artifacts::{self, ArtifactError};
 use vm2_crag::fetch::{Fetch, FetchError, FetchRequest, FetchResponse};
 use vm2_crag::release_kernel::{
     CC_NODE_RELEASE_ASSET, CLI_NODE_RELEASE_ASSET, CRAG_AMD64_ASSET, CRAG_ARM64_ASSET,
     CRAG_V2_RELEASE_ASSET, GITHUB_REPO, KERNEL_CRAG_RELEASE_ASSET, KERNEL_RELEASE_ASSET,
-    MAX_CLI_NODE_DOWNLOAD_BYTES, MAX_CRAG_V2_DOWNLOAD_BYTES, MAX_KERNEL_DOWNLOAD_BYTES,
-    github_api_headers, is_allowed_kernel_url, is_crag_archive, normalize_tag,
-    parse_crag_payload_tag, select_release_asset,
+    MAX_CLI_NODE_DOWNLOAD_BYTES, MAX_KERNEL_DOWNLOAD_BYTES, github_api_headers,
+    is_allowed_kernel_url, is_crag_archive, normalize_tag, parse_crag_payload_tag,
+    select_release_asset,
 };
 
 const META_TIMEOUT: Duration = Duration::from_millis(8000);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_millis(60_000);
-const CRAG_DOWNLOAD_TIMEOUT: Duration = Duration::from_millis(10 * 60_000);
 const MAX_REDIRECTS: usize = 3;
-const CRAG_RELEASES_PAGE_SIZE: usize = 30;
-const CRAG_RELEASES_MAX_PAGES: usize = 10;
 const MAX_ARCHIVE: u64 = 512 * 1024 * 1024;
 const MAX_EXPANDED: u64 = 768 * 1024 * 1024;
 const MAX_MEMBERS: usize = 64;
@@ -156,13 +154,13 @@ impl ReleaseSource {
             {
                 headers = github_api_headers("application/octet-stream", self.token.as_deref());
             }
-            let timeout = if crag {
-                CRAG_DOWNLOAD_TIMEOUT
-            } else {
-                DOWNLOAD_TIMEOUT
-            };
             let res = self
-                .get(&current, headers.clone(), timeout, max as usize + 1)
+                .get(
+                    &current,
+                    headers.clone(),
+                    DOWNLOAD_TIMEOUT,
+                    max as usize + 1,
+                )
                 .await;
             let res = match res {
                 Err(FetchError::Redirect(_, loc)) => {
@@ -208,136 +206,12 @@ impl ReleaseSource {
         Err(coded("kernel_redirect_blocked", "GitHub 下载跳转过多"))
     }
 
-    /// `fetchCragPayloadRelease(version, fetchImpl, { legacy })`.
-    async fn crag_payload_release(&self, version: &str, legacy: bool, asset: &str) -> R<Value> {
-        let mut incomplete: Option<Value> = None;
-        for page in 1..=CRAG_RELEASES_MAX_PAGES {
-            let url = format!(
-                "{}?per_page={CRAG_RELEASES_PAGE_SIZE}&page={page}",
-                self.releases_url()
-            );
-            let rows = self.release_json(&url, 4 * 1024 * 1024).await?;
-            let Some(rows) = rows.as_array() else {
-                return Err(coded("github_bad_json", "GitHub Release 列表格式无效"));
-            };
-            for row in rows {
-                let tag_name = row.get("tag_name").and_then(Value::as_str).unwrap_or("");
-                let Some((base, is_legacy)) = parse_crag_payload_tag(tag_name) else {
-                    continue;
-                };
-                if is_legacy != legacy || row.get("draft") != Some(&Value::Bool(false)) {
-                    continue;
-                }
-                let tag = format!("v{base}");
-                if !version.is_empty() && version != tag {
-                    continue;
-                }
-                let mut rel = row.as_object().cloned().unwrap_or_default();
-                rel.insert("tag_name".into(), json!(tag));
-                rel.insert("payload_tag".into(), json!(tag_name));
-                let rel = Value::Object(rel);
-                if unique_crag_asset(&rel, asset) {
-                    return Ok(rel);
-                }
-                if incomplete.is_none() {
-                    incomplete = Some(rel);
-                }
-            }
-            if rows.len() < CRAG_RELEASES_PAGE_SIZE {
-                break;
-            }
-        }
-        if let Some(i) = incomplete {
-            return Ok(i);
-        }
-        let suffix = if legacy { "-legacy" } else { "" };
-        let v = if version.is_empty() {
-            suffix.to_string()
-        } else {
-            format!(" ({version}{suffix})")
-        };
-        Err(coded(
-            "github_http_404",
-            format!("vm2api 没有发布对应的 CRAG 载荷{v}"),
-        ))
-    }
-
-    /// `fetchKernelReleaseMetadata({ tag, kernel, cragReleaseTag })`.
-    pub async fn metadata(&self, tag: &str, kernel: &str, crag_release_tag: &str) -> R<Value> {
-        self.metadata_for_asset(
-            tag,
-            kernel,
-            crag_release_tag,
-            vm2_crag::artifacts::crag_asset(),
-        )
-        .await
-    }
-
-    async fn metadata_for_asset(
-        &self,
-        tag: &str,
-        kernel: &str,
-        crag_release_tag: &str,
-        asset: &str,
-    ) -> R<Value> {
-        let requested = vm2_crag::host_id::js_trim(tag).to_string();
-        let configured = if kernel == "crag" {
-            vm2_crag::host_id::js_trim(crag_release_tag).to_string()
-        } else {
-            String::new()
-        };
-        let trimmed = if requested.is_empty() {
-            configured
-        } else {
-            requested
-        };
+    async fn cli_metadata(&self, tag: &str) -> R<Value> {
+        let trimmed = vm2_crag::host_id::js_trim(tag);
         let releases = self.releases_url();
-        if kernel == "crag" && vm2_crag::kernel_catalog::is_crag_payload_tag(&trimmed) {
-            let row = self
-                .release_json(&format!("{releases}/tags/{trimmed}"), 4 * 1024 * 1024)
-                .await?;
-            let parsed = parse_crag_payload_tag(&trimmed);
-            if row.get("tag_name").and_then(Value::as_str) != Some(trimmed.as_str())
-                || row.get("draft") != Some(&Value::Bool(false))
-                || parsed.is_none()
-            {
-                return Err(coded(
-                    "github_http_404",
-                    format!("vm2api 没有发布对应的 CRAG 载荷 ({trimmed})"),
-                ));
-            }
-            let (base, _) = parsed.unwrap_or_default();
-            let mut o = row.as_object().cloned().unwrap_or_default();
-            o.insert("tag_name".into(), json!(format!("v{base}")));
-            o.insert("payload_tag".into(), json!(trimmed));
-            return Ok(Value::Object(o));
-        }
-        if kernel == "crag" {
-            if let Some(v) = legacy_version(&trimmed) {
-                return self
-                    .crag_payload_release(&format!("v{v}"), true, asset)
-                    .await;
-            }
-        }
-        let normalized = if trimmed.is_empty() {
-            String::new()
-        } else {
-            normalize_tag(&trimmed)
-        };
-        if !trimmed.is_empty()
-            && (normalized.is_empty() || !vm2_crag::kernel_catalog::is_release_tag(&normalized))
-        {
-            return Err(coded(
-                "kernel_tag_invalid",
-                if kernel == "crag" {
-                    "请选择有效的 CRAG 版本或完整载荷标签"
-                } else {
-                    "Release tag 必须是 vX.Y.Z"
-                },
-            ));
-        }
-        if kernel == "crag" {
-            return self.crag_payload_release(&normalized, false, asset).await;
+        let normalized = normalize_tag(trimmed);
+        if !trimmed.is_empty() && !vm2_crag::kernel_catalog::is_release_tag(&normalized) {
+            return Err(coded("kernel_tag_invalid", "Release tag 必须是 vX.Y.Z"));
         }
         let url = if normalized.is_empty() {
             format!("{releases}/latest")
@@ -590,36 +464,25 @@ fn fetch_failure(e: &FetchError) -> Coded {
     }
 }
 
-fn legacy_version(t: &str) -> Option<String> {
-    let s = t.strip_prefix('v').unwrap_or(t);
-    let v = s.strip_suffix("-legacy")?;
-    let parts: Vec<&str> = v.split('.').collect();
-    (parts.len() == 3
-        && parts
-            .iter()
-            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())))
-    .then(|| v.to_string())
+fn broker_failure(err: ArtifactError) -> Coded {
+    coded(&err.mapped_code(), "CRAG 授权下载失败")
 }
 
-fn unique_crag_asset(rel: &Value, asset: &str) -> bool {
-    let spec = select_release_asset(
-        rel,
-        asset,
-        MAX_CRAG_V2_DOWNLOAD_BYTES,
-        "crag_v2_asset_missing",
-        "crag_v2_too_large",
-    );
-    let Ok((_, name, _, _)) = spec else {
-        return false;
-    };
-    rel.get("assets")
-        .and_then(Value::as_array)
-        .is_some_and(|a| {
-            a.iter()
-                .filter(|x| x.get("name").and_then(Value::as_str) == Some(name.as_str()))
-                .count()
-                == 1
-        })
+fn select_crag_release(catalog: &Value, target: &str) -> R<Value> {
+    let version = target.strip_prefix(['v', 'V']).unwrap_or(target);
+    let release = catalog["releases"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|row| {
+            if target.is_empty() {
+                return row["tag"].as_str().is_some_and(|t| !t.ends_with("-legacy"));
+            }
+            row["tag"] == target || row["version"] == version
+        });
+    release
+        .cloned()
+        .ok_or_else(|| coded("crag_r2_release_not_found", "CF R2 未收录所选 CRAG 版本"))
 }
 
 // ---------------------------------------------------------------------------- CRAG tar
@@ -883,7 +746,10 @@ pub fn pull_failure_message(kernel: &str, code: &str, raw: &str) -> String {
         "crag_v2_authority_missing" => Some("缺少可信 CRAG 发行公钥，请先更新到官方镜像或发行版"),
         "crag_v2_authority_mismatch" => Some("CRAG 发行公钥与本机可信公钥不匹配"),
         "crag_v2_identity_mismatch" => Some("CRAG 载荷不属于当前官方发行身份"),
-        "github_http_404" => Some("所选 CRAG 发行版本未发布或不可用"),
+        "crag_r2_release_not_found" | "artifact_not_found" => Some("CF R2 未收录所选 CRAG 版本"),
+        "crag_purchase_required" | "artifact_forbidden" => {
+            Some("请先购买或兑换有效的 CRAG 宿主机订阅")
+        }
         "crag_v2_digest_mismatch" | "kernel_size_mismatch" => {
             Some("下载内容与所选 CRAG 发行包不匹配")
         }
@@ -1068,6 +934,17 @@ impl PullEnv {
         latest: bool,
         st: &mut PullState,
     ) -> R<Value> {
+        let override_active = if kernel == "crag" {
+            !self.crag_v2_root.is_empty()
+        } else {
+            !self.wrap_cli_root.is_empty() || self.has_custom_override()
+        };
+        if override_active {
+            return Err(coded(
+                "kernel_override_active",
+                "已配置显式内核路径，请先移除覆盖配置再拉取",
+            ));
+        }
         let crag_release = if kernel == "crag" && !latest {
             release_payload(&self.project_root)?
                 .and_then(|p| {
@@ -1089,10 +966,32 @@ impl PullEnv {
             "arm64" => CRAG_ARM64_ASSET,
             _ => return Err(coded("crag_v2_arch_mismatch", "不支持此 CRAG 架构")),
         };
-        let payload = src
-            .metadata_for_asset(tag, kernel, &crag_release, asset)
-            .await?;
-        let specs: Vec<vm2_crag::release_kernel::AssetSelection> = if kernel == "cli-node" {
+        let mut broker = None;
+        let payload = if kernel == "crag" {
+            let data_dir = artifacts::resolve_subscription_data_dir(&self.project_root, None);
+            let grant = artifacts::get_purchased_artifact_broker(
+                &self.project_root,
+                &data_dir,
+                "crag",
+                None,
+            )
+            .await
+            .map_err(broker_failure)?;
+            let catalog = artifacts::list_broker_releases(&grant, "crag")
+                .await
+                .map_err(broker_failure)?;
+            broker = Some(grant);
+            let requested = vm2_crag::host_id::js_trim(tag);
+            let target = if requested.is_empty() {
+                crag_release.trim()
+            } else {
+                requested
+            };
+            select_crag_release(&catalog, target)?
+        } else {
+            src.cli_metadata(tag).await?
+        };
+        let specs = if kernel == "cli-node" {
             vec![
                 select_release_asset(
                     &payload,
@@ -1110,13 +1009,7 @@ impl PullEnv {
                 ),
             ]
         } else {
-            vec![select_release_asset(
-                &payload,
-                asset,
-                MAX_CRAG_V2_DOWNLOAD_BYTES,
-                "crag_v2_asset_missing",
-                "crag_v2_too_large",
-            )]
+            Vec::new()
         };
         let mut ok_specs = Vec::new();
         for s in specs {
@@ -1143,17 +1036,6 @@ impl PullEnv {
                 }
             }
         }
-        let override_active = if kernel == "crag" {
-            !self.crag_v2_root.is_empty()
-        } else {
-            !self.wrap_cli_root.is_empty() || self.has_custom_override()
-        };
-        if override_active {
-            return Err(coded(
-                "kernel_override_active",
-                "已配置显式内核路径，请先移除覆盖配置再拉取",
-            ));
-        }
         let pinned = if kernel == "crag" {
             Some(self.pinned_authority(&target_arch)?)
         } else {
@@ -1178,29 +1060,16 @@ impl PullEnv {
                 .map_err(|e| coded("kernel_pull_failed", e.to_string()))?;
         }
         st.stage = Some(stage.clone());
-        let (spec_tag, _, _, _) = ok_specs[0].clone();
-        let version = spec_tag.trim_start_matches('v').to_string();
-        let mut release = Map::new();
-        release.insert(
-            "tag".into(),
-            payload.get("tag_name").cloned().unwrap_or(Value::Null),
-        );
-        release.insert("version".into(), json!(version));
-        release.insert(
-            "asset".into(),
-            json!(if kernel == "crag" {
-                asset
-            } else {
-                "kin-kernel,cli-node"
-            }),
-        );
-        if let Some(p) = payload
-            .get("payload_tag")
-            .filter(|v| vm2_crag::js::truthy(Some(v)))
-        {
-            release.insert("payload_tag".into(), p.clone());
-        }
-        let release = Value::Object(release);
+        let release = if kernel == "crag" {
+            let tag = payload["tag"].as_str().unwrap_or_default();
+            let (version, _) = parse_crag_payload_tag(tag)
+                .ok_or_else(|| coded("kernel_tag_invalid", "CRAG 载荷标签无效"))?;
+            json!({"tag": format!("v{version}"), "version": version, "asset": asset,
+                "payload_tag": tag, "source": "cf_r2"})
+        } else {
+            json!({"tag": payload["tag_name"], "version": ok_specs[0].0.trim_start_matches('v'),
+                "asset": "kin-kernel,cli-node"})
+        };
         let updated_at = vm2_slot::util::iso_from_ms((self.now_ms)());
         let mut metadata = release.as_object().cloned().unwrap_or_default();
         metadata.insert("updated_at".into(), json!(updated_at));
@@ -1238,9 +1107,17 @@ impl PullEnv {
             let pin = vm2_crag::kernel_catalog::CRAG_PINNED_RELEASES
                 .iter()
                 .find(|p| target_arch == "amd64" && p.tag == payload_tag);
-            let size = ok_specs[0].2;
+            let version = release["version"].as_str().unwrap_or_default();
+            let archive_info = &payload["assets"][asset];
+            let size = archive_info["size"]
+                .as_u64()
+                .filter(|n| *n > 0)
+                .ok_or_else(|| coded("crag_v2_asset_missing", "缺少此架构的 CRAG 授权包"))?;
+            if size > MAX_ARCHIVE {
+                return Err(coded("crag_v2_too_large", "内核下载大小超限"));
+            }
             if let Some(p) = pin {
-                if size != p.size as f64 {
+                if size != p.size {
                     return Err(coded("kernel_size_mismatch", "CRAG 发行包大小不匹配"));
                 }
             }
@@ -1273,7 +1150,7 @@ impl PullEnv {
                 if file["asset"] != asset || pin.is_some_and(|p| file["sha256"] != p.sha256) {
                     return Err(coded("crag_v2_digest_mismatch", "CRAG 发行记录不一致"));
                 }
-                if file["size"].as_f64() != Some(size) {
+                if file["size"].as_u64() != Some(size) {
                     return Err(coded("kernel_size_mismatch", "CRAG 发行包大小不匹配"));
                 }
             }
@@ -1281,48 +1158,32 @@ impl PullEnv {
                 .get("crag_authorization")
                 .cloned()
                 .filter(|v| vm2_crag::js::truthy(Some(v)));
-            let remote_digest = payload
-                .get("assets")
-                .and_then(Value::as_array)
-                .and_then(|a| {
-                    a.iter()
-                        .find(|x| x.get("name").and_then(Value::as_str) == Some(asset))
-                })
-                .and_then(|a| a.get("digest"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let sha256 = match (pin, archive_pin) {
-                (Some(p), _) => Some(p.sha256),
-                (_, Some(file)) => file["sha256"].as_str(),
-                _ => remote_digest.strip_prefix("sha256:"),
-            }
-            .filter(|d| vm2_crag::subscription::is_digest(d))
-            .unwrap_or_default();
-            if (standard.is_some() || target_arch == "arm64" || version.starts_with("6."))
-                && sha256.is_empty()
+            let sha256 = archive_info["sha256"]
+                .as_str()
+                .filter(|d| vm2_crag::subscription::is_digest(d))
+                .ok_or_else(|| coded("crag_v2_digest_missing", "CRAG 发行未提供可信归档摘要"))?;
+            if pin.is_some_and(|p| p.sha256 != sha256)
+                || archive_pin.is_some_and(|f| f["sha256"] != sha256)
             {
-                return Err(coded(
-                    "crag_v2_digest_missing",
-                    "CRAG 发行未提供可信归档摘要",
-                ));
+                return Err(coded("crag_v2_digest_mismatch", "CRAG 发行包摘要不匹配"));
             }
-            let archive = src
-                .fetch_asset(&ok_specs[0].3, asset, MAX_ARCHIVE)
-                .await
-                .map_err(|e| {
-                    if e.code == "kernel_too_large" {
-                        coded("crag_v2_too_large", "内核下载大小超限")
-                    } else {
-                        e
-                    }
-                })?;
-            if archive.len() as u64 > MAX_ARCHIVE {
-                return Err(coded("crag_v2_too_large", "内核下载或解压大小超限"));
-            }
-            if size > 0.0 && archive.len() as f64 != size {
+            let grant = broker
+                .as_ref()
+                .ok_or_else(|| coded("artifact_grant_invalid", "缺少下载授权"))?;
+            let archive = artifacts::download_broker_asset(
+                src.fetch.as_ref(),
+                grant,
+                "crag",
+                payload_tag,
+                asset,
+                size as usize,
+            )
+            .await
+            .map_err(broker_failure)?;
+            if archive.len() as u64 != size {
                 return Err(coded("kernel_size_mismatch", "内核下载大小不匹配"));
             }
-            if !sha256.is_empty() && sha_hex(&archive) != sha256 {
+            if sha_hex(&archive) != sha256 {
                 return Err(coded("crag_v2_digest_mismatch", "CRAG 发行包摘要不匹配"));
             }
             let mut gz = flate2::read::GzDecoder::new(&archive[..]);
@@ -1345,15 +1206,12 @@ impl PullEnv {
             let m = fs::read(stage.join("manifest.json"))
                 .map_err(|e| coded("kernel_pull_failed", e.to_string()))?;
             let digest = sha_hex(&m);
-            let manifest_asset = format!("crag-v2-{target_arch}-v{version}-manifest.json");
-            let mut flat = payload["assets"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|a| a["name"] == manifest_asset);
-            let remote = flat.next();
-            if flat.next().is_some()
-                || remote.is_some_and(|a| a["digest"] != format!("sha256:{digest}"))
+            if payload
+                .get("manifest_sha256")
+                .is_some_and(|hash| hash != &digest)
+                || payload["assets"]
+                    .get("manifest.json")
+                    .is_some_and(|file| file["sha256"] != digest || file["size"] != m.len())
                 || manifest_pin.is_some_and(|f| f["sha256"] != digest)
                 || pin.is_some_and(|p| digest != p.manifest_sha256)
                 || ((target_arch == "arm64"

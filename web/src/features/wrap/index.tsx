@@ -49,7 +49,6 @@ import {
   cragHostStatusQueryOptions,
   vmsListQueryOptions,
 } from '@/features/vm/queries'
-import { ArtifactDownload } from './artifact-download'
 import { CodexKernelRow, VersionSelectNotices } from './codex-row'
 import { CragGeminiKernelRow } from './craggemini-row'
 import { createInstallBatch } from './install-batch'
@@ -60,7 +59,6 @@ import {
   kernelVersionsQueryOptions,
   pullKernelRelease,
   updateCragTargets,
-  type CragDownloadSource,
   type KernelId,
   type KernelInstallItem,
   type KernelTarget,
@@ -160,7 +158,6 @@ export function WrapSamplePage() {
     kernel: KernelId
     message: string
   } | null>(null)
-  const [cragSource, setCragSource] = useState<CragDownloadSource>('github')
   const rows = useMemo<{ vm: Vm; kernel: KernelId }[]>(
     () =>
       (dashboard.data?.vms || [])
@@ -194,11 +191,7 @@ export function WrapSamplePage() {
         queryKey: kernelCatalogQueryOptions().queryKey,
       })
       const sourceSuffix =
-        kernel === 'crag' && data.release?.source === 'cf_r2'
-          ? '（CF R2）'
-          : kernel === 'crag' && data.release?.source === 'github'
-            ? '（GitHub）'
-            : ''
+        kernel === 'crag' && data.release?.source === 'cf_r2' ? '（CF R2）' : ''
       toast.success(
         `${KERNEL_NAMES[kernel]} ${data.release?.tag || ''} 安装包已下载${sourceSuffix}`
       )
@@ -208,7 +201,7 @@ export function WrapSamplePage() {
         isApiError(error) && error.code === 'crag_v2_asset_missing'
           ? '发布源尚无 CRAG 授权包，现有版本未改动。'
           : isApiError(error) && error.code === 'crag_purchase_required'
-            ? 'CF R2 渠道需要有效 CRAG 宿主机订阅，请先兑换或切换 GitHub 渠道。'
+            ? 'CF R2 渠道需要有效 CRAG 宿主机订阅，请先购买或兑换。'
             : error.message
       setPullError({ kernel, message })
     },
@@ -407,9 +400,6 @@ export function WrapSamplePage() {
           const pulled = await pullKernelRelease({
             kernel,
             latest: true,
-            ...(kernel === 'crag' && cragSource === 'cf_r2'
-              ? { source: 'cf_r2' as const }
-              : {}),
           })
           await qc.invalidateQueries({
             queryKey: kernelCatalogQueryOptions().queryKey,
@@ -456,7 +446,6 @@ export function WrapSamplePage() {
           await pullKernelRelease({
             kernel: 'crag',
             latest: false,
-            ...(cragSource === 'cf_r2' ? { source: 'cf_r2' as const } : {}),
           })
           await qc.invalidateQueries({
             queryKey: kernelCatalogQueryOptions().queryKey,
@@ -700,21 +689,9 @@ export function WrapSamplePage() {
                           className='inline-flex items-center gap-1 text-sm font-medium text-primary underline underline-offset-4'
                         >
                           <Download aria-hidden='true' className='size-3.5' />
-                          下载渠道（GitHub / CF R2）
+                          CF R2 下载安装包
                         </Link>
                       </div>
-                      {cragSource === 'cf_r2' ? (
-                        <ArtifactDownload
-                          product='crag'
-                          enabled={canEdit}
-                          tag={
-                            selectedTags.crag !== 'latest'
-                              ? selectedTags.crag
-                              : catalog.data?.crag_pin?.tag
-                          }
-                          showVersionPicker
-                        />
-                      ) : null}
                     </>
                   ) : null}
                   {product.error && !product.ready ? (
@@ -738,32 +715,13 @@ export function WrapSamplePage() {
                   ) : null}
                 </div>
                 <div className='flex flex-wrap gap-2'>
-                  {product.id === 'crag' ? (
-                    <Select
-                      value={cragSource}
-                      disabled={!canEdit || busy}
-                      onValueChange={(value) =>
-                        setCragSource(value as CragDownloadSource)
-                      }
-                    >
-                      <SelectTrigger
-                        aria-label='CRAG 下载渠道'
-                        className='min-h-11 min-w-28'
-                      >
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value='github'>GitHub</SelectItem>
-                        <SelectItem value='cf_r2'>CF R2</SelectItem>
-                      </SelectContent>
-                    </Select>
-                  ) : null}
                   <Select
                     value={selectedTags[product.id]}
                     disabled={!canEdit || busy}
                     onOpenChange={(open) => {
                       if (open) {
-                        if (versions.isError) void versions.refetch()
+                        if (versions.isError || versions.data?.crag_error)
+                          void versions.refetch()
                         setVersionMenuOpened(true)
                       }
                     }}
@@ -785,8 +743,6 @@ export function WrapSamplePage() {
                       {Array.from(
                         new Set([
                           ...(versions.data?.[product.id] || []),
-                          ...(product.release_options?.map(({ tag }) => tag) ||
-                            []),
                           ...(selectedTags[product.id] !== 'latest'
                             ? [selectedTags[product.id]]
                             : []),
@@ -798,11 +754,13 @@ export function WrapSamplePage() {
                       ))}
                       <VersionSelectNotices
                         fetching={versions.isFetching}
-                        error={versions.isError}
+                        error={
+                          versions.isError ||
+                          (product.id === 'crag' && !!versions.data?.crag_error)
+                        }
                         empty={
                           versions.isSuccess &&
-                          !versions.data[product.id].length &&
-                          !product.release_options?.length
+                          !versions.data[product.id].length
                         }
                       />
                     </SelectContent>
@@ -822,9 +780,6 @@ export function WrapSamplePage() {
                           selectedTags[product.id] === 'latest'
                             ? undefined
                             : selectedTags[product.id],
-                        ...(product.id === 'crag' && cragSource === 'cf_r2'
-                          ? { source: 'cf_r2' as const }
-                          : {}),
                       })
                     }
                   >

@@ -1,6 +1,6 @@
 import test, { after, before } from 'node:test'
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
+import { createHash, sign } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -25,7 +25,7 @@ import {
   materializeWrapCli,
   wrapCliTemplateDir,
 } from '../../src/lib/vm/wrap-cli-runtime.mjs'
-import { seedEncryptedPackage } from '../../../../test/fixtures/crag-license.mjs'
+import { fixtureAuthority, seedEncryptedPackage } from '../../../../test/fixtures/crag-license.mjs'
 import { runFetchPayload } from '../../../../scripts/fetch-payload.mjs'
 import { updateCrag } from '../../../scripts/update-crag.mjs'
 
@@ -110,6 +110,51 @@ function transport(files, { tag = 'v1.2.3', size, redirect, digest } = {}) {
     return new Response(entries[index][1])
   }
   return { fetchImpl, seen }
+}
+function cragTransport(root, files, { tag = 'v1.2.3', digest } = {}) {
+  const seen = []
+  const { privateKey, publicKey, payloadKey } = fixtureAuthority(root)
+  const hash = (data) => createHash('sha256').update(data).digest('hex')
+  const pem = publicKey.export({ type: 'spki', format: 'pem' })
+  const descriptor = path.join(root, 'deploy/payload.json')
+  const doc = fs.existsSync(descriptor) ? JSON.parse(fs.readFileSync(descriptor)) : {}
+  // Pin the grant signing key independently so corrupt factory pins still exercise the installer.
+  doc.cragDefaultLinuxAmd64 = doc.cragDefaultLinuxArm64 = { issuer_public_key_sha256: hash(pem) }
+  doc.crag_authorization = {
+    family: 'crag', product: 'crag-v2', payload_key_id: hash(payloadKey),
+    issuer_public_key_id: hash(Buffer.from(publicKey.export({ format: 'jwk' }).x, 'base64url')),
+    issuer_public_key_pem: pem,
+  }
+  fs.mkdirSync(path.dirname(descriptor), { recursive: true })
+  fs.writeFileSync(descriptor, JSON.stringify(doc))
+  const broker = 'https://dl.vm2api.org'
+  let grant
+  const cragSubscription = {
+    async requestArtifactGrant({ arch }) {
+      const iat = Math.floor(Date.now() / 1000)
+      const claims = { v: 1, product: 'crag', arch, host_id: '1'.repeat(64), jti: 'catalog-test', iat, exp: iat + 300, channels: ['stable'] }
+      const bytes = Buffer.from(JSON.stringify(claims))
+      const signature = sign(null, Buffer.concat([Buffer.from('CRAGD1\0'), bytes]), privateKey)
+      grant = `CRAGD1.${bytes.toString('base64url')}.${signature.toString('base64url')}`
+      return { product: 'crag', arch, grant, broker_url: broker, jti: claims.jti, issued_at: iat, expires_at: claims.exp }
+    },
+  }
+  const fetchImpl = async (url, options) => {
+    seen.push(url)
+    assert.equal(options.redirect, 'error')
+    assert.equal(options.headers.Authorization, `Bearer ${grant}`)
+    assert.equal(new URL(url).origin, broker)
+    if (url.startsWith(`${broker}/v1/catalog?product=crag&arch=linux-`)) {
+      const assets = Object.fromEntries(Object.entries(files).map(([name, bytes]) => [name, {
+        size: bytes.length, sha256: digest === undefined ? hash(bytes) : digest?.slice(7),
+      }]))
+      return Response.json({ ok: true, releases: [{ tag: `payload-2026.11.15-crag-${tag.slice(1)}`, assets }] })
+    }
+    const asset = path.basename(url)
+    assert.equal(url, `${broker}/v1/download/crag/linux-${asset.includes('arm64') ? 'arm64' : 'amd64'}/payload-2026.11.15-crag-${tag.slice(1)}/${asset}`)
+    return new Response(files[asset])
+  }
+  return { cragSubscription, fetchImpl, seen }
 }
 function tarRecord(name, body = Buffer.alloc(0), { type = '0', link = '', size = body.length, mode = 0o644 } = {}) {
   const header = Buffer.alloc(512)
@@ -319,7 +364,7 @@ test('native pull atomically selects an immutable sibling without touching the r
   }
   fs.chmodSync(factory, 0o555)
   const before = snapshot(factory)
-  const result = await pullKernelRelease(root, { kernel: 'crag' }, transport({ [CRAG_V2_RELEASE_ASSET]: bytes }))
+  const result = await pullKernelRelease(root, { kernel: 'crag' }, cragTransport(root, { [CRAG_V2_RELEASE_ASSET]: bytes }))
   assert.equal(result.ok, true, result.error)
   const selected = cragV2PackageRoot(root)
   assert.notEqual(selected, factory)
@@ -334,7 +379,7 @@ test('native pull can restore a missing factory only with the shipped issuer pin
   skip: cragV2Arch() !== 'amd64',
 }, async (t) => {
   const root = fixture(t)
-  const supplier = seedEncryptedPackage(fixture(t))
+  const supplier = seedEncryptedPackage(fixture(t), { authority: fixtureAuthority(root) })
   const attacker = seedEncryptedPackage(fixture(t))
   const note = '官方发行解包说明\n'
   const manifestPath = path.join(supplier, 'manifest.json')
@@ -343,13 +388,13 @@ test('native pull can restore a missing factory only with the shipped issuer pin
   fs.writeFileSync(manifestPath, JSON.stringify(manifest))
   fs.writeFileSync(path.join(supplier, 'unpack-note.md'), note)
   const pull = (pkg) =>
-    pullKernelRelease(root, { kernel: 'crag' }, transport({ [CRAG_V2_RELEASE_ASSET]: archive(pkg) }))
+    pullKernelRelease(root, { kernel: 'crag' }, cragTransport(root, { [CRAG_V2_RELEASE_ASSET]: archive(pkg) }))
   assert.equal((await pull(supplier)).code, 'crag_v2_authority_missing')
   const issuer = 'crag-license-public.pem'
   const sha256 = createHash('sha256')
     .update(fs.readFileSync(path.join(supplier, issuer)))
     .digest('hex')
-  fs.mkdirSync(path.join(root, 'deploy'))
+  fs.mkdirSync(path.join(root, 'deploy'), { recursive: true })
   fs.writeFileSync(
     path.join(root, 'deploy/payload.json'),
     JSON.stringify({
@@ -384,10 +429,10 @@ for (const [label, pins, expectedCode] of [
     skip: cragV2Arch() !== 'amd64',
   }, async (t) => {
     const root = fixture(t)
-    const supplier = seedEncryptedPackage(fixture(t))
+    const supplier = seedEncryptedPackage(fixture(t), { authority: fixtureAuthority(root) })
     writeIssuerPins(root, pins(issuerPin(supplier)))
+    const http = cragTransport(root, { [CRAG_V2_RELEASE_ASSET]: archive(supplier) })
     const before = snapshot(path.join(root, 'deploy'))
-    const http = transport({ [CRAG_V2_RELEASE_ASSET]: archive(supplier) })
     const result = await pullKernelRelease(root, { kernel: 'crag' }, http)
     assert.equal(result.ok, false)
     assert.equal(result.code, expectedCode)
@@ -396,7 +441,7 @@ for (const [label, pins, expectedCode] of [
     assert.deepEqual(snapshot(path.join(root, 'deploy')), before)
     if (expectedCode === 'crag_v2_authority_missing') {
       assert.equal(
-        http.seen.some((url) => url.includes('/assets/')),
+        http.seen.some((url) => url.includes('/v1/download/')),
         false,
       )
     }
@@ -417,7 +462,7 @@ test('native pull keeps a valid factory issuer authoritative over a conflicting 
   const rejected = await pullKernelRelease(
     root,
     { kernel: 'crag' },
-    transport({ [CRAG_V2_RELEASE_ASSET]: archive(attacker) }),
+    cragTransport(root, { [CRAG_V2_RELEASE_ASSET]: archive(attacker) }),
   )
   assert.equal(rejected.code, 'crag_v2_authority_mismatch')
   assert.equal(cragV2PackageRoot(root), factory)
@@ -426,7 +471,7 @@ test('native pull keeps a valid factory issuer authoritative over a conflicting 
   const accepted = await pullKernelRelease(
     root,
     { kernel: 'crag' },
-    transport({ [CRAG_V2_RELEASE_ASSET]: trustedBytes }),
+    cragTransport(root, { [CRAG_V2_RELEASE_ASSET]: trustedBytes }),
   )
   assert.equal(accepted.ok, true, accepted.error)
   assert.notEqual(cragV2PackageRoot(root), factory)
@@ -445,7 +490,7 @@ test('native pull restores a damaged factory using its shipped issuer pin withou
   const before = snapshot(factory)
   assert.equal(describeKernelCatalog(root)[1].ready, false)
 
-  const result = await pullKernelRelease(root, { kernel: 'crag' }, transport({ [CRAG_V2_RELEASE_ASSET]: bytes }))
+  const result = await pullKernelRelease(root, { kernel: 'crag' }, cragTransport(root, { [CRAG_V2_RELEASE_ASSET]: bytes }))
   assert.equal(result.ok, true, result.error)
   assert.notEqual(cragV2PackageRoot(root), factory)
   assert.equal(describeKernelCatalog(root)[1].ready, true)
@@ -468,8 +513,8 @@ test('a future CRAG download cannot switch the standard payload key under the sa
   }
   fs.writeFileSync(path.join(root, 'deploy/payload.json'), JSON.stringify({ crag_authorization: identity }))
   const pull = (archiveBytes, digest = `sha256:${createHash('sha256').update(archiveBytes).digest('hex')}`) =>
-    pullKernelRelease(root, { kernel: 'crag' }, transport({ [CRAG_V2_RELEASE_ASSET]: archiveBytes }, { digest }))
-  assert.equal((await pull(bytes, null)).code, 'crag_v2_digest_missing')
+    pullKernelRelease(root, { kernel: 'crag' }, cragTransport(root, { [CRAG_V2_RELEASE_ASSET]: archiveBytes }, { digest }))
+  assert.equal((await pull(bytes, null)).code, 'crag_r2_release_not_found')
   assert.equal((await pull(bytes, `sha256:${'0'.repeat(64)}`)).code, 'crag_v2_digest_mismatch')
   assert.equal((await pull(bytes)).ok, true)
   const selected = cragV2PackageRoot(root)
@@ -483,13 +528,14 @@ test('native pull reports a body timeout without replacing its package', {
 }, async (t) => {
   const root = fixture(t)
   const factory = seedEncryptedPackage(root)
-  const http = transport({ [CRAG_V2_RELEASE_ASSET]: archive(factory) })
+  const http = cragTransport(root, { [CRAG_V2_RELEASE_ASSET]: archive(factory) })
   const result = await pullKernelRelease(
     root,
     { kernel: 'crag' },
     {
+      ...http,
       fetchImpl: async (url, options) => {
-        if (!url.includes('/assets/')) return http.fetchImpl(url, options)
+        if (!url.includes('/v1/download/')) return http.fetchImpl(url, options)
         return new Response(
           new ReadableStream({
             start(controller) {
@@ -526,29 +572,23 @@ for (const [label, tag, standalone, latest, expected] of [
     fs.writeFileSync(path.join(root, 'config/routing.json'), '{}')
     fs.mkdirSync(path.join(root, 'vms'))
     const before = snapshot(factory)
-    const versions = [...releases.keys()]
+    const { cragSubscription } = cragTransport(root, {})
     const fetchImpl = async (url) => {
       const endpoint = new URL(url).pathname
-      if (endpoint.includes('/releases/assets/')) {
-        const version = versions[Number(endpoint.split('/').at(-1)) - 1]
-        return new Response(releases.get(version).bytes)
+      if (endpoint.startsWith('/v1/download/crag/linux-amd64/')) {
+        const version = endpoint.split('-crag-')[1].split('/')[0]
+        return new Response(releases.get(`v${version}`).bytes)
       }
-      assert.equal(endpoint, '/repos/dofastted/vm2api/releases')
-      return Response.json(
-        versions.map((version, index) => ({
-          tag_name: `payload-2026.11.15-crag-${version.slice(1)}`,
-          draft: false,
-          assets: [
-            {
-              name: CRAG_V2_RELEASE_ASSET,
-              size: releases.get(version).bytes.length,
-              url: `https://api.github.com/repos/dofastted/vm2api/releases/assets/${index + 1}`,
-            },
-          ],
+      assert.equal(endpoint, '/v1/catalog')
+      return Response.json({
+        ok: true,
+        releases: [...releases].map(([version, { bytes }]) => ({
+          tag: `payload-2026.11.15-crag-${version.slice(1)}`,
+          assets: { [CRAG_V2_RELEASE_ASSET]: { size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') } },
         })),
-      )
+      })
     }
-    const pull = (projectRoot, options) => pullKernelRelease(projectRoot, options, { fetchImpl })
+    const pull = (projectRoot, options) => pullKernelRelease(projectRoot, options, { fetchImpl, cragSubscription })
     const result = standalone
       ? await updateCrag(root, {
           tag,
@@ -620,13 +660,13 @@ for (const [label, mutate, code] of nativeMutations)
     const factory = seedEncryptedPackage(root)
     const good = archive(factory)
     assert.equal(
-      (await pullKernelRelease(root, { kernel: 'crag' }, transport({ [CRAG_V2_RELEASE_ASSET]: good }))).ok,
+      (await pullKernelRelease(root, { kernel: 'crag' }, cragTransport(root, { [CRAG_V2_RELEASE_ASSET]: good }))).ok,
       true,
     )
     const previous = cragV2PackageRoot(root)
     const before = snapshot(previous)
     const bad = archive(factory, mutate)
-    const result = await pullKernelRelease(root, { kernel: 'crag' }, transport({ [CRAG_V2_RELEASE_ASSET]: bad }))
+    const result = await pullKernelRelease(root, { kernel: 'crag' }, cragTransport(root, { [CRAG_V2_RELEASE_ASSET]: bad }))
     assert.equal(result.code, code)
     assert.equal(result.ok, false)
     assert.equal(cragV2PackageRoot(root), previous)
@@ -643,7 +683,7 @@ test('a self-signed replacement authority cannot replace the pinned native issue
   const factory = seedEncryptedPackage(root)
   const previous = snapshot(factory)
   const bad = archive(seedEncryptedPackage(attacker))
-  const result = await pullKernelRelease(root, { kernel: 'crag' }, transport({ [CRAG_V2_RELEASE_ASSET]: bad }))
+  const result = await pullKernelRelease(root, { kernel: 'crag' }, cragTransport(root, { [CRAG_V2_RELEASE_ASSET]: bad }))
   assert.equal(result.code, 'crag_v2_authority_mismatch')
   assert.equal(cragV2PackageRoot(root), factory)
   assert.deepEqual(snapshot(factory), previous)
@@ -652,9 +692,9 @@ test('a self-signed replacement authority cannot replace the pinned native issue
 test('missing native release is explicit and never fetches the legacy ELF', async (t) => {
   const root = fixture(t)
   const factory = seedEncryptedPackage(root)
-  const http = transport({ 'kin-kernel-crag': elf() })
+  const http = cragTransport(root, { 'kin-kernel-crag': elf() })
   const result = await pullKernelRelease(root, { kernel: 'crag', tag: 'v1.2.3' }, http)
-  assert.equal(result.code, 'crag_v2_asset_missing')
+  assert.equal(result.code, 'crag_r2_release_not_found')
   assert.equal(http.seen.length, 1)
   assert.equal(cragV2PackageRoot(root), factory)
   assert.equal(describeKernelCatalog(root)[1].ready, true)
@@ -740,7 +780,7 @@ test('native rejects truncated gzip and incorrect architecture without changing 
   const truncated = await pullKernelRelease(
     root,
     { kernel: 'crag' },
-    transport({ [CRAG_V2_RELEASE_ASSET]: good.subarray(0, good.length - 8) }),
+    cragTransport(root, { [CRAG_V2_RELEASE_ASSET]: good.subarray(0, good.length - 8) }),
   )
   assert.equal(truncated.ok, false)
   assert.equal(cragV2PackageRoot(root), factory)
@@ -751,7 +791,7 @@ test('native rejects truncated gzip and incorrect architecture without changing 
         : row,
     ),
   )
-  const result = await pullKernelRelease(root, { kernel: 'crag' }, transport({ [CRAG_V2_RELEASE_ASSET]: wrongArch }))
+  const result = await pullKernelRelease(root, { kernel: 'crag' }, cragTransport(root, { [CRAG_V2_RELEASE_ASSET]: wrongArch }))
   assert.equal(result.code, 'crag_v2_arch_mismatch')
   assert.deepEqual(snapshot(factory), before)
 })
@@ -759,14 +799,15 @@ test('native rejects truncated gzip and incorrect architecture without changing 
 test('archive download honors declared bounds before reading a body', { skip: cragV2Arch() !== 'amd64' }, async (t) => {
   const root = fixture(t)
   const factory = seedEncryptedPackage(root)
-  const http = transport({ [CRAG_V2_RELEASE_ASSET]: archive(factory) })
+  const http = cragTransport(root, { [CRAG_V2_RELEASE_ASSET]: archive(factory) })
   let consumed = false
   const result = await pullKernelRelease(
     root,
     { kernel: 'crag' },
     {
+      ...http,
       fetchImpl: async (url, options) => {
-        if (new URL(url).pathname.endsWith('/releases')) return http.fetchImpl(url, options)
+        if (!url.includes('/v1/download/')) return http.fetchImpl(url, options)
         return {
           status: 200,
           ok: true,
@@ -792,7 +833,7 @@ test('explicit overrides block misleading pulls and preserve selected packages',
     const result = await pullKernelRelease(
       root,
       { kernel: 'crag' },
-      transport({ [CRAG_V2_RELEASE_ASSET]: archive(factory) }),
+      cragTransport(root, { [CRAG_V2_RELEASE_ASSET]: archive(factory) }),
     )
     assert.equal(result.code, 'kernel_override_active')
     assert.equal(cragV2PackageRoot(root), factory)
@@ -897,7 +938,7 @@ test('native accepts the exact shipped customer wrapper directory', { skip: crag
     { name: 'crag-v2-licensed-amd64/claude-code-2.1.321/', body: Buffer.alloc(0), type: '5', mode: 0o755 },
     ...rows.map((row) => ({ ...row, name: `crag-v2-licensed-amd64/${row.name}` })),
   ])
-  const result = await pullKernelRelease(root, { kernel: 'crag' }, transport({ [CRAG_V2_RELEASE_ASSET]: wrapped }))
+  const result = await pullKernelRelease(root, { kernel: 'crag' }, cragTransport(root, { [CRAG_V2_RELEASE_ASSET]: wrapped }))
   assert.equal(result.ok, true, result.error)
   assert.notEqual(cragV2PackageRoot(root), factory)
   assert.equal(fs.existsSync(path.join(cragV2PackageRoot(root), 'manifest.json')), true)
@@ -920,7 +961,7 @@ for (const layout of ['mixed', 'arbitrary-root', 'wrapper-traversal'])
             name: `${layout === 'arbitrary-root' ? 'arbitrary-root' : 'crag-v2-licensed-amd64/..'}/${row.name}`,
           })),
     )
-    const result = await pullKernelRelease(root, { kernel: 'crag' }, transport({ [CRAG_V2_RELEASE_ASSET]: bytes }))
+    const result = await pullKernelRelease(root, { kernel: 'crag' }, cragTransport(root, { [CRAG_V2_RELEASE_ASSET]: bytes }))
     assert.equal(result.code, 'crag_v2_archive_invalid')
     assert.equal(cragV2PackageRoot(root), factory)
     assert.deepEqual(snapshot(factory), before)
@@ -960,7 +1001,7 @@ test('CRAG cache keeps several releases and switches between them without downlo
     const result = await pullKernelRelease(
       root,
       { kernel: 'crag' },
-      transport({ [CRAG_V2_RELEASE_ASSET]: bytes }, { tag }),
+      cragTransport(root, { [CRAG_V2_RELEASE_ASSET]: bytes }, { tag }),
     )
     assert.equal(result.ok, true, result.error)
     return cragV2PackageRoot(root)
@@ -994,41 +1035,24 @@ test('CRAG cache keeps several releases and switches between them without downlo
   assert.equal(listKernelReleases(root, 'crag').releases.length, 3)
 })
 
-test('dedicated payload upgrade replaces the entire selected tree and keeps the other architecture', async (t) => {
+test('public staging excludes cached CRAG archives and flat assets on both architectures', async (t) => {
   const dest = fixture(t)
-  const old = seedEncryptedPackage(dest, { arch: 'arm64', claudeVersion: '2.1.337' })
-  const other = seedEncryptedPackage(dest, { arch: 'amd64' })
-  const supplier = seedEncryptedPackage(fixture(t), { arch: 'arm64', softwareVersion: '6.0.39', claudeVersion: '2.1.348' })
-  const pkg = JSON.parse(fs.readFileSync(path.join(supplier, 'manifest.json')))
-  const assets = new Map()
-  function pin(rel, bytes) {
-    const asset = rel.replaceAll('/', '-')
-    assets.set(asset, bytes)
-    const sha256 = createHash('sha256').update(bytes).digest('hex')
-    return { path: `share/crag/kernels/v2/arm64/${rel}`, asset, size: bytes.length, sha256 }
-  }
-  const files = ['manifest.json', ...Object.keys(pkg.sha256)].map((rel) =>
-    pin(rel, fs.readFileSync(path.join(supplier, rel))),
-  )
-  const tar = pin('crag-v2-licensed-arm64.tar.gz', archive(supplier))
-  files.push({ ...tar, path: `dist/${tar.asset}` })
   const manifest = path.join(dest, 'payload.json')
-  fs.writeFileSync(manifest, JSON.stringify({
-    release: 'fixture', crag_release: 'payload-2026.12.19-crag-6.0.39', files,
-    crag_authorization: { issuer_public_key_id: pkg.authorization.public_key_id, payload_key_id: pkg.payload.key_id },
-  }))
-  await runFetchPayload(['--manifest', manifest, '--dest', dest, '--skip-os', '--crag-arch', 'arm64'], {
-    fetchImpl: async (url) => new Response(assets.get(path.basename(url))),
-  })
-  assert.equal(fs.existsSync(path.join(old, 'claude-code-2.1.337')), false)
-  assert.equal(fs.existsSync(path.join(old, 'claude-code-2.1.348/claude')), true)
-  assert.equal(fs.existsSync(path.join(other, 'manifest.json')), true)
-  assert.equal(describeKernelCatalog(dest, { platform: 'linux', arch: 'arm64' })[1].ready, true)
+  const files = ['amd64', 'arm64'].flatMap((arch) => [
+    { path: `share/crag/kernels/v2/${arch}/manifest.json`, asset: `crag-v2-${arch}-manifest.json` },
+    { path: `dist/crag-v2-licensed-${arch}.tar.gz`, asset: `crag-v2-licensed-${arch}.tar.gz` },
+  ])
+  fs.writeFileSync(manifest, JSON.stringify({ release: 'fixture', files }))
+  const stage = path.join(dest, 'dist')
+  fs.mkdirSync(stage)
+  fs.writeFileSync(path.join(stage, files[1].asset), 'cached')
+  await runFetchPayload(['--manifest', manifest, '--dest', dest, '--crag-arch', 'all', '--stage', stage])
+  assert.deepEqual(fs.readdirSync(stage), [])
 })
 
 test('Linux ARM64 pulls and stages native CRAG despite an amd64 Docker default and stale wrap ELF', async (t) => {
   const root = fixture(t)
-  const supplier = seedEncryptedPackage(fixture(t), { arch: 'arm64', softwareVersion: '6.0.39' })
+  const supplier = seedEncryptedPackage(fixture(t), { authority: fixtureAuthority(root), arch: 'arm64', softwareVersion: '6.0.39' })
   const manifestPath = path.join(supplier, 'manifest.json')
   const manifest = JSON.parse(fs.readFileSync(manifestPath))
   const bytes = archive(supplier)
@@ -1038,17 +1062,17 @@ test('Linux ARM64 pulls and stages native CRAG despite an amd64 Docker default a
   fs.mkdirSync(path.join(root, 'vms/vm-01/cli-home/.kin'), { recursive: true })
   fs.writeFileSync(path.join(root, 'vms/vm-01/cli-home/.kin/cc-node'), elf('slot-x64'), { mode: 0o755 })
   const files = { 'crag-v2-licensed-amd64.tar.gz': Buffer.from('wrong architecture') }
-  const old = transport(files)
+  const old = cragTransport(root, files)
   const rejected = await pullKernelRelease(root, { kernel: 'crag' }, { ...old, ...runtime })
-  assert.equal(rejected.code, 'crag_v2_asset_missing')
-  assert.match(rejected.error, /crag-v2-licensed-arm64/)
-  assert.equal(old.seen.some((url) => url.includes('/assets/')), false)
+  assert.equal(rejected.code, 'crag_r2_release_not_found')
+  assert.match(old.seen[0], /arch=linux-arm64/)
+  assert.equal(old.seen.some((url) => url.includes('/v1/download/')), false)
   files['crag-v2-licensed-arm64.tar.gz'] = bytes
   delete manifest.officialClaude.signature
   fs.writeFileSync(manifestPath, JSON.stringify(manifest))
   const unsigned = archive(supplier)
   const pull = (body, hash) => pullKernelRelease(root, { kernel: 'crag', tag: 'v6.0.39' }, {
-    ...transport({ ...files, 'crag-v2-licensed-arm64.tar.gz': body }, { digest: hash, tag: 'v6.0.39' }), ...runtime,
+    ...cragTransport(root, { ...files, 'crag-v2-licensed-arm64.tar.gz': body }, { digest: hash, tag: 'v6.0.39' }), ...runtime,
   })
   assert.equal((await pull(unsigned, `sha256:${createHash('sha256').update(unsigned).digest('hex')}`)).code, 'crag_v2_manifest_invalid')
   const descriptor = path.join(root, 'deploy/payload.json')
