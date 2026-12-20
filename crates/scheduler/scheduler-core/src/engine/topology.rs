@@ -797,7 +797,8 @@ impl SchedulerEngine {
         }
 
         for node in &self.config.load().raw.nodes {
-            self.trim_idle_capacity(&node.node_key, now);
+            let rt = self.get_or_ensure_node_state(&node.node_key);
+            self.reconcile_idle_window(&node.node_key, &rt, now);
         }
 
         for wm in sticky_reset_watermarks {
@@ -910,6 +911,69 @@ impl SchedulerEngine {
         out
     }
 
+    // Bootstrap may reuse a live scheduler. Reconcile even when the controller
+    // supplied no bindings, since a node may still own seats from the old epoch.
+    fn reconcile_idle_window(
+        &self,
+        nk: &NodeKey,
+        rt: &crate::node_state::NodeRuntimeState,
+        now: u64,
+    ) -> bool {
+        let mut revoked = Vec::new();
+        let mut shortened = Vec::new();
+        let was_locked = {
+            let mut st = rt.inner.lock();
+            let config = self.config.load();
+            // Shorter windows take effect on existing idle seats without extending expired ones.
+            let trim = |key: &ScopedSessionKey,
+                        seat: &mut crate::node_state::HeldSeatEntry,
+                        sticky: bool| {
+                let Some(pool) = config.get_pool(&key.pool_id) else {
+                    return false;
+                };
+                // A turn can finish after sync sampled `now` but before publication.
+                let window = pool.idle_window_ms();
+                if window == 0 || (sticky && !pool.session_sticky_enabled) {
+                    return false;
+                }
+                seat.held_until_ms = seat
+                    .held_until_ms
+                    .min(seat.last_seen_ms.saturating_add(window));
+                seat.held_until_ms > now
+            };
+            st.held_seats.retain(|key, seat| {
+                let previous = seat.held_until_ms;
+                let keep = trim(key, seat, true);
+                if !keep {
+                    revoked.push(key.clone());
+                } else if seat.held_until_ms < previous {
+                    shortened.push((key.clone(), seat.last_seen_ms, seat.held_until_ms));
+                }
+                keep
+            });
+            st.rebuild_held_indexes();
+            st.codex_recent_sessions
+                .retain(|key, seat| trim(key, seat, false));
+            st.sync_fast(&rt.fast);
+            st.dataplane_locked_unschedulable
+        };
+        for key in revoked {
+            self.revoke_idle_start(nk, &key);
+        }
+        for (key, start, deadline) in shortened {
+            if let Some(mut stick) = self.session_sticks.get_mut(&key)
+                && stick.idle_since_ms == Some(start)
+                && stick.stand_in_node.as_ref().unwrap_or(&stick.pinned_node) == *nk
+                && stick.held_until_ms.is_none_or(|old| deadline < old)
+            {
+                stick.held_until_ms = Some(deadline);
+                self.delta_ring.record_sticky_upsert(stick.to_dto(&key));
+            }
+        }
+        self.trim_idle_capacity(nk, now);
+        was_locked
+    }
+
     pub(super) fn trim_idle_capacity(&self, node: &NodeKey, now: u64) {
         let config = self.config.load();
         let Some(cfg) = config.get_node(node) else {
@@ -1008,58 +1072,7 @@ impl SchedulerEngine {
         let mut health_locked_evict_nodes: SmallVec<[NodeKey; 4]> = SmallVec::new();
         for (nk, node_type, max_conc, provider) in merged_nodes {
             let rt = self.get_or_ensure_node_state(&nk);
-            let mut revoked = Vec::new();
-            let mut shortened = Vec::new();
-            let was_locked = {
-                let mut st = rt.inner.lock();
-                let config = self.config.load();
-                // Shorter windows take effect on existing idle seats without extending expired ones.
-                let trim = |key: &ScopedSessionKey,
-                            seat: &mut crate::node_state::HeldSeatEntry,
-                            sticky: bool| {
-                    let Some(pool) = config.get_pool(&key.pool_id) else {
-                        return false;
-                    };
-                    // A turn can finish after sync sampled `now` but before publication.
-                    let window = pool.idle_window_ms();
-                    if window == 0 || (sticky && !pool.session_sticky_enabled) {
-                        return false;
-                    }
-                    seat.held_until_ms = seat
-                        .held_until_ms
-                        .min(seat.last_seen_ms.saturating_add(window));
-                    seat.held_until_ms > now
-                };
-                st.held_seats.retain(|key, seat| {
-                    let previous = seat.held_until_ms;
-                    let keep = trim(key, seat, true);
-                    if !keep {
-                        revoked.push(key.clone());
-                    } else if seat.held_until_ms < previous {
-                        shortened.push((key.clone(), seat.last_seen_ms, seat.held_until_ms));
-                    }
-                    keep
-                });
-                st.rebuild_held_indexes();
-                st.codex_recent_sessions
-                    .retain(|key, seat| trim(key, seat, false));
-                st.sync_fast(&rt.fast);
-                st.dataplane_locked_unschedulable
-            };
-            for key in revoked {
-                self.revoke_idle_start(&nk, &key);
-            }
-            for (key, start, deadline) in shortened {
-                if let Some(mut stick) = self.session_sticks.get_mut(&key)
-                    && stick.idle_since_ms == Some(start)
-                    && stick.stand_in_node.as_ref().unwrap_or(&stick.pinned_node) == nk
-                    && stick.held_until_ms.is_none_or(|old| deadline < old)
-                {
-                    stick.held_until_ms = Some(deadline);
-                    self.delta_ring.record_sticky_upsert(stick.to_dto(&key));
-                }
-            }
-            self.trim_idle_capacity(&nk, now);
+            let was_locked = self.reconcile_idle_window(&nk, &rt, now);
             rt.apply_config_sync(max_conc);
             if self
                 .replay_enforced_health_verdict(&nk, node_type, &cred_health_policy, now)

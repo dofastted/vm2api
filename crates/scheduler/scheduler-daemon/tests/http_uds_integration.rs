@@ -16,6 +16,10 @@ use tower::ServiceExt;
 
 const TEST_TOKEN: &str = "0123456789abcdef0123456789abcdef";
 
+#[cfg(unix)]
+#[path = "http_uds/session_seats.rs"]
+mod session_seats;
+
 fn sample_snapshot(num_nodes: usize, conc: u32) -> ConfigSnapshot {
     let mut nodes = Vec::with_capacity(num_nodes);
     let mut members = Vec::with_capacity(num_nodes);
