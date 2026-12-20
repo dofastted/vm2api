@@ -4640,6 +4640,24 @@ async fn seat_schema(pg: &TestPg, legacy: Option<&str>) {
 }
 
 #[tokio::test]
+async fn legacy_quota_store_has_no_seat_floors_but_partial_seat_schema_fails() {
+    let Some(pg) = TestPg::open("seat_legacy").await else {
+        return;
+    };
+    let store = SchedulerPersistenceStore::new(pg.db());
+    assert!(store.load_retired_sessions(0).await.unwrap().is_empty());
+    seat_schema(&pg, None).await;
+    let client = pg.pool.get().await.unwrap();
+    client
+        .batch_execute("DROP TABLE scheduler_seat_generations")
+        .await
+        .unwrap();
+    assert!(store.load_retired_sessions(0).await.is_err());
+    drop(client);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
 async fn sticky_retirement_fences_unflushed_and_physically_purged_generations() {
     let Some(pg) = TestPg::open("seat_floor").await else {
         return;

@@ -177,7 +177,7 @@ impl SchedulerPersistenceStore {
             .get()
             .await
             .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
-        let rows = client
+        let rows = match client
             .query(
                 "SELECT pool_id, model_family, identity_id, api_key_id, f.generation
                  FROM scheduler_seat_generations f
@@ -190,7 +190,29 @@ impl SchedulerPersistenceStore {
                 &[&(now_ms as i64)],
             )
             .await
-            .map_err(|e| StoreError::Database(e.to_string()))?;
+        {
+            Ok(rows) => rows,
+            Err(e) if is_pg_missing_table(&e) => {
+                // Quota-only and pre-049 stores have no scoped seats. A partial
+                // seat migration, however, cannot safely restore bindings.
+                let legacy: bool = client
+                    .query_one(
+                        "SELECT to_regclass('scheduler_seat_bindings') IS NULL
+                            AND to_regclass('scheduler_seat_generations') IS NULL",
+                        &[],
+                    )
+                    .await
+                    .map_err(|e| StoreError::Database(e.to_string()))?
+                    .get(0);
+                if legacy {
+                    return Ok(Vec::new());
+                }
+                return Err(StoreError::Database(
+                    "incomplete scheduler seat generation schema".into(),
+                ));
+            }
+            Err(e) => return Err(StoreError::Database(e.to_string())),
+        };
         rows.into_iter()
             .map(|row| {
                 let family = parse_model_family(row.get(1)).ok_or_else(|| {

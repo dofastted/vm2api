@@ -282,6 +282,11 @@
     "rust"
    ]
   },
+  "scheduler_seat_generations": {
+   "writers": [
+    "rust"
+   ]
+  },
   "scheduler_seat_revisions": {
    "writers": [
     "rust"
