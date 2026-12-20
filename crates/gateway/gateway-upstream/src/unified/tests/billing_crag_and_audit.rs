@@ -1427,13 +1427,13 @@ pub(super) async fn unified_crag_uds_400k_zero_dom_reparse_fast_path_and_http_mo
         assert!(mock_json.get("crag_env").is_none());
     }
 
-    // `persona_preset=official` now emits full 4-block CC 2.1.337 `system[]` by default
-    // (matching `-strict-v337`).
+    // `persona_preset=official` (最简提示词) emits minimal 2-block `[billing, CLI_IDENTITY]` by default,
+    // distinct from `official_full` (4 blocks above).
     fleet.vms.lock().unwrap()[0].persona_preset = Some("official".to_owned());
     {
         let out_off = runner
             .execute_unified(UnifiedRequestContext {
-                request_id: CompactString::const_new("req-http-mock-official-4blk"),
+                request_id: CompactString::const_new("req-http-mock-official-2blk"),
                 method: "POST".to_owned(),
                 path: "/v1/messages".to_owned(),
                 endpoint_kind: InboundEndpointKind::AnthropicMessages,
@@ -1456,12 +1456,12 @@ pub(super) async fn unified_crag_uds_400k_zero_dom_reparse_fast_path_and_http_mo
             .unwrap();
         assert!(
             matches!(out_off, UnifiedExecutionOutcome::Immediate(r) if r.status == StatusCode::OK),
-            "official 4-block HTTP mock must succeed"
+            "official 2-block minimal HTTP mock must succeed"
         );
         let bodies = captured_mock_http.lock().unwrap();
         assert_eq!(bodies.len(), 2);
         let wire: Value = serde_json::from_slice(bodies.last().unwrap()).unwrap();
-        assert_eq!(wire["system"].as_array().unwrap().len(), 4);
+        assert_eq!(wire["system"].as_array().unwrap().len(), 2);
     }
 
     // Short wire under 512-token minimum (`zero` preset with no system blocks) must still
