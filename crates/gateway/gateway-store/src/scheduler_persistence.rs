@@ -2702,11 +2702,12 @@ fn parse_and_filter_watermarks(raw: Option<&Value>, now_ms: u64) -> Vec<StickyRe
         let Some(obj) = item.as_object() else {
             continue;
         };
+        // This parser also runs during read-modify-write. Trimming a key here
+        // would move an existing reset onto a different identifier.
         let Some(scope_key) = obj
             .get("scope_key")
             .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.trim().is_empty())
         else {
             continue;
         };

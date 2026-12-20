@@ -211,3 +211,105 @@ async fn only_matching_seat_generation_revokes_a_committed_parent() {
         }
     }
 }
+
+#[tokio::test]
+async fn literal_filters_keep_their_scope_through_gateway_promotion() {
+    let mut failures = Vec::new();
+    for query in [
+        json!({"node_key":"claude_vm:A "}),
+        json!({"pool_id":"p "}),
+        json!({"node_key":"claude_vm:A ","record_reset":false}),
+    ] {
+        if !promoted_after_reset(&[None], query.clone()).await {
+            failures.push(query);
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[tokio::test]
+async fn literal_filters_keep_their_scope_on_pg_read_and_merge() {
+    let mut failures = Vec::new();
+    for codex in [false, true] {
+        let node = if codex { "codex_vm:A" } else { "claude_vm:A" };
+        for (field, value, prefix) in [
+            ("node_key", node, Some("node")),
+            ("pool_id", "p", Some("pool")),
+            ("machine_id", "M", Some("machine")),
+            ("session_id", "P", None),
+        ] {
+            let other_case = if field == "pool_id" {
+                value.to_uppercase()
+            } else {
+                value.to_lowercase()
+            };
+            for raw in [
+                format!("{value} "),
+                format!("{value}\u{2003}"),
+                other_case,
+                String::new(),
+                "\u{2003}".into(),
+            ] {
+                let query = json!({(field):raw});
+                let scope = prefix
+                    .filter(|_| !raw.trim().is_empty())
+                    .map(|p| format!("{p}:{raw}"));
+                if !check_literal_filter(codex, &query, scope.as_deref()).await {
+                    failures.push((codex, query));
+                }
+            }
+        }
+        for query in [
+            json!({"node_key":format!("{node} "), "record_reset":false}),
+            json!({"model_family":"gemini"}),
+        ] {
+            if !check_literal_filter(codex, &query, None).await {
+                failures.push((codex, query));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+async fn check_literal_filter(codex: bool, query: &Value, expected: Option<&str>) -> bool {
+    let Some(pg) = TestPg::open("seat_literal").await else {
+        return true;
+    };
+    seed_e2e_pg(&pg.pool, "fake-seat", "http://127.0.0.1:1").await;
+    let store = SchedulerPersistenceStore::new(StoreDatabase::Postgres(pg.pool.clone()));
+    let clock = Arc::new(ManualClock::new(T));
+    let engine = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
+    bootstrap_seats(&engine, codex, 4, true, &[]);
+    let device = query.get("machine_id").map(|_| "M");
+    let lease = engine.acquire(turn(codex, "first", device)).await.unwrap();
+    finish_parent(&engine, lease.lease_id);
+    assert!(flush(&engine, &store).await > 0);
+    let result = engine.delete_sticky(&serde_json::from_value(query.clone()).unwrap());
+    assert_eq!(result.deleted, 0);
+    let written = flush(&engine, &store).await;
+    assert_eq!(engine.health().dirty_deltas, 0);
+    let read = store.load_reset_watermarks(T).await.unwrap();
+    let cold = restore_seats(&store, clock, codex).await;
+    let hot = admission_on_a(&engine, turn(codex, "hot", device)).await;
+    let restored = admission_on_a(&cold, turn(codex, "cold", device)).await;
+    eprintln!("codex={codex} {query} hot={hot:?} cold={restored:?} read={read:?}");
+    // A second write parses and merges the prior JSON setting again.
+    engine.delete_sticky(&StickyQuery {
+        pool_id: Some("other".into()),
+        ..Default::default()
+    });
+    assert_eq!(flush(&engine, &store).await, 1);
+    let mut merged = store.load_reset_watermarks(T).await.unwrap();
+    merged.retain(|wm| wm.scope_key != "pool:other");
+    pg.cleanup().await;
+    hot == DENIED
+        && restored == DENIED
+        && written == usize::from(expected.is_some())
+        && result
+            .reset_watermarks
+            .iter()
+            .map(|wm| wm.scope_key.as_str())
+            .eq(expected)
+        && json!(result.reset_watermarks) == json!(read)
+        && json!(read) == json!(merged)
+}

@@ -711,6 +711,24 @@ impl SchedulerEngine {
 
     /// `DELETE /internal/v1/sticky`
     pub fn delete_sticky(&self, q: &StickyQuery) -> StickyDeleteResponse {
+        // A supplied blank identifier must never turn into a wildcard. Nonblank
+        // identifiers are opaque, including case and any surrounding whitespace.
+        if [
+            q.pool_id.as_deref(),
+            q.node_key.as_deref(),
+            q.machine_id.as_deref(),
+            q.session_id.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|id| id.trim().is_empty())
+        {
+            return StickyDeleteResponse {
+                ok: true,
+                deleted: 0,
+                reset_watermarks: Vec::new(),
+            };
+        }
         let _reset = self.sticky_reset.write();
         let now = self.now_ms();
         let mut deleted = 0usize;
@@ -759,16 +777,16 @@ impl SchedulerEngine {
                 }
             }
             if q.pool_id.is_none() && q.model_family.is_none() && q.machine_id.is_none() {
-                if let Some(nk) = q.node_key.as_ref().filter(|n| !n.is_empty()) {
+                if let Some(nk) = q.node_key.as_ref() {
                     if let Some(rt) = self.nodes.get(nk) {
                         let mut st = rt.inner.lock();
-                        if let Some(sid) = q.session_id.as_deref().filter(|s| !s.is_empty()) {
+                        if let Some(sid) = q.session_id.as_deref() {
                             st.remove_codex_recent_session(sid);
                         } else {
                             st.clear_codex_recent_sessions();
                         }
                     }
-                } else if let Some(sid) = q.session_id.as_deref().filter(|s| !s.is_empty()) {
+                } else if let Some(sid) = q.session_id.as_deref() {
                     for rt in self.nodes.iter() {
                         rt.value().inner.lock().remove_codex_recent_session(sid);
                     }
@@ -776,7 +794,7 @@ impl SchedulerEngine {
             }
 
             if record_reset {
-                if let Some(sid) = q.session_id.as_deref().filter(|s| !s.is_empty()) {
+                if let Some(sid) = q.session_id.as_deref() {
                     // A quiet delete followed by an explicit reset can still
                     // identify its retired keys. Never infer a VM or device.
                     if deleted == 0 && q.node_key.is_none() && q.machine_id.is_none() {
@@ -795,16 +813,14 @@ impl SchedulerEngine {
                             }
                         }
                     }
-                } else if q.session_id.is_none() && q.model_family.is_none() {
+                } else if q.model_family.is_none() {
                     // A broad reset also fences in-flight leases on an empty target.
                     // Intersections are covered only by the exact pins removed above.
                     let scope = match (&q.pool_id, &q.node_key, &q.machine_id) {
                         (None, None, None) => Some(CompactString::const_new("all")),
-                        (Some(p), None, None) if !p.is_empty() => Some(format!("pool:{p}").into()),
-                        (None, Some(n), None) if !n.is_empty() => Some(format!("node:{n}").into()),
-                        (None, None, Some(m)) if !m.is_empty() => {
-                            Some(format!("machine:{m}").into())
-                        }
+                        (Some(p), None, None) => Some(format!("pool:{p}").into()),
+                        (None, Some(n), None) => Some(format!("node:{n}").into()),
+                        (None, None, Some(m)) => Some(format!("machine:{m}").into()),
                         _ => None,
                     };
                     if let Some(scope) = scope {
