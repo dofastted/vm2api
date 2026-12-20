@@ -172,13 +172,16 @@ export function FleetPulse({
     const base = computePulse(vms, now, accounts)
     if (viewerUsage === undefined) return base
     const u = viewerUsage
+    // 近 7 天（滚动窗口）的成败也取客户 Key 的口径；`viewer_usage` 缺席时按未知处理。
     return {
       ...base,
       todayCost: u?.today_cost ?? 0,
       todayReq: u?.today_requests ?? 0,
       todayTok: u?.today_tokens ?? 0,
-      weekCost: u?.week_cost ?? 0,
       topBurner: null,
+      weekKnown: u != null,
+      weekSuccess: u?.week_success ?? 0,
+      weekFail: u?.week_errors ?? 0,
     }
   }, [vms, now, accounts, viewerUsage])
   const segments = ZONES.filter((z) => pulse.counts[z.key] > 0)
@@ -314,7 +317,9 @@ export function FleetPulse({
         className='xl:col-span-2'
         meta={
           <span className='text-[11px] text-muted-foreground tabular-nums'>
-            全周期总消耗 {fmtUsd(pulse.lifetimeCost, 2)}
+            {viewerUsage === undefined
+              ? `全周期总消耗 ${fmtUsd(pulse.lifetimeCost, 2)}`
+              : `近 7 天消耗 ${viewerUsage ? fmtUsd(viewerUsage.week_cost, 2) : '—'}`}
           </span>
         }
       >
@@ -338,7 +343,9 @@ export function FleetPulse({
       </Cell>
 
       <Cell
-        title='7 天窗口成败'
+        title={
+          viewerUsage === undefined ? '7 天窗口成败' : '我的 Key 近 7 天成败'
+        }
         className='sm:col-span-2 xl:col-span-2'
         meta={
           <span className='text-[11px] text-muted-foreground tabular-nums'>

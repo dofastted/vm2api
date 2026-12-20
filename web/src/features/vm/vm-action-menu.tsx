@@ -37,7 +37,10 @@ import {
 } from '@/components/ui/tooltip'
 import { isActiveVmPointer } from '@/features/vm/active-vm'
 import { restrictionTitle } from '@/features/vm/clear-restriction'
-import { useVmActions } from '@/features/vm/vm-actions-context'
+import {
+  isReadOnlyActions,
+  useVmActions,
+} from '@/features/vm/vm-actions-context'
 import { canReclaimVm } from '@/features/vm/vm-owner'
 import { useVmPerms } from '@/features/vm/vm-perms'
 
@@ -136,7 +139,7 @@ export function VmActionMenu({
   )
 
   // 只读客户（gemini_viewer / pool_viewer）不出现任何操作入口。
-  if (actions.readOnly) return null
+  if (isReadOnlyActions(actions)) return null
   if (vm.gemini) {
     const env = vm.gemini
     const canUsage =

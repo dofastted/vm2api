@@ -6,7 +6,11 @@ import { describe, expect, it, vi } from 'vitest'
 import { VmDetailCard } from './vm-detail-card'
 import { VmRowDetail } from './vm-row-detail'
 
-vi.mock('./vm-actions-context', () => ({ useVmActions: () => ({}) }))
+vi.mock('./vm-actions-context', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./vm-actions-context')>()),
+  useVmActions: () => ({ readOnly: false }),
+  useOptionalVmActions: () => ({ readOnly: false }),
+}))
 vi.mock('@tanstack/react-router', () => ({
   Link: ({ children }: { children?: ReactNode }) => <a>{children}</a>,
 }))

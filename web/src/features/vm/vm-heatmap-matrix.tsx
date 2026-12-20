@@ -98,7 +98,10 @@ import {
 } from '@/features/vm/schedulable-switch'
 import { PlatformMark, SlotCodeBadge } from '@/features/vm/vm-account-identity'
 import { VmActionMenu } from '@/features/vm/vm-action-menu'
-import { useVmActions } from '@/features/vm/vm-actions-context'
+import {
+  isReadOnlyActions,
+  useVmActions,
+} from '@/features/vm/vm-actions-context'
 import type { VmBatchSelection } from '@/features/vm/vm-batch-model'
 import {
   vmWindows,
@@ -429,6 +432,7 @@ const HeatCard = memo(function HeatCard({
   onCardKeyDown: (e: KeyboardEvent<HTMLButtonElement>, vm: Vm) => void
 }) {
   const vm = m.vm
+  const readOnly = isReadOnlyActions(useVmActions())
   const label = scheduleStateLabel(vm)
   const restricted = isRestrictedSchedule(vm)
   const restrictLabel = restrictionBadgeText(vm)
@@ -738,6 +742,7 @@ const HeatCard = memo(function HeatCard({
       <div className='flex min-h-4 min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 text-[11px] sm:h-4 sm:flex-nowrap sm:whitespace-nowrap pointer-coarse:min-h-7'>
         <SchedulableSwitch
           {...vmSchedulableProps(vm)}
+          readOnly={readOnly}
           className='relative z-[1]'
         />
         <span

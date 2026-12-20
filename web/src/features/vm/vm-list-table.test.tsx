@@ -72,12 +72,20 @@ let mockIsMobile = false
 vi.mock('@/hooks/use-mobile', () => ({
   useIsMobile: () => mockIsMobile,
 }))
-vi.mock('./vm-actions-context', () => ({
-  useVmActions: () => ({
+const vmActionsMock = vi.hoisted(() => ({ readOnly: false }))
+vi.mock('./vm-actions-context', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./vm-actions-context')>()
+  const ctx = () => ({
     openSupplierTag: vi.fn(),
     openSubscriptionExpiry: vi.fn(),
-  }),
-}))
+    readOnly: vmActionsMock.readOnly,
+  })
+  return {
+    ...actual,
+    useVmActions: ctx,
+    useOptionalVmActions: ctx,
+  }
+})
 vi.mock('./vm-action-menu', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./vm-action-menu')>()),
   VmActionMenu: () => null,
@@ -3947,21 +3955,20 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
       useQuery: () => ({ data: undefined }),
       useMutation: () => ({ mutate: vi.fn(), isPending: false }),
     }))
-    vi.doMock('./vm-actions-context', () => ({
-      useVmActions: () => ({
-        openDetail: vi.fn(),
-        openSupplierTag: vi.fn(),
-        openSubscriptionExpiry: vi.fn(),
-      }),
-    }))
-
     const openDetail = vi.fn()
+    const actualCtx = await vi.importActual<
+      typeof import('./vm-actions-context')
+    >('./vm-actions-context')
+    const interactiveCtx = () => ({
+      openDetail,
+      openSupplierTag: vi.fn(),
+      openSubscriptionExpiry: vi.fn(),
+      readOnly: false,
+    })
     vi.doMock('./vm-actions-context', () => ({
-      useVmActions: () => ({
-        openDetail,
-        openSupplierTag: vi.fn(),
-        openSubscriptionExpiry: vi.fn(),
-      }),
+      ...actualCtx,
+      useVmActions: interactiveCtx,
+      useOptionalVmActions: interactiveCtx,
     }))
 
     try {

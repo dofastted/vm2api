@@ -120,7 +120,10 @@ import { SubscriptionExpiryBadge } from '@/features/vm/subscription-expiry-badge
 import { riskFg, RISK_SOLID, riskLevel } from '@/features/vm/usage-meter'
 import { PlatformMark, SlotCodeBadge } from '@/features/vm/vm-account-identity'
 import { VmActionMenu } from '@/features/vm/vm-action-menu'
-import { useVmActions } from '@/features/vm/vm-actions-context'
+import {
+  isReadOnlyActions,
+  useVmActions,
+} from '@/features/vm/vm-actions-context'
 import type { VmBatchSelection } from '@/features/vm/vm-batch-model'
 import {
   compactGeminiPlanBadge,
@@ -655,7 +658,10 @@ function SchedCell({ vm, now }: { vm: Vm; now: number }) {
     [reason, geminiSummary?.title].filter(Boolean).join('\n') || undefined
   return (
     <>
-      <SchedulableSwitch {...vmSchedulableProps(vm)} />
+      <SchedulableSwitch
+        {...vmSchedulableProps(vm)}
+        readOnly={isReadOnlyActions(actions)}
+      />
       <span
         className={cn(
           'inline-flex w-[64px] shrink-0 items-center gap-1 font-semibold',
@@ -1722,10 +1728,13 @@ function SummaryBar({
   a,
   showSlotCode = true,
   ops = false,
+  spendLabel = '全周期总消耗',
 }: {
   a: Agg
   showSlotCode?: boolean
   ops?: boolean
+  /** 消耗 KPI 的口径标签；只读客户传 Key 的近 7 天口径，不冒充全周期。 */
+  spendLabel?: string
 }) {
   const pct = aggPct(a)
   return (
@@ -1771,7 +1780,7 @@ function SummaryBar({
         x={`北京时间今日 ${fmtNum(a.today)}`}
       />
       <Kpi
-        k='全周期总消耗'
+        k={spendLabel}
         v={a.spend ? fmtUsd(a.spend, 2) : '—'}
         x={
           a.top
@@ -1836,9 +1845,19 @@ export function VmOpsSummaryStrip({
       accounts
     )
     if (viewerUsage === undefined) return a
+    // `viewer_usage.week_cost` 是客户 Key 滚动 7 天的花费，不是槽位全周期累计。
     return { ...a, spend: viewerUsage?.week_cost ?? 0, top: null }
   }, [vms, accounts, viewerUsage])
-  return <SummaryBar a={total} showSlotCode={showSlotCode} ops />
+  return (
+    <SummaryBar
+      a={total}
+      showSlotCode={showSlotCode}
+      ops
+      spendLabel={
+        viewerUsage === undefined ? undefined : '我的 Key 近 7 天消耗'
+      }
+    />
+  )
 }
 
 function ToggleBtn({
