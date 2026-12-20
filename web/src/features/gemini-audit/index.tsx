@@ -1,6 +1,5 @@
 import { useState } from 'react'
 import {
-  keepPreviousData,
   useInfiniteQuery,
   useMutation,
   useQuery,
@@ -30,6 +29,12 @@ import { Textarea } from '@/components/ui/textarea'
 import { PageHeader } from '@/components/page-header'
 import { QueryGate } from '@/components/query-gate'
 import { meQueryOptions } from '@/features/auth/queries'
+import {
+  diffSavedBindings,
+  parseBindingsDraft,
+  type Bindings,
+} from './bindings'
+import { keepPreviousForSameAs } from './preview-as'
 
 type Quota = {
   state: string | null
@@ -363,9 +368,15 @@ function NoKeysNote() {
   )
 }
 
-function LogsTab({ as }: { as: string }) {
+export function LogsTab({ as }: { as: string }) {
   const [range, setRange] = useState('7d')
   const [open, setOpen] = useState<string | null>(null)
+  // 换预览客户时收起展开的行（展开状态属于上一个客户的请求）。
+  const [openFor, setOpenFor] = useState(as)
+  if (openFor !== as) {
+    setOpenFor(as)
+    setOpen(null)
+  }
   const q = useInfiniteQuery({
     queryKey: ['panel', 'gv', 'logs', range, as],
     initialPageParam: null as LogsPage['next_cursor'],
@@ -378,7 +389,7 @@ function LogsTab({ as }: { as: string }) {
       )
     },
     getNextPageParam: (last) => last.next_cursor,
-    placeholderData: keepPreviousData,
+    placeholderData: keepPreviousForSameAs(as),
   })
   const pages = q.data?.pages || []
   const rows = pages.flatMap((p) => p.items)
@@ -544,13 +555,13 @@ function Attempts({ requestId, as }: { requestId: string; as: string }) {
   )
 }
 
-function StatsTab({ as }: { as: string }) {
+export function StatsTab({ as }: { as: string }) {
   const [range, setRange] = useState('24h')
   const q = useQuery({
     queryKey: ['panel', 'gv', 'stats', range, as],
     queryFn: () =>
       api<Stats>(`/api/panel/gv/stats?range=${range}${asParam(as)}`),
-    placeholderData: keepPreviousData,
+    placeholderData: keepPreviousForSameAs(as),
   })
   const d = q.data
   return (
@@ -647,7 +658,7 @@ function StatTable({
   )
 }
 
-function BindingsTab() {
+export function BindingsTab() {
   const qc = useQueryClient()
   const q = useQuery({
     queryKey: ['panel', 'gv', 'bindings'],
@@ -655,20 +666,36 @@ function BindingsTab() {
       api<{ bindings: Record<string, string[]> }>('/api/panel/gv/bindings'),
   })
   const [draft, setDraft] = useState<string | null>(null)
+  const [draftError, setDraftError] = useState<string | null>(null)
+  const [saveIssues, setSaveIssues] = useState<string[]>([])
   const text = draft ?? JSON.stringify(q.data?.bindings || {}, null, 2)
   const save = useMutation({
-    mutationFn: (bindings: Record<string, string[]>) =>
-      api('/api/panel/gv/bindings', {
+    mutationFn: (bindings: Bindings) =>
+      api<{ bindings?: unknown }>('/api/panel/gv/bindings', {
         method: 'PUT',
         body: JSON.stringify({ bindings }),
       }),
-    onSuccess: () => {
+    onSuccess: (res, submitted) => {
+      // 后端会静默规整/丢弃不合约的项再整表覆盖：核对它实际收下的内容。
+      const issues = diffSavedBindings(submitted, res?.bindings)
+      setSaveIssues(issues)
       setDraft(null)
-      toast.success('已保存')
+      if (issues.length) toast.warning('已保存，但服务端收下的内容与提交不一致')
+      else toast.success('已保存')
       qc.invalidateQueries({ queryKey: ['panel', 'gv'] })
     },
     onError: (e: Error) => toast.error(e.message),
   })
+  const submit = () => {
+    const parsed = parseBindingsDraft(text)
+    if (!parsed.ok) {
+      setDraftError(parsed.error)
+      return
+    }
+    setDraftError(null)
+    setSaveIssues([])
+    save.mutate(parsed.bindings)
+  }
   return (
     <QueryGate loading={q.isLoading} error={q.error}>
       <div className='max-w-2xl space-y-2'>
@@ -679,18 +706,38 @@ function BindingsTab() {
         <Textarea
           className='min-h-48 font-mono text-xs'
           value={text}
-          onChange={(e) => setDraft(e.target.value)}
-        />
-        <Button
-          disabled={save.isPending}
-          onClick={() => {
-            try {
-              save.mutate(JSON.parse(text))
-            } catch {
-              toast.error('JSON 格式不对')
-            }
+          aria-invalid={draftError ? true : undefined}
+          aria-describedby={draftError ? 'gv-bindings-error' : undefined}
+          onChange={(e) => {
+            setDraft(e.target.value)
+            setDraftError(null)
           }}
-        >
+        />
+        {draftError ? (
+          <p
+            id='gv-bindings-error'
+            role='alert'
+            className='text-sm text-destructive'
+          >
+            {draftError}
+          </p>
+        ) : null}
+        {saveIssues.length ? (
+          <div
+            role='alert'
+            className='rounded-md border border-amber-500/40 bg-amber-500/5 p-3 text-sm'
+          >
+            <p className='font-medium'>
+              服务端收下的绑定与提交的不一致，请核对：
+            </p>
+            <ul className='mt-1 list-disc pl-5'>
+              {saveIssues.map((i) => (
+                <li key={i}>{i}</li>
+              ))}
+            </ul>
+          </div>
+        ) : null}
+        <Button disabled={save.isPending} onClick={submit}>
           保存
         </Button>
       </div>
