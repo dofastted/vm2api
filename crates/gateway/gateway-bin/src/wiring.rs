@@ -2086,6 +2086,9 @@ fn queue_codex_event(
     if let Some(held) = pending.get_mut(ev.vm_id.as_str())
         && ev.grant.accepts_quota(&held.grant)
     {
+        // Bind before building the held patch. Otherwise the merge sees a
+        // different owner and discards windows absent from this partial frame.
+        held.grant.clone_from(&ev.grant);
         merge_codex_runtime_event(held, ev);
         return;
     }
