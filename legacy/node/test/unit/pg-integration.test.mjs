@@ -1586,6 +1586,12 @@ test('Phase 4 PG18 regressions: SQL health buckets, coverageMetaCache, aggregate
         )
         assert.equal(st2.status, 304)
 
+        const expired = makeMockRes()
+        const url = `/api/panel/usage-logs?cursor_id=~page:${'0'.repeat(64)}:old&cursor_created_at=2025-01-01`
+        await panelHandler({ method: 'GET', url, headers: {} }, expired, new URL(url, 'http://x'))
+        assert.equal(expired.status, 400)
+        assert.equal(expired.body.error.code, 'cursor_expired')
+
         // /usage-logs/active-sessions native async PG path + ETag -> 304
         const as1 = makeMockRes()
         await panelHandler(

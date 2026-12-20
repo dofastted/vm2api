@@ -22,6 +22,9 @@ pub const LIST_LIMIT_DEFAULT: i64 = 50;
 pub const LIST_LIMIT_MAX: i64 = 100;
 pub const SCAN_CHUNK: i64 = 500;
 pub const SCAN_CAP: usize = 2000;
+/// At equal timestamps in-flight rows precede every persisted row. Mark that
+/// boundary in the existing opaque cursor so the next PG read includes ties.
+pub const INFLIGHT_CURSOR: &str = "~inflight:";
 
 /// Query-string filters (`UsageLogFilters`, snake_case) as a JSON object.
 pub type Filters = Map<String, Value>;
@@ -662,9 +665,12 @@ impl UsageLogsView {
                 scope.insert("owner_user_id".into(), owner.clone());
             }
             let b = build_filter(&scope, &[], false, &sessions);
-            let sql = format!("SELECT DISTINCT user_id, api_key_id, vm_owner_user_id, session_id, outbound_session_id
+            let sql = format!("SELECT user_id, api_key_id, vm_owner_user_id, session_id, outbound_session_id
                 FROM usage_logs {} AND session_id IS NOT NULL AND outbound_session_id IS NOT NULL
-                AND session_id <> outbound_session_id", b.where_sql());
+                AND session_id <> outbound_session_id AND session_id NOT IN ('', '第三方') AND outbound_session_id NOT IN ('', '第三方')
+                GROUP BY user_id, api_key_id, vm_owner_user_id, session_id, outbound_session_id
+                ORDER BY MAX(created_at) DESC, session_id, outbound_session_id, user_id, api_key_id, vm_owner_user_id
+                LIMIT {SCAN_CAP}", b.where_sql());
             let c = self.store.db().heavy().await?;
             for row in c.query(&sql, &b.param_refs()).await? {
                 sessions.learn(&Value::Object(crate::repos::row_json(&row)));
@@ -683,6 +689,43 @@ impl UsageLogsView {
         fl: &Filters,
         sessions: &SessionFilter,
     ) -> Result<RawPage> {
+        self.list_batch_excluding(fl, sessions, &[]).await
+    }
+
+    /// Check the whole visible history independently of the page boundary and display
+    /// filters. Only requests pinned by a previous page need their completed payload.
+    pub async fn persisted_live_rows(
+        &self,
+        fl: &Filters,
+        ids: Vec<String>,
+        with_payload: bool,
+    ) -> Result<Vec<Value>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut scope = Filters::new();
+        if let Some(owner) = f(fl, "owner_user_id") {
+            scope.insert("owner_user_id".into(), owner.clone());
+        }
+        let mut b = build_filter(&scope, &[], false, &SessionFilter::from_filters(&scope));
+        let p = b.bind(ids);
+        b.where_.push(format!("request_id = ANY({p}::text[])"));
+        let cols = if with_payload { "*" } else { "request_id" };
+        let sql = format!("SELECT {cols} FROM usage_logs {}", b.where_sql());
+        let c = self.store.db().heavy().await?;
+        Ok(c.query(&sql, &b.param_refs())
+            .await?
+            .iter()
+            .map(|row| Value::Object(crate::repos::row_json(row)))
+            .collect())
+    }
+
+    pub async fn list_batch_excluding(
+        &self,
+        fl: &Filters,
+        sessions: &SessionFilter,
+        pinned: &[String],
+    ) -> Result<RawPage> {
         let limit =
             clamp_int(fl.get("limit"), 1, LIST_LIMIT_MAX).unwrap_or(LIST_LIMIT_DEFAULT) as usize;
         let mut cursor: Option<(String, String)> =
@@ -698,6 +741,12 @@ impl UsageLogsView {
         let c = self.store.db().heavy().await?;
         while matches.len() <= limit {
             let mut b = build_filter(fl, &self.muted_error_classes, true, sessions);
+            if !pinned.is_empty() {
+                let p = b.bind(pinned.to_vec());
+                b.where_.push(format!(
+                    "(request_id IS NULL OR request_id <> ALL({p}::text[]))"
+                ));
+            }
             let want: i64 = if b.filters_in_rust() {
                 SCAN_CHUNK
             } else {
@@ -705,8 +754,12 @@ impl UsageLogsView {
             };
             if let Some((ts, id)) = &cursor {
                 let pt = b.bind(ts.clone());
-                let pi = b.bind(id.clone());
-                b.where_.push(format!("(created_at, id) < ({pt}, {pi})"));
+                if scanned == 0 && id.starts_with(INFLIGHT_CURSOR) {
+                    b.where_.push(format!("created_at <= {pt}"));
+                } else {
+                    let pi = b.bind(id.clone());
+                    b.where_.push(format!("(created_at, id) < ({pt}, {pi})"));
+                }
             }
             let sql = match b.or_split.clone() {
                 Some((col_a, col_b, val)) => {
@@ -806,6 +859,20 @@ impl UsageLogsView {
             created_at: r.get("created_at").cloned().unwrap_or(Value::Null),
             id: r.get("id").cloned().unwrap_or(Value::Null),
         });
+        let mut attempts = Self::page_attempts(&c, &page).await?;
+        if attempts.is_empty() && !evidence_attempts.is_empty() {
+            attempts = evidence_attempts;
+        }
+        Ok(RawPage {
+            raw_rows: true,
+            rows: page,
+            attempts,
+            next_cursor,
+            has_more,
+        })
+    }
+
+    pub async fn page_attempts(c: &tokio_postgres::Client, page: &[Value]) -> Result<Vec<Value>> {
         let ids = uniq(
             page.iter()
                 .filter_map(|r| {
@@ -815,7 +882,7 @@ impl UsageLogsView {
                 })
                 .collect(),
         );
-        let mut attempts: Vec<Value> = if ids.is_empty() {
+        Ok(if ids.is_empty() {
             Vec::new()
         } else {
             c.query(
@@ -826,16 +893,6 @@ impl UsageLogsView {
             .iter()
             .map(|r| Value::Object(crate::repos::row_json(r)))
             .collect()
-        };
-        if attempts.is_empty() && !evidence_attempts.is_empty() {
-            attempts = evidence_attempts;
-        }
-        Ok(RawPage {
-            raw_rows: true,
-            rows: page,
-            attempts,
-            next_cursor,
-            has_more,
         })
     }
 

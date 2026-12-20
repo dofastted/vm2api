@@ -17,7 +17,7 @@ import type {
   UsageLogsOverview,
   UsageLogsSummary,
 } from '@/types/panel-usage-logs'
-import { api } from '@/lib/api'
+import { ApiError, api } from '@/lib/api'
 import { isInFlightLog, logRowKey } from './log-display'
 import { usageLogFiltersQuery } from './search'
 
@@ -174,12 +174,20 @@ export function usageLogsBatchQueryOptions({
     initialPageParam: null as UsageLogCursor | null,
     getNextPageParam: (last) =>
       last.hasMore && last.nextCursor ? last.nextCursor : undefined,
+    retry: (failureCount, error) =>
+      failureCount < 1 &&
+      !(error instanceof ApiError && [400, 401, 403].includes(error.status)),
     staleTime: 30_000,
     placeholderData: keepPreviousData,
     refetchOnWindowFocus: false,
     refetchIntervalInBackground: false,
     refetchInterval: (query) => {
       if (!shouldPoll() || query.state.fetchStatus !== 'idle') return false
+      if (
+        query.state.status === 'error' &&
+        query.state.fetchMeta?.fetchMore?.direction === 'forward'
+      )
+        return false
       const pageCount = query.state.data?.pages.length ?? 0
       return pageCount <= 1 ? pollMs : false
     },
