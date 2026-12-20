@@ -71,7 +71,10 @@ export function CodexKernelHealthFields({
   return (
     <>
       <Field label='Codex 内核' compact>
-        {up ? '可达' : health?.error_code || '不可达'}
+        {up
+          ? '可达'
+          : health?.error_code ||
+            (health?.reachable === false ? '不可达' : '未知')}
       </Field>
       {modeLabel ? (
         <Field label='运行模式' compact>

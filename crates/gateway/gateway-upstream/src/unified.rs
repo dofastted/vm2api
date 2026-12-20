@@ -2395,27 +2395,26 @@ impl FailoverRunner {
                                         );
                                         continue;
                                     }
-                                    Ok(CodexAccessRefreshOutcome::GrantDead { reason }) => {
+                                    Ok(CodexAccessRefreshOutcome::GrantDead {
+                                        reason,
+                                        grant,
+                                        observed_at_ms,
+                                    }) => {
                                         tracing::warn!(
                                             request_id = %ctx.request_id,
                                             vm_id = %node.node_id,
                                             reason = %reason,
                                             "codex per-slot 401 refresh grant dead; marking slot unschedulable"
                                         );
-                                        let _ = self.engine().update_telemetry(
-                                            scheduler_proto::TelemetryBatchRequest {
-                                                source: scheduler_proto::TelemetrySource::DataPlane,
-                                                nodes: vec![scheduler_proto::NodeTelemetryUpdate {
-                                                    node_key: node.node_key.clone(),
-                                                    schedulable: Some(false),
-                                                    unschedulable_reason: Some(Some(
-                                                        reason.clone(),
-                                                    )),
-                                                    ..Default::default()
-                                                }],
-                                            },
-                                        );
-                                        codex_refresh_grant_dead_reason = Some(reason);
+                                        if crate::FailoverRunner::report_codex_revocation(
+                                            self.engine(),
+                                            node.node_key.clone(),
+                                            &grant,
+                                            observed_at_ms,
+                                            reason.clone(),
+                                        ) {
+                                            codex_refresh_grant_dead_reason = Some(reason);
+                                        }
                                     }
                                     Ok(CodexAccessRefreshOutcome::Skipped { reason }) => {
                                         tracing::debug!(

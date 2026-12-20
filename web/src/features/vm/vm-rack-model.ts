@@ -84,6 +84,42 @@ export type WindowReadout = {
   windowMinutes?: number | null
 }
 
+export function codexWindowMeterLabel(
+  id: string,
+  windowMinutes?: number | null
+): string {
+  const m = id.match(/^(\d+)([mhd])$/)
+  if (m) {
+    const unit = m[2] === 'd' ? '天' : m[2] === 'h' ? '小时' : '分钟'
+    return `${m[1]} ${unit}已用`
+  }
+  if (windowMinutes != null && windowMinutes > 0) {
+    if (windowMinutes > 1440 && windowMinutes % 1440 === 0) {
+      return `${windowMinutes / 1440} 天已用`
+    }
+    if (windowMinutes % 60 === 0) {
+      return `${windowMinutes / 60} 小时已用`
+    }
+    return `${windowMinutes} 分钟已用`
+  }
+  return `${id} 已用`
+}
+
+/** 快看与详情按服务端实际周期取前两个窗口，不能拿同一个窗口补位。 */
+export function summaryWindows(vm: Vm, now: number) {
+  const windows = vmWindows(vm, now).filter((w) => w.key !== 'fable')
+  return [0, 1].map((index) => {
+    const window = windows[index]
+    return {
+      key: window?.key ?? `missing-${index}`,
+      label: window
+        ? codexWindowMeterLabel(window.key, window.windowMinutes)
+        : '次窗口',
+      window,
+    }
+  })
+}
+
 function clampCodexPercent(value: unknown): number | null {
   if (value == null || value === '') return null
   const n = Number(value)
@@ -113,7 +149,9 @@ export function vmWindows(vm: Vm, now = 0): WindowReadout[] {
     return w
   }
   if (hasCustomCodexWindows(vm)) {
-    return (codex?.windows || []).map((w) => {
+    const rows = codex?.windows ?? []
+    const distinct = new Map(rows.map((row) => [row.id || row.label, row]))
+    return Array.from(distinct.values(), (w) => {
       const id = String(w.id || w.label || 'window')
       return read({
         key: id,

@@ -9,11 +9,10 @@ pub(crate) async fn flush_test_frames(
     frames: Vec<CodexRuntimePersistEvent>,
 ) {
     let (tx, mut rx) = tokio::sync::mpsc::channel(frames.len());
-    let send = build_codex_runtime_persist_hook(tx);
     for frame in frames {
-        send(frame);
+        tx.try_send(frame).unwrap();
     }
-    drop(send);
+    drop(tx);
     let mut pending = HashMap::new();
     while let Some(frame) = rx.recv().await {
         queue_codex_event(engine, &mut pending, frame);
@@ -30,7 +29,7 @@ pub(crate) async fn flush_test_frames(
         )
         .await;
         assert!(pending.is_empty());
-    } else if let Some(frame) = pending.remove("vm-test") {
+    } else if let Some(frame) = pending.into_values().next() {
         // Without a database the fixture substitutes only the locked row write; the merge run
         // under the lock, ownership re-check included, is the production one.
         if let Some((mut saved, _, applied)) =
@@ -40,6 +39,9 @@ pub(crate) async fn flush_test_frames(
             let rev = vm2_store::repos::codex_slot_runtime::row_revision(row.as_ref()) + 1;
             vm2_store::repos::codex_slot_runtime::set_row_revision(&mut saved, rev);
             ack_committed_codex_event(engine, &frame, applied, rev);
+            if let Some(version) = frame.grant.version {
+                saved.extra["codex_grant_version"] = serde_json::json!(version);
+            }
             *row = Some(saved);
         }
     }
@@ -71,7 +73,8 @@ pub(crate) async fn isolated_store() -> vm2_store::Store {
         .unwrap()
         .batch_execute(concat!(
             include_str!("../../../../../migrations/013_codex_slot_runtime.sql"),
-            include_str!("../../../../../migrations/043_codex_slot_revision.sql")
+            include_str!("../../../../../migrations/043_codex_slot_revision.sql"),
+            include_str!("../../../../../migrations/046_codex_grant.sql")
         ))
         .await
         .unwrap();
@@ -110,7 +113,7 @@ async fn refresh_result_preserves_concurrent_quota() {
             ..Default::default()
         };
         let _ = repo
-            .merge_with(id, |_| Some(old))
+            .merge_with(id, &scheduler_proto::CodexGrant::default(), |_| Some(old))
             .await
             .unwrap()
             .into_parts();
@@ -202,7 +205,7 @@ async fn refresh_error_records_its_account() {
         ..Default::default()
     };
     let _ = repo
-        .merge_with(id, |_| Some(row))
+        .merge_with(id, &scheduler_proto::CodexGrant::default(), |_| Some(row))
         .await
         .unwrap()
         .into_parts();
@@ -282,7 +285,7 @@ async fn seed_decoder_keeps_owner_and_future_marks() {
         ..Default::default()
     };
     let _ = repo
-        .merge_with(id, |_| Some(row))
+        .merge_with(id, &scheduler_proto::CodexGrant::default(), |_| Some(row))
         .await
         .unwrap()
         .into_parts();

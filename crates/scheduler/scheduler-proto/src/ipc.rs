@@ -71,6 +71,8 @@ pub struct StickyResetWatermarkDto {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NodePenaltyDto {
+    #[serde(default, skip_serializing_if = "CodexGrant::is_empty")]
+    pub codex_grant: CodexGrant,
     pub node_key: NodeKey,
     pub node_type: NodeType,
     pub node_id: CompactString,
@@ -87,6 +89,8 @@ pub struct NodePenaltyDto {
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub struct PenaltyDeleteKeyDto {
+    #[serde(default, skip_serializing_if = "CodexGrant::is_empty")]
+    pub codex_grant: CodexGrant,
     pub node_key: NodeKey,
     pub model_scope: CompactString,
 }
@@ -568,10 +572,15 @@ impl Default for AcquireRequest {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CodexGrant {
     pub account_key: CompactString,
     pub version: Option<u64>,
+}
+impl CodexGrant {
+    pub fn is_empty(&self) -> bool {
+        self.account_key.is_empty() && self.version.is_none()
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

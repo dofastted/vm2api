@@ -3604,7 +3604,7 @@ mod tests {
         assert_eq!(events[0].vm_id, "vm-rt-1");
         assert_eq!(events[0].used_5h_pct, Some(64.0));
         assert_eq!(events[0].used_7d_pct, Some(28.0));
-        assert_eq!(events[0].account_key, account.unwrap_or_default());
+        assert_eq!(events[0].grant.account_key, account.unwrap_or_default());
         if account.is_some() {
             assert!(events[0].passive_gens[0] > 0);
             assert!(events[0].passive_gens[1] > 0);
