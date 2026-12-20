@@ -67,7 +67,7 @@ async fn handle_agent_sessions_http_inner(
     let raw_bytes = match axum::body::to_bytes(body, body_limit).await {
         Ok(b) => b,
         Err(e) => {
-            return body_read_error_response(proto, e);
+            return body_read_error_response(proto, e, body_limit);
         }
     };
     let plain_bytes =

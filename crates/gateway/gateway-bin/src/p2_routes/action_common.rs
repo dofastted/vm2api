@@ -104,6 +104,7 @@ pub(crate) async fn read_decompressed_request_parts(
                 return Err(crate::proxy::body_read_error_response(
                     WireProtocol::OpenAiResponses,
                     e,
+                    body_limit,
                 ));
             }
             Err(_) => {

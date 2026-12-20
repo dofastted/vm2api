@@ -67,13 +67,17 @@ pub(crate) fn is_body_length_limit_error(err: &axum::Error) -> bool {
         .contains("length limit exceeded")
 }
 
-pub(crate) fn body_read_error_response(proto: WireProtocol, err: axum::Error) -> Response {
+pub(crate) fn body_read_error_response(
+    proto: WireProtocol,
+    err: axum::Error,
+    limit: usize,
+) -> Response {
     if is_body_length_limit_error(&err) {
         localized_error_response(
             proto,
             413,
             "payload_too_large",
-            format!("request body error: {err}"),
+            format!("request body error: {err} (limit: {limit} bytes)"),
         )
     } else {
         localized_error_response(
@@ -345,7 +349,7 @@ async fn handle_unified_http_inner(
     {
         Ok(Ok(b)) => b,
         Ok(Err(e)) => {
-            return body_read_error_response(proto, e);
+            return body_read_error_response(proto, e, body_limit);
         }
         Err(_) => {
             return localized_error_response(

@@ -145,10 +145,19 @@ impl RoutingHooks for ProcessRoutingHooks {
     }
 
     async fn kernel_reload(&self, routing: &Value, idle_only: bool) -> f64 {
-        match self.deps.get() {
-            Some(d) => reload_claude_kernels_when_idle(&d.slots, &d.host, routing, idle_only).await,
-            None => 0.0,
+        let Some(d) = self.deps.get() else {
+            return 0.0;
+        };
+        // RoutingRuntime passes idle_only=true for a stream timeout change alone.
+        // Preserve the Claude reload count and don't wait for Claude jobs to drain
+        // before publishing a changed byte limit to the shared Codex daemon.
+        if !idle_only {
+            d.host
+                .codex_supervisor
+                .reload_shared_request_limit(routing)
+                .await;
         }
+        reload_claude_kernels_when_idle(&d.slots, &d.host, routing, idle_only).await
     }
 
     async fn sticky_stats(&self, routing: &Value) -> Value {

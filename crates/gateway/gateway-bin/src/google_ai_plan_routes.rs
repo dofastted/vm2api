@@ -609,7 +609,7 @@ pub async fn handle_native_interactions(
         match tokio::time::timeout_at(req_deadline, axum::body::to_bytes(body, body_limit)).await {
             Ok(Ok(b)) => b,
             Ok(Err(e)) => {
-                return crate::proxy::body_read_error_response(WireProtocol::Gemini, e);
+                return crate::proxy::body_read_error_response(WireProtocol::Gemini, e, body_limit);
             }
             Err(_) => {
                 return localized_error_response(
