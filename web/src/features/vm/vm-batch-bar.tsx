@@ -1,3 +1,4 @@
+import type { RefObject } from 'react'
 import type { Vm } from '@/types/panel-vm'
 import {
   CheckSquare,
@@ -27,6 +28,7 @@ export function VmBatchBar({
   onClear,
   onTrigger,
   onExit,
+  exitRef,
   className,
 }: {
   visibleVms: readonly Vm[]
@@ -35,8 +37,9 @@ export function VmBatchBar({
   perms: VmBatchPermissions
   onSelectIds: (ids: string[], mode: 'replace' | 'toggle-all') => void
   onClear: () => void
-  onTrigger: (action: VmBatchAction) => void
+  onTrigger: (action: VmBatchAction, button: HTMLButtonElement) => void
   onExit: () => void
+  exitRef?: RefObject<HTMLButtonElement | null>
   className?: string
 }) {
   const visibleIds = visibleVms.map((vm) => vm.id)
@@ -142,7 +145,7 @@ export function VmBatchBar({
                 ? '已选槽位当前没有冷却或熔断'
                 : `清除 ${recoverCount} 台槽位的冷却与熔断状态`
             }
-            onClick={() => onTrigger('recover')}
+            onClick={(event) => onTrigger('recover', event.currentTarget)}
           >
             <RotateCcw className='size-3.5' />
             恢复状态{recoverCount > 0 ? ` (${recoverCount})` : ''}
@@ -161,7 +164,7 @@ export function VmBatchBar({
                   ? '已选槽位均已开启调度或已停用'
                   : `开启 ${enableCount} 台槽位调度`
               }
-              onClick={() => onTrigger('enable')}
+              onClick={(event) => onTrigger('enable', event.currentTarget)}
             >
               <Power className='size-3.5' />
               开启调度{enableCount > 0 ? ` (${enableCount})` : ''}
@@ -177,7 +180,7 @@ export function VmBatchBar({
                   ? '已选槽位均已关闭调度或已停用'
                   : `关闭 ${disableCount} 台槽位调度`
               }
-              onClick={() => onTrigger('disable')}
+              onClick={(event) => onTrigger('disable', event.currentTarget)}
             >
               <PowerOff className='size-3.5' />
               关闭调度{disableCount > 0 ? ` (${disableCount})` : ''}
@@ -198,7 +201,7 @@ export function VmBatchBar({
                   : '请先选择要重置的槽位'
                 : `串行重建 ${resetCount} 台槽位`
             }
-            onClick={() => onTrigger('reset')}
+            onClick={(event) => onTrigger('reset', event.currentTarget)}
           >
             <RefreshCcw className='size-3.5' />
             重置槽位{resetCount > 0 ? ` (${resetCount})` : ''}
@@ -211,7 +214,7 @@ export function VmBatchBar({
             variant='destructive-outline'
             className='h-7 gap-1 px-2.5 text-xs'
             disabled={deleteCount === 0}
-            onClick={() => onTrigger('delete')}
+            onClick={(event) => onTrigger('delete', event.currentTarget)}
           >
             <Trash2 className='size-3.5' />
             删除{deleteCount > 0 ? ` (${deleteCount})` : ''}
@@ -226,6 +229,7 @@ export function VmBatchBar({
           size='sm'
           variant='ghost'
           className='h-7 gap-1 px-2 text-xs text-muted-foreground'
+          ref={exitRef}
           onClick={onExit}
         >
           <X className='size-3.5' />

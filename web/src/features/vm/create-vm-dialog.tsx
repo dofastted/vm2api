@@ -1,17 +1,10 @@
-import type { RefObject } from 'react'
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog'
-import { CreateVmForm, useCreateVmDraft } from '@/features/vm/create-vm-form'
+import { lazy, useLayoutEffect, useRef, useState, type RefObject } from 'react'
+import { VmDialog } from './vm-dialog'
 
-/**
- * 槽位页的快捷创建。完整的「创建 → 出口 → 账号 → 上线」在导入页；
- * 这里只建槽，可选创建后直接开机 / 分配出口。
- */
+const CreateVmBody = lazy(() =>
+  import('./create-vm-form').then((m) => ({ default: m.CreateVmBody }))
+)
+
 export function CreateVmDialog({
   open,
   onOpenChange,
@@ -20,42 +13,38 @@ export function CreateVmDialog({
 }: {
   open: boolean
   onOpenChange: (open: boolean) => void
-  /** 预选放在哪台机器（集群页「在这台机器上新建槽」）；空 = 本机。 */
   nodeId?: string
   returnFocusRef?: RefObject<HTMLElement | null>
 }) {
+  const [session, setSession] = useState(0)
+  const trigger = useRef<HTMLElement | null>(null)
+  const lastNode = useRef(nodeId)
+  useLayoutEffect(() => {
+    if (!open) return
+    lastNode.current = nodeId
+    if (document.activeElement instanceof HTMLElement)
+      trigger.current = document.activeElement
+  }, [open, nodeId])
+  // 集群入口关窗时会清空预选节点。只在切换节点或创建成功时重置草稿。
+  const target = open ? nodeId : lastNode.current
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent
-        className='max-h-[90vh] overflow-y-auto sm:max-w-2xl'
-        onCloseAutoFocus={(e) => {
-          if (!returnFocusRef?.current) return
-          e.preventDefault()
-          returnFocusRef.current.focus()
+    <VmDialog
+      key={`${target ?? ''}:${session}`}
+      open={open}
+      onOpenChange={onOpenChange}
+      title='创建槽位'
+      description='只建槽。完整导入和 Gemini 宿主账号请用「导入」页。'
+      returnFocusRef={returnFocusRef ?? trigger}
+      keepAlive
+      wide
+    >
+      <CreateVmBody
+        nodeId={target}
+        onDone={() => {
+          onOpenChange(false)
+          setSession((value) => value + 1)
         }}
-      >
-        <DialogHeader>
-          <DialogTitle>创建槽位</DialogTitle>
-          <DialogDescription>
-            只建槽。要一路导入账号到上线，用「导入」页。
-          </DialogDescription>
-        </DialogHeader>
-        {open ? (
-          <CreateVmBody nodeId={nodeId} onDone={() => onOpenChange(false)} />
-        ) : null}
-      </DialogContent>
-    </Dialog>
+      />
+    </VmDialog>
   )
-}
-
-// 每次打开都是新草稿：关闭即卸载，不残留上次的选择。
-export function CreateVmBody({
-  nodeId,
-  onDone,
-}: {
-  nodeId?: string
-  onDone: () => void
-}) {
-  const draft = useCreateVmDraft({ onCreated: onDone, nodeId })
-  return <CreateVmForm draft={draft} variant='dialog' onCancel={onDone} />
 }
