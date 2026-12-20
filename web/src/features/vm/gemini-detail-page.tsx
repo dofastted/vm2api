@@ -185,9 +185,11 @@ const operationLabels = {
 function GeminiPlan({
   id,
   credential,
+  onRegularReauth,
 }: {
   id: string
   credential?: GoogleAiPlanCredentialStatus
+  onRegularReauth?: () => void
 }) {
   const begin = useGeminiWrite()
   const pending = useRef(false)
@@ -222,6 +224,7 @@ function GeminiPlan({
       >
         <GoogleAiPlanAccountCard
           envId={id}
+          onRegularReauth={onRegularReauth}
           beginWrite={(action) => {
             pending.current = true
             const finish = begin?.(action)
@@ -367,7 +370,18 @@ function GeminiWorkspace({
   const actions = batchActionPermissions(role)
   const oauth = env.auth_method === 'oauth'
   const authorized = env.auth_state === 'authorized'
+  const reauthRequired = env.auth_state === 'reauth_required'
   const disabled = env.auth_state === 'disabled'
+  const needsAuth =
+    oauth &&
+    perms.credential &&
+    !disabled &&
+    (!authorized || Boolean(env.oauth_imported))
+  const reauthLabel = env.oauth_imported
+    ? '完成官方 Google 授权'
+    : authorized || reauthRequired
+      ? '重新授权'
+      : 'Google 授权'
   const proxyReady = Boolean(env.proxy_id) && env.proxy_ready !== false
   const payloadReady = geminiPayloadReady(host)
   const planStatus = useQuery(googleAiPlanStatusQueryOptions())
@@ -690,6 +704,12 @@ function GeminiWorkspace({
           </div>
         </div>
         <div className='flex flex-wrap items-center gap-2'>
+          {needsAuth ? (
+            <Button onClick={() => showAccount('reauth')}>
+              <KeyRound aria-hidden />
+              {reauthLabel}
+            </Button>
+          ) : null}
           {canTest ? (
             <Button ref={test} onClick={(e) => open('test', e.currentTarget)}>
               <Play aria-hidden />
@@ -834,6 +854,14 @@ function GeminiWorkspace({
           <GeminiPlan
             id={id}
             credential={planStatus.data?.accounts?.[id]?.credential}
+            onRegularReauth={
+              oauth && perms.credential
+                ? () => {
+                    setPlan(false)
+                    showAccount('reauth')
+                  }
+                : undefined
+            }
           />
         </div>
       ) : null}
@@ -868,6 +896,8 @@ function GeminiWorkspace({
             env={env}
             stale={snapshotStale}
             onAccount={() => showAccount('account')}
+            onReauth={needsAuth ? () => showAccount('reauth') : undefined}
+            reauthLabel={reauthLabel}
           />
         </TabsContent>
         <TabsContent
@@ -882,19 +912,27 @@ function GeminiWorkspace({
           >
             <h2 className='text-[17px] font-semibold'>账号与授权</h2>
             <GeminiStartupStatus inventory={host} />
+            {reauthRequired && oauth && perms.credential ? (
+              <p
+                role='status'
+                data-gemini-reauth-banner=''
+                className='rounded-md border border-destructive/35 bg-destructive/5 px-3 py-2 text-xs text-destructive'
+              >
+                当前账号 OAuth 凭据已失效，请点击下方「{reauthLabel}」通过 agy
+                CLI 终端或 RT / JSON 完成常规 Antigravity / CRAGGemini
+                重新授权。
+              </p>
+            ) : null}
             <div className='flex flex-wrap gap-2'>
               {oauth && perms.credential ? (
                 <Button
                   ref={authTrigger}
-                  variant='outline'
+                  variant={needsAuth ? 'default' : 'outline'}
                   size='sm'
                   onClick={() => showAccount('reauth')}
                 >
-                  {env.oauth_imported
-                    ? '完成官方 Google 授权'
-                    : authorized
-                      ? '重新授权'
-                      : 'Google 授权'}
+                  <KeyRound aria-hidden />
+                  {reauthLabel}
                 </Button>
               ) : null}
               {canRefresh ? (
