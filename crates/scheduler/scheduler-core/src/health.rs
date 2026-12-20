@@ -1046,7 +1046,8 @@ pub fn apply_failure(
                     }
                     emit_cooldown_detail =
                         Some(format!("node dur_ms={dur_ms} reason=overloaded_529"));
-                    if dur_ms > LONG_COOLDOWN_PERSIST_THRESHOLD_MS {
+                    // Even the first short 529 step blocks seat admission after promotion.
+                    if st.node_cooldown_until_ms > now_ms {
                         pre_snap.persisted_node_penalty = true;
                         penalty_to_persist = Some(NodePenaltyDto {
                             codex_grant: lease.codex_grant.clone(),
@@ -1105,7 +1106,7 @@ pub fn apply_failure(
                         }
                     }
                     emit_cooldown_detail = Some(format!("model={scope} dur_ms={dur_ms}"));
-                    if dur_ms > LONG_COOLDOWN_PERSIST_THRESHOLD_MS {
+                    if entry.until_ms > now_ms {
                         pre_snap.persisted_model_penalty = true;
                         penalty_to_persist = Some(NodePenaltyDto {
                             codex_grant: lease.codex_grant.clone(),
