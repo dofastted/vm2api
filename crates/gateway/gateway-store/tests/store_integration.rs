@@ -4637,6 +4637,12 @@ async fn seat_schema(pg: &TestPg, legacy: Option<&str>) {
         ))
         .await
         .unwrap();
+    client
+        .batch_execute(include_str!(
+            "../../../../migrations/055_scheduler_admission.sql"
+        ))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

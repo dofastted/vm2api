@@ -1930,6 +1930,10 @@ pub fn record_healthy_recovery(
         }
         if is_probe_one {
             st.last_probe_at_ms = 0;
+            delta_ring.record_probe(
+                scheduler_proto::AdmissionKey::NodeProbe(node_key.clone()),
+                0,
+            );
         }
         // A committed stream may still end in 403. Preserve the ladder until
         // the turn actually succeeds, including on the first turn after expiry.
@@ -2086,6 +2090,12 @@ pub fn unrest_node(
                     st.consecutive_failures = 0;
                     st.anti_avalanche_soft_sinks = 0;
                     st.probe_in_flight = false;
+                    if st.last_probe_at_ms != 0 {
+                        delta_ring.record_probe(
+                            scheduler_proto::AdmissionKey::NodeProbe(node_key.clone()),
+                            0,
+                        );
+                    }
                     st.last_probe_at_ms = 0;
                     for (m, _) in st.model_cooldowns.drain() {
                         cleared_cooldowns += 1;

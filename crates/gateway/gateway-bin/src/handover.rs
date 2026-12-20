@@ -42,6 +42,7 @@ pub async fn hydrate_scheduler_state_from_store(
 ) -> Result<(usize, usize, usize), gateway_store::StoreError> {
     let now_ms = engine.now_ms();
     let retirements = store.load_retired_sessions(now_ms).await?;
+    let admission = store.load_admission_state(now_ms).await?;
     let stickies = match store.load_active_sticky_bindings(now_ms).await {
         Ok(rows) => rows,
         Err(e) => {
@@ -100,7 +101,7 @@ pub async fn hydrate_scheduler_state_from_store(
         engine.restore_codex_binding(&format!("codex_vm:{id}").into(), &owner);
     }
     let (s_cnt, p_cnt) =
-        engine.hydrate_with_retirements(&stickies, &penalties, &watermarks, &retirements);
+        engine.hydrate_with_admission(&stickies, &penalties, &watermarks, &retirements, &admission);
     if !stickies.is_empty() || !penalties.is_empty() || !watermarks.is_empty() {
         info!(
             context,
@@ -134,6 +135,7 @@ pub async fn hydrate_scheduler_state_from_store(
 
 fn batch_items(drained: &scheduler_proto::DrainResponse) -> usize {
     drained.sticky_upserts.len()
+        + drained.admission.len()
         + drained.sticky_deletes.len()
         + drained.penalty_upserts.len()
         + drained.penalty_deletes.len()
@@ -1529,6 +1531,7 @@ mod tests {
                 include_str!("../../../../migrations/052_scheduler_stand_in.sql"),
                 include_str!("../../../../migrations/053_scheduler_seat_retirement.sql"),
                 include_str!("../../../../migrations/054_scheduler_seat_generations.sql"),
+                include_str!("../../../../migrations/055_scheduler_admission.sql"),
             ))
             .await
             .unwrap();

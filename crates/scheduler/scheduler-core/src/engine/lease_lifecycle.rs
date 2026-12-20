@@ -1103,6 +1103,10 @@ impl SchedulerEngine {
                 if let Some(ts) = failed_probe_at_ms {
                     let mut st = rt.inner.lock();
                     st.last_probe_at_ms = st.last_probe_at_ms.max(ts.max(1));
+                    self.delta_ring.record_probe(
+                        scheduler_proto::AdmissionKey::NodeProbe(lease.node_key.clone()),
+                        st.last_probe_at_ms,
+                    );
                 }
             }
             self.rollback_node_slot_raw(

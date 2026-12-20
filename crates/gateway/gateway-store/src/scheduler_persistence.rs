@@ -229,6 +229,36 @@ impl SchedulerPersistenceStore {
             .collect()
     }
 
+    pub async fn load_admission_state(
+        &self,
+        now_ms: u64,
+    ) -> Result<Vec<scheduler_proto::AdmissionDelta>, StoreError> {
+        let client = self
+            .db
+            .pool()
+            .get()
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let rows = match client
+            .query(
+                "SELECT payload::text FROM scheduler_admission_state WHERE expires_at_ms > $1",
+                &[&(now_ms as i64)],
+            )
+            .await
+        {
+            Ok(rows) => rows,
+            // Existing deployments can still reconstruct scoped sticky links.
+            Err(e) if is_pg_missing_table(&e) => return Ok(Vec::new()),
+            Err(e) => return Err(StoreError::Database(e.to_string())),
+        };
+        rows.iter()
+            .map(|row| {
+                serde_json::from_str(row.get(0))
+                    .map_err(|_| StoreError::Database("invalid scheduler admission record".into()))
+            })
+            .collect()
+    }
+
     /// Load all unexpired `scheduler_seat_bindings` rows (gracefully empty if table is absent).
     pub async fn load_active_sticky_bindings(
         &self,
@@ -645,6 +675,7 @@ impl SchedulerPersistenceStore {
         batch: &DrainResponse,
     ) -> Result<DrainOutcome, StoreError> {
         let total = batch.sticky_upserts.len()
+            + batch.admission.len()
             + batch.sticky_deletes.len()
             + batch.penalty_upserts.len()
             + batch.penalty_deletes.len()
@@ -681,6 +712,7 @@ impl SchedulerPersistenceStore {
         }
         let mut sticky_upserts: Vec<StickyBindingDto> = sticky_map.into_values().collect();
         let mut sticky_deletes = batch.sticky_deletes.clone();
+        let mut admission: Vec<_> = batch.admission.iter().collect();
 
         let mut penalty_upserts = batch.penalty_upserts.clone();
         for p in &mut penalty_upserts {
@@ -740,10 +772,11 @@ impl SchedulerPersistenceStore {
                 // A ring assigns batch IDs under its drain lock, before any concurrent SQL.
                 // Gateways already hold a term. Standalone store users without a
                 // role coordinator can still open their first term on demand.
-                if let Some(id) = batch
-                    .batch_id
-                    .filter(|_| !sticky_upserts.is_empty() || !sticky_deletes.is_empty())
-                {
+                if let Some(id) = batch.batch_id.filter(|_| {
+                    !sticky_upserts.is_empty()
+                        || !sticky_deletes.is_empty()
+                        || !admission.is_empty()
+                }) {
                     let mut writer = self.writer_epoch.lock().await;
                     let epoch = match *writer {
                         Some(epoch) => epoch,
@@ -783,6 +816,11 @@ impl SchedulerPersistenceStore {
                                 d.api_key_id
                             ])
                         }))
+                        .chain(
+                            admission
+                                .iter()
+                                .map(|a| serde_json::json!(["admission", a.key])),
+                        )
                         .collect();
                     // A delete fences even an absent binding. For upserts only lock the
                     // revision here (batch zero precedes all ring batches). Advance it
@@ -808,6 +846,31 @@ impl SchedulerPersistenceStore {
                     };
                     sticky_upserts.retain(|_| keep());
                     sticky_deletes.retain(|_| keep());
+                    admission.retain(|_| keep());
+                }
+
+                if !admission.is_empty() {
+                    let payload = serde_json::to_string(&admission).map_err(|_| {
+                        StoreError::Database("cannot encode scheduler admission records".into())
+                    })?;
+                    // Keep a suppression marker until the last superseded alias
+                    // expires, even if the winner has a shorter configured TTL.
+                    written += tx.execute(
+                        "INSERT INTO scheduler_admission_state AS s(lookup_key,payload,expires_at_ms)
+                         SELECT value->'key', value, (value->>'expires_at_ms')::bigint
+                         FROM jsonb_array_elements($1::text::jsonb) ORDER BY value->'key'
+                         ON CONFLICT(lookup_key) DO UPDATE SET payload=EXCLUDED.payload,
+                         expires_at_ms=CASE WHEN EXCLUDED.lookup_key ? 'session'
+                            THEN GREATEST(s.expires_at_ms,EXCLUDED.expires_at_ms)
+                            ELSE EXCLUDED.expires_at_ms END",
+                        &[&payload],
+                    ).await.map_err(|e| StoreError::Database(e.to_string()))?;
+                    tx.execute(
+                        "DELETE FROM scheduler_admission_state WHERE expires_at_ms <= $1",
+                        &[&(now_ms as i64)],
+                    )
+                    .await
+                    .map_err(|e| StoreError::Database(e.to_string()))?;
                 }
 
                 if !sticky_upserts.is_empty() {

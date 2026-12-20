@@ -659,16 +659,35 @@ impl SchedulerEngine {
         sticky_reset_watermarks: &[StickyResetWatermarkDto],
         retirements: &[(ScopedSessionKey, u64)],
     ) -> (usize, usize) {
+        self.hydrate_with_admission(
+            active_sticky_bindings,
+            active_penalties,
+            sticky_reset_watermarks,
+            retirements,
+            &[],
+        )
+    }
+
+    pub fn hydrate_with_admission(
+        &self,
+        active_sticky_bindings: &[StickyBindingDto],
+        active_penalties: &[NodePenaltyDto],
+        sticky_reset_watermarks: &[StickyResetWatermarkDto],
+        retirements: &[(ScopedSessionKey, u64)],
+        admission: &[scheduler_proto::AdmissionDelta],
+    ) -> (usize, usize) {
         let _topology = self.topology_overlay.lock();
         if self.role() == scheduler_proto::Role::Standby {
             self.session_sticks.clear();
             self.retired_sessions.clear();
             self.session_links.clear();
+            self.pool_last_probe_at_ms.clear();
             self.session_latest_stick.clear();
             self.machine_sticks.clear();
             self.reset_watermarks.clear();
             for node in self.nodes.iter() {
                 let mut state = node.inner.lock();
+                state.last_probe_at_ms = 0;
                 state.held_seats.clear();
                 state.rebuild_held_indexes();
                 state.recent_sessions.clear();
@@ -703,6 +722,27 @@ impl SchedulerEngine {
         let (loaded, _) =
             self.reconcile_session_seats(&self.config.load(), active_sticky_bindings, false, now);
         let penalties = self.hydrate_penalties(active_penalties, now);
+        for row in admission {
+            use scheduler_proto::AdmissionKey;
+            let timestamp = row
+                .expires_at_ms
+                .saturating_sub(crate::admission::PROBE_ONE_MIN_INTERVAL_MS);
+            match &row.key {
+                AdmissionKey::PoolProbe(pool) if row.expires_at_ms > now => {
+                    self.pool_last_probe_at_ms.insert(
+                        pool.clone(),
+                        Arc::new(std::sync::atomic::AtomicU64::new(timestamp)),
+                    );
+                }
+                AdmissionKey::NodeProbe(node) if row.expires_at_ms > now => {
+                    self.get_or_ensure_node_state(node)
+                        .inner
+                        .lock()
+                        .last_probe_at_ms = timestamp;
+                }
+                _ => {}
+            }
+        }
         (loaded, penalties)
     }
 

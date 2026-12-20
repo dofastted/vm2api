@@ -900,6 +900,37 @@ impl Default for DrainRequest {
     }
 }
 
+/// One record per lookup, independently of the routing binding namespace.
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdmissionKey {
+    Session(ScopedSessionKey),
+    PoolProbe(PoolId),
+    NodeProbe(NodeKey),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SessionLinkDto {
+    pub root: CompactString,
+    /// Nearest first. A flat list avoids recursive serialization of deep chains.
+    pub path: Vec<(CompactString, Option<CompactString>)>,
+    pub node_key: NodeKey,
+    pub node_id: CompactString,
+    pub node_type: NodeType,
+    pub machine_id: Option<CompactString>,
+    /// Absent for a link published with stickiness disabled.
+    pub generation: Option<u64>,
+    pub expires_at_ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AdmissionDelta {
+    pub key: AdmissionKey,
+    /// A cleared alias must outlive older claims on the same lookup.
+    pub expires_at_ms: u64,
+    pub link: Option<SessionLinkDto>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct DrainResponse {
     pub ok: bool,
@@ -909,6 +940,8 @@ pub struct DrainResponse {
     pub sticky_upserts: Vec<StickyBindingDto>,
     #[serde(default)]
     pub sticky_deletes: Vec<StickyDeleteKeyDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub admission: Vec<AdmissionDelta>,
     #[serde(default)]
     pub penalty_upserts: Vec<NodePenaltyDto>,
     #[serde(default)]

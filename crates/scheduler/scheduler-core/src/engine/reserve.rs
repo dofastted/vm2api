@@ -61,14 +61,19 @@ impl SchedulerEngine {
         let slot = self
             .pool_last_probe_at_ms
             .entry(pool_id.clone())
-            .or_insert_with(|| Arc::new(AtomicU64::new(0)))
-            .clone();
+            .or_insert_with(|| Arc::new(AtomicU64::new(0)));
         slot.fetch_max(ts.max(1), Ordering::AcqRel);
+        self.delta_ring.record_probe(
+            scheduler_proto::AdmissionKey::PoolProbe(pool_id.clone()),
+            slot.load(Ordering::Acquire),
+        );
     }
 
     pub(super) fn clear_pool_probe_timestamp(&self, pool_id: &PoolId) {
-        if let Some(slot) = self.pool_last_probe_at_ms.get(pool_id) {
+        if let Some(slot) = self.pool_last_probe_at_ms.get_mut(pool_id) {
             slot.store(0, Ordering::Release);
+            self.delta_ring
+                .record_probe(scheduler_proto::AdmissionKey::PoolProbe(pool_id.clone()), 0);
         }
     }
 
