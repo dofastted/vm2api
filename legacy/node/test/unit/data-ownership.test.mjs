@@ -24,7 +24,11 @@ const SCHEMA =
 test('the declared writers match what the code does today', () => {
   const contract = JSON.parse(fs.readFileSync(path.join(repoRoot, 'contracts/data-ownership.json'), 'utf8'))
   assert.deepEqual(compare(contract.tables, observedWriters(repoRoot)), [])
-  const dual = Object.values(contract.tables).filter((t) => t.writers.length > 1)
+  // Image settlement shares the idempotency ledger, while only Rust manages the reservations.
+  const { billing_applied_ops, image_billing_holds, ...legacy } = contract.tables
+  assert.deepEqual(billing_applied_ops.writers, ['node', 'rust'])
+  assert.deepEqual(image_billing_holds.writers, ['rust'])
+  const dual = Object.values(legacy).filter((t) => t.writers.length > 1)
   assert.equal(dual.length, 58, 'the dual-written set is the known debt; a change needs a decision, not a drive-by')
 })
 

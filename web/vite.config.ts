@@ -64,7 +64,7 @@ export default defineConfig({
               test: /[\\/]node_modules[\\/]lucide-react[\\/]/,
               minShareCount: 4,
               entriesAware: true,
-              entriesAwareMergeThreshold: 6 * 1024,
+              entriesAwareMergeThreshold: 8 * 1024,
               priority: 10,
             },
             {

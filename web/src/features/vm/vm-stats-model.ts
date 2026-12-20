@@ -6,6 +6,7 @@ import type {
   VmWindowProjection,
 } from '@/types/panel-vm'
 import { api } from '@/lib/api'
+import { isGeminiQuotaUnprobeable } from '@/lib/gemini-account-status'
 import { ESTIMATE_STATUS_ZH } from '@/lib/vm-usage'
 import type { GeminiEnvironment } from '@/features/import/gemini-environments'
 import { geminiQuotaWindows } from './gemini-slot'
@@ -54,6 +55,7 @@ export function geminiSharedWindows(
 ): WindowReadout[] {
   if (env.auth_method !== 'oauth') return []
   const { fiveHour, weekly } = geminiQuotaWindows(env, now, true)
+  const unprobeable = isGeminiQuotaUnprobeable(env)
   return [fiveHour, weekly].map(({ utilization, resetAt }, index) => ({
     key: index ? '7d' : '5h',
     label: index ? '7D' : '5H',
@@ -61,9 +63,11 @@ export function geminiSharedWindows(
     reset: stale ? null : resetAt,
     note: stale
       ? '快照已过期，待刷新'
-      : utilization == null && !resetAt
-        ? '共享窗口未提供'
-        : null,
+      : unprobeable
+        ? '按实际请求判定'
+        : utilization == null && !resetAt
+          ? '共享窗口未提供'
+          : null,
   }))
 }
 

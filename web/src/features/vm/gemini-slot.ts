@@ -5,6 +5,8 @@ import {
   geminiGoogleAccountBadge,
   geminiHostBlocker,
   geminiUnschedulableLabel,
+  isGeminiAuxTabModel,
+  isGeminiQuotaUnprobeable,
 } from '@/lib/gemini-account-status'
 import type {
   GeminiEnvironment,
@@ -106,7 +108,8 @@ export function geminiQuotaWindows(
   // `geminiQuotaLabel` so cards never falsely collapse to "从未探测".
   if (
     environment.auth_method !== 'oauth' ||
-    environment.quota_status?.snapshot_state === 'unknown'
+    environment.quota_status?.snapshot_state === 'unknown' ||
+    isGeminiQuotaUnprobeable(environment)
   ) {
     return {
       fiveHour: { utilization: null, resetAt: null },
@@ -147,6 +150,7 @@ export function geminiQuotaWindows(
   // fill a missing period from a shared Gemini model, never from a 3P model.
   const account = environment.account
   const quotas = (account?.quotas ?? []).filter((quota) => {
+    if (isGeminiAuxTabModel(quota.model)) return false
     if (!groups.length) return true
     if (!shared.length) return false
     const model = account?.model_catalog?.find(

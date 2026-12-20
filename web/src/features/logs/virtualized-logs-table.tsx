@@ -1,5 +1,7 @@
 import {
+  lazy,
   memo,
+  Suspense,
   useCallback,
   useContext,
   useEffect,
@@ -34,7 +36,6 @@ import {
 import { ModelVendorIcon } from '@/components/model-vendor-icon'
 import { TableSkeleton } from '@/components/page-skeletons'
 import type { LogsTableColumn } from './column-visibility'
-import { CostTooltipContent } from './cost-tooltip'
 import type { LiveMergeMeta } from './live-merge'
 import type { LiveLogsStatus } from './live-stream'
 import {
@@ -80,6 +81,15 @@ import {
   usageLogsBatchQueryOptions,
 } from './queries'
 import { RelativeTime } from './relative-time'
+
+const CostTooltipContent = lazy(() =>
+  import('./cost-tooltip').then((m) => ({ default: m.CostTooltipContent }))
+)
+
+function imageAmount(row: UsageLogRow) {
+  const amount = row.costBreakdown?.imageBilling?.actual_usd
+  return amount == null ? '未扣费' : formatCurrency(amount, 8)
+}
 
 const SCROLL_TOP_THRESHOLD = 500
 const TIME_MODE_STORAGE_KEY = 'kin.logs.time-mode'
@@ -643,7 +653,8 @@ const LogRow = memo(function LogRow({
           role='cell'
           className='logs-text-mono px-1.5 text-right font-mono'
         >
-          {nonBilling || row.costUsd == null ? (
+          {!row.costBreakdown?.imageBilling &&
+          (nonBilling || row.costUsd == null) ? (
             '-'
           ) : (
             <TooltipButton
@@ -651,9 +662,15 @@ const LogRow = memo(function LogRow({
               onClick={openRow}
               buttonClassName={`inline-flex items-center gap-1 ${CELL_BTN}`}
               contentClassName='max-w-[320px] p-3'
-              content={<CostTooltipContent row={row} />}
+              content={
+                <Suspense fallback='计费详情加载中…'>
+                  <CostTooltipContent row={row} />
+                </Suspense>
+              }
             >
-              {formatCurrency(row.actualCostUsd ?? row.costUsd, 6)}
+              {row.costBreakdown?.imageBilling
+                ? imageAmount(row)
+                : formatCurrency(row.actualCostUsd ?? row.costUsd, 6)}
               <CostBadges row={row} />
             </TooltipButton>
           )}
@@ -903,9 +920,12 @@ const MobileLogRow = memo(function MobileLogRow({
             {formatTokenAmount(row.cacheReadInputTokens)}
           </span>
         ) : null}
-        {nonBilling || row.costUsd == null ? null : (
+        {!row.costBreakdown?.imageBilling &&
+        (nonBilling || row.costUsd == null) ? null : (
           <span className='ml-auto inline-flex shrink-0 items-center gap-1 text-foreground/90'>
-            {formatCurrency(row.actualCostUsd ?? row.costUsd, 4)}
+            {row.costBreakdown?.imageBilling
+              ? imageAmount(row)
+              : formatCurrency(row.actualCostUsd ?? row.costUsd, 4)}
             <CostBadges row={row} />
           </span>
         )}

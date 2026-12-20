@@ -32,7 +32,8 @@ export type GeminiPanelEvidence = {
     valid: boolean
   } | null
   quota_status?: {
-    state: 'available' | 'partial' | 'exhausted' | 'unknown'
+    state: 'available' | 'partial' | 'exhausted' | 'unknown' | 'unprobeable'
+    probe_supported?: boolean
     model_count: number
     available_count?: number
     exhausted_models: string[]
@@ -45,6 +46,90 @@ export type GeminiPanelEvidence = {
 }
 type InferenceEvidence = GeminiPanelEvidence & {
   last_inference?: LastInference | null
+}
+
+const UNPROBEABLE_PLAN_ID_RE =
+  /(?:^|[-_])(?:ws|workspace|teams?|business|enterprise)(?:[-_]|$)/i
+const UNPROBEABLE_PLAN_NAME_RE =
+  /(?:^|[^a-z0-9])(?:workspace|teams?|business|enterprise)(?:[^a-z0-9]|$)/i
+
+export function isGeminiAuxTabModel(model?: string | null): boolean {
+  return /^tab_/i.test(String(model || '').trim())
+}
+
+/**
+ * Business / Workspace Team plans (e.g. `ws-gemini-teams-premium-tier`) do not expose
+ * proactive quota buckets; availability is determined reactively from actual upstream responses.
+ */
+export function isGeminiQuotaUnprobeable(
+  environment?: {
+    auth_method?: 'oauth' | 'api_key'
+    quota_status?: {
+      state?: string | null
+      probe_supported?: boolean
+    } | null
+    account?: {
+      plan?: string | null
+      plan_id?: string | null
+      usage_source?: string | null
+      quotas?: ReadonlyArray<{
+        model?: string | null
+        remaining_fraction?: number | null
+      }>
+      quota_groups?: ReadonlyArray<{
+        windows?: ReadonlyArray<{
+          remaining_fraction?: number | null
+        }>
+      }>
+      usage_groups?: ReadonlyArray<{
+        buckets?: readonly unknown[]
+      }>
+    } | null
+  } | null
+): boolean {
+  if (!environment || environment.auth_method === 'api_key') return false
+  if (
+    environment.quota_status?.state === 'unprobeable' ||
+    environment.quota_status?.probe_supported === false
+  ) {
+    return true
+  }
+  const account = environment.account
+  if (!account) return false
+  const hasGroupWindow = (account.quota_groups ?? []).some((g) =>
+    (g.windows ?? []).some(
+      (w) =>
+        typeof w.remaining_fraction === 'number' &&
+        Number.isFinite(w.remaining_fraction) &&
+        w.remaining_fraction >= 0 &&
+        w.remaining_fraction <= 1
+    )
+  )
+  if (hasGroupWindow) return false
+  const hasChatQuota = (account.quotas ?? []).some(
+    (q) =>
+      !isGeminiAuxTabModel(q.model) &&
+      typeof q.remaining_fraction === 'number' &&
+      Number.isFinite(q.remaining_fraction) &&
+      q.remaining_fraction >= 0 &&
+      q.remaining_fraction <= 1
+  )
+  if (hasChatQuota) return false
+  const planId = String(account.plan_id ?? '').trim()
+  if (planId && UNPROBEABLE_PLAN_ID_RE.test(planId)) return true
+  const plan = String(account.plan ?? '').trim()
+  if (plan && UNPROBEABLE_PLAN_NAME_RE.test(plan)) return true
+  if (
+    account.usage_source === 'agy_usage' &&
+    Array.isArray(account.usage_groups) &&
+    account.usage_groups.length > 0 &&
+    account.usage_groups.every(
+      (g) => Array.isArray(g.buckets) && g.buckets.length === 0
+    )
+  ) {
+    return true
+  }
+  return false
 }
 
 export function geminiBusinessEvidenceValid(
@@ -61,6 +146,8 @@ export function geminiQuotaLabel(
 ): string | null {
   const quota = environment.quota_status
   if (!quota) return null
+  if (quota.state === 'unprobeable' || quota.probe_supported === false)
+    return '不支持额度探测 · 按实际请求判定'
   if (quota.state === 'exhausted')
     return quota.snapshot_state === 'stale'
       ? '额度仍受限，快照已过期待刷新'
@@ -1088,7 +1175,9 @@ function validateActionPath(path: string, allowEmpty: boolean): boolean {
 
 function isGoogleContinueHost(host: string): boolean {
   const h = host.toLowerCase()
-  return h === 'google.com' || h.endsWith('.google.com') || h.endsWith('.google')
+  return (
+    h === 'google.com' || h.endsWith('.google.com') || h.endsWith('.google')
+  )
 }
 
 function validateGoogleActionQuery(query: string, depth: number): boolean {
@@ -1755,7 +1844,8 @@ export function geminiAccountStatus(
           tone = inference
         } else if (
           (environment.quota_status?.state === 'available' ||
-            environment.quota_status?.state === 'partial') &&
+            environment.quota_status?.state === 'partial' ||
+            environment.quota_status?.state === 'unprobeable') &&
           environment.quota_status?.snapshot_state === 'fresh'
         ) {
           availability = 'available'

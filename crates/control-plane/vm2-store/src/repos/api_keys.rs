@@ -10,6 +10,7 @@ use crate::error::{Result, StoreError};
 use crate::jscompat_local::{cmp_utf16, math_round};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use tokio_postgres::Row;
 use tokio_postgres::types::ToSql;
@@ -102,7 +103,55 @@ api_key_record! {
     device_id_trust: Option<String>,
 }
 
+pub enum ImageWrite {
+    Create,
+    Rebind,
+    Panel {
+        expected: Option<String>,
+        multiplier: f64,
+    },
+}
+
+fn image_conflict() -> StoreError {
+    StoreError::rejected(
+        "image_config_conflict",
+        "密钥或分组配置已更新，请刷新后重试",
+    )
+}
+
 impl ApiKeyRecord {
+    // Settlement changes updated_at as well as the counters. Neither belongs in If-Match.
+    pub fn image_config_version(&self, pools: &[String]) -> String {
+        let mut ids = pools.to_vec();
+        ids.sort();
+        let config = serde_json::json!([
+            self.id,
+            self.key_mode,
+            self.name,
+            self.status,
+            self.permission_tier,
+            self.owner_id,
+            self.group_id,
+            self.category,
+            self.group_type,
+            self.pool_binding_mode,
+            self.default_pool_id,
+            ids,
+            self.allowed_models,
+            self.image_billing,
+            self.max_concurrency,
+            self.rpm,
+            self.expires_at,
+            self.quota_requests,
+            self.quota,
+            self.rate_limit_5h,
+            self.rate_limit_1d,
+            self.rate_limit_7d,
+            self.device_id_trust
+        ]);
+        hex::encode(Sha256::digest(config.to_string()))
+    }
+
     /// Only oauth keys are served by the Rust build (direct-API categories were dropped).
     pub fn is_oauth(&self) -> bool {
         self.category.as_deref().unwrap_or("oauth") == "oauth"
@@ -609,6 +658,35 @@ impl ApiKeysRepo {
         Self::rows(&rows)
     }
 
+    /// Keep image policy and bindings in one MVCC snapshot, including during a concurrent edit.
+    pub async fn panel_keys(&self, id: Option<&str>) -> Result<Vec<(ApiKeyRecord, Vec<String>)>> {
+        let c = self.store.db().hot().await?;
+        c.query(
+            "SELECT k.*, ARRAY(SELECT b.pool_id FROM api_key_pool_bindings b
+                    WHERE k.key_mode='image_only' AND b.api_key_id=k.id ORDER BY b.pool_id)
+                    AS image_pools FROM api_keys k WHERE k.deleted_at IS NULL
+                    AND ($1::text IS NULL OR k.id=$1) ORDER BY k.created_at",
+            &[&id],
+        )
+        .await?
+        .iter()
+        .map(|r| Ok((ApiKeyRecord::from_row(r)?, r.try_get("image_pools")?)))
+        .collect()
+    }
+
+    pub async fn disable_image_key(&self, id: &str) -> Result<Option<ApiKeyRecord>> {
+        let c = self.store.db().write().await?;
+        let row = c
+            .query_opt(
+                "UPDATE api_keys SET status='disabled', updated_at=$2
+            WHERE id=$1 AND key_mode='image_only' AND deleted_at IS NULL RETURNING *",
+                &[&id, &self.store.now_iso()],
+            )
+            .await?;
+        self.structural_change();
+        row.as_ref().map(ApiKeyRecord::from_row).transpose()
+    }
+
     pub async fn get_by_id(&self, id: &str) -> Result<Option<ApiKeyRecord>> {
         let c = self.store.db().hot().await?;
         let row = c
@@ -731,13 +809,12 @@ impl ApiKeysRepo {
         row.as_ref().map(ApiKeyRecord::from_row).transpose()
     }
 
-    /// The validator sees the locked pool rows and members. Only the binding and model
-    /// policy are patched on existing keys, preserving live usage, status and credentials.
+    /// Compare the editor snapshot under the same locks used for the policy and binding write.
     pub async fn write_image_policy(
         &self,
         rec: &ApiKeyRecord,
         pools: &[String],
-        create: bool,
+        write: ImageWrite,
         validate: impl FnOnce(&ApiKeyRecord, &[super::scheduler_pools::SchedulerPool]) -> Result<()>,
     ) -> Result<ApiKeyRecord> {
         let invalid =
@@ -757,10 +834,24 @@ impl ApiKeysRepo {
         }
         let mut c = self.store.db().write().await?;
         let tx = c.transaction().await?;
+        let create = matches!(
+            write,
+            ImageWrite::Create | ImageWrite::Panel { expected: None, .. }
+        );
         if !create {
             let row = tx.query_opt("SELECT * FROM api_keys WHERE id=$1 AND key_mode='image_only' AND deleted_at IS NULL FOR UPDATE", &[&rec.id]).await?.ok_or_else(invalid)?;
             let old = ApiKeyRecord::from_row(&row)?;
-            if old.owner_id != rec.owner_id
+            if let ImageWrite::Panel {
+                expected: Some(expected),
+                ..
+            } = &write
+            {
+                let ids: Vec<String> = tx.query_one("SELECT ARRAY(SELECT pool_id FROM api_key_pool_bindings WHERE api_key_id=$1 ORDER BY pool_id)", &[&rec.id]).await?.get(0);
+                if old.image_config_version(&ids) != *expected {
+                    return Err(image_conflict());
+                }
+                Self::check_image_idle(&tx, &rec.id).await?;
+            } else if old.owner_id != rec.owner_id
                 || old.permission_tier != rec.permission_tier
                 || old.image_billing != rec.image_billing
                 || old.updated_at != rec.updated_at
@@ -769,6 +860,16 @@ impl ApiKeysRepo {
                     "image_key_binding_conflict",
                     "密钥已更新，请重新加载",
                 ));
+            }
+        }
+        if let ImageWrite::Panel { multiplier, .. } = write {
+            let group = tx.query_opt("SELECT rate_multiplier FROM groups WHERE id=$1 AND status='active' AND deleted_at IS NULL FOR SHARE", &[&rec.group_id]).await?.ok_or_else(image_conflict)?;
+            if group.get::<_, f64>(0) != multiplier {
+                return Err(image_conflict());
+            }
+            if let Some(owner) = &rec.owner_id
+                && tx.query_opt("SELECT 1 FROM users WHERE id=$1 AND status='active' AND deleted_at IS NULL FOR SHARE", &[owner]).await?.is_none() {
+                return Err(StoreError::rejected("image_owner_forbidden", "租户已失效"));
             }
         }
         let locked =
@@ -784,6 +885,35 @@ impl ApiKeysRepo {
                 .map(|p| p.as_ref() as &(dyn ToSql + Sync))
                 .collect();
             tx.query_one(&insert_sql(&columns), &refs).await?
+        } else if matches!(write, ImageWrite::Panel { .. }) {
+            tx.query_one(
+                "UPDATE api_keys SET name=$2, status=$3, max_concurrency=$4, rpm=$5,
+                expires_at=$6, quota_requests=$7, quota=$8, rate_limit_5h=$9, rate_limit_1d=$10,
+                rate_limit_7d=$11, group_id=$12, permission_tier=$13, owner_id=$14,
+                default_pool_id=$15, allowed_models=$16, image_billing=$17, updated_at=$18
+                WHERE id=$1 RETURNING *",
+                &[
+                    &rec.id,
+                    &rec.name,
+                    &rec.status,
+                    &rec.max_concurrency,
+                    &rec.rpm,
+                    &rec.expires_at,
+                    &rec.quota_requests,
+                    &rec.quota,
+                    &rec.rate_limit_5h,
+                    &rec.rate_limit_1d,
+                    &rec.rate_limit_7d,
+                    &rec.group_id,
+                    &rec.permission_tier,
+                    &rec.owner_id,
+                    &rec.default_pool_id,
+                    &rec.allowed_models,
+                    &rec.image_billing,
+                    &now,
+                ],
+            )
+            .await?
         } else {
             tx.query_one("UPDATE api_keys SET default_pool_id=$1, vm_pool_id=NULL, allowed_models=$2, updated_at=$3 WHERE id=$4 RETURNING *", &[&rec.default_pool_id, &rec.allowed_models, &now, &rec.id]).await?
         };

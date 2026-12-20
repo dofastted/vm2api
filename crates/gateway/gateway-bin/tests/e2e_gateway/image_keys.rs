@@ -23,7 +23,7 @@ const PNG: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
 const MIGRATION: &str = include_str!("../../../../../migrations/042_api_keys_image_policy.sql");
 
-struct ImageFleet(Arc<dyn FleetSnapshotStore>);
+struct ImageFleet(Arc<dyn FleetSnapshotStore>, bool);
 
 impl FleetSnapshotStore for ImageFleet {
     fn routing(&self) -> Arc<gateway_store::RoutingSnapshot> {
@@ -39,6 +39,11 @@ impl FleetSnapshotStore for ImageFleet {
             vm_id: id.into(),
             node_key: format!("{kind}:{id}").into(),
             schedulable: true,
+            kernel_capabilities: if id == "o" || (id == "g" && self.1) {
+                vec!["image_usage_v1".into()]
+            } else {
+                Vec::new()
+            },
             account_id: Some(format!("account-{id}").into()),
             plan_tier: Some(if id == "free" { "free" } else { "plus" }.into()),
             ..Default::default()
@@ -234,7 +239,7 @@ async fn image_runtime(pg: &TestPg, tmp: &TempDir) -> WiredGatewayRuntime {
     let mut wired = WiredGatewayRuntime::open(&cfg, engine.clone())
         .await
         .unwrap();
-    wired.dataplane.fleet_store = Arc::new(ImageFleet(wired.dataplane.fleet_store.clone()));
+    wired.dataplane.fleet_store = Arc::new(ImageFleet(wired.dataplane.fleet_store.clone(), false));
     wired
 }
 
@@ -299,6 +304,8 @@ async fn image_key_pool_writes_require_an_atomic_editor_transaction() {
     let tmp = TempDir::new("image-editor");
     let mut wired = image_runtime(&pg, &tmp).await;
     image_topology(&wired.dataplane.engine, false);
+    let mut p10 = vm2_panel::p10::P10Deps::new(&tmp.path);
+    p10.image_keys = Some(Arc::new(wired.dataplane.clone()));
     let save = |pools: Vec<String>| {
         let store = store.clone();
         let image = image.clone();
@@ -328,12 +335,17 @@ async fn image_key_pool_writes_require_an_atomic_editor_transaction() {
     let state = PanelStateBuilder::new(
         PanelConfig::from_env(Env::from_pairs([
             ("KIN_API_KEY", "sk-pools-master"),
+            (
+                "KIN_API_KEY_HASH_SECRET",
+                resolve_api_key_hash_secret(None).as_str(),
+            ),
             ("VM2API_ADMIN_PASSWORD", "test-password"),
         ])),
         Arc::new(MemorySettings::new()),
         Arc::new(MemoryUsers::new()),
         Arc::new(MemorySessions::new()),
     )
+    .p10(Arc::new(p10))
     .p7(Arc::new(p7::P7Deps {
         store: store.clone(),
         slots: Arc::new(p7::NoSlotViews),
@@ -479,8 +491,359 @@ async fn image_key_pool_writes_require_an_atomic_editor_transaction() {
             .len(),
         1
     );
+    panel_issue_and_call(&pg, &app, &mut wired, &tmp).await;
     wired.stop_background_jobs();
     pg.cleanup().await;
+}
+
+fn wire_image_clients(wired: &mut WiredGatewayRuntime, tmp: &TempDir) {
+    let dir = tmp.path.join("data/run");
+    let dp = &mut wired.dataplane;
+    let gemini = gateway_upstream::CragGeminiClient::new(
+        tmp.path.clone(),
+        dp.fleet_store.clone(),
+        dp.failover.api_direct_client().clone(),
+    )
+    .with_host_socket(dir.join("craggemini.sock"))
+    .with_craggemini_socket(dir.join("craggemini.sock"));
+    dp.failover = Arc::new(
+        gateway_upstream::FailoverRunner::new(
+            dp.engine.clone(),
+            dp.auth_store.clone(),
+            dp.fleet_store.clone(),
+            dp.log_sink.clone(),
+            dp.pre_dispatch.clone(),
+            dp.failover.crag_client().clone(),
+            dp.failover.api_direct_client().clone(),
+        )
+        .with_codex_client(dp.failover.codex_client().clone())
+        .with_gemini_client(Arc::new(gemini)),
+    );
+    wired
+        .dataplane
+        .engine
+        .set_dataplane_owned_node_types(&gateway_bin::DataplanePlatforms::all().owned_node_types());
+}
+
+async fn panel_request(app: &Router, req: Builder, body: Value) -> (u16, Value) {
+    let req = req
+        .header("authorization", "Bearer sk-pools-master")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let (status, _, result) = resp_json_and_status(app.clone().oneshot(req).await.unwrap()).await;
+    (status.as_u16(), result)
+}
+
+async fn panel_issue_and_call(
+    pg: &TestPg,
+    app: &Router,
+    wired: &mut WiredGatewayRuntime,
+    tmp: &TempDir,
+) {
+    use axum::{Json, routing::post};
+    use gateway_bin::image_transport::{GatewayConnection, GatewayListener};
+    use tokio::net::{TcpListener, UnixListener};
+    let db = pg.pool.get().await.unwrap();
+    db.batch_execute("UPDATE groups SET rate_multiplier=1.2 WHERE id=1")
+        .await
+        .unwrap();
+    drop(db);
+    let path = "/api/panel/api-keys";
+    let (status, candidates) = panel_request(
+        app,
+        Request::get("/api/panel/models?purpose=image_only&pool_ids=p1,p2"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, 200, "{}", candidates["error"]);
+    let models = candidates["data"]["models"].as_array().unwrap();
+    assert_eq!(candidates["data"]["rate_multiplier"], 1.2);
+    assert!(
+        models
+            .iter()
+            .any(|m| m["id"] == "gpt-image-2.6-flare" && m["actual_available"] == true)
+    );
+    assert!(models.iter().any(|m| m["id"] == "gemini-3.1-flash-image"
+        && m["available"] == true
+        && m["actual_available"] == false));
+    let payload = json!({"name":"images","key_mode":"image_only","pool_binding_mode":"strict_pool","default_pool_id":"p1","allowed_pool_ids":["p1","p2"],"allowed_models":["gpt-image-2.6-flare"," MODELS/NANO-BANANA-2 "],"image_billing":{"mode":"per_image","unit_price_usd":0.04,"model_prices_usd":{"nano-banana-2":0.08}}});
+    for (field, value, status) in [
+        ("allowed_models", json!(["gpt-image-2.6"]), 400),
+        ("allowed_pool_ids", json!(["p1"]), 422),
+        ("image_billing", json!({"mode":"actual"}), 422),
+        ("key", json!("invalid"), 400),
+        ("image_billing", Value::Null, 400),
+        ("group_id", json!(99999), 400),
+    ] {
+        let mut bad = payload.clone();
+        bad[field] = value;
+        assert_eq!(
+            panel_request(app, Request::post(path), bad).await.0,
+            status,
+            "{field}"
+        );
+    }
+    let (status, plain) = panel_request(app, Request::post(path), json!({"name":"standard"})).await;
+    assert_eq!(status, 201, "{}", plain["error"]);
+    assert_eq!(plain["item"]["key_mode"], "standard");
+    assert!(plain["item"]["image_billing"].is_null());
+    let normal_url = format!("{path}/{}", plain["item"]["id"].as_str().unwrap());
+    assert_eq!(
+        panel_request(
+            app,
+            Request::patch(&normal_url),
+            json!({"key_mode":"image_only"})
+        )
+        .await
+        .0,
+        409
+    );
+    let (status, created) = panel_request(app, Request::post(path), payload.clone()).await;
+    assert_eq!(status, 201, "{}", created["error"]);
+    let item = &created["item"];
+    let token = item["key"].as_str().unwrap();
+    let key_id = item["id"].as_str().unwrap();
+    let uri = format!("{path}/{key_id}");
+    let version = item["image_config_version"].as_str().unwrap();
+    let (status, list) = panel_request(app, Request::get(path), json!({})).await;
+    assert_eq!(status, 200);
+    let listed = list["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["id"] == key_id)
+        .unwrap();
+    assert!(listed["key"] != token);
+    assert_eq!(listed["image_config_version"], version);
+    assert_eq!(
+        listed["image_billing"]["model_prices_usd"]["gemini-3.1-flash-image"],
+        0.08
+    );
+    assert_eq!(listed["allowed_pool_ids"], json!(["p1", "p2"]));
+    assert!(listed["vm_pool_id"].is_null());
+    let patch = || Request::patch(&uri).header("if-match", format!("\"{version}\""));
+    for field in [
+        "allowed_pool_ids",
+        "allowed_models",
+        "image_billing",
+        "default_pool_id",
+    ] {
+        assert_eq!(
+            panel_request(app, patch(), json!({(field):null})).await.0,
+            400
+        );
+    }
+    assert_eq!(
+        panel_request(app, patch(), json!({"key_mode":"standard"}))
+            .await
+            .0,
+        409
+    );
+    let dir = tmp.path.join("data/run");
+    std::fs::create_dir_all(&dir).unwrap();
+    let codex = UnixListener::bind(dir.join("codex-kernel.sock")).unwrap();
+    let google = UnixListener::bind(dir.join("craggemini.sock")).unwrap();
+    let images = || async {
+        Json(
+            json!({"data":[{"b64_json":PNG}],"usage":{"input_tokens":10,"output_tokens":100,"input_tokens_details":{"text_tokens":10,"image_tokens":0},"output_tokens_details":{"image_tokens":100}}}),
+        )
+    };
+    let mock = Router::new().route("/internal/v1/accounts/o/ops/{op}", post(images));
+    let gem = Router::new()
+        .route(
+            "/infer-admit",
+            post(|| async { Json(json!({"allowed":true})) }),
+        )
+        .route("/internal/v1/accounts/account-g/images/{op}", post(images));
+    let a = tokio::spawn(async move { axum::serve(codex, mock).await.unwrap() });
+    let b = tokio::spawn(async move { axum::serve(google, gem).await.unwrap() });
+    wire_image_clients(wired, tmp);
+    let state = GatewayHttpState::new(
+        Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
+        DataplaneMode::All,
+        "127.0.0.1:1",
+        Some(wired.dataplane.clone()),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(
+            GatewayListener(listener),
+            build_gateway_router(state).into_make_service_with_connect_info::<GatewayConnection>(),
+        )
+        .await
+        .unwrap()
+    });
+    let http = reqwest::Client::new();
+    let list = || {
+        http.get(format!("http://{addr}/v1/models"))
+            .bearer_auth(token)
+    };
+    let res = list().send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    assert_eq!(
+        res.json::<Value>().await.unwrap()["data"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let post = |path: &str| {
+        http.post(format!("http://{addr}/v1/{path}"))
+            .bearer_auth(token)
+    };
+    let gpt = "gpt-image-2.6-flare";
+    for body in [
+        json!({"model":"gpt-image-2.6-sunburst","prompt":"draw"}),
+        json!({"model":"gpt-5","prompt":"chat"}),
+        json!({"model":gpt,"tools":[],"prompt":"draw"}),
+    ] {
+        assert!(
+            post("images/generations")
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .is_client_error()
+        );
+    }
+    let send = async |model: &str, op: &str| {
+        let mut body = json!({"model":model,"prompt":"draw"});
+        if op == "edits" {
+            body["image"] = json!(format!("data:image/png;base64,{PNG}"));
+        }
+        let res = post(&format!("images/{op}"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        let status = res.status();
+        let id = res.headers()["x-request-id"].to_str().unwrap().to_owned();
+        let out = res.json::<Value>().await.unwrap();
+        assert_eq!(status, 200, "{}", out["error"]);
+        let db = pg.pool.get().await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(row) = db
+                    .query_opt(
+                        "SELECT image_billing_snapshot FROM usage_logs WHERE request_id=$1",
+                        &[&id],
+                    )
+                    .await
+                    .unwrap()
+                {
+                    break row.get::<_, Value>(0);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap()
+    };
+    for op in ["generations", "edits"] {
+        for (model, amount) in [(gpt, 0.04), ("nano-banana-2", 0.08)] {
+            let snap = send(model, op).await;
+            assert_eq!(snap["actual_usd"], amount);
+            assert_eq!(snap["charged_requests"], 1);
+        }
+    }
+    let change = || {
+        panel_request(
+            app,
+            patch(),
+            json!({"image_billing":{"mode":"per_request","unit_price_usd":0.12}}),
+        )
+    };
+    let (left, right) = tokio::join!(change(), change());
+    assert!(
+        matches!((left.0, right.0), (200, 409) | (409, 200)),
+        "{} {}",
+        left.0,
+        right.0
+    );
+    let updated = if left.0 == 200 { left.1 } else { right.1 };
+    assert_eq!(send(gpt, "generations").await["actual_usd"], 0.12);
+    let db = pg.pool.get().await.unwrap();
+    let totals = db
+        .query_one(
+            "SELECT quota_used,quota_requests_used FROM api_keys WHERE id=$1",
+            &[&key_id],
+        )
+        .await
+        .unwrap();
+    assert_eq!(totals.get::<_, f64>(0), 0.36);
+    assert_eq!(totals.get::<_, i64>(1), 5);
+    let fresh = updated["item"]["image_config_version"].as_str().unwrap();
+    let (status, _) = panel_request(
+        app,
+        Request::patch(&uri).header("if-match", fresh),
+        json!({"allowed_models":[gpt],"image_billing":{"mode":"actual"}}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let snap = send(gpt, "generations").await;
+    assert_eq!(snap["rate_multiplier"], 1.2);
+    assert!(snap["actual_usd"].as_f64().unwrap() > 0.);
+    let history = "SELECT jsonb_agg(image_billing_snapshot ORDER BY request_id) FROM usage_logs WHERE api_key_id=$1";
+    let before = db
+        .query_one(history, &[&key_id])
+        .await
+        .unwrap()
+        .get::<_, Value>(0);
+    for _ in 0..2 {
+        let (status, body) = panel_request(
+            app,
+            Request::post("/api/panel/pricing/reprice"),
+            json!({"since":"2020-01-01T00:00:00Z","until":"2035-01-01T00:00:00Z"}),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(body["data"]["skipped_locked"], 6);
+        assert_eq!(
+            db.query_one(history, &[&key_id])
+                .await
+                .unwrap()
+                .get::<_, Value>(0),
+            before
+        );
+    }
+    db.batch_execute(
+        "UPDATE scheduler_pools SET provider_scope='mixed' WHERE id='p1';
+        INSERT INTO scheduler_pool_members(pool_id,node_type,node_id,created_at,updated_at)
+        VALUES('p1','gemini_env','g','now','now')",
+    )
+    .await
+    .unwrap();
+    image_topology(&wired.dataplane.engine, true);
+    let mut mixed = payload;
+    mixed["allowed_pool_ids"] = json!(["p1"]);
+    let (status, mixed) = panel_request(app, Request::post(path), mixed).await;
+    assert_eq!(status, 201, "{}", mixed["error"]);
+    let models = http
+        .get(format!("http://{addr}/v1/models"))
+        .bearer_auth(mixed["item"]["key"].as_str().unwrap())
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(models["data"].as_array().unwrap().len(), 2);
+    db.batch_execute("UPDATE scheduler_pools SET enabled=0")
+        .await
+        .unwrap();
+    assert_eq!(
+        panel_request(app, Request::patch(&uri), json!({"status":"disabled"}))
+            .await
+            .0,
+        200
+    );
+    assert!(list().send().await.unwrap().status().is_client_error());
+    server.abort();
+    a.abort();
+    b.abort();
 }
 
 async fn check(
@@ -703,31 +1066,9 @@ async fn image_only_bridges_and_images_use_native_image_ops_and_confirmed_tcp_wr
     if std::env::var_os("TEST_REDIS_URL").is_some() {
         assert!(wired.store.health_stats().redis_connected);
     }
-    let dp = &mut wired.dataplane;
-    let gemini = gateway_upstream::CragGeminiClient::new(
-        tmp.path.clone(),
-        dp.fleet_store.clone(),
-        dp.failover.api_direct_client().clone(),
-    )
-    .with_host_socket(dir.join("craggemini.sock"))
-    .with_craggemini_socket(dir.join("craggemini.sock"));
-    dp.failover = Arc::new(
-        gateway_upstream::FailoverRunner::new(
-            dp.engine.clone(),
-            dp.auth_store.clone(),
-            dp.fleet_store.clone(),
-            dp.log_sink.clone(),
-            dp.pre_dispatch.clone(),
-            dp.failover.crag_client().clone(),
-            dp.failover.api_direct_client().clone(),
-        )
-        .with_codex_client(dp.failover.codex_client().clone())
-        .with_gemini_client(Arc::new(gemini)),
-    );
-    wired
-        .dataplane
-        .engine
-        .set_dataplane_owned_node_types(&gateway_bin::DataplanePlatforms::all().owned_node_types());
+    // Advertised capability still requires complete usage evidence in the delivered response.
+    wired.dataplane.fleet_store = Arc::new(ImageFleet(wired.dataplane.fleet_store.clone(), true));
+    wire_image_clients(&mut wired, &tmp);
     image_topology(&wired.dataplane.engine, true);
     let state = GatewayHttpState::new(
         Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),

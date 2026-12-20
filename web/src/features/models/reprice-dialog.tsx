@@ -59,7 +59,7 @@ export function RepriceDialog({
     onSuccess: async (data) => {
       setResult(data)
       toast.success(
-        `已重算 ${data.rows} 行，改写 ${data.changed}，仍未定价 ${data.still_unpriced}`
+        `已重算 ${data.rows} 行，改写 ${data.changed}，仍未定价 ${data.still_unpriced}，跳过锁定账单 ${data.skipped_locked ?? 0}`
       )
       await invalidatePricing(qc)
     },

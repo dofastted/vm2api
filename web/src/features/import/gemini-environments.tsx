@@ -323,6 +323,11 @@ export type GeminiEnvironment = GeminiPanelEvidence & {
       name: string
       windows: (QuotaReading & { id: string; period: '5h' | 'weekly' })[]
     }[]
+    usage_groups?: {
+      name: string
+      description?: string | null
+      buckets: unknown[]
+    }[]
     credits: { type: string; amount: string }[]
   } | null
 }

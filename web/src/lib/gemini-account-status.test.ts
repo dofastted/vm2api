@@ -16,6 +16,7 @@ import {
   geminiQuotaLabel,
   geminiUnschedulableLabel,
   groupGeminiModels,
+  isGeminiQuotaUnprobeable,
 } from './gemini-account-status'
 import {
   accountStatus,
@@ -1114,5 +1115,75 @@ describe('geminiGoogleAccountBadge and verification/ban blocking', () => {
 
     const okEnv: Environment = { ...candidate, schedulable: true }
     expect(geminiGoogleAccountBadge(okEnv)).toBeNull()
+  })
+})
+
+describe('Workspace / Business Team unprobeable reactive quota', () => {
+  it('treats healthy ws-gemini-teams-premium-tier as 可用 with reactive quota label, never blocking or masking reauth_required', () => {
+    const wsQuota = {
+      state: 'unprobeable' as const,
+      probe_supported: false,
+      model_count: 2,
+      exhausted_models: [],
+      unknown_count: 0,
+      reset_at: null,
+      checked_at: '2026-12-20T05:55:35Z',
+      snapshot_state: 'fresh' as const,
+    }
+    const wsEnv = {
+      ...candidate,
+      account: {
+        state: 'ok' as const,
+        plan: 'Gemini Teams Premium',
+        plan_id: 'ws-gemini-teams-premium-tier',
+        quotas: [
+          {
+            model: 'tab_flash_lite_preview',
+            remaining_fraction: 1,
+            reset_at: null,
+          },
+        ],
+        quota_groups: [],
+        usage_source: 'agy_usage',
+        usage_groups: [
+          { name: 'Gemini Models', description: 'Admin managed', buckets: [] },
+        ],
+      },
+      quota_status: wsQuota,
+    }
+    expect(isGeminiQuotaUnprobeable(wsEnv)).toBe(true)
+    expect(geminiQuotaLabel(wsEnv)).toContain('不支持额度探测')
+
+    const status = geminiAccountStatus(wsEnv)
+    expect(status.availability).toBe('available')
+    expect(status.restricted).toBe(false)
+    expect(status.tone).toEqual({ key: 'pool', cls: 'ok', text: '可用' })
+
+    // Fallback detection without quota_status still recognizes ws-* plan and empty usage_groups.
+    expect(
+      isGeminiQuotaUnprobeable({
+        auth_method: 'oauth',
+        account: wsEnv.account,
+      })
+    ).toBe(true)
+    // Consumer g1-pro-tier without buckets yet is NOT unprobeable.
+    expect(
+      isGeminiQuotaUnprobeable({
+        auth_method: 'oauth',
+        account: {
+          plan: 'Google AI Pro',
+          plan_id: 'g1-pro-tier',
+          quotas: [],
+          quota_groups: [],
+        },
+      })
+    ).toBe(false)
+
+    // Revoked Workspace account still surfaces reauth_required as unavailable.
+    const revokedStatus = geminiAccountStatus({
+      ...wsEnv,
+      auth_state: 'reauth_required',
+    })
+    expect(revokedStatus.availability).toBe('unavailable')
   })
 })
