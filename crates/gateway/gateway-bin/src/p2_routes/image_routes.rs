@@ -8,7 +8,7 @@ use compact_str::CompactString;
 use gateway_ir::{
     IMAGE_MODELS, ImageModelSpec, ImageOperation, ImageProvider, resolve_image_model,
 };
-use gateway_store::{ApiKeyAuthRecord, KeyMode};
+use gateway_store::{ApiKeyAuthRecord, ImageBilling, KeyMode};
 use scheduler_core::admission::{
     PLATFORM_OWNER_SENTINEL, image_free_plan, image_member_matches, image_pool_supports_family,
     image_rules_match,
@@ -18,6 +18,9 @@ use scheduler_proto::{ModelFamily, NodeKey, NodeType, PoolId, ProviderScope};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
+use vm2_panel::handlers::keys::image::ImageKeys;
+use vm2_panel::handlers::keyscope::KeyError;
+use vm2_store::repos::api_keys::{ApiKeyRecord, ImageWrite};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ImageRouteError {
@@ -71,6 +74,7 @@ pub(super) fn requested_image_pool<'a>(
 #[derive(Default)]
 struct ImageNode {
     free: bool,
+    image_usage: bool,
     fleet_models: Vec<CompactString>,
     live_models: Vec<CompactString>,
     capabilities: BTreeMap<String, bool>,
@@ -173,6 +177,7 @@ impl ImageSnapshot {
                 }
                 let mut facts = ImageNode {
                     fleet_models: vm.allowed_models.clone(),
+                    image_usage: vm.has_kernel_capability("image_usage_v1"),
                     ..Default::default()
                 };
                 if node.node_type == NodeType::CodexVm {
@@ -196,6 +201,9 @@ impl ImageSnapshot {
                         facts.free |= image_free_plan(live.plan_tier_override.as_deref());
                     }
                     facts.capabilities.clone_from(&live.runtime_capabilities);
+                    if let Some(supported) = facts.capabilities.get("image_usage_v1") {
+                        facts.image_usage = *supported;
+                    }
                 }
                 nodes.insert(node.node_key.clone(), facts);
             }
@@ -324,6 +332,9 @@ pub(super) fn eligible_image_routes(
                 free = true;
                 continue;
             }
+            if matches!(key.image_billing, Some(ImageBilling::Actual)) && !facts.image_usage {
+                continue;
+            }
             eligible_node_keys.push(node.node_key.clone());
         }
         if eligible_node_keys.is_empty() {
@@ -375,8 +386,128 @@ pub(super) fn visible_image_models(
     models
 }
 
-/// Internal panel port. Recheck pool rules and membership under the write locks before
-/// committing. If the scheduler hasn't consumed a pool edit yet, validation fails closed.
+fn usage_supported(routes: &[ImageRoute], snapshot: &ImageSnapshot) -> bool {
+    routes
+        .iter()
+        .flat_map(|r| &r.eligible_node_keys)
+        .all(|id| snapshot.nodes.get(id).is_some_and(|n| n.image_usage))
+}
+
+async fn check_image_store(dp: &GatewayDataPlane) -> Result<(), KeyError> {
+    let unavailable = || {
+        KeyError::new(
+            "image_billing_unavailable",
+            "请检查生图计费迁移 044 与账单锁",
+        )
+        .with_status(503)
+    };
+    let pool = dp.auth_store.image_billing_pool().ok_or_else(unavailable)?;
+    let c = pool.get().await.map_err(|_| unavailable())?;
+    c.query_opt(
+        "SELECT 1 FROM pg_trigger WHERE tgrelid='usage_logs'::regclass
+         AND tgname='usage_logs_protect_image_billing' AND tgenabled IN ('O','A')
+         AND to_regclass('image_billing_holds') IS NOT NULL",
+        &[],
+    )
+    .await
+    .map_err(|_| unavailable())?
+    .ok_or_else(unavailable)?;
+    Ok(())
+}
+
+fn image_scope(record: &ApiKeyRecord, pools: &[String], multiplier: f64) -> ApiKeyAuthRecord {
+    ApiKeyAuthRecord {
+        key_mode: KeyMode::ImageOnly,
+        id: record.id.as_str().into(),
+        rate_multiplier: multiplier,
+        allowed_pool_ids: pools.iter().map(PoolId::from).collect(),
+        tier_policy: Some(json!({
+            "category":"oauth", "group_type":"all", "permission_tier":record.permission_tier,
+            "owner_id":record.owner_id, "pool_binding_mode":"strict_pool", "default_pool_id":record.default_pool_id
+        })),
+        ..Default::default()
+    }
+}
+
+#[async_trait::async_trait]
+impl ImageKeys for GatewayDataPlane {
+    async fn candidates(
+        &self,
+        record: &ApiKeyRecord,
+        pools: &[String],
+        multiplier: f64,
+    ) -> Result<Value, KeyError> {
+        check_image_store(self).await?;
+        let mut key = image_scope(record, pools, multiplier);
+        key.allowed_models = IMAGE_MODELS.iter().map(|s| s.id.into()).collect();
+        let snapshot = ImageSnapshot::load(self, &key, &HeaderMap::new())
+            .await
+            .map_err(|_| {
+                KeyError::new("image_registry_unavailable", "无法读取生图策略").with_status(503)
+            })?;
+        let mut models = Vec::new();
+        let at = crate::proxy::current_time_ms() as i64;
+        for spec in IMAGE_MODELS {
+            key.image_billing = None;
+            let routes = eligible_image_routes(&key, spec, ImageOperation::Generations, &snapshot);
+            let reason = match &routes {
+                _ if snapshot.disabled.contains(spec.id) => Some("model_disabled"),
+                _ if pools.is_empty() => Some("select_pool"),
+                Err(ImageRouteError::Free) => Some("free_only"),
+                Err(ImageRouteError::PoolModelMismatch) => Some("image_pool_model_mismatch"),
+                Err(_) => Some("no_eligible_pool"),
+                Ok(_) => None,
+            };
+            let routes = routes.unwrap_or_default();
+            let mut quote = |billing| {
+                key.image_billing = Some(billing);
+                self.price_catalog
+                    .image_quote(&key, spec, u32::from(spec.max_n), at)
+            };
+            let per_image = quote(ImageBilling::PerImage {
+                unit_price_usd: None,
+                model_prices_usd: BTreeMap::new(),
+            });
+            let per_request = quote(ImageBilling::PerRequest {
+                unit_price_usd: None,
+                model_prices_usd: BTreeMap::new(),
+            });
+            let actual = quote(ImageBilling::Actual);
+            let actual_reason = reason.or_else(|| {
+                if actual.is_none() {
+                    return Some("image_price_missing");
+                }
+                (!usage_supported(&routes, &snapshot)).then_some("image_usage_not_supported")
+            });
+            models.push(json!({
+                "id":spec.id,"display_name":spec.display_name,"aliases":spec.aliases,"snapshots":spec.snapshots,
+                "provider":if spec.provider==ImageProvider::Google {"google"} else {"openai"},
+                "operations":["generations","edits"],"max_n":spec.max_n,"stream":spec.supports_stream,
+                "available":reason.is_none(),"reason":reason,"pool_ids":routes.iter().map(|r|&r.chosen_pool_id).collect::<Vec<_>>(),
+                "actual_available":actual_reason.is_none(),"actual_reason":actual_reason,
+                "actual":actual,
+                "per_image_usd":per_image.as_ref().and_then(|q|q.unit_price_usd),
+                "per_request_usd":per_request.as_ref().and_then(|q|q.unit_price_usd),
+                "per_image_final_usd":per_image.as_ref().and_then(|q|q.settle(1,None,false)).map(|a|a.actual as f64/1e8),
+                "two_images_final_usd":per_image.and_then(|q|q.settle(2,None,false)).map(|a|a.actual as f64/1e8),
+                "per_request_final_usd":per_request.and_then(|q|q.settle(1,None,false)).map(|a|a.actual as f64/1e8)
+            }));
+        }
+        Ok(json!({"purpose":"image_only","rate_multiplier":multiplier,"models":models}))
+    }
+
+    async fn save(
+        &self,
+        store: &vm2_store::Store,
+        record: &ApiKeyRecord,
+        pools: &[String],
+        write: ImageWrite,
+    ) -> Result<ApiKeyRecord, KeyError> {
+        check_image_store(self).await?;
+        save_policy(self, store, record, pools, write).await
+    }
+}
+
 pub async fn validate_and_save_image_policy(
     dp: &GatewayDataPlane,
     store: &vm2_store::Store,
@@ -384,22 +515,42 @@ pub async fn validate_and_save_image_policy(
     pools: &[String],
     create: bool,
 ) -> Result<vm2_store::repos::api_keys::ApiKeyRecord, vm2_panel::handlers::keyscope::KeyError> {
-    use vm2_panel::handlers::keyscope::KeyError;
+    let write = if create {
+        ImageWrite::Create
+    } else {
+        ImageWrite::Rebind
+    };
+    save_policy(dp, store, record, pools, write).await
+}
+
+async fn save_policy(
+    dp: &GatewayDataPlane,
+    store: &vm2_store::Store,
+    record: &ApiKeyRecord,
+    pools: &[String],
+    write: ImageWrite,
+) -> Result<ApiKeyRecord, KeyError> {
     use vm2_store::StoreError;
-    let invalid = || KeyError::new("invalid_image_policy", "生图密钥配置无效").with_status(422);
+    vm2_panel::handlers::keyscope::image_pool_binding(
+        record.default_pool_id.as_deref().unwrap_or_default(),
+        pools,
+    )?;
+    let invalid = || KeyError::new("invalid_image_billing", "生图单价须为正数且最多八位小数");
+    let multiplier = match &write {
+        ImageWrite::Panel { multiplier, .. } => *multiplier,
+        _ => 1.0,
+    };
+    if record.category.as_deref() != Some("oauth") || record.group_type.as_deref() != Some("all") {
+        return Err(invalid());
+    }
     let key = ApiKeyAuthRecord {
-        key_mode: KeyMode::ImageOnly,
-        allowed_pool_ids: pools.iter().map(PoolId::from).collect(),
         allowed_models: serde_json::from_str(record.allowed_models.as_deref().ok_or_else(invalid)?)
             .map_err(|_| invalid())?,
         image_billing: Some(
             serde_json::from_value(record.image_billing.clone().ok_or_else(invalid)?)
                 .map_err(|_| invalid())?,
         ),
-        tier_policy: Some(
-            json!({"category":record.category, "group_type":record.group_type, "permission_tier":record.permission_tier, "owner_id":record.owner_id, "pool_binding_mode":record.pool_binding_mode, "default_pool_id":record.default_pool_id}),
-        ),
-        ..Default::default()
+        ..image_scope(record, pools, multiplier)
     };
     if !key.valid_key_policy() {
         return Err(invalid());
@@ -409,11 +560,27 @@ pub async fn validate_and_save_image_policy(
         .map_err(|_| {
             KeyError::new("image_policy_unavailable", "无法读取生图策略").with_status(503)
         })?;
-    vm2_panel::handlers::keys::save_image_policy(store, record, pools, create, |_, locked| {
+    // Issuance checks every otherwise routable node. At dispatch, eligibility filters
+    // out nodes that have subsequently lost metering capability.
+    let mut routing_key = key.clone();
+    routing_key.image_billing = None;
+    vm2_panel::handlers::keys::save_image_policy(store, record, pools, write, |_, locked| {
         let stale =
             || StoreError::rejected("image_key_binding_conflict", "账号池配置已更新，请重新加载");
+        if dp.engine.config_snapshot().config_version() != snapshot.config.config_version() {
+            return Err(stale());
+        }
         for row in locked {
             let pool = snapshot.config.get_pool(&row.id).ok_or_else(stale)?;
+            if !matches!(
+                pool.provider_scope,
+                ProviderScope::Mixed | ProviderScope::Openai | ProviderScope::Google
+            ) {
+                return Err(StoreError::rejected(
+                    "invalid_image_pool_binding",
+                    "请选择 OpenAI、Gemini 或混合账号池",
+                ));
+            }
             if !row.enabled
                 || !pool.enabled
                 || pool.image_model_rules_invalid
@@ -448,20 +615,36 @@ pub async fn validate_and_save_image_policy(
         }
         for id in &key.allowed_models {
             let spec = resolve_image_model(id).ok_or_else(stale)?;
-            let mut mismatch = false;
-            let routed = spec.operations.iter().any(|&op| {
-                let result = eligible_image_routes(&key, spec, op, &snapshot);
-                mismatch |= matches!(result, Err(ImageRouteError::PoolModelMismatch));
-                result.is_ok()
-            });
-            if !routed {
+            let routes =
+                eligible_image_routes(&routing_key, spec, ImageOperation::Generations, &snapshot)
+                    .map_err(|err| {
+                    StoreError::rejected(
+                        if err == ImageRouteError::PoolModelMismatch {
+                            "image_pool_model_mismatch"
+                        } else {
+                            "image_model_unroutable"
+                        },
+                        format!("没有可用的生图池成员: {}", spec.id),
+                    )
+                })?;
+            let quote = dp
+                .price_catalog
+                .image_quote(
+                    &key,
+                    spec,
+                    u32::from(spec.max_n),
+                    crate::proxy::current_time_ms() as i64,
+                )
+                .ok_or_else(|| {
+                    StoreError::rejected(
+                        "image_price_missing",
+                        format!("缺少有效价格：{}", spec.id),
+                    )
+                })?;
+            if quote.rates.is_some() && !usage_supported(&routes, &snapshot) {
                 return Err(StoreError::rejected(
-                    if mismatch {
-                        "image_pool_model_mismatch"
-                    } else {
-                        "image_model_unroutable"
-                    },
-                    format!("没有可用的生图池成员: {}", spec.id),
+                    "image_usage_not_supported",
+                    format!("存在未声明 image_usage_v1 的可选节点：{}", spec.id),
                 ));
             }
         }

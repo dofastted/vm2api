@@ -412,7 +412,7 @@ impl ControlPlaneRuntime {
         .with_max_body_bytes(cfg.max_body_bytes)
         .with_restoring(Arc::clone(&restoring))
         .with_runtime_meta(runtime_meta)
-        .with_route_ownership(route_ownership);
+        .with_route_ownership(Arc::clone(&route_ownership));
         let loopback_router = build_gateway_router(loopback_state);
 
         // 1. Single shared PG pool via `vm2_store::Store::from_gateway(&wired.store)`.
@@ -899,6 +899,14 @@ impl ControlPlaneRuntime {
         let pg_notify_active = !database_url.is_empty();
 
         let panel_parts = crate::cp_wire::panel::build(PanelInputs {
+            // A process can verify local route ownership, but only the operator can
+            // attest that legacy ingress has been drained across the entire fleet.
+            image_keys: (env_map.get("KIN_IMAGE_KEY_FLEET_VERSION") == Some("1")
+                && !route_ownership.needs_node()
+                && cfg.topology_owner == crate::config::TopologyOwner::Rust
+                && cfg.dataplane_platforms.codex
+                && cfg.dataplane_platforms.gemini)
+                .then(|| wired.dataplane.clone()),
             env: &env_map,
             project_root: cfg.project_root.clone(),
             data_dir: cfg.data_dir.clone(),

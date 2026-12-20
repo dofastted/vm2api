@@ -1,3 +1,4 @@
+import type { ImagePolicy } from '@/types/panel-keys'
 import type { PoolBindingMode } from '@/types/panel-pools'
 
 export type KeyGroupType = 'all' | 'anthropic' | 'openai' | 'gemini'
@@ -5,6 +6,8 @@ export type KeyGroupType = 'all' | 'anthropic' | 'openai' | 'gemini'
 export const KEY_ALLOWED_MODELS_MAX = 200
 
 export type KeyLimitsDraft = {
+  image?: ImagePolicy
+  imageVersion?: string
   name: string
   category: 'oauth' | 'api' | 'all'
   api_endpoint_id?: string
@@ -72,6 +75,35 @@ export function keyLimitsPayload(
     quota_requests: requests,
     quota_usd: nonNegative(draft.quota_usd, 'USD 额度'),
     rpm: nonNegative(draft.rpm, 'RPM'),
+  }
+  if (draft.image) {
+    if (!isAdmin) throw new Error('仅管理员可签发生图专属密钥')
+    const image = draft.image
+    if (
+      !image.allowed_pool_ids.includes(image.default_pool_id) ||
+      !image.allowed_models.length
+    )
+      throw new Error('请检查生图模型与默认池')
+    if (mode === 'edit' && !draft.imageVersion)
+      throw new Error('缺少配置版本，请刷新后重试')
+    return {
+      ...body,
+      name: draft.name.trim(),
+      ...(mode === 'create' && draft.expires_in_days > 0
+        ? { expires_in_days: draft.expires_in_days }
+        : {}),
+      key_mode: 'image_only',
+      category: 'oauth',
+      group_type: 'all',
+      pool_binding_mode: 'strict_pool',
+      permission_tier: image.permission_tier,
+      owner_id: image.owner_id,
+      group_id: image.group_id,
+      default_pool_id: image.default_pool_id,
+      allowed_pool_ids: image.allowed_pool_ids,
+      allowed_models: image.allowed_models,
+      image_billing: image.image_billing,
+    }
   }
   const isApi = draft.category === 'api'
   const allowsEndpoint = isApi || draft.category === 'all'

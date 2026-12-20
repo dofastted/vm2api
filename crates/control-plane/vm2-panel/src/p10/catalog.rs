@@ -128,7 +128,14 @@ fn policy_payload(c: &dyn ModelCatalog, p: Platform, policy: Value) -> Map<Strin
 }
 
 /// `GET /api/panel/models` → `panel.ok(await fetchWorkerModels())`.
-async fn models(State(state): State<PanelState>) -> Response {
+async fn models(
+    State(state): State<PanelState>,
+    Extension(meta): Extension<RequestMeta>,
+    Extension(auth): Extension<crate::auth::AuthContext>,
+) -> Response {
+    if query(&meta, "purpose").as_deref() == Some("image_only") {
+        return crate::handlers::keys::image::candidates(&state, &auth, &meta).await;
+    }
     let d = deps_or_return!(state);
     let c = need!(d.models, "model_catalog_unavailable");
     json(StatusCode::OK, &ok(c.worker_models().await))
@@ -355,9 +362,19 @@ async fn pricing_get(State(state): State<PanelState>) -> Response {
 }
 
 /// `PUT /api/panel/pricing/overrides { key, price|null }` (256 KiB).
-async fn pricing_overrides(State(state): State<PanelState>, body: Body) -> Response {
+async fn pricing_overrides(
+    State(state): State<PanelState>,
+    Extension(auth): Extension<crate::auth::AuthContext>,
+    body: Body,
+) -> Response {
+    if !crate::handlers::keys::image::admin(&auth) {
+        return json(
+            StatusCode::FORBIDDEN,
+            &json!({"ok":false,"error":{"code":"image_key_admin_required","message":"仅管理员可设置价格"}}),
+        );
+    }
     let d = deps_or_return!(state);
-    let body = match read_json_body(body, 256 * 1024).await {
+    let body = match crate::body::read_finite_json_body(body, 256 * 1024).await {
         Ok(v) => v,
         Err(e) => return e.into_response(),
     };

@@ -552,6 +552,27 @@ fn cost_breakdown(row: &Value) -> Value {
                 fields.insert(name.to_owned(), v.clone());
             }
         }
+        if let Some(usage) = row["image_usage"]
+            .as_str()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .or_else(|| row["image_usage"].as_object().cloned().map(Value::Object))
+        {
+            let mut counts = serde_json::Map::new();
+            for key in [
+                "input",
+                "image_input",
+                "cached",
+                "cached_image",
+                "output",
+                "image_output",
+                "thoughts",
+            ] {
+                if let Some(n) = usage[key].as_u64() {
+                    counts.insert(key.into(), json!(n));
+                }
+            }
+            fields.insert("usage".into(), Value::Object(counts));
+        }
         result["imageBilling"] = Value::Object(fields);
     }
     result

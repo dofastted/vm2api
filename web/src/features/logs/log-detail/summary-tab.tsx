@@ -402,6 +402,7 @@ export function SummaryTab({
     row.cacheReadInputTokens
   const totalTokens = displayTotalTokens(row)
   const breakdown = row.costBreakdown
+  const image = breakdown?.imageBilling
   const tokenSplit = cacheWriteSplit({
     total: row.cacheCreationInputTokens,
     fiveM: row.cacheCreation5mInputTokens,
@@ -818,7 +819,48 @@ export function SummaryTab({
         </div>
       ) : null}
 
-      {row.costUsd != null ? (
+      {image ? (
+        <div className='space-y-2'>
+          <SectionTitle icon={DollarSign} color='text-primary'>
+            生图账单 · 已锁定
+          </SectionTitle>
+          <div className='space-y-2 rounded-lg border p-4 text-sm'>
+            <BillingRow label='模型'>
+              {image.model} · {image.operation}
+            </BillingRow>
+            <BillingRow label='交付'>
+              申请 {image.requested_n ?? '—'} 张 · 交付{' '}
+              {image.delivered_images ?? '—'} 张 · 扣{' '}
+              {image.charged_requests ?? '—'} 次额度
+            </BillingRow>
+            <BillingRow label='计价'>
+              {image.mode === 'actual'
+                ? '按实际用量'
+                : `${image.billed_units ?? '—'} ${image.mode === 'per_image' ? '张' : '次'} × $${image.unit_price_usd ?? '—'}`}
+            </BillingRow>
+            <BillingRow label='价格来源'>
+              {image.price_source} · {image.price_version ?? '—'}
+            </BillingRow>
+            <BillingRow label='基础费用'>
+              {image.base_usd == null ? '—' : `$${image.base_usd}`} · 倍率{' '}
+              {image.rate_multiplier ?? '—'}
+            </BillingRow>
+            <BillingRow label='实扣'>
+              {image.actual_usd == null ? '未扣费' : `$${image.actual_usd}`}
+            </BillingRow>
+            <BillingRow label='结算状态'>
+              {image.outcome} · {image.delivery}
+            </BillingRow>
+            <BillingRow label='上游用量'>
+              {image.usage_present
+                ? Object.entries(image.usage ?? {})
+                    .map(([key, n]) => `${key} ${n}`)
+                    .join(' · ') || '已回报'
+                : '未回报完整用量'}
+            </BillingRow>
+          </div>
+        </div>
+      ) : row.costUsd != null ? (
         <div className='space-y-2'>
           <SectionTitle icon={DollarSign} color='text-emerald-600'>
             计费信息

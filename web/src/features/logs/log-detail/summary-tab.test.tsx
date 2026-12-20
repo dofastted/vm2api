@@ -91,6 +91,39 @@ function baseRow(overrides: Partial<UsageLogRow> = {}): UsageLogRow {
 }
 
 describe('SummaryTab structured error diagnostics (#1845)', () => {
+  it('shows locked image counts and the reason when reported usage is incomplete', () => {
+    const html = renderToStaticMarkup(
+      <TooltipProvider>
+        <SummaryTab
+          scrollToRedirect={false}
+          row={baseRow({
+            costBreakdown: {
+              input: null,
+              output: null,
+              cacheRead: null,
+              cacheCreation: null,
+              baseTotal: null,
+              groupMultiplier: 1,
+              pricingModel: null,
+              imageBilling: {
+                mode: 'actual',
+                requested_n: 4,
+                delivered_images: 0,
+                charged_requests: 0,
+                usage_present: false,
+                outcome: 'usage_incomplete',
+                actual_usd: null,
+              },
+            },
+          })}
+        />
+      </TooltipProvider>
+    )
+    expect(html).toContain('生图账单')
+    expect(html).toContain('申请 4 张')
+    expect(html).toContain('未扣费')
+    expect(html).toContain('usage_incomplete')
+  })
   it('renders upstreamType and #1705 errorDetails badges in normal mode', () => {
     const html = renderToStaticMarkup(
       <TooltipProvider>

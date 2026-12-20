@@ -74,6 +74,25 @@ export type ProviderChainItem = {
  * 各项来自 `input_cost / output_cost / cache_read_cost / cache_creation_cost`。
  */
 export type CostBreakdown = {
+  imageBilling?: {
+    mode: 'actual' | 'per_image' | 'per_request'
+    requested_n?: number
+    delivered_images?: number
+    charged_requests?: number
+    billed_units?: number
+    unit_price_usd?: number | null
+    actual_usd?: number | null
+    base_usd?: number | null
+    price_source?: string
+    price_version?: string | null
+    rate_multiplier?: number
+    outcome?: string
+    usage_present?: boolean
+    delivery?: string
+    model?: string
+    operation?: string
+    usage?: Record<string, number>
+  }
   input: number | null
   output: number | null
   cacheRead: number | null

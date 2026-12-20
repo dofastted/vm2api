@@ -108,6 +108,57 @@ const draft: KeyLimitsDraft = {
 }
 
 describe('API key limit payload', () => {
+  it('isolates image drafts from legacy scope and requires a version for edits', () => {
+    const image: KeyLimitsDraft = {
+      ...draft,
+      vm_pool_id: 'legacy',
+      api_endpoint_id: 'api',
+      allowed_gemini_envs: ['old'],
+      allowed_models: 'text',
+      image: {
+        key_mode: 'image_only',
+        group_id: 1,
+        permission_tier: 'platform',
+        owner_id: null,
+        allowed_models: ['gpt-image-2.6-flare', 'gemini-3.1-flash-image'],
+        allowed_pool_ids: ['a', 'b'],
+        default_pool_id: 'a',
+        image_billing: { mode: 'per_image', unit_price_usd: 0.1 },
+      },
+    }
+    const body = keyLimitsPayload(image, 'create')
+    expect(body).toMatchObject({
+      ...image.image,
+      category: 'oauth',
+      group_type: 'all',
+      pool_binding_mode: 'strict_pool',
+    })
+    for (const field of [
+      'vm_pool_id',
+      'allowed_vms',
+      'api_endpoint_id',
+      'allowed_gemini_envs',
+      'allowed_endpoints',
+    ])
+      expect(body).not.toHaveProperty(field)
+    expect(() => keyLimitsPayload(image, 'edit')).toThrow('版本')
+    expect(() => keyLimitsPayload(image, 'create', { isAdmin: false })).toThrow(
+      '管理员'
+    )
+    const actual = keyLimitsPayload(
+      {
+        ...image,
+        imageVersion: 'v',
+        image: { ...image.image!, image_billing: { mode: 'actual' } },
+      },
+      'edit'
+    )
+    expect(actual.image_billing).toEqual({ mode: 'actual' })
+    expect(actual).not.toHaveProperty('imageVersion')
+    expect(
+      keyLimitsPayload({ ...draft, category: 'oauth' }, 'create')
+    ).not.toHaveProperty('image_billing')
+  })
   it('saves Gemini as admin-only OAuth without a VM scope', () => {
     const gemini = {
       ...draft,
