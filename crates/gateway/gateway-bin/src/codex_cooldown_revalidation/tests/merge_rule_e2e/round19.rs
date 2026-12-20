@@ -217,3 +217,49 @@ single_case!(review4745_secondary_absolute, "secondary_absolute");
 single_case!(review4745_primary_headers, "primary_headers");
 single_case!(review4745_secondary_headers, "secondary_headers");
 single_case!(review4745_primary_without_file_reset, "primary_noTop");
+
+// Node retained the normalized 20% from T-5s, but extraFromCodexHeaders
+// explicitly cleared the role percentage. Only the other window gets a frame.
+const MISSING: &str = include_str!("round19_missing_usage.json");
+
+#[test]
+fn review4745_missing_usage_materializes_once() {
+    let samples: std::collections::BTreeMap<String, Fixture> =
+        serde_json::from_str(MISSING).unwrap();
+    assert_eq!(samples.len(), 6);
+    for (case, sample) in samples {
+        sample.check_materialization(&case);
+    }
+}
+
+macro_rules! missing_case {
+    ($name:ident, $case:literal) => {
+        #[tokio::test]
+        #[ignore = "isolated PG18"]
+        async fn $name() {
+            let _guard = PG_SLOT.lock().await;
+            let pg = fresh_database(CLOCK_T0 + 121000).await.unwrap();
+            let index = usize::from($case.starts_with("primary"));
+            partial(&pg, $case, fixture(MISSING, $case), index, 40).await;
+        }
+    };
+}
+
+missing_case!(review4745_primary_missing, "primary_missing");
+missing_case!(
+    review4745_primary_missing_relative,
+    "primary_missingRelative"
+);
+missing_case!(
+    review4745_primary_missing_absolute,
+    "primary_missingAbsolute"
+);
+missing_case!(review4745_secondary_missing, "secondary_missing");
+missing_case!(
+    review4745_secondary_missing_relative,
+    "secondary_missingRelative"
+);
+missing_case!(
+    review4745_secondary_missing_absolute,
+    "secondary_missingAbsolute"
+);
