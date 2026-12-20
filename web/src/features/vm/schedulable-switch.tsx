@@ -16,6 +16,7 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
+import { useReadOnlyPanel } from '@/features/auth/read-only'
 import {
   GEMINI_INVENTORY_KEY,
   geminiResource,
@@ -76,6 +77,7 @@ export function SchedulableSwitch({
   unschedulableText?: string | null
   className?: string
 }) {
+  const readOnly = useReadOnlyPanel()
   const qc = useQueryClient()
   const restricted = restrictedProp ?? scheduleState === 'restricted'
   const [optimistic, setOptimistic] = useState<boolean | null>(null)
@@ -133,6 +135,7 @@ export function SchedulableSwitch({
           ? '点击关闭调度'
           : '点击开启调度'
 
+  if (readOnly) return null
   return (
     <Tooltip>
       <TooltipTrigger asChild>

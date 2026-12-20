@@ -44,6 +44,8 @@ export type VmActions = {
   isAdmin?: boolean
   isAfoMode?: boolean
   perms?: VmPerms
+  /** 只读客户（gemini_viewer / pool_viewer）：行菜单不渲染任何操作。 */
+  readOnly?: boolean
 }
 
 export const VmActionsContext = createContext<VmActions | null>(null)

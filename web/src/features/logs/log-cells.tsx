@@ -249,3 +249,81 @@ export function ModelDisplayWithRedirect({
     </div>
   )
 }
+
+/** 「端点」表头 title：与商务站日志里的「出」是同一个地址。 */
+export const ENDPOINT_COLUMN_HINT =
+  '端点就是这条请求发到号池的地址（请求方式 + 路径），和商务站日志里的「出」是同一个地址。' +
+  '内部通道是号池内部转发这条请求用的线路。'
+
+/** 「端点」表头：文字 + 圆形问号提示。 */
+export function EndpointHeadLabel() {
+  return (
+    <span className='inline-flex cursor-help items-center gap-1'>
+      端点
+      <span className='inline-flex h-3.5 w-3.5 items-center justify-center rounded-full border border-current text-[9px] leading-none text-muted-foreground'>
+        ?
+      </span>
+    </span>
+  )
+}
+
+/** 「端点」单元格：请求方式 + 路径（最多两行），有内部通道时另起一行；没有端点显示 `-`。 */
+export function HrEndpointCell({
+  row,
+  style,
+}: {
+  row: Pick<UsageLogRow, 'endpoint' | 'method' | 'via'>
+  style?: React.CSSProperties
+}) {
+  const endpoint = row.endpoint
+  const method = row.method ? String(row.method).toUpperCase() : ''
+  const via = row.via
+  return (
+    <div
+      data-col='endpoint'
+      style={style}
+      role='cell'
+      className='min-w-0 overflow-hidden px-1.5'
+    >
+      {endpoint ? (
+        <div
+          className='flex min-w-0 flex-col leading-tight'
+          title={
+            (method ? `${method} ` : '') +
+            endpoint +
+            (via ? `\n内部通道 ${via}` : '')
+          }
+        >
+          <span className='flex min-w-0 items-start gap-1'>
+            {method ? (
+              <span className='logs-text-meta shrink-0 rounded bg-muted px-1 font-mono font-semibold text-foreground/80'>
+                {method}
+              </span>
+            ) : null}
+            <span
+              className='logs-text-mono min-w-0 font-mono text-orange-700 dark:text-orange-300'
+              style={{
+                display: '-webkit-box',
+                WebkitLineClamp: 2,
+                WebkitBoxOrient: 'vertical',
+                overflow: 'hidden',
+                wordBreak: 'break-all',
+              }}
+            >
+              {endpoint}
+            </span>
+          </span>
+          {via ? (
+            <span className='logs-text-meta truncate text-muted-foreground'>
+              内部通道 <span className='font-mono'>{via}</span>
+            </span>
+          ) : null}
+        </div>
+      ) : (
+        <span className='logs-text-mono font-mono text-muted-foreground'>
+          -
+        </span>
+      )}
+    </div>
+  )
+}

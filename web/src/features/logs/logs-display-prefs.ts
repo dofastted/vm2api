@@ -8,6 +8,7 @@ export type LogsColumnId =
   | 'ip'
   | 'provider'
   | 'model'
+  | 'endpoint'
   | 'reasoningEffort'
   | 'tokens'
   | 'cache'
@@ -34,6 +35,7 @@ export const LOGS_COLUMN_ORDER: readonly LogsColumnId[] = [
   'ip',
   'provider',
   'model',
+  'endpoint',
   'reasoningEffort',
   'tokens',
   'cache',
@@ -100,6 +102,14 @@ export const LOGS_COLUMN_SPECS: Record<LogsColumnId, LogsColumnSpec> = {
     maxWidth: 560,
     defaultFlex: 1.3,
   },
+  endpoint: {
+    id: 'endpoint',
+    label: '端点',
+    minWidth: 260,
+    defaultWidth: 300,
+    maxWidth: 640,
+    defaultFlex: 1,
+  },
   reasoningEffort: {
     id: 'reasoningEffort',
     label: '思考强度',
@@ -119,7 +129,7 @@ export const LOGS_COLUMN_SPECS: Record<LogsColumnId, LogsColumnSpec> = {
   cache: {
     id: 'cache',
     label: '缓存',
-    minWidth: 78,
+    minWidth: 92,
     defaultWidth: 108,
     maxWidth: 280,
     defaultFlex: 0.8,
@@ -127,16 +137,16 @@ export const LOGS_COLUMN_SPECS: Record<LogsColumnId, LogsColumnSpec> = {
   cost: {
     id: 'cost',
     label: '成本',
-    minWidth: 50,
-    defaultWidth: 96,
+    minWidth: 104,
+    defaultWidth: 112,
     maxWidth: 260,
     defaultFlex: 0.6,
   },
   performance: {
     id: 'performance',
     label: '性能',
-    minWidth: 92,
-    defaultWidth: 118,
+    minWidth: 156,
+    defaultWidth: 164,
     maxWidth: 320,
     defaultFlex: 0.85,
   },

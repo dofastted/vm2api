@@ -12,7 +12,7 @@ import {
 } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import type { UsageAccountRow } from '@/types/panel-usage'
-import type { Vm } from '@/types/panel-vm'
+import type { Vm, ViewerUsage } from '@/types/panel-vm'
 import {
   ArrowDown,
   ArrowUp,
@@ -1822,19 +1822,22 @@ export function VmOpsSummaryStrip({
   vms,
   accounts,
   showSlotCode = true,
+  viewerUsage,
 }: {
   vms: Vm[]
   accounts?: UsageAccountRow[]
   showSlotCode?: boolean
+  /** 只读客户：花费取他绑定 Key 的数字。 */
+  viewerUsage?: ViewerUsage | null
 }) {
-  const total = useMemo(
-    () =>
-      aggregate(
-        vms.map((vm) => rowData(vm, accounts)),
-        accounts
-      ),
-    [vms, accounts]
-  )
+  const total = useMemo(() => {
+    const a = aggregate(
+      vms.map((vm) => rowData(vm, accounts)),
+      accounts
+    )
+    if (viewerUsage === undefined) return a
+    return { ...a, spend: viewerUsage?.week_cost ?? 0, top: null }
+  }, [vms, accounts, viewerUsage])
   return <SummaryBar a={total} showSlotCode={showSlotCode} ops />
 }
 

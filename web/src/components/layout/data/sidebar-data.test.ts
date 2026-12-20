@@ -21,6 +21,7 @@ describe('sidebar permissions', () => {
       'statistics',
       'overview',
       'vm',
+      'lifecycles',
     ])
 
     expect(groups[0].title).toBe('监控')
@@ -33,6 +34,33 @@ describe('sidebar permissions', () => {
       '/vm',
       '/lifecycles',
     ])
+  })
+
+  it('shows read-only viewers (gemini_viewer / pool_viewer) only 日志 and 虚拟机', () => {
+    const groups = navGroupsFor(['vm', 'logs'])
+    expect(groups.map((group) => group.title)).toEqual(['监控', '资源'])
+    expect(
+      groups.flatMap((group) => group.items.map((item) => item.url))
+    ).toEqual(['/logs', '/vm'])
+    expect(homePathFor(['vm', 'logs'])).toBe('/vm')
+  })
+
+  it('places the AFO admin pages in 监控 and 资源 for admin', () => {
+    const groups = navGroupsFor(null)
+    expect(groups[0].items.map((item) => item.url)).toContain('/gemini-audit')
+    const resources = groups[1].items.map((item) => item.url)
+    expect(resources.indexOf('/slot-lifecycle')).toBe(
+      resources.indexOf('/lifecycles') + 1
+    )
+    const nonAdmin = navGroupsFor([
+      'overview',
+      'statistics',
+      'logs',
+      'vm',
+      'lifecycles',
+    ]).flatMap((group) => group.items.map((item) => item.url))
+    expect(nonAdmin).not.toContain('/gemini-audit')
+    expect(nonAdmin).not.toContain('/slot-lifecycle')
   })
 
   it('lands each role on 总览, else 虚拟机, else its first page', () => {

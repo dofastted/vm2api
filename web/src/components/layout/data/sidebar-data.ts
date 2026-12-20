@@ -8,6 +8,7 @@ import {
   Database,
   Download,
   History,
+  ShieldHalf,
   KeyRound,
   Layers,
   LayoutDashboard,
@@ -19,6 +20,7 @@ import {
   Server,
   Settings,
   ShieldAlert,
+  ShieldCheck,
   Sparkles,
 } from 'lucide-react'
 import type { NavGroup, SidebarData } from '../types'
@@ -32,6 +34,7 @@ const ALL_GROUPS: NavGroup[] = [
       { title: '总览', url: '/overview', icon: LayoutDashboard },
       { title: '统计', url: '/statistics', icon: ChartColumn },
       { title: '日志', url: '/logs', icon: ScrollText },
+      { title: '只读客户', url: '/gemini-audit', icon: ShieldCheck },
     ],
   },
   {
@@ -40,6 +43,7 @@ const ALL_GROUPS: NavGroup[] = [
       { title: '集群', url: '/cluster', icon: Boxes },
       { title: '虚拟机', url: '/vm', icon: Server },
       { title: '账号生命周期', url: '/lifecycles', icon: History },
+      { title: '槽位生命周期', url: '/slot-lifecycle', icon: ShieldHalf },
       { title: '导入', url: '/import', icon: Download },
       { title: '分组池', url: '/pools', icon: Network },
       { title: '规格', url: '/specs', icon: Cpu },

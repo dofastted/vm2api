@@ -135,6 +135,8 @@ export function VmActionMenu({
     </Tooltip>
   )
 
+  // 只读客户（gemini_viewer / pool_viewer）不出现任何操作入口。
+  if (actions.readOnly) return null
   if (vm.gemini) {
     const env = vm.gemini
     const canUsage =

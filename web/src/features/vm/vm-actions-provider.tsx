@@ -20,6 +20,7 @@ import { PlatformChip } from '@/components/platform-chip'
 import { StatusMark } from '@/components/status-mark'
 import { SupplierTagDialog } from '@/features/afo/supplier-tag-dialog'
 import { meQueryOptions } from '@/features/auth/queries'
+import { isReadOnlyRole } from '@/features/auth/read-only'
 import {
   GeminiEnvironments,
   type GeminiEnvironment,
@@ -85,6 +86,7 @@ export function VmActionsProvider({
   const isAdmin = me.data?.role === 'admin'
   const isAfoMode =
     me.data?.backend_mode === 'afo' || me.data?.afo_mode?.enabled === true
+  const readOnly = isReadOnlyRole(me.data?.role)
   const perms = useMemo(() => vmPermsFor(me.data?.role), [me.data?.role])
   const hasExternalSlots = slots !== undefined
   const list = useQuery({
@@ -302,10 +304,11 @@ export function VmActionsProvider({
 
   const actions = useMemo<VmActions>(
     () => ({
-      openDetail: (vm) =>
-        vm.gemini
-          ? setGeminiTarget({ vm, tab: 'account' })
-          : setDetailId(vm.id),
+      openDetail: (vm) => {
+        if (readOnly) return
+        if (vm.gemini) setGeminiTarget({ vm, tab: 'account' })
+        else setDetailId(vm.id)
+      },
       openTest: (vm) =>
         vm.gemini ? setGeminiTarget({ vm, tab: 'test' }) : setTestId(vm.id),
       openProxy: (vm) => {
@@ -351,6 +354,7 @@ export function VmActionsProvider({
       isAdmin,
       isAfoMode,
       perms,
+      readOnly,
       ...(isAdmin
         ? {
             openAssignOwner: (vm) => setAssignId(vm.id),
@@ -362,6 +366,7 @@ export function VmActionsProvider({
         : {}),
     }),
     [
+      readOnly,
       refreshToken,
       probeGeminiUsage,
       pullModels,

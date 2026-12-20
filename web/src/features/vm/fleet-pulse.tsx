@@ -1,5 +1,6 @@
 import { useMemo } from 'react'
 import type { UsageAccountRow } from '@/types/panel-usage'
+import type { ViewerUsage } from '@/types/panel-vm'
 import type { Vm } from '@/types/panel-vm'
 import { fmtNum, fmtUsd } from '@/lib/format'
 import { cn } from '@/lib/utils'
@@ -156,6 +157,7 @@ export function FleetPulse({
   filter,
   onFilter,
   className,
+  viewerUsage,
 }: {
   /** 已按凭证面（Claude / GPT）筛过、但未经搜索与分组筛选的全集。 */
   vms: Vm[]
@@ -163,12 +165,23 @@ export function FleetPulse({
   filter: VmZoneFilter
   onFilter: (next: VmZoneFilter) => void
   className?: string
+  /** 只读客户：消耗一律取他绑定 Key 的数字，没用过就是 0。 */
+  viewerUsage?: ViewerUsage | null
 }) {
   const now = useNow()
-  const pulse = useMemo(
-    () => computePulse(vms, now, accounts),
-    [vms, now, accounts]
-  )
+  const pulse = useMemo(() => {
+    const base = computePulse(vms, now, accounts)
+    if (viewerUsage === undefined) return base
+    const u = viewerUsage
+    return {
+      ...base,
+      todayCost: u?.today_cost ?? 0,
+      todayReq: u?.today_requests ?? 0,
+      todayTok: u?.today_tokens ?? 0,
+      weekCost: u?.week_cost ?? 0,
+      topBurner: null,
+    }
+  }, [vms, now, accounts, viewerUsage])
   const segments = ZONES.filter((z) => pulse.counts[z.key] > 0)
   const focused = filter !== 'all'
   const headroomMax = Math.max(...pulse.headroom, 1)
@@ -294,7 +307,11 @@ export function FleetPulse({
       </Cell>
 
       <Cell
-        title='今日消耗 · 北京时间'
+        title={
+          viewerUsage === undefined
+            ? '今日消耗 · 北京时间'
+            : '我的 Key 今日消耗 · 北京时间'
+        }
         className='xl:col-span-2'
         meta={
           <span className='text-[11px] text-muted-foreground tabular-nums'>

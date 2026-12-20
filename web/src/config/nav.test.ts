@@ -43,8 +43,14 @@ const PANEL_VIEWS: ViewId[] = [
   'wrap',
   'billing',
   'crag-subscription',
+  'gemini-audit',
+  'lifecycles',
+  'slots',
 ]
-const ROLE_VIEWS: Record<'admin' | 'super' | 'user', ViewId[]> = {
+const ROLE_VIEWS: Record<
+  'admin' | 'super' | 'user' | 'gemini_viewer' | 'pool_viewer',
+  ViewId[]
+> = {
   admin: PANEL_VIEWS,
   super: [
     'overview',
@@ -52,11 +58,13 @@ const ROLE_VIEWS: Record<'admin' | 'super' | 'user', ViewId[]> = {
     'logs',
     'statistics',
     'vm',
+    'lifecycles',
     'specs',
     'crag-subscription',
   ],
   user: [
     'vm',
+    'lifecycles',
     'specs',
     'proxies',
     'keys',
@@ -65,6 +73,9 @@ const ROLE_VIEWS: Record<'admin' | 'super' | 'user', ViewId[]> = {
     'statistics',
     'crag-subscription',
   ],
+  // 只读客户（gemini_viewer / pool_viewer）共用 VIEWER_VIEWS（vm2-panel acl.rs）。
+  gemini_viewer: ['vm', 'logs'],
+  pool_viewer: ['vm', 'logs'],
 }
 
 const concrete = (path: string) =>
@@ -180,6 +191,34 @@ describe('pages each role can open', () => {
       '/vm',
       '/vm/$id',
     ])
+  })
+
+  it('gemini viewer opens the stock VM and logs pages only', () => {
+    expect(openPages(ROLE_VIEWS.gemini_viewer)).toEqual([
+      '/',
+      '/account',
+      '/logs',
+      '/vm',
+      '/vm/$id',
+    ])
+  })
+
+  it('pool viewer opens the same stock VM and logs pages as gemini viewer', () => {
+    expect(openPages(ROLE_VIEWS.pool_viewer)).toEqual(
+      openPages(ROLE_VIEWS.gemini_viewer)
+    )
+  })
+
+  it('keeps the AFO admin pages (只读客户 / 槽位生命周期) admin-only', () => {
+    for (const role of ['super', 'user', 'gemini_viewer', 'pool_viewer'] as const) {
+      expect(canOpenPath(ROLE_VIEWS[role], '/gemini-audit')).toBe(false)
+      expect(canOpenPath(ROLE_VIEWS[role], '/slot-lifecycle')).toBe(false)
+    }
+    expect(canOpenPath(ROLE_VIEWS.admin, '/gemini-audit')).toBe(true)
+    expect(canOpenPath(ROLE_VIEWS.admin, '/slot-lifecycle')).toBe(true)
+    expect(viewForPath('/gemini-audit')).toBe('gemini-audit')
+    expect(viewForPath('/slot-lifecycle')).toBe('slots')
+    expect(viewForPath('/lifecycles')).toBe('lifecycles')
   })
 
   it('keeps the sidebar and the guard in agreement', () => {

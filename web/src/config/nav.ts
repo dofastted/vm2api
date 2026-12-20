@@ -23,6 +23,9 @@ export type ViewId =
   | 'plugins'
   | 'users'
   | 'wrap'
+  | 'gemini-audit'
+  | 'lifecycles'
+  | 'slots'
 
 export const VIEW_TITLES: Record<ViewId, string> = {
   overview: '总览',
@@ -47,6 +50,9 @@ export const VIEW_TITLES: Record<ViewId, string> = {
   plugins: '插件',
   users: '用户',
   wrap: '内核',
+  'gemini-audit': '只读客户',
+  lifecycles: '账号生命周期',
+  slots: '槽位生命周期',
 }
 
 // 监控组四页的职责边界，避免同一块数据在多页重复出现。
@@ -54,6 +60,8 @@ export const VIEW_DESCRIPTIONS: Partial<Record<ViewId, string>> = {
   overview: '集群健康、账号可用性与近 1 小时服务质量',
   statistics: '今日与历史的请求、费用、Token 和缓存；租户可按每台可用 VM 查看',
   logs: '逐条请求记录，支持筛选、导出与查看详情',
+  'gemini-audit': '只读客户的 Key 绑定与预览',
+  lifecycles: '每个账号从上号到下线的记录',
 }
 
 type AuthenticatedPath<T = keyof FileRoutesById> =
@@ -78,8 +86,10 @@ export const ROUTE_VIEWS = {
   '/logs': 'logs',
   '/cluster': 'cluster',
   '/vm': 'vm',
-  // 账号生命周期页面对所有拥有虚拟机视图的角色开放（admin / super / user），租户后端按归属隔离。
-  '/lifecycles': 'vm',
+  // 账号生命周期独立成 lifecycles 视图（admin / super / user），租户后端按归属隔离；只读客户不开放。
+  '/lifecycles': 'lifecycles',
+  // 槽位生命周期（隔离、退役、对账）只给管理员。
+  '/slot-lifecycle': 'slots',
   '/import': 'import',
   '/pools': 'pools',
   '/specs': 'specs',
@@ -97,6 +107,7 @@ export const ROUTE_VIEWS = {
   '/wrap': 'wrap',
   '/database': 'database',
   '/users': 'users',
+  '/gemini-audit': 'gemini-audit',
 } as const satisfies Record<AuthenticatedPath, ViewId | null>
 
 /** `undefined` = not a console page (left to the not-found route). */
