@@ -127,6 +127,9 @@ async fn handle_agent_sessions_http_inner(
         Ok(rec) => rec,
         Err(resp) => return resp,
     };
+    if !super::authorize_key_operation(&api_key, super::KeyOperation::Other) {
+        return super::image_forbidden();
+    }
     if let Err((err_code, err_msg)) = api_key.check_agent_sessions_access(&routing.raw) {
         return localized_error_response(proto, 403, err_code, err_msg);
     }

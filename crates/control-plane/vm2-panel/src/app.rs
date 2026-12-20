@@ -545,7 +545,7 @@ pub async fn gate(State(state): State<PanelState>, mut req: Request, next: Next)
             }
             if let (Some(p), Some(d)) = (plan.as_ref(), state.data.as_ref()) {
                 if p.namespaces.contains(&"panel") {
-                    d.key_list_cache.clear();
+                    d.key_list_cache.invalidate_namespace("panel");
                 }
             }
             // P6: the slot list SWR lives in-process (`invalidateNamespaces(['panel', ...])`).

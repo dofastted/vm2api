@@ -12,6 +12,43 @@ pub const DEFAULT_REDIS_KEY_PREFIX: &str = "vm2api:";
 pub const DEFAULT_REDIS_COMMAND_TIMEOUT_MS: u64 = 2_000;
 pub const DEFAULT_REDIS_CONNECT_TIMEOUT_MS: u64 = 3_000;
 
+/// Per-body Unicode scalar limit, independent of the byte budget for the entire PG row.
+pub const DEFAULT_MAX_DEBUG_BODY_CHARS: usize = 200_000;
+pub const MIN_DEBUG_BODY_CHARS: usize = 1_000;
+pub const MAX_DEBUG_BODY_CHARS: usize = 500_000;
+
+pub fn debug_body_chars_override(value: &serde_json::Value) -> Option<usize> {
+    // The panel's JS-compatible parser canonicalizes e.g. 50000.0 to an integer,
+    // while the file watcher reads the original JSON number with serde_json.
+    let chars = value.as_f64()?;
+    if chars.fract() != 0.0
+        || !(MIN_DEBUG_BODY_CHARS as f64..=MAX_DEBUG_BODY_CHARS as f64).contains(&chars)
+    {
+        return None;
+    }
+    Some(chars as usize)
+}
+
+/// Missing/null routing values inherit the environment without pinning it on unrelated saves.
+pub fn resolve_debug_body_chars(logging: Option<&serde_json::Value>) -> usize {
+    let env = std::env::var("KIN_REQUEST_LOG_DEBUG_CHARS").ok();
+    resolve_debug_body_chars_with_env(logging, env.as_deref())
+}
+
+pub fn resolve_debug_body_chars_with_env(
+    logging: Option<&serde_json::Value>,
+    env: Option<&str>,
+) -> usize {
+    logging
+        .and_then(|l| l.get("debug_body_chars"))
+        .and_then(debug_body_chars_override)
+        .unwrap_or_else(|| {
+            env.and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(DEFAULT_MAX_DEBUG_BODY_CHARS)
+                .clamp(MIN_DEBUG_BODY_CHARS, MAX_DEBUG_BODY_CHARS)
+        })
+}
+
 const DEFAULT_PG_PORT: u16 = 5432;
 const DEFAULT_REDIS_PORT: u16 = 6379;
 

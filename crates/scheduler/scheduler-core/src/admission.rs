@@ -1973,6 +1973,25 @@ pub(crate) fn resolve_live_effective_weight_tier(
         .clamp(1, 10)
 }
 
+/// A continuation can only use its existing session or parent binding. Applying
+/// this before model gates also keeps fallback and queued reservations on that node.
+pub(crate) fn bound_audio_home<'a>(
+    req: &AcquireRequest,
+    continuing_node: Option<&'a NodeKey>,
+) -> Option<&'a NodeKey> {
+    continuing_node.filter(|_| req.input_audio && req.is_tool_continuation)
+}
+
+pub(crate) fn audio_exclusion(pool: &PoolConfig, node: &BackendNodeConfig) -> ExcludedEntry {
+    ExcludedEntry {
+        pool_id: pool.id.clone(),
+        node: node.node_key.clone(),
+        reason: ExcludeReason::ModelUnsupported,
+        detail: crate::health::CODEX_AUDIO_UNSUPPORTED_SIGNATURE.to_owned(),
+        transient_ban: None,
+    }
+}
+
 /// Stage 0 filter that suppresses premature `probeOne` for cooldowns expiring within
 /// `suppress_short_probe_window_ms` so requests enter `RecoveryWaitable` queuing cleanly.
 #[allow(clippy::too_many_arguments)]
@@ -2005,8 +2024,12 @@ pub fn filter_members_detailed_with_recovery_window<'a>(
     };
 
     let compiled_opt = snap.get_pool_compiled(&pool.id);
+    let audio_home = bound_audio_home(req, continuing_node);
 
     for (member_idx, member) in pool.members.iter().enumerate() {
+        if audio_home.is_some_and(|home| *home != member.node_key) {
+            continue;
+        }
         if !member.enabled {
             if collect_explain {
                 excluded.push(ExcludedEntry {
@@ -2189,6 +2212,19 @@ pub fn filter_members_detailed_with_recovery_window<'a>(
             })
             .or_else(|| snap.get_node_rt(&node.node_key).cloned())
             .or_else(|| nodes.get(&node.node_key).map(|r| Arc::clone(&r)));
+
+        // A capability mismatch must never enter the all-cooled probeOne path.
+        if req.input_audio
+            && node.node_type == NodeType::CodexVm
+            && node_rt
+                .as_ref()
+                .is_some_and(|rt| rt.inner.lock().audio_unsupported(&req.model, now_ms))
+        {
+            if collect_explain {
+                excluded.push(audio_exclusion(pool, node));
+            }
+            continue;
+        }
 
         let effective_weight_tier =
             resolve_live_effective_weight_tier(member, node, node_rt.as_deref(), now_ms);

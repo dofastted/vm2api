@@ -18,9 +18,12 @@ import {
   X,
 } from 'lucide-react'
 import { toast } from 'sonner'
+import { handleServerError } from '@/lib/handle-server-error'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import { CardGridSkeleton, TableSkeleton } from '@/components/page-skeletons'
+import { QueryGate } from '@/components/query-gate'
 import { RelativeTime } from '@/features/logs/relative-time'
 import { EmptyNotice, Fold, Panel } from './blocks'
 import { RiskFeed } from './feed'
@@ -68,6 +71,7 @@ export function RiskLogsView({
 
   const stats = useQuery(gateStatsQueryOptions())
   const guards = useQuery(refusalGuardsQueryOptions())
+  // 后端 `/api/panel/risk/aggregated-logs` 仅支持 since/source/q/limit，不含 offset/cursor 分页，保持 150。
   const aggregated = useQuery({
     ...aggregatedRiskLogsQueryOptions({
       since: stats.data?.since,
@@ -220,6 +224,10 @@ export function RiskLogsView({
     sessionBlockMutation.isPending ||
     sessionUnblockMutation.isPending ||
     disableAutoRuleMutation.isPending
+  const aggregatedStale = Boolean(aggregated.isPlaceholderData)
+  const displayedClusters = aggregatedStale
+    ? (aggregated.data?.clusters ?? [])
+    : clusters
 
   const nowMs = Date.now()
   const dynamicRules = guards.data?.dynamic_rules ?? []
@@ -250,20 +258,16 @@ export function RiskLogsView({
             size='sm'
             className='cursor-pointer'
             disabled={refreshing}
-            onClick={() => {
-              void qc.invalidateQueries({
-                queryKey: gateStatsQueryOptions().queryKey,
-              })
-              void qc.invalidateQueries({
-                queryKey: refusalGuardsQueryOptions().queryKey,
-              })
-              void qc.invalidateQueries({
-                queryKey: ['panel', 'risk-aggregated-logs'],
-              })
-              void qc.invalidateQueries({ queryKey: ['panel', 'risk-feed'] })
-              void qc.invalidateQueries({
-                queryKey: ['panel', 'risk-upstream-400'],
-              })
+            onClick={async () => {
+              const results = await Promise.all([
+                stats.refetch(),
+                guards.refetch(),
+                ...(mode === 'aggregated'
+                  ? [aggregated.refetch()]
+                  : [rawFeed.refetch(), rawUpstream400.refetch()]),
+              ])
+              const failed = results.find((result) => result.error)
+              if (failed?.error) handleServerError(failed.error)
             }}
           >
             <RefreshCw
@@ -282,151 +286,162 @@ export function RiskLogsView({
             今日统计读取失败：{stats.error.message}
           </p>
         ) : null}
-        <dl className='grid grid-cols-2 gap-px bg-[var(--hairline)] lg:grid-cols-4'>
-          <div className='min-w-0 space-y-1.5 bg-card px-4 py-3.5'>
-            <dt className='flex items-center gap-1.5 text-xs text-muted-foreground'>
-              <ShieldX
-                className={cn(
-                  'size-3.5 shrink-0',
-                  blockedCount > 0 && 'text-[var(--status-warn)]'
-                )}
-                aria-hidden='true'
-              />
-              今日拦截 / 入站
-            </dt>
-            <dd className='space-y-1'>
-              <span
-                className={cn(
-                  'block text-2xl font-semibold tracking-[-0.02em] tabular-nums',
-                  blockedCount > 0 && 'text-[var(--status-warn)]'
-                )}
-              >
-                {stats.data ? blockedCount.toLocaleString() : '—'}
-              </span>
-              <span className='block text-xs text-muted-foreground tabular-nums'>
-                {stats.data
-                  ? `总入站 ${totalRequests.toLocaleString()} · 占 ${share(blockedCount, totalRequests)}`
-                  : '读取中…'}
-              </span>
-            </dd>
+        {stats.isLoading && !stats.data && guards.isLoading && !guards.data ? (
+          <div className='p-4' aria-busy='true'>
+            <CardGridSkeleton
+              cards={4}
+              className='grid-cols-2 lg:grid-cols-4 xl:grid-cols-4'
+            />
           </div>
-
-          <div className='min-w-0 space-y-1.5 bg-card px-4 py-3.5'>
-            <dt className='flex items-center gap-1.5 text-xs text-muted-foreground'>
-              <AlertTriangle
-                className={cn(
-                  'size-3.5 shrink-0',
-                  upstreamRefusals > 0 && 'text-[var(--status-bad)]'
-                )}
-                aria-hidden='true'
-              />
-              上游漏放 (400/拒答)
-            </dt>
-            <dd className='space-y-1.5'>
-              <span
-                className={cn(
-                  'block text-2xl font-semibold tracking-[-0.02em] tabular-nums',
-                  upstreamRefusals > 0 && 'text-[var(--status-bad)]'
-                )}
-              >
-                {stats.data ? upstreamRefusals.toLocaleString() : '—'}
-              </span>
-              <span className='block text-xs text-muted-foreground tabular-nums'>
-                {stats.data
-                  ? riskTotal > 0
-                    ? `前置捕获率 ${share(blockedCount, riskTotal)}`
-                    : '暂无风险命中'
-                  : '读取中…'}
-              </span>
-              {catchPct != null ? (
-                <div
-                  className='h-1.5 w-full overflow-hidden rounded-full bg-[var(--track)]'
-                  aria-label={`前置捕获率 ${catchPct}%`}
-                >
-                  <div
-                    className='h-full rounded-full bg-[var(--status-ok-solid)] transition-[width] duration-300'
-                    style={{ width: `${catchPct}%` }}
-                  />
-                </div>
-              ) : null}
-            </dd>
-          </div>
-
-          <div className='min-w-0 space-y-1.5 bg-card px-4 py-3.5'>
-            <dt className='flex items-center justify-between gap-2 text-xs text-muted-foreground'>
-              <span className='flex items-center gap-1.5'>
-                <Sparkles
-                  className='size-3.5 shrink-0 text-select-fg'
-                  aria-hidden='true'
-                />
-                自动回填规则
-              </span>
-              <button
-                type='button'
-                onClick={onNavigateBans}
-                className='cursor-pointer text-[11px] text-select-fg hover:underline'
-              >
-                管理
-              </button>
-            </dt>
-            <dd className='space-y-1'>
-              <span className='block text-2xl font-semibold tracking-[-0.02em] tabular-nums'>
-                {guards.data ? dynamicTotal.toLocaleString() : '—'}
-              </span>
-              <span className='block text-xs text-muted-foreground tabular-nums'>
-                {guards.data
-                  ? `Active ${activeDynamicCount} · Shadow ${shadowDynamicCount}`
-                  : '读取中…'}
-              </span>
-            </dd>
-          </div>
-
-          <div className='min-w-0 space-y-1.5 bg-card px-4 py-3.5'>
-            <dt className='flex items-center justify-between gap-2 text-xs text-muted-foreground'>
-              <span className='flex items-center gap-1.5'>
-                <ShieldBan
+        ) : (
+          <dl className='grid grid-cols-2 gap-px bg-[var(--hairline)] lg:grid-cols-4'>
+            <div className='min-w-0 space-y-1.5 bg-card px-4 py-3.5'>
+              <dt className='flex items-center gap-1.5 text-xs text-muted-foreground'>
+                <ShieldX
                   className={cn(
                     'size-3.5 shrink-0',
-                    activeBansCount > 0 && 'text-[var(--status-bad)]'
+                    blockedCount > 0 && 'text-[var(--status-warn)]'
                   )}
                   aria-hidden='true'
                 />
-                生效封禁数
-              </span>
-              <button
-                type='button'
-                onClick={onNavigateBans}
-                className='cursor-pointer text-[11px] text-select-fg hover:underline'
-              >
-                管理
-              </button>
-            </dt>
-            <dd className='space-y-1'>
-              <span
-                className={cn(
-                  'block text-2xl font-semibold tracking-[-0.02em] tabular-nums',
-                  activeBansCount > 0 && 'text-[var(--status-bad)]'
-                )}
-              >
-                {guards.data ? activeBansCount.toLocaleString() : '—'}
-              </span>
-              <span className='block text-xs text-muted-foreground tabular-nums'>
-                {guards.data
-                  ? `设备 ${guards.data.device_count ?? guards.data.devices?.length ?? 0} · 根会话 ${guards.data.session_count ?? guards.data.sessions?.length ?? 0}`
-                  : '读取中…'}
-              </span>
-            </dd>
-          </div>
-        </dl>
+                今日拦截 / 入站
+              </dt>
+              <dd className='space-y-1'>
+                <span
+                  className={cn(
+                    'block text-2xl font-semibold tracking-[-0.02em] tabular-nums',
+                    blockedCount > 0 && 'text-[var(--status-warn)]'
+                  )}
+                >
+                  {stats.data ? blockedCount.toLocaleString() : '—'}
+                </span>
+                <span className='block text-xs text-muted-foreground tabular-nums'>
+                  {stats.data
+                    ? `总入站 ${totalRequests.toLocaleString()} · 占 ${share(blockedCount, totalRequests)}`
+                    : '读取中…'}
+                </span>
+              </dd>
+            </div>
+
+            <div className='min-w-0 space-y-1.5 bg-card px-4 py-3.5'>
+              <dt className='flex items-center gap-1.5 text-xs text-muted-foreground'>
+                <AlertTriangle
+                  className={cn(
+                    'size-3.5 shrink-0',
+                    upstreamRefusals > 0 && 'text-[var(--status-bad)]'
+                  )}
+                  aria-hidden='true'
+                />
+                上游漏放 (400/拒答)
+              </dt>
+              <dd className='space-y-1.5'>
+                <span
+                  className={cn(
+                    'block text-2xl font-semibold tracking-[-0.02em] tabular-nums',
+                    upstreamRefusals > 0 && 'text-[var(--status-bad)]'
+                  )}
+                >
+                  {stats.data ? upstreamRefusals.toLocaleString() : '—'}
+                </span>
+                <span className='block text-xs text-muted-foreground tabular-nums'>
+                  {stats.data
+                    ? riskTotal > 0
+                      ? `前置捕获率 ${share(blockedCount, riskTotal)}`
+                      : '暂无风险命中'
+                    : '读取中…'}
+                </span>
+                {catchPct != null ? (
+                  <div
+                    className='h-1.5 w-full overflow-hidden rounded-full bg-[var(--track)]'
+                    aria-label={`前置捕获率 ${catchPct}%`}
+                  >
+                    <div
+                      className='h-full rounded-full bg-[var(--status-ok-solid)] transition-[width] duration-300'
+                      style={{ width: `${catchPct}%` }}
+                    />
+                  </div>
+                ) : null}
+              </dd>
+            </div>
+
+            <div className='min-w-0 space-y-1.5 bg-card px-4 py-3.5'>
+              <dt className='flex items-center justify-between gap-2 text-xs text-muted-foreground'>
+                <span className='flex items-center gap-1.5'>
+                  <Sparkles
+                    className='size-3.5 shrink-0 text-select-fg'
+                    aria-hidden='true'
+                  />
+                  自动回填规则
+                </span>
+                <button
+                  type='button'
+                  onClick={onNavigateBans}
+                  className='cursor-pointer text-[11px] text-select-fg hover:underline'
+                >
+                  管理
+                </button>
+              </dt>
+              <dd className='space-y-1'>
+                <span className='block text-2xl font-semibold tracking-[-0.02em] tabular-nums'>
+                  {guards.data ? dynamicTotal.toLocaleString() : '—'}
+                </span>
+                <span className='block text-xs text-muted-foreground tabular-nums'>
+                  {guards.data
+                    ? `Active ${activeDynamicCount} · Shadow ${shadowDynamicCount}`
+                    : '读取中…'}
+                </span>
+              </dd>
+            </div>
+
+            <div className='min-w-0 space-y-1.5 bg-card px-4 py-3.5'>
+              <dt className='flex items-center justify-between gap-2 text-xs text-muted-foreground'>
+                <span className='flex items-center gap-1.5'>
+                  <ShieldBan
+                    className={cn(
+                      'size-3.5 shrink-0',
+                      activeBansCount > 0 && 'text-[var(--status-bad)]'
+                    )}
+                    aria-hidden='true'
+                  />
+                  生效封禁数
+                </span>
+                <button
+                  type='button'
+                  onClick={onNavigateBans}
+                  className='cursor-pointer text-[11px] text-select-fg hover:underline'
+                >
+                  管理
+                </button>
+              </dt>
+              <dd className='space-y-1'>
+                <span
+                  className={cn(
+                    'block text-2xl font-semibold tracking-[-0.02em] tabular-nums',
+                    activeBansCount > 0 && 'text-[var(--status-bad)]'
+                  )}
+                >
+                  {guards.data ? activeBansCount.toLocaleString() : '—'}
+                </span>
+                <span className='block text-xs text-muted-foreground tabular-nums'>
+                  {guards.data
+                    ? `设备 ${guards.data.device_count ?? guards.data.devices?.length ?? 0} · 根会话 ${guards.data.session_count ?? guards.data.sessions?.length ?? 0}`
+                    : '读取中…'}
+                </span>
+              </dd>
+            </div>
+          </dl>
+        )}
       </Panel>
 
       <Panel
         title={mode === 'aggregated' ? '聚合观察日志' : '逐条拦截与 4xx 明细'}
         hint={
           mode === 'aggregated'
-            ? aggregated.data
-              ? `共 ${aggregated.data.total_events.toLocaleString()} 条原始事件，聚合为 ${clusters.length} 组${aggregated.data.truncated ? '（已截断展示前 300 组）' : ''}。`
-              : '按层级、400 类型、规则与设备/会话聚合，避免重试刷屏。'
+            ? aggregatedStale
+              ? '正在按新筛选条件加载，当前暂显上次筛选结果（已暂停处置操作）…'
+              : aggregated.data
+                ? `共 ${aggregated.data.total_events.toLocaleString()} 条原始事件，聚合为 ${clusters.length} 组${aggregated.data.truncated ? '（已截断展示前 300 组）' : ''}。`
+                : '按层级、400 类型、规则与设备/会话聚合，避免重试刷屏。'
             : '按时间倒序展示每条触发风控或上游 4xx 的原始请求。'
         }
         action={
@@ -520,72 +535,91 @@ export function RiskLogsView({
         </div>
 
         {mode === 'aggregated' ? (
-          aggregated.isLoading ? (
-            <div className='space-y-2 p-4' aria-busy='true'>
-              {Array.from({ length: 5 }).map((_, i) => (
+          <QueryGate
+            loading={aggregated.isLoading && !aggregated.data}
+            error={
+              aggregated.error && !aggregated.data ? aggregated.error : null
+            }
+            staleError={
+              aggregated.error && aggregated.data ? aggregated.error : undefined
+            }
+            isPlaceholderData={aggregatedStale}
+            onRetry={() => void aggregated.refetch()}
+            skeleton={
+              <div className='p-4' aria-busy='true'>
+                <TableSkeleton rows={6} columns={5} rowHeightClassName='h-8' />
+              </div>
+            }
+          >
+            {displayedClusters.length === 0 ? (
+              aggregatedStale ? (
                 <div
-                  key={i}
-                  className='h-20 animate-pulse rounded-lg bg-muted/60'
-                />
-              ))}
-            </div>
-          ) : aggregated.error ? (
-            <p className='px-4 py-6 text-sm text-destructive' role='alert'>
-              聚合观察日志加载失败：{aggregated.error.message}
-            </p>
-          ) : clusters.length === 0 ? (
-            <EmptyNotice
-              icon={Layers}
-              message={
-                searchText || source !== 'all'
-                  ? '没有匹配当前筛选条件的聚合事件。'
-                  : '今日暂无风控拦截或上游 400 观察事件。'
-              }
-            />
-          ) : (
-            <ul className='divide-y divide-[var(--hairline)]'>
-              {clusters.map((cluster) => (
-                <AggregatedClusterRow
-                  key={cluster.cluster_id}
-                  cluster={cluster}
-                  nowMs={nowMs}
-                  pending={mutating || openSource.isPending}
-                  onOpenRequest={(requestId, sessionId) =>
-                    openSource.mutate({ requestId, sessionId })
-                  }
-                  onBlockDevice={(deviceId, minutes) =>
-                    deviceBlockMutation.mutate({
-                      device_id: deviceId,
-                      duration_minutes: minutes,
-                      reason:
-                        cluster.ban_reason ||
-                        cluster.category_label ||
-                        'manual_risk_block',
-                    })
-                  }
-                  onUnblockDevice={(subjectKey) =>
-                    deviceUnblockMutation.mutate(subjectKey)
-                  }
-                  onBlockSession={(sessionId, minutes) =>
-                    sessionBlockMutation.mutate({
-                      session_id: sessionId,
-                      duration_minutes: minutes,
-                      reason:
-                        cluster.ban_reason ||
-                        cluster.category_label ||
-                        'manual_session_block',
-                    })
-                  }
-                  onUnblockSession={(sessionId) =>
-                    sessionUnblockMutation.mutate(sessionId)
-                  }
-                  onDisableAutoRule={(ruleId) =>
-                    disableAutoRuleMutation.mutate(ruleId)
+                  role='status'
+                  data-stale='true'
+                  className='px-4 py-8 text-center text-xs text-muted-foreground'
+                >
+                  正在按新筛选条件加载…
+                </div>
+              ) : (
+                <EmptyNotice
+                  icon={Layers}
+                  message={
+                    searchText || source !== 'all'
+                      ? '没有匹配当前筛选条件的聚合事件。'
+                      : '今日暂无风控拦截或上游 400 观察事件。'
                   }
                 />
-              ))}
-            </ul>
-          )
+              )
+            ) : (
+              <ul
+                data-stale={aggregatedStale ? 'true' : undefined}
+                className='divide-y divide-[var(--hairline)]'
+              >
+                {displayedClusters.map((cluster) => (
+                  <AggregatedClusterRow
+                    key={cluster.cluster_id}
+                    cluster={cluster}
+                    nowMs={nowMs}
+                    pending={
+                      mutating || openSource.isPending || aggregatedStale
+                    }
+                    onOpenRequest={(requestId, sessionId) =>
+                      openSource.mutate({ requestId, sessionId })
+                    }
+                    onBlockDevice={(deviceId, minutes) =>
+                      deviceBlockMutation.mutate({
+                        device_id: deviceId,
+                        duration_minutes: minutes,
+                        reason:
+                          cluster.ban_reason ||
+                          cluster.category_label ||
+                          'manual_risk_block',
+                      })
+                    }
+                    onUnblockDevice={(subjectKey) =>
+                      deviceUnblockMutation.mutate(subjectKey)
+                    }
+                    onBlockSession={(sessionId, minutes) =>
+                      sessionBlockMutation.mutate({
+                        session_id: sessionId,
+                        duration_minutes: minutes,
+                        reason:
+                          cluster.ban_reason ||
+                          cluster.category_label ||
+                          'manual_session_block',
+                      })
+                    }
+                    onUnblockSession={(sessionId) =>
+                      sessionUnblockMutation.mutate(sessionId)
+                    }
+                    onDisableAutoRule={(ruleId) =>
+                      disableAutoRuleMutation.mutate(ruleId)
+                    }
+                  />
+                ))}
+              </ul>
+            )}
+          </QueryGate>
         ) : (
           <div className='max-h-[40rem] overflow-y-auto'>
             <RiskFeed

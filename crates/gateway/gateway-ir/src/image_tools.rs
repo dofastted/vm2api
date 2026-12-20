@@ -8,54 +8,11 @@ use serde_json::Value;
 
 use crate::model::FlatToolDef;
 
-/// Metadata for a gateway-managed GPT image model served via `/v1/images/*`,
-/// `image-model-bridge`, and the Responses `image_generation` builtin tool.
-#[derive(Clone, Copy, Debug)]
-pub struct ImageToolModelSpec {
-    pub id: &'static str,
-    pub display_name: &'static str,
-    pub snapshots: &'static [&'static str],
-    pub upstream_default: bool,
-    pub sort: i64,
-}
+pub use crate::image_models::ImageModelSpec as ImageToolModelSpec;
 
-pub const IMAGE_TOOL_MODELS: &[ImageToolModelSpec] = &[
-    ImageToolModelSpec {
-        id: "gpt-image-2.6-flare",
-        display_name: "GPT Image 2.6 Flare",
-        snapshots: &[],
-        upstream_default: true,
-        sort: 10,
-    },
-    ImageToolModelSpec {
-        id: "gpt-image-2.6-sunburst",
-        display_name: "GPT Image 2.6 Sunburst",
-        snapshots: &[],
-        upstream_default: false,
-        sort: 20,
-    },
-    ImageToolModelSpec {
-        id: "gpt-image-2.5-flare",
-        display_name: "GPT Image 2.5 Flare",
-        snapshots: &["gpt-image-2.5-flare-2026-09-08"],
-        upstream_default: false,
-        sort: 30,
-    },
-    ImageToolModelSpec {
-        id: "gpt-image-2.5-sunburst",
-        display_name: "GPT Image 2.5 Sunburst",
-        snapshots: &["gpt-image-2.5-sunburst-2026-09-08"],
-        upstream_default: false,
-        sort: 40,
-    },
-    ImageToolModelSpec {
-        id: "gpt-image-2",
-        display_name: "GPT Image 2",
-        snapshots: &["gpt-image-2-2026-04-21"],
-        upstream_default: false,
-        sort: 50,
-    },
-];
+/// The legacy GPT policy projects only the OpenAI entries.
+pub const IMAGE_TOOL_MODELS: &[ImageToolModelSpec] =
+    crate::image_models::IMAGE_MODELS.split_at(5).0;
 
 /// Canonical id for a known image model or one of its snapshots; `None` otherwise.
 /// Mirrors `canonicalImageToolModel` in `legacy/node/src/lib/protocol/image-tool-models.mjs`.

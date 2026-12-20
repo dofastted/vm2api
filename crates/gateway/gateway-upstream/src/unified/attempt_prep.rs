@@ -53,6 +53,7 @@ pub(super) struct AcquireRequestBuildCtx<'a> {
     pub(super) gemini_transport_override: Option<GeminiTransportOverride>,
     pub(super) inbound_body_json: &'a Value,
     pub(super) has_previous_response_id: bool,
+    pub(super) input_audio: bool,
     pub(super) is_ephemeral_probe: bool,
     pub(super) has_stable_scheduler_session: bool,
     pub(super) codex_skip_session_gate: bool,
@@ -69,7 +70,7 @@ pub(super) struct AcquireRequestBuildCtx<'a> {
     pub(super) gemini_model_group: Option<&'a CompactString>,
     pub(super) anthropic_prompt_risk: Option<AnthropicPromptRisk>,
     pub(super) quota_turn: Option<&'a quota_reads::QuotaTurn>,
-    pub(super) has_trailing_tool_results: bool,
+    pub(super) is_tool_continuation: bool,
     pub(super) afo_buyer_scope: Option<&'a gateway_store::AfoBuyerScope>,
     pub(super) deadline: Instant,
 }
@@ -980,6 +981,7 @@ impl FailoverRunner {
                 allowed_node_keys,
             },
             model: CompactString::from(acq.sched_model),
+            input_audio: acq.input_audio,
             model_family: acq.model_family,
             protocol: CompactString::from(acq.inbound_proto.as_str()),
             // On failover `switch_to` (`attempt_no > 1`), clear sticky `machine_id` so a bad/full
@@ -1008,7 +1010,7 @@ impl FailoverRunner {
             is_large_cold: anthropic_is_large_cold,
             estimated_uncached_tokens: anthropic_uncached_tokens,
             verified_quota_read: acq.quota_turn.and_then(|turn| turn.read.clone()),
-            is_tool_continuation: acq.has_trailing_tool_results || acq.has_previous_response_id,
+            is_tool_continuation: acq.is_tool_continuation,
             // Matches `isFableModel` in `src/lib/pool/upstream-error-policy.mjs:208` (`cc_native.rs:939`):
             // never misclassify `claude-opus-*` as Max-only Fable!
             is_fable_model: lower_model.contains("fable") || lower_model.contains("mythos"),
@@ -1022,4 +1024,30 @@ impl FailoverRunner {
             ),
         }
     }
+}
+
+pub(super) fn request_contains_input_audio(body: &Value, protocol: WireProtocol) -> bool {
+    let items = match protocol {
+        WireProtocol::OpenAiResponses => body.get("input"),
+        WireProtocol::OpenAiChat => body.get("messages"),
+        _ => return false,
+    };
+    let audio = |part: &Value| {
+        matches!(
+            part.get("type").and_then(Value::as_str),
+            Some("input_audio" | "audio_url" | "audio")
+        )
+    };
+    items.and_then(Value::as_array).is_some_and(|items| {
+        items.iter().any(|item| {
+            audio(item)
+                || (matches!(
+                    item.get("type").and_then(Value::as_str),
+                    None | Some("message")
+                ) && item
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .is_some_and(|parts| parts.iter().any(audio)))
+        })
+    })
 }

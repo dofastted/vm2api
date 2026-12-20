@@ -57,6 +57,9 @@ pub struct CodexRuntimePersistEvent {
     /// orders readings by); empty when the emitter does not know it.
     pub account_key: CompactString,
     pub observed_at_ms: u64,
+    /// Indexed by [`scheduler_proto::codex_quota::QuotaField`]: a field the stream repeated from
+    /// an earlier frame instead of sampling it in this one. It fills a gap but never wins a tie.
+    pub carried: scheduler_proto::codex_quota::Applied,
     pub extra_patch: serde_json::Map<String, serde_json::Value>,
     pub used_5h_pct: Option<f64>,
     pub used_7d_pct: Option<f64>,
@@ -874,6 +877,7 @@ pub fn extract_codex_runtime_persist_event(
         vm_id: CompactString::from(vm_id_clean),
         account_key: CompactString::default(),
         observed_at_ms: now_ms,
+        carried: [false; 5],
         extra_patch: extra,
         used_5h_pct: parsed_rl
             .as_ref()

@@ -2425,6 +2425,7 @@ fn gemini_trailing_empty_thinking_after_text_is_dropped_in_sse_and_json_4159() {
         text_citations: Default::default(),
         custom_tool_blocks: Default::default(),
         tool_namespaces: Default::default(),
+        reasoning_item_ids: Default::default(),
         stop_reason: FlatStopReason::EndTurn,
         stop_sequence: None,
         usage: FlatUsage::default(),

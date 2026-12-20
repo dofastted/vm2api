@@ -1,16 +1,17 @@
-import type { ReactNode, Ref } from 'react'
+import type { ComponentPropsWithoutRef, ReactNode, Ref } from 'react'
 import { cn } from '@/lib/utils'
 
 /** hub bento 网格：手机单列、平板两列、桌面四列。 */
 export function BentoGrid({
   children,
   className,
-}: {
+  ...props
+}: ComponentPropsWithoutRef<'div'> & {
   children: ReactNode
-  className?: string
 }) {
   return (
     <div
+      {...props}
       className={cn(
         'grid gap-4 md:gap-6',
         'grid-cols-1 sm:grid-cols-2 lg:grid-cols-4',
@@ -28,14 +29,15 @@ export function BentoCard({
   children,
   className,
   ref,
-}: {
+  ...props
+}: ComponentPropsWithoutRef<'div'> & {
   children: ReactNode
-  className?: string
   ref?: Ref<HTMLDivElement>
 }) {
   return (
     <div
       ref={ref}
+      {...props}
       className={cn(
         'relative overflow-hidden rounded-2xl',
         'bg-card/60 dark:bg-[rgba(20,20,23,0.5)]',

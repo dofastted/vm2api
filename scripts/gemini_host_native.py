@@ -15,7 +15,7 @@ import threading
 import time
 from http.client import HTTPException, HTTPResponse
 from pathlib import Path
-from urllib.parse import parse_qsl, quote, unquote
+from urllib.parse import parse_qsl, quote, unquote, urlsplit
 
 MAX_BODY = 64 * 1024 * 1024
 MAX_FRAME = 2 * 1024 * 1024
@@ -137,6 +137,15 @@ def poll_diagnostic(diagnostic, *, final=False, include_advisory=True):
     return diagnostic.poll(final=final)
 
 
+def poll_diagnostic_url(diagnostic, *, final=False):
+    if diagnostic is None:
+        return None
+    fn = getattr(diagnostic, "poll_url", None)
+    if callable(fn):
+        return fn(final=final)
+    return getattr(diagnostic, "validation_url", None)
+
+
 class EligibilityDiagnostic:
     """One run's bounded CLI stream, independent of the host request loop."""
 
@@ -146,8 +155,10 @@ class EligibilityDiagnostic:
         os.chown(path, uid, uid)
         self.descriptor = os.open(path, os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW)
         self.pending = bytearray()
+        self._url_window = bytearray()
         self.discard_line = False
         self.code = None
+        self.validation_url = None
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._snapshot_requested = threading.Event()
@@ -163,6 +174,20 @@ class EligibilityDiagnostic:
             raise
 
     def _consume(self, chunk):
+        url_window = getattr(self, "_url_window", None)
+        if url_window is None:
+            url_window = bytearray()
+            self._url_window = url_window
+        url_window.extend(chunk)
+        if len(url_window) > 16384:
+            del url_window[:-16384]
+        if b"google.com/" in url_window or b"forms.gle/" in url_window:
+            found_url = _extract_action_url_from_log_text(
+                url_window.decode("utf-8", "replace")
+            )
+            if found_url:
+                with self._lock:
+                    self.validation_url = found_url
         for piece in chunk.splitlines(keepends=True):
             ended = piece.endswith(b"\n")
             if not self.discard_line:
@@ -248,6 +273,17 @@ class EligibilityDiagnostic:
             return None
         return code
 
+    def poll_url(self, *, final=False):
+        with self._lock:
+            url = getattr(self, "validation_url", None)
+        if final and url is None and getattr(self, "descriptor", None) is not None:
+            self._snapshot_ready.clear()
+            self._snapshot_requested.set()
+            self._snapshot_ready.wait(timeout=0.25)
+            with self._lock:
+                url = getattr(self, "validation_url", None)
+        return url
+
     def clear_advisory(self):
         with self._lock:
             if self.code in ADVISORY_DIAGNOSTIC_CODES:
@@ -278,18 +314,119 @@ _SECRET_TOKEN_RE = re.compile(
 )
 
 
+_FORBIDDEN_ACTION_QUERY_KEYS = frozenset(
+    {
+        "code",
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "client_secret",
+        "password",
+        "token",
+        "oauth_token",
+        "redirect_uri",
+        "redirect",
+        "redirect_url",
+        "return_to",
+        "next",
+        "dest",
+        "destination",
+        "url",
+        "target",
+        "callback",
+        "post_logout_redirect_uri",
+    }
+)
+_LOG_JSON_ACTION_URL_RE = re.compile(
+    r'(?:\\)?"(?:validation_url|validationUrl|verification_url|verificationUrl|appeal_url|appealUrl)(?:\\)?"\s*:\s*(?:\\)?"([^"\r\n]+?)(?:\\)?"'
+)
+_LOG_BARE_ACTION_URL_RE = re.compile(
+    r"https://(?:accounts\.google\.com|support\.google\.com|forms\.gle)/(?:\\u00[0-9a-fA-F]{2}|\\/|[^\s\"'<>\\])+"
+)
+
+
+def _is_google_continue_host(host):
+    h = (host or "").lower()
+    return h == "google.com" or h.endswith(".google.com") or h.endswith(".google")
+
+
 def _safe_google_action_url(value):
     if not isinstance(value, str) or len(value) > 2048:
         return None
     candidate = value.strip()
-    if not candidate or "#" in candidate:
+    if (
+        not candidate
+        or "#" in candidate
+        or any(ch.isspace() or ord(ch) <= 0x1F or ord(ch) == 0x7F for ch in candidate)
+        or _SECRET_TOKEN_RE.search(candidate)
+    ):
         return None
     if not (_GOOGLE_VALIDATION_URL_RE.fullmatch(candidate) or _GOOGLE_APPEAL_URL_RE.fullmatch(candidate)):
         return None
-    parts = candidate.split("/", 3)
-    if len(parts) < 4 or "@" in parts[2]:
+    try:
+        parsed = urlsplit(candidate)
+    except ValueError:
         return None
+    if (
+        parsed.scheme != "https"
+        or not parsed.netloc
+        or "@" in parsed.netloc
+        or ":" in parsed.netloc
+        or parsed.username
+        or parsed.password
+        or parsed.port is not None
+        or parsed.fragment
+        or parsed.path.startswith("/o/oauth2/")
+    ):
+        return None
+    for key, val in parse_qsl(parsed.query, keep_blank_values=True):
+        lower_key = key.lower()
+        if lower_key in _FORBIDDEN_ACTION_QUERY_KEYS:
+            return None
+        if lower_key in ("continue", "followup"):
+            try:
+                sub = urlsplit(val)
+            except ValueError:
+                return None
+            if (
+                sub.scheme != "https"
+                or not sub.netloc
+                or "@" in sub.netloc
+                or ":" in sub.netloc
+                or not _is_google_continue_host(sub.hostname)
+            ):
+                return None
     return candidate
+
+
+def _unescape_log_url(raw):
+    if not isinstance(raw, str):
+        return ""
+    return (
+        raw.replace(r"\u0026", "&")
+        .replace(r"\u003d", "=")
+        .replace(r"\/", "/")
+        .replace(r"\"", '"')
+        .rstrip("\\")
+        .strip()
+    )
+
+
+def _extract_action_url_from_log_text(raw_text):
+    if not isinstance(raw_text, str) or not raw_text:
+        return None
+    best_validation = None
+    best_appeal = None
+    for pattern in (_LOG_JSON_ACTION_URL_RE, _LOG_BARE_ACTION_URL_RE):
+        for m in pattern.finditer(raw_text):
+            safe = _safe_google_action_url(_unescape_log_url(m.group(1 if pattern is _LOG_JSON_ACTION_URL_RE else 0)))
+            if not safe:
+                continue
+            if safe.startswith("https://accounts.google.com/"):
+                best_validation = safe
+            elif best_appeal is None or not safe.startswith("https://accounts.google.com/"):
+                best_appeal = safe
+    return best_validation or best_appeal
 
 
 def _normalize_upstream_reason(value):
@@ -1552,18 +1689,30 @@ def open_worker_stream(
                 raise NativeFailure("gemini_inference_cancelled", 499)
             diag_code = poll_diagnostic(diagnostic, include_advisory=False)
             if diag_code is not None:
-                raise NativeFailure(diag_code, 403)
+                raise NativeFailure(
+                    diag_code,
+                    403,
+                    validation_url=poll_diagnostic_url(diagnostic, final=True),
+                )
             if exit_reader is not None:
                 outcome = exit_reader()
                 if outcome is not None:
                     final_diag = poll_diagnostic(diagnostic, final=True, include_advisory=True)
                     if final_diag is not None:
-                        raise NativeFailure(final_diag, 403)
+                        raise NativeFailure(
+                            final_diag,
+                            403,
+                            validation_url=poll_diagnostic_url(diagnostic, final=True),
+                        )
                     raise launcher_exit_failure(outcome)
             if is_alive is not None and not is_alive():
                 final_diag = poll_diagnostic(diagnostic, final=True, include_advisory=True)
                 if final_diag is not None:
-                    raise NativeFailure(final_diag, 403)
+                    raise NativeFailure(
+                        final_diag,
+                        403,
+                        validation_url=poll_diagnostic_url(diagnostic, final=True),
+                    )
                 outcome = exit_reader() if exit_reader is not None else None
                 if outcome is not None:
                     raise launcher_exit_failure(outcome)
@@ -1580,7 +1729,11 @@ def open_worker_stream(
             time.sleep(0.05)
         final_diag = poll_diagnostic(diagnostic, final=True, include_advisory=True)
         if final_diag is not None:
-            raise NativeFailure(final_diag, 403)
+            raise NativeFailure(
+                final_diag,
+                403,
+                validation_url=poll_diagnostic_url(diagnostic, final=True),
+            )
         raise NativeFailure("gemini_native_bridge_timeout", 503)
 
     wire_body = body_obj
@@ -1637,18 +1790,30 @@ def open_worker_stream(
     else:
         diag_code = poll_diagnostic(diagnostic, include_advisory=False)
         if diag_code is not None:
-            raise NativeFailure(diag_code, 403)
+            raise NativeFailure(
+                diag_code,
+                403,
+                validation_url=poll_diagnostic_url(diagnostic, final=True),
+            )
         if exit_reader is not None:
             outcome = exit_reader()
             if outcome is not None:
                 final_diag = poll_diagnostic(diagnostic, final=True, include_advisory=True)
                 if final_diag is not None:
-                    raise NativeFailure(final_diag, 403)
+                    raise NativeFailure(
+                        final_diag,
+                        403,
+                        validation_url=poll_diagnostic_url(diagnostic, final=True),
+                    )
                 raise launcher_exit_failure(outcome)
         if is_alive is not None and not is_alive():
             final_diag = poll_diagnostic(diagnostic, final=True, include_advisory=True)
             if final_diag is not None:
-                raise NativeFailure(final_diag, 403)
+                raise NativeFailure(
+                    final_diag,
+                    403,
+                    validation_url=poll_diagnostic_url(diagnostic, final=True),
+                )
             outcome = exit_reader() if exit_reader is not None else None
             if outcome is not None:
                 raise launcher_exit_failure(outcome)
@@ -1665,7 +1830,11 @@ def open_worker_stream(
             diag_code = poll_diagnostic(diagnostic, include_advisory=False)
             if diag_code is not None:
                 connection.close()
-                raise NativeFailure(diag_code, 403)
+                raise NativeFailure(
+                    diag_code,
+                    403,
+                    validation_url=poll_diagnostic_url(diagnostic, final=True),
+                )
             _sync_handle(active_request_id, connection)
             response = connection.request(
                 "POST",
@@ -1686,7 +1855,11 @@ def open_worker_stream(
                         connection.close()
                         _sync_handle(active_request_id, None)
                         _cancel_once(active_request_id)
-                        raise NativeFailure(diag_code, 403)
+                        raise NativeFailure(
+                            diag_code,
+                            403,
+                            validation_url=poll_diagnostic_url(diagnostic, final=True),
+                        )
                     remaining = header_deadline - time.monotonic()
                     if remaining <= 0:
                         break
@@ -1709,6 +1882,14 @@ def open_worker_stream(
                 connection.close()
                 _sync_handle(active_request_id, None)
                 mapped = _map_worker_error(response.status, err_payload)
+                if mapped.validation_url is None and mapped.code in (
+                    "gemini_account_verification_required",
+                    "gemini_account_ineligible",
+                    "gemini_account_suspended",
+                ):
+                    mapped.validation_url = _safe_google_action_url(
+                        poll_diagnostic_url(diagnostic, final=True)
+                    )
                 if (
                     not probed_after_skip
                     and mapped.code == "gemini_native_worker_unavailable"

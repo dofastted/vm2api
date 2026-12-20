@@ -5,16 +5,18 @@ import { api } from '@/lib/api'
 export function apiKeysQueryOptions() {
   return queryOptions({
     queryKey: ['panel', 'api-keys'] as const,
-    queryFn: () => api<ApiKeysPayload>('/api/panel/api-keys'),
+    queryFn: ({ signal }) =>
+      api<ApiKeysPayload>('/api/panel/api-keys', { signal }),
   })
 }
 
 export function keyStatsQueryOptions(id: string) {
   return queryOptions({
     queryKey: ['panel', 'api-keys', id, 'stats'] as const,
-    queryFn: () =>
+    queryFn: ({ signal }) =>
       api<KeyStatsPayload>(
-        `/api/panel/api-keys/${encodeURIComponent(id)}/stats`
+        `/api/panel/api-keys/${encodeURIComponent(id)}/stats`,
+        { signal }
       ),
   })
 }

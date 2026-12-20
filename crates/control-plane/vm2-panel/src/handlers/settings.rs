@@ -3,7 +3,7 @@
 //! Ports panel-routes.mjs:11123-11141, :11178-11197 (routing) and :11428-11590 (notify) over
 //! [`crate::routing::RoutingRuntime`] and [`crate::notify::NotifyService`].
 
-use crate::body::{read_json_body, read_json_body_or_empty};
+use crate::body::{read_finite_json_body, read_json_body, read_json_body_or_empty};
 use crate::p5::unavailable;
 use crate::response::{json, ok};
 use crate::routes::spec::Method;
@@ -65,7 +65,7 @@ async fn routing_put(State(state): State<PanelState>, body: Body) -> Response {
     let Some(rt) = state.p5.as_ref().and_then(|d| d.routing.clone()) else {
         return unavailable();
     };
-    let body = match read_json_body(body, rt.max_body_bytes as usize).await {
+    let body = match read_finite_json_body(body, rt.max_body_bytes as usize).await {
         Ok(v) => v,
         Err(e) => return e.into_response(),
     };

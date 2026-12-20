@@ -1,6 +1,7 @@
 import type { StatisticsData } from '@/types/panel-statistics'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it, vi } from 'vitest'
+import { beforeAll, describe, expect, it, vi } from 'vitest'
+import { preloadStatisticsAreaChart } from './statistics-area-chart-loader'
 import { StatisticsChartCard } from './statistics-chart-card'
 
 const queryState = vi.hoisted(() => ({
@@ -77,6 +78,10 @@ function renderChart() {
 }
 
 describe('statistics chart placeholder isolation', () => {
+  beforeAll(async () => {
+    await preloadStatisticsAreaChart()
+  })
+
   it('hides previous-key data while the selected query is still a placeholder', () => {
     queryState.current = {
       data: snapshot('旧七日模型'),

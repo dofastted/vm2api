@@ -10,6 +10,7 @@ import { cn } from '@/lib/utils'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
+import { Skeleton } from '@/components/ui/skeleton'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { PageHeader } from '@/components/page-header'
 import { QueryGate, errorMessage } from '@/components/query-gate'
@@ -110,9 +111,14 @@ export function ClusterPage() {
   const me = useQuery(meQueryOptions())
   const canManage = me.data?.role === 'admin'
   const creatorAccount = canManage ? me.data?.user : undefined
-  const cluster = useQuery(clusterNodesQueryOptions(5000, creatorAccount))
+  const cluster = useQuery(clusterNodesQueryOptions('adaptive', creatorAccount))
   const localLink = useQuery(clusterLocalQueryOptions())
-  const pools = useQuery(vmPoolsQueryOptions())
+  // `/api/panel/vm-pools` 仅 admin 可访问；super 角色不发起请求、不等待、不重试（P2①）。
+  const pools = useQuery({
+    ...vmPoolsQueryOptions(),
+    enabled: canManage,
+    retry: false,
+  })
   const apiNodes = useMemo(() => cluster.data || [], [cluster.data])
   const dashVms = useMemo(() => (dash.data?.vms || []) as Vm[], [dash.data])
   const dashReady = !!dash.data && !dash.data.error && !dash.error
@@ -204,6 +210,7 @@ export function ClusterPage() {
       : null,
     summary: localLink.data ? localDetailSummary(localLink.data) : '',
     checkedAt: checkedTime(localLink.data?.checked_at),
+    loading: localLink.isLoading && !localLink.data,
     error: localLink.error ? localLink.error.message : null,
   }
 
@@ -212,6 +219,11 @@ export function ClusterPage() {
       machines.reduce((sum, m) => sum + m.todayUsd, 0)
   )
   const total = dash.data?.billing?.total?.total_cost
+
+  // 仅主首屏数据（dashboard）走整页骨架；远端节点、本机连接观测、账号池映射各自用局部占位，不拖慢首屏。
+  const initialLoading = dash.isLoading && !dash.data
+  const nodesLoading = cluster.isLoading && !cluster.data
+  const poolsLoading = canManage && pools.isLoading && !pools.data
 
   return (
     <PageHeader
@@ -226,8 +238,9 @@ export function ClusterPage() {
       }
     >
       <QueryGate
-        loading={dash.isLoading && !dash.data}
+        loading={initialLoading}
         error={null}
+        isPlaceholderData={cluster.isPlaceholderData}
         skeleton={<ClusterSkeleton />}
       >
         <div className='space-y-3'>
@@ -337,6 +350,18 @@ export function ClusterPage() {
                 没有匹配的 VPS
               </div>
             )}
+            {nodesLoading ? (
+              <div
+                data-slot='cluster-nodes-skeleton'
+                aria-busy='true'
+                aria-label='正在加载远端节点'
+                className='flex items-center gap-3 border-t border-border/40 px-4 py-2.5'
+              >
+                <Skeleton className='h-4 w-28' />
+                <Skeleton className='h-4 w-20' />
+                <Skeleton className='h-4 flex-1' />
+              </div>
+            ) : null}
           </Card>
 
           {current ? (
@@ -346,6 +371,7 @@ export function ClusterPage() {
                 selectedId={current.id}
                 onSelect={select}
                 poolNameOf={(id) => poolOf.get(id) || null}
+                poolsLoading={poolsLoading}
                 canManage={canManage}
                 localDetails={localDetails}
                 localRefresh={{

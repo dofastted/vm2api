@@ -1906,6 +1906,7 @@ async fn aggregated_logs_get(
             }
         }
     }
+    drop(heavy);
 
     let device_blocks = match d.store.refusal_device_blocks().list(None).await {
         Ok(v) => v,
@@ -4085,5 +4086,223 @@ mod phase3_risk_panel_tests {
         let _ = client
             .batch_execute(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
             .await;
+    }
+
+    #[tokio::test]
+    async fn p0_risk_aggregated_logs_and_missing_debug_no_nested_pool_under_cap_4() {
+        use crate::config::{Env, PanelConfig};
+        use crate::p5::P5Deps;
+        use crate::state::PanelStateBuilder;
+        use crate::store::{MemorySessions, MemorySettings, MemoryUsers};
+        use crate::usage::UsageDeps;
+        use axum::body::Body;
+        use http::{Request, StatusCode};
+        use http_body_util::BodyExt as _;
+        use std::sync::Arc;
+        use std::time::Duration;
+        use tower::ServiceExt as _;
+
+        let Some(base_url) = ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
+            std::env::var(k)
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        }) else {
+            eprintln!("skip: VM2API_TEST_PG_URL not set");
+            return;
+        };
+
+        let schema = format!(
+            "p0_conn_panel_{}_{}",
+            std::process::id(),
+            crate::jscompat_local::now_ms() % 1_000_000
+        );
+        let admin = gateway_store::build_pg_pool(&base_url, 2).expect("admin pool");
+        admin
+            .get()
+            .await
+            .expect("admin conn")
+            .batch_execute(&format!(r#"CREATE SCHEMA "{schema}""#))
+            .await
+            .expect("create schema");
+        let sep = if base_url.contains('?') { '&' } else { '?' };
+        let schema_url = format!("{base_url}{sep}options=-csearch_path%3D{schema}");
+        vm2_store::migrations::apply_migrations(
+            &gateway_store::StoreConfig {
+                database_url: Some(schema_url.clone()),
+                ..Default::default()
+            },
+            &vm2_store::migrations::MigrateOptions {
+                source: vm2_store::migrations::MigrationSource::Embedded,
+                lock_scope: vm2_store::migrations::LockScope::Schema,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("migrate");
+
+        let opts = gateway_store::PgPoolOptions {
+            max_size: 4,
+            wait_timeout: Duration::from_secs(2),
+            ..gateway_store::PgPoolOptions::default()
+        };
+        let pool = gateway_store::build_pg_pool_with_options(&schema_url, &opts).expect("pool");
+        let store = vm2_store::Store::new(
+            vm2_store::pool::Db::from_pool(pool.clone()),
+            Arc::new(vm2_store::time::SystemClock),
+            vm2_store::config::CacheConfig {
+                disabled: true,
+                ..vm2_store::config::CacheConfig::from_env()
+            },
+            vm2_store::secure::SecretBox::new(None),
+        );
+
+        let now_iso = iso_from_ms(store.now_ms());
+        {
+            let c = pool.get().await.expect("seed conn");
+            c.execute(
+                "INSERT INTO users (id, email, username, password_hash, role, status)
+                 VALUES ('u1', 'u1@test.local', 'u1', 'hash', 'user', 'active')",
+                &[],
+            )
+            .await
+            .expect("seed user");
+            c.execute(
+                "INSERT INTO api_keys (id, name, key, key_hash, key_prefix, user_id, status, created_at)
+                 VALUES ('k1', 'key-1', 'sk-test-k1', 'kh-1', 'sk-1', 'u1', 'active', $1)",
+                &[&now_iso],
+            )
+            .await
+            .expect("seed key");
+            c.execute(
+                "INSERT INTO usage_logs (
+                    id, request_id, created_at, model, status, upstream_status, attempt_count,
+                    via, final_state, error_code, error_message, inbound_device_id, session_id,
+                    user_id, api_key_id
+                 ) VALUES (
+                    'ul-risk-1', 'req-risk-1', $1, 'claude-sonnet-4-6', 400, 400, 1,
+                    'hard-regex', 'policy_blocked', 'policy_blocked',
+                    '请求被协议拦截: auto_malicious (dyn_test_1)', 'dev-1', 'sess-1', 'u1', 'k1'
+                 )",
+                &[&now_iso],
+            )
+            .await
+            .expect("seed risk usage log");
+            let dbg_json = json!({
+                "request_id": "req-ev-dbg-1",
+                "created_at": now_iso,
+                "status": 400,
+                "via": "refusal-guard",
+                "api_key_id": "k1",
+            })
+            .to_string();
+            let sum_json = json!({
+                "id": "ul-ev-dbg-1",
+                "request_id": "req-ev-dbg-1",
+                "created_at": now_iso,
+                "status": 400,
+                "via": "refusal-guard",
+                "api_key_id": "k1",
+            })
+            .to_string();
+            c.execute(
+                "INSERT INTO refusal_evidence_logs (request_id, summary_json, debug_json, attempts_json, created_at, updated_at)
+                 VALUES ('req-ev-dbg-1', $1, $2, '[]', $3, $3)",
+                &[&sum_json, &dbg_json, &now_iso],
+            )
+            .await
+            .expect("seed refusal evidence for missing-debug detail");
+            c.execute(
+                "INSERT INTO refusal_evidence_logs (request_id, summary_json, debug_json, attempts_json, created_at, updated_at)
+                 VALUES ('req-risk-1', $1, $2, '[]', $3, $3)",
+                &[&sum_json, &dbg_json, &now_iso],
+            )
+            .await
+            .expect("seed refusal evidence for risk row");
+        }
+
+        let config = PanelConfig::from_env(Env::from_pairs([
+            ("KIN_API_KEY", "sk-p0-conn-master"),
+            ("VM2API_ADMIN_USER", "admin"),
+            ("VM2API_ADMIN_PASSWORD", "test-pass-123"),
+        ]));
+        let usage = Arc::new(UsageDeps::new(store.clone()));
+        let risk_store = gateway_store::vm2_risk_repo::Vm2RiskStore::new(
+            gateway_store::StoreDatabase::Postgres(pool.clone()),
+            Arc::new(gateway_store::GatewayCache::new(
+                gateway_store::GatewayCacheConfig::default(),
+            )),
+        );
+        let risk_index = Arc::new(vm2_risk::index::RiskIndex::default());
+        let risk_writer = Arc::new(vm2_risk::writer::RiskWriter::start(risk_store, risk_index));
+        let p5 = Arc::new(P5Deps::new(
+            store.clone(),
+            risk_writer,
+            Arc::new(vm2_review::jev::builtins::JevBuiltins::fallback_graceful()),
+        ));
+        let state = PanelStateBuilder::new(
+            config,
+            Arc::new(MemorySettings::new()),
+            Arc::new(MemoryUsers::new()),
+            Arc::new(MemorySessions::new()),
+        )
+        .usage(usage)
+        .p5(p5)
+        .build();
+        let app = crate::app::panel_app(state);
+
+        let run_batch = |app: axum::Router, concurrency: usize, since: String| async move {
+            let mut set = tokio::task::JoinSet::new();
+            for i in 0..concurrency {
+                let router = app.clone();
+                let uri = if i % 2 == 0 {
+                    format!("/api/panel/risk/aggregated-logs?since={since}")
+                } else {
+                    "/api/panel/request-logs/req-ev-dbg-1".to_owned()
+                };
+                let is_risk = i % 2 == 0;
+                set.spawn(async move {
+                    let req = Request::builder()
+                        .method("GET")
+                        .uri(&uri)
+                        .header("authorization", "Bearer sk-p0-conn-master")
+                        .body(Body::empty())
+                        .unwrap();
+                    let res = router.oneshot(req).await.expect("oneshot");
+                    let status = res.status();
+                    let body = res.into_body().collect().await.unwrap().to_bytes();
+                    let json: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    (is_risk, status, json)
+                });
+            }
+            let mut done = 0usize;
+            while let Some(joined) = set.join_next().await {
+                let (is_risk, status, json) = joined.expect("task panic");
+                assert_eq!(
+                    status,
+                    StatusCode::OK,
+                    "concurrent request (is_risk={is_risk}) failed under pool cap 4: {json}"
+                );
+                if is_risk {
+                    assert_eq!(json["ok"], true);
+                    assert_eq!(json["data"]["total_events"], 1);
+                } else {
+                    assert_eq!(json["ok"], true);
+                    assert_eq!(json["item"]["request_id"], "req-ev-dbg-1");
+                }
+                done += 1;
+            }
+            assert_eq!(done, concurrency);
+        };
+
+        let since = "2020-01-01T00:00:00.000Z".to_owned();
+        run_batch(app.clone(), 4, since.clone()).await;
+        run_batch(app.clone(), 16, since).await;
+
+        if let Ok(c) = admin.get().await {
+            let _ = c
+                .batch_execute(&format!(r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE"#))
+                .await;
+        }
     }
 }

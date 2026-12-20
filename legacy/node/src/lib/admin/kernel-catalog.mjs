@@ -51,9 +51,57 @@ const archFor = (projectRoot, kernel, runtimeOptions) =>
   kernel === 'crag' ? cragTargetArch(projectRoot, runtimeOptions) : 'amd64'
 export const CRAG_PINNED_RELEASES = [
   {
+    tag: 'payload-2026.12.19-crag-6.0.39',
+    label: '6.0.39（推荐）绑定 CC 2.1.348、内置版本锚定 Repair-First 门禁与 vm2api 协议全对齐（crag#131），密钥零轮换',
+    size: 169089093,
+    manifestSha256: '85368a96ec373584706f92dd898e0ac6cd25592d74843a84f13f7448c5315197',
+    sha256: 'b4f9573ce558b351375fcfe58f0d0af30f73b41c3a43f9625c9a4d318cfbb689',
+  },
+  {
+    tag: 'payload-2026.12.19-crag-6.0.36',
+    label: '6.0.36 自举 AOT SHM 内存全接管、16MiB Bulk Arena 与 SHM count_tokens 辅助契约对齐（crag#127），密钥零轮换',
+    size: 205151325,
+    manifestSha256: 'dbc935bc5860751c27f61535d26fca72ce9fd3ca1461bb3f6574787676b21931',
+    sha256: '39f81745affccadd68d681e3cd04e2fbc5ba565a318b0f00805b9aa3849eaa7e',
+  },
+  {
+    tag: 'payload-2026.12.19-crag-6.0.35',
+    label: '6.0.35 同步 manifest caller_cwd 能力并对齐 # Memory 目录路径',
+    size: 204594252,
+    manifestSha256: '5f7f3adfc3ac59c397fca4a3aece84d40e55233a8bac4a15d7456655c38d791d',
+    sha256: '5f12583319da4f11287836f2ea6f2d85168d3c2bc6b33965387bac5f7ee789b7',
+  },
+  {
+    tag: 'payload-2026.12.18-crag-6.0.34',
+    label: '6.0.34 macOS 槽位对 Claude Code 和遥测按 macOS 呈现，修复语言环境告警',
+    size: 204591824,
+    manifestSha256: '5d627c7f4bdae520bbdcd65e3cee118c99c2bcd9fadfc0108fd4380393c0fdc7',
+    sha256: 'ff2c2a64d6166eacd11c9a4b81ae64075331b656b9114b037a7afd8ff3a4fa85',
+  },
+  {
+    tag: 'payload-2026.12.18-crag-6.0.33',
+    label: '6.0.33 保留记忆与槽位一致的环境信息，加强 Claude Code 环境隔离，支持不缓存请求',
+    size: 204534772,
+    manifestSha256: 'c7b59918717498d10ca7b107b0c37fd223133e068f308a163d9b8b9b4db07ba9',
+    sha256: '82469721640508cfd05b06bc4fbe4a4df376efdc22bd0f9d3f6ec5a42c788249',
+  },
+  {
+    tag: 'payload-2026.12.17-crag-6.0.32',
+    label: '6.0.32 提示词时区和语言优先使用当前 VM 配置',
+    size: 204488799,
+    manifestSha256: 'f2dfe07ffa2f6b5a587fec9659ee009c0b46f0047d07dfdc97715d22367b0029',
+    sha256: 'cd5ad217fb2d00029e1e6bfa80b6bf7d23cbd0b78c9b95ea5ccce6d962e652c5',
+  },
+  {
+    tag: 'payload-2026.12.17-crag-6.0.31',
+    label: '6.0.31 工作目录仅取自调用方，缺失的系统环境字段由当前槽位补齐',
+    size: 204487071,
+    manifestSha256: '753cd438c59dbf23372f6daa32bb3ebc5774d0cc801f36d925ddaa2c4e33cd09',
+    sha256: '4d34986146fb3e9ebddfbc3032dafdf564493f1902110ff3f64a1e2aa5756bec',
+  },
+  {
     tag: 'payload-2026.12.17-crag-6.0.30',
-    label:
-      '6.0.30（推荐）CRAG 普通请求只使用调用方提供的工作目录和环境，避免注入 VM 环境与记忆路径',
+    label: '6.0.30 CRAG 普通请求只使用调用方提供的工作目录和环境，避免注入 VM 环境与记忆路径',
     size: 204485881,
     manifestSha256: 'be627a14373acf4e2ce02ef3f37ede85308ba7ed8236d0860b1d5a4f5e525419',
     sha256: '1ae6955087a866f24299d0b70465c23546aecdc2430dd82ef0f42963d1fd4985',

@@ -1,6 +1,7 @@
 import type { UsageLogRow } from '@/types/panel-usage-logs'
 import { ChevronRight, Inbox } from 'lucide-react'
 import { cn } from '@/lib/utils'
+import { TableSkeleton } from '@/components/page-skeletons'
 import { clientSessionLabel } from '@/features/logs/log-display'
 import { RelativeTime } from '@/features/logs/relative-time'
 import { EmptyNotice } from './blocks'
@@ -47,13 +48,8 @@ export function RiskFeed({
 }) {
   if (loading) {
     return (
-      <div className='space-y-2 p-4' aria-busy='true'>
-        {Array.from({ length: 5 }).map((_, i) => (
-          <div
-            key={i}
-            className='h-11 animate-pulse rounded-lg bg-muted/60 motion-reduce:animate-none'
-          />
-        ))}
+      <div className='p-4' aria-busy='true'>
+        <TableSkeleton rows={6} columns={5} rowHeightClassName='h-7' />
       </div>
     )
   }
