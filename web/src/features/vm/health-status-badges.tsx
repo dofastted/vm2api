@@ -1,4 +1,10 @@
-import { useEffect, useState, type MouseEvent } from 'react'
+import {
+  useEffect,
+  useState,
+  type MouseEvent,
+  type ReactNode,
+  type RefObject,
+} from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import type { HealthFinding, Vm } from '@/types/panel-vm'
 import { Activity, ExternalLink, RefreshCw, ShieldAlert } from 'lucide-react'
@@ -31,6 +37,7 @@ import { GEMINI_INVENTORY_KEY } from '@/features/import/gemini-operations'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { clearVmRestriction } from '@/features/vm/clear-restriction'
 import { vmQueryOptions, vmsListQueryOptions } from '@/features/vm/queries'
+import { restoreDialogFocus } from './dialog-focus'
 
 type HealthScopePillsProps = {
   vm: Vm
@@ -46,6 +53,9 @@ type HealthEvidenceDialogProps = {
   onOpenChange: (open: boolean) => void
   canRecover?: boolean
   canUnban?: boolean
+  extraActions?: ReactNode
+  extraEvidence?: ReactNode
+  returnFocusRef?: RefObject<HTMLElement | null>
 }
 
 const PILL_CLS =
@@ -187,6 +197,9 @@ export function HealthEvidenceDialog({
   onOpenChange,
   canRecover = false,
   canUnban = false,
+  extraActions,
+  extraEvidence,
+  returnFocusRef,
 }: HealthEvidenceDialogProps) {
   const now = useNow()
   const qc = useQueryClient()
@@ -334,6 +347,7 @@ export function HealthEvidenceDialog({
           onClick={(e) => e.stopPropagation()}
           onEscapeKeyDown={stopIfBusy}
           onPointerDownOutside={stopIfBusy}
+          onCloseAutoFocus={restoreDialogFocus(returnFocusRef)}
         >
           <DialogHeader>
             <DialogTitle className='flex flex-wrap items-center gap-2'>
@@ -409,6 +423,8 @@ export function HealthEvidenceDialog({
                 </div>
               </div>
             ) : null}
+
+            {extraEvidence}
 
             <div className='space-y-2'>
               <div className='text-xs font-semibold'>
@@ -506,8 +522,9 @@ export function HealthEvidenceDialog({
 
           {errBanner}
 
-          {showRecover || showUnban ? (
+          {showRecover || showUnban || extraActions ? (
             <div className='mt-2 flex flex-wrap items-center justify-end gap-2 border-t pt-3'>
+              {extraActions}
               {showRecover ? (
                 <Button
                   size='sm'
