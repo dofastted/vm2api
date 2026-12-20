@@ -210,7 +210,7 @@ enum UnbindScope {
 
 #[derive(Clone)]
 struct SessionLink {
-    session_id: CompactString,
+    path: Arc<crate::lease::SessionAncestor>,
     root: ScopedSessionKey,
     expires_at_ms: u64,
 }

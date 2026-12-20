@@ -191,6 +191,69 @@ async fn running_grandchild_keeps_intermediate_parent_resolvable() {
 }
 
 #[tokio::test]
+async fn running_fourth_generation_preserves_ancestors_until_last_descendant_exits() {
+    let mut results = Vec::new();
+    for codex in [false, true] {
+        for sticky in [false, true] {
+            for (ttl, limit) in [(60, 1), (2, 3)] {
+                let clock = Arc::new(crate::ManualClock::new(1_800_000_000_000));
+                let engine = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
+                let mut cfg = if codex { codex_boot(3) } else { boot(3) };
+                let pool = &mut cfg.config_snapshot.pools[0];
+                pool.session_ttl_seconds = ttl;
+                pool.session_sticky_enabled = sticky;
+                cfg.config_snapshot.nodes[0]
+                    .capacity
+                    .max_subagents_per_session = Some(limit);
+                engine.bootstrap(cfg);
+                let input = |id, parent| platform_request(codex, id, parent);
+                let p = committed(&engine, input("P", None)).await;
+                turn(&engine, input("C", Some("P")), ReleaseOutcome::Ok).await;
+                turn(&engine, input("G", Some("C")), ReleaseOutcome::Ok).await;
+                let h = committed(&engine, input("H", Some("G"))).await;
+                assert_eq!(seat_counts(&engine), (1, 0, 1, 0));
+                if ttl == 60 {
+                    for _ in 0..4 {
+                        clock.advance_ms(15_250);
+                        let heartbeat = engine.heartbeat(scheduler_proto::HeartbeatRequest {
+                            controller_epoch: "ep-1".into(),
+                            lease_ids: vec![p.clone(), h.clone()],
+                        });
+                        assert_eq!(heartbeat.renewed, 2);
+                        engine.reap_expired();
+                    }
+                    assert!(engine.acquire(input("J", Some("G"))).await.is_err());
+                } else {
+                    clock.advance_ms(2250);
+                    engine.reap_expired();
+                }
+                let i = engine.acquire(input("I", Some("C"))).await;
+                results.push((i.is_ok(), seat_counts(&engine)));
+                for lease_id in i.into_iter().map(|r| r.lease_id).chain([h, p]) {
+                    assert!(
+                        engine
+                            .release(ReleaseRequest {
+                                lease_id,
+                                outcome: ReleaseOutcome::Ok,
+                                ..Default::default()
+                            })
+                            .released
+                    );
+                }
+                clock.advance_ms(ttl * 1000 + 1);
+                engine.reap_expired();
+                assert!(engine.session_links.is_empty());
+                assert_eq!(seat_counts(&engine), (0, 0, 0, 0));
+            }
+        }
+    }
+    assert_eq!(
+        results,
+        [(false, (1, 0, 1, 0)), (true, (1, 0, 2, 0))].repeat(4)
+    );
+}
+
+#[tokio::test]
 async fn nonsticky_grandchildren_share_the_root_and_its_child_limit() {
     let mut results = Vec::new();
     for codex in [false, true] {

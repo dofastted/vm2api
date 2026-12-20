@@ -9,6 +9,22 @@ use scheduler_proto::{
 
 pub const IDEMPOTENCY_TTL_MS: u64 = 60_000;
 
+/// Shared by siblings. Following a path never moves any link's expiry.
+#[derive(Debug)]
+pub(crate) struct SessionAncestor {
+    pub session_id: CompactString,
+    pub raw: Option<CompactString>,
+    pub parent: Option<std::sync::Arc<Self>>,
+}
+
+impl SessionAncestor {
+    pub fn find(self: &std::sync::Arc<Self>, id: &str) -> Option<std::sync::Arc<Self>> {
+        std::iter::successors(Some(self), |entry| entry.parent.as_ref())
+            .find(|entry| entry.session_id == id || entry.raw.as_deref() == Some(id))
+            .cloned()
+    }
+}
+
 /// Active per-attempt lease.
 /// Carries immutable `(gate_key, gate_token)` which `/schedule/switch` inherits verbatim
 /// without ever releasing `SessionGate` or recomputing `gate_key`.
@@ -40,9 +56,8 @@ pub struct ActiveLease {
     pub session_id_source: Option<CompactString>,
     /// Optional parent session key `(resolved_pool_id, model_family, parent_session_id)`.
     pub parent_session_key: Option<ScopedSessionKey>,
-    /// Direct parent before flattening. A live descendant keeps this path valid
-    /// even when the intermediate's own idle TTL has elapsed.
-    pub direct_parent_id: Option<CompactString>,
+    /// A lease owns its path independently of the TTL of completed intermediates.
+    pub(crate) ancestors: Option<std::sync::Arc<SessionAncestor>>,
     pub machine_id: Option<CompactString>,
     /// Optional canonical account key reserved in `DailySessionLedger` (committed on commit, rolled back on pre-commit abort).
     pub daily_account_key: Option<CompactString>,

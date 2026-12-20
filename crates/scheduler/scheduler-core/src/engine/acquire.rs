@@ -6,6 +6,7 @@ use crate::admission::{self, AdmittedCandidate};
 use crate::affinity;
 use crate::health::{self, FailureVerdict};
 use crate::idle_first::{self, Occupancy};
+use crate::lease::SessionAncestor;
 use crate::quality_stats::{self, NodeQuality, QualityStats};
 use crate::session_gate::GateHoldGuard;
 use crate::snapshot::IndexedSnapshot;
@@ -19,6 +20,7 @@ use scheduler_proto::{
     StickyEscapeExplain, StickyEscapeReason, SwitchRequest,
 };
 use smallvec::SmallVec;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 impl SchedulerEngine {
@@ -132,6 +134,15 @@ impl SchedulerEngine {
         pool: &PoolConfig,
         now: u64,
     ) -> Option<ScopedSessionKey> {
+        self.verified_lineage(req, pool, now).map(|(root, _)| root)
+    }
+
+    pub(super) fn verified_lineage(
+        &self,
+        req: &AcquireRequest,
+        pool: &PoolConfig,
+        now: u64,
+    ) -> Option<(ScopedSessionKey, Option<Arc<SessionAncestor>>)> {
         let parent = req.parent_session_id.as_deref()?;
         if parent.is_empty() || parent == req.session_id {
             return None;
@@ -143,32 +154,43 @@ impl SchedulerEngine {
             parent,
         );
         // Before commit only the lease can link the caller's raw ID to a derived ID.
-        if let Some(lease) = self.leases.iter().find(|lease| {
-            !lease.is_ephemeral_probe
-                && lease.expires_at_ms > now
-                && (lease.session_key == key
-                    || lease.parent_session_key.as_ref() == Some(&key)
-                    || ((lease.raw_session_id.as_ref() == Some(&key.session_id)
-                        || (lease.parent_session_key.is_some()
-                            && lease.direct_parent_id.as_ref() == Some(&key.session_id)))
-                        && lease.session_key.pool_id == key.pool_id
-                        && lease.session_key.model_family == key.model_family
-                        && lease.session_key.api_key_id == key.api_key_id))
-        }) {
+        for lease in self.leases.iter() {
+            if lease.is_ephemeral_probe
+                || lease.expires_at_ms <= now
+                || lease.session_key.pool_id != key.pool_id
+                || lease.session_key.model_family != key.model_family
+                || lease.session_key.api_key_id != key.api_key_id
+            {
+                continue;
+            }
             let root = lease
                 .parent_session_key
                 .as_ref()
                 .unwrap_or(&lease.session_key);
-            return (root.session_id != req.session_id).then(|| root.clone());
+            let path = if root == &key {
+                None
+            } else if lease.session_key == key || lease.raw_session_id.as_deref() == Some(parent) {
+                Some(Arc::new(SessionAncestor {
+                    session_id: lease.session_key.session_id.clone(),
+                    raw: lease.raw_session_id.clone(),
+                    parent: lease.ancestors.clone(),
+                }))
+            } else if let Some(ancestor) = lease.ancestors.as_ref().and_then(|p| p.find(parent)) {
+                // A sibling inherits only the path up from its declared parent.
+                Some(ancestor)
+            } else {
+                continue;
+            };
+            return (root.session_id != req.session_id).then(|| (root.clone(), path));
         }
         // A completed intermediate is only a link. Authority comes from the
         // root's live leases (including descendants) or actual idle seat.
-        let root = self
+        let (root, path) = self
             .session_links
             .get(&key)
             .filter(|link| link.expires_at_ms > now)
-            .map(|link| link.root.clone())
-            .unwrap_or(key);
+            .map(|link| (link.root.clone(), Some(link.path.clone())))
+            .unwrap_or((key, None));
         if root.session_id == req.session_id {
             return None;
         }
@@ -177,7 +199,7 @@ impl SchedulerEngine {
                 && lease.expires_at_ms > now
                 && (lease.session_key == root || lease.parent_session_key.as_ref() == Some(&root))
         }) {
-            return Some(root);
+            return Some((root, path));
         }
         let retained = self.session_sticks.get(&root).is_some_and(|stick| {
             let serving = stick.stand_in_node.as_ref().unwrap_or(&stick.pinned_node);
@@ -192,7 +214,7 @@ impl SchedulerEngine {
                         .is_some_and(|seat| seat.is_primary && seat.held_until_ms > now)
                 })
         });
-        retained.then_some(root)
+        retained.then_some((root, path))
     }
 
     async fn acquire_inner(

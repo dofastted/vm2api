@@ -210,7 +210,15 @@ impl SchedulerEngine {
         };
 
         // A fallback pool has its own caller namespace. Recheck before charging a child.
-        let parent_key = self.verified_parent(req, pool, now);
+        let (parent_key, ancestors) = self.verified_lineage(req, pool, now).unzip();
+        // A repeated ID must not grow a cycle of retained C -> G -> C paths.
+        let mut ancestors = ancestors.flatten();
+        if let Some(prior) = ancestors
+            .as_ref()
+            .and_then(|path| path.find(&req.session_id))
+        {
+            ancestors = prior.parent.clone();
+        }
 
         // Claim the pool-level probeOne throttle slot BEFORE taking `NodeMutable` (zero nested
         // locks). Automatically rolls back via `Drop` if node/daily reservation fails below.
@@ -591,6 +599,7 @@ impl SchedulerEngine {
             preserve_machine_home,
             session_key: session_key.clone(),
             parent_session_key: parent_key,
+            ancestors,
             daily_account_key: reserved_daily_account,
             account_key: reserved_account_key,
             reserved_at_ms: now,

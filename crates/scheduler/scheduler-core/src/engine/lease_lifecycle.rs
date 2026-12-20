@@ -143,7 +143,7 @@ impl SchedulerEngine {
             session_key: slot.session_key,
             raw_session_id: req.raw_session_id.clone(),
             session_id_source: req.session_id_source.clone(),
-            direct_parent_id: req.parent_session_id.clone(),
+            ancestors: slot.ancestors,
             parent_session_key: slot.parent_session_key,
             machine_id: req.machine_id.clone(),
             daily_account_key: slot.daily_account_key,
@@ -432,6 +432,7 @@ impl SchedulerEngine {
                     &s_key,
                     entry.raw_session_id.as_ref(),
                     entry.root_session_id.as_ref(),
+                    lease_snapshot.ancestors.clone(),
                     entry.expires_at_ms,
                 );
                 entry.hits = entry.hits.saturating_add(1);
@@ -490,6 +491,7 @@ impl SchedulerEngine {
                         .parent_session_key
                         .as_ref()
                         .map(|key| &key.session_id),
+                    lease_snapshot.ancestors.clone(),
                     now.saturating_add(sess_ttl_ms),
                 );
             }
@@ -855,6 +857,7 @@ impl SchedulerEngine {
                     &lease.session_key,
                     lease.raw_session_id.as_ref(),
                     Some(&root.session_id),
+                    lease.ancestors.clone(),
                     expires,
                 );
             } else if let Some(mut stick) = self.session_sticks.get_mut(&lease.session_key)
@@ -867,6 +870,7 @@ impl SchedulerEngine {
                     &lease.session_key,
                     stick.raw_session_id.as_ref(),
                     stick.root_session_id.as_ref(),
+                    lease.ancestors.clone(),
                     expires,
                 );
                 self.delta_ring
@@ -895,6 +899,7 @@ impl SchedulerEngine {
                     self.index_session_link(
                         &lease.session_key,
                         stick.raw_session_id.as_ref(),
+                        None,
                         None,
                         stick.expires_at_ms,
                     );

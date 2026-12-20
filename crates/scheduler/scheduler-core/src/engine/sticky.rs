@@ -20,10 +20,19 @@ impl SchedulerEngine {
         key: &ScopedSessionKey,
         raw: Option<&CompactString>,
         root: Option<&CompactString>,
+        parent: Option<std::sync::Arc<crate::lease::SessionAncestor>>,
         expires_at_ms: u64,
     ) {
+        if root.is_none() && raw.is_none_or(|id| *id == key.session_id) {
+            self.session_links.remove(key);
+            return;
+        }
         let link = super::SessionLink {
-            session_id: key.session_id.clone(),
+            path: std::sync::Arc::new(crate::lease::SessionAncestor {
+                session_id: key.session_id.clone(),
+                raw: raw.cloned(),
+                parent,
+            }),
             root: ScopedSessionKey {
                 session_id: root.unwrap_or(&key.session_id).clone(),
                 ..key.clone()
@@ -393,7 +402,7 @@ impl SchedulerEngine {
                     ..key.clone()
                 };
                 self.session_links
-                    .remove_if(&alias, |_, link| link.session_id == key.session_id);
+                    .remove_if(&alias, |_, link| link.path.session_id == key.session_id);
             }
             if reset_prior {
                 let idx = (

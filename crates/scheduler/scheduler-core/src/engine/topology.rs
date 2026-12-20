@@ -776,6 +776,7 @@ impl SchedulerEngine {
                             &key,
                             stick.raw_session_id.as_ref(),
                             stick.root_session_id.as_ref(),
+                            None,
                             stick.expires_at_ms,
                         );
                     }
