@@ -33,7 +33,7 @@ pub(crate) async fn flush_test_frames(
         // Without a database the fixture substitutes only the locked row write; the merge run
         // under the lock, ownership re-check included, is the production one.
         if let Some((mut saved, _, applied)) =
-            apply_queued_codex_event(engine, row.clone(), &frame, engine.now_ms())
+            apply_queued_codex_event(engine, row.clone(), &frame, &frame.grant, engine.now_ms())
         {
             // The revision `merge_with` stamps under the lock.
             let rev = vm2_store::repos::codex_slot_runtime::row_revision(row.as_ref()) + 1;

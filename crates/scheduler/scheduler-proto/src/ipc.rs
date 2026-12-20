@@ -578,6 +578,19 @@ pub struct CodexGrant {
     pub version: Option<u64>,
 }
 impl CodexGrant {
+    /// Only quota observations captured before a versioned slot learned its ID
+    /// can follow that binding. Administrative writes still require equality.
+    pub fn completes(&self, previous: &Self) -> bool {
+        self.version.is_some()
+            && self.version == previous.version
+            && self.account_key.starts_with("openai:")
+            && crate::codex_quota::quota_account(&previous.account_key).is_none()
+    }
+
+    pub fn accepts_quota(&self, sampled: &Self) -> bool {
+        self == sampled || self.completes(sampled)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.account_key.is_empty() && self.version.is_none()
     }

@@ -98,7 +98,11 @@ impl SchedulerEngine {
             return;
         };
         let mut st = rt.inner.lock();
-        if st.codex_grant.as_ref() != Some(grant) {
+        if !st
+            .codex_grant
+            .as_ref()
+            .is_some_and(|current| current.accepts_quota(grant))
+        {
             return;
         }
         for (i, origin) in st.quota_reading_origin.iter_mut().enumerate() {
