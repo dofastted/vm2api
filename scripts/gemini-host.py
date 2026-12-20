@@ -2766,7 +2766,9 @@ def _onboarding_account_failure(account):
             "validation_url": url,
             "appeal_url": account.get("appeal_url"),
         }
-    if state not in ("ok", "partial"):
+    if state not in ("ok", "partial") or (
+        state == "partial" and not account.get("project_id") and account.get("error_code")
+    ):
         code = account.get("error_code")
         return {
             "ok": False,
@@ -11929,7 +11931,7 @@ class Host:
             return {
                 "ok": False,
                 "error_code": "gemini_onboarding_project_missing",
-                "error_message": "Google 未返回 Code Assist 项目（onboardUser 未完成）",
+                "error_message": "Google loadCodeAssist 未返回有效的 Code Assist 项目 ID，请在官方 agy 中确认所选方案后重试初始化",
                 "_account": account,
             }
         self._write_onboarding_caches(env, profile_dir, project.strip())
