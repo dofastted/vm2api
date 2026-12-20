@@ -131,14 +131,17 @@ export function viewForPath(path: string): ViewId | null | undefined {
     : undefined
 }
 
-/** 视图 ID 统一成不带前导斜杠的裸 ID（后端历史上两种写法都下发过）。 */
-export function canonicalViewId(view: string): string {
-  return view.replace(/^\/+/, '')
+/**
+ * 视图 ID 统一成不带前导斜杠的裸 ID（后端历史上两种写法都下发过）。
+ * 不是字符串的元素（异常 `/me`）记为空串，不会匹配任何视图，也不会抛错。
+ */
+export function canonicalViewId(view: unknown): string {
+  return typeof view === 'string' ? view.replace(/^\/+/, '') : ''
 }
 
 /** Missing views list = server without panel roles (show everything). */
 export function hasPanelView(
-  views: readonly string[] | null | undefined,
+  views: readonly unknown[] | null | undefined,
   view: ViewId
 ): boolean {
   if (views == null) return true
@@ -146,7 +149,7 @@ export function hasPanelView(
 }
 
 export function canOpenPath(
-  views: readonly string[] | null | undefined,
+  views: readonly unknown[] | null | undefined,
   path: string
 ): boolean {
   const view = viewForPath(path)
@@ -164,7 +167,7 @@ const AFO_ACL_VIEWS: readonly string[] = ['gemini-audit', 'slots']
 
 /** 后端是否已认识只读客户角色（`/me` 下发了 gemini-audit 或 slots）。 */
 export function backendSupportsViewerRoles(
-  views: readonly string[] | null | undefined
+  views: readonly unknown[] | null | undefined
 ): boolean {
   return (views ?? []).some((v) => AFO_ACL_VIEWS.includes(canonicalViewId(v)))
 }
@@ -172,29 +175,38 @@ export function backendSupportsViewerRoles(
 const WRITABLE_ROLES: readonly string[] = ['admin', 'super', 'user']
 
 /**
+ * `/me` 的 `views` 字段转成去重的裸 ID 列表。`null` / 缺省返回 `undefined`（旧后端没有
+ * 角色表）；显式下发但不是数组时按空表处理；数组里不是字符串或为空的元素直接丢弃。
+ */
+function viewIdsOf(views: unknown): string[] | undefined {
+  if (views == null) return undefined
+  if (!Array.isArray(views)) return []
+  return [...new Set(views.map(canonicalViewId).filter(Boolean))]
+}
+
+/**
  * 把 `/api/panel/me` 下发的视图归一成前端守卫、侧栏共用的那一份（可重复调用，结果不变）：
- * - 视图 ID 去掉前导斜杠并去重；
+ * - 视图 ID 去掉前导斜杠并去重，非字符串元素丢弃（异常响应不能让整个 `/me` 失败）；
  * - 只读客户无论后端给没给 `views`，最多只能看 `vm` / `logs`；
- * - 老后端（`views` 不含任何新版 AFO 视图）里，有 `vm` 的 admin / super / user
- *   继续能打开账号生命周期（旧版 `/lifecycles` 跟随 `vm` 视图）；
+ * - 角色缺失或不认识（`undefined`、空串、`guest`…）一律收紧为空表，后端给了什么
+ *   `views` 都不认：身份不明时不能进任何控制台页面；
  * - admin / super / user 缺 `views` 时保持 `undefined`（没有角色表的服务端，全部放行）；
- * - 角色缺失或不认识（`undefined`、空串、`guest`…）又缺 `views` 时一律收紧为空表，
- *   不能当成「全部放行」。
+ *   显式下发但全部不合法时是空表，不能退回这个全放行分支；
+ * - 老后端（`views` 不含任何新版 AFO 视图）里，有 `vm` 的 admin / super / user
+ *   继续能打开账号生命周期（旧版 `/lifecycles` 跟随 `vm` 视图）。
  */
 export function normalizeMeViews(
-  role: string | null | undefined,
-  views: readonly string[] | null | undefined
+  role: unknown,
+  views: unknown
 ): string[] | undefined {
-  const ids =
-    views == null ? undefined : [...new Set(views.map(canonicalViewId))]
+  const ids = viewIdsOf(views)
   if (role === 'gemini_viewer' || role === 'pool_viewer') {
     if (ids == null) return [...VIEWER_MAX_VIEWS]
     return ids.filter((v) => VIEWER_MAX_VIEWS.includes(v))
   }
-  const writable = WRITABLE_ROLES.includes(role ?? '')
-  if (ids == null) return writable ? undefined : []
+  if (typeof role !== 'string' || !WRITABLE_ROLES.includes(role)) return []
+  if (ids == null) return undefined
   if (
-    writable &&
     !backendSupportsViewerRoles(ids) &&
     ids.includes('vm') &&
     !ids.includes('lifecycles')

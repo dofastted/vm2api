@@ -173,6 +173,85 @@ describe('panel route guard', () => {
     })
   })
 
+  // Round 3 P2：缺角色或未知角色带显式管理视图，也不能进管理页（守卫在 loader 之前拦下）。
+  it.each([undefined, '', 'guest'])(
+    'fails closed for role %j even with explicit admin views',
+    async (role) => {
+      for (const views of [
+        ['slots'],
+        ['slots', 'gemini-audit'],
+        ['/gemini-audit'],
+        ['overview', 'vm', 'logs', 'users'],
+      ]) {
+        const me = { user: 'x', role, views } as unknown as MeResponse
+        for (const path of [
+          '/slot-lifecycle',
+          '/gemini-audit',
+          '/Gemini-Audit',
+          '/users',
+          '/vm',
+          '/vm/one',
+        ]) {
+          const options = await redirectOf(guard(client(me), path))
+          expect(options).toMatchObject({ to: '/welcome', replace: true })
+        }
+      }
+    }
+  )
+
+  it('fails closed for a role-less /me with admin views fetched from the server', async () => {
+    const fetchMock = vi.fn(() =>
+      Promise.resolve(
+        meResponse(200, { user: 'mock', views: ['slots', 'gemini-audit'] })
+      )
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    const queryClient = client()
+    const options = await redirectOf(guard(queryClient, '/slot-lifecycle'))
+    expect(options).toMatchObject({ to: '/welcome' })
+    expect(queryClient.getQueryData(meQueryOptions().queryKey)).toEqual({
+      user: 'mock',
+      views: [],
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  // Round 3 P2：views 里混了 null 等非字符串，`/me` 不能失败，只丢掉非法元素。
+  it.each(['gemini_viewer', 'pool_viewer'] as const)(
+    '%s with views ["vm",null,"logs"] still opens /vm',
+    async (role) => {
+      const fetchMock = vi.fn(() =>
+        Promise.resolve(
+          meResponse(200, { user: 'mock', role, views: ['vm', null, 'logs'] })
+        )
+      )
+      vi.stubGlobal('fetch', fetchMock)
+      const queryClient = client()
+      await expect(guard(queryClient, '/vm')).resolves.toEqual({
+        user: 'mock',
+        role,
+        views: ['vm', 'logs'],
+      })
+      const blocked = await redirectOf(guard(queryClient, '/users'))
+      expect(blocked).toMatchObject({ to: '/vm' })
+    }
+  )
+
+  it('an all-invalid explicit view list fails closed, not unrestricted', async () => {
+    const fetchMock = vi.fn(() =>
+      Promise.resolve(
+        meResponse(200, { user: 'root', role: 'admin', views: [null, 7] })
+      )
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    const queryClient = client()
+    const options = await redirectOf(guard(queryClient, '/users'))
+    expect(options).toMatchObject({ to: '/welcome' })
+    expect(queryClient.getQueryData(meQueryOptions().queryKey)).toMatchObject({
+      views: [],
+    })
+  })
+
   // Round 2 P2-2：带前导斜杠的视图 ID 与裸 ID 同样生效。
   it('accepts slashed view IDs for viewers and legacy admins', async () => {
     const viewer = {

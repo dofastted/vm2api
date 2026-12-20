@@ -449,11 +449,33 @@ describe('/me without a known role', () => {
     }
   )
 
-  it('still honours an explicit view list for an unknown role', () => {
-    expect(normalizeMeViews('guest', ['logs'])).toEqual(['logs'])
-    // 未知角色不补「账号生命周期」，补齐只给 admin / super / user 的老后端兼容。
-    expect(normalizeMeViews('guest', ['vm'])).toEqual(['vm'])
-  })
+  // Round 3 P2：身份不明时 `/me` 给了什么视图都不认，管理视图更不能放行。
+  it.each([undefined, null, '', 'guest', 'Admin', 42])(
+    'role %j ignores even an explicit view list',
+    (role) => {
+      for (const raw of [
+        ['slots'],
+        ['/gemini-audit'],
+        ['slots', 'gemini-audit'],
+        ['overview', 'users', 'settings', 'vm', 'logs'],
+        ['logs'],
+      ]) {
+        const views = normalizeMeViews(role, raw)
+        expect(views).toEqual([])
+        expect(navGroupsFor(views)).toEqual([])
+        for (const path of [
+          '/slot-lifecycle',
+          '/gemini-audit',
+          '/users',
+          '/vm',
+          '/vm/one',
+          '/logs',
+        ]) {
+          expect(canOpenPath(views, path)).toBe(false)
+        }
+      }
+    }
+  )
 
   it('is idempotent, so the guard and the sidebar can re-apply it', () => {
     for (const [role, raw] of [
@@ -466,6 +488,49 @@ describe('/me without a known role', () => {
       const once = normalizeMeViews(role, raw)
       expect(normalizeMeViews(role, once)).toEqual(once)
     }
+  })
+})
+
+// Round 3 P2：异常 `/me` 的 views 里混了非字符串，不能让整个 `/me` 查询失败，
+// 也不能因为「全部不合法」退回旧后端缺 views 时的全放行分支。
+describe('/me views with malformed entries', () => {
+  it.each(['gemini_viewer', 'pool_viewer'] as const)(
+    '%s drops non-string entries instead of throwing',
+    (role) => {
+      const raw = ['vm', null, 'logs', 42, {}, ['vm'], undefined, '']
+      expect(() => normalizeMeViews(role, raw)).not.toThrow()
+      expect(normalizeMeViews(role, raw)).toEqual(['vm', 'logs'])
+      expect(normalizeMeViews(role, ['vm', null, 'logs'])).toEqual(
+        normalizeMeViews(role, ['vm', 'logs'])
+      )
+    }
+  )
+
+  it('keeps the valid entries for known writable roles', () => {
+    expect(normalizeMeViews('super', ['/overview', null, 'vm', 7])).toEqual(
+      normalizeMeViews('super', ['overview', 'vm'])
+    )
+  })
+
+  it.each(['admin', 'super', 'user', 'gemini_viewer', 'pool_viewer'] as const)(
+    '%s with an all-invalid explicit list gets no pages, not "unrestricted"',
+    (role) => {
+      for (const raw of [[null], [1, {}, []], [''], 'vm', 42, { vm: true }]) {
+        const views = normalizeMeViews(role, raw)
+        expect(views).toEqual([])
+        expect(canOpenPath(views, '/users')).toBe(false)
+        expect(canOpenPath(views, '/slot-lifecycle')).toBe(false)
+        expect(navGroupsFor(views)).toEqual([])
+      }
+    }
+  )
+
+  it('never throws from the view helpers on malformed lists', () => {
+    const raw = ['vm', null, 3] as unknown as string[]
+    expect(() => hasPanelView(raw, 'vm')).not.toThrow()
+    expect(hasPanelView(raw, 'vm')).toBe(true)
+    expect(canOpenPath(raw, '/logs')).toBe(false)
+    expect(backendSupportsViewerRoles([null, 'slots'])).toBe(true)
   })
 })
 

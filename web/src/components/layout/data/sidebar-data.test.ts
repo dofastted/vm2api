@@ -89,6 +89,32 @@ describe('sidebar permissions', () => {
     }
   )
 
+  // Round 3 P2：缺角色或未知角色带显式管理视图，侧栏同样一项不出。
+  it.each([undefined, null, '', 'guest'])(
+    'shows nothing for role %j even with explicit admin views',
+    (role) => {
+      for (const views of [
+        ['slots'],
+        ['/gemini-audit'],
+        ['slots', 'gemini-audit', 'users', 'overview'],
+      ]) {
+        expect(visibleNavGroups({ role, views })).toEqual([])
+      }
+    }
+  )
+
+  it('drops non-string view entries instead of throwing', () => {
+    const me = {
+      role: 'pool_viewer',
+      views: ['vm', null, 'logs'] as unknown as string[],
+    }
+    const urls = visibleNavGroups(me).flatMap((g) => g.items.map((i) => i.url))
+    expect(urls).toEqual(['/logs', '/vm'])
+    expect(
+      visibleNavGroups({ role: 'admin', views: [null] as unknown as string[] })
+    ).toEqual([])
+  })
+
   it('normalizes slashed view IDs before filtering the sidebar', () => {
     const urls = visibleNavGroups({
       role: 'pool_viewer',
