@@ -799,22 +799,21 @@ impl SchedulerEngine {
                             }
                         }
                     }
-                } else if let Some(mid) = q.machine_id.as_deref().filter(|m| !m.is_empty()) {
-                    let scope_key = CompactString::from(format!("machine:{mid}"));
-                    self.bump_reset_watermark(&scope_key, max_removed_gen, now, &mut bumped);
-                } else if let Some(nk) = q.node_key.as_ref().filter(|n| !n.is_empty()) {
-                    let scope_key = CompactString::from(format!("node:{nk}"));
-                    self.bump_reset_watermark(&scope_key, max_removed_gen, now, &mut bumped);
-                } else if let Some(pid) = q.pool_id.as_ref().filter(|p| !p.is_empty()) {
-                    let scope_key = CompactString::from(format!("pool:{pid}"));
-                    self.bump_reset_watermark(&scope_key, max_removed_gen, now, &mut bumped);
-                } else if q.model_family.is_none() {
-                    self.bump_reset_watermark(
-                        &CompactString::const_new("all"),
-                        max_removed_gen,
-                        now,
-                        &mut bumped,
-                    );
+                } else if q.session_id.is_none() && q.model_family.is_none() {
+                    // A broad reset also fences in-flight leases on an empty target.
+                    // Intersections are covered only by the exact pins removed above.
+                    let scope = match (&q.pool_id, &q.node_key, &q.machine_id) {
+                        (None, None, None) => Some(CompactString::const_new("all")),
+                        (Some(p), None, None) if !p.is_empty() => Some(format!("pool:{p}").into()),
+                        (None, Some(n), None) if !n.is_empty() => Some(format!("node:{n}").into()),
+                        (None, None, Some(m)) if !m.is_empty() => {
+                            Some(format!("machine:{m}").into())
+                        }
+                        _ => None,
+                    };
+                    if let Some(scope) = scope {
+                        self.bump_reset_watermark(&scope, max_removed_gen, now, &mut bumped);
+                    }
                 }
                 if !bumped.is_empty() {
                     self.prune_reset_watermarks(now);

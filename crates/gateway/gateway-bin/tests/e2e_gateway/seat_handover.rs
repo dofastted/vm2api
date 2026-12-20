@@ -162,7 +162,7 @@ async fn admission_on_a(
 ) -> ([u32; 4], u16, [u32; 4]) {
     let counts = || {
         let nodes = seat_counts(engine);
-        assert_eq!(nodes[1], [0; 4]);
+        assert!(nodes[1..].iter().all(|node| *node == [0; 4]));
         nodes[0]
     };
     let before = counts();
@@ -655,8 +655,8 @@ impl Gateway {
     }
 }
 
-fn two_pool_topology(codex: bool) -> Value {
-    let mut req = seat_topology(codex, 4, true, &[]);
+fn two_pool_topology(codex: bool, two_nodes: bool) -> Value {
+    let mut req = seat_topology(codex, 4, two_nodes, &[]);
     let pools = req["config_snapshot"]["pools"].as_array_mut().unwrap();
     let mut q = pools[0].clone();
     q["id"] = json!("q");
@@ -664,8 +664,161 @@ fn two_pool_topology(codex: bool) -> Value {
     req
 }
 
+fn in_q(codex: bool, id: &str) -> AcquireRequest {
+    let mut req = seat_request(codex, id);
+    req.origin_pool_id = "q".into();
+    req.api_key_scope.api_key_id = "B".into();
+    req.api_key_scope.allowed_pool_ids = vec!["q".into()];
+    req
+}
+
+#[tokio::test]
+async fn pool_filtered_node_delete_preserves_other_pool_in_pg() {
+    const T: u64 = 1_800_000_000_000;
+    let mut failures = Vec::new();
+    for codex in [false, true] {
+        for record_reset in [true, false] {
+            for hit in [true, false] {
+                let Some(pg) = TestPg::open("seat_pool").await else {
+                    return;
+                };
+                super::fixtures::pg::seed_e2e_pg(&pg.pool, "fake-seat", "http://127.0.0.1:1").await;
+                let store =
+                    SchedulerPersistenceStore::new(StoreDatabase::Postgres(pg.pool.clone()));
+                let new_engine = || {
+                    let engine = SchedulerEngine::with_clock(
+                        EngineOptions::default(),
+                        Arc::new(ManualClock::new(T)),
+                    );
+                    let req = two_pool_topology(codex, false);
+                    assert!(
+                        engine
+                            .bootstrap(serde_json::from_value(req).unwrap())
+                            .bootstrapped
+                    );
+                    engine
+                };
+                let engine = new_engine();
+                successful_parent(&engine, codex, "first").await;
+                if hit {
+                    let second = engine.acquire(in_q(codex, "second")).await.unwrap();
+                    finish_parent(&engine, second.lease_id);
+                }
+                assert_eq!(flush(&engine, &store).await, 1 + usize::from(hit));
+                assert_eq!(seat_counts(&engine), [[0, 1 + u32::from(hit), 0, 0]]);
+                let deleted = engine.delete_sticky(&StickyQuery {
+                    pool_id: Some(if hit { "p" } else { "q" }.into()),
+                    node_key: Some(if codex { "codex_vm:A" } else { "claude_vm:A" }.into()),
+                    record_reset: Some(record_reset),
+                    ..Default::default()
+                });
+                assert_eq!(deleted.deleted, usize::from(hit));
+                flush(&engine, &store).await;
+                assert_eq!(engine.health().dirty_deltas, 0);
+                let rows = store.load_active_sticky_bindings(T).await.unwrap();
+                assert_eq!(rows.len(), 1);
+                let survivor = |id| {
+                    if hit {
+                        in_q(codex, id)
+                    } else {
+                        seat_request(codex, id)
+                    }
+                };
+                let probe = survivor("hot");
+                assert_eq!(rows[0].pool_id, probe.origin_pool_id);
+                assert_eq!(rows[0].api_key_id, probe.api_key_scope.api_key_id);
+                assert_eq!(rows[0].generation, 1);
+                let hot = admission_on_a(&engine, probe).await;
+                let cold = new_engine();
+                gateway_bin::hydrate_scheduler_state_from_store(&cold, &store, "seat-test")
+                    .await
+                    .unwrap();
+                let restored = admission_on_a(&cold, survivor("cold")).await;
+                let resets = store.load_reset_watermarks(T).await.unwrap();
+                if hot != DENIED
+                    || restored != DENIED
+                    || resets.len() != usize::from(hit && record_reset)
+                    || resets.iter().any(|wm| !wm.scope_key.starts_with("seat:"))
+                {
+                    failures.push((codex, record_reset, hit, hot, restored, resets));
+                }
+                pg.cleanup().await;
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[tokio::test]
+async fn pure_node_reset_flushes_before_inflight_first_commit() {
+    for codex in [false, true] {
+        let Some(pg) = TestPg::open("seat_empty_node").await else {
+            return;
+        };
+        super::fixtures::pg::seed_e2e_pg(&pg.pool, "fake-seat", "http://127.0.0.1:1").await;
+        let store = SchedulerPersistenceStore::new(StoreDatabase::Postgres(pg.pool.clone()));
+        let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+        let engine = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
+        bootstrap_seats(&engine, codex, 4, true, &[]);
+        let first = engine
+            .acquire(pinned(codex, "first", "A", "B"))
+            .await
+            .unwrap();
+        assert_eq!(first.sticky_generation, 1);
+        let node = first.selected_node.node_key;
+        let deleted = engine.delete_sticky(&StickyQuery {
+            node_key: Some(node.clone()),
+            ..Default::default()
+        });
+        assert_eq!(deleted.deleted, 0);
+        assert_eq!(flush(&engine, &store).await, 1);
+        let resets = store
+            .load_reset_watermarks(clock.current_ms())
+            .await
+            .unwrap();
+        assert_eq!(resets.len(), 1);
+        assert_eq!(resets[0].scope_key, format!("node:{node}"));
+        assert_eq!(resets[0].reset_generation, 1);
+        finish_parent(&engine, first.lease_id);
+        assert_eq!(flush(&engine, &store).await, 1);
+        assert_eq!(
+            store.load_active_sticky_bindings(0).await.unwrap()[0].generation,
+            2
+        );
+        let cold = restore_seats(&store, clock, codex).await;
+        assert_eq!(
+            admission_on_a(&engine, pinned(codex, "hot", "A", "B")).await,
+            DENIED
+        );
+        assert_eq!(
+            admission_on_a(&cold, pinned(codex, "cold", "A", "B")).await,
+            DENIED
+        );
+        pg.cleanup().await;
+    }
+}
+
+#[derive(Debug)]
+enum BeforePromotion {
+    FaultOnB,
+    DeleteQ { record_reset: bool },
+    ParentOnly,
+}
+
 #[tokio::test]
 async fn uncommitted_529_on_b_preserves_a_through_gateway_promotion() {
+    check_promotion(BeforePromotion::FaultOnB).await;
+}
+
+#[tokio::test]
+async fn pool_filtered_node_delete_preserves_p_through_gateway_promotion() {
+    check_promotion(BeforePromotion::ParentOnly).await;
+    for record_reset in [false, true] {
+        check_promotion(BeforePromotion::DeleteQ { record_reset }).await;
+    }
+}
+
+async fn check_promotion(action: BeforePromotion) {
     let Some(pg) = TestPg::open("seat_promote").await else {
         return;
     };
@@ -674,7 +827,7 @@ async fn uncommitted_529_on_b_preserves_a_through_gateway_promotion() {
     let store = SchedulerPersistenceStore::new(StoreDatabase::Postgres(pg.pool.clone()));
     let mut leader = Gateway::start(&tmp, &pg, "leader").await;
     let mut standby = Gateway::start(&tmp, &pg, "standby").await;
-    let mut topology = two_pool_topology(false);
+    let mut topology = two_pool_topology(false, true);
     leader.call("bootstrap", topology.clone()).await;
     topology["role"] = json!("standby");
     standby.call("bootstrap", topology).await;
@@ -685,14 +838,34 @@ async fn uncommitted_529_on_b_preserves_a_through_gateway_promotion() {
     let saved = store.load_active_sticky_bindings(0).await.unwrap();
     assert_eq!(saved.len(), 1);
     assert_eq!((saved[0].node_id.as_str(), saved[0].generation), ("A", 1));
-    let lease = leader
-        .call("schedule/acquire", json!(pinned(false, "fault", "A", "A")))
-        .await;
-    let fault = uncommitted_529(serde_json::from_value(lease["lease_id"].clone()).unwrap());
-    assert_eq!(
-        leader.call("schedule/release", json!(fault)).await["released"],
-        true
-    );
+    match action {
+        BeforePromotion::FaultOnB => {
+            let lease = leader
+                .call("schedule/acquire", json!(pinned(false, "fault", "A", "A")))
+                .await;
+            let fault = uncommitted_529(serde_json::from_value(lease["lease_id"].clone()).unwrap());
+            assert_eq!(
+                leader.call("schedule/release", json!(fault)).await["released"],
+                true
+            );
+        }
+        BeforePromotion::DeleteQ { record_reset } => {
+            let mut second = in_q(false, "second");
+            second.exclude_nodes.push("claude_vm:B".into());
+            leader.publish_request(second).await;
+            tokio::time::sleep(Duration::from_millis(1350)).await;
+            assert_eq!(store.load_active_sticky_bindings(0).await.unwrap().len(), 2);
+            assert_eq!(leader.counts().await, [0, 2, 0, 0]);
+            let deleted = leader
+                .call(
+                    "sticky",
+                    json!({"pool_id":"q","node_key":"claude_vm:A","record_reset":record_reset}),
+                )
+                .await;
+            assert_eq!(deleted["deleted"], 1);
+        }
+        BeforePromotion::ParentOnly => {}
+    }
     tokio::time::sleep(Duration::from_millis(1350)).await;
     assert_eq!(
         json!(store.load_active_sticky_bindings(0).await.unwrap()),
@@ -709,7 +882,7 @@ async fn uncommitted_529_on_b_preserves_a_through_gateway_promotion() {
         hot,
         ([0, 1, 0, 0], StatusCode::SERVICE_UNAVAILABLE, [0, 1, 0, 0])
     );
-    assert_eq!(promoted, hot);
+    assert_eq!(promoted, hot, "{action:?}");
 }
 
 #[tokio::test]
