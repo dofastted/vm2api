@@ -572,15 +572,30 @@ impl CodexSlotRuntimeRepo {
         let mut c = self.store.db().write().await?;
         let tx = c.transaction().await?;
         // claim holds both the advisory and revision locks even on mismatch.
-        let accepted = claim_codex_grant(&tx, id, grant).await?
-            || tx
-                .execute(
-                    "UPDATE codex_slot_revision SET grant_account=$3 WHERE vm_id=$1
+        if claim_codex_grant(&tx, id, grant).await? {
+            tx.commit().await?;
+            return Ok(true);
+        }
+        let accepted = tx
+            .execute(
+                "UPDATE codex_slot_revision SET grant_account=$3 WHERE vm_id=$1
              AND grant_version=$2::text::numeric AND grant_account IS NULL",
-                    &[&id, &version.to_string(), &grant.account_key.as_str()],
-                )
-                .await?
-                == 1;
+                &[&id, &version.to_string(), &grant.account_key.as_str()],
+            )
+            .await?
+            == 1;
+        if accepted {
+            // Windows accumulated before identity discovery belong to this same
+            // generation. Tag them before a partial frame merges into the row.
+            tx.execute(
+                "UPDATE codex_slot_runtime SET extra_json=jsonb_set(extra_json::jsonb,
+                '{codex_quota_account}',to_jsonb($3::text))::text WHERE vm_id=$1
+                AND extra_json::jsonb->>'codex_grant_version'=$2
+                AND extra_json::jsonb->>'codex_quota_account' IS NULL",
+                &[&id, &version.to_string(), &grant.account_key.as_str()],
+            )
+            .await?;
+        }
         tx.commit().await?;
         Ok(accepted)
     }
