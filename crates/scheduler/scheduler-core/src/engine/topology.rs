@@ -779,7 +779,13 @@ impl SchedulerEngine {
             }
             let rt = self.get_or_ensure_node_state(&p.node_key);
             let mut st = rt.inner.lock();
-            if p.node_type == NodeType::CodexVm && st.codex_grant.as_ref() != Some(&p.codex_grant) {
+            if p.node_type == NodeType::CodexVm
+                && st
+                    .codex_grant
+                    .as_ref()
+                    .and_then(|owner| owner.resolve(&p.node_key, &p.codex_grant))
+                    .is_none()
+            {
                 continue;
             }
             if p.permanent {
@@ -1129,7 +1135,9 @@ impl SchedulerEngine {
                 |state| match ingress {
                     TelemetryIngress::Codex(expected) => {
                         let current = snap.codex_grant(&upd.node_key);
-                        current.as_ref().is_some_and(|g| g.accepts_quota(expected))
+                        current
+                            .as_ref()
+                            .is_some_and(|g| g.resolve(&upd.node_key, expected).is_some())
                             && state.codex_grant == current
                             && self.config.load().codex_grant(&upd.node_key) == current
                     }

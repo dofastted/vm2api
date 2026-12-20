@@ -6,7 +6,7 @@ use vm2_schedcfg::codex::quota_grant;
 #[path = "round13_panel.rs"]
 mod panel;
 
-async fn persistence(pg: &vm2_store::Store) -> gateway_store::SchedulerPersistenceStore {
+pub(super) async fn persistence(pg: &vm2_store::Store) -> gateway_store::SchedulerPersistenceStore {
     // The auxiliary slot can follow a prior model segment with a known owner.
     // These upgrade inputs start with no runtime evidence or revision.
     let _ = pg
@@ -18,7 +18,7 @@ async fn persistence(pg: &vm2_store::Store) -> gateway_store::SchedulerPersisten
     round11::persistence(pg).await
 }
 
-async fn can_acquire(engine: &SchedulerEngine) -> bool {
+pub(super) async fn can_acquire(engine: &SchedulerEngine) -> bool {
     let id = format!("fake-check-{}", uuid::Uuid::new_v4());
     let request = serde_json::from_value(json!({
         "request_id":id, "origin_pool_id":"__virtual_codex__",
@@ -180,7 +180,7 @@ async fn legacy(pg: &vm2_store::Store, p: bool, h: bool) {
     }
 }
 
-async fn restore(
+pub(super) async fn restore(
     store: &gateway_store::SchedulerPersistenceStore,
     vm: &Value,
     now: u64,
@@ -213,7 +213,7 @@ async fn restore(
     engine
 }
 
-async fn check_guard(engine: &SchedulerEngine, p: bool, h: bool) {
+pub(super) async fn check_guard(engine: &SchedulerEngine, p: bool, h: bool) {
     let node = live_node(engine);
     assert_eq!(
         (

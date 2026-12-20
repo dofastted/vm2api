@@ -2067,11 +2067,7 @@ fn current_codex_frame(
     let snapshot = engine.config_snapshot();
     let key = format!("codex_vm:{}", ev.vm_id);
     let current = snapshot.codex_grant(&key)?;
-    (current.accepts_quota(&ev.grant)
-        || (current.version == ev.grant.version
-            && passive_account(ev).is_none()
-            && scheduler_proto::codex_quota::quota_account(&current.account_key).is_none()))
-    .then_some(current)
+    current.resolve(&ev.vm_id, &ev.grant)
 }
 
 fn queue_codex_event(
@@ -2085,7 +2081,7 @@ fn queue_codex_event(
     ev.grant = current;
     // The new owner wins even on a millisecond tie with the previous owner's queued frame.
     if let Some(held) = pending.get_mut(ev.vm_id.as_str())
-        && ev.grant.accepts_quota(&held.grant)
+        && ev.grant.resolve(&ev.vm_id, &held.grant).is_some()
     {
         // Bind before building the held patch. Otherwise the merge sees a
         // different owner and discards windows absent from this partial frame.
@@ -2109,9 +2105,7 @@ pub(crate) fn apply_queued_codex_event(
 )> {
     // Ownership may change while the batch waits for the PG lock.
     let current = current_codex_frame(engine, ev)?;
-    if !owner.accepts_quota(&current) {
-        return None;
-    }
+    owner.resolve(&ev.vm_id, &current)?;
     let mut resolved;
     let ev = if owner != &ev.grant {
         resolved = ev.clone();

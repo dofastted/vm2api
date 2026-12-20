@@ -575,7 +575,7 @@ impl FailoverRunner {
             || !engine
                 .config_snapshot()
                 .codex_grant(&node_key)
-                .is_some_and(|g| g.accepts_quota(grant))
+                .is_some_and(|g| g.resolve(vm_id, grant).is_some())
         {
             return None;
         }
@@ -648,7 +648,7 @@ impl FailoverRunner {
                     || !engine
                         .config_snapshot()
                         .codex_grant(&node_key)
-                        .is_some_and(|g| g.accepts_quota(&grant))
+                        .is_some_and(|g| g.resolve(&vm_id, &grant).is_some())
                 {
                     return;
                 }

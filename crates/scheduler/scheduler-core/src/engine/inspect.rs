@@ -45,9 +45,10 @@ impl SchedulerEngine {
             return Default::default();
         };
         let st = rt.inner.lock();
-        if st.codex_grant.as_ref() != Some(grant)
-            || st.quota_sample_account.as_ref() != Some(&grant.account_key)
-        {
+        let Some(owner) = st.codex_grant.as_ref().and_then(|g| g.resolve(key, grant)) else {
+            return Default::default();
+        };
+        if st.quota_sample_account.as_ref() != Some(&owner.account_key) {
             return Default::default();
         }
         let resets = [st.quota_reset_5h_at_ms, st.quota_reset_7d_at_ms];
@@ -101,7 +102,7 @@ impl SchedulerEngine {
         if !st
             .codex_grant
             .as_ref()
-            .is_some_and(|current| current.accepts_quota(grant))
+            .is_some_and(|current| current.resolve(node_key, grant).is_some())
         {
             return;
         }

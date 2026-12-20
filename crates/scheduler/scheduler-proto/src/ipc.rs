@@ -596,8 +596,24 @@ impl CodexGrant {
             && crate::codex_quota::quota_account(&previous.account_key).is_none()
     }
 
-    pub fn accepts_quota(&self, sampled: &Self) -> bool {
-        self == sampled || self.completes(sampled)
+    /// Resolve evidence against the confirmed owner of this slot. Only a
+    /// versioned binding proves that an anonymous observation belongs to a
+    /// known account. Never infer a binding in the opposite direction.
+    pub fn resolve(&self, slot: &str, sampled: &Self) -> Option<Self> {
+        if self.version != sampled.version {
+            return None;
+        }
+        let id = slot.strip_prefix("codex_vm:").unwrap_or(slot);
+        let owner = self.clone().for_slot(id);
+        if owner == *sampled {
+            return Some(owner);
+        }
+        let anonymous = sampled.account_key.is_empty()
+            || sampled.account_key.strip_prefix("codex_vm:") == Some(id);
+        (anonymous
+            && (owner.account_key.strip_prefix("codex_vm:") == Some(id)
+                || owner.completes(sampled)))
+        .then_some(owner)
     }
 
     pub fn is_empty(&self) -> bool {
