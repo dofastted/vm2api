@@ -27,9 +27,11 @@ use serde_json::{Map, Value, json};
 use std::collections::{BTreeSet, HashMap};
 use std::io::Write as _;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::Semaphore;
+use tokio::time::{Instant, timeout_at};
 use tower::ServiceExt as _;
 use vm2_crag::artifacts::sha256_hex;
 use vm2_hostports::stores::AfoBackendModeStore;
@@ -43,15 +45,15 @@ use vm2_panel::handlers::keyscope::{
     TierPolicy, key_tier_policy_from_record, normalize_group_type, normalize_key_category,
     normalize_owner_id, normalize_permission_tier, parse_allowed_vms,
 };
-use vm2_panel::response::negotiate_encoding;
+use vm2_panel::response::negotiate_encoding_with_identity;
 use vm2_store::Store as Vm2Store;
 
 const MAX_JSON_BODY: usize = 2 * 1024 * 1024;
 const LAST_USED_TOUCH_INTERVAL_MS: i64 = 60_000;
 const READ_CACHE_FRESH_MS: i64 = 10_000;
 const READ_CACHE_STALE_MS: i64 = 120_000;
-/// How long one integration list caller waits on the shared build before it is answered from
-/// the last copy (or a 504): under AFO's 30 s client timeout, so a slow build never leaves
+/// One budget from dispatch through authentication, loading, projection and compression.
+/// Stay under AFO's 30 s client timeout, so a slow build never leaves
 /// requests parked behind the proxy (HAProxy keeps the backend request when the client leaves).
 const READ_CACHE_WAIT_MS: u64 = 25_000;
 /// How long one shared list build may run: past it the delegated panel request is dropped and
@@ -1721,52 +1723,132 @@ type ListAnswer = (StatusCode, Arc<Value>);
 /// The one shared build of a key (`inflight` of Node's `rebuild`).
 type ListLoad = futures_util::future::Shared<futures_util::future::BoxFuture<'static, ListAnswer>>;
 
-/// Keep the blocking task's handle in the cache. Dropping even the last waiter must not let
-/// another request submit the same work while the original job is queued or running.
-type WireJob<T> = futures_util::future::Shared<futures_util::future::BoxFuture<'static, Option<T>>>;
-static WIRE_JOBS: tokio::sync::Semaphore =
-    tokio::sync::Semaphore::const_new(READ_CACHE_MAX_INFLIGHT);
+struct WirePool {
+    active: Arc<Semaphore>,
+    outstanding: Arc<Semaphore>,
+}
+
+impl WirePool {
+    fn new() -> Self {
+        Self {
+            active: Arc::new(Semaphore::new(READ_CACHE_MAX_INFLIGHT)),
+            // Bound detached initializers before spawning, including one wave waiting for CPU.
+            outstanding: Arc::new(Semaphore::new(2 * READ_CACHE_MAX_INFLIGHT)),
+        }
+    }
+
+    fn start<T: Send + 'static, F: FnOnce() -> T + Send + 'static>(
+        &self,
+        deadline: Instant,
+        build: F,
+    ) -> Result<impl Future<Output = Result<T, WireError>> + Send + use<T, F>, WireError> {
+        if Instant::now() >= deadline {
+            return Err(WireError::Timeout);
+        }
+        let admission = self
+            .outstanding
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| WireError::Busy)?;
+        let active = self.active.clone();
+        Ok(async move {
+            let permit = timeout_at(deadline, active.acquire_owned())
+                .await
+                .map_err(|_| WireError::Timeout)?
+                .map_err(|_| WireError::Failed)?;
+            if Instant::now() >= deadline {
+                return Err(WireError::Timeout);
+            }
+            tokio::task::spawn_blocking(move || {
+                let _permits = (admission, permit);
+                build()
+            })
+            .await
+            .map_err(|_| WireError::Failed)
+        })
+    }
+}
+
+static WIRE_POOL: LazyLock<WirePool> = LazyLock::new(WirePool::new);
+
+#[derive(Clone, Copy)]
+struct ListBudget<'a> {
+    deadline: Instant,
+    pool: &'a WirePool,
+}
+
+impl<'a> ListBudget<'a> {
+    fn new(pool: &'a WirePool) -> Self {
+        Self {
+            deadline: Instant::now() + std::time::Duration::from_millis(READ_CACHE_WAIT_MS),
+            pool,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum WireError {
+    Busy,
+    Timeout,
+    Failed,
+}
+
+type WireJob<T> =
+    futures_util::future::Shared<futures_util::future::BoxFuture<'static, Result<T, WireError>>>;
 
 struct WireCell<T> {
-    job: Mutex<Option<WireJob<T>>>,
+    job: Arc<Mutex<Option<WireJob<T>>>>,
 }
 
 impl<T> Default for WireCell<T> {
     fn default() -> Self {
         Self {
-            job: Mutex::new(None),
+            job: Arc::default(),
         }
     }
 }
 
 impl<T: Clone + Send + Sync + 'static> WireCell<T> {
-    async fn get_or_build(&self, build: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    async fn get_or_build(
+        &self,
+        budget: ListBudget<'_>,
+        build: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, WireError> {
         use futures_util::FutureExt as _;
-        let existing = self.job.lock().clone();
-        let job = match existing {
-            Some(job) => job,
-            None => {
-                let permit = WIRE_JOBS.acquire().await.ok()?;
-                self.job
-                    .lock()
-                    .get_or_insert_with(|| {
-                        let task = tokio::task::spawn_blocking(move || {
-                            let _permit = permit;
-                            build()
-                        });
-                        task.map(Result::ok).boxed().shared()
-                    })
-                    .clone()
+        let deadline = budget.deadline;
+        let job = {
+            let mut slot = self.job.lock();
+            if let Some(job) = slot.as_ref() {
+                job.clone()
+            } else {
+                let init = budget.pool.start(deadline, build)?;
+                let registration = Arc::downgrade(&self.job);
+                // Only this task queues for execution. Every caller, including the first,
+                // waits on the same result with its own remaining request time.
+                let task = tokio::spawn(async move {
+                    let result = init.await;
+                    // Clear failures even if the last waiter already disconnected.
+                    if result.is_err()
+                        && let Some(slot) = registration.upgrade()
+                    {
+                        slot.lock().take();
+                    }
+                    result
+                });
+                let job = task
+                    .map(|r| r.unwrap_or(Err(WireError::Failed)))
+                    .boxed()
+                    .shared();
+                *slot = Some(job.clone());
+                job
             }
         };
-        let result = job.clone().await;
-        if result.is_none() {
-            let mut slot = self.job.lock();
-            if slot.as_ref().is_some_and(|current| current.ptr_eq(&job)) {
-                *slot = None;
-            }
+        if Instant::now() >= deadline {
+            return job.now_or_never().unwrap_or(Err(WireError::Timeout));
         }
-        result
+        timeout_at(deadline, job)
+            .await
+            .map_err(|_| WireError::Timeout)?
     }
 }
 
@@ -1798,35 +1880,42 @@ impl ListVariant {
         }
     }
 
-    /// [`Self::build`] on the blocking pool (`None` only when that job died).
-    async fn build_blocking(body: Arc<Value>, fields: Vec<String>) -> Option<Arc<Self>> {
-        let permit = WIRE_JOBS.acquire().await.ok()?;
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
+    /// A private result needs no detached initializer. Cancellation can release its queue slot
+    /// immediately, but a submitted blocking job still owns both permits until exit.
+    async fn build_blocking(
+        body: Arc<Value>,
+        fields: Vec<String>,
+        budget: ListBudget<'_>,
+    ) -> Result<Arc<Self>, WireError> {
+        let init = budget.pool.start(budget.deadline, move || {
             Arc::new(Self::build(&body, &fields))
-        })
-        .await
-        .ok()
+        })?;
+        timeout_at(budget.deadline, init)
+            .await
+            .map_err(|_| WireError::Timeout)?
     }
 
-    /// The body compressed with `enc` (`None` = not smaller / failed): compressed once per
+    /// The body compressed with `enc` (`None` = failed): compressed once per
     /// encoding on the blocking pool, however many callers ask at once.
-    async fn encoded(&self, enc: &'static str) -> Option<Bytes> {
+    async fn encoded(
+        &self,
+        enc: &'static str,
+        budget: ListBudget<'_>,
+    ) -> Result<Option<Bytes>, WireError> {
         let cell = match enc {
             "br" => &self.br,
             "gzip" => &self.gzip,
-            _ => return None,
+            _ => return Ok(None),
         };
         let raw = self.raw.clone();
         #[cfg(test)]
         let compressions = self.compressions.clone();
-        cell.get_or_build(move || {
+        cell.get_or_build(budget, move || {
             #[cfg(test)]
             compressions.fetch_add(1, Ordering::SeqCst);
             compress_body(&raw, enc)
         })
         .await
-        .flatten()
     }
 }
 
@@ -1847,7 +1936,7 @@ fn compress_body(payload: &[u8], enc: &str) -> Option<Bytes> {
         }
         _ => return None,
     };
-    (!out.is_empty() && out.len() < payload.len()).then(|| Bytes::from(out))
+    (!out.is_empty()).then(|| Bytes::from(out))
 }
 
 /// The item keys of a list body (`None` = no list array, so `?fields=` leaves it whole).
@@ -1930,13 +2019,21 @@ impl VariantTable {
     }
 
     /// The shared job of variant `key`, registered (and the variant count bounded) if missing.
-    fn slot(&self, key: &str) -> VariantSlot {
+    fn slot(&self, key: &str, budget: ListBudget<'_>) -> Result<VariantSlot, WireError> {
         let mut set = self.set.lock();
         set.clock += 1;
         let clock = set.clock;
         if let Some(rec) = set.recs.get_mut(key) {
             rec.used = clock;
-            return Arc::clone(&rec.slot);
+            return Ok(Arc::clone(&rec.slot));
+        }
+        if Instant::now() >= budget.deadline {
+            return Err(WireError::Timeout);
+        }
+        if budget.pool.outstanding.available_permits() == 0
+            || (set.recs.len() >= READ_CACHE_MAX_VARIANTS && !self.evict_lru(&mut set, key))
+        {
+            return Err(WireError::Busy);
         }
         let slot = VariantSlot::default();
         set.recs.insert(
@@ -1947,15 +2044,15 @@ impl VariantTable {
                 used: clock,
             },
         );
-        while set.recs.len() > READ_CACHE_MAX_VARIANTS && self.evict_lru(&mut set, key) {}
-        slot
+        Ok(slot)
     }
 
     fn evict_lru(&self, set: &mut VariantSet, keep: &str) -> bool {
         let Some(victim) = set
             .recs
             .iter()
-            .filter(|(k, _)| k.as_str() != keep)
+            // Evicting a pending projection would let the next reader submit it twice.
+            .filter(|(k, r)| k.as_str() != keep && Arc::strong_count(&r.slot) == 1)
             .min_by_key(|(_, r)| r.used)
             .map(|(k, _)| k.clone())
         else {
@@ -1987,6 +2084,10 @@ impl VariantTable {
             || self.total.load(Ordering::Relaxed) + bytes > READ_CACHE_MAX_TOTAL_BYTES)
             && self.evict_lru(&mut set, key)
         {}
+        if set.bytes + bytes > READ_CACHE_MAX_ENTRY_BYTES {
+            set.recs.remove(key);
+            return;
+        }
         let fits = self
             .total
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
@@ -2017,16 +2118,19 @@ struct CachedListEntry {
 }
 
 impl CachedListEntry {
-    /// The wire variant for `requested` fields: built once however many callers ask at once
-    /// (`None` only when the blocking build job died; the next caller builds it again).
-    async fn variant(&self, requested: &[String]) -> Option<Arc<ListVariant>> {
+    /// The wire variant for `requested` fields, shared by all readers of this entry.
+    async fn variant(
+        &self,
+        requested: &[String],
+        budget: ListBudget<'_>,
+    ) -> Result<Arc<ListVariant>, WireError> {
         let table = &self.variants;
         let known = table.fields.get_or_init(|| list_item_fields(&self.body));
         let fields = canonical_fields(requested, known.as_ref());
         let key = fields.join(",");
-        let slot = table.slot(&key);
+        let slot = table.slot(&key, budget)?;
         let (table, body, registered) = (table.clone(), self.body.clone(), slot.clone());
-        slot.get_or_build(move || {
+        slot.get_or_build(budget, move || {
             #[cfg(test)]
             table.builds.fetch_add(1, Ordering::SeqCst);
             let variant = Arc::new(ListVariant::build(&body, &fields));
@@ -2792,6 +2896,25 @@ impl IntegrationRuntime {
 
     /// Dispatch an `/api/integration/*` request end-to-end.
     pub async fn dispatch(&self, req: Request<Body>) -> Response {
+        let budget = ListBudget::new(&WIRE_POOL);
+        let route = match_integration_route(req.method(), req.uri().path());
+        if req.method() == HttpMethod::GET
+            && matches!(&route, Some(MatchedRoute::Delegate {panel_path, ..}) if CACHED_LIST_PATHS.contains(&panel_path.as_str()))
+        {
+            let headers = req.headers().clone();
+            return timeout_at(budget.deadline, self.dispatch_inner(req, route, budget))
+                .await
+                .unwrap_or_else(|_| self.wire_error(WireError::Timeout, &headers));
+        }
+        self.dispatch_inner(req, route, budget).await
+    }
+
+    async fn dispatch_inner(
+        &self,
+        req: Request<Body>,
+        route: Option<MatchedRoute>,
+        budget: ListBudget<'_>,
+    ) -> Response {
         let method = req.method().clone();
         let path = req.uri().path().to_owned();
         let query = req.uri().query().map(str::to_owned);
@@ -2842,7 +2965,7 @@ impl IntegrationRuntime {
         };
 
         // 2. Strict allowlist matching
-        let Some(route) = match_integration_route(&method, &path) else {
+        let Some(route) = route else {
             return err_response(
                 StatusCode::NOT_FOUND,
                 "not_found",
@@ -2921,6 +3044,7 @@ impl IntegrationRuntime {
                             projector,
                             unwrap_item,
                             &req_headers,
+                            budget,
                         )
                         .await;
                 }
@@ -3085,6 +3209,7 @@ impl IntegrationRuntime {
                             &req_headers,
                             Some("bypass"),
                             None,
+                            budget,
                         )
                         .await;
                 }
@@ -3104,6 +3229,7 @@ impl IntegrationRuntime {
         projector: Option<ResponseProjector>,
         unwrap_item: bool,
         req_headers: &HeaderMap,
+        budget: ListBudget<'_>,
     ) -> Response {
         let key = cache_key_for(panel_path, query);
         let force = query_param(query, "refresh") == Some("1".to_owned());
@@ -3135,8 +3261,6 @@ impl IntegrationRuntime {
                 });
             fut
         };
-        let wait = std::time::Duration::from_millis(READ_CACHE_WAIT_MS);
-
         if let (Some(hit), Some(age)) = (&existing, age_ms)
             && !force
             && age < READ_CACHE_STALE_MS
@@ -3149,12 +3273,12 @@ impl IntegrationRuntime {
                 "stale"
             };
             return self
-                .render_list_entry(hit, query, req_headers, label, Some(age))
+                .render_list_entry(hit, query, req_headers, label, Some(age), budget)
                 .await;
         }
 
         let waited = match schedule_list(&self.read_cache, &key, force, true, load) {
-            Some(shared) => tokio::time::timeout(wait, shared).await,
+            Some(shared) => timeout_at(budget.deadline, shared).await,
             None => Ok((
                 StatusCode::SERVICE_UNAVAILABLE,
                 Arc::new(json!({
@@ -3180,16 +3304,47 @@ impl IntegrationRuntime {
                         body,
                         variants: Arc::new(VariantTable::new(Arc::default())),
                     });
-                self.render_list_entry(&entry, query, req_headers, label, None)
-                    .await
+                let response = self
+                    .render_list_entry(&entry, query, req_headers, label, None, budget)
+                    .await;
+                if matches!(
+                    response.status(),
+                    StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT
+                ) && let Some(hit) = &existing
+                    && now_ms().saturating_sub(hit.at_ms) < READ_CACHE_STALE_MS
+                {
+                    // A refreshed body may be cold on the wire. Only use an already prepared
+                    // variant of the same fields, without giving the fallback another budget.
+                    return self
+                        .render_list_entry(
+                            hit,
+                            query,
+                            req_headers,
+                            "stale-error",
+                            age_ms,
+                            ListBudget {
+                                deadline: Instant::now(),
+                                ..budget
+                            },
+                        )
+                        .await;
+                }
+                response
             }
             outcome => {
                 // A failed or still-running build keeps the last copy until it is stale-old.
                 if let (Some(hit), Some(age)) = (&existing, age_ms)
-                    && age < READ_CACHE_STALE_MS
+                    && now_ms().saturating_sub(hit.at_ms) < READ_CACHE_STALE_MS
                 {
                     return self
-                        .render_list_entry(hit, query, req_headers, "stale-error", Some(age))
+                        .render_list_entry(
+                            hit,
+                            query,
+                            req_headers,
+                            "stale-error",
+                            Some(age),
+                            budget,
+                        )
                         .await;
                 }
                 let (status, body) = match outcome {
@@ -3203,6 +3358,7 @@ impl IntegrationRuntime {
                     req_headers,
                     Some(label),
                     None,
+                    budget,
                 )
                 .await
             }
@@ -3217,6 +3373,7 @@ impl IntegrationRuntime {
         req_headers: &HeaderMap,
         cache_label: &'static str,
         reported_age: Option<i64>,
+        budget: ListBudget<'_>,
     ) -> Response {
         if !entry.status.is_success() {
             return self
@@ -3227,11 +3384,16 @@ impl IntegrationRuntime {
                     req_headers,
                     Some(cache_label),
                     reported_age,
+                    budget,
                 )
                 .await;
         }
-        let Some(variant) = entry.variant(&integration_fields_param(query)).await else {
-            return self.list_render_failed(req_headers);
+        let variant = match entry
+            .variant(&integration_fields_param(query), budget)
+            .await
+        {
+            Ok(variant) => variant,
+            Err(error) => return self.wire_error(error, req_headers),
         };
         self.render_variant(
             entry.status,
@@ -3239,10 +3401,12 @@ impl IntegrationRuntime {
             req_headers,
             Some(cache_label),
             reported_age,
+            budget,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn render_projected_list_response(
         &self,
         status: StatusCode,
@@ -3251,6 +3415,7 @@ impl IntegrationRuntime {
         req_headers: &HeaderMap,
         cache_label: Option<&'static str>,
         reported_age: Option<i64>,
+        budget: ListBudget<'_>,
     ) -> Response {
         if !status.is_success() {
             let mut resp =
@@ -3262,20 +3427,50 @@ impl IntegrationRuntime {
             return resp;
         }
         // Apply `?fields=...` projection, compute weak ETag, honor `If-None-Match` -> 304, compress >1KB.
-        let Some(variant) =
-            ListVariant::build_blocking(body, integration_fields_param(query)).await
-        else {
-            return self.list_render_failed(req_headers);
+        let variant = match ListVariant::build_blocking(
+            body,
+            integration_fields_param(query),
+            budget,
+        )
+        .await
+        {
+            Ok(variant) => variant,
+            Err(error) => return self.wire_error(error, req_headers),
         };
-        self.render_variant(status, &variant, req_headers, cache_label, reported_age)
-            .await
+        self.render_variant(
+            status,
+            &variant,
+            req_headers,
+            cache_label,
+            reported_age,
+            budget,
+        )
+        .await
     }
 
-    /// The projection or serialization job of a list answer died.
-    fn list_render_failed(&self, req_headers: &HeaderMap) -> Response {
-        json_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &json!({ "ok": false, "error": { "code": "request_failed", "message": "Request failed" } }),
+    fn wire_error(&self, error: WireError, req_headers: &HeaderMap) -> Response {
+        let (status, code, message) = match error {
+            WireError::Busy => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "list_busy",
+                "列表生成繁忙，请稍后重试",
+            ),
+            WireError::Timeout => (
+                StatusCode::GATEWAY_TIMEOUT,
+                "upstream_timeout",
+                "列表仍在生成，请稍后重试",
+            ),
+            WireError::Failed => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "request_failed",
+                "Request failed",
+            ),
+        };
+        err_response(
+            status,
+            code,
+            message,
+            None,
             req_headers,
             self.public_base_url.as_deref(),
         )
@@ -3288,6 +3483,7 @@ impl IntegrationRuntime {
         req_headers: &HeaderMap,
         cache_label: Option<&'static str>,
         reported_age: Option<i64>,
+        budget: ListBudget<'_>,
     ) -> Response {
         let etag = variant.etag.as_str();
         let inm = req_headers
@@ -3298,15 +3494,35 @@ impl IntegrationRuntime {
         let mut content_encoding: Option<&'static str> = None;
         if !not_modified {
             payload = variant.raw.clone();
-            if payload.len() > COMPRESS_MIN_BYTES {
-                let ae = req_headers
-                    .get(header::ACCEPT_ENCODING)
-                    .and_then(|v| v.to_str().ok());
-                if let Some(enc @ ("br" | "gzip")) = negotiate_encoding(ae)
-                    && let Some(out) = variant.encoded(enc).await
-                {
-                    payload = out;
-                    content_encoding = Some(enc);
+            let ae = req_headers
+                .get(header::ACCEPT_ENCODING)
+                .and_then(|v| v.to_str().ok());
+            let (preferred, identity) = negotiate_encoding_with_identity(ae);
+            if !identity && preferred.is_none() {
+                return err_response(
+                    StatusCode::NOT_ACCEPTABLE,
+                    "not_acceptable",
+                    "No acceptable encoding",
+                    None,
+                    req_headers,
+                    self.public_base_url.as_deref(),
+                );
+            }
+            if let Some(enc) = preferred
+                && (payload.len() > COMPRESS_MIN_BYTES || !identity)
+            {
+                let mut encoding = budget;
+                if identity && budget.pool.active.available_permits() == 0 {
+                    encoding.deadline = Instant::now();
+                }
+                match variant.encoded(enc, encoding).await {
+                    Ok(Some(out)) if !identity || out.len() < payload.len() => {
+                        payload = out;
+                        content_encoding = Some(enc);
+                    }
+                    _ if identity => {}
+                    Ok(_) => return self.wire_error(WireError::Busy, req_headers),
+                    Err(error) => return self.wire_error(error, req_headers),
                 }
             }
         }
@@ -3915,21 +4131,269 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn r27_wire_fifo_wakes_all_readers_before_unrelated_jobs_finish() {
+        use futures_util::FutureExt as _;
+        let entry = test_entry(big_env_list(126));
+        let wire = WirePool::new();
+        let budget = ListBudget::new(&wire);
+        let held = wire
+            .active
+            .acquire_many(READ_CACHE_MAX_INFLIGHT as u32)
+            .await
+            .unwrap();
+        let mut first = Box::pin(entry.variant(&[], budget));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        tokio::task::yield_now().await;
+        let cells: Vec<_> = (0..READ_CACHE_MAX_INFLIGHT)
+            .map(|_| WireCell::default())
+            .collect();
+        let mut releases = Vec::new();
+        let mut blockers = Vec::new();
+        for cell in &cells {
+            let (release, rx) = std::sync::mpsc::channel::<()>();
+            releases.push(release);
+            let mut job = Box::pin(cell.get_or_build(budget, move || {
+                let _ = rx.recv();
+            }));
+            assert!(futures_util::poll!(&mut job).is_pending());
+            blockers.push(job);
+        }
+        tokio::task::yield_now().await;
+        let mut readers = Vec::new();
+        for _ in 0..128 {
+            let mut read = Box::pin(entry.variant(&[], budget));
+            assert!(futures_util::poll!(&mut read).is_pending());
+            readers.push(read);
+        }
+        drop(held);
+        let ready = first.await.unwrap();
+        assert_eq!(wire.active.available_permits(), 0);
+        let immediate = readers
+            .into_iter()
+            .filter_map(|r| r.now_or_never())
+            .filter(|r| r.as_ref().is_ok_and(|v| Arc::ptr_eq(v, &ready)))
+            .count();
+        let late = entry.variant(&[], budget).now_or_never().unwrap().unwrap();
+        drop(releases);
+        futures_util::future::join_all(blockers).await;
+        assert!(Arc::ptr_eq(&late, &ready));
+        assert_eq!(immediate, 128);
+        assert_eq!(entry.variants.builds.load(Ordering::SeqCst), 1);
+        assert_eq!(wire.active.available_permits(), READ_CACHE_MAX_INFLIGHT);
+        assert_eq!(
+            wire.outstanding.available_permits(),
+            2 * READ_CACHE_MAX_INFLIGHT
+        );
+        let retry = WireCell::default();
+        assert!(matches!(
+            retry
+                .get_or_build(budget, || panic!("failed initializer"))
+                .await,
+            Err(WireError::Failed)
+        ));
+        assert_eq!(retry.get_or_build(budget, || 42).await.unwrap(), 42);
+    }
+
+    #[test]
+    fn r27_full_stale_wire_finishes_within_the_original_read_budget() {
+        let Some(url) = test_pg_url() else { return };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(check_stale_wire_budget(&url));
+    }
+
+    async fn check_stale_wire_budget(url: &str) {
+        let (store, pool, cleanup) = dispatch_store(url, "wire").await;
+        let afo = Arc::new(AfoBackendModeStore::new(
+            None,
+            Arc::new(|_| None),
+            Arc::new(now_ms),
+        ));
+        let rt = IntegrationRuntime::new(store, afo, Router::new(), None);
+        let path = "/api/panel/gemini";
+        let mut entry = test_entry(big_env_list(126));
+        let wire = WirePool::new();
+        let warm = integration_fields_param(Some("fields=id"));
+        let ready = entry.variant(&warm, ListBudget::new(&wire)).await.unwrap();
+        entry.at_ms = now_ms() - 15_000;
+        rt.read_cache
+            .lock()
+            .entries
+            .insert(path.into(), entry.clone());
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let blocker = tokio::task::spawn_blocking(move || held.recv());
+        tokio::time::pause();
+        let budget = ListBudget::new(&wire);
+        let mut panels = Vec::new();
+        for i in 0..2 * READ_CACHE_MAX_INFLIGHT {
+            panels.push(
+                schedule_list(&rt.read_cache, &i.to_string(), false, true, || {
+                    Box::pin(std::future::pending())
+                })
+                .unwrap(),
+            );
+        }
+        let mut jobs = Vec::new();
+        for _ in 0..READ_CACHE_MAX_INFLIGHT {
+            let mut job = Box::pin(ListVariant::build_blocking(
+                entry.body.clone(),
+                vec![],
+                budget,
+            ));
+            assert!(futures_util::poll!(&mut job).is_pending());
+            jobs.push(job);
+        }
+        tokio::task::yield_now().await;
+        assert_eq!(wire.active.available_permits(), 0);
+        // Leave only one second for projection, compression and private rendering.
+        tokio::time::advance(std::time::Duration::from_millis(READ_CACHE_WAIT_MS - 1_000)).await;
+        let mut gzip = HeaderMap::new();
+        gzip.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
+        let fallback = rt
+            .serve_cached_list(
+                path,
+                Some("refresh=1&fields=id"),
+                None,
+                "test",
+                None,
+                false,
+                &gzip,
+                budget,
+            )
+            .await;
+        assert_eq!(fallback.status(), StatusCode::OK);
+        assert_eq!(fallback.headers()["x-integration-cache"], "stale-error");
+        assert!(!fallback.headers().contains_key(header::CONTENT_ENCODING));
+        assert_eq!(
+            axum::body::to_bytes(fallback.into_body(), MAX_JSON_BODY)
+                .await
+                .unwrap(),
+            ready.raw
+        );
+        gzip.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("gzip, identity;q=0"),
+        );
+        let mut required =
+            Box::pin(rt.render_variant(StatusCode::OK, &ready, &gzip, None, None, budget));
+        assert!(futures_util::poll!(&mut required).is_pending());
+        let headers = HeaderMap::new();
+        let mut private = Box::pin(rt.render_projected_list_response(
+            StatusCode::OK,
+            entry.body.clone(),
+            None,
+            &headers,
+            Some("bypass"),
+            None,
+            budget,
+        ));
+        assert!(futures_util::poll!(&mut private).is_pending());
+        let mut requests = Box::pin(futures_util::future::join_all((0..128).map(|_| {
+            rt.serve_cached_list(
+                path,
+                Some("refresh=1&fields=status"),
+                None,
+                "test",
+                None,
+                false,
+                &headers,
+                budget,
+            )
+        })));
+        assert!(futures_util::poll!(&mut requests).is_pending());
+        tokio::task::yield_now().await;
+        // Two private/encoding jobs and exactly one shared projection are in the queue.
+        assert_eq!(
+            wire.outstanding.available_permits(),
+            READ_CACHE_MAX_INFLIGHT - 3
+        );
+        let rest = wire
+            .outstanding
+            .try_acquire_many((READ_CACHE_MAX_INFLIGHT - 3) as u32)
+            .unwrap();
+        assert!(matches!(
+            ListVariant::build_blocking(entry.body.clone(), vec![], budget).await,
+            Err(WireError::Busy)
+        ));
+        drop(rest);
+        tokio::time::advance(std::time::Duration::from_millis(1_001)).await;
+        assert!(
+            matches!(futures_util::poll!(&mut private), std::task::Poll::Ready(r) if r.status() == StatusCode::GATEWAY_TIMEOUT)
+        );
+        assert!(
+            matches!(futures_util::poll!(&mut required), std::task::Poll::Ready(r) if r.status() == StatusCode::GATEWAY_TIMEOUT)
+        );
+        // Poll all 128 timers in one tick, independent of the test task's Tokio coop quota.
+        let result = futures_util::poll!(tokio::task::unconstrained(&mut requests));
+        let held_permits = wire.active.available_permits();
+        release.send(()).unwrap();
+        blocker.await.unwrap().unwrap();
+        futures_util::future::join_all(jobs).await;
+        tokio::time::advance(std::time::Duration::from_secs(6)).await;
+        futures_util::future::join_all(panels).await;
+        tokio::time::resume();
+        pool.close();
+        cleanup.await;
+        let std::task::Poll::Ready(responses) = result else {
+            panic!("stale readers exceeded the list budget")
+        };
+        assert_eq!(responses.len(), 128);
+        assert!(responses.iter().all(|r| matches!(
+            r.status(),
+            StatusCode::GATEWAY_TIMEOUT | StatusCode::SERVICE_UNAVAILABLE
+        )));
+        assert_eq!(held_permits, 0);
+        assert_eq!(wire.active.available_permits(), READ_CACHE_MAX_INFLIGHT);
+        assert_eq!(
+            wire.outstanding.available_permits(),
+            2 * READ_CACHE_MAX_INFLIGHT
+        );
+        let cache = rt.read_cache.lock();
+        assert_eq!(cache.permits.available_permits(), READ_CACHE_MAX_INFLIGHT);
+        assert_eq!(cache.queue.available_permits(), READ_CACHE_MAX_INFLIGHT);
+    }
+
+    #[tokio::test]
     async fn int_read_cache_v2_variant_is_projected_and_compressed_once() {
         let entry = test_entry(big_env_list(126));
         let fields = integration_fields_param(Some("fields=status"));
-        let a = entry.variant(&fields).await.unwrap();
-        let b = entry.variant(&fields).await.unwrap();
+        let a = entry
+            .variant(&fields, ListBudget::new(&WIRE_POOL))
+            .await
+            .unwrap();
+        let b = entry
+            .variant(&fields, ListBudget::new(&WIRE_POOL))
+            .await
+            .unwrap();
         assert!(Arc::ptr_eq(&a, &b), "one projection per ?fields= list");
-        let full = entry.variant(&[]).await.unwrap();
+        let full = entry
+            .variant(&[], ListBudget::new(&WIRE_POOL))
+            .await
+            .unwrap();
         assert!(
             a.raw.len() * 10 < full.raw.len(),
             "projection drops the unrequested fields"
         );
-        let gz1 = full.encoded("gzip").await.expect("gzip smaller");
-        let gz2 = full.encoded("gzip").await.expect("memoized");
+        let gz1 = full
+            .encoded("gzip", ListBudget::new(&WIRE_POOL))
+            .await
+            .unwrap()
+            .expect("gzip smaller");
+        let gz2 = full
+            .encoded("gzip", ListBudget::new(&WIRE_POOL))
+            .await
+            .unwrap()
+            .expect("memoized");
         assert_eq!(gz1.as_ptr(), gz2.as_ptr(), "compressed once per encoding");
-        assert!(full.encoded("br").await.is_some());
+        assert!(
+            full.encoded("br", ListBudget::new(&WIRE_POOL))
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
 
     /// R25 P2-1: synchronized cold callers of one `?fields=` variant (and of one encoding) on a
@@ -3946,10 +4410,17 @@ mod tests {
                 // Same canonical variant: `zz_*` are unknown, so they project to nothing.
                 let q = format!("fields=status,zz_{i}");
                 let v = e
-                    .variant(&integration_fields_param(Some(&q)))
+                    .variant(
+                        &integration_fields_param(Some(&q)),
+                        ListBudget::new(&WIRE_POOL),
+                    )
                     .await
                     .unwrap();
-                let gz = v.encoded("gzip").await.expect("gzip smaller");
+                let gz = v
+                    .encoded("gzip", ListBudget::new(&WIRE_POOL))
+                    .await
+                    .unwrap()
+                    .expect("gzip smaller");
                 (v, gz)
             }));
         }
@@ -3974,6 +4445,7 @@ mod tests {
     #[test]
     fn r26_p2_3_cancelled_waiters_share_projection_and_encoding() {
         let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
             .max_blocking_threads(1)
             .build()
             .unwrap();
@@ -3983,21 +4455,40 @@ mod tests {
             let (release, held) = std::sync::mpsc::channel();
             let blocker = tokio::task::spawn_blocking(move || held.recv());
             for _ in 0..12 {
-                assert!(futures_util::poll!(Box::pin(entry.variant(&fields))).is_pending());
+                assert!(
+                    futures_util::poll!(Box::pin(
+                        entry.variant(&fields, ListBudget::new(&WIRE_POOL))
+                    ))
+                    .is_pending()
+                );
                 tokio::task::yield_now().await;
             }
             release.send(()).unwrap();
             blocker.await.unwrap().unwrap();
-            let variant = entry.variant(&fields).await.unwrap();
+            let variant = entry
+                .variant(&fields, ListBudget::new(&WIRE_POOL))
+                .await
+                .unwrap();
             let (release, held) = std::sync::mpsc::channel();
             let blocker = tokio::task::spawn_blocking(move || held.recv());
             for _ in 0..12 {
-                assert!(futures_util::poll!(Box::pin(variant.encoded("gzip"))).is_pending());
+                assert!(
+                    futures_util::poll!(Box::pin(
+                        variant.encoded("gzip", ListBudget::new(&WIRE_POOL))
+                    ))
+                    .is_pending()
+                );
                 tokio::task::yield_now().await;
             }
             release.send(()).unwrap();
             blocker.await.unwrap().unwrap();
-            assert!(variant.encoded("gzip").await.is_some());
+            assert!(
+                variant
+                    .encoded("gzip", ListBudget::new(&WIRE_POOL))
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
             assert_eq!(
                 (
                     entry.variants.builds.load(Ordering::SeqCst),
@@ -4028,7 +4519,10 @@ mod tests {
         for i in 0..1000 {
             let q = format!("fields=status,zz{i}");
             entry
-                .variant(&integration_fields_param(Some(&q)))
+                .variant(
+                    &integration_fields_param(Some(&q)),
+                    ListBudget::new(&WIRE_POOL),
+                )
                 .await
                 .unwrap();
         }
@@ -4051,7 +4545,10 @@ mod tests {
                 .collect();
             let q = format!("fields={}", fs.join(","));
             entry
-                .variant(&integration_fields_param(Some(&q)))
+                .variant(
+                    &integration_fields_param(Some(&q)),
+                    ListBudget::new(&WIRE_POOL),
+                )
                 .await
                 .unwrap();
         }
@@ -4104,7 +4601,10 @@ mod tests {
     #[tokio::test]
     async fn r25_p1_3_oversized_variant_is_served_but_not_retained() {
         let entry = test_entry(big_env_list(15_000));
-        let v = entry.variant(&[]).await.unwrap();
+        let v = entry
+            .variant(&[], ListBudget::new(&WIRE_POOL))
+            .await
+            .unwrap();
         assert!(v.raw.len() * 3 > READ_CACHE_MAX_ENTRY_BYTES);
         let set = entry.variants.set.lock();
         assert!(set.recs.is_empty());
