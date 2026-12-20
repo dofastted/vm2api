@@ -226,6 +226,8 @@ async fn generated(
     let mut legacy = seed ^ 0x4731;
     let legacy_step = 1 + next(&mut legacy) % 25;
     let relative_step = 1 + next(&mut legacy) % 25;
+    let mut implicit = seed ^ 0x4736;
+    let implicit_step = 1 + next(&mut implicit) % 25;
     let [
         late_step,
         scopes_step,
@@ -279,6 +281,21 @@ async fn generated(
                 let seconds = 60 + next(&mut legacy) % 3600;
                 eprintln!("model seed={seed} step={step} op=RelativeNoClock seconds={seconds}");
                 round16::relative(pg, seconds, None).await;
+                let _ = round13::persistence(pg).await;
+            }
+            if step == implicit_step {
+                use round17::Input;
+                let input = match seed % 3 {
+                    0 => Input::Header,
+                    1 => Input::Zero,
+                    _ => Input::Relative,
+                };
+                let weekly = seed.is_multiple_of(2);
+                let pct = 1 + (next(&mut implicit) % 94) as u32;
+                eprintln!(
+                    "model seed={seed} step={step} op=Implicit {input:?} weekly={weekly} pct={pct}"
+                );
+                round17::partial(pg, input, weekly, pct).await;
                 let _ = round13::persistence(pg).await;
             }
             if step == legacy_step {

@@ -300,4 +300,42 @@ describe('OpenAI 24h window rendering (#1744)', () => {
     })
     expect(msg).toContain('已刷新额度（24h 1%）')
   })
+
+  it('renders only 7 天已用 in OpenaiQuotaPanel for weekly-only Codex accounts', () => {
+    const reset7d = new Date(NOW + 5 * 86_400_000).toISOString()
+    const html = renderToStaticMarkup(
+      <OpenaiQuotaPanel
+        vm={makeVm({
+          utilization_5h: null,
+          utilization_7d: 0.34,
+          reset_5h: undefined,
+          reset_7d: reset7d,
+          codex_usage: {
+            windows: [
+              {
+                id: '5h',
+                label: '5h',
+                used_percent: null,
+                window_minutes: 300,
+                reset_at: null,
+              },
+              {
+                id: '7d',
+                label: '7d',
+                used_percent: 34,
+                window_minutes: 10080,
+                reset_at: reset7d,
+              },
+            ],
+          },
+        })}
+        now={NOW}
+      />
+    )
+    expect(html).toContain('7 天已用')
+    expect(html).toContain('7d 重置')
+    expect(html).not.toContain('5 小时已用')
+    expect(html).not.toContain('5h 重置')
+    expect(html).not.toContain('未探测')
+  })
 })
