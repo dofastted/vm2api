@@ -39,9 +39,7 @@ pub(super) fn effective_acp_limits(
         .and_then(Value::as_u64)
         .map(|v| v as usize)
         .filter(|&v| v > 0)
-        .map_or(config.max_acp_prompt_text_bytes, |v| {
-            v.min(config.max_acp_prompt_text_bytes)
-        });
+        .unwrap_or(config.max_acp_prompt_text_bytes);
     let max_oom = extra
         .get("max_acp_system_prompt_append_bytes")
         .or_else(|| acp_obj.and_then(|o| o.get("max_acp_system_prompt_append_bytes")))
@@ -75,12 +73,13 @@ pub(super) fn enforce_crag_acp_prompt_budget(
         AcpPromptOverflowPolicy::Truncate => max_oom,
     };
     let max_turn_bytes = measure_max_user_turn_text_bytes(payload);
-    // `/compact` keeps its whole-payload trim. Otherwise the ACP kernel bounds only the user turn
-    // text sent in `session/prompt` (prior history stays in the live session or is spilled to
-    // `systemPrompt.append`), so reject checks the largest single user turn.
+    let total_bytes = measure_acp_prompt_text_bytes(payload);
+    // An admin `acp_overrides` reject (builder config) bounds the single user turn, like Node;
+    // `/compact` and the legacy `acp_policy` / `acp_spec` reject keep the whole-payload check.
+    let per_turn_reject = config.prompt_overflow_policy == AcpPromptOverflowPolicy::Reject;
     let checked_bytes = match overflow_policy {
-        AcpPromptOverflowPolicy::Reject if is_compact => {
-            measure_acp_prompt_text_bytes(payload).max(max_turn_bytes)
+        AcpPromptOverflowPolicy::Reject if !per_turn_reject || is_compact => {
+            total_bytes.max(max_turn_bytes)
         }
         _ => max_turn_bytes,
     };
