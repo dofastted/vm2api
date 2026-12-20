@@ -45,6 +45,13 @@ export function useOpenaiQuotaActions(vm: Vm) {
   }
 
   const submitting = useRef(false)
+  const mounted = useRef(true)
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+    }
+  }, [])
   const refresh = useMutation({
     onSettled: () => {
       submitting.current = false
@@ -57,7 +64,8 @@ export function useOpenaiQuotaActions(vm: Vm) {
       ),
     onSuccess: async (data) => {
       await refreshAll()
-      toast.success(formatOpenaiQuotaRefreshToast(data))
+      const message = formatOpenaiQuotaRefreshToast(data)
+      toast.success(mounted.current ? message : `${vm.id} · ${message}`)
     },
     onError: (error: Error) =>
       toast.error(`${vm.id} 刷新额度失败：${error.message}`),
