@@ -277,7 +277,7 @@ impl SchedulerEngine {
                 merged.overlay_added_models,
                 bypass_set.clone(),
             );
-            self.publish_snapshot(indexed);
+            self.publish_and_reconcile(indexed, &[], false, now);
             self.bootstrapped.store(true, Ordering::Release);
             (node_meta, bypass_set)
         };
@@ -677,8 +677,17 @@ impl SchedulerEngine {
         record_watermark: bool,
         now: u64,
     ) -> (usize, SmallVec<[NodeKey; 8]>) {
-        let previous = self.config.load_full();
-        self.publish_snapshot(indexed);
+        // Bind under each node lock before publishing. Old snapshots must pass both
+        // the node and snapshot checks during this interval.
+        for node in &indexed.raw.nodes {
+            if let Some(grant) = indexed.codex_grant(&node.node_key) {
+                let _guard = self.health_tracker.lock_codex(&node.node_key);
+                self.health_tracker.bind_codex(&node.node_key, &grant);
+                self.get_or_ensure_node_state(&node.node_key)
+                    .bind_codex_grant(grant);
+            }
+        }
+        let previous = self.config.swap(Arc::new(indexed));
         self.reconcile_session_seats(&previous, bindings, record_watermark, now)
     }
 
@@ -1145,20 +1154,6 @@ impl SchedulerEngine {
         }
         self.dataplane_owned_node_types
             .store(mask, Ordering::Release);
-    }
-
-    fn publish_snapshot(&self, indexed: IndexedSnapshot) {
-        // Bind under each node lock before publishing. Old snapshots must pass both
-        // the node and snapshot checks during this interval.
-        for node in &indexed.raw.nodes {
-            if let Some(grant) = indexed.codex_grant(&node.node_key) {
-                let _guard = self.health_tracker.lock_codex(&node.node_key);
-                self.health_tracker.bind_codex(&node.node_key, &grant);
-                self.get_or_ensure_node_state(&node.node_key)
-                    .bind_codex_grant(grant);
-            }
-        }
-        self.config.store(Arc::new(indexed));
     }
 
     #[inline]

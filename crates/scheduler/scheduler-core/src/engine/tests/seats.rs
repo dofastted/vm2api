@@ -282,6 +282,55 @@ fn request(caller: &str, session: &str, parent: Option<&str>) -> AcquireRequest 
 }
 
 #[tokio::test]
+async fn repeated_db_hydration_shrinks_idle_window_like_sync() {
+    let mut failures = Vec::new();
+    for codex in [false, true] {
+        for window in [0, 1] {
+            for db in [false, true] {
+                let clock = Arc::new(crate::ManualClock::new(1_800_000_000_000));
+                let engine = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
+                let mut snap = if codex { codex_boot(3) } else { boot(3) }.config_snapshot;
+                snap.nodes[0].capacity.max_subagents_per_session = Some(0);
+                let input = |session, parent| {
+                    let mut req = if codex {
+                        codex_request(session, parent)
+                    } else {
+                        request("A", session, parent)
+                    };
+                    req.session_id_source = Some("explicit".into());
+                    req
+                };
+                assert!(engine.hydrate_topology_from_db(snap.clone()));
+                turn(&engine, input("P", None), ReleaseOutcome::Ok).await;
+                assert_eq!(seat_counts(&engine), (0, 1, 0, 0));
+                snap.pools[0].unbound_idle_first_window_seconds = window;
+                if db {
+                    assert!(engine.hydrate_topology_from_db(snap));
+                } else {
+                    assert!(
+                        engine
+                            .sync_config(scheduler_proto::ConfigSyncRequest {
+                                config_version: 1,
+                                config_snapshot: snap,
+                            })
+                            .applied
+                    );
+                }
+                clock.advance_ms(1350);
+                engine.reap_expired();
+                let before = seat_counts(&engine);
+                let admitted = engine.acquire(input("C", Some("P"))).await.is_ok();
+                let after = seat_counts(&engine);
+                if (before, admitted, after) != ((0, 0, 0, 0), true, (1, 0, 0, 0)) {
+                    failures.push((codex, window, db, before, admitted, after));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[tokio::test]
 async fn nonexistent_or_foreign_parent_cannot_share_a_seat() {
     let engine = SchedulerEngine::new(EngineOptions::default());
     engine.bootstrap(boot(1));
