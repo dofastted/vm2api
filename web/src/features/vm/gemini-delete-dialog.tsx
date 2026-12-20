@@ -31,6 +31,7 @@ export function GeminiDeleteDialog({
   const input = useRef<HTMLInputElement>(null)
   const busy = useGeminiBusy()
   const remove = useGeminiMutation({
+    write: '删除环境',
     mutationFn: () =>
       api<VmDeleteResult>(geminiResource(vm.id), { method: 'DELETE' }),
     onSuccess: (result) => {

@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
 import { Tag, Undo2, UserRoundPlus } from 'lucide-react'
 import { toast } from 'sonner'
@@ -9,7 +9,10 @@ import { ConfirmDialog } from '@/components/confirm-dialog'
 import { SupplierBadge } from '@/features/afo/supplier-badge'
 import { SupplierTagDialog } from '@/features/afo/supplier-tag-dialog'
 import { meQueryOptions } from '@/features/auth/queries'
-import { GEMINI_INVENTORY_KEY } from '@/features/import/gemini-operations'
+import {
+  GEMINI_INVENTORY_KEY,
+  useTrackedGeminiMutation,
+} from '@/features/import/gemini-operations'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { usersQueryOptions } from '@/features/users/queries'
 import { Field } from '@/features/vm/detail-section-primitives'
@@ -49,7 +52,8 @@ export function VmOwnerAdminCard({ vm }: { vm: Vm }) {
     ])
   }
 
-  const { mutate: setOwner, isPending } = useMutation({
+  const { mutate: setOwner, isPending } = useTrackedGeminiMutation({
+    write: (userId: string | null) => (userId ? '分配给租户' : '收回进平台池'),
     mutationFn: (user_id: string | null) =>
       patchVmOwner(vm.id, user_id, Boolean(vm.gemini)),
     onSuccess: async (_data, user_id) => {

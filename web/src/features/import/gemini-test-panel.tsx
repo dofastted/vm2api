@@ -38,6 +38,7 @@ import {
   syncGeminiEnvironment,
   useGeminiBusy,
   useGeminiMutation,
+  useGeminiWrite,
 } from './gemini-operations'
 import { useGeminiTestChat } from './use-gemini-test-chat'
 
@@ -170,7 +171,8 @@ export function GeminiTestPanel({
   const [effort, setEffort] = useState('')
   const [prompt, setPrompt] = useState(DEFAULT_GEMINI_TEST_PROMPT)
   const resource = geminiResource(environment.id)
-  const test = useGeminiTestChat(resource)
+  const begin = useGeminiWrite()
+  const test = useGeminiTestChat(resource, begin)
   const isOAuth = environment.auth_method === 'oauth'
   const eligibilityNotice = geminiEligibilityNotice(
     environment.account,
@@ -197,6 +199,7 @@ export function GeminiTestPanel({
       ? '请先在「账号」绑定 CRAGGemini 订阅授权名额，再发起 OAuth 测试对话。'
       : null
   const pull = useGeminiMutation({
+    write: '拉取模型',
     mutationFn: () =>
       api<GeminiEnvironment>(`${resource}/models`, { method: 'POST' }),
     onSuccess: (updated) => syncGeminiEnvironment(client, updated),

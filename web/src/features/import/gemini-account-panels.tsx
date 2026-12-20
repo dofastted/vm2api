@@ -48,6 +48,7 @@ import {
   type GeminiProxy,
   syncGeminiEnvironment,
   useGeminiMutation,
+  useGeminiWrite,
 } from './gemini-operations'
 import { localTime } from './gemini-startup-status'
 
@@ -365,6 +366,7 @@ export function GeminiBasicPrefs({
         : null)
   useEffect(() => onDirtyChange(dirty), [dirty, onDirtyChange])
   const save = useGeminiMutation({
+    write: '保存基础与调度配置',
     mutationFn: async () => {
       const payload: Record<string, unknown> = {
         name: name.trim(),
@@ -870,6 +872,7 @@ export function GeminiTerminal({
 }) {
   const [open, setOpen] = useState(false)
   const resource = `${ROOT}/environments/${encodeURIComponent(environmentId)}`
+  const begin = useGeminiWrite()
   const terminalId = `gemini-terminal-${environmentId}`
 
   return (
@@ -899,6 +902,7 @@ export function GeminiTerminal({
           className='h-[min(420px,65dvh)]'
         >
           <WsTerminal
+            beginWrite={begin}
             ticketPath={`${resource}/terminal-ticket`}
             socketPath={`${resource}/terminal/ws`}
           />

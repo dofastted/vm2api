@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type RefObject } from 'react'
-import { useMutation, useQueryClient } from '@tanstack/react-query'
+import { useQueryClient } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
@@ -14,7 +14,10 @@ import {
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { ConfirmDialog } from '@/components/confirm-dialog'
-import { GEMINI_INVENTORY_KEY } from '@/features/import/gemini-operations'
+import {
+  GEMINI_INVENTORY_KEY,
+  useTrackedGeminiMutation,
+} from '@/features/import/gemini-operations'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { vmQueryOptions, vmsListQueryOptions } from '@/features/vm/queries'
 import { patchSlotSupplier, type SupplierPatchInput } from './api'
@@ -85,7 +88,9 @@ export function SupplierTagDialog({
     if (current || !Object.keys(draft).length) setOriginal(current)
   }, [preserveDraft, vm, draft])
 
-  const { mutate, isPending, error, reset } = useMutation({
+  const { mutate, isPending, error, reset } = useTrackedGeminiMutation({
+    write: (payload: SupplierPatchInput) =>
+      payload.supplier ? '保存供应商标记' : '清除供应商标记',
     mutationFn: (payload: SupplierPatchInput) => {
       if (!vm) throw new Error('missing slot')
       return patchSlotSupplier(vm, payload)

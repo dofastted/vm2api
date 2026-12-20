@@ -43,6 +43,7 @@ import {
   parseGeminiAccountImportText,
   readGeminiAccountImportFile,
 } from './gemini-account-import'
+import { geminiBatchProxyIds } from './gemini-batch-proxy'
 import { GeminiImportProxy } from './gemini-import-proxy'
 import {
   GeminiOnboardingProgress,
@@ -55,7 +56,6 @@ import {
   type PAYLOAD_ISSUES,
   defaultGeminiEnvName,
   ensureGeminiOAuthImport,
-  geminiBatchProxyIds,
   geminiInventoryOptions,
   geminiProxyHasSeat,
   geminiProxyOptionLabel,
@@ -69,6 +69,8 @@ import {
   syncGeminiEnvironment,
   useGeminiBusy,
   useGeminiMutation,
+  useGeminiWrite,
+  type BeginGeminiWrite,
 } from './gemini-operations'
 import { GeminiStartupStatus, OAUTH_ISSUES } from './gemini-startup-status'
 
@@ -377,6 +379,8 @@ export function GeminiLogin({
     initial: GeminiOnboarding | null
   } | null>(null)
   const terminalRef = useRef<LoginTerminalHandle>(null)
+  const begin = useGeminiWrite()
+  const loginWrite = useRef<ReturnType<BeginGeminiWrite> | undefined>(undefined)
   const resource = `${ROOT}/environments/${encodeURIComponent(environmentId)}`
   const canStart = oauthAvailable && proxyReady && !busy
 
@@ -404,11 +408,14 @@ export function GeminiLogin({
     }
     setCodeError(null)
     setCodeInput('')
+    loginWrite.current = begin?.('agy CLI 授权换票')
     setSubmitted(true)
     toast.success('授权码已回填到 agy CLI 终端，等待登录完成')
   }
 
   const resetConnection = () => {
+    loginWrite.current?.('unknown', true)
+    loginWrite.current = undefined
     setConnected(false)
     setAuthUrl(initialAuthUrl)
     setCodeError(null)
@@ -572,6 +579,7 @@ export function GeminiLogin({
         >
           <WsTerminal
             key={environmentId}
+            beginWrite={begin}
             ref={terminalRef}
             officialLogin
             authProvider='gemini'
@@ -581,15 +589,23 @@ export function GeminiLogin({
             onReconnect={resetConnection}
             onAuthUrl={(url) => {
               if (url) {
+                loginWrite.current?.('unknown', true)
+                loginWrite.current = undefined
                 setAuthUrl(url)
                 setSubmitted(false)
               }
             }}
             onConnectionChange={(next) => {
               setConnected(next)
-              if (!next) setSubmitted(false)
+              if (!next) {
+                loginWrite.current?.('unknown', true)
+                loginWrite.current = undefined
+                setSubmitted(false)
+              }
             }}
             onLogin={(result) => {
+              loginWrite.current?.('success')
+              loginWrite.current = undefined
               setSubmitted(false)
               setLoggedIn(true)
               toast.success('已完成 Google 授权换票，开始接入验证')

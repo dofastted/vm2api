@@ -190,6 +190,8 @@ function GeminiQuotaActions({ vm }: { vm: Vm }) {
   const busy = useGeminiBusy()
   const env = vm.gemini
   const action = useGeminiMutation({
+    write: (kind: 'usage' | 'refresh' | 'models') =>
+      ({ usage: '刷新额度', refresh: '刷新数据', models: '拉取模型' })[kind],
     mutationFn: async (kind: 'usage' | 'refresh' | 'models') => {
       if (kind === 'usage') {
         return probeGeminiEnvironmentUsage(vm.id)

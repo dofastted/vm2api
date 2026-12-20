@@ -84,11 +84,13 @@ import {
   geminiProxyOptions,
   geminiResource,
   geminiSeats,
+  GeminiWriteContext,
   probeGeminiEnvironmentUsage,
   reauthorizeGeminiWithRt,
   triggerGeminiCredentialJsonDownload,
   useGeminiBusy,
   useGeminiMutation,
+  useGeminiWrite,
 } from '@/features/import/gemini-operations'
 import { GeminiProxyPanel } from '@/features/import/gemini-proxy-panel'
 import {
@@ -108,6 +110,7 @@ import { GeminiDeleteDialog } from './gemini-delete-dialog'
 import { GeminiMetrics, GeminiOverview } from './gemini-detail-summary'
 import { geminiCapacity, geminiPayloadReady, geminiSlot } from './gemini-slot'
 import { vmSchedulableProps } from './schedulable-switch'
+import { useGeminiWrites } from './use-gemini-writes'
 import { usePoolSeatStream } from './use-pool-seat-stream'
 import { useSessionPanel } from './use-session-panel'
 import { batchActionPermissions } from './vm-action-permissions'
@@ -165,6 +168,25 @@ const confirmations = {
   ],
 } as const
 
+const operationLabels = {
+  usage: '刷新额度',
+  refresh: '刷新数据',
+  sync: '同步宿主订阅',
+  bind: '绑定 CRAG 授权名额',
+  release: '释放 CRAG 授权名额',
+  enable: '启用环境',
+  disable: '停用环境',
+  pause: '停用调度',
+  resume: '启用调度',
+  recover: '清除冷却 / 熔断',
+  json: undefined, // 只读下载
+} satisfies Record<Operation, string | undefined>
+
+function GeminiPlan({ id }: { id: string }) {
+  const begin = useGeminiWrite()
+  return <GoogleAiPlanAccountCard envId={id} beginWrite={begin} />
+}
+
 export function GeminiDetailPage() {
   const from = '/_authenticated/vm/gemini/$id'
   const { id } = useParams({ from })
@@ -173,6 +195,7 @@ export function GeminiDetailPage() {
 }
 
 export function GeminiDetail({ id, action }: { id: string; action?: Entry }) {
+  const writes = useGeminiWrites(id)
   const me = useQuery(meQueryOptions())
   const perms = vmPermsFor(me.data?.role)
   const inventory = useQuery({
@@ -213,14 +236,17 @@ export function GeminiDetail({ id, action }: { id: string; action?: Entry }) {
             </Button>
           </section>
         ) : (
-          <GeminiWorkspace
-            key={id}
-            role={me.data?.role}
-            env={env}
-            host={host}
-            action={action}
-            stale={Boolean(host.stale || inventory.isError)}
-          />
+          <GeminiWriteContext.Provider value={writes.begin}>
+            <GeminiWorkspace
+              key={id}
+              writing={writes.pending}
+              role={me.data?.role}
+              env={env}
+              host={host}
+              action={action}
+              stale={Boolean(host.stale || inventory.isError)}
+            />
+          </GeminiWriteContext.Provider>
         )}
       </QueryGate>
     </main>
@@ -228,12 +254,14 @@ export function GeminiDetail({ id, action }: { id: string; action?: Entry }) {
 }
 
 function GeminiWorkspace({
+  writing,
   role,
   env,
   host,
   action,
   stale,
 }: {
+  writing: boolean
   role?: string
   env: GeminiEnvironment
   host: GeminiInventory
@@ -327,18 +355,9 @@ function GeminiWorkspace({
   const syncTrigger = useRef<HTMLButtonElement>(null)
   const [prefsDirty, setPrefsDirty] = useState(false)
   const [redeemDirty, setRedeemDirty] = useState(false)
-  const [redeemPending, setRedeemPending] = useState(false)
   const dirty = prefsDirty || redeemDirty
-  useBlocker({
-    disabled: !redeemPending,
-    shouldBlockFn: ({ current, next }) => {
-      if (current.pathname === next.pathname) return false
-      toast.info('兑换请求正在进行，请等待结果后再离开。')
-      return true
-    },
-  })
   const leave = useBlocker({
-    disabled: !dirty || redeemPending,
+    disabled: !dirty || writing,
     enableBeforeUnload: dirty,
     withResolver: true,
     shouldBlockFn: ({ current, next }) => current.pathname !== next.pathname,
@@ -392,12 +411,14 @@ function GeminiWorkspace({
   const refresh = () =>
     client.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY })
   const login = useGeminiMutation({
+    write: 'RT 重新授权',
     mutationFn: (value: GeminiOAuthImportPayload) =>
       reauthorizeGeminiWithRt(id, value),
     onSettled: refresh,
     onSuccess: () => toast.success('已通过 RT 完成重新授权'),
   })
   const operation = useGeminiMutation({
+    write: (kind: Operation) => operationLabels[kind],
     mutationFn: async (kind: Operation) => {
       const post = (path: string) =>
         api(`${geminiResource(id)}/${path}`, { method: 'POST' })
@@ -697,7 +718,7 @@ function GeminiWorkspace({
           >
             收起转发链路
           </Button>
-          <GoogleAiPlanAccountCard envId={id} />
+          <GeminiPlan id={id} />
         </div>
       ) : null}
       <GeminiMetrics
@@ -971,7 +992,6 @@ function GeminiWorkspace({
                 <GeminiRedeemDialog
                   confirmDiscard
                   onDirtyChange={setRedeemDirty}
-                  onPendingChange={setRedeemPending}
                   syncPending={sub?.sync_pending}
                   returnFocusTo={syncTrigger}
                   mode={subscription ? 'crag_subscription' : 'legacy_release'}

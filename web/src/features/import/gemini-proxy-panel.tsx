@@ -60,6 +60,7 @@ export function GeminiProxyPanel({
   )
   const selected = candidates.find((proxy) => proxy.id === selection)
   const probe = useGeminiMutation({
+    write: '探测绑定代理',
     mutationFn: (proxyId: string) =>
       api<Probe>(`${resource}/proxy/probe`, { method: 'POST' }).then(
         (result) => ({
@@ -71,6 +72,7 @@ export function GeminiProxyPanel({
       client.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY }),
   })
   const rebind = useGeminiMutation({
+    write: '更换代理',
     mutationFn: (proxyId: string) =>
       api<GeminiEnvironment>(`${resource}/proxy`, {
         method: 'PUT',

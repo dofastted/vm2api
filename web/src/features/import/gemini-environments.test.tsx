@@ -15,9 +15,13 @@ import { setSession } from '@/lib/session'
 import { SupplierTagDialog } from '@/features/afo/supplier-tag-dialog'
 import { GeminiRedeemDialog } from '@/features/billing/gemini-redeem-dialog'
 import { proxiesQueryOptions } from '@/features/proxies/queries'
-import { GOOGLE_AI_PLAN_STATUS_KEY } from '@/features/settings/google-ai-plan-section'
+import {
+  GOOGLE_AI_PLAN_STATUS_KEY,
+  GoogleAiPlanAccountCard,
+} from '@/features/settings/google-ai-plan-section'
 import { patchGeminiConfig } from '@/features/settings/queries'
 import { GeminiDetail } from '@/features/vm/gemini-detail-page'
+import { useGeminiWrites } from '@/features/vm/use-gemini-writes'
 import {
   GeminiEnvironments,
   GeminiLogin,
@@ -42,6 +46,8 @@ import {
   GEMINI_AUTH_POLL_MS,
   GEMINI_LARGE_POOL_POLL_MS,
   GEMINI_NORMAL_POLL_MS,
+  GeminiWriteContext,
+  type BeginGeminiWrite,
   geminiInventoryRefetchInterval,
   geminiProxyAddress,
   geminiProxyOptionLabel,
@@ -57,9 +63,11 @@ import {
   unwrapGeminiEnvironment,
 } from './gemini-operations'
 import { GeminiProxyPanel } from './gemini-proxy-panel'
+import { useGeminiTestChat } from './use-gemini-test-chat'
 
 const geminiHarness = vi.hoisted(() => ({
   renderDialogs: false,
+  mountTestChat: false,
   submitForm: undefined as
     undefined | ((event: { preventDefault: () => void }) => void),
   hooks: null as null | { values: unknown[]; cursor: number },
@@ -142,7 +150,10 @@ vi.mock('react', async (importOriginal) => {
       effect: () => void | (() => void),
       deps?: readonly unknown[]
     ) => {
-      if (geminiHarness.hooks) return
+      if (geminiHarness.hooks) {
+        if (geminiHarness.mountTestChat && deps?.length === 0) effect()
+        return
+      }
       return actual.useEffect(effect, deps)
     },
   }
@@ -209,9 +220,16 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
     ) => {
       const result = (actual.useMutation as typeof UseMutationFn)(options, qc)
       if (!geminiHarness.hooks) return result
-      const mutateSpy = vi.fn((vars: unknown) =>
-        options.mutationFn ? options.mutationFn(vars, {} as never) : undefined
-      )
+      const mutateSpy = vi.fn((vars: unknown) => {
+        if (!options.mutationFn) return
+        if (!options.onMutate) return options.mutationFn(vars, {} as never)
+        const context = options.onMutate(vars, {} as never)
+        return options.mutationFn(vars, {} as never).then(
+          (data) => options.onSettled?.(data, null, vars, context, {} as never),
+          (error) =>
+            options.onSettled?.(undefined, error, vars, context, {} as never)
+        )
+      })
       return {
         ...result,
         isPending: Boolean(geminiHarness.deletePending),
@@ -649,6 +667,29 @@ test('only Gemini detail protects a removed supplier and suspends redemption dur
   }
 })
 
+function WriteBoundary({
+  children,
+  pending,
+}: {
+  children: ReactNode
+  pending?: (value: boolean) => void
+}) {
+  const writes = useGeminiWrites('env')
+  const begin: BeginGeminiWrite = (action) => {
+    pending?.(true)
+    const finish = writes.begin(action)
+    return (result, detached) => {
+      pending?.(false)
+      finish(result, detached)
+    }
+  }
+  return (
+    <GeminiWriteContext.Provider value={begin}>
+      {children}
+    </GeminiWriteContext.Provider>
+  )
+}
+
 test('Gemini redemption reports pending until settlement and preserves failed input for retry', async () => {
   const api = vi
     .spyOn(apiModule, 'api')
@@ -666,11 +707,9 @@ test('Gemini redemption reports pending until settlement and preserves failed in
     geminiHarness.inputs.length = 0
     geminiHarness.submitForm = undefined
     return renderToStaticMarkup(
-      <GeminiRedeemDialog
-        mode='crag_subscription'
-        onPendingChange={pending}
-        onRedeemed={redeemed}
-      />
+      <WriteBoundary pending={pending}>
+        <GeminiRedeemDialog mode='crag_subscription' onRedeemed={redeemed} />
+      </WriteBoundary>
     )
   }
   try {
@@ -690,14 +729,16 @@ test('Gemini redemption reports pending until settlement and preserves failed in
     expect(geminiHarness.inputs[0].value).toBe('sample')
     expect(redeemed).not.toHaveBeenCalled()
     expect(lateFailure).toHaveBeenCalledWith(
-      'CRAGGemini 兑换未成功，请核对宿主订阅状态后重试。'
+      'Gemini 环境 env · CRAGGemini 兑换未成功，请核对宿主订阅状态后重试。'
     )
     submit()
     expect(pending).toHaveBeenLastCalledWith(true)
     await vi.waitFor(() => expect(redeemed).toHaveBeenCalledOnce())
     expect(pending).toHaveBeenLastCalledWith(false)
     expect(render()).toContain('已激活（授权额度 9')
-    expect(lateSuccess).toHaveBeenCalledWith('CRAGGemini 兑换成功。')
+    expect(lateSuccess).toHaveBeenCalledWith(
+      'Gemini 环境 env · CRAGGemini 兑换成功。'
+    )
   } finally {
     geminiHarness.hooks = null
     geminiHarness.renderDialogs = false
@@ -707,6 +748,177 @@ test('Gemini redemption reports pending until settlement and preserves failed in
     lateSuccess.mockRestore()
   }
 })
+
+test('detached supplier clear and identity rebuild report the original environment and result', async () => {
+  const api = vi
+    .spyOn(apiModule, 'api')
+    .mockRejectedValueOnce(new ApiError('conflict', 409))
+    .mockRejectedValueOnce(
+      new ApiError('collision', 403, {
+        code: 'auth_forbidden',
+        details: { recovery: 'host_id_collision' },
+      })
+    )
+    .mockRejectedValueOnce(new ApiError('conflict', 409))
+    .mockResolvedValueOnce({ ok: true })
+  const failure = vi.spyOn(toast, 'error')
+  const success = vi.spyOn(toast, 'success')
+  const client = new QueryClient()
+  geminiHarness.hooks = { values: [], cursor: 0 }
+  geminiHarness.renderDialogs = true
+  const render = (child: ReactNode) => {
+    geminiHarness.hooks!.cursor = 0
+    geminiHarness.buttonClicks.length = 0
+    geminiHarness.inputs.length = 0
+    geminiHarness.confirmDialogs.length = 0
+    return renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <WriteBoundary>{child}</WriteBoundary>
+      </QueryClientProvider>
+    )
+  }
+  try {
+    const tag = (
+      <SupplierTagDialog
+        vm={{ id: 'env', supplier: { supplier_id: 'v1' } }}
+        open
+        preserveDraft
+        onOpenChange={vi.fn()}
+      />
+    )
+    render(tag)
+    geminiHarness.buttonClicks.find((b) => b.label === '清除标记')!.onClick!({
+      currentTarget: {} as HTMLElement,
+    })
+    render(tag)
+    geminiHarness.confirmDialogs[0].handleConfirm!()
+    await vi.waitFor(() =>
+      expect(failure).toHaveBeenCalledWith(
+        'Gemini 环境 env · 清除供应商标记失败，请核对状态后重试。'
+      )
+    )
+    geminiHarness.hooks = { values: [], cursor: 0 }
+    const redeem = (
+      <GeminiRedeemDialog mode='crag_subscription' onRedeemed={vi.fn()} />
+    )
+    render(redeem)
+    geminiHarness.inputs[0].onChange!({ target: { value: 'sample' } })
+    render(redeem)
+    geminiHarness.submitForm!({ preventDefault: vi.fn() })
+    await vi.waitFor(() => expect(render(redeem)).toContain('重建设备标识'))
+    geminiHarness.buttonClicks.find((b) => b.label === '重建设备标识')!
+      .onClick!()
+    render(redeem)
+    expect(geminiHarness.confirmDialogs[0].open).toBe(true)
+    geminiHarness.confirmDialogs[0].handleConfirm!()
+    await vi.waitFor(() =>
+      expect(failure).toHaveBeenCalledWith(
+        'Gemini 环境 env · 重建设备标识失败，请核对状态后重试。'
+      )
+    )
+    render(redeem)
+    geminiHarness.confirmDialogs[0].handleConfirm!()
+    await vi.waitFor(() =>
+      expect(success).toHaveBeenCalledWith(
+        'Gemini 环境 env · 重建设备标识成功，请重新提交兑换码。'
+      )
+    )
+    expect(api.mock.calls.slice(2).map(([path]) => path)).toEqual(
+      Array(2).fill('/api/panel/gemini/crag-subscription/rebuild-identity')
+    )
+  } finally {
+    geminiHarness.hooks = null
+    geminiHarness.renderDialogs = false
+    geminiHarness.submitForm = undefined
+    client.clear()
+    api.mockRestore()
+    failure.mockRestore()
+    success.mockRestore()
+  }
+})
+
+test.each([false, true])(
+  'official account and test chat use optional write tracking (%s)',
+  async (tracked) => {
+    const client = new QueryClient()
+    client.setQueryData(GOOGLE_AI_PLAN_STATUS_KEY, { supported: true })
+    const finish = vi.fn()
+    const begin = vi.fn(() => finish)
+    const tracker = tracked ? begin : undefined
+    const api = vi
+      .spyOn(apiModule, 'api')
+      .mockResolvedValueOnce({ ok: true, session: {} })
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce({ run_id: 'test' })
+      .mockResolvedValueOnce({ state: 'completed', text: 'OK' })
+      .mockRejectedValueOnce(new Error('offline'))
+    geminiHarness.buttonClicks.length = 0
+    geminiHarness.hooks = { values: [], cursor: 0 }
+    const capture =
+      vi.fn<(chat: ReturnType<typeof useGeminiTestChat>) => void>()
+    function Chat() {
+      capture(useGeminiTestChat('/env', tracker))
+      return null
+    }
+    try {
+      renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <GoogleAiPlanAccountCard envId='env' beginWrite={tracker} />
+        </QueryClientProvider>
+      )
+      const start = geminiHarness.buttonClicks.find(
+        (b) => b.label === '开始 Google AI Plan 授权'
+      )!.onClick!
+      await start()
+      await start()
+      geminiHarness.mountTestChat = true
+      renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <Chat />
+        </QueryClientProvider>
+      )
+      const chat = capture.mock.calls[0][0]
+      const input = { model: 'gemini-3-flash', prompt: 'hello' }
+      chat.start(input)
+      await vi.waitFor(() => expect(api).toHaveBeenCalledTimes(4))
+      chat.start(input)
+      await vi.waitFor(() => expect(api).toHaveBeenCalledTimes(5))
+      expect(
+        api.mock.calls.map(([path, options]) => [path, options?.method])
+      ).toEqual([
+        [
+          '/api/panel/gemini/google-ai-plan/environments/env/oauth/start',
+          'POST',
+        ],
+        [
+          '/api/panel/gemini/google-ai-plan/environments/env/oauth/start',
+          'POST',
+        ],
+        ['/env/test-chat', 'POST'],
+        ['/env/test-chat/test', undefined],
+        ['/env/test-chat', 'POST'],
+      ])
+      expect(begin.mock.calls).toEqual(
+        tracked
+          ? [
+              ['生成官方 OAuth 授权链接'],
+              ['生成官方 OAuth 授权链接'],
+              ['连通性测试'],
+              ['连通性测试'],
+            ]
+          : []
+      )
+      expect(finish.mock.calls.map(([result]) => result)).toEqual(
+        tracked ? ['success', 'error', 'success', 'error'] : []
+      )
+    } finally {
+      geminiHarness.hooks = null
+      geminiHarness.mountTestChat = false
+      api.mockRestore()
+      client.clear()
+    }
+  }
+)
 
 test('Gemini import renders streamlined 2-choice OAuth / RT-JSON flow without API key or clutter', () => {
   const html = showGemini(true)

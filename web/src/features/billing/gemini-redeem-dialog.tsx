@@ -6,7 +6,6 @@ import {
   type FormEvent,
   type RefObject,
 } from 'react'
-import { toast } from 'sonner'
 import { api, isApiError } from '@/lib/api'
 import { isGeminiHostIssue } from '@/lib/gemini-recovery'
 import { Button } from '@/components/ui/button'
@@ -23,6 +22,7 @@ import {
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { ConfirmDialog } from '@/components/confirm-dialog'
+import { useGeminiWrite } from '@/features/import/gemini-operations'
 import { GeminiMaintenanceLink } from '@/features/settings/gemini-maintenance-link'
 
 type SubscriptionRedeemResult = {
@@ -68,7 +68,6 @@ export function GeminiRedeemDialog({
   confirmDiscard = false,
   syncPending = false,
   onDirtyChange,
-  onPendingChange,
   onRedeemed,
 }: {
   mode?: 'legacy_release' | 'crag_subscription'
@@ -78,7 +77,6 @@ export function GeminiRedeemDialog({
   confirmDiscard?: boolean
   syncPending?: boolean
   onDirtyChange?: (dirty: boolean) => void
-  onPendingChange?: (pending: boolean) => void
   onRedeemed: () => void
 }) {
   const isSubscriptionMode = mode === 'crag_subscription'
@@ -104,6 +102,7 @@ export function GeminiRedeemDialog({
   const trigger = useRef<HTMLButtonElement>(null)
   const discardTarget = useRef<HTMLElement | null>(null)
   const codeId = useId()
+  const begin = useGeminiWrite()
 
   const dirty = Boolean(code)
   useEffect(() => onDirtyChange?.(dirty), [dirty, onDirtyChange])
@@ -115,6 +114,7 @@ export function GeminiRedeemDialog({
   async function rebuildIdentity() {
     if (rebuildingRef.current || redeeming.current || pending) return
     rebuildingRef.current = true
+    const finish = begin?.('重建设备标识')
     setRebuilding(true)
     setRebuildError(null)
     setRebuildNotice(undefined)
@@ -123,6 +123,7 @@ export function GeminiRedeemDialog({
         method: 'POST',
         body: '{}',
       })
+      finish?.('success')
       setConfirmRebuild(false)
       setRebuildError(null)
       setError(null)
@@ -131,6 +132,7 @@ export function GeminiRedeemDialog({
       )
       onRedeemed()
     } catch (failure) {
+      finish?.('error')
       setRebuildError(
         isApiError(failure) && isDisplayableRedeemError(failure.code)
           ? failure.message
@@ -156,14 +158,16 @@ export function GeminiRedeemDialog({
       return
     redeeming.current = true
     // 提交按钮即将禁用，详情内的只读输入仍能接住焦点，失败后可直接重试。
-    if (onPendingChange) codeInput.current?.focus({ preventScroll: true })
-    onPendingChange?.(true)
+    if (begin) codeInput.current?.focus({ preventScroll: true })
     setPending(true)
     setError(null)
     setRebuildNotice(undefined)
     const useSubscriptionEndpoint =
       trimmed.startsWith('CRAGR1.') ||
       (isSubscriptionMode && !trimmed.startsWith('CGG1-'))
+    const finish = begin?.(
+      useSubscriptionEndpoint ? 'CRAGGemini 兑换' : '兑换 CRAGGemini 内核'
+    )
     try {
       if (useSubscriptionEndpoint) {
         const result = await api<SubscriptionRedeemResult>(
@@ -192,13 +196,10 @@ export function GeminiRedeemDialog({
           `CRAGGemini ${result.kernel_version} 已激活。Google 账号仍需单独授权。`
         )
       }
-      // 库存移除环境时详情会卸载。此时通过全局通知交付结果，不携带兑换码。
-      if (onPendingChange && !codeInput.current)
-        toast.success('CRAGGemini 兑换成功。')
+      finish?.('success')
       onRedeemed()
     } catch (failure) {
-      if (onPendingChange && !codeInput.current)
-        toast.error('CRAGGemini 兑换未成功，请核对宿主订阅状态后重试。')
+      finish?.('error')
       const details = isApiError(failure)
         ? (failure.details as
             { recovery?: unknown; authority_request_id?: unknown } | undefined)
@@ -222,7 +223,6 @@ export function GeminiRedeemDialog({
       })
     } finally {
       redeeming.current = false
-      onPendingChange?.(false)
       setPending(false)
     }
   }
