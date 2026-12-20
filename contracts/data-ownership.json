@@ -271,6 +271,9 @@
     "rust"
    ]
   },
+  "scheduler_seat_writer_floor": {
+   "writers": []
+  },
   "scheduler_sticky_bindings": {
    "writers": [
     "node",
