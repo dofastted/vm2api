@@ -1013,6 +1013,10 @@ impl UsageLogStreamHub {
         self.metrics.active_subscribers.load(Ordering::Acquire)
     }
 
+    pub fn now_ms(&self) -> i64 {
+        (self.clock)()
+    }
+
     /// Wake active session streams to re-verify session/role validity immediately (e.g. after
     /// `POST /api/panel/logout` or `/api/panel/users*` mutations).
     pub fn bump_auth_revision(&self) {
@@ -1121,7 +1125,14 @@ impl UsageLogStreamHub {
         };
 
         let (replay, prior_inflight) = match after.map(js_trim).filter(|s| !s.is_empty()) {
-            None => (Vec::new(), Vec::new()),
+            None => {
+                let prior = g
+                    .active_inflight
+                    .values()
+                    .flat_map(|t| t.versions.iter().cloned())
+                    .collect();
+                (Vec::new(), prior)
+            }
             Some(cursor) => {
                 self.metrics.reconnects.fetch_add(1, Ordering::Relaxed);
                 let Some((epoch, seq_str)) = cursor.rsplit_once(':') else {
@@ -1164,12 +1175,17 @@ impl UsageLogStreamHub {
         };
 
         g.reset_coalesce_active = false;
+        g.idle_gap = false;
+        self.idle_gap_hint.store(false, Ordering::Release);
         let rx = self.tx.subscribe();
         self.metrics
             .active_subscribers
-            .fetch_add(1, Ordering::AcqRel);
-        self.last_subscriber_seen_ms
-            .store(now_ms, Ordering::Release);
+            .fetch_add(1, Ordering::SeqCst);
+        self.last_subscriber_seen_ms.store(now_ms, Ordering::SeqCst);
+        drop(g);
+        // Pair with `has_recent_subscribers_or_mark_idle`'s `SeqCst` fence so any concurrent
+        // producer write + interest check is linearly ordered with this subscribe + snapshot.
+        std::sync::atomic::fence(Ordering::SeqCst);
         let guard = SubscriberGuard {
             metrics: Arc::clone(&self.metrics),
             last_seen: Arc::clone(&self.last_subscriber_seen_ms),
@@ -1407,13 +1423,39 @@ impl UsageLogStreamHub {
         last > 0 && now_ms.saturating_sub(last) <= self.cfg.ring_max_age_ms
     }
 
+    /// Synchronized check-or-mark-idle paired with [`Self::subscribe`]:
+    /// - Executes a `SeqCst` fence before reading subscriber state so prior producer writes
+    ///   (e.g. `GatewayLogSink.inflight.insert`) are globally visible first.
+    /// - Returns `true` when a subscriber is active or within `ring_max_age_ms`.
+    /// - On the transition to idle, acquires `ring.lock()` and re-checks `has_recent_subscribers`
+    ///   so a concurrent `subscribe()` can never have its cleared `idle_gap` clobbered back to
+    ///   `true`. Subsequent idle checks stay lock-free via `idle_gap_hint`.
+    pub fn has_recent_subscribers_or_mark_idle(&self) -> bool {
+        self.has_recent_subscribers_or_mark_idle_at((self.clock)())
+    }
+
+    pub fn has_recent_subscribers_or_mark_idle_at(&self, now_ms: i64) -> bool {
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.has_recent_subscribers(now_ms) {
+            return true;
+        }
+        if self.idle_gap_hint.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut g = self.ring.lock();
+        if self.has_recent_subscribers(now_ms) {
+            return true;
+        }
+        g.idle_gap = true;
+        self.idle_gap_hint.store(true, Ordering::Release);
+        false
+    }
+
     /// Record that events were skipped while no recent subscribers existed so the next
     /// `subscribe()` rotates the epoch before serving any resumed cursor.
-    /// Lock-free on repeated calls while already marked idle.
+    /// Serializes with `subscribe()` under `ring.lock()` and stays lock-free once marked.
     pub fn mark_idle_gap(&self) {
-        if !self.idle_gap_hint.swap(true, Ordering::AcqRel) {
-            self.ring.lock().idle_gap = true;
-        }
+        let _ = self.has_recent_subscribers_or_mark_idle();
     }
 
     async fn run_worker(

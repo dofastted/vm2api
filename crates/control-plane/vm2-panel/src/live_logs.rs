@@ -370,6 +370,48 @@ impl LiveLogs {
         snapshot.map(|e| Value::Object(format_inflight_owned(e, now)))
     }
 
+    /// Check in O(1) that `request_id` is not already in `recent`, and if not, return the
+    /// formatted in-flight entry for SSE projection WITHOUT duplicating the entry into
+    /// `LiveLogs.inflight` (used when `gateway_inflight` is already the single authoritative
+    /// in-flight source).
+    pub fn format_inflight_if_not_recent(
+        &self,
+        request_id: &str,
+        entry: Map<String, Value>,
+        now: i64,
+    ) -> Option<Value> {
+        if request_id.is_empty() {
+            return None;
+        }
+        {
+            let mut g = self.inner.lock();
+            prune_recent(&mut g, now);
+            if recent_contains(&mut g, request_id) {
+                return None;
+            }
+        }
+        let (stored, _) = build_start_entry(request_id, entry, now);
+        Some(Value::Object(format_inflight_owned(stored, now)))
+    }
+
+    /// Snapshot all currently active in-flight raw entries (merging `gateway_inflight` and local
+    /// `LiveLogs.inflight`, excluding already-finished `recent` entries, with no limit truncation).
+    pub fn snapshot_inflight(&self, now: i64) -> Vec<Value> {
+        let gateway_entries = self
+            .gateway_inflight
+            .get()
+            .map(|snapshot| snapshot())
+            .unwrap_or_default();
+        let mut by_id: IndexMap<String, Value> = IndexMap::new();
+        let mut g = self.inner.lock();
+        prune_inflight(&mut g, REQ_TTL_MS, now);
+        self.sync_inflight_len(&g);
+        prune_recent(&mut g, now);
+        merge_inflight_sources(&mut by_id, gateway_entries, &g, now);
+        drop(g);
+        by_id.into_values().collect()
+    }
+
     /// `GET /api-keys`'s `liveInflightByKey` (panel-routes.mjs:3655): the first 500 live rows
     /// (`listLiveAndRecent({ limit: 500, includeRecent: false })`), counted per `api_key_id`.
     pub fn inflight_by_key(&self, now: i64) -> std::collections::HashMap<String, u64> {
@@ -399,18 +441,7 @@ impl LiveLogs {
         prune_inflight(&mut g, REQ_TTL_MS, now);
         self.sync_inflight_len(&g);
         prune_recent(&mut g, now);
-        for entry in gateway_entries {
-            if let Some(id) = entry.get("request_id").and_then(Value::as_str) {
-                if !g.recent_counts.contains_key(id) {
-                    by_id.insert(id.to_owned(), entry);
-                }
-            }
-        }
-        for e in g.inflight.values() {
-            let f = format_inflight(e, now);
-            let id = f.get("request_id").map(to_js_string).unwrap_or_default();
-            by_id.insert(id, Value::Object(f));
-        }
+        merge_inflight_sources(&mut by_id, gateway_entries, &g, now);
         if include_recent {
             for (entry, at) in &g.recent {
                 if now - at <= RECENT_TTL_MS {
@@ -511,6 +542,39 @@ impl LiveLogs {
             }
         }
         out
+    }
+}
+
+fn entry_freshness_ms(v: &Value) -> f64 {
+    n_or(v.get("updated_at"))
+        .or_else(|| n_or(v.get("started_at")))
+        .unwrap_or(0.0)
+}
+
+fn merge_inflight_sources(
+    by_id: &mut IndexMap<String, Value>,
+    gateway_entries: Vec<Value>,
+    g: &Inner,
+    now: i64,
+) {
+    for entry in gateway_entries {
+        if let Some(id) = entry.get("request_id").and_then(Value::as_str) {
+            if !g.recent_counts.contains_key(id) {
+                by_id.insert(id.to_owned(), entry);
+            }
+        }
+    }
+    for e in g.inflight.values() {
+        let f = format_inflight(e, now);
+        let id = f.get("request_id").map(to_js_string).unwrap_or_default();
+        let local_val = Value::Object(f);
+        let should_insert = match by_id.get(&id) {
+            Some(existing) => entry_freshness_ms(&local_val) > entry_freshness_ms(existing),
+            None => true,
+        };
+        if should_insert {
+            by_id.insert(id, local_val);
+        }
     }
 }
 

@@ -15,7 +15,7 @@ use crate::sse::{SseFrame, SseOptions, sse_response};
 use crate::state::PanelState;
 use crate::usage::{Query, UsageDeps, unavailable, usage_log_filters};
 use crate::usage_log_stream::{
-    BroadcastItem, CompiledStreamFilter, KeyOwnerCheck, log_remove_sse_frame,
+    BroadcastItem, CompiledStreamFilter, KeyOwnerCheck, UsageLogStreamEvent, log_remove_sse_frame,
     snapshot_required_409_body, snapshot_required_sse_frame, usage_logs_stream_after,
 };
 use axum::Extension;
@@ -159,12 +159,50 @@ async fn usage_logs_stream(
 
     let after = usage_logs_stream_after(&meta.search, meta.headers.get_or_empty("last-event-id"));
     let now = state.now();
+    // For cursorless (`after = None`) handshakes, snapshot live in-flight entries immediately
+    // before AND after `subscribe(None, now)` (with zero `.await` in between) so requests visible
+    // in the initial snapshot — including those completing concurrently during handshake — are
+    // tracked in `sent_inflight_ids` and emit `log_remove` if their terminal state is filtered out.
+    let pre_live_inflight = if after.is_none() {
+        d.live.snapshot_inflight(now)
+    } else {
+        Vec::new()
+    };
     let mut sub = match d.log_stream.subscribe(after.as_deref(), now) {
         Ok(s) => s,
         Err(snapshot) => {
             return json(StatusCode::CONFLICT, &snapshot_required_409_body(&snapshot));
         }
     };
+    let post_live_inflight = if after.is_none() {
+        d.live.snapshot_inflight(now)
+    } else {
+        Vec::new()
+    };
+    let mut handshake_inflight: Vec<UsageLogStreamEvent> = Vec::new();
+    if after.is_none() {
+        let mut seen_pre: std::collections::HashMap<String, Value> =
+            std::collections::HashMap::with_capacity(pre_live_inflight.len());
+        for raw in pre_live_inflight {
+            if let Some(ev) = live_raw_to_handshake_event(&raw, now) {
+                seen_pre.insert(ev.request_id.clone(), raw);
+                handshake_inflight.push(ev);
+            }
+        }
+        for raw in post_live_inflight {
+            let id = raw
+                .get("request_id")
+                .filter(|v| vm2_store::jscompat_local::truthy(v))
+                .map(vm2_store::jscompat_local::to_js_string)
+                .unwrap_or_default();
+            if !id.is_empty() && seen_pre.get(&id) == Some(&raw) {
+                continue;
+            }
+            if let Some(ev) = live_raw_to_handshake_event(&raw, now) {
+                handshake_inflight.push(ev);
+            }
+        }
+    }
 
     // Register stream ticket BEFORE any `.await` (e.g. PG session/owner lookup) so `close_all()`
     // during shutdown/handover is never missed while awaiting PG.
@@ -247,11 +285,18 @@ async fn usage_logs_stream(
     // batched PG query. Fail closed on ANY error whenever tenant ownership verification is needed.
     let mut owner_check_key_ids: Vec<String> = Vec::new();
     let mut all_replay_key_ids: Vec<String> = Vec::new();
-    if filter.owner_user_id.is_some() && (!sub.replay.is_empty() || !sub.prior_inflight.is_empty())
-    {
-        for ev in sub.replay.iter().chain(sub.prior_inflight.iter()) {
-            if !filter.is_directly_owned(&ev.event) {
-                if let Some(kid) = ev.event.api_key_id() {
+    let has_handshake_or_replay =
+        !sub.replay.is_empty() || !sub.prior_inflight.is_empty() || !handshake_inflight.is_empty();
+    if filter.owner_user_id.is_some() && has_handshake_or_replay {
+        for ev in sub
+            .replay
+            .iter()
+            .chain(sub.prior_inflight.iter())
+            .map(|p| p.event.as_ref())
+            .chain(handshake_inflight.iter())
+        {
+            if !filter.is_directly_owned(ev) {
+                if let Some(kid) = ev.api_key_id() {
                     if !owner_check_key_ids.contains(&kid) {
                         owner_check_key_ids.push(kid.clone());
                     }
@@ -329,9 +374,7 @@ async fn usage_logs_stream(
                 )
             }
         }
-    } else if filter.owner_user_id.is_some()
-        && (!sub.replay.is_empty() || !sub.prior_inflight.is_empty())
-    {
+    } else if filter.owner_user_id.is_some() && has_handshake_or_replay {
         (Some(std::collections::HashMap::new()), None)
     } else {
         (None, None)
@@ -350,8 +393,14 @@ async fn usage_logs_stream(
         None => KeyOwnerCheck::PublishTime,
     };
     if filter.session_filter_active() {
-        for ev in sub.prior_inflight.iter().chain(sub.replay.iter()) {
-            if !filter.learn_session_if_owned(&ev.event, replay_owner_check) {
+        for ev in sub
+            .prior_inflight
+            .iter()
+            .map(|p| p.event.as_ref())
+            .chain(handshake_inflight.iter())
+            .chain(sub.replay.iter().map(|p| p.event.as_ref()))
+        {
+            if !filter.learn_session_if_owned(ev, replay_owner_check) {
                 let (entries, bytes) = filter.session_alias_stats();
                 let (max_entries, max_bytes) = filter.session_alias_limits();
                 tracing::warn!(
@@ -369,53 +418,65 @@ async fn usage_logs_stream(
             }
         }
     }
-    for prior in &sub.prior_inflight {
-        if filter.matches(&prior.event, replay_owner_check) && !prior.event.request_id.is_empty() {
-            if !sent_inflight_ids.contains(&prior.event.request_id)
+    let mut replay_frames: VecDeque<SseFrame> = VecDeque::new();
+    for ev in sub
+        .prior_inflight
+        .iter()
+        .map(|p| p.event.as_ref())
+        .chain(handshake_inflight.iter())
+    {
+        if filter.matches(ev, replay_owner_check) && !ev.request_id.is_empty() {
+            if !sent_inflight_ids.contains(&ev.request_id)
                 && sent_inflight_ids.len() >= MAX_TRACKED_INFLIGHT_PER_SUB
             {
-                d.log_stream
-                    .metrics()
-                    .conflict_409
-                    .fetch_add(1, Ordering::Relaxed);
-                let snap = crate::sse::SnapshotRequired {
-                    message: "in-flight tracking capacity exceeded during resume".to_owned(),
-                    current_epoch: d.log_stream.current_epoch(),
-                    oldest_seq: 0,
-                    latest_seq: 0,
-                };
-                return json(StatusCode::CONFLICT, &snapshot_required_409_body(&snap));
+                if after.is_some() {
+                    d.log_stream
+                        .metrics()
+                        .conflict_409
+                        .fetch_add(1, Ordering::Relaxed);
+                    let snap = crate::sse::SnapshotRequired {
+                        message: "in-flight tracking capacity exceeded during resume".to_owned(),
+                        current_epoch: d.log_stream.current_epoch(),
+                        oldest_seq: 0,
+                        latest_seq: 0,
+                    };
+                    return json(StatusCode::CONFLICT, &snapshot_required_409_body(&snap));
+                }
+                replay_frames.push_back(snapshot_required_sse_frame());
+                replay_done = true;
+                break;
             }
-            sent_inflight_ids.insert(prior.event.request_id.clone());
+            sent_inflight_ids.insert(ev.request_id.clone());
         }
     }
 
-    let mut replay_frames: VecDeque<SseFrame> = VecDeque::new();
     let mut last_sent_seq: u64 = 0;
-    for ev in sub.replay {
-        last_sent_seq = last_sent_seq.max(ev.seq);
-        let matched = filter.matches(&ev.event, replay_owner_check);
-        if matched {
-            if ev.event.in_flight {
-                if !ev.event.request_id.is_empty() {
-                    if !sent_inflight_ids.contains(&ev.event.request_id)
-                        && sent_inflight_ids.len() >= MAX_TRACKED_INFLIGHT_PER_SUB
-                    {
-                        replay_frames.push_back(snapshot_required_sse_frame());
-                        replay_done = true;
-                        break;
+    if !replay_done {
+        for ev in sub.replay {
+            last_sent_seq = last_sent_seq.max(ev.seq);
+            let matched = filter.matches(&ev.event, replay_owner_check);
+            if matched {
+                if ev.event.in_flight {
+                    if !ev.event.request_id.is_empty() {
+                        if !sent_inflight_ids.contains(&ev.event.request_id)
+                            && sent_inflight_ids.len() >= MAX_TRACKED_INFLIGHT_PER_SUB
+                        {
+                            replay_frames.push_back(snapshot_required_sse_frame());
+                            replay_done = true;
+                            break;
+                        }
+                        sent_inflight_ids.insert(ev.event.request_id.clone());
                     }
-                    sent_inflight_ids.insert(ev.event.request_id.clone());
+                } else if !ev.event.request_id.is_empty() {
+                    sent_inflight_ids.shift_remove(&ev.event.request_id);
                 }
-            } else if !ev.event.request_id.is_empty() {
-                sent_inflight_ids.shift_remove(&ev.event.request_id);
+                replay_frames.push_back(ev.to_sse_frame_with_key_names(replay_key_names.as_ref()));
+            } else if !ev.event.in_flight
+                && !ev.event.request_id.is_empty()
+                && sent_inflight_ids.shift_remove(&ev.event.request_id)
+            {
+                replay_frames.push_back(log_remove_sse_frame(&ev.cursor, &ev.event.request_id));
             }
-            replay_frames.push_back(ev.to_sse_frame_with_key_names(replay_key_names.as_ref()));
-        } else if !ev.event.in_flight
-            && !ev.event.request_id.is_empty()
-            && sent_inflight_ids.shift_remove(&ev.event.request_id)
-        {
-            replay_frames.push_back(log_remove_sse_frame(&ev.cursor, &ev.event.request_id));
         }
     }
 
@@ -583,6 +644,41 @@ async fn usage_logs_stream(
             abort_rx: abort_rx_for_sse,
         },
     )
+}
+
+fn live_raw_to_handshake_event(raw: &Value, now_ms: i64) -> Option<UsageLogStreamEvent> {
+    let normalized = crate::live_logs::normalize_live_raw_entry(raw, now_ms);
+    let request_id = normalized
+        .get("request_id")
+        .filter(|v| vm2_store::jscompat_local::truthy(v))
+        .map(vm2_store::jscompat_local::to_js_string)
+        .unwrap_or_default();
+    if request_id.is_empty() {
+        return None;
+    }
+    let created_at_ms = normalized
+        .get("created_at")
+        .and_then(|v| {
+            vm2_store::jscompat_local::parse_date_ms(&vm2_store::jscompat_local::to_js_string(v))
+        })
+        .unwrap_or(now_ms);
+    let row_id = normalized
+        .get("id")
+        .filter(|v| vm2_store::jscompat_local::truthy(v))
+        .map(vm2_store::jscompat_local::to_js_string)
+        .unwrap_or_else(|| format!("live_{request_id}"));
+    Some(UsageLogStreamEvent {
+        request_id,
+        version: 0,
+        in_flight: true,
+        created_at_ms,
+        row_id,
+        raw_row: Arc::new(normalized),
+        api_key_owner: None,
+        published_key_name: None,
+        projected_json: Arc::new(String::new()),
+        approx_bytes: 0,
+    })
 }
 
 enum LiveMatchOutcome {
@@ -6124,6 +6220,238 @@ mod stream_tests {
         let _ = admin_client
             .batch_execute(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
             .await;
+    }
+
+    #[tokio::test]
+    async fn r9_p2_2_cursorless_handshake_tracks_visible_inflight_and_emits_log_remove_with_tenant_isolation_and_cap()
+     {
+        let h = make_harness(UsageLogStreamConfig {
+            batch_window: Duration::from_millis(10),
+            ..UsageLogStreamConfig::default()
+        });
+        let now = h.state.now();
+
+        // Cold-start gateway_inflight backing store (0 prior SSE events in RingState).
+        let gw_rows: Arc<parking_lot::Mutex<Vec<Value>>> = Arc::new(parking_lot::Mutex::new(vec![
+            json!({
+                "request_id": "req-r9-p2-2-ok",
+                "in_flight": true,
+                "started_at": now - 500,
+                "model": "ok",
+                "requested_model": "ok",
+                "user_id": "u-a",
+                "phase": "routing",
+            }),
+            json!({
+                "request_id": "req-r9-p2-2-foreign",
+                "in_flight": true,
+                "started_at": now - 400,
+                "model": "ok",
+                "requested_model": "ok",
+                "user_id": "u-b",
+                "phase": "routing",
+            }),
+        ]));
+        let gw_reader = Arc::clone(&gw_rows);
+        h.usage
+            .live
+            .gateway_inflight
+            .get_or_init(|| Box::new(move || gw_reader.lock().clone()));
+
+        let tok_a = h
+            .state
+            .sessions
+            .create(
+                "alice",
+                None,
+                NewSession {
+                    role: Some("user".into()),
+                    user_id: Some(json!("u-a")),
+                    ..Default::default()
+                },
+                now,
+            )
+            .await;
+
+        // 1. Cold-start cursorless SSE handshake for admin & tenant A with `model=ok`.
+        let res_admin = open_stream(
+            &h.state,
+            "/api/panel/usage-logs/stream?model=ok",
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(res_admin.status(), StatusCode::OK);
+        let mut body_admin = res_admin.into_body();
+        assert_eq!(
+            read_sse_frame(&mut body_admin)
+                .await
+                .expect("admin connected")
+                .raw,
+            ": connected\n\n"
+        );
+
+        let res_a = open_stream(
+            &h.state,
+            "/api/panel/usage-logs/stream?model=ok",
+            Some(&tok_a),
+            None,
+        )
+        .await;
+        assert_eq!(res_a.status(), StatusCode::OK);
+        let mut body_a = res_a.into_body();
+        assert_eq!(
+            read_sse_frame(&mut body_a)
+                .await
+                .expect("tenant A connected")
+                .raw,
+            ": connected\n\n"
+        );
+
+        // 2. Both in-flight requests finish with `model = "other"` (no longer matching `model=ok`),
+        //    followed by a matching fence request `req-r9-p2-2-fence` (`model = "ok"`, `user_id = "user-a"`).
+        gw_rows.lock().clear();
+        h.usage.log_stream.notify_live_recent(
+            "req-r9-p2-2-ok".into(),
+            json!({
+                "request_id": "req-r9-p2-2-ok",
+                "in_flight": false,
+                "status": 200,
+                "model": "other",
+                "requested_model": "other",
+                "user_id": "u-a",
+                "completed_at": now + 100,
+                "_live_recent_only": true,
+            }),
+            now + 100,
+        );
+        h.usage.log_stream.notify_live_recent(
+            "req-r9-p2-2-foreign".into(),
+            json!({
+                "request_id": "req-r9-p2-2-foreign",
+                "in_flight": false,
+                "status": 200,
+                "model": "other",
+                "requested_model": "other",
+                "user_id": "u-b",
+                "completed_at": now + 110,
+                "_live_recent_only": true,
+            }),
+            now + 110,
+        );
+        h.usage.log_stream.notify_live_recent(
+            "req-r9-p2-2-fence".into(),
+            json!({
+                "request_id": "req-r9-p2-2-fence",
+                "in_flight": false,
+                "status": 200,
+                "model": "ok",
+                "requested_model": "ok",
+                "user_id": "u-a",
+                "completed_at": now + 120,
+                "_live_recent_only": true,
+            }),
+            now + 120,
+        );
+        h.usage.log_stream.flush_pending().await;
+
+        // Admin MUST receive log_remove for both `req-r9-p2-2-ok` and `req-r9-p2-2-foreign` before fence.
+        let mut admin_removes = Vec::new();
+        loop {
+            let f = tokio::time::timeout(Duration::from_secs(2), read_sse_frame(&mut body_admin))
+                .await
+                .expect("admin frame timeout")
+                .expect("admin frame");
+            if f.event.as_deref() == Some("log_remove") {
+                let v: Value = serde_json::from_str(f.data.as_deref().unwrap()).unwrap();
+                admin_removes.push(v["requestId"].as_str().unwrap().to_owned());
+            } else if f.event.as_deref() == Some("log") {
+                let v: Value = serde_json::from_str(f.data.as_deref().unwrap()).unwrap();
+                if v["requestId"] == "req-r9-p2-2-fence" {
+                    break;
+                }
+            }
+        }
+        assert!(
+            admin_removes.iter().any(|id| id == "req-r9-p2-2-ok"),
+            "admin cursorless handshake must emit log_remove for req-r9-p2-2-ok before fence, got {admin_removes:?}"
+        );
+        assert!(
+            admin_removes.iter().any(|id| id == "req-r9-p2-2-foreign"),
+            "admin cursorless handshake must emit log_remove for req-r9-p2-2-foreign before fence, got {admin_removes:?}"
+        );
+
+        // Tenant A MUST receive log_remove ONLY for `req-r9-p2-2-ok`, NEVER for `req-r9-p2-2-foreign`!
+        let mut a_removes = Vec::new();
+        loop {
+            let f = tokio::time::timeout(Duration::from_secs(2), read_sse_frame(&mut body_a))
+                .await
+                .expect("tenant A frame timeout")
+                .expect("tenant A frame");
+            if f.event.as_deref() == Some("log_remove") {
+                let v: Value = serde_json::from_str(f.data.as_deref().unwrap()).unwrap();
+                a_removes.push(v["requestId"].as_str().unwrap().to_owned());
+            } else if f.event.as_deref() == Some("log") {
+                let v: Value = serde_json::from_str(f.data.as_deref().unwrap()).unwrap();
+                if v["requestId"] == "req-r9-p2-2-fence" {
+                    break;
+                }
+            }
+        }
+        assert_eq!(
+            a_removes,
+            vec!["req-r9-p2-2-ok".to_owned()],
+            "tenant A must receive log_remove ONLY for its own visible in-flight request (no cross-tenant leak)"
+        );
+
+        // 3. 4,096 cap & safe snapshot degradation on cursorless handshake.
+        {
+            let mut rows = gw_rows.lock();
+            rows.clear();
+            for i in 0..4_097usize {
+                rows.push(json!({
+                    "request_id": format!("req-r9-cap-{i:04}"),
+                    "in_flight": true,
+                    "started_at": now - 100,
+                    "model": "ok",
+                    "requested_model": "ok",
+                    "phase": "routing",
+                }));
+            }
+        }
+        let res_cap = open_stream(
+            &h.state,
+            "/api/panel/usage-logs/stream?model=ok",
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(res_cap.status(), StatusCode::OK);
+        let mut body_cap = res_cap.into_body();
+        assert_eq!(
+            read_sse_frame(&mut body_cap)
+                .await
+                .expect("cap connected")
+                .raw,
+            ": connected\n\n"
+        );
+        let f_snap = tokio::time::timeout(Duration::from_secs(2), read_sse_frame(&mut body_cap))
+            .await
+            .expect("cap snapshot_required timeout")
+            .expect("cap snapshot_required frame");
+        assert_eq!(f_snap.event.as_deref(), Some("snapshot_required"));
+        assert!(f_snap.id.is_none());
+        assert_eq!(
+            f_snap.data.as_deref(),
+            Some(r#"{"code":"snapshot_required"}"#)
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), read_sse_frame(&mut body_cap))
+                .await
+                .expect("cap EOF timeout")
+                .is_none(),
+            "stream must close cleanly after snapshot_required when 4096 tracking cap is exceeded"
+        );
     }
 }
 

@@ -978,8 +978,14 @@ fn format_live_inflight_json(req_id: &str, meta: &InflightMeta, updated_at_ms: u
     row.to_string()
 }
 
+#[derive(Clone, Debug)]
+struct StoredInflight {
+    meta: InflightMeta,
+    updated_at_ms: u64,
+}
+
 fn schedule_stale_finishes(
-    inflight: &DashMap<CompactString, InflightMeta>,
+    inflight: &DashMap<CompactString, StoredInflight>,
     flushed_in_redis: &HashSet<String>,
     flushed_sessions: &HashMap<String, String>,
     pending_recent: &mut HashMap<String, (u64, String, bool)>,
@@ -1056,7 +1062,7 @@ pub struct GatewayLogSink {
     synchronous_commit: bool,
     max_debug_bytes: usize,
     queues: Mutex<Queues>,
-    inflight: DashMap<CompactString, InflightMeta>,
+    inflight: DashMap<CompactString, StoredInflight>,
     pub panel_recent: OnceLock<PanelRecent>,
     live_sync: Mutex<LiveSyncState>,
     live_wake: Arc<Notify>,
@@ -2074,7 +2080,10 @@ impl GatewayLogSink {
     }
 
     pub fn inflight_snapshot(&self) -> Vec<InflightMeta> {
-        self.inflight.iter().map(|e| e.value().clone()).collect()
+        self.inflight
+            .iter()
+            .map(|e| e.value().meta.clone())
+            .collect()
     }
 
     pub fn panel_inflight(&self) -> Vec<serde_json::Value> {
@@ -2083,8 +2092,14 @@ impl GatewayLogSink {
             .iter()
             .map(|entry| {
                 let id = entry.key().to_string();
-                let started_at_ms = entry.started_at_ms;
-                let row = live_inflight_row(&id, entry.value(), started_at_ms);
+                let stored = entry.value();
+                let started_at_ms = if stored.meta.started_at_ms == 0 {
+                    stored.updated_at_ms
+                } else {
+                    stored.meta.started_at_ms
+                };
+                let mut row = live_inflight_row(&id, &stored.meta, started_at_ms);
+                row["updated_at"] = serde_json::json!(stored.updated_at_ms);
                 (started_at_ms, id, row)
             })
             .collect();
@@ -2332,18 +2347,16 @@ impl GatewayLogSink {
 
     fn enqueue_live_recent_entry(
         &self,
-        (req_id, completed_at_ms, summary): (
-            String,
-            u64,
-            serde_json::Map<String, serde_json::Value>,
-        ),
+        req_id: String,
+        completed_at_ms: u64,
+        summary: &serde_json::Map<String, serde_json::Value>,
         notify_hint: bool,
     ) {
         if req_id.trim().is_empty() {
             return;
         }
         if let Some(publish) = self.panel_recent.get() {
-            publish(&req_id, &summary, completed_at_ms);
+            publish(&req_id, summary, completed_at_ms);
         }
         if self.cache.is_none() {
             return;
@@ -2351,7 +2364,7 @@ impl GatewayLogSink {
         self.counters
             .live_recent_enqueued
             .fetch_add(1, Ordering::Relaxed);
-        let payload_json = serde_json::Value::Object(summary).to_string();
+        let payload_json = serde_json::to_string(summary).unwrap_or_else(|_| "{}".to_owned());
         let should_wake_live = {
             let mut state = self.live_sync.lock();
             if let Some(LiveInflightOp::Finish { recent, .. }) = state.pending.get_mut(&req_id) {
@@ -2410,8 +2423,8 @@ impl LogSink for GatewayLogSink {
             q.usage.push_back(row);
             q.total_len() >= self.batch_size
         };
-        if let Some(entry) = recent_bridge {
-            self.enqueue_live_recent_entry(entry, false);
+        if let Some((req_id, completed_at_ms, summary)) = recent_bridge {
+            self.enqueue_live_recent_entry(req_id, completed_at_ms, &summary, false);
         }
         if should_wake {
             self.wake.notify_one();
@@ -2426,15 +2439,16 @@ impl LogSink for GatewayLogSink {
             return;
         }
         let (req_id, entry_ts, summary) = live_recent_row_with_mode(row, completed_at_ms, true);
-        let has_lifecycle = self.has_lifecycle_interest(LifecycleEventKind::LiveRecentOnly);
-        let payload_json =
-            has_lifecycle.then(|| serde_json::Value::Object(summary.clone()).to_string());
+        // 1. Publish to `panel_recent` / Redis queue FIRST so concurrent first-subscriber
+        //    snapshots observe the entry before checking lifecycle/SSE observer interest.
         if self.cache.is_some() || self.panel_recent.get().is_some() {
             // Two-phase ordering: publish Redis Pub/Sub hint ONLY after `flush_live_inflight`
             // successfully commits `live:recent:req:{id}` to Redis.
-            self.enqueue_live_recent_entry((req_id.clone(), entry_ts, summary), true);
+            self.enqueue_live_recent_entry(req_id.clone(), entry_ts, &summary, true);
         }
-        if let Some(payload_json) = payload_json {
+        // 2. Check lifecycle interest STRICTLY AFTER publishing.
+        if self.has_lifecycle_interest(LifecycleEventKind::LiveRecentOnly) {
+            let payload_json = serde_json::Value::Object(summary).to_string();
             self.emit_lifecycle_event(
                 LifecycleEventKind::LiveRecentOnly,
                 LocalLogLifecycleEvent::LiveRecentOnly {
@@ -2597,32 +2611,24 @@ impl LogSink for GatewayLogSink {
         } else {
             updated_at_ms
         };
-        let has_lifecycle = self.has_lifecycle_interest(LifecycleEventKind::Inflight);
-        let mut payload_json = if self.cache.is_some() || has_lifecycle {
-            Some(format_live_inflight_json(req_id, meta, updated_at_ms))
-        } else {
-            None
+        let stored = StoredInflight {
+            meta: meta.clone(),
+            updated_at_ms,
         };
-        if self.cache.is_some() {
-            let redis_payload = if has_lifecycle {
-                payload_json
-                    .clone()
-                    .unwrap_or_else(|| format_live_inflight_json(req_id, meta, updated_at_ms))
-            } else {
-                payload_json
-                    .take()
-                    .unwrap_or_else(|| format_live_inflight_json(req_id, meta, updated_at_ms))
-            };
+        // 1. Make the entry visible in `self.inflight` (and enqueue Redis sync if enabled)
+        //    STRICTLY BEFORE checking lifecycle/SSE interest so a concurrent first `subscribe()`
+        //    + snapshot can never miss the entry while this producer reads an old zero-sub flag.
+        let cached_payload = if self.cache.is_some() {
+            let redis_payload = format_live_inflight_json(req_id, meta, updated_at_ms);
             let session_key = normalize_session_key(meta.session_id.as_deref());
             let should_wake = {
                 let mut state = self.live_sync.lock();
-                self.inflight
-                    .insert(CompactString::from(req_id), meta.clone());
+                self.inflight.insert(CompactString::from(req_id), stored);
                 state.pending.insert(
                     req_id.to_string(),
                     LiveInflightOp::Start {
                         updated_at_ms,
-                        payload_json: redis_payload,
+                        payload_json: redis_payload.clone(),
                         session_key,
                     },
                 );
@@ -2631,22 +2637,24 @@ impl LogSink for GatewayLogSink {
             if should_wake {
                 self.live_wake.notify_one();
             }
+            Some(redis_payload)
         } else {
-            self.inflight
-                .insert(CompactString::from(req_id), meta.clone());
-        }
-        if has_lifecycle {
-            if let Some(entry_json) = payload_json {
-                self.emit_lifecycle_event(
-                    LifecycleEventKind::Inflight,
-                    LocalLogLifecycleEvent::Inflight {
-                        request_id: req_id.to_owned(),
-                        meta: meta.clone(),
-                        started_at_ms,
-                        entry_json,
-                    },
-                );
-            }
+            self.inflight.insert(CompactString::from(req_id), stored);
+            None
+        };
+        // 2. Check lifecycle observer interest STRICTLY AFTER `self.inflight` is published.
+        if self.has_lifecycle_interest(LifecycleEventKind::Inflight) {
+            let entry_json = cached_payload
+                .unwrap_or_else(|| format_live_inflight_json(req_id, meta, updated_at_ms));
+            self.emit_lifecycle_event(
+                LifecycleEventKind::Inflight,
+                LocalLogLifecycleEvent::Inflight {
+                    request_id: req_id.to_owned(),
+                    meta: meta.clone(),
+                    started_at_ms,
+                    entry_json,
+                },
+            );
         }
     }
 
