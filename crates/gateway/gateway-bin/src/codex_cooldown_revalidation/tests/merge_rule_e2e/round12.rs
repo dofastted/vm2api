@@ -256,3 +256,177 @@ async fn audit_exhausted_4720() {
     let _guard = PG_SLOT.lock().await;
     mixed_batch(Some(ErrorClass::QuotaExhausted), 32).await;
 }
+
+struct ClearRuntime {
+    engine: Arc<SchedulerEngine>,
+    pg: vm2_store::Store,
+    entered: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+}
+
+fn unrest_request(clear_ban: bool) -> scheduler_proto::UnrestRequest {
+    scheduler_proto::UnrestRequest {
+        node_key: NODE_KEY.into(),
+        model_scope: None,
+        permanent_only: false,
+        clear_ban,
+        credential_replaced: false,
+    }
+}
+
+#[async_trait::async_trait]
+impl vm2_panel::handlers::slots::sched::SlotSchedRuntime for ClearRuntime {
+    async fn lock_codex_schedule(&self, _: &str) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        None
+    }
+    fn unrest_codex(&self, vm: &Value, clear_ban: bool) -> bool {
+        self.engine
+            .unrest_for_grant(unrest_request(clear_ban), &quota_grant(vm))
+            .ok
+    }
+    async fn clear_account_cooldowns(
+        &self,
+        vm: &Value,
+        _: &[String],
+    ) -> Result<(u32, u32, u32), http::StatusCode> {
+        self.entered.notify_one();
+        self.resume.notified().await;
+        let grant = quota_grant(vm);
+        assert!(
+            !self
+                .pg
+                .codex_slot_runtime()
+                .clear_cooldown("vm-test", &grant)
+                .await
+                .unwrap()
+                .into_parts()
+                .0
+        );
+        assert!(
+            !self
+                .engine
+                .unrest_for_grant(unrest_request(false), &grant)
+                .ok
+        );
+        Ok((0, 0, 0))
+    }
+    async fn unrest_node_with_options(&self, _: &str, clear_ban: bool) {
+        self.engine.unrest(unrest_request(clear_ban));
+    }
+    async fn unrest_node(&self, _: &str) {
+        unreachable!()
+    }
+    fn notify_capacity(&self, _: &str) {
+        unreachable!()
+    }
+    async fn wait_drained(&self, _: &[String]) -> (bool, f64) {
+        unreachable!()
+    }
+    fn user_exists(&self, _: &str) -> bool {
+        unreachable!()
+    }
+    fn allow_external_owner_ids(&self) -> bool {
+        unreachable!()
+    }
+    fn supplier_tag(&self, _: &str) -> Option<Value> {
+        unreachable!()
+    }
+    fn active_changed(&self, _: Option<&str>) {
+        unreachable!()
+    }
+    fn lifecycle_event(&self, _: &str, _: Value) {
+        unreachable!()
+    }
+}
+
+pub(super) async fn stale_clear(clear_ban: bool, parked: bool) {
+    let t = CLOCK_T0;
+    let pg = fresh_database(t + 4).await.unwrap();
+    let store = persistence(&pg).await;
+    let (root, files) = temp_vm_store("fake-clear");
+    let a = versioned("fake-a", 1);
+    let mut b = versioned("fake-b", 2);
+    if parked {
+        b["codex"]["limited_until"] = json!("2027-01-15T09:00:00Z");
+    }
+    write_vm(&root, &a);
+    replace(&pg, &a).await;
+    let (engine, clock) = boot_standby(&a, None, t);
+    let rt = ClearRuntime {
+        engine: engine.clone(),
+        pg: pg.clone(),
+        entered: Default::default(),
+        resume: Default::default(),
+    };
+    let pending = vm2_panel::handlers::slots::sched::clear_cooldown_for_vm(
+        &files,
+        "vm-test",
+        files.read("vm-test").unwrap().unwrap(),
+        Some(&rt),
+        &[],
+        clear_ban,
+    );
+    tokio::pin!(pending);
+    tokio::select! {
+        _ = rt.entered.notified() => (),
+        _ = &mut pending => panic!("clear finished before its await"),
+    }
+    clock.set(t + 1);
+    write_vm(&root, &b);
+    replace(&pg, &b).await;
+    rotate(&engine, &b, None, t + 1);
+    control_plane_tick(&engine, &b, None);
+    clock.set(t + 2);
+    let lease = round10::acquire(&engine).await;
+    if clear_ban {
+        revoke(lease, Some("refresh_token_reused"));
+    } else {
+        exhaust(lease, ErrorClass::QuotaExhausted, false);
+    }
+    store
+        .persist_drain_batch(&health_batch(&engine))
+        .await
+        .unwrap();
+    control_plane_tick(&engine, &b, None);
+    clock.set(t + 3);
+    rt.resume.notify_one();
+    let result = pending.await;
+    let deletes = health_batch(&engine);
+    store.persist_drain_batch(&deletes).await.unwrap();
+    let penalties = store.load_active_node_penalties(t + 4).await.unwrap();
+    let health = store.load_credential_health_states(t + 4).await.unwrap();
+    let disk = read_vm(&root, "vm-test");
+    std::fs::remove_dir_all(root).unwrap();
+    let cold = boot_standby(&disk, None, t + 4).0;
+    cold.hydrate_persisted_state(&[], &penalties, &[]);
+    cold.hydrate_credential_health_states(&health);
+    control_plane_tick(&cold, &disk, None);
+    reset_fixture(&pg).await;
+    assert_eq!((penalties.len(), health.len()), (1, 1));
+    assert!(deletes.penalty_deletes.is_empty() && deletes.credential_health_deletes.is_empty());
+    assert_eq!(disk, b);
+    for instance in [engine, cold] {
+        let node = live_node(&instance);
+        if clear_ban {
+            assert!(node.permanent_unschedulable && !node.schedulable);
+        } else {
+            assert_eq!(node.node_cooldown_until_ms, t + 3_600_002);
+        }
+    }
+    assert_eq!(result.err().unwrap().status(), http::StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+#[ignore = "isolated PG18"]
+async fn audit_clear4720_ban() {
+    let _guard = PG_SLOT.lock().await;
+    stale_clear(true, false).await;
+    stale_clear(true, true).await;
+}
+
+#[tokio::test]
+#[ignore = "isolated PG18"]
+async fn audit_clear4720_default() {
+    let _guard = PG_SLOT.lock().await;
+    stale_clear(false, false).await;
+}

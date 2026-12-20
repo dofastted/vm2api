@@ -751,24 +751,38 @@ impl CodexSlotRuntimeRepo {
     }
 
     pub async fn clear_cooldown(&self, vm_id: &str, grant: &CodexGrant) -> Result<Committed<bool>> {
+        Ok(self
+            .clear_cooldown_for_grant(vm_id, grant)
+            .await?
+            .unwrap_or_else(|| Committed::new(false, super::Invalidation::none())))
+    }
+
+    /// Distinguish a rejected grant from an accepted clear with no row to update.
+    pub async fn clear_cooldown_for_grant(
+        &self,
+        vm_id: &str,
+        grant: &CodexGrant,
+    ) -> Result<Option<Committed<bool>>> {
         let id = vm_id.trim();
         if id.is_empty() {
-            return Ok(Committed::new(false, super::Invalidation::none()));
+            return Ok(None);
         }
         let mut c = self.store.db().write().await?;
         let tx = c.transaction().await?;
         if !claim_codex_grant(&tx, id, grant).await? {
-            return Ok(Committed::new(false, super::Invalidation::none()));
+            return Ok(None);
         }
         let Some(row) = tx
             .query_opt(CLEAR_COOLDOWN_SELECT_FOR_UPDATE_SQL, &[&id])
             .await?
         else {
-            return Ok(Committed::new(false, super::Invalidation::none()));
+            tx.commit().await?;
+            return Ok(Some(Committed::new(false, super::Invalidation::none())));
         };
         let mut rec = decode_row(&row);
         if !strip_codex_runtime_cooldown_fields(&mut rec) {
-            return Ok(Committed::new(false, super::Invalidation::none()));
+            tx.commit().await?;
+            return Ok(Some(Committed::new(false, super::Invalidation::none())));
         }
         let extra_sanitized = match sanitize_json(&rec.extra, 0) {
             Value::Object(m) => Value::Object(m),
@@ -780,7 +794,7 @@ impl CodexSlotRuntimeRepo {
             .execute(CLEAR_COOLDOWN_SQL, &[&id, &extra_json, &updated_at])
             .await?;
         tx.commit().await?;
-        Ok(committed_if(n > 0, n > 0, &["codex_slot_runtime"]))
+        Ok(Some(committed_if(n > 0, n > 0, &["codex_slot_runtime"])))
     }
 }
 

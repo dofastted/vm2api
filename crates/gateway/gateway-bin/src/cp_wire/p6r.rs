@@ -2943,6 +2943,27 @@ impl P6Runtime {
 
 #[async_trait]
 impl SlotSchedRuntime for P6Runtime {
+    async fn lock_codex_schedule(&self, id: &str) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        self.codex_cred.lock_grant(id).await
+    }
+
+    fn unrest_codex(&self, vm: &Value, clear_ban: bool) -> bool {
+        let result = self.engine.unrest_for_grant(
+            UnrestRequest {
+                node_key: format!("codex_vm:{}", s(vm, "id")).into(),
+                model_scope: None,
+                permanent_only: false,
+                clear_ban,
+                credential_replaced: false,
+            },
+            &vm2_schedcfg::codex::quota_grant(vm),
+        );
+        if result.ok {
+            (self.on_resync)("slot_unrest");
+        }
+        result.ok
+    }
+
     async fn unrest_node(&self, vm_id: &str) {
         self.engine_unrest(vm_id);
         (self.on_resync)("slot_unrest");
@@ -2974,9 +2995,35 @@ impl SlotSchedRuntime for P6Runtime {
         }
     }
 
-    async fn clear_account_cooldowns(&self, vm: &Value, keys: &[String]) -> (u32, u32, u32) {
+    async fn clear_account_cooldowns(
+        &self,
+        vm: &Value,
+        keys: &[String],
+    ) -> Result<(u32, u32, u32), http::StatusCode> {
         let vm_id = s(vm, "id");
         let (mut rc, mut uf, mut hr) = (0u32, 0u32, 0u32);
+        let codex = vm2_schedcfg::codex::is_codex_vm(vm);
+        if codex {
+            let grant = vm2_schedcfg::codex::quota_grant(vm);
+            if self
+                .engine
+                .config_snapshot()
+                .codex_grant(&format!("codex_vm:{vm_id}"))
+                .as_ref()
+                != Some(&grant)
+            {
+                return Err(http::StatusCode::CONFLICT);
+            }
+            let c = self
+                .store
+                .codex_slot_runtime()
+                .clear_cooldown_for_grant(&vm_id, &grant)
+                .await
+                .map_err(|_| http::StatusCode::INTERNAL_SERVER_ERROR)?
+                .ok_or(http::StatusCode::CONFLICT)?;
+            rc += u32::from(*c.value());
+            c.publish(self.store.cache().as_ref());
+        }
         for key in keys {
             let cleared = self
                 .store
@@ -2999,19 +3046,7 @@ impl SlotSchedRuntime for P6Runtime {
                 }
             }
         }
-        if vm2_schedcfg::codex::is_codex_vm(vm) && !vm_id.is_empty() {
-            let grant = vm2_schedcfg::codex::quota_grant(vm);
-            if let Ok(c) = self
-                .store
-                .codex_slot_runtime()
-                .clear_cooldown(&vm_id, &grant)
-                .await
-            {
-                if *c.value() {
-                    rc += 1;
-                }
-                c.publish(self.store.cache().as_ref());
-            }
+        if codex {
             if let Ok(Some(mut st_rec)) = self
                 .store
                 .plugins()
@@ -3037,21 +3072,10 @@ impl SlotSchedRuntime for P6Runtime {
             }
         }
         self.engine_delete_sticky(&vm_id);
-        if vm2_schedcfg::codex::is_codex_vm(vm) {
-            self.engine.unrest_for_grant(
-                UnrestRequest {
-                    node_key: format!("codex_vm:{vm_id}").into(),
-                    model_scope: None,
-                    permanent_only: false,
-                    clear_ban: false,
-                    credential_replaced: false,
-                },
-                &vm2_schedcfg::codex::quota_grant(vm),
-            );
-        } else {
+        if !codex {
             self.engine_unrest(&vm_id);
         }
-        (rc, uf, hr)
+        Ok((rc, uf, hr))
     }
 
     fn user_exists(&self, id: &str) -> bool {
