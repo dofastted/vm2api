@@ -3598,6 +3598,37 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
     expect(degHtml).toContain('degraded')
     expect(degHtml).toContain('×2')
 
+    const restrictedCodex: Vm = {
+      id: 'vm-cx-res',
+      platform: 'openai',
+      openai_degradation: {
+        status: 'degraded',
+        consecutive_degraded: 3,
+        detection_source: 'passive',
+        restricted: true,
+        restricted_reason: 'openai_degraded',
+        last_probe_detail: 'top_p=0.98 + safety_buffering absent',
+      },
+    }
+    const resHtml = renderBadge(restrictedCodex)
+    expect(resHtml).toContain('data-openai-degradation="degraded"')
+    expect(resHtml).toContain('data-openai-degraded-restricted="true"')
+    expect(resHtml).toContain('受限')
+
+    const restrictedAfterNormalProbe: Vm = {
+      id: 'vm-cx-res-norm',
+      platform: 'openai',
+      openai_degradation: {
+        status: 'unknown',
+        consecutive_degraded: 0,
+        restricted: true,
+        restricted_reason: 'openai_degraded',
+      },
+    }
+    const resNormHtml = renderBadge(restrictedAfterNormalProbe)
+    expect(resNormHtml).toContain('data-openai-degradation="restricted"')
+    expect(resNormHtml).toContain('受限待恢复')
+
     const okHtml = renderBadge(normalCodex)
     expect(okHtml).toContain('data-openai-degradation="normal"')
     expect(okHtml).toContain('normal')

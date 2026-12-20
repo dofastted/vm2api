@@ -56,6 +56,7 @@ pub struct CodexRuntimePersistEvent {
     /// The scheduler node's `account_session_key` at emit time (the key the quota merge rule
     /// orders readings by); empty when the emitter does not know it.
     pub account_key: CompactString,
+    pub grant_version: Option<u64>,
     pub observed_at_ms: u64,
     /// Indexed by [`scheduler_proto::codex_quota::QuotaField`]: a field the stream repeated from
     /// an earlier frame instead of sampling it in this one. It fills a gap but never wins a tie.
@@ -880,6 +881,7 @@ pub fn extract_codex_runtime_persist_event(
     Some(CodexRuntimePersistEvent {
         vm_id: CompactString::from(vm_id_clean),
         account_key: CompactString::default(),
+        grant_version: None,
         observed_at_ms: now_ms,
         carried: [false; 5],
         passive_gens: [0; 5],
@@ -2545,7 +2547,19 @@ pub fn apply_upstream_response_telemetry(
     headers: &HeaderMap,
     body_snippet: Option<&str>,
 ) -> Option<TelemetryBatchResponse> {
-    let now_ms = engine.now_ms();
+    apply_response_at(engine, node_key, status, headers, body_snippet, None)
+}
+
+pub(crate) fn apply_response_at(
+    engine: &SchedulerEngine,
+    node_key: NodeKey,
+    status: StatusCode,
+    headers: &HeaderMap,
+    body_snippet: Option<&str>,
+    sample: Option<(u64, &scheduler_proto::CodexGrant)>,
+) -> Option<TelemetryBatchResponse> {
+    let sampled_ms = sample.map(|(at, _)| at);
+    let now_ms = sampled_ms.unwrap_or_else(|| engine.now_ms());
     let signals = parse_passive_upstream_signals(status, headers, body_snippet, now_ms);
 
     let util_5h = signals.quota.quota_util_5h_pct.or(if signals.rejected_5h {
@@ -2661,12 +2675,14 @@ pub fn apply_upstream_response_telemetry(
         ..Default::default()
     };
 
-    Some(engine.update_telemetry_from(
+    Some(engine.update_telemetry_from_at(
         TelemetrySource::DataPlane,
         TelemetryBatchRequest {
             source: TelemetrySource::DataPlane,
             nodes: vec![upd],
         },
+        sampled_ms.unwrap_or_else(|| engine.now_ms()),
+        sample.map(|(_, grant)| grant),
     ))
 }
 

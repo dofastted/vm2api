@@ -158,6 +158,20 @@ export function seedEncryptedPackage(
     authorization: { scheme: 'ed25519-x25519-v1', product: 'crag-v2', public_key: pub.toString('base64url'), public_key_id: sha(pub) },
     payload: { path: 'crag-v2.payload.enc', ...signed, signature: crypto.sign(null, Buffer.concat([Buffer.from('CRAG-PAYLOAD-V1\0'), Buffer.from(JSON.stringify(signed))]), authority.privateKey).toString('base64url') },
     sha256: Object.fromEntries(Object.entries(files).map(([name, body]) => [name, sha(body)])) }
+  if (arch === 'arm64' || softwareVersion.startsWith('6.')) {
+    const official = { product: 'crag-v2', arch, version: claudeVersion, path: claudeRel, sha256: sha(elf) }
+    const message = Buffer.concat([Buffer.from('CRAG-OFFICIAL-CLAUDE-V1\0'), Buffer.from(JSON.stringify(official))])
+    manifest.officialClaude = {
+      version: claudeVersion, path: claudeRel, bundled: true, sha256: official.sha256,
+      signature: crypto.sign(null, message, authority.privateKey).toString('base64url'),
+      elf: { machine: elf.readUInt16LE(18) },
+    }
+    if (softwareVersion.startsWith('6.')) {
+      manifest.kernel_generation = 6
+      manifest.elf = manifest.officialClaude.elf
+      manifest.target = arch === 'arm64' ? 'aarch64-unknown-linux-gnu' : 'x86_64-unknown-linux-gnu'
+    }
+  }
   fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify(manifest))
   return dir
 }

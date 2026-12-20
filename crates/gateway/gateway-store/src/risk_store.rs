@@ -135,6 +135,10 @@ fn parse_snapshot_ban_steps(settings: &BTreeMap<String, serde_json::Value>) -> O
 pub struct RiskStoreConfig {
     pub refresh_interval: Duration,
     pub ban_steps_min: Vec<u64>,
+    /// Optional project root from which `config/distill-rules.json` (or legacy
+    /// `src/config/distill-rules.json`) is loaded on every refresh. Defaults to `None` so unit
+    /// tests never read `./config/distill-rules.json` from the working directory.
+    pub distill_rules_root: Option<std::path::PathBuf>,
 }
 
 impl Default for RiskStoreConfig {
@@ -142,8 +146,22 @@ impl Default for RiskStoreConfig {
         Self {
             refresh_interval: Duration::from_millis(DEFAULT_SNAPSHOT_REFRESH_INTERVAL_MS),
             ban_steps_min: DEFAULT_BAN_STEPS_MIN.to_vec(),
+            distill_rules_root: None,
         }
     }
+}
+
+/// Load `config/distill-rules.json` (or legacy `src/config/distill-rules.json`) from `root`.
+fn load_disk_distill_rules(root: &std::path::Path) -> Option<Vec<serde_json::Value>> {
+    for rel in ["config/distill-rules.json", "src/config/distill-rules.json"] {
+        let path = root.join(rel);
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) {
+                return Some(parse_distill_rules(parsed));
+            }
+        }
+    }
+    None
 }
 
 /// Async cached risk snapshot store implementing `RiskDataStore` with zero blocking sync DB
@@ -153,6 +171,7 @@ pub struct RiskSnapshotStore {
     cache: Arc<GatewayCache>,
     snapshot: Arc<ArcSwap<RefusalPolicySnapshot>>,
     ban_steps_min: Vec<u64>,
+    distill_rules_root: Option<std::path::PathBuf>,
     /// In-memory L1 cache of active bans keyed by DB primary key (`device_id` / `session_id`).
     device_bans: Arc<DashMap<String, BanRecord>>,
     session_bans: Arc<DashMap<String, BanRecord>>,
@@ -180,6 +199,7 @@ impl RiskSnapshotStore {
             } else {
                 config.ban_steps_min
             },
+            distill_rules_root: config.distill_rules_root,
             device_bans: Arc::new(DashMap::new()),
             session_bans: Arc::new(DashMap::new()),
             device_aliases: Arc::new(DashMap::new()),
@@ -252,6 +272,15 @@ impl RiskSnapshotStore {
         let mut loaded = match &self.db {
             StoreDatabase::Postgres(pool) => load_risk_state_pg(pool, &now_iso_str, now_ms).await?,
         };
+        if !loaded.distill_rules_row_present {
+            if let Some(disk_rules) = self
+                .distill_rules_root
+                .as_deref()
+                .and_then(load_disk_distill_rules)
+            {
+                loaded.snapshot.distill_rules = disk_rules;
+            }
+        }
 
         // Ensure loaded_at_ms advances strictly monotonically even across same-ms refreshes so
         // downstream snapshot watchers (e.g. ban_cache invalidation) never skip consecutive refreshes.
@@ -1569,6 +1598,7 @@ fn dynamic_rule_from_row(r: &tokio_postgres::Row) -> RiskDynamicRuleRecord {
 
 struct LoadedRiskState {
     snapshot: RefusalPolicySnapshot,
+    distill_rules_row_present: bool,
     device_bans: Vec<(String, BanRecord)>,
     session_bans: Vec<(String, BanRecord)>,
     device_aliases: Vec<(String, String)>,
@@ -1594,6 +1624,8 @@ async fn load_risk_state_pg(
 
     let mut settings = BTreeMap::new();
     let mut distill_rules = Vec::new();
+    // Default `true` on query error so transient PG errors never silently swap in disk rules.
+    let mut distill_rules_row_present = true;
     let mut jev_config = serde_json::Value::Null;
 
     let keys: Vec<&str> = REFUSAL_POLICY_SETTING_KEYS
@@ -1608,6 +1640,7 @@ async fn load_risk_state_pg(
         )
         .await
     {
+        distill_rules_row_present = false;
         for r in rows {
             let k: String = r.get(0);
             let raw_v: String = r.get(1);
@@ -1616,6 +1649,7 @@ async fn load_risk_state_pg(
             if REFUSAL_POLICY_SETTING_KEYS.contains(&k.as_str()) {
                 settings.insert(k, parsed);
             } else if k == DISTILL_RULES_SETTING_KEY {
+                distill_rules_row_present = true;
                 distill_rules = parse_distill_rules(parsed);
             } else if k == JEV_INTERCEPT_SETTING_KEY {
                 jev_config = parsed;
@@ -1772,6 +1806,7 @@ async fn load_risk_state_pg(
             dynamic_rules,
             loaded_at_ms: now_ms,
         },
+        distill_rules_row_present,
         device_bans,
         session_bans,
         device_aliases,

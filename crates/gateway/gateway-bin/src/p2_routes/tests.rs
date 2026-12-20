@@ -1225,6 +1225,29 @@ fn codex_account_ref_prefers_vm_id_over_chatgpt_account_id() {
     assert_eq!(codex_account_ref(&both_empty), "");
 }
 
+#[test]
+fn codex_billing_account_id_prefers_chatgpt_account_over_vm_id() {
+    let with_both = VmRuntimeRecord {
+        vm_id: CompactString::const_new("vm-12"),
+        account_id: Some(CompactString::const_new(
+            "00000000-0000-4000-8000-000000000012",
+        )),
+        ..Default::default()
+    };
+    assert_eq!(codex_account_ref(&with_both), "vm-12");
+    assert_eq!(
+        codex_billing_account_id(&with_both),
+        "00000000-0000-4000-8000-000000000012"
+    );
+
+    let vm_only = VmRuntimeRecord {
+        vm_id: CompactString::const_new("vm-12"),
+        account_id: None,
+        ..Default::default()
+    };
+    assert_eq!(codex_billing_account_id(&vm_only), "vm-12");
+}
+
 #[tokio::test]
 async fn models_catalog_enforces_v1beta_group_isolation_strict_pool_override_and_resource_pins() {
     use crate::handover::{GatewayRole, HandoverCoordinator};

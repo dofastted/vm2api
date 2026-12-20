@@ -706,10 +706,63 @@ fn slot_ids_or(f: &Map<String, Value>, ph: &mut Ph) -> String {
     format!(" OR slot_id = ANY({}::text[])", ph.add(ids))
 }
 
+/// Access is separate from URL filters. A tenant must own both the recorded
+/// activity and the live slot. An operator's optional owner filter is historical.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LifecycleScope {
+    Operator(Option<String>),
+    Tenant {
+        owner: String,
+        vm_ids: Vec<String>,
+        gemini_env_ids: Vec<String>,
+    },
+}
+
+impl LifecycleScope {
+    fn predicates(&self, ph: &mut Ph) -> Vec<String> {
+        match self {
+            Self::Operator(None) => Vec::new(),
+            Self::Operator(Some(owner)) => {
+                vec![format!("owner_user_id = {}", ph.add(owner.clone()))]
+            }
+            Self::Tenant {
+                owner,
+                vm_ids,
+                gemini_env_ids,
+            } => {
+                if owner.trim().is_empty() || (vm_ids.is_empty() && gemini_env_ids.is_empty()) {
+                    return vec!["FALSE".into()];
+                }
+                let user = ph.add(owner.clone());
+                let vms = ph.add(vm_ids.clone());
+                // Gemini has both raw (legacy) and prefixed slot IDs. Keep the
+                // provider check even for raw IDs that coincide with VM names.
+                let envs = ph.add(
+                    gemini_env_ids
+                        .iter()
+                        .flat_map(|id| [id.clone(), format!("gemini:{id}")])
+                        .collect::<Vec<_>>(),
+                );
+                vec![
+                    format!("owner_user_id = {user}"),
+                    format!(
+                        "((provider IN ('anthropic', 'openai') AND slot_id = ANY({vms}::text[])) OR \
+                              (provider = 'gemini' AND slot_id = ANY({envs}::text[])))"
+                    ),
+                ]
+            }
+        }
+    }
+}
+
 /// `buildLifecycleWhere(filters, { dialect: 'postgres', ignoreStatus })`.
-fn lifecycle_where(f: &Map<String, Value>, ignore_status: bool) -> (String, Ph) {
+fn lifecycle_where(
+    f: &Map<String, Value>,
+    scope: &LifecycleScope,
+    ignore_status: bool,
+) -> (String, Ph) {
     let mut ph = Ph::default();
-    let mut w: Vec<String> = Vec::new();
+    let mut w = scope.predicates(&mut ph);
     if let Some(p) = normalize_provider(f.get("provider")) {
         w.push(format!("provider = {}", ph.add(p)));
     }
@@ -726,9 +779,6 @@ fn lifecycle_where(f: &Map<String, Value>, ignore_status: bool) -> (String, Ph) 
         } else if st.len() > 1 {
             w.push(format!("status = ANY({}::text[])", ph.add(st)));
         }
-    }
-    if let Some(s) = clean(pick_filter(f, "owner_user_id")) {
-        w.push(format!("owner_user_id = {}", ph.add(s)));
     }
     if let Some(s) = clean(pick_filter(f, "end_reason")) {
         w.push(format!(
@@ -777,13 +827,13 @@ fn lifecycle_where(f: &Map<String, Value>, ignore_status: bool) -> (String, Ph) 
 }
 
 /// `buildEventsWhere(filters, { dialect: 'postgres', ignoreEventType })`.
-fn events_where(f: &Map<String, Value>, ignore_type: bool) -> (String, Ph) {
+fn events_where(f: &Map<String, Value>, scope: &LifecycleScope, ignore_type: bool) -> (String, Ph) {
     let mut ph = Ph::default();
-    let mut w: Vec<String> = Vec::new();
+    let mut w = scope.predicates(&mut ph);
     if let Some(p) = normalize_provider(f.get("provider")) {
         w.push(format!("provider = {}", ph.add(p)));
     }
-    for k in ["slot_id", "lifecycle_id", "credential_key", "owner_user_id"] {
+    for k in ["slot_id", "lifecycle_id", "credential_key"] {
         if let Some(s) = clean(pick_filter(f, k)) {
             w.push(format!("{k} = {}", ph.add(s)));
         }
@@ -1103,8 +1153,12 @@ impl CredentialLifecyclesRepo {
     }
 
     /// `listCredentialLifecyclesPgAsync(filters)` → `{ items, total }`.
-    pub async fn list(&self, f: &Map<String, Value>) -> Result<(Vec<Lifecycle>, i64)> {
-        let (where_sql, mut ph) = lifecycle_where(f, false);
+    pub async fn list(
+        &self,
+        f: &Map<String, Value>,
+        scope: &LifecycleScope,
+    ) -> Result<(Vec<Lifecycle>, i64)> {
+        let (where_sql, mut ph) = lifecycle_where(f, scope, false);
         let c = self.store.db().heavy().await?;
         let total: i64 = c
             .query_one(
@@ -1131,8 +1185,8 @@ impl CredentialLifecyclesRepo {
     }
 
     /// `summarizeCredentialLifecyclesPgAsync(filters)` (`reduceSummaryRows`).
-    pub async fn summarize(&self, f: &Map<String, Value>) -> Result<Value> {
-        let (where_sql, ph) = lifecycle_where(f, true);
+    pub async fn summarize(&self, f: &Map<String, Value>, scope: &LifecycleScope) -> Result<Value> {
+        let (where_sql, ph) = lifecycle_where(f, scope, true);
         let c = self.store.db().heavy().await?;
         let groups = c
             .query(
@@ -1197,9 +1251,10 @@ impl CredentialLifecyclesRepo {
     pub async fn query_events(
         &self,
         f: &Map<String, Value>,
+        scope: &LifecycleScope,
     ) -> Result<(Vec<LifecycleEvent>, i64, Map<String, Value>)> {
-        let (where_sql, mut ph) = events_where(f, false);
-        let (type_where, type_ph) = events_where(f, true);
+        let (where_sql, mut ph) = events_where(f, scope, false);
+        let (type_where, type_ph) = events_where(f, scope, true);
         let c = self.store.db().heavy().await?;
         let total: i64 = c
             .query_one(

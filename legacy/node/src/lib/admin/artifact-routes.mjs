@@ -1,5 +1,6 @@
 import {
   CRAGGEMINI_REQUIRED_ASSETS,
+  CRAG_REQUIRED_ASSETS,
   buildPurchasedCragGeminiPackage,
   createPurchasedArtifactBundleLinks,
   createPurchasedArtifactLink,
@@ -12,7 +13,7 @@ import { sameOriginPost } from './crag-shop.mjs'
 const ROOT = '/api/panel/artifacts'
 const products = ['crag', 'craggemini']
 const assets = {
-  crag: new Set(['crag-v2-licensed-amd64.tar.gz', 'manifest.json']),
+  crag: new Set([CRAG_REQUIRED_ASSETS[0], 'manifest.json']),
   craggemini: new Set(CRAGGEMINI_REQUIRED_ASSETS),
 }
 
@@ -61,7 +62,7 @@ export function createArtifactDownloadHandler({
           }
         }),
       )
-      return json(res, 200, { ok: true, data: { products: Object.fromEntries(entries) } })
+      return json(res, 200, { ok: true, data: { products: Object.fromEntries(entries), crag_asset: CRAG_REQUIRED_ASSETS[0] } })
     }
 
     if (req.method === 'GET' && pathname === `${ROOT}/catalog`) {
@@ -111,7 +112,7 @@ export function createArtifactDownloadHandler({
               {
                 product: body.product,
                 tag: body.tag,
-                asset: body.asset || (body.product === 'crag' ? 'crag-v2-licensed-amd64.tar.gz' : 'craggemini'),
+                asset: body.asset || (body.product === 'crag' ? CRAG_REQUIRED_ASSETS[0] : 'craggemini'),
                 ttlSeconds: body.ttl_seconds,
               },
               { subscription: subscriptions[body.product], fetchImpl },

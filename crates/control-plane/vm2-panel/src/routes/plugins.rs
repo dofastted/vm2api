@@ -7,4 +7,5 @@ pub const ROUTES: &[RouteSpec] = &[
     get("/api/panel/plugins/:id").done(),
     put("/api/panel/plugins/:id").done(),
     post("/api/panel/plugins/:id/run").done(),
+    post("/api/panel/plugins/:id/recover").done(),
 ];

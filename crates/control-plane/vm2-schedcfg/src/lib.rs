@@ -197,7 +197,13 @@ pub fn codex_summary_overlay(summary: &mut Value, raw: &Value, routing: &Value) 
         .unwrap_or(Value::Null);
     if let Some(codex) = codex_obj {
         let mut quota = serde_json::Map::new();
-        for key in ["chatgpt_account_id", "credits", "extra", "usage"] {
+        for key in [
+            "chatgpt_account_id",
+            "_token_version",
+            "credits",
+            "extra",
+            "usage",
+        ] {
             if let Some(value) = codex.get(key) {
                 quota.insert(key.into(), value.clone());
             }
@@ -283,6 +289,7 @@ pub fn build_config_snapshot(input: &TopologyInput) -> BuildOutput {
         default_primary_sessions: default_primary,
         default_subagents,
     };
+    let mut codex_grant_versions = Map::new();
     // One loop over `listVms` like Node (:3223): `member_order` is the index in the full list.
     for (i, vm) in input.vms.iter().enumerate() {
         let acct = claude::find_account_for_vm(vm, &input.accounts);
@@ -299,6 +306,10 @@ pub fn build_config_snapshot(input: &TopologyInput) -> BuildOutput {
             let runtime = input.codex_runtime.get(&id);
             if let Some(out) = codex::build_codex_node(vm, runtime, i, acct, live_reset, &slot_ctx)
             {
+                if let Some(version) = codex::grant_version(vm) {
+                    codex_grant_versions
+                        .insert(claude::format_node_key("codex_vm", &id), json!(version));
+                }
                 if let Some(p) = out.auto_tier_part {
                     auto_parts.push(p);
                 }
@@ -408,6 +419,12 @@ pub fn build_config_snapshot(input: &TopologyInput) -> BuildOutput {
         Value::Object(gemini_turn_bindings),
     );
     snap.insert("codex_quota".into(), pools::codex_quota(routing));
+    if !codex_grant_versions.is_empty() {
+        snap.insert(
+            "codex_grant_versions".into(),
+            Value::Object(codex_grant_versions),
+        );
+    }
     snap.insert(
         "anthropic_quota".into(),
         pools::anthropic_quota_policy(routing, input.daily_gate.as_ref()),
@@ -498,6 +515,10 @@ pub struct TopologyInput {
     pub manifest_fs: ManifestFsHandle,
     /// Cached kernel health per slot id (`peekRustHealth(…, 60_000)`), `None` = no cache.
     pub kernel_health: Option<Map<String, Value>>,
+    /// Codex slot ids currently placed into `openai_degraded` restriction in PG
+    /// (`plugin_slot_states.restricted = TRUE`). `None` when PG was unavailable so telemetry
+    /// sync does not wipe live restriction state.
+    pub openai_degraded_restricted_vm_ids: Option<std::collections::HashSet<String>>,
     /// The config version to stamp.
     pub config_version: u64,
     /// `Date.now()`.

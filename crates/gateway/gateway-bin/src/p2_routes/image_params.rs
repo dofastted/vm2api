@@ -44,7 +44,10 @@ fn find_subslice(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
         .map(|p| from + p)
 }
 
-fn detect_image_magic_mime(bytes: &[u8], allow_gif: bool) -> Result<&'static str, &'static str> {
+pub(super) fn detect_image_magic_mime(
+    bytes: &[u8],
+    allow_gif: bool,
+) -> Result<&'static str, &'static str> {
     if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
         return Ok("image/png");
     }
@@ -200,6 +203,12 @@ pub fn normalize_image_edit_body(
         let text = std::str::from_utf8(part_bytes)
             .map_err(|_| "Image edit multipart body is invalid".to_owned())?;
         if matches!(name.as_str(), "n" | "output_compression" | "partial_images") {
+            if name == "n"
+                && let Ok(n) = serde_json::from_str::<u64>(text)
+            {
+                body.insert(name, Value::from(n));
+                continue;
+            }
             let num: f64 = serde_json::from_str::<Value>(text)
                 .ok()
                 .and_then(|v| v.as_f64())

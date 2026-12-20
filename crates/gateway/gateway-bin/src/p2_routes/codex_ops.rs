@@ -4,10 +4,10 @@ use super::{
     ActionAcquireSpec, ActionBillingLogSpec, MAX_ACTION_RESPONSE_BYTES,
     acquire_action_conc_and_recheck_quota, action_failure_report, action_timeouts_for_codex,
     build_action_acquire_request, build_sanitized_codex_op_headers, classify_action_failed_node,
-    codex_account_ref, desensitize_action_terminal_outcome, forward_codex_image_quota_headers,
-    header_trimmed, is_failoverable_action_status, parse_json_object_or_400,
-    parse_retry_after_header, prepare_redacted_action_body, read_decompressed_request_parts,
-    record_action_billing_and_log, resolve_codex_env_generation,
+    codex_account_ref, codex_billing_account_id, desensitize_action_terminal_outcome,
+    forward_codex_image_quota_headers, header_trimmed, is_failoverable_action_status,
+    parse_json_object_or_400, parse_retry_after_header, prepare_redacted_action_body,
+    read_decompressed_request_parts, record_action_billing_and_log, resolve_codex_env_generation,
     run_action_pre_dispatch_with_deadline, schedule_error_to_response,
 };
 use crate::handover::InflightGuard;
@@ -209,6 +209,7 @@ pub(super) async fn execute_codex_account_op_with_failover(
             &vm_id,
         );
         let acct_ref = codex_account_ref(&vm).to_owned();
+        let billing_acct = codex_billing_account_id(&vm);
         let env_gen =
             match tokio::time::timeout_at(action_deadline, resolve_codex_env_generation(dp, &vm))
                 .await
@@ -359,19 +360,16 @@ pub(super) async fn execute_codex_account_op_with_failover(
                     } else {
                         Some(raw_text.as_str())
                     };
-                    dp.failover.apply_codex_response(
+                    let quota = dp.failover.apply_codex_response(
                         node.node_key.clone(),
                         &vm_id,
+                        &node.codex_grant,
                         resp.status,
                         &resp.headers,
                         body_opt,
                     );
                     let qh = if !resp.status.is_success() {
-                        gateway_upstream::quota_headers::to_scheduler_quota_headers_with_context(
-                            &resp.headers,
-                            Some(&raw_text),
-                            dp.engine.now_ms(),
-                        )
+                        quota
                     } else {
                         None
                     };
@@ -388,7 +386,8 @@ pub(super) async fn execute_codex_account_op_with_failover(
                         replayed_401_refresh = true;
                         match tokio::time::timeout_at(
                             action_deadline,
-                            dp.failover.refresh_codex_per_slot_if_eligible(&vm),
+                            dp.failover
+                                .refresh_codex_per_slot_if_eligible(&vm, &node.codex_grant),
                         )
                         .await
                         {
@@ -514,7 +513,7 @@ pub(super) async fn execute_codex_account_op_with_failover(
                         resp.headers,
                         parsed,
                         vm_id,
-                        acct_ref,
+                        billing_acct,
                         attempts_done,
                     ));
                 }
@@ -526,7 +525,7 @@ pub(super) async fn execute_codex_account_op_with_failover(
                     &mut hard_exclude_nodes,
                     &mut transient_tried_nodes,
                 );
-                last_outcome = Some((resp.status, resp.headers, parsed, vm_id, acct_ref, qh));
+                last_outcome = Some((resp.status, resp.headers, parsed, vm_id, billing_acct, qh));
             }
             Err(e) => {
                 let is_to = e.is_timeout();
@@ -581,7 +580,7 @@ pub(super) async fn execute_codex_account_op_with_failover(
                         }
                     }),
                     vm_id,
-                    acct_ref,
+                    billing_acct,
                     None,
                 ));
             }
@@ -751,6 +750,7 @@ pub(super) async fn execute_codex_account_op_stream_with_failover(
             &vm_id,
         );
         let acct_ref = codex_account_ref(&vm).to_owned();
+        let billing_acct = codex_billing_account_id(&vm);
         let env_gen =
             match tokio::time::timeout_at(action_deadline, resolve_codex_env_generation(dp, &vm))
                 .await
@@ -833,7 +833,7 @@ pub(super) async fn execute_codex_account_op_stream_with_failover(
                         body: resp.body,
                         lease: active_lease.take(),
                         vm_id,
-                        account_id: acct_ref,
+                        account_id: billing_acct,
                         attempts: attempts_done,
                     });
                 }

@@ -989,6 +989,7 @@ pub fn spawn_event_forwarder(
     rt: &tokio::runtime::Handle,
     engine: Arc<SchedulerEngine>,
     hub: Arc<vm2_panel::streams::SchedulerEventHub>,
+    panel_state: Option<Arc<std::sync::OnceLock<vm2_panel::PanelState>>>,
 ) -> tokio::task::JoinHandle<()> {
     use tokio::sync::broadcast::error::RecvError;
     rt.spawn(async move {
@@ -1010,6 +1011,9 @@ pub fn spawn_event_forwarder(
                 match rx.recv().await {
                     Ok(ev) => {
                         let _ = hub.hub.publish(hub_event(&ev));
+                        if let Some(ps) = panel_state.as_ref().and_then(|s| s.get()) {
+                            ps.pool_stream.notify_seat_change();
+                        }
                     }
                     Err(RecvError::Lagged(_)) => continue,
                     Err(RecvError::Closed) => break,

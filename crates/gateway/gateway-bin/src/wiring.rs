@@ -693,6 +693,8 @@ const DEFAULT_GEMINI_HOST_SOCKET: &str = "/run/vm2api-gemini/control.sock";
 const GEMINI_HOST_LIST_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(unix)]
 const GEMINI_HOST_LIST_MAX_BYTES: usize = 8 * 1024 * 1024;
+// Cover a slow account check, but never keep renewing a disconnected host's inventory.
+const GEMINI_HOST_LIST_MAX_AGE: Duration = Duration::from_secs(60);
 
 /// `std::fs` implementation of `vm2_schedcfg::ManifestFs` for CRAG manifest capability lookup.
 #[derive(Clone, Copy, Debug, Default)]
@@ -790,6 +792,48 @@ struct GeminiHostListView {
     environments: Vec<Value>,
     payload_mode_subscription: bool,
     oauth_runtime_issue: bool,
+}
+
+#[cfg(any(unix, test))]
+fn parse_gemini_host_list(body: &[u8]) -> Option<GeminiHostListView> {
+    let mut parsed: Value = serde_json::from_slice(body).ok()?;
+    let Value::Array(environments) = parsed.get_mut("environments")?.take() else {
+        return None;
+    };
+    for env in &environments {
+        if !vm2_gemini_admin::panel::valid_id(env.get("id")?.as_str()?) {
+            return None;
+        }
+    }
+    Some(GeminiHostListView {
+        environments,
+        payload_mode_subscription: parsed.get("payload_mode").and_then(Value::as_str)
+            == Some("crag_subscription"),
+        oauth_runtime_issue: parsed.get("oauth_runtime_issue") == Some(&Value::Bool(true)),
+    })
+}
+
+#[derive(Default)]
+struct GeminiHostInventory {
+    last: Option<(tokio::time::Instant, Arc<GeminiHostListView>)>,
+}
+
+impl GeminiHostInventory {
+    fn resolve(
+        &mut self,
+        fetched: Option<GeminiHostListView>,
+        now: tokio::time::Instant,
+    ) -> Option<Arc<GeminiHostListView>> {
+        if let Some(view) = fetched {
+            // A successful empty list is authoritative, including after the last slot is removed.
+            self.last = Some((now, Arc::new(view)));
+        } else if let Some((at, _)) = &self.last {
+            if now.duration_since(*at) >= GEMINI_HOST_LIST_MAX_AGE {
+                self.last = None;
+            }
+        }
+        self.last.as_ref().map(|(_, view)| Arc::clone(view))
+    }
 }
 
 struct GatheredTopology {
@@ -1027,20 +1071,7 @@ async fn fetch_gemini_host_list() -> Option<GeminiHostListView> {
         }
     }
 
-    let parsed: Value = serde_json::from_slice(&body_bytes).ok()?;
-    let environments = parsed
-        .get("environments")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let payload_mode_subscription =
-        parsed.get("payload_mode").and_then(Value::as_str) == Some("crag_subscription");
-    let oauth_runtime_issue = parsed.get("oauth_runtime_issue") == Some(&Value::Bool(true));
-    Some(GeminiHostListView {
-        environments,
-        payload_mode_subscription,
-        oauth_runtime_issue,
-    })
+    parse_gemini_host_list(&body_bytes)
 }
 
 #[cfg(not(unix))]
@@ -1073,6 +1104,7 @@ struct RustTopologyInner {
     live_sources: OnceLock<Arc<LiveSources>>,
     version: AtomicU64,
     last: Mutex<Option<LastTopologyBuild>>,
+    gemini_inventory: Mutex<GeminiHostInventory>,
     auto_tier_checked_at: AtomicU64,
     retry: Mutex<Option<(u64, u64)>>,
     pushed: Mutex<PushedTelemetryState>,
@@ -1108,6 +1140,7 @@ impl RustTopologyController {
                 live_sources: OnceLock::new(),
                 version: AtomicU64::new(initial_ver),
                 last: Mutex::new(None),
+                gemini_inventory: Mutex::new(GeminiHostInventory::default()),
                 auto_tier_checked_at: AtomicU64::new(0),
                 retry: Mutex::new(None),
                 pushed: Mutex::new(PushedTelemetryState::default()),
@@ -1165,6 +1198,7 @@ impl RustTopologyController {
             cred_health_setting_res,
             daily_used_res,
             cluster_nodes_res,
+            openai_degraded_restricted_res,
             gemini_host_opt,
         ) = tokio::join!(
             disk_fut,
@@ -1180,6 +1214,7 @@ impl RustTopologyController {
             sched_store.load_setting_json("credential_health_policy"),
             sched_store.load_topology_daily_sessions_used(&day_key),
             sched_store.load_topology_cluster_node_statuses(),
+            sched_store.load_topology_openai_degraded_restricted(),
             fetch_gemini_host_list(),
         );
 
@@ -1257,7 +1292,13 @@ impl RustTopologyController {
             }
         }
 
-        // Project Gemini host environments through `vm2_schedcfg::gemini_envs::list_environments`.
+        // Both drift detection and full sync use this path. Re-project the raw inventory
+        // against current preferences, proxy health and ownership even on a failed read.
+        let gemini_host_opt = self
+            .inner
+            .gemini_inventory
+            .lock()
+            .resolve(gemini_host_opt, tokio::time::Instant::now());
         let gemini_envs = if let Some(host) = gemini_host_opt {
             let gemini_routing =
                 vm2_core::routing::normalize::normalize_gemini_routing(routing.get("gemini"));
@@ -1330,6 +1371,7 @@ impl RustTopologyController {
                 .live_sources
                 .get()
                 .and_then(|ls| ls.health.snapshot_map_nonempty()),
+            openai_degraded_restricted_vm_ids: openai_degraded_restricted_res.ok(),
             config_version,
             now_ms: now_f64,
         };
@@ -1387,6 +1429,18 @@ impl RustTopologyController {
 
     fn push_telemetry(&self, gathered: &GatheredTopology, diff: bool) -> usize {
         let now_u64 = gathered.input.now_ms as u64;
+        if diff && self.inner.dataplane_platforms.codex {
+            let current = self.inner.engine.config_snapshot();
+            seed_newly_configured_codex_slots(
+                &self.inner.engine,
+                &current,
+                &current,
+                &gathered.raw_by_id,
+                &gathered.input.codex_runtime,
+                gathered.codex_runtime_read,
+                now_u64 as i64,
+            );
+        }
         let pool_cfg = PoolCfg::from_routing(&gathered.input.routing);
         let live_ctx = LiveCtx {
             omit_dynamic_quota: self.inner.dataplane_platforms.anthropic,
@@ -1734,9 +1788,14 @@ pub(crate) fn seed_newly_configured_codex_slots(
     let slots = raw_by_id.iter().filter_map(|(id, vm)| {
         let key = format!("codex_vm:{id}");
         let node = current.get_node(&key)?;
-        if previous
-            .get_node(&key)
-            .is_some_and(|old| old.account_session_key == node.account_session_key)
+        let recovering = rows == crate::codex_cooldown_revalidation::RuntimeRows::Loaded
+            && engine.set_codex_seed_pending(&key, false);
+        if !recovering
+            && previous
+                .get_node(&key)
+                .is_some_and(|old| old.account_session_key == node.account_session_key)
+            && previous.raw.codex_grant_versions.get(key.as_str())
+                == current.raw.codex_grant_versions.get(key.as_str())
         {
             return None;
         }
@@ -2008,6 +2067,7 @@ fn current_codex_frame(engine: &SchedulerEngine, ev: &CodexRuntimePersistEvent) 
         .and_then(|node| node.account_session_key.as_deref())
         .and_then(scheduler_proto::codex_quota::quota_account);
     passive_account(ev) == current
+        && ev.grant_version == snapshot.raw.codex_grant_versions.get(key.as_str()).copied()
 }
 
 fn queue_codex_event(
@@ -2021,6 +2081,7 @@ fn queue_codex_event(
     // The new owner wins even on a millisecond tie with the previous owner's queued frame.
     if let Some(held) = pending.get_mut(ev.vm_id.as_str())
         && passive_account(held) == passive_account(&ev)
+        && held.grant_version == ev.grant_version
     {
         merge_codex_runtime_event(held, ev);
         return;
@@ -2057,15 +2118,13 @@ pub(crate) fn ack_committed_codex_event(
     applied: scheduler_proto::codex_quota::Applied,
     rev: u64,
 ) {
-    if let Some(account) = passive_account(ev) {
-        engine.ack_codex_passive(
-            &format!("codex_vm:{}", ev.vm_id),
-            account,
-            ev.passive_gens,
-            applied,
-            rev,
-        );
-    }
+    engine.ack_codex_passive(
+        &format!("codex_vm:{}", ev.vm_id),
+        &ev.account_key,
+        ev.passive_gens,
+        applied,
+        Some(rev),
+    );
 }
 
 #[cfg(test)]
@@ -2328,6 +2387,15 @@ async fn flush_codex_runtime_batch(
                 batch_critical |= ev.critical || credits_changed;
             }
             Err(e) => {
+                // This batch is terminal. Release only its own pending generations
+                // so a later seed can reconcile them without inventing a commit.
+                engine.ack_codex_passive(
+                    &format!("codex_vm:{vm_id}"),
+                    &ev.account_key,
+                    ev.passive_gens,
+                    [true; 5],
+                    None,
+                );
                 warn!(
                     vm_id = %vm_id,
                     error = %e,
@@ -2402,9 +2470,9 @@ impl CodexPerSlotRefresher {
     }
 
     pub(crate) fn as_hook(self: Arc<Self>) -> CodexPerSlotRefreshHook {
-        Arc::new(move |vm_id: String| {
+        Arc::new(move |vm_id: String, grant| {
             let this = Arc::clone(&self);
-            Box::pin(async move { this.refresh_per_slot(&vm_id).await })
+            Box::pin(async move { this.refresh_for_grant(&vm_id, Some(grant)).await })
         })
     }
 
@@ -2500,7 +2568,16 @@ impl CodexPerSlotRefresher {
         }
     }
 
+    #[cfg(test)]
     pub(crate) async fn refresh_per_slot(&self, vm_id: &str) -> CodexAccessRefreshOutcome {
+        self.refresh_for_grant(vm_id, None).await
+    }
+
+    async fn refresh_for_grant(
+        &self,
+        vm_id: &str,
+        grant: Option<scheduler_proto::CodexGrant>,
+    ) -> CodexAccessRefreshOutcome {
         let vm_id = vm_id.trim();
         if vm_id.is_empty() {
             return CodexAccessRefreshOutcome::Skipped {
@@ -2514,6 +2591,27 @@ impl CodexPerSlotRefresher {
 
         let lock = self.slot_lock(vm_id);
         let _guard = lock.lock().await;
+        let current = || {
+            grant.as_ref().is_none_or(|expected| {
+                let store = vm2_slot::vm_file::VmStore::new(
+                    self.project_root.to_string_lossy().into_owned(),
+                    Arc::new(vm2_slot::util::SystemClock),
+                );
+                let Ok(Some(record)) = store.read(vm_id) else {
+                    return false;
+                };
+                let actual = crate::cp_routes::vm_codex::record_grant(&record);
+                actual.version == expected.version
+                    && scheduler_proto::codex_quota::quota_account(&actual.account_key)
+                        == scheduler_proto::codex_quota::quota_account(&expected.account_key)
+            })
+        };
+        let stale = || CodexAccessRefreshOutcome::Skipped {
+            reason: CompactString::const_new("account_changed"),
+        };
+        if !current() {
+            return stale();
+        }
 
         let mut accounts = read_codex_accounts(&self.project_root, vm_id);
         let (disk_access, refresh_token) = Self::first_account_tokens(&accounts);
@@ -2615,6 +2713,9 @@ impl CodexPerSlotRefresher {
         let raw_text = resp.text().await.unwrap_or_default();
         let payload: Value = serde_json::from_str(&raw_text).unwrap_or(Value::Null);
 
+        if !current() {
+            return stale();
+        }
         if let Some(reason) = Self::is_grant_dead_oauth_error(status, &payload, &raw_text) {
             if let Some(ref store) = self.vm2_store {
                 // The refresh token that failed is the credential file's first account, read
@@ -2639,14 +2740,11 @@ impl CodexPerSlotRefresher {
                 let vm_id_owned = vm_id.to_owned();
                 let reason_owned = Some(reason.to_string());
                 let at = store.now_iso();
-                tokio::spawn(async move {
-                    if persist_refresh_result_inner(store, vm_id_owned, reason_owned, at, account)
-                        .await
-                        && let Some(invalidate) = inv_slot.get()
-                    {
-                        invalidate();
-                    }
-                });
+                if persist_refresh_result_inner(store, vm_id_owned, reason_owned, at, account).await
+                    && let Some(invalidate) = inv_slot.get()
+                {
+                    invalidate();
+                }
             }
             return CodexAccessRefreshOutcome::GrantDead { reason };
         }
@@ -2743,19 +2841,17 @@ impl CodexPerSlotRefresher {
         self.recent_rotations
             .insert(vm_id.to_owned(), (new_access, Self::now_ms()));
 
-        // Best-effort async clear of stale `refresh_error` in PG `codex_slot_runtime`.
+        // Finish under the grant lock so an old clear cannot overtake a replacement.
         if let Some(ref store) = self.vm2_store {
             let store = store.clone();
             let inv_slot = Arc::clone(&self.list_cache_invalidator);
             let vm_id_owned = vm_id.to_owned();
             let at = store.now_iso();
-            tokio::spawn(async move {
-                if persist_refresh_result_inner(store, vm_id_owned, None, at, None).await
-                    && let Some(invalidate) = inv_slot.get()
-                {
-                    invalidate();
-                }
-            });
+            if persist_refresh_result_inner(store, vm_id_owned, None, at, None).await
+                && let Some(invalidate) = inv_slot.get()
+            {
+                invalidate();
+            }
         }
 
         CodexAccessRefreshOutcome::Rotated
@@ -2781,6 +2877,8 @@ pub struct WiredGatewayRuntime {
     codex_runtime_topology_trigger: Arc<OnceLock<CodexRuntimeTopologyTrigger>>,
     anthropic_quota_sink: Arc<OnceLock<AnthropicQuotaSink>>,
     codex_runtime_list_cache_invalidator: Arc<OnceLock<CodexRuntimeListCacheInvalidator>>,
+    codex_degraded_monitor:
+        Arc<OnceLock<Arc<vm2_monitors::openai_degraded::OpenAiDegradedMonitor>>>,
     shutdown_tx: watch::Sender<bool>,
     bg_tasks: Vec<(&'static str, tokio::task::JoinHandle<()>)>,
     task_names: Vec<&'static str>,
@@ -2940,6 +3038,18 @@ impl WiredGatewayRuntime {
         >(ANTHROPIC_QUOTA_QUEUE_CAPACITY);
         let anthropic_quota_persist_hook = build_anthropic_quota_persist_hook(anthropic_quota_tx);
         let anthropic_quota_sink: Arc<OnceLock<AnthropicQuotaSink>> = Arc::new(OnceLock::new());
+        let (codex_degraded_tx, mut codex_degraded_rx) =
+            tokio::sync::mpsc::channel::<gateway_upstream::CodexDegradedPassiveEvent>(1024);
+        let codex_degraded_passive_hook: gateway_upstream::CodexDegradedPassiveHook = Arc::new(
+            move |ev| {
+                if let Err(err) = codex_degraded_tx.try_send(ev) {
+                    tracing::debug!(error = %err, "codex degraded passive queue full; dropping event");
+                }
+            },
+        );
+        let codex_degraded_monitor: Arc<
+            OnceLock<Arc<vm2_monitors::openai_degraded::OpenAiDegradedMonitor>>,
+        > = Arc::new(OnceLock::new());
 
         let mut failover_builder = FailoverRunner::new(
             Arc::clone(&engine),
@@ -2957,7 +3067,8 @@ impl WiredGatewayRuntime {
         .with_observability(store.observability.clone())
         .with_codex_runtime_persist_hook(codex_runtime_persist_hook)
         .with_anthropic_quota_persist_hook(anthropic_quota_persist_hook)
-        .with_codex_per_slot_refresh_hook(Arc::clone(&codex_per_slot_refresher).as_hook());
+        .with_codex_per_slot_refresh_hook(Arc::clone(&codex_per_slot_refresher).as_hook())
+        .with_codex_degraded_passive_hook(codex_degraded_passive_hook);
         if let Some(ref gap_cli) = google_ai_plan_client {
             failover_builder = failover_builder.with_google_ai_plan_client(Arc::clone(gap_cli));
         }
@@ -3039,6 +3150,23 @@ impl WiredGatewayRuntime {
         );
         bg_tasks.push(("billing_flusher", billing_handle));
         task_names.push("billing_flusher");
+        let pool = store.db.pool().clone();
+        let mut stop = shutdown_tx.subscribe();
+        let reaper = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(30));
+            loop {
+                tokio::select! {
+                    _ = stop.changed() => break,
+                    _ = interval.tick() => {
+                        if !matches!(tokio::time::timeout(Duration::from_secs(10), gateway_store::recover_image_holds(&pool)).await, Ok(Ok(_))) {
+                            tracing::warn!("image hold recovery incomplete");
+                        }
+                    }
+                }
+            }
+        });
+        bg_tasks.push(("image_hold_recovery", reaper));
+        task_names.push("image_hold_recovery");
 
         // 1b. Protocol spec file hot-reload watcher (override & cloud CRAG spec).
         let spec_watcher = spawn_spec_hot_reload_watcher(
@@ -3133,6 +3261,56 @@ impl WiredGatewayRuntime {
             });
             bg_tasks.push(("anthropic_quota_write_behind", handle));
             task_names.push("anthropic_quota_write_behind");
+        }
+
+        // 1b''. Passive real-time OpenAI Codex degradation observer → `openai-degraded` plugin.
+        {
+            let monitor_slot = Arc::clone(&codex_degraded_monitor);
+            let mut rx = shutdown_tx.subscribe();
+            let handle = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = rx.changed() => {
+                            if *rx.borrow() {
+                                break;
+                            }
+                        }
+                        maybe_ev = codex_degraded_rx.recv() => {
+                            let Some(ev) = maybe_ev else { break };
+                            let Some(mon) = monitor_slot.get().cloned() else {
+                                continue;
+                            };
+                            let input = vm2_monitors::openai_degraded::PassiveDegradationInput {
+                                vm_id: ev.vm_id,
+                                degraded: ev.observation.degraded,
+                                model: ev.observation.model.clone(),
+                                detail: ev.observation.detail.clone(),
+                                signals: ev.observation.signals_json(),
+                            };
+                            match futures_util::FutureExt::catch_unwind(
+                                std::panic::AssertUnwindSafe(mon.record_passive_observation(input)),
+                            )
+                            .await
+                            {
+                                Ok(Ok(_)) => {}
+                                Ok(Err(e)) => {
+                                    tracing::warn!(
+                                        error = %e,
+                                        "codex degraded passive observation failed"
+                                    );
+                                }
+                                Err(_) => {
+                                    tracing::error!(
+                                        "codex degraded passive consumer caught panic; continuing"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            bg_tasks.push(("codex_degraded_passive_consumer", handle));
+            task_names.push("codex_degraded_passive_consumer");
         }
 
         // 1c. Async throttled PG write-behind for Codex runtime headers (`P1-1`).
@@ -3413,6 +3591,7 @@ impl WiredGatewayRuntime {
             codex_runtime_topology_trigger,
             anthropic_quota_sink,
             codex_runtime_list_cache_invalidator,
+            codex_degraded_monitor,
             shutdown_tx,
             bg_tasks,
             task_names,
@@ -3470,6 +3649,15 @@ impl WiredGatewayRuntime {
     /// Attach the control-plane consumer of passive Anthropic quota snapshots (#4016).
     pub fn attach_anthropic_quota_sink(&self, sink: AnthropicQuotaSink) {
         let _ = self.anthropic_quota_sink.set(sink);
+    }
+
+    /// Attach the `openai-degraded` plugin monitor to receive passive real-time Codex
+    /// degradation observations from upstream responses.
+    pub fn attach_codex_degraded_monitor(
+        &self,
+        monitor: Arc<vm2_monitors::openai_degraded::OpenAiDegradedMonitor>,
+    ) {
+        let _ = self.codex_degraded_monitor.set(monitor);
     }
 
     /// Attach the panel `slots.list_cache` invalidator invoked whenever Codex write-behind
@@ -3684,6 +3872,52 @@ fn is_active_leader(eng: &SchedulerEngine, coord: &Option<Arc<HandoverCoordinato
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gemini_host_list_failure_is_bounded_and_never_extends_freshness() {
+        let mut inventory = GeminiHostInventory::default();
+        let start = tokio::time::Instant::now();
+        assert!(inventory.resolve(None, start).is_none());
+        let list = br#"{"environments":[{"id":"slot-a"}],"payload_mode":"crag_subscription"}"#;
+        inventory.resolve(parse_gemini_host_list(list), start);
+        let before_expiry = start + GEMINI_HOST_LIST_MAX_AGE - Duration::from_millis(1);
+        let cached = inventory.resolve(None, before_expiry).unwrap();
+        assert_eq!(cached.environments[0]["id"], "slot-a");
+        assert!(cached.payload_mode_subscription);
+        let expiry = start + GEMINI_HOST_LIST_MAX_AGE;
+        assert!(inventory.resolve(None, expiry).is_none());
+        let later = expiry + Duration::from_secs(1);
+        assert!(inventory.resolve(None, later).is_none());
+        let recovered = inventory
+            .resolve(parse_gemini_host_list(list), later)
+            .unwrap();
+        assert_eq!(recovered.environments.len(), 1);
+    }
+
+    #[test]
+    fn gemini_host_list_distinguishes_invalid_and_authoritative_empty() {
+        let mut inventory = GeminiHostInventory::default();
+        let now = tokio::time::Instant::now();
+        let list = br#"{"environments":[{"id":"slot-a"}]}"#;
+        inventory.resolve(parse_gemini_host_list(list), now);
+        for invalid in [
+            "{",
+            "{}",
+            r#"{"environments":null}"#,
+            r#"{"environments":[{}]}"#,
+            r#"{"environments":[{"id":"slot-b"},{"id":"?"}]}"#,
+        ] {
+            let view = inventory
+                .resolve(parse_gemini_host_list(invalid.as_bytes()), now)
+                .unwrap();
+            assert_eq!(view.environments[0]["id"], "slot-a");
+        }
+        let empty = parse_gemini_host_list(br#"{"environments":[]}"#);
+        let cleared = inventory.resolve(empty, now).unwrap();
+        assert!(cleared.environments.is_empty());
+        let cached = inventory.resolve(None, now).unwrap();
+        assert!(cached.environments.is_empty());
+    }
 
     /// The write-behind's clock in these tests: after every sample time they use.
     const WRITER_NOW: u64 = 2_000_000_000_000;
@@ -4396,6 +4630,7 @@ mod tests {
             account_key: CompactString::default(),
             carried: [false; 5],
             passive_gens: [0; 5],
+            grant_version: None,
             observed_at_ms: now_ms,
             extra_patch: {
                 let mut m = Map::new();
@@ -4415,6 +4650,7 @@ mod tests {
             account_key: CompactString::default(),
             carried: [false; 5],
             passive_gens: [0; 5],
+            grant_version: None,
             observed_at_ms: now_ms + 500,
             extra_patch: {
                 let mut m = Map::new();
@@ -4634,6 +4870,7 @@ mod tests {
             account_key: CompactString::default(),
             carried: [false; 5],
             passive_gens: [0; 5],
+            grant_version: None,
             observed_at_ms: t_new,
             extra_patch: {
                 let mut m = Map::new();
@@ -4663,6 +4900,7 @@ mod tests {
             account_key: CompactString::default(),
             carried: [false; 5],
             passive_gens: [0; 5],
+            grant_version: None,
             observed_at_ms: t_old,
             extra_patch: {
                 let mut m = Map::new();

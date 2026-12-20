@@ -1319,6 +1319,7 @@ impl CodexDirectWsHttpTransport {
             // turn: replaying them would overwrite fresher readings (#4496). This turn's reading
             // arrives in-stream as a `codex.rate_limits` frame instead.
             crate::codex_rate_limits::strip_codex_quota_headers(&mut resp_headers);
+            crate::codex_degraded::strip_codex_safety_buffering_headers(&mut resp_headers);
             resp_headers.remove("x-request-id");
             resp_headers.remove("request-id");
             resp_headers.remove("x-kin-provider-result");

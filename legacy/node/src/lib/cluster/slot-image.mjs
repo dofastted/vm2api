@@ -14,6 +14,7 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import zlib from 'node:zlib'
+import { guestCragArch } from '../vm/crag-target.mjs'
 import { OS_CATALOG, imageForKernel, kvmImageForKernel } from '../vm/os-catalog.mjs'
 import { isCustomOsSlot, resolveHostSharedStoreDir } from '../vm/custom-os-runtime.mjs'
 import { resolveEgressBin } from '../vm/egress.mjs'
@@ -57,7 +58,8 @@ export function cragSlotPayload(
   projectRoot,
   { required = true, vm = null, kernel = '', allowUnbundledStore, sharedClaudeStoreRoot, runtimeMode, env } = {},
 ) {
-  const root = cragV2PackageRoot(projectRoot, 'amd64')
+  const arch = guestCragArch(vm, { remote: true })
+  const root = cragV2PackageRoot(projectRoot, arch)
   if (!root) {
     if (!required) return null
     throw new ClusterError(500, 'slot_payload_missing', 'CRAG v2 缺失')
@@ -66,9 +68,9 @@ export function cragSlotPayload(
     allowUnbundledStore !== undefined
       ? Boolean(allowUnbundledStore)
       : isCustomOsSlot(vm || (kernel ? { kernel } : null), { runtimeMode, env })
-  const storeRoot = customOs ? resolveHostSharedStoreDir(projectRoot, { sharedClaudeStoreRoot, env }) : ''
+  const storeRoot = customOs ? resolveHostSharedStoreDir(projectRoot, { sharedClaudeStoreRoot, env, storeArch: arch }) : ''
   const verifyOpts = {
-    arch: 'amd64',
+    arch,
     ...(customOs ? { allowUnbundledStore: true, sharedClaudeStoreRoot: storeRoot } : {}),
   }
   const verified = verifyCragV2Tree(root, verifyOpts)

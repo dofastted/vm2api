@@ -1,4 +1,5 @@
 import {
+  InfiniteQueryObserver,
   QueryClient,
   keepPreviousData,
   type InfiniteData,
@@ -53,6 +54,7 @@ import {
 const mockState = vi.hoisted(() => ({
   isMobile: false,
   capturedRowHeight: null as number | null,
+  listHasNextPage: false,
   infiniteResult: null as null | Record<string, unknown>,
   activeSessionsResult: {
     data: undefined,
@@ -148,10 +150,12 @@ vi.mock('@/hooks/use-mobile', () => ({
 vi.mock('@/hooks/use-virtualized-infinite-list', () => ({
   useVirtualizedInfiniteList: (opts: {
     itemCount: number
+    hasNextPage: boolean
     estimateSize: (index: number) => number
     getItemKey?: (index: number) => string | number
   }) => {
     const size = opts.estimateSize(0)
+    mockState.listHasNextPage = opts.hasNextPage
     mockState.capturedRowHeight = size
     const keys: Array<string | number> = []
     const virtualItems = Array.from({ length: opts.itemCount }, (_, index) => {
@@ -637,6 +641,74 @@ describe('in-flight log row rendering and stable key transitions', () => {
 })
 
 describe('polling guards, multi-page anti-amplification, and summary decoupling', () => {
+  it('stops both auto-fetch paths on 400 cursor_expired until a fresh first page', async () => {
+    const qc = new QueryClient()
+    const opts = usageLogsBatchQueryOptions({
+      filters: {},
+      pollMs: 5000,
+      shouldPoll: () => true,
+    })
+    const page = {
+      logs: [],
+      hasMore: true,
+      nextCursor: { id: 'expired', createdAt: '2026-12-01T00:00:00Z' },
+    }
+    const api = vi
+      .spyOn(apiModule, 'api')
+      .mockResolvedValueOnce(page)
+      .mockRejectedValue(
+        new apiModule.ApiError('游标已过期', 400, 'cursor_expired')
+      )
+    const observer = new InfiniteQueryObserver(qc, opts)
+    const unsubscribe = observer.subscribe(() => {})
+    const fetchNextPage = vi.fn()
+    const render = () => {
+      mockState.infiniteResult = {
+        ...observer.getCurrentResult(),
+        fetchNextPage,
+      }
+      const effects: Array<() => void | (() => void)> = []
+      mockState.hookHarness = { values: [], cursor: 0, effects }
+      const html = renderToStaticMarkup(
+        <VirtualizedLogsTable
+          filters={{}}
+          autoRefreshEnabled
+          onOpenDetail={() => {}}
+        />
+      )
+      effects.forEach((effect) => effect())
+      return html
+    }
+    try {
+      await observer.refetch()
+      const failed = await observer.fetchNextPage()
+      expect(failed).toMatchObject({
+        isFetchNextPageError: true,
+        hasNextPage: true,
+      })
+      if (typeof opts.refetchInterval === 'function') {
+        expect(opts.refetchInterval(observer.getCurrentQuery())).toBe(false)
+      }
+      const html = render()
+      expect(fetchNextPage).not.toHaveBeenCalled()
+      expect(mockState.listHasNextPage).toBe(false)
+      expect(html).toContain('刷新列表')
+      expect(api).toHaveBeenCalledTimes(2)
+      api.mockResolvedValueOnce({
+        ...page,
+        nextCursor: { ...page.nextCursor, id: 'fresh' },
+      })
+      await refreshUsageLogsQueries(qc)
+      expect(api).toHaveBeenLastCalledWith(api.mock.calls[0][0])
+      render()
+      expect(fetchNextPage).toHaveBeenCalledTimes(1)
+    } finally {
+      unsubscribe()
+      api.mockRestore()
+      qc.clear()
+    }
+  })
+
   it('enforces background pause, idle fetchStatus guard, and stops native multi-page cascade refetch', () => {
     let pollAllowed = true
     const opts = usageLogsBatchQueryOptions({

@@ -42,10 +42,9 @@ use crate::kind::{
     str_or_empty, trimmed,
 };
 use crate::naming::{
-    CRAG_HOST_MOUNT, container_name, crag_subscription_public_dir, display_name,
-    guest_machine_id_path, image_for_kernel, is_local_egress_proxy, is_shared_mode_vm,
-    kvm_image_for_kernel, os_spec, pinned_kvm_image, slot_guest_bin_dir, slot_network_for_vm,
-    slot_paths,
+    CRAG_HOST_MOUNT, container_name, crag_subscription_public_dir, display_name, docker_slot_image,
+    guest_machine_id_path, is_local_egress_proxy, is_shared_mode_vm, kvm_image_for_kernel, os_spec,
+    pinned_kvm_image, slot_guest_bin_dir, slot_network_for_vm, slot_paths,
 };
 use crate::owner::{runtime_user, socks_uid_for};
 
@@ -802,7 +801,7 @@ pub fn start_image(vm: &JsValue, env: &SlotEnv) -> ImageChoice {
     let image = if crate::kind::is_kvm_runtime(vm) {
         kvm_image_for_kernel(&kernel, env)
     } else {
-        image_for_kernel(&kernel, env)
+        docker_slot_image(vm, &JsValue::Null, env)
     };
     ImageChoice {
         image,
@@ -990,7 +989,14 @@ fn native_profile_env(
 }
 
 /// `resolveHostSharedStoreDir(projectRoot)`: `KIN_SHARED_STORE_DIR` or `<project>/store`.
-pub fn shared_store_dir(h: &HostFacts, env: &SlotEnv) -> String {
+pub fn shared_store_dir(h: &HostFacts, env: &SlotEnv, vm: &JsValue) -> String {
+    vm2_core::crag_target::store_dir(
+        shared_store_base(h, env),
+        crate::kernel_config::slot_crag_arch(vm, env, std::env::consts::ARCH),
+    )
+}
+
+pub fn shared_store_base(h: &HostFacts, env: &SlotEnv) -> String {
     let explicit = env.trimmed("KIN_SHARED_STORE_DIR");
     if explicit.is_empty() {
         jspath::resolve(&h.cwd, &[&h.project_root, "store"])
@@ -1108,6 +1114,12 @@ fn docker_slot_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
     }
     a.push(RunArg::CapDrop("ALL".into()));
     a.extend(label_args(&id, &kernel, false));
+    if crate::naming::native_arm_crag(vm, routing, env) {
+        a.push(RunArg::Label {
+            key: "kin.vm.platform".into(),
+            value: "linux/arm64".into(),
+        });
+    }
     if is_codex_vm(vm) {
         a.push(RunArg::Label {
             key: "kin.vm.role".into(),
@@ -1196,7 +1208,7 @@ fn docker_slot_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
             opts: CUSTOM_OS_BRIDGE_TMPFS_OPTS.into(),
         });
         if s.custom.store_dir {
-            let store = shared_store_dir(h, env);
+            let store = shared_store_dir(h, env, vm);
             a.push(RunArg::BindMount {
                 source: h.host_of(&store),
                 target: CUSTOM_OS_STORE_GUEST_DIR.into(),
@@ -1694,7 +1706,7 @@ fn kvm_runner_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
             envs.push(format!("KIN_AGENT_TOKEN={token}"));
         }
         if s.custom.store_dir {
-            let store = shared_store_dir(h, env);
+            let store = shared_store_base(h, env);
             custom_mounts.push(vol(h.host_of(&store), CUSTOM_OS_STORE_GUEST_DIR, true));
         }
         let assets = crag_debian13_os_dir(h, env);
