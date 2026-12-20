@@ -144,35 +144,34 @@ fn empty_snapshot() -> Value {
     })
 }
 
-/// `extraToCodexSnapshot(extra)` (codex-usage.mjs:185). `ownDefined` = the key is present (JSON
-/// has no `undefined`).
+/// Read role fields first, including explicit nulls. A normalized copy can fill a
+/// missing key only on the role that owns that window, even before SQL backfill.
 pub fn extra_to_codex_snapshot(extra: Js<'_>) -> Value {
     // An array is an object in JS but owns none of these keys: the empty snapshot as well.
     let Some(Value::Object(m)) = extra else {
         return empty_snapshot();
     };
-    let pick = |own: &str, fallback: &str| own_or(m, own, fallback);
-    json!({
-        "primary_used_percent": opt_num(num_of(pick("codex_primary_used_percent", "codex_7d_used_percent"))),
-        "primary_reset_after_seconds": opt_num(int_of(pick("codex_primary_reset_after_seconds", "codex_7d_reset_after_seconds"))),
-        "primary_window_minutes": opt_num(int_of(pick("codex_primary_window_minutes", "codex_7d_window_minutes"))),
-        "primary_reset_at": truthy_or_null(pick("codex_primary_reset_at", "codex_7d_reset_at")),
-        "secondary_used_percent": opt_num(num_of(pick("codex_secondary_used_percent", "codex_5h_used_percent"))),
-        "secondary_reset_after_seconds": opt_num(int_of(pick("codex_secondary_reset_after_seconds", "codex_5h_reset_after_seconds"))),
-        "secondary_window_minutes": opt_num(int_of(pick("codex_secondary_window_minutes", "codex_5h_window_minutes"))),
-        "secondary_reset_at": truthy_or_null(pick("codex_secondary_reset_at", "codex_5h_reset_at")),
+    let owners = runtime_window_roles(m, [true, true]);
+    let mut snapshot = json!({
         "primary_over_secondary_percent": opt_num(num_of(m.get("codex_primary_over_secondary_percent"))),
         "updated_at": truthy_or_null(crate::js::or(m.get("codex_usage_updated_at"), m.get("updated_at"))),
-    })
-}
-
-/// `ownDefined(extra, own) ? extra[own] : extra[fallback]`.
-fn own_or<'a>(m: &'a Map<String, Value>, own: &str, fallback: &str) -> Js<'a> {
-    if m.contains_key(own) {
-        m.get(own)
-    } else {
-        m.get(fallback)
+    });
+    for role in ["primary", "secondary"] {
+        let window = owners
+            .iter()
+            .position(|&owner| owner == Some(role))
+            .map(|index| QuotaField::WINDOWS[index]);
+        let pick = |suffix: &str| {
+            m.get(&format!("codex_{role}_{suffix}"))
+                .or_else(|| m.get(&format!("codex_{}_{suffix}", window?.id())))
+        };
+        snapshot[format!("{role}_used_percent")] = opt_num(num_of(pick("used_percent")));
+        snapshot[format!("{role}_reset_after_seconds")] =
+            opt_num(int_of(pick("reset_after_seconds")));
+        snapshot[format!("{role}_window_minutes")] = opt_num(int_of(pick("window_minutes")));
+        snapshot[format!("{role}_reset_at")] = truthy_or_null(pick("reset_at"));
     }
+    snapshot
 }
 
 /// `codexWindowIdFromMinutes(minutes)` (codex-usage.mjs:275).
@@ -731,7 +730,6 @@ pub fn backfill_codex_runtime_extra(
     let backfill_window = |extra: &mut Map<String, Value>,
                            target_role: Option<&str>,
                            target_mins: f64,
-                           preferred_role: &str,
                            legacy_prefix: &str,
                            sql_reset: Js<'_>,
                            sql_used: Js<'_>,
@@ -785,13 +783,6 @@ pub fn backfill_codex_runtime_extra(
         }
         if need_reset && !truthy(extra.get(&format!("{legacy_prefix}_reset_at"))) {
             if let Some(v) = sql_reset {
-                // The preferred role falls back to this normalized key. When the
-                // other role owns the reset, don't give both windows its deadline.
-                if target_role.is_some_and(|role| role != preferred_role) {
-                    extra
-                        .entry(format!("codex_{preferred_role}_reset_at"))
-                        .or_insert(Value::Null);
-                }
                 js_set(extra, &format!("{legacy_prefix}_reset_at"), v.clone());
                 changed = true;
             }
@@ -810,7 +801,6 @@ pub fn backfill_codex_runtime_extra(
         &mut merged_extra,
         week_role,
         10080.0,
-        "primary",
         "codex_7d",
         prop(r, "reset_7d_at"),
         prop(r, "used_7d_pct"),
@@ -823,7 +813,6 @@ pub fn backfill_codex_runtime_extra(
         &mut merged_extra,
         five_role,
         300.0,
-        "secondary",
         "codex_5h",
         prop(r, "reset_5h_at"),
         prop(r, "used_5h_pct"),
