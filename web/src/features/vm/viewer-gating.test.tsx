@@ -129,6 +129,7 @@ function mutatingCalls() {
 }
 
 const LAYOUTS = {
+  'rack s': () => <VmRack vms={SLOTS} filter='all' size='s' />,
   'rack m': () => <VmRack vms={SLOTS} filter='all' size='m' />,
   'rack l': () => <VmRack vms={SLOTS} filter='all' size='l' />,
   list: () => <VmTable vms={SLOTS} />,
@@ -203,6 +204,47 @@ describe('P1-1 viewers never see or fire Gemini quota writes', () => {
     expect(detail).toContain('打开完整详情')
     expect(detail).toContain('请求健康')
   })
+})
+
+// Round 2 P2-3：只读客户没有详情页，列表 / 矩阵的「打开…详情页」、机架整卡的
+// 「查看…详情」都不渲染，Shift+Enter 提示也不出现；行 / 卡片的展开明细照常可用。
+describe('Round 2 P2-3 viewers get no detail-page triggers', () => {
+  const DETAIL_LABELS = (id: string) => [
+    `打开 ${id} 详情页`,
+    `查看 ${id} 详情`,
+    `打开 Gem ${id} 详情页`,
+  ]
+  const EXPANDABLE = new Set(['list', 'heatmap'])
+  for (const role of VIEWERS) {
+    for (const [name, layout] of Object.entries(LAYOUTS)) {
+      it(`${role} · ${name}: no detail button or overlay, expansion kept`, () => {
+        const html = page(role, layout())
+        for (const vm of SLOTS) {
+          for (const label of DETAIL_LABELS(vm.id)) {
+            expect(html, label).not.toContain(label)
+          }
+        }
+        expect(html).not.toContain('打开详情页')
+        expect(html).not.toContain('详情页，')
+        if (EXPANDABLE.has(name)) {
+          // 行 / 卡片主按钮仍是展开开关。
+          expect(html).toContain('aria-expanded="false"')
+        }
+        expect(mutatingCalls()).toEqual([])
+      })
+    }
+  }
+
+  it.each(Object.keys(LAYOUTS))(
+    'admin keeps the detail trigger on %s (control)',
+    (name) => {
+      const html = page('admin', LAYOUTS[name as keyof typeof LAYOUTS]())
+      const hits = SLOTS.filter((vm) =>
+        DETAIL_LABELS(vm.id).some((label) => html.includes(label))
+      )
+      expect(hits.length, name).toBe(SLOTS.length)
+    }
+  )
 })
 
 describe('P2-1 fail closed without an explicit writable context', () => {

@@ -76,6 +76,7 @@ const vmActionsMock = vi.hoisted(() => ({ readOnly: false }))
 vi.mock('./vm-actions-context', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./vm-actions-context')>()
   const ctx = () => ({
+    openDetail: vi.fn(),
     openSupplierTag: vi.fn(),
     openSubscriptionExpiry: vi.fn(),
     readOnly: vmActionsMock.readOnly,
@@ -4371,11 +4372,16 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
       useQuery: () => ({ data: undefined }),
       useMutation: () => ({ mutate: vi.fn(), isPending: false }),
     }))
+    const actualActionsCtx = await vi.importActual<
+      typeof import('./vm-actions-context')
+    >('./vm-actions-context')
     vi.doMock('./vm-actions-context', () => ({
+      ...actualActionsCtx,
       useVmActions: () => ({
         openDetail: vi.fn(),
         openSupplierTag: vi.fn(),
         openSubscriptionExpiry: vi.fn(),
+        readOnly: false,
       }),
     }))
 

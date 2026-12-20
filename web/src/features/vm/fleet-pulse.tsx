@@ -184,6 +184,9 @@ export function FleetPulse({
       weekFail: u?.week_errors ?? 0,
     }
   }, [vms, now, accounts, viewerUsage])
+  // 只读客户且后端没给 `viewer_usage`（pool viewer 恒为 null、用量存储不可用）：
+  // 显示「未上报」，不能冒充真实的 $0 / 0 req。
+  const usageUnreported = viewerUsage === null
   const segments = ZONES.filter((z) => pulse.counts[z.key] > 0)
   const focused = filter !== 'all'
   const headroomMax = Math.max(...pulse.headroom, 1)
@@ -324,11 +327,13 @@ export function FleetPulse({
         }
       >
         <div className='text-xl leading-none font-[590] tracking-[-0.02em] tabular-nums sm:text-[26px]'>
-          {fmtUsd(pulse.todayCost, 2)}
+          {usageUnreported ? '—' : fmtUsd(pulse.todayCost, 2)}
         </div>
         <div className='flex flex-col gap-1'>
           <div className='font-mono text-[11px] text-muted-foreground tabular-nums'>
-            {fmtNum(pulse.todayReq)} req · {fmtNum(pulse.todayTok)} tok
+            {usageUnreported
+              ? '网关未上报用量'
+              : `${fmtNum(pulse.todayReq)} req · ${fmtNum(pulse.todayTok)} tok`}
           </div>
           {pulse.topBurner ? (
             <div className='truncate text-[11px] text-muted-foreground'>

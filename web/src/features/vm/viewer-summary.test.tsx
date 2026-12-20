@@ -80,6 +80,69 @@ describe('viewer summary labels and sources', () => {
     expect(html).not.toContain('全周期总消耗')
   })
 
+  // Round 2 P2-4：`viewer_usage=null`（未上报）与真实的 0 必须分开显示。
+  const ZERO: ViewerUsage = {
+    keys: 1,
+    today_cost: 0,
+    today_requests: 0,
+    today_tokens: 0,
+    week_cost: 0,
+    week_requests: 0,
+    week_success: 0,
+    week_errors: 0,
+  }
+  const pulse = (u: ViewerUsage | null) =>
+    text(
+      renderToStaticMarkup(
+        <FleetPulse
+          vms={SLOTS}
+          filter='all'
+          onFilter={() => {}}
+          viewerUsage={u}
+        />
+      )
+    )
+  const strip = (u: ViewerUsage | null) =>
+    text(
+      renderToStaticMarkup(
+        <QueryClientProvider client={new QueryClient()}>
+          <VmOpsSummaryStrip vms={SLOTS} viewerUsage={u} />
+        </QueryClientProvider>
+      )
+    )
+
+  it('standard theme: null usage reads as unreported, never $0 / 0 req', () => {
+    const html = pulse(null)
+    expect(html).toContain('我的 Key 今日消耗')
+    expect(html).toContain('网关未上报用量')
+    expect(html).not.toContain('$0')
+    expect(html).not.toContain('0 req')
+    expect(html).not.toContain('0 tok')
+    expect(html).not.toContain('$999')
+  })
+
+  it('standard theme: a genuine zero shows $0 and 0 req · 0 tok', () => {
+    const html = pulse(ZERO)
+    expect(html).toContain('近 7 天消耗 $0')
+    expect(html).toContain('0 req · 0 tok')
+    expect(html).not.toContain('网关未上报用量')
+    expect(html).not.toContain('近 7 天消耗 —')
+  })
+
+  it('heatmap (ops) summary: null usage is — with 未上报', () => {
+    const html = strip(null)
+    expect(html).toContain('我的 Key 近 7 天消耗')
+    expect(html).toMatch(/我的 Key 近 7 天消耗\s+—\s+未上报/)
+    expect(html).not.toContain('$0')
+    expect(html).not.toContain('$999')
+  })
+
+  it('heatmap (ops) summary: a genuine zero shows $0, not —', () => {
+    const html = strip(ZERO)
+    expect(html).toMatch(/我的 Key 近 7 天消耗\s+\$0\b/)
+    expect(html).not.toContain('未上报')
+  })
+
   it('operators keep the lifetime labels (control)', () => {
     const pulse = text(
       renderToStaticMarkup(

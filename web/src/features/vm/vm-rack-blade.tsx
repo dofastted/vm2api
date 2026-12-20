@@ -740,16 +740,19 @@ export const VmBlade = memo(function VmBlade({
         selected && 'bg-primary/[0.05] ring-2 ring-primary'
       )}
     >
-      <CardOverlayTrigger
-        vmId={vm.id}
-        selected={selected}
-        selectable={Boolean(onToggleSelect)}
-        onClick={(shiftKey) =>
-          onToggleSelect
-            ? onToggleSelect(vm.id, shiftKey)
-            : actions.openDetail(vm)
-        }
-      />
+      {/* 只读客户没有详情页，也不能批量勾选：整卡不做成「查看详情」按钮。 */}
+      {onToggleSelect || !isReadOnlyActions(actions) ? (
+        <CardOverlayTrigger
+          vmId={vm.id}
+          selected={selected}
+          selectable={Boolean(onToggleSelect)}
+          onClick={(shiftKey) =>
+            onToggleSelect
+              ? onToggleSelect(vm.id, shiftKey)
+              : actions.openDetail(vm)
+          }
+        />
+      ) : null}
       <div className='grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1'>
         <div
           className={cn(

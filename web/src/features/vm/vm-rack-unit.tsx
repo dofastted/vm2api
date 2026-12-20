@@ -15,7 +15,10 @@ import { Checkbox } from '@/components/ui/checkbox'
 import { GeminiFamilyMiniStrip } from '@/features/vm/gemini-account-quota'
 import { RISK_SOLID, riskFg, riskLevel } from '@/features/vm/usage-meter'
 import { VmAccountIdentity } from '@/features/vm/vm-account-identity'
-import { useVmActions } from '@/features/vm/vm-actions-context'
+import {
+  isReadOnlyActions,
+  useVmActions,
+} from '@/features/vm/vm-actions-context'
 import type { VmPageTheme } from '@/features/vm/vm-page-theme'
 import {
   BLADE_STATE_CLASS,
@@ -128,16 +131,19 @@ export const VmUnit = memo(function VmUnit({
         selected && 'bg-primary/[0.05] ring-2 ring-primary'
       )}
     >
-      <CardOverlayTrigger
-        vmId={vm.id}
-        selected={selected}
-        selectable={Boolean(onToggleSelect)}
-        onClick={(shiftKey) =>
-          onToggleSelect
-            ? onToggleSelect(vm.id, shiftKey)
-            : actions.openDetail(vm)
-        }
-      />
+      {/* 只读客户没有详情页，也不能批量勾选：整格不做成「查看详情」按钮。 */}
+      {onToggleSelect || !isReadOnlyActions(actions) ? (
+        <CardOverlayTrigger
+          vmId={vm.id}
+          selected={selected}
+          selectable={Boolean(onToggleSelect)}
+          onClick={(shiftKey) =>
+            onToggleSelect
+              ? onToggleSelect(vm.id, shiftKey)
+              : actions.openDetail(vm)
+          }
+        />
+      ) : null}
       <div
         className={cn('min-w-0', onToggleSelect ? 'col-span-1' : 'col-span-2')}
       >

@@ -564,7 +564,7 @@ const HeatCard = memo(function HeatCard({
               }}
             />
           </span>
-        ) : (
+        ) : readOnly ? null : (
           <HeatTip label='打开详情页（Shift+Enter）'>
             <button
               type='button'
@@ -1155,10 +1155,12 @@ export function VmHeatmapMatrix({
 
   const onToggleSelect = selection?.onToggle
   const openDetail = actions.openDetail
+  // 只读客户没有详情页：Shift+Enter 不打开详情，提示里也不写。
+  const readOnly = isReadOnlyActions(actions)
   const onCardKeyDown = useCallback(
     (e: KeyboardEvent<HTMLButtonElement>, vm: Vm) => {
       if (e.target !== e.currentTarget) return
-      if (e.key === 'Enter' && e.shiftKey) {
+      if (e.key === 'Enter' && e.shiftKey && !readOnly) {
         e.preventDefault()
         openDetail(vm)
         return
@@ -1208,7 +1210,7 @@ export function VmHeatmapMatrix({
         }
       }
     },
-    [openDetail, onToggleSelect, setOpen]
+    [openDetail, readOnly, onToggleSelect, setOpen]
   )
 
   return (
@@ -1412,14 +1414,18 @@ export function VmHeatmapMatrix({
             Enter
           </kbd>{' '}
           展开 / 收起，
-          <kbd className='rounded border border-border bg-card px-1 font-mono text-[10.5px]'>
-            Shift
-          </kbd>
-          +
-          <kbd className='rounded border border-border bg-card px-1 font-mono text-[10.5px]'>
-            Enter
-          </kbd>{' '}
-          详情页，
+          {readOnly ? null : (
+            <>
+              <kbd className='rounded border border-border bg-card px-1 font-mono text-[10.5px]'>
+                Shift
+              </kbd>
+              +
+              <kbd className='rounded border border-border bg-card px-1 font-mono text-[10.5px]'>
+                Enter
+              </kbd>{' '}
+              详情页，
+            </>
+          )}
           <kbd className='rounded border border-border bg-card px-1 font-mono text-[10.5px]'>
             Esc
           </kbd>{' '}
