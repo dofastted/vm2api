@@ -11,21 +11,20 @@ use super::{
     DebugResponseCapture, ErrorClass, ExtraBillingUsage, FailureReport, FlatItem,
     FlatResultCollector, FlatStreamEvent, FlatToolDef, FlatUsage, GeminiSessionAcp,
     GeminiSessionPresetStore, GeminiToolContinuationEntry, GeminiToolContinuationStore,
-    GeminiTurnLogAction, GenericStreamMaskState, HeaderMap, HeartbeatRequest, Instant,
-    KeepaliveTarget, LeaseGuard, LogSink, ParsedInbound, PersonaHideConfig,
-    PersonaResponseMaskConfig, PreviousResponseStore, PriceCatalog, ProtoCacheTtl, QuotaHeaders,
-    RawAttemptTelemetry, ReleaseOutcome, ResolvedRequestLog, RiskPrincipal, SchedulerEngine,
-    SidebandObservabilitySink, SseMode, SseRedactionRestorer, SseStreamProcessor, StreamKeepalive,
-    StreamOutcome, SystemDirective, TargetChannel, ToolContinuationRecord, UnifiedInflightGuard,
-    UnifiedRawStream, UnifiedRequestContext, UnifiedUsageLogMeta, UpstreamRefusalRememberInput,
-    Utf8SseFrameDecoder, Value, VmRuntimeRecord, advisor_usage_from_iterations_json,
-    append_collected_blocks_to_items, apply_persona_hide_to_flat_usage,
-    clear_gemini_continuation_ids, collect_response_custom_call_ids,
-    collect_response_namespaced_tools, committed_stream_log_outcome, encode_stream_events,
-    enqueue_client_cancelled_usage_log, finalize_gemini_tool_continuation,
-    flatten_headers_lowercase, flush_stream_tail, is_valid_gemini_conversation_id, json, mpsc,
-    observe_stream_events_for_log, quota_reads, record_session_last_message_id,
-    record_usage_and_billing_standalone, session_id_for_log, stream_lease_heartbeat_interval,
+    GeminiTurnLogAction, GenericStreamMaskState, HeaderMap, Instant, KeepaliveTarget, LeaseGuard,
+    LogSink, ParsedInbound, PersonaHideConfig, PersonaResponseMaskConfig, PreviousResponseStore,
+    PriceCatalog, ProtoCacheTtl, QuotaHeaders, RawAttemptTelemetry, ReleaseOutcome,
+    ResolvedRequestLog, RiskPrincipal, SchedulerEngine, SidebandObservabilitySink, SseMode,
+    SseRedactionRestorer, SseStreamProcessor, StreamKeepalive, StreamOutcome, SystemDirective,
+    TargetChannel, ToolContinuationRecord, UnifiedInflightGuard, UnifiedRawStream,
+    UnifiedRequestContext, UnifiedUsageLogMeta, UpstreamRefusalRememberInput, Utf8SseFrameDecoder,
+    Value, VmRuntimeRecord, advisor_usage_from_iterations_json, append_collected_blocks_to_items,
+    apply_persona_hide_to_flat_usage, clear_gemini_continuation_ids,
+    collect_response_custom_call_ids, collect_response_namespaced_tools,
+    committed_stream_log_outcome, encode_stream_events, enqueue_client_cancelled_usage_log,
+    finalize_gemini_tool_continuation, flatten_headers_lowercase, flush_stream_tail,
+    is_valid_gemini_conversation_id, json, mpsc, observe_stream_events_for_log, quota_reads,
+    record_session_last_message_id, record_usage_and_billing_standalone, session_id_for_log,
     target_channel_via, valid_utf8_prefix_len,
 };
 
@@ -62,7 +61,7 @@ pub(super) struct RawSseStreamTaskArgs {
     pub(super) pre_commit_remainder: Option<Bytes>,
     pub(super) committed_first_byte: bool,
     pub(super) raw_keepalive_interval_ms: u64,
-    pub(super) hb_engine: Arc<SchedulerEngine>,
+    pub(super) lease_heartbeat_guard: Option<super::ActiveLeaseHeartbeatGuard>,
     pub(super) up_stream: UnifiedRawStream,
     pub(super) tx_watch: mpsc::Sender<Bytes>,
     pub(super) lease_guard: LeaseGuard,
@@ -127,7 +126,7 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
         pre_commit_remainder,
         committed_first_byte,
         raw_keepalive_interval_ms,
-        hb_engine,
+        lease_heartbeat_guard: _lease_heartbeat_guard,
         mut up_stream,
         tx_watch,
         lease_guard,
@@ -208,23 +207,11 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
         };
         if committed_first_byte && protocol_error.is_none() {
             let mut keepalive = StreamKeepalive::new(raw_keepalive_interval_ms);
-            let mut lease_heartbeat =
-                tokio::time::interval(stream_lease_heartbeat_interval(hb_engine.lease_ttl_ms()));
-            lease_heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            let _ = lease_heartbeat.tick().await;
-
             loop {
                 let chunk = keepalive
                     .wait_for_chunk(
                         up_stream.next_chunk(),
                         &tx_watch,
-                        &mut lease_heartbeat,
-                        || {
-                            let _ = hb_engine.heartbeat(HeartbeatRequest {
-                                controller_epoch: CompactString::default(),
-                                lease_ids: vec![lease_guard.lease_id().clone()],
-                            });
-                        },
                         KeepaliveTarget::Raw(&mut processor, keepalive_protocol, &keepalive_ua),
                     )
                     .await;
@@ -680,7 +667,7 @@ pub(super) struct DecodedStreamTaskArgs {
     pub(super) stream_diagnostics: AttemptDiagnostics,
     pub(super) stream_already_eof: bool,
     pub(super) conv_keepalive_interval_ms: u64,
-    pub(super) hb_engine: Arc<SchedulerEngine>,
+    pub(super) lease_heartbeat_guard: Option<super::ActiveLeaseHeartbeatGuard>,
     pub(super) upstream_is_sse: bool,
     pub(super) framer: Utf8SseFrameDecoder,
     pub(super) utf8_rem: Vec<u8>,
@@ -769,9 +756,6 @@ struct CodexCancelDrainCtx<'a> {
     stream_diagnostics: &'a mut AttemptDiagnostics,
     debug_resp_tap: &'a mut Option<DebugResponseCapture>,
     tx: &'a mpsc::Sender<Bytes>,
-    lease_heartbeat: &'a mut tokio::time::Interval,
-    hb_engine: &'a SchedulerEngine,
-    lease_id: &'a CompactString,
 }
 
 async fn drain_codex_on_cancel(ctx: CodexCancelDrainCtx<'_>, mut forward_to_downstream: bool) {
@@ -838,7 +822,6 @@ async fn drain_codex_on_cancel(ctx: CodexCancelDrainCtx<'_>, mut forward_to_down
         enum DrainEvent {
             InterruptResult(crate::codex_uds::CodexInterruptOutcome),
             Chunk(Option<Result<Bytes, crate::error::UpstreamStreamError>>),
-            Heartbeat,
             Timeout,
         }
 
@@ -850,7 +833,6 @@ async fn drain_codex_on_cancel(ctx: CodexCancelDrainCtx<'_>, mut forward_to_down
                     None => std::future::pending().await,
                 }
             }, if interrupt_fut.is_some() => DrainEvent::InterruptResult(res),
-            _ = ctx.lease_heartbeat.tick() => DrainEvent::Heartbeat,
             res = tokio::time::timeout_at(drain_deadline, async {
                 match ctx.up_stream.as_mut() {
                     Some(s) => s.next_chunk().await,
@@ -863,12 +845,6 @@ async fn drain_codex_on_cancel(ctx: CodexCancelDrainCtx<'_>, mut forward_to_down
         };
 
         match ev {
-            DrainEvent::Heartbeat => {
-                let _ = ctx.hb_engine.heartbeat(HeartbeatRequest {
-                    controller_epoch: CompactString::default(),
-                    lease_ids: vec![ctx.lease_id.clone()],
-                });
-            }
             DrainEvent::InterruptResult(outcome) => {
                 interrupt_fut = None;
                 match outcome {
@@ -1064,7 +1040,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         mut stream_diagnostics,
         stream_already_eof,
         conv_keepalive_interval_ms,
-        hb_engine,
+        lease_heartbeat_guard: _lease_heartbeat_guard,
         upstream_is_sse,
         mut framer,
         mut utf8_rem,
@@ -1226,11 +1202,6 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         }
         up_stream.take();
     }
-    let mut lease_heartbeat =
-        tokio::time::interval(stream_lease_heartbeat_interval(hb_engine.lease_ttl_ms()));
-    lease_heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let _ = lease_heartbeat.tick().await;
-
     if !first_bytes.is_empty() {
         let frozen = first_bytes.freeze();
         if let Some(tap) = debug_resp_tap.as_mut() {
@@ -1263,9 +1234,6 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                         stream_diagnostics: &mut stream_diagnostics,
                         debug_resp_tap: &mut debug_resp_tap,
                         tx: &tx,
-                        lease_heartbeat: &mut lease_heartbeat,
-                        hb_engine: hb_engine.as_ref(),
-                        lease_id: lease_guard.lease_id(),
                     },
                     false,
                 )
@@ -1333,13 +1301,6 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                         }
                     },
                     &tx,
-                    &mut lease_heartbeat,
-                    || {
-                        let _ = hb_engine.heartbeat(HeartbeatRequest {
-                            controller_epoch: CompactString::default(),
-                            lease_ids: vec![lease_guard.lease_id().clone()],
-                        });
-                    },
                     KeepaliveTarget::Converted(encoder.as_mut(), debug_resp_tap.as_mut()),
                 ) => match res {
                     Ok(chunk_opt) => DecodedReadSignal::Chunk(chunk_opt),
@@ -1377,9 +1338,6 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                             stream_diagnostics: &mut stream_diagnostics,
                             debug_resp_tap: &mut debug_resp_tap,
                             tx: &tx,
-                            lease_heartbeat: &mut lease_heartbeat,
-                            hb_engine: hb_engine.as_ref(),
-                            lease_id: lease_guard.lease_id(),
                         },
                         forward_to_downstream,
                     )
@@ -1537,9 +1495,6 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                                         stream_diagnostics: &mut stream_diagnostics,
                                         debug_resp_tap: &mut debug_resp_tap,
                                         tx: &tx,
-                                        lease_heartbeat: &mut lease_heartbeat,
-                                        hb_engine: hb_engine.as_ref(),
-                                        lease_id: lease_guard.lease_id(),
                                     },
                                     false,
                                 )
