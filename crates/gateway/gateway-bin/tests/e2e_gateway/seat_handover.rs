@@ -951,6 +951,26 @@ async fn automatic_flush_preserves_bootstrap_revocation_through_promotion() {
     fs::create_dir(tmp.path.join("data")).unwrap();
     let mut leader = Gateway::start(&tmp, &pg, "leader").await;
     let mut standby = Gateway::start(&tmp, &pg, "standby").await;
+    // Hold the automatic writer just before commit. Its advisory lock exposes
+    // the actual batch ID without racing the ticker for the first drain.
+    let mut client = pg.pool.get().await.unwrap();
+    client
+        .batch_execute(
+            "CREATE FUNCTION observe_batch() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           PERFORM pg_advisory_xact_lock(TG_RELID::int, NEW.batch_id::int);
+           RETURN NEW;
+         END $$;
+         CREATE TRIGGER observe_batch AFTER UPDATE OF batch_id ON scheduler_seat_revisions
+           FOR EACH ROW EXECUTE FUNCTION observe_batch();",
+        )
+        .await
+        .unwrap();
+    let barrier = client.transaction().await.unwrap();
+    barrier
+        .batch_execute("SELECT pg_advisory_xact_lock('scheduler_seat_revisions'::regclass::int, 1)")
+        .await
+        .unwrap();
     let mut request = json!({
         "request_id":"first","session_id":"P","session_id_source":"explicit","controller_epoch":"ep-1",
         "origin_pool_id":"p","model":"claude-sonnet-4-6","model_family":"claude","protocol":"anthropic",
@@ -962,8 +982,29 @@ async fn automatic_flush_preserves_bootstrap_revocation_through_promotion() {
     leader
         .call("schedule/release", json!({"lease_id":id,"outcome":"ok"}))
         .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let pending = barrier
+            .query_opt(
+                "SELECT objid::bigint FROM pg_locks WHERE locktype='advisory' AND NOT granted
+             AND classid='scheduler_seat_revisions'::regclass::oid AND objsubid=2",
+                &[],
+            )
+            .await
+            .unwrap();
+        if let Some(row) = pending {
+            assert_eq!(row.get::<_, i64>(0), 1);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "first batch never blocked: {}",
+            leader.call("health", Value::Null).await
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     let batch = leader.call("persistence/drain", json!({})).await;
-    assert_eq!(batch["batch_id"], 1);
+    assert_eq!(batch["batch_id"], 2);
     let mut row = batch["sticky_upserts"][0].clone();
     assert_eq!(
         row["held_until_ms"].as_u64().unwrap() - row["idle_since_ms"].as_u64().unwrap(),
@@ -973,8 +1014,8 @@ async fn automatic_flush_preserves_bootstrap_revocation_through_promotion() {
     row.as_object_mut().unwrap().remove("held_until_ms");
     leader.bootstrap("leader", 3, json!([row])).await;
     assert_eq!(leader.counts().await, [0; 4]);
+    barrier.commit().await.unwrap();
     leader.wait_flush().await;
-    let client = pg.pool.get().await.unwrap();
     let saved = client.query_one("SELECT idle_since_ms, held_until_ms FROM scheduler_seat_bindings WHERE identity_id='P'", &[]).await.unwrap();
     let stored = (saved.get::<_, i64>(0), saved.get::<_, Option<i64>>(1));
     drop(client);
