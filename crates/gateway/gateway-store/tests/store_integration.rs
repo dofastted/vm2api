@@ -325,6 +325,7 @@ async fn init_test_pg_schema(pool: &PgPool) {
                 vm_owner_user_id TEXT,
                 image_model TEXT,
                 image_usage TEXT,
+                image_billing_snapshot JSONB,
                 image_input_tokens BIGINT,
                 image_output_tokens BIGINT,
                 image_cost DOUBLE PRECISION,
@@ -1304,7 +1305,7 @@ async fn log_sink_backpressure_drops_debug_before_usage_and_truncates_512k_utf8(
     assert_eq!(parsed["_truncated"], serde_json::Value::Bool(true));
 
     // Verify PG UNNEST SQL column counts match 78 / 29 / 3 exactly.
-    assert_eq!(USAGE_LOG_COLUMNS.len(), 78);
+    assert_eq!(USAGE_LOG_COLUMNS.len(), 79);
     assert_eq!(REQUEST_ATTEMPT_COLUMNS.len(), 29);
     assert_eq!(REQUEST_DEBUG_COLUMNS.len(), 3);
     let usage_sql = build_unnest_insert_sql(
@@ -1313,6 +1314,7 @@ async fn log_sink_backpressure_drops_debug_before_usage_and_truncates_512k_utf8(
         "ON CONFLICT (request_id) DO NOTHING",
     );
     assert!(usage_sql.contains("$78::text[]"));
+    assert!(usage_sql.contains("$79::jsonb[]"));
     let att_sql = build_unnest_insert_sql("request_attempts", REQUEST_ATTEMPT_COLUMNS, "");
     assert!(att_sql.contains("$29::text[]"));
 
@@ -4598,25 +4600,25 @@ async fn seat_schema(pg: &TestPg, legacy: Option<&str>) {
     }
     client
         .batch_execute(include_str!(
-            "../../../../migrations/044_scheduler_session_seats.sql"
+            "../../../../migrations/045_scheduler_session_seats.sql"
         ))
         .await
         .unwrap();
     client
         .batch_execute(include_str!(
-            "../../../../migrations/045_scheduler_sticky_callers.sql"
+            "../../../../migrations/046_scheduler_sticky_callers.sql"
         ))
         .await
         .unwrap();
     client
         .batch_execute(include_str!(
-            "../../../../migrations/046_scheduler_stand_in.sql"
+            "../../../../migrations/047_scheduler_stand_in.sql"
         ))
         .await
         .unwrap();
     client
         .batch_execute(include_str!(
-            "../../../../migrations/047_scheduler_seat_retirement.sql"
+            "../../../../migrations/048_scheduler_seat_retirement.sql"
         ))
         .await
         .unwrap();

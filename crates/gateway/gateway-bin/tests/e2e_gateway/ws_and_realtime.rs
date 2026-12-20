@@ -1437,6 +1437,17 @@ pub(crate) async fn responses_ws_contract_binary_1003_queue_32_interrupt_and_rep
     // Mock UDS Codex kernel: normal turns complete immediately, turns with "HOLD_STREAM" hold
     // open so we can exercise mid-stream `response.interrupt` cancellation and queue overflow (32).
     let codex_sock = run_dir.join("codex-kernel.sock");
+    let vms = tmp.path.join("vms");
+    fs::create_dir_all(&vms).unwrap();
+    fs::write(
+        vms.join("cvm1.json"),
+        json!({
+            "id":"cvm1", "account_type":"codex", "status":"running", "schedulable":true,
+            "kernel_socket":&codex_sock, "codex":{"chatgpt_account_id":"acct-ws-contract"}
+        })
+        .to_string(),
+    )
+    .unwrap();
     let captured_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let cap_srv = Arc::clone(&captured_bodies);
     let codex_listener = tokio::net::UnixListener::bind(&codex_sock).unwrap();
@@ -1653,6 +1664,7 @@ pub(crate) async fn responses_ws_contract_binary_1003_queue_32_interrupt_and_rep
         .await;
         loop {
             let v: Value = serde_json::from_str(&rfc6455_read_server_text(&mut tcp).await).unwrap();
+            assert_ne!(v["type"], "error", "implicit continuation rejected: {v}");
             if v["type"] == "response.completed" {
                 break;
             }
@@ -2053,6 +2065,7 @@ pub(crate) async fn ws_responses_cancel_forwards_upstream_terminal_usage_and_bil
         vm: Arc::new(VmRuntimeRecord {
             vm_id: CompactString::const_new("cvm-ws-1"),
             node_key: CompactString::const_new("codex_vm:cvm-ws-1"),
+            account_id: Some(CompactString::const_new("acct-ws-cancel")),
             status: CompactString::const_new("running"),
             dataplane: CompactString::const_new("codex_uds"),
             kernel_socket: Some(codex_sock.clone()),
@@ -2217,6 +2230,10 @@ pub(crate) async fn ws_responses_cancel_forwards_upstream_terminal_usage_and_bil
     let mut saw_hang_delta = false;
     while !saw_hang_delta {
         let frame: Value = serde_json::from_str(&rfc6455_read_server_text(&mut tcp).await).unwrap();
+        assert_ne!(
+            frame["type"], "error",
+            "post-cancel continuation rejected: {frame}"
+        );
         if frame["type"] == "response.created" {
             hang_id = frame["response"]["id"].as_str().unwrap().to_owned();
         }

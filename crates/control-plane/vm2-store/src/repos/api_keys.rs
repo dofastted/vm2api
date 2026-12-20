@@ -819,6 +819,12 @@ impl ApiKeysRepo {
 
     /// `updateAsync`: full-row update (id immutable).
     pub async fn update(&self, rec: &ApiKeyRecord) -> Result<Option<ApiKeyRecord>> {
+        if rec.key_mode == "image_only" {
+            return Err(StoreError::rejected(
+                "image_key_binding_conflict",
+                "生图密钥须通过专用编辑事务更新",
+            ));
+        }
         let mut params = to_params(rec);
         let id = params.remove(0);
         params.push(id);
@@ -835,6 +841,9 @@ impl ApiKeysRepo {
         rec: &ApiKeyRecord,
         reset_quota: bool,
     ) -> Result<Option<ApiKeyRecord>> {
+        if rec.key_mode == "image_only" {
+            return self.update_image_limits(rec, reset_quota).await;
+        }
         let mut params: Vec<Param> = METADATA_UPDATE_COLUMNS
             .iter()
             .map(|c| column_param(rec, c))
@@ -867,12 +876,104 @@ impl ApiKeysRepo {
         row.as_ref().map(ApiKeyRecord::from_row).transpose()
     }
 
+    // Dedicated keys can only change limits and status here. Their routing and
+    // pricing policy belongs to the atomic policy editor.
+    async fn update_image_limits(
+        &self,
+        rec: &ApiKeyRecord,
+        reset: bool,
+    ) -> Result<Option<ApiKeyRecord>> {
+        let mut client = self.store.db().write().await?;
+        let tx = client.transaction().await?;
+        let Some(row) = tx.query_opt(
+            "SELECT * FROM api_keys WHERE id=$1 AND key_mode='image_only' AND deleted_at IS NULL FOR UPDATE",
+            &[&rec.id],
+        ).await? else {return Ok(None);};
+        let old = ApiKeyRecord::from_row(&row)?;
+        let reduced = |before: Option<f64>, after: Option<f64>| {
+            let before = before.unwrap_or_default();
+            let after = after.unwrap_or_default();
+            after > 0.0 && (before == 0.0 || after < before)
+        };
+        if reset
+            || reduced(old.quota, rec.quota)
+            || reduced(
+                old.quota_requests.map(|v| v as f64),
+                rec.quota_requests.map(|v| v as f64),
+            )
+            || reduced(old.rate_limit_5h, rec.rate_limit_5h)
+            || reduced(old.rate_limit_1d, rec.rate_limit_1d)
+            || reduced(old.rate_limit_7d, rec.rate_limit_7d)
+        {
+            Self::check_image_idle(&tx, &rec.id).await?;
+        }
+        if old.updated_at != rec.updated_at {
+            return Err(StoreError::rejected(
+                "image_key_binding_conflict",
+                "密钥已更新，请重新加载",
+            ));
+        }
+        let result = tx
+            .query_one(
+                "UPDATE api_keys SET status=$2, quota_requests=$3, quota=$4, rate_limit_5h=$5,
+                rate_limit_1d=$6, rate_limit_7d=$7, updated_at=$8,
+                quota_used=CASE WHEN $9 THEN 0 ELSE quota_used END,
+                quota_requests_used=CASE WHEN $9 THEN 0 ELSE quota_requests_used END
+             WHERE id=$1 RETURNING *",
+                &[
+                    &rec.id,
+                    &rec.status,
+                    &rec.quota_requests,
+                    &rec.quota,
+                    &rec.rate_limit_5h,
+                    &rec.rate_limit_1d,
+                    &rec.rate_limit_7d,
+                    &self.store.now_iso(),
+                    &reset,
+                ],
+            )
+            .await?;
+        let record = ApiKeyRecord::from_row(&result)?;
+        tx.commit().await?;
+        self.structural_change();
+        Ok(Some(record))
+    }
+
+    async fn check_image_idle(tx: &deadpool_postgres::Transaction<'_>, id: &str) -> Result<()> {
+        if tx
+            .query_opt(
+                "SELECT 1 FROM image_billing_holds WHERE api_key_id=$1 LIMIT 1",
+                &[&id],
+            )
+            .await?
+            .is_some()
+        {
+            return Err(StoreError::rejected(
+                "image_billing_inflight",
+                "生图请求结算中，请稍后重试",
+            ));
+        }
+        Ok(())
+    }
+
     /// Hard delete.
     pub async fn remove(&self, id: &str) -> Result<bool> {
-        let c = self.store.db().write().await?;
-        let n = c
+        let mut c = self.store.db().write().await?;
+        let tx = c.transaction().await?;
+        if tx
+            .query_opt(
+                "SELECT 1 FROM api_keys WHERE id=$1 AND key_mode='image_only' FOR UPDATE",
+                &[&id],
+            )
+            .await?
+            .is_some()
+        {
+            Self::check_image_idle(&tx, id).await?;
+        }
+        let n = tx
             .execute("DELETE FROM api_keys WHERE id = $1", &[&id])
             .await?;
+        tx.commit().await?;
         drop(c);
         if n > 0 {
             self.structural_change();

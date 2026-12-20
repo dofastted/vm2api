@@ -38,8 +38,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Plan an authenticated Images or restricted Chat/Responses bridge request. The HTTP
-/// gate remains closed until settlement is available. This never acquires a lease.
+/// Plan an authenticated Images or restricted Chat/Responses bridge request before admission.
 pub async fn prepare_image_acquire(
     dp: &GatewayDataPlane,
     key: &ApiKeyAuthRecord,

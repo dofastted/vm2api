@@ -140,8 +140,11 @@ impl SchedulerEngine {
                     session_key: plan.s_key.clone(),
                     continuing_node: plan.continuing_node.clone(),
                     own_continuing_node: plan.own_continuing_node.clone(),
-                    only_node: admission::bound_audio_home(req, plan.continuing_node.as_ref())
-                        .cloned(),
+                    only_node: admission::bound_continuation_home(
+                        req,
+                        plan.continuing_node.as_ref(),
+                    )
+                    .cloned(),
                     machine_home_key: plan.machine_home_key.clone(),
                     preserve_machine_home: plan.preserve_machine_home,
                     tx,

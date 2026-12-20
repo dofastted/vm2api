@@ -13,7 +13,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub const BUILTIN_PRICE_SOURCE: &str = "builtin";
-pub const BUILTIN_PRICE_VERSION: &str = "builtin-2026-10-14";
+pub const BUILTIN_PRICE_VERSION: &str = "builtin-2026-12-19";
+mod image_billing;
+pub use image_billing::*;
 pub const PRICING_CURRENCY: &str = "USD";
 pub const UNPRICED_MODEL: &str = "unpriced";
 pub const SETTINGS_KEY_MODELS_DEV: &str = "price_catalog_modelsdev";
@@ -776,6 +778,10 @@ pub struct ImageRateBand {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PerCallRates {
     pub web_search: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_request: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_output: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -834,6 +840,53 @@ pub struct ImageUsageInput {
 }
 
 impl ImageUsageInput {
+    fn checked_inputs(&self) -> Option<(u64, u64, u64, u64)> {
+        self.checked_inputs_with_cache(None)
+    }
+
+    fn checked_inputs_with_cache(&self, split: Option<(u64, u64)>) -> Option<(u64, u64, u64, u64)> {
+        let input = self.input_tokens;
+        let output = self.output_tokens;
+        let text = self.text_input_tokens?;
+        let img_in = self.image_input_tokens?;
+        let cached = self.cached_input_tokens.unwrap_or(0);
+
+        if text.checked_add(img_in) != Some(input) || cached > input {
+            return None;
+        }
+        if let Some(total) = self.total_tokens {
+            if input.checked_add(output) != Some(total) {
+                return None;
+            }
+        }
+        if (self.output_image_tokens.is_some() || self.output_text_tokens.is_some())
+            && (self.output_image_tokens != Some(output) || self.output_text_tokens != Some(0))
+        {
+            return None;
+        }
+
+        let (cached_text, cached_image) = if let Some((ct, ci)) = split {
+            if ct > text || ci > img_in || ct.checked_add(ci)? != cached {
+                return None;
+            }
+            (ct, ci)
+        } else if cached > 0 {
+            if img_in == 0 {
+                (cached, 0)
+            } else if text == 0 {
+                (0, cached)
+            } else if cached == input {
+                (text, img_in)
+            } else {
+                return None;
+            }
+        } else {
+            (0, 0)
+        };
+
+        Some((text, img_in, cached_text, cached_image))
+    }
+
     /// Parse an OpenAI `tool_usage.image_gen` or Images endpoint `usage` JSON object
     /// (`pricing.mjs:494-520`). Returns an unpriceable sentinel (`text_input_tokens: None`)
     /// when required fields are non-integer or negative so `image_cost_from_usage` fails closed.
@@ -1477,6 +1530,7 @@ fn anthropic_builtin_map() -> &'static BTreeMap<&'static str, ModelPriceSpec> {
                     modes,
                     per_call: Some(PerCallRates {
                         web_search: Some(WEB_SEARCH_DEFAULT_USD),
+                        ..Default::default()
                     }),
                     image: None,
                 },
@@ -2025,7 +2079,18 @@ fn openai_builtin_map() -> &'static BTreeMap<&'static str, ModelPriceSpec> {
 fn google_builtin_map() -> &'static BTreeMap<&'static str, ModelPriceSpec> {
     static MAP: OnceLock<BTreeMap<&'static str, ModelPriceSpec>> = OnceLock::new();
     MAP.get_or_init(|| {
+        // Google Standard, 2026-12-19. No published cache rate for these image models.
+        let banana = |input, output, image_output| ModelPriceSpec {
+            image: Some(ImageRateBand {
+                input,
+                output: image_output,
+                cache_read: 0.0,
+            }),
+            ..gemini_spec(input, output, 0.0, None)
+        };
         let rows: &[(&str, ModelPriceSpec)] = &[
+            ("gemini-3.1-flash-image", banana(0.50, 3.0, 60.0)),
+            ("gemini-nano-banana-3", banana(1.50, 7.50, 30.0)),
             (
                 "gemini-2.5-pro",
                 gemini_spec(1.25, 10.0, 0.125, Some((2.5, 15.0, 0.25))),
@@ -2501,9 +2566,10 @@ fn fill_price_map(obj: &Map<String, Value>, platform: Option<PricingPlatform>) -
     let per_call = obj
         .get("per_call")
         .and_then(Value::as_object)
-        .and_then(|pc| is_rate(pc.get("web_search")))
-        .map(|ws| PerCallRates {
-            web_search: Some(ws),
+        .map(|pc| PerCallRates {
+            web_search: is_rate(pc.get("web_search")),
+            image_request: is_rate(pc.get("image_request")),
+            image_output: is_rate(pc.get("image_output")),
         });
 
     let image = obj.get("image").and_then(Value::as_object).and_then(|img| {
@@ -2611,6 +2677,13 @@ pub fn validate_price_json(
             if let Some(ws) = pc_obj.get("web_search") {
                 if !ws.is_null() && is_rate(Some(ws)).is_none() {
                     return Err("invalid per_call.web_search".to_owned());
+                }
+            }
+            for field in ["image_request", "image_output"] {
+                if let Some(value) = pc_obj.get(field).filter(|v| !v.is_null())
+                    && value.as_f64().and_then(positive_price).is_none()
+                {
+                    return Err(format!("invalid per_call.{field}"));
                 }
             }
         }
@@ -2822,8 +2895,11 @@ fn fill_gaps(
 ) -> (ModelPriceSpec, BTreeMap<String, String>) {
     let mut mode_sources = BTreeMap::new();
     if let Some(b) = builtin {
-        if price.per_call.is_none() && b.per_call.is_some() {
-            price.per_call = b.per_call;
+        if let Some(defaults) = b.per_call {
+            let rates = price.per_call.get_or_insert_default();
+            rates.web_search = rates.web_search.or(defaults.web_search);
+            rates.image_request = rates.image_request.or(defaults.image_request);
+            rates.image_output = rates.image_output.or(defaults.image_output);
         }
         if price.image.is_none() && b.image.is_some() {
             price.image = b.image;
@@ -3121,7 +3197,9 @@ impl PriceCatalog {
             .models_dev
             .get(platform, id)
             .and_then(|r| r.price.as_ref());
-        let builtin = builtin_rate(platform, id, at_ms);
+        // Ordinary keys retain the original Google text price layers.
+        let builtin = builtin_rate(platform, id, at_ms)
+            .filter(|p| platform != PricingPlatform::Google || p.image.is_none());
 
         let (base, source, version) = if let Some(ov) = ov {
             (ov.price.clone(), "override", ov.updated_at.clone())
@@ -3211,8 +3289,14 @@ impl PriceCatalog {
             if !seen.insert((platform, id.to_owned())) {
                 return;
             }
-            let resolved = Self::resolve_layers_in(&compiled, platform, id, at_ms);
+            let mut resolved = Self::resolve_layers_in(&compiled, platform, id, at_ms);
             let builtin = builtin_rate(platform, id, at_ms);
+            if platform == PricingPlatform::Google
+                && builtin.as_ref().is_some_and(|p| p.image.is_some())
+            {
+                resolved =
+                    image_price(&compiled, platform, id, at_ms).map(|p| (p, BTreeMap::new()));
+            }
             let md_row = compiled.models_dev.get(platform, id);
             let md_price = md_row.and_then(|r| r.price.clone());
             let ov = compiled.pick_override(platform, id);
@@ -3294,44 +3378,11 @@ impl PriceCatalog {
             return unknown;
         };
 
+        let Some((text, img_in, cached_text, cached_image)) = image.checked_inputs() else {
+            return unknown;
+        };
         let input = image.input_tokens;
         let output = image.output_tokens;
-        let Some(text) = image.text_input_tokens else {
-            return unknown;
-        };
-        let Some(img_in) = image.image_input_tokens else {
-            return unknown;
-        };
-        let cached = image.cached_input_tokens.unwrap_or(0);
-
-        if text.checked_add(img_in) != Some(input) || cached > input {
-            return unknown;
-        }
-        if let Some(total) = image.total_tokens {
-            if input.checked_add(output) != Some(total) {
-                return unknown;
-            }
-        }
-        if (image.output_image_tokens.is_some() || image.output_text_tokens.is_some())
-            && (image.output_image_tokens != Some(output) || image.output_text_tokens != Some(0))
-        {
-            return unknown;
-        }
-
-        let (cached_text, cached_image) = if cached > 0 {
-            if img_in == 0 {
-                (cached, 0)
-            } else if text == 0 {
-                (0, cached)
-            } else if cached == input {
-                (text, img_in)
-            } else {
-                return unknown;
-            }
-        } else {
-            (0, 0)
-        };
-
         let cost = usd(text - cached_text, resolved.price.input)
             + usd(cached_text, resolved.price.cache_read)
             + usd(img_in - cached_image, img_rates.input)
@@ -3746,11 +3797,12 @@ mod tests {
     fn pricing_builtin_counts_aliases_and_decorations_match_node_ssot() {
         assert_eq!(anthropic_builtin_map().len(), 26);
         assert_eq!(openai_builtin_map().len(), 59);
-        assert_eq!(google_builtin_map().len(), 18);
+        assert_eq!(google_builtin_map().len(), 20);
         assert_eq!(BUILTIN_ALIASES.len(), 48);
 
         let cat = PriceCatalog::new();
-        assert_eq!(cat.list_catalog(0).len(), 26 + 59 + 18);
+        assert_eq!(cat.list_catalog(0).len(), 26 + 59 + 20);
+        assert!(cat.resolve_price("gemini-3.1-flash-image", 0).is_none());
 
         // Family & dated aliases + vendor/bracket/ag-/variant/preview decorations
         assert_eq!(cat.resolve_price("fable", 0).unwrap().id, "claude-fable-5");
@@ -3867,7 +3919,8 @@ mod tests {
         assert_eq!(
             from_dev.price.per_call,
             Some(PerCallRates {
-                web_search: Some(0.01)
+                web_search: Some(0.01),
+                ..Default::default()
             })
         );
 
@@ -4547,7 +4600,8 @@ mod tests {
         assert_eq!(
             ov_res.price.per_call,
             Some(PerCallRates {
-                web_search: Some(0.01)
+                web_search: Some(0.01),
+                ..Default::default()
             }),
             "fill_gaps must still backfill per_call from builtin"
         );

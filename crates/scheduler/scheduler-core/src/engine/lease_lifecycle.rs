@@ -101,6 +101,14 @@ impl SchedulerEngine {
             gate_guard.take().map(GateHoldGuard::disarm_into_parts)
         };
 
+        // Continuing a response on its issuing slot must not move the text pin,
+        // including when the remembered stand-in wins a queued reservation.
+        let keep_session_pin = keep_session_pin
+            || (slot.node_type == NodeType::CodexVm
+                && req.is_tool_continuation
+                && prior_node_key
+                    .as_ref()
+                    .is_some_and(|prior| prior != slot.node_key));
         let lease = ActiveLease {
             lifecycle: Default::default(),
             image_scope: req

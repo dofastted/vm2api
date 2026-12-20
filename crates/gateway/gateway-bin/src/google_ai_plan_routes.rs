@@ -875,6 +875,7 @@ pub async fn handle_native_interactions(
             bypass_model_group_quota: false,
             transient_tried_nodes: Vec::new(),
             is_tool_continuation: false,
+            codex_response_node: None,
             max_wait_ms,
         };
 

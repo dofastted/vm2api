@@ -1503,7 +1503,7 @@ impl Installer {
             &self.lifecycle.deps.env,
         );
         run.set_phase("kernel_materialize_failed");
-        let installed_product = current_product(ops.as_ref(), desired, &kernel);
+        let installed_product = current_product(ops.as_ref(), &candidate, &kernel);
         if !truthy(installed_product.get("ready")) {
             return Ok(failure(
                 &target,

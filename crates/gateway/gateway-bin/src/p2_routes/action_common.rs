@@ -1043,7 +1043,7 @@ pub(super) async fn acquire_action_conc_and_recheck_quota(
             ));
         }
     };
-    if !crate::proxy::authorize_key_operation(&fresh, crate::proxy::KeyOperation::Other) {
+    if fresh.id != api_key.id || fresh.key_mode != api_key.key_mode {
         return Err(crate::proxy::image_forbidden());
     }
     let now_ms = current_time_ms();

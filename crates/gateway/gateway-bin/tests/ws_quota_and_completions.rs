@@ -415,6 +415,7 @@ async fn seed_minimal_pg(pool: &PgPool, raw_api_key: &str, quota_usd: f64) {
                 vm_owner_user_id TEXT,
                 image_model TEXT,
                 image_usage TEXT,
+                image_billing_snapshot JSONB,
                 image_input_tokens BIGINT,
                 image_output_tokens BIGINT,
                 image_cost DOUBLE PRECISION,
@@ -530,9 +531,9 @@ async fn seed_minimal_pg(pool: &PgPool, raw_api_key: &str, quota_usd: f64) {
         .expect("seed pg ws schema");
     client
         .batch_execute(concat!(
-            include_str!("../../../../migrations/044_scheduler_session_seats.sql"),
-            include_str!("../../../../migrations/045_scheduler_sticky_callers.sql"),
-            include_str!("../../../../migrations/046_scheduler_stand_in.sql"),
+            include_str!("../../../../migrations/045_scheduler_session_seats.sql"),
+            include_str!("../../../../migrations/046_scheduler_sticky_callers.sql"),
+            include_str!("../../../../migrations/047_scheduler_stand_in.sql"),
         ))
         .await
         .unwrap();

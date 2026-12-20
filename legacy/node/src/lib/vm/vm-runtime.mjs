@@ -92,6 +92,7 @@ import {
 import { slotMemory, slotDockerCpus, memoryMiB } from './machine-spec.mjs'
 import { isHeadlessBridgeSlot, slotCreationLimits } from './slot-capacity.mjs'
 import {
+  checkSharedStorePath,
   CUSTOM_OS_ASSETS_GUEST_DIR,
   CUSTOM_OS_BRIDGE_TMPFS_DIR,
   CUSTOM_OS_BRIDGE_TMPFS_OPTS,
@@ -202,36 +203,57 @@ export function kernelForIndex(i) {
   return pool[(Number(i) - 1) % pool.length]
 }
 
+function dockerGuestImage(kernel, nativeCrag) {
+  return nativeCrag ? `${imageForKernel(kernel)}-arm64` : imageForKernel(kernel)
+}
+
+function imagePlatform(stdout) {
+  try {
+    const [image] = JSON.parse(stdout)
+    return `${image.Os}/${image.Architecture}`
+  } catch {
+    return ''
+  }
+}
+
+function guestPlatform(nativeCrag) {
+  return ['--platform', nativeCrag ? 'linux/arm64' : 'linux/amd64']
+}
+
 /**
  * Runner tags are mutable: re-pull before creating a container so runner fixes reach
  * hosts that cached an older tag. Unreachable registry falls back to the local image,
  * then to the in-repo Dockerfile.
  */
-export async function ensureSlotImage(kernel, { run = shAsync, projectRoot, runtime } = {}) {
+export async function ensureSlotImage(kernel, { run = shAsync, projectRoot, runtime, nativeCrag = false } = {}) {
   const kvm = runtime === 'kvm' || runtime === RUNTIME_KVM
-  const image = kvm ? kvmImageForKernel(kernel) : imageForKernel(kernel)
-  if ((await run(['docker', 'pull', image], { timeout: 300_000 })).ok) return { ok: true, action: 'pulled', image }
-  if ((await run(['docker', 'image', 'inspect', image], { timeout: 10_000 })).ok)
-    return { ok: true, action: 'present', image }
+  const platform = guestPlatform(nativeCrag)
+  const image = kvm ? kvmImageForKernel(kernel) : dockerGuestImage(kernel, nativeCrag)
+  const matchesPlatform = async () => {
+    const cached = await run(['docker', 'image', 'inspect', image], { timeout: 10_000 })
+    return cached.ok && imagePlatform(cached.stdout) === platform[1]
+  }
+  const pulled = await run(['docker', 'pull', ...platform, image], { timeout: 300_000 })
+  if (await matchesPlatform()) return { ok: true, action: pulled.ok ? 'pulled' : 'present', image }
+  const build = async (args) => {
+    const built = await run(['docker', 'build', ...platform, '-t', image, ...args], { timeout: 900_000 })
+    if (!built.ok) return { ok: false, error: built.stderr || `docker build ${image} failed` }
+    if (!(await matchesPlatform())) return { ok: false, error: `guest image ${image} unavailable for ${platform[1]}` }
+    return { ok: true, action: 'built', image }
+  }
   if (kvm) {
     const dir = path.join(projectRoot || MODULE_ROOT, KVM_BUILD_DIR)
     if (!fs.existsSync(path.join(dir, 'Dockerfile'))) {
       return { ok: false, error: `guest image ${image} not available and no build context at ${dir}` }
     }
     const cloud = (OS_CATALOG[kernel] || OS_CATALOG['ubuntu-24.04']).kvm?.cloud_image || ''
-    const built = await run(['docker', 'build', '-t', image, '--build-arg', `CLOUD_IMAGE_URL=${cloud}`, dir], {
-      timeout: 900_000,
-    })
-    if (!built.ok) return { ok: false, error: built.stderr || `docker build ${image} failed` }
-    return { ok: true, action: 'built', image }
+    return build(['--build-arg', `CLOUD_IMAGE_URL=${cloud}`, dir])
   }
   const dir = path.join(projectRoot || MODULE_ROOT, 'docker', 'kin-os', buildDirForKernel(kernel))
   if (!fs.existsSync(path.join(dir, 'Dockerfile'))) {
     return { ok: false, error: `guest image ${image} not available and no build context at ${dir}` }
   }
-  const built = await run(['docker', 'build', '-t', image, dir], { timeout: 900_000 })
-  if (!built.ok) return { ok: false, error: built.stderr || `docker build ${image} failed` }
-  return { ok: true, action: 'built', image }
+  return build([dir])
 }
 
 export function parseVmIndex(value) {
@@ -385,7 +407,8 @@ export function slotContainerImageMismatch(existing, vm, { run = sh } = {}) {
   const kvm = isKvmRuntime(vm)
   if (kvm && /^sha256:[a-f0-9]{64}$/.test(String(vm.machine?.kvm_image_id || ''))) return false
   const kernel = vm.kernel && OS_CATALOG[vm.kernel] ? vm.kernel : 'ubuntu-24.04'
-  const targetImage = kvm ? kvmImageForKernel(kernel) : imageForKernel(kernel)
+  const nativeCrag = !kvm && !vm.node_id && resolveKernelDataplane(vm) === 'crag' && cragSlotArch('', vm) === 'arm64'
+  const targetImage = kvm ? kvmImageForKernel(kernel) : dockerGuestImage(kernel, nativeCrag)
   const targetImageId = resolveLocalImageId(targetImage, { run })
   return !!(targetImageId && existing.imageId && existing.imageId !== targetImageId)
 }
@@ -613,6 +636,8 @@ export function cragCustomOsDockerMountArgs(
     hostOf = (p) => p,
     computerDir = '',
     sharedStoreHostDir = '',
+    storeSource = '',
+    followCurrentCrag = false,
     managedSettingsDir = '',
     runtimeMode,
     capabilities,
@@ -621,34 +646,51 @@ export function cragCustomOsDockerMountArgs(
 ) {
   if (!isV4CustomOsDockerSlot(vm, routing, { runtimeMode, capabilities, headlessBridge })) return []
   const args = ['--tmpfs', `${CUSTOM_OS_BRIDGE_TMPFS_DIR}:${CUSTOM_OS_BRIDGE_TMPFS_OPTS}`]
-  const storeDir = resolveHostSharedStoreDir(projectRoot, { sharedStoreHostDir })
+  const arch = cragSlotArch(projectRoot, vm)
+  const storeDir = resolveHostSharedStoreDir(projectRoot, { sharedStoreHostDir, storeArch: arch })
   const autoCreateStore = Boolean(projectRoot && storeDir && !sharedStoreHostDir && isCragDebian13Kernel(vm?.kernel))
-  if (storeDir && (sharedStoreHostDir || fs.existsSync(storeDir) || autoCreateStore)) {
-    if (projectRoot && (fs.existsSync(storeDir) || autoCreateStore)) {
-      try {
-        syncSharedStoreCrag(projectRoot, {
-          sharedStoreHostDir: storeDir,
-          arch: cragSlotArch(projectRoot, vm),
-          createIfMissing: autoCreateStore,
+  if (storeDir && (sharedStoreHostDir || autoCreateStore || fs.lstatSync(storeDir, { throwIfNoEntry: false }))) {
+    if (projectRoot && followCurrentCrag) {
+      // Preflight can migrate current, and another slot can publish during the pull.
+      // Validate the live pair without republishing either pointer from this reader.
+      const current = resolveSharedStoreCragCurrentDir(storeDir)
+      if (
+        !current ||
+        sharedStoreCragWouldChange(current, storeDir, arch, {
+          allowUnbundledStore: true,
+          sharedClaudeStoreRoot: storeDir,
         })
-      } catch {}
-      if (fs.existsSync(storeDir)) {
-        try {
-          syncSharedStoreGuestBins(projectRoot, { sharedStoreHostDir: storeDir })
-        } catch {}
+      ) {
+        throw new Error('Invalid current CRAG shared store')
       }
+    } else if (projectRoot) {
+      const storeSync = syncSharedStoreCrag(projectRoot, {
+        sharedStoreHostDir,
+        arch,
+        srcDir: storeSource,
+        allowPreviousClaude: Boolean(storeSource),
+        createIfMissing: autoCreateStore,
+        requireStore: true,
+      })
+      if (!storeSync.ok) throw Object.assign(new Error(storeSync.error), { code: storeSync.code })
     }
-    if (sharedStoreHostDir || fs.existsSync(storeDir)) {
-      args.push('--mount', `type=bind,source=${hostOf(storeDir)},target=${CUSTOM_OS_STORE_GUEST_DIR},readonly`)
-    }
+    if (arch === 'arm64') checkSharedStorePath(path.dirname(storeDir), ['arm64'])
+    checkSharedStorePath(storeDir, ['claude', 'versions'])
+    checkSharedStorePath(storeDir, ['crag', 'versions'])
+    if (projectRoot) syncSharedStoreGuestBins(projectRoot, { sharedStoreHostDir: storeDir })
+    args.push('--mount', `type=bind,source=${hostOf(storeDir)},target=${CUSTOM_OS_STORE_GUEST_DIR},readonly`)
   }
+  return [...args, ...managedSettingsMountArgs(computerDir, managedSettingsDir, hostOf)]
+}
+
+function managedSettingsMountArgs(computerDir, managedSettingsDir, hostOf) {
   const slotManagedDir =
     managedSettingsDir ||
     (computerDir ? path.join(computerDir, 'system', 'etc', 'claude-code', 'managed-settings.d') : '')
   if (slotManagedDir && (managedSettingsDir || fs.existsSync(slotManagedDir))) {
-    args.push('--mount', `type=bind,source=${hostOf(slotManagedDir)},target=${CUSTOM_OS_MANAGED_SETTINGS_D},readonly`)
+    return ['--mount', `type=bind,source=${hostOf(slotManagedDir)},target=${CUSTOM_OS_MANAGED_SETTINGS_D},readonly`]
   }
-  return args
+  return []
 }
 
 /** Docker cannot change seccomp or AppArmor on restart. */
@@ -1380,6 +1422,7 @@ export function syncSharedStoreGuestBins(
     ['kin-worker', resolvedWorker],
   ]
   const binDir = path.join(storeHost, 'bin')
+  for (const [name] of candidates) checkSharedStorePath(storeHost, ['bin'], name)
   const synced = []
   const present = []
   for (const [name, srcPath] of candidates) {
@@ -1400,7 +1443,7 @@ export function syncSharedStoreGuestBins(
     if (!upToDate) {
       const tmp = path.join(binDir, `.${name}.tmp.${crypto.randomBytes(4).toString('hex')}`)
       try {
-        fs.copyFileSync(target, tmp)
+        fs.copyFileSync(target, tmp, fs.constants.COPYFILE_EXCL)
         if (process.platform !== 'win32') fs.chmodSync(tmp, 0o555)
         fs.renameSync(tmp, dest)
         if (process.platform !== 'win32') fs.chmodSync(dest, 0o555)
@@ -1946,35 +1989,35 @@ async function startVmRuntimeAdmitted(
 ) {
   const dataplane = resolveKernelDataplane(vm, resolvedRouting)
   const preserveCrag = dataplane === 'crag' && (useInstalledCrag === true || vm.kernel_installation?.kernel === 'crag')
+  let installedDir = ''
   if (preserveCrag) {
     const installed = inspectInstalledCragEntry(projectRoot, vm)
     if (!installed.ok) return installed
     if (isCustomOsSlot(vm) && !vm.node_id) {
-      const storeHost = resolveHostSharedStoreDir(projectRoot)
+      const storeHost = resolveHostSharedStoreDir(projectRoot, { storeArch: cragSlotArch(projectRoot, vm) })
       const autoCreateStore = Boolean(storeHost && isCragDebian13Kernel(vm.kernel))
       if (storeHost && (fs.existsSync(storeHost) || autoCreateStore)) {
         const slotArch = cragSlotArch(projectRoot, vm)
-        const installedDir = installedCragV2Root(projectRoot, vm)
+        installedDir = installedCragV2Root(projectRoot, vm)
         const currentStoreDir = fs.existsSync(storeHost) ? resolveSharedStoreCragCurrentDir(storeHost) : ''
-        const syncSource = useInstalledCrag === true ? installedDir : currentStoreDir || installedDir
+        const storeSource = useInstalledCrag === true ? installedDir : currentStoreDir || installedDir
         const needsStoreSync =
-          Boolean(syncSource) &&
+          Boolean(storeSource) &&
           (!currentStoreDir ||
             !resolveSharedStoreClaudeCurrentBin(storeHost) ||
-            sharedStoreCragWouldChange(syncSource, storeHost, slotArch, {
+            sharedStoreCragWouldChange(storeSource, storeHost, slotArch, {
               allowUnbundledStore: true,
               sharedClaudeStoreRoot: storeHost,
             }))
         if (needsStoreSync) {
           const seeded = syncSharedStoreCrag(projectRoot, {
-            sharedStoreHostDir: storeHost,
             arch: slotArch,
-            srcDir: syncSource,
+            srcDir: storeSource,
             allowUnbundledStore: true,
             allowPreviousClaude: true,
             createIfMissing: autoCreateStore,
           })
-          if (!seeded.ok && isKvmRuntime(vm) && isCustomKvmMode({ vm })) return seeded
+          if (!seeded.ok) return seeded
         }
       }
     }
@@ -2008,7 +2051,11 @@ async function startVmRuntimeAdmitted(
     kvm && !vm.node_id && /^sha256:[a-f0-9]{64}$/.test(String(vm.machine?.kvm_image_id || ''))
       ? vm.machine.kvm_image_id
       : null
-  const image = pinnedKvmImage || (kvm ? kvmImageForKernel(kernel) : imageForKernel(kernel))
+  const nativeCrag = !kvm && !vm.node_id && dataplane === 'crag' && cragSlotArch(projectRoot, vm) === 'arm64'
+  if (nativeCrag && kernel === 'archlinux') {
+    return { ok: false, code: 'slot_image_missing', error: 'Arch Linux 缺少 ARM64 镜像，请选择 Debian 或 Ubuntu' }
+  }
+  const image = pinnedKvmImage || (kvm ? kvmImageForKernel(kernel) : dockerGuestImage(kernel, nativeCrag))
   const home = path.join(projectRoot, 'vms', vm.id, 'cli-home')
   fs.mkdirSync(home, { recursive: true })
   try {
@@ -2039,6 +2086,7 @@ async function startVmRuntimeAdmitted(
   const paths = workerPaths(projectRoot, vm.id, vm)
   let replace =
     recreate ||
+    (nativeCrag && existing && existing.image !== image) ||
     existing?.restarting ||
     (existing?.running && !slotKernelAlive(existing, paths, vm)) ||
     codexContainerStale(existing, vm) ||
@@ -2121,9 +2169,39 @@ async function startVmRuntimeAdmitted(
       replaceContainer = true
     }
   }
+  const hostOf = (p) => toHostPath(p, { projectRoot })
+  let activeCragCaps
+  let customMounts = []
+  if (replaceContainer || !existing) {
+    if (pinnedKvmImage) {
+      const pinned = sh(['docker', 'image', 'inspect', pinnedKvmImage], { timeout: 15_000 })
+      if (!pinned.ok || imagePlatform(pinned.stdout) !== 'linux/amd64')
+        return { ok: false, code: 'kvm_pinned_image_missing', error: '槽位锁定的基础镜像不存在' }
+    } else {
+      const img = await ensureSlotImage(kernel, { projectRoot, runtime: runtimeKind(vm), nativeCrag })
+      if (!img.ok) return img
+    }
+    // Validate and retain the exact bind arguments before removing the old container.
+    if (!kvm && !codex && dataplane === 'crag') {
+      activeCragCaps = activeCragManifestForSlot(projectRoot, vm, home)?.capabilities
+      try {
+        customMounts = cragCustomOsDockerMountArgs(vm, {
+          routing: resolvedRouting,
+          projectRoot,
+          hostOf,
+          storeSource: useInstalledCrag === true ? installedDir : '',
+          followCurrentCrag: preserveCrag && useInstalledCrag !== true,
+          capabilities: activeCragCaps,
+        })
+      } catch (error) {
+        return { ok: false, code: error.code || 'shared_store_sync_failed', error: '无法准备 CRAG 共享目录挂载' }
+      }
+    }
+  }
   if (replaceContainer) {
     // Container only. Host bind mounts (cli-home, run, kvm/, machine-id) stay.
-    sh(['docker', 'rm', '-f', name])
+    const removed = sh(['docker', 'rm', '-f', name])
+    if (!removed.ok && existing) return { ok: false, error: removed.stderr || 'docker rm failed' }
     existing = null
   }
   if (existing?.running) {
@@ -2185,14 +2263,6 @@ async function startVmRuntimeAdmitted(
   if (!kvm && !computer?.mac) return { ok: false, error: 'computer MAC missing' }
   host = computer.hostname
 
-  if (pinnedKvmImage) {
-    if (!sh(['docker', 'image', 'inspect', pinnedKvmImage], { timeout: 15_000 }).ok)
-      return { ok: false, code: 'kvm_pinned_image_missing', error: '槽位锁定的基础镜像不存在' }
-  } else {
-    const img = await ensureSlotImage(kernel, { projectRoot, runtime: runtimeKind(vm) })
-    if (!img.ok) return img
-  }
-
   try {
     fs.rmSync(worker.socket, { force: true })
   } catch {}
@@ -2201,7 +2271,6 @@ async function startVmRuntimeAdmitted(
     fs.rmSync(worker.kernelSocket, { force: true })
   } catch {}
   const machineIdFile = ensureGuestMachineIdFile(projectRoot, vm)
-  const hostOf = (p) => toHostPath(p, { projectRoot })
   const slotNet = slotNetworkArgs(vm)
   if (!slotNet.ok) return slotNet
   const netName = slotNet.network
@@ -2260,10 +2329,6 @@ async function startVmRuntimeAdmitted(
       }
       machineMounts.push('--mount', `type=bind,source=${hostOf(directory)},target=${CRAG_HOST_MOUNT},readonly`)
     }
-    const activeCragCaps =
-      !codex && resolveKernelDataplane(vm, resolvedRouting) === 'crag'
-        ? activeCragManifestForSlot(projectRoot, vm, home)?.capabilities
-        : undefined
     const regularEtcTargets = dockerImageHasRegularEtcTargets(image)
     const slotIdentityArgs = dockerSlotUserArgs({
       vm,
@@ -2277,6 +2342,7 @@ async function startVmRuntimeAdmitted(
     args = [
       'docker',
       'run',
+      ...guestPlatform(nativeCrag),
       '-d',
       '--name',
       name,
@@ -2320,13 +2386,8 @@ async function startVmRuntimeAdmitted(
       }),
       ...machineMounts,
       ...computerDockerArgs({ dir: computer.dir, mac: computer.mac, hostOf, regularEtcTargets }),
-      ...cragCustomOsDockerMountArgs(vm, {
-        routing: resolvedRouting,
-        projectRoot,
-        hostOf,
-        computerDir: computer.dir,
-        capabilities: activeCragCaps,
-      }),
+      ...customMounts,
+      ...(customMounts.length ? managedSettingsMountArgs(computer.dir, '', hostOf) : []),
       ...dockerLxcfsMountArgs({ hostOf }),
       ...slotIdentityArgs.envArgs,
       '-e',

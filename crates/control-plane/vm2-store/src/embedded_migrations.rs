@@ -44,8 +44,9 @@ pub const EMBEDDED_MIGRATIONS: &[(&str, &str)] = &[
     ("041_billing_split_and_penalty_indexes_notx.sql", include_str!("../../../../migrations/041_billing_split_and_penalty_indexes_notx.sql")),
     ("042_api_keys_image_policy.sql", include_str!("../../../../migrations/042_api_keys_image_policy.sql")),
     ("043_codex_slot_revision.sql", include_str!("../../../../migrations/043_codex_slot_revision.sql")),
-    ("044_scheduler_session_seats.sql", include_str!("../../../../migrations/044_scheduler_session_seats.sql")),
-    ("045_scheduler_sticky_callers.sql", include_str!("../../../../migrations/045_scheduler_sticky_callers.sql")),
-    ("046_scheduler_stand_in.sql", include_str!("../../../../migrations/046_scheduler_stand_in.sql")),
-    ("047_scheduler_seat_retirement.sql", include_str!("../../../../migrations/047_scheduler_seat_retirement.sql")),
+    ("044_image_billing.sql", include_str!("../../../../migrations/044_image_billing.sql")),
+    ("045_scheduler_session_seats.sql", include_str!("../../../../migrations/045_scheduler_session_seats.sql")),
+    ("046_scheduler_sticky_callers.sql", include_str!("../../../../migrations/046_scheduler_sticky_callers.sql")),
+    ("047_scheduler_stand_in.sql", include_str!("../../../../migrations/047_scheduler_stand_in.sql")),
+    ("048_scheduler_seat_retirement.sql", include_str!("../../../../migrations/048_scheduler_seat_retirement.sql")),
 ];

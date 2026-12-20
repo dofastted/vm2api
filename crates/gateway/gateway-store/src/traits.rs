@@ -14,6 +14,10 @@ use std::time::Duration;
 
 #[async_trait]
 pub trait AuthStore: Send + Sync {
+    fn image_billing_pool(&self) -> Option<&crate::PgPool> {
+        None
+    }
+
     async fn authenticate_api_key(
         &self,
         raw_key: &str,
