@@ -81,16 +81,19 @@ impl SchedulerEngine {
             req.machine_id.as_deref(),
             now,
         );
-        // Legacy resets have no caller identity. They can request a switch
-        // on acquire but cannot revoke another caller's restored seat.
-        if !self.reset_watermarks.is_empty()
-            && !slot.session_key.session_id.is_empty()
-            && let Some(legacy) = self
-                .reset_watermarks
-                .get(format!("session:{}", slot.session_key.session_id).as_str())
-            && now.saturating_sub(legacy.updated_at_ms) <= super::RESET_WATERMARK_TTL_MS
-        {
-            wm_max = wm_max.max(legacy.reset_generation);
+        // A switch hint or a caller-less legacy reset requests sanitation on
+        // acquire only. Neither is a generation floor for commit or restore.
+        if !self.reset_watermarks.is_empty() && !slot.session_key.session_id.is_empty() {
+            for scope in [
+                slot.session_key.switch_scope(),
+                format!("session:{}", slot.session_key.session_id).into(),
+            ] {
+                if let Some(hint) = self.reset_watermarks.get(&scope)
+                    && now.saturating_sub(hint.updated_at_ms) <= super::RESET_WATERMARK_TTL_MS
+                {
+                    wm_max = wm_max.max(hint.reset_generation);
+                }
+            }
         }
         let reset_generation = if prior_info.as_ref().is_some_and(|(_, pg)| *pg > wm_max) {
             0

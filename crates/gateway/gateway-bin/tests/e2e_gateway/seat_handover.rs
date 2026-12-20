@@ -16,6 +16,15 @@ fn bootstrap_seats(
     moving: bool,
     rows: &[StickyBindingDto],
 ) {
+    let req = seat_topology(codex, version, moving, rows);
+    assert!(
+        engine
+            .bootstrap(serde_json::from_value(req).unwrap())
+            .bootstrapped
+    );
+}
+
+fn seat_topology(codex: bool, version: u64, moving: bool, rows: &[StickyBindingDto]) -> Value {
     let kind = if codex { "codex_vm" } else { "claude_vm" };
     let provider = if codex { "openai" } else { "anthropic" };
     let mut nodes = Vec::new();
@@ -34,18 +43,13 @@ fn bootstrap_seats(
         nodes.push(node);
     }
     let window = if version == 2 { 0 } else { 30 };
-    let req = json!({
+    json!({
         "controller_epoch":"ep-1","role":"leader","config_version":version,
         "config_snapshot":{"config_version":version,"nodes":nodes,"pools":[{
             "id":"p","provider_scope":provider,"members":members,"session_sticky_enabled":true,
             "session_ttl_seconds":60,"unbound_idle_first_window_seconds":window
         }]},"active_sticky_bindings":rows
-    });
-    assert!(
-        engine
-            .bootstrap(serde_json::from_value(req).unwrap())
-            .bootstrapped
-    );
+    })
 }
 
 fn seat_request(codex: bool, id: &str) -> AcquireRequest {
@@ -91,22 +95,24 @@ async fn holds_parent(engine: &SchedulerEngine, codex: bool, moving: bool, id: &
     probe_parent(engine, seat_request(codex, id), moving).await
 }
 
+fn seat_counts(engine: &SchedulerEngine) -> Vec<[u32; 4]> {
+    engine
+        .live_snapshot()
+        .nodes
+        .iter()
+        .map(|node| {
+            [
+                node.online_sessions.unwrap(),
+                node.held_sessions.unwrap(),
+                node.sessions.iter().map(|s| s.subagents_running).sum(),
+                node.sessions.iter().map(|s| s.subagents_queued).sum(),
+            ]
+        })
+        .collect::<Vec<_>>()
+}
+
 async fn probe_parent(engine: &SchedulerEngine, mut child: AcquireRequest, moving: bool) -> bool {
-    let counts = || {
-        engine
-            .live_snapshot()
-            .nodes
-            .iter()
-            .map(|node| {
-                [
-                    node.online_sessions.unwrap(),
-                    node.held_sessions.unwrap(),
-                    node.sessions.iter().map(|s| s.subagents_running).sum(),
-                    node.sessions.iter().map(|s| s.subagents_queued).sum(),
-                ]
-            })
-            .collect::<Vec<_>>()
-    };
+    let counts = || seat_counts(engine);
     let mut expected = vec![[0; 4]; if moving { 2 } else { 1 }];
     expected[usize::from(moving)] = [0, 1, 0, 0];
     let before = counts();
@@ -139,6 +145,103 @@ async fn restore_seats(
 
 async fn flush(engine: &SchedulerEngine, store: &SchedulerPersistenceStore) -> usize {
     gateway_bin::drain_and_persist_scheduler_state(engine, Some(store), "seat-test").await
+}
+
+const HELD: [u32; 4] = [0, 1, 0, 0];
+const DENIED: ([u32; 4], u16, [u32; 4]) = (HELD, 503, HELD);
+
+fn child_of_p(mut req: AcquireRequest) -> AcquireRequest {
+    req.session_id = "C".into();
+    req.parent_session_id = Some("P".into());
+    req
+}
+
+async fn admission_on_a(
+    engine: &SchedulerEngine,
+    req: AcquireRequest,
+) -> ([u32; 4], u16, [u32; 4]) {
+    let counts = || {
+        let nodes = seat_counts(engine);
+        assert_eq!(nodes[1], [0; 4]);
+        nodes[0]
+    };
+    let before = counts();
+    let status = match engine.acquire(child_of_p(req)).await {
+        Ok(_) => 200,
+        Err(err) => err.http_status_code(),
+    };
+    (before, status, counts())
+}
+
+fn uncommitted_529(id: scheduler_proto::LeaseId) -> scheduler_proto::ReleaseRequest {
+    scheduler_proto::ReleaseRequest {
+        lease_id: id,
+        outcome: scheduler_proto::ReleaseOutcome::Error,
+        http_status: Some(529),
+        error_class: Some(scheduler_proto::ErrorClass::Overloaded529),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn uncommitted_529_only_retires_the_faulting_pin_in_pg() {
+    const T: u64 = 1_800_000_000_000;
+    let mut failures = Vec::new();
+    for codex in [false, true] {
+        for same_vm in [false, true] {
+            let Some(pg) = TestPg::open("seat_fault").await else {
+                return;
+            };
+            super::fixtures::pg::seed_e2e_pg(&pg.pool, "fake-seat", "http://127.0.0.1:1").await;
+            let store = SchedulerPersistenceStore::new(StoreDatabase::Postgres(pg.pool.clone()));
+            let clock = Arc::new(ManualClock::new(T));
+            let engine = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
+            bootstrap_seats(&engine, codex, 4, true, &[]);
+            let on_a = |id| pinned(codex, id, "A", "B");
+            let first = engine.acquire(on_a("first")).await.unwrap();
+            finish_parent(&engine, first.lease_id);
+            assert_eq!(flush(&engine, &store).await, 1);
+            assert_eq!(seat_counts(&engine), [HELD, [0; 4]]);
+            let exclude = if same_vm { "B" } else { "A" };
+            let fault = engine
+                .acquire(pinned(codex, "fault", "A", exclude))
+                .await
+                .unwrap();
+            assert!(engine.release(uncommitted_529(fault.lease_id)).released);
+            assert!(flush(&engine, &store).await > 0);
+            assert_eq!(engine.health().dirty_deltas, 0);
+            let rows = store.load_active_sticky_bindings(T).await.unwrap();
+            assert_eq!(rows.len(), usize::from(!same_vm));
+            if !same_vm {
+                assert_eq!((rows[0].node_id.as_str(), rows[0].generation), ("A", 1));
+            }
+            let cold = restore_seats(&store, clock, codex).await;
+            let hot = admission_on_a(&engine, on_a("hot")).await;
+            let restored = admission_on_a(&cold, on_a("cold")).await;
+            let expected = if same_vm {
+                ([0; 4], 200, [1, 0, 0, 0])
+            } else {
+                DENIED
+            };
+            if hot != expected || restored != expected {
+                failures.push((codex, same_vm, hot, restored));
+            }
+            if !same_vm {
+                for scheduler in [&engine, &cold] {
+                    let next = scheduler.acquire(on_a("next")).await.unwrap();
+                    assert_eq!((next.reset_generation, next.sticky_generation), (1, 2));
+                    finish_parent(scheduler, next.lease_id);
+                    let settled = scheduler.acquire(on_a("settled")).await.unwrap();
+                    assert_eq!(
+                        (settled.reset_generation, settled.sticky_generation),
+                        (0, 2)
+                    );
+                }
+            }
+            pg.cleanup().await;
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
 }
 
 #[tokio::test]
@@ -508,9 +611,11 @@ impl Gateway {
     }
 
     async fn publish(&self, id: &str) {
-        let lease = self
-            .call("schedule/acquire", json!(seat_request(false, id)))
-            .await;
+        self.publish_request(seat_request(false, id)).await;
+    }
+
+    async fn publish_request(&self, request: AcquireRequest) {
+        let lease = self.call("schedule/acquire", json!(request)).await;
         let id = &lease["lease_id"];
         assert_eq!(
             self.call("schedule/commit", json!({"lease_id":id})).await["committed"],
@@ -521,6 +626,13 @@ impl Gateway {
                 .await["released"],
             true
         );
+    }
+
+    async fn admission_on_a(&self, id: &str) -> ([u64; 4], StatusCode, [u64; 4]) {
+        let before = self.counts().await;
+        let child = child_of_p(pinned(false, id, "A", "B"));
+        let (status, _) = self.request("schedule/acquire", json!(child)).await;
+        (before, status, self.counts().await)
     }
 
     async fn delete(&self, store: &SchedulerPersistenceStore, reset: bool) {
@@ -541,6 +653,63 @@ impl Gateway {
             usize::from(reset)
         );
     }
+}
+
+fn two_pool_topology(codex: bool) -> Value {
+    let mut req = seat_topology(codex, 4, true, &[]);
+    let pools = req["config_snapshot"]["pools"].as_array_mut().unwrap();
+    let mut q = pools[0].clone();
+    q["id"] = json!("q");
+    pools.push(q);
+    req
+}
+
+#[tokio::test]
+async fn uncommitted_529_on_b_preserves_a_through_gateway_promotion() {
+    let Some(pg) = TestPg::open("seat_promote").await else {
+        return;
+    };
+    let tmp = TempDir::new("seat-promote");
+    fs::create_dir(tmp.path.join("data")).unwrap();
+    let store = SchedulerPersistenceStore::new(StoreDatabase::Postgres(pg.pool.clone()));
+    let mut leader = Gateway::start(&tmp, &pg, "leader").await;
+    let mut standby = Gateway::start(&tmp, &pg, "standby").await;
+    let mut topology = two_pool_topology(false);
+    leader.call("bootstrap", topology.clone()).await;
+    topology["role"] = json!("standby");
+    standby.call("bootstrap", topology).await;
+    leader
+        .publish_request(pinned(false, "first", "A", "B"))
+        .await;
+    tokio::time::sleep(Duration::from_millis(1350)).await;
+    let saved = store.load_active_sticky_bindings(0).await.unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!((saved[0].node_id.as_str(), saved[0].generation), ("A", 1));
+    let lease = leader
+        .call("schedule/acquire", json!(pinned(false, "fault", "A", "A")))
+        .await;
+    let fault = uncommitted_529(serde_json::from_value(lease["lease_id"].clone()).unwrap());
+    assert_eq!(
+        leader.call("schedule/release", json!(fault)).await["released"],
+        true
+    );
+    tokio::time::sleep(Duration::from_millis(1350)).await;
+    assert_eq!(
+        json!(store.load_active_sticky_bindings(0).await.unwrap()),
+        json!(saved)
+    );
+    let hot = leader.admission_on_a("hot").await;
+    leader.signal(libc::SIGUSR1, "handover-released").await;
+    leader.child.kill().await.unwrap();
+    standby.signal(libc::SIGUSR2, "standby-activated").await;
+    let promoted = standby.admission_on_a("promoted").await;
+    standby.child.kill().await.unwrap();
+    pg.cleanup().await;
+    assert_eq!(
+        hot,
+        ([0, 1, 0, 0], StatusCode::SERVICE_UNAVAILABLE, [0, 1, 0, 0])
+    );
+    assert_eq!(promoted, hot);
 }
 
 #[tokio::test]

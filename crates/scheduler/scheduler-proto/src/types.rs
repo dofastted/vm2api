@@ -496,6 +496,11 @@ impl ScopedSessionKey {
         format!("seat:{key}").into()
     }
 
+    /// Acquire-only switch hint, never a revocation of the persisted seat.
+    pub fn switch_scope(&self) -> CompactString {
+        format!("switch:{}", self.reset_scope()).into()
+    }
+
     pub fn new(
         pool_id: impl AsRef<str>,
         model_family: ModelFamily,

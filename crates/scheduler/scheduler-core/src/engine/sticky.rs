@@ -321,29 +321,26 @@ impl SchedulerEngine {
         }
     }
 
-    /// Voluntarily move a session off its L1 node (429-sink / standby migration, R7 sticky
-    /// escape): release ONLY the L1 session stick and its held seat, and bump the session reset
-    /// watermark so the next slot runs the full slot-switch sanitize. L2 machine sticks stay
-    /// until they expire (R3).
+    /// Only the pin removed under the session shard can be revoked. A fault on
+    /// a different VM (or a concurrent repin) still requires switch sanitation
+    /// on the next acquire, without fencing the surviving pin during restore.
     pub(super) fn release_l1_for_switch(
         &self,
         s_key: &ScopedSessionKey,
         node_key: &NodeKey,
-        stick_generation: u64,
+        prior_generation: u64,
         now: u64,
     ) {
-        let removed = self.unbind_session_stick_for_node(s_key, node_key);
-        self.remove_node_held_seat(node_key, s_key);
-        if !s_key.session_id.is_empty() {
-            let mut bumped = BTreeMap::new();
-            self.bump_reset_watermark(
-                &s_key.reset_scope(),
-                removed.max(stick_generation).max(1),
-                now,
-                &mut bumped,
-            );
-            self.prune_reset_watermarks(now);
+        let removed = self.remove_session_binding(s_key, false, |v| v.pinned_node == *node_key);
+        if s_key.session_id.is_empty() {
+            return;
         }
+        let (scope, generation) = match removed {
+            Some((key, stick)) => (key.reset_scope(), stick.generation),
+            None => (s_key.switch_scope(), prior_generation.max(1)),
+        };
+        self.bump_reset_watermark(&scope, generation, now, &mut BTreeMap::new());
+        self.prune_reset_watermarks(now);
     }
 
     pub(super) fn unbind_session_stick_preserving_prior(
@@ -415,27 +412,14 @@ impl SchedulerEngine {
         self.retired_sessions.get(key).map_or(0, |floor| *floor)
     }
 
-    fn unbind_session_stick_for_node(
-        &self,
-        session_key: &ScopedSessionKey,
-        node_key: &NodeKey,
-    ) -> u64 {
-        self.remove_session_binding(session_key, false, |v| v.pinned_node == *node_key)
-            .map_or(0, |(_, removed)| removed.generation)
-    }
-
-    /// Slot switch after a node fault: release the L1 session pin (+ held seat) and bump the
-    /// session reset watermark. L2 device stickiness stays until its own `expires_at_ms` (§12-3);
-    /// only node removal or an invalid account clears it.
+    /// L2 device stickiness survives a slot switch (§12-3).
     pub(super) fn unbind_lease_sticks_on_fault(&self, lease: &ActiveLease, now: u64) {
-        let removed_gen = self.unbind_session_stick_for_node(&lease.session_key, &lease.node_key);
-        if !lease.session_key.session_id.is_empty() {
-            let mut bumped = BTreeMap::new();
-            let scope_key = lease.session_key.reset_scope();
-            let min_gen = removed_gen.max(lease.prior_generation).max(1);
-            self.bump_reset_watermark(&scope_key, min_gen, now, &mut bumped);
-            self.prune_reset_watermarks(now);
-        }
+        self.release_l1_for_switch(
+            &lease.session_key,
+            &lease.node_key,
+            lease.prior_generation,
+            now,
+        );
     }
 
     /// O(1) prior session stick lookup (zero `session_sticks` full-table scan!).
@@ -616,9 +600,8 @@ impl SchedulerEngine {
                 scope_key: scope_key.clone(),
                 ..Default::default()
             });
-        // A scoped revocation denotes the removed generation. A repeated
-        // fault for that generation must not invalidate its replacement.
-        if scope_key.starts_with("seat:") {
+        // A repeated fault for the same generation must not reset its replacement.
+        if scope_key.starts_with("seat:") || scope_key.starts_with("switch:") {
             current.reset_generation = current.reset_generation.max(min_removed_gen);
         } else {
             current.reset_generation = current
