@@ -3150,6 +3150,23 @@ impl WiredGatewayRuntime {
         );
         bg_tasks.push(("billing_flusher", billing_handle));
         task_names.push("billing_flusher");
+        let pool = store.db.pool().clone();
+        let mut stop = shutdown_tx.subscribe();
+        let reaper = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(30));
+            loop {
+                tokio::select! {
+                    _ = stop.changed() => break,
+                    _ = interval.tick() => {
+                        if !matches!(tokio::time::timeout(Duration::from_secs(10), gateway_store::recover_image_holds(&pool)).await, Ok(Ok(_))) {
+                            tracing::warn!("image hold recovery incomplete");
+                        }
+                    }
+                }
+            }
+        });
+        bg_tasks.push(("image_hold_recovery", reaper));
+        task_names.push("image_hold_recovery");
 
         // 1b. Protocol spec file hot-reload watcher (override & cloud CRAG spec).
         let spec_watcher = spawn_spec_hot_reload_watcher(
