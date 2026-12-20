@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
 import { Tag, Undo2, UserRoundPlus } from 'lucide-react'
@@ -35,10 +35,19 @@ export function VmOwnerAdminCard({ vm }: { vm: Vm }) {
     staleTime: 60_000,
   })
   const qc = useQueryClient()
-  const [assignOpen, setAssignOpen] = useState(false)
+  const [target, setTarget] = useState<{
+    action: 'assign' | 'reclaim'
+    id: string
+    owner: string | null
+  } | null>(null)
+  const owner = vm.owner_user_id ?? null
+  const changed =
+    vm.gemini && target && (target.id !== vm.id || target.owner !== owner)
+  const saving = useRef(false)
+  const assignTrigger = useRef<HTMLButtonElement>(null)
+  const reclaimTrigger = useRef<HTMLButtonElement>(null)
   const [supplierOpen, setSupplierOpen] = useState(false)
   const supplierTrigger = useRef<HTMLButtonElement>(null)
-  const [reclaimOpen, setReclaimOpen] = useState(false)
 
   const invalidate = async () => {
     await Promise.all([
@@ -52,18 +61,35 @@ export function VmOwnerAdminCard({ vm }: { vm: Vm }) {
     ])
   }
 
-  const { mutate: setOwner, isPending } = useTrackedGeminiMutation({
+  const { mutate, isPending } = useTrackedGeminiMutation({
     write: (userId: string | null) => (userId ? '分配给租户' : '收回进平台池'),
     mutationFn: (user_id: string | null) =>
       patchVmOwner(vm.id, user_id, Boolean(vm.gemini)),
     onSuccess: async (_data, user_id) => {
       toast.success(user_id ? '已分配给租户' : '已收回进平台池')
-      setAssignOpen(false)
-      setReclaimOpen(false)
+      if (!vm.gemini) setTarget(null)
       await invalidate()
+      if (vm.gemini) setTarget(null)
     },
     onError: (error: Error) => toast.error(error.message),
+    onSettled: () => {
+      saving.current = false
+    },
   })
+  useEffect(() => {
+    if (!changed || isPending || saving.current) return
+    setTarget(null)
+    toast.warning('当前属主已变化，请核对后重新操作。')
+  }, [changed, isPending])
+  const setOwner = (userId: string | null) => {
+    if (!target || changed || saving.current || isPending) return
+    saving.current = true
+    mutate(userId)
+  }
+  const close = (open: boolean) => {
+    if (!open && (!vm.gemini || (!saving.current && !isPending)))
+      setTarget(null)
+  }
 
   if (!admin) return null
 
@@ -93,10 +119,11 @@ export function VmOwnerAdminCard({ vm }: { vm: Vm }) {
           </Field>
           <div className='flex flex-wrap gap-2'>
             <Button
+              ref={assignTrigger}
               size='sm'
               variant='outline'
               disabled={isPending}
-              onClick={() => setAssignOpen(true)}
+              onClick={() => setTarget({ action: 'assign', id: vm.id, owner })}
             >
               <UserRoundPlus /> 分配给租户
             </Button>
@@ -111,10 +138,13 @@ export function VmOwnerAdminCard({ vm }: { vm: Vm }) {
             </Button>
             {canReclaimVm(vm) ? (
               <Button
+                ref={reclaimTrigger}
                 size='sm'
                 variant='outline'
                 disabled={isPending}
-                onClick={() => setReclaimOpen(true)}
+                onClick={() =>
+                  setTarget({ action: 'reclaim', id: vm.id, owner })
+                }
               >
                 <Undo2 /> 收回
               </Button>
@@ -124,9 +154,10 @@ export function VmOwnerAdminCard({ vm }: { vm: Vm }) {
       </Card>
       <VmAssignOwnerDialog
         vm={vm}
-        open={assignOpen}
-        pending={isPending}
-        onOpenChange={setAssignOpen}
+        open={target?.action === 'assign'}
+        returnFocusRef={vm.gemini ? assignTrigger : undefined}
+        pending={isPending || Boolean(changed)}
+        onOpenChange={close}
         onConfirm={(userId) => setOwner(userId)}
       />
       <SupplierTagDialog
@@ -137,13 +168,26 @@ export function VmOwnerAdminCard({ vm }: { vm: Vm }) {
         onOpenChange={setSupplierOpen}
       />
       <ConfirmDialog
-        open={reclaimOpen}
-        onOpenChange={setReclaimOpen}
+        open={target?.action === 'reclaim'}
+        onOpenChange={close}
+        disabled={Boolean(changed) || !canReclaimVm(vm)}
+        returnFocusRef={
+          vm.gemini
+            ? {
+                get current() {
+                  return reclaimTrigger.current ?? assignTrigger.current
+                },
+              }
+            : undefined
+        }
         title='收回槽位'
         desc={
           <>
-            将把 <span className='font-mono'>{vm.id}</span>{' '}
-            收回平台池，当前租户将不再看到该槽。
+            将把 <span className='font-mono'>{vm.id}</span> 收回平台池，当前租户
+            {vm.gemini
+              ? ` ${resolveOwnerUsername(target?.owner, users.data?.items)} `
+              : ''}
+            将不再看到该槽。
           </>
         }
         cancelBtnText='取消'

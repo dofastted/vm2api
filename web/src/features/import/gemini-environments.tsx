@@ -396,7 +396,7 @@ export function GeminiLogin({
   }
 
   const handleSubmitCode = () => {
-    if (!connected || submitted || loggedIn) return
+    if (!connected || submitted || loggedIn || loginWrite.current) return
     const parsed = loginAuthCode(codeInput, 'gemini')
     if (!parsed) {
       setCodeError('请输入有效的 Google 授权码或完整回调链接')

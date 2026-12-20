@@ -16,7 +16,6 @@ import {
 } from '@tanstack/react-query'
 import { api, isApiError } from '@/lib/api'
 import { PROXIES_QUERY_KEY } from '@/features/proxies/queries'
-import type { GeminiOAuthImportPayload } from './gemini-account-import'
 import type { GeminiEnvironment, GeminiInventory } from './gemini-environments'
 
 export const GEMINI_ROOT = '/api/panel/gemini'
@@ -244,7 +243,8 @@ export function useGeminiBusy() {
   return useIsMutating(mutationFilter) > 0
 }
 
-export type GeminiWriteResult = 'success' | 'error' | 'cancelled' | 'unknown'
+export type GeminiWriteResult =
+  'success' | 'error' | 'cancelled' | 'unknown' | 'changed'
 export type BeginGeminiWrite = (
   action: string
 ) => (result: GeminiWriteResult, detached?: boolean) => void
@@ -280,36 +280,35 @@ type WriteOptions<T, V> = Omit<
 }
 
 // 使用 mutation 自身的生命周期，组件卸载后逐次 mutate 的回调不会再执行。
-export function useTrackedGeminiMutation<T, V>({
-  write,
-  ...options
-}: WriteOptions<T, V>) {
-  const begin = useGeminiWrite()
-  return useMutation<T, Error, V, ReturnType<BeginGeminiWrite> | undefined>({
+export function trackedGeminiMutationOptions<T, V>(
+  begin: BeginGeminiWrite | undefined,
+  { write, ...options }: WriteOptions<T, V>
+): UseMutationOptions<T, Error, V, ReturnType<BeginGeminiWrite> | undefined> {
+  if (!begin || !write) return options
+  return {
     ...options,
-    ...(begin && write
-      ? {
-          onMutate: (variables: V) => {
-            const action =
-              typeof write === 'function' ? write(variables) : write
-            return action ? begin(action) : undefined
-          },
-          onSettled: async (data, error, variables, finish, context) => {
-            try {
-              await options.onSettled?.(data, error, variables, finish, context)
-            } finally {
-              const failed =
-                error ||
-                (data &&
-                  typeof data === 'object' &&
-                  'ok' in data &&
-                  data.ok === false)
-              finish?.(failed ? 'error' : 'success')
-            }
-          },
-        }
-      : {}),
-  })
+    onMutate: (variables) => {
+      const action = typeof write === 'function' ? write(variables) : write
+      return action ? begin(action) : undefined
+    },
+    onSettled: async (data, error, variables, finish, context) => {
+      try {
+        await options.onSettled?.(data, error, variables, finish, context)
+      } finally {
+        const failed =
+          error ||
+          (data &&
+            typeof data === 'object' &&
+            'ok' in data &&
+            data.ok === false)
+        finish?.(failed ? 'error' : 'success')
+      }
+    },
+  }
+}
+
+export function useTrackedGeminiMutation<T, V>(options: WriteOptions<T, V>) {
+  return useMutation(trackedGeminiMutationOptions(useGeminiWrite(), options))
 }
 
 export function useGeminiMutation<T, V>(options: WriteOptions<T, V>) {
@@ -484,19 +483,6 @@ export function fetchGeminiPackage(id: string) {
   return api<Record<string, unknown>>(`${geminiResource(id)}/package`, {
     method: 'GET',
     cache: 'no-store',
-  })
-}
-
-export function reauthorizeGeminiWithRt(
-  id: string,
-  oauthAccount: GeminiOAuthImportPayload
-) {
-  return api<GeminiEnvironment>(`${geminiResource(id)}/authorization`, {
-    method: 'PUT',
-    body: JSON.stringify({
-      mode: 'refresh_token',
-      oauth_account: oauthAccount,
-    }),
   })
 }
 

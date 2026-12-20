@@ -21,7 +21,11 @@ import {
 } from '@/features/settings/google-ai-plan-section'
 import { patchGeminiConfig } from '@/features/settings/queries'
 import { GeminiDetail } from '@/features/vm/gemini-detail-page'
-import { useGeminiWrites } from '@/features/vm/use-gemini-writes'
+import {
+  reauthorizeGeminiWithRt,
+  useGeminiWrites,
+} from '@/features/vm/use-gemini-writes'
+import { EnvironmentData } from './gemini-account-panels'
 import {
   GeminiEnvironments,
   GeminiLogin,
@@ -58,7 +62,6 @@ import {
   parseGeminiProxyHint,
   patchGeminiEnvironmentTelemetry,
   probeGeminiEnvironmentUsage,
-  reauthorizeGeminiWithRt,
   resetGeminiEnvironmentFingerprint,
   unwrapGeminiEnvironment,
 } from './gemini-operations'
@@ -99,6 +102,23 @@ const geminiHarness = vi.hoisted(() => ({
   deletePending: null as string | null,
   queries: [] as Array<{ queryKey?: readonly unknown[]; enabled?: boolean }>,
 }))
+
+// SSR 没有页脚 Portal 容器，将打开的弹窗操作直接挂在正文中。
+vi.mock('@/features/vm/vm-dialog-actions', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('@/features/vm/vm-dialog-actions')>()
+  return {
+    ...actual,
+    VmDialogActions: (
+      props: React.ComponentProps<typeof actual.VmDialogActions>
+    ) =>
+      geminiHarness.renderDialogs ? (
+        props.children
+      ) : (
+        <actual.VmDialogActions {...props} />
+      ),
+  }
+})
 
 vi.mock('@/components/ui/dialog', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/components/ui/dialog')>()
@@ -689,6 +709,217 @@ function WriteBoundary({
     </GeminiWriteContext.Provider>
   )
 }
+
+test('account expiry rejects stale clear targets, locks reentry and reports detached PATCH outcomes', async () => {
+  const api = vi
+    .spyOn(apiModule, 'api')
+    .mockRejectedValueOnce(new ApiError('conflict', 409))
+    .mockResolvedValueOnce({ ok: true })
+    .mockResolvedValueOnce({ ok: true })
+  const failure = vi.spyOn(toast, 'error')
+  const success = vi.spyOn(toast, 'success')
+  const pending = vi.fn()
+  const client = new QueryClient()
+  client.setQueryData(['panel', 'me'], { role: 'admin' })
+  const environment: GeminiEnvironment = {
+    id: 'env',
+    name: 'Gemini',
+    proxy_id: 'px',
+    runtime_ready: true,
+    billing_ready: true,
+    kernel_version: null,
+    created_at: null,
+    updated_at: null,
+    auth_state: 'authorized',
+    auth_method: 'oauth',
+    subscription_expires_at: '2030-01-15',
+    subscription_expires_source: 'manual',
+    models: [],
+    account: null,
+  }
+  geminiHarness.renderDialogs = true
+  geminiHarness.hooks = { values: [], cursor: 0 }
+  const render = () => {
+    geminiHarness.hooks!.cursor = 0
+    geminiHarness.buttonClicks.length = 0
+    geminiHarness.inputs.length = 0
+    geminiHarness.confirmDialogs.length = 0
+    return renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <WriteBoundary pending={pending}>
+          <EnvironmentData environment={{ ...environment }} />
+        </WriteBoundary>
+      </QueryClientProvider>
+    )
+  }
+  const click = (label: string) =>
+    geminiHarness.buttonClicks.find((button) => button.label === label)!
+      .onClick!()
+  try {
+    render()
+    click('修改')
+    render()
+    click('清除手工日期')
+    expect(render()).toContain('2030-01-15')
+    expect(geminiHarness.confirmDialogs[0].open).toBe(true)
+    environment.subscription_expires_at = '2033-10-22'
+    render()
+    expect(geminiHarness.confirmDialogs[0].open).toBe(false)
+    geminiHarness.confirmDialogs[0].handleConfirm!()
+    expect(api).not.toHaveBeenCalled()
+    click('清除手工日期')
+    render()
+    expect(geminiHarness.confirmDialogs[0].desc).toContain('2033-10-22')
+    environment.subscription_expires_source = 'oauth'
+    render()
+    expect(geminiHarness.confirmDialogs[0].open).toBe(false)
+    geminiHarness.confirmDialogs[0].handleConfirm!()
+    expect(api).not.toHaveBeenCalled()
+    environment.subscription_expires_source = 'manual'
+    render()
+    click('清除手工日期')
+    render()
+    geminiHarness.confirmDialogs[0].handleConfirm!()
+    geminiHarness.confirmDialogs[0].handleConfirm!()
+    expect(pending.mock.calls).toEqual([[true]])
+    await vi.waitFor(() =>
+      expect(failure).toHaveBeenCalledWith(
+        'Gemini 环境 env · 清除手工订阅到期日期失败，请核对状态后重试。'
+      )
+    )
+    geminiHarness.confirmDialogs[0].onOpenChange(false)
+    geminiHarness.inputs[0].onChange!({ target: { value: '2034-04-03' } })
+    render()
+    click('保存')
+    click('保存')
+    await vi.waitFor(() =>
+      expect(success).toHaveBeenCalledWith(
+        'Gemini 环境 env · 保存订阅到期日期成功。'
+      )
+    )
+    environment.subscription_expires_at = null
+    environment.subscription_expires_source = null
+    expect(render()).toContain('手工日期已被清除')
+    click('重新设置到期日期')
+    click('重新设置到期日期')
+    await vi.waitFor(() =>
+      expect(success).toHaveBeenCalledWith(
+        'Gemini 环境 env · 重新设置订阅到期日期成功。'
+      )
+    )
+    expect(pending.mock.calls).toEqual([
+      [true],
+      [false],
+      [true],
+      [false],
+      [true],
+      [false],
+    ])
+    expect(api.mock.calls).toEqual(
+      [null, '2034-04-03', '2034-04-03'].map((subscription_expires_at) => [
+        '/api/panel/gemini/environments/env',
+        { method: 'PATCH', body: JSON.stringify({ subscription_expires_at }) },
+      ])
+    )
+  } finally {
+    geminiHarness.hooks = null
+    geminiHarness.renderDialogs = false
+    client.clear()
+    failure.mockRestore()
+    success.mockRestore()
+    api.mockRestore()
+  }
+})
+
+test('pending auto-stop in account data locks duplicate cancellation and distinguishes changed plans', async () => {
+  const api = vi
+    .spyOn(apiModule, 'cancelGeminiAutoStop')
+    .mockResolvedValueOnce({ cancelled: false, auto_stop: null })
+    .mockRejectedValueOnce(new ApiError('conflict', 409))
+    .mockResolvedValueOnce({ cancelled: true, auto_stop: null })
+  const info = vi.spyOn(toast, 'info')
+  const error = vi.spyOn(toast, 'error')
+  const success = vi.spyOn(toast, 'success')
+  const pending = vi.fn()
+  const client = new QueryClient()
+  client.setQueryData(['panel', 'me'], { role: 'admin' })
+  geminiHarness.hooks = { values: [], cursor: 0 }
+  geminiHarness.buttonClicks.length = 0
+  try {
+    renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <WriteBoundary pending={pending}>
+          <EnvironmentData
+            environment={{
+              id: 'env',
+              name: 'Gemini',
+              proxy_id: 'px',
+              runtime_ready: true,
+              billing_ready: true,
+              kernel_version: null,
+              created_at: null,
+              updated_at: null,
+              auth_state: 'authorized',
+              auth_method: 'oauth',
+              models: [],
+              account: null,
+              auto_stop: {
+                state: 'pending',
+                reason: 'quota',
+                detected_at: '2030-01-10',
+                due_at: '2030-01-11',
+                remaining_sec: 120,
+                stopped_at: null,
+                cancelled_at: null,
+                attempts: 0,
+                last_error: null,
+              },
+            }}
+          />
+        </WriteBoundary>
+      </QueryClientProvider>
+    )
+    const cancel = geminiHarness.buttonClicks.find(
+      (button) => button.label === '取消自动停用'
+    )!.onClick!
+    cancel()
+    cancel()
+    expect(api).toHaveBeenCalledTimes(1)
+    expect(api).toHaveBeenCalledWith('env')
+    await vi.waitFor(() =>
+      expect(info).toHaveBeenCalledWith(
+        'Gemini 环境 env · 取消自动停用时计划已变更，已同步最新状态。'
+      )
+    )
+    cancel()
+    await vi.waitFor(() =>
+      expect(error).toHaveBeenCalledWith(
+        'Gemini 环境 env · 取消自动停用失败，请核对状态后重试。'
+      )
+    )
+    cancel()
+    await vi.waitFor(() =>
+      expect(success).toHaveBeenCalledWith(
+        'Gemini 环境 env · 取消自动停用成功。'
+      )
+    )
+    expect(pending.mock.calls).toEqual([
+      [true],
+      [false],
+      [true],
+      [false],
+      [true],
+      [false],
+    ])
+  } finally {
+    geminiHarness.hooks = null
+    client.clear()
+    info.mockRestore()
+    error.mockRestore()
+    success.mockRestore()
+    api.mockRestore()
+  }
+})
 
 test('Gemini redemption reports pending until settlement and preserves failed input for retry', async () => {
   const api = vi

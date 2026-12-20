@@ -380,6 +380,7 @@ export function GeminiOnboardingProgress({
   const client = useQueryClient()
   const [retryError, setRetryError] = useState<string | null>(null)
   const [retrying, setRetrying] = useState(false)
+  const retryPending = useRef(false)
   const begin = useGeminiWrite()
   const [attempt, setAttempt] = useState(initial)
   const [generation, setGeneration] = useState(0)
@@ -468,6 +469,8 @@ export function GeminiOnboardingProgress({
   }, [failedSyncKey, client])
 
   const retry = async () => {
+    if (retryPending.current) return
+    retryPending.current = true
     syncedFailureKeyRef.current = null
     setRetrying(true)
     setRetryError(null)
@@ -481,6 +484,7 @@ export function GeminiOnboardingProgress({
       finish?.('error')
       setRetryError(retryErrorText(error))
     } finally {
+      retryPending.current = false
       setRetrying(false)
     }
   }
@@ -604,6 +608,7 @@ export function GeminiOnboardingNotice({
 }) {
   const client = useQueryClient()
   const [busy, setBusy] = useState(false)
+  const retryPending = useRef(false)
   const [error, setError] = useState<string | null>(null)
   const notice = onboardingNotice(environment)
   const begin = useGeminiWrite()
@@ -634,6 +639,8 @@ export function GeminiOnboardingNotice({
           : null))
       : null
   const retry = async () => {
+    if (retryPending.current) return
+    retryPending.current = true
     setBusy(true)
     setError(null)
     const finish = begin?.('重试账号接入验证')
@@ -645,6 +652,7 @@ export function GeminiOnboardingNotice({
       finish?.('error')
       setError(retryErrorText(e))
     } finally {
+      retryPending.current = false
       setBusy(false)
     }
   }

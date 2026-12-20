@@ -362,7 +362,10 @@ export function VmActionsProvider({
             openAssignOwner: (vm) => setAssignId(vm.id),
             reclaimOwner: (vm) => setReclaimTarget(vm),
             openSupplierTag: (vm) => setSupplierTagId(vm.id),
-            openSubscriptionExpiry: (vm) => setSubExpiryId(vm.id),
+            openSubscriptionExpiry: (vm, trigger) => {
+              dialogReturnRef.current = trigger ?? null
+              setSubExpiryId(vm.id)
+            },
             ownerBusyId,
           }
         : {}),
@@ -485,6 +488,7 @@ export function VmActionsProvider({
           />
           <SubscriptionExpiryDialog
             vm={byId(subExpiryId)}
+            returnFocusRef={dialogReturnRef}
             open={subExpiryId != null}
             onOpenChange={(open) => !open && setSubExpiryId(null)}
           />

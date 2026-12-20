@@ -39,7 +39,7 @@ export type VmActions = {
   openAssignOwner?: (vm: Vm) => void
   reclaimOwner?: (vm: Vm) => void
   openSupplierTag?: (vm: Vm) => void
-  openSubscriptionExpiry?: (vm: Vm) => void
+  openSubscriptionExpiry?: (vm: Vm, trigger?: HTMLElement | null) => void
   ownerBusyId?: string | null
   /** 页面级透传的身份与权限，避免每行重复订阅 `useQuery(meQueryOptions())`。 */
   isAdmin?: boolean

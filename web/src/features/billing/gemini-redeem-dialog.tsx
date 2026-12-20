@@ -67,6 +67,7 @@ export function GeminiRedeemDialog({
   returnFocusTo,
   confirmDiscard = false,
   syncPending = false,
+  hostId,
   onDirtyChange,
   onRedeemed,
 }: {
@@ -76,6 +77,7 @@ export function GeminiRedeemDialog({
   returnFocusTo?: RefObject<HTMLElement | null>
   confirmDiscard?: boolean
   syncPending?: boolean
+  hostId?: string | null
   onDirtyChange?: (dirty: boolean) => void
   onRedeemed: () => void
 }) {
@@ -94,6 +96,8 @@ export function GeminiRedeemDialog({
   const [confirmRebuild, setConfirmRebuild] = useState(false)
   const [rebuildError, setRebuildError] = useState<string | null>(null)
   const [rebuildNotice, setRebuildNotice] = useState<string>()
+  const [rebuildHost, setRebuildHost] = useState(hostId)
+  const hostChanged = confirmRebuild && hostId !== rebuildHost
   const redeeming = useRef(false)
   const rebuildingRef = useRef(false)
   const done = useRef<HTMLButtonElement>(null)
@@ -110,9 +114,22 @@ export function GeminiRedeemDialog({
   useEffect(() => {
     if (successMessage) done.current?.focus()
   }, [successMessage])
+  useEffect(() => {
+    if (!hostChanged || rebuilding) return
+    setConfirmRebuild(false)
+    setError(null)
+    setRebuildNotice('设备标识已变化，请重新提交兑换码。')
+  }, [hostChanged, rebuilding])
 
   async function rebuildIdentity() {
-    if (rebuildingRef.current || redeeming.current || pending) return
+    if (
+      !confirmRebuild ||
+      hostChanged ||
+      rebuildingRef.current ||
+      redeeming.current ||
+      pending
+    )
+      return
     rebuildingRef.current = true
     const finish = begin?.('重建设备标识')
     setRebuilding(true)
@@ -351,6 +368,7 @@ export function GeminiRedeemDialog({
                       disabled={pending || rebuilding}
                       onClick={() => {
                         setRebuildError(null)
+                        setRebuildHost(hostId)
                         setConfirmRebuild(true)
                       }}
                     >
@@ -420,6 +438,8 @@ export function GeminiRedeemDialog({
         cancelBtnText='取消'
         destructive
         isLoading={rebuilding}
+        disabled={hostChanged}
+        returnFocusRef={begin ? codeInput : undefined}
         handleConfirm={() => void rebuildIdentity()}
       >
         {rebuildError ? (

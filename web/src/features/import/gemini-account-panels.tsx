@@ -584,6 +584,7 @@ export function EnvironmentData({
 }) {
   const account = environment.account
   const perms = useVmPerms()
+  const beginWrite = useGeminiWrite()
   const [subDialogOpen, setSubDialogOpen] = useState(false)
   const expiryTrigger = useRef<HTMLButtonElement>(null)
   const envVm = useMemo(() => geminiSlot(environment), [environment])
@@ -716,6 +717,7 @@ export function EnvironmentData({
               </Button>
               <SubscriptionExpiryDialog
                 vm={envVm}
+                beginWrite={beginWrite}
                 open={subDialogOpen}
                 onOpenChange={setSubDialogOpen}
                 returnFocusRef={expiryTrigger}
@@ -794,6 +796,7 @@ export function EnvironmentData({
               <div className='sm:col-span-2 lg:col-span-3'>
                 <AutoStopBadge
                   vmId={environment.id}
+                  beginWrite={beginWrite}
                   isGemini
                   autoStop={environment.auto_stop}
                   canCancel={Boolean(perms.power || perms.admin)}

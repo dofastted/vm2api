@@ -86,7 +86,6 @@ import {
   geminiSeats,
   GeminiWriteContext,
   probeGeminiEnvironmentUsage,
-  reauthorizeGeminiWithRt,
   triggerGeminiCredentialJsonDownload,
   useGeminiBusy,
   useGeminiMutation,
@@ -100,6 +99,7 @@ import {
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import {
   GoogleAiPlanAccountCard,
+  type GoogleAiPlanCredentialStatus,
   googleAiPlanStatusQueryOptions,
   isGoogleAiPlanUnsupported,
 } from '@/features/settings/google-ai-plan-section'
@@ -110,7 +110,7 @@ import { GeminiDeleteDialog } from './gemini-delete-dialog'
 import { GeminiMetrics, GeminiOverview } from './gemini-detail-summary'
 import { geminiCapacity, geminiPayloadReady, geminiSlot } from './gemini-slot'
 import { vmSchedulableProps } from './schedulable-switch'
-import { useGeminiWrites } from './use-gemini-writes'
+import { reauthorizeGeminiWithRt, useGeminiWrites } from './use-gemini-writes'
 import { usePoolSeatStream } from './use-pool-seat-stream'
 import { useSessionPanel } from './use-session-panel'
 import { batchActionPermissions } from './vm-action-permissions'
@@ -182,9 +182,80 @@ const operationLabels = {
   json: undefined, // 只读下载
 } satisfies Record<Operation, string | undefined>
 
-function GeminiPlan({ id }: { id: string }) {
+function GeminiPlan({
+  id,
+  credential,
+}: {
+  id: string
+  credential?: GoogleAiPlanCredentialStatus
+}) {
   const begin = useGeminiWrite()
-  return <GoogleAiPlanAccountCard envId={id} beginWrite={begin} />
+  const pending = useRef(false)
+  const [unbind, setUnbind] = useState<{
+    credential?: GoogleAiPlanCredentialStatus
+    perform: () => Promise<boolean>
+  } | null>(null)
+  const [unbinding, setUnbinding] = useState(false)
+  const changed = Boolean(
+    unbind &&
+    (!credential?.bound ||
+      credential.email !== unbind.credential?.email ||
+      credential.updated_at_ms !== unbind.credential?.updated_at_ms)
+  )
+  useEffect(() => {
+    if (!changed || unbinding) return
+    setUnbind(null)
+    toast.warning('官方凭证已变化，请核对后重新解绑。')
+  }, [changed, unbinding])
+  return (
+    <>
+      <div
+        onClickCapture={(event) => {
+          // 账号卡的 busyAction 要到下一次渲染才会禁用操作。
+          if (
+            pending.current &&
+            event.target instanceof Element &&
+            event.target.closest('button')
+          )
+            event.stopPropagation()
+        }}
+      >
+        <GoogleAiPlanAccountCard
+          envId={id}
+          beginWrite={(action) => {
+            pending.current = true
+            const finish = begin?.(action)
+            return (result) => {
+              pending.current = false
+              finish?.(result)
+            }
+          }}
+          onRequestUnbind={({ perform }) => setUnbind({ credential, perform })}
+        />
+      </div>
+      <ConfirmDialog
+        open={!!unbind}
+        onOpenChange={(next) => {
+          if (!next && !pending.current) setUnbind(null)
+        }}
+        title={`解绑 Google AI Plan OAuth（${id}）`}
+        desc={`清除 ${id} 本地 OAuth 凭证与 DPoP 密钥；解绑后官方转发不可用，需重新授权。`}
+        confirmText='确认解绑 OAuth'
+        destructive
+        disabled={changed}
+        isLoading={unbinding}
+        handleConfirm={async () => {
+          if (!unbind || changed || pending.current) return
+          setUnbinding(true)
+          try {
+            if (await unbind.perform()) setUnbind(null)
+          } finally {
+            setUnbinding(false)
+          }
+        }}
+      />
+    </>
+  )
 }
 
 export function GeminiDetailPage() {
@@ -211,6 +282,18 @@ export function GeminiDetail({ id, action }: { id: string; action?: Entry }) {
     <main
       id='main-content'
       tabIndex={-1}
+      onBlurCapture={({ target, relatedTarget }) => {
+        // 页内表单和经 Portal 挂载的面板共用此边界。确认框与 VmDialog 自行管理焦点。
+        if (
+          relatedTarget ||
+          !target.matches(':disabled') ||
+          target.closest('[role=alertdialog], [role=dialog][aria-busy=true]')
+        )
+          return
+        target.parentElement
+          ?.closest<HTMLElement>('[tabindex="-1"]')
+          ?.focus({ preventScroll: true })
+      }}
       data-layout='auto'
       className='mx-auto w-full max-w-[1160px] min-w-0 space-y-5 px-3 pt-4 pb-6 [overflow-wrap:anywhere] outline-none sm:px-4 sm:pt-6'
     >
@@ -352,6 +435,24 @@ function GeminiWorkspace({
   const [modal, setModal] = useState<Modal | null>(
     action === 'test' && canTest ? 'test' : null
   )
+  const [confirmedTarget, setConfirmedTarget] = useState('')
+  const targetOf = (kind: Modal) => {
+    if (kind === 'release' || kind === 'disable')
+      return JSON.stringify([
+        sub?.host_id,
+        license?.scope,
+        license?.seat,
+        license?.payload_key_id,
+      ])
+    if (kind === 'recover')
+      return JSON.stringify([
+        env.restriction?.reason,
+        env.restriction?.until,
+        env.unschedulable_at,
+        env.circuit?.open_until,
+      ])
+    return ''
+  }
   const syncTrigger = useRef<HTMLButtonElement>(null)
   const [prefsDirty, setPrefsDirty] = useState(false)
   const [redeemDirty, setRedeemDirty] = useState(false)
@@ -381,6 +482,7 @@ function GeminiWorkspace({
   const trigger = useRef<HTMLElement | null>(null)
   const menuJump = useRef<'prefs' | 'plan' | null>(null)
   const open = (next: Modal, from?: HTMLElement) => {
+    setConfirmedTarget(targetOf(next))
     trigger.current = from ?? more.current
     if (!operation.isPending) operation.reset()
     setModal(next)
@@ -514,6 +616,14 @@ function GeminiWorkspace({
       !disabled &&
       (sched.restricted || vm.unschedulable_text),
   }
+  const invalidConfirmation = Boolean(
+    confirm && (!canConfirm[confirm] || confirmedTarget !== targetOf(confirm))
+  )
+  useEffect(() => {
+    if (!invalidConfirmation || operation.isPending) return
+    setModal(null)
+    toast.warning('环境状态已变化，请核对后重新操作。')
+  }, [invalidConfirmation, operation.isPending])
   const snapshotStale = stale || geminiSnapshotStale(env)
   const scheduling =
     env.schedulable == null
@@ -526,7 +636,10 @@ function GeminiWorkspace({
   ) : null
   return (
     <>
-      <header className='flex flex-wrap items-start justify-between gap-4'>
+      <header
+        tabIndex={-1}
+        className='flex flex-wrap items-start justify-between gap-4'
+      >
         <div className='flex min-w-0 items-center gap-4'>
           <span
             aria-hidden
@@ -718,7 +831,10 @@ function GeminiWorkspace({
           >
             收起转发链路
           </Button>
-          <GeminiPlan id={id} />
+          <GeminiPlan
+            id={id}
+            credential={planStatus.data?.accounts?.[id]?.credential}
+          />
         </div>
       ) : null}
       <GeminiMetrics
@@ -876,7 +992,10 @@ function GeminiWorkspace({
               seats={seats}
             />
           </section>
-          <section className='min-w-0 space-y-4 rounded-xl border bg-card p-5'>
+          <section
+            tabIndex={-1}
+            className='min-w-0 space-y-4 rounded-xl border bg-card p-5'
+          >
             <h2 className='text-[17px] font-semibold'>调度配置</h2>
             <p className='text-sm'>
               {scheduling} ·{' '}
@@ -991,6 +1110,7 @@ function GeminiWorkspace({
                 ) : null}
                 <GeminiRedeemDialog
                   confirmDiscard
+                  hostId={sub?.host_id}
                   onDirtyChange={setRedeemDirty}
                   syncPending={sub?.sync_pending}
                   returnFocusTo={syncTrigger}
@@ -1066,7 +1186,7 @@ function GeminiWorkspace({
         confirmText={confirm ? confirmations[confirm][0] : ''}
         destructive
         isLoading={operation.isPending}
-        disabled={busy || Boolean(confirm && !canConfirm[confirm])}
+        disabled={busy || invalidConfirmation}
         returnFocusRef={trigger}
         onOpenChange={(next) => {
           if (!next) {
@@ -1075,7 +1195,7 @@ function GeminiWorkspace({
           }
         }}
         handleConfirm={() => {
-          if (confirm && canConfirm[confirm]) run(confirm)
+          if (confirm && !invalidConfirmation) run(confirm)
         }}
       >
         {error}
