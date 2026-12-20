@@ -47,8 +47,13 @@ export function SupplierTagDialog({
   type Fields = ReturnType<typeof supplierFields>
   const [draft, setDraft] = useState<Partial<Fields>>({})
   const [original, setOriginal] = useState<SupplierTag | null>(existing)
-  const [confirmClear, setConfirmClear] = useState(false)
-  const clearTrigger = useRef<HTMLButtonElement>(null)
+  const [clearTarget, setClearTarget] = useState<SupplierTag | null>(null)
+  const clearReturn = useRef<HTMLElement | null>(null)
+  const clearChanged = Boolean(
+    clearTarget &&
+    (existing?.supplier_id !== clearTarget.supplier_id ||
+      existing.updated_at !== clearTarget.updated_at)
+  )
   const content = useRef<HTMLDivElement>(null)
   const idInput = useRef<HTMLInputElement>(null)
   const saving = useRef(false)
@@ -80,7 +85,7 @@ export function SupplierTagDialog({
     if (current || !Object.keys(draft).length) setOriginal(current)
   }, [preserveDraft, vm, draft])
 
-  const { mutate, isPending } = useMutation({
+  const { mutate, isPending, error, reset } = useMutation({
     mutationFn: (payload: SupplierPatchInput) => {
       if (!vm) throw new Error('missing slot')
       return patchSlotSupplier(vm, payload)
@@ -98,13 +103,24 @@ export function SupplierTagDialog({
           : []),
       ])
     },
-    onError: (err: Error) => toast.error(err.message || '保存供应商标记失败'),
+    onError: (err: Error, payload) => {
+      if (!preserveDraft || payload.supplier)
+        toast.error(err.message || '保存供应商标记失败')
+    },
   })
 
   useEffect(() => {
-    if (preserveDraft && isPending)
+    if (preserveDraft && isPending && !clearTarget)
       content.current?.focus({ preventScroll: true })
-  }, [preserveDraft, isPending])
+  }, [preserveDraft, isPending, clearTarget])
+
+  useEffect(() => {
+    // 清除成功后刷新库存也会移除原标记，此时由本次请求的回调负责关闭。
+    if (!clearChanged || isPending || saving.current) return
+    clearReturn.current = idInput.current
+    setClearTarget(null)
+    toast.info('供应商标记已变更，请核对后重新确认。')
+  }, [clearChanged, isPending])
 
   if (!vm) return null
 
@@ -115,6 +131,10 @@ export function SupplierTagDialog({
     // 每次提交的回调只随当前 mutation observer 生效，环境卸载后不再关窗。
     mutate(input, {
       onSuccess: () => {
+        if (!input.supplier) {
+          clearReturn.current = returnFocusRef?.current ?? null
+          setClearTarget(null)
+        }
         setDraft({})
         setOriginal(null)
         onOpenChange(false)
@@ -228,16 +248,16 @@ export function SupplierTagDialog({
         <DialogFooter className='gap-2 sm:justify-between'>
           {existing ? (
             <Button
-              ref={clearTrigger}
               type='button'
-              variant='destructive'
+              variant={preserveDraft ? 'destructive-outline' : 'destructive'}
               size='sm'
               disabled={isPending}
-              onClick={() =>
-                preserveDraft
-                  ? setConfirmClear(true)
-                  : saveTag({ supplier: null })
-              }
+              onClick={(event) => {
+                if (!preserveDraft) return saveTag({ supplier: null })
+                clearReturn.current = event.currentTarget
+                reset()
+                setClearTarget(existing)
+              }}
             >
               清除标记
             </Button>
@@ -271,19 +291,27 @@ export function SupplierTagDialog({
       </DialogContent>
       {preserveDraft ? (
         <ConfirmDialog
-          open={confirmClear}
+          open={Boolean(clearTarget)}
           title='清除供应商标记？'
-          desc={`将移除 ${vm.name || vm.id} 的供应商标记。`}
-          returnFocusRef={clearTrigger}
-          onOpenChange={setConfirmClear}
-          disabled={!existing}
+          desc={`将移除 ${vm.name || vm.id} 的供应商标记 ${clearTarget?.supplier_id}。`}
+          returnFocusRef={clearReturn}
+          onOpenChange={(next) => {
+            if (!next && !saving.current) setClearTarget(null)
+          }}
+          isLoading={isPending}
+          disabled={!clearTarget || clearChanged}
           confirmText='确认清除'
           destructive
           handleConfirm={() => {
-            setConfirmClear(false)
-            if (existing) saveTag({ supplier: null })
+            if (clearTarget && !clearChanged) saveTag({ supplier: null })
           }}
-        />
+        >
+          {error ? (
+            <p role='alert' className='text-sm text-destructive'>
+              {error.message || '清除供应商标记失败，请重试。'}
+            </p>
+          ) : null}
+        </ConfirmDialog>
       ) : null}
     </Dialog>
   )

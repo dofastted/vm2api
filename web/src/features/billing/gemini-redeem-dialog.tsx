@@ -6,6 +6,7 @@ import {
   type FormEvent,
   type RefObject,
 } from 'react'
+import { toast } from 'sonner'
 import { api, isApiError } from '@/lib/api'
 import { isGeminiHostIssue } from '@/lib/gemini-recovery'
 import { Button } from '@/components/ui/button'
@@ -67,6 +68,7 @@ export function GeminiRedeemDialog({
   confirmDiscard = false,
   syncPending = false,
   onDirtyChange,
+  onPendingChange,
   onRedeemed,
 }: {
   mode?: 'legacy_release' | 'crag_subscription'
@@ -76,6 +78,7 @@ export function GeminiRedeemDialog({
   confirmDiscard?: boolean
   syncPending?: boolean
   onDirtyChange?: (dirty: boolean) => void
+  onPendingChange?: (pending: boolean) => void
   onRedeemed: () => void
 }) {
   const isSubscriptionMode = mode === 'crag_subscription'
@@ -104,6 +107,7 @@ export function GeminiRedeemDialog({
 
   const dirty = Boolean(code)
   useEffect(() => onDirtyChange?.(dirty), [dirty, onDirtyChange])
+  useEffect(() => () => onDirtyChange?.(false), [onDirtyChange])
   useEffect(() => {
     if (successMessage) done.current?.focus()
   }, [successMessage])
@@ -151,6 +155,9 @@ export function GeminiRedeemDialog({
     )
       return
     redeeming.current = true
+    // 提交按钮即将禁用，详情内的只读输入仍能接住焦点，失败后可直接重试。
+    if (onPendingChange) codeInput.current?.focus({ preventScroll: true })
+    onPendingChange?.(true)
     setPending(true)
     setError(null)
     setRebuildNotice(undefined)
@@ -185,8 +192,13 @@ export function GeminiRedeemDialog({
           `CRAGGemini ${result.kernel_version} 已激活。Google 账号仍需单独授权。`
         )
       }
+      // 库存移除环境时详情会卸载。此时通过全局通知交付结果，不携带兑换码。
+      if (onPendingChange && !codeInput.current)
+        toast.success('CRAGGemini 兑换成功。')
       onRedeemed()
     } catch (failure) {
+      if (onPendingChange && !codeInput.current)
+        toast.error('CRAGGemini 兑换未成功，请核对宿主订阅状态后重试。')
       const details = isApiError(failure)
         ? (failure.details as
             { recovery?: unknown; authority_request_id?: unknown } | undefined)
@@ -210,6 +222,7 @@ export function GeminiRedeemDialog({
       })
     } finally {
       redeeming.current = false
+      onPendingChange?.(false)
       setPending(false)
     }
   }

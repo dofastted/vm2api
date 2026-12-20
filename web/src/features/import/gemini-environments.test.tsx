@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react'
+import { Children, isValidElement, type ReactNode } from 'react'
 import {
   QueryClient,
   QueryClientProvider,
@@ -7,6 +7,7 @@ import {
 } from '@tanstack/react-query'
 import { Route as GeminiRoute } from '@/routes/_authenticated/vm/gemini/$id/route'
 import { renderToStaticMarkup } from 'react-dom/server'
+import { toast } from 'sonner'
 import { expect, test, vi } from 'vitest'
 import * as apiModule from '@/lib/api'
 import { ApiError } from '@/lib/api'
@@ -59,6 +60,8 @@ import { GeminiProxyPanel } from './gemini-proxy-panel'
 
 const geminiHarness = vi.hoisted(() => ({
   renderDialogs: false,
+  submitForm: undefined as
+    undefined | ((event: { preventDefault: () => void }) => void),
   hooks: null as null | { values: unknown[]; cursor: number },
   confirmDialogs: [] as Array<{
     open: boolean
@@ -71,7 +74,7 @@ const geminiHarness = vi.hoisted(() => ({
   }>,
   buttonClicks: [] as Array<{
     label: string
-    onClick?: () => void
+    onClick?: (event?: { currentTarget: HTMLElement }) => void
     disabled?: boolean
   }>,
   inputs: [] as Array<{
@@ -95,12 +98,20 @@ vi.mock('@/components/ui/dialog', async (importOriginal) => {
     ...actual,
     DialogContent: (
       props: React.ComponentProps<typeof actual.DialogContent>
-    ) =>
-      geminiHarness.renderDialogs ? (
-        <div>{props.children}</div>
-      ) : (
-        <actual.DialogContent {...props} />
-      ),
+    ) => {
+      if (!geminiHarness.renderDialogs)
+        return <actual.DialogContent {...props} />
+      Children.forEach(props.children, (child) => {
+        if (
+          isValidElement<{ onSubmit?: typeof geminiHarness.submitForm }>(
+            child
+          ) &&
+          child.type === 'form'
+        )
+          geminiHarness.submitForm = child.props.onSubmit
+      })
+      return <div>{props.children}</div>
+    },
   }
 })
 
@@ -539,12 +550,15 @@ test('VM details distinguish missing Antigravity files from OAuth host prerequis
 
 test('only Gemini detail protects a removed supplier and suspends redemption during sync', () => {
   const client = new QueryClient()
+  const patch = vi.spyOn(apiModule, 'api').mockResolvedValue({})
   const vendor = { supplier_id: 'v1', supplier_name: 'first' }
   const renderSupplier = (
     supplier: typeof vendor | null,
     preserveDraft: boolean
   ) => {
     geminiHarness.inputs.length = 0
+    geminiHarness.buttonClicks.length = 0
+    geminiHarness.confirmDialogs.length = 0
     geminiHarness.hooks!.cursor = 0
     return renderToStaticMarkup(
       <QueryClientProvider client={client}>
@@ -562,6 +576,16 @@ test('only Gemini detail protects a removed supplier and suspends redemption dur
     for (const preserve of [false, true]) {
       geminiHarness.hooks = { values: [], cursor: 0 }
       expect(renderSupplier(vendor, preserve)).toContain('保存标记')
+      if (!preserve) {
+        geminiHarness.buttonClicks.find((b) => b.label === '清除标记')!
+          .onClick!()
+        expect(geminiHarness.confirmDialogs).toHaveLength(0)
+        expect(patch).toHaveBeenCalledWith('/api/panel/vms/env/supplier', {
+          method: 'PATCH',
+          body: JSON.stringify({ supplier: null }),
+        })
+        patch.mockClear()
+      }
       expect(renderSupplier(null, preserve)).not.toContain('重新创建标记')
       renderSupplier(vendor, preserve)
       geminiHarness.inputs.find((input) => input.value === 'first')!.onChange!({
@@ -579,6 +603,29 @@ test('only Gemini detail protects a removed supplier and suspends redemption dur
         expect(removed).toContain('保存标记')
       }
     }
+    geminiHarness.hooks = { values: [], cursor: 0 }
+    renderSupplier(vendor, true)
+    geminiHarness.buttonClicks.find((b) => b.label === '清除标记')!.onClick!({
+      currentTarget: {} as HTMLElement,
+    })
+    expect(renderSupplier(vendor, true)).toContain('供应商标记 v1')
+    expect(geminiHarness.confirmDialogs[0]).toMatchObject({
+      open: true,
+      disabled: false,
+    })
+    geminiHarness.deletePending = 'env'
+    renderSupplier(vendor, true)
+    expect(geminiHarness.confirmDialogs[0]).toMatchObject({
+      open: true,
+      isLoading: true,
+    })
+    geminiHarness.deletePending = null
+    for (const changed of [null, { ...vendor, supplier_id: 'v2' }]) {
+      renderSupplier(changed, true)
+      expect(geminiHarness.confirmDialogs[0].disabled).toBe(true)
+      geminiHarness.confirmDialogs[0].handleConfirm!()
+      expect(patch).not.toHaveBeenCalled()
+    }
     geminiHarness.hooks = null
     const renderRedeem = (syncPending?: boolean) =>
       renderToStaticMarkup(
@@ -594,9 +641,70 @@ test('only Gemini detail protects a removed supplier and suspends redemption dur
     expect(pending).not.toContain('续费入口')
     expect(pending).toContain('同步完成后可继续兑换')
   } finally {
+    patch.mockRestore()
     geminiHarness.hooks = null
+    geminiHarness.deletePending = null
     geminiHarness.renderDialogs = false
     client.clear()
+  }
+})
+
+test('Gemini redemption reports pending until settlement and preserves failed input for retry', async () => {
+  const api = vi
+    .spyOn(apiModule, 'api')
+    .mockRejectedValueOnce(new Error('offline'))
+    .mockResolvedValueOnce({ active: true, slot_limit: 9 })
+  const pending = vi.fn()
+  const redeemed = vi.fn()
+  // 服务端渲染没有挂载输入节点，覆盖响应到达时弹窗已卸载的通知路径。
+  const lateFailure = vi.spyOn(toast, 'error')
+  const lateSuccess = vi.spyOn(toast, 'success')
+  geminiHarness.hooks = { values: [], cursor: 0 }
+  geminiHarness.renderDialogs = true
+  const render = () => {
+    geminiHarness.hooks!.cursor = 0
+    geminiHarness.inputs.length = 0
+    geminiHarness.submitForm = undefined
+    return renderToStaticMarkup(
+      <GeminiRedeemDialog
+        mode='crag_subscription'
+        onPendingChange={pending}
+        onRedeemed={redeemed}
+      />
+    )
+  }
+  try {
+    render()
+    geminiHarness.inputs[0].onChange!({ target: { value: 'sample' } })
+    render()
+    const submit = () => geminiHarness.submitForm!({ preventDefault: vi.fn() })
+    submit()
+    submit()
+    expect(api).toHaveBeenCalledTimes(1)
+    expect(pending.mock.calls).toEqual([[true]])
+    expect(render()).toContain('正在验签并兑换')
+    await vi.waitFor(() =>
+      expect(pending.mock.calls).toEqual([[true], [false]])
+    )
+    expect(render()).toContain('无法确认兑换结果')
+    expect(geminiHarness.inputs[0].value).toBe('sample')
+    expect(redeemed).not.toHaveBeenCalled()
+    expect(lateFailure).toHaveBeenCalledWith(
+      'CRAGGemini 兑换未成功，请核对宿主订阅状态后重试。'
+    )
+    submit()
+    expect(pending).toHaveBeenLastCalledWith(true)
+    await vi.waitFor(() => expect(redeemed).toHaveBeenCalledOnce())
+    expect(pending).toHaveBeenLastCalledWith(false)
+    expect(render()).toContain('已激活（授权额度 9')
+    expect(lateSuccess).toHaveBeenCalledWith('CRAGGemini 兑换成功。')
+  } finally {
+    geminiHarness.hooks = null
+    geminiHarness.renderDialogs = false
+    geminiHarness.submitForm = undefined
+    api.mockRestore()
+    lateFailure.mockRestore()
+    lateSuccess.mockRestore()
   }
 })
 

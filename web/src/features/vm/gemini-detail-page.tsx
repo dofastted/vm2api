@@ -327,9 +327,18 @@ function GeminiWorkspace({
   const syncTrigger = useRef<HTMLButtonElement>(null)
   const [prefsDirty, setPrefsDirty] = useState(false)
   const [redeemDirty, setRedeemDirty] = useState(false)
+  const [redeemPending, setRedeemPending] = useState(false)
   const dirty = prefsDirty || redeemDirty
+  useBlocker({
+    disabled: !redeemPending,
+    shouldBlockFn: ({ current, next }) => {
+      if (current.pathname === next.pathname) return false
+      toast.info('兑换请求正在进行，请等待结果后再离开。')
+      return true
+    },
+  })
   const leave = useBlocker({
-    disabled: !dirty,
+    disabled: !dirty || redeemPending,
     enableBeforeUnload: dirty,
     withResolver: true,
     shouldBlockFn: ({ current, next }) => current.pathname !== next.pathname,
@@ -962,6 +971,7 @@ function GeminiWorkspace({
                 <GeminiRedeemDialog
                   confirmDiscard
                   onDirtyChange={setRedeemDirty}
+                  onPendingChange={setRedeemPending}
                   syncPending={sub?.sync_pending}
                   returnFocusTo={syncTrigger}
                   mode={subscription ? 'crag_subscription' : 'legacy_release'}
