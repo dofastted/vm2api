@@ -690,6 +690,8 @@ pub(super) struct DecodedStreamTaskArgs {
     pub(super) stream_custom_tool_names: BTreeSet<String>,
     pub(super) stream_namespaced_tools: BTreeMap<String, (CompactString, String)>,
     pub(super) prev_store: Arc<PreviousResponseStore>,
+    pub(super) response_metadata: super::session_stores::ResponseMetadata,
+    pub(super) history_complete: bool,
     pub(super) base_dirs: Vec<SystemDirective>,
     pub(super) base_tools: Vec<FlatToolDef>,
     pub(super) is_auto_mode_classifier: bool,
@@ -1072,6 +1074,8 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         stream_custom_tool_names,
         stream_namespaced_tools,
         prev_store,
+        response_metadata,
+        history_complete,
         base_dirs,
         base_tools,
         is_auto_mode_classifier,
@@ -1759,7 +1763,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             );
             let full_namespaced_tools =
                 collect_response_namespaced_tools(&stream_namespaced_tools, &collected);
-            prev_store.record_turn(
+            prev_store.record_turn_with_metadata(
                 gateway_proto::wire::openai_responses::responses_wire_id(&collected.message_id),
                 base_dirs,
                 full_items,
@@ -1767,7 +1771,8 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                 full_custom_ids,
                 stream_custom_tool_names,
                 full_namespaced_tools,
-                scheduler_session_clone.as_deref().map(CompactString::from),
+                response_metadata,
+                history_complete,
             );
         }
     }

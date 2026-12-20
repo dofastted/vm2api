@@ -98,6 +98,19 @@ pub fn parse_worker_json(bytes: &[u8], status: u16) -> Value {
 }
 
 pub fn slot_account_id(vm: &Value, project_root: &Path, vm_id: &str) -> String {
+    if vm2_schedcfg::codex::is_codex_vm(vm) {
+        return [
+            "/codex/chatgpt_account_id",
+            "/codex/account_id",
+            "/org_uuid",
+        ]
+        .into_iter()
+        .filter_map(|path| vm.pointer(path)?.as_str())
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .unwrap_or(vm_id)
+        .to_owned();
+    }
     let home = project_root.join("vms").join(vm_id).join("cli-home");
     let cred = vm2_oauth::credfile::read_worker_credential_file(&home);
     cred.as_ref()
@@ -554,13 +567,16 @@ impl FileSlotData {
 
 pub(crate) fn apply_codex_samples(
     vm: &mut Value,
-    samples: [Option<scheduler_core::node_state::QuotaSample>; 2],
+    samples: [scheduler_core::node_state::CodexPanelSample; 2],
     now: f64,
 ) {
     use scheduler_proto::codex_quota::{QuotaField, SampleOrder};
     use vm2_sched_helpers::dataplane::window;
     use vm2_schedcfg::codex_quota_record::{codex_reading_fields, stored_windows};
-    if samples.iter().all(Option::is_none) {
+    if samples
+        .iter()
+        .all(|s| s.used.is_none() && s.reset.is_none())
+    {
         return;
     }
     let usage = &vm["codex"]["usage"];
@@ -600,30 +616,34 @@ pub(crate) fn apply_codex_samples(
             .get("reset_at")
             .unwrap_or(&usage["quota"][format!("reset_{key}")])
             .clone();
-        // A live sample is a passive frame: under the one merge rule it wins a same-ms tie
-        // with the stored reading, as it did on the node (#4663 review P2-4).
-        if let Some(s) = sample.filter(|s| {
-            s.sampled_ms as f64 + window::history_window_ms(key) > now
-                && s.reset_ms.is_none_or(|ms| ms as f64 > now)
-        }) {
-            let wins = |field, value: &Value| {
-                let held = stored
-                    .get(field)
-                    .and_then(|v| v.at)
-                    .or_else(|| legacy_time.filter(|_| !value.is_null()));
-                SampleOrder::PassiveFrame.accepts(Some(s.sampled_ms), held, now as u64)
+        let wins = |field, value: &Value, at: u64, pending: bool| {
+            let held = stored
+                .get(field)
+                .and_then(|v| v.at)
+                .or_else(|| legacy_time.filter(|_| !value.is_null()));
+            let order = if pending {
+                SampleOrder::PassiveFrame
+            } else {
+                SampleOrder::Timestamp
             };
-            if wins(QuotaField::WINDOWS[index], &pct) {
-                pct = json!(s.used_pct);
-                changed = true;
-            }
-            if wins(QuotaField::RESETS[index], &reset) {
-                if let Some(ms) = s.reset_ms {
-                    reset = json!(window::iso(ms as f64));
-                    changed = true;
-                } else if window::parse_reset_ms(Some(&reset)) <= now {
-                    reset = Value::Null;
-                }
+            order.accepts(Some(at), held, now as u64)
+        };
+        if let Some((ms, at)) = sample.reset
+            && ms as f64 > now
+            && wins(QuotaField::RESETS[index], &reset, at, sample.reset_pending)
+        {
+            reset = json!(window::iso(ms as f64));
+            changed = true;
+        }
+        if let Some((used, at)) = sample.used
+            && at as f64 + window::history_window_ms(key) > now
+            && sample.reset.is_none_or(|(ms, _)| ms as f64 > now)
+            && wins(QuotaField::WINDOWS[index], &pct, at, sample.used_pending)
+        {
+            pct = json!(used);
+            changed = true;
+            if window::parse_reset_ms(Some(&reset)) <= now {
+                reset = Value::Null;
             }
         }
         snapshot[format!("{role}_window_minutes")] = json!(minutes);
@@ -685,7 +705,7 @@ impl vm2_panel::handlers::slots::SlotDataSource for FileSlotData {
                     let account = vm2_schedcfg::codex::resolve_codex_account_session_key(&vm);
                     let samples = live
                         .engine
-                        .node_quota_samples(&format!("codex_vm:{id}"), &account);
+                        .codex_panel_samples(&format!("codex_vm:{id}"), &account);
                     apply_codex_samples(&mut vm, samples, now);
                 }
                 out.push(vm);
@@ -1522,7 +1542,7 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
 #[cfg(test)]
 mod quota_tests {
     use super::*;
-    use scheduler_core::node_state::QuotaSample;
+    use scheduler_core::node_state::CodexPanelSample;
     use vm2_panel::handlers::slots::{
         ListInputs,
         billing::account_windows_for_billing,
@@ -1538,20 +1558,15 @@ mod quota_tests {
                 {"id":"5h","used_percent":87}, {"id":"7d","used_percent":31,"reset_at":"2027-01-17T00:00:00Z"}
             ]}
         }});
-        let sample = QuotaSample {
-            used_pct: 1.0,
-            reset_ms: Some(now as u64 + 3600000),
-            sampled_ms: now as u64,
+        let sample = |at| CodexPanelSample {
+            used: Some((1.0, at)),
+            reset: Some((now as u64 + 3600000, at)),
+            used_pending: true,
+            reset_pending: true,
         };
         apply_codex_samples(
             &mut raw,
-            [
-                Some(sample),
-                Some(QuotaSample {
-                    sampled_ms: now as u64 - 1000,
-                    ..sample
-                }),
-            ],
+            [sample(now as u64), sample(now as u64 - 1000)],
             now,
         );
         let listed = summarize_vm(&raw, now);

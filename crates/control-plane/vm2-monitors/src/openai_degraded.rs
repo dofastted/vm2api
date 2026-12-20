@@ -1122,12 +1122,6 @@ impl OpenAiDegradedMonitor {
         };
 
         let started_at = self.now_iso();
-        let mut states = self
-            .world
-            .load_slot_states()
-            .await
-            .map_err(PluginRunError::internal)?;
-
         // Probe target slots concurrently up to `cfg.concurrency`.
         let sem = Arc::new(Semaphore::new(cfg.concurrency.max(1)));
         let mut probe_futs = Vec::with_capacity(targets.len());
@@ -1158,19 +1152,29 @@ impl OpenAiDegradedMonitor {
 
         for slot in &targets {
             let _state_guard = self.state_lock.lock().await;
-            let mut st_rec = self
-                .world
-                .get_slot_state(&slot.id)
-                .await
-                .ok()
-                .flatten()
-                .or_else(|| states.remove(&slot.id))
-                .unwrap_or_else(|| PluginSlotStateRecord {
-                    plugin_id: PLUGIN_ID.to_owned(),
-                    vm_id: slot.id.clone(),
+            let mut st_rec = match self.world.get_slot_state(&slot.id).await {
+                Ok(Some(rec)) => rec,
+                Ok(None) => PluginSlotStateRecord {
                     status: "unknown".to_owned(),
                     ..Default::default()
-                });
+                },
+                Err(e) => {
+                    tracing::warn!(
+                        vm_id = %slot.id,
+                        error = %e,
+                        "[plugin:openai-degraded] failed to read current slot state, skipping probe writeback"
+                    );
+                    error_count += 1;
+                    slot_results.push(json!({
+                        "vm_id": slot.id,
+                        "vm_name": slot.name,
+                        "email": slot.email,
+                        "result": "error",
+                        "detail": "读取最新槽位状态失败，已跳过探测回写",
+                    }));
+                    continue;
+                }
+            };
             st_rec.plugin_id = PLUGIN_ID.to_owned();
             st_rec.vm_id = slot.id.clone();
 

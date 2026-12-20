@@ -41,8 +41,9 @@ pub trait FleetOps: Send + Sync {
     fn inspect(&self, vm: &JsObject) -> Option<crate::naming::InspectInfo>;
     /// The image id the slot's container should run (`slotContainerImageMismatch`'s target).
     fn target_image_id(&self, vm: &JsObject) -> Option<String>;
-    /// The CRAG catalogue entry (`describeKernelCatalog(...).find(id === 'crag')`).
-    fn crag_entry(&self) -> Option<JsObject>;
+    /// Resolve the architecture and custom OS mode once for both cache lookup and verification.
+    fn crag_target(&self, vm: Option<&JsObject>) -> (String, bool);
+    fn crag_entry(&self, arch: &str, custom: bool) -> Option<JsObject>;
     /// `materializeSlotDataplane(project, vm, dataplane, ...)` (sync) →
     /// `{ ok, kernel_changed, code?, error?, ... }`.
     fn lay_out<'a>(&'a self, vm: &'a JsObject, dataplane: &'a str) -> BoxFut<'a, JsObject>;
@@ -668,40 +669,46 @@ pub async fn reconcile_fleet(
 ) -> JsObject {
     let want_crag = req.components.iter().any(|c| c == "crag");
     let want_tel = req.components.iter().any(|c| c == "telemetry");
-    let entry = if want_crag { ops.crag_entry() } else { None };
-    let pin = if want_crag {
-        target_pin(entry.as_ref(), &req.crag_tag)
-    } else {
-        None
-    };
-    let mismatch = pin.as_ref().is_some_and(|(k, v)| {
-        let field = if *k == "expected_tag" {
-            "release_tag"
-        } else {
-            "payload_tag"
-        };
-        entry.as_ref().and_then(|e| jstr(e, field)).as_deref() != Some(v.as_str())
-    });
-    let ready = entry.as_ref().and_then(|e| e.get("ready")) == Some(&JsValue::Bool(true));
-    let pending_pull = req.dry_run && req.pull_crag && (!ready || mismatch);
     let slots = select_targets(lifecycle, req.ids.as_deref());
     let env = &lifecycle.deps.env;
+    // A mixed fleet can have different immutable release pins for the same request.
+    let mut entries = std::collections::HashMap::new();
+    let mut pins = Vec::new();
+    let mut pending_pull = false;
     let mut items: Vec<JsObject> = slots
         .iter()
         .map(|vm| {
             let (action, reason) = if want_crag {
-                classify_crag_action(
+                let entry = entries
+                    .entry(ops.crag_target(Some(vm)))
+                    .or_insert_with_key(|(arch, custom)| ops.crag_entry(arch, *custom));
+                let pin = target_pin(entry.as_ref(), &req.crag_tag);
+                let mismatch = pin.as_ref().is_some_and(|(k, v)| {
+                    let field = if *k == "expected_tag" {
+                        "release_tag"
+                    } else {
+                        "payload_tag"
+                    };
+                    entry.as_ref().and_then(|e| jstr(e, field)).as_deref() != Some(v.as_str())
+                });
+                let ready =
+                    entry.as_ref().and_then(|e| e.get("ready")) == Some(&JsValue::Bool(true));
+                let pending = req.dry_run && req.pull_crag && (!ready || mismatch);
+                pending_pull |= pending;
+                let result = classify_crag_action(
                     vm,
                     routing,
                     entry.as_ref(),
                     pin.as_ref(),
                     mismatch,
-                    pending_pull,
+                    pending,
                     req.recreate_outdated_images,
                     &|| ops.inspect(vm),
                     &|| ops.target_image_id(vm),
                     env,
-                )
+                );
+                pins.push(pin);
+                result
             } else {
                 ("skip", "crag_component_disabled".into())
             };
@@ -743,81 +750,71 @@ pub async fn reconcile_fleet(
         })
         .collect();
     if !req.dry_run && want_crag {
-        let exec: Vec<usize> = items
-            .iter()
-            .enumerate()
-            .filter(|(_, it)| {
-                matches!(
-                    it.get("action").and_then(JsValue::as_str),
-                    Some("hot_reload" | "update_stopped" | "recreate")
-                )
-            })
-            .map(|(i, _)| i)
-            .collect();
-        if !exec.is_empty() {
-            match &pin {
-                None => {
-                    for i in exec {
+        let mut targets = Vec::new();
+        let mut submitted = Vec::new();
+        for (i, (item, pin)) in items.iter_mut().zip(pins).enumerate() {
+            if !matches!(
+                item.get("action").and_then(JsValue::as_str),
+                Some("hot_reload" | "update_stopped" | "recreate")
+            ) {
+                continue;
+            }
+            let Some((key, value)) = pin else {
+                item.set("ok", false);
+                item.set("code", "crag_package_missing");
+                item.set("error", "请先拉取 CRAG 发行包再执行更新");
+                continue;
+            };
+            let mut target = JsObject::new();
+            target.set("id", item.get("id").cloned().unwrap_or(JsValue::Null));
+            target.set("kernel", "crag");
+            target.set("update_existing", true);
+            target.set(key, value.as_str());
+            targets.push(target);
+            submitted.push(i);
+        }
+        if !targets.is_empty() {
+            let report = ops.install(&targets).await;
+            let by_id: Vec<JsObject> = report
+                .get("items")
+                .and_then(JsValue::as_array)
+                .map(|a| a.iter().filter_map(|x| x.as_object().cloned()).collect())
+                .unwrap_or_default();
+            for i in submitted {
+                let id = items[i].get("id").cloned();
+                match by_id.iter().find(|e| e.get("id") == id.as_ref()) {
+                    None => {
                         items[i].set("ok", false);
-                        items[i].set("code", "crag_package_missing");
-                        items[i].set("error", "请先拉取 CRAG 发行包再执行更新");
+                        items[i].set("code", "kernel_install_missing_result");
+                        items[i].set("error", "内核安装未返回槽位结果");
                     }
-                }
-                Some((k, v)) => {
-                    let targets: Vec<JsObject> = exec
-                        .iter()
-                        .map(|&i| {
-                            let mut t = JsObject::new();
-                            t.set("id", items[i].get("id").cloned().unwrap_or(JsValue::Null));
-                            t.set("kernel", "crag");
-                            t.set("update_existing", true);
-                            t.set(*k, v.as_str());
-                            t
-                        })
-                        .collect();
-                    let report = ops.install(&targets).await;
-                    let by_id: Vec<JsObject> = report
-                        .get("items")
-                        .and_then(JsValue::as_array)
-                        .map(|a| a.iter().filter_map(|x| x.as_object().cloned()).collect())
-                        .unwrap_or_default();
-                    for i in exec {
-                        let id = items[i].get("id").cloned();
-                        match by_id.iter().find(|e| e.get("id") == id.as_ref()) {
-                            None => {
-                                items[i].set("ok", false);
-                                items[i].set("code", "kernel_install_missing_result");
-                                items[i].set("error", "内核安装未返回槽位结果");
+                    Some(o) => {
+                        let row = &mut items[i];
+                        row.set("ok", ok_of(o));
+                        for k in ["version", "payload_tag"] {
+                            if let Some(v) = o.get(k).filter(|v| v.truthy()) {
+                                row.set(k, v.clone());
                             }
-                            Some(o) => {
-                                let row = &mut items[i];
-                                row.set("ok", ok_of(o));
-                                for k in ["version", "payload_tag"] {
-                                    if let Some(v) = o.get(k).filter(|v| v.truthy()) {
-                                        row.set(k, v.clone());
-                                    }
-                                }
-                                if let Some(v) = o.get("restarted") {
-                                    row.set("restarted", v.clone());
-                                }
-                                if o.get("rolled_back").is_some_and(JsValue::truthy) {
-                                    row.set("rolled_back", true);
-                                }
-                                if !ok_of(o) {
-                                    row.set(
-                                        "code",
-                                        jstr(o, "code")
-                                            .filter(|s| !s.is_empty())
-                                            .unwrap_or_else(|| "kernel_install_failed".into()),
-                                    );
-                                    row.set(
-                                        "error",
-                                        jstr(o, "error")
-                                            .filter(|s| !s.is_empty())
-                                            .unwrap_or_else(|| "CRAG 更新失败".into()),
-                                    );
-                                }
-                            }
+                        }
+                        if let Some(v) = o.get("restarted") {
+                            row.set("restarted", v.clone());
+                        }
+                        if o.get("rolled_back").is_some_and(JsValue::truthy) {
+                            row.set("rolled_back", true);
+                        }
+                        if !ok_of(o) {
+                            row.set(
+                                "code",
+                                jstr(o, "code")
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or_else(|| "kernel_install_failed".into()),
+                            );
+                            row.set(
+                                "error",
+                                jstr(o, "error")
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or_else(|| "CRAG 更新失败".into()),
+                            );
                         }
                     }
                 }
@@ -907,13 +904,26 @@ pub async fn reconcile_fleet(
     );
     out.set("recreate_outdated_images", req.recreate_outdated_images);
     if want_crag {
+        if entries.is_empty() {
+            let target = ops.crag_target(None);
+            let entry = ops.crag_entry(&target.0, target.1);
+            entries.insert(target, entry);
+        }
+        let ready = entries
+            .values()
+            .all(|e| e.as_ref().and_then(|v| v.get("ready")) == Some(&JsValue::Bool(true)));
         let g = |k: &str| {
-            entry
-                .as_ref()
-                .and_then(|e| e.get(k))
-                .filter(|v| v.truthy())
-                .cloned()
-                .unwrap_or(JsValue::Null)
+            let mut values = entries
+                .values()
+                .map(|e| e.as_ref().and_then(|v| jstr(v, k)));
+            let first = values.next().flatten();
+            if values.all(|v| v == first) {
+                return first
+                    .filter(|s| !s.is_empty())
+                    .map(JsValue::from)
+                    .unwrap_or(JsValue::Null);
+            }
+            JsValue::Null
         };
         let mut t = JsObject::new();
         t.set("version", g("version"));
@@ -1138,7 +1148,8 @@ impl SlotLifecycle {
     /// `refreshSyncedCragInstallation(project, id, vm)`.
     async fn refresh_crag_installation(&self, ops: &dyn FleetOps, id: &str, vm: &JsObject) {
         let manifest = ops.crag_manifest(vm);
-        let catalog = ops.crag_entry();
+        let (arch, custom) = ops.crag_target(Some(vm));
+        let catalog = ops.crag_entry(&arch, custom);
         let inst = vm
             .get("kernel_installation")
             .and_then(JsValue::as_object)

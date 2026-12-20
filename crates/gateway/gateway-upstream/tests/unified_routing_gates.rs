@@ -4253,7 +4253,7 @@ async fn codex_responses_blocks_disabled_image_generation_tool_model_and_inherit
     assert_eq!(body_snap["error"]["code"], "model_disabled");
 
     // 3. Continuation turn omitting `tools` inherits cached `image_generation` tool and is rejected.
-    runner.previous_responses().record_turn(
+    runner.previous_responses().record_turn_with_metadata(
         "resp_prev_img2",
         Vec::new(),
         Vec::new(),
@@ -4279,7 +4279,11 @@ async fn codex_responses_blocks_disabled_image_generation_tool_model_and_inherit
         Default::default(),
         Default::default(),
         Default::default(),
-        None,
+        gateway_upstream::ResponseMetadata {
+            api_key_id: key.id.clone(),
+            ..Default::default()
+        },
+        true,
     );
     let out_inherited = runner
         .execute_unified(UnifiedRequestContext {

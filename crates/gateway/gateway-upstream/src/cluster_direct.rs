@@ -7,9 +7,9 @@
 //! - Server presents a self-signed ECDSA P-256 cert (CN `kin-slot-gate`, no CA / no SAN IP).
 //!   Client verifies `lowercase_hex(sha256(peer_end_entity_der)) == cert_sha256` (constant-time)
 //!   and verifies the TLS 1.3 handshake signature before writing any token bytes.
-//! - Preface frame: `KSG1 <token> <vm_id> <kernel|worker|ping>\n` (max 512 bytes; `vm_id` = `"-"` for `ping`).
+//! - Preface frame: `KSG1 <token> <vm_id> <kernel|worker|ping|codex-continuation>\n` (max 512 bytes; `vm_id` = `"-"` for `ping`).
 //! - Reply frame: `OK\n` or `ERR <code>\n` (max 64 bytes; codes: `auth`, `bad_request`, `no_socket`).
-//! - After `OK\n` is consumed, any buffered trailing bytes belong to the spliced slot stream.
+//! - `codex-continuation` prefixes the spliced stream with the 32-byte SHA-256 of the active workspace.
 //! - Backoff: failures other than `NoSocket` trigger a 30s per-node backoff (`DIRECT_LINK_BACKOFF_MS`)
 //!   falling back to local UDS (`SocketRelay` / SSH).
 
@@ -57,6 +57,7 @@ pub const ENC_V1_PREFIX: &str = "enc:v1:";
 #[serde(rename_all = "snake_case")]
 pub enum GateSocketKind {
     Kernel,
+    CodexContinuation,
     Worker,
     Ping,
 }
@@ -65,6 +66,7 @@ impl GateSocketKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Kernel => "kernel",
+            Self::CodexContinuation => "codex-continuation",
             Self::Worker => "worker",
             Self::Ping => "ping",
         }
@@ -653,7 +655,7 @@ impl ClusterDirectDialer {
 
         let effective_vm_id = match kind {
             GateSocketKind::Ping => "-",
-            GateSocketKind::Kernel | GateSocketKind::Worker => {
+            GateSocketKind::Kernel | GateSocketKind::CodexContinuation | GateSocketKind::Worker => {
                 let trimmed_vm = vm_id.trim();
                 if !is_valid_vm_id(trimmed_vm) {
                     return Err(GateDialError::BadRequest);

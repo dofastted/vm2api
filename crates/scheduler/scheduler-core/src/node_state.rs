@@ -314,6 +314,15 @@ pub struct QuotaSample {
     pub sampled_ms: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CodexPanelSample {
+    /// (value, ingress time) for the two independently sampled fields.
+    pub used: Option<(f32, u64)>,
+    pub reset: Option<(u64, u64)>,
+    pub used_pending: bool,
+    pub reset_pending: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct NodeMutable {
     // Telemetry state (updated in-place via /nodes/telemetry without ArcSwap rebuild)
@@ -355,6 +364,7 @@ pub struct NodeMutable {
     pub quota_reading_origin: [QuotaOrigin; 5],
     /// Counter of the passive Codex frames this node applied (`QuotaOrigin::Local`).
     pub quota_passive_gen: u64,
+    pub codex_seed_pending: bool,
     pub host_memory_pressure: bool,
     pub new_sessions_blocked: bool,
     /// OpenAI Codex degraded-model restriction set by the `openai-degraded` plugin.
@@ -517,6 +527,7 @@ impl Default for NodeMutable {
             quota_future_clamps: Default::default(),
             quota_reading_origin: [QuotaOrigin::Copy; 5],
             quota_passive_gen: 0,
+            codex_seed_pending: false,
             host_memory_pressure: false,
             new_sessions_blocked: false,
             openai_degraded_restricted: false,
@@ -1794,7 +1805,25 @@ impl NodeRuntimeState {
         now_ms: u64,
         account: Option<&CompactString>,
     ) -> bool {
+        self.apply_telemetry_checked(upd, control_plane_only, source, now_ms, account, || true)
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn apply_telemetry_checked(
+        &self,
+        upd: &NodeTelemetryUpdate,
+        control_plane_only: bool,
+        source: TelemetrySource,
+        now_ms: u64,
+        account: Option<&CompactString>,
+        still_current: impl FnOnce() -> bool,
+    ) -> Option<bool> {
         let mut st = self.inner.lock();
+        // A slot can be reassigned while a response waits for this lock. Validate
+        // against the live snapshot here, before changing any admission fields.
+        if !still_current() {
+            return None;
+        }
         let official = upd.quota_official_probe == Some(true);
         let codex = upd.node_key.as_str().starts_with("codex_vm:");
         let dataplane = source == TelemetrySource::DataPlane && account.is_some();
@@ -1971,7 +2000,7 @@ impl NodeRuntimeState {
             }
         }
         st.sync_fast(&self.fast);
-        freer
+        Some(freer)
     }
 
     pub fn set_cfg_max_concurrency(&self, max_concurrency: u32) {

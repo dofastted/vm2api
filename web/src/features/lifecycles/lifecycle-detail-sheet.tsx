@@ -28,6 +28,7 @@ import {
 import {
   credentialLifecycleEventsQueryOptions,
   credentialLifecyclesQueryOptions,
+  lifecycleRefreshOptions,
 } from './queries'
 
 function eventDueAtLabel(
@@ -101,21 +102,25 @@ function EventTimelineItem({ event }: { event: CredentialLifecycleEvent }) {
 
 export function LifecycleDetailSheet({
   record,
+  tenant,
   onOpenChange,
 }: {
   record: CredentialLifecycleSummary | null
+  tenant: boolean
   onOpenChange: (open: boolean) => void
 }) {
-  const eventsQuery = useQuery(
-    credentialLifecycleEventsQueryOptions(
+  const refresh = lifecycleRefreshOptions(tenant)
+  const eventsQuery = useQuery({
+    ...credentialLifecycleEventsQueryOptions(
       record
         ? record.credential_key
           ? { credential_key: record.credential_key, limit: 50, offset: 0 }
           : { lifecycle_id: record.lifecycle_id, limit: 50, offset: 0 }
         : { limit: 50, offset: 0 },
       Boolean(record)
-    )
-  )
+    ),
+    ...refresh,
+  })
 
   const historyQuery = useQuery({
     ...credentialLifecyclesQueryOptions(
@@ -128,6 +133,7 @@ export function LifecycleDetailSheet({
           }
         : { limit: 1, offset: 0, include_summary: 0 }
     ),
+    ...refresh,
     enabled: Boolean(record?.credential_key),
   })
 

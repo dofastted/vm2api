@@ -4,6 +4,14 @@ use crate::node_state::TransientBanHold;
 use compact_str::CompactString;
 
 impl SchedulerEngine {
+    /// A failed promotion read needs one full seed on the next healthy tick,
+    /// even if the slot configuration and the telemetry diff are unchanged.
+    pub fn set_codex_seed_pending(&self, key: &str, pending: bool) -> bool {
+        self.nodes
+            .get(key)
+            .is_some_and(|rt| std::mem::replace(&mut rt.inner.lock().codex_seed_pending, pending))
+    }
+
     /// Whether `node_key` is present in the current config snapshot. Telemetry for an
     /// unknown node is dropped by the scheduler anyway; the check lets callers bail out
     /// before pushing a fact onto a node the account no longer backs.
@@ -25,6 +33,36 @@ impl SchedulerEngine {
             return [None; 2];
         }
         st.quota_samples
+    }
+
+    pub fn codex_panel_samples(
+        &self,
+        key: &str,
+        account: &str,
+    ) -> [crate::node_state::CodexPanelSample; 2] {
+        use crate::node_state::CodexPanelSample;
+        let Some(rt) = self.nodes.get(key) else {
+            return Default::default();
+        };
+        let st = rt.inner.lock();
+        if st.quota_sample_account.as_deref() != Some(account) {
+            return Default::default();
+        }
+        let resets = [st.quota_reset_5h_at_ms, st.quota_reset_7d_at_ms];
+        let used = [st.quota_util_5h_pct, st.quota_util_7d_pct];
+        let pending = |index| {
+            matches!(
+                st.quota_reading_origin[index],
+                scheduler_proto::codex_quota::QuotaOrigin::Local(_)
+            )
+        };
+        std::array::from_fn(|i| CodexPanelSample {
+            // A promotion can replace a passive reading without adding a new traffic sample.
+            used: st.quota_reading_sampled_ms[i].map(|at| (used[i], at)),
+            reset: resets[i].zip(st.quota_reading_sampled_ms[i + 3]),
+            used_pending: pending(i),
+            reset_pending: pending(i + 3),
+        })
     }
 
     /// The node's passive Codex frame counter and per-field reading origins. Read right after a
@@ -51,7 +89,7 @@ impl SchedulerEngine {
         account: &str,
         gens: [u64; 5],
         applied: [bool; 5],
-        rev: u64,
+        rev: Option<u64>,
     ) {
         use scheduler_proto::codex_quota::QuotaOrigin;
         let Some(rt) = self.nodes.get(node_key) else {
@@ -63,7 +101,7 @@ impl SchedulerEngine {
         }
         for (i, origin) in st.quota_reading_origin.iter_mut().enumerate() {
             if applied[i] && gens[i] > 0 && *origin == QuotaOrigin::Local(gens[i]) {
-                *origin = QuotaOrigin::Row(rev);
+                *origin = rev.map_or(QuotaOrigin::Copy, QuotaOrigin::Row);
             }
         }
     }

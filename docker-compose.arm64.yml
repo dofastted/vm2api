@@ -1,4 +1,4 @@
-# Experimental native ARM64 control plane; Docker slot guests remain amd64.
+# Native ARM64 control plane and local CRAG Docker guests.
 # docker compose -f docker-compose.yml -f docker-compose.arm64.yml up -d --build
 services:
   postgres:
@@ -18,7 +18,6 @@ services:
       dockerfile: deploy/Dockerfile.arm64-control
     environment:
       HOST: ${VM2API_BIND_HOST:-127.0.0.1}
-      DOCKER_DEFAULT_PLATFORM: linux/amd64
       KIN_CLUSTER_WORKER_BIN: /opt/vm2api/cluster-bin-amd64/kin-worker
       KIN_CLUSTER_EGRESS_BIN: /opt/vm2api/cluster-bin-amd64/kin-egress
       KIN_CLUSTER_GATE_BIN: /opt/vm2api/cluster-bin-amd64/kin-slot-gate

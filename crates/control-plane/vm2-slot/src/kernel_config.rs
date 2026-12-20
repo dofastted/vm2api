@@ -746,6 +746,23 @@ fn is_package_pointer(value: &str, arch: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b) || b == b'-')
 }
 
+pub fn slot_crag_arch(vm: &JsValue, env: &SlotEnv, process_arch: &str) -> &'static str {
+    let arch_raw = first_truthy([
+        get(vm.get("runtime"), "arch"),
+        vm.get("node_arch"),
+        vm.get("arch"),
+    ])
+    .map(|v| js_trim(&v.to_js_string()).to_lowercase())
+    .unwrap_or_default();
+    let remote = vm.get("node_id").is_some_and(JsValue::truthy) || crate::kind::is_kvm_runtime(vm);
+    vm2_core::crag_target::slot_arch(
+        process_arch,
+        env.get_or_empty("DOCKER_DEFAULT_PLATFORM"),
+        &arch_raw,
+        remote,
+    )
+}
+
 /// `activeCragManifestForSlot(projectRoot, vm, homeDir)`. `process_arch` is
 /// Node's `process.arch` of the control plane (`arm64` / `x64`).
 pub fn active_crag_manifest_for_slot(
@@ -774,46 +791,27 @@ pub fn active_crag_manifest_for_slot(
         dirs.push(env_root);
     }
     if !project_root.is_empty() {
-        let arch_raw = first_truthy([
-            get(vm.get("runtime"), "arch"),
-            vm.get("node_arch"),
-            vm.get("arch"),
-        ])
-        .map(|v| js_trim(&v.to_js_string()).to_lowercase())
-        .unwrap_or_default();
-        let arch = match arch_raw.as_str() {
-            "arm64" | "aarch64" => "arm64",
-            "x64" | "x86_64" | "amd64" => "amd64",
-            _ if process_arch == "arm64" => "arm64",
-            _ => "amd64",
-        };
+        let arch = slot_crag_arch(vm, env, process_arch);
         let base = jspath::join(&[project_root, "share", "crag", "kernels", "v2"]);
-        let candidates: &[&str] = if arch == "amd64" {
-            &["amd64"]
-        } else {
-            &["arm64", "amd64"]
-        };
-        for cand in candidates {
-            let ptr = jspath::join(&[&base, &format!("current-{cand}.json")]);
-            if let Ok(st) = fs::symlink_metadata(&ptr) {
-                if st.is_file() && st.len() <= 4096 {
-                    if let Some(pkg) = fs::read_to_string(&ptr)
-                        .ok()
-                        .and_then(|t| jsjson::parse(&t).ok())
-                        .and_then(|v| {
-                            v.get("package")
-                                .and_then(JsValue::as_str)
-                                .map(str::to_string)
-                        })
-                    {
-                        if is_package_pointer(&pkg, cand) {
-                            dirs.push(jspath::join(&[&base, &pkg]));
-                        }
+        let ptr = jspath::join(&[&base, &format!("current-{arch}.json")]);
+        if let Ok(st) = fs::symlink_metadata(&ptr) {
+            if st.is_file() && st.len() <= 4096 {
+                if let Some(pkg) = fs::read_to_string(&ptr)
+                    .ok()
+                    .and_then(|t| jsjson::parse(&t).ok())
+                    .and_then(|v| {
+                        v.get("package")
+                            .and_then(JsValue::as_str)
+                            .map(str::to_string)
+                    })
+                {
+                    if is_package_pointer(&pkg, arch) {
+                        dirs.push(jspath::join(&[&base, &pkg]));
                     }
                 }
             }
-            dirs.push(jspath::join(&[&base, cand]));
         }
+        dirs.push(jspath::join(&[&base, arch]));
     }
     for dir in dirs {
         if let Some(m) = read_manifest_json_from_dir(&dir) {
@@ -923,7 +921,7 @@ fn shared_claude_guest_path(version: &str, store_guest_dir: &str) -> String {
     }
 }
 
-fn read_shared_store_claude_version(project_root: &str, env: &SlotEnv) -> String {
+fn read_shared_store_claude_version(project_root: &str, env: &SlotEnv, vm: &JsValue) -> String {
     let explicit = env.trimmed("KIN_SHARED_STORE_DIR");
     let root = if !explicit.is_empty() {
         jspath::resolve("/", &[&explicit])
@@ -931,6 +929,11 @@ fn read_shared_store_claude_version(project_root: &str, env: &SlotEnv) -> String
         jspath::resolve("/", &[project_root, "store"])
     } else {
         return String::new();
+    };
+    let root = if crate::kind::is_kvm_runtime(vm) {
+        root
+    } else {
+        vm2_core::crag_target::store_dir(root, slot_crag_arch(vm, env, std::env::consts::ARCH))
     };
     let Ok(target) = fs::read_link(jspath::join(&[&root, "claude", "current"])) else {
         return String::new();
@@ -1025,7 +1028,7 @@ pub fn resolve_slot_claude(
     let from_manifest = resolve_manifest_claude_path(manifest_v.as_ref());
     let custom_os = !baked && is_custom_os_slot(vm, mode, env);
     let store_version = if custom_os {
-        read_shared_store_claude_version("", env)
+        read_shared_store_claude_version("", env, vm)
     } else {
         String::new()
     };

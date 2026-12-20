@@ -6,7 +6,6 @@ import os from 'node:os'
 import path from 'node:path'
 import {
   acquireVersionLock,
-  INITIAL_CLAUDE_VERSION,
   inspectElfAndGlibc,
   pruneUnusedVersions,
   releaseVersionLock,
@@ -186,7 +185,7 @@ unixTest(
     const bin321 = path.join(tmp, 'src-2.1.321')
     const bytes321 = makeSyntheticElf({ tag: 'claude-2.1.321', glibcSymbols: ['GLIBC_2.26'] })
     fs.writeFileSync(bin321, bytes321)
-    const signed321 = makeSignedLightManifest({ version: INITIAL_CLAUDE_VERSION, bytes: bytes321, keys })
+    const signed321 = makeSignedLightManifest({ version: '2.1.321', bytes: bytes321, keys })
     const seeded = seedInitialClaudeVersion({
       storeRoot,
       sourceBinaryPath: bin321,

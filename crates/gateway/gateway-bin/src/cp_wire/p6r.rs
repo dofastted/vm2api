@@ -40,6 +40,9 @@ use vm2_sched_helpers::dataplane::{quota_oauth, window};
 use vm2_slot::jscompat_local::json::{JsObject, JsValue};
 use vm2_slot::json_bridge::{from_serde, to_serde};
 use vm2_store::flushers::QuotaFlusher;
+use vm2_store::repos::credential_lifecycles::LifecycleScope;
+
+mod lifecycle;
 
 // ----------------------------------------------------------------------------- small helpers
 
@@ -3692,10 +3695,21 @@ impl SlotOpsRuntime for P6Runtime {
             .ok_or_else(monitors_not_ready)?
             .test_schedule_sync(body)
     }
-    async fn lifecycles(&self, filters: &Value, with_summary: bool) -> Option<Value> {
+    async fn lifecycle_slots(&self, owner: &str) -> Option<(Vec<String>, Vec<String>)> {
+        lifecycle::owned_slots(&self.store, &self.slots.vm_store, owner, |id| {
+            self.gemini_panel.get()?.env_owner_of(id)
+        })
+        .await
+    }
+    async fn lifecycles(
+        &self,
+        filters: &Value,
+        scope: &LifecycleScope,
+        with_summary: bool,
+    ) -> Option<Value> {
         let f = crate::cp_wire::panelwb::with_name_search(&self.store, filters).await;
         let repo = self.store.credential_lifecycles();
-        let (items, total) = repo.list(&f).await.ok()?;
+        let (items, total) = repo.list(&f, scope).await.ok()?;
         let mut rows: Vec<Value> = items
             .iter()
             .filter_map(|l| serde_json::to_value(l).ok())
@@ -3707,7 +3721,7 @@ impl SlotOpsRuntime for P6Runtime {
         let items = crate::cp_wire::panelwb::lifecycle_rows(&self.store, rows, true).await;
         let mut out = json!({ "items": items, "total": total });
         if with_summary {
-            if let Ok(sum) = repo.summarize(&f).await {
+            if let Ok(sum) = repo.summarize(&f, scope).await {
                 out["summary"] = sum;
             }
         }
@@ -3717,12 +3731,12 @@ impl SlotOpsRuntime for P6Runtime {
         let st = self.store.clone();
         block(async move { crate::cp_wire::panelwb::usage_history(&st).await }).flatten()
     }
-    async fn lifecycle_events(&self, filters: &Value) -> Option<Value> {
+    async fn lifecycle_events(&self, filters: &Value, scope: &LifecycleScope) -> Option<Value> {
         let f = crate::cp_wire::panelwb::with_name_search(&self.store, filters).await;
         let (items, total, by_type) = self
             .store
             .credential_lifecycles()
-            .query_events(&f)
+            .query_events(&f, scope)
             .await
             .ok()?;
         let rows: Vec<Value> = items

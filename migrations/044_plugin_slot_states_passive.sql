@@ -1,4 +1,4 @@
--- 043_plugin_slot_states_passive.sql
+-- 044_plugin_slot_states_passive.sql
 -- Additive-only PG18 migration adding passive real-time degradation observation
 -- metadata and manual-recovery restriction state to `plugin_slot_states`.
 
