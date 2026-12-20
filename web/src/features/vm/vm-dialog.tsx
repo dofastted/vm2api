@@ -1,6 +1,7 @@
 import {
   Suspense,
   useCallback,
+  useContext,
   useLayoutEffect,
   useRef,
   useState,
@@ -21,6 +22,7 @@ import {
 import { SlotIdentity } from '@/components/platform-chip'
 import { keepFocusOnDisable, restoreDialogFocus } from './dialog-focus'
 import { useSessionPanel } from './use-session-panel'
+import { VmWritesContext } from './vm-confirm-dialog'
 import { VmDialogContext } from './vm-dialog-actions'
 
 export type VmDialogProps = {
@@ -45,6 +47,7 @@ export function VmDialog({
   keepAlive,
   blocked,
   wide,
+  expanded,
 }: Omit<VmDialogProps, 'vm'> &
   (
     { vm: Vm; description?: never } | { vm?: undefined; description: ReactNode }
@@ -58,9 +61,12 @@ export function VmDialog({
     keepAlive?: boolean
     blocked?: boolean
     wide?: boolean
+    expanded?: boolean
   }) {
   const [actions, setActions] = useState<HTMLDivElement | null>(null)
-  const [pending, setPending] = useState(false)
+  const [submitting, setPending] = useState(false)
+  const writes = useContext(VmWritesContext)
+  const pending = submitting || Boolean(vm && writes.includes(vm.id))
   const content = useRef<HTMLDivElement>(null)
   const close = useRef<HTMLButtonElement>(null)
   const attachContent = useCallback((dialog: HTMLDivElement | null) => {
@@ -122,7 +128,7 @@ export function VmDialog({
           onEscapeKeyDown={onEscapeKeyDown}
           className={cn(
             'flex flex-col gap-0 overflow-hidden p-0 text-sm wrap-anywhere outline-none',
-            wide ? 'sm:max-w-2xl' : 'sm:max-w-xl'
+            expanded ? 'sm:max-w-4xl' : wide ? 'sm:max-w-2xl' : 'sm:max-w-xl'
           )}
           onClick={(event) => event.stopPropagation()}
           onKeyDown={(event) => {
@@ -163,7 +169,7 @@ export function VmDialog({
           >
             {keepAlive ? session.outlet : body}
           </div>
-          <DialogFooter className='shrink-0 flex-row flex-wrap items-center justify-end border-t p-4 pb-[max(1rem,env(safe-area-inset-bottom))] sm:px-6'>
+          <DialogFooter className='max-h-[40dvh] shrink-0 flex-row flex-wrap items-center justify-end overflow-y-auto border-t p-4 pb-[max(1rem,env(safe-area-inset-bottom))] sm:px-6'>
             <Button
               ref={close}
               variant='outline'

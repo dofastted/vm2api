@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
 import { RefreshCw, RotateCcw } from 'lucide-react'
@@ -6,7 +6,6 @@ import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
-import { ConfirmDialog } from '@/components/confirm-dialog'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import {
   describeCodexCredits,
@@ -16,6 +15,7 @@ import {
 } from '@/features/vm/openai-credits'
 import { vmQueryOptions, vmsListQueryOptions } from '@/features/vm/queries'
 import { useVmPerms } from '@/features/vm/vm-perms'
+import { VmConfirmDialog } from './vm-confirm-dialog'
 
 function creditStatusTone(statusKey: CodexCreditsStatusKey): string {
   switch (statusKey) {
@@ -30,9 +30,8 @@ function creditStatusTone(statusKey: CodexCreditsStatusKey): string {
   }
 }
 
-function useOpenaiQuotaActions(vm: Vm) {
+export function useOpenaiQuotaActions(vm: Vm) {
   const qc = useQueryClient()
-  const [confirm, setConfirm] = useState(false)
   const resetCredits = vm.reset_credits
   const available = Math.max(0, Number(resetCredits?.available_count) || 0)
   const expiry = resetCredits?.credits?.[0]?.expires_at
@@ -45,7 +44,12 @@ function useOpenaiQuotaActions(vm: Vm) {
     ])
   }
 
-  const queryQuota = useMutation({
+  const submitting = useRef(false)
+  const refresh = useMutation({
+    onSettled: () => {
+      submitting.current = false
+    },
+    meta: { vmWrite: vm.id },
     mutationFn: () =>
       api<OpenaiQuotaPayload>(
         `/api/panel/vms/${encodeURIComponent(vm.id)}/openai-quota/refresh`,
@@ -55,10 +59,12 @@ function useOpenaiQuotaActions(vm: Vm) {
       await refreshAll()
       toast.success(formatOpenaiQuotaRefreshToast(data))
     },
-    onError: (error: Error) => toast.error(error.message),
+    onError: (error: Error) =>
+      toast.error(`${vm.id} 刷新额度失败：${error.message}`),
   })
 
-  const resetQuota = useMutation({
+  const reset = useMutation({
+    meta: { vmWrite: vm.id },
     mutationFn: () =>
       api<OpenaiQuotaPayload>(
         `/api/panel/vms/${encodeURIComponent(vm.id)}/openai-quota/reset`,
@@ -68,14 +74,42 @@ function useOpenaiQuotaActions(vm: Vm) {
       setConfirm(false)
       await refreshAll()
       if (data?.warning === 'reset_credit_cache_refresh_failed') {
-        toast.warning('重置券已消费，但回读额度失败，请再点刷新')
+        toast.warning(`${vm.id} 重置券已消费，但回读额度失败，请再点刷新`)
         return
       }
-      toast.success('已使用一张重置券')
+      toast.success(`${vm.id} 已使用一张重置券`)
     },
-    onError: (error: Error) => toast.error(error.message),
+    onSettled: () => {
+      submitting.current = false
+    },
+    onError: (error: Error) =>
+      toast.error(`${vm.id} 使用重置券失败：${error.message}`),
   })
 
+  const submit = (mutation: typeof refresh) => () => {
+    if (submitting.current || mutation.isPending) return
+    submitting.current = true
+    mutation.mutate()
+  }
+  const queryQuota = { ...refresh, mutate: submit(refresh) }
+  const resetQuota = { ...reset, mutate: submit(reset) }
+  const version = JSON.stringify([
+    vm.id,
+    vm.account_uuid,
+    vm.email,
+    vm.credential_lifecycle?.credential_key,
+    resetCredits,
+  ])
+  const [target, setTarget] = useState<string | null>(null)
+  const confirm =
+    target !== null && (target === version || resetQuota.isPending)
+  const setConfirm = (open: boolean) => setTarget(open ? version : null)
+  useEffect(() => {
+    if (target && !confirm) {
+      setTarget(null)
+      toast.warning('重置券已变化，请重新确认。')
+    }
+  }, [target, confirm])
   return {
     available,
     confirm,
@@ -163,7 +197,10 @@ export function OpenaiQuotaActions({
             {creditView.agoText ? `（${creditView.agoText}）` : ''}
           </span>
           <span className='tabular-nums'>
-            重置券 {resetCredits ? `${available} 张` : '未查询'}
+            重置券{' '}
+            {resetCredits?.available_count != null
+              ? `${available} 张`
+              : '未查询'}
           </span>
         </div>
       ) : null}
@@ -193,7 +230,7 @@ export function OpenaiQuotaActions({
           </Button>
           <Button
             size='sm'
-            variant={compact ? 'ghost' : 'destructive'}
+            variant='destructive-outline'
             disabled={busy || available < 1}
             title={
               available < 1
@@ -207,22 +244,31 @@ export function OpenaiQuotaActions({
                 ? 'h-6 gap-1 px-1.5 text-[11px] text-muted-foreground disabled:text-muted-foreground/50'
                 : undefined
             }
-            onClick={() => setConfirm(true)}
+            onClick={() => {
+              resetQuota.reset()
+              setConfirm(true)
+            }}
           >
             <RotateCcw
               className={cn('size-3', resetQuota.isPending && 'animate-spin')}
             />
             {resetQuota.isPending ? '使用中' : '使用重置券'}
           </Button>
-          <ConfirmDialog
-            open={confirm}
+          <VmConfirmDialog
+            vm={vm}
+            error={resetQuota.error}
+
+            open={confirm && canUse}
             onOpenChange={setConfirm}
-            title='使用一张重置券'
+            title={`使用一张重置券`}
             desc={`将消费 1 / ${available} 张上游重置券，不可退回。`}
             confirmText='确认使用'
             destructive
             isLoading={resetQuota.isPending}
-            handleConfirm={() => resetQuota.mutate()}
+            disabled={!available || !canUse}
+            handleConfirm={() => {
+              if (confirm && available && canUse) resetQuota.mutate()
+            }}
           />
         </div>
       ) : null}

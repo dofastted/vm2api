@@ -1638,6 +1638,66 @@ describe('VM destructive action confirmations', () => {
     vi.doUnmock('@/lib/api')
   })
 
+  it('keeps a submitted VM write in the cache and reports the receipt after unmount', async () => {
+    const h = await setupStatefulQueryHarness()
+    const { useVmWrite } = await import('./use-vm-write')
+    let finish!: (value: { vm: { id: string } }) => void
+    const request = vi.fn(
+      () =>
+        new Promise<{ vm: { id: string } }>((resolve) => {
+          finish = resolve
+        })
+    )
+    function Host() {
+      const write = useVmWrite('source', '分配给租户', { mutationFn: request })
+      return <button onClick={() => write.mutate()}>分配</button>
+    }
+    const button = h.render(Host, {}) as ReactElement<{ onClick: () => void }>
+    button.props.onClick()
+    button.props.onClick()
+    await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(1))
+    h.unmount()
+    const filters = {
+      predicate: (m: { meta?: Record<string, unknown> }) =>
+        m.meta?.vmWrite === 'source',
+    }
+    expect(h.client.isMutating(filters)).toBe(1)
+    finish({ vm: { id: 'receipt' } })
+    await vi.waitFor(() => expect(h.client.isMutating(filters)).toBe(0))
+    expect(h.toastMock.success).toHaveBeenCalledWith(
+      '槽位 receipt · 分配给租户成功。'
+    )
+  })
+
+  it('invalidates an open confirmation even when the original value later returns', async () => {
+    const h = await setupStatefulQueryHarness()
+    const { useBoundConfirm } = await import('./use-vm-write')
+    function Host({ proxy }: { proxy: string }) {
+      const [open, setOpen] = useBoundConfirm(['vm-01', proxy])
+      return (
+        <button aria-expanded={open} onClick={() => setOpen(true)}>
+          解绑
+        </button>
+      )
+    }
+    const render = (proxy: string) =>
+      (
+        h.render(Host, { proxy }) as ReactElement<{
+          onClick: () => void
+          'aria-expanded': boolean
+        }>
+      ).props
+    try {
+      render('a').onClick()
+      expect(render('a')['aria-expanded']).toBe(true)
+      expect(render('b')['aria-expanded']).toBe(false)
+      expect(render('a')['aria-expanded']).toBe(false)
+      expect(h.toastMock.warning).toHaveBeenCalledTimes(1)
+    } finally {
+      h.unmount()
+    }
+  })
+
   it('prevents duplicate PATCH calls when ClearManualExpiry ConfirmDialog confirm fires twice rapidly and allows retry after error', async () => {
     const h = await setupStatefulQueryHarness()
     const { SubscriptionExpiryDialog } =

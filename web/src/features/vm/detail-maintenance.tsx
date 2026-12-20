@@ -1,5 +1,6 @@
-import { useState, type ReactNode } from 'react'
+import { useRef, useState, type ReactNode } from 'react'
 import type { Vm, VmKernelSnapshot, VmProxySnap } from '@/types/panel-vm'
+import { X } from 'lucide-react'
 import {
   isCodexVm,
   isHostRuntimeVm,
@@ -8,24 +9,19 @@ import {
 } from '@/lib/vm-kind'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog'
 import { Separator } from '@/components/ui/separator'
 import { ChoiceTiles } from '@/components/choice-tiles'
-import { ConfirmDialog } from '@/components/confirm-dialog'
 import { Field } from '@/features/vm/detail-section-primitives'
 import { VmEngineEditor } from '@/features/vm/engine-editor'
 import { VmEnvironmentCard } from '@/features/vm/environment-card'
 import { VmPersonaEditor } from '@/features/vm/persona-editor'
 import { VmPhysicalFeaturesCard } from '@/features/vm/physical-features-card'
 import { RuntimeChip } from '@/features/vm/runtime-chip'
-import { VmMemoryBlock } from '@/features/vm/vm-memory-block'
+import { useBoundConfirm } from './use-vm-write'
+import { VmConfirmDialog } from './vm-confirm-dialog'
+import type { VmDialog as Shell } from './vm-dialog'
+import { VmDialogActions } from './vm-dialog-actions'
+import { VmMemoryBlockInner } from './vm-memory-editor'
 
 export function KernelRepairChoices({
   remote,
@@ -44,13 +40,8 @@ export function KernelRepairChoices({
 }) {
   return (
     <>
-      <DialogHeader>
-        <DialogTitle>重装 kernel</DialogTitle>
-      </DialogHeader>
       {remote ? (
-        <DialogDescription>
-          更新 kernel；不会清空家目录或重建身份。
-        </DialogDescription>
+        <p>更新 kernel；不会清空家目录或重建身份。</p>
       ) : (
         <ChoiceTiles
           label='更新方式'
@@ -71,8 +62,9 @@ export function KernelRepairChoices({
           ]}
         />
       )}
-      <DialogFooter>
+      <VmDialogActions pending={busy}>
         <Button variant='outline' disabled={busy} onClick={onCancel}>
+          <X />
           取消
         </Button>
         <Button
@@ -86,12 +78,12 @@ export function KernelRepairChoices({
           onClick={() => onConfirm(remote ? 'keep' : kernelMode)}
         >
           {remote
-            ? '确认'
+            ? '更新 kernel'
             : kernelMode === 'keep'
               ? '保留原数据重建'
               : '重建新特征'}
         </Button>
-      </DialogFooter>
+      </VmDialogActions>
     </>
   )
 }
@@ -111,6 +103,7 @@ export type VmOpsProps = {
 }
 
 type VmMaintenanceProps = VmOpsProps & {
+  VmDialog: typeof Shell
   active: boolean
   node: ReactNode
 }
@@ -121,10 +114,9 @@ export function VmOpsContent(
     shell?: ReactNode
   }
 ) {
-  const [kernelOpen, setKernelOpen] = useState(false)
+  const kernelTrigger = useRef<HTMLButtonElement>(null)
   const [kernelMode, setKernelMode] = useState<'keep' | 'traits'>('keep')
-  const [confirmKernelTraits, setConfirmKernelTraits] = useState(false)
-  const [migrateOpen, setMigrateOpen] = useState(false)
+
   const {
     vm,
     proxy,
@@ -144,9 +136,24 @@ export function VmOpsContent(
   const remote = isRemoteVm(vm)
   const migrating = busy('/migrate-host')
   const repairingKernel = busy('/wrap-cli/repair')
-  const stopIfBusy = (e: Event) => {
-    if (repairingKernel) e.preventDefault()
-  }
+  const identity = [
+    vm.id,
+    vm.runtime_type,
+    vm.node_id,
+    vm.runtime?.container,
+    vm.resolved_dataplane,
+    vm.status,
+  ]
+  const { VmDialog } = props
+  const [kernelOpen, setKernelOpen] = useBoundConfirm(identity, repairingKernel)
+  const [confirmKernelTraits, setConfirmKernelTraits] = useBoundConfirm(
+    [identity, kernelMode, remote],
+    repairingKernel
+  )
+  const [migrateOpen, setMigrateOpen] = useBoundConfirm(
+    [identity, legacyContainerCodex],
+    migrating
+  )
   const runThen = (p: Promise<boolean> | void, onOk: () => void) =>
     void Promise.resolve(p).then((ok) => ok !== false && onOk())
   const runKernelRepair = (mode: 'keep' | 'traits') =>
@@ -161,13 +168,13 @@ export function VmOpsContent(
         <VmEngineEditor id={vm.id} vm={vm} kernel={props.kernel} />
       ) : null}
       {legacyContainerCodex ? (
-        <Card className='border-amber-500/40 bg-amber-500/5'>
+        <Card className='border-[var(--status-warn)]'>
           <CardHeader className='flex flex-row flex-wrap items-center justify-between gap-2 space-y-0 pb-2'>
             <CardTitle className='text-sm'>宿主机迁移</CardTitle>
             <Button
               type='button'
               size='sm'
-              variant='outline'
+              variant='destructive-outline'
               className='h-7 text-xs'
               loading={migrating}
               onClick={() => setMigrateOpen(true)}
@@ -319,6 +326,7 @@ export function VmOpsContent(
               size='sm'
               variant='outline'
               loading={busy('/wrap-cli/repair')}
+              ref={kernelTrigger}
               onClick={() => setKernelOpen(true)}
             >
               重装 kernel
@@ -336,30 +344,34 @@ export function VmOpsContent(
           删除此实例
         </Button>
       </div>
-      <Dialog
-        open={kernelOpen}
-        onOpenChange={(o) => (o || !repairingKernel) && setKernelOpen(o)}
+      <VmDialog
+        vm={vm}
+        title='重装 kernel'
+        open={kernelOpen && !gpt}
+        onOpenChange={setKernelOpen}
+        returnFocusRef={kernelTrigger}
       >
-        <DialogContent
-          onEscapeKeyDown={stopIfBusy}
-          onPointerDownOutside={stopIfBusy}
-        >
-          <KernelRepairChoices
-            remote={remote}
-            kernelMode={kernelMode}
-            setKernelMode={setKernelMode}
-            busy={repairingKernel}
-            onCancel={() => setKernelOpen(false)}
-            onConfirm={(mode) =>
-              mode === 'traits'
-                ? setConfirmKernelTraits(true)
-                : void runKernelRepair('keep')
-            }
-          />
-        </DialogContent>
-      </Dialog>
-      <ConfirmDialog
-        open={confirmKernelTraits}
+        <KernelRepairChoices
+          remote={remote}
+          kernelMode={kernelMode}
+          setKernelMode={setKernelMode}
+          busy={repairingKernel}
+          onCancel={() => setKernelOpen(false)}
+          onConfirm={(mode) =>
+            mode === 'traits'
+              ? setConfirmKernelTraits(true)
+              : void runKernelRepair('keep')
+          }
+        />
+      </VmDialog>
+      <VmConfirmDialog
+        vm={vm}
+        open={
+          confirmKernelTraits &&
+          !remote &&
+          kernelOpen &&
+          kernelMode === 'traits'
+        }
         onOpenChange={setConfirmKernelTraits}
         title='重建新特征？'
         desc={`清空 ${vm.id} 家目录与凭证并重抽身份。`}
@@ -368,8 +380,9 @@ export function VmOpsContent(
         isLoading={repairingKernel}
         handleConfirm={() => void runKernelRepair('traits')}
       />
-      <ConfirmDialog
-        open={migrateOpen}
+      <VmConfirmDialog
+        vm={vm}
+        open={migrateOpen && legacyContainerCodex}
         onOpenChange={setMigrateOpen}
         title='确认迁移至宿主机并清理空壳容器？'
         desc={`把 ${vm.name || vm.id} 切为宿主机 Rust 内核并清理原 ${vm.runtime_type === 'kvm' ? 'KVM' : 'Docker'} 容器；凭证、代理与统计保留。`}
@@ -388,7 +401,7 @@ export default function VmMaintenance(props: VmMaintenanceProps) {
   return (
     <div className='space-y-3'>
       <VmOpsContent {...props} />
-      <VmMemoryBlock vm={vm} />
+      <VmMemoryBlockInner vm={vm} VmDialog={props.VmDialog} />
       {isCodexVm(vm) ? null : <VmPersonaEditor id={vm.id} vm={vm} />}
     </div>
   )

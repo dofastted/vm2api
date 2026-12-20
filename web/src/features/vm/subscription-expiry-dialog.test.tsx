@@ -114,7 +114,11 @@ describe('SubscriptionExpiryDialog', () => {
     }
 
     let refIndex = 0
-    const renderStep = (props: { vm: Vm | null; open: boolean }) => {
+    const renderStep = (props: {
+      vm: Vm | null
+      open: boolean
+      preserveDraft?: boolean
+    }) => {
       pendingEffects = []
       refIndex = 0
       SubscriptionExpiryDialog({
@@ -182,5 +186,31 @@ describe('SubscriptionExpiryDialog', () => {
       (el) => el.props?.id === 'vm-subscription-expiry-date'
     )
     expect(input?.props.value).toBe('2026-12-20')
+
+    const retained = { vm: vm1, open: true, preserveDraft: true }
+    tree = renderStep(retained)
+    const field = () =>
+      findElement(tree, (el) => el.props?.id === 'vm-subscription-expiry-date')
+    ;(field()?.props.onChange as (e: { target: { value: string } }) => void)({
+      target: { value: '2028-05-12' },
+    })
+    renderStep({ ...retained, open: false })
+    tree = renderStep({
+      ...retained,
+      vm: {
+        ...vm1,
+        subscription_expires_at: null,
+        subscription_expires_source: null,
+      },
+    })
+    expect(field()?.props.value).toBe('2028-05-12')
+    expect(
+      findElement(tree, (el) => el.props?.children === '重新设置到期日期')
+    ).not.toBeNull()
+    tree = renderStep({
+      ...retained,
+      vm: { ...vm1, account_uuid: 'next-account' },
+    })
+    expect(field()?.props.value).toBe('2026-12-20')
   })
 })

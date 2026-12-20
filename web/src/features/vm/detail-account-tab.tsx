@@ -410,6 +410,7 @@ export function VmAccountTab(props: VmAccountTabProps) {
       <AllowedModelsCard vm={vm} enabled={active} />
       {perms.admin ? (
         <SubscriptionExpiryDialog
+          preserveDraft
           vm={vm}
           open={subDialogOpen}
           onOpenChange={setSubDialogOpen}

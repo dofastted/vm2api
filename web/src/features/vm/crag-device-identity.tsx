@@ -24,17 +24,23 @@ const validHostOrUuid = (value: string) => {
 }
 
 export function CragDeviceIdentity({
+  slotDialog,
+  error,
+  onStart,
   status,
   busy,
   onUnbind,
   onClaim,
   onMigrateHost,
 }: {
+  slotDialog?: boolean
+  error?: string
+  onStart?: () => void
   status?: CragHostStatus
   busy: boolean
-  onUnbind: () => void
-  onClaim: (orderId: string) => void
-  onMigrateHost?: (fromHostId: string, proof: string) => void
+  onUnbind: () => void | Promise<boolean>
+  onClaim: (orderId: string) => void | Promise<boolean>
+  onMigrateHost?: (fromHostId: string, proof: string) => void | Promise<boolean>
 }) {
   const [confirming, setConfirming] = useState(false)
   const [claiming, setClaiming] = useState(false)
@@ -48,7 +54,23 @@ export function CragDeviceIdentity({
   const [copiedHost, setCopiedHost] = useState(false)
   const uuid = status?.device_uuid
   const hostId = status?.host_id
+  function clear() {
+    setOrderId('')
+    setFromHostId('')
+    setMigrateProof('')
+    setMigrateMode(onMigrateHost ? 'host' : 'order')
+  }
   if (!uuid && !hostId) return null
+  const targetInfo = slotDialog && (
+    <>
+      <p>本机 {hostId || uuid}</p>
+      {error && (
+        <p role='alert' className='text-destructive'>
+          {error}
+        </p>
+      )}
+    </>
+  )
   const retirable = status?.state === 'active' || status?.state === 'expired'
   const trimmedOrder = orderId.trim()
   const trimmedHost = fromHostId.trim()
@@ -109,10 +131,8 @@ export function CragDeviceIdentity({
         variant='ghost'
         disabled={busy}
         onClick={() => {
-          setOrderId('')
-          setFromHostId('')
-          setMigrateProof('')
-          setMigrateMode(onMigrateHost ? 'host' : 'order')
+          onStart?.()
+          if (!slotDialog) clear()
           setClaiming(true)
         }}
       >
@@ -121,16 +141,20 @@ export function CragDeviceIdentity({
       {retirable ? (
         <Button
           type='button'
-          variant='ghost'
-          className='text-destructive'
+          variant='destructive-outline'
           disabled={busy}
-          onClick={() => setConfirming(true)}
+          onClick={() => {
+            onStart?.()
+            setConfirming(true)
+          }}
         >
           注销本机订阅
         </Button>
       ) : null}
       <ConfirmDialog
         open={claiming}
+        destructive={slotDialog}
+        className='wrap-anywhere'
         onOpenChange={(open) => {
           if (!open && !busy) setClaiming(false)
         }}
@@ -139,23 +163,29 @@ export function CragDeviceIdentity({
         confirmText='迁移到本机'
         disabled={!canSubmitMigration}
         title='从其他设备迁移订阅'
-        handleConfirm={() => {
-          if (!canSubmitMigration) return
-          setClaiming(false)
-          if (useHostMode && onMigrateHost) {
-            onMigrateHost(trimmedHost, trimmedProof)
-          } else {
-            onClaim(trimmedOrder)
+        handleConfirm={async () => {
+          if (!canSubmitMigration || busy) return
+          if (!slotDialog) setClaiming(false)
+          const result =
+            useHostMode && onMigrateHost
+              ? onMigrateHost(trimmedHost, trimmedProof)
+              : onClaim(trimmedOrder)
+          if (slotDialog && (await result)) {
+            setClaiming(false)
+            clear()
           }
         }}
         desc={
           <div className='space-y-2 text-sm'>
+            {targetInfo}
             {onMigrateHost ? (
               <div className='flex flex-wrap gap-2'>
                 <Button
                   type='button'
                   size='sm'
-                  variant={useHostMode ? 'default' : 'outline'}
+                  variant='outline'
+                  aria-pressed={useHostMode}
+                  disabled={busy}
                   onClick={() => setMigrateMode('host')}
                 >
                   按原宿主机 ID 整机迁移
@@ -163,7 +193,9 @@ export function CragDeviceIdentity({
                 <Button
                   type='button'
                   size='sm'
-                  variant={!useHostMode ? 'default' : 'outline'}
+                  variant='outline'
+                  aria-pressed={!useHostMode}
+                  disabled={busy}
                   onClick={() => setMigrateMode('order')}
                 >
                   按单个订单号迁入
@@ -199,6 +231,7 @@ export function CragDeviceIdentity({
         {useHostMode ? (
           <div className='space-y-2'>
             <Input
+              disabled={busy}
               value={fromHostId}
               onChange={(event) => setFromHostId(event.target.value)}
               placeholder='原宿主机 ID（64 位十六进制）或设备 UUID'
@@ -207,6 +240,7 @@ export function CragDeviceIdentity({
               aria-label='原宿主机 ID'
             />
             <Input
+              disabled={busy}
               value={migrateProof}
               onChange={(event) => setMigrateProof(event.target.value)}
               placeholder='归属验证：原宿主机任一订单号或 CRAGR1 兑换码'
@@ -217,6 +251,7 @@ export function CragDeviceIdentity({
           </div>
         ) : (
           <Input
+            disabled={busy}
             value={orderId}
             onChange={(event) => setOrderId(event.target.value)}
             placeholder='订单号，例如 3f8a1c2e-...'
@@ -227,19 +262,22 @@ export function CragDeviceIdentity({
         )}
       </ConfirmDialog>
       <ConfirmDialog
-        open={confirming}
+        open={confirming && retirable}
+        className='wrap-anywhere'
         onOpenChange={setConfirming}
         title='注销本机订阅？'
         destructive
         isLoading={busy}
         cancelBtnText='取消'
         confirmText='注销'
-        handleConfirm={() => {
-          setConfirming(false)
-          onUnbind()
+        handleConfirm={async () => {
+          if (!retirable || busy) return
+          if (!slotDialog) setConfirming(false)
+          if (await onUnbind()) setConfirming(false)
         }}
         desc={
           <div className='space-y-2 text-sm'>
+            {targetInfo}
             <p>
               本机的订阅会从授权服务移除，已绑定的槽位随之失效。每张还在有效期内
               的兑换券会带着<strong>剩余时长</strong>被释放 —— 在新机器上用

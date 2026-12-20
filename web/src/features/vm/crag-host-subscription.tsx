@@ -1,7 +1,9 @@
-import { useId, useState } from 'react'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useId, useState, useRef, useEffect } from 'react'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { toast } from 'sonner'
 import { api, isApiError } from '@/lib/api'
 import { Button } from '@/components/ui/button'
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import { CragDeviceIdentity } from './crag-device-identity'
 import { CragQuotaGrants } from './crag-quota-grants'
 import { CragRuntimeCounts } from './crag-runtime-counts'
@@ -20,33 +22,61 @@ import {
 
 const root = '/api/panel/crag-subscription'
 
-export function CragHostSubscription({ vmId }: { vmId: string }) {
+const operations = {
+  bind: '绑定本槽',
+  recover: '继续同步',
+  unbind: '注销本机订阅',
+  'claim-by-order': '按订单迁入',
+  'rebuild-identity': '重建设备标识',
+  migrate: '整机迁移',
+}
+type Action = keyof typeof operations
+export function CragHostSubscription({
+  vmId,
+  slotDialog = false,
+}: {
+  vmId: string
+  slotDialog?: boolean
+}) {
   const id = useId()
   const qc = useQueryClient()
   const options = cragHostStatusQueryOptions()
   const host = useQuery(options)
-  const [working, setWorking] = useState(false)
+  const lock = useRef(false)
+  const [rebuild, setRebuild] = useState<string | null>(null)
   const [notice, setNotice] = useState<{ text: string; error?: boolean }>()
   const status = host.data
   const pending = status?.state === 'sync_pending'
-  const busy = host.isFetching || working
-
-  async function perform(
-    action:
-      | 'bind'
-      | 'recover'
-      | 'unbind'
-      | 'claim-by-order'
-      | 'rebuild-identity'
-      | 'migrate',
-    payload?: Record<string, unknown>
-  ) {
-    if (busy) return
-    setWorking(true)
-    setNotice(undefined)
-    try {
+  const identity = JSON.stringify([
+    status?.host_id,
+    status?.device_uuid,
+    status?.credential_recovery,
+    status?.state,
+    status?.expires_at,
+  ])
+  const [resultHost, setResultHost] = useState<string>()
+  const report = (
+    action: Action,
+    success: boolean,
+    hostId = status?.host_id
+  ) => {
+    if (slotDialog)
+      toast[success ? 'success' : 'error'](
+        `${hostId || vmId} · ${operations[action]}${success ? '成功' : '失败'}（槽位 ${vmId}）`
+      )
+  }
+  const mutation = useMutation({
+    meta: { vmWrite: slotDialog ? vmId : undefined },
+    gcTime: 0,
+    mutationFn: async ({
+      action,
+      payload,
+    }: {
+      action: Action
+      payload?: Record<string, unknown>
+    }) => {
       if (action === 'bind') {
-        await api<{ seat: number }>(
+        const result = await api<{ seat: number; host_id?: string }>(
           `/api/panel/vms/${encodeURIComponent(vmId)}/crag-license/bind`,
           {
             method: 'POST',
@@ -56,6 +86,7 @@ export function CragHostSubscription({ vmId }: { vmId: string }) {
         setNotice({
           text: '本槽已绑定，开始运行调度后计入使用中的槽位。如内核尚未加载授权，请重启本槽。',
         })
+        return result.host_id ?? status?.host_id
       } else if (action === 'migrate') {
         const result = await api<{
           migrated_vouchers: number
@@ -69,6 +100,7 @@ export function CragHostSubscription({ vmId }: { vmId: string }) {
         setNotice({
           text: `已完成整机迁移：已迁入 ${result.migrated_vouchers} 张兑换券与 ${result.migrated_orders} 笔历史订单，原宿主机已自动解绑。`,
         })
+        return result.status?.host_id
       } else {
         const next = await api<
           CragHostStatus & { released?: { released_codes?: string[] } }
@@ -96,8 +128,17 @@ export function CragHostSubscription({ vmId }: { vmId: string }) {
             text: '已为本机重建设备标识。请重新提交原兑换码或通过「从其他设备迁移」输入原订单号恢复订阅。',
           })
         }
+        return next.host_id
       }
-    } catch (error) {
+    },
+    onSuccess: (hostId, { action }) => {
+      setRebuild(null)
+      setResultHost(hostId ?? status?.host_id)
+      report(action, true, hostId)
+    },
+    onError: (error, { action }) => {
+      setResultHost(status?.host_id)
+      report(action, false)
       setNotice({
         text:
           (isApiError(error) &&
@@ -110,7 +151,8 @@ export function CragHostSubscription({ vmId }: { vmId: string }) {
           '无法确认订阅操作，请检查连接后重试。',
         error: true,
       })
-    } finally {
+    },
+    onSettled: async () => {
       await Promise.all([
         qc.invalidateQueries({ queryKey: options.queryKey }),
         qc.invalidateQueries({
@@ -120,7 +162,25 @@ export function CragHostSubscription({ vmId }: { vmId: string }) {
           queryKey: vmCragLicenseQueryOptions(vmId).queryKey,
         }),
       ])
-      setWorking(false)
+    },
+  })
+  const busy = host.isFetching || mutation.isPending
+  useEffect(() => {
+    if (rebuild && rebuild !== identity && !busy) setRebuild(null)
+  }, [rebuild, identity, busy])
+  async function perform(action: Action, payload?: Record<string, unknown>) {
+    if (busy || lock.current) return false
+    lock.current = true
+    setNotice(undefined)
+    setResultHost(undefined)
+    try {
+      await mutation.mutateAsync({ action, payload })
+      return true
+    } catch {
+      // 具体错误由 mutation 的 onError 映射并显示。
+      return false
+    } finally {
+      lock.current = false
     }
   }
 
@@ -136,7 +196,7 @@ export function CragHostSubscription({ vmId }: { vmId: string }) {
         </h4>
         <Button
           type='button'
-          variant='ghost'
+          variant='outline'
           disabled={busy}
           onClick={() =>
             pending ? void perform('recover') : void host.refetch()
@@ -156,10 +216,14 @@ export function CragHostSubscription({ vmId }: { vmId: string }) {
           status.credential_recovery === 'not_activated' ? (
             <Button
               type='button'
-              variant='outline'
+              variant='destructive-outline'
               size='sm'
               disabled={busy}
-              onClick={() => void perform('rebuild-identity')}
+              onClick={() =>
+                slotDialog
+                  ? setRebuild(identity)
+                  : void perform('rebuild-identity')
+              }
             >
               重建设备标识
             </Button>
@@ -171,7 +235,7 @@ export function CragHostSubscription({ vmId }: { vmId: string }) {
           读取失败。请刷新订阅后重试。
         </p>
       ) : null}
-      {notice ? (
+      {notice && (!resultHost || resultHost === status?.host_id) ? (
         <p
           role={notice.error ? 'alert' : 'status'}
           className={notice.error ? 'text-sm text-destructive' : 'text-sm'}
@@ -185,15 +249,33 @@ export function CragHostSubscription({ vmId }: { vmId: string }) {
           : '切换到 CRAG 内核不占槽位。只有绑定订阅且正在运行调度的 CRAG 槽计入使用中的槽位；本机与集群的 Docker、KVM 槽共用同一份充值可用槽位，用满后继续充值即可。绑定不会自动启动或重启槽位。'}
       </p>
       <CragQuotaGrants status={host.isError ? undefined : status} />
+      {slotDialog && (
+        <ConfirmDialog
+          open={rebuild !== null && rebuild === identity}
+          onOpenChange={() => setRebuild(null)}
+          title='重建设备标识？'
+          desc={`将重建宿主 ${status?.host_id || status?.device_uuid || vmId} 的设备标识，之后需要重新提交兑换码或恢复订阅。`}
+          destructive
+          confirmText='重建标识'
+          isLoading={mutation.isPending}
+          handleConfirm={() => {
+            if (rebuild === identity) void perform('rebuild-identity')
+          }}
+        >
+          {notice?.error && <p role='alert'>{notice.text}</p>}
+        </ConfirmDialog>
+      )}
       <CragDeviceIdentity
+        key={slotDialog ? identity : undefined}
+        slotDialog={slotDialog}
+        error={notice?.error ? notice.text : undefined}
+        onStart={() => setNotice(undefined)}
         status={host.isError ? undefined : status}
         busy={busy}
-        onUnbind={() => void perform('unbind')}
-        onClaim={(orderId) =>
-          void perform('claim-by-order', { order_id: orderId })
-        }
+        onUnbind={() => perform('unbind')}
+        onClaim={(orderId) => perform('claim-by-order', { order_id: orderId })}
         onMigrateHost={(fromHostId, proof) =>
-          void perform('migrate', { from_host_id: fromHostId, proof })
+          perform('migrate', { from_host_id: fromHostId, proof })
         }
       />
       {status?.state === 'active' ? (
