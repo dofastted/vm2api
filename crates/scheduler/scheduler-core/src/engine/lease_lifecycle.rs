@@ -846,7 +846,7 @@ impl SchedulerEngine {
                 );
             } else if let Some(mut stick) = self.session_sticks.get_mut(&lease.session_key)
                 && stick.root_session_id.as_ref() == Some(&root.session_id)
-                && stick.stand_in_node.as_ref().unwrap_or(&stick.pinned_node) == &lease.node_key
+                && stick.stand_in_node.as_ref().unwrap_or(&stick.pinned_node) == lease.node_key
             {
                 stick.expires_at_ms = expires;
                 stick.last_seen_ms = now;
@@ -871,7 +871,7 @@ impl SchedulerEngine {
             if retain && lease.committed && pool.is_some_and(|p| p.session_sticky_enabled) {
                 if let Some(mut stick) = self.session_sticks.get_mut(&lease.session_key)
                     && stick.is_primary
-                    && stick.stand_in_node.as_ref().unwrap_or(&stick.pinned_node) == &lease.node_key
+                    && stick.stand_in_node.as_ref().unwrap_or(&stick.pinned_node) == lease.node_key
                     && let Some(pool) = pool
                 {
                     stick.idle_since_ms = Some(now);
