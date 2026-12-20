@@ -141,6 +141,7 @@ async fn run_gateway(
         &cfg,
         Arc::clone(&engine),
         Some(Arc::clone(&handover)),
+        route_ownership.any_rust_mounted(),
     )
     .await
     {

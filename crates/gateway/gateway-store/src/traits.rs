@@ -274,6 +274,10 @@ pub trait RiskDataStore: Send + Sync {
         Ok(false)
     }
 
+    async fn trip_chunk_guard(&self, _turn_sha256: &str) -> Result<(), StoreError> {
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn remember_chunk_guard(
         &self,

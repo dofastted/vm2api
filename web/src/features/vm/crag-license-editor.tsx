@@ -142,6 +142,7 @@ export function CragLicenseSummary({
 }
 
 export function CragLicenseEditor({
+  slotDialog,
   vmId,
   data,
   loading,
@@ -149,6 +150,7 @@ export function CragLicenseEditor({
   onRefresh,
   onClose,
 }: {
+  slotDialog?: boolean
   vmId: string
   data?: CragLicenseResponse
   loading: boolean
@@ -217,7 +219,7 @@ export function CragLicenseEditor({
           {statusMessage}
         </p>
       ) : null}
-      <CragHostSubscription vmId={vmId} />
+      <CragHostSubscription slotDialog={slotDialog} vmId={vmId} />
       {data?.machine_code ? (
         <section
           className='min-w-0 space-y-2 border-t pt-4'

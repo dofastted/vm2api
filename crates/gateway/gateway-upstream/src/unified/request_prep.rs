@@ -2689,8 +2689,7 @@ pub(crate) fn vm_accepts_caller_cwd(
     }
 }
 
-/// True when this slot is a CRAG kernel advertising `request_cache_ttl_none` in record or live
-/// scheduler runtime capabilities (safe to dispatch `cache_ttl: "none"`; #4129).
+/// Gate `cache_ttl: "none"` on the running worker, falling back to the record before telemetry.
 pub(crate) fn vm_supports_request_cache_ttl_none(
     engine: &SchedulerEngine,
     vm: &gateway_store::VmRuntimeRecord,
@@ -2726,8 +2725,7 @@ pub(crate) fn vm_supports_count_tokens_prompt_spec(
     }
 }
 
-/// True when this slot is a CRAG kernel advertising `caller_cwd_memory_align_v1` in record or
-/// live scheduler runtime capabilities.
+/// Skip legacy memory aliases only when the running worker supports caller CWD alignment.
 pub(crate) fn vm_supports_caller_cwd_memory_align(
     engine: &SchedulerEngine,
     vm: &gateway_store::VmRuntimeRecord,

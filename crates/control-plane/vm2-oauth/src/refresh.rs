@@ -606,6 +606,12 @@ impl LockedCtx {
                 "credential".into(),
                 revocation::credential_summary(&merged, (self.clock)() as f64),
             );
+        } else if body.get("grant_rejected") == Some(&Value::Bool(true)) {
+            mapped.insert("grant_rejected".into(), Value::Bool(true));
+            mapped.insert(
+                "error".into(),
+                json!({"code": "oauth_revoked", "message": "OAuth refresh grant was rejected"}),
+            );
         } else if let Some(e) = body.get("error") {
             mapped.insert("error".into(), e.clone());
         }
@@ -957,6 +963,7 @@ impl RefreshCoordinator {
             revocation::public_credential_refresh_result(&slot.vm_id, &result.mapped, opts.force);
         if result.ok() {
             let home = slot.home_dir.clone();
+            let refreshed = truthy(result.mapped.get("refreshed"));
             // rev69 SLOTS-1: `persistOauthToVm` records `auto_close_cancelled` through
             // `activeLifecycleTracker` when it clears a pending auto-close
             // (oauth-credentials.mjs:1376-1398); the tracker calls it returns go to `lifecycle`
@@ -972,7 +979,7 @@ impl RefreshCoordinator {
                                 vm,
                                 &cred,
                                 &crate::import::PersistOptions {
-                                    accept_live_grant: true,
+                                    accept_live_grant: refreshed,
                                     machine_profile: profile_hook,
                                     ..Default::default()
                                 },

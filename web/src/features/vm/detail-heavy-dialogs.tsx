@@ -1,4 +1,4 @@
-import { lazy, Suspense, type RefObject } from 'react'
+import { lazy, Suspense, useState, type RefObject } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import type {
   Vm,
@@ -8,18 +8,12 @@ import type {
 } from '@/types/panel-vm'
 import { isRemoteVm } from '@/lib/vm-kind'
 import { Button } from '@/components/ui/button'
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog'
 import { vmCragLicenseQueryOptions } from '@/features/vm/queries'
 import { isActiveVmPointer } from './active-vm'
-import { restoreDialogFocus } from './dialog-focus'
 import { NodeChip } from './node-chip'
 import { useSessionPanel } from './use-session-panel'
+import { VmDialog } from './vm-dialog'
+import { VmDialogPending } from './vm-dialog-actions'
 import { shellBindings } from './vm-shell-bindings'
 
 const CragLicenseEditor = lazy(() =>
@@ -40,66 +34,6 @@ const VmShellCard = lazy(() =>
 
 export type VmHeavyModalKind = 'ops' | 'seed' | 'license' | 'desktop' | 'shell'
 
-function HeavyModalShell({
-  open,
-  onOpenChange,
-  title,
-  description,
-  returnFocusRef,
-  keepAlive = false,
-  children,
-}: {
-  open: boolean
-  onOpenChange: (open: boolean) => void
-  title: string
-  description: string
-  returnFocusRef?: RefObject<HTMLElement | null>
-  keepAlive?: boolean
-  children: React.ReactNode
-}) {
-  const content = (
-    <Suspense
-      fallback={
-        <p
-          role='status'
-          className='py-6 text-center text-sm text-muted-foreground'
-        >
-          正在加载{title}…
-        </p>
-      }
-    >
-      {children}
-    </Suspense>
-  )
-  const session = useSessionPanel(content)
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent
-        className='flex max-h-[88vh] flex-col gap-3 sm:max-w-3xl'
-        onEscapeKeyDown={(event) => {
-          // Radix 在捕获阶段关闭弹窗。保留传播，让 xterm 自己处理 Esc。
-          if (
-            event.target instanceof HTMLTextAreaElement &&
-            event.target.closest('[data-shell-connected]')
-          ) {
-            event.preventDefault()
-          }
-        }}
-        onCloseAutoFocus={restoreDialogFocus(returnFocusRef)}
-      >
-        <DialogHeader>
-          <DialogTitle>{title}</DialogTitle>
-          <DialogDescription>{description}</DialogDescription>
-        </DialogHeader>
-        <div className='-me-3 min-h-0 flex-1 overflow-y-auto pe-3 pb-1'>
-          {keepAlive ? session.outlet : content}
-        </div>
-      </DialogContent>
-      {keepAlive && session.panel}
-    </Dialog>
-  )
-}
-
 function LicenseDialogBody({ vm, onClose }: { vm: Vm; onClose: () => void }) {
   const licenseQuery = useQuery({
     ...vmCragLicenseQueryOptions(vm.id),
@@ -107,6 +41,7 @@ function LicenseDialogBody({ vm, onClose }: { vm: Vm; onClose: () => void }) {
   })
   return (
     <CragLicenseEditor
+      slotDialog
       vmId={vm.id}
       data={licenseQuery.data}
       loading={licenseQuery.isFetching}
@@ -133,6 +68,7 @@ export function DetailHeavyDialogs(props: {
   seedUploadError?: string | null
   onSaveSeed: (next: Record<string, unknown>) => Promise<unknown>
   savingSeed: boolean
+  savingOps: boolean
   savingTimezone: boolean
   onTimezoneSave: (timezone: string) => void
   onTimezoneFollowProxy: () => void
@@ -173,10 +109,15 @@ export function DetailHeavyDialogs(props: {
   } = props
 
   const remote = isRemoteVm(vm)
+  const [desktopPending, setDesktopPending] = useState(false)
   const desktop = useSessionPanel(
     desktopSupported ? (
       <Suspense fallback={<p role='status'>正在加载浏览器桌面…</p>}>
-        <VmDesktopCard vm={vm} active={modal === 'desktop'} />
+        <VmDesktopCard
+          vm={vm}
+          active={modal === 'desktop'}
+          onPendingChange={setDesktopPending}
+        />
       </Suspense>
     ) : null
   )
@@ -197,15 +138,18 @@ export function DetailHeavyDialogs(props: {
 
   return (
     <>
-      <HeavyModalShell
+      <VmDialog
+        vm={vm}
+        expanded
         open={modal === 'ops'}
         keepAlive
         onOpenChange={(open) => !open && onClose()}
         title='运行维护'
-        description={`${vm.name || vm.id} · 容器/宿主机、内核、硬件特征与环境时区`}
         returnFocusRef={returnFocusRef}
       >
+        <VmDialogPending pending={props.savingOps || savingTimezone} />
         <VmMaintenance
+          VmDialog={VmDialog}
           vm={vm}
           kernel={kernel}
           proxy={proxy}
@@ -219,18 +163,21 @@ export function DetailHeavyDialogs(props: {
           onReset={onReset}
           onDelete={onDelete}
         />
-      </HeavyModalShell>
+      </VmDialog>
 
-      <HeavyModalShell
+      <VmDialog
+        vm={vm}
+        expanded
         open={modal === 'seed'}
         keepAlive
         onOpenChange={(open) => !open && onClose()}
         title='初始化配置'
-        description={`${vm.name || vm.id} · 种子策略、时区与遥测设置`}
         returnFocusRef={returnFocusRef}
       >
+        <VmDialogPending pending={savingSeed} />
         {seed ? (
           <SeedPolicyCard
+            vmId={vm.id}
             key={vm.id}
             seed={seed}
             slot={seedSlot}
@@ -251,13 +198,15 @@ export function DetailHeavyDialogs(props: {
             {seedError ? '种子策略读取失败' : '读取种子策略…'}
           </p>
         )}
-      </HeavyModalShell>
+      </VmDialog>
 
-      <HeavyModalShell
+      <VmDialog
+        vm={vm}
+        expanded
+        keepAlive
         open={modal === 'license'}
         onOpenChange={(open) => !open && onClose()}
         title='管理宿主订阅'
-        description={`${vm.name || vm.id} · CRAG 设备授权与宿主订阅`}
         returnFocusRef={returnFocusRef}
       >
         {vm.node_platform === 'darwin' ? (
@@ -267,13 +216,14 @@ export function DetailHeavyDialogs(props: {
         ) : (
           <LicenseDialogBody vm={vm} onClose={onClose} />
         )}
-      </HeavyModalShell>
+      </VmDialog>
 
-      <HeavyModalShell
+      <VmDialog
+        vm={vm}
+        expanded
         open={modal === 'desktop'}
         onOpenChange={(open) => !open && onClose()}
         title='浏览器桌面'
-        description={`${vm.name || vm.id} · 共享出口的远程浏览器`}
         returnFocusRef={returnFocusRef}
       >
         {onSwitchToReauth ? (
@@ -287,20 +237,29 @@ export function DetailHeavyDialogs(props: {
             返回重新授权
           </Button>
         ) : null}
+        <VmDialogPending pending={desktopPending} />
         {desktop.outlet}
-      </HeavyModalShell>
+      </VmDialog>
       {desktop.panel}
 
-      <HeavyModalShell
+      <VmDialog
+        vm={vm}
+        expanded
         open={modal === 'shell'}
         keepAlive
         onOpenChange={(open) => !open && onClose()}
-        title='槽位终端'
-        description={`${vm.name || vm.id} · ${remote ? '远端容器' : '容器'}命令行与快捷指令`}
+        title={remote ? '远端槽位终端' : '槽位终端'}
+        onEscapeKeyDown={(event) => {
+          if (
+            event.target instanceof HTMLTextAreaElement &&
+            event.target.closest('[data-shell-connected]')
+          )
+            event.preventDefault()
+        }}
         returnFocusRef={returnFocusRef}
       >
         <VmShellCard {...shellBindings} vm={vm} onChanged={onRefresh} />
-      </HeavyModalShell>
+      </VmDialog>
     </>
   )
 }

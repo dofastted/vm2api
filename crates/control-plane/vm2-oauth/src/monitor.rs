@@ -131,7 +131,7 @@ pub fn vm_has_proxy_path(vm: &Value, ipv6_enabled: bool) -> bool {
         || (truthy(js::get(proxy, "host")) && truthy(js::get(proxy, "port")))
 }
 
-fn has_refresh_presence(claude: Option<&Value>) -> bool {
+pub(crate) fn has_refresh_presence(claude: Option<&Value>) -> bool {
     truthy(or(&[
         js::get(claude, "has_refresh"),
         js::get(claude, "refresh_token"),
@@ -205,27 +205,40 @@ pub fn should_force_refresh(vm: &Value) -> bool {
     !matches!((probe_at, refreshed_at), (Some(p), Some(r)) if p < r)
 }
 
+// Legacy usage parks can auto-close before the normal early refresh window.
+fn needs_grant_verification(vm: &Value) -> bool {
+    let park = vm.get("unschedulable");
+    or(&[js::get(park, "reason"), vm.get("schedule_disabled_reason")])
+        == Some(&json!("oauth_revoked"))
+        && !truthy(js::get(js::get(park, "detail"), "grant_rejected"))
+}
+
 /// `needsScheduledRefresh`: due 15 minutes ahead so the host always beats the in-slot CLI's 5-minute refresh.
 pub fn needs_scheduled_refresh(vm: &Value, now_ms: f64, skew_ms: f64) -> bool {
     let errors = [
         vm.get("refresh_error"),
         js::get(vm.get("claude"), "refresh_error"),
     ];
+    let legacy_park = needs_grant_verification(vm);
     for code in errors.into_iter().flatten().filter(|c| truthy(Some(c))) {
+        if legacy_park && code == "oauth_revoked" {
+            continue;
+        }
         if revocation::classify_credential_refresh(&json!({ "error": { "code": code } }))
             != "retryable"
         {
             return false;
         }
     }
-    revocation::needs_refresh(
-        or(&[
-            vm.get("expires_at"),
-            js::get(vm.get("claude"), "expires_at"),
-        ]),
-        now_ms,
-        skew_ms,
-    )
+    legacy_park
+        || revocation::needs_refresh(
+            or(&[
+                vm.get("expires_at"),
+                js::get(vm.get("claude"), "expires_at"),
+            ]),
+            now_ms,
+            skew_ms,
+        )
 }
 
 /// `isUpgradeParked`.
@@ -375,7 +388,7 @@ impl RefreshMonitor {
             tasks.push(tokio::spawn(async move {
                 let _permit = permit_src.acquire_owned().await;
                 // Node's monitor leaves the worker at its 45 s default (config.timeout_ms is not passed down).
-                let opts = EnsureOptions { skew_ms: PROACTIVE_REFRESH_SKEW_MS, ..Default::default() };
+                let opts = EnsureOptions { force: needs_grant_verification(&vm), skew_ms: PROACTIVE_REFRESH_SKEW_MS, ..Default::default() };
                 let schedulable = vm.get("schedulable") != Some(&json!(false));
                 // Only bounds the wait: the refresh itself runs detached and always finishes (see ensure()).
                 let result = tokio::time::timeout(

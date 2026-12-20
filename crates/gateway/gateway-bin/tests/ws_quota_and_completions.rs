@@ -534,11 +534,11 @@ async fn seed_minimal_pg(pool: &PgPool, raw_api_key: &str, quota_usd: f64) {
             include_str!("../../../../migrations/034_credential_health_states.sql"),
             include_str!("../../../../migrations/047_codex_penalty_grant.sql"),
             include_str!("../../../../migrations/048_codex_health_grant.sql"),
-            include_str!("../../../../migrations/049_scheduler_session_seats.sql"),
-            include_str!("../../../../migrations/050_scheduler_sticky_callers.sql"),
-            include_str!("../../../../migrations/051_scheduler_stand_in.sql"),
-            include_str!("../../../../migrations/052_scheduler_seat_retirement.sql"),
-            include_str!("../../../../migrations/053_scheduler_seat_generations.sql"),
+            include_str!("../../../../migrations/050_scheduler_session_seats.sql"),
+            include_str!("../../../../migrations/051_scheduler_sticky_callers.sql"),
+            include_str!("../../../../migrations/052_scheduler_stand_in.sql"),
+            include_str!("../../../../migrations/053_scheduler_seat_retirement.sql"),
+            include_str!("../../../../migrations/054_scheduler_seat_generations.sql"),
         ))
         .await
         .unwrap();

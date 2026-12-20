@@ -193,7 +193,7 @@ impl SchedulerPersistenceStore {
         {
             Ok(rows) => rows,
             Err(e) if is_pg_missing_table(&e) => {
-                // Quota-only and pre-049 stores have no scoped seats. A partial
+                // Quota-only and pre-050 stores have no scoped seats. A partial
                 // seat migration, however, cannot safely restore bindings.
                 let legacy: bool = client
                     .query_one(

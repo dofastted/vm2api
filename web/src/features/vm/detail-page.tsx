@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, useEffect, useMemo, useRef, useState } from 'react'
 import {
   useMutation,
   useMutationState,
@@ -7,8 +7,6 @@ import {
 } from '@tanstack/react-query'
 import { Link, useNavigate, useParams } from '@tanstack/react-router'
 import type {
-  ActiveUsageQueryResult,
-  ActiveUsageRetainedWindow,
   Vm,
   VmKernelSnapshot,
   VmProxySnap,
@@ -84,13 +82,6 @@ import {
 import { useNow } from '@/hooks/use-now'
 import { Button } from '@/components/ui/button'
 import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog'
-import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
@@ -130,10 +121,7 @@ import {
 } from '@/features/proxies/proxy-sort'
 import { proxiesQueryOptions } from '@/features/proxies/queries'
 import { usersQueryOptions } from '@/features/users/queries'
-import {
-  describeActiveUsageOutcome,
-  formatQuotaRatioPct,
-} from '@/features/vm/active-usage-model'
+import { formatQuotaRatioPct } from '@/features/vm/active-usage-model'
 import { ActiveVmBadge } from '@/features/vm/active-vm-badge'
 import { AllowedModelsCard } from '@/features/vm/allowed-models-card'
 import { AuthSchemeEditor } from '@/features/vm/auth-scheme-editor'
@@ -173,6 +161,7 @@ import { probeOutcome, type ProbeCheck } from '@/features/vm/probe-status'
 import { proxyHealthOf } from '@/features/vm/proxy-health'
 import {
   vmQueryOptions,
+  useSlotAccount,
   vmSeedQueryOptions,
   vmSeedUploadLogQueryOptions,
   vmsListQueryOptions,
@@ -186,14 +175,17 @@ import { resolveOwnerUsername, vmOriginLabel } from '@/features/vm/vm-owner'
 import { pickBindTarget, useVmPerms } from '@/features/vm/vm-perms'
 import { vmWindows } from '@/features/vm/vm-rack-model'
 import { VmSchedulingBlock } from '@/features/vm/vm-scheduling'
-import { restoreDialogFocus } from './dialog-focus'
+import { useActiveUsage } from './use-active-usage'
+import { useVmWrite, useBoundConfirm } from './use-vm-write'
 import {
   batchActionPermissions,
   canRecoverVm,
   supportsVmTerminal,
 } from './vm-action-permissions'
-import { VmConfirmDialog } from './vm-confirm-dialog'
+import { vmConfirmClass, VmConfirmDialog } from './vm-confirm-dialog'
 import { VmDeleteDialog } from './vm-delete-dialog'
+import { VmDialog } from './vm-dialog'
+import { VmWriteGuard } from './vm-write-guard'
 
 const StatsBody = lazy(() =>
   import('@/features/vm/vm-stats-dialog').then((m) => ({
@@ -242,6 +234,7 @@ function postVm<T = unknown>(id: string, path: string, body?: unknown) {
 }
 
 type VmJob = {
+  modal?: VmDetailModalKind | null
   key: string
   run: () => Promise<unknown>
   done?: (data: unknown) => void
@@ -282,16 +275,12 @@ export function VmDetailBody({
   const [seedDebug, setSeedDebug] = useState(false)
   const [bindId, setBindId] = useState('')
   const [confirmDel, setConfirmDel] = useState(false)
-  const [confirmReset, setConfirmReset] = useState(false)
   const [resetMode, setResetMode] = useState<'keep' | 'traits'>('keep')
   const [resetInput, setResetInput] = useState('')
   const [confirmStop, setConfirmStop] = useState(false)
   const [confirmPauseSched, setConfirmPauseSched] = useState(false)
   const [confirmClearRestriction, setConfirmClearRestriction] = useState(false)
-  const [forceReconcileOpen, setForceReconcileOpen] = useState(false)
-  const [retainedWindows, setRetainedWindows] = useState<
-    ActiveUsageRetainedWindow[]
-  >([])
+  const refreshTrigger = useRef<HTMLButtonElement>(null)
   const [sessionTest, setSessionTest] = useState<SessionTestRecord | null>(null)
 
   const returnFocusRef = useRef<HTMLElement | null>(null)
@@ -399,8 +388,9 @@ export function VmDetailBody({
   }
 
   const jobKey = ['panel', 'vm-detail-job', id] as const
-  const job = useMutation({
+  const job = useVmWrite(id, (job: VmJob) => job.key, {
     mutationKey: jobKey,
+    lockKey: (j) => j.key,
     mutationFn: (j: VmJob) => j.run(),
     onSuccess: async (res, j) => {
       j.done?.(res)
@@ -408,14 +398,14 @@ export function VmDetailBody({
     },
     onError: (error: Error) => toast.error(error.message),
   })
-  const pendingKeys = useMutationState({
+  const pendingJobs = useMutationState({
     filters: { mutationKey: jobKey, status: 'pending' },
-    select: (m) => (m.state.variables as VmJob | undefined)?.key ?? '',
+    select: (m) => m.state.variables as VmJob,
   })
-  const busy = (key: string) => pendingKeys.includes(key)
+  const busy = (key: string) => pendingJobs.some((j) => j.key === key)
   const runJob = (j: VmJob): Promise<boolean> => {
     if (busy(j.key)) return Promise.resolve(false)
-    return job.mutateAsync(j).then(
+    return job.mutateAsync({ ...j, modal }).then(
       () => true,
       () => false
     )
@@ -446,44 +436,15 @@ export function VmDetailBody({
       },
     })
 
-  const refreshClaudeQuota = useMutation({
-    mutationFn: (forceReconcile: boolean) =>
-      api<ActiveUsageQueryResult>(
-        `/api/panel/vms/${encodeURIComponent(id)}/usage/query`,
-        {
-          method: 'POST',
-          ...(forceReconcile
-            ? { body: JSON.stringify({ force_reconcile: true }) }
-            : {}),
-          signal: AbortSignal.timeout(75_000),
-        }
-      ),
-    onSuccess: async (res, forceReconcile) => {
-      await refreshAll()
-      const outcome = describeActiveUsageOutcome(res, Boolean(forceReconcile))
-      if (outcome.kind === 'reconciled') {
-        setForceReconcileOpen(false)
-        setRetainedWindows([])
-        toast.success(outcome.message)
-        return
-      }
-      setForceReconcileOpen(false)
-      if (outcome.canForceReconcile && res) {
-        setRetainedWindows(outcome.retainedWindows)
-        toast.warning(outcome.message, {
-          action: {
-            label: '按官方校准',
-            onClick: () => setForceReconcileOpen(true),
-          },
-        })
-        return
-      }
-      toast.warning(outcome.message)
-    },
-    onError: (error: Error) => toast.error(error.message),
-  })
+  const {
+    query: refreshClaudeQuota,
+    submit: refreshUsage,
+    retainedWindows,
+    confirmOpen: forceReconcileOpen,
+    setConfirmOpen: setForceReconcileOpen,
+  } = useActiveUsage(vm, refreshAll)
 
-  const refreshCodexQuota = useMutation({
+  const refreshCodexQuota = useVmWrite(id, '刷新 GPT 额度', {
     mutationFn: () =>
       api<OpenaiQuotaPayload>(
         `/api/panel/vms/${encodeURIComponent(id)}/openai-quota/refresh`,
@@ -496,7 +457,7 @@ export function VmDetailBody({
     onError: (error: Error) => toast.error(error.message),
   })
 
-  const saveTimezone = useMutation({
+  const saveTimezone = useVmWrite(id, '更新时区', {
     mutationFn: (body: Record<string, unknown>) =>
       api(`/api/panel/vms/${encodeURIComponent(id)}`, {
         method: 'PATCH',
@@ -515,7 +476,7 @@ export function VmDetailBody({
     onError: (error: Error) => toast.error(error.message),
   })
 
-  const saveName = useMutation({
+  const saveName = useVmWrite(id, '保存名称', {
     mutationFn: (name: string) =>
       api(`/api/panel/vms/${encodeURIComponent(id)}`, {
         method: 'PATCH',
@@ -555,7 +516,7 @@ export function VmDetailBody({
     onError: (error: Error) => toast.error(error.message),
   })
 
-  const saveSeed = useMutation({
+  const saveSeed = useVmWrite(id, '发布种子配置', {
     mutationFn: (body: Record<string, unknown>) =>
       api<VmSeedSettings>(
         `/api/panel/vms/${encodeURIComponent(id)}/seed-settings`,
@@ -588,7 +549,7 @@ export function VmDetailBody({
     },
   })
 
-  const resetVm = useMutation({
+  const resetVm = useVmWrite(id, '重建槽位', {
     mutationFn: (mode: 'keep' | 'traits') => postVm(id, '/reset', { mode }),
     onSuccess: async (res, mode) => {
       const notice = resetNotice(mode, id, res)
@@ -600,6 +561,10 @@ export function VmDetailBody({
     onError: (error: Error) => toast.error(error.message),
   })
 
+  const [confirmReset, setConfirmReset] = useBoundConfirm(
+    useSlotAccount(vm).key,
+    resetVm.isPending
+  )
   const pool = proxies.data?.proxies || []
   const boundId = String(proxy.id || vm.proxy_id || '')
   const free = proxiesForVmBind(pool, id, 5, vm.node_id ?? null)
@@ -719,7 +684,11 @@ export function VmDetailBody({
   }, [vm, w7Pct])
 
   const submitReset = () =>
-    !resetVm.isPending && resetInput.trim() === id && resetVm.mutate(resetMode)
+    confirmReset &&
+    perms.admin &&
+    !resetVm.isPending &&
+    resetInput.trim() === id &&
+    resetVm.mutate(resetMode)
 
   const canUseClaudeResetCards =
     !gpt &&
@@ -740,7 +709,7 @@ export function VmDetailBody({
 
   const isAdmin = perms.admin
 
-  return (
+  const page = (
     <main
       id='main-content'
       tabIndex={-1}
@@ -900,12 +869,11 @@ export function VmDetailBody({
                   size='sm'
                   variant='outline'
                   className='flex-1 sm:flex-initial'
+                  ref={refreshTrigger}
                   loading={quotaRefreshing}
                   disabled={!vm.has_token}
                   onClick={() =>
-                    gpt
-                      ? refreshCodexQuota.mutate()
-                      : refreshClaudeQuota.mutate(false)
+                    gpt ? refreshCodexQuota.mutate() : refreshUsage()
                   }
                 >
                   <RefreshCw className='size-4' aria-hidden='true' />
@@ -1044,6 +1012,7 @@ export function VmDetailBody({
                       variant='destructive'
                       onSelect={() => {
                         returnFocusRef.current = moreBtnRef.current
+                        setResetMode('keep')
                         setResetInput('')
                         setConfirmReset(true)
                       }}
@@ -1342,7 +1311,7 @@ export function VmDetailBody({
                     <KvRow
                       label='重置券'
                       value={
-                        vm.reset_credits
+                        vm.reset_credits?.available_count != null
                           ? `${Math.max(0, Number(vm.reset_credits.available_count) || 0)} 张`
                           : '未查询'
                       }
@@ -1631,29 +1600,16 @@ export function VmDetailBody({
         </Tabs>
 
         {/* 统计弹窗 & 更多弹窗（常驻 Dialog 外壳以便关闭时平滑还原焦点） */}
-        <Dialog
+        <VmDialog
+          vm={vm}
           open={modal === 'stats'}
+          expanded
+          title='查看统计'
+          returnFocusRef={returnFocusRef}
           onOpenChange={(open) => !open && setModal(null)}
         >
-          <DialogContent
-            className='flex max-h-[90dvh] flex-col gap-3 p-4 sm:max-h-[92vh] sm:max-w-4xl sm:p-6'
-            onCloseAutoFocus={restoreDialogFocus(returnFocusRef)}
-          >
-            <DialogHeader>
-              <DialogTitle className='flex items-center gap-2 text-base'>
-                查看统计 <SlotIdentity vm={vm} compact showSlotCode />
-              </DialogTitle>
-              <DialogDescription className='sr-only'>
-                近 30 天用量、费用与分布
-              </DialogDescription>
-            </DialogHeader>
-            <div className='-me-3 min-h-0 flex-1 overflow-y-auto pe-3'>
-              <Suspense fallback={<p role='status'>正在加载统计…</p>}>
-                <StatsBody vm={vm} />
-              </Suspense>
-            </div>
-          </DialogContent>
-        </Dialog>
+          <StatsBody vm={vm} />
+        </VmDialog>
 
         {isAdmin && (
           <DetailHeavyDialogs
@@ -1678,6 +1634,7 @@ export function VmDetailBody({
             }
             onSaveSeed={(next) => saveSeed.mutateAsync(next)}
             savingSeed={saveSeed.isPending}
+            savingOps={pendingJobs.some((j) => j.modal === 'ops')}
             savingTimezone={saveTimezone.isPending}
             onTimezoneSave={(timezone) => saveTimezone.mutate({ timezone })}
             onTimezoneFollowProxy={() =>
@@ -1688,6 +1645,7 @@ export function VmDetailBody({
             onRefresh={() => void refreshAll()}
             onReset={() => {
               setModal(null)
+              setResetMode('keep')
               setResetInput('')
               setConfirmReset(true)
             }}
@@ -1722,6 +1680,7 @@ export function VmDetailBody({
           aggregate={data.credential_aggregate ?? vm.credential_aggregate}
           history={data.credential_history ?? vm.credential_history}
           savingName={saveName.isPending}
+          savingProxy={pendingJobs.some((j) => j.modal === 'proxy')}
           onSaveName={(name) => saveName.mutate(name)}
           onAction={act}
           busy={busy}
@@ -1807,7 +1766,14 @@ export function VmDetailBody({
         />
 
         <ConfirmDialog
-          open={forceReconcileOpen}
+          open={
+            forceReconcileOpen &&
+            !gpt &&
+            canRefreshQuota &&
+            !claudeQuotaUnsupported
+          }
+          returnFocusRef={refreshTrigger}
+          disabled={!vm.has_token || quotaRefreshing}
           onOpenChange={(open) => {
             if (!open && refreshClaudeQuota.isPending) return
             setForceReconcileOpen(open)
@@ -1828,7 +1794,7 @@ export function VmDetailBody({
           confirmText='确认校准'
           destructive
           isLoading={refreshClaudeQuota.isPending}
-          handleConfirm={() => refreshClaudeQuota.mutate(true)}
+          handleConfirm={() => refreshUsage(true)}
         />
 
         {confirmDel && perms.remove && (
@@ -1841,12 +1807,13 @@ export function VmDetailBody({
           />
         )}
         <ConfirmDialog
-          open={confirmReset}
+          open={confirmReset && perms.admin}
           onOpenChange={(open) => {
             setConfirmReset(open)
             if (!open) setResetInput('')
           }}
           title='重建槽位'
+          className={vmConfirmClass}
           desc={
             <>
               <p>
@@ -1858,44 +1825,47 @@ export function VmDetailBody({
           }
           confirmText={resetMode === 'keep' ? '保留原数据重建' : '重建新特征'}
           destructive={resetMode === 'traits'}
-          disabled={resetInput.trim() !== id}
+          disabled={!perms.admin || resetInput.trim() !== id}
           isLoading={resetVm.isPending}
           initialFocusRef={resetInputRef}
           returnFocusRef={returnFocusRef}
           handleConfirm={submitReset}
         >
-          <ChoiceTiles
-            label='重建方式'
-            value={resetMode}
-            onChange={setResetMode}
-            choices={[
-              {
-                value: 'keep',
-                title: '保留原数据重建',
-                detail: '留下凭证、指纹、主机名和统计，只换容器里的服务。',
-              },
-              {
-                value: 'traits',
-                title: '重建新特征',
-                detail:
-                  '清掉凭证和家目录，重新生成主机名、machine-id 和设备特征。',
-              },
-            ]}
-          />
-          <Input
-            ref={resetInputRef}
-            autoComplete='off'
-            spellCheck={false}
-            placeholder={id}
-            aria-label='确认 ID'
-            value={resetInput}
-            onChange={(e) => setResetInput(e.target.value)}
-            onKeyDown={(event) => {
-              if (consumeSubmitEnter(event)) submitReset()
-            }}
-          />
+          <fieldset className='grid gap-3' disabled={resetVm.isPending}>
+            <ChoiceTiles
+              label='重建方式'
+              value={resetMode}
+              onChange={setResetMode}
+              choices={[
+                {
+                  value: 'keep',
+                  title: '保留原数据重建',
+                  detail: '留下凭证、指纹、主机名和统计，只换容器里的服务。',
+                },
+                {
+                  value: 'traits',
+                  title: '重建新特征',
+                  detail:
+                    '清掉凭证和家目录，重新生成主机名、machine-id 和设备特征。',
+                },
+              ]}
+            />
+            <Input
+              ref={resetInputRef}
+              autoComplete='off'
+              spellCheck={false}
+              placeholder={id}
+              aria-label='确认 ID'
+              value={resetInput}
+              onChange={(e) => setResetInput(e.target.value)}
+              onKeyDown={(event) => {
+                if (consumeSubmitEnter(event)) submitReset()
+              }}
+            />
+          </fieldset>
         </ConfirmDialog>
       </QueryGate>
     </main>
   )
+  return <VmWriteGuard>{page}</VmWriteGuard>
 }

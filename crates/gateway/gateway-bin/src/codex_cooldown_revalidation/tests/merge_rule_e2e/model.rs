@@ -230,6 +230,9 @@ async fn generated(
     let implicit_step = 1 + next(&mut implicit) % 25;
     let mut projected = seed ^ 0x4741;
     let projected_step = 1 + next(&mut projected) % 25;
+    // Keep the earlier column-loss replay ahead of the missing-boundary case.
+    let mut single = seed ^ 0x4745;
+    let single_step = 11 + next(&mut single) % 15;
     let [
         late_step,
         scopes_step,
@@ -279,6 +282,13 @@ async fn generated(
             round13::pending(db, creds, at, pct, true).await;
         }
         if let Some(pg) = db {
+            if step == single_step {
+                let case = round19::SINGLE_CASES[(seed as usize - 1) % round19::SINGLE_CASES.len()];
+                let pct = 1 + (next(&mut single) % 94) as u32;
+                eprintln!("model seed={seed} step={step} op=SingleWindow {case} pct={pct}");
+                round19::single_window(pg, case, pct).await;
+                let _ = round13::persistence(pg).await;
+            }
             if step == projected_step {
                 use round18::Input::*;
                 let input = match seed % 3 {

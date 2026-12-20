@@ -400,6 +400,7 @@ pub struct NodeMutable {
     pub dataplane_reported_codex_credits: bool,
     pub external_in_flight: u32,
     pub runtime_capabilities: BTreeMap<String, bool>,
+    pub worker_capability_overrides: BTreeMap<String, bool>,
     pub runtime_max_concurrency: Option<u32>,
     pub dataplane_reported_runtime_max_concurrency: bool,
     pub cached_cfg_max_concurrency: Option<u32>,
@@ -561,6 +562,7 @@ impl Default for NodeMutable {
             dataplane_reported_codex_credits: false,
             external_in_flight: 0,
             runtime_capabilities: BTreeMap::new(),
+            worker_capability_overrides: BTreeMap::new(),
             runtime_max_concurrency: None,
             dataplane_reported_runtime_max_concurrency: false,
             cached_cfg_max_concurrency: None,
@@ -1357,13 +1359,22 @@ impl NodeMutable {
             self.external_in_flight = v;
         }
         if let Some(caps) = &upd.runtime_capabilities {
+            let mut caps = caps.clone();
+            // A concurrent topology refresh may still describe the installed payload.
+            caps.extend(self.worker_capability_overrides.clone());
             if caps
                 .iter()
                 .any(|(k, &v)| v && !self.runtime_capabilities.get(k).copied().unwrap_or(false))
             {
                 became_freer = true;
             }
-            self.runtime_capabilities = caps.clone();
+            self.runtime_capabilities = caps;
+        }
+        for (key, &supported) in &upd.worker_capability_overrides {
+            self.worker_capability_overrides
+                .insert(key.clone(), supported);
+            let prev = self.runtime_capabilities.insert(key.clone(), supported);
+            became_freer |= supported && prev != Some(true);
         }
         if let Some(add_caps) = &upd.runtime_capabilities_add {
             for (k, &v) in add_caps {

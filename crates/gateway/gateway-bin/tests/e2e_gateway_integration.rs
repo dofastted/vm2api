@@ -48,6 +48,12 @@ async fn mode_all_parity_master_panel_auth_rate_limit_count_tokens_refusal_and_r
 
 #[cfg(unix)]
 #[tokio::test]
+async fn migrated_cluster_node_without_a_live_link_is_offline() {
+    e2e_gateway::closures_and_acl::migrated_cluster_node_without_a_live_link_is_offline().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn closure_1_2_direct_link_db_hydration_and_cache_invalidation_e2e() {
     e2e_gateway::closures_and_acl::closure_1_2_direct_link_db_hydration_and_cache_invalidation_e2e(
     )

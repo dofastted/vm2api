@@ -1638,6 +1638,318 @@ describe('VM destructive action confirmations', () => {
     vi.doUnmock('@/lib/api')
   })
 
+  it('ignores only the generated export timestamps when comparing JSON drafts', async () => {
+    const { exportBaseline } = await import('./use-json-draft')
+    const credential = (time: string) => ({
+      source: 'oauth',
+      export: {
+        exported_at: time,
+        account: { exported_at: 'saved', token: 'a' },
+      },
+    })
+    const pack = (time: string) => ({
+      exported_at: time,
+      credential: credential(time),
+      other: { exported_at: 'saved' },
+    })
+    const original = pack('first')
+    const baseline = exportBaseline(original, 'package')
+    expect(exportBaseline(credential('first'), 'credential')).toBe(
+      exportBaseline(credential('next'), 'credential')
+    )
+    expect(baseline).toBe(exportBaseline(pack('next'), 'package'))
+    expect(original).toEqual(pack('first'))
+    const changed = pack('next')
+    changed.credential.export.account.token = 'b'
+    expect(exportBaseline(changed, 'package')).not.toBe(baseline)
+    expect(exportBaseline(changed.credential, 'credential')).not.toBe(
+      exportBaseline(credential('first'), 'credential')
+    )
+    expect(
+      exportBaseline(
+        { ...original, other: { exported_at: 'changed' } },
+        'package'
+      )
+    ).not.toBe(baseline)
+  })
+
+  it('keeps the original owner-derived supplier ID with the edited name until explicitly reloaded', async () => {
+    const h = await setupStatefulQueryHarness()
+    const write = vi
+      .spyOn(
+        await import('@/features/import/gemini-operations'),
+        'useGeminiWrite'
+      )
+      .mockReturnValue(undefined)
+    const { SupplierTagDialog } =
+      await import('@/features/afo/supplier-tag-dialog')
+    const render = (owner: string, open = true) =>
+      h.render(SupplierTagDialog, {
+        vm: { id: 'cc-01', owner_user_id: owner },
+        slotDialog: true,
+        preserveDraft: true,
+        open,
+        onOpenChange: vi.fn(),
+      })
+    type Element = ReactElement<{
+      id?: string
+      value?: string
+      children?: ReactNode
+      disabled?: boolean
+      onClick?: () => void
+      onChange?: (event: { target: { value: string } }) => void
+    }>
+    function get(node: ReactNode, label: string): Element['props'] | undefined {
+      if (Array.isArray(node))
+        return node.map((child) => get(child, label)).find(Boolean)
+      const props = (node as Element | null)?.props
+      if (!props) return
+      if (props.id === label || props.children === label) return props
+      return get(props.children, label)
+    }
+    try {
+      const initial = render('bob')
+      expect(get(initial, 'afo-supplier-id')?.value).toBe('bob')
+      get(initial, 'afo-supplier-name')?.onChange?.({
+        target: { value: 'BobName' },
+      })
+      get(render('bob'), 'afo-supplier-email')?.onChange?.({
+        target: { value: 'bob@example.test' },
+      })
+      render('alice', false)
+      const stale = render('alice')
+      expect(get(stale, 'afo-supplier-id')?.value).toBe('bob')
+      expect(get(stale, 'afo-supplier-name')?.value).toBe('BobName')
+      expect(get(stale, 'afo-supplier-email')?.value).toBe('bob@example.test')
+      expect(get(stale, '保存标记')?.disabled).toBe(true)
+      get(stale, '保存标记')?.onClick?.()
+      expect(h.client.isMutating()).toBe(0)
+      get(stale, '放弃旧草稿并载入最新标记')?.onClick?.()
+      const latest = render('alice')
+      expect(get(latest, 'afo-supplier-id')?.value).toBe('alice')
+      expect(get(latest, 'afo-supplier-name')?.value).toBe('')
+      expect(get(latest, 'afo-supplier-email')?.value).toBe('')
+    } finally {
+      write.mockRestore()
+      h.unmount()
+    }
+  })
+
+  it.each([
+    ['other', 'source'],
+    ['account', 'new source'],
+  ])(
+    'expires JSON drafts on account or source replacement (%s, %s)',
+    async (account, source) => {
+      const h = await setupStatefulQueryHarness()
+      const { useJsonDraft } = await import('./use-json-draft')
+      const drafts = new Map()
+      function Host({ account, source }: { account: string; source: string }) {
+        const draft = useJsonDraft(
+          drafts,
+          'vm',
+          { id: 'vm', key: account },
+          source,
+          source
+        )
+        return (
+          <button
+            disabled={draft.expired}
+            onClick={() => draft.setDraft('edited')}
+          >
+            {draft.text}
+          </button>
+        )
+      }
+      const render = (account: string, source: string) =>
+        (
+          h.render(Host, { account, source }) as ReactElement<{
+            children: string
+            disabled: boolean
+            onClick: () => void
+          }>
+        ).props
+      try {
+        render('account', 'source').onClick()
+        expect(render('account', 'source').children).toBe('edited')
+        expect(render(account, source)).toMatchObject({
+          children: source,
+          disabled: true,
+        })
+        expect(drafts.get('vm')).toBe('expired')
+        expect(render('account', 'source').disabled).toBe(true)
+      } finally {
+        h.unmount()
+      }
+    }
+  )
+
+  it('settles a late owner receipt without locking or closing the next assignment', async () => {
+    const h = await setupStatefulQueryHarness()
+    h.client.setQueryData(['panel', 'me'], { role: 'admin' })
+    const { VmActionsProvider } = await import('./vm-actions-provider')
+    const { VmAssignOwnerDialog } = await import('./vm-assign-owner-dialog')
+    const first = { id: 'cc-02' },
+      second = { id: 'gpt-01' }
+    const render = (slots = [first, second]) =>
+      h.render(VmActionsProvider, { slots, children: null }) as ReactElement<{
+        value: { openAssignOwner: (vm: typeof first) => void }
+        children: ReactNode[]
+      }>
+    const assignment = (tree: ReturnType<typeof render>) => {
+      const elements = tree.props.children.flatMap(
+        (node) =>
+          (node as ReactElement<{ children: ReactNode[] }> | null)?.props
+            ?.children ?? []
+      )
+      return (
+        elements.find(
+          (node) => (node as ReactElement)?.type === VmAssignOwnerDialog
+        ) as ReactElement<React.ComponentProps<typeof VmAssignOwnerDialog>>
+      ).props
+    }
+    let finish!: (response: unknown) => void
+    h.apiMock.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve
+        })
+    )
+    try {
+      render().props.value.openAssignOwner(first)
+      const original = assignment(render())
+      original.onConfirm('alice')
+      original.onConfirm('alice')
+      await vi.waitFor(() => expect(h.apiMock).toHaveBeenCalledTimes(1))
+      render([second]).props.value.openAssignOwner(second)
+      expect(assignment(render([second]))).toMatchObject({
+        vm: second,
+        open: true,
+        pending: false,
+      })
+      finish({ vm: { id: 'receipt-owner' } })
+      await vi.waitFor(() => expect(h.client.isMutating()).toBe(0))
+      expect(h.toastMock.success).toHaveBeenCalledWith(
+        expect.stringContaining('receipt-owner')
+      )
+      expect(assignment(render([second]))).toMatchObject({
+        vm: second,
+        open: true,
+        pending: false,
+      })
+    } finally {
+      h.unmount()
+    }
+  })
+
+  it('deduplicates each detail job until its own settlement and tracks every pending write', async () => {
+    const h = await setupStatefulQueryHarness()
+    const { useVmWrite } = await import('./use-vm-write')
+    const finish = new Map<string, () => void>()
+    const request = vi.fn(
+      (key: string) => new Promise<void>((resolve) => finish.set(key, resolve))
+    )
+    function Host({ path }: { path: string }) {
+      const write = useVmWrite('source', (key: string) => key, {
+        mutationFn: request,
+        lockKey: (key) => key,
+      })
+      return <button onClick={() => write.mutateAsync(path)} />
+    }
+    const submit = (path: string) => {
+      const button = h.render(Host, { path }) as ReactElement<{
+        onClick: () => Promise<void>
+      }>
+      return button.props.onClick
+    }
+    const pending = () =>
+      h.client.isMutating({ predicate: (m) => m.meta?.vmWrite === 'source' })
+    const probeClick = submit('/probe')
+    const probe = probeClick()
+    await expect(probeClick()).rejects.toThrow('操作正在进行')
+    const stopClick = submit('/stop')
+    const stop = stopClick()
+    await expect(stopClick()).rejects.toThrow('操作正在进行')
+    expect(pending()).toBe(2)
+    expect(request.mock.calls.map(([path]) => path)).toEqual([
+      '/probe',
+      '/stop',
+    ])
+    finish.get('/stop')!()
+    await stop
+    expect(pending()).toBe(1)
+    await expect(submit('/probe')()).rejects.toThrow('操作正在进行')
+    const retry = submit('/stop')()
+    await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(3))
+    finish.get('/probe')!()
+    await probe
+    expect(pending()).toBe(1)
+    finish.get('/stop')!()
+    await retry
+    expect(pending()).toBe(0)
+    h.unmount()
+  })
+
+  it('keeps a submitted VM write in the cache and reports the receipt after unmount', async () => {
+    const h = await setupStatefulQueryHarness()
+    const { useVmWrite } = await import('./use-vm-write')
+    let finish!: (value: { vm: { id: string } }) => void
+    const request = vi.fn(
+      () =>
+        new Promise<{ vm: { id: string } }>((resolve) => {
+          finish = resolve
+        })
+    )
+    function Host() {
+      const write = useVmWrite('source', '分配给租户', { mutationFn: request })
+      return <button onClick={() => write.mutate()}>分配</button>
+    }
+    const button = h.render(Host, {}) as ReactElement<{ onClick: () => void }>
+    button.props.onClick()
+    button.props.onClick()
+    await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(1))
+    h.unmount()
+    const filters = {
+      predicate: (m: { meta?: Record<string, unknown> }) =>
+        m.meta?.vmWrite === 'source',
+    }
+    expect(h.client.isMutating(filters)).toBe(1)
+    finish({ vm: { id: 'receipt' } })
+    await vi.waitFor(() => expect(h.client.isMutating(filters)).toBe(0))
+    expect(h.toastMock.success).toHaveBeenCalledWith(
+      '槽位 receipt · 分配给租户成功。'
+    )
+  })
+
+  it('invalidates an open confirmation even when the original value later returns', async () => {
+    const h = await setupStatefulQueryHarness()
+    const { useBoundConfirm } = await import('./use-vm-write')
+    function Host({ proxy }: { proxy: string }) {
+      const [open, setOpen] = useBoundConfirm(['vm-01', proxy])
+      return (
+        <button aria-expanded={open} onClick={() => setOpen(true)}>
+          解绑
+        </button>
+      )
+    }
+    const render = (proxy: string) =>
+      (
+        h.render(Host, { proxy }) as ReactElement<{
+          onClick: () => void
+          'aria-expanded': boolean
+        }>
+      ).props
+    try {
+      render('a').onClick()
+      expect(render('a')['aria-expanded']).toBe(true)
+      expect(render('b')['aria-expanded']).toBe(false)
+      expect(render('a')['aria-expanded']).toBe(false)
+      expect(h.toastMock.warning).toHaveBeenCalledTimes(1)
+    } finally {
+      h.unmount()
+    }
+  })
+
   it('prevents duplicate PATCH calls when ClearManualExpiry ConfirmDialog confirm fires twice rapidly and allows retry after error', async () => {
     const h = await setupStatefulQueryHarness()
     const { SubscriptionExpiryDialog } =

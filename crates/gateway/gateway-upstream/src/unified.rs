@@ -2223,6 +2223,12 @@ impl FailoverRunner {
                         guard.set_frame_quota(Some(frame_quota));
                     }
                 }
+                let crag_messages_400 = up_status == StatusCode::BAD_REQUEST
+                    && matches!(up_stream, UnifiedRawStream::Crag(_))
+                    && !draft.semantics().is_count_tokens
+                    && vm_rec
+                        .as_ref()
+                        .is_some_and(|v| v.dataplane.eq_ignore_ascii_case("crag"));
                 // #4590: `wrap` slots (`kin-kernel` + `cli-node`) return the upstream
                 // `anthropic-ratelimit-unified-*` headers only in-stream (`event: response_headers`,
                 // after `message_stop`), never on the UDS response head. Observe the body of every
@@ -2323,8 +2329,11 @@ impl FailoverRunner {
                     };
                     let mut cc_error = None;
                     let mut audio_failover = None;
+                    let mut crag_local_validation = false;
                     if let Ok(body) = serde_json::from_slice::<Value>(&err_bytes) {
                         diagnostics.observe_body(&body);
+                        crag_local_validation = crag_messages_400
+                            && failure_and_retry::is_crag_local_validation(&up_headers, &body);
                         if input_audio
                             && target_channel == TargetChannel::CodexOAuth
                             && up_status == StatusCode::BAD_REQUEST
@@ -2990,6 +2999,7 @@ impl FailoverRunner {
                         && !is_ctx_overflow
                         && !canonical.retryable
                         && !audio_unsupported
+                        && !crag_local_validation
                         && !skip_gap_refusal
                         && !is_auto_mode_classifier
                     {
