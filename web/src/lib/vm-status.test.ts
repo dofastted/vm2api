@@ -1497,6 +1497,22 @@ describe('vmSessionOccupancy & seatTitle for OpenAI / Claude / Gemini', () => {
     const vm: Vm = { id: 'history', platform: 'openai', sessions: { active: 2, max: 1 }, online_sessions: 0, held_sessions: 0 }
     expect(vmSessionOccupancy(vm)).toMatchObject({ used: 0, isFull: false })
     expect(sessionBreakdown(vm)).toBe('在线 0 · 保留中 0')
+    const history: Vm = {
+      ...vm,
+      sessions: {
+        active: 2,
+        max: 1,
+        items: [1, 2].map((index) => ({
+          index,
+          session_id: `sample${index}`,
+          inflight: 0,
+          state: 'held' as const,
+          held_until: 90000,
+        })),
+      },
+    }
+    expect(seatTitle(history)).not.toContain('sample')
+    expect(seatTitle(history)).toContain('在线 0 · 保留中 0')
   })
   it('falls back to the legacy total when a live node omits the split', () => {
     const vm: Vm = { id: 'old', platform: 'anthropic', seats_used: 1, seats_max: 3 }

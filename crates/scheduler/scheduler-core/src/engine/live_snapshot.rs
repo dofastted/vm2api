@@ -169,7 +169,8 @@ impl SchedulerEngine {
                                     subagents_queued: queued.remove(key).unwrap_or(0),
                                     subagents_running: 0,
                                     parent_session_id: None,
-                                    held_until_ms: Some(recent.held_until_ms),
+                                    // Recent history has a display TTL, never a seat deadline.
+                                    held_until_ms: None,
                                 });
                             }
                         }

@@ -1854,11 +1854,20 @@ pub fn enrich_vm_with(
         .unwrap_or(0.0);
     let lim_primary = lim_primary.or(codex_limit);
     let inh_primary = inh_primary.or(codex_limit);
-    let codex_active = number_or0(coalesce(&[
-        at(codex_seat_row, "seats_used"),
-        at(live_node, "active_sessions"),
-    ]));
-    let codex_session_items: Vec<Value> = if is_codex {
+    let split = codex_seat_row.or(live_node).and_then(|row| {
+        Some((
+            row.get("online_sessions")?.as_u64()?,
+            row.get("held_sessions")?.as_u64()?,
+        ))
+    });
+    let codex_active = match split {
+        Some((online, held)) => online as f64 + held as f64,
+        None => number_or0(coalesce(&[
+            at(codex_seat_row, "seats_used"),
+            at(live_node, "active_sessions"),
+        ])),
+    };
+    let mut codex_session_items: Vec<Value> = if is_codex {
         if let Some(Value::Array(arr)) = at(codex_seat_row, "sessions") {
             arr.clone()
         } else if let Some(Value::Array(arr)) = at(live_node, "sessions") {
@@ -1897,6 +1906,13 @@ pub fn enrich_vm_with(
     } else {
         Vec::new()
     };
+    if let Some((_, held)) = split {
+        codex_session_items.retain(|s| {
+            s["state"] == "active"
+                || (held > 0 && s["state"] == "held")
+                || number_or0(s.get("subagents_queued")) > 0.0
+        });
+    }
     let seats_max: Option<f64> = if is_codex {
         None
     } else {
@@ -3131,6 +3147,22 @@ mod codex_computer_profile_tests {
             enrich_vm(&claude, &i, "admin", 0.0)["computer_profile"],
             Value::Null
         );
+    }
+
+    #[test]
+    fn codex_recent_rows_are_not_held_seats() {
+        let mut input = ListInputs::default();
+        let node = json!({"online_sessions":0,"held_sessions":0,"active_sessions":2,
+            "sessions":[{"session_id":"P","held_until_ms":90000},{"session_id":"Q","held_until_ms":90000}]});
+        let vm = json!({"id":"c","platform":"openai","codex":{}});
+        input.live_nodes.insert("codex_vm:c".into(), node);
+        let out = enrich_vm(&vm, &input, "admin", 1000.0);
+        assert_eq!(out["sessions"]["items"], json!([]));
+        assert_eq!(out["sessions"]["active"], 0);
+        input.pool = json!({"codex_seats":{"c":{"seats_used":0,"online_sessions":0,"held_sessions":0,
+            "sessions":[{"state":"held","held_until":90000},{"state":"held","held_until":90000}]}}});
+        let out = enrich_vm(&vm, &input, "admin", 1000.0);
+        assert_eq!(out["sessions"]["items"], json!([]));
     }
 
     #[test]

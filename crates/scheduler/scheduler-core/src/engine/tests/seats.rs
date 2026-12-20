@@ -1063,6 +1063,14 @@ async fn codex_recent_history_never_reserves_a_seat() {
     let recent = &engine.live_snapshot().nodes[0];
     assert_eq!(recent.active_sessions, 2);
     assert_eq!(
+        recent
+            .sessions
+            .iter()
+            .filter(|s| s.held_until_ms.is_some())
+            .count(),
+        0
+    );
+    assert_eq!(
         (recent.online_sessions, recent.held_sessions),
         (Some(0), Some(0))
     );

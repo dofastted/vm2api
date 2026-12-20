@@ -360,7 +360,18 @@ export function vmSessionOccupancy(vm: Vm): VmSessionOccupancy | null {
     const rawMax =
       Number(vm.sessions?.max ?? vm.session_max ?? vm.max_sessions ?? 0) || 0
     const max = rawMax > 0 ? rawMax : null
-    const sessions = Array.isArray(vm.sessions?.items) ? vm.sessions.items : []
+    const items = Array.isArray(vm.sessions?.items) ? vm.sessions.items : []
+    const sessions =
+      vm.online_sessions == null || vm.held_sessions == null
+        ? items
+        : items.filter(
+            (seat) =>
+              seat.state === 'active' ||
+              Number(seat.inflight) > 0 ||
+              Number(seat.subagents_running) > 0 ||
+              Number(seat.subagents_queued) > 0 ||
+              (seat.state === 'held' && Number(vm.held_sessions) > 0),
+          )
     return {
       kind: 'codex',
       used,
