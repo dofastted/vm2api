@@ -202,7 +202,7 @@ pub(crate) async fn flush_scheduler_deltas(
         }
 
         if let Some(st) = store {
-            match st.persist_drain_outcome(&drained).await {
+            match st.persist_drain_outcome_at(&drained, engine.now_ms()).await {
                 Ok(outcome) => {
                     total_persisted += outcome.written;
                     if outcome.rejected_seats > 0 {

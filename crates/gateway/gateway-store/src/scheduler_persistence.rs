@@ -778,7 +778,7 @@ impl SchedulerPersistenceStore {
         }
     }
 
-    /// Persist a `DrainResponse` batch (`sticky_upserts`, `sticky_deletes`, `penalty_upserts`,
+    /// Persist a `DrainResponse` batch (`sticky_upserts`, `sticky_deletes`, `admission`, `penalty_upserts`,
     /// `penalty_deletes`, `sticky_reset_watermarks`, `daily_session_creations`,
     /// `credential_health_upserts`, `credential_health_deletes`) atomically to PostgreSQL 18.
     pub async fn persist_drain_batch(&self, batch: &DrainResponse) -> Result<usize, StoreError> {
@@ -788,6 +788,17 @@ impl SchedulerPersistenceStore {
     pub async fn persist_drain_outcome(
         &self,
         batch: &DrainResponse,
+    ) -> Result<DrainOutcome, StoreError> {
+        self.persist_drain_outcome_at(batch, current_time_ms())
+            .await
+    }
+
+    /// Expiry, cooldowns and reset windows must use the same clock as the
+    /// engine publishing the batch and its subsequent hydration.
+    pub async fn persist_drain_outcome_at(
+        &self,
+        batch: &DrainResponse,
+        now_ms: u64,
     ) -> Result<DrainOutcome, StoreError> {
         let total = batch.sticky_upserts.len()
             + batch.admission.len()
@@ -870,7 +881,6 @@ impl SchedulerPersistenceStore {
         let daily_creations: Vec<DailySessionCreationDto> = daily_map.into_values().collect();
         let mut health_upserts = batch.credential_health_upserts.clone();
         let mut health_deletes = batch.credential_health_deletes.clone();
-        let now_ms = current_time_ms();
         let now_iso = ms_to_iso(now_ms);
 
         match &self.db {

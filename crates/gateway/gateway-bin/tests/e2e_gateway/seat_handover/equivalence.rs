@@ -414,6 +414,8 @@ async fn link_only_expiry_and_reset_during_turn() {
             let Some(mut m) = Model::new(codex, Route::Direct, topology).await else {
                 return;
             };
+            // Exercise expiry well behind the database host's wall clock.
+            m.clock.set(1_700_000_000_000);
             let request = |id: &str| seat_request(codex, id);
             let parent = commit(&m.hot, turn(request("p1"), P, None, false)).await;
             let req = turn(request("child"), C, Some(P), !codex);
