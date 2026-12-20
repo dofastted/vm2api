@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
-import { Copy, ExternalLink, Upload } from 'lucide-react'
+import { Copy, ExternalLink } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { copyText } from '@/lib/clipboard'
@@ -13,6 +13,7 @@ import { dashboardQueryOptions } from '@/features/overview/queries'
 import type { CommitResult } from '@/features/vm/credential-panel'
 import type { OpenaiQuotaPayload } from '@/features/vm/openai-credits'
 import { vmQueryOptions, vmsListQueryOptions } from '@/features/vm/queries'
+import { VmDialogActions } from './vm-dialog-actions'
 
 type CodexImportMode = 'oauth' | 'json'
 
@@ -46,7 +47,7 @@ function Seg({
 }) {
   return (
     <div
-      role='tablist'
+      role='group'
       aria-label='账号添加方式'
       className='flex flex-wrap items-center gap-1.5'
     >
@@ -54,11 +55,11 @@ function Seg({
         <Button
           key={option.id}
           type='button'
-          role='tab'
           size='sm'
-          aria-selected={value === option.id}
+          aria-pressed={value === option.id}
           disabled={disabled}
-          variant={value === option.id ? 'default' : 'outline'}
+          variant='outline'
+          className='aria-pressed:border-primary aria-pressed:bg-accent aria-pressed:text-accent-foreground'
           onClick={() => onChange(option.id)}
         >
           {option.label}
@@ -91,13 +92,18 @@ function useCountdown(expiresAt: number) {
 }
 
 export function CodexCredentialPanel({
+  uploadIcon,
   vm,
   onCommitted,
 }: {
+  uploadIcon?: React.ReactNode
   vm: Vm
   onCommitted?: (data: CommitResult, vmId: string, what: string) => void
 }) {
+  const [submitError, setSubmitError] = useState('')
+  const mutationKey = ['panel', 'vm', vm.id, 'reauth'] as const
   const qc = useQueryClient()
+  const fileRead = useRef(0)
   const fileRef = useRef<HTMLInputElement>(null)
   const [mode, setMode] = useState<CodexImportMode>('oauth')
   const [text, setText] = useState('')
@@ -120,7 +126,8 @@ export function CodexCredentialPanel({
     setLink(EMPTY_LINK)
     setFileError('')
     setPickedFile(null)
-  }, [vm.id, mode])
+    fileRead.current++
+  }, [vm.id])
 
   // A saved login remains valid even when the separate quota lookup fails.
   const refreshAfterLogin = async () => {
@@ -147,7 +154,16 @@ export function CodexCredentialPanel({
     ])
   }
 
+  const onMutate = () => {
+    fileRead.current++
+    setSubmitError('')
+  }
+  const onError = (error: Error) => {
+    setSubmitError(error.message)
+    toast.error(error.message)
+  }
   const importCred = useMutation({
+    mutationKey,
     mutationFn: () =>
       api<CommitResult>('/api/panel/vms/import', {
         method: 'POST',
@@ -166,10 +182,12 @@ export function CodexCredentialPanel({
       if (onCommitted) onCommitted(data, vm.id, '已导入 GPT OAuth')
       else toast.success('已导入 GPT OAuth')
     },
-    onError: (error: Error) => toast.error(error.message),
+    onMutate,
+    onError,
   })
 
   const gen = useMutation({
+    mutationKey,
     mutationFn: () =>
       api<{
         auth_url?: string
@@ -184,6 +202,8 @@ export function CodexCredentialPanel({
         }
       ),
     onSuccess: (data) => {
+      if (!data?.session_id || !data.auth_url)
+        throw new Error('未收到完整的授权链接，请重新生成')
       setLink({
         sessionId: String(data.session_id || ''),
         authUrl: String(data.auth_url || ''),
@@ -193,10 +213,12 @@ export function CodexCredentialPanel({
       setCode('')
       toast.success('授权链接已生成')
     },
-    onError: (error: Error) => toast.error(error.message),
+    onMutate,
+    onError,
   })
 
   const exchange = useMutation({
+    mutationKey,
     mutationFn: () =>
       api<CommitResult>(
         `/api/panel/vms/${encodeURIComponent(vm.id)}/oauth/exchange-code`,
@@ -216,7 +238,8 @@ export function CodexCredentialPanel({
       if (onCommitted) onCommitted(data, vm.id, '已完成 Codex OAuth')
       else toast.success('已完成 Codex OAuth')
     },
-    onError: (error: Error) => toast.error(error.message),
+    onMutate,
+    onError,
   })
 
   const busy = importCred.isPending || gen.isPending || exchange.isPending
@@ -226,11 +249,15 @@ export function CodexCredentialPanel({
   async function onPickFile(file: File | undefined) {
     setFileError('')
     if (!file) return
+    const request = ++fileRead.current
     try {
       const raw = await file.text()
+      if (request !== fileRead.current) return
       setText(raw)
       setPickedFile({ name: file.name, size: file.size })
     } catch {
+      if (request !== fileRead.current) return
+      setText('')
       setPickedFile(null)
       setFileError('文件读取失败')
     }
@@ -242,7 +269,20 @@ export function CodexCredentialPanel({
         对齐 Codex Desktop：OAuth 授权或账号文件（auth.json）。不要用 Claude
         sessionKey、Setup Token 或 Console Key。一槽一号。
       </Hint>
-      <Seg value={mode} onChange={setMode} disabled={busy} />
+      <Seg
+        value={mode}
+        onChange={(next) => {
+          fileRead.current++
+          setSubmitError('')
+          setMode(next)
+        }}
+        disabled={busy}
+      />
+      {submitError && (
+        <p role='alert' className='text-sm text-destructive'>
+          {submitError}
+        </p>
+      )}
       {mode === 'oauth' ? (
         linkReady ? (
           <div className='space-y-2'>
@@ -291,20 +331,24 @@ export function CodexCredentialPanel({
               />
             </div>
             <div className='flex flex-wrap items-center gap-2'>
+              <VmDialogActions pending={busy}>
+                <Button
+                  size='sm'
+                  disabled={!code.trim() || busy}
+                  loading={exchange.isPending}
+                  onClick={() =>
+                    !qc.isMutating({ mutationKey }) && exchange.mutate()
+                  }
+                >
+                  {exchange.isPending ? '验证中…' : '完成授权'}
+                </Button>
+              </VmDialogActions>
               <Button
                 size='sm'
-                disabled={!code.trim() || busy}
-                loading={exchange.isPending}
-                onClick={() => exchange.mutate()}
-              >
-                {exchange.isPending ? '验证中…' : '完成授权'}
-              </Button>
-              <Button
-                size='sm'
-                variant='ghost'
+                variant='outline'
                 disabled={busy}
                 loading={gen.isPending}
-                onClick={() => gen.mutate()}
+                onClick={() => !qc.isMutating({ mutationKey }) && gen.mutate()}
               >
                 重新生成
               </Button>
@@ -320,14 +364,16 @@ export function CodexCredentialPanel({
               生成官方 Codex Desktop 授权链接。换票经槽
               SOCKS5，打开链接仍是本机浏览器。
             </Hint>
-            <Button
-              size='sm'
-              disabled={busy}
-              loading={gen.isPending}
-              onClick={() => gen.mutate()}
-            >
-              {gen.isPending ? '生成中…' : '生成授权链接'}
-            </Button>
+            <VmDialogActions pending={busy}>
+              <Button
+                size='sm'
+                disabled={busy}
+                loading={gen.isPending}
+                onClick={() => !qc.isMutating({ mutationKey }) && gen.mutate()}
+              >
+                {gen.isPending ? '生成中…' : '生成授权链接'}
+              </Button>
+            </VmDialogActions>
           </div>
         )
       ) : (
@@ -337,6 +383,8 @@ export function CodexCredentialPanel({
             <input
               ref={fileRef}
               type='file'
+              aria-label='上传 GPT 账号文件'
+              disabled={busy}
               accept='application/json,.json'
               className='hidden'
               onChange={(event) => {
@@ -352,14 +400,14 @@ export function CodexCredentialPanel({
               disabled={busy}
               onClick={() => fileRef.current?.click()}
             >
-              <Upload className='size-3.5' aria-hidden='true' />
+              {uploadIcon}
               上传文件
             </Button>
           </div>
           {pickedFile ? (
             <div className='flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2'>
               <div className='min-w-0'>
-                <p className='truncate text-sm'>{pickedFile.name}</p>
+                <p className='text-sm wrap-anywhere'>{pickedFile.name}</p>
                 <p className='text-xs text-muted-foreground'>
                   {fileSizeLabel(pickedFile.size)} · 已读取，不展示原文
                 </p>
@@ -367,9 +415,10 @@ export function CodexCredentialPanel({
               <Button
                 type='button'
                 size='sm'
-                variant='ghost'
+                variant='outline'
                 disabled={busy}
                 onClick={() => {
+                  fileRead.current++
                   setPickedFile(null)
                   setText('')
                   setFileError('')
@@ -386,6 +435,7 @@ export function CodexCredentialPanel({
               disabled={busy}
               onChange={(event) => {
                 setFileError('')
+                fileRead.current++
                 setText(event.target.value)
               }}
               placeholder={placeholder}
@@ -398,14 +448,18 @@ export function CodexCredentialPanel({
             支持 Codex CLI ~/.codex/auth.json、kernel accounts、CPR openai
             文档。仅 OPENAI_API_KEY 的客户端配置不能当 OAuth 导入。
           </Hint>
-          <Button
-            size='sm'
-            disabled={!text.trim() || busy}
-            loading={importCred.isPending}
-            onClick={() => importCred.mutate()}
-          >
-            {importCred.isPending ? '写入中…' : '导入 GPT OAuth'}
-          </Button>
+          <VmDialogActions pending={busy}>
+            <Button
+              size='sm'
+              disabled={!text.trim() || busy}
+              loading={importCred.isPending}
+              onClick={() =>
+                !qc.isMutating({ mutationKey }) && importCred.mutate()
+              }
+            >
+              {importCred.isPending ? '写入中…' : '导入 GPT OAuth'}
+            </Button>
+          </VmDialogActions>
         </div>
       )}
     </div>

@@ -7,7 +7,7 @@ import {
   environmentManager,
   type useMutation as UseMutationFn,
 } from '@tanstack/react-query'
-import { renderToStaticMarkup } from 'react-dom/server'
+import { renderToReadableStream, renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError, api } from '@/lib/api'
 import { useCreateExit } from './create-exit-field'
@@ -546,13 +546,17 @@ describe('VM today sort wording and query convergence', () => {
     )
     expectDesktopInactive()
 
-    const { VmDesktopCard } = await import('./vm-desktop-card')
+    const desktopCard = vi.spyOn(
+      await import('./vm-desktop-card'),
+      'VmDesktopCard'
+    )
     const panels = vi.spyOn(
       await import('./use-session-panel'),
       'useSessionPanel'
     )
     detailHarness.hooks = { values: [], cursor: 0 }
-    const renderOverview = () => {
+    const renderOverview = async () => {
+      desktopCard.mockClear()
       detailHarness.hooks!.cursor = 0
       detailHarness.menuItems.length = 0
       panels.mockClear()
@@ -563,31 +567,42 @@ describe('VM today sort wording and query convergence', () => {
         </QueryClientProvider>
       )
       // SSR 没有 portal 宿主，直接渲染详情传给会话面板的真实元素。
-      const desktop = panels.mock.calls.find(
-        ([child]) => (child as ReactElement | null)?.type === VmDesktopCard
-      )?.[0]
+      const desktop = panels.mock.calls.find(([child]) => {
+        const panel = (
+          child as ReactElement<{
+            children?: ReactElement<{ active?: boolean }>
+          }> | null
+        )?.props.children
+        return typeof panel?.props?.active === 'boolean'
+      })?.[0]
       expect(desktop).toBeDefined()
       expect(findQuery(['panel', 'vm', 'vm-01', 'official-cc'])?.enabled).toBe(
         false
       )
       recordedQueries.length = 0
-      renderToStaticMarkup(
+      expect(desktopCard).not.toHaveBeenCalled()
+      const stream = await renderToReadableStream(
         <QueryClientProvider client={client}>{desktop}</QueryClientProvider>
       )
+      await stream.allReady
+      await stream.cancel()
+      expect(desktopCard).toHaveBeenCalled()
+      expect(desktopCard.mock.lastCall?.[0].vm.id).toBe('vm-01')
       expect(findQuery(['panel', 'vm', 'vm-01', 'official-cc'])).toBeUndefined()
     }
     try {
-      renderOverview()
+      await renderOverview()
       expect(findQuery(desktopKey)?.enabled).toBe(false)
       const item = detailHarness.menuItems.find(
         ({ label }) => label === '浏览器桌面'
       )
       expect(item?.onSelect).toBeDefined()
       item?.onSelect?.()
-      renderOverview()
+      await renderOverview()
       expect(findQuery(desktopKey)?.enabled).toBe(true)
     } finally {
       detailHarness.hooks = null
+      desktopCard.mockRestore()
       panels.mockRestore()
     }
   })
@@ -789,6 +804,23 @@ describe('VM today sort wording and query convergence', () => {
     }
   })
 })
+
+// 浅渲染继续核对最内层的 ConfirmDialog，覆盖模板转发的危险样式和对象标识。
+async function renderVmConfirmation(
+  element: ReactElement<Record<string, unknown>>
+) {
+  const { VmConfirmDialog } = await import('./vm-confirm-dialog')
+  expect(element.type).toBe(VmConfirmDialog)
+  const dialog = VmConfirmDialog(
+    element.props as React.ComponentProps<typeof VmConfirmDialog>
+  )
+  expect(dialog.type).toBe(
+    (await import('@/components/confirm-dialog')).ConfirmDialog
+  )
+  expect(dialog.props.destructive).toBe(true)
+  expect(dialog.props.title).toContain('vm-01')
+  return dialog
+}
 
 const defaultIsServer = environmentManager.isServer()
 
@@ -1822,8 +1854,15 @@ describe('VM destructive action confirmations', () => {
         onDelete: vi.fn(),
         children: null,
       })
+      const { VmConfirmDialog } = await import('./vm-confirm-dialog')
+      const recoverTree = await renderVmConfirmation(
+        findNodes(
+          providerTree,
+          (el) => el.type === VmConfirmDialog && el.props.open === true
+        )[0]
+      )
       const recoverDialog = findNodes(
-        providerTree,
+        recoverTree,
         (el) => el.type === ConfirmDialog && el.props.open === true
       )[0]
       expect(recoverDialog).toBeDefined()
@@ -1881,8 +1920,20 @@ describe('VM destructive action confirmations', () => {
           ) => void
         )(vm1, row1Trigger)
         listTree = hList.render(VmListPage, {})
-        const delDlg = findNodes(
+        const { VmDeleteDialog } = await import('./vm-delete-dialog')
+        const deletion = findNodes(
           listTree,
+          (el) => el.type === VmDeleteDialog
+        )[0]
+        expect(deletion).toBeDefined()
+        const deleteTree = await renderVmConfirmation(
+          VmDeleteDialog(
+            deletion.props as React.ComponentProps<typeof VmDeleteDialog>
+          )
+        )
+        expect(deleteTree.props.initialFocusRef).toBeDefined()
+        const delDlg = findNodes(
+          deleteTree,
           (el) => el.type === ListConfirmDialog && el.props.open === true
         )[0]
         expect(delDlg).toBeDefined()
@@ -2437,8 +2488,15 @@ describe('VM destructive action confirmations', () => {
         ;(resetBtn.props.onClick as () => void)()
         expect(h.apiMock).not.toHaveBeenCalled()
         circuitTree = h.render(CircuitField, circuitProps)
+        const { VmConfirmDialog } = await import('./vm-confirm-dialog')
+        const circuitConfirm = await renderVmConfirmation(
+          findElements(
+            circuitTree,
+            (el) => el.type === VmConfirmDialog && el.props.open === true
+          )[0]
+        )
         const circuitDialog = findElements(
-          circuitTree,
+          circuitConfirm,
           (el) => el.type === ConfirmDialog && el.props.open === true
         )[0]
         expect(circuitDialog).toBeDefined()
@@ -2484,8 +2542,15 @@ describe('VM destructive action confirmations', () => {
           slots: [slot],
           children: null,
         })
+        const { VmConfirmDialog } = await import('./vm-confirm-dialog')
+        const recoverTree = await renderVmConfirmation(
+          findElements(
+            providerTree,
+            (el) => el.type === VmConfirmDialog && el.props.open === true
+          )[0]
+        )
         const recoverDialog = findElements(
-          providerTree,
+          recoverTree,
           (el) =>
             el.type === ConfirmDialog &&
             el.props.open === true &&

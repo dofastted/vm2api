@@ -5,10 +5,10 @@ import type { VmPerms } from '@/features/vm/vm-perms'
 /** 列表页所有行 / 卡片共用的槽位操作；由 VmActionsProvider 提供。 */
 export type VmActions = {
   openDetail: (vm: Vm) => void
-  openTest: (vm: Vm) => void
+  openTest: (vm: Vm, trigger?: HTMLElement | null) => void
   openStats: (vm: Vm) => void
-  openReauth: (vm: Vm) => void
-  openRecovery: (vm: Vm) => void
+  openReauth: (vm: Vm, trigger?: HTMLElement | null) => void
+  openRecovery: (vm: Vm, trigger?: HTMLElement | null) => void
   openProxy?: (vm: Vm) => void
   openPackage?: (vm: Vm) => void
   refreshToken: (vm: Vm) => void

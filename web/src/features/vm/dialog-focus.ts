@@ -6,8 +6,10 @@ export function restoreDialogFocus(ref?: RefObject<HTMLElement | null>) {
     if (!trigger?.isConnected) return
     event.preventDefault()
     // 切换弹窗时，焦点归新弹窗所有。
-    if (document.activeElement?.closest('[role="dialog"][data-state="open"]'))
-      return
+    const active = document.activeElement?.closest(
+      '[role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"]'
+    )
+    if (active && !active.contains(trigger)) return
     trigger.focus({ preventScroll: true })
   }
 }

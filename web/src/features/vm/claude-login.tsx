@@ -1,32 +1,37 @@
 import { useEffect, useRef, useState } from 'react'
 import { useMutation } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
-import { Copy, ExternalLink, Keyboard, SquareTerminal } from 'lucide-react'
+import { Copy, ExternalLink, SquareTerminal } from 'lucide-react'
 import { toast } from 'sonner'
 import { copyText } from '@/lib/clipboard'
-import { importErrorMessage } from '@/lib/import-errors'
 import { loginAuthCode, type LoginCommit } from '@/lib/login-terminal'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import {
-  type LoginTerminalHandle,
-  WsTerminal,
-} from '@/components/ws-terminal-lazy'
+import type { LoginTerminalHandle } from '@/components/ws-terminal-lazy'
+import type { CredentialBindings } from './credential-panel'
 import { prepareLoginTerminal } from './login-terminal-start'
+import { VmDialogActions } from './vm-dialog-actions'
 
 /**
  * Native CC obtains the grant; the panel importer remains its owner.
  */
 export function ClaudeLogin({
+  bindings: { WsTerminal, Keyboard, importErrorMessage },
   vm,
   disabled,
   desktopSupported,
+  onActiveChange,
   onLogin,
 }: {
+  bindings: Pick<
+    CredentialBindings,
+    'WsTerminal' | 'Keyboard' | 'importErrorMessage'
+  >
   vm: Vm
   disabled?: boolean
   desktopSupported?: boolean
+  onActiveChange?: (active: boolean) => void
   onLogin: (result: LoginCommit) => void | Promise<void>
 }) {
   const [expanded, setExpanded] = useState(false)
@@ -56,6 +61,7 @@ export function ClaudeLogin({
   }, [submitted, committed])
 
   function expand(next: boolean) {
+    onActiveChange?.(next)
     setExpanded(next)
     setCallback('')
     if (next) {
@@ -76,7 +82,6 @@ export function ClaudeLogin({
     if (!canSubmit || !code || submitted || !terminal.current?.paste(code)) {
       return
     }
-    setCallback('')
     setSubmitted(true)
   }
 
@@ -88,27 +93,31 @@ export function ClaudeLogin({
           ? '生成链接后可打开「浏览器桌面」完成登录，再切回粘贴授权码。'
           : null}
       </p>
-      <Button
-        type='button'
-        size='sm'
-        disabled={disabled || start.isPending}
-        onClick={() => expand(!expanded)}
-      >
-        <SquareTerminal className='size-4' aria-hidden='true' />
-        {expanded ? '收起授权面板（放弃本次授权）' : '生成授权链接'}
-      </Button>
+      <VmDialogActions pending={submitted || start.isPending}>
+        <Button
+          type='button'
+          size='sm'
+          variant={expanded ? 'outline' : 'default'}
+          disabled={disabled || start.isPending || submitted}
+          onClick={() => expand(!expanded)}
+        >
+          <SquareTerminal className='size-4' aria-hidden='true' />
+          {expanded ? '放弃本次授权' : '生成授权链接'}
+        </Button>
+      </VmDialogActions>
       {expanded ? (
         <section
           aria-label='Claude Code 授权'
           className='flex flex-col gap-0 overflow-hidden rounded-lg border'
         >
           <header className='flex shrink-0 flex-col gap-2 border-b px-4 py-3'>
-            <div className='flex items-center justify-between gap-2'>
+            <div className='flex flex-wrap items-center justify-between gap-2'>
               <h3 className='text-sm font-semibold'>Claude Code 授权</h3>
               <Button
                 type='button'
                 size='sm'
-                variant='ghost'
+                variant='outline'
+                disabled={submitted || start.isPending}
                 onClick={() => expand(false)}
               >
                 {committed ? '完成收起' : '收起（放弃本次授权）'}
