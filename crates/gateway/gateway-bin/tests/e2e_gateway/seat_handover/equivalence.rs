@@ -405,6 +405,60 @@ async fn link_only_and_alias_collision() {
 }
 
 #[tokio::test]
+async fn link_only_expiry_and_reset_during_turn() {
+    for codex in [false, true] {
+        for reset in [false, true] {
+            let mut topology = seat_topology(codex, 4, false, &[]);
+            policy(&mut topology, false, 2);
+            topology["config_snapshot"]["pools"][0]["session_ttl_seconds"] = json!(10);
+            let Some(mut m) = Model::new(codex, Route::Direct, topology).await else {
+                return;
+            };
+            let request = |id: &str| seat_request(codex, id);
+            let parent = commit(&m.hot, turn(request("p1"), P, None, false)).await;
+            let req = turn(request("child"), C, Some(P), !codex);
+            let child = commit(&m.hot, req.clone()).await;
+            flush(&m.hot, &m.store).await;
+            assert!(
+                m.store
+                    .load_active_sticky_bindings(m.clock.current_ms())
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            if reset {
+                m.hot.delete_sticky(&StickyQuery {
+                    session_id: Some(req.session_id),
+                    ..Default::default()
+                });
+            }
+            release(&m.hot, child, ReleaseOutcome::Ok);
+            release(&m.hot, parent, ReleaseOutcome::Ok);
+            policy(&mut m.topology, true, 0);
+            m.topology["config_snapshot"]["pools"][0]["session_ttl_seconds"] = json!(60);
+            m.sync();
+            let root = commit(&m.hot, turn(request("p2"), P, None, false)).await;
+            release(&m.hot, root, ReleaseOutcome::Ok);
+            for delay in [9_999, 1] {
+                m.clock.advance_ms(delay);
+                m.hot.reap_expired();
+                let cold = m.restore().await;
+                for side in [&m.hot, &cold] {
+                    let req = turn(request(&format!("probe-{delay}")), G, Some(C), !codex);
+                    let expected = if reset || delay == 1 { 200 } else { 503 };
+                    assert_eq!(
+                        observe(side, req).await.1,
+                        expected,
+                        "codex={codex} reset={reset} delay={delay}"
+                    );
+                }
+            }
+            m.pg.cleanup().await;
+        }
+    }
+}
+
+#[tokio::test]
 async fn claude_grandchild_after_promotion() {
     for collision in [false, true] {
         let Some(pg) = TestPg::open("seat_link_promote").await else {

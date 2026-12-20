@@ -75,6 +75,7 @@ impl SchedulerEngine {
             path,
             expires_at_ms,
             unbound: sticky.is_none().then(|| Arc::new(dto.clone())),
+            publisher: Arc::downgrade(&lease.lifecycle),
         };
         if let Some(id) = alias {
             let lookup = ScopedSessionKey {
@@ -112,7 +113,7 @@ impl SchedulerEngine {
                 return true;
             };
             let id = &link.path.session_id;
-            if q.pool_id.as_ref().is_some_and(|p| p != &key.pool_id)
+            if q.pool_id.as_ref().is_some_and(|p| *p != key.pool_id)
                 || q.model_family.is_some_and(|f| f != key.model_family)
                 || q.session_id.as_ref().is_some_and(|s| s != id)
                 || q.machine_id
@@ -156,6 +157,7 @@ impl SchedulerEngine {
             },
             expires_at_ms: stick.expires_at_ms,
             unbound: None,
+            publisher: Default::default(),
         };
         if let Some(id) = raw {
             self.session_links.insert(
@@ -189,7 +191,7 @@ impl SchedulerEngine {
         let Some((id, raw)) = dto.path.first() else {
             return;
         };
-        if id != &key.session_id && raw.as_ref() != Some(&key.session_id) {
+        if *id != key.session_id && raw.as_ref() != Some(&key.session_id) {
             return;
         }
         if let Some(generation) = dto.generation {
@@ -200,7 +202,7 @@ impl SchedulerEngine {
             if !self.session_sticks.get(&owner).is_some_and(|stick| {
                 stick.generation == generation
                     && stick.raw_session_id == *raw
-                    && stick.root_session_id.as_ref().unwrap_or(id) == &dto.root
+                    && *stick.root_session_id.as_ref().unwrap_or(id) == dto.root
                     && stick.expires_at_ms > now
             }) {
                 return;
@@ -231,6 +233,7 @@ impl SchedulerEngine {
                     },
                     expires_at_ms: dto.expires_at_ms,
                     unbound: dto.generation.is_none().then(|| Arc::new(dto.clone())),
+                    publisher: Default::default(),
                 },
             );
         }

@@ -947,7 +947,17 @@ impl SchedulerEngine {
             // A missing sticky record may have been explicitly deleted. Only
             // link-only commits can renew without the original binding.
             if published == SessionPublication::LinkOnly {
-                self.publish_session_link(lease, None, expires);
+                let _reset = self.sticky_reset.read();
+                if self
+                    .session_links
+                    .get(&lease.session_key)
+                    .is_some_and(|link| {
+                        link.publisher
+                            .ptr_eq(&std::sync::Arc::downgrade(&lease.lifecycle))
+                    })
+                {
+                    self.publish_session_link(lease, None, expires);
+                }
             } else if let Some(mut stick) = self.session_sticks.get_mut(&lease.session_key)
                 && stick.root_session_id.as_ref() == Some(&root.session_id)
                 && stick.stand_in_node.as_ref().unwrap_or(&stick.pinned_node) == lease.node_key

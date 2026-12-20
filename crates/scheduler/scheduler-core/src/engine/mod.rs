@@ -217,6 +217,9 @@ struct SessionLink {
     // Only a link-only publication needs its own reset filters. Sticky
     // publications use the binding's filters under its existing shard lock.
     unbound: Option<Arc<scheduler_proto::SessionLinkDto>>,
+    // A long stream can renew only the publication it still owns. A weak
+    // handle lets the reaper distinguish expiry from explicit revocation.
+    publisher: std::sync::Weak<Mutex<crate::lease::SessionPublication>>,
 }
 
 pub struct SchedulerEngine {
@@ -556,7 +559,7 @@ impl SchedulerEngine {
 
         self.idempotency.retain(|_, v| now <= v.expires_at_ms);
         self.session_links
-            .retain(|_, link| now < link.expires_at_ms);
+            .retain(|_, link| now < link.expires_at_ms || link.publisher.strong_count() > 0);
         self.poison_tracker.retain(|_, v| now <= v.expires_at_ms);
         // A heartbeat can keep a turn active beyond its commit-time sticky TTL.
         let expired: Vec<_> = self
