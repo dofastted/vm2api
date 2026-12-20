@@ -219,7 +219,19 @@ pub struct ProxyService {
     pub anthropic: parking_lot::Mutex<HashMap<String, Value>>,
     /// Exit audit sink (lifecycle events); every explicit command lands here.
     pub audit: Arc<dyn Fn(&ExitAudit) + Send + Sync>,
+    /// The last rows + config a reader copied ([`ProxyService::pool_copy`]).
+    last_copy: parking_lot::Mutex<Arc<PoolRowsCopy>>,
 }
+
+/// A point-in-time copy of the pool rows + config, taken under one short `ctl` lock. Read-only
+/// views (the `/vms` pool phase, slot diagnose, the Gemini inventory) build from it off the lock.
+pub struct PoolRowsCopy {
+    pub rows: Vec<JsObject>,
+    pub config: JsObject,
+}
+
+/// How long a read-only view waits for `ctl` before it answers from the last copy.
+pub const POOL_READ_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 
 impl ProxyService {
     pub fn new(
@@ -230,6 +242,10 @@ impl ProxyService {
         net: Arc<dyn ProxyNet>,
         nodes: Arc<dyn NodeList>,
     ) -> Self {
+        let first = Arc::new(PoolRowsCopy {
+            rows: pool.rows().to_vec(),
+            config: pool.config.clone(),
+        });
         Self {
             ctl: Mutex::new(ExitController::new(pool, slots)),
             persistence,
@@ -238,7 +254,25 @@ impl ProxyService {
             nodes,
             anthropic: parking_lot::Mutex::new(HashMap::new()),
             audit: Arc::new(|_| {}),
+            last_copy: parking_lot::Mutex::new(first),
         }
+    }
+
+    /// The pool rows + config for a read-only view. `ctl` is a FIFO lock that the prober and the
+    /// exit writes hold across their PostgreSQL save, so a reader waits at most `wait` and then
+    /// answers from the last copy instead of queueing behind the save (2.0.233 cutover: the
+    /// `/vms` pool phase took 1.1-17.8 s and a slot diagnose 5.5-6 s waiting here).
+    pub async fn pool_copy(&self, wait: std::time::Duration) -> Arc<PoolRowsCopy> {
+        let Ok(ctl) = tokio::time::timeout(wait, self.ctl.lock()).await else {
+            return self.last_copy.lock().clone();
+        };
+        let copy = Arc::new(PoolRowsCopy {
+            rows: ctl.pool.rows().to_vec(),
+            config: ctl.pool.config.clone(),
+        });
+        drop(ctl);
+        *self.last_copy.lock() = copy.clone();
+        copy
     }
 
     async fn save(&self, ctl: &ExitController<SharedSlots>) -> Result<(), String> {

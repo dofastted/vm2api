@@ -843,6 +843,7 @@ pub fn slot_payload_source(
 pub struct ClusterFacts {
     pub images: Arc<vm2_cluster::node_images::SlotImageJobs>,
     pub allow_tcg: bool,
+    pub host_memory: Option<Arc<vm2_slotjobs::host_memory::HostMemoryPressure>>,
 }
 
 impl vm2_panel::handlers::cluster_manager::PreflightFacts for ClusterFacts {
@@ -858,9 +859,20 @@ impl vm2_panel::handlers::cluster_manager::PreflightFacts for ClusterFacts {
     fn allow_tcg(&self) -> bool {
         self.allow_tcg
     }
-    fn memory_pressure(&self, _node_id: &str) -> Value {
-        Value::Null
+    fn memory_pressure(&self, node_id: &str) -> Value {
+        host_memory_pressure_of(self.host_memory.as_deref(), node_id)
     }
+}
+
+/// `hostMemoryPressureOf(node.id)`: `{ level, ratio }` once the node was sampled, else null.
+fn host_memory_pressure_of(
+    hm: Option<&vm2_slotjobs::host_memory::HostMemoryPressure>,
+    node_id: &str,
+) -> Value {
+    hm.and_then(|hm| hm.pressure_of(node_id)).map_or(
+        Value::Null,
+        |(level, ratio)| serde_json::json!({ "level": level.as_str(), "ratio": ratio }),
+    )
 }
 
 /// vm2-slot's local KVM probe for the cluster's local status (`probeLocalKvm`, non-nested host
@@ -1312,6 +1324,36 @@ pub(crate) fn refresh_worker_bin<'a>(get: impl Fn(&str) -> Option<&'a str>) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `GET /api/panel/cluster/nodes` field parity: Node's `_view` carries
+    /// `memory_pressure: hostMemoryPressureOf(node.id)` = `{ level, ratio }` of a sampled node
+    /// (null before the first sample); Rust always answered null.
+    #[test]
+    fn cluster_node_memory_pressure_reports_the_sampled_level_and_ratio() {
+        use vm2_slot::jscompat_local::json::JsValue;
+        struct NoNodes;
+        impl vm2_slotjobs::world::NodeHooks for NoNodes {}
+        let routing: Arc<JsValue> = Arc::new(vm2_slot::json_bridge::from_serde(&json!({
+            "host_memory_pressure": { "enabled": true }
+        })));
+        let hm = vm2_slotjobs::host_memory::HostMemoryPressure::new(
+            Arc::new(move || routing.clone()),
+            Arc::new(|| None),
+            Arc::new(NoNodes),
+            Arc::new(|| 1_800_000_000_000),
+        );
+        let cfg = hm.config();
+        hm.sample("node-a", 100.0, 5.0, 1_800_000_000_000, &cfg);
+        assert_eq!(
+            host_memory_pressure_of(Some(&hm), "node-a"),
+            json!({ "level": "critical", "ratio": 0.05 })
+        );
+        assert_eq!(
+            host_memory_pressure_of(Some(&hm), "node-unsampled"),
+            Value::Null
+        );
+        assert_eq!(host_memory_pressure_of(None, "node-a"), Value::Null);
+    }
 
     #[test]
     fn file_credentials_checks_codex_credentials_and_flags() {

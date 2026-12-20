@@ -49,6 +49,7 @@ pub mod services;
 pub mod session;
 pub mod shop_route;
 pub mod slot_archive;
+pub mod slot_inventory;
 pub mod slot_judge;
 pub mod slot_reconciler;
 pub mod slot_retire;

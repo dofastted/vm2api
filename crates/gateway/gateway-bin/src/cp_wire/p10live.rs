@@ -985,6 +985,9 @@ impl vm2_panel::p10::SchedulerView for ProcessSchedulerView {
 
 // ------------------------------------------------------------------------------ pool live
 
+/// How long the pools build waits for the Gemini host's environment list.
+const GEMINI_LIST_WAIT: std::time::Duration = std::time::Duration::from_millis(1_500);
+
 /// The pool views' live context (`assembleLiveContext`).
 pub struct ProcessPoolLive {
     pub engine: Arc<SchedulerEngine>,
@@ -1037,12 +1040,16 @@ impl vm2_panel::p10::PoolLive for ProcessPoolLive {
             }
         }
         let host = self.gemini_host.clone();
+        // Node reads the in-memory scheduler list here; the host round-trip is bounded so a busy
+        // Gemini host cannot hold the pools build (and its blocking thread) past the wait. On a
+        // timeout the previous list is kept, however old.
         let fetched = match tokio::runtime::Handle::try_current() {
             Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
                 tokio::task::block_in_place(|| {
                     h.block_on(async move {
-                        host.call("list", json!({}))
+                        tokio::time::timeout(GEMINI_LIST_WAIT, host.call("list", json!({})))
                             .await
+                            .ok()?
                             .ok()
                             .and_then(|v| v.get("environments").and_then(Value::as_array).cloned())
                     })
@@ -1429,44 +1436,61 @@ impl LiveListInputs {
 }
 
 impl ProcessDashboardFacts {
-    async fn pool_snapshot_async(&self) -> Option<Value> {
-        let vms = self.slots.list_views().await;
+    /// The pool rows + config for the views: one bounded read of `ProxyService.ctl` (the prober
+    /// and exit writes hold it across their PostgreSQL save), the previous copy when it stays busy.
+    /// The 1000+ public views are built from the copy off the lock, on a blocking thread: building
+    /// them under the lock made every `/vms` build, probe and Gemini inventory queue behind each
+    /// other (`pool=` 1.1-17.8 s in the 2.0.233 cutover).
+    async fn pool_rows(&self) -> Arc<vm2_panel::handlers::proxies::PoolRowsCopy> {
+        self.proxies
+            .pool_copy(vm2_panel::handlers::proxies::POOL_READ_WAIT)
+            .await
+    }
+
+    pub(crate) async fn pool_snapshot_async(&self) -> Option<Value> {
+        let (vms, pool) = tokio::join!(self.slots.list_views(), self.pool_rows());
         let nodes = self.cluster_nodes.nodes();
-        let ctl = self.proxies.ctl.lock().await;
-        let anthropic = |_p: &vm2_slot::jscompat_local::json::JsObject| -> Option<Value> { None };
-        let input = vm2_panel::handlers::proxy_view::SnapshotInput {
-            rows: ctl.pool.rows(),
-            config: &ctl.pool.config,
-            facts: vm2_panel::handlers::proxy_view::SlotFacts {
-                vms: &vms,
-                nodes: &nodes,
-            },
-            probing: false,
-            anthropic: &anthropic,
-        };
-        Some(Value::Object(
-            vm2_panel::handlers::proxy_view::pool_snapshot(&input),
-        ))
+        tokio::task::spawn_blocking(move || {
+            let anthropic =
+                |_p: &vm2_slot::jscompat_local::json::JsObject| -> Option<Value> { None };
+            let input = vm2_panel::handlers::proxy_view::SnapshotInput {
+                rows: &pool.rows,
+                config: &pool.config,
+                facts: vm2_panel::handlers::proxy_view::SlotFacts {
+                    vms: &vms,
+                    nodes: &nodes,
+                },
+                probing: false,
+                anthropic: &anthropic,
+            };
+            Value::Object(vm2_panel::handlers::proxy_view::pool_snapshot(&input))
+        })
+        .await
+        .ok()
     }
 
     async fn proxy_snapshot_async(&self) -> Option<Value> {
-        let vms = self.slots.list_views().await;
+        let (vms, pool) = tokio::join!(self.slots.list_views(), self.pool_rows());
         let nodes = self.cluster_nodes.nodes();
-        let ctl = self.proxies.ctl.lock().await;
-        let anthropic = |_p: &vm2_slot::jscompat_local::json::JsObject| -> Option<Value> { None };
-        let input = vm2_panel::handlers::proxy_view::SnapshotInput {
-            rows: ctl.pool.rows(),
-            config: &ctl.pool.config,
-            facts: vm2_panel::handlers::proxy_view::SlotFacts {
-                vms: &vms,
-                nodes: &nodes,
-            },
-            probing: false,
-            anthropic: &anthropic,
-        };
-        Some(Value::Object(
-            vm2_panel::handlers::proxy_view::panel_snapshot(&input, "admin", None),
-        ))
+        tokio::task::spawn_blocking(move || {
+            let anthropic =
+                |_p: &vm2_slot::jscompat_local::json::JsObject| -> Option<Value> { None };
+            let input = vm2_panel::handlers::proxy_view::SnapshotInput {
+                rows: &pool.rows,
+                config: &pool.config,
+                facts: vm2_panel::handlers::proxy_view::SlotFacts {
+                    vms: &vms,
+                    nodes: &nodes,
+                },
+                probing: false,
+                anthropic: &anthropic,
+            };
+            Value::Object(vm2_panel::handlers::proxy_view::panel_snapshot(
+                &input, "admin", None,
+            ))
+        })
+        .await
+        .ok()
     }
 }
 

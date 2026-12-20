@@ -1245,6 +1245,7 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
             facts: Arc::new(ClusterFacts {
                 images: i.slots.images.clone(),
                 allow_tcg: i.slots.allow_tcg,
+                host_memory: Some(i.host_memory.clone()),
             }),
             migrations: crate::cp_wire::p6::migrations(
                 &i.slots,
@@ -1495,6 +1496,12 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
         i.engine.clone(),
         i.role.clone(),
         i.data_dir.clone(),
+        crate::cp_wire::slot_lifecycle::InventorySources::from_env(
+            i.env,
+            &i.project_root,
+            &i.data_dir,
+            Some(i.gemini_host.clone()),
+        ),
     ))
     .build();
     let _ = scope_slots.state.set(state.clone());

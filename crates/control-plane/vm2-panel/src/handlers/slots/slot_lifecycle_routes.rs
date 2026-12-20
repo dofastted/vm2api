@@ -519,7 +519,13 @@ pub async fn lifecycle_reconcile_get(
         ),
         Some(r) => json(
             StatusCode::OK,
-            &json!({ "ok": true, "data": r, "running": running, "last_error": safe_last_error }),
+            &json!({
+                "ok": true,
+                "data": r,
+                "running": running,
+                "last_error": safe_last_error,
+                "last_tick": b.reconciler.last_tick(),
+            }),
         ),
     }
 }
@@ -900,8 +906,11 @@ mod p1_3_and_p2_2_archive_http_tests {
                 vec![json!({
                     "check": "H1",
                     "id": "archive",
+                    "archives": 3,
+                    "bytes": 0,
+                    "max_bytes": 0,
                     "expired": 1,
-                    "detail": "slot archive exceeds cap or retention window"
+                    "oldest": null,
                 })],
             ))
         }
@@ -1162,7 +1171,7 @@ mod p1_3_and_p2_2_archive_http_tests {
             "Round 11 P2-2: /lifecycle/reconcile/fix leaked internal path {secret_path}: {raw_c}"
         );
         let doc_c: Value = serde_json::from_str(&raw_c).unwrap();
-        assert_eq!(doc_c["data"]["reconcile"]["fixed"], json!(0));
+        assert_eq!(doc_c["data"]["reconcile"]["fixed"]["H1"], json!(0));
         assert_eq!(doc_c["data"]["reconcile"]["skipped"], json!(1));
         assert!(
             doc_c["data"]["reconcile"]["error_count"]
@@ -1343,6 +1352,95 @@ mod p1_3_and_p2_2_archive_http_tests {
             reloaded["generated_at"],
             json!(crate::jscompat_local::iso_from_ms(now_ms)),
             "persisted last.json generated_at must advance from seeded Node snapshot"
+        );
+        // Blocker 3 (2.0.233 cutover): the Rust report is Node's `last.json`, key for key and in
+        // Node's order (`buildInventory` + CLI `root`/`collect_errors` + runner `duration_ms` +
+        // reconciler `reconcile`), never the old stripped Rust-only shape.
+        let keys: Vec<&str> = reloaded
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "version",
+                "generated_at",
+                "totals",
+                "coverage",
+                "not_covered",
+                "summary",
+                "dead_by_class",
+                "items",
+                "dead",
+                "root",
+                "collect_errors",
+                "duration_ms",
+                "reconcile"
+            ],
+            "last.json top-level keys"
+        );
+        assert_eq!(reloaded["version"], json!(2));
+        for k in ["vms", "gemini_environments", "proxies", "hosts"] {
+            assert!(
+                reloaded["totals"].get(k).is_some(),
+                "totals.{k} missing: {}",
+                reloaded["totals"]
+            );
+        }
+        let rec_keys: Vec<&str> = reloaded["reconcile"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            rec_keys,
+            [
+                "at",
+                "duration_ms",
+                "manual",
+                "autofix",
+                "fixes_skipped",
+                "fixed",
+                "new_orphans"
+            ]
+        );
+        assert_eq!(
+            reloaded["reconcile"]["autofix"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .collect::<Vec<_>>(),
+            ["A1", "A2", "A2_full", "B4", "C2", "D1", "D3", "H1"]
+        );
+        for it in reloaded["items"].as_array().unwrap() {
+            for k in [
+                "check",
+                "id",
+                "seen_count",
+                "first_seen",
+                "confirmed",
+                "fixable",
+            ] {
+                assert!(it.get(k).is_some(), "item.{k} missing: {it}");
+            }
+            for k in ["detail", "scans", "first_seen_at"] {
+                assert!(it.get(k).is_none(), "Rust-only item.{k} leaked: {it}");
+            }
+        }
+        let (st, doc) = send(app.clone(), "GET", "/api/panel/lifecycle/reconcile", "").await;
+        assert_eq!(st, StatusCode::OK);
+        let wrapper: Vec<&str> = doc
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            wrapper,
+            ["ok", "data", "running", "last_error", "last_tick"]
         );
 
         // 3-11. Exercise EVERY remaining `/api/panel/lifecycle/*` route for full route parity.

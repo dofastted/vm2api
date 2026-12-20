@@ -830,6 +830,59 @@ pub struct GatewaySlotReconcileRuntime {
     pub slots: Arc<SlotPlane>,
     pub store: Vm2Store,
     pub data_dir: PathBuf,
+    /// Inputs of the read-only inventory collector (`scripts/slot-inventory.mjs`).
+    pub inventory: InventorySources,
+}
+
+/// What the inventory collector reads beyond the slot plane (`collectSnapshot`).
+pub struct InventorySources {
+    /// The Gemini host's own `list` (no seat reconcile).
+    pub gemini_host: Option<Arc<dyn vm2_gemini_admin::host_api::HostApi>>,
+    /// `VM2API_CLUSTER_SOCKET_DIR || <data>/cluster`: one `<node>/docker.sock` per node.
+    pub cluster_sockets: PathBuf,
+    /// CRAG subscription files: `KIN_DATA_DIR || <project>/src/data`.
+    pub crag_data: PathBuf,
+    /// `BASE_IMAGES`: base images new slots build from (present on purpose with no container).
+    pub base_images: Vec<String>,
+    /// `KIN_CODEX_REQUIRE_VM === '1'`.
+    pub codex_require_vm: bool,
+}
+
+impl InventorySources {
+    pub fn from_env(
+        env: &vm2_core::EnvMap,
+        project_root: &std::path::Path,
+        data_dir: &std::path::Path,
+        gemini_host: Option<Arc<dyn vm2_gemini_admin::host_api::HostApi>>,
+    ) -> Self {
+        let get = |k: &str| env.get(k).filter(|v| !v.is_empty()).map(str::to_owned);
+        let senv = crate::cp_wire::slots::slot_env(env);
+        let mut base_images: Vec<String> = Vec::new();
+        for key in vm2_slot::naming::OS_ORDER {
+            base_images.push(vm2_slot::naming::image_for_kernel(key, &senv));
+            base_images.push(vm2_slot::naming::kvm_image_for_kernel(key, &senv));
+        }
+        base_images.push(get("KIN_DESKTOP_IMAGE").unwrap_or_else(|| {
+            format!(
+                "{}/kin-desktop:debian-12",
+                vm2_slot::naming::os_registry(&senv)
+            )
+        }));
+        if let Some(blk) = get("KIN_KVM_STORE_BLK_IMAGE") {
+            base_images.push(blk);
+        }
+        Self {
+            gemini_host,
+            cluster_sockets: get("VM2API_CLUSTER_SOCKET_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| data_dir.join("cluster")),
+            crag_data: get("KIN_DATA_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| project_root.join("src").join("data")),
+            base_images,
+            codex_require_vm: get("KIN_CODEX_REQUIRE_VM").as_deref().map(str::trim) == Some("1"),
+        }
+    }
 }
 
 impl GatewaySlotReconcileRuntime {
@@ -1238,6 +1291,7 @@ fn parse_active_vm_file_id(raw: &str) -> Option<String> {
 
 /// Read `vms/active.json` in ONE single atomic file read (`P2-1` + `P2-3`), returning
 /// `(active_vm_id, raw)` only when the read succeeds and parses a non-empty slot ID.
+#[cfg(test)]
 fn read_active_vm_file_snapshot(project_root: &std::path::Path) -> Option<(String, String)> {
     let raw = std::fs::read_to_string(project_root.join("vms").join("active.json")).ok()?;
     let id = parse_active_vm_file_id(&raw)?;
@@ -1304,279 +1358,14 @@ fn d3_remove_active_vm_file_if_matches(
 #[async_trait]
 impl SlotReconcileRuntime for GatewaySlotReconcileRuntime {
     async fn scan_inventory(&self) -> Result<(usize, Vec<Value>), String> {
-        let vms_dir = self.slots.vm_store.vms_dir();
-        if !std::path::Path::new(&vms_dir).is_dir() {
-            return Err(format!("vms_dir_unreadable: {vms_dir} is not a directory"));
-        }
-        std::fs::read_dir(&vms_dir).map_err(|e| format!("vms_dir_unreadable: {vms_dir}: {e}"))?;
+        let report = self.inventory_report(now_ms()).await?;
+        let total = report["totals"]["vms"].as_u64().unwrap_or(0) as usize;
+        let items = report["items"].as_array().cloned().unwrap_or_default();
+        Ok((total, items))
+    }
 
-        // P1-C: ANY unreadable/malformed slot JSON file MUST mark the scan unreliable/unsafe so
-        // its ID is NEVER treated as absent for A1 proxy unbind or D3 active_vm clear!
-        let (records, skipped) = vm2_slot::vm_file::scan_vm_records(&vms_dir);
-        if !skipped.is_empty() {
-            let names: Vec<String> = skipped.iter().map(|s| format!("{s:?}")).collect();
-            return Err(format!(
-                "vms_dir_partial_read_error: {} unreadable/malformed slot file(s): {}",
-                skipped.len(),
-                names.join(", ")
-            ));
-        }
-        let disk_ids: HashSet<String> = records
-            .into_iter()
-            .map(|(id, _)| id)
-            .filter(|id| !id.starts_with("gemini-") && !id.starts_with("gemini:"))
-            .collect();
-        let total_slots = disk_ids.len();
-
-        let vms_repo = VmsRepo::new(self.store.clone());
-        let pg_rows = vms_repo.list().await.map_err(|e| e.to_string())?;
-        let pg_ids: HashSet<String> = pg_rows
-            .into_iter()
-            .map(|r| r.id)
-            .filter(|id| !id.starts_with("gemini-") && !id.starts_with("gemini:"))
-            .collect();
-
-        let mut items = Vec::new();
-
-        // E1 (STRICTLY REPORT-ONLY): PG `vms` row exists with no `vms/<id>.json` on disk.
-        // Never fixable by any automatic or explicit class!
-        for id in pg_ids.difference(&disk_ids) {
-            items.push(json!({
-                "check": "E1",
-                "kind": "db_row_without_file",
-                "id": id,
-                "vm_id": id,
-                "fixable": false,
-                "detail": "pg vms row has no vm.json on disk (report-only E1)",
-            }));
-        }
-
-        // A1: Stale proxy binding (proxy row lists a `bound_vm_id` absent on disk; split per (proxy_id, vm_id)).
-        // A2: Local idle proxy egress (proxy has 0 bound slots while its local egress helper is still running).
-        let proxy_rows = {
-            let ctl = self.slots.proxies.ctl.lock().await;
-            ctl.pool.rows().to_vec()
-        };
-        let egress_exec = self.slots.egress_runner.exec.get().cloned();
-        for row in &proxy_rows {
-            let pid = row.get("id").map(JsValue::to_js_string).unwrap_or_default();
-            if pid.is_empty() || vm2_slot::naming::is_local_egress_id(&pid) {
-                continue;
-            }
-            let bound = bound_vm_ids_of(row);
-            for bound_id in &bound {
-                if !disk_ids.contains(bound_id)
-                    && !bound_id.starts_with("gemini-")
-                    && !bound_id.starts_with("gemini:")
-                {
-                    items.push(json!({
-                        "check": "A1",
-                        "id": pid,
-                        "proxy_id": pid,
-                        "vm_id": bound_id,
-                        "missing_vm_ids": [bound_id],
-                        "detail": "proxy bound to non-existent slot",
-                    }));
-                }
-            }
-            if bound.is_empty()
-                && egress_exec
-                    .as_ref()
-                    .is_some_and(|exec| exec.helper_alive(&pid))
-            {
-                items.push(json!({
-                    "check": "A2",
-                    "id": pid,
-                    "host": "local",
-                    "detail": "idle local egress helper running with zero bound slots",
-                }));
-            }
-        }
-
-        // A2_full: Deleted-proxy egress residue (`egress-residue.mjs scanResidue`).
-        // P1-B: If Docker network/container inventory is incomplete (`scan.unavailable`), NEVER
-        // emit dependent A2_full orphan items (fail closed against partial inventory!).
-        let live_set = vm2_slot::egress::residue::LiveSet {
-            proxy_ids: proxy_rows
-                .iter()
-                .filter_map(|r| r.get("id").map(JsValue::to_js_string))
-                .filter(|s| !s.is_empty())
-                .collect(),
-            vm_ids: disk_ids.iter().cloned().collect(),
-            complete: true,
-            reason: String::new(),
-        };
-        if let Some(exec) = egress_exec.as_ref() {
-            let scan = exec.scan_egress_residue(&live_set).await;
-            if scan.unavailable.is_empty() {
-                for it in vm2_slot::egress::residue::residue_items(&scan, true) {
-                    items.push(json!({
-                        "check": "A2_full",
-                        "id": it.name,
-                        "kind": it.kind,
-                        "reason": it.reason,
-                        "dir": it.dir,
-                    }));
-                }
-            } else {
-                tracing::warn!(
-                    unavailable = ?scan.unavailable,
-                    "[slot-reconcile] skipping A2_full emission due to incomplete Docker/host inventory"
-                );
-            }
-        } else {
-            // P1-2 (P1-B): NEVER fall back to `scan_run_dirs(..., &[], &live_set)` when the
-            // egress runner is unwired; without Docker network inventory, live rundirs would look
-            // orphaned. Treat unwired egress inventory as unavailable (fail closed).
-            tracing::warn!("[slot-reconcile] skipping A2_full emission: egress_runner is unwired");
-        }
-
-        // B4: Deferred remote slot teardowns recorded in slot archives (`deferred_remote`).
-        // P1-C: Never emit B4 for a slot ID that currently exists on disk or in PG (reused ID).
-        let archive_root = slot_archive_root(&self.data_dir);
-        for dr in vm2_panel::slot_archive::list_deferred_remote_records(&archive_root) {
-            let dr_id = dr.get("id").and_then(Value::as_str).unwrap_or("");
-            if dr_id.is_empty() || disk_ids.contains(dr_id) || pg_ids.contains(dr_id) {
-                continue;
-            }
-            items.push(json!({
-                "check": "B4",
-                "id": dr["id"],
-                "node_id": dr["node_id"],
-                "archive_dir": dr["archive_dir"],
-                "since": dr["since"],
-                "detail": "deferred remote slot teardown pending on cluster node",
-            }));
-        }
-
-        // C2: Watchdog tracking slots that no longer exist on disk (holds + faults + retry/probe state).
-        for tracked_id in self.slots.lifecycle.deps.watchdog.tracked_ids() {
-            if !disk_ids.contains(&tracked_id)
-                && !tracked_id.starts_with("gemini-")
-                && !tracked_id.starts_with("gemini:")
-            {
-                items.push(json!({
-                    "check": "C2",
-                    "id": tracked_id,
-                    "detail": "watchdog tracking non-existent slot",
-                }));
-            }
-        }
-
-        // D1: Orphan child DB rows in the exact 6 Node `D1_FIX_TABLES` (`vm_pool_members`,
-        // `account_runtime`, `sticky_sessions`, `scheduler_node_penalties`,
-        // `scheduler_sticky_bindings`, `scheduler_pool_members`). `vms`, `accounts`, and
-        // `slot_identities` are NEVER touched (`fixable_item` also blocks any ID in `E1`).
-        let d1_refs = vms_repo
-            .list_d1_child_refs()
-            .await
-            .map_err(|e| format!("d1_scan_failed: {e}"))?;
-        for (table, slot_id, node_type) in d1_refs {
-            if !disk_ids.contains(&slot_id)
-                && !slot_id.starts_with("gemini-")
-                && !slot_id.starts_with("gemini:")
-            {
-                let mut item = json!({
-                    "check": "D1",
-                    "id": slot_id,
-                    "table": table,
-                    "detail": "orphan child DB row for missing slot",
-                });
-                if let Some(nt) = node_type
-                    && let Some(obj) = item.as_object_mut()
-                {
-                    obj.insert("node_type".into(), json!(nt));
-                }
-                items.push(item);
-            }
-        }
-
-        // D3: Stale `test_schedule` entries + stale `active_vm` pointers (`vms/active.json` AND
-        // scoped `active_vm:*` settings in PG, matching Node D3 semantics, `P1-A`).
-        for ts_id in self.slots.lifecycle.deps.panel.test_schedule_vm_ids() {
-            if !disk_ids.contains(&ts_id)
-                && !ts_id.starts_with("gemini-")
-                && !ts_id.starts_with("gemini:")
-            {
-                items.push(json!({
-                    "check": "D3",
-                    "id": ts_id,
-                    "kind": "test_schedule",
-                    "detail": "test_schedule entry points to non-existent slot",
-                }));
-            }
-        }
-        // P2-1: Parse BOTH active slot ID AND exact raw content from ONE single read of
-        // `vms/active.json`; if that read fails, emit NO repairable D3 item!
-        if let Some((active, active_raw)) = read_active_vm_file_snapshot(&self.slots.project_root)
-            && !disk_ids.contains(&active)
-            && !active.starts_with("gemini-")
-            && !active.starts_with("gemini:")
-        {
-            items.push(json!({
-                "check": "D3",
-                "id": active,
-                "source": "file",
-                "kind": "active_vm_file",
-                "raw_value": active_raw,
-                "detail": "active.json points to non-existent slot",
-            }));
-        }
-        if let Ok(c) = self.store.db().heavy().await
-            && let Ok(rows) = c
-                .query(
-                    "SELECT key, value FROM settings WHERE starts_with(key, 'active_vm:') OR key = 'active_vm'",
-                    &[],
-                )
-                .await
-        {
-            for r in rows {
-                let key: String = r.get("key");
-                if !is_active_vm_setting_key(&key) {
-                    continue;
-                }
-                let raw_val: String = r.get("value");
-                let target = parse_active_vm_setting_target(&raw_val);
-                if !target.is_empty()
-                    && !disk_ids.contains(&target)
-                    && !target.starts_with("gemini-")
-                    && !target.starts_with("gemini:")
-                {
-                    items.push(json!({
-                        "check": "D3",
-                        "id": target,
-                        "source": "pg_setting",
-                        "kind": "active_vm_setting",
-                        "setting_key": key,
-                        "raw_value": raw_val,
-                        "detail": "scoped active_vm setting points to non-existent slot",
-                    }));
-                }
-            }
-        }
-
-        // H1: Slot archive exceeds byte cap or retention window.
-        let usage = slot_archive_usage(&archive_root);
-        let total_bytes = usage.get("bytes").and_then(Value::as_u64).unwrap_or(0);
-        let max_age_ms = (DEFAULT_ARCHIVE_MAX_AGE_DAYS as i64) * 86_400_000;
-        let cutoff = now_ms() - max_age_ms;
-        let expired_count =
-            vm2_panel::slot_archive::list_slot_archive_records(&archive_root, true, 0)
-                .into_iter()
-                .filter(|e| e.at_ms < cutoff)
-                .count();
-        if total_bytes > DEFAULT_ARCHIVE_MAX_BYTES || expired_count > 0 {
-            items.push(json!({
-                "check": "H1",
-                "id": "archive",
-                "bytes": total_bytes,
-                "max_bytes": DEFAULT_ARCHIVE_MAX_BYTES,
-                "expired": expired_count,
-                "detail": "slot archive exceeds cap or retention window",
-            }));
-        }
-
-        Ok((total_slots, items))
+    async fn collect_inventory(&self, now_ms: i64) -> Result<Value, String> {
+        self.inventory_report(now_ms).await
     }
 
     async fn fix_item(&self, item: &Value) -> Result<Value, String> {
@@ -2026,7 +1815,10 @@ impl SlotReconcileRuntime for GatewaySlotReconcileRuntime {
                         "id": vm_id,
                     }));
                 }
-                if source == Some("file") || kind == "active_vm_file" || kind == "active_vm:default"
+                if source == Some("file")
+                    || kind == "active_vm_file"
+                    || kind == "active_vm:file"
+                    || kind == "active_vm:default"
                 {
                     // P2-1: Require the exact scanned `raw_value` for file-backed D3 repair
                     // (never skip pointer version comparison!).
@@ -2123,6 +1915,7 @@ impl vm2_panel::store::SettingsStore for SettingsRepoStore {
 }
 
 /// Assemble the [`SlotLifecycleBundle`] mounted on [`vm2_panel::PanelState`].
+#[allow(clippy::too_many_arguments)]
 pub fn build_slot_lifecycle_bundle(
     slots: Arc<SlotPlane>,
     host: Arc<HostPlane>,
@@ -2131,6 +1924,7 @@ pub fn build_slot_lifecycle_bundle(
     engine: Arc<SchedulerEngine>,
     role: Arc<vm2_core::role::RoleCell>,
     data_dir: PathBuf,
+    inventory: InventorySources,
 ) -> Arc<SlotLifecycleBundle> {
     let settings_store: Arc<dyn vm2_panel::store::SettingsStore> =
         Arc::new(SettingsRepoStore(SettingsRepo::new(store.clone())));
@@ -2160,6 +1954,7 @@ pub fn build_slot_lifecycle_bundle(
         slots: Arc::clone(&slots),
         store: store.clone(),
         data_dir: data_dir.clone(),
+        inventory,
     });
     let reconciler = Arc::new(
         SlotReconciler::new(
@@ -2245,9 +2040,752 @@ pub fn register_jobs(runner: &Arc<JobRunner>, bundle: Arc<SlotLifecycleBundle>) 
     );
 }
 
+// ---------------------------------------------------------------------------------------------
+// Read-only slot inventory collector (`scripts/slot-inventory.mjs` `collectSnapshot`).
+
+/// `TABLES`: one read per table, each behind its own savepoint (verbatim Node SQL).
+const INVENTORY_NOW_MS: &str = "(extract(epoch FROM now()) * 1000)::bigint";
+fn inventory_tables() -> Vec<(&'static str, String)> {
+    vec![
+        ("vms", "SELECT id, status, email FROM vms".into()),
+        ("vm_pools", "SELECT id, name, enabled FROM vm_pools".into()),
+        ("vm_pool_members", "SELECT pool_id, vm_id FROM vm_pool_members".into()),
+        ("scheduler_pools", "SELECT id, name, enabled FROM scheduler_pools".into()),
+        (
+            "scheduler_pool_members",
+            "SELECT pool_id, node_type, node_id FROM scheduler_pool_members".into(),
+        ),
+        (
+            "scheduler_node_penalties",
+            "SELECT node_type, node_id FROM scheduler_node_penalties".into(),
+        ),
+        (
+            "scheduler_sticky_bindings",
+            format!(
+                "SELECT node_type, node_id FROM scheduler_sticky_bindings WHERE expires_at_ms > {INVENTORY_NOW_MS}"
+            ),
+        ),
+        (
+            "sticky_sessions",
+            format!(
+                "SELECT vm_id FROM sticky_sessions WHERE expires_at IS NULL OR expires_at > {INVENTORY_NOW_MS}"
+            ),
+        ),
+        ("accounts", "SELECT id, vm_id, last_used_at FROM accounts".into()),
+        ("account_runtime", "SELECT account_id, vm_id FROM account_runtime".into()),
+        (
+            "slot_identities",
+            "SELECT slot_id, raw_id, provider, slot_code, active FROM slot_identities".into(),
+        ),
+        ("api_key_pool_bindings", "SELECT pool_id FROM api_key_pool_bindings".into()),
+        (
+            "proxies",
+            "SELECT id, bound_vm_id, enabled, status, owner_user_id, geo_ip, label, deleted_at, to_jsonb(p)->'retired_for' AS retired_for FROM proxies p".into(),
+        ),
+    ]
+}
+const INVENTORY_SETTINGS_SQL: &str = "SELECT key, value FROM settings WHERE key IN ('afo_supplier_tags','gemini_slot_prefs','active_vm') OR key LIKE 'vm_test_schedule:%'";
+
+/// `readDb`: one READ ONLY transaction with short lock/statement timeouts; each read behind a
+/// savepoint, so a failed table comes back `null` (listed in `errors`) and the rest go on.
+async fn inventory_read_db(store: &Vm2Store) -> Result<Value, String> {
+    let mut conn = store.db().heavy().await.map_err(|e| e.to_string())?;
+    let tx = conn
+        .build_transaction()
+        .read_only(true)
+        .start()
+        .await
+        .map_err(|e| e.to_string())?;
+    tx.batch_execute("SET LOCAL lock_timeout = '2s'; SET LOCAL statement_timeout = '30s'")
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut out = Map::new();
+    let mut errors = Map::new();
+    let mut reads: Vec<(&str, String)> = inventory_tables();
+    reads.push(("settings", INVENTORY_SETTINGS_SQL.to_owned()));
+    for (name, sql) in reads {
+        tx.batch_execute("SAVEPOINT inv")
+            .await
+            .map_err(|e| e.to_string())?;
+        let wrapped = format!("SELECT coalesce(json_agg(t), '[]'::json) AS rows FROM ({sql}) t");
+        let rows = match tx.query_one(wrapped.as_str(), &[]).await {
+            Ok(row) => {
+                tx.batch_execute("RELEASE SAVEPOINT inv")
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Some(row.get::<_, Value>("rows"))
+            }
+            Err(e) => {
+                let _ = tx.batch_execute("ROLLBACK TO SAVEPOINT inv").await;
+                errors.insert(name.to_owned(), json!(e.to_string()));
+                None
+            }
+        };
+        if name == "settings" {
+            let settings = rows.map(|r| {
+                Value::Object(
+                    r.as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|row| {
+                            Some((
+                                row.get("key")?.as_str()?.to_owned(),
+                                row.get("value").cloned().unwrap_or(Value::Null),
+                            ))
+                        })
+                        .collect(),
+                )
+            });
+            out.insert("settings".into(), settings.unwrap_or(Value::Null));
+        } else {
+            out.insert(name.to_owned(), rows.unwrap_or(Value::Null));
+        }
+    }
+    let _ = tx.rollback().await;
+    out.insert("errors".into(), Value::Object(errors));
+    Ok(Value::Object(out))
+}
+
+/// `parseJson(v, fallback)`: objects as they are, JSON text parsed, anything else the fallback.
+fn inventory_parse_json(v: Option<&Value>, fallback: Value) -> Value {
+    match v {
+        None | Some(Value::Null) => fallback,
+        Some(Value::String(t)) => serde_json::from_str(t).unwrap_or(fallback),
+        Some(other) => other.clone(),
+    }
+}
+
+/// `readSlotFiles(root)`: slot records, slot dirs, chat files, the `active.json` pointer.
+fn inventory_read_slot_files(root: &std::path::Path) -> Value {
+    let dir = root.join("vms");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return json!({
+            "vms": null, "vmDirs": null, "chatFiles": [], "active": null,
+            "errors": [format!("cannot read {}", dir.display())],
+        });
+    };
+    let entries: Vec<std::fs::DirEntry> = entries.filter_map(Result::ok).collect();
+    let dir_s = dir.to_string_lossy().into_owned();
+    let mut vms = Vec::new();
+    let mut errors = Vec::new();
+    for name in vm2_slot::vm_file::list_vm_record_files(&dir_s) {
+        let base = &name[..name.len() - 5];
+        match std::fs::read_to_string(dir.join(&name))
+            .map_err(|e| e.to_string())
+            .and_then(|t| serde_json::from_str::<Value>(&t).map_err(|e| e.to_string()))
+        {
+            Ok(Value::Object(mut o)) => {
+                let id_ok = o.get("id").is_some_and(|v| match v {
+                    Value::Null => false,
+                    Value::Bool(b) => *b,
+                    Value::String(t) => !t.is_empty(),
+                    Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0),
+                    _ => true,
+                });
+                if !id_ok {
+                    o.insert("id".into(), json!(base));
+                }
+                vms.push(Value::Object(o));
+            }
+            Ok(_) => {}
+            Err(e) => errors.push(json!(format!("{name}: {e}"))),
+        }
+    }
+    let mut vm_dirs = Vec::new();
+    let mut chat_files = Vec::new();
+    for e in &entries {
+        let Ok(name) = e.file_name().into_string() else {
+            continue;
+        };
+        let Ok(ft) = e.file_type() else { continue };
+        if ft.is_dir()
+            && !name.starts_with('.')
+            && !vm2_slot::vm_file::is_reserved_vm_id(&name)
+            && name != "run"
+        {
+            vm_dirs.push(json!(name));
+        } else if ft.is_file()
+            && let Some(id) = name.strip_suffix("-chat.json")
+        {
+            chat_files.push(json!(id));
+        }
+    }
+    let active_raw = std::fs::read_to_string(dir.join("active.json")).ok();
+    let active = active_raw
+        .as_deref()
+        .and_then(|t| serde_json::from_str::<Value>(t).ok())
+        .and_then(|v| v.get("active_vm").cloned())
+        .unwrap_or(Value::Null);
+    json!({
+        "vms": vms, "vmDirs": vm_dirs, "chatFiles": chat_files, "active": active,
+        "active_raw": active_raw, "errors": errors,
+    })
+}
+
+/// `readCragScope(base, scope)`: only vm ids and flags are kept, never permits or keys.
+fn inventory_read_crag_scope(base: &std::path::Path, scope: &str) -> Value {
+    if !base.exists() {
+        return Value::Null;
+    }
+    let read = |p: std::path::PathBuf| {
+        std::fs::read_to_string(p)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+    };
+    let private = base.join("private");
+    let roster = read(private.join("roster.json")).filter(|v| !v.is_null());
+    let deferred_file = if scope == "gemini" {
+        "deferred-releases.json"
+    } else {
+        "deleted-slots.json"
+    };
+    let deferred_raw = read(private.join(deferred_file));
+    let deferred: Vec<Value> = match &deferred_raw {
+        Some(Value::Array(a)) => a.clone(),
+        Some(v) => v
+            .get("entries")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let or_null = |v: Option<&Value>| {
+        v.filter(|x| {
+            !matches!(x, Value::Null | Value::Bool(false)) && x != &&json!("") && x != &&json!(0)
+        })
+        .cloned()
+        .unwrap_or(Value::Null)
+    };
+    let nullish = |v: Option<&Value>| v.cloned().unwrap_or(Value::Null);
+    json!({
+        "roster_intent": roster.map(|r| json!({
+            "vm_id": or_null(r.get("vm_id")),
+            "action": or_null(r.get("action")),
+            "proven": nullish(r.get("proven")),
+            "reclaim": nullish(r.get("reclaim")),
+        })),
+        "redeem_intent": private.join("redeem.json").exists(),
+        "sync_pending": base.join("public").join("sync-pending").exists(),
+        "deferred_releases": deferred.iter().map(|d| json!({
+            "vm_id": or_null(d.get("vm_id").filter(|v| !v.is_null() && v != &&json!("")).or_else(|| d.get("id"))),
+            "proven": nullish(d.get("proven")),
+            "at": or_null(d.get("at").filter(|v| !v.is_null() && v != &&json!("")).or_else(|| d.get("deleted_at"))),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// `readHosts(socketDir)`: container and image listings (GET only) on this host and each node.
+async fn inventory_read_hosts(
+    local: &vm2_slot::docker_engine::Engine<vm2_slot::docker_engine::UnixConnector>,
+    socket_dir: &std::path::Path,
+) -> Vec<Value> {
+    use vm2_slot::docker_engine::Engine;
+    let mut nodes: Vec<(String, PathBuf)> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(socket_dir) {
+        for e in rd.filter_map(Result::ok) {
+            let sock = e.path().join("docker.sock");
+            if e.file_type().is_ok_and(|t| t.is_dir())
+                && sock.exists()
+                && let Ok(name) = e.file_name().into_string()
+            {
+                nodes.push((name, sock));
+            }
+        }
+    }
+    nodes.sort();
+    async fn list_one(
+        id: String,
+        docker: &vm2_slot::docker_engine::Engine<vm2_slot::docker_engine::UnixConnector>,
+    ) -> Value {
+        let t = Duration::from_secs(60);
+        let read = |path: &'static str| async move {
+            vm2_cluster::node_containers::docker_json(docker, path, t)
+                .await
+                .map_err(|e| e.message)
+                .map(|v| v.map(|j| to_serde(&j)).unwrap_or(Value::Null))
+        };
+        let res = async {
+            let ps = read("/containers/json?all=1").await?;
+            let images = read("/images/json").await?;
+            Ok::<_, String>((ps, images))
+        }
+        .await;
+        match res {
+            Ok((ps, images)) => {
+                let s = |v: Option<&Value>| v.and_then(Value::as_str).unwrap_or("").to_owned();
+                let containers: Vec<Value> = ps
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|c| {
+                        let name = c
+                            .get("Names")
+                            .and_then(|n| n.get(0))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        json!({
+                            "name": name.strip_prefix('/').unwrap_or(name),
+                            "id": c.get("Id").cloned().unwrap_or(Value::Null),
+                            "image": c.get("Image").cloned().unwrap_or(Value::Null),
+                            "image_id": c.get("ImageID").cloned().unwrap_or(Value::Null),
+                            "state": c.get("State").cloned().unwrap_or(Value::Null),
+                            "status": c.get("Status").cloned().unwrap_or(Value::Null),
+                            "labels": c.get("Labels").filter(|l| l.is_object()).cloned().unwrap_or_else(|| json!({})),
+                        })
+                    })
+                    .collect();
+                let images: Vec<Value> = images
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|i| {
+                        let tags: Vec<Value> = i
+                            .get("RepoTags")
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten()
+                            .filter(|t| t.as_str() != Some("<none>:<none>"))
+                            .cloned()
+                            .collect();
+                        let created = i
+                            .get("Created")
+                            .and_then(Value::as_f64)
+                            .filter(|c| *c != 0.0)
+                            .map_or(Value::Null, |c| {
+                                json!(vm2_slot::util::iso_from_ms((c * 1000.0) as i64))
+                            });
+                        json!({
+                            "id": s(i.get("Id")),
+                            "tags": tags,
+                            "bytes": i.get("Size").cloned().unwrap_or(Value::Null),
+                            "created": created,
+                        })
+                    })
+                    .collect();
+                json!({ "id": id, "containers": containers, "images": images })
+            }
+            Err(e) => {
+                let first: String = e.lines().next().unwrap_or("").chars().take(200).collect();
+                json!({ "id": id, "error": first })
+            }
+        }
+    }
+    let mut hosts = vec![list_one("local".into(), local).await];
+    for (id, sock) in nodes {
+        let eng = Engine::unix(&sock, "");
+        hosts.push(list_one(id, &eng).await);
+    }
+    hosts
+}
+
+impl GatewaySlotReconcileRuntime {
+    /// `collectSnapshot` + `buildInventory` + the in-process checks (`addInProcessChecks`),
+    /// all read-only. A source that cannot be read is `null` in the snapshot, so its checks are
+    /// reported as skipped (never as orphans); fixes re-read the live state on their own.
+    async fn collect_snapshot(&self) -> (Value, Value, Option<String>, Option<String>) {
+        let root = self.slots.project_root.clone();
+        let root2 = root.clone();
+        let files = tokio::task::spawn_blocking(move || inventory_read_slot_files(&root2))
+            .await
+            .unwrap_or_else(|e| json!({ "vms": null, "vmDirs": null, "chatFiles": [], "errors": [e.to_string()] }));
+        let mut errors = Map::new();
+        errors.insert("files".into(), files["errors"].clone());
+        let mut snap = Map::new();
+        snap.insert("vms".into(), files["vms"].clone());
+        snap.insert("vmDirs".into(), files["vmDirs"].clone());
+        snap.insert("chatFiles".into(), files["chatFiles"].clone());
+
+        let db = inventory_read_db(&self.store).await;
+        match db {
+            Ok(db) => {
+                let st = db.get("settings").cloned().unwrap_or(Value::Null);
+                snap.insert(
+                    "supplierTags".into(),
+                    inventory_parse_json(st.get("afo_supplier_tags"), json!({})),
+                );
+                let schedules: Vec<Value> = st
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|(k, _)| k.strip_prefix("vm_test_schedule:").map(|id| json!(id)))
+                    .collect();
+                snap.insert("testSchedules".into(), Value::Array(schedules));
+                snap.insert(
+                    "activeVm".into(),
+                    json!({
+                        "file": files["active"],
+                        "settings": inventory_parse_json(st.get("active_vm"), Value::Null),
+                    }),
+                );
+                let prefs = inventory_parse_json(st.get("gemini_slot_prefs"), json!({}));
+                snap.insert(
+                    "gemini".into(),
+                    json!({ "prefs": if prefs.is_object() { prefs } else { json!({}) } }),
+                );
+                if db["errors"].as_object().is_some_and(|e| !e.is_empty()) {
+                    errors.insert("db".into(), db["errors"].clone());
+                }
+                snap.insert("db".into(), db);
+            }
+            Err(e) => {
+                snap.insert("activeVm".into(), json!({ "file": files["active"] }));
+                errors.insert("db".into(), json!(e));
+            }
+        }
+        let crag = self.inventory.crag_data.clone();
+        let crag = tokio::task::spawn_blocking(move || {
+            json!({
+                "claude": inventory_read_crag_scope(&crag.join("crag-subscription"), "claude"),
+                "gemini": inventory_read_crag_scope(&crag.join("crag-gemini-subscription"), "gemini"),
+            })
+        })
+        .await
+        .unwrap_or(Value::Null);
+        snap.insert("crag".into(), crag);
+        snap.insert(
+            "hosts".into(),
+            Value::Array(
+                inventory_read_hosts(&self.slots.engine, &self.inventory.cluster_sockets).await,
+            ),
+        );
+        snap.insert("baseImages".into(), json!(self.inventory.base_images));
+        // Residue of deleted proxies, judged against the proxy rows and slot records just read.
+        let pg_proxies = snap
+            .get("db")
+            .and_then(|d| d.get("proxies"))
+            .and_then(Value::as_array)
+            .cloned();
+        let vm_ids: Option<Vec<String>> = snap.get("vms").and_then(Value::as_array).map(|a| {
+            a.iter()
+                .filter_map(|v| v.get("id").and_then(Value::as_str).map(str::to_owned))
+                .collect()
+        });
+        if let (Some(proxies), Some(vm_ids), Some(exec)) =
+            (pg_proxies, vm_ids, self.slots.egress_runner.exec.get())
+        {
+            let live = vm2_slot::egress::residue::LiveSet {
+                proxy_ids: proxies
+                    .iter()
+                    .filter_map(|p| p.get("id").and_then(Value::as_str).map(str::to_owned))
+                    .collect(),
+                vm_ids,
+                complete: true,
+                reason: String::new(),
+            };
+            let scan = exec.scan_egress_residue(&live).await;
+            let items: Vec<Value> = vm2_slot::egress::residue::residue_items(&scan, true)
+                .into_iter()
+                .map(|it| json!({ "kind": it.kind, "name": it.name, "reason": it.reason }))
+                .collect();
+            snap.insert(
+                "egressResidue".into(),
+                json!({ "items": items, "unavailable": scan.unavailable }),
+            );
+        }
+        if let Some(host) = self.inventory.gemini_host.as_ref() {
+            match tokio::time::timeout(Duration::from_secs(30), host.call("list", json!({}))).await
+            {
+                Ok(Ok(view)) if view.get("environments").is_some_and(Value::is_array) => {
+                    let g = snap.entry("gemini").or_insert_with(|| json!({}));
+                    if let Some(o) = g.as_object_mut() {
+                        o.insert("environments".into(), view["environments"].clone());
+                    }
+                }
+                Ok(Ok(_)) => {
+                    errors.insert("gemini".into(), json!("gemini host list: unexpected reply"));
+                }
+                Ok(Err(e)) => {
+                    errors.insert("gemini".into(), json!(e.to_string()));
+                }
+                Err(_) => {
+                    errors.insert("gemini".into(), json!("gemini host list timed out"));
+                }
+            }
+        }
+        let active_file_raw = files["active_raw"].as_str().map(str::to_owned);
+        let settings_raw = snap
+            .get("db")
+            .and_then(|d| d.get("settings"))
+            .and_then(|st| st.get("active_vm"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        (
+            Value::Object(snap),
+            Value::Object(errors),
+            active_file_raw,
+            settings_raw,
+        )
+    }
+
+    /// The whole Node report: `buildInventory(collectSnapshot())` + `root` + `collect_errors` +
+    /// `duration_ms`, with the in-process checks merged (`addInProcessChecks`).
+    async fn inventory_report(&self, now: i64) -> Result<Value, String> {
+        let started = std::time::Instant::now();
+        let (snap, errors, active_file_raw, settings_raw) =
+            tokio::time::timeout(Duration::from_secs(300), self.collect_snapshot())
+                .await
+                .map_err(|_| "inventory_timeout".to_owned())?;
+        let live: HashSet<String> = snap["vms"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.get("id").and_then(Value::as_str).map(str::to_owned))
+            .collect();
+        let codex_require_vm = self.inventory.codex_require_vm;
+        let mut report = tokio::task::spawn_blocking(move || {
+            vm2_panel::slot_inventory::build_inventory(&snap, now, codex_require_vm)
+        })
+        .await
+        .map_err(|e| format!("inventory_build_failed: {e}"))?;
+        if let Some(o) = report.as_object_mut() {
+            o.insert(
+                "root".into(),
+                json!(self.slots.project_root.to_string_lossy()),
+            );
+            o.insert("collect_errors".into(), errors);
+            o.insert(
+                "duration_ms".into(),
+                json!(started.elapsed().as_millis() as u64),
+            );
+        }
+        self.add_in_process_checks(&mut report, &live, now);
+        self.attach_fixer_fields(&mut report, active_file_raw, settings_raw);
+        Ok(report)
+    }
+
+    /// `addInProcessChecks`: B4 (force-retired slots whose node kept its copy), C2 (watchdog
+    /// state of slots that are gone), H1 (archive above its cap) — only this process sees them.
+    fn add_in_process_checks(&self, report: &mut Value, live: &HashSet<String>, now: i64) {
+        let mut extra = Vec::new();
+        for id in self.slots.lifecycle.deps.watchdog.tracked_ids() {
+            if !live.contains(&id) && !id.starts_with("gemini-") && !id.starts_with("gemini:") {
+                extra.push(json!({ "check": "C2", "id": id }));
+            }
+        }
+        let archive_root = slot_archive_root(&self.data_dir);
+        for dr in vm2_panel::slot_archive::list_deferred_remote_records(&archive_root) {
+            // A reused slot id is live again: its archive is not a leftover.
+            if dr["id"]
+                .as_str()
+                .is_none_or(|id| id.is_empty() || live.contains(id))
+            {
+                continue;
+            }
+            extra.push(json!({
+                "check": "B4",
+                "id": dr["id"],
+                "node_id": dr["node_id"],
+                "archive_dir": dr["archive_dir"],
+                "since": dr.get("since").cloned().unwrap_or(Value::Null),
+            }));
+        }
+        let usage = slot_archive_usage(&archive_root);
+        let total_bytes = usage.get("bytes").and_then(Value::as_u64).unwrap_or(0);
+        let cutoff = now - (DEFAULT_ARCHIVE_MAX_AGE_DAYS as i64) * 86_400_000;
+        let archives = vm2_panel::slot_archive::list_slot_archive_records(&archive_root, false, 0);
+        let expired = archives.iter().filter(|e| e.at_ms < cutoff).count();
+        if total_bytes > DEFAULT_ARCHIVE_MAX_BYTES || expired > 0 {
+            extra.push(json!({
+                "check": "H1",
+                "id": "archive",
+                "archives": archives.len(),
+                "bytes": total_bytes,
+                "max_bytes": DEFAULT_ARCHIVE_MAX_BYTES,
+                "expired": expired,
+                "oldest": archives.first().map_or(Value::Null, |e| json!(vm2_panel::jscompat_local::iso_from_ms(e.at_ms))),
+            }));
+        }
+        if let Some(items) = report["items"].as_array_mut() {
+            items.extend(extra);
+        }
+        let Some(obj) = report.as_object_mut() else {
+            return;
+        };
+        let cover = ["C2", "B4", "H1"];
+        if let Some(c) = obj.get_mut("coverage").and_then(Value::as_object_mut) {
+            for k in cover {
+                c.insert(k.into(), json!("ok"));
+            }
+        }
+        if let Some(n) = obj.get_mut("not_covered").and_then(Value::as_object_mut) {
+            for k in cover {
+                n.remove(k);
+            }
+        }
+    }
+
+    /// D3 `active_vm:*` items carry what the compare-and-delete fixer needs (the exact scanned
+    /// pointer); A1 items carry the proxy and slot ids the unbind fixer needs.
+    fn attach_fixer_fields(
+        &self,
+        report: &mut Value,
+        active_file_raw: Option<String>,
+        settings_raw: Option<String>,
+    ) {
+        let Some(items) = report["items"].as_array_mut() else {
+            return;
+        };
+        for it in items.iter_mut() {
+            let Some(o) = it.as_object_mut() else {
+                continue;
+            };
+            match (
+                o.get("check").and_then(Value::as_str),
+                o.get("kind").and_then(Value::as_str),
+            ) {
+                (Some("D3"), Some("active_vm:file")) => {
+                    if let Some(raw) = &active_file_raw {
+                        o.insert("raw_value".into(), json!(raw));
+                    }
+                }
+                (Some("D3"), Some("active_vm:settings")) => {
+                    if let Some(raw) = &settings_raw {
+                        o.insert("setting_key".into(), json!("active_vm"));
+                        o.insert("raw_value".into(), json!(raw));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Blocker 3 (2.0.233 cutover): `last.json` must be Node's report, so the collector runs
+    /// Node's own `TABLES` SQL. Against the real migrated PG18 schema every read must succeed
+    /// (`collect_errors.db` empty, D1/D2/E1/D3 coverage `ok`, never `partial: unread …`), and the
+    /// rows must feed `buildInventory` into Node-shaped items.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn inventory_reads_every_node_table_on_real_pg_and_builds_node_items() {
+        let Some(base_url) = ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
+            std::env::var(k)
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        }) else {
+            eprintln!("skip: VM2API_TEST_PG_URL not set");
+            return;
+        };
+        let schema = format!(
+            "inv_{}_{}",
+            std::process::id(),
+            vm2_jscompat::time::now_millis() as u64 % 1_000_000
+        );
+        let admin = gateway_store::build_pg_pool(&base_url, 2).expect("admin pool");
+        admin
+            .get()
+            .await
+            .expect("admin conn")
+            .batch_execute(&format!("CREATE SCHEMA \"{schema}\""))
+            .await
+            .expect("create schema");
+        let sep = if base_url.contains('?') { '&' } else { '?' };
+        let url = format!("{base_url}{sep}options=-csearch_path%3D{schema}");
+        vm2_store::migrations::apply_migrations(
+            &gateway_store::StoreConfig {
+                database_url: Some(url.clone()),
+                ..Default::default()
+            },
+            &vm2_store::migrations::MigrateOptions {
+                source: vm2_store::migrations::MigrationSource::Embedded,
+                lock_scope: vm2_store::migrations::LockScope::Schema,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("migrate");
+        let pool = gateway_store::build_pg_pool(&url, 4).expect("pool");
+        let store = Vm2Store::new(
+            vm2_store::pool::Db::from_pool(pool.clone()),
+            Arc::new(vm2_store::time::SystemClock),
+            vm2_store::config::CacheConfig {
+                disabled: true,
+                ..vm2_store::config::CacheConfig::from_env()
+            },
+            vm2_store::secure::SecretBox::new(None),
+        );
+        let now = vm2_jscompat::time::now_millis() as i64;
+        let far = now + 3_600_000;
+        pool.get()
+            .await
+            .unwrap()
+            .batch_execute(&format!(
+                "INSERT INTO settings (key, value) VALUES
+                   ('afo_supplier_tags', '{{\"vm:vm-gone\":{{\"supplier_id\":\"s1\"}}}}'),
+                   ('active_vm', '\"vm-gone\"'),
+                   ('vm_test_schedule:vm-gone', '{{}}');
+                 INSERT INTO vm_pools (id, name, created_at, updated_at) VALUES ('pool-x', 'X', 'now', 'now');
+                 INSERT INTO vm_pool_members (pool_id, vm_id, created_at) VALUES ('pool-x', 'vm-gone', 'now');
+                 INSERT INTO sticky_sessions (key, vm_id, expires_at) VALUES ('s1', 'vm-gone', {far});
+                 INSERT INTO scheduler_node_penalties (node_type, node_id, reason, cooldown_until_ms, updated_at)
+                   VALUES ('claude_vm', 'vm-gone', 'r', {far}, 'now');
+                 INSERT INTO proxies (id, host, port, bound_vm_id, enabled, status, created_at, updated_at)
+                   VALUES ('px-a', 'h', 1, 'vm-gone', 1, 'ok', 'now', 'now'),
+                          ('px-free', 'h', 2, NULL, 1, 'ok', 'now', 'now');"
+            ))
+            .await
+            .expect("seed");
+
+        let db = inventory_read_db(&store).await.expect("read db");
+        assert_eq!(db["errors"], json!({}), "a Node TABLES read failed: {db}");
+        for t in inventory_tables().iter().map(|(n, _)| *n) {
+            assert!(db[t].is_array(), "{t} not read: {}", db[t]);
+        }
+        let st = &db["settings"];
+        let snap = json!({
+            "vms": [],
+            "vmDirs": [],
+            "chatFiles": [],
+            "db": db,
+            "supplierTags": inventory_parse_json(st.get("afo_supplier_tags"), json!({})),
+            "testSchedules": ["vm-gone"],
+            "activeVm": { "file": null, "settings": inventory_parse_json(st.get("active_vm"), Value::Null) },
+            "gemini": { "prefs": {} },
+        });
+        let report = vm2_panel::slot_inventory::build_inventory(&snap, now, false);
+        for c in ["A1", "A3", "D1", "D2", "E1", "D3"] {
+            assert_eq!(
+                report["coverage"][c],
+                json!("ok"),
+                "{c}: {}",
+                report["coverage"]
+            );
+        }
+        let items = report["items"].as_array().unwrap();
+        let has = |check: &str, f: &dyn Fn(&Value) -> bool| {
+            items.iter().any(|it| it["check"] == json!(check) && f(it))
+        };
+        assert!(has("A1", &|it| it["id"] == json!("px-a")
+            && it["missing_vm_ids"] == json!(["vm-gone"])));
+        assert!(has("A3", &|it| it["id"] == json!("px-free")
+            && it["platform_pool"] == json!(true)));
+        for t in [
+            "vm_pool_members",
+            "sticky_sessions",
+            "scheduler_node_penalties",
+        ] {
+            assert!(
+                has("D1", &|it| it["table"] == json!(t)
+                    && it["id"] == json!("vm-gone")),
+                "D1 {t}"
+            );
+        }
+        assert!(has("D3", &|it| it["kind"] == json!("supplier_tag:vm")));
+        assert!(has("D3", &|it| it["kind"] == json!("test_schedule")));
+        assert!(has("D3", &|it| it["kind"] == json!("active_vm:settings")));
+
+        drop(pool);
+        admin
+            .get()
+            .await
+            .expect("admin conn")
+            .batch_execute(&format!("DROP SCHEMA \"{schema}\" CASCADE"))
+            .await
+            .expect("drop schema");
+    }
 
     #[test]
     fn p1_e_decode_usage_probe_nested_failure_and_passive_cached_inconclusive() {

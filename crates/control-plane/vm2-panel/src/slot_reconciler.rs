@@ -398,6 +398,42 @@ pub fn scan_unsafe_reason(
     None
 }
 
+/// Node `last.json` key order: the 9 `buildInventory` keys, `root`, `collect_errors`,
+/// `duration_ms`, then `reconcile`. Missing CLI keys default to `null` / `{}`.
+fn node_report_order(report: Value, reconcile: Value) -> Value {
+    const KEYS: [&str; 12] = [
+        "version",
+        "generated_at",
+        "totals",
+        "coverage",
+        "not_covered",
+        "summary",
+        "dead_by_class",
+        "items",
+        "dead",
+        "root",
+        "collect_errors",
+        "duration_ms",
+    ];
+    let mut src = match report {
+        Value::Object(o) => o,
+        _ => Map::new(),
+    };
+    let mut out = Map::new();
+    for k in KEYS {
+        let v = src.remove(k).unwrap_or_else(|| match k {
+            "collect_errors" | "coverage" | "not_covered" | "summary" | "dead_by_class" => {
+                json!({})
+            }
+            "items" | "dead" => json!([]),
+            _ => Value::Null,
+        });
+        out.insert(k.to_owned(), v);
+    }
+    out.insert("reconcile".into(), reconcile);
+    Value::Object(out)
+}
+
 /// Runtime hooks implemented by `kin-gateway` (`cp_wire`) for inventory scan & single-item fixes.
 #[async_trait]
 pub trait SlotReconcileRuntime: Send + Sync {
@@ -406,6 +442,28 @@ pub trait SlotReconcileRuntime: Send + Sync {
     /// `B4`, `C2`, `D1`, `D3`, `E1`, `H1`). Must return `Err` if a required source could not be
     /// reliably read.
     async fn scan_inventory(&self) -> Result<(usize, Vec<Value>), String>;
+    /// The whole read-only inventory report (`scripts/slot-inventory.mjs` `buildInventory` at
+    /// `now_ms` + `root` + `collect_errors` + `duration_ms`).
+    /// The default adapts [`Self::scan_inventory`] for runtimes that only list anomaly items.
+    async fn collect_inventory(&self, now_ms: i64) -> Result<Value, String> {
+        let started = std::time::Instant::now();
+        let (total_slots, items) = self.scan_inventory().await?;
+        let summary = crate::slot_inventory::summarize(&items);
+        Ok(json!({
+            "version": crate::slot_inventory::INVENTORY_VERSION,
+            "generated_at": crate::jscompat_local::iso_from_ms(now_ms),
+            "totals": { "vms": total_slots, "gemini_environments": null, "proxies": null, "hosts": null },
+            "coverage": {},
+            "not_covered": crate::slot_inventory::not_covered(),
+            "summary": summary,
+            "dead_by_class": {},
+            "items": items,
+            "dead": [],
+            "root": null,
+            "collect_errors": {},
+            "duration_ms": started.elapsed().as_millis() as u64,
+        }))
+    }
     /// Apply one confirmed anomaly fix (`A1`, `A2`, `A2_full`, `B4`, `C2`, `D1`, `D3`, `H1`).
     /// Must NEVER delete PG rows for `E1`.
     async fn fix_item(&self, item: &Value) -> Result<Value, String>;
@@ -415,6 +473,7 @@ pub trait SlotReconcileRuntime: Send + Sync {
 struct PendingSeen {
     first_seen_ms: i64,
     scans: u32,
+    last_scan: u64,
 }
 
 #[derive(Default)]
@@ -423,7 +482,13 @@ struct ReconcilerInner {
     last_error: Option<String>,
     prev_total_slots: Option<usize>,
     pending: HashMap<String, PendingSeen>,
+    /// `trackSightings` scan counter (an item seen in the previous scan counts as "in a row").
+    scan_seq: u64,
     hourly_fixes: HashMap<String, VecDeque<i64>>,
+    /// Why fixes are off for the last scan (`scanUnsafe`), kept out of the published report.
+    last_unsafe: Option<&'static str>,
+    /// `reconciler.lastTick` for `GET /api/panel/lifecycle/reconcile`.
+    last_tick: Option<Value>,
 }
 
 pub struct SlotReconciler {
@@ -652,9 +717,38 @@ impl SlotReconciler {
 
     /// Run a read-only inventory scan (updates 2-scan confirmations and `last_report`).
     pub async fn scan_once(&self) -> Result<Value, String> {
+        self.scan_report(false).await
+    }
+
+    /// `reconcileOnce` minus the fixes: collect the inventory, split A1 per slot, merge the
+    /// in-process checks, count sightings (`trackSightings`), mark `fixable`, and publish the
+    /// report in Node's `last.json` shape (13 top-level keys, `reconcile` block with
+    /// `fixed: null` until a fix pass fills it).
+    async fn scan_report(&self, manual: bool) -> Result<Value, String> {
         let now = (self.clock)();
-        let (total_slots, raw_items) = self.runtime.scan_inventory().await?;
-        let raw_items = Self::split_a1(raw_items);
+        let mut report = self.runtime.collect_inventory(now).await?;
+        let Some(obj) = report.as_object_mut() else {
+            return Err("inventory_report_not_object".into());
+        };
+        let items = obj
+            .get_mut("items")
+            .map(Value::take)
+            .and_then(|v| match v {
+                Value::Array(a) => Some(a),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let raw_items = Self::split_a1(items);
+        let total_slots = obj
+            .get("totals")
+            .and_then(|t| t.get("vms"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
+        let files_unreadable = obj
+            .get("collect_errors")
+            .and_then(|e| e.get("files"))
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty());
 
         let db_row_ids: HashSet<String> = raw_items
             .iter()
@@ -664,83 +758,117 @@ impl SlotReconciler {
             })
             .filter_map(|it| it.get("id").and_then(Value::as_str).map(str::to_owned))
             .collect();
+        let coverage = obj.get("coverage").cloned().unwrap_or_else(|| json!({}));
+        // `trackSightings`: checks this scan could not run keep their entries as they were.
+        let ran = |check: &str| {
+            let v = coverage.get(check).and_then(Value::as_str).unwrap_or("ok");
+            v == "ok" || v.starts_with("partial")
+        };
 
         let prev_total = self.inner.lock().prev_total_slots;
-        let unsafe_reason = scan_unsafe_reason(total_slots, prev_total);
-        let scan_unsafe = unsafe_reason.is_some();
+        let unsafe_reason = scan_unsafe_reason(total_slots, prev_total).or(if files_unreadable {
+            // An unreadable slot file must never look like a missing slot to A1/D1/D3 fixes.
+            Some("slot_files_unreadable")
+        } else {
+            None
+        });
 
-        let mut seen_keys = HashSet::new();
         let mut enriched = Vec::with_capacity(raw_items.len());
-        let mut summary: Map<String, Value> = Map::new();
+        let mut fresh = 0usize;
         {
             let mut g = self.inner.lock();
+            let prev_scan = g.scan_seq;
+            let scan = prev_scan + 1;
+            g.scan_seq = scan;
+            let mut seen_keys = HashSet::new();
             for mut item in raw_items {
                 let key = Self::item_key(&item);
                 seen_keys.insert(key.clone());
-                let entry = g.pending.entry(key).or_insert(PendingSeen {
-                    first_seen_ms: now,
-                    scans: 0,
-                });
-                entry.scans = entry.scans.saturating_add(1);
-                let confirmed = !scan_unsafe
-                    && entry.scans >= 2
-                    && (now - entry.first_seen_ms) >= CONFIRM_AGE_MS;
+                let entry = match g.pending.get(&key).cloned() {
+                    Some(before) if before.last_scan == prev_scan => PendingSeen {
+                        first_seen_ms: before.first_seen_ms,
+                        scans: before.scans.saturating_add(1),
+                        last_scan: scan,
+                    },
+                    before => {
+                        if before.is_none() {
+                            fresh += 1;
+                        }
+                        PendingSeen {
+                            first_seen_ms: now,
+                            scans: 1,
+                            last_scan: scan,
+                        }
+                    }
+                };
+                g.pending.insert(key, entry.clone());
+                let confirmed = entry.scans >= 2 && (now - entry.first_seen_ms) >= CONFIRM_AGE_MS;
                 let fixable = fixable_item(&item, &db_row_ids);
-                if let Some(check) = item.get("check").and_then(Value::as_str) {
-                    let c = summary.entry(check.to_owned()).or_insert_with(|| json!(0));
-                    *c = json!(c.as_u64().unwrap_or(0) + 1);
-                }
-                if let Some(obj) = item.as_object_mut() {
-                    obj.insert("fixable".into(), json!(fixable));
-                    obj.insert("confirmed".into(), json!(confirmed));
-                    obj.insert("seen_count".into(), json!(entry.scans));
-                    obj.insert("scans".into(), json!(entry.scans));
-                    obj.insert(
+                if let Some(o) = item.as_object_mut() {
+                    o.insert("seen_count".into(), json!(entry.scans));
+                    o.insert(
                         "first_seen".into(),
                         json!(crate::jscompat_local::iso_from_ms(entry.first_seen_ms)),
                     );
-                    obj.insert(
-                        "first_seen_at".into(),
-                        json!(crate::jscompat_local::iso_from_ms(entry.first_seen_ms)),
-                    );
+                    o.insert("confirmed".into(), json!(confirmed));
+                    o.insert("fixable".into(), json!(fixable));
                 }
                 enriched.push(item);
             }
-            g.pending.retain(|k, _| seen_keys.contains(k));
-            // Only advance baseline when scan is sane (so a zero-slot glitch cannot reset the drop guard).
-            if !scan_unsafe {
+            g.pending.retain(|k, v| {
+                if seen_keys.contains(k) {
+                    return true;
+                }
+                let check = k.split('|').next().unwrap_or("");
+                if ran(check) || v.last_scan != prev_scan {
+                    return false;
+                }
+                v.last_scan = scan;
+                true
+            });
+            // Only advance the baseline on a sane scan (a zero-slot glitch cannot reset the guard).
+            if unsafe_reason.is_none() {
                 g.prev_total_slots = Some(total_slots);
             }
+            g.last_unsafe = unsafe_reason;
         }
 
+        obj.insert(
+            "summary".into(),
+            Value::Object(crate::slot_inventory::summarize(&enriched)),
+        );
+        obj.insert("items".into(), Value::Array(enriched));
         let autofix = self.autofix_flags().await;
-        let now_iso = crate::jscompat_local::iso_from_ms(now);
-        let report = json!({
-            "version": 2,
-            "generated_at": now_iso,
-            "at": now_iso,
-            "totals": { "vms": total_slots },
-            "total_slots": total_slots,
-            "scan_unsafe": scan_unsafe,
-            "scan_unsafe_reason": unsafe_reason,
-            "summary": summary,
-            "items": enriched,
-            "reconcile": {
-                "at": now_iso,
-                "autofix": autofix,
-                "breaker_tripped": self.judge.breaker_tripped(),
-                "fixed": 0,
-                "failed": 0,
-                "rounds": 0,
-            }
+        let reconcile = json!({
+            "at": crate::jscompat_local::iso_from_ms(now),
+            "duration_ms": ((self.clock)() - now).max(0),
+            "manual": manual,
+            "autofix": AUTOFIX_CLASSES
+                .iter()
+                .map(|c| ((*c).to_owned(), json!(autofix.get(*c) == Some(&true))))
+                .collect::<Map<String, Value>>(),
+            "fixes_skipped": unsafe_reason,
+            "fixed": null,
+            "new_orphans": fresh,
         });
+        let report = node_report_order(report, reconcile);
         {
             let mut g = self.inner.lock();
             g.last_report = Some(report.clone());
             g.last_error = None;
+            g.last_tick = Some(json!({
+                "at": crate::jscompat_local::iso_from_ms(now),
+                "fixed": null,
+                "new_orphans": fresh,
+            }));
         }
         self.persist_last_report(&report);
         Ok(report)
+    }
+
+    /// `reconciler.lastTick`.
+    pub fn last_tick(&self) -> Option<Value> {
+        self.inner.lock().last_tick.clone()
     }
 
     /// Run a read-only inventory scan guarded by the same single-flight `running` lock as
@@ -790,7 +918,6 @@ impl SlotReconciler {
         };
 
         let max_rounds = if is_explicit { DRAIN_MAX_ROUNDS } else { 1 };
-        let mut total_fixed = 0usize;
         let mut total_failed = 0usize;
         let mut total_skipped = 0usize;
         let mut skipped_pending_by_check: std::collections::BTreeMap<String, usize> =
@@ -801,10 +928,19 @@ impl SlotReconciler {
             std::collections::BTreeMap::new();
         let mut rounds = 0usize;
         let mut by_class: Map<String, Value> = Map::new();
-        let mut last_report = self.scan_once().await?;
+        let started = (self.clock)();
+        let mut last_report = self.scan_report(is_explicit).await?;
+        let mut unsafe_now = self.inner.lock().last_unsafe;
 
         if allowed_classes.is_empty() || self.judge.breaker_tripped() {
-            return Ok(last_report);
+            return Ok(self.publish_fix_block(
+                last_report,
+                &allowed_classes,
+                is_explicit,
+                started,
+                unsafe_now,
+                None,
+            ));
         }
 
         for round in 0..max_rounds {
@@ -812,13 +948,10 @@ impl SlotReconciler {
                 break;
             }
             if round > 0 {
-                last_report = self.scan_once().await?;
+                last_report = self.scan_report(is_explicit).await?;
+                unsafe_now = self.inner.lock().last_unsafe;
             }
-            if last_report
-                .get("scan_unsafe")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
+            if unsafe_now.is_some() {
                 break;
             }
             let items = last_report
@@ -906,7 +1039,6 @@ impl SlotReconciler {
                         if did_fix {
                             self.record_fix(&check, now);
                             fixed_this_round += 1;
-                            total_fixed += 1;
                             let c = by_class.entry(check).or_insert_with(|| json!(0));
                             *c = json!(c.as_u64().unwrap_or(0) + 1);
                         } else {
@@ -935,11 +1067,27 @@ impl SlotReconciler {
                 }
             }
         }
+        let fixed_classes: Map<String, Value> = AUTOFIX_CLASSES
+            .iter()
+            .map(|c| {
+                (
+                    (*c).to_owned(),
+                    by_class.get(*c).cloned().unwrap_or_else(|| json!(0)),
+                )
+            })
+            .collect();
+        let mut last_report = self.publish_fix_block(
+            last_report,
+            &allowed_classes,
+            is_explicit,
+            started,
+            unsafe_now,
+            Some(Value::Object(fixed_classes)),
+        );
         if let Some(rec) = last_report
             .get_mut("reconcile")
             .and_then(Value::as_object_mut)
         {
-            rec.insert("fixed".into(), json!(total_fixed));
             rec.insert("failed".into(), json!(total_failed));
             rec.insert("skipped".into(), json!(total_skipped));
             rec.insert("skipped_pending".into(), json!(total_skipped_pending));
@@ -950,11 +1098,79 @@ impl SlotReconciler {
             );
             rec.insert("skipped_errors".into(), json!(skipped_errors));
             rec.insert("rounds".into(), json!(rounds));
-            rec.insert("by_class".into(), Value::Object(by_class));
         }
         self.inner.lock().last_report = Some(last_report.clone());
         self.persist_last_report(&last_report);
         Ok(last_report)
+    }
+
+    /// Node's `reconcile` block after a fix pass: `fixed` is the per-class count object over
+    /// [`AUTOFIX_CLASSES`] (`null` when the scan was unsafe and no fix ran), `autofix` the classes
+    /// this pass may fix, `operator_fix` the explicit classes of an operator run.
+    fn publish_fix_block(
+        &self,
+        mut report: Value,
+        allowed: &HashSet<String>,
+        explicit: bool,
+        started: i64,
+        unsafe_reason: Option<&'static str>,
+        fixed: Option<Value>,
+    ) -> Value {
+        let now = (self.clock)();
+        let fixed = if unsafe_reason.is_some() {
+            Value::Null
+        } else {
+            fixed.unwrap_or_else(|| {
+                Value::Object(
+                    AUTOFIX_CLASSES
+                        .iter()
+                        .map(|c| ((*c).to_owned(), json!(0)))
+                        .collect(),
+                )
+            })
+        };
+        let new_orphans = report
+            .pointer("/reconcile/new_orphans")
+            .cloned()
+            .unwrap_or(json!(0));
+        let mut rec = Map::new();
+        rec.insert(
+            "at".into(),
+            json!(crate::jscompat_local::iso_from_ms(started)),
+        );
+        rec.insert("duration_ms".into(), json!((now - started).max(0)));
+        rec.insert("manual".into(), json!(explicit));
+        if explicit {
+            let mut classes: Vec<&String> = allowed.iter().collect();
+            classes.sort_by_key(|c| AUTOFIX_CLASSES.iter().position(|a| a == c));
+            rec.insert("operator_fix".into(), json!(classes));
+        }
+        rec.insert(
+            "autofix".into(),
+            Value::Object(
+                AUTOFIX_CLASSES
+                    .iter()
+                    .map(|c| ((*c).to_owned(), json!(allowed.contains(*c))))
+                    .collect(),
+            ),
+        );
+        rec.insert("fixes_skipped".into(), json!(unsafe_reason));
+        rec.insert("fixed".into(), fixed.clone());
+        rec.insert("new_orphans".into(), new_orphans.clone());
+        if let Some(o) = report.as_object_mut() {
+            o.insert("reconcile".into(), Value::Object(rec.clone()));
+        }
+        {
+            let mut g = self.inner.lock();
+            g.last_report = Some(report.clone());
+            g.last_tick = Some(json!({
+                "at": rec["at"],
+                "fixed": fixed,
+                "new_orphans": new_orphans,
+            }));
+        }
+        self.persist_last_report(&report);
+        report
     }
 }
 
@@ -1104,7 +1320,7 @@ mod p1_4_d3_reconciler_tests {
             .run_now(Some(vec!["D3".to_owned()]))
             .await
             .expect("run D3 repair");
-        assert_eq!(r2["reconcile"]["fixed"], json!(3));
+        assert_eq!(r2["reconcile"]["fixed"]["D3"], json!(3));
         let fixed = rt.fixed.lock().clone();
         assert_eq!(fixed.len(), 3);
         assert!(fixed.iter().any(|it| it["kind"] == json!("active_vm_file")));
@@ -1207,7 +1423,7 @@ mod p1_4_d3_reconciler_tests {
         clock.fetch_add(CONFIRM_AGE_MS + 1_000, Ordering::AcqRel);
         let r = rec.run_now(Some(vec!["H1".to_owned()])).await.unwrap();
         assert_eq!(
-            r["reconcile"]["fixed"],
+            r["reconcile"]["fixed"]["H1"],
             json!(0),
             "P2-2: zero pruned archives must NOT be counted as fixed: {r}"
         );
@@ -1343,7 +1559,11 @@ mod p1_4_d3_reconciler_tests {
         let _ = rec.scan_once().await.unwrap();
         clock.fetch_add(CONFIRM_AGE_MS + 1_000, Ordering::AcqRel);
         let r = rec.run_now(Some(vec!["H1".to_owned()])).await.unwrap();
-        assert_eq!(r["reconcile"]["fixed"], json!(1), "1 prunable pass fixed");
+        assert_eq!(
+            r["reconcile"]["fixed"]["H1"],
+            json!(1),
+            "1 prunable pass fixed"
+        );
         assert_eq!(
             r["reconcile"]["skipped_pending"],
             json!(2),
@@ -1368,7 +1588,7 @@ mod p1_4_d3_reconciler_tests {
         let _ = rec2.scan_once().await.unwrap();
         clock2.fetch_add(CONFIRM_AGE_MS + 1_000, Ordering::AcqRel);
         let r2 = rec2.run_now(Some(vec!["H1".to_owned()])).await.unwrap();
-        assert_eq!(r2["reconcile"]["fixed"], json!(0));
+        assert_eq!(r2["reconcile"]["fixed"]["H1"], json!(0));
         assert_eq!(r2["reconcile"]["skipped"], json!(1));
         assert_eq!(r2["reconcile"]["skipped_pending"], json!(2));
         assert_eq!(r2["reconcile"]["unlink_errors"], json!(1));
@@ -1514,7 +1734,7 @@ mod p1_4_d3_reconciler_tests {
             .run_now(Some(vec!["H1".into()]))
             .await
             .expect("P1-2: RAII guard must allow subsequent run_now after unwind");
-        assert_eq!(rep["reconcile"]["fixed"], json!(0));
+        assert_eq!(rep["reconcile"]["fixed"]["H1"], json!(0));
         assert_eq!(rep["reconcile"]["error_count"], json!(2));
         assert!(a1.dir.exists() && a2.dir.exists());
         let _ = std::fs::remove_dir_all(&tmp);
@@ -1598,7 +1818,7 @@ mod p1_4_d3_reconciler_tests {
         let _ = rec1.scan_once().await.unwrap();
         clock1.fetch_add(CONFIRM_AGE_MS + 1_000, Ordering::AcqRel);
         let r_resolved = rec1.run_now(Some(vec!["H1".into()])).await.unwrap();
-        assert_eq!(r_resolved["reconcile"]["fixed"], json!(2));
+        assert_eq!(r_resolved["reconcile"]["fixed"]["H1"], json!(2));
         assert_eq!(
             r_resolved["reconcile"]["unlink_errors"],
             json!(0),
@@ -1629,7 +1849,7 @@ mod p1_4_d3_reconciler_tests {
         let _ = rec2.scan_once().await.unwrap();
         clock2.fetch_add(CONFIRM_AGE_MS + 1_000, Ordering::AcqRel);
         let r_persist = rec2.run_now(Some(vec!["H1".into()])).await.unwrap();
-        assert_eq!(r_persist["reconcile"]["fixed"], json!(1));
+        assert_eq!(r_persist["reconcile"]["fixed"]["H1"], json!(1));
         assert_eq!(r_persist["reconcile"]["skipped"], json!(1));
         assert_eq!(r_persist["reconcile"]["unlink_errors"], json!(1));
         assert_eq!(

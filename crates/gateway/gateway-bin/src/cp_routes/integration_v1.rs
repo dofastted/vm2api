@@ -49,6 +49,10 @@ const MAX_JSON_BODY: usize = 2 * 1024 * 1024;
 const LAST_USED_TOUCH_INTERVAL_MS: i64 = 60_000;
 const READ_CACHE_FRESH_MS: i64 = 10_000;
 const READ_CACHE_STALE_MS: i64 = 120_000;
+/// How long one integration list caller waits on the shared build before it is answered from
+/// the last copy (or a 504): under AFO's 30 s client timeout, so a slow build never leaves
+/// requests parked behind the proxy (HAProxy keeps the backend request when the client leaves).
+const READ_CACHE_WAIT_MS: u64 = 25_000;
 const COMPRESS_MIN_BYTES: usize = 1024;
 
 const INTEGRATION_PREFIX: &str = "/api/integration/v1";
@@ -1698,21 +1702,98 @@ fn normalize_envelope(
 // ---------------------------------------------------------------------------
 // Shared List Read Cache (`?fields=`, `If-None-Match` 304, `br`/`gzip`)
 
+/// One delegated list answer (`{ status, body }`).
+type ListAnswer = (StatusCode, Arc<Value>);
+/// The one shared build of a key (`inflight` of Node's `rebuild`).
+type ListLoad = futures_util::future::Shared<futures_util::future::BoxFuture<'static, ListAnswer>>;
+
+/// One cached answer as it goes on the wire, per `?fields=` list (`integrationListVariant`):
+/// projected once, serialized once, ETag'd once, and compressed once per encoding.
+struct ListVariant {
+    raw: Bytes,
+    etag: String,
+    encoded: Mutex<HashMap<&'static str, Option<Bytes>>>,
+}
+
+impl ListVariant {
+    fn build(body: &Value, fields: &[String]) -> Self {
+        let projected = project_list_fields(body, fields);
+        let raw = Bytes::from(serde_json::to_vec(&projected).unwrap_or_default());
+        let hash = sha256_hex(&raw);
+        let etag = format!("W/\"{}\"", &hash[..22.min(hash.len())]);
+        Self {
+            raw,
+            etag,
+            encoded: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The body compressed with `enc` (`None` = not smaller / failed), memoized.
+    fn encoded(&self, enc: &'static str) -> Option<Bytes> {
+        if let Some(hit) = self.encoded.lock().get(enc) {
+            return hit.clone();
+        }
+        let out = compress_body(&self.raw, enc);
+        self.encoded.lock().insert(enc, out.clone());
+        out
+    }
+}
+
+fn compress_body(payload: &[u8], enc: &str) -> Option<Bytes> {
+    let out = match enc {
+        "br" => {
+            let mut out = Vec::with_capacity(payload.len() / 4);
+            let ok = {
+                let mut w = brotli::CompressorWriter::new(&mut out, 4096, 5, 22);
+                w.write_all(payload).and_then(|_| w.flush()).is_ok()
+            };
+            ok.then_some(out)?
+        }
+        "gzip" => {
+            let mut enc = GzEncoder::new(Vec::new(), Compression::new(6));
+            enc.write_all(payload).ok()?;
+            enc.finish().ok()?
+        }
+        _ => return None,
+    };
+    (!out.is_empty() && out.len() < payload.len()).then(|| Bytes::from(out))
+}
+
 #[derive(Clone)]
 struct CachedListEntry {
     at_ms: i64,
     status: StatusCode,
-    body: Value,
+    body: Arc<Value>,
+    /// Wire variants by `?fields=` list, dropped with the entry.
+    variants: Arc<Mutex<HashMap<String, Arc<ListVariant>>>>,
 }
 
+impl CachedListEntry {
+    fn variant(&self, fields: &[String]) -> Arc<ListVariant> {
+        let key = fields.join(",");
+        if let Some(v) = self.variants.lock().get(&key) {
+            return v.clone();
+        }
+        let v = Arc::new(ListVariant::build(&self.body, fields));
+        self.variants.lock().insert(key, v.clone());
+        v
+    }
+}
+
+/// Shared copies of the integration list reads (`createIntegrationReadCache`, int-read-cache-v2):
+/// - younger than [`READ_CACHE_FRESH_MS`]: answered as is;
+/// - younger than [`READ_CACHE_STALE_MS`]: answered as is, and one background rebuild started;
+/// - older or missing: the caller waits for the rebuild, and concurrent callers share it.
+///
+/// There is at most one build per key at a time (foreground, background and `refresh=1` alike),
+/// so N pollers never fan out into N panel builds. A build runs as its own task: a caller that
+/// gives up does not cancel it for the others, and its result still fills the cache.
 struct IntegrationReadCache {
     enabled: bool,
     generation: u64,
     entries: HashMap<String, CachedListEntry>,
-    refreshing: std::collections::HashSet<String>,
-    /// Per-key monotonic write epoch (P2-1): bumped before every foreground write (`refresh=1`
-    /// or miss) so an older in-flight background SWR refresh can NEVER overwrite a newer result.
-    key_epochs: HashMap<String, u64>,
+    inflight: HashMap<String, (u64, ListLoad)>,
+    next_seq: u64,
 }
 
 impl IntegrationReadCache {
@@ -1721,8 +1802,8 @@ impl IntegrationReadCache {
             enabled,
             generation: 0,
             entries: HashMap::new(),
-            refreshing: std::collections::HashSet::new(),
-            key_epochs: HashMap::new(),
+            inflight: HashMap::new(),
+            next_seq: 0,
         }
     }
 
@@ -1730,95 +1811,78 @@ impl IntegrationReadCache {
         self.enabled && CACHED_LIST_PATHS.contains(&panel_path)
     }
 
+    /// A write: every list shows the change on its next read, and no build that started before
+    /// the write can publish its (older) answer.
     fn clear(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.entries.clear();
-        self.refreshing.clear();
-        self.key_epochs.clear();
+        self.inflight.clear();
     }
 
-    fn current_key_epoch(&self, key: &str) -> u64 {
-        self.key_epochs.get(key).copied().unwrap_or(0)
-    }
-
-    /// Start a deduplicated background SWR refresh, returning `Some((generation, epoch))` if this
-    /// caller won the refresh slot, or `None` if a background refresh is already in flight.
-    fn begin_bg_refresh(&mut self, key: &str) -> Option<(u64, u64)> {
-        if !self.refreshing.insert(key.to_owned()) {
-            return None;
-        }
-        Some((self.generation, self.current_key_epoch(key)))
-    }
-
-    /// Bump the per-key write epoch BEFORE executing a foreground refresh (`refresh=1` or cache
-    /// miss) so any already-in-flight background SWR refresh sees a stale epoch and cannot commit.
-    fn begin_fg_write(&mut self, key: &str) -> (u64, u64) {
-        let next = self.current_key_epoch(key).wrapping_add(1);
-        self.key_epochs.insert(key.to_owned(), next);
-        (self.generation, next)
-    }
-
-    /// Commit a background SWR refresh result ONLY if neither global `generation` nor the key's
-    /// write epoch advanced while the refresh was in flight. Returns `true` if committed.
-    fn commit_bg_refresh(
+    /// A finished build `seq` that started at `generation`: unregister it, and publish its answer
+    /// only when it succeeded and no write cleared the cache since it started.
+    fn commit(
         &mut self,
-        key: String,
+        key: &str,
+        seq: u64,
         generation: u64,
-        epoch: u64,
         at_ms: i64,
         status: StatusCode,
-        body: Value,
+        body: Arc<Value>,
     ) -> bool {
-        self.refreshing.remove(&key);
-        if status.is_success()
-            && self.generation == generation
-            && self.current_key_epoch(&key) == epoch
-        {
-            self.entries.insert(
-                key,
-                CachedListEntry {
-                    at_ms,
-                    status,
-                    body,
-                },
-            );
-            true
-        } else {
-            false
+        if self.inflight.get(key).is_some_and(|(s, _)| *s == seq) {
+            self.inflight.remove(key);
         }
+        if !status.is_success() || self.generation != generation {
+            return false;
+        }
+        self.entries.insert(
+            key.to_owned(),
+            CachedListEntry {
+                at_ms,
+                status,
+                body,
+                variants: Arc::default(),
+            },
+        );
+        true
     }
+}
 
-    /// Commit a foreground write (`refresh=1` or miss) ONLY if neither global `generation` nor
-    /// a newer foreground write superseded `epoch`. Advances the per-key epoch on successful
-    /// publication (`P2-1`) so any background SWR refresh that started concurrently while this
-    /// foreground request owned the key can NEVER overwrite the published foreground snapshot!
-    fn commit_fg_write(
-        &mut self,
-        key: String,
-        generation: u64,
-        epoch: u64,
-        at_ms: i64,
-        status: StatusCode,
-        body: Value,
-    ) -> bool {
-        if status.is_success()
-            && self.generation == generation
-            && self.current_key_epoch(&key) == epoch
-        {
-            self.key_epochs.insert(key.clone(), epoch.wrapping_add(1));
-            self.entries.insert(
-                key,
-                CachedListEntry {
-                    at_ms,
-                    status,
-                    body,
-                },
-            );
-            true
-        } else {
-            false
-        }
+/// `rebuild(key, load)`: join the key's build in flight, or start it.
+fn rebuild_list(
+    cache: &Arc<Mutex<IntegrationReadCache>>,
+    key: &str,
+    load: impl FnOnce() -> futures_util::future::BoxFuture<'static, (StatusCode, Value)>,
+) -> ListLoad {
+    use futures_util::FutureExt as _;
+    let mut g = cache.lock();
+    if let Some((_, f)) = g.inflight.get(key) {
+        return f.clone();
     }
+    g.next_seq = g.next_seq.wrapping_add(1);
+    let (seq, generation) = (g.next_seq, g.generation);
+    let fut = load();
+    let (c, k) = (Arc::clone(cache), key.to_owned());
+    let task = tokio::spawn(async move {
+        let (status, body) = fut.await;
+        let body = Arc::new(body);
+        c.lock()
+            .commit(&k, seq, generation, now_ms(), status, body.clone());
+        (status, body)
+    });
+    let shared = async move {
+        task.await.unwrap_or_else(|_| {
+            (
+                StatusCode::BAD_GATEWAY,
+                Arc::new(json!({ "ok": false, "error": { "code": "request_failed", "message": "Request failed" } })),
+            )
+        })
+    }
+    .boxed()
+    .shared();
+    g.inflight.insert(key.to_owned(), (seq, shared.clone()));
+    shared
 }
 
 fn cache_key_for(panel_path: &str, query: Option<&str>) -> String {
@@ -2639,122 +2703,127 @@ impl IntegrationRuntime {
         req_headers: &HeaderMap,
     ) -> Response {
         let key = cache_key_for(panel_path, query);
-        let force = query_param(query, "refresh").as_deref() == Some("1");
+        let force = query_param(query, "refresh") == Some("1".to_owned());
         let now = now_ms();
-
         let existing = self.read_cache.lock().entries.get(&key).cloned();
         let age_ms = existing.as_ref().map(|e| now.saturating_sub(e.at_ms));
-
-        let (status, body, cache_label, reported_age) =
-            if let (Some(hit), Some(age)) = (&existing, age_ms) {
-                if !force && age < READ_CACHE_STALE_MS {
-                    let label = if age < READ_CACHE_FRESH_MS {
-                        "hit"
-                    } else {
-                        // Stale-while-revalidate (P2-1): record `(generation, epoch)` so a newer
-                        // foreground `refresh=1` cannot be overwritten by this older SWR refresh.
-                        let bg_ticket = self.read_cache.lock().begin_bg_refresh(&key);
-                        if let Some((bg_gen, bg_epoch)) = bg_ticket {
-                            let panel_router = self.panel_router.clone();
-                            let afo = Arc::clone(&self.afo);
-                            let cache = Arc::clone(&self.read_cache);
-                            let bg_key = key.clone();
-                            let bg_panel_path = panel_path.to_owned();
-                            let bg_query = strip_refresh_query(query);
-                            let bg_host = host_header.map(str::to_owned);
-                            let bg_token = token_id.to_owned();
-                            tokio::spawn(async move {
-                                let (st, val) = run_delegated_on(
-                                    panel_router,
-                                    &afo,
-                                    &HttpMethod::GET,
-                                    &bg_panel_path,
-                                    bg_query.as_deref(),
-                                    bg_host.as_deref(),
-                                    &bg_token,
-                                    Bytes::new(),
-                                    projector,
-                                    unwrap_item,
-                                )
-                                .await;
-                                cache.lock().commit_bg_refresh(
-                                    bg_key,
-                                    bg_gen,
-                                    bg_epoch,
-                                    now_ms(),
-                                    st,
-                                    val,
-                                );
-                            });
-                        }
-                        "stale"
-                    };
-                    (hit.status, hit.body.clone(), label, Some(age))
-                } else {
-                    // Bump per-key epoch BEFORE running delegated fetch so any in-flight SWR
-                    // refresh started earlier can never overwrite this `refresh=1`/miss result.
-                    let (fg_gen, fg_epoch) = self.read_cache.lock().begin_fg_write(&key);
-                    let cleaned_q = strip_refresh_query(query);
-                    let (st, val) = self
-                        .run_delegated(
-                            &HttpMethod::GET,
-                            panel_path,
-                            cleaned_q.as_deref(),
-                            host_header,
-                            token_id,
-                            Bytes::new(),
-                            projector,
-                            unwrap_item,
-                        )
-                        .await;
-                    if st.is_success() {
-                        self.read_cache.lock().commit_fg_write(
-                            key,
-                            fg_gen,
-                            fg_epoch,
-                            now_ms(),
-                            st,
-                            val.clone(),
-                        );
-                        (st, val, if force { "bypass" } else { "miss" }, None)
-                    } else if age < READ_CACHE_STALE_MS {
-                        (hit.status, hit.body.clone(), "stale-error", Some(age))
-                    } else {
-                        (st, val, if force { "bypass" } else { "miss" }, None)
-                    }
-                }
-            } else {
-                let (fg_gen, fg_epoch) = self.read_cache.lock().begin_fg_write(&key);
-                let cleaned_q = strip_refresh_query(query);
-                let (st, val) = self
-                    .run_delegated(
+        let load = || {
+            let panel_router = self.panel_router.clone();
+            let afo = Arc::clone(&self.afo);
+            let path = panel_path.to_owned();
+            let q = strip_refresh_query(query);
+            let host = host_header.map(str::to_owned);
+            let token = token_id.to_owned();
+            let fut: futures_util::future::BoxFuture<'static, (StatusCode, Value)> =
+                Box::pin(async move {
+                    run_delegated_on(
+                        panel_router,
+                        &afo,
                         &HttpMethod::GET,
-                        panel_path,
-                        cleaned_q.as_deref(),
-                        host_header,
-                        token_id,
+                        &path,
+                        q.as_deref(),
+                        host.as_deref(),
+                        &token,
                         Bytes::new(),
                         projector,
                         unwrap_item,
                     )
-                    .await;
-                if st.is_success() {
-                    self.read_cache.lock().commit_fg_write(
-                        key,
-                        fg_gen,
-                        fg_epoch,
-                        now_ms(),
-                        st,
-                        val.clone(),
+                    .await
+                });
+            fut
+        };
+
+        if let (Some(hit), Some(age)) = (&existing, age_ms)
+            && !force
+            && age < READ_CACHE_STALE_MS
+        {
+            let label = if age < READ_CACHE_FRESH_MS {
+                "hit"
+            } else {
+                // Stale-while-revalidate: at most one background rebuild per key.
+                drop(rebuild_list(&self.read_cache, &key, load));
+                "stale"
+            };
+            return self.render_list_entry(hit, query, req_headers, label, Some(age));
+        }
+
+        let shared = rebuild_list(&self.read_cache, &key, load);
+        let waited =
+            tokio::time::timeout(std::time::Duration::from_millis(READ_CACHE_WAIT_MS), shared)
+                .await;
+        let label = if force { "bypass" } else { "miss" };
+        match waited {
+            Ok((status, body)) if status.is_success() => {
+                let entry = self
+                    .read_cache
+                    .lock()
+                    .entries
+                    .get(&key)
+                    .filter(|e| Arc::ptr_eq(&e.body, &body))
+                    .cloned()
+                    .unwrap_or_else(|| CachedListEntry {
+                        at_ms: now_ms(),
+                        status,
+                        body,
+                        variants: Arc::default(),
+                    });
+                self.render_list_entry(&entry, query, req_headers, label, None)
+            }
+            outcome => {
+                // A failed or still-running build keeps the last copy until it is stale-old.
+                if let (Some(hit), Some(age)) = (&existing, age_ms)
+                    && age < READ_CACHE_STALE_MS
+                {
+                    return self.render_list_entry(
+                        hit,
+                        query,
+                        req_headers,
+                        "stale-error",
+                        Some(age),
                     );
                 }
-                (st, val, if force { "bypass" } else { "miss" }, None)
-            };
+                let (status, body) = match outcome {
+                    Ok((status, body)) => (status, (*body).clone()),
+                    Err(_) => (
+                        StatusCode::GATEWAY_TIMEOUT,
+                        json!({ "ok": false, "error": { "code": "upstream_timeout", "message": "列表仍在生成，请稍后重试" } }),
+                    ),
+                };
+                self.render_projected_list_response(
+                    status,
+                    &body,
+                    query,
+                    req_headers,
+                    Some(label),
+                    None,
+                )
+            }
+        }
+    }
 
-        self.render_projected_list_response(
-            status,
-            &body,
-            query,
+    /// A cached list entry on the wire through its memoized `?fields=` variant.
+    fn render_list_entry(
+        &self,
+        entry: &CachedListEntry,
+        query: Option<&str>,
+        req_headers: &HeaderMap,
+        cache_label: &'static str,
+        reported_age: Option<i64>,
+    ) -> Response {
+        if !entry.status.is_success() {
+            return self.render_projected_list_response(
+                entry.status,
+                &entry.body,
+                query,
+                req_headers,
+                Some(cache_label),
+                reported_age,
+            );
+        }
+        let variant = entry.variant(&integration_fields_param(query));
+        self.render_variant(
+            entry.status,
+            &variant,
             req_headers,
             Some(cache_label),
             reported_age,
@@ -2779,101 +2848,70 @@ impl IntegrationRuntime {
             }
             return resp;
         }
-
         // Apply `?fields=...` projection, compute weak ETag, honor `If-None-Match` -> 304, compress >1KB.
-        let fields = integration_fields_param(query);
-        let projected = project_list_fields(body, &fields);
-        let raw_bytes = serde_json::to_vec(&projected).unwrap_or_default();
-        let hash = sha256_hex(&raw_bytes);
-        let etag = format!("W/\"{}\"", &hash[..22.min(hash.len())]);
+        let variant = ListVariant::build(body, &integration_fields_param(query));
+        self.render_variant(status, &variant, req_headers, cache_label, reported_age)
+    }
 
+    fn render_variant(
+        &self,
+        status: StatusCode,
+        variant: &ListVariant,
+        req_headers: &HeaderMap,
+        cache_label: Option<&'static str>,
+        reported_age: Option<i64>,
+    ) -> Response {
+        let etag = variant.etag.as_str();
         let inm = req_headers
             .get(header::IF_NONE_MATCH)
             .and_then(|v| v.to_str().ok());
-        if etag_matches(inm, &etag) {
-            let mut resp = Response::new(Body::empty());
-            *resp.status_mut() = StatusCode::NOT_MODIFIED;
-            let h = resp.headers_mut();
-            h.insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/json; charset=utf-8"),
-            );
-            h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-            if let Ok(ev) = HeaderValue::from_str(&etag) {
-                h.insert(header::ETAG, ev);
-            }
-            h.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
-            if let Some(label) = cache_label {
-                h.insert("x-integration-cache", HeaderValue::from_static(label));
-            }
-            if let Some(age) = reported_age {
-                if let Ok(av) = HeaderValue::from_str(&((age + 500) / 1000).to_string()) {
-                    h.insert("x-integration-cache-age", av);
-                }
-            }
-            apply_cors_headers(req_headers, h, self.public_base_url.as_deref());
-            return resp;
-        }
-
-        let mut payload = raw_bytes;
+        let not_modified = etag_matches(inm, etag);
+        let mut payload = Bytes::new();
         let mut content_encoding: Option<&'static str> = None;
-        if payload.len() > COMPRESS_MIN_BYTES {
-            let ae = req_headers
-                .get(header::ACCEPT_ENCODING)
-                .and_then(|v| v.to_str().ok());
-            match negotiate_encoding(ae) {
-                Some("br") => {
-                    let mut out = Vec::with_capacity(payload.len() / 4);
-                    let ok = {
-                        let mut w = brotli::CompressorWriter::new(&mut out, 4096, 5, 22);
-                        w.write_all(&payload).and_then(|_| w.flush()).is_ok()
-                    };
-                    if ok && !out.is_empty() && out.len() < payload.len() {
-                        payload = out;
-                        content_encoding = Some("br");
-                    }
+        if !not_modified {
+            payload = variant.raw.clone();
+            if payload.len() > COMPRESS_MIN_BYTES {
+                let ae = req_headers
+                    .get(header::ACCEPT_ENCODING)
+                    .and_then(|v| v.to_str().ok());
+                if let Some(enc @ ("br" | "gzip")) = negotiate_encoding(ae)
+                    && let Some(out) = variant.encoded(enc)
+                {
+                    payload = out;
+                    content_encoding = Some(enc);
                 }
-                Some("gzip") => {
-                    let mut enc = GzEncoder::new(Vec::new(), Compression::new(6));
-                    if enc.write_all(&payload).is_ok() {
-                        if let Ok(out) = enc.finish() {
-                            if !out.is_empty() && out.len() < payload.len() {
-                                payload = out;
-                                content_encoding = Some("gzip");
-                            }
-                        }
-                    }
-                }
-                _ => {}
             }
         }
-
         let len = payload.len();
         let mut resp = Response::new(Body::from(payload));
-        *resp.status_mut() = status;
+        *resp.status_mut() = if not_modified {
+            StatusCode::NOT_MODIFIED
+        } else {
+            status
+        };
         let h = resp.headers_mut();
         h.insert(
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/json; charset=utf-8"),
         );
         h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-        if let Ok(ev) = HeaderValue::from_str(&etag) {
+        if let Ok(ev) = HeaderValue::from_str(etag) {
             h.insert(header::ETAG, ev);
         }
         h.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
         if let Some(enc) = content_encoding {
             h.insert(header::CONTENT_ENCODING, HeaderValue::from_static(enc));
         }
-        if let Ok(lv) = HeaderValue::from_str(&len.to_string()) {
+        if !not_modified && let Ok(lv) = HeaderValue::from_str(&len.to_string()) {
             h.insert(header::CONTENT_LENGTH, lv);
         }
         if let Some(label) = cache_label {
             h.insert("x-integration-cache", HeaderValue::from_static(label));
         }
-        if let Some(age) = reported_age {
-            if let Ok(av) = HeaderValue::from_str(&((age + 500) / 1000).to_string()) {
-                h.insert("x-integration-cache-age", av);
-            }
+        if let Some(age) = reported_age
+            && let Ok(av) = HeaderValue::from_str(&((age + 500) / 1000).to_string())
+        {
+            h.insert("x-integration-cache-age", av);
         }
         apply_cors_headers(req_headers, h, self.public_base_url.as_deref());
         resp
@@ -3244,82 +3282,109 @@ mod tests {
         );
     }
 
+    /// Blocker 1 (int-read-cache-v2 single flight): N concurrent callers of one list key, with
+    /// any mix of `?fields=` projections, share ONE delegated build; a caller that gives up does
+    /// not cancel it; and a write (`clear`) during a build keeps that older answer out of the cache.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn int_read_cache_v2_single_flight_collapses_concurrent_builds() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let cache = Arc::new(Mutex::new(IntegrationReadCache::new(true)));
+        let builds = Arc::new(AtomicUsize::new(0));
+        let key = cache_key_for("/api/panel/gemini", Some("fields=id,status"));
+        assert_eq!(
+            key,
+            cache_key_for("/api/panel/gemini", Some("fields=id,auth_state&refresh=1")),
+            "every ?fields= projection shares the one cached base list"
+        );
+        let make = |builds: Arc<AtomicUsize>| {
+            move || -> futures_util::future::BoxFuture<'static, (StatusCode, Value)> {
+                Box::pin(async move {
+                    builds.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                    (
+                        StatusCode::OK,
+                        json!({ "ok": true, "data": { "environments": [] } }),
+                    )
+                })
+            }
+        };
+        let mut joins = Vec::new();
+        for i in 0..64 {
+            let (c, b, k) = (cache.clone(), builds.clone(), key.clone());
+            let load = make(b);
+            joins.push(tokio::spawn(async move {
+                let f = rebuild_list(&c, &k, load);
+                if i % 8 == 0 {
+                    // A caller that gives up early (client timeout / disconnect).
+                    let _ = tokio::time::timeout(std::time::Duration::from_millis(5), f).await;
+                    None
+                } else {
+                    Some(f.await)
+                }
+            }));
+        }
+        let mut answered = 0;
+        for j in joins {
+            if let Some((st, _)) = j.await.unwrap() {
+                assert_eq!(st, StatusCode::OK);
+                answered += 1;
+            }
+        }
+        assert_eq!(answered, 56);
+        assert_eq!(
+            builds.load(Ordering::SeqCst),
+            1,
+            "64 callers => exactly 1 build"
+        );
+        assert!(
+            cache.lock().inflight.is_empty(),
+            "finished build unregistered"
+        );
+        assert!(
+            cache.lock().entries.contains_key(&key),
+            "the build filled the cache"
+        );
+
+        // A write while a build runs: the (older) answer must not be published.
+        let slow = make(builds.clone());
+        let f = rebuild_list(&cache, &key, slow);
+        cache.lock().clear();
+        let (st, _) = f.await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(
+            !cache.lock().entries.contains_key(&key),
+            "a build that started before a write must not publish after it"
+        );
+        assert_eq!(builds.load(Ordering::SeqCst), 2);
+    }
+
     #[test]
-    fn p2_1_swr_background_refresh_cannot_overwrite_newer_force_refresh() {
-        let mut cache = IntegrationReadCache::new(true);
-        let key = "/api/panel/vms".to_owned();
-
-        // Seed initial stale entry (v0).
-        let (g0, e0) = cache.begin_fg_write(&key);
-        assert!(cache.commit_fg_write(
-            key.clone(),
-            g0,
-            e0,
-            1_000,
-            StatusCode::OK,
-            json!({ "v": 0 }),
-        ));
-
-        // 1. Background SWR starts while key is at epoch e0.
-        let (bg_gen, bg_epoch) = cache.begin_bg_refresh(&key).expect("won bg refresh slot");
+    fn int_read_cache_v2_variant_is_projected_and_compressed_once() {
+        let mut envs = Vec::new();
+        for i in 0..126 {
+            envs.push(
+                json!({ "id": format!("gemini-{i}"), "status": "ready", "blob": "x".repeat(400) }),
+            );
+        }
+        let entry = CachedListEntry {
+            at_ms: 0,
+            status: StatusCode::OK,
+            body: Arc::new(json!({ "ok": true, "data": { "environments": envs } })),
+            variants: Arc::default(),
+        };
+        let fields = integration_fields_param(Some("fields=status"));
+        let a = entry.variant(&fields);
+        let b = entry.variant(&fields);
+        assert!(Arc::ptr_eq(&a, &b), "one projection per ?fields= list");
+        let full = entry.variant(&[]);
         assert!(
-            cache.begin_bg_refresh(&key).is_none(),
-            "duplicate concurrent SWR must be deduplicated"
+            a.raw.len() * 10 < full.raw.len(),
+            "projection drops the unrequested fields"
         );
-
-        // 2. Concurrent `refresh=1` starts (bumps epoch to e1) and commits newer v2!
-        let (fg_gen, fg_epoch) = cache.begin_fg_write(&key);
-        assert!(fg_epoch > bg_epoch);
-        assert!(cache.commit_fg_write(
-            key.clone(),
-            fg_gen,
-            fg_epoch,
-            2_000,
-            StatusCode::OK,
-            json!({ "v": 2 }),
-        ));
-
-        // 3. Slow SWR finishes later with older v1 -> MUST NOT overwrite v2!
-        assert!(
-            !cache.commit_bg_refresh(
-                key.clone(),
-                bg_gen,
-                bg_epoch,
-                2_500,
-                StatusCode::OK,
-                json!({ "v": 1 }),
-            ),
-            "older SWR refresh must not overwrite newer refresh=1 result"
-        );
-        assert_eq!(cache.entries.get(&key).unwrap().body, json!({ "v": 2 }));
-
-        // 4. P2-1 Round-3 ordering: Foreground `refresh=1` starts FIRST, concurrent background SWR
-        // starts SECOND (inheriting the foreground's starting epoch while stale entry is still
-        // readable), foreground commits v3 THIRD, and background finishes LAST with older v2.5 ->
-        // foreground publication advanced the key epoch, so background commit MUST be rejected!
-        let (fg2_gen, fg2_epoch) = cache.begin_fg_write(&key);
-        let (bg2_gen, bg2_epoch) = cache.begin_bg_refresh(&key).expect("bg2 starts during fg2");
-        assert_eq!(bg2_epoch, fg2_epoch);
-        assert!(cache.commit_fg_write(
-            key.clone(),
-            fg2_gen,
-            fg2_epoch,
-            3_000,
-            StatusCode::OK,
-            json!({ "v": 3 }),
-        ));
-        assert!(
-            !cache.commit_bg_refresh(
-                key.clone(),
-                bg2_gen,
-                bg2_epoch,
-                3_500,
-                StatusCode::OK,
-                json!({ "v": 25 }),
-            ),
-            "P2-1: background SWR started during foreground refresh=1 must NEVER overwrite foreground result"
-        );
-        assert_eq!(cache.entries.get(&key).unwrap().body, json!({ "v": 3 }));
+        let gz1 = full.encoded("gzip").expect("gzip smaller");
+        let gz2 = full.encoded("gzip").expect("memoized");
+        assert_eq!(gz1.as_ptr(), gz2.as_ptr(), "compressed once per encoding");
+        assert!(full.encoded("br").is_some());
     }
 
     #[tokio::test]

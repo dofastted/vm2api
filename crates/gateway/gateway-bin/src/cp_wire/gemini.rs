@@ -89,6 +89,103 @@ fn block_on_cp<T: Send>(f: impl std::future::Future<Output = T> + Send) -> Optio
 /// Proxy pool view for the Gemini panel over the shared `ProxyService`.
 pub struct ServiceProxyView {
     pub svc: Arc<vm2_panel::handlers::proxies::ProxyService>,
+    /// The view over the last pool copy: while the rows are unchanged
+    /// ([`vm2_panel::handlers::proxies::ProxyService::pool_copy`] answered the same copy), the
+    /// next load reuses its public views instead of building them again.
+    last_copy: parking_lot::Mutex<Option<Arc<PoolCopy>>>,
+}
+
+impl ServiceProxyView {
+    pub fn new(svc: Arc<vm2_panel::handlers::proxies::ProxyService>) -> Self {
+        Self {
+            svc,
+            last_copy: parking_lot::Mutex::new(None),
+        }
+    }
+}
+
+/// One inventory request's copy of the proxy pool (`createInventoryProxyLookup`): the raw rows and
+/// config are cloned under ONE pool lock; every public view, owner list and credential lookup is
+/// then answered from memory. The public views are built lazily, once per owner, off the lock.
+pub struct PoolCopy {
+    src: Arc<vm2_panel::handlers::proxies::PoolRowsCopy>,
+    by_id: HashMap<String, usize>,
+    public: OnceLock<Vec<Value>>,
+}
+
+impl PoolCopy {
+    fn new(src: Arc<vm2_panel::handlers::proxies::PoolRowsCopy>) -> Self {
+        let mut by_id = HashMap::with_capacity(src.rows.len());
+        for (i, r) in src.rows.iter().enumerate() {
+            let id = r
+                .get("id")
+                .map(vm2_slot::jscompat_local::json::JsValue::to_js_string)
+                .unwrap_or_default();
+            by_id.entry(id).or_insert(i);
+        }
+        Self {
+            src,
+            by_id,
+            public: OnceLock::new(),
+        }
+    }
+
+    fn row(&self, id: &str) -> Option<&vm2_slot::jscompat_local::json::JsObject> {
+        self.by_id.get(id).map(|&i| &self.src.rows[i])
+    }
+
+    fn public_rows(&self) -> &[Value] {
+        self.public.get_or_init(|| {
+            let facts = vm2_panel::handlers::proxy_view::SlotFacts {
+                vms: &[],
+                nodes: &[],
+            };
+            self.src
+                .rows
+                .iter()
+                .map(|r| {
+                    vm2_panel::handlers::proxy_view::public_proxy(r, &self.src.config, &facts, None)
+                })
+                .collect()
+        })
+    }
+}
+
+impl ProxyPoolView for PoolCopy {
+    fn proxies(&self, owner: Option<&str>) -> Vec<Value> {
+        let target = owner.map(str::to_owned);
+        self.public_rows()
+            .iter()
+            .filter(|p| owner_of_row(p) == target)
+            .cloned()
+            .collect()
+    }
+
+    fn with_auth(&self, id: &str) -> Option<Value> {
+        let row = self.row(id)?;
+        Some(to_serde_obj(&vm2_slot::exit_control::with_auth(row)))
+    }
+
+    fn bind_limit_gemini(&self) -> Option<f64> {
+        let v = self
+            .src
+            .config
+            .get("bind_limit_gemini")
+            .cloned()
+            .unwrap_or(vm2_slot::jscompat_local::json::JsValue::Null);
+        Some(vm2_slot::exit::clamp_bind_limit(
+            &v,
+            vm2_slot::proxy_pool::GEMINI_BIND_LIMIT_DEFAULT,
+        ))
+    }
+
+    fn label_of(&self, id: &str) -> Option<Option<String>> {
+        Some(self.row(id).and_then(|r| {
+            r.get("label")
+                .filter(|v| v.truthy())
+                .map(vm2_slot::jscompat_local::json::JsValue::to_js_string)
+        }))
+    }
 }
 
 pub type ServiceView = ServiceProxyView;
@@ -226,6 +323,24 @@ impl ProxyPoolView for ServiceProxyView {
             &v,
             vm2_slot::proxy_pool::GEMINI_BIND_LIMIT_DEFAULT,
         ))
+    }
+
+    fn snapshot(
+        &self,
+        wait: Duration,
+    ) -> futures_util::future::BoxFuture<'_, Option<Arc<dyn ProxyPoolView>>> {
+        Box::pin(async move {
+            // One bounded pool read for the whole load (no `block_in_place`, no per-environment
+            // lock); a busy pool answers the previous copy. Every view is built off the lock.
+            let src = self.svc.pool_copy(wait).await;
+            let mut last = self.last_copy.lock();
+            if let Some(cur) = last.as_ref().filter(|c| Arc::ptr_eq(&c.src, &src)) {
+                return Some(cur.clone() as Arc<dyn ProxyPoolView>);
+            }
+            let copy = Arc::new(PoolCopy::new(src));
+            *last = Some(copy.clone());
+            Some(copy as Arc<dyn ProxyPoolView>)
+        })
     }
 
     fn label_of(&self, id: &str) -> Option<Option<String>> {
@@ -1713,9 +1828,7 @@ pub async fn build(i: GeminiInputs<'_>) -> GeminiPlane {
             Arc::clone(&i.host.afo),
         ),
     ));
-    let proxy_view = Arc::new(ServiceProxyView {
-        svc: Arc::clone(&i.slots.proxies),
-    });
+    let proxy_view = Arc::new(ServiceProxyView::new(Arc::clone(&i.slots.proxies)));
     deps.proxy_pool = Some(Arc::clone(&proxy_view) as Arc<dyn ProxyPoolView>);
 
     let clock: vm2_gemini_admin::panel::Clock =
@@ -2118,7 +2231,7 @@ mod tests {
 
     fn make_gemini_panel(svc: Arc<ProxyService>, host: Arc<FakeGeminiHost>) -> Arc<GeminiPanel> {
         let mut deps = GeminiPanelDeps::new(host, Arc::new(StubMaintenance));
-        deps.proxy_pool = Some(Arc::new(ServiceProxyView { svc }));
+        deps.proxy_pool = Some(Arc::new(ServiceProxyView::new(svc)));
         Arc::new(GeminiPanel::new(deps))
     }
 
@@ -2180,6 +2293,160 @@ mod tests {
                 }
             }
         })
+    }
+
+    /// Blocker 1 (2.0.233 cutover): the inventory's proxy lookups each took `ProxyService.ctl`
+    /// (FIFO, held by the prober and panel writes across their PostgreSQL save) through
+    /// `block_in_place` + a 5 s wait, once per environment. `snapshot()` takes the lock ONCE per
+    /// load; when the lock stays busy past the wait it renders from the previous copy instead of
+    /// queueing, and every lookup on the copy is answered from memory.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn inventory_pool_snapshot_takes_the_lock_once_and_never_queues_behind_a_busy_save() {
+        let rows: Vec<JsObject> = (0..1_085)
+            .map(|i| {
+                make_proxy_row(
+                    &format!("px-{i}"),
+                    "socks5",
+                    "198.51.100.7",
+                    1_000.0 + i as f64,
+                    Some("u"),
+                    Some("p"),
+                    Some(&format!("lbl-{i}")),
+                    false,
+                    false,
+                    (i % 2 == 0).then_some("owner-a"),
+                    &[],
+                )
+            })
+            .collect();
+        let (svc, _pers) = make_proxy_service(rows);
+        let view = ServiceProxyView::new(svc.clone());
+
+        let started = std::time::Instant::now();
+        let copy = view
+            .snapshot(Duration::from_millis(1_500))
+            .await
+            .expect("copy");
+        let first_ms = started.elapsed().as_millis();
+        assert_eq!(copy.proxies(Some("owner-a")).len(), 543);
+        assert_eq!(copy.proxies(None).len(), 542);
+        let auth = copy.with_auth("px-3").expect("row");
+        assert_eq!(auth["username"], json!("u"), "{auth}");
+        assert_eq!(copy.label_of("px-3"), Some(Some("lbl-3".to_owned())));
+        assert_eq!(copy.label_of("px-missing"), Some(None));
+        assert!(copy.bind_limit_gemini().is_some());
+
+        // A prober / panel write holds the pool lock across a slow save: the next load waits at
+        // most its bound and renders from the previous copy; it does not queue behind the save.
+        let held = svc.ctl.lock().await;
+        let started = std::time::Instant::now();
+        let again = view
+            .snapshot(Duration::from_millis(100))
+            .await
+            .expect("previous copy");
+        let busy_ms = started.elapsed().as_millis();
+        assert!(
+            busy_ms < 1_000,
+            "queued behind the held pool lock: {busy_ms} ms"
+        );
+        assert_eq!(again.proxies(Some("owner-a")).len(), 543);
+        drop(held);
+        eprintln!(
+            "BENCH gemini pool snapshot proxies=1085: first copy={first_ms}ms, lock held -> \
+             previous copy in {busy_ms}ms (bound 100ms)"
+        );
+    }
+
+    struct EmptySlotData;
+    #[async_trait]
+    impl vm2_panel::handlers::slots::SlotDataSource for EmptySlotData {
+        async fn records(&self) -> Vec<Value> {
+            Vec::new()
+        }
+        async fn inputs(
+            &self,
+            _records: &[Value],
+            _bypass: bool,
+        ) -> vm2_panel::handlers::slots::view::ListInputs {
+            vm2_panel::handlers::slots::view::ListInputs::default()
+        }
+    }
+
+    /// Blocker 2 (2.0.233 cutover, `/vms` `pool=` 1.1-17.8 s, slot diagnose 5.5-6 s): the `/vms`
+    /// pool phase and `diagnose` read the pool through `ProxyService::pool_copy`, which waits at
+    /// most its bound for `ctl` (held by the prober / exit writes across their PostgreSQL save)
+    /// and then answers the last copy, and the 1085 public views are built off the lock.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn vms_pool_phase_reads_the_pool_without_queueing_behind_a_held_pool_lock() {
+        let rows: Vec<JsObject> = (0..1_085)
+            .map(|i| {
+                make_proxy_row(
+                    &format!("px-{i}"),
+                    "socks5",
+                    "198.51.100.7",
+                    1_000.0 + i as f64,
+                    None,
+                    None,
+                    None,
+                    false,
+                    false,
+                    None,
+                    &[],
+                )
+            })
+            .collect();
+        let (svc, _pers) = make_proxy_service(rows);
+        let facts = Arc::new(crate::cp_wire::p10live::ProcessDashboardFacts {
+            proxies: svc.clone(),
+            slots: Arc::new(vm2_panel::services::NoSlots),
+            cluster_nodes: Arc::new(StubNodes),
+            started: std::time::Instant::now(),
+            slot_data: Arc::new(EmptySlotData),
+            host_memory: None,
+        });
+
+        let t = std::time::Instant::now();
+        let cold = facts.pool_snapshot_async().await.expect("pool snapshot");
+        let cold_ms = t.elapsed().as_millis();
+        assert_eq!(cold["totals"]["total"], json!(1_085));
+
+        // The prober holds `ctl` across a slow PG save: 8 concurrent `/vms` pool phases and a
+        // diagnose config read each answer within the bound from the last copy.
+        let held = svc.ctl.lock().await;
+        let t = std::time::Instant::now();
+        let (phases, ipv6_cfg) = tokio::join!(
+            futures_util::future::join_all((0..8).map(|_| {
+                let f = facts.clone();
+                tokio::spawn(async move { f.pool_snapshot_async().await })
+            })),
+            svc.pool_copy(vm2_panel::handlers::proxies::POOL_READ_WAIT),
+        );
+        let busy_ms = t.elapsed().as_millis();
+        drop(held);
+        for p in phases {
+            let p = p.expect("join").expect("pool snapshot");
+            assert_eq!(p["totals"]["total"], json!(1_085));
+        }
+        assert_eq!(ipv6_cfg.rows.len(), 1_085);
+        let bound = vm2_panel::handlers::proxies::POOL_READ_WAIT.as_millis();
+        assert!(
+            busy_ms < bound * 2,
+            "queued behind the held pool lock: {busy_ms} ms (bound {bound} ms)"
+        );
+
+        // A write the reader did not see while the lock was held shows up on the next free read.
+        svc.ctl
+            .lock()
+            .await
+            .pool
+            .remove("px-0")
+            .expect("remove px-0");
+        let after = facts.pool_snapshot_async().await.expect("pool snapshot");
+        assert_eq!(after["totals"]["total"], json!(1_084));
+        eprintln!(
+            "BENCH /vms pool phase proxies=1085: cold={cold_ms}ms; ctl held -> 8 concurrent \
+             phases + diagnose config in {busy_ms}ms (bound {bound}ms per read)"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2793,7 +3060,7 @@ mod tests {
         );
         let (svc, _pers) = make_proxy_service(Vec::new());
         let mut deps = GeminiPanelDeps::new(host_client.clone(), Arc::new(StubMaintenance));
-        deps.proxy_pool = Some(Arc::new(ServiceProxyView { svc }));
+        deps.proxy_pool = Some(Arc::new(ServiceProxyView::new(svc)));
         let panel = Arc::new(GeminiPanel::new(deps));
 
         // 1. Real `GET /api/panel/gemini` over >1.5 MiB UDS response -> available=true, 150 envs!
