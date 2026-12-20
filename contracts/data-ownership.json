@@ -288,7 +288,9 @@
    ]
   },
   "scheduler_seat_writer_floor": {
-   "writers": []
+   "writers": [
+    "rust"
+   ]
   },
   "scheduler_sticky_bindings": {
    "writers": [

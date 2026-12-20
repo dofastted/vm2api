@@ -27,6 +27,7 @@ use scheduler_proto::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const PERMANENT_PENALTY_THRESHOLD_MS: u64 = 8_000_000_000_000_000;
 pub const RESET_WATERMARKS_SETTING_KEY: &str = "scheduler_sticky_reset_watermarks";
@@ -60,19 +61,60 @@ pub enum ProxyIdLookup {
 /// reset watermarks, pricing settings, and cluster direct-link targets.
 pub struct SchedulerPersistenceStore {
     db: StoreDatabase,
-    writer_epoch: tokio::sync::OnceCell<i64>,
+    writer_epoch: tokio::sync::Mutex<Option<i64>>,
+    retired: AtomicBool,
 }
 
 impl SchedulerPersistenceStore {
     pub fn new(db: StoreDatabase) -> Self {
         Self {
             db,
-            writer_epoch: tokio::sync::OnceCell::new(),
+            writer_epoch: tokio::sync::Mutex::new(None),
+            retired: AtomicBool::new(false),
         }
     }
 
     pub fn db(&self) -> &StoreDatabase {
         &self.db
+    }
+
+    /// Called by the elected leader under the handover lock, before hydration.
+    /// Advancing the floor waits for accepted writes and fences even a leader
+    /// that has yet to produce its first batch. Standby reads never call this.
+    pub async fn begin_seat_writer_term(&self) -> Result<(), StoreError> {
+        let mut client = self
+            .db
+            .pool()
+            .get()
+            .await
+            .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
+        // A failed hydration may have released the flock. Every new election
+        // must acquire a fresh epoch, even if this standby tried once before.
+        let mut writer = self.writer_epoch.lock().await;
+        let tx = client
+            .transaction()
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let epoch: i64 = tx.query_one(
+            "UPDATE scheduler_seat_writer_floor SET writer_epoch = nextval('scheduler_seat_writer_epoch')
+             WHERE singleton RETURNING writer_epoch", &[]
+        ).await.map_err(|e| StoreError::Database(e.to_string()))?.get(0);
+        // A separate statement sees the revisions of writers we just waited for.
+        tx.execute(
+            "DELETE FROM scheduler_seat_revisions WHERE writer_epoch < $1",
+            &[&epoch],
+        )
+        .await
+        .map_err(|e| StoreError::Database(e.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        *writer = Some(epoch);
+        Ok(())
+    }
+
+    pub fn retire_seat_writer(&self) {
+        self.retired.store(true, Ordering::Release);
     }
 
     /// Load all unexpired `scheduler_seat_bindings` rows (gracefully empty if table is absent).
@@ -503,21 +545,31 @@ impl SchedulerPersistenceStore {
                     .map_err(|e| StoreError::Database(e.to_string()))?;
 
                 // A ring assigns batch IDs under its drain lock, before any concurrent SQL.
-                // A fresh gateway's ring starts at one again. Allocate its epoch once, on
-                // first write (standby reads must not advance the writer's order).
+                // Gateways already hold a term. Standalone store users without a
+                // role coordinator can still open their first term on demand.
                 if let Some(id) = batch
                     .batch_id
                     .filter(|_| !sticky_upserts.is_empty() || !sticky_deletes.is_empty())
                 {
-                    let epoch = self
-                        .writer_epoch
-                        .get_or_try_init(|| async {
-                            tx.query_one("SELECT nextval('scheduler_seat_writer_epoch')", &[])
+                    let mut writer = self.writer_epoch.lock().await;
+                    let epoch = match *writer {
+                        Some(epoch) => epoch,
+                        None if self.retired.load(Ordering::Acquire) => {
+                            return Err(StoreError::Database(
+                                "scheduler seat writer retired".into(),
+                            ));
+                        }
+                        None => {
+                            let epoch = tx
+                                .query_one("SELECT nextval('scheduler_seat_writer_epoch')", &[])
                                 .await
-                                .map(|row| row.get(0))
-                        })
-                        .await
-                        .map_err(|e| StoreError::Database(e.to_string()))?;
+                                .map_err(|e| StoreError::Database(e.to_string()))?
+                                .get(0);
+                            *writer = Some(epoch);
+                            epoch
+                        }
+                    };
+                    drop(writer);
                     let keys: Vec<_> = sticky_upserts
                         .iter()
                         .map(|s| {
@@ -550,7 +602,7 @@ impl SchedulerPersistenceStore {
                          WHERE (r.writer_epoch,r.batch_id) < ($2,$3)
                          RETURNING binding_key)
                          SELECT ordinality FROM input JOIN accepted ON binding_key=value",
-                        &[&Value::Array(keys).to_string(),epoch,&(id as i64)]
+                        &[&Value::Array(keys).to_string(),&epoch,&(id as i64)]
                     ).await.map_err(|e| StoreError::Database(e.to_string()))?;
                     let accepted: HashSet<i64> = accepted.iter().map(|row| row.get(0)).collect();
                     let mut index = 0;

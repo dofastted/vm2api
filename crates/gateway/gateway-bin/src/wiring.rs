@@ -2913,6 +2913,9 @@ impl WiredGatewayRuntime {
         handover: Option<Arc<HandoverCoordinator>>,
     ) -> Result<Self, StoreError> {
         let store = Arc::new(GatewayStore::open(&cfg.to_store_config()).await?);
+        if is_active_leader(&engine, &handover) {
+            store.scheduler_store.begin_seat_writer_term().await?;
+        }
         let spec_registry = Arc::new(SpecRegistry::new(cfg.project_root.clone()));
         global_spec_registry().store_loaded((*spec_registry.current()).clone());
 
