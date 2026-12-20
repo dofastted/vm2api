@@ -148,7 +148,7 @@ usage() {
 用法: $(basename "$0") [命令] [选项]
 
 命令:
-  install              安装到 ${INSTALL_DIR}（amd64 自动获取 CRAG 和 Gemini）
+  install              安装到 ${INSTALL_DIR}（自动获取本机 CRAG，amd64 另含 Gemini）
   upgrade | update     升级控制面和 CRAG，准备缺失的 Gemini（保留 .env / vms / data）
   crag-update          独立更新 CRAG V2 包及全部既有 CRAG 副本，不切换槽位内核
   crag-os-sync         校验并下发 crag-debian13 KVM OS 资产（share/os/crag-debian13）
@@ -2117,7 +2117,7 @@ prepare_arch_env() {
   ensure_compose_file_includes "docker-compose.override.yml"
 }
 
-# ARM64 槽位是 linux/amd64 镜像，宿主需要固定版本的 qemu-x86_64 binfmt handler。
+# 兼容旧版辅助程序及非 CRAG 槽位。
 prepare_arm64_host() {
   local script="${INSTALL_DIR}/deploy/prepare-arm64.py"
   if [ "$HOST_ARCH" != arm64 ] || [ "$NO_START" = 1 ]; then
@@ -2127,7 +2127,7 @@ prepare_arm64_host() {
     err "ARM64 需要 python3 来准备 QEMU：apt-get install -y python3"
     exit 1
   fi
-  info "ARM64：准备 x86_64 QEMU handler（槽位镜像为 linux/amd64）"
+  info "ARM64：为 amd64 兼容组件准备 x86_64 QEMU handler"
   if ! python3 "$script" || ! python3 "$script" --check; then
     err "QEMU 准备失败，按上方提示处理，详见 docs/ARM64.md"
     exit 1
@@ -2990,9 +2990,13 @@ cmd_update_crag() {
 }
 
 update_default_crag() {
-  if [ "$HOST_ARCH" != amd64 ]; then
-    warn "CRAG 当前仅支持 amd64，已跳过 ${HOST_ARCH} 的 CRAG 自动获取"
-    return 0
+  if [ "$HOST_ARCH" = arm64 ]; then
+    if [ -z "$CRAG_TARGET_VERSION" ] && ! grep -Fq 'crag-v2-licensed-arm64.tar.gz' "${INSTALL_DIR}/deploy/payload.json" 2>/dev/null; then
+      warn "当前版本缺少 crag-v2-licensed-arm64.tar.gz，请在「内核」页选择提供 Linux ARM64 原生包的 CRAG 版本"
+      return 0
+    fi
+    cmd_update_crag
+    return
   fi
   refresh_kvm_runner_images
   # The ~338 MB OS image is optional for the control plane: a failed download must not turn an

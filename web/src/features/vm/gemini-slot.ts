@@ -5,12 +5,27 @@ import {
   geminiGoogleAccountBadge,
   geminiHostBlocker,
   geminiUnschedulableLabel,
+  isGeminiAuxTabModel,
+  isGeminiQuotaUnprobeable,
 } from '@/lib/gemini-account-status'
 import type {
   GeminiEnvironment,
   GeminiInventory,
 } from '@/features/import/gemini-environments'
 import { geminiPayloadIssue } from '@/features/import/gemini-operations'
+
+export function geminiPayloadReady(host: GeminiInventory) {
+  return (
+    host.available &&
+    host.payload_state === 'installed' &&
+    host.release_activated !== false &&
+    !geminiPayloadIssue(host)
+  )
+}
+
+export function geminiCapacity(vm: Vm) {
+  return `${vm.seats_used ?? vm.inflight ?? '—'} / ${vm.seats_max ?? '—'}`
+}
 
 function isValidFraction(value: unknown): value is number {
   return (
@@ -81,7 +96,8 @@ const LONG_HORIZON_WINDOW_MS = 6 * 60 * 60 * 1000
 
 export function geminiQuotaWindows(
   environment: GeminiEnvironment,
-  now: number = Date.now()
+  now: number = Date.now(),
+  sharedOnly = false
 ): {
   fiveHour: GeminiWindowPick
   weekly: GeminiWindowPick
@@ -92,7 +108,8 @@ export function geminiQuotaWindows(
   // `geminiQuotaLabel` so cards never falsely collapse to "从未探测".
   if (
     environment.auth_method !== 'oauth' ||
-    environment.quota_status?.snapshot_state === 'unknown'
+    environment.quota_status?.snapshot_state === 'unknown' ||
+    isGeminiQuotaUnprobeable(environment)
   ) {
     return {
       fiveHour: { utilization: null, resetAt: null },
@@ -123,12 +140,17 @@ export function geminiQuotaWindows(
   }
   const fiveHour = groupWindow('5h')
   const weekly = groupWindow('weekly')
+  if (sharedOnly) {
+    const missing = { utilization: null, resetAt: null }
+    return { fiveHour: fiveHour ?? missing, weekly: weekly ?? missing }
+  }
   if (fiveHour && weekly) return { fiveHour, weekly }
 
   // Older hosts only send per-model quotas. A partial group snapshot can
   // fill a missing period from a shared Gemini model, never from a 3P model.
   const account = environment.account
   const quotas = (account?.quotas ?? []).filter((quota) => {
+    if (isGeminiAuxTabModel(quota.model)) return false
     if (!groups.length) return true
     if (!shared.length) return false
     const model = account?.model_catalog?.find(

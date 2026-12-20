@@ -157,6 +157,49 @@ pub(crate) enum ImageBridgeRendered {
     Sse(String),
 }
 
+pub(super) fn validate_image_turn(body: &Value, chat: bool) -> Option<()> {
+    let items = &body[if chat { "messages" } else { "input" }];
+    if !chat && items.is_string() {
+        return Some(());
+    }
+    for item in items.as_array()? {
+        if !item
+            .as_object()?
+            .keys()
+            .all(|k| matches!(k.as_str(), "type" | "role" | "content"))
+            || item.get("type").is_some_and(|v| v != "message")
+            || !matches!(item["role"].as_str(), Some("user" | "assistant" | "system"))
+        {
+            return None;
+        }
+        if item["content"].is_string() {
+            continue;
+        }
+        for part in item["content"].as_array()? {
+            if part.as_object()?.len() != 2 {
+                return None;
+            }
+            match part["type"].as_str()? {
+                "text" | "input_text" if part["text"].is_string() => (),
+                "image_url" | "input_image"
+                    if part["image_url"]
+                        .as_str()
+                        .is_some_and(|v| !v.trim().is_empty()) => {}
+                "image_url"
+                    if part["image_url"]["url"]
+                        .as_str()
+                        .is_some_and(|v| !v.trim().is_empty())
+                        && part["image_url"]
+                            .as_object()?
+                            .keys()
+                            .all(|k| matches!(k.as_str(), "url" | "detail")) => {}
+                _ => return None,
+            }
+        }
+    }
+    Some(())
+}
+
 fn last_user_turn(items: Option<&Value>) -> Option<&Value> {
     let arr = items?.as_array()?;
     for item in arr.iter().rev() {

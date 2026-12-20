@@ -2142,6 +2142,20 @@ pub fn is_responses_video_item(item: &Value) -> bool {
     )
 }
 
+/// Native Responses tool search calls and results, shared by the decoder and encoder.
+pub fn is_responses_tool_search_item(item: &Value) -> bool {
+    matches!(
+        item["type"].as_str(),
+        Some("tool_search_call" | "tool_search_output")
+    )
+}
+
+/// Native Responses callback items that reserve an output index on `.added` and emit their
+/// final payload as `SealedBlob::Opaque(OpenAiResponses)` on `.done`.
+pub fn is_responses_callback_item(item: &Value) -> bool {
+    is_responses_video_item(item) || is_responses_tool_search_item(item)
+}
+
 #[derive(Debug)]
 enum ActiveResponsesItem {
     Reasoning {
@@ -2407,7 +2421,7 @@ pub struct OpenAiResponsesStreamEncoder {
     saw_error: bool,
     active_item: Option<ActiveResponsesItem>,
     tool_items: HashMap<u32, ActiveToolCallItem>,
-    video_output_indices: HashMap<u32, usize>,
+    callback_output_indices: HashMap<u32, usize>,
     ignored_indices: HashSet<u32>,
     next_output_index: usize,
     completed_output: Vec<(usize, Value)>,
@@ -2676,7 +2690,7 @@ impl OpenAiResponsesStreamEncoder {
         }
     }
 
-    fn add_video_item(&mut self, out: &mut BytesMut, item: Value) -> usize {
+    fn add_callback_item(&mut self, out: &mut BytesMut, item: Value) -> usize {
         self.ensure_preamble(out);
         self.close_active_item(out);
         let output_index = self.next_output_index;
@@ -3177,22 +3191,20 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                         });
                         self.close_active_item(out);
                     }
-                    SealedBlob::ResponsesVideoItemAdded { item }
-                        if is_responses_video_item(&item) =>
+                    SealedBlob::ResponsesCallbackItemAdded { item }
+                        if is_responses_callback_item(&item) =>
                     {
-                        let output_index = self.add_video_item(out, item);
-                        self.video_output_indices.insert(index, output_index);
+                        let output_index = self.add_callback_item(out, item);
+                        self.callback_output_indices.insert(index, output_index);
                     }
                     SealedBlob::Opaque {
                         proto: VendorProto::OpenAiResponses,
                         payload,
                     } => {
-                        let output_index = if is_responses_video_item(&payload) {
-                            // Preserve .added order even if calls finish out of order. JSON
-                            // and terminal-only items have no preceding .added frame.
-                            self.video_output_indices
+                        let output_index = if is_responses_callback_item(&payload) {
+                            self.callback_output_indices
                                 .remove(&index)
-                                .unwrap_or_else(|| self.add_video_item(out, payload.clone()))
+                                .unwrap_or_else(|| self.add_callback_item(out, payload.clone()))
                         } else {
                             self.ensure_preamble(out);
                             self.close_active_item(out);

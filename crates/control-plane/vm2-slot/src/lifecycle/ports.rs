@@ -250,6 +250,10 @@ pub trait LifecycleSink: Send + Sync {
 pub trait SchedulerPort: Send + Sync {
     /// `schedulerRuntime.unrestNode(formatNodeKey('claude_vm', id))`.
     fn unrest_node(&self, node_key: &str);
+    /// Recovery crosses I/O. Only the original Codex grant may be released.
+    fn unrest_codex(&self, _id: &str, _original: &JsObject) -> bool {
+        false
+    }
     /// `poolScheduler.notifyCapacity(account_uuid || id)`.
     fn notify_capacity(&self, key: &str);
     /// `schedulerRuntime.deleteSticky({ node_type, node_id })`.

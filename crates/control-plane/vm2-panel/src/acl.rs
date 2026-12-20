@@ -202,6 +202,7 @@ const USER_VM_DENIED: &[&str] = &[
 /// Scrolling log page + statistics: read-only, owner-scoped server-side for `user`.
 const LOG_STATS_GET: &[&str] = &[
     "/api/panel/usage-logs",
+    "/api/panel/usage-logs/stream",
     "/api/panel/usage-logs/summary",
     "/api/panel/usage-logs/filter-options",
     "/api/panel/usage-logs/session-suggestions",

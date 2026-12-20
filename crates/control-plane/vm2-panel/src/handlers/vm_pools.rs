@@ -77,6 +77,7 @@ pub fn vm_pool_http_status(code: &str) -> StatusCode {
         | "scheduler_pool_name_taken"
         | "scheduler_pool_slug_taken"
         | "scheduler_pool_in_use"
+        | "image_key_binding_conflict"
         | "key_exists" => StatusCode::CONFLICT,
         _ => StatusCode::BAD_REQUEST,
     }
@@ -470,6 +471,7 @@ async fn sync_delete(
     {
         return Ok(Vec::new());
     }
+    vm2_store::repos::scheduler_pools::check_image_pool_delete(tx, id).await?;
     let bound = tx
         .query(
             "SELECT api_key_id, is_default FROM api_key_pool_bindings WHERE pool_id = $1 ORDER BY is_default DESC, api_key_id",

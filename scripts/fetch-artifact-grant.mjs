@@ -5,6 +5,9 @@ import path from 'node:path'
 import { parseArgs } from 'node:util'
 import { pathToFileURL } from 'node:url'
 import {
+  artifactArch,
+  cragIssuerPin,
+  nativeCragArch,
   resolveArtifactBrokerOrigin,
   validateArtifactGrantResponse,
 } from '../legacy/node/src/lib/gemini/artifact-grant.mjs'
@@ -116,7 +119,7 @@ export async function requestArtifactGrantFromFiles({
   const rawKey = key.asymmetricKeyType === 'ed25519' ? Buffer.from(key.export({ format: 'jwk' }).x, 'base64url') : null
   const pinnedHash =
     product === 'crag'
-      ? descriptor.cragDefaultLinuxAmd64?.issuer_public_key_sha256
+      ? (nativeCragArch === 'arm64' ? descriptor.cragDefaultLinuxArm64 : descriptor.cragDefaultLinuxAmd64)?.issuer_public_key_sha256 || cragIssuerPin(descriptor)
       : descriptor.geminiPublicKeyPin?.['crag-license-public.pem']?.sha256 ||
         descriptor.geminiDefaultLinuxAmd64?.assets?.['crag-license-public.pem']?.sha256
   if (
@@ -132,7 +135,7 @@ export async function requestArtifactGrantFromFiles({
   const response = await fetchImpl(`${authority}/v1/host-subscriptions/artifact-grant`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${credential}`, 'Content-Type': 'application/json', Accept: 'application/json' },
-    body: JSON.stringify({ host_id: hostId, arch: 'linux-amd64' }),
+    body: JSON.stringify({ host_id: hostId, arch: artifactArch(product) }),
     redirect: 'error',
     signal: AbortSignal.timeout(8000),
   })

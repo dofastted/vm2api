@@ -51,6 +51,27 @@ function TtlChip({ ttl }: { ttl: '5m' | '1h' }) {
  */
 export function CostTooltipContent({ row }: { row: UsageLogRow }) {
   const breakdown = row.costBreakdown
+  const image = breakdown?.imageBilling
+  if (image)
+    return (
+      <div className='space-y-1 text-xs'>
+        <p>
+          申请 {image.requested_n ?? '—'} 张 · 交付{' '}
+          {image.delivered_images ?? '—'} 张 · 扣{' '}
+          {image.charged_requests ?? '—'} 次额度
+        </p>
+        <p>
+          {image.mode === 'actual'
+            ? '实际用量'
+            : `${image.billed_units ?? '—'} ${image.mode === 'per_image' ? '张' : '次'} × $${image.unit_price_usd ?? '—'}`}{' '}
+          · {image.price_source} × {image.rate_multiplier ?? '—'}
+        </p>
+        <p>
+          实扣 {image.actual_usd == null ? '未扣费' : `$${image.actual_usd}`} ·{' '}
+          {image.outcome}
+        </p>
+      </div>
+    )
   const multiplier = effectiveMultiplier(
     breakdown?.groupMultiplier ?? row.groupCostMultiplier
   )

@@ -1559,3 +1559,105 @@ async fn onboarding_status_heals_missing_appeal_url_even_when_validation_url_pre
         vec!["onboarding-get", "resolve-validation-url"]
     );
 }
+
+#[tokio::test]
+async fn workspace_team_skips_usage_probe_and_grant_revoked_skips_periodic_check() {
+    let ws_env = json!({
+        "id": "gemini-ws-team",
+        "proxy_id": "px-1",
+        "auth_state": "authorized",
+        "auth_method": "oauth",
+        "models": ["gemini-4-neon", "gemini-4-hydrogen"],
+        "models_discovered": true,
+        "account": {
+            "state": "ok",
+            "plan": "Gemini Teams Premium",
+            "plan_id": "ws-gemini-teams-premium-tier",
+            "quota_groups": [],
+            "quotas": [
+                { "model": "tab_flash_lite_preview", "remaining_fraction": 1, "reset_at": null }
+            ],
+            "usage_source": "agy_usage",
+            "usage_groups": [
+                { "name": "Gemini Models", "description": "Managed by administrator", "buckets": [] },
+                { "name": "Third-Party Models", "description": "Pay-as-you-go", "buckets": [] }
+            ]
+        }
+    });
+    assert!(
+        !vm2_gemini_admin::usage_probe::is_usage_probe_target(&ws_env, &[], true),
+        "workspace team plan with empty buckets must skip periodic agy /usage probe"
+    );
+
+    // account_view preserves sanitized usage_groups.
+    let projected = vm2_gemini_admin::view::account_view(ws_env.get("account")).expect("view");
+    assert_eq!(projected["usage_groups"].as_array().unwrap().len(), 2);
+    assert_eq!(projected["usage_groups"][0]["name"], json!("Gemini Models"));
+    assert_eq!(projected["usage_groups"][0]["buckets"], json!([]));
+
+    // Normal g1-pro-tier remains a usage_probe target.
+    let pro_env = json!({
+        "id": "gemini-pro-1",
+        "proxy_id": "px-1",
+        "auth_state": "authorized",
+        "auth_method": "oauth",
+        "models": ["gemini-4-neon"],
+        "models_discovered": true,
+        "account": {
+            "state": "ok",
+            "plan": "Google AI Pro",
+            "plan_id": "g1-pro-tier",
+            "quota_groups": [],
+            "quotas": []
+        }
+    });
+    assert!(
+        vm2_gemini_admin::usage_probe::is_usage_probe_target(&pro_env, &[], true),
+        "consumer g1-pro-tier must remain eligible for periodic usage probe"
+    );
+
+    // Background::check_accounts skips periodic refresh for confirmed grant_revoked reauth_required.
+    let revoked_env = json!({
+        "id": "gemini-revoked-1",
+        "proxy_id": "px-1",
+        "auth_state": "reauth_required",
+        "auth_method": "oauth",
+        "account": {
+            "state": "reauth_required",
+            "error_code": "gemini_oauth_required",
+            "error_kind": "grant_revoked",
+            "checked_at": "2020-01-01T00:00:00Z"
+        }
+    });
+    struct RevokedHost {
+        envs: Value,
+        calls: Mutex<Vec<String>>,
+    }
+    #[async_trait]
+    impl HostApi for RevokedHost {
+        async fn call(&self, op: &str, _payload: Value) -> Result<Value, PanelError> {
+            self.calls.lock().push(op.to_owned());
+            match op {
+                "list" => Ok(json!({
+                    "payload_state": "installed",
+                    "payload_mode": "legacy_release",
+                    "environments": self.envs,
+                })),
+                other => Err(PanelError::host(&format!("unexpected_op:{other}"), 500)),
+            }
+        }
+    }
+    let host = Arc::new(RevokedHost {
+        envs: json!([revoked_env]),
+        calls: Mutex::new(Vec::new()),
+    });
+    let mut deps = GeminiPanelDeps::new(host.clone(), Arc::new(NoMaint));
+    deps.proxy_pool = Some(Arc::new(Pool));
+    let bg = vm2_gemini_admin::background::Background {
+        panel: Arc::new(GeminiPanel::new(deps)),
+    };
+    let rep = bg.check_accounts(Duration::ZERO).await;
+    assert_eq!(rep["skipped"], json!(1));
+    assert_eq!(rep["checked"], json!(0));
+    assert_eq!(host.calls.lock().as_slice(), ["list"]);
+}

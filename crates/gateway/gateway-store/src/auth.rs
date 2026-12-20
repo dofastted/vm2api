@@ -29,6 +29,8 @@ use std::time::{Duration, Instant};
 
 mod billing;
 mod concurrency_rpm;
+mod images;
+pub use images::*;
 mod lua;
 mod panel_session;
 mod pg;
@@ -483,6 +485,10 @@ impl GatewayAuthStore {
 
 #[async_trait]
 impl AuthStore for GatewayAuthStore {
+    fn image_billing_pool(&self) -> Option<&crate::PgPool> {
+        Some(self.db.pool())
+    }
+
     async fn authenticate_api_key(
         &self,
         raw_key: &str,
@@ -577,8 +583,8 @@ impl AuthStore for GatewayAuthStore {
             // 4. Authoritative DB lookup (PG18 pool)
             let mut l2_ver_before = None;
             let baseline = match baseline_opt {
-                Some(rec) => rec,
-                None => {
+                Some(rec) if rec.key_mode == crate::models::KeyMode::Standard => rec,
+                _ => {
                     from_db = true;
                     l2_ver_before = self
                         .cache
@@ -605,7 +611,7 @@ impl AuthStore for GatewayAuthStore {
                     .await;
             }
             if consistent {
-                if from_db {
+                if from_db && baseline.key_mode == crate::models::KeyMode::Standard {
                     let wrapped = VersionedCacheEnvelope {
                         v: CACHE_SCHEMA_VERSION,
                         data: baseline,
@@ -771,6 +777,19 @@ impl AuthStore for GatewayAuthStore {
                 query_key_recent_requests_pg(pool, key_id, n, before).await
             }
         }
+    }
+
+    async fn image_model_policies(
+        &self,
+    ) -> Result<(Option<serde_json::Value>, Option<serde_json::Value>), StoreError> {
+        let StoreDatabase::Postgres(pool) = &self.db;
+        let client = pool
+            .get()
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let row = client.query_one("SELECT (SELECT value::jsonb FROM settings WHERE key='gpt_model_policy'), (SELECT value::jsonb FROM settings WHERE key='gemini_model_policy')", &[])
+            .await.map_err(|_| StoreError::Database("Cannot read image model policies".into()))?;
+        Ok((row.get(0), row.get(1)))
     }
 
     async fn read_setting_json(&self, key: &str) -> Result<Option<serde_json::Value>, StoreError> {

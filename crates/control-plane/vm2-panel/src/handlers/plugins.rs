@@ -64,6 +64,7 @@ pub trait PluginRuntime: Send + Sync {
     async fn get_plugin(&self, id: &str, runs_limit: i64) -> Result<Value, PluginApiError>;
     async fn update_plugin(&self, id: &str, body: &Value) -> Result<Value, PluginApiError>;
     async fn run_plugin(&self, id: &str, body: &Value) -> Result<Value, PluginApiError>;
+    async fn recover_plugin_slot(&self, id: &str, body: &Value) -> Result<Value, PluginApiError>;
 }
 
 pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
@@ -72,6 +73,11 @@ pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
         (Method::Get, "/api/panel/plugins/:id", get(detail)),
         (Method::Put, "/api/panel/plugins/:id", put(update)),
         (Method::Post, "/api/panel/plugins/:id/run", post(run_now)),
+        (
+            Method::Post,
+            "/api/panel/plugins/:id/recover",
+            post(recover),
+        ),
     ]
 }
 
@@ -171,6 +177,25 @@ async fn run_now(
     }
 }
 
+async fn recover(
+    State(state): State<PanelState>,
+    Extension(meta): Extension<RequestMeta>,
+    body: Body,
+) -> Response {
+    let Some(rt) = runtime(&state) else {
+        return unavailable();
+    };
+    let payload = match read_json_body(body, 64 * 1024).await {
+        Ok(v) => v,
+        Err(e) => return e.into_response(),
+    };
+    let id = plugin_id_from_path(&meta.path);
+    match rt.recover_plugin_slot(&id, &payload).await {
+        Ok(data) => json(StatusCode::OK, &ok(data)),
+        Err(e) => err_response(e),
+    }
+}
+
 /// Helper for wrapping a list of plugin summaries in `{ plugins: [...] }`.
 pub fn plugins_list_payload(plugins: Vec<Value>) -> Value {
     json!({ "plugins": plugins })
@@ -187,6 +212,7 @@ mod tests {
             ("GET", "/api/panel/plugins/openai-degraded"),
             ("PUT", "/api/panel/plugins/openai-degraded"),
             ("POST", "/api/panel/plugins/openai-degraded/run"),
+            ("POST", "/api/panel/plugins/openai-degraded/recover"),
         ];
         for (m, p) in routes {
             assert!(
@@ -211,6 +237,7 @@ mod tests {
             ("GET", "/api/panel/plugins/:id"),
             ("PUT", "/api/panel/plugins/:id"),
             ("POST", "/api/panel/plugins/:id/run"),
+            ("POST", "/api/panel/plugins/:id/recover"),
         ] {
             assert!(
                 crate::routes::all_routes()

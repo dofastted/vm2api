@@ -1062,7 +1062,96 @@ def test_smoke_deadline_includes_session_start_and_headers():
                 assert host_mod.onboarding_gated(env)
 
 
+def test_periodic_refresh_keeps_inventory_live_and_discards_stale_results():
+    for change_binding in (False, True):
+        with (
+            tempfile.TemporaryDirectory(prefix="gemini-refresh-") as tmp,
+            patch.object(host_mod, "check_root_owned"),
+        ):
+            env = env_record(ENV_ID, 0, call_models=["gemini-3-flash"])
+            host = make_host(Path(tmp), {ENV_ID: env})
+            body = {
+                "id": ENV_ID,
+                "proxy_id": "px-1",
+                "proxy_url": PROXY,
+                "proxy_sha256": PROXY_SHA,
+                "periodic": True,
+            }
+            probing, release = threading.Event(), threading.Event()
+
+            def slow_probe(*args, **kwargs):
+                probing.set()
+                assert release.wait(5)
+                return {"state": "ok", "checked_at": "2030-01-02T00:00:00Z"}
+
+            with (
+                patch.object(host_mod, "read_account", side_effect=slow_probe),
+                patch.object(host, "_profile_token_state", return_value=(False, False)),
+                ThreadPoolExecutor(max_workers=2) as pool,
+            ):
+                refresh = pool.submit(host.request, "refresh", body)
+                try:
+                    assert probing.wait(2)
+                    view = pool.submit(host.request, "list", {}).result(timeout=1)
+                    assert [e["id"] for e in view["environments"]] == [ENV_ID]
+                    assert host.request("maintenance-status", {})["busy"]
+                    assert expect_conflict(lambda: host.request("refresh", body)) == "gemini_operation_busy"
+                    rebind = {**body, "previous_proxy_id": "px-1", "proxy_id": "px-2"}
+                    assert expect_conflict(lambda: host.request("proxy-bind", rebind)) == "gemini_operation_busy"
+                    assert host.request("token-refresh", body)["reason"] == "in_flight"
+                    if change_binding:
+                        with host.lock:
+                            live = host.environments[ENV_ID]
+                            live["auth_state"] = "disabled"
+                            host.touch_environment(live)
+                finally:
+                    release.set()
+                if change_binding:
+                    assert expect_conflict(lambda: refresh.result(timeout=2)) == "gemini_environment_conflict"
+                    assert live["auth_state"] == "disabled" and "account" not in live
+                else:
+                    assert refresh.result(timeout=2)["account"]["state"] == "ok"
+            assert not host.request("maintenance-status", {})["busy"]
+
+
+def test_periodic_model_pull_rechecks_binding_before_token_and_catalog_writes():
+    entered, release = threading.Event(), threading.Event()
+
+    def slow_models():
+        entered.set()
+        assert release.wait(5)
+        return {"state": "completed", "models": ["gemini-3-flash"]}
+
+    with (
+        tempfile.TemporaryDirectory(prefix="gemini-models-") as tmp,
+        patch.object(host_mod, "check_root_owned"),
+        patch.object(host_mod, "profile_secrets", side_effect=fake_profile_secrets),
+        patch.object(host_mod, "read_account", return_value={"state": "ok"}),
+        patch.object(host_mod, "Headless") as headless,
+        ThreadPoolExecutor(max_workers=2) as pool,
+    ):
+        host = make_host(Path(tmp), {ENV_ID: env_record(ENV_ID, 0)})
+        body = {"id": ENV_ID, "proxy_id": "px-1", "proxy_url": PROXY, "periodic": True}
+        headless.return_value.poll.side_effect = slow_models
+        with patch.object(host, "_sync_profile_token") as sync:
+            refresh = pool.submit(host.request, "refresh", body)
+            try:
+                assert entered.wait(2)
+                listed = pool.submit(host.request, "list", {}).result(timeout=1)
+                assert listed["environments"][0]["id"] == ENV_ID
+                with host.lock:
+                    host.touch_environment(host.environments[ENV_ID])
+            finally:
+                release.set()
+            assert expect_conflict(lambda: refresh.result(timeout=2)) == "gemini_environment_conflict"
+            sync.assert_not_called()
+            headless.return_value.close.assert_called_once()
+            assert "call_models" not in host.environments[ENV_ID]
+
+
 if __name__ == "__main__":
+    test_periodic_refresh_keeps_inventory_live_and_discards_stale_results()
+    test_periodic_model_pull_rechecks_binding_before_token_and_catalog_writes()
     test_admission_during_environment_save()
     test_admission_during_slow_cleanup()
     test_live_gate_contract_and_attempt_exclusion()

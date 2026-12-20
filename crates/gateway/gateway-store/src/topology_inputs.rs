@@ -155,13 +155,18 @@ fn row_to_member(row: &Map<String, Value>) -> Value {
     })
 }
 
+pub(crate) fn valid_pool_model_rules(raw: &str) -> bool {
+    serde_json::from_str::<Vec<String>>(raw)
+        .is_ok_and(|ids| ids.iter().all(|id| !id.trim().is_empty()))
+}
+
 /// `rowToPool(row, members)` (scheduler-pools-repo.mjs:194): the fields `buildConfigSnapshot` reads.
 fn row_to_pool(row: &Map<String, Value>, members: Vec<Value>) -> Value {
     let idle = match row.get("unbound_idle_first_window_seconds") {
         None | Some(Value::Null) => Value::Null,
         _ => js_number(row, "unbound_idle_first_window_seconds"),
     };
-    json!({
+    let mut pool = json!({
         "id": raw(row, "id"),
         "slug": raw(row, "slug"),
         "name": raw(row, "name"),
@@ -194,7 +199,20 @@ fn row_to_pool(row: &Map<String, Value>, members: Vec<Value>) -> Value {
         "allowed_models": parse_json_array(row.get("allowed_models_json")),
         "prompt_mask_mode": normalize_prompt_mask_mode(row.get("prompt_mask_mode")),
         "members": members,
-    })
+    });
+    if let Some(raw) = row.get("allowed_models_json") {
+        let valid = match raw {
+            Value::String(s) => valid_pool_model_rules(s),
+            Value::Array(ids) => ids
+                .iter()
+                .all(|id| id.as_str().is_some_and(|s| !s.trim().is_empty())),
+            _ => false,
+        };
+        if !valid {
+            pool["image_model_rules_invalid"] = json!(true);
+        }
+    }
+    pool
 }
 
 /// `{ '5h': {...}, '7d': {...}, ... }` (`DEFAULT_UNIFIED`, accounts-repo.mjs:25).
@@ -531,6 +549,48 @@ impl SchedulerPersistenceStore {
         }
         Ok(out)
     }
+
+    /// Codex VM ids currently placed in `openai_degraded` scheduling restriction by the
+    /// `openai-degraded` plugin (`plugin_slot_states.restricted = TRUE`).
+    /// Tolerates pre-migration databases (`42P01` undefined_table / `42703` undefined_column).
+    pub async fn load_topology_openai_degraded_restricted(
+        &self,
+    ) -> Result<std::collections::HashSet<String>, StoreError> {
+        let client = self.topology_client().await?;
+        let rows = match client
+            .query(
+                "SELECT vm_id FROM plugin_slot_states \
+                 WHERE plugin_id = 'openai-degraded' AND restricted = TRUE",
+                &[],
+            )
+            .await
+        {
+            Ok(rows) => rows,
+            Err(e)
+                if e.as_db_error()
+                    .is_some_and(|db| matches!(db.code().code(), "42P01" | "42703")) =>
+            {
+                return Ok(std::collections::HashSet::new());
+            }
+            Err(e) => {
+                return Err(StoreError::Database(
+                    e.as_db_error()
+                        .map(|db| db.to_string())
+                        .unwrap_or_else(|| e.to_string()),
+                ));
+            }
+        };
+        let mut out = std::collections::HashSet::with_capacity(rows.len());
+        for row in rows {
+            if let Ok(vm_id) = row.try_get::<_, String>(0) {
+                let id = vm_id.trim();
+                if !id.is_empty() {
+                    out.insert(id.to_owned());
+                }
+            }
+        }
+        Ok(out)
+    }
 }
 
 const CODEX_SECRET_KEYS: &[&str] = &[
@@ -761,6 +821,15 @@ const TOPOLOGY_DAILY_SESSIONS_USED_SQL: &str =
 #[cfg(test)]
 mod daily_sessions_sql_tests {
     use super::TOPOLOGY_DAILY_SESSIONS_USED_SQL;
+
+    #[test]
+    fn image_pool_malformed_json_is_never_an_unlimited_grant() {
+        for value in ["{", "null", "{}", "[false]", "[\"\"]", "[1,\"*\"]"] {
+            assert!(!super::valid_pool_model_rules(value));
+        }
+        assert!(super::valid_pool_model_rules("[]"));
+        assert!(super::valid_pool_model_rules("[\"*\"]"));
+    }
 
     #[test]
     fn topology_daily_sessions_sql_covers_both_anthropic_and_openai() {

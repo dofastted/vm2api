@@ -4,6 +4,14 @@ use crate::node_state::TransientBanHold;
 use compact_str::CompactString;
 
 impl SchedulerEngine {
+    /// A failed promotion read needs one full seed on the next healthy tick,
+    /// even if the slot configuration and the telemetry diff are unchanged.
+    pub fn set_codex_seed_pending(&self, key: &str, pending: bool) -> bool {
+        self.nodes
+            .get(key)
+            .is_some_and(|rt| std::mem::replace(&mut rt.inner.lock().codex_seed_pending, pending))
+    }
+
     /// Whether `node_key` is present in the current config snapshot. Telemetry for an
     /// unknown node is dropped by the scheduler anyway; the check lets callers bail out
     /// before pushing a fact onto a node the account no longer backs.
@@ -25,6 +33,84 @@ impl SchedulerEngine {
             return [None; 2];
         }
         st.quota_samples
+    }
+
+    pub fn codex_panel_samples(
+        &self,
+        key: &str,
+        grant: &scheduler_proto::CodexGrant,
+    ) -> [crate::node_state::CodexPanelSample; 2] {
+        use crate::node_state::CodexPanelSample;
+        let Some(rt) = self.nodes.get(key) else {
+            return Default::default();
+        };
+        let st = rt.inner.lock();
+        let Some(owner) = st.codex_grant.as_ref().and_then(|g| g.resolve(key, grant)) else {
+            return Default::default();
+        };
+        if st.quota_sample_account.as_ref() != Some(&owner.account_key) {
+            return Default::default();
+        }
+        let resets = [st.quota_reset_5h_at_ms, st.quota_reset_7d_at_ms];
+        let used = [st.quota_util_5h_pct, st.quota_util_7d_pct];
+        let pending = |index| {
+            matches!(
+                st.quota_reading_origin[index],
+                scheduler_proto::codex_quota::QuotaOrigin::Local(_)
+            )
+        };
+        std::array::from_fn(|i| CodexPanelSample {
+            // A promotion can replace a passive reading without adding a new traffic sample.
+            used: st.quota_reading_sampled_ms[i].map(|at| (used[i], at)),
+            reset: resets[i].zip(st.quota_reading_sampled_ms[i + 3]),
+            used_pending: pending(i),
+            reset_pending: pending(i + 3),
+        })
+    }
+
+    /// The node's passive Codex frame counter and per-field reading origins. Read right after a
+    /// frame was applied (under the caller's per-slot ordering lock), they name the fields that
+    /// frame installed: those whose origin is `Local` above the counter read before it.
+    pub fn codex_quota_origins(
+        &self,
+        node_key: &str,
+    ) -> (u64, [scheduler_proto::codex_quota::QuotaOrigin; 5]) {
+        self.nodes.get(node_key).map_or(Default::default(), |rt| {
+            let st = rt.inner.lock();
+            (st.quota_passive_gen, st.quota_reading_origin)
+        })
+    }
+
+    /// The write-behind committed, at row revision `rev`, the `applied` fields of an event whose
+    /// fields came from the node's passive frames `gens` (`0` = not from a frame of this node).
+    /// A field the node still holds from exactly that frame is now the committed row value: a
+    /// seed of the same or a newer revision may replace it on a tie (#4680 review P1-2). A later
+    /// frame keeps its own protection.
+    pub fn ack_codex_passive(
+        &self,
+        node_key: &str,
+        grant: &scheduler_proto::CodexGrant,
+        gens: [u64; 5],
+        applied: [bool; 5],
+        rev: Option<u64>,
+    ) {
+        use scheduler_proto::codex_quota::QuotaOrigin;
+        let Some(rt) = self.nodes.get(node_key) else {
+            return;
+        };
+        let mut st = rt.inner.lock();
+        if !st
+            .codex_grant
+            .as_ref()
+            .is_some_and(|current| current.resolve(node_key, grant).is_some())
+        {
+            return;
+        }
+        for (i, origin) in st.quota_reading_origin.iter_mut().enumerate() {
+            if applied[i] && gens[i] > 0 && *origin == QuotaOrigin::Local(gens[i]) {
+                *origin = rev.map_or(QuotaOrigin::Copy, QuotaOrigin::Row);
+            }
+        }
     }
 
     /// Helper for tests & observability to inspect current in-flight count on a node.

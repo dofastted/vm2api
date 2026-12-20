@@ -1335,6 +1335,7 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+ "vm2-schedcfg",
  "webpki-roots 1.0.12",
 ]
 
@@ -4437,6 +4438,7 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "url",
+ "vm2-core",
  "vm2-oauth",
 ]
 

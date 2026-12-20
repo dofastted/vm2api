@@ -162,14 +162,34 @@ function createLiveMockRedis({ nowMs = () => Date.now(), failWrites = false } = 
       if (redis.failWrites) throw new Error('redis lua error')
       const keys = rest.slice(0, numKeys)
       const args = rest.slice(numKeys)
-      if (numKeys === 1 && script.includes("redis.call('DECR'")) {
-        const [sessConcKey] = keys
-        const next = await this.decr(sessConcKey)
-        if (next <= 0) {
-          await this.del(sessConcKey)
-          return 0
+      if (script.includes('local expiry, owners')) {
+        const [expiry, owners] = keys
+        const entries = getEntry(owners)?.value ?? new Map()
+        const count = (key) => [...entries.values()].filter((counter) => counter === key).length
+        const mirror = (key) => {
+          const members = count(key)
+          if (members) store.set(key, { type: 'str', value: String(members), expiresAt: nowMs() + args[1] })
+          else store.delete(key)
         }
-        return next
+        const remove = async (id) => {
+          const counter = entries.get(id)
+          entries.delete(id)
+          await this.zrem(expiry, id)
+          if (counter) mirror(counter)
+        }
+        for (const id of await this.zrevrangebyscore(expiry, args[0] - 1, '-inf')) await remove(id)
+        for (let i = 2; i < args.length; i += 3) {
+          const [id, counter, deadline] = args.slice(i, i + 3)
+          if (!counter) await remove(id)
+          else {
+            if (entries.has(id) && entries.get(id) !== counter) await remove(id)
+            entries.set(id, counter)
+            mirror(counter)
+            await this.zadd(expiry, deadline, id)
+          }
+        }
+        store.set(owners, { type: 'hash', value: entries, expiresAt: nowMs() + args[1] })
+        return keys.slice(2).map(count)
       }
       if (script.includes("redis.call('INCR', KEYS[1])") && script.includes("redis.call('DEL', KEYS[i])")) {
         const numDel = Number(args[1]) || 0
@@ -199,17 +219,13 @@ function createLiveMockRedis({ nowMs = () => Date.now(), failWrites = false } = 
         }
         return 1
       }
-      const [inflightKey, reqKey, sessConcKey, recentZsetKey, recentReqKey] = keys
-      const [reqId, completedAtRaw, recentJson, recentTtlRaw, hasSess] = args
+      const [inflightKey, reqKey, recentZsetKey, recentReqKey] = keys
+      const [reqId, completedAtRaw, recentJson, recentTtlRaw] = args
       const completedAt = Number(completedAtRaw) || 0
       const recentTtlMs = Number(recentTtlRaw) || 15_000
 
       const removed = await this.zrem(inflightKey, reqId)
       await this.del(reqKey)
-      if (hasSess === '1' && removed === 1) {
-        const next = await this.decr(sessConcKey)
-        if (next <= 0) await this.del(sessConcKey)
-      }
       if (recentJson) {
         await this.set(recentReqKey, recentJson, 'PX', recentTtlMs)
         await this.zadd(recentZsetKey, completedAt, reqId)

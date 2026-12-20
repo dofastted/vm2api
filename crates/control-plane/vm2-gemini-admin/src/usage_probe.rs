@@ -135,6 +135,9 @@ pub fn is_usage_probe_target(env: &Value, account_ids: &[String], ignore_whiteli
     {
         return false;
     }
+    if vm2_catalog::gemini_policy::quota_admission::is_gemini_quota_unprobeable(account) {
+        return false;
+    }
     if !ignore_whitelist && !account_ids.is_empty() && !account_ids.iter().any(|a| a == id) {
         return false;
     }

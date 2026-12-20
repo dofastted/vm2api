@@ -36,7 +36,7 @@ fn clear_record(record: &mut JsObject, now: i64) {
         record.set(k, JsValue::Null);
     }
     if is_codex {
-        let codex = match record
+        let mut codex = match record
             .get("codex")
             .and_then(|c| c.get("installation_id"))
             .filter(|v| v.truthy())
@@ -44,7 +44,20 @@ fn clear_record(record: &mut JsObject, now: i64) {
             Some(iid) => JsObject::new().with("installation_id", iid.clone()),
             None => JsObject::new(),
         };
+        codex.set(
+            "_token_version",
+            vm2_slot::package_import::next_codex_version(record),
+        );
         record.set("codex", codex);
+        for key in [
+            "codex_usage",
+            "codex_extra",
+            "codex_credits",
+            "reset_credits",
+            "refresh_error_at",
+        ] {
+            record.remove(key);
+        }
         record.remove("claude");
         record.remove("has_token");
         record.remove("machine_profile");
@@ -173,6 +186,18 @@ async fn clear_locked(
         }
     }
     let is_codex = vm2_slot::kind::is_codex_vm(&from_serde(&prev));
+    let _guard = if is_codex {
+        let guard = rt.lock_codex_clear(id).await;
+        let Some(current) = cx.read(id) else {
+            return vm_not_found();
+        };
+        if current.get("codex") != prev.get("codex") {
+            return err(409, "account_changed", "槽位授权已更换");
+        }
+        guard
+    } else {
+        None
+    };
     let provider = if is_codex { "openai" } else { "anthropic" };
     let prev_account = path(Some(&prev), &["claude", "account_uuid"])
         .filter(|v| truthy(Some(v)))

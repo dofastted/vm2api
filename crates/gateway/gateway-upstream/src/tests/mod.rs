@@ -767,6 +767,33 @@ async fn gemini_idless_continuation_call_id_restore_negative_guards() {
 }
 
 #[tokio::test]
+async fn gemini_lineage_isolates_concurrent_branches_and_preserves_multi_turn_continuity() {
+    gemini_tool_continuation::gemini_lineage_isolates_concurrent_branches_and_preserves_multi_turn_continuity().await;
+}
+
+#[tokio::test]
+async fn gemini_cold_start_400_self_heals_once_on_same_slot_without_reset_or_ban() {
+    gemini_tool_continuation::gemini_cold_start_400_self_heals_once_on_same_slot_without_reset_or_ban().await;
+}
+
+#[tokio::test]
+async fn gemini_validator_rejects_broken_histories_without_reactive_retry() {
+    gemini_tool_continuation::gemini_validator_rejects_broken_histories_without_reactive_retry()
+        .await;
+}
+
+#[tokio::test]
+async fn gemini_lineage_isolates_concurrent_inflight_requests_before_settlement() {
+    gemini_tool_continuation::gemini_lineage_isolates_concurrent_inflight_requests_before_settlement()
+        .await;
+}
+
+#[test]
+fn gemini_lineage_digest_distinguishes_same_length_base64_media() {
+    gemini_tool_continuation::gemini_lineage_digest_distinguishes_same_length_base64_media();
+}
+
+#[tokio::test]
 async fn unified_gemini_zero_auto_negotiates_acp_custom_agent_from_worker_health_without_routing_flag()
  {
     google_and_gemini_failover::unified_gemini_zero_auto_negotiates_acp_custom_agent_from_worker_health_without_routing_flag().await;

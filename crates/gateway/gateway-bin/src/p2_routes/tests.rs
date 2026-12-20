@@ -443,6 +443,7 @@ async fn unbound_api_category_key_explains_via_virtual_api_pool() {
             origin_pool_id,
             jev_downgrade_pool_id: None,
             api_key_scope: ApiKeyScope {
+                image_model_ids: None,
                 api_key_id: api_key.id.clone(),
                 pool_binding_mode,
                 default_pool_id: default_pool_id.clone(),
@@ -529,6 +530,7 @@ async fn unbound_api_category_key_explains_via_virtual_api_pool() {
             origin_pool_id: p_origin,
             jev_downgrade_pool_id: None,
             api_key_scope: ApiKeyScope {
+                image_model_ids: None,
                 api_key_id: pool_key.id.clone(),
                 pool_binding_mode: p_mode,
                 default_pool_id: p_def_id,
@@ -1221,6 +1223,29 @@ fn codex_account_ref_prefers_vm_id_over_chatgpt_account_id() {
 
     let both_empty = VmRuntimeRecord::default();
     assert_eq!(codex_account_ref(&both_empty), "");
+}
+
+#[test]
+fn codex_billing_account_id_prefers_chatgpt_account_over_vm_id() {
+    let with_both = VmRuntimeRecord {
+        vm_id: CompactString::const_new("vm-12"),
+        account_id: Some(CompactString::const_new(
+            "00000000-0000-4000-8000-000000000012",
+        )),
+        ..Default::default()
+    };
+    assert_eq!(codex_account_ref(&with_both), "vm-12");
+    assert_eq!(
+        codex_billing_account_id(&with_both),
+        "00000000-0000-4000-8000-000000000012"
+    );
+
+    let vm_only = VmRuntimeRecord {
+        vm_id: CompactString::const_new("vm-12"),
+        account_id: None,
+        ..Default::default()
+    };
+    assert_eq!(codex_billing_account_id(&vm_only), "vm-12");
 }
 
 #[tokio::test]

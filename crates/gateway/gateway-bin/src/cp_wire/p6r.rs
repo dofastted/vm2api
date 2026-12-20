@@ -40,6 +40,9 @@ use vm2_sched_helpers::dataplane::{quota_oauth, window};
 use vm2_slot::jscompat_local::json::{JsObject, JsValue};
 use vm2_slot::json_bridge::{from_serde, to_serde};
 use vm2_store::flushers::QuotaFlusher;
+use vm2_store::repos::credential_lifecycles::LifecycleScope;
+
+mod lifecycle;
 
 // ----------------------------------------------------------------------------- small helpers
 
@@ -2296,8 +2299,7 @@ impl P6Runtime {
             claude: vm2_panel::handlers::slots::fleet::CoordinatorPackageCredentials(
                 i.slots.refresh.clone(),
             ),
-            codex_supervisor: i.codex_cred.codex_supervisor.clone(),
-            routing: i.codex_cred.routing.clone(),
+            codex: i.codex_cred.clone(),
             store: i.store.clone(),
         };
         Arc::new(Self {
@@ -2941,6 +2943,34 @@ impl P6Runtime {
 
 #[async_trait]
 impl SlotSchedRuntime for P6Runtime {
+    fn owns_codex(&self, vm: &Value) -> bool {
+        self.engine
+            .config_snapshot()
+            .codex_grant(&format!("codex_vm:{}", s(vm, "id")))
+            == Some(vm2_schedcfg::codex::quota_grant(vm))
+    }
+
+    async fn lock_codex_schedule(&self, id: &str) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        self.codex_cred.lock_grant(id).await
+    }
+
+    fn unrest_codex(&self, vm: &Value, clear_ban: bool) -> bool {
+        let result = self.engine.unrest_for_grant(
+            UnrestRequest {
+                node_key: format!("codex_vm:{}", s(vm, "id")).into(),
+                model_scope: None,
+                permanent_only: false,
+                clear_ban,
+                credential_replaced: false,
+            },
+            &vm2_schedcfg::codex::quota_grant(vm),
+        );
+        if result.ok {
+            (self.on_resync)("slot_unrest");
+        }
+        result.ok
+    }
+
     async fn unrest_node(&self, vm_id: &str) {
         self.engine_unrest(vm_id);
         (self.on_resync)("slot_unrest");
@@ -2972,9 +3002,35 @@ impl SlotSchedRuntime for P6Runtime {
         }
     }
 
-    async fn clear_account_cooldowns(&self, vm: &Value, keys: &[String]) -> (u32, u32, u32) {
+    async fn clear_account_cooldowns(
+        &self,
+        vm: &Value,
+        keys: &[String],
+    ) -> Result<(u32, u32, u32), http::StatusCode> {
         let vm_id = s(vm, "id");
         let (mut rc, mut uf, mut hr) = (0u32, 0u32, 0u32);
+        let codex = vm2_schedcfg::codex::is_codex_vm(vm);
+        if codex {
+            let grant = vm2_schedcfg::codex::quota_grant(vm);
+            if self
+                .engine
+                .config_snapshot()
+                .codex_grant(&format!("codex_vm:{vm_id}"))
+                .as_ref()
+                != Some(&grant)
+            {
+                return Err(http::StatusCode::CONFLICT);
+            }
+            let c = self
+                .store
+                .codex_slot_runtime()
+                .clear_cooldown_for_grant(&vm_id, &grant)
+                .await
+                .map_err(|_| http::StatusCode::INTERNAL_SERVER_ERROR)?
+                .ok_or(http::StatusCode::CONFLICT)?;
+            rc += u32::from(*c.value());
+            c.publish(self.store.cache().as_ref());
+        }
         for key in keys {
             let cleared = self
                 .store
@@ -2997,17 +3053,36 @@ impl SlotSchedRuntime for P6Runtime {
                 }
             }
         }
-        if vm2_schedcfg::codex::is_codex_vm(vm) && !vm_id.is_empty() {
-            if let Ok(c) = self.store.codex_slot_runtime().clear_cooldown(&vm_id).await {
-                if *c.value() {
-                    rc += 1;
+        if codex {
+            if let Ok(Some(mut st_rec)) = self
+                .store
+                .plugins()
+                .get_slot_state(vm2_monitors::openai_degraded::PLUGIN_ID, &vm_id)
+                .await
+            {
+                if st_rec.restricted || st_rec.consecutive_degraded > 0 {
+                    st_rec.restricted = false;
+                    st_rec.restricted_at = None;
+                    st_rec.restricted_reason = None;
+                    st_rec.consecutive_degraded = 0;
+                    if st_rec.status == "degraded" {
+                        st_rec.status = "unknown".to_owned();
+                    }
+                    st_rec.detection_source = Some("manual_recover".to_owned());
+                    st_rec.last_action = Some("MANUAL_RECOVER".to_owned());
+                    st_rec.updated_at = self.store.now_iso();
+                    if let Ok(c) = self.store.plugins().upsert_slot_state(&st_rec).await {
+                        c.publish(self.store.cache().as_ref());
+                        rc += 1;
+                    }
                 }
-                c.publish(self.store.cache().as_ref());
             }
         }
         self.engine_delete_sticky(&vm_id);
-        self.engine_unrest(&vm_id);
-        (rc, uf, hr)
+        if !codex {
+            self.engine_unrest(&vm_id);
+        }
+        Ok((rc, uf, hr))
     }
 
     fn user_exists(&self, id: &str) -> bool {
@@ -3061,12 +3136,63 @@ impl SlotSchedRuntime for P6Runtime {
 /// `codex-credentials.json`, Node `writeCodexPackageCredential`).
 struct GatewayPackageCredentials {
     claude: vm2_panel::handlers::slots::fleet::CoordinatorPackageCredentials,
-    codex_supervisor: Arc<crate::codex_supervisor::CodexKernelSupervisor>,
-    routing: Arc<vm2_panel::routing::RoutingRuntime>,
+    codex: Arc<GatewaySlotCredRuntime>,
     store: vm2_store::Store,
 }
 
 impl vm2_slot::package_import::PackageCredentials for GatewayPackageCredentials {
+    fn lock_codex(
+        &self,
+        id: &str,
+    ) -> Result<Option<Box<dyn Send>>, vm2_slot::package_import::PkgError> {
+        let handle = package_runtime()?;
+        Ok(
+            tokio::task::block_in_place(|| handle.block_on(self.codex.lock_grant(id)))
+                .map(|guard| Box::new(guard) as Box<dyn Send>),
+        )
+    }
+
+    fn replacement_version(
+        &self,
+        id: &str,
+        record: &JsObject,
+    ) -> Result<f64, vm2_slot::package_import::PkgError> {
+        let handle = package_runtime()?;
+        let candidate = vm2_slot::package_import::next_codex_version(record);
+        tokio::task::block_in_place(|| {
+            handle.block_on(
+                self.store
+                    .codex_slot_runtime()
+                    .replacement_version(id, candidate),
+            )
+        })
+        .map_err(|_| vm2_slot::package_import::PkgError {
+            status: 503,
+            code: "codex_grant_failed".into(),
+            message: "读取槽位授权代次失败".into(),
+        })
+    }
+
+    fn commit_codex(
+        &self,
+        id: &str,
+        record: &JsObject,
+    ) -> Result<(), vm2_slot::package_import::PkgError> {
+        let handle = package_runtime()?;
+        let vm = to_serde(&JsValue::Object(record.clone()));
+        let result = tokio::task::block_in_place(|| {
+            handle.block_on(commit_package_grant(&self.store, id, &vm))
+        });
+        if !handle_codex_runtime_delete_after_import(id, result, self.store.cache().as_ref()) {
+            return Err(vm2_slot::package_import::PkgError {
+                status: 503,
+                code: "codex_grant_failed".into(),
+                message: "提交槽位授权失败".into(),
+            });
+        }
+        Ok(())
+    }
+
     fn write(
         &self,
         vm_id: &str,
@@ -3102,35 +3228,43 @@ impl vm2_slot::package_import::PackageCredentials for GatewayPackageCredentials 
         };
         // `writeCodexPackageCredential` hands the kernel the enriched account.
         crate::cp_routes::vm_codex::enrich_codex_account_identity(&mut account);
-        let routing = self.routing.current();
+        let routing = self.codex.routing.current();
         let fut = self
+            .codex
             .codex_supervisor
             .import_package_credential(&vm_val, &routing, &account);
         // The commit is synchronous on the slot queue; the kernel call needs the gateway's
         // multi-thread runtime (it may start the shared daemon, which must outlive this call).
-        let h = match tokio::runtime::Handle::try_current() {
-            Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => h,
-            _ => {
-                return Err(pkg_err(
-                    503,
-                    "codex_kernel_unavailable",
-                    "codex package import needs the gateway runtime".to_owned(),
-                ));
-            }
-        };
+        let h = package_runtime()?;
         let out = tokio::task::block_in_place(|| h.block_on(fut));
         let written = out.map_err(|e| {
             tracing::error!(vm_id = %vm_id, error = %e, "codex package credential import through the shared kernel failed");
             pkg_err(e.status, &e.code, e.message)
         })?;
-        let store = self.store.clone();
-        let vid = vm_id.to_owned();
-        let delete_res = tokio::task::block_in_place(|| {
-            h.block_on(async move { store.codex_slot_runtime().delete(&vid).await })
-        });
-        handle_codex_runtime_delete_after_import(vm_id, delete_res, self.store.cache().as_ref());
         Ok(written)
     }
+}
+
+fn package_runtime() -> Result<tokio::runtime::Handle, vm2_slot::package_import::PkgError> {
+    match tokio::runtime::Handle::try_current() {
+        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => Ok(h),
+        _ => Err(vm2_slot::package_import::PkgError {
+            status: 503,
+            code: "codex_kernel_unavailable".into(),
+            message: "codex package import needs the gateway runtime".into(),
+        }),
+    }
+}
+
+pub(crate) async fn commit_package_grant(
+    store: &vm2_store::Store,
+    id: &str,
+    vm: &Value,
+) -> vm2_store::Result<vm2_core::Committed<bool>> {
+    store
+        .codex_slot_runtime()
+        .replace_grant(id, &vm2_schedcfg::codex::quota_grant(vm))
+        .await
 }
 
 fn handle_codex_runtime_delete_after_import<E: std::fmt::Display>(
@@ -3139,15 +3273,12 @@ fn handle_codex_runtime_delete_after_import<E: std::fmt::Display>(
     cache: &dyn vm2_core::InvalidationSink,
 ) -> bool {
     match result {
-        Ok(committed) => {
-            let _ = committed.publish(cache);
-            true
-        }
+        Ok(committed) => committed.publish(cache),
         Err(e) => {
             tracing::warn!(
                 vm_id = %vm_id,
                 error = %e,
-                "[p6r] codex_slot_runtime.delete failed after package credential import"
+                "[p6r] codex grant replacement failed after package credential import"
             );
             false
         }
@@ -3416,6 +3547,14 @@ async fn reconcile_fingerprint_value(rt: &P6Runtime, vm_id: &str) -> Value {
 
 #[async_trait]
 impl SlotCreateRuntime for P6Runtime {
+    async fn codex_id_in_use(&self, id: &str) -> Result<bool, String> {
+        self.store
+            .codex_slot_runtime()
+            .has_slot_history(id)
+            .await
+            .map_err(|_| "读取槽位授权历史失败".into())
+    }
+
     async fn factory(
         &self,
         body: &JsObject,
@@ -3669,10 +3808,21 @@ impl SlotOpsRuntime for P6Runtime {
             .ok_or_else(monitors_not_ready)?
             .test_schedule_sync(body)
     }
-    async fn lifecycles(&self, filters: &Value, with_summary: bool) -> Option<Value> {
+    async fn lifecycle_slots(&self, owner: &str) -> Option<(Vec<String>, Vec<String>)> {
+        lifecycle::owned_slots(&self.store, &self.slots.vm_store, owner, |id| {
+            self.gemini_panel.get()?.env_owner_of(id)
+        })
+        .await
+    }
+    async fn lifecycles(
+        &self,
+        filters: &Value,
+        scope: &LifecycleScope,
+        with_summary: bool,
+    ) -> Option<Value> {
         let f = crate::cp_wire::panelwb::with_name_search(&self.store, filters).await;
         let repo = self.store.credential_lifecycles();
-        let (items, total) = repo.list(&f).await.ok()?;
+        let (items, total) = repo.list(&f, scope).await.ok()?;
         let mut rows: Vec<Value> = items
             .iter()
             .filter_map(|l| serde_json::to_value(l).ok())
@@ -3684,7 +3834,7 @@ impl SlotOpsRuntime for P6Runtime {
         let items = crate::cp_wire::panelwb::lifecycle_rows(&self.store, rows, true).await;
         let mut out = json!({ "items": items, "total": total });
         if with_summary {
-            if let Ok(sum) = repo.summarize(&f).await {
+            if let Ok(sum) = repo.summarize(&f, scope).await {
                 out["summary"] = sum;
             }
         }
@@ -3694,12 +3844,12 @@ impl SlotOpsRuntime for P6Runtime {
         let st = self.store.clone();
         block(async move { crate::cp_wire::panelwb::usage_history(&st).await }).flatten()
     }
-    async fn lifecycle_events(&self, filters: &Value) -> Option<Value> {
+    async fn lifecycle_events(&self, filters: &Value, scope: &LifecycleScope) -> Option<Value> {
         let f = crate::cp_wire::panelwb::with_name_search(&self.store, filters).await;
         let (items, total, by_type) = self
             .store
             .credential_lifecycles()
-            .query_events(&f)
+            .query_events(&f, scope)
             .await
             .ok()?;
         let rows: Vec<Value> = items
@@ -4397,6 +4547,10 @@ impl SlotCredRuntime for P6Runtime {
         self.host.installer.official_cc().0.supported(&obj(vm))
     }
 
+    async fn lock_codex_clear(&self, id: &str) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        self.codex_cred.lock_grant(id).await
+    }
+
     /// Real local + remote cluster-node + custom-KVM credential wipe via `HostCredentialsService`.
     async fn host_wipe_credentials(&self, vm: &Value) {
         if vm2_slot::kind::is_codex_vm(&from_serde(vm)) {
@@ -4414,7 +4568,10 @@ impl SlotCredRuntime for P6Runtime {
                         "[p6r] codex_supervisor.stop_codex_kernel_and_wait failed during credential wipe"
                     );
                 }
-                match self.store.codex_slot_runtime().delete(&id).await {
+                let mut cleared = vm.clone();
+                let version = vm2_slot::package_import::next_codex_version(&obj(vm));
+                cleared["codex"] = json!({"_token_version":version});
+                match commit_package_grant(&self.store, &id, &cleared).await {
                     Ok(c) => {
                         let _ = c.publish(self.store.cache().as_ref());
                     }
@@ -4422,7 +4579,7 @@ impl SlotCredRuntime for P6Runtime {
                         tracing::warn!(
                             vm = %id,
                             error = %e,
-                            "[p6r] codex_slot_runtime.delete failed during credential wipe"
+                            "[p6r] codex grant replacement failed during credential wipe"
                         );
                     }
                 }

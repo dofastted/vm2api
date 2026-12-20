@@ -402,7 +402,7 @@ function CalloutAction({
 }: {
   icon: ReactNode
   children: ReactNode
-  onClick: () => void
+  onClick: React.MouseEventHandler<HTMLButtonElement>
 }) {
   return (
     <button
@@ -444,6 +444,10 @@ export function BladeCallout({
     const status = geminiAccountStatus(env, vm.unschedulable_text)
     if (state === 'dead') {
       const title = status.blocker || status.authorization.text
+      const needsReauth =
+        env.auth_state === 'reauth_required' &&
+        env.auth_method !== 'api_key' &&
+        canCred
       const needsModels =
         env.auth_state === 'authorized' &&
         (env.models_discovered !== true || !env.models.length)
@@ -454,7 +458,11 @@ export function BladeCallout({
           action={
             <CalloutAction
               icon={needsModels ? <Download /> : <Link2 />}
-              onClick={() => actions.openDetail(vm)}
+              onClick={(event) =>
+                needsReauth
+                  ? actions.openReauth(vm, event.currentTarget)
+                  : actions.openDetail(vm)
+              }
             >
               {env.auth_state === 'reauth_required'
                 ? '重新授权'
@@ -484,6 +492,7 @@ export function BladeCallout({
       )
     }
     if (state === 'vacant') {
+      const canOAuthReauth = env.auth_method !== 'api_key' && canCred
       return (
         <Callout
           tone='none'
@@ -491,7 +500,11 @@ export function BladeCallout({
           action={
             <CalloutAction
               icon={<Link2 />}
-              onClick={() => actions.openDetail(vm)}
+              onClick={(event) =>
+                canOAuthReauth
+                  ? actions.openReauth(vm, event.currentTarget)
+                  : actions.openDetail(vm)
+              }
             >
               {env.auth_method === 'api_key' ? '配置密钥' : '去授权'}
             </CalloutAction>
@@ -539,7 +552,9 @@ export function BladeCallout({
             perms.power ? (
               <CalloutAction
                 icon={<LifeBuoy />}
-                onClick={() => actions.openRecovery(vm)}
+                onClick={(event) =>
+                  actions.openRecovery(vm, event.currentTarget)
+                }
               >
                 恢复服务
               </CalloutAction>
@@ -547,7 +562,7 @@ export function BladeCallout({
           ) : canCred ? (
             <CalloutAction
               icon={<Link2 />}
-              onClick={() => actions.openReauth(vm)}
+              onClick={(event) => actions.openReauth(vm, event.currentTarget)}
             >
               重新授权
             </CalloutAction>
@@ -581,7 +596,7 @@ export function BladeCallout({
           canCred ? (
             <CalloutAction
               icon={<Download />}
-              onClick={() => actions.openReauth(vm)}
+              onClick={(event) => actions.openReauth(vm, event.currentTarget)}
             >
               绑定凭证
             </CalloutAction>
