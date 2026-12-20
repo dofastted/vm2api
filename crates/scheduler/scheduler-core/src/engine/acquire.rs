@@ -204,6 +204,7 @@ impl SchedulerEngine {
         let retained = self.session_sticks.get(&root).is_some_and(|stick| {
             let serving = stick.stand_in_node.as_ref().unwrap_or(&stick.pinned_node);
             pool.session_sticky_enabled
+                && self.config.load().is_enabled_member(&pool.id, serving)
                 && stick.is_primary
                 && stick.expires_at_ms > now
                 && self.nodes.get(serving).is_some_and(|node| {

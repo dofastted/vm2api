@@ -218,16 +218,6 @@ impl SchedulerEngine {
         );
     }
 
-    fn unbind_sticks_matching(&self, pool_filter: Option<&PoolId>, node_key: &NodeKey) {
-        self.unbind_sticks_matching_with_watermark(
-            pool_filter,
-            node_key,
-            UnbindScope::SessionAndDevice,
-            true,
-            self.now_ms(),
-        );
-    }
-
     pub(super) fn unbind_sticks_matching_with_watermark(
         &self,
         pool_filter: Option<&PoolId>,
@@ -327,14 +317,6 @@ impl SchedulerEngine {
                 });
             }
         }
-    }
-
-    pub(super) fn unbind_all_sticks_for_node(&self, node_key: &NodeKey) {
-        self.unbind_sticks_matching(None, node_key);
-    }
-
-    pub(super) fn unbind_pool_sticks_for_node(&self, pool_id: &PoolId, node_key: &NodeKey) {
-        self.unbind_sticks_matching(Some(pool_id), node_key);
     }
 
     /// Voluntarily move a session off its L1 node (429-sink / standby migration, R7 sticky

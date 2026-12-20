@@ -385,6 +385,65 @@ async fn zero_window_drain_revokes_idle_start_on_cold_start_and_sync() {
 }
 
 #[tokio::test]
+async fn membership_and_repin_match_cold_start_and_sync() {
+    let mut failures = Vec::new();
+    for codex in [false, true] {
+        for (remove_a, repin) in [(false, false), (true, false), (false, true)] {
+            let repeated = Scheduler::start().await;
+            let hot = Scheduler::start().await;
+            let cold = Scheduler::start().await;
+            let first = snapshot(codex, 1);
+            repeated.idle_parent(codex, &first).await;
+            let mut snap = snapshot(codex, 2);
+            let rows = if repin {
+                // config/sync has no bindings. Seed the control daemon on B
+                // before widening its membership to A+B.
+                let mut b = snap.clone();
+                b.pools[0].members.remove(0);
+                b.nodes.remove(0);
+                hot.idle_parent(codex, &b).await
+            } else {
+                hot.idle_parent(codex, &first).await;
+                snap.pools[0].members.remove(0);
+                if remove_a {
+                    snap.nodes.remove(0);
+                }
+                json!([])
+            };
+            snap.config_version = 2;
+            repeated.bootstrap(&snap, rows.clone()).await;
+            cold.bootstrap(&snap, rows).await;
+            hot.sync(&snap).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            for (path, daemon) in [("cold", &cold), ("sync", &hot), ("repeated", &repeated)] {
+                let mut child = acquire(codex, "p", true);
+                if path != "sync" {
+                    child.controller_epoch = "ep-2".into();
+                }
+                let before: Vec<_> = daemon.live().await.nodes.iter().map(counts).collect();
+                let (status, _) = daemon.request("schedule/acquire", json!(child)).await;
+                let after: Vec<_> = daemon.live().await.nodes.iter().map(counts).collect();
+                let mut idle = vec![[0; 4]; snap.nodes.len()];
+                let mut admitted = idle.clone();
+                let b = snap.nodes.len() - 1;
+                let expected = if repin {
+                    idle[b] = [0, 1, 0, 0];
+                    admitted[b] = idle[b];
+                    StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    admitted[b] = [1, 0, 0, 0];
+                    StatusCode::OK
+                };
+                if before != idle || status != expected || after != admitted {
+                    failures.push((path, codex, remove_a, repin, before, status, after));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[tokio::test]
 async fn repeated_bootstrap_matches_cold_start_and_sync() {
     let mut failures = Vec::new();
     for codex in [false, true] {
