@@ -654,9 +654,10 @@ pub fn backfill_codex_runtime_extra(
         js_spread(fallback_extra.filter(|x| truthy(Some(x))))
     };
 
-    let existing_limits = normalize_codex_limits(&extra_to_codex_snapshot(Some(&Value::Object(
-        merged_extra.clone(),
-    ))));
+    // A custom role can hide a standard window whose normalized copy still owns
+    // its original clock. Its SQL projection is not a new observation.
+    let stored = Value::Object(merged_extra.clone());
+    let existing_limits = limits_of(&stored_windows_and_roles(&stored, &snapshot_of(&stored)));
     #[allow(clippy::too_many_arguments)]
     let backfill_window = |extra: &mut Map<String, Value>,
                            target_id: &str,
@@ -760,7 +761,8 @@ pub fn backfill_codex_runtime_extra(
         "codex_7d",
         prop(r, "reset_7d_at"),
         prop(r, "used_7d_pct"),
-        truthy(prop(Some(&existing_limits), "reset_7d_at")),
+        truthy(prop(Some(&existing_limits), "reset_7d_at"))
+            || !existing_limits["reset_7d_seconds"].is_null(),
         !is_nullish(prop(Some(&existing_limits), "used_7d_percent")),
     ) {
         backfilled = true;
@@ -774,7 +776,8 @@ pub fn backfill_codex_runtime_extra(
         "codex_5h",
         prop(r, "reset_5h_at"),
         prop(r, "used_5h_pct"),
-        truthy(prop(Some(&existing_limits), "reset_5h_at")),
+        truthy(prop(Some(&existing_limits), "reset_5h_at"))
+            || !existing_limits["reset_5h_seconds"].is_null(),
         !is_nullish(prop(Some(&existing_limits), "used_5h_percent")),
     ) {
         backfilled = true;
