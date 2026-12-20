@@ -42,6 +42,7 @@ impl SchedulerEngine {
         let (tx, rx) = oneshot::channel();
         queue.waiters_count.fetch_add(1, Ordering::AcqRel);
         let now_enq = self.now_ms();
+        let queued_root = self.verified_parent(req, pool, now_enq);
         {
             let mut inner = queue.inner.lock();
             inner.push_back(AdmissionTicket {
@@ -50,6 +51,7 @@ impl SchedulerEngine {
                 enqueued_at_ms: now_enq,
                 claimed: None,
                 req: Arc::new(req.clone()),
+                queued_root,
                 session_key: session_key.clone(),
                 continuing_node,
                 own_continuing_node,
@@ -128,6 +130,7 @@ impl SchedulerEngine {
                 };
             let ticket_id = self.pool_queues.alloc_ticket_id();
             let (tx, rx) = oneshot::channel();
+            let queued_root = self.verified_parent(req, &plan.pool, now_enq);
             queue.waiters_count.fetch_add(1, Ordering::AcqRel);
             {
                 let mut inner = queue.inner.lock();
@@ -137,6 +140,7 @@ impl SchedulerEngine {
                     enqueued_at_ms: now_enq,
                     claimed: Some(Arc::clone(&claimed)),
                     req: Arc::clone(&queued_req),
+                    queued_root,
                     session_key: plan.s_key.clone(),
                     continuing_node: plan.continuing_node.clone(),
                     own_continuing_node: plan.own_continuing_node.clone(),

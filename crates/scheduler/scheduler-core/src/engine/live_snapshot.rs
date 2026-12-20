@@ -50,17 +50,8 @@ impl SchedulerEngine {
                     {
                         continue;
                     }
-                    if let Some(parent) = ticket
-                        .req
-                        .parent_session_id
-                        .as_ref()
-                        .filter(|p| !p.is_empty() && **p != ticket.session_key.session_id)
-                    {
-                        let key = scheduler_proto::ScopedSessionKey {
-                            session_id: parent.clone(),
-                            ..ticket.session_key.clone()
-                        };
-                        *queued.entry(key).or_default() += 1;
+                    if let Some(root) = &ticket.queued_root {
+                        *queued.entry(root.clone()).or_default() += 1;
                     }
                 }
             }

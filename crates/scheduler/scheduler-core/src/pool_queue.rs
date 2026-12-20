@@ -64,6 +64,8 @@ pub struct AdmissionTicket {
     /// Shared atomic claim guard when one request waits jointly across primary + fallback pools.
     pub claimed: Option<Arc<AtomicBool>>,
     pub req: Arc<AcquireRequest>,
+    /// Attribution at enqueue. Handoff revalidates the declared parent in `req`.
+    pub queued_root: Option<ScopedSessionKey>,
     pub session_key: ScopedSessionKey,
     pub continuing_node: Option<NodeKey>,
     pub own_continuing_node: Option<NodeKey>,

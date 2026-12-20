@@ -801,13 +801,96 @@ fn codex_request(session: &str, parent: Option<&str>) -> AcquireRequest {
 }
 
 fn seat_counts(engine: &SchedulerEngine) -> (u32, u32, u32, u32) {
-    let node = &engine.live_snapshot().nodes[0];
+    node_counts(&engine.live_snapshot().nodes[0])
+}
+
+fn node_counts(node: &scheduler_proto::LiveNodeSnapshot) -> (u32, u32, u32, u32) {
     (
         node.online_sessions.unwrap(),
         node.held_sessions.unwrap(),
         node.sessions.iter().map(|row| row.subagents_running).sum(),
         node.sessions.iter().map(|row| row.subagents_queued).sum(),
     )
+}
+
+fn platform_request(codex: bool, session: &str, parent: Option<&str>) -> AcquireRequest {
+    if codex {
+        return codex_request(session, parent);
+    }
+    let mut req = request("A", session, parent);
+    if matches!(session, "C" | "G") {
+        req.raw_session_id = Some(session.into());
+        req.session_id = format!("derived-{session}").into();
+    }
+    req
+}
+
+fn two_vms(codex: bool, sticky: bool) -> BootstrapRequest {
+    let mut cfg = if codex { codex_boot(3) } else { boot(3) };
+    let snap = &mut cfg.config_snapshot;
+    snap.nodes[0].capacity.max_concurrency = 1;
+    let mut b = snap.nodes[0].clone();
+    b.node_id = "B".into();
+    b.node_key = if codex { "codex_vm:B" } else { "claude_vm:B" }.into();
+    let pool = &mut snap.pools[0];
+    pool.session_sticky_enabled = sticky;
+    let mut member = pool.members[0].clone();
+    member.node_id = b.node_id.clone();
+    member.node_key = b.node_key.clone();
+    pool.members.push(member);
+    snap.nodes.push(b);
+    cfg
+}
+
+async fn committed(engine: &SchedulerEngine, req: AcquireRequest) -> scheduler_proto::LeaseId {
+    let lease_id = engine.acquire(req).await.unwrap().lease_id;
+    assert!(
+        engine
+            .commit(scheduler_proto::CommitRequest {
+                lease_id: lease_id.clone()
+            })
+            .committed
+    );
+    lease_id
+}
+
+#[tokio::test]
+async fn fallback_pool_charges_children_to_its_own_verified_root() {
+    let mut results = Vec::new();
+    for codex in [false, true] {
+        for sticky in [false, true] {
+            for limit in [0, 1] {
+                let mut cfg = two_vms(codex, sticky);
+                let snap = &mut cfg.config_snapshot;
+                snap.nodes[1].capacity.max_concurrency = 8;
+                snap.nodes[1].capacity.max_subagents_per_session = Some(limit);
+                let mut q = snap.pools[0].clone();
+                q.id = "q".into();
+                q.main_pool = None;
+                q.members.remove(0);
+                snap.pools[0].members.pop();
+                snap.pools[0].fallback_pool_id = Some(q.id.clone());
+                snap.pools.push(q);
+                let engine = SchedulerEngine::new(EngineOptions::default());
+                engine.bootstrap(cfg);
+                let input = |id, parent| {
+                    let mut req = platform_request(codex, id, parent);
+                    req.api_key_scope.allowed_pool_ids.push("q".into());
+                    req
+                };
+                committed(&engine, input("Other", None)).await;
+                committed(&engine, input("P", None)).await;
+                let child = engine.acquire(input("C", Some("P"))).await;
+                let live = engine.live_snapshot();
+                assert_eq!(node_counts(&live.nodes[0]), (1, 0, 0, 0));
+                results.push((child.is_ok(), node_counts(&live.nodes[1])));
+            }
+        }
+    }
+    assert_eq!(
+        results,
+        [(false, (1, 0, 0, 0)), (true, (1, 0, 1, 0))].repeat(4)
+    );
 }
 
 async fn race_release_and_delete(engine: &SchedulerEngine, round: usize, controlled: bool) {
