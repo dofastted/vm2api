@@ -26,6 +26,7 @@ import { useGeminiWrite } from '@/features/import/gemini-operations'
 import { GeminiMaintenanceLink } from '@/features/settings/gemini-maintenance-link'
 
 type SubscriptionRedeemResult = {
+  host_id?: string | null
   active: boolean
   slot_limit: number | 'unlimited'
   used_slots?: number | null
@@ -84,7 +85,10 @@ export function GeminiRedeemDialog({
   const isSubscriptionMode = mode === 'crag_subscription'
   const [open, setOpen] = useState(false)
   const [code, setCode] = useState('')
-  const [successMessage, setSuccessMessage] = useState<string>()
+  const [success, setSuccess] = useState<{
+    message: string
+    hostId?: string | null
+  }>()
   const [redeemError, setError] = useState<{
     message: string
     code?: string
@@ -96,17 +100,23 @@ export function GeminiRedeemDialog({
   const [confirmRebuild, setConfirmRebuild] = useState(false)
   const [rebuildError, setRebuildError] = useState<string | null>(null)
   const [rebuildNotice, setRebuildNotice] = useState<string>()
-  const [redeemHost, setRedeemHost] = useState<{ id?: string | null } | null>({
-    id: hostId,
-  })
-  const hostChanged = !redeemHost || redeemHost.id !== hostId
-  const staleCollision =
-    hostChanged && redeemError?.recovery === 'host_id_collision'
-  const error = staleCollision ? null : redeemError
-  const notice = staleCollision
-    ? '宿主已变化，请重新提交兑换码。'
-    : rebuildNotice
-  const redeeming = useRef(false)
+  const [requestHost, setRequestHost] = useState({ id: hostId, changed: false })
+  const hostChanged = requestHost.changed || requestHost.id !== hostId
+  const originalHost = requestHost.id || success?.hostId || '（ID 未提供）'
+  const error = hostChanged ? null : redeemError
+  let notice = rebuildNotice
+  if (hostChanged && !rebuilding) {
+    if (rebuildNotice) {
+      notice = `设备标识重建已成功。该结果属于原宿主 ${originalHost}，请核对当前宿主状态。`
+    } else if (rebuildError) {
+      notice = `原宿主 ${originalHost} 的设备标识重建未成功。宿主已变化，请核对当前宿主状态。`
+    } else if (redeemError?.recovery === 'host_id_collision') {
+      notice = `原宿主 ${originalHost} 的冲突提示已失效。宿主已变化，请重新提交兑换码。`
+    } else if (redeemError) {
+      notice = `宿主已变化。请先核对原宿主 ${originalHost} 的兑换结果，再决定是否重试。`
+    }
+  }
+  const submitLocked = useRef(false)
   const rebuildingRef = useRef(false)
   const done = useRef<HTMLButtonElement>(null)
   const [discardOpen, setDiscardOpen] = useState(false)
@@ -120,18 +130,19 @@ export function GeminiRedeemDialog({
   useEffect(() => onDirtyChange?.(dirty), [dirty, onDirtyChange])
   useEffect(() => () => onDirtyChange?.(false), [onDirtyChange])
   useEffect(() => {
-    if (successMessage) done.current?.focus()
-  }, [successMessage])
+    if (success) done.current?.focus()
+  }, [success])
   useEffect(() => {
-    // 库存切换后，即使原 ID 在响应前又出现，也必须重新兑换。
-    if (redeemHost && redeemHost.id !== hostId) setRedeemHost(null)
-  }, [hostId, redeemHost])
+    // 保留发起时的 ID。切回原 ID 也不能让旧结果重新代表当前库存。
+    if (!requestHost.changed && requestHost.id !== hostId) {
+      setRequestHost({ ...requestHost, changed: true })
+    }
+  }, [hostId, requestHost])
   useEffect(() => {
-    if (!staleCollision || rebuilding) return
+    if (!hostChanged || rebuilding || !redeemError) return
     setConfirmRebuild(false)
-    setRebuildError(null)
     if (document.activeElement === document.body) codeInput.current?.focus()
-  }, [staleCollision, rebuilding])
+  }, [hostChanged, rebuilding, redeemError])
 
   async function rebuildIdentity() {
     if (
@@ -140,11 +151,12 @@ export function GeminiRedeemDialog({
       error?.code !== 'auth_forbidden' ||
       error.recovery !== 'host_id_collision' ||
       rebuildingRef.current ||
-      redeeming.current ||
+      submitLocked.current ||
       pending
     )
       return
     rebuildingRef.current = true
+    setRequestHost({ id: hostId, changed: false })
     const finish = begin?.('重建设备标识')
     setRebuilding(true)
     setRebuildError(null)
@@ -179,20 +191,21 @@ export function GeminiRedeemDialog({
     event.preventDefault()
     const trimmed = code.trim()
     if (
-      redeeming.current ||
+      submitLocked.current ||
       rebuildingRef.current ||
       syncPending ||
       confirmRebuild ||
       !trimmed ||
-      successMessage
+      success
     )
       return
-    redeeming.current = true
+    submitLocked.current = true
     // 提交按钮即将禁用，详情内的只读输入仍能接住焦点，失败后可直接重试。
     if (begin) codeInput.current?.focus({ preventScroll: true })
     setPending(true)
-    setRedeemHost({ id: hostId })
+    setRequestHost({ id: hostId, changed: false })
     setError(null)
+    setRebuildError(null)
     setRebuildNotice(undefined)
     const useSubscriptionEndpoint =
       trimmed.startsWith('CRAGR1.') ||
@@ -215,22 +228,25 @@ export function GeminiRedeemDialog({
             ? `，当前已叠加 ${result.quota_grants.length} 张有效兑换码`
             : ''
         setCode('')
-        setSuccessMessage(
-          `CRAGGemini 宿主订阅已激活（授权额度 ${limitLabel}，可用授权名额 ${availableLabel}${stackedSuffix}）。请为需要的 Google OAuth 环境绑定授权名额。`
-        )
+        setSuccess({
+          hostId: result.host_id,
+          message: `CRAGGemini 宿主订阅已激活（授权额度 ${limitLabel}，可用授权名额 ${availableLabel}${stackedSuffix}）。请为需要的 Google OAuth 环境绑定授权名额。`,
+        })
       } else {
         const result = await api<{ kernel_version: string }>(
           '/api/panel/gemini/payload/redeem',
           { method: 'POST', body: JSON.stringify({ redemption_code: trimmed }) }
         )
         setCode('')
-        setSuccessMessage(
-          `CRAGGemini ${result.kernel_version} 已激活。Google 账号仍需单独授权。`
-        )
+        setSuccess({
+          message: `CRAGGemini ${result.kernel_version} 已激活。Google 账号仍需单独授权。`,
+        })
       }
       finish?.('success')
       onRedeemed()
     } catch (failure) {
+      // 失败可重试；成功后保持锁定，直到关闭结果窗并清空本轮输入。
+      submitLocked.current = false
       finish?.('error')
       const details = isApiError(failure)
         ? (failure.details as
@@ -254,19 +270,19 @@ export function GeminiRedeemDialog({
         requestId,
       })
     } finally {
-      redeeming.current = false
       setPending(false)
     }
   }
 
   function close() {
+    submitLocked.current = false
     setDiscardOpen(false)
     setCode('')
     setError(null)
     setConfirmRebuild(false)
     setRebuildError(null)
     setRebuildNotice(undefined)
-    setSuccessMessage(undefined)
+    setSuccess(undefined)
     setOpen(false)
   }
 
@@ -274,7 +290,7 @@ export function GeminiRedeemDialog({
     <Dialog
       open={open}
       onOpenChange={(next) => {
-        if (redeeming.current || rebuildingRef.current) return
+        if ((submitLocked.current && !success) || rebuildingRef.current) return
         if (next) return setOpen(true)
         if (confirmDiscard && code) {
           discardTarget.current = codeInput.current
@@ -310,10 +326,12 @@ export function GeminiRedeemDialog({
               : '支持 CRAGGemini 兑换码（CRAGR1.…，含 1个月/10槽可叠加码与 7天/10槽测试码）或旧版内核授权码（CGG1-…），不占用 Claude CRAG 槽位。'}
           </DialogDescription>
         </DialogHeader>
-        {successMessage ? (
+        {success ? (
           <>
-            <p role='status' className='text-sm'>
-              {successMessage}
+            <p role='status' className='text-sm wrap-anywhere'>
+              {hostChanged
+                ? `兑换已成功。该结果属于原宿主 ${originalHost}。请在「管理宿主订阅」查看当前宿主的状态和剩余名额。`
+                : success.message}
             </p>
             <DialogFooter>
               <DialogClose asChild>
@@ -360,7 +378,10 @@ export function GeminiRedeemDialog({
                 required
               />
               {notice ? (
-                <p role='status' className='text-sm text-muted-foreground'>
+                <p
+                  role='status'
+                  className='text-sm wrap-anywhere text-muted-foreground'
+                >
                   {notice}
                 </p>
               ) : null}
@@ -439,7 +460,7 @@ export function GeminiRedeemDialog({
         />
       ) : null}
       <ConfirmDialog
-        open={confirmRebuild && (!staleCollision || rebuilding)}
+        open={confirmRebuild && (!hostChanged || rebuilding)}
         onOpenChange={(next) => {
           if (!rebuildingRef.current) {
             setConfirmRebuild(next)

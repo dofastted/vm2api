@@ -980,6 +980,78 @@ test('Gemini redemption reports pending until settlement and preserves failed in
   }
 })
 
+function renderRedeemForHost(hostId: string, onRedeemed = vi.fn()) {
+  geminiHarness.hooks!.cursor = 0
+  geminiHarness.buttonClicks.length = 0
+  geminiHarness.inputs.length = 0
+  geminiHarness.confirmDialogs.length = 0
+  geminiHarness.submitForm = undefined
+  return renderToStaticMarkup(
+    <GeminiRedeemDialog
+      mode='crag_subscription'
+      hostId={hostId}
+      onRedeemed={onRedeemed}
+    />
+  )
+}
+
+test.each(['before response', 'before done'])(
+  'a host change %s keeps redemption success but removes obsolete quota and binding guidance',
+  async (timing) => {
+    const redeemed = vi.fn()
+    let resolveRedeem!: (data: unknown) => void
+    const api = vi.spyOn(apiModule, 'api').mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveRedeem = resolve
+        })
+    )
+    geminiHarness.hooks = { values: [], cursor: 0 }
+    geminiHarness.renderDialogs = true
+    try {
+      renderRedeemForHost('host1', redeemed)
+      geminiHarness.inputs[0].onChange!({ target: { value: 'sample' } })
+      renderRedeemForHost('host1', redeemed)
+      const submit = geminiHarness.submitForm!
+      submit({ preventDefault: vi.fn() })
+      if (timing === 'before response') {
+        expect(renderRedeemForHost('host2', redeemed)).toContain(
+          '正在验签并兑换'
+        )
+      }
+      resolveRedeem({
+        host_id: 'host1',
+        active: true,
+        slot_limit: 7,
+        available_slots: 6,
+      })
+      await vi.waitFor(() => expect(redeemed).toHaveBeenCalledOnce())
+      if (timing === 'before done') {
+        expect(renderRedeemForHost('host1', redeemed)).toContain(
+          '可用授权名额 6'
+        )
+      }
+      const html = renderRedeemForHost('host2', redeemed)
+      expect(html).toContain('兑换已成功。该结果属于原宿主 host1')
+      expect(html).not.toMatch(
+        /已激活|授权额度 7|可用授权名额 6|绑定授权名额|重新提交|sample/
+      )
+      expect(html).toContain('完成')
+      expect(geminiHarness.inputs).toHaveLength(0)
+      expect(geminiHarness.submitForm).toBeUndefined()
+      submit({ preventDefault: vi.fn() })
+      expect(api.mock.calls.map(([path]) => path)).toEqual([
+        '/api/panel/gemini/crag-subscription/redeem',
+      ])
+    } finally {
+      geminiHarness.hooks = null
+      geminiHarness.renderDialogs = false
+      geminiHarness.submitForm = undefined
+      api.mockRestore()
+    }
+  }
+)
+
 test.each(['before response', 'before confirmation', 'during confirmation'])(
   'a host change %s invalidates the original redemption conflict',
   async (timing) => {
@@ -996,19 +1068,7 @@ test.each(['before response', 'before confirmation', 'during confirmation'])(
     })
     geminiHarness.hooks = { values: [], cursor: 0 }
     geminiHarness.renderDialogs = true
-    const render = (hostId: string) => {
-      geminiHarness.hooks!.cursor = 0
-      geminiHarness.buttonClicks.length = 0
-      geminiHarness.inputs.length = 0
-      geminiHarness.confirmDialogs.length = 0
-      return renderToStaticMarkup(
-        <GeminiRedeemDialog
-          mode='crag_subscription'
-          hostId={hostId}
-          onRedeemed={vi.fn()}
-        />
-      )
-    }
+    const render = renderRedeemForHost
     const rebuild = () =>
       geminiHarness.buttonClicks.find((b) => b.label === '重建设备标识')
     try {
