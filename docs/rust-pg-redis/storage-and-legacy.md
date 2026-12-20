@@ -2,7 +2,9 @@
 
 [回到进度表](README.md) · [入站与结算](admission.md)
 
-## 先解决两个 043
+## 两个 043 的历史和升级检查
+
+[#4645 的修复](https://github.com/dofastted/vm2api/commit/efc1c840e) 保留 dev 编号，将代理变更移至 `056`。两种迁移器在读取账本前共用[校验 SQL](https://github.com/dofastted/vm2api/blob/efc1c840e/migrations/compat/proxy_history.sql)。下文描述原冲突和发布前检查，[实测结果](p0.md)单独记录。
 
 `dev` 的 [043_codex_slot_revision.sql](../../migrations/043_codex_slot_revision.sql) 新建表，给删除后重新出现的槽位记录保留顺序。[#4645 的 043_proxies_retired_for.sql](https://github.com/dofastted/vm2api/blob/0284fff8c/migrations/043_proxies_retired_for.sql) 给代理表加列。两者都是有效业务变更，但 [Rust 迁移器](../../crates/control-plane/vm2-store/src/migrations.rs) 按首个下划线之前的前缀识别版本，`schema_migrations.version` 是主键。同目录放两份会被拒绝，已经应用一份的库换上另一份会遇到校验和冲突。仅解决 Git 文本冲突无法合并这两段历史。
 
@@ -10,7 +12,7 @@
 
 ```sql
 SELECT version, name, checksum FROM schema_migrations
-WHERE version IN ('043','044','045','046','047','048','049','055')
+WHERE version IN ('042','043','044','045','046','047','048','049','055','056','057')
 ORDER BY version;
 
 SELECT to_regclass('codex_slot_revision') AS slot_revision,
@@ -24,7 +26,7 @@ SELECT to_regclass('codex_slot_revision') AS slot_revision,
 
 | 起点 | 合入前的工作 | 验收 |
 | --- | --- | --- |
-| 空库、仅有 dev 的库 | 保留已发布的 dev 迁移和校验和。确认代理版本未执行过时，给代理变更分配合入当天的未占用新编号，同步嵌入清单 | 首次执行后表、列和索引齐备，第二次无新增，Rust 和回退迁移器读到同一账本 |
+| 空库、仅有 dev 的库 | 保留已发布的 dev 迁移和校验和。确认 `056` 没有被其他迁移占用，同步嵌入清单 | 首次执行后表、列和索引齐备，第二次无新增，Rust 和回退迁移器读到同一账本 |
 | 已执行分支 `043` 的库 | 先核对旧文件名、校验和、实际列和数据，在副本上验证受控的历史对齐步骤，确保两项 DDL 都生效。常规新编号迁移无法绕过启动前校验 | 备份能恢复，旧代理归属不变，槽位删后重建不回退，无重复版本，双向切换通过 |
 | 未知校验和或对象缺失 | 暂停切换并核对来源，不删除账本行、不改写历史文件、不关闭校验 | 取得可追溯的升级和恢复记录 |
 
