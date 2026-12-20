@@ -31,6 +31,38 @@ pub async fn replace_codex_grant(
     claim(tx, id, grant, false).await
 }
 
+/// Called under the revision fence, before a first writer can discard evidence
+/// of the old owner. Partial stores (including quota-only tools) may lack either
+/// scheduler table. Never modify a row which already has a grant.
+pub(crate) async fn adopt_legacy_state(
+    tx: &Transaction<'_>,
+    id: &str,
+    owner: &str,
+) -> Result<(), Error> {
+    let tables = tx.query_one("SELECT
+        EXISTS(SELECT FROM pg_attribute WHERE attrelid=to_regclass('scheduler_node_penalties') AND attname='codex_penalty' AND NOT attisdropped),
+        EXISTS(SELECT FROM pg_attribute WHERE attrelid=to_regclass('scheduler_credential_health_states') AND attname='codex_grant' AND NOT attisdropped)", &[]).await?;
+    if tables.get::<_, bool>(0) {
+        tx.execute(
+            "UPDATE scheduler_node_penalties SET codex_grant=$2,
+            codex_penalty=jsonb_build_object('reason',reason,'cooldown_until_ms',cooldown_until_ms,
+                'ladder_step',ladder_step,'updated_at',updated_at)
+            WHERE node_type='codex_vm' AND node_id=$1 AND codex_grant IS NULL",
+            &[&id, &owner],
+        )
+        .await?;
+    }
+    if tables.get::<_, bool>(1) {
+        tx.execute(
+            "UPDATE scheduler_credential_health_states SET codex_grant=$2
+            WHERE node_type='codex_vm' AND node_id=$1 AND codex_grant IS NULL",
+            &[&id, &owner],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 async fn claim(
     tx: &Transaction<'_>,
     id: &str,
@@ -47,7 +79,8 @@ async fn claim(
     let held = tx
         .query_opt(
             "SELECT grant_version > $2::text::numeric, grant_version = $2::text::numeric,
-                grant_account IS NOT DISTINCT FROM $3::text
+                grant_account IS NOT DISTINCT FROM $3::text,
+                json_build_object('account_key',COALESCE(grant_account,'codex_vm:' || vm_id),'version',grant_version)::text
          FROM codex_slot_revision WHERE vm_id=$1 AND grant_version IS NOT NULL FOR UPDATE",
             &[&id, &version, &account],
         )
@@ -66,6 +99,7 @@ async fn claim(
     // This is the first writer for this generation. A later replacement notification
     // for the same generation must preserve any row already committed by this writer.
     let mut revision = 0_i64;
+    let mut previous = held.as_ref().map(|row| row.get::<_, String>(3));
     if let Some(runtime) = tx
         .query_opt(
             "SELECT extra_json FROM codex_slot_runtime WHERE vm_id=$1 FOR UPDATE",
@@ -76,6 +110,21 @@ async fn claim(
         let extra = runtime
             .get::<_, Option<String>>(0)
             .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+        if previous.is_none()
+            && let Some(extra) = &extra
+            && let Some(key) = extra["codex_quota_account"]
+                .as_str()
+                .filter(|key| key.starts_with("openai:"))
+            && (Some(key) != account || !adopt_legacy)
+        {
+            previous = Some(
+                serde_json::json!(CodexGrant {
+                    account_key: key.into(),
+                    version: extra["codex_grant_version"].as_u64()
+                })
+                .to_string(),
+            );
+        }
         if adopt_legacy
             && held.is_none()
             && extra
@@ -94,6 +143,10 @@ async fn claim(
                 .await?;
         }
     }
+    // With no contradictory owner, the first observed topology takes over the
+    // slot-level restriction. A real replacement retires the old grant instead.
+    let owner = previous.unwrap_or_else(|| serde_json::json!(grant).to_string());
+    adopt_legacy_state(tx, id, &owner).await?;
     tx.execute(
         "INSERT INTO codex_slot_revision AS held(vm_id,last_deleted,grant_version,grant_account)
         VALUES ($1,$2,$3::text::numeric,$4) ON CONFLICT(vm_id) DO UPDATE SET

@@ -177,36 +177,18 @@ impl SchedulerPersistenceStore {
         }
         for (id, grant) in legacy {
             let tx = client.transaction().await.map_err(db_error)?;
-            tx.query_one(
-                "SELECT pg_advisory_xact_lock(hashtext('codex_slot_runtime'),hashtext($1))",
-                &[&id],
-            )
-            .await
-            .map_err(db_error)?;
-            let claimed = tx.query_opt(
-                "SELECT 1 FROM codex_slot_revision WHERE vm_id=$1 AND grant_version IS NOT NULL FOR UPDATE",
-                &[&id],
-            ).await.map_err(db_error)?.is_some();
             if crate::codex_grant::claim_codex_grant(&tx, &id, &grant)
                 .await
                 .map_err(db_error)?
             {
-                if !health.is_empty() {
-                    tx.execute(
-                        "UPDATE scheduler_credential_health_states SET codex_grant=$2
-                        WHERE node_type='codex_vm' AND node_id=$1 AND codex_grant IS NULL",
-                        &[&id, &serde_json::json!(grant).to_string()],
-                    )
-                    .await
-                    .map_err(db_error)?;
-                }
-                if !claimed {
-                    tx.execute("UPDATE scheduler_node_penalties SET codex_grant=$2,
-                    codex_penalty=jsonb_build_object('reason',reason,'cooldown_until_ms',cooldown_until_ms,
-                        'ladder_step',ladder_step,'updated_at',updated_at)
-                    WHERE node_type='codex_vm' AND node_id=$1 AND codex_grant IS NULL",
-                    &[&id,&serde_json::json!(grant).to_string()]).await.map_err(db_error)?;
-                }
+                // The revision may predate this legacy row (rolling upgrade).
+                crate::codex_grant::adopt_legacy_state(
+                    &tx,
+                    &id,
+                    &serde_json::json!(grant).to_string(),
+                )
+                .await
+                .map_err(db_error)?;
             }
             tx.commit().await.map_err(db_error)?;
         }

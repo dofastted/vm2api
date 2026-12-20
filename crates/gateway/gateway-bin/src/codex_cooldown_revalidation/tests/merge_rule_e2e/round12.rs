@@ -431,6 +431,9 @@ async fn audit_clear4720_default() {
     stale_clear(false, false).await;
 }
 
+const OLD_BAN: &str = "INSERT INTO scheduler_node_penalties(node_type,node_id,model_scope,reason,cooldown_until_ms,ladder_step,updated_at)
+    VALUES ('codex_vm','vm-test','*','permanent_ban',4611686018427387903,0,'2026-12-20T00:00:00Z')";
+
 pub(super) async fn upgrade_health() {
     let t = CLOCK_T0;
     let pg = fresh_database(t + 3).await.unwrap();
@@ -496,4 +499,113 @@ pub(super) async fn upgrade_health() {
 async fn audit_upgrade_4720() {
     let _guard = PG_SLOT.lock().await;
     upgrade_health().await;
+}
+
+pub(super) async fn first_operation(first: &str) {
+    let t = CLOCK_T0;
+    let pg = fresh_database(t + 3).await.unwrap();
+    let store = persistence(&pg).await;
+    let a = versioned("fake-a", 1);
+    let vm = if first == "foreign" {
+        let old = boot_standby(&codex_vm_with_account("fake-a"), None, t).0;
+        write_five(&old, Some(&pg), &mut None, 100).await;
+        versioned("fake-b", 2)
+    } else {
+        a
+    };
+    if first == "claimed" {
+        replace(&pg, &vm).await;
+    }
+    pg.db()
+        .write()
+        .await
+        .unwrap()
+        .batch_execute(OLD_BAN)
+        .await
+        .unwrap();
+    let engine = boot_standby(&vm, None, t).0;
+    match first {
+        "clear" => {
+            let _ = pg
+                .codex_slot_runtime()
+                .clear_refresh_error("vm-test", "2026-12-20T00:00:00Z", &quota_grant(&vm))
+                .await
+                .unwrap()
+                .into_parts();
+        }
+        "frame" => {
+            write_five(&engine, Some(&pg), &mut None, 30).await;
+        }
+        "health" => {
+            observe_revocation(&engine, &vm);
+            store
+                .persist_drain_batch(&health_batch(&engine))
+                .await
+                .unwrap();
+        }
+        "other" => {
+            revoke(round10::acquire(&engine).await, None);
+            let mut batch = health_batch(&engine);
+            batch.credential_health_upserts.clear();
+            batch.penalty_upserts[0].model_scope = "other".into();
+            store.persist_drain_batch(&batch).await.unwrap();
+        }
+        "restore" | "claimed" | "foreign" => (),
+        _ => unreachable!(),
+    }
+    for offset in [3, 4] {
+        let cold = boot_standby(&vm, None, t + offset).0;
+        let rows = store
+            .load_penalties_for_topology(t + offset, |k| cold.config_snapshot().codex_grant(k))
+            .await
+            .unwrap();
+        let saved = pg
+            .codex_slot_runtime()
+            .get("vm-test")
+            .await
+            .unwrap()
+            .map(|r| serde_json::to_value(r).unwrap());
+        cold.hydrate_persisted_state(&[], &rows, &[]);
+        cold.hydrate_credential_health_states(
+            &store
+                .load_credential_health_states(t + offset)
+                .await
+                .unwrap(),
+        );
+        control_plane_tick(&cold, &vm, saved.as_ref());
+        assert_eq!(
+            rows.iter()
+                .any(|p| p.model_scope == "*" && p.codex_grant == quota_grant(&vm)),
+            first != "foreign",
+            "{first}"
+        );
+        assert_eq!(
+            live_node(&cold).permanent_unschedulable,
+            first != "foreign",
+            "{first}"
+        );
+        if first == "foreign" {
+            assert!(saved.is_none());
+        }
+        if first == "frame" {
+            assert_eq!(saved.unwrap()["used_5h_pct"], 30.);
+        }
+    }
+    reset_fixture(&pg).await;
+}
+
+#[tokio::test]
+#[ignore = "isolated PG18"]
+async fn audit_mix_4720() {
+    let _guard = PG_SLOT.lock().await;
+    for first in ["restore", "clear", "frame", "health", "other", "claimed"] {
+        first_operation(first).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "isolated PG18"]
+async fn audit_mix_foreign_4720() {
+    let _guard = PG_SLOT.lock().await;
+    first_operation("foreign").await;
 }
