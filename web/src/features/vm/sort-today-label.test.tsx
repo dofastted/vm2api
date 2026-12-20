@@ -1986,6 +1986,7 @@ describe('VM destructive action confirmations', () => {
       expect(slot).toContain('Alpha')
       expect(slot).toContain('<code>vm-01</code>')
       expect(slot).toContain('关闭')
+      expect(slot).not.toMatch(/<button[^>]*disabled=""/)
       expect(content.mock.calls[0][0].onEscapeKeyDown).toBeUndefined()
       const focus = vi.fn()
       const escape = vi.fn()
@@ -2006,6 +2007,19 @@ describe('VM destructive action confirmations', () => {
       expect(dialog.onEscapeKeyDown).toBe(escape)
       dialog.onOpenAutoFocus?.(new Event('focus'))
       expect(focus).toHaveBeenCalledWith({ preventScroll: true })
+      const locked = renderToStaticMarkup(
+        <VmDialog
+          {...props}
+          description='兑换'
+          closeLabel='取消'
+          closeDisabled
+        />
+      )
+      expect(locked).toMatch(/<button[^>]*disabled=""/)
+      expect(locked).toContain('取消')
+      expect(locked).not.toContain('inert=""')
+      expect(content.mock.calls[2][0].showCloseButton).toBe(false)
+      expect(content.mock.calls[2][0]['aria-busy']).toBe(false)
     } finally {
       content.mockRestore()
     }

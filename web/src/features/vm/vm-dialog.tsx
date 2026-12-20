@@ -36,6 +36,7 @@ export function VmDialog({
   onEscapeKeyDown,
   initialFocusRef,
   closeLabel = '关闭',
+  closeDisabled = false,
   open,
   onOpenChange,
   returnFocusRef,
@@ -51,6 +52,7 @@ export function VmDialog({
     onEscapeKeyDown?: (event: KeyboardEvent) => void
     initialFocusRef?: RefObject<HTMLElement | null>
     closeLabel?: ReactNode
+    closeDisabled?: boolean
     title: string
     children: ReactNode
     keepAlive?: boolean
@@ -165,7 +167,7 @@ export function VmDialog({
             <Button
               ref={close}
               variant='outline'
-              disabled={pending}
+              disabled={pending || closeDisabled}
               onClick={() => onOpenChange(false)}
             >
               {closeLabel}
