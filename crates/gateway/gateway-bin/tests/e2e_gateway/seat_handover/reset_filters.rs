@@ -117,13 +117,13 @@ async fn promoted_after_reset(devices: &[Option<&str>], query: Value) -> bool {
     let mut standby = Gateway::start(&tmp, &pg, "standby").await;
     for (id, mid) in ["first", "second"].into_iter().zip(devices) {
         leader.publish_request(turn(false, id, *mid)).await;
-        tokio::time::sleep(Duration::from_millis(1350)).await;
+        leader.wait_flush().await;
     }
     let saved = store.load_active_sticky_bindings(0).await.unwrap();
     assert_eq!(session(&saved).hits, devices.len() as u64);
     let result = leader.call("sticky", query.clone()).await;
     assert_eq!(result["deleted"], 0);
-    tokio::time::sleep(Duration::from_millis(1350)).await;
+    leader.wait_flush().await;
     let persisted = store.load_reset_watermarks(0).await.unwrap();
     let emitted = serde_json::from_value::<scheduler_proto::StickyDeleteResponse>(result).unwrap();
     let hot = leader.admission_on_a("hot").await;

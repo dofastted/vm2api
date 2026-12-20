@@ -59,7 +59,7 @@ impl Scheduler {
         let driver = tokio::spawn(connection);
         let request = Request::builder()
             .method(match path {
-                "live" => Method::GET,
+                "live" | "health" => Method::GET,
                 "sticky" => Method::DELETE,
                 _ => Method::POST,
             })
@@ -133,6 +133,21 @@ impl Scheduler {
 
     async fn live(&self) -> LiveSnapshotResponse {
         serde_json::from_value(self.call("live", Value::Null).await).unwrap()
+    }
+
+    async fn wait_for_empty_seat(&self) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let actual = counts(&self.live().await.nodes[0]);
+            if actual == [0; 4] {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "seat still occupied: {actual:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 
     async fn idle_parent(&self, codex: bool, snapshot: &ConfigSnapshot) -> Value {
@@ -418,7 +433,6 @@ async fn membership_and_repin_match_cold_start_and_sync() {
             repeated.bootstrap(&snap, rows.clone()).await;
             cold.bootstrap(&snap, rows).await;
             hot.sync(&snap).await;
-            tokio::time::sleep(Duration::from_millis(300)).await;
             for (path, daemon) in [("cold", &cold), ("sync", &hot), ("repeated", &repeated)] {
                 let mut child = acquire(codex, "p", true);
                 if path != "sync" {
@@ -474,8 +488,8 @@ async fn corrected_binding_bounds_repeated_bootstrap_like_cold_start_and_sync() 
             cold.bootstrap(&snap, correction).await;
             snap.config_version = 3;
             hot.sync(&snap).await;
-            tokio::time::sleep(Duration::from_millis(1350)).await;
             for (path, daemon) in [("cold", &cold), ("sync", &hot), ("repeated", &repeated)] {
+                daemon.wait_for_empty_seat().await;
                 let before = counts(&daemon.live().await.nodes[0]);
                 let mut child = acquire(codex, "p", true);
                 if path != "sync" {
@@ -554,9 +568,20 @@ async fn expired_repin_advances_after_daemon_reap() {
         }
         engines.push((daemon, codex));
     }
-    // Wait one full TTL and two daemon reaper ticks on both platforms.
-    tokio::time::sleep(Duration::from_millis(60250)).await;
+    // Both upserts were ACKed. The next dirty delta is the TTL reaper's deletion.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(70);
     for (daemon, codex) in engines {
+        loop {
+            let health = daemon.call("health", Value::Null).await;
+            if health["dirty_deltas"].as_u64().unwrap() > 0 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "reap timeout: {health}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         let id = daemon.commit(on_vm(codex, "third", "A", "A")).await;
         daemon.release(id).await;
         let rows = daemon.drain_binding().await;
@@ -857,7 +882,7 @@ async fn repeated_bootstrap_rejects_an_earlier_success_after_window_reopens() {
             snap.config_version = 3;
             snap.pools[0].unbound_idle_first_window_seconds = 30;
             daemon.sync(&snap).await;
-            tokio::time::sleep(Duration::from_millis(1350)).await;
+            daemon.wait_for_empty_seat().await;
             assert_eq!(counts(&daemon.live().await.nodes[0]), [0; 4]);
             snap.config_version = 4;
             daemon.bootstrap(&snap, old).await;
@@ -893,7 +918,7 @@ async fn bootstrap_correction_supersedes_unacked_hold_on_redrain() {
             snap.config_version = 3;
             snap.pools[0].unbound_idle_first_window_seconds = 30;
             source.bootstrap(&snap, correction.clone()).await;
-            tokio::time::sleep(Duration::from_millis(1350)).await;
+            source.wait_for_empty_seat().await;
             assert_eq!(counts(&source.live().await.nodes[0]), [0; 4]);
             let resend = source.call("persistence/drain", json!({})).await;
             let cold = Scheduler::start().await;
@@ -931,8 +956,8 @@ async fn repeated_bootstrap_matches_cold_start_and_sync() {
             repeated.bootstrap(&snap, rows.clone()).await;
             cold.bootstrap(&snap, rows).await;
             hot.sync(&snap).await;
-            tokio::time::sleep(Duration::from_millis(if window == 0 { 300 } else { 1350 })).await;
             for (path, daemon) in [("cold", &cold), ("sync", &hot), ("repeated", &repeated)] {
+                daemon.wait_for_empty_seat().await;
                 let before = counts(&daemon.live().await.nodes[0]);
                 let mut child = acquire(codex, "p", true);
                 if path != "sync" {

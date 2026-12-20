@@ -556,7 +556,7 @@ impl Gateway {
     async fn request(&self, path: &str, body: Value) -> (StatusCode, Value) {
         let url = format!("http://localhost/internal/v1/{path}");
         let req = match path {
-            "live" => self.uds.get(url),
+            "live" | "health" => self.uds.get(url),
             "sticky" => self.uds.delete(url).json(&body),
             _ => self.uds.post(url).json(&body),
         };
@@ -637,12 +637,29 @@ impl Gateway {
         (before, status, self.counts().await)
     }
 
+    // Markers remain dirty until the writer ACKs the committed transaction. This
+    // also covers changes that leave the active row count unchanged.
+    async fn wait_flush(&self) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let health = self.call("health", Value::Null).await;
+            if health["dirty_deltas"] == 0 {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "flush timeout: {health}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
     async fn delete(&self, store: &SchedulerPersistenceStore, reset: bool) {
         let result = self
             .call("sticky", json!({"session_id":"P","record_reset":reset}))
             .await;
         assert_eq!(result["deleted"], 1);
-        tokio::time::sleep(Duration::from_millis(1350)).await;
+        self.wait_flush().await;
         assert!(
             store
                 .load_active_sticky_bindings(0)
@@ -836,7 +853,7 @@ async fn check_promotion(action: BeforePromotion) {
     leader
         .publish_request(pinned(false, "first", "A", "B"))
         .await;
-    tokio::time::sleep(Duration::from_millis(1350)).await;
+    leader.wait_flush().await;
     let saved = store.load_active_sticky_bindings(0).await.unwrap();
     assert_eq!(saved.len(), 1);
     assert_eq!((saved[0].node_id.as_str(), saved[0].generation), ("A", 1));
@@ -855,7 +872,7 @@ async fn check_promotion(action: BeforePromotion) {
             let mut second = in_q(false, "second");
             second.exclude_nodes.push("claude_vm:B".into());
             leader.publish_request(second).await;
-            tokio::time::sleep(Duration::from_millis(1350)).await;
+            leader.wait_flush().await;
             assert_eq!(store.load_active_sticky_bindings(0).await.unwrap().len(), 2);
             assert_eq!(leader.counts().await, [0, 2, 0, 0]);
             let deleted = leader
@@ -868,7 +885,7 @@ async fn check_promotion(action: BeforePromotion) {
         }
         BeforePromotion::ParentOnly => {}
     }
-    tokio::time::sleep(Duration::from_millis(1350)).await;
+    leader.wait_flush().await;
     assert_eq!(
         json!(store.load_active_sticky_bindings(0).await.unwrap()),
         json!(saved)
@@ -954,7 +971,7 @@ async fn automatic_flush_preserves_bootstrap_revocation_through_promotion() {
     row.as_object_mut().unwrap().remove("held_until_ms");
     leader.bootstrap("leader", 3, json!([row])).await;
     assert_eq!(leader.counts().await, [0; 4]);
-    tokio::time::sleep(Duration::from_millis(1400)).await;
+    leader.wait_flush().await;
     let client = pg.pool.get().await.unwrap();
     let saved = client.query_one("SELECT idle_since_ms, held_until_ms FROM scheduler_seat_bindings WHERE identity_id='P'", &[]).await.unwrap();
     let stored = (saved.get::<_, i64>(0), saved.get::<_, Option<i64>>(1));
@@ -993,18 +1010,29 @@ async fn replay_after_delete_cannot_resurrect_or_revoke_across_processes() {
             } else {
                 None
             };
-            let read = async || {
-                tokio::time::sleep(Duration::from_millis(1350)).await;
-                store.load_active_sticky_bindings(0).await.unwrap()
-            };
+            // Delay the first writer beyond a tick while allowing reads of the old snapshot.
+            let mut blocker = pg.pool.get().await.unwrap();
+            let lock = blocker.transaction().await.unwrap();
+            lock.batch_execute("LOCK TABLE scheduler_seat_bindings IN SHARE MODE")
+                .await
+                .unwrap();
             leader.publish("first").await;
-            let mut saved = read().await;
+            let release = async {
+                tokio::time::sleep(Duration::from_millis(1600)).await;
+                lock.commit().await.unwrap();
+            };
+            tokio::join!(leader.wait_flush(), release);
+            drop(blocker);
+            let mut saved = store.load_active_sticky_bindings(0).await.unwrap();
+            assert_eq!(saved.len(), 1, "{saved:?}");
             assert_eq!(saved[0].generation, 1);
             leader.delete(&store, reset).await;
             if recreate {
                 leader.publish("second").await;
                 leader.bootstrap("leader", 2, json!([])).await;
-                saved = read().await;
+                leader.wait_flush().await;
+                saved = store.load_active_sticky_bindings(0).await.unwrap();
+                assert_eq!(saved.len(), 1, "{saved:?}");
                 assert_eq!((saved[0].generation, saved[0].idle_since_ms), (2, Some(0)));
                 leader.delete(&store, false).await;
             }
@@ -1023,7 +1051,9 @@ async fn replay_after_delete_cannot_resurrect_or_revoke_across_processes() {
             } else {
                 [0; 4]
             };
-            let fresh = read().await;
+            next.wait_flush().await;
+            let fresh = store.load_active_sticky_bindings(0).await.unwrap();
+            assert_eq!(fresh.len(), usize::from(recreate), "{fresh:?}");
             assert_eq!(next.counts().await, expected);
             next.bootstrap("leader", 3, json!(saved)).await;
             let before = next.counts().await;
@@ -1033,7 +1063,8 @@ async fn replay_after_delete_cannot_resurrect_or_revoke_across_processes() {
             child.parent_session_id = Some("P".into());
             let (status, _) = next.request("schedule/acquire", json!(child)).await;
             let after = next.counts().await;
-            let persisted = read().await;
+            next.wait_flush().await;
+            let persisted = store.load_active_sticky_bindings(0).await.unwrap();
             let ok = if recreate {
                 status == StatusCode::SERVICE_UNAVAILABLE
                     && after == expected
