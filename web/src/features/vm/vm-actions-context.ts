@@ -5,10 +5,10 @@ import type { VmPerms } from '@/features/vm/vm-perms'
 /** 列表页所有行 / 卡片共用的槽位操作；由 VmActionsProvider 提供。 */
 export type VmActions = {
   openDetail: (vm: Vm) => void
-  openTest: (vm: Vm) => void
+  openTest: (vm: Vm, trigger?: HTMLElement | null) => void
   openStats: (vm: Vm) => void
-  openReauth: (vm: Vm) => void
-  openRecovery: (vm: Vm) => void
+  openReauth: (vm: Vm, trigger?: HTMLElement | null) => void
+  openRecovery: (vm: Vm, trigger?: HTMLElement | null) => void
   openProxy?: (vm: Vm) => void
   openPackage?: (vm: Vm) => void
   refreshToken: (vm: Vm) => void
@@ -18,6 +18,7 @@ export type VmActions = {
   disableGemini?: (vm: Vm) => void
   enableGemini?: (vm: Vm) => void
   recover: (vm: Vm, trigger?: HTMLElement | null) => void
+  recoverAllowed: boolean
   /** 正在刷新令牌 / 恢复状态的槽位 id，用于禁用重复点击。 */
   refreshingId: string | null
   probingUsageId?: string | null

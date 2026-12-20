@@ -1,4 +1,4 @@
-import type { ReactNode, RefObject } from 'react'
+import { Suspense, type ReactNode, type RefObject } from 'react'
 import type {
   CredentialLifecycleAggregate,
   CredentialLifecycleSummary,
@@ -59,8 +59,7 @@ import type { VmPerms } from '@/features/vm/vm-perms'
 import { vmWindows } from '@/features/vm/vm-rack-model'
 import { VmReauthDialog } from '@/features/vm/vm-reauth-dialog'
 import { VmRecoveryDialog } from '@/features/vm/vm-recovery-dialog'
-import { VmTestDialog } from '@/features/vm/vm-test-dialog'
-import { VmTestSchedule } from '@/features/vm/vm-test-schedule'
+import { VmTestDialog, VmTestSchedule } from '@/features/vm/vm-test-dialog'
 import { CodexKernelHealthFields } from './codex-kernel-health-card'
 import { CircuitField } from './detail-circuit-field'
 import { restoreDialogFocus } from './dialog-focus'
@@ -319,19 +318,22 @@ export function DetailMoreDialogs(props: DetailMoreDialogsProps) {
   // 两个入口共享当前槽位的计划草稿和在途保存，弹窗关闭只拆掉挂载点。
   const schedule = useSessionPanel(
     perms.test ? (
-      <VmTestSchedule
-        key={vm.id}
-        vm={vm}
-        models={testChat.models}
-        active={modal === 'test' || modal === 'schedule-test'}
-      />
+      <Suspense fallback={<p role='status'>正在加载定时测试…</p>}>
+        <VmTestSchedule
+          key={vm.id}
+          vm={vm}
+          models={testChat.models}
+          active={modal === 'test' || modal === 'schedule-test'}
+        />
+      </Suspense>
     ) : null
   )
 
   return (
     <>
       <VmTestDialog
-        vm={modal === 'test' ? vm : null}
+        vm={vm}
+        open={modal === 'test' && perms.test}
         onOpenChange={(open) => !open && onClose()}
         chat={testChat}
         schedule={schedule.outlet}
@@ -439,7 +441,7 @@ export function DetailMoreDialogs(props: DetailMoreDialogsProps) {
       <VmRecoveryDialog
         returnFocusRef={returnFocusRef}
         vm={vm}
-        open={modal === 'recovery'}
+        open={modal === 'recovery' && perms.power}
         onOpenChange={(open) => !open && onClose()}
       />
 

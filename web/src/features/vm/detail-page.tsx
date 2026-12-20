@@ -134,10 +134,6 @@ import {
   describeActiveUsageOutcome,
   formatQuotaRatioPct,
 } from '@/features/vm/active-usage-model'
-import {
-  planDeleteActiveVm,
-  type DeleteActiveVmPlan,
-} from '@/features/vm/active-vm'
 import { ActiveVmBadge } from '@/features/vm/active-vm-badge'
 import { AllowedModelsCard } from '@/features/vm/allowed-models-card'
 import { AuthSchemeEditor } from '@/features/vm/auth-scheme-editor'
@@ -149,16 +145,6 @@ import {
 import { ConvertOauthToSetupButton } from '@/features/vm/convert-oauth-button'
 import { CredentialLifecyclePanel } from '@/features/vm/credential-lifecycle-panel'
 import { kernelRouteLabel } from '@/features/vm/dataplane-contract'
-import {
-  DeleteActiveVmHint,
-  NodeGoneDeleteOption,
-} from '@/features/vm/delete-active-hint'
-import {
-  completeVmDeletion,
-  useNodeGone,
-  vmDeletePath,
-  type VmDeleteResult,
-} from '@/features/vm/delete-vm'
 import {
   buildVmRecentEvents,
   EVENT_DOT_CLS,
@@ -204,8 +190,11 @@ import { VmSchedulingBlock } from '@/features/vm/vm-scheduling'
 import { restoreDialogFocus } from './dialog-focus'
 import {
   batchActionPermissions,
+  canRecoverVm,
   supportsVmTerminal,
 } from './vm-action-permissions'
+import { VmConfirmDialog } from './vm-confirm-dialog'
+import { VmDeleteDialog } from './vm-delete-dialog'
 
 const StatsBody = lazy(() =>
   import('@/features/vm/vm-stats-dialog').then((m) => ({
@@ -294,8 +283,6 @@ export function VmDetailBody({
   const [seedDebug, setSeedDebug] = useState(false)
   const [bindId, setBindId] = useState('')
   const [confirmDel, setConfirmDel] = useState(false)
-  const [deleteInput, setDeleteInput] = useState('')
-  const [forceDel, setForceDel] = useState(false)
   const [confirmReset, setConfirmReset] = useState(false)
   const [resetMode, setResetMode] = useState<'keep' | 'traits'>('keep')
   const [resetInput, setResetInput] = useState('')
@@ -311,7 +298,6 @@ export function VmDetailBody({
   const returnFocusRef = useRef<HTMLElement | null>(null)
   const moreBtnRef = useRef<HTMLButtonElement>(null)
   const testBtnRef = useRef<HTMLButtonElement>(null)
-  const deleteInputRef = useRef<HTMLInputElement>(null)
   const resetInputRef = useRef<HTMLInputElement>(null)
 
   const openModal = (kind: VmDetailModalKind, trigger?: HTMLElement | null) => {
@@ -558,7 +544,9 @@ export function VmDetailBody({
     onError: (error: Error) => toast.error(error.message),
   })
 
+  const clearRestrictionKey = ['panel', 'vm', id, 'clear-restriction'] as const
   const clearRestrictionMut = useMutation({
+    mutationKey: clearRestrictionKey,
     mutationFn: () => clearVmRestriction(vm),
     onSuccess: async () => {
       setConfirmClearRestriction(false)
@@ -599,36 +587,6 @@ export function VmDetailBody({
       await refreshAll()
       await qc.invalidateQueries({ queryKey: ['panel', 'vm', id, 'seed'] })
     },
-  })
-
-  const deletePlan: DeleteActiveVmPlan = planDeleteActiveVm(vm, slotList)
-  const nodeGone = useNodeGone(confirmDel ? vm : null)
-  const remove = useMutation({
-    mutationFn: async (force: boolean) => {
-      if (deletePlan.kind === 'switch') {
-        await api(
-          `/api/panel/vms/${encodeURIComponent(deletePlan.replacement.id)}/activate`,
-          { method: 'POST' }
-        )
-      }
-      return api<VmDeleteResult>(vmDeletePath(id, force), {
-        method: 'DELETE',
-      })
-    },
-    onSuccess: async (res) => {
-      setConfirmDel(false)
-      setDeleteInput('')
-      setForceDel(false)
-      await completeVmDeletion(
-        qc,
-        res,
-        deletePlan.kind === 'switch'
-          ? `已切换活跃到 ${deletePlan.replacement.id} 并删除 ${id}`
-          : '已删除'
-      )
-      navigate({ to: '/vm' })
-    },
-    onError: (error: Error) => toast.error(error.message),
   })
 
   const resetVm = useMutation({
@@ -761,11 +719,6 @@ export function VmDetailBody({
     return poolStatus(vm)
   }, [vm, w7Pct])
 
-  const submitDelete = () =>
-    !remove.isPending &&
-    deletePlan.kind !== 'blocked' &&
-    deleteInput.trim() === id &&
-    remove.mutate(forceDel && !!nodeGone)
   const submitReset = () =>
     !resetVm.isPending && resetInput.trim() === id && resetVm.mutate(resetMode)
 
@@ -775,10 +728,7 @@ export function VmDetailBody({
     Boolean(vm.can_claude_reset || vm.claude_reset_credits?.eligible)
   const canUseCodexResetCredits = gpt && perms.credential
   const actions = batchActionPermissions(me.data?.role)
-  // 内核故障的清理链还会调用 /recover，仅有调度权限时不能发起。
-  const canRecover =
-    actions.recover &&
-    (vm.restriction_reason !== 'kernel_faulted' || perms.power)
+  const canRecover = canRecoverVm(vm, actions.recover, perms.power)
   const canClear = canRecover && restrictedTitleText != null
   const hasRegularItems = perms.admin || perms.test || perms.power
   const hasDangerItems =
@@ -850,7 +800,7 @@ export function VmDetailBody({
             </span>
             <div className='min-w-0'>
               <div className='flex flex-wrap items-center gap-2.5'>
-                <h1 className='text-2xl font-bold tracking-tight text-balance break-words sm:text-[28px]'>
+                <h1 className='min-w-0 text-2xl font-bold tracking-tight text-balance wrap-anywhere sm:text-[28px]'>
                   {title}
                 </h1>
                 <StatusMark tone={poolStatus(vm)} variant='pill' />
@@ -1082,6 +1032,7 @@ export function VmDetailBody({
                       variant='destructive'
                       onSelect={() => {
                         returnFocusRef.current = moreBtnRef.current
+                        clearRestrictionMut.reset()
                         setConfirmClearRestriction(true)
                       }}
                     >
@@ -1877,16 +1828,22 @@ export function VmDetailBody({
           handleConfirm={() => void act('/stop')}
         />
 
-        <ConfirmDialog
+        <VmConfirmDialog
+          vm={vm}
+          error={clearRestrictionMut.error}
+          disabled={!canClear}
           open={confirmClearRestriction}
           onOpenChange={setConfirmClearRestriction}
           title='清除冷却 / 熔断'
-          desc={`清除 ${vm.id} 当前冷却或熔断限制并恢复调度。`}
+          desc={`清除当前冷却或熔断限制并恢复调度。${vm.restriction_reason === 'kernel_faulted' ? '将重启服务，中断在途对话。' : ''}`}
           confirmText='确认清除'
           destructive
           isLoading={clearRestrictionMut.isPending}
           returnFocusRef={returnFocusRef}
-          handleConfirm={() => clearRestrictionMut.mutate()}
+          handleConfirm={() =>
+            !qc.isMutating({ mutationKey: clearRestrictionKey }) &&
+            clearRestrictionMut.mutate()
+          }
         />
 
         <ConfirmDialog
@@ -1914,61 +1871,15 @@ export function VmDetailBody({
           handleConfirm={() => refreshClaudeQuota.mutate(true)}
         />
 
-        <ConfirmDialog
-          open={confirmDel}
-          onOpenChange={(open) => {
-            if (!open && remove.isPending) return
-            setConfirmDel(open)
-            if (!open) {
-              setDeleteInput('')
-              setForceDel(false)
-            }
-          }}
-          title={confirmDel ? `删除 ${id}` : ''}
-          desc={
-            confirmDel ? (
-              <DeleteActiveVmHint
-                target={vm}
-                vms={slotList}
-                force={forceDel && !!nodeGone}
-              />
-            ) : (
-              ''
-            )
-          }
-          confirmText={
-            deletePlan.kind === 'switch' ? '切换活跃并删除' : '删除槽位'
-          }
-          destructive
-          disabled={deletePlan.kind === 'blocked' || deleteInput.trim() !== id}
-          isLoading={remove.isPending}
-          initialFocusRef={deleteInputRef}
-          returnFocusRef={returnFocusRef}
-          handleConfirm={submitDelete}
-        >
-          {confirmDel ? (
-            <>
-              <NodeGoneDeleteOption
-                gone={nodeGone}
-                checked={forceDel}
-                onCheckedChange={setForceDel}
-              />
-              <Input
-                ref={deleteInputRef}
-                autoComplete='off'
-                spellCheck={false}
-                placeholder={id}
-                aria-label='确认 ID'
-                value={deleteInput}
-                onChange={(e) => setDeleteInput(e.target.value)}
-                onKeyDown={(event) => {
-                  if (consumeSubmitEnter(event)) submitDelete()
-                }}
-              />
-            </>
-          ) : null}
-        </ConfirmDialog>
-
+        {confirmDel && perms.remove && (
+          <VmDeleteDialog
+            vm={vm}
+            vms={slotList}
+            onClose={() => setConfirmDel(false)}
+            onDeleted={() => void navigate({ to: '/vm' })}
+            returnFocusRef={returnFocusRef}
+          />
+        )}
         <ConfirmDialog
           open={confirmReset}
           onOpenChange={(open) => {

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { batchActionPermissions, canRecoverVm } from './vm-action-permissions'
 import {
   pickBindTarget,
   visibleTab,
@@ -7,6 +8,23 @@ import {
 } from './vm-perms'
 
 describe('vmPermsFor follows panel-acl roles', () => {
+  it.each([
+    ['super', true, false],
+    ['admin', true, true],
+    ['user', true, true],
+    ['unknown', false, false],
+  ] as const)(
+    'checks recovery and power separately for %s',
+    (role, ordinary, kernel) => {
+      const { recover } = batchActionPermissions(role)
+      const { power } = vmPermsFor(role)
+      expect(canRecoverVm({}, recover, power)).toBe(ordinary)
+      expect(
+        canRecoverVm({ restriction_reason: 'kernel_faulted' }, recover, power)
+      ).toBe(kernel)
+    }
+  )
+
   it('admin can do everything', () => {
     expect(vmPermsFor('admin')).toEqual({
       known: true,

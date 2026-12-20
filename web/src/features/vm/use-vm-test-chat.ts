@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useMemo, useState } from 'react'
 import {
   useIsMutating,
   useMutation,
@@ -36,13 +36,6 @@ export function useVmTestChat(
     [testModels.data]
   )
 
-  useEffect(() => {
-    if (!models.length) return
-    if (!model || !models.some((item) => item.id === model)) {
-      setModel(models[0].id)
-    }
-  }, [models, model])
-
   const mutationKey = ['panel', 'vm', id, 'test-chat'] as const
   const running = useIsMutating({ mutationKey }) > 0
   const send = useMutation({
@@ -62,6 +55,8 @@ export function useVmTestChat(
         }
       ),
     onSuccess: (data, submittedModel) => {
+      if (data?.vm_id && data.vm_id !== id)
+        throw new Error('测试结果与当前槽位不匹配')
       setResult(data)
       onResult?.(data, data.model || submittedModel)
       // 外层 envelope 的 ok 恒为 true（业务成败在剥壳后的 data.ok），
@@ -81,7 +76,6 @@ export function useVmTestChat(
     onError: (error: Error, submittedModel) => {
       const failure: TestChatResult = {
         ok: false,
-        duration_ms: 0,
         log: [],
         error: {
           message: error.message,
@@ -101,13 +95,16 @@ export function useVmTestChat(
     },
   })
 
+  const refreshKey = ['panel', 'vm', id, 'refresh-test-models'] as const
   const refreshModels = useMutation({
+    mutationKey: refreshKey,
     mutationFn: () =>
       api<TestModelsPayload>(
         `/api/panel/test-models?vm_id=${encodeURIComponent(id)}&refresh=1`
       ),
     onSuccess: (data) => {
       qc.setQueryData(testModelsQueryOptions(id).queryKey, data)
+      toast.success('模型列表已刷新')
     },
     onError: (error: Error) => {
       toast.error(error.message || '刷新模型失败')
@@ -123,6 +120,7 @@ export function useVmTestChat(
     result,
     running,
     modelsRefreshing: testModels.isFetching || refreshModels.isPending,
+    modelsError: (refreshModels.error ?? testModels.error)?.message,
     canRefreshModels: canTest,
     onModelChange: setModel,
     onPromptChange: setPrompt,
@@ -130,12 +128,13 @@ export function useVmTestChat(
     onReasoningEffortChange: setReasoningEffort,
     onTest: () => {
       // React 尚未提交禁用状态时，第二次点击也必须命中同一槽位的在途请求。
-      if (qc.isMutating({ mutationKey })) return
+      if (!prompt.trim() || qc.isMutating({ mutationKey })) return
       setResult(null)
       send.mutate(model || models[0]?.id || '')
     },
     onRefreshModels: () => {
-      if (!refreshModels.isPending) refreshModels.mutate()
+      if (!qc.isMutating({ mutationKey: refreshKey }) && !testModels.isFetching)
+        refreshModels.mutate()
     },
   }
 }
