@@ -1234,6 +1234,7 @@ fn credential_health_policy_defaults_enforce_and_ipc_contracts_roundtrip() {
 
     // New persisted DTO & health observe round-trip
     let dto = PersistedCredentialHealthDto {
+        codex_grant: Default::default(),
         node_key: CompactString::const_new("claude_vm:vm1"),
         node_type: NodeType::ClaudeVm,
         node_id: CompactString::const_new("vm1"),
@@ -1259,6 +1260,7 @@ fn credential_health_policy_defaults_enforce_and_ipc_contracts_roundtrip() {
     assert_eq!(decoded_boot.credential_health_states, vec![dto.clone()]);
 
     let del = CredentialHealthDeleteKeyDto {
+        codex_grant: Default::default(),
         node_key: CompactString::const_new("claude_vm:vm1"),
         node_type: NodeType::ClaudeVm,
         node_id: CompactString::const_new("vm1"),

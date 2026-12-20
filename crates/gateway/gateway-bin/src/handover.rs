@@ -49,7 +49,11 @@ pub async fn hydrate_scheduler_state_from_store(
             return Err(e);
         }
     };
-    let penalties = match store.load_active_node_penalties(now_ms).await {
+    let snapshot = engine.config_snapshot();
+    let penalties = match store
+        .load_penalties_for_topology(now_ms, |key| snapshot.codex_grant(key))
+        .await
+    {
         Ok(rows) => rows,
         Err(e) => {
             warn!(context, table = "scheduler_node_penalties", error = %e, "failed to load scheduler state table from DB");
@@ -1475,10 +1479,10 @@ mod tests {
             .expect("seed sticky binding in an isolated schema");
         client
             .batch_execute(concat!(
-                include_str!("../../../../migrations/048_scheduler_session_seats.sql"),
-                include_str!("../../../../migrations/049_scheduler_sticky_callers.sql"),
-                include_str!("../../../../migrations/050_scheduler_stand_in.sql"),
-                include_str!("../../../../migrations/051_scheduler_seat_retirement.sql"),
+                include_str!("../../../../migrations/049_scheduler_session_seats.sql"),
+                include_str!("../../../../migrations/050_scheduler_sticky_callers.sql"),
+                include_str!("../../../../migrations/051_scheduler_stand_in.sql"),
+                include_str!("../../../../migrations/052_scheduler_seat_retirement.sql"),
             ))
             .await
             .unwrap();

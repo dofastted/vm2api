@@ -240,7 +240,7 @@ pub(super) async fn reset_fixture(pg: &vm2_store::Store) {
         .unwrap();
 }
 
-async fn replace(pg: &vm2_store::Store, vm: &Value) {
+pub(super) async fn replace(pg: &vm2_store::Store, vm: &Value) {
     let _ = pg
         .codex_slot_runtime()
         .replace_grant("vm-test", &vm2_schedcfg::codex::quota_grant(vm))
@@ -249,7 +249,7 @@ async fn replace(pg: &vm2_store::Store, vm: &Value) {
         .into_parts();
 }
 
-fn rotate(engine: &SchedulerEngine, vm: &Value, row: Option<Value>, now: u64) {
+pub(super) fn rotate(engine: &SchedulerEngine, vm: &Value, row: Option<Value>, now: u64) {
     let next = boot_standby(vm, row.as_ref(), now).0;
     assert!(
         engine
@@ -457,6 +457,15 @@ pub(super) async fn delayed_dead(pg: Option<&vm2_store::Store>, t: u64) {
             .unwrap()
             .batch_execute(include_str!(
                 "../../../../../../../migrations/047_codex_penalty_grant.sql"
+            ))
+            .await
+            .unwrap();
+        pool.get()
+            .await
+            .unwrap()
+            .batch_execute(concat!(
+                include_str!("../../../../../../../migrations/034_credential_health_states.sql"),
+                include_str!("../../../../../../../migrations/048_codex_health_grant.sql")
             ))
             .await
             .unwrap();

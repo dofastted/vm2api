@@ -48,8 +48,9 @@ pub const EMBEDDED_MIGRATIONS: &[(&str, &str)] = &[
     ("045_plugin_slot_states_passive.sql", include_str!("../../../../migrations/045_plugin_slot_states_passive.sql")),
     ("046_codex_grant.sql", include_str!("../../../../migrations/046_codex_grant.sql")),
     ("047_codex_penalty_grant.sql", include_str!("../../../../migrations/047_codex_penalty_grant.sql")),
-    ("048_scheduler_session_seats.sql", include_str!("../../../../migrations/048_scheduler_session_seats.sql")),
-    ("049_scheduler_sticky_callers.sql", include_str!("../../../../migrations/049_scheduler_sticky_callers.sql")),
-    ("050_scheduler_stand_in.sql", include_str!("../../../../migrations/050_scheduler_stand_in.sql")),
-    ("051_scheduler_seat_retirement.sql", include_str!("../../../../migrations/051_scheduler_seat_retirement.sql")),
+    ("048_codex_health_grant.sql", include_str!("../../../../migrations/048_codex_health_grant.sql")),
+    ("049_scheduler_session_seats.sql", include_str!("../../../../migrations/049_scheduler_session_seats.sql")),
+    ("050_scheduler_sticky_callers.sql", include_str!("../../../../migrations/050_scheduler_sticky_callers.sql")),
+    ("051_scheduler_stand_in.sql", include_str!("../../../../migrations/051_scheduler_stand_in.sql")),
+    ("052_scheduler_seat_retirement.sql", include_str!("../../../../migrations/052_scheduler_seat_retirement.sql")),
 ];

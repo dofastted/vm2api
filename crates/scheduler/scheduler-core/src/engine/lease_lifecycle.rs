@@ -599,7 +599,9 @@ impl SchedulerEngine {
                     {
                         health::apply_quota_headers(&rt, &qh);
                     }
-                    if !qh.rejected_fable_7d && qh.quota_util_fable_7d_pct.is_some_and(|u| u < 95.0)
+                    if node_type != NodeType::CodexVm
+                        && !qh.rejected_fable_7d
+                        && qh.quota_util_fable_7d_pct.is_some_and(|u| u < 95.0)
                     {
                         let snap = self.config.load();
                         if snap.raw.credential_health.mode_for_node_type(node_type)
@@ -792,7 +794,12 @@ impl SchedulerEngine {
                     .raw
                     .credential_health
                     .mode_for_node_type(lease.node_type);
-                if mode != CredentialHealthMode::Off {
+                let _guard = self.health_tracker.lock_codex(&lease.node_key);
+                if mode != CredentialHealthMode::Off
+                    && self
+                        .health_tracker
+                        .accepts(&lease.node_key, &lease.codex_grant)
+                {
                     // Never hold the node mutex while updating the health tracker.
                     let lock_generation = if mode == CredentialHealthMode::Enforce
                         && lease.node_type == NodeType::GeminiEnv

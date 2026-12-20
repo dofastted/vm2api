@@ -410,11 +410,13 @@ pub(crate) async fn seed_e2e_pg(pool: &PgPool, raw_api_key: &str, upstream_base_
         .expect("seed pg e2e schema");
     client
         .batch_execute(concat!(
+            include_str!("../../../../../../migrations/034_credential_health_states.sql"),
             include_str!("../../../../../../migrations/047_codex_penalty_grant.sql"),
-            include_str!("../../../../../../migrations/048_scheduler_session_seats.sql"),
-            include_str!("../../../../../../migrations/049_scheduler_sticky_callers.sql"),
-            include_str!("../../../../../../migrations/050_scheduler_stand_in.sql"),
-            include_str!("../../../../../../migrations/051_scheduler_seat_retirement.sql"),
+            include_str!("../../../../../../migrations/048_codex_health_grant.sql"),
+            include_str!("../../../../../../migrations/049_scheduler_session_seats.sql"),
+            include_str!("../../../../../../migrations/050_scheduler_sticky_callers.sql"),
+            include_str!("../../../../../../migrations/051_scheduler_stand_in.sql"),
+            include_str!("../../../../../../migrations/052_scheduler_seat_retirement.sql"),
         ))
         .await
         .unwrap();

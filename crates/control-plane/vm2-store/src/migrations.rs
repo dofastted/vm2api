@@ -714,7 +714,7 @@ async fn gateway_verifies_full_scheduler_ledger() {
         lock_scope: LockScope::Schema,
         ..Default::default()
     };
-    for prefix in [0, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50] {
+    for prefix in std::iter::once(0).chain(41..files.len()) {
         let schema = format!("seat_{}_{}", std::process::id(), prefix);
         client
             .batch_execute(&format!(

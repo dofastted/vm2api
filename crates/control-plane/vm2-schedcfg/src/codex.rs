@@ -756,9 +756,18 @@ pub fn backfill_codex_runtime_extra(
 }
 
 pub(crate) fn runtime_grant_matches(vm: &Value, row: &Value) -> bool {
-    row.pointer("/extra/codex_grant_version")
-        .and_then(Value::as_u64)
-        == grant_version(vm)
+    match row.pointer("/extra/codex_grant_version") {
+        Some(version) => version
+            .as_u64()
+            .is_some_and(|v| Some(v) == grant_version(vm)),
+        None => {
+            grant_version(vm).is_none()
+                || scheduler_proto::codex_quota::legacy_quota_owned(
+                    &row["extra"],
+                    codex_chatgpt_account_session_key(vm).as_deref(),
+                )
+        }
+    }
 }
 
 /// `mergeCodexRuntimeIntoVm(vm, rt)` (pool/codex-runtime-store.mjs:129): the pure overlay of the
