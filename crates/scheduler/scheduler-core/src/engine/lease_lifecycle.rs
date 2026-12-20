@@ -88,11 +88,7 @@ impl SchedulerEngine {
                 slot.session_key.switch_scope(),
                 format!("session:{}", slot.session_key.session_id).into(),
             ] {
-                if let Some(hint) = self.reset_watermarks.get(&scope)
-                    && now.saturating_sub(hint.updated_at_ms) <= super::RESET_WATERMARK_TTL_MS
-                {
-                    wm_max = wm_max.max(hint.reset_generation);
-                }
+                wm_max = wm_max.max(self.reset_generation_for_scope(&scope, now));
             }
         }
         let reset_generation = if prior_info.as_ref().is_some_and(|(_, pg)| *pg > wm_max) {
@@ -456,8 +452,8 @@ impl SchedulerEngine {
                     entry.machine_id = lease_snapshot.machine_id.clone();
                     entry.stood_in = lease_snapshot.stood_in;
                 }
-                // The reset may have targeted an empty node after acquire. The
-                // pin (including a preserved home) must pass the restore check.
+                // A reset on an empty node after acquire still fences this
+                // in-flight lease, including a preserved home pin.
                 let floor = self
                     .retired_generation(&s_key)
                     .max(self.max_reset_watermark(

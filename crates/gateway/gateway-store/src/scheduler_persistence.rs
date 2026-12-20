@@ -916,7 +916,8 @@ impl SchedulerPersistenceStore {
                          ON CONFLICT (scope_kind, pool_id, model_family, identity_id, api_key_id) DO UPDATE SET
                             node_type = EXCLUDED.node_type,
                             node_id = EXCLUDED.node_id,
-                            machine_id = COALESCE(EXCLUDED.machine_id, old.machine_id),
+                            machine_id = CASE WHEN EXCLUDED.scope_kind = 'session' AND EXCLUDED.api_key_id <> ''
+                                THEN EXCLUDED.machine_id ELSE COALESCE(EXCLUDED.machine_id, old.machine_id) END,
                             is_primary = EXCLUDED.is_primary,
                             idle_since_ms = EXCLUDED.idle_since_ms,
                             held_until_ms = EXCLUDED.held_until_ms,

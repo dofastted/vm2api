@@ -775,14 +775,10 @@ impl SchedulerEngine {
                     if !key.api_key_id.is_empty()
                         && matches!(slot, dashmap::mapref::entry::Entry::Vacant(_))
                     {
+                        // Only an exact retirement or seat reset proves this generation
+                        // was removed. Lease fences can also target empty scopes.
                         let retired = self.retired_generation(&key);
-                        let reset = self.max_reset_watermark(
-                            &key,
-                            &binding.pool_id,
-                            &binding.node_key,
-                            binding.machine_id.as_deref(),
-                            now,
-                        );
+                        let reset = self.reset_generation_for_scope(&key.reset_scope(), now);
                         if stick.generation <= retired.max(reset) {
                             continue;
                         }

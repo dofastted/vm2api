@@ -530,7 +530,14 @@ impl SchedulerEngine {
         None
     }
 
-    /// Fast empty-map short-circuit avoids 4x `format!()` allocations on hot path!
+    pub(super) fn reset_generation_for_scope(&self, scope: &str, now: u64) -> u64 {
+        self.reset_watermarks
+            .get(scope)
+            .filter(|wm| now.saturating_sub(wm.updated_at_ms) <= RESET_WATERMARK_TTL_MS)
+            .map_or(0, |wm| wm.reset_generation)
+    }
+
+    /// A broad reset fences leases even when the target had no committed pins.
     pub(super) fn max_reset_watermark(
         &self,
         s_key: &ScopedSessionKey,
@@ -542,31 +549,20 @@ impl SchedulerEngine {
         if self.reset_watermarks.is_empty() {
             return 0;
         }
-        let mut wm_max = 0u64;
-        let check_key = |scope_key: &str, cur_max: &mut u64| {
-            if let Some(entry) = self.reset_watermarks.get(scope_key) {
-                let v = entry.value();
-                if now.saturating_sub(v.updated_at_ms) <= RESET_WATERMARK_TTL_MS {
-                    *cur_max = (*cur_max).max(v.reset_generation);
-                }
-            }
-        };
+        let mut wm_max = self.reset_generation_for_scope("all", now);
         if !s_key.session_id.is_empty() {
-            check_key(&s_key.reset_scope(), &mut wm_max);
+            wm_max = wm_max.max(self.reset_generation_for_scope(&s_key.reset_scope(), now));
         }
         if let Some(mid) = machine_id.filter(|m| !m.is_empty()) {
-            let mk = format!("machine:{mid}");
-            check_key(&mk, &mut wm_max);
+            wm_max = wm_max.max(self.reset_generation_for_scope(&format!("machine:{mid}"), now));
         }
         if !node_key.is_empty() {
-            let nk = format!("node:{node_key}");
-            check_key(&nk, &mut wm_max);
+            wm_max = wm_max.max(self.reset_generation_for_scope(&format!("node:{node_key}"), now));
         }
         if !resolved_pool_id.is_empty() {
-            let pk = format!("pool:{resolved_pool_id}");
-            check_key(&pk, &mut wm_max);
+            wm_max = wm_max
+                .max(self.reset_generation_for_scope(&format!("pool:{resolved_pool_id}"), now));
         }
-        check_key("all", &mut wm_max);
         wm_max
     }
 
