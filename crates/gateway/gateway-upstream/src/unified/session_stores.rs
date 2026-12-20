@@ -136,7 +136,21 @@ impl Default for PreviousResponseStoreState {
 }
 
 impl PreviousResponseStoreState {
+    // Per-session eviction and direct expiry can remove an entry in the middle
+    // of the FIFO. Leaving its id behind both retains memory behind a fresh
+    // head and makes a later insertion of that id inherit the old position.
     fn remove_id(&mut self, id: &str) -> bool {
+        if !self.remove_turn(id) {
+            return false;
+        }
+        if let Some(pos) = self.order.iter().rposition(|x| x == id) {
+            self.order.remove(pos);
+        }
+        true
+    }
+
+    // FIFO consumers already popped the id and need no linear scan.
+    fn remove_turn(&mut self, id: &str) -> bool {
         let Some(prev) = self.map.remove(id) else {
             return false;
         };
@@ -191,7 +205,7 @@ impl PreviousResponseStoreState {
                     let Some(oldest) = self.order.pop_front() else {
                         break;
                     };
-                    if self.remove_id(&oldest) {
+                    if self.remove_turn(&oldest) {
                         removed += 1;
                     }
                     if self
@@ -394,11 +408,7 @@ impl PreviousResponseStore {
         let now = Instant::now();
         guard.prune_expired(now);
         guard.record_metadata(&id, &metadata, now);
-        if guard.remove_id(&id) {
-            if let Some(pos) = guard.order.iter().position(|x| x == &id) {
-                guard.order.remove(pos);
-            }
-        }
+        guard.remove_id(&id);
 
         // A delta following a raw upstream ID is never a complete replay snapshot.
         let Some(estimated_bytes) =
@@ -428,7 +438,7 @@ impl PreviousResponseStore {
             let Some(oldest) = guard.order.pop_front() else {
                 break;
             };
-            guard.remove_id(&oldest);
+            guard.remove_turn(&oldest);
         }
 
         if let Some(ref sid) = metadata.root_session_id {
@@ -3446,6 +3456,45 @@ mod prev_response_store_memory_tests {
 
     fn make_text_item(text: &str) -> FlatItem {
         FlatItem::user_text(0, text)
+    }
+
+    #[test]
+    fn session_eviction_bounds_fifo_even_with_a_live_head() {
+        let store = PreviousResponseStore::with_limits(8, 16384, 4096, 2);
+        store.record("quiet", vec![], vec![make_text_item("anchor")]);
+        for i in 0..256 {
+            store.record_with_session(
+                format!("busy-{i}"),
+                vec![],
+                vec![make_text_item("data")],
+                Some("busy".into()),
+            );
+        }
+        let guard = store.inner.lock().unwrap();
+        assert_eq!(guard.map.len(), 3);
+        assert_eq!(guard.order.len(), guard.map.len());
+        assert_eq!(guard.order, ["quiet", "busy-254", "busy-255"]);
+    }
+
+    #[test]
+    fn reused_response_id_keeps_its_new_fifo_position() {
+        let store = PreviousResponseStore::with_limits(3, 16384, 4096, 1);
+        let record = |id: &str, session: &str| {
+            store.record_with_session(
+                id,
+                vec![],
+                vec![make_text_item("data")],
+                Some(session.into()),
+            );
+        };
+        record("anchor", "quiet");
+        record("reuse", "busy");
+        record("first", "busy"); // evicts the original reuse entry
+        record("reuse", "other");
+        record("next", "next"); // evicts anchor
+        record("last", "last"); // must evict first, not the reinserted reuse
+        assert!(store.contains_fresh("reuse"));
+        assert!(!store.contains_fresh("first"));
     }
 
     #[test]
