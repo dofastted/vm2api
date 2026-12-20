@@ -14,14 +14,15 @@
 use crate::inbound::verify_direct_claude_code_headers;
 use crate::wire::anthropic::{
     AnthropicResponseRenderer, AnthropicStreamEncoder, generate_warmup_message_id,
-    synth_prefixed_id,
 };
 use crate::wire::gemini::{GeminiResponseRenderer, GeminiStreamEncoder};
 use crate::wire::openai_chat::{OpenAiChatResponseRenderer, OpenAiChatStreamEncoder};
 use crate::wire::openai_responses::{
     OpenAiResponsesResponseRenderer, OpenAiResponsesStreamEncoder,
 };
-use crate::wire::{ClientResponseRenderer, ClientStreamEncoder, RenderedClientResponse, WireError};
+use crate::wire::{
+    ClientResponseRenderer, ClientStreamEncoder, RenderedClientResponse, ResponseIds, WireError,
+};
 use bytes::{Bytes, BytesMut};
 use gateway_ir::{
     CollectedFlatResponse, FlatBlock, FlatRole, FlatStopReason, FlatStreamEvent, FlatUsage,
@@ -1054,11 +1055,10 @@ fn build_collected_response(
 ) -> CollectedFlatResponse {
     let message_id = match protocol {
         HealthProbeProtocol::AnthropicMessages => generate_warmup_message_id(),
-        HealthProbeProtocol::OpenAiChat | HealthProbeProtocol::OpenAiCompletions => {
-            synth_prefixed_id("chatcmpl-", &decision.model, unix_timestamp_secs())
-        }
+        HealthProbeProtocol::OpenAiChat => ResponseIds::default().synth("chatcmpl-", 0),
+        HealthProbeProtocol::OpenAiCompletions => ResponseIds::default().synth("cmpl-", 0),
         HealthProbeProtocol::OpenAiResponses | HealthProbeProtocol::GoogleGemini => {
-            synth_prefixed_id("resp_", &decision.model, unix_timestamp_secs())
+            ResponseIds::default().synth("resp_", 0)
         }
     };
     CollectedFlatResponse {
@@ -1155,10 +1155,9 @@ pub fn render_health_probe_http_response(
             }
             HealthProbeProtocol::GoogleGemini => GeminiResponseRenderer.render(&collected),
             HealthProbeProtocol::OpenAiCompletions => {
-                let id = synth_prefixed_id("cmpl-", &decision.model, unix_timestamp_secs());
                 let body = Bytes::from(
                     serde_json::to_vec(&json!({
-                        "id": id,
+                        "id": collected.message_id,
                         "object": "text_completion",
                         "created": unix_timestamp_secs(),
                         "model": decision.model,
@@ -1203,9 +1202,8 @@ pub fn render_health_probe_http_response(
             collected.message_id,
         ),
         HealthProbeProtocol::OpenAiCompletions => {
-            let id = synth_prefixed_id("cmpl-", &decision.model, unix_timestamp_secs());
             let chunk = serde_json::to_string(&json!({
-                "id": id,
+                "id": collected.message_id,
                 "object": "text_completion",
                 "model": decision.model,
                 "choices": [{
@@ -1241,11 +1239,10 @@ pub fn render_health_probe_http_response(
 pub fn render_health_probe_ws_frames(
     decision: &HealthProbeDecision,
 ) -> Result<Vec<Bytes>, WireError> {
-    let message_id = synth_prefixed_id("resp_", &decision.model, unix_timestamp_secs());
     let rendered = encode_stream_with_encoder(
         Box::new(OpenAiResponsesStreamEncoder::new_websocket()),
         decision,
-        message_id,
+        String::new(),
     )?;
     let raw = String::from_utf8_lossy(&rendered.body);
     let frames = raw

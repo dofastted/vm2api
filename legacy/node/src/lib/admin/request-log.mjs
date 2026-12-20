@@ -1072,7 +1072,7 @@ export class RequestLogStore {
                 vm_owner_user_id: resolvedVmOwnerId ?? null,
                 api_key_id: resolvedKeyId ?? null,
                 session_key: resolvedSessionKey,
-                session_id: session_id ?? resolvedSessionKey ?? null,
+                session_id: session_id ?? (session_key !== outbound_session_id ? session_key : null),
                 outbound_session_id: outbound_session_id ?? null,
                 client_ip: ip || null,
                 ip_address: ip || null,

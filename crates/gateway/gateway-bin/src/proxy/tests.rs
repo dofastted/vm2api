@@ -309,6 +309,7 @@ fn test_plan(frame: &'static [u8]) -> gateway_upstream::PreCommitKeepalivePlan {
         delay: std::time::Duration::from_millis(50_000),
         interval: std::time::Duration::from_millis(10_000),
         frame: Bytes::from_static(frame),
+        committed: Arc::default(),
     }
 }
 

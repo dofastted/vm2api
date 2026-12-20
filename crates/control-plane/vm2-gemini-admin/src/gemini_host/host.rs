@@ -82,6 +82,7 @@ host_ops! {
     OnboardingGet => "onboarding-get",
     OnboardingReset => "onboarding-reset",
     OnboardingStep => "onboarding-step",
+    ResolveValidationUrl => "resolve-validation-url",
     InstallPayload => "install-payload",
     EnsurePayload => "ensure-payload",
     MaintenanceStatus => "maintenance-status",
@@ -144,6 +145,7 @@ impl HostOp {
             // One onboarding step: an account read, `agy models` or one real turn (host caps
             // the turn at 75 s and the request socket at 180 s).
             HostOp::OnboardingStep => 150_000,
+            HostOp::ResolveValidationUrl => 20_000,
             _ => 30_000,
         }
     }
@@ -154,6 +156,7 @@ fn standalone_timeout_ms(op: &str) -> u64 {
     match op {
         "models" => 40_000,
         "usage-probe" => 25_000,
+        "resolve-validation-url" => 20_000,
         "create" | "redeem" | "terminal-start" => 60_000,
         _ => 30_000,
     }

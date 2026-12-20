@@ -357,6 +357,17 @@ fn collapse_antigravity_models(
     out
 }
 
+#[test]
+fn image_aliases_follow_only_their_own_environment_model() {
+    let envs = [
+        serde_json::json!({"id":"two", "models":["gemini-3.1-flash-image"]}),
+        serde_json::json!({"id":"three", "models":["gemini-nano-banana-3"]}),
+    ];
+    let lists = gemini_env_model_allowlists(&envs);
+    assert_eq!(lists[0].1, ["gemini-3.1-flash-image", "nano-banana-2"]);
+    assert_eq!(lists[1].1, ["gemini-nano-banana-3", "nano-banana-3"]);
+}
+
 /// `set.add(s)` over an insertion-ordered set.
 fn push_unique(seen: &mut HashSet<String>, ordered: &mut Vec<String>, s: &str) {
     if seen.insert(s.to_owned()) {

@@ -3,7 +3,7 @@ import { isRedirect } from '@tanstack/react-router'
 import type { MeResponse } from '@/types/panel-auth'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError } from '@/lib/api'
-import { LS_TOKEN } from '@/lib/session'
+import { LS_TOKEN, LS_USER, setSession } from '@/lib/session'
 import { meQueryOptions } from './queries'
 import { guardPanelRoute } from './route-guard'
 
@@ -171,6 +171,181 @@ describe('panel route guard', () => {
     // Login, logout, and 401 expiry clear `['panel', 'me']` directly so staleTime does not linger.
     queryClient.removeQueries({ queryKey: meQueryOptions().queryKey })
     await expect(guard(queryClient, '/overview')).resolves.toEqual(SUPER)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('enters the page directly when same account rotates token while /me is pending and returns 200', async () => {
+    storage.set(LS_TOKEN, 'token-a')
+    storage.set(LS_USER, 'tenant')
+
+    let resolveMe!: (response: Response) => void
+    const fetchMock = vi.fn(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveMe = resolve
+        })
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const queryClient = client()
+    const pending = guard(queryClient, '/keys')
+
+    // Another tab logs in as the same account and rotates the token.
+    storage.set(LS_TOKEN, 'token-b')
+    storage.set(LS_USER, 'tenant')
+
+    resolveMe(meResponse(200, TENANT))
+
+    await expect(pending).resolves.toEqual(TENANT)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(storage.get(LS_TOKEN)).toBe('token-b')
+  })
+
+  it('redirects to login immediately on 401 even when token rotated in another tab (dev semantics)', async () => {
+    setSession('token-a', 'tenant')
+
+    let resolveFirstMe!: (response: Response) => void
+    const fetchMock = vi.fn(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveFirstMe = resolve
+        })
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const queryClient = client()
+    const pending = guard(queryClient, '/keys')
+
+    // Another tab logs in and rotates the token; stale /me returns 401.
+    storage.set(LS_TOKEN, 'token-b')
+    storage.set(LS_USER, 'tenant')
+
+    resolveFirstMe(meResponse(401, { error: { message: 'token rotated' } }))
+
+    const options = await redirectOf(pending)
+    expect(options).toMatchObject({
+      to: '/login',
+      search: { redirect: '/keys' },
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(storage.has(LS_TOKEN)).toBe(false)
+  })
+
+  it('redirects to login instead of error state when session clears while /me is pending and returns 401', async () => {
+    storage.set(LS_TOKEN, 'token-a')
+    storage.set(LS_USER, 'tenant')
+
+    let resolveMe!: (response: Response) => void
+    const fetchMock = vi.fn(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveMe = resolve
+        })
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const pending = guard(client(), '/keys?page=2')
+
+    // Another tab signs out while /me is in flight.
+    storage.delete(LS_TOKEN)
+    storage.delete(LS_USER)
+
+    resolveMe(meResponse(401, { error: { message: 'expired' } }))
+
+    const options = await redirectOf(pending)
+    expect(options).toMatchObject({
+      to: '/login',
+      search: { redirect: '/keys?page=2' },
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('recovers once when in-flight /me is cancelled by query session reset while a valid session remains', async () => {
+    storage.set(LS_TOKEN, 'token-a')
+    storage.set(LS_USER, 'tenant')
+
+    let callCount = 0
+    const fetchMock = vi.fn((_input: RequestInfo | URL, init?: RequestInit) => {
+      callCount += 1
+      if (callCount === 1) {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            reject(new DOMException('Aborted', 'AbortError'))
+          })
+        })
+      }
+      return Promise.resolve(meResponse(200, TENANT))
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const queryClient = client()
+    const pending = guard(queryClient, '/keys')
+
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
+    storage.set(LS_TOKEN, 'token-b')
+    await queryClient.cancelQueries({ queryKey: meQueryOptions().queryKey })
+
+    await expect(pending).resolves.toEqual(TENANT)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('redirects to login when in-flight /me is cancelled and no session remains', async () => {
+    storage.set(LS_TOKEN, 'token-a')
+    storage.set(LS_USER, 'tenant')
+
+    const fetchMock = vi.fn((_input: RequestInfo | URL, init?: RequestInit) => {
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          reject(new DOMException('Aborted', 'AbortError'))
+        })
+      })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const queryClient = client()
+    const pending = guard(queryClient, '/keys?page=2')
+
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
+    storage.delete(LS_TOKEN)
+    storage.delete(LS_USER)
+    await queryClient.cancelQueries({ queryKey: meQueryOptions().queryKey })
+
+    const options = await redirectOf(pending)
+    expect(options).toMatchObject({
+      to: '/login',
+      search: { redirect: '/keys?page=2' },
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('bounds CancelledError revalidation to a single retry and never loops infinitely', async () => {
+    storage.set(LS_TOKEN, 'token-a')
+    storage.set(LS_USER, 'tenant')
+
+    const fetchMock = vi.fn((_input: RequestInfo | URL, init?: RequestInit) => {
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          reject(new DOMException('Aborted', 'AbortError'))
+        })
+      })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const queryClient = client()
+    const pending = guard(queryClient, '/keys')
+
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
+    await queryClient.cancelQueries({ queryKey: meQueryOptions().queryKey })
+
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
+    await queryClient.cancelQueries({ queryKey: meQueryOptions().queryKey })
+
+    const thrown = await pending.then(
+      () => null,
+      (error: unknown) => error
+    )
+    expect(thrown).not.toBeNull()
+    expect(isRedirect(thrown)).toBe(false)
     expect(fetchMock).toHaveBeenCalledTimes(2)
   })
 })

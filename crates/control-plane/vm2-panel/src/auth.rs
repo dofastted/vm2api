@@ -15,7 +15,7 @@ use crate::password::{hash_password, verify_password};
 use crate::security::{extract_api_key, extract_panel_token, timing_safe_equal_str};
 use crate::services::ManagedKeyOutcome;
 use crate::state::PanelState;
-use crate::store::{PanelUserRecord, StoreError};
+use crate::store::{PanelUserRecord, SessionSubjectRow, SessionUserLookup, StoreError};
 use axum::response::{IntoResponse, Response};
 use http::StatusCode;
 use serde_json::{Value, json};
@@ -127,6 +127,17 @@ pub struct SubjectRecord {
 
 impl From<&PanelUserRecord> for SubjectRecord {
     fn from(r: &PanelUserRecord) -> Self {
+        Self {
+            id: Some(r.id.clone()),
+            role: r.role.clone(),
+            disabled: !r.enabled,
+            vm_create_quota: Some(r.vm_create_quota),
+        }
+    }
+}
+
+impl From<&SessionSubjectRow> for SubjectRecord {
+    fn from(r: &SessionSubjectRow) -> Self {
         Self {
             id: Some(r.id.clone()),
             role: r.role.clone(),
@@ -396,64 +407,77 @@ pub async fn authenticate(
         return AuthOutcome::Rejected(missing_credentials());
     }
 
-    if let Some(session) = state.sessions.verify(&token, now).await {
-        if !state
-            .rate_limiter
-            .allow(&format!("panel:{}", session.user), now)
-        {
-            return AuthOutcome::Rejected(rate_limited());
+    match state.sessions.verify_with_subject(&token, now).await {
+        Err(e) => {
+            tracing::error!(error = %e, "panel session lookup failed");
+            return AuthOutcome::Rejected(crate::response::internal_error());
         }
-        let rec = match state.users.get_by_username(&session.user).await {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::error!(error = %e, "panel user lookup failed");
-                return AuthOutcome::Rejected(crate::response::internal_error());
+        Ok(Some(verified)) => {
+            let session = verified.session;
+            if !state
+                .rate_limiter
+                .allow(&format!("panel:{}", session.user), now)
+            {
+                return AuthOutcome::Rejected(rate_limited());
             }
-        };
-        let bound = session.bound_user_id();
-        let subject = resolve_active_subject(
-            &session.user,
-            session.role.as_deref(),
-            bound.as_deref(),
-            rec.as_ref().map(SubjectRecord::from).as_ref(),
-            &state.config.admin,
-        );
-        let Some(subject) = subject else {
-            if optional {
-                return AuthOutcome::Anonymous;
-            }
-            return AuthOutcome::Rejected(invalid_credentials());
-        };
-        // Read-only viewer roles (`gemini_viewer` / `pool_viewer`) may only read `/api/panel/*`:
-        // no `/admin/*` or protocol `/v1/*` calls.
-        if crate::security::is_read_only_panel_role(&subject.role)
-            && !req.path.starts_with("/api/panel/")
-        {
-            return AuthOutcome::Rejected(crate::response::json(
-                StatusCode::FORBIDDEN,
-                &crate::response::make_error_body("permission_error", "forbidden", "Forbidden"),
-            ));
-        }
-        let buyer_owner = if buyer_mode {
-            session_buyer_owner(
+            let rec = match verified.subject {
+                SessionUserLookup::Loaded(r) => r,
+                SessionUserLookup::NotLoaded => {
+                    match state.users.get_by_username(&session.user).await {
+                        Ok(r) => r.as_ref().map(SessionSubjectRow::from),
+                        Err(e) => {
+                            tracing::error!(error = %e, "panel user lookup failed");
+                            return AuthOutcome::Rejected(crate::response::internal_error());
+                        }
+                    }
+                }
+            };
+            let bound = session.bound_user_id();
+            let subject = resolve_active_subject(
                 &session.user,
-                session.buyer.as_ref(),
-                rec.as_ref().map(|r| (r.id.as_str(), r.enabled)),
+                session.role.as_deref(),
+                bound.as_deref(),
+                rec.as_ref().map(SubjectRecord::from).as_ref(),
                 &state.config.admin,
-            )
-        } else {
-            None
-        };
-        return AuthOutcome::Authenticated(AuthContext {
-            kind: AuthKind::Session,
-            user: Some(subject.user),
-            role: Some(subject.role),
-            user_id: subject.user_id,
-            vm_create_quota: Some(subject.vm_create_quota),
-            buyer_owner,
-            token,
-            key_scope: None,
-        });
+            );
+            let Some(subject) = subject else {
+                if optional {
+                    return AuthOutcome::Anonymous;
+                }
+                return AuthOutcome::Rejected(invalid_credentials());
+            };
+            // Read-only viewer roles (`gemini_viewer` / `pool_viewer`) may only read `/api/panel/*`:
+            // no `/admin/*` or protocol `/v1/*` calls.
+            if crate::security::is_read_only_panel_role(&subject.role)
+                && !req.path.starts_with("/api/panel/")
+            {
+                return AuthOutcome::Rejected(crate::response::json(
+                    StatusCode::FORBIDDEN,
+                    &crate::response::make_error_body("permission_error", "forbidden", "Forbidden"),
+                ));
+            }
+            let buyer_owner = if buyer_mode {
+                session_buyer_owner(
+                    &session.user,
+                    session.buyer.as_ref(),
+                    rec.as_ref().map(|r| (r.id.as_str(), r.enabled)),
+                    &state.config.admin,
+                )
+            } else {
+                None
+            };
+            return AuthOutcome::Authenticated(AuthContext {
+                kind: AuthKind::Session,
+                user: Some(subject.user),
+                role: Some(subject.role),
+                user_id: subject.user_id,
+                vm_create_quota: Some(subject.vm_create_quota),
+                buyer_owner,
+                token,
+                key_scope: None,
+            });
+        }
+        Ok(None) => {}
     }
 
     if buyer_mode {
@@ -742,4 +766,626 @@ pub fn reject(res: Response) -> Response {
 /// JS truthiness helper re-exported for handlers reading claims.
 pub fn claim_truthy(v: Option<&Value>) -> bool {
     truthy(v)
+}
+
+#[cfg(test)]
+mod p0_auth_tests {
+    use super::*;
+    use crate::config::{Env, PanelConfig};
+    use crate::node_headers::NodeHeaders;
+    use crate::session::{NewSession, SESSION_TTL_MS};
+    use crate::state::PanelStateBuilder;
+    use crate::store::{
+        MemorySettings, PanelUserRecord, PgSessions, PgUsers, SessionBackend, SessionRow,
+        StoreError, UserStore,
+    };
+    use async_trait::async_trait;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+
+    fn test_pg_url() -> Option<String> {
+        ["VM2API_TEST_PG_URL", "TEST_PG_URL"]
+            .iter()
+            .find_map(|k| std::env::var(k).ok())
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+    }
+
+    fn url_with_search_path(base_url: &str, schema: &str) -> String {
+        let sep = if base_url.contains('?') { '&' } else { '?' };
+        format!("{base_url}{sep}options=-csearch_path%3D{schema}")
+    }
+
+    struct CountingSessionBackend {
+        inner: PgSessions,
+        reads: AtomicUsize,
+        fail: AtomicBool,
+    }
+
+    impl CountingSessionBackend {
+        fn new(pool: deadpool_postgres::Pool) -> Self {
+            Self {
+                inner: PgSessions::new(pool),
+                reads: AtomicUsize::new(0),
+                fail: AtomicBool::new(false),
+            }
+        }
+        fn take_reads(&self) -> usize {
+            self.reads.swap(0, Ordering::SeqCst)
+        }
+        fn set_fail(&self, v: bool) {
+            self.fail.store(v, Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait]
+    impl SessionBackend for CountingSessionBackend {
+        async fn upsert(&self, token_hash: &str, row: &SessionRow) -> Result<(), StoreError> {
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(StoreError::Unavailable("simulated pg outage".to_owned()));
+            }
+            self.inner.upsert(token_hash, row).await
+        }
+        async fn read(&self, token_hash: &str) -> Result<Option<SessionRow>, StoreError> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(StoreError::Unavailable("simulated pg outage".to_owned()));
+            }
+            self.inner.read(token_hash).await
+        }
+        async fn read_with_subject(
+            &self,
+            token_hash: &str,
+        ) -> Result<Option<crate::store::SessionWithSubject>, StoreError> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(StoreError::Unavailable("simulated pg outage".to_owned()));
+            }
+            self.inner.read_with_subject(token_hash).await
+        }
+        async fn delete(&self, token_hash: &str) -> Result<Option<String>, StoreError> {
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(StoreError::Unavailable("simulated pg outage".to_owned()));
+            }
+            self.inner.delete(token_hash).await
+        }
+        async fn delete_user(
+            &self,
+            username: &str,
+            except_hash: Option<&str>,
+        ) -> Result<Vec<String>, StoreError> {
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(StoreError::Unavailable("simulated pg outage".to_owned()));
+            }
+            self.inner.delete_user(username, except_hash).await
+        }
+        async fn prune(&self, now_ms: i64, limit: i64) -> Result<u64, StoreError> {
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(StoreError::Unavailable("simulated pg outage".to_owned()));
+            }
+            self.inner.prune(now_ms, limit).await
+        }
+    }
+
+    struct CountingUserStore {
+        inner: PgUsers,
+        lookups: AtomicUsize,
+        fail: AtomicBool,
+    }
+
+    impl CountingUserStore {
+        fn new(pool: deadpool_postgres::Pool) -> Self {
+            Self {
+                inner: PgUsers::new(pool),
+                lookups: AtomicUsize::new(0),
+                fail: AtomicBool::new(false),
+            }
+        }
+        fn take_lookups(&self) -> usize {
+            self.lookups.swap(0, Ordering::SeqCst)
+        }
+        fn set_fail(&self, v: bool) {
+            self.fail.store(v, Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait]
+    impl UserStore for CountingUserStore {
+        async fn get_by_username(
+            &self,
+            username: &str,
+        ) -> Result<Option<PanelUserRecord>, StoreError> {
+            self.lookups.fetch_add(1, Ordering::SeqCst);
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(StoreError::Unavailable("simulated pg outage".to_owned()));
+            }
+            self.inner.get_by_username(username).await
+        }
+        async fn touch_last_login(
+            &self,
+            id: &str,
+            now_iso: &str,
+        ) -> Result<Option<PanelUserRecord>, StoreError> {
+            self.inner.touch_last_login(id, now_iso).await
+        }
+        async fn insert_admin(
+            &self,
+            id: &str,
+            username: &str,
+            password_hash: &str,
+            now_iso: &str,
+        ) -> Result<Option<PanelUserRecord>, StoreError> {
+            self.inner
+                .insert_admin(id, username, password_hash, now_iso)
+                .await
+        }
+        async fn compare_and_set_password_hash(
+            &self,
+            id: &str,
+            expected_password_hash: &str,
+            password_hash: &str,
+            now_iso: &str,
+        ) -> Result<bool, StoreError> {
+            self.inner
+                .compare_and_set_password_hash(id, expected_password_hash, password_hash, now_iso)
+                .await
+        }
+    }
+
+    struct PgAuthFixture {
+        schema: String,
+        admin_pool: deadpool_postgres::Pool,
+        pool: deadpool_postgres::Pool,
+        sessions: Arc<CountingSessionBackend>,
+        users: Arc<CountingUserStore>,
+        clock: Arc<AtomicI64>,
+        state: PanelState,
+    }
+
+    impl PgAuthFixture {
+        async fn setup(tag: &str) -> Option<Self> {
+            let base_url = test_pg_url()?;
+            let admin_pool = gateway_store::build_pg_pool(&base_url, 2).expect("admin pool");
+            let schema = format!(
+                "p0_auth_{tag}_{}_{}",
+                std::process::id(),
+                crate::jscompat_local::now_ms()
+            );
+            let client = admin_pool.get().await.expect("admin conn");
+            client
+                .batch_execute(&format!(
+                    r#"CREATE SCHEMA "{schema}";
+                       CREATE TABLE "{schema}".users (
+                           id TEXT PRIMARY KEY,
+                           email TEXT NOT NULL,
+                           username TEXT NOT NULL,
+                           password_hash TEXT NOT NULL,
+                           role TEXT NOT NULL DEFAULT 'user',
+                           balance DOUBLE PRECISION NOT NULL DEFAULT 0,
+                           concurrency INTEGER NOT NULL DEFAULT 5,
+                           status TEXT NOT NULL DEFAULT 'active',
+                           notes TEXT NOT NULL DEFAULT '',
+                           last_login_at TEXT,
+                           last_active_at TEXT,
+                           created_at TEXT,
+                           updated_at TEXT,
+                           deleted_at TEXT,
+                           vm_create_quota INTEGER NOT NULL DEFAULT 0
+                       );
+                       CREATE UNIQUE INDEX idx_users_username_active
+                           ON "{schema}".users (LOWER(username)) WHERE deleted_at IS NULL;
+                       CREATE TABLE "{schema}".panel_sessions (
+                           token_hash TEXT PRIMARY KEY,
+                           username TEXT NOT NULL,
+                           role TEXT NOT NULL,
+                           user_id TEXT,
+                           buyer_json TEXT,
+                           expires_at TIMESTAMPTZ NOT NULL,
+                           created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                           updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                       );"#
+                ))
+                .await
+                .expect("create auth test schema");
+            drop(client);
+
+            let schema_url = url_with_search_path(&base_url, &schema);
+            let pool = gateway_store::build_pg_pool(&schema_url, 4).expect("schema pool");
+            let sessions = Arc::new(CountingSessionBackend::new(pool.clone()));
+            let users = Arc::new(CountingUserStore::new(pool.clone()));
+            let clock = Arc::new(AtomicI64::new(1_760_000_000_000));
+            let clock_ref = clock.clone();
+            let config = PanelConfig::from_env(Env::from_pairs([
+                ("VM2API_ADMIN_USER", "envadmin"),
+                ("VM2API_ADMIN_PASSWORD", "super-secret-env-pass"),
+            ]));
+            let state = PanelStateBuilder::new(
+                config,
+                Arc::new(MemorySettings::new()),
+                users.clone(),
+                sessions.clone(),
+            )
+            .clock(Arc::new(move || clock_ref.load(Ordering::SeqCst)))
+            .build();
+
+            Some(Self {
+                schema,
+                admin_pool,
+                pool,
+                sessions,
+                users,
+                clock,
+                state,
+            })
+        }
+
+        async fn insert_user(
+            &self,
+            id: &str,
+            username: &str,
+            role: &str,
+            status: &str,
+            quota: i32,
+            deleted_at: Option<&str>,
+        ) {
+            let c = self.pool.get().await.expect("conn");
+            let email = format!("{id}@test.local");
+            c.execute(
+                "INSERT INTO users (id, email, username, password_hash, role, status, vm_create_quota, deleted_at)
+                 VALUES ($1, $2, $3, 'hash', $4, $5, $6, $7)",
+                &[&id, &email, &username, &role, &status, &quota, &deleted_at],
+            )
+            .await
+            .expect("insert user");
+        }
+
+        async fn auth_request(&self, token: &str, mode: AuthMode) -> AuthOutcome {
+            let mut h = http::HeaderMap::new();
+            h.insert("x-panel-token", http::HeaderValue::from_str(token).unwrap());
+            let headers = NodeHeaders::from_header_map(&h);
+            let req = AuthRequest {
+                headers: &headers,
+                raw_url: "/api/panel/me",
+                method: "GET",
+                path: "/api/panel/me",
+            };
+            authenticate(&self.state, &req, mode, self.clock.load(Ordering::SeqCst)).await
+        }
+
+        fn reset_counts(&self) {
+            self.sessions.take_reads();
+            self.users.take_lookups();
+        }
+
+        async fn teardown(self) {
+            if let Ok(c) = self.admin_pool.get().await {
+                let _ = c
+                    .batch_execute(&format!(
+                        r#"DROP SCHEMA IF EXISTS "{}" CASCADE"#,
+                        self.schema
+                    ))
+                    .await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn p0_auth_hot_request_single_roundtrip_and_lifecycle() {
+        let Some(fx) = PgAuthFixture::setup("lifecycle").await else {
+            eprintln!("skip: VM2API_TEST_PG_URL not set");
+            return;
+        };
+        let t0 = fx.clock.load(Ordering::SeqCst);
+
+        // 1. Regular user hot request: must execute 1 SQL query (0 separate user lookups).
+        fx.insert_user("u1", "alice", "user", "active", 3, None)
+            .await;
+        let token = fx
+            .state
+            .sessions
+            .create(
+                "alice",
+                None,
+                NewSession {
+                    role: Some("user".to_owned()),
+                    buyer: Some(json!({ "id": "u1", "username": "alice" })),
+                    user_id: Some(json!("u1")),
+                },
+                t0,
+            )
+            .await;
+
+        fx.reset_counts();
+        match fx.auth_request(&token, AuthMode::Standard).await {
+            AuthOutcome::Authenticated(ctx) => {
+                assert_eq!(ctx.user.as_deref(), Some("alice"));
+                assert_eq!(ctx.role.as_deref(), Some("user"));
+                assert_eq!(ctx.user_id.as_deref(), Some("u1"));
+                assert_eq!(ctx.vm_create_quota, Some(3.0));
+            }
+            _ => panic!("expected regular user to authenticate"),
+        }
+        assert_eq!(
+            (fx.sessions.take_reads(), fx.users.take_lookups()),
+            (1, 0),
+            "hot PG session auth must use 1 joined SELECT and 0 extra UserStore lookups"
+        );
+
+        // 2. Buyer mode on regular user: still 1 SQL query and preserves buyer_owner.
+        fx.reset_counts();
+        match fx
+            .auth_request(&token, AuthMode::Buyer { optional: false })
+            .await
+        {
+            AuthOutcome::Authenticated(ctx) => {
+                assert_eq!(ctx.buyer_owner.as_deref(), Some("panel:u1"));
+            }
+            _ => panic!("expected buyer session to authenticate"),
+        }
+        assert_eq!((fx.sessions.take_reads(), fx.users.take_lookups()), (1, 0));
+
+        // 3. Configured env admin (no row in users): still authenticates in 1 SQL query.
+        let env_token = fx
+            .state
+            .sessions
+            .create(
+                "envadmin",
+                None,
+                NewSession {
+                    role: Some("admin".to_owned()),
+                    buyer: Some(json!({ "configuredAdmin": true })),
+                    user_id: None,
+                },
+                t0,
+            )
+            .await;
+        fx.reset_counts();
+        match fx
+            .auth_request(&env_token, AuthMode::Buyer { optional: false })
+            .await
+        {
+            AuthOutcome::Authenticated(ctx) => {
+                assert_eq!(ctx.user.as_deref(), Some("envadmin"));
+                assert_eq!(ctx.role.as_deref(), Some("admin"));
+                assert_eq!(ctx.user_id, None);
+                assert_eq!(
+                    ctx.buyer_owner.as_deref(),
+                    Some("configured-admin:envadmin")
+                );
+            }
+            _ => panic!("expected configured env admin to authenticate"),
+        }
+        assert_eq!((fx.sessions.take_reads(), fx.users.take_lookups()), (1, 0));
+
+        // 4. Role change in DB takes effect immediately in 1 SQL query.
+        {
+            let c = fx.pool.get().await.unwrap();
+            c.execute("UPDATE users SET role = 'admin' WHERE id = 'u1'", &[])
+                .await
+                .unwrap();
+        }
+        fx.reset_counts();
+        match fx.auth_request(&token, AuthMode::Standard).await {
+            AuthOutcome::Authenticated(ctx) => {
+                assert_eq!(ctx.role.as_deref(), Some("admin"));
+            }
+            _ => panic!("expected role-changed user to authenticate"),
+        }
+        assert_eq!((fx.sessions.take_reads(), fx.users.take_lookups()), (1, 0));
+
+        // 5. Disabled user is rejected with 401 (optional buyer -> Anonymous) in 1 SQL query.
+        {
+            let c = fx.pool.get().await.unwrap();
+            c.execute("UPDATE users SET status = 'disabled' WHERE id = 'u1'", &[])
+                .await
+                .unwrap();
+        }
+        fx.reset_counts();
+        match fx.auth_request(&token, AuthMode::Standard).await {
+            AuthOutcome::Rejected(res) => assert_eq!(res.status(), StatusCode::UNAUTHORIZED),
+            _ => panic!("expected disabled user to be rejected with 401"),
+        }
+        assert_eq!((fx.sessions.take_reads(), fx.users.take_lookups()), (1, 0));
+        assert!(matches!(
+            fx.auth_request(&token, AuthMode::Buyer { optional: true })
+                .await,
+            AuthOutcome::Anonymous
+        ));
+
+        // 6. Username reuse: soft-delete u1, create new active u2 with username 'alice';
+        // u1's old session (bound to u1) must be rejected with 401 in 1 SQL query.
+        {
+            let c = fx.pool.get().await.unwrap();
+            c.execute(
+                "UPDATE users SET deleted_at = '2026-12-19T00:00:00Z', status = 'active' WHERE id = 'u1'",
+                &[],
+            )
+            .await
+            .unwrap();
+        }
+        fx.insert_user("u2", "alice", "user", "active", 1, None)
+            .await;
+        fx.reset_counts();
+        match fx.auth_request(&token, AuthMode::Standard).await {
+            AuthOutcome::Rejected(res) => assert_eq!(res.status(), StatusCode::UNAUTHORIZED),
+            _ => panic!("expected reused-username old session to be rejected with 401"),
+        }
+        assert_eq!((fx.sessions.take_reads(), fx.users.take_lookups()), (1, 0));
+
+        // 7. Sliding renewal for u2 when less than half of TTL remains.
+        let token_u2 = fx
+            .state
+            .sessions
+            .create(
+                "alice",
+                None,
+                NewSession {
+                    role: Some("user".to_owned()),
+                    buyer: None,
+                    user_id: Some(json!("u2")),
+                },
+                t0,
+            )
+            .await;
+        let t_renew = t0 + SESSION_TTL_MS / 2 + 60_000;
+        fx.clock.store(t_renew, Ordering::SeqCst);
+        fx.reset_counts();
+        match fx.auth_request(&token_u2, AuthMode::Standard).await {
+            AuthOutcome::Authenticated(ctx) => assert_eq!(ctx.user_id.as_deref(), Some("u2")),
+            _ => panic!("expected u2 session to renew and authenticate"),
+        }
+        assert_eq!((fx.sessions.take_reads(), fx.users.take_lookups()), (1, 0));
+        // Verify PG expires_at was extended to t_renew + SESSION_TTL_MS.
+        let hash_u2 = crate::security::hash_key(&token_u2);
+        let row_u2 = fx.sessions.inner.read(&hash_u2).await.unwrap().unwrap();
+        assert_eq!(row_u2.exp_ms, t_renew + SESSION_TTL_MS);
+
+        // 8. Expiry: advancing clock past renewed exp_ms rejects with 401 and deletes session row.
+        fx.clock
+            .store(t_renew + SESSION_TTL_MS + 1_000, Ordering::SeqCst);
+        match fx.auth_request(&token_u2, AuthMode::Standard).await {
+            AuthOutcome::Rejected(res) => assert_eq!(res.status(), StatusCode::UNAUTHORIZED),
+            _ => panic!("expected expired session to be rejected"),
+        }
+        assert!(fx.sessions.inner.read(&hash_u2).await.unwrap().is_none());
+
+        // 9. Revocation: revoked session rejected with 401 and subsequent call hits neg_cache (0 SQL).
+        let t_now = fx.clock.load(Ordering::SeqCst);
+        let token_rev = fx
+            .state
+            .sessions
+            .create(
+                "alice",
+                None,
+                NewSession {
+                    role: Some("user".to_owned()),
+                    buyer: None,
+                    user_id: Some(json!("u2")),
+                },
+                t_now,
+            )
+            .await;
+        assert!(fx.state.sessions.revoke(&token_rev).await);
+        fx.reset_counts();
+        match fx.auth_request(&token_rev, AuthMode::Standard).await {
+            AuthOutcome::Rejected(res) => assert_eq!(res.status(), StatusCode::UNAUTHORIZED),
+            _ => panic!("expected revoked session to be rejected"),
+        }
+        assert_eq!((fx.sessions.take_reads(), fx.users.take_lookups()), (1, 0));
+        match fx.auth_request(&token_rev, AuthMode::Standard).await {
+            AuthOutcome::Rejected(res) => assert_eq!(res.status(), StatusCode::UNAUTHORIZED),
+            _ => panic!("expected neg-cached revoked session to be rejected"),
+        }
+        assert_eq!((fx.sessions.take_reads(), fx.users.take_lookups()), (0, 0));
+
+        fx.teardown().await;
+    }
+
+    #[tokio::test]
+    async fn p0_auth_db_outage_distinct_from_missing_user_and_recovers() {
+        let Some(fx) = PgAuthFixture::setup("outage").await else {
+            eprintln!("skip: VM2API_TEST_PG_URL not set");
+            return;
+        };
+        let t0 = fx.clock.load(Ordering::SeqCst);
+        fx.insert_user("u1", "bob", "user", "active", 2, None).await;
+        let token = fx
+            .state
+            .sessions
+            .create(
+                "bob",
+                None,
+                NewSession {
+                    role: Some("user".to_owned()),
+                    buyer: None,
+                    user_id: Some(json!("u1")),
+                },
+                t0,
+            )
+            .await;
+
+        // 1. Simulate PG outage on an existing PG session: must return 500 (not 401)
+        // and must NOT populate negative cache.
+        fx.sessions.set_fail(true);
+        fx.users.set_fail(true);
+        match fx.auth_request(&token, AuthMode::Standard).await {
+            AuthOutcome::Rejected(res) => {
+                assert_eq!(
+                    res.status(),
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "DB outage must return 500, never 401"
+                );
+            }
+            _ => panic!("expected DB outage to reject with 500"),
+        }
+
+        // 2. PG recovers immediately (same timestamp t0, within 3s neg-cache window): must succeed!
+        fx.sessions.set_fail(false);
+        fx.users.set_fail(false);
+        fx.reset_counts();
+        match fx.auth_request(&token, AuthMode::Standard).await {
+            AuthOutcome::Authenticated(ctx) => {
+                assert_eq!(ctx.user.as_deref(), Some("bob"));
+                assert_eq!(ctx.user_id.as_deref(), Some("u1"));
+            }
+            _ => panic!("expected immediate recovery after PG outage without neg_cache poisoning"),
+        }
+        assert_eq!((fx.sessions.take_reads(), fx.users.take_lookups()), (1, 0));
+
+        // 3. Fallback session created during PG outage: returns 500 while PG still down,
+        // then promotes to PG and authenticates once PG recovers.
+        fx.sessions.set_fail(true);
+        fx.users.set_fail(true);
+        let fb_token = fx
+            .state
+            .sessions
+            .create(
+                "bob",
+                None,
+                NewSession {
+                    role: Some("user".to_owned()),
+                    buyer: None,
+                    user_id: Some(json!("u1")),
+                },
+                t0,
+            )
+            .await;
+        match fx.auth_request(&fb_token, AuthMode::Standard).await {
+            AuthOutcome::Rejected(res) => {
+                assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR)
+            }
+            _ => panic!("expected fallback auth during user-DB outage to return 500"),
+        }
+        fx.sessions.set_fail(false);
+        fx.users.set_fail(false);
+        match fx.auth_request(&fb_token, AuthMode::Standard).await {
+            AuthOutcome::Authenticated(ctx) => assert_eq!(ctx.user_id.as_deref(), Some("u1")),
+            _ => panic!("expected fallback session to promote and authenticate on recovery"),
+        }
+        let fb_hash = crate::security::hash_key(&fb_token);
+        assert!(fx.sessions.inner.read(&fb_hash).await.unwrap().is_some());
+
+        // 4. Contrast with missing user (DB healthy, user soft-deleted): must return 401 (not 500).
+        {
+            let c = fx.pool.get().await.unwrap();
+            c.execute(
+                "UPDATE users SET deleted_at = '2026-12-19T00:00:00Z' WHERE id = 'u1'",
+                &[],
+            )
+            .await
+            .unwrap();
+        }
+        match fx.auth_request(&token, AuthMode::Standard).await {
+            AuthOutcome::Rejected(res) => {
+                assert_eq!(
+                    res.status(),
+                    StatusCode::UNAUTHORIZED,
+                    "missing user with healthy DB must return 401, not 500"
+                );
+            }
+            _ => panic!("expected deleted user to reject with 401"),
+        }
+
+        fx.teardown().await;
+    }
 }

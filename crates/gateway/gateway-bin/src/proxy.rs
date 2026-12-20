@@ -28,6 +28,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 mod agent_sessions;
 mod agent_sessions_billing;
 mod auth_quota;
+mod image_key;
 mod internal_meta;
 mod node_proxy;
 mod unified_http;
@@ -42,6 +43,7 @@ pub(crate) use auth_quota::{
     extract_api_key_token_with_uri, extract_client_ip, extract_device_id,
     flatten_headers_lowercase, is_model_allowed_by_key, rollback_rpm_bounded,
 };
+pub(crate) use image_key::{KeyOperation, authorize_key_operation, image_forbidden};
 pub(crate) use internal_meta::is_internal_token_authorized;
 use internal_meta::{
     handle_healthz, handle_internal_gateway_restoring, handle_internal_gateway_routes,
@@ -246,7 +248,29 @@ pub fn build_gateway_router(state: GatewayHttpState) -> Router {
         .with_state(state)
 }
 
-async fn handle_gateway_request(State(state): State<GatewayHttpState>, req: Request) -> Response {
+#[derive(Clone, Copy)]
+struct IngressStart(std::time::Instant, tokio::time::Instant);
+
+async fn handle_gateway_request(
+    State(state): State<GatewayHttpState>,
+    mut req: Request,
+) -> Response {
+    // Classify the original request before any rewrites, upgrades or forwarding decisions.
+    req.extensions_mut().insert(IngressStart(
+        std::time::Instant::now(),
+        tokio::time::Instant::now(),
+    ));
+    let operation = KeyOperation::classify(&req);
+    let image_key =
+        match image_key::check_credentials(&state, req.headers(), req.uri(), operation).await {
+            Ok(Some(key)) if key.key_mode == gateway_store::KeyMode::ImageOnly => Some(key),
+            Ok(Some(key)) => {
+                req.extensions_mut().insert(key);
+                None
+            }
+            Ok(None) => None,
+            Err(resp) => return resp,
+        };
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
 
@@ -379,6 +403,9 @@ async fn handle_gateway_request(State(state): State<GatewayHttpState>, req: Requ
         return restore_in_progress_429_response();
     }
 
+    if let Some(key) = image_key {
+        return image_key::dispatch(&state, req, key, operation).await;
+    }
     // 3c. Native Leader `GET /health`, `GET /` (when `other` is rust-owned), & `GET /v1/meta`
     //     (`src/server.mjs:2870-2911`)
     if method == Method::GET && path == "/health" {

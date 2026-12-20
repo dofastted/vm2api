@@ -17,19 +17,36 @@ use tokio_postgres::types::ToSql;
 macro_rules! api_key_record {
     ($($field:ident : $ty:ty),* $(,)?) => {
         /// One `api_keys` row (`{ ...row }` in Node).
-        #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+        #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
         pub struct ApiKeyRecord {
+            #[serde(default = "standard_mode")]
+            pub key_mode: String,
+            pub image_billing: Option<serde_json::Value>,
             $(pub $field: $ty,)*
         }
 
+        impl Default for ApiKeyRecord {
+            fn default() -> Self {
+                Self { key_mode: standard_mode(), image_billing: None, $($field: Default::default(),)* }
+            }
+        }
+
         impl ApiKeyRecord {
-            pub const COLUMNS: &'static [&'static str] = &[$(stringify!($field)),*];
+            pub const COLUMNS: &'static [&'static str] = &[$(stringify!($field)),*, "key_mode", "image_billing"];
 
             pub fn from_row(r: &Row) -> Result<Self> {
-                Ok(Self { $($field: r.try_get(stringify!($field))?,)* })
+                Ok(Self {
+                    key_mode: r.try_get("key_mode")?,
+                    image_billing: r.try_get("image_billing")?,
+                    $($field: r.try_get(stringify!($field))?,)*
+                })
             }
         }
     };
+}
+
+fn standard_mode() -> String {
+    "standard".into()
 }
 
 api_key_record! {
@@ -112,8 +129,7 @@ impl ApiKeyRecord {
     }
 }
 
-/// Write columns in Node's `COLUMNS` order (insert) — `pool_binding_mode`/`default_pool_id` are
-/// not part of Node's write list and keep their DB defaults / values.
+/// Standard keys retain the separate pool-binding write path.
 const WRITE_COLUMNS: &[&str] = &[
     "id",
     "name",
@@ -163,6 +179,8 @@ const WRITE_COLUMNS: &[&str] = &[
     "ip_blacklist",
     "deleted_at",
     "device_id_trust",
+    "key_mode",
+    "image_billing",
 ];
 
 /// Billing accumulator columns mutated exclusively by atomic usage increments or explicit
@@ -201,6 +219,8 @@ const METADATA_UPDATE_COLUMNS: &[&str] = &[
     "ip_blacklist",
     "deleted_at",
     "device_id_trust",
+    "key_mode",
+    "image_billing",
 ];
 
 const RESET_QUOTA_EXTRA_COLUMNS: &[&str] = &["quota_requests_used", "quota_used"];
@@ -278,6 +298,10 @@ fn column_param(r: &ApiKeyRecord, col: &str) -> Param {
         "ip_blacklist" => s(&r.ip_blacklist),
         "deleted_at" => s(&r.deleted_at),
         "device_id_trust" => s_or(&r.device_id_trust, "trusted"),
+        "key_mode" => Box::new(r.key_mode.clone()),
+        "image_billing" => Box::new(r.image_billing.clone()),
+        "pool_binding_mode" => s(&r.pool_binding_mode),
+        "default_pool_id" => s(&r.default_pool_id),
         _ => unreachable!("unknown api_keys column: {col}"),
     }
 }
@@ -287,11 +311,22 @@ fn to_params(r: &ApiKeyRecord) -> Vec<Param> {
     WRITE_COLUMNS.iter().map(|c| column_param(r, c)).collect()
 }
 
-fn insert_sql() -> String {
-    let ph: Vec<String> = (1..=WRITE_COLUMNS.len()).map(|i| format!("${i}")).collect();
+/// INSERT statement + params for `rec`; image-only keys also write their strict default pool
+/// because the image policy CHECK must hold on the INSERT itself.
+fn insert_statement(rec: &ApiKeyRecord) -> (String, Vec<Param>) {
+    let mut columns = WRITE_COLUMNS.to_vec();
+    if rec.key_mode == "image_only" {
+        columns.extend(["pool_binding_mode", "default_pool_id"]);
+    }
+    let params = columns.iter().map(|col| column_param(rec, col)).collect();
+    (insert_sql(&columns), params)
+}
+
+fn insert_sql(columns: &[&str]) -> String {
+    let ph: Vec<String> = (1..=columns.len()).map(|i| format!("${i}")).collect();
     format!(
         "INSERT INTO api_keys ({}) VALUES ({}) RETURNING *",
-        WRITE_COLUMNS.join(", "),
+        columns.join(", "),
         ph.join(", ")
     )
 }
@@ -835,8 +870,8 @@ impl ApiKeysRepo {
         tx: &tokio_postgres::Transaction<'_>,
         rec: &ApiKeyRecord,
     ) -> Result<Option<ApiKeyRecord>> {
-        self.write_in_tx(tx, rec, &insert_sql(), to_params(rec), false, false)
-            .await
+        let (sql, params) = insert_statement(rec);
+        self.write_in_tx(tx, rec, &sql, params, false, false).await
     }
 
     /// Update non-usage metadata columns inside a caller-managed PG transaction (caller must call
@@ -878,8 +913,8 @@ impl ApiKeysRepo {
 
     /// `insertAsync`.
     pub async fn insert(&self, rec: &ApiKeyRecord) -> Result<Option<ApiKeyRecord>> {
-        self.write_with_pool_check(rec, &insert_sql(), to_params(rec), false)
-            .await
+        let (sql, params) = insert_statement(rec);
+        self.write_with_pool_check(rec, &sql, params, false).await
     }
 
     /// `updateAsync`: full-row update (id immutable).

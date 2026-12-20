@@ -81,7 +81,12 @@ import {
   makeProxyFetch,
   refreshCodexAccessToken,
 } from './codex-models.mjs'
-import { classifyCodexFailure, codexSlotAllowsModel, isCodexFailoverError } from '../pool/codex-slot-pool.mjs'
+import {
+  CODEX_AUDIO_UNSUPPORTED,
+  classifyCodexFailure,
+  codexSlotAllowsModel,
+  isCodexFailoverError,
+} from '../pool/codex-slot-pool.mjs'
 import { getActiveCodexRuntimeStore } from '../pool/codex-runtime-store.mjs'
 import { getCacheRuntime } from '../cache/index.mjs'
 import { deriveCredentialKey } from '../stats/credential-lifecycle-tracker.mjs'
@@ -546,7 +551,13 @@ function buildCodexFailureReport(result, opts = {}) {
   const httpStatus = Number(result?.status) || 0
   const code = String(result?.body?.error?.code || result?.error_code || result?.error || '').trim()
   const msg = String(result?.body?.error?.message || result?.error || '').trim()
-  const cls = classifyCodexFailure(result, opts)
+  const cls = opts.classification ?? classifyCodexFailure(result, opts)
+  const signature =
+    cls?.reason === CODEX_AUDIO_UNSUPPORTED
+      ? CODEX_AUDIO_UNSUPPORTED
+      : code === CODEX_AUDIO_UNSUPPORTED
+        ? 'invalid_request'
+        : code
   const errorClass =
     cls?.errorClass ||
     classifyErrorClass({
@@ -560,7 +571,7 @@ function buildCodexFailureReport(result, opts = {}) {
   return {
     http_status: httpStatus,
     error_class: errorClass,
-    ...(code ? { error_signature: code.slice(0, 128) } : {}),
+    ...(signature ? { error_signature: signature.slice(0, 128) } : {}),
     ...(msg ? { error_message: msg.slice(0, 300) } : {}),
     ...(retryAfterSec != null ? { retry_after_sec: retryAfterSec } : {}),
   }
@@ -1081,6 +1092,30 @@ export async function handleCodexProtocol({
     body?.previous_response_id || inboundSession.previous_response_id || req?._responsesWsReplay?.previous_response_id,
   )
   const gateDerivedCodexSessions = codex?.gate_derived_sessions === true
+  const input = Array.isArray(converted.body?.input) ? converted.body.input : []
+  const isAudio = (part) => part?.type === 'input_audio' || part?.type === 'audio_url'
+  const inputAudio = input.some(
+    (item) =>
+      isAudio(item) ||
+      ((!item?.type || item.type === 'message') && Array.isArray(item?.content) && item.content.some(isAudio)),
+  )
+  const boundFile = (part) =>
+    part?.file_id ||
+    part?.input_audio?.file_id ||
+    part?.file?.file_id ||
+    [part?.audio_url, part?.image_url, part?.file_url].some(
+      (url) => typeof url === 'string' && url.startsWith('sediment://'),
+    )
+  const boundAudio =
+    inputAudio &&
+    (hasPreviousResponseId ||
+      Boolean(effectiveIdentity?.parentSessionId) ||
+      input.some(
+        (item) =>
+          (typeof item?.type === 'string' && item.type.endsWith('_call_output')) ||
+          boundFile(item) ||
+          (Array.isArray(item?.content) && item.content.some(boundFile)),
+      ))
   const baseAcquireParams = {
     requestId: crypto.randomUUID(),
     originPoolId: resolvedOriginPoolId,
@@ -1092,6 +1127,8 @@ export async function handleCodexProtocol({
     allowedNodeKeys: resolvedAllowedNodeKeys,
     nodeTypes: ['codex_vm'],
     model: String(converted.body?.model || ''),
+    inputAudio,
+    isToolContinuation: boundAudio,
     modelFamily: 'openai',
     protocol: protocol || 'openai.responses',
     machineId: effectiveIdentity?.machineId || null,
@@ -1114,6 +1151,7 @@ export async function handleCodexProtocol({
   logBag.scheduler_session_id = baseAcquireParams.sessionId
 
   const excludedNodeKeys = new Set()
+  const modelGatedNodeKeys = new Set()
   const gone = clientGoneSignal(req, res)
   const codexTimingAttempts = []
   const failoverBudget = codexFailoverBudget(routing)
@@ -1137,6 +1175,7 @@ export async function handleCodexProtocol({
   let switches = 0
   let counted = false
   let compatibleTools = null
+  let lastAudioRejection = false
 
   const releaseLocalInFlightNow = () => {
     const fn = releaseLocalInFlight
@@ -1174,6 +1213,23 @@ export async function handleCodexProtocol({
         logBag.final_state = 'cancelled'
         return
       }
+      if (
+        inputAudio &&
+        !err.explain?.order?.length &&
+        err.explain?.excluded?.some((e) => e.detail === CODEX_AUDIO_UNSUPPORTED)
+      ) {
+        stats.errors++
+        logBag.error_code = CODEX_AUDIO_UNSUPPORTED
+        logBag.final_state = 'failed'
+        return json(res, 400, {
+          error: {
+            type: 'invalid_request_error',
+            code: 'invalid_value',
+            param: 'input',
+            message: 'No available slot supports audio input for this model.',
+          },
+        })
+      }
       return respondCodexSchedulerError({ res, json, stats, logBag, err })
     }
 
@@ -1188,6 +1244,19 @@ export async function handleCodexProtocol({
         acquired.sticky_rebound === true ||
         (priorNodeKey && selectedNodeKey && priorNodeKey !== selectedNodeKey),
     )
+    if (boundAudio && activeSlotSwitched) {
+      await releaseActiveLeaseNow({ outcome: 'aborted' })
+      stats.errors++
+      logBag.error_code = hasPreviousResponseId ? 'previous_response_not_found' : 'state_reference_invalid'
+      logBag.final_state = 'failed'
+      return json(res, 400, {
+        error: {
+          type: 'invalid_request_error',
+          code: logBag.error_code,
+          message: 'Cannot resume the conversation on this slot.',
+        },
+      })
+    }
     if (acquired.resolved_pool_id) logBag.resolved_pool_id = acquired.resolved_pool_id
 
     const switchCodexNode = async (failureReport) => {
@@ -1197,9 +1266,16 @@ export async function handleCodexProtocol({
         await releaseActiveLeaseNow({ outcome: 'aborted' })
         return { ok: false, aborted: true }
       }
-      excludedNodeKeys.add(formatNodeKey('codex_vm', activeVmId))
+      const failedNodeKey = formatNodeKey('codex_vm', failedVmId)
+      excludedNodeKeys.add(failedNodeKey)
+      if (failureReport.error_signature === CODEX_AUDIO_UNSUPPORTED) modelGatedNodeKeys.add(failedNodeKey)
       switches += 1
-      if (switches > failoverBudget.maxSwitches || attempts >= failoverBudget.maxAttempts || preCheck.pin) {
+      if (
+        switches > failoverBudget.maxSwitches ||
+        attempts >= failoverBudget.maxAttempts ||
+        preCheck.pin ||
+        boundAudio
+      ) {
         await releaseActiveLeaseNow({
           outcome: failureReport.error_class === 'timeout' ? 'timeout' : 'error',
           http_status: failureReport.http_status || undefined,
@@ -1220,11 +1296,14 @@ export async function handleCodexProtocol({
               ...baseAcquireParams,
               attemptNo: attempts + 1,
               excludeNodes: [...excludedNodeKeys],
+              modelGatedNodeKeys: [...modelGatedNodeKeys],
             },
           },
           { signal: gone.signal },
         )
-        recordCodexAttemptError(effectiveLifecycleTracker, failedVmId, failureReport?.http_status || 0)
+        if (failureReport.error_signature !== CODEX_AUDIO_UNSUPPORTED) {
+          recordCodexAttemptError(effectiveLifecycleTracker, failedVmId, failureReport?.http_status || 0)
+        }
         activeLeaseId = switched.lease_id
         if (gone.signal.aborted) {
           await releaseActiveLeaseNow({ outcome: 'aborted' })
@@ -1357,17 +1436,6 @@ export async function handleCodexProtocol({
       logBag.usage_account_id = codexIdent.usageAccountId
       if (codexIdent.email) logBag.email = codexIdent.email
       const liveRequestId = res?._kinRequestId || req?._kinRequestId || null
-      emitCodexLivePhase({
-        requestLog: effectiveRequestLog,
-        requestId: liveRequestId,
-        patch: {
-          phase: attempts > 1 ? 'retrying' : 'upstream',
-          attempt_count: logBag.attempt_count,
-          vm_id: vm.id,
-          account_id: codexIdent.accountId,
-          ...(codexIdent.slotCode ? { active_provider: codexIdent.slotCode } : {}),
-        },
-      })
       const chunks = []
       const nameSseEvent = createResponsesSseEventNamer()
       let responseServiceTier = null
@@ -1400,6 +1468,19 @@ export async function handleCodexProtocol({
         previous_response_id: inboundSession.previous_response_id,
       }
       logBag.outbound_session_id = sessionIdForLog(outboundSessionId)
+      emitCodexLivePhase({
+        requestLog: effectiveRequestLog,
+        requestId: liveRequestId,
+        patch: {
+          phase: attempts > 1 ? 'retrying' : 'upstream',
+          attempt_count: logBag.attempt_count,
+          vm_id: vm.id,
+          account_id: codexIdent.accountId,
+          session_id: logBag.session_id,
+          outbound_session_id: logBag.outbound_session_id,
+          ...(codexIdent.slotCode ? { active_provider: codexIdent.slotCode } : {}),
+        },
+      })
       // OpenAI / Codex nodes strictly enforce passthrough (zero Anthropic prompt injection).
       let outboundBody = applyCodexRebuildBody(
         { ...converted.body, ...(compatibleTools && { tools: compatibleTools }), stream: true },
@@ -1630,6 +1711,14 @@ export async function handleCodexProtocol({
         return { result, policyRefusal }
       }
 
+      if (lastAudioRejection && res.headersSent) {
+        await releaseActiveLeaseNow({ outcome: 'aborted' })
+        logBag.error_code = CODEX_AUDIO_UNSUPPORTED
+        logBag.final_state = 'incomplete'
+        stats.errors++
+        return res.end()
+      }
+      lastAudioRejection = false
       let { result, policyRefusal } = await runAttempt()
       // ABI 2 shared kernel is the sole credential writer and already performed
       // 3-step 401 recovery internally. Surface `401 reauth_required` as grantDead
@@ -1796,7 +1885,7 @@ export async function handleCodexProtocol({
         return res.end()
       }
 
-      const failureCls = policyRefusal ? null : classifyCodexFailure(result)
+      const failureCls = policyRefusal ? null : classifyCodexFailure(result, { inputAudio })
       if (failureCls?.grantDead || failureCls?.organizationDisabled) {
         persistCodexSlotFailure(projectRoot, vm.id, result, failureCls, rt, {
           lifecycleTracker: effectiveLifecycleTracker,
@@ -1831,9 +1920,10 @@ export async function handleCodexProtocol({
         return res.end()
       }
 
-      const failureReport = buildCodexFailureReport(result)
+      const failureReport = buildCodexFailureReport(result, { classification: failureCls })
+      lastAudioRejection = failureCls?.reason === CODEX_AUDIO_UNSUPPORTED
       if (res.headersSent || hopEmitted) {
-        if (!gone.signal.aborted) recordFinal400?.(result)
+        if (!lastAudioRejection && !gone.signal.aborted) recordFinal400?.(result)
         if (gone.signal.aborted || isClientCancelledResult(result)) {
           await releaseActiveLeaseNow({ outcome: 'aborted' })
         } else {
@@ -1854,7 +1944,12 @@ export async function handleCodexProtocol({
         return json(res, result?.status >= 400 ? result.status : 502, result?.body)
       }
 
-      if (!policyRefusal && failureCls?.failoverable && upstreamSentOf(result) !== 'unknown') {
+      if (
+        !policyRefusal &&
+        failureCls?.failoverable &&
+        upstreamSentOf(result) !== 'unknown' &&
+        (!lastAudioRejection || (!activeCommitted && !result.committed))
+      ) {
         const sw = await switchCodexNode(failureReport)
         if (sw.ok) continue
         if (sw.aborted) {
@@ -1886,7 +1981,7 @@ export async function handleCodexProtocol({
     gone.settle()
   }
 
-  if (last && !last.ok && !gone.signal.aborted) recordFinal400?.(last)
+  if (last && !last.ok && !gone.signal.aborted && !lastAudioRejection) recordFinal400?.(last)
   stats.errors++
   const errFields = last ? extractErrorLogFields(last) : null
   const sub503 =

@@ -39,6 +39,7 @@ export const READONLY_ROUTING_KEYS = new Set([
   'sessions',
   'max_body_bytes',
   'max_body_mib',
+  'debug_body_chars_fallback',
 ])
 
 /** 与后端 DEFAULT_POOL_ROUTING 及 config/routing.json 预置默认值一致。 */
@@ -121,6 +122,8 @@ export const LOGGING_RETAIN_DAYS_MIN = 1
 export const LOGGING_RETAIN_DAYS_MAX = 90
 export const LOGGING_MAX_MB_MIN = 0
 export const LOGGING_MAX_MB_MAX = 102400
+export const DEBUG_BODY_CHARS_MIN = 1000
+export const DEBUG_BODY_CHARS_MAX = 500_000
 
 const DEFAULT_RETAIN_DAYS = 7
 const DEFAULT_DEBUG_RETAIN_DAYS = 3
@@ -328,6 +331,7 @@ export type LoggingValidation = {
   blockingError: string | null
   retainDaysError: string | null
   debugRetainDaysError: string | null
+  debugBodyCharsError: string | null
   maxMbError: string | null
 }
 
@@ -344,6 +348,15 @@ export function validateLoggingDraft(logging: Obj): LoggingValidation {
     DEFAULT_DEBUG_RETAIN_DAYS
   )
   const maxMb = strictIntOf(logging.max_mb, DEFAULT_MAX_MB)
+  const chars = logging.debug_body_chars
+  const debugBodyCharsError =
+    chars != null &&
+    (typeof chars !== 'number' ||
+      !Number.isInteger(chars) ||
+      chars < DEBUG_BODY_CHARS_MIN ||
+      chars > DEBUG_BODY_CHARS_MAX)
+      ? `单条 Debug 字符上限须为 ${DEBUG_BODY_CHARS_MIN}–${DEBUG_BODY_CHARS_MAX} 的整数，或留空使用自动值`
+      : null
 
   const retainDaysError =
     retain === null ||
@@ -370,9 +383,13 @@ export function validateLoggingDraft(logging: Obj): LoggingValidation {
 
   return {
     blockingError:
-      retainDaysError || debugRetainDaysError || maxMbError || null,
+      retainDaysError ||
+      debugRetainDaysError ||
+      debugBodyCharsError ||
+      maxMbError,
     retainDaysError,
     debugRetainDaysError,
+    debugBodyCharsError,
     maxMbError,
   }
 }

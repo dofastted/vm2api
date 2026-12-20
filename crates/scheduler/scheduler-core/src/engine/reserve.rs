@@ -234,6 +234,17 @@ impl SchedulerEngine {
         let (lease_id, daily_check_info) = {
             let mut st = rt.inner.lock();
 
+            // Also covers pinned diagnostics, queue handoff and marks learned since selection.
+            if req.input_audio
+                && node.node_type == NodeType::CodexVm
+                && st.audio_unsupported(&req.model, now)
+            {
+                if let Some(ex) = explain {
+                    ex.excluded.push(admission::audio_exclusion(pool, node));
+                }
+                return None;
+            }
+
             let effective_plan_tier: Option<CompactString> = if st.plan_tier_live_authoritative {
                 st.plan_tier_override.clone()
             } else {

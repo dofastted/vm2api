@@ -14,6 +14,7 @@ use crate::jscompat_local::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::collections::{HashMap, HashSet};
 use tokio_postgres::types::ToSql;
 use vm2_core::errors::class as ec;
 
@@ -86,6 +87,112 @@ fn session_filter_ids(v: &Value) -> Vec<String> {
     let mut all = vec![raw.clone()];
     all.extend(raw.split(',').map(|s| js_trim(s).to_string()));
     uniq(all)
+}
+
+// Visibility (including VM owners) and the principal of a request are different.
+// Never join two users through a shared VM, even on an administrator's page.
+const SESSION_SCOPE_SQL: &str = "COALESCE('u:' || NULLIF(user_id, ''), 'k:' || NULLIF(api_key_id, ''), 'v:' || NULLIF(vm_owner_user_id, ''), 'platform')";
+
+fn session_scope(row: &Value) -> String {
+    for (field, prefix) in [
+        ("user_id", "u"),
+        ("api_key_id", "k"),
+        ("vm_owner_user_id", "v"),
+        ("owner_user_id", "u"),
+    ] {
+        if let Some(id) = row
+            .get(field)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            return format!("{prefix}:{id}");
+        }
+    }
+    "platform".into()
+}
+
+type ScopedIds = HashMap<String, HashSet<String>>;
+
+#[derive(Default)]
+pub struct SessionFilter {
+    direct: HashSet<String>,
+    clients: ScopedIds,
+    outbound: ScopedIds,
+}
+
+impl SessionFilter {
+    pub fn from_filters(fl: &Filters) -> Self {
+        Self {
+            direct: f(fl, "session_id")
+                .or_else(|| f(fl, "session_key"))
+                .map(session_filter_ids)
+                .unwrap_or_default()
+                .into_iter()
+                .collect(),
+            ..Self::default()
+        }
+    }
+
+    pub fn active(&self) -> bool {
+        !self.direct.is_empty()
+    }
+
+    // Only explicit filter ids can introduce an alias. In particular, a client-supplied
+    // comma or a collision between the two namespaces cannot introduce another hop.
+    pub fn learn(&mut self, row: &Value) {
+        let (Some(client), Some(out)) = (
+            client_id(row),
+            row.get("outbound_session_id").and_then(Value::as_str),
+        ) else {
+            return;
+        };
+        if client == out
+            || matches!(client.trim(), "" | "第三方")
+            || matches!(out.trim(), "" | "第三方")
+        {
+            return;
+        }
+        if self.direct.contains(out) {
+            self.clients
+                .entry(client.into())
+                .or_default()
+                .insert(session_scope(row));
+        }
+        if self.direct.contains(client) {
+            self.outbound
+                .entry(out.into())
+                .or_default()
+                .insert(session_scope(row));
+        }
+    }
+
+    pub fn matches(&self, row: &Value) -> bool {
+        if !self.active() {
+            return true;
+        }
+        let client = client_id(row);
+        let out = row.get("outbound_session_id").and_then(Value::as_str);
+        let key = row.get("session_key").and_then(Value::as_str);
+        [client, out, key]
+            .into_iter()
+            .flatten()
+            .any(|id| self.direct.contains(id))
+            || [(client, &self.clients), (out, &self.outbound)]
+                .into_iter()
+                .any(|(id, aliases)| {
+                    id.and_then(|id| aliases.get(id))
+                        .is_some_and(|scopes| scopes.contains(&session_scope(row)))
+                })
+    }
+}
+
+pub fn client_id(row: &Value) -> Option<&str> {
+    row.get("session_id").and_then(Value::as_str).or_else(|| {
+        let key = row.get("session_key")?.as_str()?;
+        (row.get("in_flight").and_then(Value::as_bool) == Some(true)
+            && Some(key) != row.get("outbound_session_id").and_then(Value::as_str))
+        .then_some(key)
+    })
 }
 
 /// `splitClasses(raw)`.
@@ -362,11 +469,6 @@ impl Built {
     }
 }
 
-/// `buildFilter(filters, defaultMuted, { splitOr: true, pg: true })`.
-fn build_filter(fl: &Filters, default_muted: &[String]) -> Built {
-    build_filter_with(fl, default_muted, true)
-}
-
 /// Key-scoped owner prefix (`keys:<id>,<id>`): read-only panel roles (`pool_viewer`) that see
 /// exactly the rows of a fixed key set. Callers that only know user ids compare it as a plain id
 /// and match nothing, so an unpatched path fails closed.
@@ -388,6 +490,20 @@ pub fn owner_key_scope(owner_user_id: &str) -> Option<Vec<String>> {
 
 /// `buildFilter(filters, defaultMuted, { splitOr, pg: true })` (summary / export use `splitOr: false`).
 pub fn build_filter_with(fl: &Filters, default_muted: &[String], split_or: bool) -> Built {
+    build_filter(
+        fl,
+        default_muted,
+        split_or,
+        &SessionFilter::from_filters(fl),
+    )
+}
+
+pub fn build_filter(
+    fl: &Filters,
+    default_muted: &[String],
+    split_or: bool,
+    sessions: &SessionFilter,
+) -> Built {
     let mut b = Built {
         where_: Vec::new(),
         params: Vec::new(),
@@ -431,18 +547,24 @@ pub fn build_filter_with(fl: &Filters, default_muted: &[String], split_or: bool)
     eq(&mut b, "user_id", "user_id");
     eq(&mut b, "api_key_id", "key_id");
     eq(&mut b, "vm_id", "vm_id");
-    if let Some(v) = f(fl, "session_id") {
-        let ids = session_filter_ids(v);
-        if ids.len() > 1 {
-            let p = b.bind(ids);
-            b.where_.push(format!(
-                "(outbound_session_id = ANY({p}::text[]) OR session_id = ANY({p}::text[]))"
-            ));
-        } else {
-            let p = b.bind(ids.into_iter().next().unwrap_or_default());
-            b.where_
-                .push(format!("(outbound_session_id = {p} OR session_id = {p})"));
+    if sessions.active() {
+        let p = b.bind(sessions.direct.iter().cloned().collect::<Vec<_>>());
+        let mut terms = vec![format!(
+            "outbound_session_id = ANY({p}::text[]) OR session_id = ANY({p}::text[])"
+        )];
+        for (col, aliases) in [
+            ("session_id", &sessions.clients),
+            ("outbound_session_id", &sessions.outbound),
+        ] {
+            if aliases.is_empty() {
+                continue;
+            }
+            // Keep the indexed column bare. The scope predicate only narrows those candidates.
+            let ids = b.bind(aliases.keys().cloned().collect::<Vec<_>>());
+            let scopes = b.bind(serde_json::json!(aliases));
+            terms.push(format!("({col} = ANY({ids}::text[]) AND jsonb_exists({scopes}::jsonb -> {col}, {SESSION_SCOPE_SQL}))"));
         }
+        b.where_.push(format!("({})", terms.join(" OR ")));
     }
     eq(&mut b, "path", "endpoint");
     eq(&mut b, "protocol", "protocol");
@@ -559,9 +681,36 @@ impl UsageLogsView {
         }
     }
 
-    /// `_listBatchPgAsync(pool, filters)`: one page of raw rows (enriched with the error class)
-    /// plus their attempts; refusal-evidence fallback for a single `request_id`.
+    /// Resolve independently of cursor, status, time window and other display filters.
+    pub async fn resolve_sessions(&self, fl: &Filters) -> Result<SessionFilter> {
+        let mut sessions = SessionFilter::from_filters(fl);
+        if sessions.active() {
+            let mut scope = Filters::new();
+            if let Some(owner) = f(fl, "owner_user_id") {
+                scope.insert("owner_user_id".into(), owner.clone());
+            }
+            let b = build_filter(&scope, &[], false, &sessions);
+            let sql = format!("SELECT DISTINCT user_id, api_key_id, vm_owner_user_id, session_id, outbound_session_id
+                FROM usage_logs {} AND session_id IS NOT NULL AND outbound_session_id IS NOT NULL
+                AND session_id <> outbound_session_id", b.where_sql());
+            let c = self.store.db().heavy().await?;
+            for row in c.query(&sql, &b.param_refs()).await? {
+                sessions.learn(&Value::Object(crate::repos::row_json(&row)));
+            }
+        }
+        Ok(sessions)
+    }
+
     pub async fn list_batch(&self, fl: &Filters) -> Result<RawPage> {
+        let sessions = self.resolve_sessions(fl).await?;
+        self.list_batch_with_sessions(fl, &sessions).await
+    }
+
+    pub async fn list_batch_with_sessions(
+        &self,
+        fl: &Filters,
+        sessions: &SessionFilter,
+    ) -> Result<RawPage> {
         let limit =
             clamp_int(fl.get("limit"), 1, LIST_LIMIT_MAX).unwrap_or(LIST_LIMIT_DEFAULT) as usize;
         let mut cursor: Option<(String, String)> =
@@ -576,7 +725,7 @@ impl UsageLogsView {
         let mut exhausted = false;
         let c = self.store.db().heavy().await?;
         while matches.len() <= limit {
-            let mut b = build_filter(fl, &self.muted_error_classes);
+            let mut b = build_filter(fl, &self.muted_error_classes, true, sessions);
             let want: i64 = if b.filters_in_rust() {
                 SCAN_CHUNK
             } else {
@@ -656,12 +805,13 @@ impl UsageLogsView {
                 .map(|v| js_trim(&to_js_string(v)).to_string())
                 .filter(|s| !s.is_empty())
             {
-                if let Some((summary, attempts)) = self.refusal_evidence(&req).await? {
-                    if self.evidence_belongs(&summary, fl).await?
+                if let Some((summary, attempts)) = Self::refusal_evidence(&c, &req).await? {
+                    if Self::evidence_belongs(&c, &summary, fl).await?
+                        && sessions.matches(&summary)
                         && self.evidence_matches(&summary, fl)
                     {
                         let row = ec::enrich_log_row(&summary);
-                        let b = build_filter(fl, &self.muted_error_classes);
+                        let b = build_filter(fl, &self.muted_error_classes, true, sessions);
                         if b.keep(&row) {
                             matches.push(row);
                             evidence_attempts = attempts;
@@ -717,9 +867,11 @@ impl UsageLogsView {
         })
     }
 
-    /// `getRefusalEvidencePgAsync(requestId)` → `(summary, attempts)`.
-    async fn refusal_evidence(&self, request_id: &str) -> Result<Option<(Value, Vec<Value>)>> {
-        let c = self.store.db().heavy().await?;
+    /// `getRefusalEvidencePgAsync(requestId)` → `(summary, attempts)`, reusing the caller's PG client.
+    async fn refusal_evidence(
+        c: &tokio_postgres::Client,
+        request_id: &str,
+    ) -> Result<Option<(Value, Vec<Value>)>> {
         let Some(r) = c
             .query_opt(
                 "SELECT request_id, summary_json, attempts_json FROM refusal_evidence_logs WHERE request_id = $1",
@@ -745,7 +897,7 @@ impl UsageLogsView {
         Ok(Some((summary, attempts)))
     }
 
-    async fn evidence_belongs(&self, s: &Value, fl: &Filters) -> Result<bool> {
+    async fn evidence_belongs(c: &tokio_postgres::Client, s: &Value, fl: &Filters) -> Result<bool> {
         let owner = f(fl, "owner_user_id")
             .map(|v| js_trim(&to_js_string(v)).to_string())
             .unwrap_or_default();
@@ -769,15 +921,12 @@ impl UsageLogsView {
             return Ok(true);
         }
         if let Some(k) = s.get("api_key_id").filter(|v| truthy(v)) {
-            let c = self.store.db().hot().await?;
             return Ok(c
                 .query_opt(
                     "SELECT 1 AS ok FROM api_keys WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL LIMIT 1",
                     &[&to_js_string(k), &owner],
                 )
-                .await
-                .ok()
-                .flatten()
+                .await?
                 .is_some());
         }
         Ok(false)
@@ -825,6 +974,9 @@ impl UsageLogsView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::time::Clock as _;
+    use std::sync::Arc;
+    use std::time::Duration;
 
     #[test]
     fn failed_only_pred_exempts_verified_and_legacy_short_circuit_finals() {
@@ -832,6 +984,143 @@ mod tests {
         assert!(pred.contains("final_state NOT IN ("));
         for s in ec::OK_FINAL_STATES {
             assert!(pred.contains(&format!("'{s}'")), "missing {s} in {pred}");
+        }
+    }
+
+    #[tokio::test]
+    async fn p0_usage_logs_view_refusal_evidence_and_owner_reuse_connection_under_pool_cap_4() {
+        let Some(base_url) = ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
+            std::env::var(k)
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        }) else {
+            eprintln!("skip: VM2API_TEST_PG_URL not set");
+            return;
+        };
+        let schema = format!(
+            "p0_ulv_conn_{}_{}",
+            std::process::id(),
+            crate::time::SystemClock.now_ms() % 1_000_000
+        );
+        let admin = gateway_store::build_pg_pool(&base_url, 2).expect("admin pool");
+        admin
+            .get()
+            .await
+            .expect("admin conn")
+            .batch_execute(&format!(r#"CREATE SCHEMA "{schema}""#))
+            .await
+            .expect("create schema");
+        let sep = if base_url.contains('?') { '&' } else { '?' };
+        let schema_url = format!("{base_url}{sep}options=-csearch_path%3D{schema}");
+        crate::migrations::apply_migrations(
+            &gateway_store::StoreConfig {
+                database_url: Some(schema_url.clone()),
+                ..Default::default()
+            },
+            &crate::migrations::MigrateOptions {
+                source: crate::migrations::MigrationSource::Embedded,
+                lock_scope: crate::migrations::LockScope::Schema,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("migrate");
+
+        let opts = gateway_store::PgPoolOptions {
+            max_size: 4,
+            wait_timeout: Duration::from_secs(2),
+            ..gateway_store::PgPoolOptions::default()
+        };
+        let pool = gateway_store::build_pg_pool_with_options(&schema_url, &opts).expect("pool");
+        let store = Store::new(
+            crate::pool::Db::from_pool(pool.clone()),
+            Arc::new(crate::time::SystemClock),
+            crate::config::CacheConfig {
+                disabled: true,
+                ..crate::config::CacheConfig::from_env()
+            },
+            crate::secure::SecretBox::new(None),
+        );
+
+        // Seed owner user + api_key + refusal_evidence_logs (no row in usage_logs so list_batch
+        // must take the refusal_evidence fallback and check api_keys ownership).
+        {
+            let c = pool.get().await.expect("seed conn");
+            c.execute(
+                "INSERT INTO users (id, email, username, password_hash, role, status)
+                 VALUES ('owner-1', 'owner1@test.local', 'owner1', 'hash', 'user', 'active')",
+                &[],
+            )
+            .await
+            .expect("seed user");
+            c.execute(
+                "INSERT INTO api_keys (id, name, key, key_hash, key_prefix, user_id, status, created_at)
+                 VALUES ('k1', 'owner-key', 'sk-test-k1', 'kh-1', 'sk-1', 'owner-1', 'active', '2026-12-19T00:00:00.000Z')",
+                &[],
+            )
+            .await
+            .expect("seed api_key");
+            let summary = serde_json::json!({
+                "id": "ul-ev-1",
+                "request_id": "req-ev-1",
+                "created_at": "2026-12-19T00:01:00.000Z",
+                "api_key_id": "k1",
+                "status": 400,
+                "upstream_status": 400,
+                "via": "refusal-guard",
+                "final_state": "refusal_guard",
+            })
+            .to_string();
+            let attempts = serde_json::json!([
+                { "request_id": "req-ev-1", "attempt_no": 1, "status": 400 }
+            ])
+            .to_string();
+            c.execute(
+                "INSERT INTO refusal_evidence_logs (request_id, summary_json, debug_json, attempts_json, created_at, updated_at)
+                 VALUES ('req-ev-1', $1, '{}', $2, '2026-12-19T00:01:00.000Z', '2026-12-19T00:01:00.000Z')",
+                &[&summary, &attempts],
+            )
+            .await
+            .expect("seed refusal evidence");
+        }
+
+        let view = Arc::new(UsageLogsView::new(store, None));
+        let mut fl = Filters::new();
+        fl.insert("request_id".into(), Value::String("req-ev-1".into()));
+        fl.insert("owner_user_id".into(), Value::String("owner-1".into()));
+
+        for concurrency in [4usize, 16usize] {
+            let mut set = tokio::task::JoinSet::new();
+            for _ in 0..concurrency {
+                let v = view.clone();
+                let fl_i = fl.clone();
+                set.spawn(async move { v.list_batch(&fl_i).await });
+            }
+            let mut ok_count = 0usize;
+            while let Some(joined) = set.join_next().await {
+                let page = joined
+                    .expect("task panic")
+                    .expect("list_batch must not deadlock or time out on nested pool borrow");
+                assert_eq!(page.rows.len(), 1);
+                assert_eq!(page.rows[0]["request_id"], "req-ev-1");
+                assert_eq!(page.attempts.len(), 1);
+                ok_count += 1;
+            }
+            assert_eq!(ok_count, concurrency);
+        }
+
+        // Wrong owner must still see 0 rows.
+        let mut wrong_fl = Filters::new();
+        wrong_fl.insert("request_id".into(), Value::String("req-ev-1".into()));
+        wrong_fl.insert("owner_user_id".into(), Value::String("other-owner".into()));
+        let wrong_page = view.list_batch(&wrong_fl).await.expect("wrong owner query");
+        assert!(wrong_page.rows.is_empty());
+
+        if let Ok(c) = admin.get().await {
+            let _ = c
+                .batch_execute(&format!(r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE"#))
+                .await;
         }
     }
 }

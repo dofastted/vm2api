@@ -124,6 +124,8 @@ struct Inner {
 #[derive(Default)]
 pub struct LiveLogs {
     inner: Mutex<Inner>,
+    /// The gateway's RAII guards own these entries until completion, even on long streams.
+    pub gateway_inflight: std::sync::OnceLock<Box<dyn Fn() -> Vec<Value> + Send + Sync>>,
 }
 
 fn n_or(v: Option<&Value>) -> Option<f64> {
@@ -426,10 +428,17 @@ impl LiveLogs {
 
     /// `listLiveAndRecent({ limit, includeRecent, now })` (unscoped, as every panel caller asks).
     pub fn list_live_and_recent(&self, limit: usize, include_recent: bool, now: i64) -> Vec<Value> {
-        let cap = limit.clamp(1, 500);
+        let cap = limit.max(1);
+        let mut by_id: IndexMap<String, Value> = IndexMap::new();
+        if let Some(snapshot) = self.gateway_inflight.get() {
+            for entry in snapshot() {
+                if let Some(id) = entry.get("request_id").and_then(Value::as_str) {
+                    by_id.insert(id.to_owned(), entry);
+                }
+            }
+        }
         let mut g = self.inner.lock();
         prune_inflight(&mut g, REQ_TTL_MS, now);
-        let mut by_id: IndexMap<String, Value> = IndexMap::new();
         for e in g.inflight.values() {
             let started = e.get("started_at").map(to_number).unwrap_or(0.0);
             if (now as f64) - started <= REQ_TTL_MS as f64 {
@@ -474,9 +483,13 @@ impl LiveLogs {
 
     /// `getInflightCount({ now })`.
     pub fn inflight_count(&self, now: i64) -> usize {
+        let gateway = self
+            .gateway_inflight
+            .get()
+            .map_or(0, |snapshot| snapshot().len());
         let mut g = self.inner.lock();
         prune_inflight(&mut g, REQ_TTL_MS, now);
-        g.inflight.len()
+        g.inflight.len() + gateway
     }
 
     /// `getActiveSessionCounts(keys)`.
@@ -684,15 +697,7 @@ pub fn normalize_live_raw_entry(e: &Value, now: i64) -> Value {
         .or_else(|| nn(e.get("ip")))
         .or_else(|| nn(e.get("client_ip")))
         .unwrap_or(Value::Null);
-    let session = nn(e.get("session_id"))
-        .or_else(|| {
-            if in_flight {
-                nn(e.get("session_key"))
-            } else {
-                None
-            }
-        })
-        .unwrap_or(Value::Null);
+    let session = json!(vm2_store::usage_logs_view::client_id(e));
     let mut base = e.as_object().cloned().unwrap_or_default();
     let id = e
         .get("id")
@@ -776,11 +781,29 @@ pub fn match_and_normalize(
     now: i64,
     owner_keys: &HashSet<String>,
 ) -> Option<Value> {
+    match_with_sessions(
+        raw,
+        fl,
+        muted_default,
+        now,
+        owner_keys,
+        &vm2_store::usage_logs_view::SessionFilter::from_filters(fl),
+    )
+}
+
+pub(crate) fn match_with_sessions(
+    raw: &Value,
+    fl: &Map<String, Value>,
+    muted_default: &[String],
+    now: i64,
+    owner_keys: &HashSet<String>,
+    sessions: &vm2_store::usage_logs_view::SessionFilter,
+) -> Option<Value> {
     if !raw.get("request_id").is_some_and(truthy) {
         return None;
     }
     let owner = fstr(fl, "owner_user_id");
-    if !entry_belongs_to_owner(raw, owner.as_deref(), owner_keys) {
+    if !entry_belongs_to_owner(raw, owner.as_deref(), owner_keys) || !sessions.matches(raw) {
         return None;
     }
     let in_flight = raw.get("in_flight") == Some(&Value::Bool(true));
@@ -803,31 +826,6 @@ pub fn match_and_normalize(
     }
     if let Some(a) = fstr(fl, "account_id") {
         if s_of(&row, "account_id") != a && s_of(&row, "final_account_id") != a {
-            return None;
-        }
-    }
-    let sess = fl
-        .get("session_id")
-        .filter(|v| !v.is_null())
-        .or(fl.get("session_key"))
-        .filter(|v| truthy(v));
-    if let Some(sv) = sess {
-        let raw_s = to_js_string(sv);
-        let mut ids = vec![raw_s.clone()];
-        ids.extend(raw_s.split(',').map(|x| js_trim(x).to_owned()));
-        let ids: Vec<String> = ids.into_iter().filter(|x| !x.is_empty()).collect();
-        let cands = [
-            row.get("outbound_session_id"),
-            row.get("session_id"),
-            raw.get("session_key"),
-        ];
-        if !cands.iter().any(|c| {
-            let s = c
-                .filter(|v| truthy(v))
-                .map(to_js_string)
-                .unwrap_or_default();
-            ids.contains(&s)
-        }) {
             return None;
         }
     }

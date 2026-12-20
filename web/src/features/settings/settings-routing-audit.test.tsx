@@ -490,6 +490,30 @@ describe('P2-06 & P2-07: QuotaTierPane exhaustion ordering and KIN_MAX_BODY ceil
     expect(html).toContain('KIN_MAX_BODY 上限（32 MiB）')
     expect(html).toContain('codex-kernel 在下次空闲请求时应用新上限')
   })
+
+  it.each([
+    [128, 128, true],
+    [128, undefined, true],
+    [128, 64, false],
+    [64, 128, false],
+  ] as const)(
+    'shows the CRAG SHM limit only above 64 MiB (setting %s, process %s)',
+    (configured, ceiling, visible) => {
+      const html = renderToStaticMarkup(
+        <QueryClientProvider client={new QueryClient()}>
+          <RequestSizePane
+            failover={{ max_request_mib: configured }}
+            maxBodyMib={ceiling}
+            onFailoverChange={() => {}}
+          />
+        </QueryClientProvider>
+      )
+      expect(html.includes('Claude CRAG 的 SHM 传输上限为 64 MiB')).toBe(
+        visible
+      )
+      if (visible) expect(html).toContain('128 MiB')
+    }
+  )
 })
 
 describe('P2-08: OpenaiPane catalog version validation and empty-on-blur fallback', () => {
@@ -863,6 +887,64 @@ describe('P1-04 & P2-10: RedactionPane empty policy, empty rule, and limit valid
 })
 
 describe('P2-13: LogsPane MiB labeling and retention/size validation', () => {
+  it('keeps the Debug character presets and environment fallback separate from MiB', () => {
+    const logging = { debug_body_chars: null, max_mb: 128 }
+    const html = renderToStaticMarkup(
+      <LogsPane
+        value={logging}
+        debugCharsFallback={75000}
+        onChange={() => {}}
+      />
+    )
+    expect(html).toContain('自动（75000）')
+    for (const preset of ['5 万', '10 万', '20 万', '50 万']) {
+      expect(html).toContain(preset)
+    }
+    expect(validateLoggingDraft(logging).blockingError).toBeNull()
+    expect(
+      computeSettingsBlockedReason(
+        { logging: { debug_body_chars: 500001 } },
+        new Set(['logging'])
+      )
+    ).toContain('单条 Debug 字符上限')
+    const draft = {
+      logging: { ...logging, debug_body_chars: 50000 },
+      debug_body_chars_fallback: 75000,
+    }
+    expect(buildRoutingSavePayload(draft, { logging }).body).toEqual({
+      logging: draft.logging,
+    })
+    const onChange = vi.fn()
+    const tree = LogsPane({ value: draft.logging, onChange })
+    type InputProps = {
+      id?: string
+      type?: string
+      children?: ReactNode
+      onChange?: (event: { currentTarget: { value: string } }) => void
+    }
+    function findInput(node: ReactNode): InputProps | undefined {
+      if (Array.isArray(node)) return node.map(findInput).find(Boolean)
+      if (!isValidElement<InputProps>(node)) return
+      if (node.props.id === 'logs-debug-body-chars') return node.props
+      return findInput(node.props.children)
+    }
+    const input = findInput(tree)
+    expect(input?.type).toBe('text')
+    input?.onChange?.({ currentTarget: { value: '1e' } })
+    const invalid = { logging: onChange.mock.calls[0][0] }
+    const { changedSections } = buildRoutingSavePayload(invalid, draft)
+    expect(computeSettingsBlockedReason(invalid, changedSections)).toContain(
+      '单条 Debug 字符上限'
+    )
+    expect(
+      renderToStaticMarkup(
+        <LogsPane value={invalid.logging} onChange={onChange} />
+      )
+    ).toContain('id="logs-chars-error"')
+    input?.onChange?.({ currentTarget: { value: '' } })
+    expect(onChange).toHaveBeenLastCalledWith(logging)
+  })
+
   it('validates retain_days, debug_retain_days <= retain_days, and max_mb <= 102400', () => {
     expect(
       validateLoggingDraft({
@@ -1676,7 +1758,7 @@ describe('3-pool scheduling strategies (balanced | fill | cache_first) & live ma
     expect(html).toContain('可用 2（含受限 1）')
   })
 
-  it('wires all four LogsPane SettingRow labels to their SelectTrigger and BoundedLogIntInput controls', () => {
+  it('wires all LogsPane SettingRow labels to their controls', () => {
     const html = renderToStaticMarkup(
       <LogsPane
         value={{
@@ -1695,6 +1777,7 @@ describe('3-pool scheduling strategies (balanced | fill | cache_first) & live ma
       '记录模式',
       '保留天数',
       'Debug 保留天数',
+      '单条 Debug 字符上限',
       'Debug 载荷上限 (MiB)',
     ])
     for (const [, targetId] of labels) {

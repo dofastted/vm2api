@@ -7,6 +7,7 @@ use gateway_ir::{
     CanonicalStreamError, FlatMedia, FlatRole, FlatStopReason, FlatStreamEvent, FlatUsage,
     MediaKind, MediaSource, SealedBlob, VendorProto,
 };
+use gateway_proto::wire::ResponseIds;
 use gateway_proto::wire::error_localize::is_context_length_exceeded_message;
 use gateway_proto::wire::openai_responses::{
     is_responses_video_item, record_codex_encrypted_content_owner,
@@ -56,6 +57,7 @@ struct ToolCallItemState {
 /// `tool_arguments_mismatch` guard, and `response.completed`/`incomplete`/`failed`).
 #[derive(Debug, Default)]
 pub struct ResponsesUpstreamEventDecoder {
+    ids: ResponseIds,
     pub(crate) response_tier: Option<CompactString>,
     origin_account_id: Option<CompactString>,
     message_started: bool,
@@ -122,11 +124,7 @@ impl ResponsesUpstreamEventDecoder {
         }
         self.message_started = true;
         out.push(FlatStreamEvent::MessageStart {
-            message_id: if self.message_id.is_empty() {
-                "resp_codex".to_owned()
-            } else {
-                self.message_id.clone()
-            },
+            message_id: self.ids.resolve(&self.message_id, "resp_", 0),
             model: self.model.clone(),
             role: FlatRole::Assistant,
         });
@@ -239,7 +237,9 @@ impl ResponsesUpstreamEventDecoder {
         if slot.output_index.is_none() {
             slot.output_index = output_index;
         }
-        if let Some(cid) = call_id.filter(|s| !s.is_empty()) {
+        if !slot.started_on_stream
+            && let Some(cid) = call_id.filter(|s| !s.trim().is_empty())
+        {
             slot.call_id = cid.to_owned();
         }
         if let Some(ns) = namespace.map(str::trim).filter(|s| !s.is_empty()) {
@@ -282,7 +282,7 @@ impl ResponsesUpstreamEventDecoder {
         }
         slot.started_on_stream = true;
         if slot.call_id.is_empty() {
-            slot.call_id = format!("call_{}", slot.slot_seq + 1);
+            slot.call_id = self.ids.synth("call_", slot.slot_seq);
         }
         out.push(FlatStreamEvent::ToolCallStart {
             index: slot.flat_index,
@@ -589,8 +589,7 @@ impl ResponsesUpstreamEventDecoder {
                 let call_id = item
                     .get("call_id")
                     .and_then(Value::as_str)
-                    .or(item_id)
-                    .filter(|s| !s.is_empty());
+                    .filter(|s| !s.trim().is_empty());
                 let raw_name = item
                     .get("name")
                     .and_then(Value::as_str)
