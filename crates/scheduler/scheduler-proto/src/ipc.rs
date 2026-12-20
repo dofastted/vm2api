@@ -859,6 +859,12 @@ pub struct DrainResponse {
     pub credential_health_upserts: Vec<PersistedCredentialHealthDto>,
     #[serde(default)]
     pub credential_health_deletes: Vec<CredentialHealthDeleteKeyDto>,
+    /// Ring revisions in upserts-then-deletes order, before grant aliases
+    /// collapse onto the same database key. Legacy batches omit these.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub penalty_revisions: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credential_health_revisions: Vec<u64>,
     pub remaining: usize,
 }
 

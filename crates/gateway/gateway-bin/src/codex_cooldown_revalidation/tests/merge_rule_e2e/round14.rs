@@ -126,3 +126,181 @@ async fn review4725_late() {
         late(&pg, after, replace).await;
     }
 }
+
+async fn check_probe(engine: &SchedulerEngine, scopes: usize) {
+    let node = live_node(engine);
+    assert!(!node.permanent_unschedulable && node.schedulable);
+    assert_eq!(node.active_model_cooldowns, scopes);
+    assert!(round13::can_acquire(engine).await && live_node(engine).probe_in_flight);
+    assert!(!round13::can_acquire(engine).await);
+}
+
+pub(super) async fn mixed(pg: &vm2_store::Store, delete: bool) {
+    use scheduler_proto::{ErrorClass, FailureReport, ReleaseOutcome, UnrestRequest};
+    let t = CLOCK_T0;
+    let store = persistence(pg).await;
+    let (root, _files) = temp_vm_store("fake-mixed-scopes");
+    let x = versioned("", 1);
+    let a = versioned("fake-a", 1);
+    write_vm(&root, &x);
+    replace(pg, &x).await;
+    let (engine, clock) = boot_standby(&x, None, t);
+    let first = acquire(&engine).await;
+    if delete {
+        revoke(first, Some("oauth_revoked"));
+        settle(&engine, &store).await;
+        assert_eq!(store.load_active_node_penalties(t).await.unwrap().len(), 1);
+        assert_eq!(
+            store.load_credential_health_states(t).await.unwrap().len(),
+            1
+        );
+        clock.set(t + 1);
+        assert!(
+            engine
+                .unrest_for_grant(
+                    UnrestRequest {
+                        node_key: NODE_KEY.into(),
+                        model_scope: None,
+                        permanent_only: false,
+                        clear_ban: true,
+                        credential_replaced: false,
+                    },
+                    &quota_grant(&x)
+                )
+                .ok
+        );
+    } else {
+        round12::exhaust(first, ErrorClass::QuotaExhausted, true);
+    }
+    clock.set(t + 1);
+    bind(pg, &a).await;
+    write_vm(&root, &a);
+    let sync_at = t + 1 + u64::from(delete);
+    clock.set(sync_at);
+    sync(&engine, &a, sync_at);
+    clock.set(sync_at + 1);
+    let model = if delete { "gpt-5" } else { "gpt-4o" };
+    let id = if delete { "fake-later" } else { "fake-second" };
+    let req = serde_json::from_value(json!({
+        "request_id":id, "origin_pool_id":"__virtual_codex__",
+        "api_key_scope":{"api_key_id":"fake-key","allowed_pool_ids":["__virtual_codex__"]},
+        "model":model, "session_id":id, "skip_session_gate":true
+    }))
+    .unwrap();
+    let lease = engine.acquire(req).await.unwrap();
+    gateway_upstream::lease_guard::LeaseGuard::with_node(
+        engine.clone(),
+        lease.lease_id,
+        lease.selected_node.node_key,
+    )
+    .release_failure(
+        ReleaseOutcome::Error,
+        FailureReport {
+            http_status: 429,
+            error_class: ErrorClass::QuotaExhausted,
+            retry_after_sec: Some(3600),
+            cooldown_scope: Some(model.into()),
+            quota_exhausted_confirmed: Some(true),
+            ..Default::default()
+        },
+        None,
+    );
+    settle(&engine, &store).await;
+    let disk = read_vm(&root, "vm-test");
+    std::fs::remove_dir_all(root).unwrap();
+    assert_eq!(disk, a);
+    let scopes = if delete { 1 } else { 2 };
+    check_probe(&engine, scopes).await;
+    let now = sync_at + 2;
+    let p = store.load_active_node_penalties(now).await.unwrap();
+    let h = store.load_credential_health_states(now).await.unwrap();
+    assert_eq!((p.len(), h.len()), (scopes, scopes));
+    assert!(
+        p.iter()
+            .all(|row| row.codex_grant == quota_grant(&a) && row.model_scope != "*")
+    );
+    assert!(h.iter().all(|row| row.codex_grant == quota_grant(&a)));
+    let cold = boot_standby(&disk, None, now).0;
+    cold.hydrate_persisted_state(&[], &p, &[]);
+    cold.hydrate_credential_health_states(&h);
+    control_plane_tick(&cold, &disk, None);
+    check_probe(&cold, scopes).await;
+    reset_fixture(pg).await;
+}
+
+#[tokio::test]
+#[ignore = "isolated PG18"]
+async fn review4725_mixed_write() {
+    let _guard = PG_SLOT.lock().await;
+    mixed(&fresh_database(CLOCK_T0 + 3).await.unwrap(), false).await;
+}
+
+#[tokio::test]
+#[ignore = "isolated PG18"]
+async fn review4725_mixed_delete() {
+    let _guard = PG_SLOT.lock().await;
+    mixed(&fresh_database(CLOCK_T0 + 4).await.unwrap(), true).await;
+}
+
+#[tokio::test]
+#[ignore = "isolated PG18"]
+async fn review4725_same_scope_order() {
+    let _guard = PG_SLOT.lock().await;
+    let t = CLOCK_T0;
+    let pg = fresh_database(t + 3).await.unwrap();
+    for delete_last in [false, true] {
+        let store = persistence(&pg).await;
+        let x = versioned("", 1);
+        let a = versioned("fake-a", 1);
+        replace(&pg, &x).await;
+        let (engine, clock) = boot_standby(&x, None, t);
+        revoke(acquire(&engine).await, Some("oauth_revoked"));
+        if !delete_last {
+            settle(&engine, &store).await;
+        }
+        let clear = |vm| {
+            assert!(
+                engine
+                    .unrest_for_grant(
+                        scheduler_proto::UnrestRequest {
+                            node_key: NODE_KEY.into(),
+                            model_scope: None,
+                            permanent_only: false,
+                            clear_ban: true,
+                            credential_replaced: false,
+                        },
+                        &quota_grant(vm)
+                    )
+                    .ok
+            );
+        };
+        if !delete_last {
+            clear(&x);
+        }
+        bind(&pg, &a).await;
+        clock.set(t + 1);
+        sync(&engine, &a, t + 1);
+        if delete_last {
+            clear(&a);
+        } else {
+            let request = serde_json::from_value(json!({
+                "request_id":"fake-revoke-again", "origin_pool_id":"__virtual_codex__",
+                "api_key_scope":{"api_key_id":"fake-key","allowed_pool_ids":["__virtual_codex__"]},
+                "model":"gpt-5", "session_id":"fake-revoke-again", "skip_session_gate":true
+            }))
+            .unwrap();
+            let lease = engine.acquire(request).await.unwrap();
+            revoke(
+                gateway_upstream::lease_guard::LeaseGuard::with_node(
+                    engine.clone(),
+                    lease.lease_id,
+                    lease.selected_node.node_key,
+                ),
+                Some("oauth_revoked"),
+            );
+        }
+        settle(&engine, &store).await;
+        restore(&store, &a, t + 3, !delete_last, !delete_last).await;
+        reset_fixture(&pg).await;
+    }
+}
