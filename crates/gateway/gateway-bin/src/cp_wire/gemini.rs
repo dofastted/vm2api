@@ -2357,6 +2357,259 @@ mod tests {
         );
     }
 
+    /// R25 P2-2: `last_copy` only moves forward. A reader that copied the pool, then lost the
+    /// CPU while a write and a newer read landed, cannot bring the older rows back when it resumes.
+    #[tokio::test]
+    async fn r25_p2_2_a_preempted_stale_reader_cannot_overwrite_a_newer_pool_copy() {
+        let rows: Vec<JsObject> = (0..3)
+            .map(|i| {
+                make_proxy_row(
+                    &format!("px-{i}"),
+                    "socks5",
+                    "198.51.100.7",
+                    1_000.0 + i as f64,
+                    None,
+                    None,
+                    None,
+                    false,
+                    false,
+                    None,
+                    &[],
+                )
+            })
+            .collect();
+        let (svc, _pers) = make_proxy_service(rows);
+        // The stale reader copies under `ctl`, then is preempted before publishing.
+        let stale = {
+            let ctl = svc.ctl.lock().await;
+            svc.copy_locked(&ctl)
+        };
+        assert_eq!(stale.rows.len(), 3);
+        // Meanwhile a write removes a row and a newer reader publishes its copy.
+        svc.ctl.lock().await.pool.remove("px-0").expect("remove");
+        let newer = svc.pool_copy(Duration::from_millis(500)).await;
+        assert_eq!(newer.rows.len(), 2);
+        // The stale reader resumes: its older copy is refused.
+        assert!(
+            !svc.publish_copy(stale),
+            "an older copy must not replace a newer one"
+        );
+        // A contended read answers the newer copy.
+        let held = svc.ctl.lock().await;
+        let fallback = svc.pool_copy(Duration::from_millis(20)).await;
+        drop(held);
+        assert!(Arc::ptr_eq(&fallback, &newer));
+        assert_eq!(fallback.rows.len(), 2);
+    }
+
+    /// R25 P1-4: the read-only viewer roles' `/api/panel/gemini` sanitization builds its proxy
+    /// map from a bounded pool copy, off `ProxyService.ctl`: with `ctl` held by a slow save, both
+    /// roles are answered promptly, with the same pool scope and redaction as on a free lock.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn r25_p1_4_viewer_gemini_reads_do_not_queue_on_a_held_pool_lock() {
+        use tower::ServiceExt as _;
+        use vm2_panel::routes::spec::Method as RouteMethod;
+        use vm2_panel::store::{MemorySessions, MemorySettings, MemoryUsers, PanelUserRecord};
+
+        const VIEW_KEYS: &[&str] = &[
+            "id",
+            "host",
+            "port",
+            "label",
+            "scheme",
+            "status",
+            "enabled",
+            "blocked_reason",
+            "latency_ms",
+            "last_probe_at",
+            "geo",
+        ];
+        let rows = vec![
+            make_proxy_row(
+                "px-1",
+                "socks5",
+                "198.51.100.7",
+                1080.0,
+                Some("proxy-user-1"),
+                Some("proxy-secret-1"),
+                Some("lbl-1"),
+                false,
+                false,
+                None,
+                &[],
+            ),
+            make_proxy_row(
+                "px-2",
+                "http",
+                "198.51.100.8",
+                3128.0,
+                Some("proxy-user-2"),
+                Some("proxy-secret-2"),
+                Some("lbl-2"),
+                false,
+                false,
+                None,
+                &[],
+            ),
+        ];
+        let (svc, _pers) = make_proxy_service(rows);
+        let pg = gateway_store::build_pg_pool("postgres://127.0.0.1:1/unused", 1).expect("pool");
+        let store = vm2_store::Store::new(
+            vm2_store::pool::Db::from_pool(pg),
+            Arc::new(vm2_store::time::SystemClock),
+            vm2_store::config::CacheConfig {
+                disabled: true,
+                ..vm2_store::config::CacheConfig::from_env()
+            },
+            vm2_store::secure::SecretBox::new(None),
+        );
+        let users = Arc::new(MemoryUsers::new());
+        for (id, name, role) in [
+            ("u-gv", "gv-user", "gemini_viewer"),
+            ("u-pv", "pv-user", "pool_viewer"),
+        ] {
+            users.upsert(PanelUserRecord {
+                id: id.into(),
+                username: name.into(),
+                password_hash: String::new(),
+                role: role.into(),
+                enabled: true,
+                vm_create_quota: 0.0,
+            });
+        }
+        let state = vm2_panel::state::PanelStateBuilder::new(
+            vm2_panel::config::PanelConfig::default(),
+            Arc::new(MemorySettings::default()),
+            users,
+            Arc::new(MemorySessions::default()),
+        )
+        .p7(Arc::new(vm2_panel::p7::P7Deps {
+            store,
+            slots: Arc::new(vm2_panel::p7::NoSlotViews),
+            gemini: Arc::new(vm2_panel::p7::NoGemini),
+            scheduler: Arc::new(vm2_panel::p7::NoSchedulerHooks),
+            routing: Arc::new(vm2_panel::p7::DefaultRouting),
+            proxies: Some(svc.clone()),
+            cluster: None,
+            cluster_cache: Arc::new(vm2_panel::handlers::cluster::ClusterCache::default()),
+        }))
+        .build();
+        // The pool viewer's scope: only `g-1` (one key's recent slots).
+        assert!(state.pool_share.try_commit_scope(
+            state.pool_share.current_scope_epoch(),
+            state.now(),
+            vm2_panel::pool_share::PoolViewerScope {
+                keys: vec!["k-pool".into()],
+                vm_ids: std::collections::HashSet::from(["gemini:g-1".to_owned()]),
+            },
+        ));
+        async fn inventory() -> axum::Json<Value> {
+            axum::Json(json!({
+                "ok": true,
+                "environments": [
+                    { "id": "g-1", "name": "one", "proxy_id": "px-1", "auth_state": "authorized" },
+                    { "id": "g-2", "name": "two", "proxy_id": "px-2", "auth_state": "authorized" },
+                ],
+            }))
+        }
+        let app = vm2_panel::app::panel_app_with(
+            state.clone(),
+            vec![(
+                RouteMethod::Get,
+                "/api/panel/gemini",
+                axum::routing::get(inventory),
+            )],
+            |r| r,
+        );
+        let mut tokens = Vec::new();
+        for (name, role) in [("gv-user", "gemini_viewer"), ("pv-user", "pool_viewer")] {
+            let t = state
+                .sessions
+                .create(
+                    name,
+                    None,
+                    vm2_panel::session::NewSession {
+                        role: Some(role.into()),
+                        ..Default::default()
+                    },
+                    state.now(),
+                )
+                .await;
+            tokens.push(t);
+        }
+        let read = |token: String| {
+            let app = app.clone();
+            async move {
+                let req = axum::http::Request::builder()
+                    .method("GET")
+                    .uri("/api/panel/gemini")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+                let resp = app.oneshot(req).await.unwrap();
+                let status = resp.status();
+                let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+                (status, String::from_utf8_lossy(&bytes).into_owned())
+            }
+        };
+        let check = |gv: &(axum::http::StatusCode, String),
+                     pv: &(axum::http::StatusCode, String)| {
+            assert_eq!(gv.0, axum::http::StatusCode::OK, "{}", gv.1);
+            assert_eq!(pv.0, axum::http::StatusCode::OK, "{}", pv.1);
+            for body in [&gv.1, &pv.1] {
+                for secret in [
+                    "proxy-secret-1",
+                    "proxy-secret-2",
+                    "proxy-user-1",
+                    "proxy-user-2",
+                ] {
+                    assert!(!body.contains(secret), "{secret} leaked: {body}");
+                }
+            }
+            let gv_json: Value = serde_json::from_str(&gv.1).unwrap();
+            let envs = gv_json["environments"].as_array().expect("environments");
+            assert_eq!(envs.len(), 2);
+            let pview = envs[0]["proxy_view"].as_object().expect("proxy_view");
+            assert_eq!(pview["host"], json!("198.51.100.7"), "{gv_json}");
+            for k in pview.keys() {
+                assert!(VIEW_KEYS.contains(&k.as_str()), "unexpected proxy key {k}");
+            }
+            let pv_json: Value = serde_json::from_str(&pv.1).unwrap();
+            let envs = pv_json["environments"].as_array().expect("environments");
+            assert_eq!(envs.len(), 1, "pool scope: {pv_json}");
+            assert_eq!(envs[0]["id"], json!("g-1"));
+            let slim = envs[0]["proxy_view"].as_object().expect("slim proxy_view");
+            assert!(
+                !slim.contains_key("host") && !slim.contains_key("port"),
+                "{pv_json}"
+            );
+        };
+
+        let free = (read(tokens[0].clone()).await, read(tokens[1].clone()).await);
+        check(&free.0, &free.1);
+
+        // A prober / exit write holds `ctl` across a slow PostgreSQL save.
+        let held = svc.ctl.lock().await;
+        let started = std::time::Instant::now();
+        let busy = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(read(tokens[0].clone()), read(tokens[1].clone()))
+        })
+        .await
+        .expect("viewer reads queued behind the held pool lock");
+        let busy_ms = started.elapsed().as_millis();
+        drop(held);
+        check(&busy.0, &busy.1);
+        assert_eq!(
+            busy.0.1, free.0.1,
+            "gemini_viewer: same answer from the last copy"
+        );
+        assert_eq!(
+            busy.1.1, free.1.1,
+            "pool_viewer: same answer from the last copy"
+        );
+        eprintln!("BENCH viewer /api/panel/gemini with ctl held: {busy_ms}ms");
+    }
+
     struct EmptySlotData;
     #[async_trait]
     impl vm2_panel::handlers::slots::SlotDataSource for EmptySlotData {
