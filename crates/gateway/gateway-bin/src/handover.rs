@@ -169,11 +169,21 @@ pub async fn drain_and_persist_scheduler_state(
     store: Option<&SchedulerPersistenceStore>,
     context: &str,
 ) -> usize {
+    flush_scheduler_deltas(engine, store, context).await.0
+}
+
+// A zero write count can mean a concurrent flusher already committed the
+// mutation. Panel callers need to distinguish this from a failed batch.
+pub(crate) async fn flush_scheduler_deltas(
+    engine: &SchedulerEngine,
+    store: Option<&SchedulerPersistenceStore>,
+    context: &str,
+) -> (usize, bool) {
     const MAX_BATCHES_PER_PASS: usize = 64;
     const MAX_ITEMS_PER_BATCH: usize = 512;
 
     if engine.health().role == Role::Standby {
-        return 0;
+        return (0, false);
     }
 
     let mut total_persisted = 0usize;
@@ -189,7 +199,7 @@ pub async fn drain_and_persist_scheduler_state(
 
         let batch_items = batch_items(&drained);
         if batch_items == 0 {
-            break;
+            return (total_persisted, true);
         }
 
         if let Some(st) = store {
@@ -249,11 +259,11 @@ pub async fn drain_and_persist_scheduler_state(
         }
 
         if drained.remaining == 0 {
-            break;
+            return (total_persisted, true);
         }
     }
 
-    total_persisted
+    (total_persisted, false)
 }
 
 #[repr(u8)]

@@ -2905,7 +2905,7 @@ impl WiredGatewayRuntime {
 
         // Best-effort startup hydration: always establish authoritative topology & `self.nodes`
         // BEFORE hydrating the 5 persisted scheduler tables (including `credential_health_states`)
-        // so credential locks, held seats, and daily reset timezones apply immediately on restart.
+        // so credential locks, routing hints, and daily reset timezones apply immediately on restart.
         let _ = refresh_price_catalog_from_db(&store.scheduler_store, &price_catalog).await;
         let _ = refresh_cluster_direct_links_from_db(&store.scheduler_store, &direct_dialer).await;
         let rust_topology_controller: Option<RustTopologyController> = if rust_topology_owner {

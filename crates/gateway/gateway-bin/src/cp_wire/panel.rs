@@ -850,11 +850,37 @@ impl vm2_panel::p7::GeminiInventory for HostGeminiInventory {
 }
 
 /// Scheduler side effects of pool writes.
-pub struct ResyncHooks(pub ResyncCallback);
+pub struct ResyncHooks {
+    pub on_resync: ResyncCallback,
+    pub engine: Arc<SchedulerEngine>,
+    pub store: Arc<gateway_store::SchedulerPersistenceStore>,
+}
 
+#[async_trait::async_trait]
 impl vm2_panel::p7::SchedulerHooks for ResyncHooks {
     fn config_changed(&self, reason: &str) {
-        (self.0)(reason);
+        (self.on_resync)(reason);
+    }
+
+    async fn delete_sticky(
+        &self,
+        query: scheduler_proto::StickyQuery,
+    ) -> Result<usize, &'static str> {
+        let health = self.engine.health();
+        if !health.bootstrapped || health.role != scheduler_proto::Role::Leader {
+            return Err("scheduler_unavailable");
+        }
+        let result = self.engine.delete_sticky(&query);
+        let (_, settled) = crate::handover::flush_scheduler_deltas(
+            &self.engine,
+            Some(&self.store),
+            "panel-sticky",
+        )
+        .await;
+        if !settled {
+            return Err("sticky_persistence_failed");
+        }
+        Ok(result.deleted)
     }
 }
 
@@ -1304,7 +1330,11 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
         store: i.store.clone(),
         slots: dir.clone(),
         gemini: Arc::new(HostGeminiInventory(gemini_inventory.clone())),
-        scheduler: Arc::new(ResyncHooks(i.on_resync.clone())),
+        scheduler: Arc::new(ResyncHooks {
+            on_resync: i.on_resync.clone(),
+            engine: i.engine.clone(),
+            store: i.gateway_store.scheduler_store.clone(),
+        }),
         routing: Arc::new(OutboundProfile {
             routing: i.live_routing.clone(),
             spec_registry: i.spec_registry.clone(),

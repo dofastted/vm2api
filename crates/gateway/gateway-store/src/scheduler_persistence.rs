@@ -1936,8 +1936,6 @@ impl SchedulerPersistenceStore {
             let members = members_by_pool.remove(&id).unwrap_or_default();
             let unbound_idle_first_window_seconds = resolve_db_pool_idle_first_window_seconds(
                 raw_idle_first,
-                main_pool,
-                provider_scope,
                 routing_strategies.idle_first_window_seconds,
             );
             let pool_id = PoolId::from(id.as_str());
@@ -2021,92 +2019,39 @@ impl SchedulerPersistenceStore {
             .cloned()
             .collect();
 
-        let make_virtual = |id: &str,
-                            name: &str,
-                            provider_scope: ProviderScope,
-                            intra_tier_strategy: IntraTierStrategy,
-                            prompt_mode: SystemPromptMode,
-                            idle_first_window: u64,
-                            machine_sticky_enabled: bool,
-                            session_ttl_seconds: u64,
-                            members: Vec<PoolMemberConfig>| PoolConfig {
-            id: PoolId::from(id),
-            slug: CompactString::from(id),
-            name: CompactString::from(name),
-            enabled: true,
-            exclusive_members: false,
-            provider_scope,
-            main_pool: MainPoolKind::from_provider_scope(provider_scope),
-            sort_order: 10_000,
-            intra_tier_strategy,
-            session_overflow_policy: SessionOverflowPolicy::SpillImmediately,
-            unbound_idle_first_window_seconds: idle_first_window,
-            system_prompt_mode: prompt_mode,
-            machine_sticky_enabled,
-            session_sticky_enabled: true,
-            session_ttl_seconds,
-            members,
-            ..Default::default()
-        };
-
-        let virtual_pools = [
-            make_virtual(
-                "__virtual_claude__",
-                "Virtual Legacy Claude",
-                ProviderScope::Anthropic,
-                routing_strategies.global,
-                SystemPromptMode::InheritGlobal,
-                routing_strategies.idle_first_window_seconds,
-                true,
-                86_400,
-                claude_members,
-            ),
-            make_virtual(
-                "__virtual_codex__",
-                "Virtual Legacy Codex",
-                ProviderScope::Openai,
-                routing_strategies.codex,
-                SystemPromptMode::Passthrough,
-                0,
-                true,
-                86_400,
-                codex_members,
-            ),
-            make_virtual(
-                "__virtual_gemini__",
-                "Virtual Legacy Gemini",
-                ProviderScope::Google,
-                routing_strategies.gemini,
-                SystemPromptMode::Passthrough,
-                routing_strategies.idle_first_window_seconds,
-                false,
-                1_800,
-                gemini_members,
-            ),
-            make_virtual(
-                "__virtual_api__",
-                "Virtual Legacy API",
-                ProviderScope::Api,
-                routing_strategies.global,
-                SystemPromptMode::InheritGlobal,
-                0,
-                true,
-                86_400,
-                api_members,
-            ),
-            make_virtual(
-                "__virtual_all__",
-                "Virtual Legacy All",
-                ProviderScope::Mixed,
-                routing_strategies.global,
-                SystemPromptMode::InheritGlobal,
-                routing_strategies.idle_first_window_seconds,
-                true,
-                86_400,
-                all_members,
-            ),
-        ];
-        for vp in virtual_pools {
+        // Use the same virtual pool policy during PG startup and control-plane refresh.
+        let virtual_pools = vm2_schedcfg::pools::VirtualCfg::from_routing(&routing_snap.raw)
+            .virtual_pools(vec![], vec![], vec![], vec![]);
+        for value in virtual_pools {
+            let settings: PoolConfig = serde_json::from_value(value)
+                .map_err(|e| StoreError::Database(format!("invalid virtual pool settings: {e}")))?;
+            let members = match settings.provider_scope {
+                ProviderScope::Anthropic => claude_members.clone(),
+                ProviderScope::Openai => codex_members.clone(),
+                ProviderScope::Google => gemini_members.clone(),
+                ProviderScope::Api => api_members.clone(),
+                ProviderScope::Mixed => all_members.clone(),
+            };
+            // PG warm-up has its own queue policy. Only share the seat settings.
+            let vp = PoolConfig {
+                id: settings.id,
+                slug: settings.slug,
+                name: settings.name,
+                enabled: true,
+                exclusive_members: false,
+                provider_scope: settings.provider_scope,
+                main_pool: MainPoolKind::from_provider_scope(settings.provider_scope),
+                sort_order: 10_000,
+                intra_tier_strategy: settings.intra_tier_strategy,
+                session_overflow_policy: SessionOverflowPolicy::SpillImmediately,
+                unbound_idle_first_window_seconds: settings.unbound_idle_first_window_seconds,
+                system_prompt_mode: settings.system_prompt_mode,
+                machine_sticky_enabled: settings.provider_scope != ProviderScope::Google,
+                session_sticky_enabled: settings.session_sticky_enabled,
+                session_ttl_seconds: settings.session_ttl_seconds,
+                members,
+                ..Default::default()
+            };
             if !pools_by_id.contains(vp.id.as_str()) {
                 pools_by_id.insert(vp.id.to_string());
                 pools.push(vp);
@@ -2309,22 +2254,11 @@ fn parse_intra_tier_strategy(raw: &str) -> IntraTierStrategy {
 
 fn resolve_db_pool_idle_first_window_seconds(
     raw_override: Option<i32>,
-    main_pool: Option<MainPoolKind>,
-    provider_scope: ProviderScope,
     global_idle_first_window_seconds: u64,
 ) -> u64 {
-    if let Some(secs) = raw_override {
-        return secs.clamp(0, 86_400) as u64;
-    }
-    if matches!(
-        main_pool,
-        Some(MainPoolKind::Anthropic | MainPoolKind::Google)
-    ) || provider_scope == ProviderScope::Mixed
-    {
-        global_idle_first_window_seconds
-    } else {
-        0
-    }
+    raw_override
+        .map(|secs| secs.clamp(0, 86_400) as u64)
+        .unwrap_or(global_idle_first_window_seconds)
 }
 
 fn parse_session_overflow_policy(raw: &str) -> SessionOverflowPolicy {
@@ -2773,51 +2707,17 @@ mod strategy_resolution_tests {
             IntraTierStrategy::Fill
         );
 
-        // Per-pool unbound_idle_first_window_seconds override (migration 029) & scope inheritance.
-        assert_eq!(
-            resolve_db_pool_idle_first_window_seconds(
-                Some(450),
-                Some(MainPoolKind::Openai),
-                ProviderScope::Openai,
-                120
-            ),
-            450
-        );
-        assert_eq!(
-            resolve_db_pool_idle_first_window_seconds(
-                Some(0),
-                Some(MainPoolKind::Anthropic),
-                ProviderScope::Anthropic,
-                120
-            ),
-            0
-        );
-        assert_eq!(
-            resolve_db_pool_idle_first_window_seconds(
-                Some(999_999),
-                Some(MainPoolKind::Google),
-                ProviderScope::Google,
-                120
-            ),
-            86_400
-        );
-        assert_eq!(
-            resolve_db_pool_idle_first_window_seconds(
-                None,
-                Some(MainPoolKind::Anthropic),
-                ProviderScope::Anthropic,
-                120
-            ),
-            120
-        );
-        assert_eq!(
-            resolve_db_pool_idle_first_window_seconds(
-                None,
-                Some(MainPoolKind::Openai),
-                ProviderScope::Openai,
-                120
-            ),
-            0
-        );
+        // Every provider inherits the global window unless explicitly overridden.
+        for (value, expected) in [
+            (Some(450), 450),
+            (Some(0), 0),
+            (Some(999_999), 86_400),
+            (None, 120),
+        ] {
+            assert_eq!(
+                resolve_db_pool_idle_first_window_seconds(value, 120),
+                expected
+            );
+        }
     }
 }

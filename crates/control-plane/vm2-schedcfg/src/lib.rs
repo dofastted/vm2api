@@ -227,10 +227,6 @@ pub fn codex_summary_overlay(summary: &mut Value, raw: &Value, routing: &Value) 
     m.insert("max_sessions_override".into(), json!(sess_override));
     m.insert("session_slots".into(), Value::Null);
     m.insert("session_slots_override".into(), json!(false));
-    m.insert("max_primary_sessions".into(), Value::Null);
-    m.insert("max_primary_sessions_override".into(), json!(false));
-    m.insert("max_subagents_per_session".into(), Value::Null);
-    m.insert("max_subagents_per_session_override".into(), json!(false));
     m.insert(
         "quota_override".into(),
         vm2_sched_helpers::panel::slots::summary::codex_window_override(raw).unwrap_or(Value::Null),
