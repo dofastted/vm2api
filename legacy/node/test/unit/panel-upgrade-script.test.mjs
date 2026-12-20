@@ -21,8 +21,12 @@ const recorded = [...args, '--compose-file-env', process.env.COMPOSE_FILE || '']
 if (process.env.DOCKER_DEFAULT_PLATFORM) {
   recorded.push('--docker-default-platform', process.env.DOCKER_DEFAULT_PLATFORM)
 }
+if (args[0] === 'compose' && args.includes('pull')) {
+  recorded.push('--pull-tag', process.env.VM2API_IMAGE_TAG || '')
+}
 fs.appendFileSync(process.env.TEST_LOG, JSON.stringify(recorded) + '\n')
 if (args[0] === 'compose') {
+  if (args.includes('pull') && process.env.FAIL_PULL === '1') process.exit(1)
   if (args.includes('build') && process.env.STAGE_DURING_BUILD === '1') {
     fs.writeFileSync('docker-compose.build.yml', 'old compose\n')
     const r = spawnSync('git', ['add', 'docker-compose.build.yml'])
@@ -464,6 +468,18 @@ test('image upgrade pulls the pinned ARM64 release and records VERSION only afte
   ])
 })
 
+test('failed image pull leaves the installed tag and operator .env intact', async () => {
+  for (const arch of ['arm64', 'amd64']) {
+    const result = await runUpgrade({ source: false, arch, env: { FAIL_PULL: '1' }, dotEnvExtra: 'OTHER=keep\n' })
+    const pull = result.calls.find((args) => args.includes('pull'))
+    assert.equal(result.code, 1)
+    assert.equal(result.env, 'VM2API_ADMIN_PASSWORD=keep-me\nVM2API_IMAGE_TAG=v1.2.6\nOTHER=keep\n')
+    assert.equal(result.version, '1.2.6\n')
+    assert.equal(pull.at(-1), arch === 'arm64' ? 'v1.2.7-arm64' : 'v1.2.7')
+    assert.ok(!result.calls.some((args) => args.includes('up')))
+  }
+})
+
 test('image upgrade preserves an existing CRAG machine ID mount and stops on unreadable Compose config', async () => {
   const existing = await runUpgrade({ source: false, env: { HAS_CRAG_BIND: '1' } })
   assert.equal(existing.code, 0, existing.stderr)
@@ -471,6 +487,7 @@ test('image upgrade preserves an existing CRAG machine ID mount and stops on unr
 
   const unreadable = await runUpgrade({ source: false, env: { FAIL_CONFIG: '1' } })
   assert.equal(unreadable.code, 1)
+  assert.match(unreadable.env, /^VM2API_IMAGE_TAG=v1\.2\.6$/m)
   assert.ok(!unreadable.calls.some((args) => args.includes('up')))
   assert.deepEqual(unreadable.cragOverlays, [])
 })
