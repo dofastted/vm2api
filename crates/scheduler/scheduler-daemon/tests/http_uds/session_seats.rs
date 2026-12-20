@@ -210,6 +210,34 @@ fn acquire(codex: bool, pool: &str, child: bool) -> AcquireRequest {
 }
 
 #[tokio::test]
+async fn zero_window_drain_revokes_idle_start_on_cold_start_and_sync() {
+    let mut corrections = Vec::new();
+    for codex in [false, true] {
+        let mut snap = snapshot(codex, 1);
+        let hot = Scheduler::start().await;
+        let rows = hot.idle_parent(codex, &snap).await;
+        let cold = Scheduler::start().await;
+        snap.config_version = 2;
+        snap.pools[0].unbound_idle_first_window_seconds = 0;
+        cold.bootstrap(&snap, rows).await;
+        hot.sync(&snap).await;
+        snap.config_version = 3;
+        snap.pools[0].unbound_idle_first_window_seconds = 30;
+        for daemon in [&cold, &hot] {
+            assert_eq!(counts(&daemon.live().await.nodes[0]), [0; 4]);
+            let batch = daemon.call("persistence/drain", json!({})).await;
+            assert_eq!(batch["sticky_upserts"].as_array().unwrap().len(), 1);
+            let row: StickyBindingDto =
+                serde_json::from_value(batch["sticky_upserts"][0].clone()).unwrap();
+            corrections.push((row.idle_since_ms, row.held_until_ms));
+            daemon.sync(&snap).await;
+            assert_eq!(counts(&daemon.live().await.nodes[0]), [0; 4]);
+        }
+    }
+    assert_eq!(corrections, [(Some(0), None); 4]);
+}
+
+#[tokio::test]
 async fn repeated_bootstrap_matches_cold_start_and_sync() {
     let mut failures = Vec::new();
     for codex in [false, true] {

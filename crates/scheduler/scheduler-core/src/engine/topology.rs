@@ -23,6 +23,19 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+// A zero window revokes the idle start, even when a racing release sampled a
+// later timestamp than config sync. Widening must never extend an existing seat.
+fn bounded_idle_deadline(
+    pool: Option<&PoolConfig>,
+    sticky: bool,
+    start: u64,
+    current: u64,
+) -> Option<u64> {
+    let pool = pool.filter(|pool| !sticky || pool.session_sticky_enabled)?;
+    let window = pool.idle_window_ms();
+    (window > 0 && current > start).then(|| current.min(start.saturating_add(window)))
+}
+
 #[derive(Clone, Debug, Default)]
 struct ExternalNodeOverlay {
     nodes: Vec<BackendNodeConfig>,
@@ -726,24 +739,22 @@ impl SchedulerEngine {
                     );
                     let serving = binding.stand_in_node.as_ref().unwrap_or(&binding.node_key);
                     let idle_since = binding.idle_since_ms.unwrap_or(stick.last_seen_ms);
-                    let hold_ms = self
-                        .config
-                        .load()
-                        .get_pool(&binding.pool_id)
-                        .filter(|p| p.session_sticky_enabled)
-                        .map(PoolConfig::idle_window_ms)
-                        .unwrap_or(0)
-                        .min(stick.expires_at_ms.saturating_sub(idle_since))
-                        .min(
-                            binding
-                                .held_until_ms
-                                .unwrap_or(u64::MAX)
-                                .saturating_sub(idle_since),
-                        );
+                    let config = self.config.load();
+                    let pool = config.get_pool(&binding.pool_id);
+                    let deadline = bounded_idle_deadline(
+                        pool,
+                        true,
+                        idle_since,
+                        stick
+                            .expires_at_ms
+                            .min(binding.held_until_ms.unwrap_or(u64::MAX)),
+                    );
                     // A narrower window at bootstrap must survive a later restart too.
-                    let deadline = idle_since.saturating_add(hold_ms);
-                    if binding.held_until_ms.is_some_and(|old| deadline < old) {
-                        stick.held_until_ms = Some(deadline);
+                    if binding.held_until_ms.is_some() && deadline != binding.held_until_ms {
+                        if deadline.is_none() {
+                            stick.idle_since_ms = Some(0);
+                        }
+                        stick.held_until_ms = deadline;
                         self.delta_ring.record_sticky_upsert(stick.to_dto(&key));
                     }
                     // Legacy rows cannot establish caller ownership or distinguish children.
@@ -751,24 +762,20 @@ impl SchedulerEngine {
                     if !binding.api_key_id.is_empty()
                         && binding.is_primary
                         && (!binding.stood_in || binding.stand_in_node.is_some())
-                        && self
-                            .config
-                            .load()
-                            .get_pool(&binding.pool_id)
-                            .is_some_and(|pool| {
-                                pool.members
-                                    .iter()
-                                    .any(|member| member.enabled && member.node_key == *serving)
-                            })
+                        && pool.is_some_and(|pool| {
+                            pool.members
+                                .iter()
+                                .any(|member| member.enabled && member.node_key == *serving)
+                        })
                         && idle_since > 0
-                        && idle_since.saturating_add(hold_ms) > now
+                        && let Some(deadline) = deadline.filter(|end| *end > now)
                     {
                         self.record_node_held_seat(
                             serving,
                             key.clone(),
                             binding.is_primary,
                             idle_since,
-                            hold_ms,
+                            deadline - idle_since,
                         );
                     }
                     if !key.api_key_id.is_empty() {
@@ -928,18 +935,16 @@ impl SchedulerEngine {
             let trim = |key: &ScopedSessionKey,
                         seat: &mut crate::node_state::HeldSeatEntry,
                         sticky: bool| {
-                let Some(pool) = config.get_pool(&key.pool_id) else {
+                let Some(deadline) = bounded_idle_deadline(
+                    config.get_pool(&key.pool_id),
+                    sticky,
+                    seat.last_seen_ms,
+                    seat.held_until_ms,
+                ) else {
                     return false;
                 };
-                // A turn can finish after sync sampled `now` but before publication.
-                let window = pool.idle_window_ms();
-                if window == 0 || (sticky && !pool.session_sticky_enabled) {
-                    return false;
-                }
-                seat.held_until_ms = seat
-                    .held_until_ms
-                    .min(seat.last_seen_ms.saturating_add(window));
-                seat.held_until_ms > now
+                seat.held_until_ms = deadline;
+                deadline > now
             };
             st.held_seats.retain(|key, seat| {
                 let previous = seat.held_until_ms;
