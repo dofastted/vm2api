@@ -21,6 +21,7 @@ pub(super) async fn lease_guard_drop_releases_lease_automatically() {
             protocol: CompactString::const_new("anthropic.messages"),
             machine_id: None,
             session_id: CompactString::const_new("sess-1"),
+            raw_session_id: None,
             legacy_session_id: None,
             session_id_source: None,
             parent_session_id: None,

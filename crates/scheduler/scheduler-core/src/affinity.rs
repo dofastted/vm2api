@@ -13,6 +13,11 @@ use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 pub struct SessionStick {
+    pub is_primary: bool,
+    pub raw_session_id: Option<CompactString>,
+    pub root_session_id: Option<CompactString>,
+    pub idle_since_ms: Option<u64>,
+    pub held_until_ms: Option<u64>,
     pub pinned_node: NodeKey,
     pub node_type: NodeType,
     pub node_id: CompactString,
@@ -23,14 +28,33 @@ pub struct SessionStick {
     pub expires_at_ms: u64,
     pub hits: u64,
     pub generation: u64,
-    /// Stand-in node remembered across turns while `keep_pin_on_model_gate`
-    /// keeps the session's home pin untouched.
+    /// Current serving VM when it differs from the home pin.
     pub stand_in_node: Option<NodeKey>,
+    /// Routing preference on a later model gate. Never owns a seat.
+    pub model_gate_hint: Option<NodeKey>,
 }
 
 impl SessionStick {
+    // Commit and release can share a clock tick. Only advance the ordering
+    // stamp, leaving idle start, expiry and the configured window on wall time.
+    pub(crate) fn advance_activity(&mut self, now: u64) {
+        self.last_seen_ms = now.max(self.last_seen_ms.saturating_add(1));
+    }
+
     pub fn to_dto(&self, key: &ScopedSessionKey) -> StickyBindingDto {
+        // The first machine spill pins the session on the serving VM. Make
+        // that VM explicit for readers that cannot infer it from stood_in.
+        let stand_in_node = self.stand_in_node.clone().or_else(|| {
+            (self.stood_in && !key.api_key_id.is_empty()).then(|| self.pinned_node.clone())
+        });
         StickyBindingDto {
+            stand_in_node,
+            is_primary: self.is_primary,
+            raw_session_id: self.raw_session_id.clone(),
+            root_session_id: self.root_session_id.clone(),
+            idle_since_ms: self.idle_since_ms,
+            held_until_ms: self.held_until_ms,
+            api_key_id: key.api_key_id.clone(),
             scope_kind: StickyScopeKind::Session,
             pool_id: key.pool_id.clone(),
             model_family: key.model_family,
@@ -39,7 +63,7 @@ impl SessionStick {
             node_type: self.node_type,
             node_id: self.node_id.clone(),
             machine_id: self.machine_id.clone(),
-            stood_in: self.stood_in,
+            stood_in: self.stood_in || self.stand_in_node.is_some(),
             bound_at_ms: self.bound_at_ms,
             last_seen_ms: self.last_seen_ms,
             expires_at_ms: self.expires_at_ms,
@@ -49,18 +73,30 @@ impl SessionStick {
     }
 
     pub fn from_dto(dto: &StickyBindingDto) -> Self {
+        // Only a different VM borrows a session pin. Preserve the pin's
+        // outbound identity when accepting either encoding of a first spill.
+        let borrowed = dto
+            .stand_in_node
+            .as_ref()
+            .filter(|node| **node != dto.node_key);
         Self {
+            is_primary: dto.is_primary,
+            raw_session_id: dto.raw_session_id.clone(),
+            root_session_id: dto.root_session_id.clone(),
+            idle_since_ms: dto.idle_since_ms,
+            held_until_ms: dto.held_until_ms,
             pinned_node: dto.node_key.clone(),
             node_type: dto.node_type,
             node_id: dto.node_id.clone(),
             machine_id: dto.machine_id.clone(),
-            stood_in: dto.stood_in,
+            stood_in: dto.stood_in && borrowed.is_none(),
             bound_at_ms: dto.bound_at_ms,
             last_seen_ms: dto.last_seen_ms,
             expires_at_ms: dto.expires_at_ms,
             hits: dto.hits,
             generation: dto.generation.max(1),
-            stand_in_node: None,
+            stand_in_node: borrowed.cloned(),
+            model_gate_hint: None,
         }
     }
 }
@@ -80,6 +116,13 @@ pub struct MachineStick {
 impl MachineStick {
     pub fn to_dto(&self, key: &ScopedMachineKey) -> StickyBindingDto {
         StickyBindingDto {
+            stand_in_node: None,
+            is_primary: false,
+            raw_session_id: None,
+            root_session_id: None,
+            idle_since_ms: None,
+            held_until_ms: None,
+            api_key_id: CompactString::default(),
             scope_kind: StickyScopeKind::Machine,
             pool_id: key.pool_id.clone(),
             model_family: key.model_family,

@@ -852,6 +852,7 @@ pub async fn handle_native_interactions(
                 device_id.clone()
             },
             session_id: CompactString::from(uuid::Uuid::new_v4().to_string()),
+            raw_session_id: None,
             legacy_session_id: None,
             session_id_source: Some(CompactString::const_new("generated_random")),
             parent_session_id: None,

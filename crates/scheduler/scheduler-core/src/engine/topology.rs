@@ -23,6 +23,19 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+// A zero window revokes the idle start, even when a racing release sampled a
+// later timestamp than config sync. Widening must never extend an existing seat.
+fn bounded_idle_deadline(
+    pool: Option<&PoolConfig>,
+    sticky: bool,
+    start: u64,
+    current: u64,
+) -> Option<u64> {
+    let pool = pool.filter(|pool| !sticky || pool.session_sticky_enabled)?;
+    let window = pool.idle_window_ms();
+    (window > 0 && current > start).then(|| current.min(start.saturating_add(window)))
+}
+
 #[derive(Clone, Debug, Default)]
 struct ExternalNodeOverlay {
     nodes: Vec<BackendNodeConfig>,
@@ -264,7 +277,7 @@ impl SchedulerEngine {
                 merged.overlay_added_models,
                 bypass_set.clone(),
             );
-            self.publish_snapshot(indexed);
+            self.publish_and_reconcile(indexed, &[], false, now);
             self.bootstrapped.store(true, Ordering::Release);
             (node_meta, bypass_set)
         };
@@ -371,7 +384,7 @@ impl SchedulerEngine {
             }
         }
 
-        let (node_meta, evict_nodes, evict_pool_nodes, bypass_crag_license_nodes) = {
+        let (node_meta, evict_nodes, bypass_crag_license_nodes) = {
             let mut topo = self.topology_overlay.lock();
             let prev_overlay = topo.overlays.get(namespace);
             let empty_incoming = nodes.is_empty() && augments.is_empty();
@@ -395,6 +408,11 @@ impl SchedulerEngine {
                                 && a.sub_weight == b.sub_weight
                                 && a.supported_models == b.supported_models
                                 && a.capacity.max_concurrency == b.capacity.max_concurrency
+                                && a.capacity.max_sessions == b.capacity.max_sessions
+                                && a.capacity.max_primary_sessions
+                                    == b.capacity.max_primary_sessions
+                                && a.capacity.max_subagents_per_session
+                                    == b.capacity.max_subagents_per_session
                         })
                 }
             };
@@ -415,7 +433,6 @@ impl SchedulerEngine {
                 );
             }
 
-            let cur = self.config.load();
             let merged = topo.build_merged();
             let has_nodes = !merged.snapshot.nodes.is_empty();
             let node_meta: Vec<(NodeKey, u32, Provider)> = merged
@@ -432,12 +449,11 @@ impl SchedulerEngine {
                 merged.overlay_added_models,
                 bypass_set.clone(),
             );
-            let (evict_nodes, evict_pool_nodes) = compute_snapshot_evictions(&cur, &indexed);
-            self.publish_snapshot(indexed);
+            let (_, evict_nodes) = self.publish_and_reconcile(indexed, &[], true, now);
             if has_nodes {
                 self.bootstrapped.store(true, Ordering::Release);
             }
-            (node_meta, evict_nodes, evict_pool_nodes, bypass_set)
+            (node_meta, evict_nodes, bypass_set)
         };
 
         for (nk, max_conc, provider) in node_meta {
@@ -448,16 +464,10 @@ impl SchedulerEngine {
             }
         }
         let bypass_evict_nodes = self.sync_overlay_runtime_flags(&bypass_crag_license_nodes);
-        for nk in &evict_nodes {
-            self.unbind_all_sticks_for_node(nk);
-        }
         for nk in &bypass_evict_nodes {
             if !evict_nodes.contains(nk) {
                 self.unbind_sticks_for_unavailable_node(None, nk);
             }
-        }
-        for (pid, nk) in &evict_pool_nodes {
-            self.unbind_pool_sticks_for_node(pid, nk);
         }
         self.config_notify.notify_waiters();
         self.try_handoff_all_waiting_pools();
@@ -482,7 +492,7 @@ impl SchedulerEngine {
             .collect();
         let mut orphans_reaped = 0usize;
         for lid in orphan_ids {
-            if self.release_lease_internal(&lid, ReleaseOutcome::Aborted, None, None) {
+            if self.release_lease_internal(&lid, ReleaseOutcome::Aborted, None, None, None) {
                 orphans_reaped += 1;
             }
         }
@@ -495,8 +505,9 @@ impl SchedulerEngine {
             let _ = self.get_or_ensure_node_state(&node.node_key);
         }
 
-        let (daily_tz, merged_nodes, bypass_crag_license_nodes) = {
+        let (daily_tz, merged_nodes, bypass_crag_license_nodes, sticky_loaded) = {
             let mut topo = self.topology_overlay.lock();
+            self.hydrate_reset_watermarks(&req.sticky_reset_watermarks, now);
             topo.base_snapshot = req.config_snapshot;
             let merged = topo.build_merged();
             let node_meta: Vec<(NodeKey, u32, Provider)> = merged
@@ -519,8 +530,11 @@ impl SchedulerEngine {
                 .as_ref()
                 .map(|q| q.quota.daily_session_gate.reset_timezone.clone())
                 .unwrap_or_else(|| CompactString::const_new("UTC"));
-            self.publish_snapshot(indexed);
-            (daily_tz, node_meta, bypass_set)
+            let (loaded, _) =
+                self.publish_and_reconcile(indexed, &req.active_sticky_bindings, false, now);
+            self.control_plane_bootstrapped
+                .store(true, Ordering::Release);
+            (daily_tz, node_meta, bypass_set, loaded)
         };
 
         for (nk, max_conc, provider) in merged_nodes {
@@ -530,14 +544,8 @@ impl SchedulerEngine {
         }
         let _ = self.sync_overlay_runtime_flags(&bypass_crag_license_nodes);
 
-        // 3-4. Hydrate live sticky bindings, reset watermarks, and active penalties
-        //      (without marking dirty in DirtyDeltaRing!)
-        let (sticky_loaded, penalties_loaded) = self.hydrate_persisted_state_at(
-            &req.active_sticky_bindings,
-            &req.active_penalties,
-            &req.sticky_reset_watermarks,
-            now,
-        );
+        // 3-4. Session state was applied with the snapshot under the topology lock.
+        let penalties_loaded = self.hydrate_penalties(&req.active_penalties, now);
 
         // 5. Hydrate initial telemetry
         let snap_ref = self.config.load();
@@ -574,25 +582,20 @@ impl SchedulerEngine {
             );
         }
 
-        // 7. Evict hydrated sticky bindings targeting nodes/members that are already
-        //    explicitly disabled or hard-unavailable in config / penalties / initial telemetry.
+        // 7. Match the live release path. A transient 5xx blocks dispatch,
+        // but cannot invalidate unrelated parents on a repeated bootstrap.
         let mut evict_nodes: SmallVec<[(NodeKey, UnbindScope); 8]> = SmallVec::new();
-        for node in &snap_ref.raw.nodes {
-            if !node.enabled {
-                evict_nodes.push((node.node_key.clone(), UnbindScope::SessionAndDevice));
-            }
-        }
         for entry in self.nodes.iter() {
             let nk = entry.key().clone();
             let node_cfg = snap_ref.get_node(&nk);
             let (is_hard_unavail, account_invalid) = {
                 let st = entry.value().inner.lock();
                 (
-                    admission::is_node_state_hard_unavailable(&st, node_cfg, now),
+                    admission::is_node_state_permanently_or_auth_unavailable(&st, node_cfg, now),
                     admission::is_node_state_account_invalid(&st),
                 )
             };
-            if is_hard_unavail && !evict_nodes.iter().any(|(k, _)| *k == nk) {
+            if is_hard_unavail {
                 let scope = if account_invalid {
                     UnbindScope::SessionAndDevice
                 } else {
@@ -601,30 +604,11 @@ impl SchedulerEngine {
                 evict_nodes.push((nk, scope));
             }
         }
-        let mut evict_pool_nodes: SmallVec<[(PoolId, NodeKey); 8]> = SmallVec::new();
-        for pool in &snap_ref.raw.pools {
-            for member in &pool.members {
-                if !member.enabled {
-                    evict_pool_nodes.push((pool.id.clone(), member.node_key.clone()));
-                }
-            }
-        }
         for (nk, scope) in &evict_nodes {
             self.unbind_sticks_matching_with_watermark(None, nk, *scope, false, now);
         }
-        for (pid, nk) in &evict_pool_nodes {
-            self.unbind_sticks_matching_with_watermark(
-                Some(pid),
-                nk,
-                UnbindScope::SessionAndDevice,
-                false,
-                now,
-            );
-        }
 
         self.bootstrapped.store(true, Ordering::Release);
-        self.control_plane_bootstrapped
-            .store(true, Ordering::Release);
         self.config_notify.notify_waiters();
         self.try_handoff_all_waiting_pools();
 
@@ -652,42 +636,224 @@ impl SchedulerEngine {
     }
 
     /// Hydrate persisted sticky bindings, active penalties, and reset watermarks directly from
-    /// DB at gateway startup (without marking dirty in `DirtyDeltaRing` or overriding bootstrap
-    /// state, so a subsequent Node `/internal/v1/bootstrap` remains 100% compatible).
+    /// DB at gateway startup or under the promotion flock. A standby's complete
+    /// read supersedes its provisional routing state, even for an empty result.
     pub fn hydrate_persisted_state(
         &self,
         active_sticky_bindings: &[StickyBindingDto],
         active_penalties: &[NodePenaltyDto],
         sticky_reset_watermarks: &[StickyResetWatermarkDto],
     ) -> (usize, usize) {
-        self.hydrate_persisted_state_at(
+        self.hydrate_with_retirements(
             active_sticky_bindings,
             active_penalties,
             sticky_reset_watermarks,
-            self.now_ms(),
+            &[],
         )
     }
 
-    fn hydrate_persisted_state_at(
+    pub fn hydrate_with_retirements(
         &self,
         active_sticky_bindings: &[StickyBindingDto],
         active_penalties: &[NodePenaltyDto],
         sticky_reset_watermarks: &[StickyResetWatermarkDto],
-        now: u64,
+        retirements: &[(ScopedSessionKey, u64)],
     ) -> (usize, usize) {
+        self.hydrate_with_admission(
+            active_sticky_bindings,
+            active_penalties,
+            sticky_reset_watermarks,
+            retirements,
+            &[],
+        )
+    }
+
+    pub fn hydrate_with_admission(
+        &self,
+        active_sticky_bindings: &[StickyBindingDto],
+        active_penalties: &[NodePenaltyDto],
+        sticky_reset_watermarks: &[StickyResetWatermarkDto],
+        retirements: &[(ScopedSessionKey, u64)],
+        admission: &[scheduler_proto::AdmissionDelta],
+    ) -> (usize, usize) {
+        let _topology = self.topology_overlay.lock();
+        if self.role() == scheduler_proto::Role::Standby {
+            self.session_sticks.clear();
+            self.retired_sessions.clear();
+            self.session_links.clear();
+            self.pool_last_probe_at_ms.clear();
+            self.session_latest_stick.clear();
+            self.machine_sticks.clear();
+            self.reset_watermarks.clear();
+            for node in self.nodes.iter() {
+                let mut state = node.inner.lock();
+                state.last_probe_at_ms = 0;
+                state.held_seats.clear();
+                state.rebuild_held_indexes();
+                state.recent_sessions.clear();
+                state.clear_codex_recent_sessions();
+                state.sync_fast(&node.fast);
+            }
+            // Only corrections computed from this final read may be flushed
+            // with the new writer epoch (e.g. a shorter configured window).
+            self.delta_ring.discard_standby_state();
+        }
+        let now = self.now_ms();
+        for (key, generation) in retirements {
+            self.retire_generation(key, *generation);
+        }
+        // Rows may expire between the PG snapshot and publication, while
+        // penalties and credential health are still being loaded.
+        for row in active_sticky_bindings {
+            if row.scope_kind == StickyScopeKind::Session
+                && !row.api_key_id.is_empty()
+                && row.expires_at_ms < now
+            {
+                let key = ScopedSessionKey::for_api_key(
+                    &row.pool_id,
+                    row.model_family,
+                    &row.api_key_id,
+                    &row.identity_id,
+                );
+                self.retire_generation(&key, row.generation.max(1));
+            }
+        }
+        self.hydrate_reset_watermarks(sticky_reset_watermarks, now);
+        let (loaded, _) =
+            self.reconcile_session_seats(&self.config.load(), active_sticky_bindings, false, now);
+        let penalties = self.hydrate_penalties(active_penalties, now);
+        for row in admission {
+            use scheduler_proto::AdmissionKey;
+            let timestamp = row
+                .expires_at_ms
+                .saturating_sub(crate::admission::PROBE_ONE_MIN_INTERVAL_MS);
+            match &row.key {
+                AdmissionKey::Session(key) => self.restore_lookup(key, row.link.as_ref(), now),
+                AdmissionKey::PoolProbe(pool) if row.expires_at_ms > now => {
+                    self.pool_last_probe_at_ms.insert(
+                        pool.clone(),
+                        Arc::new(std::sync::atomic::AtomicU64::new(timestamp)),
+                    );
+                }
+                AdmissionKey::NodeProbe(node) if row.expires_at_ms > now => {
+                    self.get_or_ensure_node_state(node)
+                        .inner
+                        .lock()
+                        .last_probe_at_ms = timestamp;
+                }
+                _ => {}
+            }
+        }
+        (loaded, penalties)
+    }
+
+    // Serialize topology writers through seat reconciliation. A replacement row
+    // must retire its old serving VM before the new ownership becomes visible.
+    fn publish_and_reconcile(
+        &self,
+        indexed: IndexedSnapshot,
+        bindings: &[StickyBindingDto],
+        record_watermark: bool,
+        now: u64,
+    ) -> (usize, SmallVec<[NodeKey; 8]>) {
+        // Bind under each node lock before publishing. Old snapshots must pass both
+        // the node and snapshot checks during this interval.
+        for node in &indexed.raw.nodes {
+            if let Some(grant) = indexed.codex_grant(&node.node_key) {
+                let _guard = self.health_tracker.lock_codex(&node.node_key);
+                // Re-reading an unmirrored file must not undo a PG binding.
+                let grant = self
+                    .health_tracker
+                    .resolve(&node.node_key, &grant)
+                    .unwrap_or(grant);
+                self.health_tracker.bind_codex(&node.node_key, &grant);
+                self.get_or_ensure_node_state(&node.node_key)
+                    .bind_codex_grant(grant);
+            }
+        }
+        let previous = self.config.swap(Arc::new(indexed));
+        self.reconcile_session_seats(&previous, bindings, record_watermark, now)
+    }
+
+    fn reconcile_session_seats(
+        &self,
+        previous: &IndexedSnapshot,
+        bindings: &[StickyBindingDto],
+        record_watermark: bool,
+        now: u64,
+    ) -> (usize, SmallVec<[NodeKey; 8]>) {
+        let config = self.config.load();
+        let (evict_nodes, mut evict_members) = compute_snapshot_evictions(previous, &config);
         let mut sticky_loaded = 0usize;
-        for binding in active_sticky_bindings {
+        // Several scheduling keys can publish the same raw ID. Replay older
+        // snapshots in activity order, including pre-link-table upgrades. A
+        // derived alias wins an otherwise indistinguishable legacy tie.
+        let mut chronological: Vec<_> = bindings.iter().collect();
+        chronological.sort_by_key(|row| {
+            (
+                row.last_seen_ms,
+                row.bound_at_ms,
+                row.generation,
+                row.raw_session_id.is_some(),
+            )
+        });
+        for binding in chronological {
             if binding.expires_at_ms < now {
                 continue;
             }
+            // Cold restore can reference a VM that never existed in this process.
+            // Before any topology exists we can only retain routing hints.
+            if !config.raw.nodes.is_empty() || !config.raw.pools.is_empty() {
+                for node in std::iter::once(&binding.node_key).chain(&binding.stand_in_node) {
+                    if !config.is_enabled_member(&binding.pool_id, node) {
+                        let pair = (binding.pool_id.clone(), node.clone());
+                        if !evict_members.contains(&pair) {
+                            evict_members.push(pair);
+                        }
+                    }
+                }
+            }
             match binding.scope_kind {
                 StickyScopeKind::Session => {
-                    let key = ScopedSessionKey::new(
+                    let key = ScopedSessionKey::for_api_key(
                         &binding.pool_id,
                         binding.model_family,
+                        &binding.api_key_id,
                         &binding.identity_id,
                     );
-                    let stick = SessionStick::from_dto(binding);
+                    let mut stick = SessionStick::from_dto(binding);
+                    let serving = binding.stand_in_node.as_ref().unwrap_or(&binding.node_key);
+                    // Hold the same shard as removal while checking the floor. Inserting
+                    // first would compare a replay with itself and resurrect the parent.
+                    let slot = self.session_sticks.entry(key.clone());
+                    if !key.api_key_id.is_empty()
+                        && matches!(slot, dashmap::mapref::entry::Entry::Vacant(_))
+                    {
+                        // Only an exact retirement or seat reset proves this generation
+                        // was removed. Lease fences can also target empty scopes.
+                        let retired = self.retired_generation(&key);
+                        let reset = self.reset_generation_for_scope(&key.reset_scope(), now);
+                        if stick.generation <= retired.max(reset) {
+                            continue;
+                        }
+                    }
+                    let mut current = slot.or_insert_with(|| stick.clone());
+                    // Reject stale replays before touching either VM's indexes.
+                    let order = if key.api_key_id.is_empty() {
+                        std::cmp::Ordering::Equal
+                    } else {
+                        binding.seat_order().cmp(&current.to_dto(&key).seat_order())
+                    };
+                    if order.is_lt() {
+                        continue;
+                    }
+                    let prior = current
+                        .stand_in_node
+                        .as_ref()
+                        .unwrap_or(&current.pinned_node);
+                    if prior != serving {
+                        self.remove_node_recent_session(prior, &key);
+                    }
                     self.record_latest_session_stick(
                         binding.model_family,
                         &key.api_key_id,
@@ -700,44 +866,46 @@ impl SchedulerEngine {
                     );
                     self.record_node_recent_session(
                         &binding.node_key,
-                        &binding.identity_id,
+                        &key,
                         binding.machine_id.as_deref(),
                         stick.last_seen_ms,
                         stick.expires_at_ms,
                     );
-                    if binding.node_type == NodeType::CodexVm {
-                        let held_until = stick
-                            .last_seen_ms
-                            .saturating_add(crate::node_state::CODEX_RECENT_SESSION_WINDOW_MS)
-                            .min(stick.expires_at_ms);
-                        if held_until > now {
-                            let active_node =
-                                stick.stand_in_node.as_ref().unwrap_or(&stick.pinned_node);
-                            self.record_node_codex_recent_session(
-                                active_node,
-                                &binding.identity_id,
-                                held_until,
-                                now,
-                            );
+                    let start = binding.idle_since_ms.unwrap_or(stick.last_seen_ms);
+                    let end = binding
+                        .held_until_ms
+                        .unwrap_or(stick.expires_at_ms)
+                        .min(stick.expires_at_ms);
+                    let deadline =
+                        bounded_idle_deadline(config.get_pool(&binding.pool_id), true, start, end)
+                            .filter(|until| start > 0 && *until > now);
+                    let trimmed =
+                        binding.held_until_ms.is_some() && deadline != binding.held_until_ms;
+                    if trimmed {
+                        if deadline.is_none() {
+                            stick.idle_since_ms = Some(0);
                         }
+                        stick.held_until_ms = deadline;
                     }
-                    let snap_cur = self.config.load();
-                    let hold_ttl_ms = snap_cur
-                        .get_pool(&binding.pool_id)
-                        .map(|p| p.unbound_idle_first_window_seconds.saturating_mul(1000))
-                        .unwrap_or(0);
-                    if hold_ttl_ms > 0
-                        && stick.last_seen_ms.saturating_add(hold_ttl_ms) > now
-                        && !binding.stood_in
-                    {
-                        if let Some(rt) = self.nodes.get(&binding.node_key) {
-                            let mut st = rt.inner.lock();
-                            st.upsert_held_seat(key.clone(), true, stick.last_seen_ms, hold_ttl_ms);
-                            st.prune_expired_held_seats(now);
-                            st.sync_fast(&rt.fast);
-                        }
+                    // Advance the dirty revision under the binding lock even if
+                    // the incoming row already carries the exact correction. An
+                    // ACK for a previously drained long hold must not erase it.
+                    if trimmed || order.is_gt() {
+                        self.delta_ring.record_sticky_upsert(stick.to_dto(&key));
                     }
-                    self.session_sticks.insert(key, stick);
+                    // The machine home can differ from the session's first pin.
+                    // Older writers left stand_in_node empty in that case, but
+                    // successful release still recorded the interval on the pin.
+                    let seat = deadline.filter(|_| {
+                        !key.api_key_id.is_empty()
+                            && binding.is_primary
+                            && config.is_enabled_member(&binding.pool_id, serving)
+                    });
+                    self.restore_node_held_seat(serving, &key, start, seat);
+                    if !key.api_key_id.is_empty() {
+                        self.import_binding_link(&key, &stick);
+                    }
+                    *current = stick;
                     sticky_loaded += 1;
                 }
                 StickyScopeKind::Machine => {
@@ -753,6 +921,36 @@ impl SchedulerEngine {
             }
         }
 
+        for nk in &evict_nodes {
+            self.unbind_sticks_matching_with_watermark(
+                None,
+                nk,
+                UnbindScope::SessionAndDevice,
+                record_watermark,
+                now,
+            );
+        }
+        for (pool, nk) in &evict_members {
+            self.unbind_sticks_matching_with_watermark(
+                Some(pool),
+                nk,
+                UnbindScope::SessionAndDevice,
+                record_watermark,
+                now,
+            );
+        }
+        for node in &config.raw.nodes {
+            let rt = self.get_or_ensure_node_state(&node.node_key);
+            self.reconcile_idle_window(&node.node_key, &rt, now);
+        }
+        (sticky_loaded, evict_nodes)
+    }
+
+    fn hydrate_reset_watermarks(
+        &self,
+        sticky_reset_watermarks: &[StickyResetWatermarkDto],
+        now: u64,
+    ) {
         for wm in sticky_reset_watermarks {
             if wm.scope_key.is_empty()
                 || wm.reset_generation == 0
@@ -771,7 +969,9 @@ impl SchedulerEngine {
                 .or_insert_with(|| wm.clone());
         }
         self.prune_reset_watermarks(now);
+    }
 
+    fn hydrate_penalties(&self, active_penalties: &[NodePenaltyDto], now: u64) -> usize {
         let mut penalties_loaded = 0usize;
         for p in active_penalties {
             if !p.permanent && p.cooldown_until_ms <= now {
@@ -810,7 +1010,7 @@ impl SchedulerEngine {
             self.schedule_node_wakeup_if_needed(&p.node_key, now);
             penalties_loaded += 1;
         }
-        (sticky_loaded, penalties_loaded)
+        penalties_loaded
     }
 
     /// Hydrate persisted `vm_daily_session_creations` rows directly from DB without marking dirty.
@@ -869,6 +1069,96 @@ impl SchedulerEngine {
         out
     }
 
+    // Bootstrap may reuse a live scheduler. Reconcile even when the controller
+    // supplied no bindings, since a node may still own seats from the old epoch.
+    fn reconcile_idle_window(
+        &self,
+        nk: &NodeKey,
+        rt: &crate::node_state::NodeRuntimeState,
+        now: u64,
+    ) {
+        let mut revoked = Vec::new();
+        let mut shortened = Vec::new();
+        {
+            let mut st = rt.inner.lock();
+            let config = self.config.load();
+            // Shorter windows take effect on existing idle seats without extending expired ones.
+            let trim = |key: &ScopedSessionKey,
+                        seat: &mut crate::node_state::HeldSeatEntry,
+                        sticky: bool| {
+                let Some(deadline) = bounded_idle_deadline(
+                    config.get_pool(&key.pool_id),
+                    sticky,
+                    seat.last_seen_ms,
+                    seat.held_until_ms,
+                ) else {
+                    return false;
+                };
+                seat.held_until_ms = deadline;
+                deadline > now
+            };
+            st.held_seats.retain(|key, seat| {
+                let previous = seat.held_until_ms;
+                let keep = trim(key, seat, true);
+                if !keep {
+                    revoked.push(key.clone());
+                } else if seat.held_until_ms < previous {
+                    shortened.push((key.clone(), seat.last_seen_ms, seat.held_until_ms));
+                }
+                keep
+            });
+            st.rebuild_held_indexes();
+            st.codex_recent_sessions
+                .retain(|key, seat| trim(key, seat, false));
+            st.sync_fast(&rt.fast);
+        }
+        for key in revoked {
+            self.revoke_idle_start(nk, &key);
+        }
+        for (key, start, deadline) in shortened {
+            if let Some(mut stick) = self.session_sticks.get_mut(&key)
+                && stick.idle_since_ms == Some(start)
+                && stick.stand_in_node.as_ref().unwrap_or(&stick.pinned_node) == *nk
+                && stick.held_until_ms.is_none_or(|old| deadline < old)
+            {
+                stick.held_until_ms = Some(deadline);
+                self.delta_ring.record_sticky_upsert(stick.to_dto(&key));
+            }
+        }
+        self.trim_idle_capacity(nk, now);
+    }
+
+    pub(super) fn trim_idle_capacity(&self, node: &NodeKey, now: u64) {
+        let config = self.config.load();
+        let Some(cfg) = config.get_node(node) else {
+            return;
+        };
+        let cap = &cfg.capacity;
+        let Some(rt) = self.nodes.get(node) else {
+            return;
+        };
+        let mut st = rt.inner.lock();
+        let mut evicted = Vec::new();
+        while (cap.max_sessions > 0 && st.occupied_seat_count_at(now) > cap.max_sessions)
+            || cap
+                .max_primary_sessions
+                .is_some_and(|max| st.occupied_primary_seat_count_at(now) > max)
+        {
+            let Some(key) = st.evict_oldest_idle_held_seat(now, true) else {
+                break;
+            };
+            evicted.push(key);
+        }
+        if !evicted.is_empty() {
+            st.sync_fast(&rt.fast);
+        }
+        drop(st);
+        drop(rt);
+        for key in evicted {
+            self.revoke_idle_start(node, &key);
+        }
+    }
+
     /// `/internal/v1/config/sync`: Atomic higher-version snapshot replacement via `ArcSwap`.
     pub fn sync_config(&self, mut req: ConfigSyncRequest) -> ConfigSyncResponse {
         let now = self.now_ms();
@@ -876,13 +1166,7 @@ impl SchedulerEngine {
             let _ = self.get_or_ensure_node_state(&node.node_key);
         }
 
-        let (
-            merged_nodes,
-            evict_nodes,
-            evict_pool_nodes,
-            bypass_crag_license_nodes,
-            cred_health_policy,
-        ) = {
+        let (merged_nodes, evict_nodes, bypass_crag_license_nodes, cred_health_policy) = {
             let mut topo = self.topology_overlay.lock();
             let cur = self.config.load();
             let cur_ver = cur.config_version();
@@ -919,18 +1203,11 @@ impl SchedulerEngine {
                 bypass_set.clone(),
             );
             let cred_health_policy = indexed.raw.credential_health;
-            let (evict_nodes, evict_pool_nodes) = compute_snapshot_evictions(&cur, &indexed);
-            self.publish_snapshot(indexed);
+            let (_, evict_nodes) = self.publish_and_reconcile(indexed, &[], false, now);
             self.bootstrapped.store(true, Ordering::Release);
             self.control_plane_bootstrapped
                 .store(true, Ordering::Release);
-            (
-                node_meta,
-                evict_nodes,
-                evict_pool_nodes,
-                bypass_set,
-                cred_health_policy,
-            )
+            (node_meta, evict_nodes, bypass_set, cred_health_policy)
         };
 
         let mut health_locked_evict_nodes: SmallVec<[NodeKey; 4]> = SmallVec::new();
@@ -951,15 +1228,6 @@ impl SchedulerEngine {
                 .or_insert_with(|| AtomicU64::new(now));
         }
         let bypass_evict_nodes = self.sync_overlay_runtime_flags(&bypass_crag_license_nodes);
-        for nk in &evict_nodes {
-            self.unbind_sticks_matching_with_watermark(
-                None,
-                nk,
-                UnbindScope::SessionAndDevice,
-                false,
-                now,
-            );
-        }
         for nk in &bypass_evict_nodes {
             if !evict_nodes.contains(nk) {
                 self.unbind_sticks_for_unavailable_node(None, nk);
@@ -969,15 +1237,6 @@ impl SchedulerEngine {
             if !bypass_evict_nodes.contains(nk) {
                 self.unbind_sticks_for_unavailable_node(None, nk);
             }
-        }
-        for (pid, nk) in &evict_pool_nodes {
-            self.unbind_sticks_matching_with_watermark(
-                Some(pid),
-                nk,
-                UnbindScope::SessionAndDevice,
-                false,
-                now,
-            );
         }
         self.config_notify.notify_waiters();
         self.try_handoff_all_waiting_pools();
@@ -1030,25 +1289,6 @@ impl SchedulerEngine {
         self.health_tracker.bind_codex(key, owner);
         self.get_or_ensure_node_state(key)
             .bind_codex_grant(owner.clone());
-    }
-
-    fn publish_snapshot(&self, indexed: IndexedSnapshot) {
-        // Bind under each node lock before publishing. Old snapshots must pass both
-        // the node and snapshot checks during this interval.
-        for node in &indexed.raw.nodes {
-            if let Some(grant) = indexed.codex_grant(&node.node_key) {
-                let _guard = self.health_tracker.lock_codex(&node.node_key);
-                // Re-reading an unmirrored file must not undo a PG binding.
-                let grant = self
-                    .health_tracker
-                    .resolve(&node.node_key, &grant)
-                    .unwrap_or(grant);
-                self.health_tracker.bind_codex(&node.node_key, &grant);
-                self.get_or_ensure_node_state(&node.node_key)
-                    .bind_codex_grant(grant);
-            }
-        }
-        self.config.store(Arc::new(indexed));
     }
 
     #[inline]

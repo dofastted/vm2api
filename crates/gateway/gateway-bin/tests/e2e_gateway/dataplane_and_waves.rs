@@ -381,6 +381,129 @@ pub(crate) async fn wired_anthropic_dataplane_e2e_auth_dispatch_quota_logs_and_c
 }
 
 #[cfg(unix)]
+#[tokio::test]
+async fn bluegreen_node_leader_migrates_empty_database_before_election() {
+    check_node_leader_startup(0).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bluegreen_node_leader_migrates_047_before_election() {
+    check_node_leader_startup(47).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bluegreen_node_leader_migrates_048_before_election() {
+    check_node_leader_startup(48).await;
+}
+
+#[cfg(unix)]
+async fn check_node_leader_startup(prefix: usize) {
+    use vm2_store::migrations::{
+        MigrateOptions, MigrationSource, apply_migrations, embedded_migrations,
+    };
+
+    let Some(pg) = TestPg::open("seat_start").await else {
+        return;
+    };
+    let tmp = TempDir::new("seat");
+    let files = embedded_migrations().unwrap();
+    if prefix > 0 {
+        let dir = tmp.path.join("migrations");
+        fs::create_dir(&dir).unwrap();
+        for file in &files[..prefix] {
+            fs::write(dir.join(&file.name), &file.sql).unwrap();
+        }
+        let config = gateway_store::StoreConfig {
+            database_url: Some(pg.url.clone()),
+            ..Default::default()
+        };
+        let opts = MigrateOptions {
+            source: MigrationSource::Dir(dir),
+            ..Default::default()
+        };
+        assert_eq!(
+            apply_migrations(&config, &opts).await.unwrap().len(),
+            prefix
+        );
+    }
+
+    let marker = tmp.path.join("active");
+    fs::write(&marker, "leader").unwrap();
+    // The hosted child cannot migrate for the gateway. It starts only after UDS setup.
+    let script = tmp.path.join("node.mjs");
+    fs::write(&script, "// intentionally empty control plane").unwrap();
+    let sock = tmp.path.join("test.sock");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_kin-gateway"))
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("HOST", "127.0.0.1")
+        .env("PORT", "0")
+        .env("KIN_NODE_INTERNAL_PORT", "0")
+        .env("KIN_NODE_SCRIPT", script)
+        .env("KIN_PROJECT_ROOT", &tmp.path)
+        .env("KIN_CONTROL_PLANE", "node")
+        .env("KIN_STANDBY", "1")
+        .env("KIN_STANDBY_ACTIVE_FILE", marker)
+        .env("KIN_RUST_DATAPLANE_MODE", "all")
+        .env("KIN_SCHEDULER_SOCK", &sock)
+        .env("KIN_SCHEDULER_TOKEN", "fake-seat-test")
+        .env("VM2API_DATABASE_URL", &pg.url)
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let started = tokio::time::timeout(Duration::from_secs(30), async {
+        while let Some(line) = lines.next_line().await.unwrap() {
+            if line.contains(r#""event":"vm2api-started""#) {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap();
+    if !started {
+        pg.cleanup().await;
+        panic!("gateway exited before startup at migration prefix {prefix}");
+    }
+    let uds = tokio::net::UnixStream::connect(sock).await.unwrap();
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(uds))
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+    let req = Request::get("/internal/v1/live")
+        .header("host", "localhost")
+        .header("x-kin-internal-token", "fake-seat-test")
+        .body(Body::empty())
+        .unwrap();
+    let response = sender.send_request(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let live: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    child.kill().await.unwrap();
+    let client = pg.pool.get().await.unwrap();
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../migrations");
+    let report = gateway_store::verify_pg_schema_migrations(&client, &dir, false)
+        .await
+        .unwrap();
+    let epoch: i64 = client
+        .query_one("SELECT writer_epoch FROM scheduler_seat_writer_floor", &[])
+        .await
+        .unwrap()
+        .get(0);
+    drop(client);
+    pg.cleanup().await;
+    assert_eq!(live["nodes"], json!([]));
+    assert_eq!(live["global_queue_depth"], 0);
+    assert_eq!(report.verified, files.len());
+    assert!(report.pending_files.is_empty());
+    assert_eq!(epoch, 1);
+}
+
+#[cfg(unix)]
 pub(crate) async fn real_kin_gateway_binary_mode_off_proxy_uds_and_bluegreen_signals() {
     let tmp = TempDir::new("real-bin");
     let data_dir = tmp.path.join("data");

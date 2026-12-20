@@ -78,6 +78,7 @@ pub(super) fn req(req_id: &str, pool_id: &str, model: &str, sid: &str) -> Acquir
         protocol: CompactString::const_new("anthropic"),
         machine_id: None,
         session_id: CompactString::from(sid),
+        raw_session_id: None,
         legacy_session_id: None,
         session_id_source: None,
         parent_session_id: None,

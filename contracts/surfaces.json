@@ -191,11 +191,16 @@
    "route_groups": [],
    "tables": [
     "codex_drain_order",
+    "scheduler_admission_state",
     "scheduler_credential_health_states",
     "scheduler_node_penalties",
     "scheduler_outbox",
     "scheduler_pool_members",
     "scheduler_pools",
+    "scheduler_seat_bindings",
+    "scheduler_seat_generations",
+    "scheduler_seat_revisions",
+    "scheduler_seat_writer_floor",
     "scheduler_sticky_bindings",
     "vm_daily_session_creations",
     "vm_daily_session_reservations"

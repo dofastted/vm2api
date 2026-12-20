@@ -28,6 +28,7 @@ http-body-util.workspace = true
 parking_lot.workspace = true
 percent-encoding.workspace = true
 regex.workspace = true
+scheduler-proto.workspace = true
 scrypt.workspace = true
 serde.workspace = true
 serde_json.workspace = true

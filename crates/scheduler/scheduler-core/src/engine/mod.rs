@@ -12,6 +12,7 @@ mod acquire;
 mod health_ops;
 mod inspect;
 mod lease_lifecycle;
+mod links;
 mod live_snapshot;
 mod queue_handoff;
 mod reserve;
@@ -37,7 +38,7 @@ use crate::tier_rank::{SwrrRound, TierBucketKey};
 use arc_swap::ArcSwap;
 use compact_str::CompactString;
 use dashmap::DashMap;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use scheduler_proto::{
     BackendNodeConfig, DrainRequest, DrainResponse, HealthResponse, LeaseId, ModelFamily, NodeKey,
     NodeType, PoolConfig, PoolId, Provider, QueueKind, ReleaseOutcome, RequestId, Role,
@@ -208,6 +209,19 @@ enum UnbindScope {
     SessionAndDevice,
 }
 
+#[derive(Clone)]
+struct SessionLink {
+    path: Arc<crate::lease::SessionAncestor>,
+    root: ScopedSessionKey,
+    expires_at_ms: u64,
+    // Only a link-only publication needs its own reset filters. Sticky
+    // publications use the binding's filters under its existing shard lock.
+    unbound: Option<Arc<scheduler_proto::SessionLinkDto>>,
+    // A long stream can renew only the publication it still owns. A weak
+    // handle lets the reaper distinguish expiry from explicit revocation.
+    publisher: std::sync::Weak<Mutex<crate::lease::SessionPublication>>,
+}
+
 pub struct SchedulerEngine {
     opts: EngineOptions,
     clock: Arc<dyn Clock>,
@@ -217,11 +231,19 @@ pub struct SchedulerEngine {
     control_plane_bootstrapped: AtomicBool,
     role: Mutex<Role>,
     topology_overlay: Mutex<TopologyOverlayState>,
+    // Keep the admin scan and its reset publication indivisible to committing leases.
+    sticky_reset: RwLock<()>,
     config: ArcSwap<IndexedSnapshot>,
     config_notify: Arc<Notify>,
     pub session_gates: Arc<SessionGateTable>,
     nodes: DashMap<NodeKey, Arc<NodeRuntimeState>>,
+    // Parent identity is independent of routing affinity. Both raw and derived
+    // names resolve to a scoped root, which must still be online or held.
+    session_links: DashMap<ScopedSessionKey, SessionLink>,
     session_sticks: DashMap<ScopedSessionKey, SessionStick>,
+    // Removed pins have no routing authority. Keep their generation independently
+    // of the dirty ring and the lifetime of the business reset watermark.
+    retired_sessions: DashMap<ScopedSessionKey, u64>,
     /// O(1) secondary index `(model_family, api_key_id, session_id) -> latest stick`,
     /// eliminating full-table `session_sticks` scans in `resolve_prior_session_stick`
     /// and `resolve_parent_node_key`.
@@ -276,11 +298,14 @@ impl SchedulerEngine {
             control_plane_bootstrapped: AtomicBool::new(false),
             role: Mutex::new(Role::Leader),
             topology_overlay: Mutex::new(TopologyOverlayState::default()),
+            sticky_reset: RwLock::new(()),
             config: ArcSwap::from_pointee(IndexedSnapshot::default()),
             config_notify: Arc::new(Notify::new()),
             session_gates: Arc::new(SessionGateTable::new()),
             nodes: DashMap::new(),
+            session_links: DashMap::new(),
             session_sticks: DashMap::new(),
+            retired_sessions: DashMap::new(),
             session_latest_stick: DashMap::new(),
             machine_sticks: DashMap::new(),
             reset_watermarks: DashMap::new(),
@@ -510,6 +535,10 @@ impl SchedulerEngine {
     /// SessionGates!), purges stale 60s idempotency entries, 120s poison windows, expired sticks,
     /// and attempts handoff on waiting pools (e.g. if a cooldown or temp park expired).
     pub fn reap_expired(&self) -> usize {
+        self.reap_with_hook(|| {})
+    }
+
+    fn reap_with_hook(&self, after_scan: impl FnOnce()) -> usize {
         let now = self.now_ms();
 
         let expired_lease_ids: Vec<LeaseId> = self
@@ -519,22 +548,56 @@ impl SchedulerEngine {
             .map(|e| e.key().clone())
             .collect();
 
+        after_scan();
         let mut reaped = 0usize;
         for lid in expired_lease_ids {
-            if self.release_lease_internal(&lid, ReleaseOutcome::Timeout, None, None) {
+            if self.release_lease_internal(&lid, ReleaseOutcome::Timeout, None, None, Some(now)) {
                 reaped += 1;
                 self.expired_leases_total.fetch_add(1, Ordering::Relaxed);
             }
         }
 
         self.idempotency.retain(|_, v| now <= v.expires_at_ms);
+        self.session_links
+            .retain(|_, link| now < link.expires_at_ms || link.publisher.strong_count() > 0);
         self.poison_tracker.retain(|_, v| now <= v.expires_at_ms);
-        self.session_sticks.retain(|_, v| now <= v.expires_at_ms);
+        // A heartbeat can keep a turn active beyond its commit-time sticky TTL.
+        let expired: Vec<_> = self
+            .session_sticks
+            .iter()
+            .filter(|entry| now > entry.expires_at_ms)
+            .map(|entry| entry.key().clone())
+            .collect();
+        for key in expired {
+            self.remove_session_binding(&key, true, |stick| {
+                now > stick.expires_at_ms
+                    && !self
+                        .nodes
+                        .get(stick.stand_in_node.as_ref().unwrap_or(&stick.pinned_node))
+                        .is_some_and(|node| node.inner.lock().active_sessions.contains_key(&key))
+            });
+        }
         self.session_latest_stick
             .retain(|_, v| now <= v.expires_at_ms);
         self.machine_sticks.retain(|_, v| now <= v.expires_at_ms);
         self.session_escape_cooldowns
             .retain(|_, until_ms| now < *until_ms);
+        let mut freed_nodes: Vec<NodeKey> = Vec::new();
+        for entry in self.nodes.iter() {
+            let rt = entry.value();
+            let mut st = rt.inner.lock();
+            let pruned_held = st.prune_expired_held_seats(now);
+            let pruned_codex = st.prune_expired_codex_recent_sessions(now);
+            if pruned_held || pruned_codex {
+                st.sync_fast(&rt.fast);
+                if pruned_held {
+                    freed_nodes.push(entry.key().clone());
+                }
+            }
+        }
+        for nk in freed_nodes {
+            self.try_handoff_for_node(&nk);
+        }
         self.prune_reset_watermarks(now);
         self.daily_ledger.prune_expired(now);
         self.sweep_transient_bans(now);

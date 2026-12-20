@@ -57,7 +57,9 @@ pub enum ProviderScope {
     Mixed,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelFamily {
     Claude,
@@ -471,7 +473,7 @@ pub enum ErrorClass {
 }
 
 /// Pool + model_family + api_key_id isolated session key used by both SessionGate and L1 session_sticks.
-#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub struct ScopedSessionKey {
     pub pool_id: PoolId,
     pub model_family: ModelFamily,
@@ -481,6 +483,24 @@ pub struct ScopedSessionKey {
 }
 
 impl ScopedSessionKey {
+    /// Use the same five components as the PG binding key. JSON preserves
+    /// arbitrary delimiters in pool, caller and session identifiers.
+    pub fn reset_scope(&self) -> CompactString {
+        let key = serde_json::json!([
+            "session",
+            self.pool_id,
+            self.model_family,
+            self.session_id,
+            self.api_key_id
+        ]);
+        format!("seat:{key}").into()
+    }
+
+    /// Acquire-only switch hint, never a revocation of the persisted seat.
+    pub fn switch_scope(&self) -> CompactString {
+        format!("switch:{}", self.reset_scope()).into()
+    }
+
     pub fn new(
         pool_id: impl AsRef<str>,
         model_family: ModelFamily,

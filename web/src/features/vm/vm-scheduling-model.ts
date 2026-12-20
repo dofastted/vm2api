@@ -253,9 +253,9 @@ export function patchOf(vm: Vm, draft: Draft): VmPatch {
   }
   if (!isCodexVm(vm)) {
     knob('session_slots', draft.seats, before.seats)
-    knob('max_primary_sessions', draft.primary, before.primary)
-    knob('max_subagents_per_session', draft.subagents, before.subagents)
   }
+  knob('max_primary_sessions', draft.primary, before.primary)
+  knob('max_subagents_per_session', draft.subagents, before.subagents)
   knob('max_concurrency', draft.conc, before.conc)
   knob('max_rpm', draft.rpm, before.rpm)
   if (isCodexVm(vm)) knob('max_sessions', draft.sessions, before.sessions)

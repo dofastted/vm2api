@@ -1441,7 +1441,7 @@ impl SchedulerPoolsRepo {
         )
         .await?;
         tx.execute(
-            "DELETE FROM scheduler_sticky_bindings WHERE pool_id = $1",
+            "WITH legacy AS (DELETE FROM scheduler_sticky_bindings WHERE pool_id = $1) DELETE FROM scheduler_seat_bindings WHERE pool_id = $1",
             &[&id],
         )
         .await?;
@@ -1474,14 +1474,14 @@ impl SchedulerPoolsRepo {
         Ok(match node.filter(|(t, i)| !t.is_empty() && !i.is_empty()) {
             Some((t, i)) => {
                 c.execute(
-                    "DELETE FROM scheduler_sticky_bindings WHERE scope_kind = 'machine' AND pool_id = $1 AND node_type = $2 AND node_id = $3",
+                    "WITH legacy AS (DELETE FROM scheduler_sticky_bindings WHERE scope_kind = 'machine' AND pool_id = $1 AND node_type = $2 AND node_id = $3) DELETE FROM scheduler_seat_bindings WHERE scope_kind = 'machine' AND pool_id = $1 AND node_type = $2 AND node_id = $3",
                     &[&pool_id, &t, &i],
                 )
                 .await?
             }
             None => {
                 c.execute(
-                    "DELETE FROM scheduler_sticky_bindings WHERE scope_kind = 'machine' AND pool_id = $1",
+                    "WITH legacy AS (DELETE FROM scheduler_sticky_bindings WHERE scope_kind = 'machine' AND pool_id = $1) DELETE FROM scheduler_seat_bindings WHERE scope_kind = 'machine' AND pool_id = $1",
                     &[&pool_id],
                 )
                 .await?
@@ -1563,7 +1563,7 @@ impl SchedulerPoolsRepo {
         };
         let limit_ph = offset + text.len() + 1;
         let sql = format!(
-            "SELECT * FROM scheduler_sticky_bindings {where_sql} ORDER BY last_seen_ms DESC LIMIT ${limit_ph}"
+            "SELECT * FROM scheduler_binding_hints {where_sql} ORDER BY last_seen_ms DESC LIMIT ${limit_ph}"
         );
         let mut params: Params = Vec::new();
         if offset == 1 {
@@ -1604,7 +1604,7 @@ impl SchedulerPoolsRepo {
         let params: Params = text.into_iter().map(|t| Box::new(t) as _).collect();
         let c = self.store.db().write().await?;
         Ok(c.execute(
-            &format!("DELETE FROM scheduler_sticky_bindings {where_sql}"),
+            &format!("WITH legacy AS (DELETE FROM scheduler_sticky_bindings {where_sql}) DELETE FROM scheduler_seat_bindings {where_sql}"),
             &refs(&params),
         )
         .await?)
@@ -1615,12 +1615,12 @@ impl SchedulerPoolsRepo {
         let now = self.store.now_ms();
         let c = self.store.db().write().await?;
         c.execute(
-            "INSERT INTO scheduler_sticky_bindings (scope_kind, pool_id, model_family, identity_id, node_type, node_id, \
+            "INSERT INTO scheduler_seat_bindings (scope_kind, pool_id, model_family, identity_id, node_type, node_id, \
              machine_id, stood_in, bound_at_ms, last_seen_ms, expires_at_ms, hits, generation) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) \
-             ON CONFLICT (scope_kind, pool_id, model_family, identity_id) DO UPDATE SET \
+             ON CONFLICT (scope_kind, pool_id, model_family, identity_id, api_key_id) DO UPDATE SET \
              node_type = excluded.node_type, node_id = excluded.node_id, \
-             machine_id = COALESCE(excluded.machine_id, scheduler_sticky_bindings.machine_id), \
+             machine_id = COALESCE(excluded.machine_id, scheduler_seat_bindings.machine_id), \
              stood_in = excluded.stood_in, bound_at_ms = excluded.bound_at_ms, last_seen_ms = excluded.last_seen_ms, \
              expires_at_ms = excluded.expires_at_ms, hits = excluded.hits, generation = excluded.generation",
             &[
@@ -1652,7 +1652,7 @@ impl SchedulerPoolsRepo {
         let c = self.store.db().heavy().await?;
         let rows = c
             .query(
-                "SELECT * FROM scheduler_sticky_bindings WHERE expires_at_ms > $1 ORDER BY scope_kind, pool_id, model_family, identity_id",
+                "SELECT * FROM scheduler_binding_hints WHERE expires_at_ms > $1 ORDER BY scope_kind, pool_id, model_family, identity_id",
                 &[&now],
             )
             .await?;
@@ -1669,7 +1669,7 @@ impl SchedulerPoolsRepo {
         let c = self.store.db().write().await?;
         Ok(c
             .execute(
-                "DELETE FROM scheduler_sticky_bindings WHERE scope_kind = $1 AND pool_id = $2 AND model_family = $3 AND identity_id = $4",
+                "WITH legacy AS (DELETE FROM scheduler_sticky_bindings WHERE scope_kind = $1 AND pool_id = $2 AND model_family = $3 AND identity_id = $4) DELETE FROM scheduler_seat_bindings WHERE scope_kind = $1 AND pool_id = $2 AND model_family = $3 AND identity_id = $4 AND api_key_id = ''",
                 &[&scope_kind, &pool_id, &model_family, &identity_id],
             )
             .await?
@@ -1680,7 +1680,7 @@ impl SchedulerPoolsRepo {
         let now = now_ms.unwrap_or_else(|| self.store.now_ms());
         let c = self.store.db().write().await?;
         Ok(c.execute(
-            "DELETE FROM scheduler_sticky_bindings WHERE expires_at_ms <= $1",
+            "WITH legacy AS (DELETE FROM scheduler_sticky_bindings WHERE expires_at_ms <= $1) DELETE FROM scheduler_seat_bindings WHERE expires_at_ms <= $1",
             &[&now],
         )
         .await?)

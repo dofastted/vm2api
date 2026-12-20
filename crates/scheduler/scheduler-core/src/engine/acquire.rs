@@ -6,6 +6,7 @@ use crate::admission::{self, AdmittedCandidate};
 use crate::affinity;
 use crate::health::{self, FailureVerdict};
 use crate::idle_first::{self, Occupancy};
+use crate::lease::SessionAncestor;
 use crate::quality_stats::{self, NodeQuality, QualityStats};
 use crate::session_gate::GateHoldGuard;
 use crate::snapshot::IndexedSnapshot;
@@ -19,6 +20,7 @@ use scheduler_proto::{
     StickyEscapeExplain, StickyEscapeReason, SwitchRequest,
 };
 use smallvec::SmallVec;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 impl SchedulerEngine {
@@ -126,6 +128,100 @@ impl SchedulerEngine {
         Ok(Some(hit.response.clone()))
     }
 
+    pub(super) fn verified_parent(
+        &self,
+        req: &AcquireRequest,
+        pool: &PoolConfig,
+        now: u64,
+    ) -> Option<ScopedSessionKey> {
+        self.verified_lineage(req, pool, now).map(|(root, _)| root)
+    }
+
+    pub(super) fn verified_lineage(
+        &self,
+        req: &AcquireRequest,
+        pool: &PoolConfig,
+        now: u64,
+    ) -> Option<(ScopedSessionKey, Option<Arc<SessionAncestor>>)> {
+        let parent = req.parent_session_id.as_deref()?;
+        if parent.is_empty() || parent == req.session_id {
+            return None;
+        }
+        let key = ScopedSessionKey::for_api_key(
+            &pool.id,
+            req.model_family,
+            &req.api_key_scope.api_key_id,
+            parent,
+        );
+        // Removed VMs can still have draining leases, but no longer own parents in this pool.
+        let config = self.config.load();
+        // Before commit only the lease can link the caller's raw ID to a derived ID.
+        for lease in self.leases.iter() {
+            if lease.is_ephemeral_probe
+                || lease.expires_at_ms <= now
+                || lease.session_key.pool_id != key.pool_id
+                || lease.session_key.model_family != key.model_family
+                || lease.session_key.api_key_id != key.api_key_id
+                || !config.is_enabled_member(&pool.id, &lease.node_key)
+            {
+                continue;
+            }
+            let root = lease
+                .parent_session_key
+                .as_ref()
+                .unwrap_or(&lease.session_key);
+            let path = if root == &key {
+                None
+            } else if lease.session_key == key || lease.raw_session_id.as_deref() == Some(parent) {
+                Some(Arc::new(SessionAncestor {
+                    session_id: lease.session_key.session_id.clone(),
+                    raw: lease.raw_session_id.clone(),
+                    parent: lease.ancestors.clone(),
+                }))
+            } else if let Some(ancestor) = lease.ancestors.as_ref().and_then(|p| p.find(parent)) {
+                // A sibling inherits only the path up from its declared parent.
+                Some(ancestor)
+            } else {
+                continue;
+            };
+            return (root.session_id != req.session_id).then(|| (root.clone(), path));
+        }
+        // A completed intermediate is only a link. Authority comes from the
+        // root's live leases (including descendants) or actual idle seat.
+        let (root, path) = self
+            .session_links
+            .get(&key)
+            .filter(|link| link.expires_at_ms > now)
+            .map(|link| (link.root.clone(), Some(link.path.clone())))
+            .unwrap_or((key, None));
+        if root.session_id == req.session_id {
+            return None;
+        }
+        if self.leases.iter().any(|lease| {
+            !lease.is_ephemeral_probe
+                && lease.expires_at_ms > now
+                && (lease.session_key == root || lease.parent_session_key.as_ref() == Some(&root))
+                && config.is_enabled_member(&pool.id, &lease.node_key)
+        }) {
+            return Some((root, path));
+        }
+        let retained = self.session_sticks.get(&root).is_some_and(|stick| {
+            let serving = stick.stand_in_node.as_ref().unwrap_or(&stick.pinned_node);
+            pool.session_sticky_enabled
+                && config.is_enabled_member(&pool.id, serving)
+                && stick.is_primary
+                && stick.expires_at_ms > now
+                && self.nodes.get(serving).is_some_and(|node| {
+                    node.inner
+                        .lock()
+                        .held_seats
+                        .get(&root)
+                        .is_some_and(|seat| seat.is_primary && seat.held_until_ms > now)
+                })
+        });
+        retained.then_some((root, path))
+    }
+
     async fn acquire_inner(
         &self,
         req: AcquireRequest,
@@ -161,6 +257,12 @@ impl SchedulerEngine {
             ),
             _ => (origin_pool, false),
         };
+
+        // The gate is scoped to the entry pool. Preserve the declared ID for every
+        // fallback, switch and queue handoff to verify in its own namespace.
+        let gate_parent = self
+            .verified_parent(&req, start_pool, self.now_ms())
+            .map(|key| key.session_id);
 
         // 2. Admin diagnostic pin_node_key bypass (strictly requires is_admin_diagnostic=true).
         if let Some(pin_key) = req.pin_node_key.as_deref().filter(|s| !s.is_empty()) {
@@ -234,8 +336,9 @@ impl SchedulerEngine {
                     .unwrap_or(normal_wait_ms);
                 match self
                     .session_gates
-                    .acquire(
+                    .acquire_for_parent(
                         &gate_key,
+                        gate_parent.as_deref(),
                         false,
                         start_pool.session_queue_max,
                         first_wait_ms,
@@ -271,8 +374,9 @@ impl SchedulerEngine {
                         } else if remaining_ms > 0 {
                             match self
                                 .session_gates
-                                .acquire(
+                                .acquire_for_parent(
                                     &gate_key,
+                                    gate_parent.as_deref(),
                                     false,
                                     start_pool.session_queue_max,
                                     remaining_ms,
@@ -377,7 +481,13 @@ impl SchedulerEngine {
             }
             gate_guard = Some(
                 self.session_gates
-                    .acquire(&gate_key, false, start_pool.session_queue_max, remaining_ms)
+                    .acquire_for_parent(
+                        &gate_key,
+                        gate_parent.as_deref(),
+                        false,
+                        start_pool.session_queue_max,
+                        remaining_ms,
+                    )
                     .await?,
             );
             gate_wait_ms = t_gate.elapsed().as_millis() as u64;
@@ -954,6 +1064,24 @@ impl SchedulerEngine {
         slot_switch: Option<SlotSwitchExplain>,
         req_deadline: Option<tokio::time::Instant>,
     ) -> Result<AcquireResponse, ScheduleError> {
+        // A gate or spill wait can span a control-plane sync. Keep the gate's
+        // namespace, but re-authorize and plan against the published snapshot.
+        let current = self.config_snapshot();
+        let (snap, start_pool) = if snap.config_version() == current.config_version() {
+            (snap, start_pool)
+        } else {
+            if req.api_key_scope.image_model_ids.is_some() {
+                return Err(ScheduleError::Forbidden("image_policy_conflict".into()));
+            }
+            let origin =
+                current.resolve_authorized_pool(&req.origin_pool_id, &req.api_key_scope)?;
+            let pool = if is_downgraded {
+                current.resolve_trusted_downgrade_pool(&start_pool.id, &req.api_key_scope)?
+            } else {
+                origin
+            };
+            (current.as_ref(), pool)
+        };
         let is_slot_switch = slot_switch.is_some();
         let mut probe_budget = SelectionProbeBudget::default();
         let mut explain = DecisionExplain::new(
@@ -988,8 +1116,9 @@ impl SchedulerEngine {
             self.process_due_cooldown_wakeups();
         }
         let now = self.now_ms();
-        // Walk the authorized pool chain from its root when a response or parent
-        // determines the only slot eligible for admission and queueing.
+        // The issuing slot can be in an authorized fallback pool even after the
+        // parent's seat expires. Use the declared parent for routing only, and
+        // keep the independently verified root for admission and queue counts.
         let continuation_home = req.codex_response_node.clone().or_else(|| {
             req.parent_session_id
                 .as_deref()
@@ -1085,19 +1214,11 @@ impl SchedulerEngine {
                 );
             }
             let own_continuing_node = own_stick.as_ref().map(|s| s.pinned_node.clone());
+            let parent_key = self.verified_parent(req, cur_pool, now);
             let parent_stick = if own_continuing_node.is_none() && cur_pool.session_sticky_enabled {
-                req.parent_session_id
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .and_then(|pid| {
-                        let p_key = ScopedSessionKey::for_api_key(
-                            &cur_pool.id,
-                            req.model_family,
-                            &req.api_key_scope.api_key_id,
-                            pid,
-                        );
-                        affinity::get_live_session_stick(&self.session_sticks, &p_key, now)
-                    })
+                parent_key.as_ref().and_then(|key| {
+                    affinity::get_live_session_stick(&self.session_sticks, key, now)
+                })
             } else {
                 None
             };
@@ -1134,18 +1255,6 @@ impl SchedulerEngine {
             // Exempt the request's own (or parent's) already-held idle seat from its per-request
             // `occupied_seats` view so a session family never treats its own seat as foreign-full.
             if !req.is_ephemeral_probe && !admitted.is_empty() {
-                let parent_key_opt = req
-                    .parent_session_id
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .map(|pid| {
-                        ScopedSessionKey::for_api_key(
-                            &cur_pool.id,
-                            req.model_family,
-                            &req.api_key_scope.api_key_id,
-                            pid,
-                        )
-                    });
                 for cand in &mut admitted {
                     if cand.metrics.occupied_seats > 0 {
                         if let Some(rt) = cand.node_rt.as_deref() {
@@ -1162,7 +1271,7 @@ impl SchedulerEngine {
                                             .get(lk)
                                             .is_some_and(|h| h.held_until_ms > now)
                                 })
-                                || parent_key_opt.as_ref().is_some_and(|pk| {
+                                || parent_key.as_ref().is_some_and(|pk| {
                                     !st.active_sessions.contains_key(pk)
                                         && st
                                             .held_seats
@@ -1229,18 +1338,6 @@ impl SchedulerEngine {
                     && cur_pool.unbound_idle_first_window_seconds > 0
                     && (own_stick.is_none() || skip_gate_is_batch_like)
                 {
-                    let parent_key = req
-                        .parent_session_id
-                        .as_deref()
-                        .filter(|s| !s.is_empty())
-                        .map(|pid| {
-                            ScopedSessionKey::for_api_key(
-                                &cur_pool.id,
-                                req.model_family,
-                                &req.api_key_scope.api_key_id,
-                                pid,
-                            )
-                        });
                     idle_first::compute(
                         &admitted,
                         &self.nodes,
@@ -1805,6 +1902,12 @@ impl SchedulerEngine {
                                 if let Some(cand) = stick
                                     .stand_in_node
                                     .as_ref()
+                                    .or_else(|| {
+                                        stick
+                                            .model_gate_hint
+                                            .as_ref()
+                                            .filter(|_| req.keep_pin_on_model_gate)
+                                    })
                                     .and_then(|sn| admitted.iter().find(|c| c.node_key == *sn))
                                 {
                                     if let Some(slot) = self.try_reserve_candidate(
@@ -1851,22 +1954,14 @@ impl SchedulerEngine {
                                 }
                             }
                         }
-                    } else if let Some(parent_sid) =
-                        req.parent_session_id.as_deref().filter(|s| !s.is_empty())
-                    {
-                        let p_key = ScopedSessionKey::for_api_key(
-                            &cur_pool.id,
-                            req.model_family,
-                            &req.api_key_scope.api_key_id,
-                            parent_sid,
-                        );
+                    } else if let Some(p_key) = &parent_key {
                         let parent_node_key =
-                            affinity::get_live_session_stick(&self.session_sticks, &p_key, now)
+                            affinity::get_live_session_stick(&self.session_sticks, p_key, now)
                                 .map(|s| s.pinned_node)
                                 .or_else(|| {
                                     self.leases.iter().find_map(|entry| {
                                         let lease = entry.value();
-                                        (lease.session_key == p_key && lease.expires_at_ms > now)
+                                        (&lease.session_key == p_key && lease.expires_at_ms > now)
                                             .then(|| lease.node_key.clone())
                                     })
                                 });

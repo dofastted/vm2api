@@ -720,39 +720,35 @@ export function PoolStickyTab({
             />
           </div>
         </div>
-        {strategy === 'cache_first' || strategy === 'inherit' ? (
-          <div className='space-y-1.5 rounded-lg border bg-muted/20 p-3'>
-            <Label htmlFor='pool-idle-first-window' className='text-xs'>
-              无绑定会话空闲优先窗口 unbound_idle_first_window_seconds（0–86400
-              秒，留空跟随全局；仅在生效策略为 cache_first 时生效，未设全局时
-              Claude / Google / 混合池默认 300、其他池为 0；0 关闭）
-            </Label>
-            <div className='flex flex-wrap items-center gap-2'>
-              <Input
-                id='pool-idle-first-window'
-                type='number'
-                min={0}
-                max={86400}
-                step={60}
-                placeholder='留空跟随全局（Claude / Google / 混合池默认 300）'
-                value={idleFirstWindowInput}
-                onChange={(e) => setIdleFirstWindowInput(e.target.value)}
-                className='h-8 max-w-60 font-mono text-xs tabular-nums'
-              />
-              {idleFirstWindowInput !== '' ? (
-                <Button
-                  type='button'
-                  variant='ghost'
-                  size='sm'
-                  className='h-8 text-xs'
-                  onClick={() => setIdleFirstWindowInput('')}
-                >
-                  恢复跟随全局
-                </Button>
-              ) : null}
-            </div>
+        <div className='space-y-1.5 rounded-lg border bg-muted/20 p-3'>
+          <Label htmlFor='pool-idle-first-window' className='text-xs'>
+            会话空闲保留窗口（秒，0–86400，所有策略生效，0 关闭）
+          </Label>
+          <div className='flex flex-wrap items-center gap-2'>
+            <Input
+              id='pool-idle-first-window'
+              type='number'
+              min={0}
+              max={86400}
+              step={1}
+              placeholder='留空跟随全局（默认 300 秒）'
+              value={idleFirstWindowInput}
+              onChange={(e) => setIdleFirstWindowInput(e.target.value)}
+              className='h-8 max-w-60 font-mono text-xs tabular-nums'
+            />
+            {idleFirstWindowInput !== '' ? (
+              <Button
+                type='button'
+                variant='ghost'
+                size='sm'
+                className='h-8 text-xs'
+                onClick={() => setIdleFirstWindowInput('')}
+              >
+                恢复跟随全局
+              </Button>
+            ) : null}
           </div>
-        ) : null}
+        </div>
 
         <div className='space-y-2 border-t pt-3'>
           <div className='grid gap-3 sm:grid-cols-2'>

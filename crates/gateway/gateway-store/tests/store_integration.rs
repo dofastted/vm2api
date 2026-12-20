@@ -4593,3 +4593,396 @@ async fn vm_prompt_mask_override_pg_overlay_and_pre032_fallback() {
     drop(view);
     pg.cleanup().await;
 }
+
+async fn seat_schema(pg: &TestPg, legacy: Option<&str>) {
+    let client = pg.pool.get().await.unwrap();
+    let schema = include_str!("../../../../migrations/008_scheduler_center.sql");
+    let start = schema
+        .find("CREATE TABLE IF NOT EXISTS scheduler_sticky_bindings")
+        .unwrap();
+    let end = schema
+        .find("CREATE TABLE IF NOT EXISTS scheduler_node_penalties")
+        .unwrap();
+    client.batch_execute(&schema[start..end]).await.unwrap();
+    if let Some(sql) = legacy {
+        client.execute(sql, &[]).await.unwrap();
+    }
+    client
+        .batch_execute(include_str!(
+            "../../../../migrations/050_scheduler_session_seats.sql"
+        ))
+        .await
+        .unwrap();
+    client
+        .batch_execute(include_str!(
+            "../../../../migrations/051_scheduler_sticky_callers.sql"
+        ))
+        .await
+        .unwrap();
+    client
+        .batch_execute(include_str!(
+            "../../../../migrations/052_scheduler_stand_in.sql"
+        ))
+        .await
+        .unwrap();
+    client
+        .batch_execute(include_str!(
+            "../../../../migrations/053_scheduler_seat_retirement.sql"
+        ))
+        .await
+        .unwrap();
+    client
+        .batch_execute(include_str!(
+            "../../../../migrations/054_scheduler_seat_generations.sql"
+        ))
+        .await
+        .unwrap();
+    client
+        .batch_execute(include_str!(
+            "../../../../migrations/055_codex_drain_order.sql"
+        ))
+        .await
+        .unwrap();
+    client
+        .batch_execute(include_str!(
+            "../../../../migrations/056_scheduler_admission.sql"
+        ))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn legacy_quota_store_has_no_seat_floors_but_partial_seat_schema_fails() {
+    let Some(pg) = TestPg::open("seat_legacy").await else {
+        return;
+    };
+    let store = SchedulerPersistenceStore::new(pg.db());
+    assert!(store.load_retired_sessions(0).await.unwrap().is_empty());
+    seat_schema(&pg, None).await;
+    let client = pg.pool.get().await.unwrap();
+    client
+        .batch_execute("DROP TABLE scheduler_seat_generations")
+        .await
+        .unwrap();
+    assert!(store.load_retired_sessions(0).await.is_err());
+    drop(client);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn sticky_retirement_fences_unflushed_and_physically_purged_generations() {
+    let Some(pg) = TestPg::open("seat_floor").await else {
+        return;
+    };
+    seat_schema(&pg, None).await;
+    let old = SchedulerPersistenceStore::new(pg.db());
+    let next = SchedulerPersistenceStore::new(pg.db());
+    let batch = |id, generation| {
+        serde_json::from_value::<scheduler_proto::DrainResponse>(serde_json::json!({
+            "batch_id":id,"ok":true,"remaining":0,"sticky_upserts":[{
+            "scope_kind":"session","pool_id":"p","model_family":"claude","identity_id":"P",
+            "node_key":"claude_vm:A","node_type":"claude_vm","node_id":"A","api_key_id":"A",
+            "bound_at_ms":1,"last_seen_ms":2,"generation":generation,"expires_at_ms":60003}]
+        }))
+        .unwrap()
+    };
+    let mut delete = batch(1, 2);
+    delete.sticky_deletes.push(
+        serde_json::from_value(serde_json::to_value(delete.sticky_upserts.remove(0)).unwrap())
+            .unwrap(),
+    );
+    old.persist_drain_batch(&delete).await.unwrap();
+    next.begin_seat_writer_term().await.unwrap();
+    let retired = next.load_retired_sessions(10).await.unwrap();
+    assert_eq!(retired.len(), 1);
+    assert_eq!(retired[0].1, 2);
+    for generation in [0, 1, 2] {
+        let outcome = next
+            .persist_drain_outcome(&batch(3, generation))
+            .await
+            .unwrap();
+        assert_eq!((outcome.written, outcome.rejected_seats), (0, 1));
+    }
+    assert_eq!(next.persist_drain_batch(&batch(2, 3)).await.unwrap(), 1);
+    delete.batch_id = Some(4);
+    assert!(next.persist_drain_outcome(&delete).await.is_err());
+    assert_eq!(
+        next.load_active_sticky_bindings(10).await.unwrap()[0].generation,
+        3
+    );
+    let client = pg.pool.get().await.unwrap();
+    assert_eq!(
+        client
+            .execute(
+                "DELETE FROM scheduler_seat_bindings WHERE expires_at_ms <= 60003",
+                &[]
+            )
+            .await
+            .unwrap(),
+        1
+    );
+    drop(client);
+    assert_eq!(next.load_retired_sessions(60004).await.unwrap()[0].1, 3);
+    assert_eq!(
+        next.persist_drain_outcome(&batch(5, 3))
+            .await
+            .unwrap()
+            .rejected_seats,
+        1
+    );
+    assert_eq!(next.persist_drain_batch(&batch(6, 4)).await.unwrap(), 1);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn sticky_retired_writer_reclaims_revisions_and_fences_delayed_batches() {
+    let Some(pg) = TestPg::open("seat_gc").await else {
+        return;
+    };
+    seat_schema(&pg, None).await;
+    let client = pg.pool.get().await.unwrap();
+    let old = SchedulerPersistenceStore::new(pg.db());
+    let next = SchedulerPersistenceStore::new(pg.db());
+    let rows: Vec<_> = (0..3000).map(|i| serde_json::json!({
+        "scope_kind":"session", "pool_id":"p", "model_family":"openai", "identity_id":format!("fake-{i}"),
+        "node_key":"codex_vm:A", "node_type":"codex_vm", "node_id":"A", "api_key_id":"A",
+        "bound_at_ms":1,"last_seen_ms":2,"idle_since_ms":2,"held_until_ms":1002,"expires_at_ms":60002
+    })).collect();
+    let mut batch: scheduler_proto::DrainResponse = serde_json::from_value(serde_json::json!({
+        "batch_id":2,"ok":true,"remaining":0,"sticky_upserts":rows
+    }))
+    .unwrap();
+    old.persist_drain_batch(&batch).await.unwrap();
+    assert_eq!(
+        client
+            .execute(
+                "DELETE FROM scheduler_seat_bindings WHERE expires_at_ms <= 4000000000000",
+                &[]
+            )
+            .await
+            .unwrap(),
+        3000
+    );
+    let count = async || {
+        client
+            .query_one("SELECT count(*) FROM scheduler_seat_revisions", &[])
+            .await
+            .unwrap()
+            .get::<_, i64>(0)
+    };
+    assert_eq!(count().await, 3000);
+    batch.batch_id = Some(1);
+    old.persist_drain_batch(&batch).await.unwrap();
+    assert!(old.load_active_sticky_bindings(0).await.unwrap().is_empty());
+    let mut fresh = batch.clone();
+    fresh.sticky_upserts.truncate(1);
+    fresh.sticky_upserts[0].identity_id = "new-leader".into();
+    // An old writer that already passed RETURNING must finish its binding
+    // transaction before a disjoint key can advance the global floor.
+    client
+        .batch_execute("BEGIN; INSERT INTO scheduler_seat_revisions VALUES ('[\"in-flight\"]',1,3)")
+        .await
+        .unwrap();
+    let mut promotion = std::pin::pin!(next.persist_drain_batch(&fresh));
+    tokio::select! {
+        result = &mut promotion => panic!("promotion passed an in-flight writer: {result:?}"),
+        _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+    }
+    client.batch_execute("COMMIT").await.unwrap();
+    promotion.await.unwrap();
+    let retired = count().await - 1;
+    batch.batch_id = Some(99);
+    old.persist_drain_batch(&batch).await.unwrap();
+    let after_late = next.load_active_sticky_bindings(0).await.unwrap();
+    drop(client);
+    pg.cleanup().await;
+    assert_eq!((retired, after_late.len()), (0, 1));
+    assert_eq!(after_late[0].identity_id, "new-leader");
+}
+
+#[tokio::test]
+async fn sticky_later_batches_cannot_extend_or_rewind_a_corrected_turn() {
+    let Some(pg) = TestPg::open("seat_order").await else {
+        return;
+    };
+    seat_schema(&pg, None).await;
+    let store = SchedulerPersistenceStore::new(pg.db());
+    let row = |seen: i64, idle: i64, end: Option<i64>| {
+        serde_json::json!({
+            "scope_kind":"session","pool_id":"p","model_family":"claude","identity_id":"P",
+            "node_key":"claude_vm:A","node_type":"claude_vm","node_id":"A","api_key_id":"A",
+            "bound_at_ms":1,"last_seen_ms":seen,"idle_since_ms":idle,"held_until_ms":end,"expires_at_ms":60003
+        })
+    };
+    let long = row(52, 52, Some(30052));
+    let short = row(52, 52, Some(1052));
+    let revoked = row(52, 0, None);
+    let mut observed = Vec::new();
+    for (id, rows) in [
+        vec![short.clone(), long.clone()],
+        vec![short],
+        vec![long.clone()],
+        vec![revoked],
+        vec![long],
+        vec![row(2, 2, Some(30002))],
+        vec![row(53, 53, Some(30053))],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let batch = serde_json::from_value(serde_json::json!({
+            "batch_id":id+1,"ok":true,"remaining":0,"sticky_upserts":rows
+        }))
+        .unwrap();
+        store.persist_drain_batch(&batch).await.unwrap();
+        let saved = store.load_active_sticky_bindings(10).await.unwrap();
+        observed.push((
+            saved[0].last_seen_ms,
+            saved[0].idle_since_ms,
+            saved[0].held_until_ms,
+        ));
+    }
+    pg.cleanup().await;
+    let short = (52, Some(52), Some(1052));
+    let revoked = (52, Some(0), None);
+    assert_eq!(
+        observed,
+        [
+            short,
+            short,
+            short,
+            revoked,
+            revoked,
+            revoked,
+            (53, Some(53), Some(30053))
+        ]
+    );
+}
+
+#[tokio::test]
+async fn sticky_rejected_generation_cannot_fence_a_delayed_new_turn() {
+    let Some(pg) = TestPg::open("seat_rejected").await else {
+        return;
+    };
+    seat_schema(&pg, None).await;
+    let store = SchedulerPersistenceStore::new(pg.db());
+    let batch = |id, generation, seen| {
+        serde_json::from_value::<scheduler_proto::DrainResponse>(serde_json::json!({
+            "batch_id":id,"ok":true,"remaining":0,"sticky_upserts":[{
+            "scope_kind":"session","pool_id":"p","model_family":"claude","identity_id":"P",
+            "node_key":"claude_vm:A","node_type":"claude_vm","node_id":"A","api_key_id":"A",
+            "bound_at_ms":1,"last_seen_ms":seen,"generation":generation,"expires_at_ms":60003}]
+        }))
+        .unwrap()
+    };
+    let mut results = Vec::new();
+    for input in [
+        batch(1, 2, 5002),
+        batch(3, 1, 5003),
+        batch(2, 3, 2),
+        batch(2, 3, 2),
+    ] {
+        let outcome = store.persist_drain_outcome(&input).await.unwrap();
+        results.push((outcome.written, outcome.rejected, outcome.no_op));
+    }
+    let rows = store.load_active_sticky_bindings(0).await.unwrap();
+    pg.cleanup().await;
+    assert_eq!(results, [(1, 0, 0), (0, 1, 0), (1, 0, 0), (0, 0, 1)]);
+    assert_eq!(rows[0].generation, 3);
+}
+
+#[tokio::test]
+async fn sticky_reverse_batches_do_not_resurrect_holds() {
+    let Some(pg) = TestPg::open("reverse").await else {
+        return;
+    };
+    seat_schema(&pg, None).await;
+    let store = SchedulerPersistenceStore::new(pg.db());
+    let batch = |id, idle| {
+        serde_json::from_value::<scheduler_proto::DrainResponse>(serde_json::json!({
+            "batch_id":id,"ok":true,"remaining":0,"sticky_upserts":[{
+            "scope_kind":"session","pool_id":"p","model_family":"claude","identity_id":"P",
+            "node_key":"claude_vm:A","node_type":"claude_vm","node_id":"A","api_key_id":"A",
+            "bound_at_ms":1,"last_seen_ms":2,"idle_since_ms":idle,"expires_at_ms":60003}]
+        }))
+        .unwrap()
+    };
+    store.persist_drain_batch(&batch(2, 0)).await.unwrap();
+    store.persist_drain_batch(&batch(1, 3)).await.unwrap();
+    assert_eq!(
+        store.load_active_sticky_bindings(10).await.unwrap()[0].idle_since_ms,
+        Some(0)
+    );
+    let mut delete = batch(4, 0);
+    delete.sticky_deletes.push(
+        serde_json::from_value(serde_json::to_value(delete.sticky_upserts.remove(0)).unwrap())
+            .unwrap(),
+    );
+    store.persist_drain_batch(&delete).await.unwrap();
+    store.persist_drain_batch(&batch(3, 3)).await.unwrap();
+    assert!(
+        store
+            .load_active_sticky_bindings(10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let next = SchedulerPersistenceStore::new(pg.db());
+    next.persist_drain_batch(&batch(1, 5)).await.unwrap();
+    store.persist_drain_batch(&delete).await.unwrap();
+    assert_eq!(
+        next.load_active_sticky_bindings(10).await.unwrap()[0].idle_since_ms,
+        Some(5)
+    );
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn sticky_batch_preserves_callers_and_scopes_deletes() {
+    let Some(pg) = TestPg::open("seat_scope").await else {
+        return;
+    };
+    let client = pg.pool.get().await.unwrap();
+    let legacy = "INSERT INTO scheduler_sticky_bindings
+        (scope_kind,pool_id,model_family,identity_id,node_type,node_id,bound_at_ms,last_seen_ms,expires_at_ms)
+        VALUES ('session','pool','claude','P','claude_vm','A',1,2,60003)
+        ON CONFLICT(scope_kind,pool_id,model_family,identity_id) DO UPDATE SET last_seen_ms=excluded.last_seen_ms";
+    seat_schema(&pg, Some(legacy)).await;
+    let store = SchedulerPersistenceStore::new(pg.db());
+    let row = |caller: &str| {
+        serde_json::json!({
+            "scope_kind":"session", "pool_id":"pool", "model_family":"claude", "identity_id":"P",
+            "node_key":"claude_vm:A", "node_type":"claude_vm", "node_id":"A", "api_key_id":caller,
+            "bound_at_ms":1, "last_seen_ms":2, "idle_since_ms":3, "stand_in_node":"claude_vm:B", "stood_in":true, "expires_at_ms":60003
+        })
+    };
+    let batch = serde_json::from_value(
+        serde_json::json!({"ok":true,"remaining":0,"sticky_upserts":[row("A"),row("B"),row("B")]}),
+    )
+    .unwrap();
+    store.persist_drain_batch(&batch).await.unwrap();
+    // Old leader flushes after standby migration, then deletes its own hint on rollback.
+    client.execute(legacy, &[]).await.unwrap();
+    let mixed = store.load_active_sticky_bindings(10).await.unwrap();
+    assert_eq!(mixed.len(), 3);
+    assert_eq!(
+        mixed.iter().filter(|row| row.api_key_id.is_empty()).count(),
+        1
+    );
+    assert_eq!(client.execute("DELETE FROM scheduler_sticky_bindings WHERE scope_kind='session' AND pool_id='pool' AND model_family='claude' AND identity_id='P'", &[]).await.unwrap(), 1);
+    assert_eq!(
+        store.load_active_sticky_bindings(10).await.unwrap().len(),
+        2
+    );
+    let delete = serde_json::from_value(
+        serde_json::json!({"ok":true,"remaining":0,"sticky_deletes":[row("B")]}),
+    )
+    .unwrap();
+    store.persist_drain_batch(&delete).await.unwrap();
+    let rows = store.load_active_sticky_bindings(10).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].api_key_id, "A");
+    assert_eq!(rows[0].stand_in_node.as_deref(), Some("claude_vm:B"));
+    drop(client);
+    pg.cleanup().await;
+}

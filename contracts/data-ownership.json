@@ -252,6 +252,11 @@
     "rust"
    ]
   },
+  "scheduler_admission_state": {
+   "writers": [
+    "rust"
+   ]
+  },
   "scheduler_credential_health_states": {
    "writers": [
     "node",
@@ -279,6 +284,26 @@
   "scheduler_pools": {
    "writers": [
     "node",
+    "rust"
+   ]
+  },
+  "scheduler_seat_bindings": {
+   "writers": [
+    "rust"
+   ]
+  },
+  "scheduler_seat_generations": {
+   "writers": [
+    "rust"
+   ]
+  },
+  "scheduler_seat_revisions": {
+   "writers": [
+    "rust"
+   ]
+  },
+  "scheduler_seat_writer_floor": {
+   "writers": [
     "rust"
    ]
   },

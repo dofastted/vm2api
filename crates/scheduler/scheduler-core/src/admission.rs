@@ -3639,6 +3639,7 @@ mod api_endpoint_protocol_tests {
             protocol: CompactString::from(protocol),
             machine_id: None,
             session_id: CompactString::const_new("sess-1"),
+            raw_session_id: None,
             legacy_session_id: None,
             session_id_source: None,
             parent_session_id: None,

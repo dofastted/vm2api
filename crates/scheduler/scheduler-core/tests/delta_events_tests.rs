@@ -7,6 +7,13 @@ use scheduler_proto::*;
 fn sample_sticky(id: &str, node: &str, generation: u64) -> StickyBindingDto {
     let now = scheduler_core::now_ms();
     StickyBindingDto {
+        stand_in_node: None,
+        is_primary: true,
+        raw_session_id: None,
+        root_session_id: None,
+        idle_since_ms: None,
+        held_until_ms: None,
+        api_key_id: Default::default(),
         scope_kind: StickyScopeKind::Machine,
         pool_id: CompactString::const_new("pool_1"),
         model_family: ModelFamily::Claude,
@@ -36,6 +43,48 @@ fn dirty_delta_ring_deduplicates_updates_to_same_key() {
     assert_eq!(d.sticky_upserts.len(), 1);
     assert_eq!(d.sticky_upserts[0].node_key, "claude_vm:vm3");
     assert_eq!(d.sticky_upserts[0].generation, 3);
+}
+
+#[test]
+fn dirty_delta_ring_prefers_recreated_generation_despite_clock_rollback() {
+    let ring = DirtyDeltaRing::new();
+    let mut old = sample_sticky("P", "A", 1);
+    old.scope_kind = StickyScopeKind::Session;
+    old.api_key_id = "A".into();
+    old.idle_since_ms = Some(0);
+    let mut new = old.clone();
+    new.generation = 2;
+    new.last_seen_ms -= 5000;
+    new.idle_since_ms = Some(new.last_seen_ms);
+    ring.record_sticky_upsert(old.clone());
+    let first = ring.drain(1, None, false);
+    ring.record_sticky_upsert(new);
+    ring.record_sticky_upsert(old);
+    let next = ring.drain(1, first.batch_id, false);
+    assert_eq!(next.sticky_upserts.len(), 1);
+    assert_eq!(next.sticky_upserts[0].generation, 2);
+}
+
+#[test]
+fn dirty_delta_ring_keeps_tighter_session_turn_across_late_upserts() {
+    let ring = DirtyDeltaRing::new();
+    let mut row = sample_sticky("P", "A", 1);
+    row.scope_kind = StickyScopeKind::Session;
+    row.api_key_id = "A".into();
+    row.machine_id = None;
+    row.idle_since_ms = Some(row.last_seen_ms);
+    row.held_until_ms = Some(row.last_seen_ms + 30_000);
+    let mut revoked = row.clone();
+    revoked.idle_since_ms = Some(0);
+    revoked.held_until_ms = None;
+    ring.record_sticky_upsert(revoked);
+    let batch = ring.drain(1, None, false);
+    ring.record_sticky_upsert(row.clone());
+    row.last_seen_ms -= 50;
+    ring.record_sticky_upsert(row);
+    let resend = ring.drain(1, None, false);
+    assert_eq!(resend.sticky_upserts[0].idle_since_ms, Some(0));
+    assert_eq!(ring.drain(1, batch.batch_id, true).remaining, 0);
 }
 
 #[test]
@@ -356,6 +405,7 @@ async fn bootstrap_hydrates_reset_watermarks_without_dirtying_and_drains_on_dele
             protocol: CompactString::const_new("anthropic"),
             machine_id: None,
             session_id: CompactString::const_new("s_hyd"),
+            raw_session_id: None,
             legacy_session_id: None,
             session_id_source: None,
             parent_session_id: None,
@@ -421,7 +471,7 @@ async fn bootstrap_hydrates_reset_watermarks_without_dirtying_and_drains_on_dele
     assert_eq!(drained.sticky_reset_watermarks.len(), 1);
     assert_eq!(
         drained.sticky_reset_watermarks[0].scope_key,
-        "session:s_hyd"
+        r#"seat:["session","pool_wm","claude","s_hyd","k1"]"#
     );
     assert_eq!(drained.sticky_reset_watermarks[0].reset_generation, 6);
 

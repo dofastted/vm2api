@@ -1288,6 +1288,7 @@ pub(super) async fn execute_unified_wires_exit_id_to_suppress_shared_proxy_poiso
                 protocol: CompactString::const_new("google.gemini"),
                 machine_id: None,
                 session_id: CompactString::const_new("sess_warm"),
+                raw_session_id: None,
                 legacy_session_id: None,
                 session_id_source: None,
                 parent_session_id: None,

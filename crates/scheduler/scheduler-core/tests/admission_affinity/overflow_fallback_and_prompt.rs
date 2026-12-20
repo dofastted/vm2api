@@ -498,6 +498,13 @@ pub(crate) async fn subagent_follows_parent_vm_and_respects_max_subagents_limit(
             ..Default::default()
         },
         active_sticky_bindings: vec![StickyBindingDto {
+            stand_in_node: None,
+            is_primary: true,
+            raw_session_id: None,
+            root_session_id: None,
+            idle_since_ms: None,
+            held_until_ms: None,
+            api_key_id: "k1".into(),
             scope_kind: StickyScopeKind::Session,
             pool_id: CompactString::const_new("pool_1"),
             model_family: ModelFamily::Claude,
