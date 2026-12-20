@@ -158,6 +158,39 @@ async fn revoked_other_engine() {
 
 const AT: &str = "2026-12-20T00:00:00Z";
 
+#[tokio::test]
+#[ignore = "isolated PG18"]
+async fn legacy_seven_column_ban() {
+    let _guard = PG_SLOT.lock().await;
+    for vm in [versioned("fake-a", 1), codex_vm_with_account("fake-a")] {
+        let pg = fresh_database(CLOCK_T0 + 1).await.unwrap();
+        let store = persistence(&pg).await;
+        pg.db().write().await.unwrap().execute("INSERT INTO scheduler_node_penalties(node_type,node_id,model_scope,reason,cooldown_until_ms,ladder_step,updated_at) VALUES ('codex_vm','vm-test','*','permanent_ban',4611686018427387903,0,$1)",&[&AT]).await.unwrap();
+        let engine = boot_standby(&vm, None, CLOCK_T0 + 1).0;
+        let rows = store
+            .load_penalties_for_topology(CLOCK_T0 + 1, |key| {
+                engine.config_snapshot().codex_grant(key)
+            })
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        engine.hydrate_persisted_state(&[], &rows, &[]);
+        control_plane_tick(&engine, &vm, None);
+        assert!(live_node(&engine).permanent_unschedulable);
+        replace(&pg, &versioned("fake-b", 2)).await;
+        let cold = boot_standby(&versioned("fake-b", 2), None, CLOCK_T0 + 2).0;
+        let rows = store
+            .load_penalties_for_topology(CLOCK_T0 + 2, |key| {
+                cold.config_snapshot().codex_grant(key)
+            })
+            .await
+            .unwrap();
+        cold.hydrate_persisted_state(&[], &rows, &[]);
+        reset_fixture(&pg).await;
+        assert!(!live_node(&cold).permanent_unschedulable);
+    }
+}
+
 pub(super) async fn package_write(
     pg: Option<&vm2_store::Store>,
     vm: &Value,

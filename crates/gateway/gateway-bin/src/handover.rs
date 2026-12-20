@@ -49,7 +49,11 @@ pub async fn hydrate_scheduler_state_from_store(
             return Err(e);
         }
     };
-    let penalties = match store.load_active_node_penalties(now_ms).await {
+    let snapshot = engine.config_snapshot();
+    let penalties = match store
+        .load_penalties_for_topology(now_ms, |key| snapshot.codex_grant(key))
+        .await
+    {
         Ok(rows) => rows,
         Err(e) => {
             warn!(context, table = "scheduler_node_penalties", error = %e, "failed to load scheduler state table from DB");

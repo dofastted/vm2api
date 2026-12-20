@@ -136,6 +136,51 @@ impl SchedulerPersistenceStore {
         }
     }
 
+    /// A seven-column penalty belongs to the first topology observed at upgrade.
+    /// Once a generation has been claimed, never attach a late legacy write to it.
+    pub async fn load_penalties_for_topology(
+        &self,
+        now_ms: u64,
+        grant_for: impl Fn(&str) -> Option<scheduler_proto::CodexGrant>,
+    ) -> Result<Vec<NodePenaltyDto>, StoreError> {
+        let rows = self.load_active_node_penalties(now_ms).await?;
+        let mut legacy = BTreeMap::new();
+        for p in &rows {
+            if p.node_type == NodeType::CodexVm
+                && p.codex_grant.is_empty()
+                && let Some(grant) = grant_for(&p.node_key)
+                && !grant.is_empty()
+            {
+                legacy.insert(p.node_id.as_str(), grant);
+            }
+        }
+        if legacy.is_empty() {
+            return Ok(rows);
+        }
+        let StoreDatabase::Postgres(pool) = &self.db;
+        let mut client = pool
+            .get()
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let db_error = |e: tokio_postgres::Error| StoreError::Database(e.to_string());
+        for (id, grant) in legacy {
+            let tx = client.transaction().await.map_err(db_error)?;
+            tx.query_one(
+                "SELECT pg_advisory_xact_lock(hashtext('codex_slot_runtime'),hashtext($1))",
+                &[&id],
+            )
+            .await
+            .map_err(db_error)?;
+            if tx.query_opt("SELECT 1 FROM codex_slot_revision WHERE vm_id=$1 AND grant_version IS NOT NULL FOR UPDATE",&[&id]).await.map_err(db_error)?.is_none()
+                && crate::codex_grant::claim_codex_grant(&tx,id,&grant).await.map_err(db_error)? {
+                tx.execute("UPDATE scheduler_node_penalties SET codex_grant=$2 WHERE node_type='codex_vm' AND node_id=$1 AND codex_grant IS NULL",&[&id,&serde_json::json!(grant).to_string()]).await.map_err(db_error)?;
+            }
+            tx.commit().await.map_err(db_error)?;
+        }
+        drop(client);
+        self.load_active_node_penalties(now_ms).await
+    }
+
     /// Load all active `scheduler_node_penalties` rows (gracefully empty if table is absent).
     pub async fn load_active_node_penalties(
         &self,
