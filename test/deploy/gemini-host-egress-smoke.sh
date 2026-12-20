@@ -25,7 +25,8 @@ ip netns exec gemini-fixture python3 - <<'PY' &
 import socket
 
 with socket.create_server(("192.0.2.5", 1080)) as server:
-    server.settimeout(5)
+    # Network boundary checks run before the first proxy connection.
+    server.settimeout(20)
     connection, _ = server.accept()
     with connection, connection.makefile("rb") as stream:
         connection.settimeout(3)
@@ -41,6 +42,20 @@ trap 'kill "$proxy_pid" "${egress_pid:-}" 2>/dev/null || true' EXIT
 helper="$1/scripts/gemini-host-egress.sh"
 bash "$helper" start 0 0 192.0.2.5 1080
 if bash "$helper" start 0 0 192.0.2.5 1080; then exit 1; fi
+# Independent exits beyond the former eight-slot limit, including /24 boundaries.
+# Keep slot 0 live while creating and removing different-proxy networks.
+for slot in 8 63 64 255; do
+    bash "$helper" start "$slot" 0 192.0.2.6 1080
+    ip -n "vm2agy$slot" -4 address show "vm2agy${slot}p" | \
+        grep -F "198.18.$((252 + slot / 64)).$((4 * (slot % 64) + 2))/30"
+done
+for slot in 8 63 64 255; do
+    bash "$helper" stop "$slot" 0 192.0.2.6 1080
+    [[ ! -e /run/netns/vm2agy$slot ]]
+    if ip link show "vm2agy${slot}h" >/dev/null 2>&1; then exit 1; fi
+    if nft list table inet "vm2agy$slot" >/dev/null 2>&1; then exit 1; fi
+done
+ip -n vm2agy0 link show vm2agy0p >/dev/null
 ip netns exec vm2agy0 "$2" --socks socks5h://192.0.2.5:1080 --listen 127.0.0.1:1080 --dns 127.0.0.1:1053 &
 egress_pid=$!
 for attempt in {1..30}; do

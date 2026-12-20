@@ -65,6 +65,7 @@ const CLEANUP_INTERVAL_MS = 10 * 60 * 1000
 const PG_TOTAL_ROWS_CACHE_TTL_MS = 30_000
 const SQLITE_TOTAL_ROWS_CACHE_TTL_MS = 5_000
 const INFLIGHT_COUNT_CACHE_TTL_MS = 2_000
+const MAX_LIVE_HEARTBEAT_MS = 24 * 60 * 60 * 1000
 const TOTALS_SWR_FRESH_TTL_MS = 15_000
 const TOTALS_SWR_HARD_TTL_MS = 60_000
 const ROLLUP_HOUR_MS = 3_600_000
@@ -1144,6 +1145,29 @@ export class RequestLogStore {
     bind(req, 'aborted', onAbort)
     bind(req, 'close', onReqClose)
     bind(res, 'close', onResClose)
+    // A stream can stay in one phase for longer than the orphan TTL. Renew
+    // only while the response is open and bound to this request lifecycle.
+    const liveLogs = this._getCache()?.liveLogs
+    if (res && liveLogs?.updatePhase && liveLogs.reqTtlMs) {
+      const heartbeat = setInterval(
+        () => {
+          if (
+            ctx._liveSettled ||
+            res.destroyed ||
+            res.closed ||
+            res.writableEnded ||
+            Date.now() - ctx.t0 >= MAX_LIVE_HEARTBEAT_MS
+          ) {
+            clearInterval(heartbeat)
+            return
+          }
+          this.updatePhase(ctx.request_id, {}, true)
+        },
+        Math.min(60_000, Math.floor(liveLogs.reqTtlMs / 3)),
+      )
+      heartbeat.unref()
+      cleanups.push(() => clearInterval(heartbeat))
+    }
     const detach = () => {
       if (ctx._detachLifecycle === detach) ctx._detachLifecycle = null
       for (const fn of cleanups.splice(0)) fn()
@@ -1168,7 +1192,7 @@ export class RequestLogStore {
    * Non-blocking phase/attempt/TTFT update for an in-flight request.
    * Forwards to `LiveLogCache.updatePhase()` (microtask coalesced, zero PG write).
    */
-  updatePhase(requestId, patch = {}) {
+  updatePhase(requestId, patch = {}, heartbeat = false) {
     const id = typeof requestId === 'object' ? requestId?.request_id : requestId
     if (!id || !patch || typeof patch !== 'object') return
     try {
@@ -1178,7 +1202,7 @@ export class RequestLogStore {
           patch.vm_id && patch.vm_owner_user_id === undefined
             ? { ...patch, vm_owner_user_id: this._resolveVmOwner(patch.vm_id) }
             : patch
-        liveLogs.updatePhase(id, enrichedPatch)
+        liveLogs.updatePhase(id, enrichedPatch, heartbeat)
       }
     } catch {}
   }
