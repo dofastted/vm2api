@@ -154,6 +154,22 @@ export function parseBindingsDraft(text: string): BindingsDraftResult {
 }
 
 /**
+ * 服务端 PUT 回包里的 `bindings`：只有「普通对象、每个值都是字符串数组」才认作服务端
+ * 实际保存的整表，可以直接写回缓存；其余形状一律返回 null（不可信，需要重新读取）。
+ */
+export function savedBindingsOf(saved: unknown): Bindings | null {
+  if (!isPlainObject(saved)) return null
+  const out: Bindings = {}
+  for (const [user, keys] of Object.entries(saved)) {
+    if (!Array.isArray(keys) || !keys.every((k) => typeof k === 'string')) {
+      return null
+    }
+    out[user] = [...keys]
+  }
+  return out
+}
+
+/**
  * 比对提交的绑定与服务端返回的 `bindings`。返回差异说明，空数组表示完全一致
  * （Key 顺序不计）。
  */

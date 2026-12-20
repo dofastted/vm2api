@@ -14,7 +14,7 @@ const h = vi.hoisted(() => ({
   mutations: [] as Array<{
     options: {
       mutationFn: (v: unknown) => Promise<unknown>
-      onSuccess?: (data: unknown, vars: unknown) => void
+      onSuccess?: (data: unknown, vars: unknown) => unknown
     }
     mutate: ReturnType<typeof vi.fn>
   }>,
@@ -45,10 +45,19 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@tanstack/react-query')>()
   return {
     ...actual,
-    useQueryClient: () => ({ invalidateQueries: vi.fn() }),
+    // 这组测试只驱动单个组件；真实 QueryClient 下的重挂与读写时序见 bindings-save-race.test.tsx。
+    useQueryClient: () => ({
+      invalidateQueries: vi.fn(async () => {}),
+      cancelQueries: vi.fn(async () => {}),
+      setQueryData: vi.fn(),
+      isMutating: () => (h.pending ? 1 : 0),
+      isFetching: () => 0,
+    }),
+    useIsMutating: () => (h.pending ? 1 : 0),
     useQuery: (opts: { queryKey: readonly unknown[] }) => ({
       data: h.queryData[String(opts.queryKey[2])],
       isLoading: false,
+      isFetching: false,
       error: null,
     }),
     useInfiniteQuery: (opts: { queryKey: readonly unknown[] }) => ({
@@ -160,7 +169,7 @@ describe('BindingsTab (P1-4)', () => {
     // 服务端丢掉了 key_two：不能只说「已保存」。
     h.active = true
     h.cursor = 0
-    h.mutations[0].options.onSuccess?.(
+    await h.mutations[0].options.onSuccess?.(
       { bindings: { alice: ['key_demo'] } },
       call[0]
     )
@@ -171,11 +180,11 @@ describe('BindingsTab (P1-4)', () => {
     expect(html).toContain('「alice」的 Key「key_two」被丢弃')
   })
 
-  it('says 已保存 only when the server kept exactly what was sent', () => {
+  it('says 已保存 only when the server kept exactly what was sent', async () => {
     type('{"alice":["key_demo"]}')
     clickSave()
     const vars = h.mutations[0].mutate.mock.calls[0][0]
-    h.mutations[0].options.onSuccess?.(
+    await h.mutations[0].options.onSuccess?.(
       { bindings: { alice: ['key_demo'] } },
       vars
     )
@@ -248,11 +257,11 @@ describe('BindingsTab slow save (Round 2 P2-6)', () => {
     const tree = renderFn(BindingsTab, {})
     ;(find(tree, (el) => el.type === Button)[0].props.onClick as () => void)()
   }
-  const succeed = (vars: unknown) => {
+  const succeed = async (vars: unknown) => {
     h.active = true
     h.cursor = 0
     try {
-      h.mutations[0].options.onSuccess?.(
+      await h.mutations[0].options.onSuccess?.(
         { bindings: { alice: ['key_1'] } },
         vars
       )
@@ -269,7 +278,7 @@ describe('BindingsTab slow save (Round 2 P2-6)', () => {
     expect(saveBtn[0].props.disabled).toBe(true)
   })
 
-  it('never reverts an edit made while a delayed PUT is in flight', () => {
+  it('never reverts an edit made while a delayed PUT is in flight', async () => {
     type('{"alice":["key_1"]}')
     clickSave()
     const { mutate, options } = h.mutations[0]
@@ -285,7 +294,7 @@ describe('BindingsTab slow save (Round 2 P2-6)', () => {
     h.active = true
     h.cursor = 0
     try {
-      options.onSuccess?.({ bindings: { alice: ['key_1'] } }, vars)
+      await options.onSuccess?.({ bindings: { alice: ['key_1'] } }, vars)
     } finally {
       h.active = false
     }
@@ -293,12 +302,12 @@ describe('BindingsTab slow save (Round 2 P2-6)', () => {
     expect(mutate).toHaveBeenCalledTimes(1)
   })
 
-  it('clears the draft when nothing changed during the save', () => {
+  it('clears the draft when nothing changed during the save', async () => {
     h.queryData.bindings = { bindings: { alice: ['key_1'] } }
     type('{"alice":["key_1"],"bob":[]}')
     clickSave()
     const vars = h.mutations[0].mutate.mock.calls[0][0]
-    succeed(vars)
+    await succeed(vars)
     // 草稿清空后回到服务端数据。
     expect(textarea().props.value).toBe(
       JSON.stringify({ alice: ['key_1'] }, null, 2)

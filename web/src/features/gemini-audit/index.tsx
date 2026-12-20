@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import {
   useInfiniteQuery,
+  useIsMutating,
   useMutation,
   useQuery,
   useQueryClient,
@@ -33,6 +34,7 @@ import {
   bindingsRequestBody,
   diffSavedBindings,
   parseBindingsDraft,
+  savedBindingsOf,
   type Bindings,
 } from './bindings'
 import { keepPreviousForSameAs } from './preview-as'
@@ -659,10 +661,17 @@ function StatTable({
   )
 }
 
+const BINDINGS_KEY = ['panel', 'gv', 'bindings'] as const
+/**
+ * 整表保存的固定 key：标签页切换会卸载 `BindingsTab`，重挂后的新 `useMutation`
+ * 看不到上一次在途的 PUT，只能按 key 在 MutationCache 里查。
+ */
+const BINDINGS_SAVE_KEY = ['panel', 'gv', 'bindings', 'save'] as const
+
 export function BindingsTab() {
   const qc = useQueryClient()
   const q = useQuery({
-    queryKey: ['panel', 'gv', 'bindings'],
+    queryKey: BINDINGS_KEY,
     queryFn: () =>
       api<{ bindings: Record<string, string[]> }>('/api/panel/gv/bindings'),
   })
@@ -670,25 +679,56 @@ export function BindingsTab() {
   const [draftError, setDraftError] = useState<string | null>(null)
   const [saveIssues, setSaveIssues] = useState<string[]>([])
   const text = draft ?? JSON.stringify(q.data?.bindings || {}, null, 2)
+  // 跨重挂共享：任何一次整表 PUT 在途都锁住编辑和保存。
+  const saving = useIsMutating({ mutationKey: BINDINGS_SAVE_KEY }) > 0
+  // 正在从服务端重新读取：保存要等读完；没有草稿时编辑器显示的是旧缓存，也不能编辑。
+  const refreshing = q.isFetching
   const save = useMutation({
+    mutationKey: BINDINGS_SAVE_KEY,
     mutationFn: ({ bindings }: { bindings: Bindings; text: string }) =>
       api<{ bindings?: unknown }>('/api/panel/gv/bindings', {
         method: 'PUT',
         body: bindingsRequestBody(bindings),
       }),
-    onSuccess: (res, submitted) => {
+    // 组件已卸载时这里照样执行：缓存更新只依赖 QueryClient，不依赖组件状态。
+    onSuccess: async (res, submitted) => {
       // 后端会静默规整/丢弃不合约的项再整表覆盖：核对它实际收下的内容。
       const issues = diffSavedBindings(submitted.bindings, res?.bindings)
+      const saved = savedBindingsOf(res?.bindings)
+      if (saved) {
+        // 先丢掉 PUT 之前发出的读取，免得旧表在回包之后落进缓存。
+        await qc.cancelQueries({ queryKey: BINDINGS_KEY })
+        qc.setQueryData(BINDINGS_KEY, { bindings: saved })
+      }
       setSaveIssues(issues)
-      // 只清掉与提交时相同的草稿：保存期间若又改了内容，保留新内容。
-      setDraft((cur) => (cur === submitted.text ? null : cur))
-      if (issues.length) toast.warning('已保存，但服务端收下的内容与提交不一致')
-      else toast.success('已保存')
-      qc.invalidateQueries({ queryKey: ['panel', 'gv'] })
+      if (saved) {
+        // 缓存已是服务端实际保存的整表，再清掉与提交时相同的草稿；保存期间又改过的保留。
+        setDraft((cur) => (cur === submitted.text ? null : cur))
+        if (issues.length) {
+          toast.warning('已保存，但服务端收下的内容与提交不一致')
+        } else toast.success('已保存')
+      } else {
+        // 回包无法识别：保留草稿，重新读取完成前不开放保存。
+        toast.warning('保存结果无法确认，已保留草稿并重新读取')
+      }
+      // 回包可信时绑定表已写回缓存，不必再读；不可信时连绑定表一起重新读取（同步发起，
+      // 读取期间 `isFetching` 锁住保存）。不等其余 gv 查询读完，免得保存锁被拖长。
+      void qc.invalidateQueries({
+        queryKey: ['panel', 'gv'],
+        predicate: saved
+          ? (query) => query.queryKey[2] !== 'bindings'
+          : undefined,
+      })
     },
     onError: (e: Error) => toast.error(e.message),
   })
   const submit = () => {
+    if (
+      qc.isMutating({ mutationKey: BINDINGS_SAVE_KEY }) > 0 ||
+      qc.isFetching({ queryKey: BINDINGS_KEY }) > 0
+    ) {
+      return
+    }
     const parsed = parseBindingsDraft(text)
     if (!parsed.ok) {
       setDraftError(parsed.error)
@@ -708,9 +748,10 @@ export function BindingsTab() {
         <Textarea
           className='min-h-48 font-mono text-xs'
           value={text}
-          // 保存中锁定输入，避免慢回包把期间的修改冲掉。
-          disabled={save.isPending}
-          aria-busy={save.isPending || undefined}
+          // 保存中锁定输入，避免慢回包把期间的修改冲掉；重新读取时没有草稿也锁定，
+          // 不能在旧缓存上改出一份旧表。
+          disabled={saving || (draft == null && refreshing)}
+          aria-busy={saving || refreshing || undefined}
           aria-invalid={draftError ? true : undefined}
           aria-describedby={draftError ? 'gv-bindings-error' : undefined}
           onChange={(e) => {
@@ -742,8 +783,8 @@ export function BindingsTab() {
             </ul>
           </div>
         ) : null}
-        <Button disabled={save.isPending} onClick={submit}>
-          保存
+        <Button disabled={saving || refreshing} onClick={submit}>
+          {saving ? '保存中…' : refreshing ? '读取中…' : '保存'}
         </Button>
       </div>
     </QueryGate>
