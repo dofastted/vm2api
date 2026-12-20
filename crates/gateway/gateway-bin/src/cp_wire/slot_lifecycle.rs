@@ -2090,10 +2090,33 @@ const INVENTORY_SETTINGS_SQL: &str = "SELECT key, value FROM settings WHERE key 
 
 /// Whole read-only collection (files, PG, CRAG, hosts, residue, Gemini, archive): well under the
 /// 180 s `slot-reconciler` job deadline, which aborts the task, so a slow source leaves time to
-/// publish a report and run the fixes.
+/// publish a report and run the fixes. Each phase below has its own bound and degrades to a
+/// "not read" source on timeout, so this outer bound is only a backstop.
 const INVENTORY_COLLECT_BUDGET: Duration = Duration::from_secs(120);
-/// Every host's Docker listing together; a host not done by then is reported `timed out`.
-const INVENTORY_HOSTS_BUDGET: Duration = Duration::from_secs(60);
+/// Slot record files.
+const INVENTORY_FILES_READ: Duration = Duration::from_secs(15);
+/// The read-only PG transaction (connection acquire included).
+const INVENTORY_DB_READ: Duration = Duration::from_secs(30);
+/// Hosts, egress residue, Gemini and CRAG are read concurrently, each within its own bound;
+/// this is the longest of them.
+const INVENTORY_HOSTS_BUDGET: Duration = Duration::from_secs(50);
+/// The egress residue scan (Docker networks / containers, host bridges and chains).
+const INVENTORY_RESIDUE_SCAN: Duration = Duration::from_secs(50);
+/// The Gemini host's `list`.
+const INVENTORY_GEMINI_LIST: Duration = Duration::from_secs(30);
+/// The CRAG subscription files.
+const INVENTORY_CRAG_READ: Duration = Duration::from_secs(10);
+const _: () = assert!(
+    INVENTORY_FILES_READ.as_secs()
+        + INVENTORY_DB_READ.as_secs()
+        + INVENTORY_HOSTS_BUDGET.as_secs()
+        + 15
+        <= INVENTORY_COLLECT_BUDGET.as_secs()
+        && INVENTORY_RESIDUE_SCAN.as_secs() <= INVENTORY_HOSTS_BUDGET.as_secs()
+        && INVENTORY_GEMINI_LIST.as_secs() <= INVENTORY_HOSTS_BUDGET.as_secs()
+        && INVENTORY_CRAG_READ.as_secs() <= INVENTORY_HOSTS_BUDGET.as_secs()
+        && INVENTORY_COLLECT_BUDGET.as_secs() + 30 <= 180
+);
 /// One Docker GET of one host.
 const INVENTORY_HOST_READ: Duration = Duration::from_secs(25);
 /// Hosts listed at once.
@@ -2188,6 +2211,7 @@ fn inventory_read_slot_files(root: &std::path::Path) -> Value {
     let mut errors = Vec::new();
     let mut vm_dirs = Vec::new();
     let mut chat_files = Vec::new();
+    let mut record_names: HashSet<String> = HashSet::new();
     for e in entries {
         let e = match e {
             Ok(e) => e,
@@ -2199,6 +2223,9 @@ fn inventory_read_slot_files(root: &std::path::Path) -> Value {
         let Ok(name) = e.file_name().into_string() else {
             continue;
         };
+        if vm2_slot::vm_file::is_vm_record_file(&name) {
+            record_names.insert(name.clone());
+        }
         let ft = match e.file_type() {
             Ok(ft) => ft,
             Err(err) => {
@@ -2223,6 +2250,25 @@ fn inventory_read_slot_files(root: &std::path::Path) -> Value {
         .into_iter()
         .map(|(_, o)| to_serde(&JsValue::Object(o)))
         .collect();
+    // `scan_vm_records` enumerates the directory again: a record this listing saw that the scan
+    // neither returned nor skipped (an entry error there) is an error, never a missing slot.
+    for v in &vms {
+        if let Some(id) = v.get("id").and_then(Value::as_str) {
+            record_names.remove(&format!("{id}.json"));
+        }
+    }
+    for sk in &skipped {
+        use vm2_slot::vm_file::SkippedRecord;
+        match sk {
+            SkippedRecord::Unreadable(f) | SkippedRecord::NoId(f) => record_names.remove(f),
+            SkippedRecord::IdMismatch { file, .. } => record_names.remove(file),
+        };
+    }
+    let mut unlisted: Vec<String> = record_names.into_iter().collect();
+    unlisted.sort();
+    for name in unlisted {
+        errors.push(json!(format!("{name}: not read by the record scan")));
+    }
     for sk in skipped {
         use vm2_slot::vm_file::SkippedRecord;
         errors.push(json!(match sk {
@@ -2317,6 +2363,31 @@ fn scoped_active_vm_items(settings: &Value, vms: Option<&Vec<Value>>) -> Vec<Val
         }));
     }
     out
+}
+
+/// `snap.egressResidue`: the residue scan against the complete live set, within `limit`. A
+/// partial slot list is not scanned (`unavailable: [slot_files]`), and a scan that does not
+/// finish in time is `unavailable: [timed_out]` (partial A2_full coverage, no items).
+async fn residue_phase<F, Fut>(files: &Value, proxies: &[Value], scan: F, limit: Duration) -> Value
+where
+    F: FnOnce(vm2_slot::egress::residue::LiveSet) -> Fut,
+    Fut: std::future::Future<Output = vm2_slot::egress::residue::Scan>,
+{
+    let live = match egress_live_set(files, proxies) {
+        Ok(live) => live,
+        // A partial slot list would make every exit of an unread slot look orphaned.
+        Err(source) => return json!({ "items": [], "unavailable": [source] }),
+    };
+    match tokio::time::timeout(limit, scan(live)).await {
+        Ok(scan) => {
+            let items: Vec<Value> = vm2_slot::egress::residue::residue_items(&scan, true)
+                .into_iter()
+                .map(|it| json!({ "kind": it.kind, "name": it.name, "reason": it.reason }))
+                .collect();
+            json!({ "items": items, "unavailable": scan.unavailable })
+        }
+        Err(_) => json!({ "items": [], "unavailable": ["timed_out"] }),
+    }
 }
 
 /// The egress residue live set: complete only when every slot record was read. `Err` names the
@@ -2579,10 +2650,20 @@ impl GatewaySlotReconcileRuntime {
     /// reported as skipped (never as orphans); fixes re-read the live state on their own.
     async fn collect_snapshot(&self) -> CollectedSnapshot {
         let root = self.slots.project_root.clone();
-        let root2 = root.clone();
-        let files = tokio::task::spawn_blocking(move || inventory_read_slot_files(&root2))
-            .await
-            .unwrap_or_else(|e| json!({ "vms": null, "vmDirs": null, "chatFiles": [], "errors": [e.to_string()] }));
+        let files = match tokio::time::timeout(
+            INVENTORY_FILES_READ,
+            tokio::task::spawn_blocking(move || inventory_read_slot_files(&root)),
+        )
+        .await
+        {
+            Ok(Ok(files)) => files,
+            Ok(Err(e)) => {
+                json!({ "vms": null, "vmDirs": null, "chatFiles": [], "errors": [e.to_string()] })
+            }
+            Err(_) => {
+                json!({ "vms": null, "vmDirs": null, "chatFiles": [], "errors": ["slot files read timed out"] })
+            }
+        };
         let mut errors = Map::new();
         errors.insert("files".into(), files["errors"].clone());
         let mut snap = Map::new();
@@ -2590,7 +2671,9 @@ impl GatewaySlotReconcileRuntime {
         snap.insert("vmDirs".into(), files["vmDirs"].clone());
         snap.insert("chatFiles".into(), files["chatFiles"].clone());
 
-        let db = inventory_read_db(&self.store).await;
+        let db = tokio::time::timeout(INVENTORY_DB_READ, inventory_read_db(&self.store))
+            .await
+            .unwrap_or_else(|_| Err("timed out".to_owned()));
         match db {
             Ok(db) => {
                 let st = db.get("settings").cloned().unwrap_or(Value::Null);
@@ -2621,69 +2704,65 @@ impl GatewaySlotReconcileRuntime {
                 errors.insert("db".into(), json!(e));
             }
         }
-        let crag = self.inventory.crag_data.clone();
-        let crag = tokio::task::spawn_blocking(move || {
-            json!({
-                "claude": inventory_read_crag_scope(&crag.join("crag-subscription"), "claude"),
-                "gemini": inventory_read_crag_scope(&crag.join("crag-gemini-subscription"), "gemini"),
-            })
-        })
-        .await
-        .unwrap_or(Value::Null);
-        snap.insert("crag".into(), crag);
-        snap.insert(
-            "hosts".into(),
-            Value::Array(
-                inventory_read_hosts(&self.slots.engine, &self.inventory.cluster_sockets).await,
-            ),
-        );
-        snap.insert("baseImages".into(), json!(self.inventory.base_images));
+        // CRAG files, host listings, egress residue and the Gemini list do not depend on each
+        // other: read them at once, each within its own bound.
+        let crag_dir = self.inventory.crag_data.clone();
+        let crag = async move {
+            let read = tokio::task::spawn_blocking(move || {
+                json!({
+                    "claude": inventory_read_crag_scope(&crag_dir.join("crag-subscription"), "claude"),
+                    "gemini": inventory_read_crag_scope(&crag_dir.join("crag-gemini-subscription"), "gemini"),
+                })
+            });
+            match tokio::time::timeout(INVENTORY_CRAG_READ, read).await {
+                Ok(Ok(v)) => v,
+                _ => Value::Null,
+            }
+        };
+        let hosts = inventory_read_hosts(&self.slots.engine, &self.inventory.cluster_sockets);
         // Residue of deleted proxies, judged against the proxy rows and slot records just read.
         let pg_proxies = snap
             .get("db")
             .and_then(|d| d.get("proxies"))
             .and_then(Value::as_array)
             .cloned();
-        if let (Some(proxies), Some(exec)) = (pg_proxies, self.slots.egress_runner.exec.get()) {
-            match egress_live_set(&files, &proxies) {
-                Ok(live) => {
-                    let scan = exec.scan_egress_residue(&live).await;
-                    let items: Vec<Value> = vm2_slot::egress::residue::residue_items(&scan, true)
-                        .into_iter()
-                        .map(|it| json!({ "kind": it.kind, "name": it.name, "reason": it.reason }))
-                        .collect();
-                    snap.insert(
-                        "egressResidue".into(),
-                        json!({ "items": items, "unavailable": scan.unavailable }),
-                    );
-                }
-                // A partial slot list would make every exit of an unread slot look orphaned.
-                Err(source) => {
-                    snap.insert(
-                        "egressResidue".into(),
-                        json!({ "items": [], "unavailable": [source] }),
-                    );
+        let residue = async {
+            let (Some(proxies), Some(exec)) = (pg_proxies, self.slots.egress_runner.exec.get())
+            else {
+                return None;
+            };
+            let scan = |live: vm2_slot::egress::residue::LiveSet| async move {
+                exec.scan_egress_residue(&live).await
+            };
+            Some(residue_phase(&files, &proxies, scan, INVENTORY_RESIDUE_SCAN).await)
+        };
+        let gemini = async {
+            let host = self.inventory.gemini_host.as_ref()?;
+            Some(tokio::time::timeout(INVENTORY_GEMINI_LIST, host.call("list", json!({}))).await)
+        };
+        let (crag, hosts, residue, gemini) = tokio::join!(crag, hosts, residue, gemini);
+        snap.insert("crag".into(), crag);
+        snap.insert("hosts".into(), Value::Array(hosts));
+        snap.insert("baseImages".into(), json!(self.inventory.base_images));
+        if let Some(residue) = residue {
+            snap.insert("egressResidue".into(), residue);
+        }
+        match gemini {
+            None => {}
+            Some(Ok(Ok(view))) if view.get("environments").is_some_and(Value::is_array) => {
+                let g = snap.entry("gemini").or_insert_with(|| json!({}));
+                if let Some(o) = g.as_object_mut() {
+                    o.insert("environments".into(), view["environments"].clone());
                 }
             }
-        }
-        if let Some(host) = self.inventory.gemini_host.as_ref() {
-            match tokio::time::timeout(Duration::from_secs(30), host.call("list", json!({}))).await
-            {
-                Ok(Ok(view)) if view.get("environments").is_some_and(Value::is_array) => {
-                    let g = snap.entry("gemini").or_insert_with(|| json!({}));
-                    if let Some(o) = g.as_object_mut() {
-                        o.insert("environments".into(), view["environments"].clone());
-                    }
-                }
-                Ok(Ok(_)) => {
-                    errors.insert("gemini".into(), json!("gemini host list: unexpected reply"));
-                }
-                Ok(Err(e)) => {
-                    errors.insert("gemini".into(), json!(e.to_string()));
-                }
-                Err(_) => {
-                    errors.insert("gemini".into(), json!("gemini host list timed out"));
-                }
+            Some(Ok(Ok(_))) => {
+                errors.insert("gemini".into(), json!("gemini host list: unexpected reply"));
+            }
+            Some(Ok(Err(e))) => {
+                errors.insert("gemini".into(), json!(e.to_string()));
+            }
+            Some(Err(_)) => {
+                errors.insert("gemini".into(), json!("gemini host list timed out"));
             }
         }
         let settings = snap
@@ -4936,5 +5015,51 @@ mod tests {
             .filter(|it| it["check"] == json!("B1"))
             .collect();
         assert_eq!(b1.len(), 3, "{b1:?}");
+    }
+
+    /// R25 P2-5: the residue scan (the same Docker as the host listings) is bounded on its own:
+    /// a hung scan degrades to `unavailable: [timed_out]` within its share, instead of running
+    /// the whole collection into the outer timeout with no report at all.
+    #[tokio::test(start_paused = true)]
+    async fn r25_p2_5_hung_residue_scan_degrades_to_unavailable_within_its_bound() {
+        let files = json!({ "vms": [{ "id": "vm-1" }], "errors": [] });
+        let proxies = vec![json!({ "id": "px-1" })];
+        let started = tokio::time::Instant::now();
+        let hung = |_live: vm2_slot::egress::residue::LiveSet| async {
+            std::future::pending::<vm2_slot::egress::residue::Scan>().await
+        };
+        let out = residue_phase(&files, &proxies, hung, INVENTORY_RESIDUE_SCAN).await;
+        assert_eq!(out, json!({ "items": [], "unavailable": ["timed_out"] }));
+        assert!(started.elapsed() <= INVENTORY_RESIDUE_SCAN + Duration::from_millis(1));
+        let report = vm2_panel::slot_inventory::build_inventory(
+            &json!({ "vms": [], "egressResidue": out }),
+            0,
+            false,
+        );
+        assert_eq!(
+            report["coverage"]["A2_full"],
+            json!("partial: unreadable timed_out")
+        );
+
+        // A partial slot list is never scanned.
+        let partial = json!({ "vms": [], "errors": ["vm-x.json: no id"] });
+        let never = |_live: vm2_slot::egress::residue::LiveSet| async {
+            panic!("scanned a partial live set")
+        };
+        let out = residue_phase(&partial, &proxies, never, INVENTORY_RESIDUE_SCAN).await;
+        assert_eq!(out, json!({ "items": [], "unavailable": ["slot_files"] }));
+
+        // A scan that answers in time is used as is, against the complete live set.
+        let seen = Arc::new(parking_lot::Mutex::new(None));
+        let s2 = Arc::clone(&seen);
+        let ok = move |live: vm2_slot::egress::residue::LiveSet| async move {
+            *s2.lock() = Some(live);
+            vm2_slot::egress::residue::Scan::default()
+        };
+        let out = residue_phase(&files, &proxies, ok, INVENTORY_RESIDUE_SCAN).await;
+        assert_eq!(out, json!({ "items": [], "unavailable": [] }));
+        let live = seen.lock().clone().expect("scanned");
+        assert!(live.complete);
+        assert_eq!(live.vm_ids, vec!["vm-1".to_owned()]);
     }
 }

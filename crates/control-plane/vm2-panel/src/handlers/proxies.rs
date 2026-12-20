@@ -503,13 +503,15 @@ async fn outbound_profile(State(state): State<PanelState>) -> Response {
 
 /// The public view of every proxy by id, for the viewer roles' Gemini sanitization. Read from a
 /// bounded pool copy ([`ProxyService::pool_copy`]) and projected off the lock, so a slow pool
-/// save never queues viewer polls and concurrent projections never serialize on `ctl`.
+/// save never queues viewer polls and concurrent projections never serialize on `ctl`. The
+/// viewers keep only the row's own fields (`gemini_viewer::project_proxy`), none of which depend
+/// on the slot records, so no slot listing is read for them.
 pub async fn admin_proxy_map(state: &PanelState) -> HashMap<String, Value> {
     let mut map = HashMap::new();
     let Ok(c) = ctx(state) else {
         return map;
     };
-    let vms = facts_vms(&c.deps).await;
+    let vms: Vec<Value> = Vec::new();
     let nodes = c.svc.nodes.nodes();
     let copy = c.svc.pool_copy(POOL_READ_WAIT).await;
     let anthropic = |p: &JsObject| anthropic_of(&c.svc, p);
