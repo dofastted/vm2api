@@ -7,7 +7,10 @@ use gateway_store::cache::{
     GatewayCache, RedisUsageLogsEvent, UsageLogsJournalEntry, UsageLogsWatermark,
     spawn_redis_usage_logs_subscriber,
 };
-use gateway_store::log_sink::{CommittedLogBatch, GatewayLogSink, LocalLogLifecycleEvent};
+use gateway_store::log_sink::{
+    CommittedLogBatch, GatewayLogSink, LifecycleEventKind, LifecycleInterestGate,
+    LocalLogLifecycleEvent,
+};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -61,6 +64,10 @@ pub fn attach_usage_log_bridge(
     {
         let stream = Arc::clone(&usage.log_stream);
         log_sink.attach_commit_observer(Arc::new(move |batch: CommittedLogBatch| {
+            if !stream.has_recent_subscribers(now_ms()) {
+                stream.mark_idle_gap();
+                return;
+            }
             stream.notify_committed_locators(
                 batch.request_ids,
                 batch.row_ids,
@@ -71,44 +78,105 @@ pub fn attach_usage_log_bridge(
     }
 
     // 2. Local lifecycle observer (`mark_inflight` / `clear_inflight` / `record_live_recent`).
+    //    - Zero-subscriber fast path: when no SSE subscribers are connected (and outside the
+    //      `ring_max_age_ms` cursor-resume window), skip JSON serialization/parsing, `LiveLogs`
+    //      locking, and ingest channel traffic whenever `gateway_inflight` / `panel_recent`
+    //      already cover panel reads/writes.
+    //    - Single recent writer (P2): `panel_recent` is the single writer to `LiveLogs.recent`;
+    //      the bridge only emits SSE and falls back to `live.finish` when `panel_recent` is absent.
     {
         let live = Arc::clone(&usage.live);
         let stream = Arc::clone(&usage.log_stream);
-        log_sink.attach_lifecycle_observer(Arc::new(move |ev: LocalLogLifecycleEvent| {
-            let ts = now_ms();
-            match ev {
-                LocalLogLifecycleEvent::Inflight {
-                    request_id,
-                    entry_json,
-                    ..
-                } => {
-                    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&entry_json) {
-                        if let Some(formatted) = live.upsert_inflight(&request_id, map, ts) {
-                            stream.notify_inflight(request_id, formatted, ts);
+        let sink_weak = Arc::downgrade(log_sink);
+
+        let live_for_gate = Arc::clone(&live);
+        let stream_for_gate = Arc::clone(&stream);
+        let sink_for_gate = sink_weak.clone();
+        let gate: LifecycleInterestGate = Arc::new(move |kind: LifecycleEventKind| match kind {
+            LifecycleEventKind::Inflight => {
+                if stream_for_gate.has_recent_subscribers(now_ms()) {
+                    true
+                } else {
+                    stream_for_gate.mark_idle_gap();
+                    live_for_gate.gateway_inflight.get().is_none()
+                }
+            }
+            LifecycleEventKind::ClearInflight => live_for_gate.has_local_inflight(),
+            LifecycleEventKind::LiveRecentOnly => {
+                if stream_for_gate.has_recent_subscribers(now_ms()) {
+                    true
+                } else {
+                    stream_for_gate.mark_idle_gap();
+                    sink_for_gate
+                        .upgrade()
+                        .is_none_or(|sink| sink.panel_recent.get().is_none())
+                }
+            }
+        });
+
+        log_sink.attach_lifecycle_observer_with_gate(
+            gate,
+            Arc::new(move |ev: LocalLogLifecycleEvent| {
+                let ts = now_ms();
+                match ev {
+                    LocalLogLifecycleEvent::Inflight {
+                        request_id,
+                        entry_json,
+                        ..
+                    } => {
+                        let want_sse = stream.has_recent_subscribers(ts);
+                        let has_gw_inflight = live.gateway_inflight.get().is_some();
+                        if !want_sse && has_gw_inflight {
+                            stream.mark_idle_gap();
+                            return;
+                        }
+                        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&entry_json) {
+                            if let Some(formatted) = live.upsert_inflight(&request_id, map, ts) {
+                                if want_sse {
+                                    stream.notify_inflight(request_id, formatted, ts);
+                                }
+                            }
+                        }
+                    }
+                    LocalLogLifecycleEvent::ClearInflight { request_id } => {
+                        // Remove from local in-flight map without emitting a fake terminal SSE frame.
+                        live.finish(&request_id, None, ts);
+                    }
+                    LocalLogLifecycleEvent::LiveRecentOnly {
+                        request_id,
+                        completed_at_ms,
+                        payload_json,
+                    } => {
+                        let completed = if completed_at_ms > 0 {
+                            completed_at_ms as i64
+                        } else {
+                            ts
+                        };
+                        let has_panel_recent = sink_weak
+                            .upgrade()
+                            .is_some_and(|sink| sink.panel_recent.get().is_some());
+                        let want_sse = stream.has_recent_subscribers(ts);
+                        if has_panel_recent && !want_sse {
+                            stream.mark_idle_gap();
+                            return;
+                        }
+                        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&payload_json)
+                        {
+                            if !has_panel_recent {
+                                live.finish(&request_id, Some(&map), completed);
+                            }
+                            if want_sse {
+                                stream.notify_live_recent(
+                                    request_id,
+                                    Value::Object(map),
+                                    completed,
+                                );
+                            }
                         }
                     }
                 }
-                LocalLogLifecycleEvent::ClearInflight { request_id } => {
-                    // Remove from local in-flight map without emitting a fake terminal SSE frame.
-                    live.finish(&request_id, None, ts);
-                }
-                LocalLogLifecycleEvent::LiveRecentOnly {
-                    request_id,
-                    completed_at_ms,
-                    payload_json,
-                } => {
-                    let completed = if completed_at_ms > 0 {
-                        completed_at_ms as i64
-                    } else {
-                        ts
-                    };
-                    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&payload_json) {
-                        live.finish(&request_id, Some(&map), completed);
-                        stream.notify_live_recent(request_id, Value::Object(map), completed);
-                    }
-                }
-            }
-        }));
+            }),
+        );
     }
 
     // 3. Cross-process cache-Redis Pub/Sub subscriber + provable seq/journal watermark coordinator.
@@ -1215,5 +1283,298 @@ mod tests {
         let _ = admin_client
             .batch_execute(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
             .await;
+    }
+
+    #[tokio::test]
+    async fn r8_p2_record_live_recent_single_writer_keeps_1001_ids_and_one_slot_per_id() {
+        use gateway_store::LogSink as _;
+
+        let pool = gateway_store::build_pg_pool("postgres://localhost/unused", 1).expect("pool");
+        let cache = Arc::new(
+            GatewayCache::connect(GatewayCacheConfig {
+                redis_url: None,
+                ..GatewayCacheConfig::default()
+            })
+            .await,
+        );
+        let store = vm2_store::Store::new(
+            vm2_store::pool::Db::from_pool(pool.clone()),
+            Arc::new(vm2_store::time::SystemClock),
+            vm2_store::config::CacheConfig {
+                disabled: true,
+                ..vm2_store::config::CacheConfig::from_env()
+            },
+            vm2_store::secure::SecretBox::new(None),
+        );
+        let usage = Arc::new(UsageDeps::with_stream_config(
+            store.clone(),
+            UsageLogStreamConfig {
+                batch_window: Duration::from_millis(10),
+                ..UsageLogStreamConfig::default()
+            },
+        ));
+        let sink = GatewayLogSink::new_with_cache(
+            gateway_store::StoreDatabase::Postgres(pool.clone()),
+            None,
+            gateway_store::LogSinkConfig {
+                auto_spawn_worker: false,
+                ..gateway_store::LogSinkConfig::default()
+            },
+        );
+
+        // Wire panel_recent identically to ControlPlaneRuntime::start.
+        let live_weak = Arc::downgrade(&usage.live);
+        sink.panel_recent.get_or_init(|| {
+            Box::new(move |id, summary, at| {
+                if let Some(live) = live_weak.upgrade() {
+                    live.finish(id, Some(summary), at as i64);
+                }
+            })
+        });
+        let _bridge = attach_usage_log_bridge(&sink, Arc::clone(&cache), None, Arc::clone(&usage));
+
+        let now = now_ms();
+        let make_row = |id: &str| gateway_store::UsageLogRow {
+            id: id.to_owned(),
+            request_id: id.to_owned(),
+            created_at: "2026-12-20T12:00:00.000Z".to_owned(),
+            model: Some("claude-sonnet-4-6".to_owned()),
+            status: Some(429),
+            ..gateway_store::UsageLogRow::default()
+        };
+
+        // 1. A single record_live_recent MUST occupy exactly 1 slot in LiveLogs.recent (not 2).
+        sink.record_live_recent(&make_row("req-p2-single"), now as u64);
+        assert_eq!(
+            usage.live.recent_len(),
+            1,
+            "single record_live_recent must occupy exactly 1 slot in recent, not 2"
+        );
+
+        // 2. Window boundary: 1,001 distinct IDs at the same timestamp MUST all be retained
+        //    (RECENT_MAX = 2,000; double-writing would push 2,002 entries and evict the first ID).
+        usage.live.clear();
+        for i in 0..1_001usize {
+            let id = format!("req-p2-{i:04}");
+            sink.record_live_recent(&make_row(&id), now as u64);
+        }
+        assert_eq!(
+            usage.live.recent_len(),
+            1_001,
+            "1001 distinct record_live_recent calls must occupy 1001 recent slots"
+        );
+        let listed = usage.live.list_live_and_recent(2_000, true, now);
+        assert_eq!(
+            listed.len(),
+            1_001,
+            "all 1001 distinct recent IDs must be returned when bridge is attached"
+        );
+        assert!(
+            listed
+                .iter()
+                .any(|v| v.get("request_id") == Some(&serde_json::json!("req-p2-0000"))),
+            "first ID req-p2-0000 must not be evicted at 1001 distinct entries"
+        );
+
+        // 3. Fallback: when panel_recent is NOT wired, bridge still populates LiveLogs.recent once.
+        let usage_fallback = Arc::new(UsageDeps::with_stream_config(
+            store,
+            UsageLogStreamConfig {
+                batch_window: Duration::from_millis(10),
+                ..UsageLogStreamConfig::default()
+            },
+        ));
+        let sink_no_panel = GatewayLogSink::new_with_cache(
+            gateway_store::StoreDatabase::Postgres(pool),
+            None,
+            gateway_store::LogSinkConfig {
+                auto_spawn_worker: false,
+                ..gateway_store::LogSinkConfig::default()
+            },
+        );
+        let _bridge_fb =
+            attach_usage_log_bridge(&sink_no_panel, cache, None, Arc::clone(&usage_fallback));
+        sink_no_panel.record_live_recent(&make_row("req-p2-fallback"), now as u64);
+        assert_eq!(
+            usage_fallback.live.recent_len(),
+            1,
+            "without panel_recent, bridge fallback must still write once to LiveLogs.recent"
+        );
+    }
+
+    #[tokio::test]
+    async fn r8_p1_zero_subscribers_skips_bridge_work_and_still_delivers_when_subscribed() {
+        use gateway_store::LogSink as _;
+
+        let pool = gateway_store::build_pg_pool("postgres://localhost/unused", 1).expect("pool");
+        let cache = Arc::new(
+            GatewayCache::connect(GatewayCacheConfig {
+                redis_url: None,
+                ..GatewayCacheConfig::default()
+            })
+            .await,
+        );
+        let store = vm2_store::Store::new(
+            vm2_store::pool::Db::from_pool(pool.clone()),
+            Arc::new(vm2_store::time::SystemClock),
+            vm2_store::config::CacheConfig {
+                disabled: true,
+                ..vm2_store::config::CacheConfig::from_env()
+            },
+            vm2_store::secure::SecretBox::new(None),
+        );
+        let usage = Arc::new(UsageDeps::with_stream_config(
+            store,
+            UsageLogStreamConfig {
+                batch_window: Duration::from_millis(10),
+                ..UsageLogStreamConfig::default()
+            },
+        ));
+        let sink = GatewayLogSink::new_with_cache(
+            gateway_store::StoreDatabase::Postgres(pool),
+            None,
+            gateway_store::LogSinkConfig {
+                auto_spawn_worker: false,
+                ..gateway_store::LogSinkConfig::default()
+            },
+        );
+
+        // Wire gateway_inflight + panel_recent identically to ControlPlaneRuntime::start.
+        let logs_for_inflight = Arc::clone(&sink);
+        usage
+            .live
+            .gateway_inflight
+            .get_or_init(|| Box::new(move || logs_for_inflight.panel_inflight()));
+        let live_weak = Arc::downgrade(&usage.live);
+        sink.panel_recent.get_or_init(|| {
+            Box::new(move |id, summary, at| {
+                if let Some(live) = live_weak.upgrade() {
+                    live.finish(id, Some(summary), at as i64);
+                }
+            })
+        });
+        let _bridge = attach_usage_log_bridge(&sink, cache, None, Arc::clone(&usage));
+
+        let initial_epoch = usage.log_stream.current_epoch();
+        let now = now_ms();
+
+        // 1. With 0 subscribers (never subscribed), mark_inflight MUST skip LiveLogs.inflight
+        //    duplication while gateway_inflight still exposes it to panel reads.
+        sink.mark_inflight(
+            "req-idle-1",
+            &gateway_store::InflightMeta {
+                started_at_ms: now as u64,
+                phase: "routing".into(),
+                model: "claude-sonnet-4-6".into(),
+                ..Default::default()
+            },
+        );
+        assert!(
+            !usage.live.has_local_inflight(),
+            "0-subscriber mark_inflight must skip LiveLogs.inflight duplication when gateway_inflight is wired"
+        );
+        let listed = usage.live.list_live_and_recent(10, false, now);
+        assert!(
+            listed
+                .iter()
+                .any(|v| v.get("request_id") == Some(&serde_json::json!("req-idle-1"))),
+            "gateway_inflight must still expose in-flight request to panel reads"
+        );
+        sink.clear_inflight("req-idle-1");
+        assert!(!usage.live.has_local_inflight());
+
+        let make_row = |id: &str| gateway_store::UsageLogRow {
+            id: id.to_owned(),
+            request_id: id.to_owned(),
+            created_at: "2026-12-20T12:00:00.000Z".to_owned(),
+            model: Some("claude-sonnet-4-6".to_owned()),
+            status: Some(429),
+            ..gateway_store::UsageLogRow::default()
+        };
+        sink.record_live_recent(&make_row("req-idle-recent"), now as u64);
+        assert_eq!(usage.live.recent_len(), 1);
+        usage.log_stream.flush_pending().await;
+        assert_eq!(
+            usage.log_stream.metrics_snapshot()["published_events"],
+            serde_json::json!(0),
+            "0-subscriber events must not be published into SSE ring"
+        );
+
+        // 2. First subscriber connects: idle_gap rotates epoch cleanly, and active events deliver.
+        let mut sub = usage
+            .log_stream
+            .subscribe(None, now_ms())
+            .expect("subscribe");
+        assert_ne!(
+            usage.log_stream.current_epoch(),
+            initial_epoch,
+            "idle_gap from skipped 0-subscriber traffic must rotate epoch on subscribe"
+        );
+
+        let ts = now_ms();
+        sink.mark_inflight(
+            "req-active-1",
+            &gateway_store::InflightMeta {
+                started_at_ms: ts as u64,
+                phase: "streaming".into(),
+                model: "claude-sonnet-4-6".into(),
+                ..Default::default()
+            },
+        );
+        usage.log_stream.flush_pending().await;
+        let inf_ev = tokio::time::timeout(Duration::from_secs(2), sub.rx.recv())
+            .await
+            .expect("inflight SSE")
+            .expect("rx ok");
+        match inf_ev {
+            BroadcastItem::Event(ev) => {
+                assert_eq!(ev.event.request_id, "req-active-1");
+                assert!(ev.event.in_flight);
+            }
+            other => panic!("expected inflight Event, got {other:?}"),
+        }
+
+        let recent_before = usage.live.recent_len();
+        sink.record_live_recent(&make_row("req-active-1"), ts as u64);
+        assert_eq!(
+            usage.live.recent_len(),
+            recent_before + 1,
+            "active subscriber must still only write 1 slot to LiveLogs.recent"
+        );
+        sink.clear_inflight("req-active-1");
+        assert!(!usage.live.has_local_inflight());
+        usage.log_stream.flush_pending().await;
+
+        let term_ev = tokio::time::timeout(Duration::from_secs(2), sub.rx.recv())
+            .await
+            .expect("live_recent SSE")
+            .expect("rx ok");
+        let last_cursor = match term_ev {
+            BroadcastItem::Event(ev) => {
+                assert_eq!(ev.event.request_id, "req-active-1");
+                assert!(!ev.event.in_flight);
+                ev.cursor
+            }
+            other => panic!("expected terminal Event, got {other:?}"),
+        };
+
+        // 3. Subscriber disconnects; within ring_max_age_ms grace window, events MUST still be
+        //    captured so `?after=` reconnect replays with zero gap.
+        drop(sub);
+        assert_eq!(usage.log_stream.subscriber_count(), 0);
+        sink.record_live_recent(&make_row("req-grace-1"), now_ms() as u64);
+        usage.log_stream.flush_pending().await;
+
+        let resumed = usage
+            .log_stream
+            .subscribe(Some(&last_cursor), now_ms())
+            .expect("resume within grace window");
+        assert!(
+            resumed
+                .replay
+                .iter()
+                .any(|ev| ev.event.request_id == "req-grace-1"),
+            "event emitted during reconnect grace window must replay cleanly on ?after= resume"
+        );
     }
 }

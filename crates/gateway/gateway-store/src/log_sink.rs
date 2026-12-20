@@ -826,8 +826,24 @@ pub enum LocalLogLifecycleEvent {
     },
 }
 
+/// Coarse event kind passed to an optional lifecycle observer interest gate so hot-path
+/// callers (`mark_inflight` / `clear_inflight` / `record_live_recent`) can skip JSON
+/// serialization, cloning, and observer dispatch when no consumer is interested.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LifecycleEventKind {
+    Inflight,
+    ClearInflight,
+    LiveRecentOnly,
+}
+
 pub type LogCommitObserver = Arc<dyn Fn(CommittedLogBatch) + Send + Sync>;
 pub type LogLifecycleObserver = Arc<dyn Fn(LocalLogLifecycleEvent) + Send + Sync>;
+pub type LifecycleInterestGate = Arc<dyn Fn(LifecycleEventKind) -> bool + Send + Sync>;
+
+struct LifecycleObserverEntry {
+    observer: LogLifecycleObserver,
+    should_emit: Option<LifecycleInterestGate>,
+}
 
 const REDIS_HINT_CHANNEL_CAP: usize = 256;
 
@@ -1046,7 +1062,7 @@ pub struct GatewayLogSink {
     live_wake: Arc<Notify>,
     live_flush_lock: tokio::sync::Mutex<()>,
     commit_observers: RwLock<Vec<LogCommitObserver>>,
-    lifecycle_observers: RwLock<Vec<LogLifecycleObserver>>,
+    lifecycle_observers: RwLock<Vec<LifecycleObserverEntry>>,
     redis_hint_tx: Option<tokio::sync::mpsc::Sender<RedisHintMessage>>,
     redis_hint_gap_pending: AtomicBool,
     redis_hint_gap_wake: Arc<Notify>,
@@ -1172,7 +1188,34 @@ impl GatewayLogSink {
     /// Attach a non-blocking observer for local `mark_inflight` / `clear_inflight` /
     /// `record_live_recent` lifecycle events.
     pub fn attach_lifecycle_observer(&self, observer: LogLifecycleObserver) {
-        self.lifecycle_observers.write().push(observer);
+        self.lifecycle_observers
+            .write()
+            .push(LifecycleObserverEntry {
+                observer,
+                should_emit: None,
+            });
+    }
+
+    /// Attach a non-blocking lifecycle observer guarded by a fast interest gate checked before
+    /// serializing payloads or cloning `InflightMeta`.
+    pub fn attach_lifecycle_observer_with_gate(
+        &self,
+        should_emit: LifecycleInterestGate,
+        observer: LogLifecycleObserver,
+    ) {
+        self.lifecycle_observers
+            .write()
+            .push(LifecycleObserverEntry {
+                observer,
+                should_emit: Some(should_emit),
+            });
+    }
+
+    fn has_lifecycle_interest(&self, kind: LifecycleEventKind) -> bool {
+        let observers = self.lifecycle_observers.read();
+        observers
+            .iter()
+            .any(|entry| entry.should_emit.as_ref().is_none_or(|gate| gate(kind)))
     }
 
     /// Number of Redis Pub/Sub commit hint batches dropped due to channel backpressure.
@@ -1199,8 +1242,15 @@ impl GatewayLogSink {
         self.enqueue_redis_hint(ids, row_ids, committed_at_ms, false);
     }
 
-    fn emit_lifecycle_event(&self, event: LocalLogLifecycleEvent) {
-        let observers = self.lifecycle_observers.read().clone();
+    fn emit_lifecycle_event(&self, kind: LifecycleEventKind, event: LocalLogLifecycleEvent) {
+        let observers: Vec<LogLifecycleObserver> = {
+            let guard = self.lifecycle_observers.read();
+            guard
+                .iter()
+                .filter(|entry| entry.should_emit.as_ref().is_none_or(|gate| gate(kind)))
+                .map(|entry| Arc::clone(&entry.observer))
+                .collect()
+        };
         for obs in observers {
             obs(event.clone());
         }
@@ -2376,17 +2426,24 @@ impl LogSink for GatewayLogSink {
             return;
         }
         let (req_id, entry_ts, summary) = live_recent_row_with_mode(row, completed_at_ms, true);
-        let payload_json = serde_json::Value::Object(summary.clone()).to_string();
+        let has_lifecycle = self.has_lifecycle_interest(LifecycleEventKind::LiveRecentOnly);
+        let payload_json =
+            has_lifecycle.then(|| serde_json::Value::Object(summary.clone()).to_string());
         if self.cache.is_some() || self.panel_recent.get().is_some() {
             // Two-phase ordering: publish Redis Pub/Sub hint ONLY after `flush_live_inflight`
             // successfully commits `live:recent:req:{id}` to Redis.
             self.enqueue_live_recent_entry((req_id.clone(), entry_ts, summary), true);
         }
-        self.emit_lifecycle_event(LocalLogLifecycleEvent::LiveRecentOnly {
-            request_id: req_id,
-            completed_at_ms: entry_ts,
-            payload_json,
-        });
+        if let Some(payload_json) = payload_json {
+            self.emit_lifecycle_event(
+                LifecycleEventKind::LiveRecentOnly,
+                LocalLogLifecycleEvent::LiveRecentOnly {
+                    request_id: req_id,
+                    completed_at_ms: entry_ts,
+                    payload_json,
+                },
+            );
+        }
     }
 
     fn enqueue_attempt(&self, row: RequestAttemptRow) {
@@ -2540,16 +2597,22 @@ impl LogSink for GatewayLogSink {
         } else {
             updated_at_ms
         };
-        let has_lifecycle = !self.lifecycle_observers.read().is_empty();
-        let payload_json = if self.cache.is_some() || has_lifecycle {
+        let has_lifecycle = self.has_lifecycle_interest(LifecycleEventKind::Inflight);
+        let mut payload_json = if self.cache.is_some() || has_lifecycle {
             Some(format_live_inflight_json(req_id, meta, updated_at_ms))
         } else {
             None
         };
         if self.cache.is_some() {
-            let redis_payload = payload_json
-                .clone()
-                .unwrap_or_else(|| format_live_inflight_json(req_id, meta, updated_at_ms));
+            let redis_payload = if has_lifecycle {
+                payload_json
+                    .clone()
+                    .unwrap_or_else(|| format_live_inflight_json(req_id, meta, updated_at_ms))
+            } else {
+                payload_json
+                    .take()
+                    .unwrap_or_else(|| format_live_inflight_json(req_id, meta, updated_at_ms))
+            };
             let session_key = normalize_session_key(meta.session_id.as_deref());
             let should_wake = {
                 let mut state = self.live_sync.lock();
@@ -2574,12 +2637,15 @@ impl LogSink for GatewayLogSink {
         }
         if has_lifecycle {
             if let Some(entry_json) = payload_json {
-                self.emit_lifecycle_event(LocalLogLifecycleEvent::Inflight {
-                    request_id: req_id.to_owned(),
-                    meta: meta.clone(),
-                    started_at_ms,
-                    entry_json,
-                });
+                self.emit_lifecycle_event(
+                    LifecycleEventKind::Inflight,
+                    LocalLogLifecycleEvent::Inflight {
+                        request_id: req_id.to_owned(),
+                        meta: meta.clone(),
+                        started_at_ms,
+                        entry_json,
+                    },
+                );
             }
         }
     }
@@ -2700,10 +2766,13 @@ impl LogSink for GatewayLogSink {
         } else {
             self.inflight.remove(req_id);
         }
-        if !self.lifecycle_observers.read().is_empty() {
-            self.emit_lifecycle_event(LocalLogLifecycleEvent::ClearInflight {
-                request_id: req_id.to_owned(),
-            });
+        if self.has_lifecycle_interest(LifecycleEventKind::ClearInflight) {
+            self.emit_lifecycle_event(
+                LifecycleEventKind::ClearInflight,
+                LocalLogLifecycleEvent::ClearInflight {
+                    request_id: req_id.to_owned(),
+                },
+            );
         }
     }
 

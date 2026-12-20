@@ -904,6 +904,7 @@ pub struct UsageLogStreamHub {
     auth_rev_tx: watch::Sender<u64>,
     metrics: Arc<UsageLogStreamMetrics>,
     last_subscriber_seen_ms: Arc<AtomicI64>,
+    idle_gap_hint: AtomicBool,
     clock: Arc<dyn Fn() -> i64 + Send + Sync>,
     ingest_tx: mpsc::Sender<IngestMsg>,
     shutdown_tx: watch::Sender<bool>,
@@ -936,6 +937,7 @@ impl UsageLogStreamHub {
             auth_rev_tx,
             metrics: Arc::new(UsageLogStreamMetrics::default()),
             last_subscriber_seen_ms: Arc::new(AtomicI64::new(0)),
+            idle_gap_hint: AtomicBool::new(false),
             clock,
             ingest_tx,
             shutdown_tx,
@@ -1048,6 +1050,7 @@ impl UsageLogStreamHub {
             }
             let next_epoch = generate_epoch();
             g.reset_for_new_epoch(next_epoch.clone(), true);
+            self.idle_gap_hint.store(false, Ordering::Release);
             self.metrics.ring_len.store(0, Ordering::Relaxed);
             self.metrics.ring_bytes.store(0, Ordering::Relaxed);
             self.metrics.epoch_resets.fetch_add(1, Ordering::Relaxed);
@@ -1092,6 +1095,7 @@ impl UsageLogStreamHub {
         let mut g = self.ring.lock();
         if g.idle_gap {
             g.reset_for_new_epoch(generate_epoch(), false);
+            self.idle_gap_hint.store(false, Ordering::Release);
             self.metrics.ring_len.store(0, Ordering::Relaxed);
             self.metrics.ring_bytes.store(0, Ordering::Relaxed);
             self.metrics.epoch_resets.fetch_add(1, Ordering::Relaxed);
@@ -1393,12 +1397,23 @@ impl UsageLogStreamHub {
         }
     }
 
-    fn has_recent_subscribers(&self, now_ms: i64) -> bool {
+    /// Returns `true` when at least one SSE subscriber is currently connected OR one disconnected
+    /// within `ring_max_age_ms` (so its `?after=` cursor can still resume without a gap).
+    pub fn has_recent_subscribers(&self, now_ms: i64) -> bool {
         if self.subscriber_count() > 0 {
             return true;
         }
         let last = self.last_subscriber_seen_ms.load(Ordering::Acquire);
         last > 0 && now_ms.saturating_sub(last) <= self.cfg.ring_max_age_ms
+    }
+
+    /// Record that events were skipped while no recent subscribers existed so the next
+    /// `subscribe()` rotates the epoch before serving any resumed cursor.
+    /// Lock-free on repeated calls while already marked idle.
+    pub fn mark_idle_gap(&self) {
+        if !self.idle_gap_hint.swap(true, Ordering::AcqRel) {
+            self.ring.lock().idle_gap = true;
+        }
     }
 
     async fn run_worker(
@@ -1784,7 +1799,7 @@ impl UsageLogStreamHub {
         }
         let now_ms = (self.clock)();
         if !self.has_recent_subscribers(now_ms) {
-            self.ring.lock().idle_gap = true;
+            self.mark_idle_gap();
             return;
         }
         self.hydrate_and_publish_live_batch(store, &batch).await;
@@ -1932,7 +1947,7 @@ impl UsageLogStreamHub {
         }
         let now_ms = (self.clock)();
         if !self.has_recent_subscribers(now_ms) {
-            self.ring.lock().idle_gap = true;
+            self.mark_idle_gap();
             return;
         }
         let locs: Vec<LogRowLocator> = batch.iter().map(|(loc, _, _)| loc.clone()).collect();
@@ -2046,7 +2061,7 @@ impl UsageLogStreamHub {
         if !self.has_recent_subscribers(now_ms) {
             rechecks.clear();
             *rechecks_bytes = 0;
-            self.ring.lock().idle_gap = true;
+            self.mark_idle_gap();
             return;
         }
         match self
