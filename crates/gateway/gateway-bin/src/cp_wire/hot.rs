@@ -819,7 +819,6 @@ pub fn gate_settings_path(path: &str) -> bool {
         "/api/panel/refusal-device-blocks",
         "/api/panel/refusal-session-blocks",
         "/api/panel/distill",
-        "/api/panel/onboarding",
         "/api/panel/risk",
         "/api/panel/settings",
         "/api/panel/policy",
@@ -835,12 +834,6 @@ pub async fn rebuild_gate(gateway_store: &GatewayStore, risk_engine: &Vm2RiskEng
         tracing::warn!(error = %e, "[hot] risk snapshot refresh failed");
     }
     risk_engine.reload_distill_rules_from_disk();
-}
-
-fn is_distill_file_write_path(path: &str) -> bool {
-    ["/api/panel/distill", "/api/panel/onboarding"]
-        .iter()
-        .any(|p| path == *p || path.starts_with(&format!("{p}/")))
 }
 
 /// `MutationObserver` wrapper that rebuilds `Vm2RiskEngine`'s `GateConfig` synchronously after
@@ -907,7 +900,7 @@ impl vm2_panel::services::MutationObserver for GateRebuild {
         if !gate_settings_path(path) {
             return;
         }
-        let sync_store = is_distill_file_write_path(path)
+        let sync_store = (method == "PUT" && path == "/api/panel/distill")
             .then(|| self.store.clone())
             .flatten();
         let lock = Arc::clone(&self.sync_lock);
