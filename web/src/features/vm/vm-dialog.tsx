@@ -32,6 +32,10 @@ export type VmDialogProps = {
 
 export function VmDialog({
   vm,
+  description,
+  onEscapeKeyDown,
+  initialFocusRef,
+  closeLabel = '关闭',
   open,
   onOpenChange,
   returnFocusRef,
@@ -40,13 +44,19 @@ export function VmDialog({
   keepAlive,
   blocked,
   wide,
-}: VmDialogProps & {
-  title: string
-  children: ReactNode
-  keepAlive?: boolean
-  blocked?: boolean
-  wide?: boolean
-}) {
+}: Omit<VmDialogProps, 'vm'> &
+  (
+    { vm: Vm; description?: never } | { vm?: undefined; description: ReactNode }
+  ) & {
+    onEscapeKeyDown?: (event: KeyboardEvent) => void
+    initialFocusRef?: RefObject<HTMLElement | null>
+    closeLabel?: ReactNode
+    title: string
+    children: ReactNode
+    keepAlive?: boolean
+    blocked?: boolean
+    wide?: boolean
+  }) {
   const [actions, setActions] = useState<HTMLDivElement | null>(null)
   const [pending, setPending] = useState(false)
   const content = useRef<HTMLDivElement>(null)
@@ -107,6 +117,7 @@ export function VmDialog({
           ref={attachContent}
           aria-busy={pending}
           showCloseButton={false}
+          onEscapeKeyDown={onEscapeKeyDown}
           className={cn(
             'flex flex-col gap-0 overflow-hidden p-0 text-sm wrap-anywhere outline-none',
             wide ? 'sm:max-w-2xl' : 'sm:max-w-xl'
@@ -122,19 +133,26 @@ export function VmDialog({
           }}
           onOpenAutoFocus={(event) => {
             event.preventDefault()
-            content.current?.focus({ preventScroll: true })
+            const target = initialFocusRef?.current ?? content.current
+            target?.focus({ preventScroll: true })
           }}
           onCloseAutoFocus={restoreDialogFocus(returnFocusRef)}
         >
           <DialogHeader className='shrink-0 gap-1 border-b p-4 text-start sm:px-6'>
             <DialogTitle>{title}</DialogTitle>
             <DialogDescription className='flex flex-wrap items-center gap-2'>
-              <SlotIdentity
-                vm={vm}
-                compact
-                className='[&>span:last-child]:whitespace-normal'
-              />
-              <code>{vm.id}</code>
+              {vm ? (
+                <>
+                  <SlotIdentity
+                    vm={vm}
+                    compact
+                    className='[&>span:last-child]:whitespace-normal'
+                  />
+                  <code>{vm.id}</code>
+                </>
+              ) : (
+                description
+              )}
             </DialogDescription>
           </DialogHeader>
           <div
@@ -150,7 +168,7 @@ export function VmDialog({
               disabled={pending}
               onClick={() => onOpenChange(false)}
             >
-              关闭
+              {closeLabel}
             </Button>
             <div ref={setActions} className='contents' />
           </DialogFooter>

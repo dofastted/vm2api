@@ -1968,6 +1968,49 @@ describe('VM destructive action confirmations', () => {
     return out
   }
 
+  it('keeps the slot header and supports global dialogs with their own focus and Escape handling', async () => {
+    const { VmDialog } = await import('./vm-dialog')
+    const content = vi
+      .spyOn(await import('@/components/ui/dialog'), 'DialogContent')
+      .mockImplementation(({ children }) => <div>{children}</div>)
+    const props = {
+      open: true,
+      title: '操作',
+      onOpenChange: vi.fn(),
+      children: '正文',
+    }
+    try {
+      const slot = renderToStaticMarkup(
+        <VmDialog {...props} vm={{ id: 'vm-01', name: 'Alpha' }} />
+      )
+      expect(slot).toContain('Alpha')
+      expect(slot).toContain('<code>vm-01</code>')
+      expect(slot).toContain('关闭')
+      expect(content.mock.calls[0][0].onEscapeKeyDown).toBeUndefined()
+      const focus = vi.fn()
+      const escape = vi.fn()
+      const global = renderToStaticMarkup(
+        <VmDialog
+          {...props}
+          description={<strong>全局范围</strong>}
+          closeLabel='完成'
+          initialFocusRef={{ current: { focus } as unknown as HTMLElement }}
+          onEscapeKeyDown={escape}
+        />
+      )
+      expect(global).toContain('<strong>全局范围</strong>')
+      expect(global).not.toContain('<code>')
+      expect(global).not.toContain('Claude')
+      expect(global).toContain('完成')
+      const dialog = content.mock.calls[1][0]
+      expect(dialog.onEscapeKeyDown).toBe(escape)
+      dialog.onOpenAutoFocus?.(new Event('focus'))
+      expect(focus).toHaveBeenCalledWith({ preventScroll: true })
+    } finally {
+      content.mockRestore()
+    }
+  })
+
   it('keeps focus in the dialog only when a disabled control loses it to the body', () => {
     class Control {
       disabled = false
