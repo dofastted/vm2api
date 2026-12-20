@@ -435,7 +435,7 @@ pub(super) fn prompt_lock_config1_config2_forbids_passthrough_and_honors_per_vm_
         );
     }
 
-    // 2. Per-VM `vm.persona_preset` overrides global preset!
+    // 2. Per-VM `vm.persona_preset` overrides global preset (`official` AND single-VM `zero`)!
     let (p_vm, pt_vm, fixed_vm) = resolve_slot_prompt_flags(
         TargetChannel::CcNativeShm,
         true,
@@ -451,6 +451,22 @@ pub(super) fn prompt_lock_config1_config2_forbids_passthrough_and_honors_per_vm_
     assert_eq!(p_vm.as_deref(), Some("official"));
     assert!(!pt_vm);
     assert!(fixed_vm);
+
+    let (p_vm_zero, pt_vm_zero, fixed_vm_zero) = resolve_slot_prompt_flags(
+        TargetChannel::CcNativeCrag,
+        true,
+        false,
+        false,
+        true,
+        true,
+        Some("zero"),
+        Some("official_full"),
+        None,
+        &inherit,
+    );
+    assert_eq!(p_vm_zero.as_deref(), Some("zero"));
+    assert!(!pt_vm_zero);
+    assert!(!fixed_vm_zero);
 
     // 3. Explicit pool `SystemPromptMode::Passthrough` on CRAG CC native enforces ZERO
     //    passthrough (`official_passthrough=false`, `fixed_official=true`, preset="official_full").
@@ -1697,9 +1713,10 @@ pub(super) fn cc_persona_mask_audit_and_generic_stream_mask_state_deduct_once_an
     use gateway_proto::wire::InboundParser;
     use gateway_proto::wire::anthropic::AnthropicWireParser;
 
-    // Config 1 (`official`) and Config 2 (`official_full`) both default to full 4-block CC 2.1.337 sections.
+    // Config 1 (`official`, 最简提示词) defaults to minimal (all sections false);
+    // Config 2 (`official_full`, 完整版) defaults to full 4-block CC 2.1.337 sections.
     let cfg1 = CcPromptSectionsConfig::default_for_preset("official");
-    assert!(cfg1.core_prompt && cfg1.behavior_guidance && cfg1.environment.enabled);
+    assert!(!cfg1.core_prompt && !cfg1.behavior_guidance && !cfg1.environment.enabled);
     let cfg2 = CcPromptSectionsConfig::default_for_preset("official_full");
     assert!(cfg2.core_prompt && cfg2.behavior_guidance && cfg2.environment.enabled);
 

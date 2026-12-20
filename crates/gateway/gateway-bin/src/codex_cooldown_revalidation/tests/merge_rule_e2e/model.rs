@@ -228,6 +228,8 @@ async fn generated(
     let relative_step = 1 + next(&mut legacy) % 25;
     let mut implicit = seed ^ 0x4736;
     let implicit_step = 1 + next(&mut implicit) % 25;
+    let mut projected = seed ^ 0x4741;
+    let projected_step = 1 + next(&mut projected) % 25;
     let [
         late_step,
         scopes_step,
@@ -277,6 +279,18 @@ async fn generated(
             round13::pending(db, creds, at, pct, true).await;
         }
         if let Some(pg) = db {
+            if step == projected_step {
+                use round18::Input::*;
+                let input = match seed % 3 {
+                    1 => Secondary,
+                    2 => Custom,
+                    _ => Primary,
+                };
+                let pct = 1 + (next(&mut projected) % 94) as u32;
+                eprintln!("model seed={seed} step={step} op=Projected {input:?} pct={pct}");
+                round18::partial(pg, input, pct).await;
+                let _ = round13::persistence(pg).await;
+            }
             if step == relative_step {
                 let seconds = 60 + next(&mut legacy) % 3600;
                 eprintln!("model seed={seed} step={step} op=RelativeNoClock seconds={seconds}");

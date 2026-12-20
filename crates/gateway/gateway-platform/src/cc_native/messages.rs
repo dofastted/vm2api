@@ -362,6 +362,12 @@ pub(super) fn assemble_cc_messages(
                 continue;
             }
             DirectiveOrigin::OfficialHarness(OfficialHarnessKind::OfficialEnvBlock) => {
+                // In `Zero` mode, non-control leading `OfficialEnvBlock` directives have their
+                // surviving co-located custom instructions placed directly in `payload.system`
+                // (never relocated into `messages[0]`).
+                if prompt_mode == CcPromptMode::Zero && dir.turn_controls.is_none() {
+                    continue;
+                }
                 if is_shm_channel || !is_official_cc_inbound {
                     let env_stripped =
                         gateway_proto::body_prep::strip_official_env_section_from_directive(

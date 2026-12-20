@@ -1,7 +1,7 @@
 {
   "repo": "dofastted/vm2api",
   "release": "payload-2026.12.19-kin-computer-3",
-  "crag_release": "payload-2026.12.19-crag-6.0.39",
+  "crag_release": "payload-2026.12.20-crag-6.0.40",
   "crag_debian13_release": {
     "tag": "payload-2026.11.28-crag-debian13-1.1.0",
     "dest_dir": "share/os/crag-debian13",
@@ -160,15 +160,15 @@
     },
     {
       "path": "share/crag/kernels/v2/amd64/crag-v2",
-      "asset": "crag-v2-amd64-v6.0.39-crag-v2",
-      "size": 824496,
-      "sha256": "75c5de07d580caffb11fd187ccde26cf1656d2706d68f47c59bb04ea2eb124d0"
+      "asset": "crag-v2-amd64-v6.0.40-crag-v2",
+      "size": 840208,
+      "sha256": "c5a35f6b308552f90bc482a9e34a36fddc18972f55726213031d52b2f911c01e"
     },
     {
       "path": "share/crag/kernels/v2/amd64/crag-v2.payload.enc",
-      "asset": "crag-v2-amd64-v6.0.39-crag-v2.payload.enc",
-      "size": 10998540,
-      "sha256": "addcecd4ed449a620346ec868e0e35851a20d5eefbe0f0f8690991124ee7ccca"
+      "asset": "crag-v2-amd64-v6.0.40-crag-v2.payload.enc",
+      "size": 11033420,
+      "sha256": "3b57fd5c674f9742f2d77425710993718a9d14b6c4b8f7ab432e5e7c1eb79cd6"
     },
     {
       "path": "share/crag/kernels/v2/amd64/kernel.json.example",
@@ -178,9 +178,9 @@
     },
     {
       "path": "share/crag/kernels/v2/amd64/manifest.json",
-      "asset": "crag-v2-amd64-v6.0.39-manifest.json",
-      "size": 4129,
-      "sha256": "85368a96ec373584706f92dd898e0ac6cd25592d74843a84f13f7448c5315197"
+      "asset": "crag-v2-amd64-v6.0.40-manifest.json",
+      "size": 4132,
+      "sha256": "e25f91c1e9780b2a7fe9891798bcd5bf53eb9f15e47fe447fc54b675db3e19a3"
     },
     {
       "path": "share/crag/kernels/v2/amd64/unpack-note.md",
@@ -191,8 +191,8 @@
     {
       "path": "dist/crag-v2-licensed-amd64.tar.gz",
       "asset": "crag-v2-licensed-amd64.tar.gz",
-      "size": 169089093,
-      "sha256": "b4f9573ce558b351375fcfe58f0d0af30f73b41c3a43f9625c9a4d318cfbb689"
+      "size": 169132150,
+      "sha256": "0d1713690fd23a4e9fd023ceac97f8e2357f1537852f752c399319b79df1a38e"
     }
   ]
 }
