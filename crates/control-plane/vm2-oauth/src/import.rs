@@ -174,13 +174,25 @@ pub fn clear_claude_auth_cooldown(vm: &mut Value, now_ms: i64) {
     clear_vm_temp_park(vm, true);
 }
 
-/// `restoreScheduleAfterLiveCredential(vm, { operatorImport })`.
-pub fn restore_schedule_after_live_credential(vm: &mut Value, operator_import: bool, now_ms: i64) {
+/// A verified grant can also undo a legacy usage-401 park. Presence alone cannot.
+pub fn restore_schedule_after_live_credential(
+    vm: &mut Value,
+    operator_import: bool,
+    live_grant: bool,
+    now_ms: i64,
+) {
     if !crate::monitor::has_credential_presence(vm.get("claude")) {
         return;
     }
     revocation::migrate_schedule_record(vm);
     if !truthy(vm.get("unschedulable")) {
+        return;
+    }
+    if !operator_import
+        && live_grant
+        && js::get(vm.get("unschedulable"), "reason") == Some(&json!("oauth_revoked"))
+    {
+        revocation::apply_clear_unschedulable(vm, "recover_ok", now_ms);
         return;
     }
     revocation::apply_clear_unschedulable(
@@ -350,7 +362,10 @@ pub fn persist_oauth_to_vm(
         hook(vm);
     }
     let iso_now = js::iso_from_ms(now_ms);
-    if prev_revoked && !rotated && !opts.accept_live_grant {
+    let rejected = truthy(vm.pointer("/unschedulable/detail/grant_rejected"));
+    let live_grant = truthy(n.get("access_token"))
+        && (opts.accept_live_grant || (rotated && next_exp > now_ms as f64 && !rejected));
+    if prev_revoked && !live_grant && !opts.operator_import {
         let keep = or(&[prev.get("refresh_error"), Some(&json!("oauth_revoked"))])
             .cloned()
             .unwrap_or(json!("oauth_revoked"));
@@ -373,11 +388,14 @@ pub fn persist_oauth_to_vm(
     }
     let prev_auto_stop = revocation::sanitize_auto_stop(vm.get("auto_stop"));
     clear_claude_auth_cooldown(vm, now_ms);
-    restore_schedule_after_live_credential(vm, opts.operator_import, now_ms);
+    restore_schedule_after_live_credential(vm, opts.operator_import, live_grant, now_ms);
     {
         let m = vm.as_object_mut().expect("object");
         // operatorImport: clearAutoStop; otherwise clearPendingAutoStop.
-        if opts.operator_import || js::get(m.get("auto_stop"), "state") == Some(&json!("pending")) {
+        if opts.operator_import
+            || (!truthy(m.get("unschedulable"))
+                && js::get(m.get("auto_stop"), "state") == Some(&json!("pending")))
+        {
             m.shift_remove("auto_stop");
         }
         m.insert("updated_at".into(), json!(iso_now));

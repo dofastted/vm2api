@@ -107,7 +107,14 @@ func Run(args []string, stdin io.Reader, stdout io.Writer) int {
 		}
 		result, err := refresher.Ensure(ctx, force)
 		if err != nil {
-			return writeAndReturn(stdout, errorEnvelope(refreshErrorStatus(err), classifyError(err), errorMessage(classifyError(err))), 0)
+			code := classifyError(err)
+			response := errorEnvelope(refreshErrorStatus(err), code, errorMessage(code))
+			// Keep the public error generic. Only the token endpoint can confirm grant loss.
+			var rejection *kinoauth.RefreshError
+			if errors.As(err, &rejection) && grantRejected(rejection) {
+				response.Body.(map[string]any)["grant_rejected"] = true
+			}
+			return writeAndReturn(stdout, response, 0)
 		}
 		return writeAndReturn(stdout, responseEnvelope{
 			OK:     true,
@@ -408,6 +415,18 @@ func errorEnvelope(status int, code, message string) responseEnvelope {
 		},
 		Headers: map[string]string{},
 	}
+}
+
+func grantRejected(err *kinoauth.RefreshError) bool {
+	if err.Status != http.StatusBadRequest && err.Status != http.StatusUnauthorized && err.Status != http.StatusForbidden {
+		return false
+	}
+	switch strings.ToLower(err.Code) {
+	case "invalid_grant", "invalid_refresh_token", "oauth_revoked", "token_revoked", "revoked":
+		return true
+	}
+	message := strings.ToLower(err.Message)
+	return strings.Contains(message, "token has been revoked") || strings.Contains(message, "grant has been revoked")
 }
 
 func classifyError(err error) string {

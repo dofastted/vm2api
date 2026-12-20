@@ -715,11 +715,30 @@ impl ProbeHost for ProbeHostImpl {
         }
     }
 
-    async fn mark_refresh_error(&self, id: &str, code: &str, message: &Value) {
+    async fn force_refresh(&self, vm: &Value) -> Value {
+        let Some(slot) =
+            crate::cp_wire::refresh_record::oauth_slot_ref(&self.rt.slots.project_root, vm)
+        else {
+            return vm2_oauth::worker::failure("proxy_required", Some("slot has no exit"));
+        };
+        self.rt
+            .slots
+            .refresh
+            .ensure(
+                &slot,
+                &vm2_oauth::refresh::EnsureOptions {
+                    force: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .mapped
+    }
+
+    async fn mark_refresh_error(&self, id: &str, result: Value) {
         let reap = vm2_oauth::revocation::normalize_dead_slot_reap_config(
             (self.rt.host.routing)().get("dead_slot_reap"),
         );
-        let result = json!({ "error": { "code": code, "message": message } });
         let id2 = id.to_owned();
         let calls = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let c2 = calls.clone();
