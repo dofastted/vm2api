@@ -1,5 +1,6 @@
 import {
   Suspense,
+  useCallback,
   useLayoutEffect,
   useRef,
   useState,
@@ -18,7 +19,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { SlotIdentity } from '@/components/platform-chip'
-import { restoreDialogFocus } from './dialog-focus'
+import { keepFocusOnDisable, restoreDialogFocus } from './dialog-focus'
 import { useSessionPanel } from './use-session-panel'
 import { VmDialogContext } from './vm-dialog-actions'
 
@@ -49,6 +50,16 @@ export function VmDialog({
   const [actions, setActions] = useState<HTMLDivElement | null>(null)
   const [pending, setPending] = useState(false)
   const content = useRef<HTMLDivElement>(null)
+  const close = useRef<HTMLButtonElement>(null)
+  const attachContent = useCallback((dialog: HTMLDivElement | null) => {
+    content.current = dialog
+    if (!dialog) return
+    const detach = keepFocusOnDisable(dialog, close)
+    return () => {
+      detach()
+      content.current = null
+    }
+  }, [])
   const submittedFrom = useRef<HTMLElement | null>(null)
   useLayoutEffect(() => {
     const dialog = content.current
@@ -93,7 +104,7 @@ export function VmDialog({
         onOpenChange={(next) => !pending && onOpenChange(next)}
       >
         <DialogContent
-          ref={content}
+          ref={attachContent}
           aria-busy={pending}
           showCloseButton={false}
           className={cn(
@@ -134,6 +145,7 @@ export function VmDialog({
           </div>
           <DialogFooter className='shrink-0 flex-row flex-wrap items-center justify-end border-t p-4 pb-[max(1rem,env(safe-area-inset-bottom))] sm:px-6'>
             <Button
+              ref={close}
               variant='outline'
               disabled={pending}
               onClick={() => onOpenChange(false)}

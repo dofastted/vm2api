@@ -17,6 +17,7 @@ import {
   windowSample,
 } from './detail-events'
 import { VmDetailBody, VmDetailPage } from './detail-page'
+import { keepFocusOnDisable } from './dialog-focus'
 import { VmListEmptyState, VmListPage } from './list-page'
 import {
   geminiCragSubscriptionQueryOptions,
@@ -1966,6 +1967,59 @@ describe('VM destructive action confirmations', () => {
     walk(node)
     return out
   }
+
+  it('keeps focus in the dialog only when a disabled control loses it to the body', () => {
+    class Control {
+      disabled = false
+      matches(selector: string) {
+        return selector === ':disabled' && this.disabled
+      }
+    }
+    vi.stubGlobal('HTMLElement', Control)
+    const target = new Control()
+    const body = new Control()
+    const ownerDocument = { body, activeElement: body }
+    const dialog = Object.assign(new EventTarget(), {
+      ownerDocument,
+      dataset: { state: 'open' },
+      ariaBusy: 'false',
+      ariaHidden: 'false',
+    })
+    const focus = vi.fn()
+    const detach = keepFocusOnDisable(dialog as unknown as HTMLElement, {
+      current: { focus } as unknown as HTMLButtonElement,
+    })
+    const blur = (relatedTarget: Control | null = null) => {
+      const event = new Event('focusout')
+      Object.defineProperties(event, {
+        target: { value: target },
+        relatedTarget: { value: relatedTarget },
+      })
+      dialog.dispatchEvent(event)
+    }
+    blur()
+    target.disabled = true
+    blur(new Control())
+    ownerDocument.activeElement = new Control()
+    blur()
+    ownerDocument.activeElement = body
+    dialog.ariaHidden = 'true'
+    blur()
+    dialog.ariaHidden = 'false'
+    dialog.ariaBusy = 'true'
+    blur()
+    dialog.ariaBusy = 'false'
+    dialog.dataset.state = 'closed'
+    blur()
+    expect(focus).not.toHaveBeenCalled()
+
+    dialog.dataset.state = 'open'
+    blur()
+    expect(focus).toHaveBeenCalledWith({ preventScroll: true })
+    detach()
+    blur()
+    expect(focus).toHaveBeenCalledTimes(1)
+  })
 
   it('blocks stale GPT imports while reading and retains the last usable draft on read failure', async () => {
     const h = await setupStatefulQueryHarness()
