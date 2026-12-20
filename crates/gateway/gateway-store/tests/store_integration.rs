@@ -4614,6 +4614,78 @@ async fn seat_schema(pg: &TestPg, legacy: Option<&str>) {
         ))
         .await
         .unwrap();
+    client
+        .batch_execute(include_str!(
+            "../../../../migrations/047_scheduler_seat_retirement.sql"
+        ))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn sticky_retired_writer_reclaims_revisions_and_fences_delayed_batches() {
+    let Some(pg) = TestPg::open("seat_gc").await else {
+        return;
+    };
+    seat_schema(&pg, None).await;
+    let client = pg.pool.get().await.unwrap();
+    let old = SchedulerPersistenceStore::new(pg.db());
+    let next = SchedulerPersistenceStore::new(pg.db());
+    let rows: Vec<_> = (0..3000).map(|i| serde_json::json!({
+        "scope_kind":"session", "pool_id":"p", "model_family":"openai", "identity_id":format!("fake-{i}"),
+        "node_key":"codex_vm:A", "node_type":"codex_vm", "node_id":"A", "api_key_id":"A",
+        "bound_at_ms":1,"last_seen_ms":2,"idle_since_ms":2,"held_until_ms":1002,"expires_at_ms":60002
+    })).collect();
+    let mut batch: scheduler_proto::DrainResponse = serde_json::from_value(serde_json::json!({
+        "batch_id":2,"ok":true,"remaining":0,"sticky_upserts":rows
+    }))
+    .unwrap();
+    old.persist_drain_batch(&batch).await.unwrap();
+    assert_eq!(
+        client
+            .execute(
+                "DELETE FROM scheduler_seat_bindings WHERE expires_at_ms <= 4000000000000",
+                &[]
+            )
+            .await
+            .unwrap(),
+        3000
+    );
+    let count = async || {
+        client
+            .query_one("SELECT count(*) FROM scheduler_seat_revisions", &[])
+            .await
+            .unwrap()
+            .get::<_, i64>(0)
+    };
+    assert_eq!(count().await, 3000);
+    batch.batch_id = Some(1);
+    old.persist_drain_batch(&batch).await.unwrap();
+    assert!(old.load_active_sticky_bindings(0).await.unwrap().is_empty());
+    let mut fresh = batch.clone();
+    fresh.sticky_upserts.truncate(1);
+    fresh.sticky_upserts[0].identity_id = "new-leader".into();
+    // An old writer that already passed RETURNING must finish its binding
+    // transaction before a disjoint key can advance the global floor.
+    client
+        .batch_execute("BEGIN; INSERT INTO scheduler_seat_revisions VALUES ('[\"in-flight\"]',1,3)")
+        .await
+        .unwrap();
+    let mut promotion = std::pin::pin!(next.persist_drain_batch(&fresh));
+    tokio::select! {
+        result = &mut promotion => panic!("promotion passed an in-flight writer: {result:?}"),
+        _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+    }
+    client.batch_execute("COMMIT").await.unwrap();
+    promotion.await.unwrap();
+    let retired = count().await - 1;
+    batch.batch_id = Some(99);
+    old.persist_drain_batch(&batch).await.unwrap();
+    let after_late = next.load_active_sticky_bindings(0).await.unwrap();
+    drop(client);
+    pg.cleanup().await;
+    assert_eq!((retired, after_late.len()), (0, 1));
+    assert_eq!(after_late[0].identity_id, "new-leader");
 }
 
 #[tokio::test]
