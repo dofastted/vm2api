@@ -11,6 +11,8 @@ import { expect, test, vi } from 'vitest'
 import * as apiModule from '@/lib/api'
 import { ApiError } from '@/lib/api'
 import { setSession } from '@/lib/session'
+import { SupplierTagDialog } from '@/features/afo/supplier-tag-dialog'
+import { GeminiRedeemDialog } from '@/features/billing/gemini-redeem-dialog'
 import { proxiesQueryOptions } from '@/features/proxies/queries'
 import { GOOGLE_AI_PLAN_STATUS_KEY } from '@/features/settings/google-ai-plan-section'
 import { patchGeminiConfig } from '@/features/settings/queries'
@@ -56,6 +58,7 @@ import {
 import { GeminiProxyPanel } from './gemini-proxy-panel'
 
 const geminiHarness = vi.hoisted(() => ({
+  renderDialogs: false,
   hooks: null as null | { values: unknown[]; cursor: number },
   confirmDialogs: [] as Array<{
     open: boolean
@@ -85,6 +88,21 @@ const geminiHarness = vi.hoisted(() => ({
   deletePending: null as string | null,
   queries: [] as Array<{ queryKey?: readonly unknown[]; enabled?: boolean }>,
 }))
+
+vi.mock('@/components/ui/dialog', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/components/ui/dialog')>()
+  return {
+    ...actual,
+    DialogContent: (
+      props: React.ComponentProps<typeof actual.DialogContent>
+    ) =>
+      geminiHarness.renderDialogs ? (
+        <div>{props.children}</div>
+      ) : (
+        <actual.DialogContent {...props} />
+      ),
+  }
+})
 
 vi.mock('react', async (importOriginal) => {
   const actual = await importOriginal<typeof import('react')>()
@@ -325,10 +343,11 @@ function showGemini(
   kind: 'oauth' | 'api_key' = 'oauth',
   status: Partial<GeminiInventory> = {},
   role: 'admin' | 'user' = view === 'vm' ? 'admin' : 'user',
-  supported = true
+  supported: boolean | null = true
 ) {
   const client = new QueryClient()
-  client.setQueryData(GOOGLE_AI_PLAN_STATUS_KEY, { supported })
+  if (supported !== null)
+    client.setQueryData(GOOGLE_AI_PLAN_STATUS_KEY, { supported })
   client.setQueryData(['panel', 'me'], { role })
   client.setQueryData(['panel', 'gemini-environments'], {
     available,
@@ -482,6 +501,9 @@ test('VM details distinguish missing Antigravity files from OAuth host prerequis
     release_activated: true,
   }
   expect(
+    showGemini(true, 'vm', 'oauth', planStatus, 'admin', null)
+  ).not.toContain('编辑转发链路')
+  expect(
     showGemini(true, 'vm', 'oauth', planStatus, 'admin', false)
   ).not.toContain('编辑转发链路')
   geminiHarness.hooks = { values: [], cursor: 0 }
@@ -513,6 +535,69 @@ test('VM details distinguish missing Antigravity files from OAuth host prerequis
   expect(showGemini(true, 'vm', 'oauth', planStatus, 'user')).not.toContain(
     '未绑定官方 OAuth'
   )
+})
+
+test('only Gemini detail protects a removed supplier and suspends redemption during sync', () => {
+  const client = new QueryClient()
+  const vendor = { supplier_id: 'v1', supplier_name: 'first' }
+  const renderSupplier = (
+    supplier: typeof vendor | null,
+    preserveDraft: boolean
+  ) => {
+    geminiHarness.inputs.length = 0
+    geminiHarness.hooks!.cursor = 0
+    return renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <SupplierTagDialog
+          vm={{ id: 'env', supplier }}
+          open
+          onOpenChange={vi.fn()}
+          preserveDraft={preserveDraft}
+        />
+      </QueryClientProvider>
+    )
+  }
+  geminiHarness.renderDialogs = true
+  try {
+    for (const preserve of [false, true]) {
+      geminiHarness.hooks = { values: [], cursor: 0 }
+      expect(renderSupplier(vendor, preserve)).toContain('保存标记')
+      expect(renderSupplier(null, preserve)).not.toContain('重新创建标记')
+      renderSupplier(vendor, preserve)
+      geminiHarness.inputs.find((input) => input.value === 'first')!.onChange!({
+        target: { value: 'local' },
+      })
+      const removed = renderSupplier(null, preserve)
+      if (preserve) {
+        expect(removed).toContain('value="local"')
+        expect(removed).toContain('value="v1"')
+        expect(removed).toContain('原供应商标记已被删除')
+        expect(removed).toContain('重新创建标记')
+        expect(removed).not.toContain('保存标记')
+      } else {
+        expect(removed).not.toContain('重新创建标记')
+        expect(removed).toContain('保存标记')
+      }
+    }
+    geminiHarness.hooks = null
+    const renderRedeem = (syncPending?: boolean) =>
+      renderToStaticMarkup(
+        <GeminiRedeemDialog
+          triggerLabel='续费入口'
+          onRedeemed={vi.fn()}
+          syncPending={syncPending}
+        />
+      )
+    expect(renderRedeem()).toContain('续费入口')
+    expect(renderRedeem()).not.toContain('同步完成后可继续兑换')
+    const pending = renderRedeem(true)
+    expect(pending).not.toContain('续费入口')
+    expect(pending).toContain('同步完成后可继续兑换')
+  } finally {
+    geminiHarness.hooks = null
+    geminiHarness.renderDialogs = false
+    client.clear()
+  }
 })
 
 test('Gemini import renders streamlined 2-choice OAuth / RT-JSON flow without API key or clutter', () => {

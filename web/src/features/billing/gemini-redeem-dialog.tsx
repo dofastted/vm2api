@@ -65,6 +65,8 @@ export function GeminiRedeemDialog({
   triggerLabel,
   returnFocusTo,
   confirmDiscard = false,
+  syncPending = false,
+  onDirtyChange,
   onRedeemed,
 }: {
   mode?: 'legacy_release' | 'crag_subscription'
@@ -72,6 +74,8 @@ export function GeminiRedeemDialog({
   triggerLabel?: string
   returnFocusTo?: RefObject<HTMLElement | null>
   confirmDiscard?: boolean
+  syncPending?: boolean
+  onDirtyChange?: (dirty: boolean) => void
   onRedeemed: () => void
 }) {
   const isSubscriptionMode = mode === 'crag_subscription'
@@ -94,8 +98,12 @@ export function GeminiRedeemDialog({
   const done = useRef<HTMLButtonElement>(null)
   const [discardOpen, setDiscardOpen] = useState(false)
   const codeInput = useRef<HTMLInputElement>(null)
+  const trigger = useRef<HTMLButtonElement>(null)
+  const discardTarget = useRef<HTMLElement | null>(null)
   const codeId = useId()
 
+  const dirty = Boolean(code)
+  useEffect(() => onDirtyChange?.(dirty), [dirty, onDirtyChange])
   useEffect(() => {
     if (successMessage) done.current?.focus()
   }, [successMessage])
@@ -136,6 +144,7 @@ export function GeminiRedeemDialog({
     if (
       redeeming.current ||
       rebuildingRef.current ||
+      syncPending ||
       confirmRebuild ||
       !trimmed ||
       successMessage
@@ -222,13 +231,16 @@ export function GeminiRedeemDialog({
       onOpenChange={(next) => {
         if (redeeming.current || rebuildingRef.current) return
         if (next) return setOpen(true)
-        if (confirmDiscard && code) return setDiscardOpen(true)
+        if (confirmDiscard && code) {
+          discardTarget.current = codeInput.current
+          return setDiscardOpen(true)
+        }
         close()
       }}
     >
-      {triggerVisible ? (
+      {triggerVisible && !syncPending ? (
         <DialogTrigger asChild>
-          <Button type='button' size='sm' variant='outline'>
+          <Button ref={trigger} type='button' size='sm' variant='outline'>
             {triggerLabel ??
               (isSubscriptionMode ? '兑换 CRAGGemini 订阅' : '兑换 CRAGGemini')}
           </Button>
@@ -237,7 +249,7 @@ export function GeminiRedeemDialog({
       <DialogContent
         showCloseButton={!pending && !rebuilding}
         onCloseAutoFocus={(event) => {
-          if (!triggerVisible && returnFocusTo?.current) {
+          if ((!triggerVisible || syncPending) && returnFocusTo?.current) {
             event.preventDefault()
             returnFocusTo.current.focus()
           }
@@ -276,6 +288,11 @@ export function GeminiRedeemDialog({
               <Label htmlFor={codeId}>
                 {isSubscriptionMode ? 'CRAGGemini 订阅码' : 'CRAGGemini 兑换码'}
               </Label>
+              {syncPending ? (
+                <p role='status' className='text-sm text-muted-foreground'>
+                  宿主订阅正在同步。同步完成后可继续兑换。
+                </p>
+              ) : null}
               <Input
                 id={codeId}
                 ref={codeInput}
@@ -346,7 +363,7 @@ export function GeminiRedeemDialog({
               <Button
                 type='submit'
                 loading={pending}
-                disabled={pending || rebuilding || !code.trim()}
+                disabled={pending || rebuilding || syncPending || !code.trim()}
               >
                 {pending
                   ? '正在验签并兑换…'
@@ -366,9 +383,14 @@ export function GeminiRedeemDialog({
           desc='关闭后将清空已输入的兑换码。'
           cancelBtnText='继续编辑'
           confirmText='放弃并关闭'
-          returnFocusRef={codeInput}
+          returnFocusRef={discardTarget}
           destructive
-          handleConfirm={close}
+          handleConfirm={() => {
+            // 同时退出两层焦点锁时，两层都应把焦点交给父窗的可见按钮。
+            discardTarget.current =
+              trigger.current ?? returnFocusTo?.current ?? null
+            close()
+          }}
         />
       ) : null}
       <ConfirmDialog

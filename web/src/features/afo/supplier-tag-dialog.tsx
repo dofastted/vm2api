@@ -1,4 +1,4 @@
-import { useEffect, useState, type RefObject } from 'react'
+import { useEffect, useRef, useState, type RefObject } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
 import { toast } from 'sonner'
@@ -13,11 +13,21 @@ import {
 } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import { GEMINI_INVENTORY_KEY } from '@/features/import/gemini-operations'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { vmQueryOptions, vmsListQueryOptions } from '@/features/vm/queries'
 import { patchSlotSupplier, type SupplierPatchInput } from './api'
-import { supplierOfSlot } from './types'
+import { supplierOfSlot, type SupplierTag } from './types'
+
+function supplierFields(tag: SupplierTag | null, ownerId?: string | null) {
+  return {
+    id: tag?.supplier_id || ownerId || '',
+    name: tag?.supplier_name ?? '',
+    email: tag?.supplier_email ?? '',
+    tier: tag?.supplier_tier ?? '',
+  }
+}
 
 export function SupplierTagDialog({
   vm,
@@ -34,34 +44,50 @@ export function SupplierTagDialog({
 }) {
   const qc = useQueryClient()
   const existing = vm ? supplierOfSlot(vm) : null
-  const [draft, setDraft] = useState<{
-    id?: string
-    name?: string
-    email?: string
-    tier?: string
-  }>({})
-  const supplierId =
-    draft.id ?? (existing?.supplier_id || vm?.owner_user_id || '')
-  const supplierName = draft.name ?? existing?.supplier_name ?? ''
-  const supplierEmail = draft.email ?? existing?.supplier_email ?? ''
-  const supplierTier = draft.tier ?? existing?.supplier_tier ?? ''
+  type Fields = ReturnType<typeof supplierFields>
+  const [draft, setDraft] = useState<Partial<Fields>>({})
+  const [original, setOriginal] = useState<SupplierTag | null>(existing)
+  const [confirmClear, setConfirmClear] = useState(false)
+  const clearTrigger = useRef<HTMLButtonElement>(null)
+  const content = useRef<HTMLDivElement>(null)
+  const idInput = useRef<HTMLInputElement>(null)
+  const saving = useRef(false)
+  const removed =
+    preserveDraft && !existing && original && Object.keys(draft).length > 0
+  const baseline = supplierFields(
+    removed ? original : existing,
+    vm?.owner_user_id
+  )
+  const fields = { ...baseline, ...draft }
+  const edit = (key: keyof Fields, value: string) => {
+    const next = { ...draft, [key]: value }
+    if (preserveDraft && value === baseline[key]) delete next[key]
+    setDraft(next)
+  }
 
   // Gemini 详情定时更新库存。只保留当前环境已改过的字段，其余字段跟随库存。
   const source = preserveDraft ? vm?.id : vm
   const visible = preserveDraft || open
   useEffect(() => {
-    if (visible) setDraft({})
+    if (visible) {
+      setDraft({})
+      setOriginal(null)
+    }
   }, [visible, source])
+  useEffect(() => {
+    if (!preserveDraft || !vm) return
+    const current = supplierOfSlot(vm)
+    if (current || !Object.keys(draft).length) setOriginal(current)
+  }, [preserveDraft, vm, draft])
 
-  const { mutate: saveTag, isPending } = useMutation({
+  const { mutate, isPending } = useMutation({
     mutationFn: (payload: SupplierPatchInput) => {
       if (!vm) throw new Error('missing slot')
       return patchSlotSupplier(vm, payload)
     },
     onSuccess: async (_data, payload) => {
       toast.success(payload.supplier ? '已更新供应商标记' : '已清除供应商标记')
-      if (preserveDraft) setDraft({})
-      onOpenChange(false)
+      if (!preserveDraft) onOpenChange(false)
       if (!vm) return
       await Promise.all([
         qc.invalidateQueries({ queryKey: vmsListQueryOptions().queryKey }),
@@ -75,9 +101,30 @@ export function SupplierTagDialog({
     onError: (err: Error) => toast.error(err.message || '保存供应商标记失败'),
   })
 
+  useEffect(() => {
+    if (preserveDraft && isPending)
+      content.current?.focus({ preventScroll: true })
+  }, [preserveDraft, isPending])
+
   if (!vm) return null
 
-  const trimmedId = supplierId.trim()
+  const saveTag = (input: SupplierPatchInput) => {
+    if (!preserveDraft) return mutate(input)
+    if (saving.current || isPending) return
+    saving.current = true
+    // 每次提交的回调只随当前 mutation observer 生效，环境卸载后不再关窗。
+    mutate(input, {
+      onSuccess: () => {
+        setDraft({})
+        setOriginal(null)
+        onOpenChange(false)
+      },
+      onSettled: () => {
+        saving.current = false
+      },
+    })
+  }
+  const trimmedId = fields.id.trim()
   const handleSave = () => {
     if (!trimmedId) {
       toast.error('请填写供应商 ID')
@@ -86,18 +133,32 @@ export function SupplierTagDialog({
     saveTag({
       supplier: {
         supplier_id: trimmedId,
-        supplier_name: supplierName.trim() || null,
-        supplier_email: supplierEmail.trim() || null,
-        supplier_tier: supplierTier.trim() || null,
+        supplier_name: fields.name.trim() || null,
+        supplier_email: fields.email.trim() || null,
+        supplier_tier: fields.tier.trim() || null,
         external_source: existing?.external_source || 'manual',
       },
     })
   }
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        if (preserveDraft && saving.current) return
+        onOpenChange(next)
+      }}
+    >
       <DialogContent
+        ref={content}
+        tabIndex={-1}
         className='sm:max-w-md'
+        onOpenAutoFocus={(event) => {
+          if (!idInput.current) return
+          event.preventDefault()
+          idInput.current.focus()
+        }}
+        showCloseButton={!preserveDraft || !isPending}
         onCloseAutoFocus={(event) => {
           if (!returnFocusRef?.current) return
           event.preventDefault()
@@ -114,16 +175,21 @@ export function SupplierTagDialog({
             ({vm.id}) 设置或修改供应商标签。
           </DialogDescription>
         </DialogHeader>
+        {removed ? (
+          <p role='alert' className='text-sm text-destructive'>
+            原供应商标记已被删除。请核对草稿后重新创建标记，或取消以放弃修改。
+          </p>
+        ) : null}
         <div className='grid gap-3 py-1'>
           <div className='grid gap-1.5'>
             <Label htmlFor='afo-supplier-id'>供应商 ID *</Label>
             <Input
               id='afo-supplier-id'
+              ref={idInput}
               placeholder='例如 sup-001 或 AFO 供应商 ID'
-              value={supplierId}
-              onChange={(e) => setDraft({ ...draft, id: e.target.value })}
+              value={fields.id}
+              onChange={(e) => edit('id', e.target.value)}
               disabled={isPending}
-              autoFocus
             />
           </div>
           <div className='grid gap-1.5'>
@@ -131,8 +197,8 @@ export function SupplierTagDialog({
             <Input
               id='afo-supplier-name'
               placeholder='例如 供应商 A / 渠道简称'
-              value={supplierName}
-              onChange={(e) => setDraft({ ...draft, name: e.target.value })}
+              value={fields.name}
+              onChange={(e) => edit('name', e.target.value)}
               disabled={isPending}
             />
           </div>
@@ -142,8 +208,8 @@ export function SupplierTagDialog({
               <Input
                 id='afo-supplier-email'
                 placeholder='name@example.com'
-                value={supplierEmail}
-                onChange={(e) => setDraft({ ...draft, email: e.target.value })}
+                value={fields.email}
+                onChange={(e) => edit('email', e.target.value)}
                 disabled={isPending}
               />
             </div>
@@ -152,8 +218,8 @@ export function SupplierTagDialog({
               <Input
                 id='afo-supplier-tier'
                 placeholder='例如 vip / partner'
-                value={supplierTier}
-                onChange={(e) => setDraft({ ...draft, tier: e.target.value })}
+                value={fields.tier}
+                onChange={(e) => edit('tier', e.target.value)}
                 disabled={isPending}
               />
             </div>
@@ -162,11 +228,16 @@ export function SupplierTagDialog({
         <DialogFooter className='gap-2 sm:justify-between'>
           {existing ? (
             <Button
+              ref={clearTrigger}
               type='button'
               variant='destructive'
               size='sm'
               disabled={isPending}
-              onClick={() => saveTag({ supplier: null })}
+              onClick={() =>
+                preserveDraft
+                  ? setConfirmClear(true)
+                  : saveTag({ supplier: null })
+              }
             >
               清除标记
             </Button>
@@ -180,6 +251,7 @@ export function SupplierTagDialog({
               size='sm'
               disabled={isPending}
               onClick={() => {
+                if (saving.current) return
                 if (preserveDraft) setDraft({})
                 onOpenChange(false)
               }}
@@ -192,11 +264,27 @@ export function SupplierTagDialog({
               disabled={isPending || !trimmedId}
               onClick={handleSave}
             >
-              保存标记
+              {removed ? '重新创建标记' : '保存标记'}
             </Button>
           </div>
         </DialogFooter>
       </DialogContent>
+      {preserveDraft ? (
+        <ConfirmDialog
+          open={confirmClear}
+          title='清除供应商标记？'
+          desc={`将移除 ${vm.name || vm.id} 的供应商标记。`}
+          returnFocusRef={clearTrigger}
+          onOpenChange={setConfirmClear}
+          disabled={!existing}
+          confirmText='确认清除'
+          destructive
+          handleConfirm={() => {
+            setConfirmClear(false)
+            if (existing) saveTag({ supplier: null })
+          }}
+        />
+      ) : null}
     </Dialog>
   )
 }

@@ -1,6 +1,6 @@
-import { useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { Link, useBlocker } from '@tanstack/react-router'
+import { Link } from '@tanstack/react-router'
 import { Copy, ExternalLink } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
@@ -24,7 +24,6 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Progress } from '@/components/ui/progress'
-import { ConfirmDialog } from '@/components/confirm-dialog'
 import { WsTerminal } from '@/components/ws-terminal-lazy'
 import {
   buildNodePoolsIndex,
@@ -320,10 +319,12 @@ export function GeminiBasicPrefs({
   detailsRef,
   environment,
   busy,
+  onDirtyChange,
 }: {
   environment: GeminiEnvironment
   busy: boolean
   detailsRef: React.RefObject<HTMLDetailsElement | null>
+  onDirtyChange: (dirty: boolean) => void
 }) {
   const client = useQueryClient()
   const users = useQuery(usersQueryOptions())
@@ -362,12 +363,7 @@ export function GeminiBasicPrefs({
       (environment.schedule_level_mode === 'manual'
         ? environment.schedule_level
         : null)
-  const leave = useBlocker({
-    disabled: !dirty,
-    enableBeforeUnload: dirty,
-    withResolver: true,
-    shouldBlockFn: ({ current, next }) => current.pathname !== next.pathname,
-  })
+  useEffect(() => onDirtyChange(dirty), [dirty, onDirtyChange])
   const save = useGeminiMutation({
     mutationFn: async () => {
       const payload: Record<string, unknown> = {
@@ -433,18 +429,6 @@ export function GeminiBasicPrefs({
           权重 {environment.weight ?? 10} · 属主 {ownerLabel}
         </span>
       </summary>
-      <ConfirmDialog
-        open={leave.status === 'blocked'}
-        title='放弃未保存的修改？'
-        desc='离开详情页后，未保存的名称和调度配置将丢失。'
-        cancelBtnText='继续编辑'
-        confirmText='放弃并离开'
-        destructive
-        onOpenChange={(open) => {
-          if (!open) leave.reset?.()
-        }}
-        handleConfirm={() => leave.proceed?.()}
-      />
       <div className='mt-3 space-y-3 border-t pt-3' aria-label='基础与调度配置'>
         <div className='grid gap-3 sm:grid-cols-3'>
           <div className='space-y-1.5'>

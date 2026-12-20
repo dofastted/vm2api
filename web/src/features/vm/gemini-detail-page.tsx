@@ -7,7 +7,13 @@ import {
   useState,
 } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { Link, useNavigate, useParams, useSearch } from '@tanstack/react-router'
+import {
+  Link,
+  useBlocker,
+  useNavigate,
+  useParams,
+  useSearch,
+} from '@tanstack/react-router'
 import Gemini from '@lobehub/icons/es/Gemini/components/Color'
 import {
   Monitor,
@@ -252,7 +258,11 @@ function GeminiWorkspace({
   const proxyReady = Boolean(env.proxy_id) && env.proxy_ready !== false
   const payloadReady = geminiPayloadReady(host)
   const planStatus = useQuery(googleAiPlanStatusQueryOptions())
-  const planSupported = !isGoogleAiPlanUnsupported(planStatus.data)
+  const planSupported =
+    planStatus.isSuccess &&
+    planStatus.data != null &&
+    planStatus.data.ok !== false &&
+    !isGoogleAiPlanUnsupported(planStatus.data)
   const runtimeIssue = host.oauth_runtime_issue
     ? OAUTH_ISSUES[host.oauth_runtime_issue]
     : null
@@ -312,6 +322,16 @@ function GeminiWorkspace({
   const [modal, setModal] = useState<Modal | null>(
     action === 'test' && canTest ? 'test' : null
   )
+  const syncTrigger = useRef<HTMLButtonElement>(null)
+  const [prefsDirty, setPrefsDirty] = useState(false)
+  const [redeemDirty, setRedeemDirty] = useState(false)
+  const dirty = prefsDirty || redeemDirty
+  const leave = useBlocker({
+    disabled: !dirty,
+    enableBeforeUnload: dirty,
+    withResolver: true,
+    shouldBlockFn: ({ current, next }) => current.pathname !== next.pathname,
+  })
   const [reauth, setReauth] = useState<boolean | null>(
     action === 'reauth' && oauth ? true : null
   )
@@ -837,6 +857,7 @@ function GeminiWorkspace({
               environment={env}
               busy={busy}
               detailsRef={prefs}
+              onDirtyChange={setPrefsDirty}
             />
             {actions.schedule && !disabled ? (
               <Button
@@ -924,32 +945,38 @@ function GeminiWorkspace({
             <>
               <GeminiStartupStatus inventory={host} />
               {error}
-              {sub?.sync_pending ? (
-                <Button disabled={busy} onClick={() => run('sync')}>
-                  继续同步订阅
-                </Button>
-              ) : (
-                <div className='flex flex-wrap gap-2'>
-                  <GeminiRedeemDialog
-                    confirmDiscard
-                    mode={subscription ? 'crag_subscription' : 'legacy_release'}
-                    triggerLabel={
-                      sub?.active ? '叠加/续费 CRAGGemini 订阅' : undefined
-                    }
-                    onRedeemed={() => void refresh()}
-                  />
-                  {subscription ? (
-                    <Button asChild variant='outline' size='sm'>
-                      <Link
-                        to='/crag-subscription'
-                        search={{ product: 'craggemini' }}
-                      >
-                        购买 CRAGGemini 订阅
-                      </Link>
-                    </Button>
-                  ) : null}
-                </div>
-              )}
+              <div className='flex flex-wrap gap-2'>
+                {sub?.sync_pending ? (
+                  <Button
+                    ref={syncTrigger}
+                    disabled={busy}
+                    onClick={() => run('sync')}
+                  >
+                    继续同步订阅
+                  </Button>
+                ) : null}
+                <GeminiRedeemDialog
+                  confirmDiscard
+                  onDirtyChange={setRedeemDirty}
+                  syncPending={sub?.sync_pending}
+                  returnFocusTo={syncTrigger}
+                  mode={subscription ? 'crag_subscription' : 'legacy_release'}
+                  triggerLabel={
+                    sub?.active ? '叠加/续费 CRAGGemini 订阅' : undefined
+                  }
+                  onRedeemed={() => void refresh()}
+                />
+                {subscription && !sub?.sync_pending ? (
+                  <Button asChild variant='outline' size='sm'>
+                    <Link
+                      to='/crag-subscription'
+                      search={{ product: 'craggemini' }}
+                    >
+                      购买 CRAGGemini 订阅
+                    </Link>
+                  </Button>
+                ) : null}
+              </div>
             </>
           ) : null}
           {modal === 'maintenance' ? (
@@ -967,6 +994,24 @@ function GeminiWorkspace({
           ) : null}
         </DialogContent>
       </Dialog>
+      <ConfirmDialog
+        open={leave.status === 'blocked'}
+        title='放弃未保存的修改？'
+        desc={
+          redeemDirty
+            ? prefsDirty
+              ? '离开详情页后，未提交的兑换码和未保存的名称与调度配置将丢失。'
+              : '离开详情页后，未提交的兑换码将被清空。'
+            : '离开详情页后，未保存的名称和调度配置将丢失。'
+        }
+        cancelBtnText='继续编辑'
+        confirmText='放弃并离开'
+        destructive
+        onOpenChange={(open) => {
+          if (!open) leave.reset?.()
+        }}
+        handleConfirm={() => leave.proceed?.()}
+      />
       {modal === 'package' ? (
         <VmPackageDialog
           kind='gemini'
