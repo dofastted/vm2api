@@ -582,7 +582,8 @@ impl SchedulerEngine {
             );
         }
 
-        // 7. Apply hard unavailability from penalties and initial telemetry.
+        // 7. Match the live release path. A transient 5xx blocks dispatch,
+        // but cannot invalidate unrelated parents on a repeated bootstrap.
         let mut evict_nodes: SmallVec<[(NodeKey, UnbindScope); 8]> = SmallVec::new();
         for entry in self.nodes.iter() {
             let nk = entry.key().clone();
@@ -590,7 +591,7 @@ impl SchedulerEngine {
             let (is_hard_unavail, account_invalid) = {
                 let st = entry.value().inner.lock();
                 (
-                    admission::is_node_state_hard_unavailable(&st, node_cfg, now),
+                    admission::is_node_state_permanently_or_auth_unavailable(&st, node_cfg, now),
                     admission::is_node_state_account_invalid(&st),
                 )
             };
@@ -839,11 +840,12 @@ impl SchedulerEngine {
                     if trimmed || order.is_gt() {
                         self.delta_ring.record_sticky_upsert(stick.to_dto(&key));
                     }
-                    // Unscoped legacy rows are routing hints only.
+                    // The machine home can differ from the session's first pin.
+                    // Older writers left stand_in_node empty in that case, but
+                    // successful release still recorded the interval on the pin.
                     let seat = deadline.filter(|_| {
                         !key.api_key_id.is_empty()
                             && binding.is_primary
-                            && (!binding.stood_in || binding.stand_in_node.is_some())
                             && config.is_enabled_member(&binding.pool_id, serving)
                     });
                     self.restore_node_held_seat(serving, &key, start, seat);

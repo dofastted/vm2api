@@ -1320,6 +1320,122 @@ async fn release_waits_for_commit_to_publish_sticky() {
 }
 
 #[tokio::test]
+async fn repeated_bootstrap_during_a_peer_5xx_keeps_the_successful_parent() {
+    let clock = Arc::new(crate::ManualClock::new(1_800_000_000_000));
+    let mut cfg = boot(3);
+    cfg.config_snapshot.nodes[0]
+        .capacity
+        .max_subagents_per_session = Some(0);
+    cfg.config_snapshot.pools[0].unbound_idle_first_window_seconds = 60;
+    let engine = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
+    engine.bootstrap(cfg.clone());
+    turn(&engine, request("A", "P", None), ReleaseOutcome::Ok).await;
+    let other = engine.acquire(request("A", "other", None)).await.unwrap();
+    assert!(
+        engine
+            .release(ReleaseRequest {
+                lease_id: other.lease_id,
+                outcome: ReleaseOutcome::Error,
+                http_status: Some(502),
+                error_class: Some(scheduler_proto::ErrorClass::Server5xx),
+                retry_after_sec: Some(0),
+                ..Default::default()
+            })
+            .released
+    );
+    assert!(engine.transient_ban_snapshot("claude_vm:A").0 > 0);
+    assert_eq!(seat_counts(&engine), (0, 1, 0, 0));
+    cfg.active_sticky_bindings = engine
+        .drain_persistence(DrainRequest::default())
+        .unwrap()
+        .sticky_upserts;
+    let cold = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
+    cold.bootstrap(cfg.clone());
+    engine.bootstrap(cfg);
+    assert!(engine.transient_ban_snapshot("claude_vm:A").0 > 0);
+    clock.advance_ms(31_000);
+    for scheduler in [&cold, &engine] {
+        let before = seat_counts(scheduler);
+        let mut child = request("A", "C", Some("P"));
+        child.no_queue = true;
+        let status = scheduler
+            .acquire(child)
+            .await
+            .map_or_else(|e| e.http_status_code(), |_| 200);
+        assert_eq!(
+            (before, status, seat_counts(scheduler)),
+            ((0, 1, 0, 0), 503, (0, 1, 0, 0))
+        );
+    }
+}
+
+#[tokio::test]
+async fn restore_only_holds_successful_scoped_roots_until_the_exact_deadline() {
+    const T: u64 = 1_800_000_000_000;
+    for codex in [false, true] {
+        let clock = Arc::new(crate::ManualClock::new(T));
+        let new_engine = || SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
+        let hot = new_engine();
+        let mut cfg = if codex { codex_boot(8) } else { boot(8) };
+        cfg.config_snapshot.pools[0].machine_sticky_enabled = true;
+        hot.bootstrap(cfg.clone());
+        let mut parent = platform_request(codex, "P", None);
+        parent.machine_id = Some("M".into());
+        turn(&hot, parent, ReleaseOutcome::Ok).await;
+        turn(
+            &hot,
+            platform_request(codex, "C", Some("P")),
+            ReleaseOutcome::Ok,
+        )
+        .await;
+        turn(
+            &hot,
+            platform_request(codex, "X", None),
+            ReleaseOutcome::Aborted,
+        )
+        .await;
+        let rows = hot
+            .drain_persistence(DrainRequest::default())
+            .unwrap()
+            .sticky_upserts;
+        assert!(
+            rows.iter()
+                .any(|r| r.scope_kind == scheduler_proto::StickyScopeKind::Machine)
+        );
+        assert!(
+            rows.iter()
+                .any(|r| !r.is_primary && r.root_session_id.as_deref() == Some("P"))
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.identity_id == "X" && r.idle_since_ms == Some(0))
+        );
+        let mut legacy = rows.iter().find(|r| r.identity_id == "P").unwrap().clone();
+        legacy.api_key_id.clear();
+        legacy.stood_in = true;
+        hot.hydrate_persisted_state(std::slice::from_ref(&legacy), &[], &[]);
+        cfg.active_sticky_bindings = rows;
+        cfg.active_sticky_bindings.push(legacy);
+        for elapsed in [0, 29_999, 30_000, 60_000, 60_001] {
+            clock.set(T + elapsed);
+            let cold = new_engine();
+            cold.bootstrap(cfg.clone());
+            let expected = (0, u32::from(elapsed < 30_000), 0, 0);
+            assert_eq!(
+                seat_counts(&hot),
+                expected,
+                "hot codex={codex} elapsed={elapsed}"
+            );
+            assert_eq!(
+                seat_counts(&cold),
+                expected,
+                "cold codex={codex} elapsed={elapsed}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn unscoped_legacy_rows_never_create_a_primary_seat() {
     let old = SchedulerEngine::new(EngineOptions::default());
     old.bootstrap(boot(3));

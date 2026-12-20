@@ -42,8 +42,13 @@ impl SessionStick {
     }
 
     pub fn to_dto(&self, key: &ScopedSessionKey) -> StickyBindingDto {
+        // The first machine spill pins the session on the serving VM. Make
+        // that VM explicit for readers that cannot infer it from stood_in.
+        let stand_in_node = self.stand_in_node.clone().or_else(|| {
+            (self.stood_in && !key.api_key_id.is_empty()).then(|| self.pinned_node.clone())
+        });
         StickyBindingDto {
-            stand_in_node: self.stand_in_node.clone(),
+            stand_in_node,
             is_primary: self.is_primary,
             raw_session_id: self.raw_session_id.clone(),
             root_session_id: self.root_session_id.clone(),
@@ -68,6 +73,12 @@ impl SessionStick {
     }
 
     pub fn from_dto(dto: &StickyBindingDto) -> Self {
+        // Only a different VM borrows a session pin. Preserve the pin's
+        // outbound identity when accepting either encoding of a first spill.
+        let borrowed = dto
+            .stand_in_node
+            .as_ref()
+            .filter(|node| **node != dto.node_key);
         Self {
             is_primary: dto.is_primary,
             raw_session_id: dto.raw_session_id.clone(),
@@ -78,13 +89,13 @@ impl SessionStick {
             node_type: dto.node_type,
             node_id: dto.node_id.clone(),
             machine_id: dto.machine_id.clone(),
-            stood_in: dto.stood_in && dto.stand_in_node.is_none(),
+            stood_in: dto.stood_in && borrowed.is_none(),
             bound_at_ms: dto.bound_at_ms,
             last_seen_ms: dto.last_seen_ms,
             expires_at_ms: dto.expires_at_ms,
             hits: dto.hits,
             generation: dto.generation.max(1),
-            stand_in_node: dto.stand_in_node.clone(),
+            stand_in_node: borrowed.cloned(),
             model_gate_hint: None,
         }
     }

@@ -153,6 +153,7 @@ const DENIED: ([u32; 4], u16, [u32; 4]) = (HELD, 503, HELD);
 mod legacy_hints;
 mod panel;
 mod reset_filters;
+mod stand_in;
 
 fn child_of_p(mut req: AcquireRequest) -> AcquireRequest {
     req.session_id = "C".into();
@@ -184,6 +185,73 @@ fn uncommitted_529(id: scheduler_proto::LeaseId) -> scheduler_proto::ReleaseRequ
         http_status: Some(529),
         error_class: Some(scheduler_proto::ErrorClass::Overloaded529),
         ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn switch_529_retires_only_the_faulting_pin_before_recommit() {
+    for codex in [false, true] {
+        for fault_on_a in [false, true] {
+            let Some(pg) = TestPg::open("seat_switch").await else {
+                return;
+            };
+            super::fixtures::pg::seed_e2e_pg(&pg.pool, "fake-seat", "http://127.0.0.1:1").await;
+            let store = SchedulerPersistenceStore::new(StoreDatabase::Postgres(pg.pool.clone()));
+            let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+            let engine = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
+            bootstrap_seats(&engine, codex, 4, true, &[]);
+            let first = engine
+                .acquire(pinned(codex, "first", "A", "B"))
+                .await
+                .unwrap();
+            finish_parent(&engine, first.lease_id);
+            assert_eq!(flush(&engine, &store).await, 1);
+            let (fault, target) = if fault_on_a { ("A", "B") } else { ("B", "A") };
+            let failed = engine
+                .acquire(pinned(codex, "fault", "A", target))
+                .await
+                .unwrap();
+            let mut next_attempt = pinned(codex, "fault", "A", fault);
+            next_attempt.attempt_no = 2;
+            let next = engine
+                .switch(scheduler_proto::SwitchRequest {
+                    release_lease_id: failed.lease_id,
+                    failure: scheduler_proto::FailureReport {
+                        http_status: 529,
+                        error_class: scheduler_proto::ErrorClass::Overloaded529,
+                        ..Default::default()
+                    },
+                    next_attempt,
+                })
+                .await
+                .unwrap();
+            assert_eq!((next.reset_generation, next.sticky_generation), (1, 2));
+            flush(&engine, &store).await;
+            let pending = restore_seats(&store, clock.clone(), codex).await;
+            assert_eq!(
+                seat_counts(&pending),
+                [if fault_on_a { [0; 4] } else { HELD }, [0; 4]]
+            );
+            finish_parent(&engine, next.lease_id);
+            assert!(flush(&engine, &store).await > 0);
+            let cold = restore_seats(&store, clock, codex).await;
+            let expected = if fault_on_a {
+                [[0; 4], HELD]
+            } else {
+                [HELD, [0; 4]]
+            };
+            assert_eq!(seat_counts(&engine), expected);
+            assert_eq!(seat_counts(&cold), expected);
+            let settled = cold
+                .acquire(pinned(codex, "settled", "A", fault))
+                .await
+                .unwrap();
+            assert_eq!(
+                (settled.reset_generation, settled.sticky_generation),
+                (0, 2)
+            );
+            pg.cleanup().await;
+        }
     }
 }
 
@@ -617,8 +685,12 @@ impl Gateway {
     }
 
     async fn counts(&self) -> [u64; 4] {
+        self.counts_at(0).await
+    }
+
+    async fn counts_at(&self, index: usize) -> [u64; 4] {
         let live = self.call("live", Value::Null).await;
-        let node = &live["nodes"][0];
+        let node = &live["nodes"][index];
         let sum = |key: &str| {
             node["sessions"]
                 .as_array()
