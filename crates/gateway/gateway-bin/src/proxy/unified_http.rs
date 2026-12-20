@@ -24,6 +24,7 @@ use http_body_util::BodyExt;
 use scheduler_proto::PoolBindingMode;
 use std::convert::Infallible;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::warn;
 
 pub(crate) fn rendered_to_axum_response(
@@ -52,6 +53,32 @@ pub(crate) fn localized_error_response(
         is_context_length_exceeded: false,
     };
     rendered_to_axum_response(write_error_as(proto, &canonical))
+}
+
+/// Context for one structured `warn!` per pre-commit failure in [`handle_unified_http_inner`].
+/// These 504s return before `UnifiedRequestContext` exists, so no usage/attempt row is written
+/// for them; without this log an operator cannot tell whether a request arrived or where it stalled.
+struct PreCommitFailureLog<'a> {
+    request_id: &'a str,
+    path: String,
+    content_length: Option<u64>,
+    bytes_read: Arc<AtomicU64>,
+    ingress_started_at: std::time::Instant,
+}
+
+impl PreCommitFailureLog<'_> {
+    fn emit(&self, stage: &'static str, error_code: &'static str) {
+        warn!(
+            request_id = %self.request_id,
+            path = %self.path,
+            content_length = self.content_length,
+            bytes_read = self.bytes_read.load(Ordering::Relaxed),
+            stage = %stage,
+            elapsed_ms = self.ingress_started_at.elapsed().as_millis() as u64,
+            error_code = %error_code,
+            "pre-commit failure before upstream dispatch"
+        );
+    }
 }
 
 pub(crate) fn is_body_length_limit_error(err: &axum::Error) -> bool {
@@ -292,6 +319,17 @@ async fn handle_unified_http_inner(
         crate::config::resolve_inbound_body_limit_bytes(&routing_snap.raw, body_ceiling)
     };
     let (mut parts, body) = req.into_parts();
+    let failure_log = PreCommitFailureLog {
+        request_id: req_id.as_str(),
+        path: parts.uri.path().to_owned(),
+        content_length: parts
+            .headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse().ok()),
+        bytes_read: Arc::new(AtomicU64::new(0)),
+        ingress_started_at,
+    };
 
     // Authenticate pin-header requests before body read so verified master diagnostics requests
     // preserve the configured diagnostics budget (>55s) across body read and quota/conc gates,
@@ -316,6 +354,7 @@ async fn handle_unified_http_inner(
                 }
                 Ok(_) => {}
                 Err(_) => {
+                    failure_log.emit("auth", "gateway_timeout");
                     return localized_error_response(
                         proto,
                         504,
@@ -337,6 +376,14 @@ async fn handle_unified_http_inner(
         }
     }
 
+    // Count wire bytes as they arrive: on timeout the `to_bytes` future is dropped with its buffer.
+    let bytes_read = Arc::clone(&failure_log.bytes_read);
+    let body = Body::new(body.map_frame(move |frame| {
+        if let Some(data) = frame.data_ref() {
+            bytes_read.fetch_add(data.len() as u64, Ordering::Relaxed);
+        }
+        frame
+    }));
     let raw_bytes = match tokio::time::timeout_at(
         pre_auth_deadline,
         axum::body::to_bytes(body, body_limit),
@@ -348,6 +395,7 @@ async fn handle_unified_http_inner(
             return body_read_error_response(proto, e);
         }
         Err(_) => {
+            failure_log.emit("reading_body", "gateway_timeout");
             return localized_error_response(
                 proto,
                 504,
@@ -430,7 +478,12 @@ async fn handle_unified_http_inner(
     .await
     {
         Ok(v) => v,
-        Err(resp) => return resp,
+        Err(resp) => {
+            if resp.status() == StatusCode::GATEWAY_TIMEOUT {
+                failure_log.emit("auth", "gateway_timeout");
+            }
+            return resp;
+        }
     };
 
     let panel_diagnostics =
@@ -482,6 +535,7 @@ async fn handle_unified_http_inner(
             )
             .await;
         }
+        failure_log.emit("concurrency", "gateway_timeout");
         return localized_error_response(
             proto,
             504,
@@ -522,6 +576,7 @@ async fn handle_unified_http_inner(
                     )
                     .await;
                 }
+                failure_log.emit("concurrency", "gateway_timeout");
                 return localized_error_response(
                     proto,
                     504,
