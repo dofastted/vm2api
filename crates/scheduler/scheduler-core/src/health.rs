@@ -1888,6 +1888,7 @@ pub fn record_healthy_recovery(
     let mut deleted_model_scopes = smallvec::SmallVec::<[CompactString; 3]>::new();
     let mut cleared_active_cooldown = false;
     let scopes = applicable_cooldown_scopes(model, quota_group);
+    let owner;
     {
         let mut st = node_rt.inner.lock();
         if let Some(lid) = committed_lease_id {
@@ -1895,9 +1896,15 @@ pub fn record_healthy_recovery(
                 st.committed_leases.insert(lid.clone());
             }
         }
-        if st.codex_grant.as_ref().is_some_and(|g| g != grant) {
-            return false;
-        }
+        owner = match &st.codex_grant {
+            Some(current) => {
+                let Some(resolved) = current.resolve(node_key, grant) else {
+                    return false;
+                };
+                resolved
+            }
+            None => grant.clone(),
+        };
         // Q1 = B: the half-open probe succeeded -> the transient ban is released.
         if let Some(lid) = success_lease_id {
             if st.release_transient_ban_on_probe_success(lid) {
@@ -1983,14 +1990,14 @@ pub fn record_healthy_recovery(
     }
     if delete_node_penalty {
         delta_ring.record_penalty_delete(PenaltyDeleteKeyDto {
-            codex_grant: grant.clone(),
+            codex_grant: owner.clone(),
             node_key: node_key.clone(),
             model_scope: CompactString::const_new("*"),
         });
     }
     for scope in deleted_model_scopes {
         delta_ring.record_penalty_delete(PenaltyDeleteKeyDto {
-            codex_grant: grant.clone(),
+            codex_grant: owner.clone(),
             node_key: node_key.clone(),
             model_scope: scope,
         });

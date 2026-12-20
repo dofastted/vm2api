@@ -17,12 +17,12 @@ use crate::runtime_view::persist_api_endpoint_key_cooldown;
 use crate::traits::FleetSnapshotStore;
 use compact_str::CompactString;
 use scheduler_proto::{
-    BackendNodeConfig, ClientSystemPolicy, ConfigSnapshot, CredentialHealthDeleteKeyDto,
-    CredentialHealthMode, CredentialHealthPolicy, DailySessionCreationDto, DrainResponse,
-    GlobalPromptPolicy, IntraTierStrategy, JevProfile, MainPoolKind, MemberRole, ModelFamily,
-    NodeCapacityConfig, NodePenaltyDto, NodeType, PersistedCredentialHealthDto, PoolConfig, PoolId,
-    PoolMemberConfig, PoolRole, PromptMaskMode, Provider, ProviderScope, SessionOverflowPolicy,
-    StickyBindingDto, StickyResetWatermarkDto, StickyScopeKind, SystemPromptMode, WeightTierMode,
+    BackendNodeConfig, ClientSystemPolicy, ConfigSnapshot, CredentialHealthMode,
+    CredentialHealthPolicy, DailySessionCreationDto, DrainResponse, GlobalPromptPolicy,
+    IntraTierStrategy, JevProfile, MainPoolKind, MemberRole, ModelFamily, NodeCapacityConfig,
+    NodePenaltyDto, NodeType, PersistedCredentialHealthDto, PoolConfig, PoolId, PoolMemberConfig,
+    PoolRole, PromptMaskMode, Provider, ProviderScope, SessionOverflowPolicy, StickyBindingDto,
+    StickyResetWatermarkDto, StickyScopeKind, SystemPromptMode, WeightTierMode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -34,6 +34,45 @@ pub const RESET_WATERMARKS_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 pub const RESET_WATERMARKS_MAX_ENTRIES: usize = 4_096;
 pub const SETTINGS_KEY_PRICE_OVERRIDES: &str = "model_price_overrides";
 pub const SETTINGS_KEY_MODELS_DEV: &str = "price_catalog_modelsdev";
+
+/// Keep the final operation for each resolved business key. For older
+/// senders the two arrays retain their historical upserts-then-deletes order.
+/// Non-Codex keys keep the two SQL phases independent for compatibility.
+fn coalesce_deltas<U, D, K: Eq + std::hash::Hash>(
+    upserts: &mut Vec<U>,
+    deletes: &mut Vec<D>,
+    revisions: &[u64],
+    upsert_key: impl FnMut(&mut U) -> Option<K>,
+    delete_key: impl FnMut(&mut D) -> Option<K>,
+) -> Result<usize, StoreError> {
+    let len = upserts.len() + deletes.len();
+    if !revisions.is_empty() && revisions.len() != len {
+        return Err(StoreError::Database("inconsistent drain revisions".into()));
+    }
+    let mut latest = HashMap::with_capacity(len);
+    let mut rejected = 0;
+    let keys = upserts
+        .iter_mut()
+        .map(upsert_key)
+        .chain(deletes.iter_mut().map(delete_key));
+    for (index, key) in keys.enumerate() {
+        let Some(key) = key else {
+            rejected += 1;
+            continue;
+        };
+        let order = (revisions.get(index).copied(), index);
+        let held = latest.entry(key).or_insert(order);
+        *held = order.max(*held);
+    }
+    let mut keep = vec![false; len];
+    for (_, index) in latest.into_values() {
+        keep[index] = true;
+    }
+    let mut keep = keep.into_iter();
+    upserts.retain(|_| keep.next() == Some(true));
+    deletes.retain(|_| keep.next() == Some(true));
+    Ok(rejected)
+}
 
 /// Raw row loaded from `cluster_node_direct_links`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -143,6 +182,45 @@ impl SchedulerPersistenceStore {
                 Ok(out)
             }
         }
+    }
+
+    /// Only the revision row proves a committed binding while vm.json still
+    /// has a slot fallback. A penalty alone could belong to a retired account.
+    pub async fn load_codex_bindings(
+        &self,
+        ids: &[String],
+    ) -> Result<Vec<(String, scheduler_proto::CodexGrant)>, StoreError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let StoreDatabase::Postgres(pool) = &self.db;
+        let client = pool
+            .get()
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let rows = client
+            .query(
+                "SELECT vm_id,grant_account,grant_version::text FROM codex_slot_revision
+             WHERE vm_id=ANY($1) AND grant_version IS NOT NULL AND grant_account IS NOT NULL",
+                &[&ids],
+            )
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        rows.into_iter()
+            .map(|row| {
+                let version = row
+                    .get::<_, &str>(2)
+                    .parse()
+                    .map_err(|_| StoreError::Database("invalid Codex revision version".into()))?;
+                Ok((
+                    row.get(0),
+                    scheduler_proto::CodexGrant {
+                        account_key: row.get::<_, String>(1).into(),
+                        version: Some(version),
+                    },
+                ))
+            })
+            .collect()
     }
 
     /// Bootstrap and promotion both run this fence before loading health. Include
@@ -483,29 +561,12 @@ impl SchedulerPersistenceStore {
         let sticky_upserts: Vec<StickyBindingDto> = sticky_map.into_values().collect();
         let sticky_deletes = batch.sticky_deletes.clone();
 
-        let mut penalty_map: HashMap<_, NodePenaltyDto> =
-            HashMap::with_capacity(batch.penalty_upserts.len());
-        for p in &batch.penalty_upserts {
-            let scope = if p.model_scope.trim().is_empty() {
-                "*".to_owned()
-            } else {
-                p.model_scope.to_string()
-            };
-            let mut normalized = p.clone();
-            normalized.model_scope = CompactString::from(scope.as_str());
-            normalized.codex_grant = normalized.codex_grant.for_slot(&p.node_id);
-            penalty_map.insert(
-                (
-                    p.node_type,
-                    p.node_id.to_string(),
-                    scope,
-                    normalized.codex_grant.clone(),
-                ),
-                normalized,
-            );
+        let mut penalty_upserts = batch.penalty_upserts.clone();
+        for p in &mut penalty_upserts {
+            if p.model_scope.trim().is_empty() {
+                p.model_scope = "*".into();
+            }
         }
-        let mut penalty_upserts: Vec<NodePenaltyDto> = penalty_map.into_values().collect();
-
         let mut penalty_deletes: Vec<_> = batch
             .penalty_deletes
             .iter()
@@ -539,42 +600,8 @@ impl SchedulerPersistenceStore {
                 .or_insert_with(|| d.clone());
         }
         let daily_creations: Vec<DailySessionCreationDto> = daily_map.into_values().collect();
-        let mut health_upsert_map = HashMap::with_capacity(batch.credential_health_upserts.len());
-        for h in &batch.credential_health_upserts {
-            let mut h = h.clone();
-            h.codex_grant = h.codex_grant.for_slot(&h.node_id);
-            health_upsert_map.insert(
-                (
-                    h.node_type,
-                    h.node_id.to_string(),
-                    h.axis.to_string(),
-                    h.scope_kind.to_string(),
-                    h.scope_id.to_string(),
-                    h.codex_grant.clone(),
-                ),
-                h,
-            );
-        }
-        let mut health_upserts: Vec<PersistedCredentialHealthDto> =
-            health_upsert_map.into_values().collect();
-        let mut health_delete_map = HashMap::with_capacity(batch.credential_health_deletes.len());
-        for d in &batch.credential_health_deletes {
-            let mut d = d.clone();
-            d.codex_grant = d.codex_grant.for_slot(&d.node_id);
-            health_delete_map.insert(
-                (
-                    d.node_type.as_str().to_owned(),
-                    d.node_id.to_string(),
-                    d.axis.to_string(),
-                    d.scope_kind.to_string(),
-                    d.scope_id.to_string(),
-                    d.codex_grant.clone(),
-                ),
-                d,
-            );
-        }
-        let mut health_deletes: Vec<CredentialHealthDeleteKeyDto> =
-            health_delete_map.into_values().collect();
+        let mut health_upserts = batch.credential_health_upserts.clone();
+        let mut health_deletes = batch.credential_health_deletes.clone();
         let now_ms = current_time_ms();
         let now_iso = ms_to_iso(now_ms);
 
@@ -740,10 +767,12 @@ impl SchedulerPersistenceStore {
                     grants
                         .entry(id.to_owned())
                         .or_insert_with(BTreeMap::new)
-                        .insert((grant.version, grant.account_key.clone()), grant.clone());
+                        .insert(
+                            (grant.version, grant.account_key.clone()),
+                            grant.clone().for_slot(id),
+                        );
                 }
                 let mut accepted = HashMap::new();
-                let mut completed = HashMap::new();
                 for (id, candidates) in grants {
                     // A higher generation retires all older ones. For a tie, prefer
                     // the identified account on first claim. A held revision always
@@ -770,34 +799,67 @@ impl SchedulerPersistenceStore {
                         {
                             let mut owner = grant.clone();
                             owner.account_key = row.get::<_, String>(0).into();
-                            if owner.completes(&grant) {
-                                completed.insert(id.clone(), owner);
-                                accepted.insert(id, grant);
+                            if owner.resolve(&id, &grant).is_some() {
+                                accepted.insert(id, owner);
                                 break;
                             }
                         }
                     }
                 }
-                let mut resolve = |id: &str, grant: &mut scheduler_proto::CodexGrant| {
-                    if accepted.get(id) != Some(grant) {
-                        rejected += 1;
-                        return false;
+                // A revision identifies the owner, not the winning operation.
+                // Reject stale evidence before comparing revisions per SQL key.
+                let resolve = |nt: &str, id: &str, grant: &mut scheduler_proto::CodexGrant| {
+                    if nt == "codex_vm" {
+                        *grant = accepted.get(id)?.resolve(id, grant)?;
                     }
-                    if let Some(owner) = completed.get(id) {
-                        grant.clone_from(owner);
-                    }
-                    true
+                    Some(())
                 };
-                penalty_upserts.retain_mut(|p| {
-                    p.node_type != NodeType::CodexVm || resolve(&p.node_id, &mut p.codex_grant)
-                });
-                penalty_deletes.retain_mut(|d| d.0 != "codex_vm" || resolve(&d.1, &mut d.3));
-                health_upserts.retain_mut(|h| {
-                    h.node_type != NodeType::CodexVm || resolve(&h.node_id, &mut h.codex_grant)
-                });
-                health_deletes.retain_mut(|h| {
-                    h.node_type != NodeType::CodexVm || resolve(&h.node_id, &mut h.codex_grant)
-                });
+                rejected += coalesce_deltas(
+                    &mut penalty_upserts,
+                    &mut penalty_deletes,
+                    &batch.penalty_revisions,
+                    |p| {
+                        let nt = p.node_type.as_str();
+                        resolve(nt, &p.node_id, &mut p.codex_grant)?;
+                        Some((
+                            nt.to_owned(),
+                            p.node_id.to_string(),
+                            p.model_scope.to_string(),
+                            false,
+                        ))
+                    },
+                    |d| {
+                        resolve(&d.0, &d.1, &mut d.3)?;
+                        Some((d.0.clone(), d.1.clone(), d.2.clone(), d.0 != "codex_vm"))
+                    },
+                )?;
+                rejected += coalesce_deltas(
+                    &mut health_upserts,
+                    &mut health_deletes,
+                    &batch.credential_health_revisions,
+                    |h| {
+                        resolve(h.node_type.as_str(), &h.node_id, &mut h.codex_grant)?;
+                        Some((
+                            h.node_type,
+                            h.node_id.clone(),
+                            h.axis.clone(),
+                            h.scope_kind.clone(),
+                            h.scope_id.clone(),
+                            false,
+                        ))
+                    },
+                    |h| {
+                        resolve(h.node_type.as_str(), &h.node_id, &mut h.codex_grant)?;
+                        Some((
+                            h.node_type,
+                            h.node_id.clone(),
+                            h.axis.clone(),
+                            h.scope_kind.clone(),
+                            h.scope_id.clone(),
+                            h.node_type != NodeType::CodexVm,
+                        ))
+                    },
+                )?;
                 if !penalty_upserts.is_empty() {
                     let node_types: Vec<String> = penalty_upserts
                         .iter()

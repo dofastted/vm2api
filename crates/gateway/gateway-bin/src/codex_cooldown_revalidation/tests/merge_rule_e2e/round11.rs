@@ -40,6 +40,8 @@ pub(super) fn health_batch(engine: &SchedulerEngine) -> DrainResponse {
         penalty_deletes: d.penalty_deletes,
         credential_health_upserts: d.credential_health_upserts,
         credential_health_deletes: d.credential_health_deletes,
+        penalty_revisions: d.penalty_revisions,
+        credential_health_revisions: d.credential_health_revisions,
         ..Default::default()
     }
 }

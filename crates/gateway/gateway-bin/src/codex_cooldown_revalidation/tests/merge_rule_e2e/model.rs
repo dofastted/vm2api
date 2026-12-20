@@ -115,6 +115,7 @@ async fn generated(
     at: &mut u64,
     db: Option<&vm2_store::Store>,
     creds: (&std::path::Path, &GatewaySlotCredRuntime),
+    refresh: &mut GatewaySlotCredRuntime,
 ) {
     let mut rng = seed;
     let (root, vm_store) = temp_vm_store("fake-model");
@@ -218,6 +219,14 @@ async fn generated(
         schedule_step,
         fallback_step,
     ] = std::array::from_fn(|_| 1 + next(&mut binding) % 25);
+    let mut review = seed ^ 0x4725;
+    let [
+        late_step,
+        scopes_step,
+        manual_step,
+        interrupted_step,
+        evidence_step,
+    ] = std::array::from_fn(|_| 1 + next(&mut review) % 25);
     // Each list is a causal chain. Lists can be suspended at any edge. A lease
     // remains valid for settlement across replacements, its readings do not.
     let mut chains = vec![
@@ -260,6 +269,44 @@ async fn generated(
             round13::pending(db, creds, at, pct, true).await;
         }
         if let Some(pg) = db {
+            if step == late_step {
+                let timing = seed % 3;
+                eprintln!("model seed={seed} step={step} op=Late401 timing={timing}");
+                round14::late(pg, timing == 2, timing == 0).await;
+                let _ = round13::persistence(pg).await;
+            }
+            if step == scopes_step {
+                let delete = next(&mut review).is_multiple_of(2);
+                eprintln!("model seed={seed} step={step} op=MixedScopes delete={delete}");
+                round14::mixed(pg, delete).await;
+                let _ = round13::persistence(pg).await;
+            }
+            if step == manual_step {
+                let quota = next(&mut review).is_multiple_of(2);
+                eprintln!("model seed={seed} step={step} op=ManualRefresh quota={quota}");
+                round14::manual(pg, refresh, quota).await;
+                let _ = round13::persistence(pg).await;
+            }
+            if step == interrupted_step {
+                let io = next(&mut review).is_multiple_of(2);
+                eprintln!("model seed={seed} step={step} op=InterruptedBinding io={io}");
+                round14::interrupted(pg, refresh, io).await;
+                let _ = round13::persistence(pg).await;
+            }
+            if step == evidence_step {
+                let (column, marker) = match seed % 5 {
+                    1 => ("fake-a", Some("fake-b")),
+                    2 => ("fake-b", Some("fake-a")),
+                    3 => ("fake-b", Some("fake-b")),
+                    4 => ("fake-b", Some("")),
+                    _ => ("fake-b", None),
+                };
+                eprintln!(
+                    "model seed={seed} step={step} op=LegacyEvidence column={column} marker={marker:?}"
+                );
+                round14::evidence(pg, column, marker).await;
+                let _ = round13::persistence(pg).await;
+            }
             if step == guard_step {
                 use round13::GuardAt::*;
                 let (at, p, h) = match seed % 5 {
@@ -609,8 +656,19 @@ async fn generated_model_segments_are_free_to_interleave() {
     let mut at = CLOCK_T0;
     let pg = fresh_database(at + count * 100000).await;
     let (dir, runtime) = late_grant_fixture().await;
+    // Share the gateway pool across seeds. Each operation still installs the
+    // exact engine on which its own lease was acquired.
+    let (refresh_dir, mut refresh) = late_grant_fixture().await;
     for seed in 1..=count {
-        generated(seed, &mut at, pg.as_ref(), (&dir, &runtime)).await;
+        generated(
+            seed,
+            &mut at,
+            pg.as_ref(),
+            (&dir, &runtime),
+            Arc::get_mut(&mut refresh).unwrap(),
+        )
+        .await;
     }
+    std::fs::remove_dir_all(refresh_dir).unwrap();
     std::fs::remove_dir_all(dir).unwrap();
 }

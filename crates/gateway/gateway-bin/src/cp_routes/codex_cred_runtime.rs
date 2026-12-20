@@ -1087,6 +1087,21 @@ pub struct GatewaySlotCredRuntime {
     token_url_override: Mutex<Option<String>>,
 }
 
+// A successful refresh only supersedes older refresh diagnostics. It is
+// neither proof of inference success nor authority to lift a restriction.
+fn clear_old_refresh_error(record: &mut JsObject, refreshed_at: &str) {
+    let newer = record
+        .get("refresh_error_at")
+        .and_then(JsValue::as_str)
+        .and_then(vm2_store::jscompat_local::parse_date_ms)
+        .zip(vm2_store::jscompat_local::parse_date_ms(refreshed_at))
+        .is_some_and(|(error, refresh)| error > refresh);
+    if !newer {
+        record.remove("refresh_error");
+        record.remove("refresh_error_at");
+    }
+}
+
 impl GatewaySlotCredRuntime {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -1561,19 +1576,9 @@ impl GatewaySlotCredRuntime {
                     );
                 }
                 codex.set("refreshed_at", JsValue::String(now_iso.clone()));
-                codex.remove("refresh_error");
-                codex.remove("refresh_error_at");
-                rec.remove("refresh_error");
-                rec.remove("refresh_error_at");
+                clear_old_refresh_error(&mut codex, &now_iso);
+                clear_old_refresh_error(rec, &now_iso);
                 rec.set("codex", JsValue::Object(codex));
-                let now_ms = CpRoutesState::now_ms();
-                if !vm2_slot::schedule_state::keeps_exit_released_marker(rec) {
-                    let _ = vm2_slot::schedule_state::apply_clear_unschedulable(
-                        rec,
-                        "credential_import",
-                        now_ms,
-                    );
-                }
                 vm2_slot::schedule_state::derive_schedule_fields(rec, true);
                 rec.set("updated_at", JsValue::String(now_iso.clone()));
                 Patch::Mutated
@@ -1584,22 +1589,6 @@ impl GatewaySlotCredRuntime {
             .ok_or_else(|| CodexCredError::new(404, "vm_not_found", "VM not found"))?;
         self.sync_codex_slot_runtime_after_commit(vm_id, false, &now_iso, &resolved)
             .await;
-        let _ = self.engine.unrest(UnrestRequest {
-            node_key: NodeKey::from(format!("codex_vm:{vm_id}")),
-            model_scope: None,
-            permanent_only: false,
-            clear_ban: true,
-            credential_replaced: true,
-        });
-        let _ = self.engine.observe_health(HealthObserveRequest {
-            codex_grant: resolved,
-            node_key: NodeKey::from(format!("codex_vm:{vm_id}")),
-            channel: None,
-            source: "refresh".into(),
-            observed_at_ms: Some(CpRoutesState::now_ms() as u64),
-            http_status: Some(200),
-            ..Default::default()
-        });
         self.trigger_resync("codex_credential_refreshed");
         let updated_val = to_serde(&JsValue::Object(updated));
         Ok(json!({
@@ -1971,10 +1960,15 @@ impl GatewaySlotCredRuntime {
                         );
                     }
                 }
-                codex.remove("refresh_error");
-                codex.remove("refresh_error_at");
-                rec.remove("refresh_error");
-                rec.remove("refresh_error_at");
+                if replace_credentials {
+                    codex.remove("refresh_error");
+                    codex.remove("refresh_error_at");
+                    rec.remove("refresh_error");
+                    rec.remove("refresh_error_at");
+                } else {
+                    clear_old_refresh_error(&mut codex, &commit_iso);
+                    clear_old_refresh_error(rec, &commit_iso);
+                }
                 rec.set("codex", JsValue::Object(codex));
 
                 if replace_credentials {
@@ -2037,7 +2031,8 @@ impl GatewaySlotCredRuntime {
                 vm2_slot::kind::stamp_vm_kind(rec, &snap);
 
                 let now_ms = CpRoutesState::now_ms();
-                if !vm2_slot::schedule_state::keeps_exit_released_marker(rec) {
+                if replace_credentials && !vm2_slot::schedule_state::keeps_exit_released_marker(rec)
+                {
                     let _ = vm2_slot::schedule_state::apply_clear_unschedulable(
                         rec,
                         "credential_import",
@@ -2063,23 +2058,24 @@ impl GatewaySlotCredRuntime {
         )
         .await;
 
-        // Unrest `codex_vm:<id>` and reset credential-health state in SchedulerEngine.
-        let node_key = NodeKey::from(format!("codex_vm:{vm_id}"));
-        let _ = self.engine.unrest(UnrestRequest {
-            node_key: node_key.clone(),
-            model_scope: None,
-            permanent_only: false,
-            clear_ban: true,
-            credential_replaced: true,
-        });
-        let _ = self
-            .engine
-            .credential_replaced(HealthCredentialReplacedRequest {
-                node_key,
-                channel: None,
-                source: Some(source.into()),
-                observed_at_ms: Some(CpRoutesState::now_ms() as u64),
+        if replace_credentials {
+            let node_key = NodeKey::from(format!("codex_vm:{vm_id}"));
+            let _ = self.engine.unrest(UnrestRequest {
+                node_key: node_key.clone(),
+                model_scope: None,
+                permanent_only: false,
+                clear_ban: true,
+                credential_replaced: true,
             });
+            let _ = self
+                .engine
+                .credential_replaced(HealthCredentialReplacedRequest {
+                    node_key,
+                    channel: None,
+                    source: Some(source.into()),
+                    observed_at_ms: Some(CpRoutesState::now_ms() as u64),
+                });
+        }
         self.trigger_resync("codex_credential_updated");
 
         let vm_summary = summarize_vm_with_routing(
@@ -2832,15 +2828,6 @@ impl GatewaySlotCredRuntime {
         if let Some(ref refresher) = self.codex_per_slot_refresher {
             refresher.record_rotation(vm_id, &tokens.access_token);
         }
-        let _ = self.engine.observe_health(HealthObserveRequest {
-            codex_grant: account,
-            node_key: NodeKey::from(format!("codex_vm:{vm_id}")),
-            channel: None,
-            source: "refresh".into(),
-            observed_at_ms: Some(CpRoutesState::now_ms() as u64),
-            http_status: Some(200),
-            ..Default::default()
-        });
         if let Some(m) = out.as_object_mut() {
             m.insert("refreshed".into(), json!(true));
         }

@@ -225,15 +225,35 @@ impl SchedulerEngine {
         now: u64,
     ) -> FailureVerdict {
         let _guard = self.health_tracker.lock_codex(&lease.node_key);
-        if lease.node_type == NodeType::CodexVm
-            && (!self
+        // Topology binds the tracker and node together before publishing the
+        // snapshot. Resolve both the lease and the snapshot under that lock.
+        let mut bound;
+        let lease = if lease.node_type == NodeType::CodexVm {
+            let Some(owner) = self
                 .health_tracker
-                .accepts(&lease.node_key, &lease.codex_grant)
-                || self.config.load().codex_grant(&lease.node_key).as_ref()
-                    != Some(&lease.codex_grant))
-        {
-            return FailureVerdict::Recorded;
-        }
+                .resolve(&lease.node_key, &lease.codex_grant)
+            else {
+                return FailureVerdict::Recorded;
+            };
+            if self
+                .config
+                .load()
+                .codex_grant(&lease.node_key)
+                .and_then(|g| owner.resolve(&lease.node_key, &g))
+                .is_none()
+            {
+                return FailureVerdict::Recorded;
+            }
+            if owner == lease.codex_grant {
+                lease
+            } else {
+                bound = lease.clone();
+                bound.codex_grant = owner;
+                &bound
+            }
+        } else {
+            lease
+        };
         let mode = snap
             .raw
             .credential_health
