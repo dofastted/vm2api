@@ -5621,31 +5621,25 @@ export function createPanelHandler(ctx) {
       }
       if (req.method === 'GET' && p === '/api/panel/kernels/releases') {
         try {
-          let cragR2Tags = []
-          let craggeminiTags = []
-          try {
-            const catalog = await listPurchasedArtifactReleases(cfg.paths.project, 'crag', {
+          const [crag, gemini, github] = await Promise.allSettled([
+            listPurchasedArtifactReleases(cfg.paths.project, 'crag', {
               subscription: ctx.cragSubscription,
               fetchImpl: ctx.fetchImpl,
-            })
-            cragR2Tags = catalog.releases.map((item) => item.tag)
-          } catch {}
-          try {
-            const catalog = await listPurchasedArtifactReleases(cfg.paths.project, 'craggemini', {
+            }),
+            listPurchasedArtifactReleases(cfg.paths.project, 'craggemini', {
               subscription: ctx.geminiCragSubscription,
               fetchImpl: ctx.fetchImpl,
-            })
-            craggeminiTags = catalog.releases.map((item) => item.tag)
-          } catch (error) {
-            if (error?.status !== 403 && !/purchase_required/.test(error?.code || '')) {
-              craggeminiTags = []
-            }
+            }),
+            listKernelReleaseVersions({ fetchImpl: ctx.fetchImpl, craggeminiReleases: [] }),
+          ])
+          if (github.status === 'rejected' && crag.status === 'rejected') throw github.reason
+          const releases = github.status === 'fulfilled' ? github.value : { 'cli-node': [], crag: [], craggemini: [] }
+          if (crag.status === 'fulfilled') {
+            releases.crag = crag.value.releases.map((item) => item.tag).filter((tag) => !tag.endsWith('-legacy'))
+          } else {
+            releases.crag_error = crag.reason?.status === 403 ? 'crag_purchase_required' : 'artifact_download_unavailable'
           }
-          const releases = await listKernelReleaseVersions({
-            fetchImpl: ctx.fetchImpl,
-            cragReleases: cragR2Tags,
-            craggeminiReleases: craggeminiTags,
-          })
+          if (gemini.status === 'fulfilled') releases.craggemini = gemini.value.releases.map((item) => item.tag)
           return json(res, 200, panel.ok(releases))
         } catch {
           return json(res, 502, {
@@ -5677,7 +5671,7 @@ export function createPanelHandler(ctx) {
             kernel: body.kernel,
             tag: body.tag || '',
             latest: body.latest !== false,
-            source: body.source || 'github',
+            source: body.source,
           },
           { fetchImpl: ctx.fetchImpl, cragSubscription: ctx.cragSubscription },
         )
@@ -5993,6 +5987,8 @@ export function createPanelHandler(ctx) {
         const body = await readBody(req, 8 * 1024).catch(() => ({}))
         const requestedIds = kernelSyncIds(cfg.paths.project, body)
         const downloaded = await downloadReleaseKernel({
+          projectRoot: cfg.paths.project,
+          cragSubscription: ctx.cragSubscription,
           tag: body.tag,
           fetchImpl: ctx.fetchImpl,
         })

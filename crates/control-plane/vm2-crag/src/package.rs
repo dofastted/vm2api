@@ -1643,6 +1643,19 @@ impl FsPackageTrust {
         }
         Ok(authority)
     }
+
+    // A fresh host needs to redeem its subscription before it can obtain a grant.
+    // Never substitute the descriptor for a broken or explicitly configured tree.
+    fn enrollment_descriptor(&self, arch: &str) -> Option<PathBuf> {
+        if self.env.crag_v2_root.is_empty()
+            && matches!(self.env.package_root(arch), Ok(None))
+            && fs::symlink_metadata(self.env.base().join(arch))
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Some(self.env.project_root.join("deploy/payload.json"));
+        }
+        None
+    }
 }
 
 impl PackageTrust for FsPackageTrust {
@@ -1660,6 +1673,36 @@ impl PackageTrust for FsPackageTrust {
             Some(v) => self.env.slot_arch(v),
             None => self.env.target_arch(),
         };
+        if vm.is_none()
+            && let Some(path) = self.enrollment_descriptor(&arch)
+        {
+            let unconfigured = || LicenseError::new("license_unconfigured");
+            let descriptor = fs::read_to_string(path)
+                .ok()
+                .and_then(|s| crate::js::parse(&s))
+                .ok_or_else(unconfigured)?;
+            let auth = &descriptor["crag_authorization"];
+            let key_id = auth["payload_key_id"]
+                .as_str()
+                .filter(|id| crate::license::token::is_hex64(id))
+                .ok_or_else(unconfigured)?;
+            let pem = auth["issuer_public_key_pem"]
+                .as_str()
+                .ok_or_else(unconfigured)?;
+            let public_key = crate::artifacts::descriptor_issuer(&descriptor, "crag")
+                .map_err(|_| unconfigured())?;
+            if auth["family"] != "crag"
+                || auth["product"] != "crag-v2"
+                || issuer_pin(&descriptor, &arch) != Some(hex::encode(Sha256::digest(pem)).as_str())
+            {
+                return Err(unconfigured());
+            }
+            return Ok(PackageAuthority {
+                public_key,
+                key_id: key_id.to_owned(),
+                issuer_id: crate::license::token::public_key_id(&public_key),
+            });
+        }
         let store = custom_os.then(|| self.env.store_for_arch(&arch));
         self.trust(installed.as_deref(), &arch, store.as_deref())
     }
@@ -1676,6 +1719,7 @@ impl PackageTrust for FsPackageTrust {
             .ok()
             .flatten()
             .map(|r| r.join("manifest.json"))
+            .or_else(|| self.enrollment_descriptor(&arch))
     }
 }
 
@@ -1683,6 +1727,32 @@ impl PackageTrust for FsPackageTrust {
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn fresh_host_can_enroll_but_slots_still_require_a_verified_package() {
+        let root = std::env::temp_dir().join(format!("crag-enroll-{}", std::process::id()));
+        fs::create_dir_all(root.join("deploy")).unwrap();
+        let descriptor = root.join("deploy/payload.json");
+        fs::write(
+            &descriptor,
+            include_bytes!("../../../../deploy/payload.json"),
+        )
+        .unwrap();
+        let trust = FsPackageTrust::new(PackageEnv {
+            crag_v2_root: String::new(),
+            ..PackageEnv::from_process(root.clone())
+        });
+        assert_eq!(trust.package_manifest(), Some(descriptor));
+        assert!(trust.slot_authority(None, true).is_ok());
+        assert!(
+            trust
+                .slot_authority(Some(&serde_json::json!({"id":"vm-13"})), true)
+                .is_err()
+        );
+        fs::create_dir_all(trust.env.base().join(trust.env.target_arch())).unwrap();
+        assert!(trust.slot_authority(None, true).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn crag_arm64_local_docker_ignores_legacy_x86_defaults() {

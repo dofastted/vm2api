@@ -2995,21 +2995,23 @@ update_default_crag() {
       warn "当前版本缺少 crag-v2-licensed-arm64.tar.gz，请在「内核」页选择提供 Linux ARM64 原生包的 CRAG 版本"
       return 0
     fi
-    cmd_update_crag
-    return
+  else
+    refresh_kvm_runner_images
+    # KVM needs the OS image, but the control plane can run while the operator retries.
+    sync_crag_debian13_os ||
+      warn "crag-debian13 OS 资产同步失败：在同步完成前 KVM 槽位无法启动，请稍后运行 install.sh crag-os-sync 重试"
   fi
-  refresh_kvm_runner_images
-  # The ~338 MB OS image is optional for the control plane: a failed download must not turn an
-  # otherwise complete install/upgrade (the stack is already up) into a failure. KVM slots just
-  # cannot start until it is synced, so say how to retry. The explicit `crag-os-sync` command
-  # still reports the failure.
-  sync_crag_debian13_os ||
-    warn "crag-debian13 OS 资产同步失败：在同步完成前 KVM 槽位无法启动，请稍后运行 install.sh crag-os-sync 重试"
   local aligned_cc
   aligned_cc="$(read_spec_claude_version "${INSTALL_DIR}/config/claude-code-spec.json" || true)"
   aligned_cc="${aligned_cc:-$DEFAULT_CLAUDE_CODE_VERSION}"
-  info "获取 CRAG ${CRAG_TARGET_VERSION:-最新正式版}（对齐 Claude Code ${aligned_cc}，保留槽位内核选择）"
-  cmd_update_crag
+  info "从 CF R2 获取 CRAG ${CRAG_TARGET_VERSION:-锁定版本}（对齐 Claude Code ${aligned_cc}，保留槽位内核选择）"
+  local rc=0
+  cmd_update_crag || rc=$?
+  if [ "$rc" = 3 ] && [ -z "$CRAG_TARGET_VERSION" ]; then
+    warn "CRAG 宿主机订阅尚未生效，兑换后可在「内核」页通过 CF R2 拉取"
+    return 0
+  fi
+  return "$rc"
 }
 
 cmd_fleet_reconcile() {

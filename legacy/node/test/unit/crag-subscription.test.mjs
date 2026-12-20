@@ -18,6 +18,7 @@ import { assertCragSubscriptionTarget } from '../../src/lib/vm/vm-runtime.mjs'
 import { materializeCragV2 } from '../../src/lib/vm/wrap-cli-runtime.mjs'
 import {
   activateFixture,
+  fixtureAuthority,
   issueHostEntitlement,
   issueSlotPermit,
   seedEncryptedPackage,
@@ -992,6 +993,27 @@ test('an expired aggregate refreshes once and only a newer signed quota can rest
       assert.equal(fs.readFileSync(file, 'utf8'), updated ? next.code : issued.code)
     })
   }
+})
+
+test('a fresh host can redeem with the pinned issuer before its first CRAG download', async (t) => {
+  const { root, connect } = standaloneHost(t, async (_url, { body }) => {
+    const request = JSON.parse(body)
+    const { code, claims } = issueHostEntitlement(root, request.host_id, { slot_limit: 1 })
+    return Response.json({ ok: true, data: { entitlement: code, ...claims, used_slots: 0 } })
+  })
+  const { publicKey, payloadKey } = fixtureAuthority(root)
+  const pem = publicKey.export({ type: 'spki', format: 'pem' })
+  const hash = (bytes) => crypto.createHash('sha256').update(bytes).digest('hex')
+  fs.mkdirSync(path.join(root, 'deploy'))
+  fs.writeFileSync(path.join(root, 'deploy/payload.json'), JSON.stringify({
+    crag_authorization: {
+      family: 'crag', product: 'crag-v2', payload_key_id: hash(payloadKey), issuer_public_key_pem: pem,
+      issuer_public_key_id: hash(Buffer.from(publicKey.export({ format: 'jwk' }).x, 'base64url')),
+    },
+    files: [{ path: 'share/crag/kernels/v2/amd64/crag-license-public.pem', sha256: hash(pem) }],
+  }))
+  assert.equal((await connect().redeem(voucher())).state, 'active')
+  assert.throws(() => cragTargetIds(root, { id: 'vm-13' }), { code: 'license_unconfigured' })
 })
 
 test('standalone redeem with a missing or corrupt host package does not start a transaction', async (t) => {

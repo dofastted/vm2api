@@ -172,7 +172,10 @@ impl vm2_panel::p8::wiring::KernelInstaller for SlotKernelInstaller {
     /// `POST /wrap-cli/kernel/release` (panel-routes.mjs:5943-6020).
     async fn kernel_release(&self, body: &Value) -> (u16, Value) {
         let tag = body.get("tag").and_then(Value::as_str).unwrap_or("");
-        let (dl, bytes) = self.release.download_release_kernel(tag).await;
+        let (dl, bytes) = self
+            .release
+            .download_release_kernel(tag, &self.pull.project_root)
+            .await;
         let Some(b) = bytes else {
             let code = dl.get("code").and_then(Value::as_str).unwrap_or("");
             return (
