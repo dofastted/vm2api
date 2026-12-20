@@ -1,9 +1,10 @@
 use crate::cache_bridge::StoreCacheInvalidationSink;
 use crate::config::{DataplaneMode, DataplanePlatforms, GatewayConfig, TopologyOwner};
+#[cfg(test)]
+use crate::cp_routes::vm_codex::write_codex_accounts;
 use crate::cp_routes::vm_codex::{
     CODEX_DEFAULT_USER_AGENT, CODEX_OAUTH_CLIENT_ID, CODEX_OAUTH_SCOPE, CODEX_OAUTH_TOKEN_URL,
-    codex_user_agent_override, decode_openai_jwt_claims, host_proxy_url_for_vm,
-    read_codex_accounts, write_codex_accounts,
+    codex_user_agent_override, host_proxy_url_for_vm, read_codex_accounts,
 };
 use crate::cp_wire::telemetry::{LiveSources, data_path_of};
 use crate::handover::{
@@ -2656,7 +2657,7 @@ impl CodexPerSlotRefresher {
             return stale();
         }
 
-        let mut accounts = read_codex_accounts(&self.project_root, vm_id);
+        let accounts = read_codex_accounts(&self.project_root, vm_id);
         let (disk_access, refresh_token) = Self::first_account_tokens(&accounts);
         let now_ms = Self::now_ms();
 
@@ -2817,74 +2818,38 @@ impl CodexPerSlotRefresher {
             .map(|s| Self::now_ms() as i64 + (s * 1000.0) as i64)
             .unwrap_or(0);
 
-        let (jwt_acct, jwt_email, jwt_plan, jwt_until) = decode_openai_jwt_claims(&new_access);
-        let (id_acct, id_email, id_plan, id_until) = if id_token.is_empty() {
-            (None, None, None, None)
-        } else {
-            decode_openai_jwt_claims(&id_token)
+        let files = vm2_slot::vm_file::VmStore::new(
+            self.project_root.to_string_lossy().into_owned(),
+            Arc::new(vm2_slot::util::SystemClock),
+        );
+        let outcome = crate::cp_routes::vm_codex::RefreshOutcome {
+            access_token: new_access,
+            refresh_token: next_refresh,
+            id_token,
+            expires_at,
         };
-        let account_id = jwt_acct.or(id_acct);
-        let email = jwt_email.or(id_email);
-        let plan_type = jwt_plan.or(id_plan);
-        let active_until = jwt_until.or(id_until);
-
-        let mut first = accounts
-            .first()
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        first.insert("access_token".into(), Value::String(new_access.clone()));
-        first.insert("refresh_token".into(), Value::String(next_refresh));
-        if !id_token.is_empty() {
-            first.insert("id_token".into(), Value::String(id_token));
-        }
-        if expires_at > 0 {
-            first.insert("expires_at".into(), serde_json::json!(expires_at));
-        }
-        if let Some(ref a) = account_id {
-            first.insert("chatgpt_account_id".into(), Value::String(a.clone()));
-        }
-        if let Some(ref e) = email {
-            first.insert("email".into(), Value::String(e.clone()));
-            first.insert("id".into(), Value::String(e.clone()));
-        }
-        if let Some(ref p) = plan_type {
-            first.insert("chatgpt_plan_type".into(), Value::String(p.clone()));
-        }
-        if let Some(ref u) = active_until {
-            first.insert(
-                "chatgpt_subscription_active_until".into(),
-                Value::String(u.clone()),
-            );
-        }
-        if accounts.is_empty() {
-            accounts.push(Value::Object(first));
-        } else {
-            accounts[0] = Value::Object(first);
-        }
-        if let Err(e) = write_codex_accounts(&self.project_root, vm_id, &accounts) {
-            warn!(vm_id = %vm_id, error = %e, "codex per-slot refresh failed to write credentials file");
+        if let Err((reason, _)) = crate::cp_routes::vm_codex::persist_refreshed_codex_tokens_to(
+            &self.project_root,
+            &files,
+            self.vm2_store.as_ref(),
+            vm_id,
+            &outcome,
+            &grant,
+        )
+        .await
+        {
             return CodexAccessRefreshOutcome::Skipped {
-                reason: CompactString::const_new("credentials_write_failed"),
+                reason: if reason == "credential_write_failed" {
+                    CompactString::const_new("credentials_write_failed")
+                } else {
+                    reason.into()
+                },
             };
         }
-
-        self.recent_rotations
-            .insert(vm_id.to_owned(), (new_access, Self::now_ms()));
-
-        // Finish under the grant lock so an old clear cannot overtake a replacement.
-        if let Some(ref store) = self.vm2_store {
-            let store = store.clone();
-            let inv_slot = Arc::clone(&self.list_cache_invalidator);
-            let vm_id_owned = vm_id.to_owned();
-            let at = store.now_iso();
-            if persist_refresh_result_inner(store, vm_id_owned, None, at, &grant).await
-                && let Some(invalidate) = inv_slot.get()
-            {
-                invalidate();
-            }
+        self.record_rotation(vm_id, &outcome.access_token);
+        if let Some(invalidate) = self.list_cache_invalidator.get() {
+            invalidate();
         }
-
         CodexAccessRefreshOutcome::Rotated
     }
 }

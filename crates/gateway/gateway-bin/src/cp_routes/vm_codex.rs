@@ -751,8 +751,10 @@ async fn refresh_codex_slot_tokens_per_slot(
     let _guard = lock.lock().await;
     let current =
         load_codex_slot_from(project_root, vm_store, vm_id).map_err(|e| (e.code, e.status))?;
-    let grant = refresh_grant(vm);
-    if grant != refresh_grant(&current.vm) {
+    let requested = refresh_grant(vm);
+    let grant = refresh_grant(&current.vm);
+    let rotated = current.access != rejected_access || current.refresh != refresh_token;
+    if requested != grant && !(rotated && grant.completes(&requested)) {
         return Err(("account_changed".into(), 409));
     }
     let old_acct = vm
@@ -775,18 +777,23 @@ async fn refresh_codex_slot_tokens_per_slot(
     {
         return Err(("account_changed".into(), 409));
     }
-    let effective_refresh = if current.access != rejected_access || current.refresh != refresh_token
-    {
-        if let Ok(outcome) = shared_refresh_outcome(project_root, vm_id, None) {
-            return Ok(outcome);
-        }
-        if !current.access.is_empty() {
-            return Ok(RefreshOutcome {
+    let effective_refresh = if rotated {
+        let reused = match shared_refresh_outcome(project_root, vm_id, None) {
+            Ok(outcome) => Some(outcome),
+            Err(_) if !current.access.is_empty() => Some(RefreshOutcome {
                 access_token: current.access,
-                refresh_token: current.refresh,
+                refresh_token: current.refresh.clone(),
                 id_token: String::new(),
                 expires_at: 0,
-            });
+            }),
+            Err(_) => None,
+        };
+        if let Some(outcome) = reused {
+            // An ABI 1 writer may have committed the credential file before
+            // the VM mirror. Finish the binding under the same slot lock.
+            mirror_refreshed_codex_metadata_to(vm_store, vm2_store, vm_id, &outcome, &grant)
+                .await?;
+            return Ok(outcome);
         }
         current.refresh.as_str()
     } else {
@@ -896,7 +903,19 @@ pub(super) async fn bind_refresh_identity(
     Ok(resolved)
 }
 
-async fn persist_refreshed_codex_tokens_to(
+fn consistent_account(
+    access: Option<String>,
+    id: Option<String>,
+) -> Result<Option<String>, (String, u16)> {
+    if let (Some(a), Some(b)) = (&access, &id)
+        && a.trim() != b.trim()
+    {
+        return Err(("account_changed".into(), 409));
+    }
+    Ok(access.or(id))
+}
+
+pub(crate) async fn persist_refreshed_codex_tokens_to(
     project_root: &Path,
     vm_store: &vm2_slot::vm_file::VmStore,
     vm2_store: Option<&vm2_store::Store>,
@@ -912,7 +931,7 @@ async fn persist_refreshed_codex_tokens_to(
     } else {
         decode_openai_jwt_claims(&outcome.id_token)
     };
-    let account_id = jwt_acct.or(id_acct);
+    let account_id = consistent_account(jwt_acct, id_acct)?;
     bind_refresh_identity(None, vm_id, grant, account_id.as_deref()).await?;
     let email = jwt_email.or(id_email);
     let plan_type = jwt_plan.or(id_plan);
@@ -1021,7 +1040,7 @@ async fn mirror_refreshed_codex_metadata_to(
     } else {
         decode_openai_jwt_claims(&outcome.id_token)
     };
-    let account_id = jwt_acct.or(id_acct);
+    let account_id = consistent_account(jwt_acct, id_acct)?;
     let resolved = bind_refresh_identity(vm2_store, vm_id, grant, account_id.as_deref()).await?;
     let email = jwt_email.or(id_email);
     let plan_type = jwt_plan.or(id_plan);
@@ -4103,33 +4122,137 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    use gateway_store::{FleetSnapshotStore, StoreError};
+    struct EmptyFleet;
+    impl FleetSnapshotStore for EmptyFleet {
+        fn routing(&self) -> Arc<gateway_store::RoutingSnapshot> {
+            Arc::new(gateway_store::RoutingSnapshot::default())
+        }
+        fn get_vm(&self, _vm_id: &str) -> Option<Arc<gateway_store::VmRuntimeRecord>> {
+            None
+        }
+        fn list_vms(&self) -> Vec<Arc<gateway_store::VmRuntimeRecord>> {
+            Vec::new()
+        }
+        fn get_api_endpoint(&self, _id: &str) -> Option<Arc<gateway_store::ApiEndpointRecord>> {
+            None
+        }
+        fn list_api_endpoints(&self) -> Vec<Arc<gateway_store::ApiEndpointRecord>> {
+            Vec::new()
+        }
+        fn read_token_cached(&self, _path: &Path) -> Result<Arc<str>, StoreError> {
+            Err(StoreError::NotFound("none".into()))
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "isolated PG18"]
+    async fn review4722_coalesce() {
+        use axum::{Router, routing::post};
+        use base64::Engine as _;
+        use gateway_upstream::CodexAccessRefreshOutcome;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let pg = crate::wiring::quota_pg_tests::isolated_store().await;
+        for (version, account) in [(1, ""), (2, "fake-a")] {
+            let id = "vm-race";
+            let dir = std::env::temp_dir().join(format!("fake-coalesce-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(dir.join("vms")).unwrap();
+            let files = vm2_slot::vm_file::VmStore::new(
+                dir.to_string_lossy().into_owned(),
+                Arc::new(vm2_slot::util::SystemClock),
+            );
+            let vm = json!({"id":id,"platform":"openai","status":"running","schedulable":true,"codex":{"_token_version":version,"chatgpt_account_id":account}});
+            files
+                .write(
+                    id,
+                    &vm2_slot::json_bridge::obj_from_serde(vm.as_object().unwrap()),
+                )
+                .unwrap();
+            let initial = json!({"access_token":"fake-rejected","refresh_token":"fake-old","chatgpt_account_id":account});
+            write_codex_accounts(&dir, id, std::slice::from_ref(&initial)).unwrap();
+            pg.db().write().await.unwrap().batch_execute("DELETE FROM codex_slot_revision WHERE vm_id='vm-race'; DELETE FROM codex_slot_runtime WHERE vm_id='vm-race'").await.unwrap();
+            let _ = pg
+                .codex_slot_runtime()
+                .replace_grant(id, &refresh_grant(&vm))
+                .await
+                .unwrap()
+                .into_parts();
+            let mut slot = load_codex_slot_from(&dir, &files, id).unwrap();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let count = hits.clone();
+            let claims = json!({"https://api.openai.com/auth":{"chatgpt_account_id":"fake-b"}});
+            let encoded =
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string());
+            let app=Router::new().route("/oauth/token",post(move || {
+                count.fetch_add(1,Ordering::SeqCst);
+                let access=format!("fake.{encoded}.fake");
+                async move { axum::Json(json!({"access_token":access,"refresh_token":"fake-next","expires_in":3600})) }
+            }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            let refresher = crate::wiring::CodexPerSlotRefresher::new(
+                dir.clone(),
+                Arc::new(EmptyFleet),
+                Some(pg.clone()),
+            )
+            .with_token_url(format!("http://{addr}/oauth/token"));
+            let result = refresher.refresh_per_slot(id).await;
+            srv.abort();
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+            let saved = read_codex_accounts(&dir, id);
+            if account.is_empty() {
+                assert_eq!(result, CodexAccessRefreshOutcome::Rotated);
+                let answer = refresh_codex_slot_tokens_per_slot(
+                    &dir,
+                    &files,
+                    Some(&pg),
+                    &refresher,
+                    id,
+                    &slot.vm,
+                    &slot.access,
+                    &slot.refresh,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+                slot.apply_refresh(answer);
+                verify_grant(&files, id, &refresh_grant(&slot.vm)).unwrap();
+                assert_eq!(slot.account_id, "fake-b");
+                assert_eq!(saved[0]["chatgpt_account_id"], "fake-b");
+            } else {
+                assert!(
+                    matches!(result,CodexAccessRefreshOutcome::Skipped{reason} if reason=="account_changed")
+                );
+                assert!(saved == [initial]);
+                verify_grant(&files, id, &refresh_grant(&vm)).unwrap();
+            }
+            let revision = pg
+                .db()
+                .write()
+                .await
+                .unwrap()
+                .query_one(
+                    "DELETE FROM codex_slot_revision WHERE vm_id=$1 RETURNING grant_account",
+                    &[&id],
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                revision.get::<_, String>(0),
+                refresh_grant(&slot.vm).account_key.as_str()
+            );
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn refresh_codex_slot_tokens_shares_per_slot_lock_with_dataplane_refresher() {
         use axum::{Router, routing::post};
-        use gateway_store::{FleetSnapshotStore, StoreError};
         use std::sync::atomic::{AtomicUsize, Ordering};
-
-        struct EmptyFleet;
-        impl FleetSnapshotStore for EmptyFleet {
-            fn routing(&self) -> Arc<gateway_store::RoutingSnapshot> {
-                Arc::new(gateway_store::RoutingSnapshot::default())
-            }
-            fn get_vm(&self, _vm_id: &str) -> Option<Arc<gateway_store::VmRuntimeRecord>> {
-                None
-            }
-            fn list_vms(&self) -> Vec<Arc<gateway_store::VmRuntimeRecord>> {
-                Vec::new()
-            }
-            fn get_api_endpoint(&self, _id: &str) -> Option<Arc<gateway_store::ApiEndpointRecord>> {
-                None
-            }
-            fn list_api_endpoints(&self) -> Vec<Arc<gateway_store::ApiEndpointRecord>> {
-                Vec::new()
-            }
-            fn read_token_cached(&self, _path: &Path) -> Result<Arc<str>, StoreError> {
-                Err(StoreError::NotFound("none".into()))
-            }
-        }
 
         let dir = std::env::temp_dir().join(format!(
             "vm2api-shared-lock-race-{}",
