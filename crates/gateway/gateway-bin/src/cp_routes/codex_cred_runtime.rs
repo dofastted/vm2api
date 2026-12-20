@@ -1524,6 +1524,9 @@ impl GatewaySlotCredRuntime {
                 .map(str::to_owned)
         };
         let (email, account_id) = (text("email"), text("chatgpt_account_id"));
+        let resolved = self
+            .bind_account(vm_id, &account, account_id.as_deref())
+            .await?;
         let (plan, until) = (
             text("chatgpt_plan_type"),
             text("chatgpt_subscription_active_until"),
@@ -1576,7 +1579,7 @@ impl GatewaySlotCredRuntime {
                 CodexCredError::new(500, "vm_patch_failed", format!("更新槽位记录失败: {e}"))
             })?
             .ok_or_else(|| CodexCredError::new(404, "vm_not_found", "VM not found"))?;
-        self.sync_codex_slot_runtime_after_commit(vm_id, false, &now_iso, &account)
+        self.sync_codex_slot_runtime_after_commit(vm_id, false, &now_iso, &resolved)
             .await;
         let _ = self.engine.unrest(UnrestRequest {
             node_key: NodeKey::from(format!("codex_vm:{vm_id}")),
@@ -1586,7 +1589,7 @@ impl GatewaySlotCredRuntime {
             credential_replaced: true,
         });
         let _ = self.engine.observe_health(HealthObserveRequest {
-            codex_grant: account,
+            codex_grant: resolved,
             node_key: NodeKey::from(format!("codex_vm:{vm_id}")),
             channel: None,
             source: "refresh".into(),
@@ -1603,6 +1606,22 @@ impl GatewaySlotCredRuntime {
             "credential_generation": ack.credential_generation,
             "vm": summarize_vm_with_routing(&updated_val, CpRoutesState::now_ms() as f64, Some(&routing_cur)),
         }))
+    }
+
+    async fn bind_account(
+        &self,
+        id: &str,
+        grant: &scheduler_proto::CodexGrant,
+        account: Option<&str>,
+    ) -> Result<scheduler_proto::CodexGrant, CodexCredError> {
+        super::vm_codex::bind_refresh_identity(
+            Some(&Vm2Store::from_gateway(&self.gateway_store)),
+            id,
+            grant,
+            account,
+        )
+        .await
+        .map_err(|(code, status)| CodexCredError::new(status, &code, "无法绑定刷新授权"))
     }
 
     async fn sync_codex_slot_runtime_after_commit(
@@ -1678,6 +1697,10 @@ impl GatewaySlotCredRuntime {
             .clone()
             .or(id_claims.chatgpt_account_id)
             .or(access_claims.chatgpt_account_id);
+        if let TokenCommit::Refresh(request) = commit {
+            self.bind_account(vm_id, request, account_id.as_deref())
+                .await?;
+        }
         let plan_type = if id_claims.has_plan_type {
             id_claims.chatgpt_plan_type
         } else {
@@ -2021,10 +2044,7 @@ impl GatewaySlotCredRuntime {
             .ok_or_else(|| CodexCredError::new(404, "vm_not_found", "VM not found"))?;
 
         let updated_val = to_serde(&JsValue::Object(updated));
-        let committed_grant = match commit {
-            TokenCommit::Replace => refresh_grant(&updated_val),
-            TokenCommit::Refresh(request) => request.clone(),
-        };
+        let committed_grant = refresh_grant(&updated_val);
         self.sync_codex_slot_runtime_after_commit(
             vm_id,
             replace_credentials,
@@ -3659,6 +3679,30 @@ pub(crate) mod tests {
             .unwrap()
             .use_per_slot_fixture();
         (dir, runtime)
+    }
+
+    pub(crate) async fn refresh_identity(
+        rt: &GatewaySlotCredRuntime,
+        id: &str,
+        vm: &Value,
+        account: &str,
+    ) -> Result<Value, u16> {
+        seed_codex_vm(rt, id, vm.clone());
+        let tokens = ParsedCodexTokens {
+            account_id: Some(account.to_owned()),
+            ..Default::default()
+        };
+        rt.commit_codex_tokens(
+            id,
+            &tokens,
+            "fake-refresh",
+            TokenCommit::Refresh(&refresh_grant(vm)),
+        )
+        .await
+        .map_err(|e| e.status)?;
+        Ok(to_serde(&JsValue::Object(
+            rt.vm_store.read(id).unwrap().unwrap(),
+        )))
     }
 
     pub(crate) async fn late_grant_on(

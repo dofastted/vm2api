@@ -160,6 +160,58 @@ const AT: &str = "2026-12-20T00:00:00Z";
 
 #[tokio::test]
 #[ignore = "isolated PG18"]
+async fn bind_unknown_account_once() {
+    use crate::cp_routes::codex_cred_runtime::tests::{late_grant_fixture, refresh_identity};
+    let _guard = PG_SLOT.lock().await;
+    let pg = fresh_database(CLOCK_T0 + 1).await.unwrap();
+    reset_fixture(&pg).await;
+    let (dir, rt) = late_grant_fixture().await;
+    let vm = versioned("", 1);
+    replace(&pg, &vm).await;
+    let a = refresh_identity(&rt, "vm-test", &vm, "fake-a")
+        .await
+        .unwrap();
+    assert_eq!(quota_grant(&a), quota_grant(&versioned("fake-a", 1)));
+    let engine = boot_standby(&a, None, CLOCK_T0 + 1).0;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    stream_frame(
+        &mut stream_tap(&engine, &tx),
+        json!({"primary":{"window_minutes":300,"used_percent":100}}),
+    );
+    flush_test_frames(&engine, Some(&pg), &mut None, drain(&mut rx)).await;
+    let repo = pg.codex_slot_runtime();
+    let _ = repo
+        .set_refresh_error(
+            "vm-test",
+            "oauth_revoked",
+            "2027-01-15T08:00:01Z",
+            &quota_grant(&a),
+        )
+        .await
+        .unwrap()
+        .into_parts();
+    let saved = repo
+        .get("vm-test")
+        .await
+        .unwrap()
+        .map(|r| serde_json::to_value(r).unwrap());
+    let cold = boot_standby(&a, saved.as_ref(), CLOCK_T0 + 2).0;
+    assert_eq!(
+        (gate_reached(&engine), saved.is_some(), gate_reached(&cold)),
+        (true, true, true)
+    );
+    assert_eq!(saved.unwrap()["refresh_error"], "oauth_revoked");
+    assert_eq!(
+        refresh_identity(&rt, "vm-test", &a, "fake-b").await,
+        Err(409)
+    );
+    assert_eq!(quota_grant(&read_vm(&dir, "vm-test")), quota_grant(&a));
+    reset_fixture(&pg).await;
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+#[ignore = "isolated PG18"]
 async fn legacy_runtime_first_claim() {
     let _guard = PG_SLOT.lock().await;
     let t = CLOCK_T0;

@@ -846,6 +846,37 @@ fn verify_grant(
     Ok(())
 }
 
+pub(super) async fn bind_refresh_identity(
+    store: Option<&vm2_store::Store>,
+    id: &str,
+    requested: &scheduler_proto::CodexGrant,
+    account: Option<&str>,
+) -> Result<scheduler_proto::CodexGrant, (String, u16)> {
+    let Some(key) = vm2_schedcfg::codex::chatgpt_id_key(account) else {
+        return Ok(requested.clone());
+    };
+    if let Some(known) = scheduler_proto::codex_quota::quota_account(&requested.account_key)
+        && known != key
+    {
+        return Err(("account_changed".into(), 409));
+    }
+    let resolved = scheduler_proto::CodexGrant {
+        account_key: key.into(),
+        version: requested.version,
+    };
+    if let Some(store) = store
+        && resolved.version.is_some()
+        && !store
+            .codex_slot_runtime()
+            .bind_refresh_account(id, &resolved)
+            .await
+            .map_err(|_| ("quota_store_failed".into(), 503))?
+    {
+        return Err(("account_changed".into(), 409));
+    }
+    Ok(resolved)
+}
+
 async fn persist_refreshed_codex_tokens_to(
     project_root: &Path,
     vm_store: &vm2_slot::vm_file::VmStore,
@@ -863,6 +894,7 @@ async fn persist_refreshed_codex_tokens_to(
         decode_openai_jwt_claims(&outcome.id_token)
     };
     let account_id = jwt_acct.or(id_acct);
+    bind_refresh_identity(None, vm_id, grant, account_id.as_deref()).await?;
     let email = jwt_email.or(id_email);
     let plan_type = jwt_plan.or(id_plan);
     let active_until = jwt_until.or(id_until);
@@ -922,11 +954,15 @@ async fn mirror_refreshed_codex_metadata_to(
         decode_openai_jwt_claims(&outcome.id_token)
     };
     let account_id = jwt_acct.or(id_acct);
+    let resolved = bind_refresh_identity(vm2_store, vm_id, grant, account_id.as_deref()).await?;
     let email = jwt_email.or(id_email);
     let plan_type = jwt_plan.or(id_plan);
     let active_until = jwt_until.or(id_until);
     let now_iso = CpRoutesState::now_iso();
+    let mut matched = false;
     vm_store.patch(vm_id, |rec| {
+        if !grant.is_empty() && record_grant(rec) != *grant {return Patch::Skip;}
+        matched = true;
         let mut codex = match rec.get("codex") {
             Some(JsValue::Object(o)) => o.clone(),
             _ => JsObject::new(),
@@ -973,10 +1009,13 @@ async fn mirror_refreshed_codex_metadata_to(
         rec.set("updated_at", JsValue::String(now_iso.clone()));
         Patch::Mutated
     }).map_err(|_|("vm_patch_failed".into(),500))?.ok_or_else(||("vm_not_found".into(),404))?;
+    if !matched {
+        return Err(("account_changed".into(), 409));
+    }
     if let Some(store) = vm2_store {
         match store
             .codex_slot_runtime()
-            .clear_refresh_error(vm_id, &now_iso, grant)
+            .clear_refresh_error(vm_id, &now_iso, &resolved)
             .await
         {
             Ok(c) => {
@@ -1625,6 +1664,23 @@ async fn persist_quota_snapshot_and_runtime(
     let stale = || QuotaFail::new(409, "account_changed", "授权已变更，请重新探测");
     verify_grant(&cp.vm_store, vm_id, &grant)
         .map_err(|(code, status)| QuotaFail::new(status, code, "无法确认探测授权"))?;
+    let resolved =
+        bind_refresh_identity(Some(&cp.vm2_store), vm_id, &grant, Some(&slot.account_id))
+            .await
+            .map_err(|(code, status)| QuotaFail::new(status, code, "无法绑定探测授权"))?;
+    if resolved != grant
+        && !patch_refresh_for_owner(&cp.vm_store, vm_id, &grant, |rec| {
+            if let Some(JsValue::Object(codex)) = rec.get_mut("codex") {
+                codex.set(
+                    "chatgpt_account_id",
+                    JsValue::String(slot.account_id.clone()),
+                );
+            }
+        })
+    {
+        return Err(stale());
+    }
+    let grant = resolved;
     let (patched, written) = patch_vm_quota_record(
         &cp.vm_store,
         vm_id,
@@ -1689,10 +1745,7 @@ async fn persist_quota_snapshot_and_runtime(
             return Err(QuotaFail::new(503, "quota_store_failed", "保存额度失败"));
         }
     }
-    let selected = scheduler_proto::CodexGrant {
-        account_key: vm2_schedcfg::codex::resolve_codex_account_session_key(&slot.vm).into(),
-        version: grant.version,
-    };
+    let selected = vm2_schedcfg::codex::quota_grant(&patched);
     crate::codex_cooldown_revalidation::push_grant_quota_reading(
         &cp.engine, vm_id, usage, credits, now_ms, &selected,
     );

@@ -560,6 +560,31 @@ impl CodexSlotRuntimeRepo {
         Ok(committed(Some(saved), &["codex_slot_runtime"]))
     }
 
+    /// Only an authenticated refresh/probe may resolve the slot fallback. Never
+    /// let an ordinary observation choose an account for a claimed generation.
+    pub async fn bind_refresh_account(&self, id: &str, grant: &CodexGrant) -> Result<bool> {
+        let Some(version) = grant.version else {
+            return Ok(false);
+        };
+        if !grant.account_key.starts_with("openai:") {
+            return Ok(false);
+        }
+        let mut c = self.store.db().write().await?;
+        let tx = c.transaction().await?;
+        // claim holds both the advisory and revision locks even on mismatch.
+        let accepted = claim_codex_grant(&tx, id, grant).await?
+            || tx
+                .execute(
+                    "UPDATE codex_slot_revision SET grant_account=$3 WHERE vm_id=$1
+             AND grant_version=$2::text::numeric AND grant_account IS NULL",
+                    &[&id, &version.to_string(), &grant.account_key.as_str()],
+                )
+                .await?
+                == 1;
+        tx.commit().await?;
+        Ok(accepted)
+    }
+
     pub async fn replace_grant(&self, id: &str, grant: &CodexGrant) -> Result<Committed<bool>> {
         let mut c = self.store.db().write().await?;
         let tx = c.transaction().await?;
