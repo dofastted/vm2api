@@ -3324,6 +3324,45 @@ fn ir_rebuilt_body_strips_contradictory_responses_lite_header_and_preserves_tool
 }
 
 #[test]
+fn native_passthrough_reconciles_mcp_snapshots_before_forwarding() {
+    use gateway_proto::wire::InboundParser as _;
+    use gateway_proto::wire::openai_responses::OpenAiResponsesWireParser;
+
+    let catalog = |field: &str| {
+        json!({
+            "type": "additional_tools", "role": "developer",
+            "tools": [{"type": "namespace", "name": "mcp__calendar", "tools": [{
+                "type": "function", "name": "read",
+                "parameters": {"type": "object", "properties": {(field): {"type": "string"}}}
+            }]}]
+        })
+    };
+    let question = json!({"type":"message","role":"user","content":"next"});
+    let body = json!({
+        "model":"gpt-6.3-astra",
+        "input":[catalog("old"),catalog("new"),question]
+    });
+    let request = OpenAiResponsesWireParser
+        .parse_normalized(&serde_json::to_vec(&body).unwrap(), &HeaderMap::new())
+        .unwrap();
+    let out = CodexOAuthBuilder::new()
+        .with_envelope_config(CodexKernelEnvelopeConfig {
+            raw_inbound_body: Some(body),
+            ..CodexKernelEnvelopeConfig::default()
+        })
+        .fill(
+            &AttemptDraft::from_shared(Arc::new(request)),
+            &SlotContext::new(TargetChannel::CodexOAuth, "slot-test"),
+        )
+        .unwrap();
+    assert!(out.payload.is_raw_passthrough());
+    assert_eq!(
+        out.transport_envelope.unwrap()["body"]["input"],
+        json!([catalog("new"), question])
+    );
+}
+
+#[test]
 fn native_passthrough_compensates_web_search_history_in_lite_and_standard_modes() {
     use gateway_proto::wire::InboundParser as _;
     use gateway_proto::wire::openai_responses::OpenAiResponsesWireParser;
