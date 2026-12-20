@@ -515,6 +515,10 @@ pub struct TopologyInput {
     pub manifest_fs: ManifestFsHandle,
     /// Cached kernel health per slot id (`peekRustHealth(…, 60_000)`), `None` = no cache.
     pub kernel_health: Option<Map<String, Value>>,
+    /// Codex slot ids currently placed into `openai_degraded` restriction in PG
+    /// (`plugin_slot_states.restricted = TRUE`). `None` when PG was unavailable so telemetry
+    /// sync does not wipe live restriction state.
+    pub openai_degraded_restricted_vm_ids: Option<std::collections::HashSet<String>>,
     /// The config version to stamp.
     pub config_version: u64,
     /// `Date.now()`.

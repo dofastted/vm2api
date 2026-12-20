@@ -90,6 +90,7 @@ pub(super) struct RawSseStreamTaskArgs {
     pub(super) effective_fast_mode: bool,
     pub(super) jev_state_clone: Option<String>,
     pub(super) intercept_clone: Option<String>,
+    pub(super) codex_degraded_cell: Option<Arc<crate::codex_degraded::CodexDegradedCell>>,
 }
 
 pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
@@ -154,6 +155,7 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
         effective_fast_mode,
         jev_state_clone,
         intercept_clone,
+        codex_degraded_cell,
     } = args;
     let _stream_inflight = stream_inflight;
     let mut inflight_guard = inflight_guard;
@@ -550,6 +552,13 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
                 .cli_final_headers = Some(cli_hdrs);
         }
     }
+    let codex_degradation = if error_code.is_none() {
+        codex_degraded_cell
+            .as_ref()
+            .and_then(|cell| cell.finalize_once())
+    } else {
+        None
+    };
     let response_capture = sse_resp_cap.map(|cap| {
         DebugResponseCapture::from_captured_sse(
             200,
@@ -604,6 +613,7 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
             outbound_capture: raw_outbound_capture,
             response_capture,
             intercept: intercept_clone,
+            codex_degradation,
         },
     )
     .await;
@@ -704,6 +714,7 @@ pub(super) struct DecodedStreamTaskArgs {
     pub(super) stream_outbound_capture: Option<DebugOutboundCapture>,
     pub(super) client_cancel: Option<crate::codex_ws::CancelToken>,
     pub(super) codex_graceful_interrupt: Option<CodexGracefulInterrupt>,
+    pub(super) codex_degraded_cell: Option<Arc<crate::codex_degraded::CodexDegradedCell>>,
 }
 
 pub(super) enum CodexInterruptTransport {
@@ -1081,6 +1092,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         stream_outbound_capture,
         client_cancel,
         mut codex_graceful_interrupt,
+        codex_degraded_cell,
     } = args;
     let _stream_inflight = stream_inflight;
     let stream_gemini_lineage_lease = stream_gemini_lineage_lease;
@@ -1921,6 +1933,13 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
     }
     match gemini_log_action {
         GeminiTurnLogAction::Normal => {
+            let codex_degradation = if error_code.is_none() {
+                codex_degraded_cell
+                    .as_ref()
+                    .and_then(|cell| cell.finalize_once())
+            } else {
+                None
+            };
             record_usage_and_billing_standalone(
                 Some(log_engine.as_ref()),
                 &auth_store,
@@ -1971,6 +1990,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                     outbound_capture: stream_outbound_capture,
                     response_capture: debug_resp_tap,
                     intercept: intercept_clone,
+                    codex_degradation,
                 },
             )
             .await;

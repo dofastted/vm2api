@@ -2177,12 +2177,39 @@ impl FailoverRunner {
                 // #4496: WebSocket turns report the account windows in-stream
                 // (`codex.rate_limits`), not in per-turn response headers. Observe the body for
                 // every Codex attempt, whichever transport or response path consumes it.
+                // Also attach passive Codex degradation detection (`x-codex-safety-buffering-*`
+                // headers + `response.top_p`) BEFORE downstream sanitization strips them.
+                let mut codex_degraded_cell: Option<Arc<crate::codex_degraded::CodexDegradedCell>> =
+                    None;
                 if target_channel == TargetChannel::CodexOAuth {
+                    if up_status.is_success() {
+                        let request_specified_top_p = shared_flat.params.top_p.is_some()
+                            || inbound_body_json.get("top_p").is_some_and(|v| !v.is_null())
+                            || inbound_body_json
+                                .get("response")
+                                .and_then(|r| r.get("top_p"))
+                                .is_some_and(|v| !v.is_null());
+                        let is_audio_probe = crate::codex_degraded::is_openai_degraded_audio_probe(
+                            &ctx.headers,
+                            facts.session_key.as_deref(),
+                        );
+                        codex_degraded_cell = crate::codex_degraded::CodexDegradedCell::new(
+                            node.node_id.as_str(),
+                            slot_ctx.account_id.as_str(),
+                            ctx.request_id.as_str(),
+                            upstream_model.as_str(),
+                            &up_headers,
+                            request_specified_top_p,
+                            is_audio_probe,
+                            self.codex_degraded_passive_hook().cloned(),
+                        );
+                    }
                     let (tap, frame_quota) = self.codex_rate_limit_tap(
                         node.node_key.clone(),
                         node.node_id.as_str(),
                         node.codex_grant.clone(),
                     );
+                    let tap = tap.with_degraded_observer(codex_degraded_cell.clone());
                     up_stream = up_stream.with_codex_rate_limit_tap(tap);
                     if let Some((guard, _)) = active_lease.as_mut() {
                         guard.set_frame_quota(Some(frame_quota));
@@ -3636,6 +3663,7 @@ impl FailoverRunner {
                                         inflight_token: &inflight_token,
                                         log_cfg,
                                         attempt_outbound_capture,
+                                        codex_degraded_cell: codex_degraded_cell.clone(),
                                     },
                                 )
                                 .await?;
@@ -4515,6 +4543,7 @@ impl FailoverRunner {
                                 effective_fast_mode,
                                 jev_state_clone,
                                 intercept_clone,
+                                codex_degraded_cell: codex_degraded_cell.clone(),
                             },
                         ));
 
@@ -5084,6 +5113,7 @@ impl FailoverRunner {
                             stream_outbound_capture,
                             client_cancel: Some(client_cancel.clone()),
                             codex_graceful_interrupt,
+                            codex_degraded_cell: codex_degraded_cell.clone(),
                         },
                     ));
 

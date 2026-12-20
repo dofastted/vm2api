@@ -8,6 +8,19 @@ import {
   TooltipTrigger,
 } from '@/components/ui/tooltip'
 
+function sourceLabel(source?: string | null): string | null {
+  switch (source) {
+    case 'passive':
+      return '被动流量检测'
+    case 'audio_probe':
+      return '音频探针'
+    case 'manual_recover':
+      return '手动恢复'
+    default:
+      return source || null
+  }
+}
+
 function degradationTooltip(
   deg: OpenAiDegradationState | null | undefined
 ): string {
@@ -16,17 +29,26 @@ function degradationTooltip(
   if (deg.status === 'degraded') {
     lines.push(`模型降级（连续 ${deg.consecutive_degraded} 次）`)
   } else if (deg.status === 'normal') {
-    lines.push('模型正常（音频探针通过）')
+    lines.push(
+      deg.detection_source === 'passive'
+        ? '模型正常（被动流量指纹正常）'
+        : '模型正常（音频探针通过）'
+    )
   } else {
     lines.push('尚未完成有效降级探测')
   }
-  if (deg.last_model) lines.push(`探针模型：${deg.last_model}`)
+  if (deg.restricted) {
+    lines.push('已置入受限状态（需手动恢复；测试与生图密钥不受影响）')
+  }
+  const src = sourceLabel(deg.detection_source)
+  if (src) lines.push(`检测来源：${src}`)
+  if (deg.last_model) lines.push(`模型：${deg.last_model}`)
   if (deg.last_probe_detail) lines.push(`最近结果：${deg.last_probe_detail}`)
   if (deg.last_action && deg.last_action !== '-') {
     lines.push(`最近动作：${deg.last_action}`)
   }
   if (deg.last_probe_at) {
-    lines.push(`最近探测：${fmtAgo(deg.last_probe_at)}`)
+    lines.push(`最近检测：${fmtAgo(deg.last_probe_at)}`)
   }
   if (deg.last_error) {
     lines.push(
@@ -52,6 +74,31 @@ export function OpenAiDegradationBadge({
   const status = deg?.status
 
   if (status !== 'degraded' && status !== 'normal') {
+    if (deg?.restricted) {
+      const tip = degradationTooltip(deg)
+      return (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <span
+              data-openai-degradation='restricted'
+              data-openai-degraded-restricted='true'
+              className={cn(
+                'inline-flex shrink-0 items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/15 font-mono font-semibold text-amber-700 dark:text-amber-300',
+                compact
+                  ? 'px-1.5 py-0 text-[10.5px] leading-[1.5]'
+                  : 'px-2 py-0.5 text-xs',
+                className
+              )}
+            >
+              受限待恢复
+            </span>
+          </TooltipTrigger>
+          <TooltipContent className='max-w-xs whitespace-pre-line'>
+            {tip}
+          </TooltipContent>
+        </Tooltip>
+      )
+    }
     if (!showUnknown) return null
     const tip = degradationTooltip(deg)
     return (
@@ -84,6 +131,7 @@ export function OpenAiDegradationBadge({
       <TooltipTrigger asChild>
         <span
           data-openai-degradation={label}
+          data-openai-degraded-restricted={deg?.restricted ? 'true' : undefined}
           className={cn(
             'inline-flex shrink-0 items-center gap-1 rounded-full border font-mono font-semibold',
             compact
@@ -99,6 +147,7 @@ export function OpenAiDegradationBadge({
           {degraded && deg && deg.consecutive_degraded > 0 ? (
             <span className='opacity-80'>×{deg.consecutive_degraded}</span>
           ) : null}
+          {deg?.restricted ? <span className='opacity-90'>·受限</span> : null}
         </span>
       </TooltipTrigger>
       <TooltipContent className='max-w-xs whitespace-pre-line'>

@@ -1537,6 +1537,24 @@ pub fn classify_node_with_state(
         }
     }
 
+    // 2a2. OpenAI Codex degraded-model restriction (`openai-degraded` plugin).
+    // Regular API key traffic skips degraded-restricted Codex slots until manually recovered;
+    // admin diagnostic/probe requests and dedicated image-gen API keys remain exempt.
+    if node.node_type == NodeType::CodexVm && st_opt.is_some_and(|st| st.openai_degraded_restricted)
+    {
+        let exempt = req_opt.is_some_and(|req| openai_degraded_request_exempt(req, node));
+        if !exempt {
+            cls.push_restrict(RestrictReason::OpenaiDegraded);
+            cls.restricted_band = cls.restricted_band.max(2);
+            cls.dispatchable_now = false;
+            cls.probe_eligible_until_ms = None;
+            if cls.exclude_reason.is_none() {
+                cls.exclude_reason = Some(ExcludeReason::NotSchedulable);
+                cls.exclude_detail = Some("openai_degraded".to_owned());
+            }
+        }
+    }
+
     // 2b. Temp unschedulable park window (quota park stays Available + Restricted(QuotaGateReached))
     let (park_until, park_reason) = match st_opt {
         Some(st) if st.temp_park_live_authoritative => (
@@ -1863,18 +1881,49 @@ pub fn classify_node_with_state(
 
     // A model cooldown may have set probe eligibility after quota classification.
     if cls.probe_eligible_until_ms.is_some()
-        && codex_probe_blocked(
-            node,
-            st_opt,
-            &metrics,
-            &snap.raw.codex_quota,
-            continuing_own_session,
-            now_ms,
-        )
+        && (cls
+            .restrict_reasons
+            .contains(&RestrictReason::OpenaiDegraded)
+            || codex_probe_blocked(
+                node,
+                st_opt,
+                &metrics,
+                &snap.raw.codex_quota,
+                continuing_own_session,
+                now_ms,
+            ))
     {
         cls.probe_eligible_until_ms = None;
     }
     (cls, metrics)
+}
+
+/// Returns `true` when `req` is explicitly exempt from `openai_degraded` scheduling restriction:
+/// - Admin diagnostic / test-chat / plugin probes (`is_admin_diagnostic`)
+/// - Dedicated image-generation API keys (`KeyMode::ImageOnly`, which carry `image_model_ids`)
+/// - Image requests (`protocol == "openai.images"`) whose key scope explicitly names this node
+///   in `allowed_node_keys`.
+pub(crate) fn openai_degraded_request_exempt(
+    req: &AcquireRequest,
+    node: &BackendNodeConfig,
+) -> bool {
+    if req.is_admin_diagnostic {
+        return true;
+    }
+    if req.api_key_scope.image_model_ids.is_some() {
+        return true;
+    }
+    if req.protocol == "openai.images"
+        && !req.api_key_scope.allowed_node_keys.is_empty()
+        && req
+            .api_key_scope
+            .allowed_node_keys
+            .iter()
+            .any(|k| *k == node.node_key)
+    {
+        return true;
+    }
+    false
 }
 
 /// Unified SSOT classifier using lock-free `AtomicNodeFast` fast path when cold inspection is unnecessary.
@@ -3999,5 +4048,364 @@ mod api_endpoint_protocol_tests {
             now + 5_000,
         );
         assert_eq!(adm4.len(), 1);
+    }
+
+    #[test]
+    fn openai_degraded_restricts_regular_keys_while_exempting_diagnostics_and_image_keys() {
+        let now = 1_770_000_000_000u64;
+        let node = BackendNodeConfig {
+            node_key: CompactString::const_new("codex_vm:vm-deg"),
+            node_type: NodeType::CodexVm,
+            node_id: CompactString::const_new("vm-deg"),
+            provider: Provider::Openai,
+            protocol: Some(CompactString::const_new("openai_responses")),
+            owner_id: None,
+            plan_tier: Some(CompactString::const_new("plus")),
+            weight_tier_mode: WeightTierMode::Manual,
+            weight_tier: 5,
+            auto_weight_tier: None,
+            sub_weight: 10,
+            supported_models: vec![],
+            capacity: NodeCapacityConfig {
+                max_concurrency: 4,
+                max_sessions: 8,
+                ..Default::default()
+            },
+            enabled: true,
+            temp_unschedulable_until_ms: None,
+            temp_unschedulable_reason: None,
+            quota_override: None,
+            model_allowlist: vec![],
+            active_hours_window: None,
+            account_session_key: None,
+            has_spendable_credits: None,
+            codex_credits_expires_at_ms: None,
+            codex_credits_balance: None,
+        };
+        let pool = PoolConfig {
+            id: CompactString::const_new("pool-img"),
+            name: "Image Pool".into(),
+            provider_scope: ProviderScope::Openai,
+            enabled: true,
+            members: vec![PoolMemberConfig {
+                node_key: node.node_key.clone(),
+                node_type: NodeType::CodexVm,
+                node_id: node.node_id.clone(),
+                enabled: true,
+                member_role: MemberRole::Active,
+                weight_tier_override: None,
+                sub_weight_override: None,
+                prompt_mask_override: None,
+                member_order: 0,
+            }],
+            ..Default::default()
+        };
+        let snap = IndexedSnapshot::from_config(ConfigSnapshot {
+            config_version: 1,
+            pools: vec![pool.clone()],
+            nodes: vec![node.clone()],
+            ..Default::default()
+        });
+        let nodes: DashMap<NodeKey, Arc<NodeRuntimeState>> = DashMap::new();
+        let rt = Arc::new(NodeRuntimeState::new());
+        rt.apply_telemetry_synced(&scheduler_proto::NodeTelemetryUpdate {
+            node_key: node.node_key.clone(),
+            openai_degraded_restricted: Some(true),
+            ..Default::default()
+        });
+        nodes.insert(node.node_key.clone(), Arc::clone(&rt));
+
+        // 1. `/live` snapshot (`req_opt = None`) keeps node Available + Restricted(`OpenaiDegraded`).
+        let (live_cls, _) = classify_node(
+            &snap,
+            &snap.raw.pools[0],
+            &snap.raw.pools[0].members[0],
+            &node,
+            Some(&rt),
+            None,
+            false,
+            false,
+            false,
+            None,
+            None,
+            now,
+        );
+        assert_eq!(
+            live_cls.availability_state,
+            PoolAvailabilityState::Available
+        );
+        assert!(live_cls.restricted);
+        assert_eq!(
+            live_cls.restrict_reasons.as_slice(),
+            &[RestrictReason::OpenaiDegraded]
+        );
+        assert!(!live_cls.dispatchable_now);
+
+        // 2. Regular standard API key traffic is excluded.
+        let mut regular_req = acq_req("gpt-6.3-astra", ModelFamily::Openai, "openai.responses");
+        regular_req.origin_pool_id = pool.id.clone();
+        regular_req.api_key_scope.default_pool_id = Some(pool.id.clone());
+        regular_req.api_key_scope.allowed_pool_ids = vec![pool.id.clone()];
+        let (adm_reg, excl_reg) =
+            filter_members(&snap, &snap.raw.pools[0], &regular_req, &nodes, now);
+        assert!(
+            adm_reg.is_empty(),
+            "regular API key must not dispatch to degraded slot"
+        );
+        assert!(excl_reg.iter().any(|e| {
+            e.node == node.node_key
+                && e.reason == ExcludeReason::NotSchedulable
+                && e.detail == "openai_degraded"
+        }));
+
+        // 2b. Regular standard API key calling `/v1/images/generations` without explicit node pin is ALSO blocked.
+        let mut regular_img_req = regular_req.clone();
+        regular_img_req.protocol = CompactString::const_new("openai.images");
+        regular_img_req.model = CompactString::const_new("gpt-image-1.5");
+        let (adm_reg_img, _) =
+            filter_members(&snap, &snap.raw.pools[0], &regular_img_req, &nodes, now);
+        assert!(
+            adm_reg_img.is_empty(),
+            "unpinned regular API key must not bypass openai_degraded even on image protocol"
+        );
+
+        // 3. Admin diagnostic / test-chat request is exempt.
+        let mut diag_req = regular_req.clone();
+        diag_req.is_admin_diagnostic = true;
+        let (adm_diag, _) = filter_members(&snap, &snap.raw.pools[0], &diag_req, &nodes, now);
+        assert_eq!(adm_diag.len(), 1, "admin diagnostic must remain unaffected");
+
+        // 4. Dedicated image-gen API key (`KeyMode::ImageOnly` -> `image_model_ids: Some(...)`) is exempt.
+        let mut image_only_req = regular_req.clone();
+        image_only_req.protocol = CompactString::const_new("openai.images");
+        image_only_req.model = CompactString::const_new("gpt-image-1.5");
+        image_only_req.api_key_scope.pool_binding_mode = PoolBindingMode::StrictPool;
+        image_only_req.api_key_scope.allowed_models =
+            vec![CompactString::const_new("gpt-image-1.5")];
+        image_only_req.api_key_scope.image_model_ids = Some(vec!["gpt-image-1.5".to_owned()]);
+        image_only_req.api_key_scope.strict_tenant_only = true;
+        image_only_req.api_key_scope.owner_id =
+            Some(CompactString::const_new(PLATFORM_OWNER_SENTINEL));
+        image_only_req.api_key_scope.allowed_node_keys = vec![node.node_key.clone()];
+        let (adm_img_key, excl_img_key) =
+            filter_members(&snap, &snap.raw.pools[0], &image_only_req, &nodes, now);
+        assert_eq!(
+            adm_img_key.len(),
+            1,
+            "dedicated image-gen key bound to degraded slot must be allowed, excl={excl_img_key:?}"
+        );
+
+        // 5. Manual recovery via `health::unrest_node` clears restriction and restores regular scheduling.
+        let delta_ring = crate::delta::DirtyDeltaRing::new();
+        let events = crate::events::EventRingBuffer::new("ep-1");
+        let unrest =
+            crate::health::unrest_node(&nodes, &delta_ring, &events, &node.node_key, None, false);
+        assert!(unrest.ok);
+        assert!(unrest.cleared_cooldowns >= 1);
+        let (adm_recovered, _) =
+            filter_members(&snap, &snap.raw.pools[0], &regular_req, &nodes, now);
+        assert_eq!(
+            adm_recovered.len(),
+            1,
+            "manual recovery must restore regular scheduling"
+        );
+    }
+
+    #[tokio::test]
+    async fn engine_acquire_skips_degraded_sticky_slot_and_allows_image_key_and_admin_pin() {
+        use scheduler_proto::{
+            ConfigSyncRequest, ReleaseOutcome, ReleaseRequest, TelemetryBatchRequest,
+            TelemetrySource, UnrestRequest,
+        };
+        let make_codex = |id: &str| BackendNodeConfig {
+            node_key: CompactString::from(format!("codex_vm:{id}")),
+            node_type: NodeType::CodexVm,
+            node_id: CompactString::from(id),
+            provider: Provider::Openai,
+            protocol: Some(CompactString::const_new("openai_responses")),
+            owner_id: None,
+            plan_tier: Some(CompactString::const_new("plus")),
+            weight_tier_mode: WeightTierMode::Manual,
+            weight_tier: 5,
+            auto_weight_tier: None,
+            sub_weight: 10,
+            supported_models: vec![],
+            capacity: NodeCapacityConfig {
+                max_concurrency: 4,
+                max_sessions: 8,
+                ..Default::default()
+            },
+            enabled: true,
+            temp_unschedulable_until_ms: None,
+            temp_unschedulable_reason: None,
+            quota_override: None,
+            model_allowlist: vec![],
+            active_hours_window: None,
+            account_session_key: None,
+            has_spendable_credits: None,
+            codex_credits_expires_at_ms: None,
+            codex_credits_balance: None,
+        };
+        let deg_node = make_codex("deg-1");
+        let ok_node = make_codex("ok-2");
+        let pool = PoolConfig {
+            id: CompactString::const_new("pool-codex-deg"),
+            name: "Codex Pool".into(),
+            provider_scope: ProviderScope::Openai,
+            enabled: true,
+            members: vec![
+                PoolMemberConfig {
+                    node_key: deg_node.node_key.clone(),
+                    node_type: NodeType::CodexVm,
+                    node_id: deg_node.node_id.clone(),
+                    enabled: true,
+                    member_role: MemberRole::Active,
+                    weight_tier_override: None,
+                    sub_weight_override: None,
+                    prompt_mask_override: None,
+                    member_order: 0,
+                },
+                PoolMemberConfig {
+                    node_key: ok_node.node_key.clone(),
+                    node_type: NodeType::CodexVm,
+                    node_id: ok_node.node_id.clone(),
+                    enabled: true,
+                    member_role: MemberRole::Active,
+                    weight_tier_override: None,
+                    sub_weight_override: None,
+                    prompt_mask_override: None,
+                    member_order: 1,
+                },
+            ],
+            ..Default::default()
+        };
+        let engine = crate::SchedulerEngine::new(crate::EngineOptions::default());
+        let sync = engine.sync_config(ConfigSyncRequest {
+            config_version: 1,
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                pools: vec![pool.clone()],
+                nodes: vec![deg_node.clone(), ok_node.clone()],
+                ..Default::default()
+            },
+        });
+        assert!(sync.ok);
+
+        let release_ok = |lease_id| {
+            let _ = engine.release(ReleaseRequest {
+                lease_id,
+                outcome: ReleaseOutcome::Ok,
+                http_status: Some(200),
+                error_class: None,
+                error_signature: None,
+                error_message: None,
+                retry_after_sec: None,
+                quota_headers: None,
+                upstream_reason: None,
+                action_url: None,
+                wording_only_ban: false,
+                exit_id: None,
+                cooldown_scope: None,
+                ttft_ms: None,
+                tokens_used: None,
+                html_or_edge_403: false,
+                quota_exhausted_confirmed: None,
+            });
+        };
+
+        // Pin session to `deg-1` first, then mark `deg-1` degraded-restricted.
+        let mut reg = acq_req("gpt-6.3-astra", ModelFamily::Openai, "openai.responses");
+        reg.origin_pool_id = pool.id.clone();
+        reg.api_key_scope.default_pool_id = Some(pool.id.clone());
+        reg.api_key_scope.allowed_pool_ids = vec![pool.id.clone()];
+        reg.session_id = CompactString::const_new("sticky-deg-session");
+
+        let mut pin_first = reg.clone();
+        pin_first.request_id = CompactString::const_new("req-seed");
+        pin_first.is_admin_diagnostic = true;
+        pin_first.pin_node_key = Some(deg_node.node_key.clone());
+        let first_lease = engine.acquire(pin_first).await.expect("seed acquire");
+        assert_eq!(first_lease.selected_node.node_key, deg_node.node_key);
+        release_ok(first_lease.lease_id);
+
+        engine.update_telemetry(TelemetryBatchRequest {
+            source: TelemetrySource::Full,
+            nodes: vec![scheduler_proto::NodeTelemetryUpdate {
+                node_key: deg_node.node_key.clone(),
+                openai_degraded_restricted: Some(true),
+                ..Default::default()
+            }],
+        });
+
+        // 1. Regular API key with same sticky session must bypass degraded `deg-1` and hit `ok-2`.
+        let mut next_reg = reg.clone();
+        next_reg.request_id = CompactString::const_new("req-reg-after-deg");
+        let resp = engine.acquire(next_reg).await.expect("spill to ok-2");
+        assert_eq!(resp.selected_node.node_key, ok_node.node_key);
+        release_ok(resp.lease_id);
+
+        // 2. Admin diagnostic pin to `deg-1` still succeeds (test-chat / audio-probe unaffected).
+        let mut diag_pin = reg.clone();
+        diag_pin.request_id = CompactString::const_new("req-diag-pin");
+        diag_pin.is_admin_diagnostic = true;
+        diag_pin.pin_node_key = Some(deg_node.node_key.clone());
+        let resp_diag = engine.acquire(diag_pin).await.expect("admin pin allowed");
+        assert_eq!(resp_diag.selected_node.node_key, deg_node.node_key);
+        release_ok(resp_diag.lease_id);
+
+        // 3. Dedicated image-gen API key explicitly bound to `deg-1` still acquires `deg-1`.
+        let mut img_req = acq_req("gpt-image-1.5", ModelFamily::Openai, "openai.images");
+        img_req.request_id = CompactString::const_new("req-img-deg");
+        img_req.origin_pool_id = pool.id.clone();
+        img_req.api_key_scope.pool_binding_mode = PoolBindingMode::StrictPool;
+        img_req.api_key_scope.default_pool_id = Some(pool.id.clone());
+        img_req.api_key_scope.allowed_pool_ids = vec![pool.id.clone()];
+        img_req.api_key_scope.allowed_models = vec![CompactString::const_new("gpt-image-1.5")];
+        img_req.api_key_scope.image_model_ids = Some(vec!["gpt-image-1.5".to_owned()]);
+        img_req.api_key_scope.strict_tenant_only = true;
+        img_req.api_key_scope.owner_id = Some(CompactString::const_new(PLATFORM_OWNER_SENTINEL));
+        img_req.api_key_scope.allowed_node_keys = vec![deg_node.node_key.clone()];
+        let resp_img = engine.acquire(img_req).await.expect("image key allowed");
+        assert_eq!(resp_img.selected_node.node_key, deg_node.node_key);
+        release_ok(resp_img.lease_id);
+
+        // 4. Live snapshot exposes `Available` + `restricted: true` + `OpenaiDegraded`.
+        let live = engine.live_snapshot();
+        let live_deg = live
+            .nodes
+            .iter()
+            .find(|n| n.node_key == deg_node.node_key)
+            .expect("deg node in live snapshot");
+        assert_eq!(
+            live_deg.availability_state,
+            PoolAvailabilityState::Available
+        );
+        assert!(live_deg.restricted);
+        assert!(
+            live_deg
+                .restrict_reasons
+                .contains(&RestrictReason::OpenaiDegraded)
+        );
+
+        // 5. Manual unrest clears restriction in engine and restores regular dispatch.
+        engine.unrest(UnrestRequest {
+            node_key: deg_node.node_key.clone(),
+            model_scope: None,
+            permanent_only: false,
+            clear_ban: true,
+            credential_replaced: false,
+        });
+        let live_after = engine.live_snapshot();
+        let live_deg_after = live_after
+            .nodes
+            .iter()
+            .find(|n| n.node_key == deg_node.node_key)
+            .expect("deg node after unrest");
+        assert!(!live_deg_after.restricted);
+        assert!(
+            !live_deg_after
+                .restrict_reasons
+                .contains(&RestrictReason::OpenaiDegraded)
+        );
     }
 }

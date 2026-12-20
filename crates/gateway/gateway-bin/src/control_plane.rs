@@ -1011,6 +1011,7 @@ impl ControlPlaneRuntime {
 
         let plugin_world = Arc::new(GatewayOpenAiDegradedWorld {
             slots: Arc::clone(&slot_plane),
+            engine: Arc::clone(&engine),
             monitors_shared: monitors.shared.clone(),
             patch_runtime: panel_parts
                 .state
@@ -1028,6 +1029,7 @@ impl ControlPlaneRuntime {
         });
         let gateway_plugins = Arc::new(GatewayPlugins::new(plugin_world));
         late_plugins.attach(Arc::clone(&gateway_plugins));
+        wired.attach_codex_degraded_monitor(Arc::clone(&gateway_plugins.openai_degraded));
 
         let panel_state = panel_parts.state;
         quota_feed.attach(Arc::new(crate::cp_wire::quota_feed::PanelQuotaSink {
