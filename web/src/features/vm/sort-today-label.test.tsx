@@ -1968,6 +1968,138 @@ describe('VM destructive action confirmations', () => {
     }
   )
 
+  it.each([
+    ['untouched', false, '保存计划', false],
+    ['edited then reset', true, '重置草稿', false],
+    ['edited then rebuilt', true, '重建并启用', true],
+    ['edited then paused', true, '重建为暂停计划', false],
+    ['never saved', true, '保存计划', false],
+  ] as const)(
+    'reconciles an empty schedule after reopen: %s',
+    async (scenario, edited, action, expectedEnabled) => {
+      const h = await setupStatefulQueryHarness()
+      const { VmTestSchedule } = await import('./vm-test-schedule')
+      const { VmTestParameters } = await import('./detail-test-tab')
+      const { TimezonePicker } = await import('./timezone-picker')
+      const { Button } = await import('@/components/ui/button')
+      const key = ['panel', 'vm', 'vm-01', 'test-schedule']
+      const existing = scenario !== 'never saved'
+      const original = {
+        enabled: true,
+        frequency: 'weekly',
+        weekdays: [2],
+        time: '11:00',
+        timezone: 'Asia/Shanghai',
+        mode: 'preheat',
+        auto_renew: true,
+        model: 'old',
+        prompt: 'E',
+        max_tokens: 128,
+      }
+      h.client.setQueryData(['panel', 'me'], { role: 'admin' })
+      h.client.setQueryData(key, { schedule: existing ? original : null })
+      h.client.setQueryData(['panel', 'test-schedule', 'default'], {
+        schedule: null,
+      })
+      let server = existing ? original : null
+      h.apiMock.mockImplementation(async (path, options) => {
+        if (path.endsWith('/default')) return { schedule: null }
+        if (options?.method === 'PUT') server = JSON.parse(options.body)
+        return { schedule: server }
+      })
+      const render = (active = true) => {
+        const tree = h.render(VmTestSchedule, {
+          vm: { id: 'vm-01' } as never,
+          models: [{ id: 'first' }],
+          active,
+        })
+        const [params] = findScheduleNodes(
+          tree,
+          (el) => el.type === VmTestParameters
+        )
+        const [toggle] = findScheduleNodes(
+          tree,
+          (el) => el.props['aria-label'] === '启用定时测试'
+        )
+        const [timezone] = findScheduleNodes(
+          tree,
+          (el) => el.type === TimezonePicker
+        )
+        const buttons = findScheduleNodes(tree, (el) => el.type === Button)
+        return {
+          params: params.props,
+          enabled: toggle.props.checked,
+          toggle: toggle.props.onCheckedChange as (checked: boolean) => void,
+          setZone: timezone.props.onChange as (zone: string) => void,
+          dirty:
+            findScheduleNodes(tree, (el) => el.props.children === '未保存')
+              .length > 0,
+          deleted:
+            findScheduleNodes(
+              tree,
+              (el) =>
+                el.props.role === 'alert' &&
+                JSON.stringify(el.props.children).includes('原计划已被删除')
+            ).length > 0,
+          button: (label: string) =>
+            buttons.find((el) =>
+              JSON.stringify(el.props.children).includes(label)
+            )?.props,
+        }
+      }
+      try {
+        render()
+        const initial = render()
+        expect(initial.enabled).toBe(existing)
+        if (edited) (initial.params.onPromptChange as (s: string) => void)('Z')
+        render(false)
+        server = null
+        h.client.setQueryData(key, { schedule: null })
+        render()
+        render(false)
+        const reopened = render()
+        expect(reopened).toMatchObject({
+          enabled: existing && edited,
+          dirty: edited,
+          deleted: existing && edited,
+          params: {
+            model: existing && edited ? 'old' : 'first',
+            prompt: edited ? 'Z' : 'hello',
+            maxTokens: existing && edited ? 128 : 8192,
+          },
+        })
+        if (existing && edited) {
+          expect(reopened.button('保存计划')).toBeUndefined()
+          expect(reopened.button('同步到全部槽')?.disabled).toBe(true)
+          expect(reopened.button('同步到本槽')?.disabled).toBe(true)
+          if (action === '重置草稿')
+            (reopened.button(action)?.onClick as () => void)()
+          if (action === '重建为暂停计划') reopened.toggle(false)
+        }
+        render().setZone('Asia/Tokyo')
+        const rebuild = action.startsWith('重建')
+        const save = render().button(rebuild ? action : '保存计划')
+        expect(save?.disabled).toBe(false)
+        ;(save?.onClick as () => void)()
+        await vi.waitFor(() =>
+          expect(server).toMatchObject({
+            enabled: expectedEnabled,
+            timezone: 'Asia/Tokyo',
+            model: rebuild ? 'old' : 'first',
+            prompt: rebuild || !existing ? 'Z' : 'hello',
+            max_tokens: rebuild ? 128 : 8192,
+            mode: rebuild ? 'preheat' : 'test',
+            auto_renew: rebuild,
+            frequency: rebuild ? 'weekly' : 'daily',
+          })
+        )
+        expect(render().deleted).toBe(false)
+      } finally {
+        h.unmount()
+      }
+    }
+  )
+
   it('locks a pending plan across reopen and only advances the saved baseline on success', async () => {
     const h = await setupStatefulQueryHarness()
     const { VmTestSchedule } = await import('./vm-test-schedule')

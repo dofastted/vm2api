@@ -309,7 +309,18 @@ export function VmTestSchedule({
       ? reasoningEffort !== DEFAULT_PARAMS.reasoning_effort
       : maxTokens !== DEFAULT_PARAMS.max_tokens) ||
     !structureEqual(structure, defaultStructure())
-  const dirty = saved ? !formShows(form, saved) : newPlanEdited
+  const deleted = stale && !saved
+  const dirty = saved ? !formShows(form, saved) : deleted || newPlanEdited
+  const resetPlan = () => {
+    base.current = null
+    setStale(false)
+    setEnabled(false)
+    setDraft({})
+    setScheduleMode('test')
+    setAutoRenew(false)
+    setStructure(defaultStructure())
+    setConfirmKind(null)
+  }
   const adopt = (schedule: TestSchedule) => {
     base.current = schedule
     setStale(false)
@@ -335,12 +346,20 @@ export function VmTestSchedule({
       return
     }
     if (!schedule) {
+      // 首次新建没有基线。已有计划被删除时，先用旧基线判断是否需要保留编辑。
+      if (!base.current && !stale) return
+      if (base.current && formShows(form, base.current)) {
+        resetPlan()
+        return
+      }
       base.current = null
+      setStale(true)
+      setConfirmKind(null)
       return
     }
     // 新计划还没有服务端基线，重开时也要保护本地编辑。
     const action =
-      !base.current && newPlanEdited && dirty
+      !base.current && (newPlanEdited || stale) && dirty
         ? 'stale'
         : reconcileSchedule(form, base.current, schedule)
     if (action === 'track') {
@@ -382,15 +401,8 @@ export function VmTestSchedule({
     onMutate: () => qc.cancelQueries({ queryKey }),
     mutationFn: () => api<SchedulePayload>(endpoint, { method: 'DELETE' }),
     onSuccess: (data) => {
+      resetPlan()
       qc.setQueryData(queryKey, data)
-      base.current = null
-      setStale(false)
-      setEnabled(false)
-      setDraft({})
-      setScheduleMode('test')
-      setAutoRenew(false)
-      setStructure(defaultStructure())
-      setConfirmKind(null)
       toast.success('测试计划已删除')
     },
     onError: (error: Error) => toast.error(error.message),
@@ -490,16 +502,18 @@ export function VmTestSchedule({
           className='flex items-center gap-2 text-xs text-amber-600'
           role='alert'
         >
-          <span>此槽的计划已在别处修改，保存会覆盖它。</span>
+          <span>
+            {deleted
+              ? '原计划已被删除。已保留本地草稿，重建并启用后才会恢复定时调用。'
+              : '此槽的计划已在别处修改，保存会覆盖它。'}
+          </span>
           <Button
             size='sm'
             variant='ghost'
             disabled={busy}
-            onClick={() =>
-              scheduleQuery.data?.schedule && adopt(scheduleQuery.data.schedule)
-            }
+            onClick={() => (saved ? adopt(saved) : resetPlan())}
           >
-            载入最新
+            {deleted ? '重置草稿' : '载入最新'}
           </Button>
         </div>
       ) : null}
@@ -721,7 +735,12 @@ export function VmTestSchedule({
               }
               loading={save.isPending}
             >
-              <Save /> 保存计划
+              <Save />
+              {deleted
+                ? enabled
+                  ? '重建并启用'
+                  : '重建为暂停计划'
+                : '保存计划'}
             </Button>
             {saved ? (
               <Button
@@ -740,7 +759,7 @@ export function VmTestSchedule({
             <Button
               size='sm'
               variant='outline'
-              disabled={busy}
+              disabled={busy || deleted}
               onClick={() => setConfirmKind('sync')}
             >
               同步到本槽
@@ -748,7 +767,7 @@ export function VmTestSchedule({
             <Button
               size='sm'
               variant='destructive-outline'
-              disabled={busy || !selectedModel || !prompt.trim()}
+              disabled={busy || deleted || !selectedModel || !prompt.trim()}
               onClick={() => setConfirmKind('syncAll')}
             >
               同步到全部槽
@@ -791,7 +810,7 @@ export function VmTestSchedule({
                 </p>
               ) : null}
             </div>
-          ) : (
+          ) : deleted ? null : (
             <p className='text-xs text-muted-foreground'>尚未创建计划</p>
           )}
         </>
