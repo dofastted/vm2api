@@ -79,6 +79,35 @@ impl SettingsRepo {
         Ok(self.get(key).await?.unwrap_or(fallback))
     }
 
+    /// Merge one catalog entry under the setting row lock. Concurrent edits to a
+    /// different model can proceed, while a stale version of this model conflicts.
+    pub async fn set_price_override(
+        &self,
+        key: &str,
+        model: &str,
+        expected: Option<&Value>,
+        next: Option<&Value>,
+    ) -> Result<Option<Value>> {
+        let mut c = self.store.db().write().await?;
+        let tx = c.transaction().await?;
+        let now = self.store.now_iso();
+        tx.execute("INSERT INTO settings(key, value, updated_at) VALUES($1,'{}',$2) ON CONFLICT(key) DO NOTHING", &[&key, &now]).await?;
+        let changed = tx.query_opt(
+            "UPDATE settings SET value = (CASE WHEN $4::jsonb IS NULL THEN value::jsonb - $2::text
+                ELSE jsonb_set(value::jsonb, ARRAY[$2::text], $4::jsonb) END)::text, updated_at=$5
+             WHERE key=$1 AND jsonb_typeof(value::jsonb)='object'
+               AND (value::jsonb -> $2::text) IS NOT DISTINCT FROM $3::jsonb RETURNING value::jsonb",
+            &[&key, &model, &expected, &next, &now],
+        ).await?;
+        let Some(row) = changed else {
+            return Ok(None);
+        };
+        let value = row.try_get(0)?;
+        tx.commit().await?;
+        self.invalidate_key(key);
+        Ok(Some(value))
+    }
+
     /// `set(key, value)`: upsert `JSON.stringify(value)`; returns the stored value.
     pub async fn set(&self, key: &str, value: &Value) -> Result<Value> {
         let text = json_stringify(value);

@@ -258,6 +258,14 @@ async fn handle_gateway_request(
     mut req: Request,
 ) -> Response {
     // Classify the original request before any rewrites, upgrades or forwarding decisions.
+    if let Some(info) = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<crate::image_transport::GatewayConnection>>()
+    {
+        let peer = info.0.peer;
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(peer));
+    }
     req.extensions_mut().insert(IngressStart(
         std::time::Instant::now(),
         tokio::time::Instant::now(),

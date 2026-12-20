@@ -505,10 +505,11 @@ fn cost_breakdown(row: &Value) -> Value {
         "cache_creation_cost",
         "total_cost",
     ];
-    if keys.iter().all(|k| row.get(*k).is_none_or(Value::is_null)) {
+    let snapshot = row["image_billing_snapshot"].as_object();
+    if snapshot.is_none() && keys.iter().all(|k| row.get(*k).is_none_or(Value::is_null)) {
         return Value::Null;
     }
-    json!({
+    let mut result = json!({
         "input": nullable_num(row.get("input_cost")),
         "output": nullable_num(row.get("output_cost")),
         "cacheRead": nullable_num(row.get("cache_read_cost")),
@@ -516,7 +517,44 @@ fn cost_breakdown(row: &Value) -> Value {
         "baseTotal": nullable_num(row.get("total_cost")),
         "groupMultiplier": nullable_num(row.get("rate_multiplier")),
         "pricingModel": or_null(row, "pricing_model"),
-    })
+    });
+    if let Some(snapshot) = snapshot {
+        let mut fields = serde_json::Map::new();
+        for name in [
+            "v",
+            "locked",
+            "key_mode",
+            "mode",
+            "operation",
+            "model",
+            "requested_n",
+            "delivered_images",
+            "billed_units",
+            "charged_requests",
+            "unit_price_usd",
+            "price_source",
+            "price_version",
+            "rate_multiplier",
+            "usage_present",
+            "delivery",
+            "outcome",
+            "base_usd",
+            "actual_usd",
+            "size",
+            "quality",
+            "resolution",
+            "reference_count",
+        ] {
+            if let Some(v) = snapshot
+                .get(name)
+                .filter(|v| !v.is_object() && !v.is_array())
+            {
+                fields.insert(name.to_owned(), v.clone());
+            }
+        }
+        result["imageBilling"] = Value::Object(fields);
+    }
+    result
 }
 
 /// `effectiveModelMismatch(row)`.

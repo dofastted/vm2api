@@ -29,6 +29,8 @@ use std::time::{Duration, Instant};
 
 mod billing;
 mod concurrency_rpm;
+mod images;
+pub use images::*;
 mod lua;
 mod panel_session;
 mod pg;
@@ -483,6 +485,10 @@ impl GatewayAuthStore {
 
 #[async_trait]
 impl AuthStore for GatewayAuthStore {
+    fn image_billing_pool(&self) -> Option<&crate::PgPool> {
+        Some(self.db.pool())
+    }
+
     async fn authenticate_api_key(
         &self,
         raw_key: &str,
