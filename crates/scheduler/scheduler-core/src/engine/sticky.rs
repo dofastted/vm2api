@@ -604,19 +604,20 @@ impl SchedulerEngine {
             }
             return;
         }
-        let next_gen = self
+        let mut current = self
             .reset_watermarks
-            .get(scope_key)
-            .map(|v| v.reset_generation)
-            .unwrap_or(0)
+            .entry(scope_key.clone())
+            .or_insert_with(|| StickyResetWatermarkDto {
+                scope_key: scope_key.clone(),
+                ..Default::default()
+            });
+        current.reset_generation = current
+            .reset_generation
             .saturating_add(1)
             .max(min_removed_gen);
-        let dto = StickyResetWatermarkDto {
-            scope_key: scope_key.clone(),
-            reset_generation: next_gen,
-            updated_at_ms: now,
-        };
-        self.reset_watermarks.insert(scope_key.clone(), dto.clone());
+        current.updated_at_ms = current.updated_at_ms.max(now);
+        let dto = current.clone();
+        drop(current);
         self.delta_ring.record_reset_watermark(dto.clone());
         bumped.insert(scope_key.clone(), dto);
     }

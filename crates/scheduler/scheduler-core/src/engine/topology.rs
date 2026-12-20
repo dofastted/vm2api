@@ -507,6 +507,7 @@ impl SchedulerEngine {
 
         let (daily_tz, merged_nodes, bypass_crag_license_nodes, sticky_loaded) = {
             let mut topo = self.topology_overlay.lock();
+            self.hydrate_reset_watermarks(&req.sticky_reset_watermarks, now);
             topo.base_snapshot = req.config_snapshot;
             let merged = topo.build_merged();
             let node_meta: Vec<(NodeKey, u32, Provider)> = merged
@@ -544,11 +545,7 @@ impl SchedulerEngine {
         let _ = self.sync_overlay_runtime_flags(&bypass_crag_license_nodes);
 
         // 3-4. Session state was applied with the snapshot under the topology lock.
-        let penalties_loaded = self.hydrate_penalties_and_watermarks(
-            &req.active_penalties,
-            &req.sticky_reset_watermarks,
-            now,
-        );
+        let penalties_loaded = self.hydrate_penalties(&req.active_penalties, now);
 
         // 5. Hydrate initial telemetry
         let snap_ref = self.config.load();
@@ -667,10 +664,10 @@ impl SchedulerEngine {
             self.delta_ring.discard_standby_state();
         }
         let now = self.now_ms();
+        self.hydrate_reset_watermarks(sticky_reset_watermarks, now);
         let (loaded, _) =
             self.reconcile_session_seats(&self.config.load(), active_sticky_bindings, false, now);
-        let penalties =
-            self.hydrate_penalties_and_watermarks(active_penalties, sticky_reset_watermarks, now);
+        let penalties = self.hydrate_penalties(active_penalties, now);
         (loaded, penalties)
     }
 
@@ -733,10 +730,25 @@ impl SchedulerEngine {
                     );
                     let mut stick = SessionStick::from_dto(binding);
                     let serving = binding.stand_in_node.as_ref().unwrap_or(&binding.node_key);
-                    let mut current = self
-                        .session_sticks
-                        .entry(key.clone())
-                        .or_insert_with(|| stick.clone());
+                    // Hold the same shard as removal while checking the floor. Inserting
+                    // first would compare a replay with itself and resurrect the parent.
+                    let slot = self.session_sticks.entry(key.clone());
+                    if !key.api_key_id.is_empty()
+                        && matches!(slot, dashmap::mapref::entry::Entry::Vacant(_))
+                    {
+                        let retired = self.retired_sessions.get(&key).map_or(0, |floor| floor.0);
+                        let reset = self.max_reset_watermark(
+                            &key,
+                            &binding.pool_id,
+                            &binding.node_key,
+                            binding.machine_id.as_deref(),
+                            now,
+                        );
+                        if stick.generation <= retired.max(reset) {
+                            continue;
+                        }
+                    }
+                    let mut current = slot.or_insert_with(|| stick.clone());
                     // Reject stale replays before touching either VM's indexes.
                     let order = if key.api_key_id.is_empty() {
                         std::cmp::Ordering::Equal
@@ -850,12 +862,11 @@ impl SchedulerEngine {
         (sticky_loaded, evict_nodes)
     }
 
-    fn hydrate_penalties_and_watermarks(
+    fn hydrate_reset_watermarks(
         &self,
-        active_penalties: &[NodePenaltyDto],
         sticky_reset_watermarks: &[StickyResetWatermarkDto],
         now: u64,
-    ) -> usize {
+    ) {
         for wm in sticky_reset_watermarks {
             if wm.scope_key.is_empty()
                 || wm.reset_generation == 0
@@ -874,7 +885,9 @@ impl SchedulerEngine {
                 .or_insert_with(|| wm.clone());
         }
         self.prune_reset_watermarks(now);
+    }
 
+    fn hydrate_penalties(&self, active_penalties: &[NodePenaltyDto], now: u64) -> usize {
         let mut penalties_loaded = 0usize;
         for p in active_penalties {
             if !p.permanent && p.cooldown_until_ms <= now {

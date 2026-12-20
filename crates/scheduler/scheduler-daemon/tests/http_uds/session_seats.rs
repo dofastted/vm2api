@@ -576,6 +576,118 @@ async fn recreated_parent_beats_a_future_dated_revocation_on_bootstrap() {
 }
 
 #[tokio::test]
+async fn cold_bootstrap_applies_reset_before_the_first_binding() {
+    for codex in [false, true] {
+        let source = Scheduler::start().await;
+        let snap = snapshot(codex, 1);
+        source.bootstrap(&snap, json!([])).await;
+        let id = source.commit(direct_request(codex, "first", true)).await;
+        source.release(id).await;
+        let old = source.drain_binding().await;
+        source
+            .call("sticky", json!({"session_id":"P","record_reset":true}))
+            .await;
+        let batch = source.call("persistence/drain", json!({})).await;
+        let cold = Scheduler::start().await;
+        cold.call(
+            "bootstrap",
+            json!({
+                "controller_epoch":"ep-1", "role":"leader", "config_version":1,
+                "config_snapshot":snap, "active_sticky_bindings":old,
+                "sticky_reset_watermarks":batch["sticky_reset_watermarks"]
+            }),
+        )
+        .await;
+        assert_eq!(
+            child_admission(&cold, codex, "ep-1").await,
+            ([0; 4], StatusCode::OK, [1, 0, 0, 0])
+        );
+    }
+}
+
+#[tokio::test]
+async fn deleted_parent_cannot_be_restored_by_a_late_bootstrap() {
+    let mut failures = Vec::new();
+    for codex in [false, true] {
+        for case in ["pending", "acked", "evicted", "repinned"] {
+            let daemon = Scheduler::start().await;
+            daemon.bootstrap(&snapshot(codex, 1), json!([])).await;
+            let id = daemon.commit(direct_request(codex, "first", true)).await;
+            daemon.release(id).await;
+            let old = daemon.drain_binding().await;
+            assert_eq!(counts(&daemon.live().await.nodes[0]), [0, 1, 0, 0]);
+            let delete = matches!(case, "pending" | "acked");
+            if delete {
+                let result = daemon
+                    .call("sticky", json!({"session_id":"P","record_reset":true}))
+                    .await;
+                assert_eq!(result["deleted"], 1);
+            } else {
+                let mut snap = snapshot(codex, 2);
+                snap.config_version = 2;
+                snap.pools[0].members.remove(0);
+                daemon.sync(&snap).await;
+            }
+            assert!(
+                daemon
+                    .live()
+                    .await
+                    .nodes
+                    .iter()
+                    .all(|node| counts(node) == [0; 4])
+            );
+            let batch = daemon.call("persistence/drain", json!({})).await;
+            assert_eq!(batch["sticky_deletes"].as_array().unwrap().len(), 1);
+            if delete {
+                assert!(
+                    batch["sticky_reset_watermarks"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|wm| {
+                            wm["scope_key"] == "session:P" && wm["reset_generation"] == 1
+                        })
+                );
+            }
+            if case != "pending" {
+                daemon
+                    .call(
+                        "persistence/drain",
+                        json!({"ack_batch_id":batch["batch_id"],"ack_only":true}),
+                    )
+                    .await;
+            }
+            let repinned = case == "repinned";
+            if repinned {
+                let id = daemon.commit(direct_request(codex, "second", true)).await;
+                daemon.release(id).await;
+                let new = daemon.drain_binding().await;
+                assert_eq!(new[0]["generation"], 2);
+                assert_eq!(new[0]["node_id"], "B");
+            }
+            let mut restored = snapshot(codex, if repinned { 2 } else { 1 });
+            restored.config_version = 3;
+            daemon.bootstrap(&restored, old).await;
+            let result = child_admission(&daemon, codex, "ep-3").await;
+            let expected = if repinned {
+                assert_eq!(counts(&daemon.live().await.nodes[1]), [0, 1, 0, 0]);
+                ([0; 4], StatusCode::SERVICE_UNAVAILABLE, [0; 4])
+            } else {
+                ([0; 4], StatusCode::OK, [1, 0, 0, 0])
+            };
+            if result != expected {
+                failures.push((codex, case, result));
+            }
+            if case == "pending" {
+                let resend = daemon.call("persistence/drain", json!({})).await;
+                assert_eq!(resend["sticky_deletes"], batch["sticky_deletes"]);
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[tokio::test]
 async fn repeated_bootstrap_rejects_an_earlier_success_after_window_reopens() {
     let mut failures = Vec::new();
     for codex in [false, true] {
