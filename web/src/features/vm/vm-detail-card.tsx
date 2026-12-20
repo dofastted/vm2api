@@ -77,7 +77,10 @@ import {
 } from '@/features/vm/schedulable-switch'
 import { VmUsagePanel } from '@/features/vm/usage-windows'
 import { refreshBlockedReason } from '@/features/vm/vm-action-menu'
-import { useVmActions } from '@/features/vm/vm-actions-context'
+import {
+  isReadOnlyActions,
+  useVmActions,
+} from '@/features/vm/vm-actions-context'
 import { VmMemoryBlock } from '@/features/vm/vm-memory-block'
 import {
   canReclaimVm,
@@ -156,7 +159,10 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
         ) : null}
         <div className='ms-auto flex items-center gap-1.5 text-xs text-muted-foreground'>
           调度
-          <SchedulableSwitch {...vmSchedulableProps(vm)} />
+          <SchedulableSwitch
+            {...vmSchedulableProps(vm)}
+            readOnly={isReadOnlyActions(actions)}
+          />
         </div>
       </div>
       <p className='text-xs text-muted-foreground'>{restrictionCopy(vm)}</p>

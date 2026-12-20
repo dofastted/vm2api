@@ -48,6 +48,7 @@ import {
   VmQuotaActions,
   WindowBar,
 } from './usage-windows'
+import { isReadOnlyActions, useOptionalVmActions } from './vm-actions-context'
 import type { VmPageTheme } from './vm-page-theme'
 import { useVmPerms } from './vm-perms'
 import { vmWindows } from './vm-rack-model'
@@ -664,7 +665,10 @@ export function VmRowDetail({
   theme?: VmPageTheme
 }) {
   const isOps = theme === 'ops'
-  const perms = useVmPerms()
+  const ctx = useOptionalVmActions()
+  const perms = useVmPerms(ctx?.perms)
+  // 只读客户：后端不对 viewer 开放 `/health` 与 `/vms/:id`，不发请求也不给入口（fail closed）。
+  const readOnly = ctx ? isReadOnlyActions(ctx) : true
   return (
     <div
       id={id}
@@ -679,15 +683,17 @@ export function VmRowDetail({
     >
       <div className='mb-2 flex flex-wrap items-center justify-between gap-2'>
         <RowDetailAccountStatus vm={vm} />
-        <Button
-          type='button'
-          variant='link'
-          size='sm'
-          className='h-6 px-0 text-xs'
-          onClick={onOpenDetail}
-        >
-          打开完整详情 →
-        </Button>
+        {readOnly ? null : (
+          <Button
+            type='button'
+            variant='link'
+            size='sm'
+            className='h-6 px-0 text-xs'
+            onClick={onOpenDetail}
+          >
+            打开完整详情 →
+          </Button>
+        )}
       </div>
       {vm.auto_stop?.state === 'pending' ||
       vm.auto_stop?.state === 'completed' ? (
@@ -701,7 +707,7 @@ export function VmRowDetail({
         </div>
       ) : null}
       <div className='grid min-w-0 gap-3 lg:grid-cols-[1.3fr_1fr_1.1fr]'>
-        <HealthCard vm={vm} />
+        {readOnly ? null : <HealthCard vm={vm} />}
         <WindowsCard vm={vm} now={now} theme={theme} />
         <CostCard vm={vm} accounts={accounts} />
       </div>

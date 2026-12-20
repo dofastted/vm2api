@@ -35,7 +35,10 @@ import { ModelVendorIcon } from '@/components/model-vendor-icon'
 import type { LogsTableColumn } from './column-visibility'
 import { CostTooltipContent } from './cost-tooltip'
 import {
+  ENDPOINT_COLUMN_HINT,
+  EndpointHeadLabel,
   LOG_FOCUS_RING as FOCUS_RING,
+  HrEndpointCell,
   ModelDisplayWithRedirect,
   StatusBadge,
   ThinkingEffortBadge,
@@ -496,6 +499,7 @@ const LogRow = memo(function LogRow({
           onRedirectClick={() => onOpenDetail(row, { scrollToRedirect: true })}
         />
       </div>
+      <HrEndpointCell row={row} style={columnStyles.endpoint} />
       {hidden('reasoningEffort') ? null : (
         <div
           data-col='reasoningEffort'
@@ -661,7 +665,7 @@ const LogRow = memo(function LogRow({
           data-col='performance'
           style={columnStyles.performance}
           role='cell'
-          className='logs-text-mono px-1.5 text-right font-mono'
+          className='logs-text-mono min-w-0 overflow-hidden px-1.5 text-right font-mono'
         >
           <TooltipButton
             align='end'
@@ -709,7 +713,10 @@ const LogRow = memo(function LogRow({
               <span>{formatDuration(row.durationMs)}</span>
             )}
             {(effectiveTtftMs != null && effectiveTtftMs > 0) || showRate ? (
-              <span className='logs-text-meta truncate text-muted-foreground'>
+              <span
+                className='logs-text-meta truncate text-muted-foreground'
+                style={{ maxWidth: '100%' }}
+              >
                 {[
                   effectiveTtftMs != null && effectiveTtftMs > 0
                     ? `TTFT ${formatDuration(effectiveTtftMs)}`
@@ -1113,6 +1120,7 @@ export function VirtualizedLogsTable({
         (col) =>
           col === 'time' ||
           col === 'model' ||
+          col === 'endpoint' ||
           col === 'status' ||
           !isHidden(col)
       ),
@@ -1432,6 +1440,17 @@ export function VirtualizedLogsTable({
                   onResizeKeyDown={handleResizeKeyDown}
                 >
                   计费模型
+                </HeadCell>
+                <HeadCell
+                  col='endpoint'
+                  style={columnStyles.endpoint}
+                  title={ENDPOINT_COLUMN_HINT}
+                  isResizing={resizingCol === 'endpoint'}
+                  onResizePointerDown={handleResizePointerDown}
+                  onResizeDoubleClick={handleResizeDoubleClick}
+                  onResizeKeyDown={handleResizeKeyDown}
+                >
+                  <EndpointHeadLabel />
                 </HeadCell>
                 {isHidden('reasoningEffort') ? null : (
                   <HeadCell

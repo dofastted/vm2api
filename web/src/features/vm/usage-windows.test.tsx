@@ -7,6 +7,7 @@ import {
   VmQuotaActions,
   VmUsageWindows,
 } from './usage-windows'
+import { VmActionsContext, type VmActions } from './vm-actions-context'
 
 function render(five: number | null, seven: number | null) {
   const vm: Vm = {
@@ -204,31 +205,35 @@ describe('GeminiQuotaActions', () => {
     ) =>
       renderToStaticMarkup(
         <QueryClientProvider client={client}>
-          <VmQuotaActions
-            vm={
-              {
-                id: 'gem-1',
-                platform: 'google',
-                has_token: true,
-                gemini: {
+          <VmActionsContext.Provider
+            value={{ readOnly: false } as unknown as VmActions}
+          >
+            <VmQuotaActions
+              vm={
+                {
                   id: 'gem-1',
-                  name: 'Gem 1',
-                  proxy_id: 'px-1',
-                  proxy_ready: true,
-                  auth_method,
-                  auth_state,
-                  runtime_ready: true,
-                  billing_ready: false,
-                  kernel_version: '0.6.1',
-                  models: [],
-                  created_at: '2026-12-02T00:00:00Z',
-                  updated_at: '2026-12-02T00:00:00Z',
-                  account: null,
-                },
-              } as Vm
-            }
-            now={0}
-          />
+                  platform: 'google',
+                  has_token: true,
+                  gemini: {
+                    id: 'gem-1',
+                    name: 'Gem 1',
+                    proxy_id: 'px-1',
+                    proxy_ready: true,
+                    auth_method,
+                    auth_state,
+                    runtime_ready: true,
+                    billing_ready: false,
+                    kernel_version: '0.6.1',
+                    models: [],
+                    created_at: '2026-12-02T00:00:00Z',
+                    updated_at: '2026-12-02T00:00:00Z',
+                    account: null,
+                  },
+                } as Vm
+              }
+              now={0}
+            />
+          </VmActionsContext.Provider>
         </QueryClientProvider>
       )
     try {

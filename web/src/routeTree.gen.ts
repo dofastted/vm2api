@@ -22,6 +22,7 @@ import { Route as AuthenticatedBillingRouteImport } from './routes/_authenticate
 import { Route as AuthenticatedClusterRouteImport } from './routes/_authenticated/cluster'
 import { Route as AuthenticatedCragSubscriptionRouteImport } from './routes/_authenticated/crag-subscription'
 import { Route as AuthenticatedDatabaseRouteImport } from './routes/_authenticated/database'
+import { Route as AuthenticatedGeminiAuditRouteImport } from './routes/_authenticated/gemini-audit'
 import { Route as AuthenticatedImportRouteImport } from './routes/_authenticated/import'
 import { Route as AuthenticatedKeysRouteImport } from './routes/_authenticated/keys'
 import { Route as AuthenticatedLifecyclesRouteImport } from './routes/_authenticated/lifecycles'
@@ -31,6 +32,7 @@ import { Route as AuthenticatedOverviewRouteImport } from './routes/_authenticat
 import { Route as AuthenticatedPluginsRouteImport } from './routes/_authenticated/plugins'
 import { Route as AuthenticatedProxiesRouteImport } from './routes/_authenticated/proxies'
 import { Route as AuthenticatedRiskRouteImport } from './routes/_authenticated/risk'
+import { Route as AuthenticatedSlotLifecycleRouteImport } from './routes/_authenticated/slot-lifecycle'
 import { Route as AuthenticatedSpecsRouteImport } from './routes/_authenticated/specs'
 import { Route as AuthenticatedStatisticsRouteImport } from './routes/_authenticated/statistics'
 import { Route as AuthenticatedSystemRouteImport } from './routes/_authenticated/system'
@@ -108,6 +110,12 @@ const AuthenticatedDatabaseRoute = AuthenticatedDatabaseRouteImport.update({
   path: '/database',
   getParentRoute: () => AuthenticatedRouteRoute,
 } as any)
+const AuthenticatedGeminiAuditRoute =
+  AuthenticatedGeminiAuditRouteImport.update({
+    id: '/gemini-audit',
+    path: '/gemini-audit',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
 const AuthenticatedImportRoute = AuthenticatedImportRouteImport.update({
   id: '/import',
   path: '/import',
@@ -153,6 +161,12 @@ const AuthenticatedRiskRoute = AuthenticatedRiskRouteImport.update({
   path: '/risk',
   getParentRoute: () => AuthenticatedRouteRoute,
 } as any)
+const AuthenticatedSlotLifecycleRoute =
+  AuthenticatedSlotLifecycleRouteImport.update({
+    id: '/slot-lifecycle',
+    path: '/slot-lifecycle',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
 const AuthenticatedSpecsRoute = AuthenticatedSpecsRouteImport.update({
   id: '/specs',
   path: '/specs',
@@ -225,6 +239,7 @@ export interface FileRoutesByFullPath {
   '/cluster': typeof AuthenticatedClusterRoute
   '/crag-subscription': typeof AuthenticatedCragSubscriptionRoute
   '/database': typeof AuthenticatedDatabaseRoute
+  '/gemini-audit': typeof AuthenticatedGeminiAuditRoute
   '/import': typeof AuthenticatedImportRoute
   '/keys': typeof AuthenticatedKeysRoute
   '/lifecycles': typeof AuthenticatedLifecyclesRoute
@@ -234,6 +249,7 @@ export interface FileRoutesByFullPath {
   '/plugins': typeof AuthenticatedPluginsRoute
   '/proxies': typeof AuthenticatedProxiesRoute
   '/risk': typeof AuthenticatedRiskRoute
+  '/slot-lifecycle': typeof AuthenticatedSlotLifecycleRoute
   '/specs': typeof AuthenticatedSpecsRoute
   '/statistics': typeof AuthenticatedStatisticsRoute
   '/system': typeof AuthenticatedSystemRoute
@@ -258,6 +274,7 @@ export interface FileRoutesByTo {
   '/cluster': typeof AuthenticatedClusterRoute
   '/crag-subscription': typeof AuthenticatedCragSubscriptionRoute
   '/database': typeof AuthenticatedDatabaseRoute
+  '/gemini-audit': typeof AuthenticatedGeminiAuditRoute
   '/import': typeof AuthenticatedImportRoute
   '/keys': typeof AuthenticatedKeysRoute
   '/lifecycles': typeof AuthenticatedLifecyclesRoute
@@ -267,6 +284,7 @@ export interface FileRoutesByTo {
   '/plugins': typeof AuthenticatedPluginsRoute
   '/proxies': typeof AuthenticatedProxiesRoute
   '/risk': typeof AuthenticatedRiskRoute
+  '/slot-lifecycle': typeof AuthenticatedSlotLifecycleRoute
   '/specs': typeof AuthenticatedSpecsRoute
   '/statistics': typeof AuthenticatedStatisticsRoute
   '/system': typeof AuthenticatedSystemRoute
@@ -294,6 +312,7 @@ export interface FileRoutesById {
   '/_authenticated/cluster': typeof AuthenticatedClusterRoute
   '/_authenticated/crag-subscription': typeof AuthenticatedCragSubscriptionRoute
   '/_authenticated/database': typeof AuthenticatedDatabaseRoute
+  '/_authenticated/gemini-audit': typeof AuthenticatedGeminiAuditRoute
   '/_authenticated/import': typeof AuthenticatedImportRoute
   '/_authenticated/keys': typeof AuthenticatedKeysRoute
   '/_authenticated/lifecycles': typeof AuthenticatedLifecyclesRoute
@@ -303,6 +322,7 @@ export interface FileRoutesById {
   '/_authenticated/plugins': typeof AuthenticatedPluginsRoute
   '/_authenticated/proxies': typeof AuthenticatedProxiesRoute
   '/_authenticated/risk': typeof AuthenticatedRiskRoute
+  '/_authenticated/slot-lifecycle': typeof AuthenticatedSlotLifecycleRoute
   '/_authenticated/specs': typeof AuthenticatedSpecsRoute
   '/_authenticated/statistics': typeof AuthenticatedStatisticsRoute
   '/_authenticated/system': typeof AuthenticatedSystemRoute
@@ -331,6 +351,7 @@ export interface FileRouteTypes {
     | '/cluster'
     | '/crag-subscription'
     | '/database'
+    | '/gemini-audit'
     | '/import'
     | '/keys'
     | '/lifecycles'
@@ -340,6 +361,7 @@ export interface FileRouteTypes {
     | '/plugins'
     | '/proxies'
     | '/risk'
+    | '/slot-lifecycle'
     | '/specs'
     | '/statistics'
     | '/system'
@@ -364,6 +386,7 @@ export interface FileRouteTypes {
     | '/cluster'
     | '/crag-subscription'
     | '/database'
+    | '/gemini-audit'
     | '/import'
     | '/keys'
     | '/lifecycles'
@@ -373,6 +396,7 @@ export interface FileRouteTypes {
     | '/plugins'
     | '/proxies'
     | '/risk'
+    | '/slot-lifecycle'
     | '/specs'
     | '/statistics'
     | '/system'
@@ -399,6 +423,7 @@ export interface FileRouteTypes {
     | '/_authenticated/cluster'
     | '/_authenticated/crag-subscription'
     | '/_authenticated/database'
+    | '/_authenticated/gemini-audit'
     | '/_authenticated/import'
     | '/_authenticated/keys'
     | '/_authenticated/lifecycles'
@@ -408,6 +433,7 @@ export interface FileRouteTypes {
     | '/_authenticated/plugins'
     | '/_authenticated/proxies'
     | '/_authenticated/risk'
+    | '/_authenticated/slot-lifecycle'
     | '/_authenticated/specs'
     | '/_authenticated/statistics'
     | '/_authenticated/system'
@@ -523,6 +549,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthenticatedDatabaseRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
+    '/_authenticated/gemini-audit': {
+      id: '/_authenticated/gemini-audit'
+      path: '/gemini-audit'
+      fullPath: '/gemini-audit'
+      preLoaderRoute: typeof AuthenticatedGeminiAuditRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
     '/_authenticated/import': {
       id: '/_authenticated/import'
       path: '/import'
@@ -584,6 +617,13 @@ declare module '@tanstack/react-router' {
       path: '/risk'
       fullPath: '/risk'
       preLoaderRoute: typeof AuthenticatedRiskRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/slot-lifecycle': {
+      id: '/_authenticated/slot-lifecycle'
+      path: '/slot-lifecycle'
+      fullPath: '/slot-lifecycle'
+      preLoaderRoute: typeof AuthenticatedSlotLifecycleRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
     '/_authenticated/specs': {
@@ -674,6 +714,7 @@ interface AuthenticatedRouteRouteChildren {
   AuthenticatedClusterRoute: typeof AuthenticatedClusterRoute
   AuthenticatedCragSubscriptionRoute: typeof AuthenticatedCragSubscriptionRoute
   AuthenticatedDatabaseRoute: typeof AuthenticatedDatabaseRoute
+  AuthenticatedGeminiAuditRoute: typeof AuthenticatedGeminiAuditRoute
   AuthenticatedImportRoute: typeof AuthenticatedImportRoute
   AuthenticatedKeysRoute: typeof AuthenticatedKeysRoute
   AuthenticatedLifecyclesRoute: typeof AuthenticatedLifecyclesRoute
@@ -683,6 +724,7 @@ interface AuthenticatedRouteRouteChildren {
   AuthenticatedPluginsRoute: typeof AuthenticatedPluginsRoute
   AuthenticatedProxiesRoute: typeof AuthenticatedProxiesRoute
   AuthenticatedRiskRoute: typeof AuthenticatedRiskRoute
+  AuthenticatedSlotLifecycleRoute: typeof AuthenticatedSlotLifecycleRoute
   AuthenticatedSpecsRoute: typeof AuthenticatedSpecsRoute
   AuthenticatedStatisticsRoute: typeof AuthenticatedStatisticsRoute
   AuthenticatedSystemRoute: typeof AuthenticatedSystemRoute
@@ -705,6 +747,7 @@ const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
   AuthenticatedClusterRoute: AuthenticatedClusterRoute,
   AuthenticatedCragSubscriptionRoute: AuthenticatedCragSubscriptionRoute,
   AuthenticatedDatabaseRoute: AuthenticatedDatabaseRoute,
+  AuthenticatedGeminiAuditRoute: AuthenticatedGeminiAuditRoute,
   AuthenticatedImportRoute: AuthenticatedImportRoute,
   AuthenticatedKeysRoute: AuthenticatedKeysRoute,
   AuthenticatedLifecyclesRoute: AuthenticatedLifecyclesRoute,
@@ -714,6 +757,7 @@ const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
   AuthenticatedPluginsRoute: AuthenticatedPluginsRoute,
   AuthenticatedProxiesRoute: AuthenticatedProxiesRoute,
   AuthenticatedRiskRoute: AuthenticatedRiskRoute,
+  AuthenticatedSlotLifecycleRoute: AuthenticatedSlotLifecycleRoute,
   AuthenticatedSpecsRoute: AuthenticatedSpecsRoute,
   AuthenticatedStatisticsRoute: AuthenticatedStatisticsRoute,
   AuthenticatedSystemRoute: AuthenticatedSystemRoute,

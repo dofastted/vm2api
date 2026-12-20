@@ -98,7 +98,10 @@ import {
 } from '@/features/vm/schedulable-switch'
 import { PlatformMark, SlotCodeBadge } from '@/features/vm/vm-account-identity'
 import { VmActionMenu } from '@/features/vm/vm-action-menu'
-import { useVmActions } from '@/features/vm/vm-actions-context'
+import {
+  isReadOnlyActions,
+  useVmActions,
+} from '@/features/vm/vm-actions-context'
 import type { VmBatchSelection } from '@/features/vm/vm-batch-model'
 import {
   vmWindows,
@@ -429,6 +432,7 @@ const HeatCard = memo(function HeatCard({
   onCardKeyDown: (e: KeyboardEvent<HTMLButtonElement>, vm: Vm) => void
 }) {
   const vm = m.vm
+  const readOnly = isReadOnlyActions(useVmActions())
   const label = scheduleStateLabel(vm)
   const restricted = isRestrictedSchedule(vm)
   const restrictLabel = restrictionBadgeText(vm)
@@ -560,7 +564,7 @@ const HeatCard = memo(function HeatCard({
               }}
             />
           </span>
-        ) : (
+        ) : readOnly ? null : (
           <HeatTip label='打开详情页（Shift+Enter）'>
             <button
               type='button'
@@ -738,6 +742,7 @@ const HeatCard = memo(function HeatCard({
       <div className='flex min-h-4 min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 text-[11px] sm:h-4 sm:flex-nowrap sm:whitespace-nowrap pointer-coarse:min-h-7'>
         <SchedulableSwitch
           {...vmSchedulableProps(vm)}
+          readOnly={readOnly}
           className='relative z-[1]'
         />
         <span
@@ -1150,10 +1155,12 @@ export function VmHeatmapMatrix({
 
   const onToggleSelect = selection?.onToggle
   const openDetail = actions.openDetail
+  // 只读客户没有详情页：Shift+Enter 不打开详情，提示里也不写。
+  const readOnly = isReadOnlyActions(actions)
   const onCardKeyDown = useCallback(
     (e: KeyboardEvent<HTMLButtonElement>, vm: Vm) => {
       if (e.target !== e.currentTarget) return
-      if (e.key === 'Enter' && e.shiftKey) {
+      if (e.key === 'Enter' && e.shiftKey && !readOnly) {
         e.preventDefault()
         openDetail(vm)
         return
@@ -1203,7 +1210,7 @@ export function VmHeatmapMatrix({
         }
       }
     },
-    [openDetail, onToggleSelect, setOpen]
+    [openDetail, readOnly, onToggleSelect, setOpen]
   )
 
   return (
@@ -1407,14 +1414,18 @@ export function VmHeatmapMatrix({
             Enter
           </kbd>{' '}
           展开 / 收起，
-          <kbd className='rounded border border-border bg-card px-1 font-mono text-[10.5px]'>
-            Shift
-          </kbd>
-          +
-          <kbd className='rounded border border-border bg-card px-1 font-mono text-[10.5px]'>
-            Enter
-          </kbd>{' '}
-          详情页，
+          {readOnly ? null : (
+            <>
+              <kbd className='rounded border border-border bg-card px-1 font-mono text-[10.5px]'>
+                Shift
+              </kbd>
+              +
+              <kbd className='rounded border border-border bg-card px-1 font-mono text-[10.5px]'>
+                Enter
+              </kbd>{' '}
+              详情页，
+            </>
+          )}
           <kbd className='rounded border border-border bg-card px-1 font-mono text-[10.5px]'>
             Esc
           </kbd>{' '}

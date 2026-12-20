@@ -9,7 +9,11 @@ import { batchActionPermissions } from './vm-batch-model'
 import { VmTable } from './vm-list-table'
 import { VmRack } from './vm-rack'
 
-vi.mock('./vm-actions-context', () => ({ useVmActions: () => ({}) }))
+vi.mock('./vm-actions-context', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./vm-actions-context')>()),
+  useVmActions: () => ({ readOnly: false }),
+  useOptionalVmActions: () => ({ readOnly: false }),
+}))
 vi.mock('@/lib/api', () => ({ api: vi.fn() }))
 vi.mock('./vm-action-menu', () => ({ VmActionMenu: () => null }))
 vi.mock('./vm-owner-line', () => ({ VmRentedMark: () => null }))

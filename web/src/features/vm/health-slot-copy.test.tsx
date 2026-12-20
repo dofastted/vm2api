@@ -2,6 +2,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
+import { VmActionsContext, type VmActions } from './vm-actions-context'
 import { VmRowDetail } from './vm-row-detail'
 
 const healthState = vi.hoisted(() => ({
@@ -16,12 +17,16 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
 function renderDetail() {
   return renderToStaticMarkup(
     <QueryClientProvider client={new QueryClient()}>
-      <VmRowDetail
-        vm={{ id: 'vm-7' } as Vm}
-        now={Date.parse('2026-11-21T00:00:00Z')}
-        onOpenDetail={() => {}}
-        id='vm-7-detail'
-      />
+      <VmActionsContext.Provider
+        value={{ readOnly: false } as unknown as VmActions}
+      >
+        <VmRowDetail
+          vm={{ id: 'vm-7' } as Vm}
+          now={Date.parse('2026-11-21T00:00:00Z')}
+          onOpenDetail={() => {}}
+          id='vm-7-detail'
+        />
+      </VmActionsContext.Provider>
     </QueryClientProvider>
   )
 }
