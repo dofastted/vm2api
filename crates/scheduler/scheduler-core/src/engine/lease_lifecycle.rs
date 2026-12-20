@@ -2,7 +2,7 @@ use super::{SchedulerEngine, platform_for_node_type};
 use crate::affinity::{MachineStick, SessionStick};
 use crate::daily_gate::DailySessionLedger;
 use crate::health::{self, FailureVerdict};
-use crate::lease::{ActiveLease, CachedLeaseReply, IDEMPOTENCY_TTL_MS};
+use crate::lease::{ActiveLease, CachedLeaseReply, IDEMPOTENCY_TTL_MS, SessionPublication};
 use crate::pool_queue::ReservedSlot;
 use crate::session_gate::GateHoldGuard;
 use crate::snapshot::IndexedSnapshot;
@@ -277,7 +277,7 @@ impl SchedulerEngine {
             .leases
             .get(&req.lease_id)
             .map(|lease| lease.lifecycle.clone());
-        let _publishing = lifecycle.as_ref().map(|lock| lock.lock());
+        let mut publication = lifecycle.as_ref().map(|lock| lock.lock());
         let (lease_snapshot, already_committed) = match self.leases.get_mut(&req.lease_id) {
             Some(mut entry) => {
                 let already = entry.committed;
@@ -371,6 +371,13 @@ impl SchedulerEngine {
                 .unwrap_or((true, 86_400_000, true, 604_800_000));
 
             // L1 session_sticks write + O(1) secondary, held-seat, and recent-session index updates
+            if let Some(state) = publication.as_deref_mut() {
+                *state = if sess_enabled {
+                    SessionPublication::Sticky
+                } else {
+                    SessionPublication::LinkOnly
+                };
+            }
             if sess_enabled {
                 let s_key = lease_snapshot.session_key.clone();
                 // Serialize the binding, node indexes and delta with same-key removal.
@@ -649,12 +656,12 @@ impl SchedulerEngine {
         before_publish: impl FnOnce(),
     ) -> Option<ActiveLease> {
         let lifecycle = self.leases.get(lease_id)?.lifecycle.clone();
-        let _published = lifecycle.lock();
+        let published = lifecycle.lock();
         // Parent verification reads leases before held seats. Keep the lease visible
         // through publication, without nesting a leases shard with the sticky shard.
         let lease = self.leases.get(lease_id)?.clone();
         if !lease.is_ephemeral_probe {
-            self.publish_completed_turn(&lease, self.now_ms(), before_publish);
+            self.publish_completed_turn(&lease, *published, self.now_ms(), before_publish);
         }
         self.leases.remove(lease_id).map(|(_, lease)| lease)
     }
@@ -900,19 +907,27 @@ impl SchedulerEngine {
         true
     }
 
-    fn publish_completed_turn(&self, lease: &ActiveLease, now: u64, before_publish: impl FnOnce()) {
+    fn publish_completed_turn(
+        &self,
+        lease: &ActiveLease,
+        published: SessionPublication,
+        now: u64,
+        before_publish: impl FnOnce(),
+    ) {
         if let Some(root) = &lease.parent_session_key {
             let config = self.config.load();
             let Some(pool) = config
                 .get_pool(&lease.resolved_pool_id)
-                .filter(|_| lease.committed)
+                .filter(|_| published != SessionPublication::None)
             else {
                 return;
             };
             // A heartbeat can keep the stream alive past its commit-time TTL.
             // Renew the intermediate from completion without reserving a seat.
             let expires = now.saturating_add(pool.session_ttl_seconds.saturating_mul(1000));
-            if !pool.session_sticky_enabled {
+            // A missing sticky record may have been explicitly deleted. Only
+            // link-only commits can renew without the original binding.
+            if published == SessionPublication::LinkOnly {
                 self.index_session_link(
                     &lease.session_key,
                     lease.raw_session_id.as_ref(),

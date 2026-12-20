@@ -113,7 +113,10 @@ impl Scheduler {
     }
 
     async fn parent(&self, codex: bool, pool: &str) -> Value {
-        let req = acquire(codex, pool, false);
+        self.commit(acquire(codex, pool, false)).await
+    }
+
+    async fn commit(&self, req: AcquireRequest) -> Value {
         let lease = self.call("schedule/acquire", json!(req)).await;
         let id = &lease["lease_id"];
         let result = self.call("schedule/commit", json!({"lease_id":id})).await;
@@ -213,6 +216,79 @@ fn acquire(codex: bool, pool: &str, child: bool) -> AcquireRequest {
         }
     }
     req
+}
+
+#[tokio::test]
+async fn intermediate_renewal_follows_commit_across_sticky_changes() {
+    let mut cases = Vec::new();
+    for codex in [false, true] {
+        for (initial, final_sticky) in [(false, true), (true, true), (false, false), (true, false)]
+        {
+            for limit in [0, 2] {
+                let daemon = Scheduler::start().await;
+                let mut snap = snapshot(codex, 1);
+                snap.pools[0].session_sticky_enabled = initial;
+                snap.nodes[0].capacity.max_subagents_per_session = Some(2);
+                daemon.bootstrap(&snap, json!([])).await;
+                let parent = daemon.parent(codex, "p").await;
+                let child = daemon.commit(acquire(codex, "p", true)).await;
+                cases.push((daemon, codex, initial, final_sticky, limit, parent, child));
+            }
+        }
+    }
+    for _ in 0..4 {
+        tokio::time::sleep(Duration::from_millis(15_250)).await;
+        for (daemon, .., parent, child) in &cases {
+            let response = daemon
+                .call(
+                    "schedule/heartbeat",
+                    json!({
+                        "controller_epoch":"ep-1", "lease_ids":[parent, child]
+                    }),
+                )
+                .await;
+            assert_eq!(response["renewed"], 2);
+        }
+    }
+    let mut failures = Vec::new();
+    for (daemon, codex, initial, final_sticky, limit, _, child) in cases {
+        let mut snap = snapshot(codex, 1);
+        snap.config_version = 2;
+        snap.pools[0].session_sticky_enabled = final_sticky;
+        snap.nodes[0].capacity.max_subagents_per_session = Some(limit);
+        daemon.sync(&snap).await;
+        assert_eq!(counts(&daemon.live().await.nodes[0]), [1, 0, 1, 0]);
+        daemon.release(child).await;
+        assert_eq!(counts(&daemon.live().await.nodes[0]), [1, 0, 0, 0]);
+        let mut grandchild = acquire(codex, "p", true);
+        grandchild.request_id = "grandchild".into();
+        grandchild.parent_session_id = Some(
+            grandchild
+                .raw_session_id
+                .take()
+                .unwrap_or(grandchild.session_id),
+        );
+        grandchild.session_id = if codex {
+            "G"
+        } else {
+            "beeb8f8e-dfc8-4517-924d-5bb195b8a6dc"
+        }
+        .into();
+        if !codex {
+            grandchild.raw_session_id = Some("cccccccc-cccc-4ccc-8ccc-cccccccccccc".into());
+        }
+        let (status, _) = daemon.request("schedule/acquire", json!(grandchild)).await;
+        let after = counts(&daemon.live().await.nodes[0]);
+        let expected = if limit == 0 {
+            StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            StatusCode::OK
+        };
+        if (status, after) != (expected, [1, 0, u32::from(limit > 0), 0]) {
+            failures.push((codex, initial, final_sticky, limit, status, after));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
 }
 
 #[tokio::test]

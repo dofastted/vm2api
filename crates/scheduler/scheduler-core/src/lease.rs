@@ -31,7 +31,7 @@ impl SessionAncestor {
 #[derive(Clone, Debug)]
 pub struct ActiveLease {
     /// Serialize sticky publication with release/switch without holding a DashMap shard.
-    pub lifecycle: std::sync::Arc<parking_lot::Mutex<()>>,
+    pub(crate) lifecycle: std::sync::Arc<parking_lot::Mutex<SessionPublication>>,
     pub codex_grant: scheduler_proto::CodexGrant,
     pub image_scope: Option<Box<scheduler_proto::ApiKeyScope>>,
     pub lease_id: LeaseId,
@@ -83,6 +83,15 @@ pub struct ActiveLease {
     pub gate_hold: Option<(ScopedSessionKey, GateToken)>,
     pub created_at_ms: u64,
     pub expires_at_ms: u64,
+}
+
+/// Remember what commit published even if policy changes during a long stream.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SessionPublication {
+    #[default]
+    None,
+    LinkOnly,
+    Sticky,
 }
 
 #[derive(Clone, Debug)]
