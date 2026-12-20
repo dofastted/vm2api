@@ -370,6 +370,7 @@ pub(super) async fn usage_log_row_parity_across_crag_uds_codex_uds_and_craggemin
     test_engine.hydrate_persisted_state(
         &[],
         &[scheduler_proto::NodePenaltyDto {
+            codex_grant: Default::default(),
             node_key: "gemini_env:gemini-1".into(),
             node_id: "gemini-1".into(),
             node_type: NodeType::GeminiEnv,

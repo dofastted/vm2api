@@ -351,6 +351,11 @@ fn parse_codex_oauth_callback(raw: &str) -> (String, String) {
     (text.to_owned(), String::new())
 }
 
+enum TokenCommit<'a> {
+    Replace,
+    Refresh(&'a scheduler_proto::CodexGrant),
+}
+
 #[derive(Clone, Debug, Default)]
 struct ParsedCodexTokens {
     access_token: String,
@@ -1405,10 +1410,9 @@ impl GatewaySlotCredRuntime {
         }
 
         let store = Vm2Store::from_gateway(&self.gateway_store);
-        let owner = scheduler_proto::codex_quota::quota_account(&grant.account_key);
         match store
             .codex_slot_runtime()
-            .set_refresh_error(vm_id, "oauth_revoked", &now_iso, owner)
+            .set_refresh_error(vm_id, "oauth_revoked", &now_iso, &grant)
             .await
         {
             Ok(c) => {
@@ -1571,7 +1575,7 @@ impl GatewaySlotCredRuntime {
                 CodexCredError::new(500, "vm_patch_failed", format!("更新槽位记录失败: {e}"))
             })?
             .ok_or_else(|| CodexCredError::new(404, "vm_not_found", "VM not found"))?;
-        self.sync_codex_slot_runtime_after_commit(vm_id, false, &now_iso)
+        self.sync_codex_slot_runtime_after_commit(vm_id, false, &now_iso, &account)
             .await;
         let _ = self.engine.unrest(UnrestRequest {
             node_key: NodeKey::from(format!("codex_vm:{vm_id}")),
@@ -1604,13 +1608,14 @@ impl GatewaySlotCredRuntime {
         vm_id: &str,
         replace_credentials: bool,
         at_iso: &str,
+        grant: &scheduler_proto::CodexGrant,
     ) {
         let store = Vm2Store::from_gateway(&self.gateway_store);
         let repo = store.codex_slot_runtime();
         let res = if replace_credentials {
-            repo.delete(vm_id).await
+            repo.replace_grant(vm_id, grant).await
         } else {
-            repo.clear_refresh_error(vm_id, at_iso).await
+            repo.clear_refresh_error(vm_id, at_iso, grant).await
         };
         match res {
             Ok(committed) => {
@@ -1632,10 +1637,10 @@ impl GatewaySlotCredRuntime {
         vm_id: &str,
         tokens: &ParsedCodexTokens,
         source: &str,
-        refresh: Option<&scheduler_proto::CodexGrant>,
+        commit: TokenCommit<'_>,
     ) -> Result<Value, CodexCredError> {
-        let replace_credentials = refresh.is_none();
-        if let Some(request) = refresh {
+        let replace_credentials = matches!(commit, TokenCommit::Replace);
+        if let TokenCommit::Refresh(request) = commit {
             self.check_grant(vm_id, request)?;
         }
         // A refresh already holds this mutex across the exchange. Replacement
@@ -2014,8 +2019,17 @@ impl GatewaySlotCredRuntime {
             .ok_or_else(|| CodexCredError::new(404, "vm_not_found", "VM not found"))?;
 
         let updated_val = to_serde(&JsValue::Object(updated));
-        self.sync_codex_slot_runtime_after_commit(vm_id, replace_credentials, &commit_iso)
-            .await;
+        let committed_grant = match commit {
+            TokenCommit::Replace => refresh_grant(&updated_val),
+            TokenCommit::Refresh(request) => request.clone(),
+        };
+        self.sync_codex_slot_runtime_after_commit(
+            vm_id,
+            replace_credentials,
+            &commit_iso,
+            &committed_grant,
+        )
+        .await;
 
         // Unrest `codex_vm:<id>` and reset credential-health state in SchedulerEngine.
         let node_key = NodeKey::from(format!("codex_vm:{vm_id}"));
@@ -2581,7 +2595,7 @@ impl SlotCredRuntime for GatewaySlotCredRuntime {
             expires_at,
             ..Default::default()
         };
-        self.commit_codex_tokens(vm_id, &tokens, "codex-oauth", None)
+        self.commit_codex_tokens(vm_id, &tokens, "codex-oauth", TokenCommit::Replace)
             .await
     }
 
@@ -2651,7 +2665,7 @@ impl SlotCredRuntime for GatewaySlotCredRuntime {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("codex-import");
-        self.commit_codex_tokens(vm_id, &tokens, load_source, None)
+        self.commit_codex_tokens(vm_id, &tokens, load_source, TokenCommit::Replace)
             .await
     }
 
@@ -2670,7 +2684,7 @@ impl SlotCredRuntime for GatewaySlotCredRuntime {
             return Err(CodexCredError::new(400, "vm_required", "vm_id required"));
         }
         let tokens = parse_codex_import_tokens(body)?;
-        self.commit_codex_tokens(vm_id, &tokens, "codex-edit", None)
+        self.commit_codex_tokens(vm_id, &tokens, "codex-edit", TokenCommit::Replace)
             .await
     }
 
@@ -2776,7 +2790,12 @@ impl GatewaySlotCredRuntime {
         };
 
         let mut out = self
-            .commit_codex_tokens(vm_id, &tokens, "codex-refresh", Some(&account))
+            .commit_codex_tokens(
+                vm_id,
+                &tokens,
+                "codex-refresh",
+                TokenCommit::Refresh(&account),
+            )
             .await?;
         if let Some(ref refresher) = self.codex_per_slot_refresher {
             refresher.record_rotation(vm_id, &tokens.access_token);
@@ -3624,43 +3643,53 @@ pub(crate) mod tests {
     }
 
     pub(crate) async fn late_grant(id: &str, owner: Option<&str>, success: bool) -> Value {
-        late_grant_with(id, owner, success, async || {}).await
+        let (dir, runtime) = late_grant_fixture().await;
+        let vm = late_grant_on(&dir, &runtime, id, owner, success).await;
+        std::fs::remove_dir_all(dir).unwrap();
+        vm
     }
 
-    pub(crate) async fn late_grant_with(
-        id: &str,
-        owner: Option<&str>,
-        success: bool,
-        step: impl AsyncFn(),
-    ) -> Value {
+    pub(crate) async fn late_grant_fixture() -> (PathBuf, Arc<GatewaySlotCredRuntime>) {
         let (dir, mut runtime) = grant_fixture().await;
         let rt = Arc::get_mut(&mut runtime).unwrap();
         Arc::get_mut(&mut rt.codex_supervisor)
             .unwrap()
             .use_per_slot_fixture();
+        (dir, runtime)
+    }
+
+    pub(crate) async fn late_grant_on(
+        dir: &std::path::Path,
+        rt: &GatewaySlotCredRuntime,
+        id: &str,
+        owner: Option<&str>,
+        success: bool,
+    ) -> Value {
         let initial = if success { Some("fake-a") } else { owner };
         let vm = json!({"id":id,"platform":"openai","status":"running","schedulable":true,
             "codex":{"_token_version":1,"chatgpt_account_id":initial}});
         seed_codex_vm(rt, id, vm.clone());
         let request = refresh_grant(&vm);
-        step().await;
         let tokens = |account: Option<&str>| ParsedCodexTokens {
             account_id: account.map(str::to_owned),
             ..Default::default()
         };
         if !success {
-            rt.commit_codex_tokens(id, &tokens(Some("fake-a")), "codex-import", None)
-                .await
-                .unwrap();
-            step().await;
+            rt.commit_codex_tokens(
+                id,
+                &tokens(Some("fake-a")),
+                "codex-import",
+                TokenCommit::Replace,
+            )
+            .await
+            .unwrap();
         }
-        rt.commit_codex_tokens(id, &tokens(owner), "codex-edit", None)
+        rt.commit_codex_tokens(id, &tokens(owner), "codex-edit", TokenCommit::Replace)
             .await
             .unwrap();
         let store = Vm2Store::from_gateway(&rt.gateway_store);
         let pg = std::env::var_os("QUOTA_TEST_DATABASE_URL").is_some();
-        let before = read_codex_accounts(&dir, id);
-        step().await;
+        let before = read_codex_accounts(dir, id);
         if success {
             if pg {
                 let _ = store
@@ -3669,21 +3698,28 @@ pub(crate) mod tests {
                         id,
                         "oauth_revoked",
                         "2026-01-01T00:00:00.000Z",
-                        vm2_schedcfg::codex::chatgpt_id_key(owner).as_deref(),
+                        &refresh_grant(
+                            &json!({"codex":{"_token_version":2,"chatgpt_account_id":owner}}),
+                        ),
                     )
                     .await
                     .unwrap()
                     .into_parts();
             }
             let _ = rt
-                .commit_codex_tokens(id, &tokens(initial), "codex-refresh", Some(&request))
+                .commit_codex_tokens(
+                    id,
+                    &tokens(initial),
+                    "codex-refresh",
+                    TokenCommit::Refresh(&request),
+                )
                 .await;
         } else {
             rt.handle_shared_refresh_error(id, request, "reauth_required", 401, "fake revoked")
                 .await;
         }
         let mut after = to_serde(&JsValue::Object(rt.vm_store.read(id).unwrap().unwrap()));
-        let unchanged = before == read_codex_accounts(&dir, id);
+        let unchanged = before == read_codex_accounts(dir, id);
         let error = if pg {
             store
                 .codex_slot_runtime()
@@ -3694,7 +3730,6 @@ pub(crate) mod tests {
         } else {
             None
         };
-        std::fs::remove_dir_all(dir).unwrap();
         assert_eq!(after["codex"]["chatgpt_account_id"], json!(owner));
         assert_eq!(
             after["codex"]["_token_version"].as_f64(),

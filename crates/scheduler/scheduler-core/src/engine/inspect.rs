@@ -38,14 +38,16 @@ impl SchedulerEngine {
     pub fn codex_panel_samples(
         &self,
         key: &str,
-        account: &str,
+        grant: &scheduler_proto::CodexGrant,
     ) -> [crate::node_state::CodexPanelSample; 2] {
         use crate::node_state::CodexPanelSample;
         let Some(rt) = self.nodes.get(key) else {
             return Default::default();
         };
         let st = rt.inner.lock();
-        if st.quota_sample_account.as_deref() != Some(account) {
+        if st.codex_grant.as_ref() != Some(grant)
+            || st.quota_sample_account.as_ref() != Some(&grant.account_key)
+        {
             return Default::default();
         }
         let resets = [st.quota_reset_5h_at_ms, st.quota_reset_7d_at_ms];
@@ -86,7 +88,7 @@ impl SchedulerEngine {
     pub fn ack_codex_passive(
         &self,
         node_key: &str,
-        account: &str,
+        grant: &scheduler_proto::CodexGrant,
         gens: [u64; 5],
         applied: [bool; 5],
         rev: Option<u64>,
@@ -96,7 +98,7 @@ impl SchedulerEngine {
             return;
         };
         let mut st = rt.inner.lock();
-        if st.quota_sample_account.as_deref() != Some(account) {
+        if st.codex_grant.as_ref() != Some(grant) {
             return;
         }
         for (i, origin) in st.quota_reading_origin.iter_mut().enumerate() {

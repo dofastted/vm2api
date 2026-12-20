@@ -338,6 +338,7 @@ pub struct CodexRateLimitTap {
     framer: Option<Utf8SseFrameDecoder>,
     merged: CodexRateLimitSnapshot,
     on_update: FrameCallback,
+    order: Option<&'static parking_lot::Mutex<()>>,
     clock: Box<dyn Fn() -> u64 + Send + Sync>,
     degraded: Option<Arc<crate::codex_degraded::CodexDegradedCell>>,
 }
@@ -345,16 +346,19 @@ pub struct CodexRateLimitTap {
 impl CodexRateLimitTap {
     pub fn new(mut on_update: CodexRateLimitCallback) -> Self {
         Self::with_delta(
+            None,
             Box::new(scheduler_core::now_ms),
             Box::new(move |_, merged, _| on_update(merged)),
         )
     }
 
     pub(crate) fn with_delta(
+        order: Option<&'static parking_lot::Mutex<()>>,
         clock: Box<dyn Fn() -> u64 + Send + Sync>,
         on_update: FrameCallback,
     ) -> Self {
         Self {
+            order,
             clock,
             framer: Some(Utf8SseFrameDecoder::new(MAX_TAP_FRAME_BYTES)),
             merged: CodexRateLimitSnapshot::default(),
@@ -417,6 +421,8 @@ impl CodexRateLimitTap {
         };
         // A relative reset belongs to this frame, even when a later partial frame
         // carries the window forward. Freeze it before building either view.
+        // The sample clock and the synchronous observer must see the same slot order.
+        let _order = self.order.map(|order| order.lock());
         let now_ms = (self.clock)();
         for window in [&mut snapshot.primary, &mut snapshot.secondary]
             .into_iter()
@@ -436,12 +442,33 @@ impl CodexRateLimitTap {
         // Only the fields in this frame were sampled now. A partial window recovers its
         // identity (the length) from the turn, never an earlier utilization or reset: those
         // keep their own sample time in the merged reading (#4680 review P1-1).
-        for (frame, merged) in [
-            (&mut delta.primary, self.merged.primary),
-            (&mut delta.secondary, self.merged.secondary),
+        let primary = self.merged.primary.and_then(|w| w.window_minutes);
+        let secondary = self.merged.secondary.and_then(|w| w.window_minutes);
+        for (frame, merged, sibling, fallback) in [
+            (
+                &mut delta.primary,
+                &mut self.merged.primary,
+                secondary,
+                10080,
+            ),
+            (
+                &mut delta.secondary,
+                &mut self.merged.secondary,
+                primary,
+                300,
+            ),
         ] {
-            if let Some(w) = frame.as_mut() {
-                w.window_minutes = w.window_minutes.or(merged.and_then(|m| m.window_minutes));
+            if let (Some(w), Some(held)) = (frame, merged) {
+                // Freeze the inferred role too. A later partial frame may omit its sibling.
+                use scheduler_proto::codex_quota::QuotaField;
+                held.window_minutes.get_or_insert_with(|| {
+                    match sibling.and_then(QuotaField::window_from_minutes) {
+                        Some(QuotaField::Window5h) => 10080,
+                        Some(QuotaField::Window7d) => 300,
+                        _ => fallback,
+                    }
+                });
+                w.window_minutes = held.window_minutes;
             }
         }
         (self.on_update)(&delta.to_headers(), &self.merged.to_headers(), now_ms);
@@ -711,8 +738,15 @@ mod tests {
             "only the rejected 7d window's reset becomes resets_at_ms"
         );
 
-        let ev = extract_codex_runtime_persist_event("vm-1", StatusCode::OK, &headers, None, 5_000)
-            .expect("persist event");
+        let ev = extract_codex_runtime_persist_event(
+            &scheduler_proto::CodexGrant::default(),
+            "vm-1",
+            StatusCode::OK,
+            &headers,
+            None,
+            5_000,
+        )
+        .expect("persist event");
         assert_eq!(ev.used_5h_pct, Some(30.0));
         assert_eq!(ev.used_7d_pct, Some(100.0));
         assert!(ev.critical, "a full window is a critical transition");
@@ -725,8 +759,15 @@ mod tests {
         let credits = parse_codex_rate_limit_frame(None, CODEX_RS_FRAME)
             .unwrap()
             .to_headers();
-        let ev = extract_codex_runtime_persist_event("vm-1", StatusCode::OK, &credits, None, 5_000)
-            .unwrap();
+        let ev = extract_codex_runtime_persist_event(
+            &scheduler_proto::CodexGrant::default(),
+            "vm-1",
+            StatusCode::OK,
+            &credits,
+            None,
+            5_000,
+        )
+        .unwrap();
         let c = ev.credits.unwrap();
         assert!(c.has_credits && !c.unlimited);
         assert_eq!(c.balance.as_deref(), Some("123"));
