@@ -1375,6 +1375,8 @@ export type DailySessionGateConfig = {
   enabled: boolean
   reset_timezone: string
   tier_limits: Record<DailySessionTierKey, number>
+  /** New sessions per rolling 60 minutes per tier (0 = unlimited). */
+  hourly_tier_limits: Record<DailySessionTierKey, number>
 }
 
 export type VmDailySessionsView = {
@@ -1391,6 +1393,14 @@ export type VmDailySessionsView = {
   reset_at_ms: number
   tier_key: DailySessionTierKey
   source: 'override' | 'tier' | 'disabled' | 'unsupported'
+  /** Rolling 60-minute gate (Claude only; absent on older servers). */
+  hourly_active?: boolean
+  hourly_used?: number
+  hourly_limit?: number
+  hourly_remaining?: number | null
+  hourly_blocked?: boolean
+  /** When the oldest session in the window ages out; set only while blocked. */
+  hourly_release_at_ms?: number | null
 }
 
 export type VmQuotaView = {

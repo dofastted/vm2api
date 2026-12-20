@@ -782,6 +782,7 @@ async fn anthropic_native_gates_quota_override_fable_weekly_split_large_cold_all
         enabled: true,
         reset_timezone: CompactString::const_new("UTC"),
         tier_limits,
+        ..Default::default()
     };
 
     eng.bootstrap(BootstrapRequest {

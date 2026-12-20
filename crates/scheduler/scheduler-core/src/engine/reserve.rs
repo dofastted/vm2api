@@ -1,7 +1,7 @@
 use super::{InflightCasGuard, SchedulerEngine, SelectionProbeBudget};
 use crate::account_cap::AccountConcurrency;
 use crate::admission::{self, AdmittedCandidate};
-use crate::daily_gate::DailySessionLedger;
+use crate::daily_gate::{DailySessionLedger, SessionGateLimits};
 use crate::node_state::NodeRuntimeState;
 use crate::pool_queue::ReservedSlot;
 use crate::snapshot::IndexedSnapshot;
@@ -453,14 +453,21 @@ impl SchedulerEngine {
             }
 
             let daily_limit = if node.node_type == NodeType::CodexVm {
-                snap.raw.codex_quota.daily_session_limit
+                SessionGateLimits::daily_only(snap.raw.codex_quota.daily_session_limit)
             } else {
-                DailySessionLedger::resolve_limit(
-                    snap.raw.anthropic_quota.as_ref(),
-                    node,
-                    effective_plan_tier.as_deref(),
-                    effective_override.as_ref(),
-                )
+                SessionGateLimits {
+                    daily: DailySessionLedger::resolve_limit(
+                        snap.raw.anthropic_quota.as_ref(),
+                        node,
+                        effective_plan_tier.as_deref(),
+                        effective_override.as_ref(),
+                    ),
+                    hourly: DailySessionLedger::resolve_hourly_limit(
+                        snap.raw.anthropic_quota.as_ref(),
+                        node,
+                        effective_plan_tier.as_deref(),
+                    ),
+                }
             };
             let node_daily_used = st.daily_sessions_used;
 
@@ -523,7 +530,7 @@ impl SchedulerEngine {
         // 2. Atomic daily session creation gate check/reservation (outside `NodeMutable` lock!)
         let (daily_limit, node_daily_used) = daily_check_info;
         let mut reserved_daily_account: Option<CompactString> = None;
-        if daily_limit > 0 {
+        if !daily_limit.is_off() {
             let tz = snap
                 .raw
                 .anthropic_quota
@@ -543,7 +550,7 @@ impl SchedulerEngine {
                 &req.session_id,
             );
             let ok = if dry_run || !DailySessionLedger::countable(node.node_type, req) {
-                self.daily_ledger.is_available(
+                self.daily_ledger.is_available_gated(
                     &acc_key,
                     daily_limit,
                     node_daily_used,
@@ -553,7 +560,7 @@ impl SchedulerEngine {
                     now,
                 )
             } else {
-                let res = self.daily_ledger.try_reserve(
+                let res = self.daily_ledger.try_reserve_gated(
                     &acc_key,
                     daily_limit,
                     node_daily_used,

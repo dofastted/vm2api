@@ -6,7 +6,9 @@
 //! from actual scheduling behavior.
 
 use crate::account_cap::AccountConcurrency;
-use crate::daily_gate::{DailySessionLedger, next_day_reset_ms, timezone_offset_minutes};
+use crate::daily_gate::{
+    DailySessionLedger, SessionGateLimits, next_day_reset_ms, timezone_offset_minutes,
+};
 use crate::node_state::{
     BAN_PROBE_MIN_INTERVAL_MS, COLD_INSPECT_FLAGS, FLAG_HOST_MEM_PRESSURE, FLAG_INACTIVE_HOURS,
     FLAG_NEW_SESSIONS_BLOCKED, FLAG_SINK_RATE_LIMIT, HARD_UNAVAIL_FLAGS, NodeMetricsSnapshot,
@@ -762,7 +764,7 @@ pub(crate) fn is_quota_near_limit_for_cooldown(
 
 #[allow(clippy::too_many_arguments)]
 fn evaluate_daily_gate(
-    daily_limit: u32,
+    limits: SessionGateLimits,
     tz: &str,
     node: &BackendNodeConfig,
     st: Option<&NodeMutable>,
@@ -772,19 +774,38 @@ fn evaluate_daily_gate(
     now_ms: u64,
     out: &mut NodeClassification,
 ) {
-    if daily_limit > 0 {
+    if !limits.is_off() {
         let acc_key = DailySessionLedger::account_key(node);
         let node_used = st.map(|s| s.daily_sessions_used).unwrap_or(0);
+        let daily_full = || {
+            limits.daily > 0
+                && daily_ledger
+                    .map(|l| l.effective_used(&acc_key, node_used, tz, now_ms))
+                    .unwrap_or(node_used)
+                    >= limits.daily
+        };
+        // Daily exhaustion lasts until the day rolls over; an hourly-only block lifts when
+        // the oldest session in the rolling hour ages out.
+        let blocked_until = |daily_full: bool| {
+            if daily_full {
+                next_day_reset_ms(now_ms, tz)
+            } else {
+                daily_ledger
+                    .map(|l| l.next_hourly_release_ms(&acc_key, now_ms))
+                    .unwrap_or(now_ms + 60_000)
+            }
+        };
         match req_opt {
             None => {
-                let used = daily_ledger
-                    .map(|l| l.effective_used(&acc_key, node_used, tz, now_ms))
-                    .unwrap_or(node_used);
-                if used >= daily_limit {
+                let d_full = daily_full();
+                let h_full = limits.hourly > 0
+                    && daily_ledger
+                        .is_some_and(|l| l.hourly_used(&acc_key, now_ms) >= limits.hourly);
+                if d_full || h_full {
                     out.push_restrict(RestrictReason::NewSessionsBlocked);
                     out.restricted_band = out.restricted_band.max(2);
                     out.dispatchable_now = false;
-                    out.note_until(next_day_reset_ms(now_ms, tz), now_ms);
+                    out.note_until(blocked_until(d_full), now_ms);
                 }
             }
             Some(req) => {
@@ -796,9 +817,9 @@ fn evaluate_daily_gate(
                     || (node.node_type == NodeType::CodexVm && req.is_ephemeral_probe);
                 let ok = daily_ledger
                     .map(|l| {
-                        l.is_available(
+                        l.is_available_gated(
                             &acc_key,
-                            daily_limit,
+                            limits,
                             node_used,
                             Some(&DailySessionLedger::session_key(
                                 node.node_type,
@@ -810,15 +831,23 @@ fn evaluate_daily_gate(
                             now_ms,
                         )
                     })
-                    .unwrap_or(exempt || node_used < daily_limit);
+                    .unwrap_or(exempt || limits.daily == 0 || node_used < limits.daily);
                 if !ok {
+                    let d_full = daily_full();
                     out.push_restrict(RestrictReason::NewSessionsBlocked);
                     out.restricted_band = out.restricted_band.max(2);
                     out.dispatchable_now = false;
-                    out.note_until(next_day_reset_ms(now_ms, tz), now_ms);
+                    out.note_until(blocked_until(d_full), now_ms);
                     if out.exclude_reason.is_none() {
                         out.exclude_reason = Some(ExcludeReason::NewSessionBlocked);
-                        out.exclude_detail = Some("daily_session_limit".to_owned());
+                        out.exclude_detail = Some(
+                            if d_full {
+                                "daily_session_limit"
+                            } else {
+                                "hourly_session_limit"
+                            }
+                            .to_owned(),
+                        );
                     }
                 }
             }
@@ -944,12 +973,15 @@ fn evaluate_anthropic_gates(
     }
 
     // 2. Daily session creation gate (node-level restriction for `/live` + request-level check for Stage 0)
-    let daily_limit = DailySessionLedger::resolve_limit(
-        Some(policy),
-        node,
-        effective_plan_tier,
-        effective_override,
-    );
+    let daily_limit = SessionGateLimits {
+        daily: DailySessionLedger::resolve_limit(
+            Some(policy),
+            node,
+            effective_plan_tier,
+            effective_override,
+        ),
+        hourly: DailySessionLedger::resolve_hourly_limit(Some(policy), node, effective_plan_tier),
+    };
     evaluate_daily_gate(
         daily_limit,
         policy.quota.daily_session_gate.reset_timezone.as_str(),
@@ -1703,7 +1735,7 @@ pub fn classify_node_with_state(
             .map(|q| q.quota.daily_session_gate.reset_timezone.as_str())
             .unwrap_or("UTC");
         evaluate_daily_gate(
-            snap.raw.codex_quota.daily_session_limit,
+            SessionGateLimits::daily_only(snap.raw.codex_quota.daily_session_limit),
             tz,
             node,
             st_opt,

@@ -1057,7 +1057,14 @@ pub fn quota(body: &Value, current_quota: Js<'_>) -> VResult {
             return Err(bad(code, "quota.daily_session_gate 必须是对象"));
         };
         for k in keys(g) {
-            if !["enabled", "reset_timezone", "tier_limits"].contains(&k.as_str()) {
+            if ![
+                "enabled",
+                "reset_timezone",
+                "tier_limits",
+                "hourly_tier_limits",
+            ]
+            .contains(&k.as_str())
+            {
                 return Err(bad(code, format!("quota.daily_session_gate.{k} 不受支持")));
             }
         }
@@ -1073,22 +1080,28 @@ pub fn quota(body: &Value, current_quota: Js<'_>) -> VResult {
                 ));
             }
         }
-        if g.contains_key("tier_limits") {
-            let Some(t) = plain_object(g.get("tier_limits")) else {
-                return Err(bad(code, "quota.daily_session_gate.tier_limits 必须是对象"));
+        for field in ["tier_limits", "hourly_tier_limits"] {
+            if !g.contains_key(field) {
+                continue;
+            }
+            let Some(t) = plain_object(g.get(field)) else {
+                return Err(bad(
+                    code,
+                    format!("quota.daily_session_gate.{field} 必须是对象"),
+                ));
             };
             for k in keys(t) {
                 if !DAILY_TIERS.contains(&k.as_str()) {
                     return Err(bad(
                         code,
-                        format!("quota.daily_session_gate.tier_limits.{k} 不是有效的等级"),
+                        format!("quota.daily_session_gate.{field}.{k} 不是有效的等级"),
                     ));
                 }
                 if !matches!(int_of(t.get(&k)), Some(n) if (0.0..=100_000.0).contains(&n)) {
                     return Err(bad(
                         code,
                         format!(
-                            "quota.daily_session_gate.tier_limits.{k} 必须是 0 到 100000 之间的整数"
+                            "quota.daily_session_gate.{field}.{k} 必须是 0 到 100000 之间的整数"
                         ),
                     ));
                 }

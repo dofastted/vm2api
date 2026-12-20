@@ -1043,6 +1043,57 @@ pub fn build_daily_session_view(
     }))
 }
 
+/// Add the rolling-hour gate (`hourly_*` fields) to a `daily_sessions` view. Claude only; the
+/// hourly limit always comes from the tier table (per-VM overrides cover the daily limit only).
+pub fn attach_hourly_session_view(
+    view: &mut Value,
+    vm: &Value,
+    routing: &Value,
+    hourly_used: u32,
+    release_at_ms: u64,
+) {
+    if super::summary::is_codex_vm_val(vm) || !is_anthropic_session_vm(vm) {
+        return;
+    }
+    let gate_cfg = path(Some(routing), &["quota", "daily_session_gate"]);
+    let enabled = at(gate_cfg, "enabled") == Some(&Value::Bool(true));
+    let limit = if enabled {
+        at(gate_cfg, "hourly_tier_limits")
+            .and_then(|m| m.get(resolve_anthropic_session_tier(vm)))
+            .and_then(Value::as_f64)
+            .filter(|f| f.fract() == 0.0 && (0.0..=100_000.0).contains(f))
+            .unwrap_or(0.0)
+    } else {
+        0.0
+    };
+    let Some(obj) = view.as_object_mut() else {
+        return;
+    };
+    let limit_u = limit as u32;
+    let active = limit_u > 0;
+    let hourly_blocked = active && hourly_used >= limit_u;
+    obj.insert("hourly_active".into(), Value::Bool(active));
+    obj.insert("hourly_used".into(), num(hourly_used as f64));
+    obj.insert("hourly_limit".into(), num(limit));
+    obj.insert(
+        "hourly_remaining".into(),
+        if active {
+            num(limit_u.saturating_sub(hourly_used) as f64)
+        } else {
+            Value::Null
+        },
+    );
+    obj.insert("hourly_blocked".into(), Value::Bool(hourly_blocked));
+    obj.insert(
+        "hourly_release_at_ms".into(),
+        if hourly_blocked {
+            num(release_at_ms as f64)
+        } else {
+            Value::Null
+        },
+    );
+}
+
 fn daily_sessions_fallback(vm: &Value, gate_cfg: Option<&Value>, now: f64) -> Value {
     let routing = match gate_cfg {
         Some(cfg) => json!({ "quota": { "daily_session_gate": cfg } }),
@@ -2680,6 +2731,23 @@ pub fn enrich_vm_with(
         .unwrap_or_default();
     let kernel_limited = reasons.iter().any(|r| r == "kernel_busy");
     let rr0 = reasons.first().cloned();
+    // The scheduler reports every new-session gate as the generic `new_sessions_blocked`; the
+    // local triad knows which one (daily / hourly session limit), so its text wins there.
+    let triad_text = || {
+        triad
+            .get("restriction_text")
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
+    let triad_names_session_gate = matches!(
+        triad.get("restriction_reason").and_then(Value::as_str),
+        Some("daily_session_limit" | "hourly_session_limit")
+    );
+    let restriction_text = match rr0.as_ref().and_then(Value::as_str) {
+        Some("new_sessions_blocked") if triad_names_session_gate => triad_text(),
+        Some(live_reason) => json!(restriction_text_for(live_reason)),
+        None => triad_text(),
+    };
     o.set(
         "unavailable_transient",
         two.get("unavailable_transient") == Some(&Value::Bool(true)),
@@ -2700,24 +2768,9 @@ pub fn enrich_vm_with(
         // `two.restrict_reasons` already name the real cause. Fall back to the triad
         // only when the live side has nothing to say.
         "restriction_text",
-        match rr0.as_ref() {
-            Some(live_reason) => json!(restriction_text_for(live_reason.as_str().unwrap_or(""))),
-            None => triad
-                .get("restriction_text")
-                .cloned()
-                .unwrap_or(Value::Null),
-        },
+        restriction_text.clone(),
     )
-    .set(
-        "restriction_label",
-        match rr0.as_ref() {
-            Some(live_reason) => json!(restriction_text_for(live_reason.as_str().unwrap_or(""))),
-            None => triad
-                .get("restriction_text")
-                .cloned()
-                .unwrap_or(Value::Null),
-        },
-    )
+    .set("restriction_label", restriction_text)
     .set(
         // `kernel_busy` covers both hard busy and a kernel with no free processes.
         // A resident session can still reuse its own process in the latter case.

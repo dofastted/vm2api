@@ -35,6 +35,7 @@ import {
 import {
   DAILY_SESSION_LIMIT_MAX,
   DAILY_SESSION_STEPS,
+  HOURLY_SESSION_STEPS,
   DAILY_SESSION_TIER_META,
   type Obj,
   dailySessionGateError,
@@ -102,6 +103,7 @@ function cloneQuotaDraft(source: Obj): Obj {
           ? rawGate.reset_timezone
           : normalized.reset_timezone,
       tier_limits: { ...normalized.tier_limits },
+      hourly_tier_limits: { ...normalized.hourly_tier_limits },
     },
   }
 }
@@ -543,6 +545,7 @@ function ClaudeDailySessionGate({
       enabled,
       reset_timezone: tzValue,
       tier_limits: { ...normalized.tier_limits },
+      hourly_tier_limits: { ...normalized.hourly_tier_limits },
       ...patch,
     })
 
@@ -550,6 +553,14 @@ function ClaudeDailySessionGate({
     patchGate({
       tier_limits: {
         ...normalized.tier_limits,
+        [key]: Math.min(DAILY_SESSION_LIMIT_MAX, Math.max(0, Math.round(next))),
+      },
+    })
+
+  const setHourlyLimit = (key: DailySessionTierKey, next: number) =>
+    patchGate({
+      hourly_tier_limits: {
+        ...normalized.hourly_tier_limits,
         [key]: Math.min(DAILY_SESSION_LIMIT_MAX, Math.max(0, Math.round(next))),
       },
     })
@@ -562,8 +573,9 @@ function ClaudeDailySessionGate({
             启用每日新会话闸门
           </Label>
           <p className='text-xs leading-5 text-muted-foreground'>
-            按自然日限制单个 Anthropic / Claude 账号新建主会话的总数。达到上限后
-            仅拦截新会话落入该账号（子代理的新会话同样计入），既有会话的续接继续放行，跨日自动恢复。
+            按自然日（可再叠加滚动 1 小时）限制单个 Anthropic / Claude
+            账号新建主会话的数量。任一上限触顶后仅拦截新会话落入该账号（子代理的新会话同样计入），既有会话的续接继续放行；日上限跨日恢复，小时上限在最早一个会话满
+            60 分钟后逐个释放。
           </p>
         </div>
         <Switch
@@ -615,21 +627,25 @@ function ClaudeDailySessionGate({
         }
       >
         <div className='border-b px-3 py-2.5'>
-          <div className='text-sm font-medium'>按账号等级配置每日上限</div>
+          <div className='text-sm font-medium'>
+            按账号等级配置每日 / 每小时上限
+          </div>
           <p className='text-xs leading-5 text-muted-foreground'>
-            0 表示该等级不限（不会回落到「默认」）；单实例可在 VM
-            调度弹窗单独覆盖。
+            0 表示该等级不限（不会回落到「默认」）；每小时按滚动 60
+            分钟计数，两个上限同时生效。单实例可在 VM
+            调度弹窗单独覆盖每日上限。
             {!enabled ? ' 当前总开关未启用，可先预设各等级上限再开启。' : ''}
           </p>
         </div>
         <div className='divide-y'>
           {DAILY_SESSION_TIER_META.map((item) => {
             const value = normalized.tier_limits[item.key]
+            const hourly = normalized.hourly_tier_limits[item.key]
             return (
               <div key={item.key} className='space-y-2 px-3 py-3'>
                 <StepperSetting
                   id={`claude-daily-session-${item.key}`}
-                  label={item.label}
+                  label={`${item.label} · 每日`}
                   desc={item.hint}
                   value={value}
                   min={0}
@@ -643,6 +659,23 @@ function ClaudeDailySessionGate({
                   value={value}
                   options={withCurrent(DAILY_SESSION_STEPS, value)}
                   onChange={(next) => setTierLimit(item.key, next)}
+                />
+                <StepperSetting
+                  id={`claude-hourly-session-${item.key}`}
+                  label={`${item.label} · 每小时`}
+                  desc='滚动 60 分钟内新建会话数'
+                  value={hourly}
+                  min={0}
+                  max={DAILY_SESSION_LIMIT_MAX}
+                  unit='个'
+                  fallback={0}
+                  onChange={(next) => setHourlyLimit(item.key, next)}
+                />
+                <ChipGroup
+                  label={`${item.label}每小时新会话常用值`}
+                  value={hourly}
+                  options={withCurrent(HOURLY_SESSION_STEPS, hourly)}
+                  onChange={(next) => setHourlyLimit(item.key, next)}
                 />
               </div>
             )
