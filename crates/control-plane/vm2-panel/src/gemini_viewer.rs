@@ -22,7 +22,7 @@ use crate::usage::Query;
 use axum::Extension;
 use axum::body::Body;
 use axum::extract::{Path, State};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodRouter, get};
 use http::StatusCode;
 use parking_lot::Mutex;
@@ -1152,9 +1152,13 @@ async fn gv_bindings_get(State(state): State<PanelState>) -> Response {
 }
 
 async fn gv_bindings_put(State(state): State<PanelState>, body: Body) -> Response {
-    let parsed = read_json_body(body, 64 * 1024).await.ok();
-    let inner = parsed.as_ref().and_then(|b| b.get("bindings").or(Some(b)));
-    let next = normalize_bindings(inner);
+    // Node's `.catch(() => null)` turned an unreadable body (413 / 400) into an empty table and
+    // saved it; an unreadable body must fail without writing. `{}` is still an explicit clear.
+    let parsed = match read_json_body(body, 64 * 1024).await {
+        Ok(v) => v,
+        Err(e) => return e.into_response(),
+    };
+    let next = normalize_bindings(parsed.get("bindings").or(Some(&parsed)));
     let val = serde_json::to_value(&next).unwrap_or_else(|_| json!({}));
     let now_iso = iso_from_ms(state.now());
     if let Err(e) = state
@@ -1694,5 +1698,70 @@ mod tests {
         assert!(item.get("estimate_5h").is_none());
         assert!(item.get("actual_cost").is_none());
         assert_eq!(out["data"]["viewer_usage"]["keys"], 1);
+    }
+
+    #[tokio::test]
+    async fn r26_gv_bindings_put_rejects_unreadable_bodies_without_writing() {
+        use crate::config::PanelConfig;
+        use crate::state::PanelStateBuilder;
+        use crate::store::{MemorySessions, MemorySettings, MemoryUsers};
+        use axum::body::to_bytes;
+        use std::sync::Arc;
+
+        let settings = Arc::new(MemorySettings::new());
+        let seeded = r#"{"alice":["key_alice"],"bob":["key_bob"]}"#;
+        settings.put_raw(GEMINI_VIEWER_BINDINGS_KEY, seeded);
+        let state = PanelStateBuilder::new(
+            PanelConfig::default(),
+            settings.clone(),
+            Arc::new(MemoryUsers::new()),
+            Arc::new(MemorySessions::new()),
+        )
+        .build();
+        let before = settings.snapshot();
+
+        // A valid bindings table just over the 64 KiB read limit (the R2 repro: 1,300 users).
+        let users: Map<String, Value> = (0..1300)
+            .map(|i| {
+                (
+                    format!("customer-{i:04}@example.com"),
+                    json!([format!("key_{i:06}_abcdefgh")]),
+                )
+            })
+            .collect();
+        let oversized = serde_json::to_string(&json!({ "bindings": users })).unwrap();
+        assert!(oversized.len() > 64 * 1024, "{}", oversized.len());
+
+        for (raw, status, code) in [
+            (oversized, StatusCode::PAYLOAD_TOO_LARGE, "body_too_large"),
+            (
+                r#"{"bindings":"#.to_owned(),
+                StatusCode::BAD_REQUEST,
+                "invalid_json",
+            ),
+        ] {
+            let res = gv_bindings_put(State(state.clone()), Body::from(raw)).await;
+            assert_eq!(res.status(), status);
+            let body: Value =
+                serde_json::from_slice(&to_bytes(res.into_body(), usize::MAX).await.unwrap())
+                    .unwrap();
+            assert_eq!(body["error"]["code"], code);
+            assert_eq!(
+                settings.snapshot(),
+                before,
+                "{code} must not write the table"
+            );
+        }
+
+        // A readable empty object is an explicit clear, as in Node.
+        let res = gv_bindings_put(State(state.clone()), Body::from(r#"{"bindings":{}}"#)).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            settings
+                .snapshot()
+                .get(GEMINI_VIEWER_BINDINGS_KEY)
+                .map(String::as_str),
+            Some("{}")
+        );
     }
 }
