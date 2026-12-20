@@ -367,6 +367,36 @@ async fn link_only_and_alias_collision() {
                 if hot != restored {
                     failures.push((codex, case, limit, hot, restored));
                 }
+                if alias && limit == 0 {
+                    // A previous binary only wrote sticky rows. Its PG scan can
+                    // return the explicit ID either before or after the alias.
+                    let mut rows = m
+                        .store
+                        .load_active_sticky_bindings(m.clock.current_ms())
+                        .await
+                        .unwrap();
+                    for _ in 0..2 {
+                        let previous = engine(&m.topology, &m.clock);
+                        previous.hydrate_persisted_state(&rows, &[], &[]);
+                        let probe = turn(req("previous"), G, Some(C), true);
+                        assert_eq!(observe(&previous, probe).await.1, 503);
+                        rows.reverse();
+                    }
+                    assert_eq!(
+                        m.hot
+                            .delete_sticky(&StickyQuery {
+                                session_id: Some(C.into()),
+                                ..Default::default()
+                            })
+                            .deleted,
+                        1
+                    );
+                    let cold = m.restore().await;
+                    for side in [&m.hot, &cold] {
+                        let probe = turn(req("after-delete"), G, Some(C), true);
+                        assert_eq!(observe(side, probe).await.1, 503);
+                    }
+                }
                 m.pg.cleanup().await;
             }
         }

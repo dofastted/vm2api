@@ -366,7 +366,9 @@ impl SchedulerEngine {
             if !key.api_key_id.is_empty() {
                 self.retire_generation(key, stick.generation);
             }
-            self.session_links.remove(key);
+            // A different, derived session may now own this ID as its alias.
+            self.session_links
+                .remove_if(key, |_, link| link.path.session_id == key.session_id);
             if let Some(raw) = &stick.raw_session_id {
                 let alias = ScopedSessionKey {
                     session_id: raw.clone(),

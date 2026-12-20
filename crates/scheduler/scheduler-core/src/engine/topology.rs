@@ -744,7 +744,19 @@ impl SchedulerEngine {
         let config = self.config.load();
         let (evict_nodes, mut evict_members) = compute_snapshot_evictions(previous, &config);
         let mut sticky_loaded = 0usize;
-        for binding in bindings {
+        // Several scheduling keys can publish the same raw ID. Replay older
+        // snapshots in activity order, including pre-link-table upgrades. A
+        // derived alias wins an otherwise indistinguishable legacy tie.
+        let mut chronological: Vec<_> = bindings.iter().collect();
+        chronological.sort_by_key(|row| {
+            (
+                row.last_seen_ms,
+                row.bound_at_ms,
+                row.generation,
+                row.raw_session_id.is_some(),
+            )
+        });
+        for binding in chronological {
             if binding.expires_at_ms < now {
                 continue;
             }
