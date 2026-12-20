@@ -55,6 +55,13 @@ import { PageHeader } from '@/components/page-header'
 import { CardGridSkeleton, SectionSkeleton } from '@/components/page-skeletons'
 import { QueryGate } from '@/components/query-gate'
 import {
+  DEGRADATION_EN,
+  DEGRADATION_LABEL,
+  DEGRADATION_TONE,
+  RESTRICTED_CLEARED_TEXT,
+  degradationKey,
+} from '@/features/vm/openai-degradation-state'
+import {
   pluginDetailQueryOptions,
   pluginsListQueryOptions,
   recoverPluginSlot,
@@ -87,33 +94,42 @@ function PluginsPageSkeleton() {
 }
 
 function DegradationStatusPill({ slot }: { slot: PluginSlotState }) {
-  if (slot.status === 'degraded') {
-    return (
-      <span
-        data-slot-degradation='degraded'
-        className='inline-flex items-center gap-1 rounded-full border border-[color:color-mix(in_oklch,var(--status-bad)_35%,transparent)] bg-[color:var(--status-bad-bg)] px-2 py-0.5 font-mono text-xs font-semibold text-[color:var(--status-bad)]'
-      >
-        degraded
-      </span>
-    )
-  }
-  if (slot.status === 'normal') {
-    return (
-      <span
-        data-slot-degradation='normal'
-        className='inline-flex items-center gap-1 rounded-full border border-[color:color-mix(in_oklch,var(--status-ok)_35%,transparent)] bg-[color:var(--status-ok-bg)] px-2 py-0.5 font-mono text-xs font-semibold text-[color:var(--status-ok)]'
-      >
-        normal
-      </span>
-    )
-  }
+  const key = slotGroup(slot)
   return (
     <span
-      data-slot-degradation='unknown'
-      className='inline-flex items-center rounded-full border border-border/70 bg-muted/60 px-2 py-0.5 font-mono text-xs text-muted-foreground'
+      data-slot-degradation={key}
+      title={`${DEGRADATION_EN[key]}${key === 'restricted' ? `（最近探测：${DEGRADATION_EN[degradationKey({ status: slot.status })]}）` : ''}`}
+      className={cn(
+        'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs font-semibold whitespace-nowrap',
+        DEGRADATION_TONE[key]
+      )}
     >
-      未探测
+      {DEGRADATION_LABEL[key]}
     </span>
+  )
+}
+
+function ImageKeyTag() {
+  return (
+    <span
+      data-slot-image-key='true'
+      title='受限期间常规密钥不调度，生图专属密钥仍可调用该账号'
+      className='inline-flex items-center gap-1 rounded-full border border-sky-500/40 bg-sky-500/10 px-2 py-0.5 text-[11px] font-medium whitespace-nowrap text-sky-800 dark:text-sky-300'
+    >
+      <ImageIcon className='size-3' aria-hidden='true' />
+      生图可用
+    </span>
+  )
+}
+
+function SlotStatusTags({ slot }: { slot: PluginSlotState }) {
+  return (
+    <div className='flex flex-wrap items-center gap-1'>
+      <DegradationStatusPill slot={slot} />
+      {slot.restricted && slot.image_key_available === true ? (
+        <ImageKeyTag />
+      ) : null}
+    </div>
   )
 }
 
@@ -196,17 +212,20 @@ function configToDraft(cfg: OpenAiDegradedConfig): ConfigDraft {
   }
 }
 
-/** 降智信号 x/阈值 + 进度条；到阈值即受限。 */
+/** 降智信号 x/阈值 + 进度条；到阈值即受限。受限且计数清零时写明在等定时探针。 */
 function SignalProgress({
   count,
   threshold,
+  restricted = false,
 }: {
   count: number
   threshold: number
+  restricted?: boolean
 }) {
   const max = Math.max(1, threshold)
   const shown = Math.min(count, max)
   const hot = count > 0
+  const cleared = restricted && count === 0
   return (
     <div
       className='flex min-w-[88px] flex-col gap-1'
@@ -214,10 +233,12 @@ function SignalProgress({
     >
       <span
         className={cn(
-          'font-mono text-xs tabular-nums',
+          'font-mono text-xs whitespace-nowrap tabular-nums',
           hot
             ? 'font-semibold text-[color:var(--status-bad)]'
-            : 'text-muted-foreground'
+            : cleared
+              ? 'font-semibold text-amber-800 dark:text-amber-300'
+              : 'text-muted-foreground'
         )}
       >
         降智信号 {count}/{max}
@@ -230,6 +251,136 @@ function SignalProgress({
           hot ? 'bg-[color:var(--status-bad)]' : 'bg-muted-foreground/40'
         }
       />
+      {cleared ? (
+        <span
+          data-slot='restricted-cleared'
+          className='max-w-[180px] text-[11px] leading-snug text-amber-800 dark:text-amber-300'
+        >
+          {RESTRICTED_CLEARED_TEXT}
+        </span>
+      ) : null}
+    </div>
+  )
+}
+
+function slotWeightLabel(slot: PluginSlotState): string {
+  return slot.schedule_level != null ? `L${slot.schedule_level}` : 'auto'
+}
+
+function SlotIdentity({ slot }: { slot: PluginSlotState }) {
+  return (
+    <div className='flex min-w-0 flex-col'>
+      <Link
+        to='/vm/$id'
+        params={{ id: slot.vm_id }}
+        className='rounded-xs font-mono text-xs font-medium text-primary outline-none hover:underline focus-visible:ring-2 focus-visible:ring-ring'
+      >
+        {slot.vm_id}
+        {slot.vm_name && slot.vm_name !== slot.vm_id
+          ? ` (${slot.vm_name})`
+          : ''}
+      </Link>
+      <span className='truncate text-[11px] text-muted-foreground'>
+        {slot.email || '-'} ·{' '}
+        {slot.vm_status === 'running' ? '运行' : slot.vm_status}
+      </span>
+    </div>
+  )
+}
+
+function SlotProbeDetail({ slot }: { slot: PluginSlotState }) {
+  return (
+    <div className='space-y-1 text-xs'>
+      <div className='flex flex-wrap items-center gap-1'>
+        {detectionSourceLabel(slot.detection_source) ? (
+          <Badge variant='outline' className='h-4 px-1.5 text-[10px]'>
+            {detectionSourceLabel(slot.detection_source)}
+          </Badge>
+        ) : null}
+        {formatSignalChips(slot).map((chip) => (
+          <span
+            key={chip}
+            className='rounded bg-muted px-1 py-0.5 font-mono text-[10px] text-muted-foreground'
+          >
+            {chip}
+          </span>
+        ))}
+      </div>
+      <div
+        className='truncate font-mono'
+        title={slot.last_probe_detail || undefined}
+      >
+        {slot.last_probe_detail || '-'}
+      </div>
+      {slot.last_error ? (
+        <div
+          className='truncate font-mono text-[11px] text-[color:var(--status-warn)]'
+          title={slot.last_error}
+        >
+          错误: {slot.last_error}
+        </div>
+      ) : null}
+    </div>
+  )
+}
+
+/** 行内操作：表格（xl+）紧凑 32px；窄屏卡片 44px 触控高度。 */
+function SlotActions({
+  slot,
+  size,
+  isBusy,
+  probingVmId,
+  recoveringVmId,
+  onProbe,
+  onRecover,
+}: {
+  slot: PluginSlotState
+  size: 'compact' | 'touch'
+  isBusy: boolean
+  probingVmId: string | null
+  recoveringVmId: string | null
+  onProbe: (vmId: string) => void
+  onRecover: (vmId: string) => void
+}) {
+  const btn = size === 'touch' ? 'h-11 px-3 text-sm' : 'h-8 px-2 text-xs'
+  const canRecover =
+    slot.restricted ||
+    slot.status === 'degraded' ||
+    slot.consecutive_degraded > 0
+  return (
+    <div
+      className={cn(
+        'flex flex-wrap gap-1.5',
+        size === 'touch' && '[&>button]:flex-1'
+      )}
+      data-slot='slot-actions'
+    >
+      <Button
+        size='sm'
+        variant='outline'
+        className={btn}
+        data-slot-action='probe'
+        disabled={isBusy}
+        loading={probingVmId === slot.vm_id}
+        onClick={() => onProbe(slot.vm_id)}
+      >
+        <Play className='size-3' />
+        {slotGroup(slot) === 'normal' ? '手动测试' : '立即测试'}
+      </Button>
+      {canRecover ? (
+        <Button
+          size='sm'
+          variant='secondary'
+          className={btn}
+          data-slot-action='recover'
+          disabled={recoveringVmId === slot.vm_id}
+          loading={recoveringVmId === slot.vm_id}
+          onClick={() => onRecover(slot.vm_id)}
+        >
+          <Unlock className='size-3' />
+          手动恢复
+        </Button>
+      ) : null}
     </div>
   )
 }
@@ -346,7 +497,7 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
       invalidateAll()
       const r = res.run
       toast.success(
-        `探测完成：共 ${r.total}，normal ${r.normal_count}，degraded ${r.degraded_count}，错误 ${r.error_count}${r.switched_count > 0 ? `，切代理 ${r.switched_count}` : ''}`
+        `探测完成：共 ${r.total}，正常 ${r.normal_count}，降级 ${r.degraded_count}，错误 ${r.error_count}${r.switched_count > 0 ? `，切代理 ${r.switched_count}` : ''}`
       )
     },
     onError: (err: Error) => {
@@ -557,6 +708,7 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
                 value={selectedChoice}
                 onChange={handleIntervalChoice}
                 disabled={intervalMutation.isPending}
+                itemClassName='h-11 xl:h-7'
                 options={[
                   ...INTERVAL_PRESETS.map((p) => ({
                     value: p.value as IntervalChoice,
@@ -645,30 +797,40 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
             <div className='rounded-lg border px-3 py-2'>
               <div className='flex items-center gap-1.5 text-xs text-muted-foreground'>
                 <CheckCircle2 className='size-3.5 text-[color:var(--status-ok)]' />
-                normal
+                正常
               </div>
-              <div className='mt-1 font-mono text-lg font-semibold text-[color:var(--status-ok)] tabular-nums'>
-                {plugin.stats.normal}
+              <div
+                className='mt-1 font-mono text-lg font-semibold text-[color:var(--status-ok)] tabular-nums'
+                data-stat='normal'
+              >
+                {groupCounts.normal}
               </div>
             </div>
 
             <div className='rounded-lg border px-3 py-2'>
               <div className='flex items-center gap-1.5 text-xs text-muted-foreground'>
                 <AlertTriangle className='size-3.5 text-[color:var(--status-bad)]' />
-                degraded
+                降级
               </div>
-              <div className='mt-1 font-mono text-lg font-semibold text-[color:var(--status-bad)] tabular-nums'>
-                {plugin.stats.degraded}
+              <div
+                className='mt-1 font-mono text-lg font-semibold text-[color:var(--status-bad)] tabular-nums'
+                data-stat='degraded'
+                title='不含受限账号；受限账号单独计入「受限」'
+              >
+                {groupCounts.degraded}
               </div>
             </div>
 
             <div className='rounded-lg border px-3 py-2'>
               <div className='flex items-center gap-1.5 text-xs text-muted-foreground'>
                 <ShieldAlert className='size-3.5 text-[color:var(--status-warn)]' />
-                受限槽位
+                受限
               </div>
-              <div className='mt-1 font-mono text-lg font-semibold text-[color:var(--status-warn)] tabular-nums'>
-                {plugin.stats.restricted ?? 0}
+              <div
+                className='mt-1 font-mono text-lg font-semibold text-[color:var(--status-warn)] tabular-nums'
+                data-stat='restricted'
+              >
+                {groupCounts.restricted}
               </div>
             </div>
 
@@ -676,8 +838,11 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
               <div className='text-xs text-muted-foreground'>
                 未探测 / 瞬时错误
               </div>
-              <div className='mt-1 font-mono text-lg font-semibold tabular-nums'>
-                {plugin.stats.unknown}
+              <div
+                className='mt-1 font-mono text-lg font-semibold tabular-nums'
+                data-stat='unknown'
+              >
+                {groupCounts.unknown}
                 {plugin.stats.with_error > 0 ? (
                   <span className='ml-1.5 text-xs font-normal text-[color:var(--status-warn)]'>
                     ({plugin.stats.with_error} 错)
@@ -745,8 +910,8 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
                         data-slot-filter={f.value}
                         onClick={() => setSlotFilter(f.value)}
                         className={cn(
-                          'inline-flex h-8 min-w-11 items-center justify-center gap-1.5 rounded-md border px-2.5 text-xs transition-colors outline-none',
-                          'hover:bg-accent/60 focus-visible:ring-[3px] focus-visible:ring-select-border/40 active:bg-accent',
+                          'inline-flex h-11 min-w-11 items-center justify-center gap-1.5 rounded-md border px-2.5 text-xs transition-colors outline-none xl:h-8',
+                          'hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-ring active:bg-accent',
                           on
                             ? 'border-select-border bg-select-surface font-medium text-select-fg'
                             : 'border-transparent text-muted-foreground'
@@ -785,192 +950,162 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
                   </Button>
                 </div>
               ) : (
-                <div className='overflow-x-auto'>
-                  <Table>
-                    <TableHeader>
-                      <TableRow>
-                        <TableHead>槽位</TableHead>
-                        <TableHead>降级状态</TableHead>
-                        <TableHead>降智信号</TableHead>
-                        <TableHead>当前权重</TableHead>
-                        <TableHead>定时</TableHead>
-                        <TableHead>代理</TableHead>
-                        <TableHead>最近探测详情 / 瞬时错误</TableHead>
-                        <TableHead>最近动作</TableHead>
-                        <TableHead>探测时间</TableHead>
-                        <TableHead className='text-right'>操作</TableHead>
-                      </TableRow>
-                    </TableHeader>
-                    <TableBody>
-                      {visibleSlots.map((slot) => (
-                        <TableRow
-                          key={slot.vm_id}
-                          data-slot-row={slotGroup(slot)}
-                        >
-                          <TableCell>
-                            <div className='flex flex-col'>
-                              <Link
-                                to='/vm/$id'
-                                params={{ id: slot.vm_id }}
-                                className='rounded-xs font-mono text-xs font-medium text-primary outline-none hover:underline focus-visible:ring-[3px] focus-visible:ring-ring/50'
-                              >
-                                {slot.vm_id}
-                                {slot.vm_name && slot.vm_name !== slot.vm_id
-                                  ? ` (${slot.vm_name})`
-                                  : ''}
-                              </Link>
-                              <span className='text-[11px] text-muted-foreground'>
-                                {slot.email || '-'} ·{' '}
-                                {slot.vm_status === 'running'
-                                  ? '运行'
-                                  : slot.vm_status}
-                              </span>
-                            </div>
-                          </TableCell>
-                          <TableCell>
-                            <div className='flex flex-wrap items-center gap-1'>
-                              <DegradationStatusPill slot={slot} />
-                              {slot.restricted ? (
-                                <span
-                                  data-slot-restricted='true'
-                                  className='inline-flex items-center rounded-full border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-800 dark:text-amber-300'
-                                >
-                                  受限
-                                </span>
-                              ) : null}
-                              {slot.restricted && slot.image_key_available ? (
-                                <span
-                                  data-slot-image-key='true'
-                                  title='受限期间常规密钥不调度，生图专属密钥仍可调用该账号'
-                                  className='inline-flex items-center gap-1 rounded-full border border-sky-500/40 bg-sky-500/10 px-2 py-0.5 text-[11px] font-medium text-sky-800 dark:text-sky-300'
-                                >
-                                  <ImageIcon
-                                    className='size-3'
-                                    aria-hidden='true'
-                                  />
-                                  生图可用
-                                </span>
-                              ) : null}
-                            </div>
-                          </TableCell>
-                          <TableCell>
-                            <SignalProgress
-                              count={slot.consecutive_degraded}
-                              threshold={slot.degraded_threshold ?? threshold}
-                            />
-                          </TableCell>
-                          <TableCell
-                            className='font-mono text-xs'
-                            data-slot-weight={slot.schedule_level ?? 'auto'}
-                          >
-                            {slot.schedule_level != null
-                              ? `L${slot.schedule_level}`
-                              : 'auto'}
-                          </TableCell>
-                          <TableCell>
+                <>
+                  <ul
+                    className='divide-y xl:hidden'
+                    data-slot='slot-cards'
+                    aria-label='槽位列表'
+                  >
+                    {visibleSlots.map((slot) => (
+                      <li
+                        key={slot.vm_id}
+                        data-slot-card={slotGroup(slot)}
+                        className='space-y-2.5 px-4 py-3'
+                      >
+                        <div className='flex flex-wrap items-start justify-between gap-2'>
+                          <SlotIdentity slot={slot} />
+                          <SlotStatusTags slot={slot} />
+                        </div>
+                        <div className='grid grid-cols-2 gap-3'>
+                          <SignalProgress
+                            count={slot.consecutive_degraded}
+                            threshold={slot.degraded_threshold ?? threshold}
+                            restricted={Boolean(slot.restricted)}
+                          />
+                          <div className='flex flex-col gap-1'>
                             <SlotScheduleCell
                               slot={slot}
                               enabled={plugin.enabled}
                               now={now}
                             />
-                          </TableCell>
-                          <TableCell className='font-mono text-xs'>
-                            {formatProxyLabel(slot)}
-                          </TableCell>
-                          <TableCell className='max-w-[280px]'>
-                            <div className='space-y-1 text-xs'>
-                              <div className='flex flex-wrap items-center gap-1'>
-                                {detectionSourceLabel(slot.detection_source) ? (
-                                  <Badge
-                                    variant='outline'
-                                    className='h-4 px-1.5 text-[10px]'
-                                  >
-                                    {detectionSourceLabel(
-                                      slot.detection_source
-                                    )}
-                                  </Badge>
-                                ) : null}
-                                {formatSignalChips(slot).map((chip) => (
-                                  <span
-                                    key={chip}
-                                    className='rounded bg-muted px-1 py-0.5 font-mono text-[10px] text-muted-foreground'
-                                  >
-                                    {chip}
-                                  </span>
-                                ))}
-                              </div>
-                              <div
-                                className='truncate font-mono'
-                                title={slot.last_probe_detail || undefined}
-                              >
-                                {slot.last_probe_detail || '-'}
-                              </div>
-                              {slot.last_error ? (
-                                <div
-                                  className='truncate font-mono text-[11px] text-[color:var(--status-warn)]'
-                                  title={slot.last_error}
-                                >
-                                  错误: {slot.last_error}
-                                </div>
-                              ) : null}
-                            </div>
-                          </TableCell>
-                          <TableCell className='max-w-[220px] truncate font-mono text-xs text-muted-foreground'>
-                            <span title={slot.last_action || undefined}>
-                              {slot.last_action || '-'}
+                            <span className='text-[11px] text-muted-foreground'>
+                              权重 {slotWeightLabel(slot)} · 探测{' '}
+                              {slot.last_probe_at
+                                ? fmtAgo(slot.last_probe_at)
+                                : '—'}
                             </span>
-                          </TableCell>
-                          <TableCell
-                            className='text-xs text-muted-foreground'
-                            title={
-                              slot.last_probe_at
-                                ? fmtExpiresAt(slot.last_probe_at)
-                                : undefined
-                            }
-                          >
-                            {slot.last_probe_at
-                              ? fmtAgo(slot.last_probe_at)
-                              : '—'}
-                          </TableCell>
-                          <TableCell className='text-right'>
-                            <div className='flex justify-end gap-1.5'>
-                              {slot.restricted ||
-                              slot.status === 'degraded' ||
-                              slot.consecutive_degraded > 0 ? (
-                                <Button
-                                  size='sm'
-                                  variant='secondary'
-                                  className='h-7 px-2 text-xs'
-                                  disabled={recoveringVmId === slot.vm_id}
-                                  loading={recoveringVmId === slot.vm_id}
-                                  onClick={() =>
-                                    recoverMutation.mutate(slot.vm_id)
-                                  }
-                                >
-                                  <Unlock className='size-3' />
-                                  手动恢复
-                                </Button>
-                              ) : null}
-                              <Button
-                                size='sm'
-                                variant='outline'
-                                className='h-7 px-2 text-xs'
-                                disabled={isBusy}
-                                loading={probingVmId === slot.vm_id}
-                                onClick={() => runMutation.mutate(slot.vm_id)}
+                          </div>
+                        </div>
+                        {slot.last_probe_detail || slot.last_error ? (
+                          <div className='space-y-0.5 text-xs'>
+                            {slot.last_probe_detail ? (
+                              <div
+                                className='truncate font-mono text-muted-foreground'
+                                title={slot.last_probe_detail}
                               >
-                                <Play className='size-3' />
-                                {slotGroup(slot) === 'normal'
-                                  ? '手动测试'
-                                  : '立即测试'}
-                              </Button>
-                            </div>
-                          </TableCell>
+                                {slot.last_probe_detail}
+                              </div>
+                            ) : null}
+                            {slot.last_error ? (
+                              <div
+                                className='truncate font-mono text-[11px] text-[color:var(--status-warn)]'
+                                title={slot.last_error}
+                              >
+                                错误: {slot.last_error}
+                              </div>
+                            ) : null}
+                          </div>
+                        ) : null}
+                        <SlotActions
+                          slot={slot}
+                          size='touch'
+                          isBusy={isBusy}
+                          probingVmId={probingVmId}
+                          recoveringVmId={recoveringVmId}
+                          onProbe={(id) => runMutation.mutate(id)}
+                          onRecover={(id) => recoverMutation.mutate(id)}
+                        />
+                      </li>
+                    ))}
+                  </ul>
+                  <div className='hidden overflow-x-auto xl:block'>
+                    <Table>
+                      <TableHeader>
+                        <TableRow>
+                          <TableHead>槽位</TableHead>
+                          <TableHead>状态</TableHead>
+                          <TableHead>降智信号</TableHead>
+                          <TableHead>定时</TableHead>
+                          <TableHead>操作</TableHead>
+                          <TableHead>当前权重</TableHead>
+                          <TableHead>代理</TableHead>
+                          <TableHead>最近探测详情 / 瞬时错误</TableHead>
+                          <TableHead>最近动作</TableHead>
+                          <TableHead>探测时间</TableHead>
                         </TableRow>
-                      ))}
-                    </TableBody>
-                  </Table>
-                </div>
+                      </TableHeader>
+                      <TableBody>
+                        {visibleSlots.map((slot) => (
+                          <TableRow
+                            key={slot.vm_id}
+                            data-slot-row={slotGroup(slot)}
+                          >
+                            <TableCell>
+                              <SlotIdentity slot={slot} />
+                            </TableCell>
+                            <TableCell>
+                              <SlotStatusTags slot={slot} />
+                            </TableCell>
+                            <TableCell>
+                              <SignalProgress
+                                count={slot.consecutive_degraded}
+                                threshold={slot.degraded_threshold ?? threshold}
+                                restricted={Boolean(slot.restricted)}
+                              />
+                            </TableCell>
+                            <TableCell>
+                              <SlotScheduleCell
+                                slot={slot}
+                                enabled={plugin.enabled}
+                                now={now}
+                              />
+                            </TableCell>
+                            <TableCell>
+                              <SlotActions
+                                slot={slot}
+                                size='compact'
+                                isBusy={isBusy}
+                                probingVmId={probingVmId}
+                                recoveringVmId={recoveringVmId}
+                                onProbe={(id) => runMutation.mutate(id)}
+                                onRecover={(id) => recoverMutation.mutate(id)}
+                              />
+                            </TableCell>
+                            <TableCell
+                              className='font-mono text-xs'
+                              data-slot-weight={slot.schedule_level ?? 'auto'}
+                            >
+                              {slotWeightLabel(slot)}
+                            </TableCell>
+                            <TableCell className='font-mono text-xs'>
+                              {formatProxyLabel(slot)}
+                            </TableCell>
+                            <TableCell className='max-w-[280px]'>
+                              <SlotProbeDetail slot={slot} />
+                            </TableCell>
+                            <TableCell className='max-w-[220px] truncate font-mono text-xs text-muted-foreground'>
+                              <span title={slot.last_action || undefined}>
+                                {slot.last_action || '-'}
+                              </span>
+                            </TableCell>
+                            <TableCell
+                              className='text-xs text-muted-foreground'
+                              title={
+                                slot.last_probe_at
+                                  ? fmtExpiresAt(slot.last_probe_at)
+                                  : undefined
+                              }
+                            >
+                              {slot.last_probe_at
+                                ? fmtAgo(slot.last_probe_at)
+                                : '—'}
+                            </TableCell>
+                          </TableRow>
+                        ))}
+                      </TableBody>
+                    </Table>
+                  </div>
+                </>
               )}
             </CardContent>
           </Card>
@@ -989,8 +1124,7 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
                 <legend className='text-sm font-medium'>定时检测</legend>
                 <p className='text-xs text-muted-foreground'>
                   音频探针：向槽位发送 0.1s 静音 WAV + Reply
-                  OK。定时轮次只打降级、受限和未探测的运行中槽位，测到 normal
-                  即退出定时。
+                  OK。定时轮次只打降级、受限和未探测的运行中槽位，测到正常即退出定时。
                 </p>
                 <div className='grid gap-4 sm:grid-cols-2 lg:grid-cols-3'>
                   <div className='space-y-1.5'>
@@ -1044,7 +1178,7 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
                     <p className='text-xs text-muted-foreground'>
                       从上游 Codex 响应头 x-codex-safety-buffering-enabled 与
                       response.top_p 实时识别降级；sol 仅判响应头、luna
-                      直调不误判。被动 normal 只清零信号，不解除受限。
+                      直调不误判。被动检测为正常只清零信号，不解除受限。
                     </p>
                   </div>
                   <Switch
@@ -1083,8 +1217,8 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
                       }
                     />
                     <p className='text-[11px] text-muted-foreground'>
-                      默认 3：连续达到该次数后执行下列动作；中间出现一次 normal
-                      即清零
+                      默认
+                      3：连续达到该次数后执行下列动作；中间出现一次正常即清零
                     </p>
                   </div>
                 </div>
@@ -1098,8 +1232,7 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
                         达阈值置入受限
                       </Label>
                       <p className='text-xs text-muted-foreground'>
-                        常规密钥不再调度；测试、探针和生图专属密钥仍可调用。定时探针测到
-                        normal 自动解除，也可手动恢复。
+                        常规密钥不再调度；测试、探针和生图专属密钥仍可调用。定时探针测到正常自动解除，也可手动恢复。
                       </p>
                     </div>
                     <Switch
@@ -1178,8 +1311,8 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
                         <TableHead>触发方式</TableHead>
                         <TableHead>目标</TableHead>
                         <TableHead>总计</TableHead>
-                        <TableHead>normal</TableHead>
-                        <TableHead>degraded</TableHead>
+                        <TableHead>正常</TableHead>
+                        <TableHead>降级</TableHead>
                         <TableHead>瞬时错误</TableHead>
                         <TableHead>切代理</TableHead>
                         <TableHead>切换详情</TableHead>
@@ -1258,6 +1391,10 @@ export function PluginsPage() {
       <QueryGate
         loading={list.isLoading || (detail.isLoading && !detail.data)}
         error={list.error ?? detail.error}
+        onRetry={() => {
+          void list.refetch()
+          void detail.refetch()
+        }}
         skeleton={<PluginsPageSkeleton />}
       >
         <div className='space-y-4'>

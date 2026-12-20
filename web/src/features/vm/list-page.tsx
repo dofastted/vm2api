@@ -728,6 +728,7 @@ export function VmListPage() {
       <QueryGate
         loading={vmsQ.isLoading}
         error={vmsQ.error}
+        onRetry={() => void vmsQ.refetch()}
         skeleton={<VmListSkeleton />}
       >
         {isAdmin && kind === 'gemini' && gemini.isError ? (

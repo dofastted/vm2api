@@ -318,6 +318,31 @@ describe('VM today sort wording and query convergence', () => {
     recordedQueries.length = 0
   })
 
+  it('offers a retry button when the /vm list fails to load (review suggestion B)', () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, retryOnMount: false } },
+    })
+    client.setQueryData(['panel', 'me'], { role: 'admin' })
+    client
+      .getQueryCache()
+      .build(client, { queryKey: ['panel', 'vms'] })
+      .setState({
+        status: 'error',
+        error: new Error('upstream 500'),
+        fetchStatus: 'idle',
+      })
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <VmListPage />
+      </QueryClientProvider>
+    )
+    expect(html).toContain('加载失败')
+    expect(html).toContain('upstream 500')
+    expect(html).toMatch(
+      /<button[^>]*>(?:<span[^>]*>)?重试(?:<\/span>)?<\/button>/
+    )
+  })
+
   it('names the Shanghai-calendar sort as Beijing time and does not poll /usage for admin', () => {
     const client = new QueryClient({
       defaultOptions: { queries: { retry: false } },

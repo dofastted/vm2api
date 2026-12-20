@@ -3545,13 +3545,15 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
     expect(gemMatch?.[2]).toContain('TOS_VIOLATION')
   })
 
-  it('renders degraded/normal badges on OpenAI slots and omits unprobed/non-OpenAI slots', () => {
-    const renderBadge = (vm: Vm, showUnknown = false) =>
+  it('renders one prioritized Chinese degradation badge on Codex slots only (review items 1/2/5/6/7/11)', () => {
+    const renderBadge = (vm: Vm, compact = true) =>
       renderToStaticMarkup(
         <TooltipProvider>
-          <OpenAiDegradationBadge vm={vm} compact showUnknown={showUnknown} />
+          <OpenAiDegradationBadge vm={vm} compact={compact} />
         </TooltipProvider>
       )
+    const mainLabel = (html: string) =>
+      html.match(/data-openai-degradation="[^"]*"[^>]*>([^<]*)/)?.[1]
 
     const degradedCodex: Vm = {
       id: 'vm-cx-deg',
@@ -3559,6 +3561,7 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
       openai_degradation: {
         status: 'degraded',
         consecutive_degraded: 2,
+        degraded_threshold: 3,
         last_probe_detail: '400/AUDIO_REJECT (120ms)',
       },
     }
@@ -3568,6 +3571,7 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
       openai_degradation: {
         status: 'normal',
         consecutive_degraded: 0,
+        degraded_threshold: 3,
         last_probe_detail: '200/OK (240ms)',
       },
     }
@@ -3593,56 +3597,97 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
         consecutive_degraded: 3,
       },
     }
+    const geminiVm: Vm = {
+      id: 'vm-gm-1',
+      platform: 'gemini',
+      openai_degradation: {
+        status: 'degraded',
+        consecutive_degraded: 3,
+      },
+    }
 
+    // Item 6: the trigger is a focusable button with an opaque focus ring.
     const degHtml = renderBadge(degradedCodex)
-    expect(degHtml).toContain('data-openai-degradation="degraded"')
-    expect(degHtml).toContain('degraded')
-    expect(degHtml).toContain('×2')
+    expect(degHtml).toMatch(
+      /<button type="button" data-openai-degradation="degraded"/
+    )
+    expect(degHtml).toContain('focus-visible:ring-ring')
+    expect(degHtml).not.toMatch(/focus-visible:ring-[a-z-]+\/\d+/)
+    // Item 2: Chinese main label and 「降智信号 x/3」, no English / ×N.
+    expect(mainLabel(degHtml)).toBe('降级')
+    expect(degHtml).toContain('· 降智信号 2/3')
+    expect(degHtml).not.toContain('×')
+    expect(degHtml).not.toContain('>degraded')
 
-    const restrictedCodex: Vm = {
+    // Item 1: restricted wins over degraded and over normal; never green.
+    const restrictedDegraded: Vm = {
       id: 'vm-cx-res',
       platform: 'openai',
       openai_degradation: {
         status: 'degraded',
         consecutive_degraded: 3,
+        degraded_threshold: 3,
         detection_source: 'passive',
         restricted: true,
-        restricted_reason: 'openai_degraded',
-        last_probe_detail: 'top_p=0.98 + safety_buffering absent',
+        image_key_available: true,
       },
     }
-    const resHtml = renderBadge(restrictedCodex)
-    expect(resHtml).toContain('data-openai-degradation="degraded"')
-    expect(resHtml).toContain('data-openai-degraded-restricted="true"')
-    expect(resHtml).toContain('受限')
+    const resHtml = renderBadge(restrictedDegraded)
+    expect(resHtml).toContain('data-openai-degradation="restricted"')
+    expect(mainLabel(resHtml)).toBe('受限')
+    expect(resHtml).toContain('text-amber-800')
+    // Item 5: 「生图可用」 tag next to the restricted badge.
+    expect(resHtml).toContain('data-openai-image-key="true"')
+    expect(resHtml).toContain('生图可用')
 
-    const restrictedAfterNormalProbe: Vm = {
+    const restrictedNormalCleared: Vm = {
       id: 'vm-cx-res-norm',
       platform: 'openai',
       openai_degradation: {
-        status: 'unknown',
+        status: 'normal',
         consecutive_degraded: 0,
+        degraded_threshold: 3,
         restricted: true,
-        restricted_reason: 'openai_degraded',
       },
     }
-    const resNormHtml = renderBadge(restrictedAfterNormalProbe)
+    const resNormHtml = renderBadge(restrictedNormalCleared)
     expect(resNormHtml).toContain('data-openai-degradation="restricted"')
-    expect(resNormHtml).toContain('受限待恢复')
+    expect(mainLabel(resNormHtml)).toBe('受限')
+    expect(resNormHtml).not.toContain('status-ok')
+    expect(resNormHtml).not.toContain('正常')
+    expect(resNormHtml).toContain('· 降智信号 0/3')
+    // Item 11: image key tag only when the field is explicitly true.
+    expect(resNormHtml).not.toContain('生图可用')
+    // Non-compact (detail page) spells out the cleared count; compact keeps it in the tooltip.
+    expect(resNormHtml).not.toContain('计数已清零')
+    expect(renderBadge(restrictedNormalCleared, false)).toContain(
+      '计数已清零，等待定时探针确认恢复'
+    )
+    const restrictedNoField = renderBadge({
+      ...restrictedNormalCleared,
+      openai_degradation: {
+        ...restrictedNormalCleared.openai_degradation!,
+        image_key_available: false,
+      },
+    })
+    expect(restrictedNoField).not.toContain('生图可用')
 
     const okHtml = renderBadge(normalCodex)
     expect(okHtml).toContain('data-openai-degradation="normal"')
-    expect(okHtml).toContain('normal')
+    expect(mainLabel(okHtml)).toBe('正常')
+    expect(okHtml).not.toContain('降智信号')
 
-    expect(renderBadge(unprobedCodex)).toBe('')
-    expect(renderBadge(unknownCodex)).toBe('')
-    expect(renderBadge(unknownCodex, true)).toContain(
-      'data-openai-degradation="unknown"'
-    )
-    expect(renderBadge(unknownCodex, true)).toContain('未探测')
+    // Item 7: unprobed Codex slots show a gray 「模型未探测」 (distinct from quota 「额度未探测」).
+    for (const vm of [unprobedCodex, unknownCodex]) {
+      const html = renderBadge(vm)
+      expect(html).toContain('data-openai-degradation="unknown"')
+      expect(mainLabel(html)).toBe('模型未探测')
+    }
+    // Claude and Gemini never show a degradation badge.
     expect(renderBadge(claudeVm)).toBe('')
+    expect(renderBadge(geminiVm)).toBe('')
 
-    // Verify collapsed heatmap matrix cards also surface degraded/normal for Codex slots only
+    // Heatmap cards: every Codex slot (incl. unprobed) gets a badge, Claude none.
     const heatHtml = renderToStaticMarkup(
       <QueryClientProvider client={new QueryClient()}>
         <TooltipProvider>
@@ -3655,9 +3700,10 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
     expect(heatHtml).toContain('data-vm-heat-card="vm-cx-deg"')
     expect(heatHtml).toContain('data-openai-degradation="degraded"')
     expect(heatHtml).toContain('data-openai-degradation="normal"')
-    expect(heatHtml.match(/data-openai-degradation=/g)?.length).toBe(2)
+    expect(heatHtml).toContain('data-openai-degradation="unknown"')
+    expect(heatHtml.match(/data-openai-degradation=/g)?.length).toBe(3)
 
-    // Tooltip: signal x/threshold, image keys still usable while restricted, next scheduled check.
+    // Tooltip: restricted first line, signal x/threshold, image key only when true, next scheduled check.
     const now = Date.parse('2026-12-21T00:00:00.000Z')
     const restrictedTip = degradationTooltip(
       {
@@ -3671,10 +3717,33 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
       },
       now
     )
-    expect(restrictedTip).toContain('降智信号：3/3')
+    expect(restrictedTip.split('\n')[0]).toContain('受限（restricted）')
+    expect(restrictedTip).toContain('降智信号 3/3')
     expect(restrictedTip).toContain('生图专属密钥仍可用')
     expect(restrictedTip).toContain('下次定时检测：12 分钟后')
     expect(restrictedTip).not.toContain('需手动恢复')
+    expect(restrictedTip).not.toContain('计数已清零')
+
+    const clearedTip = degradationTooltip(
+      {
+        status: 'normal',
+        consecutive_degraded: 0,
+        restricted: true,
+        degraded_threshold: 3,
+        scheduled_eligible: true,
+        next_scheduled_probe_at: '2026-12-21T00:05:00.000Z',
+      },
+      now
+    )
+    expect(clearedTip.split('\n')[0]).toBe(
+      '受限（restricted）；最近探测：正常（normal）'
+    )
+    expect(clearedTip).not.toMatch(/^正常/)
+    expect(clearedTip).toContain('计数已清零，等待定时探针确认恢复')
+    // Item 11: missing image_key_available must not claim the key works.
+    expect(clearedTip).not.toContain('生图专属密钥仍可用')
+    expect(clearedTip).toContain('生图可用性未知')
+
     const normalTip = degradationTooltip(
       {
         status: 'normal',
@@ -3684,9 +3753,56 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
       },
       now
     )
-    expect(normalTip).toContain('降智信号：0/3')
+    expect(normalTip.split('\n')[0]).toMatch(/^正常（normal）/)
+    expect(normalTip).toContain('降智信号 0/3')
     expect(normalTip).toContain('下次定时检测：仅手动')
-    expect(normalTip).not.toContain('生图专属密钥')
+    expect(normalTip).not.toContain('生图')
+  })
+
+  it('shows the degradation badge first in the scheduling column so it is visible without horizontal scroll (review item 8)', () => {
+    const vm: Vm = {
+      id: 'vm-cx-sched',
+      platform: 'openai',
+      has_token: true,
+      schedulable: true,
+      schedule_level: 5,
+      openai_degradation: {
+        status: 'degraded',
+        consecutive_degraded: 1,
+        degraded_threshold: 3,
+      },
+    }
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <TooltipProvider>
+          <VmTable vms={[vm]} />
+        </TooltipProvider>
+      </QueryClientProvider>
+    )
+    const cell = html.match(
+      /role="cell" data-col-id="sched"[^>]*>([\s\S]*?)<div role="cell"/
+    )?.[1]
+    expect(cell).toBeDefined()
+    const badgeAt = cell!.indexOf('data-openai-degradation="degraded"')
+    const switchAt = cell!.indexOf('role="switch"')
+    expect(badgeAt).toBeGreaterThanOrEqual(0)
+    expect(switchAt).toBeGreaterThan(badgeAt)
+    // Phone and desktop: shown in the sched column; tablet (md–lg, sidebar open): shown in the first column instead.
+    expect(cell).toMatch(
+      /data-degradation-in="sched" class="contents md:max-lg:hidden"><button[^>]*data-openai-degradation="degraded"/
+    )
+    expect(html).toMatch(
+      /data-degradation-in="first" class="hidden shrink-0 items-center gap-1 md:max-lg:inline-flex"><button[^>]*data-openai-degradation="degraded"/
+    )
+    // Non-Codex rows get no first-column slot.
+    const claudeHtml = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <TooltipProvider>
+          <VmTable vms={[{ id: 'vm-cl', platform: 'anthropic' }]} />
+        </TooltipProvider>
+      </QueryClientProvider>
+    )
+    expect(claudeHtml).not.toContain('data-degradation-in="first"')
   })
 
   it('displays OpenAI session occupancy separately from live inflight request count across table, heatmap, and scheduling panel', () => {

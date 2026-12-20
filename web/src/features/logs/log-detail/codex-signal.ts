@@ -13,4 +13,6 @@ export type CodexSignalSnapshot = {
   vmId: string
   count: number
   threshold: number
+  /** 该槽位当前是否受限（常规密钥不调度）。 */
+  restricted: boolean
 }

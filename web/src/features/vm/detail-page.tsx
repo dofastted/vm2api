@@ -1300,9 +1300,7 @@ export function VmDetailBody({
                     <KvRow label='运行内核' value='Codex kernel' />
                     <KvRow
                       label='模型降级'
-                      value={
-                        <OpenAiDegradationBadge vm={vm} compact showUnknown />
-                      }
+                      value={<OpenAiDegradationBadge vm={vm} compact />}
                     />
                     <KvRow
                       label='积分余额'

@@ -1,5 +1,11 @@
 import type { OpenAiDegradationState } from '@/types/panel-vm'
 import { fmtAgo, fmtIn } from '@/lib/format'
+import {
+  DEGRADATION_EN,
+  DEGRADATION_LABEL,
+  RESTRICTED_CLEARED_TEXT,
+  degradationKey,
+} from './openai-degradation-state'
 
 function sourceLabel(source?: string | null): string | null {
   switch (source) {
@@ -19,32 +25,39 @@ export function degradationTooltip(
   deg: OpenAiDegradationState | null | undefined,
   now: number = Date.now()
 ): string {
-  if (!deg) return '尚未执行 OpenAI 降级探测'
+  if (!deg) return `模型${DEGRADATION_LABEL.unknown}：尚未执行 OpenAI 降级探测`
   const lines: string[] = []
   const threshold = deg.degraded_threshold
-  if (deg.status === 'degraded') {
-    lines.push('模型降级')
-  } else if (deg.status === 'normal') {
+  const key = degradationKey(deg)
+  if (key === 'normal') {
     lines.push(
       deg.detection_source === 'passive'
-        ? '模型正常（被动流量指纹正常）'
-        : '模型正常（音频探针通过）'
+        ? '正常（normal）：被动流量指纹正常'
+        : '正常（normal）：音频探针通过'
     )
+  } else if (key === 'unknown') {
+    lines.push(
+      `模型${DEGRADATION_LABEL.unknown}（unknown）：尚未完成有效降级探测`
+    )
+  } else if (key === 'degraded') {
+    lines.push(`${DEGRADATION_LABEL.degraded}（${DEGRADATION_EN.degraded}）`)
   } else {
-    lines.push('尚未完成有效降级探测')
+    const probed = degradationKey({ status: deg.status })
+    lines.push(
+      `${DEGRADATION_LABEL.restricted}（${DEGRADATION_EN.restricted}）；最近探测：${DEGRADATION_LABEL[probed]}（${DEGRADATION_EN[probed]}）`
+    )
   }
   if (threshold) {
-    lines.push(`降智信号：${deg.consecutive_degraded}/${threshold}`)
+    lines.push(`降智信号 ${deg.consecutive_degraded}/${threshold}`)
   } else if (deg.consecutive_degraded > 0) {
     lines.push(`降智信号：连续 ${deg.consecutive_degraded} 次`)
   }
   if (deg.restricted) {
+    if (deg.consecutive_degraded === 0) lines.push(RESTRICTED_CLEARED_TEXT)
+    lines.push('常规密钥不调度；定时检测测到正常后自动解除，也可手动恢复')
     lines.push(
-      '已受限：常规密钥不调度；定时检测测到正常后自动解除，也可手动恢复'
+      deg.image_key_available === true ? '生图专属密钥仍可用' : '生图可用性未知'
     )
-    if (deg.image_key_available !== false) {
-      lines.push('生图专属密钥仍可用')
-    }
   }
   if (deg.scheduled_eligible === false) {
     lines.push('下次定时检测：仅手动（正常账号不参与定时）')

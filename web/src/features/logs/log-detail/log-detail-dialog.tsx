@@ -59,6 +59,7 @@ function useCodexSignal(
     vmId,
     count: deg.consecutive_degraded,
     threshold: deg.degraded_threshold,
+    restricted: deg.restricted === true,
   }
 }
 

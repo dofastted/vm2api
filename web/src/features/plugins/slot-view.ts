@@ -1,15 +1,20 @@
 import type { PluginSlotState } from '@/types/panel-plugins'
+import {
+  DEGRADATION_LABEL,
+  degradationKey,
+  type DegradationKey,
+} from '@/features/vm/openai-degradation-state'
 
 /** 槽位在 /plugins 表里的分组；受限优先于降级状态（被动 normal 不会解除受限）。 */
-export type SlotGroup = 'restricted' | 'degraded' | 'unknown' | 'normal'
+export type SlotGroup = DegradationKey
 export type SlotFilter = 'all' | SlotGroup
 
 export const SLOT_FILTERS: { value: SlotFilter; label: string }[] = [
   { value: 'all', label: '全部' },
-  { value: 'restricted', label: '受限' },
-  { value: 'degraded', label: '降级' },
-  { value: 'unknown', label: '未探测' },
-  { value: 'normal', label: '正常' },
+  { value: 'restricted', label: DEGRADATION_LABEL.restricted },
+  { value: 'degraded', label: DEGRADATION_LABEL.degraded },
+  { value: 'unknown', label: DEGRADATION_LABEL.unknown },
+  { value: 'normal', label: DEGRADATION_LABEL.normal },
 ]
 
 const GROUP_RANK: Record<SlotGroup, number> = {
@@ -20,10 +25,7 @@ const GROUP_RANK: Record<SlotGroup, number> = {
 }
 
 export function slotGroup(slot: PluginSlotState): SlotGroup {
-  if (slot.restricted) return 'restricted'
-  if (slot.status === 'degraded') return 'degraded'
-  if (slot.status === 'normal') return 'normal'
-  return 'unknown'
+  return degradationKey(slot)
 }
 
 /** 受限、降级排前，其次未探测、正常；同组内信号多的在前，再按槽位 id。 */

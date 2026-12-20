@@ -56,6 +56,7 @@ import {
   SLOT_BG,
 } from '@/lib/vm-health'
 import {
+  isCodexVm,
   isAutoSlotName,
   slotCodeOf,
   slotCustomName,
@@ -656,6 +657,10 @@ function SchedCell({ vm, now }: { vm: Vm; now: number }) {
     [reason, geminiSummary?.title].filter(Boolean).join('\n') || undefined
   return (
     <>
+      {/* 模型降级状态放在调度列最前，手机和桌面不横滚可见；平板（md–lg，侧栏展开）改在首列显示。非 Codex 槽位返回 null。 */}
+      <span data-degradation-in='sched' className='contents md:max-lg:hidden'>
+        <OpenAiDegradationBadge vm={vm} compact />
+      </span>
       <SchedulableSwitch {...vmSchedulableProps(vm)} />
       <span
         className={cn(
@@ -765,7 +770,6 @@ function SchedCell({ vm, now }: { vm: Vm; now: number }) {
         }
         canUnban={Boolean(perms.admin)}
       />
-      <OpenAiDegradationBadge vm={vm} compact />
       {vm.auto_stop?.state === 'pending' ||
       vm.auto_stop?.state === 'completed' ? (
         <AutoStopBadge
@@ -1327,6 +1331,15 @@ function ProdCell({
     <>
       <PlatformMark vm={vm} />
       {showSlotCode && code ? <SlotCodeBadge code={code} /> : null}
+      {/* 平板（md–lg，侧栏展开）首列放在邮箱前：长邮箱只会截掉邮箱尾部，状态和生图可用标签始终可见。 */}
+      {isCodexVm(vm) ? (
+        <span
+          data-degradation-in='first'
+          className='hidden shrink-0 items-center gap-1 md:max-lg:inline-flex'
+        >
+          <OpenAiDegradationBadge vm={vm} compact />
+        </span>
+      ) : null}
       {!mobile && plan && plan !== '—' ? (
         <span
           className={cn(
