@@ -2869,6 +2869,10 @@ export async function ensureWorkerCredential(
         error: result?.ok ? undefined : body.error,
         attempt_guard: result?.attempt_guard,
       }
+      if (!mapped.ok && body.grant_rejected === true) {
+        mapped.error = { code: 'oauth_revoked', message: 'OAuth refresh grant was rejected' }
+        mapped.grant_rejected = true
+      }
       if (!mapped.ok) mapped.refresh_class = classifyCredentialRefresh(mapped)
       return mapped
     },
