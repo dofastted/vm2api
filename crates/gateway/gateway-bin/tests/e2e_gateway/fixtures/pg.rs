@@ -411,6 +411,8 @@ pub(crate) async fn seed_e2e_pg(pool: &PgPool, raw_api_key: &str, upstream_base_
     client
         .batch_execute(concat!(
             include_str!("../../../../../../migrations/034_credential_health_states.sql"),
+            include_str!("../../../../../../migrations/043_codex_slot_revision.sql"),
+            include_str!("../../../../../../migrations/046_codex_grant.sql"),
             include_str!("../../../../../../migrations/047_codex_penalty_grant.sql"),
             include_str!("../../../../../../migrations/048_codex_health_grant.sql"),
             include_str!("../../../../../../migrations/050_scheduler_session_seats.sql"),
