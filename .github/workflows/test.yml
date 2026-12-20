@@ -199,7 +199,7 @@ jobs:
           cache: npm
           cache-dependency-path: package-lock.json
       - run: npm ci
-        if: needs.changes.outputs.backend == 'true' || needs.changes.outputs.oauth == 'true'
+        if: needs.changes.outputs.backend == 'true' || needs.changes.outputs.oauth == 'true' || needs.changes.outputs.packaging == 'true'
       - uses: actions/setup-go@v7
         if: inputs.full || contains(needs.changes.outputs.unit_tests, 'legacy/node/test/unit/egress.test.mjs')
         with:

@@ -17,6 +17,7 @@ use super::vm_codex::{
     CODEX_OAUTH_TOKEN_URL, codex_user_agent_override, host_proxy_url_for_vm, is_local_egress_proxy,
     read_codex_accounts, write_codex_accounts,
 };
+use super::vm_codex::{record_grant, refresh_grant};
 use crate::codex_supervisor::{CodexKernelMode, CodexKernelSupervisor};
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -1307,10 +1308,10 @@ impl GatewaySlotCredRuntime {
     /// Persist Codex OAuth revocation onto `vm.json` (`persistCodexCredentialState` +
     /// `markCodexGrantDead`), report `grant_dead` to `SchedulerEngine`, and trigger topology
     /// resync so the revoked slot is removed from scheduling immediately.
-    fn mark_codex_grant_dead(
+    async fn mark_codex_grant_dead(
         &self,
         vm_id: &str,
-        account: Option<String>,
+        grant: scheduler_proto::CodexGrant,
         detail_msg: &str,
         upstream_status: Option<u16>,
     ) {
@@ -1331,7 +1332,7 @@ impl GatewaySlotCredRuntime {
         if !crate::cp_routes::vm_codex::patch_refresh_for_owner(
             &self.vm_store,
             vm_id,
-            account.as_deref(),
+            &grant,
             |rec| {
                 rec.set("refresh_error", JsValue::String("oauth_revoked".into()));
                 let mut codex = match rec.get("codex") {
@@ -1404,32 +1405,18 @@ impl GatewaySlotCredRuntime {
         }
 
         let store = Vm2Store::from_gateway(&self.gateway_store);
-        let vm_id_owned = vm_id.to_owned();
-        let now_iso_owned = now_iso.clone();
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                match store
-                    .codex_slot_runtime()
-                    .set_refresh_error(
-                        &vm_id_owned,
-                        "oauth_revoked",
-                        &now_iso_owned,
-                        account.as_deref(),
-                    )
-                    .await
-                {
-                    Ok(c) => {
-                        let _ = c.publish(store.cache().as_ref());
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            vm_id = %vm_id_owned,
-                            error = %e,
-                            "codex_slot_runtime.set_refresh_error failed after grant revocation"
-                        );
-                    }
-                }
-            });
+        let owner = scheduler_proto::codex_quota::quota_account(&grant.account_key);
+        match store
+            .codex_slot_runtime()
+            .set_refresh_error(vm_id, "oauth_revoked", &now_iso, owner)
+            .await
+        {
+            Ok(c) => {
+                let _ = c.publish(store.cache().as_ref());
+            }
+            Err(e) => {
+                tracing::warn!(vm_id, error = %e, "codex_slot_runtime.set_refresh_error failed after grant revocation")
+            }
         }
 
         let _ = self.engine.observe_health(HealthObserveRequest {
@@ -1446,16 +1433,17 @@ impl GatewaySlotCredRuntime {
         self.trigger_resync("codex_credential_revoked");
     }
 
-    fn handle_shared_refresh_error(
+    async fn handle_shared_refresh_error(
         &self,
         vm_id: &str,
-        account: Option<String>,
+        grant: scheduler_proto::CodexGrant,
         code: &str,
         status: u16,
         message: &str,
     ) -> CodexCredError {
         if is_shared_kernel_revocation(code, status, message) {
-            self.mark_codex_grant_dead(vm_id, account, message, Some(status));
+            self.mark_codex_grant_dead(vm_id, grant, message, Some(status))
+                .await;
             CodexCredError::new(
                 502,
                 "oauth_revoked",
@@ -1477,6 +1465,8 @@ impl GatewaySlotCredRuntime {
         vm_id: &str,
         vm: &Value,
     ) -> Result<Value, CodexCredError> {
+        let _guard = self.lock_grant(vm_id).await;
+        self.check_grant(vm_id, &refresh_grant(vm))?;
         let first = read_codex_accounts(&self.project_root, vm_id)
             .into_iter()
             .next()
@@ -1498,7 +1488,7 @@ impl GatewaySlotCredRuntime {
             ));
         }
         let routing_cur = self.routing.current();
-        let account = vm2_schedcfg::codex::codex_chatgpt_account_session_key(vm);
+        let account = refresh_grant(vm);
         let ack = match self
             .codex_supervisor
             .refresh_shared_account(vm, &routing_cur)
@@ -1507,11 +1497,12 @@ impl GatewaySlotCredRuntime {
             Ok(ack) => ack,
             Err(e) => {
                 tracing::warn!(vm_id = %vm_id, error = %e, "codex shared kernel refresh failed");
-                return Err(
-                    self.handle_shared_refresh_error(vm_id, account, &e.code, e.status, &e.message)
-                );
+                return Err(self
+                    .handle_shared_refresh_error(vm_id, account, &e.code, e.status, &e.message)
+                    .await);
             }
         };
+        self.check_grant(vm_id, &account)?;
         let latest = read_codex_accounts(&self.project_root, vm_id)
             .into_iter()
             .next()
@@ -1641,8 +1632,19 @@ impl GatewaySlotCredRuntime {
         vm_id: &str,
         tokens: &ParsedCodexTokens,
         source: &str,
-        replace_credentials: bool,
+        refresh: Option<&scheduler_proto::CodexGrant>,
     ) -> Result<Value, CodexCredError> {
+        let replace_credentials = refresh.is_none();
+        if let Some(request) = refresh {
+            self.check_grant(vm_id, request)?;
+        }
+        // A refresh already holds this mutex across the exchange. Replacement
+        // takes it here through the file, VM and runtime-row commit.
+        let _guard = if replace_credentials {
+            self.lock_grant(vm_id).await
+        } else {
+            None
+        };
         let access_token = tokens.access_token.as_str();
         let refresh_token = tokens.refresh_token.as_str();
         let id_token = tokens.id_token.as_str();
@@ -2579,7 +2581,7 @@ impl SlotCredRuntime for GatewaySlotCredRuntime {
             expires_at,
             ..Default::default()
         };
-        self.commit_codex_tokens(vm_id, &tokens, "codex-oauth", true)
+        self.commit_codex_tokens(vm_id, &tokens, "codex-oauth", None)
             .await
     }
 
@@ -2649,7 +2651,7 @@ impl SlotCredRuntime for GatewaySlotCredRuntime {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("codex-import");
-        self.commit_codex_tokens(vm_id, &tokens, load_source, true)
+        self.commit_codex_tokens(vm_id, &tokens, load_source, None)
             .await
     }
 
@@ -2668,7 +2670,7 @@ impl SlotCredRuntime for GatewaySlotCredRuntime {
             return Err(CodexCredError::new(400, "vm_required", "vm_id required"));
         }
         let tokens = parse_codex_import_tokens(body)?;
-        self.commit_codex_tokens(vm_id, &tokens, "codex-edit", true)
+        self.commit_codex_tokens(vm_id, &tokens, "codex-edit", None)
             .await
     }
 
@@ -2693,15 +2695,39 @@ impl SlotCredRuntime for GatewaySlotCredRuntime {
 }
 
 impl GatewaySlotCredRuntime {
+    async fn lock_grant(&self, vm_id: &str) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        Some(
+            self.codex_per_slot_refresher
+                .as_ref()?
+                .slot_lock(vm_id)
+                .lock_owned()
+                .await,
+        )
+    }
+
+    fn check_grant(
+        &self,
+        vm_id: &str,
+        grant: &scheduler_proto::CodexGrant,
+    ) -> Result<(), CodexCredError> {
+        let current = self
+            .vm_store
+            .read(vm_id)
+            .map_err(|_| CodexCredError::new(500, "vm_read_failed", "读取槽位记录失败"))?
+            .ok_or_else(|| CodexCredError::new(404, "vm_not_found", "VM not found"))?;
+        if record_grant(&current) != *grant {
+            return Err(CodexCredError::new(
+                409,
+                "account_changed",
+                "槽位授权已更换",
+            ));
+        }
+        Ok(())
+    }
+
     async fn refresh_per_slot(&self, vm_id: &str, vm: &Value) -> Result<Value, CodexCredError> {
-        let slot_lock = self
-            .codex_per_slot_refresher
-            .as_ref()
-            .map(|r| r.slot_lock(vm_id));
-        let _guard = match slot_lock.as_ref() {
-            Some(lock) => Some(lock.lock().await),
-            None => None,
-        };
+        let _guard = self.lock_grant(vm_id).await;
+        self.check_grant(vm_id, &refresh_grant(vm))?;
         let accounts = read_codex_accounts(&self.project_root, vm_id);
         let refresh_tok = accounts
             .first()
@@ -2729,7 +2755,7 @@ impl GatewaySlotCredRuntime {
             ));
         }
 
-        let account = vm2_schedcfg::codex::codex_chatgpt_account_session_key(vm);
+        let account = refresh_grant(vm);
         let tokens = match self
             .exchange_codex_refresh_token(&refresh_tok, proxy_url.as_deref())
             .await
@@ -2742,14 +2768,15 @@ impl GatewaySlotCredRuntime {
                         account,
                         fail.description.as_deref().unwrap_or("oauth_revoked"),
                         Some(fail.status),
-                    );
+                    )
+                    .await;
                 }
                 return Err(CodexCredError::new(502, fail.code, fail.message));
             }
         };
 
         let mut out = self
-            .commit_codex_tokens(vm_id, &tokens, "codex-refresh", false)
+            .commit_codex_tokens(vm_id, &tokens, "codex-refresh", Some(&account))
             .await?;
         if let Some(ref refresher) = self.codex_per_slot_refresher {
             refresher.record_rotation(vm_id, &tokens.access_token);
@@ -3596,6 +3623,93 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    pub(crate) async fn late_grant(id: &str, owner: Option<&str>, success: bool) -> Value {
+        late_grant_with(id, owner, success, async || {}).await
+    }
+
+    pub(crate) async fn late_grant_with(
+        id: &str,
+        owner: Option<&str>,
+        success: bool,
+        step: impl AsyncFn(),
+    ) -> Value {
+        let (dir, mut runtime) = grant_fixture().await;
+        let rt = Arc::get_mut(&mut runtime).unwrap();
+        Arc::get_mut(&mut rt.codex_supervisor)
+            .unwrap()
+            .use_per_slot_fixture();
+        let initial = if success { Some("fake-a") } else { owner };
+        let vm = json!({"id":id,"platform":"openai","status":"running","schedulable":true,
+            "codex":{"_token_version":1,"chatgpt_account_id":initial}});
+        seed_codex_vm(rt, id, vm.clone());
+        let request = refresh_grant(&vm);
+        step().await;
+        let tokens = |account: Option<&str>| ParsedCodexTokens {
+            account_id: account.map(str::to_owned),
+            ..Default::default()
+        };
+        if !success {
+            rt.commit_codex_tokens(id, &tokens(Some("fake-a")), "codex-import", None)
+                .await
+                .unwrap();
+            step().await;
+        }
+        rt.commit_codex_tokens(id, &tokens(owner), "codex-edit", None)
+            .await
+            .unwrap();
+        let store = Vm2Store::from_gateway(&rt.gateway_store);
+        let pg = std::env::var_os("QUOTA_TEST_DATABASE_URL").is_some();
+        let before = read_codex_accounts(&dir, id);
+        step().await;
+        if success {
+            if pg {
+                let _ = store
+                    .codex_slot_runtime()
+                    .set_refresh_error(
+                        id,
+                        "oauth_revoked",
+                        "2026-01-01T00:00:00.000Z",
+                        vm2_schedcfg::codex::chatgpt_id_key(owner).as_deref(),
+                    )
+                    .await
+                    .unwrap()
+                    .into_parts();
+            }
+            let _ = rt
+                .commit_codex_tokens(id, &tokens(initial), "codex-refresh", Some(&request))
+                .await;
+        } else {
+            rt.handle_shared_refresh_error(id, request, "reauth_required", 401, "fake revoked")
+                .await;
+        }
+        let mut after = to_serde(&JsValue::Object(rt.vm_store.read(id).unwrap().unwrap()));
+        let unchanged = before == read_codex_accounts(&dir, id);
+        let error = if pg {
+            store
+                .codex_slot_runtime()
+                .get(id)
+                .await
+                .unwrap()
+                .and_then(|row| row.refresh_error)
+        } else {
+            None
+        };
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(after["codex"]["chatgpt_account_id"], json!(owner));
+        assert_eq!(
+            after["codex"]["_token_version"].as_f64(),
+            Some(if success { 2.0 } else { 3.0 })
+        );
+        assert_eq!(after["status"], "running");
+        assert_eq!(after["schedulable"], true);
+        assert!(unchanged);
+        if pg {
+            assert_eq!(error.as_deref(), success.then_some("oauth_revoked"));
+        }
+        after["id"] = json!("vm-test");
+        after
+    }
+
     pub(crate) async fn grant_fixture() -> (PathBuf, Arc<GatewaySlotCredRuntime>) {
         let pg = std::env::var("QUOTA_TEST_DATABASE_URL").ok();
         let (dir, rt, _) = match pg {
@@ -3622,16 +3736,12 @@ pub(crate) mod tests {
         };
         seed_codex_vm(rt, id, vm(a));
         let request = rt.vm_store.read(id).unwrap().unwrap();
-        let account = crate::cp_routes::vm_codex::codex_record_account(&request);
-        assert!(account.is_some());
+        let account = record_grant(&request);
+        assert!(!account.account_key.is_empty());
         seed_codex_vm(rt, id, vm(b));
-        let err = rt.handle_shared_refresh_error(
-            id,
-            account,
-            "reauth_required",
-            401,
-            "fake grant revoked",
-        );
+        let err = rt
+            .handle_shared_refresh_error(id, account, "reauth_required", 401, "fake grant revoked")
+            .await;
         assert_eq!(err.code, "oauth_revoked");
         let after = to_serde(&JsValue::Object(rt.vm_store.read(id).unwrap().unwrap()));
         assert_eq!(after["status"], "running", "{context} grant switch");
@@ -3660,13 +3770,15 @@ pub(crate) mod tests {
         seed_codex_vm(&rt, vm_id, vm.clone());
 
         // 1. Transient 503 error must NOT mark slot dead.
-        let transient_err = rt.handle_shared_refresh_error(
-            vm_id,
-            None,
-            "codex_kernel_unavailable",
-            503,
-            "shared kernel restarting",
-        );
+        let transient_err = rt
+            .handle_shared_refresh_error(
+                vm_id,
+                refresh_grant(&vm),
+                "codex_kernel_unavailable",
+                503,
+                "shared kernel restarting",
+            )
+            .await;
         assert_eq!(transient_err.status, 503);
         assert_eq!(transient_err.code, "codex_kernel_unavailable");
         let after_transient = to_serde(&JsValue::Object(rt.vm_store.read(vm_id).unwrap().unwrap()));
@@ -3677,13 +3789,15 @@ pub(crate) mod tests {
 
         // 2. Shared kernel `reauth_required` maps to `oauth_revoked` and marks slot dead/paused.
         let notified = wake.notified();
-        let revoked_err = rt.handle_shared_refresh_error(
-            vm_id,
-            None,
-            "reauth_required",
-            401,
-            "refresh token revoked by upstream",
-        );
+        let revoked_err = rt
+            .handle_shared_refresh_error(
+                vm_id,
+                refresh_grant(&vm),
+                "reauth_required",
+                401,
+                "refresh token revoked by upstream",
+            )
+            .await;
         assert_eq!(revoked_err.status, 502);
         assert_eq!(revoked_err.code, "oauth_revoked");
         tokio::time::timeout(Duration::from_secs(1), notified)

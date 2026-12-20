@@ -3,7 +3,7 @@ import { isCragPayloadTag, kernelReleaseHttpStatus } from '../admin/release-kern
 import { isReleaseTag } from '../admin/release.mjs'
 import { isCustomKvmMode } from './custom-os-runtime.mjs'
 import { runFleetUpdate, selectFleetTargets } from './fleet-update.mjs'
-import { installKernelTargets } from './kernel-install.mjs'
+import { cragCatalogOptions, installKernelTargets } from './kernel-install.mjs'
 import { isKvmRuntime } from './runtime-kind.mjs'
 import { resolveKernelDataplane } from './slot-engine.mjs'
 import { isCodexVm } from './vm-kind.mjs'
@@ -202,16 +202,28 @@ export async function reconcileFleet(
     pulledRelease = pulled.release || null
   }
 
-  const cragEntry = wantCrag ? readCatalogFn(projectRoot).find((item) => item.id === 'crag') || null : null
-  const targetPin = wantCrag ? resolveTargetPin(cragEntry, normalizedTag) : null
-  const targetMismatch = Boolean(
-    (targetPin?.expected_tag && cragEntry?.release_tag !== targetPin.expected_tag) ||
-      (targetPin?.payload_tag && cragEntry?.payload_tag !== targetPin.payload_tag),
-  )
-  const pendingPullMismatch = Boolean(dryRun && pullCrag) && (!cragEntry?.ready || targetMismatch)
-
   const slots = selectFleetTargets(projectRoot, ids)
+  const catalogs = new Map()
+  const pins = new Map()
+  let wouldPull = false
+  function catalogFor(vm) {
+    const options = vm ? cragCatalogOptions(projectRoot, vm) : undefined
+    const key = `${options?.slotArch}/${!!options?.allowUnbundledStore}`
+    if (!catalogs.has(key)) {
+      catalogs.set(key, readCatalogFn(projectRoot, options).find((item) => item.id === 'crag') || null)
+    }
+    return catalogs.get(key)
+  }
   const items = slots.map((vm) => {
+    const cragEntry = wantCrag ? catalogFor(vm) : null
+    const targetPin = resolveTargetPin(cragEntry, normalizedTag)
+    if (targetPin) pins.set(vm.id, targetPin)
+    const targetMismatch = Boolean(
+      (targetPin?.expected_tag && cragEntry?.release_tag !== targetPin.expected_tag) ||
+        (targetPin?.payload_tag && cragEntry?.payload_tag !== targetPin.payload_tag),
+    )
+    const pendingPullMismatch = Boolean(dryRun && pullCrag) && (!cragEntry?.ready || targetMismatch)
+    wouldPull ||= pendingPullMismatch
     const plan = wantCrag
       ? classifySlotCragAction(vm, {
           routing,
@@ -240,49 +252,48 @@ export async function reconcileFleet(
   })
 
   if (!dryRun && wantCrag) {
-    const executable = items.filter((item) => ['hot_reload', 'update_stopped', 'recreate'].includes(item.action))
+    const executable = items.filter((row) => {
+      if (!['hot_reload', 'update_stopped', 'recreate'].includes(row.action)) return false
+      if (pins.has(row.id)) return true
+      row.ok = false
+      row.code = 'crag_package_missing'
+      row.error = '请先拉取 CRAG 发行包再执行更新'
+      return false
+    })
     if (executable.length) {
-      if (!targetPin) {
-        for (const row of executable) {
+      const targets = executable.map((row) => ({
+        id: row.id,
+        kernel: 'crag',
+        update_existing: true,
+        ...pins.get(row.id),
+      }))
+      const report = await installFn({
+        projectRoot,
+        targets,
+        routing,
+        watchdog,
+        poolScheduler,
+        ops,
+        cragSubscription,
+        releaseStoppedBinding,
+      })
+      const byId = new Map((report?.items || []).map((entry) => [entry.id, entry]))
+      for (const row of executable) {
+        const outcome = byId.get(row.id)
+        if (!outcome) {
           row.ok = false
-          row.code = 'crag_package_missing'
-          row.error = '请先拉取 CRAG 发行包再执行更新'
+          row.code = 'kernel_install_missing_result'
+          row.error = '内核安装未返回槽位结果'
+          continue
         }
-      } else {
-        const targets = executable.map((row) => ({
-          id: row.id,
-          kernel: 'crag',
-          update_existing: true,
-          ...targetPin,
-        }))
-        const report = await installFn({
-          projectRoot,
-          targets,
-          routing,
-          watchdog,
-          poolScheduler,
-          ops,
-          cragSubscription,
-          releaseStoppedBinding,
-        })
-        const byId = new Map((report?.items || []).map((entry) => [entry.id, entry]))
-        for (const row of executable) {
-          const outcome = byId.get(row.id)
-          if (!outcome) {
-            row.ok = false
-            row.code = 'kernel_install_missing_result'
-            row.error = '内核安装未返回槽位结果'
-            continue
-          }
-          row.ok = outcome.ok === true
-          if (outcome.version) row.version = outcome.version
-          if (outcome.payload_tag) row.payload_tag = outcome.payload_tag
-          if (outcome.restarted !== undefined) row.restarted = outcome.restarted
-          if (outcome.rolled_back) row.rolled_back = true
-          if (!outcome.ok) {
-            row.code = outcome.code || 'kernel_install_failed'
-            row.error = outcome.error || 'CRAG 更新失败'
-          }
+        row.ok = outcome.ok === true
+        if (outcome.version) row.version = outcome.version
+        if (outcome.payload_tag) row.payload_tag = outcome.payload_tag
+        if (outcome.restarted !== undefined) row.restarted = outcome.restarted
+        if (outcome.rolled_back) row.rolled_back = true
+        if (!outcome.ok) {
+          row.code = outcome.code || 'kernel_install_failed'
+          row.error = outcome.error || 'CRAG 更新失败'
         }
       }
     }
@@ -330,6 +341,12 @@ export async function reconcileFleet(
   summary.failed += telemetryFailed
   const ok = summary.failed === 0
 
+  if (wantCrag && !catalogs.size) catalogFor(null)
+  const entries = [...catalogs.values()]
+  const common = (key) => {
+    const value = entries[0]?.[key]
+    return value && entries.every((entry) => entry?.[key] === value) ? value : null
+  }
   return {
     ok,
     dry_run: dryRun,
@@ -338,13 +355,13 @@ export async function reconcileFleet(
     ...(wantCrag
       ? {
           crag_target: {
-            version: cragEntry?.version || null,
-            payload_tag: cragEntry?.payload_tag || null,
-            release_tag: cragEntry?.release_tag || null,
+            version: common('version'),
+            payload_tag: common('payload_tag'),
+            release_tag: common('release_tag'),
             ...(normalizedTag ? { requested_tag: normalizedTag } : {}),
-            ready: cragEntry?.ready === true,
+            ready: entries.every((entry) => entry?.ready === true),
             pulled: !!pulledRelease,
-            ...(dryRun && pullCrag ? { would_pull: pendingPullMismatch } : {}),
+            ...(dryRun && pullCrag ? { would_pull: wouldPull } : {}),
           },
         }
       : {}),

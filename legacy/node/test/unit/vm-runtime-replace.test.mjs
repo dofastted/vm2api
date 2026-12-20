@@ -171,15 +171,20 @@ test('crash-looping kvm runner is replaced and recreated on reload even on the r
 
 test('ensureSlotImage refreshes a cached tag and falls back to it when the registry is unreachable', async () => {
   const calls = []
-  const registry = (pullOk) => (argv) => {
-    calls.push(argv.slice(0, 3).join(' '))
-    return { ok: argv[1] === 'pull' ? pullOk : true }
+  const registry = (pullOk, arch = 'amd64') => (argv) => {
+    calls.push(argv.join(' '))
+    if (argv[1] === 'image') return { ok: true, stdout: JSON.stringify([{ Os: 'linux', Architecture: arch }]) }
+    return { ok: argv[1] === 'pull' && pullOk }
   }
   assert.equal((await ensureSlotImage('debian-12', { runtime: 'kvm', run: registry(true) })).action, 'pulled')
-  assert.deepEqual(calls, ['docker pull ghcr.io/dofastted/kin-kvm-debian:12'])
+  const image = 'ghcr.io/dofastted/kin-kvm-debian:12'
+  const refresh = [`docker pull --platform linux/amd64 ${image}`, `docker image inspect ${image}`]
+  assert.deepEqual(calls, refresh)
   calls.length = 0
   assert.equal((await ensureSlotImage('debian-12', { runtime: 'kvm', run: registry(false) })).action, 'present')
-  assert.deepEqual(calls, ['docker pull ghcr.io/dofastted/kin-kvm-debian:12', 'docker image inspect'])
+  assert.deepEqual(calls, refresh)
+  const wrong = await ensureSlotImage('debian-12', { run: registry(false, 'arm64') })
+  assert.equal(wrong.ok, false)
 })
 
 test('unbound slot does not recreate for a missing desired network', (t) => {
@@ -469,6 +474,13 @@ test('image pull and build leave the event loop responsive', async (t) => {
     path.join(dir, 'docker'),
     `#!${process.execPath}
 const operation = process.argv[2]
+const marker = process.argv[1] + '.built'
+const fs = require('node:fs')
+if (operation === 'build') fs.writeFileSync(marker, '')
+if (operation === 'image' && fs.existsSync(marker)) {
+  console.log(JSON.stringify([{ Os: 'linux', Architecture: 'amd64' }]))
+  process.exit(0)
+}
 setTimeout(() => process.exit(operation === 'build' ? 0 : 1), 150)
 `,
     { mode: 0o755 },

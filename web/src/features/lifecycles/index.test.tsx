@@ -32,6 +32,8 @@ import {
 } from './labels'
 
 const queryState = vi.hoisted(() => ({
+  role: 'user' as 'user' | 'admin' | 'super',
+  policies: [] as Record<string, unknown>[],
   viewTabOverride: null as 'ledger' | 'events' | null,
   summary: null as CredentialLifecycleOverviewSummary | null,
   lifecycles: [] as CredentialLifecycleSummary[],
@@ -57,7 +59,10 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
     (await importOriginal()) as typeof import('@tanstack/react-query')
   return {
     ...actual,
-    useQuery: ({ queryKey }: { queryKey: readonly unknown[] }) => {
+    useQuery: ({ queryKey, ...options }: { queryKey: readonly unknown[] }) => {
+      if (queryKey[1] === 'me') return { data: { role: queryState.role } }
+      if (queryKey[1] === 'credential-lifecycles')
+        queryState.policies.push(options)
       if (queryKey[1] === 'credential-lifecycles' && queryKey[2] === 'list') {
         queryState.lastLedgerParams = (queryKey[3] || {}) as Record<
           string,
@@ -276,6 +281,8 @@ describe('LifecyclesPage KPI summary and ledger view', () => {
       auto_close_cancelled: 1,
     }
     queryState.ledgerCalls = []
+    queryState.role = 'user'
+    queryState.policies = []
   })
 
   it('renders KPI cards, provider breakdown, filter toolbar, and ledger rows', () => {
@@ -308,6 +315,30 @@ describe('LifecyclesPage KPI summary and ledger view', () => {
       include_summary: 1,
     })
   })
+
+  it('revalidates tenant ledger and detail data and drops inactive cache entries', () => {
+    renderToStaticMarkup(<LifecyclesPage />)
+    expect(queryState.policies.length).toBeGreaterThan(0)
+    for (const policy of queryState.policies) {
+      expect(policy).toMatchObject({
+        staleTime: 0,
+        gcTime: 0,
+        refetchOnWindowFocus: true,
+        refetchInterval: 30_000,
+      })
+      expect(policy.placeholderData).toBeUndefined()
+    }
+  })
+
+  it.each(['admin', 'super'] as const)(
+    'keeps %s history on the normal cache policy',
+    (role) => {
+      queryState.role = role
+      renderToStaticMarkup(<LifecyclesPage />)
+      expect(queryState.policies[0].staleTime).toBe(15_000)
+      expect(queryState.policies[0].refetchInterval).toBeUndefined()
+    }
+  )
 
   it('computes deterministic since timestamps for time ranges', () => {
     const fixedNow = Date.parse('2026-12-06T12:00:00Z')

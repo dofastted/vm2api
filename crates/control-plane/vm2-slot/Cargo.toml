@@ -26,6 +26,7 @@ thiserror.workspace = true
 tokio.workspace = true
 tokio-postgres.workspace = true
 url.workspace = true
+vm2-core.workspace = true
 # vm2-oauth (S6b): the slot package reads/writes credentials through vm2-oauth's credential/import entry points.
 vm2-oauth.workspace = true
 
