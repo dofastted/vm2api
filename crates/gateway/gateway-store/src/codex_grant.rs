@@ -105,7 +105,7 @@ async fn claim(
         )
         .await?
     {
-        let mut extra = runtime
+        let extra = runtime
             .get::<_, Option<String>>(0)
             .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
         // 013 may have only the dedicated column. Contradictory metadata
@@ -115,9 +115,6 @@ async fn claim(
                 use sha2::{Digest, Sha256};
                 format!("openai:{:x}", Sha256::digest(id.as_bytes()))
             });
-        if let (Some(serde_json::Value::Object(fields)), Some(key)) = (&mut extra, &column) {
-            fields.entry("codex_quota_account").or_insert_with(|| key.clone().into());
-        }
         let marker = extra.as_ref().and_then(|e| e["codex_quota_account"].as_str())
             .filter(|key| key.starts_with("openai:"));
         if previous.is_none()
@@ -140,7 +137,7 @@ async fn claim(
             && held.is_none()
             && extra
                 .as_ref()
-                .is_some_and(|e| scheduler_proto::codex_quota::legacy_quota_owned(e, account))
+                .is_some_and(|e| scheduler_proto::codex_quota::legacy_quota_owned(e, column.as_deref(), account))
         {
             tx.execute(
                 "UPDATE codex_slot_runtime SET extra_json=(extra_json::jsonb || jsonb_build_object(

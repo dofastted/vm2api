@@ -767,6 +767,7 @@ pub(crate) fn runtime_grant_matches(vm: &Value, row: &Value) -> bool {
             grant_version(vm).is_none()
                 || scheduler_proto::codex_quota::legacy_quota_owned(
                     &row["extra"],
+                    chatgpt_account_key(row.get("chatgpt_account_id")).as_deref(),
                     codex_chatgpt_account_session_key(vm).as_deref(),
                 )
         }

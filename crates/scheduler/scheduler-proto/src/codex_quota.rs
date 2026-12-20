@@ -87,12 +87,19 @@ pub fn quota_account(session_key: &str) -> Option<&str> {
     (!k.is_empty() && !k.starts_with("codex_vm:")).then_some(k)
 }
 
-/// Before grant versions, passive rows already carried the hashed account. A slot
-/// fallback cannot establish ownership, nor can an explicitly versioned row.
-pub fn legacy_quota_owned(extra: &Value, account: Option<&str>) -> bool {
+/// A passive marker owns its windows. Only pre-marker rows (013) need
+/// the hashed dedicated column, never a replacement for a different marker.
+pub fn runtime_quota_account<'a>(extra: &'a Value, column: Option<&'a str>) -> Option<&'a str> {
+    match extra.get("codex_quota_account") {
+        Some(marker) => marker.as_str(),
+        None => column,
+    }
+}
+
+pub fn legacy_quota_owned(extra: &Value, column: Option<&str>, account: Option<&str>) -> bool {
     extra.get("codex_grant_version").is_none()
         && account.is_some_and(|key| {
-            key.starts_with("openai:") && extra["codex_quota_account"].as_str() == Some(key)
+            key.starts_with("openai:") && runtime_quota_account(extra, column) == Some(key)
         })
 }
 

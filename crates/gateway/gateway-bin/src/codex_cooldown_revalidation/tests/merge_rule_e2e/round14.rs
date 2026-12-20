@@ -559,3 +559,12 @@ async fn review4725_evidence() {
         evidence(&pg, column, Some(marker)).await;
     }
 }
+
+#[tokio::test]
+#[ignore = "isolated PG18"]
+async fn review4725_column_only() {
+    let _guard = PG_SLOT.lock().await;
+    let pg = fresh_database(CLOCK_T0 + 4).await.unwrap();
+    evidence(&pg, "fake-b", None).await;
+    evidence(&pg, "fake-b", Some("")).await;
+}
