@@ -431,6 +431,22 @@ describe('SummaryTab structured error diagnostics (#1845)', () => {
     expect(summaryHtml).toContain('safety_buffering=缺失')
     expect(summaryHtml).toContain('top_p=0.98')
     expect(summaryHtml).not.toContain('错误信息')
+    // Without a live slot reading (non-Codex / unreadable), the signal line stays hidden.
+    expect(summaryHtml).not.toContain('codex-degradation-signal')
+
+    const withSignalHtml = renderToStaticMarkup(
+      <TooltipProvider>
+        <SummaryTab
+          row={degradedRow}
+          scrollToRedirect={false}
+          codexSignal={{ vmId: 'vm-11', count: 2, threshold: 3 }}
+        />
+      </TooltipProvider>
+    )
+    expect(withSignalHtml).toContain('data-slot="codex-degradation-signal"')
+    expect(withSignalHtml).toContain('该账号当前降智信号 2/3')
+    expect(withSignalHtml).toContain('不是这条日志写入时的计数')
+    expect(withSignalHtml).toContain('查看槽位')
 
     const cellHtml = renderToStaticMarkup(
       <TooltipProvider>

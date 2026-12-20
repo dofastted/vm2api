@@ -1,5 +1,4 @@
-import type { OpenAiDegradationState, Vm } from '@/types/panel-vm'
-import { fmtAgo } from '@/lib/format'
+import type { Vm } from '@/types/panel-vm'
 import { cn } from '@/lib/utils'
 import { isCodexVm } from '@/lib/vm-kind'
 import {
@@ -7,56 +6,7 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
-
-function sourceLabel(source?: string | null): string | null {
-  switch (source) {
-    case 'passive':
-      return '被动流量检测'
-    case 'audio_probe':
-      return '音频探针'
-    case 'manual_recover':
-      return '手动恢复'
-    default:
-      return source || null
-  }
-}
-
-function degradationTooltip(
-  deg: OpenAiDegradationState | null | undefined
-): string {
-  if (!deg) return '尚未执行 OpenAI 降级探测'
-  const lines: string[] = []
-  if (deg.status === 'degraded') {
-    lines.push(`模型降级（连续 ${deg.consecutive_degraded} 次）`)
-  } else if (deg.status === 'normal') {
-    lines.push(
-      deg.detection_source === 'passive'
-        ? '模型正常（被动流量指纹正常）'
-        : '模型正常（音频探针通过）'
-    )
-  } else {
-    lines.push('尚未完成有效降级探测')
-  }
-  if (deg.restricted) {
-    lines.push('已置入受限状态（需手动恢复；测试与生图密钥不受影响）')
-  }
-  const src = sourceLabel(deg.detection_source)
-  if (src) lines.push(`检测来源：${src}`)
-  if (deg.last_model) lines.push(`模型：${deg.last_model}`)
-  if (deg.last_probe_detail) lines.push(`最近结果：${deg.last_probe_detail}`)
-  if (deg.last_action && deg.last_action !== '-') {
-    lines.push(`最近动作：${deg.last_action}`)
-  }
-  if (deg.last_probe_at) {
-    lines.push(`最近检测：${fmtAgo(deg.last_probe_at)}`)
-  }
-  if (deg.last_error) {
-    lines.push(
-      `最近瞬时错误：${deg.last_error}${deg.last_error_at ? ` (${fmtAgo(deg.last_error_at)})` : ''}`
-    )
-  }
-  return lines.join('\n')
-}
+import { degradationTooltip } from './openai-degradation-tooltip'
 
 export function OpenAiDegradationBadge({
   vm,

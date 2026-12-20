@@ -18,6 +18,7 @@ import { FleetPulse } from './fleet-pulse'
 import { geminiSlot } from './gemini-slot'
 import { VmThemeSwitch } from './list-page'
 import { OpenAiDegradationBadge } from './openai-degradation-badge'
+import { degradationTooltip } from './openai-degradation-tooltip'
 import { VmDetailCard } from './vm-detail-card'
 import { VmHeatmapMatrix } from './vm-heatmap-matrix'
 import {
@@ -3655,6 +3656,37 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
     expect(heatHtml).toContain('data-openai-degradation="degraded"')
     expect(heatHtml).toContain('data-openai-degradation="normal"')
     expect(heatHtml.match(/data-openai-degradation=/g)?.length).toBe(2)
+
+    // Tooltip: signal x/threshold, image keys still usable while restricted, next scheduled check.
+    const now = Date.parse('2026-12-21T00:00:00.000Z')
+    const restrictedTip = degradationTooltip(
+      {
+        status: 'degraded',
+        consecutive_degraded: 3,
+        restricted: true,
+        degraded_threshold: 3,
+        image_key_available: true,
+        scheduled_eligible: true,
+        next_scheduled_probe_at: '2026-12-21T00:12:00.000Z',
+      },
+      now
+    )
+    expect(restrictedTip).toContain('降智信号：3/3')
+    expect(restrictedTip).toContain('生图专属密钥仍可用')
+    expect(restrictedTip).toContain('下次定时检测：12 分钟后')
+    expect(restrictedTip).not.toContain('需手动恢复')
+    const normalTip = degradationTooltip(
+      {
+        status: 'normal',
+        consecutive_degraded: 0,
+        degraded_threshold: 3,
+        scheduled_eligible: false,
+      },
+      now
+    )
+    expect(normalTip).toContain('降智信号：0/3')
+    expect(normalTip).toContain('下次定时检测：仅手动')
+    expect(normalTip).not.toContain('生图专属密钥')
   })
 
   it('displays OpenAI session occupancy separately from live inflight request count across table, heatmap, and scheduling panel', () => {
