@@ -209,18 +209,16 @@ impl SchedulerEngine {
             None
         };
 
-        let parent_key = req
-            .parent_session_id
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .map(|pid| {
-                ScopedSessionKey::for_api_key(
-                    &pool.id,
-                    req.model_family,
-                    &req.api_key_scope.api_key_id,
-                    pid,
-                )
-            });
+        // A fallback pool has its own caller namespace. Recheck before charging a child.
+        let (parent_key, ancestors) = self.verified_lineage(req, pool, now).unzip();
+        // A repeated ID must not grow a cycle of retained C -> G -> C paths.
+        let mut ancestors = ancestors.flatten();
+        if let Some(prior) = ancestors
+            .as_ref()
+            .and_then(|path| path.find(&req.session_id))
+        {
+            ancestors = prior.parent.clone();
+        }
 
         // Claim the pool-level probeOne throttle slot BEFORE taking `NodeMutable` (zero nested
         // locks). Automatically rolls back via `Drop` if node/daily reservation fails below.
@@ -239,6 +237,12 @@ impl SchedulerEngine {
 
         let (lease_id, daily_check_info) = {
             let mut st = rt.inner.lock();
+
+            // Selection, the CAS and queue handoff may all precede a sync.
+            // Only charge the selected capacity while its version is current.
+            if self.config.load().config_version() != snap.config_version() {
+                return None;
+            }
 
             // Also covers pinned diagnostics, queue handoff and marks learned since selection.
             if req.input_audio
@@ -373,15 +377,19 @@ impl SchedulerEngine {
                 }
 
                 let mut need_evict_any = false;
+                let existing_turn = st.active_sessions.contains_key(session_key);
+                if existing_turn
+                    && st.active_session_parents.get(session_key) != parent_key.as_ref()
+                {
+                    return None;
+                }
+                let root = parent_key.as_ref().unwrap_or(session_key);
+                let already_active = st.has_online_root(root);
                 if cap.max_sessions > 0 {
-                    let already_active = st.active_sessions.contains_key(session_key);
-                    if !already_active && (st.active_sessions.len() as u32) >= cap.max_sessions {
+                    if !already_active && st.online_root_count() >= cap.max_sessions {
                         return None;
                     }
-                    let has_own_seat = st.has_seat_for(session_key, now)
-                        || parent_key
-                            .as_ref()
-                            .is_some_and(|pk| st.has_seat_for(pk, now));
+                    let has_own_seat = st.has_seat_for(root, now);
                     if !has_own_seat && st.occupied_seat_count_at(now) >= cap.max_sessions {
                         if !allow_lru_evict || !st.has_evictable_idle_held_seat(now, false) {
                             return None;
@@ -391,32 +399,27 @@ impl SchedulerEngine {
                 }
 
                 let mut need_evict_primary = false;
-                if parent_key.is_none() {
-                    if let Some(max_primary) = cap.max_primary_sessions {
-                        let already_active = st.active_primary_sessions.contains_key(session_key);
-                        if !already_active
-                            && (st.active_primary_sessions.len() as u32) >= max_primary
-                        {
+                if let Some(max_primary) = cap.max_primary_sessions {
+                    if !already_active && st.online_root_count() >= max_primary {
+                        return None;
+                    }
+                    let has_own_primary = already_active
+                        || st
+                            .held_seats
+                            .get(root)
+                            .is_some_and(|h| h.is_primary && h.held_until_ms > now);
+                    if !has_own_primary && st.occupied_primary_seat_count_at(now) >= max_primary {
+                        if !allow_lru_evict || !st.has_evictable_idle_held_seat(now, true) {
                             return None;
                         }
-                        let has_own_primary = already_active
-                            || st
-                                .held_seats
-                                .get(session_key)
-                                .is_some_and(|h| h.is_primary && h.held_until_ms > now);
-                        if !has_own_primary && st.occupied_primary_seat_count_at(now) >= max_primary
-                        {
-                            if !allow_lru_evict || !st.has_evictable_idle_held_seat(now, true) {
-                                return None;
-                            }
-                            need_evict_primary = true;
-                        }
+                        need_evict_primary = true;
                     }
-                } else if let (Some(max_sub), Some(pk)) =
+                }
+                if let (Some(max_sub), Some(pk)) =
                     (cap.max_subagents_per_session, parent_key.as_ref())
                 {
                     let cur_subs = st.active_subagents.get(pk).copied().unwrap_or(0);
-                    if cur_subs >= max_sub {
+                    if !existing_turn && cur_subs >= max_sub {
                         return None;
                     }
                 }
@@ -468,13 +471,20 @@ impl SchedulerEngine {
                 // Q1 = B: claim the single half-open probe atomically with the reservation.
                 st.note_reserved_for_transient_ban(&id, now);
                 if !req.is_ephemeral_probe {
+                    st.begin_root_turn(parent_key.as_ref().unwrap_or(session_key));
                     *st.active_sessions.entry(session_key.clone()).or_insert(0) += 1;
                     if let Some(mid) = req.machine_id.as_deref().filter(|s| !s.is_empty()) {
                         st.active_session_machines
                             .insert(session_key.clone(), CompactString::from(mid));
                     }
                     if let Some(pk) = parent_key.as_ref() {
-                        *st.active_subagents.entry(pk.clone()).or_insert(0) += 1;
+                        if st
+                            .active_session_parents
+                            .insert(session_key.clone(), pk.clone())
+                            .is_none()
+                        {
+                            *st.active_subagents.entry(pk.clone()).or_insert(0) += 1;
+                        }
                     } else {
                         *st.active_primary_sessions
                             .entry(session_key.clone())
@@ -585,6 +595,7 @@ impl SchedulerEngine {
             preserve_machine_home,
             session_key: session_key.clone(),
             parent_session_key: parent_key,
+            ancestors,
             daily_account_key: reserved_daily_account,
             account_key: reserved_account_key,
             reserved_at_ms: now,
@@ -608,11 +619,11 @@ impl SchedulerEngine {
         account_key: Option<&CompactString>,
     ) {
         let mut st = rt.inner.lock();
-        let released = st.live_leases.remove(lease_id);
-        if released {
-            st.in_flight = st.in_flight.saturating_sub(1);
-            rt.fast.dec_inflight();
+        if !st.live_leases.remove(lease_id) {
+            return;
         }
+        st.in_flight = st.in_flight.saturating_sub(1);
+        rt.fast.dec_inflight();
         st.committed_leases.remove(lease_id);
         if is_probe_one {
             st.probe_in_flight = false;
@@ -622,32 +633,33 @@ impl SchedulerEngine {
                 if *cnt <= 1 {
                     st.active_sessions.remove(session_key);
                     st.active_session_machines.remove(session_key);
+                    if let Some(pk) = st.active_session_parents.remove(session_key) {
+                        if let Some(count) = st.active_subagents.get_mut(&pk) {
+                            *count -= 1;
+                            if *count == 0 {
+                                st.active_subagents.remove(&pk);
+                            }
+                        }
+                    }
                 } else {
                     *cnt -= 1;
                 }
             }
-            if let Some(pk) = parent_session_key {
-                if let Some(cnt) = st.active_subagents.get_mut(pk) {
-                    if *cnt <= 1 {
-                        st.active_subagents.remove(pk);
-                    } else {
-                        *cnt -= 1;
-                    }
-                }
-            } else if let Some(cnt) = st.active_primary_sessions.get_mut(session_key) {
+            if parent_session_key.is_none()
+                && let Some(cnt) = st.active_primary_sessions.get_mut(session_key)
+            {
                 if *cnt <= 1 {
                     st.active_primary_sessions.remove(session_key);
                 } else {
                     *cnt -= 1;
                 }
             }
+            st.end_root_turn(parent_session_key.unwrap_or(session_key));
         }
         st.sync_fast(&rt.fast);
         drop(st);
-        if released {
-            if let Some(key) = account_key {
-                self.account_caps.release(key);
-            }
+        if let Some(key) = account_key {
+            self.account_caps.release(key);
         }
     }
 

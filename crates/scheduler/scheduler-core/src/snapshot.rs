@@ -281,6 +281,11 @@ impl IndexedSnapshot {
             .and_then(|o| o.as_ref())
     }
 
+    pub(crate) fn is_enabled_member(&self, pool: &PoolId, node: &NodeKey) -> bool {
+        self.get_node(node).is_some_and(|cfg| cfg.enabled)
+            && self.pools_for_node(node).contains(pool)
+    }
+
     pub fn pools_for_node(&self, node_key: &str) -> &[PoolId] {
         self.node_pools
             .get(node_key)

@@ -452,6 +452,9 @@ pub struct AcquireRequest {
     #[serde(default)]
     pub machine_id: Option<CompactString>,
     pub session_id: CompactString,
+    /// Original caller ID of a verified child with a derived scheduling ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_session_id: Option<CompactString>,
     /// Optional previous v1 derived session ID for read-only sticky lookup fallback
     /// during rolling upgrades from v1 to v2 session derivation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -547,6 +550,7 @@ impl Default for AcquireRequest {
             protocol: CompactString::default(),
             machine_id: None,
             session_id: CompactString::default(),
+            raw_session_id: None,
             legacy_session_id: None,
             session_id_source: None,
             parent_session_id: None,
@@ -880,6 +884,12 @@ pub struct DrainResponse {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct StickyQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_id: Option<CompactString>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_type: Option<NodeType>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<CompactString>,
     #[serde(default)]
     pub pool_id: Option<PoolId>,
     #[serde(default)]
@@ -899,6 +909,13 @@ pub struct StickyQuery {
 }
 
 impl StickyQuery {
+    pub fn matches_binding(&self, identity: &str, kind: NodeType, id: &str, key: &str) -> bool {
+        self.identity_id.as_deref().is_none_or(|s| s == identity)
+            && self.node_type.is_none_or(|t| t == kind)
+            && self.node_id.as_deref().is_none_or(|s| s == id)
+            && self.node_key.as_deref().is_none_or(|s| s == key)
+    }
+
     pub fn should_record_reset(&self) -> bool {
         self.record_reset.unwrap_or(true)
     }
@@ -978,6 +995,15 @@ pub struct LiveSessionEntry {
     pub session_id: CompactString,
     pub inflight: u32,
     pub is_primary: bool,
+    #[serde(default)]
+    pub subagents_running: u32,
+    #[serde(default)]
+    pub subagents_queued: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<CompactString>,
+    /// Codex history display deadline. This entry consumes no idle seat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recent_until_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_until_ms: Option<u64>,
 }
@@ -1008,10 +1034,16 @@ pub struct LiveNodeSnapshot {
     pub kernel_busy: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernel_ready_slots: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub online_sessions: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_sessions: Option<u32>,
     pub active_sessions: u32,
     pub max_sessions: u32,
     pub active_primary_sessions: u32,
     pub max_primary_sessions: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_subagents_per_session: Option<u32>,
     pub sessions: Vec<LiveSessionEntry>,
     /// Requests currently waiting on THIS node's sticky session gate (a session pinned to
     /// this node is in-flight and later turns of the same session queue behind it).

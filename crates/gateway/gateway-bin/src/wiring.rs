@@ -4320,6 +4320,7 @@ mod tests {
                 protocol: CompactString::const_new("anthropic"),
                 machine_id: None,
                 session_id: CompactString::const_new("sess-w1"),
+                raw_session_id: None,
                 legacy_session_id: None,
                 session_id_source: None,
                 parent_session_id: None,

@@ -507,6 +507,7 @@ pub(crate) fn build_action_acquire_request(
             None
         },
         session_id,
+        raw_session_id: None,
         legacy_session_id: None,
         session_id_source: None,
         parent_session_id: None,

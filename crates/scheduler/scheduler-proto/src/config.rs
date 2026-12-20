@@ -749,6 +749,12 @@ pub struct PoolConfig {
 }
 
 impl PoolConfig {
+    pub fn idle_window_ms(&self) -> u64 {
+        self.unbound_idle_first_window_seconds
+            .min(self.session_ttl_seconds)
+            .saturating_mul(1000)
+    }
+
     /// Resolve canonical main pool (`anthropic | openai | google`), auto-deriving
     /// from virtual pool ID or `provider_scope` when `main_pool` is omitted.
     pub fn resolved_main_pool(&self) -> Option<MainPoolKind> {

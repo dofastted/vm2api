@@ -390,6 +390,9 @@ async fn handle_delete_sticky(
     if !body.is_empty() {
         let body_q: StickyQuery = serde_json::from_slice(&body)
             .map_err(|e| ApiError(ScheduleError::BadRequest(format!("invalid json: {e}"))))?;
+        query.identity_id = body_q.identity_id.or(query.identity_id);
+        query.node_id = body_q.node_id.or(query.node_id);
+        query.node_type = body_q.node_type.or(query.node_type);
         if body_q.pool_id.is_some() {
             query.pool_id = body_q.pool_id;
         }

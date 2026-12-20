@@ -57,7 +57,9 @@ pub enum ProviderScope {
     Mixed,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelFamily {
     Claude,
@@ -471,7 +473,7 @@ pub enum ErrorClass {
 }
 
 /// Pool + model_family + api_key_id isolated session key used by both SessionGate and L1 session_sticks.
-#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub struct ScopedSessionKey {
     pub pool_id: PoolId,
     pub model_family: ModelFamily,

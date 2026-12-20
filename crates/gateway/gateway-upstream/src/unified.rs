@@ -709,6 +709,14 @@ impl FailoverRunner {
             effective_legacy_session_id: effective_legacy_session_id.as_ref(),
             effective_session_id_source: effective_session_id_source.as_ref(),
             effective_parent_session_id: effective_parent_session_id.as_ref(),
+            raw_session_id: effective_client_session_id.as_deref().filter(|id| {
+                facts.client_origin.is_verified_official_cc()
+                    && effective_session_id_source.as_deref() == Some("subagent")
+                    && effective_parent_session_id
+                        .as_deref()
+                        .is_some_and(|parent| parent != *id)
+                    && *id != session_id.as_str()
+            }),
             keep_pin_on_model_gate,
             session_affinity_first,
             gemini_quota_group: gemini_quota_group.as_ref(),
