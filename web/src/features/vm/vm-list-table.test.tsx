@@ -71,8 +71,11 @@ let mockIsMobile = false
 vi.mock('@/hooks/use-mobile', () => ({
   useIsMobile: () => mockIsMobile,
 }))
+// Keep the same spy across dynamic imports; Vitest resolves consecutive mocks in parallel.
+const openDetail = vi.hoisted(() => vi.fn())
 vi.mock('./vm-actions-context', () => ({
   useVmActions: () => ({
+    openDetail,
     openSupplierTag: vi.fn(),
     openSubscriptionExpiry: vi.fn(),
   }),
@@ -3982,14 +3985,7 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
       useQuery: () => ({ data: undefined }),
       useMutation: () => ({ mutate: vi.fn(), isPending: false }),
     }))
-    const openDetail = vi.fn()
-    vi.doMock('./vm-actions-context', () => ({
-      useVmActions: () => ({
-        openDetail,
-        openSupplierTag: vi.fn(),
-        openSubscriptionExpiry: vi.fn(),
-      }),
-    }))
+    openDetail.mockClear()
 
     try {
       const { VmTable: InteractiveVmTable } = await import('./vm-list-table')
@@ -4156,7 +4152,6 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
       vi.resetModules()
       vi.doUnmock('react')
       vi.doUnmock('@tanstack/react-query')
-      vi.doUnmock('./vm-actions-context')
     }
   })
 
@@ -4391,13 +4386,6 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
       useQuery: () => ({ data: undefined }),
       useMutation: () => ({ mutate: vi.fn(), isPending: false }),
     }))
-    vi.doMock('./vm-actions-context', () => ({
-      useVmActions: () => ({
-        openDetail: vi.fn(),
-        openSupplierTag: vi.fn(),
-        openSubscriptionExpiry: vi.fn(),
-      }),
-    }))
 
     const origWin = globalThis.window
     const origDoc = globalThis.document
@@ -4474,7 +4462,6 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
       vi.doUnmock('react')
       vi.doUnmock('@/hooks/use-virtualizer')
       vi.doUnmock('@tanstack/react-query')
-      vi.doUnmock('./vm-actions-context')
     }
   })
 })
