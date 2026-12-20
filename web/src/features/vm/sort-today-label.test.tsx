@@ -1842,6 +1842,54 @@ describe('VM destructive action confirmations', () => {
     }
   })
 
+  it('deduplicates each detail job until its own settlement and tracks every pending write', async () => {
+    const h = await setupStatefulQueryHarness()
+    const { useVmWrite } = await import('./use-vm-write')
+    const finish = new Map<string, () => void>()
+    const request = vi.fn(
+      (key: string) => new Promise<void>((resolve) => finish.set(key, resolve))
+    )
+    function Host({ path }: { path: string }) {
+      const write = useVmWrite('source', (key: string) => key, {
+        mutationFn: request,
+        lockKey: (key) => key,
+      })
+      return <button onClick={() => write.mutateAsync(path)} />
+    }
+    const submit = (path: string) => {
+      const button = h.render(Host, { path }) as ReactElement<{
+        onClick: () => Promise<void>
+      }>
+      return button.props.onClick
+    }
+    const pending = () =>
+      h.client.isMutating({ predicate: (m) => m.meta?.vmWrite === 'source' })
+    const probeClick = submit('/probe')
+    const probe = probeClick()
+    await expect(probeClick()).rejects.toThrow('操作正在进行')
+    const stopClick = submit('/stop')
+    const stop = stopClick()
+    await expect(stopClick()).rejects.toThrow('操作正在进行')
+    expect(pending()).toBe(2)
+    expect(request.mock.calls.map(([path]) => path)).toEqual([
+      '/probe',
+      '/stop',
+    ])
+    finish.get('/stop')!()
+    await stop
+    expect(pending()).toBe(1)
+    await expect(submit('/probe')()).rejects.toThrow('操作正在进行')
+    const retry = submit('/stop')()
+    await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(3))
+    finish.get('/probe')!()
+    await probe
+    expect(pending()).toBe(1)
+    finish.get('/stop')!()
+    await retry
+    expect(pending()).toBe(0)
+    h.unmount()
+  })
+
   it('keeps a submitted VM write in the cache and reports the receipt after unmount', async () => {
     const h = await setupStatefulQueryHarness()
     const { useVmWrite } = await import('./use-vm-write')

@@ -27,10 +27,15 @@ export function useBoundConfirm(value: unknown, pending = false) {
 export function useVmWrite<T, V = void, C = unknown>(
   id: string | undefined | ((variables: V) => string),
   action: string | ((variables: V) => string),
-  options: UseMutationOptions<T, Error, V, C>
+  {
+    lockKey,
+    ...options
+  }: UseMutationOptions<T, Error, V, C> & {
+    lockKey?: (variables: V) => string
+  }
 ): UseMutationResult<T, Error, V, C> {
   const mounted = useRef(true)
-  const lock = useRef(false)
+  const locks = useRef(new Set<string>())
   useEffect(() => {
     mounted.current = true
     return () => {
@@ -44,7 +49,7 @@ export function useVmWrite<T, V = void, C = unknown>(
       try {
         await options.onSettled?.(data, error, variables, result, context)
       } finally {
-        lock.current = false
+        locks.current.delete(lockKey?.(variables) ?? '')
         if (id && !mounted.current) {
           const name = typeof action === 'string' ? action : action(variables)
           const fallback = typeof id === 'function' ? id(variables) : id
@@ -72,17 +77,21 @@ export function useVmWrite<T, V = void, C = unknown>(
       }
     },
   })
+  // 并发时 observer 只跟随最后一次提交，按键防重须覆盖尚未重新渲染的连点。
+  const acquire = (variables: V | undefined) => {
+    const key = lockKey?.(variables as V) ?? ''
+    if (locks.current.has(key) || (!lockKey && mutation.isPending)) return false
+    locks.current.add(key)
+    return true
+  }
   return {
     ...mutation,
     mutate(...args) {
-      if (lock.current || mutation.isPending) return
-      lock.current = true
+      if (!acquire(args[0])) return
       mutation.mutate(...args)
     },
     mutateAsync(...args) {
-      if (lock.current || mutation.isPending)
-        return Promise.reject(new Error('操作正在进行'))
-      lock.current = true
+      if (!acquire(args[0])) return Promise.reject(new Error('操作正在进行'))
       return mutation.mutateAsync(...args)
     },
   }

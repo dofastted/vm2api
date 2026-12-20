@@ -14,6 +14,7 @@ import {
   type OpenaiQuotaPayload,
 } from '@/features/vm/openai-credits'
 import {
+  receiptId,
   useSlotAccount,
   vmQueryOptions,
   vmsListQueryOptions,
@@ -70,10 +71,13 @@ export function useOpenaiQuotaActions(vm: Vm) {
     onSuccess: async (data) => {
       await refreshAll()
       const message = formatOpenaiQuotaRefreshToast(data)
-      toast.success(mounted.current ? message : `${vm.id} · ${message}`)
+      const target = receiptId(data, mounted.current ? '' : vm.id)
+      toast.success(target ? `${target} · ${message}` : message)
     },
-    onError: (error: Error) =>
-      toast.error(`${vm.id} 刷新额度失败：${error.message}`),
+    onError: (error: Error & { data?: unknown }) =>
+      toast.error(
+        `${receiptId(error.data, vm.id)} 刷新额度失败：${error.message}`
+      ),
   })
 
   const reset = useMutation({
@@ -86,17 +90,20 @@ export function useOpenaiQuotaActions(vm: Vm) {
     onSuccess: async (data) => {
       setConfirm(false)
       await refreshAll()
+      const target = receiptId(data, vm.id)
       if (data?.warning === 'reset_credit_cache_refresh_failed') {
-        toast.warning(`${vm.id} 重置券已消费，但回读额度失败，请再点刷新`)
+        toast.warning(`${target} 重置券已消费，但回读额度失败，请再点刷新`)
         return
       }
-      toast.success(`${vm.id} 已使用一张重置券`)
+      toast.success(`${target} 已使用一张重置券`)
     },
     onSettled: () => {
       submitting.current = false
     },
-    onError: (error: Error) =>
-      toast.error(`${vm.id} 使用重置券失败：${error.message}`),
+    onError: (error: Error & { data?: unknown }) =>
+      toast.error(
+        `${receiptId(error.data, vm.id)} 使用重置券失败：${error.message}`
+      ),
   })
 
   const submit = (mutation: typeof refresh) => () => {

@@ -390,6 +390,7 @@ export function VmDetailBody({
   const jobKey = ['panel', 'vm-detail-job', id] as const
   const job = useVmWrite(id, (job: VmJob) => job.key, {
     mutationKey: jobKey,
+    lockKey: (j) => j.key,
     mutationFn: (j: VmJob) => j.run(),
     onSuccess: async (res, j) => {
       j.done?.(res)
@@ -397,11 +398,11 @@ export function VmDetailBody({
     },
     onError: (error: Error) => toast.error(error.message),
   })
-  const pendingKeys = useMutationState({
+  const pendingJobs = useMutationState({
     filters: { mutationKey: jobKey, status: 'pending' },
-    select: (m) => (m.state.variables as VmJob | undefined)?.key ?? '',
+    select: (m) => m.state.variables as VmJob,
   })
-  const busy = (key: string) => pendingKeys.includes(key)
+  const busy = (key: string) => pendingJobs.some((j) => j.key === key)
   const runJob = (j: VmJob): Promise<boolean> => {
     if (busy(j.key)) return Promise.resolve(false)
     return job.mutateAsync({ ...j, modal }).then(
@@ -1633,7 +1634,7 @@ export function VmDetailBody({
             }
             onSaveSeed={(next) => saveSeed.mutateAsync(next)}
             savingSeed={saveSeed.isPending}
-            savingOps={job.isPending && job.variables?.modal === 'ops'}
+            savingOps={pendingJobs.some((j) => j.modal === 'ops')}
             savingTimezone={saveTimezone.isPending}
             onTimezoneSave={(timezone) => saveTimezone.mutate({ timezone })}
             onTimezoneFollowProxy={() =>
@@ -1679,7 +1680,7 @@ export function VmDetailBody({
           aggregate={data.credential_aggregate ?? vm.credential_aggregate}
           history={data.credential_history ?? vm.credential_history}
           savingName={saveName.isPending}
-          savingProxy={job.isPending && job.variables?.modal === 'proxy'}
+          savingProxy={pendingJobs.some((j) => j.modal === 'proxy')}
           onSaveName={(name) => saveName.mutate(name)}
           onAction={act}
           busy={busy}
