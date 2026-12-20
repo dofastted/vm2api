@@ -94,7 +94,7 @@ async fn insert(pg: &vm2_store::Store, window: &str, pct: u32, extra: Value) -> 
     row
 }
 
-async fn cold(
+pub(super) async fn cold(
     store: &gateway_store::SchedulerPersistenceStore,
     disk: &Value,
     row: &Value,

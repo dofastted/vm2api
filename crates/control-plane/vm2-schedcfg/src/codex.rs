@@ -639,6 +639,54 @@ pub fn materialize_runtime_windows(
     Value::Object(backfill_codex_runtime_extra(&row, None))
 }
 
+/// Assign 5h and 7d together. `None` leaves a window in its normalized fields
+/// when a custom window occupies the other role.
+fn runtime_window_roles(
+    extra: &Map<String, Value>,
+    present: [bool; 2],
+) -> [Option<&'static str>; 2] {
+    // Node projects the same observation into both role and normalized keys.
+    // Only actual roles participate in implicit-minute inference and deduplication.
+    let raw = Value::Object(
+        extra
+            .iter()
+            .filter_map(|(key, value)| {
+                let key = key.strip_prefix("codex_")?;
+                (key.starts_with("primary_") || key.starts_with("secondary_"))
+                    .then(|| (key.to_owned(), value.clone()))
+            })
+            .collect(),
+    );
+    let windows = extract_codex_windows(&raw);
+    let preferred = ["secondary", "primary"];
+    let minutes = |role: &str| int_of(raw.get(format!("{role}_window_minutes")));
+    let mut owners = QuotaField::WINDOWS.map(|field| {
+        windows
+            .iter()
+            .find(|w| w.id == field.id())
+            .and_then(|w| w.role)
+            .or_else(|| {
+                preferred.into_iter().find(|role| {
+                    minutes(role).is_some_and(|m| Some(m as i64) == field.window_minutes())
+                })
+            })
+    });
+    // Minutes alone reserve a role, including custom durations. Give each
+    // remaining role to its usual window first, then to the unassigned sibling.
+    for (index, role) in preferred.into_iter().enumerate() {
+        if minutes(role).is_some() || owners.contains(&Some(role)) {
+            continue;
+        }
+        if let Some(target) = [index, 1 - index]
+            .into_iter()
+            .find(|&i| present[i] && owners[i].is_none())
+        {
+            owners[target] = Some(role);
+        }
+    }
+    owners
+}
+
 /// Backfill top-level `codex_slot_runtime` SQL columns (`reset_7d_at`, `used_7d_pct`, `reset_5h_at`,
 /// `used_5h_pct`, `limited_until_ms`, `usage_updated_at`) into an `extra` map even when `extra_json`
 /// already contains explicit `null` `codex_primary_*`/`codex_secondary_*` keys or only one window
@@ -666,6 +714,13 @@ pub fn backfill_codex_runtime_extra(
     // its original clock. Its SQL projection is not a new observation.
     let stored = Value::Object(merged_extra.clone());
     let fields = codex_quota_record::codex_reading_fields(Some(&stored), None);
+    let present = QuotaField::WINDOWS.map(|field| {
+        let id = field.id();
+        fields.get(field).is_some()
+            || !is_nullish(rt.get(format!("used_{id}_pct")))
+            || !is_nullish(rt.get(format!("reset_{id}_at")))
+    });
+    let [five_role, week_role] = runtime_window_roles(&merged_extra, present);
     // Resolve against the original reset/window clock before introducing the
     // SQL clock. A relative offset alone cannot supersede an absolute column.
     let has_boundary = |reset| {
@@ -674,10 +729,9 @@ pub fn backfill_codex_runtime_extra(
     };
     #[allow(clippy::too_many_arguments)]
     let backfill_window = |extra: &mut Map<String, Value>,
-                           target_id: &str,
+                           target_role: Option<&str>,
                            target_mins: f64,
                            preferred_role: &str,
-                           alt_role: &str,
                            legacy_prefix: &str,
                            sql_reset: Js<'_>,
                            sql_used: Js<'_>,
@@ -710,30 +764,6 @@ pub fn backfill_codex_runtime_extra(
                 extra.insert(used_key, json!(at));
             }
         }
-        // Resolve both roles from the original snapshot. Giving an empty role explicit
-        // minutes can reclassify the other role's implicit percentage on the next read.
-        let owner = extract_codex_windows(&snapshot_of(&stored))
-            .into_iter()
-            .find(|window| window.id == target_id)
-            .and_then(|window| window.role)
-            .or_else(|| {
-                [preferred_role, alt_role].into_iter().find(|role| {
-                    codex_window_id_from_minutes(int_of(
-                        extra.get(&format!("codex_{role}_window_minutes")),
-                    ))
-                    .as_deref()
-                        == Some(target_id)
-                })
-            });
-        let target_role = owner.or_else(|| {
-            [preferred_role, alt_role].into_iter().find(|role| {
-                let field = |suffix: &str| extra.get(&format!("codex_{role}_{suffix}"));
-                int_of(field("window_minutes")).is_none()
-                    && num_of(field("used_percent")).is_none()
-                    && !truthy(field("reset_at"))
-                    && int_of(field("reset_after_seconds")).is_none()
-            })
-        });
         let mut changed = false;
         if let Some(role) = target_role {
             let mins_key = format!("codex_{role}_window_minutes");
@@ -757,7 +787,7 @@ pub fn backfill_codex_runtime_extra(
             if let Some(v) = sql_reset {
                 // The preferred role falls back to this normalized key. When the
                 // other role owns the reset, don't give both windows its deadline.
-                if target_role == Some(alt_role) {
+                if target_role.is_some_and(|role| role != preferred_role) {
                     extra
                         .entry(format!("codex_{preferred_role}_reset_at"))
                         .or_insert(Value::Null);
@@ -778,10 +808,9 @@ pub fn backfill_codex_runtime_extra(
     let mut backfilled = false;
     if backfill_window(
         &mut merged_extra,
-        "7d",
+        week_role,
         10080.0,
         "primary",
-        "secondary",
         "codex_7d",
         prop(r, "reset_7d_at"),
         prop(r, "used_7d_pct"),
@@ -792,10 +821,9 @@ pub fn backfill_codex_runtime_extra(
     }
     if backfill_window(
         &mut merged_extra,
-        "5h",
+        five_role,
         300.0,
         "secondary",
-        "primary",
         "codex_5h",
         prop(r, "reset_5h_at"),
         prop(r, "used_5h_pct"),
