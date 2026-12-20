@@ -832,6 +832,7 @@ pub async fn handle_native_interactions(
             origin_pool_id: origin_pool_id.clone(),
             jev_downgrade_pool_id: None,
             api_key_scope: ApiKeyScope {
+                image_model_ids: None,
                 api_key_id: api_key.id.clone(),
                 pool_binding_mode,
                 default_pool_id: default_pool_id.clone(),
@@ -873,6 +874,7 @@ pub async fn handle_native_interactions(
             bypass_model_group_quota: false,
             transient_tried_nodes: Vec::new(),
             is_tool_continuation: false,
+            codex_response_node: None,
             max_wait_ms,
         };
 

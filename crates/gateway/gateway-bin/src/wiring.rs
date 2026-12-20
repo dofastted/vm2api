@@ -808,6 +808,8 @@ struct GatheredTopology {
     codex_daily_gate_enabled: bool,
     cluster_node_statuses: HashMap<String, String>,
     pg_ok: bool,
+    /// Whether `input.codex_runtime` was read (an empty map then means no rows).
+    codex_runtime_read: crate::codex_cooldown_revalidation::RuntimeRows,
 }
 
 fn current_epoch_ms() -> u64 {
@@ -1214,7 +1216,11 @@ impl RustTopologyController {
             ));
         }
         let api_endpoints = endpoints_res.unwrap_or_default();
-        let codex_runtime = codex_rt_res.unwrap_or_default();
+        use crate::codex_cooldown_revalidation::RuntimeRows;
+        let (codex_runtime, codex_runtime_read) = match codex_rt_res {
+            Ok(rows) => (rows, RuntimeRows::Loaded),
+            Err(_) => (HashMap::new(), RuntimeRows::Failed),
+        };
         let gemini_owners = gemini_owners_res.ok();
         let proxy_vals = proxies_res.unwrap_or_default();
         let proxy_rows = json_proxy_rows_to_js_objects(&proxy_vals);
@@ -1344,6 +1350,7 @@ impl RustTopologyController {
             codex_daily_gate_enabled,
             cluster_node_statuses,
             pg_ok,
+            codex_runtime_read,
         }
     }
 
@@ -1380,6 +1387,18 @@ impl RustTopologyController {
 
     fn push_telemetry(&self, gathered: &GatheredTopology, diff: bool) -> usize {
         let now_u64 = gathered.input.now_ms as u64;
+        if diff && self.inner.dataplane_platforms.codex {
+            let current = self.inner.engine.config_snapshot();
+            seed_newly_configured_codex_slots(
+                &self.inner.engine,
+                &current,
+                &current,
+                &gathered.raw_by_id,
+                &gathered.input.codex_runtime,
+                gathered.codex_runtime_read,
+                now_u64 as i64,
+            );
+        }
         let pool_cfg = PoolCfg::from_routing(&gathered.input.routing);
         let live_ctx = LiveCtx {
             omit_dynamic_quota: self.inner.dataplane_platforms.anthropic,
@@ -1595,6 +1614,7 @@ impl RustTopologyController {
                     &current,
                     &gathered.raw_by_id,
                     &gathered.input.codex_runtime,
+                    gathered.codex_runtime_read,
                     now_u64 as i64,
                 );
             }
@@ -1720,21 +1740,28 @@ pub(crate) fn seed_newly_configured_codex_slots(
     current: &scheduler_core::snapshot::IndexedSnapshot,
     raw_by_id: &HashMap<String, Value>,
     codex_runtime: &HashMap<String, Value>,
+    rows: crate::codex_cooldown_revalidation::RuntimeRows,
     now_ms: i64,
 ) -> usize {
     let slots = raw_by_id.iter().filter_map(|(id, vm)| {
         let key = format!("codex_vm:{id}");
         let node = current.get_node(&key)?;
-        if previous
-            .get_node(&key)
-            .is_some_and(|old| old.account_session_key == node.account_session_key)
+        let recovering = rows == crate::codex_cooldown_revalidation::RuntimeRows::Loaded
+            && engine.set_codex_seed_pending(&key, false);
+        if !recovering
+            && previous
+                .get_node(&key)
+                .is_some_and(|old| old.account_session_key == node.account_session_key)
+            && previous.raw.codex_grant_versions.get(key.as_str())
+                == current.raw.codex_grant_versions.get(key.as_str())
         {
             return None;
         }
         Some((vm.clone(), codex_runtime.get(id).cloned()))
     });
-    let seeded =
-        crate::codex_cooldown_revalidation::seed_scheduler_from_codex_slots(engine, slots, now_ms);
+    let seeded = crate::codex_cooldown_revalidation::seed_scheduler_from_codex_slots_read(
+        engine, slots, now_ms, rows,
+    );
     if seeded > 0 {
         info!(
             seeded,
@@ -1893,10 +1920,12 @@ pub(crate) fn merge_codex_runtime_event(
             carried: incoming.carried,
         },
     );
-    // A field keeps the carried flag of whichever event supplied the merged value.
+    // A field keeps the carried flag and the node frame of whichever event supplied the merged
+    // value.
     for (i, applied) in merged.applied.into_iter().enumerate() {
         if applied {
             target.carried[i] = incoming.carried[i];
+            target.passive_gens[i] = incoming.passive_gens[i];
         }
     }
     let mut patch = merged.extra;
@@ -1996,6 +2025,7 @@ fn current_codex_frame(engine: &SchedulerEngine, ev: &CodexRuntimePersistEvent) 
         .and_then(|node| node.account_session_key.as_deref())
         .and_then(scheduler_proto::codex_quota::quota_account);
     passive_account(ev) == current
+        && ev.grant_version == snapshot.raw.codex_grant_versions.get(key.as_str()).copied()
 }
 
 fn queue_codex_event(
@@ -2009,6 +2039,7 @@ fn queue_codex_event(
     // The new owner wins even on a millisecond tie with the previous owner's queued frame.
     if let Some(held) = pending.get_mut(ev.vm_id.as_str())
         && passive_account(held) == passive_account(&ev)
+        && held.grant_version == ev.grant_version
     {
         merge_codex_runtime_event(held, ev);
         return;
@@ -2024,18 +2055,37 @@ pub(crate) fn apply_queued_codex_event(
 ) -> Option<(
     vm2_store::repos::codex_slot_runtime::CodexSlotRuntimeRecord,
     bool,
+    scheduler_proto::codex_quota::Applied,
 )> {
     // Ownership may change while the batch waits for the PG lock.
     if !current_codex_frame(engine, ev) {
         return None;
     }
-    Some(apply_codex_runtime_event_to_record(
+    Some(apply_codex_runtime_event_to_record_applied(
         existing,
         ev,
         writer_now_ms,
     ))
 }
 
+/// The write-behind committed `ev` at row revision `rev`, its `applied` fields landing: the node
+/// learns that the frames it took them from are now the committed row value (#4680 review P1-2).
+pub(crate) fn ack_committed_codex_event(
+    engine: &SchedulerEngine,
+    ev: &CodexRuntimePersistEvent,
+    applied: scheduler_proto::codex_quota::Applied,
+    rev: u64,
+) {
+    engine.ack_codex_passive(
+        &format!("codex_vm:{}", ev.vm_id),
+        &ev.account_key,
+        ev.passive_gens,
+        applied,
+        Some(rev),
+    );
+}
+
+#[cfg(test)]
 pub(crate) fn apply_codex_runtime_event_to_record(
     existing: Option<vm2_store::repos::codex_slot_runtime::CodexSlotRuntimeRecord>,
     ev: &CodexRuntimePersistEvent,
@@ -2043,6 +2093,21 @@ pub(crate) fn apply_codex_runtime_event_to_record(
 ) -> (
     vm2_store::repos::codex_slot_runtime::CodexSlotRuntimeRecord,
     bool,
+) {
+    let (rec, changed, _) =
+        apply_codex_runtime_event_to_record_applied(existing, ev, writer_now_ms);
+    (rec, changed)
+}
+
+/// [`apply_codex_runtime_event_to_record`], also returning which fields of the event landed.
+fn apply_codex_runtime_event_to_record_applied(
+    existing: Option<vm2_store::repos::codex_slot_runtime::CodexSlotRuntimeRecord>,
+    ev: &CodexRuntimePersistEvent,
+    writer_now_ms: u64,
+) -> (
+    vm2_store::repos::codex_slot_runtime::CodexSlotRuntimeRecord,
+    bool,
+    scheduler_proto::codex_quota::Applied,
 ) {
     let mut rec =
         existing.unwrap_or_else(
@@ -2140,7 +2205,7 @@ pub(crate) fn apply_codex_runtime_event_to_record(
     }
 
     if !apply_window && !apply_credits && !apply_limited && !cleared_refresh_error {
-        return (rec, false);
+        return (rec, false, merged.applied);
     }
 
     let observed =
@@ -2158,7 +2223,11 @@ pub(crate) fn apply_codex_runtime_event_to_record(
     if rec.updated_at.as_str() < observed_iso.as_str() {
         rec.updated_at = observed_iso;
     }
-    (rec, credits_spendable_changed || cleared_refresh_error)
+    (
+        rec,
+        credits_spendable_changed || cleared_refresh_error,
+        merged.applied,
+    )
 }
 
 pub(crate) fn should_trigger_codex_runtime_topology_resync(
@@ -2247,13 +2316,15 @@ async fn flush_codex_runtime_batch(
         // Read, merge and write under the row lock: an official probe merging the same row
         // in between is neither lost nor overwritten.
         let mut credits_changed = false;
+        let mut applied = [false; 5];
         let merged = repo
             .merge_with(&vm_id, |existing| {
                 // A pre-lock clock would rank writes committed during our wait as future.
                 let writer_now_ms = vm2_store.now_ms() as u64;
-                let (next, changed) =
+                let (next, changed, landed) =
                     apply_queued_codex_event(engine, existing, &ev, writer_now_ms)?;
                 credits_changed = changed;
+                applied = landed;
                 Some(next)
             })
             .await;
@@ -2261,13 +2332,28 @@ async fn flush_codex_runtime_batch(
             Ok(committed) => {
                 // Defer cache invalidation to the batch throttler below; publishing per-row
                 // emits `sched:` immediately and bypasses the 5s topology resync throttle.
-                if committed.into_parts().0.is_none() {
+                let Some(saved) = committed.into_parts().0 else {
                     continue;
-                }
+                };
+                ack_committed_codex_event(
+                    engine,
+                    &ev,
+                    applied,
+                    vm2_store::repos::codex_slot_runtime::row_revision(Some(&saved)),
+                );
                 persisted_any = true;
                 batch_critical |= ev.critical || credits_changed;
             }
             Err(e) => {
+                // This batch is terminal. Release only its own pending generations
+                // so a later seed can reconcile them without inventing a commit.
+                engine.ack_codex_passive(
+                    &format!("codex_vm:{vm_id}"),
+                    &ev.account_key,
+                    ev.passive_gens,
+                    [true; 5],
+                    None,
+                );
                 warn!(
                     vm_id = %vm_id,
                     error = %e,
@@ -2342,9 +2428,9 @@ impl CodexPerSlotRefresher {
     }
 
     pub(crate) fn as_hook(self: Arc<Self>) -> CodexPerSlotRefreshHook {
-        Arc::new(move |vm_id: String| {
+        Arc::new(move |vm_id: String, grant| {
             let this = Arc::clone(&self);
-            Box::pin(async move { this.refresh_per_slot(&vm_id).await })
+            Box::pin(async move { this.refresh_for_grant(&vm_id, Some(grant)).await })
         })
     }
 
@@ -2440,7 +2526,16 @@ impl CodexPerSlotRefresher {
         }
     }
 
+    #[cfg(test)]
     pub(crate) async fn refresh_per_slot(&self, vm_id: &str) -> CodexAccessRefreshOutcome {
+        self.refresh_for_grant(vm_id, None).await
+    }
+
+    async fn refresh_for_grant(
+        &self,
+        vm_id: &str,
+        grant: Option<scheduler_proto::CodexGrant>,
+    ) -> CodexAccessRefreshOutcome {
         let vm_id = vm_id.trim();
         if vm_id.is_empty() {
             return CodexAccessRefreshOutcome::Skipped {
@@ -2454,6 +2549,27 @@ impl CodexPerSlotRefresher {
 
         let lock = self.slot_lock(vm_id);
         let _guard = lock.lock().await;
+        let current = || {
+            grant.as_ref().is_none_or(|expected| {
+                let store = vm2_slot::vm_file::VmStore::new(
+                    self.project_root.to_string_lossy().into_owned(),
+                    Arc::new(vm2_slot::util::SystemClock),
+                );
+                let Ok(Some(record)) = store.read(vm_id) else {
+                    return false;
+                };
+                let actual = crate::cp_routes::vm_codex::record_grant(&record);
+                actual.version == expected.version
+                    && scheduler_proto::codex_quota::quota_account(&actual.account_key)
+                        == scheduler_proto::codex_quota::quota_account(&expected.account_key)
+            })
+        };
+        let stale = || CodexAccessRefreshOutcome::Skipped {
+            reason: CompactString::const_new("account_changed"),
+        };
+        if !current() {
+            return stale();
+        }
 
         let mut accounts = read_codex_accounts(&self.project_root, vm_id);
         let (disk_access, refresh_token) = Self::first_account_tokens(&accounts);
@@ -2555,6 +2671,9 @@ impl CodexPerSlotRefresher {
         let raw_text = resp.text().await.unwrap_or_default();
         let payload: Value = serde_json::from_str(&raw_text).unwrap_or(Value::Null);
 
+        if !current() {
+            return stale();
+        }
         if let Some(reason) = Self::is_grant_dead_oauth_error(status, &payload, &raw_text) {
             if let Some(ref store) = self.vm2_store {
                 // The refresh token that failed is the credential file's first account, read
@@ -2579,14 +2698,11 @@ impl CodexPerSlotRefresher {
                 let vm_id_owned = vm_id.to_owned();
                 let reason_owned = Some(reason.to_string());
                 let at = store.now_iso();
-                tokio::spawn(async move {
-                    if persist_refresh_result_inner(store, vm_id_owned, reason_owned, at, account)
-                        .await
-                        && let Some(invalidate) = inv_slot.get()
-                    {
-                        invalidate();
-                    }
-                });
+                if persist_refresh_result_inner(store, vm_id_owned, reason_owned, at, account).await
+                    && let Some(invalidate) = inv_slot.get()
+                {
+                    invalidate();
+                }
             }
             return CodexAccessRefreshOutcome::GrantDead { reason };
         }
@@ -2683,19 +2799,17 @@ impl CodexPerSlotRefresher {
         self.recent_rotations
             .insert(vm_id.to_owned(), (new_access, Self::now_ms()));
 
-        // Best-effort async clear of stale `refresh_error` in PG `codex_slot_runtime`.
+        // Finish under the grant lock so an old clear cannot overtake a replacement.
         if let Some(ref store) = self.vm2_store {
             let store = store.clone();
             let inv_slot = Arc::clone(&self.list_cache_invalidator);
             let vm_id_owned = vm_id.to_owned();
             let at = store.now_iso();
-            tokio::spawn(async move {
-                if persist_refresh_result_inner(store, vm_id_owned, None, at, None).await
-                    && let Some(invalidate) = inv_slot.get()
-                {
-                    invalidate();
-                }
-            });
+            if persist_refresh_result_inner(store, vm_id_owned, None, at, None).await
+                && let Some(invalidate) = inv_slot.get()
+            {
+                invalidate();
+            }
         }
 
         CodexAccessRefreshOutcome::Rotated
@@ -4335,6 +4449,8 @@ mod tests {
             vm_id: CompactString::const_new("vm-c1"),
             account_key: CompactString::default(),
             carried: [false; 5],
+            passive_gens: [0; 5],
+            grant_version: None,
             observed_at_ms: now_ms,
             extra_patch: {
                 let mut m = Map::new();
@@ -4353,6 +4469,8 @@ mod tests {
             vm_id: CompactString::const_new("vm-c1"),
             account_key: CompactString::default(),
             carried: [false; 5],
+            passive_gens: [0; 5],
+            grant_version: None,
             observed_at_ms: now_ms + 500,
             extra_patch: {
                 let mut m = Map::new();
@@ -4571,6 +4689,8 @@ mod tests {
             vm_id: CompactString::const_new("vm-order"),
             account_key: CompactString::default(),
             carried: [false; 5],
+            passive_gens: [0; 5],
+            grant_version: None,
             observed_at_ms: t_new,
             extra_patch: {
                 let mut m = Map::new();
@@ -4599,6 +4719,8 @@ mod tests {
             vm_id: CompactString::const_new("vm-order"),
             account_key: CompactString::default(),
             carried: [false; 5],
+            passive_gens: [0; 5],
+            grant_version: None,
             observed_at_ms: t_old,
             extra_patch: {
                 let mut m = Map::new();
@@ -4911,7 +5033,15 @@ mod tests {
         });
         let cur1 = engine.config_snapshot();
         assert_eq!(
-            seed_newly_configured_codex_slots(&engine, &prev0, &cur1, &raw, &runtime, now as i64),
+            seed_newly_configured_codex_slots(
+                &engine,
+                &prev0,
+                &cur1,
+                &raw,
+                &runtime,
+                crate::codex_cooldown_revalidation::RuntimeRows::Loaded,
+                now as i64
+            ),
             1
         );
         assert!((live_5h("vm-1") - 75.0).abs() < 0.01);
@@ -4955,7 +5085,15 @@ mod tests {
         });
         let cur2 = engine.config_snapshot();
         assert_eq!(
-            seed_newly_configured_codex_slots(&engine, &prev1, &cur2, &raw, &runtime, now2 as i64),
+            seed_newly_configured_codex_slots(
+                &engine,
+                &prev1,
+                &cur2,
+                &raw,
+                &runtime,
+                crate::codex_cooldown_revalidation::RuntimeRows::Loaded,
+                now2 as i64
+            ),
             1
         );
         assert!((live_5h("vm-1") - 91.0).abs() < 0.01);
@@ -4980,7 +5118,15 @@ mod tests {
             cur3.get_node("codex_vm:vm-1").unwrap().account_session_key
         );
         assert_eq!(
-            seed_newly_configured_codex_slots(&engine, &prev2, &cur3, &raw, &runtime, now3 as i64),
+            seed_newly_configured_codex_slots(
+                &engine,
+                &prev2,
+                &cur3,
+                &raw,
+                &runtime,
+                crate::codex_cooldown_revalidation::RuntimeRows::Loaded,
+                now3 as i64
+            ),
             1
         );
         assert!((live_5h("vm-1") - 25.0).abs() < 0.01);

@@ -85,7 +85,7 @@ const LOAD_API_KEY_PG_BY_HASH_SQL: &str = r#"SELECT
     k.last_used_at,
     COALESCE(to_jsonb(k) ->> 'device_id_trust', 'trusted'),
     CASE WHEN to_jsonb(k) ? 'key_mode' THEN to_jsonb(k) ->> 'key_mode' ELSE 'standard' END,
-    to_jsonb(k) ->> 'image_billing'
+    to_jsonb(k) ->> 'image_billing', k.xmin::text
  FROM api_keys k
  LEFT JOIN users u ON u.id = k.user_id AND u.deleted_at IS NULL
  LEFT JOIN groups g ON g.id = COALESCE(k.group_id, 1) AND g.deleted_at IS NULL
@@ -137,7 +137,7 @@ const LOAD_API_KEY_PG_BY_ID_SQL: &str = r#"SELECT
     k.last_used_at,
     COALESCE(to_jsonb(k) ->> 'device_id_trust', 'trusted'),
     CASE WHEN to_jsonb(k) ? 'key_mode' THEN to_jsonb(k) ->> 'key_mode' ELSE 'standard' END,
-    to_jsonb(k) ->> 'image_billing'
+    to_jsonb(k) ->> 'image_billing', k.xmin::text
  FROM api_keys k
  LEFT JOIN users u ON u.id = k.user_id AND u.deleted_at IS NULL
  LEFT JOIN groups g ON g.id = COALESCE(k.group_id, 1) AND g.deleted_at IS NULL
@@ -291,13 +291,29 @@ pub(super) async fn load_api_key_pg_with_client(
 
     let mut allowed_pool_ids: Vec<PoolId> = Vec::new();
     let mut default_binding_pool_id: Option<String> = None;
-    if let Ok(pool_stmt) = client.prepare_cached(LOAD_API_KEY_POOLS_PG_SQL).await {
-        if let Ok(pool_rows) = client.query(&pool_stmt, &[&id]).await {
+    // A concurrent key+bindings commit must never combine two policy generations.
+    let bindings = async {
+        if key_mode == KeyMode::ImageOnly {
+            let version: String = row.get(45);
+            let sql = "SELECT b.pool_id, b.is_default::integer FROM api_key_pool_bindings b JOIN api_keys k ON k.id=b.api_key_id WHERE k.id=$1 AND k.xmin::text=$2 ORDER BY b.pool_id";
+            let stmt = client.prepare_cached(sql).await?;
+            return client.query(&stmt, &[&id, &version]).await;
+        }
+        let stmt = client.prepare_cached(LOAD_API_KEY_POOLS_PG_SQL).await?;
+        client.query(&stmt, &[&id]).await
+    }.await;
+    match bindings {
+        Err(_) if key_mode == KeyMode::ImageOnly => return Err(invalid_policy()),
+        Err(_) => {} // legacy schemas can predate the bindings table
+        Ok(pool_rows) => {
             for pr in pool_rows {
-                let pid: String = pr.get(0);
-                let is_def: i32 = pr.get(1);
+                let pid: String = pr.try_get(0).map_err(|_| invalid_policy())?;
+                let is_def: i32 = pr.try_get(1).map_err(|_| invalid_policy())?;
                 if key_mode == KeyMode::ImageOnly
-                    && (pid.trim().is_empty() || (is_def != 0 && default_binding_pool_id.is_some()))
+                    && (pid.trim().is_empty()
+                        || pid.starts_with("__virtual_")
+                        || !matches!(is_def, 0 | 1)
+                        || (is_def != 0 && default_binding_pool_id.is_some()))
                 {
                     return Err(invalid_policy());
                 }
@@ -315,15 +331,16 @@ pub(super) async fn load_api_key_pg_with_client(
     {
         return Err(invalid_policy());
     }
-    let effective_vm_pool_id = if group_type.trim().eq_ignore_ascii_case("gemini") {
-        None
-    } else {
-        vm_pool_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-    };
+    let effective_vm_pool_id =
+        if key_mode == KeyMode::ImageOnly || group_type.trim().eq_ignore_ascii_case("gemini") {
+            None
+        } else {
+            vm_pool_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
     if allowed_pool_ids.is_empty() {
         if let Some(pid) = &effective_vm_pool_id {
             allowed_pool_ids.push(CompactString::from(pid.as_str()));

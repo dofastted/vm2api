@@ -10,6 +10,8 @@ mod action_common;
 mod codex_ops;
 mod image_bridge;
 mod image_params;
+mod image_routes;
+pub use image_routes::{ImageRouteError, validate_and_save_image_policy};
 mod images;
 mod models_catalog;
 mod self_service;
@@ -17,7 +19,8 @@ mod user_usage;
 
 pub(crate) use action_common::{
     ActionAcquireSpec, action_timeouts_for_codex, build_action_acquire_request, codex_account_ref,
-    read_decompressed_request_parts, resolve_codex_env_generation, schedule_error_to_response,
+    codex_billing_account_id, read_decompressed_request_parts, resolve_codex_env_generation,
+    schedule_error_to_response,
 };
 use action_common::{
     ActionBillingLogSpec, MAX_ACTION_RESPONSE_BYTES, acquire_action_conc_and_recheck_quota,
@@ -56,7 +59,7 @@ use image_params::{
 pub use image_params::{is_multipart_form_data, normalize_image_edit_body};
 
 pub(crate) use images::handle_image_model_bridge;
-pub use images::handle_images;
+pub use images::{handle_images, prepare_image_acquire};
 
 pub(crate) use models_catalog::image_models_response;
 use models_catalog::resolve_pool_for_models_or_usage;

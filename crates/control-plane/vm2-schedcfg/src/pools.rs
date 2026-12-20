@@ -304,6 +304,9 @@ pub fn map_db_pool(p: &Value, pool_routing: Js<'_>, vcfg: &VirtualCfg) -> Value 
             .collect();
         m.insert("required_runtime_capabilities".into(), Value::Array(list));
     }
+    if prop(pv, "image_model_rules_invalid") == Some(&Value::Bool(true)) {
+        m.insert("image_model_rules_invalid".into(), Value::Bool(true));
+    }
     // 031: `...(Array.isArray(p.allowed_models) ? { allowed_models: trimmed non-empty } : {})`.
     if let Some(Value::Array(models)) = prop(pv, "allowed_models") {
         let list: Vec<Value> = models

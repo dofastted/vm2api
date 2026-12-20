@@ -1,9 +1,10 @@
 /**
- * Fetch amd64 runtime assets from vm2api application or CRAG component releases.
+ * Fetch runtime assets from vm2api application or CRAG component releases.
  * Callers verify and install the assets, then sync slots.
  * Redirects stay on GitHub hosts so a release payload cannot point the
  * control plane at an internal URL.
  */
+import { cragArchive } from './artifact-grant.mjs'
 import { inspectLinuxAmd64Elf } from '../vm/wrap-cli-runtime.mjs'
 import { GITHUB_REPO, githubApiHeaders, isReleaseTag, normalizeTag, normalizeVersion } from './release.mjs'
 
@@ -11,7 +12,8 @@ export const KERNEL_RELEASE_ASSET = 'kin-kernel'
 export const CLI_NODE_RELEASE_ASSET = 'cli-node'
 export const CC_NODE_RELEASE_ASSET = 'cc-node'
 export const KERNEL_CRAG_RELEASE_ASSET = 'kin-kernel-crag'
-export const CRAG_V2_RELEASE_ASSET = 'crag-v2-licensed-amd64.tar.gz'
+export const CRAG_V2_RELEASE_ASSET = cragArchive()
+const isCragArchive = (name) => name === cragArchive('amd64') || name === cragArchive('arm64')
 export const MAX_CRAG_V2_DOWNLOAD_BYTES = 512 * 1024 * 1024
 const CRAG_PAYLOAD_TAG_PATTERN = 'payload-\\d{4}\\.\\d{2}\\.\\d{2}-crag-(\\d+\\.\\d+\\.\\d+)(-legacy)?'
 const CRAG_PAYLOAD_TAG = new RegExp(`^${CRAG_PAYLOAD_TAG_PATTERN}$`)
@@ -98,12 +100,12 @@ export function isAllowedKernelUrl(raw, { redirect = false, crag = false } = {})
     if (
       crag &&
       new RegExp(
-        `^/${GITHUB_REPO}/releases/download/${CRAG_PAYLOAD_TAG_PATTERN}/crag-v2-licensed-amd64\\.tar\\.gz$`,
+        `^/${GITHUB_REPO}/releases/download/${CRAG_PAYLOAD_TAG_PATTERN}/crag-v2-licensed-(?:amd64|arm64)\\.tar\\.gz$`,
       ).test(url.pathname)
     )
       return true
     return new RegExp(
-      `^/${GITHUB_REPO}/releases/download/v\\d+\\.\\d+\\.\\d+/(?:${KERNEL_RELEASE_ASSET}|${CLI_NODE_RELEASE_ASSET}|${CC_NODE_RELEASE_ASSET}|${KERNEL_CRAG_RELEASE_ASSET}|crag-v2-licensed-amd64\\.tar\\.gz)$`,
+      `^/${GITHUB_REPO}/releases/download/v\\d+\\.\\d+\\.\\d+/(?:${KERNEL_RELEASE_ASSET}|${CLI_NODE_RELEASE_ASSET}|${CC_NODE_RELEASE_ASSET}|${KERNEL_CRAG_RELEASE_ASSET}|crag-v2-licensed-(?:amd64|arm64)\\.tar\\.gz)$`,
     ).test(url.pathname)
   }
   return (
@@ -124,7 +126,7 @@ export function selectReleaseAsset(payload, { name, maxBytes, missingCode, tooLa
   }
   const apiUrl = typeof asset.url === 'string' ? asset.url : ''
   const browserUrl = typeof asset.browser_download_url === 'string' ? asset.browser_download_url : ''
-  const scope = { crag: name === CRAG_V2_RELEASE_ASSET }
+  const scope = { crag: isCragArchive(name) }
   // A component download must belong to the exact published tag, not just the same version.
   const expected =
     scope.crag && isCragPayloadTag(payload.payload_tag)
@@ -236,7 +238,7 @@ export async function openKernelReleaseAsset(startUrl, fetchImpl = globalThis.fe
   const publicHeaders = { Accept: 'application/octet-stream', 'User-Agent': 'vm2api-release-check' }
   let headers = { ...publicHeaders }
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-    if (!isAllowedKernelUrl(current, { redirect: hop > 0, crag: label === CRAG_V2_RELEASE_ASSET })) {
+    if (!isAllowedKernelUrl(current, { redirect: hop > 0, crag: isCragArchive(label) })) {
       throw coded('kernel_redirect_blocked', 'GitHub 跳转到了不允许的地址')
     }
     if (hop === 0 && new URL(current).hostname === 'api.github.com')
@@ -244,7 +246,7 @@ export async function openKernelReleaseAsset(startUrl, fetchImpl = globalThis.fe
     const res = await fetchImpl(current, {
       headers,
       redirect: 'manual',
-      signal: AbortSignal.timeout(label === CRAG_V2_RELEASE_ASSET ? CRAG_DOWNLOAD_TIMEOUT_MS : DOWNLOAD_TIMEOUT_MS),
+      signal: AbortSignal.timeout(isCragArchive(label) ? CRAG_DOWNLOAD_TIMEOUT_MS : DOWNLOAD_TIMEOUT_MS),
     })
     if (res.status >= 300 && res.status < 400) {
       const loc = res.headers.get('location')
@@ -302,13 +304,17 @@ async function* kernelReleasePages(fetchImpl, maxPages) {
   }
 }
 
-export function selectCragV2Asset(payload) {
-  return selectReleaseAsset(payload, {
-    name: CRAG_V2_RELEASE_ASSET,
+export function selectCragV2Asset(payload, name = CRAG_V2_RELEASE_ASSET) {
+  const result = selectReleaseAsset(payload, {
+    name,
     maxBytes: MAX_CRAG_V2_DOWNLOAD_BYTES,
     missingCode: 'crag_v2_asset_missing',
     tooLargeCode: 'crag_v2_too_large',
   })
+  if (result.code === 'crag_v2_asset_missing' && name === cragArchive('arm64')) {
+    result.error = `所选版本缺少 ${name}，请选择提供 Linux ARM64 原生包的 CRAG 版本`
+  }
+  return result
 }
 
 function hasUniqueAssets(row, specs) {
@@ -374,7 +380,7 @@ export async function listKernelReleaseVersions({
   }
 }
 
-async function fetchCragPayloadRelease(version, fetchImpl, { legacy = false } = {}) {
+async function fetchCragPayloadRelease(version, fetchImpl, { legacy = false, cragAsset }) {
   // CRAG source is private. Only published component payloads are the public distribution channel.
   let incomplete
   for await (const rows of kernelReleasePages(fetchImpl, CRAG_RELEASES_MAX_PAGES)) {
@@ -384,7 +390,7 @@ async function fetchCragPayloadRelease(version, fetchImpl, { legacy = false } = 
       const tag = `v${parsed.baseVersion}`
       if (version && version !== tag) continue
       const release = { ...row, tag_name: tag, payload_tag: row.tag_name }
-      if (hasUniqueAssets(release, [selectCragV2Asset(release)])) return release
+      if (hasUniqueAssets(release, [selectCragV2Asset(release, cragAsset)])) return release
       incomplete ||= release
     }
   }
@@ -397,6 +403,7 @@ export async function fetchKernelReleaseMetadata({
   tag = '',
   kernel = 'cli-node',
   cragReleaseTag = '',
+  cragAsset = CRAG_V2_RELEASE_ASSET,
   fetchImpl = globalThis.fetch,
 } = {}) {
   const requested = String(tag || '').trim()
@@ -412,14 +419,14 @@ export async function fetchKernelReleaseMetadata({
     return { ...row, tag_name: `v${parsed.baseVersion}`, payload_tag: trimmed }
   }
   const legacyMatch = kernel === 'crag' ? /^v?(\d+\.\d+\.\d+)-legacy$/.exec(trimmed) : null
-  if (legacyMatch) return fetchCragPayloadRelease(`v${legacyMatch[1]}`, fetchImpl, { legacy: true })
+  if (legacyMatch) return fetchCragPayloadRelease(`v${legacyMatch[1]}`, fetchImpl, { legacy: true, cragAsset })
   const normalized = trimmed ? normalizeTag(trimmed) : ''
   if (trimmed && (!normalized || !isReleaseTag(normalized)))
     throw coded(
       'kernel_tag_invalid',
       kernel === 'crag' ? '请选择有效的 CRAG 版本或完整载荷标签' : 'Release tag 必须是 vX.Y.Z',
     )
-  if (kernel === 'crag') return fetchCragPayloadRelease(normalized, fetchImpl)
+  if (kernel === 'crag') return fetchCragPayloadRelease(normalized, fetchImpl, { cragAsset })
   const payload = await fetchReleaseJson(`${releasesUrl}/${normalized ? `tags/${normalized}` : 'latest'}`, fetchImpl)
   if (!isReleaseTag(payload?.tag_name) || (normalized && payload.tag_name !== normalized))
     throw coded('kernel_tag_invalid', 'GitHub Release 版本号不匹配')

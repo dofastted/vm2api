@@ -10,7 +10,7 @@ use vm2_store::repos::codex_slot_runtime::CodexSlotRuntimeRecord;
 
 // A real in-stream observer: SSE bytes through `observe`, the production tap callback and the
 // production write-behind hook, on the engine the test drives.
-fn stream_tap(
+pub(super) fn stream_tap(
     engine: &Arc<SchedulerEngine>,
     tx: &Sender<CodexRuntimePersistEvent>,
 ) -> CodexRateLimitTap {
@@ -19,17 +19,18 @@ fn stream_tap(
         Some(crate::wiring::build_codex_runtime_persist_hook(tx.clone())),
         NodeKey::from(NODE_KEY),
         "vm-test",
+        engine.config_snapshot().codex_grant(NODE_KEY).unwrap(),
     )
     .0
 }
 
-fn stream_frame(tap: &mut CodexRateLimitTap, limits: Value) {
+pub(super) fn stream_frame(tap: &mut CodexRateLimitTap, limits: Value) {
     let frame = json!({"type": "codex.rate_limits", "rate_limits": limits});
     tap.observe(format!("event: response\ndata: {frame}\n\n").as_bytes());
 }
 
 /// A standby: booted from the records committed at that moment and seeded like a restart.
-fn boot_standby(
+pub(super) fn boot_standby(
     vm: &Value,
     persisted: Option<&Value>,
     now: u64,
@@ -40,7 +41,7 @@ fn boot_standby(
     (Arc::new(engine), clock)
 }
 
-fn drain(rx: &mut Receiver<CodexRuntimePersistEvent>) -> Vec<CodexRuntimePersistEvent> {
+pub(super) fn drain(rx: &mut Receiver<CodexRuntimePersistEvent>) -> Vec<CodexRuntimePersistEvent> {
     std::iter::from_fn(|| rx.try_recv().ok()).collect()
 }
 
@@ -50,6 +51,9 @@ enum Event {
     TwoStreams,
     /// The first of those streams later reports only 7d; its event carries the stale 5h = 30.
     StreamWeekly,
+    /// The same stream then reports only a new 5h reset (`window_minutes` + `reset_at`, no
+    /// utilization). Its event carries the stream's stale 5h = 30 without sampling it again.
+    StreamReset,
     Passive,
     Opening,
     TiedPassive,
@@ -133,11 +137,15 @@ fn check_node(engine: &SchedulerEngine, expected: Values, context: &str) {
     );
 }
 
-type Row = Option<CodexSlotRuntimeRecord>;
+pub(super) type Row = Option<CodexSlotRuntimeRecord>;
 
 // CI uses the existing in-memory row fixture. On PG the same closure receives the
 // locked row, and the assertions read the committed data through a fresh query.
-async fn merge_row(pg: Option<&vm2_store::Store>, row: &mut Row, merge: impl FnOnce(Row) -> Row) {
+pub(super) async fn merge_row(
+    pg: Option<&vm2_store::Store>,
+    row: &mut Row,
+    merge: impl FnOnce(Row) -> Row,
+) {
     if let Some(store) = pg {
         let _ = store
             .codex_slot_runtime()
@@ -145,7 +153,10 @@ async fn merge_row(pg: Option<&vm2_store::Store>, row: &mut Row, merge: impl FnO
             .await
             .unwrap()
             .into_parts();
-    } else if let Some(saved) = merge(row.clone()) {
+    } else if let Some(mut saved) = merge(row.clone()) {
+        // The revision `merge_with` stamps under the lock.
+        let rev = vm2_store::repos::codex_slot_runtime::row_revision(row.as_ref()) + 1;
+        vm2_store::repos::codex_slot_runtime::set_row_revision(&mut saved, rev);
         *row = Some(saved);
     }
 }
@@ -227,6 +238,18 @@ async fn run(seed: u64, events: &[Event], pg: Option<&vm2_store::Store>) {
                 );
                 values[1] = Some(42);
                 values[3] = Some(reset * 1000);
+                stream = Some(first);
+                flush_test_frames(&engine, pg, &mut row, drain(&mut rx)).await;
+            }
+            StreamReset => {
+                let reset = now / 1000 + 4200;
+                let mut first = stream.take().expect("TwoStreams opened the stream");
+                stream_frame(
+                    &mut first,
+                    json!({"primary": {"window_minutes": 300, "reset_at": reset}}),
+                );
+                values[2] = Some(reset * 1000);
+                stream = Some(first);
                 flush_test_frames(&engine, pg, &mut row, drain(&mut rx)).await;
             }
             Passive | TiedPassive | TiedCreditFrame | Reset | Custom | Limited | OldFrame => {
@@ -454,7 +477,14 @@ async fn run(seed: u64, events: &[Event], pg: Option<&vm2_store::Store>) {
         }
         let passive = matches!(
             event,
-            Passive | TiedPassive | TiedCreditFrame | Reset | Custom | TwoStreams | StreamWeekly
+            Passive
+                | TiedPassive
+                | TiedCreditFrame
+                | Reset
+                | Custom
+                | TwoStreams
+                | StreamWeekly
+                | StreamReset
         );
         tenure_writes |= !matches!(
             event,
@@ -644,9 +674,9 @@ fn check_view(vm: &Value, persisted: Option<&Value>, now: u64, expected: Values,
 }
 
 // The PG fixture and the production test slot both use vm-test.
-static PG_SLOT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(super) static PG_SLOT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-async fn database() -> Option<vm2_store::Store> {
+pub(super) async fn database() -> Option<vm2_store::Store> {
     if std::env::var_os("QUOTA_TEST_DATABASE_URL").is_some() {
         Some(crate::wiring::quota_pg_tests::isolated_store().await)
     } else {
@@ -711,6 +741,19 @@ async fn review_promotion_credit() {
             Promotion,
             Restart,
         ],
+        database().await.as_ref(),
+    )
+    .await;
+}
+
+/// #4680 review P1-1 (`extra4680_partial`): after the two same-ms streams and the 7d-only frame,
+/// the first stream reports only a new 5h reset. Its 5h utilization was not sampled again.
+#[tokio::test]
+async fn extra4680_partial() {
+    let _guard = PG_SLOT.lock().await;
+    run(
+        10011,
+        &[TwoStreams, StreamWeekly, StreamReset, Restart, Promotion],
         database().await.as_ref(),
     )
     .await;
@@ -812,7 +855,7 @@ fn seed_tie_keeps_unflushed_local_passive() {
 
 /// The panel's 5h / 7d percentages for `vm` (vm.json merged with `persisted`) with the node's
 /// live passive samples overlaid, as the slot list shows them.
-fn panel_windows(
+pub(super) fn panel_windows(
     engine: &SchedulerEngine,
     vm: &Value,
     persisted: Option<&Value>,
@@ -820,7 +863,7 @@ fn panel_windows(
 ) -> (Option<f64>, Option<f64>) {
     let mut view = vm2_schedcfg::codex::merge_codex_runtime_into_vm(vm, persisted, now as f64);
     let account = vm2_schedcfg::codex::resolve_codex_account_session_key(&view);
-    let samples = engine.node_quota_samples(NODE_KEY, &account);
+    let samples = engine.codex_panel_samples(NODE_KEY, &account);
     crate::cp_wire::panel::apply_codex_samples(&mut view, samples, now as f64);
     let pct = |id: &str| {
         view["codex"]["usage"]["windows"]
@@ -1102,7 +1145,7 @@ async fn deterministic_quota_interleavings() {
             events.extend_from_slice(&block[..split]);
             events.extend([Opening, TiedPassive, Tick, TiedProbe]);
             events.extend([SwitchParked, Passive]);
-            events.extend([TwoStreams, StreamWeekly]);
+            events.extend([TwoStreams, StreamWeekly, StreamReset]);
             events.extend([
                 Gate,
                 FutureSample(0, true),

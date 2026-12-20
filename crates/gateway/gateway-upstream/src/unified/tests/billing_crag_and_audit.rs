@@ -5248,3 +5248,163 @@ pub(super) async fn intercept_propagates_across_all_four_usage_log_paths() {
 
     srv_handle.abort();
 }
+
+pub(super) async fn codex_billing_canonicalizes_openai_usage_account_and_fast_alias_priority() {
+    let auth_store = Arc::new(CaptureBillingAuthStore::new());
+    let auth_store_dyn: Arc<dyn gateway_store::AuthStore> = auth_store.clone();
+    let log_sink = Arc::new(CaptureLogSink::new());
+    let log_sink_dyn: Arc<dyn LogSink> = log_sink.clone();
+    let price_catalog = Arc::new(PriceCatalog::new());
+
+    let api_key = ApiKeyAuthRecord {
+        id: CompactString::const_new("key_codex_fast_1"),
+        rate_multiplier: 1.0,
+        ..ApiKeyAuthRecord::default()
+    };
+    let make_ctx = |req_id: &str| UnifiedRequestContext {
+        request_id: CompactString::from(req_id),
+        endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+        method: "POST".to_owned(),
+        path: "/v1/responses".to_owned(),
+        headers: HeaderMap::new(),
+        raw_body: Bytes::from_static(br#"{"model":"gpt-5.5-fast","input":"hi"}"#),
+        api_key: api_key.clone(),
+        client_ip: None,
+        device_id: None,
+        enabled_platforms: EnabledTargetPlatforms::all(),
+    };
+    let usage = FlatUsage {
+        input_tokens: Some(100_000),
+        output_tokens: Some(10_000),
+        cache_read_input_tokens: Some(20_000),
+        ..FlatUsage::default()
+    };
+
+    // 1. Codex `-fast` alias rewritten to base `up_model = "gpt-5.5"` with omitted/default
+    //    inbound service_tier must still bill at `priority` (2.5x) and write `openai:<acct>`.
+    for (req_id, inbound_tier) in [
+        ("req_codex_fast_none", None),
+        ("req_codex_fast_def", Some("default")),
+    ] {
+        record_usage_and_billing_standalone(
+            None,
+            &auth_store_dyn,
+            &log_sink_dyn,
+            &price_catalog,
+            None,
+            &make_ctx(req_id),
+            None,
+            "gpt-5.5-fast",
+            "gpt-5.5",
+            "vm-09",
+            "acct-chatgpt-9",
+            TargetChannel::CodexOAuth,
+            &usage,
+            &ExtraBillingUsage::default(),
+            true,
+            None,
+            false,
+            inbound_tier,
+            420,
+            None,
+            UnifiedUsageLogMeta::default(),
+        )
+        .await;
+    }
+
+    // 2. When Codex `account_id` falls back to `slot_id`, `usage_account_id` must stay `None`
+    //    instead of writing a bare `vm-09` into lifetime accounting.
+    record_usage_and_billing_standalone(
+        None,
+        &auth_store_dyn,
+        &log_sink_dyn,
+        &price_catalog,
+        None,
+        &make_ctx("req_codex_slot_only"),
+        None,
+        "gpt-5.5",
+        "gpt-5.5",
+        "vm-09",
+        "vm-09",
+        TargetChannel::CodexOAuth,
+        &usage,
+        &ExtraBillingUsage::default(),
+        false,
+        None,
+        false,
+        None,
+        200,
+        None,
+        UnifiedUsageLogMeta::default(),
+    )
+    .await;
+
+    let rows = log_sink.take_usage_rows();
+    assert_eq!(rows.len(), 3);
+    for idx in [0, 1] {
+        assert_eq!(
+            rows[idx].usage_account_id.as_deref(),
+            Some("openai:acct-chatgpt-9")
+        );
+        assert_eq!(rows[idx].account_id.as_deref(), Some("acct-chatgpt-9"));
+        assert_eq!(rows[idx].service_tier.as_deref(), Some("fast"));
+        assert!(
+            (rows[idx].total_cost.unwrap_or(0.0) - 2.025).abs() < 1e-6,
+            "expected priority total_cost $2.025, got {:?}",
+            rows[idx].total_cost
+        );
+    }
+    assert_eq!(rows[2].usage_account_id, None);
+    assert_eq!(rows[2].service_tier.as_deref(), Some("standard"));
+    assert!((rows[2].total_cost.unwrap_or(0.0) - 0.81).abs() < 1e-6);
+
+    // 3. Client-cancelled Codex `-fast` request also promotes `priority` and keeps canonical usage_account_id.
+    let cancel_ctx = make_ctx("req_codex_fast_cancel");
+    let cancel_billing = CancelledUsageBilling {
+        auth_store: &auth_store_dyn,
+        price_catalog: &price_catalog,
+        inbound_json: None,
+        target_channel: TargetChannel::CodexOAuth,
+        observed_usage: Some(&usage),
+        extra_billing: None,
+        persona_hide: None,
+        cache_ttl: None,
+        fast_mode: false,
+        service_tier: None,
+        upstream_service_tier: None,
+    };
+    let _ = enqueue_client_cancelled_usage_log(
+        None,
+        &log_sink_dyn,
+        None,
+        &cancel_ctx,
+        "gpt-5.5-fast",
+        Some("gpt-5.5"),
+        true,
+        ResolvedRequestLog::default(),
+        Instant::now(),
+        Some("vm-09"),
+        Some("acct-chatgpt-9"),
+        Some("openai:acct-chatgpt-9"),
+        Some("codex-kernel"),
+        1,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+        Some(cancel_billing),
+    );
+    let cancel_rows = log_sink.take_usage_rows();
+    assert_eq!(cancel_rows.len(), 1);
+    assert_eq!(
+        cancel_rows[0].usage_account_id.as_deref(),
+        Some("openai:acct-chatgpt-9")
+    );
+    assert_eq!(cancel_rows[0].service_tier.as_deref(), Some("fast"));
+    assert!((cancel_rows[0].total_cost.unwrap_or(0.0) - 2.025).abs() < 1e-6);
+}

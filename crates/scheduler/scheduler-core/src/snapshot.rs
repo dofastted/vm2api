@@ -264,6 +264,16 @@ impl IndexedSnapshot {
             .and_then(|&idx| self.raw.nodes.get(idx))
     }
 
+    pub fn codex_grant(&self, key: &str) -> Option<scheduler_proto::CodexGrant> {
+        let node = self.get_node(key)?;
+        (node.node_type == scheduler_proto::NodeType::CodexVm).then(|| {
+            scheduler_proto::CodexGrant {
+                account_key: node.account_session_key.clone().unwrap_or_default(),
+                version: self.raw.codex_grant_versions.get(key).copied(),
+            }
+        })
+    }
+
     pub fn get_node_rt(&self, node_key: &str) -> Option<&Arc<NodeRuntimeState>> {
         self.nodes_by_key
             .get(node_key)

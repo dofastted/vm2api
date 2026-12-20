@@ -622,6 +622,8 @@ pub struct ConfigSnapshot {
     pub nodes: Vec<BackendNodeConfig>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub gemini_turn_bindings: BTreeMap<NodeKey, GeminiTurnBinding>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub codex_grant_versions: BTreeMap<NodeKey, u64>,
     #[serde(default)]
     pub codex_quota: CodexQuotaPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -737,6 +739,9 @@ pub struct PoolConfig {
     /// Empty means unrestricted.
     #[serde(default)]
     pub allowed_models: Vec<CompactString>,
+    /// Preserve malformed legacy JSON separately from an intentionally empty allowlist.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub image_model_rules_invalid: bool,
     #[serde(default)]
     pub prompt_mask_mode: PromptMaskMode,
     #[serde(default)]
@@ -795,6 +800,7 @@ impl Default for PoolConfig {
             jev_profile: JevProfile::InheritGlobal,
             required_runtime_capabilities: Vec::new(),
             allowed_models: Vec::new(),
+            image_model_rules_invalid: false,
             prompt_mask_mode: PromptMaskMode::Inherit,
             members: Vec::new(),
         }
@@ -959,7 +965,7 @@ impl BackendNodeConfig {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApiKeyScope {
     #[serde(default)]
     pub api_key_id: CompactString,
@@ -972,6 +978,9 @@ pub struct ApiKeyScope {
     /// Empty means no additional model restriction.
     #[serde(default)]
     pub allowed_models: Vec<CompactString>,
+    /// Image-only requests carry the canonical ID first, then exact aliases and snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_model_ids: Option<Vec<String>>,
     #[serde(default)]
     pub owner_id: Option<CompactString>,
     /// When true, key may only use nodes explicitly owned by `owner_id`.
