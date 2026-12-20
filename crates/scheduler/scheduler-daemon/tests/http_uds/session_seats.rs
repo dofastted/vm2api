@@ -12,6 +12,7 @@ impl Drop for Scheduler {
         let _ = self.process.kill();
         self.process.wait().unwrap();
         let _ = std::fs::remove_file(&self.socket);
+        let _ = std::fs::remove_file(self.socket.with_extension("cap"));
     }
 }
 
@@ -20,9 +21,12 @@ impl Scheduler {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let socket = std::env::temp_dir().join(format!("seats-{}-{id}.sock", std::process::id()));
+        let capability = socket.with_extension("cap");
         let process = Command::new(env!("CARGO_BIN_EXE_kin-scheduler"))
             .arg("--socket")
             .arg(&socket)
+            .arg("--cap-file")
+            .arg(&capability)
             .args([
                 "--token",
                 TEST_TOKEN,
@@ -37,7 +41,9 @@ impl Scheduler {
             .unwrap();
         let mut daemon = Self { process, socket };
         tokio::time::timeout(Duration::from_secs(5), async {
-            while !daemon.socket.exists() {
+            // bind creates the socket path before listen. The daemon publishes
+            // its capability file only after the listener is ready.
+            while !capability.try_exists().unwrap() {
                 assert!(daemon.process.try_wait().unwrap().is_none());
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
