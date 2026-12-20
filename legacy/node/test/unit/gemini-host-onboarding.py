@@ -11,6 +11,7 @@ reaches the persisted state or the view.
 
 import hashlib
 import json
+import os
 import tempfile
 import threading
 import time
@@ -24,6 +25,9 @@ ROOT = Path(__file__).resolve().parents[4]
 spec = spec_from_file_location("gemini_host_onboarding", ROOT / "scripts/gemini-host.py")
 host_mod = module_from_spec(spec)
 spec.loader.exec_module(host_mod)
+spec = spec_from_file_location("gemini_onboarding_account", ROOT / "scripts/gemini_host_account.py")
+account_mod = module_from_spec(spec)
+spec.loader.exec_module(account_mod)
 
 ENV_ID = "gemini-" + "c" * 24
 LEGACY_ID = "gemini-" + "d" * 24
@@ -377,6 +381,165 @@ def test_init_validation_required_keeps_credential_and_retry_resumes():
             assert res["onboarding"]["steps"]["init"]["status"] == "completed"
             assert res["onboarding"]["current_step"] == "probe_models"
             host.close()
+
+
+def run_unified_init(load, *, onboard=None, polls=(), reload=None, profile_fields=None):
+    """Exercise the real account reader and host init with a fresh AGY 1.6 consumer profile."""
+    calls = []
+    loads = iter((load, reload))
+    operations = iter(polls)
+
+    def google(proxy, url, header=None, body=None, **kwargs):
+        assert proxy == PROXY
+        if url == account_mod.GOOGLE_USERINFO:
+            return 200, {"email": "pro@example.test"}
+        ua = next(h for h in header if h.startswith("User-Agent: "))
+        calls.append((url, body, ua))
+        if url.endswith(":loadCodeAssist"):
+            response = next(loads)
+        elif url.endswith(":onboardUser"):
+            response = onboard
+        elif url == "https://daily-cloudcode-pa.googleapis.com/v1internal/operations/fixture":
+            assert body is None  # GET
+            response = next(operations)
+        elif url.endswith(":fetchAvailableModels"):
+            return 200, {"models": {"gemini-3-pro": {}}}
+        elif url.endswith(":retrieveUserQuotaSummary"):
+            return 200, {"groups": []}
+        else:
+            raise AssertionError("unexpected upstream request")
+        assert response is not None, "unexpected onboarding request"
+        return response if isinstance(response, tuple) else (200, response)
+
+    def read(uid, proxy, method, *, profile, **kwargs):
+        assert method == "oauth"
+        return account_mod.probe_oauth(proxy, profile)
+
+    with (
+        tempfile.TemporaryDirectory(prefix="gemini-unified-init-") as tmp,
+        patch.object(host_mod, "check_root_owned"),
+        patch.object(host_mod, "profile_secrets", side_effect=fake_profile_secrets),
+        patch.object(host_mod, "read_account", side_effect=read),
+        patch.object(account_mod, "get_json", side_effect=google),
+        patch.object(account_mod.time, "sleep"),
+    ):
+        directory = Path(tmp)
+        host = make_host(directory, {ENV_ID: env_record(ENV_ID, 0)})
+        try:
+            cli = directory / ENV_ID / PROFILE_A / account_mod.TOKEN_DIR
+            cache = cli / "cache"
+            cache.mkdir(parents=True)
+            project_file = cache / "default_project_id.txt"
+            project_file.write_text("default-cli-project")
+            credential = cli / account_mod.TOKEN_NAME_UNIFIED
+            doc = {
+                "auth_method": "consumer",
+                "token": {"access_token": ACCESS, "expiry": "2099-01-01T00:00:00Z"},
+            }
+            doc.update(profile_fields if profile_fields is not None else {"unified": True})
+            credential.write_text(json.dumps(doc))
+            credential.chmod(0o600)
+            with host.lock:
+                host._onboarding_begin_locked(host.environments[ENV_ID], token_exchange="completed")
+            with patch.object(host, "env_uid", return_value=os.geteuid()):
+                res = host.request("onboarding-step", step_body("init"))
+            assert_no_secret(res)
+            assert_no_secret(json.loads((directory / "environments.json").read_text()))
+            init = res["onboarding"]["steps"]["init"]
+            if init["status"] == "completed":
+                assert res["onboarding"]["current_step"] == "probe_models"
+                assert project_file.read_text().strip() == init["project_id"]
+                assert json.loads((cache / "onboarding.json").read_text())["onboardingComplete"]
+            else:
+                assert project_file.read_text() == "default-cli-project"
+                assert not (cache / "onboarding.json").exists()
+                assert host_mod.onboarding_gated(host.environments[ENV_ID])
+            return init, calls
+        finally:
+            host.close()
+
+
+def test_unified_pro_polls_for_project_with_cli_metadata():
+    pro = {"id": "g1-pro-tier", "name": "Google AI Pro"}
+    init, calls = run_unified_init(
+        {"paidTier": pro, "allowedTiers": [{"id": "standard-tier", "isDefault": True}]},
+        onboard={"name": "operations/fixture"},  # protobuf omits done=false
+        polls=[
+            {"done": False},
+            {"done": True, "response": {"cloudaicompanionProject": {"id": "proj-polled"}}},
+        ],
+        reload={"paidTier": pro, "currentTier": {"id": "free-tier"}},
+    )
+    assert init["status"] == "completed" and init["project_id"] == "proj-polled"
+    assert init["plan_id"] == "g1-pro-tier"
+    metadata = {"ideType": "ANTIGRAVITY"}
+    assert [body for _, body, _ in calls[:5]] == [
+        {"metadata": metadata}, {"tierId": "free-tier", "metadata": metadata},
+        None, None, {"metadata": metadata},
+    ]
+    assert all(
+        ua.startswith("User-Agent: antigravity/cli/1.6.0 ") and "auth_method=consumer" in ua
+        for _, _, ua in calls
+    )
+    assert len(calls) == 7 and all(body == {"project": "proj-polled"} for _, body, _ in calls[5:])
+
+
+def test_unified_tos_is_not_an_invitation_to_onboard_standard():
+    reason = "GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT"
+    denial = {
+        "ineligibleTiers": [{"tierId": "free-tier", "reasonCode": reason}],
+        "allowedTiers": [{"id": "standard-tier", "isDefault": True}],
+    }
+    for load in (
+        denial,
+        {**denial, "paidTier": {"id": "g1-pro-tier"}},
+        (403, {"error": {"message": "Terms of service", "details": [{"reason": reason}]}}),
+    ):
+        init, calls = run_unified_init(load)
+        assert init["error_code"] == "gemini_client_unsupported"
+        assert init["upstream_reason"] == reason and reason in init["error_message"]
+        assert len(calls) == 1
+    init, _ = run_unified_init({
+        **denial,
+        "currentTier": {"id": "free-tier"},
+        "cloudaicompanionProject": "active-project",
+    })
+    assert init["project_id"] == "active-project"
+    init, _ = run_unified_init({"paidTier": {"id": "g1-pro-tier"}}, onboard={"done": True}, reload=denial)
+    assert init["upstream_reason"] == reason
+
+
+def test_unified_empty_project_rechecks_before_failing():
+    offered = {"allowedTiers": [{"id": "free-tier"}]}
+    empty = {"done": True, "response": {"cloudaicompanionProject": {}}}
+    init, _ = run_unified_init(offered, onboard=empty, reload={"cloudaicompanionProject": "proj-reloaded"})
+    assert init["project_id"] == "proj-reloaded"
+    init, _ = run_unified_init(
+        offered, onboard=empty, reload={"cloudaicompanionProject": {}},
+        profile_fields={"project_id": "unconfirmed-hint"},  # unified filename only
+    )
+    assert init["error_code"] == "gemini_onboarding_project_missing"
+    assert "onboardUser" in init["error_message"] and "loadCodeAssist" in init["error_message"]
+    init, _ = run_unified_init({"currentTier": {"id": "free-tier"}, "cloudaicompanionProject": "default-cli-project"})
+    assert init["error_code"] == "gemini_onboarding_project_missing"
+    assert "onboardUser" not in init["error_message"]
+    init, _ = run_unified_init((422, {"error": {"message": "upstream failure"}}))
+    assert init["error_code"] == "gemini_inference_failed" and init["error_message"] == "upstream failure"
+
+
+def test_unified_operation_failure_is_terminal():
+    offered = {"allowedTiers": [{"id": "free-tier"}]}
+    pending = {"name": "operations/fixture", "done": False}
+    reason = "GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT"
+    error = {"code": 7, "message": ACCESS, "details": [{"reason": reason}]}
+    init, _ = run_unified_init(offered, onboard=pending, polls=[{"done": True, "error": error}])
+    assert init["upstream_reason"] == reason and init["error_code"] == "gemini_client_unsupported"
+    init, calls = run_unified_init(offered, onboard=pending, polls=[(429, {})])
+    assert init["error_code"] == "gemini_quota_exhausted" and len(calls) == 3
+    init, calls = run_unified_init(offered, onboard=pending, polls=[pending] * 20)
+    assert init["error_code"] == "gemini_inference_timeout" and len(calls) <= 22
+    init, calls = run_unified_init(offered, onboard={"done": False, "name": "operations/../other"})
+    assert init["error_code"] == "gemini_account_read_failed" and len(calls) == 2
 
 
 def test_seat_unavailable_and_empty_models_fail_without_touching_credential():
@@ -997,6 +1160,10 @@ if __name__ == "__main__":
     test_pick_onboarding_chat_model_is_deterministic_text_only()
     test_login_flow_gates_then_runs_three_steps_and_releases()
     test_init_validation_required_keeps_credential_and_retry_resumes()
+    test_unified_pro_polls_for_project_with_cli_metadata()
+    test_unified_tos_is_not_an_invitation_to_onboard_standard()
+    test_unified_empty_project_rechecks_before_failing()
+    test_unified_operation_failure_is_terminal()
     test_seat_unavailable_and_empty_models_fail_without_touching_credential()
     test_smoke_failure_then_retry_from_failed_step_passes()
     test_proxy_digest_is_mandatory_and_stale_results_are_discarded()
