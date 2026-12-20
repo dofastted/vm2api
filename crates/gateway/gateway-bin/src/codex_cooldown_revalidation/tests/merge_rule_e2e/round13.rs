@@ -170,7 +170,7 @@ async fn review4722_pending() {
 const OLD_HEALTH: &str = "INSERT INTO scheduler_credential_health_states(node_type,node_id,axis,scope_kind,scope_id,channel,code,source,observed_at_ms,updated_at)
     VALUES ('codex_vm','vm-test','credential','account','','codex_kernel','credential_revoked','inference',1800000000000,'2026-12-20T00:00:00Z')";
 
-async fn legacy(pg: &vm2_store::Store, p: bool, h: bool) {
+pub(super) async fn legacy(pg: &vm2_store::Store, p: bool, h: bool) {
     let c = pg.db().write().await.unwrap();
     if p {
         c.batch_execute(round12::OLD_BAN).await.unwrap();

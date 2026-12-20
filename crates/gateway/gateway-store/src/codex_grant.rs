@@ -175,9 +175,9 @@ async fn claim(
     // With no contradictory owner, the first observed topology takes over the
     // slot-level restriction. A real replacement retires the old grant instead.
     let owner = previous.unwrap_or_else(|| {
-        if !adopt_legacy && account.is_some() {
-            // Explicit import with no earlier revision: retain the old slot
-            // restriction under its unversioned key, never under the new ID.
+        if !adopt_legacy && !grant.account_key.is_empty() {
+            // Both credential and package replacements carry a slot key even
+            // before account discovery. Only legacy unscoped DTOs lack a key.
             return serde_json::json!({"account_key": format!("codex_vm:{id}"), "version": null})
                 .to_string();
         }

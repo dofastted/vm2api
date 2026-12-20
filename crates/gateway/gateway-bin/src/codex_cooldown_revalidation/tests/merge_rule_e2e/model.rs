@@ -223,6 +223,8 @@ async fn generated(
     let mut reuse = seed ^ 0x4729;
     let recreate_step = 1 + next(&mut reuse) % 25;
     let column_step = 1 + next(&mut reuse) % 25;
+    let mut legacy = seed ^ 0x4731;
+    let legacy_step = 1 + next(&mut legacy) % 25;
     let [
         late_step,
         scopes_step,
@@ -272,6 +274,16 @@ async fn generated(
             round13::pending(db, creds, at, pct, true).await;
         }
         if let Some(pg) = db {
+            if step == legacy_step {
+                let path = if seed.is_multiple_of(2) {
+                    round16::Replacement::Package
+                } else {
+                    round16::Replacement::Anonymous
+                };
+                eprintln!("model seed={seed} step={step} op=LegacyReplacement path={path:?}");
+                round16::legacy_replacement(pg, refresh, path).await;
+                let _ = round13::persistence(pg).await;
+            }
             if step == column_step {
                 use round15::ColumnAt::*;
                 let at = match seed % 3 {
