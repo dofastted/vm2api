@@ -682,6 +682,22 @@ impl SchedulerEngine {
         for (key, generation) in retirements {
             self.retire_generation(key, *generation);
         }
+        // Rows may expire between the PG snapshot and publication, while
+        // penalties and credential health are still being loaded.
+        for row in active_sticky_bindings {
+            if row.scope_kind == StickyScopeKind::Session
+                && !row.api_key_id.is_empty()
+                && row.expires_at_ms < now
+            {
+                let key = ScopedSessionKey::for_api_key(
+                    &row.pool_id,
+                    row.model_family,
+                    &row.api_key_id,
+                    &row.identity_id,
+                );
+                self.retire_generation(&key, row.generation.max(1));
+            }
+        }
         self.hydrate_reset_watermarks(sticky_reset_watermarks, now);
         let (loaded, _) =
             self.reconcile_session_seats(&self.config.load(), active_sticky_bindings, false, now);

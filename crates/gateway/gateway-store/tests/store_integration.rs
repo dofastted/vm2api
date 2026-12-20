@@ -4631,6 +4631,77 @@ async fn seat_schema(pg: &TestPg, legacy: Option<&str>) {
         ))
         .await
         .unwrap();
+    client
+        .batch_execute(include_str!(
+            "../../../../migrations/053_scheduler_seat_generations.sql"
+        ))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn sticky_retirement_fences_unflushed_and_physically_purged_generations() {
+    let Some(pg) = TestPg::open("seat_floor").await else {
+        return;
+    };
+    seat_schema(&pg, None).await;
+    let old = SchedulerPersistenceStore::new(pg.db());
+    let next = SchedulerPersistenceStore::new(pg.db());
+    let batch = |id, generation| {
+        serde_json::from_value::<scheduler_proto::DrainResponse>(serde_json::json!({
+            "batch_id":id,"ok":true,"remaining":0,"sticky_upserts":[{
+            "scope_kind":"session","pool_id":"p","model_family":"claude","identity_id":"P",
+            "node_key":"claude_vm:A","node_type":"claude_vm","node_id":"A","api_key_id":"A",
+            "bound_at_ms":1,"last_seen_ms":2,"generation":generation,"expires_at_ms":60003}]
+        }))
+        .unwrap()
+    };
+    let mut delete = batch(1, 2);
+    delete.sticky_deletes.push(
+        serde_json::from_value(serde_json::to_value(delete.sticky_upserts.remove(0)).unwrap())
+            .unwrap(),
+    );
+    old.persist_drain_batch(&delete).await.unwrap();
+    next.begin_seat_writer_term().await.unwrap();
+    let retired = next.load_retired_sessions(10).await.unwrap();
+    assert_eq!(retired.len(), 1);
+    assert_eq!(retired[0].1, 2);
+    for generation in [0, 1, 2] {
+        let outcome = next
+            .persist_drain_outcome(&batch(3, generation))
+            .await
+            .unwrap();
+        assert_eq!((outcome.written, outcome.rejected_seats), (0, 1));
+    }
+    assert_eq!(next.persist_drain_batch(&batch(2, 3)).await.unwrap(), 1);
+    delete.batch_id = Some(4);
+    assert!(next.persist_drain_outcome(&delete).await.is_err());
+    assert_eq!(
+        next.load_active_sticky_bindings(10).await.unwrap()[0].generation,
+        3
+    );
+    let client = pg.pool.get().await.unwrap();
+    assert_eq!(
+        client
+            .execute(
+                "DELETE FROM scheduler_seat_bindings WHERE expires_at_ms <= 60003",
+                &[]
+            )
+            .await
+            .unwrap(),
+        1
+    );
+    drop(client);
+    assert_eq!(next.load_retired_sessions(60004).await.unwrap()[0].1, 3);
+    assert_eq!(
+        next.persist_drain_outcome(&batch(5, 3))
+            .await
+            .unwrap()
+            .rejected_seats,
+        1
+    );
+    assert_eq!(next.persist_drain_batch(&batch(6, 4)).await.unwrap(), 1);
+    pg.cleanup().await;
 }
 
 #[tokio::test]

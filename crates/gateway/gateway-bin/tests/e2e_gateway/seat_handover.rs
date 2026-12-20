@@ -450,10 +450,10 @@ impl Gateway {
 
     async fn request(&self, path: &str, body: Value) -> (StatusCode, Value) {
         let url = format!("http://localhost/internal/v1/{path}");
-        let req = if path == "live" {
-            self.uds.get(url)
-        } else {
-            self.uds.post(url).json(&body)
+        let req = match path {
+            "live" => self.uds.get(url),
+            "sticky" => self.uds.delete(url).json(&body),
+            _ => self.uds.post(url).json(&body),
         };
         let response = req
             .header("x-kin-internal-token", "fake-seat-test")
@@ -481,7 +481,7 @@ impl Gateway {
                 "controller_epoch":format!("ep-{version}"),"role":role,"config_version":version,
                 "config_snapshot":{"config_version":version,"nodes":[config],"pools":[{
                     "id":"p","members":[node],"session_sticky_enabled":true,
-                    "session_ttl_seconds":60,"unbound_idle_first_window_seconds":30
+                    "session_ttl_seconds":60,"unbound_idle_first_window_seconds":if version==2 {0} else {30}
                 }]},"active_sticky_bindings":rows
             }),
         )
@@ -505,6 +505,41 @@ impl Gateway {
             sum("subagents_running"),
             sum("subagents_queued"),
         ]
+    }
+
+    async fn publish(&self, id: &str) {
+        let lease = self
+            .call("schedule/acquire", json!(seat_request(false, id)))
+            .await;
+        let id = &lease["lease_id"];
+        assert_eq!(
+            self.call("schedule/commit", json!({"lease_id":id})).await["committed"],
+            true
+        );
+        assert_eq!(
+            self.call("schedule/release", json!({"lease_id":id,"outcome":"ok"}))
+                .await["released"],
+            true
+        );
+    }
+
+    async fn delete(&self, store: &SchedulerPersistenceStore, reset: bool) {
+        let result = self
+            .call("sticky", json!({"session_id":"P","record_reset":reset}))
+            .await;
+        assert_eq!(result["deleted"], 1);
+        tokio::time::sleep(Duration::from_millis(1350)).await;
+        assert!(
+            store
+                .load_active_sticky_bindings(0)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store.load_reset_watermarks(0).await.unwrap().len(),
+            usize::from(reset)
+        );
     }
 }
 
@@ -595,4 +630,79 @@ async fn automatic_flush_preserves_bootstrap_revocation_through_promotion() {
         (stored, before, status, after),
         ((0, None), [0; 4], StatusCode::OK, [1, 0, 0, 0])
     );
+}
+
+#[tokio::test]
+async fn replay_after_delete_cannot_resurrect_or_revoke_across_processes() {
+    let mut failures = Vec::new();
+    for promote in [false, true] {
+        for (reset, recreate) in [(false, false), (true, false), (false, true)] {
+            let Some(pg) = TestPg::open("seat_replay").await else {
+                return;
+            };
+            let tmp = TempDir::new("seat-replay");
+            fs::create_dir(tmp.path.join("data")).unwrap();
+            let store = SchedulerPersistenceStore::new(StoreDatabase::Postgres(pg.pool.clone()));
+            let mut leader = Gateway::start(&tmp, &pg, "leader").await;
+            let standby = if promote {
+                Some(Gateway::start(&tmp, &pg, "standby").await)
+            } else {
+                None
+            };
+            let read = async || {
+                tokio::time::sleep(Duration::from_millis(1350)).await;
+                store.load_active_sticky_bindings(0).await.unwrap()
+            };
+            leader.publish("first").await;
+            let mut saved = read().await;
+            assert_eq!(saved[0].generation, 1);
+            leader.delete(&store, reset).await;
+            if recreate {
+                leader.publish("second").await;
+                leader.bootstrap("leader", 2, json!([])).await;
+                saved = read().await;
+                assert_eq!((saved[0].generation, saved[0].idle_since_ms), (2, Some(0)));
+                leader.delete(&store, false).await;
+            }
+            let mut next = if let Some(mut standby) = standby {
+                leader.signal(libc::SIGUSR1, "handover-released").await;
+                standby.signal(libc::SIGUSR2, "standby-activated").await;
+                leader.child.kill().await.unwrap();
+                standby
+            } else {
+                leader.child.kill().await.unwrap();
+                Gateway::start(&tmp, &pg, "leader").await
+            };
+            let expected = if recreate {
+                next.publish("third").await;
+                [0, 1, 0, 0]
+            } else {
+                [0; 4]
+            };
+            let fresh = read().await;
+            assert_eq!(next.counts().await, expected);
+            next.bootstrap("leader", 3, json!(saved)).await;
+            let before = next.counts().await;
+            let mut child = seat_request(false, "child");
+            child.controller_epoch = "ep-3".into();
+            child.session_id = "C".into();
+            child.parent_session_id = Some("P".into());
+            let (status, _) = next.request("schedule/acquire", json!(child)).await;
+            let after = next.counts().await;
+            let persisted = read().await;
+            let ok = if recreate {
+                status == StatusCode::SERVICE_UNAVAILABLE
+                    && after == expected
+                    && fresh[0].generation > 2
+            } else {
+                status == StatusCode::OK && after == [1, 0, 0, 0]
+            };
+            if !ok || before != expected || json!(persisted) != json!(fresh) {
+                failures.push((promote, reset, recreate, before, status, after));
+            }
+            next.child.kill().await.unwrap();
+            pg.cleanup().await;
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
 }

@@ -179,9 +179,14 @@ impl SchedulerPersistenceStore {
             .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
         let rows = client
             .query(
-                "SELECT pool_id, model_family, identity_id, api_key_id, GREATEST(generation, 1)
-             FROM scheduler_seat_bindings
-             WHERE scope_kind='session' AND api_key_id<>'' AND expires_at_ms <= $1",
+                "SELECT pool_id, model_family, identity_id, api_key_id, f.generation
+                 FROM scheduler_seat_generations f
+                 LEFT JOIN scheduler_seat_bindings b USING (scope_kind,pool_id,model_family,identity_id,api_key_id)
+                 WHERE f.retired OR b.generation IS NULL OR b.generation < f.generation
+                 UNION ALL
+                 SELECT pool_id, model_family, identity_id, api_key_id, GREATEST(generation, 1)
+                 FROM scheduler_seat_bindings
+                 WHERE scope_kind='session' AND api_key_id<>'' AND expires_at_ms <= $1",
                 &[&(now_ms as i64)],
             )
             .await
@@ -854,23 +859,38 @@ impl SchedulerPersistenceStore {
                         .map(|s| s.expires_at_ms as i64)
                         .collect();
                     let hits: Vec<i64> = sticky_upserts.iter().map(|s| s.hits as i64).collect();
-                    let generations: Vec<i64> = sticky_upserts
-                        .iter()
-                        .map(|s| s.generation.max(1) as i64)
-                        .collect();
+                    let generations: Vec<i64> =
+                        sticky_upserts.iter().map(|s| s.generation as i64).collect();
 
                     // A later batch can still contain an earlier turn. Mirror
                     // StickyBindingDto::seat_order, including bytewise VM order.
+                    // Only a revision-fenced legacy pair (key-only delete then
+                    // unversioned upsert) may allocate a generation here. Missing
+                    // generations cannot bypass a versioned retirement.
                     let counts = tx.query_one(
                         "WITH applied AS (INSERT INTO scheduler_seat_bindings AS old (
                             scope_kind, pool_id, model_family, identity_id, node_type, node_id, machine_id,
                             stood_in, bound_at_ms, last_seen_ms, expires_at_ms, hits, generation, is_primary, idle_since_ms, api_key_id, stand_in_node, held_until_ms, raw_session_id, root_session_id
                          )
-                         SELECT * FROM UNNEST(
+                         SELECT i.scope_kind,i.pool_id,i.model_family,i.identity_id,i.node_type,i.node_id,i.machine_id,
+                            i.stood_in,i.bound_at_ms,i.last_seen_ms,i.expires_at_ms,i.hits,
+                            CASE WHEN i.generation=0 AND f.legacy_delete AND $21::bigint IS NOT NULL THEN f.generation+1
+                                 ELSE GREATEST(i.generation,1) END,
+                            i.is_primary,i.idle_since_ms,i.api_key_id,i.stand_in_node,i.held_until_ms,i.raw_session_id,i.root_session_id
+                         FROM UNNEST(
                             $1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[],
                             $8::integer[], $9::bigint[], $10::bigint[], $11::bigint[], $12::bigint[], $13::bigint[],
                             $14::boolean[], $15::bigint[], $16::text[], $17::text[], $18::bigint[], $19::text[], $20::text[]
-                         )
+                         ) AS i(scope_kind,pool_id,model_family,identity_id,node_type,node_id,machine_id,
+                                stood_in,bound_at_ms,last_seen_ms,expires_at_ms,hits,generation,is_primary,
+                                idle_since_ms,api_key_id,stand_in_node,held_until_ms,raw_session_id,root_session_id)
+                         LEFT JOIN scheduler_seat_generations f USING (scope_kind,pool_id,model_family,identity_id,api_key_id)
+                         WHERE f.generation IS NULL OR i.generation > f.generation
+                            OR (i.generation=0 AND f.legacy_delete AND $21::bigint IS NOT NULL)
+                            OR (GREATEST(i.generation,1)=f.generation AND NOT f.retired AND EXISTS (
+                                SELECT 1 FROM scheduler_seat_bindings b
+                                WHERE (b.scope_kind,b.pool_id,b.model_family,b.identity_id,b.api_key_id)=
+                                      (i.scope_kind,i.pool_id,i.model_family,i.identity_id,i.api_key_id)))
                          ON CONFLICT (scope_kind, pool_id, model_family, identity_id, api_key_id) DO UPDATE SET
                             node_type = EXCLUDED.node_type,
                             node_id = EXCLUDED.node_id,
@@ -895,7 +915,15 @@ impl SchedulerPersistenceStore {
                             (GREATEST(old.generation, 1), old.last_seen_ms,
                              COALESCE(old.stand_in_node, old.node_type || ':' || old.node_id) COLLATE \"C\",
                              CASE WHEN old.idle_since_ms = 0 THEN 0 ELSE -LEAST(old.held_until_ms, old.expires_at_ms) END)
-                         RETURNING jsonb_build_array(scope_kind,pool_id,model_family,identity_id,api_key_id) AS key),
+                         RETURNING scope_kind,pool_id,model_family,identity_id,api_key_id,generation,
+                            jsonb_build_array(scope_kind,pool_id,model_family,identity_id,api_key_id) AS key),
+                         issued AS (
+                            INSERT INTO scheduler_seat_generations AS f
+                            SELECT scope_kind,pool_id,model_family,identity_id,api_key_id,generation,FALSE,FALSE
+                            FROM applied WHERE scope_kind='session' AND api_key_id<>''
+                            ON CONFLICT (scope_kind,pool_id,model_family,identity_id,api_key_id) DO UPDATE
+                            SET generation=EXCLUDED.generation,retired=FALSE,legacy_delete=FALSE WHERE EXCLUDED.generation > f.generation
+                         ),
                          settled AS (
                             UPDATE scheduler_seat_revisions AS r SET batch_id=$21::bigint
                             FROM applied WHERE $21::bigint IS NOT NULL AND r.binding_key=applied.key
@@ -954,25 +982,51 @@ impl SchedulerPersistenceStore {
                         .iter()
                         .map(|d| d.api_key_id.as_str())
                         .collect();
-                    written += tx
-                        .execute(
-                            "DELETE FROM scheduler_seat_bindings AS t
-                         USING UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[])
-                           AS d(scope_kind, pool_id, model_family, identity_id, api_key_id)
-                         WHERE t.scope_kind = d.scope_kind
-                           AND t.pool_id = d.pool_id
-                           AND t.model_family = d.model_family
-                           AND t.identity_id = d.identity_id AND t.api_key_id = d.api_key_id",
+                    let generations: Vec<i64> =
+                        sticky_deletes.iter().map(|d| d.generation as i64).collect();
+                    // A delete may have coalesced the only upsert of this generation.
+                    // Keep its floor even if there is no physical row to remove.
+                    let counts = tx
+                        .query_one(
+                            "WITH input AS (
+                                SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::bigint[])
+                                AS d(scope_kind,pool_id,model_family,identity_id,api_key_id,generation)
+                            ), accepted AS (
+                                SELECT scope_kind,pool_id,model_family,identity_id,api_key_id,
+                                       GREATEST(d.generation,t.generation,f.generation,1) AS generation,
+                                       d.generation=0 AND NOT COALESCE(f.retired,FALSE) AS legacy_delete
+                                FROM input d
+                                LEFT JOIN scheduler_seat_bindings t USING (scope_kind,pool_id,model_family,identity_id,api_key_id)
+                                LEFT JOIN scheduler_seat_generations f USING (scope_kind,pool_id,model_family,identity_id,api_key_id)
+                                WHERE d.generation=0 OR d.generation >= GREATEST(t.generation,f.generation,1)
+                            ), retired AS (
+                                INSERT INTO scheduler_seat_generations AS f
+                                SELECT scope_kind,pool_id,model_family,identity_id,api_key_id,generation,TRUE,legacy_delete
+                                FROM accepted WHERE scope_kind='session' AND api_key_id<>''
+                                ON CONFLICT (scope_kind,pool_id,model_family,identity_id,api_key_id) DO UPDATE
+                                SET generation=EXCLUDED.generation,retired=TRUE,legacy_delete=EXCLUDED.legacy_delete
+                                WHERE EXCLUDED.generation >= f.generation
+                            ), removed AS (
+                                DELETE FROM scheduler_seat_bindings AS t USING accepted d
+                                WHERE (t.scope_kind,t.pool_id,t.model_family,t.identity_id,t.api_key_id)=
+                                      (d.scope_kind,d.pool_id,d.model_family,d.identity_id,d.api_key_id)
+                                RETURNING 1
+                            ) SELECT (SELECT count(*) FROM accepted), (SELECT count(*) FROM removed)",
                             &[
                                 &scope_kinds,
                                 &pool_ids,
                                 &model_families,
                                 &identity_ids,
                                 &key_ids,
+                                &generations,
                             ],
                         )
                         .await
                         .map_err(|e| StoreError::Database(e.to_string()))?;
+                    if counts.get::<_, i64>(0) as usize != sticky_deletes.len() {
+                        return Err(StoreError::Database("stale scheduler seat deletion".into()));
+                    }
+                    written += counts.get::<_, i64>(1) as u64;
                 }
 
                 // Keep all identities until the slot lock is held. A stale key in one

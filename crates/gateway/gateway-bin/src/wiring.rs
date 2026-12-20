@@ -2896,9 +2896,9 @@ impl WiredGatewayRuntime {
         let store = Arc::new(GatewayStore::open(&cfg.to_store_config()).await?);
         // Only an elected blue/green leader can hand off to another writer.
         // Standalone runtimes support opening before PostgreSQL is reachable.
-        if handover.as_ref().is_some_and(|h| h.bluegreen_enabled())
-            && is_active_leader(&engine, &handover)
-        {
+        let elected_writer = handover.as_ref().is_some_and(|h| h.bluegreen_enabled())
+            && is_active_leader(&engine, &handover);
+        if elected_writer {
             store.scheduler_store.begin_seat_writer_term().await?;
         }
         let spec_registry = Arc::new(SpecRegistry::new(cfg.project_root.clone()));
@@ -2962,6 +2962,11 @@ impl WiredGatewayRuntime {
         if let Err(e) =
             hydrate_scheduler_state_from_store(&engine, &store.scheduler_store, "startup").await
         {
+            // An elected writer must have its predecessor's generation floors
+            // before it can accept bootstrap traffic or publish new bindings.
+            if elected_writer {
+                return Err(e);
+            }
             warn!(error = %e, "best-effort startup scheduler state hydration failed");
         }
         if !rust_topology_owner {

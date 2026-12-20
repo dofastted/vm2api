@@ -109,6 +109,7 @@ impl DirtyDeltaRing {
 
     pub fn record_sticky_upsert(&self, dto: StickyBindingDto) {
         let key = StickyDeleteKeyDto {
+            generation: 0,
             api_key_id: dto.api_key_id.clone(),
             scope_kind: dto.scope_kind,
             pool_id: dto.pool_id.clone(),
@@ -135,15 +136,21 @@ impl DirtyDeltaRing {
         );
     }
 
-    pub fn record_sticky_delete(&self, key: StickyDeleteKeyDto) {
+    pub fn record_sticky_delete(&self, delete: StickyDeleteKeyDto) {
+        // Coalesce with the pending upsert by identity, retaining the retired
+        // generation on the operation even when the upsert never reached PG.
+        let key = StickyDeleteKeyDto {
+            generation: 0,
+            ..delete.clone()
+        };
         let mut g = self.inner.lock();
         g.next_rev += 1;
         let rev = g.next_rev;
         g.sticky.insert(
-            key.clone(),
+            key,
             Versioned {
                 rev,
-                op: StickyDeltaOp::Delete(key),
+                op: StickyDeltaOp::Delete(delete),
             },
         );
     }

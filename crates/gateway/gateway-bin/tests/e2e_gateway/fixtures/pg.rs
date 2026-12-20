@@ -417,6 +417,7 @@ pub(crate) async fn seed_e2e_pg(pool: &PgPool, raw_api_key: &str, upstream_base_
             include_str!("../../../../../../migrations/050_scheduler_sticky_callers.sql"),
             include_str!("../../../../../../migrations/051_scheduler_stand_in.sql"),
             include_str!("../../../../../../migrations/052_scheduler_seat_retirement.sql"),
+            include_str!("../../../../../../migrations/053_scheduler_seat_generations.sql"),
         ))
         .await
         .unwrap();

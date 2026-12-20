@@ -1518,6 +1518,7 @@ mod tests {
                 include_str!("../../../../migrations/050_scheduler_sticky_callers.sql"),
                 include_str!("../../../../migrations/051_scheduler_stand_in.sql"),
                 include_str!("../../../../migrations/052_scheduler_seat_retirement.sql"),
+                include_str!("../../../../migrations/053_scheduler_seat_generations.sql"),
             ))
             .await
             .unwrap();
@@ -1735,7 +1736,7 @@ mod tests {
         let mut results = Vec::new();
         for (window, deleted) in [(30, false), (10, false), (10, true)] {
             client
-                .batch_execute("TRUNCATE scheduler_seat_bindings, scheduler_seat_revisions")
+                .batch_execute("TRUNCATE scheduler_seat_bindings, scheduler_seat_revisions, scheduler_seat_generations")
                 .await
                 .unwrap();
             let old = start(30, Role::Leader);

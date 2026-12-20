@@ -98,6 +98,9 @@ impl StickyBindingDto {
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub struct StickyDeleteKeyDto {
+    /// Generation retired by the delete. Zero denotes a legacy key-only delete.
+    #[serde(default)]
+    pub generation: u64,
     #[serde(default, skip_serializing_if = "CompactString::is_empty")]
     pub api_key_id: CompactString,
     pub scope_kind: StickyScopeKind,

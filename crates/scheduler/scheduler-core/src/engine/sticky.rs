@@ -310,6 +310,7 @@ impl SchedulerEngine {
                 .is_some()
             {
                 self.delta_ring.record_sticky_delete(StickyDeleteKeyDto {
+                    generation: 0,
                     api_key_id: CompactString::default(),
                     scope_kind: StickyScopeKind::Machine,
                     pool_id: k.pool_id,
@@ -392,6 +393,7 @@ impl SchedulerEngine {
                 self.remove_node_recent_session(sn, key);
             }
             self.delta_ring.record_sticky_delete(StickyDeleteKeyDto {
+                generation: stick.generation,
                 api_key_id: key.api_key_id.clone(),
                 scope_kind: StickyScopeKind::Session,
                 pool_id: key.pool_id.clone(),
@@ -855,6 +857,7 @@ impl SchedulerEngine {
                 if self.machine_sticks.remove(&k).is_some() {
                     deleted += 1;
                     self.delta_ring.record_sticky_delete(StickyDeleteKeyDto {
+                        generation: 0,
                         api_key_id: CompactString::default(),
                         scope_kind: StickyScopeKind::Machine,
                         pool_id: k.pool_id,
