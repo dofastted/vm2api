@@ -59,7 +59,7 @@ const READ_CACHE_WAIT_MS: u64 = 25_000;
 const READ_CACHE_BUILD_MS: u64 = 30_000;
 /// Cached lists kept at once (least recently used evicted first).
 const READ_CACHE_MAX_ENTRIES: usize = 32;
-/// Distinct list keys building at once; past it a list read is answered uncached.
+/// Active panel builds. One more wave of distinct cold keys can wait for admission.
 const READ_CACHE_MAX_INFLIGHT: usize = 16;
 /// `?fields=` variants kept per cached list (least recently used evicted first).
 const READ_CACHE_MAX_VARIANTS: usize = 8;
@@ -1721,16 +1721,65 @@ type ListAnswer = (StatusCode, Arc<Value>);
 /// The one shared build of a key (`inflight` of Node's `rebuild`).
 type ListLoad = futures_util::future::Shared<futures_util::future::BoxFuture<'static, ListAnswer>>;
 
+/// Keep the blocking task's handle in the cache. Dropping even the last waiter must not let
+/// another request submit the same work while the original job is queued or running.
+type WireJob<T> = futures_util::future::Shared<futures_util::future::BoxFuture<'static, Option<T>>>;
+static WIRE_JOBS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(READ_CACHE_MAX_INFLIGHT);
+
+struct WireCell<T> {
+    job: Mutex<Option<WireJob<T>>>,
+}
+
+impl<T> Default for WireCell<T> {
+    fn default() -> Self {
+        Self {
+            job: Mutex::new(None),
+        }
+    }
+}
+
+impl<T: Clone + Send + Sync + 'static> WireCell<T> {
+    async fn get_or_build(&self, build: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+        use futures_util::FutureExt as _;
+        let existing = self.job.lock().clone();
+        let job = match existing {
+            Some(job) => job,
+            None => {
+                let permit = WIRE_JOBS.acquire().await.ok()?;
+                self.job
+                    .lock()
+                    .get_or_insert_with(|| {
+                        let task = tokio::task::spawn_blocking(move || {
+                            let _permit = permit;
+                            build()
+                        });
+                        task.map(Result::ok).boxed().shared()
+                    })
+                    .clone()
+            }
+        };
+        let result = job.clone().await;
+        if result.is_none() {
+            let mut slot = self.job.lock();
+            if slot.as_ref().is_some_and(|current| current.ptr_eq(&job)) {
+                *slot = None;
+            }
+        }
+        result
+    }
+}
+
 /// One cached answer as it goes on the wire, per `?fields=` list (`integrationListVariant`):
 /// projected once, serialized once, ETag'd once, and compressed once per encoding, all off the
 /// async workers (lists run to hundreds of rows).
 struct ListVariant {
     raw: Bytes,
     etag: String,
-    br: tokio::sync::OnceCell<Option<Bytes>>,
-    gzip: tokio::sync::OnceCell<Option<Bytes>>,
+    br: WireCell<Option<Bytes>>,
+    gzip: WireCell<Option<Bytes>>,
     #[cfg(test)]
-    compressions: AtomicUsize,
+    compressions: Arc<AtomicUsize>,
 }
 
 impl ListVariant {
@@ -1742,18 +1791,22 @@ impl ListVariant {
         Self {
             raw,
             etag,
-            br: tokio::sync::OnceCell::new(),
-            gzip: tokio::sync::OnceCell::new(),
+            br: WireCell::default(),
+            gzip: WireCell::default(),
             #[cfg(test)]
-            compressions: AtomicUsize::new(0),
+            compressions: Arc::default(),
         }
     }
 
     /// [`Self::build`] on the blocking pool (`None` only when that job died).
     async fn build_blocking(body: Arc<Value>, fields: Vec<String>) -> Option<Arc<Self>> {
-        tokio::task::spawn_blocking(move || Arc::new(Self::build(&body, &fields)))
-            .await
-            .ok()
+        let permit = WIRE_JOBS.acquire().await.ok()?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            Arc::new(Self::build(&body, &fields))
+        })
+        .await
+        .ok()
     }
 
     /// The body compressed with `enc` (`None` = not smaller / failed): compressed once per
@@ -1765,14 +1818,14 @@ impl ListVariant {
             _ => return None,
         };
         let raw = self.raw.clone();
-        cell.get_or_try_init(|| async move {
+        #[cfg(test)]
+        let compressions = self.compressions.clone();
+        cell.get_or_build(move || {
             #[cfg(test)]
-            self.compressions.fetch_add(1, Ordering::SeqCst);
-            tokio::task::spawn_blocking(move || compress_body(&raw, enc)).await
+            compressions.fetch_add(1, Ordering::SeqCst);
+            compress_body(&raw, enc)
         })
         .await
-        .ok()
-        .cloned()
         .flatten()
     }
 }
@@ -1831,7 +1884,7 @@ fn canonical_fields(requested: &[String], known: Option<&BTreeSet<String>>) -> V
     }
 }
 
-type VariantSlot = Arc<tokio::sync::OnceCell<Arc<ListVariant>>>;
+type VariantSlot = Arc<WireCell<Arc<ListVariant>>>;
 
 struct VariantRec {
     slot: VariantSlot,
@@ -1876,7 +1929,7 @@ impl VariantTable {
         }
     }
 
-    /// The once-cell of variant `key`, registered (and the variant count bounded) if missing.
+    /// The shared job of variant `key`, registered (and the variant count bounded) if missing.
     fn slot(&self, key: &str) -> VariantSlot {
         let mut set = self.set.lock();
         set.clock += 1;
@@ -1972,19 +2025,16 @@ impl CachedListEntry {
         let fields = canonical_fields(requested, known.as_ref());
         let key = fields.join(",");
         let slot = table.slot(&key);
-        let variant = slot
-            .get_or_try_init(|| async {
-                #[cfg(test)]
-                table.builds.fetch_add(1, Ordering::SeqCst);
-                ListVariant::build_blocking(Arc::clone(&self.body), fields)
-                    .await
-                    .ok_or(())
-            })
-            .await
-            .ok()?
-            .clone();
-        table.charge(&key, &slot, variant.raw.len().saturating_mul(3));
-        Some(variant)
+        let (table, body, registered) = (table.clone(), self.body.clone(), slot.clone());
+        slot.get_or_build(move || {
+            #[cfg(test)]
+            table.builds.fetch_add(1, Ordering::SeqCst);
+            let variant = Arc::new(ListVariant::build(&body, &fields));
+            // Account for retained bytes even if every caller has disconnected.
+            table.charge(&key, &registered, variant.raw.len().saturating_mul(3));
+            variant
+        })
+        .await
     }
 }
 
@@ -2007,13 +2057,16 @@ struct InflightBuild {
 /// cancel it for the others, and it unregisters itself on every exit (answer, deadline, panic).
 ///
 /// Memory is bounded: [`READ_CACHE_MAX_ENTRIES`] lists (least recently used evicted, expired ones
-/// swept on every read and insert), [`READ_CACHE_MAX_INFLIGHT`] keys building at once, and the
+/// swept on every read and insert), [`READ_CACHE_MAX_INFLIGHT`] active and as many queued, and the
 /// variant caps of [`VariantTable`].
 struct IntegrationReadCache {
     enabled: bool,
     generation: u64,
     entries: HashMap<String, CachedListEntry>,
     inflight: HashMap<String, InflightBuild>,
+    // A write or refresh may remove a registration before its task finishes.
+    permits: Arc<tokio::sync::Semaphore>,
+    queue: Arc<tokio::sync::Semaphore>,
     next_seq: u64,
     clock: u64,
     variant_bytes: Arc<AtomicUsize>,
@@ -2026,6 +2079,8 @@ impl IntegrationReadCache {
             generation: 0,
             entries: HashMap::new(),
             inflight: HashMap::new(),
+            permits: Arc::new(tokio::sync::Semaphore::new(READ_CACHE_MAX_INFLIGHT)),
+            queue: Arc::new(tokio::sync::Semaphore::new(READ_CACHE_MAX_INFLIGHT)),
             next_seq: 0,
             clock: 0,
             variant_bytes: Arc::default(),
@@ -2060,8 +2115,7 @@ impl IntegrationReadCache {
     }
 
     /// A finished build `seq` that started at `generation`: publish its answer only when it
-    /// succeeded, no write cleared the cache since it started, and no later build of the key
-    /// already published.
+    /// succeeded and still owns the registration, even if a newer answer was already evicted.
     fn commit(
         &mut self,
         key: &str,
@@ -2073,6 +2127,7 @@ impl IntegrationReadCache {
     ) -> bool {
         if !status.is_success()
             || self.generation != generation
+            || self.inflight.get(key).is_none_or(|b| b.seq != seq)
             || self.entries.get(key).is_some_and(|e| e.seq >= seq)
         {
             return false;
@@ -2125,21 +2180,52 @@ impl Drop for BuildRegistration {
 
 /// `rebuild(key, load)`: join the key's build in flight, or start it. `forced` (`refresh=1`)
 /// joins only a build that was itself forced, so it never answers from a build registered
-/// before the refresh. `None`: [`READ_CACHE_MAX_INFLIGHT`] other keys are building.
+/// before the refresh. Background work never queues behind a full panel.
 fn rebuild_list(
     cache: &Arc<Mutex<IntegrationReadCache>>,
     key: &str,
     forced: bool,
     load: impl FnOnce() -> futures_util::future::BoxFuture<'static, (StatusCode, Value)>,
 ) -> Option<ListLoad> {
+    schedule_list(cache, key, forced, false, load)
+}
+
+fn schedule_list(
+    cache: &Arc<Mutex<IntegrationReadCache>>,
+    key: &str,
+    forced: bool,
+    foreground: bool,
+    load: impl FnOnce() -> futures_util::future::BoxFuture<'static, (StatusCode, Value)>,
+) -> Option<ListLoad> {
     use futures_util::FutureExt as _;
     let mut g = cache.lock();
-    match g.inflight.get(key) {
-        Some(b) if b.forced || !forced => return Some(b.fut.clone()),
-        Some(_) => {}
-        None if g.inflight.len() >= READ_CACHE_MAX_INFLIGHT => return None,
-        None => {}
+    if let Some(b) = g.inflight.get(key)
+        && (b.forced || !forced)
+    {
+        return Some(b.fut.clone());
     }
+    // A build may have finished between the caller's lookup and admission.
+    if foreground
+        && !forced
+        && let Some(entry) = g.entries.get(key)
+        && now_ms().saturating_sub(entry.at_ms) < READ_CACHE_FRESH_MS
+    {
+        return Some(
+            futures_util::future::ready((entry.status, entry.body.clone()))
+                .boxed()
+                .shared(),
+        );
+    }
+    enum Admission {
+        Active(tokio::sync::OwnedSemaphorePermit),
+        Queued(tokio::sync::OwnedSemaphorePermit),
+    }
+    let permits = g.permits.clone();
+    let admission = match permits.clone().try_acquire_owned() {
+        Ok(permit) => Admission::Active(permit),
+        Err(_) if foreground => Admission::Queued(g.queue.clone().try_acquire_owned().ok()?),
+        Err(_) => return None,
+    };
     g.next_seq = g.next_seq.wrapping_add(1);
     let (seq, generation) = (g.next_seq, g.generation);
     let fut = load();
@@ -2151,8 +2237,21 @@ fn rebuild_list(
             key: k.clone(),
             seq,
         };
-        let deadline = std::time::Duration::from_millis(READ_CACHE_BUILD_MS);
-        match tokio::time::timeout(deadline, fut).await {
+        let deadline =
+            tokio::time::Instant::now() + std::time::Duration::from_millis(READ_CACHE_BUILD_MS);
+        let _permit = match admission {
+            Admission::Active(permit) => permit,
+            Admission::Queued(queued) => {
+                let wait = std::time::Duration::from_millis(READ_CACHE_WAIT_MS);
+                let Ok(Ok(permit)) = tokio::time::timeout(wait, permits.acquire_owned()).await
+                else {
+                    return (StatusCode::GATEWAY_TIMEOUT, Arc::new(list_timeout_body()));
+                };
+                drop(queued);
+                permit
+            }
+        };
+        match tokio::time::timeout_at(deadline, fut).await {
             Ok((status, body)) => {
                 let body = Arc::new(body);
                 c.lock()
@@ -3054,23 +3153,15 @@ impl IntegrationRuntime {
                 .await;
         }
 
-        let Some(shared) = rebuild_list(&self.read_cache, &key, force, load) else {
-            // Too many distinct lists building at once: this one is answered without the cache.
-            let (status, body) = tokio::time::timeout(wait, load())
-                .await
-                .unwrap_or_else(|_| (StatusCode::GATEWAY_TIMEOUT, list_timeout_body()));
-            return self
-                .render_projected_list_response(
-                    status,
-                    Arc::new(body),
-                    query,
-                    req_headers,
-                    Some("bypass"),
-                    None,
-                )
-                .await;
+        let waited = match schedule_list(&self.read_cache, &key, force, true, load) {
+            Some(shared) => tokio::time::timeout(wait, shared).await,
+            None => Ok((
+                StatusCode::SERVICE_UNAVAILABLE,
+                Arc::new(json!({
+                    "ok": false, "error": {"code": "list_busy", "message": "列表生成繁忙，请稍后重试"}
+                })),
+            )),
         };
-        let waited = tokio::time::timeout(wait, shared).await;
         let label = if force { "bypass" } else { "miss" };
         match waited {
             Ok((status, body)) if status.is_success() => {
@@ -3330,16 +3421,22 @@ mod tests {
         })
     }
 
-    /// Production entry (`IntegrationRuntime::dispatch`) over a real migrated PG schema: a scoped
-    /// PATCH reads the stored key before delegating, and only non-scope edits reach the panel.
-    #[tokio::test]
-    async fn dispatch_reads_the_stored_key_before_a_scoped_patch() {
-        let Some(base_url) = test_pg_url() else {
-            eprintln!("skip: VM2API_TEST_PG_URL not set");
-            return;
-        };
-        let schema = format!("it3351_{}_{}", std::process::id(), now_ms() % 1_000_000);
-        let admin = gateway_store::build_pg_pool(&base_url, 2).expect("admin pool");
+    const DISPATCH_TOKEN: &str = "sk-int-it3351-scoped-token-0123456789abcdef";
+
+    async fn dispatch_store(
+        base_url: &str,
+        case: &str,
+    ) -> (
+        Vm2Store,
+        gateway_store::db::PgPool,
+        impl Future<Output = ()> + use<>,
+    ) {
+        let schema = format!(
+            "it3351_{case}_{}_{}",
+            std::process::id(),
+            now_ms() % 1_000_000
+        );
+        let admin = gateway_store::build_pg_pool(base_url, 2).expect("admin pool");
         admin
             .get()
             .await
@@ -3372,6 +3469,41 @@ mod tests {
             vm2_store::secure::SecretBox::new(None),
         );
 
+        let tokens = json!([{
+            "id": "itok_scoped",
+            "name": "scoped",
+            "token_hash": hmac_hex(&hash_secret(&PanelEnv::from_process()), DISPATCH_TOKEN),
+            "scopes": DEFAULT_SCOPES,
+            "enabled": true,
+            "expires_at": null,
+        }]);
+        store
+            .settings()
+            .set(INTEGRATION_TOKENS_KEY, &tokens)
+            .await
+            .expect("seed integration token");
+        let cleanup = async move {
+            admin
+                .get()
+                .await
+                .expect("admin conn")
+                .batch_execute(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
+                .await
+                .expect("drop schema");
+            admin.close();
+        };
+        (store, pool, cleanup)
+    }
+
+    /// Production entry (`IntegrationRuntime::dispatch`) over a real migrated PG schema: a scoped
+    /// PATCH reads the stored key before delegating, and only non-scope edits reach the panel.
+    #[tokio::test]
+    async fn dispatch_reads_the_stored_key_before_a_scoped_patch() {
+        let Some(base_url) = test_pg_url() else {
+            eprintln!("skip: VM2API_TEST_PG_URL not set");
+            return;
+        };
+        let (store, pool, cleanup) = dispatch_store(&base_url, "patch").await;
         let g = golden();
         let conn = pool.get().await.expect("seed conn");
         for key in ["platform_vm", "tenant", "global_platform"] {
@@ -3395,21 +3527,6 @@ mod tests {
             .await
             .expect("seed api key");
         }
-        let raw_token = "sk-int-it3351-scoped-token-0123456789abcdef";
-        let tokens = json!([{
-            "id": "itok_scoped",
-            "name": "scoped",
-            "token_hash": hmac_hex(&hash_secret(&PanelEnv::from_process()), raw_token),
-            "scopes": DEFAULT_SCOPES,
-            "enabled": true,
-            "expires_at": null,
-        }]);
-        store
-            .settings()
-            .set(INTEGRATION_TOKENS_KEY, &tokens)
-            .await
-            .expect("seed integration token");
-
         let delegated: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
         let seen = Arc::clone(&delegated);
         let panel = Router::new().fallback(move |req: Request<Body>| {
@@ -3434,7 +3551,7 @@ mod tests {
             Request::builder()
                 .method(HttpMethod::PATCH)
                 .uri(format!("/api/integration/v1/api-keys/{id}"))
-                .header("x-integration-token", raw_token)
+                .header("x-integration-token", DISPATCH_TOKEN)
                 .body(Body::from(body.to_string()))
                 .expect("request")
         };
@@ -3489,13 +3606,98 @@ mod tests {
         );
 
         pool.close();
-        let _ = admin
-            .get()
-            .await
-            .expect("admin conn")
-            .batch_execute(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
-            .await;
-        admin.close();
+        cleanup.await;
+    }
+
+    #[tokio::test]
+    async fn r26_p1_1_dispatch_caps_panel_and_coalesces_the_seventeenth_key() {
+        let Some(url) = test_pg_url() else { return };
+        let (store, pool, cleanup) = dispatch_store(&url, "lists").await;
+        #[derive(Default)]
+        struct Calls {
+            active: usize,
+            peak: usize,
+            counts: HashMap<String, usize>,
+        }
+        let calls = Arc::new(Mutex::new(Calls::default()));
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let (seen, pause) = (calls.clone(), gate.clone());
+        let panel = Router::new().fallback(move |req: Request<Body>| {
+            let (seen, pause) = (seen.clone(), pause.clone());
+            async move {
+                {
+                    let mut log = seen.lock();
+                    log.active += 1;
+                    log.peak = log.peak.max(log.active);
+                    *log.counts
+                        .entry(req.uri().query().unwrap().to_owned())
+                        .or_default() += 1;
+                }
+                pause.acquire().await.unwrap().forget();
+                seen.lock().active -= 1;
+                axum::Json(json!({"ok": true, "vms": []}))
+            }
+        });
+        let afo = Arc::new(AfoBackendModeStore::new(
+            None,
+            Arc::new(|_| None),
+            Arc::new(now_ms),
+        ));
+        let rt = Arc::new(IntegrationRuntime::new(store, afo, panel, None));
+        let dispatch = |i| {
+            let rt = rt.clone();
+            tokio::spawn(async move {
+                rt.dispatch(
+                    Request::builder()
+                        .uri(format!("/api/integration/v1/vms?x={i}"))
+                        .header("x-integration-token", DISPATCH_TOKEN)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .status()
+            })
+        };
+        let mut requests: Vec<_> = (0..READ_CACHE_MAX_INFLIGHT).map(dispatch).collect();
+        let filled = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while calls.lock().active < READ_CACHE_MAX_INFLIGHT {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        requests.extend((0..48).map(|_| dispatch(READ_CACHE_MAX_INFLIGHT)));
+        let joined = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let key = format!("/api/panel/vms?x={READ_CACHE_MAX_INFLIGHT}");
+            // One registration plus all 48 waiting dispatch calls.
+            while rt
+                .read_cache
+                .lock()
+                .inflight
+                .get(&key)
+                .is_none_or(|b| b.fut.strong_count() != Some(49))
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        gate.add_permits(requests.len());
+        let statuses = futures_util::future::join_all(requests).await;
+        pool.close();
+        cleanup.await;
+        filled.expect("first wave reached panel");
+        for status in statuses {
+            assert_eq!(status.unwrap(), StatusCode::OK);
+        }
+        let log = calls.lock();
+        assert_eq!(log.peak, READ_CACHE_MAX_INFLIGHT);
+        joined.expect("all overflow callers joined before releasing the panel");
+        assert_eq!(log.counts.len(), READ_CACHE_MAX_INFLIGHT + 1);
+        assert!(log.counts.values().all(|&n| n == 1), "{:?}", log.counts);
+        assert_eq!(log.active, 0);
+        let cache = rt.read_cache.lock();
+        assert!(cache.inflight.is_empty());
+        assert_eq!(cache.permits.available_permits(), READ_CACHE_MAX_INFLIGHT);
+        assert_eq!(cache.queue.available_permits(), READ_CACHE_MAX_INFLIGHT);
     }
 
     #[test]
@@ -3769,6 +3971,43 @@ mod tests {
         assert_eq!(entry.variants.set.lock().recs.len(), 1);
     }
 
+    #[test]
+    fn r26_p2_3_cancelled_waiters_share_projection_and_encoding() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let entry = test_entry(big_env_list(126));
+            let fields = integration_fields_param(Some("fields=status"));
+            let (release, held) = std::sync::mpsc::channel();
+            let blocker = tokio::task::spawn_blocking(move || held.recv());
+            for _ in 0..12 {
+                assert!(futures_util::poll!(Box::pin(entry.variant(&fields))).is_pending());
+                tokio::task::yield_now().await;
+            }
+            release.send(()).unwrap();
+            blocker.await.unwrap().unwrap();
+            let variant = entry.variant(&fields).await.unwrap();
+            let (release, held) = std::sync::mpsc::channel();
+            let blocker = tokio::task::spawn_blocking(move || held.recv());
+            for _ in 0..12 {
+                assert!(futures_util::poll!(Box::pin(variant.encoded("gzip"))).is_pending());
+                tokio::task::yield_now().await;
+            }
+            release.send(()).unwrap();
+            blocker.await.unwrap().unwrap();
+            assert!(variant.encoded("gzip").await.is_some());
+            assert_eq!(
+                (
+                    entry.variants.builds.load(Ordering::SeqCst),
+                    variant.compressions.load(Ordering::SeqCst)
+                ),
+                (1, 1)
+            );
+        });
+    }
+
     /// R25 P1-3: `?fields=` is canonicalized against the fields the list has, variants are capped
     /// per list, and arbitrary query pairs cannot grow the cache past its entry cap; expired lists
     /// are swept.
@@ -3816,29 +4055,32 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let set = entry.variants.set.lock();
-        assert!(
-            set.recs.len() <= READ_CACHE_MAX_VARIANTS,
-            "{}",
-            set.recs.len()
-        );
-        assert!(set.bytes <= READ_CACHE_MAX_ENTRY_BYTES);
-        assert_eq!(
-            entry.variants.total.load(Ordering::Relaxed),
-            set.bytes,
-            "the shared byte budget follows evictions"
-        );
-        drop(set);
+        {
+            let set = entry.variants.set.lock();
+            assert!(
+                set.recs.len() <= READ_CACHE_MAX_VARIANTS,
+                "{}",
+                set.recs.len()
+            );
+            assert!(set.bytes <= READ_CACHE_MAX_ENTRY_BYTES);
+            assert_eq!(
+                entry.variants.total.load(Ordering::Relaxed),
+                set.bytes,
+                "the shared byte budget follows evictions"
+            );
+        }
 
         // Distinct query pairs: entry count capped (LRU), expired lists swept.
-        let mut cache = IntegrationReadCache::new(true);
-        let now = now_ms();
+        let cache = Arc::new(Mutex::new(IntegrationReadCache::new(true)));
         for i in 0..1000u64 {
             let key = cache_key_for("/api/panel/vms", Some(&format!("x={i}")));
-            let body = Arc::new(json!({ "ok": true, "data": { "vms": [] } }));
-            assert!(cache.commit(&key, i + 1, 0, now, StatusCode::OK, body));
-            assert!(cache.entries.len() <= READ_CACHE_MAX_ENTRIES);
+            rebuild_list(&cache, &key, false, || Box::pin(async { ok_list("x") }))
+                .unwrap()
+                .await;
+            assert!(cache.lock().entries.len() <= READ_CACHE_MAX_ENTRIES);
         }
+        let mut cache = cache.lock();
+        let now = now_ms();
         assert_eq!(cache.entries.len(), READ_CACHE_MAX_ENTRIES);
         assert!(
             cache
@@ -3987,6 +4229,30 @@ mod tests {
         assert!(cache.lock().inflight.is_empty());
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn r26_p2_1_eviction_does_not_republish_a_superseded_build() {
+        let cache = Arc::new(Mutex::new(IntegrationReadCache::new(true)));
+        let old = rebuild_list(&cache, "key", false, || {
+            Box::pin(async {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                ok_list("old")
+            })
+        })
+        .unwrap();
+        let fresh = || -> futures_util::future::BoxFuture<'static, _> {
+            Box::pin(async { ok_list("new") })
+        };
+        rebuild_list(&cache, "key", true, fresh).unwrap().await;
+        for i in 0..READ_CACHE_MAX_ENTRIES {
+            rebuild_list(&cache, &i.to_string(), false, fresh)
+                .unwrap()
+                .await;
+        }
+        assert!(!cache.lock().entries.contains_key("key"));
+        assert_eq!(old.await.1["data"]["vms"][0]["id"], "old");
+        assert!(cache.lock().lookup("key", now_ms()).is_none());
+    }
+
     /// R25 P1-3: at most [`READ_CACHE_MAX_INFLIGHT`] distinct keys build at once.
     #[tokio::test(start_paused = true)]
     async fn r25_p1_3_concurrent_distinct_loads_are_capped() {
@@ -4007,10 +4273,20 @@ mod tests {
         }
         assert_eq!(held.len(), READ_CACHE_MAX_INFLIGHT);
         assert_eq!(cache.lock().inflight.len(), READ_CACHE_MAX_INFLIGHT);
+        let extra = || -> futures_util::future::BoxFuture<'static, _> {
+            Box::pin(async { ok_list("extra") })
+        };
+        assert!(rebuild_list(&cache, "/api/panel/vms?x=0", true, extra).is_none());
+        cache.lock().clear();
+        assert!(rebuild_list(&cache, "after-write", false, extra).is_none());
         for f in held {
             f.await;
         }
         assert!(cache.lock().inflight.is_empty());
+        assert_eq!(
+            cache.lock().permits.available_permits(),
+            READ_CACHE_MAX_INFLIGHT
+        );
     }
 
     #[tokio::test]

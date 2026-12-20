@@ -2475,10 +2475,11 @@ fn inventory_read_crag_scope(base: &std::path::Path, scope: &str) -> Value {
 async fn inventory_read_hosts(
     local: &vm2_slot::docker_engine::Engine<vm2_slot::docker_engine::UnixConnector>,
     socket_dir: &std::path::Path,
-) -> Vec<Value> {
+) -> Result<Vec<Value>, &'static str> {
     use vm2_slot::docker_engine::Engine;
+    let deadline = tokio::time::Instant::now() + INVENTORY_HOSTS_BUDGET;
     let dir = socket_dir.to_path_buf();
-    let nodes = tokio::task::spawn_blocking(move || {
+    let mut discovery = tokio::task::spawn_blocking(move || {
         let mut nodes: Vec<(String, PathBuf)> = Vec::new();
         if let Ok(rd) = std::fs::read_dir(&dir) {
             for e in rd.filter_map(Result::ok) {
@@ -2493,13 +2494,19 @@ async fn inventory_read_hosts(
         }
         nodes.sort();
         nodes
-    })
-    .await
-    .unwrap_or_default();
+    });
+    let nodes = match tokio::time::timeout_at(deadline, &mut discovery).await {
+        Ok(Ok(nodes)) => nodes,
+        Ok(Err(_)) => return Err("docker host discovery failed"),
+        Err(_) => {
+            discovery.abort();
+            return Err("docker host discovery timed out");
+        }
+    };
     let mut ids = vec!["local".to_owned()];
     ids.extend(nodes.iter().map(|(id, _)| id.clone()));
     let socks: HashMap<String, PathBuf> = nodes.into_iter().collect();
-    collect_hosts(
+    Ok(collect_hosts(
         ids,
         |id| {
             let sock = socks.get(&id).cloned();
@@ -2511,18 +2518,18 @@ async fn inventory_read_hosts(
             }
         },
         INVENTORY_HOST_PARALLELISM,
-        INVENTORY_HOSTS_BUDGET,
+        deadline,
     )
-    .await
+    .await)
 }
 
-/// Read every host with at most `parallel` in flight and all of them within `budget`, in `ids`
+/// Read every host with at most `parallel` in flight and all of them by `deadline`, in `ids`
 /// order; a host not finished in time is `{ id, error: "timed out" }`.
 async fn collect_hosts<F, Fut>(
     ids: Vec<String>,
     read: F,
     parallel: usize,
-    budget: Duration,
+    deadline: tokio::time::Instant,
 ) -> Vec<Value>
 where
     F: Fn(String) -> Fut,
@@ -2536,7 +2543,6 @@ where
             async move { (i, fut.await) }
         })
         .buffer_unordered(parallel.max(1));
-    let deadline = tokio::time::Instant::now() + budget;
     {
         let mut reads = std::pin::pin!(reads);
         while let Ok(Some((i, v))) = tokio::time::timeout_at(deadline, reads.next()).await {
@@ -2742,7 +2748,15 @@ impl GatewaySlotReconcileRuntime {
         };
         let (crag, hosts, residue, gemini) = tokio::join!(crag, hosts, residue, gemini);
         snap.insert("crag".into(), crag);
-        snap.insert("hosts".into(), Value::Array(hosts));
+        match hosts {
+            Ok(hosts) => {
+                snap.insert("hosts".into(), Value::Array(hosts));
+            }
+            Err(reason) => {
+                // Missing hosts makes build_inventory skip Docker checks, retaining other sources.
+                errors.insert("hosts".into(), json!(reason));
+            }
+        }
         snap.insert("baseImages".into(), json!(self.inventory.base_images));
         if let Some(residue) = residue {
             snap.insert("egressResidue".into(), residue);
@@ -4961,6 +4975,32 @@ mod tests {
         assert!(scoped_active_vm_items(&json!({ "active_vm:a": "x" }), None).is_empty());
     }
 
+    #[test]
+    fn r26_p2_5_queued_socket_discovery_spends_the_host_budget() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (release, held) = std::sync::mpsc::channel();
+            let blocker = tokio::task::spawn_blocking(move || held.recv());
+            let dir = std::env::temp_dir().join("vm2-r26-missing-sockets");
+            let local = vm2_slot::docker_engine::Engine::unix(&dir, "");
+            let mut phase = Box::pin(inventory_read_hosts(&local, &dir));
+            assert!(futures_util::poll!(&mut phase).is_pending());
+            tokio::time::advance(INVENTORY_HOSTS_BUDGET + Duration::from_millis(1)).await;
+            let result = futures_util::poll!(&mut phase);
+            release.send(()).unwrap();
+            blocker.await.unwrap().unwrap();
+            let std::task::Poll::Ready(hosts) = result else {
+                panic!("discovery exceeded host budget")
+            };
+            assert_eq!(hosts.unwrap_err(), "docker host discovery timed out");
+        });
+    }
+
     /// R25 P2-5: hosts are read with bounded parallelism inside one budget; a hung host is a
     /// `timed out` host (incomplete coverage) and the phase ends on time, so the scheduled scan
     /// publishes well before the 180 s job deadline.
@@ -4989,7 +5029,7 @@ mod tests {
                 }
             },
             INVENTORY_HOST_PARALLELISM,
-            INVENTORY_HOSTS_BUDGET,
+            started + INVENTORY_HOSTS_BUDGET,
         )
         .await;
         let took = started.elapsed();

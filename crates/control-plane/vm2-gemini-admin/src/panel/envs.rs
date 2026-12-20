@@ -1071,8 +1071,20 @@ impl GeminiPanel {
         } else {
             (full, base.body.clone(), Some(base.etag.clone()))
         };
-        self.last_good
-            .remember(inventory_key_of(&req.raw_url), self.now(), inventory);
+        let key = inventory_key_of(&req.raw_url);
+        let now = self.now();
+        {
+            // `last` identifies the exact accepted projection, including overlay changes and
+            // loads with SWR disabled. A superseded response belongs only to its own caller.
+            let st = self.inv.lock();
+            if st
+                .last
+                .as_ref()
+                .is_some_and(|entry| Arc::ptr_eq(entry, &base))
+            {
+                self.last_good.remember(key, now, inventory);
+            }
+        }
         Ok(send_cached_json(req, body, etag, Some(cache_status)))
     }
 
@@ -1759,6 +1771,38 @@ mod tests {
             "the retry built again"
         );
         assert!(panel.inv.lock().inflight.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn r26_p2_2_late_cold_read_cannot_roll_back_timeout_fallback() {
+        let clock = Arc::new(AtomicI64::new(1_790_000_000_000));
+        let (panel, host) = scripted_panel(
+            vec![
+                Step::Version(1, std::time::Duration::from_secs(5)),
+                Step::Version(2, std::time::Duration::ZERO),
+            ],
+            clock,
+        );
+        let first = panel.clone();
+        let cold = tokio::spawn(async move { get(&first).await });
+        tokio::task::yield_now().await;
+        assert_eq!(host.lists.load(Ordering::SeqCst), 1);
+        let forced = panel
+            .inventory(&PanelRequest::new(
+                "GET",
+                &format!("{PANEL_PATH}?refresh=1"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(version_of(&forced), "v2");
+        assert_eq!(version_of(&cold.await.unwrap()), "v1");
+        let stale = panel.last_good.failure_answer(
+            "",
+            &PanelError::host("gemini_host_timeout", 504),
+            panel.now(),
+        );
+        assert_eq!(version_of(&stale), "v2");
+        assert_eq!(version_of(&get(&panel).await), "v2");
     }
 
     /// Round 25 P1-1: a slow background (stale) refresh v2 that finishes after a newer forced

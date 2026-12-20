@@ -28,7 +28,7 @@ use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 const CONFIRM_AGE_MS: i64 = 10 * 60 * 1000;
 pub const DRAIN_MAX_ROUNDS: usize = 30;
@@ -37,10 +37,20 @@ const MAX_LAST_REPORT_BYTES: u64 = 4 * 1024 * 1024;
 
 static LAST_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-struct RunningGuard<'a>(&'a AtomicBool);
-impl Drop for RunningGuard<'_> {
+struct RunningGuard(Arc<AtomicUsize>);
+
+impl RunningGuard {
+    fn acquire(running: &Arc<AtomicUsize>) -> Result<Self, String> {
+        running
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| "reconciler_already_running".to_owned())?;
+        Ok(Self(running.clone()))
+    }
+}
+
+impl Drop for RunningGuard {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -539,7 +549,7 @@ pub struct SlotReconciler {
     data_dir: Option<PathBuf>,
     /// Serializes `last.json` publication (held on the blocking pool, never on an async worker).
     publish_lock: Arc<Mutex<()>>,
-    running: AtomicBool,
+    running: Arc<AtomicUsize>,
     inner: Mutex<ReconcilerInner>,
 }
 
@@ -558,7 +568,7 @@ impl SlotReconciler {
             leader_check: Arc::new(|| true),
             data_dir: None,
             publish_lock: Arc::new(Mutex::new(())),
-            running: AtomicBool::new(false),
+            running: Arc::default(),
             inner: Mutex::new(ReconcilerInner::default()),
         }
     }
@@ -579,8 +589,8 @@ impl SlotReconciler {
     }
 
     /// Publish `last.json` on the blocking pool (`sync_all` and the rename are file I/O). The
-    /// caller awaits it, so a run keeps its single-flight `running` ownership until the report
-    /// is on disk, and the leader check still runs right before the rename.
+    /// job owns a share of the run even if the scheduler cancels its async parent while the
+    /// job is queued or waiting for the publication lock.
     async fn persist_last_report(&self, report: &Value) {
         let Some(data_dir) = self.data_dir.clone() else {
             return;
@@ -593,7 +603,10 @@ impl SlotReconciler {
         };
         let lock = Arc::clone(&self.publish_lock);
         let leader_check = Arc::clone(&self.leader_check);
+        self.running.fetch_add(1, Ordering::AcqRel);
+        let publishing = RunningGuard(self.running.clone());
         let job = tokio::task::spawn_blocking(move || {
+            let _running = publishing;
             let _pub_guard = lock.lock();
             persist_last_blocking(&data_dir, &bytes, leader_check.as_ref());
         });
@@ -622,7 +635,7 @@ impl SlotReconciler {
     }
 
     pub fn is_running(&self) -> bool {
-        self.running.load(Ordering::Acquire)
+        self.running.load(Ordering::Acquire) != 0
     }
 
     pub fn read_last(&self) -> (Option<Value>, bool, Option<String>) {
@@ -918,10 +931,7 @@ impl SlotReconciler {
     /// `run_now()` (used by `GET /api/panel/lifecycle/reconcile?run=1` so concurrent `?run=1`
     /// requests and scheduled/fix runs never race on `last.json` publication).
     pub async fn scan_once_guarded(&self) -> Result<Value, String> {
-        if self.running.swap(true, Ordering::AcqRel) {
-            return Err("reconciler_already_running".into());
-        }
-        let _guard = RunningGuard(&self.running);
+        let _guard = RunningGuard::acquire(&self.running)?;
         let res = self.scan_once().await;
         if let Err(ref e) = res {
             tracing::warn!(error = %e, "[slot-reconciler] guarded scan failed");
@@ -932,10 +942,7 @@ impl SlotReconciler {
 
     /// Run a scan + bounded autofix (background leader tick) or explicit drain (`explicit_classes`).
     pub async fn run_now(&self, explicit_classes: Option<Vec<String>>) -> Result<Value, String> {
-        if self.running.swap(true, Ordering::AcqRel) {
-            return Err("reconciler_already_running".into());
-        }
-        let _guard = RunningGuard(&self.running);
+        let _guard = RunningGuard::acquire(&self.running)?;
         let res = self.run_inner(explicit_classes).await;
         if let Err(ref e) = res {
             tracing::warn!(error = %e, "[slot-reconciler] run failed");
@@ -1253,7 +1260,7 @@ mod p1_4_d3_reconciler_tests {
     use super::*;
     use crate::slot_judge::SlotJudgeRuntime;
     use crate::store::MemorySettings;
-    use std::sync::atomic::AtomicI64;
+    use std::sync::atomic::{AtomicBool, AtomicI64};
 
     struct NoopJudgeRt;
     #[async_trait]
@@ -1385,10 +1392,7 @@ mod p1_4_d3_reconciler_tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
-    /// R25 P2-6: `last.json` publication (`sync_all` + rename) runs on the blocking pool, and its
-    /// pre-rename leader check runs there too, never on the async worker that drives the scan.
-    #[tokio::test(flavor = "current_thread")]
-    async fn r25_p2_6_last_json_is_published_off_the_async_worker() {
+    fn publishing_reconciler(tmp: &Path) -> SlotReconciler {
         struct Sane;
         #[async_trait]
         impl SlotReconcileRuntime for Sane {
@@ -1399,17 +1403,12 @@ mod p1_4_d3_reconciler_tests {
                 Ok(json!({}))
             }
         }
-        let tmp = std::env::temp_dir().join(format!(
-            "vm2-reconciler-r25-p26-{}-{}",
-            std::process::id(),
-            crate::jscompat_local::now_ms()
-        ));
         let data = tmp.join("data");
         std::fs::create_dir_all(&data).unwrap();
         let _ = std::fs::create_dir_all(tmp.join("vms"));
         let lc =
             crate::handlers::slots::credw::refresh::admin_refresh_tests::stub_lifecycle_for_test(
-                &tmp,
+                tmp,
             );
         let settings: Arc<dyn SettingsStore> = Arc::new(MemorySettings::default());
         let judge = Arc::new(SlotJudge::new(
@@ -1418,16 +1417,57 @@ mod p1_4_d3_reconciler_tests {
             Arc::new(NoopJudgeRt),
             None,
         ));
-        let checks: Arc<Mutex<Vec<std::thread::ThreadId>>> = Arc::default();
-        let seen = Arc::clone(&checks);
-        let rec = SlotReconciler::new(
+        SlotReconciler::new(
             settings,
             judge,
             Arc::new(Sane),
             Arc::new(|| 1_800_000_000_000),
         )
-        .with_data_dir(data.clone())
-        .with_leader_check(Arc::new(move || {
+        .with_data_dir(data)
+    }
+
+    #[tokio::test]
+    async fn r26_p2_4_cancelled_scan_keeps_ownership_until_publish_exits() {
+        use futures_util::FutureExt as _;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-r26-p24-{}-{}",
+            std::process::id(),
+            crate::jscompat_local::now_ms()
+        ));
+        let rec = Arc::new(publishing_reconciler(&tmp));
+        let running = {
+            let _lock = rec.publish_lock.lock();
+            // Poll once and cancel at the first suspension, while publication is blocked.
+            assert!(rec.scan_once_guarded().now_or_never().is_none());
+            assert!(Arc::strong_count(&rec.publish_lock) > 1);
+            rec.is_running()
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while rec.is_running() || Arc::strong_count(&rec.publish_lock) > 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(tmp.join("data/slot-inventory/last.json").exists());
+        std::fs::remove_dir_all(tmp).unwrap();
+        assert!(running, "blocking publication must retain the run permit");
+    }
+
+    /// R25 P2-6: `last.json` publication (`sync_all` + rename) runs on the blocking pool, and its
+    /// pre-rename leader check runs there too, never on the async worker that drives the scan.
+    #[tokio::test(flavor = "current_thread")]
+    async fn r25_p2_6_last_json_is_published_off_the_async_worker() {
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-reconciler-r25-p26-{}-{}",
+            std::process::id(),
+            crate::jscompat_local::now_ms()
+        ));
+        let data = tmp.join("data");
+        let checks: Arc<Mutex<Vec<std::thread::ThreadId>>> = Arc::default();
+        let seen = Arc::clone(&checks);
+        let rec = publishing_reconciler(&tmp).with_leader_check(Arc::new(move || {
             seen.lock().push(std::thread::current().id());
             true
         }));
