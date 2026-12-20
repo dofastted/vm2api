@@ -2702,7 +2702,7 @@ impl CodexPerSlotRefresher {
             return stale();
         }
         if let Some(reason) = Self::is_grant_dead_oauth_error(status, &payload, &raw_text) {
-            let observed_at_ms = Self::now_ms() as u64;
+            let observed_at_ms = Self::now_ms();
             if let Some(ref store) = self.vm2_store {
                 let store = store.clone();
                 let inv_slot = Arc::clone(&self.list_cache_invalidator);
@@ -4595,6 +4595,15 @@ mod tests {
             "refresh_token": "old_refresh_token",
         })];
         write_codex_accounts(&tmp_dir, "vm-sf", &initial).unwrap();
+        for id in ["vm-sf", "vm-revoked"] {
+            std::fs::create_dir_all(tmp_dir.join("vms")).unwrap();
+            std::fs::write(
+                tmp_dir.join("vms").join(format!("{id}.json")),
+                serde_json::json!({"id":id,"platform":"openai","codex":{"_token_version":1}})
+                    .to_string(),
+            )
+            .unwrap();
+        }
 
         let oauth_hits = Arc::new(AtomicUsize::new(0));
         let hits_srv = Arc::clone(&oauth_hits);
@@ -5072,7 +5081,7 @@ mod tests {
         // Live data-plane traffic raises `vm-1` to 91%.
         clock.advance_ms(1_000);
         let now2 = clock.now_ms();
-        engine.update_telemetry_from(
+        engine.update_telemetry_from_at(
             TelemetrySource::DataPlane,
             TelemetryBatchRequest {
                 source: TelemetrySource::DataPlane,
@@ -5082,6 +5091,8 @@ mod tests {
                     ..Default::default()
                 }],
             },
+            now2,
+            &cur1.codex_grant("codex_vm:vm-1").unwrap(),
         );
         assert!((live_5h("vm-1") - 91.0).abs() < 0.01);
 

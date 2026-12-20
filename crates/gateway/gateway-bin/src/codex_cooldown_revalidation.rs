@@ -1380,12 +1380,16 @@ mod tests {
     /// The in-stream traffic path (`apply_passive_quota_headers`, the same engine entry the
     /// `codex.rate_limits` tap uses) at the engine clock's current time.
     fn push_traffic_headers(engine: &SchedulerEngine, headers: &http::HeaderMap) {
-        gateway_upstream::quota_headers::apply_passive_quota_headers(
+        let grant = engine.config_snapshot().codex_grant(NODE_KEY).unwrap();
+        gateway_upstream::FailoverRunner::apply_codex_response_on(
             engine,
+            None,
             NodeKey::from(NODE_KEY),
+            ("vm-test", &grant),
+            http::StatusCode::OK,
             headers,
-        )
-        .expect("traffic headers apply");
+            None,
+        );
     }
 
     fn codex_bootstrap_request() -> scheduler_proto::BootstrapRequest {
@@ -1479,7 +1483,7 @@ mod tests {
         reset_7d_at_ms: Option<u64>,
     ) {
         let source = TelemetrySource::DataPlane;
-        engine.update_telemetry_from(
+        engine.update_telemetry_from_at(
             source,
             TelemetryBatchRequest {
                 source,
@@ -1492,6 +1496,8 @@ mod tests {
                     ..Default::default()
                 }],
             },
+            engine.now_ms(),
+            &engine.config_snapshot().codex_grant(NODE_KEY).unwrap(),
         );
     }
 
@@ -2038,7 +2044,8 @@ mod tests {
 
     #[test]
     fn restart_seed_accepts_sql_only_codex_slot_runtime_window_columns() {
-        let (engine, _clock) = boot_codex_engine_with_clock();
+        let (engine, _clock) =
+            boot_codex_engine_from_records(&codex_vm_with_account("acct-sql-seed"), None);
         let now = engine.now_ms();
         let reset_7d_ms = now + 2 * 86_400_000 + 12 * 3_600_000;
         let reset_7d_iso = vm2_core::jscompat_local::time::iso_millis(reset_7d_ms as f64).unwrap();
