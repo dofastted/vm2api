@@ -351,7 +351,9 @@ export function VmStatusBoard(props: Props) {
                   cost5={cost5}
                   cost7={cost7}
                 />
-                <PrevWindowMeter w={billing?.prev_window_5h} />
+                {five || billing?.prev_window_5h ? (
+                  <PrevWindowMeter w={billing?.prev_window_5h} />
+                ) : null}
               </>
             ) : (
               <>

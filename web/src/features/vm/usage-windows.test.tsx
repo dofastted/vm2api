@@ -193,6 +193,15 @@ describe('Codex quota readings after a quota error', () => {
     expect(html).toContain('32%')
     expect(html).not.toContain('>—<')
   })
+
+  it('omits the empty 5H row for weekly-only Codex accounts', () => {
+    const html = render(null, 28)
+    expect(html).toContain('7D')
+    expect(html).toContain('28%')
+    expect(html).not.toContain('5H')
+    expect(html).not.toContain('未探测')
+    expect(html).not.toContain('>—<')
+  })
 })
 
 describe('GeminiQuotaActions', () => {

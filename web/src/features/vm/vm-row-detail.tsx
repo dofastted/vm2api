@@ -799,7 +799,12 @@ function QuickLookSummary({
       className='mb-3 flex flex-wrap items-center gap-x-5 gap-y-2.5 rounded-lg border bg-card px-3 py-2.5'
     >
       <StatusMark tone={statusTone} variant='pill' />
-      <div className='grid min-w-[14rem] flex-1 grid-cols-2 gap-4 sm:max-w-xs'>
+      <div
+        className={cn(
+          'grid min-w-[14rem] flex-1 gap-4 sm:max-w-xs',
+          quickWindows.length === 1 ? 'grid-cols-1' : 'grid-cols-2'
+        )}
+      >
         {quickWindows.map(renderBar)}
       </div>
       <dl className='flex flex-wrap items-center gap-x-5 gap-y-1 text-xs'>
