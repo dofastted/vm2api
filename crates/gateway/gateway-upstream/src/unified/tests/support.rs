@@ -156,6 +156,7 @@ impl FleetSnapshotStore for StubFleetStore {
 }
 
 pub(super) struct CaptureLogSink {
+    pub(super) stream_marks: std::sync::atomic::AtomicUsize,
     pub(super) usage_rows: std::sync::Mutex<Vec<UsageLogRow>>,
     pub(super) attempt_rows: std::sync::Mutex<Vec<RequestAttemptRow>>,
 }
@@ -163,6 +164,7 @@ pub(super) struct CaptureLogSink {
 impl CaptureLogSink {
     pub(super) fn new() -> Self {
         Self {
+            stream_marks: Default::default(),
             usage_rows: std::sync::Mutex::new(Vec::new()),
             attempt_rows: std::sync::Mutex::new(Vec::new()),
         }
@@ -187,7 +189,12 @@ impl gateway_store::LogSink for CaptureLogSink {
         self.attempt_rows.lock().unwrap().push(row);
     }
     fn enqueue_debug(&self, _row: gateway_store::RequestDebugRow) {}
-    fn mark_inflight(&self, _request_id: &str, _meta: &gateway_store::InflightMeta) {}
+    fn mark_inflight(&self, _request_id: &str, meta: &gateway_store::InflightMeta) {
+        if meta.phase == "streaming" {
+            self.stream_marks
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
     fn clear_inflight(&self, _request_id: &str) {}
     async fn drain(
         &self,

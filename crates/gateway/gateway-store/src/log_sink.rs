@@ -64,57 +64,113 @@ pub fn resolve_max_debug_record_bytes() -> usize {
 const LIVE_INFLIGHT_ZSET_KEY: &str = "live:inflight";
 const LIVE_REQ_KEY_PREFIX: &str = "live:req:";
 const LIVE_SESS_CONC_PREFIX: &str = "live:sess:conc:";
-const LIVE_REQ_TTL_SEC: u64 = 3_600;
-const LIVE_INFLIGHT_PEXPIRE_MS: u64 = 3_600_000;
+const LIVE_REQ_TTL_SEC: u64 = 300;
+const LIVE_REQ_TTL_MS: u64 = LIVE_REQ_TTL_SEC * 1000;
 const LIVE_SESS_CONC_TTL_SEC: u64 = 3_600;
 const LIVE_FLUSH_INTERVAL_MS: u64 = 50;
 const LIVE_BATCH_SIZE: usize = 64;
 
-// Exact Lua parity with `FINISH_REQUEST_LUA` in `src/lib/cache/live-log-cache.mjs`:
-// atomically ZREM from `live:inflight`, DEL `live:req:{id}`, decrement `live:sess:conc:{sess}`
-// (DEL when <= 0, guarded by `removed == 1` for idempotency), and record `live:recent`.
-const FINISH_REQUEST_LUA: &str = r#"
-local inflightKey = KEYS[1]
-local reqKey = KEYS[2]
-local sessConcKey = KEYS[3]
-local recentZsetKey = KEYS[4]
-local recentReqKey = KEYS[5]
-
-local reqId = ARGV[1]
-local completedAt = tonumber(ARGV[2]) or 0
-local recentJson = ARGV[3] or ''
-local recentTtlMs = tonumber(ARGV[4]) or 15000
-local hasSess = ARGV[5] == '1'
-
-local removed = redis.call('ZREM', inflightKey, reqId)
-redis.call('DEL', reqKey)
-
-if hasSess and removed == 1 then
-  local next = redis.call('DECR', sessConcKey)
-  if next <= 0 then
-    redis.call('DEL', sessConcKey)
+// Same state index as legacy/node/src/lib/cache/live-log-cache.mjs. The owner
+// survives expiry of the cache payload, even across separate Redis instances.
+const SESSION_BATCH_LUA: &str = r#"
+local expiry, owners = KEYS[1], KEYS[2]
+local now, ttl = tonumber(ARGV[1]), tonumber(ARGV[2])
+local indexTtl = 0
+-- Legacy counters have no membership information. Mirror only verified members.
+local function update(key, id, op)
+  local members = owners .. ':v2:' .. key
+  redis.call(op, members, id)
+  local count = redis.call('SCARD', members)
+  if count == 0 then
+    redis.call('DEL', key)
+  else
+    local memberTtl = math.max(ttl, redis.call('PTTL', members))
+    redis.call('PEXPIRE', members, memberTtl)
+    redis.call('SET', key, count, 'PX', memberTtl)
+    indexTtl = math.max(indexTtl, memberTtl)
   end
 end
-
-if recentJson ~= '' then
-  redis.call('SET', recentReqKey, recentJson, 'PX', recentTtlMs)
-  redis.call('ZADD', recentZsetKey, completedAt, reqId)
+local function remove(id)
+  local key = redis.call('HGET', owners, id)
+  redis.call('ZREM', expiry, id)
+  if key then
+    redis.call('HDEL', owners, id)
+    update(key, id, 'SREM')
+  end
 end
+for _, id in ipairs(redis.call('ZRANGEBYSCORE', expiry, '-inf', now - 1)) do remove(id) end
+for i = 3, #ARGV, 3 do
+  local id, key, deadline = ARGV[i], ARGV[i+1], tonumber(ARGV[i+2])
+  if key == '' then
+    remove(id)
+  else
+    local prev = redis.call('HGET', owners, id)
+    if prev ~= key then
+      if prev then remove(id) end
+      redis.call('HSET', owners, id, key)
+    end
+    update(key, id, 'SADD')
+    redis.call('ZADD', expiry, deadline, id)
+  end
+end
+-- Pruning can renew a surviving set. Other sessions may have longer leases.
+if indexTtl > 0 then
+  indexTtl = math.max(indexTtl, redis.call('PTTL', expiry), redis.call('PTTL', owners))
+  redis.call('PEXPIRE', expiry, indexTtl)
+  redis.call('PEXPIRE', owners, indexTtl)
+end
+return 1
+"#;
 
+const FINISH_REQUEST_LUA: &str = r#"
+local removed = redis.call('ZREM', KEYS[1], ARGV[1])
+redis.call('DEL', KEYS[2])
+if ARGV[3] ~= '' then
+  redis.call('SET', KEYS[4], ARGV[3], 'PX', ARGV[4])
+  redis.call('ZADD', KEYS[3], ARGV[2], ARGV[1])
+end
 return removed
 "#;
 
-// Exact Lua parity with `DECR_SESSION_CONC_LUA` in `src/lib/cache/live-log-cache.mjs`:
-// atomically decrements `live:sess:conc:{sess}` on dedicated `redis-state` and DELs when <= 0.
-const DECR_SESSION_CONC_LUA: &str = r#"
-local sessConcKey = KEYS[1]
-local next = redis.call('DECR', sessConcKey)
-if next <= 0 then
-  redis.call('DEL', sessConcKey)
-  return 0
-end
-return next
-"#;
+fn queue_session_batch(
+    pipe: &mut redis::Pipeline,
+    cache: &GatewayCache,
+    ops: &HashMap<String, LiveInflightOp>,
+    now_ms: u64,
+) {
+    pipe.cmd("EVAL")
+        .arg(SESSION_BATCH_LUA)
+        .arg(2)
+        .arg(cache.redis_key("live:sess:expiry"))
+        .arg(cache.redis_key("live:sess:owners"))
+        .arg(now_ms)
+        .arg(LIVE_SESS_CONC_TTL_SEC * 1000);
+    for (id, op) in ops {
+        match op {
+            LiveInflightOp::Start {
+                updated_at_ms,
+                session_key: Some(sk),
+                ..
+            } => {
+                pipe.arg(id)
+                    .arg(cache.redis_key(&format!("{LIVE_SESS_CONC_PREFIX}{sk}")))
+                    .arg(updated_at_ms.saturating_add(LIVE_REQ_TTL_MS));
+            }
+            LiveInflightOp::Finish { .. } => {
+                pipe.arg(id).arg("").arg(0);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn prune_inflight(pipe: &mut redis::Pipeline, key: &str, now_ms: u64) {
+    pipe.cmd("ZREMRANGEBYSCORE")
+        .arg(key)
+        .arg("-inf")
+        .arg(now_ms.saturating_sub(LIVE_REQ_TTL_MS + 1));
+    pipe.cmd("PEXPIRE").arg(key).arg(LIVE_REQ_TTL_MS * 2);
+}
 
 /// Exact 78 columns matching `USAGE_LOG_COLUMN_SPECS` in `src/lib/db/pg/pg-log-writer.mjs`.
 pub const USAGE_LOG_COLUMNS: &[(&str, &str)] = &[
@@ -761,7 +817,7 @@ impl Default for Counters {
 
 enum LiveInflightOp {
     Start {
-        started_at_ms: u64,
+        updated_at_ms: u64,
         payload_json: String,
         session_key: Option<String>,
     },
@@ -850,8 +906,15 @@ fn live_inflight_row(req_id: &str, meta: &InflightMeta, started_at_ms: u64) -> s
     })
 }
 
-fn format_live_inflight_json(req_id: &str, meta: &InflightMeta, started_at_ms: u64) -> String {
-    live_inflight_row(req_id, meta, started_at_ms).to_string()
+fn format_live_inflight_json(req_id: &str, meta: &InflightMeta, updated_at_ms: u64) -> String {
+    let started_at_ms = if meta.started_at_ms == 0 {
+        updated_at_ms
+    } else {
+        meta.started_at_ms
+    };
+    let mut row = live_inflight_row(req_id, meta, started_at_ms);
+    row["updated_at"] = serde_json::json!(updated_at_ms);
+    row.to_string()
 }
 
 fn schedule_stale_finishes(
@@ -1010,11 +1073,7 @@ impl GatewayLogSink {
     }
 
     /// Flush all coalesced live request operations to Redis in micro-batched pipelines.
-    /// - Single-Redis mode: single atomic pipeline (`FINISH_REQUEST_LUA` with `hasSess=1`).
-    /// - Dual-Redis mode (`REDIS_STATE_URL` distinct from `REDIS_URL`): routes `live:inflight`,
-    ///   `live:req:*`, `live:recent`, `live:recent:req:*` to `redis-cache` (`hasSess=0`) and
-    ///   `live:sess:conc:*` to `redis-state` (`INCR`/`EXPIRE` + `DECR_SESSION_CONC_LUA`).
-    ///
+    /// Session membership and counters share the state pipeline in split Redis mode.
     /// Fail-open: returns 0 without blocking when Redis is absent or circuit breaker is open.
     pub async fn flush_live_inflight(&self) -> usize {
         let _guard = self.live_flush_lock.lock().await;
@@ -1037,7 +1096,7 @@ impl GatewayLogSink {
             return 0;
         };
         let now_ms = current_time_ms();
-        let (ops, already_incremented_sessions, last_trim_ms, prev_recent_writes) = {
+        let (ops, last_trim_ms, prev_recent_writes) = {
             let mut state = self.live_sync.lock();
             let mut ops = std::mem::take(&mut state.pending);
             // Re-schedule Finish for any ID previously flushed to Redis that is no longer
@@ -1058,14 +1117,8 @@ impl GatewayLogSink {
             if ops.is_empty() {
                 return 0;
             }
-            let already_inc: HashSet<String> = ops
-                .keys()
-                .filter(|id| state.flushed_sessions.contains_key(id.as_str()))
-                .cloned()
-                .collect();
             (
                 ops,
-                already_inc,
                 state.last_recent_trim_ms,
                 state.recent_writes_since_trim,
             )
@@ -1074,8 +1127,8 @@ impl GatewayLogSink {
 
         let inflight_zset = cache.redis_key(LIVE_INFLIGHT_ZSET_KEY);
         let recent_zset = cache.redis_key(LIVE_RECENT_ZSET_KEY);
-        let no_sess_key = cache.redis_key(&format!("{LIVE_SESS_CONC_PREFIX}__none__"));
         let mut pipe = redis::pipe();
+        queue_session_batch(&mut pipe, cache, &ops, now_ms);
         let mut has_start = false;
         let mut recent_writes = 0usize;
         let mut started_ids: Vec<(String, Option<String>)> = Vec::new();
@@ -1085,7 +1138,7 @@ impl GatewayLogSink {
             let req_key = cache.redis_key(&format!("{LIVE_REQ_KEY_PREFIX}{req_id}"));
             match op {
                 LiveInflightOp::Start {
-                    started_at_ms,
+                    updated_at_ms,
                     payload_json,
                     session_key,
                 } => {
@@ -1095,33 +1148,12 @@ impl GatewayLogSink {
                         .arg(&payload_json);
                     pipe.cmd("ZADD")
                         .arg(&inflight_zset)
-                        .arg(started_at_ms)
+                        .arg(updated_at_ms)
                         .arg(&req_id);
-                    let incremented_sess = if !already_incremented_sessions.contains(&req_id) {
-                        if let Some(ref sk) = session_key {
-                            let conc_key = cache.redis_key(&format!("{LIVE_SESS_CONC_PREFIX}{sk}"));
-                            pipe.cmd("INCR").arg(&conc_key);
-                            pipe.cmd("EXPIRE")
-                                .arg(&conc_key)
-                                .arg(LIVE_SESS_CONC_TTL_SEC);
-                            Some(sk.clone())
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
                     has_start = true;
-                    started_ids.push((req_id, incremented_sess));
+                    started_ids.push((req_id, session_key));
                 }
-                LiveInflightOp::Finish {
-                    session_key,
-                    recent,
-                } => {
-                    let conc_key = match session_key {
-                        Some(ref sk) => cache.redis_key(&format!("{LIVE_SESS_CONC_PREFIX}{sk}")),
-                        None => no_sess_key.clone(),
-                    };
+                LiveInflightOp::Finish { recent, .. } => {
                     let recent_req_key =
                         cache.redis_key(&format!("{LIVE_RECENT_REQ_PREFIX}{req_id}"));
                     let (completed_at_ms, recent_json) = match recent {
@@ -1133,17 +1165,15 @@ impl GatewayLogSink {
                     };
                     pipe.cmd("EVAL")
                         .arg(FINISH_REQUEST_LUA)
-                        .arg(5)
+                        .arg(4)
                         .arg(&inflight_zset)
                         .arg(&req_key)
-                        .arg(&conc_key)
                         .arg(&recent_zset)
                         .arg(&recent_req_key)
                         .arg(&req_id)
                         .arg(completed_at_ms)
                         .arg(&recent_json)
-                        .arg(LIVE_RECENT_TTL_MS)
-                        .arg(if session_key.is_some() { "1" } else { "0" });
+                        .arg(LIVE_RECENT_TTL_MS);
                     finished_ids.push(req_id);
                 }
                 LiveInflightOp::RecentOnly {
@@ -1166,9 +1196,7 @@ impl GatewayLogSink {
             }
         }
         if has_start {
-            pipe.cmd("PEXPIRE")
-                .arg(&inflight_zset)
-                .arg(LIVE_INFLIGHT_PEXPIRE_MS);
+            prune_inflight(&mut pipe, &inflight_zset, now_ms);
         }
         let mut did_trim = false;
         if recent_writes > 0 {
@@ -1344,11 +1372,10 @@ impl GatewayLogSink {
 
         let inflight_zset = cache.redis_key(LIVE_INFLIGHT_ZSET_KEY);
         let recent_zset = cache.redis_key(LIVE_RECENT_ZSET_KEY);
-        let no_sess_key = cache.redis_key(&format!("{LIVE_SESS_CONC_PREFIX}__none__"));
         let mut cache_pipe = redis::pipe();
         let mut state_pipe = redis::pipe();
         let mut cache_has_cmds = false;
-        let mut state_has_cmds = false;
+        queue_session_batch(&mut state_pipe, cache, &ops, now_ms);
         let mut has_cache_start = false;
         let mut recent_writes = 0usize;
         let mut cache_started_ids: Vec<String> = Vec::new();
@@ -1360,7 +1387,7 @@ impl GatewayLogSink {
             let req_key = cache.redis_key(&format!("{LIVE_REQ_KEY_PREFIX}{req_id}"));
             match op {
                 LiveInflightOp::Start {
-                    started_at_ms,
+                    updated_at_ms,
                     payload_json,
                     session_key,
                 } => {
@@ -1373,29 +1400,17 @@ impl GatewayLogSink {
                         cache_pipe
                             .cmd("ZADD")
                             .arg(&inflight_zset)
-                            .arg(started_at_ms)
+                            .arg(updated_at_ms)
                             .arg(&req_id);
                         has_cache_start = true;
                         cache_has_cmds = true;
                         cache_started_ids.push(req_id.clone());
                     }
-                    if state_conn.is_some() && !already_incremented_sessions.contains(&req_id) {
-                        if let Some(sk) = session_key {
-                            let conc_key = cache.redis_key(&format!("{LIVE_SESS_CONC_PREFIX}{sk}"));
-                            state_pipe.cmd("INCR").arg(&conc_key);
-                            state_pipe
-                                .cmd("EXPIRE")
-                                .arg(&conc_key)
-                                .arg(LIVE_SESS_CONC_TTL_SEC);
-                            state_has_cmds = true;
-                            state_started_sessions.push((req_id, sk));
-                        }
+                    if let Some(sk) = session_key {
+                        state_started_sessions.push((req_id, sk));
                     }
                 }
-                LiveInflightOp::Finish {
-                    session_key,
-                    recent,
-                } => {
+                LiveInflightOp::Finish { recent, .. } => {
                     if cache_conn.is_some()
                         && (already_flushed_inflight.contains(&req_id) || recent.is_some())
                     {
@@ -1411,31 +1426,20 @@ impl GatewayLogSink {
                         cache_pipe
                             .cmd("EVAL")
                             .arg(FINISH_REQUEST_LUA)
-                            .arg(5)
+                            .arg(4)
                             .arg(&inflight_zset)
                             .arg(&req_key)
-                            .arg(&no_sess_key)
                             .arg(&recent_zset)
                             .arg(&recent_req_key)
                             .arg(&req_id)
                             .arg(completed_at_ms)
                             .arg(&recent_json)
-                            .arg(LIVE_RECENT_TTL_MS)
-                            .arg("0");
+                            .arg(LIVE_RECENT_TTL_MS);
                         cache_has_cmds = true;
                         cache_finished_ids.push(req_id.clone());
                     }
-                    if state_conn.is_some() && already_incremented_sessions.contains(&req_id) {
-                        if let Some(ref sk) = session_key {
-                            let conc_key = cache.redis_key(&format!("{LIVE_SESS_CONC_PREFIX}{sk}"));
-                            state_pipe
-                                .cmd("EVAL")
-                                .arg(DECR_SESSION_CONC_LUA)
-                                .arg(1)
-                                .arg(&conc_key);
-                            state_has_cmds = true;
-                            state_finished_sessions.push(req_id);
-                        }
+                    if already_incremented_sessions.contains(&req_id) {
+                        state_finished_sessions.push(req_id);
                     }
                 }
                 LiveInflightOp::RecentOnly {
@@ -1464,10 +1468,7 @@ impl GatewayLogSink {
         }
 
         if has_cache_start {
-            cache_pipe
-                .cmd("PEXPIRE")
-                .arg(&inflight_zset)
-                .arg(LIVE_INFLIGHT_PEXPIRE_MS);
+            prune_inflight(&mut cache_pipe, &inflight_zset, now_ms);
         }
         let mut did_trim = false;
         if recent_writes > 0 {
@@ -1508,8 +1509,8 @@ impl GatewayLogSink {
             }
         };
         let state_fut = async {
-            match (state_conn, state_has_cmds) {
-                (Some(mut c), true) => {
+            match state_conn {
+                Some(mut c) => {
                     let res: Option<()> = cache
                         .state_redis_op(async { state_pipe.query_async(&mut c).await })
                         .await;
@@ -2094,12 +2095,10 @@ impl LogSink for GatewayLogSink {
             return;
         }
         if self.cache.is_some() {
-            let started_at_ms = if meta.started_at_ms > 0 {
-                meta.started_at_ms
-            } else {
-                current_time_ms()
-            };
-            let payload_json = format_live_inflight_json(req_id, meta, started_at_ms);
+            // Redis orphan pruning uses the last update; duration and pagination
+            // keep using the original start time carried in the payload.
+            let updated_at_ms = current_time_ms();
+            let payload_json = format_live_inflight_json(req_id, meta, updated_at_ms);
             let session_key = normalize_session_key(meta.session_id.as_deref());
             let should_wake = {
                 let mut state = self.live_sync.lock();
@@ -2108,7 +2107,7 @@ impl LogSink for GatewayLogSink {
                 state.pending.insert(
                     req_id.to_string(),
                     LiveInflightOp::Start {
-                        started_at_ms,
+                        updated_at_ms,
                         payload_json,
                         session_key,
                     },
