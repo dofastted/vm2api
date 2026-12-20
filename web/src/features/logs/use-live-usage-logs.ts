@@ -461,7 +461,7 @@ export function useLiveUsageLogs(
     try {
       void qc.cancelQueries(
         { queryKey: queryKeyRef.current, exact: true },
-        { revert: false, silent: true }
+        { revert: true }
       )
     } finally {
       isOwnCacheWriteRef.current = false

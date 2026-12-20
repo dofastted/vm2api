@@ -1567,6 +1567,25 @@ describe('useLiveUsageLogs real QueryClient + simulated stream (Round-2)', () =>
           >(key)
           ?.pages[0]?.logs.map((r) => r.id)
       ).toEqual(['log_fresh', 'log_base'])
+      // TanStack Query v5 must return fetchStatus to idle after cancelling superseded poll
+      expect(qc.getQueryState(key)?.fetchStatus).toBe('idle')
+
+      // Subsequent live SSE row must auto-insert immediately (not stay paused/fetching)
+      streamOpts.onRows(
+        [makeRow('log_live_after_handoff', '2026-12-19T10:02:00.000Z')],
+        'e1:10'
+      )
+      await vi.advanceTimersByTimeAsync(1_000)
+      flushRaf()
+
+      expect(hook.current.status).toBe('live')
+      expect(
+        qc
+          .getQueryData<
+            InfiniteData<UsageLogsBatchResult, UsageLogCursor | null>
+          >(key)
+          ?.pages[0]?.logs.map((r) => r.id)
+      ).toEqual(['log_live_after_handoff', 'log_fresh', 'log_base'])
 
       unsub()
       hook.unmount()
