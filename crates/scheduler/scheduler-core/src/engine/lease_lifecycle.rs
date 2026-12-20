@@ -878,70 +878,12 @@ impl SchedulerEngine {
             }
         }
         if !lease.is_ephemeral_probe && lease.parent_session_key.is_none() {
-            let snap = self.config.load();
-            let pool = snap.get_pool(&lease.resolved_pool_id);
-            let window = pool.map(PoolConfig::idle_window_ms).unwrap_or(0);
-            let retain = outcome == ReleaseOutcome::Ok
-                && window > 0
+            if outcome == ReleaseOutcome::Ok
                 && (lease.node_type != NodeType::CodexVm
-                    || is_codex_recent_session_trackable(lease.session_id_source.as_deref()));
-            if retain && lease.committed && pool.is_some_and(|p| p.session_sticky_enabled) {
-                if let Some(mut stick) = self.session_sticks.get_mut(&lease.session_key)
-                    && stick.is_primary
-                    && stick.stand_in_node.as_ref().unwrap_or(&stick.pinned_node) == lease.node_key
-                    && let Some(pool) = pool
-                {
-                    stick.idle_since_ms = Some(now);
-                    stick.held_until_ms = Some(now.saturating_add(window));
-                    stick.last_seen_ms = now;
-                    stick.expires_at_ms =
-                        now.saturating_add(pool.session_ttl_seconds.saturating_mul(1000));
-                    self.index_session_link(
-                        &lease.session_key,
-                        stick.raw_session_id.as_ref(),
-                        None,
-                        None,
-                        stick.expires_at_ms,
-                    );
-                    let dto = stick.to_dto(&lease.session_key);
-                    before_publish();
-                    self.record_latest_session_stick(
-                        dto.model_family,
-                        &dto.api_key_id,
-                        &dto.identity_id,
-                        &dto.pool_id,
-                        &dto.node_key,
-                        dto.generation,
-                        now,
-                        dto.expires_at_ms,
-                    );
-                    self.record_node_recent_session(
-                        &lease.node_key,
-                        &lease.session_key,
-                        lease.machine_id.as_deref(),
-                        now,
-                        dto.expires_at_ms,
-                    );
-                    self.record_node_held_seat(
-                        &lease.node_key,
-                        lease.session_key.clone(),
-                        true,
-                        now,
-                        window,
-                    );
-                    self.delta_ring.record_sticky_upsert(dto);
-                }
-            } else if retain && lease.node_type == NodeType::CodexVm {
-                // Non-sticky Codex turns are visible but do not consume admission capacity.
-                self.record_node_codex_recent_session(
-                    &lease.node_key,
-                    &lease.session_key,
-                    now.saturating_add(window),
-                    now,
-                );
-            } else if !retain {
-                // An uncommitted OK turn did not publish a new binding. Leave a
-                // previous successful turn's original deadline in force.
+                    || is_codex_recent_session_trackable(lease.session_id_source.as_deref()))
+            {
+                self.publish_idle_turn(&lease, now, before_publish);
+            } else {
                 self.clear_held_seat_if_last_turn(
                     &lease.node_key,
                     &lease.session_key,
@@ -971,6 +913,87 @@ impl SchedulerEngine {
         );
 
         true
+    }
+
+    fn publish_idle_turn(&self, lease: &ActiveLease, now: u64, before_publish: impl FnOnce()) {
+        let key = &lease.session_key;
+        if key.session_id.is_empty() {
+            return;
+        }
+        // Keep the shard through delta publication, in the same order as delete.
+        let stick = self.session_sticks.get_mut(key).filter(|s| {
+            s.is_primary && s.stand_in_node.as_ref().unwrap_or(&s.pinned_node) == lease.node_key
+        });
+        before_publish();
+        let Some(rt) = self.nodes.get(&lease.node_key) else {
+            return;
+        };
+        let mut st = rt.inner.lock();
+        // Sync publishes its snapshot before trimming under this lock. Either it
+        // observes our seat or we observe its new window, including zero.
+        let snap = self.config.load();
+        let pool = snap.get_pool(&lease.resolved_pool_id);
+        let Some(pool) = pool.filter(|p| p.idle_window_ms() > 0) else {
+            if st.active_sessions.get(key).copied().unwrap_or(0) <= 1 {
+                st.codex_recent_sessions.remove(key);
+                if st.remove_held_seat(key) {
+                    st.sync_fast(&rt.fast);
+                }
+                if let Some(mut stick) = stick
+                    && stick.idle_since_ms != Some(0)
+                {
+                    stick.idle_since_ms = Some(0);
+                    stick.held_until_ms = None;
+                    self.delta_ring.record_sticky_upsert(stick.to_dto(key));
+                }
+            }
+            return;
+        };
+        let window = pool.idle_window_ms();
+        if !lease.committed || !pool.session_sticky_enabled {
+            if lease.node_type == NodeType::CodexVm {
+                st.record_codex_recent_session(key, now.saturating_add(window), now);
+            }
+            return;
+        }
+        let Some(mut stick) = stick else { return };
+        st.upsert_held_seat(key.clone(), true, now, window);
+        let seat = &st.held_seats[key];
+        stick.idle_since_ms = Some(seat.last_seen_ms);
+        stick.held_until_ms = Some(seat.held_until_ms);
+        stick.last_seen_ms = seat.last_seen_ms;
+        stick.expires_at_ms = seat
+            .last_seen_ms
+            .saturating_add(pool.session_ttl_seconds.saturating_mul(1000));
+        st.record_recent_session(
+            key,
+            lease.machine_id.as_deref(),
+            stick.last_seen_ms,
+            stick.expires_at_ms,
+            &rt.fast,
+        );
+        st.sync_fast(&rt.fast);
+        drop(st);
+        drop(rt);
+        self.index_session_link(
+            key,
+            stick.raw_session_id.as_ref(),
+            None,
+            None,
+            stick.expires_at_ms,
+        );
+        let dto = stick.to_dto(key);
+        self.record_latest_session_stick(
+            dto.model_family,
+            &dto.api_key_id,
+            &dto.identity_id,
+            &dto.pool_id,
+            &dto.node_key,
+            dto.generation,
+            dto.last_seen_ms,
+            dto.expires_at_ms,
+        );
+        self.delta_ring.record_sticky_upsert(dto);
     }
 
     fn clear_held_seat_if_last_turn(

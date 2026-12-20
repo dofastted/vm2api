@@ -162,23 +162,6 @@ impl SchedulerEngine {
         }
     }
 
-    pub(super) fn record_node_codex_recent_session(
-        &self,
-        node_key: &NodeKey,
-        key: &ScopedSessionKey,
-        held_until_ms: u64,
-        now_ms: u64,
-    ) {
-        if key.session_id.is_empty() || held_until_ms <= now_ms {
-            return;
-        }
-        if let Some(rt) = self.nodes.get(node_key) {
-            rt.inner
-                .lock()
-                .record_codex_recent_session(key, held_until_ms, now_ms);
-        }
-    }
-
     pub(super) fn remove_node_codex_recent_session(
         &self,
         node_key: &NodeKey,

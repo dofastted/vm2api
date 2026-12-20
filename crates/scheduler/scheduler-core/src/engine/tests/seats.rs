@@ -482,6 +482,93 @@ async fn last_abort_clears_idle_start_before_commit_and_after_overlap() {
 }
 
 #[tokio::test]
+async fn successful_release_observes_zero_window_before_publication() {
+    race_idle_window(1, true).await;
+}
+
+#[tokio::test]
+async fn release_window_sync_race_stress() {
+    race_idle_window(1024, false).await;
+}
+
+async fn race_idle_window(rounds: u64, controlled: bool) {
+    let engine = SchedulerEngine::new(EngineOptions::default());
+    engine.bootstrap(boot(3));
+    let sync = |version, window| {
+        let mut config_snapshot = boot(3).config_snapshot;
+        config_snapshot.config_version = version;
+        config_snapshot.pools[0].unbound_idle_first_window_seconds = window;
+        engine
+            .sync_config(scheduler_proto::ConfigSyncRequest {
+                config_snapshot,
+                config_version: version,
+            })
+            .applied
+    };
+    for round in 1..=rounds {
+        assert!(sync(round * 2, 30));
+        let mut req = request("A", "P", None);
+        req.request_id = format!("window-{round}").into();
+        let lease_id = committed(&engine, req).await;
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let change = scope.spawn(|| {
+                barrier.wait();
+                let applied = sync(round * 2 + 1, 0);
+                if controlled {
+                    barrier.wait();
+                }
+                applied
+            });
+            if controlled {
+                // Pause with the sticky shard held, just before locking the node.
+                assert!(engine.release_with_publish_hook(
+                    &lease_id,
+                    ReleaseOutcome::Ok,
+                    None,
+                    None,
+                    None,
+                    || {
+                        barrier.wait();
+                        barrier.wait();
+                    }
+                ));
+            } else {
+                barrier.wait();
+                for _ in 0..round % 240 {
+                    std::hint::spin_loop();
+                }
+                assert!(
+                    engine
+                        .release(ReleaseRequest {
+                            lease_id,
+                            outcome: ReleaseOutcome::Ok,
+                            ..Default::default()
+                        })
+                        .released
+                );
+            }
+            assert!(change.join().unwrap());
+        });
+        let batch = engine.drain_persistence(DrainRequest::default()).unwrap();
+        assert_eq!(batch.sticky_upserts.len(), 1);
+        let row = &batch.sticky_upserts[0];
+        assert_eq!(
+            (seat_counts(&engine), row.held_until_ms, row.idle_since_ms),
+            ((0, 0, 0, 0), None, Some(0)),
+            "round {round}"
+        );
+        engine
+            .drain_persistence(DrainRequest {
+                ack_batch_id: batch.batch_id,
+                ack_only: true,
+                ..Default::default()
+            })
+            .unwrap();
+    }
+}
+
+#[tokio::test]
 async fn disabled_then_restored_window_does_not_revive_a_seat() {
     let engine = SchedulerEngine::new(EngineOptions::default());
     engine.bootstrap(boot(1));
