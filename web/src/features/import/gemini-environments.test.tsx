@@ -103,6 +103,25 @@ const geminiHarness = vi.hoisted(() => ({
   queries: [] as Array<{ queryKey?: readonly unknown[]; enabled?: boolean }>,
 }))
 
+// SSR 没有保活容器，按真实 open 状态挂载已打开的会话。
+vi.mock('@/features/vm/vm-dialog', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('@/features/vm/vm-dialog')>()
+  return {
+    ...actual,
+    VmDialog: (props: React.ComponentProps<typeof actual.VmDialog>) => {
+      if (geminiHarness.renderDialogs && props.keepAlive) {
+        if (!props.open) return null
+        // 新挂载的会话不能继承顺序模拟器中后续兄弟节点的 useState。
+        const hooks = geminiHarness.hooks
+        if (hooks) hooks.values.length = hooks.cursor
+        return <actual.VmDialog {...props} keepAlive={false} />
+      }
+      return <actual.VmDialog {...props} />
+    },
+  }
+})
+
 // SSR 没有页脚 Portal 容器，将打开的弹窗操作直接挂在正文中。
 vi.mock('@/features/vm/vm-dialog-actions', async (importOriginal) => {
   const actual =
@@ -129,15 +148,19 @@ vi.mock('@/components/ui/dialog', async (importOriginal) => {
     ) => {
       if (!geminiHarness.renderDialogs)
         return <actual.DialogContent {...props} />
-      Children.forEach(props.children, (child) => {
+      function captureForm(child: ReactNode) {
         if (
-          isValidElement<{ onSubmit?: typeof geminiHarness.submitForm }>(
-            child
-          ) &&
-          child.type === 'form'
-        )
-          geminiHarness.submitForm = child.props.onSubmit
-      })
+          isValidElement<{
+            children?: ReactNode
+            onSubmit?: typeof geminiHarness.submitForm
+          }>(child)
+        ) {
+          if (child.type === 'form')
+            geminiHarness.submitForm = child.props.onSubmit
+          else Children.forEach(child.props.children, captureForm)
+        }
+      }
+      Children.forEach(props.children, captureForm)
       return <div>{props.children}</div>
     },
   }
@@ -566,10 +589,12 @@ test('VM details distinguish missing Antigravity files from OAuth host prerequis
     expect(plan).toBeDefined()
     plan?.onClick?.()
     geminiHarness.hooks.cursor = 0
+    geminiHarness.renderDialogs = true
     expect(showGemini(true, 'vm', 'oauth', planStatus, 'admin')).toContain(
       '未绑定官方 OAuth'
     )
   } finally {
+    geminiHarness.renderDialogs = false
     geminiHarness.hooks = null
   }
   geminiHarness.queries.length = 0
@@ -585,6 +610,41 @@ test('VM details distinguish missing Antigravity files from OAuth host prerequis
     '未绑定官方 OAuth'
   )
 })
+
+test.each([
+  ['编辑名称与调度', '保存配置', 'gemini-pref-weight-gemini-one'],
+  ['更换代理', '测通', '选择 SOCKS5 / HTTP 代理'],
+  ['重新授权', '使用 RT 重新授权', '选择重新授权 JSON 文件'],
+])(
+  'opens the %s session on demand without submitting',
+  (entry, action, field) => {
+    const api = vi.spyOn(apiModule, 'api')
+    geminiHarness.hooks = { values: [], cursor: 0 }
+    geminiHarness.renderDialogs = true
+    const render = () => {
+      geminiHarness.hooks!.cursor = 0
+      geminiHarness.buttonClicks.length = 0
+      return showGemini(true, 'vm', 'oauth', {
+        payload_state: 'installed',
+        release_activated: true,
+      })
+    }
+    try {
+      expect(render()).not.toContain(field)
+      const trigger = geminiHarness.buttonClicks.find((b) => b.label === entry)
+      expect(trigger?.onClick).toBeDefined()
+      trigger!.onClick!({ currentTarget: {} as HTMLElement })
+      const html = render()
+      expect(html).toContain(field)
+      expect(html).toContain(action)
+      expect(api).not.toHaveBeenCalled()
+    } finally {
+      api.mockRestore()
+      geminiHarness.renderDialogs = false
+      geminiHarness.hooks = null
+    }
+  }
+)
 
 test('only Gemini detail protects a removed supplier and suspends redemption during sync', () => {
   const client = new QueryClient()

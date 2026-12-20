@@ -1,18 +1,17 @@
-import { useEffect, useId, useMemo, useRef, useState } from 'react'
+import {
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type RefObject,
+} from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
 import { AlertTriangle, CheckCircle2, CircleSlash, XCircle } from 'lucide-react'
 import { toast } from 'sonner'
 import { consumeSubmitEnter } from '@/lib/submit-enter'
 import { Button } from '@/components/ui/button'
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Progress } from '@/components/ui/progress'
@@ -38,8 +37,12 @@ import {
   summarizeBatchOutcomes,
   type VmBatchAction,
   type VmBatchProgress,
+  type VmBatchPermissions,
   type VmBatchResetMode,
 } from '@/features/vm/vm-batch-model'
+import { PendingVmWrite } from './pending-vm-write'
+import { VmDialog } from './vm-dialog'
+import { VmDialogActions } from './vm-dialog-actions'
 
 export const VM_RESET_CHOICES: {
   value: 'keep' | 'traits'
@@ -99,17 +102,21 @@ type Phase = 'confirm' | 'running' | 'summary'
 
 export function VmBatchDialog({
   action,
+  perms,
+  returnFocusRef,
   selectedVms,
   allNormalVms,
   onOpenChange,
   onFinished,
 }: {
-  action: VmBatchAction | null
+  action: VmBatchAction
+  perms: VmBatchPermissions
+  returnFocusRef: RefObject<HTMLButtonElement | null>
   selectedVms: readonly Vm[]
   allNormalVms: readonly Vm[]
   onOpenChange: (open: boolean) => void
   /** 仅移除成功项，失败与未执行项保留选中以便重试。 */
-  onFinished: (succeededIds: string[]) => void
+  onFinished: (succeededIds: string[], allSucceeded: boolean) => void
 }) {
   const qc = useQueryClient()
   const [phase, setPhase] = useState<Phase>('confirm')
@@ -119,25 +126,24 @@ export function VmBatchDialog({
   const [stopRequested, setStopRequested] = useState(false)
   const [progress, setProgress] = useState<VmBatchProgress | null>(null)
   const stopRef = useRef(false)
-  const [confirmSnapshot, setConfirmSnapshot] = useState<{
-    eligible: Vm[]
-    skipped: Array<{ vm: Vm; reason: string }>
-  }>({ eligible: [], skipped: [] })
-  const confirmInputId = useId()
-
-  // 每次打开新批量弹窗时重置本地交互状态并固定目标快照（避免轮询导致确认期间目标列表漂移）。
+  const started = useRef(false)
+  const proof = useRef<HTMLInputElement>(null)
+  const stopButton = useRef<HTMLButtonElement>(null)
+  const summary = useRef<HTMLDivElement>(null)
   useEffect(() => {
-    if (!action) return
-    setConfirmSnapshot(partitionBatchTargets(action, selectedVms))
-    setPhase('confirm')
-    setResetMode('keep')
-    setConfirmInput('')
-    setForceNodeGone(false)
-    setStopRequested(false)
-    setProgress(null)
-    stopRef.current = false
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- 仅在批量动作弹窗打开时锁定目标快照
-  }, [action])
+    if (phase === 'summary') summary.current?.focus()
+  }, [phase])
+  const confirmInputId = useId()
+  // 只在弹窗打开时取快照，之后轮询只能作废确认，不能替换目标。
+  const [confirmSnapshot] = useState(() => {
+    const snapshot = partitionBatchTargets(action, selectedVms)
+    const plan = planBatchDeleteActiveVm(snapshot.eligible, allNormalVms)
+    return {
+      ...snapshot,
+      replacement: plan.kind === 'switch' ? plan.replacement.id : undefined,
+      plan: plan.kind,
+    }
+  })
 
   const eligible = confirmSnapshot.eligible
   const skipped = phase === 'confirm' ? confirmSnapshot.skipped : []
@@ -166,11 +172,44 @@ export function VmBatchDialog({
     [action, eligible, allNormalVms]
   )
 
-  if (!action) return null
-
   const meta = ACTION_META[action]
   const phrase = batchConfirmPhrase(action, eligible.length)
+  const current = partitionBatchTargets(action, selectedVms).eligible
+  const allowed =
+    perms[action === 'enable' || action === 'disable' ? 'schedule' : action]
+  const changed =
+    !allowed ||
+    current.length !== eligible.length ||
+    eligible.some((vm, i) => {
+      const next = current[i]
+      return (
+        vm.id !== next.id ||
+        Boolean(vm.gemini) !== Boolean(next.gemini) ||
+        vm.node_id !== next.node_id ||
+        (action === 'delete' &&
+          isActiveVmPointer(vm) !== isActiveVmPointer(next)) ||
+        (action === 'recover' &&
+          (vm.cooldown_until !== next.cooldown_until ||
+            vm.circuit?.open_until !== next.circuit?.open_until ||
+            vm.restriction_reason !== next.restriction_reason))
+      )
+    }) ||
+    (action === 'delete' &&
+      (activePlan.kind !== confirmSnapshot.plan ||
+        (activePlan.kind === 'switch' &&
+          activePlan.replacement.id !== confirmSnapshot.replacement)))
+  const [invalid, setInvalid] = useState(false)
+  useEffect(() => {
+    if (phase === 'confirm' && changed) setInvalid(true)
+  }, [phase, changed])
+  const goneTargets = JSON.stringify([...goneMap])
+  useEffect(() => {
+    setForceNodeGone(false)
+    setConfirmInput('')
+  }, [goneTargets])
   const blocked =
+    changed ||
+    invalid ||
     eligible.length === 0 ||
     (action === 'delete' && activePlan.kind === 'blocked')
   const confirmReady =
@@ -213,7 +252,8 @@ export function VmBatchDialog({
   }
 
   const startBatch = async () => {
-    if (!confirmReady || phase !== 'confirm') return
+    if (!confirmReady || phase !== 'confirm' || started.current) return
+    started.current = true
     const targets = confirmSnapshot.eligible.slice()
     stopRef.current = false
     setStopRequested(false)
@@ -236,7 +276,7 @@ export function VmBatchDialog({
       .map((o) => o.id)
 
     await invalidateAfterBatch(targets)
-    onFinished(succeededIds)
+    onFinished(succeededIds, succeededIds.length === targets.length)
 
     const needsReport =
       counts.failed > 0 || counts.warned > 0 || counts.cancelled > 0
@@ -264,46 +304,55 @@ export function VmBatchDialog({
   const counts = progress ? summarizeBatchOutcomes(progress.outcomes) : null
 
   return (
-    <Dialog
-      open
-      onOpenChange={(open) => {
-        if (!open && phase === 'running') return
-        onOpenChange(open)
+    <div
+      className='contents'
+      onKeyDownCapture={(event) => {
+        // 外壳在提交时拦住 Tab，批量任务仍有一个可用的页脚操作。
+        if (phase === 'running' && !stopRequested && event.key === 'Tab') {
+          event.preventDefault()
+          stopButton.current?.focus()
+        }
       }}
     >
-      <DialogContent
-        className='max-h-[90dvh] overflow-y-auto p-4 sm:max-w-lg sm:p-6'
-        onEscapeKeyDown={(e) => {
-          if (phase === 'running') e.preventDefault()
+      <VmDialog
+        open
+        title={meta.title}
+        returnFocusRef={returnFocusRef}
+        initialFocusRef={proof}
+        closeLabel={phase === 'confirm' ? '取消' : '关闭'}
+        onOpenChange={(open) => {
+          if (phase !== 'running') onOpenChange(open)
         }}
-        onPointerDownOutside={(e) => {
-          if (phase === 'running') e.preventDefault()
-        }}
+        description={
+          phase === 'confirm'
+            ? `本次将对 ${eligible.length} 台槽位执行「${meta.doneVerb}」${
+                skipped.length
+                  ? `（已自动跳过 ${skipped.length} 台不适用槽位）`
+                  : ''
+              }。`
+            : phase === 'running'
+              ? action === 'reset' || action === 'delete'
+                ? '为避免并发冲击宿主，正在逐台串行处理。'
+                : '正在批量执行，请稍候。'
+              : '批量执行结束，请核对下方明细。'
+        }
       >
-        <DialogHeader>
-          <DialogTitle>{meta.title}</DialogTitle>
-          <DialogDescription>
-            {phase === 'confirm'
-              ? `本次将对 ${eligible.length} 台槽位执行「${meta.doneVerb}」${
-                  skipped.length
-                    ? `（已自动跳过 ${skipped.length} 台不适用槽位）`
-                    : ''
-                }。`
-              : phase === 'running'
-                ? action === 'reset' || action === 'delete'
-                  ? '为避免并发冲击宿主，正在逐台串行处理。'
-                  : '正在批量执行，请稍候。'
-                : '批量执行结束，请核对下方明细。'}
-          </DialogDescription>
-        </DialogHeader>
-
+        {phase === 'running' ? <PendingVmWrite action={meta.title} /> : null}
+        {phase === 'confirm' && (invalid || changed) ? (
+          <p role='alert' className='text-destructive'>
+            所选槽位、接管目标或权限已变化，请关闭后重新确认。
+          </p>
+        ) : null}
         {phase === 'confirm' ? (
           <div className='space-y-3'>
             {action === 'reset' ? (
               <ChoiceTiles
                 label='重建方式'
                 value={resetMode}
-                onChange={setResetMode}
+                onChange={(mode) => {
+                  setResetMode(mode)
+                  setConfirmInput('')
+                }}
                 choices={VM_RESET_CHOICES}
               />
             ) : null}
@@ -350,7 +399,10 @@ export function VmBatchDialog({
                     <NodeGoneDeleteOption
                       gone={firstGoneState}
                       checked={forceNodeGone}
-                      onCheckedChange={setForceNodeGone}
+                      onCheckedChange={(checked) => {
+                        setForceNodeGone(checked)
+                        setConfirmInput('')
+                      }}
                     />
                     <p className='mt-1 text-[11px] text-muted-foreground'>
                       仅对处于失联/缺失节点的 {goneIds.size}{' '}
@@ -409,6 +461,7 @@ export function VmBatchDialog({
                   以确认：
                 </Label>
                 <Input
+                  ref={proof}
                   id={confirmInputId}
                   autoComplete='off'
                   spellCheck={false}
@@ -468,7 +521,7 @@ export function VmBatchDialog({
         ) : null}
 
         {phase === 'summary' && progress && counts ? (
-          <div className='space-y-3'>
+          <div ref={summary} tabIndex={-1} className='space-y-3'>
             <div
               role='status'
               className='flex flex-wrap gap-3 rounded-md border bg-muted/30 px-3 py-2 text-xs tabular-nums'
@@ -535,33 +588,25 @@ export function VmBatchDialog({
           </div>
         ) : null}
 
-        <DialogFooter>
+        <VmDialogActions pending={phase === 'running'}>
           {phase === 'confirm' ? (
-            <>
-              <Button
-                type='button'
-                variant='outline'
-                onClick={() => onOpenChange(false)}
-              >
-                取消
-              </Button>
-              <Button
-                type='button'
-                variant={isDestructive ? 'destructive' : 'default'}
-                disabled={!confirmReady}
-                onClick={() => void startBatch()}
-              >
-                {action === 'delete' && activePlan.kind === 'switch'
-                  ? '切换活跃并删除'
-                  : action === 'reset'
-                    ? resetMode === 'keep'
-                      ? '保留原数据重建'
-                      : '重建新特征'
-                    : meta.confirmLabel}
-              </Button>
-            </>
+            <Button
+              type='button'
+              variant={isDestructive ? 'destructive' : 'default'}
+              disabled={!confirmReady}
+              onClick={() => void startBatch()}
+            >
+              {action === 'delete' && activePlan.kind === 'switch'
+                ? '切换活跃并删除'
+                : action === 'reset'
+                  ? resetMode === 'keep'
+                    ? '保留原数据重建'
+                    : '重建新特征'
+                  : meta.confirmLabel}
+            </Button>
           ) : phase === 'running' ? (
             <Button
+              ref={stopButton}
               type='button'
               variant='outline'
               disabled={stopRequested}
@@ -572,13 +617,9 @@ export function VmBatchDialog({
             >
               {stopRequested ? '正在停止…' : '停止剩余'}
             </Button>
-          ) : (
-            <Button type='button' onClick={() => onOpenChange(false)}>
-              关闭
-            </Button>
-          )}
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+          ) : null}
+        </VmDialogActions>
+      </VmDialog>
+    </div>
   )
 }

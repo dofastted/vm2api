@@ -38,6 +38,7 @@ import { AutoStopBadge } from '@/features/vm/auto-stop-badge'
 import { CredentialLifecyclePanel } from '@/features/vm/credential-lifecycle-panel'
 import { geminiSlot } from '@/features/vm/gemini-slot'
 import { SubscriptionExpiryDialog } from '@/features/vm/subscription-expiry-dialog'
+import { VmDialogActions } from '@/features/vm/vm-dialog-actions'
 import { resolveOwnerUsername } from '@/features/vm/vm-owner'
 import { useVmPerms } from '@/features/vm/vm-perms'
 import { fmtClock, geminiSampleTime } from '@/features/vm/vm-stats-model'
@@ -323,14 +324,14 @@ export function AntigravityUsage({
 }
 
 export function GeminiBasicPrefs({
-  detailsRef,
+  onSaved,
   environment,
   busy,
   onDirtyChange,
 }: {
   environment: GeminiEnvironment
   busy: boolean
-  detailsRef: React.RefObject<HTMLDetailsElement | null>
+  onSaved: () => void
   onDirtyChange: (dirty: boolean) => void
 }) {
   const client = useQueryClient()
@@ -426,156 +427,145 @@ export function GeminiBasicPrefs({
   )
 
   return (
-    <details
-      ref={detailsRef}
-      className='rounded-lg border border-border/70 px-3.5 py-2.5'
-    >
-      <summary className='flex cursor-pointer flex-wrap items-center justify-between gap-2 text-sm font-medium'>
-        <span>基础与调度配置</span>
-        <span className='text-xs font-normal text-muted-foreground'>
-          {environment.name} · {levelMode === 'manual' ? `P${level}` : '自动'} ·
-          权重 {environment.weight ?? 10} · 属主 {ownerLabel}
-        </span>
-      </summary>
-      <div className='mt-3 space-y-3 border-t pt-3' aria-label='基础与调度配置'>
-        <div className='grid gap-3 sm:grid-cols-3'>
-          <div className='space-y-1.5'>
-            <Label htmlFor={`gemini-pref-name-${environment.id}`}>
-              显示名称
-            </Label>
-            <Input
-              id={`gemini-pref-name-${environment.id}`}
-              maxLength={80}
-              value={name}
-              disabled={busy || save.isPending}
-              onChange={(e) => setDraft({ ...draft, name: e.target.value })}
-            />
-          </div>
-          <div className='space-y-1.5'>
-            <Label htmlFor={`gemini-pref-conc-${environment.id}`}>
-              {isApiKeyEnv
-                ? '同时请求数上限（1–64）'
-                : '同时请求数上限（OAuth 固定）'}
-            </Label>
-            <Input
-              id={`gemini-pref-conc-${environment.id}`}
-              type='number'
-              min={1}
-              max={64}
-              step={1}
-              placeholder={isApiKeyEnv ? '默认（宿主配置）' : '1'}
-              value={isApiKeyEnv ? concurrency : '1'}
-              disabled={!isApiKeyEnv || busy || save.isPending}
-              onChange={(e) =>
-                setDraft({ ...draft, concurrency: e.target.value })
-              }
-            />
-            {!isApiKeyEnv ? (
-              <p className='text-[11px] text-muted-foreground'>
-                OAuth / Antigravity 单账号固定 1 在途隔离；多并发仅 API Key 生效
-              </p>
-            ) : null}
-          </div>
-          <div className='space-y-1.5'>
-            <Label htmlFor={`gemini-pref-weight-${environment.id}`}>
-              同级权重（1–100）
-            </Label>
-            <Input
-              id={`gemini-pref-weight-${environment.id}`}
-              type='number'
-              min={1}
-              max={100}
-              step={1}
-              placeholder='默认（10）'
-              value={weight}
-              disabled={busy || save.isPending}
-              onChange={(e) => setDraft({ ...draft, weight: e.target.value })}
-            />
-          </div>
+    <div className='space-y-4' aria-label='基础与调度配置'>
+      <p className='text-muted-foreground'>属主 {ownerLabel}</p>
+      <div className='grid gap-3 sm:grid-cols-3'>
+        <div className='space-y-1.5'>
+          <Label htmlFor={`gemini-pref-name-${environment.id}`}>显示名称</Label>
+          <Input
+            id={`gemini-pref-name-${environment.id}`}
+            maxLength={80}
+            value={name}
+            disabled={busy || save.isPending}
+            onChange={(e) => setDraft({ ...draft, name: e.target.value })}
+          />
         </div>
         <div className='space-y-1.5'>
-          <div className='flex flex-wrap items-center justify-between gap-2 text-sm'>
-            <span className='font-medium'>权重模式与权重等级（1–10）</span>
-            <div className='flex flex-wrap items-center gap-1.5'>
-              <WeightTierBadge
-                tier={levelMode === 'manual' ? level : 5}
-                mode={levelMode}
-              />
-              <span className='text-xs text-muted-foreground'>
-                {levelMode === 'manual' ? `P${level} · manual` : 'P5 · auto'}
-              </span>
-            </div>
+          <Label htmlFor={`gemini-pref-conc-${environment.id}`}>
+            {isApiKeyEnv
+              ? '同时请求数上限（1–64）'
+              : '同时请求数上限（OAuth 固定）'}
+          </Label>
+          <Input
+            id={`gemini-pref-conc-${environment.id}`}
+            type='number'
+            min={1}
+            max={64}
+            step={1}
+            placeholder={isApiKeyEnv ? '默认（宿主配置）' : '1'}
+            value={isApiKeyEnv ? concurrency : '1'}
+            disabled={!isApiKeyEnv || busy || save.isPending}
+            onChange={(e) =>
+              setDraft({ ...draft, concurrency: e.target.value })
+            }
+          />
+          {!isApiKeyEnv ? (
+            <p className='text-[11px] text-muted-foreground'>
+              OAuth / Antigravity 单账号固定 1 在途隔离；多并发仅 API Key 生效
+            </p>
+          ) : null}
+        </div>
+        <div className='space-y-1.5'>
+          <Label htmlFor={`gemini-pref-weight-${environment.id}`}>
+            同级权重（1–100）
+          </Label>
+          <Input
+            id={`gemini-pref-weight-${environment.id}`}
+            type='number'
+            min={1}
+            max={100}
+            step={1}
+            placeholder='默认（10）'
+            value={weight}
+            disabled={busy || save.isPending}
+            onChange={(e) => setDraft({ ...draft, weight: e.target.value })}
+          />
+        </div>
+      </div>
+      <div className='space-y-1.5'>
+        <div className='flex flex-wrap items-center justify-between gap-2 text-sm'>
+          <span className='font-medium'>权重模式与权重等级（1–10）</span>
+          <div className='flex flex-wrap items-center gap-1.5'>
+            <WeightTierBadge
+              tier={levelMode === 'manual' ? level : 5}
+              mode={levelMode}
+            />
+            <span className='text-xs text-muted-foreground'>
+              {levelMode === 'manual' ? `P${level} · manual` : 'P5 · auto'}
+            </span>
           </div>
-          <div
-            role='radiogroup'
-            aria-label='Gemini 调度优先级'
-            className='flex flex-wrap items-center gap-1'
+        </div>
+        <div
+          role='radiogroup'
+          aria-label='Gemini 调度优先级'
+          className='flex flex-wrap items-center gap-1'
+        >
+          <button
+            type='button'
+            role='radio'
+            aria-checked={levelMode === 'auto'}
+            disabled={busy || save.isPending}
+            onClick={() => setDraft({ ...draft, level: null })}
+            className={cn(
+              'h-7 rounded-md border px-2 text-xs font-medium transition-colors',
+              levelMode === 'auto'
+                ? 'border-primary bg-primary text-primary-foreground'
+                : 'border-border bg-background text-muted-foreground hover:bg-muted'
+            )}
           >
+            自动
+          </button>
+          {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) => (
             <button
+              key={n}
               type='button'
               role='radio'
-              aria-checked={levelMode === 'auto'}
+              aria-checked={levelMode === 'manual' && level === n}
               disabled={busy || save.isPending}
-              onClick={() => setDraft({ ...draft, level: null })}
+              onClick={() => {
+                setDraft({ ...draft, level: n })
+              }}
               className={cn(
-                'h-7 rounded-md border px-2 text-xs font-medium transition-colors',
-                levelMode === 'auto'
+                'h-7 w-7 rounded-md border font-mono text-xs font-semibold tabular-nums transition-colors',
+                levelMode === 'manual' && level === n
                   ? 'border-primary bg-primary text-primary-foreground'
                   : 'border-border bg-background text-muted-foreground hover:bg-muted'
               )}
             >
-              自动
+              {n}
             </button>
-            {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) => (
-              <button
-                key={n}
-                type='button'
-                role='radio'
-                aria-checked={levelMode === 'manual' && level === n}
-                disabled={busy || save.isPending}
-                onClick={() => {
-                  setDraft({ ...draft, level: n })
-                }}
-                className={cn(
-                  'h-7 w-7 rounded-md border font-mono text-xs font-semibold tabular-nums transition-colors',
-                  levelMode === 'manual' && level === n
-                    ? 'border-primary bg-primary text-primary-foreground'
-                    : 'border-border bg-background text-muted-foreground hover:bg-muted'
-                )}
-              >
-                {n}
-              </button>
-            ))}
-          </div>
-        </div>
-        <div className='flex flex-wrap items-center justify-between gap-2 text-xs'>
-          <div className='flex flex-wrap items-center gap-1.5'>
-            <span className='text-muted-foreground'>所属分组池：</span>
-            {belongingPools?.length ? (
-              <NodePoolBadges pools={belongingPools} maxVisible={4} />
-            ) : (
-              <span className='text-muted-foreground'>未加入分组池</span>
-            )}
-          </div>
-          <Link
-            to='/pools'
-            className='text-primary underline underline-offset-4'
-          >
-            管理分组池 →
-          </Link>
-        </div>
-        <div className='flex items-center gap-2'>
-          <Button
-            type='button'
-            size='sm'
-            disabled={busy || save.isPending}
-            onClick={() => save.mutate(undefined)}
-          >
-            {save.isPending ? '保存中…' : '保存配置'}
-          </Button>
+          ))}
         </div>
       </div>
-    </details>
+      <div className='flex flex-wrap items-center justify-between gap-2 text-xs'>
+        <div className='flex flex-wrap items-center gap-1.5'>
+          <span className='text-muted-foreground'>所属分组池：</span>
+          {belongingPools?.length ? (
+            <NodePoolBadges pools={belongingPools} maxVisible={4} />
+          ) : (
+            <span className='text-muted-foreground'>未加入分组池</span>
+          )}
+        </div>
+        <Link to='/pools' className='text-primary underline underline-offset-4'>
+          管理分组池 →
+        </Link>
+      </div>
+      {save.error ? (
+        <p role='alert' className='text-destructive'>
+          {save.error.message}
+        </p>
+      ) : null}
+      <VmDialogActions pending={save.isPending}>
+        <Button
+          type='button'
+          loading={save.isPending}
+          disabled={busy || save.isPending}
+          onClick={() => save.mutate(undefined, { onSuccess: onSaved })}
+        >
+          保存配置
+        </Button>
+      </VmDialogActions>
+    </div>
   )
 }
 

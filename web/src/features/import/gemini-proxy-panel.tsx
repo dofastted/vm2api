@@ -1,4 +1,4 @@
-import { useId, useState } from 'react'
+import { useEffect, useId, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { api } from '@/lib/api'
 import { Button } from '@/components/ui/button'
@@ -12,6 +12,7 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { Field } from '@/features/vm/detail-section-primitives'
+import { VmDialogActions } from '@/features/vm/vm-dialog-actions'
 import type { GeminiEnvironment } from './gemini-environments'
 import {
   GEMINI_INVENTORY_KEY,
@@ -50,6 +51,7 @@ export function GeminiProxyPanel({
   const pool = proxies.data?.proxies ?? []
   const boundId = environment.proxy_id
   const envOwnerId = environment.owner_user_id ?? null
+  useEffect(() => setSelection(''), [boundId, envOwnerId])
   const bound = pool.find((proxy) => proxy.id === boundId)
   const eligible = pool.filter(
     (proxy) =>
@@ -204,20 +206,21 @@ export function GeminiProxyPanel({
                 : '没有其他符合条件的 SOCKS5 / HTTP 代理（支持 IPv4 或域名，不支持 IPv6 / HTTPS）。'}
             </p>
           ) : null}
-          <Button
-            type='button'
-            size='sm'
-            loading={rebind.isPending}
-            disabled={busy || proxies.isError || !selected}
-            onClick={() => {
-              if (selected) {
-                probe.reset()
-                rebind.mutate(selected.id)
-              }
-            }}
-          >
-            更换代理
-          </Button>
+          <VmDialogActions pending={rebind.isPending || probe.isPending}>
+            <Button
+              type='button'
+              loading={rebind.isPending}
+              disabled={busy || proxies.isError || !selected}
+              onClick={() => {
+                if (selected) {
+                  probe.reset()
+                  rebind.mutate(selected.id)
+                }
+              }}
+            >
+              更换代理
+            </Button>
+          </VmDialogActions>
           {bindError ? (
             <p role='alert' className='text-sm text-destructive'>
               {bindError.message}
