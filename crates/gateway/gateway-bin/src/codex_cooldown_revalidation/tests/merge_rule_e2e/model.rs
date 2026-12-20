@@ -242,7 +242,7 @@ async fn generated(
         clock.set(t);
         if step == disk_step {
             eprintln!("model seed={seed} step={step} op=DiskBind");
-            round12::disk_bind().await;
+            round12::disk_bind(db).await;
         }
         if db.is_some() && step == mixed_step {
             let first = match next(&mut schedule) % 3 {
@@ -251,12 +251,12 @@ async fn generated(
                 _ => None,
             };
             eprintln!("model seed={seed} step={step} op=MixedBatch first={first:?}");
-            round12::mixed_batch(first, 1).await;
+            round12::mixed_batch(db, first, 1).await;
         }
         if db.is_some() && step == clear_step {
             let clear_ban = next(&mut schedule).is_multiple_of(2);
             eprintln!("model seed={seed} step={step} op=StaleClear ban={clear_ban}");
-            round12::stale_clear(clear_ban, false).await;
+            round12::stale_clear(db, clear_ban, false).await;
         }
         if db.is_some() && step == upgrade_step {
             let operations = [
@@ -264,8 +264,8 @@ async fn generated(
             ];
             let first = operations[next(&mut schedule) as usize % operations.len()];
             eprintln!("model seed={seed} step={step} op=UpgradeLegacy first={first}");
-            round12::first_operation(first).await;
-            round12::upgrade_health().await;
+            round12::first_operation(db, first).await;
+            round12::upgrade_health(db).await;
         }
         eprintln!("model seed={seed} step={step} t={t} op={op:?}");
         match op {

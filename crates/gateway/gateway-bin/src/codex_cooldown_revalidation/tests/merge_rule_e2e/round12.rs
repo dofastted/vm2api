@@ -4,6 +4,26 @@ use round11::{health_batch, persistence, revoke};
 use scheduler_proto::{ErrorClass, FailureReport, ReleaseOutcome};
 use vm2_schedcfg::codex::quota_grant;
 
+// Reuse the model's pool. Opening another gateway per operation leaves its
+// background services holding connections through the entire seed run.
+async fn fixture(db: Option<&vm2_store::Store>, now: u64) -> Option<vm2_store::Store> {
+    let Some(db) = db else {
+        return fresh_database(now).await;
+    };
+    let _ = db
+        .codex_slot_runtime()
+        .delete("vm-test")
+        .await
+        .unwrap()
+        .into_parts();
+    Some(vm2_store::Store::new(
+        db.db().clone(),
+        vm2_store::time::ManualClock::new(now as i64),
+        vm2_store::config::CacheConfig::from_env(),
+        Default::default(),
+    ))
+}
+
 pub(super) async fn pending_bind(sync_first: bool, mixed: bool) {
     use crate::cp_routes::codex_cred_runtime::tests::{late_grant_fixture, refresh_identity};
     let t = CLOCK_T0;
@@ -79,9 +99,9 @@ async fn audit4720_flush_then_sync() {
     pending_bind(false, false).await;
 }
 
-pub(super) async fn disk_bind() {
+pub(super) async fn disk_bind(db: Option<&vm2_store::Store>) {
     let t = CLOCK_T0;
-    let pg = fresh_database(t + 2).await;
+    let pg = fixture(db, t + 2).await;
     let (root, store) = temp_vm_store("fake-disk-bind");
     let mut x = versioned("", 1);
     x["codex"]["usage"] = refreshed_usage(t, 100., 40.).0;
@@ -126,7 +146,7 @@ pub(super) async fn disk_bind() {
 #[ignore = "isolated PG18"]
 async fn audit_disk_4720() {
     let _guard = PG_SLOT.lock().await;
-    disk_bind().await;
+    disk_bind(None).await;
 }
 
 fn exhaust(guard: gateway_upstream::lease_guard::LeaseGuard, class: ErrorClass, scoped: bool) {
@@ -161,9 +181,13 @@ fn observe_revocation(engine: &SchedulerEngine, vm: &Value) {
     );
 }
 
-pub(super) async fn mixed_batch(first: Option<ErrorClass>, repeats: usize) {
+pub(super) async fn mixed_batch(
+    db: Option<&vm2_store::Store>,
+    first: Option<ErrorClass>,
+    repeats: usize,
+) {
     let t = CLOCK_T0;
-    let pg = fresh_database(t + 3).await.unwrap();
+    let pg = fixture(db, t + 3).await.unwrap();
     let store = persistence(&pg).await;
     let x = versioned("", 1);
     let a = versioned("fake-a", 1);
@@ -244,21 +268,21 @@ pub(super) async fn mixed_batch(first: Option<ErrorClass>, repeats: usize) {
 #[ignore = "isolated PG18"]
 async fn audit_real_batch4720() {
     let _guard = PG_SLOT.lock().await;
-    mixed_batch(None, 32).await;
+    mixed_batch(None, None, 32).await;
 }
 
 #[tokio::test]
 #[ignore = "isolated PG18"]
 async fn audit_429_4720() {
     let _guard = PG_SLOT.lock().await;
-    mixed_batch(Some(ErrorClass::RateLimit429), 32).await;
+    mixed_batch(None, Some(ErrorClass::RateLimit429), 32).await;
 }
 
 #[tokio::test]
 #[ignore = "isolated PG18"]
 async fn audit_exhausted_4720() {
     let _guard = PG_SLOT.lock().await;
-    mixed_batch(Some(ErrorClass::QuotaExhausted), 32).await;
+    mixed_batch(None, Some(ErrorClass::QuotaExhausted), 32).await;
 }
 
 struct ClearRuntime {
@@ -343,9 +367,9 @@ impl vm2_panel::handlers::slots::sched::SlotSchedRuntime for ClearRuntime {
     }
 }
 
-pub(super) async fn stale_clear(clear_ban: bool, parked: bool) {
+pub(super) async fn stale_clear(db: Option<&vm2_store::Store>, clear_ban: bool, parked: bool) {
     let t = CLOCK_T0;
-    let pg = fresh_database(t + 4).await.unwrap();
+    let pg = fixture(db, t + 4).await.unwrap();
     let store = persistence(&pg).await;
     let (root, files) = temp_vm_store("fake-clear");
     let a = versioned("fake-a", 1);
@@ -424,23 +448,23 @@ pub(super) async fn stale_clear(clear_ban: bool, parked: bool) {
 #[ignore = "isolated PG18"]
 async fn audit_clear4720_ban() {
     let _guard = PG_SLOT.lock().await;
-    stale_clear(true, false).await;
-    stale_clear(true, true).await;
+    stale_clear(None, true, false).await;
+    stale_clear(None, true, true).await;
 }
 
 #[tokio::test]
 #[ignore = "isolated PG18"]
 async fn audit_clear4720_default() {
     let _guard = PG_SLOT.lock().await;
-    stale_clear(false, false).await;
+    stale_clear(None, false, false).await;
 }
 
 const OLD_BAN: &str = "INSERT INTO scheduler_node_penalties(node_type,node_id,model_scope,reason,cooldown_until_ms,ladder_step,updated_at)
     VALUES ('codex_vm','vm-test','*','permanent_ban',4611686018427387903,0,'2026-12-20T00:00:00Z')";
 
-pub(super) async fn upgrade_health() {
+pub(super) async fn upgrade_health(db: Option<&vm2_store::Store>) {
     let t = CLOCK_T0;
-    let pg = fresh_database(t + 3).await.unwrap();
+    let pg = fixture(db, t + 3).await.unwrap();
     let _ = persistence(&pg).await;
     let a = versioned("fake-a", 1);
     replace(&pg, &a).await;
@@ -502,12 +526,12 @@ pub(super) async fn upgrade_health() {
 #[ignore = "isolated PG18"]
 async fn audit_upgrade_4720() {
     let _guard = PG_SLOT.lock().await;
-    upgrade_health().await;
+    upgrade_health(None).await;
 }
 
-pub(super) async fn first_operation(first: &str) {
+pub(super) async fn first_operation(db: Option<&vm2_store::Store>, first: &str) {
     let t = CLOCK_T0;
-    let pg = fresh_database(t + 3).await.unwrap();
+    let pg = fixture(db, t + 3).await.unwrap();
     let store = persistence(&pg).await;
     let a = versioned("fake-a", 1);
     let vm = if first == "foreign" {
@@ -603,7 +627,7 @@ pub(super) async fn first_operation(first: &str) {
 async fn audit_mix_4720() {
     let _guard = PG_SLOT.lock().await;
     for first in ["restore", "clear", "frame", "health", "other", "claimed"] {
-        first_operation(first).await;
+        first_operation(None, first).await;
     }
 }
 
@@ -611,5 +635,5 @@ async fn audit_mix_4720() {
 #[ignore = "isolated PG18"]
 async fn audit_mix_foreign_4720() {
     let _guard = PG_SLOT.lock().await;
-    first_operation("foreign").await;
+    first_operation(None, "foreign").await;
 }
