@@ -35,6 +35,12 @@ impl SchedulerEngine {
         st.quota_samples
     }
 
+    /// The file snapshot can lag the authenticated same-generation binding.
+    pub fn resolved_codex_grant(&self, key: &str) -> Option<scheduler_proto::CodexGrant> {
+        let grant = self.config.load().codex_grant(key)?;
+        self.health_tracker.resolve(key, &grant)
+    }
+
     pub fn codex_panel_samples(
         &self,
         key: &str,

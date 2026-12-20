@@ -1858,6 +1858,12 @@ impl NodeRuntimeState {
             st.codex_credits_expires_at_ms = None;
             st.dataplane_reported_codex_credits = false;
             st.sync_fast(&self.fast);
+        } else if let Some(previous) = &st.codex_grant
+            && grant.completes(previous)
+            && st.quota_sample_account.as_ref() == Some(&previous.account_key)
+        {
+            // A passive sample may already be pending when hydration binds the slot.
+            st.quota_sample_account = Some(grant.account_key.clone());
         }
         st.codex_grant = Some(grant);
     }
@@ -1879,6 +1885,13 @@ impl NodeRuntimeState {
         }
         let official = upd.quota_official_probe == Some(true);
         let codex = upd.node_key.as_str().starts_with("codex_vm:");
+        // The configuration can still name the slot after the revision was restored.
+        let resolved = st
+            .codex_grant
+            .as_ref()
+            .filter(|g| g.version.is_some() && g.account_key.starts_with("openai:"))
+            .map(|g| g.account_key.clone());
+        let account = resolved.as_ref().or(account);
         let dataplane = source == TelemetrySource::DataPlane && account.is_some();
         let passive = dataplane && !official;
         let mut switched = false;

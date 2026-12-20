@@ -800,8 +800,7 @@ impl CodexCooldownRevalidator {
                 && row.codex_grant
                     == cp
                         .engine
-                        .config_snapshot()
-                        .codex_grant(&format!("codex_vm:{}", row.node_id))
+                        .resolved_codex_grant(&format!("codex_vm:{}", row.node_id))
             {
                 let updated_ms = vm2_core::jscompat_local::time::date_parse(&row.updated_at)
                     .filter(|x| x.is_finite())
@@ -923,7 +922,7 @@ impl CodexCooldownRevalidator {
                 }
                 quota_penalties_count += 1;
                 let node_key = format!("{CODEX_NODE_TYPE}:{}", view.vm_id);
-                let Some(grant) = cp.engine.config_snapshot().codex_grant(&node_key) else {
+                let Some(grant) = cp.engine.resolved_codex_grant(&node_key) else {
                     continue;
                 };
                 seen_keys.insert(node_key.clone());
@@ -1066,11 +1065,7 @@ impl CodexCooldownRevalidator {
                 let now_check = CpRoutesState::now_ms();
                 let fresh_penalties = Self::list_active_codex_penalties(cp, now_check).await;
                 let still_same = fresh_penalties.get(&cand.vm_id).is_some_and(|cur| {
-                    cp.engine
-                        .config_snapshot()
-                        .codex_grant(&cand.node_key)
-                        .as_ref()
-                        == Some(&cand.grant)
+                    cp.engine.resolved_codex_grant(&cand.node_key).as_ref() == Some(&cand.grant)
                         && cur.reason == QUOTA_REASON
                         && !cur.permanent
                         && expected_until.is_none_or(|exp| cur.until_ms == exp)

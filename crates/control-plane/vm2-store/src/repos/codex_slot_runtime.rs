@@ -467,6 +467,29 @@ impl<'a> CodexReplacement<'a> {
         self.version
     }
 
+    /// A pre-fix recreation left the old revision but removed its runtime.
+    /// Recheck under the replacement fence before touching the file. A new
+    /// runtime (even for the same revision) invalidates the startup scan.
+    pub async fn is_retired_slot(&self, previous: &CodexGrant) -> Result<bool> {
+        let Some(version) = previous.version else {
+            return Ok(false);
+        };
+        Ok(self
+            .tx
+            .query_opt(
+                "SELECT 1 FROM codex_slot_revision WHERE vm_id=$1 AND grant_account=$2
+             AND grant_version=$3::text::numeric AND grant_version>1
+             AND NOT EXISTS (SELECT FROM codex_slot_runtime WHERE vm_id=$1)",
+                &[
+                    &self.id,
+                    &previous.account_key.as_str(),
+                    &version.to_string(),
+                ],
+            )
+            .await?
+            .is_some())
+    }
+
     pub async fn commit(self, grant: &CodexGrant) -> Result<Committed<bool>> {
         let accepted = grant.version == Some(self.version as u64)
             && gateway_store::codex_grant::replace_codex_grant(&self.tx, self.id, grant).await?;

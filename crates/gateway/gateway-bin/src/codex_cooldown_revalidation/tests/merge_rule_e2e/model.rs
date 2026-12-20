@@ -235,6 +235,8 @@ async fn generated(
     let single_step = 11 + next(&mut single) % 15;
     let mut drains = seed ^ 0x4760;
     let drain_step = 11 + next(&mut drains) % 15;
+    let mut gaps = seed ^ 0x4762;
+    let gap_step = 1 + next(&mut gaps) % 25;
     let [
         late_step,
         scopes_step,
@@ -284,6 +286,15 @@ async fn generated(
             round13::pending(db, creds, at, pct, true).await;
         }
         if let Some(pg) = db {
+            if step == gap_step {
+                let weekly = 1 + next(&mut gaps) % 94;
+                let bind_first = seed.is_multiple_of(2);
+                eprintln!(
+                    "model seed={seed} step={step} op=MirrorGap weekly={weekly} bind_first={bind_first}"
+                );
+                round21::mirror_gap(pg, weekly, bind_first).await;
+                let _ = round13::persistence(pg).await;
+            }
             if step == drain_step {
                 let clear_last = seed.is_multiple_of(2);
                 let bind = next(&mut drains) % 3 != 0;

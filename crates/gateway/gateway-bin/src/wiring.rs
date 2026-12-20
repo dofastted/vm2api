@@ -2448,6 +2448,100 @@ async fn flush_codex_runtime_batch(
     }
 }
 
+/// Only the leader, before publishing its topology, can recognize a pre-fix
+/// recreation. A delayed 401 or a standby snapshot must never promote itself.
+pub(crate) async fn repair_recreated_codex_slots(
+    files: &vm2_slot::vm_file::VmStore,
+    store: &SchedulerPersistenceStore,
+    slot_lock: impl Fn(&str) -> Arc<tokio::sync::Mutex<()>>,
+) -> Result<usize, StoreError> {
+    use crate::cp_routes::vm_codex::record_grant;
+    use vm2_slot::jscompat_local::json::JsValue as SlotValue;
+    use vm2_store::repos::codex_slot_runtime::CodexReplacement;
+
+    let dir = files.vms_dir();
+    let candidates = tokio::task::spawn_blocking(move || {
+        vm2_slot::vm_file::scan_vm_records(&dir)
+            .0
+            .into_iter()
+            .filter_map(|(id, record)| {
+                let grant = record_grant(&record);
+                (grant.version == Some(1)
+                    && grant.account_key.starts_with("openai:")
+                    && vm2_slot::kind::is_codex_vm(&SlotValue::Object(record)))
+                .then_some((id, grant))
+            })
+            .collect::<HashMap<_, _>>()
+    })
+    .await
+    .map_err(|_| StoreError::Config("Codex startup scan failed".into()))?;
+    let ids = candidates.keys().cloned().collect::<Vec<_>>();
+    let mut repaired = 0;
+    for (id, previous) in store.load_codex_bindings(&ids).await? {
+        let Some(disk) = candidates.get(&id) else {
+            continue;
+        };
+        if previous.version <= disk.version
+            || !previous.account_key.starts_with("openai:")
+            || previous.account_key == disk.account_key
+        {
+            continue;
+        }
+        let lock = slot_lock(&id);
+        let _guard = lock.lock().await;
+        let credentials = read_codex_accounts(Path::new(files.project_root()), &id);
+        if let Some(account) = credentials
+            .first()
+            .and_then(|account| account["chatgpt_account_id"].as_str())
+            && vm2_schedcfg::codex::chatgpt_id_key(Some(account))
+                .is_some_and(|key| key != disk.account_key.as_str())
+        {
+            continue;
+        }
+        let gateway_store::StoreDatabase::Postgres(pool) = store.db();
+        let mut conn = pool
+            .get()
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let db_error = |e: vm2_store::StoreError| StoreError::Database(e.to_string());
+        let pending = CodexReplacement::begin(&mut conn, &id, 2.0)
+            .await
+            .map_err(db_error)?;
+        if !pending.is_retired_slot(&previous).await.map_err(db_error)? {
+            continue;
+        }
+        let mut changed = false;
+        files
+            .update(&id, |record| {
+                if record_grant(record) != *disk
+                    || !vm2_slot::kind::is_codex_vm(&SlotValue::Object(record.clone()))
+                {
+                    return false;
+                }
+                let Some(SlotValue::Object(mut codex)) = record.get("codex").cloned() else {
+                    return false;
+                };
+                codex.set("_token_version", SlotValue::Number(pending.version()));
+                record.set("codex", SlotValue::Object(codex));
+                changed = true;
+                true
+            })
+            .map_err(|_| StoreError::Config("Codex startup generation update failed".into()))?;
+        if changed {
+            let mut owner = disk.clone();
+            owner.version = Some(pending.version() as u64);
+            let (accepted, _) = pending.commit(&owner).await.map_err(db_error)?.into_parts();
+            if !accepted {
+                return Err(StoreError::Database(
+                    "Codex startup generation conflict".into(),
+                ));
+            }
+            repaired += 1;
+        }
+    }
+    Ok(repaired)
+}
+
 pub(crate) struct CodexPerSlotRefresher {
     project_root: PathBuf,
     runtime_view: Arc<dyn FleetSnapshotStore>,
@@ -2459,6 +2553,17 @@ pub(crate) struct CodexPerSlotRefresher {
 }
 
 impl CodexPerSlotRefresher {
+    async fn repair_recreated_slots(
+        &self,
+        store: &SchedulerPersistenceStore,
+    ) -> Result<usize, StoreError> {
+        let files = vm2_slot::vm_file::VmStore::new(
+            self.project_root.to_string_lossy().into_owned(),
+            Arc::new(vm2_slot::util::SystemClock),
+        );
+        repair_recreated_codex_slots(&files, store, |id| self.slot_lock(id)).await
+    }
+
     pub(crate) fn new(
         project_root: PathBuf,
         runtime_view: Arc<dyn FleetSnapshotStore>,
@@ -2885,6 +2990,25 @@ impl WiredGatewayRuntime {
         let direct_dialer = Arc::new(ClusterDirectDialer::new());
 
         let rust_topology_owner = cfg.topology_owner == TopologyOwner::Rust;
+        let codex_vm2_store = vm2_store::Store::from_gateway(&store);
+        let codex_runtime_list_cache_invalidator: Arc<OnceLock<CodexRuntimeListCacheInvalidator>> =
+            Arc::new(OnceLock::new());
+        let codex_per_slot_refresher = Arc::new(
+            CodexPerSlotRefresher::new(
+                cfg.project_root.clone(),
+                store.runtime_view.clone(),
+                Some(codex_vm2_store.clone()),
+            )
+            .with_list_cache_invalidator(Arc::clone(&codex_runtime_list_cache_invalidator)),
+        );
+        if rust_topology_owner
+            && cfg.dataplane_platforms.codex
+            && is_active_leader(&engine, &handover)
+        {
+            codex_per_slot_refresher
+                .repair_recreated_slots(&store.scheduler_store)
+                .await?;
+        }
 
         let google_ai_plan_store = match GoogleAiPlanStore::new(
             cfg.data_dir.clone(),
@@ -2997,23 +3121,12 @@ impl WiredGatewayRuntime {
             AgentSessionClient::new(Arc::clone(&crag_client))
                 .with_direct_dialer(Arc::clone(&direct_dialer)),
         );
-        let codex_vm2_store = vm2_store::Store::from_gateway(&store);
         let (codex_runtime_tx, mut codex_runtime_rx) =
             tokio::sync::mpsc::channel::<CodexRuntimePersistEvent>(CODEX_RUNTIME_QUEUE_CAPACITY);
         let codex_runtime_persist_hook =
             build_codex_runtime_persist_hook(engine.clone(), codex_runtime_tx);
         let codex_runtime_topology_trigger: Arc<OnceLock<CodexRuntimeTopologyTrigger>> =
             Arc::new(OnceLock::new());
-        let codex_runtime_list_cache_invalidator: Arc<OnceLock<CodexRuntimeListCacheInvalidator>> =
-            Arc::new(OnceLock::new());
-        let codex_per_slot_refresher = Arc::new(
-            CodexPerSlotRefresher::new(
-                cfg.project_root.clone(),
-                store.runtime_view.clone(),
-                Some(codex_vm2_store.clone()),
-            )
-            .with_list_cache_invalidator(Arc::clone(&codex_runtime_list_cache_invalidator)),
-        );
         let (anthropic_quota_tx, mut anthropic_quota_rx) = tokio::sync::mpsc::channel::<
             AnthropicQuotaPersistEvent,
         >(ANTHROPIC_QUOTA_QUEUE_CAPACITY);
@@ -3577,6 +3690,24 @@ impl WiredGatewayRuntime {
             bg_tasks,
             task_names,
         })
+    }
+
+    /// A standby may only change files after the departing leader has released flock.
+    pub(crate) async fn repair_promoted_codex_slots(&self) -> Result<(), StoreError> {
+        if let Some(controller) = &self.rust_topology_controller
+            && controller.inner.dataplane_platforms.codex
+            && self
+                .codex_per_slot_refresher
+                .repair_recreated_slots(&self.store.scheduler_store)
+                .await?
+                > 0
+            && !controller.sync_topology("codex_recreation").await
+        {
+            return Err(StoreError::Config(
+                "Codex repaired topology unavailable".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Synchronously ensure topology & `self.nodes` are populated before hydration

@@ -843,7 +843,7 @@ impl HandoverCoordinator {
         engine: Option<&Arc<SchedulerEngine>>,
         scheduler_store: Option<&Arc<SchedulerPersistenceStore>>,
     ) -> bool {
-        self.handle_sigusr2_bluegreen(node, engine, scheduler_store, &[], None, async {})
+        self.handle_sigusr2_bluegreen(node, engine, scheduler_store, &[], None, None, async {})
             .await
     }
 
@@ -851,6 +851,7 @@ impl HandoverCoordinator {
     /// acquires `data_dir` `flock`, re-hydrates persisted scheduler state, promotes engine &
     /// control plane, starts `LoadReader` (`handover-peer-gone` hook), and emits
     /// `standby-activate` + `standby-activated` (or stderr `standby-activate-failed`).
+    #[allow(clippy::too_many_arguments)]
     pub async fn handle_sigusr2_bluegreen<PFut>(
         &self,
         node: Option<&NodeSupervisor>,
@@ -858,6 +859,7 @@ impl HandoverCoordinator {
         scheduler_store: Option<&Arc<SchedulerPersistenceStore>>,
         activation_tasks: &[String],
         on_peer_gone: Option<Box<dyn FnOnce() + Send>>,
+        wired: Option<&crate::wiring::WiredGatewayRuntime>,
         promote_control_plane: PFut,
     ) -> bool
     where
@@ -902,6 +904,15 @@ impl HandoverCoordinator {
                     return false;
                 }
             }
+        }
+        if let Some(runtime) = wired
+            && let Err(e) = runtime.repair_promoted_codex_slots().await
+        {
+            #[cfg(unix)]
+            let _ = self.unlock_bootstrap_fd();
+            self.events
+                .stderr(&events::standby_activate_failed(&e.to_string()));
+            return false;
         }
         if let Some(eng) = engine {
             if let Some(store) = scheduler_store {

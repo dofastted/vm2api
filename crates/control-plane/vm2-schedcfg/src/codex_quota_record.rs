@@ -468,7 +468,7 @@ pub fn newest_codex_reading_sourced(
     now_ms: u64,
 ) -> (QuotaFields<FieldValue>, [Option<ReadingSource>; 5]) {
     let codex = vm.get("codex");
-    let disk = codex_reading_fields(
+    let mut disk = codex_reading_fields(
         codex
             .and_then(stored_windows)
             .or_else(|| vm.get("codex_extra"))
@@ -493,6 +493,18 @@ pub fn newest_codex_reading_sourced(
         .map(str::to_owned);
     }
     let owner = crate::codex::codex_chatgpt_account_session_key(vm);
+    // bind_refresh_account stamps the locked row before the file mirror. Only a
+    // tagged row of this exact generation can complete an unmarked slot reading.
+    if owner.is_none()
+        && disk.account.is_none()
+        && let Some(extra) = runtime.and_then(|r| r.get("extra"))
+        && extra["codex_grant_version"].is_u64()
+        && extra[ACCOUNT_KEY]
+            .as_str()
+            .is_some_and(|key| key.starts_with("openai:"))
+    {
+        disk.account.clone_from(&row.account);
+    }
     let account = owner
         .as_deref()
         .or(row.account.as_deref())

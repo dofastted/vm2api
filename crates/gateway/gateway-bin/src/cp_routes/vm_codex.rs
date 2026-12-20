@@ -432,6 +432,16 @@ pub struct LoadedCodexSlot {
 }
 
 impl LoadedCodexSlot {
+    fn matches_quota_grant(&self, id: &str, owner: &scheduler_proto::CodexGrant) -> bool {
+        let disk = refresh_grant(&self.vm);
+        // During the mirror gap the credential must corroborate the restored
+        // owner. The probe still verifies the file by its original grant at CAS.
+        disk == *owner
+            || (owner.resolve(id, &disk).is_some()
+                && vm2_schedcfg::codex::chatgpt_id_key(Some(&self.account_id)).as_deref()
+                    == Some(owner.account_key.as_str()))
+    }
+
     fn apply_refresh(&mut self, outcome: RefreshOutcome) {
         // Follow only the identity returned by this refresh. Reloading the slot
         // here could attribute the retry to a concurrent replacement.
@@ -2144,7 +2154,7 @@ pub(crate) async fn query_quota_for_grant(
     grant: &scheduler_proto::CodexGrant,
 ) -> Value {
     match load_codex_slot(cp, vm_id) {
-        Ok(slot) if vm2_schedcfg::codex::quota_grant(&slot.vm) == *grant => {
+        Ok(slot) if slot.matches_quota_grant(vm_id, grant) => {
             probe_loaded_slot(cp, vm_id, slot).await
         }
         Ok(_) => json!({"ok":false,"code":"account_changed"}),

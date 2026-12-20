@@ -454,6 +454,7 @@ async fn run_gateway(
                             scheduler_store.as_ref(),
                             &tasks,
                             on_peer_gone,
+                            wired.as_ref(),
                             async move {
                                 if let Some(cp) = cp_promote {
                                     cp.promote_to_leader().await;
