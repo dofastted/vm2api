@@ -7,15 +7,16 @@
 
 use super::{
     AcquireRequest, AnthropicSanitizerConfig, ApiEndpointRecord, ApiKeyScope, Arc, AttemptDraft,
-    CanonicalStreamError, ClientOrigin, CompactString, FailoverRunner, GatewayError,
-    GeminiSessionAcp, GeminiToolContinuationEntry, GeminiTransportOverride, GeminiWafConfig,
-    GoogleAiPlanConfig, GoogleAiPlanTransportMode, HeaderMap, InboundEndpointKind, Instant,
-    ModelFamily, NativeRedactor, NodeKey, NodeType, NormalizedFlatRequest, OfficialCcOriginTier,
-    ParsedInbound, PlatformPreSanitizer, PoolBindingMode, PoolId, ProtoCacheTtl,
-    RemoteImageMaterializeOptions, ResolvedPromptPolicy, SanitizerChannel, SanitizerPrefixCommit,
-    SlotContext, TargetChannel, UnifiedRequestContext, Value, VmRuntimeRecord, WireError,
-    WireProtocol, apply_pool_prompt_policy_to_draft, build_unified_outbound_epoch,
-    collect_model_gated_nodes_for_request, derive_scoped_gemini_conversation_id_with_reset,
+    CanonicalStreamError, ClientOrigin, CompactString, DraftToolHistoryValidation, FailoverRunner,
+    GatewayError, GeminiLineageInflightGuard, GeminiSessionAcp, GeminiToolContinuationEntry,
+    GeminiTransportOverride, GeminiWafConfig, GoogleAiPlanConfig, GoogleAiPlanTransportMode,
+    HeaderMap, InboundEndpointKind, Instant, ModelFamily, NativeRedactor, NodeKey, NodeType,
+    NormalizedFlatRequest, OfficialCcOriginTier, ParsedInbound, PlatformPreSanitizer,
+    PoolBindingMode, PoolId, ProtoCacheTtl, RemoteImageMaterializeOptions, ResolvedPromptPolicy,
+    SanitizerChannel, SanitizerPrefixCommit, SlotContext, TargetChannel, UnifiedRequestContext,
+    Value, VmRuntimeRecord, WireError, WireProtocol, apply_pool_prompt_policy_to_draft,
+    build_unified_outbound_epoch, collect_model_gated_nodes_for_request,
+    continuation_binding_matches_inbound, derive_scoped_gemini_conversation_id_with_reset,
     gemini_attempt_is_zero_mode, has_compact_header, is_codex_compaction_request,
     is_compact_flat_request, is_google_ai_plan_model, lookup_session_last_message_id,
     materialize_remote_image_sources, populate_acp_extra_fields, quota_reads,
@@ -23,7 +24,7 @@ use super::{
     resolve_gemini_target_channel_plan, resolve_legacy_allowed_node_keys_for_request,
     resolve_slot_prompt_flags, resolve_stable_outbound_epoch_generation,
     restore_gemini_idless_continuation_call_ids, run_sanitizer_with_prefix_cache,
-    trim_compact_flat_draft,
+    trim_compact_flat_draft, validate_gemini_tool_history_strictly_paired,
 };
 
 pub(super) fn is_model_only_from_overlay(
@@ -91,6 +92,7 @@ pub(super) struct AttemptPrepInput<'a> {
     pub(super) is_ephemeral_probe: bool,
     pub(super) sticky_switched: bool,
     pub(super) gemini_compact_trim_pass: u8,
+    pub(super) gemini_state_mismatch_retry_salt: Option<u8>,
     pub(super) gemini_owner_scope_str: &'a Option<String>,
     pub(super) effective_pre_session_id: &'a Option<CompactString>,
     pub(super) direct_continuation_binding: &'a Option<GeminiToolContinuationEntry>,
@@ -110,6 +112,10 @@ pub(super) struct PreparedAttemptDraft {
     pub(super) session_acp: Option<GeminiSessionAcp>,
     pub(super) pending_sanitizer_commit: Option<(SanitizerChannel, SanitizerPrefixCommit)>,
     pub(super) attempt_continuation_call_ids: Vec<String>,
+    pub(super) attempt_base_gemini_conv_id: Option<String>,
+    pub(super) attempt_routed_gemini_conv_id: Option<String>,
+    pub(super) attempt_gemini_lineage_lease: Option<GeminiLineageInflightGuard>,
+    pub(super) attempt_draft_tool_validation: DraftToolHistoryValidation,
     pub(super) resolved_cache_ttl: Option<ProtoCacheTtl>,
 }
 
@@ -136,6 +142,7 @@ impl FailoverRunner {
             is_ephemeral_probe,
             sticky_switched,
             gemini_compact_trim_pass,
+            gemini_state_mismatch_retry_salt,
             gemini_owner_scope_str,
             effective_pre_session_id,
             direct_continuation_binding,
@@ -244,11 +251,43 @@ impl FailoverRunner {
             }
         }
 
+        // Compute scoped base `conversation_id` for CRAGGemini non-compact stateful requests.
+        let attempt_base_gemini_conv_id = if target_channel == TargetChannel::GeminiCrag
+            && !is_gemini_compact
+            && !is_ephemeral_probe
+        {
+            facts
+                .session_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    effective_pre_session_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .map(|seed| {
+                    derive_scoped_gemini_conversation_id_with_reset(
+                        gemini_owner_scope_str.as_deref(),
+                        Some(origin_pool_id.as_str()),
+                        (!ctx.api_key.id.is_empty()).then_some(ctx.api_key.id.as_str()),
+                        slot_ctx.account_id.as_str(),
+                        seed,
+                        slot_ctx.reset_generation,
+                    )
+                })
+        } else {
+            None
+        };
+
         // Resolve account-scoped CRAGGemini tool-continuation binding and pin exact `conversation_id`.
-        // Never bind to a prior continuation on an active account switch (`sticky_switched`).
+        // Never bind to a prior continuation on an active account switch (`sticky_switched`) or
+        // on a reactive cold-start state-mismatch retry (`gemini_state_mismatch_retry_salt`).
         let attempt_continuation_binding = if target_channel == TargetChannel::GeminiCrag
             && !is_gemini_compact
             && !sticky_switched
+            && gemini_state_mismatch_retry_salt.is_none()
         {
             direct_continuation_binding
                 .as_ref()
@@ -258,39 +297,78 @@ impl FailoverRunner {
                     if !has_trailing_tool_results {
                         return None;
                     }
-                    let seed = facts
-                        .session_key
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| {
-                            effective_pre_session_id
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                        })?;
-                    let scoped_conv_id = derive_scoped_gemini_conversation_id_with_reset(
-                        gemini_owner_scope_str.as_deref(),
-                        Some(origin_pool_id.as_str()),
-                        (!ctx.api_key.id.is_empty()).then_some(ctx.api_key.id.as_str()),
-                        slot_ctx.account_id.as_str(),
-                        seed,
-                        slot_ctx.reset_generation,
-                    );
+                    let scoped_conv_id = attempt_base_gemini_conv_id.as_deref()?;
                     self.gemini_tool_continuations()
-                        .resolve_by_conv_id(&scoped_conv_id)
-                        .filter(|b| b.account_id == slot_ctx.account_id)
+                        .resolve_by_conv_id(scoped_conv_id)
+                        .filter(|b| {
+                            b.account_id == slot_ctx.account_id
+                                && continuation_binding_matches_inbound(
+                                    b,
+                                    continuation_call_ids,
+                                    trailing_tool_result_count,
+                                )
+                        })
                 })
         } else {
             None
         };
-        if let Some(ref binding) = attempt_continuation_binding {
+
+        let pre_tool_validation =
+            if target_channel == TargetChannel::GeminiCrag && !is_gemini_compact {
+                validate_gemini_tool_history_strictly_paired(
+                    inbound_proto,
+                    parsed_inbound.raw_json(),
+                    &draft,
+                )
+            } else {
+                DraftToolHistoryValidation::CleanNoTools
+            };
+
+        // Resolve stateful branch lineage so conflicting tabs / rewound histories isolate
+        // onto deterministic `cs_<24hex>` `conversation_id`s without resetting shared `base_conv_id`.
+        let (attempt_routed_gemini_conv_id, gemini_lineage_branched, attempt_gemini_lineage_lease) =
+            if let Some(ref binding) = attempt_continuation_binding {
+                let lease = self
+                    .gemini_conversation_lineage()
+                    .reserve_conv_inflight(slot_ctx.account_id.as_str(), &binding.conversation_id);
+                (Some(binding.conversation_id.clone()), false, lease)
+            } else if let Some(ref base_cid) = attempt_base_gemini_conv_id {
+                let base_has_unmatched_pending_tools = self
+                    .gemini_tool_continuations()
+                    .resolve_by_conv_id(base_cid)
+                    .is_some_and(|b| b.account_id == slot_ctx.account_id);
+                let resolved = self.gemini_conversation_lineage().resolve_conversation_id(
+                    slot_ctx.account_id.as_str(),
+                    base_cid,
+                    &shared_flat.items,
+                    pre_tool_validation.is_self_consistent(),
+                    base_has_unmatched_pending_tools,
+                    continuation_call_ids,
+                    trailing_tool_result_count,
+                    gemini_state_mismatch_retry_salt,
+                );
+                (
+                    Some(resolved.routed_conv_id),
+                    resolved.branched,
+                    resolved.inflight_guard,
+                )
+            } else {
+                (None, false, None)
+            };
+
+        if attempt_continuation_binding.is_some()
+            || (gemini_lineage_branched && attempt_routed_gemini_conv_id.is_some())
+        {
             let extra = &mut draft.passthrough_mut().extra_fields;
-            extra.insert(
-                "gemini_continuation_conversation_id".to_owned(),
-                Value::String(binding.conversation_id.clone()),
-            );
-            extra.remove("is_ephemeral_probe");
+            if let Some(ref routed_cid) = attempt_routed_gemini_conv_id {
+                extra.insert(
+                    "gemini_continuation_conversation_id".to_owned(),
+                    Value::String(routed_cid.clone()),
+                );
+            }
+            if attempt_continuation_binding.is_some() {
+                extra.remove("is_ephemeral_probe");
+            }
         } else if target_channel == TargetChannel::GeminiCrag {
             draft
                 .passthrough_mut()
@@ -322,11 +400,7 @@ impl FailoverRunner {
             })
             .flatten();
         let freeze_conv_id = (target_channel == TargetChannel::GeminiCrag && !is_ephemeral_probe)
-            .then(|| {
-                attempt_continuation_binding
-                    .as_ref()
-                    .map(|b| b.conversation_id.clone())
-            })
+            .then(|| attempt_routed_gemini_conv_id.clone())
             .flatten();
         // ACP decision this attempt runs under, mirrored onto the upstream
         // `conversation_id` with the frozen preset.
@@ -418,6 +492,13 @@ impl FailoverRunner {
                 },
             ));
         }
+        let sanitizer_prefix_seed = if gemini_lineage_branched {
+            attempt_routed_gemini_conv_id
+                .as_deref()
+                .or(prefix_session_seed)
+        } else {
+            prefix_session_seed
+        };
         let pending_sanitizer_commit = match run_sanitizer_with_prefix_cache(
             self.sanitizer_prefix_cache(),
             target_channel,
@@ -426,7 +507,7 @@ impl FailoverRunner {
             anthropic_sanitizer_cfg,
             gemini_waf_cfg,
             ctx.api_key.id.as_str(),
-            prefix_session_seed,
+            sanitizer_prefix_seed,
             self.engine().now_ms(),
         ) {
             Ok(pending) => pending,
@@ -474,6 +555,17 @@ impl FailoverRunner {
             }
         }
 
+        let attempt_draft_tool_validation =
+            if target_channel == TargetChannel::GeminiCrag && !is_gemini_compact {
+                validate_gemini_tool_history_strictly_paired(
+                    inbound_proto,
+                    parsed_inbound.raw_json(),
+                    &draft,
+                )
+            } else {
+                DraftToolHistoryValidation::CleanNoTools
+            };
+
         // Step 3b: Resolve & pin per-conversation Anthropic prompt cache TTL once per request
         // (`x-kin-cache-ttl` -> body explicit TTL -> `routing.compatibility.cache_ttl` -> `1h`,
         // pinned via `ConversationCacheTtlPin` on sticky/session key so conversations never thrash).
@@ -511,6 +603,10 @@ impl FailoverRunner {
             session_acp,
             pending_sanitizer_commit,
             attempt_continuation_call_ids,
+            attempt_base_gemini_conv_id,
+            attempt_routed_gemini_conv_id,
+            attempt_gemini_lineage_lease,
+            attempt_draft_tool_validation,
             resolved_cache_ttl,
         })
     }

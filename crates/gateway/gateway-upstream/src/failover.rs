@@ -345,6 +345,7 @@ pub struct FailoverRunner {
     pub(crate) quota_reads: Arc<crate::unified::quota_reads::QuotaReads>,
     previous_responses: Arc<crate::unified::PreviousResponseStore>,
     gemini_tool_continuations: Arc<crate::unified::GeminiToolContinuationStore>,
+    gemini_conversation_lineage: Arc<crate::unified::GeminiConversationLineageStore>,
     gemini_session_presets: Arc<crate::unified::GeminiSessionPresetStore>,
     codex_files: Arc<crate::codex_uds::CodexFileOwnershipRegistry>,
     codex_realtime: Arc<crate::codex_uds::CodexRealtimeCallRegistry>,
@@ -428,6 +429,9 @@ impl FailoverRunner {
             quota_reads: Arc::default(),
             previous_responses: Arc::new(crate::unified::PreviousResponseStore::new()),
             gemini_tool_continuations: Arc::new(crate::unified::GeminiToolContinuationStore::new()),
+            gemini_conversation_lineage: Arc::new(
+                crate::unified::GeminiConversationLineageStore::new(),
+            ),
             gemini_session_presets: Arc::new(crate::unified::GeminiSessionPresetStore::new()),
             codex_files: Arc::new(crate::codex_uds::CodexFileOwnershipRegistry::default()),
             codex_realtime: Arc::new(crate::codex_uds::CodexRealtimeCallRegistry::default()),
@@ -787,6 +791,12 @@ impl FailoverRunner {
 
     pub fn gemini_tool_continuations(&self) -> &Arc<crate::unified::GeminiToolContinuationStore> {
         &self.gemini_tool_continuations
+    }
+
+    pub fn gemini_conversation_lineage(
+        &self,
+    ) -> &Arc<crate::unified::GeminiConversationLineageStore> {
+        &self.gemini_conversation_lineage
     }
 
     pub fn gemini_session_presets(&self) -> &Arc<crate::unified::GeminiSessionPresetStore> {
