@@ -2417,6 +2417,19 @@ pub trait PackageCredentials: Send + Sync {
         Ok(next_codex_version(record))
     }
 
+    /// The gateway holds the PG grant lock from before the first VM write
+    /// through the final metadata write. Offline imports only have the file.
+    fn with_codex_replacement(
+        &self,
+        id: &str,
+        record: &JsObject,
+        apply: &mut dyn FnMut(f64) -> Result<Committed, PkgError>,
+    ) -> Result<Committed, PkgError> {
+        let saved = apply(self.replacement_version(id, record)?)?;
+        self.commit_codex(id, &saved.vm)?;
+        Ok(saved)
+    }
+
     fn write(
         &self,
         vm_id: &str,
@@ -3278,7 +3291,7 @@ impl PackageCommit<'_> {
         // The exit this import itself left on the record (SLOTRISK: the rollback puts the previous
         // exit back only over this one, never over an exit another writer bound meanwhile).
         let mut own_exit: Option<JsValue> = None;
-        let result = (|| -> Result<Committed, PkgError> {
+        let mut apply = |codex_version: Option<f64>| -> Result<Committed, PkgError> {
             self.store
                 .write(&id, &vm)
                 .map_err(|e| fail("vm_write_failed", &e.to_string()))?;
@@ -3416,14 +3429,20 @@ impl PackageCommit<'_> {
             own_exit = Some(saved.get("proxy").cloned().unwrap_or(JsValue::Null));
             // writeCredential
             if let Some(cred) = &spec.credential {
-                self.write_credential(
-                    &id,
-                    &home,
-                    &mut saved,
-                    cred,
-                    swapped,
-                    env.get("claude_profile"),
-                )?;
+                if cred.get("platform").and_then(JsValue::as_str) == Some("openai") {
+                    let version = codex_version
+                        .ok_or_else(|| fail("invalid_credential", "Codex 槽位与凭据不匹配"))?;
+                    self.write_codex_credential(&id, &mut saved, cred, version)?;
+                } else {
+                    self.write_credential(
+                        &id,
+                        &home,
+                        &mut saved,
+                        cred,
+                        swapped,
+                        env.get("claude_profile"),
+                    )?;
+                }
                 saved = self.store.read(&id).ok().flatten().unwrap_or(saved);
             }
             // finishControl
@@ -3620,9 +3639,6 @@ impl PackageCommit<'_> {
                 );
                 self.identity.lifecycle(ev);
             }
-            if pkg_is_codex && spec.credential.is_some() {
-                self.credentials.commit_codex(&id, &saved)?;
-            }
             Ok(Committed {
                 status: if create { 201 } else { 200 },
                 vm: saved,
@@ -3630,7 +3646,13 @@ impl PackageCommit<'_> {
                 fingerprint_preserved,
                 proxy_created: attached.1,
             })
-        })();
+        };
+        let result = if pkg_is_codex && spec.credential.is_some() {
+            self.credentials
+                .with_codex_replacement(&id, &vm, &mut |version| apply(Some(version)))
+        } else {
+            apply(None)
+        };
         match result {
             Ok(c) => {
                 pin_guard.store = None;
@@ -3673,7 +3695,43 @@ impl PackageCommit<'_> {
         }
     }
 
-    /// `writeCredential(projectRoot, id, vm, spec, opts)` (Claude and Codex).
+    fn write_codex_credential(
+        &self,
+        id: &str,
+        record: &mut JsObject,
+        cred: &JsObject,
+        version: f64,
+    ) -> Result<(), PkgError> {
+        let accounts = match cred.get("accounts") {
+            Some(JsValue::Array(items)) => items.clone(),
+            _ => Vec::new(),
+        };
+        // ABI 2 single-writer red line: in shared mode the kernel commits the credential.
+        let via_kernel = match accounts.first().and_then(JsValue::as_object) {
+            Some(first) => self.credentials.write_codex(id, record, first)?,
+            None => false,
+        };
+        if !via_kernel {
+            let cred_path = self.vms_dir().join(id).join("codex-credentials.json");
+            if let Some(parent) = cred_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let mut doc = JsObject::new();
+            doc.set("accounts", JsValue::Array(accounts.clone()));
+            let text = format!("{}\n", jsjson::stringify_pretty(&JsValue::Object(doc)));
+            crate::vm_file::write_atomic_text(&cred_path.to_string_lossy(), &text, Some(0o600))
+                .map_err(|e| fail("credential_write_failed", &e.to_string()))?;
+        }
+        if let Some(first) = accounts.first().and_then(JsValue::as_object) {
+            replace_codex_account_at(record, first, version);
+            record.set("updated_at", iso_from_ms(self.now_ms));
+            self.store
+                .write(id, record)
+                .map_err(|e| fail("vm_write_failed", &e.to_string()))?;
+        }
+        Ok(())
+    }
+
     fn write_credential(
         &self,
         id: &str,
@@ -3683,37 +3741,6 @@ impl PackageCommit<'_> {
         swapped: bool,
         claude_profile: Option<&JsValue>,
     ) -> Result<(), PkgError> {
-        if cred.get("platform").and_then(JsValue::as_str) == Some("openai") {
-            let accounts = match cred.get("accounts") {
-                Some(JsValue::Array(items)) => items.clone(),
-                _ => Vec::new(),
-            };
-            let version = self.credentials.replacement_version(id, record)?;
-            // ABI 2 single-writer red line: in shared mode the kernel commits the credential.
-            let via_kernel = match accounts.first().and_then(JsValue::as_object) {
-                Some(first) => self.credentials.write_codex(id, record, first)?,
-                None => false,
-            };
-            if !via_kernel {
-                let cred_path = self.vms_dir().join(id).join("codex-credentials.json");
-                if let Some(parent) = cred_path.parent() {
-                    let _ = fs::create_dir_all(parent);
-                }
-                let mut doc = JsObject::new();
-                doc.set("accounts", JsValue::Array(accounts.clone()));
-                let text = format!("{}\n", jsjson::stringify_pretty(&JsValue::Object(doc)));
-                crate::vm_file::write_atomic_text(&cred_path.to_string_lossy(), &text, Some(0o600))
-                    .map_err(|e| fail("credential_write_failed", &e.to_string()))?;
-            }
-            if let Some(first) = accounts.first().and_then(JsValue::as_object) {
-                replace_codex_account_at(record, first, version);
-                record.set("updated_at", iso_from_ms(self.now_ms));
-                self.store
-                    .write(id, record)
-                    .map_err(|e| fail("vm_write_failed", &e.to_string()))?;
-            }
-            return Ok(());
-        }
         let oauth = plain(cred.get("oauth")).cloned().unwrap_or_default();
         let mut to_write = oauth.clone();
         let had_opt_in = record.get("machine_profile_opt_in") == Some(&JsValue::Bool(true));
@@ -4044,9 +4071,8 @@ mod codex_credential_writer_tests {
             credentials: &creds,
             now_ms: 1_700_000_000_000,
         };
-        let home = root.join("vms").join("vm-pkg-01").join("cli-home");
-        let out =
-            commit.write_credential("vm-pkg-01", &home, &mut record, &codex_cred(), false, None);
+        let version = next_codex_version(&record);
+        let out = commit.write_codex_credential("vm-pkg-01", &mut record, &codex_cred(), version);
         let cred_path = root
             .join("vms")
             .join("vm-pkg-01")

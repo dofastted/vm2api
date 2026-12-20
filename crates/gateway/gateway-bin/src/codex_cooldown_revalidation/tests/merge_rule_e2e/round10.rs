@@ -465,7 +465,9 @@ pub(super) async fn delayed_dead(pg: Option<&vm2_store::Store>, t: u64) {
             .unwrap()
             .batch_execute(concat!(
                 include_str!("../../../../../../../migrations/034_credential_health_states.sql"),
-                include_str!("../../../../../../../migrations/048_codex_health_grant.sql")
+                include_str!("../../../../../../../migrations/048_codex_health_grant.sql"),
+                include_str!("../../../../../../../migrations/055_codex_drain_order.sql"),
+                "DELETE FROM codex_drain_order WHERE vm_id='vm-test'"
             ))
             .await
             .unwrap();

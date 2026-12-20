@@ -1635,6 +1635,15 @@ impl GatewaySlotCredRuntime {
         } else {
             repo.clear_refresh_error(vm_id, at_iso, grant).await
         };
+        Self::publish_grant(store, vm_id, replace_credentials, res)
+    }
+
+    fn publish_grant(
+        store: &Vm2Store,
+        vm_id: &str,
+        replace_credentials: bool,
+        res: vm2_store::Result<vm2_core::Committed<bool>>,
+    ) -> Result<(), CodexCredError> {
         match res {
             Ok(committed) => {
                 // A refresh may have no error to clear. Only replacement returns
@@ -1684,6 +1693,8 @@ impl GatewaySlotCredRuntime {
         } else {
             None
         };
+        let mut connection;
+        let mut replacement = None;
         let replacement_version = if replace_credentials {
             let record = self
                 .vm_store
@@ -1691,17 +1702,19 @@ impl GatewaySlotCredRuntime {
                 .map_err(|_| CodexCredError::new(500, "vm_read_failed", "读取槽位记录失败"))?
                 .ok_or_else(|| CodexCredError::new(404, "vm_not_found", "VM not found"))?;
             let candidate = vm2_slot::package_import::next_codex_version(&record);
-            match &self.grant_store {
-                Some(store) => Some(
-                    store
-                        .codex_slot_runtime()
-                        .replacement_version(vm_id, candidate)
-                        .await
-                        .map_err(|_| {
-                            CodexCredError::new(503, "codex_grant_failed", "读取槽位授权代次失败")
-                        })?,
-                ),
-                None => Some(candidate),
+            if let Some(store) = &self.grant_store {
+                use vm2_store::repos::codex_slot_runtime::CodexReplacement;
+                let failed =
+                    |_| CodexCredError::new(503, "codex_grant_failed", "读取槽位授权代次失败");
+                connection = store.db().write().await.map_err(failed)?;
+                let pending = CodexReplacement::begin(&mut connection, vm_id, candidate)
+                    .await
+                    .map_err(failed)?;
+                let version = pending.version();
+                replacement = Some((store, pending));
+                Some(version)
+            } else {
+                Some(candidate)
             }
         } else {
             None
@@ -2086,13 +2099,18 @@ impl GatewaySlotCredRuntime {
 
         let updated_val = to_serde(&JsValue::Object(updated));
         let committed_grant = refresh_grant(&updated_val);
-        self.sync_codex_slot_runtime_after_commit(
-            vm_id,
-            replace_credentials,
-            &commit_iso,
-            &committed_grant,
-        )
-        .await?;
+        if let Some((store, pending)) = replacement {
+            let result = pending.commit(&committed_grant).await;
+            Self::publish_grant(store, vm_id, true, result)?;
+        } else {
+            self.sync_codex_slot_runtime_after_commit(
+                vm_id,
+                replace_credentials,
+                &commit_iso,
+                &committed_grant,
+            )
+            .await?;
+        }
 
         if replace_credentials {
             let node_key = NodeKey::from(format!("codex_vm:{vm_id}"));

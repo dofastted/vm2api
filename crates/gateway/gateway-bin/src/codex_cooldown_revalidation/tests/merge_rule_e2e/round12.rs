@@ -249,7 +249,7 @@ pub(super) async fn mixed_batch(
     // penalty and capacity keys, even while a permanent ban masks them.
     let scopes = 1 + usize::from(first.is_some());
     for _ in 0..repeats {
-        pg.db().write().await.unwrap().batch_execute("DELETE FROM scheduler_node_penalties WHERE node_id='vm-test'; DELETE FROM scheduler_credential_health_states WHERE node_id='vm-test'").await.unwrap();
+        pg.db().write().await.unwrap().batch_execute("DELETE FROM scheduler_node_penalties WHERE node_id='vm-test'; DELETE FROM scheduler_credential_health_states WHERE node_id='vm-test'; DELETE FROM codex_drain_order WHERE vm_id='vm-test'").await.unwrap();
         let written = store.persist_drain_batch(&batch).await.unwrap();
         assert!(written > 0);
         let penalties = store.load_active_node_penalties(t + 3).await.unwrap();
