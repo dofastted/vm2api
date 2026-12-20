@@ -29,7 +29,7 @@ pub(super) async fn can_acquire(engine: &SchedulerEngine) -> bool {
     engine.acquire(request).await.is_ok()
 }
 
-fn threshold(engine: &SchedulerEngine) {
+pub(super) fn threshold(engine: &SchedulerEngine) {
     let snapshot = engine.config_snapshot();
     let mut config_snapshot = snapshot.raw.clone();
     config_snapshot.codex_quota.limit_5h = 0.95;

@@ -201,6 +201,7 @@ pub fn codex_window_id_from_minutes(minutes: Option<f64>) -> Option<String> {
 #[derive(Clone, Debug)]
 struct Win {
     id: String,
+    role: Option<&'static str>,
     used: Option<f64>,
     reset_at: Value,
     reset_after: Option<f64>,
@@ -223,7 +224,7 @@ impl Win {
 /// `extractCodexWindows(snapshot)` (codex-usage.mjs:307).
 fn extract_codex_windows(snapshot: &Value) -> Vec<Win> {
     struct Slot {
-        primary: bool,
+        role: &'static str,
         minutes: Option<f64>,
         used: Option<f64>,
         reset_after: Option<f64>,
@@ -231,14 +232,14 @@ fn extract_codex_windows(snapshot: &Value) -> Vec<Win> {
         has_data: bool,
     }
     let s = Some(snapshot);
-    let raw = |role: &str| {
+    let raw = |role: &'static str| {
         let minutes = int_of(prop(s, &format!("{role}_window_minutes")));
         let used = num_of(prop(s, &format!("{role}_used_percent")));
         let reset_after = int_of(prop(s, &format!("{role}_reset_after_seconds")));
         let reset_at = truthy_or_null(prop(s, &format!("{role}_reset_at")));
         let has_data = used.is_some() || reset_after.is_some() || !reset_at.is_null();
         Slot {
-            primary: role == "primary",
+            role,
             minutes,
             used,
             reset_after,
@@ -266,7 +267,7 @@ fn extract_codex_windows(snapshot: &Value) -> Vec<Win> {
         let (id, window_minutes) = if sl.minutes.is_some() {
             (codex_window_id_from_minutes(sl.minutes), sl.minutes)
         } else if sl.has_data {
-            let id = if sl.primary {
+            let id = if sl.role == "primary" {
                 if has("7d") && !has("5h") { "5h" } else { "7d" }
             } else if has("5h") && !has("7d") {
                 "7d"
@@ -285,6 +286,7 @@ fn extract_codex_windows(snapshot: &Value) -> Vec<Win> {
         };
         let entry = Win {
             id,
+            role: Some(sl.role),
             used: sl.used,
             reset_at: sl.reset_at,
             reset_after: sl.reset_after,
@@ -393,6 +395,7 @@ fn stored_windows_and_roles(input: &Value, snapshot: &Value) -> Vec<Win> {
         let field = |suffix: &str| input.get(format!("codex_{id}_{suffix}"));
         windows.push(Win {
             id: id.to_owned(),
+            role: None,
             used: num_of(field("used_percent")),
             reset_after: int_of(field("reset_after_seconds")),
             reset_at: truthy_or_null(field("reset_at")),
@@ -702,27 +705,21 @@ pub fn backfill_codex_runtime_extra(
                 extra.insert(used_key, json!(at));
             }
         }
-        let role_id = |m: &Map<String, Value>, role: &str| {
-            codex_window_id_from_minutes(int_of(m.get(&format!("codex_{role}_window_minutes"))))
-        };
-        let role_empty = |m: &Map<String, Value>, role: &str| {
-            let mins = int_of(m.get(&format!("codex_{role}_window_minutes")));
-            let used = num_of(m.get(&format!("codex_{role}_used_percent")));
-            let reset_at = truthy_or_null(m.get(&format!("codex_{role}_reset_at")));
-            let reset_after = int_of(m.get(&format!("codex_{role}_reset_after_seconds")));
-            mins.is_none() && used.is_none() && reset_at.is_null() && reset_after.is_none()
-        };
-        let target_role = if role_id(extra, preferred_role).as_deref() == Some(target_id) {
-            Some(preferred_role)
-        } else if role_id(extra, alt_role).as_deref() == Some(target_id) {
-            Some(alt_role)
-        } else if role_empty(extra, preferred_role) {
-            Some(preferred_role)
-        } else if role_empty(extra, alt_role) {
-            Some(alt_role)
-        } else {
-            None
-        };
+        // Resolve both roles from the original snapshot. Giving an empty role explicit
+        // minutes can reclassify the other role's implicit percentage on the next read.
+        let owner = extract_codex_windows(&snapshot_of(&stored))
+            .into_iter()
+            .find(|window| window.id == target_id)
+            .and_then(|window| window.role);
+        let target_role = owner.or_else(|| {
+            [preferred_role, alt_role].into_iter().find(|role| {
+                let field = |suffix: &str| extra.get(&format!("codex_{role}_{suffix}"));
+                int_of(field("window_minutes")).is_none()
+                    && num_of(field("used_percent")).is_none()
+                    && !truthy(field("reset_at"))
+                    && int_of(field("reset_after_seconds")).is_none()
+            })
+        });
         let mut changed = false;
         if let Some(role) = target_role {
             let mins_key = format!("codex_{role}_window_minutes");
