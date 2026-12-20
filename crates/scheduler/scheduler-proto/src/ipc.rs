@@ -242,6 +242,9 @@ pub struct NodeTelemetryUpdate {
     /// only when absent, never overwriting explicit `false` entries or concurrently pushed caps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_capabilities_add: Option<BTreeMap<String, bool>>,
+    /// In-process health probe decisions that take precedence over topology snapshots.
+    #[serde(skip)]
+    pub worker_capability_overrides: BTreeMap<String, bool>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

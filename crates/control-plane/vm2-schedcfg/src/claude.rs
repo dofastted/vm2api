@@ -104,17 +104,29 @@ pub(crate) fn is_concurrency_pinned(policy: Js<'_>) -> bool {
     }
 }
 
+/// CRAG accepts dispatch `cache_ttl: "none"` (zero synthetic breakpoints, caller markers only).
+pub const CAP_REQUEST_CACHE_TTL_NONE: &str = "request_cache_ttl_none";
+/// CRAG aligns `# Memory` to `caller_cwd` instead of the legacy slot `effective_work_root`.
+pub const CAP_CALLER_CWD_MEMORY_ALIGN_V1: &str = "caller_cwd_memory_align_v1";
+/// Capabilities for which the current worker can withdraw an installed feature.
+pub const CRAG_WORKER_CAPS: [&str; 2] =
+    [CAP_REQUEST_CACHE_TTL_NONE, CAP_CALLER_CWD_MEMORY_ALIGN_V1];
+
+fn cached_health<'a>(id: &str, ctx: &'a SlotCtx<'_>) -> Option<&'a Value> {
+    if ctx.project_root.is_empty() {
+        None
+    } else {
+        ctx.health.and_then(|h| h.get(id))
+    }
+}
+
 /// `collectVmHealthCapabilities(vm, projectRoot, null, routing)` (:1413): the cached kernel health
 /// (`peekRustHealth`, 60 s), the record's capability lists, the headless transport, then the
 /// installed CRAG manifest.
 pub fn collect_vm_health_capabilities(vm: &Value, ctx: &SlotCtx<'_>) -> Vec<String> {
     let v = Some(vm);
     let id = to_js_string(prop(v, "id"));
-    let health = if ctx.project_root.is_empty() {
-        None
-    } else {
-        ctx.health.and_then(|h| h.get(&id))
-    };
+    let health = cached_health(&id, ctx);
     let mut caps: Vec<String> = Vec::new();
     let mut add = |list: Js<'_>| {
         if let Some(Value::Array(items)) = list {
@@ -194,12 +206,13 @@ pub fn build_vm_runtime_capabilities(
     env: &SlotEnv,
 ) -> Option<Value> {
     let mut caps = Map::new();
-    if !vm2_sched_helpers::slot::kind::is_codex_vm(&from_serde(vm)) {
+    let js = from_serde(vm);
+    let is_codex = vm2_sched_helpers::slot::kind::is_codex_vm(&js);
+    if !is_codex {
         for c in collect_vm_health_capabilities(vm, ctx) {
             caps.insert(c, Value::Bool(true));
         }
     }
-    let js = from_serde(vm);
     let kernel = prop(Some(vm), "kernel")
         .filter(|k| truthy(Some(k)))
         .map(|k| to_js_string(Some(k)))
@@ -225,6 +238,18 @@ pub fn build_vm_runtime_capabilities(
                     caps.insert(key, Value::Bool(*b));
                 }
             }
+        }
+    }
+    // A topology snapshot can seed a new scheduler before its first direct probe. Keep
+    // omissions in an actual worker report distinct from a missing report (#4718).
+    if !is_codex
+        && let Some(live) = cached_health(&to_js_string(prop(Some(vm), "id")), ctx)
+            .and_then(|h| h.get("capabilities"))
+            .and_then(Value::as_array)
+    {
+        for key in CRAG_WORKER_CAPS {
+            let supported = live.iter().any(|v| v.as_str().map(str::trim) == Some(key));
+            caps.insert(key.into(), Value::Bool(supported));
         }
     }
     (!caps.is_empty()).then_some(Value::Object(caps))
