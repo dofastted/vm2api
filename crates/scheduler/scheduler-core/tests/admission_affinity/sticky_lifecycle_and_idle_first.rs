@@ -210,10 +210,7 @@ pub(crate) async fn sticky_ssot_generations_reset_spill_and_subagent_parent_node
     });
     assert_eq!(del_hit.deleted, 1);
     assert_eq!(del_hit.reset_watermarks.len(), 1);
-    assert_eq!(
-        del_hit.reset_watermarks[0].scope_key,
-        r#"seat:["session","pool_ssot","claude","s_ssot","k1"]"#
-    );
+    assert_eq!(del_hit.reset_watermarks[0].scope_key, "session:s_ssot");
     assert_eq!(del_hit.reset_watermarks[0].reset_generation, 3);
 
     // Pre-commit re-acquire after reset sees reset_generation=3, sticky_generation=4 even if dropped without commit
@@ -305,16 +302,8 @@ pub(crate) async fn sticky_ssot_generations_reset_spill_and_subagent_parent_node
         .await
         .unwrap();
     assert_eq!(nr2.reset_generation, 0);
-    assert_eq!(nr2.sticky_generation, nr1.sticky_generation + 1);
-    eng.commit(CommitRequest {
-        lease_id: nr2.lease_id.clone(),
-    });
+    assert_eq!(nr2.sticky_generation, 1);
     release_ok(&eng, &nr2.lease_id);
-    let published = eng.query_sticky(&StickyQuery {
-        session_id: Some("s_no_wm".into()),
-        ..Default::default()
-    });
-    assert_eq!(published.bindings[0].generation, nr2.sticky_generation);
 }
 
 pub(crate) async fn unbound_idle_first_prefers_idle_active_skips_occupied_machine_home_and_respects_fill_or_zero_window()
@@ -846,13 +835,6 @@ pub(crate) async fn sticky_session_disconnects_when_node_becomes_unschedulable_d
             ..Default::default()
         },
         active_sticky_bindings: vec![StickyBindingDto {
-            stand_in_node: None,
-            is_primary: true,
-            raw_session_id: None,
-            root_session_id: None,
-            idle_since_ms: None,
-            held_until_ms: None,
-            api_key_id: Default::default(),
             scope_kind: StickyScopeKind::Session,
             pool_id: CompactString::const_new("pool_primary"),
             model_family: ModelFamily::Claude,
@@ -1779,9 +1761,10 @@ pub(crate) async fn slot_switch_releases_l1_keeps_l2_until_expiry() {
     );
     let drained = eng.drain_persistence(DrainRequest::default()).unwrap();
     assert!(
-        drained.sticky_reset_watermarks.iter().any(|w| w.scope_key
-            == r#"seat:["session","pool_sw_atom","claude","s_atom","k1"]"#
-            && w.reset_generation >= 1),
+        drained
+            .sticky_reset_watermarks
+            .iter()
+            .any(|w| w.scope_key == "session:s_atom" && w.reset_generation >= 1),
         "switch must persist bumped session reset watermark: {:?}",
         drained.sticky_reset_watermarks
     );

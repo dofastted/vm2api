@@ -16,10 +16,6 @@ use tower::ServiceExt;
 
 const TEST_TOKEN: &str = "0123456789abcdef0123456789abcdef";
 
-#[cfg(unix)]
-#[path = "http_uds/session_seats.rs"]
-mod session_seats;
-
 fn sample_snapshot(num_nodes: usize, conc: u32) -> ConfigSnapshot {
     let mut nodes = Vec::with_capacity(num_nodes);
     let mut members = Vec::with_capacity(num_nodes);
@@ -491,13 +487,6 @@ async fn bootstrap_accepts_sticky_payload_larger_than_axum_default_2mib() {
     let now = 4_000_000_000_000u64;
     let bindings: Vec<StickyBindingDto> = (0..BINDINGS)
         .map(|i| StickyBindingDto {
-            stand_in_node: None,
-            is_primary: true,
-            raw_session_id: None,
-            root_session_id: None,
-            idle_since_ms: None,
-            held_until_ms: None,
-            api_key_id: Default::default(),
             scope_kind: StickyScopeKind::Session,
             pool_id: CompactString::const_new("p1"),
             model_family: ModelFamily::Claude,
@@ -1718,10 +1707,7 @@ async fn http_sticky_delete_record_reset_and_acquire_ssot_fields() {
     .await;
     assert_eq!(st_d, StatusCode::OK);
     assert_eq!(del_d["deleted"], 0);
-    assert_eq!(
-        del_d["reset_watermarks"][0]["scope_key"],
-        r#"seat:["session","pool_main","claude","hs_1","k1"]"#
-    );
+    assert_eq!(del_d["reset_watermarks"][0]["scope_key"], "session:hs_1");
     assert_eq!(del_d["reset_watermarks"][0]["reset_generation"], 1);
 
     let (st2, acq2) = send_router(
@@ -1735,48 +1721,6 @@ async fn http_sticky_delete_record_reset_and_acquire_ssot_fields() {
     assert_eq!(st2, StatusCode::OK);
     assert_eq!(acq2["reset_generation"], 1);
     assert_eq!(acq2["sticky_generation"], 2);
-}
-
-#[cfg(unix)]
-fn uds_error_chain(error: &hyper::Error) -> String {
-    use std::error::Error;
-    let mut detail = format!("{error:?}");
-    let mut source = error.source();
-    while let Some(cause) = source {
-        detail.push_str(&format!(" -> {cause}"));
-        source = cause.source();
-    }
-    detail
-}
-
-#[cfg(unix)]
-async fn pooled_uds_request(
-    sender: &mut http1::SendRequest<http_body_util::Full<bytes::Bytes>>,
-    req: Request<http_body_util::Full<bytes::Bytes>>,
-    index: usize,
-) -> Result<bytes::Bytes, String> {
-    let path = req.uri().path().to_owned();
-    let failure = |phase: &str, error: hyper::Error| {
-        format!(
-            "request {index} {path} {phase}: {}",
-            uds_error_chain(&error)
-        )
-    };
-    sender.ready().await.map_err(|e| failure("ready", e))?;
-    let response = sender
-        .send_request(req)
-        .await
-        .map_err(|e| failure("send", e))?;
-    let status = response.status();
-    let body = response
-        .into_body()
-        .collect()
-        .await
-        .map_err(|e| failure("body", e))?;
-    if status != StatusCode::OK {
-        return Err(format!("request {index} {path} returned {status}"));
-    }
-    Ok(body.to_bytes())
 }
 
 #[cfg(unix)]
@@ -1796,13 +1740,6 @@ fn s2_stress_12k_sticky_and_saturated_200_waiter_burst_zero_leaks() {
     for i in 0..6_000usize {
         let node = &snap.nodes[i % snap.nodes.len()];
         stickies.push(StickyBindingDto {
-            stand_in_node: None,
-            is_primary: true,
-            raw_session_id: None,
-            root_session_id: None,
-            idle_since_ms: None,
-            held_until_ms: None,
-            api_key_id: Default::default(),
             scope_kind: StickyScopeKind::Session,
             pool_id: CompactString::const_new("pool_main"),
             model_family: ModelFamily::Claude,
@@ -1819,13 +1756,6 @@ fn s2_stress_12k_sticky_and_saturated_200_waiter_burst_zero_leaks() {
             stood_in: false,
         });
         stickies.push(StickyBindingDto {
-            stand_in_node: None,
-            is_primary: true,
-            raw_session_id: None,
-            root_session_id: None,
-            idle_since_ms: None,
-            held_until_ms: None,
-            api_key_id: Default::default(),
             scope_kind: StickyScopeKind::Machine,
             pool_id: CompactString::const_new("pool_main"),
             model_family: ModelFamily::Claude,
@@ -1946,71 +1876,57 @@ fn s2_stress_12k_sticky_and_saturated_200_waiter_burst_zero_leaks() {
             handles.push(tokio::spawn(async move {
                 let stream = tokio::net::UnixStream::connect(&sp).await.unwrap();
                 let (mut sender, conn) = http1::handshake(TokioIo::new(stream)).await.unwrap();
-                let conn_task = tokio::spawn(conn);
+                let conn_task = tokio::spawn(async move {
+                    let _ = conn.await;
+                });
                 rb.wait().await;
                 let mut local = Vec::new();
-                let result: Result<(), String> = async {
-                    loop {
-                        let i = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if i >= total {
-                            break;
-                        }
-                        let mut req_dto = make_acquire(
-                            &format!("s2_uds_{i}"),
-                            &format!("s2_usid_{i}"),
-                            Some(&format!("s2_umid_{}", i % 50)),
-                        );
-                        req_dto.controller_epoch = CompactString::const_new("ep_s2");
-                        let acq_bytes = serde_json::to_vec(&req_dto).unwrap();
-                        let req = Request::builder()
-                            .method(Method::POST)
-                            .uri("/internal/v1/schedule/acquire")
-                            .header("host", "localhost")
-                            .header("content-type", "application/json")
-                            .header(INTERNAL_TOKEN_HEADER, TEST_TOKEN)
-                            .body(http_body_util::Full::new(bytes::Bytes::from(acq_bytes)))
-                            .unwrap();
-                        let t0 = Instant::now();
-                        let body = pooled_uds_request(&mut sender, req, i).await?;
-                        let us = t0.elapsed().as_micros() as u64;
-                        let acq: AcquireResponse = serde_json::from_slice(&body).unwrap();
-                        local.push(us);
-
-                        let rel_bytes = serde_json::to_vec(&serde_json::json!({
-                            "lease_id": acq.lease_id,
-                            "outcome": "ok"
-                        }))
-                        .unwrap();
-                        let rel_req = Request::builder()
-                            .method(Method::POST)
-                            .uri("/internal/v1/schedule/release")
-                            .header("host", "localhost")
-                            .header("content-type", "application/json")
-                            .header(INTERNAL_TOKEN_HEADER, TEST_TOKEN)
-                            .body(http_body_util::Full::new(bytes::Bytes::from(rel_bytes)))
-                            .unwrap();
-                        let body = pooled_uds_request(&mut sender, rel_req, i).await?;
-                        let released: ReleaseResponse = serde_json::from_slice(&body)
-                            .map_err(|e| format!("release {i}: {e}"))?;
-                        if !released.ok || !released.released {
-                            return Err(format!("release {i} did not free its lease"));
-                        }
+                loop {
+                    let i = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= total {
+                        break;
                     }
-                    Ok(())
+                    let mut req_dto = make_acquire(
+                        &format!("s2_uds_{i}"),
+                        &format!("s2_usid_{i}"),
+                        Some(&format!("s2_umid_{}", i % 50)),
+                    );
+                    req_dto.controller_epoch = CompactString::const_new("ep_s2");
+                    let acq_bytes = serde_json::to_vec(&req_dto).unwrap();
+                    let req = Request::builder()
+                        .method(Method::POST)
+                        .uri("/internal/v1/schedule/acquire")
+                        .header("host", "localhost")
+                        .header("content-type", "application/json")
+                        .header(INTERNAL_TOKEN_HEADER, TEST_TOKEN)
+                        .body(http_body_util::Full::new(bytes::Bytes::from(acq_bytes)))
+                        .unwrap();
+                    let t0 = Instant::now();
+                    let resp = sender.send_request(req).await.unwrap();
+                    assert_eq!(resp.status(), StatusCode::OK);
+                    let body = resp.into_body().collect().await.unwrap().to_bytes();
+                    let us = t0.elapsed().as_micros() as u64;
+                    let acq: AcquireResponse = serde_json::from_slice(&body).unwrap();
+                    local.push(us);
+
+                    let rel_bytes = serde_json::to_vec(&serde_json::json!({
+                        "lease_id": acq.lease_id,
+                        "outcome": "ok"
+                    }))
+                    .unwrap();
+                    let rel_req = Request::builder()
+                        .method(Method::POST)
+                        .uri("/internal/v1/schedule/release")
+                        .header("host", "localhost")
+                        .header("content-type", "application/json")
+                        .header(INTERNAL_TOKEN_HEADER, TEST_TOKEN)
+                        .body(http_body_util::Full::new(bytes::Bytes::from(rel_bytes)))
+                        .unwrap();
+                    let rel_resp = sender.send_request(rel_req).await.unwrap();
+                    assert_eq!(rel_resp.status(), StatusCode::OK);
+                    let _ = rel_resp.into_body().collect().await.unwrap();
                 }
-                .await;
-                drop(sender);
-                let driver = tokio::time::timeout(Duration::from_secs(5), conn_task).await;
-                let driver = match driver {
-                    Ok(Ok(Ok(()))) => Ok(()),
-                    Ok(Ok(Err(err))) => Err(uds_error_chain(&err)),
-                    Ok(Err(err)) => Err(err.to_string()),
-                    Err(err) => Err(err.to_string()),
-                };
-                assert!(
-                    result.is_ok() && driver.is_ok(),
-                    "UDS request={result:?}, driver={driver:?}"
-                );
+                conn_task.abort();
                 local
             }));
         }

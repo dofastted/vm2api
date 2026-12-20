@@ -357,21 +357,6 @@ fn codex_session_queue_timeout_ms(routing: &Value) -> u64 {
     configured.clamp(60_000, MAX_SESSION_QUEUE_TIMEOUT_MS)
 }
 
-#[test]
-fn virtual_sessions_honor_idle_and_d2_overflow_defaults() {
-    for idle in [0, 42] {
-        let cfg = VirtualCfg::from_routing(
-            &json!({"pool":{"unbound_idle_first_window_seconds":idle},"sticky":{"session_ttl_seconds":123}}),
-        );
-        for p in cfg.virtual_pools(vec![], vec![], vec![], vec![]) {
-            assert_eq!(p["session_busy_wait_ms"], 0);
-            assert_eq!(p["session_overflow_policy"], "spill_immediately");
-            assert_eq!(p["session_ttl_seconds"], 123);
-            assert_eq!(p["unbound_idle_first_window_seconds"], idle);
-        }
-    }
-}
-
 /// Shared settings of the synthesized virtual pools (:3429-3513).
 pub struct VirtualCfg {
     strategy: String,
@@ -467,12 +452,11 @@ impl VirtualCfg {
             coalesce(&[
                 prop(pool, "session_busy_wait_ms"),
                 prop(sticky, "busy_wait_ms"),
-                // Read legacy routing files only. New pools use the D2 default.
                 prop(pool, "sticky_wait_timeout_ms"),
             ]),
             0.0,
             30_000.0,
-            0.0,
+            5_000.0,
         );
         let raw_overflow = if truthy(prop(pool, "session_overflow_policy")) {
             js_trim(&to_js_string(prop(pool, "session_overflow_policy"))).to_lowercase()

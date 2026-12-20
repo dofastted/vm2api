@@ -1442,7 +1442,7 @@ impl NodeMutable {
         changed
     }
 
-    fn set_idle(&mut self, key: &ScopedSessionKey, idle: bool) {
+    pub(crate) fn set_idle(&mut self, key: &ScopedSessionKey, idle: bool) {
         let Some(seat) = self.held_seats.get(key) else {
             return;
         };
@@ -1467,8 +1467,12 @@ impl NodeMutable {
     pub(crate) fn end_root_turn(&mut self, root: &ScopedSessionKey) {
         if !self.has_online_root(root) {
             self.online_roots -= 1;
-            self.set_idle(root, true);
+            self.set_idle(root, self.can_be_idle(root));
         }
+    }
+
+    pub(crate) fn can_be_idle(&self, key: &ScopedSessionKey) -> bool {
+        !self.has_online_root(key) && !self.active_session_parents.contains_key(key)
     }
 
     pub(crate) fn rebuild_held_indexes(&mut self) {
@@ -1477,7 +1481,7 @@ impl NodeMutable {
         self.idle_primary = 0;
         for (key, seat) in &self.held_seats {
             self.held_expiry.insert((seat.held_until_ms, key.clone()));
-            if !self.has_online_root(key) {
+            if self.can_be_idle(key) {
                 self.idle_lru
                     .insert((seat.last_seen_ms, seat.held_until_ms, key.clone()));
                 self.idle_primary += u32::from(seat.is_primary);
@@ -1521,7 +1525,7 @@ impl NodeMutable {
         self.held_expiry
             .insert((seat.held_until_ms, session_key.clone()));
         self.held_seats.insert(session_key.clone(), seat);
-        if !self.has_online_root(&session_key) {
+        if self.can_be_idle(&session_key) {
             self.set_idle(&session_key, true);
         }
     }
@@ -1558,7 +1562,7 @@ impl NodeMutable {
             .iter()
             .take_while(|(expiry, _)| *expiry <= now_ms)
             .filter(|(_, key)| {
-                !self.has_online_root(key) && (!primary_only || self.held_seats[key].is_primary)
+                self.can_be_idle(key) && (!primary_only || self.held_seats[key].is_primary)
             })
             .count() as u32
     }

@@ -9,10 +9,15 @@ use gateway_proto::convert::parse_inbound_normalized;
 
 #[test]
 fn responses_parent_requires_codex_cli_identity() {
-    for (ua, expected) in [("example/1", None), ("codex_cli_rs/0.174.0", Some("P"))] {
+    for (ua, expected) in [
+        ("example/1", None),
+        ("codex_cli_rs/0.174.0", Some("P")),
+        ("codex_exec/0.173.0 (Debian 13.0.0; x86_64)", Some("P")),
+    ] {
         let body = json!({"model":"gpt-5.4","parent_thread_id":"P","input":"Compare the two example documents in detail.","tools":[{"type":"web_search"}]});
         let mut headers = HeaderMap::new();
         headers.insert("user-agent", HeaderValue::from_static(ua));
+        headers.insert("originator", HeaderValue::from_static("codex_exec"));
         headers.insert("session_id", HeaderValue::from_static("Q"));
         let ctx = UnifiedRequestContext {
             request_id: "example-request".into(),

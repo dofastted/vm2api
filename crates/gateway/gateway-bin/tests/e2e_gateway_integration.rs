@@ -70,13 +70,7 @@ async fn closure_1_3_three_layer_pricing_override_and_multiplatform_e2e() {
 #[cfg(unix)]
 #[tokio::test]
 async fn closure_1_4_sticky_persistence_handover_and_cold_restart_hydration_e2e() {
-    e2e_gateway::closures_and_acl::sticky_cold_restart(false).await;
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn closure_1_4_cold_restart_unbinds_missing_member() {
-    e2e_gateway::closures_and_acl::sticky_cold_restart(true).await;
+    e2e_gateway::closures_and_acl::closure_1_4_sticky_persistence_handover_and_cold_restart_hydration_e2e().await;
 }
 
 #[cfg(unix)]

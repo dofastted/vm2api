@@ -74,29 +74,19 @@ impl SchedulerEngine {
             &req.origin_pool_id,
             now,
         );
-        let mut wm_max = self.max_reset_watermark(
+        let wm_max = self.max_reset_watermark(
             &slot.session_key,
             &pool.id,
             &slot.node_key,
             req.machine_id.as_deref(),
             now,
         );
-        // A switch hint or a caller-less legacy reset requests sanitation on
-        // acquire only. Neither is a generation floor for commit or restore.
-        if !self.reset_watermarks.is_empty() && !slot.session_key.session_id.is_empty() {
-            for scope in [
-                slot.session_key.switch_scope(),
-                format!("session:{}", slot.session_key.session_id).into(),
-            ] {
-                wm_max = wm_max.max(self.reset_generation_for_scope(&scope, now));
-            }
-        }
         let reset_generation = if prior_info.as_ref().is_some_and(|(_, pg)| *pg > wm_max) {
             0
         } else {
             wm_max
         };
-        let mut sticky_generation =
+        let sticky_generation =
             if prior_node_key.as_ref() == Some(&slot.node_key) && reset_generation == 0 {
                 prior_generation.max(1)
             } else if prior_node_key.is_none() && reset_generation == 0 {
@@ -105,8 +95,6 @@ impl SchedulerEngine {
                 prior_generation.max(reset_generation).saturating_add(1)
             };
 
-        sticky_generation =
-            sticky_generation.max(self.retired_generation(&slot.session_key).saturating_add(1));
         let gate_hold = if dry_run {
             None
         } else {
@@ -153,6 +141,11 @@ impl SchedulerEngine {
             node_type: slot.node_type,
             node_id: slot.node_id.clone(),
             session_key: slot.session_key,
+            unverified_parent: slot.parent_session_key.is_none()
+                && req
+                    .parent_session_id
+                    .as_ref()
+                    .is_some_and(|parent| !parent.is_empty() && *parent != req.session_id),
             raw_session_id: req.raw_session_id.clone(),
             session_id_source: req.session_id_source.clone(),
             ancestors: slot.ancestors,
@@ -184,6 +177,18 @@ impl SchedulerEngine {
         let request_id = lease.request_id.clone();
 
         if !dry_run {
+            // Daily admission and joint queue arbitration can still roll back a raw slot.
+            // Only the winning reservation consumes a former independent idle seat.
+            if lease.parent_session_key.is_some()
+                && !lease.is_ephemeral_probe
+                && let Some(stick) = self
+                    .session_sticks
+                    .get(&lease.session_key)
+                    .filter(|s| s.is_primary)
+            {
+                let serving = stick.stand_in_node.as_ref().unwrap_or(&stick.pinned_node);
+                self.remove_node_held_seat(serving, &lease.session_key);
+            }
             self.leases.insert(lease_id.clone(), lease);
         }
 
@@ -408,11 +413,10 @@ impl SchedulerEngine {
                         stick.advance_activity(now);
                     })
                     .or_insert_with(|| SessionStick {
+                        publisher: Default::default(),
                         is_primary: lease_snapshot.parent_session_key.is_none(),
                         raw_session_id: None,
                         root_session_id: None,
-                        idle_since_ms: Some(0),
-                        held_until_ms: None,
                         pinned_node: lease_snapshot.node_key.clone(),
                         node_type: lease_snapshot.node_type,
                         node_id: lease_snapshot.node_id.clone(),
@@ -426,14 +430,13 @@ impl SchedulerEngine {
                         stand_in_node: None,
                         model_gate_hint: None,
                     });
+                entry.publisher = std::sync::Arc::downgrade(&lease_snapshot.lifecycle);
                 entry.is_primary = lease_snapshot.parent_session_key.is_none();
                 entry.raw_session_id = lease_snapshot.raw_session_id.clone();
                 entry.root_session_id = lease_snapshot
                     .parent_session_key
                     .as_ref()
                     .map(|root| root.session_id.clone());
-                entry.idle_since_ms = Some(0);
-                entry.held_until_ms = None;
                 let prev_stand_in = entry.stand_in_node.clone();
                 if !lease_snapshot.keep_session_pin {
                     if entry.pinned_node != lease_snapshot.node_key {
@@ -454,15 +457,13 @@ impl SchedulerEngine {
                 }
                 // A reset on an empty node after acquire still fences this
                 // in-flight lease, including a preserved home pin.
-                let floor = self
-                    .retired_generation(&s_key)
-                    .max(self.max_reset_watermark(
-                        &s_key,
-                        &pool.id,
-                        &entry.pinned_node,
-                        entry.machine_id.as_deref(),
-                        now,
-                    ));
+                let floor = self.max_reset_watermark(
+                    &s_key,
+                    &pool.id,
+                    &entry.pinned_node,
+                    entry.machine_id.as_deref(),
+                    now,
+                );
                 entry.generation = entry.generation.max(floor.saturating_add(1));
                 entry.stand_in_node = (entry.pinned_node != lease_snapshot.node_key)
                     .then(|| lease_snapshot.node_key.clone());
@@ -490,7 +491,7 @@ impl SchedulerEngine {
                     self.remove_node_codex_recent_session(pinned_node, &s_key);
                 }
                 // A running request already owns the online seat. Only successful release
-                // may start an idle interval, including across a controller restart.
+                // may start an idle interval, from the end of the stream.
                 self.remove_node_held_seat(&lease_snapshot.node_key, &s_key);
                 self.record_latest_session_stick(
                     s_key.model_family,
@@ -959,6 +960,9 @@ impl SchedulerEngine {
                     self.publish_session_link(lease, None, expires);
                 }
             } else if let Some(mut stick) = self.session_sticks.get_mut(&lease.session_key)
+                && stick
+                    .publisher
+                    .ptr_eq(&std::sync::Arc::downgrade(&lease.lifecycle))
                 && stick.root_session_id.as_ref() == Some(&root.session_id)
                 && stick.stand_in_node.as_ref().unwrap_or(&stick.pinned_node) == lease.node_key
             {
@@ -968,6 +972,9 @@ impl SchedulerEngine {
                 self.delta_ring
                     .record_sticky_upsert(stick.to_dto(&lease.session_key));
             }
+            return;
+        }
+        if lease.unverified_parent {
             return;
         }
         if lease.node_type == NodeType::CodexVm
@@ -982,7 +989,10 @@ impl SchedulerEngine {
         }
         // Keep the shard through delta publication, in the same order as delete.
         let stick = self.session_sticks.get_mut(key).filter(|s| {
-            s.is_primary && s.stand_in_node.as_ref().unwrap_or(&s.pinned_node) == lease.node_key
+            s.is_primary
+                && s.publisher
+                    .ptr_eq(&std::sync::Arc::downgrade(&lease.lifecycle))
+                && s.stand_in_node.as_ref().unwrap_or(&s.pinned_node) == lease.node_key
         });
         before_publish();
         let Some(rt) = self.nodes.get(&lease.node_key) else {
@@ -1001,13 +1011,6 @@ impl SchedulerEngine {
                 if st.remove_held_seat(key) {
                     st.sync_fast(&rt.fast);
                 }
-                if let Some(mut stick) = stick
-                    && stick.idle_since_ms != Some(0)
-                {
-                    stick.idle_since_ms = Some(0);
-                    stick.held_until_ms = None;
-                    self.delta_ring.record_sticky_upsert(stick.to_dto(key));
-                }
             }
             return;
         };
@@ -1022,8 +1025,6 @@ impl SchedulerEngine {
         st.upsert_held_seat(key.clone(), true, now, window);
         let seat = &st.held_seats[key];
         let start = seat.last_seen_ms;
-        stick.idle_since_ms = Some(start);
-        stick.held_until_ms = Some(seat.held_until_ms);
         stick.advance_activity(start);
         stick.expires_at_ms = start.saturating_add(pool.session_ttl_seconds.saturating_mul(1000));
         st.record_recent_session(
@@ -1040,7 +1041,7 @@ impl SchedulerEngine {
         let dto = stick.to_dto(key);
         self.record_latest_session_stick(
             dto.model_family,
-            &dto.api_key_id,
+            &key.api_key_id,
             &dto.identity_id,
             &dto.pool_id,
             &dto.node_key,
@@ -1067,9 +1068,6 @@ impl SchedulerEngine {
                 if removed {
                     st.sync_fast(&rt.fast);
                 }
-                drop(st);
-                drop(rt);
-                self.revoke_idle_start(node_key, session_key);
             }
         }
     }
@@ -1080,10 +1078,6 @@ impl SchedulerEngine {
                 if let Some(ts) = failed_probe_at_ms {
                     let mut st = rt.inner.lock();
                     st.last_probe_at_ms = st.last_probe_at_ms.max(ts.max(1));
-                    self.delta_ring.record_probe(
-                        scheduler_proto::AdmissionKey::NodeProbe(lease.node_key.clone()),
-                        st.last_probe_at_ms,
-                    );
                 }
             }
             self.rollback_node_slot_raw(

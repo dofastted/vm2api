@@ -286,14 +286,6 @@ jobs:
 
   rust:
     needs: changes
-    services:
-      seats:
-        image: postgres:18
-        env:
-          POSTGRES_PASSWORD: fake-seat-test
-        ports:
-          - 5432:5432
-        options: --health-cmd pg_isready --health-interval 2s --health-timeout 5s --health-retries 10
     if: ${{ !cancelled() && (needs.changes.outputs.rust_scheduler == 'true' || inputs.full) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -324,7 +316,6 @@ jobs:
           cargo fmt --check
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace --locked
-          TEST_PG_URL=postgresql://postgres:fake-seat-test@127.0.0.1:5432/postgres cargo test --locked -p gateway-bin --test e2e_gateway_integration -- seat_handover::equivalence
           cargo build --locked --bin kin-gateway
           if [ "$FULL" = true ]; then
             cargo build --release --locked --bin kin-scheduler --bin kin-gateway --bin kin-proxy

@@ -3,7 +3,7 @@ use super::{
     format_node_key_for_platform, infer_node_type_from_key, node_type_mask, platform_for_node_type,
 };
 use crate::admission;
-use crate::affinity::{MachineStick, SessionStick};
+use crate::affinity::MachineStick;
 use crate::daily_gate::DailySessionLedger;
 use crate::health;
 use crate::node_state::ModelCooldownEntry;
@@ -585,6 +585,17 @@ impl SchedulerEngine {
         // 7. Match the live release path. A transient 5xx blocks dispatch,
         // but cannot invalidate unrelated parents on a repeated bootstrap.
         let mut evict_nodes: SmallVec<[(NodeKey, UnbindScope); 8]> = SmallVec::new();
+        self.route_hints.retain(|key, row| {
+            snap_ref.get_pool(&key.pool_id).is_some_and(|pool| {
+                !crate::affinity::is_pool_node_hard_unavailable(
+                    &snap_ref,
+                    pool,
+                    &row.node_key,
+                    &self.nodes,
+                    now,
+                )
+            })
+        });
         for entry in self.nodes.iter() {
             let nk = entry.key().clone();
             let node_cfg = snap_ref.get_node(&nk);
@@ -635,120 +646,44 @@ impl SchedulerEngine {
         }
     }
 
-    /// Hydrate persisted sticky bindings, active penalties, and reset watermarks directly from
-    /// DB at gateway startup or under the promotion flock. A standby's complete
-    /// read supersedes its provisional routing state, even for an empty result.
+    /// Load routing hints, penalties and outbound reset watermarks at startup or promotion.
     pub fn hydrate_persisted_state(
         &self,
         active_sticky_bindings: &[StickyBindingDto],
         active_penalties: &[NodePenaltyDto],
         sticky_reset_watermarks: &[StickyResetWatermarkDto],
     ) -> (usize, usize) {
-        self.hydrate_with_retirements(
-            active_sticky_bindings,
-            active_penalties,
-            sticky_reset_watermarks,
-            &[],
-        )
-    }
-
-    pub fn hydrate_with_retirements(
-        &self,
-        active_sticky_bindings: &[StickyBindingDto],
-        active_penalties: &[NodePenaltyDto],
-        sticky_reset_watermarks: &[StickyResetWatermarkDto],
-        retirements: &[(ScopedSessionKey, u64)],
-    ) -> (usize, usize) {
-        self.hydrate_with_admission(
-            active_sticky_bindings,
-            active_penalties,
-            sticky_reset_watermarks,
-            retirements,
-            &[],
-        )
-    }
-
-    pub fn hydrate_with_admission(
-        &self,
-        active_sticky_bindings: &[StickyBindingDto],
-        active_penalties: &[NodePenaltyDto],
-        sticky_reset_watermarks: &[StickyResetWatermarkDto],
-        retirements: &[(ScopedSessionKey, u64)],
-        admission: &[scheduler_proto::AdmissionDelta],
-    ) -> (usize, usize) {
-        let _topology = self.topology_overlay.lock();
-        if self.role() == scheduler_proto::Role::Standby {
-            self.session_sticks.clear();
-            self.retired_sessions.clear();
-            self.session_links.clear();
-            self.pool_last_probe_at_ms.clear();
-            self.session_latest_stick.clear();
-            self.machine_sticks.clear();
-            self.reset_watermarks.clear();
-            for node in self.nodes.iter() {
-                let mut state = node.inner.lock();
-                state.last_probe_at_ms = 0;
-                state.held_seats.clear();
-                state.rebuild_held_indexes();
-                state.recent_sessions.clear();
-                state.clear_codex_recent_sessions();
-                state.sync_fast(&node.fast);
-            }
-            // Only corrections computed from this final read may be flushed
-            // with the new writer epoch (e.g. a shorter configured window).
-            self.delta_ring.discard_standby_state();
-        }
         let now = self.now_ms();
-        for (key, generation) in retirements {
-            self.retire_generation(key, *generation);
-        }
-        // Rows may expire between the PG snapshot and publication, while
-        // penalties and credential health are still being loaded.
-        for row in active_sticky_bindings {
-            if row.scope_kind == StickyScopeKind::Session
-                && !row.api_key_id.is_empty()
-                && row.expires_at_ms < now
-            {
-                let key = ScopedSessionKey::for_api_key(
-                    &row.pool_id,
-                    row.model_family,
-                    &row.api_key_id,
-                    &row.identity_id,
-                );
-                self.retire_generation(&key, row.generation.max(1));
-            }
-        }
         self.hydrate_reset_watermarks(sticky_reset_watermarks, now);
-        let (loaded, _) =
-            self.reconcile_session_seats(&self.config.load(), active_sticky_bindings, false, now);
-        let penalties = self.hydrate_penalties(active_penalties, now);
-        for row in admission {
-            use scheduler_proto::AdmissionKey;
-            let timestamp = row
-                .expires_at_ms
-                .saturating_sub(crate::admission::PROBE_ONE_MIN_INTERVAL_MS);
-            match &row.key {
-                AdmissionKey::Session(key) => self.restore_lookup(key, row.link.as_ref(), now),
-                AdmissionKey::PoolProbe(pool) if row.expires_at_ms > now => {
-                    self.pool_last_probe_at_ms.insert(
-                        pool.clone(),
-                        Arc::new(std::sync::atomic::AtomicU64::new(timestamp)),
-                    );
-                }
-                AdmissionKey::NodeProbe(node) if row.expires_at_ms > now => {
-                    self.get_or_ensure_node_state(node)
-                        .inner
-                        .lock()
-                        .last_probe_at_ms = timestamp;
-                }
-                _ => {}
-            }
-        }
-        (loaded, penalties)
+        let loaded = self.load_route_hints(active_sticky_bindings, now);
+        (loaded, self.hydrate_penalties(active_penalties, now))
     }
 
-    // Serialize topology writers through seat reconciliation. A replacement row
-    // must retire its old serving VM before the new ownership becomes visible.
+    // 008 rows have no caller or lease identity. A replay must never publish
+    // parents, seat indexes, recent activity, or overwrite live bindings.
+    fn load_route_hints(&self, bindings: &[StickyBindingDto], now: u64) -> usize {
+        let mut loaded = 0;
+        for row in bindings.iter().filter(|row| row.expires_at_ms > now) {
+            match row.scope_kind {
+                StickyScopeKind::Session => {
+                    let key =
+                        ScopedSessionKey::new(&row.pool_id, row.model_family, &row.identity_id);
+                    self.route_hints.insert(key, row.clone());
+                }
+                StickyScopeKind::Machine => {
+                    let key =
+                        ScopedMachineKey::new(&row.pool_id, row.model_family, &row.identity_id);
+                    self.machine_sticks
+                        .entry(key)
+                        .or_insert_with(|| MachineStick::from_dto(row));
+                }
+            }
+            loaded += 1;
+        }
+        loaded
+    }
+
+    // Serialize topology writers through seat reconciliation.
     fn publish_and_reconcile(
         &self,
         indexed: IndexedSnapshot,
@@ -783,143 +718,8 @@ impl SchedulerEngine {
         now: u64,
     ) -> (usize, SmallVec<[NodeKey; 8]>) {
         let config = self.config.load();
-        let (evict_nodes, mut evict_members) = compute_snapshot_evictions(previous, &config);
-        let mut sticky_loaded = 0usize;
-        // Several scheduling keys can publish the same raw ID. Replay older
-        // snapshots in activity order, including pre-link-table upgrades. A
-        // derived alias wins an otherwise indistinguishable legacy tie.
-        let mut chronological: Vec<_> = bindings.iter().collect();
-        chronological.sort_by_key(|row| {
-            (
-                row.last_seen_ms,
-                row.bound_at_ms,
-                row.generation,
-                row.raw_session_id.is_some(),
-            )
-        });
-        for binding in chronological {
-            if binding.expires_at_ms < now {
-                continue;
-            }
-            // Cold restore can reference a VM that never existed in this process.
-            // Before any topology exists we can only retain routing hints.
-            if !config.raw.nodes.is_empty() || !config.raw.pools.is_empty() {
-                for node in std::iter::once(&binding.node_key).chain(&binding.stand_in_node) {
-                    if !config.is_enabled_member(&binding.pool_id, node) {
-                        let pair = (binding.pool_id.clone(), node.clone());
-                        if !evict_members.contains(&pair) {
-                            evict_members.push(pair);
-                        }
-                    }
-                }
-            }
-            match binding.scope_kind {
-                StickyScopeKind::Session => {
-                    let key = ScopedSessionKey::for_api_key(
-                        &binding.pool_id,
-                        binding.model_family,
-                        &binding.api_key_id,
-                        &binding.identity_id,
-                    );
-                    let mut stick = SessionStick::from_dto(binding);
-                    let serving = binding.stand_in_node.as_ref().unwrap_or(&binding.node_key);
-                    // Hold the same shard as removal while checking the floor. Inserting
-                    // first would compare a replay with itself and resurrect the parent.
-                    let slot = self.session_sticks.entry(key.clone());
-                    if !key.api_key_id.is_empty()
-                        && matches!(slot, dashmap::mapref::entry::Entry::Vacant(_))
-                    {
-                        // Only an exact retirement or seat reset proves this generation
-                        // was removed. Lease fences can also target empty scopes.
-                        let retired = self.retired_generation(&key);
-                        let reset = self.reset_generation_for_scope(&key.reset_scope(), now);
-                        if stick.generation <= retired.max(reset) {
-                            continue;
-                        }
-                    }
-                    let mut current = slot.or_insert_with(|| stick.clone());
-                    // Reject stale replays before touching either VM's indexes.
-                    let order = if key.api_key_id.is_empty() {
-                        std::cmp::Ordering::Equal
-                    } else {
-                        binding.seat_order().cmp(&current.to_dto(&key).seat_order())
-                    };
-                    if order.is_lt() {
-                        continue;
-                    }
-                    let prior = current
-                        .stand_in_node
-                        .as_ref()
-                        .unwrap_or(&current.pinned_node);
-                    if prior != serving {
-                        self.remove_node_recent_session(prior, &key);
-                    }
-                    self.record_latest_session_stick(
-                        binding.model_family,
-                        &key.api_key_id,
-                        &binding.identity_id,
-                        &binding.pool_id,
-                        &binding.node_key,
-                        stick.generation,
-                        stick.last_seen_ms,
-                        stick.expires_at_ms,
-                    );
-                    self.record_node_recent_session(
-                        &binding.node_key,
-                        &key,
-                        binding.machine_id.as_deref(),
-                        stick.last_seen_ms,
-                        stick.expires_at_ms,
-                    );
-                    let start = binding.idle_since_ms.unwrap_or(stick.last_seen_ms);
-                    let end = binding
-                        .held_until_ms
-                        .unwrap_or(stick.expires_at_ms)
-                        .min(stick.expires_at_ms);
-                    let deadline =
-                        bounded_idle_deadline(config.get_pool(&binding.pool_id), true, start, end)
-                            .filter(|until| start > 0 && *until > now);
-                    let trimmed =
-                        binding.held_until_ms.is_some() && deadline != binding.held_until_ms;
-                    if trimmed {
-                        if deadline.is_none() {
-                            stick.idle_since_ms = Some(0);
-                        }
-                        stick.held_until_ms = deadline;
-                    }
-                    // Advance the dirty revision under the binding lock even if
-                    // the incoming row already carries the exact correction. An
-                    // ACK for a previously drained long hold must not erase it.
-                    if trimmed || order.is_gt() {
-                        self.delta_ring.record_sticky_upsert(stick.to_dto(&key));
-                    }
-                    // The machine home can differ from the session's first pin.
-                    // Older writers left stand_in_node empty in that case, but
-                    // successful release still recorded the interval on the pin.
-                    let seat = deadline.filter(|_| {
-                        !key.api_key_id.is_empty()
-                            && binding.is_primary
-                            && config.is_enabled_member(&binding.pool_id, serving)
-                    });
-                    self.restore_node_held_seat(serving, &key, start, seat);
-                    if !key.api_key_id.is_empty() {
-                        self.import_binding_link(&key, &stick);
-                    }
-                    *current = stick;
-                    sticky_loaded += 1;
-                }
-                StickyScopeKind::Machine => {
-                    let key = ScopedMachineKey::new(
-                        &binding.pool_id,
-                        binding.model_family,
-                        &binding.identity_id,
-                    );
-                    self.machine_sticks
-                        .insert(key, MachineStick::from_dto(binding));
-                    sticky_loaded += 1;
-                }
-            }
-        }
+        let (evict_nodes, evict_members) = compute_snapshot_evictions(previous, &config);
+        let sticky_loaded = self.load_route_hints(bindings, now);
 
         for nk in &evict_nodes {
             self.unbind_sticks_matching_with_watermark(
@@ -1077,8 +877,6 @@ impl SchedulerEngine {
         rt: &crate::node_state::NodeRuntimeState,
         now: u64,
     ) {
-        let mut revoked = Vec::new();
-        let mut shortened = Vec::new();
         {
             let mut st = rt.inner.lock();
             let config = self.config.load();
@@ -1097,33 +895,11 @@ impl SchedulerEngine {
                 seat.held_until_ms = deadline;
                 deadline > now
             };
-            st.held_seats.retain(|key, seat| {
-                let previous = seat.held_until_ms;
-                let keep = trim(key, seat, true);
-                if !keep {
-                    revoked.push(key.clone());
-                } else if seat.held_until_ms < previous {
-                    shortened.push((key.clone(), seat.last_seen_ms, seat.held_until_ms));
-                }
-                keep
-            });
+            st.held_seats.retain(|key, seat| trim(key, seat, true));
             st.rebuild_held_indexes();
             st.codex_recent_sessions
                 .retain(|key, seat| trim(key, seat, false));
             st.sync_fast(&rt.fast);
-        }
-        for key in revoked {
-            self.revoke_idle_start(nk, &key);
-        }
-        for (key, start, deadline) in shortened {
-            if let Some(mut stick) = self.session_sticks.get_mut(&key)
-                && stick.idle_since_ms == Some(start)
-                && stick.stand_in_node.as_ref().unwrap_or(&stick.pinned_node) == *nk
-                && stick.held_until_ms.is_none_or(|old| deadline < old)
-            {
-                stick.held_until_ms = Some(deadline);
-                self.delta_ring.record_sticky_upsert(stick.to_dto(&key));
-            }
         }
         self.trim_idle_capacity(nk, now);
     }
@@ -1138,24 +914,19 @@ impl SchedulerEngine {
             return;
         };
         let mut st = rt.inner.lock();
-        let mut evicted = Vec::new();
+        let mut evicted = false;
         while (cap.max_sessions > 0 && st.occupied_seat_count_at(now) > cap.max_sessions)
             || cap
                 .max_primary_sessions
                 .is_some_and(|max| st.occupied_primary_seat_count_at(now) > max)
         {
-            let Some(key) = st.evict_oldest_idle_held_seat(now, true) else {
+            if st.evict_oldest_idle_held_seat(now, true).is_none() {
                 break;
-            };
-            evicted.push(key);
+            }
+            evicted = true;
         }
-        if !evicted.is_empty() {
+        if evicted {
             st.sync_fast(&rt.fast);
-        }
-        drop(st);
-        drop(rt);
-        for key in evicted {
-            self.revoke_idle_start(node, &key);
         }
     }
 

@@ -29,7 +29,7 @@ pub trait SchedulerHooks: Send + Sync {
     /// `notifySchedulerConfigChanged(reason)` (vm-pools routes).
     fn config_changed(&self, reason: &str);
 
-    /// A successful response includes persistence of the engine's exact revocations.
+    /// Clear the live binding and flush its routing update before returning.
     async fn delete_sticky(
         &self,
         query: scheduler_proto::StickyQuery,

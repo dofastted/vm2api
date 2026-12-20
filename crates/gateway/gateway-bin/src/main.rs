@@ -126,13 +126,10 @@ async fn run_gateway(
         }
     }
 
-    // Blue-green leaders need the writer floor before hydration and before the Node
-    // child starts. Standbys need the same schema on promotion. Both runners share
-    // the advisory lock and migration ledger.
-    if cfg.bluegreen_enabled
-        || !route_ownership.needs_node()
-        || route_ownership.any_control_plane_rust()
-    {
+    // 0. PostgreSQL schema migrations when no Node control plane runs them first (Node's
+    //    `database.mjs` applies them on boot). Before any store hydration, background job or
+    //    Node child, so an empty database is fully migrated before anything reads it.
+    if !route_ownership.needs_node() || route_ownership.any_control_plane_rust() {
         run_schema_migrations(&cfg).await?;
     }
 

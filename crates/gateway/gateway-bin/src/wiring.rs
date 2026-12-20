@@ -2878,13 +2878,6 @@ impl WiredGatewayRuntime {
         rust_control_plane: bool,
     ) -> Result<Self, StoreError> {
         let store = Arc::new(GatewayStore::open(&cfg.to_store_config()).await?);
-        // Only an elected blue/green leader can hand off to another writer.
-        // Standalone runtimes support opening before PostgreSQL is reachable.
-        let elected_writer = handover.as_ref().is_some_and(|h| h.bluegreen_enabled())
-            && is_active_leader(&engine, &handover);
-        if elected_writer {
-            store.scheduler_store.begin_seat_writer_term().await?;
-        }
         let spec_registry = Arc::new(SpecRegistry::new(cfg.project_root.clone()));
         global_spec_registry().store_loaded((*spec_registry.current()).clone());
 
@@ -2912,7 +2905,7 @@ impl WiredGatewayRuntime {
 
         // Best-effort startup hydration: always establish authoritative topology & `self.nodes`
         // BEFORE hydrating the 5 persisted scheduler tables (including `credential_health_states`)
-        // so credential locks, held seats, and daily reset timezones apply immediately on restart.
+        // so credential locks, routing hints, and daily reset timezones apply immediately on restart.
         let _ = refresh_price_catalog_from_db(&store.scheduler_store, &price_catalog).await;
         let _ = refresh_cluster_direct_links_from_db(&store.scheduler_store, &direct_dialer).await;
         let rust_topology_controller: Option<RustTopologyController> = if rust_topology_owner {
@@ -2946,11 +2939,6 @@ impl WiredGatewayRuntime {
         if let Err(e) =
             hydrate_scheduler_state_from_store(&engine, &store.scheduler_store, "startup").await
         {
-            // An elected writer must have its predecessor's generation floors
-            // before it can accept bootstrap traffic or publish new bindings.
-            if elected_writer {
-                return Err(e);
-            }
             warn!(error = %e, "best-effort startup scheduler state hydration failed");
         }
         if !rust_topology_owner {

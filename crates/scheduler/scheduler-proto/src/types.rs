@@ -483,24 +483,6 @@ pub struct ScopedSessionKey {
 }
 
 impl ScopedSessionKey {
-    /// Use the same five components as the PG binding key. JSON preserves
-    /// arbitrary delimiters in pool, caller and session identifiers.
-    pub fn reset_scope(&self) -> CompactString {
-        let key = serde_json::json!([
-            "session",
-            self.pool_id,
-            self.model_family,
-            self.session_id,
-            self.api_key_id
-        ]);
-        format!("seat:{key}").into()
-    }
-
-    /// Acquire-only switch hint, never a revocation of the persisted seat.
-    pub fn switch_scope(&self) -> CompactString {
-        format!("switch:{}", self.reset_scope()).into()
-    }
-
     pub fn new(
         pool_id: impl AsRef<str>,
         model_family: ModelFamily,

@@ -516,7 +516,7 @@ async fn sync_delete(
     )
     .await?;
     tx.execute(
-        "WITH legacy AS (DELETE FROM scheduler_sticky_bindings WHERE pool_id = $1) DELETE FROM scheduler_seat_bindings WHERE pool_id = $1",
+        "DELETE FROM scheduler_sticky_bindings WHERE pool_id = $1",
         &[&id],
     )
     .await?;

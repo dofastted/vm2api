@@ -2,6 +2,17 @@ use gateway_store::{PgPool, build_pg_pool, hmac_sha256_hex, resolve_api_key_hash
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+// Startup loads sticky routes and credential health together. The minimal PG
+// fixtures need the same penalty columns as the deployed scheduler schema.
+pub(crate) const SCHEDULER_HEALTH_SCHEMA: &str = concat!(
+    include_str!("../../../../../../migrations/034_credential_health_states.sql"),
+    include_str!("../../../../../../migrations/043_codex_slot_revision.sql"),
+    include_str!("../../../../../../migrations/046_codex_grant.sql"),
+    include_str!("../../../../../../migrations/047_codex_penalty_grant.sql"),
+    include_str!("../../../../../../migrations/048_codex_health_grant.sql"),
+    include_str!("../../../../../../migrations/055_codex_drain_order.sql"),
+);
+
 fn test_pg_url() -> Option<String> {
     ["TEST_PG_URL", "VM2API_TEST_PG_URL"].iter().find_map(|k| {
         std::env::var(k)
@@ -408,24 +419,7 @@ pub(crate) async fn seed_e2e_pg(pool: &PgPool, raw_api_key: &str, upstream_base_
         )
         .await
         .expect("seed pg e2e schema");
-    client
-        .batch_execute(concat!(
-            include_str!("../../../../../../migrations/013_codex_slot_runtime.sql"),
-            include_str!("../../../../../../migrations/034_credential_health_states.sql"),
-            include_str!("../../../../../../migrations/043_codex_slot_revision.sql"),
-            include_str!("../../../../../../migrations/046_codex_grant.sql"),
-            include_str!("../../../../../../migrations/047_codex_penalty_grant.sql"),
-            include_str!("../../../../../../migrations/048_codex_health_grant.sql"),
-            include_str!("../../../../../../migrations/050_scheduler_session_seats.sql"),
-            include_str!("../../../../../../migrations/051_scheduler_sticky_callers.sql"),
-            include_str!("../../../../../../migrations/052_scheduler_stand_in.sql"),
-            include_str!("../../../../../../migrations/053_scheduler_seat_retirement.sql"),
-            include_str!("../../../../../../migrations/054_scheduler_seat_generations.sql"),
-            include_str!("../../../../../../migrations/055_codex_drain_order.sql"),
-            include_str!("../../../../../../migrations/056_scheduler_admission.sql"),
-        ))
-        .await
-        .unwrap();
+    client.batch_execute(SCHEDULER_HEALTH_SCHEMA).await.unwrap();
     client
         .execute(
             "INSERT INTO api_keys (id, name, key, key_hash, status, max_concurrency, group_id) VALUES ($1, 'e2e', $2, $3, 'active', 4, 1)",

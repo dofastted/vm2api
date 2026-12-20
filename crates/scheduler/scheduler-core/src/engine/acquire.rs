@@ -212,11 +212,12 @@ impl SchedulerEngine {
                 && stick.is_primary
                 && stick.expires_at_ms > now
                 && self.nodes.get(serving).is_some_and(|node| {
-                    node.inner
-                        .lock()
-                        .held_seats
-                        .get(&root)
-                        .is_some_and(|seat| seat.is_primary && seat.held_until_ms > now)
+                    let st = node.inner.lock();
+                    !st.active_session_parents.contains_key(&root)
+                        && st
+                            .held_seats
+                            .get(&root)
+                            .is_some_and(|seat| seat.is_primary && seat.held_until_ms > now)
                 })
         });
         retained.then_some((root, path))
@@ -2069,7 +2070,7 @@ impl SchedulerEngine {
                     .iter()
                     .filter(|c| !spill_exclude.contains(&c.node_key))
                     .collect();
-                let ranked = tier_rank::rank_candidates_with_context(
+                let mut ranked = tier_rank::rank_candidates_with_context(
                     cur_pool,
                     &eligible,
                     &self.swrr_states,
@@ -2077,6 +2078,23 @@ impl SchedulerEngine {
                     &occupancy,
                     Some(&mut explain),
                 );
+
+                // An unscoped 008 hint can only break ties among eligible peers.
+                // It cannot select a pool, create a wait, or bypass a reservation.
+                let hint = if cur_pool.session_sticky_enabled
+                    && own_stick.is_none()
+                    && parent_key.is_none()
+                    && machine_home_node_key.is_none()
+                {
+                    let key =
+                        ScopedSessionKey::new(&cur_pool.id, req.model_family, &req.session_id);
+                    self.route_hints
+                        .get(&key)
+                        .filter(|row| row.expires_at_ms > now)
+                        .map(|row| row.node_key.clone())
+                } else {
+                    None
+                };
 
                 // Tier-preserving two-pass reservation:
                 // Within each contiguous `(restricted_band, member_role, effective_weight_tier)` group
@@ -2101,6 +2119,13 @@ impl SchedulerEngine {
                             break;
                         }
                         tier_end += 1;
+                    }
+                    if let Some(node) = &hint
+                        && let Some(pos) = ranked[tier_start..tier_end]
+                            .iter()
+                            .position(|c| c.node_key == *node && !c.is_probe_one)
+                    {
+                        ranked[tier_start..=tier_start + pos].rotate_right(1);
                     }
                     let tier_slice = &ranked[tier_start..tier_end];
                     tier_start = tier_end;

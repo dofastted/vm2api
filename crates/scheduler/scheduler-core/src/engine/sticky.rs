@@ -15,26 +15,6 @@ use scheduler_proto::{
 use std::collections::BTreeMap;
 
 impl SchedulerEngine {
-    // Call after releasing the node lock. A concurrent successful turn may already
-    // have replaced the victim, so check both the serving VM and current seat.
-    pub(super) fn revoke_idle_start(&self, node: &NodeKey, key: &ScopedSessionKey) {
-        let Some(mut stick) = self.session_sticks.get_mut(key) else {
-            return;
-        };
-        if stick.stand_in_node.as_ref().unwrap_or(&stick.pinned_node) != node
-            || stick.idle_since_ms == Some(0)
-            || self
-                .nodes
-                .get(node)
-                .is_some_and(|rt| rt.inner.lock().held_seats.contains_key(key))
-        {
-            return;
-        }
-        stick.idle_since_ms = Some(0);
-        stick.held_until_ms = None;
-        self.delta_ring.record_sticky_upsert(stick.to_dto(key));
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) fn record_latest_session_stick(
         &self,
@@ -81,25 +61,6 @@ impl SchedulerEngine {
         if let Some(rt) = self.nodes.get(node_key) {
             let mut st = rt.inner.lock();
             st.record_recent_session(key, machine_id, last_seen_ms, expires_at_ms, &rt.fast);
-        }
-    }
-
-    pub(super) fn restore_node_held_seat(
-        &self,
-        node_key: &NodeKey,
-        session_key: &ScopedSessionKey,
-        start: u64,
-        deadline: Option<u64>,
-    ) {
-        if let Some(rt) = self.nodes.get(node_key) {
-            let mut st = rt.inner.lock();
-            // Live completions merge concurrent turns by maximum. A persisted
-            // correction replaces that interval, including a complete revocation.
-            st.remove_held_seat(session_key);
-            if let Some(end) = deadline {
-                st.upsert_held_seat(session_key.clone(), true, start, end - start);
-            }
-            st.sync_fast(&rt.fast);
         }
     }
 
@@ -190,6 +151,9 @@ impl SchedulerEngine {
         now: u64,
     ) {
         let mut bumped: BTreeMap<CompactString, StickyResetWatermarkDto> = BTreeMap::new();
+        self.route_hints.retain(|key, hint| {
+            hint.node_key != *node_key || pool_filter.is_some_and(|p| *p != key.pool_id)
+        });
         // 1. Clear stand-in references to `node_key` without disturbing healthy home pins.
         self.clear_unbound_links(&StickyQuery {
             pool_id: pool_filter.cloned(),
@@ -217,8 +181,6 @@ impl SchedulerEngine {
                     entry.advance_activity(now);
                     entry.stand_in_node = None;
                     entry.stood_in = false;
-                    entry.idle_since_ms = Some(0);
-                    entry.held_until_ms = None;
                     self.remove_node_recent_session(node_key, &k);
                     self.delta_ring.record_sticky_upsert(entry.to_dto(&k));
                 }
@@ -242,7 +204,8 @@ impl SchedulerEngine {
                 self.remove_session_binding(&k, false, |v| v.pinned_node == *node_key)
             {
                 if record_watermark && !removed_k.session_id.is_empty() {
-                    let scope_key = removed_k.reset_scope();
+                    let scope_key =
+                        CompactString::from(format!("session:{}", removed_k.session_id));
                     self.bump_reset_watermark(
                         &scope_key,
                         removed_v.generation.max(1),
@@ -277,8 +240,6 @@ impl SchedulerEngine {
                 .is_some()
             {
                 self.delta_ring.record_sticky_delete(StickyDeleteKeyDto {
-                    generation: 0,
-                    api_key_id: CompactString::default(),
                     scope_kind: StickyScopeKind::Machine,
                     pool_id: k.pool_id,
                     model_family: k.model_family,
@@ -290,7 +251,7 @@ impl SchedulerEngine {
 
     /// Only the pin removed under the session shard can be revoked. A fault on
     /// a different VM (or a concurrent repin) still requires switch sanitation
-    /// on the next acquire, without fencing the surviving pin during restore.
+    /// on the switching attempt, without fencing a surviving pin.
     pub(super) fn release_l1_for_switch(
         &self,
         s_key: &ScopedSessionKey,
@@ -298,15 +259,13 @@ impl SchedulerEngine {
         prior_generation: u64,
         now: u64,
     ) {
-        let removed = self.remove_session_binding(s_key, false, |v| v.pinned_node == *node_key);
-        if s_key.session_id.is_empty() {
+        let Some((_, stick)) = self.remove_session_binding(s_key, false, |v| {
+            v.pinned_node == *node_key && v.generation <= prior_generation.max(1)
+        }) else {
             return;
-        }
-        let (scope, generation) = match removed {
-            Some((key, stick)) => (key.reset_scope(), stick.generation),
-            None => (s_key.switch_scope(), prior_generation.max(1)),
         };
-        self.bump_reset_watermark(&scope, generation, now, &mut BTreeMap::new());
+        let scope = CompactString::from(format!("session:{}", s_key.session_id));
+        self.bump_reset_watermark(&scope, stick.generation, now, &mut BTreeMap::new());
         self.prune_reset_watermarks(now);
     }
 
@@ -329,9 +288,6 @@ impl SchedulerEngine {
         self.session_sticks.remove_if(key, |key, stick| {
             if !matches(stick) {
                 return false;
-            }
-            if !key.api_key_id.is_empty() {
-                self.retire_generation(key, stick.generation);
             }
             // A different, derived session may now own this ID as its alias.
             self.clear_link(key, |link| {
@@ -361,8 +317,6 @@ impl SchedulerEngine {
                 self.remove_node_recent_session(sn, key);
             }
             self.delta_ring.record_sticky_delete(StickyDeleteKeyDto {
-                generation: stick.generation,
-                api_key_id: key.api_key_id.clone(),
                 scope_kind: StickyScopeKind::Session,
                 pool_id: key.pool_id.clone(),
                 model_family: key.model_family,
@@ -372,23 +326,12 @@ impl SchedulerEngine {
         })
     }
 
-    pub(super) fn retire_generation(&self, key: &ScopedSessionKey, generation: u64) {
-        self.retired_sessions
-            .entry(key.clone())
-            .and_modify(|floor| *floor = (*floor).max(generation))
-            .or_insert(generation);
-    }
-
-    pub(super) fn retired_generation(&self, key: &ScopedSessionKey) -> u64 {
-        self.retired_sessions.get(key).map_or(0, |floor| *floor)
-    }
-
     /// L2 device stickiness survives a slot switch (§12-3).
     pub(super) fn unbind_lease_sticks_on_fault(&self, lease: &ActiveLease, now: u64) {
         self.release_l1_for_switch(
             &lease.session_key,
             &lease.node_key,
-            lease.prior_generation,
+            lease.target_generation,
             now,
         );
     }
@@ -522,7 +465,9 @@ impl SchedulerEngine {
         }
         let mut wm_max = self.reset_generation_for_scope("all", now);
         if !s_key.session_id.is_empty() {
-            wm_max = wm_max.max(self.reset_generation_for_scope(&s_key.reset_scope(), now));
+            wm_max = wm_max.max(
+                self.reset_generation_for_scope(&format!("session:{}", s_key.session_id), now),
+            );
         }
         if let Some(mid) = machine_id.filter(|m| !m.is_empty()) {
             wm_max = wm_max.max(self.reset_generation_for_scope(&format!("machine:{mid}"), now));
@@ -568,7 +513,7 @@ impl SchedulerEngine {
                 ..Default::default()
             });
         // A repeated fault for the same generation must not reset its replacement.
-        if scope_key.starts_with("seat:") || scope_key.starts_with("switch:") {
+        if scope_key.starts_with("session:") {
             current.reset_generation = current.reset_generation.max(min_removed_gen);
         } else {
             current.reset_generation = current
@@ -644,6 +589,24 @@ impl SchedulerEngine {
             }
         }
 
+        if want_session && out.len() < limit {
+            for row in self.route_hints.iter() {
+                if out.len() >= limit {
+                    break;
+                }
+                if row.expires_at_ms > now
+                    && Self::matches_hint(q, &row)
+                    && !out.iter().any(|live| {
+                        live.pool_id == row.pool_id
+                            && live.model_family == row.model_family
+                            && live.identity_id == row.identity_id
+                    })
+                {
+                    out.push(row.value().clone());
+                }
+            }
+        }
+
         if want_machine {
             for entry in self.machine_sticks.iter() {
                 if out.len() >= limit {
@@ -678,6 +641,16 @@ impl SchedulerEngine {
             bindings: out,
             total,
         }
+    }
+
+    fn matches_hint(q: &StickyQuery, row: &StickyBindingDto) -> bool {
+        q.pool_id.as_ref().is_none_or(|p| *p == row.pool_id)
+            && q.model_family.is_none_or(|mf| mf == row.model_family)
+            && q.session_id.as_ref().is_none_or(|s| *s == row.identity_id)
+            && q.machine_id
+                .as_ref()
+                .is_none_or(|m| row.machine_id.as_ref() == Some(m))
+            && q.matches_binding(&row.identity_id, row.node_type, &row.node_id, &row.node_key)
     }
 
     /// `DELETE /internal/v1/sticky`
@@ -716,6 +689,19 @@ impl SchedulerEngine {
 
         if want_session {
             self.clear_unbound_links(q);
+            self.route_hints.retain(|_, row| {
+                if !Self::matches_hint(q, row) {
+                    return true;
+                }
+                deleted += 1;
+                self.delta_ring.record_sticky_delete(StickyDeleteKeyDto {
+                    scope_kind: StickyScopeKind::Session,
+                    pool_id: row.pool_id.clone(),
+                    model_family: row.model_family,
+                    identity_id: row.identity_id.clone(),
+                });
+                false
+            });
             let keys: Vec<ScopedSessionKey> = self
                 .session_sticks
                 .iter()
@@ -742,7 +728,8 @@ impl SchedulerEngine {
                     deleted += 1;
                     max_removed_gen = max_removed_gen.max(removed_v.generation);
                     if record_reset && !removed_k.session_id.is_empty() {
-                        let scope_key = removed_k.reset_scope();
+                        let scope_key =
+                            CompactString::from(format!("session:{}", removed_k.session_id));
                         self.bump_reset_watermark(
                             &scope_key,
                             removed_v.generation,
@@ -774,26 +761,19 @@ impl SchedulerEngine {
             }
 
             if record_reset && !exact_only {
-                if let Some(sid) = q.session_id.as_deref() {
-                    // A quiet delete followed by an explicit reset can still
-                    // identify its retired keys. Never infer a VM or device.
-                    if deleted == 0 && q.node_key.is_none() && q.machine_id.is_none() {
-                        for retired in self.retired_sessions.iter() {
-                            let key = retired.key();
-                            if key.session_id == sid
-                                && q.pool_id.as_ref().is_none_or(|p| *p == key.pool_id)
-                                && q.model_family.is_none_or(|m| m == key.model_family)
-                            {
-                                self.bump_reset_watermark(
-                                    &key.reset_scope(),
-                                    *retired,
-                                    now,
-                                    &mut bumped,
-                                );
-                            }
-                        }
-                    }
-                } else if q.model_family.is_none() {
+                if let Some(sid) = &q.session_id
+                    && q.pool_id.is_none()
+                    && q.node_key.is_none()
+                    && q.machine_id.is_none()
+                    && q.model_family.is_none()
+                {
+                    self.bump_reset_watermark(
+                        &format!("session:{sid}").into(),
+                        max_removed_gen.max(1),
+                        now,
+                        &mut bumped,
+                    );
+                } else if q.session_id.is_none() && q.model_family.is_none() {
                     // A broad reset also fences in-flight leases on an empty target.
                     // Intersections are covered only by the exact pins removed above.
                     let scope = match (&q.pool_id, &q.node_key, &q.machine_id) {
@@ -831,8 +811,6 @@ impl SchedulerEngine {
                 if self.machine_sticks.remove(&k).is_some() {
                     deleted += 1;
                     self.delta_ring.record_sticky_delete(StickyDeleteKeyDto {
-                        generation: 0,
-                        api_key_id: CompactString::default(),
                         scope_kind: StickyScopeKind::Machine,
                         pool_id: k.pool_id,
                         model_family: k.model_family,

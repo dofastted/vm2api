@@ -61,19 +61,14 @@ impl SchedulerEngine {
         let slot = self
             .pool_last_probe_at_ms
             .entry(pool_id.clone())
-            .or_insert_with(|| Arc::new(AtomicU64::new(0)));
+            .or_insert_with(|| Arc::new(AtomicU64::new(0)))
+            .clone();
         slot.fetch_max(ts.max(1), Ordering::AcqRel);
-        self.delta_ring.record_probe(
-            scheduler_proto::AdmissionKey::PoolProbe(pool_id.clone()),
-            slot.load(Ordering::Acquire),
-        );
     }
 
     pub(super) fn clear_pool_probe_timestamp(&self, pool_id: &PoolId) {
-        if let Some(slot) = self.pool_last_probe_at_ms.get_mut(pool_id) {
+        if let Some(slot) = self.pool_last_probe_at_ms.get(pool_id) {
             slot.store(0, Ordering::Release);
-            self.delta_ring
-                .record_probe(scheduler_proto::AdmissionKey::PoolProbe(pool_id.clone()), 0);
         }
     }
 
@@ -240,7 +235,6 @@ impl SchedulerEngine {
             .unwrap_or(node.sub_weight)
             .clamp(1, 1000);
 
-        let mut evicted = Vec::new();
         let (lease_id, daily_check_info) = {
             let mut st = rt.inner.lock();
 
@@ -391,11 +385,17 @@ impl SchedulerEngine {
                 }
                 let root = parent_key.as_ref().unwrap_or(session_key);
                 let already_active = st.has_online_root(root);
+                let merging_idle = parent_key.is_some()
+                    && st.can_be_idle(session_key)
+                    && st
+                        .held_seats
+                        .get(session_key)
+                        .is_some_and(|h| h.held_until_ms > now);
                 if cap.max_sessions > 0 {
                     if !already_active && st.online_root_count() >= cap.max_sessions {
                         return None;
                     }
-                    let has_own_seat = st.has_seat_for(root, now);
+                    let has_own_seat = merging_idle || st.has_seat_for(root, now);
                     if !has_own_seat && st.occupied_seat_count_at(now) >= cap.max_sessions {
                         if !allow_lru_evict || !st.has_evictable_idle_held_seat(now, false) {
                             return None;
@@ -409,7 +409,8 @@ impl SchedulerEngine {
                     if !already_active && st.online_root_count() >= max_primary {
                         return None;
                     }
-                    let has_own_primary = already_active
+                    let has_own_primary = merging_idle
+                        || already_active
                         || st
                             .held_seats
                             .get(root)
@@ -441,13 +442,13 @@ impl SchedulerEngine {
                 if !dry_run && need_evict_primary {
                     if let Some(max_primary) = cap.max_primary_sessions {
                         while st.occupied_primary_seat_count_at(now) >= max_primary {
-                            evicted.push(st.evict_oldest_idle_held_seat(now, true)?);
+                            st.evict_oldest_idle_held_seat(now, true)?;
                         }
                     }
                 }
                 if !dry_run && need_evict_any && cap.max_sessions > 0 {
                     while st.occupied_seat_count_at(now) >= cap.max_sessions {
-                        evicted.push(st.evict_oldest_idle_held_seat(now, false)?);
+                        st.evict_oldest_idle_held_seat(now, false)?;
                     }
                 }
             }
@@ -496,6 +497,9 @@ impl SchedulerEngine {
                             .insert(session_key.clone(), pk.clone())
                             .is_none()
                         {
+                            // Hide the old independent seat with the child reservation. Keep
+                            // its original expiry until daily admission and handoff succeed.
+                            st.set_idle(session_key, false);
                             *st.active_subagents.entry(pk.clone()).or_insert(0) += 1;
                         }
                     } else {
@@ -511,9 +515,6 @@ impl SchedulerEngine {
             };
             (lease_id, (daily_limit, node_daily_used))
         }; // `NodeMutable` lock released!
-        for key in evicted {
-            self.revoke_idle_start(&node.node_key, &key);
-        }
 
         // Disarm the raw CAS guard now that `st` and `rt.fast` are in lockstep;
         // if daily ledger fails below, we roll back BOTH `st` and `rt.fast` cleanly.
@@ -650,6 +651,9 @@ impl SchedulerEngine {
                     st.active_sessions.remove(session_key);
                     st.active_session_machines.remove(session_key);
                     if let Some(pk) = st.active_session_parents.remove(session_key) {
+                        if st.can_be_idle(session_key) {
+                            st.set_idle(session_key, true);
+                        }
                         if let Some(count) = st.active_subagents.get_mut(&pk) {
                             *count -= 1;
                             if *count == 0 {

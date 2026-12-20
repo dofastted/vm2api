@@ -4,7 +4,5 @@ pub(super) mod dataplane_and_waves;
 pub(super) mod fixtures;
 mod image_keys;
 pub(super) mod p2_gates_and_actions;
-#[cfg(unix)]
-mod seat_handover;
 pub(super) mod unified_deadlines_and_limits;
 pub(super) mod ws_and_realtime;

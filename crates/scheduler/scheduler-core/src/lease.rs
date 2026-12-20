@@ -51,8 +51,10 @@ pub struct ActiveLease {
     pub node_id: CompactString,
     /// `(resolved_pool_id, model_family, session_id)` used for `active_sessions` & `session_sticks`.
     pub session_key: ScopedSessionKey,
-    /// Origin of `session_key.session_id` (e.g. `explicit`, `derived_multi_turn`, `generated_random`).
+    /// A declared but unverified child occupies a root only while online.
+    pub(crate) unverified_parent: bool,
     pub raw_session_id: Option<CompactString>,
+    /// Origin of `session_key.session_id` (e.g. `explicit`, `derived_multi_turn`, `generated_random`).
     pub session_id_source: Option<CompactString>,
     /// Optional parent session key `(resolved_pool_id, model_family, parent_session_id)`.
     pub parent_session_key: Option<ScopedSessionKey>,

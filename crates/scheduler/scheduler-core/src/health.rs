@@ -981,12 +981,6 @@ pub fn apply_failure(
                 }
             }
             ErrorClass::Overloaded529 => {
-                // Short cooldowns also gate VM seat probes after promotion.
-                // Other providers keep their long-cooldown persistence policy.
-                let persist_threshold = match lease.node_type {
-                    NodeType::ClaudeVm | NodeType::CodexVm => 0,
-                    _ => LONG_COOLDOWN_PERSIST_THRESHOLD_MS,
-                };
                 let deterministic_overload = failure
                     .quota_headers
                     .as_ref()
@@ -1052,7 +1046,7 @@ pub fn apply_failure(
                     }
                     emit_cooldown_detail =
                         Some(format!("node dur_ms={dur_ms} reason=overloaded_529"));
-                    if dur_ms > persist_threshold {
+                    if dur_ms > LONG_COOLDOWN_PERSIST_THRESHOLD_MS {
                         pre_snap.persisted_node_penalty = true;
                         penalty_to_persist = Some(NodePenaltyDto {
                             codex_grant: lease.codex_grant.clone(),
@@ -1111,7 +1105,7 @@ pub fn apply_failure(
                         }
                     }
                     emit_cooldown_detail = Some(format!("model={scope} dur_ms={dur_ms}"));
-                    if dur_ms > persist_threshold {
+                    if dur_ms > LONG_COOLDOWN_PERSIST_THRESHOLD_MS {
                         pre_snap.persisted_model_penalty = true;
                         penalty_to_persist = Some(NodePenaltyDto {
                             codex_grant: lease.codex_grant.clone(),
@@ -1935,10 +1929,6 @@ pub fn record_healthy_recovery(
         }
         if is_probe_one {
             st.last_probe_at_ms = 0;
-            delta_ring.record_probe(
-                scheduler_proto::AdmissionKey::NodeProbe(node_key.clone()),
-                0,
-            );
         }
         // A committed stream may still end in 403. Preserve the ladder until
         // the turn actually succeeds, including on the first turn after expiry.
@@ -2095,12 +2085,6 @@ pub fn unrest_node(
                     st.consecutive_failures = 0;
                     st.anti_avalanche_soft_sinks = 0;
                     st.probe_in_flight = false;
-                    if st.last_probe_at_ms != 0 {
-                        delta_ring.record_probe(
-                            scheduler_proto::AdmissionKey::NodeProbe(node_key.clone()),
-                            0,
-                        );
-                    }
                     st.last_probe_at_ms = 0;
                     for (m, _) in st.model_cooldowns.drain() {
                         cleared_cooldowns += 1;
@@ -2154,6 +2138,7 @@ mod tests {
         let node_key = CompactString::const_new("claude_vm:n1");
         let lease = ActiveLease {
             lifecycle: Default::default(),
+            unverified_parent: false,
             codex_grant: Default::default(),
             image_scope: None,
             lease_id: CompactString::const_new("lease_1"),
@@ -2284,6 +2269,7 @@ mod tests {
     fn codex_account_model_unsupported_400_cools_only_that_model() {
         let mk_lease = |node_key: &CompactString, node_type: NodeType| ActiveLease {
             lifecycle: Default::default(),
+            unverified_parent: false,
             codex_grant: Default::default(),
             image_scope: None,
             lease_id: CompactString::const_new("lease_1"),
@@ -2513,6 +2499,7 @@ mod tests {
     fn poison_tracker_requires_distinct_exit_id_when_present_and_preserves_none_behavior() {
         let make_lease = |node_id: &str, req_id: &str| ActiveLease {
             lifecycle: Default::default(),
+            unverified_parent: false,
             codex_grant: Default::default(),
             image_scope: None,
             lease_id: CompactString::from(format!("ls_{node_id}_{req_id}")),
@@ -2733,6 +2720,7 @@ mod tests {
 
         let make_gemini_lease = |id: &str, nk: &NodeKey| ActiveLease {
             lifecycle: Default::default(),
+            unverified_parent: false,
             codex_grant: Default::default(),
             image_scope: None,
             lease_id: CompactString::from(format!("l_{id}")),
@@ -2874,6 +2862,7 @@ mod tests {
         let node_key = CompactString::const_new("gemini_env:g_step");
         let mut lease = ActiveLease {
             lifecycle: Default::default(),
+            unverified_parent: false,
             codex_grant: Default::default(),
             image_scope: None,
             lease_id: CompactString::const_new("lease_step"),
@@ -3045,6 +3034,7 @@ mod tests {
         let node_key = CompactString::const_new("api_endpoint:anth-097");
         let lease = ActiveLease {
             lifecycle: Default::default(),
+            unverified_parent: false,
             codex_grant: Default::default(),
             image_scope: None,
             lease_id: CompactString::const_new("lease_api_429"),

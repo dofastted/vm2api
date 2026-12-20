@@ -209,6 +209,13 @@ enum UnbindScope {
     SessionAndDevice,
 }
 
+struct LinkOwner {
+    node_key: NodeKey,
+    node_type: NodeType,
+    node_id: CompactString,
+    machine_id: Option<CompactString>,
+}
+
 #[derive(Clone)]
 struct SessionLink {
     path: Arc<crate::lease::SessionAncestor>,
@@ -216,7 +223,7 @@ struct SessionLink {
     expires_at_ms: u64,
     // Only a link-only publication needs its own reset filters. Sticky
     // publications use the binding's filters under its existing shard lock.
-    unbound: Option<Arc<scheduler_proto::SessionLinkDto>>,
+    unbound: Option<Arc<LinkOwner>>,
     // A long stream can renew only the publication it still owns. A weak
     // handle lets the reaper distinguish expiry from explicit revocation.
     publisher: std::sync::Weak<Mutex<crate::lease::SessionPublication>>,
@@ -240,10 +247,9 @@ pub struct SchedulerEngine {
     // Parent identity is independent of routing affinity. Both raw and derived
     // names resolve to a scoped root, which must still be online or held.
     session_links: DashMap<ScopedSessionKey, SessionLink>,
+    // Legacy session bindings lack caller identity. Keep them out of every L1 lookup.
+    route_hints: DashMap<ScopedSessionKey, scheduler_proto::StickyBindingDto>,
     session_sticks: DashMap<ScopedSessionKey, SessionStick>,
-    // Removed pins have no routing authority. Keep their generation independently
-    // of the dirty ring and the lifetime of the business reset watermark.
-    retired_sessions: DashMap<ScopedSessionKey, u64>,
     /// O(1) secondary index `(model_family, api_key_id, session_id) -> latest stick`,
     /// eliminating full-table `session_sticks` scans in `resolve_prior_session_stick`
     /// and `resolve_parent_node_key`.
@@ -304,8 +310,8 @@ impl SchedulerEngine {
             session_gates: Arc::new(SessionGateTable::new()),
             nodes: DashMap::new(),
             session_links: DashMap::new(),
+            route_hints: DashMap::new(),
             session_sticks: DashMap::new(),
-            retired_sessions: DashMap::new(),
             session_latest_stick: DashMap::new(),
             machine_sticks: DashMap::new(),
             reset_watermarks: DashMap::new(),
@@ -558,6 +564,7 @@ impl SchedulerEngine {
         }
 
         self.idempotency.retain(|_, v| now <= v.expires_at_ms);
+        self.route_hints.retain(|_, row| now < row.expires_at_ms);
         self.session_links
             .retain(|_, link| now < link.expires_at_ms || link.publisher.strong_count() > 0);
         self.poison_tracker.retain(|_, v| now <= v.expires_at_ms);

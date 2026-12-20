@@ -498,13 +498,6 @@ pub(crate) async fn subagent_follows_parent_vm_and_respects_max_subagents_limit(
             ..Default::default()
         },
         active_sticky_bindings: vec![StickyBindingDto {
-            stand_in_node: None,
-            is_primary: true,
-            raw_session_id: None,
-            root_session_id: None,
-            idle_since_ms: None,
-            held_until_ms: None,
-            api_key_id: "k1".into(),
             scope_kind: StickyScopeKind::Session,
             pool_id: CompactString::const_new("pool_1"),
             model_family: ModelFamily::Claude,
@@ -526,6 +519,19 @@ pub(crate) async fn subagent_follows_parent_vm_and_respects_max_subagents_limit(
         daily_session_creations: vec![],
         ..Default::default()
     });
+
+    // A legacy routing row cannot establish parentage. Start the parent on vm1.
+    let mut parent = base_req(
+        "root",
+        "pool_1",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "parent-uuid",
+        None,
+    );
+    parent.exclude_nodes.push("claude_vm:vm2".into());
+    let root = eng.acquire(parent).await.unwrap();
+    assert_eq!(root.selected_node.node_key, "claude_vm:vm1");
 
     // Subagent 1 follows parent on vm1 (even though vm2 has higher tier 9!)
     let mut sub1 = base_req(
@@ -557,6 +563,7 @@ pub(crate) async fn subagent_follows_parent_vm_and_respects_max_subagents_limit(
     let r2 = eng.acquire(sub2).await.unwrap();
     assert_eq!(r2.selected_node.node_key, "claude_vm:vm2");
 
+    release_ok(&eng, &root.lease_id);
     release_ok(&eng, &r1.lease_id);
     release_ok(&eng, &r2.lease_id);
 }

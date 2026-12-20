@@ -4,7 +4,7 @@
 //! `#persistDrainBatch` / `saveResetWatermarks*`), `src/lib/db/repos/scheduler-pools-repo.mjs`,
 //! `src/lib/db/repos/settings-repo.mjs`, and `src/lib/db/repos/cluster-nodes-repo.mjs`:
 //! - PostgreSQL 18 (`UNNEST` inside a transaction).
-//! - Persists `scheduler_seat_bindings` (17 cols), `scheduler_node_penalties` (7 cols), and
+//! - Persists `scheduler_sticky_bindings` (13 cols), `scheduler_node_penalties` (7 cols), and
 //!   `settings['scheduler_sticky_reset_watermarks']` (7d TTL, max 4096 entries).
 //! - Reads `settings['model_price_overrides']` & `settings['price_catalog_modelsdev']` for
 //!   3-layer `PriceCatalog` hot-reload, and `cluster_node_direct_links` for `ClusterDirectDialer`.
@@ -27,7 +27,7 @@ use scheduler_proto::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, Ordering};
 
 pub const PERMANENT_PENALTY_THRESHOLD_MS: u64 = 8_000_000_000_000_000;
 pub const RESET_WATERMARKS_SETTING_KEY: &str = "scheduler_sticky_reset_watermarks";
@@ -173,13 +173,11 @@ pub enum ProxyIdLookup {
 }
 
 /// Terminal dispositions for one committed drain. Rejections retire stale
-/// grants and stale seat turns. Duplicates and unmatched deletes are no-ops.
+/// grants, while duplicates and unmatched deletes require no further work.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DrainOutcome {
     pub written: usize,
     pub rejected: usize,
-    /// Seat conflicts must retain their ring markers. Quota coalescing is terminal.
-    pub rejected_seats: usize,
     pub no_op: usize,
 }
 
@@ -187,8 +185,6 @@ pub struct DrainOutcome {
 /// reset watermarks, pricing settings, and cluster direct-link targets.
 pub struct SchedulerPersistenceStore {
     db: StoreDatabase,
-    writer_epoch: tokio::sync::Mutex<Option<i64>>,
-    retired: AtomicBool,
     codex_epoch: AtomicI64,
 }
 
@@ -196,8 +192,6 @@ impl SchedulerPersistenceStore {
     pub fn new(db: StoreDatabase) -> Self {
         Self {
             db,
-            writer_epoch: tokio::sync::Mutex::new(None),
-            retired: AtomicBool::new(false),
             codex_epoch: AtomicI64::new(0),
         }
     }
@@ -243,138 +237,7 @@ impl SchedulerPersistenceStore {
         &self.db
     }
 
-    /// Called by the elected leader under the handover lock, before hydration.
-    /// Advancing the floor waits for accepted writes and fences even a leader
-    /// that has yet to produce its first batch. Standby reads never call this.
-    pub async fn begin_seat_writer_term(&self) -> Result<(), StoreError> {
-        let mut client = self
-            .db
-            .pool()
-            .get()
-            .await
-            .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
-        // A failed hydration may have released the flock. Every new election
-        // must acquire a fresh epoch, even if this standby tried once before.
-        let mut writer = self.writer_epoch.lock().await;
-        let tx = client
-            .transaction()
-            .await
-            .map_err(|e| StoreError::Database(e.to_string()))?;
-        let epoch: i64 = tx.query_one(
-            "UPDATE scheduler_seat_writer_floor SET writer_epoch = nextval('scheduler_seat_writer_epoch')
-             WHERE singleton RETURNING writer_epoch", &[]
-        ).await.map_err(|e| StoreError::Database(e.to_string()))?.get(0);
-        // A separate statement sees the revisions of writers we just waited for.
-        tx.execute(
-            "DELETE FROM scheduler_seat_revisions WHERE writer_epoch < $1",
-            &[&epoch],
-        )
-        .await
-        .map_err(|e| StoreError::Database(e.to_string()))?;
-        tx.commit()
-            .await
-            .map_err(|e| StoreError::Database(e.to_string()))?;
-        *writer = Some(epoch);
-        Ok(())
-    }
-
-    pub fn retire_seat_writer(&self) {
-        self.retired.store(true, Ordering::Release);
-    }
-
-    pub async fn load_retired_sessions(
-        &self,
-        now_ms: u64,
-    ) -> Result<Vec<(scheduler_proto::ScopedSessionKey, u64)>, StoreError> {
-        let client = self
-            .db
-            .pool()
-            .get()
-            .await
-            .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
-        let rows = match client
-            .query(
-                "SELECT pool_id, model_family, identity_id, api_key_id, f.generation
-                 FROM scheduler_seat_generations f
-                 LEFT JOIN scheduler_seat_bindings b USING (scope_kind,pool_id,model_family,identity_id,api_key_id)
-                 WHERE f.retired OR b.generation IS NULL OR b.generation < f.generation
-                 UNION ALL
-                 SELECT pool_id, model_family, identity_id, api_key_id, GREATEST(generation, 1)
-                 FROM scheduler_seat_bindings
-                 WHERE scope_kind='session' AND api_key_id<>'' AND expires_at_ms <= $1",
-                &[&(now_ms as i64)],
-            )
-            .await
-        {
-            Ok(rows) => rows,
-            Err(e) if is_pg_missing_table(&e) => {
-                // Quota-only and pre-050 stores have no scoped seats. A partial
-                // seat migration, however, cannot safely restore bindings.
-                let legacy: bool = client
-                    .query_one(
-                        "SELECT to_regclass('scheduler_seat_bindings') IS NULL
-                            AND to_regclass('scheduler_seat_generations') IS NULL",
-                        &[],
-                    )
-                    .await
-                    .map_err(|e| StoreError::Database(e.to_string()))?
-                    .get(0);
-                if legacy {
-                    return Ok(Vec::new());
-                }
-                return Err(StoreError::Database(
-                    "incomplete scheduler seat generation schema".into(),
-                ));
-            }
-            Err(e) => return Err(StoreError::Database(e.to_string())),
-        };
-        rows.into_iter()
-            .map(|row| {
-                let family = parse_model_family(row.get(1)).ok_or_else(|| {
-                    StoreError::Database("invalid retired session model family".into())
-                })?;
-                let key = scheduler_proto::ScopedSessionKey::for_api_key(
-                    row.get::<_, &str>(0),
-                    family,
-                    row.get(3),
-                    row.get::<_, &str>(2),
-                );
-                Ok((key, row.get::<_, i64>(4) as u64))
-            })
-            .collect()
-    }
-
-    pub async fn load_admission_state(
-        &self,
-        now_ms: u64,
-    ) -> Result<Vec<scheduler_proto::AdmissionDelta>, StoreError> {
-        let client = self
-            .db
-            .pool()
-            .get()
-            .await
-            .map_err(|e| StoreError::Database(e.to_string()))?;
-        let rows = match client
-            .query(
-                "SELECT payload::text FROM scheduler_admission_state WHERE expires_at_ms > $1",
-                &[&(now_ms as i64)],
-            )
-            .await
-        {
-            Ok(rows) => rows,
-            // Existing deployments can still reconstruct scoped sticky links.
-            Err(e) if is_pg_missing_table(&e) => return Ok(Vec::new()),
-            Err(e) => return Err(StoreError::Database(e.to_string())),
-        };
-        rows.iter()
-            .map(|row| {
-                serde_json::from_str(row.get(0))
-                    .map_err(|_| StoreError::Database("invalid scheduler admission record".into()))
-            })
-            .collect()
-    }
-
-    /// Load all unexpired `scheduler_seat_bindings` rows (gracefully empty if table is absent).
+    /// Load all unexpired `scheduler_sticky_bindings` rows (gracefully empty if table is absent).
     pub async fn load_active_sticky_bindings(
         &self,
         now_ms: u64,
@@ -389,8 +252,8 @@ impl SchedulerPersistenceStore {
                 let rows = match client
                     .query(
                         "SELECT scope_kind, pool_id, model_family, identity_id, node_type, node_id,
-                                machine_id, stood_in, bound_at_ms, last_seen_ms, expires_at_ms, hits, generation, is_primary, idle_since_ms, api_key_id, stand_in_node, held_until_ms, raw_session_id, root_session_id
-                         FROM scheduler_binding_hints
+                                machine_id, stood_in, bound_at_ms, last_seen_ms, expires_at_ms, hits, generation
+                         FROM scheduler_sticky_bindings
                          WHERE expires_at_ms > $1
                          ORDER BY scope_kind, pool_id, model_family, identity_id",
                         &[&now_i64],
@@ -430,13 +293,6 @@ impl SchedulerPersistenceStore {
                         expires_at_ms,
                         hits,
                         generation,
-                        r.get(13),
-                        r.get(14),
-                        r.get(15),
-                        r.get(16),
-                        r.get(17),
-                        r.get(18),
-                        r.get(19),
                     ) {
                         out.push(dto);
                     }
@@ -778,7 +634,7 @@ impl SchedulerPersistenceStore {
         }
     }
 
-    /// Persist a `DrainResponse` batch (`sticky_upserts`, `sticky_deletes`, `admission`, `penalty_upserts`,
+    /// Persist a `DrainResponse` batch (`sticky_upserts`, `sticky_deletes`, `penalty_upserts`,
     /// `penalty_deletes`, `sticky_reset_watermarks`, `daily_session_creations`,
     /// `credential_health_upserts`, `credential_health_deletes`) atomically to PostgreSQL 18.
     pub async fn persist_drain_batch(&self, batch: &DrainResponse) -> Result<usize, StoreError> {
@@ -789,19 +645,7 @@ impl SchedulerPersistenceStore {
         &self,
         batch: &DrainResponse,
     ) -> Result<DrainOutcome, StoreError> {
-        self.persist_drain_outcome_at(batch, current_time_ms())
-            .await
-    }
-
-    /// Expiry, cooldowns and reset windows must use the same clock as the
-    /// engine publishing the batch and its subsequent hydration.
-    pub async fn persist_drain_outcome_at(
-        &self,
-        batch: &DrainResponse,
-        now_ms: u64,
-    ) -> Result<DrainOutcome, StoreError> {
         let total = batch.sticky_upserts.len()
-            + batch.admission.len()
             + batch.sticky_deletes.len()
             + batch.penalty_upserts.len()
             + batch.penalty_deletes.len()
@@ -816,29 +660,24 @@ impl SchedulerPersistenceStore {
         let mut written = 0_u64;
         let mut rejected = 0;
 
-        // Deduplicate before UNNEST (SQLSTATE 21000) using the same order as the ring.
+        // Deduplicate by primary key (last-write-wins) to prevent PG SQLSTATE 21000 on UNNEST.
         let mut sticky_map: HashMap<
-            (StickyScopeKind, String, ModelFamily, String, String),
+            (StickyScopeKind, String, ModelFamily, String),
             StickyBindingDto,
         > = HashMap::with_capacity(batch.sticky_upserts.len());
         for s in &batch.sticky_upserts {
-            let key = (
-                s.scope_kind,
-                s.pool_id.to_string(),
-                s.model_family,
-                s.identity_id.to_string(),
-                s.api_key_id.to_string(),
+            sticky_map.insert(
+                (
+                    s.scope_kind,
+                    s.pool_id.to_string(),
+                    s.model_family,
+                    s.identity_id.to_string(),
+                ),
+                s.clone(),
             );
-            if !sticky_map
-                .get(&key)
-                .is_some_and(|old| s.is_older_seat_than(old))
-            {
-                sticky_map.insert(key, s.clone());
-            }
         }
-        let mut sticky_upserts: Vec<StickyBindingDto> = sticky_map.into_values().collect();
-        let mut sticky_deletes = batch.sticky_deletes.clone();
-        let mut admission: Vec<_> = batch.admission.iter().collect();
+        let sticky_upserts: Vec<StickyBindingDto> = sticky_map.into_values().collect();
+        let sticky_deletes = batch.sticky_deletes.clone();
 
         let mut penalty_upserts = batch.penalty_upserts.clone();
         for p in &mut penalty_upserts {
@@ -881,6 +720,7 @@ impl SchedulerPersistenceStore {
         let daily_creations: Vec<DailySessionCreationDto> = daily_map.into_values().collect();
         let mut health_upserts = batch.credential_health_upserts.clone();
         let mut health_deletes = batch.credential_health_deletes.clone();
+        let now_ms = current_time_ms();
         let now_iso = ms_to_iso(now_ms);
 
         match &self.db {
@@ -893,110 +733,6 @@ impl SchedulerPersistenceStore {
                     .transaction()
                     .await
                     .map_err(|e| StoreError::Database(e.to_string()))?;
-
-                // A ring assigns batch IDs under its drain lock, before any concurrent SQL.
-                // Gateways already hold a term. Standalone store users without a
-                // role coordinator can still open their first term on demand.
-                if let Some(id) = batch.batch_id.filter(|_| {
-                    !sticky_upserts.is_empty()
-                        || !sticky_deletes.is_empty()
-                        || !admission.is_empty()
-                }) {
-                    let mut writer = self.writer_epoch.lock().await;
-                    let epoch = match *writer {
-                        Some(epoch) => epoch,
-                        None if self.retired.load(Ordering::Acquire) => {
-                            return Err(StoreError::Database(
-                                "scheduler seat writer retired".into(),
-                            ));
-                        }
-                        None => {
-                            let epoch = tx
-                                .query_one("SELECT nextval('scheduler_seat_writer_epoch')", &[])
-                                .await
-                                .map_err(|e| StoreError::Database(e.to_string()))?
-                                .get(0);
-                            *writer = Some(epoch);
-                            epoch
-                        }
-                    };
-                    drop(writer);
-                    let keys: Vec<_> = sticky_upserts
-                        .iter()
-                        .map(|s| {
-                            serde_json::json!([
-                                s.scope_kind,
-                                s.pool_id,
-                                s.model_family,
-                                s.identity_id,
-                                s.api_key_id
-                            ])
-                        })
-                        .chain(sticky_deletes.iter().map(|d| {
-                            serde_json::json!([
-                                d.scope_kind,
-                                d.pool_id,
-                                d.model_family,
-                                d.identity_id,
-                                d.api_key_id
-                            ])
-                        }))
-                        .chain(
-                            admission
-                                .iter()
-                                .map(|a| serde_json::json!(["admission", a.key])),
-                        )
-                        .collect();
-                    // A delete fences even an absent binding. For upserts only lock the
-                    // revision here (batch zero precedes all ring batches). Advance it
-                    // from RETURNING below, so a rejected turn cannot fence a valid one.
-                    let accepted = tx.query(
-                        "WITH input AS (SELECT * FROM jsonb_array_elements($1::text::jsonb) WITH ORDINALITY),
-                         accepted AS (
-                         INSERT INTO scheduler_seat_revisions AS r (binding_key,writer_epoch,batch_id)
-                         SELECT value,$2::bigint,CASE WHEN max(ordinality) > $4::bigint THEN $3::bigint ELSE 0 END
-                         FROM input GROUP BY value ORDER BY value
-                         ON CONFLICT (binding_key) DO UPDATE SET writer_epoch=$2,
-                            batch_id=CASE WHEN EXCLUDED.batch_id=0 THEN r.batch_id ELSE EXCLUDED.batch_id END
-                         WHERE (r.writer_epoch,r.batch_id) < ($2,$3)
-                         RETURNING binding_key)
-                         SELECT ordinality FROM input JOIN accepted ON binding_key=value",
-                        &[&Value::Array(keys).to_string(),&epoch,&(id as i64),&(sticky_upserts.len() as i64)]
-                    ).await.map_err(|e| StoreError::Database(e.to_string()))?;
-                    let accepted: HashSet<i64> = accepted.iter().map(|row| row.get(0)).collect();
-                    let mut index = 0;
-                    let mut keep = || {
-                        index += 1;
-                        accepted.contains(&index)
-                    };
-                    sticky_upserts.retain(|_| keep());
-                    sticky_deletes.retain(|_| keep());
-                    admission.retain(|_| keep());
-                }
-
-                if !admission.is_empty() {
-                    let payload = serde_json::to_string(&admission).map_err(|_| {
-                        StoreError::Database("cannot encode scheduler admission records".into())
-                    })?;
-                    // Keep a suppression marker until the last superseded alias
-                    // expires, even if the winner has a shorter configured TTL.
-                    written += tx.execute(
-                        "INSERT INTO scheduler_admission_state AS s(lookup_key,payload,expires_at_ms)
-                         SELECT value->'key', value, (value->>'expires_at_ms')::bigint
-                         FROM jsonb_array_elements($1::text::jsonb) ORDER BY value->'key'
-                         ON CONFLICT(lookup_key) DO UPDATE SET payload=EXCLUDED.payload,
-                         expires_at_ms=CASE WHEN EXCLUDED.lookup_key ? 'session'
-                            THEN GREATEST(s.expires_at_ms,EXCLUDED.expires_at_ms)
-                            ELSE EXCLUDED.expires_at_ms END",
-                        &[&payload],
-                    ).await.map_err(|e| StoreError::Database(e.to_string()))?;
-                    tx.execute(
-                        "DELETE FROM scheduler_admission_state WHERE expires_at_ms <= $1",
-                        &[&(now_ms as i64)],
-                    )
-                    .await
-                    .map_err(|e| StoreError::Database(e.to_string()))?;
-                }
 
                 if !sticky_upserts.is_empty() {
                     let scope_kinds: Vec<String> = sticky_upserts
@@ -1027,34 +763,9 @@ impl SchedulerPersistenceStore {
                         .iter()
                         .map(|s| s.machine_id.as_ref().map(|m| m.to_string()))
                         .collect();
-                    let aliases: Vec<_> = sticky_upserts
-                        .iter()
-                        .map(|s| s.raw_session_id.as_deref())
-                        .collect();
-                    let roots: Vec<_> = sticky_upserts
-                        .iter()
-                        .map(|s| s.root_session_id.as_deref())
-                        .collect();
-                    let deadlines: Vec<_> = sticky_upserts
-                        .iter()
-                        .map(|s| s.held_until_ms.map(|ms| ms as i64))
-                        .collect();
-                    let roles: Vec<bool> = sticky_upserts.iter().map(|s| s.is_primary).collect();
-                    let idle_since: Vec<Option<i64>> = sticky_upserts
-                        .iter()
-                        .map(|s| s.idle_since_ms.map(|v| v as i64))
-                        .collect();
-                    let key_ids: Vec<&str> = sticky_upserts
-                        .iter()
-                        .map(|s| s.api_key_id.as_str())
-                        .collect();
                     let stood_ins: Vec<i32> = sticky_upserts
                         .iter()
                         .map(|s| i32::from(s.stood_in))
-                        .collect();
-                    let stand_ins: Vec<_> = sticky_upserts
-                        .iter()
-                        .map(|s| s.stand_in_node.as_deref())
                         .collect();
                     let bound_at: Vec<i64> = sticky_upserts
                         .iter()
@@ -1069,77 +780,30 @@ impl SchedulerPersistenceStore {
                         .map(|s| s.expires_at_ms as i64)
                         .collect();
                     let hits: Vec<i64> = sticky_upserts.iter().map(|s| s.hits as i64).collect();
-                    let generations: Vec<i64> =
-                        sticky_upserts.iter().map(|s| s.generation as i64).collect();
+                    let generations: Vec<i64> = sticky_upserts
+                        .iter()
+                        .map(|s| s.generation.max(1) as i64)
+                        .collect();
 
-                    // A later batch can still contain an earlier turn. Mirror
-                    // StickyBindingDto::seat_order, including bytewise VM order.
-                    // Only a revision-fenced legacy pair (key-only delete then
-                    // unversioned upsert) may allocate a generation here. Missing
-                    // generations cannot bypass a versioned retirement.
-                    let counts = tx.query_one(
-                        "WITH applied AS (INSERT INTO scheduler_seat_bindings AS old (
+                    written += tx.execute(
+                        "INSERT INTO scheduler_sticky_bindings (
                             scope_kind, pool_id, model_family, identity_id, node_type, node_id, machine_id,
-                            stood_in, bound_at_ms, last_seen_ms, expires_at_ms, hits, generation, is_primary, idle_since_ms, api_key_id, stand_in_node, held_until_ms, raw_session_id, root_session_id
+                            stood_in, bound_at_ms, last_seen_ms, expires_at_ms, hits, generation
                          )
-                         SELECT i.scope_kind,i.pool_id,i.model_family,i.identity_id,i.node_type,i.node_id,i.machine_id,
-                            i.stood_in,i.bound_at_ms,i.last_seen_ms,i.expires_at_ms,i.hits,
-                            CASE WHEN i.generation=0 AND f.legacy_delete AND $21::bigint IS NOT NULL THEN f.generation+1
-                                 ELSE GREATEST(i.generation,1) END,
-                            i.is_primary,i.idle_since_ms,i.api_key_id,i.stand_in_node,i.held_until_ms,i.raw_session_id,i.root_session_id
-                         FROM UNNEST(
+                         SELECT * FROM UNNEST(
                             $1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[],
-                            $8::integer[], $9::bigint[], $10::bigint[], $11::bigint[], $12::bigint[], $13::bigint[],
-                            $14::boolean[], $15::bigint[], $16::text[], $17::text[], $18::bigint[], $19::text[], $20::text[]
-                         ) AS i(scope_kind,pool_id,model_family,identity_id,node_type,node_id,machine_id,
-                                stood_in,bound_at_ms,last_seen_ms,expires_at_ms,hits,generation,is_primary,
-                                idle_since_ms,api_key_id,stand_in_node,held_until_ms,raw_session_id,root_session_id)
-                         LEFT JOIN scheduler_seat_generations f USING (scope_kind,pool_id,model_family,identity_id,api_key_id)
-                         WHERE f.generation IS NULL OR i.generation > f.generation
-                            OR (i.generation=0 AND f.legacy_delete AND $21::bigint IS NOT NULL)
-                            OR (GREATEST(i.generation,1)=f.generation AND NOT f.retired AND EXISTS (
-                                SELECT 1 FROM scheduler_seat_bindings b
-                                WHERE (b.scope_kind,b.pool_id,b.model_family,b.identity_id,b.api_key_id)=
-                                      (i.scope_kind,i.pool_id,i.model_family,i.identity_id,i.api_key_id)))
-                         ON CONFLICT (scope_kind, pool_id, model_family, identity_id, api_key_id) DO UPDATE SET
+                            $8::integer[], $9::bigint[], $10::bigint[], $11::bigint[], $12::bigint[], $13::bigint[]
+                         )
+                         ON CONFLICT (scope_kind, pool_id, model_family, identity_id) DO UPDATE SET
                             node_type = EXCLUDED.node_type,
                             node_id = EXCLUDED.node_id,
-                            machine_id = CASE WHEN EXCLUDED.scope_kind = 'session' AND EXCLUDED.api_key_id <> ''
-                                THEN EXCLUDED.machine_id ELSE COALESCE(EXCLUDED.machine_id, old.machine_id) END,
-                            is_primary = EXCLUDED.is_primary,
-                            idle_since_ms = EXCLUDED.idle_since_ms,
-                            held_until_ms = EXCLUDED.held_until_ms,
-                            raw_session_id = EXCLUDED.raw_session_id,
-                            root_session_id = EXCLUDED.root_session_id,
+                            machine_id = COALESCE(EXCLUDED.machine_id, scheduler_sticky_bindings.machine_id),
                             stood_in = EXCLUDED.stood_in,
-                            stand_in_node = EXCLUDED.stand_in_node,
                             bound_at_ms = EXCLUDED.bound_at_ms,
                             last_seen_ms = EXCLUDED.last_seen_ms,
                             expires_at_ms = EXCLUDED.expires_at_ms,
                             hits = EXCLUDED.hits,
-                            generation = EXCLUDED.generation
-                         WHERE EXCLUDED.scope_kind <> 'session' OR EXCLUDED.api_key_id = '' OR
-                            (EXCLUDED.generation, EXCLUDED.last_seen_ms,
-                             COALESCE(EXCLUDED.stand_in_node, EXCLUDED.node_type || ':' || EXCLUDED.node_id) COLLATE \"C\",
-                             CASE WHEN EXCLUDED.idle_since_ms = 0 THEN 0 ELSE -LEAST(EXCLUDED.held_until_ms, EXCLUDED.expires_at_ms) END)
-                            >=
-                            (GREATEST(old.generation, 1), old.last_seen_ms,
-                             COALESCE(old.stand_in_node, old.node_type || ':' || old.node_id) COLLATE \"C\",
-                             CASE WHEN old.idle_since_ms = 0 THEN 0 ELSE -LEAST(old.held_until_ms, old.expires_at_ms) END)
-                         RETURNING scope_kind,pool_id,model_family,identity_id,api_key_id,generation,
-                            jsonb_build_array(scope_kind,pool_id,model_family,identity_id,api_key_id) AS key),
-                         issued AS (
-                            INSERT INTO scheduler_seat_generations AS f
-                            SELECT scope_kind,pool_id,model_family,identity_id,api_key_id,generation,FALSE,FALSE
-                            FROM applied WHERE scope_kind='session' AND api_key_id<>''
-                            ON CONFLICT (scope_kind,pool_id,model_family,identity_id,api_key_id) DO UPDATE
-                            SET generation=EXCLUDED.generation,retired=FALSE,legacy_delete=FALSE WHERE EXCLUDED.generation > f.generation
-                         ),
-                         settled AS (
-                            UPDATE scheduler_seat_revisions AS r SET batch_id=$21::bigint
-                            FROM applied WHERE $21::bigint IS NOT NULL AND r.binding_key=applied.key
-                            RETURNING r.binding_key
-                         ) SELECT (SELECT count(*) FROM applied), (SELECT count(*) FROM settled)",
+                            generation = EXCLUDED.generation",
                         &[
                             &scope_kinds,
                             &pool_ids,
@@ -1154,24 +818,12 @@ impl SchedulerPersistenceStore {
                             &expires_at,
                             &hits,
                             &generations,
-                            &roles, &idle_since, &key_ids, &stand_ins, &deadlines, &aliases, &roots,
-                            &batch.batch_id.map(|id| id as i64),
                         ],
                     )
                     .await
                     .map_err(|e| StoreError::Database(e.to_string()))?;
-                    let applied: i64 = counts.get(0);
-                    let settled: i64 = counts.get(1);
-                    if batch.batch_id.is_some() && applied != settled {
-                        return Err(StoreError::Database(
-                            "scheduler seat revision count differs from applied rows".into(),
-                        ));
-                    }
-                    written += applied as u64;
-                    rejected += sticky_upserts.len() - applied as usize;
                 }
 
-                let rejected_seats = rejected;
                 if !sticky_deletes.is_empty() {
                     let scope_kinds: Vec<String> = sticky_deletes
                         .iter()
@@ -1189,61 +841,19 @@ impl SchedulerPersistenceStore {
                         .iter()
                         .map(|d| d.identity_id.to_string())
                         .collect();
-                    let key_ids: Vec<_> = sticky_deletes
-                        .iter()
-                        .map(|d| d.api_key_id.as_str())
-                        .collect();
-                    let generations: Vec<i64> =
-                        sticky_deletes.iter().map(|d| d.generation as i64).collect();
-                    // A delete may have coalesced the only upsert of this generation.
-                    // Keep its floor even if there is no physical row to remove.
-                    let counts = tx
-                        .query_one(
-                            "WITH input AS (
-                                SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::bigint[])
-                                AS d(scope_kind,pool_id,model_family,identity_id,api_key_id,generation)
-                            ), accepted AS (
-                                SELECT scope_kind,pool_id,model_family,identity_id,api_key_id,
-                                       GREATEST(d.generation,t.generation,f.generation,1) AS generation,
-                                       d.generation=0 AND NOT COALESCE(f.retired,FALSE) AS legacy_delete
-                                FROM input d
-                                LEFT JOIN scheduler_seat_bindings t USING (scope_kind,pool_id,model_family,identity_id,api_key_id)
-                                LEFT JOIN scheduler_seat_generations f USING (scope_kind,pool_id,model_family,identity_id,api_key_id)
-                                WHERE d.generation=0 OR d.generation >= GREATEST(t.generation,f.generation,1)
-                            ), retired AS (
-                                INSERT INTO scheduler_seat_generations AS f
-                                SELECT scope_kind,pool_id,model_family,identity_id,api_key_id,generation,TRUE,legacy_delete
-                                FROM accepted WHERE scope_kind='session' AND api_key_id<>''
-                                ON CONFLICT (scope_kind,pool_id,model_family,identity_id,api_key_id) DO UPDATE
-                                SET generation=EXCLUDED.generation,retired=TRUE,legacy_delete=EXCLUDED.legacy_delete
-                                WHERE EXCLUDED.generation >= f.generation
-                            ), legacy AS (
-                                DELETE FROM scheduler_sticky_bindings AS t USING accepted d
-                                WHERE d.api_key_id='' AND (t.scope_kind,t.pool_id,t.model_family,t.identity_id)=
-                                      (d.scope_kind,d.pool_id,d.model_family,d.identity_id)
-                                RETURNING d.scope_kind,d.pool_id,d.model_family,d.identity_id,d.api_key_id
-                            ), removed AS (
-                                DELETE FROM scheduler_seat_bindings AS t USING accepted d
-                                WHERE (t.scope_kind,t.pool_id,t.model_family,t.identity_id,t.api_key_id)=
-                                      (d.scope_kind,d.pool_id,d.model_family,d.identity_id,d.api_key_id)
-                                RETURNING d.scope_kind,d.pool_id,d.model_family,d.identity_id,d.api_key_id
-                            ) SELECT (SELECT count(*) FROM accepted),
-                                (SELECT count(*) FROM (SELECT * FROM legacy UNION SELECT * FROM removed) AS keys)",
-                            &[
-                                &scope_kinds,
-                                &pool_ids,
-                                &model_families,
-                                &identity_ids,
-                                &key_ids,
-                                &generations,
-                            ],
+                    written += tx
+                        .execute(
+                            "DELETE FROM scheduler_sticky_bindings AS t
+                         USING UNNEST($1::text[], $2::text[], $3::text[], $4::text[])
+                           AS d(scope_kind, pool_id, model_family, identity_id)
+                         WHERE t.scope_kind = d.scope_kind
+                           AND t.pool_id = d.pool_id
+                           AND t.model_family = d.model_family
+                           AND t.identity_id = d.identity_id",
+                            &[&scope_kinds, &pool_ids, &model_families, &identity_ids],
                         )
                         .await
                         .map_err(|e| StoreError::Database(e.to_string()))?;
-                    if counts.get::<_, i64>(0) as usize != sticky_deletes.len() {
-                        return Err(StoreError::Database("stale scheduler seat deletion".into()));
-                    }
-                    written += counts.get::<_, i64>(1) as u64;
                 }
 
                 // Keep all identities until the slot lock is held. A stale key in one
@@ -1752,7 +1362,6 @@ impl SchedulerPersistenceStore {
                 Ok(DrainOutcome {
                     written,
                     rejected,
-                    rejected_seats,
                     no_op,
                 })
             }
@@ -2368,6 +1977,7 @@ impl SchedulerPersistenceStore {
                 slot_switch_enqueue_buffer_ms:
                     scheduler_proto::default_slot_switch_enqueue_buffer_ms(),
                 sticky_max_waiting: scheduler_proto::default_sticky_max_waiting(),
+                sticky_wait_timeout_ms: scheduler_proto::default_sticky_wait_timeout_ms(),
                 sticky_escape_enabled: scheduler_proto::default_sticky_escape_enabled(),
                 sticky_escape_ttft_ms: scheduler_proto::default_sticky_escape_ttft_ms(),
                 sticky_escape_error_rate: scheduler_proto::default_sticky_escape_error_rate(),
@@ -2413,14 +2023,34 @@ impl SchedulerPersistenceStore {
         let virtual_pools = vm2_schedcfg::pools::VirtualCfg::from_routing(&routing_snap.raw)
             .virtual_pools(vec![], vec![], vec![], vec![]);
         for value in virtual_pools {
-            let mut vp: PoolConfig = serde_json::from_value(value)
+            let settings: PoolConfig = serde_json::from_value(value)
                 .map_err(|e| StoreError::Database(format!("invalid virtual pool settings: {e}")))?;
-            vp.members = match vp.provider_scope {
+            let members = match settings.provider_scope {
                 ProviderScope::Anthropic => claude_members.clone(),
                 ProviderScope::Openai => codex_members.clone(),
                 ProviderScope::Google => gemini_members.clone(),
                 ProviderScope::Api => api_members.clone(),
                 ProviderScope::Mixed => all_members.clone(),
+            };
+            // PG warm-up has its own queue policy. Only share the seat settings.
+            let vp = PoolConfig {
+                id: settings.id,
+                slug: settings.slug,
+                name: settings.name,
+                enabled: true,
+                exclusive_members: false,
+                provider_scope: settings.provider_scope,
+                main_pool: MainPoolKind::from_provider_scope(settings.provider_scope),
+                sort_order: 10_000,
+                intra_tier_strategy: settings.intra_tier_strategy,
+                session_overflow_policy: SessionOverflowPolicy::SpillImmediately,
+                unbound_idle_first_window_seconds: settings.unbound_idle_first_window_seconds,
+                system_prompt_mode: settings.system_prompt_mode,
+                machine_sticky_enabled: settings.provider_scope != ProviderScope::Google,
+                session_sticky_enabled: settings.session_sticky_enabled,
+                session_ttl_seconds: settings.session_ttl_seconds,
+                members,
+                ..Default::default()
             };
             if !pools_by_id.contains(vp.id.as_str()) {
                 pools_by_id.insert(vp.id.to_string());
@@ -2836,25 +2466,11 @@ fn decode_sticky_row(
     expires_at_ms: i64,
     hits: i64,
     generation: i64,
-    is_primary: bool,
-    idle_since_ms: Option<i64>,
-    api_key_id: String,
-    stand_in_node: Option<String>,
-    held_until_ms: Option<i64>,
-    raw_session_id: Option<String>,
-    root_session_id: Option<String>,
 ) -> Option<StickyBindingDto> {
     let scope = parse_sticky_scope(scope_kind)?;
     let family = parse_model_family(model_family)?;
     let nt = parse_node_type(node_type)?;
     Some(StickyBindingDto {
-        stand_in_node: stand_in_node.map(Into::into),
-        is_primary,
-        raw_session_id: raw_session_id.map(Into::into),
-        root_session_id: root_session_id.map(Into::into),
-        held_until_ms: held_until_ms.map(|v| v.max(0) as u64),
-        idle_since_ms: idle_since_ms.map(|v| v.max(0) as u64),
-        api_key_id: api_key_id.into(),
         scope_kind: scope,
         pool_id: CompactString::from(pool_id),
         model_family: family,
@@ -2910,12 +2526,11 @@ fn parse_and_filter_watermarks(raw: Option<&Value>, now_ms: u64) -> Vec<StickyRe
         let Some(obj) = item.as_object() else {
             continue;
         };
-        // This parser also runs during read-modify-write. Trimming a key here
-        // would move an existing reset onto a different identifier.
         let Some(scope_key) = obj
             .get("scope_key")
             .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
         else {
             continue;
         };

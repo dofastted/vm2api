@@ -9,9 +9,9 @@
 use compact_str::CompactString;
 use parking_lot::Mutex;
 use scheduler_proto::{
-    AdmissionDelta, AdmissionKey, CredentialHealthDeleteKeyDto, DailySessionCreationDto,
-    DrainResponse, NodeKey, NodePenaltyDto, PenaltyDeleteKeyDto, PersistedCredentialHealthDto,
-    StickyBindingDto, StickyDeleteKeyDto, StickyResetWatermarkDto,
+    CredentialHealthDeleteKeyDto, DailySessionCreationDto, DrainResponse, NodeKey, NodePenaltyDto,
+    PenaltyDeleteKeyDto, PersistedCredentialHealthDto, StickyBindingDto, StickyDeleteKeyDto,
+    StickyResetWatermarkDto,
 };
 use std::collections::HashMap;
 
@@ -58,7 +58,6 @@ struct DailyCreationKey {
 
 #[derive(Clone, Debug)]
 enum BatchMarker {
-    Admission(AdmissionKey, u64),
     Sticky(StickyDeleteKeyDto, u64),
     Penalty(PenaltyDeleteKeyDto, u64),
     ResetWatermark(CompactString, u64),
@@ -71,7 +70,6 @@ struct DeltaState {
     next_rev: u64,
     next_batch_id: u64,
     sticky: HashMap<StickyDeleteKeyDto, Versioned<StickyDeltaOp>>,
-    admission: HashMap<AdmissionKey, Versioned<AdmissionDelta>>,
     penalties: HashMap<PenaltyDeleteKeyDto, Versioned<PenaltyDeltaOp>>,
     reset_watermarks: HashMap<CompactString, Versioned<StickyResetWatermarkDto>>,
     daily_session_creations: HashMap<DailyCreationKey, Versioned<DailySessionCreationDto>>,
@@ -85,17 +83,6 @@ pub struct DirtyDeltaRing {
 }
 
 impl DirtyDeltaRing {
-    // A standby has no write authority. Keep the counters monotonic so even
-    // an ACK from a previous term cannot match the new leader's first batch.
-    pub(crate) fn discard_standby_state(&self) {
-        let mut state = self.inner.lock();
-        *state = DeltaState {
-            next_rev: state.next_rev,
-            next_batch_id: state.next_batch_id,
-            ..Default::default()
-        };
-    }
-
     pub fn new() -> Self {
         Self::default()
     }
@@ -103,56 +90,20 @@ impl DirtyDeltaRing {
     pub fn pending_count(&self) -> usize {
         let g = self.inner.lock();
         g.sticky.len()
-            + g.admission.len()
             + g.penalties.len()
             + g.reset_watermarks.len()
             + g.daily_session_creations.len()
             + g.credential_health.len()
     }
 
-    pub(crate) fn record_probe(&self, key: AdmissionKey, timestamp: u64) {
-        let expires_at_ms = if timestamp == 0 {
-            0
-        } else {
-            timestamp.saturating_add(crate::admission::PROBE_ONE_MIN_INTERVAL_MS)
-        };
-        self.record_admission(AdmissionDelta {
-            key,
-            expires_at_ms,
-            link: None,
-        });
-    }
-
-    pub(crate) fn record_admission(&self, mut op: AdmissionDelta) {
-        let mut g = self.inner.lock();
-        if matches!(op.key, AdmissionKey::Session(_))
-            && let Some(old) = g.admission.get(&op.key)
-        {
-            op.expires_at_ms = op.expires_at_ms.max(old.op.expires_at_ms);
-        }
-        g.next_rev += 1;
-        let rev = g.next_rev;
-        g.admission.insert(op.key.clone(), Versioned { rev, op });
-    }
-
     pub fn record_sticky_upsert(&self, dto: StickyBindingDto) {
         let key = StickyDeleteKeyDto {
-            generation: 0,
-            api_key_id: dto.api_key_id.clone(),
             scope_kind: dto.scope_kind,
             pool_id: dto.pool_id.clone(),
             model_family: dto.model_family,
             identity_id: dto.identity_id.clone(),
         };
         let mut g = self.inner.lock();
-        if let Some(Versioned {
-            op: StickyDeltaOp::Upsert(pending),
-            ..
-        }) = g.sticky.get(&key)
-            && dto.is_older_seat_than(pending)
-        {
-            return;
-        }
         g.next_rev += 1;
         let rev = g.next_rev;
         g.sticky.insert(
@@ -164,21 +115,15 @@ impl DirtyDeltaRing {
         );
     }
 
-    pub fn record_sticky_delete(&self, delete: StickyDeleteKeyDto) {
-        // Coalesce with the pending upsert by identity, retaining the retired
-        // generation on the operation even when the upsert never reached PG.
-        let key = StickyDeleteKeyDto {
-            generation: 0,
-            ..delete.clone()
-        };
+    pub fn record_sticky_delete(&self, key: StickyDeleteKeyDto) {
         let mut g = self.inner.lock();
         g.next_rev += 1;
         let rev = g.next_rev;
         g.sticky.insert(
-            key,
+            key.clone(),
             Versioned {
                 rev,
-                op: StickyDeltaOp::Delete(delete),
+                op: StickyDeltaOp::Delete(key),
             },
         );
     }
@@ -297,11 +242,6 @@ impl DirtyDeltaRing {
             if let Some(markers) = g.inflight_batches.remove(&bid) {
                 for marker in markers {
                     match marker {
-                        BatchMarker::Admission(k, rev) => {
-                            if g.admission.get(&k).is_some_and(|v| v.rev == rev) {
-                                g.admission.remove(&k);
-                            }
-                        }
                         BatchMarker::Sticky(k, rev) => {
                             if g.sticky.get(&k).is_some_and(|v| v.rev == rev) {
                                 g.sticky.remove(&k);
@@ -341,7 +281,6 @@ impl DirtyDeltaRing {
                 batch_id: None,
                 sticky_upserts: Vec::new(),
                 sticky_deletes: Vec::new(),
-                admission: Vec::new(),
                 penalty_upserts: Vec::new(),
                 penalty_deletes: Vec::new(),
                 sticky_reset_watermarks: Vec::new(),
@@ -351,7 +290,6 @@ impl DirtyDeltaRing {
                 penalty_revisions: Vec::new(),
                 credential_health_revisions: Vec::new(),
                 remaining: g.sticky.len()
-                    + g.admission.len()
                     + g.penalties.len()
                     + g.reset_watermarks.len()
                     + g.daily_session_creations.len()
@@ -379,13 +317,6 @@ impl DirtyDeltaRing {
                 StickyDeltaOp::Delete(dk) => sticky_deletes.push(dk.clone()),
             }
             markers.push(BatchMarker::Sticky(k.clone(), v.rev));
-            taken += 1;
-        }
-
-        let mut admission = Vec::new();
-        for (key, v) in g.admission.iter().take(max_items - taken) {
-            admission.push(v.op.clone());
-            markers.push(BatchMarker::Admission(key.clone(), v.rev));
             taken += 1;
         }
 
@@ -470,7 +401,6 @@ impl DirtyDeltaRing {
         };
 
         let total_pending = g.sticky.len()
-            + g.admission.len()
             + g.penalties.len()
             + g.reset_watermarks.len()
             + g.daily_session_creations.len()
@@ -480,7 +410,6 @@ impl DirtyDeltaRing {
             batch_id,
             sticky_upserts,
             sticky_deletes,
-            admission,
             penalty_upserts,
             penalty_deletes,
             sticky_reset_watermarks,

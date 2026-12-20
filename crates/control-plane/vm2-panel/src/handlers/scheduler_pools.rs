@@ -7,7 +7,7 @@
 //! * `POST /api/panel/pools/:id/reset-machine-sticky` (:1898-1943);
 //! * `GET|DELETE /api/panel/scheduler/sticky` (:2472-2575).
 //!
-//! Reads use PG. Deletions must retire the corresponding live generations through P7.
+//! Reads use PG. Deletions clear live bindings through P7 before returning.
 
 use super::RequestMeta;
 use super::p7util::deps_or_500;
@@ -558,7 +558,6 @@ async fn sticky_delete(
 ) -> Response {
     let deps = deps!(state);
     let body = read_json_body_or_empty(body, 16 * 1024).await;
-    let f = |k: &str| first_truthy(&meta, &body, k);
     let mut fields = serde_json::Map::new();
     for name in [
         "pool_id",
@@ -571,8 +570,16 @@ async fn sticky_delete(
         "node_id",
         "node_key",
     ] {
-        if let Some(value) = f(name) {
+        if let Some(value) = query(&meta, name) {
             fields.insert(name.into(), Value::String(value));
+        } else if let Some(value) = body.get(name) {
+            if !value.is_string() {
+                return json(
+                    StatusCode::BAD_REQUEST,
+                    &json!({"ok":false,"error":{"code":"invalid_sticky_filter","message":"粘性绑定过滤条件无效"}}),
+                );
+            }
+            fields.insert(name.into(), value.clone());
         }
     }
     let all =

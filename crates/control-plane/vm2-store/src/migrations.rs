@@ -721,7 +721,7 @@ async fn gateway_verifies_full_scheduler_ledger() {
         .cloned()
         .collect();
     let prefixes = std::iter::once(0)
-        .chain(41..files.len())
+        .chain(41..=files.len())
         .map(|n| &files[..n])
         .chain(std::iter::once(dev.as_slice()));
     for (prefix, initial) in prefixes.enumerate() {
@@ -735,7 +735,10 @@ async fn gateway_verifies_full_scheduler_ledger() {
         run_locked(&client, initial, &opts, &SystemClock)
             .await
             .unwrap();
-        run_locked(&client, &files, &opts, &SystemClock)
+        let added = run_locked(&client, &files, &opts, &SystemClock)
+            .await
+            .unwrap();
+        let repeated = run_locked(&client, &files, &opts, &SystemClock)
             .await
             .unwrap();
         let result = gateway_store::verify_pg_schema_migrations(&client, &dir, false).await;
@@ -743,6 +746,10 @@ async fn gateway_verifies_full_scheduler_ledger() {
             .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
             .await
             .unwrap();
-        assert_eq!(result.unwrap().verified, files.len());
+        assert_eq!(added.len(), files.len() - initial.len());
+        assert!(repeated.is_empty());
+        let report = result.unwrap();
+        assert_eq!(report.verified, files.len());
+        assert!(report.pending_files.is_empty());
     }
 }
