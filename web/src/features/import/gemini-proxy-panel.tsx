@@ -18,6 +18,7 @@ import {
   GEMINI_INVENTORY_KEY,
   geminiError,
   geminiProxyAddress,
+  type GeminiProxy,
   geminiProxyHasSeat,
   geminiProxyOptionLabel,
   geminiProxyOptions,
@@ -31,6 +32,25 @@ import {
 } from './gemini-operations'
 
 type Probe = { ok: boolean; latency_ms: number | null; code?: string }
+
+export function GeminiProxyBindingStatus({
+  environment,
+  bound,
+}: {
+  environment: GeminiEnvironment
+  bound?: GeminiProxy
+}) {
+  if (
+    environment.proxy_ready === false ||
+    (bound &&
+      !isGeminiProxy(bound, {
+        ownerUserId: environment.owner_user_id,
+        allowFail: true,
+      }))
+  )
+    return '不可用'
+  return environment.proxy_ready === true ? '可用' : '未确认'
+}
 
 export function GeminiProxyPanel({
   environment,
@@ -127,16 +147,10 @@ export function GeminiProxyPanel({
             ) : null}
             {boundId ? (
               <Field label='绑定状态'>
-                {environment.proxy_ready === false ||
-                (bound &&
-                  !isGeminiProxy(bound, {
-                    ownerUserId: envOwnerId,
-                    allowFail: true,
-                  }))
-                  ? '不可用'
-                  : environment.proxy_ready === true
-                    ? '可用'
-                    : '未确认'}
+                <GeminiProxyBindingStatus
+                  environment={environment}
+                  bound={bound}
+                />
               </Field>
             ) : null}
           </div>

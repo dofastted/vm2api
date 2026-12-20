@@ -67,7 +67,6 @@ const ACTION_META: Record<
     title: string
     confirmLabel: string
     doneVerb: string
-    destructive?: boolean
   }
 > = {
   recover: {
@@ -94,7 +93,6 @@ const ACTION_META: Record<
     title: '批量删除槽位',
     confirmLabel: '开始串行删除',
     doneVerb: '删除',
-    destructive: true,
   },
 }
 
@@ -214,10 +212,7 @@ export function VmBatchDialog({
     (action === 'delete' && activePlan.kind === 'blocked')
   const confirmReady =
     !blocked && matchesBatchConfirmPhrase(action, eligible.length, confirmInput)
-  const isDestructive =
-    meta.destructive ||
-    action === 'recover' ||
-    (action === 'reset' && resetMode === 'traits')
+  const isDestructive = action !== 'enable'
 
   const invalidateAfterBatch = async (targets: readonly Vm[]) => {
     const hasGemini = targets.some((vm) => Boolean(vm.gemini))
@@ -610,7 +605,10 @@ export function VmBatchDialog({
               type='button'
               variant='outline'
               disabled={stopRequested}
-              onClick={() => {
+              onClick={(event) => {
+                event.currentTarget
+                  .closest<HTMLElement>('[role="dialog"]')
+                  ?.focus({ preventScroll: true })
                 stopRef.current = true
                 setStopRequested(true)
               }}

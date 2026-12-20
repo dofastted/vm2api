@@ -326,6 +326,7 @@ export default function GeminiRedeemPanel({
             : '支持 CRAGGemini 兑换码（CRAGR1.…，含 1个月/10槽可叠加码与 7天/10槽测试码）或旧版内核授权码（CGG1-…），不占用 Claude CRAG 槽位。'
         }
         closeLabel={success ? <span ref={done}>完成</span> : '取消'}
+        closeDisabled={pending || rebuilding}
         initialFocusRef={codeInput}
         returnFocusRef={
           triggerVisible && !syncPending ? trigger : returnFocusTo

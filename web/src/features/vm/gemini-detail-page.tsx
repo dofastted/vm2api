@@ -85,7 +85,10 @@ import {
   useGeminiMutation,
   useGeminiWrite,
 } from '@/features/import/gemini-operations'
-import { GeminiProxyPanel } from '@/features/import/gemini-proxy-panel'
+import {
+  GeminiProxyBindingStatus,
+  GeminiProxyPanel,
+} from '@/features/import/gemini-proxy-panel'
 import {
   GeminiStartupStatus,
   OAUTH_ISSUES,
@@ -496,7 +499,7 @@ function GeminiWorkspace({
   })
   const [jump, setJump] = useState<'account' | 'quota' | null>(null)
   const authTrigger = useRef<HTMLButtonElement>(null)
-  const [authSession, setAuthSession] = useState(0)
+  const [authSession, setAuthSession] = useState(modal === 'reauth')
   const proxyTrigger = useRef<HTMLButtonElement>(null)
   const account = useRef<HTMLElement>(null)
   const quota = useRef<HTMLElement>(null)
@@ -506,10 +509,18 @@ function GeminiWorkspace({
   const open = (next: Modal, from?: HTMLElement) => {
     setConfirmedTarget(targetOf(next))
     trigger.current = from ?? more.current
+    if (next === 'reauth') setAuthSession(true)
     if (!operation.isPending) operation.reset()
     setModal(next)
   }
   const close = () => setModal(null)
+  // 还焦时库存可能已移除页头或概览的入口。直达授权时回账号区。
+  const authReturn = {
+    get current() {
+      const source = trigger.current ?? authTrigger.current
+      return source?.isConnected ? source : more.current
+    },
+  }
   usePoolSeatStream()
   useLayoutEffect(() => {
     if (!jump) return
@@ -703,7 +714,7 @@ function GeminiWorkspace({
         </div>
         <div className='flex flex-wrap items-center gap-2'>
           {needsAuth ? (
-            <Button onClick={() => showAccount('reauth')}>
+            <Button onClick={(e) => open('reauth', e?.currentTarget)}>
               <KeyRound aria-hidden />
               {reauthLabel}
             </Button>
@@ -833,12 +844,7 @@ function GeminiWorkspace({
             id={id}
             credential={planStatus.data?.accounts?.[id]?.credential}
             onRegularReauth={
-              oauth && perms.credential
-                ? () => {
-                    setPlan(false)
-                    showAccount('reauth')
-                  }
-                : undefined
+              oauth && perms.credential ? () => open('reauth') : undefined
             }
           />
         </VmDialog>
@@ -874,7 +880,9 @@ function GeminiWorkspace({
             env={env}
             stale={snapshotStale}
             onAccount={() => showAccount('account')}
-            onReauth={needsAuth ? () => showAccount('reauth') : undefined}
+            onReauth={
+              needsAuth ? (e) => open('reauth', e?.currentTarget) : undefined
+            }
             reauthLabel={reauthLabel}
           />
         </TabsContent>
@@ -907,7 +915,7 @@ function GeminiWorkspace({
                   ref={authTrigger}
                   variant={needsAuth ? 'default' : 'outline'}
                   size='sm'
-                  onClick={() => open('reauth')}
+                  onClick={(e) => open('reauth', e.currentTarget)}
                 >
                   <KeyRound aria-hidden />
                   {reauthLabel}
@@ -965,12 +973,7 @@ function GeminiWorkspace({
             <h2 className='text-[17px] font-semibold'>出口代理</h2>
             <p className='text-sm'>
               {(proxy && geminiProxyAddress(proxy)) || env.proxy_id || '未绑定'}{' '}
-              ·{' '}
-              {env.proxy_ready == null
-                ? '未确认'
-                : env.proxy_ready
-                  ? '可用'
-                  : '不可用'}
+              · <GeminiProxyBindingStatus environment={env} bound={proxy} />
             </p>
             <Button
               ref={proxyTrigger}
@@ -1060,7 +1063,7 @@ function GeminiWorkspace({
           seats={seats}
         />
       </VmDialog>
-      {oauth && perms.credential ? (
+      {authSession && oauth && perms.credential ? (
         <VmDialog
           vm={vm}
           title='重新授权'
@@ -1068,11 +1071,11 @@ function GeminiWorkspace({
           keepAlive
           open={modal === 'reauth'}
           onOpenChange={close}
-          returnFocusRef={authTrigger}
+          returnFocusRef={authReturn}
           onEscapeKeyDown={terminalEscape}
         >
           <GeminiReauthPanel
-            key={`${env.proxy_id}:${authSession}`}
+            key={env.proxy_id}
             environmentId={id}
             busy={busy}
             proxyReady={proxyReady}
@@ -1084,7 +1087,8 @@ function GeminiWorkspace({
             onSubmitRt={(value) =>
               login.mutate(value, {
                 onSuccess: () => {
-                  setAuthSession((value) => value + 1)
+                  // 完成后销毁保活容器，避免旧库存让隐藏面板重新启动 agy。
+                  setAuthSession(false)
                   setModal((current) => (current === 'reauth' ? null : current))
                 },
               })

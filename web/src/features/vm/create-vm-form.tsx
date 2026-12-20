@@ -1276,6 +1276,14 @@ export function CreateVmForm({
         />
       ) : null}
 
+      {d.create.error ? (
+        <p
+          role='alert'
+          className='text-xs wrap-anywhere text-[color:var(--status-bad)]'
+        >
+          {importErrorMessage(d.create.error)}
+        </p>
+      ) : null}
       <VmDialogActions pending={d.create.isPending}>
         <div
           className={
@@ -1284,11 +1292,7 @@ export function CreateVmForm({
               : 'contents'
           }
         >
-          {d.create.error ? (
-            <p className='me-auto text-xs text-[color:var(--status-bad)]'>
-              {importErrorMessage(d.create.error)}
-            </p>
-          ) : variant === 'flow' ? (
+          {!d.create.error && variant === 'flow' ? (
             <p className='me-auto text-xs text-muted-foreground'>
               创建后在下面绑出口、导入账号。
             </p>
