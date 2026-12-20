@@ -61,6 +61,20 @@ type VmProxyTabProps = {
 }
 
 export function VmProxyTab(props: VmProxyTabProps) {
+  const body = useProxyPanelBody(props)
+  return (
+    <TabsContent value='proxy' className='space-y-3 pt-4'>
+      {body}
+    </TabsContent>
+  )
+}
+
+export function VmProxyPanel(props: VmProxyTabProps) {
+  const body = useProxyPanelBody(props)
+  return <div className='space-y-3'>{body}</div>
+}
+
+function useProxyPanelBody(props: VmProxyTabProps) {
   const {
     vm,
     proxy,
@@ -99,7 +113,7 @@ export function VmProxyTab(props: VmProxyTabProps) {
     : free
 
   return (
-    <TabsContent value='proxy' className='space-y-3 pt-4'>
+    <>
       <Card>
         <CardHeader className='pb-2'>
           <CardTitle className='text-sm'>
@@ -357,6 +371,6 @@ export function VmProxyTab(props: VmProxyTabProps) {
           )
         }}
       />
-    </TabsContent>
+    </>
   )
 }

@@ -1,5 +1,6 @@
 import { lazy, Suspense, useMemo, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useNavigate } from '@tanstack/react-router'
 import type { UsageAccountRow } from '@/types/panel-usage'
 import type { Vm } from '@/types/panel-vm'
 import { BarChart3 } from 'lucide-react'
@@ -47,7 +48,6 @@ import {
   type VmActions,
 } from '@/features/vm/vm-actions-context'
 import { VmAssignOwnerDialog } from '@/features/vm/vm-assign-owner-dialog'
-import { VmDetailCard } from '@/features/vm/vm-detail-card'
 import { canReclaimVm, patchVmOwner } from '@/features/vm/vm-owner'
 import { VmPackageDialog } from '@/features/vm/vm-package-dialog'
 import { vmPermsFor } from '@/features/vm/vm-perms'
@@ -81,6 +81,7 @@ export function VmActionsProvider({
   children: React.ReactNode
 }) {
   const qc = useQueryClient()
+  const navigate = useNavigate()
   const me = useQuery(meQueryOptions())
   const isAdmin = me.data?.role === 'admin'
   const isAfoMode =
@@ -92,7 +93,6 @@ export function VmActionsProvider({
     enabled: !hasExternalSlots,
     subscribed: !hasExternalSlots,
   })
-  const [detailId, setDetailId] = useState<string | null>(null)
   const [geminiTarget, setGeminiTarget] = useState<{
     vm: Vm
     tab: 'account' | 'proxy' | 'test'
@@ -305,7 +305,7 @@ export function VmActionsProvider({
       openDetail: (vm) =>
         vm.gemini
           ? setGeminiTarget({ vm, tab: 'account' })
-          : setDetailId(vm.id),
+          : void navigate({ to: '/vm/$id', params: { id: vm.id } }),
       openTest: (vm) =>
         vm.gemini ? setGeminiTarget({ vm, tab: 'test' }) : setTestId(vm.id),
       openProxy: (vm) => {
@@ -362,6 +362,7 @@ export function VmActionsProvider({
         : {}),
     }),
     [
+      navigate,
       refreshToken,
       probeGeminiUsage,
       pullModels,
@@ -446,11 +447,6 @@ export function VmActionsProvider({
           </DialogContent>
         </Dialog>
       ) : null}
-      <VmDetailCard
-        vm={byId(detailId)}
-        accounts={accounts}
-        onOpenChange={(open) => !open && setDetailId(null)}
-      />
       <VmTestDialog
         vm={byId(testId)}
         onOpenChange={(open) => !open && setTestId(null)}
