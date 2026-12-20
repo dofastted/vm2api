@@ -1059,6 +1059,7 @@ static RESTRICTED_SLOT: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| 
         (re(r"^worker_unhealthy$"), "槽服务异常"),
         (re(r"^maintenance$"), "维护中"),
         (re(r"^rest_period$"), "休息时段"),
+        (re(r"^openai_degraded$"), "模型降级"),
         (re(r"^concurrency_full$"), "同时请求数已满"),
         (re(r"^(cooldown|account_cooldown|restricted)$"), "冷却中"),
     ]
@@ -1165,6 +1166,7 @@ pub fn map_restrict_reason_code(raw: Option<&Value>, scope: Option<&str>) -> Opt
             | "quota_gate_reached"
             | "new_sessions_blocked"
             | "active_hours_rest"
+            | "openai_degraded"
     ) {
         return Some(code);
     }

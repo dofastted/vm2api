@@ -727,6 +727,20 @@ impl vm2_cluster::migration::DrainSource for EngineDrain {
     }
 }
 
+/// `PanelState::migrations` gate sharing the same [`vm2_cluster::migration::Migrations`] registry
+/// as [`vm2_panel::handlers::cluster_manager::VmStoreMigrations`].
+pub struct VmStoreMigrationGate {
+    pub store: Arc<vm2_slot::vm_file::VmStore>,
+    pub registry: Arc<vm2_cluster::migration::Migrations>,
+}
+
+#[async_trait::async_trait]
+impl vm2_panel::services::MigrationGate for VmStoreMigrationGate {
+    async fn migration_busy(&self, vm_id: &str) -> bool {
+        self.registry.busy(&self.store, vm_id)
+    }
+}
+
 /// `MigrationRunner` for the cluster routes (`VmStoreMigrations` when cluster node runtime is
 /// present, falling back to `UnwiredMigrations`).
 pub fn migrations(
@@ -734,6 +748,7 @@ pub fn migrations(
     engine: Arc<SchedulerEngine>,
     routing: Arc<dyn Fn() -> Value + Send + Sync>,
     env: vm2_slot::env::SlotEnv,
+    registry: Arc<vm2_cluster::migration::Migrations>,
 ) -> Arc<dyn vm2_panel::handlers::cluster_manager::MigrationRunner> {
     let images = plane.images.clone();
     let records = plane.vm_store.clone();
@@ -786,7 +801,7 @@ pub fn migrations(
     let lifecycle = plane.lifecycle.clone();
     Arc::new(vm2_panel::handlers::cluster_manager::VmStoreMigrations {
         store: plane.vm_store.clone(),
-        registry: vm2_cluster::migration::Migrations::new(),
+        registry,
         ops,
         routing,
         watchdog: Some(Arc::new(HoldsMigrationWatchdog(plane.holds.clone()))),

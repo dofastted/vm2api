@@ -1198,6 +1198,7 @@ impl RustTopologyController {
             cred_health_setting_res,
             daily_used_res,
             cluster_nodes_res,
+            openai_degraded_restricted_res,
             gemini_host_opt,
         ) = tokio::join!(
             disk_fut,
@@ -1213,6 +1214,7 @@ impl RustTopologyController {
             sched_store.load_setting_json("credential_health_policy"),
             sched_store.load_topology_daily_sessions_used(&day_key),
             sched_store.load_topology_cluster_node_statuses(),
+            sched_store.load_topology_openai_degraded_restricted(),
             fetch_gemini_host_list(),
         );
 
@@ -1369,6 +1371,7 @@ impl RustTopologyController {
                 .live_sources
                 .get()
                 .and_then(|ls| ls.health.snapshot_map_nonempty()),
+            openai_degraded_restricted_vm_ids: openai_degraded_restricted_res.ok(),
             config_version,
             now_ms: now_f64,
         };
@@ -2889,6 +2892,8 @@ pub struct WiredGatewayRuntime {
     codex_runtime_topology_trigger: Arc<OnceLock<CodexRuntimeTopologyTrigger>>,
     anthropic_quota_sink: Arc<OnceLock<AnthropicQuotaSink>>,
     codex_runtime_list_cache_invalidator: Arc<OnceLock<CodexRuntimeListCacheInvalidator>>,
+    codex_degraded_monitor:
+        Arc<OnceLock<Arc<vm2_monitors::openai_degraded::OpenAiDegradedMonitor>>>,
     shutdown_tx: watch::Sender<bool>,
     bg_tasks: Vec<(&'static str, tokio::task::JoinHandle<()>)>,
     task_names: Vec<&'static str>,
@@ -3049,6 +3054,18 @@ impl WiredGatewayRuntime {
         >(ANTHROPIC_QUOTA_QUEUE_CAPACITY);
         let anthropic_quota_persist_hook = build_anthropic_quota_persist_hook(anthropic_quota_tx);
         let anthropic_quota_sink: Arc<OnceLock<AnthropicQuotaSink>> = Arc::new(OnceLock::new());
+        let (codex_degraded_tx, mut codex_degraded_rx) =
+            tokio::sync::mpsc::channel::<gateway_upstream::CodexDegradedPassiveEvent>(1024);
+        let codex_degraded_passive_hook: gateway_upstream::CodexDegradedPassiveHook = Arc::new(
+            move |ev| {
+                if let Err(err) = codex_degraded_tx.try_send(ev) {
+                    tracing::debug!(error = %err, "codex degraded passive queue full; dropping event");
+                }
+            },
+        );
+        let codex_degraded_monitor: Arc<
+            OnceLock<Arc<vm2_monitors::openai_degraded::OpenAiDegradedMonitor>>,
+        > = Arc::new(OnceLock::new());
 
         let mut failover_builder = FailoverRunner::new(
             Arc::clone(&engine),
@@ -3066,7 +3083,8 @@ impl WiredGatewayRuntime {
         .with_observability(store.observability.clone())
         .with_codex_runtime_persist_hook(codex_runtime_persist_hook)
         .with_anthropic_quota_persist_hook(anthropic_quota_persist_hook)
-        .with_codex_per_slot_refresh_hook(Arc::clone(&codex_per_slot_refresher).as_hook());
+        .with_codex_per_slot_refresh_hook(Arc::clone(&codex_per_slot_refresher).as_hook())
+        .with_codex_degraded_passive_hook(codex_degraded_passive_hook);
         if let Some(ref gap_cli) = google_ai_plan_client {
             failover_builder = failover_builder.with_google_ai_plan_client(Arc::clone(gap_cli));
         }
@@ -3259,6 +3277,56 @@ impl WiredGatewayRuntime {
             });
             bg_tasks.push(("anthropic_quota_write_behind", handle));
             task_names.push("anthropic_quota_write_behind");
+        }
+
+        // 1b''. Passive real-time OpenAI Codex degradation observer → `openai-degraded` plugin.
+        {
+            let monitor_slot = Arc::clone(&codex_degraded_monitor);
+            let mut rx = shutdown_tx.subscribe();
+            let handle = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = rx.changed() => {
+                            if *rx.borrow() {
+                                break;
+                            }
+                        }
+                        maybe_ev = codex_degraded_rx.recv() => {
+                            let Some(ev) = maybe_ev else { break };
+                            let Some(mon) = monitor_slot.get().cloned() else {
+                                continue;
+                            };
+                            let input = vm2_monitors::openai_degraded::PassiveDegradationInput {
+                                vm_id: ev.vm_id,
+                                degraded: ev.observation.degraded,
+                                model: ev.observation.model.clone(),
+                                detail: ev.observation.detail.clone(),
+                                signals: ev.observation.signals_json(),
+                            };
+                            match futures_util::FutureExt::catch_unwind(
+                                std::panic::AssertUnwindSafe(mon.record_passive_observation(input)),
+                            )
+                            .await
+                            {
+                                Ok(Ok(_)) => {}
+                                Ok(Err(e)) => {
+                                    tracing::warn!(
+                                        error = %e,
+                                        "codex degraded passive observation failed"
+                                    );
+                                }
+                                Err(_) => {
+                                    tracing::error!(
+                                        "codex degraded passive consumer caught panic; continuing"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            bg_tasks.push(("codex_degraded_passive_consumer", handle));
+            task_names.push("codex_degraded_passive_consumer");
         }
 
         // 1c. Async throttled PG write-behind for Codex runtime headers (`P1-1`).
@@ -3539,6 +3607,7 @@ impl WiredGatewayRuntime {
             codex_runtime_topology_trigger,
             anthropic_quota_sink,
             codex_runtime_list_cache_invalidator,
+            codex_degraded_monitor,
             shutdown_tx,
             bg_tasks,
             task_names,
@@ -3596,6 +3665,15 @@ impl WiredGatewayRuntime {
     /// Attach the control-plane consumer of passive Anthropic quota snapshots (#4016).
     pub fn attach_anthropic_quota_sink(&self, sink: AnthropicQuotaSink) {
         let _ = self.anthropic_quota_sink.set(sink);
+    }
+
+    /// Attach the `openai-degraded` plugin monitor to receive passive real-time Codex
+    /// degradation observations from upstream responses.
+    pub fn attach_codex_degraded_monitor(
+        &self,
+        monitor: Arc<vm2_monitors::openai_degraded::OpenAiDegradedMonitor>,
+    ) {
+        let _ = self.codex_degraded_monitor.set(monitor);
     }
 
     /// Attach the panel `slots.list_cache` invalidator invoked whenever Codex write-behind

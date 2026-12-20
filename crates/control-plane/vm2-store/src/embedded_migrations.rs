@@ -1,4 +1,4 @@
-// Every file of migrations/ (001..042), embedded byte for byte from the single
+// Every file of migrations/ (001..045), embedded byte for byte from the single
 // source of truth. build.rs fails the build when this list and that directory disagree.
 pub const EMBEDDED_MIGRATIONS: &[(&str, &str)] = &[
     ("001_init.sql", include_str!("../../../../migrations/001_init.sql")),
@@ -45,6 +45,7 @@ pub const EMBEDDED_MIGRATIONS: &[(&str, &str)] = &[
     ("042_api_keys_image_policy.sql", include_str!("../../../../migrations/042_api_keys_image_policy.sql")),
     ("043_codex_slot_revision.sql", include_str!("../../../../migrations/043_codex_slot_revision.sql")),
     ("044_image_billing.sql", include_str!("../../../../migrations/044_image_billing.sql")),
-    ("045_codex_grant.sql", include_str!("../../../../migrations/045_codex_grant.sql")),
-    ("046_codex_penalty_grant.sql", include_str!("../../../../migrations/046_codex_penalty_grant.sql")),
+    ("045_plugin_slot_states_passive.sql", include_str!("../../../../migrations/045_plugin_slot_states_passive.sql")),
+    ("046_codex_grant.sql", include_str!("../../../../migrations/046_codex_grant.sql")),
+    ("047_codex_penalty_grant.sql", include_str!("../../../../migrations/047_codex_penalty_grant.sql")),
 ];

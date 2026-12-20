@@ -112,8 +112,14 @@ impl GatewayStore {
             Some(db.clone()),
             Some(Arc::clone(&cache)),
         )?;
-        let risk =
-            RiskSnapshotStore::new(db.clone(), Arc::clone(&cache), RiskStoreConfig::default());
+        let risk = RiskSnapshotStore::new(
+            db.clone(),
+            Arc::clone(&cache),
+            RiskStoreConfig {
+                distill_rules_root: Some(config.project_root.clone()),
+                ..RiskStoreConfig::default()
+            },
+        );
         let observability = GatewayObservabilityStore::new(
             db.clone(),
             Some(Arc::clone(&cache)),

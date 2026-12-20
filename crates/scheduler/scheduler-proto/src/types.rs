@@ -218,6 +218,12 @@ pub enum RestrictReason {
     QuotaGateReached,
     NewSessionsBlocked,
     ActiveHoursRest,
+    /// OpenAI Codex frontier slot was placed into scheduling restriction after repeated
+    /// degraded-model detections (`openai-degraded` plugin). Regular API key scheduling
+    /// skips this slot until manually recovered; admin diagnostics/probes and dedicated
+    /// image-gen API keys remain exempt.
+    #[serde(rename = "openai_degraded")]
+    OpenaiDegraded,
 }
 
 impl RestrictReason {
@@ -233,6 +239,7 @@ impl RestrictReason {
             Self::QuotaGateReached => "quota_gate_reached",
             Self::NewSessionsBlocked => "new_sessions_blocked",
             Self::ActiveHoursRest => "active_hours_rest",
+            Self::OpenaiDegraded => "openai_degraded",
         }
     }
 }

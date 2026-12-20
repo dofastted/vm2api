@@ -2142,6 +2142,10 @@ pub(crate) fn live_recent_row(
     } else {
         current_time_ms()
     };
+    let started_ms = match row.duration_ms.filter(|&d| d >= 0) {
+        Some(d) => completed_ms.saturating_sub(d as u64),
+        None => completed_ms,
+    };
     let created_iso = if row.created_at.trim().is_empty() {
         ms_to_iso(completed_ms)
     } else {
@@ -2153,6 +2157,7 @@ pub(crate) fn live_recent_row(
     m.insert("in_flight".to_string(), Value::Bool(false));
     m.insert("id".to_string(), Value::String(row_id));
     m.insert("created_at".to_string(), Value::String(created_iso));
+    m.insert("started_at".to_string(), json!(started_ms));
     m.insert("completed_at".to_string(), json!(completed_ms));
 
     insert_opt(&mut m, "log_mode", row.log_mode.as_deref());

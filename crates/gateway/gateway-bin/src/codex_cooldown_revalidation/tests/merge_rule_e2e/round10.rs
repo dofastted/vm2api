@@ -456,7 +456,7 @@ pub(super) async fn delayed_dead(pg: Option<&vm2_store::Store>, t: u64) {
             .await
             .unwrap()
             .batch_execute(include_str!(
-                "../../../../../../../migrations/046_codex_penalty_grant.sql"
+                "../../../../../../../migrations/047_codex_penalty_grant.sql"
             ))
             .await
             .unwrap();

@@ -340,6 +340,7 @@ pub struct CodexRateLimitTap {
     on_update: FrameCallback,
     order: Option<&'static parking_lot::Mutex<()>>,
     clock: Box<dyn Fn() -> u64 + Send + Sync>,
+    degraded: Option<Arc<crate::codex_degraded::CodexDegradedCell>>,
 }
 
 impl CodexRateLimitTap {
@@ -362,7 +363,16 @@ impl CodexRateLimitTap {
             framer: Some(Utf8SseFrameDecoder::new(MAX_TAP_FRAME_BYTES)),
             merged: CodexRateLimitSnapshot::default(),
             on_update,
+            degraded: None,
         }
+    }
+
+    pub(crate) fn with_degraded_observer(
+        mut self,
+        degraded: Option<Arc<crate::codex_degraded::CodexDegradedCell>>,
+    ) -> Self {
+        self.degraded = degraded;
+        self
     }
 
     /// Merged reading observed so far in this turn.
@@ -392,6 +402,11 @@ impl CodexRateLimitTap {
     }
 
     fn observe_frame(&mut self, frame: &[u8]) {
+        if let Some(ref deg) = self.degraded {
+            if deg.needs_body_observation() {
+                deg.observe_frame(frame);
+            }
+        }
         if !frame
             .windows(RATE_LIMITS_NEEDLE.len())
             .any(|w| w == RATE_LIMITS_NEEDLE)

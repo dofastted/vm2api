@@ -850,6 +850,20 @@ mod tests {
                     "Advisor tool result content could not be processed.",
                 ),
             ),
+            (
+                "state_reference_invalid",
+                mk_400(
+                    Some("state_reference_invalid"),
+                    "tool result has no matching call in this conversation",
+                ),
+            ),
+            (
+                "state_reference_invalid",
+                mk_400(
+                    Some("state_reference_invalid"),
+                    "a tool batch requires exactly one result for each tool_use id",
+                ),
+            ),
         ];
         for (expected_cat, payload) in cases {
             let v = classify_upstream_400(&payload, &[], None).expect("400 verdict");
@@ -882,5 +896,92 @@ mod tests {
         assert_eq!(v.category, "policy_refusal");
         assert!(v.block_session);
         assert_eq!(v.group, "session_block");
+    }
+
+    #[test]
+    fn craggemini_state_mismatch_skips_replay400_while_genuine_tool_pair_broken_blocks() {
+        let replay = crate::replay400::Upstream400Replay::new(16);
+        let state_mismatch_cases = [
+            mk_400(
+                Some("state_reference_invalid"),
+                "tool result has no matching call in this conversation",
+            ),
+            mk_400(
+                Some("state_reference_invalid"),
+                "no matching pending tool for tool result",
+            ),
+            mk_400(
+                Some("state_reference_invalid"),
+                "a tool batch requires exactly one result for each tool_use id",
+            ),
+        ];
+        for (i, payload) in state_mismatch_cases.iter().enumerate() {
+            let key = format!("rk-state-{i}");
+            let outcome = replay.remember(Some(&key), payload, None, &[], Some("req-1"), 1_000);
+            assert_eq!(
+                outcome,
+                crate::replay400::RememberOutcome::Skipped("state_reference_invalid".to_string()),
+                "state mismatch must skip Upstream400Replay: {payload:?}"
+            );
+            assert!(replay.find(Some(&key), 1_001).is_none());
+        }
+
+        let genuine_broken = mk_400(
+            Some("invalid_request_error"),
+            "tool_use ids were found without tool_result blocks immediately after",
+        );
+        let broken_verdict =
+            classify_upstream_400(&genuine_broken, &[], None).expect("tool pair broken verdict");
+        assert_eq!(broken_verdict.category, "tool_pair_broken");
+        assert!(broken_verdict.block_session);
+        assert!(matches!(
+            replay.remember(
+                Some("rk-broken"),
+                &genuine_broken,
+                None,
+                &[],
+                Some("req-2"),
+                1_000,
+            ),
+            crate::replay400::RememberOutcome::Remembered(_)
+        ));
+
+        let unoverridden_batch = mk_400(
+            Some("unmatched_tool_result"),
+            "a tool batch requires exactly one result for each tool_use id",
+        );
+        let batch_verdict =
+            classify_upstream_400(&unoverridden_batch, &[], None).expect("batch 400 verdict");
+        assert!(batch_verdict.block_session);
+        assert!(matches!(
+            replay.remember(
+                Some("rk-batch"),
+                &unoverridden_batch,
+                None,
+                &[],
+                Some("req-3"),
+                1_000,
+            ),
+            crate::replay400::RememberOutcome::Remembered(_)
+        ));
+
+        let unoverridden_no_match = mk_400(
+            Some("unmatched_tool_result"),
+            "tool result has no matching call in this conversation",
+        );
+        let no_match_verdict = classify_upstream_400(&unoverridden_no_match, &[], None)
+            .expect("unoverridden no-match 400 verdict");
+        assert!(no_match_verdict.block_session);
+        assert!(matches!(
+            replay.remember(
+                Some("rk-nomatch"),
+                &unoverridden_no_match,
+                None,
+                &[],
+                Some("req-4"),
+                1_000,
+            ),
+            crate::replay400::RememberOutcome::Remembered(_)
+        ));
     }
 }
