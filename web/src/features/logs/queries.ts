@@ -46,7 +46,6 @@ export function refreshUsageLogsQueries(qc: QueryClient) {
   ])
 }
 const MAX_MERGED_FIRST_PAGE_LOGS = USAGE_LOGS_BATCH_SIZE * 2
-const USAGE_LOGS_FETCH_TIMEOUT_MS = 30_000
 
 export async function fetchUsageLogsPage(
   filters: UsageLogFilters,
@@ -62,35 +61,10 @@ export async function fetchUsageLogsPage(
     qs.set('cursor_created_at', pageParam.createdAt)
     qs.set('cursor_id', pageParam.id)
   }
-  const attemptAc = new AbortController()
-  let timedOut = false
-  const onOuterAbort = () => attemptAc.abort()
-  signal?.addEventListener('abort', onOuterAbort, { once: true })
-  const timeoutId = setTimeout(() => {
-    timedOut = true
-    attemptAc.abort()
-  }, USAGE_LOGS_FETCH_TIMEOUT_MS)
-
-  let result: UsageLogsBatchResult
-  try {
-    result = await api<UsageLogsBatchResult>(`/api/panel/usage-logs?${qs}`, {
-      signal: attemptAc.signal,
-    })
-  } catch (err) {
-    if (timedOut) {
-      throw new DOMException('Request timed out', 'TimeoutError')
-    }
-    if (signal?.aborted) {
-      throw new DOMException('Aborted', 'AbortError')
-    }
-    throw err
-  } finally {
-    clearTimeout(timeoutId)
-    signal?.removeEventListener('abort', onOuterAbort)
-  }
-  if (timedOut) {
-    throw new DOMException('Request timed out', 'TimeoutError')
-  }
+  const result = await api<UsageLogsBatchResult>(
+    `/api/panel/usage-logs?${qs}`,
+    signal ? { signal } : undefined
+  )
   if (signal?.aborted) {
     throw new DOMException('Aborted', 'AbortError')
   }

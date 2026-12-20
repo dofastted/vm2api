@@ -1366,7 +1366,7 @@ describe('useLiveUsageLogs real QueryClient + simulated stream (Round-2)', () =>
     }
   })
 
-  it('Round-8: fetchUsageLogsPage aborts wedged headers and mid-body responses after 30s timeout', async () => {
+  it('Round-9: fetchUsageLogsPage lets slow first GETs (45s headers / 90s body) complete without client timeout and honors external AbortSignal', async () => {
     vi.useFakeTimers()
     const origFetch = globalThis.fetch
     const origLocalStorage = globalThis.localStorage
@@ -1375,58 +1375,258 @@ describe('useLiveUsageLogs real QueryClient + simulated stream (Round-2)', () =>
         getItem: (name: string) =>
           name === 'kin_console_token' ? 'fixture' : null,
       })
-      const signals: AbortSignal[] = []
+      const signals: Array<AbortSignal | null | undefined> = []
       vi.stubGlobal(
         'fetch',
         vi.fn((_url: string, init?: RequestInit) => {
           const sig = init?.signal
-          if (sig) signals.push(sig)
-          if (signals.length === 1) {
-            return new Promise<Response>((_resolve, reject) => {
+          signals.push(sig)
+          const idx = signals.length
+          if (idx === 1) {
+            return new Promise<Response>((resolve, reject) => {
+              const t = setTimeout(
+                () =>
+                  resolve(
+                    Response.json({
+                      ok: true,
+                      data: {
+                        logs: [makeRow('slow_hdr', '2026-12-19T10:00:00.000Z')],
+                        nextCursor: null,
+                        hasMore: false,
+                      },
+                    })
+                  ),
+                45_000
+              )
               sig?.addEventListener(
                 'abort',
-                () => reject(new DOMException('Aborted', 'AbortError')),
+                () => {
+                  clearTimeout(t)
+                  reject(new DOMException('Aborted', 'AbortError'))
+                },
                 { once: true }
               )
             })
           }
-          return Promise.resolve(
-            new Response(
-              new ReadableStream<Uint8Array>({
-                start(controller) {
-                  controller.enqueue(
-                    new TextEncoder().encode('{"ok":true,"data":')
-                  )
-                  sig?.addEventListener(
-                    'abort',
-                    () =>
-                      controller.error(
-                        new DOMException('Aborted', 'AbortError')
-                      ),
-                    { once: true }
-                  )
-                },
-              }),
-              { headers: { 'Content-Type': 'application/json' } }
+          if (idx === 2) {
+            const encoder = new TextEncoder()
+            const payload = JSON.stringify({
+              logs: [makeRow('slow_body', '2026-12-19T10:00:01.000Z')],
+              nextCursor: null,
+              hasMore: false,
+            })
+            return Promise.resolve(
+              new Response(
+                new ReadableStream<Uint8Array>({
+                  start(controller) {
+                    controller.enqueue(encoder.encode('{"ok":true,"data":'))
+                    const t = setTimeout(() => {
+                      controller.enqueue(encoder.encode(payload + '}'))
+                      controller.close()
+                    }, 90_000)
+                    sig?.addEventListener(
+                      'abort',
+                      () => {
+                        clearTimeout(t)
+                        controller.error(
+                          new DOMException('Aborted', 'AbortError')
+                        )
+                      },
+                      { once: true }
+                    )
+                  },
+                }),
+                { headers: { 'Content-Type': 'application/json' } }
+              )
             )
-          )
+          }
+          return new Promise<Response>((_resolve, reject) => {
+            sig?.addEventListener(
+              'abort',
+              () => reject(new DOMException('Aborted', 'AbortError')),
+              { once: true }
+            )
+          })
         })
       )
 
-      const p1 = fetchUsageLogsPage({}, null).catch((e: unknown) => e)
-      await vi.advanceTimersByTimeAsync(30_000)
-      const err1 = await p1
-      expect(signals[0]?.aborted).toBe(true)
-      expect((err1 as Error).name).toBe('TimeoutError')
+      const p1 = fetchUsageLogsPage({}, null)
+      await vi.advanceTimersByTimeAsync(45_000)
+      const r1 = await p1
+      expect(signals[0]?.aborted ?? false).toBe(false)
+      expect(r1.logs[0]?.id).toBe('slow_hdr')
 
-      const p2 = fetchUsageLogsPage({}, null).catch((e: unknown) => e)
-      await vi.advanceTimersByTimeAsync(30_000)
-      const err2 = await p2
-      expect(signals[1]?.aborted).toBe(true)
-      expect((err2 as Error).name).toBe('TimeoutError')
+      const p2 = fetchUsageLogsPage({}, null)
+      await vi.advanceTimersByTimeAsync(90_000)
+      const r2 = await p2
+      expect(signals[1]?.aborted ?? false).toBe(false)
+      expect(r2.logs[0]?.id).toBe('slow_body')
+
+      // External AbortSignal still cancels cleanly (e.g. explicit reset / filter switch)
+      const ac = new AbortController()
+      const p3 = fetchUsageLogsPage({}, null, ac.signal).catch(
+        (e: unknown) => e
+      )
+      ac.abort()
+      const err3 = await p3
+      expect(signals[2]?.aborted).toBe(true)
+      expect((err3 as Error).name).toBe('AbortError')
     } finally {
       vi.stubGlobal('fetch', origFetch)
       vi.stubGlobal('localStorage', origLocalStorage)
+      vi.useRealTimers()
+    }
+  })
+
+  it('Round-9: single-writer handoff cancels superseded fallback poll so late stale page cannot overwrite snapshot', async () => {
+    vi.useFakeTimers()
+    try {
+      const qc = createRealQueryClient()
+      const key = [...USAGE_LOGS_BATCH_QUERY_KEY, {}] as const
+      const basePage: UsageLogsBatchResult = {
+        logs: [makeRow('log_base', '2026-12-19T10:00:00.000Z')],
+        nextCursor: null,
+        hasMore: false,
+      }
+      const freshSnapPage: UsageLogsBatchResult = {
+        logs: [
+          makeRow('log_fresh', '2026-12-19T10:01:00.000Z'),
+          makeRow('log_base', '2026-12-19T10:00:00.000Z'),
+        ],
+        nextCursor: null,
+        hasMore: false,
+      }
+      qc.setQueryData<
+        InfiniteData<UsageLogsBatchResult, UsageLogCursor | null>
+      >(key, { pages: [basePage], pageParams: [null] })
+
+      let deliverLatePoll!: (page: UsageLogsBatchResult) => void
+      const observer = new InfiniteQueryObserver(qc, {
+        queryKey: key,
+        staleTime: 30_000,
+        queryFn: () =>
+          new Promise<UsageLogsBatchResult>((resolve) => {
+            deliverLatePoll = resolve
+          }),
+        initialPageParam: null as UsageLogCursor | null,
+        getNextPageParam: () => undefined,
+      })
+      const unsub = observer.subscribe(() => {})
+
+      let streamOpts!: Parameters<typeof startUsageLogsStream>[0]
+      const startStream = vi.fn(
+        (opts: Parameters<typeof startUsageLogsStream>[0]) => {
+          streamOpts = opts
+          opts.onStatus('polling', '日志流暂不可用 (503)')
+          return () => {}
+        }
+      )
+
+      const el = createFakeScrollEl()
+      const hook = mountHook({
+        filters: {},
+        enabled: true,
+        snapshotReady: true,
+        queryKey: key,
+        scrollRef: { current: el },
+        detailOpen: false,
+        startStream,
+        fetchSnapshot: async () => freshSnapPage,
+      })
+
+      // Start an in-flight fallback poll while in 503 polling fallback
+      const pollPromise = observer.refetch()
+      await vi.advanceTimersByTimeAsync(10)
+
+      // SSE reconnects and takes ownership -> cancels superseded fallback poll
+      streamOpts.onConnected?.({ resumed: false })
+      streamOpts.onStatus('live')
+      await vi.advanceTimersByTimeAsync(50)
+
+      expect(
+        qc
+          .getQueryData<
+            InfiniteData<UsageLogsBatchResult, UsageLogCursor | null>
+          >(key)
+          ?.pages[0]?.logs.map((r) => r.id)
+      ).toEqual(['log_fresh', 'log_base'])
+
+      // Late superseded poll finally resolves with stale rows -> must NOT overwrite fresh snapshot
+      deliverLatePoll({
+        logs: [makeRow('log_stale', '2026-12-19T09:59:00.000Z')],
+        nextCursor: null,
+        hasMore: false,
+      })
+      await pollPromise.catch(() => {})
+      await vi.advanceTimersByTimeAsync(50)
+
+      expect(
+        qc
+          .getQueryData<
+            InfiniteData<UsageLogsBatchResult, UsageLogCursor | null>
+          >(key)
+          ?.pages[0]?.logs.map((r) => r.id)
+      ).toEqual(['log_fresh', 'log_base'])
+
+      unsub()
+      hook.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('Round-9: same-commit explicit reset re-arms a fresh 45s non-live countdown without losing timer', async () => {
+    vi.useFakeTimers()
+    try {
+      const qc = createRealQueryClient()
+      const key = [...USAGE_LOGS_BATCH_QUERY_KEY, {}] as const
+      const page1: UsageLogsBatchResult = {
+        logs: [makeRow('log_1', '2026-12-19T10:00:00.000Z')],
+        nextCursor: null,
+        hasMore: false,
+      }
+      qc.setQueryData<
+        InfiniteData<UsageLogsBatchResult, UsageLogCursor | null>
+      >(key, { pages: [page1], pageParams: [null] })
+
+      const startStream = vi.fn((opts) => {
+        opts.onConnected?.({ resumed: false })
+        opts.onStatus('reconnecting')
+        return () => {}
+      })
+
+      const el = createFakeScrollEl()
+      const hook = mountHook({
+        filters: {},
+        enabled: true,
+        snapshotReady: true,
+        queryKey: key,
+        scrollRef: { current: el },
+        detailOpen: false,
+        startStream,
+      })
+
+      // Wait 36s in reconnecting
+      await vi.advanceTimersByTimeAsync(36_000)
+      expect(hook.current.pollingFallback).toBe(false)
+
+      // Explicit reset + immediate refill within the same commit (snapshotReady stays true)
+      qc.removeQueries({ queryKey: key, exact: true })
+      qc.setQueryData<
+        InfiniteData<UsageLogsBatchResult, UsageLogCursor | null>
+      >(key, { pages: [page1], pageParams: [null] })
+      hook.rerender({ snapshotReady: true })
+
+      // Must NOT fire at old 45s deadline (9s later)
+      await vi.advanceTimersByTimeAsync(44_999)
+      expect(hook.current.pollingFallback).toBe(false)
+
+      // Must fire at fresh 45s deadline (1ms later) — timer was NOT lost
+      await vi.advanceTimersByTimeAsync(1)
+      expect(hook.current.pollingFallback).toBe(true)
+
+      hook.unmount()
+    } finally {
       vi.useRealTimers()
     }
   })

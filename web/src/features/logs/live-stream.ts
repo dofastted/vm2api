@@ -297,44 +297,24 @@ export function startUsageLogsStream(
           const rawChunk = decoder.decode(value, { stream: true })
           buffer += rawChunk
 
-          if (!connectedNotified && hasConnectedComment(buffer)) {
+          // 先按完整帧边界（\n\n）切出已拼齐的块再判定注释心跳与建连，避免分片 ping 被漏判。
+          const normalizedBuffer = buffer.replace(/\r\n/g, '\n')
+          const lastBlockBoundary = normalizedBuffer.lastIndexOf('\n\n')
+          const completeBlocks =
+            lastBlockBoundary >= 0
+              ? normalizedBuffer.slice(0, lastBlockBoundary + 2)
+              : ''
+
+          if (!connectedNotified && hasConnectedComment(completeBlocks)) {
             notifyConnectedAndLive()
           }
 
           const parsed = parseSseFrames(buffer)
           buffer = parsed.rest
 
-          const hasSubstantiveFrame = parsed.frames.some(
-            (frame) => frame.event !== 'heartbeat' && frame.event !== 'ping'
-          )
-          const hasDataFrame = parsed.frames.some(
-            (frame) =>
-              frame.event === 'log' ||
-              frame.event === 'message' ||
-              frame.event === 'log_remove'
-          )
           const hasHeartbeatFrame = parsed.frames.some(
             (frame) => frame.event === 'heartbeat' || frame.event === 'ping'
           )
-
-          if (hasSubstantiveFrame && !connectedNotified) {
-            notifyConnectedAndLive()
-          }
-
-          if (hasDataFrame) {
-            markStreamProven(false)
-          } else if (
-            connectedNotified &&
-            (hasHeartbeatFrame || hasHeartbeatComment(rawChunk))
-          ) {
-            markStreamProven(true)
-          }
-
-          // 仅在收到 : connected 或真实事件帧建立连接后，后续心跳/数据字节才续期 40s 看门狗；
-          // 防止只推 : ping 却永不完成握手的半死流永久占住连接。
-          if (connectedNotified) {
-            resetWatchdog()
-          }
 
           let snapshotRequired = false
           const ops: LiveStreamOp[] = []
@@ -368,6 +348,26 @@ export function startUsageLogsStream(
                 // 忽略单帧 JSON 损坏，维持长连接
               }
             }
+          }
+
+          // 仅在收到有效操作（有效 log / log_remove）或建连后的完整健康心跳时才确认连接并重置退避；
+          // 坏 JSON 或空载荷帧不会重置退避。
+          if (ops.length > 0) {
+            if (!connectedNotified) {
+              notifyConnectedAndLive()
+            }
+            markStreamProven(false)
+          } else if (
+            connectedNotified &&
+            (hasHeartbeatFrame || hasHeartbeatComment(completeBlocks))
+          ) {
+            markStreamProven(true)
+          }
+
+          // 仅在收到 : connected 或有效事件帧建立连接后，后续心跳/数据字节才续期 40s 看门狗；
+          // 防止只推 : ping 却永不完成握手的半死流永久占住连接。
+          if (connectedNotified) {
+            resetWatchdog()
           }
 
           if (snapshotRequired) {

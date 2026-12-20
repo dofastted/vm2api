@@ -692,4 +692,75 @@ describe('live-stream SSE parsing and lifecycle', () => {
     ac.abort()
     stop()
   })
+
+  it('recognizes fragmented : ping comments across chunks and keeps backoff across invalid JSON / empty array frames', async () => {
+    vi.useFakeTimers()
+    let attempt = 0
+    const statusCalls: Array<[string, string | undefined]> = []
+
+    const fetcher = vi.fn(async () => {
+      attempt++
+      if (attempt <= 3) {
+        const s = createChunkStream(
+          [
+            ': connected\n\n',
+            attempt === 1
+              ? 'event: log\ndata: {broken\n\n'
+              : attempt === 2
+                ? 'event: log\ndata: []\n\n'
+                : 'event: log_remove\ndata: []\n\n',
+          ],
+          false
+        )
+        setTimeout(() => s.close(), 100)
+        return new Response(s.stream, { status: 200 })
+      }
+      const s = createChunkStream([': connected\n\n'], false)
+      // Fragment ': ping\n\n' across two chunks
+      setTimeout(() => s.push(': pi'), 15_000)
+      setTimeout(() => s.push('ng\n\n'), 15_010)
+      return new Response(s.stream, { status: 200 })
+    })
+
+    const ac = new AbortController()
+    const stop = startUsageLogsStream({
+      filters: {},
+      signal: ac.signal,
+      fetcher,
+      random: () => 0.5,
+      onRows: () => {},
+      onStatus: (status, detail) => statusCalls.push([status, detail]),
+      onSnapshotRequired: () => {},
+    })
+
+    await flushMicrotasks()
+    expect(attempt).toBe(1)
+
+    // Attempt 1 invalid JSON -> closes at 100ms, backoff 1s
+    await vi.advanceTimersByTimeAsync(100 + 1000)
+    await flushMicrotasks()
+    expect(attempt).toBe(2)
+
+    // Attempt 2 empty log array -> backoff MUST escalate to 2s
+    await vi.advanceTimersByTimeAsync(100 + 1999)
+    expect(attempt).toBe(2)
+    await vi.advanceTimersByTimeAsync(1)
+    await flushMicrotasks()
+    expect(attempt).toBe(3)
+
+    // Attempt 3 empty log_remove -> backoff MUST escalate to 4s
+    await vi.advanceTimersByTimeAsync(100 + 3999)
+    expect(attempt).toBe(3)
+    await vi.advanceTimersByTimeAsync(1)
+    await flushMicrotasks()
+    expect(attempt).toBe(4)
+
+    // Attempt 4 receives fragmented ': pi' + 'ng\n\n' -> emits ('live', 'heartbeat')
+    await vi.advanceTimersByTimeAsync(15_020)
+    await flushMicrotasks()
+    expect(statusCalls).toContainEqual(['live', 'heartbeat'])
+
+    ac.abort()
+    stop()
+  })
 })

@@ -198,6 +198,7 @@ export function useLiveUsageLogs(
   const [hiddenDisconnected, setHiddenDisconnected] = useState(false)
   const [nonLiveFallback, setNonLiveFallback] = useState(false)
   const [streamConfirmed, setStreamConfirmed] = useState(false)
+  const [resetGeneration, setResetGeneration] = useState(0)
   const [, setKeyDataRevision] = useState(0)
   const [streamResetSeq, setStreamResetSeq] = useState(0)
   const [paginationError, setPaginationError] = useState<Error | null>(null)
@@ -247,6 +248,7 @@ export function useLiveUsageLogs(
   streamConfirmedRef.current = streamConfirmed
   const awaitingStreamConfirmRef = useRef(false)
   const fallbackPollInFlightRef = useRef(false)
+  const resetGenerationRef = useRef(0)
   const hadKeyDataRef = useRef(hasCurrentKeyData)
   if (hasCurrentKeyData) {
     hadKeyDataRef.current = true
@@ -435,6 +437,37 @@ export function useLiveUsageLogs(
     [abortActiveSnapshot]
   )
 
+  /**
+   * 单写者交接：当 SSE 快照/实时流接管缓存写入时，先取消已存在页数据的在途单页轮询 GET，
+   * 防止晚到轮询回写旧页覆盖新快照并导致游标回退。
+   * 关键例外：首屏 GET（`pageCount === 0`）与向前翻页绝不取消。
+   */
+  const cancelSupersededPoll = useCallback(() => {
+    if (typeof qc.cancelQueries !== 'function') return
+    const state = qc.getQueryState?.(queryKeyRef.current)
+    if (state?.fetchStatus !== 'fetching' || isForwardPaginationState(state)) {
+      return
+    }
+    const data =
+      typeof qc.getQueryData === 'function'
+        ? qc.getQueryData<
+            InfiniteData<UsageLogsBatchResult, UsageLogCursor | null>
+          >(queryKeyRef.current)
+        : undefined
+    const pageCount = data?.pages.length ?? 0
+    if (pageCount < 1) return
+    fallbackPollInFlightRef.current = false
+    isOwnCacheWriteRef.current = true
+    try {
+      void qc.cancelQueries(
+        { queryKey: queryKeyRef.current, exact: true },
+        { revert: false, silent: true }
+      )
+    } finally {
+      isOwnCacheWriteRef.current = false
+    }
+  }, [qc])
+
   const capturePaginationErrorIfForward = useCallback(() => {
     const state = qc.getQueryState?.(queryKeyRef.current)
     if (
@@ -617,6 +650,7 @@ export function useLiveUsageLogs(
     let meta: LiveMergeMeta | null = null
 
     capturePaginationErrorIfForward()
+    cancelSupersededPoll()
     isOwnCacheWriteRef.current = true
     try {
       qc.setQueryData<
@@ -661,6 +695,7 @@ export function useLiveUsageLogs(
     }
     return true
   }, [
+    cancelSupersededPoll,
     capturePaginationErrorIfForward,
     clearBuffers,
     enterExitedLive,
@@ -918,7 +953,11 @@ export function useLiveUsageLogs(
   syncEligibilityRef.current = syncEligibility
   const capturePaginationErrorRef = useRef(capturePaginationErrorIfForward)
   capturePaginationErrorRef.current = capturePaginationErrorIfForward
-  const handleExplicitResetRef = useRef<() => void>(() => {})
+  const cancelSupersededPollRef = useRef(cancelSupersededPoll)
+  cancelSupersededPollRef.current = cancelSupersededPoll
+  const handleExplicitResetRef = useRef<(fromFilterChange?: boolean) => void>(
+    () => {}
+  )
 
   // 监听 QueryCache 状态变化：维护实时资格（单页+idle）、当前 key 数据就绪态与分页错误状态。
   useEffect(() => {
@@ -952,7 +991,7 @@ export function useLiveUsageLogs(
             ev.type === 'removed' || (hadKeyDataRef.current && !nextHasData)
           hadKeyDataRef.current = nextHasData
           if (isExplicitReset && !isOwnCacheWriteRef.current) {
-            handleExplicitResetRef.current()
+            handleExplicitResetRef.current(false)
           }
           if (ev.type === 'removed') {
             updatePaginationError(null)
@@ -1201,43 +1240,54 @@ export function useLiveUsageLogs(
     }
   }, [])
 
-  const handleExplicitReset = useCallback(() => {
-    overflowStreakRef.current = 0
-    fallbackPollInFlightRef.current = false
-    exitedLiveRef.current = false
-    recoveringToSinglePageRef.current = false
-    pendingRecoveryRef.current = false
-    setExitedLive(false)
-    updatePaginationError(null)
-    clearExitedCounts()
-    clearOverflowTimer()
-    resetNonLiveClock()
-    awaitingStreamConfirmRef.current = false
-    if (streamConfirmedRef.current) {
-      streamConfirmedRef.current = false
-      setStreamConfirmed(false)
-    }
-    if (enabledRef.current) {
-      streamStatusRef.current = 'reconnecting'
-      setStreamStatus('reconnecting')
-    }
-    invalidateGeneration()
-    clearBuffers(true)
-  }, [
-    clearBuffers,
-    clearExitedCounts,
-    clearOverflowTimer,
-    invalidateGeneration,
-    resetNonLiveClock,
-    updatePaginationError,
-  ])
+  const handleExplicitReset = useCallback(
+    (fromFilterChange = false) => {
+      overflowStreakRef.current = 0
+      fallbackPollInFlightRef.current = false
+      exitedLiveRef.current = false
+      recoveringToSinglePageRef.current = false
+      pendingRecoveryRef.current = false
+      setExitedLive(false)
+      updatePaginationError(null)
+      clearExitedCounts()
+      clearOverflowTimer()
+      resetNonLiveClock()
+      resetGenerationRef.current += 1
+      setResetGeneration(resetGenerationRef.current)
+      if (enabledRef.current && !hiddenDisconnectedRef.current) {
+        unconfirmedSinceRef.current = Date.now()
+      }
+      awaitingStreamConfirmRef.current = false
+      if (streamConfirmedRef.current) {
+        streamConfirmedRef.current = false
+        setStreamConfirmed(false)
+      }
+      if (enabledRef.current) {
+        streamStatusRef.current = 'reconnecting'
+        setStreamStatus('reconnecting')
+      }
+      invalidateGeneration()
+      clearBuffers(true)
+      if (!fromFilterChange) {
+        setStreamResetSeq((n) => n + 1)
+      }
+    },
+    [
+      clearBuffers,
+      clearExitedCounts,
+      clearOverflowTimer,
+      invalidateGeneration,
+      resetNonLiveClock,
+      updatePaginationError,
+    ]
+  )
   handleExplicitResetRef.current = handleExplicitReset
 
   useEffect(() => {
     if (lastFiltersKeyRef.current !== filtersKey) {
       lastFiltersKeyRef.current = filtersKey
       hadKeyDataRef.current = hasCurrentKeyData
-      handleExplicitReset()
+      handleExplicitReset(true)
     }
   }, [filtersKey, handleExplicitReset, hasCurrentKeyData])
 
@@ -1287,9 +1337,15 @@ export function useLiveUsageLogs(
       return
     }
     clearNonLiveTimer()
+    const timerResetGen = resetGenerationRef.current
     nonLiveTimerRef.current = setTimeout(() => {
       nonLiveTimerRef.current = null
-      if (unmountedRef.current) return
+      if (
+        unmountedRef.current ||
+        resetGenerationRef.current !== timerResetGen
+      ) {
+        return
+      }
       nonLiveFallbackRef.current = true
       setNonLiveFallback(true)
     }, remaining)
@@ -1299,6 +1355,7 @@ export function useLiveUsageLogs(
     confirmedLive,
     effectiveSnapshotReady,
     filtersKey,
+    resetGeneration,
     resetNonLiveClock,
   ])
 
@@ -1505,6 +1562,7 @@ export function useLiveUsageLogs(
           }
 
           capturePaginationErrorRef.current()
+          cancelSupersededPollRef.current()
           isOwnCacheWriteRef.current = true
           try {
             qc.setQueryData<
@@ -1648,6 +1706,7 @@ export function useLiveUsageLogs(
           streamConfirmedRef.current = false
           setStreamConfirmed(false)
         }
+        cancelSupersededPollRef.current()
         if (resumed) return
         const eligibility = getCacheEligibilityRef.current()
         if (
