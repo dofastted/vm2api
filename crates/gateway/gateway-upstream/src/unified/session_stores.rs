@@ -1,7 +1,7 @@
 //! Session-scoped state stores (`PreviousResponseStore`, Gemini preset/tool continuation stores, outbound epoch & last message IDs).
 
 use super::{
-    AttemptDraft, BTreeMap, BTreeSet, CollectedFlatResponse, CompactString, DirectivePos,
+    Arc, AttemptDraft, BTreeMap, BTreeSet, CollectedFlatResponse, CompactString, DirectivePos,
     DirectiveRole, Duration, FlatBlock, FlatItem, FlatRole, FlatToolDef, FlatUsage,
     GeminiObservedToolCall, GeminiProviderResultMeta, HashMap, HashSet, Instant, Mutex,
     NormalizedFlatRequest, SystemDirective, TargetChannel, Value, VecDeque, WireProtocol,
@@ -1669,6 +1669,1425 @@ pub(super) enum GeminiTurnLogAction {
     SkipLog,
 }
 
+#[derive(Clone, Debug)]
+pub(super) enum GeminiToolContinuationStoreUpdate {
+    Noop,
+    Record {
+        account_id: String,
+        conversation_id: String,
+        session_id: Option<String>,
+        parent_request_id: String,
+        tool_calls: Vec<GeminiObservedToolCall>,
+        consumed_call_ids: Vec<String>,
+    },
+    Clear {
+        conversation_ids: Vec<String>,
+        consumed_call_ids: Vec<String>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct GeminiToolContinuationPlan {
+    pub(super) action: GeminiTurnLogAction,
+    pub(super) store_update: GeminiToolContinuationStoreUpdate,
+}
+
+/// Verifies whether an inbound trailing tool-result batch actually matches a
+/// candidate `by_conv_id` continuation entry so unrelated tabs/branches sharing
+/// the same `X-Session-Id` never bind to or fold into another turn's pending tools.
+pub(super) fn continuation_binding_matches_inbound(
+    binding: &GeminiToolContinuationEntry,
+    continuation_call_ids: &[String],
+    trailing_tool_result_count: usize,
+) -> bool {
+    if binding.pending_tool_calls.is_empty() || trailing_tool_result_count == 0 {
+        return false;
+    }
+    if continuation_call_ids.is_empty() {
+        return trailing_tool_result_count == binding.pending_tool_calls.len();
+    }
+    if trailing_tool_result_count != binding.pending_tool_calls.len()
+        || continuation_call_ids.len() != binding.pending_tool_calls.len()
+    {
+        return false;
+    }
+    let mut used = vec![false; binding.pending_tool_calls.len()];
+    for raw_cid in continuation_call_ids {
+        let cid = raw_cid.trim();
+        if cid.is_empty() {
+            return false;
+        }
+        let Some(pos) = binding
+            .pending_tool_calls
+            .iter()
+            .enumerate()
+            .position(|(idx, tc)| {
+                !used[idx]
+                    && (tc.call_id.trim() == cid
+                        || tc.raw_call_id.as_deref().map(str::trim) == Some(cid))
+            })
+        else {
+            return false;
+        };
+        used[pos] = true;
+    }
+    true
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DraftToolHistoryValidation {
+    CleanNoTools,
+    StrictlyPairedWithExplicitIds,
+    ContainsIdlessOrSyntheticToolIds,
+    UnresolvedPreviousResponseId,
+    BrokenToolPairing,
+}
+
+impl DraftToolHistoryValidation {
+    #[inline]
+    pub(crate) fn is_self_consistent(self) -> bool {
+        matches!(
+            self,
+            Self::CleanNoTools | Self::StrictlyPairedWithExplicitIds
+        )
+    }
+}
+
+fn validate_raw_anthropic_tool_history(body: &Value) -> DraftToolHistoryValidation {
+    let Some(messages) = body.get("messages").and_then(Value::as_array) else {
+        return DraftToolHistoryValidation::CleanNoTools;
+    };
+    let mut saw_tool = false;
+    let mut pending_ids: HashSet<String> = HashSet::new();
+    let mut cursor = 0usize;
+    while cursor < messages.len() {
+        let role = messages[cursor]
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let seg_start = cursor;
+        while cursor < messages.len()
+            && messages[cursor]
+                .get("role")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                == role
+        {
+            cursor += 1;
+        }
+        match role {
+            "assistant" => {
+                if !pending_ids.is_empty() {
+                    return DraftToolHistoryValidation::BrokenToolPairing;
+                }
+                for msg in &messages[seg_start..cursor] {
+                    if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
+                        for block in blocks {
+                            match block.get("type").and_then(Value::as_str) {
+                                Some("tool_use") => {
+                                    saw_tool = true;
+                                    let Some(id) = block
+                                        .get("id")
+                                        .and_then(Value::as_str)
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                    else {
+                                        return DraftToolHistoryValidation::ContainsIdlessOrSyntheticToolIds;
+                                    };
+                                    if is_idless_or_synthetic_gemini_call_id(id) {
+                                        return DraftToolHistoryValidation::ContainsIdlessOrSyntheticToolIds;
+                                    }
+                                    if block
+                                        .get("name")
+                                        .and_then(Value::as_str)
+                                        .map(str::trim)
+                                        .is_none_or(str::is_empty)
+                                    {
+                                        return DraftToolHistoryValidation::BrokenToolPairing;
+                                    }
+                                    if !pending_ids.insert(id.to_owned()) {
+                                        return DraftToolHistoryValidation::BrokenToolPairing;
+                                    }
+                                }
+                                Some("tool_result") => {
+                                    return DraftToolHistoryValidation::BrokenToolPairing;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            "user" => {
+                let mut result_count = 0usize;
+                let mut seen_results: HashSet<String> = HashSet::new();
+                for msg in &messages[seg_start..cursor] {
+                    if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
+                        for block in blocks {
+                            match block.get("type").and_then(Value::as_str) {
+                                Some("tool_result") => {
+                                    saw_tool = true;
+                                    result_count += 1;
+                                    let Some(id) = block
+                                        .get("tool_use_id")
+                                        .and_then(Value::as_str)
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                    else {
+                                        return DraftToolHistoryValidation::ContainsIdlessOrSyntheticToolIds;
+                                    };
+                                    if is_idless_or_synthetic_gemini_call_id(id) {
+                                        return DraftToolHistoryValidation::ContainsIdlessOrSyntheticToolIds;
+                                    }
+                                    if !seen_results.insert(id.to_owned())
+                                        || !pending_ids.remove(id)
+                                    {
+                                        return DraftToolHistoryValidation::BrokenToolPairing;
+                                    }
+                                }
+                                Some("tool_use") => {
+                                    return DraftToolHistoryValidation::BrokenToolPairing;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                if !pending_ids.is_empty() || (result_count == 0 && !seen_results.is_empty()) {
+                    return DraftToolHistoryValidation::BrokenToolPairing;
+                }
+            }
+            _ => {
+                if !pending_ids.is_empty() {
+                    return DraftToolHistoryValidation::BrokenToolPairing;
+                }
+                for msg in &messages[seg_start..cursor] {
+                    if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
+                        for block in blocks {
+                            if matches!(
+                                block.get("type").and_then(Value::as_str),
+                                Some("tool_use" | "tool_result")
+                            ) {
+                                return DraftToolHistoryValidation::BrokenToolPairing;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !pending_ids.is_empty() {
+        return DraftToolHistoryValidation::BrokenToolPairing;
+    }
+    if saw_tool {
+        DraftToolHistoryValidation::StrictlyPairedWithExplicitIds
+    } else {
+        DraftToolHistoryValidation::CleanNoTools
+    }
+}
+
+fn validate_raw_openai_chat_tool_history(body: &Value) -> DraftToolHistoryValidation {
+    let Some(messages) = body.get("messages").and_then(Value::as_array) else {
+        return DraftToolHistoryValidation::CleanNoTools;
+    };
+    let mut saw_tool = false;
+    let mut pending_ids: HashSet<String> = HashSet::new();
+    let mut seen_results_in_batch: HashSet<String> = HashSet::new();
+    for msg in messages {
+        let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
+        match role {
+            "system" | "developer" => {}
+            "function" => return DraftToolHistoryValidation::ContainsIdlessOrSyntheticToolIds,
+            "assistant" => {
+                if !pending_ids.is_empty() {
+                    return DraftToolHistoryValidation::BrokenToolPairing;
+                }
+                seen_results_in_batch.clear();
+                if msg.get("function_call").is_some_and(|v| !v.is_null()) {
+                    return DraftToolHistoryValidation::ContainsIdlessOrSyntheticToolIds;
+                }
+                if let Some(tool_calls) = msg.get("tool_calls").and_then(Value::as_array) {
+                    for tc in tool_calls {
+                        saw_tool = true;
+                        let Some(id) = tc
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        else {
+                            return DraftToolHistoryValidation::ContainsIdlessOrSyntheticToolIds;
+                        };
+                        if is_idless_or_synthetic_gemini_call_id(id) {
+                            return DraftToolHistoryValidation::ContainsIdlessOrSyntheticToolIds;
+                        }
+                        let name_ok = tc
+                            .get("function")
+                            .and_then(|f| f.get("name"))
+                            .or_else(|| tc.get("name"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .is_some_and(|s| !s.is_empty());
+                        if !name_ok || !pending_ids.insert(id.to_owned()) {
+                            return DraftToolHistoryValidation::BrokenToolPairing;
+                        }
+                    }
+                }
+            }
+            "tool" => {
+                saw_tool = true;
+                let Some(id) = msg
+                    .get("tool_call_id")
+                    .or_else(|| msg.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return DraftToolHistoryValidation::ContainsIdlessOrSyntheticToolIds;
+                };
+                if is_idless_or_synthetic_gemini_call_id(id) {
+                    return DraftToolHistoryValidation::ContainsIdlessOrSyntheticToolIds;
+                }
+                if !seen_results_in_batch.insert(id.to_owned()) || !pending_ids.remove(id) {
+                    return DraftToolHistoryValidation::BrokenToolPairing;
+                }
+            }
+            _ => {
+                if !pending_ids.is_empty() {
+                    return DraftToolHistoryValidation::BrokenToolPairing;
+                }
+                seen_results_in_batch.clear();
+            }
+        }
+    }
+    if !pending_ids.is_empty() {
+        return DraftToolHistoryValidation::BrokenToolPairing;
+    }
+    if saw_tool {
+        DraftToolHistoryValidation::StrictlyPairedWithExplicitIds
+    } else {
+        DraftToolHistoryValidation::CleanNoTools
+    }
+}
+
+fn validate_raw_gemini_tool_history(body: &Value) -> DraftToolHistoryValidation {
+    let Some(contents) = body.get("contents").and_then(Value::as_array) else {
+        return DraftToolHistoryValidation::CleanNoTools;
+    };
+    let mut saw_tool = false;
+    let mut pending_calls: HashMap<String, String> = HashMap::new();
+    let mut cursor = 0usize;
+    while cursor < contents.len() {
+        let is_model = contents[cursor]
+            .get("role")
+            .and_then(Value::as_str)
+            .is_some_and(|r| r == "model");
+        let seg_start = cursor;
+        while cursor < contents.len()
+            && contents[cursor]
+                .get("role")
+                .and_then(Value::as_str)
+                .is_some_and(|r| r == "model")
+                == is_model
+        {
+            cursor += 1;
+        }
+        if is_model {
+            if !pending_calls.is_empty() {
+                return DraftToolHistoryValidation::BrokenToolPairing;
+            }
+            for turn in &contents[seg_start..cursor] {
+                if let Some(parts) = turn.get("parts").and_then(Value::as_array) {
+                    for part in parts {
+                        if let Some(fc) = part
+                            .get("functionCall")
+                            .or_else(|| part.get("function_call"))
+                        {
+                            saw_tool = true;
+                            let Some(id) = fc
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            else {
+                                return DraftToolHistoryValidation::ContainsIdlessOrSyntheticToolIds;
+                            };
+                            if is_idless_or_synthetic_gemini_call_id(id) {
+                                return DraftToolHistoryValidation::ContainsIdlessOrSyntheticToolIds;
+                            }
+                            let Some(name) = fc
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            else {
+                                return DraftToolHistoryValidation::BrokenToolPairing;
+                            };
+                            if pending_calls
+                                .insert(id.to_owned(), name.to_owned())
+                                .is_some()
+                            {
+                                return DraftToolHistoryValidation::BrokenToolPairing;
+                            }
+                        }
+                        if part
+                            .get("functionResponse")
+                            .or_else(|| part.get("function_response"))
+                            .is_some()
+                        {
+                            return DraftToolHistoryValidation::BrokenToolPairing;
+                        }
+                    }
+                }
+            }
+        } else {
+            let mut seen_results: HashSet<String> = HashSet::new();
+            for turn in &contents[seg_start..cursor] {
+                if let Some(parts) = turn.get("parts").and_then(Value::as_array) {
+                    for part in parts {
+                        if let Some(fr) = part
+                            .get("functionResponse")
+                            .or_else(|| part.get("function_response"))
+                        {
+                            saw_tool = true;
+                            let Some(id) = fr
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            else {
+                                return DraftToolHistoryValidation::ContainsIdlessOrSyntheticToolIds;
+                            };
+                            if is_idless_or_synthetic_gemini_call_id(id) {
+                                return DraftToolHistoryValidation::ContainsIdlessOrSyntheticToolIds;
+                            }
+                            if !seen_results.insert(id.to_owned()) {
+                                return DraftToolHistoryValidation::BrokenToolPairing;
+                            }
+                            let Some(expected_name) = pending_calls.remove(id) else {
+                                return DraftToolHistoryValidation::BrokenToolPairing;
+                            };
+                            if let Some(resp_name) = fr
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                if !gemini_tool_names_match(resp_name, &expected_name) {
+                                    return DraftToolHistoryValidation::BrokenToolPairing;
+                                }
+                            }
+                        }
+                        if part
+                            .get("functionCall")
+                            .or_else(|| part.get("function_call"))
+                            .is_some()
+                        {
+                            return DraftToolHistoryValidation::BrokenToolPairing;
+                        }
+                    }
+                }
+            }
+            if !pending_calls.is_empty() {
+                return DraftToolHistoryValidation::BrokenToolPairing;
+            }
+        }
+    }
+    if !pending_calls.is_empty() {
+        return DraftToolHistoryValidation::BrokenToolPairing;
+    }
+    if saw_tool {
+        DraftToolHistoryValidation::StrictlyPairedWithExplicitIds
+    } else {
+        DraftToolHistoryValidation::CleanNoTools
+    }
+}
+
+fn validate_raw_openai_responses_tool_history(
+    body: &Value,
+    expanded_from_prev: bool,
+    draft_items: &[FlatItem],
+) -> DraftToolHistoryValidation {
+    let Some(input) = body.get("input").and_then(Value::as_array) else {
+        return DraftToolHistoryValidation::CleanNoTools;
+    };
+    let mut saw_tool = false;
+    if expanded_from_prev {
+        let draft_result_ids: HashSet<&str> = draft_items
+            .iter()
+            .filter_map(|item| match &item.block {
+                FlatBlock::ToolResult {
+                    call_id,
+                    output_text,
+                    ..
+                } if output_text != "[tool_result unavailable]" => Some(call_id.trim()),
+                _ => None,
+            })
+            .collect();
+        for item in input {
+            let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+            if matches!(item_type, "function_call" | "custom_tool_call") {
+                saw_tool = true;
+                let Some(id) = item
+                    .get("call_id")
+                    .or_else(|| item.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return DraftToolHistoryValidation::ContainsIdlessOrSyntheticToolIds;
+                };
+                if is_idless_or_synthetic_gemini_call_id(id) {
+                    return DraftToolHistoryValidation::ContainsIdlessOrSyntheticToolIds;
+                }
+            } else if matches!(
+                item_type,
+                "function_call_output" | "custom_tool_call_output"
+            ) {
+                saw_tool = true;
+                let Some(id) = item
+                    .get("call_id")
+                    .or_else(|| item.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return DraftToolHistoryValidation::ContainsIdlessOrSyntheticToolIds;
+                };
+                if is_idless_or_synthetic_gemini_call_id(id) {
+                    return DraftToolHistoryValidation::ContainsIdlessOrSyntheticToolIds;
+                }
+                if !draft_result_ids.contains(id) {
+                    return DraftToolHistoryValidation::BrokenToolPairing;
+                }
+            }
+        }
+        return if saw_tool {
+            DraftToolHistoryValidation::StrictlyPairedWithExplicitIds
+        } else {
+            DraftToolHistoryValidation::CleanNoTools
+        };
+    }
+
+    let mut pending_ids: HashSet<String> = HashSet::new();
+    let mut in_output_batch = false;
+    let mut seen_outputs: HashSet<String> = HashSet::new();
+    for item in input {
+        let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+        let item_role = item.get("role").and_then(Value::as_str).unwrap_or("");
+        if matches!(item_type, "function_call" | "custom_tool_call") {
+            if in_output_batch && !pending_ids.is_empty() {
+                return DraftToolHistoryValidation::BrokenToolPairing;
+            }
+            if in_output_batch {
+                in_output_batch = false;
+                seen_outputs.clear();
+            }
+            saw_tool = true;
+            let Some(id) = item
+                .get("call_id")
+                .or_else(|| item.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return DraftToolHistoryValidation::ContainsIdlessOrSyntheticToolIds;
+            };
+            if is_idless_or_synthetic_gemini_call_id(id) {
+                return DraftToolHistoryValidation::ContainsIdlessOrSyntheticToolIds;
+            }
+            if !pending_ids.insert(id.to_owned()) {
+                return DraftToolHistoryValidation::BrokenToolPairing;
+            }
+        } else if matches!(
+            item_type,
+            "function_call_output" | "custom_tool_call_output"
+        ) {
+            in_output_batch = true;
+            saw_tool = true;
+            let Some(id) = item
+                .get("call_id")
+                .or_else(|| item.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return DraftToolHistoryValidation::ContainsIdlessOrSyntheticToolIds;
+            };
+            if is_idless_or_synthetic_gemini_call_id(id) {
+                return DraftToolHistoryValidation::ContainsIdlessOrSyntheticToolIds;
+            }
+            if !seen_outputs.insert(id.to_owned()) || !pending_ids.remove(id) {
+                return DraftToolHistoryValidation::BrokenToolPairing;
+            }
+        } else if item_type == "reasoning" || item_role == "assistant" {
+            if in_output_batch {
+                if !pending_ids.is_empty() {
+                    return DraftToolHistoryValidation::BrokenToolPairing;
+                }
+                in_output_batch = false;
+                seen_outputs.clear();
+            }
+        } else if item_role == "system" || item_role == "developer" {
+            // Skip system/developer items
+        } else {
+            if !pending_ids.is_empty() {
+                return DraftToolHistoryValidation::BrokenToolPairing;
+            }
+            in_output_batch = false;
+            seen_outputs.clear();
+        }
+    }
+    if !pending_ids.is_empty() {
+        return DraftToolHistoryValidation::BrokenToolPairing;
+    }
+    if saw_tool {
+        DraftToolHistoryValidation::StrictlyPairedWithExplicitIds
+    } else {
+        DraftToolHistoryValidation::CleanNoTools
+    }
+}
+
+fn validate_flat_items_tool_history(items: &[FlatItem]) -> DraftToolHistoryValidation {
+    let mut saw_tool = false;
+    let mut pending_calls: HashMap<&str, &str> = HashMap::new();
+    let mut cursor = 0usize;
+    while cursor < items.len() {
+        let seg_role = items[cursor].role;
+        let seg_start = cursor;
+        while cursor < items.len() && items[cursor].role == seg_role {
+            cursor += 1;
+        }
+        match seg_role {
+            FlatRole::Assistant => {
+                if !pending_calls.is_empty() {
+                    return DraftToolHistoryValidation::BrokenToolPairing;
+                }
+                for item in &items[seg_start..cursor] {
+                    match &item.block {
+                        FlatBlock::ToolCall { call_id, name, .. } => {
+                            saw_tool = true;
+                            let cid = call_id.trim();
+                            if is_idless_or_synthetic_gemini_call_id(cid) {
+                                return DraftToolHistoryValidation::ContainsIdlessOrSyntheticToolIds;
+                            }
+                            if name.trim().is_empty()
+                                || pending_calls.insert(cid, name.trim()).is_some()
+                            {
+                                return DraftToolHistoryValidation::BrokenToolPairing;
+                            }
+                        }
+                        FlatBlock::ToolResult { .. } => {
+                            return DraftToolHistoryValidation::BrokenToolPairing;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            FlatRole::User => {
+                let mut seen_results: HashSet<&str> = HashSet::new();
+                for item in &items[seg_start..cursor] {
+                    match &item.block {
+                        FlatBlock::ToolResult {
+                            call_id,
+                            tool_name,
+                            output_text,
+                            ..
+                        } => {
+                            saw_tool = true;
+                            if output_text == "[tool_result unavailable]" {
+                                return DraftToolHistoryValidation::BrokenToolPairing;
+                            }
+                            let cid = call_id.trim();
+                            if is_idless_or_synthetic_gemini_call_id(cid) {
+                                return DraftToolHistoryValidation::ContainsIdlessOrSyntheticToolIds;
+                            }
+                            if !seen_results.insert(cid) {
+                                return DraftToolHistoryValidation::BrokenToolPairing;
+                            }
+                            let Some(expected_name) = pending_calls.remove(cid) else {
+                                return DraftToolHistoryValidation::BrokenToolPairing;
+                            };
+                            if let Some(tname) = tool_name
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                if !gemini_tool_names_match(tname, expected_name) {
+                                    return DraftToolHistoryValidation::BrokenToolPairing;
+                                }
+                            }
+                        }
+                        FlatBlock::ToolCall { .. } => {
+                            return DraftToolHistoryValidation::BrokenToolPairing;
+                        }
+                        _ => {}
+                    }
+                }
+                if !pending_calls.is_empty() {
+                    return DraftToolHistoryValidation::BrokenToolPairing;
+                }
+            }
+        }
+    }
+    if !pending_calls.is_empty() {
+        return DraftToolHistoryValidation::BrokenToolPairing;
+    }
+    if saw_tool {
+        DraftToolHistoryValidation::StrictlyPairedWithExplicitIds
+    } else {
+        DraftToolHistoryValidation::CleanNoTools
+    }
+}
+
+/// Validates both raw inbound JSON (before `gateway-ir` `invariants.rs` repairs
+/// missing/orphan tool results!) and post-expansion / post-sanitizer `AttemptDraft`
+/// items so reactive 400 retry and branch isolation never mask genuinely broken
+/// client tool histories or unresolved `previous_response_id` references.
+pub(crate) fn validate_gemini_tool_history_strictly_paired(
+    inbound_proto: WireProtocol,
+    raw_body: Option<&Value>,
+    draft: &AttemptDraft,
+) -> DraftToolHistoryValidation {
+    if draft
+        .passthrough()
+        .previous_response_id
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return DraftToolHistoryValidation::UnresolvedPreviousResponseId;
+    }
+    let raw_verdict = if let Some(body) = raw_body {
+        match inbound_proto {
+            WireProtocol::Anthropic => validate_raw_anthropic_tool_history(body),
+            WireProtocol::OpenAiChat => validate_raw_openai_chat_tool_history(body),
+            WireProtocol::Gemini => validate_raw_gemini_tool_history(body),
+            WireProtocol::OpenAiResponses => validate_raw_openai_responses_tool_history(
+                body,
+                draft.passthrough().responses_prev_expanded,
+                draft.items(),
+            ),
+        }
+    } else {
+        DraftToolHistoryValidation::CleanNoTools
+    };
+    if !raw_verdict.is_self_consistent() {
+        return raw_verdict;
+    }
+    let flat_verdict = validate_flat_items_tool_history(draft.items());
+    if !flat_verdict.is_self_consistent() {
+        return flat_verdict;
+    }
+    if matches!(
+        (raw_verdict, flat_verdict),
+        (DraftToolHistoryValidation::StrictlyPairedWithExplicitIds, _)
+            | (_, DraftToolHistoryValidation::StrictlyPairedWithExplicitIds)
+    ) {
+        DraftToolHistoryValidation::StrictlyPairedWithExplicitIds
+    } else {
+        DraftToolHistoryValidation::CleanNoTools
+    }
+}
+
+// ============================================================================
+// Gemini Conversation Lineage Store (Stateful Branch Isolation & Continuity)
+// ============================================================================
+
+pub(super) const GEMINI_CONVERSATION_LINEAGE_TTL: Duration = Duration::from_secs(60 * 60);
+
+pub(super) const GEMINI_CONVERSATION_LINEAGE_MAX: usize = 4_096;
+
+fn canonicalize_json_value(v: &Value) -> Value {
+    match v {
+        Value::Object(map) => {
+            let mut sorted: BTreeMap<String, Value> = BTreeMap::new();
+            for (k, val) in map {
+                sorted.insert(k.clone(), canonicalize_json_value(val));
+            }
+            let mut out = serde_json::Map::with_capacity(sorted.len());
+            for (k, val) in sorted {
+                out.insert(k, val);
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(canonicalize_json_value).collect()),
+        other => other.clone(),
+    }
+}
+
+fn canonicalize_json_str(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+        if let Ok(canon) = serde_json::to_string(&canonicalize_json_value(&parsed)) {
+            return canon;
+        }
+    }
+    trimmed.to_owned()
+}
+
+fn hash_len_prefixed(hasher: &mut sha2::Sha256, tag: &str, data: &str) {
+    use sha2::Digest;
+    hasher.update(tag.as_bytes());
+    hasher.update(b":");
+    hasher.update((data.len() as u64).to_be_bytes());
+    hasher.update(b":");
+    hasher.update(data.as_bytes());
+    hasher.update(b";");
+}
+
+/// Computes a canonical SHA-256 digest over contiguous role-merged non-thinking
+/// substantive blocks (`Text`, `ToolCall`, `ToolResult`, `Media`, `InlineToolOp`)
+/// so Turn N's settled head digest matches Turn N+1's `items[..=last_assistant_idx]`
+/// prefix digest even when clients drop `Thinking` blocks or re-serialize JSON keys.
+pub(crate) fn compute_gemini_items_lineage_digest(items: &[FlatItem]) -> Option<String> {
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    let mut saw_substantive = false;
+    let mut cursor = 0usize;
+    while cursor < items.len() {
+        let seg_role = items[cursor].role;
+        let seg_start = cursor;
+        while cursor < items.len() && items[cursor].role == seg_role {
+            cursor += 1;
+        }
+        let mut pending_text = String::new();
+        let mut role_emitted = false;
+        let ensure_role = |h: &mut sha2::Sha256, emitted: &mut bool, saw: &mut bool| {
+            if !*emitted {
+                let role_tag = match seg_role {
+                    FlatRole::User => "U",
+                    FlatRole::Assistant => "A",
+                };
+                hash_len_prefixed(h, "R", role_tag);
+                *emitted = true;
+                *saw = true;
+            }
+        };
+        let flush_text =
+            |h: &mut sha2::Sha256, buf: &mut String, emitted: &mut bool, saw: &mut bool| {
+                if !buf.is_empty() {
+                    ensure_role(h, emitted, saw);
+                    hash_len_prefixed(h, "T", buf);
+                    buf.clear();
+                }
+            };
+        for item in &items[seg_start..cursor] {
+            match &item.block {
+                FlatBlock::Thinking { .. } => {}
+                FlatBlock::Text { text, .. } => {
+                    if !text.is_empty() {
+                        pending_text.push_str(text);
+                    }
+                }
+                FlatBlock::ToolCall {
+                    call_id,
+                    name,
+                    args_json,
+                    ..
+                } => {
+                    flush_text(
+                        &mut hasher,
+                        &mut pending_text,
+                        &mut role_emitted,
+                        &mut saw_substantive,
+                    );
+                    ensure_role(&mut hasher, &mut role_emitted, &mut saw_substantive);
+                    let norm_id = if is_idless_or_synthetic_gemini_call_id(call_id) {
+                        ""
+                    } else {
+                        call_id.trim()
+                    };
+                    let norm_name =
+                        gateway_proto::wire::gemini::strip_gemini_tool_transport_prefixes(
+                            name.trim(),
+                        );
+                    let norm_args = canonicalize_json_str(args_json);
+                    hash_len_prefixed(&mut hasher, "TC_ID", norm_id);
+                    hash_len_prefixed(&mut hasher, "TC_NM", norm_name);
+                    hash_len_prefixed(&mut hasher, "TC_AR", &norm_args);
+                }
+                FlatBlock::ToolResult {
+                    call_id,
+                    output_text,
+                    is_error,
+                    ..
+                } => {
+                    flush_text(
+                        &mut hasher,
+                        &mut pending_text,
+                        &mut role_emitted,
+                        &mut saw_substantive,
+                    );
+                    ensure_role(&mut hasher, &mut role_emitted, &mut saw_substantive);
+                    let norm_id = if is_idless_or_synthetic_gemini_call_id(call_id) {
+                        ""
+                    } else {
+                        call_id.trim()
+                    };
+                    let norm_out = canonicalize_json_str(output_text);
+                    hash_len_prefixed(&mut hasher, "TR_ID", norm_id);
+                    hash_len_prefixed(&mut hasher, "TR_ER", if *is_error { "1" } else { "0" });
+                    hash_len_prefixed(&mut hasher, "TR_TX", &norm_out);
+                }
+                FlatBlock::Media(m) => {
+                    flush_text(
+                        &mut hasher,
+                        &mut pending_text,
+                        &mut role_emitted,
+                        &mut saw_substantive,
+                    );
+                    ensure_role(&mut hasher, &mut role_emitted, &mut saw_substantive);
+                    hash_len_prefixed(&mut hasher, "M_TY", m.media_type.as_str());
+                    match &m.source {
+                        gateway_ir::MediaSource::Base64 { data } => {
+                            hash_len_prefixed(&mut hasher, "M_B64", data);
+                        }
+                        gateway_ir::MediaSource::Text { data } => {
+                            hash_len_prefixed(&mut hasher, "M_TX", data);
+                        }
+                        gateway_ir::MediaSource::Url { url } => {
+                            hash_len_prefixed(&mut hasher, "M_URL", url);
+                        }
+                        gateway_ir::MediaSource::FileId { file_id } => {
+                            hash_len_prefixed(&mut hasher, "M_FID", file_id);
+                        }
+                    }
+                }
+                FlatBlock::InlineToolOp(_) => {
+                    flush_text(
+                        &mut hasher,
+                        &mut pending_text,
+                        &mut role_emitted,
+                        &mut saw_substantive,
+                    );
+                    ensure_role(&mut hasher, &mut role_emitted, &mut saw_substantive);
+                    hash_len_prefixed(&mut hasher, "IOP", "1");
+                }
+            }
+        }
+        flush_text(
+            &mut hasher,
+            &mut pending_text,
+            &mut role_emitted,
+            &mut saw_substantive,
+        );
+    }
+    saw_substantive.then(|| hex::encode(hasher.finalize()))
+}
+
+pub(crate) fn compute_gemini_prefix_through_last_assistant_digest(
+    items: &[FlatItem],
+) -> Option<String> {
+    let last_assistant_idx = items.iter().rposition(|item| {
+        item.role == FlatRole::Assistant && !matches!(item.block, FlatBlock::Thinking { .. })
+    })?;
+    compute_gemini_items_lineage_digest(&items[..=last_assistant_idx])
+}
+
+/// Derives a deterministic isolated branch `conversation_id` (`cs_<24hex>`) that
+/// satisfies `is_valid_gemini_conversation_id` without resetting shared `base_conv_id`.
+pub(crate) fn derive_branched_gemini_conversation_id(
+    base_conv_id: &str,
+    branch_seed: &str,
+    salt: u8,
+) -> String {
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(b"vm2_gem_branch_v1\0");
+    hasher.update(base_conv_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(branch_seed.as_bytes());
+    hasher.update(b"\0");
+    hasher.update([salt]);
+    let digest = hex::encode(hasher.finalize());
+    format!("cs_{}", &digest[..24])
+}
+
+pub(super) const GEMINI_LINEAGE_INFLIGHT_SAFETY_TTL: Duration = Duration::from_secs(15 * 60);
+
+#[derive(Debug)]
+pub(crate) struct GeminiLineageInflightGuard {
+    inner: Arc<Mutex<GeminiConversationLineageInner>>,
+    key: Option<(CompactString, String)>,
+    seq: u64,
+}
+
+impl Drop for GeminiLineageInflightGuard {
+    fn drop(&mut self) {
+        let Some(key) = self.key.take() else {
+            return;
+        };
+        if let Ok(mut guard) = self.inner.lock() {
+            if let Some(leases) = guard.inflight_by_conv.get_mut(&key) {
+                leases.retain(|&(s, _)| s != self.seq);
+                if leases.is_empty() {
+                    guard.inflight_by_conv.remove(&key);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) struct GeminiLineageResolution {
+    pub(crate) routed_conv_id: String,
+    pub(crate) branched: bool,
+    pub(crate) inflight_guard: Option<GeminiLineageInflightGuard>,
+}
+
+#[derive(Clone, Debug)]
+struct StoredConvHead {
+    base_conv_id: String,
+    head_digest: Option<String>,
+    pending_tool_calls: Vec<GeminiObservedToolCall>,
+    conflicted: bool,
+    updated_at: Instant,
+    seq: u64,
+}
+
+#[derive(Clone, Debug)]
+struct StoredPrefixRoute {
+    active_conv_id: String,
+    updated_at: Instant,
+    seq: u64,
+}
+
+#[derive(Debug, Default)]
+struct GeminiConversationLineageInner {
+    next_seq: u64,
+    head_by_conv: HashMap<(CompactString, String), StoredConvHead>,
+    head_order: VecDeque<((CompactString, String), u64)>,
+    route_by_prefix: HashMap<(CompactString, String, String), StoredPrefixRoute>,
+    route_order: VecDeque<((CompactString, String, String), u64)>,
+    inflight_by_conv: HashMap<(CompactString, String), Vec<(u64, Instant)>>,
+}
+
+impl GeminiConversationLineageInner {
+    fn bump_seq(&mut self) -> u64 {
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.next_seq
+    }
+
+    fn is_conv_inflight(&mut self, key: &(CompactString, String), now: Instant) -> bool {
+        let Some(leases) = self.inflight_by_conv.get_mut(key) else {
+            return false;
+        };
+        leases.retain(|&(_, started_at)| {
+            now.duration_since(started_at) <= GEMINI_LINEAGE_INFLIGHT_SAFETY_TTL
+        });
+        if leases.is_empty() {
+            self.inflight_by_conv.remove(key);
+            false
+        } else {
+            true
+        }
+    }
+
+    fn prune_heads(&mut self, now: Instant) {
+        while let Some((key, seq)) = self.head_order.front() {
+            match self.head_by_conv.get(key) {
+                None => {
+                    self.head_order.pop_front();
+                }
+                Some(stored) if stored.seq != *seq => {
+                    self.head_order.pop_front();
+                }
+                Some(stored)
+                    if now.duration_since(stored.updated_at) > GEMINI_CONVERSATION_LINEAGE_TTL
+                        || self.head_by_conv.len() > GEMINI_CONVERSATION_LINEAGE_MAX =>
+                {
+                    let (k, _) = self.head_order.pop_front().unwrap();
+                    self.head_by_conv.remove(&k);
+                }
+                Some(_) => break,
+            }
+        }
+    }
+
+    fn prune_routes(&mut self, now: Instant) {
+        while let Some((key, seq)) = self.route_order.front() {
+            match self.route_by_prefix.get(key) {
+                None => {
+                    self.route_order.pop_front();
+                }
+                Some(stored) if stored.seq != *seq => {
+                    self.route_order.pop_front();
+                }
+                Some(stored)
+                    if now.duration_since(stored.updated_at) > GEMINI_CONVERSATION_LINEAGE_TTL
+                        || self.route_by_prefix.len() > GEMINI_CONVERSATION_LINEAGE_MAX =>
+                {
+                    let (k, _) = self.route_order.pop_front().unwrap();
+                    self.route_by_prefix.remove(&k);
+                }
+                Some(_) => break,
+            }
+        }
+    }
+
+    fn upsert_head(
+        &mut self,
+        key: (CompactString, String),
+        mut entry: StoredConvHead,
+        now: Instant,
+    ) {
+        let seq = self.bump_seq();
+        entry.updated_at = now;
+        entry.seq = seq;
+        self.head_by_conv.insert(key.clone(), entry);
+        self.head_order.push_back((key, seq));
+        self.prune_heads(now);
+    }
+
+    fn upsert_route(
+        &mut self,
+        key: (CompactString, String, String),
+        active_conv_id: String,
+        now: Instant,
+    ) {
+        let seq = self.bump_seq();
+        self.route_by_prefix.insert(
+            key.clone(),
+            StoredPrefixRoute {
+                active_conv_id,
+                updated_at: now,
+                seq,
+            },
+        );
+        self.route_order.push_back((key, seq));
+        self.prune_routes(now);
+    }
+}
+
+fn reserve_inflight_locked(
+    inner_arc: &Arc<Mutex<GeminiConversationLineageInner>>,
+    guard: &mut GeminiConversationLineageInner,
+    key: (CompactString, String),
+    now: Instant,
+) -> GeminiLineageInflightGuard {
+    let seq = guard.bump_seq();
+    guard
+        .inflight_by_conv
+        .entry(key.clone())
+        .or_default()
+        .push((seq, now));
+    GeminiLineageInflightGuard {
+        inner: Arc::clone(inner_arc),
+        key: Some(key),
+        seq,
+    }
+}
+
+#[derive(Default)]
+pub struct GeminiConversationLineageStore {
+    inner: Arc<Mutex<GeminiConversationLineageInner>>,
+}
+
+impl GeminiConversationLineageStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn reserve_conv_inflight(
+        &self,
+        account_id: &str,
+        conv_id: &str,
+    ) -> Option<GeminiLineageInflightGuard> {
+        let acct = CompactString::new(account_id.trim());
+        let cid = conv_id.trim();
+        if acct.is_empty() || !is_valid_gemini_conversation_id(cid) {
+            return None;
+        }
+        let mut guard = self.inner.lock().ok()?;
+        let now = Instant::now();
+        Some(reserve_inflight_locked(
+            &self.inner,
+            &mut guard,
+            (acct, cid.to_owned()),
+            now,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn resolve_conversation_id(
+        &self,
+        account_id: &str,
+        base_conv_id: &str,
+        shared_items: &[FlatItem],
+        draft_self_consistent: bool,
+        base_has_unmatched_pending_tools: bool,
+        continuation_call_ids: &[String],
+        trailing_tool_result_count: usize,
+        force_branch_salt: Option<u8>,
+    ) -> GeminiLineageResolution {
+        let head_pending_compatible = |h: &StoredConvHead| -> bool {
+            if h.pending_tool_calls.is_empty() {
+                return trailing_tool_result_count == 0;
+            }
+            if trailing_tool_result_count != h.pending_tool_calls.len() {
+                return false;
+            }
+            if continuation_call_ids.is_empty() {
+                return true;
+            }
+            if continuation_call_ids.len() != h.pending_tool_calls.len() {
+                return false;
+            }
+            let mut used = vec![false; h.pending_tool_calls.len()];
+            for raw_cid in continuation_call_ids {
+                let cid = raw_cid.trim();
+                if cid.is_empty() {
+                    return false;
+                }
+                let Some(pos) = h
+                    .pending_tool_calls
+                    .iter()
+                    .enumerate()
+                    .position(|(idx, tc)| {
+                        !used[idx]
+                            && (tc.call_id.trim() == cid
+                                || tc.raw_call_id.as_deref().map(str::trim) == Some(cid))
+                    })
+                else {
+                    return false;
+                };
+                used[pos] = true;
+            }
+            true
+        };
+        let acct = CompactString::new(account_id.trim());
+        let base = base_conv_id.trim();
+        if acct.is_empty() || !is_valid_gemini_conversation_id(base) {
+            return GeminiLineageResolution {
+                routed_conv_id: base.to_owned(),
+                branched: false,
+                inflight_guard: None,
+            };
+        }
+        let prefix_digest = compute_gemini_prefix_through_last_assistant_digest(shared_items);
+        let full_digest = compute_gemini_items_lineage_digest(shared_items).unwrap_or_default();
+
+        let Ok(mut guard) = self.inner.lock() else {
+            return GeminiLineageResolution {
+                routed_conv_id: base.to_owned(),
+                branched: false,
+                inflight_guard: None,
+            };
+        };
+        let now = Instant::now();
+        guard.prune_heads(now);
+        guard.prune_routes(now);
+
+        if let Some(salt) = force_branch_salt {
+            for s in salt..=salt.saturating_add(32) {
+                let cand = derive_branched_gemini_conversation_id(base, &full_digest, s);
+                let cand_key = (acct.clone(), cand.clone());
+                let inflight = guard.is_conv_inflight(&cand_key, now);
+                let usable = !inflight
+                    && match guard.head_by_conv.get(&cand_key) {
+                        None => true,
+                        Some(h) => {
+                            !h.conflicted
+                                && prefix_digest.is_some()
+                                && h.head_digest.as_deref() == prefix_digest.as_deref()
+                                && head_pending_compatible(h)
+                        }
+                    };
+                if usable {
+                    let lease = reserve_inflight_locked(&self.inner, &mut guard, cand_key, now);
+                    return GeminiLineageResolution {
+                        routed_conv_id: cand,
+                        branched: true,
+                        inflight_guard: Some(lease),
+                    };
+                }
+            }
+            let unique_seed = format!("{full_digest}:seq{}", guard.bump_seq());
+            let cand = derive_branched_gemini_conversation_id(base, &unique_seed, salt);
+            let cand_key = (acct.clone(), cand.clone());
+            let lease = reserve_inflight_locked(&self.inner, &mut guard, cand_key, now);
+            return GeminiLineageResolution {
+                routed_conv_id: cand,
+                branched: true,
+                inflight_guard: Some(lease),
+            };
+        }
+
+        if let Some(ref pd) = prefix_digest {
+            let route_key = (acct.clone(), base.to_owned(), pd.clone());
+            if let Some(route) = guard.route_by_prefix.get(&route_key).cloned() {
+                let head_key = (acct.clone(), route.active_conv_id.clone());
+                let inflight = guard.is_conv_inflight(&head_key, now);
+                let head_ok = !inflight
+                    && guard.head_by_conv.get(&head_key).is_some_and(|h| {
+                        !h.conflicted
+                            && h.head_digest.as_deref() == Some(pd.as_str())
+                            && head_pending_compatible(h)
+                            && (route.active_conv_id != base || !base_has_unmatched_pending_tools)
+                    });
+                if head_ok {
+                    if let Some(existing_head) = guard.head_by_conv.get(&head_key).cloned() {
+                        guard.upsert_head(head_key.clone(), existing_head, now);
+                    }
+                    let branched = route.active_conv_id != base;
+                    guard.upsert_route(route_key, route.active_conv_id.clone(), now);
+                    let lease = reserve_inflight_locked(&self.inner, &mut guard, head_key, now);
+                    return GeminiLineageResolution {
+                        routed_conv_id: route.active_conv_id,
+                        branched,
+                        inflight_guard: Some(lease),
+                    };
+                }
+            }
+        }
+
+        let base_key = (acct.clone(), base.to_owned());
+        let base_inflight = guard.is_conv_inflight(&base_key, now);
+        let base_occupied_or_conflicted = base_has_unmatched_pending_tools
+            || base_inflight
+            || guard
+                .head_by_conv
+                .get(&base_key)
+                .is_some_and(|h| h.conflicted || h.head_digest.is_some());
+
+        if !base_occupied_or_conflicted {
+            let lease = reserve_inflight_locked(&self.inner, &mut guard, base_key, now);
+            return GeminiLineageResolution {
+                routed_conv_id: base.to_owned(),
+                branched: false,
+                inflight_guard: Some(lease),
+            };
+        }
+
+        if !draft_self_consistent {
+            return GeminiLineageResolution {
+                routed_conv_id: base.to_owned(),
+                branched: false,
+                inflight_guard: None,
+            };
+        }
+
+        for s in 0..=32u8 {
+            let cand = derive_branched_gemini_conversation_id(base, &full_digest, s);
+            let cand_key = (acct.clone(), cand.clone());
+            let inflight = guard.is_conv_inflight(&cand_key, now);
+            let usable = !inflight
+                && match guard.head_by_conv.get(&cand_key) {
+                    None => true,
+                    Some(h) => {
+                        !h.conflicted
+                            && prefix_digest.is_some()
+                            && h.head_digest.as_deref() == prefix_digest.as_deref()
+                            && head_pending_compatible(h)
+                    }
+                };
+            if usable {
+                let lease = reserve_inflight_locked(&self.inner, &mut guard, cand_key, now);
+                return GeminiLineageResolution {
+                    routed_conv_id: cand,
+                    branched: true,
+                    inflight_guard: Some(lease),
+                };
+            }
+        }
+
+        let unique_seed = format!("{full_digest}:seq{}", guard.bump_seq());
+        let cand = derive_branched_gemini_conversation_id(base, &unique_seed, 0);
+        let cand_key = (acct.clone(), cand.clone());
+        let lease = reserve_inflight_locked(&self.inner, &mut guard, cand_key, now);
+        GeminiLineageResolution {
+            routed_conv_id: cand,
+            branched: true,
+            inflight_guard: Some(lease),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_settled_turn(
+        &self,
+        account_id: &str,
+        base_conv_id: &str,
+        active_conv_id: &str,
+        base_items: &[FlatItem],
+        response_blocks: &[FlatBlock],
+        observed_tool_calls: &[GeminiObservedToolCall],
+        awaiting_tool_results: bool,
+    ) {
+        let acct = CompactString::new(account_id.trim());
+        let base = base_conv_id.trim();
+        let active = active_conv_id.trim();
+        if acct.is_empty()
+            || !is_valid_gemini_conversation_id(base)
+            || !is_valid_gemini_conversation_id(active)
+        {
+            return;
+        }
+        let mut full_items = base_items.to_vec();
+        append_collected_blocks_to_items(&mut full_items, response_blocks);
+        let Some(head_digest) = compute_gemini_items_lineage_digest(&full_items) else {
+            return;
+        };
+        let pending_tool_calls: Vec<GeminiObservedToolCall> = if awaiting_tool_results {
+            observed_tool_calls.to_vec()
+        } else {
+            Vec::new()
+        };
+        let Ok(mut guard) = self.inner.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        guard.upsert_head(
+            (acct.clone(), active.to_owned()),
+            StoredConvHead {
+                base_conv_id: base.to_owned(),
+                head_digest: Some(head_digest.clone()),
+                pending_tool_calls,
+                conflicted: false,
+                updated_at: now,
+                seq: 0,
+            },
+            now,
+        );
+        guard.upsert_route((acct, base.to_owned(), head_digest), active.to_owned(), now);
+    }
+
+    pub(crate) fn mark_conv_conflicted(
+        &self,
+        account_id: &str,
+        base_conv_id: &str,
+        conflicted_conv_id: &str,
+    ) {
+        let acct = CompactString::new(account_id.trim());
+        let base = base_conv_id.trim();
+        let conflicted = conflicted_conv_id.trim();
+        if acct.is_empty() || !is_valid_gemini_conversation_id(conflicted) {
+            return;
+        }
+        let Ok(mut guard) = self.inner.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        let key = (acct, conflicted.to_owned());
+        let prev = guard.head_by_conv.get(&key).cloned();
+        guard.upsert_head(
+            key,
+            StoredConvHead {
+                base_conv_id: prev
+                    .as_ref()
+                    .map(|p| p.base_conv_id.clone())
+                    .unwrap_or_else(|| base.to_owned()),
+                head_digest: prev.and_then(|p| p.head_digest),
+                pending_tool_calls: Vec::new(),
+                conflicted: true,
+                updated_at: now,
+                seq: 0,
+            },
+            now,
+        );
+    }
+}
+
 pub(super) fn clear_gemini_continuation_ids(
     store: &GeminiToolContinuationStore,
     reported_conv_id: Option<&str>,
@@ -1688,7 +3107,7 @@ pub(super) fn clear_gemini_continuation_ids(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn finalize_gemini_tool_continuation(
+pub(super) fn evaluate_gemini_tool_continuation(
     store: &GeminiToolContinuationStore,
     target_channel: TargetChannel,
     is_gemini_compact: bool,
@@ -1698,13 +3117,17 @@ pub(super) fn finalize_gemini_tool_continuation(
     outbound_conversation_id: Option<&str>,
     attempt_continuation_binding: Option<&GeminiToolContinuationEntry>,
     continuation_call_ids: &[String],
+    trailing_tool_result_count: usize,
     has_trailing_tool_results: bool,
     provider_meta: Option<&GeminiProviderResultMeta>,
     observed_tool_calls: &[GeminiObservedToolCall],
     usage: &FlatUsage,
-) -> GeminiTurnLogAction {
+) -> GeminiToolContinuationPlan {
     if target_channel != TargetChannel::GeminiCrag || is_gemini_compact {
-        return GeminiTurnLogAction::Normal;
+        return GeminiToolContinuationPlan {
+            action: GeminiTurnLogAction::Normal,
+            store_update: GeminiToolContinuationStoreUpdate::Noop,
+        };
     }
 
     let reported_conv_id = provider_meta
@@ -1720,7 +3143,16 @@ pub(super) fn finalize_gemini_tool_continuation(
     let effective_binding: Option<GeminiToolContinuationEntry> =
         attempt_continuation_binding.cloned().or_else(|| {
             if has_trailing_tool_results {
-                reported_conv_id.and_then(|cid| store.resolve_by_conv_id(cid))
+                reported_conv_id
+                    .and_then(|cid| store.resolve_by_conv_id(cid))
+                    .filter(|b| {
+                        b.account_id.as_str() == account_id
+                            && continuation_binding_matches_inbound(
+                                b,
+                                continuation_call_ids,
+                                trailing_tool_result_count,
+                            )
+                    })
             } else {
                 None
             }
@@ -1760,7 +3192,23 @@ pub(super) fn finalize_gemini_tool_continuation(
         request_id
     };
 
-    if awaiting_tool_results && !observed_tool_calls.is_empty() {
+    let collect_clear_convs = || {
+        let mut conv_ids: Vec<String> = Vec::with_capacity(2);
+        if let Some(c) = reported_conv_id.map(str::trim).filter(|s| !s.is_empty()) {
+            conv_ids.push(c.to_owned());
+        }
+        if let Some(c) = outbound_conversation_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !conv_ids.iter().any(|existing| existing == c) {
+                conv_ids.push(c.to_owned());
+            }
+        }
+        conv_ids
+    };
+
+    let store_update = if awaiting_tool_results && !observed_tool_calls.is_empty() {
         if let Some(conv_id) = reported_conv_id {
             let effective_sid = session_id
                 .map(str::trim)
@@ -1770,51 +3218,120 @@ pub(super) fn finalize_gemini_tool_continuation(
                         .as_ref()
                         .and_then(|b| b.session_id.as_deref())
                 });
-            store.record(
-                account_id,
-                conv_id,
-                effective_sid,
-                effective_parent_request_id,
-                observed_tool_calls,
-                continuation_call_ids,
-            );
+            GeminiToolContinuationStoreUpdate::Record {
+                account_id: account_id.to_owned(),
+                conversation_id: conv_id.to_owned(),
+                session_id: effective_sid.map(ToOwned::to_owned),
+                parent_request_id: effective_parent_request_id.to_owned(),
+                tool_calls: observed_tool_calls.to_vec(),
+                consumed_call_ids: continuation_call_ids.to_vec(),
+            }
         } else {
-            clear_gemini_continuation_ids(
-                store,
-                reported_conv_id,
-                outbound_conversation_id,
-                continuation_call_ids,
-            );
+            GeminiToolContinuationStoreUpdate::Clear {
+                conversation_ids: collect_clear_convs(),
+                consumed_call_ids: continuation_call_ids.to_vec(),
+            }
         }
     } else {
-        clear_gemini_continuation_ids(
-            store,
-            reported_conv_id,
-            outbound_conversation_id,
-            continuation_call_ids,
-        );
-    }
+        GeminiToolContinuationStoreUpdate::Clear {
+            conversation_ids: collect_clear_convs(),
+            consumed_call_ids: continuation_call_ids.to_vec(),
+        }
+    };
 
-    if !is_local_tool_drain {
-        return GeminiTurnLogAction::Normal;
-    }
+    let action = if !is_local_tool_drain {
+        GeminiTurnLogAction::Normal
+    } else if effective_parent_request_id.is_empty() {
+        GeminiTurnLogAction::SkipLog
+    } else {
+        let tools: Vec<String> = observed_tool_calls
+            .iter()
+            .filter_map(|tc| {
+                let trimmed = tc.name.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            })
+            .collect();
+        GeminiTurnLogAction::MergeIntoParent {
+            parent_request_id: effective_parent_request_id.to_owned(),
+            conversation_id: reported_conv_id.map(ToOwned::to_owned),
+            tools,
+        }
+    };
 
-    if effective_parent_request_id.is_empty() {
-        return GeminiTurnLogAction::SkipLog;
+    GeminiToolContinuationPlan {
+        action,
+        store_update,
     }
+}
 
-    let tools: Vec<String> = observed_tool_calls
-        .iter()
-        .filter_map(|tc| {
-            let trimmed = tc.name.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_owned())
-        })
-        .collect();
-    GeminiTurnLogAction::MergeIntoParent {
-        parent_request_id: effective_parent_request_id.to_owned(),
-        conversation_id: reported_conv_id.map(ToOwned::to_owned),
-        tools,
+pub(super) fn commit_gemini_tool_continuation(
+    store: &GeminiToolContinuationStore,
+    update: GeminiToolContinuationStoreUpdate,
+) {
+    match update {
+        GeminiToolContinuationStoreUpdate::Noop => {}
+        GeminiToolContinuationStoreUpdate::Record {
+            account_id,
+            conversation_id,
+            session_id,
+            parent_request_id,
+            tool_calls,
+            consumed_call_ids,
+        } => {
+            store.record(
+                &account_id,
+                &conversation_id,
+                session_id.as_deref(),
+                &parent_request_id,
+                &tool_calls,
+                &consumed_call_ids,
+            );
+        }
+        GeminiToolContinuationStoreUpdate::Clear {
+            conversation_ids,
+            consumed_call_ids,
+        } => {
+            let conv_refs: Vec<&str> = conversation_ids.iter().map(String::as_str).collect();
+            store.clear(&conv_refs, &consumed_call_ids);
+        }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn finalize_gemini_tool_continuation(
+    store: &GeminiToolContinuationStore,
+    target_channel: TargetChannel,
+    is_gemini_compact: bool,
+    account_id: &str,
+    request_id: &str,
+    session_id: Option<&str>,
+    outbound_conversation_id: Option<&str>,
+    attempt_continuation_binding: Option<&GeminiToolContinuationEntry>,
+    continuation_call_ids: &[String],
+    trailing_tool_result_count: usize,
+    has_trailing_tool_results: bool,
+    provider_meta: Option<&GeminiProviderResultMeta>,
+    observed_tool_calls: &[GeminiObservedToolCall],
+    usage: &FlatUsage,
+) -> GeminiTurnLogAction {
+    let plan = evaluate_gemini_tool_continuation(
+        store,
+        target_channel,
+        is_gemini_compact,
+        account_id,
+        request_id,
+        session_id,
+        outbound_conversation_id,
+        attempt_continuation_binding,
+        continuation_call_ids,
+        trailing_tool_result_count,
+        has_trailing_tool_results,
+        provider_meta,
+        observed_tool_calls,
+        usage,
+    );
+    commit_gemini_tool_continuation(store, plan.store_update);
+    plan.action
 }
 
 // ============================================================================

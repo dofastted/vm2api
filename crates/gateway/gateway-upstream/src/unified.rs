@@ -256,19 +256,47 @@ use response_stream::{
 };
 #[cfg(test)]
 use response_stream::{decode_upstream_json_events, hold_until_first_stream_commit};
+#[cfg(test)]
+pub(crate) use session_stores::compute_gemini_items_lineage_digest;
 pub(crate) use session_stores::restore_gemini_idless_continuation_call_ids;
 pub use session_stores::{
-    CodexResponseOwner, GeminiSessionAcp, GeminiSessionPresetStore, GeminiToolContinuationEntry,
-    GeminiToolContinuationStore, PreviousResponseStore, ResponseMetadata,
+    CodexResponseOwner, GeminiConversationLineageStore, GeminiSessionAcp, GeminiSessionPresetStore,
+    GeminiToolContinuationEntry, GeminiToolContinuationStore, PreviousResponseStore,
+    ResponseMetadata,
+};
+pub(crate) use session_stores::{
+    DraftToolHistoryValidation, GeminiLineageInflightGuard,
+    validate_gemini_tool_history_strictly_paired,
 };
 use session_stores::{
     GeminiTurnLogAction, append_collected_blocks_to_items, build_unified_outbound_epoch,
     clear_gemini_continuation_ids, collect_response_custom_call_ids,
-    collect_response_namespaced_tools, extract_trailing_tool_result_call_ids,
-    finalize_gemini_tool_continuation, lookup_session_last_message_id,
-    normalize_frozen_gemini_preset, record_session_last_message_id,
+    collect_response_namespaced_tools, continuation_binding_matches_inbound,
+    extract_trailing_tool_result_call_ids, finalize_gemini_tool_continuation,
+    lookup_session_last_message_id, normalize_frozen_gemini_preset, record_session_last_message_id,
     resolve_stable_outbound_epoch_generation, response_history_directives,
 };
+
+fn is_craggemini_stateful_tool_mismatch_400(
+    status: u16,
+    code: Option<&str>,
+    message: &str,
+    raw_error_json: Option<&str>,
+) -> bool {
+    if status != 400 {
+        return false;
+    }
+    let contains_phrase = |raw: &str| {
+        let lower = raw.to_ascii_lowercase();
+        lower.contains("unmatched_tool_result")
+            || lower.contains("no matching call in this conversation")
+            || lower.contains("no matching pending tool")
+            || lower.contains("a tool batch requires exactly one result for each tool_use id")
+    };
+    code.is_some_and(contains_phrase)
+        || contains_phrase(message)
+        || raw_error_json.is_some_and(contains_phrase)
+}
 
 pub use gateway_proto::convert::InboundEndpointKind;
 
@@ -1303,6 +1331,7 @@ impl FailoverRunner {
             let mut codex_enc_retried = false;
             let mut codex_401_refreshed = false;
             let mut gemini_compact_trim_pass = 0u8;
+            let mut gemini_state_mismatch_retry_salt: Option<u8> = None;
             let mut auto_fallback_to_crag_used = false;
             let mut beta_strip_retries = 0u8;
             let mut thinking_sig_retried = false;
@@ -1499,6 +1528,10 @@ impl FailoverRunner {
                     session_acp,
                     mut pending_sanitizer_commit,
                     attempt_continuation_call_ids,
+                    attempt_base_gemini_conv_id,
+                    attempt_routed_gemini_conv_id,
+                    attempt_gemini_lineage_lease,
+                    attempt_draft_tool_validation,
                     resolved_cache_ttl,
                 } = match self
                     .prepare_attempt_draft(
@@ -1518,6 +1551,7 @@ impl FailoverRunner {
                             is_ephemeral_probe,
                             sticky_switched,
                             gemini_compact_trim_pass,
+                            gemini_state_mismatch_retry_salt,
                             gemini_owner_scope_str: &gemini_owner_scope_str,
                             effective_pre_session_id: &effective_pre_session_id,
                             direct_continuation_binding: &direct_continuation_binding,
@@ -2151,12 +2185,39 @@ impl FailoverRunner {
                 // #4496: WebSocket turns report the account windows in-stream
                 // (`codex.rate_limits`), not in per-turn response headers. Observe the body for
                 // every Codex attempt, whichever transport or response path consumes it.
+                // Also attach passive Codex degradation detection (`x-codex-safety-buffering-*`
+                // headers + `response.top_p`) BEFORE downstream sanitization strips them.
+                let mut codex_degraded_cell: Option<Arc<crate::codex_degraded::CodexDegradedCell>> =
+                    None;
                 if target_channel == TargetChannel::CodexOAuth {
+                    if up_status.is_success() {
+                        let request_specified_top_p = shared_flat.params.top_p.is_some()
+                            || inbound_body_json.get("top_p").is_some_and(|v| !v.is_null())
+                            || inbound_body_json
+                                .get("response")
+                                .and_then(|r| r.get("top_p"))
+                                .is_some_and(|v| !v.is_null());
+                        let is_audio_probe = crate::codex_degraded::is_openai_degraded_audio_probe(
+                            &ctx.headers,
+                            facts.session_key.as_deref(),
+                        );
+                        codex_degraded_cell = crate::codex_degraded::CodexDegradedCell::new(
+                            node.node_id.as_str(),
+                            slot_ctx.account_id.as_str(),
+                            ctx.request_id.as_str(),
+                            upstream_model.as_str(),
+                            &up_headers,
+                            request_specified_top_p,
+                            is_audio_probe,
+                            self.codex_degraded_passive_hook().cloned(),
+                        );
+                    }
                     let (tap, frame_quota) = self.codex_rate_limit_tap(
                         node.node_key.clone(),
                         node.node_id.as_str(),
                         node.codex_grant.clone(),
                     );
+                    let tap = tap.with_degraded_observer(codex_degraded_cell.clone());
                     up_stream = up_stream.with_codex_rate_limit_tap(tap);
                     if let Some((guard, _)) = active_lease.as_mut() {
                         guard.set_frame_quota(Some(frame_quota));
@@ -2543,6 +2604,42 @@ impl FailoverRunner {
                         continue;
                     }
 
+                    // Cold-start reactive 400 self-heal for CRAGGemini stateful tool/conversation
+                    // mismatch (e.g. `vm2api` restarted or TTL expired while CRAGGemini still holds
+                    // stale session state on `base_conv_id`). Never sends `x-craggemini-session-reset`
+                    // and never clears sibling continuation bindings — isolates onto `cs_<branch>`.
+                    if target_channel == TargetChannel::GeminiCrag
+                        && !is_gemini_compact
+                        && !is_ephemeral_probe
+                        && gemini_state_mismatch_retry_salt.is_none()
+                        && attempt_base_gemini_conv_id.is_some()
+                        && attempt_draft_tool_validation.is_self_consistent()
+                        && is_craggemini_stateful_tool_mismatch_400(
+                            up_status.as_u16(),
+                            None,
+                            &err_text,
+                            None,
+                        )
+                    {
+                        if let Some(base_cid) = attempt_base_gemini_conv_id.as_deref() {
+                            let conflicted_cid =
+                                attempt_routed_gemini_conv_id.as_deref().unwrap_or(base_cid);
+                            self.gemini_conversation_lineage().mark_conv_conflicted(
+                                slot_ctx.account_id.as_str(),
+                                base_cid,
+                                conflicted_cid,
+                            );
+                        }
+                        gemini_state_mismatch_retry_salt = Some(1);
+                        tracing::warn!(
+                            request_id = %ctx.request_id,
+                            env_id = %node.node_id,
+                            status = up_status.as_u16(),
+                            "craggemini returned stateful tool mismatch 400 for self-consistent draft; retrying once on same slot with isolated branch conversation_id"
+                        );
+                        continue;
+                    }
+
                     let is_ctx_overflow_precheck = is_context_length_exceeded_message(&err_text);
                     if target_channel == TargetChannel::GoogleAiPlan
                         && allow_fallback_to_crag
@@ -2912,13 +3009,25 @@ impl FailoverRunner {
                             .as_deref()
                             .map(str::trim)
                             .is_some_and(|s| !s.is_empty());
+                        let risk_400_code_override = (target_channel == TargetChannel::GeminiCrag
+                            && !is_gemini_compact
+                            && attempt_draft_tool_validation.is_self_consistent()
+                            && is_craggemini_stateful_tool_mismatch_400(
+                                up_status.as_u16(),
+                                Some(canonical.code.as_str()),
+                                &err_text,
+                                None,
+                            ))
+                        .then_some("state_reference_invalid");
+                        let effective_risk_code =
+                            risk_400_code_override.unwrap_or(canonical.code.as_str());
                         self.pre_dispatch().remember_upstream_400_replay(
                             Some(ctx.api_key.id.as_str()),
                             inbound_proto.as_str(),
                             ctx.path.as_str(),
                             ctx.raw_body.as_ref(),
                             up_status.as_u16(),
-                            Some(canonical.code.as_str()),
+                            Some(effective_risk_code),
                             &err_text,
                             None,
                             ctx.request_id.as_str(),
@@ -2928,7 +3037,7 @@ impl FailoverRunner {
                                 risk_principal,
                                 ctx.request_id.to_string(),
                                 up_status.as_u16(),
-                                Some(canonical.code.to_string()),
+                                Some(effective_risk_code.to_owned()),
                                 err_text.clone(),
                                 None,
                                 is_auto_mode_classifier,
@@ -2938,7 +3047,7 @@ impl FailoverRunner {
                             .await;
                         if let Some(verdict) = classify_upstream_400_error(
                             up_status.as_u16(),
-                            Some(canonical.code.as_str()),
+                            Some(effective_risk_code),
                             &err_text,
                             None,
                         ) {
@@ -2951,7 +3060,7 @@ impl FailoverRunner {
                                     flatten_headers_lowercase(&ctx.headers),
                                     ctx.request_id.to_string(),
                                     up_status.as_u16(),
-                                    Some(canonical.code.to_string()),
+                                    Some(effective_risk_code.to_owned()),
                                     err_text.clone(),
                                     None,
                                     ctx.api_key.trusts_inbound_device_id() && allow_device_ban,
@@ -3549,7 +3658,10 @@ impl FailoverRunner {
                                         attempt_continuation_binding: &attempt_continuation_binding,
                                         attempt_continuation_call_ids:
                                             &attempt_continuation_call_ids,
+                                        trailing_tool_result_count,
                                         has_trailing_tool_results,
+                                        attempt_base_gemini_conv_id: attempt_base_gemini_conv_id
+                                            .as_deref(),
                                         effective_cache_ttl,
                                         effective_fast_mode,
                                         jev_state: &jev_state,
@@ -3559,13 +3671,47 @@ impl FailoverRunner {
                                         inflight_token: &inflight_token,
                                         log_cfg,
                                         attempt_outbound_capture,
+                                        codex_degraded_cell: codex_degraded_cell.clone(),
                                     },
                                 )
                                 .await?;
+                            drop(attempt_gemini_lineage_lease);
                             return Ok(UnifiedExecutionOutcome::Immediate(rendered));
                         }
                         Err(err) => {
                             cancel_state.reset_attempt_observed_billing();
+                            if target_channel == TargetChannel::GeminiCrag
+                                && !is_gemini_compact
+                                && !is_ephemeral_probe
+                                && gemini_state_mismatch_retry_salt.is_none()
+                                && attempt_base_gemini_conv_id.is_some()
+                                && attempt_draft_tool_validation.is_self_consistent()
+                                && is_craggemini_stateful_tool_mismatch_400(
+                                    err.status,
+                                    Some(err.code.as_str()),
+                                    &err.message,
+                                    decoder.gemini_last_error_json(),
+                                )
+                            {
+                                if let Some(base_cid) = attempt_base_gemini_conv_id.as_deref() {
+                                    let conflicted_cid = attempt_routed_gemini_conv_id
+                                        .as_deref()
+                                        .unwrap_or(base_cid);
+                                    self.gemini_conversation_lineage().mark_conv_conflicted(
+                                        slot_ctx.account_id.as_str(),
+                                        base_cid,
+                                        conflicted_cid,
+                                    );
+                                }
+                                gemini_state_mismatch_retry_salt = Some(1);
+                                tracing::warn!(
+                                    request_id = %ctx.request_id,
+                                    env_id = %node.node_id,
+                                    status = err.status,
+                                    "craggemini non-stream returned stateful tool mismatch 400; retrying once on same slot with isolated branch conversation_id"
+                                );
+                                continue;
+                            }
                             if target_channel == TargetChannel::GoogleAiPlan
                                 && allow_fallback_to_crag
                                 && !auto_fallback_to_crag_used
@@ -3771,7 +3917,9 @@ impl FailoverRunner {
                                         clear_gemini_continuation_ids(
                                             self.gemini_tool_continuations(),
                                             None,
-                                            attempt_outbound_session_id.as_deref(),
+                                            attempt_continuation_binding
+                                                .as_ref()
+                                                .map(|b| b.conversation_id.as_str()),
                                             &attempt_continuation_call_ids,
                                         );
                                     }
@@ -4219,7 +4367,9 @@ impl FailoverRunner {
                                         clear_gemini_continuation_ids(
                                             self.gemini_tool_continuations(),
                                             None,
-                                            attempt_outbound_session_id.as_deref(),
+                                            attempt_continuation_binding
+                                                .as_ref()
+                                                .map(|b| b.conversation_id.as_str()),
                                             &attempt_continuation_call_ids,
                                         );
                                     }
@@ -4401,6 +4551,7 @@ impl FailoverRunner {
                                 effective_fast_mode,
                                 jev_state_clone,
                                 intercept_clone,
+                                codex_degraded_cell: codex_degraded_cell.clone(),
                             },
                         ));
 
@@ -4436,6 +4587,38 @@ impl FailoverRunner {
                         Ok(v) => v,
                         Err(err) => {
                             cancel_state.reset_attempt_observed_billing();
+                            if target_channel == TargetChannel::GeminiCrag
+                                && !is_gemini_compact
+                                && !is_ephemeral_probe
+                                && gemini_state_mismatch_retry_salt.is_none()
+                                && attempt_base_gemini_conv_id.is_some()
+                                && attempt_draft_tool_validation.is_self_consistent()
+                                && is_craggemini_stateful_tool_mismatch_400(
+                                    err.status,
+                                    Some(err.code.as_str()),
+                                    &err.message,
+                                    decoder.gemini_last_error_json(),
+                                )
+                            {
+                                if let Some(base_cid) = attempt_base_gemini_conv_id.as_deref() {
+                                    let conflicted_cid = attempt_routed_gemini_conv_id
+                                        .as_deref()
+                                        .unwrap_or(base_cid);
+                                    self.gemini_conversation_lineage().mark_conv_conflicted(
+                                        slot_ctx.account_id.as_str(),
+                                        base_cid,
+                                        conflicted_cid,
+                                    );
+                                }
+                                gemini_state_mismatch_retry_salt = Some(1);
+                                tracing::warn!(
+                                    request_id = %ctx.request_id,
+                                    env_id = %node.node_id,
+                                    status = err.status,
+                                    "craggemini pre-commit stream returned stateful tool mismatch 400; retrying once on same slot with isolated branch conversation_id"
+                                );
+                                continue;
+                            }
                             if target_channel == TargetChannel::GoogleAiPlan
                                 && allow_fallback_to_crag
                                 && !auto_fallback_to_crag_used
@@ -4724,22 +4907,37 @@ impl FailoverRunner {
                     let id_map = draft.id_map.clone();
                     let prev_store = Arc::clone(self.previous_responses());
                     let gemini_cont_store = Arc::clone(self.gemini_tool_continuations());
+                    let gemini_lineage_store = Arc::clone(self.gemini_conversation_lineage());
                     let gemini_preset_store = Arc::clone(self.gemini_session_presets());
                     let stream_frozen_preset = slot_ctx.persona_preset.clone();
                     let stream_session_acp = session_acp.clone();
                     let stream_is_ephemeral_probe = is_ephemeral_probe;
+                    let stream_base_gemini_conv_id = attempt_base_gemini_conv_id;
+                    let stream_gemini_lineage_lease = attempt_gemini_lineage_lease;
                     let stream_continuation_binding = attempt_continuation_binding;
                     let stream_continuation_call_ids = attempt_continuation_call_ids.clone();
+                    let stream_trailing_tool_result_count = trailing_tool_result_count;
                     let stream_has_trailing_tool_results = has_trailing_tool_results;
                     let stream_session_id_for_cont = session_id.to_string();
                     let record_prev = inbound_proto == WireProtocol::OpenAiResponses
                         && ctx.endpoint_kind != InboundEndpointKind::OpenAiResponsesCompact;
+                    let record_gemini_lineage = target_channel == TargetChannel::GeminiCrag
+                        && !is_gemini_compact
+                        && !is_ephemeral_probe
+                        && stream_base_gemini_conv_id.is_some();
                     let (base_dirs, base_items, base_tools, base_custom_call_ids) = if record_prev {
                         (
                             response_history_directives(&shared_flat),
                             shared_flat.items.clone(),
                             shared_flat.tools.clone(),
                             shared_flat.passthrough.custom_tool_call_ids.clone(),
+                        )
+                    } else if record_gemini_lineage {
+                        (
+                            Vec::new(),
+                            shared_flat.items.clone(),
+                            Vec::new(),
+                            BTreeSet::new(),
                         )
                     } else {
                         (Vec::new(), Vec::new(), Vec::new(), BTreeSet::new())
@@ -4862,6 +5060,7 @@ impl FailoverRunner {
                             generic_persona_mask,
                             generic_persona_hide,
                             record_prev,
+                            record_gemini_lineage,
                             initial_events,
                             initial_extra_billing,
                             decoder,
@@ -4872,7 +5071,11 @@ impl FailoverRunner {
                             tx,
                             is_gemini_compact,
                             gemini_cont_store,
+                            gemini_lineage_store,
+                            stream_base_gemini_conv_id,
+                            stream_gemini_lineage_lease,
                             stream_continuation_call_ids,
+                            stream_trailing_tool_result_count,
                             lease_guard,
                             stream_diagnostics,
                             stream_already_eof,
@@ -4918,6 +5121,7 @@ impl FailoverRunner {
                             stream_outbound_capture,
                             client_cancel: Some(client_cancel.clone()),
                             codex_graceful_interrupt,
+                            codex_degraded_cell: codex_degraded_cell.clone(),
                         },
                     ));
 

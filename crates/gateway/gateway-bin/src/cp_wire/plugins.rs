@@ -26,6 +26,7 @@ use crate::cp_wire::slots::{ResyncCallback, SlotPlane};
 /// `CpRoutesState`, and `vm2_store::Store`.
 pub struct GatewayOpenAiDegradedWorld {
     pub slots: Arc<SlotPlane>,
+    pub engine: Arc<scheduler_core::SchedulerEngine>,
     pub monitors_shared: MonitorShared,
     pub patch_runtime: Option<Arc<dyn SlotPatchRuntime>>,
     pub cp_routes: Arc<CpRoutesState>,
@@ -410,6 +411,19 @@ impl OpenAiDegradedWorld for GatewayOpenAiDegradedWorld {
         })
     }
 
+    fn get_slot_state<'a>(
+        &'a self,
+        vm_id: &'a str,
+    ) -> BoxFut<'a, Result<Option<PluginSlotStateRecord>, String>> {
+        Box::pin(async move {
+            self.store
+                .plugins()
+                .get_slot_state(PLUGIN_ID, vm_id)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
     fn save_slot_state<'a>(
         &'a self,
         rec: &'a PluginSlotStateRecord,
@@ -422,6 +436,29 @@ impl OpenAiDegradedWorld for GatewayOpenAiDegradedWorld {
                 .await
                 .map_err(|e| e.to_string())?;
             committed.publish(self.store.cache().as_ref());
+            Ok(())
+        })
+    }
+
+    fn set_degraded_restricted<'a>(
+        &'a self,
+        vm_id: &'a str,
+        restricted: bool,
+        _reason: Option<&'a str>,
+    ) -> BoxFut<'a, Result<(), String>> {
+        let node_key = compact_str::CompactString::from(format!("codex_vm:{vm_id}"));
+        let engine = Arc::clone(&self.engine);
+        let on_resync = Arc::clone(&self.on_resync);
+        Box::pin(async move {
+            engine.update_telemetry(scheduler_proto::TelemetryBatchRequest {
+                source: scheduler_proto::TelemetrySource::Full,
+                nodes: vec![scheduler_proto::NodeTelemetryUpdate {
+                    node_key,
+                    openai_degraded_restricted: Some(restricted),
+                    ..Default::default()
+                }],
+            });
+            on_resync("plugin_openai_degraded_restrict");
             Ok(())
         })
     }
@@ -532,6 +569,25 @@ impl PluginRuntime for GatewayPlugins {
             "results": out.results,
         }))
     }
+
+    async fn recover_plugin_slot(&self, id: &str, body: &Value) -> Result<Value, PluginApiError> {
+        if id != PLUGIN_ID {
+            return Err(PluginApiError::not_found(
+                "plugin_not_found",
+                format!("未知插件: {id}"),
+            ));
+        }
+        let vm_id = body
+            .get("vm_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| PluginApiError::bad_request("invalid_vm_id", "缺少 vm_id"))?;
+        self.openai_degraded
+            .recover_slot(vm_id)
+            .await
+            .map_err(map_err)
+    }
 }
 
 /// Late-bound plugin runtime holder attached to `PanelState` before monitors are constructed.
@@ -585,6 +641,13 @@ impl PluginRuntime for LatePlugins {
         self.get()
             .ok_or_else(plugins_not_ready)?
             .run_plugin(id, body)
+            .await
+    }
+
+    async fn recover_plugin_slot(&self, id: &str, body: &Value) -> Result<Value, PluginApiError> {
+        self.get()
+            .ok_or_else(plugins_not_ready)?
+            .recover_plugin_slot(id, body)
             .await
     }
 }

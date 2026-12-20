@@ -1467,6 +1467,7 @@ async fn risk_snapshot_store_caches_policy_and_escalates_device_violations() {
         RiskStoreConfig {
             refresh_interval: Duration::from_secs(60),
             ban_steps_min: vec![10, 10, 0],
+            ..RiskStoreConfig::default()
         },
     );
 
@@ -4600,25 +4601,25 @@ async fn seat_schema(pg: &TestPg, legacy: Option<&str>) {
     }
     client
         .batch_execute(include_str!(
-            "../../../../migrations/045_scheduler_session_seats.sql"
+            "../../../../migrations/046_scheduler_session_seats.sql"
         ))
         .await
         .unwrap();
     client
         .batch_execute(include_str!(
-            "../../../../migrations/046_scheduler_sticky_callers.sql"
+            "../../../../migrations/047_scheduler_sticky_callers.sql"
         ))
         .await
         .unwrap();
     client
         .batch_execute(include_str!(
-            "../../../../migrations/047_scheduler_stand_in.sql"
+            "../../../../migrations/048_scheduler_stand_in.sql"
         ))
         .await
         .unwrap();
     client
         .batch_execute(include_str!(
-            "../../../../migrations/048_scheduler_seat_retirement.sql"
+            "../../../../migrations/049_scheduler_seat_retirement.sql"
         ))
         .await
         .unwrap();

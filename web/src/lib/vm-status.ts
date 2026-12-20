@@ -44,6 +44,7 @@ export const RESTRICT_REASON_LABELS: Readonly<Record<string, string>> = {
   quota_gate_reached: '额度触线',
   new_sessions_blocked: '只接老会话，不开新会话',
   active_hours_rest: '休息时段',
+  openai_degraded: '模型降级',
 }
 
 export const UNAVAILABLE_REASON_LABELS: Readonly<Record<string, string>> = {

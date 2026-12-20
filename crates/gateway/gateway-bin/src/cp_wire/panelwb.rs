@@ -131,28 +131,38 @@ pub async fn lifecycle_rows(
 }
 
 /// Panel evidence index (`PG evidence_files` + `<data_dir>/evidence`) wired with live capture
-/// counters from [`GatewayObservabilityStore`].
+/// counters from [`GatewayObservabilityStore`] and optional hot `routing.evidence` config reader
+/// preserving `KIN_EVIDENCE_ENABLED` overrides.
 pub fn evidence_store(
     data_dir: &Path,
     env: &vm2_core::EnvMap,
     routing_doc: &Value,
     observability: Option<Arc<GatewayObservabilityStore>>,
+    live_routing: Option<Arc<dyn Fn() -> Value + Send + Sync>>,
 ) -> Arc<vm2_panel::p5::EvidenceStore> {
-    let raw = routing_doc
-        .get("evidence")
-        .filter(|v| vm2_panel::handlers::slots::js::truthy(Some(v)))
-        .cloned()
-        .unwrap_or_else(|| Value::Object(Map::new()));
-    let raw = if raw.is_object() {
-        raw
-    } else {
-        Value::Object(Map::new())
-    };
-    let mut store = vm2_panel::p5::EvidenceStore::new(
-        data_dir.join("evidence"),
-        &raw,
-        env.get("KIN_EVIDENCE_ENABLED"),
-    );
+    fn extract_evidence_raw(doc: &Value) -> Value {
+        let raw = doc
+            .get("evidence")
+            .filter(|v| vm2_panel::handlers::slots::js::truthy(Some(v)))
+            .cloned()
+            .unwrap_or_else(|| Value::Object(Map::new()));
+        if raw.is_object() {
+            raw
+        } else {
+            Value::Object(Map::new())
+        }
+    }
+    let env_enabled = env.get("KIN_EVIDENCE_ENABLED").map(str::to_owned);
+    let raw = extract_evidence_raw(routing_doc);
+    let mut store =
+        vm2_panel::p5::EvidenceStore::new(data_dir.join("evidence"), &raw, env_enabled.as_deref());
+    if let Some(routing_fn) = live_routing {
+        store.live_config = Some(Arc::new(move || {
+            let live_doc = routing_fn();
+            let raw = extract_evidence_raw(&live_doc);
+            vm2_panel::p5::EvidenceStore::normalize_evidence_config(&raw, env_enabled.as_deref())
+        }));
+    }
     if let Some(obs) = observability {
         store.stats = Arc::new(move || {
             let st = obs.stats();
@@ -1450,5 +1460,42 @@ mod tests {
             crate::cp_wire::panel::slot_account_id(&fallback, &tmp, "vm-08"),
             "fake-org"
         );
+    }
+
+    #[test]
+    fn live_evidence_config_preserves_env_override() {
+        // Live evidence config tracks routing updates while honoring KIN_EVIDENCE_ENABLED override.
+        let doc = Arc::new(parking_lot::RwLock::new(json!({
+            "evidence": { "enabled": false, "pin_days": 45, "max_body_mb": 32 }
+        })));
+        let doc_reader = Arc::clone(&doc);
+        let env = vm2_core::EnvMap::from_pairs([("KIN_EVIDENCE_ENABLED", "1")]);
+        let ev = evidence_store(
+            std::path::Path::new("/tmp/vm2-ev-test"),
+            &env,
+            &doc.read(),
+            None,
+            Some(Arc::new(move || doc_reader.read().clone())),
+        );
+        let c1 = ev.effective_config();
+        assert_eq!(
+            c1["enabled"],
+            json!(true),
+            "env override must force enabled=true"
+        );
+        assert_eq!(c1["pin_days"], json!(45));
+        assert_eq!(c1["max_body_mb"], json!(32));
+
+        *doc.write() = json!({
+            "evidence": { "enabled": false, "pin_days": 75, "max_body_mb": 96 }
+        });
+        let c2 = ev.effective_config();
+        assert_eq!(
+            c2["enabled"],
+            json!(true),
+            "env override must persist across hot updates"
+        );
+        assert_eq!(c2["pin_days"], json!(75));
+        assert_eq!(c2["max_body_mb"], json!(96));
     }
 }

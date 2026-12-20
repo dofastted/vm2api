@@ -549,6 +549,48 @@ impl SchedulerPersistenceStore {
         }
         Ok(out)
     }
+
+    /// Codex VM ids currently placed in `openai_degraded` scheduling restriction by the
+    /// `openai-degraded` plugin (`plugin_slot_states.restricted = TRUE`).
+    /// Tolerates pre-migration databases (`42P01` undefined_table / `42703` undefined_column).
+    pub async fn load_topology_openai_degraded_restricted(
+        &self,
+    ) -> Result<std::collections::HashSet<String>, StoreError> {
+        let client = self.topology_client().await?;
+        let rows = match client
+            .query(
+                "SELECT vm_id FROM plugin_slot_states \
+                 WHERE plugin_id = 'openai-degraded' AND restricted = TRUE",
+                &[],
+            )
+            .await
+        {
+            Ok(rows) => rows,
+            Err(e)
+                if e.as_db_error()
+                    .is_some_and(|db| matches!(db.code().code(), "42P01" | "42703")) =>
+            {
+                return Ok(std::collections::HashSet::new());
+            }
+            Err(e) => {
+                return Err(StoreError::Database(
+                    e.as_db_error()
+                        .map(|db| db.to_string())
+                        .unwrap_or_else(|| e.to_string()),
+                ));
+            }
+        };
+        let mut out = std::collections::HashSet::with_capacity(rows.len());
+        for row in rows {
+            if let Ok(vm_id) = row.try_get::<_, String>(0) {
+                let id = vm_id.trim();
+                if !id.is_empty() {
+                    out.insert(id.to_owned());
+                }
+            }
+        }
+        Ok(out)
+    }
 }
 
 const CODEX_SECRET_KEYS: &[&str] = &[

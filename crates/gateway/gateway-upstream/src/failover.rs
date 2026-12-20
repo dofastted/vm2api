@@ -345,12 +345,14 @@ pub struct FailoverRunner {
     pub(crate) quota_reads: Arc<crate::unified::quota_reads::QuotaReads>,
     previous_responses: Arc<crate::unified::PreviousResponseStore>,
     gemini_tool_continuations: Arc<crate::unified::GeminiToolContinuationStore>,
+    gemini_conversation_lineage: Arc<crate::unified::GeminiConversationLineageStore>,
     gemini_session_presets: Arc<crate::unified::GeminiSessionPresetStore>,
     codex_files: Arc<crate::codex_uds::CodexFileOwnershipRegistry>,
     codex_realtime: Arc<crate::codex_uds::CodexRealtimeCallRegistry>,
     codex_runtime_persist_hook: Option<CodexRuntimePersistHook>,
     anthropic_quota_persist_hook: Option<AnthropicQuotaPersistHook>,
     codex_per_slot_refresh_hook: Option<CodexPerSlotRefreshHook>,
+    codex_degraded_passive_hook: Option<crate::codex_degraded::CodexDegradedPassiveHook>,
     config: FailoverConfig,
 }
 
@@ -428,12 +430,16 @@ impl FailoverRunner {
             quota_reads: Arc::default(),
             previous_responses: Arc::new(crate::unified::PreviousResponseStore::new()),
             gemini_tool_continuations: Arc::new(crate::unified::GeminiToolContinuationStore::new()),
+            gemini_conversation_lineage: Arc::new(
+                crate::unified::GeminiConversationLineageStore::new(),
+            ),
             gemini_session_presets: Arc::new(crate::unified::GeminiSessionPresetStore::new()),
             codex_files: Arc::new(crate::codex_uds::CodexFileOwnershipRegistry::default()),
             codex_realtime: Arc::new(crate::codex_uds::CodexRealtimeCallRegistry::default()),
             codex_runtime_persist_hook: None,
             anthropic_quota_persist_hook: None,
             codex_per_slot_refresh_hook: None,
+            codex_degraded_passive_hook: None,
             config,
         }
     }
@@ -469,6 +475,20 @@ impl FailoverRunner {
     pub fn with_codex_per_slot_refresh_hook(mut self, hook: CodexPerSlotRefreshHook) -> Self {
         self.codex_per_slot_refresh_hook = Some(hook);
         self
+    }
+
+    pub fn with_codex_degraded_passive_hook(
+        mut self,
+        hook: crate::codex_degraded::CodexDegradedPassiveHook,
+    ) -> Self {
+        self.codex_degraded_passive_hook = Some(hook);
+        self
+    }
+
+    pub fn codex_degraded_passive_hook(
+        &self,
+    ) -> Option<&crate::codex_degraded::CodexDegradedPassiveHook> {
+        self.codex_degraded_passive_hook.as_ref()
     }
 
     /// Apply a Codex upstream response to the scheduler node and emit its parsed runtime
@@ -787,6 +807,12 @@ impl FailoverRunner {
 
     pub fn gemini_tool_continuations(&self) -> &Arc<crate::unified::GeminiToolContinuationStore> {
         &self.gemini_tool_continuations
+    }
+
+    pub fn gemini_conversation_lineage(
+        &self,
+    ) -> &Arc<crate::unified::GeminiConversationLineageStore> {
+        &self.gemini_conversation_lineage
     }
 
     pub fn gemini_session_presets(&self) -> &Arc<crate::unified::GeminiSessionPresetStore> {

@@ -826,6 +826,7 @@ fn three_pool_two_state_and_strategy_contract_serde() {
             r#""new_sessions_blocked""#,
         ),
         (RestrictReason::ActiveHoursRest, r#""active_hours_rest""#),
+        (RestrictReason::OpenaiDegraded, r#""openai_degraded""#),
     ] {
         assert_eq!(serde_json::to_string(&variant).unwrap(), wire);
         let decoded: RestrictReason = serde_json::from_str(wire).unwrap();

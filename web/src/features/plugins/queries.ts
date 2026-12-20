@@ -48,3 +48,15 @@ export function runPlugin(id: string, vmId?: string) {
     }
   )
 }
+
+export function recoverPluginSlot(id: string, vmId: string) {
+  return api<{
+    plugin_id: string
+    vm_id: string
+    recovered: boolean
+    was_restricted: boolean
+  }>(`/api/panel/plugins/${encodeURIComponent(id)}/recover`, {
+    method: 'POST',
+    body: JSON.stringify({ vm_id: vmId }),
+  })
+}

@@ -54,6 +54,8 @@ pub struct UsageDeps {
     pub usage_cache_stats: parking_lot::RwLock<Option<Arc<dyn Fn() -> Value + Send + Sync>>>,
     /// Optional Codex kernel supervisor metrics hook (`{ codex_runtime, codex_kernel_supervisor, codex_kernel_shared }`).
     pub codex_metrics: parking_lot::RwLock<Option<Arc<dyn Fn() -> Value + Send + Sync>>>,
+    /// Optional live PG request-log writer stats hook (`pg_log_writer` in `request-logs` snapshot).
+    pub pg_log_writer_stats: parking_lot::RwLock<Option<Arc<dyn Fn() -> Value + Send + Sync>>>,
 }
 
 /// Persisted cost columns of one row (`costColumnsFromUsage(...)` result, pricing.mjs:553-593).
@@ -103,6 +105,7 @@ impl UsageDeps {
             reprice_running: std::sync::atomic::AtomicBool::new(false),
             usage_cache_stats: parking_lot::RwLock::new(None),
             codex_metrics: parking_lot::RwLock::new(None),
+            pg_log_writer_stats: parking_lot::RwLock::new(None),
             store,
         }
     }

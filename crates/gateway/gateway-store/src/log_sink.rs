@@ -1653,10 +1653,18 @@ impl GatewayLogSink {
     }
 
     pub fn panel_inflight(&self) -> Vec<serde_json::Value> {
-        self.inflight
+        let mut items: Vec<(u64, String, serde_json::Value)> = self
+            .inflight
             .iter()
-            .map(|entry| live_inflight_row(entry.key(), entry.value(), entry.started_at_ms))
-            .collect()
+            .map(|entry| {
+                let id = entry.key().to_string();
+                let started_at_ms = entry.started_at_ms;
+                let row = live_inflight_row(&id, entry.value(), started_at_ms);
+                (started_at_ms, id, row)
+            })
+            .collect();
+        items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        items.into_iter().map(|(_, _, row)| row).collect()
     }
 
     async fn run_flush_loop(self: Arc<Self>) {

@@ -18,6 +18,8 @@ import {
   RotateCcw,
   Save,
   Server,
+  ShieldAlert,
+  Unlock,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { fmtAgo, fmtExpiresAt } from '@/lib/format'
@@ -49,6 +51,7 @@ import { QueryGate } from '@/components/query-gate'
 import {
   pluginDetailQueryOptions,
   pluginsListQueryOptions,
+  recoverPluginSlot,
   runPlugin,
   updatePlugin,
 } from './queries'
@@ -94,6 +97,42 @@ function DegradationStatusPill({ slot }: { slot: PluginSlotState }) {
   )
 }
 
+function detectionSourceLabel(source?: string | null): string | null {
+  switch (source) {
+    case 'passive':
+      return '被动流量'
+    case 'audio_probe':
+      return '音频探针'
+    case 'manual_recover':
+      return '手动恢复'
+    default:
+      return source || null
+  }
+}
+
+function formatSignalChips(slot: PluginSlotState): string[] {
+  const sig = slot.last_signals
+  if (!sig) return []
+  const out: string[] = []
+  if (sig.safety_buffering_enabled === true) {
+    out.push('safety_buffering=true')
+  } else if (sig.safety_buffering_enabled === false) {
+    out.push('safety_buffering=false')
+  } else if (
+    slot.detection_source === 'passive' &&
+    'safety_buffering_enabled' in sig
+  ) {
+    out.push('safety_buffering=缺失')
+  }
+  if (typeof sig.observed_top_p === 'number') {
+    out.push(`top_p=${sig.observed_top_p}`)
+  }
+  if (sig.transport) {
+    out.push(sig.transport)
+  }
+  return out
+}
+
 function triggerLabel(kind: string): string {
   switch (kind) {
     case 'scheduled':
@@ -123,6 +162,8 @@ type ConfigDraft = {
   auto_promote_enabled: boolean
   auto_promote_level: string
   auto_switch_proxy: boolean
+  passive_detect_enabled: boolean
+  restrict_on_degraded: boolean
 }
 
 function configToDraft(cfg: OpenAiDegradedConfig): ConfigDraft {
@@ -134,6 +175,8 @@ function configToDraft(cfg: OpenAiDegradedConfig): ConfigDraft {
     auto_promote_enabled: cfg.auto_promote_enabled,
     auto_promote_level: String(cfg.auto_promote_level),
     auto_switch_proxy: cfg.auto_switch_proxy,
+    passive_detect_enabled: cfg.passive_detect_enabled ?? true,
+    restrict_on_degraded: cfg.restrict_on_degraded ?? true,
   }
 }
 
@@ -143,6 +186,7 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
     configToDraft(plugin.config)
   )
   const [probingVmId, setProbingVmId] = useState<string | null>(null)
+  const [recoveringVmId, setRecoveringVmId] = useState<string | null>(null)
 
   useEffect(() => {
     setDraft(configToDraft(plugin.config))
@@ -199,6 +243,23 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
     },
   })
 
+  const recoverMutation = useMutation({
+    mutationFn: (vmId: string) => recoverPluginSlot(plugin.id, vmId),
+    onMutate: (vmId) => {
+      setRecoveringVmId(vmId)
+    },
+    onSuccess: (res) => {
+      invalidateAll()
+      toast.success(`已恢复槽位 ${res.vm_id} 调度`)
+    },
+    onError: (err: Error) => {
+      toast.error(err.message || '恢复槽位失败')
+    },
+    onSettled: () => {
+      setRecoveringVmId(null)
+    },
+  })
+
   const handleSaveConfig = () => {
     const interval_sec = Number(draft.interval_sec)
     const degraded_threshold = Number(draft.degraded_threshold)
@@ -248,6 +309,8 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
       auto_promote_enabled: draft.auto_promote_enabled,
       auto_promote_level,
       auto_switch_proxy: draft.auto_switch_proxy,
+      passive_detect_enabled: draft.passive_detect_enabled,
+      restrict_on_degraded: draft.restrict_on_degraded,
     })
   }
 
@@ -271,6 +334,11 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
               <Badge variant='secondary' className='font-mono text-[11px]'>
                 v{plugin.version}
               </Badge>
+              {plugin.config.passive_detect_enabled ? (
+                <Badge className='bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'>
+                  实时被动检测已开
+                </Badge>
+              ) : null}
               {plugin.running ? (
                 <Badge className='bg-amber-500/15 text-amber-600 dark:text-amber-300'>
                   运行中
@@ -286,7 +354,7 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
                 htmlFor='plugin-enabled-switch'
                 className='cursor-pointer text-xs text-muted-foreground'
               >
-                {plugin.enabled ? '已启用定时检测' : '已停用'}
+                {plugin.enabled ? '已启用定时探针' : '定时探针已停用'}
               </Label>
               <Switch
                 id='plugin-enabled-switch'
@@ -311,7 +379,7 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
         </CardHeader>
 
         <CardContent>
-          <div className='grid grid-cols-2 gap-3 sm:grid-cols-5'>
+          <div className='grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6'>
             <div className='rounded-lg border px-3 py-2'>
               <div className='flex items-center gap-1.5 text-xs text-muted-foreground'>
                 <Server className='size-3.5' />
@@ -342,6 +410,16 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
               </div>
               <div className='mt-1 font-mono text-lg font-semibold text-[color:var(--status-bad)] tabular-nums'>
                 {plugin.stats.degraded}
+              </div>
+            </div>
+
+            <div className='rounded-lg border px-3 py-2'>
+              <div className='flex items-center gap-1.5 text-xs text-muted-foreground'>
+                <ShieldAlert className='size-3.5 text-[color:var(--status-warn)]' />
+                受限槽位
+              </div>
+              <div className='mt-1 font-mono text-lg font-semibold text-[color:var(--status-warn)] tabular-nums'>
+                {plugin.stats.restricted ?? 0}
               </div>
             </div>
 
@@ -395,8 +473,9 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
             <CardHeader className='pb-3'>
               <CardTitle className='text-sm'>OpenAI / Codex 槽位状态</CardTitle>
               <CardDescription>
-                使用静音 0.1s 16kHz WAV
-                音频探针检测槽位模型是否降级；瞬时错误仅单独记录，不覆盖上次有效判定。
+                结合上游实时流量指纹（x-codex-safety-buffering / top_p）与静音
+                0.1s 16kHz WAV 音频探针识别降级；连续达阈值置入受限状态后，常规
+                API Key 自动跳过，测试与生图密钥不受影响，可随时手动恢复。
               </CardDescription>
             </CardHeader>
             <CardContent className='p-0'>
@@ -452,7 +531,17 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
                               : 'auto'}
                           </TableCell>
                           <TableCell>
-                            <DegradationStatusPill slot={slot} />
+                            <div className='flex flex-wrap items-center gap-1'>
+                              <DegradationStatusPill slot={slot} />
+                              {slot.restricted ? (
+                                <span
+                                  data-slot-restricted='true'
+                                  className='inline-flex items-center rounded-full border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300'
+                                >
+                                  受限(待恢复)
+                                </span>
+                              ) : null}
+                            </div>
                           </TableCell>
                           <TableCell className='font-mono text-xs tabular-nums'>
                             <span
@@ -465,9 +554,32 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
                               {plugin.config.degraded_threshold}
                             </span>
                           </TableCell>
-                          <TableCell className='max-w-[260px]'>
-                            <div className='space-y-0.5 text-xs'>
-                              <div className='truncate font-mono'>
+                          <TableCell className='max-w-[280px]'>
+                            <div className='space-y-1 text-xs'>
+                              <div className='flex flex-wrap items-center gap-1'>
+                                {detectionSourceLabel(slot.detection_source) ? (
+                                  <Badge
+                                    variant='outline'
+                                    className='h-4 px-1.5 text-[10px]'
+                                  >
+                                    {detectionSourceLabel(
+                                      slot.detection_source
+                                    )}
+                                  </Badge>
+                                ) : null}
+                                {formatSignalChips(slot).map((chip) => (
+                                  <span
+                                    key={chip}
+                                    className='rounded bg-muted px-1 py-0.5 font-mono text-[10px] text-muted-foreground'
+                                  >
+                                    {chip}
+                                  </span>
+                                ))}
+                              </div>
+                              <div
+                                className='truncate font-mono'
+                                title={slot.last_probe_detail || undefined}
+                              >
                                 {slot.last_probe_detail || '-'}
                               </div>
                               {slot.last_error ? (
@@ -498,16 +610,36 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
                               : '—'}
                           </TableCell>
                           <TableCell className='text-right'>
-                            <Button
-                              size='sm'
-                              variant='outline'
-                              className='h-7 px-2 text-xs'
-                              disabled={isBusy}
-                              onClick={() => runMutation.mutate(slot.vm_id)}
-                            >
-                              <Play className='size-3' />
-                              {probingVmId === slot.vm_id ? '探测中' : '探测'}
-                            </Button>
+                            <div className='flex justify-end gap-1.5'>
+                              {slot.restricted ||
+                              slot.status === 'degraded' ||
+                              slot.consecutive_degraded > 0 ? (
+                                <Button
+                                  size='sm'
+                                  variant='secondary'
+                                  className='h-7 px-2 text-xs'
+                                  disabled={recoveringVmId === slot.vm_id}
+                                  onClick={() =>
+                                    recoverMutation.mutate(slot.vm_id)
+                                  }
+                                >
+                                  <Unlock className='size-3' />
+                                  {recoveringVmId === slot.vm_id
+                                    ? '恢复中'
+                                    : '手动恢复'}
+                                </Button>
+                              ) : null}
+                              <Button
+                                size='sm'
+                                variant='outline'
+                                className='h-7 px-2 text-xs'
+                                disabled={isBusy}
+                                onClick={() => runMutation.mutate(slot.vm_id)}
+                              >
+                                <Play className='size-3' />
+                                {probingVmId === slot.vm_id ? '探测中' : '探测'}
+                              </Button>
+                            </div>
                           </TableCell>
                         </TableRow>
                       ))}
@@ -563,7 +695,7 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
                 </div>
 
                 <div className='space-y-1.5'>
-                  <Label htmlFor='cfg-threshold'>连续降级切代理阈值</Label>
+                  <Label htmlFor='cfg-threshold'>连续降级处置阈值</Label>
                   <Input
                     id='cfg-threshold'
                     type='number'
@@ -578,7 +710,7 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
                     }
                   />
                   <p className='text-[11px] text-muted-foreground'>
-                    默认 3 次连续降级后触发自动切代理
+                    默认 3 次连续降级后置入受限状态（及可选自动切代理）
                   </p>
                 </div>
 
@@ -625,6 +757,51 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
               </div>
 
               <div className='grid gap-3 border-t pt-4 sm:grid-cols-2'>
+                <div className='flex items-center justify-between rounded-lg border px-3 py-2.5'>
+                  <div className='space-y-0.5'>
+                    <Label htmlFor='cfg-passive-detect' className='text-sm'>
+                      实时被动流量检测
+                    </Label>
+                    <p className='text-xs text-muted-foreground'>
+                      从上游 Codex 响应头 x-codex-safety-buffering-enabled 与
+                      response.top_p 实时识别降级；sol 仅判响应头、luna
+                      直调不误判
+                    </p>
+                  </div>
+                  <Switch
+                    id='cfg-passive-detect'
+                    checked={draft.passive_detect_enabled}
+                    onCheckedChange={(checked) =>
+                      setDraft((d) => ({
+                        ...d,
+                        passive_detect_enabled: checked,
+                      }))
+                    }
+                  />
+                </div>
+
+                <div className='flex items-center justify-between rounded-lg border px-3 py-2.5'>
+                  <div className='space-y-0.5'>
+                    <Label htmlFor='cfg-restrict-degraded' className='text-sm'>
+                      连续降级置入受限状态
+                    </Label>
+                    <p className='text-xs text-muted-foreground'>
+                      达阈值后置为受限（常规 API Key
+                      跳过直至手动恢复；测试/探针及绑定生图密钥仍可调用）
+                    </p>
+                  </div>
+                  <Switch
+                    id='cfg-restrict-degraded'
+                    checked={draft.restrict_on_degraded}
+                    onCheckedChange={(checked) =>
+                      setDraft((d) => ({
+                        ...d,
+                        restrict_on_degraded: checked,
+                      }))
+                    }
+                  />
+                </div>
+
                 <div className='flex items-center justify-between rounded-lg border px-3 py-2.5'>
                   <div className='space-y-0.5'>
                     <Label htmlFor='cfg-auto-promote' className='text-sm'>
