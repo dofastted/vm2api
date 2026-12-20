@@ -12,6 +12,7 @@ mod acquire;
 mod health_ops;
 mod inspect;
 mod lease_lifecycle;
+mod links;
 mod live_snapshot;
 mod queue_handoff;
 mod reserve;
@@ -213,6 +214,9 @@ struct SessionLink {
     path: Arc<crate::lease::SessionAncestor>,
     root: ScopedSessionKey,
     expires_at_ms: u64,
+    // Only a link-only publication needs its own reset filters. Sticky
+    // publications use the binding's filters under its existing shard lock.
+    unbound: Option<Arc<scheduler_proto::SessionLinkDto>>,
 }
 
 pub struct SchedulerEngine {

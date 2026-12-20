@@ -728,6 +728,7 @@ impl SchedulerEngine {
                 .expires_at_ms
                 .saturating_sub(crate::admission::PROBE_ONE_MIN_INTERVAL_MS);
             match &row.key {
+                AdmissionKey::Session(key) => self.restore_lookup(key, row.link.as_ref(), now),
                 AdmissionKey::PoolProbe(pool) if row.expires_at_ms > now => {
                     self.pool_last_probe_at_ms.insert(
                         pool.clone(),
@@ -902,13 +903,7 @@ impl SchedulerEngine {
                     });
                     self.restore_node_held_seat(serving, &key, start, seat);
                     if !key.api_key_id.is_empty() {
-                        self.index_session_link(
-                            &key,
-                            stick.raw_session_id.as_ref(),
-                            stick.root_session_id.as_ref(),
-                            None,
-                            stick.expires_at_ms,
-                        );
+                        self.import_binding_link(&key, &stick);
                     }
                     *current = stick;
                     sticky_loaded += 1;

@@ -15,44 +15,6 @@ use scheduler_proto::{
 use std::collections::BTreeMap;
 
 impl SchedulerEngine {
-    pub(super) fn index_session_link(
-        &self,
-        key: &ScopedSessionKey,
-        raw: Option<&CompactString>,
-        root: Option<&CompactString>,
-        parent: Option<std::sync::Arc<crate::lease::SessionAncestor>>,
-        expires_at_ms: u64,
-    ) {
-        if root.is_none() && raw.is_none_or(|id| *id == key.session_id) {
-            self.session_links.remove(key);
-            return;
-        }
-        let link = super::SessionLink {
-            path: std::sync::Arc::new(crate::lease::SessionAncestor {
-                session_id: key.session_id.clone(),
-                raw: raw.cloned(),
-                parent,
-            }),
-            root: ScopedSessionKey {
-                session_id: root.unwrap_or(&key.session_id).clone(),
-                ..key.clone()
-            },
-            expires_at_ms,
-        };
-        if let Some(raw) = raw.filter(|id| **id != key.session_id) {
-            let alias = ScopedSessionKey {
-                session_id: raw.clone(),
-                ..key.clone()
-            };
-            self.session_links.insert(alias, link.clone());
-        }
-        if root.is_some() {
-            self.session_links.insert(key.clone(), link);
-        } else {
-            self.session_links.remove(key);
-        }
-    }
-
     // Call after releasing the node lock. A concurrent successful turn may already
     // have replaced the victim, so check both the serving VM and current seat.
     pub(super) fn revoke_idle_start(&self, node: &NodeKey, key: &ScopedSessionKey) {
@@ -229,6 +191,11 @@ impl SchedulerEngine {
     ) {
         let mut bumped: BTreeMap<CompactString, StickyResetWatermarkDto> = BTreeMap::new();
         // 1. Clear stand-in references to `node_key` without disturbing healthy home pins.
+        self.clear_unbound_links(&StickyQuery {
+            pool_id: pool_filter.cloned(),
+            node_key: Some(node_key.clone()),
+            ..Default::default()
+        });
         let stand_in_keys: Vec<ScopedSessionKey> = self
             .session_sticks
             .iter()
@@ -367,15 +334,17 @@ impl SchedulerEngine {
                 self.retire_generation(key, stick.generation);
             }
             // A different, derived session may now own this ID as its alias.
-            self.session_links
-                .remove_if(key, |_, link| link.path.session_id == key.session_id);
+            self.clear_link(key, |link| {
+                link.unbound.is_none() && link.path.session_id == key.session_id
+            });
             if let Some(raw) = &stick.raw_session_id {
                 let alias = ScopedSessionKey {
                     session_id: raw.clone(),
                     ..key.clone()
                 };
-                self.session_links
-                    .remove_if(&alias, |_, link| link.path.session_id == key.session_id);
+                self.clear_link(&alias, |link| {
+                    link.unbound.is_none() && link.path.session_id == key.session_id
+                });
             }
             if reset_prior {
                 let idx = (
@@ -746,6 +715,7 @@ impl SchedulerEngine {
         let want_machine = q.scope_kind.is_none() || q.scope_kind == Some(StickyScopeKind::Machine);
 
         if want_session {
+            self.clear_unbound_links(q);
             let keys: Vec<ScopedSessionKey> = self
                 .session_sticks
                 .iter()

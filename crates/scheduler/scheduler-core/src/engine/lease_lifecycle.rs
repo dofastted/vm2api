@@ -470,13 +470,7 @@ impl SchedulerEngine {
                     entry.model_gate_hint = entry.stand_in_node.clone();
                 }
                 entry.expires_at_ms = now.saturating_add(sess_ttl_ms);
-                self.index_session_link(
-                    &s_key,
-                    entry.raw_session_id.as_ref(),
-                    entry.root_session_id.as_ref(),
-                    lease_snapshot.ancestors.clone(),
-                    entry.expires_at_ms,
-                );
+                self.publish_session_link(&lease_snapshot, Some(&entry), entry.expires_at_ms);
                 entry.hits = entry.hits.saturating_add(1);
                 let pinned_node = &entry.pinned_node;
                 if let Some(old_node) = prev_pinned.as_ref() {
@@ -525,20 +519,11 @@ impl SchedulerEngine {
                     );
                 }
                 self.delta_ring.record_sticky_upsert(entry.to_dto(&s_key));
-            } else if !pool.session_sticky_enabled {
+            } else if !pool.session_sticky_enabled && still_member() {
                 if let Some(state) = publication.as_deref_mut() {
                     *state = SessionPublication::LinkOnly;
                 }
-                self.index_session_link(
-                    &lease_snapshot.session_key,
-                    lease_snapshot.raw_session_id.as_ref(),
-                    lease_snapshot
-                        .parent_session_key
-                        .as_ref()
-                        .map(|key| &key.session_id),
-                    lease_snapshot.ancestors.clone(),
-                    now.saturating_add(sess_ttl_ms),
-                );
+                self.publish_session_link(&lease_snapshot, None, now.saturating_add(sess_ttl_ms));
             }
             // L2 machine_sticks write ONLY when `!preserve_machine_home && !stood_in`!
             if pool.machine_sticky_enabled
@@ -962,26 +947,14 @@ impl SchedulerEngine {
             // A missing sticky record may have been explicitly deleted. Only
             // link-only commits can renew without the original binding.
             if published == SessionPublication::LinkOnly {
-                self.index_session_link(
-                    &lease.session_key,
-                    lease.raw_session_id.as_ref(),
-                    Some(&root.session_id),
-                    lease.ancestors.clone(),
-                    expires,
-                );
+                self.publish_session_link(lease, None, expires);
             } else if let Some(mut stick) = self.session_sticks.get_mut(&lease.session_key)
                 && stick.root_session_id.as_ref() == Some(&root.session_id)
                 && stick.stand_in_node.as_ref().unwrap_or(&stick.pinned_node) == lease.node_key
             {
                 stick.expires_at_ms = expires;
                 stick.advance_activity(now);
-                self.index_session_link(
-                    &lease.session_key,
-                    stick.raw_session_id.as_ref(),
-                    stick.root_session_id.as_ref(),
-                    lease.ancestors.clone(),
-                    expires,
-                );
+                self.publish_session_link(lease, Some(&stick), expires);
                 self.delta_ring
                     .record_sticky_upsert(stick.to_dto(&lease.session_key));
             }
@@ -1053,13 +1026,7 @@ impl SchedulerEngine {
         st.sync_fast(&rt.fast);
         drop(st);
         drop(rt);
-        self.index_session_link(
-            key,
-            stick.raw_session_id.as_ref(),
-            None,
-            None,
-            stick.expires_at_ms,
-        );
+        self.publish_session_link(lease, Some(&stick), stick.expires_at_ms);
         let dto = stick.to_dto(key);
         self.record_latest_session_stick(
             dto.model_family,
