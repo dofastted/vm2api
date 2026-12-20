@@ -36,6 +36,7 @@ pub trait SlotCreateRuntime: Send + Sync {
     async fn factory(&self, body: &JsObject, caller: Caller) -> Box<dyn RecordFactory + '_>;
     /// Ids a new slot must not take: account rows of deleted slots (`accountQuota.snapshot()`).
     fn historic_ids(&self) -> Vec<String>;
+    async fn codex_id_in_use(&self, id: &str) -> Result<bool, String>;
     /// `panelUsers.getById(id).vm_create_quota` (`None` = no such user).
     fn user_vm_create_quota(&self, id: &str) -> Option<f64>;
     /// `afoBackendModeStore.getConfig().enabled`.
@@ -150,6 +151,18 @@ pub async fn create(
         historic_ids: rt.historic_ids(),
         ..CreateSpec::default()
     };
+    if let Some(raw) = &spec.requested_id
+        && vm2_slot::kind::is_codex_vm(&JsValue::Object(js_body.clone()))
+    {
+        let id = vm2_slot::lifecycle::create::sanitize_requested_id(raw);
+        let occupied = match rt.codex_id_in_use(&id).await {
+            Ok(found) => found || spec.historic_ids.contains(&id),
+            Err(message) => return err(503, json!({"ok":false,"error":{"message":message}})),
+        };
+        if occupied {
+            return err(409, json!({"ok":false,"error":{"message":"vm id exists"}}));
+        }
+    }
     let factory = rt.factory(&js_body, caller).await;
     let done = match lc.create(spec, factory.as_ref()).await {
         Ok(d) => d,

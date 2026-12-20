@@ -10,7 +10,7 @@ use round11::revoke;
 use round13::{check_guard, restore};
 use vm2_schedcfg::codex::quota_grant;
 
-async fn persistence(pg: &vm2_store::Store) -> SchedulerPersistenceStore {
+pub(super) async fn persistence(pg: &vm2_store::Store) -> SchedulerPersistenceStore {
     let store = round13::persistence(pg).await;
     let db = pg.db().write().await.unwrap();
     for (ddl, table) in [
@@ -38,7 +38,7 @@ async fn persistence(pg: &vm2_store::Store) -> SchedulerPersistenceStore {
     store
 }
 
-async fn settle(engine: &SchedulerEngine, store: &SchedulerPersistenceStore) {
+pub(super) async fn settle(engine: &SchedulerEngine, store: &SchedulerPersistenceStore) {
     drain_and_persist_scheduler_state(engine, Some(store), "fake-review").await;
     assert_eq!(
         drain_and_persist_scheduler_state(engine, Some(store), "fake-replay").await,
@@ -309,7 +309,7 @@ async fn review4725_same_scope_order() {
     }
 }
 
-async fn restricted(
+pub(super) async fn restricted(
     pg: &vm2_store::Store,
     vm: &Value,
     quota: bool,

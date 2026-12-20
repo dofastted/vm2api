@@ -3152,6 +3152,27 @@ impl vm2_slot::package_import::PackageCredentials for GatewayPackageCredentials 
         )
     }
 
+    fn replacement_version(
+        &self,
+        id: &str,
+        record: &JsObject,
+    ) -> Result<f64, vm2_slot::package_import::PkgError> {
+        let handle = package_runtime()?;
+        let candidate = vm2_slot::package_import::next_codex_version(record);
+        tokio::task::block_in_place(|| {
+            handle.block_on(
+                self.store
+                    .codex_slot_runtime()
+                    .replacement_version(id, candidate),
+            )
+        })
+        .map_err(|_| vm2_slot::package_import::PkgError {
+            status: 503,
+            code: "codex_grant_failed".into(),
+            message: "读取槽位授权代次失败".into(),
+        })
+    }
+
     fn commit_codex(
         &self,
         id: &str,
@@ -3526,6 +3547,14 @@ async fn reconcile_fingerprint_value(rt: &P6Runtime, vm_id: &str) -> Value {
 
 #[async_trait]
 impl SlotCreateRuntime for P6Runtime {
+    async fn codex_id_in_use(&self, id: &str) -> Result<bool, String> {
+        self.store
+            .codex_slot_runtime()
+            .has_slot_history(id)
+            .await
+            .map_err(|_| "读取槽位授权历史失败".into())
+    }
+
     async fn factory(
         &self,
         body: &JsObject,

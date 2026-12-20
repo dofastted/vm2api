@@ -610,6 +610,27 @@ fn set_refresh_error(
     js_set(next_codex, "refresh_error_at", at);
 }
 
+/// A locked writer must see exactly the same legacy windows as the reader. Project only
+/// the window columns so account metadata, credits and cooldowns retain their own rules.
+pub fn materialize_runtime_windows(
+    extra: Value,
+    used: [Option<f64>; 2],
+    resets: [Option<&str>; 2],
+    usage_updated_at: Option<&str>,
+    updated_at: &str,
+) -> Value {
+    if used.iter().all(Option::is_none) && resets.iter().all(Option::is_none) {
+        return extra;
+    }
+    let mut row = json!({
+        "used_5h_pct": used[0], "used_7d_pct": used[1],
+        "reset_5h_at": resets[0], "reset_7d_at": resets[1],
+        "usage_updated_at": usage_updated_at, "updated_at": updated_at,
+    });
+    row["extra"] = extra;
+    Value::Object(backfill_codex_runtime_extra(&row, None))
+}
+
 /// Backfill top-level `codex_slot_runtime` SQL columns (`reset_7d_at`, `used_7d_pct`, `reset_5h_at`,
 /// `used_5h_pct`, `limited_until_ms`, `usage_updated_at`) into an `extra` map even when `extra_json`
 /// already contains explicit `null` `codex_primary_*`/`codex_secondary_*` keys or only one window
@@ -633,9 +654,10 @@ pub fn backfill_codex_runtime_extra(
         js_spread(fallback_extra.filter(|x| truthy(Some(x))))
     };
 
-    let existing_limits = normalize_codex_limits(&extra_to_codex_snapshot(Some(&Value::Object(
-        merged_extra.clone(),
-    ))));
+    // A custom role can hide a standard window whose normalized copy still owns
+    // its original clock. Its SQL projection is not a new observation.
+    let stored = Value::Object(merged_extra.clone());
+    let existing_limits = limits_of(&stored_windows_and_roles(&stored, &snapshot_of(&stored)));
     #[allow(clippy::too_many_arguments)]
     let backfill_window = |extra: &mut Map<String, Value>,
                            target_id: &str,
@@ -652,6 +674,27 @@ pub fn backfill_codex_runtime_extra(
         let need_used = !is_nullish(sql_used) && !has_used;
         if !need_reset && !need_used {
             return false;
+        }
+        // Only the fields recovered from 013 inherit the column clock. In particular,
+        // adding a percentage must not move a previously recorded reset to that time.
+        if let Some(at) = codex_sample_time_ms(prop(r, "usage_updated_at"))
+            .or_else(|| codex_sample_time_ms(prop(r, "updated_at")))
+        {
+            let used_key = format!("{legacy_prefix}_sampled_at");
+            let reset_key = format!("{legacy_prefix}_reset_sampled_at");
+            if need_reset {
+                extra.insert(reset_key, json!(at));
+            } else if has_reset
+                && !extra.contains_key(&reset_key)
+                && let Some(previous) = codex_sample_time_ms(extra.get(&used_key))
+                    .or_else(|| codex_sample_time_ms(extra.get("codex_usage_updated_at")))
+                    .or_else(|| codex_sample_time_ms(extra.get("updated_at")))
+            {
+                extra.insert(reset_key, json!(previous));
+            }
+            if need_used {
+                extra.insert(used_key, json!(at));
+            }
         }
         let role_id = |m: &Map<String, Value>, role: &str| {
             codex_window_id_from_minutes(int_of(m.get(&format!("codex_{role}_window_minutes"))))
@@ -718,7 +761,8 @@ pub fn backfill_codex_runtime_extra(
         "codex_7d",
         prop(r, "reset_7d_at"),
         prop(r, "used_7d_pct"),
-        truthy(prop(Some(&existing_limits), "reset_7d_at")),
+        truthy(prop(Some(&existing_limits), "reset_7d_at"))
+            || !existing_limits["reset_7d_seconds"].is_null(),
         !is_nullish(prop(Some(&existing_limits), "used_7d_percent")),
     ) {
         backfilled = true;
@@ -732,7 +776,8 @@ pub fn backfill_codex_runtime_extra(
         "codex_5h",
         prop(r, "reset_5h_at"),
         prop(r, "used_5h_pct"),
-        truthy(prop(Some(&existing_limits), "reset_5h_at")),
+        truthy(prop(Some(&existing_limits), "reset_5h_at"))
+            || !existing_limits["reset_5h_seconds"].is_null(),
         !is_nullish(prop(Some(&existing_limits), "used_5h_percent")),
     ) {
         backfilled = true;
