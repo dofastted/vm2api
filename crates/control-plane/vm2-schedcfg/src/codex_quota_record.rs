@@ -484,9 +484,13 @@ pub fn newest_codex_reading_sourced(
         runtime_extra.as_ref(),
         runtime.and_then(|r| r.get("credits")),
     );
-    if row.account.is_none() {
-        row.account =
-            runtime.and_then(|r| crate::codex::chatgpt_account_key(r.get("chatgpt_account_id")));
+    if let Some(runtime) = runtime {
+        let column = crate::codex::chatgpt_account_key(runtime.get("chatgpt_account_id"));
+        row.account = scheduler_proto::codex_quota::runtime_quota_account(
+            &runtime["extra"],
+            column.as_deref(),
+        )
+        .map(str::to_owned);
     }
     let owner = crate::codex::codex_chatgpt_account_session_key(vm);
     let account = owner

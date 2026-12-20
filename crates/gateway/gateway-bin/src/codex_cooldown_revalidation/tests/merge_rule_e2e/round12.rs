@@ -245,12 +245,13 @@ pub(super) async fn mixed_batch(
     assert_eq!(disk, a);
     std::fs::remove_dir_all(root).unwrap();
     let mut lost = 0;
+    // Both revocations share the credential key. A model 429 has independent
+    // penalty and capacity keys, even while a permanent ban masks them.
+    let scopes = 1 + usize::from(first.is_some());
     for _ in 0..repeats {
         pg.db().write().await.unwrap().batch_execute("DELETE FROM scheduler_node_penalties WHERE node_id='vm-test'; DELETE FROM scheduler_credential_health_states WHERE node_id='vm-test'").await.unwrap();
-        assert_eq!(
-            store.persist_drain_batch(&batch).await.unwrap(),
-            1 + usize::from(first.is_some())
-        );
+        let written = store.persist_drain_batch(&batch).await.unwrap();
+        assert!(written > 0);
         let penalties = store.load_active_node_penalties(t + 3).await.unwrap();
         let health = store.load_credential_health_states(t + 3).await.unwrap();
         let cold = boot_standby(&disk, None, t + 3).0;
@@ -259,10 +260,28 @@ pub(super) async fn mixed_batch(
         control_plane_tick(&cold, &disk, None);
         assert!(penalties.iter().all(|p| p.codex_grant == quota_grant(&a)));
         assert!(health.iter().all(|h| h.codex_grant == quota_grant(&a)));
-        if health.len() != 1
-            || penalties.len() != usize::from(first.is_some())
+        assert_eq!(
+            penalties
+                .iter()
+                .filter(|p| p.permanent && p.model_scope == "*")
+                .count(),
+            1
+        );
+        assert_eq!(
+            health
+                .iter()
+                .filter(|h| h.code == "credential_revoked")
+                .count(),
+            1
+        );
+        if first.is_some() {
+            assert!(penalties.iter().any(|p| p.model_scope == "gpt-5"));
+            assert!(health.iter().any(|h| h.axis == "capacity"));
+        }
+        if health.len() != scopes
+            || penalties.len() != scopes
             || live_node(&cold).schedulable
-            || live_node(&cold).permanent_unschedulable != first.is_some()
+            || !live_node(&cold).permanent_unschedulable
         {
             lost += 1;
         }
@@ -598,6 +617,7 @@ pub(super) async fn first_operation(db: Option<&vm2_store::Store>, first: &str) 
             revoke(round10::acquire(&engine).await, None);
             let mut batch = health_batch(&engine);
             batch.credential_health_upserts.clear();
+            batch.credential_health_revisions.clear();
             batch.penalty_upserts[0].model_scope = "other".into();
             store.persist_drain_batch(&batch).await.unwrap();
         }

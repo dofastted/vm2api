@@ -82,6 +82,23 @@ pub async fn hydrate_scheduler_state_from_store(
             return Err(e);
         }
     };
+    // Read after P/H so a binding that committed during the loads also
+    // covers a mixture of pre-bind and post-bind rows.
+    let unresolved: Vec<_> = snapshot
+        .raw
+        .nodes
+        .iter()
+        .filter(|node| {
+            snapshot.codex_grant(&node.node_key).is_some_and(|grant| {
+                grant.version.is_some()
+                    && scheduler_proto::codex_quota::quota_account(&grant.account_key).is_none()
+            })
+        })
+        .map(|node| node.node_id.to_string())
+        .collect();
+    for (id, owner) in store.load_codex_bindings(&unresolved).await? {
+        engine.restore_codex_binding(&format!("codex_vm:{id}").into(), &owner);
+    }
     let (s_cnt, p_cnt) = engine.hydrate_persisted_state(&stickies, &penalties, &watermarks);
     if !stickies.is_empty() || !penalties.is_empty() || !watermarks.is_empty() {
         info!(

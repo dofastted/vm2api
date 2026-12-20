@@ -71,7 +71,7 @@ impl CredentialHealthTracker {
 
     pub(crate) fn bind_codex(&self, key: &NodeKey, grant: &CodexGrant) {
         if let Some(mut held) = self.grants.get_mut(key)
-            && grant.accepts_quota(&held)
+            && grant.resolve(key, &held).is_some()
         {
             if grant.completes(&held) && self.persisted_keys.contains_key(key) {
                 self.inherited.insert(key.clone());
@@ -85,8 +85,15 @@ impl CredentialHealthTracker {
         self.grants.insert(key.clone(), grant.clone());
     }
 
+    pub(crate) fn resolve(&self, key: &str, grant: &CodexGrant) -> Option<CodexGrant> {
+        if !key.starts_with("codex_vm:") {
+            return Some(grant.clone());
+        }
+        self.grants.get(key)?.resolve(key, grant)
+    }
+
     pub(crate) fn accepts(&self, key: &str, grant: &CodexGrant) -> bool {
-        !key.starts_with("codex_vm:") || self.grants.get(key).is_some_and(|g| g.value() == grant)
+        self.resolve(key, grant).is_some()
     }
 
     fn grant(&self, key: &NodeKey) -> CodexGrant {
