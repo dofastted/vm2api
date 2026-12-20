@@ -3,6 +3,16 @@ import type { JsonDrafts } from './slot-drafts'
 
 export type { JsonDrafts }
 
+// 换号会卸载整个编辑器与提交按钮，外层对话框仍在。让确认框关闭时选择还焦目标。
+export function editorReturnFocus(button: HTMLButtonElement) {
+  const dialog = button.closest<HTMLElement>('[role="dialog"]')
+  return {
+    get current() {
+      return button.isConnected && !button.disabled ? button : dialog
+    },
+  }
+}
+
 export function useJsonDraft(
   drafts: JsonDrafts,
   id: string,

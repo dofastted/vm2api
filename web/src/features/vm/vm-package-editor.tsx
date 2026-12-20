@@ -9,7 +9,11 @@ import { Textarea } from '@/components/ui/textarea'
 import { fetchGeminiPackage } from '@/features/import/gemini-operations'
 import { vmQueryOptions } from '@/features/vm/queries'
 import { PackageFacts } from '@/features/vm/vm-package-view'
-import { useJsonDraft, type JsonDrafts } from './use-json-draft'
+import {
+  useJsonDraft,
+  type JsonDrafts,
+  editorReturnFocus,
+} from './use-json-draft'
 import { useVmWrite } from './use-vm-write'
 import { VmConfirmDialog } from './vm-confirm-dialog'
 import { VmDialogActions } from './vm-dialog-actions'
@@ -59,8 +63,8 @@ export default function VmPackageEditor({
   const [confirm, setConfirm] = useState<{
     value: unknown
     source: string
+    returnFocusRef: ReturnType<typeof editorReturnFocus>
   } | null>(null)
-  const trigger = useRef<HTMLButtonElement>(null)
   const generation = useRef(0)
   const invalidateFile = () => {
     generation.current++
@@ -129,7 +133,7 @@ export default function VmPackageEditor({
     onError: (e: Error) => toast.error(e.message || '覆写失败'),
   })
 
-  const submit = () => {
+  const submit = (event: React.MouseEvent<HTMLButtonElement>) => {
     let parsed: unknown
     try {
       parsed = JSON.parse(text)
@@ -140,7 +144,11 @@ export default function VmPackageEditor({
     setParseError('')
     generation.current++
     save.reset()
-    setConfirm({ value: parsed, source: baseline ?? '' })
+    setConfirm({
+      returnFocusRef: editorReturnFocus(event.currentTarget),
+      value: parsed,
+      source: baseline ?? '',
+    })
   }
 
   const busy = save.isPending
@@ -285,7 +293,6 @@ export default function VmPackageEditor({
             <Button
               size='sm'
               variant='destructive-outline'
-              ref={trigger}
               disabled={
                 reading ||
                 expired ||
@@ -311,7 +318,7 @@ export default function VmPackageEditor({
         onOpenChange={(next) => {
           if (!next) setConfirm(null)
         }}
-        returnFocusRef={trigger}
+        returnFocusRef={confirm?.returnFocusRef}
         isLoading={busy}
         disabled={changed}
         error={changed ? '远端内容已变化，请取消并重新核对。' : save.error}
