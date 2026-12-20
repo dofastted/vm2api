@@ -115,7 +115,6 @@ COPY --from=payload /payload/bin/ /opt/vm2api/image-bin/
 COPY --from=helpers /out/amd64/ /opt/vm2api/cluster-bin-amd64/
 COPY share/wrap-cli /opt/vm2api/image-wrap-cli/
 COPY --from=payload /payload/share/wrap-cli/ /opt/vm2api/image-wrap-cli/
-COPY --from=payload /payload/share/crag/kin-kernel /opt/vm2api/image-crag/kin-kernel
 COPY --from=native-cli /native-cli/ /opt/vm2api/image-native-cli/
 # Only the remaining x86 executables need these libraries and loader under QEMU.
 COPY --from=x86-libs /out/ /usr/lib/x86_64-linux-gnu/
@@ -137,7 +136,7 @@ RUN chmod 755 /usr/local/bin/vm2api-entrypoint /opt/vm2api/image-bin/* \
     && ln -s /opt/vm2api/migrations /opt/vm2api/src/lib/db/pg/pg-migrations \
     && mkdir -p /opt/vm2api/vms /opt/vm2api/data /opt/vm2api/bin /opt/vm2api/share \
     && python3 /opt/vm2api/deploy/check-x86-deps.py /opt/vm2api/image-bin \
-       /opt/vm2api/image-wrap-cli /opt/vm2api/image-crag /opt/vm2api/cluster-bin-amd64
+       /opt/vm2api/image-wrap-cli /opt/vm2api/cluster-bin-amd64
 ENV NODE_ENV=production \
     HOST=127.0.0.1 \
     PORT=8787 \

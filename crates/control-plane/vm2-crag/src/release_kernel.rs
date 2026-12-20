@@ -26,8 +26,8 @@ pub const CRAG_V2_RELEASE_ASSET: &str = if NATIVE_ARM64 {
     CRAG_AMD64_ASSET
 };
 
-pub fn is_crag_archive(name: &str) -> bool {
-    matches!(name, CRAG_AMD64_ASSET | CRAG_ARM64_ASSET)
+pub fn is_crag_asset(name: &str) -> bool {
+    name == KERNEL_CRAG_RELEASE_ASSET || name.starts_with("crag-v2-")
 }
 pub const MAX_CRAG_V2_DOWNLOAD_BYTES: f64 = 512.0 * 1024.0 * 1024.0;
 pub const MAX_KERNEL_DOWNLOAD_BYTES: f64 = 32.0 * 1024.0 * 1024.0;
@@ -171,7 +171,6 @@ pub fn is_allowed_kernel_url(raw: &str, redirect: bool, crag: bool) -> bool {
                 KERNEL_RELEASE_ASSET,
                 CLI_NODE_RELEASE_ASSET,
                 CC_NODE_RELEASE_ASSET,
-                KERNEL_CRAG_RELEASE_ASSET,
             ]
             .contains(&name);
     }
@@ -246,7 +245,7 @@ pub fn select_release_asset(
         .unwrap_or("");
     let url = [api, browser]
         .into_iter()
-        .find(|c| is_allowed_kernel_url(c, false, is_crag_archive(name)))
+        .find(|c| is_allowed_kernel_url(c, false, is_crag_asset(name)))
         .map(str::to_string);
     let Some(url) = url else {
         let code = match name {

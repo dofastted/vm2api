@@ -5987,6 +5987,8 @@ export function createPanelHandler(ctx) {
         const body = await readBody(req, 8 * 1024).catch(() => ({}))
         const requestedIds = kernelSyncIds(cfg.paths.project, body)
         const downloaded = await downloadReleaseKernel({
+          projectRoot: cfg.paths.project,
+          cragSubscription: ctx.cragSubscription,
           tag: body.tag,
           fetchImpl: ctx.fetchImpl,
         })

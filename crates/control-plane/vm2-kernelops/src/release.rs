@@ -26,7 +26,7 @@ use vm2_crag::release_kernel::{
     CC_NODE_RELEASE_ASSET, CLI_NODE_RELEASE_ASSET, CRAG_AMD64_ASSET, CRAG_ARM64_ASSET,
     CRAG_V2_RELEASE_ASSET, GITHUB_REPO, KERNEL_CRAG_RELEASE_ASSET, KERNEL_RELEASE_ASSET,
     MAX_CLI_NODE_DOWNLOAD_BYTES, MAX_KERNEL_DOWNLOAD_BYTES, github_api_headers,
-    is_allowed_kernel_url, is_crag_archive, normalize_tag, parse_crag_payload_tag,
+    is_allowed_kernel_url, is_crag_asset, normalize_tag, parse_crag_payload_tag,
     select_release_asset,
 };
 
@@ -135,7 +135,7 @@ impl ReleaseSource {
 
     /// `openKernelReleaseAsset(startUrl, fetchImpl, label)` + `readCappedBody(res, max, label)`.
     pub async fn fetch_asset(&self, start: &str, label: &str, max: u64) -> R<Vec<u8>> {
-        let crag = is_crag_archive(label);
+        let crag = is_crag_asset(label);
         let public = vec![
             ("Accept".to_string(), "application/octet-stream".to_string()),
             ("User-Agent".to_string(), "vm2api-release-check".to_string()),
@@ -187,7 +187,6 @@ impl ReleaseSource {
                 let code = match label {
                     CLI_NODE_RELEASE_ASSET => "cli_node_download_failed",
                     CC_NODE_RELEASE_ASSET => "cc_node_download_failed",
-                    KERNEL_CRAG_RELEASE_ASSET => "crag_download_failed",
                     _ => "kernel_download_failed",
                 };
                 return Err(coded(
@@ -231,8 +230,76 @@ impl ReleaseSource {
         Ok(payload)
     }
 
+    // The legacy ELF is an optional amd64 companion to wrap. Its pin belongs to
+    // the deployed CRAG payload, independent of the requested application tag.
+    async fn download_crag_compat(&self, root: &Path) -> R<Option<Vec<u8>>> {
+        let asset = KERNEL_CRAG_RELEASE_ASSET;
+        let data_dir = artifacts::resolve_subscription_data_dir(root, None);
+        if !artifacts::is_valid_asset("crag", asset)
+            || !data_dir
+                .join("crag-subscription/private/credential")
+                .is_file()
+        {
+            return Ok(None);
+        }
+        let Some(descriptor) = release_payload(root)? else {
+            return Ok(None);
+        };
+        let mut pins = descriptor["files"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|file| file["asset"] == asset);
+        let Some(pin) = pins.next() else {
+            return Ok(None);
+        };
+        let tag = descriptor["crag_release"].as_str().unwrap_or_default();
+        let size = pin["size"].as_u64().unwrap_or_default();
+        if pins.next().is_some()
+            || pin["path"] != "share/crag/kin-kernel"
+            || !artifacts::is_valid_tag("crag", tag)
+            || size == 0
+            || size > MAX_KERNEL_DOWNLOAD_BYTES as u64
+            || !pin["sha256"]
+                .as_str()
+                .is_some_and(vm2_crag::subscription::is_digest)
+        {
+            return Err(coded(
+                "kernel_metadata_invalid",
+                "CRAG 兼容内核发行记录无效",
+            ));
+        }
+        let broker =
+            match artifacts::get_purchased_artifact_broker(root, &data_dir, "crag", None).await {
+                Ok(broker) => broker,
+                Err(err) if err.code == "crag_purchase_required" => return Ok(None),
+                Err(err) => return Err(broker_failure(err)),
+            };
+        let bytes = artifacts::download_broker_asset(
+            self.fetch.as_ref(),
+            &broker,
+            "crag",
+            tag,
+            asset,
+            size as usize,
+        )
+        .await
+        .map_err(broker_failure)?;
+        if bytes.len() as u64 != size || pin["sha256"] != sha_hex(&bytes) {
+            return Err(coded(
+                "artifact_integrity_failed",
+                "CRAG 兼容内核摘要不匹配",
+            ));
+        }
+        Ok(Some(bytes))
+    }
+
     /// `downloadReleaseKernel({ tag })` → Node's result object; the bytes are returned beside it.
-    pub async fn download_release_kernel(&self, tag: &str) -> (Value, Option<Downloaded>) {
+    pub async fn download_release_kernel(
+        &self,
+        tag: &str,
+        root: &Path,
+    ) -> (Value, Option<Downloaded>) {
         let trimmed = vm2_crag::host_id::js_trim(tag).to_string();
         let releases = self.releases_url();
         let mut meta_url = format!("{releases}/latest");
@@ -302,12 +369,6 @@ impl ReleaseSource {
             "cc_node_asset_missing",
             "cc_node_too_large",
         );
-        let crag = sel(
-            KERNEL_CRAG_RELEASE_ASSET,
-            MAX_KERNEL_DOWNLOAD_BYTES,
-            "crag_asset_missing",
-            "crag_too_large",
-        );
         let fail =
             |(code, error): (String, String)| json!({ "ok": false, "code": code, "error": error });
         let (ktag, _, _, kurl) = match kernel {
@@ -321,11 +382,6 @@ impl ReleaseSource {
         let cc = match cc {
             Ok(c) => Some(c),
             Err((code, _)) if code == "cc_node_asset_missing" => None,
-            Err(e) => return (fail(e), None),
-        };
-        let crag = match crag {
-            Ok(c) => Some(c),
-            Err((code, _)) if code == "crag_asset_missing" => None,
             Err(e) => return (fail(e), None),
         };
         let dl = |e: Coded| {
@@ -364,20 +420,6 @@ impl ReleaseSource {
                 Err(e) => return (dl(e), None),
             }
         }
-        let mut crag_bytes = None;
-        if let Some((_, _, _, u)) = &crag {
-            match self
-                .fetch_asset(
-                    u,
-                    KERNEL_CRAG_RELEASE_ASSET,
-                    MAX_KERNEL_DOWNLOAD_BYTES as u64,
-                )
-                .await
-            {
-                Ok(b) => crag_bytes = Some(b),
-                Err(e) => return (dl(e), None),
-            }
-        }
         let kc = inspect_linux_amd64_elf(&kernel_bytes);
         if kc["ok"] != Value::Bool(true) {
             return (kc, None);
@@ -389,6 +431,10 @@ impl ReleaseSource {
                 None,
             );
         }
+        let crag_bytes = match self.download_crag_compat(root).await {
+            Ok(bytes) => bytes,
+            Err(e) => return (dl(e), None),
+        };
         if let Some(b) = &crag_bytes {
             let c = inspect_linux_amd64_elf(b);
             if c["ok"] != Value::Bool(true) {
@@ -445,7 +491,6 @@ fn too_large(label: &str, max: u64) -> Coded {
     let code = match label {
         CLI_NODE_RELEASE_ASSET => "cli_node_too_large",
         CC_NODE_RELEASE_ASSET => "cc_node_too_large",
-        KERNEL_CRAG_RELEASE_ASSET => "crag_too_large",
         _ => "kernel_too_large",
     };
     coded(

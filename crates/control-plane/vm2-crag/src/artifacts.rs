@@ -41,7 +41,10 @@ fn artifact_arch(product: &str) -> &'static str {
         "linux-amd64"
     }
 }
-pub const CRAG_OPTIONAL_ASSETS: &[&str] = &["manifest.json"];
+pub const CRAG_OPTIONAL_ASSETS: &[&str] = &[
+    "manifest.json",
+    crate::release_kernel::KERNEL_CRAG_RELEASE_ASSET,
+];
 pub const CRAGGEMINI_REQUIRED_ASSETS: &[&str] = &[
     "craggemini",
     "craggemini.payload.enc",
@@ -133,7 +136,12 @@ pub fn is_valid_product(product: &str) -> bool {
 
 pub fn is_valid_asset(product: &str, asset: &str) -> bool {
     match product {
-        "crag" => asset == crag_asset() || asset == "manifest.json",
+        "crag" => {
+            asset == crag_asset()
+                || asset == "manifest.json"
+                || (asset == crate::release_kernel::KERNEL_CRAG_RELEASE_ASSET
+                    && artifact_arch(product) == "linux-amd64")
+        }
         "craggemini" => CRAGGEMINI_REQUIRED_ASSETS.contains(&asset),
         _ => false,
     }
@@ -705,6 +713,9 @@ fn normalize_catalog_release(product: &str, row: &Value) -> Option<Value> {
         }
         assets.insert(name.to_owned(), json!({ "size": size, "sha256": sha }));
         for name in CRAG_OPTIONAL_ASSETS {
+            if !is_valid_asset(product, name) {
+                continue;
+            }
             if let Some(entry) = raw_assets.get(*name).and_then(Value::as_object) {
                 if let (Some(size), Some(sha)) = (
                     entry.get("size").and_then(Value::as_i64),

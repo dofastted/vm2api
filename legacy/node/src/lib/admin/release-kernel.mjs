@@ -4,16 +4,21 @@
  * Redirects stay on GitHub hosts so a release payload cannot point the
  * control plane at an internal URL.
  */
-import { cragArchive } from './artifact-grant.mjs'
+import crypto from 'node:crypto'
+import fs from 'node:fs'
+import path from 'node:path'
+import { cragArchive, nativeCragArch } from './artifact-grant.mjs'
+import { KERNEL_CRAG_RELEASE_ASSET, openPurchasedArtifactStream } from './artifact-download.mjs'
+import { cragSubscriptionPublicDirectory } from '../vm/crag-subscription-paths.mjs'
 import { inspectLinuxAmd64Elf } from '../vm/wrap-cli-runtime.mjs'
 import { GITHUB_REPO, githubApiHeaders, isReleaseTag, normalizeTag, normalizeVersion } from './release.mjs'
 
 export const KERNEL_RELEASE_ASSET = 'kin-kernel'
 export const CLI_NODE_RELEASE_ASSET = 'cli-node'
 export const CC_NODE_RELEASE_ASSET = 'cc-node'
-export const KERNEL_CRAG_RELEASE_ASSET = 'kin-kernel-crag'
+export { KERNEL_CRAG_RELEASE_ASSET }
 export const CRAG_V2_RELEASE_ASSET = cragArchive()
-const isCragArchive = (name) => name === cragArchive('amd64') || name === cragArchive('arm64')
+const isCragAsset = (name) => name === KERNEL_CRAG_RELEASE_ASSET || name.startsWith('crag-v2-')
 export const MAX_CRAG_V2_DOWNLOAD_BYTES = 512 * 1024 * 1024
 const CRAG_PAYLOAD_TAG_PATTERN = 'payload-\\d{4}\\.\\d{2}\\.\\d{2}-crag-(\\d+\\.\\d+\\.\\d+)(-legacy)?'
 const CRAG_PAYLOAD_TAG = new RegExp(`^${CRAG_PAYLOAD_TAG_PATTERN}$`)
@@ -97,7 +102,7 @@ export function isAllowedKernelUrl(raw, { redirect = false, crag = false } = {})
   }
   if (url.hostname === 'github.com') {
     return new RegExp(
-      `^/${GITHUB_REPO}/releases/download/v\\d+\\.\\d+\\.\\d+/(?:${KERNEL_RELEASE_ASSET}|${CLI_NODE_RELEASE_ASSET}|${CC_NODE_RELEASE_ASSET}|${KERNEL_CRAG_RELEASE_ASSET})$`,
+      `^/${GITHUB_REPO}/releases/download/v\\d+\\.\\d+\\.\\d+/(?:${KERNEL_RELEASE_ASSET}|${CLI_NODE_RELEASE_ASSET}|${CC_NODE_RELEASE_ASSET})$`,
     ).test(url.pathname)
   }
   return (
@@ -118,7 +123,7 @@ export function selectReleaseAsset(payload, { name, maxBytes, missingCode, tooLa
   }
   const apiUrl = typeof asset.url === 'string' ? asset.url : ''
   const browserUrl = typeof asset.browser_download_url === 'string' ? asset.browser_download_url : ''
-  const url = [apiUrl, browserUrl].find((candidate) => isAllowedKernelUrl(candidate, { crag: isCragArchive(name) }))
+  const url = [apiUrl, browserUrl].find((candidate) => isAllowedKernelUrl(candidate, { crag: isCragAsset(name) }))
   if (!url)
     return {
       ok: false,
@@ -167,15 +172,6 @@ export function selectCcNodeAsset(payload) {
   })
 }
 
-export function selectCragAsset(payload) {
-  return selectReleaseAsset(payload, {
-    name: KERNEL_CRAG_RELEASE_ASSET,
-    maxBytes: MAX_CRAG_DOWNLOAD_BYTES,
-    missingCode: 'crag_asset_missing',
-    tooLargeCode: 'crag_too_large',
-  })
-}
-
 async function readCappedBody(res, maxBytes, label) {
   const tooLarge =
     label === CLI_NODE_RELEASE_ASSET
@@ -218,7 +214,7 @@ export async function openKernelReleaseAsset(startUrl, fetchImpl = globalThis.fe
   const publicHeaders = { Accept: 'application/octet-stream', 'User-Agent': 'vm2api-release-check' }
   let headers = { ...publicHeaders }
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-    if (!isAllowedKernelUrl(current, { redirect: hop > 0, crag: isCragArchive(label) })) {
+    if (!isAllowedKernelUrl(current, { redirect: hop > 0, crag: isCragAsset(label) })) {
       throw coded('kernel_redirect_blocked', 'GitHub 跳转到了不允许的地址')
     }
     if (hop === 0 && new URL(current).hostname === 'api.github.com')
@@ -241,9 +237,7 @@ export async function openKernelReleaseAsset(startUrl, fetchImpl = globalThis.fe
           ? 'cli_node_download_failed'
           : label === CC_NODE_RELEASE_ASSET
             ? 'cc_node_download_failed'
-            : label === KERNEL_CRAG_RELEASE_ASSET
-              ? 'crag_download_failed'
-              : 'kernel_download_failed'
+            : 'kernel_download_failed'
       throw coded(code, `GitHub ${label} 下载失败 (${res.status})`)
     }
     return res
@@ -356,7 +350,37 @@ export async function fetchKernelReleaseMetadata({ tag = '', kernel = 'cli-node'
   return payload
 }
 
-export async function downloadReleaseKernel({ tag = '', fetchImpl = globalThis.fetch } = {}) {
+// Older wrap installations can still use the optional amd64 companion. Only
+// the deployed CRAG descriptor identifies its release and trusted digest.
+async function downloadCragCompat(projectRoot, subscription, fetchImpl) {
+  if (!projectRoot || nativeCragArch !== 'amd64') return null
+  const credential = path.resolve(cragSubscriptionPublicDirectory(projectRoot), '../private/credential')
+  if (!subscription && !fs.existsSync(credential)) return null
+  const descriptor = path.join(projectRoot, 'deploy/payload.json')
+  if (!fs.existsSync(descriptor)) return null
+  const { crag_release: tag, files } = JSON.parse(fs.readFileSync(descriptor, 'utf8'))
+  const asset = KERNEL_CRAG_RELEASE_ASSET
+  const pins = (files || []).filter((file) => file.asset === asset)
+  if (!pins.length) return null
+  const [pin] = pins
+  if (
+    pins.length !== 1 || pin.path !== 'share/crag/kin-kernel' || !isCragPayloadTag(tag) ||
+    !Number.isSafeInteger(pin.size) || pin.size < 1 || pin.size > MAX_CRAG_DOWNLOAD_BYTES ||
+    !/^[a-f0-9]{64}$/.test(pin.sha256)
+  ) throw coded('kernel_metadata_invalid', 'CRAG 兼容内核发行记录无效')
+  try {
+    const { response } = await openPurchasedArtifactStream(projectRoot, { product: 'crag', tag, asset }, { subscription, fetchImpl })
+    const bytes = await readCappedBody(response, pin.size, asset)
+    if (bytes.length !== pin.size || crypto.createHash('sha256').update(bytes).digest('hex') !== pin.sha256)
+      throw coded('artifact_integrity_failed', 'CRAG 兼容内核摘要不匹配')
+    return bytes
+  } catch (error) {
+    if (error.code === 'crag_purchase_required') return null
+    throw error
+  }
+}
+
+export async function downloadReleaseKernel({ tag = '', projectRoot, cragSubscription, fetchImpl = globalThis.fetch } = {}) {
   if (!fetchImpl) return { ok: false, code: 'fetch_unavailable', error: 'fetch unavailable' }
   const trimmed = String(tag || '').trim()
   let metaUrl = `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`
@@ -399,8 +423,6 @@ export async function downloadReleaseKernel({ tag = '', fetchImpl = globalThis.f
   if (!cliNode.ok) return cliNode
   const ccNode = selectCcNodeAsset(payload)
   if (!ccNode.ok && ccNode.code !== 'cc_node_asset_missing') return ccNode
-  const crag = selectCragAsset(payload)
-  if (!crag.ok && crag.code !== 'crag_asset_missing') return crag
   let kernelBytes
   let cliBytes
   let ccBytes = null
@@ -410,9 +432,6 @@ export async function downloadReleaseKernel({ tag = '', fetchImpl = globalThis.f
     cliBytes = await fetchReleaseBytes(cliNode.url, fetchImpl, MAX_CLI_NODE_DOWNLOAD_BYTES, CLI_NODE_RELEASE_ASSET)
     if (ccNode.ok) {
       ccBytes = await fetchReleaseBytes(ccNode.url, fetchImpl, MAX_CC_NODE_DOWNLOAD_BYTES, CC_NODE_RELEASE_ASSET)
-    }
-    if (crag.ok) {
-      cragBytes = await fetchReleaseBytes(crag.url, fetchImpl, MAX_CRAG_DOWNLOAD_BYTES, KERNEL_CRAG_RELEASE_ASSET)
     }
   } catch (error) {
     return {
@@ -426,6 +445,11 @@ export async function downloadReleaseKernel({ tag = '', fetchImpl = globalThis.f
   const cliCheck = inspectLinuxAmd64Elf(cliBytes)
   if (!cliCheck.ok) {
     return { ok: false, code: 'cli_node_not_elf', error: cliCheck.error || 'cli-node binary is not a linux amd64 ELF' }
+  }
+  try {
+    cragBytes = await downloadCragCompat(projectRoot, cragSubscription, fetchImpl)
+  } catch (error) {
+    return { ok: false, code: error.code || 'artifact_download_unavailable', error: 'CRAG 兼容内核授权下载或校验失败' }
   }
   if (cragBytes) {
     const cragCheck = inspectLinuxAmd64Elf(cragBytes)
@@ -462,6 +486,6 @@ export async function downloadReleaseKernel({ tag = '', fetchImpl = globalThis.f
           bytes: ccBytes,
         }
       : null,
-    crag: cragBytes ? { asset: crag.asset, size: cragBytes.length, bytes: cragBytes } : null,
+    crag: cragBytes ? { asset: KERNEL_CRAG_RELEASE_ASSET, size: cragBytes.length, bytes: cragBytes } : null,
   }
 }

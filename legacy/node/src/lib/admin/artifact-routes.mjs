@@ -1,6 +1,7 @@
 import {
   CRAGGEMINI_REQUIRED_ASSETS,
   CRAG_REQUIRED_ASSETS,
+  KERNEL_CRAG_RELEASE_ASSET,
   buildPurchasedCragGeminiPackage,
   createPurchasedArtifactBundleLinks,
   createPurchasedArtifactLink,
@@ -13,9 +14,11 @@ import { sameOriginPost } from './crag-shop.mjs'
 const ROOT = '/api/panel/artifacts'
 const products = ['crag', 'craggemini']
 const assets = {
-  crag: new Set([CRAG_REQUIRED_ASSETS[0], 'manifest.json']),
+  crag: new Set([...CRAG_REQUIRED_ASSETS, 'manifest.json']),
   craggemini: new Set(CRAGGEMINI_REQUIRED_ASSETS),
 }
+
+if (CRAG_REQUIRED_ASSETS[0] === 'crag-v2-licensed-amd64.tar.gz') assets.crag.add(KERNEL_CRAG_RELEASE_ASSET)
 
 export function createArtifactDownloadHandler({
   projectRoot,

@@ -13,7 +13,8 @@ export const CRAGGEMINI_REQUIRED_ASSETS = Object.freeze([
 ])
 
 export const CRAG_REQUIRED_ASSETS = Object.freeze([cragArchive()])
-export const CRAG_OPTIONAL_ASSETS = Object.freeze(['manifest.json'])
+export const KERNEL_CRAG_RELEASE_ASSET = 'kin-kernel-crag'
+export const CRAG_OPTIONAL_ASSETS = Object.freeze(['manifest.json', KERNEL_CRAG_RELEASE_ASSET])
 
 const CRAG_TAG_RE = /^payload-\d{4}\.\d{2}\.\d{2}-crag-(\d+\.\d+\.\d+(?:-legacy)?)$/
 const GEMINI_TAG_RE = /^payload-\d{4}\.\d{2}\.\d{2}-gemini-(\d+\.\d+\.\d+(?:-rc\.\d+)?)$/
@@ -157,6 +158,7 @@ function normalizeCatalogRelease(product, row, arch) {
       return null
     assets[archive] = { size: file.size, sha256: file.sha256 }
     for (const name of CRAG_OPTIONAL_ASSETS) {
+      if (name === KERNEL_CRAG_RELEASE_ASSET && arch !== 'linux-amd64') continue
       const entry = row.assets[name]
       if (
         entry &&

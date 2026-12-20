@@ -18,7 +18,7 @@ test('public fetch skips CRAG on both architectures even with an explicit arch',
   t.after(() => fs.rmSync(dest, { recursive: true, force: true }))
   const manifest = path.join(dest, 'payload.json')
   const doc = JSON.parse(fs.readFileSync(path.join(root, 'deploy/payload.json')))
-  doc.files = doc.files.filter((file) => file.asset.startsWith('crag-v2-'))
+  doc.files = doc.files.filter((file) => file.asset.startsWith('crag-v2-') || file.asset === 'kin-kernel-crag')
   assert.ok(doc.files.length)
   fs.writeFileSync(manifest, JSON.stringify(doc))
   for (const arch of ['amd64', 'arm64', 'all']) {
@@ -42,7 +42,7 @@ test('installation payload verifies and stages without cc-node', (t) => {
   t.after(() => fs.rmSync(dest, { recursive: true, force: true }))
   // Exercise the real checker and stager without depending on proprietary binaries.
   for (const file of manifest.files) {
-    if (file.asset.startsWith('crag-v2-')) continue
+    if (file.asset.startsWith('crag-v2-') || file.asset === 'kin-kernel-crag') continue
     const bytes = Buffer.from(file.asset)
     file.size = bytes.length
     file.sha256 = crypto.createHash('sha256').update(bytes).digest('hex')
@@ -85,6 +85,7 @@ test('installation payload verifies and stages without cc-node', (t) => {
     assert.equal(result.status, 0, result.stderr)
   }
   assert.equal(fs.readdirSync(stage).some((name) => name.startsWith('crag-v2-')), false)
+  assert.equal(fs.existsSync(path.join(stage, 'kin-kernel-crag')), false)
   assert.equal(fs.existsSync(path.join(stage, 'cc-node')), false)
   assert.equal(fs.existsSync(path.join(stage, 'cli-node')), true)
   if (manifest.crag_debian13_release?.tag) {

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Only public payloads are fetched and staged here. CRAG v2 pins are retained
+ * Only public payloads are fetched and staged here. CRAG pins are retained
  * for local verification and for the authenticated runtime installer.
  * Plaintext `crag_debian13_release` OS base assets (`kin-kvm-debian-13.erofs`,
  * `vmlinuz`, `initrd.img`) and optional `custom_kernel` assets (`vmlinuz-custom`,
@@ -454,11 +454,12 @@ export async function runFetchPayload(argv = process.argv.slice(2), { fetchImpl 
   const files = manifest.files || []
   const selected = opts.check && opts['crag-arch'] && !opts.stage && !onlyCragDebian13
     ? cragFiles(files, opts['crag-arch'], opts['if-pinned'])
-    : files.filter((file) => !file.asset.startsWith('crag-v2-') &&
-        !file.path.startsWith('share/crag/kernels/v2/') && !file.path.startsWith('dist/crag-v2-'))
+    : files.filter((file) =>
+        file.asset !== 'kin-kernel-crag' && !file.asset.startsWith('crag-v2-') &&
+        !file.path.startsWith('share/crag/') && !file.path.startsWith('dist/crag-v2-'))
   const coreFiles = selected.map((file) => ({
     ...file,
-    release: file.path === 'share/crag/kin-kernel' ? manifest.crag_release || manifest.release : manifest.release,
+    release: manifest.release,
     mode: 0o755,
   }))
   const targetFiles = onlyCragDebian13 ? osFiles : [...coreFiles, ...osFiles]

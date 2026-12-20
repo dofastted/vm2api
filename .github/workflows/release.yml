@@ -53,7 +53,7 @@ jobs:
           npm ci --omit=dev --ignore-scripts --no-audit --no-fund
           node scripts/fetch-payload.mjs
           node scripts/fetch-payload.mjs --stage dist
-          if compgen -G 'dist/crag-v2-*' > /dev/null; then
+          if test -e dist/kin-kernel-crag || compgen -G 'dist/crag-v2-*' > /dev/null; then
             echo 'Licensed CRAG assets cannot be published to GitHub' >&2
             exit 1
           fi

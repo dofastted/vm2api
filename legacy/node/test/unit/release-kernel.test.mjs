@@ -152,8 +152,7 @@ test('kernel download follows GitHub asset redirects and refuses other hosts', a
       }
       if (
         String(url) === 'https://github.com/dofastted/vm2api/releases/download/v1.2.3/cli-node' ||
-        String(url) === 'https://github.com/dofastted/vm2api/releases/download/v1.2.3/cc-node' ||
-        String(url) === 'https://github.com/dofastted/vm2api/releases/download/v1.2.3/kin-kernel-crag'
+        String(url) === 'https://github.com/dofastted/vm2api/releases/download/v1.2.3/cc-node'
       ) {
         return new Response(elf, { status: 200 })
       }
@@ -165,9 +164,9 @@ test('kernel download follows GitHub asset redirects and refuses other hosts', a
   assert.ok(Buffer.from(fetched.bytes).equals(elf))
   assert.ok(Buffer.from(fetched.cliNode.bytes).equals(elf))
   assert.ok(Buffer.from(fetched.ccNode.bytes).equals(elf))
-  assert.ok(Buffer.from(fetched.crag.bytes).equals(elf))
-  assert.equal(fetched.crag.skipped, undefined)
-  assert.equal(seen.length, 6)
+  assert.equal(fetched.crag, null)
+  assert.equal(seen.length, 5)
+  assert.equal(isAllowedKernelUrl('https://github.com/dofastted/vm2api/releases/download/v1.2.3/kin-kernel-crag'), false)
   assert.equal(isAllowedKernelUrl('https://github.com/dofastted/vm2api/releases/download/v1.2.3/cc-node'), true)
 
   const blocked = await downloadReleaseKernel({

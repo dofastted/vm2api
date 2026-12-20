@@ -14,7 +14,7 @@ import {
   reserveKernelInstallCache,
   selectKernelRelease,
 } from '../../src/lib/admin/kernel-catalog.mjs'
-import { CRAG_V2_RELEASE_ASSET } from '../../src/lib/admin/release-kernel.mjs'
+import { CRAG_V2_RELEASE_ASSET, downloadReleaseKernel } from '../../src/lib/admin/release-kernel.mjs'
 import {
   cragV2Arch,
   cragV2PackageRoot,
@@ -687,6 +687,34 @@ test('a self-signed replacement authority cannot replace the pinned native issue
   assert.equal(result.code, 'crag_v2_authority_mismatch')
   assert.equal(cragV2PackageRoot(root), factory)
   assert.deepEqual(snapshot(factory), previous)
+})
+
+test('wrap fetches the optional CRAG ELF only with a verified grant and its own descriptor pin', async (t) => {
+  const root = fixture(t)
+  const asset = 'kin-kernel-crag'
+  const files = { [asset]: elf('licensed') }
+  const broker = cragTransport(root, files)
+  const github = transport({ 'kin-kernel': elf(), 'cli-node': elf(), [asset]: elf('public') })
+  const descriptor = path.join(root, 'deploy/payload.json')
+  const doc = JSON.parse(fs.readFileSync(descriptor))
+  doc.crag_release = 'payload-2026.11.15-crag-1.2.3'
+  doc.files = [{ asset, path: 'share/crag/kin-kernel', size: files[asset].length,
+    sha256: createHash('sha256').update(files[asset]).digest('hex') }]
+  fs.writeFileSync(descriptor, JSON.stringify(doc))
+  const load = () => downloadReleaseKernel({
+    projectRoot: root,
+    cragSubscription: broker.cragSubscription,
+    fetchImpl: (url, opts) => url.startsWith('https://dl.vm2api.org/')
+      ? broker.fetchImpl(url, opts)
+      : github.fetchImpl(url, opts),
+  })
+  const result = await load()
+  assert.equal(result.ok, true, result.error)
+  assert.deepEqual(result.crag.bytes, files[asset])
+  assert.equal(broker.seen.length, 1)
+  assert.equal(github.seen.some((url) => url.endsWith('/assets/3')), false)
+  files[asset] = elf('tampered')
+  assert.equal((await load()).code, 'artifact_integrity_failed')
 })
 
 test('missing native release is explicit and never fetches the legacy ELF', async (t) => {
