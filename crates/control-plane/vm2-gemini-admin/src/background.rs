@@ -292,8 +292,15 @@ impl Background {
                 .and_then(Value::as_str)
                 .filter(|i| valid_id(i));
             let auth = env.get("auth_state").and_then(Value::as_str);
+            let grant_revoked = auth == Some("reauth_required")
+                && env
+                    .get("account")
+                    .and_then(|a| a.get("error_kind"))
+                    .and_then(Value::as_str)
+                    == Some("grant_revoked");
             let Some(id) = id.filter(|_| {
                 matches!(auth, Some("authorized" | "reauth_required"))
+                    && !grant_revoked
                     && crate::onboarding::gate(env).is_none()
             }) else {
                 skipped += 1;

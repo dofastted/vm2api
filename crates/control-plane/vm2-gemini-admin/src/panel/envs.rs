@@ -310,6 +310,7 @@ fn row_needs_reproject(kept: &Value, id: &str, rendered: i64, ctx: &InvCtx) -> b
             return true;
         }
         if q.get("snapshot_state").and_then(Value::as_str) == Some("fresh")
+            && q.get("state").and_then(Value::as_str) != Some("unprobeable")
             && q.get("checked_at")
                 .and_then(Value::as_str)
                 .and_then(crate::jsv::date_parse)

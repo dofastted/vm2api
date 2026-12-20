@@ -6,6 +6,7 @@ import {
   geminiAuthorizationLabel,
   geminiInferenceLabel,
   geminiQuotaLabel,
+  isGeminiQuotaUnprobeable,
 } from '@/lib/gemini-account-status'
 import { poolStatus } from '@/lib/vm-status'
 import { Button } from '@/components/ui/button'
@@ -37,6 +38,7 @@ export function GeminiMetrics({
   const sampled = geminiSampleTime(env)
   const oauth = env.auth_method === 'oauth'
   const unknown = env.quota_status?.snapshot_state === 'unknown'
+  const unprobeable = isGeminiQuotaUnprobeable(env)
   return (
     <div className='grid grid-cols-1 gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.18fr)]'>
       <section className='min-w-0 rounded-xl border bg-card p-5'>
@@ -55,49 +57,75 @@ export function GeminiMetrics({
           </Button>
         </div>
         {oauth ? (
-          <>
-            <div className='my-3 grid grid-cols-2 items-start text-center'>
-              {windows.map((w, i) => {
-                const reset = resetCountdown(w.reset, now)
-                return (
-                  <QuotaRing
-                    key={i}
-                    label={i ? '7 天已用' : '5 小时已用'}
-                    pct={w.pct}
-                    note={stale ? '待刷新' : null}
-                    subLabel={
-                      stale
-                        ? '快照已过期'
-                        : reset
-                          ? `${reset}后重置`
-                          : '重置时间未提供'
-                    }
-                    className={
-                      i ? 'border-l border-[color:var(--hairline)]' : undefined
-                    }
-                  />
-                )
-              })}
-            </div>
-            <div className='mt-4 flex flex-wrap items-center justify-between gap-2 border-t pt-3.5 text-[13px]'>
-              <span>
-                AI Credits{' '}
-                {(!unknown &&
-                  !stale &&
-                  env.account?.credits
+          unprobeable && !stale ? (
+            <div className='space-y-3'>
+              <p className='text-sm text-muted-foreground'>
+                该计划不支持前置额度探测，额度可用性按实际请求上游返回（如
+                429）判定。
+              </p>
+              <div className='flex flex-wrap items-center justify-between gap-2 border-t pt-3.5 text-[13px]'>
+                <span>
+                  AI Credits{' '}
+                  {env.account?.credits
                     ?.map((c) =>
                       c.type === 'AI' ? c.amount : `${c.type}: ${c.amount}`
                     )
-                    .join('、')) ||
-                  '未提供'}
-              </span>
-              <span className='text-xs text-muted-foreground'>
-                {sampled > 0
-                  ? `最近采样 ${fmtClock(sampled)}`
-                  : '采样时间未提供'}
-              </span>
+                    .join('、') || '未提供'}
+                </span>
+                <span className='text-xs text-muted-foreground'>
+                  {sampled > 0
+                    ? `最近检查 ${fmtClock(sampled)}`
+                    : '按实际请求判定'}
+                </span>
+              </div>
             </div>
-          </>
+          ) : (
+            <>
+              <div className='my-3 grid grid-cols-2 items-start text-center'>
+                {windows.map((w, i) => {
+                  const reset = resetCountdown(w.reset, now)
+                  return (
+                    <QuotaRing
+                      key={i}
+                      label={i ? '7 天已用' : '5 小时已用'}
+                      pct={w.pct}
+                      note={stale ? '待刷新' : null}
+                      subLabel={
+                        stale
+                          ? '快照已过期'
+                          : reset
+                            ? `${reset}后重置`
+                            : '重置时间未提供'
+                      }
+                      className={
+                        i
+                          ? 'border-l border-[color:var(--hairline)]'
+                          : undefined
+                      }
+                    />
+                  )
+                })}
+              </div>
+              <div className='mt-4 flex flex-wrap items-center justify-between gap-2 border-t pt-3.5 text-[13px]'>
+                <span>
+                  AI Credits{' '}
+                  {(!unknown &&
+                    !stale &&
+                    env.account?.credits
+                      ?.map((c) =>
+                        c.type === 'AI' ? c.amount : `${c.type}: ${c.amount}`
+                      )
+                      .join('、')) ||
+                    '未提供'}
+                </span>
+                <span className='text-xs text-muted-foreground'>
+                  {sampled > 0
+                    ? `最近采样 ${fmtClock(sampled)}`
+                    : '采样时间未提供'}
+                </span>
+              </div>
+            </>
+          )
         ) : (
           <p className='text-sm text-muted-foreground'>
             Gemini API Key 不提供 Antigravity 订阅额度。

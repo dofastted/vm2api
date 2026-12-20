@@ -33,6 +33,82 @@ static DEDICATED_QUOTA_RE: LazyJsRegex = js_re!(
     "i"
 );
 static GROUP_WINDOW_ID_RE: LazyJsRegex = js_re!(r"^(gemini-argon-wtu|gemini|3p)-(5h|weekly)$", "");
+static UNPROBEABLE_PLAN_ID_RE: LazyJsRegex = js_re!(
+    r"(?:^|[-_])(?:ws|workspace|teams?|business|enterprise)(?:[-_]|$)",
+    "i"
+);
+static UNPROBEABLE_PLAN_NAME_RE: LazyJsRegex = js_re!(
+    r"(?:^|[^a-z0-9])(?:workspace|teams?|business|enterprise)(?:[^a-z0-9]|$)",
+    "i"
+);
+
+/// True for IDE autocomplete models (`tab_*`) that are not chat/inference models and must not
+/// stand in for shared Gemini 5h/weekly quotas or mask unprobeable Business/Workspace plans.
+pub fn is_aux_tab_quota_model(model: &str) -> bool {
+    let trimmed = js::trim(model);
+    trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("tab_")
+}
+
+/// True when a Gemini OAuth account belongs to a plan without proactive quota buckets
+/// (e.g. Workspace / Business / Teams plans such as `ws-gemini-teams-premium-tier`, or an
+/// account whose `agy /usage` probe succeeded with only empty `usage_groups[].buckets: []`)
+/// and currently carries no probeable chat quota windows.
+///
+/// Quota availability for these accounts is reactive-only: determined by actual upstream
+/// responses (such as HTTP 429) rather than proactive bucket probing.
+pub fn is_gemini_quota_unprobeable(account: Option<&Value>) -> bool {
+    let Some(obj) = account.and_then(Value::as_object) else {
+        return false;
+    };
+    let has_group_windows = iter_quota_group_windows(obj.get("quota_groups"))
+        .into_iter()
+        .any(|w| {
+            normalize_window_period(&w).is_some()
+                && is_valid_fraction(w.remaining_fraction.as_ref()).is_some()
+        });
+    if has_group_windows {
+        return false;
+    }
+    let has_chat_model_quotas = obj
+        .get("quotas")
+        .and_then(Value::as_array)
+        .is_some_and(|list| {
+            list.iter().any(|q| {
+                let Some(model) = q.get("model").and_then(Value::as_str) else {
+                    return false;
+                };
+                !is_aux_tab_quota_model(model)
+                    && is_valid_fraction(q.get("remaining_fraction")).is_some()
+            })
+        });
+    if has_chat_model_quotas {
+        return false;
+    }
+    if let Some(plan_id) = obj.get("plan_id").and_then(Value::as_str).map(js::trim)
+        && !plan_id.is_empty()
+        && UNPROBEABLE_PLAN_ID_RE.test(plan_id)
+    {
+        return true;
+    }
+    if let Some(plan) = obj.get("plan").and_then(Value::as_str).map(js::trim)
+        && !plan.is_empty()
+        && UNPROBEABLE_PLAN_NAME_RE.test(plan)
+    {
+        return true;
+    }
+    if obj.get("usage_source").and_then(Value::as_str) == Some("agy_usage")
+        && let Some(usage_groups) = obj.get("usage_groups").and_then(Value::as_array)
+        && !usage_groups.is_empty()
+        && usage_groups.iter().all(|g| {
+            g.get("buckets")
+                .and_then(Value::as_array)
+                .is_some_and(Vec::is_empty)
+        })
+    {
+        return true;
+    }
+    false
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AntigravityModelSpec {
@@ -550,19 +626,20 @@ pub fn gemini_shared_window_quotas(account: Option<&Value>, now_ms: i64) -> Valu
         if reset_ms.is_some_and(|ms| ms <= now_ms) {
             continue;
         }
+        let model = q.get("model").and_then(Value::as_str).unwrap_or("");
+        if is_aux_tab_quota_model(model) {
+            continue;
+        }
         let keep = if raw_groups.is_empty() {
             true
         } else if !has_shared_group_windows {
             false
+        } else if let Some((_, _, qg)) = catalog_index.iter().find(|(id, _, _)| id == model) {
+            qg == "gemini"
         } else {
-            let model = q.get("model").and_then(Value::as_str).unwrap_or("");
-            if let Some((_, _, qg)) = catalog_index.iter().find(|(id, _, _)| id == model) {
-                qg == "gemini"
-            } else {
-                model.len() >= 7
-                    && model[..7].eq_ignore_ascii_case("gemini-")
-                    && !DEDICATED_QUOTA_RE.test(model)
-            }
+            model.len() >= 7
+                && model[..7].eq_ignore_ascii_case("gemini-")
+                && !DEDICATED_QUOTA_RE.test(model)
         };
         if keep {
             let reset_at = if reset_ms.is_some() {
@@ -665,16 +742,25 @@ pub fn summarize_gemini_quota(
         .filter(|&v| v > 0)
         .unwrap_or(DEFAULT_STALE_AFTER_MS);
     let account_state = account.and_then(|a| a.get("state")).and_then(Value::as_str);
-    let snapshot_state = match at {
-        None => "unknown",
-        Some(t) if t > now_ms => "unknown",
-        Some(t)
-            if now_ms - t > stale_after
-                || matches!(account_state, Some("error" | "reauth_required")) =>
-        {
+    let unprobeable = is_gemini_quota_unprobeable(account);
+    let snapshot_state = if unprobeable {
+        if matches!(account_state, Some("error" | "reauth_required")) {
             "stale"
+        } else {
+            "fresh"
         }
-        Some(_) => "fresh",
+    } else {
+        match at {
+            None => "unknown",
+            Some(t) if t > now_ms => "unknown",
+            Some(t)
+                if now_ms - t > stale_after
+                    || matches!(account_state, Some("error" | "reauth_required")) =>
+            {
+                "stale"
+            }
+            Some(_) => "fresh",
+        }
     };
 
     let mut states: Vec<ModelQuotaState> = Vec::new();
@@ -751,7 +837,9 @@ pub fn summarize_gemini_quota(
         .filter(|&t| t > now_ms)
         .collect();
 
-    let state = if !states.is_empty() {
+    let state = if unprobeable && exhausted.is_empty() && agy_exhausted.is_empty() {
+        "unprobeable"
+    } else if !states.is_empty() {
         if exhausted.len() == states.len() {
             "exhausted"
         } else if !exhausted.is_empty() {
@@ -796,6 +884,9 @@ pub fn summarize_gemini_quota(
 
     let mut out = Map::new();
     out.insert("state".into(), Value::from(state));
+    if unprobeable {
+        out.insert("probe_supported".into(), Value::Bool(false));
+    }
     out.insert("model_count".into(), Value::from(states.len()));
     if !known_available.is_empty() {
         out.insert("available_count".into(), Value::from(known_available.len()));
@@ -809,8 +900,13 @@ pub fn summarize_gemini_quota(
                 .collect(),
         ),
     );
-    out.insert("unknown_count".into(), Value::from(unknown.len()));
-    if !unknown.is_empty() {
+    let reported_unknown_count = if state == "unprobeable" {
+        0
+    } else {
+        unknown.len()
+    };
+    out.insert("unknown_count".into(), Value::from(reported_unknown_count));
+    if state != "unprobeable" && !unknown.is_empty() {
         out.insert(
             "unknown_models".into(),
             Value::Array(
@@ -1005,5 +1101,100 @@ mod tests {
         assert_eq!(unknown["unknown_count"], json!(8));
         assert_eq!(unknown["snapshot_state"], json!("unknown"));
         assert_eq!(unknown["reset_at"], Value::Null);
+    }
+
+    #[test]
+    fn workspace_business_team_plan_is_unprobeable_reactive_and_ignores_tab_models() {
+        let enabled = sixteen_variant_models();
+        let old_probed_at = iso(NOW_MS - 10_000_000); // > 2h old; must stay fresh for unprobeable plans
+        let ws_account = json!({
+            "state": "ok",
+            "plan": "Gemini Teams Premium",
+            "plan_id": "ws-gemini-teams-premium-tier",
+            "usage_source": "agy_usage",
+            "usage_probed_at": old_probed_at,
+            "models": oauth_account_models(),
+            "quotas": [
+                { "model": "tab_flash_lite_preview", "remaining_fraction": 1, "reset_at": null },
+                { "model": "tab_jump_flash_lite_preview", "remaining_fraction": 1, "reset_at": null }
+            ],
+            "quota_groups": [],
+            "usage_groups": [
+                {
+                    "name": "Gemini Models",
+                    "description": "Your Gemini usage draws from your quota, with optional pay-as-you-go overages managed by your administrator.",
+                    "buckets": []
+                },
+                {
+                    "name": "Third-Party Models",
+                    "description": "Not included in base quota. Usage is billed pay-as-you-go.",
+                    "buckets": []
+                }
+            ]
+        });
+
+        assert!(is_gemini_quota_unprobeable(Some(&ws_account)));
+        let summary = summarize_gemini_quota(Some(&ws_account), &enabled, NOW_MS, None);
+        assert_eq!(summary["state"], json!("unprobeable"));
+        assert_eq!(summary["probe_supported"], json!(false));
+        assert_eq!(summary["snapshot_state"], json!("fresh"));
+        assert_eq!(summary["unknown_count"], json!(0));
+        assert!(summary.get("unknown_models").is_none());
+        assert_eq!(summary["exhausted_models"], json!([]));
+
+        // Shared windows must NOT treat tab_flash_lite_preview as shared 5h chat quota.
+        let shared = gemini_shared_window_quotas(Some(&ws_account), NOW_MS);
+        assert_eq!(shared, json!({ "five_hour": null, "weekly": null }));
+
+        // Pre-probe ws-* plan (before agy /usage runs) is already recognized as unprobeable.
+        let ws_pre_probe = json!({
+            "state": "ok",
+            "plan_id": "ws-gemini-teams-premium-tier",
+            "quotas": [{ "model": "tab_flash_lite_preview", "remaining_fraction": 1 }],
+            "quota_groups": []
+        });
+        assert!(is_gemini_quota_unprobeable(Some(&ws_pre_probe)));
+
+        // Unknown plan whose agy /usage returned only empty usage_groups buckets is also unprobeable.
+        let paygo_empty_buckets = json!({
+            "state": "ok",
+            "plan_id": "custom-paygo-tier",
+            "plan": "Custom PAYG",
+            "usage_source": "agy_usage",
+            "quota_groups": [],
+            "usage_groups": [{ "name": "Gemini Models", "buckets": [] }]
+        });
+        assert!(is_gemini_quota_unprobeable(Some(&paygo_empty_buckets)));
+
+        // Reauth-required ws-* account must still report stale snapshot (never mask auth failure).
+        let mut ws_revoked = ws_account.clone();
+        ws_revoked["state"] = json!("reauth_required");
+        let revoked_summary = summarize_gemini_quota(Some(&ws_revoked), &enabled, NOW_MS, None);
+        assert_eq!(revoked_summary["snapshot_state"], json!("stale"));
+
+        // Consumer plans without buckets yet are NOT unprobeable.
+        for tier in [
+            "g1-pro-tier",
+            "g1-ultra-tier",
+            "g1-ultra-lite-tier",
+            "free-tier",
+        ] {
+            let consumer = json!({
+                "state": "ok",
+                "plan_id": tier,
+                "plan": "Google AI Pro",
+                "quota_groups": [],
+                "quotas": []
+            });
+            assert!(!is_gemini_quota_unprobeable(Some(&consumer)), "{tier}");
+        }
+
+        // If a Workspace plan ever starts returning real quota_groups windows, switch back to normal mode.
+        let mut ws_with_windows = ws_account.clone();
+        ws_with_windows["quota_groups"] = json!([{
+            "name": "Gemini",
+            "windows": [{ "id": "gemini-5h", "period": "5h", "remaining_fraction": 0.8, "reset_at": iso(NOW_MS + 3_600_000) }]
+        }]);
+        assert!(!is_gemini_quota_unprobeable(Some(&ws_with_windows)));
     }
 }

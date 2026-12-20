@@ -517,6 +517,11 @@ fn model_key_of(raw: &str) -> String {
     js_trim(&strip_antigravity_prefix(&stripped)).to_lowercase()
 }
 
+fn is_aux_tab_quota_model(model: &str) -> bool {
+    let trimmed = js_trim(model);
+    trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("tab_")
+}
+
 /// `buildGeminiModelGroupQuotas(account, now, { models })` (scheduler-runtime.mjs:954): per-group
 /// and per-model quota telemetry entries (`remaining_fraction`, optional `reset_at_ms`, `exhausted`)
 /// plus explicit recovery entries `{ remaining_fraction: 1, exhausted: false }` for expired windows.
@@ -579,6 +584,9 @@ pub fn build_gemini_model_group_quotas(
             let Some(model) = q.get("model").and_then(Value::as_str) else {
                 continue;
             };
+            if is_aux_tab_quota_model(model) {
+                continue;
+            }
             let key = model_key_of(model);
             if key.is_empty() {
                 continue;
@@ -827,17 +835,18 @@ pub fn gemini_shared_quota_util_pcts(account: Js<'_>, now: f64) -> (Option<f64>,
                 if reset_ms.is_some_and(|ms| ms <= now) {
                     continue;
                 }
+                let model = q.get("model").and_then(Value::as_str).unwrap_or_default();
+                if is_aux_tab_quota_model(model) {
+                    continue;
+                }
                 let keep = if raw_groups.is_empty() {
                     true
                 } else if !has_shared_group_windows {
                     false
+                } else if let Some(grp) = catalog_group.get(model) {
+                    grp == "gemini"
                 } else {
-                    let model = q.get("model").and_then(Value::as_str).unwrap_or_default();
-                    if let Some(grp) = catalog_group.get(model) {
-                        grp == "gemini"
-                    } else {
-                        GEMINI_MODEL_RE.is_match(model) && !DEDICATED_QUOTA_RE.is_match(model)
-                    }
+                    GEMINI_MODEL_RE.is_match(model) && !DEDICATED_QUOTA_RE.is_match(model)
                 };
                 if keep {
                     shared_quotas.push((frac, reset_ms));
@@ -989,11 +998,14 @@ pub fn resolve_gemini_auto_reset_at_ms(env: Js<'_>, now: f64) -> Option<f64> {
     // 2. Long-horizon (> 6h) per-model quota resets when structured `quota_groups` lacks weekly.
     if let Some(Value::Array(qs)) = prop(account, "quotas") {
         for q in qs {
+            let model = q.get("model").and_then(Value::as_str).unwrap_or_default();
+            if is_aux_tab_quota_model(model) {
+                continue;
+            }
             let ms = ms_of(q.get("reset_at"));
             if !ms.is_finite() || ms - now <= LONG_HORIZON_WINDOW_MS {
                 continue;
             }
-            let model = q.get("model").and_then(Value::as_str).unwrap_or_default();
             if GEMINI_MODEL_RE.is_match(model) && !DEDICATED_QUOTA_RE.is_match(model) {
                 push_min(&mut long_shared, ms);
             } else {
@@ -1078,5 +1090,45 @@ pub fn gemini_schedule_level_at(
             ((7.0 - full_days).clamp(1.0, 7.0), true)
         }
         _ => (1.0, true),
+    }
+}
+
+#[cfg(test)]
+mod tab_quota_exclusion_tests {
+    use super::*;
+
+    #[test]
+    fn aux_tab_quotas_are_excluded_from_model_group_quotas_shared_pct_and_auto_reset() {
+        let now = 1_800_000_000_000.0;
+        let future_7d =
+            vm2_core::jscompat_local::time::iso_millis(now + 4.0 * 86_400_000.0).unwrap();
+        let ws_account = json!({
+            "state": "ok",
+            "plan": "Gemini Teams Premium",
+            "plan_id": "ws-gemini-teams-premium-tier",
+            "quota_groups": [],
+            "quotas": [
+                { "model": "tab_flash_lite_preview", "remaining_fraction": 0.0, "reset_at": future_7d },
+                { "model": "tab_jump_flash_lite_preview", "remaining_fraction": 1.0, "reset_at": null }
+            ]
+        });
+        let models = json!(["gemini-4-neon", "gemini-4-hydrogen"]);
+
+        // Exhausted tab_* model must NEVER populate model_group_quotas (would falsely trigger QuotaGateReached).
+        let mgq = build_gemini_model_group_quotas(Some(&ws_account), Some(&models), now);
+        assert!(
+            mgq.is_empty(),
+            "expected empty model_group_quotas, got {mgq:?}"
+        );
+
+        // tab_* models must NOT synthesize shared 5h/7d utilization percentages.
+        assert_eq!(
+            gemini_shared_quota_util_pcts(Some(&ws_account), now),
+            (None, None)
+        );
+
+        // tab_* models must NOT synthesize auto-tier reset timestamps.
+        let env = json!({ "account": ws_account, "models": models });
+        assert_eq!(resolve_gemini_auto_reset_at_ms(Some(&env), now), None);
     }
 }
