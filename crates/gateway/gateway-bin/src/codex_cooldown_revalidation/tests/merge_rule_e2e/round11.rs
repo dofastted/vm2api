@@ -158,6 +158,119 @@ async fn revoked_other_engine() {
 
 const AT: &str = "2026-12-20T00:00:00Z";
 
+pub(super) async fn package_write(
+    pg: Option<&vm2_store::Store>,
+    vm: &Value,
+    account: &str,
+) -> Value {
+    use vm2_slot::json_bridge::{obj_from_serde, to_serde};
+    let mut record = obj_from_serde(vm.as_object().unwrap());
+    let first = obj_from_serde(
+        json!({"chatgpt_account_id":account,"access_token":"fake-token"})
+            .as_object()
+            .unwrap(),
+    );
+    vm2_slot::package_import::replace_codex_account(&mut record, &first);
+    let next = to_serde(&vm2_slot::jscompat_local::json::JsValue::Object(record));
+    if let Some(pg) = pg {
+        let committed =
+            crate::cp_wire::p6r::commit_package_grant(pg, vm["id"].as_str().unwrap(), &next)
+                .await
+                .unwrap();
+        assert!(*committed.value());
+    }
+    next
+}
+
+async fn package_case(a: Value, version: u64) {
+    let _guard = PG_SLOT.lock().await;
+    let pg = fresh_database(CLOCK_T0 + 1).await.unwrap();
+    reset_fixture(&pg).await;
+    let (root, _store) = temp_vm_store("fake-package");
+    write_vm(&root, &a);
+    replace(&pg, &a).await;
+    let old = boot_standby(&a, None, CLOCK_T0).0;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    stream_frame(
+        &mut stream_tap(&old, &tx),
+        json!({"primary":{"window_minutes":300,"used_percent":30}}),
+    );
+    let b = package_write(Some(&pg), &a, "fake-b").await;
+    write_vm(&root, &b);
+    let engine = boot_standby(&b, None, CLOCK_T0 + 1).0;
+    let (tx, mut new_rx) = tokio::sync::mpsc::channel(1);
+    stream_frame(
+        &mut stream_tap(&engine, &tx),
+        json!({"primary":{"window_minutes":300,"used_percent":100}}),
+    );
+    flush_test_frames(&engine, Some(&pg), &mut None, drain(&mut new_rx)).await;
+    let repo = pg.codex_slot_runtime();
+    let _ = repo
+        .set_refresh_error("vm-test", "oauth_revoked", AT, &quota_grant(&b))
+        .await
+        .unwrap()
+        .into_parts();
+    let before = repo
+        .get("vm-test")
+        .await
+        .unwrap()
+        .and_then(|r| r.used_5h_pct);
+    flush_test_frames(&old, Some(&pg), &mut None, drain(&mut rx)).await;
+    let saved = committed(Some(&pg), &mut None).await;
+    let disk = read_vm(&root, "vm-test");
+    std::fs::remove_dir_all(root).unwrap();
+    reset_fixture(&pg).await;
+    assert_eq!(disk, b);
+    let cold = boot_standby(&disk, Some(&saved), CLOCK_T0 + 2).0;
+    assert_eq!(
+        (
+            gate_reached(&engine),
+            before,
+            saved["used_5h_pct"].as_f64(),
+            gate_reached(&cold)
+        ),
+        (true, Some(100.0), Some(100.0), true)
+    );
+    assert_eq!(
+        quota_grant(&disk),
+        quota_grant(&versioned("fake-b", version))
+    );
+}
+
+#[tokio::test]
+#[ignore = "isolated PG18"]
+async fn package_versioned() {
+    package_case(versioned("fake-a", 1), 2).await;
+}
+
+#[tokio::test]
+#[ignore = "isolated PG18"]
+async fn package_unversioned() {
+    package_case(codex_vm_with_account("fake-a"), 1).await;
+}
+
+#[tokio::test]
+#[ignore = "isolated PG18"]
+async fn wipe_then_reuse() {
+    let _guard = PG_SLOT.lock().await;
+    let pg = fresh_database(CLOCK_T0 + 1).await.unwrap();
+    reset_fixture(&pg).await;
+    let a = versioned("fake-a", 1);
+    replace(&pg, &a).await;
+    let wiped = versioned("", 2);
+    replace(&pg, &wiped).await;
+    let b = package_write(Some(&pg), &wiped, "fake-b").await;
+    assert_eq!(quota_grant(&b).version, Some(3));
+    let engine = boot_standby(&b, None, CLOCK_T0).0;
+    write_five(&engine, Some(&pg), &mut None, 100).await;
+    replace(&pg, &a).await;
+    let saved = committed(Some(&pg), &mut None).await;
+    reset_fixture(&pg).await;
+    assert!(gate_reached(
+        &boot_standby(&b, Some(&saved), CLOCK_T0 + 1).0
+    ));
+}
+
 #[tokio::test]
 #[ignore = "isolated PG18"]
 async fn bind_unknown_account_once() {

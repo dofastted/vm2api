@@ -83,6 +83,9 @@ pub type ServiceOutcome = Value;
 
 #[async_trait]
 pub trait SlotCredRuntime: Send + Sync {
+    async fn lock_codex_clear(&self, _id: &str) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        None
+    }
     // ------------------------------------------------------------------ context
     /// `ctx.routingConfig`.
     fn routing(&self) -> Value;

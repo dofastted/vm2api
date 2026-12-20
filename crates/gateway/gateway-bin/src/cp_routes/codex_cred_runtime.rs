@@ -2731,7 +2731,7 @@ impl SlotCredRuntime for GatewaySlotCredRuntime {
 }
 
 impl GatewaySlotCredRuntime {
-    async fn lock_grant(&self, vm_id: &str) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    pub(crate) async fn lock_grant(&self, vm_id: &str) -> Option<tokio::sync::OwnedMutexGuard<()>> {
         Some(
             self.codex_per_slot_refresher
                 .as_ref()?
