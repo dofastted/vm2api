@@ -1241,7 +1241,7 @@ fn normalize_codex_credits(raw: Option<&Value>, now_ms: i64) -> Option<Value> {
 
 /// What one `openai-quota/refresh` reading writes into the slot's vm.json `codex` block.
 struct QuotaRecordPatch<'a> {
-    requested_account: Option<&'a str>,
+    grant: &'a scheduler_proto::CodexGrant,
     extra: &'a Map<String, Value>,
     usage: &'a Value,
     reset_credits: &'a Value,
@@ -1251,15 +1251,6 @@ struct QuotaRecordPatch<'a> {
     sampled_at_ms: i64,
     /// Read only after the locked record is available, including on a contended patch.
     wall_now_ms: &'a dyn Fn() -> i64,
-}
-
-fn probe_account_changed(requested: Option<&str>, codex: &Value) -> bool {
-    let current = codex
-        .get("chatgpt_account_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|id| !id.is_empty());
-    matches!((requested, current), (Some(want), Some(have)) if want != have)
 }
 
 /// Write a probe reading into vm.json under the one merge rule
@@ -1283,7 +1274,7 @@ fn patch_vm_quota_record(
                 _ => JsObject::new(),
             };
             let codex_val = to_serde(&JsValue::Object(codex.clone()));
-            if probe_account_changed(p.requested_account, &codex_val) {
+            if record_grant(rec) != *p.grant {
                 return Patch::Skip;
             }
             let account = vm2_schedcfg::codex::codex_chatgpt_account_session_key(
@@ -1364,7 +1355,7 @@ pub(crate) fn patch_vm_quota_record_for_test(
         vm_store,
         "vm-test",
         &QuotaRecordPatch {
-            requested_account: None,
+            grant: &record_grant(&vm_store.read("vm-test").unwrap()?),
             extra,
             usage,
             reset_credits: &Value::Null,
@@ -1420,7 +1411,7 @@ pub(crate) fn persist_probe_answer_for_test(
         vm_store,
         vm_id,
         &QuotaRecordPatch {
-            requested_account: None,
+            grant: &record_grant(&vm_store.read(vm_id).unwrap().unwrap()),
             extra: &extra,
             usage: &usage,
             reset_credits: &reset_credits,
@@ -1627,22 +1618,18 @@ async fn persist_quota_snapshot_and_runtime(
     plan_type: Option<&str>,
     email: Option<&str>,
     now_ms: i64,
-) {
+) -> Result<(), QuotaFail> {
     let lock = cp.codex_per_slot_refresher.slot_lock(vm_id);
     let _guard = lock.lock().await;
     let grant = refresh_grant(&slot.vm);
-    if verify_grant(&cp.vm_store, vm_id, &grant).is_err() {
-        tracing::warn!(vm_id, "discarding quota sample without a matching grant");
-        return;
-    }
-    let requested_account = (!slot.account_id.is_empty()).then_some(slot.account_id.as_str());
-    let mut updated_vm_opt = None;
-
-    if let Some((patched, written)) = patch_vm_quota_record(
+    let stale = || QuotaFail::new(409, "account_changed", "授权已变更，请重新探测");
+    verify_grant(&cp.vm_store, vm_id, &grant)
+        .map_err(|(code, status)| QuotaFail::new(status, code, "无法确认探测授权"))?;
+    let (patched, written) = patch_vm_quota_record(
         &cp.vm_store,
         vm_id,
         &QuotaRecordPatch {
-            requested_account,
+            grant: &grant,
             extra,
             usage,
             reset_credits,
@@ -1652,22 +1639,17 @@ async fn persist_quota_snapshot_and_runtime(
             sampled_at_ms: now_ms,
             wall_now_ms: &|| cp.vm_store.now_ms(),
         },
-    ) {
-        if probe_account_changed(requested_account, &patched["codex"]) {
-            tracing::info!(
-                vm_id,
-                "discarding Codex probe completed after account switch"
-            );
-            return;
-        }
-        if !written {
-            tracing::info!(
-                vm_id,
-                sampled_at_ms = now_ms,
-                "codex quota reading older than the one on disk; vm.json kept"
-            );
-        }
-        updated_vm_opt = Some(patched);
+    )
+    .ok_or_else(|| QuotaFail::new(500, "vm_patch_failed", "保存额度失败"))?;
+    if refresh_grant(&patched) != grant {
+        return Err(stale());
+    }
+    if !written {
+        tracing::info!(
+            vm_id,
+            sampled_at_ms = now_ms,
+            "codex quota reading older than the one on disk; vm.json kept"
+        );
     }
 
     // The row lands under the same rule, read and written under its row lock so a concurrent
@@ -1678,7 +1660,7 @@ async fn persist_quota_snapshot_and_runtime(
         .merge_with(vm_id, &grant, |existing| {
             Some(probe_runtime_record(
                 vm_id,
-                Some(updated_vm_opt.as_ref().unwrap_or(&slot.vm)),
+                Some(&patched),
                 existing,
                 extra,
                 usage,
@@ -1693,6 +1675,9 @@ async fn persist_quota_snapshot_and_runtime(
         .await;
     match merged {
         Ok(committed) => {
+            if committed.value().is_none() {
+                return Err(stale());
+            }
             committed.publish(cp.vm2_store.cache().as_ref());
         }
         Err(e) => {
@@ -1701,6 +1686,7 @@ async fn persist_quota_snapshot_and_runtime(
                 error = %e,
                 "codex_slot_runtime merge failed after openai quota refresh"
             );
+            return Err(QuotaFail::new(503, "quota_store_failed", "保存额度失败"));
         }
     }
     let selected = scheduler_proto::CodexGrant {
@@ -1711,6 +1697,7 @@ async fn persist_quota_snapshot_and_runtime(
         &cp.engine, vm_id, usage, credits, now_ms, &selected,
     );
     cp.notify_topology_resync("openai_quota_updated", &["codex_slot_runtime", "vms"]);
+    Ok(())
 }
 
 pub(crate) fn refresh_grant(vm: &Value) -> scheduler_proto::CodexGrant {
@@ -1958,7 +1945,7 @@ async fn query_openai_quota_upstream(
         email,
         now_ms,
     )
-    .await;
+    .await?;
 
     let mut out = Map::new();
     out.insert("ok".into(), json!(true));
@@ -1999,6 +1986,24 @@ pub(crate) async fn query_openai_quota_for_slot(cp: &CpRoutesState, vm_id: &str)
             });
         }
     };
+    probe_loaded_slot(cp, vm_id, slot).await
+}
+
+pub(crate) async fn query_quota_for_grant(
+    cp: &CpRoutesState,
+    vm_id: &str,
+    grant: &scheduler_proto::CodexGrant,
+) -> Value {
+    match load_codex_slot(cp, vm_id) {
+        Ok(slot) if vm2_schedcfg::codex::quota_grant(&slot.vm) == *grant => {
+            probe_loaded_slot(cp, vm_id, slot).await
+        }
+        Ok(_) => json!({"ok":false,"code":"account_changed"}),
+        Err(e) => json!({"ok":false,"code":e.code,"status":e.status}),
+    }
+}
+
+async fn probe_loaded_slot(cp: &CpRoutesState, vm_id: &str, slot: LoadedCodexSlot) -> Value {
     let routing = cp.routing.current();
     let ua = codex_user_agent_override(&routing);
     match query_openai_quota_upstream(cp, vm_id, slot, true, ua.as_deref()).await {

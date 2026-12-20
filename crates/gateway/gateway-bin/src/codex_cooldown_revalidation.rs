@@ -17,14 +17,14 @@
 //! 5. Hot-configurable via `routing.quota_cooldown_revalidation` and strictly Leader-only.
 
 use crate::cp_routes::CpRoutesState;
-use crate::cp_routes::vm_codex::query_openai_quota_for_slot;
+use crate::cp_routes::vm_codex::query_quota_for_grant;
 use compact_str::CompactString;
 use gateway_upstream::quota_headers::CodexCreditsHeaders;
 use parking_lot::Mutex;
 use scheduler_core::SchedulerEngine;
 use scheduler_proto::codex_quota::{QuotaField, Stamped};
 use scheduler_proto::{
-    NodeKey, NodeTelemetryUpdate, NodeType, TelemetryBatchRequest, TelemetrySource, UnrestRequest,
+    NodeKey, NodeTelemetryUpdate, NodeType, TelemetryBatchRequest, TelemetrySource,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -715,6 +715,7 @@ struct ActivePenaltyView {
 
 #[derive(Clone, Debug)]
 struct TrackedPenalty {
+    grant: scheduler_proto::CodexGrant,
     first_seen_ms: i64,
     until_ms: i64,
     last_attempt_ms: i64,
@@ -723,6 +724,7 @@ struct TrackedPenalty {
 
 #[derive(Clone, Debug)]
 struct Candidate {
+    grant: scheduler_proto::CodexGrant,
     vm_id: String,
     node_key: String,
     first_seen_ms: i64,
@@ -913,10 +915,15 @@ impl CodexCooldownRevalidator {
                 }
                 quota_penalties_count += 1;
                 let node_key = format!("{CODEX_NODE_TYPE}:{}", view.vm_id);
+                let Some(grant) = cp.engine.config_snapshot().codex_grant(&node_key) else {
+                    continue;
+                };
                 seen_keys.insert(node_key.clone());
 
                 let prev = tracked.get(&node_key).cloned();
-                let same_penalty = prev.as_ref().is_some_and(|p| p.until_ms == view.until_ms);
+                let same_penalty = prev
+                    .as_ref()
+                    .is_some_and(|p| p.until_ms == view.until_ms && p.grant == grant);
                 let first_seen_ms = view.updated_at_ms.unwrap_or_else(|| {
                     if same_penalty {
                         prev.as_ref().map(|p| p.first_seen_ms).unwrap_or(started_ms)
@@ -937,6 +944,7 @@ impl CodexCooldownRevalidator {
                 tracked.insert(
                     node_key.clone(),
                     TrackedPenalty {
+                        grant: grant.clone(),
                         first_seen_ms,
                         until_ms: view.until_ms,
                         last_attempt_ms,
@@ -981,6 +989,7 @@ impl CodexCooldownRevalidator {
                     continue;
                 }
                 candidates.push(Candidate {
+                    grant,
                     vm_id: view.vm_id.clone(),
                     node_key,
                     first_seen_ms,
@@ -1019,7 +1028,7 @@ impl CodexCooldownRevalidator {
 
             let probe_result = match tokio::time::timeout(
                 Duration::from_secs(PROBE_TIMEOUT_SECS),
-                query_openai_quota_for_slot(cp, &cand.vm_id),
+                query_quota_for_grant(cp, &cand.vm_id, &cand.grant),
             )
             .await
             {
@@ -1049,7 +1058,12 @@ impl CodexCooldownRevalidator {
                 let now_check = CpRoutesState::now_ms();
                 let fresh_penalties = Self::list_active_codex_penalties(cp, now_check).await;
                 let still_same = fresh_penalties.get(&cand.vm_id).is_some_and(|cur| {
-                    cur.reason == QUOTA_REASON
+                    cp.engine
+                        .config_snapshot()
+                        .codex_grant(&cand.node_key)
+                        .as_ref()
+                        == Some(&cand.grant)
+                        && cur.reason == QUOTA_REASON
                         && !cur.permanent
                         && expected_until.is_none_or(|exp| cur.until_ms == exp)
                 });
@@ -1060,21 +1074,21 @@ impl CodexCooldownRevalidator {
                         "quota cooldown penalty changed during probe; refusing to unrest"
                     );
                 } else {
-                    let unrest_resp = cp.engine.unrest(UnrestRequest {
-                        node_key: NodeKey::from(cand.node_key.as_str()),
-                        model_scope: None,
-                        permanent_only: false,
-                        clear_ban: false,
-                        credential_replaced: false,
-                    });
+                    let until = fresh_penalties[&cand.vm_id].until_ms;
+                    let engine_cleared = cp.engine.clear_codex_quota_penalty(
+                        &cand.node_key,
+                        &cand.grant,
+                        until as u64,
+                    );
                     let db_deleted = cp
                         .vm2_store
                         .scheduler_pools()
-                        .delete_node_penalty(CODEX_NODE_TYPE, &cand.vm_id, Some("*"))
+                        .clear_codex_quota_penalty(&cand.vm_id, &cand.grant, until)
                         .await
-                        .unwrap_or(false);
-                    let engine_cleared = unrest_resp.ok
-                        && (unrest_resp.cleared_cooldowns > 0 || unrest_resp.sink_cleared);
+                        .unwrap_or_else(|err| {
+                            warn!(error=%err,"failed to clear Codex quota penalty");
+                            false
+                        });
                     if engine_cleared || db_deleted {
                         action = "cleared";
                         cleared_count += 1;

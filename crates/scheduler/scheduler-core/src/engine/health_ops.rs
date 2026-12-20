@@ -615,6 +615,46 @@ impl SchedulerEngine {
         due.len()
     }
 
+    /// A revalidation can clear only the exact node penalty it probed.
+    pub fn clear_codex_quota_penalty(
+        &self,
+        key: &str,
+        grant: &scheduler_proto::CodexGrant,
+        until: u64,
+    ) -> bool {
+        let Some(rt) = self.nodes.get(key) else {
+            return false;
+        };
+        let mut st = rt.inner.lock();
+        if st.codex_grant.as_ref() != Some(grant)
+            || st.permanent_unschedulable
+            || st.node_cooldown_until_ms != until
+            || st.node_cooldown_reason.as_deref() != Some("quota_exhausted")
+        {
+            return false;
+        }
+        st.node_cooldown_until_ms = 0;
+        st.node_cooldown_reason = None;
+        st.node_cooldown_step = 0;
+        if st.sink_is_rate_limit {
+            st.sink_seq = 0;
+            st.sink_is_rate_limit = false;
+            st.sink_expires_at_ms = 0;
+        }
+        st.sync_fast(&rt.fast);
+        drop(st);
+        drop(rt);
+        let node_key = scheduler_proto::NodeKey::from(key);
+        self.delta_ring
+            .record_penalty_delete(scheduler_proto::PenaltyDeleteKeyDto {
+                node_key: node_key.clone(),
+                model_scope: "*".into(),
+                codex_grant: grant.clone(),
+            });
+        self.try_handoff_for_node(&node_key);
+        true
+    }
+
     /// `POST /internal/v1/admin/unrest`
     pub fn unrest(&self, req: UnrestRequest) -> UnrestResponse {
         let now = self.now_ms();

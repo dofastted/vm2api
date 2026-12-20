@@ -547,3 +547,33 @@ async fn obs_terminal_drop() {
     let _guard = PG_SLOT.lock().await;
     terminal_drop(fresh_database(CLOCK_T0).await.as_ref(), CLOCK_T0).await;
 }
+
+#[tokio::test]
+async fn obs_probe_switch() {
+    let old = vm2_schedcfg::codex::quota_grant(&versioned("fake-a", 1));
+    let b = versioned("fake-b", 2);
+    let engine = boot_standby(&b, None, CLOCK_T0 + 1).0;
+    let until = CLOCK_T0 + 3600000;
+    {
+        let snapshot = engine.config_snapshot();
+        let mut st = snapshot.get_node_rt(NODE_KEY).unwrap().inner.lock();
+        st.node_cooldown_reason = Some("quota_exhausted".into());
+        st.node_cooldown_until_ms = until;
+    }
+    let usage = json!({"snapshot":{"primary_window_minutes":300,"primary_used_percent":30,"secondary_window_minutes":10080,"secondary_used_percent":40}});
+    assert!(!push_grant_quota_reading(
+        &engine,
+        "vm-test",
+        &usage,
+        None,
+        CLOCK_T0 as i64,
+        &old
+    ));
+    assert!(!engine.clear_codex_quota_penalty(NODE_KEY, &old, until));
+    assert_eq!(live_node(&engine).node_cooldown_until_ms, until);
+    assert!(engine.clear_codex_quota_penalty(
+        NODE_KEY,
+        &vm2_schedcfg::codex::quota_grant(&b),
+        until
+    ));
+}
