@@ -410,6 +410,7 @@ pub(crate) async fn seed_e2e_pg(pool: &PgPool, raw_api_key: &str, upstream_base_
         .expect("seed pg e2e schema");
     client
         .batch_execute(concat!(
+            include_str!("../../../../../../migrations/013_codex_slot_runtime.sql"),
             include_str!("../../../../../../migrations/034_credential_health_states.sql"),
             include_str!("../../../../../../migrations/043_codex_slot_revision.sql"),
             include_str!("../../../../../../migrations/046_codex_grant.sql"),
