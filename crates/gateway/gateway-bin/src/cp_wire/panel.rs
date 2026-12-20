@@ -1073,6 +1073,7 @@ pub fn resolve_panel_max_body_bytes(env: &vm2_core::EnvMap, cfg_max_body_bytes: 
 
 /// Inputs of [`build`].
 pub struct PanelInputs<'a> {
+    pub image_keys: Option<crate::proxy::GatewayDataPlane>,
     pub env: &'a vm2_core::EnvMap,
     pub project_root: PathBuf,
     pub data_dir: PathBuf,
@@ -1327,6 +1328,9 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
 
     // P10 full assembly.
     let mut p10 = vm2_panel::p10::P10Deps::new(&i.config_root);
+    if let Some(dp) = &i.image_keys {
+        p10.image_keys = Some(Arc::new(dp.clone()));
+    }
     p10.routing = Some(i.routing.clone());
     p10.pool_cache = usage.cache.clone();
     p10.slots = Arc::new(FileLegacySlots {

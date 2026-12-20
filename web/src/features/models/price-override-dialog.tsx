@@ -37,6 +37,9 @@ type TierDraft = FieldDraft & { above: string; unpriced: boolean }
 type ImageDraft = { input: string; output: string; cache_read: string }
 
 type Draft = FieldDraft & {
+  webSearch?: number
+  image_output: string
+  image_request: string
   tiers: TierDraft[]
   modes: Partial<
     Record<ModeKey, (FieldDraft & { tiers?: Price['tiers'] }) | null>
@@ -94,6 +97,9 @@ function fromEntry(entry: PricingEntry): Draft {
   }
   return {
     ...fromPrice(src),
+    webSearch: src?.per_call?.web_search,
+    image_output: String(src?.per_call?.image_output ?? ''),
+    image_request: String(src?.per_call?.image_request ?? ''),
     tiers: (src?.tiers || []).map((tier) => {
       if ('unpriced' in tier) {
         return {
@@ -113,7 +119,8 @@ function fromEntry(entry: PricingEntry): Draft {
       }
     }),
     modes,
-    image: fromImage(src) || fromImage(entry.effective),
+    image:
+      fromImage(src) || fromImage(entry.effective) || fromImage(entry.builtin),
   }
 }
 
@@ -155,6 +162,7 @@ type OverridePrice = {
     ultrafast?: OverridePrice
   }
   image?: { input: number; output: number; cache_read: number }
+  per_call?: Price['per_call']
 }
 
 type ValidationFailure = { error: string; fieldId: string }
@@ -193,6 +201,20 @@ function assembleFields(
 function assemblePrice(d: Draft): OverridePrice | ValidationFailure {
   const base = assembleFields(d, '', 'base')
   if ('error' in base) return base
+  const perCall: NonNullable<Price['per_call']> = {}
+  if (d.webSearch != null) perCall.web_search = d.webSearch
+  for (const field of ['image_output', 'image_request'] as const) {
+    if (!d[field].trim()) continue
+    const amount = Number(d[field])
+    if (
+      !(amount > 0) ||
+      !Number.isSafeInteger(Math.round(amount * 1e8)) ||
+      Math.round(amount * 1e8) / 1e8 !== amount
+    )
+      return { fieldId: field, error: '生图固定价须为正数，最多八位小数' }
+    perCall[field] = amount
+  }
+  if (Object.keys(perCall).length) base.per_call = perCall
   if (d.tiers.length) {
     const tiers: NonNullable<OverridePrice['tiers']> = []
     for (const [i, tier] of d.tiers.entries()) {
@@ -350,7 +372,14 @@ export function PriceOverrideDialog({
   const [draft, setDraft] = useState<Draft>(() =>
     entry
       ? fromEntry(entry)
-      : { ...emptyFields(), tiers: [], modes: {}, image: null }
+      : {
+          ...emptyFields(),
+          tiers: [],
+          modes: {},
+          image: null,
+          image_request: '',
+          image_output: '',
+        }
   )
 
   useEffect(() => {
@@ -403,6 +432,7 @@ export function PriceOverrideDialog({
   const pending = save.isPending || reset.isPending
 
   function submit() {
+    if (pending) return
     const price = assemblePrice(draft)
     if ('error' in price) {
       setFormError({ fieldId: price.fieldId, message: price.error })
@@ -651,10 +681,38 @@ export function PriceOverrideDialog({
 
             {draft.image ? (
               <section className='space-y-2'>
+                <h4 className='text-sm font-medium'>生图目录固定价</h4>
+                <div className='grid gap-2 sm:grid-cols-2'>
+                  {(['image_output', 'image_request'] as const).map((field) => (
+                    <div key={field} className='space-y-1'>
+                      <Label htmlFor={field}>
+                        美元 /{' '}
+                        {field === 'image_output'
+                          ? '成功交付张数'
+                          : '成功请求次数'}
+                      </Label>
+                      <Input
+                        id={field}
+                        inputMode='decimal'
+                        placeholder='未设置'
+                        aria-invalid={formError?.fieldId === field}
+                        aria-describedby={
+                          formError?.fieldId === field
+                            ? 'price-override-error'
+                            : undefined
+                        }
+                        value={draft[field]}
+                        onChange={(e) =>
+                          setDraft({ ...draft, [field]: e.target.value })
+                        }
+                      />
+                    </div>
+                  ))}
+                </div>
                 <h4 className='text-sm font-medium'>图像 token</h4>
                 <p className='text-xs text-muted-foreground'>
                   图像输入 / 输出 token 单价（USD / 1M）；上方基础价只计文本
-                  token。全部留空则用内置价。
+                  token。专属密钥实际价需要完整图像费率。
                 </p>
                 <div className='grid gap-2 sm:grid-cols-3'>
                   {(

@@ -17,7 +17,11 @@ export type Price = {
     | { above: number; unpriced: true }
   >
   modes?: { fast?: Price; flex?: Price; priority?: Price; ultrafast?: Price }
-  per_call?: { web_search?: number }
+  per_call?: {
+    web_search?: number
+    image_output?: number
+    image_request?: number
+  }
   /** GPT Image: image-token rates; the base fields price the text tokens. */
   image?: { input: number; output: number; cache_read: number }
 }
@@ -89,6 +93,7 @@ export type RepriceResult = {
   rows: number
   changed: number
   still_unpriced: number
+  skipped_locked?: number
   delta_usd: number
 }
 

@@ -37,7 +37,7 @@ export function ImageToolSection({
           <span className='font-mono'>model</span>。启用后列入{' '}
           <span className='font-mono'>/v1/models</span>
           ；停用后带该模型的请求在网关本地被拒绝。Free 套餐账号不接 Images
-          端点。
+          端点。生图专属密钥还受所选模型和账号池限制，仅支持直接生图和受限桥接，禁止工具调用。
         </p>
       </div>
       <div className='grid gap-3 md:grid-cols-2'>
