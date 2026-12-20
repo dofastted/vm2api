@@ -57,4 +57,25 @@ describe('loaded log status wording', () => {
     expect(html).not.toContain('向下滚动以继续查找')
     expect(html).not.toContain('已加载全部记录')
   })
+
+  it('renders a table skeleton instead of a centered spinner during initial loading', () => {
+    queryState.current = {
+      data: undefined,
+      error: null,
+      isLoading: true,
+      hasNextPage: false,
+      isFetchingNextPage: false,
+      fetchNextPage: () => {},
+    }
+    const html = renderToStaticMarkup(
+      <VirtualizedLogsTable
+        filters={{}}
+        autoRefreshEnabled={false}
+        onOpenDetail={() => {}}
+      />
+    )
+    expect(html).toContain('aria-busy="true"')
+    expect(html).toContain('data-slot="skeleton"')
+    expect(html).not.toContain('加载中...')
+  })
 })
