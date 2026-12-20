@@ -139,6 +139,10 @@ impl Scheduler {
         self.bootstrap(snapshot, json!([])).await;
         self.release(self.parent(codex, "p").await).await;
         assert_eq!(counts(&self.live().await.nodes[0]), [0, 1, 0, 0]);
+        self.drain_binding().await
+    }
+
+    async fn drain_binding(&self) -> Value {
         let batch = self.call("persistence/drain", json!({})).await;
         self.call(
             "persistence/drain",
@@ -441,6 +445,61 @@ async fn membership_and_repin_match_cold_start_and_sync() {
         }
     }
     assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[tokio::test]
+async fn corrected_binding_bounds_repeated_bootstrap_like_cold_start_and_sync() {
+    let mut failures = Vec::new();
+    let mut revived = Vec::new();
+    for codex in [false, true] {
+        for window in [0, 1] {
+            let repeated = Scheduler::start().await;
+            let hot = Scheduler::start().await;
+            let cold = Scheduler::start().await;
+            let mut snap = snapshot(codex, 1);
+            let rows = repeated.idle_parent(codex, &snap).await;
+            hot.bootstrap(&snap, rows.clone()).await;
+            snap.config_version = 2;
+            snap.pools[0].unbound_idle_first_window_seconds = window;
+            hot.sync(&snap).await;
+            let correction = hot.drain_binding().await;
+            let row: StickyBindingDto = serde_json::from_value(correction[0].clone()).unwrap();
+            if window == 0 {
+                assert_eq!((row.idle_since_ms, row.held_until_ms), (Some(0), None));
+            } else {
+                assert_eq!(row.held_until_ms, Some(row.idle_since_ms.unwrap() + 1000));
+            }
+            snap.pools[0].unbound_idle_first_window_seconds = 30;
+            repeated.bootstrap(&snap, correction.clone()).await;
+            cold.bootstrap(&snap, correction).await;
+            snap.config_version = 3;
+            hot.sync(&snap).await;
+            tokio::time::sleep(Duration::from_millis(1350)).await;
+            for (path, daemon) in [("cold", &cold), ("sync", &hot), ("repeated", &repeated)] {
+                let before = counts(&daemon.live().await.nodes[0]);
+                let mut child = acquire(codex, "p", true);
+                if path != "sync" {
+                    child.controller_epoch = "ep-2".into();
+                }
+                let (status, _) = daemon.request("schedule/acquire", json!(child)).await;
+                let after = counts(&daemon.live().await.nodes[0]);
+                if (before, status, after) != ([0; 4], StatusCode::OK, [1, 0, 0, 0]) {
+                    failures.push((path, codex, window, before, status, after));
+                }
+            }
+            // A later controller may still have the original, longer row.
+            snap.config_version = 4;
+            repeated.bootstrap(&snap, rows).await;
+            let after = counts(&repeated.live().await.nodes[0]);
+            if after != [0; 4] {
+                revived.push((codex, window, after));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty() && revived.is_empty(),
+        "{failures:?} {revived:?}"
+    );
 }
 
 #[tokio::test]

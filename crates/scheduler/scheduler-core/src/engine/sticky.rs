@@ -122,20 +122,21 @@ impl SchedulerEngine {
         }
     }
 
-    pub(super) fn record_node_held_seat(
+    pub(super) fn restore_node_held_seat(
         &self,
         node_key: &NodeKey,
-        session_key: ScopedSessionKey,
-        is_primary: bool,
-        now_ms: u64,
-        hold_ttl_ms: u64,
+        session_key: &ScopedSessionKey,
+        start: u64,
+        deadline: Option<u64>,
     ) {
-        if hold_ttl_ms == 0 || session_key.session_id.is_empty() {
-            return;
-        }
         if let Some(rt) = self.nodes.get(node_key) {
             let mut st = rt.inner.lock();
-            st.upsert_held_seat(session_key, is_primary, now_ms, hold_ttl_ms);
+            // Live completions merge concurrent turns by maximum. A persisted
+            // correction replaces that interval, including a complete revocation.
+            st.remove_held_seat(session_key);
+            if let Some(end) = deadline {
+                st.upsert_held_seat(session_key.clone(), true, start, end - start);
+            }
             st.sync_fast(&rt.fast);
         }
     }

@@ -746,17 +746,26 @@ impl SchedulerEngine {
                         stick.last_seen_ms,
                         stick.expires_at_ms,
                     );
-                    let idle_since = binding.idle_since_ms.unwrap_or(stick.last_seen_ms);
-                    let pool = config.get_pool(&binding.pool_id);
-                    let deadline = bounded_idle_deadline(
-                        pool,
-                        true,
-                        idle_since,
-                        stick
-                            .expires_at_ms
-                            .min(binding.held_until_ms.unwrap_or(u64::MAX)),
-                    );
-                    // A narrower window at bootstrap must survive a later restart too.
+                    // Replaying an older copy of the same turn cannot undo a
+                    // local shrink or revocation. A new turn owns a new interval.
+                    let start = binding.idle_since_ms.unwrap_or(stick.last_seen_ms);
+                    let mut end = binding
+                        .held_until_ms
+                        .unwrap_or(stick.expires_at_ms)
+                        .min(stick.expires_at_ms);
+                    if prior == serving
+                        && current.generation == stick.generation
+                        && current.last_seen_ms == stick.last_seen_ms
+                    {
+                        if current.idle_since_ms == Some(0) {
+                            end = 0;
+                        } else if let Some(limit) = current.held_until_ms {
+                            end = end.min(limit);
+                        }
+                    }
+                    let deadline =
+                        bounded_idle_deadline(config.get_pool(&binding.pool_id), true, start, end)
+                            .filter(|until| start > 0 && *until > now);
                     if binding.held_until_ms.is_some() && deadline != binding.held_until_ms {
                         if deadline.is_none() {
                             stick.idle_since_ms = Some(0);
@@ -764,23 +773,14 @@ impl SchedulerEngine {
                         stick.held_until_ms = deadline;
                         self.delta_ring.record_sticky_upsert(stick.to_dto(&key));
                     }
-                    // Legacy rows cannot establish caller ownership or distinguish children.
-                    // Keep the read-only routing hint, but never grant it a reserved seat.
-                    if !binding.api_key_id.is_empty()
-                        && binding.is_primary
-                        && (!binding.stood_in || binding.stand_in_node.is_some())
-                        && config.is_enabled_member(&binding.pool_id, serving)
-                        && idle_since > 0
-                        && let Some(deadline) = deadline.filter(|end| *end > now)
-                    {
-                        self.record_node_held_seat(
-                            serving,
-                            key.clone(),
-                            binding.is_primary,
-                            idle_since,
-                            deadline - idle_since,
-                        );
-                    }
+                    // Unscoped legacy rows are routing hints only.
+                    let seat = deadline.filter(|_| {
+                        !key.api_key_id.is_empty()
+                            && binding.is_primary
+                            && (!binding.stood_in || binding.stand_in_node.is_some())
+                            && config.is_enabled_member(&binding.pool_id, serving)
+                    });
+                    self.restore_node_held_seat(serving, &key, start, seat);
                     if !key.api_key_id.is_empty() {
                         self.index_session_link(
                             &key,
