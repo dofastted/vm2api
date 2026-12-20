@@ -1082,6 +1082,8 @@ pub struct GatewaySlotCredRuntime {
     pub resync_wake: Option<Arc<Notify>>,
     pub supplier_tags: Arc<SupplierTagStore>,
     codex_per_slot_refresher: Option<Arc<crate::wiring::CodexPerSlotRefresher>>,
+    // Only file-only fixtures run without a grant repository.
+    grant_store: Option<Vm2Store>,
     pkce_sessions: Mutex<HashMap<String, CodexPkceSession>>,
     #[cfg(test)]
     token_url_override: Mutex<Option<String>>,
@@ -1120,6 +1122,7 @@ impl GatewaySlotCredRuntime {
             routing,
             engine,
             codex_supervisor,
+            grant_store: Some(Vm2Store::from_gateway(&gateway_store)),
             gateway_store,
             resync_wake,
             supplier_tags,
@@ -1588,7 +1591,7 @@ impl GatewaySlotCredRuntime {
             })?
             .ok_or_else(|| CodexCredError::new(404, "vm_not_found", "VM not found"))?;
         self.sync_codex_slot_runtime_after_commit(vm_id, false, &now_iso, &resolved)
-            .await;
+            .await?;
         self.trigger_resync("codex_credential_refreshed");
         let updated_val = to_serde(&JsValue::Object(updated));
         Ok(json!({
@@ -1622,8 +1625,10 @@ impl GatewaySlotCredRuntime {
         replace_credentials: bool,
         at_iso: &str,
         grant: &scheduler_proto::CodexGrant,
-    ) {
-        let store = Vm2Store::from_gateway(&self.gateway_store);
+    ) -> Result<(), CodexCredError> {
+        let Some(store) = &self.grant_store else {
+            return Ok(());
+        };
         let repo = store.codex_slot_runtime();
         let res = if replace_credentials {
             repo.replace_grant(vm_id, grant).await
@@ -1632,7 +1637,22 @@ impl GatewaySlotCredRuntime {
         };
         match res {
             Ok(committed) => {
-                let _ = committed.publish(store.cache().as_ref());
+                // A refresh may have no error to clear. Only replacement returns
+                // acceptance of the grant itself.
+                if !committed.publish(store.cache().as_ref()) && replace_credentials {
+                    return Err(CodexCredError::new(
+                        409,
+                        "codex_grant_conflict",
+                        "槽位授权已变更",
+                    ));
+                }
+            }
+            Err(_) if replace_credentials => {
+                return Err(CodexCredError::new(
+                    503,
+                    "codex_grant_failed",
+                    "提交槽位授权失败",
+                ));
             }
             Err(e) => {
                 tracing::warn!(
@@ -1643,6 +1663,7 @@ impl GatewaySlotCredRuntime {
                 );
             }
         }
+        Ok(())
     }
 
     async fn commit_codex_tokens(
@@ -1660,6 +1681,28 @@ impl GatewaySlotCredRuntime {
         // takes it here through the file, VM and runtime-row commit.
         let _guard = if replace_credentials {
             self.lock_grant(vm_id).await
+        } else {
+            None
+        };
+        let replacement_version = if replace_credentials {
+            let record = self
+                .vm_store
+                .read(vm_id)
+                .map_err(|_| CodexCredError::new(500, "vm_read_failed", "读取槽位记录失败"))?
+                .ok_or_else(|| CodexCredError::new(404, "vm_not_found", "VM not found"))?;
+            let candidate = vm2_slot::package_import::next_codex_version(&record);
+            match &self.grant_store {
+                Some(store) => Some(
+                    store
+                        .codex_slot_runtime()
+                        .replacement_version(vm_id, candidate)
+                        .await
+                        .map_err(|_| {
+                            CodexCredError::new(503, "codex_grant_failed", "读取槽位授权代次失败")
+                        })?,
+                ),
+                None => Some(candidate),
+            }
         } else {
             None
         };
@@ -1872,7 +1915,7 @@ impl GatewaySlotCredRuntime {
                 codex.set("source", JsValue::String(source.to_owned()));
                 codex.set("refreshed_at", JsValue::String(now_iso.clone()));
 
-                if replace_credentials {
+                if let Some(version) = replacement_version {
                     // Clear stale identity, token, and quota fields from any previous account.
                     for stale_key in [
                         "account_id",
@@ -1928,14 +1971,7 @@ impl GatewaySlotCredRuntime {
                             codex.remove("chatgpt_subscription_active_until");
                         }
                     };
-                    let prev_ver = codex
-                        .get("_token_version")
-                        .and_then(|v| match v {
-                            JsValue::Number(n) if n.is_finite() && *n >= 0.0 => Some(*n),
-                            _ => None,
-                        })
-                        .unwrap_or(0.0);
-                    codex.set("_token_version", JsValue::Number(prev_ver + 1.0));
+                    codex.set("_token_version", JsValue::Number(version));
                 } else {
                     if let Some(exp) = expires_at.filter(|e| *e > 0) {
                         codex.set("expires_at", JsValue::Number(exp as f64));
@@ -2056,7 +2092,7 @@ impl GatewaySlotCredRuntime {
             &commit_iso,
             &committed_grant,
         )
-        .await;
+        .await?;
 
         if replace_credentials {
             let node_key = NodeKey::from(format!("codex_vm:{vm_id}"));
@@ -3167,8 +3203,13 @@ pub(crate) mod tests {
     async fn build_test_runtime(
         routing_doc: Value,
     ) -> (PathBuf, Arc<GatewaySlotCredRuntime>, Arc<Notify>) {
-        build_runtime_with_database(routing_doc, "postgres://127.0.0.1:1/nonexistent".to_owned())
-            .await
+        let (dir, mut rt, wake) = build_runtime_with_database(
+            routing_doc,
+            "postgres://127.0.0.1:1/nonexistent".to_owned(),
+        )
+        .await;
+        Arc::get_mut(&mut rt).unwrap().grant_store = None;
+        (dir, rt, wake)
     }
 
     async fn build_runtime_with_database(
@@ -3676,6 +3717,46 @@ pub(crate) mod tests {
             .unwrap()
             .use_per_slot_fixture();
         (dir, runtime)
+    }
+
+    pub(crate) async fn replace_identity(
+        rt: &GatewaySlotCredRuntime,
+        id: &str,
+        account: Option<&str>,
+    ) -> Result<(), u16> {
+        let tokens = ParsedCodexTokens {
+            account_id: account.map(str::to_owned),
+            ..Default::default()
+        };
+        rt.commit_codex_tokens(id, &tokens, "fake-recreate", TokenCommit::Replace)
+            .await
+            .map(|_| ())
+            .map_err(|e| e.status)
+    }
+
+    #[tokio::test]
+    #[ignore = "isolated PG18"]
+    async fn review4729_rejected_replacement_is_conflict() {
+        let store = crate::wiring::quota_pg_tests::isolated_store().await;
+        let (root, rt) = late_grant_fixture().await;
+        let id = "fake-rejected-replacement";
+        let grant = |v| {
+            refresh_grant(
+                &json!({"id":id,"codex":{"_token_version":v,"chatgpt_account_id":"fake-a"}}),
+            )
+        };
+        let accepted = store
+            .codex_slot_runtime()
+            .replace_grant(id, &grant(2))
+            .await
+            .unwrap();
+        assert!(*accepted.value());
+        let err = rt
+            .sync_codex_slot_runtime_after_commit(id, true, "2027-01-15T08:00:00Z", &grant(1))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, 409);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     pub(crate) async fn refresh_identity(

@@ -651,6 +651,40 @@ impl CodexSlotRuntimeRepo {
         Ok(accepted)
     }
 
+    /// An explicitly requested name can outlive both the VM file and the deletion queue.
+    pub async fn has_slot_history(&self, id: &str) -> Result<bool> {
+        let db = self.store.db().write().await?;
+        let row = db.query_one(
+            "SELECT EXISTS(SELECT FROM codex_slot_revision WHERE vm_id=$1)
+                OR EXISTS(SELECT FROM codex_slot_runtime WHERE vm_id=$1)
+                OR EXISTS(SELECT FROM scheduler_node_penalties WHERE node_type='codex_vm' AND node_id=$1)
+                OR EXISTS(SELECT FROM scheduler_credential_health_states WHERE node_type='codex_vm' AND node_id=$1)",
+            &[&id],
+        ).await?;
+        Ok(row.get(0))
+    }
+
+    /// Called under the slot refresh mutex before writing replacement credentials. The
+    /// transaction in replace_grant still fences the result against concurrent writers.
+    pub async fn replacement_version(&self, id: &str, candidate: f64) -> Result<f64> {
+        let db = self.store.db().write().await?;
+        let row = db
+            .query_opt(
+                "SELECT (grant_version + 1)::float8 FROM codex_slot_revision
+             WHERE vm_id=$1 AND grant_version IS NOT NULL",
+                &[&id],
+            )
+            .await?;
+        let version = row.map_or(candidate, |row| candidate.max(row.get(0)));
+        // vm.json passes through a JS number, so an increment must remain exact.
+        if !(1.0..=9_007_199_254_740_991.0).contains(&version) || version.fract() != 0.0 {
+            return Err(crate::StoreError::Invalid(
+                "invalid Codex grant generation".into(),
+            ));
+        }
+        Ok(version)
+    }
+
     pub async fn replace_grant(&self, id: &str, grant: &CodexGrant) -> Result<Committed<bool>> {
         let mut c = self.store.db().write().await?;
         let tx = c.transaction().await?;
