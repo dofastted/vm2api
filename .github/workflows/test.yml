@@ -476,7 +476,9 @@ jobs:
         env:
           VM2API_TEST_PG_URL: postgresql://vm2api:testpass@127.0.0.1:5432/vm2api
           VM2API_TEST_REDIS_URL: redis://127.0.0.1:6379/0
-        run: VM2API_TEST_CONCURRENCY=2 npm run test:db
+        # pg-integration holds the database-wide dashboard advisory lock that
+        # sqlite-to-pg-migration needs for its full rollup, even across schemas.
+        run: VM2API_TEST_CONCURRENCY=1 npm run test:db
 
   ci:
     needs: [changes, backend, rust, go, web, pg-redis-integration]
