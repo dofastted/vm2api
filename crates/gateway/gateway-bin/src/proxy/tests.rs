@@ -1610,6 +1610,7 @@ fn ws_connection_replay_recognizes_tool_search_call_as_prior_assistant_turn() {
         None,
         Some("chain_ts".to_owned()),
         false,
+        Default::default(),
     );
 
     let mut full_history_turn2 = decode_ws_response_create_frame(
@@ -1622,7 +1623,7 @@ fn ws_connection_replay_recognizes_tool_search_call_as_prior_assistant_turn() {
     )
     .unwrap();
     replay
-        .apply_to_turn(&mut full_history_turn2, false)
+        .apply_to_turn(&mut full_history_turn2, false, |_| Ok(()))
         .unwrap();
     assert_eq!(
         full_history_turn2["input"].as_array().unwrap().len(),
@@ -1639,7 +1640,9 @@ fn ws_connection_replay_recognizes_tool_search_call_as_prior_assistant_turn() {
         .unwrap(),
     )
     .unwrap();
-    let chain = replay.apply_to_turn(&mut delta_turn2, false).unwrap();
+    let chain = replay
+        .apply_to_turn(&mut delta_turn2, false, |_| Ok(()))
+        .unwrap();
     assert_eq!(chain.as_deref(), Some("chain_ts"));
     let expanded = delta_turn2["input"].as_array().unwrap();
     assert_eq!(expanded.len(), 3);
