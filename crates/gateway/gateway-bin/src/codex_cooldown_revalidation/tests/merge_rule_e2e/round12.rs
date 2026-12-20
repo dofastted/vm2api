@@ -149,7 +149,11 @@ async fn audit_disk_4720() {
     disk_bind(None).await;
 }
 
-fn exhaust(guard: gateway_upstream::lease_guard::LeaseGuard, class: ErrorClass, scoped: bool) {
+pub(super) fn exhaust(
+    guard: gateway_upstream::lease_guard::LeaseGuard,
+    class: ErrorClass,
+    scoped: bool,
+) {
     guard.release_failure(
         ReleaseOutcome::Error,
         FailureReport {

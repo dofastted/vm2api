@@ -3,11 +3,15 @@ use round10::{replace, reset_fixture, rotate, versioned};
 use round11::{health_batch, persistence, revoke};
 use vm2_schedcfg::codex::quota_grant;
 
+#[path = "round13_panel.rs"]
+mod panel;
+
 async fn can_acquire(engine: &SchedulerEngine) -> bool {
+    let id = format!("fake-check-{}", uuid::Uuid::new_v4());
     let request = serde_json::from_value(json!({
-        "request_id":"fake-check", "origin_pool_id":"__virtual_codex__",
+        "request_id":id, "origin_pool_id":"__virtual_codex__",
         "api_key_scope":{"api_key_id":"fake-key","allowed_pool_ids":["__virtual_codex__"]},
-        "model":"gpt-5", "session_id":"fake-check", "skip_session_gate":true
+        "model":"gpt-5", "session_id":id, "skip_session_gate":true
     }))
     .unwrap();
     engine.acquire(request).await.is_ok()
@@ -261,4 +265,86 @@ async fn review4722_only_guard() {
         only_guard(&pg, at, false, true).await;
         only_guard(&pg, at, true, false).await;
     }
+}
+
+pub(super) async fn recover(pg: &vm2_store::Store, replace_file: bool) {
+    let store = persistence(pg).await;
+    let t = CLOCK_T0;
+    let (root, _) = temp_vm_store("fake-recover");
+    let a = versioned("fake-a", 1);
+    let b = versioned("fake-b", 2);
+    write_vm(&root, &a);
+    replace(pg, &a).await;
+    let (engine, clock) = boot_standby(&a, None, t);
+    let pause = Arc::new(panel::Pause::default());
+    let state = panel::state(&root, engine.clone(), pause.clone(), None);
+    let request = vm2_panel::handlers::slots::lifecycle::recover(
+        axum::extract::State(state),
+        panel::meta("recover"),
+        panel::auth(),
+    );
+    tokio::pin!(request);
+    tokio::select! {
+        _ = pause.entered.notified() => (),
+        response = &mut request => panic!("early recovery response {:?}", response.status()),
+    }
+    clock.set(t + 1);
+    if replace_file {
+        write_vm(&root, &b);
+    }
+    replace(pg, &b).await;
+    rotate(&engine, &b, None, t + 1);
+    control_plane_tick(&engine, &b, None);
+    clock.set(t + 2);
+    round12::exhaust(
+        round10::acquire(&engine).await,
+        scheduler_proto::ErrorClass::QuotaExhausted,
+        false,
+    );
+    store
+        .persist_drain_batch(&health_batch(&engine))
+        .await
+        .unwrap();
+    control_plane_tick(&engine, &b, None);
+    clock.set(t + 3);
+    pause.resume.notify_one();
+    let response = request.await;
+    let delta = health_batch(&engine);
+    store.persist_drain_batch(&delta).await.unwrap();
+    let penalties = store.load_active_node_penalties(t + 4).await.unwrap();
+    let health = store.load_credential_health_states(t + 4).await.unwrap();
+    if !replace_file {
+        write_vm(&root, &b);
+    }
+    let disk = read_vm(&root, "vm-test");
+    std::fs::remove_dir_all(root).unwrap();
+    let cold = boot_standby(&disk, None, t + 4).0;
+    cold.hydrate_persisted_state(&[], &penalties, &[]);
+    cold.hydrate_credential_health_states(&health);
+    control_plane_tick(&cold, &disk, None);
+    reset_fixture(pg).await;
+    assert_eq!(
+        (
+            live_node(&engine).node_cooldown_until_ms,
+            penalties.len(),
+            health.len(),
+            live_node(&cold).node_cooldown_until_ms,
+        ),
+        (t + 3_600_002, 1, 1, t + 3_600_002)
+    );
+    // The all-cooled pool permits a single probe, never ordinary traffic.
+    assert!(can_acquire(&cold).await && live_node(&cold).probe_in_flight);
+    assert!(!can_acquire(&cold).await);
+    assert_eq!(disk, b);
+    assert!(delta.penalty_deletes.is_empty() && delta.credential_health_deletes.is_empty());
+    assert_eq!(response.status(), http::StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+#[ignore = "isolated PG18"]
+async fn review4722_recover() {
+    let _guard = PG_SLOT.lock().await;
+    let pg = fresh_database(CLOCK_T0 + 4).await.unwrap();
+    recover(&pg, true).await;
+    recover(&pg, false).await;
 }
