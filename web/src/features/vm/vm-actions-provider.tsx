@@ -55,6 +55,7 @@ import { VmSeats } from '@/features/vm/vm-rack-blade'
 import { VmReauthDialog } from '@/features/vm/vm-reauth-dialog'
 import { VmRecoveryDialog } from '@/features/vm/vm-recovery-dialog'
 import { ListTestDialog } from '@/features/vm/vm-test-dialog'
+import { batchActionPermissions } from './vm-action-permissions'
 import { VmConfirmDialog } from './vm-confirm-dialog'
 import type { VmDialogProps } from './vm-dialog'
 
@@ -89,6 +90,7 @@ export function VmActionsProvider({
   const isAfoMode =
     me.data?.backend_mode === 'afo' || me.data?.afo_mode?.enabled === true
   const perms = useMemo(() => vmPermsFor(me.data?.role), [me.data?.role])
+  const recoverAllowed = batchActionPermissions(me.data?.role).recover
   const hasExternalSlots = slots !== undefined
   const list = useQuery({
     ...vmsListQueryOptions(),
@@ -346,6 +348,7 @@ export function VmActionsProvider({
       ...(isAdmin ? { downloadGeminiJson } : {}),
       disableGemini,
       enableGemini,
+      recoverAllowed,
       recover: (vm, trigger) => {
         resetRecover()
         recoverReturnRef.current = trigger ?? null
@@ -378,6 +381,7 @@ export function VmActionsProvider({
     }),
     [
       navigate,
+      recoverAllowed,
       resetRecover,
       refreshToken,
       probeGeminiUsage,

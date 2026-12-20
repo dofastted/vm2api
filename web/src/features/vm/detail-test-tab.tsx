@@ -82,6 +82,7 @@ export function VmTestParameters({
 }: TestParameterProps) {
   const id = useId()
   const [empty, setEmpty] = useState(false)
+  const missingModel = model && !models.some((item) => item.id === model)
   const thinking = (
     <div className='space-y-1.5'>
       <Label htmlFor={`${id}-thinking`}>
@@ -141,7 +142,7 @@ export function VmTestParameters({
             <SelectValue placeholder='选择模型' />
           </SelectTrigger>
           <SelectContent>
-            {model && !models.some((item) => item.id === model) ? (
+            {missingModel ? (
               <SelectItem value={model}>{model}</SelectItem>
             ) : null}
             {models.map((m) => (
@@ -151,6 +152,12 @@ export function VmTestParameters({
             ))}
           </SelectContent>
         </Select>
+        {missingModel && advanced && (
+          <p role='status' className='text-xs text-[color:var(--status-warn)]'>
+            当前模型 {model}{' '}
+            已不在模型列表中。发送前请核对，或改选列表中的模型。
+          </p>
+        )}
       </div>
       <div className='space-y-1.5'>
         <Label htmlFor={`${id}-prompt`}>测试提示词</Label>

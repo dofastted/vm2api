@@ -49,11 +49,35 @@ export function VmDialog({
   const [actions, setActions] = useState<HTMLDivElement | null>(null)
   const [pending, setPending] = useState(false)
   const content = useRef<HTMLDivElement>(null)
+  const submittedFrom = useRef<HTMLElement | null>(null)
   useLayoutEffect(() => {
-    if (pending && document.activeElement === document.body) {
-      content.current?.focus({ preventScroll: true })
+    const dialog = content.current
+    if (!open || !dialog) {
+      submittedFrom.current = null
+      return
     }
-  }, [pending])
+    const active = document.activeElement
+    if (pending) {
+      // Chrome 可能在布局提交后才让已禁用的按钮失焦，先把焦点移到外壳。
+      if (active !== document.body && !dialog.contains(active)) return
+      if (document.querySelector('[role="alertdialog"][data-state="open"]'))
+        return
+      submittedFrom.current =
+        active instanceof HTMLElement && dialog.contains(active) ? active : null
+      dialog.focus({ preventScroll: true })
+      return
+    }
+    const button = submittedFrom.current
+    submittedFrom.current = null
+    if (
+      active === dialog &&
+      button &&
+      dialog.contains(button) &&
+      !button.matches(':disabled')
+    ) {
+      button.focus({ preventScroll: true })
+    }
+  }, [open, pending])
   const body = (
     <Suspense fallback={<p role='status'>正在加载{title}…</p>}>
       {children}
@@ -77,6 +101,14 @@ export function VmDialog({
             wide ? 'sm:max-w-2xl' : 'sm:max-w-xl'
           )}
           onClick={(event) => event.stopPropagation()}
+          onKeyDown={(event) => {
+            if (
+              pending &&
+              event.key === 'Tab' &&
+              event.target === content.current
+            )
+              event.preventDefault()
+          }}
           onOpenAutoFocus={(event) => {
             event.preventDefault()
             content.current?.focus({ preventScroll: true })

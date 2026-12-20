@@ -190,6 +190,7 @@ import { VmSchedulingBlock } from '@/features/vm/vm-scheduling'
 import { restoreDialogFocus } from './dialog-focus'
 import {
   batchActionPermissions,
+  canRecoverVm,
   supportsVmTerminal,
 } from './vm-action-permissions'
 import { VmConfirmDialog } from './vm-confirm-dialog'
@@ -727,10 +728,7 @@ export function VmDetailBody({
     Boolean(vm.can_claude_reset || vm.claude_reset_credits?.eligible)
   const canUseCodexResetCredits = gpt && perms.credential
   const actions = batchActionPermissions(me.data?.role)
-  // 内核故障的清理链还会调用 /recover，仅有调度权限时不能发起。
-  const canRecover =
-    actions.recover &&
-    (vm.restriction_reason !== 'kernel_faulted' || perms.power)
+  const canRecover = canRecoverVm(vm, actions.recover, perms.power)
   const canClear = canRecover && restrictedTitleText != null
   const hasRegularItems = perms.admin || perms.test || perms.power
   const hasDangerItems =

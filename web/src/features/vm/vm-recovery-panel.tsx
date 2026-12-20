@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQueryClient } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
 import { Check, CircleAlert, Loader2, Minus, X } from 'lucide-react'
 import { toast } from 'sonner'
@@ -7,7 +7,10 @@ import { api, isApiError } from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { vmQueryOptions, vmsListQueryOptions } from '@/features/vm/queries'
-import { vmDiagnoseQueryOptions } from '@/features/vm/use-vm-recovery'
+import {
+  useVmDiagnosis,
+  vmDiagnoseQueryOptions,
+} from '@/features/vm/use-vm-recovery'
 import {
   type firstFailingCheck,
   type firstRecoverFailure,
@@ -114,7 +117,8 @@ export default function VmRecoveryPanel({
   const [report, setReport] = useState<RecoverReport | null>(null)
   const [confirm, setConfirm] = useState(false)
   const trigger = useRef<HTMLButtonElement>(null)
-  const diagnose = useQuery(vmDiagnoseQueryOptions(vmId))
+  const { diagnosis, checking, checkedAt, error, refetch } =
+    useVmDiagnosis(vmId)
   const mutationKey = ['panel', 'vm', vmId, 'recover'] as const
   const recover = useMutation({
     mutationKey,
@@ -156,8 +160,6 @@ export default function VmRecoveryPanel({
     onError: (error: Error) => toastApiError(error),
   })
 
-  const diagnosis =
-    report?.diagnosis ?? (diagnose.isError ? undefined : diagnose.data)
   const failing = diagnosis ? firstFailingCheck(diagnosis) : null
   const summary = !diagnosis
     ? null
@@ -172,15 +174,15 @@ export default function VmRecoveryPanel({
         ? 'var(--status-warn)'
         : 'var(--status-bad)'
   const pending = recover.isPending
-  const busy = pending || diagnose.isFetching
+  const busy = pending || checking
 
   return (
     <>
       <p>检查槽位链路，必要时关机再开机拉起服务。</p>
       <div className='space-y-3'>
-        {diagnosis?.checked_at && (
+        {diagnosis && (
           <p className='text-xs text-muted-foreground'>
-            最近检查 · {diagnosis.checked_at}
+            最近检查 · {checkedAt}
           </p>
         )}
         {summary ? (
@@ -190,15 +192,18 @@ export default function VmRecoveryPanel({
               {summary}
             </span>
           </p>
-        ) : diagnose.isLoading ? (
-          <p className='flex items-center gap-1.5 text-sm text-muted-foreground'>
+        ) : checking ? (
+          <p
+            role='status'
+            className='flex items-center gap-1.5 text-sm text-muted-foreground'
+          >
             <Loader2 className='size-3.5 animate-spin' />
             正在检查槽位服务…
           </p>
         ) : null}
-        {diagnose.isError ? (
+        {error ? (
           <p role='alert' className='text-sm text-destructive'>
-            {(diagnose.error as Error).message}
+            槽位服务检查失败：{error.message}
           </p>
         ) : null}
         {diagnosis ? <DiagnosisList diagnosis={diagnosis} /> : null}
@@ -240,7 +245,7 @@ export default function VmRecoveryPanel({
           disabled={!vmId || busy}
           onClick={() => {
             setReport(null)
-            void diagnose.refetch()
+            void refetch()
           }}
         >
           重新检查

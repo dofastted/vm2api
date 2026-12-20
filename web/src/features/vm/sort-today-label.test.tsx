@@ -1967,6 +1967,144 @@ describe('VM destructive action confirmations', () => {
     return out
   }
 
+  it('blocks stale GPT imports while reading and retains the last usable draft on read failure', async () => {
+    const h = await setupStatefulQueryHarness()
+    const { CodexCredentialPanel } = await import('./codex-credential-panel')
+    const render = () =>
+      h.render(CodexCredentialPanel, { vm: { id: 'vm-b', platform: 'openai' } })
+    const field = (id: string) =>
+      findScheduleNodes(render(), (el) => el.props.id === id)[0].props
+    const select = (name: string, text: () => Promise<string>) => {
+      const file = findScheduleNodes(
+        render(),
+        (el) => el.props.type === 'file'
+      )[0]
+      ;(file.props.onChange as (event: unknown) => void)({
+        target: { files: [{ name, size: 3, text }] },
+      })
+    }
+    const submit = () =>
+      findScheduleNodes(
+        render(),
+        (el) => el.props.children === '导入 GPT OAuth'
+      )[0].props
+    try {
+      const mode = findScheduleNodes(
+        render(),
+        (el) => el.props.value === 'oauth'
+      )[0]
+      ;(mode.props.onChange as (value: string) => void)('json')
+      ;(field('codex-import-text').onChange as (event: unknown) => void)({
+        target: { value: 'OLD' },
+      })
+      select('broken.json', async () => {
+        throw new Error('mock')
+      })
+      await Promise.resolve()
+      expect(field('codex-import-text').value).toBe('OLD')
+      expect(JSON.stringify(render())).toContain('文件读取失败')
+      const oldClick = submit().onClick as () => void
+      let finish!: (value: string) => void
+      select(
+        'new.json',
+        () =>
+          new Promise((resolve) => {
+            finish = resolve
+          })
+      )
+      expect(submit().disabled).toBe(true)
+      expect(JSON.stringify(render())).toContain('new.json')
+      oldClick()
+      await Promise.resolve()
+      expect(h.apiMock).not.toHaveBeenCalled()
+      finish('NEW')
+      await Promise.resolve()
+      expect(submit().disabled).toBe(false)
+      select('bad.json', async () => {
+        throw new Error('mock')
+      })
+      await Promise.resolve()
+      expect(JSON.stringify(render())).toContain('文件读取失败')
+      expect(JSON.stringify(render())).toContain('new.json')
+      expect(h.apiMock).not.toHaveBeenCalled()
+      h.apiMock.mockRejectedValue(new Error('mock import failure'))
+      const click = submit().onClick as () => void
+      click()
+      click()
+      await vi.waitFor(() => expect(h.apiMock).toHaveBeenCalledTimes(1))
+      expect(h.apiMock).toHaveBeenCalledWith('/api/panel/vms/import', {
+        method: 'POST',
+        body: JSON.stringify({
+          vm_id: 'vm-b',
+          type: 'codex',
+          mode: 'json',
+          auth_json: 'NEW',
+        }),
+      })
+    } finally {
+      h.unmount()
+    }
+  })
+
+  it.each(['test', 'recovery'])(
+    'suppresses a cached healthy sample during and after a failed %s recheck',
+    async (surface) => {
+      const h = await setupStatefulQueryHarness({ retry: false })
+      const { TestChatResultCard } = await import('./test-chat-result-card')
+      const { default: VmRecoveryPanel } = await import('./vm-recovery-panel')
+      const { firstFailingCheck, firstRecoverFailure } =
+        await import('./vm-recovery-types')
+      const { LifeBuoy } = await import('lucide-react')
+      const { VmRecoveryDialog } = await import('./vm-recovery-dialog')
+      const vm = { id: 'vm-a' }
+      const queryKey = ['panel', 'vm', vm.id, 'diagnose']
+      const checked_at = '2026-12-11T10:00:00Z'
+      h.client.setQueryDefaults(queryKey, { staleTime: Infinity })
+      h.client.setQueryData(queryKey, { ok: true, checked_at, checks: [] })
+      const view = () =>
+        JSON.stringify(
+          surface === 'test'
+            ? h.render(TestChatResultCard, {
+                bindings: { LifeBuoy, VmRecoveryDialog, firstFailingCheck },
+                vm,
+                running: false,
+                result: {
+                  ok: false,
+                  status: 503,
+                  error: { message: '503 failure' },
+                  log: [],
+                },
+              })
+            : h.render(VmRecoveryPanel, {
+                vm,
+                firstFailingCheck,
+                firstRecoverFailure,
+              })
+        )
+      try {
+        expect(view()).toContain(checked_at)
+        expect(view()).toContain('正常')
+        let reject!: (error: Error) => void
+        h.apiMock.mockImplementation(
+          () =>
+            new Promise((_, fail) => {
+              reject = fail
+            })
+        )
+        const recheck = h.client.refetchQueries({ queryKey })
+        expect(view()).toContain('正在检查')
+        expect(view()).not.toContain('正常')
+        reject(new Error('MOCK error'))
+        await recheck
+        expect(h.client.getQueryData(queryKey)).toMatchObject({ ok: true })
+        expect(view()).toContain('MOCK error')
+        expect(view()).not.toContain('正常')
+      } finally {
+        h.unmount()
+      }
+    }
+  )
+
   it.each([
     ['anthropic', 'onModelChange', 'another', 'first'],
     ['anthropic', 'onPromptChange', 'Z', 'hello'],

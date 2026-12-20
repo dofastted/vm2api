@@ -16,6 +16,7 @@ import { vmQueryOptions, vmsListQueryOptions } from '@/features/vm/queries'
 import { VmDialogActions } from './vm-dialog-actions'
 
 type CodexImportMode = 'oauth' | 'json'
+type FileInfo = Pick<File, 'name' | 'size'>
 
 const MODES: { id: CodexImportMode; label: string }[] = [
   { id: 'oauth', label: 'OAuth' },
@@ -103,22 +104,25 @@ export function CodexCredentialPanel({
   const [submitError, setSubmitError] = useState('')
   const mutationKey = ['panel', 'vm', vm.id, 'reauth'] as const
   const qc = useQueryClient()
-  const fileRead = useRef(0)
+  const fileRead = useRef<FileInfo | null>(null)
+  const [readingFile, setReadingFile] = useState<FileInfo | null>(null)
   const fileRef = useRef<HTMLInputElement>(null)
   const [mode, setMode] = useState<CodexImportMode>('oauth')
   const [text, setText] = useState('')
   const [code, setCode] = useState('')
   const [link, setLink] = useState<Link>(EMPTY_LINK)
   const [fileError, setFileError] = useState('')
-  const [pickedFile, setPickedFile] = useState<{
-    name: string
-    size: number
-  } | null>(null)
+  const [pickedFile, setPickedFile] = useState<FileInfo | null>(null)
 
   const remaining = useCountdown(link.expiresAt)
   const linkReady = !!(link.sessionId && link.authUrl)
   const proxyHint =
     link.proxyHint || (vm.proxy?.host ? proxyNamedLabel(vm.proxy) : '')
+
+  function cancelRead() {
+    fileRead.current = null
+    setReadingFile(null)
+  }
 
   useEffect(() => {
     setText('')
@@ -126,7 +130,7 @@ export function CodexCredentialPanel({
     setLink(EMPTY_LINK)
     setFileError('')
     setPickedFile(null)
-    fileRead.current++
+    cancelRead()
   }, [vm.id])
 
   // A saved login remains valid even when the separate quota lookup fails.
@@ -155,7 +159,6 @@ export function CodexCredentialPanel({
   }
 
   const onMutate = () => {
-    fileRead.current++
     setSubmitError('')
   }
   const onError = (error: Error) => {
@@ -247,19 +250,28 @@ export function CodexCredentialPanel({
     '粘贴或上传 Codex CLI ~/.codex/auth.json、CPR 账号文件，或含 accessToken/refreshToken 的 JSON'
 
   async function onPickFile(file: File | undefined) {
-    setFileError('')
     if (!file) return
-    const request = ++fileRead.current
+    setSubmitError('')
+    setFileError('')
+    // 同名文件也可能来自不同选择。只有最新一次读取可以替换当前草稿。
+    const request = { name: file.name, size: file.size }
+    fileRead.current = request
+    setReadingFile(request)
     try {
       const raw = await file.text()
       if (request !== fileRead.current) return
       setText(raw)
-      setPickedFile({ name: file.name, size: file.size })
+      setPickedFile(request)
     } catch {
       if (request !== fileRead.current) return
-      setText('')
-      setPickedFile(null)
-      setFileError('文件读取失败')
+      const retained = pickedFile
+        ? `当前仍使用 ${pickedFile.name}`
+        : text.trim()
+          ? '当前仍使用此前粘贴的内容'
+          : '请重新选择文件或粘贴账号内容'
+      setFileError(`文件读取失败（${file.name}）。${retained}。`)
+    } finally {
+      if (request === fileRead.current) cancelRead()
     }
   }
 
@@ -272,7 +284,8 @@ export function CodexCredentialPanel({
       <Seg
         value={mode}
         onChange={(next) => {
-          fileRead.current++
+          if (next === mode) return
+          cancelRead()
           setSubmitError('')
           setMode(next)
         }}
@@ -404,6 +417,12 @@ export function CodexCredentialPanel({
               上传文件
             </Button>
           </div>
+          {readingFile && (
+            <p role='status' className='text-sm wrap-anywhere'>
+              正在读取 {readingFile.name}（{fileSizeLabel(readingFile.size)}
+              ），读取完成后可导入。
+            </p>
+          )}
           {pickedFile ? (
             <div className='flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2'>
               <div className='min-w-0'>
@@ -418,7 +437,7 @@ export function CodexCredentialPanel({
                 variant='outline'
                 disabled={busy}
                 onClick={() => {
-                  fileRead.current++
+                  cancelRead()
                   setPickedFile(null)
                   setText('')
                   setFileError('')
@@ -435,14 +454,16 @@ export function CodexCredentialPanel({
               disabled={busy}
               onChange={(event) => {
                 setFileError('')
-                fileRead.current++
+                cancelRead()
                 setText(event.target.value)
               }}
               placeholder={placeholder}
             />
           )}
           {fileError ? (
-            <p className='text-xs text-destructive'>{fileError}</p>
+            <p role='alert' className='text-xs wrap-anywhere text-destructive'>
+              {fileError}
+            </p>
           ) : null}
           <Hint>
             支持 Codex CLI ~/.codex/auth.json、kernel accounts、CPR openai
@@ -451,10 +472,13 @@ export function CodexCredentialPanel({
           <VmDialogActions pending={busy}>
             <Button
               size='sm'
-              disabled={!text.trim() || busy}
+              disabled={!text.trim() || busy || !!readingFile}
               loading={importCred.isPending}
               onClick={() =>
-                !qc.isMutating({ mutationKey }) && importCred.mutate()
+                !fileRead.current &&
+                text.trim() &&
+                !qc.isMutating({ mutationKey }) &&
+                importCred.mutate()
               }
             >
               {importCred.isPending ? '写入中…' : '导入 GPT OAuth'}
