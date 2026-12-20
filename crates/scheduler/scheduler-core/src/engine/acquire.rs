@@ -235,11 +235,6 @@ impl SchedulerEngine {
         req.parent_session_id = self
             .verified_parent(&req, start_pool, self.now_ms())
             .map(|key| key.session_id);
-        let intermediate = direct_parent.filter(|id| {
-            req.parent_session_id
-                .as_ref()
-                .is_some_and(|root| root != id)
-        });
 
         // 2. Admin diagnostic pin_node_key bypass (strictly requires is_admin_diagnostic=true).
         if let Some(pin_key) = req.pin_node_key.as_deref().filter(|s| !s.is_empty()) {
@@ -436,6 +431,7 @@ impl SchedulerEngine {
                     start_pool,
                     is_downgraded,
                     &overflow_req,
+                    direct_parent.as_deref(),
                     None,
                     gate_wait_ms,
                     Some(holder_node),
@@ -448,7 +444,7 @@ impl SchedulerEngine {
                 .await;
             if !matches!(overflow, Err(ScheduleError::PoolExhausted { .. })) {
                 if let Ok(reply) = &overflow {
-                    self.remember_intermediate(reply, intermediate, &gate_key);
+                    self.remember_intermediate(reply, direct_parent, &req, &gate_key);
                 }
                 return overflow;
             }
@@ -479,6 +475,7 @@ impl SchedulerEngine {
                 start_pool,
                 is_downgraded,
                 &req,
+                direct_parent.as_deref(),
                 gate_guard,
                 gate_wait_ms,
                 None,
@@ -489,17 +486,22 @@ impl SchedulerEngine {
                 req_deadline,
             )
             .await?;
-        self.remember_intermediate(&reply, intermediate, &gate_key);
+        self.remember_intermediate(&reply, direct_parent, &req, &gate_key);
         Ok(reply)
     }
 
     fn remember_intermediate(
         &self,
         reply: &AcquireResponse,
-        intermediate: Option<CompactString>,
+        direct_parent: Option<CompactString>,
+        req: &AcquireRequest,
         key: &ScopedSessionKey,
     ) {
-        if let Some(parent) = intermediate
+        if let Some(parent) = direct_parent
+            && req
+                .parent_session_id
+                .as_ref()
+                .is_some_and(|root| *root != parent)
             && let Some(mut lease) = self.leases.get_mut(&reply.lease_id)
             && lease.session_key == *key
             && lease.parent_session_key.is_some()
@@ -738,6 +740,7 @@ impl SchedulerEngine {
             start_pool,
             is_downgraded,
             &req.next_attempt,
+            req.next_attempt.parent_session_id.as_deref(),
             gate_guard,
             0,
             None,
@@ -1053,6 +1056,7 @@ impl SchedulerEngine {
         start_pool: &PoolConfig,
         is_downgraded: bool,
         req: &AcquireRequest,
+        routing_parent: Option<&str>,
         mut gate_guard: Option<GateHoldGuard>,
         gate_wait_ms: u64,
         session_gate_overflow_node: Option<NodeKey>,
@@ -1114,11 +1118,11 @@ impl SchedulerEngine {
             self.process_due_cooldown_wakeups();
         }
         let now = self.now_ms();
-        // Walk the authorized pool chain from its root when a response or parent
-        // determines the only slot eligible for admission and queueing.
+        // The issuing slot can be in an authorized fallback pool even after the
+        // parent's seat expires. Use the declared parent for routing only, and
+        // keep the independently verified root for admission and queue counts.
         let continuation_home = req.codex_response_node.clone().or_else(|| {
-            req.parent_session_id
-                .as_deref()
+            routing_parent
                 .filter(|id| {
                     !id.is_empty()
                         && req.model_family == ModelFamily::Openai
