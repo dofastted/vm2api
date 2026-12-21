@@ -213,7 +213,7 @@ impl DailySessionLedger {
     }
 
     /// A Codex child thread queues under its own derived ID but declares its root session.
-    fn codex_child_root(req: &scheduler_proto::AcquireRequest) -> Option<&CompactString> {
+    pub fn codex_child_root(req: &scheduler_proto::AcquireRequest) -> Option<&CompactString> {
         (req.model_family == scheduler_proto::ModelFamily::Openai
             && req.session_id_source.as_deref() == Some("subagent"))
         .then_some(req.parent_session_id.as_ref())
@@ -223,15 +223,23 @@ impl DailySessionLedger {
 
     /// Daily ledger key used to look a request up: a Codex child thread looks up its declared
     /// root. A lookup hit is server-side proof of the root; charging still needs that proof.
+    /// A child once counted alone (root unknown then) continues on its own entry when
+    /// `recorded` has that entry but not the root's.
     pub fn request_session_key(
         kind: NodeType,
         req: &scheduler_proto::AcquireRequest,
+        recorded: impl Fn(&str) -> bool,
     ) -> CompactString {
-        Self::session_key(
-            kind,
-            &req.api_key_scope.api_key_id,
-            Self::codex_child_root(req).unwrap_or(&req.session_id),
-        )
+        let own = Self::session_key(kind, &req.api_key_scope.api_key_id, &req.session_id);
+        let Some(root) = Self::codex_child_root(req) else {
+            return own;
+        };
+        let root = Self::session_key(kind, &req.api_key_scope.api_key_id, root);
+        if !recorded(&root) && recorded(&own) {
+            own
+        } else {
+            root
+        }
     }
 
     pub fn countable(kind: NodeType, req: &scheduler_proto::AcquireRequest) -> bool {

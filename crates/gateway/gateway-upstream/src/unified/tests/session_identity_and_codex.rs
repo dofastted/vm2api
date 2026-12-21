@@ -4456,6 +4456,26 @@ pub(super) fn resolve_continuing_node_keys_includes_openai_scoped_session_digest
         lookup("key-alpha", "child-thread-key", Some("sess-cross-day-1")),
         keys
     );
+    // A child counted alone (its root unknown then) finds its own entry instead.
+    engine.hydrate_daily_session_creations(
+        &[DailySessionCreationDto {
+            platform: CompactString::const_new("openai"),
+            account_key: CompactString::const_new("openai:acct-hash-1"),
+            day_key: CompactString::const_new("2025-10-08"),
+            session_id: DailySessionLedger::session_key(
+                NodeType::CodexVm,
+                "key-alpha",
+                &CompactString::const_new("unlinked-child"),
+            ),
+            vm_id: CompactString::const_new("cx-1"),
+            created_at_ms: engine.now_ms().saturating_sub(3_600_000),
+        }],
+        engine.now_ms(),
+    );
+    assert_eq!(
+        lookup("key-alpha", "unlinked-child", Some("unknown-root")),
+        keys
+    );
 
     // Different API key scope must not match another key's Codex session continuation.
     let other_key = lookup("key-beta", "sess-cross-day-1", None);

@@ -517,12 +517,17 @@ impl SchedulerEngine {
             // continuation must not spend a second daily seat on handoff.
             let scoped_daily =
                 node.node_type == NodeType::CodexVm && snap.raw.codex_quota.daily_session_limit > 0;
+            let acc_key = DailySessionLedger::account_key(node);
+            let known = |k: &str| {
+                self.daily_ledger
+                    .is_session_continuing_for_account(&acc_key, k, now)
+            };
             let ledger_continuing = scoped_daily
-                && self.daily_ledger.is_session_continuing_for_account(
-                    &DailySessionLedger::account_key(node),
-                    &DailySessionLedger::request_session_key(node.node_type, &ticket.req),
-                    now,
-                );
+                && known(&DailySessionLedger::request_session_key(
+                    node.node_type,
+                    &ticket.req,
+                    known,
+                ));
             let continuing_known_session = continuing
                 || ledger_continuing
                 || ticket.req.continuing_node_keys.contains(&node.node_key);

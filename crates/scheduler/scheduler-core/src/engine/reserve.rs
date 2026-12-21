@@ -315,8 +315,12 @@ impl SchedulerEngine {
             .unwrap_or(node.sub_weight)
             .clamp(1, 1000);
 
-        let (lease_id, daily_check_info) = {
+        let (lease_id, daily_check_info, root_online) = {
             let mut st = rt.inner.lock();
+            // Read before this lease marks the root online itself.
+            let root_online = parent_key
+                .as_ref()
+                .is_some_and(|pk| st.has_seat_for(pk, now));
 
             // Selection, the CAS and queue handoff may all precede a sync.
             // Only charge the selected capacity while its version is current.
@@ -593,7 +597,7 @@ impl SchedulerEngine {
                 st.sync_fast(&rt.fast);
                 id
             };
-            (lease_id, (daily_limit, node_daily_used))
+            (lease_id, (daily_limit, node_daily_used), root_online)
         }; // `NodeMutable` lock released!
 
         // Disarm the raw CAS guard now that `st` and `rt.fast` are in lockstep;
@@ -623,6 +627,7 @@ impl SchedulerEngine {
                 req.is_ephemeral_probe && req.session_id_source.as_deref() == Some("summary_fork");
             let exempt = is_admin_pin
                 || continuing_own_session
+                || root_online
                 || is_summary_fork
                 || (node.node_type == NodeType::CodexVm && req.is_ephemeral_probe);
             // A Codex child thread is charged to its root only when the server knows that root:
@@ -633,7 +638,10 @@ impl SchedulerEngine {
                 &req.api_key_scope.api_key_id,
                 &req.session_id,
             );
-            let root_sid = DailySessionLedger::request_session_key(node.node_type, req);
+            let root_sid = DailySessionLedger::request_session_key(node.node_type, req, |k| {
+                self.daily_ledger
+                    .is_session_continuing_for_account(&acc_key, k, now)
+            });
             let under_root = root_sid != own_sid
                 && (parent_key.is_some()
                     || self

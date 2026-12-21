@@ -2900,7 +2900,13 @@ async fn codex_daily_gate_scopes_counts_and_restores_committed_sessions() {
     let spare = boot("two", "openai:c", day + 1000, vec![], 1);
     let counted = spare.acquire(orphan()).await.unwrap();
     finish(&spare, counted.lease_id, true);
-    assert_eq!(drain(&spare).len(), 1);
+    let orphan_rows = drain(&spare);
+    assert_eq!(orphan_rows.len(), 1);
+    // After a cold restore that child continues on its own entry on the full account.
+    let restored = boot("two", "openai:c", day + 2000, orphan_rows, 1);
+    let resumed = restored.acquire(orphan()).await.unwrap();
+    finish(&restored, resumed.lease_id, true);
+    assert!(drain(&restored).is_empty());
     let other = boot("two", "openai:b", day + 1000, rows.clone(), 1);
     assert!(
         other
@@ -2952,6 +2958,92 @@ async fn codex_daily_gate_scopes_counts_and_restores_committed_sessions() {
         .unwrap();
     finish(&off, new.lease_id, true);
     assert!(drain(&off).is_empty());
+}
+
+#[tokio::test]
+async fn codex_child_of_an_online_root_without_daily_entry_is_admitted_on_a_full_account() {
+    use scheduler_core::{EngineOptions, ManualClock, SchedulerEngine};
+    use scheduler_proto::{BootstrapRequest, CommitRequest, ConfigSyncRequest, DrainRequest, Role};
+    let snapshot = |version: u64, limit: u32| {
+        let mut node = codex_node("one", None, None);
+        node.account_session_key = Some("openai:a".into());
+        node.capacity.max_concurrency = 8;
+        node.capacity.max_sessions = 8;
+        ConfigSnapshot {
+            config_version: version,
+            nodes: vec![node.clone()],
+            pools: vec![pool_with(node)],
+            codex_quota: CodexQuotaPolicy {
+                daily_session_limit: limit,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    };
+    let engine = SchedulerEngine::with_clock(
+        EngineOptions::default(),
+        Arc::new(ManualClock::new(1_765_065_600_000)),
+    );
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: "ep1".into(),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: snapshot(1, 0),
+        ..Default::default()
+    });
+    let request = |sid: &str, parent: Option<&str>| {
+        let mut req = make_req("gpt-5.1-codex", ModelFamily::Openai);
+        req.request_id = format!("r-{sid}").into();
+        req.session_id = sid.into();
+        req.session_id_source = Some(
+            if parent.is_some() {
+                "subagent"
+            } else {
+                "explicit"
+            }
+            .into(),
+        );
+        req.parent_session_id = parent.map(Into::into);
+        req.api_key_scope.api_key_id = "alpha".into();
+        req.api_key_scope.allowed_pool_ids = vec![req.origin_pool_id.clone()];
+        req.api_key_scope.default_pool_id = Some(req.origin_pool_id.clone());
+        req.no_queue = true;
+        req
+    };
+    // The root started while the limit was off, so it has no daily entry; it stays online.
+    let root = engine.acquire(request("root", None)).await.unwrap();
+    engine.commit(CommitRequest {
+        lease_id: root.lease_id,
+    });
+    assert!(
+        engine
+            .sync_config(ConfigSyncRequest {
+                config_version: 2,
+                config_snapshot: snapshot(2, 1),
+            })
+            .applied
+    );
+    let other = engine.acquire(request("other", None)).await.unwrap();
+    engine.commit(CommitRequest {
+        lease_id: other.lease_id,
+    });
+    assert!(engine.acquire(request("fresh", None)).await.is_err());
+    let child = engine
+        .acquire(request("root-child", Some("root")))
+        .await
+        .unwrap();
+    engine.commit(CommitRequest {
+        lease_id: child.lease_id,
+    });
+    let rows = engine
+        .drain_persistence(DrainRequest {
+            max_items: 100,
+            ack_batch_id: None,
+            ack_only: false,
+        })
+        .unwrap()
+        .daily_session_creations;
+    assert_eq!(rows.len(), 1);
 }
 
 #[test]

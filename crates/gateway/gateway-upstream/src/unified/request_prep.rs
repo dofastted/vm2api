@@ -2895,11 +2895,18 @@ pub(super) fn resolve_continuing_node_keys_for_family(
         ModelFamily::Openai => Some("openai"),
         _ => None,
     };
-    // Same key the scheduler uses, so a child thread finds its root's daily entry.
-    let lookup_sid = if model_family == ModelFamily::Openai {
-        scheduler_core::daily_gate::DailySessionLedger::request_session_key(NodeType::CodexVm, req)
+    // Same key the scheduler uses, so a child thread finds its root's daily entry, or its
+    // own entry when it was counted alone.
+    let lookup = |sid: &str| engine.continuing_node_keys_for_session(sid, platform);
+    if model_family == ModelFamily::Openai {
+        lookup(
+            &scheduler_core::daily_gate::DailySessionLedger::request_session_key(
+                NodeType::CodexVm,
+                req,
+                |k| !lookup(k).is_empty(),
+            ),
+        )
     } else {
-        CompactString::from(session_id)
-    };
-    engine.continuing_node_keys_for_session(lookup_sid.as_str(), platform)
+        lookup(session_id)
+    }
 }
