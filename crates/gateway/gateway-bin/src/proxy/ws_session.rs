@@ -814,11 +814,7 @@ async fn run_responses_ws_session(
             }
         };
 
-        let now_ns = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let req_id = CompactString::from(format!("ws_{now_ns:x}_{turn_counter}"));
+        let req_id = CompactString::from(format!("ws_{}", uuid::Uuid::new_v4().simple()));
         let u_ctx = UnifiedRequestContext {
             request_id: req_id,
             endpoint_kind: InboundEndpointKind::OpenAiResponsesWs,

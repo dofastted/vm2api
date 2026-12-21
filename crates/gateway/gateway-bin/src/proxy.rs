@@ -56,8 +56,8 @@ pub(crate) use node_proxy::{is_agent_sessions_request, proxy_http_streaming};
 use node_proxy::{is_websocket_upgrade, proxy_websocket_upgrade};
 pub use unified_http::resolve_request_id;
 pub(crate) use unified_http::{
-    body_read_error_response, handle_unified_http, localized_error_response, mark_node_proxied,
-    rendered_to_axum_response, stamp_dataplane_response,
+    IngressIdentity, body_read_error_response, handle_unified_http, localized_error_response,
+    mark_node_proxied, rendered_to_axum_response, stamp_dataplane_response,
 };
 use ws_session::handle_responses_websocket;
 
