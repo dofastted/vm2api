@@ -8,7 +8,7 @@ import {
 import { Route as GeminiRoute } from '@/routes/_authenticated/vm/gemini/$id/route'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { toast } from 'sonner'
-import { expect, onTestFinished, test, vi } from 'vitest'
+import { expect, test, vi } from 'vitest'
 import * as apiModule from '@/lib/api'
 import { ApiError } from '@/lib/api'
 import { setSession } from '@/lib/session'
@@ -71,8 +71,6 @@ import { useGeminiTestChat } from './use-gemini-test-chat'
 
 const geminiHarness = vi.hoisted(() => ({
   renderDialogs: false,
-  keepReauth: false,
-  terminal: vi.fn(),
   mountTestChat: false,
   submitForm: undefined as
     undefined | ((event: { preventDefault: () => void }) => void),
@@ -108,42 +106,6 @@ const geminiHarness = vi.hoisted(() => ({
   queries: [] as Array<{ queryKey?: readonly unknown[]; enabled?: boolean }>,
 }))
 
-vi.mock('@/components/ws-terminal-lazy', async (importOriginal) => {
-  const actual =
-    await importOriginal<typeof import('@/components/ws-terminal-lazy')>()
-  return {
-    ...actual,
-    WsTerminal: (props: React.ComponentProps<typeof actual.WsTerminal>) => {
-      if (!geminiHarness.keepReauth) return <actual.WsTerminal {...props} />
-      geminiHarness.terminal(props)
-      return null
-    },
-  }
-})
-
-// SSR 没有保活容器，授权成功回归用例还需检查关窗后仍挂载的隐藏会话。
-vi.mock('@/features/vm/vm-dialog', async (importOriginal) => {
-  const actual =
-    await importOriginal<typeof import('@/features/vm/vm-dialog')>()
-  return {
-    ...actual,
-    VmDialog: (props: React.ComponentProps<typeof actual.VmDialog>) => {
-      if (geminiHarness.renderDialogs && props.keepAlive) {
-        if (
-          !props.open &&
-          !(geminiHarness.keepReauth && props.title === '重新授权')
-        )
-          return null
-        // 新挂载的会话不能继承顺序模拟器中后续兄弟节点的 useState。
-        const hooks = geminiHarness.hooks
-        if (hooks) hooks.values.length = hooks.cursor
-        return <actual.VmDialog {...props} keepAlive={false} />
-      }
-      return <actual.VmDialog {...props} />
-    },
-  }
-})
-
 // SSR 没有页脚 Portal 容器，将打开的弹窗操作直接挂在正文中。
 vi.mock('@/features/vm/vm-dialog-actions', async (importOriginal) => {
   const actual =
@@ -170,19 +132,15 @@ vi.mock('@/components/ui/dialog', async (importOriginal) => {
     ) => {
       if (!geminiHarness.renderDialogs)
         return <actual.DialogContent {...props} />
-      function captureForm(child: ReactNode) {
+      Children.forEach(props.children, (child) => {
         if (
-          isValidElement<{
-            children?: ReactNode
-            onSubmit?: typeof geminiHarness.submitForm
-          }>(child)
-        ) {
-          if (child.type === 'form')
-            geminiHarness.submitForm = child.props.onSubmit
-          else Children.forEach(child.props.children, captureForm)
-        }
-      }
-      Children.forEach(props.children, captureForm)
+          isValidElement<{ onSubmit?: typeof geminiHarness.submitForm }>(
+            child
+          ) &&
+          child.type === 'form'
+        )
+          geminiHarness.submitForm = child.props.onSubmit
+      })
       return <div>{props.children}</div>
     },
   }
@@ -287,22 +245,16 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
     ) => {
       const result = (actual.useMutation as typeof UseMutationFn)(options, qc)
       if (!geminiHarness.hooks) return result
-      const mutateSpy = vi.fn(
-        (vars: unknown, callbacks?: Parameters<typeof result.mutate>[1]) => {
-          if (!options.mutationFn) return
-          if (!options.onMutate) return options.mutationFn(vars, {} as never)
-          const context = options.onMutate(vars, {} as never)
-          return options.mutationFn(vars, {} as never).then(
-            async (data) => {
-              await options.onSettled?.(data, null, vars, context, {} as never)
-              if (geminiHarness.keepReauth)
-                callbacks?.onSuccess?.(data, vars, context, {} as never)
-            },
-            (error) =>
-              options.onSettled?.(undefined, error, vars, context, {} as never)
-          )
-        }
-      )
+      const mutateSpy = vi.fn((vars: unknown) => {
+        if (!options.mutationFn) return
+        if (!options.onMutate) return options.mutationFn(vars, {} as never)
+        const context = options.onMutate(vars, {} as never)
+        return options.mutationFn(vars, {} as never).then(
+          (data) => options.onSettled?.(data, null, vars, context, {} as never),
+          (error) =>
+            options.onSettled?.(undefined, error, vars, context, {} as never)
+        )
+      })
       return {
         ...result,
         isPending: Boolean(geminiHarness.deletePending),
@@ -619,12 +571,10 @@ test('VM details distinguish missing Antigravity files from OAuth host prerequis
     expect(plan).toBeDefined()
     plan?.onClick?.()
     geminiHarness.hooks.cursor = 0
-    geminiHarness.renderDialogs = true
     expect(showGemini(true, 'vm', 'oauth', planStatus, 'admin')).toContain(
       '未绑定官方 OAuth'
     )
   } finally {
-    geminiHarness.renderDialogs = false
     geminiHarness.hooks = null
   }
   geminiHarness.queries.length = 0
@@ -640,41 +590,6 @@ test('VM details distinguish missing Antigravity files from OAuth host prerequis
     '未绑定官方 OAuth'
   )
 })
-
-test.each([
-  ['编辑名称与调度', '保存配置', 'gemini-pref-weight-gemini-one'],
-  ['更换代理', '测通', '选择 SOCKS5 / HTTP 代理'],
-  ['重新授权', '使用 RT 重新授权', '选择重新授权 JSON 文件'],
-])(
-  'opens the %s session on demand without submitting',
-  (entry, action, field) => {
-    const api = vi.spyOn(apiModule, 'api')
-    geminiHarness.hooks = { values: [], cursor: 0 }
-    geminiHarness.renderDialogs = true
-    const render = () => {
-      geminiHarness.hooks!.cursor = 0
-      geminiHarness.buttonClicks.length = 0
-      return showGemini(true, 'vm', 'oauth', {
-        payload_state: 'installed',
-        release_activated: true,
-      })
-    }
-    try {
-      expect(render()).not.toContain(field)
-      const trigger = geminiHarness.buttonClicks.find((b) => b.label === entry)
-      expect(trigger?.onClick).toBeDefined()
-      trigger!.onClick!({ currentTarget: {} as HTMLElement })
-      const html = render()
-      expect(html).toContain(field)
-      expect(html).toContain(action)
-      expect(api).not.toHaveBeenCalled()
-    } finally {
-      api.mockRestore()
-      geminiHarness.renderDialogs = false
-      geminiHarness.hooks = null
-    }
-  }
-)
 
 test('only Gemini detail protects a removed supplier and suspends redemption during sync', () => {
   const client = new QueryClient()
@@ -1012,10 +927,6 @@ test('pending auto-stop in account data locks duplicate cancellation and disting
 })
 
 test('Gemini redemption reports pending until settlement and preserves failed input for retry', async () => {
-  const dialog = vi.spyOn(await import('@/features/vm/vm-dialog'), 'VmDialog')
-  onTestFinished(() => {
-    dialog.mockRestore()
-  })
   const api = vi
     .spyOn(apiModule, 'api')
     .mockRejectedValueOnce(new Error('offline'))
@@ -1030,7 +941,6 @@ test('Gemini redemption reports pending until settlement and preserves failed in
   const render = () => {
     geminiHarness.hooks!.cursor = 0
     geminiHarness.inputs.length = 0
-    geminiHarness.buttonClicks.length = 0
     geminiHarness.submitForm = undefined
     return renderToStaticMarkup(
       <WriteBoundary pending={pending}>
@@ -1048,15 +958,10 @@ test('Gemini redemption reports pending until settlement and preserves failed in
     expect(api).toHaveBeenCalledTimes(1)
     expect(pending.mock.calls).toEqual([[true]])
     expect(render()).toContain('正在验签并兑换')
-    expect(dialog.mock.lastCall?.[0].closeDisabled).toBe(true)
-    expect(
-      geminiHarness.buttonClicks.find((b) => b.label === '取消')?.disabled
-    ).toBe(true)
     await vi.waitFor(() =>
       expect(pending.mock.calls).toEqual([[true], [false]])
     )
     expect(render()).toContain('无法确认兑换结果')
-    expect(dialog.mock.lastCall?.[0].closeDisabled).toBe(false)
     expect(geminiHarness.inputs[0].value).toBe('sample')
     expect(redeemed).not.toHaveBeenCalled()
     expect(lateFailure).toHaveBeenCalledWith(
@@ -3367,7 +3272,7 @@ test('importGeminiProxyText handles cached panel/proxies payload with undefined 
   }
 })
 
-function reauthClient() {
+test('GeminiDetail exposes prominent regular reauth entry for reauth_required environments and bridges from unconfigured Google AI Plan card', () => {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
@@ -3440,16 +3345,6 @@ function reauthClient() {
     standalone_environments: [],
   })
 
-  return client
-}
-
-test('GeminiDetail exposes prominent regular reauth entry for reauth_required environments and bridges from unconfigured Google AI Plan card', () => {
-  const client = reauthClient()
-  geminiHarness.renderDialogs = true
-  onTestFinished(() => {
-    geminiHarness.renderDialogs = false
-    client.clear()
-  })
   // 1) Direct action='reauth' opens GeminiReauthPanel immediately on agy CLI OAuth mode
   const directHtml = renderToStaticMarkup(
     <QueryClientProvider client={client}>
@@ -3523,80 +3418,6 @@ test('GeminiDetail exposes prominent regular reauth entry for reauth_required en
     expect(reopenedHtml).toContain('agy CLI 终端授权')
   } finally {
     geminiHarness.hooks = null
+    client.clear()
   }
 })
-
-test.each(['503', 'reauth_required', 'authorized'] as const)(
-  'RT success retires the kept login terminal when inventory returns %s',
-  async (status) => {
-    const client = reauthClient()
-    const key = ['panel', 'gemini-environments']
-    const inventory = client.getQueryData<GeminiInventory>(key)!
-    const authorized = {
-      ...inventory.environments[0],
-      auth_state: 'authorized',
-    }
-    const api = vi.spyOn(apiModule, 'api').mockResolvedValueOnce(authorized)
-    if (status === '503') api.mockRejectedValueOnce(new Error('503'))
-    else
-      api.mockResolvedValueOnce(
-        status === 'authorized'
-          ? { ...inventory, environments: [authorized] }
-          : inventory
-      )
-    // SSR 没有活跃观察者，强制执行本次库存刷新。
-    const invalidate = client.invalidateQueries.bind(client)
-    vi.spyOn(client, 'invalidateQueries').mockImplementation((filters) =>
-      invalidate({ ...filters, refetchType: 'all' })
-    )
-    const panel = vi.spyOn(
-      await import('./gemini-environments'),
-      'GeminiReauthPanel'
-    )
-    const terminal = geminiHarness.terminal.mockClear()
-    geminiHarness.renderDialogs = true
-    geminiHarness.keepReauth = true
-    geminiHarness.hooks = { values: [], cursor: 0 }
-    const render = () => {
-      geminiHarness.hooks!.cursor = 0
-      return renderToStaticMarkup(
-        <QueryClientProvider client={client}>
-          <GeminiDetail id='gemini-reauth-1' action='reauth' />
-        </QueryClientProvider>
-      )
-    }
-    try {
-      expect(render()).toContain('data-gemini-cli-login')
-      expect(terminal).toHaveBeenCalledOnce()
-      expect(terminal.mock.calls[0][0]).toMatchObject({
-        officialLogin: true,
-        ticketPath:
-          '/api/panel/gemini/environments/gemini-reauth-1/terminal-ticket',
-        socketPath:
-          '/api/panel/gemini/environments/gemini-reauth-1/terminal/ws',
-      })
-      panel.mock.calls[0][0].onSubmitRt({ refresh_token: '1//06TestToken' })
-      await vi.waitFor(() => expect(api).toHaveBeenCalledTimes(2))
-      expect(api.mock.calls[0][1]?.method).toBe('PUT')
-      expect(api.mock.calls[1][0]).toBe('/api/panel/gemini')
-      expect(client.getQueryState(key)?.status).toBe(
-        status === '503' ? 'error' : 'success'
-      )
-      expect(
-        client.getQueryData<GeminiInventory>(key)?.environments[0].auth_state
-      ).toBe(status === 'authorized' ? 'authorized' : 'reauth_required')
-      expect(render()).not.toContain('data-gemini-reauth-panel')
-      client.setQueryData(key, { ...inventory, environments: [authorized] })
-      expect(render()).not.toContain('data-gemini-reauth-panel')
-      expect(panel).toHaveBeenCalledOnce()
-      expect(terminal).toHaveBeenCalledOnce()
-    } finally {
-      geminiHarness.hooks = null
-      geminiHarness.keepReauth = false
-      geminiHarness.renderDialogs = false
-      panel.mockRestore()
-      api.mockRestore()
-      client.clear()
-    }
-  }
-)

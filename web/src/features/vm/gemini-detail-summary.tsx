@@ -167,7 +167,7 @@ export function GeminiOverview({
   env: GeminiEnvironment
   stale: boolean
   onAccount: () => void
-  onReauth?: React.MouseEventHandler<HTMLButtonElement>
+  onReauth?: () => void
   reauthLabel?: string
 }) {
   // 账号检查可能只读取了缓存，不能替代上游额度的采样时间。
