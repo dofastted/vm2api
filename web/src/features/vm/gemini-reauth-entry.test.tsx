@@ -1,9 +1,7 @@
-import type { ReactElement } from 'react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { BladeCallout } from './vm-rack-blade'
 import { VmRowDetail } from './vm-row-detail'
 
 const harness = vi.hoisted(() => ({
@@ -116,69 +114,92 @@ afterEach(() => {
   harness.buttons.length = 0
 })
 
-type CalloutActionElement = ReactElement<{
-  children?: unknown
-  onClick?: (event: { currentTarget?: unknown }) => void
-}>
-
-function renderBladeCalloutAction(
-  vm: Vm,
-  state: 'dead' | 'vacant' | 'unprobed'
-) {
-  const client = new QueryClient({
-    defaultOptions: { queries: { retry: false } },
-  })
-  const captured: { actionEl: CalloutActionElement | null } = { actionEl: null }
-  function Probe() {
-    const callout = BladeCallout({ vm, state }) as ReactElement<{
-      action?: CalloutActionElement
-    }>
-    captured.actionEl = callout.props.action ?? null
-    return callout
-  }
-  const html = renderToStaticMarkup(
-    <QueryClientProvider client={client}>
-      <Probe />
-    </QueryClientProvider>
-  )
-  return { html, actionEl: captured.actionEl }
-}
-
 describe('Gemini regular reauth direct entries on VM list views', () => {
-  it('routes BladeCallout 重新授权 directly to openReauth for reauth_required OAuth Gemini slots', () => {
-    const vm = makeGeminiVm({ auth_state: 'reauth_required' })
-    const { html, actionEl } = renderBladeCalloutAction(vm, 'dead')
-    expect(html).toContain('重新授权')
-    expect(actionEl?.props.children).toBe('重新授权')
+  it.each(['oauth', 'api_key'] as const)(
+    'routes an unverified %s environment to the correct authorization entry',
+    (auth_method) => {
+      const vm = makeGeminiVm({
+        auth_method,
+        auth_state: 'unverified',
+        account: null,
+      })
+      const client = new QueryClient()
+      client.setQueryData(['panel', 'me'], { role: 'admin' })
+      const html = renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <VmRowDetail
+            id='unverified'
+            vm={vm}
+            now={Date.now()}
+            onOpenDetail={() => harness.openDetail(vm)}
+          />
+        </QueryClientProvider>
+      )
+      const authorize = harness.buttons.find(
+        (button) => button.label === '去授权'
+      )
+      if (auth_method === 'oauth') {
+        expect(html).toContain('竖线 = 时间进度')
+        authorize?.onClick?.({ currentTarget: null })
+        expect(harness.openReauth).toHaveBeenCalledWith(vm, null)
+        expect(harness.openDetail).not.toHaveBeenCalled()
+        return
+      }
+      expect(authorize).toBeUndefined()
+      expect(html).toContain('API Key 按量计费')
+      expect(html).not.toContain('竖线 = 时间进度')
+      harness.buttons
+        .find((button) => button.label.includes('打开完整详情'))
+        ?.onClick?.({})
+      expect(harness.openDetail).toHaveBeenCalledWith(vm)
+      expect(harness.openReauth).not.toHaveBeenCalled()
+    }
+  )
 
-    actionEl?.props.onClick?.({ currentTarget: null })
-    expect(harness.openReauth).toHaveBeenCalledWith(vm, null)
-    expect(harness.openDetail).not.toHaveBeenCalled()
+  it('keeps disabled environments unschedulable and shows pending and completed automatic stops', () => {
+    const client = new QueryClient()
+    client.setQueryData(['panel', 'me'], { role: 'admin' })
+    const vm = makeGeminiVm({ auth_state: 'disabled' })
+    const now = Date.now()
+    const show = (state: 'pending' | 'completed') =>
+      renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <VmRowDetail
+            id='auto-stop'
+            vm={{
+              ...vm,
+              inflight: 1,
+              queue_depth: 0,
+              seats_used: 1,
+              seats_max: 8,
+              schedule_level: 4,
+              auto_stop: {
+                state,
+                reason: 'quota',
+                detected_at: new Date(now).toISOString(),
+                due_at: new Date(now + 90000).toISOString(),
+                remaining_sec: 90,
+                stopped_at:
+                  state === 'completed' ? new Date(now).toISOString() : null,
+                cancelled_at: null,
+                attempts: 0,
+                last_error: null,
+              },
+            }}
+            now={now}
+            onOpenDetail={() => undefined}
+          />
+        </QueryClientProvider>
+      )
+    const pending = show('pending')
+    expect(pending).toMatch(/<button[^>]*role="switch"[^>]*disabled/)
+    expect(pending).toContain('2 分钟后自动停用')
+    expect(pending).toContain('data-row-detail-account-status')
+    expect(pending).toContain('并发 1 / 8')
+    expect(pending).toContain('排队 0')
+    expect(pending).toContain('调度等级 P4')
+    expect(show('completed')).toContain('已自动停用')
   })
-
-  it('routes BladeCallout 去授权 to openReauth for vacant OAuth Gemini slots and openDetail for API Key slots', () => {
-    const oauthVm = makeGeminiVm({
-      auth_state: 'unverified',
-      auth_method: 'oauth',
-    })
-    const oauthRes = renderBladeCalloutAction(oauthVm, 'vacant')
-    expect(oauthRes.html).toContain('去授权')
-    oauthRes.actionEl?.props.onClick?.({ currentTarget: null })
-    expect(harness.openReauth).toHaveBeenCalledWith(oauthVm, null)
-    expect(harness.openDetail).not.toHaveBeenCalled()
-
-    harness.openReauth.mockReset()
-    const apiKeyVm = makeGeminiVm({
-      auth_state: 'unverified',
-      auth_method: 'api_key',
-    })
-    const keyRes = renderBladeCalloutAction(apiKeyVm, 'vacant')
-    expect(keyRes.html).toContain('配置密钥')
-    keyRes.actionEl?.props.onClick?.({ currentTarget: null })
-    expect(harness.openDetail).toHaveBeenCalledWith(apiKeyVm)
-    expect(harness.openReauth).not.toHaveBeenCalled()
-  })
-
   it('shows a direct 重新授权 button in VmRowDetail quick summary for reauth_required Gemini slots', () => {
     const client = new QueryClient({
       defaultOptions: { queries: { retry: false } },

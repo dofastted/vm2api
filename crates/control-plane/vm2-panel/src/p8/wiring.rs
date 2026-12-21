@@ -475,10 +475,24 @@ fn crag_failure(e: vm2_crag::CragError) -> crate::p8::LicenseFailure {
 #[async_trait::async_trait]
 impl crate::p8::SlotLicenses for FsSlotLicenses {
     fn get(&self, vm: &Value, initialize: bool, prefer_installed: bool) -> Value {
-        license_answer(
-            self.license
-                .get_crag_license(vm, initialize, prefer_installed),
-        )
+        let mut answer = license_answer(self.license.get_crag_license(
+            vm,
+            initialize,
+            prefer_installed,
+        ));
+        // The host-side files say nothing about the guest: it may still sit behind a failed
+        // delivery's `sync-pending` fence on the old grant (#4793). Reported beside the license,
+        // not as a verdict on it: an unreachable guest agent is not proof the kernel refuses.
+        let id = vm.get("id").and_then(Value::as_str).unwrap_or("");
+        if let Some(e) = self.subscription.kvm_sync_pending().get(id) {
+            if let Some(o) = answer.as_object_mut() {
+                o.insert(
+                    "guest_sync".into(),
+                    serde_json::json!({ "state": e.state.as_str(), "code": e.code }),
+                );
+            }
+        }
+        answer
     }
     fn activate(&self, vm: &Value, code: &str) -> Result<Value, crate::p8::LicenseFailure> {
         self.license

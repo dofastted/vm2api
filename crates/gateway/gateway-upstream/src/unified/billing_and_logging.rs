@@ -966,9 +966,13 @@ impl FailoverRunner {
         device_id: Option<&CompactString>,
         started_at: Instant,
         sched_err: &scheduler_proto::ScheduleError,
+        // What the client actually receives when the gateway maps this rejection locally
+        // (e.g. the large-cold quota guard 429); the original explain stays in `error_details`.
+        client_error: Option<&CanonicalStreamError>,
     ) {
-        let status = sched_err.http_status_code();
-        let code_str = sched_err.code().as_str();
+        let status = client_error.map_or_else(|| sched_err.http_status_code(), |c| c.status);
+        let code_str = client_error.map_or_else(|| sched_err.code().as_str(), |c| c.code.as_str());
+        let message = client_error.map_or_else(|| sched_err.to_string(), |c| c.message.clone());
         let inbound_proto = ctx.endpoint_kind.wire_protocol();
         let (excluded_summary, details_json) = summarize_schedule_error(sched_err);
 
@@ -1026,7 +1030,7 @@ impl FailoverRunner {
             attempt_count: Some(0),
             final_state: Some("rejected".to_owned()),
             error_code: Some(code_str.to_owned()),
-            error_message: Some(sched_err.to_string()),
+            error_message: Some(message.clone()),
             error_details: details_json,
             session_id: session_id_for_log(facts.session_key.as_deref()),
             scheduler_session_id: session_id_for_log(session_id.map(|s| s.as_str())),
@@ -1039,13 +1043,15 @@ impl FailoverRunner {
         if log_cfg.is_debug() {
             let rendered_err = write_error_as(
                 inbound_proto,
-                &CanonicalStreamError {
-                    code: CompactString::const_new(code_str),
-                    message: sched_err.to_string(),
-                    status,
-                    retryable: status == 429 || status >= 500,
-                    is_context_length_exceeded: false,
-                },
+                &client_error
+                    .cloned()
+                    .unwrap_or_else(|| CanonicalStreamError {
+                        code: CompactString::from(code_str),
+                        message,
+                        status,
+                        retryable: status == 429 || status >= 500,
+                        is_context_length_exceeded: false,
+                    }),
             );
             let resp_cap = DebugResponseCapture::from_bytes(
                 rendered_err.status.as_u16(),

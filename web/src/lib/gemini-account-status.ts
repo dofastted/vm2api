@@ -1523,8 +1523,7 @@ function accountCheckSupersededByInference(
 }
 
 /**
- * SSOT for Google account status badges (`需验证` / `已封禁`) displayed across
- * the VM table, heatmap matrix, rack blade, and expanded detail views.
+ * Shared Google account status badges (`需验证` / `已封禁`) for VM quick look and details.
  */
 export function geminiGoogleAccountBadge(
   environment?: Pick<

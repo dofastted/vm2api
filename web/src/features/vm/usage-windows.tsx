@@ -31,7 +31,7 @@ import { ClaudeResetActions } from '@/features/vm/claude-reset-actions'
 import { geminiPayloadReady } from '@/features/vm/gemini-slot'
 import { OpenaiQuotaActions } from '@/features/vm/openai-quota-actions'
 import { riskFg, UsageMeter } from '@/features/vm/usage-meter'
-import { vmWindows, type WindowReadout } from '@/features/vm/vm-rack-model'
+import { vmWindows, type WindowReadout } from '@/features/vm/vm-windows'
 import type { WindowTiming } from '@/features/vm/window-timing'
 
 /**
@@ -303,7 +303,7 @@ export function VmUsageWindows({
   className,
 }: {
   vm: Vm
-  /** 调用方持有时钟：机架与列表整页共用一个，不在每行各起计时器。 */
+  /** 调用方持有时钟，避免为每行创建计时器。 */
   now: number
   quiet?: boolean
   quotaActions?: boolean

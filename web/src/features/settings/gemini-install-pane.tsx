@@ -223,8 +223,8 @@ function HostBundleDriftNotice({
           <p>
             当前宿主机维护组件为 <code>{hostVerLabel}</code>，控制面为{' '}
             <code>{controlVerLabel}</code>
-            。面板一键升级仅更新控制面容器，点击「修复安装 /
-            恢复推理环境」只会重放宿主机现有旧组件。
+            。面板一键升级仅更新控制面容器；同步宿主组件前，安装、修复和更新
+            CRAGGemini 会被拒绝，避免旧组件换上与 Antigravity CLI 不配套的内核。
           </p>
           <p>
             请在宿主机单独执行以下命令同步宿主组件（仅更新 Gemini
