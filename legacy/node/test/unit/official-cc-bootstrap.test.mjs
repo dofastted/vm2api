@@ -814,7 +814,7 @@ test('completed native userID does not require a legacy machineID or another ini
   }
 })
 
-test('bootstrap stages native Claude Code from pulled CRAG on ARM64 hosts with x86_64 slots without switching wrapper', () => {
+test('bootstrap stages native ARM64 Claude Code from pulled CRAG on Linux ARM64 hosts without switching wrapper', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-cc-stage-crag-'))
   try {
     const vm = { id: 'vm-01', dataplane: 'wrap' }
@@ -826,7 +826,7 @@ test('bootstrap stages native Claude Code from pulled CRAG on ARM64 hosts with x
     const missing = ensureOfficialCcNativeCli(root, vm, home, runtimeEnv)
     assert.equal(fs.existsSync(missing), false)
 
-    seedEncryptedPackage(root, { arch: 'amd64' })
+    seedEncryptedPackage(root, { arch: 'arm64' })
     const staged = ensureOfficialCcNativeCli(root, vm, home, runtimeEnv)
     assert.equal(fs.existsSync(staged), true)
     assert.equal(fs.readFileSync(path.join(home, '.kin', 'kin-kernel'), 'utf8'), '#!/bin/sh\nexec wrap\n')
@@ -869,11 +869,13 @@ test('official CC bootstrap disables core dumps, skips cross-arch qemu-user emul
     const markerFile = path.join(root, 'vms', vmId, 'cli-home', '.claude', 'projects-sentinel')
     fs.writeFileSync(markerFile, 'keep')
 
-    const mismatch = officialCcArchMismatch(root, vm, { arch: 'arm64' })
+    // Linux ARM64 runs these slots natively; emulation remains on macOS hosts.
+    const mismatch = officialCcArchMismatch(root, vm, { arch: 'arm64', platform: 'darwin' })
     assert.equal(mismatch?.reason, 'arch_mismatch_emulated')
     assert.equal(mismatch?.hostArch, 'arm64')
     assert.equal(mismatch?.slotArch, 'amd64')
 
+    assert.equal(officialCcArchMismatch(root, vm, { arch: 'arm64', platform: 'linux' }), null)
     assert.equal(officialCcArchMismatch(root, vm, { arch: 'amd64' }), null)
     assert.equal(officialCcArchMismatch(root, { ...vm, runtime_type: 'kvm' }, { arch: 'arm64' }), null)
 
@@ -883,6 +885,7 @@ test('official CC bootstrap disables core dumps, skips cross-arch qemu-user emul
       projectRoot: root,
       config: { enabled: true },
       arch: 'arm64',
+      platform: 'darwin',
     })
     assert.equal(scheduled.scheduled, false)
     assert.equal(scheduled.reason, 'arch_mismatch_emulated')
@@ -893,6 +896,7 @@ test('official CC bootstrap disables core dumps, skips cross-arch qemu-user emul
       projectRoot: root,
       config: { enabled: true },
       arch: 'arm64',
+      platform: 'darwin',
     })
     assert.equal(res.ok, false)
     assert.equal(res.skipped, true)
