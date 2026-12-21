@@ -3373,7 +3373,7 @@ fn ir_rebuilt_body_strips_contradictory_responses_lite_header_and_preserves_tool
 }
 
 #[test]
-fn native_passthrough_reconciles_mcp_snapshots_before_forwarding() {
+fn native_passthrough_reconciles_tool_snapshots_before_forwarding() {
     use gateway_proto::wire::InboundParser as _;
     use gateway_proto::wire::openai_responses::OpenAiResponsesWireParser;
 
@@ -3383,6 +3383,11 @@ fn native_passthrough_reconciles_mcp_snapshots_before_forwarding() {
             "tools": [{"type": "namespace", "name": "mcp__calendar", "tools": [{
                 "type": "function", "name": "read",
                 "parameters": {"type": "object", "properties": {(field): {"type": "string"}}}
+            }]}, {"type": "namespace", "name": "collaboration", "tools": [{
+                "type": "function", "name": "spawn_agent",
+                "parameters": {"type": "object", "properties": {
+                    "agent_type": {"type": "string", "description": field}
+                }}
             }]}]
         })
     };

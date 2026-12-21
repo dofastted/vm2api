@@ -1475,6 +1475,103 @@ fn responses_image_variants_and_image_token_usage_roundtrip() {
     assert_eq!(u_json["output_tokens_details"]["image_tokens"], 32);
 }
 
+fn spawn_agent_snapshot(description: &str) -> Value {
+    json!({
+        "type": "additional_tools", "role": "developer",
+        "tools": [{"type": "namespace", "name": "collaboration", "tools": [{
+            "type": "function", "name": "spawn_agent", "strict": false,
+            "parameters": {
+                "type": "object", "required": ["message"],
+                "properties": {
+                    "message": {"type": "string"},
+                    "agent_type": {"type": "string", "description": description}
+                }
+            }
+        }]}]
+    })
+}
+
+#[test]
+fn spawn_agent_snapshot_refreshes_role_description_across_turns() {
+    let mut first = spawn_agent_snapshot("Original roles");
+    let sibling = json!({"type":"function","name":"wait_agent","parameters":{"type":"object"}});
+    first["tools"][0]["tools"]
+        .as_array_mut()
+        .unwrap()
+        .push(sibling);
+    let last = spawn_agent_snapshot("Updated roles");
+    let question = json!({"role":"user","content":"continue"});
+    let req = json!({
+        "model":"gpt-6.3-astra",
+        "input":[first,question,spawn_agent_snapshot("Interim roles"),last]
+    });
+    for wire in [
+        req.clone(),
+        json!({"type":"response.create","response":req}),
+    ] {
+        let parsed = OpenAiResponsesWireParser
+            .parse(&serde_json::to_vec(&wire).unwrap(), &HeaderMap::new())
+            .unwrap();
+        assert_eq!(parsed.tools.len(), 2);
+        let spawn = parsed
+            .tools
+            .iter()
+            .find(|t| t.name == "collaboration__spawn_agent")
+            .unwrap();
+        assert_eq!(
+            spawn.input_schema,
+            last["tools"][0]["tools"][0]["parameters"]
+        );
+        assert!(
+            parsed
+                .tools
+                .iter()
+                .any(|t| t.name == "collaboration__wait_agent")
+        );
+    }
+}
+
+#[test]
+fn spawn_agent_snapshot_keeps_real_conflicts() {
+    let old = spawn_agent_snapshot("Original roles");
+    let new = spawn_agent_snapshot("Updated roles");
+    let rejected = |request: Value| {
+        let error = OpenAiResponsesWireParser
+            .parse(&serde_json::to_vec(&request).unwrap(), &HeaderMap::new())
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("conflicting schema for tool"),
+            "{error}"
+        );
+    };
+    for (path, change) in [
+        ("/parameters/properties/agent_type/type", json!("integer")),
+        ("/parameters/required", json!(["message", "agent_type"])),
+        (
+            "/parameters/properties/message",
+            json!({"type":"string","enum":["a"]}),
+        ),
+        ("/parameters/properties/agent_type/description", Value::Null),
+        ("/strict", json!(true)),
+    ] {
+        let mut changed = new.clone();
+        *changed["tools"][0]["tools"][0].pointer_mut(path).unwrap() = change;
+        rejected(json!({"model":"gpt-6.3-astra","input":[old,changed]}));
+    }
+    let mut same = old.clone();
+    same["tools"][0]["tools"]
+        .as_array_mut()
+        .unwrap()
+        .push(new["tools"][0]["tools"][0].clone());
+    rejected(json!({"model":"gpt-6.3-astra","input":[same,new]}));
+    rejected(json!({"model":"gpt-6.3-astra","tools":new["tools"],"input":[old,new]}));
+    let mut flat = new["tools"][0]["tools"][0].clone();
+    flat["name"] = json!("collaboration__spawn_agent");
+    rejected(
+        json!({"model":"gpt-6.3-astra","input":[old,new,{"type":"additional_tools","tool":flat}]}),
+    );
+}
+
 fn mcp_snapshot_function(field: &str) -> Value {
     json!({"type":"function","name":"js","strict":false,
         "description":field,
