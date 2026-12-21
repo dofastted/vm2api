@@ -24,6 +24,10 @@ pub struct WindowQuotaState {
     pub window_start: Option<String>,
 }
 
+/// Image-only binding mode that routes over every image-capable pool of the live snapshot,
+/// built-in virtual pools included, instead of a fixed set of bound pools.
+pub const IMAGE_ALL_RESOURCES: &str = "all_resources";
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KeyMode {
@@ -147,10 +151,17 @@ impl ApiKeyAuthRecord {
         match self.key_mode {
             KeyMode::Standard => self.image_billing.is_none(),
             KeyMode::ImageOnly => {
-                self.policy_str("pool_binding_mode") == Some("strict_pool")
-                    && self
+                let bound = match self.policy_str("pool_binding_mode") {
+                    Some("strict_pool") => self
                         .policy_str("default_pool_id")
-                        .is_some_and(|id| self.allowed_pool_ids.iter().any(|p| p.as_str() == id))
+                        .is_some_and(|id| self.allowed_pool_ids.iter().any(|p| p.as_str() == id)),
+                    Some(IMAGE_ALL_RESOURCES) => {
+                        self.policy_str("default_pool_id").is_none()
+                            && self.allowed_pool_ids.is_empty()
+                    }
+                    _ => false,
+                };
+                bound
                     && (1..=200).contains(&self.allowed_models.len())
                     && self.allowed_models.iter().all(|id| {
                         gateway_ir::resolve_image_model(id)

@@ -327,7 +327,9 @@ pub(super) async fn load_api_key_pg_with_client(
         }
     }
     if key_mode == KeyMode::ImageOnly
-        && (db_default_pool_id.is_none() || db_default_pool_id != default_binding_pool_id)
+        && ((db_default_pool_id.is_none()
+            && pool_binding_mode != crate::models::IMAGE_ALL_RESOURCES)
+            || db_default_pool_id != default_binding_pool_id)
     {
         return Err(invalid_policy());
     }

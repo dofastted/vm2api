@@ -25,6 +25,7 @@ import {
   vmSeedQueryOptions,
   vmSeedUploadLogQueryOptions,
 } from './queries'
+import { VmActionMenu } from './vm-action-menu'
 import { VmActionsProvider } from './vm-actions-provider'
 import { VmRowDetail } from './vm-row-detail'
 
@@ -732,6 +733,52 @@ describe('VM today sort wording and query convergence', () => {
     expect(filteredEmpty).toContain('没有符合当前筛选的槽位。')
     expect(filteredEmpty).toContain('>清除筛选<')
     expect(filteredEmpty).not.toContain('>创建<')
+  })
+
+  it('only posts Gemini disable after confirming the VM menu action', () => {
+    const apiMock = vi.mocked(api).mockReset().mockResolvedValue({ ok: true })
+    const client = new QueryClient()
+    client.setQueryData(['panel', 'me'], { role: 'admin' })
+    const vm = {
+      id: 'gemini-01',
+      name: 'Alpha',
+      gemini: { auth_method: 'oauth', auth_state: 'authorized' },
+    } as import('@/types/panel-vm').Vm
+    detailHarness.hooks = { values: [], cursor: 0 }
+    const renderMenu = () => {
+      detailHarness.hooks!.cursor = 0
+      detailHarness.menuItems.length = 0
+      detailHarness.confirmDialogs.length = 0
+      renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <VmActionsProvider slots={[vm]}>
+            <VmActionMenu vm={vm} />
+          </VmActionsProvider>
+        </QueryClientProvider>
+      )
+    }
+
+    try {
+      renderMenu()
+      const disable = detailHarness.menuItems.find(
+        (item) => item.label === '停用'
+      )
+      expect(disable?.disabled).toBe(false)
+      disable?.onSelect?.()
+      renderMenu()
+      expect(apiMock).not.toHaveBeenCalled()
+      const dialog = detailHarness.confirmDialogs.find((item) => item.open)
+      expect(dialog?.title).toContain(vm.name)
+      expect(dialog?.confirmText).toBe('停用环境')
+      dialog?.handleConfirm?.()
+      expect(apiMock).toHaveBeenCalledExactlyOnceWith(
+        '/api/panel/gemini/environments/gemini-01/disable',
+        { method: 'POST' }
+      )
+    } finally {
+      detailHarness.hooks = null
+      client.clear()
+    }
   })
 
   it('requires typing the slot ID before deleting from VmDetailBody and disables confirm while isLoading', () => {

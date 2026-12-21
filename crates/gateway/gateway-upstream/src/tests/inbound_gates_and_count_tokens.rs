@@ -112,7 +112,7 @@ pub(super) async fn inbound_gate_log_blocked_client_rejection() {
         StatusCode::FORBIDDEN,
     )
     .await;
-    assert_eq!(body["error"]["code"], "blocked_client");
+    assert_eq!(body["error"]["code"], "client_blocked");
     assert_eq!(usage.final_state.as_deref(), Some("client_blocked"));
     assert_eq!(usage.error_code.as_deref(), Some("client_blocked"));
     assert_eq!(

@@ -15,7 +15,7 @@ export type VmActions = {
   probeGeminiUsage?: (vm: Vm) => void
   pullModels?: (vm: Vm) => void
   downloadGeminiJson?: (vm: Vm) => void
-  disableGemini?: (vm: Vm) => void
+  disableGemini?: (vm: Vm, trigger?: HTMLElement | null) => void
   enableGemini?: (vm: Vm) => void
   recover: (vm: Vm, trigger?: HTMLElement | null) => void
   recoverAllowed: boolean
