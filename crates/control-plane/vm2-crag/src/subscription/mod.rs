@@ -133,6 +133,9 @@ pub trait SubscriptionHost: Send + Sync {
     ) -> BoxFut<'a, CragResult<bool>>;
     /// `holdKvmCragSubscriptionPublications(projectRoot)` → release.
     fn hold_publications(&self) -> Box<dyn FnOnce() + Send>;
+    /// Drop this process's record of what it delivered to local KVM guests, so the next delivery
+    /// checks each guest's own state (another process may have fenced it since).
+    fn forget_kvm_publications(&self);
     /// `vmLockBusy(<project>/vms/<id>.json)`.
     fn vm_lock_busy(&self, vm_id: &str) -> bool;
     /// `resolveKernelDataplane(vm, routing)`.
@@ -171,8 +174,43 @@ pub(crate) struct Inner {
     pub admission_waiters: u32,
     pub last_expiry_probe: Option<(String, i64)>,
     pub last_force_status_probe: i64,
-    /// Running local KVM slot id → code of its last failed guest license delivery.
-    pub kvm_sync_failed: std::collections::BTreeMap<String, String>,
+    /// Running local KVM slots whose guest is not confirmed on the current host grant (#4793).
+    pub kvm_sync: std::collections::BTreeMap<String, KvmSync>,
+    /// Every running local KVM slot must be checked against its guest on the next retry pass
+    /// (set by `recover()`: startup, leader takeover, panel resume).
+    pub kvm_reconcile_due: bool,
+    /// Last slot the retry pass started on; the next pass starts after it.
+    pub kvm_sync_cursor: Option<String>,
+}
+
+/// Why a running local KVM slot's guest is not confirmed on the current host grant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvmSyncState {
+    /// Not checked since this process became leader; the guest may hold a fence left by
+    /// another process.
+    Unverified,
+    /// The last delivery failed or did not reach the guest.
+    Failed,
+    /// Blocked because the slot's license was not valid; re-delivered once it is.
+    Blocked,
+}
+
+impl KvmSyncState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unverified => "unverified",
+            Self::Failed => "failed",
+            Self::Blocked => "blocked",
+        }
+    }
+}
+
+/// One entry of [`HostSubscription::kvm_sync_pending`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KvmSync {
+    pub state: KvmSyncState,
+    /// The failure code (`Failed`), else the state name.
+    pub code: String,
 }
 
 tokio::task_local! {
@@ -264,7 +302,11 @@ impl HostSubscription {
             authority,
             host,
             license,
-            inner: Mutex::new(Inner::default()),
+            inner: Mutex::new(Inner {
+                // A new process knows nothing about the guests it did not deliver to.
+                kvm_reconcile_due: true,
+                ..Inner::default()
+            }),
             admission_queue: tokio::sync::Mutex::new(()),
             recovery_lock: tokio::sync::Mutex::new(()),
             expiry_probe: tokio::sync::Mutex::new(()),

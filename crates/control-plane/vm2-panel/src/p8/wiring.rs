@@ -480,20 +480,16 @@ impl crate::p8::SlotLicenses for FsSlotLicenses {
             initialize,
             prefer_installed,
         ));
-        // The host-side files can be valid while the guest still sits behind a failed delivery's
-        // `sync-pending` fence on the old grant, where the kernel refuses every request (#4793).
+        // The host-side files say nothing about the guest: it may still sit behind a failed
+        // delivery's `sync-pending` fence on the old grant (#4793). Reported beside the license,
+        // not as a verdict on it: an unreachable guest agent is not proof the kernel refuses.
         let id = vm.get("id").and_then(Value::as_str).unwrap_or("");
-        if let Some(code) = self.subscription.kvm_sync_failures().get(id) {
-            if let Some(lic) = answer.get_mut("license").and_then(Value::as_object_mut) {
-                if lic.get("valid") == Some(&Value::Bool(true)) {
-                    lic.insert("valid".into(), Value::Bool(false));
-                    lic.insert("status".into(), Value::String("invalid".into()));
-                    lic.insert("code".into(), "license_crag_kvm_sync_failed".into());
-                    lic.insert(
-                        "message".into(),
-                        format!("The host grant has not reached this KVM guest ({code}); retrying automatically.").into(),
-                    );
-                }
+        if let Some(e) = self.subscription.kvm_sync_pending().get(id) {
+            if let Some(o) = answer.as_object_mut() {
+                o.insert(
+                    "guest_sync".into(),
+                    serde_json::json!({ "state": e.state.as_str(), "code": e.code }),
+                );
             }
         }
         answer

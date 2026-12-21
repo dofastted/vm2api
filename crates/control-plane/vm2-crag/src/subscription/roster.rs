@@ -13,8 +13,9 @@
 use super::files::MAX_DEFERRED_RELEASE_BYTES;
 use super::rights::{Confirmed, LocalRights, Previous};
 use super::{
-    BoxFut, HostSubscription, RuntimeSnapshot, SnapshotArgs, fail, invalid_rights, is_digest,
-    is_kvm_runtime, is_valid_vm_id, sync_pending, vm_id, vm_node, vm_status,
+    BoxFut, HostSubscription, KvmSync, KvmSyncState, RuntimeSnapshot, SnapshotArgs, fail,
+    invalid_rights, is_digest, is_kvm_runtime, is_valid_vm_id, sync_pending, vm_id, vm_node,
+    vm_status,
 };
 use crate::error::{CragError, CragResult};
 use crate::fsx;
@@ -24,6 +25,10 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 const MAX_DEFERRED_RELEASES: usize = 10_000;
+/// Longest one slot may take in a KVM guest retry pass (a local agent RPC times out at 10 s).
+pub const KVM_SYNC_SLOT_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+/// Longest a retry pass starts new slots for (the 15 s job is cut at 30 s).
+pub const KVM_SYNC_PASS_BUDGET: std::time::Duration = std::time::Duration::from_secs(15);
 
 fn sha_hex(s: &str) -> String {
     hex::encode(Sha256::digest(s.as_bytes()))
@@ -890,12 +895,15 @@ impl HostSubscription {
         Ok(())
     }
 
-    /// `restoreKvmBindings()`.
+    /// `restoreKvmBindings()`. It checks every running local KVM guest, so it also settles a
+    /// pending startup / takeover reconciliation.
     pub(crate) async fn restore_kvm_bindings(&self) -> CragResult<()> {
         let targets = self.kvm_bindings().await?;
+        self.lock().kvm_reconcile_due = false;
+        self.retain_kvm_sync(&targets);
         let mut failed = false;
         for vm in &targets {
-            if !self.sync_kvm_binding(vm).await {
+            if self.sync_kvm_binding(vm).await.is_err() {
                 failed = true;
             }
         }
@@ -906,54 +914,134 @@ impl HostSubscription {
     }
 
     /// Deliver the current host grant to one running local KVM guest (or block it when the slot's
-    /// license is no longer valid) and record the outcome. A guest whose delivery failed may have
-    /// been left behind its `sync-pending` fence on the old grant; it stays listed in
-    /// [`Self::kvm_sync_failures`] until a later delivery succeeds (#4793).
-    async fn sync_kvm_binding(&self, vm: &Value) -> bool {
+    /// license is not valid) and record the outcome (#4793). Only a delivery the projection
+    /// confirmed (`Ok(true)`: the guest holds the current files and no `sync-pending` fence)
+    /// clears the slot's entry; a delivery that did not reach the guest (`Ok(false)`) or failed
+    /// stays `Failed`, a block stays `Blocked` so the slot is re-delivered once its license is
+    /// valid again.
+    async fn sync_kvm_binding(&self, vm: &Value) -> CragResult<bool> {
+        let id = vm_id(vm).to_string();
         let lic = self.license.get_license(vm, true);
-        let r = if lic.valid() && lic.scope() == Some("host") {
+        let deliver = lic.valid() && lic.scope() == Some("host");
+        let r = if deliver {
             self.host.publish_kvm_binding(vm, false).await
         } else {
             self.host.block_kvm_binding(vm).await
         };
-        let id = vm_id(vm).to_string();
-        match r {
-            Ok(_) => {
-                self.lock().kvm_sync_failed.remove(&id);
-                true
+        let next = match &r {
+            Ok(true) if deliver => None,
+            Ok(_) if !deliver => Some(KvmSync {
+                state: KvmSyncState::Blocked,
+                code: lic.code().unwrap_or("license_invalid").to_string(),
+            }),
+            Ok(_) => Some(KvmSync {
+                state: KvmSyncState::Failed,
+                code: "crag_subscription_projection_not_delivered".into(),
+            }),
+            Err(e) => Some(KvmSync {
+                state: KvmSyncState::Failed,
+                code: e.code.clone(),
+            }),
+        };
+        self.record_kvm_sync(id, next);
+        r
+    }
+
+    fn record_kvm_sync(&self, id: String, next: Option<KvmSync>) {
+        match next {
+            None => {
+                self.lock().kvm_sync.remove(&id);
             }
-            Err(e) => {
-                tracing::warn!(target: "crag-subscription", vm = %id, code = %e.code, "KVM guest license sync failed");
-                self.lock().kvm_sync_failed.insert(id, e.code);
-                false
+            Some(entry) => {
+                if entry.state == KvmSyncState::Failed {
+                    tracing::warn!(target: "crag-subscription", vm = %id, code = %entry.code, "KVM guest license sync failed");
+                }
+                self.lock().kvm_sync.insert(id, entry);
             }
         }
     }
 
-    /// Running local KVM slots whose last guest license delivery failed, with the failure code.
-    pub fn kvm_sync_failures(&self) -> std::collections::BTreeMap<String, String> {
-        self.lock().kvm_sync_failed.clone()
+    /// A slot that stopped or left the host subscription has nothing left to deliver.
+    fn retain_kvm_sync(&self, targets: &[Value]) {
+        self.lock()
+            .kvm_sync
+            .retain(|id, _| targets.iter().any(|vm| vm_id(vm) == id));
     }
 
-    /// Re-deliver the host grant to every guest whose last delivery failed (the 15 s leader job).
-    /// Nothing else touches such a guest until the host rights change again, so without this a
-    /// slot fenced by a failed delivery keeps answering `license_invalid` (#4793).
+    /// Running local KVM slots whose guest is not confirmed on the current host grant.
+    pub fn kvm_sync_pending(&self) -> std::collections::BTreeMap<String, KvmSync> {
+        self.lock().kvm_sync.clone()
+    }
+
+    /// The 15 s leader job's pass over [`Self::kvm_sync_pending`] (#4793): nothing else touches a
+    /// guest fenced by a failed delivery until the host rights change again. After startup or a
+    /// leader takeover (`recover()`) every running local KVM guest is checked first, since the
+    /// failures another process recorded are gone. Each slot gets at most
+    /// [`KVM_SYNC_SLOT_BUDGET`], the pass [`KVM_SYNC_PASS_BUDGET`], and the next pass starts after
+    /// the last slot this one reached, so slow guests cannot starve the ones behind them.
     pub async fn retry_failed_kvm_bindings(&self) -> CragResult<()> {
-        if self.lock().kvm_sync_failed.is_empty() || self.exclusive_active() {
-            return Ok(());
+        {
+            let g = self.lock();
+            if g.exclusive.is_some() || (!g.kvm_reconcile_due && g.kvm_sync.is_empty()) {
+                return Ok(());
+            }
         }
         let targets = self.kvm_bindings().await?;
-        let pending = {
+        let order: Vec<String> = {
             let mut g = self.lock();
-            g.kvm_sync_failed
+            if g.kvm_reconcile_due {
+                g.kvm_reconcile_due = false;
+                for vm in &targets {
+                    g.kvm_sync.entry(vm_id(vm).to_string()).or_insert(KvmSync {
+                        state: KvmSyncState::Unverified,
+                        code: KvmSyncState::Unverified.as_str().into(),
+                    });
+                }
+            }
+            g.kvm_sync
                 .retain(|id, _| targets.iter().any(|vm| vm_id(vm) == id));
-            g.kvm_sync_failed.clone()
+            let ids: Vec<String> = g.kvm_sync.keys().cloned().collect();
+            let at = g
+                .kvm_sync_cursor
+                .as_ref()
+                .and_then(|c| ids.iter().position(|id| id > c))
+                .unwrap_or(0);
+            ids[at..].iter().chain(&ids[..at]).cloned().collect()
         };
-        for vm in targets.iter().filter(|vm| pending.contains_key(vm_id(vm))) {
-            if self.exclusive_active() {
+        let started = tokio::time::Instant::now();
+        for id in order {
+            let left = KVM_SYNC_PASS_BUDGET.saturating_sub(started.elapsed());
+            if left.is_zero() || self.exclusive_active() {
                 break;
             }
-            self.sync_kvm_binding(vm).await;
+            let Some(vm) = targets.iter().find(|vm| vm_id(vm) == id) else {
+                continue;
+            };
+            let blocked = self
+                .lock()
+                .kvm_sync
+                .get(&id)
+                .is_some_and(|e| e.state == KvmSyncState::Blocked);
+            if blocked {
+                let lic = self.license.get_license(vm, true);
+                if !(lic.valid() && lic.scope() == Some("host")) {
+                    continue;
+                }
+            }
+            self.lock().kvm_sync_cursor = Some(id.clone());
+            let budget = left.min(KVM_SYNC_SLOT_BUDGET);
+            if tokio::time::timeout(budget, self.sync_kvm_binding(vm))
+                .await
+                .is_err()
+            {
+                self.record_kvm_sync(
+                    id,
+                    Some(KvmSync {
+                        state: KvmSyncState::Failed,
+                        code: "crag_subscription_projection_timeout".into(),
+                    }),
+                );
+            }
         }
         Ok(())
     }
