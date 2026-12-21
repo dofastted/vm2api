@@ -48,7 +48,7 @@ fn failure(kind: &str) -> bool {
     kind == "error" || kind.ends_with(".failed") || kind.ends_with(".error")
 }
 
-fn check_envelope(v: &Value, model: &str) -> Option<()> {
+fn check_envelope(v: &Value, model: &str, allow_codex_label: bool) -> Result<(), &'static str> {
     if !v.is_object()
         || !v["error"].is_null()
         || !v["response"]["error"].is_null()
@@ -65,15 +65,19 @@ fn check_envelope(v: &Value, model: &str) -> Option<()> {
                 Some("failed" | "error" | "cancelled" | "incomplete")
             ) || s.as_u64().is_some_and(|n| n >= 400)
         })
-        || v.get("model").is_some_and(|m| {
-            m.as_str()
-                .and_then(gateway_ir::resolve_image_model)
-                .is_none_or(|s| s.id != model)
-        })
     {
-        return None;
+        return Err("invalid_envelope");
     }
-    Some(())
+    if let Some(reported) = v.get("model") {
+        let name = reported.as_str().ok_or("invalid_model_type")?;
+        if allow_codex_label && name == "gpt-image-2-codex" {
+            return Ok(());
+        }
+        if gateway_ir::resolve_image_model(name).is_none_or(|spec| spec.id != model) {
+            return Err("model_mismatch");
+        }
+    }
+    Ok(())
 }
 
 fn product(row: &Value) -> Option<&str> {
@@ -135,30 +139,34 @@ fn output_slot(row: &Value, fallback: Option<usize>, n: u32) -> Option<String> {
     Some(format!("i{}", fallback?))
 }
 
-pub(super) fn validate_json(payload: &mut Value, model: &str, n: u32) -> Option<()> {
-    check_envelope(payload, model)?;
+pub(super) fn validate_json(payload: &mut Value, model: &str, n: u32) -> Result<(), &'static str> {
+    // Codex reports a shared backend label for these two models in the JSON envelope.
+    // It is not an input alias or a product identity. Billing uses the requested model.
+    let allow_codex_label = matches!(model, "gpt-image-2" | "gpt-image-2.6-flare");
+    check_envelope(payload, model, allow_codex_label)?;
     let mut slots = BTreeMap::new();
     let mut rows = Vec::new();
-    for (idx, row) in payload["data"].as_array()?.iter().enumerate() {
-        check_envelope(row, model)?;
-        let content = product(row)?;
-        let slot = output_slot(row, Some(idx), n)?;
+    let data = payload["data"].as_array().ok_or("invalid_data")?;
+    for (idx, row) in data.iter().enumerate() {
+        check_envelope(row, model, false)?;
+        let content = product(row).ok_or("invalid_product")?;
+        let slot = output_slot(row, Some(idx), n).ok_or("invalid_output_slot")?;
         if let Some(prev) = slots.insert(slot, content) {
             if prev != content {
-                return None;
+                return Err("conflicting_output_slot");
             }
             continue;
         }
         rows.push(row.clone());
         if rows.len() > n as usize {
-            return None;
+            return Err("too_many_images");
         }
     }
     if rows.is_empty() {
-        return None;
+        return Err("no_images");
     }
     payload["data"] = Value::Array(rows);
-    Some(())
+    Ok(())
 }
 
 #[derive(Default)]
@@ -190,7 +198,7 @@ impl ImageEvents {
             return None;
         }
         let v: Value = serde_json::from_str(&data).ok()?;
-        check_envelope(&v, model)?;
+        check_envelope(&v, model, false).ok()?;
         let kind = v["type"].as_str().or(name.as_deref()).unwrap_or_default();
         if name.as_deref().is_some_and(|s| s != "message" && s != kind) {
             return None;
@@ -366,6 +374,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn image_codex_backend_label_is_scoped_to_the_json_envelope() {
+        let label = "gpt-image-2-codex";
+        let model = "gpt-image-2.6-flare";
+        let row = json!({"url":"https://files.oaiusercontent.com/test.png"});
+        let mut payload = json!({"model": label, "data": [row]});
+        assert!(gateway_ir::resolve_image_model(label).is_none());
+        for other in ["gemini-3.1-flash-image", "gpt-image-2.6-sunburst"] {
+            assert_eq!(validate_json(&mut payload, other, 1), Err("model_mismatch"));
+        }
+        payload["data"][0]["model"] = json!(label);
+        assert_eq!(validate_json(&mut payload, model, 1), Err("model_mismatch"));
+        payload["data"] = json!([row, row]);
+        assert_eq!(
+            validate_json(&mut payload, model, 1),
+            Err("too_many_images")
+        );
+        payload["data"] = json!([{"b64_json":""}]);
+        assert_eq!(
+            validate_json(&mut payload, model, 1),
+            Err("invalid_product")
+        );
+    }
+
+    #[test]
     fn image_delivery_split_unicode_duplicate_preview_and_failures() {
         let mut decoder = Utf8SseFrameDecoder::new(8192);
         let model = "gpt-image-2.6-flare";
@@ -392,7 +424,7 @@ mod tests {
             json!({"url":"http://untrusted.test/"}),
             json!({"type":"preview","url":"https://files.oaiusercontent.com/x"}),
         ] {
-            assert!(validate_json(&mut json!({"data":[entry]}), model, 1).is_none());
+            assert!(validate_json(&mut json!({"data":[entry]}), model, 1).is_err());
         }
     }
 }
