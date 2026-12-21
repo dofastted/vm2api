@@ -345,6 +345,11 @@ fn invalid_thinking_signature_400_detector_matches_anthropic_error() {
     billing_crag_and_audit::invalid_thinking_signature_400_detector_matches_anthropic_error();
 }
 
+#[tokio::test]
+async fn gemini_client_terms_rejections_stop_the_account_without_a_ban() {
+    gemini_policy_and_tools::gemini_client_terms_rejections_stop_the_account_without_a_ban().await;
+}
+
 #[test]
 fn http_200_sse_gemini_verification_required_sets_auth_dead_and_locks_node() {
     gemini_policy_and_tools::http_200_sse_gemini_verification_required_sets_auth_dead_and_locks_node();

@@ -341,6 +341,8 @@ impl PendingAttemptFailure {
                 || class.upstream_reason.as_deref() == Some("UNSUPPORTED_REGION")
             {
                 Some(CompactString::const_new("location_unsupported"))
+            } else if class.reason == "gemini_client_unsupported" {
+                Some(CompactString::const_new("client_unsupported"))
             } else if class.error_class == ErrorClass::PermanentBan {
                 Some(CompactString::const_new("permanent_ban"))
             } else {
@@ -1395,6 +1397,8 @@ fn enrich_gemini_diagnostic_error_response(
         "gemini_account_verification_required"
     } else if pending.auth_dead_reason.as_deref() == Some("location_unsupported") {
         "gemini_location_unsupported"
+    } else if pending.auth_dead_reason.as_deref() == Some("client_unsupported") {
+        "gemini_client_unsupported"
     } else if pending.auth_dead_reason.as_deref() == Some("permanent_ban") {
         "gemini_account_suspended"
     } else if !pending.canonical.code.is_empty() {

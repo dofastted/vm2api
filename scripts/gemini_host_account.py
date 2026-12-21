@@ -2113,7 +2113,9 @@ def refresh_profile_oauth_token(
     }
 
 
-def probe_oauth(proxy_url, profile, *, oauth_clients=None, platform=None):
+def probe_oauth(
+    proxy_url, profile, *, oauth_clients=None, platform=None, stage=None, known_project=None
+):
     token = read_token(profile)
     if token is None:
         return checked(
@@ -2146,7 +2148,8 @@ def probe_oauth(proxy_url, profile, *, oauth_clients=None, platform=None):
                 if at_expired or refresh_res.get("state") == "reauth_required":
                     return _refresh_error_account(refresh_res)
                 pre_refresh_error = refresh_res
-    result = probe_oauth_token(proxy_url, token, platform=platform)
+    probe_kwargs = {"platform": platform, "stage": stage, "known_project": known_project}
+    result = probe_oauth_token(proxy_url, token, **probe_kwargs)
     if result.get("state") == "reauth_required" and not refreshed_already:
         if pre_refresh_error is not None:
             return _refresh_error_account(pre_refresh_error)
@@ -2165,7 +2168,7 @@ def probe_oauth(proxy_url, profile, *, oauth_clients=None, platform=None):
             if res_token is not None:
                 if did_refresh:
                     token_refreshed = True
-                result = probe_oauth_token(proxy_url, res_token, platform=platform)
+                result = probe_oauth_token(proxy_url, res_token, **probe_kwargs)
             elif isinstance(refresh_res, dict):
                 return _refresh_error_account(refresh_res)
     if token_refreshed and isinstance(result, dict):
@@ -2590,6 +2593,37 @@ _ONBOARD_OPERATION_NAME = re.compile(r"operations/[A-Za-z0-9_-][A-Za-z0-9_.~:=-]
 _ONBOARD_RPC_STATUS = {4: 504, 7: 403, 8: 429, 14: 503, 16: 401}
 
 
+_EXPLICIT_ACCOUNT_REASONS = _BLOCKING_INELIGIBLE_REASONS | {"ACCOUNT_SUSPENDED"}
+
+
+def _client_terms_fallback(token, stage, data):
+    """Whether a GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT answer may still go on to onboardUser.
+
+    Only the init step of an explicit consumer login (the AGY 1.6 token shape) gets this one
+    try; Google's answer to onboardUser and the smoke turn then decide. Periodic reads, imports,
+    GCP and legacy tokens without auth_method keep the eligibility error, and so does an answer
+    that also carries an explicit account reason (suspension, violation, region, verification).
+    """
+    if (
+        stage != "init"
+        or token.get("auth_method") not in ("consumer", "personal_consumer")
+        or token.get("is_gcp_tos") is True
+        or not isinstance(data, dict)
+    ):
+        return False
+    reasons = set()
+    entries = data.get("ineligibleTiers")
+    for entry in entries if isinstance(entries, list) else ():
+        if isinstance(entry, dict):
+            reasons.add(entry.get("reasonCode"))
+    err = data.get("error") if isinstance(data.get("error"), dict) else {}
+    details = err.get("details")
+    for item in details if isinstance(details, list) else ():
+        if isinstance(item, dict) and isinstance(item.get("reason"), str):
+            reasons.add(item["reason"].strip().upper())
+    return not reasons & _EXPLICIT_ACCOUNT_REASONS
+
+
 def _with_precheck(message, precheck_reasons):
     if not precheck_reasons:
         return message
@@ -2626,7 +2660,12 @@ def _onboard_user(proxy_url, base, headers, body):
     return status, operation
 
 
-def probe_oauth_token(proxy_url, token, *, imported=False, platform=None):
+def probe_oauth_token(
+    proxy_url, token, *, imported=False, platform=None, stage=None, known_project=None
+):
+    """stage="init" is the onboarding init step (first activation or explicit recovery). Every
+    other read only activates an account that has no project bound yet; known_project is the
+    host's current binding."""
     credential = token.get("token")
     if not isinstance(credential, dict):
         return checked("error")
@@ -2649,8 +2688,12 @@ def probe_oauth_token(proxy_url, token, *, imported=False, platform=None):
     unified_consumer = unified_file or (
         consumer and token.get("auth_method") in ("consumer", "personal_consumer")
     )
-    # Signals that only describe eligibility. They never end init on their own: onboardUser
-    # and the smoke turn are the real requests that decide.
+    # An account the host already bound is never re-activated by a later read: a partial answer
+    # must not reallocate its project or rewrite its plan. Only init may allocate again.
+    bound_project = project_id_of(known_project)
+    may_onboard = stage == "init" or not bound_project
+    # Client-terms signals that init went past (see _client_terms_fallback). Logged by the
+    # host, never stored as an eligibility.
     precheck_reasons = []
     if unified_consumer:
         # AGY 1.6.0 uses only ideType for post-login consumer eligibility checks.
@@ -2681,13 +2724,14 @@ def probe_oauth_token(proxy_url, token, *, imported=False, platform=None):
         )
         user_status, user_data = user.result()
         assist_status, assist_data = assist.result()
-    if assist_status in (400, 403) and (
-        classify_http_error(assist_status, assist_data).get("upstream_reason") == _UNSUPPORTED_GOOGLE_TOS
-    ):
-        # An eligibility answer, not a credential failure: continue as if Google had listed no
-        # tier, so a consumer still goes through onboardUser like AGY does.
-        precheck_reasons.append(f"loadCodeAssist HTTP {assist_status} {_UNSUPPORTED_GOOGLE_TOS}")
-        assist_status, assist_data = 200, {}
+    if assist_status in (400, 403):
+        failure = classify_http_error(assist_status, assist_data)
+        if failure.get("upstream_reason") == _UNSUPPORTED_GOOGLE_TOS:
+            if not _client_terms_fallback(token, stage, assist_data):
+                return checked("error", **failure)
+            # Init only: continue as if Google had listed no tier, so onboardUser answers.
+            precheck_reasons.append(f"loadCodeAssist HTTP {assist_status} {_UNSUPPORTED_GOOGLE_TOS}")
+            assist_status, assist_data = 200, {}
     client_unsupported = (
         assist_status == 200
         and not unified_consumer
@@ -2794,8 +2838,14 @@ def probe_oauth_token(proxy_url, token, *, imported=False, platform=None):
     onboard_tier = None
     if assist_status == 200:
         if consumer and _consumer_tos_rejected(assist_data):
+            if not _client_terms_fallback(token, stage, assist_data):
+                return checked("error", **_GOOGLE_TOS_ERROR)
             precheck_reasons.append(f"loadCodeAssist ineligibleTiers {_UNSUPPORTED_GOOGLE_TOS}")
-        onboard_tier = select_onboard_tier(assist_data, unified_consumer=unified_consumer)
+        onboard_tier = (
+            select_onboard_tier(assist_data, unified_consumer=unified_consumer)
+            if may_onboard
+            else None
+        )
         if onboard_tier:
             onboard_body = {"tierId": onboard_tier, "metadata": metadata["metadata"]}
             existing_project = project_id_of(
@@ -2816,17 +2866,60 @@ def probe_oauth_token(proxy_url, token, *, imported=False, platform=None):
                     onboard_project = project_id_of(
                         onboard_data.get("cloudaicompanionProject")
                     )
-                onboard_status, onboard_data = get_json(
+                # The recheck describes eligibility; onboardUser already answered the activation.
+                recheck_status, recheck_data = get_json(
                     proxy_url,
                     assist_base + "loadCodeAssist",
                     code_assist_headers,
                     metadata,
                     timeout=10,
                 )
-            if onboard_status == 200:
-                assist_data = onboard_data
-                if consumer and _consumer_tos_rejected(assist_data):
-                    precheck_reasons.append(f"复查 loadCodeAssist ineligibleTiers {_UNSUPPORTED_GOOGLE_TOS}")
+                recheck_terms = (
+                    consumer and _consumer_tos_rejected(recheck_data)
+                    if recheck_status == 200
+                    else recheck_status in (400, 403)
+                    and classify_http_error(recheck_status, recheck_data).get("upstream_reason")
+                    == _UNSUPPORTED_GOOGLE_TOS
+                )
+                if recheck_terms and not (
+                    consumer
+                    and (onboard_project or _client_terms_fallback(token, stage, recheck_data))
+                ):
+                    return checked(
+                        "error",
+                        **{
+                            **_GOOGLE_TOS_ERROR,
+                            "error_message": f"初始化复查 loadCodeAssist：{_GOOGLE_TOS_ERROR['error_message']}",
+                        },
+                        **({"email": text(user_data.get("email"), 254)} if text(user_data.get("email"), 254) else {}),
+                    )
+                if recheck_terms:
+                    # Kept with the allocated project (or reported as missing below).
+                    precheck_reasons.append(
+                        f"复查 loadCodeAssist HTTP {recheck_status} {_UNSUPPORTED_GOOGLE_TOS}"
+                    )
+                if recheck_status == 200:
+                    if isinstance(assist_data.get("paidTier"), dict) and not recheck_data.get("paidTier"):
+                        # A recheck without paidTier does not downgrade the subscription.
+                        recheck_data = {**recheck_data, "paidTier": assist_data["paidTier"]}
+                    assist_data = recheck_data
+                elif recheck_status == 429:
+                    onboard_rate_limited = (recheck_status, recheck_data)
+                elif not recheck_terms:
+                    err_info = classify_http_error(recheck_status, recheck_data)
+                    err_info["error_message"] = _with_precheck(
+                        f"初始化复查 loadCodeAssist 失败：{err_info['error_message']}",
+                        precheck_reasons,
+                    )
+                    reauth = recheck_status == 401 or (
+                        imported and recheck_status == 403 and err_info["error_code"] != "gemini_proxy_error"
+                    )
+                    user_email = text(user_data.get("email"), 254)
+                    return checked(
+                        "reauth_required" if reauth else "error",
+                        **err_info,
+                        **({"email": user_email} if user_email else {}),
+                    )
             elif onboard_status == 429:
                 onboard_rate_limited = (onboard_status, onboard_data)
             else:
@@ -2851,6 +2944,11 @@ def probe_oauth_token(proxy_url, token, *, imported=False, platform=None):
                     **({"email": user_email} if user_email else {}),
                 )
     project = project_id_of(assist_data.get("cloudaicompanionProject")) or onboard_project
+    binding_unconfirmed = False
+    if not may_onboard and assist_status == 200 and project != bound_project:
+        # Missing or different project on a later read: keep the binding, flag it for review.
+        project = bound_project
+        binding_unconfirmed = True
     # Unified consumer activation allocates its own project. An import hint cannot
     # prove that an empty allocation succeeded.
     if not project and not (unified_consumer and onboard_tier):
@@ -3099,6 +3197,8 @@ def probe_oauth_token(proxy_url, token, *, imported=False, platform=None):
                 account["validation_url"] = err_info["validation_url"]
             if err_info.get("appeal_url") and not account.get("appeal_url"):
                 account["appeal_url"] = err_info["appeal_url"]
+    if binding_unconfirmed:
+        account["binding_unconfirmed"] = True
     if precheck_reasons:
         # Diagnostic only; the host logs and drops it, never stores it as an eligibility.
         account["precheck_signals"] = precheck_reasons
@@ -3346,6 +3446,8 @@ if __name__ == "__main__":
             sys.argv[2],
             oauth_clients=request.get("oauth_clients"),
             platform=request.get("platform"),
+            stage=request.get("stage"),
+            known_project=request.get("project_id"),
         )
     elif sys.argv[1] == "oauth-token-refresh":
         raw_skew = request.get("skew_seconds", DEFAULT_TOKEN_REFRESH_SKEW_SECONDS)
@@ -3413,6 +3515,7 @@ if __name__ == "__main__":
             {"token": request["oauth_token"]},
             imported=True,
             platform=request.get("platform"),
+            known_project=request.get("project_id"),
         )
     elif sys.argv[1] == "oauth_refresh_import":
         result = probe_oauth_refresh_import(

@@ -418,10 +418,20 @@ def run_unified_init(
     real_read = host_mod.read_account
 
     def read(uid, proxy, method, *, profile, **kwargs):
-        # The real host reader (field filter + journal record) around the in-process probe.
+        # The real host reader (payload, journal record) around the in-process probe.
         assert method == "oauth"
-        out = json.dumps(account_mod.probe_oauth(proxy, profile)).encode()
-        with patch.object(host_mod.subprocess, "run", return_value=SimpleNamespace(stdout=out)):
+
+        def run(cmd, *, input, **_):
+            request = json.loads(input)
+            out = account_mod.probe_oauth(
+                request["proxy_url"],
+                profile,
+                stage=request.get("stage"),
+                known_project=request.get("project_id"),
+            )
+            return SimpleNamespace(stdout=json.dumps(out).encode())
+
+        with patch.object(host_mod.subprocess, "run", side_effect=run):
             return real_read(uid, proxy, method, profile=profile, **kwargs)
 
     with (
@@ -549,6 +559,67 @@ def test_legacy_file_consumer_token_uses_cli_identity_for_eligibility_only():
             assert body["metadata"] == {"ideType": "ANTIGRAVITY"}
         else:
             assert ua.startswith("User-Agent: antigravity/hub/"), url
+
+
+def test_onboard_result_and_recheck_are_judged_apart():
+    """onboardUser decides activation; a client-terms recheck keeps its project."""
+    reason = "GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT"
+    activated = {"done": True, "response": {"cloudaicompanionProject": {"id": "proj-new"}}}
+    legacy = {"profile_fields": {}, "token_name": account_mod.TOKEN_NAME}
+    for status in (400, 403):
+        terms = (status, {"error": {"message": "Terms of service", "details": [{"reason": reason}]}})
+        init, calls = run_unified_init(terms, onboard=activated, reload=terms, **legacy)
+        assert init["status"] == "completed" and init["project_id"] == "proj-new", init
+        assert [u.rsplit(":", 1)[1] for u, _, _ in calls[:3]] == [
+            "loadCodeAssist", "onboardUser", "loadCodeAssist",
+        ]
+        assert any(u.endswith(":fetchAvailableModels") for u, _, _ in calls)
+    terms = (403, {"error": {"message": "Terms of service", "details": [{"reason": reason}]}})
+    # onboardUser refused outright: its own error, with the step named.
+    init, _ = run_unified_init(terms, onboard=terms, **legacy)
+    assert init["error_code"] == "gemini_client_unsupported"
+    assert "onboardUser(tierId=free-tier)" in init["error_message"]
+    # Done without a project, then the same signal: still missing, not a client error.
+    init, _ = run_unified_init(terms, onboard={"done": True}, reload=terms, **legacy)
+    assert init["error_code"] == "gemini_onboarding_project_missing"
+    # An explicit account reason on the recheck is reported as such.
+    violation = {"ineligibleTiers": [{"tierId": "free-tier", "reasonCode": "TOS_VIOLATION"}]}
+    init, _ = run_unified_init(terms, onboard={"done": True}, reload=violation, **legacy)
+    assert init["error_code"] == "gemini_account_ineligible"
+    # The recheck keeps the plan when it leaves out paidTier.
+    pro = {"id": "g1-pro-tier", "name": "Google AI Pro"}
+    init, _ = run_unified_init(
+        {"paidTier": pro}, onboard=activated, reload={"currentTier": {"id": "free-tier"}}, **legacy
+    )
+    assert init["status"] == "completed" and init["plan_id"] == "g1-pro-tier"
+
+
+def test_client_terms_fallback_is_consumer_init_only():
+    """GCP, tokens without auth_method, explicit account reasons and imports keep the error."""
+    reason = "GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT"
+    terms = (403, {"error": {"message": "Terms of service", "details": [{"reason": reason}]}})
+    listed = {"ineligibleTiers": [{"tierId": "free-tier", "reasonCode": reason}]}
+    gcp = {"auth_method": "gcp", "is_gcp_tos": True, "project_id": "old-proj"}
+    bare = {"auth_method": None, "project_id": "old-proj"}
+    for load, fields in ((terms, gcp), (terms, bare), (listed, bare)):
+        init, calls = run_unified_init(load, profile_fields=fields, token_name=account_mod.TOKEN_NAME)
+        assert init["status"] == "failed" and init["error_code"] == "gemini_client_unsupported", fields
+        assert not any(u.endswith(":onboardUser") for u, _, _ in calls)
+    mixed = (403, {"error": {"details": [{"reason": reason}, {"reason": "ACCOUNT_SUSPENDED"}]}})
+    init, calls = run_unified_init(mixed, profile_fields={}, token_name=account_mod.TOKEN_NAME)
+    assert init["status"] == "failed" and not any(u.endswith(":onboardUser") for u, _, _ in calls)
+
+    def google(proxy, url, header=None, body=None, **kwargs):
+        if url == account_mod.GOOGLE_USERINFO:
+            return 200, {"email": "imported@example.test"}
+        assert url.endswith(":loadCodeAssist"), url
+        return terms
+
+    token = {"access_token": ACCESS, "expiry": "2099-01-01T00:00:00Z", "auth_method": "consumer"}
+    with patch.object(account_mod, "get_json", side_effect=google):
+        for imported in (True, False):
+            res = account_mod.probe_oauth_token(PROXY, {"token": token, **token}, imported=imported)
+            assert res["error_code"] == "gemini_client_unsupported"
 
 
 def test_unified_empty_project_rechecks_before_failing():
@@ -1177,6 +1248,80 @@ def test_periodic_refresh_keeps_inventory_live_and_discards_stale_results():
             assert not host.request("maintenance-status", {})["busy"]
 
 
+def test_periodic_read_keeps_bound_project_and_plan():
+    """A periodic read never re-activates a bound account or rewrites its project and plan."""
+    pro = {"id": "g1-pro-tier", "name": "Google AI Pro"}
+    activated = {"done": True, "response": {"cloudaicompanionProject": {"id": "proj-new"}}}
+    for first in (
+        {"paidTier": pro},  # incomplete: no project, no currentTier
+        {"paidTier": pro, "currentTier": {"id": "free-tier"}, "cloudaicompanionProject": "proj-other"},
+        {"currentTier": {"id": "free-tier"}},  # no paidTier, no project
+    ):
+        calls = []
+
+        def google(proxy, url, header=None, body=None, **kwargs):
+            if url == account_mod.GOOGLE_USERINFO:
+                return 200, {"email": "pro@example.test"}
+            calls.append(url.rsplit(":", 1)[-1])
+            if url.endswith(":loadCodeAssist"):
+                return 200, first
+            if url.endswith(":onboardUser"):
+                return 200, activated
+            if url.endswith(":fetchAvailableModels"):
+                assert body == {"project": "proj-old"}
+                return 200, {"models": {"gemini-3-pro": {}}}
+            if url.endswith(":retrieveUserQuotaSummary"):
+                return 200, {"groups": []}
+            raise AssertionError(url)
+
+        def read(uid, proxy, method, *, profile, **kwargs):
+            def run(cmd, *, input, **_):
+                request = json.loads(input)
+                assert "stage" not in request
+                out = account_mod.probe_oauth(
+                    request["proxy_url"], profile, known_project=request.get("project_id")
+                )
+                return SimpleNamespace(stdout=json.dumps(out).encode())
+
+            with patch.object(host_mod.subprocess, "run", side_effect=run):
+                return real_read(uid, proxy, method, profile=profile, **kwargs)
+
+        real_read = host_mod.read_account
+        with (
+            tempfile.TemporaryDirectory(prefix="gemini-periodic-") as tmp,
+            patch.object(host_mod, "check_root_owned"),
+            patch.object(host_mod, "read_account", side_effect=read),
+            patch.object(account_mod, "get_json", side_effect=google),
+        ):
+            directory = Path(tmp)
+            account = {"state": "ok", "project_id": "proj-old", "plan": "Google AI Pro", "plan_id": "g1-pro-tier"}
+            host = make_host(directory, {ENV_ID: env_record(ENV_ID, 0, account=account)})
+            try:
+                cli = directory / ENV_ID / PROFILE_A / account_mod.TOKEN_DIR
+                cli.mkdir(parents=True)
+                credential = cli / account_mod.TOKEN_NAME
+                credential.write_text(json.dumps({
+                    "auth_method": "consumer",
+                    "project_id": "proj-old",
+                    "token": {"access_token": ACCESS, "expiry": "2099-01-01T00:00:00Z"},
+                }))
+                credential.chmod(0o600)
+                with (
+                    patch.object(host, "env_uid", return_value=os.geteuid()),
+                    patch.object(host, "_profile_token_state", return_value=(False, False)),
+                ):
+                    for _ in range(2):
+                        host.refresh_account(
+                            host.environments[ENV_ID], PROXY, periodic=True, auto_pull_models=False
+                        )
+                saved = json.loads((directory / "environments.json").read_text())[ENV_ID]["account"]
+            finally:
+                host.close()
+        assert "onboardUser" not in calls, calls
+        assert saved["state"] == "ok" and saved["project_id"] == "proj-old", saved
+        assert saved["plan_id"] == "g1-pro-tier" and saved["binding_unconfirmed"] is True
+
+
 def test_periodic_model_pull_rechecks_binding_before_token_and_catalog_writes():
     entered, release = threading.Event(), threading.Event()
 
@@ -1215,6 +1360,7 @@ def test_periodic_model_pull_rechecks_binding_before_token_and_catalog_writes():
 if __name__ == "__main__":
     test_periodic_refresh_keeps_inventory_live_and_discards_stale_results()
     test_periodic_model_pull_rechecks_binding_before_token_and_catalog_writes()
+    test_periodic_read_keeps_bound_project_and_plan()
     test_admission_during_environment_save()
     test_admission_during_slow_cleanup()
     test_live_gate_contract_and_attempt_exclusion()
@@ -1226,6 +1372,8 @@ if __name__ == "__main__":
     test_unified_pro_polls_for_project_with_cli_metadata()
     test_tos_precheck_signal_does_not_end_init_before_onboarding()
     test_legacy_file_consumer_token_uses_cli_identity_for_eligibility_only()
+    test_onboard_result_and_recheck_are_judged_apart()
+    test_client_terms_fallback_is_consumer_init_only()
     test_unified_empty_project_rechecks_before_failing()
     test_unified_operation_failure_is_terminal()
     test_seat_unavailable_and_empty_models_fail_without_touching_credential()

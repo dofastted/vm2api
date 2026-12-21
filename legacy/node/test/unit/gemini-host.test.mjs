@@ -3929,6 +3929,20 @@ test('slot_busy (gemini_operation_busy) emits short retry_after_sec to prevent 3
   assert.equal(explicitReport.retry_after_sec, 7)
 })
 
+test('GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT is a client rejection, never a TOS ban', async () => {
+  const { classifyUpstream403 } = await import('../../src/lib/gemini/direct-client.mjs')
+  const { isConfirmedPermanentBan403 } = await import('../../src/lib/gemini/error-policy.mjs')
+  const message = 'Terms of service are not supported by this client'
+  const reason = 'GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT'
+  const cls = classifyUpstream403({ error: { code: 403, message, details: [{ reason }] } }, message)
+  assert.equal(cls.code, 'gemini_client_unsupported')
+  assert.equal(cls.reason, reason)
+  assert.equal(isConfirmedPermanentBan403({ upstreamReason: reason, message }, 'gemini_client_unsupported'), false)
+  const tos = classifyUpstream403({ error: { code: 403, message, details: [{ reason: 'TOS_VIOLATION' }] } }, message)
+  assert.equal(tos.code, 'gemini_account_ineligible')
+  assert.equal(isConfirmedPermanentBan403({ upstreamReason: 'TOS_VIOLATION', message }, tos.code), true)
+})
+
 test('Gemini host connect retry schedule defaults to the restart window and is overridable by env', async () => {
   assert.deepEqual(hostConnectRetryDelaysMs({}), DEFAULT_HOST_CONNECT_RETRY_DELAYS_MS)
   assert.deepEqual(
