@@ -630,6 +630,13 @@ impl PlatformPreSanitizer for NativeRedactor {
                     draft.outbound_caller_cwd = gateway_ir::validate_caller_cwd(&masked_cwd);
                 }
             }
+            if let Some(ref mem) = draft.outbound_client_memory_dir {
+                if let Cow::Owned(masked_mem) =
+                    self.mask_plain_slice(mem, &mut working_id_map, &mut counter)
+                {
+                    draft.outbound_client_memory_dir = gateway_ir::validate_caller_cwd(&masked_mem);
+                }
+            }
         }
 
         draft.id_map = working_id_map;

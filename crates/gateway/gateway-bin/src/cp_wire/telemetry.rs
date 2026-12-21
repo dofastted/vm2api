@@ -796,6 +796,37 @@ mod health_probe_update_tests {
         check(false);
     }
 
+    /// vm2api#4806: `caller_paths_verbatim_v1` switches the gateway from cross-OS cwd mapping to
+    /// verbatim forwarding, which an old worker would mis-handle. It therefore counts only when the
+    /// running worker itself reports it: never from the installed manifest (install ahead of the
+    /// worker, #4718), and a later report without it withdraws it.
+    #[test]
+    fn crag_caller_paths_verbatim_requires_live_worker_report() {
+        let engine = crag_engine();
+        let vm = gateway_store::VmRuntimeRecord {
+            dataplane: "crag".into(),
+            kernel_capabilities: vec![gateway_store::CAP_CALLER_PATHS_VERBATIM_V1.into()],
+            ..Default::default()
+        };
+        let probe = |caps: Value| {
+            let health = json!({"ok": true, "capabilities": caps});
+            apply_probe_answer(
+                &engine,
+                health_probe_update("claude_vm:vm1", DataPath::Direct, &health),
+            );
+        };
+        // Installed but never reported by the worker: old/unknown.
+        assert!(!vm.supports_caller_paths_verbatim_with_runtime(&live_caps(&engine)));
+        assert!(!vm.supports_caller_paths_verbatim_with_runtime(&Default::default()));
+        probe(json!(["request_cache_ttl"]));
+        assert!(!vm.supports_caller_paths_verbatim_with_runtime(&live_caps(&engine)));
+        probe(json!([gateway_store::CAP_CALLER_PATHS_VERBATIM_V1]));
+        assert!(vm.supports_caller_paths_verbatim_with_runtime(&live_caps(&engine)));
+        // Rolled back to an old worker: withdrawn by its next report.
+        probe(json!(["request_cache_ttl"]));
+        assert!(!vm.supports_caller_paths_verbatim_with_runtime(&live_caps(&engine)));
+    }
+
     /// dofastted/vm2api#4560: CRAG 6.0.33 / 6.0.34 ship a `manifest.json` without `caller_cwd*`,
     /// while their `/internal/health` already advertises `caller_cwd_env_passthrough_v1`. The
     /// probe answer must reach the scheduler's live capabilities right away, merged with (never

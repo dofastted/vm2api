@@ -108,9 +108,15 @@ pub(crate) fn is_concurrency_pinned(policy: Js<'_>) -> bool {
 pub const CAP_REQUEST_CACHE_TTL_NONE: &str = "request_cache_ttl_none";
 /// CRAG aligns `# Memory` to `caller_cwd` instead of the legacy slot `effective_work_root`.
 pub const CAP_CALLER_CWD_MEMORY_ALIGN_V1: &str = "caller_cwd_memory_align_v1";
+/// CRAG (vm2api#4806) shows the caller cwd exactly as forwarded on every OS pairing, never
+/// re-roots it under the slot work root, and takes `# Memory` from a forwarded client memory dir.
+pub const CAP_CALLER_PATHS_VERBATIM_V1: &str = "caller_paths_verbatim_v1";
 /// Capabilities for which the current worker can withdraw an installed feature.
-pub const CRAG_WORKER_CAPS: [&str; 2] =
-    [CAP_REQUEST_CACHE_TTL_NONE, CAP_CALLER_CWD_MEMORY_ALIGN_V1];
+pub const CRAG_WORKER_CAPS: [&str; 3] = [
+    CAP_REQUEST_CACHE_TTL_NONE,
+    CAP_CALLER_CWD_MEMORY_ALIGN_V1,
+    CAP_CALLER_PATHS_VERBATIM_V1,
+];
 
 fn cached_health<'a>(id: &str, ctx: &'a SlotCtx<'_>) -> Option<&'a Value> {
     if ctx.project_root.is_empty() {

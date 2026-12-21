@@ -1200,6 +1200,10 @@ pub struct AttemptDraft {
     /// True when `outbound_caller_cwd` was virtualized (either via explicit `ctx.virtual_cwd`
     /// or automatic cross-OS derivation `<effective_work_root>/<project_slug>`).
     pub caller_cwd_virtualized: bool,
+    /// Client `# Memory` directory forwarded verbatim to a CRAG worker that reports
+    /// `caller_paths_verbatim_v1` (vm2api#4806), which writes `# Memory` from it instead of a
+    /// slot-derived path, so no reverse alias is needed. `None` for every other target.
+    pub outbound_client_memory_dir: Option<String>,
     pub id_map: AttemptIdMap,
     /// Operator positions in the current directives. Read their text only after prefix
     /// replay and redaction. Internal provenance, never part of a wire payload.
@@ -1224,6 +1228,7 @@ impl AttemptDraft {
             outbound_caller_cwd: None,
             caller_cwd_resolved: false,
             caller_cwd_virtualized: false,
+            outbound_client_memory_dir: None,
             id_map: AttemptIdMap::new(),
             gateway_injected_system_indices: Vec::new(),
         }

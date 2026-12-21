@@ -2781,6 +2781,17 @@ pub(crate) fn vm_supports_caller_cwd_memory_align(
     }
 }
 
+/// vm2api#4806: only the running worker's own live health report counts (no install fallback).
+pub(crate) fn vm_supports_caller_paths_verbatim(
+    engine: &SchedulerEngine,
+    vm: &gateway_store::VmRuntimeRecord,
+) -> bool {
+    let snap = engine.config_snapshot();
+    snap.get_node_rt(vm.node_key.as_str()).is_some_and(|rt| {
+        vm.supports_caller_paths_verbatim_with_runtime(&rt.inner.lock().runtime_capabilities)
+    })
+}
+
 pub(super) fn resolve_target_channel(
     node_type: NodeType,
     inbound_proto: WireProtocol,
