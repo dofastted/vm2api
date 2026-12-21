@@ -40,7 +40,7 @@ pub const DEFAULT_PUBLISH_RETRY_DELAY: Duration = Duration::from_millis(200);
 pub const DEFAULT_PUBLISH_BUDGET: Duration = Duration::from_secs(12);
 /// Safety headroom kept inside `HOST_LOCK_TIMEOUT` so a waiter never hits `oauth_refresh_lock_busy`.
 pub const REFRESH_LOCK_SAFETY_MARGIN: Duration = Duration::from_secs(3);
-pub const CURRENT_OAUTH_CLI_VERSION: &str = "2.1.348";
+pub const CURRENT_OAUTH_CLI_VERSION: &str = "2.1.354";
 
 /// The operations the panel may ask the worker for (`OPS`). `session-code` is the slot-side browser stage and
 /// is never run from the control plane.
