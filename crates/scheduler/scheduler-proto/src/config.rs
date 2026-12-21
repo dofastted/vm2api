@@ -721,6 +721,9 @@ pub struct PoolConfig {
     /// Locked D2 default: SpillImmediately.
     #[serde(default)]
     pub session_overflow_policy: SessionOverflowPolicy,
+    /// Claude VM history admission. An absent override inherits routing.pool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reject_foreign_session: Option<CompactString>,
     /// Window (seconds) during which another conversation's session stick marks
     /// a node as occupied for unbound requests (`0` disables idle-first).
     #[serde(default = "default_unbound_idle_first_window_seconds")]
@@ -802,6 +805,7 @@ impl Default for PoolConfig {
             session_ttl_seconds: default_session_ttl_seconds(),
             session_busy_wait_ms: 0,
             session_overflow_policy: SessionOverflowPolicy::SpillImmediately,
+            reject_foreign_session: None,
             unbound_idle_first_window_seconds: default_unbound_idle_first_window_seconds(),
             system_prompt_mode: default_pool_prompt_mode(),
             system_prompt_preset: default_prompt_preset(),

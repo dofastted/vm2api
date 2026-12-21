@@ -61,6 +61,8 @@ export type MainPoolLiveSummary = {
   }>
 }
 
+export type ForeignSessionMode = 'off' | 'observe' | 'enforce'
+
 export type SessionOverflowPolicy =
   'spill_immediately' | 'wait_then_spill' | 'strict'
 
@@ -176,6 +178,7 @@ export type PoolBoundKeySummary = {
 }
 
 export type SchedulerPool = {
+  reject_foreign_session?: ForeignSessionMode | null
   id: string
   slug: string
   name: string

@@ -213,6 +213,7 @@ function RiskAuditCard({ row }: { row: UsageLogRow }) {
     'hard-regex',
     'distill-detect',
     'refusal-guard',
+    'foreign-session',
   ].includes(row.via || '')
   const riskBucket =
     typeof details.risk_bucket === 'string' ? details.risk_bucket : null
@@ -228,6 +229,7 @@ function RiskAuditCard({ row }: { row: UsageLogRow }) {
   const hasRisk =
     riskVia ||
     !!row.jevState ||
+    !!row.intercept?.foreign_session ||
     row.intercept?.kind === 'block' ||
     gateMiss ||
     !!riskBucket ||
@@ -268,6 +270,13 @@ function RiskAuditCard({ row }: { row: UsageLogRow }) {
           {row.finalState ? (
             <Badge variant='outline' className='font-mono text-[11px]'>
               终态 {row.finalState}
+            </Badge>
+          ) : null}
+          {row.intercept?.foreign_session ? (
+            <Badge variant='outline'>
+              {row.intercept.foreign_session === 'lookup_failed'
+                ? '会话查询失败 · 观察放行'
+                : '外来历史会话 · 观察放行'}
             </Badge>
           ) : null}
           {gateMiss ? (

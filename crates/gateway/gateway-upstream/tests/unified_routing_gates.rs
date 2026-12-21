@@ -1252,6 +1252,258 @@ mod pre_first_frame_failure_exits {
         srv_ban.abort();
     }
 
+    fn make_claude_node(id: &str, tier: u16) -> BackendNodeConfig {
+        BackendNodeConfig {
+            node_key: CompactString::from(format!("claude_vm:{id}")),
+            node_type: NodeType::ClaudeVm,
+            node_id: CompactString::from(id),
+            provider: Provider::Anthropic,
+            protocol: None,
+            owner_id: None,
+            plan_tier: None,
+            weight_tier_mode: WeightTierMode::Manual,
+            weight_tier: tier,
+            auto_weight_tier: None,
+            sub_weight: 10,
+            supported_models: vec![],
+            capacity: NodeCapacityConfig {
+                max_concurrency: 4,
+                ..Default::default()
+            },
+            enabled: true,
+            temp_unschedulable_until_ms: None,
+            temp_unschedulable_reason: None,
+            quota_override: None,
+            model_allowlist: vec![],
+            active_hours_window: None,
+            account_session_key: None,
+            has_spendable_credits: None,
+            codex_credits_expires_at_ms: None,
+            codex_credits_balance: None,
+        }
+    }
+    fn make_claude_member(id: &str, order: i32) -> PoolMemberConfig {
+        PoolMemberConfig {
+            node_key: CompactString::from(format!("claude_vm:{id}")),
+            node_type: NodeType::ClaudeVm,
+            node_id: CompactString::from(id),
+            enabled: true,
+            member_role: MemberRole::Active,
+            weight_tier_override: None,
+            sub_weight_override: None,
+            prompt_mask_override: None,
+            member_order: order,
+        }
+    }
+
+    const CLAUDE_OK: &[u8] = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_ok\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-haiku-4-5-20251001\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"OK\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":1}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        )
+        .as_bytes();
+
+    #[tokio::test]
+    async fn foreign_session_rejects_before_dispatch_and_only_trusts_local_success() {
+        #[derive(Default)]
+        struct Trust(std::sync::Mutex<std::collections::HashSet<String>>);
+        #[async_trait]
+        impl AuthStore for Trust {
+            async fn authenticate_api_key(
+                &self,
+                _: &str,
+            ) -> Result<Option<ApiKeyAuthRecord>, StoreError> {
+                unreachable!()
+            }
+            async fn acquire_concurrency(
+                &self,
+                _: &str,
+                _: u32,
+            ) -> Result<ConcurrencyPermit, StoreError> {
+                unreachable!()
+            }
+            async fn record_billing_delta(&self, _: BillingDelta) -> Result<(), StoreError> {
+                Ok(())
+            }
+            async fn claude_session_known(
+                &self,
+                digest: &str,
+                days: i32,
+            ) -> Result<bool, StoreError> {
+                assert_eq!(days, 30);
+                Ok(self.0.lock().unwrap().contains(digest))
+            }
+            async fn confirm_claude_session(
+                &self,
+                digest: &str,
+                days: i32,
+            ) -> Result<(), StoreError> {
+                assert_eq!(days, 30);
+                self.0.lock().unwrap().insert(digest.to_owned());
+                Ok(())
+            }
+        }
+        let (addr, server) = spawn_static_upstream(
+            StatusCode::OK,
+            vec![("content-type", "text/event-stream")],
+            CLAUDE_OK,
+        )
+        .await;
+        let store = Arc::new(Trust::default());
+        let logs = Arc::new(RecordingLogSink::default());
+        let setup = |mode: &str, auth: Arc<dyn AuthStore>| {
+            let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+            engine.bootstrap(BootstrapRequest {
+                controller_epoch: "test-foreign".into(),
+                role: Role::Leader,
+                config_version: Some(1),
+                config_snapshot: ConfigSnapshot {
+                    config_version: 1,
+                    nodes: vec![make_claude_node("vm", 10)],
+                    pools: vec![PoolConfig {
+                        id: "__virtual_claude__".into(),
+                        reject_foreign_session: Some(mode.into()),
+                        members: vec![make_claude_member("vm", 1)],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            let fleet = Arc::new(TestFleet {
+                routing_raw: json!({"pool":{"reject_foreign_session":"off","foreign_session_retention_days":30}}),
+                vms: HashMap::from([(
+                    "vm".into(),
+                    Arc::new(VmRuntimeRecord {
+                        vm_id: "vm".into(),
+                        node_key: "claude_vm:vm".into(),
+                        account_id: Some("a".into()),
+                        schedulable: true,
+                        dataplane: "http_mock".into(),
+                        proxy_url: Some(format!("http://{addr}")),
+                        ..Default::default()
+                    }),
+                )]),
+            });
+            FailoverRunner::new(
+                engine,
+                auth,
+                fleet.clone(),
+                logs.clone(),
+                Arc::new(NoopPreDispatchGate),
+                Arc::new(CragUdsClient::new(
+                    PathBuf::from("/unused"),
+                    fleet,
+                    Arc::new(AllowAllLicense),
+                )),
+                Arc::new(ApiDirectClient::default()),
+            )
+        };
+        let request = |sid: Option<&str>, owner: &str, history: bool, stream: bool| {
+            let mut headers = HeaderMap::new();
+            if let Some(id) = sid {
+                headers.insert(
+                    "x-claude-code-session-id",
+                    HeaderValue::from_str(id).unwrap(),
+                );
+            }
+            let mut messages = vec![json!({"role":"user","content":"hello"})];
+            if history {
+                messages.extend([
+                    json!({"role":"assistant","content":"OK"}),
+                    json!({"role":"user","content":"next"}),
+                ]);
+            }
+            UnifiedRequestContext {
+                request_id: uuid::Uuid::new_v4().to_string().into(),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                method: "POST".into(),
+                path: "/v1/messages".into(),
+                headers,
+                raw_body: Bytes::from(
+                    json!({
+                        "model":"claude-haiku-4-5-20251001", "max_tokens":64,
+                        "stream":stream, "messages":messages
+                    })
+                    .to_string(),
+                ),
+                api_key: ApiKeyAuthRecord {
+                    id: if history { "k2" } else { "k1" }.into(),
+                    owner_id: Some(owner.into()),
+                    ..managed_all_key()
+                },
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            }
+        };
+        let sid = Some("11111111-2222-4333-8444-555555555555");
+        let unknown = || request(sid, "u", true, false);
+        let enforcing = setup("enforce", store.clone());
+        let UnifiedExecutionOutcome::Immediate(blocked) =
+            enforcing.execute_unified(unknown()).await.unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(blocked.status, 400);
+        assert_eq!(blocked.headers["x-should-retry"], "false");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&blocked.body).unwrap()["error"]["code"],
+            "foreign_session_rejected"
+        );
+        assert!(logs.attempts.lock().unwrap().is_empty());
+        assert_eq!(enforcing.engine().health().active_leases, 0);
+
+        let observe = setup("observe", store.clone());
+        assert!(
+            matches!(observe.execute_unified(unknown()).await.unwrap(), UnifiedExecutionOutcome::Immediate(r) if r.status == 200)
+        );
+        assert!(logs.usage.lock().unwrap().iter().any(|r| {
+            r.intercept
+                .as_deref()
+                .is_some_and(|i| i.contains("unknown_history"))
+        }));
+        assert!(store.0.lock().unwrap().is_empty());
+        assert!(
+            matches!(enforcing.execute_unified(unknown()).await.unwrap(), UnifiedExecutionOutcome::Immediate(r) if r.status == 400)
+        );
+        let unavailable = setup("enforce", Arc::new(NoopAuthStore));
+        assert!(
+            matches!(unavailable.execute_unified(unknown()).await.unwrap(), UnifiedExecutionOutcome::Immediate(r) if r.status == 503)
+        );
+
+        for (id, stream) in [(sid, true), (None, false)] {
+            match observe
+                .execute_unified(request(id, "u", false, stream))
+                .await
+                .unwrap()
+            {
+                UnifiedExecutionOutcome::Stream(mut s) if stream => {
+                    while s.body_rx.recv().await.is_some() {}
+                }
+                UnifiedExecutionOutcome::Immediate(r) if !stream => assert_eq!(r.status, 200),
+                other => panic!("{other:?}"),
+            }
+            assert!(
+                matches!(enforcing.execute_unified(request(id,"u",true,false)).await.unwrap(), UnifiedExecutionOutcome::Immediate(r) if r.status == 200)
+            );
+            assert!(
+                matches!(enforcing.execute_unified(request(id,"another",true,false)).await.unwrap(), UnifiedExecutionOutcome::Immediate(r) if r.status == 400)
+            );
+        }
+        assert_eq!(store.0.lock().unwrap().len(), 2);
+        server.abort();
+    }
+
     #[tokio::test]
     async fn pinned_diagnostic_request_returns_pinned_vm_error_without_failover_to_other_vm() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1322,22 +1574,6 @@ mod pre_first_frame_failure_exits {
         }
 
         let org_disabled_body: &'static [u8] = br#"{"type":"error","error":{"type":"invalid_request_error","message":"This organization has been disabled. An organization admin can appeal at https://console.anthropic.com/appeal (Reference: TS-01a2607f-8aaa-7103-8541-fae30178ec7a)"}}"#;
-        let ok_sse_body: &'static [u8] = concat!(
-            "event: message_start\n",
-            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_ok\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-haiku-4-5-20251001\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
-            "event: content_block_start\n",
-            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
-            "event: content_block_delta\n",
-            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"OK\"}}\n\n",
-            "event: content_block_stop\n",
-            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
-            "event: message_delta\n",
-            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":1}}\n\n",
-            "event: message_stop\n",
-            "data: {\"type\":\"message_stop\"}\n\n",
-        )
-        .as_bytes();
-
         let (bad_addr, bad_hits, srv_bad) = spawn_counting_upstream(
             StatusCode::BAD_REQUEST,
             vec![("content-type", "application/json")],
@@ -1347,49 +1583,9 @@ mod pre_first_frame_failure_exits {
         let (good_addr, good_hits, srv_good) = spawn_counting_upstream(
             StatusCode::OK,
             vec![("content-type", "text/event-stream")],
-            ok_sse_body,
+            CLAUDE_OK,
         )
         .await;
-
-        let make_claude_node = |id: &str, tier: u16| BackendNodeConfig {
-            node_key: CompactString::from(format!("claude_vm:{id}")),
-            node_type: NodeType::ClaudeVm,
-            node_id: CompactString::from(id),
-            provider: Provider::Anthropic,
-            protocol: None,
-            owner_id: None,
-            plan_tier: None,
-            weight_tier_mode: WeightTierMode::Manual,
-            weight_tier: tier,
-            auto_weight_tier: None,
-            sub_weight: 10,
-            supported_models: vec![],
-            capacity: NodeCapacityConfig {
-                max_concurrency: 4,
-                ..Default::default()
-            },
-            enabled: true,
-            temp_unschedulable_until_ms: None,
-            temp_unschedulable_reason: None,
-            quota_override: None,
-            model_allowlist: vec![],
-            active_hours_window: None,
-            account_session_key: None,
-            has_spendable_credits: None,
-            codex_credits_expires_at_ms: None,
-            codex_credits_balance: None,
-        };
-        let make_claude_member = |id: &str, order: i32| PoolMemberConfig {
-            node_key: CompactString::from(format!("claude_vm:{id}")),
-            node_type: NodeType::ClaudeVm,
-            node_id: CompactString::from(id),
-            enabled: true,
-            member_role: MemberRole::Active,
-            weight_tier_override: None,
-            sub_weight_override: None,
-            prompt_mask_override: None,
-            member_order: order,
-        };
 
         let build_env = || {
             let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));

@@ -434,6 +434,22 @@ describe('listSchedulerPools', () => {
     expect(updated.unbound_idle_first_window_seconds).toBe(180)
   })
 
+  it('preserves foreign-session overrides and restores inheritance with null', async () => {
+    for (const mode of ['off', 'observe', 'enforce', null]) {
+      next = (_path?: string, init?: RequestInit) => {
+        const patch = JSON.parse(String(init?.body))
+        expect(patch).toEqual({ reject_foreign_session: mode })
+        return {
+          pool: { id: 'p-claude', provider_scope: 'anthropic', ...patch },
+        }
+      }
+      const saved = await updateSchedulerPool('p-claude', {
+        reject_foreign_session: mode,
+      })
+      expect(saved.reject_foreign_session).toBe(mode)
+    }
+  })
+
   it('renders 跟随全局 on PoolsListPage for inherit pools while keeping explicit labels', () => {
     const qc = new QueryClient({
       defaultOptions: { queries: { retry: 0 } },

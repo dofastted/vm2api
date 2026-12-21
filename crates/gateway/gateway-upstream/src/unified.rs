@@ -26,6 +26,7 @@ mod billing_and_logging;
 mod codex_overload;
 mod dispatch;
 mod failure_and_retry;
+mod foreign_session;
 mod gemini_compact;
 mod lifecycle;
 mod non_stream_finalize;
@@ -456,6 +457,7 @@ impl FailoverRunner {
             machine_id,
             inbound_body_json_arc,
             caller_identity,
+            is_auxiliary_or_side_call,
             previous_metadata,
             has_raw_previous_id,
             effective_pre_session_id,
@@ -1199,6 +1201,92 @@ impl FailoverRunner {
                     }
                 }
             }
+            // Mixed pools and failovers may select an API endpoint or a VM.
+            // Check each real Claude VM before constructing its outbound payload.
+            let session_confirmation = if node.node_type == NodeType::ClaudeVm && !panel_diagnostics
+            {
+                use foreign_session::{Decision, Mode};
+                let mode = {
+                    let snap = self.engine().config_snapshot();
+                    let resolve = |id: &str| {
+                        Mode::resolve(
+                            &routing_snap.raw,
+                            snap.get_pool(id)
+                                .and_then(|p| p.reject_foreign_session.as_deref()),
+                        )
+                    };
+                    resolve(&origin_pool_id).max(resolve(&acquired.resolved_pool_id))
+                };
+                let check = foreign_session::Check {
+                    ctx: &ctx,
+                    facts: &facts,
+                    body: inbound_body_json,
+                    routing: &routing_snap.raw,
+                    caller: effective_client_session_id.as_deref(),
+                    parent: effective_parent_session_id
+                        .as_deref()
+                        .filter(|_| effective_session_id_source.as_deref() == Some("subagent")),
+                    is_auxiliary: is_auto_mode_classifier || is_auxiliary_or_side_call,
+                };
+                match check.evaluate(mode, self.auth_store().as_ref()).await {
+                    Decision::Allow(ticket) => ticket,
+                    Decision::Observe(reason) => {
+                        tracing::info!(request_id = %ctx.request_id, pool = %acquired.resolved_pool_id, reason, "Claude foreign session observed");
+                        let mut audit = attempt_intercept
+                            .as_deref()
+                            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                            .filter(Value::is_object)
+                            .unwrap_or_else(
+                                || serde_json::json!({"kind":"pass","by":"foreign_session"}),
+                            );
+                        audit["foreign_session"] = Value::from(reason);
+                        attempt_intercept = Some(audit.to_string());
+                        None
+                    }
+                    blocked => {
+                        if let Some((guard, _)) = active_lease.take() {
+                            guard.release_aborted(Some("foreign_session".into()));
+                        }
+                        let err = if matches!(blocked, Decision::Reject) {
+                            CanonicalStreamError {
+                                code: "foreign_session_rejected".into(),
+                                message: "当前会话包含未在本平台验证的历史消息，请使用 /clear 或新建会话后重试。".into(),
+                                status: 400, retryable: false, is_context_length_exceeded: false,
+                            }
+                        } else {
+                            CanonicalStreamError {
+                                code: "session_verification_unavailable".into(),
+                                message: "暂时无法验证会话，请稍后重试。".into(),
+                                status: 503,
+                                retryable: true,
+                                is_context_length_exceeded: false,
+                            }
+                        };
+                        let mut rendered = write_error_as(inbound_proto, &err);
+                        if !err.retryable {
+                            rendered = with_no_retry_header(rendered);
+                        }
+                        self.record_pre_dispatch_block_log(
+                            &ctx,
+                            &facts,
+                            log_cfg,
+                            effective_pre_session_id.as_deref(),
+                            effective_device_id.as_deref(),
+                            None,
+                            started_at,
+                            inbound_body_json,
+                            &err.code,
+                            &err.message,
+                            &rendered,
+                            Some(r#"{"kind":"block","by":"foreign_session"}"#),
+                            Some((&logged_vm_id, &account_id, total_hops as i32, None)),
+                        );
+                        return Ok(UnifiedExecutionOutcome::Immediate(rendered));
+                    }
+                }
+            } else {
+                None
+            };
             inflight_guard.update_phase(|m| {
                 m.phase = if attempt_idx > 1 {
                     CompactString::const_new("retrying")
@@ -3475,6 +3563,9 @@ impl FailoverRunner {
                                     hb.stop();
                                 }
                                 if let Some((guard, _)) = active_lease.take() {
+                                    if let Some(ticket) = &session_confirmation {
+                                        ticket.commit(self.auth_store().as_ref()).await;
+                                    }
                                     let _ = guard.commit();
                                     // A non-streaming attempt has no first token, and `started_at` is the
                                     // request clock (queue wait + earlier attempts + the whole response).
@@ -3666,6 +3757,9 @@ impl FailoverRunner {
                                 hb.stop();
                             }
                             if let Some((guard, _)) = active_lease.take() {
+                                if let Some(ticket) = &session_confirmation {
+                                    ticket.commit(self.auth_store().as_ref()).await;
+                                }
                                 let _ = guard.commit();
                                 // A non-streaming attempt has no first token, and `started_at` is the
                                 // request clock (queue wait + earlier attempts + the whole response).
@@ -4462,6 +4556,9 @@ impl FailoverRunner {
                                 .confirm_for_channel(ch, &mut commit, self.engine().now_ms(), None);
                         }
                         let (lease_guard, _) = active_lease.take().expect("active lease present");
+                        if let Some(ticket) = &session_confirmation {
+                            ticket.commit(self.auth_store().as_ref()).await;
+                        }
                         let _ = lease_guard.commit();
                         let raw_first_byte_ms = started_at.elapsed().as_millis() as i64;
                         let raw_hop_first_byte_ms = hop_started_at.elapsed().as_millis() as i64;
@@ -4908,6 +5005,9 @@ impl FailoverRunner {
                             .confirm_for_channel(ch, &mut commit, self.engine().now_ms(), None);
                     }
                     let (lease_guard, _) = active_lease.take().expect("active lease present");
+                    if let Some(ticket) = &session_confirmation {
+                        ticket.commit(self.auth_store().as_ref()).await;
+                    }
                     let _ = lease_guard.commit();
                     let generic_first_byte_ms = started_at.elapsed().as_millis() as i64;
                     inflight_guard.update_phase(|m| {
