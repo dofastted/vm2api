@@ -481,9 +481,9 @@ export function buildDirectEnvelope({
 }
 
 const UPSTREAM_403_REASON_TOKENS = [
-  'GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT',
   'TOS_VIOLATION',
   'ACCOUNT_SUSPENDED',
+  'GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT',
   'ACCOUNT_INELIGIBLE',
   'SUBSCRIPTION_REQUIRED',
   'INSUFFICIENT_TIER',
@@ -877,16 +877,25 @@ export function extractCragErrorFields(payload) {
   }
 }
 
+const GOOGLE_BAN_REASONS = ['ACCOUNT_SUSPENDED', 'GEMINI_ACCOUNT_SUSPENDED', 'TOS_VIOLATION']
+
 function payloadUpstreamReason(obj, extracted = null) {
   const info = extracted || extractCragErrorFields(obj)
-  const candidates = [info.upstreamReason, ...info.detailReasons, info.code]
-  for (const cand of candidates) {
-    if (typeof cand !== 'string') continue
-    const token = cand.trim()
-    if (!token) continue
-    const upper = token.toUpperCase()
-    if (UPSTREAM_403_REASON_TOKENS.includes(upper)) return upper
-  }
+  const nested =
+    obj?.error && typeof obj.error === 'object' && !Array.isArray(obj.error)
+      ? obj.error
+      : obj?.response?.error && typeof obj.response.error === 'object' && !Array.isArray(obj.response.error)
+        ? obj.response.error
+        : null
+  // Collect every structured reason first: an explicit ban code wins wherever it sits, so the
+  // client-terms signal can never mask it. Other reasons keep their first-seen order.
+  const reasons = [info.upstreamReason, nested?.reason, nested?.reasonCode, ...info.detailReasons, info.code]
+    .filter((cand) => typeof cand === 'string' && cand.trim())
+    .map((cand) => cand.trim().toUpperCase())
+  const ban = GOOGLE_BAN_REASONS.find((r) => reasons.includes(r))
+  if (ban) return ban
+  const known = reasons.find((r) => UPSTREAM_403_REASON_TOKENS.includes(r))
+  if (known) return known
   if (typeof info.upstreamReason === 'string' && info.upstreamReason.trim()) {
     return info.upstreamReason.trim().toUpperCase()
   }
