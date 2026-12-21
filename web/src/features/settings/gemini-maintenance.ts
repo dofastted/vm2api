@@ -318,9 +318,24 @@ export function buildGeminiHostUpgradeCommand(
     .trim()
     .replace(/^v/, '')
   if (/^\d{1,9}\.\d{1,9}\.\d{1,9}(?:-rc\.\d{1,9})?$/.test(cleanVer)) {
-    // prepare-gemini picks host components by ${dir}/VERSION, which an image-only upgrade
-    // leaves missing or stale; pin it to the running control plane first (#4773).
-    return `sudo curl -fsSL https://raw.githubusercontent.com/dofastted/vm2api/v${cleanVer}/deploy/install.sh -o ${dir}/deploy/install.sh.new && sudo mv -f ${dir}/deploy/install.sh.new ${dir}/deploy/install.sh && echo ${cleanVer} | sudo tee ${dir}/VERSION >/dev/null && sudo bash ${dir}/deploy/install.sh prepare-gemini --dir ${dir}`
+    // Source installs copy local scripts and may have fetched the release without tags.
+    // Only image installs can safely pin a stale or missing VERSION before prepare-gemini.
+    return `sudo bash -c 'set -e
+cd ${dir}
+if [[ -e .git || -L .git ]]; then
+  if ! version=$(git show HEAD:VERSION) || [[ "\${version#v}" != "${cleanVer}" ]] ||
+     ! git diff --quiet HEAD -- VERSION deploy/install.sh deploy/payload.json "deploy/gemini*" \\
+       "scripts/*gemini*" scripts/fetch-artifact-grant.mjs "legacy/scripts/*gemini*" \\
+       legacy/node/src/lib/gemini src/lib/gemini src/lib/admin/artifact-grant.mjs; then
+    echo "无法确认宿主源码与控制面一致，请先同步 v${cleanVer} 源码再重试。" >&2
+    exit 1
+  fi
+else
+  curl -fsSL https://raw.githubusercontent.com/dofastted/vm2api/v${cleanVer}/deploy/install.sh -o deploy/install.sh.new
+  mv -f deploy/install.sh.new deploy/install.sh
+  echo ${cleanVer} > VERSION
+fi
+bash ${dir}/deploy/install.sh prepare-gemini --dir ${dir}'`
   }
   return `curl -fsSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install-gemini.sh | sudo bash -s -- --dir ${dir}`
 }

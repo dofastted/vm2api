@@ -1411,13 +1411,9 @@ mod tests {
     fn offline_install_refuses_an_agy_below_the_payload_minimum() {
         let mut script =
             build_craggemini_install_script("payload-2026.12.20-gemini-0.6.52", "0.6.52");
-        // Run the real entry unprivileged: drop the platform/root gates and root ownership, and
+        // Run the real entry unprivileged: drop the root gate and root ownership, and
         // leave no host fetcher so the script's own min_agy_version check decides.
         for (from, to) in [
-            (
-                r#"if [[ "$(uname -s)" != "Linux" ]]"#,
-                r#"if false && [[ "$(uname -s)" != "Linux" ]]"#,
-            ),
             (
                 r#"if [[ "${EUID:-$(id -u)}" -ne 0 ]]"#,
                 r#"if false && [[ "${EUID:-$(id -u)}" -ne 0 ]]"#,
@@ -1443,6 +1439,11 @@ mod tests {
             std::fs::write(path, body).unwrap();
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
         };
+        // Exercise the complete platform gate even on ARM64 or macOS test hosts.
+        write_exec(
+            &bin.join("uname"),
+            "#!/bin/sh\ncase $1 in -s) echo Linux ;; -m) echo x86_64 ;; *) exit 1 ;; esac\n",
+        );
         // No systemd unit: the script ends with the "installed to $TARGET" branch.
         write_exec(&bin.join("systemctl"), "#!/bin/sh\nexit 1\n");
         write_exec(&pkg.join("install.sh"), &script);

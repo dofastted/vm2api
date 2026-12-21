@@ -211,7 +211,12 @@ test('warns and displays version-pinned prepare-gemini command when host bundle 
   expect(html).toContain('v1.5.094')
   expect(html).toContain('v1.5.114')
   expect(html).toContain(
-    'sudo curl -fsSL https://raw.githubusercontent.com/dofastted/vm2api/v1.5.114/deploy/install.sh -o /opt/vm2api/deploy/install.sh.new &amp;&amp; sudo mv -f /opt/vm2api/deploy/install.sh.new /opt/vm2api/deploy/install.sh &amp;&amp; echo 1.5.114 | sudo tee /opt/vm2api/VERSION &gt;/dev/null &amp;&amp; sudo bash /opt/vm2api/deploy/install.sh prepare-gemini --dir /opt/vm2api'
+    'curl -fsSL https://raw.githubusercontent.com/dofastted/vm2api/v1.5.114/deploy/install.sh -o deploy/install.sh.new'
+  )
+  expect(html).toContain('请先同步 v1.5.114 源码')
+  expect(html).toContain('echo 1.5.114 &gt; VERSION')
+  expect(html).toContain(
+    'bash /opt/vm2api/deploy/install.sh prepare-gemini --dir /opt/vm2api'
   )
   expect(html).toContain('宿主维护组件版本')
   expect(html).toContain('gemini_host_bundle_outdated')
