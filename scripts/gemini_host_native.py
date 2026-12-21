@@ -1148,7 +1148,6 @@ def _extract_crag_error_fields(payload):
 
 
 _GOOGLE_BAN_REASONS = ("ACCOUNT_SUSPENDED", "GEMINI_ACCOUNT_SUSPENDED", "TOS_VIOLATION")
-_GOOGLE_CLIENT_TERMS_REASON = "GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT"
 
 
 def _payload_upstream_reason(payload, extracted=None):
@@ -1159,8 +1158,8 @@ def _payload_upstream_reason(payload, extracted=None):
     if nested is None and isinstance(payload.get("response"), dict) and isinstance(payload["response"].get("error"), dict):
         nested = payload["response"]["error"]
     nested = nested or {}
-    # Collect every structured reason first: an explicit ban code wins wherever it sits, and the
-    # client-terms signal only stands alone when no ban code accompanies it.
+    # Collect every structured reason first: an explicit ban code wins wherever it sits, so the
+    # client-terms signal can never mask it. Other reasons keep their first-seen order.
     reasons = [
         cand.strip().upper()
         for cand in (
@@ -1175,8 +1174,6 @@ def _payload_upstream_reason(payload, extracted=None):
     for ban in _GOOGLE_BAN_REASONS:
         if ban in reasons:
             return ban
-    if _GOOGLE_CLIENT_TERMS_REASON in reasons:
-        return _GOOGLE_CLIENT_TERMS_REASON
     for upper in reasons:
         if upper in _UPSTREAM_403_REASON_TOKENS:
             return upper

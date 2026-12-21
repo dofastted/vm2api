@@ -878,7 +878,6 @@ export function extractCragErrorFields(payload) {
 }
 
 const GOOGLE_BAN_REASONS = ['ACCOUNT_SUSPENDED', 'GEMINI_ACCOUNT_SUSPENDED', 'TOS_VIOLATION']
-const GOOGLE_CLIENT_TERMS_REASON = 'GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT'
 
 function payloadUpstreamReason(obj, extracted = null) {
   const info = extracted || extractCragErrorFields(obj)
@@ -888,14 +887,13 @@ function payloadUpstreamReason(obj, extracted = null) {
       : obj?.response?.error && typeof obj.response.error === 'object' && !Array.isArray(obj.response.error)
         ? obj.response.error
         : null
-  // Collect every structured reason first: an explicit ban code wins wherever it sits, and the
-  // client-terms signal only stands alone when no ban code accompanies it.
+  // Collect every structured reason first: an explicit ban code wins wherever it sits, so the
+  // client-terms signal can never mask it. Other reasons keep their first-seen order.
   const reasons = [info.upstreamReason, nested?.reason, nested?.reasonCode, ...info.detailReasons, info.code]
     .filter((cand) => typeof cand === 'string' && cand.trim())
     .map((cand) => cand.trim().toUpperCase())
   const ban = GOOGLE_BAN_REASONS.find((r) => reasons.includes(r))
   if (ban) return ban
-  if (reasons.includes(GOOGLE_CLIENT_TERMS_REASON)) return GOOGLE_CLIENT_TERMS_REASON
   const known = reasons.find((r) => UPSTREAM_403_REASON_TOKENS.includes(r))
   if (known) return known
   if (typeof info.upstreamReason === 'string' && info.upstreamReason.trim()) {
