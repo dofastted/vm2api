@@ -1112,6 +1112,7 @@ impl SchedulerEngine {
             req
         };
         let mut depth = None;
+        let mut waiter = None;
         let mut waited = Duration::ZERO;
         let mut queue_deadline = None;
         loop {
@@ -1183,6 +1184,10 @@ impl SchedulerEngine {
                     return Err(failure);
                 }
                 depth = Some(SharedDepth(queue));
+                waiter = board.and_then(|b| b.waiter());
+            }
+            if let Some(w) = waiter.as_mut() {
+                w.update(&probes.blocked);
             }
             // Subscribe before probing. A release between the last failed
             // command and recv remains queued. Lag requires one fresh scan.
@@ -1193,13 +1198,21 @@ impl SchedulerEngine {
                 }
                 use tokio::sync::broadcast::error::RecvError;
                 match tokio::time::timeout_at(deadline, rx.recv()).await {
-                    Ok(Ok(key)) if key.is_empty() || probes.blocked.contains(&key) => break,
+                    Ok(Ok(key))
+                        if key.is_empty()
+                            || (probes.blocked.contains(&key)
+                                && waiter.as_ref().is_none_or(|w| w.retry_ready(&key))) =>
+                    {
+                        break;
+                    }
                     Ok(Ok(_)) => continue,
                     Ok(Err(RecvError::Lagged(_))) => break,
                     Ok(Err(RecvError::Closed)) | Err(_) => return Err(failure),
                 }
             }
-            waited += began.elapsed();
+            let elapsed = began.elapsed();
+            waited += elapsed;
+            tracing::debug!(target: "gateway_execution::wake", wait_us = elapsed.as_micros() as u64);
             *rx = rx.resubscribe();
         }
     }

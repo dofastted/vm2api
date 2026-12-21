@@ -5,6 +5,27 @@ use crate::db::test_pg::IsolatedPgSchema;
 use crate::traits::AuthStore;
 
 #[tokio::test]
+async fn billing_ledger_rejects_a_conflicting_type_and_can_retry() {
+    let Some(pg) = IsolatedPgSchema::open("auth_ledger_type", 2).await else {
+        return;
+    };
+    let client = pg.pool.get().await.unwrap();
+    let ready = AtomicBool::new(false);
+    client
+        .batch_execute("CREATE TYPE billing_applied_ops AS ENUM ('conflict')")
+        .await
+        .unwrap();
+    assert!(ensure_billing_ops_table_pg(&client, &ready).await.is_err());
+    assert!(!ready.load(std::sync::atomic::Ordering::Acquire));
+    client
+        .batch_execute("DROP TYPE billing_applied_ops")
+        .await
+        .unwrap();
+    ensure_billing_ops_table_pg(&client, &ready).await.unwrap();
+    assert!(ready.load(std::sync::atomic::Ordering::Acquire));
+}
+
+#[tokio::test]
 async fn redisless_dual_process_concurrent_pg_billing_preserves_every_cent_and_rolls_windows_atomically()
  {
     let Some(pg) = IsolatedPgSchema::open("auth_atomic", 8).await else {
@@ -119,6 +140,16 @@ async fn redisless_dual_process_concurrent_pg_billing_preserves_every_cent_and_r
     for h in handles {
         h.await.unwrap();
     }
+    let ops: i64 = pg
+        .pool
+        .get()
+        .await
+        .unwrap()
+        .query_one("SELECT count(*) FROM billing_applied_ops", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(ops, 40);
 
     // Verify 40 concurrent dual-instance writes produced ZERO lost updates!
     let check_row = |pool: deadpool_postgres::Pool| async move {

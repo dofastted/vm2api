@@ -8,6 +8,10 @@ struct Sample {
     node: String,
     outcome: i64,
     claim_us: u64,
+    wait_us: u64,
+    batch: u64,
+    release_us: u64,
+    lag_us: u64,
 }
 
 impl Visit for Sample {
@@ -22,8 +26,13 @@ impl Visit for Sample {
         }
     }
     fn record_u64(&mut self, f: &Field, value: u64) {
-        if f.name() == "claim_us" {
-            self.claim_us = value;
+        match f.name() {
+            "wait_us" => self.wait_us = value,
+            "claim_us" => self.claim_us = value,
+            "release_us" => self.release_us = value,
+            "batch" => self.batch = value,
+            "lag_us" => self.lag_us = value,
+            _ => {}
         }
     }
 }
@@ -34,7 +43,10 @@ struct Attempts {
     wins: u64,
     grant: u64,
     misses: u64,
+    suppressed: u64,
     busy: u64,
+    wakes: u64,
+    sleep: u64,
 }
 
 #[derive(Default)]
@@ -44,6 +56,7 @@ struct Counters {
     // Match the two markers on the same task, even across worker migrations.
     active: Mutex<HashMap<tokio::task::Id, Attempts>>,
     finished: Mutex<HashMap<String, Attempts>>,
+    releases: Mutex<Vec<[u64; 3]>>,
 }
 
 struct Claims(Arc<Counters>);
@@ -52,6 +65,14 @@ impl<S: Subscriber> Layer<S> for Claims {
     fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
         let target = event.metadata().target();
         let mut s = Sample::default();
+        if target == "gateway_execution::release" {
+            event.record(&mut s);
+            self.0
+                .releases
+                .lock()
+                .push([s.batch, s.lag_us, s.release_us]);
+            return;
+        }
         let id = tokio::task::id();
         match target {
             "gateway_dispatch::scheduler_start" => {
@@ -80,6 +101,18 @@ impl<S: Subscriber> Layer<S> for Claims {
                     }
                 }
             }
+            "gateway_execution::suppressed" => {
+                if let Some(a) = self.0.active.lock().get_mut(&id) {
+                    a.suppressed += 1;
+                }
+            }
+            "gateway_execution::wake" => {
+                event.record(&mut s);
+                if let Some(a) = self.0.active.lock().get_mut(&id) {
+                    a.wakes += 1;
+                    a.sleep += s.wait_us;
+                }
+            }
             _ => {}
         }
     }
@@ -105,6 +138,7 @@ pub(in super::super) fn instrument(app: Router, engine: Arc<SchedulerEngine>) ->
         )
         .init();
     let timeline = claims.clone();
+    let releases = claims.clone();
     let timing = middleware::from_fn(move |req: Request<Body>, next: Next| {
         let start = Instant::now();
         let probe = probe.clone();
@@ -173,7 +207,7 @@ pub(in super::super) fn instrument(app: Router, engine: Arc<SchedulerEngine>) ->
                     "sched": us(m["scheduler_end"],m["scheduler_start"]),
                     "queue": t.queue_ms*1000, "decide": t.decide_us,
                     "wins": a.wins, "grant": a.grant, "misses": a.misses,
-                    "busy": a.busy
+                    "busy": a.busy, "wakes": a.wakes, "sleep": a.sleep, "suppressed": a.suppressed
                 });
                 times
                     .as_object_mut()
@@ -196,6 +230,12 @@ pub(in super::super) fn instrument(app: Router, engine: Arc<SchedulerEngine>) ->
             axum::routing::get(
                 move || async move { claims.count.load(Ordering::SeqCst).to_string() },
             ),
+        )
+        .route(
+            "/test-releases",
+            axum::routing::get(move || async move {
+                axum::Json(std::mem::take(&mut *releases.releases.lock()))
+            }),
         )
 }
 
@@ -468,18 +508,38 @@ async fn two_gateways() {
             .map(|r| r["lease_id"].as_str().unwrap())
             .collect();
         assert_eq!(leases.len(), count, "reused lease");
+        let mut releases = Vec::<[u64; 3]>::new();
         if mode == "shared" {
             assert!(
                 rows.iter().all(|r| r["wins"] == 1),
                 "missing or duplicate grant"
             );
+            timeout(Duration::from_secs(2), async {
+                while releases.iter().map(|r| r[0]).sum::<u64>() < count as u64 {
+                    for url in &urls {
+                        let data = http
+                            .get(url.replace("/v1/messages", "/test-releases"))
+                            .send()
+                            .await
+                            .unwrap()
+                            .bytes()
+                            .await
+                            .unwrap();
+                        releases.extend(serde_json::from_slice::<Vec<[u64; 3]>>(&data).unwrap());
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("missing release metrics");
+            assert_eq!(releases.iter().map(|r| r[0]).sum::<u64>(), count as u64);
         }
         assert!(probe.0.lock().is_empty());
         if offset > 0 {
             println!(
                 "DISPATCH {}",
                 json!({"mode":mode,"balanced":balanced,"interval_ms":interval,"pids":[a.id(),b.id()],
-                "rows":rows,"drain":drain,"billing":billing(&pg).await,
+                "rows":rows,"drain":drain,"billing":billing(&pg).await,"releases":releases,
                 "holds":holds,"missing":missing})
             );
         }
