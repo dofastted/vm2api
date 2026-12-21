@@ -146,7 +146,8 @@ impl GatewayAuthStore {
         // first statement cannot see holds just committed by its predecessor.
         let lock = tx
             .prepare_cached(
-                "SELECT COALESCE(quota_requests,0), COALESCE(quota_requests_used,0), status
+                "SELECT COALESCE(quota_requests,0), COALESCE(quota_requests_used,0),
+                        COALESCE(k.status, 'active')
                  FROM api_keys k WHERE id=$1 AND deleted_at IS NULL
                    AND COALESCE(to_jsonb(k)->>'key_mode','standard')='standard' FOR UPDATE",
             )
@@ -166,7 +167,7 @@ impl GatewayAuthStore {
         let limit: i64 = row.get(0);
         let used: i64 = row.get(1);
         let remaining = limit.saturating_sub(used);
-        let admitted = row.get::<_, Option<&str>>(2) == Some("active")
+        let admitted = row.get::<_, &str>(2) == "active"
             && tx
                 .execute(&insert, &[&op, &key, &request, &limit, &remaining])
                 .await
