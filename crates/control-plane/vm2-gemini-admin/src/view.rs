@@ -892,6 +892,10 @@ pub fn is_confirmed_permanent_ban_403(code: &str, upstream_reason: &str, message
     if reason == "ACCOUNT_SUSPENDED" {
         return true;
     }
+    // Terms the client cannot present ("Terms of service ..." in the text) are not a ban.
+    if reason == "GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT" {
+        return false;
+    }
     let texts = TOS_DISABLED_TEXT.is_match(message)
         || ACCOUNT_SUSPENDED_TEXT.is_match(message)
         || ORG_DISABLED_TEXT.is_match(message);
@@ -1029,3 +1033,23 @@ pub fn run_view(result: &Value) -> Result<Value, PanelError> {
 }
 
 pub use crate::run_errors::RUN_ERRORS;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_terms_rejection_is_not_a_ban() {
+        let msg = "Terms of service are not supported by this client";
+        assert!(!is_confirmed_permanent_ban_403(
+            "gemini_client_unsupported",
+            "GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT",
+            msg
+        ));
+        assert!(is_confirmed_permanent_ban_403(
+            "gemini_client_unsupported",
+            "TOS_VIOLATION",
+            msg
+        ));
+    }
+}

@@ -2590,6 +2590,12 @@ _ONBOARD_OPERATION_NAME = re.compile(r"operations/[A-Za-z0-9_-][A-Za-z0-9_.~:=-]
 _ONBOARD_RPC_STATUS = {4: 504, 7: 403, 8: 429, 14: 503, 16: 401}
 
 
+def _with_precheck(message, precheck_reasons):
+    if not precheck_reasons:
+        return message
+    return f"{message}（前置检查信号：{'；'.join(precheck_reasons)}）"
+
+
 def _onboard_user(proxy_url, base, headers, body):
     status, operation = get_json(proxy_url, base + "onboardUser", headers, body, timeout=10)
     name = operation.get("name")
@@ -2635,7 +2641,17 @@ def probe_oauth_token(proxy_url, token, *, imported=False, platform=None):
         token.get("auth_method") in (None, "consumer", "personal_consumer")
         and token.get("is_gcp_tos") is not True
     )
-    unified_consumer = consumer and token.get("unified") is True
+    # AGY 1.6 also writes consumer logins to the legacy file name (auth_method=consumer, no
+    # `unified` flag) and still sends its CLI identity for loadCodeAssist / onboardUser, so the
+    # file name does not pick the eligibility flow. Model and quota reads below keep the hub
+    # identity for those tokens.
+    unified_file = consumer and token.get("unified") is True
+    unified_consumer = unified_file or (
+        consumer and token.get("auth_method") in ("consumer", "personal_consumer")
+    )
+    # Signals that only describe eligibility. They never end init on their own: onboardUser
+    # and the smoke turn are the real requests that decide.
+    precheck_reasons = []
     if unified_consumer:
         # AGY 1.6.0 uses only ideType for post-login consumer eligibility checks.
         primary_ua = AGY_CONSUMER_USER_AGENT.format(os_type=os_type)
@@ -2665,10 +2681,13 @@ def probe_oauth_token(proxy_url, token, *, imported=False, platform=None):
         )
         user_status, user_data = user.result()
         assist_status, assist_data = assist.result()
-    if assist_status in (400, 403):
-        failure = classify_http_error(assist_status, assist_data)
-        if failure.get("upstream_reason") == _UNSUPPORTED_GOOGLE_TOS:
-            return checked("error", **failure)
+    if assist_status in (400, 403) and (
+        classify_http_error(assist_status, assist_data).get("upstream_reason") == _UNSUPPORTED_GOOGLE_TOS
+    ):
+        # An eligibility answer, not a credential failure: continue as if Google had listed no
+        # tier, so a consumer still goes through onboardUser like AGY does.
+        precheck_reasons.append(f"loadCodeAssist HTTP {assist_status} {_UNSUPPORTED_GOOGLE_TOS}")
+        assist_status, assist_data = 200, {}
     client_unsupported = (
         assist_status == 200
         and not unified_consumer
@@ -2775,7 +2794,7 @@ def probe_oauth_token(proxy_url, token, *, imported=False, platform=None):
     onboard_tier = None
     if assist_status == 200:
         if consumer and _consumer_tos_rejected(assist_data):
-            return checked("error", **_GOOGLE_TOS_ERROR)
+            precheck_reasons.append(f"loadCodeAssist ineligibleTiers {_UNSUPPORTED_GOOGLE_TOS}")
         onboard_tier = select_onboard_tier(assist_data, unified_consumer=unified_consumer)
         if onboard_tier:
             onboard_body = {"tierId": onboard_tier, "metadata": metadata["metadata"]}
@@ -2807,7 +2826,7 @@ def probe_oauth_token(proxy_url, token, *, imported=False, platform=None):
             if onboard_status == 200:
                 assist_data = onboard_data
                 if consumer and _consumer_tos_rejected(assist_data):
-                    return checked("error", **_GOOGLE_TOS_ERROR)
+                    precheck_reasons.append(f"复查 loadCodeAssist ineligibleTiers {_UNSUPPORTED_GOOGLE_TOS}")
             elif onboard_status == 429:
                 onboard_rate_limited = (onboard_status, onboard_data)
             else:
@@ -2815,13 +2834,22 @@ def probe_oauth_token(proxy_url, token, *, imported=False, platform=None):
                     "gemini_inference_timeout" if onboard_status == 504 else "gemini_account_read_failed"
                 )
                 err_info = classify_http_error(onboard_status, onboard_data, default_code=default_code)
+                err_info["error_message"] = _with_precheck(
+                    f"初始化 onboardUser(tierId={onboard_tier}) 失败：{err_info['error_message']}",
+                    precheck_reasons,
+                )
                 reauth = onboard_status == 401 or (
                     imported
                     and onboard_status == 403
                     and err_info["error_code"] != "gemini_proxy_error"
                     and err_info.get("upstream_reason") != _UNSUPPORTED_GOOGLE_TOS
                 )
-                return checked("reauth_required" if reauth else "error", **err_info)
+                user_email = text(user_data.get("email"), 254)
+                return checked(
+                    "reauth_required" if reauth else "error",
+                    **err_info,
+                    **({"email": user_email} if user_email else {}),
+                )
     project = project_id_of(assist_data.get("cloudaicompanionProject")) or onboard_project
     # Unified consumer activation allocates its own project. An import hint cannot
     # prove that an empty allocation succeeded.
@@ -2835,7 +2863,11 @@ def probe_oauth_token(proxy_url, token, *, imported=False, platform=None):
         return checked(
             "error",
             error_code="gemini_onboarding_project_missing",
-            error_message="Google onboardUser 已结束，但操作结果和复查 loadCodeAssist 均未返回有效的 Code Assist 项目 ID",
+            error_message=_with_precheck(
+                "Google onboardUser 已结束，但操作结果和复查 loadCodeAssist 均未返回有效的 Code Assist 项目 ID",
+                precheck_reasons,
+            ),
+            **({"email": text(user_data.get("email"), 254)} if text(user_data.get("email"), 254) else {}),
         )
     expiry = credential.get("expiry")
     if type(expiry) in (int, float):
@@ -2932,6 +2964,8 @@ def probe_oauth_token(proxy_url, token, *, imported=False, platform=None):
     summary_status = None
     summary_data = {}
     if assist_status == 200 and onboard_rate_limited is None:
+        if unified_consumer and not unified_file:
+            code_assist_headers = _code_assist_headers(auth_header, build_hub_user_agent(os_type))
         project_body = {"project": project} if project else {}
         models_deadline = time.monotonic() + float(FETCH_MODELS_TIMEOUT + 8)
         with ThreadPoolExecutor(max_workers=2) as executor:
@@ -3065,6 +3099,9 @@ def probe_oauth_token(proxy_url, token, *, imported=False, platform=None):
                 account["validation_url"] = err_info["validation_url"]
             if err_info.get("appeal_url") and not account.get("appeal_url"):
                 account["appeal_url"] = err_info["appeal_url"]
+    if precheck_reasons:
+        # Diagnostic only; the host logs and drops it, never stores it as an eligibility.
+        account["precheck_signals"] = precheck_reasons
     return checked(state, **account)
 
 

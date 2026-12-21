@@ -10,12 +10,14 @@ reaches the persisted state or the view.
 """
 
 import hashlib
+import io
 import json
 import os
 import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stderr
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from types import SimpleNamespace
@@ -383,7 +385,9 @@ def test_init_validation_required_keeps_credential_and_retry_resumes():
             host.close()
 
 
-def run_unified_init(load, *, onboard=None, polls=(), reload=None, profile_fields=None):
+def run_unified_init(
+    load, *, onboard=None, polls=(), reload=None, profile_fields=None, token_name=None
+):
     """Exercise the real account reader and host init with a fresh AGY 1.6 consumer profile."""
     calls = []
     loads = iter((load, reload))
@@ -411,9 +415,14 @@ def run_unified_init(load, *, onboard=None, polls=(), reload=None, profile_field
         assert response is not None, "unexpected onboarding request"
         return response if isinstance(response, tuple) else (200, response)
 
+    real_read = host_mod.read_account
+
     def read(uid, proxy, method, *, profile, **kwargs):
+        # The real host reader (field filter + journal record) around the in-process probe.
         assert method == "oauth"
-        return account_mod.probe_oauth(proxy, profile)
+        out = json.dumps(account_mod.probe_oauth(proxy, profile)).encode()
+        with patch.object(host_mod.subprocess, "run", return_value=SimpleNamespace(stdout=out)):
+            return real_read(uid, proxy, method, profile=profile, **kwargs)
 
     with (
         tempfile.TemporaryDirectory(prefix="gemini-unified-init-") as tmp,
@@ -431,7 +440,7 @@ def run_unified_init(load, *, onboard=None, polls=(), reload=None, profile_field
             cache.mkdir(parents=True)
             project_file = cache / "default_project_id.txt"
             project_file.write_text("default-cli-project")
-            credential = cli / account_mod.TOKEN_NAME_UNIFIED
+            credential = cli / (token_name or account_mod.TOKEN_NAME_UNIFIED)
             doc = {
                 "auth_method": "consumer",
                 "token": {"access_token": ACCESS, "expiry": "2099-01-01T00:00:00Z"},
@@ -446,6 +455,7 @@ def run_unified_init(load, *, onboard=None, polls=(), reload=None, profile_field
             assert_no_secret(res)
             assert_no_secret(json.loads((directory / "environments.json").read_text()))
             init = res["onboarding"]["steps"]["init"]
+            init["_account"] = dict(host.environments[ENV_ID].get("account") or {})
             if init["status"] == "completed":
                 assert res["onboarding"]["current_step"] == "probe_models"
                 assert project_file.read_text().strip() == init["project_id"]
@@ -484,21 +494,34 @@ def test_unified_pro_polls_for_project_with_cli_metadata():
     assert len(calls) == 7 and all(body == {"project": "proj-polled"} for _, body, _ in calls[5:])
 
 
-def test_unified_tos_is_not_an_invitation_to_onboard_standard():
+def test_tos_precheck_signal_does_not_end_init_before_onboarding():
+    """GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT on loadCodeAssist is only a signal: init activates
+    the consumer base tier like AGY and lets onboardUser and the smoke turn decide."""
     reason = "GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT"
     denial = {
         "ineligibleTiers": [{"tierId": "free-tier", "reasonCode": reason}],
         "allowedTiers": [{"id": "standard-tier", "isDefault": True}],
     }
+    activated = {"done": True, "response": {"cloudaicompanionProject": {"id": "proj-activated"}}}
     for load in (
         denial,
         {**denial, "paidTier": {"id": "g1-pro-tier"}},
         (403, {"error": {"message": "Terms of service", "details": [{"reason": reason}]}}),
     ):
-        init, calls = run_unified_init(load)
-        assert init["error_code"] == "gemini_client_unsupported"
-        assert init["upstream_reason"] == reason and reason in init["error_message"]
-        assert len(calls) == 1
+        log = io.StringIO()
+        with redirect_stderr(log):
+            init, calls = run_unified_init(
+                load, onboard=activated, reload={"currentTier": {"id": "free-tier"}}
+            )
+        assert "op=account-read method=oauth precheck=loadCodeAssist" in log.getvalue()
+        assert reason in log.getvalue() and ACCESS not in log.getvalue()
+        assert init["status"] == "completed" and init["project_id"] == "proj-activated"
+        assert init["email"] == "pro@example.test"
+        assert not {"eligibility", "error_code", "upstream_reason", "precheck_signals"} & set(
+            init["_account"]
+        )
+        onboard = [body for url, body, _ in calls if url.endswith(":onboardUser")]
+        assert onboard == [{"tierId": "free-tier", "metadata": {"ideType": "ANTIGRAVITY"}}]
     init, _ = run_unified_init({
         **denial,
         "currentTier": {"id": "free-tier"},
@@ -506,7 +529,26 @@ def test_unified_tos_is_not_an_invitation_to_onboard_standard():
     })
     assert init["project_id"] == "active-project"
     init, _ = run_unified_init({"paidTier": {"id": "g1-pro-tier"}}, onboard={"done": True}, reload=denial)
-    assert init["upstream_reason"] == reason
+    assert init["error_code"] == "gemini_onboarding_project_missing"
+    assert reason in init["error_message"]
+
+
+def test_legacy_file_consumer_token_uses_cli_identity_for_eligibility_only():
+    """AGY 1.6 also writes consumer logins to the legacy file name without `unified`."""
+    init, calls = run_unified_init(
+        {"allowedTiers": [{"id": "free-tier", "isDefault": True}]},
+        onboard={"done": True, "response": {"cloudaicompanionProject": {"id": "proj-legacy"}}},
+        reload={"currentTier": {"id": "free-tier"}},
+        profile_fields={},
+        token_name=account_mod.TOKEN_NAME,
+    )
+    assert init["status"] == "completed" and init["project_id"] == "proj-legacy"
+    for url, body, ua in calls:
+        if url.endswith((":loadCodeAssist", ":onboardUser")):
+            assert ua.startswith("User-Agent: antigravity/cli/") and "auth_method=consumer" in ua
+            assert body["metadata"] == {"ideType": "ANTIGRAVITY"}
+        else:
+            assert ua.startswith("User-Agent: antigravity/hub/"), url
 
 
 def test_unified_empty_project_rechecks_before_failing():
@@ -534,6 +576,8 @@ def test_unified_operation_failure_is_terminal():
     error = {"code": 7, "message": ACCESS, "details": [{"reason": reason}]}
     init, _ = run_unified_init(offered, onboard=pending, polls=[{"done": True, "error": error}])
     assert init["upstream_reason"] == reason and init["error_code"] == "gemini_client_unsupported"
+    assert "onboardUser" in init["error_message"]
+    assert init["_account"]["email"] == "pro@example.test"
     init, calls = run_unified_init(offered, onboard=pending, polls=[(429, {})])
     assert init["error_code"] == "gemini_quota_exhausted" and len(calls) == 3
     init, calls = run_unified_init(offered, onboard=pending, polls=[pending] * 20)
@@ -628,6 +672,25 @@ def test_smoke_failure_then_retry_from_failed_step_passes():
             assert res["onboarding"]["status"] == "failed"
             assert host_mod.onboarding_gated(host.environments[ENV_ID])
             assert host.environments[ENV_ID]["profile"] == PROFILE_A
+
+            # A real turn refused for client terms fails at smoke_chat, with the reason.
+            host.request(
+                "onboarding-reset",
+                {"id": ENV_ID, "proxy_id": "px-1", "proxy_url": PROXY, "proxy_sha256": PROXY_SHA},
+            )
+            tos = NativeFailure(
+                "gemini_client_unsupported", upstream_reason="GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT"
+            )
+            with (
+                patch.object(host_mod, "native_module", return_value=FAKE_NATIVE),
+                patch.object(host, "_acquire_native_session", return_value=FakeSession([], fail=tos)),
+            ):
+                res = host.request("onboarding-step", step_body("smoke_chat"))
+            smoke = res["onboarding"]["steps"]["smoke_chat"]
+            assert (smoke["status"], res["onboarding"]["current_step"]) == ("failed", "smoke_chat")
+            assert smoke["error_code"] == "gemini_client_unsupported"
+            assert smoke["upstream_reason"] == "GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT"
+            assert host_mod.onboarding_gated(host.environments[ENV_ID])
 
             # Empty / pseudo-200 reply is a failure, never a pass.
             host.request(
@@ -1161,7 +1224,8 @@ if __name__ == "__main__":
     test_login_flow_gates_then_runs_three_steps_and_releases()
     test_init_validation_required_keeps_credential_and_retry_resumes()
     test_unified_pro_polls_for_project_with_cli_metadata()
-    test_unified_tos_is_not_an_invitation_to_onboard_standard()
+    test_tos_precheck_signal_does_not_end_init_before_onboarding()
+    test_legacy_file_consumer_token_uses_cli_identity_for_eligibility_only()
     test_unified_empty_project_rechecks_before_failing()
     test_unified_operation_failure_is_terminal()
     test_seat_unavailable_and_empty_models_fail_without_touching_credential()

@@ -2747,7 +2747,10 @@ def _onboarding_account_failure(account):
             "error_message": account.get("error_message"),
             "upstream_reason": reason,
         }
-    if eligibility in _ONBOARDING_ELIGIBILITY_CODES:
+    # client_unsupported is advisory (as in BLOCKING_ACCOUNT_ELIGIBILITIES): a usable project
+    # goes on to the smoke turn, whose real answer decides. Without one, the state check below
+    # still fails init with the account's own error.
+    if eligibility in _ONBOARDING_ELIGIBILITY_CODES and eligibility != "client_unsupported":
         code = _ONBOARDING_ELIGIBILITY_CODES[eligibility]
         if eligibility == "ineligible" and reason in ("ACCOUNT_SUSPENDED",):
             code = "gemini_account_suspended"
@@ -3453,7 +3456,13 @@ def read_account(
             capture_output=True,
             env=SYSTEM_ENV,
         )
-        return json.loads(result.stdout)
+        account = json.loads(result.stdout)
+        signals = account.pop("precheck_signals", None) if isinstance(account, dict) else None
+        if isinstance(signals, list) and signals:
+            # Recorded, not enforced: onboardUser and a real turn decide usability.
+            detail = _sanitize_host_error_detail("; ".join(str(x) for x in signals[:4]))
+            print(f"Gemini host op=account-read method={method} precheck={detail}", file=sys.stderr)
+        return account
     except subprocess.TimeoutExpired:
         return {
             "state": "error",

@@ -868,6 +868,7 @@ _UPSTREAM_403_REASON_TOKENS = (
     "UNSUPPORTED_REGION",
     "LOCATION_NOT_SUPPORTED",
     "USER_LOCATION_UNSUPPORTED",
+    "GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT",
 )
 
 _GRPC_STATUS_TO_HTTP = {
@@ -1226,6 +1227,9 @@ def _map_effective_403(payload, message, extracted=None, *, make_err=None):
         return _build("gemini_auth_failed", 403, message, upstream_reason=reason or "AUTH_FAILED")
     if code == "gemini_account_suspended" or reason in ("ACCOUNT_SUSPENDED", "GEMINI_ACCOUNT_SUSPENDED"):
         return _build("gemini_account_suspended", 403, message, upstream_reason=reason or "ACCOUNT_SUSPENDED")
+    if reason == "GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT":
+        # Terms the client cannot present, not a TOS violation: never read it as a ban.
+        return _build("gemini_client_unsupported", 403, message, upstream_reason=reason)
     is_tos_text = bool(_TOS_DISABLED_TEXT_RE.search(hay))
     if (
         code == "gemini_account_ineligible"
