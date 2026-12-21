@@ -1699,20 +1699,26 @@ fn normalize_envelope(
             json!({ "ok": false, "error": { "code": "request_failed", "message": "Request failed" } }),
         );
     }
-    let mut data = payload.clone();
-    if let Some(obj) = payload.as_object() {
-        if let Some(d) = obj.get("data") {
-            data = d.clone();
-        } else if unwrap_item && obj.contains_key("item") {
-            data = obj.get("item").cloned().unwrap_or(Value::Null);
-        } else if obj.get("ok") == Some(&Value::Bool(true)) {
-            let mut copy = obj.clone();
-            copy.remove("ok");
-            data = Value::Object(copy);
+    // A Gemini list is several MiB. Move its values across the delegated response boundary.
+    let data = match payload {
+        Value::Object(mut obj) => {
+            if let Some(data) = obj.remove("data") {
+                data
+            } else if unwrap_item && obj.contains_key("item") {
+                obj.remove("item").unwrap_or(Value::Null)
+            } else {
+                if obj.get("ok") == Some(&Value::Bool(true)) {
+                    obj.remove("ok");
+                }
+                Value::Object(obj)
+            }
         }
-    }
+        other => other,
+    };
     let projected = apply_projection(projector, data, afo);
-    (status, json!({ "ok": true, "data": projected }))
+    let mut envelope = json!({"ok":true});
+    envelope["data"] = projected;
+    (status, envelope)
 }
 
 // ---------------------------------------------------------------------------
@@ -1866,8 +1872,9 @@ struct ListVariant {
 
 impl ListVariant {
     fn build(body: &Value, fields: &[String]) -> Self {
-        let projected = project_list_fields(body, fields);
-        let raw = Bytes::from(serde_json::to_vec(&projected).unwrap_or_default());
+        let projected = (!fields.is_empty()).then(|| project_list_fields(body, fields));
+        let raw =
+            Bytes::from(serde_json::to_vec(projected.as_ref().unwrap_or(body)).unwrap_or_default());
         let hash = sha256_hex(&raw);
         let etag = format!("W/\"{}\"", &hash[..22.min(hash.len())]);
         Self {
@@ -2445,15 +2452,17 @@ fn project_list_fields(body: &Value, fields: &[String]) -> Value {
     let Some(data_obj) = root_obj.get("data").and_then(Value::as_object) else {
         return body.clone();
     };
-    let mut data = data_obj.clone();
-    let mut cut = false;
-    for &arr_key in LIST_ARRAYS {
-        let Some(Value::Array(items)) = data.get(arr_key).cloned() else {
+    let mut data = Map::new();
+    for (key, value) in data_obj {
+        let Some(items) = value
+            .as_array()
+            .filter(|_| LIST_ARRAYS.contains(&key.as_str()))
+        else {
+            data.insert(key.clone(), value.clone());
             continue;
         };
-        cut = true;
         let projected: Vec<Value> = items
-            .into_iter()
+            .iter()
             .map(|it| {
                 if let Some(m) = it.as_object() {
                     let mut out = Map::new();
@@ -2464,17 +2473,20 @@ fn project_list_fields(body: &Value, fields: &[String]) -> Value {
                     }
                     Value::Object(out)
                 } else {
-                    it
+                    it.clone()
                 }
             })
             .collect();
-        data.insert(arr_key.to_owned(), Value::Array(projected));
+        data.insert(key.clone(), Value::Array(projected));
     }
-    if !cut {
-        return body.clone();
+    let mut out = Map::new();
+    for (key, value) in root_obj {
+        if key == "data" {
+            out.insert(key.clone(), Value::Object(std::mem::take(&mut data)));
+        } else {
+            out.insert(key.clone(), value.clone());
+        }
     }
-    let mut out = root_obj.clone();
-    out.insert("data".into(), Value::Object(data));
     Value::Object(out)
 }
 
