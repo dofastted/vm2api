@@ -1023,8 +1023,8 @@ export function GeminiConfigPane({
           <div className='grid gap-4 border-t pt-4 sm:grid-cols-3'>
             <StepperSetting
               id='gemini-max-concurrency'
-              label='API Key 默认并发槽位'
-              desc='单个 Google API Key 模式可同时处理的最大并发请求槽位数（默认 20）；OAuth / Antigravity 由调度器固定为单账号 1 在途隔离。'
+              label='单账号默认同时请求数上限'
+              desc='适用于 OAuth / Antigravity 和 Google API Key，默认 10。环境单独设置的上限优先。OAuth 不同会话可并发，同一会话串行。'
               value={maxConc}
               min={1}
               max={64}
@@ -1037,7 +1037,7 @@ export function GeminiConfigPane({
             <StepperSetting
               id='gemini-max-sessions'
               label='单账号默认会话上限'
-              desc='单账号可同时保持粘性绑定的活跃会话上限（默认 20，最高 256，与并发槽位解耦以容纳长会话与工具挂起）。'
+              desc='单账号可同时保持粘性绑定的活跃会话上限（默认 10，最高 256，与并发槽位解耦以容纳长会话与工具挂起）。'
               value={maxSessions}
               min={1}
               max={256}
