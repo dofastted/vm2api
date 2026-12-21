@@ -142,6 +142,41 @@ pub fn resolve_request_id(headers: &http::HeaderMap) -> CompactString {
     CompactString::from(uuid::Uuid::new_v4().to_string())
 }
 
+/// Keep client-facing correlation separate from the immutable identity used
+/// by scheduling, cancellation, quota and PG logs. Internal retries keep it.
+pub(crate) struct IngressIdentity {
+    pub(crate) id: CompactString,
+    correlation: CompactString,
+}
+
+impl IngressIdentity {
+    pub(crate) fn new(headers: &mut http::HeaderMap) -> Self {
+        headers.remove("x-kin-ingress-id");
+        let correlation = resolve_request_id(headers);
+        let id = if headers.contains_key("x-request-id") {
+            CompactString::from(uuid::Uuid::new_v4().to_string())
+        } else {
+            correlation.clone()
+        };
+        Self { id, correlation }
+    }
+
+    pub(crate) async fn finish(self, mut response: Response, proto: WireProtocol) -> Response {
+        if response.extensions().get::<NodeProxiedResponse>().is_some() {
+            return response;
+        }
+        if let Ok(id) = HeaderValue::from_str(&self.id) {
+            // The agent transport can echo the server id. Restore the public
+            // correlation header without overwriting a provider's own id.
+            if self.correlation != self.id && response.headers().get("x-request-id") == Some(&id) {
+                response.headers_mut().remove("x-request-id");
+            }
+            response.headers_mut().insert("x-kin-ingress-id", id);
+        }
+        stamp_dataplane_response(response, Some(proto), &self.correlation).await
+    }
+}
+
 /// Largest error body [`stamp_dataplane_response`] will buffer to backfill `error.request_id`.
 const STAMP_MAX_ERROR_BODY_BYTES: u64 = 65_536;
 
@@ -232,22 +267,22 @@ pub(crate) async fn stamp_dataplane_response(
 pub(crate) async fn handle_unified_http(
     state: &GatewayHttpState,
     endpoint_kind: InboundEndpointKind,
-    req: Request,
+    mut req: Request,
     inflight: InflightGuard,
 ) -> Response {
     let proto = endpoint_kind.wire_protocol();
-    let req_id = resolve_request_id(req.headers());
+    let ingress = IngressIdentity::new(req.headers_mut());
     // Keep the large inference future off the router stack, including internal rewrites.
     let resp = Box::pin(handle_unified_http_inner(
         state,
         endpoint_kind,
         proto,
-        req_id.clone(),
+        ingress.id.clone(),
         req,
         inflight,
     ))
     .await;
-    stamp_dataplane_response(resp, Some(proto), req_id.as_str()).await
+    ingress.finish(resp, proto).await
 }
 
 async fn handle_unified_http_inner(
@@ -642,19 +677,8 @@ async fn handle_unified_http_inner(
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default()
         .to_owned();
-    // A caller can reuse a correlation ID while an earlier stream is still
-    // open. Never let that select a cached scheduler reply or merge PG log
-    // rows for two independently admitted operations. Generate once, before
-    // the cancellation guard, quota hold and any transport retries.
-    let separate_ingress = parts.headers.contains_key("x-request-id")
-        && (dp.failover.engine().has_execution_board() || api_key.effective_quota_requests() > 0);
-    let ingress_id = if separate_ingress {
-        CompactString::from(uuid::Uuid::new_v4().to_string())
-    } else {
-        req_id.clone()
-    };
     let u_ctx = UnifiedRequestContext {
-        request_id: ingress_id.clone(),
+        request_id: req_id,
         endpoint_kind,
         method: parts.method.as_str().to_owned(),
         path: parts.uri.path().to_owned(),
@@ -680,15 +704,6 @@ async fn handle_unified_http_inner(
                 pre_commit_keepalive,
             )
             .await
-    };
-    let identify = |mut response: Response| {
-        if separate_ingress
-            && response.extensions().get::<NodeProxiedResponse>().is_none()
-            && let Ok(id) = HeaderValue::from_str(ingress_id.as_str())
-        {
-            response.headers_mut().insert("x-kin-ingress-id", id);
-        }
-        response
     };
     let result = match keepalive_plan {
         None => exec.await,
@@ -718,12 +733,12 @@ async fn handle_unified_http_inner(
                 }
                 PreCommitRace::Committed(rx) => {
                     // A committed 200 stream keeps its RPM reservation, like any streamed reply.
-                    return identify(committed_sse_response(rx, inflight, conc_permit));
+                    return committed_sse_response(rx, inflight, conc_permit);
                 }
             }
         }
     };
-    let response = match result {
+    match result {
         Ok(UnifiedExecutionOutcome::FallbackToNode) => {
             drop(conc_permit);
             if let Some(reservation) = rpm_reservation {
@@ -770,8 +785,7 @@ async fn handle_unified_http_inner(
             }
             resp
         }
-    };
-    identify(response)
+    }
 }
 
 /// Maps a unified-dataplane error to the client error (and optional `Retry-After` seconds).

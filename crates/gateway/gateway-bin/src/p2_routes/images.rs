@@ -259,17 +259,12 @@ pub async fn handle_images(
     state: &GatewayHttpState,
     dp: &GatewayDataPlane,
     kind: &'static str,
-    req: Request,
+    mut req: Request,
     inflight: InflightGuard,
 ) -> Response {
-    let req_id = crate::proxy::resolve_request_id(req.headers());
-    let resp = handle_images_inner(state, dp, kind, req_id.clone(), req, inflight).await;
-    crate::proxy::stamp_dataplane_response(
-        resp,
-        Some(WireProtocol::OpenAiResponses),
-        req_id.as_str(),
-    )
-    .await
+    let ingress = crate::proxy::IngressIdentity::new(req.headers_mut());
+    let resp = handle_images_inner(state, dp, kind, ingress.id.clone(), req, inflight).await;
+    ingress.finish(resp, WireProtocol::OpenAiResponses).await
 }
 
 async fn handle_images_inner(
