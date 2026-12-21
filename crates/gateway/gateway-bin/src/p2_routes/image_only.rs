@@ -346,7 +346,15 @@ impl ImageRequest {
             bill.outcome = "failed";
             result?
         } else {
-            let mut payload = self.read_json(body).await?;
+            let mut payload = self.read_json(body).await.map_err(|reason| {
+                tracing::warn!(
+                    request_id = id,
+                    model = self.model.id,
+                    reason,
+                    "rejected upstream image JSON"
+                );
+                broken()
+            })?;
             if redacted {
                 gateway_sanitize::redactor::NativeRedactor::restore_json_value(&mut payload, &map);
             }
@@ -373,13 +381,13 @@ impl ImageRequest {
         Ok(response)
     }
 
-    async fn read_json(&self, mut body: CodexBodyStream) -> Result<Value, Response> {
+    async fn read_json(&self, mut body: CodexBodyStream) -> Result<Value, &'static str> {
         let bytes = body
             .collect_bounded(MAX_ACTION_RESPONSE_BYTES)
             .await
-            .map_err(|_| broken())?;
-        let mut payload: Value = serde_json::from_slice(&bytes).map_err(|_| broken())?;
-        delivery::validate_json(&mut payload, self.model.id, self.n).ok_or_else(broken)?;
+            .map_err(|_| "body_read_failed")?;
+        let mut payload: Value = serde_json::from_slice(&bytes).map_err(|_| "invalid_json")?;
+        delivery::validate_json(&mut payload, self.model.id, self.n)?;
         Ok(payload)
     }
 
