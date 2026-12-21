@@ -66,6 +66,11 @@ import { useVmWrite } from './use-vm-write'
 import { vmConfirmClass } from './vm-confirm-dialog'
 import { VmDeleteDialog } from './vm-delete-dialog'
 import { VmDialog } from './vm-dialog'
+import {
+  readPreferences,
+  savePreferences,
+  type ListPreferences,
+} from './vm-list-columns'
 import { pageRows, VmTable } from './vm-list-table'
 import { applicableSort, VmListToolbar } from './vm-list-toolbar'
 import { VmOverview, VmVendorTabs } from './vm-overview'
@@ -281,6 +286,23 @@ export function VmListPage() {
   const isAfoMode =
     me.data?.backend_mode === 'afo' || me.data?.afo_mode?.enabled === true
   const activeKind = !isAdmin && kind === 'gemini' ? 'all' : kind
+  const [preferences, setPreferences] = useState<
+    Partial<Record<VmKindFilter, ListPreferences>>
+  >({})
+  const layout = useMemo(
+    () => preferences[activeKind] ?? readPreferences(activeKind),
+    [preferences, activeKind]
+  )
+  function changeLayout(next: ListPreferences) {
+    setPreferences((prev) => ({ ...prev, [activeKind]: next }))
+    try {
+      savePreferences(activeKind, next)
+    } catch {
+      toast.error('浏览器无法保存列表设置，本页内仍生效', {
+        id: 'vm-list-storage',
+      })
+    }
+  }
   const scoped = useMemo(
     () => filterVms(slots, '', 'all', activeKind),
     [slots, activeKind]
@@ -512,7 +534,12 @@ export function VmListPage() {
                 </Button>
               </p>
             ) : null}
-            <VmOverview vms={scoped} filter={filter} onFilter={changeFilter} />
+            <VmOverview
+              kind={activeKind}
+              vms={scoped}
+              filter={filter}
+              onFilter={changeFilter}
+            />
             <section
               className='mt-3 min-w-0 [--vm-offset:calc(var(--app-header-height)+var(--vm-toolbar-height,56px)+8px)] sm:mt-5 @min-[920px]/vms:rounded-xl @min-[920px]/vms:border @min-[920px]/vms:bg-card @min-[920px]/vms:shadow-xs @min-[920px]/vms:[--vm-offset:112px] [&_:focus:not(search_*)]:scroll-mt-[var(--vm-offset)]'
               onFocusCapture={({ currentTarget, target }) => {
@@ -529,6 +556,8 @@ export function VmListPage() {
             >
               <VmListToolbar
                 kind={activeKind}
+                layout={layout}
+                onLayout={changeLayout}
                 q={q}
                 onSearch={(value) => {
                   setQ(value)
@@ -606,6 +635,8 @@ export function VmListPage() {
               >
                 {list.length ? (
                   <VmTable
+                    kind={activeKind}
+                    layout={layout}
                     vms={list}
                     maxTokens={scoped.reduce(
                       (peak, vm) => Math.max(peak, vm.today_tokens ?? 0),

@@ -54,6 +54,29 @@ describe('vmWindows', () => {
     expect(pro[2].pct).toBe(20)
   })
 
+  it.each([0, 1])(
+    'expires the same Fable snapshot at reset (usage %s)',
+    (usage) => {
+      const reset = '2026-12-21T12:00:00Z'
+      const slot = vm({
+        usage_has_fable: true,
+        utilization_7d_oi: usage,
+        reset_7d_oi: reset,
+      })
+      expect(vmWindows(slot, Date.parse(reset) - 1)[2]).toMatchObject({
+        key: 'fable',
+        pct: usage * 100,
+        reset,
+      })
+      expect(vmWindows(slot, Date.parse(reset))[2]).toMatchObject({
+        key: 'fable',
+        pct: null,
+        reset: null,
+        note: '待刷新',
+      })
+    }
+  )
+
   it('shows an unknown Fable window as unprobed instead of zero', () => {
     const windows = vmWindows(vm({ subscription_type: 'pro' }))
     expect(windows[2]).toMatchObject({
