@@ -18,7 +18,7 @@ Google 账号初始化不再被客户端条款信号误判失败，五款 Codex 
 - **Google 账号初始化**　换了网络或 VPN 后在 AGY CLI 授权的账号，初始化不再因为 `GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT` 这个前置信号直接判死。资格请求改用和宿主 agy 一致的身份，客户端条款类的失败会如实报错。（#4827、#4838）
 - **Google 403 封禁识别**　Google 返回的 403 同时带客户端条款信号和明确封禁码时，会按封禁处理，不再当成普通的客户端不支持、只冷却几秒。本版只改了旧 Node 和 Python 两处，Rust 侧还没跟进。（#4841）
 - **Codex 生图**　`gpt-image-2.6-sunburst`、`gpt-image-2.5-flare`、`gpt-image-2.5-sunburst` 不再因为上游返回的后端型号 `gpt-image-2-codex` 被误判，报 `502 model_mismatch`。这一修复只在本地模拟上游验证过。流式生图返回 `502`（`eof_without_image`）的原因还没查清，本版只补充诊断日志。（#4836）
-- **CRAG memory 目录**　请求没有带 cwd 时，网关会为新 CRAG 还原 memory 目录。这只是 #4806 在 vm2api 这一侧的修复，问题还没彻底解决，CRAG 侧的修复（crag#137）要等本版部署后才能上线。（#4837）
+- **CRAG memory 目录（已知风险）**　请求没有带 cwd 时，网关会为新 CRAG 还原 memory 目录。这只是 #4806 在 vm2api 这一侧的部分修复，问题还没解决；配套的 CRAG 修复（crag#137）要等本版部署后才能上线。这项改动在独立复验中没有通过：有 cwd 的场景下，工具明确读取另一个项目的 memory 时，路径可能被误改写到当前项目（Linux 槽且未开启 memory 对齐 cwd，或 macOS 切到 Linux 时）。后续修复正在进行。（#4837）
 - **Codex 请求兼容**　长会话里修改了 `spawn_agent` 的角色说明后，不再报 `400 conflicting schema`。健康的 `gpt-6.2-sol` 槽位不再因为缺少某个响应头被误判为降级。（#4789、#4792）
 - **面板与内核**　建槽、绑定出口后，概览页会马上显示最新状态。批量把缓存内核装到多个槽位时，不再只成功第一个、其余报 `kernel_pull_busy`。（#4826、#4834）
 
@@ -31,6 +31,7 @@ Google 账号初始化不再被客户端条款信号误判失败，五款 Codex 
 
 - 本版新增数据库迁移 `060_claude_session_trust.sql`。它新建 Claude 会话信任表，并给账号池表加一列带 `CHECK` 约束的字段，不能蓝绿无中断升级，请执行 `deploy/bluegreen/bg-deploy.sh --restart`，预留短暂停机时间。
 - 按自定义请求号查请求日志的脚本或调用方，请改用响应头 `x-kin-ingress-id`。
+- #4837 带有上面提到的 memory 路径误改写风险。用到跨项目 memory 的 Claude 槽位，升级后请留意 memory 读写是否正常。
 - 本版沿用 CRAG `6.0.41`、Claude Code `2.1.348`、CRAGGemini `0.6.55`，配套官方 AGY `1.6.0`。面板和所有平台的推理请求默认由 Rust 处理。
 
 ## 2.0.242 — 2026-12-22
