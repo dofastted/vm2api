@@ -272,7 +272,7 @@ export function VmActionMenu({
                 disabled={
                   env.auth_state === 'disabled' || actions.disablingId === vm.id
                 }
-                onSelect={() => actions.disableGemini?.(vm)}
+                onSelect={() => withTrigger(actions.disableGemini)}
               >
                 <Ban />
                 停用
