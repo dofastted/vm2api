@@ -178,6 +178,13 @@ function GeminiProjectChip({ projectId }: { projectId?: string | null }) {
 export function GeminiRowDetailQuota({ vm, now }: { vm: Vm; now: number }) {
   const env = vm.gemini
   if (!env || env.auth_method !== 'oauth') return null
+  if (env.quota_status?.snapshot_state === 'stale') {
+    return (
+      <p className='hairline-t mt-2.5 pt-2.5 text-xs text-muted-foreground'>
+        额度快照已过期，待刷新
+      </p>
+    )
+  }
   const families = summarizeGeminiQuotaFamilies(env, now)
   const credits = formatGeminiCredits(env.account?.credits)
   if (!families.length && !credits) return null

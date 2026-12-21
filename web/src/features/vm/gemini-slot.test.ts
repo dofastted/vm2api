@@ -1,5 +1,8 @@
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { GeminiEnvironment } from '@/features/import/gemini-environments'
+import { GeminiRowDetailQuota } from './gemini-account-quota'
 import {
   buildProxyMap,
   geminiCapacity,
@@ -341,6 +344,28 @@ describe('Gemini quota window freshness', () => {
       fiveHour: { utilization: null, resetAt: null },
       weekly: { utilization: null, resetAt: null },
     })
+  })
+
+  it('hides stale model percentages in quick view even before reset', () => {
+    const env = environment()
+    env.quota_status!.state = 'available'
+    env.account!.quotas = [
+      { model: env.models[0], remaining_fraction: 0.35, reset_at: future },
+    ]
+    const render = () =>
+      renderToStaticMarkup(
+        createElement(GeminiRowDetailQuota, {
+          vm: geminiSlot(env),
+          now: Date.now(),
+        })
+      )
+    expect(render()).toContain('35%')
+
+    env.quota_status!.snapshot_state = 'stale'
+    const stale = render()
+    expect(stale).not.toContain('35%')
+    expect(stale).not.toContain('role="meter"')
+    expect(stale).toContain('额度快照已过期，待刷新')
   })
 
   it('retains last valid non-expired readings for a stale snapshot', () => {
