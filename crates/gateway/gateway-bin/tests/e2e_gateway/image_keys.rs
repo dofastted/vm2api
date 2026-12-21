@@ -1391,6 +1391,10 @@ async fn image_only_bridges_and_images_use_native_image_ops_and_confirmed_tcp_wr
         assert_eq!(body["model"], expected_model);
         let usage = json!({"input_tokens":10,"output_tokens":100,"input_tokens_details":{"text_tokens":10,"image_tokens":0},"output_tokens_details":{"image_tokens":100}});
         if body["stream"] == true {
+            if prompt == "empty stream" {
+                return ([("content-type", "text/event-stream")], "data: [DONE]\n\n")
+                    .into_response();
+            }
             let frame = format!(
                 "event: image_generation.completed\r\ndata: {{\"type\":\"image_generation.completed\",\r\ndata: \"b64_json\":\"{PNG}\"}}\r\n\r\n"
             );
@@ -1554,6 +1558,12 @@ async fn image_only_bridges_and_images_use_native_image_ops_and_confirmed_tcp_wr
         (image, json!({"model":gpt,"prompt":"partial","n":4}), 200, 2),
         (image, json!({"model":gpt,"prompt":"empty","n":4}), 502, 0),
         (image, json!({"model":gpt,"prompt":"error"}), 502, 0),
+        (
+            image,
+            json!({"model":gpt,"prompt":"empty stream","stream":true}),
+            502,
+            0,
+        ),
         (
             image,
             json!({"model":gpt,"prompt":"draw","stream":true}),

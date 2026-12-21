@@ -289,7 +289,7 @@ impl ImageRequest {
                 .gemini_client()
                 .dispatch_images(vm.as_deref(), self.kind, &self.body, &headers, first, idle)
                 .await
-                .map(|r| (r.status, r.body))
+                .map(|r| (r.status, r.headers, r.body))
         } else {
             let op = if self.kind == "edits" {
                 "images_edit"
@@ -315,9 +315,9 @@ impl ImageRequest {
                     idle,
                 )
                 .await
-                .map(|r| (r.status, r.body))
+                .map(|r| (r.status, r.headers, r.body))
         };
-        let (status, body) = upstream.map_err(|err| {
+        let (status, headers, body) = upstream.map_err(|err| {
             bill.row.upstream_status = Some(i32::from(err.http_status()));
             error(err.http_status(), "image_upstream_failed")
         })?;
@@ -337,17 +337,18 @@ impl ImageRequest {
                 "image_upstream_failed",
             ));
         }
-        if self.stream && !self.bridge && bill.quote.rates.is_none() {
-            return delivery::stream_fixed(body, bill, connection, deadline, lease).await;
-        }
         let (data, boundaries) = if self.stream && !self.bridge {
+            let reader = delivery::EventReader::new(body, &headers);
+            if bill.quote.rates.is_none() {
+                return delivery::stream_fixed(reader, bill, connection, deadline, lease).await;
+            }
             bill.outcome = "cancelled";
-            let result = delivery::read_sse(body, &mut bill).await;
+            let result = delivery::read_sse(reader, &mut bill).await;
             bill.outcome = "failed";
             result?
         } else {
             let mut payload = self.read_json(body).await.map_err(|rejection| {
-                rejection.warn(&bill, "JSON");
+                rejection.warn(&bill, "JSON", None);
                 broken()
             })?;
             if redacted {
