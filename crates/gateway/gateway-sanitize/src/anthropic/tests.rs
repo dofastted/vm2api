@@ -3426,3 +3426,121 @@ fn crag_round2_regressions_guest_home_lowercase_users_multiuser_claude_and_no_cw
         "/home/alice/.claude/projects/-home-alice-repo/memory/MEMORY.md"
     );
 }
+
+/// #4806 (synthetic, de-identified; not the reporter's request). Pins the gateway's current,
+/// intentionally conservative behaviour for a Linux client cwd on a CcNativeCrag slot.
+///
+/// - Same-OS (`slot_os_family = linux`, what a KVM macOS-choice slot with a missing or
+///   <= 6.0.33 recorded version resolves to): the cwd goes out verbatim (#4327) and NO cwd
+///   mapping is recorded, so a guest-HOME path the model may emit is left as-is. The gateway
+///   has no reliable signal that the running kernel re-aligned the cwd (missing version and
+///   genuine 6.0.33 are indistinguishable), and `/home/slotuser/demo-project` can equally be a
+///   real client path, so restoring it would rewrite legitimate client paths.
+/// - Cross-OS (`slot_os_family = darwin`, recorded CRAG >= 6.0.34): the cwd is virtualized
+///   into the slot work root and that slot path restores exactly (#4622).
+#[test]
+fn crag_4806_linux_client_cwd_mapping_follows_resolved_slot_os_only() {
+    let make_req = |cwd: &str| {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-5-5",
+            true,
+        ));
+        req.directives.push(SystemDirective {
+            origin: DirectiveOrigin::OfficialHarness(OfficialHarnessKind::OfficialEnvBlock),
+            role_hint: DirectiveRole::System,
+            position: DirectivePos::Leading,
+            wrapper: ReminderWrapper::Plain,
+            text: format!("# Environment\n - Primary working directory: {cwd}\n - Platform: linux"),
+            cache_control: None,
+            turn_controls: None,
+        });
+        req.items
+            .push(FlatItem::user_text(0, "analyze this project".to_owned()));
+        req.after_parse();
+        AttemptDraft::from_shared(Arc::new(req))
+    };
+    let client = "/home/localuser/demo-project";
+    let guest_aligned = "/home/slotuser/demo-project";
+    let ctx_for = |os: &'static str, work_root: &str| {
+        let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-4806");
+        ctx.slot_os_family = Some(CompactString::const_new(os));
+        ctx.effective_work_root = Some(work_root.to_owned());
+        ctx.slot_guest_home = Some("/home/slotuser".to_owned());
+        ctx
+    };
+
+    // 1. Linux-resolved slot (KVM macOS choice with missing / <= 6.0.33 version, or a plain
+    //    Linux / Docker Linux slot): verbatim outbound, no mapping, nothing rewritten back.
+    let mut same = make_req(client);
+    AnthropicPreSanitizer
+        .sanitize(&mut same, &ctx_for("linux", "/home/slotuser/work"))
+        .unwrap();
+    assert!(!same.caller_cwd_virtualized);
+    assert_eq!(same.outbound_caller_cwd.as_deref(), Some(client));
+    assert_eq!(
+        same.id_map.restore_virtual_paths_in_text(client),
+        client,
+        "the real client cwd is never rewritten"
+    );
+    // Exact collision: a legitimate client path equal to the would-be guest alignment must be
+    // left untouched; the gateway cannot tell it apart from a kernel-aligned slot path.
+    assert_eq!(
+        same.id_map
+            .restore_virtual_paths_in_text(&format!("cd {guest_aligned} && ls -la")),
+        format!("cd {guest_aligned} && ls -la")
+    );
+    assert_eq!(
+        same.id_map
+            .restore_virtual_paths_in_json(&format!(r#"{{"command":"cd {guest_aligned}"}}"#)),
+        format!(r#"{{"command":"cd {guest_aligned}"}}"#)
+    );
+
+    // 2. Darwin-resolved slot (recorded CRAG >= 6.0.34): virtualized and restored exactly.
+    let mac_root = concat!("/", "Users", "/slotuser/work");
+    let mac_cwd = format!("{mac_root}/demo-project");
+    let mut cross = make_req(client);
+    AnthropicPreSanitizer
+        .sanitize(&mut cross, &ctx_for("darwin", mac_root))
+        .unwrap();
+    assert!(cross.caller_cwd_virtualized);
+    assert_eq!(cross.outbound_caller_cwd.as_deref(), Some(mac_cwd.as_str()));
+    assert_eq!(
+        cross
+            .id_map
+            .restore_virtual_paths_in_text(&format!("cd {mac_cwd} && ls -la")),
+        format!("cd {client} && ls -la")
+    );
+    assert_eq!(
+        cross
+            .id_map
+            .restore_virtual_paths_in_json(&format!(r#"{{"command":"cd {mac_cwd}/src"}}"#)),
+        format!(r#"{{"command":"cd {client}/src"}}"#)
+    );
+    // Even on the virtualized path, the guest-HOME form is not a recorded mapping.
+    assert_eq!(
+        cross.id_map.restore_virtual_paths_in_text(guest_aligned),
+        guest_aligned
+    );
+
+    // 3. No caller cwd in the request (#4421 / #4429): on both resolutions the gateway forwards
+    //    no `caller_cwd` and fabricates none from the slot work root or guest HOME.
+    for (os, root) in [("linux", "/home/slotuser/work"), ("darwin", mac_root)] {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-5-5",
+            true,
+        ));
+        req.items
+            .push(FlatItem::user_text(0, "analyze this project".to_owned()));
+        req.after_parse();
+        let mut none = AttemptDraft::from_shared(Arc::new(req));
+        AnthropicPreSanitizer
+            .sanitize(&mut none, &ctx_for(os, root))
+            .unwrap();
+        assert!(none.caller_cwd_resolved, "{os}");
+        assert_eq!(none.detected_caller_cwd, None, "{os}");
+        assert_eq!(none.outbound_caller_cwd, None, "{os}");
+        assert!(!none.caller_cwd_virtualized, "{os}");
+    }
+}
