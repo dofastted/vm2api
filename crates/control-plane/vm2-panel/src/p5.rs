@@ -68,6 +68,10 @@ impl JevModelLister for NoModelLister {
 #[async_trait]
 pub trait ScopeVms: Send + Sync {
     async fn vms_with_quota(&self) -> Vec<Value>;
+    /// Gemini environments of the host (they have no slot file).
+    async fn gemini_envs(&self) -> Vec<Value> {
+        Vec::new()
+    }
 }
 
 pub struct NoScopeVms;

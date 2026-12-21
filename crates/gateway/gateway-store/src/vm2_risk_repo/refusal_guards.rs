@@ -103,11 +103,7 @@ impl RefusalGuardsRepo {
         preview = COALESCE(excluded.preview, refusal_guards.preview),
         signature = COALESCE(excluded.signature, refusal_guards.signature),
         chunk_signatures = COALESCE(excluded.chunk_signatures, refusal_guards.chunk_signatures),
-        expires_at = CASE
-          WHEN refusal_guards.expires_at IS NULL THEN NULL
-          WHEN excluded.expires_at IS NULL THEN NULL
-          ELSE excluded.expires_at
-        END
+        expires_at = COALESCE(excluded.expires_at, refusal_guards.expires_at)
       RETURNING *",
                 &[
                     &fp,

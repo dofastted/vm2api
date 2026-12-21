@@ -384,6 +384,61 @@ pub fn clean_ask(text: &[u16]) -> JsString {
     .to_vec()
 }
 
+/// Openings of messages a client writes by itself (Claude Code hooks, compaction, suggestions).
+const CLIENT_TEMPLATE_PREFIXES: &[&str] = &[
+    "<local-command-caveat>",
+    "<local-command-stdout>",
+    "<command-name>",
+    "<command-message>",
+    "[suggestion mode:",
+    "<tools-used-before-summary>",
+    "&lt;tools-used-before-summary>",
+    "this session is being continued from a previous conversation",
+    "this is an efficiency nudge",
+    "[request interrupted by user",
+];
+
+/// Continuations and probes that are long enough to pass the width check.
+const LOW_SIGNAL_PHRASES: &[&str] = &[
+    "please continue",
+    "continue from where you left off",
+    "connection test",
+    "this is a test message",
+];
+
+/// Display width (CJK counts double) below which a text says too little to identify a refusal.
+const LOW_SIGNAL_MAX_WIDTH: usize = 16;
+
+/// Text that must never be remembered as, or matched against, a refused prompt: short or
+/// repetitive text, continuation / probe words and client templates. Thousands of unrelated
+/// requests share these, so one refusal would block all of them.
+pub fn is_low_signal_text(text: &[u16]) -> bool {
+    let raw = vm2_jscompat::string::lossy(trim(text)).to_lowercase();
+    let cleaned = vm2_jscompat::string::lossy(&clean_ask(text)).to_lowercase();
+    if CLIENT_TEMPLATE_PREFIXES
+        .iter()
+        .any(|p| raw.starts_with(p) || cleaned.trim_start().starts_with(p))
+    {
+        return true;
+    }
+    let mut width = 0;
+    let mut distinct = std::collections::HashSet::new();
+    for c in cleaned.chars().filter(|c| c.is_alphanumeric()) {
+        width += if c.is_ascii() { 1 } else { 2 };
+        distinct.insert(c);
+    }
+    let bare = cleaned.trim_matches(|c: char| !c.is_alphanumeric());
+    width < LOW_SIGNAL_MAX_WIDTH || distinct.len() < 5 || LOW_SIGNAL_PHRASES.contains(&bare)
+}
+
+/// Whether the latest ask of a request is low-signal. Attachments identify a request on their own.
+pub fn is_low_signal_request(inbound: Option<&Value>, body: Option<&Value>) -> bool {
+    refusal_attachments(inbound_or_body(inbound, body)).is_empty()
+        && refusal_ask_turns(inbound, body)
+            .last()
+            .is_none_or(|ask| is_low_signal_text(ask))
+}
+
 /// refusal-guard.mjs:371 `refusalPreview(body, inbound)`: the latest cleaned ask, 240 units.
 pub fn refusal_preview(body: Option<&Value>, inbound: Option<&Value>) -> JsString {
     let asks: Vec<JsString> = refusal_ask_turns(inbound, body)

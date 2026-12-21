@@ -728,6 +728,42 @@ impl PriceEngine for GatewayPriceEngine {
 
 // ------------------------------------------------------------------------------ scope slots
 
+fn is_gemini_slot(raw: &Value) -> bool {
+    raw.get("gemini").is_some()
+        || raw.get("node_type").and_then(Value::as_str) == Some("gemini_env")
+        || ["platform", "family"].iter().any(|k| {
+            raw.get(k)
+                .and_then(Value::as_str)
+                .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "gemini" | "google"))
+        })
+}
+
+/// A slot file as the risk scope reads it: the panel summary plus account id, platform and quota.
+/// The panel inventory and the data plane both use it, so they agree on platform and plan.
+pub fn scope_slot(raw: &Value, unified: Option<&Value>, now: f64) -> Value {
+    let mut summary = vm2_panel::handlers::slots::summary::summarize_vm(raw, now);
+    if let Value::Object(m) = &mut summary {
+        let account_id = if is_gemini_slot(raw) {
+            m.insert("platform".into(), "google".into());
+            m.insert("family".into(), "gemini".into());
+            raw.pointer("/gemini/account_id")
+                .or_else(|| raw.pointer("/gemini/email"))
+        } else {
+            raw.pointer("/codex/chatgpt_account_id")
+                .or_else(|| raw.pointer("/claude/account_uuid"))
+        };
+        m.insert(
+            "account_id".into(),
+            account_id
+                .or_else(|| raw.get("account_id"))
+                .cloned()
+                .unwrap_or(Value::Null),
+        );
+        m.insert("quota".into(), unified.cloned().unwrap_or(Value::Null));
+    }
+    summary
+}
+
 /// The risk page's scope inventory slots (`jevScopeInventory`).
 pub struct ScopeSlots {
     pub vm_store: Arc<vm2_slot::vm_file::VmStore>,
@@ -742,6 +778,8 @@ impl vm2_panel::p5::ScopeVms for ScopeSlots {
             None => Value::Object(Map::new()),
         };
         let now = vm2_jscompat::time::now_millis();
+        // The environment list knows the plan of a Gemini slot; its slot file does not.
+        let envs = self.gemini_envs().await;
         vm2_slot::vm_file::scan_vm_records(&self.vm_store.vms_dir())
             .0
             .iter()
@@ -749,18 +787,24 @@ impl vm2_panel::p5::ScopeVms for ScopeSlots {
                 let full = vm2_slot::json_bridge::to_serde(
                     &vm2_slot::jscompat_local::json::JsValue::Object(vm.clone()),
                 );
-                let mut summary = vm2_panel::handlers::slots::summary::summarize_vm(&full, now);
+                let summary = vm2_panel::handlers::slots::summary::summarize_vm(&full, now);
                 let quota = vm2_panel::p10::pools::find_account_in(&snap, &summary)
                     .and_then(|a| a.get("unified"))
-                    .filter(|u| vm2_panel::handlers::slots::js::truthy(Some(u)))
-                    .cloned()
-                    .unwrap_or(Value::Null);
-                if let Value::Object(m) = &mut summary {
-                    m.insert("quota".into(), quota);
-                }
-                summary
+                    .filter(|u| vm2_panel::handlers::slots::js::truthy(Some(u)));
+                scope_slot(&full, quota, now)
+            })
+            .filter(|slot| {
+                slot["platform"] != "google" || !envs.iter().any(|env| env["id"] == slot["id"])
             })
             .collect()
+    }
+
+    async fn gemini_envs(&self) -> Vec<Value> {
+        self.state
+            .get()
+            .and_then(|s| s.p10.clone())
+            .map(|d| d.pool_live.gemini_envs())
+            .unwrap_or_default()
     }
 }
 

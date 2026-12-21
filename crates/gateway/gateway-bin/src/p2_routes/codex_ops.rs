@@ -1,14 +1,14 @@
 //! Codex account-op retry chains (unary JSON and SSE stream, kept independent) and `POST /v1/alpha/search`.
 
 use super::{
-    ActionAcquireSpec, ActionBillingLogSpec, MAX_ACTION_RESPONSE_BYTES,
+    ActionAcquireSpec, ActionBillingLogSpec, ActionRisk, MAX_ACTION_RESPONSE_BYTES,
     acquire_action_conc_and_recheck_quota, action_failure_report, action_timeouts_for_codex,
     build_action_acquire_request, build_sanitized_codex_op_headers, classify_action_failed_node,
     codex_account_ref, codex_billing_account_id, desensitize_action_terminal_outcome,
     forward_codex_image_quota_headers, header_trimmed, is_failoverable_action_status,
     parse_json_object_or_400, parse_retry_after_header, prepare_redacted_action_body,
     read_decompressed_request_parts, record_action_billing_and_log, resolve_codex_env_generation,
-    run_action_pre_dispatch_with_deadline, schedule_error_to_response,
+    schedule_error_to_response,
 };
 use crate::handover::InflightGuard;
 use crate::proxy::{
@@ -38,7 +38,6 @@ pub(super) struct CodexAccountOpSpec<'a> {
     pub(super) protocol: &'static str,
     pub(super) model: &'a str,
     pub(super) outbound_body: &'a Value,
-    pub(super) jev_downgrade_pool_id: Option<CompactString>,
     pub(super) exclude_nodes: Vec<NodeKey>,
     pub(super) action_deadline: tokio::time::Instant,
 }
@@ -48,6 +47,7 @@ pub(super) async fn execute_codex_account_op_with_failover(
     api_key: &ApiKeyAuthRecord,
     headers: &HeaderMap,
     spec: CodexAccountOpSpec<'_>,
+    risk: &mut ActionRisk<'_>,
 ) -> Result<(StatusCode, HeaderMap, Value, String, String, u32), Response> {
     if !crate::proxy::authorize_key_operation(api_key, crate::proxy::KeyOperation::Other) {
         return Err(crate::proxy::image_forbidden());
@@ -58,7 +58,6 @@ pub(super) async fn execute_codex_account_op_with_failover(
         protocol,
         model,
         outbound_body,
-        jev_downgrade_pool_id,
         exclude_nodes,
         action_deadline,
     } = spec;
@@ -83,7 +82,9 @@ pub(super) async fn execute_codex_account_op_with_failover(
     )> = None;
     let mut attempts_done: u32 = 0;
 
-    for attempt_idx in 1..=max_attempts {
+    let mut attempt_idx = 0;
+    while attempt_idx < max_attempts {
+        attempt_idx += 1;
         let attempt_rem = action_deadline.saturating_duration_since(tokio::time::Instant::now());
         let attempt_rem_ms = attempt_rem.as_millis().min(u64::MAX as u128) as u64;
         let req_acq = build_action_acquire_request(
@@ -92,14 +93,14 @@ pub(super) async fn execute_codex_account_op_with_failover(
             headers,
             ActionAcquireSpec {
                 image_route: None,
-                request_id: request_id.clone(),
+                request_id: risk.scheduler_request_id(),
                 codex_body: Some(outbound_body),
                 attempt_no: attempt_idx as u32,
                 model_family: ModelFamily::Openai,
                 protocol,
                 model,
                 default_pool: "__virtual_codex__",
-                jev_downgrade_pool_id: jev_downgrade_pool_id.clone(),
+                jev_downgrade_pool_id: risk.downgrade_pool_id(),
                 exclude_nodes: hard_exclude_nodes.clone(),
                 transient_tried_nodes: transient_tried_nodes.clone(),
                 force_no_queue: queue_recovered,
@@ -181,6 +182,14 @@ pub(super) async fn execute_codex_account_op_with_failover(
             }
         };
 
+        if !risk
+            .review(dp, &acquired, &mut active_lease, action_deadline)
+            .await?
+        {
+            // The reviewed account was never used: the reselection is this attempt.
+            attempt_idx -= 1;
+            continue;
+        }
         attempts_done = attempt_idx as u32;
         let node = &acquired.selected_node;
         *node_attempt_counts
@@ -629,6 +638,7 @@ pub(super) async fn execute_codex_account_op_stream_with_failover(
     api_key: &ApiKeyAuthRecord,
     headers: &HeaderMap,
     spec: CodexAccountOpSpec<'_>,
+    risk: &mut ActionRisk<'_>,
 ) -> Result<CodexImageStreamStart, Response> {
     if !crate::proxy::authorize_key_operation(api_key, crate::proxy::KeyOperation::Other) {
         return Err(crate::proxy::image_forbidden());
@@ -639,7 +649,6 @@ pub(super) async fn execute_codex_account_op_stream_with_failover(
         protocol,
         model,
         outbound_body,
-        jev_downgrade_pool_id,
         exclude_nodes,
         action_deadline,
     } = spec;
@@ -657,7 +666,9 @@ pub(super) async fn execute_codex_account_op_stream_with_failover(
     let mut last_err_resp: Option<Response> = None;
     let mut attempts_done: u32;
 
-    for attempt_idx in 1..=max_attempts {
+    let mut attempt_idx = 0;
+    while attempt_idx < max_attempts {
+        attempt_idx += 1;
         let attempt_rem = action_deadline.saturating_duration_since(tokio::time::Instant::now());
         let attempt_rem_ms = attempt_rem.as_millis().min(u64::MAX as u128) as u64;
         let req_acq = build_action_acquire_request(
@@ -666,14 +677,14 @@ pub(super) async fn execute_codex_account_op_stream_with_failover(
             headers,
             ActionAcquireSpec {
                 image_route: None,
-                request_id: request_id.clone(),
+                request_id: risk.scheduler_request_id(),
                 codex_body: Some(outbound_body),
                 attempt_no: attempt_idx as u32,
                 model_family: ModelFamily::Openai,
                 protocol,
                 model,
                 default_pool: "__virtual_codex__",
-                jev_downgrade_pool_id: jev_downgrade_pool_id.clone(),
+                jev_downgrade_pool_id: risk.downgrade_pool_id(),
                 exclude_nodes: hard_exclude_nodes.clone(),
                 transient_tried_nodes: transient_tried_nodes.clone(),
                 force_no_queue: queue_recovered,
@@ -737,6 +748,14 @@ pub(super) async fn execute_codex_account_op_stream_with_failover(
             }
         };
 
+        if !risk
+            .review(dp, &acquired, &mut active_lease, action_deadline)
+            .await?
+        {
+            // The reviewed account was never used: the reselection is this attempt.
+            attempt_idx -= 1;
+            continue;
+        }
         attempts_done = attempt_idx as u32;
         let node = &acquired.selected_node;
         *node_attempt_counts
@@ -1153,7 +1172,7 @@ async fn handle_alpha_search_inner(
         );
     }
 
-    let (jev_downgrade_pool_id, _) = match run_action_pre_dispatch_with_deadline(
+    let mut risk = match ActionRisk::admit(
         dp,
         &api_key,
         &parts.headers,
@@ -1161,12 +1180,10 @@ async fn handle_alpha_search_inner(
         "openai.search",
         &model,
         "__virtual_codex__",
+        ModelFamily::Openai,
         &body,
-        action_deadline,
-    )
-    .await
-    {
-        Ok(v) => v,
+    ) {
+        Ok(risk) => risk,
         Err(resp) => return resp,
     };
 
@@ -1193,10 +1210,10 @@ async fn handle_alpha_search_inner(
                 protocol: "openai.search",
                 model: &model,
                 outbound_body: &outbound,
-                jev_downgrade_pool_id,
                 exclude_nodes: Vec::new(),
                 action_deadline,
             },
+            &mut risk,
         )
         .await
         {

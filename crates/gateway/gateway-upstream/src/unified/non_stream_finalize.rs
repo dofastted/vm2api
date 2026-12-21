@@ -168,7 +168,8 @@ pub(super) struct NativeAnthropicFinalizeArgs<'a> {
     pub(super) upstream_model: &'a str,
     pub(super) target_channel: TargetChannel,
     pub(super) is_official_aux: bool,
-    pub(super) is_auto_mode_classifier: bool,
+    /// Platform of the serving account when a refusal may be written back, else `None`.
+    pub(super) risk_platform: Option<&'static str>,
     pub(super) attempt_outbound_epoch: &'a str,
     pub(super) effective_pre_session_id: &'a Option<CompactString>,
     pub(super) effective_client_session_id: &'a Option<String>,
@@ -212,7 +213,8 @@ pub(super) struct CollectedNonStreamFinalizeArgs<'a> {
     pub(super) is_official_aux: bool,
     pub(super) is_ephemeral_probe: bool,
     pub(super) is_gemini_compact: bool,
-    pub(super) is_auto_mode_classifier: bool,
+    /// Platform of the serving account when a refusal may be written back, else `None`.
+    pub(super) risk_platform: Option<&'static str>,
     pub(super) session_id: &'a CompactString,
     pub(super) attempt_outbound_epoch: &'a str,
     pub(super) effective_pre_session_id: &'a Option<CompactString>,
@@ -265,7 +267,7 @@ impl FailoverRunner {
             upstream_model,
             target_channel,
             is_official_aux,
-            is_auto_mode_classifier,
+            risk_platform,
             attempt_outbound_epoch,
             effective_pre_session_id,
             effective_client_session_id,
@@ -306,7 +308,9 @@ impl FailoverRunner {
                 );
             }
         }
-        if native.stop_reason == FlatStopReason::Refusal && !is_auto_mode_classifier {
+        if let Some(risk_platform) =
+            risk_platform.filter(|_| native.stop_reason == FlatStopReason::Refusal)
+        {
             let risk_principal = RiskPrincipal::for_api_key(
                 &ctx.api_key,
                 resolve_risk_session_id(
@@ -334,7 +338,6 @@ impl FailoverRunner {
                     None,
                     String::new(),
                     Some(refusal_marker),
-                    is_auto_mode_classifier,
                     deadline,
                     inflight_token.clone(),
                 )
@@ -351,7 +354,7 @@ impl FailoverRunner {
                     String::new(),
                     Some(refusal_marker),
                     ctx.api_key.trusts_inbound_device_id() && allow_device_ban,
-                    is_auto_mode_classifier,
+                    risk_platform,
                     deadline,
                     inflight_token.clone(),
                 )
@@ -502,7 +505,7 @@ impl FailoverRunner {
             is_official_aux,
             is_ephemeral_probe,
             is_gemini_compact,
-            is_auto_mode_classifier,
+            risk_platform,
             session_id,
             attempt_outbound_epoch,
             effective_pre_session_id,
@@ -578,7 +581,9 @@ impl FailoverRunner {
             );
         }
 
-        if collected.stop_reason == FlatStopReason::Refusal && !is_auto_mode_classifier {
+        if let Some(risk_platform) =
+            risk_platform.filter(|_| collected.stop_reason == FlatStopReason::Refusal)
+        {
             let risk_principal = RiskPrincipal::for_api_key(
                 &ctx.api_key,
                 resolve_risk_session_id(
@@ -610,7 +615,6 @@ impl FailoverRunner {
                     None,
                     String::new(),
                     Some(refusal_marker),
-                    is_auto_mode_classifier,
                     deadline,
                     inflight_token.clone(),
                 )
@@ -627,7 +631,7 @@ impl FailoverRunner {
                     String::new(),
                     Some(refusal_marker),
                     ctx.api_key.trusts_inbound_device_id() && allow_device_ban,
-                    is_auto_mode_classifier,
+                    risk_platform,
                     deadline,
                     inflight_token.clone(),
                 )

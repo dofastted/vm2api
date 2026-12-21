@@ -14,7 +14,7 @@ sensitive scanners, JEV client) and vm2-risk (stored refusals, device bans, cool
 | S0 population egress guard (off in production) | :533 | `prepare` |
 | S1 third-party capture guard (off in production) | :535-560 | `prepare` |
 | S2 trusted pool (`jev_profile = bypass_trusted`) | :565 | `GateRequest::trusted_pool` |
-| S3 GPT platform / account scope (`scope-wait`) | :571-584 | `prepare` |
+| S3 account scope of the selected account (`scope`); differs from Node, which also looks at the model name | :571-584 | `prepare` → vm2-review `jev_account_in_scope` |
 | S4 auto-mode classifier: running cooldown / device ban only | :588-597 | vm2-risk `classifier_hold` |
 | S5 distill, legacy whole-conversation scan (+ projected v2 inputs, deferred tool review) | :599-633 | `prepare` |
 | S6 running device cooldown (enforce) | :635 | vm2-risk `active_cooldown_block` |
