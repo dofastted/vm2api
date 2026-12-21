@@ -2638,21 +2638,57 @@ def _eligibility_reasons(data):
     return reasons
 
 
-def _client_terms_failure(step, status, data, client, email):
-    """GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT ends the read, as in AGY ("Eligibility check failed").
+_REFUSAL_ERROR_CODES = {
+    "verification_required": "gemini_account_verification_required",
+    "location_unsupported": "gemini_location_unsupported",
+    "ineligible": "gemini_account_ineligible",
+    "client_unsupported": "gemini_client_unsupported",
+}
 
-    The message names the step, the HTTP status, Google's reasons and the client identity sent,
-    so a retry tells whether the identity is what Google refused.
-    """
-    reasons = "、".join(_eligibility_reasons(data)) or _UNSUPPORTED_GOOGLE_TOS
-    message = (
-        f"{step} 返回 HTTP {status}，reason {reasons}；发出的客户端身份 {client}。"
-        "Google 不向该客户端提供此账号所需的服务条款，初始化已停止。请先在官方 agy 中确认该账号可用，再重试初始化"
-    )
+
+def _explicit_refusal(assist_data):
+    """An explicit refusal in a loadCodeAssist 200 that must stop AGY-style activation before
+    any onboardUser. Classified as dev's parse_ineligibility does; ACCOUNT_SUSPENDED, which it
+    does not list, is a suspension. None for an active tier (alternative-tier notes)."""
+    eligibility, url = parse_ineligibility(assist_data, unified_consumer=True)
+    if eligibility:
+        return {
+            "eligibility": eligibility,
+            "error_code": _REFUSAL_ERROR_CODES[eligibility],
+            **({"validation_url": url} if url else {}),
+        }
+    entries = assist_data.get("ineligibleTiers")
+    if (
+        not _active_assist_tier(assist_data, True)
+        and isinstance(entries, list)
+        and any(
+            isinstance(entry, dict) and entry.get("reasonCode") == "ACCOUNT_SUSPENDED"
+            for entry in entries
+        )
+    ):
+        return {
+            "eligibility": "ineligible",
+            "upstream_reason": "ACCOUNT_SUSPENDED",
+            "error_code": "gemini_account_suspended",
+        }
+    return None
+
+
+def _eligibility_failure(step, status, data, client, email, base):
+    """End the read with base's classification and a message naming the step, the status
+    actually answered, every reason Google listed and the client identity sent, so a retry
+    tells whether the identity is what Google refused."""
+    reasons = "、".join(_eligibility_reasons(data)) or base.get("upstream_reason") or "无"
+    rpc = data.get("_rpc_code") if isinstance(data, dict) else None
+    answered = f"HTTP 200（操作结果 RPC {rpc}）" if type(rpc) is int else f"HTTP {status}"
+    if base.get("upstream_reason") == _UNSUPPORTED_GOOGLE_TOS:
+        tail = "Google 不向该客户端提供此账号所需的服务条款，初始化已停止。请先在官方 agy 中确认该账号可用，再重试初始化"
+    else:
+        tail = "Google 给出了明确的账号资格拒绝，初始化已停止"
+    message = f"{step} 返回 {answered}，reason {reasons}；发出的客户端身份 {client}。{tail}"
     return checked(
         "error",
-        **{**_GOOGLE_TOS_ERROR, "error_message": message},
-        **({"http_status": status} if status != 200 else {}),
+        **{**base, "error_message": message},
         **({"email": email} if email else {}),
     )
 
@@ -2681,7 +2717,11 @@ def _onboard_user(proxy_url, base, headers, body):
         error = operation["error"] if isinstance(operation["error"], dict) else {}
         code = error.get("code")
         status = _ONBOARD_RPC_STATUS.get(code, 500) if type(code) is int else 500
-        operation = {"error": {"details": error.get("details"), "reason": error.get("reason") or error.get("reasonCode")}}
+        operation = {
+            "error": {"details": error.get("details"), "reason": error.get("reason") or error.get("reasonCode")},
+            # The HTTP answer was 200; the error is the operation's RPC status.
+            "_rpc_code": code if type(code) is int else None,
+        }
         if status == 500:
             operation["error"]["message"] = "Google onboardUser 项目分配操作失败"
     return status, operation
@@ -2708,12 +2748,13 @@ def probe_oauth_token(
         and token.get("is_gcp_tos") is not True
     )
     unified_file = consumer and token.get("unified") is True
+    explicit_consumer = consumer and token.get("auth_method") in ("consumer", "personal_consumer")
     # AGY 1.6 also writes consumer logins to the legacy file name (auth_method=consumer, no
-    # `unified` flag) and checks eligibility with its CLI identity for those too.
-    cli_identity = unified_file or (
-        cli_build is not None and token.get("auth_method") in ("consumer", "personal_consumer")
-        and token.get("is_gcp_tos") is not True
-    )
+    # `unified` flag) and checks eligibility with its CLI identity for those too. Only an
+    # explicit consumer login sends the installed AGY's build; others keep the fixed one.
+    cli_identity = unified_file or (cli_build is not None and explicit_consumer)
+    if not (cli_build is not None and explicit_consumer):
+        cli_build = None
     # A new login (init) activates the account the way AGY does; later reads of a legacy-file
     # token keep the existing flow, so they never activate an account that already has a tier.
     unified_consumer = unified_file or (cli_identity and stage == "init")
@@ -2734,7 +2775,7 @@ def probe_oauth_token(
             }
         }
     client = primary_ua.split(" (", 1)[0]
-    if cli_identity and (cli_build or AGY_CLI_DEFAULT_BUILD) is AGY_CLI_DEFAULT_BUILD:
+    if cli_identity and cli_build is AGY_CLI_DEFAULT_BUILD:
         client += "（未读到宿主 agy 版本或 cl，用默认值）"
     # Align with Antigravity-Manager: Daily primary -> Prod -> Sandbox.
     assist_base = CODE_ASSIST_DAILY
@@ -2753,9 +2794,13 @@ def probe_oauth_token(
     user_email = text(user_data.get("email"), 254) if user_status == 200 else None
     if assist_status in (400, 403):
         failure = classify_http_error(assist_status, assist_data)
-        if failure.get("upstream_reason") == _UNSUPPORTED_GOOGLE_TOS:
-            return _client_terms_failure(
-                "首查 loadCodeAssist", assist_status, assist_data, client, user_email
+        if (
+            failure.get("upstream_reason") == _UNSUPPORTED_GOOGLE_TOS
+            or _UNSUPPORTED_GOOGLE_TOS in _eligibility_reasons(assist_data)
+        ):
+            # Keeps an explicit account reason Google listed first (e.g. ACCOUNT_SUSPENDED).
+            return _eligibility_failure(
+                "首查 loadCodeAssist", assist_status, assist_data, client, user_email, failure
             )
     client_unsupported = (
         assist_status == 200
@@ -2862,9 +2907,19 @@ def probe_oauth_token(
     onboard_rate_limited = None
     onboard_tier = None
     if assist_status == 200:
+        # AGY-style activation never asks onboardUser for a suspended or refused account.
+        refusal = _explicit_refusal(assist_data) if unified_consumer else None
+        if refusal and stage == "init":
+            return _eligibility_failure(
+                "首查 loadCodeAssist", 200, assist_data, client, user_email, refusal
+            )
         if consumer and _consumer_tos_rejected(assist_data):
-            return _client_terms_failure("首查 loadCodeAssist", 200, assist_data, client, user_email)
-        onboard_tier = select_onboard_tier(assist_data, unified_consumer=unified_consumer)
+            return _eligibility_failure(
+                "首查 loadCodeAssist", 200, assist_data, client, user_email, _GOOGLE_TOS_ERROR
+            )
+        onboard_tier = (
+            None if refusal else select_onboard_tier(assist_data, unified_consumer=unified_consumer)
+        )
         if onboard_tier and onboarded is not None and "project" in onboarded:
             # This call already asked onboardUser before a token refresh: never a second time.
             onboard_project = onboarded["project"]
@@ -2903,8 +2958,13 @@ def probe_oauth_token(
                 )
             if onboard_status == 200:
                 assist_data = onboard_data
+                refusal = _explicit_refusal(assist_data) if unified_consumer else None
+                if refusal and stage == "init":
+                    return _eligibility_failure(step, 200, assist_data, client, user_email, refusal)
                 if consumer and _consumer_tos_rejected(assist_data):
-                    return _client_terms_failure(step, 200, assist_data, client, user_email)
+                    return _eligibility_failure(
+                        step, 200, assist_data, client, user_email, _GOOGLE_TOS_ERROR
+                    )
             elif onboard_status == 429:
                 onboard_rate_limited = (onboard_status, onboard_data)
             else:
@@ -2912,9 +2972,12 @@ def probe_oauth_token(
                     "gemini_inference_timeout" if onboard_status == 504 else "gemini_account_read_failed"
                 )
                 err_info = classify_http_error(onboard_status, onboard_data, default_code=default_code)
-                if err_info.get("upstream_reason") == _UNSUPPORTED_GOOGLE_TOS:
-                    return _client_terms_failure(
-                        step, onboard_status, onboard_data, client, user_email
+                if (
+                    err_info.get("upstream_reason") == _UNSUPPORTED_GOOGLE_TOS
+                    or _UNSUPPORTED_GOOGLE_TOS in _eligibility_reasons(onboard_data)
+                ):
+                    return _eligibility_failure(
+                        step, onboard_status, onboard_data, client, user_email, err_info
                     )
                 reauth = onboard_status == 401 or (
                     imported

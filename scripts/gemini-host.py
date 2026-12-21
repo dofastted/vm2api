@@ -3458,7 +3458,8 @@ def agy_build(agy_path):
                     cand = raw[0].strip() if raw else ""
                     if re.fullmatch(r"\d+\.\d+\.\d+(?:-[a-zA-Z0-9._-]+)?", cand):
                         version = cand
-        except (OSError, subprocess.SubprocessError):
+        except (OSError, ValueError, subprocess.SubprocessError):
+            # ValueError covers undecodable --version output: no version, the pair falls back.
             version = None
         try:
             with agy_path.open("rb") as fh:
