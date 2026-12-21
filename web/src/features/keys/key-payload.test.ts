@@ -121,6 +121,7 @@ describe('API key limit payload', () => {
         permission_tier: 'platform',
         owner_id: null,
         allowed_models: ['gpt-image-2.6-flare', 'gemini-3.1-flash-image'],
+        pool_binding_mode: 'strict_pool',
         allowed_pool_ids: ['a', 'b'],
         default_pool_id: 'a',
         image_billing: { mode: 'per_image', unit_price_usd: 0.1 },
@@ -158,6 +159,46 @@ describe('API key limit payload', () => {
     expect(
       keyLimitsPayload({ ...draft, category: 'oauth' }, 'create')
     ).not.toHaveProperty('image_billing')
+  })
+  it('binds all available resources without pools and rejects mixed bindings', () => {
+    const image: KeyLimitsDraft = {
+      ...draft,
+      image: {
+        key_mode: 'image_only',
+        group_id: 1,
+        permission_tier: 'platform',
+        owner_id: null,
+        pool_binding_mode: 'all_resources',
+        allowed_pool_ids: [],
+        default_pool_id: null,
+        allowed_models: ['gpt-image-2.6-flare'],
+        image_billing: { mode: 'per_image' },
+      },
+    }
+    expect(keyLimitsPayload(image, 'create')).toMatchObject({
+      pool_binding_mode: 'all_resources',
+      default_pool_id: null,
+      allowed_pool_ids: [],
+    })
+    for (const pools of [
+      { allowed_pool_ids: ['a'], default_pool_id: null },
+      { allowed_pool_ids: [], default_pool_id: 'a' },
+    ])
+      expect(() =>
+        keyLimitsPayload(
+          { ...image, image: { ...image.image!, ...pools } },
+          'create'
+        )
+      ).toThrow('默认池')
+    expect(() =>
+      keyLimitsPayload(
+        {
+          ...image,
+          image: { ...image.image!, pool_binding_mode: 'strict_pool' },
+        },
+        'create'
+      )
+    ).toThrow('默认池')
   })
   it('saves Gemini as admin-only OAuth without a VM scope', () => {
     const gemini = {

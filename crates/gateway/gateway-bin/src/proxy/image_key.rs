@@ -24,6 +24,8 @@ impl KeyOperation {
     pub(super) fn classify(req: &Request) -> Self {
         let headers = req.headers();
         let path = req.uri().path();
+        // Reverse proxies may set Connection: upgrade on ordinary HTTP requests.
+        // Only the Upgrade header names a requested protocol switch.
         if [
             "upgrade",
             "sec-websocket-key",
@@ -37,12 +39,6 @@ impl KeyOperation {
         ]
         .iter()
         .any(|name| headers.contains_key(*name))
-            || headers.get_all(header::CONNECTION).iter().any(|v| {
-                v.to_str().is_ok_and(|s| {
-                    s.split(',')
-                        .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
-                })
-            })
             || url::form_urlencoded::parse(req.uri().query().unwrap_or_default().as_bytes())
                 .any(|(name, _)| name.eq_ignore_ascii_case("_method"))
             || path.contains('%')

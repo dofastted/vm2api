@@ -386,6 +386,10 @@ pub(crate) async fn unified_messages_pre_commit_deadline_bounds_slow_ingress_and
         }
     }
     let logs = LogBuf::default();
+    // With only one registered dispatch, tracing caches the first emitting thread's
+    // interest. A parallel timeout without our thread-local subscriber can disable
+    // this shared warn! callsite. Keep both interests registered during capture.
+    let _other_threads = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
     let log_guard = tracing::subscriber::set_default(
         tracing_subscriber::fmt()
             .with_max_level(tracing::Level::WARN)

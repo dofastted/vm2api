@@ -407,6 +407,9 @@ impl SubscriptionHost for SlotSubscriptionHost {
     fn hold_publications(&self) -> Box<dyn FnOnce() + Send> {
         self.kvm.hold()
     }
+    fn forget_kvm_publications(&self) {
+        self.kvm.forget_publications();
+    }
     fn vm_lock_busy(&self, vm_id: &str) -> bool {
         self.registry.lock_busy(vm_id)
     }

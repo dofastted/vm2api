@@ -8,9 +8,7 @@ import { geminiSlot } from './gemini-slot'
 import { VmQuotaActions } from './usage-windows'
 import { VmActionsContext, type VmActions } from './vm-actions-context'
 import { VmActionsProvider } from './vm-actions-provider'
-import { VmHeatmapMatrix } from './vm-heatmap-matrix'
 import { VmTable } from './vm-list-table'
-import { VmRack } from './vm-rack'
 import { VmRowDetail } from './vm-row-detail'
 
 // 记录所有 useQuery 的选项与 `['panel','me']` 的订阅次数（真实 react-query 照常执行）。
@@ -129,11 +127,8 @@ function mutatingCalls() {
 }
 
 const LAYOUTS = {
-  'rack s': () => <VmRack vms={SLOTS} filter='all' size='s' />,
-  'rack m': () => <VmRack vms={SLOTS} filter='all' size='m' />,
-  'rack l': () => <VmRack vms={SLOTS} filter='all' size='l' />,
   list: () => <VmTable vms={SLOTS} />,
-  heatmap: () => <VmHeatmapMatrix vms={SLOTS} />,
+  google: () => <VmTable kind='gemini' vms={SLOTS} />,
 } as const
 
 describe('P1-1 viewers never see or fire Gemini quota writes', () => {
@@ -150,24 +145,21 @@ describe('P1-1 viewers never see or fire Gemini quota writes', () => {
       })
     }
 
-    it(`${role} · list / heatmap expanded row detail: no quota actions, no /health, no full-detail link`, () => {
-      for (const theme of ['default', 'ops'] as const) {
-        const html = page(
-          role,
-          <VmRowDetail
-            id='d'
-            vm={SLOTS[0]}
-            now={Date.parse('2026-12-20T00:00:00Z')}
-            theme={theme}
-            onOpenDetail={() => {}}
-          />
-        )
-        for (const label of QUOTA_BUTTONS) {
-          expect(html, label).not.toContain(`>${label}<`)
-        }
-        expect(html).not.toContain('打开完整详情')
-        expect(html).not.toContain('请求健康')
+    it(`${role} · expanded row detail: no quota actions, no /health, no full-detail link`, () => {
+      const html = page(
+        role,
+        <VmRowDetail
+          id='d'
+          vm={SLOTS[0]}
+          now={Date.parse('2026-12-20T00:00:00Z')}
+          onOpenDetail={() => {}}
+        />
+      )
+      for (const label of QUOTA_BUTTONS) {
+        expect(html, label).not.toContain(`>${label}<`)
       }
+      expect(html).not.toContain('打开完整详情')
+      expect(html).not.toContain('请求健康')
       // P2-4：viewer 不允许读 `/health`，不能挂这个查询。
       expect(
         seen.queries.filter((q) => q.queryKey?.includes('health'))
@@ -179,19 +171,8 @@ describe('P1-1 viewers never see or fire Gemini quota writes', () => {
     })
   }
 
-  it('admin keeps the quota actions, callouts and full-detail link (control)', () => {
-    const rack = page('admin', LAYOUTS['rack l']())
-    for (const label of [
-      '探测额度',
-      '刷新数据',
-      '拉取模型',
-      '重新授权',
-      '去授权',
-    ]) {
-      expect(rack, label).toContain(`>${label}<`)
-    }
-    expect(rack).toContain('更多操作')
-    expect(rack).toContain('role="switch"')
+  it('admin keeps the quota actions, scheduling and full-detail link', () => {
+    expect(page('admin', LAYOUTS.google())).toContain('更多操作')
     const detail = page(
       'admin',
       <VmRowDetail
@@ -201,50 +182,24 @@ describe('P1-1 viewers never see or fire Gemini quota writes', () => {
         onOpenDetail={() => {}}
       />
     )
+    for (const label of QUOTA_BUTTONS) expect(detail).toContain(label)
+    expect(detail).toContain('role="switch"')
     expect(detail).toContain('打开完整详情')
     expect(detail).toContain('请求健康')
   })
 })
 
-// Round 2 P2-3：只读客户没有详情页，列表 / 矩阵的「打开…详情页」、机架整卡的
-// 「查看…详情」都不渲染，Shift+Enter 提示也不出现；行 / 卡片的展开明细照常可用。
-describe('Round 2 P2-3 viewers get no detail-page triggers', () => {
-  const DETAIL_LABELS = (id: string) => [
-    `打开 ${id} 详情页`,
-    `查看 ${id} 详情`,
-    `打开 Gem ${id} 详情页`,
-  ]
-  const EXPANDABLE = new Set(['list', 'heatmap'])
-  for (const role of VIEWERS) {
-    for (const [name, layout] of Object.entries(LAYOUTS)) {
-      it(`${role} · ${name}: no detail button or overlay, expansion kept`, () => {
+describe('account and quick-look triggers', () => {
+  for (const [name, layout] of Object.entries(LAYOUTS)) {
+    it.each([...VIEWERS, 'admin'])(
+      `%s · ${name} keeps accessible quick looks`,
+      (role) => {
         const html = page(role, layout())
-        for (const vm of SLOTS) {
-          for (const label of DETAIL_LABELS(vm.id)) {
-            expect(html, label).not.toContain(label)
-          }
-        }
-        expect(html).not.toContain('打开详情页')
-        expect(html).not.toContain('详情页，')
-        if (EXPANDABLE.has(name)) {
-          // 行 / 卡片主按钮仍是展开开关。
-          expect(html).toContain('aria-expanded="false"')
-        }
+        for (const vm of SLOTS) expect(html).toContain(`展开 ${vm.id} 明细`)
         expect(mutatingCalls()).toEqual([])
-      })
-    }
+      }
+    )
   }
-
-  it.each(Object.keys(LAYOUTS))(
-    'admin keeps the detail trigger on %s (control)',
-    (name) => {
-      const html = page('admin', LAYOUTS[name as keyof typeof LAYOUTS]())
-      const hits = SLOTS.filter((vm) =>
-        DETAIL_LABELS(vm.id).some((label) => html.includes(label))
-      )
-      expect(hits.length, name).toBe(SLOTS.length)
-    }
-  )
 })
 
 describe('P2-1 fail closed without an explicit writable context', () => {
@@ -308,20 +263,10 @@ describe('P2-3 schedulable switch does not subscribe to /me per row', () => {
     return counts
   }
 
-  // 基线（未加只读判断前）：列表每行 2 个 `/me` 订阅（ProxyChip 内既有），
-  // 中卡每行 5 个（ProxyChip ×2、VmRentedMark、额度按钮 ×2），矩阵与行数无关。
-  // 调度开关从 VmActionsContext 取只读标志后，每行订阅数不能再增加。
-  it.each([
-    ['list', (v: Vm[]) => <VmTable vms={v} />, 2],
-    ['rack m', (v: Vm[]) => <VmRack vms={v} filter='all' size='m' />, 5],
-    ['heatmap', (v: Vm[]) => <VmHeatmapMatrix vms={v} />, 0],
-  ] as const)(
-    '%s: /me subscriptions per extra row stay at the baseline',
-    (_name, layout, perRow) => {
-      const [one, thirty] = measure('user', layout)
-      expect(thirty - one).toBe(29 * perRow)
-    }
-  )
+  it('collapsed rows do not subscribe to /me per slot', () => {
+    const [one, thirty] = measure('user', (v) => <VmTable vms={v} />)
+    expect(thirty).toBe(one)
+  })
 
   it('switches render without any /me subscription of their own', async () => {
     const { SchedulableSwitch } = await import('./schedulable-switch')

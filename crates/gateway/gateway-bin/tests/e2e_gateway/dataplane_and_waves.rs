@@ -716,7 +716,7 @@ pub(crate) async fn anthropic_dataplane_enforces_inbound_gates_quota_and_streami
         .unwrap();
     assert_eq!(dis_resp.status(), StatusCode::FORBIDDEN);
 
-    // 2. Blocked client (OpenClaw tool) -> 403 blocked_client
+    // 2. Blocked client (OpenClaw tool) -> 403 client_blocked
     let blk_resp = app
         .clone()
         .oneshot(
@@ -735,7 +735,7 @@ pub(crate) async fn anthropic_dataplane_enforces_inbound_gates_quota_and_streami
     assert_eq!(blk_resp.status(), StatusCode::FORBIDDEN);
     let blk_json: Value =
         serde_json::from_slice(&blk_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(blk_json["error"]["code"], "blocked_client");
+    assert_eq!(blk_json["error"]["code"], "client_blocked");
 
     // 3. Open streaming request #1 (max_concurrency=1) -> holds both InflightGuard AND ConcurrencyPermit
     let resp1 = app
@@ -1210,6 +1210,18 @@ pub(crate) async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_t
 
     // 1. Real UDS mock `kin-codex-kernel` on `data/run/codex-kernel.sock`
     let codex_sock = run_dir.join("codex-kernel.sock");
+    // Implicit WS replay verifies the previous turn's account against the live VM inventory.
+    let vms = tmp.path.join("vms");
+    fs::create_dir_all(&vms).unwrap();
+    fs::write(
+        vms.join("cvm1.json"),
+        json!({
+            "id": "cvm1", "account_type": "codex", "status": "running", "schedulable": true,
+            "kernel_socket": &codex_sock, "codex": {"chatgpt_account_id": "acct-wave3"}
+        })
+        .to_string(),
+    )
+    .unwrap();
     let codex_captured = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
     let codex_cap_srv = Arc::clone(&codex_captured);
     let codex_listener = tokio::net::UnixListener::bind(&codex_sock).unwrap();
@@ -1650,7 +1662,7 @@ pub(crate) async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_t
             loop {
                 let event: Value =
                     serde_json::from_str(&rfc6455_read_server_text(&mut socket).await).unwrap();
-                assert_ne!(event["type"], "error");
+                assert_ne!(event["type"], "error", "WS metadata turn failed: {event}");
                 if event["type"] == "response.completed" {
                     break;
                 }

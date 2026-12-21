@@ -1,9 +1,9 @@
 #![cfg(unix)]
 
+use axum::Router;
 use axum::body::Body;
 use axum::http::{HeaderValue, Method, Request, StatusCode, header};
 use axum::routing::post;
-use axum::{Json, Router};
 use bytes::Bytes;
 use compact_str::CompactString;
 use gateway_bin::{
@@ -21,7 +21,7 @@ use scheduler_proto::{
     BackendNodeConfig, BootstrapRequest, ConfigSnapshot, MemberRole, NodeCapacityConfig, NodeType,
     PoolConfig, PoolMemberConfig, Provider, Role, WeightTierMode,
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -548,8 +548,7 @@ async fn seed_minimal_pg(pool: &PgPool, raw_api_key: &str, quota_usd: f64) {
 }
 
 #[tokio::test]
-async fn websocket_enforces_per_turn_quota_revocation_routing_gates_and_delegates_legacy_completions()
- {
+async fn websocket_enforces_per_turn_quota_revocation_routing_gates_and_native_completions() {
     let Some(pg) = TestPg::open("ws_quota_gate").await else {
         return;
     };
@@ -577,7 +576,7 @@ async fn websocket_enforces_per_turn_quota_revocation_routing_gates_and_delegate
                     let sse = format!(
                         concat!(
                             "event: response.created\ndata: {{\"type\":\"response.created\",\"response\":{{\"id\":\"resp_t{n}\",\"model\":\"gpt-5.4\",\"status\":\"in_progress\"}}}}\n\n",
-                            "event: response.output_text.delta\ndata: {{\"type\":\"response.output_text.delta\",\"delta\":\"Turn {n} OK\"}}\n\n",
+                            "event: response.output_text.delta\ndata: {{\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"Turn {n} OK\"}}\n\n",
                             "event: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"resp_t{n}\",\"model\":\"gpt-5.4\",\"status\":\"completed\",\"output\":[{{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"Turn {n} OK\"}}]}}],\"usage\":{{\"input_tokens\":50000,\"output_tokens\":10000}}}}}}\n\n",
                         ),
                         n = n
@@ -606,37 +605,6 @@ async fn websocket_enforces_per_turn_quota_revocation_routing_gates_and_delegate
                 .await;
             });
         }
-    });
-
-    // 2. Mock hosted Node `:8788` serving authentic OpenAI Legacy `text_completion` for `/v1/completions`.
-    let node_completions_hits = Arc::new(AtomicUsize::new(0));
-    let nc_hits_srv = Arc::clone(&node_completions_hits);
-    let mock_node = Router::new().route(
-        "/v1/completions",
-        post(move |_body: Bytes| {
-            let hits = Arc::clone(&nc_hits_srv);
-            async move {
-                hits.fetch_add(1, Ordering::SeqCst);
-                Json(json!({
-                    "id": "cmpl-node-legacy-1",
-                    "object": "text_completion",
-                    "created": 1_700_000_000,
-                    "model": "gpt-5.4",
-                    "choices": [{
-                        "index": 0,
-                        "text": "Legacy completion from Node",
-                        "logprobs": null,
-                        "finish_reason": "stop"
-                    }],
-                    "usage": { "prompt_tokens": 4, "completion_tokens": 4, "total_tokens": 8 }
-                }))
-            }
-        }),
-    );
-    let node_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let node_addr = node_listener.local_addr().unwrap();
-    let node_task = tokio::spawn(async move {
-        let _ = axum::serve(node_listener, mock_node).await;
     });
 
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
@@ -725,42 +693,19 @@ async fn websocket_enforces_per_turn_quota_revocation_routing_gates_and_delegate
     let ws_state = GatewayHttpState::new(
         Arc::clone(&handover),
         DataplaneMode::All,
-        node_addr.to_string(),
+        "127.0.0.1:1",
         Some(wired.dataplane.clone()),
     )
     .with_dataplane_platforms(DataplanePlatforms::all());
 
-    let app = build_gateway_router(ws_state.clone());
+    let app = build_gateway_router(ws_state);
 
-    // A) `POST /v1/completions` delegates to hosted Node and preserves `object: "text_completion"` (`choices[0].text`)!
-    let legacy_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/v1/completions")
-                .header(header::AUTHORIZATION, format!("Bearer {raw_key}"))
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"model":"gpt-5.4","prompt":"Say hello"}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(legacy_resp.status(), StatusCode::OK);
-    let legacy_bytes = legacy_resp.into_body().collect().await.unwrap().to_bytes();
-    let legacy_json: Value = serde_json::from_slice(&legacy_bytes).unwrap();
-    assert_eq!(legacy_json["object"], "text_completion");
-    assert_eq!(
-        legacy_json["choices"][0]["text"],
-        "Legacy completion from Node"
-    );
-    assert_eq!(node_completions_hits.load(Ordering::SeqCst), 1);
-
-    // B) Open real TCP WebSocket `GET /v1/responses` while key still has $0.01 remaining quota.
+    // Open real TCP WebSocket `GET /v1/responses` while key still has $0.01 remaining quota.
     let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let gw_addr = gw_listener.local_addr().unwrap();
+    let ws_app = app.clone();
     let gw_task = tokio::spawn(async move {
-        let _ = axum::serve(gw_listener, app).await;
+        let _ = axum::serve(gw_listener, ws_app).await;
     });
 
     let mut tcp = TcpStream::connect(gw_addr).await.unwrap();
@@ -783,6 +728,7 @@ async fn websocket_enforces_per_turn_quota_revocation_routing_gates_and_delegate
     loop {
         let frame_txt = rfc6455_read_server_text(&mut tcp).await;
         let v: Value = serde_json::from_str(&frame_txt).unwrap();
+        assert_ne!(v["type"], "error", "WS first turn failed: {v}");
         if v["type"] == "response.completed" {
             break;
         }
@@ -807,7 +753,7 @@ async fn websocket_enforces_per_turn_quota_revocation_routing_gates_and_delegate
         "exhausted key must not dispatch Turn 2 upstream over open WebSocket"
     );
 
-    // C) Restore quota, then disable key mid-session -> Turn 3 rejected with `api_key_disabled`.
+    // Restore quota, then disable key mid-session -> Turn 3 rejected with `api_key_disabled`.
     pg.pool
         .get()
         .await
@@ -831,7 +777,7 @@ async fn websocket_enforces_per_turn_quota_revocation_routing_gates_and_delegate
     assert_eq!(t3_json["error"]["code"], "api_key_disabled");
     assert_eq!(codex_hits.load(Ordering::SeqCst), 1);
 
-    // D) Re-enable key, set `codex.upstream_transport = "http"` -> `generate: false` warmup rejected with `unsupported_prewarm`.
+    // Re-enable key, set `codex.upstream_transport = "http"` -> `generate: false` warmup rejected with `unsupported_prewarm`.
     pg.pool
         .get()
         .await
@@ -861,7 +807,7 @@ async fn websocket_enforces_per_turn_quota_revocation_routing_gates_and_delegate
     assert_eq!(t4_json["status"], 400);
     assert_eq!(t4_json["error"]["code"], "unsupported_prewarm");
 
-    // E) Disable WebSocket in live `routing.json` -> open connection rejects Turn 5 with `websocket_disabled`,
+    // Disable WebSocket in live `routing.json` -> open connection rejects Turn 5 with `websocket_disabled`,
     //    AND new HTTP WebSocket handshake fails with HTTP 403 `websocket_disabled`!
     fs::write(&routing_path, r#"{"websocket":{"enabled":false}}"#).unwrap();
     wired.store.runtime_view.refresh_files_now();
@@ -883,11 +829,32 @@ async fn websocket_enforces_per_turn_quota_revocation_routing_gates_and_delegate
         "expected HTTP 403 websocket_disabled on new handshake, got: {hs2_str}"
     );
 
+    // Rust owns /v1/completions (contracts/routes.json). It bills the same key, so run it
+    // after the WS quota checks and quota increase. Only the first WS turn reached Codex.
+    assert_eq!(codex_hits.load(Ordering::SeqCst), 1);
+    let legacy_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/completions")
+                .header(header::AUTHORIZATION, format!("Bearer {raw_key}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"model":"gpt-5.4","prompt":"Say hello"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(legacy_resp.status(), StatusCode::OK);
+    let legacy_bytes = legacy_resp.into_body().collect().await.unwrap().to_bytes();
+    let legacy_json: Value = serde_json::from_slice(&legacy_bytes).unwrap();
+    assert_eq!(legacy_json["object"], "text_completion");
+    assert_eq!(legacy_json["choices"][0]["text"], "Turn 2 OK");
+    assert_eq!(codex_hits.load(Ordering::SeqCst), 2);
+
     drop(tcp);
     drop(tcp2);
     wired.stop_background_jobs();
     gw_task.abort();
     codex_task.abort();
-    node_task.abort();
     pg.cleanup().await;
 }

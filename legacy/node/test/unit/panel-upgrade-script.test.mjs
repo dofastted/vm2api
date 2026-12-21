@@ -56,6 +56,12 @@ if (args[0] === 'compose') {
   if (fullCmd[0] === 'test' && fullCmd[1] === '-f' && String(fullCmd[2]).includes('vm-maintain.mjs')) {
     process.exit(process.env.HAS_VM_MAINTAIN === '1' ? 0 : 1)
   }
+  if (fullCmd[0] === 'node' && String(fullCmd.at(-1)).endsWith('/deploy/install.sh')) {
+    fs.appendFileSync(process.env.TEST_LOG, JSON.stringify(['installer-url', fullCmd.at(-1)]) + '\n')
+    if (process.env.FAIL_INSTALLER === '1') process.exit(1)
+    process.stdout.write('#!/usr/bin/env bash\n# installer ' + fullCmd.at(-1) + '\n')
+    process.exit(0)
+  }
   if (fullCmd[0] === 'node' && String(fullCmd[1]).includes('update-crag.mjs')) {
     process.exit(process.env.FAIL_UPDATE_CRAG === '1' ? 1 : 0)
   }
@@ -256,6 +262,9 @@ exec ${realGit} "$@"
       root,
       calls: fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse) : [],
       env: fs.readFileSync(path.join(root, '.env'), 'utf8'),
+      installer: fs.existsSync(path.join(root, 'deploy/install.sh'))
+        ? fs.readFileSync(path.join(root, 'deploy/install.sh'), 'utf8')
+        : null,
       version: fs.readFileSync(path.join(root, 'VERSION'), 'utf8'),
       head: source ? (await git('branch', '--show-current')).stdout.trim() : null,
       composeIndex: source ? (await git('show', ':docker-compose.build.yml')).stdout : null,
@@ -466,6 +475,22 @@ test('image upgrade pulls the pinned ARM64 release and records VERSION only afte
     path.join(result.root, 'docker-compose.override.yml'),
     path.join(result.root, overlay.file),
   ])
+})
+
+test('image upgrade refreshes the host deploy/install.sh to the verified tag (#4773)', async () => {
+  const result = await runUpgrade({ source: false })
+  assert.equal(result.code, 0, result.stderr)
+  assert.equal(
+    result.installer,
+    '#!/usr/bin/env bash\n# installer https://raw.githubusercontent.com/dofastted/vm2api/v1.2.7/deploy/install.sh\n',
+  )
+  const failed = await runUpgrade({ source: false, env: { FAIL_INSTALLER: '1' } })
+  assert.equal(failed.code, 0, failed.stderr)
+  assert.equal(failed.installer, null)
+  assert.match(failed.stderr, /WARNING: could not refresh deploy\/install\.sh to v1\.2\.7/)
+  const sourceRun = await runUpgrade()
+  assert.equal(sourceRun.code, 0, sourceRun.stderr)
+  assert.ok(!sourceRun.calls.some((args) => args[0] === 'installer-url'))
 })
 
 test('failed image pull leaves the installed tag and operator .env intact', async () => {

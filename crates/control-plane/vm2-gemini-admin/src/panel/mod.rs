@@ -467,7 +467,10 @@ impl GeminiPanel {
             &req.path,
             body,
             self.deps.control_plane_version.as_deref(),
-            |op, body| async move { maint.call(op, body).await },
+            |op, body| {
+                let maint = Arc::clone(&maint);
+                async move { maint.call(op, body).await }
+            },
         )
         .await;
         PanelAnswer::json(answer.status, answer.body)

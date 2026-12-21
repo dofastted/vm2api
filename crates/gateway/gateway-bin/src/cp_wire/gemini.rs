@@ -28,7 +28,7 @@ use vm2_gemini_admin::gemini_host::error::GeminiError;
 use vm2_gemini_admin::gemini_host::host::{DEFAULT_GEMINI_HOST_SOCKET, HostClient};
 use vm2_gemini_admin::gemini_host::maintenance::{DEFAULT_MAINTENANCE_SOCKET, MaintenanceClient};
 use vm2_gemini_admin::host_api::HostApi;
-use vm2_gemini_admin::panel::{GeminiPanel, GeminiPanelDeps};
+use vm2_gemini_admin::panel::{GeminiPanel, GeminiPanelDeps, MaintenanceApi};
 use vm2_gemini_admin::prefs::{GEMINI_CONFIG_KEY, GEMINI_SLOT_PREFS_KEY, SettingsKv, SlotPrefs};
 use vm2_gemini_admin::subscription::{
     GResult, GeminiCragSubscription, PackageAuthority, PackageTrust, gfail,
@@ -1726,6 +1726,22 @@ fn computer_env(env: &vm2_core::EnvMap) -> vm2_slot::env::SlotEnv {
     s
 }
 
+/// Panel deps carrying the release this image ships (Dockerfile copies VERSION into the project
+/// root; Compose never mounts it). The host's own VERSION can lag behind an image-only upgrade,
+/// so the maintenance gate and its warning compare against this one (#4773).
+fn panel_deps(
+    host: Arc<dyn HostApi>,
+    maintenance: Arc<dyn MaintenanceApi>,
+    project_root: &Path,
+) -> GeminiPanelDeps {
+    let mut deps = GeminiPanelDeps::new(host, maintenance);
+    deps.control_plane_version = std::fs::read_to_string(project_root.join("VERSION"))
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty());
+    deps
+}
+
 /// Inputs of [`build`].
 pub struct GeminiInputs<'a> {
     pub env: &'a vm2_core::EnvMap,
@@ -1798,7 +1814,7 @@ pub async fn build(i: GeminiInputs<'_>) -> GeminiPlane {
             .unwrap_or_default(),
     ));
 
-    let mut deps = GeminiPanelDeps::new(Arc::clone(&host), maintenance);
+    let mut deps = panel_deps(Arc::clone(&host), maintenance, project_root);
     deps.billing = Some(Arc::new(GeminiBilling(Arc::clone(&i.billing))));
 
     // Unified computer identity (SlotComputerIdentity + KinComputer).
@@ -2013,7 +2029,6 @@ mod tests {
     use super::*;
     use http_body_util::BodyExt as _;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use vm2_gemini_admin::panel::MaintenanceApi;
     use vm2_panel::auth::{AuthContext, AuthKind};
     use vm2_panel::handlers::RequestMeta;
     use vm2_panel::handlers::proxies::{
@@ -3602,5 +3617,61 @@ mod tests {
         }
         assert!(batch["gemini-batch-0"]["liveNode"]["node_key"].is_string());
         assert!(batch["gemini-absent"]["liveNode"].is_null());
+    }
+
+    // #4773: only the image was upgraded, so the host bundle and the host VERSION both still say
+    // 2.0.231. The gate must use the image's VERSION and refuse the payload job.
+    #[tokio::test]
+    async fn maintenance_gate_uses_the_image_version_not_the_host_version() {
+        use vm2_gemini_admin::gemini_host::maintenance::MaintenanceOp;
+        struct HostOnOldRelease(parking_lot::Mutex<Vec<MaintenanceOp>>);
+        #[async_trait]
+        impl MaintenanceApi for HostOnOldRelease {
+            async fn call(&self, op: MaintenanceOp, _body: Value) -> Result<Value, GeminiError> {
+                self.0.lock().push(op);
+                Ok(json!({
+                    "available": true,
+                    "service": {"installed": true, "active": true},
+                    "payload": {"state": "installed"},
+                    "releases": [],
+                    "checks": [],
+                    "rollback": {"available": false},
+                    "host_bundle_version": "2.0.231",
+                    "control_plane_version": "2.0.231",
+                }))
+            }
+        }
+        let root =
+            std::env::temp_dir().join(format!("vm2-gemini-image-version-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("VERSION"), "2.0.238\n").unwrap();
+        let maint = Arc::new(HostOnOldRelease(parking_lot::Mutex::new(Vec::new())));
+        let host = Arc::new(FakeGeminiHost {
+            env: None,
+            credential: None,
+            fail_create: false,
+            created_payloads: parking_lot::Mutex::new(Vec::new()),
+        });
+        let panel = Arc::new(GeminiPanel::new(panel_deps(
+            host,
+            Arc::clone(&maint) as Arc<dyn MaintenanceApi>,
+            &root,
+        )));
+        let _ = std::fs::remove_dir_all(&root);
+        let path = "/api/panel/gemini/maintenance/jobs";
+        let (status, body) = resp_json(
+            vm2_gemini_admin::axum_routes::dispatch_buffered(
+                &panel,
+                &panel_meta("POST", path),
+                Some(&admin_auth()),
+                "POST",
+                path,
+                br#"{"action":"update_native"}"#.to_vec(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::CONFLICT, "{body}");
+        assert_eq!(*maint.0.lock(), vec![MaintenanceOp::Status]);
     }
 }

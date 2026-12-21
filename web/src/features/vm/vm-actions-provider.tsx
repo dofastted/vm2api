@@ -110,6 +110,7 @@ export function VmActionsProvider({
   const [supplierTagId, setSupplierTagId] = useState<string | null>(null)
   const [subExpiryId, setSubExpiryId] = useState<string | null>(null)
   const [reclaimTarget, setReclaimTarget] = useState<Vm | null>(null)
+  const [disableTarget, setDisableTarget] = useState<Vm | null>(null)
   const [recoverTarget, setRecoverTarget] = useState<Vm | null>(null)
   const recoverReturnRef = useRef<HTMLElement | null>(null)
   const items = hasExternalSlots ? slots : list.data?.items
@@ -209,16 +210,23 @@ export function VmActionsProvider({
     onError: (error: Error) =>
       toast.error(error.message || '下载原始 JSON 失败'),
   })
+  const disableKey = ['panel', 'disable-gemini', disableTarget?.id]
+  // React Query 通知组件更新 isPending 前，也要拦住连续确认和 Esc。
+  const isDisabling = () => qc.isMutating({ mutationKey: disableKey }) > 0
   const {
+    error: disableError,
+    reset: resetDisable,
     mutate: disableGemini,
     isPending: disablePending,
     variables: disableVars,
   } = useMutation({
+    mutationKey: disableKey,
     mutationFn: (vm: Vm) =>
       api(`${geminiResource(vm.id)}/disable`, { method: 'POST' }),
     onSuccess: async (_data, vm) => {
       await qc.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY })
       toast.success(`已停用 ${vm.name || vm.id}`)
+      setDisableTarget((current) => (current === vm ? null : current))
     },
     onError: onToastError,
   })
@@ -375,7 +383,11 @@ export function VmActionsProvider({
       probeGeminiUsage,
       pullModels,
       ...(isAdmin ? { downloadGeminiJson } : {}),
-      disableGemini,
+      disableGemini: (vm, trigger) => {
+        resetDisable()
+        dialogReturnRef.current = trigger ?? null
+        setDisableTarget(vm)
+      },
       enableGemini,
       recoverAllowed,
       recover: (vm, trigger) => {
@@ -437,7 +449,7 @@ export function VmActionsProvider({
       probeGeminiUsage,
       pullModels,
       downloadGeminiJson,
-      disableGemini,
+      resetDisable,
       enableGemini,
       refreshingId,
       probingUsageId,
@@ -547,6 +559,30 @@ export function VmActionsProvider({
           onOpenChange={(open) => !open && setRecoveryId(null)}
         />
       )}
+      <VmConfirmDialog
+        vm={disableTarget}
+        error={disableError}
+        open={disableTarget != null}
+        onOpenChange={(open) => {
+          if (!open && !isDisabling()) setDisableTarget(null)
+        }}
+        title={`停用 Gemini 环境 ${disableTarget?.name || disableTarget?.id || ''}`}
+        desc={
+          <>
+            环境 {disableTarget?.id} 将退出调度，重新启用后才能接收新请求。
+            {disableTarget?.gemini?.auth_method === 'oauth' &&
+              disableTarget.gemini.crag_license?.scope === 'host' &&
+              '停用时将尝试释放宿主授权名额。若已释放，恢复推理需有效订阅并重新绑定名额。'}
+          </>
+        }
+        confirmText='停用环境'
+        destructive
+        isLoading={disablePending}
+        returnFocusRef={dialogReturnRef}
+        handleConfirm={() => {
+          if (disableTarget && !isDisabling()) disableGemini(disableTarget)
+        }}
+      />
       <VmConfirmDialog
         vm={recoverTarget}
         error={recoverError}

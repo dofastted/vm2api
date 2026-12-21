@@ -25,6 +25,7 @@ import {
   vmSeedQueryOptions,
   vmSeedUploadLogQueryOptions,
 } from './queries'
+import { VmActionMenu } from './vm-action-menu'
 import { VmActionsProvider } from './vm-actions-provider'
 import { VmRowDetail } from './vm-row-detail'
 
@@ -265,6 +266,14 @@ vi.mock('@/components/ui/dropdown-menu', async (importOriginal) => {
     ),
     DropdownMenuContent: ({ children }: { children?: ReactNode }) => (
       <div>{children}</div>
+    ),
+    DropdownMenuCheckboxItem: ({
+      children,
+      checked,
+    }: React.ComponentProps<typeof actual.DropdownMenuCheckboxItem>) => (
+      <div role='menuitemcheckbox' aria-checked={checked === true}>
+        {children}
+      </div>
     ),
     DropdownMenuItem: (
       props: React.ComponentProps<typeof actual.DropdownMenuItem>
@@ -844,6 +853,11 @@ describe('VM today sort wording and query convergence', () => {
     client.setQueryData(['panel', 'me'], { role: 'admin' })
     client.setQueryData(['panel', 'vms'], { items: [] })
 
+    client.setQueryData(['panel', 'gemini-environments'], {
+      available: true,
+      environments: [],
+    })
+
     const noDataPage = renderToStaticMarkup(
       <QueryClientProvider client={client}>
         <VmListPage />
@@ -864,6 +878,52 @@ describe('VM today sort wording and query convergence', () => {
     expect(filteredEmpty).toContain('没有符合当前筛选的槽位。')
     expect(filteredEmpty).toContain('>清除筛选<')
     expect(filteredEmpty).not.toContain('>创建<')
+  })
+
+  it('only posts Gemini disable after confirming the VM menu action', () => {
+    const apiMock = vi.mocked(api).mockReset().mockResolvedValue({ ok: true })
+    const client = new QueryClient()
+    client.setQueryData(['panel', 'me'], { role: 'admin' })
+    const vm = {
+      id: 'gemini-01',
+      name: 'Alpha',
+      gemini: { auth_method: 'oauth', auth_state: 'authorized' },
+    } as import('@/types/panel-vm').Vm
+    detailHarness.hooks = { values: [], cursor: 0 }
+    const renderMenu = () => {
+      detailHarness.hooks!.cursor = 0
+      detailHarness.menuItems.length = 0
+      detailHarness.confirmDialogs.length = 0
+      renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <VmActionsProvider slots={[vm]}>
+            <VmActionMenu vm={vm} />
+          </VmActionsProvider>
+        </QueryClientProvider>
+      )
+    }
+
+    try {
+      renderMenu()
+      const disable = detailHarness.menuItems.find(
+        (item) => item.label === '停用'
+      )
+      expect(disable?.disabled).toBe(false)
+      disable?.onSelect?.()
+      renderMenu()
+      expect(apiMock).not.toHaveBeenCalled()
+      const dialog = detailHarness.confirmDialogs.find((item) => item.open)
+      expect(dialog?.title).toContain(vm.name)
+      expect(dialog?.confirmText).toBe('停用环境')
+      dialog?.handleConfirm?.()
+      expect(apiMock).toHaveBeenCalledExactlyOnceWith(
+        '/api/panel/gemini/environments/gemini-01/disable',
+        { method: 'POST' }
+      )
+    } finally {
+      detailHarness.hooks = null
+      client.clear()
+    }
   })
 
   it('requires typing the slot ID before deleting from VmDetailBody and disables confirm while isLoading', () => {
@@ -2218,26 +2278,175 @@ describe('VM destructive action confirmations', () => {
     }
   })
 
-  it('restores ConfirmDialog returnFocusRef to the non-last row menu trigger for reset, remove, and recover', async () => {
-    const findNodes = (
-      node: ReactNode,
-      pred: (el: ReactElement<Record<string, unknown>>) => boolean
-    ): ReactElement<Record<string, unknown>>[] => {
-      const out: ReactElement<Record<string, unknown>>[] = []
-      const walk = (n: ReactNode) => {
-        if (!n || typeof n !== 'object') return
-        if (Array.isArray(n)) {
-          n.forEach(walk)
-          return
-        }
-        const el = n as ReactElement<Record<string, unknown>>
-        if (pred(el)) out.push(el)
-        if (el.props?.children) walk(el.props.children as ReactNode)
+  const findNodes = (
+    node: ReactNode,
+    pred: (el: ReactElement<Record<string, unknown>>) => boolean
+  ): ReactElement<Record<string, unknown>>[] => {
+    const out: ReactElement<Record<string, unknown>>[] = []
+    const walk = (n: ReactNode) => {
+      if (!n || typeof n !== 'object') return
+      if (Array.isArray(n)) {
+        n.forEach(walk)
+        return
       }
-      walk(node)
-      return out
+      const el = n as ReactElement<Record<string, unknown>>
+      if (pred(el)) out.push(el)
+      if (el.props?.children) walk(el.props.children as ReactNode)
     }
+    walk(node)
+    return out
+  }
 
+  it('keeps keyboard navigation, quick look, page selection and vendor changes independent', async () => {
+    const h = await setupStatefulQueryHarness()
+    const openDetail = vi.fn()
+    vi.doMock('./vm-actions-context', async (importOriginal) => ({
+      ...(await importOriginal<typeof import('./vm-actions-context')>()),
+      useVmActions: () => ({ openDetail, readOnly: false }),
+    }))
+    class FocusTarget {
+      focus = vi.fn()
+      closest(selector: string) {
+        return selector.includes('data-vm-name') ? this : null
+      }
+    }
+    vi.stubGlobal('Element', FocusTarget)
+    try {
+      const { VmListPage } = await import('./list-page')
+      const { VmTable } = await import('./vm-list-table')
+      const { VmListToolbar } = await import('./vm-list-toolbar')
+      const { VmBatchBar } = await import('./vm-batch-bar')
+      const { Tabs } = await import('@/components/ui/tabs')
+      const items = Array.from({ length: 42 }, (_, i) => ({
+        id: `v-${i + 1}`,
+        slot_seq: i + 1,
+        platform: i === 41 ? 'openai' : 'anthropic',
+        availability_state: 'available',
+      }))
+      h.client.setQueryData(['panel', 'me'], { role: 'admin' })
+      h.client.setQueryData(['panel', 'vms'], { items })
+      h.apiMock.mockResolvedValue({ items })
+      let page: ReactNode
+      const view = () =>
+        h.render(() => {
+          page = VmListPage()
+          const table = findNodes(page, (el) => el.type === VmTable)[0]
+          return VmTable(table.props as React.ComponentProps<typeof VmTable>)
+        }, {})
+      let tree = view()
+      const find = (prop: string, value: unknown, index = 0) =>
+        findNodes(tree, (el) => el.props?.[prop] === value)[index].props
+      const selected = () =>
+        (
+          findNodes(page, (el) => el.type === VmBatchBar)[0].props
+            .selectedVms as typeof items
+        ).map((vm) => vm.id)
+      const click = (props: Record<string, unknown>) =>
+        (props.onClick as (event: object) => void)({ shiftKey: false })
+      const togglePage = (next: boolean) =>
+        (
+          find('aria-label', '全选本页槽位').onCheckedChange as (
+            checked: boolean
+          ) => void
+        )(next)
+      const names = [new FocusTarget(), new FocusTarget()]
+      const eye = new FocusTarget()
+      const key = (key: string, index = 0, shiftKey = false) => {
+        const ref = find('role', 'table').ref as { current: unknown }
+        ref.current = {
+          querySelectorAll: () => names,
+          scrollIntoView: vi.fn(),
+          focus: vi.fn(),
+        }
+        const event = {
+          key,
+          shiftKey,
+          preventDefault: vi.fn(),
+          target: names[index],
+          currentTarget: { contains: () => true, querySelector: () => eye },
+        }
+        ;(find('role', 'rowgroup', index).onKeyDown as (event: object) => void)(
+          event
+        )
+        expect(event.preventDefault).toHaveBeenCalled()
+      }
+      key('ArrowDown')
+      expect(names[1].focus).toHaveBeenCalledOnce()
+      key('ArrowUp', 1)
+      expect(names[0].focus).toHaveBeenCalledOnce()
+      click(find('data-quick-look', true))
+      tree = view()
+      expect(find('data-quick-look', true)['aria-expanded']).toBe(true)
+      expect(openDetail).not.toHaveBeenCalled()
+      click(find('data-quick-look', true, 1))
+      tree = view()
+      expect(find('data-quick-look', true)['aria-expanded']).toBe(true)
+      expect(find('data-quick-look', true, 1)['aria-expanded']).toBe(true)
+      key('Escape')
+      tree = view()
+      expect(eye.focus).toHaveBeenCalledOnce()
+      expect(find('data-quick-look', true)['aria-expanded']).toBe(false)
+      expect(find('data-quick-look', true, 1)['aria-expanded']).toBe(true)
+      click(find('data-quick-look', true))
+      tree = view()
+      click(find('children', '全部收起'))
+      tree = view()
+      expect(find('data-quick-look', true)['aria-expanded']).toBe(false)
+      expect(find('data-quick-look', true, 1)['aria-expanded']).toBe(false)
+      key('Enter', 0, true)
+      expect(openDetail).toHaveBeenCalledExactlyOnceWith(items[0])
+      const toolbar = findNodes(page, (el) => el.type === VmListToolbar)[0]
+      ;(toolbar.props.onBatch as () => void)()
+      tree = view()
+      togglePage(true)
+      tree = view()
+      expect(selected()).toHaveLength(20)
+      click(find('children', '下一页'))
+      tree = view()
+      expect(find('aria-label', '全选本页槽位').checked).toBe(false)
+      click(find('aria-label', '选择 v-21'))
+      tree = view()
+      expect(find('aria-label', '全选本页槽位').checked).toBe('indeterminate')
+      expect(selected()).toHaveLength(21)
+      expect(find('data-quick-look', true)['aria-expanded']).toBe(false)
+      expect(openDetail).toHaveBeenCalledTimes(1)
+      click(find('children', '上一页'))
+      tree = view()
+      togglePage(false)
+      tree = view()
+      expect(selected()).toEqual(['v-21'])
+      const bar = findNodes(page, (el) => el.type === VmBatchBar)[0]
+      const controls = VmBatchBar(
+        bar.props as React.ComponentProps<typeof VmBatchBar>
+      )
+      click(
+        findNodes(
+          controls,
+          (el) => el.props?.children === '全选筛选结果 (42)'
+        )[0].props
+      )
+      tree = view()
+      expect(selected()).toHaveLength(42)
+      const tabs = findNodes(page, (el) => el.type === Tabs)[0]
+      ;(tabs.props.onValueChange as (value: string) => void)('gpt')
+      tree = view()
+      expect(
+        findNodes(tree, (el) => el.props?.['data-vm-row'] === true)
+      ).toHaveLength(1)
+      expect(findNodes(page, (el) => el.type === VmBatchBar)).toHaveLength(0)
+      ;(
+        findNodes(page, (el) => el.type === VmListToolbar)[0].props
+          .onBatch as () => void
+      )()
+      view()
+      expect(selected()).toEqual([])
+    } finally {
+      h.unmount()
+      vi.doUnmock('./vm-actions-context')
+    }
+  })
+
+  it('restores ConfirmDialog returnFocusRef to the non-last row menu trigger for reset, remove, and recover', async () => {
     const row1Trigger = { id: 'more-vm-01' } as unknown as HTMLElement
     const row2Trigger = { id: 'more-vm-02' } as unknown as HTMLElement
     const vm1: import('@/types/panel-vm').Vm = {
@@ -3927,6 +4136,34 @@ describe('unified VM detail skeleton and quick look', () => {
         '5h'
       )
     ).toMatchObject({ clock: '12-19 16:30:00', passive: true })
+  })
+
+  it('posts only to the Codex quota endpoint from quick look', () => {
+    const client = new QueryClient()
+    client.setQueryData(['panel', 'me'], { role: 'admin' })
+    vi.mocked(api).mockReset().mockResolvedValue({})
+    detailHarness.hooks = { values: [], cursor: 0 }
+    renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <VmActionsProvider slots={[]}>
+          <VmRowDetail
+            id='quota'
+            vm={{ id: 'o/1', platform: 'openai', has_token: true }}
+            now={Date.now()}
+            onOpenDetail={() => undefined}
+          />
+        </VmActionsProvider>
+      </QueryClientProvider>
+    )
+    const button = detailHarness.buttonClicks.find(
+      (item) => item.label === '刷新额度和积分'
+    )
+    expect(button?.disabled).toBe(false)
+    button?.onClick?.()
+    expect(api).toHaveBeenCalledExactlyOnceWith(
+      '/api/panel/vms/o%2F1/openai-quota/refresh',
+      { method: 'POST' }
+    )
   })
 
   it('renders compact quick-look summary strip in VmRowDetail for non-Gemini VMs', () => {

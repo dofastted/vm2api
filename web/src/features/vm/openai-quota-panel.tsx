@@ -9,7 +9,7 @@ import {
   type CodexCreditsStatusKey,
 } from '@/features/vm/openai-credits'
 import { useVmPerms } from '@/features/vm/vm-perms'
-import { codexWindowMeterLabel, vmWindows } from '@/features/vm/vm-rack-model'
+import { codexWindowMeterLabel, vmWindows } from '@/features/vm/vm-windows'
 import { useOpenaiQuotaActions } from './openai-quota-actions'
 import { VmConfirmDialog } from './vm-confirm-dialog'
 import { VmDialogPending } from './vm-dialog-actions'

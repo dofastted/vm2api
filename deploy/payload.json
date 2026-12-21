@@ -1,7 +1,7 @@
 {
   "repo": "dofastted/vm2api",
   "release": "payload-2026.12.19-kin-computer-3",
-  "crag_release": "payload-2026.12.20-crag-6.0.40",
+  "crag_release": "payload-2026.12.21-crag-6.0.41",
   "crag_debian13_release": {
     "tag": "payload-2026.11.28-crag-debian13-1.1.0",
     "dest_dir": "share/os/crag-debian13",
@@ -160,15 +160,15 @@
     },
     {
       "path": "share/crag/kernels/v2/amd64/crag-v2",
-      "asset": "crag-v2-amd64-v6.0.40-crag-v2",
-      "size": 840208,
-      "sha256": "c5a35f6b308552f90bc482a9e34a36fddc18972f55726213031d52b2f911c01e"
+      "asset": "crag-v2-amd64-v6.0.41-crag-v2",
+      "size": 824336,
+      "sha256": "0ea2983b6dd688c3613c50aa052d39ea3085204c14e4317cf56d62741bcbd9b4"
     },
     {
       "path": "share/crag/kernels/v2/amd64/crag-v2.payload.enc",
-      "asset": "crag-v2-amd64-v6.0.40-crag-v2.payload.enc",
-      "size": 11033420,
-      "sha256": "3b57fd5c674f9742f2d77425710993718a9d14b6c4b8f7ab432e5e7c1eb79cd6"
+      "asset": "crag-v2-amd64-v6.0.41-crag-v2.payload.enc",
+      "size": 11017324,
+      "sha256": "43d8490e08b664a84a23cdda404b26db628be16e6d616cd9a352b82f139e9a81"
     },
     {
       "path": "share/crag/kernels/v2/amd64/kernel.json.example",
@@ -178,9 +178,9 @@
     },
     {
       "path": "share/crag/kernels/v2/amd64/manifest.json",
-      "asset": "crag-v2-amd64-v6.0.40-manifest.json",
-      "size": 4132,
-      "sha256": "e25f91c1e9780b2a7fe9891798bcd5bf53eb9f15e47fe447fc54b675db3e19a3"
+      "asset": "crag-v2-amd64-v6.0.41-manifest.json",
+      "size": 4129,
+      "sha256": "fb4c0da4ae23d5d41140a7e389b3a8b25a2236bf540802736f16345ac08dd0ef"
     },
     {
       "path": "share/crag/kernels/v2/amd64/unpack-note.md",
@@ -191,8 +191,8 @@
     {
       "path": "dist/crag-v2-licensed-amd64.tar.gz",
       "asset": "crag-v2-licensed-amd64.tar.gz",
-      "size": 169132150,
-      "sha256": "0d1713690fd23a4e9fd023ceac97f8e2357f1537852f752c399319b79df1a38e"
+      "size": 169108223,
+      "sha256": "e800c2cf29e0be0913382daa8a5a4de818f721dd48c94f1df700b05ce39d8e98"
     }
   ]
 }

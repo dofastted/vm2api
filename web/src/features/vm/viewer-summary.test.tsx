@@ -1,10 +1,8 @@
 import type { ReactNode } from 'react'
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { ViewerUsage, Vm } from '@/types/panel-vm'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
-import { FleetPulse } from './fleet-pulse'
-import { VmOpsSummaryStrip } from './vm-list-table'
+import { VmOverview } from './vm-overview'
 
 vi.mock('@tanstack/react-router', () => ({
   Link: ({ children }: { children?: ReactNode }) => <a>{children}</a>,
@@ -24,16 +22,21 @@ const USAGE: ViewerUsage = {
 }
 // 槽位本身没有成败字段、全周期花费 999：viewer 视图不能拿它冒充。
 const SLOTS: Vm[] = [
-  { id: 'g-1', has_token: true, lifetime_usage: { cost: 999, tokens: 1 } },
+  {
+    id: 'g-1',
+    has_token: true,
+    today_cost: 999,
+    lifetime_usage: { cost: 999, tokens: 1 },
+  },
 ]
 
 const text = (html: string) => html.replace(/<[^>]*>/g, ' ')
 
 describe('viewer summary labels and sources', () => {
-  it('standard theme: 7-day Key cost and Key success/error, no lifetime label', () => {
+  it('7-day Key cost and Key success/error, no lifetime label', () => {
     const html = text(
       renderToStaticMarkup(
-        <FleetPulse
+        <VmOverview
           vms={SLOTS}
           filter='all'
           onFilter={() => {}}
@@ -51,10 +54,10 @@ describe('viewer summary labels and sources', () => {
     expect(html).not.toContain('网关未上报成败')
   })
 
-  it('standard theme: unknown Key usage shows unknown, not zero success', () => {
+  it('unknown Key usage shows unknown, not zero success', () => {
     const html = text(
       renderToStaticMarkup(
-        <FleetPulse
+        <VmOverview
           vms={SLOTS}
           filter='all'
           onFilter={() => {}}
@@ -64,19 +67,6 @@ describe('viewer summary labels and sources', () => {
     )
     expect(html).toContain('近 7 天消耗 —')
     expect(html).toContain('网关未上报成败')
-    expect(html).not.toContain('全周期总消耗')
-  })
-
-  it('heatmap (ops) summary: labels week_cost as the Key 7-day cost', () => {
-    const html = text(
-      renderToStaticMarkup(
-        <QueryClientProvider client={new QueryClient()}>
-          <VmOpsSummaryStrip vms={SLOTS} viewerUsage={USAGE} />
-        </QueryClientProvider>
-      )
-    )
-    expect(html).toContain('我的 Key 近 7 天消耗')
-    expect(html).toContain('$123.45')
     expect(html).not.toContain('全周期总消耗')
   })
 
@@ -94,7 +84,7 @@ describe('viewer summary labels and sources', () => {
   const pulse = (u: ViewerUsage | null) =>
     text(
       renderToStaticMarkup(
-        <FleetPulse
+        <VmOverview
           vms={SLOTS}
           filter='all'
           onFilter={() => {}}
@@ -102,16 +92,7 @@ describe('viewer summary labels and sources', () => {
         />
       )
     )
-  const strip = (u: ViewerUsage | null) =>
-    text(
-      renderToStaticMarkup(
-        <QueryClientProvider client={new QueryClient()}>
-          <VmOpsSummaryStrip vms={SLOTS} viewerUsage={u} />
-        </QueryClientProvider>
-      )
-    )
-
-  it('standard theme: null usage reads as unreported, never $0 / 0 req', () => {
+  it('null usage reads as unreported, never $0 / 0 req', () => {
     const html = pulse(null)
     expect(html).toContain('我的 Key 今日消耗')
     expect(html).toContain('网关未上报用量')
@@ -121,7 +102,7 @@ describe('viewer summary labels and sources', () => {
     expect(html).not.toContain('$999')
   })
 
-  it('standard theme: a genuine zero shows $0 and 0 req · 0 tok', () => {
+  it('a genuine zero shows $0 and 0 req · 0 tok', () => {
     const html = pulse(ZERO)
     expect(html).toContain('近 7 天消耗 $0')
     expect(html).toContain('0 req · 0 tok')
@@ -129,35 +110,15 @@ describe('viewer summary labels and sources', () => {
     expect(html).not.toContain('近 7 天消耗 —')
   })
 
-  it('heatmap (ops) summary: null usage is — with 未上报', () => {
-    const html = strip(null)
-    expect(html).toContain('我的 Key 近 7 天消耗')
-    expect(html).toMatch(/我的 Key 近 7 天消耗\s+—\s+未上报/)
-    expect(html).not.toContain('$0')
-    expect(html).not.toContain('$999')
-  })
-
-  it('heatmap (ops) summary: a genuine zero shows $0, not —', () => {
-    const html = strip(ZERO)
-    expect(html).toMatch(/我的 Key 近 7 天消耗\s+\$0\b/)
-    expect(html).not.toContain('未上报')
-  })
-
-  it('operators keep the lifetime labels (control)', () => {
-    const pulse = text(
+  it('operators see slot costs and 24-hour requests', () => {
+    const html = text(
       renderToStaticMarkup(
-        <FleetPulse vms={SLOTS} filter='all' onFilter={() => {}} />
+        <VmOverview vms={SLOTS} filter='all' onFilter={() => {}} />
       )
     )
-    expect(pulse).toContain('全周期总消耗 $999')
-    expect(pulse).toContain('7 天窗口成败')
-    const strip = text(
-      renderToStaticMarkup(
-        <QueryClientProvider client={new QueryClient()}>
-          <VmOpsSummaryStrip vms={SLOTS} />
-        </QueryClientProvider>
-      )
-    )
-    expect(strip).toContain('全周期总消耗')
+    expect(html).toContain('今日费用')
+    expect(html).toContain('$999')
+    expect(html).toContain('近 24 小时请求')
+    expect(html).not.toContain('我的 Key')
   })
 })

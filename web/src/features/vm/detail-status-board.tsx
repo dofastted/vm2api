@@ -58,8 +58,8 @@ import { RuntimeChip } from '@/features/vm/runtime-chip'
 import { ClaudeQuotaObservations } from '@/features/vm/usage-windows'
 import { VmMemoryBlock } from '@/features/vm/vm-memory-block'
 import { useVmPerms } from '@/features/vm/vm-perms'
-import { vmWindows } from '@/features/vm/vm-rack-model'
 import { VmSchedulingBlock } from '@/features/vm/vm-scheduling'
+import { codexWindowMode, vmWindows } from '@/features/vm/vm-windows'
 import { telemetryEnabled } from './telemetry-policy'
 import { telemetryStatusLabel } from './telemetry-status'
 
@@ -208,6 +208,7 @@ export function VmStatusBoard(props: Props) {
   const proxyH = proxyHealthOf(vm, proxy)
   const fable = fableCardInfo(vm, fableCap(undefined))
   const windows = vmWindows(vm, now)
+  const weeklyOnly = codexWindowMode(vm) === 'weekly_only'
   const five = windows.find((w) => w.key === '5h')
   const seven = windows.find((w) => w.key === '7d')
   const u5 = five?.pct ?? null
@@ -459,12 +460,19 @@ export function VmStatusBoard(props: Props) {
               </div>
             </div>
             <div className='min-w-0'>
-              <div className='text-xs text-muted-foreground'>5h 窗口</div>
+              <div className='text-xs text-muted-foreground'>
+                {weeklyOnly ? '7d' : '5h'} 窗口
+              </div>
               <div className='mt-0.5 text-lg font-semibold tabular-nums'>
-                {fmtUsd(cost.w, 2)}
+                {fmtUsd(weeklyOnly ? cost7 : cost.w, 2)}
               </div>
               <div className='text-[11px] text-muted-foreground'>
-                {fmtNum(cost.tok)} tok
+                {fmtNum(
+                  weeklyOnly
+                    ? (vm.window_7d_tokens ?? acc.window_7d_tokens)
+                    : cost.tok
+                )}{' '}
+                tok
               </div>
             </div>
             <VmLifetimeMetric

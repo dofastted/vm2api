@@ -844,7 +844,7 @@ function KeyRow({
 
 function scopeText(item: ApiKeyItem): string {
   if (item.key_mode === 'image_only')
-    return `生图专属 · ${item.image_billing?.mode === 'actual' ? '实际价' : item.image_billing?.mode === 'per_request' ? '按次' : '按张'} · ${item.allowed_pool_ids?.length ?? 0} 池`
+    return `生图专属 · ${item.image_billing?.mode === 'actual' ? '实际价' : item.image_billing?.mode === 'per_request' ? '按次' : '按张'} · ${item.pool_binding_mode === 'all_resources' ? '全部可用资源' : `${item.allowed_pool_ids?.length ?? 0} 池`}`
   const defaultPool = item.default_pool_id || item.vm_pool_id
   const allowedCount = (item.allowed_pool_ids || []).length
   if (item.pool_binding_mode === 'strict_pool' || defaultPool) {

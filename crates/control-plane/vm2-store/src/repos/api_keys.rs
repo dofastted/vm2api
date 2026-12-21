@@ -1008,13 +1008,19 @@ impl ApiKeysRepo {
     ) -> Result<ApiKeyRecord> {
         let invalid =
             || StoreError::rejected("invalid_image_pool_binding", "请检查生图密钥用途与默认池");
-        if rec.key_mode != "image_only"
-            || rec.vm_pool_id.is_some()
-            || rec.pool_binding_mode.as_deref() != Some("strict_pool")
-            || !rec
+        let bound = match rec.pool_binding_mode.as_deref() {
+            Some("strict_pool") => rec
                 .default_pool_id
                 .as_ref()
-                .is_some_and(|d| pools.contains(d))
+                .is_some_and(|d| pools.contains(d)),
+            Some(gateway_store::IMAGE_ALL_RESOURCES) => {
+                rec.default_pool_id.is_none() && pools.is_empty()
+            }
+            _ => false,
+        };
+        if rec.key_mode != "image_only"
+            || rec.vm_pool_id.is_some()
+            || !bound
             || pools
                 .iter()
                 .any(|p| p.trim().is_empty() || p.starts_with("__virtual_"))
@@ -1079,7 +1085,8 @@ impl ApiKeysRepo {
                 "UPDATE api_keys SET name=$2, status=$3, max_concurrency=$4, rpm=$5,
                 expires_at=$6, quota_requests=$7, quota=$8, rate_limit_5h=$9, rate_limit_1d=$10,
                 rate_limit_7d=$11, group_id=$12, permission_tier=$13, owner_id=$14,
-                default_pool_id=$15, allowed_models=$16, image_billing=$17, updated_at=$18
+                default_pool_id=$15, allowed_models=$16, image_billing=$17, updated_at=$18,
+                pool_binding_mode=$19
                 WHERE id=$1 RETURNING *",
                 &[
                     &rec.id,
@@ -1100,11 +1107,12 @@ impl ApiKeysRepo {
                     &rec.allowed_models,
                     &rec.image_billing,
                     &now,
+                    &rec.pool_binding_mode,
                 ],
             )
             .await?
         } else {
-            tx.query_one("UPDATE api_keys SET default_pool_id=$1, vm_pool_id=NULL, allowed_models=$2, updated_at=$3 WHERE id=$4 RETURNING *", &[&rec.default_pool_id, &rec.allowed_models, &now, &rec.id]).await?
+            tx.query_one("UPDATE api_keys SET default_pool_id=$1, vm_pool_id=NULL, allowed_models=$2, updated_at=$3, pool_binding_mode=$5 WHERE id=$4 RETURNING *", &[&rec.default_pool_id, &rec.allowed_models, &now, &rec.id, &rec.pool_binding_mode]).await?
         };
         let result = ApiKeyRecord::from_row(&row)?;
         super::scheduler_pools::replace_bindings(

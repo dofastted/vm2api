@@ -335,18 +335,66 @@ function HostSummary({
     ],
   ]
   return (
-    <HostSummaryGrid
-      ariaLabel='CRAG 订阅与运行概况'
-      fields={fields}
-      alertText={
-        runtime?.host_over_limit === true
-          ? '宿主订阅超额，仅超额槽暂停调度'
-          : undefined
-      }
-      footerText='本机与集群的 Docker、KVM 槽共享同一份订阅额度'
-      linkTo='/wrap'
-      linkLabel='前往内核页切换 VM 内核'
-    />
+    <>
+      <HostSummaryGrid
+        ariaLabel='CRAG 订阅与运行概况'
+        fields={fields}
+        alertText={
+          runtime?.host_over_limit === true
+            ? '宿主订阅超额，仅超额槽暂停调度'
+            : undefined
+        }
+        footerText='本机与集群的 Docker、KVM 槽共享同一份订阅额度'
+        linkTo='/wrap'
+        linkLabel='前往内核页切换 VM 内核'
+      />
+      <KvmSyncPending entries={status?.kvm_sync_pending} />
+    </>
+  )
+}
+
+const kvmSyncLabels: Record<
+  NonNullable<CragHostStatus['kvm_sync_pending']>[number]['state'],
+  string
+> = {
+  failed: '同步失败，自动重试中',
+  unverified: '待核对',
+  blocked: '授权无效，已暂停',
+}
+
+/** KVM 槽内的授权与宿主不一致时，按槽列出，便于直接定位（#4793）。 */
+function KvmSyncPending({
+  entries,
+}: {
+  entries?: CragHostStatus['kvm_sync_pending']
+}) {
+  if (!entries?.length) return null
+  return (
+    <section
+      aria-label='KVM 槽授权同步异常'
+      className='rounded-xl border border-destructive/30 bg-destructive/5 px-3.5 py-2.5 text-sm'
+    >
+      <p className='text-xs font-medium text-destructive'>
+        以下 KVM 槽的虚拟机内授权未与宿主订阅同步，内核可能拒绝请求；系统每 15
+        秒自动重试
+      </p>
+      <ul className='mt-1.5 space-y-1'>
+        {entries.map((entry) => (
+          <li
+            key={entry.vm_id}
+            className='flex flex-wrap items-baseline gap-x-2 wrap-anywhere'
+          >
+            <code className='font-mono text-xs'>{entry.vm_id}</code>
+            <Badge
+              variant={entry.state === 'failed' ? 'destructive' : 'outline'}
+            >
+              {kvmSyncLabels[entry.state] ?? entry.state}
+            </Badge>
+            <span className='text-xs text-muted-foreground'>{entry.code}</span>
+          </li>
+        ))}
+      </ul>
+    </section>
   )
 }
 

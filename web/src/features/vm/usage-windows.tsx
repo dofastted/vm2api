@@ -35,7 +35,7 @@ import {
   isReadOnlyActions,
   useOptionalVmActions,
 } from '@/features/vm/vm-actions-context'
-import { vmWindows, type WindowReadout } from '@/features/vm/vm-rack-model'
+import { vmWindows, type WindowReadout } from '@/features/vm/vm-windows'
 import type { WindowTiming } from '@/features/vm/window-timing'
 
 /**
@@ -315,7 +315,7 @@ export function VmUsageWindows({
   className,
 }: {
   vm: Vm
-  /** 调用方持有时钟：机架与列表整页共用一个，不在每行各起计时器。 */
+  /** 调用方持有时钟，避免为每行创建计时器。 */
   now: number
   quiet?: boolean
   quotaActions?: boolean
