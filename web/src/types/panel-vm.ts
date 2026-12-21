@@ -263,6 +263,9 @@ export type CragLicenseResponse = {
   license: CragLicenseStatus
   machine_code: string
   payload_key_id?: string
+  /** The host grant is not confirmed inside this KVM guest yet (retried every 15 s). Says
+   * nothing about the host-side license above. */
+  guest_sync?: { state: 'unverified' | 'failed' | 'blocked'; code: string }
 }
 
 export type VmTelemetryState = {

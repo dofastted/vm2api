@@ -841,6 +841,27 @@ describe('CRAG buyer presentation and activation wire', () => {
     expect(html).toContain('原始状态数据（JSON）')
     expect(html).toContain('vm-licensed')
     expect(html).not.toContain('已绑定 / 可绑定应用锁')
+    expect(html).not.toContain('KVM 槽授权同步异常')
+  })
+
+  it('lists KVM slots whose guest license is not in sync with the host', () => {
+    state.hostStatus = {
+      state: 'active',
+      ready: true,
+      slot_limit: 8,
+      kvm_sync_pending: [
+        {
+          vm_id: 'vm-a',
+          state: 'failed',
+          code: 'crag_subscription_projection_failed',
+        },
+      ],
+    }
+    const html = render()
+    expect(html).toContain('KVM 槽授权同步异常')
+    expect(html).toContain('vm-a')
+    expect(html).toContain('同步失败，自动重试中')
+    expect(html).toContain('crag_subscription_projection_failed')
   })
 
   it('redeems a trimmed host code without a ready slot or checkout target', async () => {

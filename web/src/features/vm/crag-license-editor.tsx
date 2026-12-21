@@ -51,6 +51,17 @@ const licenseMessages: Record<string, string> = {
     '此槽不支持该授权方式。设备兑换码需要本机 Linux Docker 槽。',
 }
 
+/** 宿主侧授权文件有效不代表虚拟机内已同步；这里只报同步状态，不替内核下结论。 */
+const guestSyncMessages: Record<
+  NonNullable<CragLicenseResponse['guest_sync']>['state'],
+  string
+> = {
+  failed:
+    '宿主订阅授权尚未同步到本槽虚拟机，内核可能拒绝请求。系统每 15 秒自动重试，直到确认同步成功。',
+  unverified: '控制面刚启动或切换，正在核对本槽虚拟机内的授权。',
+  blocked: '本槽授权当前无效，已暂停虚拟机内的授权；授权恢复后会自动重新同步。',
+}
+
 const statusLabels: Record<CragLicenseStatus['status'], string> = {
   unlicensed: '未授权',
   valid: '授权有效',
@@ -211,6 +222,11 @@ export function CragLicenseEditor({
         </p>
       ) : null}
       {license ? <CragLicenseSummary license={license} /> : null}
+      {data?.guest_sync ? (
+        <p role='alert' className='text-sm leading-relaxed text-destructive'>
+          {guestSyncMessages[data.guest_sync.state]}（{data.guest_sync.code}）
+        </p>
+      ) : null}
       {statusMessage ? (
         <p
           role='status'

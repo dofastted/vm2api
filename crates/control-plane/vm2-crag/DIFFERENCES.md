@@ -111,6 +111,23 @@ is admitted against the seat limit as usual. The seat limit is checked once, by 
 admission. Test: vm2-kernelops `tests/crag_update_admission.rs` (fails without the fix with the
 production error text).
 
+**C-16 (#4793) KVM guests not confirmed on the host grant are tracked per slot and retried.**
+Node's `restoreKvmBindings` throws one `license_crag_kvm_sync_failed` without naming the slot, and
+the guest it failed on (blocked by `publishLocal`, `sync-pending reason=subscription_blocked`, old
+`entitlement.code`) is only repaired by `admitInference` / `resyncSlotBinding` on a later request.
+Rust has no caller of those two, so such a guest stayed fenced until the host rights changed
+again. Rust keeps `kvm_sync_pending()` (slot → `failed` / `blocked` / `unverified` + code): only a
+delivery the projection confirmed (`Ok(true)`) clears a slot; `Ok(false)` stays `failed`, a block
+stays `blocked` until the license is valid again; stopped or unsubscribed slots are dropped. A new
+process and every `recover()` (startup, leader takeover) mark all running local KVM guests
+`unverified` and drop the delivery cache, so the next pass re-reads each guest's fence and
+digests. The 15 s `crag_subscription_expiry_refresh` job retries them with a 10 s budget per slot,
+15 s per pass. A guest cut short by the pass deadline gets a full budget on the next pass.
+The projection queue releases its pending count when a caller is cancelled.
+`status()` lists `kvm_sync_pending: [{ vm_id, state, code }]`
+(shown on the subscription page), and the per-slot `crag-license` answer carries `guest_sync`
+beside the unchanged host-side license. Tests: `shop::jobs::tests` (4), `kvm::tests` step 7.
+
 ## Not ported here (where it lives instead)
 - Cluster (`node_id`) slots: `publishClusterSubscription` (cluster/crag-subscription-files.mjs),
   `projectRemoteGrant`, `publishRemoteCustomKvmCragLicense` — S10 (Remote driver) implements

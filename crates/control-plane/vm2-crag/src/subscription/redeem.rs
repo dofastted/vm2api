@@ -1242,6 +1242,11 @@ impl HostSubscription {
 
     /// `recover({ useCurrentPackage })`: resume an interrupted redemption / roster change.
     pub async fn recover(&self, use_current_package: bool) -> CragResult<()> {
+        // Startup and leader takeover: a guest another process failed to deliver to is still
+        // fenced on the old grant, and nothing here remembers it. The next retry pass checks
+        // every running local KVM guest against its own state (#4793).
+        self.lock().kvm_reconcile_due = true;
+        self.host.forget_kvm_publications();
         let p = &self.paths;
         if !fsx::exists(&p.intent_file)
             && !fsx::exists(&p.roster_intent_file)

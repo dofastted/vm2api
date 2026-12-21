@@ -141,6 +141,29 @@ impl State {
 /// read-only check of the projected subscription (`kvmCragSubscriptionStatusCommand`).
 pub const CUSTOM_STATUS_SCRIPT: &str = "import ctypes, hashlib, json, os, re, sys\nROOT, RUN = \"/run/vm2api-crag\", \"/run/kin\"\nclass StatFs(ctypes.Structure):\n    _fields_ = [(\"f_type\", ctypes.c_long), (\"_pad\", ctypes.c_byte * 256)]\ndef fs_magic(p):\n    s = StatFs()\n    if ctypes.CDLL(None).statfs(p.encode(), ctypes.byref(s)) != 0: raise OSError()\n    return int(s.f_type) & 0xffffffff\ndef mount_opts(target):\n    found = None\n    for line in open(\"/proc/self/mountinfo\", encoding=\"utf8\"):\n        f = line.split()\n        if len(f) < 6: continue\n        m = re.sub(r\"\\\\([0-7]{3})\", lambda g: chr(int(g.group(1), 8)), f[4])\n        if m == target: found = set(f[5].split(\",\"))\n    return found\ndef same_dir(a, b):\n    sa, sb = os.stat(a, follow_symlinks=False), os.stat(b, follow_symlinks=False)\n    return (sa.st_dev, sa.st_ino) == (sb.st_dev, sb.st_ino)\ntry:\n    if os.geteuid() != 0 or fs_magic(ROOT) != 0x01021994: raise ValueError()\n    lic, host = ROOT + \"/license\", ROOT + \"/host\"\n    for src, dst in ((lic, RUN + \"/crag-license\"), (host, RUN + \"/crag-host\")):\n        if \"ro\" not in (mount_opts(dst) or set()) or not same_dir(src, dst): raise ValueError()\n    if os.path.lexists(host + \"/sync-pending\") or os.path.lexists(lic + \"/sync-pending\"): raise ValueError()\n    fd = os.open(lic + \"/device.json\", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)\n    try: dev = json.loads(os.read(fd, 65537))\n    finally: os.close(fd)\n    mid = open(\"/etc/machine-id\", encoding=\"ascii\").read(64).strip()\n    exp_mid = sys.argv[1] if len(sys.argv) > 1 else None\n    exp_vm = sys.argv[2] if len(sys.argv) > 2 else None\n    if not re.fullmatch(r\"[a-f0-9]{32}\", mid): raise ValueError()\n    if dev.get(\"machine_id_hash\") != hashlib.sha256(mid.encode()).hexdigest(): raise ValueError()\n    if exp_mid is not None and exp_mid != mid: raise ValueError()\n    if exp_vm is not None and exp_vm != dev.get(\"vm_id\"): raise ValueError()\n    print('{\"ok\":true}')\nexcept Exception:\n    sys.stderr.write(\"CRAG guest subscription projection failed\\n\")\n    sys.exit(1)";
 
+/// Releases one slot's pending-projection count when its caller finishes or is dropped.
+struct PendingSlot<'a> {
+    proj: &'a KvmProjection,
+    key: &'a str,
+}
+
+impl Drop for PendingSlot<'_> {
+    fn drop(&mut self) {
+        let mut s = self.proj.st();
+        if let Some(n) = s.pending.get_mut(self.key) {
+            *n -= 1;
+            if *n == 0 {
+                s.pending.remove(self.key);
+                self.proj
+                    .queues
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(self.key);
+            }
+        }
+    }
+}
+
 /// `vm -> bool` seam.
 pub type SlotPredicate = Arc<dyn Fn(&Value) -> bool + Send + Sync>;
 
@@ -271,7 +294,9 @@ impl KvmProjection {
         Ok(())
     }
 
-    /// The per-slot queue (`exclusive(projectRoot, vm, work)`).
+    /// The per-slot queue (`exclusive(projectRoot, vm, work)`). The pending count is released
+    /// by a guard, so a caller that is cancelled while queued (a timed-out job run) does not leak
+    /// it into `crag_subscription_projection_busy` for every later delivery to the slot.
     async fn queued<T>(
         &self,
         vm: &Value,
@@ -287,28 +312,24 @@ impl KvmProjection {
             }
             *n += 1;
         }
+        let _pending = PendingSlot {
+            proj: self,
+            key: &key,
+        };
         let lock = {
             let mut q = self.queues.lock().unwrap_or_else(|e| e.into_inner());
             q.entry(key.clone())
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
                 .clone()
         };
-        let out = {
-            let _g = lock.lock().await;
-            work.await
-        };
-        let mut s = self.st();
-        if let Some(n) = s.pending.get_mut(&key) {
-            *n -= 1;
-            if *n == 0 {
-                s.pending.remove(&key);
-                self.queues
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&key);
-            }
-        }
-        out
+        let _g = lock.lock().await;
+        work.await
+    }
+
+    /// Forget what this process delivered to local guests: the next delivery to each checks the
+    /// guest's own `sync-pending` fence and file digests (startup / leader takeover, #4793).
+    pub fn forget_publications(&self) {
+        *self.st().root_gens.entry(self.root.clone()).or_insert(0) += 1;
     }
 
     /// `running(vm, run)`.
@@ -904,5 +925,25 @@ mod tests {
             .map(|(op, _)| op.clone())
             .collect();
         assert_eq!(ops, vec!["status", "clear", "publish_universal"]);
+
+        // 7. Callers cancelled while queued behind a slow delivery (a timed-out job run) release
+        //    their pending count; otherwise the slot answers `projection_busy` forever (#4793).
+        use futures_util::FutureExt as _;
+        let key = proj.slot_key(&vm);
+        let gate = Arc::new(tokio::sync::Mutex::new(()));
+        proj.queues.lock().unwrap().insert(key, gate.clone());
+        let held = gate.lock().await;
+        let mut queued = Box::pin(proj.publish_license(&vm, true));
+        assert!((&mut queued).now_or_never().is_none());
+        for _ in 1..MAX_PENDING_PROJECTIONS {
+            assert!(
+                Box::pin(proj.publish_license(&vm, true))
+                    .now_or_never()
+                    .is_none()
+            );
+        }
+        drop(queued);
+        drop(held);
+        assert!(proj.publish_license(&vm, true).await.unwrap());
     }
 }
