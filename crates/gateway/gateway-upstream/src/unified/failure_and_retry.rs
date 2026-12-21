@@ -16,6 +16,36 @@ use super::{
 
 pub(super) const MAX_ERROR_SNIPPET_BYTES: usize = 64 * 1024;
 
+/// On authenticated `/internal/v1/messages`, CRAG attaches `x-kin-provider-result` to
+/// provider errors, even when the provider has no request ID. CRAG 6.0.26 has no
+/// positive local marker, so only accept its bare validation shape for private fields.
+pub(super) fn is_crag_local_validation(headers: &HeaderMap, body: &Value) -> bool {
+    if headers.contains_key("x-kin-provider-result")
+        || headers.get("x-kin-upstream-sent").is_some_and(|v| v == "1")
+        || headers.contains_key("request-id")
+        || headers.contains_key("x-request-id")
+        || body["type"] != "error"
+        || body["error"]["type"] != "invalid_request_error"
+        || body.as_object().is_none_or(|obj| obj.len() != 2)
+        || body["error"].as_object().is_none_or(|obj| obj.len() != 2)
+    {
+        return false;
+    }
+    if headers.contains_key(crate::agent_sessions::HEADER_CRAG_EXECUTION_PHASE) {
+        return crate::agent_sessions::has_explicit_pre_execution_marker(headers);
+    }
+    let Some((field, _)) = body["error"]["message"]
+        .as_str()
+        .and_then(|s| s.split_once(" must be "))
+    else {
+        return false;
+    };
+    matches!(
+        field.split('.').next(),
+        Some("cache_ttl" | "session_slots" | "crag_options" | "crag_prompt" | "gateway_policy")
+    )
+}
+
 /// Classify retryable Gemini turn-isolation 503 errors (`"Gemini turn unavailable"`) so they
 /// enter `resolve_unified_pre_commit_failure` and activate account failover instead of returning
 /// 503 immediately.

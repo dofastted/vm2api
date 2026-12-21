@@ -101,6 +101,7 @@ fn make_req(model: &str, family: ModelFamily) -> AcquireRequest {
         protocol: CompactString::const_new(""),
         machine_id: None,
         session_id: CompactString::const_new("s1"),
+        raw_session_id: None,
         legacy_session_id: None,
         session_id_source: None,
         parent_session_id: None,
@@ -781,6 +782,7 @@ async fn anthropic_native_gates_quota_override_fable_weekly_split_large_cold_all
         enabled: true,
         reset_timezone: CompactString::const_new("UTC"),
         tier_limits,
+        ..Default::default()
     };
 
     eng.bootstrap(BootstrapRequest {
@@ -1442,6 +1444,7 @@ async fn anthropic_draining_band_soft_sinks_new_sessions_blocks_new_past_limit_a
         protocol: CompactString::const_new("anthropic"),
         machine_id: None,
         session_id: CompactString::from(sid),
+        raw_session_id: None,
         legacy_session_id: None,
         session_id_source: Some(CompactString::const_new("caller")),
         parent_session_id: None,
@@ -2168,6 +2171,7 @@ async fn per_slot_concurrency_and_rpm_exceed_tier_defaults_without_clamping() {
         protocol: CompactString::const_new("anthropic"),
         machine_id: None,
         session_id: CompactString::from(sid),
+        raw_session_id: None,
         legacy_session_id: None,
         session_id_source: Some(CompactString::const_new("header")),
         parent_session_id: None,
@@ -2306,6 +2310,7 @@ fn codex_vm_honors_per_node_quota_override_limits_and_block_flags() {
         protocol: CompactString::const_new("openai"),
         machine_id: None,
         session_id: CompactString::const_new("s_ov"),
+        raw_session_id: None,
         legacy_session_id: None,
         session_id_source: None,
         parent_session_id: None,
@@ -2444,6 +2449,7 @@ async fn anthropic_exhaustion_guard_applies_even_when_block_on_5h_and_7d_are_dis
         protocol: CompactString::const_new("anthropic"),
         machine_id: None,
         session_id: CompactString::from(sid),
+        raw_session_id: None,
         legacy_session_id: None,
         session_id_source: Some(CompactString::const_new("metadata")),
         parent_session_id: None,
@@ -2609,6 +2615,7 @@ async fn claude_family_never_admits_gemini_env_even_in_google_only_pool() {
         protocol: CompactString::const_new("anthropic"),
         machine_id: None,
         session_id: CompactString::from(sid),
+        raw_session_id: None,
         legacy_session_id: None,
         session_id_source: Some(CompactString::const_new("metadata")),
         parent_session_id: None,

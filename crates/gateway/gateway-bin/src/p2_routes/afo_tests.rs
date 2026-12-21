@@ -176,6 +176,7 @@ fn p2_action_acquire_applies_afo_buyer_scope_for_codex_and_gemini_and_fails_clos
         ActionAcquireSpec {
             image_route: None,
             request_id: CompactString::const_new("req-img-1"),
+            image_route: None,
             codex_body: None,
             attempt_no: 1,
             model_family: ModelFamily::Openai,
@@ -190,7 +191,7 @@ fn p2_action_acquire_applies_afo_buyer_scope_for_codex_and_gemini_and_fails_clos
             max_wait_ms: None,
         },
     )
-    .unwrap();
+    .expect("standard Codex buyer scope");
     assert_eq!(codex_acq.api_key_scope.owner_id, None);
     assert!(!codex_acq.api_key_scope.strict_tenant_only);
     assert_eq!(
@@ -205,6 +206,7 @@ fn p2_action_acquire_applies_afo_buyer_scope_for_codex_and_gemini_and_fails_clos
         ActionAcquireSpec {
             image_route: None,
             request_id: CompactString::const_new("req-search-1"),
+            image_route: None,
             codex_body: None,
             attempt_no: 1,
             model_family: ModelFamily::Gemini,
@@ -219,7 +221,7 @@ fn p2_action_acquire_applies_afo_buyer_scope_for_codex_and_gemini_and_fails_clos
             max_wait_ms: None,
         },
     )
-    .unwrap();
+    .expect("standard Gemini buyer scope");
     assert_eq!(gem_acq.api_key_scope.owner_id, None);
     assert_eq!(
         gem_acq.api_key_scope.allowed_node_keys,
@@ -247,6 +249,7 @@ fn p2_action_acquire_applies_afo_buyer_scope_for_codex_and_gemini_and_fails_clos
         ActionAcquireSpec {
             image_route: None,
             request_id: CompactString::const_new("req-img-deny"),
+            image_route: None,
             codex_body: None,
             attempt_no: 1,
             model_family: ModelFamily::Openai,
@@ -261,7 +264,7 @@ fn p2_action_acquire_applies_afo_buyer_scope_for_codex_and_gemini_and_fails_clos
             max_wait_ms: None,
         },
     )
-    .unwrap();
+    .expect("empty buyer scope still produces an acquire request");
     assert_eq!(
         denied_acq.api_key_scope.owner_id.as_deref(),
         Some(UNOWNED_DENY_SENTINEL)

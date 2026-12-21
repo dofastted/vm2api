@@ -708,3 +708,59 @@ async fn verify_locked(
     }
     Ok(report)
 }
+
+#[tokio::test]
+async fn gateway_verifies_full_scheduler_ledger() {
+    let Ok(url) = std::env::var("TEST_PG_URL") else {
+        return;
+    };
+    let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../migrations");
+    let files = embedded_migrations().unwrap();
+    assert_eq!(files, list_migration_files(&dir).unwrap());
+    let opts = MigrateOptions {
+        lock_scope: LockScope::Schema,
+        ..Default::default()
+    };
+    // dev shipped 055 while 050–054 were reserved for the seat branch.
+    let dev: Vec<_> = files
+        .iter()
+        .filter(|file| file.version.as_str() <= "049" || file.version == "055")
+        .cloned()
+        .collect();
+    let prefixes = std::iter::once(0)
+        .chain(41..=files.len())
+        .map(|n| &files[..n])
+        .chain(std::iter::once(dev.as_slice()));
+    for (prefix, initial) in prefixes.enumerate() {
+        let schema = format!("seat_{}_{}", std::process::id(), prefix);
+        client
+            .batch_execute(&format!(
+                "CREATE SCHEMA {schema}; SET search_path TO {schema}"
+            ))
+            .await
+            .unwrap();
+        run_locked(&client, initial, &opts, &SystemClock)
+            .await
+            .unwrap();
+        let added = run_locked(&client, &files, &opts, &SystemClock)
+            .await
+            .unwrap();
+        let repeated = run_locked(&client, &files, &opts, &SystemClock)
+            .await
+            .unwrap();
+        let result = gateway_store::verify_pg_schema_migrations(&client, &dir, false).await;
+        client
+            .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+            .await
+            .unwrap();
+        assert_eq!(added.len(), files.len() - initial.len());
+        assert!(repeated.is_empty());
+        let report = result.unwrap();
+        assert_eq!(report.verified, files.len());
+        assert!(report.pending_files.is_empty());
+    }
+}

@@ -40,6 +40,27 @@ test('docker entrypoint atomically overwrites claude-code-spec.json on upgrade w
   assert.match(entry, /WRAP_CHANGED=1/)
 })
 
+test('image context excludes SQLite test tools and keeps the offline upgrade script', () => {
+  const ignored = new Set(fs.readFileSync(path.join(root, '.dockerignore'), 'utf8').split(/\r?\n/))
+  assert.ok(ignored.has('legacy/scripts/seed-mock-sqlite.mjs'))
+  assert.ok(ignored.has('legacy/scripts/verify-pg-migration-e2e.mjs'))
+  assert.ok(!ignored.has('legacy/scripts/migrate-sqlite-to-pg.mjs'))
+})
+
+test('both runtime images ship the Rust slot seccomp profiles independently of Node', () => {
+  const dir = 'crates/control-plane/vm2-slot/data/slotdrv'
+  for (const name of ['crag-v2-seccomp.json', 'kvm-vsock-seccomp.json']) {
+    assert.ok(JSON.parse(fs.readFileSync(path.join(root, dir, name), 'utf8')).defaultAction)
+  }
+  for (const rel of SCHEDULER_DOCKERFILES) {
+    const runtime = fs
+      .readFileSync(path.join(root, rel), 'utf8')
+      .split(/^FROM /m)
+      .at(-1)
+    assert.ok(runtime.includes(`COPY ${dir}/*-seccomp.json ./${dir}/`), rel)
+  }
+})
+
 test('control-plane images include the guest AppArmor helper used by remote KVM slots', () => {
   const helper = 'docker/kin-kvm/guest/kin-crag-apparmor'
   assert.ok(fs.existsSync(path.join(root, helper)))
@@ -90,9 +111,10 @@ test('control-plane Dockerfiles cover every cross-directory Rust include_str!/in
   const includes = findCrossDirRustIncludes(root)
   const repoRels = new Set(includes.map((entry) => entry.repoRel))
   assert.ok(repoRels.has('config/claude-code-spec.json'), 'expected claude-code-spec.json include')
-  assert.ok(
-    repoRels.has('legacy/node/src/lib/admin/codex-kernel-updates.json'),
-    'expected codex-kernel-updates.json include',
+  assert.ok(repoRels.has('config/codex-kernel-updates.json'), 'expected codex-kernel-updates.json include')
+  assert.deepEqual(
+    [...repoRels].filter((file) => file.startsWith('legacy/')),
+    [],
   )
   assert.ok(
     [...repoRels].some((p) => p.startsWith('migrations/')),

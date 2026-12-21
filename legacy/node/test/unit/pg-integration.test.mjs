@@ -899,6 +899,13 @@ test('a schema-scoped migration ignores the global lock, serializes its own sche
   })
 })
 
+test('verify-oauth-egress rejects SQLite and returns no rows when PG is unconfigured', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-egress-db-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  await assert.rejects(readPoolRows({ root, env: { VM2API_DB_DRIVER: 'sqlite' } }), { code: 'sqlite_removed' })
+  assert.equal(await readPoolRows({ root, env: {} }), null)
+})
+
 test('verify-oauth-egress readPoolRows queries PostgreSQL proxies table instead of returning null', {
   skip: !PG_URL,
 }, async (t) => {

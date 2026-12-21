@@ -540,7 +540,7 @@ fn extract_system_block_texts(system: Option<&Value>) -> Vec<String> {
     }
 }
 
-fn is_non_zero_uuid(s: &str) -> bool {
+pub fn is_non_zero_uuid(s: &str) -> bool {
     UUID_ANY_LOWER_RE.is_match(s) && s != ALL_ZERO_UUID
 }
 

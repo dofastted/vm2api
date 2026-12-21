@@ -299,7 +299,7 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
             {codex ? (
               <Field label='模型降级' compact>
                 <span className='flex flex-wrap items-center gap-1.5 text-xs'>
-                  <OpenAiDegradationBadge vm={vm} compact showUnknown />
+                  <OpenAiDegradationBadge vm={vm} compact />
                   {vm.openai_degradation?.last_probe_detail ? (
                     <span className='font-mono text-[11px] text-muted-foreground'>
                       {vm.openai_degradation.last_probe_detail}

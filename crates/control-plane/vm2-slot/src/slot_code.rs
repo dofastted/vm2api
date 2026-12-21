@@ -300,6 +300,25 @@ pub fn ensure_slot(
     args: &EnsureSlot,
     now_iso: &str,
 ) -> Result<SlotIdentity, SlotCodeError> {
+    ensure_slot_inner(repo, args, now_iso, false)
+}
+
+/// An explicit create may reuse an id that an older release left marked active.
+/// Reuse its stable code but never copy the previous occupant's contact details.
+pub fn ensure_created_slot(
+    repo: &mut dyn SlotIdentityRepo,
+    args: &EnsureSlot,
+    now_iso: &str,
+) -> Result<SlotIdentity, SlotCodeError> {
+    ensure_slot_inner(repo, args, now_iso, true)
+}
+
+fn ensure_slot_inner(
+    repo: &mut dyn SlotIdentityRepo,
+    args: &EnsureSlot,
+    now_iso: &str,
+    fresh: bool,
+) -> Result<SlotIdentity, SlotCodeError> {
     let p = normalize_slot_provider_str(&args.provider);
     if p.is_empty() {
         return Err(SlotCodeError::Provider(args.provider.clone()));
@@ -313,20 +332,21 @@ pub fn ensure_slot(
     let email = clean(args.email.as_deref());
     let display = clean(args.display_name.as_deref());
     if let Some(existing) = repo.get(&slot_id) {
-        let needs = !existing.active
-            || email
-                .as_ref()
-                .is_some_and(|e| Some(e) != existing.email.as_ref())
-            || display
-                .as_ref()
-                .is_some_and(|d| Some(d) != existing.display_name.as_ref());
-        if !needs {
+        let (email, display_name) = if fresh || !existing.active {
+            (email, display)
+        } else {
+            (
+                email.or_else(|| existing.email.clone()),
+                display.or_else(|| existing.display_name.clone()),
+            )
+        };
+        if existing.active && existing.email == email && existing.display_name == display_name {
             return Ok(existing);
         }
         let row = SlotIdentity {
             raw_id: raw,
-            email: email.or(existing.email.clone()),
-            display_name: display.or(existing.display_name.clone()),
+            email,
+            display_name,
             active: true,
             updated_at: now_iso.to_string(),
             ..existing
@@ -624,4 +644,50 @@ pub fn backfill_slots(
         out.push((provider.to_string(), rows));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod slot_reuse_tests {
+    use super::*;
+
+    fn seed() -> (MemoryRepo, EnsureSlot, SlotIdentity) {
+        let mut repo = MemoryRepo::default();
+        let mut args = EnsureSlot {
+            raw_id: Some("vm-test".into()),
+            provider: "openai".into(),
+            email: Some("old@example.invalid".into()),
+            display_name: Some("old".into()),
+            ..Default::default()
+        };
+        let row = ensure_slot(&mut repo, &args, "t0").unwrap();
+        args.email = None;
+        args.display_name = None;
+        (repo, args, row)
+    }
+
+    #[test]
+    fn reactivation_keeps_the_code_not_the_old_occupant() {
+        let (mut repo, args, old) = seed();
+        assert!(repo.mark_inactive(&old.slot_id, "t1"));
+        let new = ensure_slot(&mut repo, &args, "t2").unwrap();
+        assert!(new.active);
+        assert_eq!(new.slot_code, old.slot_code);
+        assert_eq!(new.slot_seq, old.slot_seq);
+        assert_eq!((new.email, new.display_name), (None, None));
+        assert_eq!(repo.rows.len(), 1);
+    }
+
+    #[test]
+    fn explicit_create_replaces_stale_active_metadata_but_refresh_merges() {
+        let (mut repo, mut args, old) = seed();
+        assert_eq!(ensure_slot(&mut repo, &args, "t1").unwrap(), old);
+        args.display_name = Some("new".into());
+        let updated = ensure_slot(&mut repo, &args, "t2").unwrap();
+        assert_eq!(updated.email, old.email);
+        let new = ensure_created_slot(&mut repo, &args, "t3").unwrap();
+        assert_eq!(new.slot_code, old.slot_code);
+        assert_eq!(new.display_name.as_deref(), Some("new"));
+        assert_eq!(new.email, None);
+        assert_eq!(repo.get(&old.slot_id).unwrap(), new);
+    }
 }

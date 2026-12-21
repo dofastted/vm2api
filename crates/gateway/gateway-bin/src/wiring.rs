@@ -524,7 +524,7 @@ pub async fn refresh_cluster_direct_links_from_db(
     let rows = match store.load_cluster_direct_links().await {
         Ok(rows) => rows,
         Err(e) => {
-            debug!(error = %e, "refresh_cluster_direct_links_from_db failed");
+            warn!(error = %e, "rust topology: refresh_cluster_direct_links_from_db failed");
             return 0;
         }
     };
@@ -1538,7 +1538,7 @@ struct RustTopologyInner {
     manifest_fs: ManifestFsHandle,
     engine: Arc<SchedulerEngine>,
     data_port: Arc<dyn TopologyDataPort>,
-    direct_dialer: Arc<ClusterDirectDialer>,
+    hosted_node_dialer: Option<Arc<ClusterDirectDialer>>,
     google_ai_plan_store: Option<Arc<GoogleAiPlanStore>>,
     live_sources: OnceLock<Arc<LiveSources>>,
     version: AtomicU64,
@@ -1559,7 +1559,7 @@ impl RustTopologyController {
         dataplane_platforms: DataplanePlatforms,
         engine: Arc<SchedulerEngine>,
         store: Arc<GatewayStore>,
-        direct_dialer: Arc<ClusterDirectDialer>,
+        hosted_node_dialer: Option<Arc<ClusterDirectDialer>>,
         google_ai_plan_store: Option<Arc<GoogleAiPlanStore>>,
     ) -> Self {
         Self::with_data_port(
@@ -1568,7 +1568,7 @@ impl RustTopologyController {
             dataplane_platforms,
             engine,
             Arc::new(StoreTopologyDataPort { store }),
-            direct_dialer,
+            hosted_node_dialer,
             google_ai_plan_store,
             CONFIG_SYNC_RETRY_MIN_MS,
         )
@@ -1581,7 +1581,7 @@ impl RustTopologyController {
         dataplane_platforms: DataplanePlatforms,
         engine: Arc<SchedulerEngine>,
         data_port: Arc<dyn TopologyDataPort>,
-        direct_dialer: Arc<ClusterDirectDialer>,
+        hosted_node_dialer: Option<Arc<ClusterDirectDialer>>,
         google_ai_plan_store: Option<Arc<GoogleAiPlanStore>>,
         config_retry_min_ms: u64,
     ) -> Self {
@@ -1598,7 +1598,7 @@ impl RustTopologyController {
                 manifest_fs: ManifestFsHandle(Arc::new(StdManifestFs)),
                 engine,
                 data_port,
-                direct_dialer,
+                hosted_node_dialer,
                 google_ai_plan_store,
                 live_sources: OnceLock::new(),
                 version: AtomicU64::new(initial_ver),
@@ -1846,12 +1846,17 @@ impl RustTopologyController {
             .mark_dirty(now_ms, self.inner.config_retry_min_ms);
     }
 
-    /// Fallback `DataPath` when live in-memory `ClusterManager` (`live_sources.cluster`) is not
-    /// attached yet: PG `cluster_nodes` stores static node registrations (no `status` column), so
-    /// unregistered/removed nodes are treated as `Offline` while registered nodes resolve to
-    /// `Direct` or `Ssh`. Once `live_sources` is attached, live SSH/Direct/Offline reachability is
-    /// owned by `ClusterManager::slot_data_path`.
-    fn data_path_for(&self, vm: &Value, registered_nodes: &HashSet<String>) -> DataPath {
+    fn data_path_for(
+        vm: &Value,
+        cluster: Option<&vm2_cluster::manager::ClusterManager>,
+        hosted_node_dialer: Option<&ClusterDirectDialer>,
+        registered_nodes: &HashSet<String>,
+    ) -> DataPath {
+        // Reachability is per slot. A stored direct-link target cannot override a failed
+        // SSH link, dead relay or unhealthy gate reported by the cluster manager.
+        if let Some(cluster) = cluster {
+            return data_path_of(cluster, vm);
+        }
         let Some(node_id) = vm
             .get("node_id")
             .and_then(Value::as_str)
@@ -1860,10 +1865,15 @@ impl RustTopologyController {
         else {
             return DataPath::Local;
         };
+        // Only the legacy Node control plane owns relays outside this process. During
+        // Rust startup wait for attach_live_sources before admitting remote slots.
+        let Some(dialer) = hosted_node_dialer else {
+            return DataPath::Offline;
+        };
         if !registered_nodes.contains(node_id) {
             return DataPath::Offline;
         }
-        if self.inner.direct_dialer.get_link(node_id).is_some() {
+        if dialer.get_link(node_id).is_some() {
             DataPath::Direct
         } else {
             DataPath::Ssh
@@ -1935,30 +1945,6 @@ impl RustTopologyController {
                         resolve_gate_entry(id, raw, slot_account_uuid, &gathered.by_account);
                     let (worker_proxy, egress_mode) =
                         gathered.worker_files.get(id).cloned().unwrap_or_default();
-                    let data_path = match live_sources {
-                        Some(ls) => match data_path_of(&ls.cluster, raw) {
-                            DataPath::Offline => {
-                                if let Some(node_id) = raw
-                                    .get("node_id")
-                                    .and_then(Value::as_str)
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                {
-                                    if ls.cluster.link(node_id).is_none()
-                                        && self.inner.direct_dialer.get_link(node_id).is_some()
-                                    {
-                                        DataPath::Direct
-                                    } else {
-                                        DataPath::Offline
-                                    }
-                                } else {
-                                    DataPath::Offline
-                                }
-                            }
-                            dp => dp,
-                        },
-                        None => self.data_path_for(raw, &gathered.cluster_node_ids),
-                    };
                     SlotGate {
                         raw: raw.clone(),
                         account: account.cloned(),
@@ -1969,7 +1955,12 @@ impl RustTopologyController {
                             kernel_faulted,
                             worker_proxy,
                             egress_mode,
-                            data_path,
+                            data_path: Self::data_path_for(
+                                raw,
+                                live_sources.map(|ls| ls.cluster.as_ref()),
+                                self.inner.hosted_node_dialer.as_deref(),
+                                &gathered.cluster_node_ids,
+                            ),
                         },
                     }
                 })
@@ -3386,15 +3377,27 @@ impl WiredGatewayRuntime {
         cfg: &GatewayConfig,
         engine: Arc<SchedulerEngine>,
     ) -> Result<Self, StoreError> {
-        Self::open_with_handover(cfg, engine, None).await
+        Self::open_with_handover(cfg, engine, None, true).await
     }
 
     pub async fn open_with_handover(
         cfg: &GatewayConfig,
         engine: Arc<SchedulerEngine>,
         handover: Option<Arc<HandoverCoordinator>>,
+        rust_control_plane: bool,
     ) -> Result<Self, StoreError> {
         let store = Arc::new(GatewayStore::open(&cfg.to_store_config()).await?);
+        match std::env::var("KIN_EXECUTION_BOARD").as_deref() {
+            Ok("redis") => engine
+                .install_execution_board(crate::execution::connect(cfg).await?)
+                .map_err(|e| StoreError::Config(e.into()))?,
+            Ok("local") | Err(std::env::VarError::NotPresent) => {}
+            _ => {
+                return Err(StoreError::Config(
+                    "KIN_EXECUTION_BOARD must be local or redis".into(),
+                ));
+            }
+        }
         let spec_registry = Arc::new(SpecRegistry::new(cfg.project_root.clone()));
         global_spec_registry().store_loaded((*spec_registry.current()).clone());
 
@@ -3422,7 +3425,7 @@ impl WiredGatewayRuntime {
 
         // Best-effort startup hydration: always establish authoritative topology & `self.nodes`
         // BEFORE hydrating the 5 persisted scheduler tables (including `credential_health_states`)
-        // so credential locks, held seats, and daily reset timezones apply immediately on restart.
+        // so credential locks, routing hints, and daily reset timezones apply immediately on restart.
         let _ = refresh_price_catalog_from_db(&store.scheduler_store, &price_catalog).await;
         let _ = refresh_cluster_direct_links_from_db(&store.scheduler_store, &direct_dialer).await;
         let rust_topology_controller: Option<RustTopologyController> = if rust_topology_owner {
@@ -3432,7 +3435,7 @@ impl WiredGatewayRuntime {
                 cfg.dataplane_platforms,
                 Arc::clone(&engine),
                 Arc::clone(&store),
-                Arc::clone(&direct_dialer),
+                (!rust_control_plane).then(|| Arc::clone(&direct_dialer)),
                 google_ai_plan_store.clone(),
             );
             if !controller.sync_topology("startup").await {
@@ -4376,6 +4379,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cluster_link_state_takes_precedence_over_a_stored_direct_target() {
+        use vm2_cluster::manager::{ClusterManager, ManagerConfig, NoHooks};
+
+        let cluster = ClusterManager::new(
+            vm2_cluster::repo::MemoryRepo::new(),
+            ManagerConfig {
+                socket_dir: PathBuf::new(),
+                public_ip: String::new(),
+            },
+            Arc::new(NoHooks),
+        );
+        let vm = serde_json::json!({"id": "vm-1", "node_id": "remote"});
+        let dialer = ClusterDirectDialer::new();
+        let registered = HashSet::from(["remote".to_owned()]);
+        let path = |cluster| {
+            RustTopologyController::data_path_for(&vm, cluster, Some(&dialer), &registered)
+        };
+        assert_eq!(
+            RustTopologyController::data_path_for(&vm, None, None, &registered),
+            DataPath::Offline
+        );
+        assert_eq!(path(None), DataPath::Ssh);
+        dialer.upsert_link(ClusterDirectLinkConfig {
+            node_id: "remote".into(),
+            address: "127.0.0.1".into(),
+            port: 7790,
+            token: "t".repeat(32),
+            cert_sha256: "a".repeat(64),
+        });
+        assert_eq!(path(None), DataPath::Direct);
+        assert_eq!(path(Some(cluster.as_ref())), DataPath::Offline);
+    }
+
+    #[test]
     fn gemini_host_list_failure_is_bounded_and_never_extends_freshness() {
         let mut inventory = GeminiHostInventory::default();
         let start = tokio::time::Instant::now();
@@ -4814,6 +4851,7 @@ mod tests {
                 protocol: CompactString::const_new("anthropic"),
                 machine_id: None,
                 session_id: CompactString::const_new("sess-w1"),
+                raw_session_id: None,
                 legacy_session_id: None,
                 session_id_source: None,
                 parent_session_id: None,
@@ -5845,7 +5883,7 @@ mod tests {
             DataplanePlatforms::default(),
             Arc::clone(&engine),
             port,
-            Arc::new(ClusterDirectDialer::new()),
+            Some(Arc::new(ClusterDirectDialer::new())),
             None,
             config_retry_min_ms,
         );
@@ -6570,7 +6608,7 @@ mod tests {
                 DataplanePlatforms::default(),
                 Arc::clone(&engine),
                 port,
-                Arc::new(ClusterDirectDialer::new()),
+                Some(Arc::new(ClusterDirectDialer::new())),
                 None,
                 20,
             );

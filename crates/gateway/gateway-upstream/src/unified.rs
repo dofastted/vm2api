@@ -634,6 +634,49 @@ impl FailoverRunner {
             Ok(policy) => policy,
             Err(outcome) => return Ok(outcome),
         };
+        // Reserve once per logical request, outside scheduler attempts and
+        // transport retries. The stream task owns the last clone after handoff.
+        if ctx.api_key.effective_quota_requests() > 0
+            && ctx.api_key.key_mode == gateway_store::KeyMode::Standard
+            && !gateway_store::is_synthetic_auth_key_id(&ctx.api_key.id)
+        {
+            let reservation = tokio::time::timeout_at(
+                tokio::time::Instant::from_std(deadline),
+                self.auth_store()
+                    .reserve_request_quota(&ctx.api_key.id, &ctx.request_id),
+            )
+            .await;
+            match reservation {
+                Ok(Ok(Some(store))) => cancel_state.request_store = Some(store),
+                denied => {
+                    let exhausted = matches!(denied, Ok(Ok(None)));
+                    let (status, code, message) = if exhausted {
+                        (
+                            429,
+                            "api_key_quota_exhausted",
+                            "API key request quota exhausted",
+                        )
+                    } else {
+                        tracing::warn!("request quota reservation unavailable");
+                        (
+                            503,
+                            "quota_unavailable",
+                            "Request quota temporarily unavailable",
+                        )
+                    };
+                    return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
+                        inbound_proto,
+                        &CanonicalStreamError {
+                            code: CompactString::const_new(code),
+                            message: message.to_owned(),
+                            status,
+                            retryable: !exhausted,
+                            is_context_length_exceeded: false,
+                        },
+                    )));
+                }
+            }
+        }
         let sched_model_owned = sched_model;
         let sched_model = jev_downgrade_model
             .as_deref()
@@ -710,6 +753,14 @@ impl FailoverRunner {
             effective_legacy_session_id: effective_legacy_session_id.as_ref(),
             effective_session_id_source: effective_session_id_source.as_ref(),
             effective_parent_session_id: effective_parent_session_id.as_ref(),
+            raw_session_id: effective_client_session_id.as_deref().filter(|id| {
+                facts.client_origin.is_verified_official_cc()
+                    && effective_session_id_source.as_deref() == Some("subagent")
+                    && effective_parent_session_id
+                        .as_deref()
+                        .is_some_and(|parent| parent != *id)
+                    && *id != session_id.as_str()
+            }),
             keep_pin_on_model_gate,
             session_affinity_first,
             gemini_quota_group: gemini_quota_group.as_ref(),
@@ -720,6 +771,7 @@ impl FailoverRunner {
                 || has_previous_response_id
                 || bound_audio,
             afo_buyer_scope: afo_buyer_scope.as_ref(),
+            has_trailing_tool_results,
             deadline,
         };
         let build_acq_req = |attempt_no: u32,
@@ -886,12 +938,16 @@ impl FailoverRunner {
                     && acq_req.parent_session_id.is_none()
                     && !codex_skip_session_gate;
                 allow_queue = !acq_req.no_queue;
+                tracing::debug!(target: "gateway_dispatch::scheduler_start", request_id = %ctx.request_id);
                 match self
                     .engine()
                     .acquire_with_deadline(acq_req, Some(tokio::time::Instant::from_std(deadline)))
                     .await
                 {
                     Ok(acq) => {
+                        tracing::debug!(target: "gateway_dispatch::scheduler_end",
+                            request_id = %ctx.request_id, decide_us = acq.explain.decide_us,
+                            queue_ms = acq.session_gate_wait_ms.saturating_add(acq.explain.pool_queue_wait_ms.unwrap_or_default()));
                         if keep_home_eligible && acquired_with_session_pin(&acq) {
                             home_node_key = Some(acq.selected_node.node_key.clone());
                         }
@@ -1589,6 +1645,8 @@ impl FailoverRunner {
                     break 'attempts;
                 }
                 // Step 4: Strongly-typed PlatformBuilder::fill & Upstream Dispatch.
+                // Handoff is an attempt, before HTTP serialization, I/O and upstream headers.
+                tracing::debug!(target: "gateway_dispatch::handoff", request_id = %ctx.request_id);
                 let dispatched = match tokio::time::timeout_at(
                     tokio::time::Instant::from_std(deadline),
                     self.dispatch_built_attempt_with_sub_key(
@@ -2217,6 +2275,12 @@ impl FailoverRunner {
                         guard.set_frame_quota(Some(frame_quota));
                     }
                 }
+                let crag_messages_400 = up_status == StatusCode::BAD_REQUEST
+                    && matches!(up_stream, UnifiedRawStream::Crag(_))
+                    && !draft.semantics().is_count_tokens
+                    && vm_rec
+                        .as_ref()
+                        .is_some_and(|v| v.dataplane.eq_ignore_ascii_case("crag"));
                 // #4590: `wrap` slots (`kin-kernel` + `cli-node`) return the upstream
                 // `anthropic-ratelimit-unified-*` headers only in-stream (`event: response_headers`,
                 // after `message_stop`), never on the UDS response head. Observe the body of every
@@ -2317,8 +2381,11 @@ impl FailoverRunner {
                     };
                     let mut cc_error = None;
                     let mut audio_failover = None;
+                    let mut crag_local_validation = false;
                     if let Ok(body) = serde_json::from_slice::<Value>(&err_bytes) {
                         diagnostics.observe_body(&body);
+                        crag_local_validation = crag_messages_400
+                            && failure_and_retry::is_crag_local_validation(&up_headers, &body);
                         if input_audio
                             && target_channel == TargetChannel::CodexOAuth
                             && up_status == StatusCode::BAD_REQUEST
@@ -2984,6 +3051,7 @@ impl FailoverRunner {
                         && !is_ctx_overflow
                         && !canonical.retryable
                         && !audio_unsupported
+                        && !crag_local_validation
                         && !skip_gap_refusal
                         && !is_auto_mode_classifier
                     {
@@ -4036,6 +4104,8 @@ impl FailoverRunner {
                                                 }
                                                 self.record_pre_commit_raw_sse_client_cancel(
                                                     PreCommitRawSseCancelCtx {
+                                                        auth_store: cancel_state
+                                                            .billing_store(self.auth_store()),
                                                         ctx: &ctx,
                                                         parsed_inbound: &parsed_inbound,
                                                         facts: &facts,
@@ -4153,6 +4223,8 @@ impl FailoverRunner {
                                     }
                                     self.record_pre_commit_raw_sse_client_cancel(
                                         PreCommitRawSseCancelCtx {
+                                            auth_store: cancel_state
+                                                .billing_store(self.auth_store()),
                                             ctx: &ctx,
                                             parsed_inbound: &parsed_inbound,
                                             facts: &facts,
@@ -4410,7 +4482,7 @@ impl FailoverRunner {
                             HeaderValue::from_static("no-cache"),
                         );
 
-                        let auth_store = Arc::clone(self.auth_store());
+                        let auth_store = Arc::clone(cancel_state.billing_store(self.auth_store()));
                         let log_sink = Arc::clone(self.log_sink());
                         let pre_dispatch = Arc::clone(self.pre_dispatch());
                         let price_catalog = Arc::clone(self.price_catalog());
@@ -4935,7 +5007,7 @@ impl FailoverRunner {
                     } else {
                         (Vec::new(), Vec::new(), Vec::new(), BTreeSet::new())
                     };
-                    let auth_store = Arc::clone(self.auth_store());
+                    let auth_store = Arc::clone(cancel_state.billing_store(self.auth_store()));
                     let log_sink = Arc::clone(self.log_sink());
                     let pre_dispatch = Arc::clone(self.pre_dispatch());
                     let price_catalog = Arc::clone(self.price_catalog());

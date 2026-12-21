@@ -104,17 +104,29 @@ pub(crate) fn is_concurrency_pinned(policy: Js<'_>) -> bool {
     }
 }
 
+/// CRAG accepts dispatch `cache_ttl: "none"` (zero synthetic breakpoints, caller markers only).
+pub const CAP_REQUEST_CACHE_TTL_NONE: &str = "request_cache_ttl_none";
+/// CRAG aligns `# Memory` to `caller_cwd` instead of the legacy slot `effective_work_root`.
+pub const CAP_CALLER_CWD_MEMORY_ALIGN_V1: &str = "caller_cwd_memory_align_v1";
+/// Capabilities for which the current worker can withdraw an installed feature.
+pub const CRAG_WORKER_CAPS: [&str; 2] =
+    [CAP_REQUEST_CACHE_TTL_NONE, CAP_CALLER_CWD_MEMORY_ALIGN_V1];
+
+fn cached_health<'a>(id: &str, ctx: &'a SlotCtx<'_>) -> Option<&'a Value> {
+    if ctx.project_root.is_empty() {
+        None
+    } else {
+        ctx.health.and_then(|h| h.get(id))
+    }
+}
+
 /// `collectVmHealthCapabilities(vm, projectRoot, null, routing)` (:1413): the cached kernel health
 /// (`peekRustHealth`, 60 s), the record's capability lists, the headless transport, then the
 /// installed CRAG manifest.
 pub fn collect_vm_health_capabilities(vm: &Value, ctx: &SlotCtx<'_>) -> Vec<String> {
     let v = Some(vm);
     let id = to_js_string(prop(v, "id"));
-    let health = if ctx.project_root.is_empty() {
-        None
-    } else {
-        ctx.health.and_then(|h| h.get(&id))
-    };
+    let health = cached_health(&id, ctx);
     let mut caps: Vec<String> = Vec::new();
     let mut add = |list: Js<'_>| {
         if let Some(Value::Array(items)) = list {
@@ -194,12 +206,13 @@ pub fn build_vm_runtime_capabilities(
     env: &SlotEnv,
 ) -> Option<Value> {
     let mut caps = Map::new();
-    if !vm2_sched_helpers::slot::kind::is_codex_vm(&from_serde(vm)) {
+    let js = from_serde(vm);
+    let is_codex = vm2_sched_helpers::slot::kind::is_codex_vm(&js);
+    if !is_codex {
         for c in collect_vm_health_capabilities(vm, ctx) {
             caps.insert(c, Value::Bool(true));
         }
     }
-    let js = from_serde(vm);
     let kernel = prop(Some(vm), "kernel")
         .filter(|k| truthy(Some(k)))
         .map(|k| to_js_string(Some(k)))
@@ -225,6 +238,18 @@ pub fn build_vm_runtime_capabilities(
                     caps.insert(key, Value::Bool(*b));
                 }
             }
+        }
+    }
+    // A topology snapshot can seed a new scheduler before its first direct probe. Keep
+    // omissions in an actual worker report distinct from a missing report (#4718).
+    if !is_codex
+        && let Some(live) = cached_health(&to_js_string(prop(Some(vm), "id")), ctx)
+            .and_then(|h| h.get("capabilities"))
+            .and_then(Value::as_array)
+    {
+        for key in CRAG_WORKER_CAPS {
+            let supported = live.iter().any(|v| v.as_str().map(str::trim) == Some(key));
+            caps.insert(key.into(), Value::Bool(supported));
         }
     }
     (!caps.is_empty()).then_some(Value::Object(caps))
@@ -462,17 +487,33 @@ pub fn build_claude_node(
         256.0,
         fallback_max_sessions,
     );
-    let max_primary = optional_positive_int(coalesce(&[
-        prop(policy, "max_primary_sessions"),
-        prop(policy, "maxPrimarySessions"),
-        prop(v, "max_primary_sessions"),
-    ]))
+    let primary_ov_off = coalesce(&[
+        prop(policy, "maxPrimarySessionsOverride"),
+        prop(v, "max_primary_sessions_override"),
+    ]) == Some(&Value::Bool(false));
+    let max_primary = if primary_ov_off {
+        None
+    } else {
+        optional_positive_int(coalesce(&[
+            prop(policy, "max_primary_sessions"),
+            prop(policy, "maxPrimarySessions"),
+            prop(v, "max_primary_sessions"),
+        ]))
+    }
     .or(ctx.default_primary_sessions);
-    let raw_sub = coalesce(&[
-        prop(policy, "max_subagents_per_session"),
-        prop(policy, "maxSubagentsPerSession"),
-        prop(v, "max_subagents_per_session"),
-    ]);
+    let sub_ov_off = coalesce(&[
+        prop(policy, "maxSubagentsPerSessionOverride"),
+        prop(v, "max_subagents_per_session_override"),
+    ]) == Some(&Value::Bool(false));
+    let raw_sub = if sub_ov_off {
+        None
+    } else {
+        coalesce(&[
+            prop(policy, "max_subagents_per_session"),
+            prop(policy, "maxSubagentsPerSession"),
+            prop(v, "max_subagents_per_session"),
+        ])
+    };
     let max_subagents = if !is_nullish(raw_sub) && is_integer_number(raw_sub) {
         Some(crate::js::to_number(raw_sub).max(0.0))
     } else {
@@ -625,5 +666,57 @@ mod tests {
             assert_eq!(w["timezone"], "UTC", "{tz:?}");
             assert_eq!(w["utc_offset_minutes"].as_f64(), Some(0.0), "{tz:?}");
         }
+    }
+
+    #[test]
+    fn session_seat_overrides_respect_override_flags_and_inherit_pool_defaults() {
+        let now = 1_797_523_200_000.0;
+        let input = crate::TopologyInput::default();
+        let routing_js = vm2_sched_helpers::slot::json_bridge::from_serde(&input.routing);
+        let ctx = SlotCtx {
+            routing: &input.routing,
+            routing_js: &routing_js,
+            env: &input.slot_env,
+            project_root: &input.project_root,
+            process_arch: "x86_64",
+            manifest_fs: input.manifest_fs.as_ref(),
+            health: None,
+            now,
+            reset_priority: true,
+            default_vm_conc: 4.0,
+            default_vm_rpm: None,
+            default_primary_sessions: Some(2.0),
+            default_subagents: Some(3.0),
+        };
+        let vm_stale = json!({
+            "id": "vm-stale-ov",
+            "status": "running",
+            "policy": {
+                "maxPrimarySessionsOverride": false,
+                "maxPrimarySessions": 9,
+                "maxSubagentsPerSessionOverride": false,
+                "maxSubagentsPerSession": 8
+            }
+        });
+        let out = build_claude_node(&vm_stale, 0, None, None, &ctx).expect("claude node");
+        assert_eq!(out.node["capacity"]["max_primary_sessions"], json!(2));
+        assert_eq!(out.node["capacity"]["max_subagents_per_session"], json!(3));
+
+        let vm_ov = json!({
+            "id": "vm-explicit-ov",
+            "status": "running",
+            "policy": {
+                "maxPrimarySessionsOverride": true,
+                "maxPrimarySessions": 5,
+                "maxSubagentsPerSessionOverride": true,
+                "maxSubagentsPerSession": 4
+            }
+        });
+        let out_ov = build_claude_node(&vm_ov, 0, None, None, &ctx).expect("claude node ov");
+        assert_eq!(out_ov.node["capacity"]["max_primary_sessions"], json!(5));
+        assert_eq!(
+            out_ov.node["capacity"]["max_subagents_per_session"],
+            json!(4)
+        );
     }
 }

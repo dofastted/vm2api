@@ -708,19 +708,19 @@ function GeminiQuickLookSummary({
           ? '—'
           : fmtNum(env.usage.today_requests)}
       </span>
-      <div className='ms-auto flex items-center gap-2'>
-        {showReauth ? (
-          <Button
-            type='button'
-            size='sm'
-            className='h-7 text-xs'
-            onClick={(event) => actions.openReauth(vm, event.currentTarget)}
-          >
-            <KeyRound className='size-3.5' aria-hidden='true' />
-            {reauthText}
-          </Button>
-        ) : null}
-        {onOpenDetail && (
+      {onOpenDetail ? (
+        <div className='ms-auto flex items-center gap-2'>
+          {showReauth ? (
+            <Button
+              type='button'
+              size='sm'
+              className='h-7 text-xs'
+              onClick={(event) => actions.openReauth(vm, event.currentTarget)}
+            >
+              <KeyRound className='size-3.5' aria-hidden='true' />
+              {reauthText}
+            </Button>
+          ) : null}
           <Button
             type='button'
             variant='link'
@@ -730,8 +730,8 @@ function GeminiQuickLookSummary({
           >
             打开完整详情 →
           </Button>
-        )}
-      </div>
+        </div>
+      ) : null}
     </div>
   )
 }
@@ -834,7 +834,7 @@ function QuickLookSummary({
           </dd>
         </div>
       </dl>
-      {onOpenDetail && (
+      {onOpenDetail ? (
         <Button
           type='button'
           variant='link'
@@ -844,7 +844,7 @@ function QuickLookSummary({
         >
           打开完整详情 →
         </Button>
-      )}
+      ) : null}
     </div>
   )
 }

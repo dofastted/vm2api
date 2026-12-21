@@ -245,7 +245,7 @@ export function ModelDisplayWithRedirect({
             <Badge
               variant='outline'
               data-codex-degraded='true'
-              className='h-4 border-amber-500/40 bg-amber-500/15 px-1 text-[10px] font-medium whitespace-nowrap text-amber-700 dark:text-amber-300'
+              className='h-4 border-amber-500/40 bg-amber-500/15 px-1 text-[10px] font-medium whitespace-nowrap text-amber-800 dark:text-amber-300'
             >
               降级
             </Badge>

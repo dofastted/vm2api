@@ -33,13 +33,15 @@ pub(super) fn effective_acp_limits(
         .get("acp_policy")
         .or_else(|| extra.get("gateway_policy"))
         .and_then(Value::as_object);
-    let max_acp = extra
-        .get("max_acp_prompt_text_bytes")
-        .or_else(|| acp_obj.and_then(|o| o.get("max_acp_prompt_text_bytes")))
-        .and_then(Value::as_u64)
-        .map(|v| v as usize)
-        .filter(|&v| v > 0)
-        .unwrap_or(config.max_acp_prompt_text_bytes);
+    let max_acp = config.admin_max_acp_prompt_text_bytes.unwrap_or_else(|| {
+        extra
+            .get("max_acp_prompt_text_bytes")
+            .or_else(|| acp_obj.and_then(|o| o.get("max_acp_prompt_text_bytes")))
+            .and_then(Value::as_u64)
+            .map(|v| v as usize)
+            .filter(|&v| v > 0)
+            .unwrap_or(config.max_acp_prompt_text_bytes)
+    });
     let max_oom = extra
         .get("max_acp_system_prompt_append_bytes")
         .or_else(|| acp_obj.and_then(|o| o.get("max_acp_system_prompt_append_bytes")))
@@ -56,6 +58,7 @@ pub(super) fn effective_acp_limits(
             "truncate" => AcpPromptOverflowPolicy::Truncate,
             _ => config.prompt_overflow_policy,
         })
+        .filter(|_| config.prompt_overflow_policy != AcpPromptOverflowPolicy::Reject)
         .unwrap_or(config.prompt_overflow_policy);
     (max_acp, max_oom, policy)
 }
@@ -73,9 +76,14 @@ pub(super) fn enforce_crag_acp_prompt_budget(
     };
     let max_turn_bytes = measure_max_user_turn_text_bytes(payload);
     let total_bytes = measure_acp_prompt_text_bytes(payload);
+    // An admin `acp_overrides` reject (builder config) bounds the single user turn, like Node;
+    // `/compact` and the legacy `acp_policy` / `acp_spec` reject keep the whole-payload check.
+    let per_turn_reject = config.prompt_overflow_policy == AcpPromptOverflowPolicy::Reject;
     let checked_bytes = match overflow_policy {
-        AcpPromptOverflowPolicy::Reject => total_bytes.max(max_turn_bytes),
-        AcpPromptOverflowPolicy::Truncate => max_turn_bytes,
+        AcpPromptOverflowPolicy::Reject if !per_turn_reject || is_compact => {
+            total_bytes.max(max_turn_bytes)
+        }
+        _ => max_turn_bytes,
     };
     if checked_bytes > effective_limit {
         if is_compact {

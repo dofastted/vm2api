@@ -7,6 +7,52 @@ use super::support::{
 };
 use gateway_proto::convert::parse_inbound_normalized;
 
+#[test]
+fn responses_parent_requires_codex_cli_identity() {
+    for (ua, expected) in [
+        ("example/1", None),
+        ("codex_cli_rs/0.174.0", Some("P")),
+        ("codex_exec/0.173.0 (Debian 13.0.0; x86_64)", Some("P")),
+    ] {
+        let body = json!({"model":"gpt-5.4","parent_thread_id":"P","input":"Compare the two example documents in detail.","tools":[{"type":"web_search"}]});
+        let mut headers = HeaderMap::new();
+        headers.insert("user-agent", HeaderValue::from_static(ua));
+        headers.insert("originator", HeaderValue::from_static("codex_exec"));
+        headers.insert("session_id", HeaderValue::from_static("Q"));
+        let ctx = UnifiedRequestContext {
+            request_id: "example-request".into(),
+            endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+            method: "POST".into(),
+            path: "/v1/responses".into(),
+            headers,
+            raw_body: Bytes::from(serde_json::to_vec(&body).unwrap()),
+            api_key: ApiKeyAuthRecord::default(),
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        };
+        let facts = parse_inbound_normalized(&ctx.endpoint_kind, &ctx.raw_body, &ctx.headers)
+            .unwrap()
+            .facts;
+        let parent = extract_inbound_parent_session_id(
+            &ctx.headers,
+            &body,
+            WireProtocol::OpenAiResponses,
+            "",
+        );
+        let identity = resolve_unified_scheduler_identity(
+            &ctx,
+            &facts,
+            &"p".into(),
+            None,
+            &body,
+            parent.as_ref(),
+            false,
+        );
+        assert_eq!(identity.parent_session_id.as_deref(), expected);
+    }
+}
+
 pub(super) fn unified_scheduler_identity_sets_non_ephemeral_sticky_and_gate_for_stateless_anthropic_and_gemini()
  {
     let api_key = ApiKeyAuthRecord {

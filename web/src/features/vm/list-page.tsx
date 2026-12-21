@@ -7,7 +7,7 @@ import {
   useRef,
   useState,
 } from 'react'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { VIEW_TITLES } from '@/config/nav'
 import type { PoolBriefRef } from '@/types/panel-pools'
@@ -69,7 +69,7 @@ import {
   hasGeminiPendingExpiry,
 } from '@/features/vm/gemini-slot'
 import { VmListSkeleton } from '@/features/vm/list-skeleton'
-import { vmsListQueryOptions } from '@/features/vm/queries'
+import { slotAccount, vmsListQueryOptions } from '@/features/vm/queries'
 import { usePoolSeatStream } from '@/features/vm/use-pool-seat-stream'
 import { VmActionsProvider } from '@/features/vm/vm-actions-provider'
 import { VmBatchBar } from '@/features/vm/vm-batch-bar'
@@ -108,8 +108,11 @@ import {
 } from '@/features/vm/vm-table'
 import { GeminiDeleteDialog } from './gemini-delete-dialog'
 import { resetNotice } from './reset-start-copy'
+import { useVmWrite } from './use-vm-write'
+import { vmConfirmClass } from './vm-confirm-dialog'
 import { VmDeleteDialog } from './vm-delete-dialog'
 import { VmDialog } from './vm-dialog'
+import { VmWriteGuard } from './vm-write-guard'
 
 const CreateVmDialog = lazy(() =>
   import('./create-vm-dialog').then((m) => ({ default: m.CreateVmDialog }))
@@ -371,6 +374,7 @@ export function VmListPage() {
   const [deleteTarget, setDeleteTarget] = useState<Vm | null>(null)
   const [createOpen, setCreateOpen] = useState<boolean | null>(null)
   const createTriggerRef = useRef<HTMLElement | null>(null)
+  const resetInputRef = useRef<HTMLInputElement>(null)
   const actionReturnRef = useRef<HTMLElement | null>(null)
   const openCreate = (e?: { currentTarget?: EventTarget | null }) => {
     if (createOpen) return
@@ -386,21 +390,25 @@ export function VmListPage() {
   const batchTrigger = useRef<HTMLButtonElement | null>(null)
   const batchExit = useRef<HTMLButtonElement | null>(null)
   const [batchAction, setBatchAction] = useState<VmBatchAction | null>(null)
-  const resetVm = useMutation({
-    mutationFn: ({ id, mode }: { id: string; mode: 'keep' | 'traits' }) =>
-      api(`/api/panel/vms/${encodeURIComponent(id)}/reset`, {
-        method: 'POST',
-        body: JSON.stringify({ mode }),
-      }),
-    onSuccess: async (data, { mode }) => {
-      const notice = resetNotice(mode, undefined, data)
-      toast[notice.level](notice.message)
-      setResetTarget(null)
-      setResetInput('')
-      await qc.invalidateQueries({ queryKey: vmsListQueryOptions().queryKey })
-    },
-    onError: (error: Error) => toast.error(error.message),
-  })
+  const resetVm = useVmWrite(
+    ({ id }: { id: string; mode: 'keep' | 'traits' }) => id,
+    '重建槽位',
+    {
+      mutationFn: ({ id, mode }: { id: string; mode: 'keep' | 'traits' }) =>
+        api(`/api/panel/vms/${encodeURIComponent(id)}/reset`, {
+          method: 'POST',
+          body: JSON.stringify({ mode }),
+        }),
+      onSuccess: async (data, { mode, id }) => {
+        const notice = resetNotice(mode, id, data)
+        toast[notice.level](notice.message)
+        setResetTarget(null)
+        setResetInput('')
+        await qc.invalidateQueries({ queryKey: vmsListQueryOptions().queryKey })
+      },
+      onError: (error: Error) => toast.error(error.message),
+    }
+  )
   // `stampVmBilling` 写入了今日/5h/7d/累计计费字段但未单独回传 `today_output_tokens`，
   // 直接由 `today_tokens` 扣除输入与缓存反推，免去每 5s 冗余轮询 `/api/panel/usage`。
   const vms: Vm[] = useMemo(
@@ -664,6 +672,7 @@ export function VmListPage() {
     (vm: Vm, trigger?: HTMLElement | null) => {
       actionReturnRef.current = trigger ?? null
       setResetInput('')
+      setResetMode('keep')
       setResetTarget(vm)
     },
     []
@@ -709,18 +718,36 @@ export function VmListPage() {
     </div>
   )
 
+  const resetCurrent = vms.find((vm) => vm.id === resetTarget?.id)
+  const resetAccount = resetTarget && slotAccount(resetTarget)
+  const staleReset =
+    !!resetTarget &&
+    !!resetAccount &&
+    (!resetCurrent ||
+      slotAccount(resetCurrent, resetAccount).key !== resetAccount.key ||
+      resetCurrent.node_id !== resetTarget.node_id ||
+      resetCurrent.runtime_type !== resetTarget.runtime_type)
+  useEffect(() => {
+    if (staleReset && !resetVm.isPending) {
+      setResetTarget(null)
+      setResetInput('')
+      toast.warning('重建对象已变化，请重新确认。')
+    }
+  }, [staleReset, resetVm.isPending])
   const submitReset = () =>
+    !staleReset &&
+    perms.admin &&
     resetTarget &&
     !resetVm.isPending &&
     resetInput.trim() === resetTarget.id &&
     resetVm.mutate({ id: resetTarget.id, mode: resetMode })
 
   const pageBody = (
-    <>
+    <VmWriteGuard>
       <QueryGate
         loading={vmsQ.isLoading || viewerInventoryPending}
         error={vmsQ.error ?? viewerInventoryError}
-        onRetry={viewerInventoryError ? () => void gemini.refetch() : undefined}
+        onRetry={() => void (vmsQ.error ? vmsQ : gemini).refetch()}
         staleError={viewerInventoryStaleError}
         skeleton={<VmListSkeleton />}
       >
@@ -1095,7 +1122,7 @@ export function VmListPage() {
         </VmActionsProvider>
       </QueryGate>
       <ConfirmDialog
-        open={!!resetTarget}
+        open={!!resetTarget && perms.admin}
         onOpenChange={(open) => {
           if (!open) {
             setResetTarget(null)
@@ -1103,6 +1130,7 @@ export function VmListPage() {
           }
         }}
         title='重建槽位'
+        className={vmConfirmClass}
         desc={
           resetTarget ? (
             <>
@@ -1118,23 +1146,32 @@ export function VmListPage() {
         }
         confirmText={resetMode === 'keep' ? '保留原数据重建' : '重建新特征'}
         destructive={resetMode === 'traits'}
-        disabled={resetInput.trim() !== resetTarget?.id}
+        disabled={staleReset || resetInput.trim() !== resetTarget?.id}
         isLoading={resetVm.isPending}
+        initialFocusRef={resetInputRef}
         returnFocusRef={actionReturnRef}
         handleConfirm={submitReset}
       >
-        <ChoiceTiles
-          label='重建方式'
-          value={resetMode}
-          onChange={setResetMode}
-          choices={VM_RESET_CHOICES}
-        />
-        <ConfirmIdInput
-          placeholder={resetTarget?.id}
-          value={resetInput}
-          onChange={setResetInput}
-          onSubmit={submitReset}
-        />
+        <fieldset disabled={resetVm.isPending}>
+          <ChoiceTiles
+            label='重建方式'
+            value={resetMode}
+            onChange={setResetMode}
+            choices={VM_RESET_CHOICES}
+          />
+          <Input
+            ref={resetInputRef}
+            autoComplete='off'
+            spellCheck={false}
+            aria-label='确认 ID'
+            placeholder={resetTarget?.id}
+            value={resetInput}
+            onChange={(e) => setResetInput(e.target.value)}
+            onKeyDown={(event) => {
+              if (consumeSubmitEnter(event)) submitReset()
+            }}
+          />
+        </fieldset>
       </ConfirmDialog>
       {deletingVm && perms.remove ? (
         <VmDeleteDialog
@@ -1211,7 +1248,7 @@ export function VmListPage() {
           />
         </Suspense>
       )}
-    </>
+    </VmWriteGuard>
   )
 
   if (isOpsTheme) {
@@ -1261,31 +1298,5 @@ function SlotTargetHead({
       <SlotIdentity vm={target} compact showSlotCode={showSlotCode} />
       <span className='shrink-0 text-muted-foreground'>· {target.id}</span>
     </p>
-  )
-}
-
-function ConfirmIdInput({
-  placeholder,
-  value,
-  onChange,
-  onSubmit,
-}: {
-  placeholder?: string
-  value: string
-  onChange: (value: string) => void
-  onSubmit: () => void
-}) {
-  return (
-    <Input
-      autoComplete='off'
-      spellCheck={false}
-      placeholder={placeholder}
-      aria-label='确认 ID'
-      value={value}
-      onChange={(e) => onChange(e.target.value)}
-      onKeyDown={(event) => {
-        if (consumeSubmitEnter(event)) onSubmit()
-      }}
-    />
   )
 }

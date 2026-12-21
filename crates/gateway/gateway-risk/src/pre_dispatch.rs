@@ -1,5 +1,6 @@
 use crate::auto_backfill::{
-    AutoBackfillEngine, RefusalLearnEvent, extract_refusal_learning_slices, principal_hash_hex,
+    AutoBackfillEngine, RefusalLearnEvent, auto_backfill_enabled, extract_refusal_learning_slices,
+    principal_hash_hex,
 };
 use crate::error::RiskError;
 use crate::minhash::{
@@ -1279,7 +1280,6 @@ impl UnifiedPreDispatchGate {
 
     /// Attach the fused `vm2-admission` + `vm2-review` + `vm2-gate` + `vm2-risk` runtime.
     pub fn with_vm2_engine(mut self, engine: Arc<Vm2RiskEngine>) -> Self {
-        engine.set_chunk_index(self.auto_backfill.chunk_index_arc());
         self.vm2_engine = Some(engine);
         self
     }
@@ -1302,13 +1302,7 @@ impl UnifiedPreDispatchGate {
             return;
         }
         let snapshot = self.store.refusal_policy_snapshot();
-        let auto_backfill_enabled = snapshot
-            .settings
-            .get("risk_audit_policy")
-            .and_then(|v| v.get("auto_backfill_enabled"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-        if !auto_backfill_enabled {
+        if !auto_backfill_enabled(&snapshot) {
             return;
         }
 
@@ -1327,8 +1321,7 @@ impl UnifiedPreDispatchGate {
             return;
         }
 
-        let slices =
-            extract_refusal_learning_slices(Some(input.inbound_json), None, input.error_message);
+        let slices = extract_refusal_learning_slices(Some(input.inbound_json), None, "");
         if slices.is_empty() {
             return;
         }
@@ -3237,22 +3230,28 @@ impl UnifiedPreDispatchGate {
             }
         }
 
-        // Tier 1.2c: Option A multi-granularity chunk guard (Turn SHA-256 / 64-bit SimHash /
-        // Top-8 high-entropy sliding-window chunks)
+        // Check chunks once here for both runtimes. Only this layer has the authenticated
+        // principal, and the fused engine repeats its own Tier 1 checks during run_gate.
+        let principal_hash = principal_hash_hex(&gateway_store::canonical_principal_id(&principal));
         if refusal_enabled && !input.is_auto_mode_classifier {
-            if let Some(chunk_match) = self.auto_backfill.match_tier1_chunks(
+            if let Some(chunk_match) = self.auto_backfill.evaluate_tier1_chunks(
                 body_ctx.and_then(|c| c.inbound_json),
                 body_ctx.and_then(|c| c.normalized_flat),
                 &input.messages_tail_text,
                 now_ms,
+                &principal_hash,
             ) {
                 return Ok(PreDispatchDecision::Block {
                     http_status: 400,
                     code: CompactString::const_new("refusal_guard"),
-                    message: format!(
-                        "{refusal_guard_message} 当前提示词命中拒答攻击片段索引（{}）。",
-                        chunk_match.match_kind
-                    ),
+                    message: if self.vm2_engine.is_some() && !panel_diagnostics {
+                        "当前提示词包含曾被拒答的攻击片段，请修改后再试。".to_owned()
+                    } else {
+                        format!(
+                            "{refusal_guard_message} 当前提示词命中拒答攻击片段索引（{}）。",
+                            chunk_match.match_kind
+                        )
+                    },
                 });
             }
         }
@@ -3487,11 +3486,11 @@ impl UnifiedPreDispatchGate {
 
             // ⑦ Option A Stage 4 auto-synthesized Tier-2 dynamic rules (`O(N)` Aho-Corasick)
             if !outside && !bypass_api_key {
-                let p_hash = principal_hash_hex(&gateway_store::canonical_principal_id(&principal));
-                if let Some(hit) =
-                    self.auto_backfill
-                        .evaluate_tier2_dynamic_rules(&tier2_text, &p_hash, now_u64)
-                {
+                if let Some(hit) = self.auto_backfill.evaluate_tier2_dynamic_rules(
+                    &tier2_text,
+                    &principal_hash,
+                    now_u64,
+                ) {
                     return Ok(PreDispatchDecision::Block {
                         http_status: hit.http_status,
                         code: hit.code,

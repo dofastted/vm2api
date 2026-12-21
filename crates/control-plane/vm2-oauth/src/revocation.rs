@@ -85,6 +85,7 @@ pub fn classify_credential_refresh(result: &Value) -> &'static str {
     }
     if status == 429.0
         || status >= 500.0
+        || matches!(code.as_str(), "credential_required" | "proxy_required")
         || WORKER_TRANSPORT_CODES.is_match(&code)
         || RETRYABLE.is_match(&blob)
     {
@@ -1051,6 +1052,9 @@ pub fn mark_vm_refresh_error(
         };
         let mut detail = Map::new();
         detail.insert("refresh_error".into(), json!(code));
+        if truthy(result.get("grant_rejected")) {
+            detail.insert("grant_rejected".into(), Value::Bool(true));
+        }
         if let Some(m) = &detail_msg {
             detail.insert("message".into(), json!(m));
         }

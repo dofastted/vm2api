@@ -1251,17 +1251,16 @@ export function mirrorWorkerCredentialsToVm(vmPath, homeDir, opts = {}) {
   return persistOauthToVm(vmPath, cred, opts)
 }
 
-/**
- * An operator credential import clears 不可调度. A background refresh or
- * worker mirror only lifts a bare no-ticket park: any other verdict
- * waits for an operator action, so a misread grant death cannot silently
- * come back.
- */
-export function restoreScheduleAfterLiveCredential(vm, { operatorImport = false } = {}) {
+/** A verified grant can also undo a legacy usage-401 park. Presence alone cannot. */
+export function restoreScheduleAfterLiveCredential(vm, { operatorImport = false, liveGrant = false } = {}) {
   if (!vm || !hasCredentialPresence(vm.claude)) return vm
   migrateScheduleRecord(vm)
   if (!vm.unschedulable) return vm
-  applyClearUnschedulable(vm, { by: operatorImport ? 'credential_import' : 'credential_present' })
+  const recovered = liveGrant && vm.unschedulable.reason === 'oauth_revoked'
+  applyClearUnschedulable(vm, {
+    by: operatorImport ? 'credential_import' : recovered ? 'recover_ok' : 'credential_present',
+  })
+  if (recovered && !operatorImport) return vm
   if (vm.unschedulable) return vm
   const status = String(vm.status || '').toLowerCase()
   if (status === 'stopped' || status === 'paused' || status === 'disabled') vm.status = 'running'
@@ -1357,7 +1356,10 @@ export function persistOauthToVm(
     if (!vm.timezone && profile?.timezone) vm.timezone = profile.timezone
     if (!vm.locale && profile?.locale) vm.locale = profile.locale
   }
-  if (prevRevoked && !rotated && !acceptLiveGrant) {
+  const liveGrant =
+    !!n.access_token &&
+    (acceptLiveGrant || (rotated && nextExp > Date.now() && !vm.unschedulable?.detail?.grant_rejected))
+  if (prevRevoked && !liveGrant && !operatorImport) {
     vm.claude.refresh_error = prev.refresh_error || 'oauth_revoked'
     vm.updated_at = new Date().toISOString()
     atomicWriteJson(vmPath, vm, { mode: 0o600 })
@@ -1368,9 +1370,9 @@ export function persistOauthToVm(
   vm.claude._token_version = n._token_version || Date.now()
   const prevAutoStop = sanitizeAutoStop(vm.auto_stop)
   clearClaudeAuthCooldown(vm)
-  restoreScheduleAfterLiveCredential(vm, { operatorImport })
+  restoreScheduleAfterLiveCredential(vm, { operatorImport, liveGrant })
   if (operatorImport) clearAutoStop(vm)
-  else clearPendingAutoStop(vm)
+  else if (!vm.unschedulable) clearPendingAutoStop(vm)
   vm.updated_at = new Date().toISOString()
   atomicWriteJson(vmPath, vm, { mode: 0o600 })
   if (prevAutoStop?.state === 'pending' && vm.auto_stop?.state !== 'pending') {
@@ -1649,6 +1651,8 @@ export function classifyCredentialRefresh(result) {
   if (
     status === 429 ||
     status >= 500 ||
+    code === 'credential_required' ||
+    code === 'proxy_required' ||
     WORKER_TRANSPORT_CODES.test(code) ||
     /timeout|transport|network|temporar|worker_unavailable|worker_timeout|worker_socket/.test(blob)
   ) {
@@ -1725,7 +1729,11 @@ export function markVmRefreshError(
     const code = vm.claude.refresh_error
     const rawReason = code === 'oauth_revoked' ? 'oauth_revoked' : 'oauth_invalid_grant'
     normalizedReason = normalizeDeathReason(provider, rawReason) || rawReason
-    applyUnschedulable(vm, rawReason, { refresh_error: code, ...(detailMsg ? { message: detailMsg } : {}) })
+    applyUnschedulable(vm, rawReason, {
+      refresh_error: code,
+      ...(result.grant_rejected ? { grant_rejected: true } : {}),
+      ...(detailMsg ? { message: detailMsg } : {}),
+    })
     if (String(vm.status || '').toLowerCase() === 'running') vm.status = 'paused'
     const reapCfg = normalizeDeadSlotReapConfig(deadSlotReapConfig ?? activeDeadSlotReapConfigGetter?.() ?? {})
     const isHardDown = HARD_DOWN_VM_STATUSES.has(String(vm.status || '').toLowerCase())

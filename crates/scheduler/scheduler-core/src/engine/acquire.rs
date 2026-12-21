@@ -6,6 +6,7 @@ use crate::admission::{self, AdmittedCandidate};
 use crate::affinity;
 use crate::health::{self, FailureVerdict};
 use crate::idle_first::{self, Occupancy};
+use crate::lease::SessionAncestor;
 use crate::quality_stats::{self, NodeQuality, QualityStats};
 use crate::session_gate::GateHoldGuard;
 use crate::snapshot::IndexedSnapshot;
@@ -19,7 +20,15 @@ use scheduler_proto::{
     StickyEscapeExplain, StickyEscapeReason, SwitchRequest,
 };
 use smallvec::SmallVec;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+struct SharedDepth(Arc<crate::pool_queue::PoolAdmissionQueue>);
+impl Drop for SharedDepth {
+    fn drop(&mut self) {
+        self.0.release_depth_slot();
+    }
+}
 
 impl SchedulerEngine {
     fn check_image_attempt(
@@ -126,6 +135,101 @@ impl SchedulerEngine {
         Ok(Some(hit.response.clone()))
     }
 
+    pub(super) fn verified_parent(
+        &self,
+        req: &AcquireRequest,
+        pool: &PoolConfig,
+        now: u64,
+    ) -> Option<ScopedSessionKey> {
+        self.verified_lineage(req, pool, now).map(|(root, _)| root)
+    }
+
+    pub(super) fn verified_lineage(
+        &self,
+        req: &AcquireRequest,
+        pool: &PoolConfig,
+        now: u64,
+    ) -> Option<(ScopedSessionKey, Option<Arc<SessionAncestor>>)> {
+        let parent = req.parent_session_id.as_deref()?;
+        if parent.is_empty() || parent == req.session_id {
+            return None;
+        }
+        let key = ScopedSessionKey::for_api_key(
+            &pool.id,
+            req.model_family,
+            &req.api_key_scope.api_key_id,
+            parent,
+        );
+        // Removed VMs can still have draining leases, but no longer own parents in this pool.
+        let config = self.config.load();
+        // Before commit only the lease can link the caller's raw ID to a derived ID.
+        for lease in self.leases.iter() {
+            if lease.is_ephemeral_probe
+                || lease.expires_at_ms <= now
+                || lease.session_key.pool_id != key.pool_id
+                || lease.session_key.model_family != key.model_family
+                || lease.session_key.api_key_id != key.api_key_id
+                || !config.is_enabled_member(&pool.id, &lease.node_key)
+            {
+                continue;
+            }
+            let root = lease
+                .parent_session_key
+                .as_ref()
+                .unwrap_or(&lease.session_key);
+            let path = if root == &key {
+                None
+            } else if lease.session_key == key || lease.raw_session_id.as_deref() == Some(parent) {
+                Some(Arc::new(SessionAncestor {
+                    session_id: lease.session_key.session_id.clone(),
+                    raw: lease.raw_session_id.clone(),
+                    parent: lease.ancestors.clone(),
+                }))
+            } else if let Some(ancestor) = lease.ancestors.as_ref().and_then(|p| p.find(parent)) {
+                // A sibling inherits only the path up from its declared parent.
+                Some(ancestor)
+            } else {
+                continue;
+            };
+            return (root.session_id != req.session_id).then(|| (root.clone(), path));
+        }
+        // A completed intermediate is only a link. Authority comes from the
+        // root's live leases (including descendants) or actual idle seat.
+        let (root, path) = self
+            .session_links
+            .get(&key)
+            .filter(|link| link.expires_at_ms > now)
+            .map(|link| (link.root.clone(), Some(link.path.clone())))
+            .unwrap_or((key, None));
+        if root.session_id == req.session_id {
+            return None;
+        }
+        if self.leases.iter().any(|lease| {
+            !lease.is_ephemeral_probe
+                && lease.expires_at_ms > now
+                && (lease.session_key == root || lease.parent_session_key.as_ref() == Some(&root))
+                && config.is_enabled_member(&pool.id, &lease.node_key)
+        }) {
+            return Some((root, path));
+        }
+        let retained = self.session_sticks.get(&root).is_some_and(|stick| {
+            let serving = stick.stand_in_node.as_ref().unwrap_or(&stick.pinned_node);
+            pool.session_sticky_enabled
+                && config.is_enabled_member(&pool.id, serving)
+                && stick.is_primary
+                && stick.expires_at_ms > now
+                && self.nodes.get(serving).is_some_and(|node| {
+                    let st = node.inner.lock();
+                    !st.active_session_parents.contains_key(&root)
+                        && st
+                            .held_seats
+                            .get(&root)
+                            .is_some_and(|seat| seat.is_primary && seat.held_until_ms > now)
+                })
+        });
+        retained.then_some((root, path))
+    }
+
     async fn acquire_inner(
         &self,
         req: AcquireRequest,
@@ -162,6 +266,12 @@ impl SchedulerEngine {
             _ => (origin_pool, false),
         };
 
+        // The gate is scoped to the entry pool. Preserve the declared ID for every
+        // fallback, switch and queue handoff to verify in its own namespace.
+        let gate_parent = self
+            .verified_parent(&req, start_pool, self.now_ms())
+            .map(|key| key.session_id);
+
         // 2. Admin diagnostic pin_node_key bypass (strictly requires is_admin_diagnostic=true).
         if let Some(pin_key) = req.pin_node_key.as_deref().filter(|s| !s.is_empty()) {
             if !req.is_admin_diagnostic {
@@ -169,7 +279,9 @@ impl SchedulerEngine {
                     "pin_node_key requires is_admin_diagnostic=true".to_owned(),
                 ));
             }
-            return self.acquire_pinned(&snap, start_pool, pin_key, &req, dry_run, t_total);
+            return self
+                .acquire_pinned(&snap, start_pool, pin_key, &req, dry_run, t_total)
+                .await;
         }
 
         // 3. Entry Atomic FIFO SessionGate (before any slot reservation).
@@ -183,6 +295,8 @@ impl SchedulerEngine {
             &req.session_id,
         );
         let t_gate = tokio::time::Instant::now();
+        let is_claude_tool_continuation =
+            req.model_family == ModelFamily::Claude && req.has_trailing_tool_results;
         let gate_timeout_ms = if start_pool.session_queue_timeout_ms == 0 {
             scheduler_proto::DEFAULT_SESSION_QUEUE_TIMEOUT_MS
         } else {
@@ -215,6 +329,7 @@ impl SchedulerEngine {
                 }
             } else {
                 let timeout_ms = match gate_rem {
+                    Some(rem) if is_claude_tool_continuation => rem,
                     Some(rem) => gate_timeout_ms.min(rem),
                     None => gate_timeout_ms,
                 };
@@ -234,8 +349,9 @@ impl SchedulerEngine {
                     .unwrap_or(normal_wait_ms);
                 match self
                     .session_gates
-                    .acquire(
+                    .acquire_for_parent(
                         &gate_key,
+                        gate_parent.as_deref(),
                         false,
                         start_pool.session_queue_max,
                         first_wait_ms,
@@ -271,8 +387,9 @@ impl SchedulerEngine {
                         } else if remaining_ms > 0 {
                             match self
                                 .session_gates
-                                .acquire(
+                                .acquire_for_parent(
                                     &gate_key,
+                                    gate_parent.as_deref(),
                                     false,
                                     start_pool.session_queue_max,
                                     remaining_ms,
@@ -370,14 +487,26 @@ impl SchedulerEngine {
             }
 
             // A statically eligible stand-in can still be rejected at runtime. Resume the
-            // original session's FIFO wait with its remaining budget and exclusions.
-            let remaining_ms = remaining_deadline_ms(gate_deadline).unwrap_or(0);
+            // original FIFO wait with the remaining budget (caller deadline for Claude tool
+            // continuations when set, otherwise the SessionGate budget).
+            let wait_deadline = if is_claude_tool_continuation {
+                req_deadline.or(gate_deadline)
+            } else {
+                gate_deadline
+            };
+            let remaining_ms = remaining_deadline_ms(wait_deadline).unwrap_or(0);
             if remaining_ms == 0 {
                 return Err(ScheduleError::SessionQueueTimeout);
             }
             gate_guard = Some(
                 self.session_gates
-                    .acquire(&gate_key, false, start_pool.session_queue_max, remaining_ms)
+                    .acquire_for_parent(
+                        &gate_key,
+                        gate_parent.as_deref(),
+                        false,
+                        start_pool.session_queue_max,
+                        remaining_ms,
+                    )
                     .await?,
             );
             gate_wait_ms = t_gate.elapsed().as_millis() as u64;
@@ -583,14 +712,16 @@ impl SchedulerEngine {
                     explain: Box::new(explain),
                 });
             }
-            return self.acquire_pinned(
-                &snap,
-                start_pool,
-                pin_key,
-                &req.next_attempt,
-                false,
-                t_total,
-            );
+            return self
+                .acquire_pinned(
+                    &snap,
+                    start_pool,
+                    pin_key,
+                    &req.next_attempt,
+                    false,
+                    t_total,
+                )
+                .await;
         }
 
         // R4/R5: the switch ticket waits out the enqueue buffer (after the 4-in-1 reset above)
@@ -848,7 +979,7 @@ impl SchedulerEngine {
         }
     }
 
-    fn acquire_pinned(
+    async fn acquire_pinned(
         &self,
         snap: &IndexedSnapshot,
         start_pool: &PoolConfig,
@@ -896,7 +1027,20 @@ impl SchedulerEngine {
         let now = self.now_ms();
         let mut no_gate: Option<GateHoldGuard> = None;
 
-        if let Some(slot) = self.try_reserve_slot(
+        let auth = self
+            .authorize_candidate(node, &rt, dry_run)
+            .await
+            .map_err(|_| ScheduleError::NodeBusy {
+                node_key: pin_key.to_owned(),
+                explain: Box::new(explain.clone()),
+            })?;
+        if matches!(auth, super::reserve::Authorization::Busy) {
+            return Err(ScheduleError::NodeBusy {
+                node_key: pin_key.to_owned(),
+                explain: Box::new(explain),
+            });
+        }
+        let slot = self.try_reserve_slot(
             snap,
             start_pool,
             &synthetic_member,
@@ -914,7 +1058,8 @@ impl SchedulerEngine {
             dry_run,
             Some(&mut explain),
             now,
-        ) {
+        );
+        if let Some(slot) = self.bind_execution(auth, slot) {
             explain.set_affinity(AffinityWhy::PinnedDiagnostic, &slot.node_key);
             Ok(self.finalize_reserved_slot(
                 slot,
@@ -954,8 +1099,147 @@ impl SchedulerEngine {
         slot_switch: Option<SlotSwitchExplain>,
         req_deadline: Option<tokio::time::Instant>,
     ) -> Result<AcquireResponse, ScheduleError> {
+        // With a shared board only one queue may grant capacity. Keep the session
+        // gate across wakeups, but never hold a node slot while asleep.
+        let board = self.execution.get().filter(|_| !dry_run);
+        let mut events = board.map(|b| b.listen());
+        let mut immediate;
+        let probe_req = if board.is_some() {
+            immediate = req.clone();
+            immediate.no_queue = true;
+            &immediate
+        } else {
+            req
+        };
+        let mut depth = None;
+        let mut waited = Duration::ZERO;
+        let mut queue_deadline = None;
+        loop {
+            let mut probes = SelectionProbeBudget::default();
+            let round = self.plan_round(
+                snap,
+                start_pool,
+                is_downgraded,
+                probe_req,
+                &mut gate_guard,
+                gate_wait_ms,
+                session_gate_overflow_node.clone(),
+                dry_run,
+                t_total,
+                event_kind,
+                slot_switch.clone(),
+                req_deadline,
+                &mut probes,
+            );
+            let result = match (board, queue_deadline.or(req_deadline)) {
+                (Some(_), Some(deadline)) => tokio::time::timeout_at(deadline, round)
+                    .await
+                    .map_err(|_| ScheduleError::PoolExhausted {
+                        retry_after_sec: Some(1),
+                        explain: Box::new(DecisionExplain::new(
+                            &req.request_id,
+                            snap.config_version(),
+                            &req.origin_pool_id,
+                            &start_pool.id,
+                            &req.model,
+                            is_downgraded,
+                            req.machine_id.is_some(),
+                            req.session_id_source.clone(),
+                        )),
+                    })?,
+                _ => round.await,
+            };
+            let Some(rx) = events.as_mut() else {
+                return result;
+            };
+            let failure = match result {
+                Ok(mut response) => {
+                    if !waited.is_zero() {
+                        response.explain.pool_queue_wait_ms = Some(waited.as_millis() as u64);
+                        response.explain.queue_kind = Some(QueueKind::Capacity);
+                    }
+                    return Ok(response);
+                }
+                Err(err @ ScheduleError::PoolExhausted { .. })
+                    if !req.no_queue
+                        && start_pool.queue_wait_ms > 0
+                        && !probes.blocked.is_empty() =>
+                {
+                    err
+                }
+                other => return other,
+            };
+            let deadline = *queue_deadline.get_or_insert_with(|| {
+                let end =
+                    tokio::time::Instant::now() + Duration::from_millis(start_pool.queue_wait_ms);
+                req_deadline.map_or(end, |d| d.min(end))
+            });
+            if depth.is_none() {
+                let queue = self.pool_queues.get_or_create(&start_pool.id);
+                if !queue.try_acquire_depth_slot(start_pool.queue_max) {
+                    if let ScheduleError::PoolExhausted { explain, .. } = failure {
+                        return Err(ScheduleError::PoolQueueFull { explain });
+                    }
+                    return Err(failure);
+                }
+                depth = Some(SharedDepth(queue));
+            }
+            // Subscribe before probing. A release between the last failed
+            // command and recv remains queued. Lag requires one fresh scan.
+            let began = Instant::now();
+            loop {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(failure);
+                }
+                use tokio::sync::broadcast::error::RecvError;
+                match tokio::time::timeout_at(deadline, rx.recv()).await {
+                    Ok(Ok(key)) if key.is_empty() || probes.blocked.contains(&key) => break,
+                    Ok(Ok(_)) => continue,
+                    Ok(Err(RecvError::Lagged(_))) => break,
+                    Ok(Err(RecvError::Closed)) | Err(_) => return Err(failure),
+                }
+            }
+            waited += began.elapsed();
+            *rx = rx.resubscribe();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn plan_round(
+        &self,
+        snap: &IndexedSnapshot,
+        start_pool: &PoolConfig,
+        is_downgraded: bool,
+        req: &AcquireRequest,
+        gate_guard: &mut Option<GateHoldGuard>,
+        gate_wait_ms: u64,
+        session_gate_overflow_node: Option<NodeKey>,
+        dry_run: bool,
+        t_total: Instant,
+        event_kind: SchedulerEventKind,
+        slot_switch: Option<SlotSwitchExplain>,
+        req_deadline: Option<tokio::time::Instant>,
+        probe_budget: &mut SelectionProbeBudget,
+    ) -> Result<AcquireResponse, ScheduleError> {
+        // A gate or spill wait can span a control-plane sync. Keep the gate's
+        // namespace, but re-authorize and plan against the published snapshot.
+        let current = self.config_snapshot();
+        let (snap, start_pool) = if snap.config_version() == current.config_version() {
+            (snap, start_pool)
+        } else {
+            if req.api_key_scope.image_model_ids.is_some() {
+                return Err(ScheduleError::Forbidden("image_policy_conflict".into()));
+            }
+            let origin =
+                current.resolve_authorized_pool(&req.origin_pool_id, &req.api_key_scope)?;
+            let pool = if is_downgraded {
+                current.resolve_trusted_downgrade_pool(&start_pool.id, &req.api_key_scope)?
+            } else {
+                origin
+            };
+            (current.as_ref(), pool)
+        };
         let is_slot_switch = slot_switch.is_some();
-        let mut probe_budget = SelectionProbeBudget::default();
         let mut explain = DecisionExplain::new(
             &req.request_id,
             snap.config_version(),
@@ -988,8 +1272,9 @@ impl SchedulerEngine {
             self.process_due_cooldown_wakeups();
         }
         let now = self.now_ms();
-        // Walk the authorized pool chain from its root when a response or parent
-        // determines the only slot eligible for admission and queueing.
+        // The issuing slot can be in an authorized fallback pool even after the
+        // parent's seat expires. Use the declared parent for routing only, and
+        // keep the independently verified root for admission and queue counts.
         let continuation_home = req.codex_response_node.clone().or_else(|| {
             req.parent_session_id
                 .as_deref()
@@ -1085,19 +1370,11 @@ impl SchedulerEngine {
                 );
             }
             let own_continuing_node = own_stick.as_ref().map(|s| s.pinned_node.clone());
+            let parent_key = self.verified_parent(req, cur_pool, now);
             let parent_stick = if own_continuing_node.is_none() && cur_pool.session_sticky_enabled {
-                req.parent_session_id
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .and_then(|pid| {
-                        let p_key = ScopedSessionKey::for_api_key(
-                            &cur_pool.id,
-                            req.model_family,
-                            &req.api_key_scope.api_key_id,
-                            pid,
-                        );
-                        affinity::get_live_session_stick(&self.session_sticks, &p_key, now)
-                    })
+                parent_key.as_ref().and_then(|key| {
+                    affinity::get_live_session_stick(&self.session_sticks, key, now)
+                })
             } else {
                 None
             };
@@ -1134,18 +1411,6 @@ impl SchedulerEngine {
             // Exempt the request's own (or parent's) already-held idle seat from its per-request
             // `occupied_seats` view so a session family never treats its own seat as foreign-full.
             if !req.is_ephemeral_probe && !admitted.is_empty() {
-                let parent_key_opt = req
-                    .parent_session_id
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .map(|pid| {
-                        ScopedSessionKey::for_api_key(
-                            &cur_pool.id,
-                            req.model_family,
-                            &req.api_key_scope.api_key_id,
-                            pid,
-                        )
-                    });
                 for cand in &mut admitted {
                     if cand.metrics.occupied_seats > 0 {
                         if let Some(rt) = cand.node_rt.as_deref() {
@@ -1162,7 +1427,7 @@ impl SchedulerEngine {
                                             .get(lk)
                                             .is_some_and(|h| h.held_until_ms > now)
                                 })
-                                || parent_key_opt.as_ref().is_some_and(|pk| {
+                                || parent_key.as_ref().is_some_and(|pk| {
                                     !st.active_sessions.contains_key(pk)
                                         && st
                                             .held_seats
@@ -1203,6 +1468,16 @@ impl SchedulerEngine {
             }
 
             if !admitted.is_empty() {
+                if !dry_run && self.execution.get().is_some() {
+                    for c in &admitted {
+                        if c.metrics.concurrency_saturated()
+                            && c.metrics.idle_copy().has_free_slot()
+                            && !probe_budget.blocked.contains(&c.node_key)
+                        {
+                            probe_budget.blocked.push(c.node_key.clone());
+                        }
+                    }
+                }
                 let strategy = cur_pool.intra_tier_strategy.canonical();
                 let mut skip_machine_stage = session_gate_overflow_node.is_some();
                 let mut preserve_machine_home =
@@ -1229,18 +1504,6 @@ impl SchedulerEngine {
                     && cur_pool.unbound_idle_first_window_seconds > 0
                     && (own_stick.is_none() || skip_gate_is_batch_like)
                 {
-                    let parent_key = req
-                        .parent_session_id
-                        .as_deref()
-                        .filter(|s| !s.is_empty())
-                        .map(|pid| {
-                            ScopedSessionKey::for_api_key(
-                                &cur_pool.id,
-                                req.model_family,
-                                &req.api_key_scope.api_key_id,
-                                pid,
-                            )
-                        });
                     idle_first::compute(
                         &admitted,
                         &self.nodes,
@@ -1278,20 +1541,23 @@ impl SchedulerEngine {
                                     .map(|s| s.stood_in)
                             })
                             .unwrap_or(false);
-                        if let Some(slot) = self.try_reserve_candidate(
-                            &mut probe_budget,
-                            &mut explain,
-                            snap,
-                            cur_pool,
-                            cand,
-                            req,
-                            &s_key,
-                            follow_stood_in,
-                            true,
-                            false,
-                            dry_run,
-                            now,
-                        ) {
+                        if let Some(slot) = self
+                            .try_reserve_candidate(
+                                probe_budget,
+                                &mut explain,
+                                snap,
+                                cur_pool,
+                                cand,
+                                req,
+                                &s_key,
+                                follow_stood_in,
+                                true,
+                                false,
+                                dry_run,
+                                now,
+                            )
+                            .await?
+                        {
                             explain
                                 .set_affinity(AffinityWhy::EphemeralFollowSession, &cand.node_key);
                             return Ok(self.finalize_reserved_slot(
@@ -1301,7 +1567,7 @@ impl SchedulerEngine {
                                 cur_pool,
                                 req,
                                 false,
-                                &mut gate_guard,
+                                gate_guard,
                                 gate_wait_ms,
                                 explain,
                                 dry_run,
@@ -1489,20 +1755,23 @@ impl SchedulerEngine {
                                             ) {
                                                 break;
                                             }
-                                            if let Some(slot) = self.try_reserve_candidate(
-                                                &mut probe_budget,
-                                                &mut peer_explain,
-                                                snap,
-                                                cur_pool,
-                                                peer,
-                                                req,
-                                                &s_key,
-                                                preserve_machine_home,
-                                                preserve_machine_home,
-                                                false,
-                                                dry_run,
-                                                escape_now,
-                                            ) {
+                                            if let Some(slot) = self
+                                                .try_reserve_candidate(
+                                                    probe_budget,
+                                                    &mut peer_explain,
+                                                    snap,
+                                                    cur_pool,
+                                                    peer,
+                                                    req,
+                                                    &s_key,
+                                                    preserve_machine_home,
+                                                    preserve_machine_home,
+                                                    false,
+                                                    dry_run,
+                                                    escape_now,
+                                                )
+                                                .await?
+                                            {
                                                 if !dry_run {
                                                     self.release_l1_for_switch(
                                                         &s_key,
@@ -1550,7 +1819,7 @@ impl SchedulerEngine {
                                                     cur_pool,
                                                     req,
                                                     borrow_session_pin,
-                                                    &mut gate_guard,
+                                                    gate_guard,
                                                     gate_wait_ms,
                                                     peer_explain,
                                                     dry_run,
@@ -1569,20 +1838,23 @@ impl SchedulerEngine {
                                         explain: Box::new(explain),
                                     });
                                 }
-                                if let Some(slot) = self.try_reserve_candidate(
-                                    &mut probe_budget,
-                                    &mut explain,
-                                    snap,
-                                    cur_pool,
-                                    cand,
-                                    req,
-                                    &s_key,
-                                    stick.stood_in,
-                                    true,
-                                    true,
-                                    dry_run,
-                                    stage1_now,
-                                ) {
+                                if let Some(slot) = self
+                                    .try_reserve_candidate(
+                                        probe_budget,
+                                        &mut explain,
+                                        snap,
+                                        cur_pool,
+                                        cand,
+                                        req,
+                                        &s_key,
+                                        stick.stood_in,
+                                        true,
+                                        true,
+                                        dry_run,
+                                        stage1_now,
+                                    )
+                                    .await?
+                                {
                                     explain.set_affinity(AffinityWhy::SessionHit, &cand.node_key);
                                     if !dry_run {
                                         tier_rank::compensate_swrr_for_sticky(
@@ -1599,7 +1871,7 @@ impl SchedulerEngine {
                                         cur_pool,
                                         req,
                                         false,
-                                        &mut gate_guard,
+                                        gate_guard,
                                         gate_wait_ms,
                                         explain,
                                         dry_run,
@@ -1655,7 +1927,7 @@ impl SchedulerEngine {
                                                     cur_pool,
                                                     req,
                                                     false,
-                                                    &mut gate_guard,
+                                                    gate_guard,
                                                     gate_wait_ms,
                                                     explain,
                                                     false,
@@ -1703,7 +1975,7 @@ impl SchedulerEngine {
                                                     cur_pool,
                                                     req,
                                                     false,
-                                                    &mut gate_guard,
+                                                    gate_guard,
                                                     gate_wait_ms,
                                                     explain,
                                                     false,
@@ -1730,20 +2002,23 @@ impl SchedulerEngine {
                                         .filter(|sn| **sn != cand.node_key)
                                         .and_then(|sn| admitted.iter().find(|c| c.node_key == *sn))
                                     {
-                                        if let Some(slot) = self.try_reserve_candidate(
-                                            &mut probe_budget,
-                                            &mut explain,
-                                            snap,
-                                            cur_pool,
-                                            stand_cand,
-                                            req,
-                                            &s_key,
-                                            true,
-                                            true,
-                                            true,
-                                            dry_run,
-                                            now,
-                                        ) {
+                                        if let Some(slot) = self
+                                            .try_reserve_candidate(
+                                                probe_budget,
+                                                &mut explain,
+                                                snap,
+                                                cur_pool,
+                                                stand_cand,
+                                                req,
+                                                &s_key,
+                                                true,
+                                                true,
+                                                true,
+                                                dry_run,
+                                                now,
+                                            )
+                                            .await?
+                                        {
                                             explain.set_affinity(
                                                 AffinityWhy::SessionStandInHit,
                                                 &stand_cand.node_key,
@@ -1763,7 +2038,7 @@ impl SchedulerEngine {
                                                 cur_pool,
                                                 req,
                                                 true,
-                                                &mut gate_guard,
+                                                gate_guard,
                                                 gate_wait_ms,
                                                 explain,
                                                 dry_run,
@@ -1805,22 +2080,31 @@ impl SchedulerEngine {
                                 if let Some(cand) = stick
                                     .stand_in_node
                                     .as_ref()
+                                    .or_else(|| {
+                                        stick
+                                            .model_gate_hint
+                                            .as_ref()
+                                            .filter(|_| req.keep_pin_on_model_gate)
+                                    })
                                     .and_then(|sn| admitted.iter().find(|c| c.node_key == *sn))
                                 {
-                                    if let Some(slot) = self.try_reserve_candidate(
-                                        &mut probe_budget,
-                                        &mut explain,
-                                        snap,
-                                        cur_pool,
-                                        cand,
-                                        req,
-                                        &s_key,
-                                        true,
-                                        true,
-                                        true,
-                                        dry_run,
-                                        now,
-                                    ) {
+                                    if let Some(slot) = self
+                                        .try_reserve_candidate(
+                                            probe_budget,
+                                            &mut explain,
+                                            snap,
+                                            cur_pool,
+                                            cand,
+                                            req,
+                                            &s_key,
+                                            true,
+                                            true,
+                                            true,
+                                            dry_run,
+                                            now,
+                                        )
+                                        .await?
+                                    {
                                         explain.set_affinity(
                                             AffinityWhy::SessionStandInHit,
                                             &cand.node_key,
@@ -1840,7 +2124,7 @@ impl SchedulerEngine {
                                             cur_pool,
                                             req,
                                             borrow_session_pin,
-                                            &mut gate_guard,
+                                            gate_guard,
                                             gate_wait_ms,
                                             explain,
                                             dry_run,
@@ -1851,41 +2135,36 @@ impl SchedulerEngine {
                                 }
                             }
                         }
-                    } else if let Some(parent_sid) =
-                        req.parent_session_id.as_deref().filter(|s| !s.is_empty())
-                    {
-                        let p_key = ScopedSessionKey::for_api_key(
-                            &cur_pool.id,
-                            req.model_family,
-                            &req.api_key_scope.api_key_id,
-                            parent_sid,
-                        );
+                    } else if let Some(p_key) = &parent_key {
                         let parent_node_key =
-                            affinity::get_live_session_stick(&self.session_sticks, &p_key, now)
+                            affinity::get_live_session_stick(&self.session_sticks, p_key, now)
                                 .map(|s| s.pinned_node)
                                 .or_else(|| {
                                     self.leases.iter().find_map(|entry| {
                                         let lease = entry.value();
-                                        (lease.session_key == p_key && lease.expires_at_ms > now)
+                                        (&lease.session_key == p_key && lease.expires_at_ms > now)
                                             .then(|| lease.node_key.clone())
                                     })
                                 });
                         if let Some(p_node_key) = parent_node_key {
                             if let Some(cand) = admitted.iter().find(|c| c.node_key == p_node_key) {
-                                if let Some(slot) = self.try_reserve_candidate(
-                                    &mut probe_budget,
-                                    &mut explain,
-                                    snap,
-                                    cur_pool,
-                                    cand,
-                                    req,
-                                    &s_key,
-                                    false,
-                                    true,
-                                    true,
-                                    dry_run,
-                                    now,
-                                ) {
+                                if let Some(slot) = self
+                                    .try_reserve_candidate(
+                                        probe_budget,
+                                        &mut explain,
+                                        snap,
+                                        cur_pool,
+                                        cand,
+                                        req,
+                                        &s_key,
+                                        false,
+                                        true,
+                                        true,
+                                        dry_run,
+                                        now,
+                                    )
+                                    .await?
+                                {
                                     explain.set_affinity(
                                         AffinityWhy::SubagentFollowParent,
                                         &cand.node_key,
@@ -1897,7 +2176,7 @@ impl SchedulerEngine {
                                         cur_pool,
                                         req,
                                         false,
-                                        &mut gate_guard,
+                                        gate_guard,
                                         gate_wait_ms,
                                         explain,
                                         dry_run,
@@ -1974,7 +2253,7 @@ impl SchedulerEngine {
                     .iter()
                     .filter(|c| !spill_exclude.contains(&c.node_key))
                     .collect();
-                let ranked = tier_rank::rank_candidates_with_context(
+                let mut ranked = tier_rank::rank_candidates_with_context(
                     cur_pool,
                     &eligible,
                     &self.swrr_states,
@@ -1982,6 +2261,23 @@ impl SchedulerEngine {
                     &occupancy,
                     Some(&mut explain),
                 );
+
+                // An unscoped 008 hint can only break ties among eligible peers.
+                // It cannot select a pool, create a wait, or bypass a reservation.
+                let hint = if cur_pool.session_sticky_enabled
+                    && own_stick.is_none()
+                    && parent_key.is_none()
+                    && machine_home_node_key.is_none()
+                {
+                    let key =
+                        ScopedSessionKey::new(&cur_pool.id, req.model_family, &req.session_id);
+                    self.route_hints
+                        .get(&key)
+                        .filter(|row| row.expires_at_ms > now)
+                        .map(|row| row.node_key.clone())
+                } else {
+                    None
+                };
 
                 // Tier-preserving two-pass reservation:
                 // Within each contiguous `(restricted_band, member_role, effective_weight_tier)` group
@@ -2007,6 +2303,13 @@ impl SchedulerEngine {
                         }
                         tier_end += 1;
                     }
+                    if let Some(node) = &hint
+                        && let Some(pos) = ranked[tier_start..tier_end]
+                            .iter()
+                            .position(|c| c.node_key == *node && !c.is_probe_one)
+                    {
+                        ranked[tier_start..=tier_start + pos].rotate_right(1);
+                    }
                     let tier_slice = &ranked[tier_start..tier_end];
                     tier_start = tier_end;
 
@@ -2027,20 +2330,23 @@ impl SchedulerEngine {
                                 preserve_machine_home || machine_home_was_full
                             };
 
-                            if let Some(slot) = self.try_reserve_candidate(
-                                &mut probe_budget,
-                                &mut explain,
-                                snap,
-                                cur_pool,
-                                cand,
-                                req,
-                                &s_key,
-                                stood_in,
-                                preserve,
-                                allow_lru_evict,
-                                dry_run,
-                                now,
-                            ) {
+                            if let Some(slot) = self
+                                .try_reserve_candidate(
+                                    probe_budget,
+                                    &mut explain,
+                                    snap,
+                                    cur_pool,
+                                    cand,
+                                    req,
+                                    &s_key,
+                                    stood_in,
+                                    preserve,
+                                    allow_lru_evict,
+                                    dry_run,
+                                    now,
+                                )
+                                .await?
+                            {
                                 let keep_pin = borrow_session_pin
                                     || (slot.stood_in && !req.session_affinity_first);
                                 let why = if cand.is_probe_one {
@@ -2091,7 +2397,7 @@ impl SchedulerEngine {
                                     cur_pool,
                                     req,
                                     keep_pin,
-                                    &mut gate_guard,
+                                    gate_guard,
                                     gate_wait_ms,
                                     explain,
                                     dry_run,
@@ -2308,7 +2614,7 @@ impl SchedulerEngine {
                                 target_pool,
                                 req,
                                 keep_pin,
-                                &mut gate_guard,
+                                gate_guard,
                                 gate_wait_ms,
                                 explain,
                                 false,

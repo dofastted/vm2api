@@ -24,6 +24,8 @@ pub(super) async fn persistence(pg: &vm2_store::Store) -> SchedulerPersistenceSt
         include_str!("../../../../../../../migrations/034_credential_health_states.sql"),
         include_str!("../../../../../../../migrations/047_codex_penalty_grant.sql"),
         include_str!("../../../../../../../migrations/048_codex_health_grant.sql"),
+        include_str!("../../../../../../../migrations/055_codex_drain_order.sql"),
+        "DELETE FROM codex_drain_order WHERE vm_id='vm-test'",
         "DELETE FROM scheduler_node_penalties WHERE node_id='vm-test'; DELETE FROM scheduler_credential_health_states WHERE node_id='vm-test';",
     ] {
         c.batch_execute(sql).await.unwrap();

@@ -1034,6 +1034,9 @@ pub(super) async fn explain_queue_kind_is_recovery_when_admitted_nodes_have_no_w
     let l = eng.acquire(seed).await.unwrap();
     release_err(&eng, &l.lease_id, ErrorClass::RateLimit429, 429, Some(1));
 
+    eng.acquire(req("rq_parent", "p_rq", "claude-sonnet-4", "parent-rq"))
+        .await
+        .unwrap();
     let mut sub = req("rq_sub", "p_rq", "claude-sonnet-4", "child-rq");
     sub.parent_session_id = Some(CompactString::const_new("parent-rq"));
     let waiter = tokio::spawn({

@@ -541,7 +541,9 @@ async function runPanelOauthProcess(
       if (vmId && slotDir) {
         const vmPath = path.join(path.dirname(slotDir), `${vmId}.json`)
         if (fs.existsSync(vmPath)) {
-          const mirrored = mirrorWorkerCredentialsToVm(vmPath, exec.homeDir)
+          const mirrored = mirrorWorkerCredentialsToVm(vmPath, exec.homeDir, {
+            acceptLiveGrant: !!response.body.refreshed,
+          })
           if (mirrored && exec.vm && typeof exec.vm === 'object') exec.vm.claude = mirrored.claude
         }
       }

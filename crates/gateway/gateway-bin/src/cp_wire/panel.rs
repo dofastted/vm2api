@@ -439,6 +439,24 @@ impl SlotDetailKernel {
 }
 
 /// `readSanitizedCodexComputerProfile(projectRoot, vm)` of every Codex record (panel-api.mjs:308).
+/// `openai_degradation` for every Codex VM row (never-probed slots as `unknown`), with the
+/// plugin's scheduled-round eligibility and next-check time. Non-Codex rows get no entry.
+fn openai_degradation_views(
+    records: &[Value],
+    states: &HashMap<String, vm2_store::repos::plugins::PluginSlotStateRecord>,
+    sched: &vm2_monitors::openai_degraded::ScheduleContext,
+) -> HashMap<String, Value> {
+    records
+        .iter()
+        .filter(|v| vm2_schedcfg::codex::is_codex_vm(v))
+        .filter_map(|v| {
+            let id = v.get("id").and_then(Value::as_str)?;
+            let status = v.get("status").and_then(Value::as_str).unwrap_or("stopped");
+            Some((id.to_owned(), sched.vm_view(status, states.get(id))))
+        })
+        .collect()
+}
+
 fn codex_computer_profiles(
     project_root: &std::path::Path,
     records: &[Value],
@@ -495,11 +513,16 @@ impl FileSlotData {
                     )
                 };
                 let plugins = st.plugins();
-                let degraded = plugins.slot_state_map(vm2_monitors::openai_degraded::PLUGIN_ID);
+                let degraded = async {
+                    let id = vm2_monitors::openai_degraded::PLUGIN_ID;
+                    let (states, rec) =
+                        tokio::join!(plugins.slot_state_map(id), plugins.get_plugin(id));
+                    states.ok().map(|m| (m, rec.ok().flatten()))
+                };
                 let ((l, l_ms), (i, i_ms), d) = tokio::join!(lifecycles, identities, degraded);
                 phases.push(("lifecycles", l_ms));
                 phases.push(("identities", i_ms));
-                (l, i, d.ok())
+                (l, i, d)
             }
             None => (None, None, None),
         };
@@ -520,16 +543,14 @@ impl FileSlotData {
             live.fill_with(records, &mut inputs, live_cache_ms).await;
         }
         inputs.codex_computer_profiles = codex_computer_profiles(&self.project_root, records);
-        if let Some(map) = degraded {
-            inputs.openai_degradation = map
-                .into_iter()
-                .map(|(vid, rec)| {
-                    (
-                        vid,
-                        vm2_monitors::openai_degraded::vm_degradation_view(&rec),
-                    )
-                })
-                .collect();
+        if let Some((states, plugin_rec)) = degraded {
+            // Every Codex slot gets a view (never-probed ones as `unknown`) carrying the same
+            // scheduled-round eligibility / next-check time the plugin page shows.
+            let sched = vm2_monitors::openai_degraded::ScheduleContext::from_record(
+                plugin_rec.as_ref(),
+                vm2_jscompat::time::now_millis() as i64,
+            );
+            inputs.openai_degradation = openai_degradation_views(records, &states, &sched);
         }
         inputs.ipv6_enabled =
             vm2_panel::handlers::slots::view::ipv6_enabled_of(inputs.proxy_pool.as_ref());
@@ -850,11 +871,37 @@ impl vm2_panel::p7::GeminiInventory for HostGeminiInventory {
 }
 
 /// Scheduler side effects of pool writes.
-pub struct ResyncHooks(pub ResyncCallback);
+pub struct ResyncHooks {
+    pub on_resync: ResyncCallback,
+    pub engine: Arc<SchedulerEngine>,
+    pub store: Arc<gateway_store::SchedulerPersistenceStore>,
+}
 
+#[async_trait::async_trait]
 impl vm2_panel::p7::SchedulerHooks for ResyncHooks {
     fn config_changed(&self, reason: &str) {
-        (self.0)(reason);
+        (self.on_resync)(reason);
+    }
+
+    async fn delete_sticky(
+        &self,
+        query: scheduler_proto::StickyQuery,
+    ) -> Result<usize, &'static str> {
+        let health = self.engine.health();
+        if !health.bootstrapped || health.role != scheduler_proto::Role::Leader {
+            return Err("scheduler_unavailable");
+        }
+        let result = self.engine.delete_sticky(&query);
+        let (_, settled) = crate::handover::flush_scheduler_deltas(
+            &self.engine,
+            Some(&self.store),
+            "panel-sticky",
+        )
+        .await;
+        if !settled {
+            return Err("sticky_persistence_failed");
+        }
+        Ok(result.deleted)
     }
 }
 
@@ -1304,7 +1351,11 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
         store: i.store.clone(),
         slots: dir.clone(),
         gemini: Arc::new(HostGeminiInventory(gemini_inventory.clone())),
-        scheduler: Arc::new(ResyncHooks(i.on_resync.clone())),
+        scheduler: Arc::new(ResyncHooks {
+            on_resync: i.on_resync.clone(),
+            engine: i.engine.clone(),
+            store: i.gateway_store.scheduler_store.clone(),
+        }),
         routing: Arc::new(OutboundProfile {
             routing: i.live_routing.clone(),
             spec_registry: i.spec_registry.clone(),
@@ -1847,5 +1898,79 @@ mod quota_tests {
             .batch_execute(&format!("DROP SCHEMA \"{schema}\" CASCADE"))
             .await
             .ok();
+    }
+}
+
+#[cfg(test)]
+mod openai_degradation_view_tests {
+    use super::*;
+    use vm2_monitors::openai_degraded::ScheduleContext;
+    use vm2_store::repos::plugins::{PluginRecord, PluginSlotStateRecord};
+
+    #[test]
+    fn codex_rows_get_schedule_views_and_claude_rows_get_none() {
+        let now = 1_800_000_000_000_i64;
+        let plugin = PluginRecord {
+            id: "openai-degraded".into(),
+            enabled: true,
+            config: json!({ "interval_sec": 300 }),
+            last_run_at: Some(vm2_slot::util::iso_from_ms(now - 60_000)),
+            ..Default::default()
+        };
+        let sched = ScheduleContext::from_record(Some(&plugin), now);
+        let records = vec![
+            json!({ "id": "vm-c-new", "platform": "openai", "status": "running", "codex": {} }),
+            json!({ "id": "vm-c-res", "platform": "openai", "status": "running", "codex": {} }),
+            json!({ "id": "vm-c-ok", "platform": "openai", "status": "running", "codex": {} }),
+            json!({ "id": "vm-a-1", "platform": "anthropic", "status": "running" }),
+        ];
+        let mut states = HashMap::new();
+        states.insert(
+            "vm-c-res".to_owned(),
+            PluginSlotStateRecord {
+                vm_id: "vm-c-res".into(),
+                status: "normal".into(),
+                consecutive_degraded: 0,
+                restricted: true,
+                ..Default::default()
+            },
+        );
+        states.insert(
+            "vm-c-ok".to_owned(),
+            PluginSlotStateRecord {
+                vm_id: "vm-c-ok".into(),
+                status: "normal".into(),
+                ..Default::default()
+            },
+        );
+        // A state row for a Claude slot must never surface on it.
+        states.insert(
+            "vm-a-1".to_owned(),
+            PluginSlotStateRecord {
+                vm_id: "vm-a-1".into(),
+                status: "degraded".into(),
+                ..Default::default()
+            },
+        );
+
+        let views = openai_degradation_views(&records, &states, &sched);
+        assert!(!views.contains_key("vm-a-1"));
+        assert_eq!(views.len(), 3);
+
+        let next = json!(vm2_slot::util::iso_from_ms(now + 240_000));
+        let new = &views["vm-c-new"];
+        assert_eq!(new["status"], "unknown");
+        assert_eq!(new["scheduled_eligible"], true);
+        assert_eq!(new["next_scheduled_probe_at"], next);
+
+        let res = &views["vm-c-res"];
+        assert_eq!(res["restricted"], true);
+        assert_eq!(res["image_key_available"], true);
+        assert_eq!(res["scheduled_eligible"], true);
+        assert_eq!(res["degraded_threshold"], 3);
+
+        let ok = &views["vm-c-ok"];
+        assert_eq!(ok["scheduled_eligible"], false);
+        assert_eq!(ok["next_scheduled_probe_at"], Value::Null);
     }
 }

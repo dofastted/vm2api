@@ -78,6 +78,7 @@ import { gatewayModelCatalog } from './lib/protocol/models.mjs'
 import { codexUnifiedForUsageProbe } from './lib/protocol/codex-usage.mjs'
 import {
   createCredentialRefreshMonitor,
+  needsGrantVerification,
   normalizeCredentialRefreshConfig,
 } from './lib/oauth/credential-refresh-monitor.mjs'
 import { createKernelWatchdog, normalizeKernelWatchdogConfig } from './lib/transport/kernel-watchdog.mjs'
@@ -1171,7 +1172,7 @@ credentialRefreshMonitor = createCredentialRefreshMonitor({
       vmPath: path.join(cfg.paths.project, 'vms', `${vm.id}.json`),
       homeDir: path.join(cfg.paths.project, 'vms', vm.id, 'cli-home'),
       vm: getVm(cfg.paths.project, vm.id) || vm,
-      force: false,
+      force: needsGrantVerification(vm),
       skewMs: PROACTIVE_REFRESH_SKEW_MS,
     }),
 })
@@ -1462,7 +1463,7 @@ async function refreshWorkerCredentialForVm({ vmId, vmPath, homeDir, vm, force =
   const published = publicCredentialRefreshResult(vmId, result, { force })
   if (result.ok) {
     try {
-      mirrorWorkerCredentialsToVm(vmPath, homeDir, { acceptLiveGrant: true })
+      mirrorWorkerCredentialsToVm(vmPath, homeDir, { acceptLiveGrant: !!result.refreshed })
     } catch {}
     try {
       invalidateLiveCredentialCache()

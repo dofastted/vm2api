@@ -194,6 +194,7 @@ pub(super) fn state(
         scheduler: Arc::new(crate::cp_wire::slots::EngineSchedulerPort {
             engine,
             on_resync: Arc::new(|_| {}),
+            release_slot: Arc::new(|_, _| {}),
         }),
         watchdog: Arc::new(NoopWd),
         credentials: Arc::new(NoopCredPort),

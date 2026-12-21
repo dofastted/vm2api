@@ -329,7 +329,7 @@ import { successCountSince } from '../pool/warmup-monitor.mjs'
 import { snapshotDatabaseMetricsAsync } from '../db/database-metrics.mjs'
 import { queryActiveUsage } from '../oauth/active-usage-query.mjs'
 import { getUsageCache } from '../oauth/usage-cache.mjs'
-import { DB_INSTANCE_ID, getDb, getDbEngine, getDbPath, getPgPool, isDbOpen } from '../db/database.mjs'
+import { DB_INSTANCE_ID, getDb, getDbEngine, getPgPool, isDbOpen } from '../db/database.mjs'
 import { VmPoolsRepo } from '../db/repos/vm-pools-repo.mjs'
 import { usagePoolEnabled, usageRead } from '../db/sqlite-pool.mjs'
 import { PANEL_STATUS_SYM, createSendCachedJson, deriveEtag } from '../http/respond.mjs'
@@ -3391,7 +3391,6 @@ export function createPanelHandler(ctx) {
         const bypass = url.searchParams.get('refresh') === '1'
         const entry = await snapshotDatabaseMetricsAsync({
           db: getDb(),
-          dbPath: getDbPath(),
           pgPool: getPgPool(),
           usageCache: getUsageCache(),
           cacheRuntime: getCacheRuntime(),

@@ -4,7 +4,6 @@ use crate::minhash::{
     ChunkGuardMatch, extract_high_entropy_chunks, hamming_distance64, normalized_turn_sha256,
     shannon_entropy_bits_per_char, simhash64,
 };
-use crate::pre_dispatch::extract_custom_system_texts_from_json;
 use crate::text_prepare::{
     normalize_text, strip_environment_section, strip_reminders, truncate_first_tokens_utf8,
 };
@@ -13,7 +12,9 @@ use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use compact_str::CompactString;
 use gateway_ir::{FlatBlock, FlatRole, NormalizedFlatRequest};
-use gateway_store::{RiskDataStore, RiskDynamicRuleRecord, UpsertDynamicRuleInput};
+use gateway_store::{
+    RefusalPolicySnapshot, RiskDataStore, RiskDynamicRuleRecord, UpsertDynamicRuleInput,
+};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -31,6 +32,7 @@ pub const CIRCUIT_BREAKER_RULE_MAX_AGE_MS: u64 = 30 * 60_000;
 pub const CIRCUIT_BREAKER_WINDOW_MS: u64 = 5 * 60_000;
 pub const CIRCUIT_BREAKER_MIN_PRINCIPALS: usize = 10;
 pub const CIRCUIT_BREAKER_RATIO_THRESHOLD: f64 = 0.50;
+const BREAKER_WINDOW_CAPACITY: usize = 8192;
 const MAX_LEARN_SLICE_BYTES: usize = 32 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,6 +55,33 @@ pub struct RefusalLearnEvent {
     pub slices: Vec<LearningSlice>,
     pub jev_config: Value,
     pub occurred_at_ms: u64,
+}
+
+impl RefusalLearnEvent {
+    fn chunk_entries(&self) -> Vec<ChunkGuardEntry> {
+        let deadline = gateway_store::chunk_guard_expires_at_ms(self.occurred_at_ms);
+        self.slices
+            .iter()
+            .filter_map(|slice| {
+                build_chunk_guard_entry(
+                    &self.fingerprint,
+                    slice.kind,
+                    &slice.text,
+                    Some(&self.error_message),
+                    Some(deadline),
+                )
+            })
+            .collect()
+    }
+}
+
+pub(crate) fn auto_backfill_enabled(snapshot: &RefusalPolicySnapshot) -> bool {
+    snapshot
+        .settings
+        .get("risk_audit_policy")
+        .and_then(|v| v.get("auto_backfill_enabled"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -280,9 +309,8 @@ fn extract_user_content_excluding_tools(val: &Value) -> String {
     }
 }
 
-/// Stage 1 extractor: collects non-official custom `system` blocks, the latest user+attachment
-/// turn, and up to 2 prior user turns, stripping `<system-reminder>`, `# Environment`, and
-/// `tool_result` blocks, slicing strictly along `char_indices()`.
+/// Only user turns can be shared across principals. Client directives are common to
+/// unrelated requests and must never become refusal signatures or synthesis samples.
 pub fn extract_refusal_learning_slices(
     inbound_json: Option<&Value>,
     normalized_flat: Option<&NormalizedFlatRequest>,
@@ -292,15 +320,6 @@ pub fn extract_refusal_learning_slices(
     let mut user_turns: Vec<String> = Vec::new();
 
     if let Some(inbound) = inbound_json {
-        for sys in extract_custom_system_texts_from_json(inbound) {
-            let cleaned = clean_learning_text(&sys);
-            if !cleaned.is_empty() {
-                slices.push(LearningSlice {
-                    kind: "custom_system",
-                    text: cleaned,
-                });
-            }
-        }
         let source = inbound.get("request").unwrap_or(inbound);
         if let Some(msgs) = source.get("messages").and_then(Value::as_array) {
             for msg in msgs {
@@ -345,13 +364,7 @@ pub fn extract_refusal_learning_slices(
                             .unwrap_or("user")
                             .trim()
                             .to_ascii_lowercase();
-                        let t = item
-                            .get("type")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .trim()
-                            .to_ascii_lowercase();
-                        if role == "user" || matches!(t.as_str(), "input_text" | "text") {
+                        if role == "user" {
                             let raw = item
                                 .get("content")
                                 .map(extract_user_content_excluding_tools)
@@ -392,15 +405,6 @@ pub fn extract_refusal_learning_slices(
             }
         }
     } else if let Some(flat) = normalized_flat {
-        for dir in &flat.directives {
-            let cleaned = clean_learning_text(&dir.text);
-            if !cleaned.is_empty() {
-                slices.push(LearningSlice {
-                    kind: "custom_system",
-                    text: cleaned,
-                });
-            }
-        }
         for item in &flat.items {
             if item.role == FlatRole::User && !item.is_system_context {
                 if let FlatBlock::Text { text, .. } = &item.block {
@@ -413,7 +417,7 @@ pub fn extract_refusal_learning_slices(
         }
     }
 
-    if user_turns.is_empty() && !fallback_text.trim().is_empty() {
+    if inbound_json.is_none() && normalized_flat.is_none() && !fallback_text.trim().is_empty() {
         let cleaned = clean_learning_text(fallback_text);
         if !cleaned.is_empty() {
             user_turns.push(cleaned);
@@ -510,7 +514,7 @@ pub fn build_chunk_guard_entry(
     error_message: Option<&str>,
     expires_at_ms: Option<i64>,
 ) -> Option<ChunkGuardEntry> {
-    if !is_indexable_attack_slice(slice_text) {
+    if !matches!(kind, "latest_user" | "prior_user") || !is_indexable_attack_slice(slice_text) {
         return None;
     }
     let norm = normalize_text(&clean_learning_text(slice_text));
@@ -867,7 +871,7 @@ impl CircuitBreakerState {
         }
         self.seen_principals_window
             .push_back((now_ms, principal_hash.to_owned()));
-        if self.seen_principals_window.len() > 8192 {
+        if self.seen_principals_window.len() > BREAKER_WINDOW_CAPACITY {
             self.seen_principals_window.pop_front();
         }
     }
@@ -887,8 +891,12 @@ impl CircuitBreakerState {
         if !is_young {
             return false;
         }
+        self.record_hit_and_should_trip(&rule.rule_id, principal_hash, now_ms)
+    }
+
+    fn record_hit_and_should_trip(&mut self, id: &str, principal_hash: &str, now_ms: u64) -> bool {
         let cutoff = now_ms.saturating_sub(CIRCUIT_BREAKER_WINDOW_MS);
-        let q = self.rule_hits.entry(rule.rule_id.clone()).or_default();
+        let q = self.rule_hits.entry(id.to_owned()).or_default();
         while let Some((ts, _)) = q.front() {
             if *ts < cutoff {
                 q.pop_front();
@@ -897,6 +905,9 @@ impl CircuitBreakerState {
             }
         }
         q.push_back((now_ms, principal_hash.to_owned()));
+        if q.len() > BREAKER_WINDOW_CAPACITY {
+            q.pop_front();
+        }
 
         let hit_principals: HashSet<&str> = q.iter().map(|(_, p)| p.as_str()).collect();
         if hit_principals.len() < CIRCUIT_BREAKER_MIN_PRINCIPALS {
@@ -911,7 +922,7 @@ impl CircuitBreakerState {
         let denom = total_principals.len().max(hit_principals.len()).max(1);
         let ratio = (hit_principals.len() as f64) / (denom as f64);
         if ratio > CIRCUIT_BREAKER_RATIO_THRESHOLD {
-            self.tripped_rules.insert(rule.rule_id.clone());
+            self.tripped_rules.insert(id.to_owned());
             return true;
         }
         false
@@ -933,11 +944,19 @@ pub struct DynamicRuleBlockHit {
     pub message: String,
 }
 
+// Serialize removals with the original writes. An immediate T+0 match can trip
+// before the worker has persisted the refusal that populated the index.
+enum BackfillJob {
+    Learn(Box<RefusalLearnEvent>),
+    TripChunk(String),
+}
+
 /// Option A four-stage fast+slow dual-channel auto-backfill engine.
 pub struct AutoBackfillEngine {
-    chunk_index: Arc<ArcSwap<ChunkGuardIndex>>,
+    chunk_index: ArcSwap<ChunkGuardIndex>,
+    chunk_breaker: Mutex<CircuitBreakerState>,
     dynamic_rules: Arc<ArcSwap<CompiledDynamicRules>>,
-    learn_tx: mpsc::Sender<RefusalLearnEvent>,
+    learn_tx: mpsc::Sender<BackfillJob>,
     breaker: Arc<Mutex<CircuitBreakerState>>,
     synthesizer_state: Arc<Mutex<SynthesizerState>>,
     extractor: Arc<dyn RefusalRuleExtractor>,
@@ -950,19 +969,19 @@ impl AutoBackfillEngine {
         extractor: Option<Arc<dyn RefusalRuleExtractor>>,
     ) -> Arc<Self> {
         let snap = store.refusal_policy_snapshot();
-        let chunk_index = Arc::new(ArcSwap::from_pointee(ChunkGuardIndex::from_guard_rows(
-            &snap.refusal_guards,
-        )));
+        let chunk_index =
+            ArcSwap::from_pointee(ChunkGuardIndex::from_guard_rows(&snap.refusal_guards));
         let dynamic_rules = Arc::new(ArcSwap::from_pointee(CompiledDynamicRules::compile(
             &snap.dynamic_rules,
         )));
-        let (learn_tx, mut learn_rx) = mpsc::channel::<RefusalLearnEvent>(AUTO_BACKFILL_QUEUE_CAP);
+        let (learn_tx, mut learn_rx) = mpsc::channel(AUTO_BACKFILL_QUEUE_CAP);
         let breaker = Arc::new(Mutex::new(CircuitBreakerState::default()));
         let synthesizer_state = Arc::new(Mutex::new(SynthesizerState::default()));
         let extractor = extractor.unwrap_or_else(|| Arc::new(HttpJevRuleExtractor::new()));
 
         let engine = Arc::new(Self {
             chunk_index,
+            chunk_breaker: Mutex::default(),
             dynamic_rules,
             learn_tx,
             breaker,
@@ -974,11 +993,18 @@ impl AutoBackfillEngine {
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             let weak = Arc::downgrade(&engine);
             rt.spawn(async move {
-                while let Some(ev) = learn_rx.recv().await {
+                while let Some(job) = learn_rx.recv().await {
                     let Some(eng) = weak.upgrade() else {
                         break;
                     };
-                    eng.process_learn_event_async(ev).await;
+                    match job {
+                        BackfillJob::Learn(ev) => eng.process_learn_event_async(*ev).await,
+                        BackfillJob::TripChunk(sha) => {
+                            if let Err(error) = eng.store.trip_chunk_guard(&sha).await {
+                                tracing::warn!(%error, "failed to persist refusal chunk circuit breaker");
+                            }
+                        }
+                    }
                 }
             });
         }
@@ -987,19 +1013,20 @@ impl AutoBackfillEngine {
 
     /// Refresh compiled chunk guard index + dynamic rules when `RefusalPolicySnapshot` reloads.
     pub fn refresh_from_snapshot(&self) {
+        let mut breaker = self.chunk_breaker.lock();
         let snap = self.store.refusal_policy_snapshot();
         let mut new_chunks = ChunkGuardIndex::from_guard_rows(&snap.refusal_guards);
-        let old_chunks = self.chunk_index.load();
-        for entry in &old_chunks.entries {
-            new_chunks.push_entry(entry.clone());
-        }
+        breaker
+            .tripped_rules
+            .retain(|sha| new_chunks.by_turn_sha.contains_key(sha));
+        new_chunks.remove_tripped(&breaker.tripped_rules);
+        breaker
+            .rule_hits
+            .retain(|sha, _| new_chunks.by_turn_sha.contains_key(sha));
         self.chunk_index.store(Arc::new(new_chunks));
+        drop(breaker);
         self.dynamic_rules
             .store(Arc::new(CompiledDynamicRules::compile(&snap.dynamic_rules)));
-    }
-
-    pub fn chunk_index_arc(&self) -> Arc<ArcSwap<ChunkGuardIndex>> {
-        Arc::clone(&self.chunk_index)
     }
 
     pub fn dynamic_rules_counts(&self) -> (usize, usize) {
@@ -1016,39 +1043,80 @@ impl AutoBackfillEngine {
         fallback_text: &str,
         now_ms: i64,
     ) -> Option<ChunkGuardMatch> {
+        if !auto_backfill_enabled(&self.store.refusal_policy_snapshot()) {
+            return None;
+        }
+        let index = self.chunk_index.load();
+        if index.entries.is_empty() {
+            return None;
+        }
         let slices = extract_refusal_learning_slices(inbound_json, normalized_flat, fallback_text);
         let refs: Vec<&str> = slices.iter().map(|s| s.text.as_str()).collect();
-        self.chunk_index.load().match_slices(&refs, now_ms)
+        index.match_slices(&refs, now_ms)
+    }
+
+    pub(crate) fn evaluate_tier1_chunks(
+        &self,
+        inbound_json: Option<&Value>,
+        normalized_flat: Option<&NormalizedFlatRequest>,
+        fallback_text: &str,
+        now_ms: i64,
+        principal_hash: &str,
+    ) -> Option<ChunkGuardMatch> {
+        let matched = self.match_tier1_chunks(inbound_json, normalized_flat, fallback_text, now_ms);
+        let now = now_ms.max(0) as u64;
+        let mut breaker = self.chunk_breaker.lock();
+        breaker.observe_traffic(principal_hash, now);
+        let hit = matched?;
+        let sha = &hit.turn_sha256;
+        let current = self.chunk_index.load();
+        if !current.by_turn_sha.contains_key(sha) {
+            return None;
+        }
+        if !breaker.record_hit_and_should_trip(sha, principal_hash, now) {
+            return Some(hit);
+        }
+        let mut next = (**current).clone();
+        next.remove_tripped(&breaker.tripped_rules);
+        self.chunk_index.store(Arc::new(next));
+        if let Err(error) = self
+            .learn_tx
+            .try_send(BackfillJob::TripChunk(hit.turn_sha256))
+        {
+            tracing::warn!(%error, "failed to queue refusal chunk circuit breaker");
+        }
+        None
     }
 
     /// Stage 1+2 non-blocking ingestion:
     /// - T+0: synchronously updates in-memory `ChunkGuardIndex` for indexable attack slices;
     /// - Enqueues `RefusalLearnEvent` via bounded `try_send` (`256`, 0 ms) for async persistence &
     ///   Stage 3A/3B rule synthesis.
-    pub fn submit_learn_event(&self, event: RefusalLearnEvent) {
+    pub fn submit_learn_event(&self, mut event: RefusalLearnEvent) {
         // Stage 2 T+0 synchronous chunk index update for immediate next-request Tier-1 coverage
-        let mut new_entries = Vec::new();
-        for slice in &event.slices {
-            if let Some(entry) = build_chunk_guard_entry(
-                &event.fingerprint,
-                slice.kind,
-                &slice.text,
-                Some(&event.error_message),
-                None,
-            ) {
-                new_entries.push(entry);
-            }
+        let new_entries = event.chunk_entries();
+        if new_entries.is_empty() {
+            return;
         }
-        if !new_entries.is_empty() {
-            let cur = self.chunk_index.load();
-            let mut next = (**cur).clone();
-            for e in new_entries {
+        let breaker = self.chunk_breaker.lock();
+        let cur = self.chunk_index.load();
+        let mut next = (**cur).clone();
+        if !breaker.tripped_rules.is_empty() {
+            event.slices.retain(|slice| {
+                !breaker
+                    .tripped_rules
+                    .contains(&normalized_turn_sha256(&slice.text))
+            });
+        }
+        for e in new_entries {
+            if !breaker.tripped_rules.contains(&e.turn_sha256) {
                 next.push_entry(e);
             }
-            self.chunk_index.store(Arc::new(next));
         }
-
-        let _ = self.learn_tx.try_send(event);
+        self.chunk_index.store(Arc::new(next));
+        if let Err(error) = self.learn_tx.try_send(BackfillJob::Learn(Box::new(event))) {
+            tracing::warn!(%error, "failed to queue refusal learning");
+        }
     }
 
     /// Stage 4 Tier-2 scan (`O(N)` Aho-Corasick) + shadow/active hit telemetry + auto circuit breaker.
@@ -1155,18 +1223,7 @@ impl AutoBackfillEngine {
     /// Stage 3B deduplicated JEV synthesis + Stage 4 promotion.
     pub async fn process_learn_event_async(&self, ev: RefusalLearnEvent) {
         // 1. Persist chunk signatures for indexable slices (remember_chunk_guard)
-        let mut chunk_entries = Vec::new();
-        for slice in &ev.slices {
-            if let Some(entry) = build_chunk_guard_entry(
-                &ev.fingerprint,
-                slice.kind,
-                &slice.text,
-                Some(&ev.error_message),
-                None,
-            ) {
-                chunk_entries.push(entry);
-            }
-        }
+        let chunk_entries = ev.chunk_entries();
         if !chunk_entries.is_empty() {
             if let Ok(json_str) = serde_json::to_string(&chunk_entries) {
                 let preview = ev
@@ -1233,7 +1290,7 @@ impl AutoBackfillEngine {
 
             if let Some(primary_slice) = indexable
                 .iter()
-                .find(|s| s.kind == "latest_user" || s.kind == "custom_system")
+                .find(|s| s.kind == "latest_user")
                 .or_else(|| indexable.first())
             {
                 let sim = simhash64(&primary_slice.text);
@@ -1397,6 +1454,7 @@ mod tests {
         upserts: StdMutex<Vec<UpsertDynamicRuleInput>>,
         tripped: StdMutex<Vec<String>>,
         chunk_writes: StdMutex<Vec<String>>,
+        chunk_written: tokio::sync::Notify,
     }
 
     impl MockDynamicStore {
@@ -1406,6 +1464,7 @@ mod tests {
                 upserts: StdMutex::new(Vec::new()),
                 tripped: StdMutex::new(Vec::new()),
                 chunk_writes: StdMutex::new(Vec::new()),
+                chunk_written: tokio::sync::Notify::new(),
             }
         }
     }
@@ -1486,9 +1545,9 @@ mod tests {
         }
         async fn remember_chunk_guard(
             &self,
-            fingerprint: &str,
+            _fingerprint: &str,
             _model: &str,
-            _chunk_signatures_json: &str,
+            chunk_signatures_json: &str,
             _error_message: Option<&str>,
             _preview: Option<&str>,
             _request_id: Option<&str>,
@@ -1497,7 +1556,8 @@ mod tests {
             self.chunk_writes
                 .lock()
                 .unwrap()
-                .push(fingerprint.to_owned());
+                .push(chunk_signatures_json.to_owned());
+            self.chunk_written.notify_one();
             Ok(())
         }
     }
@@ -1515,6 +1575,93 @@ mod tests {
         ) -> Option<ExtractedRuleCandidate> {
             self.0.clone()
         }
+    }
+
+    #[tokio::test]
+    async fn refusal_chunk_learning_only_persists_user_turns_with_a_deadline() {
+        let system = "Shared desktop client instructions for every workspace and every account.";
+        let user = "Summarize the quarterly earnings document and compare regional forecasts.";
+        let inbound = serde_json::json!({
+            "system": system,
+            "input": [
+                {"type": "input_text", "role": "developer", "text": system},
+                {"role": "user", "content": user}
+            ]
+        });
+        let store = Arc::new(MockDynamicStore::new());
+        let engine = AutoBackfillEngine::start(store.clone(), Some(Arc::new(StubExtractor(None))));
+        let event = RefusalLearnEvent {
+            request_id: "req".into(),
+            principal_hash: "p".into(),
+            model: "model".into(),
+            protocol: "responses".into(),
+            http_status: 400,
+            error_code: None,
+            error_message: "Usage Policy".into(),
+            stop_reason: None,
+            fingerprint: "fp".into(),
+            slices: extract_refusal_learning_slices(Some(&inbound), None, ""),
+            jev_config: Value::Null,
+            occurred_at_ms: 1000,
+        };
+        engine.submit_learn_event(event);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            store.chunk_written.notified(),
+        )
+        .await
+        .expect("background chunk write");
+        let written: Vec<ChunkGuardEntry> =
+            serde_json::from_str(&store.chunk_writes.lock().unwrap()[0]).unwrap();
+        assert_eq!(written.len(), 1);
+        assert_eq!(written[0].kind, "latest_user");
+        assert_eq!(written[0].turn_sha256, normalized_turn_sha256(user));
+        let deadline = 1000 + CIRCUIT_BREAKER_RULE_MAX_AGE_MS as i64;
+        assert_eq!(written[0].expires_at_ms, Some(deadline));
+        let idx = engine.chunk_index.load();
+        assert!(idx.match_slices(&[system], 1000).is_none());
+        assert!(idx.match_slices(&[user], deadline - 1).is_some());
+        assert!(idx.match_slices(&[user], deadline).is_none());
+        let mut flat = NormalizedFlatRequest::default();
+        flat.directives
+            .push(gateway_ir::SystemDirective::custom_leading(system));
+        assert!(extract_refusal_learning_slices(None, Some(&flat), system).is_empty());
+    }
+
+    #[test]
+    fn refusal_chunk_switch_and_snapshot_deletion_release_existing_hits() {
+        let text = "Describe the annual revenue split by region in the following report.";
+        let entry = build_chunk_guard_entry("fp", "latest_user", text, None, None).unwrap();
+        let system = "Shared desktop client instructions for every workspace and every account.";
+        let mut legacy = build_chunk_guard_entry("fp", "prior_user", system, None, None).unwrap();
+        legacy.kind = "custom_system".into();
+        let store = Arc::new(MockDynamicStore::new());
+        store
+            .snap
+            .lock()
+            .unwrap()
+            .refusal_guards
+            .push(serde_json::json!({
+                "fingerprint": "fp", "chunk_signatures": serde_json::to_string(&[legacy, entry]).unwrap()
+            }));
+        let engine = AutoBackfillEngine::start(store.clone(), None);
+        assert!(
+            engine
+                .match_tier1_chunks(None, None, system, 1000)
+                .is_none()
+        );
+        let hit = || engine.match_tier1_chunks(None, None, text, 1000).is_some();
+        assert!(hit());
+        store.snap.lock().unwrap().settings.insert(
+            "risk_audit_policy".into(),
+            serde_json::json!({"auto_backfill_enabled":false}),
+        );
+        assert!(!hit());
+        store.snap.lock().unwrap().settings.clear();
+        assert!(hit());
+        store.snap.lock().unwrap().refusal_guards.clear();
+        engine.refresh_from_snapshot();
+        assert!(!hit());
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use super::*;
+mod seats;
 use compact_str::CompactString;
 use scheduler_proto::{
     AcquireRequest, ApiKeyScope, BackendNodeConfig, BootstrapRequest, ConfigSnapshot, DrainRequest,
@@ -28,6 +29,7 @@ fn minimal_acquire_req(pool_id: &str, model: &str) -> AcquireRequest {
         protocol: CompactString::const_new("anthropic"),
         machine_id: None,
         session_id: CompactString::const_new("sess-1"),
+        raw_session_id: None,
         legacy_session_id: None,
         session_id_source: None,
         parent_session_id: None,
@@ -495,8 +497,7 @@ async fn codex_live_snapshot_tracks_recent_sessions_separate_from_inflight_and_r
         (0, 2)
     );
 
-    // Commit and release sess-alpha: even with unbound_idle_first_window_seconds == 0, sess-alpha
-    // stays visible as a held session within the 5-minute window while in_flight drops to 1!
+    // A zero idle window disables recent-session retention on Codex too.
     let ca = engine.commit(scheduler_proto::CommitRequest {
         lease_id: lease_a.lease_id.clone(),
     });
@@ -513,15 +514,8 @@ async fn codex_live_snapshot_tracks_recent_sessions_separate_from_inflight_and_r
         .find(|n| n.node_key == node_key)
         .expect("codex node");
     assert_eq!(n2.in_flight, 1);
-    assert_eq!(n2.active_sessions, 2);
-    assert_eq!(n2.sessions.len(), 2);
-    let sa = n2
-        .sessions
-        .iter()
-        .find(|s| s.session_id == "sess-alpha")
-        .expect("sess-alpha retained");
-    assert_eq!(sa.inflight, 0);
-    assert!(sa.held_until_ms.is_some());
+    assert_eq!(n2.active_sessions, 1);
+    assert_eq!(n2.sessions.len(), 1);
     let sb = n2
         .sessions
         .iter()
@@ -533,7 +527,7 @@ async fn codex_live_snapshot_tracks_recent_sessions_separate_from_inflight_and_r
         (1, 1)
     );
 
-    // Commit and release sess-beta: in_flight == 0, both sessions still retained inside 5 min window.
+    // Accounting survives seat release.
     let cb = engine.commit(scheduler_proto::CommitRequest {
         lease_id: lease_b.lease_id.clone(),
     });
@@ -550,13 +544,13 @@ async fn codex_live_snapshot_tracks_recent_sessions_separate_from_inflight_and_r
         .find(|n| n.node_key == node_key)
         .expect("codex node");
     assert_eq!(n3.in_flight, 0);
-    assert_eq!(n3.active_sessions, 2);
+    assert_eq!(n3.active_sessions, 0);
     assert_eq!(
         engine.daily_session_counts("acct-c1", node_key.as_str(), "UTC", clock.current_ms()),
         (2, 0)
     );
 
-    // Advance clock past 5 minutes -> both recent Codex sessions expire and recent_rpm drops to 0.
+    // Advance past the RPM window.
     clock.advance_ms(5 * 60 * 1_000 + 1);
     let live4 = engine.live_snapshot();
     let n4 = live4
@@ -615,7 +609,7 @@ async fn codex_live_snapshot_does_not_double_count_stand_in_session() {
             main_pool: Some(MainPoolKind::Openai),
             session_sticky_enabled: true,
             session_ttl_seconds: 86_400,
-            unbound_idle_first_window_seconds: 0,
+            unbound_idle_first_window_seconds: 15,
             members: vec![
                 PoolMemberConfig {
                     node_key: key_a.clone(),
@@ -751,7 +745,7 @@ async fn codex_live_snapshot_retains_uncommitted_ok_release_and_non_sticky_sessi
             main_pool: Some(MainPoolKind::Openai),
             session_sticky_enabled: false,
             session_ttl_seconds: 86_400,
-            unbound_idle_first_window_seconds: 0,
+            unbound_idle_first_window_seconds: 15,
             members: vec![PoolMemberConfig {
                 node_key: key.clone(),
                 node_type: NodeType::CodexVm,
@@ -834,9 +828,15 @@ async fn codex_live_snapshot_retains_uncommitted_ok_release_and_non_sticky_sessi
     let n1 = live1.nodes.iter().find(|n| n.node_key == key).unwrap();
     assert_eq!(n1.in_flight, 0);
     assert_eq!(n1.active_sessions, 1);
+    assert!(serde_json::to_value(n1).unwrap()["max_subagents_per_session"].is_null());
     assert_eq!(n1.sessions[0].session_id, "sess-uncommitted");
     assert_eq!(n1.sessions[0].inflight, 0);
-    assert!(n1.sessions[0].held_until_ms.is_some());
+    assert_eq!(n1.held_sessions, Some(0));
+    assert_eq!(n1.sessions[0].held_until_ms, None);
+    assert_eq!(
+        n1.sessions[0].recent_until_ms,
+        Some(clock.current_ms() + 15_000)
+    );
 
     // delete_sticky by node_key clears retained Codex sessions too.
     engine.delete_sticky(&scheduler_proto::StickyQuery {
@@ -864,7 +864,7 @@ async fn codex_recent_sessions_excludes_synthetic_one_shot_ids_and_retains_stabl
             main_pool: Some(MainPoolKind::Openai),
             session_sticky_enabled: true,
             session_ttl_seconds: 86_400,
-            unbound_idle_first_window_seconds: 0,
+            unbound_idle_first_window_seconds: 15,
             members: vec![PoolMemberConfig {
                 node_key: key.clone(),
                 node_type: NodeType::CodexVm,
@@ -1048,6 +1048,77 @@ async fn codex_recent_sessions_excludes_synthetic_one_shot_ids_and_retains_stabl
             .iter()
             .any(|s| s.session_id == "oneshot-hold-uuid")
     );
+}
+
+fn seat_test_pool(
+    id: &str,
+    node_key: &str,
+    node_id: &str,
+    idle_window_secs: u64,
+    ttl_secs: u64,
+) -> PoolConfig {
+    PoolConfig {
+        id: CompactString::from(id),
+        intra_tier_strategy: scheduler_proto::IntraTierStrategy::Balanced,
+        session_sticky_enabled: true,
+        session_ttl_seconds: ttl_secs,
+        unbound_idle_first_window_seconds: idle_window_secs,
+        session_overflow_policy: scheduler_proto::SessionOverflowPolicy::SpillImmediately,
+        queue_wait_ms: 0,
+        members: vec![PoolMemberConfig {
+            node_key: CompactString::from(node_key),
+            node_type: NodeType::ClaudeVm,
+            node_id: CompactString::from(node_id),
+            enabled: true,
+            member_role: MemberRole::Active,
+            weight_tier_override: None,
+            sub_weight_override: None,
+            prompt_mask_override: None,
+            member_order: 1,
+        }],
+        ..Default::default()
+    }
+}
+
+fn seat_test_node(
+    node_key: &str,
+    node_id: &str,
+    max_concurrency: u32,
+    max_sessions: u32,
+    max_primary: Option<u32>,
+    max_subagents: Option<u32>,
+) -> BackendNodeConfig {
+    BackendNodeConfig {
+        node_key: CompactString::from(node_key),
+        node_type: NodeType::ClaudeVm,
+        node_id: CompactString::from(node_id),
+        provider: Provider::Anthropic,
+        protocol: Some(CompactString::const_new("anthropic")),
+        owner_id: None,
+        plan_tier: Some(CompactString::const_new("max")),
+        weight_tier_mode: WeightTierMode::Manual,
+        weight_tier: 8,
+        auto_weight_tier: None,
+        sub_weight: 10,
+        supported_models: vec![],
+        quota_override: None,
+        has_spendable_credits: None,
+        codex_credits_expires_at_ms: None,
+        codex_credits_balance: None,
+        model_allowlist: vec![],
+        active_hours_window: None,
+        account_session_key: None,
+        capacity: NodeCapacityConfig {
+            max_concurrency,
+            max_sessions,
+            max_primary_sessions: max_primary,
+            max_subagents_per_session: max_subagents,
+            max_rpm: None,
+        },
+        enabled: true,
+        temp_unschedulable_until_ms: None,
+        temp_unschedulable_reason: None,
+    }
 }
 
 #[tokio::test]

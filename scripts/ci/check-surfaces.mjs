@@ -11,7 +11,7 @@
  *      legacy/node/src/lib/oauth/auth.js) must resolve unambiguously to one business surface or
  *      shared_runtime bucket.
  *    - Every file under scripts/ and legacy/scripts/ must resolve unambiguously to one script
- *      lifecycle bucket in shared_runtime.
+ *      lifecycle bucket in shared_runtime. SQLite drivers belong only to named offline migration tools.
  *    - A file no rule resolves is a warning by default (in-flight PRs add files before they have an
  *      entry) and an error under `--strict`. Every other registry inconsistency is always an error.
  *    - Every Rust crate under crates/<domain>/<crate> (containing Cargo.toml) must appear in a surface
@@ -44,6 +44,7 @@ const SCRIPT_BUCKETS = [
   'retained_shell_and_ops',
   'repo_tooling_and_ci',
   'legacy_node_scripts',
+  'sqlite_migration_scripts',
 ]
 
 function readJson(filePath) {
@@ -308,6 +309,22 @@ export function collectRegistryIssues(root = REPO_ROOT) {
   for (const f of scriptFiles) {
     if (!resolveScriptOwner(f, doc)) {
       unclassified.push(`unclassified scripts file: ${f}`)
+    }
+  }
+
+  // Match literal driver imports, not the SQL dialect adapter or migration error messages.
+  const offline = new Set(shared.sqlite_migration_scripts || [])
+  for (const file of offline) {
+    if (!file.startsWith('legacy/scripts/') || !scriptFiles.includes(file)) {
+      errors.push(`SQLite migration tools must name individual files under legacy/scripts/: ${file}`)
+    }
+  }
+  const sqliteImport =
+    /\b(?:from\s*|import\s*(?:\(\s*)?|require\s*\(\s*)['"](?:node:sqlite|better-sqlite3|sqlite3|sqlite)['"]/
+  for (const file of [...srcFiles, ...scriptFiles]) {
+    if (offline.has(file) || !/\.[cm]?js$/.test(file)) continue
+    if (sqliteImport.test(fs.readFileSync(path.join(root, file), 'utf8'))) {
+      errors.push(`SQLite driver outside offline migration tools: ${file}`)
     }
   }
 

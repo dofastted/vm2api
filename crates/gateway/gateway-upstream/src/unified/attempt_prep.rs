@@ -65,6 +65,7 @@ pub(super) struct AcquireRequestBuildCtx<'a> {
     pub(super) session_id: &'a CompactString,
     pub(super) effective_legacy_session_id: Option<&'a CompactString>,
     pub(super) effective_session_id_source: Option<&'a CompactString>,
+    pub(super) raw_session_id: Option<&'a str>,
     pub(super) effective_parent_session_id: Option<&'a CompactString>,
     pub(super) keep_pin_on_model_gate: bool,
     pub(super) session_affinity_first: bool,
@@ -74,6 +75,7 @@ pub(super) struct AcquireRequestBuildCtx<'a> {
     pub(super) quota_turn: Option<&'a quota_reads::QuotaTurn>,
     pub(super) is_tool_continuation: bool,
     pub(super) afo_buyer_scope: Option<&'a gateway_store::AfoBuyerScope>,
+    pub(super) has_trailing_tool_results: bool,
     pub(super) deadline: Instant,
 }
 
@@ -1106,6 +1108,7 @@ impl FailoverRunner {
             session_id: acq.session_id.clone(),
             legacy_session_id: acq.effective_legacy_session_id.cloned(),
             session_id_source: acq.effective_session_id_source.cloned(),
+            raw_session_id: acq.raw_session_id.map(Into::into),
             parent_session_id: acq.effective_parent_session_id.cloned(),
             is_ephemeral_probe: acq.is_ephemeral_probe,
             no_queue: disable_queue,
@@ -1123,6 +1126,7 @@ impl FailoverRunner {
             estimated_uncached_tokens: anthropic_uncached_tokens,
             verified_quota_read: acq.quota_turn.and_then(|turn| turn.read.clone()),
             is_tool_continuation: acq.is_tool_continuation,
+            has_trailing_tool_results: acq.has_trailing_tool_results,
             codex_response_node: acq.codex_response_node.cloned(),
             // Matches `isFableModel` in `src/lib/pool/upstream-error-policy.mjs:208` (`cc_native.rs:939`):
             // never misclassify `claude-opus-*` as Max-only Fable!

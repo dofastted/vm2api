@@ -1252,31 +1252,23 @@ pub fn summarize_vm_with_routing(vm: &Value, now: f64, routing: Option<&Value>) 
         )
         .set(
             "max_primary_sessions",
-            if is_codex {
-                Value::Null
-            } else {
-                coalesce(&[at(policy, "maxPrimarySessions")])
-                    .cloned()
-                    .unwrap_or(Value::Null)
-            },
+            at(policy, "maxPrimarySessions")
+                .cloned()
+                .unwrap_or(Value::Null),
         )
         .set(
             "max_primary_sessions_override",
-            !is_codex && at(policy, "maxPrimarySessionsOverride") == Some(&Value::Bool(true)),
+            at(policy, "maxPrimarySessionsOverride") == Some(&Value::Bool(true)),
         )
         .set(
             "max_subagents_per_session",
-            if is_codex {
-                Value::Null
-            } else {
-                coalesce(&[at(policy, "maxSubagentsPerSession")])
-                    .cloned()
-                    .unwrap_or(Value::Null)
-            },
+            at(policy, "maxSubagentsPerSession")
+                .cloned()
+                .unwrap_or(Value::Null),
         )
         .set(
             "max_subagents_per_session_override",
-            !is_codex && at(policy, "maxSubagentsPerSessionOverride") == Some(&Value::Bool(true)),
+            at(policy, "maxSubagentsPerSessionOverride") == Some(&Value::Bool(true)),
         )
         .set(
             "scheduling_inherited",

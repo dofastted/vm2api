@@ -6,11 +6,11 @@ import type { VmPerms } from '@/features/vm/vm-perms'
 export type VmActions = {
   openDetail: (vm: Vm) => void
   openTest: (vm: Vm, trigger?: HTMLElement | null) => void
-  openStats: (vm: Vm) => void
+  openStats: (vm: Vm, trigger?: HTMLElement | null) => void
   openReauth: (vm: Vm, trigger?: HTMLElement | null) => void
   openRecovery: (vm: Vm, trigger?: HTMLElement | null) => void
   openProxy?: (vm: Vm) => void
-  openPackage?: (vm: Vm) => void
+  openPackage?: (vm: Vm, trigger?: HTMLElement | null) => void
   refreshToken: (vm: Vm) => void
   probeGeminiUsage?: (vm: Vm) => void
   pullModels?: (vm: Vm) => void
@@ -35,10 +35,11 @@ export type VmActions = {
   /** 取消全局活跃槽，不影响调度。 */
   deactivate?: (vm: Vm) => void
   activatingId?: string | null
+  activatingIds?: string[]
   /** admin：打开分配租户对话框 / 收回确认 / 供应商标记 / 订阅到期。 */
-  openAssignOwner?: (vm: Vm) => void
-  reclaimOwner?: (vm: Vm) => void
-  openSupplierTag?: (vm: Vm) => void
+  openAssignOwner?: (vm: Vm, trigger?: HTMLElement | null) => void
+  reclaimOwner?: (vm: Vm, trigger?: HTMLElement | null) => void
+  openSupplierTag?: (vm: Vm, trigger?: HTMLElement | null) => void
   openSubscriptionExpiry?: (vm: Vm, trigger?: HTMLElement | null) => void
   ownerBusyId?: string | null
   /** 页面级透传的身份与权限，避免每行重复订阅 `useQuery(meQueryOptions())`。 */

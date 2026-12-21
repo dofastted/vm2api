@@ -1015,19 +1015,25 @@ fn normalize_limit_int(v: Js<'_>) -> f64 {
 /// pool/daily-session-gate.mjs:98 `normalizeDailySessionGate`.
 pub fn normalize_daily_session_gate(raw: Js<'_>) -> Value {
     let src = raw.filter(|v| plain_object(Some(v)).is_some());
-    let limits_src = prop(src, "tier_limits").filter(|v| plain_object(Some(v)).is_some());
-    let mut limits = Obj::new();
-    for tier in DAILY_SESSION_TIERS {
-        limits.insert(
-            tier.to_owned(),
-            number(normalize_limit_int(prop(limits_src, tier))),
-        );
-    }
+    let tier_map = |key: &str| {
+        let limits_src = prop(src, key).filter(|v| plain_object(Some(v)).is_some());
+        let mut limits = Obj::new();
+        for tier in DAILY_SESSION_TIERS {
+            limits.insert(
+                tier.to_owned(),
+                number(normalize_limit_int(prop(limits_src, tier))),
+            );
+        }
+        limits
+    };
+    let limits = tier_map("tier_limits");
+    let hourly = tier_map("hourly_tier_limits");
     let tz = valid_timezone(prop(src, "reset_timezone"));
     json!({
         "enabled": is_true(prop(src, "enabled")),
         "reset_timezone": if tz.is_empty() { "UTC".to_owned() } else { tz },
         "tier_limits": limits,
+        "hourly_tier_limits": hourly,
     })
 }
 
