@@ -5672,7 +5672,8 @@ export function createPanelHandler(ctx) {
           panel.ok({
             vm: normalizeVmConfig(ctx.routingConfig?.vm),
             kvm,
-            crag_supported: process.platform === 'linux' && ['amd64', 'arm64'].includes(cragTargetArch(cfg.paths.project)),
+            crag_supported:
+              process.platform === 'linux' && ['amd64', 'arm64'].includes(cragTargetArch(cfg.paths.project)),
             crag_debian13_kvm_ready: Boolean(kvm?.ok && hasCragDebian13ErofsAssets(cfg.paths.project)),
             ...afoBackendModeStore.getView(),
           }),
@@ -9299,7 +9300,8 @@ export function createPanelHandler(ctx) {
         const placementPolicy = normalizeAutoPlacement(ctx.routingConfig?.cluster?.auto_placement)
         const wanted = requestedPlacement(body, placementPolicy)
         const exitPinsHost = typeof body.proxy_id === 'string' && isLocalEgressId(body.proxy_id.trim())
-        const localCragSupported = process.platform === 'linux' && ['amd64', 'arm64'].includes(cragTargetArch(cfg.paths.project))
+        const localCragSupported =
+          process.platform === 'linux' && ['amd64', 'arm64'].includes(cragTargetArch(cfg.paths.project))
         const cragCapableNodes = new Set()
         if (
           !hostCodexCreate &&
@@ -9394,7 +9396,10 @@ export function createPanelHandler(ctx) {
           if (explicitKernel) {
             return json(res, 409, {
               ok: false,
-              error: { code: 'crag_v2_unsupported_placement', message: 'Arch Linux 缺少 ARM64 镜像，请选择 Debian 或 Ubuntu' },
+              error: {
+                code: 'crag_v2_unsupported_placement',
+                message: 'Arch Linux 缺少 ARM64 镜像，请选择 Debian 或 Ubuntu',
+              },
             })
           }
           wantKernel = 'debian-12'

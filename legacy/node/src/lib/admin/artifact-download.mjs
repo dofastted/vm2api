@@ -2,7 +2,14 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import zlib from 'node:zlib'
-import { artifactArch, cragIssuerPin, nativeCragArch, cragArchive, resolveArtifactBrokerOrigin, validateArtifactGrantResponse } from './artifact-grant.mjs'
+import {
+  artifactArch,
+  cragIssuerPin,
+  nativeCragArch,
+  cragArchive,
+  resolveArtifactBrokerOrigin,
+  validateArtifactGrantResponse,
+} from './artifact-grant.mjs'
 
 export const CRAGGEMINI_REQUIRED_ASSETS = Object.freeze([
   'craggemini',
@@ -66,7 +73,8 @@ export function readArtifactIssuer(projectRoot, product, arch = nativeCragArch) 
     const raw = Buffer.from(key.export({ format: 'jwk' }).x, 'base64url')
     const pemSha =
       product === 'crag'
-        ? (arch === 'arm64' ? descriptor.cragDefaultLinuxArm64 : descriptor.cragDefaultLinuxAmd64)?.issuer_public_key_sha256 || cragIssuerPin(descriptor, arch)
+        ? (arch === 'arm64' ? descriptor.cragDefaultLinuxArm64 : descriptor.cragDefaultLinuxAmd64)
+            ?.issuer_public_key_sha256 || cragIssuerPin(descriptor, arch)
         : descriptor.geminiPublicKeyPin?.['crag-license-public.pem']?.sha256 ||
           descriptor.geminiDefaultLinuxAmd64?.assets?.['crag-license-public.pem']?.sha256
     if (
@@ -153,7 +161,13 @@ function normalizeCatalogRelease(product, row, arch) {
     const assets = {}
     const archive = cragArchive(arch.slice(6))
     const file = row.assets[archive]
-    if (!file || !Number.isSafeInteger(file.size) || file.size <= 0 || typeof file.sha256 !== 'string' || !HEX64_RE.test(file.sha256))
+    if (
+      !file ||
+      !Number.isSafeInteger(file.size) ||
+      file.size <= 0 ||
+      typeof file.sha256 !== 'string' ||
+      !HEX64_RE.test(file.sha256)
+    )
       return null
     assets[archive] = { size: file.size, sha256: file.sha256 }
     for (const name of CRAG_OPTIONAL_ASSETS) {
@@ -209,9 +223,13 @@ export async function listPurchasedArtifactReleases(
     )
   }
   const data = await response.json().catch(() => null)
-  if (!data || data.ok !== true || !Array.isArray(data.releases) ||
-      (data.arch !== undefined && data.arch !== arch) ||
-      (data.product !== undefined && data.product !== product)) {
+  if (
+    !data ||
+    data.ok !== true ||
+    !Array.isArray(data.releases) ||
+    (data.arch !== undefined && data.arch !== arch) ||
+    (data.product !== undefined && data.product !== product)
+  ) {
     throw failure('artifact_catalog_invalid', 502)
   }
   const releases = data.releases
@@ -239,7 +257,14 @@ async function presignWithBroker(broker, { product, tag, asset, ttlSeconds = 300
       'Content-Type': 'application/json',
       'User-Agent': 'vm2api-artifact-client/1.0',
     },
-    body: JSON.stringify({ product, arch: broker.arch || artifactArch(product), tag, asset, ttl_seconds: ttl, mode: 'worker_signed' }),
+    body: JSON.stringify({
+      product,
+      arch: broker.arch || artifactArch(product),
+      tag,
+      asset,
+      ttl_seconds: ttl,
+      mode: 'worker_signed',
+    }),
   })
   if (!response.ok) {
     throw failure(
