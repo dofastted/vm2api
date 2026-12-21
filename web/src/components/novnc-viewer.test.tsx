@@ -15,6 +15,7 @@ const state = vi.hoisted(() => ({
     clipboardPasteFrom: ReturnType<typeof vi.fn>
     focus: ReturnType<typeof vi.fn>
     disconnect: ReturnType<typeof vi.fn>
+    scaleViewport: boolean
   },
 }))
 
@@ -88,6 +89,7 @@ describe('NoVncViewer active-tab scoping and paste status', () => {
 
   function renderViewer(props: {
     active?: boolean
+    scaleViewport?: boolean
     handleRef?: { current: NoVncHandle | null }
     onClipboard?: (text: string) => void
     onPhase?: (phase: 'connecting' | 'open' | 'closed' | 'error') => void
@@ -226,5 +228,79 @@ describe('NoVncViewer active-tab scoping and paste status', () => {
       'fallback_clipboard'
     )
     expect(toast.warning).toHaveBeenCalledTimes(1)
+  })
+
+  it('shows the picture at native size when scaleViewport is off and switches without reconnecting', async () => {
+    const handleRef: { current: NoVncHandle | null } = { current: null }
+    renderViewer({ active: true, handleRef, scaleViewport: false })
+    cleanups = state.effects.map((effect) => effect())
+    await Promise.resolve()
+    await Promise.resolve()
+    const rfb = state.rfb
+    expect(rfb?.scaleViewport).toBe(false)
+
+    // 切回自动铺满：建连 effect 的依赖没变、不会重跑，只有缩放 effect 把新值套到现有连接上
+    renderViewer({ active: true, handleRef, scaleViewport: true })
+    state.effects[2]?.()
+    expect(state.rfb).toBe(rfb)
+    expect(rfb?.scaleViewport).toBe(true)
+  })
+
+  it('scrolls the local view on wheel at native size and hands the wheel to the remote at the edges', async () => {
+    // 1600x900 的远端画面放进 800x450 的容器，初始滚到纵向 196px、横向 0 处
+    const view = {
+      scrollLeft: 0,
+      scrollTop: 196,
+      scrollWidth: 1600,
+      scrollHeight: 900,
+      clientWidth: 800,
+      clientHeight: 450,
+    }
+    const handleRef: { current: NoVncHandle | null } = { current: null }
+    renderViewer({ active: true, handleRef, scaleViewport: false })
+    state.refs[0].current = { ...hostNode, firstElementChild: view }
+    cleanups = state.effects.map((effect) => effect())
+    await Promise.resolve()
+    await Promise.resolve()
+
+    const wheel = (delta: Record<string, unknown> = {}) => {
+      const event = {
+        deltaX: 0,
+        deltaY: 0,
+        deltaMode: 0,
+        altKey: false,
+        preventDefault: vi.fn(),
+        stopImmediatePropagation: vi.fn(),
+        ...delta,
+      }
+      hostListeners.get('wheel')?.(event)
+      return event
+    }
+
+    // 还能往上滚：滚的是本地说图，不发给远端
+    expect(wheel({ deltaY: -120 }).preventDefault).toHaveBeenCalledTimes(1)
+    expect(view.scrollTop).toBe(76)
+    // Firefox 鼠标滚轮按行计（每行 19px），4 行正好滚到顶
+    expect(
+      wheel({ deltaY: -4, deltaMode: 1 }).preventDefault
+    ).toHaveBeenCalledTimes(1)
+    expect(view.scrollTop).toBe(0)
+    // 横向同理
+    expect(wheel({ deltaX: 300 }).preventDefault).toHaveBeenCalledTimes(1)
+    expect(view.scrollLeft).toBe(300)
+    // 按住 Alt：始终滚远端页面
+    expect(
+      wheel({ deltaY: 120, altKey: true }).preventDefault
+    ).not.toHaveBeenCalled()
+    expect(view.scrollTop).toBe(0)
+    // 已滚到头的方向：继续滚交给远端
+    expect(wheel({ deltaY: -120 }).preventDefault).not.toHaveBeenCalled()
+    expect(view.scrollTop).toBe(0)
+
+    // 自动铺满时画面没有本地滚动，滚轮照常给远端
+    renderViewer({ active: true, handleRef, scaleViewport: true })
+    state.effects[2]?.()
+    expect(wheel({ deltaY: 120 }).preventDefault).not.toHaveBeenCalled()
+    expect(view.scrollTop).toBe(0)
   })
 })

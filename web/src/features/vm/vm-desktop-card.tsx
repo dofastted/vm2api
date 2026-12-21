@@ -4,8 +4,9 @@ import type { Vm } from '@/types/panel-vm'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { copyText } from '@/lib/clipboard'
+import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
-import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { Card, CardContent } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/switch'
 import { type NoVncHandle, NoVncViewer } from '@/components/novnc-viewer-lazy'
@@ -33,6 +34,24 @@ const STATE_TEXT: Record<DesktopStatus['state'], string> = {
   unsupported: '不支持',
 }
 
+// 画面显示方式记在本机：'1' = 原始大小，缺省 = 自动铺满
+const ACTUAL_SIZE_KEY = 'kin.vm.desktop-actual-size'
+const readActualSize = () => {
+  try {
+    return localStorage.getItem(ACTUAL_SIZE_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+const saveActualSize = (actualSize: boolean) => {
+  try {
+    if (actualSize) localStorage.setItem(ACTUAL_SIZE_KEY, '1')
+    else localStorage.removeItem(ACTUAL_SIZE_KEY)
+  } catch {
+    // 隐私模式 / 配额满：本次会话内仍生效
+  }
+}
+
 /**
  * Browser desktop that shares this slot's egress. Admin-only (server ACL);
  * the companion container is started on slot start when enabled.
@@ -40,6 +59,7 @@ const STATE_TEXT: Record<DesktopStatus['state'], string> = {
 export function VmDesktopCard({
   vm,
   active,
+  fill = false,
   onPendingChange,
 }: {
   onPendingChange?: (pending: boolean) => void
@@ -49,6 +69,11 @@ export function VmDesktopCard({
    * 详情页都已挂载，没有这个闸门状态轮询会在从未打开桌面的页面上常驻。
    */
   active: boolean
+  /**
+   * 在弹性父容器里撑满：画面区吃掉剩余高度，工具栏固定在下方不被挤出视野。
+   * 父容器不给高度时（默认）画面区用固定高度。
+   */
+  fill?: boolean
 }) {
   const id = vm.id
   const root = `/api/panel/vms/${encodeURIComponent(id)}`
@@ -58,6 +83,8 @@ export function VmDesktopCard({
     'connecting' | 'open' | 'closed' | 'error'
   >('connecting')
   const [fullscreen, setFullscreen] = useState(false)
+  // 按远端原始像素 1:1 显示（而不是缩放铺满），看小字更清楚
+  const [actualSize, setActualSize] = useState(readActualSize)
   const [clip, setClip] = useState('')
   const [remoteClip, setRemoteClip] = useState('')
   const frameRef = useRef<HTMLDivElement>(null)
@@ -123,22 +150,31 @@ export function VmDesktopCard({
     })
   }
 
+  // 卡片标题与弹窗标题重复，状态与开关并进工具栏
+  const power = (
+    <div className='flex items-center gap-2 text-xs text-muted-foreground'>
+      <span>{s ? (s.enabled ? STATE_TEXT[s.state] : '未启用') : '…'}</span>
+      <Switch
+        aria-label='浏览器桌面'
+        checked={!!s?.enabled}
+        disabled={!s || toggle.isPending}
+        onCheckedChange={(v) => toggle.mutate(v)}
+      />
+    </div>
+  )
+
   return (
-    <Card className='min-w-0 overflow-hidden'>
-      <CardHeader className='flex flex-row flex-wrap items-center justify-between gap-2 space-y-0 pb-2'>
-        <CardTitle className='text-sm'>浏览器桌面</CardTitle>
-        <div className='flex items-center gap-2 text-xs text-muted-foreground'>
-          <span>{s ? (s.enabled ? STATE_TEXT[s.state] : '未启用') : '…'}</span>
-          <Switch
-            aria-label='浏览器桌面'
-            checked={!!s?.enabled}
-            disabled={!s || toggle.isPending}
-            onCheckedChange={(v) => toggle.mutate(v)}
-          />
-        </div>
-      </CardHeader>
+    <Card
+      className={cn(
+        'min-w-0 gap-2 overflow-hidden py-4',
+        fill && 'min-h-0 flex-1'
+      )}
+    >
       <CardContent
-        className='space-y-3 pt-0'
+        className={cn(
+          'flex min-w-0 flex-col gap-2 pt-0',
+          fill && 'min-h-0 flex-1'
+        )}
         onKeyDownCapture={(e) => {
           if (e.ctrlKey && e.altKey && e.shiftKey && e.code === 'KeyF') {
             e.preventDefault()
@@ -167,13 +203,16 @@ export function VmDesktopCard({
               className={
                 fullscreen
                   ? 'h-screen w-screen overflow-hidden'
-                  : 'h-[60dvh] min-h-[300px] max-w-full min-w-0 overflow-hidden sm:h-[calc(100vh-280px)] sm:min-h-[480px]'
+                  : fill
+                    ? 'min-h-0 max-w-full flex-1 overflow-hidden'
+                    : 'h-[60dvh] min-h-[300px] max-w-full min-w-0 overflow-hidden sm:h-[calc(100vh-280px)] sm:min-h-[480px]'
               }
             >
               <NoVncViewer
                 ticketPath={`${root}/desktop-ticket`}
                 socketPath={`${root}/desktop/ws`}
                 active={active}
+                scaleViewport={!actualSize}
                 handleRef={viewer}
                 onPhase={(p) => {
                   setViewerPhase(p)
@@ -184,10 +223,14 @@ export function VmDesktopCard({
               />
             </div>
             <div className='flex flex-wrap items-center gap-2'>
+              {power}
               <Input
                 ref={toolbarInputRef}
                 aria-label='桌面剪贴板输入'
-                className='h-8 w-full sm:max-w-xs'
+                className={cn(
+                  'h-8 w-full sm:max-w-xs',
+                  fill && 'min-w-[10rem] flex-1 sm:max-w-none'
+                )}
                 placeholder='粘贴发送到桌面（长文本兜底）'
                 value={clip}
                 onChange={(e) => setClip(e.target.value)}
@@ -223,12 +266,21 @@ export function VmDesktopCard({
               >
                 带回桌面剪贴板
               </Button>
-              <span
-                className='max-w-[16rem] truncate text-xs text-muted-foreground'
-                title={remoteClip}
+              <Button
+                size='sm'
+                variant='outline'
+                title={
+                  actualSize
+                    ? '画面缩放到刚好放进当前区域'
+                    : '按远端原始像素显示，超出部分可滚动（滚轮滚动画面，Alt+滚轮滚动远端页面）'
+                }
+                onClick={() => {
+                  setActualSize(!actualSize)
+                  saveActualSize(!actualSize)
+                }}
               >
-                桌面剪贴板：{remoteClip || '（空）'}
-              </span>
+                {actualSize ? '自动铺满' : '原始大小'}
+              </Button>
               <Button size='sm' variant='outline' onClick={goFullscreen}>
                 全屏
               </Button>
@@ -243,6 +295,12 @@ export function VmDesktopCard({
                 关闭
               </Button>
             </div>
+            <p
+              className='truncate text-xs text-muted-foreground'
+              title={remoteClip}
+            >
+              桌面剪贴板：{remoteClip || '（空）'}
+            </p>
             <p className='text-xs text-muted-foreground'>
               支持 Command/Ctrl+C、V 双向剪贴板及 Command+=/- 缩放；按
               Ctrl+Alt+Shift+F 移出焦点到工具栏（Tab 仍发往远端），全屏按 Esc
@@ -251,6 +309,7 @@ export function VmDesktopCard({
           </>
         ) : (
           <div className='flex flex-wrap items-center gap-3'>
+            {power}
             <Button
               size='sm'
               variant='outline'

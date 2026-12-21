@@ -115,11 +115,14 @@ export function DetailHeavyDialogs(props: {
       <Suspense fallback={<p role='status'>正在加载浏览器桌面…</p>}>
         <VmDesktopCard
           vm={vm}
+          fill
           active={modal === 'desktop'}
           onPendingChange={setDesktopPending}
         />
       </Suspense>
-    ) : null
+    ) : null,
+    // 弹窗正文是弹性列，出口跟着撑满，画面区才能吃掉剩余高度
+    'flex min-h-0 flex-1 flex-col'
   )
   const cragTelemetry =
     kernel?.telemetry?.state === 'launch_policy' ||
@@ -221,6 +224,7 @@ export function DetailHeavyDialogs(props: {
       <VmDialog
         vm={vm}
         expanded
+        resizable='kin.vm.desktop-dialog-size'
         open={modal === 'desktop'}
         onOpenChange={(open) => !open && onClose()}
         title='浏览器桌面'
@@ -230,7 +234,7 @@ export function DetailHeavyDialogs(props: {
           <Button
             type='button'
             size='sm'
-            className='mb-3'
+            className='self-start'
             variant='outline'
             onClick={onSwitchToReauth}
           >

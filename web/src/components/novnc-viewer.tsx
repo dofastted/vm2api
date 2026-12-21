@@ -70,6 +70,38 @@ const decodeCutText = (text: string): string => {
   )
 }
 
+// Firefox 鼠标滚轮的 deltaMode=1（按行），换算成像素；与 noVNC 转给远端时的口径一致
+const WHEEL_LINE_HEIGHT = 19
+
+/**
+ * 原始大小模式下的滚轮分流（单位：CSS 像素）。返回本地视图的新滚动位置；
+ * 该方向已经滚到头（或画面没超出容器）时返回 null，让滚轮照常发给远端。
+ */
+const localWheelScroll = (
+  view: Pick<
+    HTMLElement,
+    | 'scrollLeft'
+    | 'scrollTop'
+    | 'scrollWidth'
+    | 'scrollHeight'
+    | 'clientWidth'
+    | 'clientHeight'
+  >,
+  deltaX: number,
+  deltaY: number
+): { x: number; y: number } | null => {
+  const x = Math.min(
+    Math.max(view.scrollLeft + deltaX, 0),
+    view.scrollWidth - view.clientWidth
+  )
+  const y = Math.min(
+    Math.max(view.scrollTop + deltaY, 0),
+    view.scrollHeight - view.clientHeight
+  )
+  if (x === view.scrollLeft && y === view.scrollTop) return null
+  return { x, y }
+}
+
 // KeyboardEvent 的 code/metaKey 等是原型上的只读 getter，
 // 在事件实例上定义同名属性即可遮蔽，noVNC 读到的就是改写后的值。
 const overrideProp = (
@@ -111,6 +143,7 @@ export function NoVncViewer({
   ticketPath,
   socketPath,
   active = true,
+  scaleViewport = true,
   onPhase,
   onClipboard,
   handleRef,
@@ -119,6 +152,11 @@ export function NoVncViewer({
   socketPath: string
   /** 当前「桌面」页签是否可见；forceMount 隐藏期间不得劫持全局剪贴板与快捷键。 */
   active?: boolean
+  /**
+   * 画面是否自适应容器（默认是）。关闭后按远端原始像素 1:1 显示，看小字更清楚；
+   * 超出容器的部分在容器内滚动。
+   */
+  scaleViewport?: boolean
   onPhase?: (phase: Phase, detail?: string) => void
   onClipboard?: (text: string) => void
   handleRef?: React.MutableRefObject<NoVncHandle | null>
@@ -138,6 +176,11 @@ export function NoVncViewer({
   // 兜底之后才迟到的 paste，避免二次注入）。
   const pasteTimerRef = useRef<number | null>(null)
   const pasteFallbackAtRef = useRef(0)
+  // 缩放模式的最新值：建连时读取，切换时不重连
+  const scaleViewportRef = useRef(scaleViewport)
+  scaleViewportRef.current = scaleViewport
+  // 当前的 noVNC 实例，生命周期跟着下面的建连 effect
+  const rfbRef = useRef<RFB | null>(null)
 
   useEffect(() => {
     if (!active && pasteTimerRef.current != null) {
@@ -235,6 +278,29 @@ export function NoVncViewer({
     host.addEventListener('keydown', onHostKeyDown, true)
     host.addEventListener('keyup', onHostKeyUp, true)
 
+    // —— 原始大小模式下的滚轮分流：noVNC 把画面上的滚轮一律转给远端，1:1 显示时
+    // 本地视图就滚不动。同样在 host 捕获阶段先接管：本地视图还能朝该方向滚就滚
+    // 本地，滚到头（或按住 Alt）才交给远端。 ——
+    const onHostWheel = (e: WheelEvent) => {
+      if (scaleViewportRef.current || e.altKey || !rfb) return
+      // noVNC 的滚动容器是 host 的第一个（唯一）子节点
+      const view = host.firstElementChild as HTMLElement | null
+      if (!view) return
+      const unit =
+        e.deltaMode === 1
+          ? WHEEL_LINE_HEIGHT
+          : e.deltaMode === 2
+            ? view.clientHeight
+            : 1
+      const next = localWheelScroll(view, e.deltaX * unit, e.deltaY * unit)
+      if (!next) return
+      e.preventDefault()
+      e.stopImmediatePropagation()
+      view.scrollLeft = next.x
+      view.scrollTop = next.y
+    }
+    host.addEventListener('wheel', onHostWheel, true)
+
     // —— document 级：剪贴板直通与本地快捷键兜底（仅桌面页签可见时生效）——
     const onDocPaste = (e: ClipboardEvent) => {
       if (!activeRef.current || !rfb || !connected) return
@@ -287,8 +353,9 @@ export function NoVncViewer({
           shared: true,
           wsProtocols: ['binary'],
         })
-        rfb.scaleViewport = true
+        rfb.scaleViewport = scaleViewportRef.current
         rfb.resizeSession = false
+        rfbRef.current = rfb
         rfb.background = 'rgb(24, 24, 27)'
         rfb.addEventListener('connect', () => {
           connected = true
@@ -347,12 +414,20 @@ export function NoVncViewer({
       if (handleRef) handleRef.current = null
       host.removeEventListener('keydown', onHostKeyDown, true)
       host.removeEventListener('keyup', onHostKeyUp, true)
+      host.removeEventListener('wheel', onHostWheel, true)
+      rfbRef.current = null
       document.removeEventListener('paste', onDocPaste)
       document.removeEventListener('copy', onDocCopy)
       document.removeEventListener('keydown', onDocKeyDown, true)
       rfb?.disconnect()
     }
   }, [ticketPath, socketPath, handleRef])
+
+  // 切换缩放模式只改现有连接的显示比例；连接还没建立时由上面的建连 effect 读最新值
+  useEffect(() => {
+    const rfb = rfbRef.current
+    if (rfb) rfb.scaleViewport = scaleViewport
+  }, [scaleViewport])
 
   return (
     <div className='relative h-full w-full overflow-hidden rounded-md bg-zinc-900'>

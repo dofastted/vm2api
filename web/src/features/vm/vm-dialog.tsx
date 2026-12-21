@@ -8,6 +8,7 @@ import {
   type RefObject,
 } from 'react'
 import type { Vm } from '@/types/panel-vm'
+import { Maximize2, Minimize2 } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import {
@@ -20,6 +21,7 @@ import {
 } from '@/components/ui/dialog'
 import { SlotIdentity } from '@/components/platform-chip'
 import { keepFocusOnDisable, restoreDialogFocus } from './dialog-focus'
+import { useDialogResize } from './dialog-resize'
 import { useSessionPanel } from './use-session-panel'
 import { VmDialogContext } from './vm-dialog-actions'
 
@@ -46,6 +48,7 @@ export function VmDialog({
   blocked,
   wide,
   expanded,
+  resizable,
 }: Omit<VmDialogProps, 'vm'> &
   (
     { vm: Vm; description?: never } | { vm?: undefined; description: ReactNode }
@@ -60,11 +63,17 @@ export function VmDialog({
     blocked?: boolean
     wide?: boolean
     expanded?: boolean
+    /**
+     * 传入本机存储键即开启尺寸可调：右下角拖拽、标题栏「最大化/还原」、记住尺寸。
+     * 正文改为弹性填充（不再自身滚动），适合放需要尽量大显示区的面板。
+     */
+    resizable?: string
   }) {
   const [actions, setActions] = useState<HTMLDivElement | null>(null)
   const [pending, setPending] = useState(false)
   const content = useRef<HTMLDivElement>(null)
   const close = useRef<HTMLButtonElement>(null)
+  const resize = useDialogResize(resizable, content)
   const attachContent = useCallback((dialog: HTMLDivElement | null) => {
     content.current = dialog
     if (!dialog) return
@@ -122,9 +131,12 @@ export function VmDialog({
           aria-busy={pending}
           showCloseButton={false}
           onEscapeKeyDown={onEscapeKeyDown}
+          style={resize?.style}
           className={cn(
             'flex flex-col gap-0 overflow-hidden p-0 text-sm wrap-anywhere outline-none',
-            expanded ? 'sm:max-w-4xl' : wide ? 'sm:max-w-2xl' : 'sm:max-w-xl'
+            expanded ? 'sm:max-w-4xl' : wide ? 'sm:max-w-2xl' : 'sm:max-w-xl',
+            resize && 'transition-none',
+            resize?.state?.maximized && 'rounded-none border-0'
           )}
           onClick={(event) => event.stopPropagation()}
           onKeyDown={(event) => {
@@ -142,26 +154,52 @@ export function VmDialog({
           }}
           onCloseAutoFocus={restoreDialogFocus(returnFocusRef)}
         >
-          <DialogHeader className='shrink-0 gap-1 border-b p-4 text-start sm:px-6'>
-            <DialogTitle>{title}</DialogTitle>
-            <DialogDescription className='flex flex-wrap items-center gap-2'>
-              {vm ? (
-                <>
-                  <SlotIdentity
-                    vm={vm}
-                    compact
-                    className='[&>span:last-child]:whitespace-normal'
-                  />
-                  <code>{vm.id}</code>
-                </>
-              ) : (
-                description
-              )}
-            </DialogDescription>
+          <DialogHeader
+            className={cn(
+              'shrink-0 gap-1 border-b p-4 text-start sm:px-6',
+              resize && 'flex-row items-start justify-between gap-3'
+            )}
+          >
+            <div className='flex min-w-0 flex-col gap-1'>
+              <DialogTitle>{title}</DialogTitle>
+              <DialogDescription className='flex flex-wrap items-center gap-2'>
+                {vm ? (
+                  <>
+                    <SlotIdentity
+                      vm={vm}
+                      compact
+                      className='[&>span:last-child]:whitespace-normal'
+                    />
+                    <code>{vm.id}</code>
+                  </>
+                ) : (
+                  description
+                )}
+              </DialogDescription>
+            </div>
+            {resize ? (
+              <Button
+                type='button'
+                variant='ghost'
+                size='icon'
+                className='-me-2 -mt-1 size-8 shrink-0'
+                aria-pressed={resize.state?.maximized}
+                aria-label='最大化'
+                title={resize.state?.maximized ? '还原' : '最大化'}
+                onClick={resize.toggleMaximized}
+              >
+                {resize.state?.maximized ? <Minimize2 /> : <Maximize2 />}
+              </Button>
+            ) : null}
           </DialogHeader>
           <div
             inert={pending}
-            className='min-h-0 space-y-4 overflow-y-auto overscroll-contain p-4 sm:px-6'
+            className={cn(
+              'min-h-0 overscroll-contain p-4 sm:px-6',
+              resize
+                ? 'flex flex-1 flex-col gap-3 overflow-hidden'
+                : 'space-y-4 overflow-y-auto'
+            )}
           >
             {keepAlive ? session.outlet : body}
           </div>
@@ -176,6 +214,7 @@ export function VmDialog({
             </Button>
             <div ref={setActions} className='contents' />
           </DialogFooter>
+          {resize?.grip}
         </DialogContent>
       </Dialog>
       {keepAlive && session.panel}
