@@ -4938,6 +4938,11 @@ pub(super) async fn intercept_propagates_across_all_four_usage_log_paths() {
 
     struct ModeGate {
         block_mode: std::sync::atomic::AtomicBool,
+        downgrade_mode: std::sync::atomic::AtomicBool,
+        out_of_scope: std::sync::atomic::AtomicBool,
+        reviews: AtomicUsize,
+        write_backs: AtomicUsize,
+        accounts: Mutex<Vec<Value>>,
     }
 
     #[async_trait::async_trait]
@@ -4949,25 +4954,66 @@ pub(super) async fn intercept_propagates_across_all_four_usage_log_paths() {
             Ok(PreDispatchDecision::Allow)
         }
 
-        async fn evaluate_for_selection(
+        fn applicability(
             &self,
             _: &gateway_risk::PreDispatchInput<'_>,
+            _: bool,
+        ) -> RiskApplicability {
+            if self.out_of_scope.load(Ordering::SeqCst) {
+                RiskApplicability::OutOfScope
+            } else {
+                RiskApplicability::InScope
+            }
+        }
+
+        async fn record_upstream_400_refusal_or_session_ban(
+            &self,
+            _: &RiskPrincipal,
+            _: &str,
+            _: u16,
+            _: Option<&str>,
+            _: &str,
+            _: Option<&str>,
+        ) -> Result<Option<gateway_store::BanRecord>, gateway_risk::RiskError> {
+            self.write_backs.fetch_add(1, Ordering::SeqCst);
+            Ok(None)
+        }
+
+        async fn evaluate_for_selection(
+            &self,
+            input: &gateway_risk::PreDispatchInput<'_>,
             _: &PreDispatchBodyContext<'_>,
-        ) -> Result<PreDispatchSelectionOutcome, gateway_risk::RiskError> {
+        ) -> Result<gateway_risk::PreDispatchSelectionOutcome, gateway_risk::RiskError> {
+            self.reviews.fetch_add(1, Ordering::SeqCst);
+            self.accounts
+                .lock()
+                .unwrap()
+                .extend(input.account.as_deref().cloned());
+            if self.downgrade_mode.load(Ordering::SeqCst) {
+                return Ok(gateway_risk::PreDispatchSelectionOutcome {
+                    decision: PreDispatchDecision::Downgrade {
+                        pool_id: None,
+                        model: Some(CompactString::const_new("claude-haiku-4-5")),
+                        reason: CompactString::const_new("jev:model"),
+                    },
+                    intercept: Some(PASS_INTERCEPT.to_owned()),
+                    block_labels: None,
+                });
+            }
             if self.block_mode.load(Ordering::SeqCst) {
-                Ok(PreDispatchSelectionOutcome {
+                Ok(gateway_risk::PreDispatchSelectionOutcome {
                     decision: PreDispatchDecision::Block {
                         http_status: 400,
                         code: CompactString::const_new("policy_blocked"),
                         message: "请求被协议拦截: 决策模型判定违规".to_owned(),
                     },
-                    account_review: None,
+                    block_labels: None,
                     intercept: Some(BLOCK_INTERCEPT.to_owned()),
                 })
             } else {
-                Ok(PreDispatchSelectionOutcome {
+                Ok(gateway_risk::PreDispatchSelectionOutcome {
                     decision: PreDispatchDecision::Allow,
-                    account_review: None,
+                    block_labels: None,
                     intercept: Some(PASS_INTERCEPT.to_owned()),
                 })
             }
@@ -4976,8 +5022,11 @@ pub(super) async fn intercept_propagates_across_all_four_usage_log_paths() {
 
     let mode = Arc::new(AtomicUsize::new(0));
     let mode_srv = Arc::clone(&mode);
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
     let (base_url, srv_handle) = spawn_qa_mock_server(move |_req| {
         let cur = mode_srv.load(Ordering::SeqCst);
+        hits_srv.fetch_add(1, Ordering::SeqCst);
         async move {
             match cur {
                 0 => {
@@ -5087,6 +5136,11 @@ pub(super) async fn intercept_propagates_across_all_four_usage_log_paths() {
     let log_sink = Arc::new(CaptureLogSink::new());
     let gate = Arc::new(ModeGate {
         block_mode: std::sync::atomic::AtomicBool::new(false),
+        downgrade_mode: std::sync::atomic::AtomicBool::new(false),
+        out_of_scope: std::sync::atomic::AtomicBool::new(false),
+        reviews: AtomicUsize::new(0),
+        write_backs: AtomicUsize::new(0),
+        accounts: Mutex::new(Vec::new()),
     });
     let runner = FailoverRunner::new(
         Arc::clone(&engine),
@@ -5247,7 +5301,55 @@ pub(super) async fn intercept_propagates_across_all_four_usage_log_paths() {
     assert_eq!(rows_err.len(), 1);
     assert_eq!(rows_err[0].intercept.as_deref(), Some(PASS_INTERCEPT));
 
-    // 4. Pre-dispatch block (via unified/pre_dispatch.rs) -> persists BLOCK_INTERCEPT
+    assert_eq!(gate.write_backs.load(Ordering::SeqCst), 1);
+
+    // 3b. The same upstream 400 from an account outside the scope writes nothing back.
+    gate.out_of_scope.store(true, Ordering::SeqCst);
+    let out_scope = runner
+        .execute_unified(make_anthropic_req("req-int-out-of-scope", false))
+        .await
+        .unwrap();
+    let UnifiedExecutionOutcome::Immediate(out_scope) = out_scope else {
+        panic!("expected immediate upstream 400");
+    };
+    assert!(String::from_utf8_lossy(&out_scope.body).contains("bad prompt parameter"));
+    assert_eq!(gate.write_backs.load(Ordering::SeqCst), 1);
+    gate.out_of_scope.store(false, Ordering::SeqCst);
+    wait_for_usage(Arc::clone(&log_sink)).await;
+
+    // 3c. A downgrade releases the reviewed lease and reselects once with the new model.
+    mode.store(0, Ordering::SeqCst);
+    gate.downgrade_mode.store(true, Ordering::SeqCst);
+    let (reviews, dispatched) = (
+        gate.reviews.load(Ordering::SeqCst),
+        hits.load(Ordering::SeqCst),
+    );
+    let out_down = runner
+        .execute_unified(make_anthropic_req("req-int-downgrade", false))
+        .await
+        .unwrap();
+    assert!(matches!(out_down, UnifiedExecutionOutcome::Immediate(r) if r.status.as_u16() == 200));
+    assert_eq!(gate.reviews.load(Ordering::SeqCst), reviews + 1);
+    assert_eq!(hits.load(Ordering::SeqCst), dispatched + 1);
+    let rows_down = wait_for_usage(Arc::clone(&log_sink)).await;
+    assert_eq!(
+        rows_down[0].jev_state.as_deref(),
+        Some("jev:model:model=claude-haiku-4-5")
+    );
+    assert_eq!(
+        rows_down[0].upstream_model.as_deref(),
+        Some("claude-haiku-4-5")
+    );
+    assert_eq!(engine.node_inflight("api_endpoint:ant-int"), 0);
+    gate.downgrade_mode.store(false, Ordering::SeqCst);
+
+    // The gate judges the selected account, whose platform comes from the node.
+    let account = gate.accounts.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(account["id"], "ant-int");
+    assert_eq!(account["platform"], "anthropic");
+
+    // 4. Post-selection block -> BLOCK_INTERCEPT, nothing dispatched, lease released
+    let dispatched = hits.load(Ordering::SeqCst);
     gate.block_mode.store(true, Ordering::SeqCst);
     let out_blk = runner
         .execute_unified(make_anthropic_req("req-int-pre-block", false))
@@ -5257,6 +5359,9 @@ pub(super) async fn intercept_propagates_across_all_four_usage_log_paths() {
     let rows_blk = wait_for_usage(Arc::clone(&log_sink)).await;
     assert_eq!(rows_blk.len(), 1);
     assert_eq!(rows_blk[0].intercept.as_deref(), Some(BLOCK_INTERCEPT));
+    assert_eq!(rows_blk[0].vm_id.as_deref(), Some("ant-int"));
+    assert_eq!(hits.load(Ordering::SeqCst), dispatched);
+    assert_eq!(engine.node_inflight("api_endpoint:ant-int"), 0);
 
     srv_handle.abort();
 }

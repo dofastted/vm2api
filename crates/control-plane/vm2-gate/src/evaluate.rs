@@ -18,7 +18,7 @@ use vm2_review::document::{
 };
 use vm2_review::hard::match_compiled;
 use vm2_review::jev::errors::{GateError, policy_block_error, review_incomplete_error};
-use vm2_review::jev::scope::{jev_account_in_scope, jev_scope_configured, jev_scope_waits};
+use vm2_review::jev::scope::jev_account_in_scope;
 use vm2_review::jev::strike::{StrikeIdentity, request_strike_identity};
 use vm2_review::jev::verdict::Verdict;
 use vm2_review::prepare::{
@@ -393,27 +393,9 @@ pub fn prepare(
     if req.trusted_pool {
         return Prepared::Done(Box::new(Decision::pass("trusted_pool", &[])));
     }
-    // S3 platform / scope.
-    let jev = Some(&cfg.jev);
-    if !req.scope_matched && is_openai_platform_model(inbound, body) {
-        if !jev_scope_configured(jev) {
-            if !cfg.jev.openai_platform_enabled {
-                return Prepared::Done(Box::new(Decision::pass("platform", &[])));
-            }
-        } else if !jev_scope_waits(jev, "gpt") {
-            return Prepared::Done(Box::new(Decision::pass("scope", &[])));
-        } else if req.account.is_none() {
-            return Prepared::Done(Box::new(Decision::pass("scope-wait", &[])));
-        } else if !jev_account_in_scope(jev, req.account.as_ref()) {
-            return Prepared::Done(Box::new(Decision::pass("scope", &[])));
-        }
-    } else if !req.scope_matched && jev_scope_waits(jev, "claude") {
-        if req.account.is_none() {
-            return Prepared::Done(Box::new(Decision::pass("scope-wait", &[])));
-        }
-        if !jev_account_in_scope(jev, req.account.as_ref()) {
-            return Prepared::Done(Box::new(Decision::pass("scope", &[])));
-        }
+    // S3 account scope: only the selected account decides, never the model name.
+    if !jev_account_in_scope(Some(&cfg.jev), req.account.as_ref()) {
+        return Prepared::Done(Box::new(Decision::pass("scope", &[])));
     }
     let view = req.view();
     // `refusalFingerprint(body, inbound)` at most once per evaluation. It is pure, so every stage

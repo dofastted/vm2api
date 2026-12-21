@@ -29,7 +29,10 @@ impl Settlement {
         id: &str,
         quote: ImageBillingQuote,
         permit: ConcurrencyPermit,
-        inflight: InflightGuard,
+        inflight: (
+            InflightGuard,
+            Option<gateway_risk::PreflightConcurrencyGuard>,
+        ),
         deadline: Instant,
     ) -> Result<Self, Response> {
         let unavailable = || error(503, "image_billing_unavailable");

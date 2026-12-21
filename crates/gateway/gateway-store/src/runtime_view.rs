@@ -12,7 +12,7 @@ use compact_str::CompactString;
 use dashmap::DashMap;
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use parking_lot::Mutex;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -109,6 +109,8 @@ struct RuntimeViewInner {
     vm_db_states: DashMap<CompactString, VmDbRuntimeOverlay>,
     vm_sigs: DashMap<PathBuf, FileStatSig>,
     api_endpoints: DashMap<CompactString, Arc<ApiEndpointRecord>>,
+    /// Risk scope views by node key, replaced whole by every topology sync.
+    scope_accounts: ArcSwap<HashMap<String, Arc<serde_json::Value>>>,
     file_cache: DashMap<PathBuf, CachedFileEntry>,
     watched_dirs: Mutex<HashSet<PathBuf>>,
     /// Parent dirs of newly cached files waiting for an inotify watch. They are registered off
@@ -154,6 +156,7 @@ impl RuntimeViewStore {
             vm_db_states: DashMap::new(),
             vm_sigs: DashMap::new(),
             api_endpoints: DashMap::new(),
+            scope_accounts: ArcSwap::default(),
             file_cache: DashMap::new(),
             watched_dirs: Mutex::new(HashSet::new()),
             pending_watch_dirs: Mutex::new(HashSet::new()),
@@ -502,6 +505,17 @@ impl Drop for RuntimeViewStore {
     }
 }
 
+impl RuntimeViewStore {
+    pub fn has_scope_accounts(&self) -> bool {
+        !self.inner.scope_accounts.load().is_empty()
+    }
+
+    /// Publish the risk scope view of every slot account, keyed by node key.
+    pub fn set_scope_accounts(&self, accounts: HashMap<String, Arc<serde_json::Value>>) {
+        self.inner.scope_accounts.store(Arc::new(accounts));
+    }
+}
+
 impl FleetSnapshotStore for RuntimeViewStore {
     fn routing(&self) -> Arc<RoutingSnapshot> {
         self.inner.routing.load_full()
@@ -544,6 +558,10 @@ impl FleetSnapshotStore for RuntimeViewStore {
 
     fn read_token_cached(&self, path: &Path) -> Result<Arc<str>, StoreError> {
         self.read_file_cached(path)
+    }
+
+    fn scope_account(&self, node_key: &str) -> Option<Arc<serde_json::Value>> {
+        self.inner.scope_accounts.load().get(node_key).cloned()
     }
 }
 

@@ -240,8 +240,12 @@ fn guard_from_row(r: &Row) -> (GuardRecord, Option<Vec<u32>>) {
     (rec, sig)
 }
 
+/// End of a stored guard. Rows older gateways wrote without one get the default TTL.
 fn guard_expiry(rec: &GuardRecord) -> Option<i64> {
-    rec.expires_at.as_deref().and_then(parse_date_ms)
+    rec.expires_at
+        .as_deref()
+        .and_then(parse_date_ms)
+        .or_else(|| Some(parse_date_ms(&rec.first_seen_at)? + gateway_store::REFUSAL_GUARD_TTL_MS))
 }
 
 fn expired(exp: Option<i64>, now: i64) -> bool {

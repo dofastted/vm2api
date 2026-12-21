@@ -1331,7 +1331,7 @@ mod health_probe_update_tests {
             }
         }
         // Identical 400 bodies, only the provider response carries CRAG's upstream evidence.
-        for (id, blocked) in [("local-400", false), ("provider-400", true)] {
+        for (id, from_provider) in [("local-400", false), ("provider-400", true)] {
             let mut headers = HeaderMap::new();
             headers.insert("x-claude-code-session-id", "sess-4718".parse().unwrap());
             let body = Bytes::from_static(
@@ -1356,14 +1356,13 @@ mod health_probe_update_tests {
                 panic!("expected HTTP 400")
             };
             assert_eq!(resp.status, StatusCode::BAD_REQUEST);
-            assert_eq!(
-                String::from_utf8_lossy(&resp.body).contains("refusal_guard"),
-                blocked,
-                "{id}"
-            );
+            // The gate blocked nothing, so neither answer may claim `refusal_guard`.
+            let text = String::from_utf8_lossy(&resp.body);
+            assert!(!text.contains("refusal_guard"), "{id}: {text}");
+            assert!(text.contains("cache_ttl must be 5m or 1h"), "{id}: {text}");
             assert_eq!(
                 gate.recorded.lock().iter().any(|req| req == id),
-                blocked,
+                from_provider,
                 "{id}"
             );
         }

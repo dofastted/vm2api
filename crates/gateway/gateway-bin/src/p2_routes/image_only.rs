@@ -3,7 +3,7 @@ mod delivery;
 mod settlement;
 
 use super::{
-    ImageBridgeRendered, ImageRouteError, MAX_ACTION_RESPONSE_BYTES,
+    ActionRisk, ImageBridgeRendered, ImageRouteError, MAX_ACTION_RESPONSE_BYTES,
     acquire_action_conc_and_recheck_quota, action_failure_report, action_timeouts_for_codex,
     build_sanitized_codex_op_headers, codex_account_ref,
     image_routes::{ImageSnapshot, eligible_image_routes},
@@ -209,6 +209,17 @@ impl ImageRequest {
             deadline,
         )
         .await?;
+        let mut risk = ActionRisk::admit(
+            dp,
+            &key,
+            &parts.headers,
+            &acquire.request_id,
+            "openai.images",
+            &acquire.model,
+            &acquire.origin_pool_id,
+            acquire.model_family,
+            &self.body,
+        )?;
         let connection = parts
             .extensions
             .get::<ConnectInfo<GatewayConnection>>()
@@ -232,9 +243,17 @@ impl ImageRequest {
             .acquire_with_deadline(acquire, Some(deadline))
             .await
             .map_err(schedule_error_to_response)?;
+        let mut lease = Some(LeaseGuard::with_node(
+            dp.engine.clone(),
+            selected.lease_id.clone(),
+            selected.selected_node.node_key.clone(),
+        ));
+        // A dedicated image key is bound to its pool, so a downgrade has nowhere to go.
+        let passed = risk.review(dp, &selected, &mut lease, deadline).await?;
+        let (true, Some(mut lease)) = (passed, lease) else {
+            return Err(ImageRouteError::PolicyConflict.into_response());
+        };
         let node = selected.selected_node;
-        let mut lease =
-            LeaseGuard::with_node(dp.engine.clone(), selected.lease_id, node.node_key.clone());
         let snapshot = ImageSnapshot::load(dp, &key, &parts.headers)
             .await
             .map_err(IntoResponse::into_response)?;
@@ -271,7 +290,16 @@ impl ImageRequest {
                 .to_owned(),
         };
         let mut bill = Settlement::reserve(
-            dp, &key, &self, &parts, &target, id, quote, permit, inflight, deadline,
+            dp,
+            &key,
+            &self,
+            &parts,
+            &target,
+            id,
+            quote,
+            permit,
+            (inflight, risk.guard.take()),
+            deadline,
         )
         .await?;
         let (first, idle, _) = action_timeouts_for_codex(dp);

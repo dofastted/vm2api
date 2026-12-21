@@ -33,9 +33,8 @@ pub struct GateRequest {
     pub classifier: ClassifierPurpose,
     pub zero_inject: bool,
     pub request_id: String,
-    /// The scheduled account (`scopeAccountFromVm(...)`) when the scope waits for one.
+    /// The scheduled account (`scopeAccountFromVm(...)`); without one nothing is in scope.
     pub account: Option<Value>,
-    pub scope_matched: bool,
     /// The key's pool is `bypass_trusted` (fork 1.5.106.2).
     pub trusted_pool: bool,
     /// `refusalFingerprint(body, inbound)` computed by the caller (`logBag.refusal_fingerprint`).
@@ -58,7 +57,6 @@ impl GateRequest {
             zero_inject: false,
             request_id: request_id.into(),
             account: None,
-            scope_matched: false,
             trusted_pool: false,
             refusal_fp: None,
             repo_present: true,

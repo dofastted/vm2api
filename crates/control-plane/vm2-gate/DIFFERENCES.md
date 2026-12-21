@@ -64,10 +64,9 @@ keys). What it actually does in 2.0.148.2 (read from the source, confirmed by th
 
 Consequences (all Node's own behaviour, kept): hard rules and JEV run exactly as configured
 (`hard_regex_enabled`, `jev.enabled`), they are **not** forced on; distill detection runs; a pool
-with `jev_profile = bypass_trusted` is still reviewed on this route; the JEV scope
-(`account_ids` / `account_platform_plans`) answers `pass('scope-wait')` because no account is
-passed and the route never re-reviews; `ag-gpt-oss-*` is not an OpenAI-platform model
-(`detectInboundPlatform` needs a bare GPT id), so it is reviewed like `ag-claude-*`; penalties follow
+with `jev_profile = bypass_trusted` is still reviewed on this route; the account
+scope needs a selected account, so a review without one answers `pass('scope')`; the model name
+never decides the scope; penalties follow
 `KIN_JEV_PENALTY` (off in production: a JEV or hard-rule finding only blocks; distill blocks and
 stored-refusal hits keep their device ban / counters). The gate's error constructors never set
 `retryAfterSec`, so the route never sends `Retry-After` for a pre-dispatch block
@@ -82,5 +81,6 @@ stored-refusal hits keep their device ban / counters). The gate's error construc
   `evaluateProtocolInterceptRaw` / `runProtocolIntercept` in 2.0.148.2 (for the Gemini route's
   `channel` / `enforceHardAndJev` see D15: the entry exists, the flags change nothing).
 - `invalidateRiskBanCache` (:1044): a resolved no-op in the fork; the RiskIndex is updated on write.
-- OpenAI-only paths (`openai_platform_enabled`, GPT scope pairs) are kept in the decision logic
-  (they depend only on the model name), but no OpenAI-shaped request reaches the gate (vm2-review D1).
+- Node's model-name platform check and its `scope-wait` pass: the scope is decided once, from the
+  selected account (`jev_account_in_scope`). Empty scope = Anthropic accounts only, plus the
+  platforms switched on; a configured scope is strict.

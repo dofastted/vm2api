@@ -387,7 +387,8 @@ pub const UPSTREAM_400_CATEGORIES: &[Upstream400Category] = &[
     cat("encrypted_content_invalid", "加密推理内容校验失败", false),
     cat("advisor_result_invalid", "Advisor 工具结果不可回放", false),
     cat("beta_or_header_invalid", "Beta 请求头或采样参数非法", true),
-    cat("unknown", "其他上游 400 请求错误", true),
+    cat("capability_unsupported", "模型能力或参数不支持", false),
+    cat("unknown", "其他上游 400 请求错误", false),
 ];
 
 /// `Object.hasOwn(UPSTREAM_400_CATEGORIES, key)`.
@@ -616,6 +617,18 @@ static BETA_OR_HEADER_RE: Re = Re::new(
     "i",
 );
 
+/// The model or account lacks a feature the request asks for. Nothing about the session is broken,
+/// so the caller only needs the upstream's own answer.
+static CAPABILITY_RE: Re = Re::new(
+    r"fast mode is not enabled|domains are not accessible|unsupported inline media mime type|audio input is not supported|tool batch requires (?:exactly )?one result",
+    "i",
+);
+
+/// Whether an upstream 400 only reports an unsupported capability or parameter.
+pub fn is_capability_400(message: &str) -> bool {
+    CAPABILITY_RE.test(&w(message))
+}
+
 fn any_code(codes: &[JsString], set: &[&str]) -> bool {
     codes.iter().any(|c| set.iter().any(|s| eq_str(c, s)))
 }
@@ -700,6 +713,9 @@ pub fn classify_upstream_400(
     }
     if any_code(&codes, CONTEXT_TOO_LONG_CODES) || CONTEXT_TOO_LONG_RE.test(&text) {
         return verdict("context_too_long");
+    }
+    if CAPABILITY_RE.test(&text) {
+        return verdict("capability_unsupported");
     }
     if TOOL_PAIR_RE.test(&text) {
         return verdict("tool_pair_broken");
@@ -952,7 +968,8 @@ mod tests {
         );
         let batch_verdict =
             classify_upstream_400(&unoverridden_batch, &[], None).expect("batch 400 verdict");
-        assert!(batch_verdict.block_session);
+        assert_eq!(batch_verdict.category, "capability_unsupported");
+        assert!(!batch_verdict.block_session);
         assert!(matches!(
             replay.remember(
                 Some("rk-batch"),
@@ -962,7 +979,7 @@ mod tests {
                 Some("req-3"),
                 1_000,
             ),
-            crate::replay400::RememberOutcome::Remembered(_)
+            crate::replay400::RememberOutcome::Skipped(_)
         ));
 
         let unoverridden_no_match = mk_400(
@@ -971,7 +988,8 @@ mod tests {
         );
         let no_match_verdict = classify_upstream_400(&unoverridden_no_match, &[], None)
             .expect("unoverridden no-match 400 verdict");
-        assert!(no_match_verdict.block_session);
+        assert_eq!(no_match_verdict.category, "unknown");
+        assert!(!no_match_verdict.block_session);
         assert!(matches!(
             replay.remember(
                 Some("rk-nomatch"),
@@ -981,7 +999,7 @@ mod tests {
                 Some("req-4"),
                 1_000,
             ),
-            crate::replay400::RememberOutcome::Remembered(_)
+            crate::replay400::RememberOutcome::Skipped(_)
         ));
     }
 }

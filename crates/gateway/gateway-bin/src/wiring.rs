@@ -1431,7 +1431,41 @@ impl RustTopologyController {
         }
     }
 
+    /// Hand every slot account to the data plane as the risk scope sees it. Runs on each tick,
+    /// because a plan can change without a config sync.
+    fn publish_scope_accounts(&self, gathered: &GatheredTopology) {
+        use vm2_panel::p5::{from_js, to_js};
+        use vm2_review::jev::scope::{scope_account_from_gemini_env, scope_account_from_vm};
+        let view_store = &self.inner.store.runtime_view;
+        if !gathered.pg_ok && view_store.has_scope_accounts() {
+            return;
+        }
+        let now = gathered.input.now_ms;
+        let slots = gathered.raw_by_id.iter().filter_map(|(id, raw)| {
+            let uuid = gathered.slot_account_uuids.get(id).map(String::as_str);
+            let (account, _) = resolve_gate_entry(id, raw, uuid, &gathered.by_account);
+            let unified = account.and_then(Value::as_object).map(|a| {
+                crate::cp_wire::p10live::format_account(a, None, 0.0, now)["unified"].clone()
+            });
+            let slot = crate::cp_wire::panelwb::scope_slot(raw, unified.as_ref(), now);
+            let kind = match slot["platform"].as_str() {
+                Some("openai") => "codex_vm",
+                Some("google") => "gemini_env",
+                _ => "claude_vm",
+            };
+            let view = scope_account_from_vm(Some(&to_js(&slot)), None)?;
+            Some((format!("{kind}:{id}"), Arc::new(from_js(&view))))
+        });
+        let envs = gathered.input.gemini_envs.iter().filter_map(|env| {
+            let id = env.get("id")?.as_str()?;
+            let view = scope_account_from_gemini_env(&to_js(env))?;
+            Some((format!("gemini_env:{id}"), Arc::new(from_js(&view))))
+        });
+        view_store.set_scope_accounts(slots.chain(envs).collect());
+    }
+
     fn push_telemetry(&self, gathered: &GatheredTopology, diff: bool) -> usize {
+        self.publish_scope_accounts(gathered);
         let now_u64 = gathered.input.now_ms as u64;
         if diff && self.inner.dataplane_platforms.codex {
             let current = self.inner.engine.config_snapshot();
