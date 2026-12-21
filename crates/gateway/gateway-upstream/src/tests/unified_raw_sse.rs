@@ -666,15 +666,206 @@ async fn verified_quota_read_survives_short_followup_in_critical_band() {
         "{outcome:?}"
     );
     body["messages"][0]["content"] = json!("b".repeat(360_000));
-    let err = runner
+    // The only slot is guarded: PANEL_API answers a local 429 `quota_guard_request_too_large`.
+    let outcome = runner
         .execute_unified(request("changed", &body))
         .await
-        .unwrap_err();
+        .unwrap();
     assert!(
-        matches!(&err, GatewayError::Schedule(scheduler_proto::ScheduleError::PoolExhausted {explain,..})
-        if explain.excluded.iter().any(|n| n.detail == "quota_guard_request_too_large")),
-        "{err:?}"
+        matches!(&outcome, UnifiedExecutionOutcome::Immediate(r)
+        if r.status == StatusCode::TOO_MANY_REQUESTS
+            && String::from_utf8_lossy(&r.body).contains("quota_guard_request_too_large")),
+        "{outcome:?}"
     );
     assert_eq!(hits.load(Ordering::SeqCst), 2);
     server.abort();
+}
+
+/// Two Claude slots in the critical band (5h / 7d) plus a member whose node left the snapshot.
+fn large_cold_guard_engine(vm1_max_concurrency: u32) -> Arc<SchedulerEngine> {
+    let engine = sample_engine_with_claude_vm();
+    let mut config = engine.config_snapshot().raw.clone();
+    config.config_version = 2;
+    config.anthropic_quota = Some(Default::default());
+    config.nodes[0].capacity.max_concurrency = vm1_max_concurrency;
+    let mut vm2 = config.nodes[0].clone();
+    vm2.node_key = "claude_vm:vm2".into();
+    vm2.node_id = "vm2".into();
+    vm2.capacity.max_concurrency = 2;
+    config.nodes.push(vm2);
+    let pool = &mut config.pools[0];
+    pool.queue_wait_ms = 0;
+    pool.intra_tier_strategy = scheduler_proto::IntraTierStrategy::CacheFirst;
+    pool.unbound_idle_first_window_seconds = 0;
+    for (key, id) in [("claude_vm:vm2", "vm2"), ("claude_vm:vm-gone", "vm-gone")] {
+        let mut member = pool.members[0].clone();
+        member.node_key = key.into();
+        member.node_id = id.into();
+        member.member_order = 2;
+        pool.members.push(member);
+    }
+    assert!(
+        engine
+            .sync_config(scheduler_proto::ConfigSyncRequest {
+                config_version: 2,
+                config_snapshot: config,
+            })
+            .applied
+    );
+    engine
+}
+
+fn set_quota_util(engine: &SchedulerEngine, node_key: &str, util_5h: f32, util_7d: f32) {
+    engine.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: node_key.into(),
+            quota_util_5h_pct: Some(util_5h),
+            quota_util_7d_pct: Some(util_7d),
+            ..Default::default()
+        }],
+    });
+}
+
+fn large_cold_request(id: &str, machine_id: Option<&str>) -> UnifiedRequestContext {
+    let mut ctx = raw_request(id);
+    ctx.headers.insert(
+        "x-session-id",
+        HeaderValue::from_static("33333333-4444-4555-8666-777777777777"),
+    );
+    ctx.device_id = machine_id.map(CompactString::from);
+    ctx.raw_body = Bytes::from(
+        serde_json::to_vec(&serde_json::json!({
+            "model": "claude-sonnet-4-6", "max_tokens": 64, "stream": false,
+            "messages": [{"role": "user", "content": "a".repeat(480_000)}]
+        }))
+        .unwrap(),
+    );
+    ctx
+}
+
+#[tokio::test]
+async fn large_cold_guard_on_every_live_slot_returns_local_429_and_logs_it() {
+    let engine = large_cold_guard_engine(2);
+    set_quota_util(&engine, "claude_vm:vm1", 82.0, 10.0);
+    set_quota_util(&engine, "claude_vm:vm2", 10.0, 77.0);
+    let logs = Arc::new(MockLogSink::default());
+    let runner = count_tokens_runner(
+        &engine,
+        "127.0.0.1:9".parse().unwrap(),
+        None,
+        Arc::clone(&logs),
+    );
+    let outcome = runner
+        .execute_unified(large_cold_request("guard-429", None))
+        .await
+        .expect("the guard must be answered locally, not surfaced as a scheduler error");
+    let UnifiedExecutionOutcome::Immediate(resp) = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(resp.status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(resp.headers.get(http::header::RETRY_AFTER).is_none());
+    let body: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(
+        body["error"]["code"], "quota_guard_request_too_large",
+        "{body}"
+    );
+    assert_eq!(body["error"]["type"], "rate_limit_error", "{body}");
+
+    let usage = logs.usage.lock().unwrap();
+    assert_eq!(usage.len(), 1);
+    assert_eq!(usage[0].status, Some(429));
+    assert_eq!(
+        usage[0].error_code.as_deref(),
+        Some("quota_guard_request_too_large")
+    );
+    let details = usage[0].error_details.as_deref().unwrap_or_default();
+    assert!(
+        details.contains("quota_guard_request_too_large") && details.contains("node_missing"),
+        "original explain must stay in error_details: {details}"
+    );
+}
+
+#[tokio::test]
+async fn large_cold_guard_with_busy_machine_home_stays_retryable_pool_exhausted() {
+    let engine = large_cold_guard_engine(1);
+    // Bind machine m1 to vm1 and keep vm1 at 1/1 so it spills out of `order`.
+    let held = engine
+        .acquire(AcquireRequest {
+            request_id: "hold-vm1".into(),
+            origin_pool_id: "__virtual_claude__".into(),
+            model: "claude-sonnet-4-6".into(),
+            model_family: ModelFamily::Claude,
+            session_id: "s-hold".into(),
+            machine_id: Some("m1".into()),
+            api_key_scope: ApiKeyScope {
+                api_key_id: "ak_test".into(),
+                allowed_pool_ids: vec!["__virtual_claude__".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(held.selected_node.node_key, "claude_vm:vm1");
+    engine.commit(scheduler_proto::CommitRequest {
+        lease_id: held.lease_id.clone(),
+    });
+    set_quota_util(&engine, "claude_vm:vm2", 82.0, 10.0);
+    let runner = count_tokens_runner(
+        &engine,
+        "127.0.0.1:9".parse().unwrap(),
+        None,
+        Arc::new(MockLogSink::default()),
+    );
+    let err = runner
+        .execute_unified(large_cold_request("guard-busy", Some("m1")))
+        .await
+        .unwrap_err();
+    let GatewayError::Schedule(
+        sched_err @ scheduler_proto::ScheduleError::PoolExhausted { explain, .. },
+    ) = &err
+    else {
+        panic!("{err:?}");
+    };
+    assert!(explain.order.is_empty(), "{explain:?}");
+    assert!(
+        explain
+            .affinity
+            .notes
+            .iter()
+            .any(|n| n.why == scheduler_proto::AffinityWhy::MachineHomeCapacitySpill),
+        "{explain:?}"
+    );
+    assert!(sched_err.retry_after_sec().is_some());
+}
+
+#[tokio::test]
+async fn large_cold_guard_with_a_resting_slot_stays_pool_exhausted() {
+    let engine = large_cold_guard_engine(2);
+    engine.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: "claude_vm:vm1".into(),
+            active_hours_ok: Some(false),
+            ..Default::default()
+        }],
+    });
+    set_quota_util(&engine, "claude_vm:vm2", 82.0, 10.0);
+    let runner = count_tokens_runner(
+        &engine,
+        "127.0.0.1:9".parse().unwrap(),
+        None,
+        Arc::new(MockLogSink::default()),
+    );
+    let err = runner
+        .execute_unified(large_cold_request("guard-resting", None))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, GatewayError::Schedule(scheduler_proto::ScheduleError::PoolExhausted { explain, .. })
+            if explain.excluded.iter().any(|e| e.reason == scheduler_proto::ExcludeReason::InactiveHours)
+                && explain.excluded.iter().any(|e| e.detail == "quota_guard_request_too_large")),
+        "{err:?}"
+    );
 }
