@@ -1877,8 +1877,9 @@ fn crag_memory_dirs(
     dirs
 }
 
-/// The `# Memory` directories CRAG kernels before `crag#124` (6.0.33 / 6.0.34) — or `crag#124`
-/// when `caller_cwd` is absent — write from `mp.effective_work_root`:
+/// The `# Memory` directories CRAG writes when it has no usable caller cwd: `#4806` kernels use
+/// `<default_crag_home>/.claude/projects/-workspace/memory`; older kernels (6.0.33 / 6.0.34, or
+/// `crag#124` when `caller_cwd` is absent) write from `mp.effective_work_root`:
 /// - From the profile `slot_work_root` (e.g. `/home/<slot>/work` -> `-home-<slot>-work`) and bare
 ///   slot home (`-home-<slot>`).
 /// - From the actual Linux guest `HOME` (`slot_guest_home`, derived from `fingerprint.username`),
@@ -1891,12 +1892,15 @@ fn crag_legacy_memory_dirs(
     slot_guest_home: Option<&str>,
 ) -> Vec<String> {
     let default_home = default_crag_home(target_os);
-    let mut dirs = Vec::with_capacity(6);
+    let mut dirs = Vec::with_capacity(7);
     let mut push_unique = |dir: String| {
         if !dirs.contains(&dir) {
             dirs.push(dir);
         }
     };
+    // crag#4806 kernels never derive `# Memory` from the slot work root (it can be the VM's
+    // actual directory): without a forwarded cwd they write the default home + `/workspace` slug.
+    push_unique(cc_memory_dir_for("/workspace", default_home, target_os));
     if let Some(raw_root) = slot_work_root {
         let work_root = trim_trailing_sep(raw_root);
         if !work_root.is_empty() {

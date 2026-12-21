@@ -2374,6 +2374,72 @@ mod tests {
         );
     }
 
+    /// #4806 fixture (synthetic, de-identified): a KVM CRAG slot created as "macOS (Apple 真机)".
+    /// Only a recorded CRAG >= 6.0.34 resolves to Darwin; a missing version and a recorded
+    /// <= 6.0.33 both stay Linux (#4560 fail-safe) and are indistinguishable here. Docker and
+    /// plain Linux records are controls.
+    #[test]
+    fn parse_vm_runtime_record_kvm_macos_choice_os_depends_only_on_recorded_version() {
+        use serde_json::json;
+        let root = Path::new("/tmp");
+        let parse = |raw| parse_vm_runtime_record(root, &raw, &json!({})).unwrap();
+        let kvm_mac = |extra: serde_json::Value| {
+            let mut v = json!({
+                "id": "vm-4806",
+                "dataplane": "crag",
+                "runtime": { "type": "kvm" },
+                "computer_os": "macos",
+                "fingerprint": { "username": "slotuser" },
+                "machine_profile": { "os_family": "darwin", "username": "slotuser" }
+            });
+            for (k, val) in extra.as_object().unwrap() {
+                v[k] = val.clone();
+            }
+            v
+        };
+
+        for (label, extra) in [
+            ("no version metadata", json!({})),
+            (
+                "crag <= 6.0.33",
+                json!({ "kernel_installation": { "version": "6.0.33" } }),
+            ),
+        ] {
+            let rec = parse(kvm_mac(extra));
+            assert_eq!(rec.slot_os_family.as_deref(), Some("linux"), "{label}");
+            assert_eq!(
+                rec.slot_guest_home.as_deref(),
+                Some("/home/slotuser"),
+                "{label}"
+            );
+            assert_eq!(
+                rec.slot_work_root.as_deref(),
+                Some("/home/slotuser/work"),
+                "{label}"
+            );
+        }
+
+        let new_kvm = parse(kvm_mac(
+            json!({ "kernel_installation": { "version": "6.0.41" } }),
+        ));
+        assert_eq!(new_kvm.slot_os_family.as_deref(), Some("darwin"));
+        assert_eq!(
+            new_kvm.slot_work_root.as_deref(),
+            Some(concat!("/", "Users", "/slotuser/work"))
+        );
+
+        let docker = parse(kvm_mac(json!({ "runtime": { "type": "docker" } })));
+        assert_eq!(docker.slot_os_family.as_deref(), Some("darwin"));
+
+        let plain_linux = parse(json!({
+            "id": "vm-4806-linux",
+            "dataplane": "crag",
+            "runtime": { "type": "kvm" },
+            "fingerprint": { "username": "slotuser" }
+        }));
+        assert_eq!(plain_linux.slot_os_family.as_deref(), Some("linux"));
+    }
+
     #[test]
     fn parse_and_synthesize_codex_vm_defaults_to_codex_kernel_socket() {
         let root = Path::new("/opt/vm2api");
