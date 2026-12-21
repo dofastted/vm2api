@@ -16,7 +16,11 @@ import { useNow } from '@/hooks/use-now'
 import { describeCodexCredits } from './openai-credits'
 import type { ColumnId } from './vm-list-columns'
 import type { VmKindFilter } from './vm-table'
-import { codexWindowMode, vmWindows, type WindowReadout } from './vm-windows'
+import {
+  codexWindowEvidence,
+  vmWindows,
+  type WindowReadout,
+} from './vm-windows'
 
 type Vendor = Exclude<VmKindFilter, 'all'>
 
@@ -88,18 +92,26 @@ function distribution(kind: Vendor, vms: Vm[], now: number) {
     }
   }
   if (kind === 'gpt') {
-    const counts = { 双窗口: 0, 单周: 0, 自定义: 0 }
+    const counts = { 双窗口: 0, 单周: 0, 自定义: 0, 未确认: 0 }
     const modes = {
       standard: '双窗口',
       weekly_only: '单周',
       custom: '自定义',
+      unconfirmed: '未确认',
     } as const
-    for (const vm of vms) counts[modes[codexWindowMode(vm)]]++
+    for (const vm of vms) {
+      const evidence = vm.has_token ? codexWindowEvidence(vm) : 'unconfirmed'
+      counts[modes[evidence]]++
+    }
     return {
       title: '额度窗口',
       headline: `${counts.单周} 个单周账号`,
-      counts: new Map(Object.entries(counts)),
-      colors: ['chart-2', 'chart-1', 'chart-3'],
+      counts: new Map(
+        Object.entries(counts).filter(
+          ([label, count]) => label !== '未确认' || count > 0
+        )
+      ),
+      colors: ['chart-2', 'chart-1', 'chart-3', 'muted-foreground'],
     }
   }
   const counts = { 有读数: 0, 未知: 0, 密钥: 0 }

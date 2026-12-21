@@ -407,6 +407,33 @@ describe('VM row interaction and health', () => {
       vi.unstubAllGlobals()
     }
   })
+  it('counts only evidenced Codex windows, including real zero usage', () => {
+    const slots: Vm[] = [
+      { id: 'empty', has_token: false },
+      {
+        id: 'unprobed',
+        codex_usage: { windows: [{ id: '7d', used_percent: null }] },
+      },
+      { id: 'short', utilization_5h: 0.4 },
+      {
+        id: 'both',
+        utilization_5h: 0,
+        codex_usage: { quota: { utilization_7d: 0 } },
+      },
+      {
+        id: 'weekly',
+        codex_usage: { windows: [{ id: '7d', used_percent: 0 }] },
+      },
+      {
+        id: 'custom',
+        codex_usage: { windows: [{ id: '24h', used_percent: 27 }] },
+      },
+    ].map((slot) => ({ platform: 'openai', has_token: true, ...slot }))
+    const summary = renderToStaticMarkup(
+      <VmOverview kind='gpt' vms={slots} filter='all' onFilter={vi.fn()} />
+    ).replace(/<[^>]+>/g, '')
+    expect(summary).toContain('双窗口1单周1自定义1未确认3')
+  })
   it('shows Claude windows and counts only queried available reset cards', () => {
     const slots: Vm[] = [
       {
