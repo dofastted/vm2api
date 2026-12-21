@@ -5,7 +5,7 @@ use vm2_jscompat::string::{lossy, w};
 use vm2_review::document::{V2Options, jev_model_document, policy_document_v2};
 use vm2_review::jev::alert::FailureWatch;
 use vm2_review::jev::builtins::JevBuiltins;
-use vm2_review::jev::client::{ClientOptions, JevClient, SystemClock};
+use vm2_review::jev::client::{ClientOptions, JevClient, SystemClock, jev_targets};
 use vm2_review::jev::config::{JevConfig, PatchOutcome, apply_jev_patch, validate_jev_patch};
 use vm2_review::jev::http::{
     JudgeFuture, JudgeReply, JudgeRequest, JudgeTransport, MAX_TOKENS_EXCEEDED, http_error_outcome,
@@ -92,6 +92,39 @@ fn every_effective_destination_must_be_official_including_partial_updates() {
     let cfg = JevConfig::from_raw(&builtins, Some(&raw));
     assert!(!cfg.typesafe_long_context);
     assert!(cfg.max_state_chars <= 64_000 && cfg.timeout_ms <= 8_000);
+}
+
+#[test]
+fn mixed_case_url_schemes_use_the_same_destinations_for_long_context_and_review() {
+    let builtins = JevBuiltins::fallback_graceful();
+    for (line, official) in [
+        ("HTTPS://b.example", false),
+        ("HtTpS://b.example fake-key", false),
+        ("HtTpS://api.us.typesafe.ai fake-key", true),
+    ] {
+        let raw = json::parse(&format!(
+            r#"{{
+            "base_url":"https://api.typesafe.ai", "api_keys":["a","{line}"],
+            "typesafe_long_context":true, "max_state_chars":180000, "timeout_ms":15000
+        }}"#
+        ))
+        .unwrap();
+        let cfg = JevConfig::from_raw(&builtins, Some(&raw));
+        let targets = jev_targets(&cfg.api_keys, &cfg.base_url);
+        assert_eq!(targets.len(), 2);
+        assert_eq!(is_typesafe_systemone(&lossy(&targets[1].url)), official);
+        assert_eq!(
+            matches!(
+                apply_jev_patch(&builtins, None, &raw),
+                PatchOutcome::Applied { .. }
+            ),
+            official
+        );
+        assert_eq!(cfg.typesafe_long_context, official);
+        if !official {
+            assert!(cfg.max_state_chars <= 64_000 && cfg.timeout_ms <= 8_000);
+        }
+    }
 }
 
 #[test]

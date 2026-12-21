@@ -21,8 +21,8 @@ use scheduler_proto::{
     AcquireRequest, ActiveHoursWindow, AnthropicQuotaPolicy, BackendNodeConfig, BanRecoveryState,
     CodexQuotaPolicy, ExcludeReason, ExcludedEntry, MemberRole, ModelFamily, NodeKey,
     NodeQuotaOverride, NodeType, PoolAvailabilityState, PoolBindingMode, PoolConfig,
-    PoolMemberConfig, PoolRole, Provider, ProviderScope, RestrictReason, TransientBanExplain,
-    UnavailableReason,
+    PoolMemberConfig, PoolRole, Provider, ProviderScope, RestrictReason, ScopedSessionKey,
+    TransientBanExplain, UnavailableReason,
 };
 use smallvec::SmallVec;
 use std::cmp::Reverse;
@@ -765,6 +765,7 @@ pub(crate) fn is_quota_near_limit_for_cooldown(
 fn evaluate_daily_gate(
     limits: SessionGateLimits,
     tz: &str,
+    pool: &PoolConfig,
     node: &BackendNodeConfig,
     st: Option<&NodeMutable>,
     req_opt: Option<&AcquireRequest>,
@@ -810,8 +811,24 @@ fn evaluate_daily_gate(
             Some(req) => {
                 let is_summary_fork = req.is_ephemeral_probe
                     && req.session_id_source.as_deref() == Some("summary_fork");
+                // A Codex child thread whose root is online here is charged to that root, the
+                // same root `reserve` verifies, even when the root itself holds no daily entry.
+                let root_online = st
+                    .zip(DailySessionLedger::codex_child_root(req))
+                    .is_some_and(|(st, root)| {
+                        st.has_seat_for(
+                            &ScopedSessionKey::for_api_key(
+                                &pool.id,
+                                req.model_family,
+                                &req.api_key_scope.api_key_id,
+                                root,
+                            ),
+                            now_ms,
+                        )
+                    });
                 let exempt = req.is_admin_diagnostic
                     || continuing_own_session
+                    || root_online
                     || is_summary_fork
                     || (node.node_type == NodeType::CodexVm && req.is_ephemeral_probe);
                 let ok = daily_ledger
@@ -820,10 +837,10 @@ fn evaluate_daily_gate(
                             &acc_key,
                             limits,
                             node_used,
-                            Some(&DailySessionLedger::session_key(
+                            Some(&DailySessionLedger::request_session_key(
                                 node.node_type,
-                                &req.api_key_scope.api_key_id,
-                                &req.session_id,
+                                req,
+                                |k| l.is_session_continuing_for_account(&acc_key, k, now_ms),
                             )),
                             exempt,
                             tz,
@@ -984,6 +1001,7 @@ fn evaluate_anthropic_gates(
     evaluate_daily_gate(
         daily_limit,
         policy.quota.daily_session_gate.reset_timezone.as_str(),
+        pool,
         node,
         st,
         req_opt,
@@ -1736,6 +1754,7 @@ pub fn classify_node_with_state(
         evaluate_daily_gate(
             SessionGateLimits::daily_only(snap.raw.codex_quota.daily_session_limit),
             tz,
+            pool,
             node,
             st_opt,
             req_opt,
@@ -2459,15 +2478,13 @@ pub fn filter_members_detailed_with_recovery_window<'a>(
             && (node.node_type != NodeType::CodexVm
                 || snap.raw.codex_quota.daily_session_limit > 0)
             && daily_ledger.is_some_and(|l| {
-                l.is_session_continuing_for_account(
-                    &DailySessionLedger::account_key(node),
-                    &DailySessionLedger::session_key(
-                        node.node_type,
-                        &req.api_key_scope.api_key_id,
-                        &req.session_id,
-                    ),
-                    now_ms,
-                )
+                let acc_key = DailySessionLedger::account_key(node);
+                let known = |k: &str| l.is_session_continuing_for_account(&acc_key, k, now_ms);
+                known(&DailySessionLedger::request_session_key(
+                    node.node_type,
+                    req,
+                    known,
+                ))
             });
         let continuing = continuing_node == Some(&node.node_key);
         let continuing_known_session =

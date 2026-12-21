@@ -25,7 +25,7 @@ use crate::config::{DataplanePlatforms, GatewayConfig};
 use crate::cp_routes::CpRoutesState;
 use crate::cp_routes::codex_cred_runtime::{GatewaySlotCredRuntime, GptPolicyCache};
 use crate::cp_routes::integration_v1::IntegrationRuntime;
-use crate::cp_routes::jev_ops::{GatewayJevModelLister, GatewayJevRuntime};
+use crate::cp_routes::jev_ops::GatewayJevModelLister;
 use crate::cp_routes::other_routes::WebDistServer;
 use crate::cp_wire::catalog::PgPolicySettings;
 use crate::cp_wire::gemini::{GeminiInputs, GeminiPlane};
@@ -83,7 +83,6 @@ use vm2_panel::routing::RoutingRuntime;
 use vm2_panel::services::MutationObserver;
 use vm2_panel::streams::SchedulerEventHub;
 use vm2_panel::usage::UsageDeps;
-use vm2_review::jev::health::JudgeHealth;
 use vm2_slot::jscompat_local::json::{JsObject, JsValue};
 use vm2_slot::json_bridge::to_serde;
 use vm2_slot::vm_file::{VmStore, scan_vm_records};
@@ -830,7 +829,7 @@ impl ControlPlaneRuntime {
 
         let jev_builtins =
             gateway_risk::load_jev_builtins_graceful(&cfg.project_root, &cfg.data_dir);
-        let jev_health = Arc::new(JudgeHealth::new());
+        let jev_client = Arc::clone(wired.vm2_risk_engine().jev_client());
         let http_direct = ReqwestClient::builder()
             .timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::none())
@@ -851,7 +850,7 @@ impl ControlPlaneRuntime {
             cluster: Arc::clone(&cluster),
             engine: Arc::clone(&engine),
             jev_builtins: Arc::clone(&jev_builtins),
-            jev_health: Arc::clone(&jev_health),
+            jev_client: Arc::clone(&jev_client),
             resync_wake: wired.topology_resync_wake(),
             http_direct: http_direct.clone(),
             codex_supervisor: Arc::clone(&codex_supervisor),
@@ -944,7 +943,7 @@ impl ControlPlaneRuntime {
             risk: Arc::clone(wired.vm2_risk_engine().writer()),
             distill_factory: Some(wired.vm2_risk_engine().distill_factory().clone()),
             jev_builtins,
-            jev_runtime: Arc::new(GatewayJevRuntime::new(Arc::clone(&jev_health))),
+            jev_runtime: jev_client,
             jev_models: Arc::new(GatewayJevModelLister::new(http_direct.clone())),
             mutations: gate_rebuild,
             gemini_panel: Arc::clone(&gemini_plane.panel),

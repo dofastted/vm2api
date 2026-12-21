@@ -27,7 +27,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use vm2_review::jev::config::{
     JEV_SETTING, JevConfig, PatchOutcome, apply_jev_patch, decision_url, public_jev_config,
-    read_jev_config,
+    read_jev_config, split_key_line,
 };
 use vm2_review::jev::health::{JudgeTarget, TargetSnapshot, TargetState};
 use vm2_risk::policy as rp;
@@ -2292,27 +2292,6 @@ fn jev_endpoint_base(raw: &str) -> String {
     raw.trim().trim_end_matches('/').chars().take(300).collect()
 }
 
-/// `splitKeyLine(line)` (`jev-intercept.mjs:2894`): `https://host/... <key>` binds that host,
-/// a lone URL is keyless, and a bare token uses the configured base URL.
-fn split_jev_key_line(line: &str) -> (String, String) {
-    let text = line.trim();
-    if let Some((first, rest)) = text.split_once(char::is_whitespace) {
-        let key = rest.trim();
-        if (first.starts_with("http://") || first.starts_with("https://"))
-            && !key.is_empty()
-            && !key.contains(char::is_whitespace)
-        {
-            return (first.to_owned(), key.to_owned());
-        }
-    }
-    if (text.starts_with("http://") || text.starts_with("https://"))
-        && !text.contains(char::is_whitespace)
-    {
-        return (text.to_owned(), String::new());
-    }
-    (String::new(), text.to_owned())
-}
-
 /// `maskKey(apiKey)` (`jev-intercept.mjs:2881`): expose at most the first/last 4 characters.
 fn mask_jev_key(api_key: &str) -> String {
     let chars: Vec<char> = api_key.chars().collect();
@@ -2327,12 +2306,24 @@ fn mask_jev_key(api_key: &str) -> String {
 
 /// `publicJevKeys(config)` (`jev-intercept.mjs:2934-2973`) paired with live `JudgeHealth` state.
 fn configured_jev_keys(cfg: &JevConfig, health: &[TargetSnapshot]) -> Vec<ConfiguredJevKey> {
+    configured_jev_endpoints(cfg, health)
+        .into_iter()
+        .flat_map(|(_, keys)| keys)
+        .collect()
+}
+
+/// `publicJevEndpoints(config)` (`jev-intercept.mjs:2934`): `(shown base URL, its keys)` per
+/// decision URL, the configured base first.
+fn configured_jev_endpoints(
+    cfg: &JevConfig,
+    health: &[TargetSnapshot],
+) -> Vec<(String, Vec<ConfiguredJevKey>)> {
     let primary_base = String::from_utf16_lossy(&cfg.base_url);
-    let mut groups: Vec<Vec<ConfiguredJevKey>> = Vec::new();
+    let mut groups: Vec<(String, Vec<ConfiguredJevKey>)> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
 
     let touch = |base: &str,
-                 groups: &mut Vec<Vec<ConfiguredJevKey>>,
+                 groups: &mut Vec<(String, Vec<ConfiguredJevKey>)>,
                  index: &mut HashMap<String, usize>|
      -> Option<(usize, String)> {
         let shown = jev_endpoint_base(base);
@@ -2345,7 +2336,7 @@ fn configured_jev_keys(cfg: &JevConfig, health: &[TargetSnapshot]) -> Vec<Config
             existing
         } else {
             let next = groups.len();
-            groups.push(Vec::new());
+            groups.push((shown, Vec::new()));
             index.insert(decision.clone(), next);
             next
         };
@@ -2355,8 +2346,8 @@ fn configured_jev_keys(cfg: &JevConfig, health: &[TargetSnapshot]) -> Vec<Config
     let _ = touch(&primary_base, &mut groups, &mut index);
     let mut number = 0usize;
     for raw_line in &cfg.api_keys {
-        let line = String::from_utf16_lossy(raw_line);
-        let (bound_base, api_key) = split_jev_key_line(&line);
+        let (bound_base, api_key) = split_key_line(raw_line);
+        let bound_base = String::from_utf16_lossy(&bound_base);
         let source_base = if bound_base.is_empty() {
             primary_base.as_str()
         } else {
@@ -2368,6 +2359,7 @@ fn configured_jev_keys(cfg: &JevConfig, health: &[TargetSnapshot]) -> Vec<Config
         if api_key.is_empty() {
             continue;
         }
+        let api_key = String::from_utf16_lossy(&api_key);
         number += 1;
         let target = JudgeTarget {
             url: decision,
@@ -2389,7 +2381,7 @@ fn configured_jev_keys(cfg: &JevConfig, health: &[TargetSnapshot]) -> Vec<Config
         } else {
             None
         };
-        groups[group_idx].push(ConfiguredJevKey {
+        groups[group_idx].1.push(ConfiguredJevKey {
             number,
             masked_key: mask_jev_key(&api_key),
             key_fingerprint: fp,
@@ -2398,7 +2390,63 @@ fn configured_jev_keys(cfg: &JevConfig, health: &[TargetSnapshot]) -> Vec<Config
             seconds_left: None,
         });
     }
-    groups.into_iter().flatten().collect()
+    groups
+}
+
+/// `withJevEndpointStatus(publicJevConfig(config)).endpoints` (panel-routes.mjs:1827): the
+/// settings page's per-address saved keys with their live pause and latest usage status.
+fn jev_endpoints_value(
+    endpoints: &[(String, Vec<ConfiguredJevKey>)],
+    stats: &vm2_store::repos::jev_usage::JevKeyUsageStats,
+) -> Value {
+    Value::Array(
+        endpoints
+            .iter()
+            .map(|(base_url, keys)| {
+                let keys: Vec<Value> = keys
+                    .iter()
+                    .map(|k| {
+                        let last = stats.latest.get(&k.key_fingerprint);
+                        json!({
+                            "number": k.number,
+                            "masked_key": k.masked_key,
+                            "key_fingerprint": k.key_fingerprint,
+                            "retired": k.retired,
+                            "paused_reason": k.paused_reason,
+                            "seconds_left": k.seconds_left,
+                            "status": latest_jev_key_status(last, k.paused_reason, k.retired),
+                            "last_http_status": last.and_then(|v| v.http_status),
+                        })
+                    })
+                    .collect();
+                json!({ "base_url": base_url, "keys": keys })
+            })
+            .collect(),
+    )
+}
+
+/// Add `endpoints` (saved keys and their status) to a `publicJevConfig` object. Like Node, the
+/// usage lookup is best effort: without it a key's status comes from its pause alone.
+async fn with_jev_endpoints(
+    d: &P5Deps,
+    cfg: &vm2_jscompat::json::Value,
+    out: &mut Map<String, Value>,
+) {
+    let health = d.jev.as_ref().map(|j| j.health()).unwrap_or_default();
+    let endpoints = configured_jev_endpoints(&JevConfig::from_normalized(cfg), &health);
+    let mut seen = HashSet::new();
+    let fps: Vec<String> = endpoints
+        .iter()
+        .flat_map(|(_, keys)| keys.iter().map(|k| k.key_fingerprint.clone()))
+        .filter(|fp| !fp.is_empty() && seen.insert(fp.clone()))
+        .collect();
+    let stats = d
+        .store
+        .jev_usage()
+        .key_usage_stats(&fps)
+        .await
+        .unwrap_or_default();
+    out.insert("endpoints".into(), jev_endpoints_value(&endpoints, &stats));
 }
 
 /// `latestKeyStatus(last, key)` (`jev-usage-repo.mjs:110-119`).
@@ -2584,6 +2632,7 @@ pub async fn jev_intercept_snapshot(d: &P5Deps) -> vm2_store::Result<Value> {
         Value::Object(m) => m,
         _ => Map::new(),
     };
+    with_jev_endpoints(d, &cfg, &mut out).await;
     let selected = out
         .get("account_platform_plans")
         .cloned()
@@ -2689,6 +2738,7 @@ async fn jev_put(State(state): State<PanelState>, body: Body) -> Response {
                 Value::Object(m) => m,
                 _ => Map::new(),
             };
+            with_jev_endpoints(&d, &stored, &mut out).await;
             let selected = out
                 .get("account_platform_plans")
                 .cloned()
@@ -3762,6 +3812,19 @@ mod jev_usage_key_tests {
         assert_eq!(keys[2].masked_key, "demo********2222");
         assert!(keys[2].retired);
         assert_eq!(keys[2].paused_reason, Some("overloaded"));
+
+        // `GET /api/panel/jev-intercept` `endpoints`: the settings page's saved keys per address.
+        let endpoints = jev_endpoints_value(
+            &configured_jev_endpoints(&cfg, &health),
+            &JevKeyUsageStats::default(),
+        );
+        assert_eq!(endpoints[0]["base_url"], "https://api.typesafe.ai");
+        assert_eq!(endpoints[0]["keys"][1]["masked_key"], "demo********3333");
+        assert_eq!(endpoints[1]["base_url"], "https://judge-2.example");
+        assert_eq!(endpoints[1]["keys"][0]["paused_reason"], "overloaded");
+        assert_eq!(endpoints[1]["keys"][0]["status"], "cooling");
+        assert_eq!(endpoints[2]["base_url"], "https://keyless.example");
+        assert_eq!(endpoints[2]["keys"], json!([]));
 
         let mut stats = JevKeyUsageStats::default();
         stats.totals.insert(
