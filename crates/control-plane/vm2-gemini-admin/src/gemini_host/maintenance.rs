@@ -614,6 +614,22 @@ fn fail(status: u16, code: &str) -> PanelAnswer {
     }
 }
 
+/// Jobs that let the host maintenance bundle fetch or swap the CRAGGemini payload and its `agy`.
+/// An older bundle runs older pairing rules (pre-2.0.232 bundles ignore the payload's
+/// `min_agy_version`), so these jobs need a bundle at least as new as the control plane.
+const PAYLOAD_ACTIONS: &[&str] = &["install", "repair", "update_cli", "update_native"];
+
+/// The host bundle reported no version, or one older than the control plane.
+fn host_bundle_outdated(status: &Value, control_plane_version: Option<&str>) -> bool {
+    let Some(host) = normalize_release_version(status.get("host_bundle_version")) else {
+        return true;
+    };
+    let control = control_plane_version
+        .and_then(|v| normalize_release_version(Some(&Value::from(v))))
+        .or_else(|| normalize_release_version(status.get("control_plane_version")));
+    control.is_some_and(|c| compare_release_version(&host, &c) == Some(std::cmp::Ordering::Less))
+}
+
 /// `{action, release_id?}` with only those keys, a known action and a label release id.
 pub fn valid_job_request(body: &Value) -> bool {
     let Value::Object(m) = body else { return false };
@@ -640,7 +656,7 @@ pub async fn handle<F, Fut>(
     call: F,
 ) -> PanelAnswer
 where
-    F: FnOnce(MaintenanceOp, Value) -> Fut,
+    F: Fn(MaintenanceOp, Value) -> Fut,
     Fut: std::future::Future<Output = Result<Value, GeminiError>>,
 {
     let status_request = method == "GET" && pathname == MAINTENANCE_ROOT;
@@ -658,6 +674,12 @@ where
         let body = body.unwrap_or(Ok(Value::Null))?;
         if !valid_job_request(&body) {
             return Ok(fail(400, "gemini_maintenance_invalid_request"));
+        }
+        if js::str_of(body.get("action")).is_some_and(|a| PAYLOAD_ACTIONS.contains(&a)) {
+            let status = call(MaintenanceOp::Status, Value::Object(Map::new())).await?;
+            if host_bundle_outdated(&status, control_plane_version) {
+                return Ok(fail(409, "gemini_host_bundle_outdated"));
+            }
         }
         let raw = call(MaintenanceOp::Jobs, body).await?;
         Ok(ok(snapshot_view(&raw, control_plane_version)?))
@@ -696,5 +718,65 @@ where
             };
             fail(status, &code)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::Mutex;
+
+    fn snapshot(host_bundle_version: Option<&str>) -> Value {
+        let mut raw = json!({
+            "available": true,
+            "service": {"installed": true, "active": true},
+            "payload": {"state": "installed"},
+            "releases": [],
+            "checks": [],
+            "rollback": {"available": false},
+            "control_plane_version": "2.0.238",
+        });
+        if let Some(v) = host_bundle_version {
+            raw["host_bundle_version"] = Value::from(v);
+        }
+        raw
+    }
+
+    async fn submit(action: &str, host_bundle_version: Option<&str>) -> (u16, Vec<MaintenanceOp>) {
+        let ops = Mutex::new(Vec::new());
+        let answer = handle(
+            "POST",
+            &format!("{MAINTENANCE_ROOT}/jobs"),
+            Some(Ok(json!({"action": action}))),
+            None,
+            |op, _body| {
+                ops.lock().unwrap().push(op);
+                let raw = snapshot(host_bundle_version);
+                async move { Ok(raw) }
+            },
+        )
+        .await;
+        (answer.status, ops.into_inner().unwrap())
+    }
+
+    // #4773: an older host bundle swapped CRAGGemini 0.6.52 in but kept agy 1.5.27.
+    #[tokio::test]
+    async fn payload_jobs_need_a_host_bundle_as_new_as_the_control_plane() {
+        for host in [Some("2.0.231"), None] {
+            let (status, ops) = submit("update_native", host).await;
+            assert_eq!(status, 409, "host bundle {host:?}");
+            assert_eq!(
+                ops,
+                vec![MaintenanceOp::Status],
+                "no job may reach an outdated bundle"
+            );
+        }
+        let (status, ops) = submit("repair", Some("2.0.238")).await;
+        assert_eq!(status, 200);
+        assert_eq!(ops, vec![MaintenanceOp::Status, MaintenanceOp::Jobs]);
+        let (status, ops) = submit("rollback", Some("2.0.231")).await;
+        assert_eq!(status, 200);
+        assert_eq!(ops, vec![MaintenanceOp::Jobs]);
     }
 }

@@ -106,7 +106,7 @@ const MAINTENANCE_ERROR_LABELS: Record<string, string> = {
   gemini_maintenance_incomplete:
     '检测到上次未完成的维护事务，请执行「修复安装」或「恢复推理环境」',
   gemini_host_bundle_outdated:
-    '宿主机 Gemini 维护与运行脚本版本落后于控制面，请在宿主机执行单组件升级（prepare-gemini）',
+    '宿主机 Gemini 维护与运行脚本版本落后于控制面，同步前不能安装、修复或更新 CRAGGemini；请到「设置 → Gemini 维护」复制宿主同步命令（更新 install.sh 后执行 prepare-gemini）',
   gemini_maintenance_bundle_outdated:
     '宿主机 Gemini 维护与运行脚本版本落后于控制面，请在宿主机执行单组件升级（prepare-gemini）',
   gemini_maintenance_lock_invalid:
@@ -318,7 +318,7 @@ export function buildGeminiHostUpgradeCommand(
     .trim()
     .replace(/^v/, '')
   if (/^\d{1,9}\.\d{1,9}\.\d{1,9}(?:-rc\.\d{1,9})?$/.test(cleanVer)) {
-    return `curl -fsSL https://raw.githubusercontent.com/dofastted/vm2api/v${cleanVer}/deploy/install.sh | sudo bash -s -- prepare-gemini --dir ${dir}`
+    return `sudo curl -fsSL https://raw.githubusercontent.com/dofastted/vm2api/v${cleanVer}/deploy/install.sh -o ${dir}/deploy/install.sh.new && sudo mv -f ${dir}/deploy/install.sh.new ${dir}/deploy/install.sh && sudo bash ${dir}/deploy/install.sh prepare-gemini --dir ${dir}`
   }
   return `curl -fsSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install-gemini.sh | sudo bash -s -- --dir ${dir}`
 }
