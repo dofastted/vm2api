@@ -821,10 +821,9 @@ fn evaluate_daily_gate(
                             &acc_key,
                             limits,
                             node_used,
-                            Some(&DailySessionLedger::session_key(
+                            Some(&DailySessionLedger::request_session_key(
                                 node.node_type,
-                                &req.api_key_scope.api_key_id,
-                                &req.session_id,
+                                req,
                             )),
                             exempt,
                             tz,
@@ -2462,11 +2461,7 @@ pub fn filter_members_detailed_with_recovery_window<'a>(
             && daily_ledger.is_some_and(|l| {
                 l.is_session_continuing_for_account(
                     &DailySessionLedger::account_key(node),
-                    &DailySessionLedger::session_key(
-                        node.node_type,
-                        &req.api_key_scope.api_key_id,
-                        &req.session_id,
-                    ),
+                    &DailySessionLedger::request_session_key(node.node_type, req),
                     now_ms,
                 )
             });

@@ -625,11 +625,7 @@ impl SchedulerEngine {
                 || continuing_own_session
                 || is_summary_fork
                 || (node.node_type == NodeType::CodexVm && req.is_ephemeral_probe);
-            let daily_sid = DailySessionLedger::session_key(
-                node.node_type,
-                &req.api_key_scope.api_key_id,
-                &req.session_id,
-            );
+            let daily_sid = DailySessionLedger::request_session_key(node.node_type, req);
             let ok = if dry_run || !DailySessionLedger::countable(node.node_type, req) {
                 self.daily_ledger.is_available_gated(
                     &acc_key,

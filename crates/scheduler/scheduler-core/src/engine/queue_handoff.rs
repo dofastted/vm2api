@@ -520,11 +520,7 @@ impl SchedulerEngine {
             let ledger_continuing = scoped_daily
                 && self.daily_ledger.is_session_continuing_for_account(
                     &DailySessionLedger::account_key(node),
-                    &DailySessionLedger::session_key(
-                        node.node_type,
-                        &ticket.req.api_key_scope.api_key_id,
-                        &ticket.req.session_id,
-                    ),
+                    &DailySessionLedger::request_session_key(node.node_type, &ticket.req),
                     now,
                 );
             let continuing_known_session = continuing

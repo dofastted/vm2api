@@ -2883,6 +2883,12 @@ async fn codex_daily_gate_scopes_counts_and_restores_committed_sessions() {
         .await
         .unwrap();
     finish(&same, resume.lease_id, true);
+    // #4716: a Codex child thread is charged to its root, so a full account still
+    // admits it while the root continues there, and it never adds a daily row.
+    let mut child = request("alpha", "shared-child", "subagent");
+    child.parent_session_id = Some("shared".into());
+    let child = same.acquire(child).await.unwrap();
+    finish(&same, child.lease_id, true);
     assert!(drain(&same).is_empty());
     let other = boot("two", "openai:b", day + 1000, rows.clone(), 1);
     assert!(
