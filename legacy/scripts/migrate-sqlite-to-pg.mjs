@@ -5,8 +5,8 @@
  * Features:
  * - Enforces minimum SQLite schema version (084 / 80 migrations) before migrating so
  *   legacy data backfills and renames are never skipped or silently corrupted.
- * - Applies PostgreSQL schema migrations (001..025) automatically under advisory lock.
- * - Streams all 49 active tables + thinking_signature_owners in FK-safe order using
+ * - Applies PostgreSQL schema migrations from migrations/ automatically under advisory lock.
+ * - Streams the 48 static tables and optional thinking_signature_owners in FK-safe order using
  *   rowid keyset pagination (constant memory even on multi-GB kin.db).
  * - Sanitizes UTF-8 NUL bytes (\u0000) which PostgreSQL TEXT/JSONB forbids.
  * - Handles self-referential FK (`cluster_nodes.jump_node_id`) in two passes.
@@ -15,7 +15,7 @@
  * - Optional `--rollup` backfills sub2api-style hourly/daily dashboard aggregation tables.
  *
  * Usage:
- *   node scripts/migrate-sqlite-to-pg.mjs --sqlite /path/to/kin.db --pg-url postgresql://... [--verify] [--rollup] [--truncate] [--json]
+ *   node legacy/scripts/migrate-sqlite-to-pg.mjs --sqlite /path/to/kin.db --pg-url postgresql://... [--verify] [--rollup] [--truncate] [--json]
  */
 
 import fs from 'node:fs'

@@ -1,5 +1,6 @@
 /**
- * Off-main-thread PostgreSQL read pool for panel scans.
+ * Off-main-thread PostgreSQL read pool for panel scans. The historical
+ * filename is still imported by frozen Node fallback modules.
  *
  * `readAll()` executes directly on the native async `pg.Pool`;
  * `usageRead()` runs in `pg-read-worker.mjs` threads sharing `pg-sync-worker`'s
@@ -25,7 +26,6 @@ export function resolveReadPoolWorkers({ env = process.env, parallelism = availa
   return Math.max(1, Math.min(MAX_READERS, Math.max(1, Number(parallelism) || 1) - 1))
 }
 
-let mode = null // 'postgres' | null
 let pgSyncDbRef = null
 let pgPoolRef = null
 let targetWorkers = 0
@@ -37,17 +37,16 @@ let seq = 0
 const pending = new Map()
 
 export function usagePoolEnabled() {
-  return mode === 'postgres' && pgSyncDbRef !== null && targetWorkers > 0
+  return pgSyncDbRef !== null && targetWorkers > 0
 }
 
 export function startPgReadPool(pgSyncDb, pgPool) {
   if (!pgSyncDb || typeof pgSyncDb.createChannel !== 'function') return Promise.resolve()
   const normalizedPool = pgPool || null
-  if (mode === 'postgres' && pgSyncDbRef === pgSyncDb && pgPoolRef === normalizedPool && ready && readers.length > 0) {
+  if (pgSyncDbRef === pgSyncDb && pgPoolRef === normalizedPool && ready && readers.length > 0) {
     return ready
   }
-  stopSqlitePool()
-  mode = 'postgres'
+  stopPgReadPool()
   pgSyncDbRef = pgSyncDb
   pgPoolRef = normalizedPool
   targetWorkers = resolveReadPoolWorkers()
@@ -57,10 +56,9 @@ export function startPgReadPool(pgSyncDb, pgPool) {
   return ready
 }
 
-export function stopSqlitePool() {
+export function stopPgReadPool() {
   const dying = readers
   readers = []
-  mode = null
   pgSyncDbRef = null
   pgPoolRef = null
   targetWorkers = 0
@@ -83,7 +81,7 @@ export async function usageRead({ kind, method, args = [], mutedErrorClasses = [
 
 /** Read-only SQL. Runs natively async on pg.Pool when available, or on a pg-read-worker thread. */
 export async function readAll(sql, params = []) {
-  if (mode === 'postgres' && pgPoolRef) {
+  if (pgPoolRef) {
     const translated = translateSqliteToPg(sql)
     if (translated.special?.kind === 'noop') return []
     if (translated.special?.kind === 'static') return translated.special.rows
@@ -180,13 +178,13 @@ export function selectLeastInflightReader(pool, startCursor = 0) {
 }
 
 async function claim() {
-  if (mode !== 'postgres' || !pgSyncDbRef || targetWorkers <= 0) {
+  if (!usagePoolEnabled()) {
     throw new Error('db read pool is not started')
   }
   if (readers.length > 0) {
     await Promise.allSettled(readers.map((r) => r.opened))
   }
-  if (mode !== 'postgres' || !pgSyncDbRef || targetWorkers <= 0) {
+  if (!usagePoolEnabled()) {
     throw new Error('db read pool is not started')
   }
   let lastSpawnErr = null

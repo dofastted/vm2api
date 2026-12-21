@@ -10,6 +10,7 @@
 - [MACOS_NODE.md](MACOS_NODE.md) — 实验性 Apple Silicon macOS 原生节点接入
 - [BLUEGREEN.md](BLUEGREEN.md) — 单机不停服蓝绿部署（`bg-deploy.sh`）
 - [POSTGRES_MIGRATION.md](POSTGRES_MIGRATION.md) — PostgreSQL 18 + Redis 8 多级缓存一键安装与存量 SQLite 无缝迁移
+- [Rust、PostgreSQL 与 Redis 迁移跟踪](rust-pg-redis/README.md) — 读路径基准、写入归属、请求原子性与 legacy 退出条件
 - [技术路线.md](技术路线.md) — 产品主路线（Setup Token → Console API、原生 subagent、0 提示词注入）
 
 ## 协议、推理与安全
