@@ -1139,6 +1139,10 @@ export function teamSeat(seatTier: string | null | undefined): TeamSeat | null {
 }
 
 export function claudeTier(vm: Vm | undefined): StatusTone {
+  if (vm?.plan_hidden) {
+    const text = isCodexVm(vm) ? 'GPT' : vm.gemini ? 'Gemini' : 'Claude'
+    return { key: 'hidden', label: text, cls: 'none', text }
+  }
   if (isCodexVm(vm)) {
     if (!vm?.has_token)
       return { key: 'none', label: '—', cls: 'none', text: '—' }

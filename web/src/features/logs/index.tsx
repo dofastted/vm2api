@@ -39,6 +39,7 @@ import {
 } from '@/components/ui/tooltip'
 import { PageHeader } from '@/components/page-header'
 import { meQueryOptions } from '@/features/auth/queries'
+import { isReadOnlyRole } from '@/features/auth/read-only'
 import { routingQueryOptions } from '@/features/settings/queries'
 import { ActiveSessionsList } from './active-sessions-list'
 import {
@@ -161,6 +162,7 @@ export function LogsPage() {
   const me = useQuery(meQueryOptions())
   const role = me.data?.role
   const isAdmin = role === 'admin' || role === 'super'
+  const readOnly = isReadOnlyRole(role)
   const user = me.data?.user ?? ''
 
   const filters = useMemo(() => searchToFilters(search), [search])
@@ -516,15 +518,17 @@ export function LogsPage() {
               </button>
             </CollapsibleTrigger>
             <div className='flex flex-wrap items-center gap-1'>
-              <Button
-                variant='outline'
-                size='sm'
-                className='h-8 gap-1.5 text-xs'
-                onClick={() => setExportOpen(true)}
-              >
-                <Download className='h-3.5 w-3.5' />
-                导出
-              </Button>
+              {readOnly ? null : (
+                <Button
+                  variant='outline'
+                  size='sm'
+                  className='h-8 gap-1.5 text-xs'
+                  onClick={() => setExportOpen(true)}
+                >
+                  <Download className='h-3.5 w-3.5' />
+                  导出
+                </Button>
+              )}
               <div className='hidden md:inline-flex'>
                 <ColumnVisibilityDropdown
                   hidden={hiddenColumns}

@@ -20,6 +20,16 @@ const SUPER: MeResponse = {
   role: 'super',
   views: ['overview', 'cluster', 'logs', 'statistics', 'vm'],
 }
+// 经 `/api/panel/me` 取回时按旧后端（未下发 lifecycles / gemini-audit / slots）补齐：
+// 有 `vm` 的非 viewer 角色保留「账号生命周期」（P1-3）。
+const TENANT_FETCHED: MeResponse = {
+  ...TENANT,
+  views: [...TENANT.views!, 'lifecycles'],
+}
+const SUPER_FETCHED: MeResponse = {
+  ...SUPER,
+  views: [...SUPER.views!, 'lifecycles'],
+}
 
 let storage: Map<string, string>
 
@@ -76,6 +86,205 @@ describe('panel route guard', () => {
     expect(toastError).not.toHaveBeenCalled()
   })
 
+  // P2-4：viewer 没有 `/api/panel/vms/:id`，直达 `/vm/<id>` 在守卫里就退回列表，不发详情请求。
+  it('redirects viewer roles from /vm/<id> back to /vm before the detail loads', async () => {
+    for (const role of ['gemini_viewer', 'pool_viewer'] as const) {
+      const viewer: MeResponse = { user: 'cust', role, views: ['vm', 'logs'] }
+      const options = await redirectOf(guard(client(viewer), '/vm/vm-01'))
+      expect(options).toMatchObject({ to: '/vm', replace: true })
+      await expect(guard(client(viewer), '/vm')).resolves.toEqual(viewer)
+    }
+  })
+
+  // Round 2 P1-1：路由大小写不敏感，守卫也按规范路径判断，在任何 loader 之前拦下。
+  it.each(['gemini_viewer', 'pool_viewer'] as const)(
+    '%s is stopped on mixed-case and trailing-slash paths before any loader',
+    async (role) => {
+      const viewer: MeResponse = { user: 'cust', role, views: ['vm', 'logs'] }
+      for (const path of ['/VM/one', '/Vm/One/', '/vm/one/', '//vm//one']) {
+        const options = await redirectOf(guard(client(viewer), path))
+        expect(options).toMatchObject({ to: '/vm', replace: true })
+      }
+      for (const path of [
+        '/Slot-Lifecycle',
+        '/SLOT-LIFECYCLE/',
+        '/Gemini-Audit',
+        '/gemini-audit/',
+        '/Users',
+      ]) {
+        const options = await redirectOf(guard(client(viewer), path))
+        expect(options).toMatchObject({ to: '/vm', replace: true })
+      }
+      await expect(guard(client(viewer), '/VM')).resolves.toEqual(viewer)
+      await expect(guard(client(viewer), '/Logs/')).resolves.toEqual(viewer)
+    }
+  )
+
+  it('keeps mixed-case paths working for roles allowed there', async () => {
+    const admin: MeResponse = {
+      user: 'root',
+      role: 'admin',
+      views: ['overview', 'vm', 'slots', 'gemini-audit'],
+    }
+    await expect(guard(client(admin), '/VM/one')).resolves.toEqual(admin)
+    await expect(guard(client(admin), '/Slot-Lifecycle')).resolves.toEqual(
+      admin
+    )
+    await expect(guard(client(admin), '/Gemini-Audit/')).resolves.toEqual(admin)
+    // 规范后等于 /overview 的入口照样不弹「无权访问」。
+    const options = await redirectOf(guard(client(TENANT), '/Overview/'))
+    expect(options).toMatchObject({ to: '/vm' })
+    expect(toastError).not.toHaveBeenCalled()
+  })
+
+  // Round 2 P2-1：角色缺失或不认识又没有 views，不能当成「全部放行」。
+  it.each([undefined, '', 'guest'])(
+    'fails closed for role %j without views',
+    async (role) => {
+      const me = { user: 'x', role } as unknown as MeResponse
+      for (const path of [
+        '/slot-lifecycle',
+        '/gemini-audit',
+        '/users',
+        '/settings/about',
+        '/overview',
+        '/vm',
+      ]) {
+        const options = await redirectOf(guard(client(me), path))
+        expect(options).toMatchObject({ to: '/welcome', replace: true })
+      }
+      // 不在控制台表里的页面（欢迎页、未知路径）照旧放行，不会循环跳转。
+      await expect(guard(client(me), '/welcome')).resolves.toEqual(me)
+    }
+  )
+
+  it('fails closed for an unknown role fetched from /me without views', async () => {
+    const fetchMock = vi.fn(() =>
+      Promise.resolve(meResponse(200, { user: 'g', role: 'guest' }))
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    const queryClient = client()
+    const options = await redirectOf(guard(queryClient, '/slot-lifecycle'))
+    expect(options).toMatchObject({ to: '/welcome' })
+    expect(queryClient.getQueryData(meQueryOptions().queryKey)).toEqual({
+      user: 'g',
+      role: 'guest',
+      views: [],
+    })
+  })
+
+  // Round 3 P2：缺角色或未知角色带显式管理视图，也不能进管理页（守卫在 loader 之前拦下）。
+  it.each([undefined, '', 'guest'])(
+    'fails closed for role %j even with explicit admin views',
+    async (role) => {
+      for (const views of [
+        ['slots'],
+        ['slots', 'gemini-audit'],
+        ['/gemini-audit'],
+        ['overview', 'vm', 'logs', 'users'],
+      ]) {
+        const me = { user: 'x', role, views } as unknown as MeResponse
+        for (const path of [
+          '/slot-lifecycle',
+          '/gemini-audit',
+          '/Gemini-Audit',
+          '/users',
+          '/vm',
+          '/vm/one',
+        ]) {
+          const options = await redirectOf(guard(client(me), path))
+          expect(options).toMatchObject({ to: '/welcome', replace: true })
+        }
+      }
+    }
+  )
+
+  it('fails closed for a role-less /me with admin views fetched from the server', async () => {
+    const fetchMock = vi.fn(() =>
+      Promise.resolve(
+        meResponse(200, { user: 'mock', views: ['slots', 'gemini-audit'] })
+      )
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    const queryClient = client()
+    const options = await redirectOf(guard(queryClient, '/slot-lifecycle'))
+    expect(options).toMatchObject({ to: '/welcome' })
+    expect(queryClient.getQueryData(meQueryOptions().queryKey)).toEqual({
+      user: 'mock',
+      views: [],
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  // Round 3 P2：views 里混了 null 等非字符串，`/me` 不能失败，只丢掉非法元素。
+  it.each(['gemini_viewer', 'pool_viewer'] as const)(
+    '%s with views ["vm",null,"logs"] still opens /vm',
+    async (role) => {
+      const fetchMock = vi.fn(() =>
+        Promise.resolve(
+          meResponse(200, { user: 'mock', role, views: ['vm', null, 'logs'] })
+        )
+      )
+      vi.stubGlobal('fetch', fetchMock)
+      const queryClient = client()
+      await expect(guard(queryClient, '/vm')).resolves.toEqual({
+        user: 'mock',
+        role,
+        views: ['vm', 'logs'],
+      })
+      const blocked = await redirectOf(guard(queryClient, '/users'))
+      expect(blocked).toMatchObject({ to: '/vm' })
+    }
+  )
+
+  it('an all-invalid explicit view list fails closed, not unrestricted', async () => {
+    const fetchMock = vi.fn(() =>
+      Promise.resolve(
+        meResponse(200, { user: 'root', role: 'admin', views: [null, 7] })
+      )
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    const queryClient = client()
+    const options = await redirectOf(guard(queryClient, '/users'))
+    expect(options).toMatchObject({ to: '/welcome' })
+    expect(queryClient.getQueryData(meQueryOptions().queryKey)).toMatchObject({
+      views: [],
+    })
+  })
+
+  // Round 2 P2-2：带前导斜杠的视图 ID 与裸 ID 同样生效。
+  it('accepts slashed view IDs for viewers and legacy admins', async () => {
+    const viewer = {
+      user: 'cust',
+      role: 'pool_viewer',
+      views: ['/vm', '/logs'],
+    } as MeResponse
+    await expect(guard(client(viewer), '/vm')).resolves.toEqual(viewer)
+    const blocked = await redirectOf(guard(client(viewer), '/users'))
+    expect(blocked).toMatchObject({ to: '/vm' })
+    const legacy = {
+      user: 'root',
+      role: 'admin',
+      views: ['/overview', '/vm', '/logs'],
+    } as MeResponse
+    await expect(guard(client(legacy), '/lifecycles')).resolves.toEqual(legacy)
+  })
+
+  it('redirects a viewer whose /me omits views off privileged pages', async () => {
+    const fetchMock = vi.fn(() =>
+      Promise.resolve(meResponse(200, { user: 'pv', role: 'pool_viewer' }))
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    const queryClient = client()
+    const options = await redirectOf(guard(queryClient, '/lifecycles/slots'))
+    expect(options).toMatchObject({ to: '/vm' })
+    expect(queryClient.getQueryData(meQueryOptions().queryKey)).toEqual({
+      user: 'pv',
+      role: 'pool_viewer',
+      views: ['vm', 'logs'],
+    })
+  })
+
   it('sends a blocked page to the role home with one warning', async () => {
     const options = await redirectOf(guard(client(TENANT), '/users'))
     expect(options).toMatchObject({ to: '/vm', replace: true })
@@ -121,8 +330,10 @@ describe('panel route guard', () => {
     expect(settled).toBe(false)
 
     answer(meResponse(200, TENANT))
-    await expect(pending).resolves.toEqual(TENANT)
-    await expect(guard(queryClient, '/proxies')).resolves.toEqual(TENANT)
+    await expect(pending).resolves.toEqual(TENANT_FETCHED)
+    await expect(guard(queryClient, '/proxies')).resolves.toEqual(
+      TENANT_FETCHED
+    )
     expect(fetchMock).toHaveBeenCalledTimes(1)
     expect(String(fetchMock.mock.calls[0])).toContain('/api/panel/me')
   })
@@ -164,13 +375,15 @@ describe('panel route guard', () => {
     vi.stubGlobal('fetch', fetchMock)
 
     const queryClient = client()
-    await expect(guard(queryClient, '/vm')).resolves.toEqual(TENANT)
-    await expect(guard(queryClient, '/keys')).resolves.toEqual(TENANT)
+    await expect(guard(queryClient, '/vm')).resolves.toEqual(TENANT_FETCHED)
+    await expect(guard(queryClient, '/keys')).resolves.toEqual(TENANT_FETCHED)
     expect(fetchMock).toHaveBeenCalledTimes(1)
 
     // Login, logout, and 401 expiry clear `['panel', 'me']` directly so staleTime does not linger.
     queryClient.removeQueries({ queryKey: meQueryOptions().queryKey })
-    await expect(guard(queryClient, '/overview')).resolves.toEqual(SUPER)
+    await expect(guard(queryClient, '/overview')).resolves.toEqual(
+      SUPER_FETCHED
+    )
     expect(fetchMock).toHaveBeenCalledTimes(2)
   })
 
@@ -196,7 +409,7 @@ describe('panel route guard', () => {
 
     resolveMe(meResponse(200, TENANT))
 
-    await expect(pending).resolves.toEqual(TENANT)
+    await expect(pending).resolves.toEqual(TENANT_FETCHED)
     expect(fetchMock).toHaveBeenCalledTimes(1)
     expect(storage.get(LS_TOKEN)).toBe('token-b')
   })
@@ -285,7 +498,7 @@ describe('panel route guard', () => {
     storage.set(LS_TOKEN, 'token-b')
     await queryClient.cancelQueries({ queryKey: meQueryOptions().queryKey })
 
-    await expect(pending).resolves.toEqual(TENANT)
+    await expect(pending).resolves.toEqual(TENANT_FETCHED)
     expect(fetchMock).toHaveBeenCalledTimes(2)
   })
 

@@ -12,7 +12,7 @@ import {
 } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import type { UsageAccountRow } from '@/types/panel-usage'
-import type { Vm } from '@/types/panel-vm'
+import type { Vm, ViewerUsage } from '@/types/panel-vm'
 import {
   ArrowDown,
   ArrowUp,
@@ -121,7 +121,10 @@ import { riskFg, RISK_SOLID, riskLevel } from '@/features/vm/usage-meter'
 import { PlatformMark, SlotCodeBadge } from '@/features/vm/vm-account-identity'
 import { VmActionMenu } from '@/features/vm/vm-action-menu'
 import { canRecoverVm } from '@/features/vm/vm-action-permissions'
-import { useVmActions } from '@/features/vm/vm-actions-context'
+import {
+  isReadOnlyActions,
+  useVmActions,
+} from '@/features/vm/vm-actions-context'
 import type { VmBatchSelection } from '@/features/vm/vm-batch-model'
 import {
   compactGeminiPlanBadge,
@@ -656,7 +659,10 @@ function SchedCell({ vm, now }: { vm: Vm; now: number }) {
     [reason, geminiSummary?.title].filter(Boolean).join('\n') || undefined
   return (
     <>
-      <SchedulableSwitch {...vmSchedulableProps(vm)} />
+      <SchedulableSwitch
+        {...vmSchedulableProps(vm)}
+        readOnly={isReadOnlyActions(actions)}
+      />
       <span
         className={cn(
           'inline-flex w-[64px] shrink-0 items-center gap-1 font-semibold',
@@ -1727,10 +1733,19 @@ function SummaryBar({
   a,
   showSlotCode = true,
   ops = false,
+  spendLabel = '全周期总消耗',
+  viewerSpend,
 }: {
   a: Agg
   showSlotCode?: boolean
   ops?: boolean
+  /** 消耗 KPI 的口径标签；只读客户传 Key 的近 7 天口径，不冒充全周期。 */
+  spendLabel?: string
+  /**
+   * 只读客户的 Key 花费：`null` = 后端未上报（显示「—」并注明），数字照实显示
+   * （包括真实的 $0）。不传时沿用槽位口径 `a.spend`。
+   */
+  viewerSpend?: number | null
 }) {
   const pct = aggPct(a)
   return (
@@ -1776,12 +1791,22 @@ function SummaryBar({
         x={`北京时间今日 ${fmtNum(a.today)}`}
       />
       <Kpi
-        k='全周期总消耗'
-        v={a.spend ? fmtUsd(a.spend, 2) : '—'}
+        k={spendLabel}
+        v={
+          viewerSpend === undefined
+            ? a.spend
+              ? fmtUsd(a.spend, 2)
+              : '—'
+            : viewerSpend === null
+              ? '—'
+              : fmtUsd(viewerSpend, 2)
+        }
         x={
-          a.top
-            ? `最高 ${summaryTopLabel(a.top.vm, showSlotCode)} ${fmtUsd(a.top.spend, 2)}`
-            : ''
+          viewerSpend === null
+            ? '未上报'
+            : a.top
+              ? `最高 ${summaryTopLabel(a.top.vm, showSlotCode)} ${fmtUsd(a.top.spend, 2)}`
+              : ''
         }
       />
       <Kpi
@@ -1827,20 +1852,37 @@ export function VmOpsSummaryStrip({
   vms,
   accounts,
   showSlotCode = true,
+  viewerUsage,
 }: {
   vms: Vm[]
   accounts?: UsageAccountRow[]
   showSlotCode?: boolean
+  /** 只读客户：花费取他绑定 Key 的数字。 */
+  viewerUsage?: ViewerUsage | null
 }) {
-  const total = useMemo(
-    () =>
-      aggregate(
-        vms.map((vm) => rowData(vm, accounts)),
-        accounts
-      ),
-    [vms, accounts]
+  const total = useMemo(() => {
+    const a = aggregate(
+      vms.map((vm) => rowData(vm, accounts)),
+      accounts
+    )
+    // 只读客户不显示「最高」槽位：花费口径是他的 Key，不是槽位。
+    return viewerUsage === undefined ? a : { ...a, top: null }
+  }, [vms, accounts, viewerUsage])
+  return (
+    <SummaryBar
+      a={total}
+      showSlotCode={showSlotCode}
+      ops
+      spendLabel={
+        viewerUsage === undefined ? undefined : '我的 Key 近 7 天消耗'
+      }
+      // `viewer_usage.week_cost` 是客户 Key 滚动 7 天的花费，不是槽位全周期累计；
+      // `viewer_usage` 为 null 表示未上报，与真实的 0 分开显示。
+      viewerSpend={
+        viewerUsage === undefined ? undefined : (viewerUsage?.week_cost ?? null)
+      }
+    />
   )
-  return <SummaryBar a={total} showSlotCode={showSlotCode} ops />
 }
 
 function ToggleBtn({
@@ -2009,7 +2051,8 @@ type VmTableRowProps = {
   onRowKeyDown: (e: KeyboardEvent<HTMLElement>, vm: Vm) => void
   onRunRowAction: (e: { shiftKey?: boolean }, vm: Vm) => void
   onToggleExpand: (id: string) => void
-  onOpenDetail: (vm: Vm) => void
+  /** 只读客户没有详情页：不传时不渲染详情按钮，Shift+Enter 也不打开详情。 */
+  onOpenDetail?: (vm: Vm) => void
   virtualIndex?: number
   measureElement?: (el: HTMLDivElement | null) => void
 }
@@ -2105,17 +2148,19 @@ const VmTableRow = memo(function VmTableRow({
             !selectable && edgeShadow
           )}
         >
-          <Button
-            type='button'
-            size='icon'
-            variant='ghost'
-            className='size-6 text-muted-foreground hover:text-foreground pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11'
-            title='打开详情页（Shift+Enter）'
-            aria-label={`打开 ${vm.id} 详情页`}
-            onClick={() => onOpenDetail(vm)}
-          >
-            <ExternalLink className='size-3.5' />
-          </Button>
+          {onOpenDetail ? (
+            <Button
+              type='button'
+              size='icon'
+              variant='ghost'
+              className='size-6 text-muted-foreground hover:text-foreground pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11'
+              title='打开详情页（Shift+Enter）'
+              aria-label={`打开 ${vm.id} 详情页`}
+              onClick={() => onOpenDetail(vm)}
+            >
+              <ExternalLink className='size-3.5' />
+            </Button>
+          ) : null}
         </div>
         <div
           role='cell'
@@ -2139,7 +2184,9 @@ const VmTableRow = memo(function VmTableRow({
             detailId={detailId}
             selectable={selectable}
             onPrimaryAction={(e) => onRunRowAction(e, vm)}
-            onPrimaryShiftEnter={() => onOpenDetail(vm)}
+            onPrimaryShiftEnter={
+              onOpenDetail ? () => onOpenDetail(vm) : undefined
+            }
           />
         </div>
         {visibleCols.map((c) => (
@@ -2208,7 +2255,7 @@ const VmTableRow = memo(function VmTableRow({
               accounts={accounts}
               now={now}
               theme={theme}
-              onOpenDetail={() => onOpenDetail(vm)}
+              onOpenDetail={() => onOpenDetail?.(vm)}
             />
           </div>
         </div>
@@ -2434,7 +2481,9 @@ export function VmTable({
   const expandedRef = useRef(expanded)
   expandedRef.current = expanded
   const onToggleSelect = selection?.onToggle
-  const openDetail = actions.openDetail
+  // 只读客户：详情页接口全部 403，不给任何打开详情的入口，展开明细照常可用。
+  const readOnly = isReadOnlyActions(actions)
+  const openDetail = readOnly ? undefined : actions.openDetail
   const setOpen = useCallback(
     (id: string, open: boolean) =>
       setExpanded((prev) => {
@@ -3100,14 +3149,18 @@ export function VmTable({
             Enter
           </kbd>{' '}
           展开 / 收起，
-          <kbd className='rounded border border-border bg-card px-1 font-mono text-[10.5px]'>
-            Shift
-          </kbd>
-          +
-          <kbd className='rounded border border-border bg-card px-1 font-mono text-[10.5px]'>
-            Enter
-          </kbd>{' '}
-          详情页，
+          {openDetail ? (
+            <>
+              <kbd className='rounded border border-border bg-card px-1 font-mono text-[10.5px]'>
+                Shift
+              </kbd>
+              +
+              <kbd className='rounded border border-border bg-card px-1 font-mono text-[10.5px]'>
+                Enter
+              </kbd>{' '}
+              详情页，
+            </>
+          ) : null}
           <kbd className='rounded border border-border bg-card px-1 font-mono text-[10.5px]'>
             Esc
           </kbd>{' '}

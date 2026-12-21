@@ -1,6 +1,6 @@
 import { useMemo } from 'react'
 import type { UsageAccountRow } from '@/types/panel-usage'
-import type { Vm } from '@/types/panel-vm'
+import type { ViewerUsage, Vm } from '@/types/panel-vm'
 import { fmtNum, fmtUsd } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { isRestrictedSchedule } from '@/lib/vm-status'
@@ -156,6 +156,7 @@ export function FleetPulse({
   filter,
   onFilter,
   className,
+  viewerUsage,
 }: {
   /** 已按凭证面（Claude / GPT）筛过、但未经搜索与分组筛选的全集。 */
   vms: Vm[]
@@ -163,12 +164,29 @@ export function FleetPulse({
   filter: VmZoneFilter
   onFilter: (next: VmZoneFilter) => void
   className?: string
+  /** 只读客户：消耗一律取他绑定 Key 的数字，没用过就是 0。 */
+  viewerUsage?: ViewerUsage | null
 }) {
   const now = useNow()
-  const pulse = useMemo(
-    () => computePulse(vms, now, accounts),
-    [vms, now, accounts]
-  )
+  const pulse = useMemo(() => {
+    const base = computePulse(vms, now, accounts)
+    if (viewerUsage === undefined) return base
+    const u = viewerUsage
+    // 近 7 天（滚动窗口）的成败也取客户 Key 的口径；`viewer_usage` 缺席时按未知处理。
+    return {
+      ...base,
+      todayCost: u?.today_cost ?? 0,
+      todayReq: u?.today_requests ?? 0,
+      todayTok: u?.today_tokens ?? 0,
+      topBurner: null,
+      weekKnown: u != null,
+      weekSuccess: u?.week_success ?? 0,
+      weekFail: u?.week_errors ?? 0,
+    }
+  }, [vms, now, accounts, viewerUsage])
+  // 只读客户且后端没给 `viewer_usage`（pool viewer 恒为 null、用量存储不可用）：
+  // 显示「未上报」，不能冒充真实的 $0 / 0 req。
+  const usageUnreported = viewerUsage === null
   const segments = ZONES.filter((z) => pulse.counts[z.key] > 0)
   const focused = filter !== 'all'
   const headroomMax = Math.max(...pulse.headroom, 1)
@@ -294,20 +312,28 @@ export function FleetPulse({
       </Cell>
 
       <Cell
-        title='今日消耗 · 北京时间'
+        title={
+          viewerUsage === undefined
+            ? '今日消耗 · 北京时间'
+            : '我的 Key 今日消耗 · 北京时间'
+        }
         className='xl:col-span-2'
         meta={
           <span className='text-[11px] text-muted-foreground tabular-nums'>
-            全周期总消耗 {fmtUsd(pulse.lifetimeCost, 2)}
+            {viewerUsage === undefined
+              ? `全周期总消耗 ${fmtUsd(pulse.lifetimeCost, 2)}`
+              : `近 7 天消耗 ${viewerUsage ? fmtUsd(viewerUsage.week_cost, 2) : '—'}`}
           </span>
         }
       >
         <div className='text-xl leading-none font-[590] tracking-[-0.02em] tabular-nums sm:text-[26px]'>
-          {fmtUsd(pulse.todayCost, 2)}
+          {usageUnreported ? '—' : fmtUsd(pulse.todayCost, 2)}
         </div>
         <div className='flex flex-col gap-1'>
           <div className='font-mono text-[11px] text-muted-foreground tabular-nums'>
-            {fmtNum(pulse.todayReq)} req · {fmtNum(pulse.todayTok)} tok
+            {usageUnreported
+              ? '网关未上报用量'
+              : `${fmtNum(pulse.todayReq)} req · ${fmtNum(pulse.todayTok)} tok`}
           </div>
           {pulse.topBurner ? (
             <div className='truncate text-[11px] text-muted-foreground'>
@@ -322,7 +348,9 @@ export function FleetPulse({
       </Cell>
 
       <Cell
-        title='7 天窗口成败'
+        title={
+          viewerUsage === undefined ? '7 天窗口成败' : '我的 Key 近 7 天成败'
+        }
         className='sm:col-span-2 xl:col-span-2'
         meta={
           <span className='text-[11px] text-muted-foreground tabular-nums'>

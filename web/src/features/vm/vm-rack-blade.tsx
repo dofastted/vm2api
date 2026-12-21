@@ -51,7 +51,10 @@ import {
 } from '@/features/vm/usage-windows'
 import { VmAccountIdentity } from '@/features/vm/vm-account-identity'
 import { VmActionMenu } from '@/features/vm/vm-action-menu'
-import { useVmActions } from '@/features/vm/vm-actions-context'
+import {
+  isReadOnlyActions,
+  useVmActions,
+} from '@/features/vm/vm-actions-context'
 import type { VmPageTheme } from '@/features/vm/vm-page-theme'
 import { useVmPerms } from '@/features/vm/vm-perms'
 import {
@@ -148,6 +151,7 @@ export function BladeControls({
   vm: Vm
   className?: string
 }) {
+  const actions = useVmActions()
   return (
     <div
       className={cn(
@@ -157,7 +161,10 @@ export function BladeControls({
       onClick={(e) => e.stopPropagation()}
       onKeyDown={(e) => e.stopPropagation()}
     >
-      <SchedulableSwitch {...vmSchedulableProps(vm)} />
+      <SchedulableSwitch
+        {...vmSchedulableProps(vm)}
+        readOnly={isReadOnlyActions(actions)}
+      />
       <VmActionMenu vm={vm} />
     </div>
   )
@@ -439,6 +446,8 @@ export function BladeCallout({
   const actions = useVmActions()
   const perms = useVmPerms(actions.perms)
   const canCred = perms.credential
+  // 只读客户：Gemini 卡片只看状态，不出现「重新授权 / 去授权 / 刷新并探测」。
+  const readOnly = isReadOnlyActions(actions)
   if (vm.gemini) {
     const env = vm.gemini
     const status = geminiAccountStatus(env, vm.unschedulable_text)
@@ -456,20 +465,22 @@ export function BladeCallout({
           tone='bad'
           title={title}
           action={
-            <CalloutAction
-              icon={needsModels ? <Download /> : <Link2 />}
-              onClick={(event) =>
-                needsReauth
-                  ? actions.openReauth(vm, event.currentTarget)
-                  : actions.openDetail(vm)
-              }
-            >
-              {env.auth_state === 'reauth_required'
-                ? '重新授权'
-                : needsModels
-                  ? '去拉取模型'
-                  : '管理环境'}
-            </CalloutAction>
+            readOnly ? null : (
+              <CalloutAction
+                icon={needsModels ? <Download /> : <Link2 />}
+                onClick={(event) =>
+                  needsReauth
+                    ? actions.openReauth(vm, event.currentTarget)
+                    : actions.openDetail(vm)
+                }
+              >
+                {env.auth_state === 'reauth_required'
+                  ? '重新授权'
+                  : needsModels
+                    ? '去拉取模型'
+                    : '管理环境'}
+              </CalloutAction>
+            )
           }
         >
           {status.authorization.text !== title ? (
@@ -498,16 +509,18 @@ export function BladeCallout({
           tone='none'
           title={status.authorization.text}
           action={
-            <CalloutAction
-              icon={<Link2 />}
-              onClick={(event) =>
-                canOAuthReauth
-                  ? actions.openReauth(vm, event.currentTarget)
-                  : actions.openDetail(vm)
-              }
-            >
-              {env.auth_method === 'api_key' ? '配置密钥' : '去授权'}
-            </CalloutAction>
+            readOnly ? null : (
+              <CalloutAction
+                icon={<Link2 />}
+                onClick={(event) =>
+                  canOAuthReauth
+                    ? actions.openReauth(vm, event.currentTarget)
+                    : actions.openDetail(vm)
+                }
+              >
+                {env.auth_method === 'api_key' ? '配置密钥' : '去授权'}
+              </CalloutAction>
+            )
           }
         >
           <span>完成授权并拉取模型后即可参与调度。</span>
@@ -519,12 +532,14 @@ export function BladeCallout({
         tone='caution'
         title='额度未探测'
         action={
-          <CalloutAction
-            icon={<RefreshCw />}
-            onClick={() => actions.refreshToken(vm)}
-          >
-            刷新并探测
-          </CalloutAction>
+          readOnly ? null : (
+            <CalloutAction
+              icon={<RefreshCw />}
+              onClick={() => actions.refreshToken(vm)}
+            >
+              刷新并探测
+            </CalloutAction>
+          )
         }
       >
         <span>未探测的槽不计入可用余量。</span>
@@ -740,16 +755,19 @@ export const VmBlade = memo(function VmBlade({
         selected && 'bg-primary/[0.05] ring-2 ring-primary'
       )}
     >
-      <CardOverlayTrigger
-        vmId={vm.id}
-        selected={selected}
-        selectable={Boolean(onToggleSelect)}
-        onClick={(shiftKey) =>
-          onToggleSelect
-            ? onToggleSelect(vm.id, shiftKey)
-            : actions.openDetail(vm)
-        }
-      />
+      {/* 只读客户没有详情页，也不能批量勾选：整卡不做成「查看详情」按钮。 */}
+      {onToggleSelect || !isReadOnlyActions(actions) ? (
+        <CardOverlayTrigger
+          vmId={vm.id}
+          selected={selected}
+          selectable={Boolean(onToggleSelect)}
+          onClick={(shiftKey) =>
+            onToggleSelect
+              ? onToggleSelect(vm.id, shiftKey)
+              : actions.openDetail(vm)
+          }
+        />
+      ) : null}
       <div className='grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1'>
         <div
           className={cn(

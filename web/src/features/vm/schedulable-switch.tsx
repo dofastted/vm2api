@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { useMutation, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type { ScheduleState, Vm } from '@/types/panel-vm'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
@@ -16,6 +16,8 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
+import { meQueryOptions } from '@/features/auth/queries'
+import { isReadOnlyRole } from '@/features/auth/read-only'
 import {
   GEMINI_INVENTORY_KEY,
   geminiResource,
@@ -63,6 +65,7 @@ export function SchedulableSwitch({
   restrictionUntil,
   unschedulableText,
   className,
+  readOnly: readOnlyProp,
 }: {
   vmId: string
   isGemini?: boolean
@@ -75,7 +78,21 @@ export function SchedulableSwitch({
   restrictionReason?: string | null
   unschedulableText?: string | null
   className?: string
+  /**
+   * 只读客户不出现开关。列表 / 机架 / 矩阵每行都从页面级 `VmActionsContext`
+   * 取这个值传进来，不在每行各自订阅一次 `/me`。
+   */
+  readOnly?: boolean
 }) {
+  // 列表 / 机架 / 矩阵 / 详情卡由父组件从 VmActionsContext 传入；只有单槽详情页
+  // 这种不在 VmActionsProvider 里的地方才自己读 `/me`（缺角色按只读处理）。
+  const self = readOnlyProp === undefined
+  const me = useQuery({
+    ...meQueryOptions(),
+    enabled: self,
+    subscribed: self,
+  })
+  const readOnly = readOnlyProp ?? isReadOnlyRole(me.data?.role)
   const qc = useQueryClient()
   const restricted = restrictedProp ?? scheduleState === 'restricted'
   const [optimistic, setOptimistic] = useState<boolean | null>(null)
@@ -133,6 +150,7 @@ export function SchedulableSwitch({
           ? '点击关闭调度'
           : '点击开启调度'
 
+  if (readOnly) return null
   return (
     <Tooltip>
       <TooltipTrigger asChild>

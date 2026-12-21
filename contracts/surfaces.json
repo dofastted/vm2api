@@ -342,7 +342,8 @@
     "logs",
     "statistics",
     "errors",
-    "risk"
+    "risk",
+    "gemini-audit"
    ]
   },
   {
@@ -601,7 +602,8 @@
     "vm",
     "fleet",
     "cluster",
-    "afo"
+    "afo",
+    "slot-lifecycle"
    ]
   }
  ]

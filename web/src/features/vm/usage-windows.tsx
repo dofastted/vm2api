@@ -31,6 +31,10 @@ import { ClaudeResetActions } from '@/features/vm/claude-reset-actions'
 import { geminiPayloadReady } from '@/features/vm/gemini-slot'
 import { OpenaiQuotaActions } from '@/features/vm/openai-quota-actions'
 import { riskFg, UsageMeter } from '@/features/vm/usage-meter'
+import {
+  isReadOnlyActions,
+  useOptionalVmActions,
+} from '@/features/vm/vm-actions-context'
 import { vmWindows, type WindowReadout } from '@/features/vm/vm-rack-model'
 import type { WindowTiming } from '@/features/vm/window-timing'
 
@@ -278,8 +282,16 @@ function GeminiQuotaActions({ vm }: { vm: Vm }) {
   )
 }
 
-/** GPT 槽：刷新额度和积分 / 使用重置券；Claude 完整 OAuth：原生限额查询 / 重置；Gemini：刷新数据 / 拉取模型。 */
+/**
+ * GPT 槽：刷新额度和积分 / 使用重置券；Claude 完整 OAuth：原生限额查询 / 重置；Gemini：刷新数据 / 拉取模型。
+ *
+ * 机架卡片、列表 / 矩阵展开明细、统计弹窗共用这一个入口。只读客户（以及不在
+ * VmActionsProvider 里、拿不到明确 `readOnly: false` 的地方）一律不渲染，
+ * 不会发出任何写请求（Gemini usage / refresh / models 等 POST）。
+ */
 export function VmQuotaActions({ vm, now }: { vm: Vm; now: number }) {
+  const actions = useOptionalVmActions()
+  if (!actions || isReadOnlyActions(actions)) return null
   if (vm.gemini) return <GeminiQuotaActions vm={vm} />
   return isCodexVm(vm) ? (
     <OpenaiQuotaActions vm={vm} compact now={now} />

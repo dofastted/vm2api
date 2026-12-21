@@ -50,6 +50,7 @@ import {
   type SupplierFilterValue,
 } from '@/features/afo/types'
 import { meQueryOptions } from '@/features/auth/queries'
+import { isViewerRole } from '@/features/auth/read-only'
 import type { GeminiEnvironment } from '@/features/import/gemini-environments'
 import {
   geminiInventoryOptions,
@@ -300,7 +301,13 @@ export function VmListPage() {
   const me = useQuery(meQueryOptions())
   const vmsQ = useQuery(vmsListQueryOptions(5000))
   const isAdmin = me.data?.role === 'admin'
-  const gemini = useQuery({ ...geminiInventoryOptions(), enabled: isAdmin })
+  // 只读客户（gemini_viewer / pool_viewer）的槽位来自 Gemini 库存：取数决策按确切角色，
+  // 角色未定时不发 `/gemini`（普通 user 会被 403）。
+  const viewer = isViewerRole(me.data?.role)
+  const gemini = useQuery({
+    ...geminiInventoryOptions(),
+    enabled: isAdmin || viewer,
+  })
   const proxies = useQuery({ ...proxiesQueryOptions(), enabled: isAdmin })
   const schedulerPools = useQuery({
     ...schedulerPoolsQueryOptions(),
@@ -411,7 +418,19 @@ export function VmListPage() {
       }),
     [vmsQ.data?.items]
   )
-  const geminiInventory = isAdmin ? gemini.data : undefined
+  const geminiInventory = isAdmin || viewer ? gemini.data : undefined
+  // viewer 的槽位可能全部来自 Gemini 库存：`/vms` 没有槽位时，库存未到不算
+  // 「暂无槽位」、库存读取失败给错误而不是空态。`/vms` 自己有槽位（pool_viewer）
+  // 时不拿 `/gemini` 挡住整页，只在列表上方提示。已有库存但后台刷新失败时保留
+  // 旧数据并提示可能过期。管理员仍按 #4672 不阻塞。
+  const viewerGeminiOnly = viewer && !vmsQ.data?.items?.length
+  const viewerInventoryPending = viewerGeminiOnly && gemini.isPending
+  const viewerInventoryError =
+    viewerGeminiOnly && gemini.isError && !gemini.data ? gemini.error : null
+  const viewerInventoryInlineError =
+    viewer && !viewerGeminiOnly && gemini.isError && !gemini.data
+  const viewerInventoryStaleError =
+    viewer && gemini.isError && gemini.data ? gemini.error : undefined
   const geminiNeedsMaintenance =
     gemini.isError ||
     (geminiInventory &&
@@ -699,8 +718,10 @@ export function VmListPage() {
   const pageBody = (
     <>
       <QueryGate
-        loading={vmsQ.isLoading}
-        error={vmsQ.error}
+        loading={vmsQ.isLoading || viewerInventoryPending}
+        error={vmsQ.error ?? viewerInventoryError}
+        onRetry={viewerInventoryError ? () => void gemini.refetch() : undefined}
+        staleError={viewerInventoryStaleError}
         skeleton={<VmListSkeleton />}
       >
         {isAdmin && kind === 'gemini' && gemini.isError ? (
@@ -710,6 +731,21 @@ export function VmListPage() {
             </p>
             <GeminiMaintenanceLink />
           </div>
+        ) : viewerInventoryInlineError ? (
+          <div className='mb-3 flex flex-wrap items-center gap-2'>
+            <p role='alert' className='text-sm text-destructive'>
+              读取 Gemini 槽位失败，下面只列出其余槽位。
+            </p>
+            <Button
+              type='button'
+              size='sm'
+              variant='outline'
+              className='h-7 text-xs'
+              onClick={() => void gemini.refetch()}
+            >
+              重试
+            </Button>
+          </div>
         ) : kind === 'gemini' && geminiInventory ? (
           <div className='mb-3'>
             <GeminiStartupStatus inventory={geminiInventory} />
@@ -717,7 +753,13 @@ export function VmListPage() {
         ) : null}
         {isOpsTheme ? (
           <div className='mb-3 space-y-2'>
-            <VmOpsSummaryStrip vms={list} showSlotCode={showSlotCode} />
+            <VmOpsSummaryStrip
+              vms={list}
+              showSlotCode={showSlotCode}
+              viewerUsage={
+                viewer ? (vmsQ.data?.viewer_usage ?? null) : undefined
+              }
+            />
             <OpsZoneFilterStrip
               vms={scoped}
               filter={filter}
@@ -730,6 +772,7 @@ export function VmListPage() {
             vms={scoped}
             filter={filter}
             onFilter={setFilter}
+            viewerUsage={viewer ? (vmsQ.data?.viewer_usage ?? null) : undefined}
           />
         )}
         <search
@@ -743,7 +786,7 @@ export function VmListPage() {
             vms={slots}
             kind={kind}
             onChange={setKind}
-            showGemini={isAdmin}
+            showGemini={isAdmin || viewer}
           />
           <Separator
             orientation='vertical'

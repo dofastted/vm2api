@@ -54,7 +54,7 @@ import {
   VmQuotaActions,
   WindowBar,
 } from './usage-windows'
-import { useVmActions } from './vm-actions-context'
+import { isReadOnlyActions, useOptionalVmActions } from './vm-actions-context'
 import type { VmPageTheme } from './vm-page-theme'
 import { useVmPerms } from './vm-perms'
 import { summaryWindows, vmWindows } from './vm-rack-model'
@@ -670,12 +670,14 @@ function GeminiQuickLookSummary({
   onOpenDetail,
 }: {
   vm: Vm
-  onOpenDetail: () => void
+  onOpenDetail?: () => void
 }) {
   const env = vm.gemini!
-  const actions = useVmActions()
-  const perms = useVmPerms(actions.perms)
+  const actions = useOptionalVmActions()
+  const perms = useVmPerms(actions?.perms)
   const showReauth =
+    actions &&
+    !isReadOnlyActions(actions) &&
     typeof actions.openReauth === 'function' &&
     perms.credential &&
     env.auth_method !== 'api_key' &&
@@ -718,15 +720,17 @@ function GeminiQuickLookSummary({
             {reauthText}
           </Button>
         ) : null}
-        <Button
-          type='button'
-          variant='link'
-          size='sm'
-          className='h-7 px-0 text-xs'
-          onClick={onOpenDetail}
-        >
-          打开完整详情 →
-        </Button>
+        {onOpenDetail && (
+          <Button
+            type='button'
+            variant='link'
+            size='sm'
+            className='h-7 px-0 text-xs'
+            onClick={onOpenDetail}
+          >
+            打开完整详情 →
+          </Button>
+        )}
       </div>
     </div>
   )
@@ -741,7 +745,7 @@ function QuickLookSummary({
   vm: Vm
   accounts?: UsageAccountRow[]
   now: number
-  onOpenDetail: () => void
+  onOpenDetail?: () => void
 }) {
   if (vm.gemini) {
     return <GeminiQuickLookSummary vm={vm} onOpenDetail={onOpenDetail} />
@@ -830,15 +834,17 @@ function QuickLookSummary({
           </dd>
         </div>
       </dl>
-      <Button
-        type='button'
-        variant='link'
-        size='sm'
-        className='ms-auto h-7 px-0 text-xs'
-        onClick={onOpenDetail}
-      >
-        打开完整详情 →
-      </Button>
+      {onOpenDetail && (
+        <Button
+          type='button'
+          variant='link'
+          size='sm'
+          className='ms-auto h-7 px-0 text-xs'
+          onClick={onOpenDetail}
+        >
+          打开完整详情 →
+        </Button>
+      )}
     </div>
   )
 }
@@ -860,7 +866,10 @@ export function VmRowDetail({
   theme?: VmPageTheme
 }) {
   const isOps = theme === 'ops'
-  const perms = useVmPerms()
+  const ctx = useOptionalVmActions()
+  const perms = useVmPerms(ctx?.perms)
+  // 只读客户：后端不对 viewer 开放 `/health` 与 `/vms/:id`，不发请求也不给入口（fail closed）。
+  const readOnly = ctx ? isReadOnlyActions(ctx) : true
   return (
     <div
       id={id}
@@ -880,7 +889,7 @@ export function VmRowDetail({
         vm={vm}
         accounts={accounts}
         now={now}
-        onOpenDetail={onOpenDetail}
+        onOpenDetail={readOnly ? undefined : onOpenDetail}
       />
       {vm.auto_stop?.state === 'pending' ||
       vm.auto_stop?.state === 'completed' ? (
@@ -894,7 +903,7 @@ export function VmRowDetail({
         </div>
       ) : null}
       <div className='grid min-w-0 gap-3 lg:grid-cols-[1.3fr_1fr_1.1fr]'>
-        <HealthCard vm={vm} />
+        {readOnly ? null : <HealthCard vm={vm} />}
         <WindowsCard vm={vm} now={now} theme={theme} />
         <CostCard vm={vm} accounts={accounts} />
       </div>

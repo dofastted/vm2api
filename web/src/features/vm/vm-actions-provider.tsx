@@ -8,6 +8,7 @@ import { api } from '@/lib/api'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { SupplierTagDialog } from '@/features/afo/supplier-tag-dialog'
 import { meQueryOptions } from '@/features/auth/queries'
+import { isReadOnlyRole } from '@/features/auth/read-only'
 import type { GeminiEnvironment } from '@/features/import/gemini-environments'
 import {
   GEMINI_INVENTORY_KEY,
@@ -68,6 +69,7 @@ export function VmActionsProvider({
   const isAdmin = me.data?.role === 'admin'
   const isAfoMode =
     me.data?.backend_mode === 'afo' || me.data?.afo_mode?.enabled === true
+  const readOnly = isReadOnlyRole(me.data?.role)
   const perms = useMemo(() => vmPermsFor(me.data?.role), [me.data?.role])
   const recoverAllowed = batchActionPermissions(me.data?.role).recover
   const hasExternalSlots = slots !== undefined
@@ -284,10 +286,12 @@ export function VmActionsProvider({
 
   const actions = useMemo<VmActions>(
     () => ({
-      openDetail: (vm) =>
-        vm.gemini
+      openDetail: (vm) => {
+        if (readOnly) return
+        return vm.gemini
           ? void navigate({ to: '/vm/gemini/$id', params: { id: vm.id } })
-          : void navigate({ to: '/vm/$id', params: { id: vm.id } }),
+          : void navigate({ to: '/vm/$id', params: { id: vm.id } })
+      },
       openTest: (vm, trigger) => {
         if (vm.gemini)
           return void navigate({
@@ -357,6 +361,7 @@ export function VmActionsProvider({
       isAdmin,
       isAfoMode,
       perms,
+      readOnly,
       ...(isAdmin
         ? {
             openAssignOwner: (vm) => setAssignId(vm.id),
@@ -374,6 +379,7 @@ export function VmActionsProvider({
       navigate,
       recoverAllowed,
       resetRecover,
+      readOnly,
       refreshToken,
       probeGeminiUsage,
       pullModels,

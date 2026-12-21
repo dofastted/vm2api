@@ -31,6 +31,7 @@ export function vmsListQueryOptions(refetchInterval?: number) {
         items: data.items || [],
         pool_queue: data.pool_queue,
         main_pools: data.main_pools,
+        viewer_usage: data.viewer_usage ?? null,
       }
     },
     ...(refetchInterval
