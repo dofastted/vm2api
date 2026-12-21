@@ -18,6 +18,7 @@ import { FleetPulse } from './fleet-pulse'
 import { geminiSlot } from './gemini-slot'
 import { VmThemeSwitch } from './list-page'
 import { OpenAiDegradationBadge } from './openai-degradation-badge'
+import { DEGRADATION_LABEL } from './openai-degradation-state'
 import { degradationTooltip } from './openai-degradation-tooltip'
 import { VmDetailCard } from './vm-detail-card'
 import { VmHeatmapMatrix } from './vm-heatmap-matrix'
@@ -3554,6 +3555,7 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
       )
     const mainLabel = (html: string) =>
       html.match(/data-openai-degradation="[^"]*"[^>]*>([^<]*)/)?.[1]
+    const text = (html: string) => html.replace(/<[^>]+>/g, '')
 
     const degradedCodex: Vm = {
       id: 'vm-cx-deg',
@@ -3615,7 +3617,7 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
     expect(degHtml).not.toMatch(/focus-visible:ring-[a-z-]+\/\d+/)
     // Item 2: Chinese main label and 「降智信号 x/3」, no English / ×N.
     expect(mainLabel(degHtml)).toBe('降级')
-    expect(degHtml).toContain('· 降智信号 2/3')
+    expect(text(degHtml)).toContain('· 降智信号 2/3')
     expect(degHtml).not.toContain('×')
     expect(degHtml).not.toContain('>degraded')
 
@@ -3655,7 +3657,11 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
     expect(mainLabel(resNormHtml)).toBe('受限')
     expect(resNormHtml).not.toContain('status-ok')
     expect(resNormHtml).not.toContain('正常')
-    expect(resNormHtml).toContain('· 降智信号 0/3')
+    expect(text(resNormHtml)).toContain('· 降智信号 0/3')
+    // Round 3 item 3: 「降智信号 」 is a separate span so the phone list can hide it.
+    expect(resNormHtml).toContain(
+      '<span data-count-prefix="">降智信号 </span>0/3'
+    )
     // Item 11: image key tag only when the field is explicitly true.
     expect(resNormHtml).not.toContain('生图可用')
     // Non-compact (detail page) spells out the cleared count; compact keeps it in the tooltip.
@@ -3683,6 +3689,16 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
       expect(html).toContain('data-openai-degradation="unknown"')
       expect(mainLabel(html)).toBe('模型未探测')
     }
+    // Round 3 item 2: the shared label is 「模型未探测」 and the tooltip doesn't double the prefix.
+    expect(DEGRADATION_LABEL.unknown).toBe('模型未探测')
+    const unknownTip = degradationTooltip(unknownCodex.openai_degradation)
+    expect(unknownTip.split('\n')[0]).toBe(
+      '模型未探测（unknown）：尚未完成有效降级探测'
+    )
+    expect(degradationTooltip(null)).toBe(
+      '模型未探测：尚未执行 OpenAI 降级探测'
+    )
+    expect(unknownTip + degradationTooltip(null)).not.toContain('模型模型')
     // Claude and Gemini never show a degradation badge.
     expect(renderBadge(claudeVm)).toBe('')
     expect(renderBadge(geminiVm)).toBe('')
@@ -3789,7 +3805,7 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
     expect(switchAt).toBeGreaterThan(badgeAt)
     // Phone and desktop: shown in the sched column; tablet (md–lg, sidebar open): shown in the first column instead.
     expect(cell).toMatch(
-      /data-degradation-in="sched" class="contents md:max-lg:hidden"><button[^>]*data-openai-degradation="degraded"/
+      /data-degradation-in="sched" class="contents md:max-lg:hidden max-sm:\[&amp;_\[data-count-prefix\]\]:hidden"><button[^>]*data-openai-degradation="degraded"/
     )
     expect(html).toMatch(
       /data-degradation-in="first" class="hidden shrink-0 items-center gap-1 md:max-lg:inline-flex"><button[^>]*data-openai-degradation="degraded"/
@@ -3803,6 +3819,43 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
       </QueryClientProvider>
     )
     expect(claudeHtml).not.toContain('data-degradation-in="first"')
+  })
+
+  it('keeps the tablet first-column degradation badge undimmed on manually-off rows (round 3 item 1)', () => {
+    const offRestricted: Vm = {
+      id: 'vm-cx-off',
+      platform: 'openai',
+      has_token: true,
+      schedulable: false,
+      schedule_state: 'off',
+      availability_state: 'unavailable',
+      openai_degradation: {
+        status: 'degraded',
+        consecutive_degraded: 3,
+        degraded_threshold: 3,
+        restricted: true,
+        image_key_available: true,
+      },
+    }
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <TooltipProvider>
+          <VmTable vms={[offRestricted]} />
+        </TooltipProvider>
+      </QueryClientProvider>
+    )
+    const firstCell = html.match(
+      /<div role="cell" class="([^"]*)"><span[^>]*aria-label="openai"/
+    )
+    expect(firstCell).not.toBeNull()
+    // Dims every other child, not the whole cell (which would also dim the badge and its focus ring).
+    expect(firstCell![1]).toContain(
+      '[&amp;&gt;*:not([data-degradation-in])]:opacity-50'
+    )
+    expect(firstCell![1]).not.toMatch(/(^| )opacity-50( |$)/)
+    expect(html).toMatch(
+      /data-degradation-in="first"[^>]*><button[^>]*data-openai-degradation="restricted"/
+    )
   })
 
   it('displays OpenAI session occupancy separately from live inflight request count across table, heatmap, and scheduling panel', () => {

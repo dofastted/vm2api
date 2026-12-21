@@ -170,7 +170,8 @@ describe('/plugins openai-degraded panel (UI review round 2)', () => {
       ['restricted', '受限'],
       ['degraded', '降级'],
       ['normal', '正常'],
-      ['unknown', '未探测'],
+      // Review round 3, item 2: one name 「模型未探测」 on /plugins and /vm.
+      ['unknown', '模型未探测'],
     ]) {
       expect(table).toMatch(
         new RegExp(
@@ -179,6 +180,10 @@ describe('/plugins openai-degraded panel (UI review round 2)', () => {
       )
     }
     expect(table).not.toMatch(/>(normal|degraded)</)
+    expect(table).not.toMatch(/>未探测</)
+    expect(html).toMatch(
+      /data-slot-filter="unknown"[^>]*>模型未探测<span class="tabular-nums">1</
+    )
     expect(table).toContain('降智信号 3/3')
     expect(html).not.toMatch(/>(normal|degraded)</)
   })

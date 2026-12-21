@@ -25,7 +25,7 @@ export function degradationTooltip(
   deg: OpenAiDegradationState | null | undefined,
   now: number = Date.now()
 ): string {
-  if (!deg) return `模型${DEGRADATION_LABEL.unknown}：尚未执行 OpenAI 降级探测`
+  if (!deg) return `${DEGRADATION_LABEL.unknown}：尚未执行 OpenAI 降级探测`
   const lines: string[] = []
   const threshold = deg.degraded_threshold
   const key = degradationKey(deg)
@@ -36,9 +36,7 @@ export function degradationTooltip(
         : '正常（normal）：音频探针通过'
     )
   } else if (key === 'unknown') {
-    lines.push(
-      `模型${DEGRADATION_LABEL.unknown}（unknown）：尚未完成有效降级探测`
-    )
+    lines.push(`${DEGRADATION_LABEL.unknown}（unknown）：尚未完成有效降级探测`)
   } else if (key === 'degraded') {
     lines.push(`${DEGRADATION_LABEL.degraded}（${DEGRADATION_EN.degraded}）`)
   } else {

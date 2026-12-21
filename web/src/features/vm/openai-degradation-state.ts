@@ -5,7 +5,7 @@ export const DEGRADATION_LABEL: Record<DegradationKey, string> = {
   restricted: '受限',
   degraded: '降级',
   normal: '正常',
-  unknown: '未探测',
+  unknown: '模型未探测',
 }
 
 /** title / tooltip 里附带的英文状态值。 */

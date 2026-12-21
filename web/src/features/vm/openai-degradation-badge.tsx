@@ -16,7 +16,7 @@ import {
 import { degradationTooltip } from './openai-degradation-tooltip'
 
 /**
- * Codex 槽位的模型降级徽章：主标签按 受限 > 降级 > 正常 > 未探测 取最高；
+ * Codex 槽位的模型降级徽章：主标签按 受限 > 降级 > 正常 > 模型未探测 取最高；
  * 计数写「降智信号 x/阈值」；按钮可聚焦，键盘也能打开 tooltip。
  */
 export function OpenAiDegradationBadge({
@@ -35,7 +35,6 @@ export function OpenAiDegradationBadge({
   const threshold = deg?.degraded_threshold
   const showCount =
     threshold != null && (key === 'restricted' || key === 'degraded')
-  const label = key === 'unknown' ? '模型未探测' : DEGRADATION_LABEL[key]
   const restrictedCleared = key === 'restricted' && count === 0
 
   return (
@@ -58,10 +57,11 @@ export function OpenAiDegradationBadge({
               className
             )}
           >
-            {label}
+            {DEGRADATION_LABEL[key]}
             {showCount ? (
               <span className='font-medium tabular-nums opacity-90'>
-                · 降智信号 {count}/{threshold}
+                · <span data-count-prefix=''>降智信号 </span>
+                {count}/{threshold}
               </span>
             ) : null}
           </button>

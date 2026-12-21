@@ -658,7 +658,10 @@ function SchedCell({ vm, now }: { vm: Vm; now: number }) {
   return (
     <>
       {/* 模型降级状态放在调度列最前，手机和桌面不横滚可见；平板（md–lg，侧栏展开）改在首列显示。非 Codex 槽位返回 null。 */}
-      <span data-degradation-in='sched' className='contents md:max-lg:hidden'>
+      <span
+        data-degradation-in='sched'
+        className='contents md:max-lg:hidden max-sm:[&_[data-count-prefix]]:hidden'
+      >
         <OpenAiDegradationBadge vm={vm} compact />
       </span>
       <SchedulableSwitch {...vmSchedulableProps(vm)} />
@@ -2137,7 +2140,8 @@ const VmTableRow = memo(function VmTableRow({
             firstLeft,
             'flex min-w-0 items-center overflow-hidden border-r border-[color:var(--hairline)] whitespace-nowrap',
             isMobile ? 'gap-1 px-1.5' : 'gap-1.5 px-2',
-            dim && 'opacity-50'
+            // 手动关闭时淡出首列，但平板放在首列的模型降级徽章保持原色（与调度列一致）。
+            dim && '[&>*:not([data-degradation-in])]:opacity-50'
           )}
         >
           <ProdCell
