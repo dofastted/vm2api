@@ -625,8 +625,23 @@ impl SchedulerEngine {
                 || continuing_own_session
                 || is_summary_fork
                 || (node.node_type == NodeType::CodexVm && req.is_ephemeral_probe);
-            let daily_sid = DailySessionLedger::request_session_key(node.node_type, req);
-            let ok = if dry_run || !DailySessionLedger::countable(node.node_type, req) {
+            // A Codex child thread is charged to its root only when the server knows that root:
+            // a live lineage or the root's own daily entry on this account. Otherwise it is an
+            // ordinary new session.
+            let own_sid = DailySessionLedger::session_key(
+                node.node_type,
+                &req.api_key_scope.api_key_id,
+                &req.session_id,
+            );
+            let root_sid = DailySessionLedger::request_session_key(node.node_type, req);
+            let under_root = root_sid != own_sid
+                && (parent_key.is_some()
+                    || self
+                        .daily_ledger
+                        .is_session_continuing_for_account(&acc_key, &root_sid, now));
+            let daily_sid = if under_root { root_sid } else { own_sid };
+            let ok = if dry_run || under_root || !DailySessionLedger::countable(node.node_type, req)
+            {
                 self.daily_ledger.is_available_gated(
                     &acc_key,
                     daily_limit,

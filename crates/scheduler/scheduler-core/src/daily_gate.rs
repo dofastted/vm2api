@@ -212,8 +212,7 @@ impl DailySessionLedger {
         CompactString::from(format!("openai:{digest:x}"))
     }
 
-    /// A Codex child thread queues under its own derived ID but belongs to its root
-    /// session for daily accounting.
+    /// A Codex child thread queues under its own derived ID but declares its root session.
     fn codex_child_root(req: &scheduler_proto::AcquireRequest) -> Option<&CompactString> {
         (req.model_family == scheduler_proto::ModelFamily::Openai
             && req.session_id_source.as_deref() == Some("subagent"))
@@ -222,7 +221,8 @@ impl DailySessionLedger {
         .filter(|root| !root.is_empty())
     }
 
-    /// Daily ledger key for a request: Codex child threads share their root's entry.
+    /// Daily ledger key used to look a request up: a Codex child thread looks up its declared
+    /// root. A lookup hit is server-side proof of the root; charging still needs that proof.
     pub fn request_session_key(
         kind: NodeType,
         req: &scheduler_proto::AcquireRequest,
@@ -237,10 +237,8 @@ impl DailySessionLedger {
     pub fn countable(kind: NodeType, req: &scheduler_proto::AcquireRequest) -> bool {
         // A resolved previous_response_id already points at the root. A random ID,
         // unresolved response reference or content-derived guess is not a new chat.
-        // A Codex child thread is charged to its root, never as a new chat of its own.
         kind != NodeType::CodexVm
             || (!req.is_ephemeral_probe
-                && Self::codex_child_root(req).is_none()
                 && !req.session_id.is_empty()
                 && !req.session_id.starts_with("resp_")
                 && matches!(

@@ -2890,6 +2890,17 @@ async fn codex_daily_gate_scopes_counts_and_restores_committed_sessions() {
     let child = same.acquire(child).await.unwrap();
     finish(&same, child.lease_id, true);
     assert!(drain(&same).is_empty());
+    // A child whose declared root the server cannot verify is an ordinary new session.
+    let orphan = || {
+        let mut req = request("alpha", "orphan-child", "subagent");
+        req.parent_session_id = Some("unknown-root".into());
+        req
+    };
+    assert!(same.acquire(orphan()).await.is_err());
+    let spare = boot("two", "openai:c", day + 1000, vec![], 1);
+    let counted = spare.acquire(orphan()).await.unwrap();
+    finish(&spare, counted.lease_id, true);
+    assert_eq!(drain(&spare).len(), 1);
     let other = boot("two", "openai:b", day + 1000, rows.clone(), 1);
     assert!(
         other
