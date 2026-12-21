@@ -1266,6 +1266,10 @@ impl FailoverRunner {
         let (continuation_call_ids, trailing_tool_result_count) =
             if model_family == ModelFamily::Gemini && !is_pre_gemini_compact {
                 extract_trailing_tool_result_call_ids(inbound_proto, inbound_body_json)
+            } else if model_family == ModelFamily::Claude {
+                let (_, count) =
+                    extract_trailing_tool_result_call_ids(inbound_proto, inbound_body_json);
+                (Vec::new(), count)
             } else {
                 (Vec::new(), 0)
             };

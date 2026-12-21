@@ -286,6 +286,8 @@ impl SchedulerEngine {
             &req.session_id,
         );
         let t_gate = tokio::time::Instant::now();
+        let is_claude_tool_continuation =
+            req.model_family == ModelFamily::Claude && req.has_trailing_tool_results;
         let gate_timeout_ms = if start_pool.session_queue_timeout_ms == 0 {
             scheduler_proto::DEFAULT_SESSION_QUEUE_TIMEOUT_MS
         } else {
@@ -318,6 +320,7 @@ impl SchedulerEngine {
                 }
             } else {
                 let timeout_ms = match gate_rem {
+                    Some(rem) if is_claude_tool_continuation => rem,
                     Some(rem) => gate_timeout_ms.min(rem),
                     None => gate_timeout_ms,
                 };
@@ -475,8 +478,14 @@ impl SchedulerEngine {
             }
 
             // A statically eligible stand-in can still be rejected at runtime. Resume the
-            // original session's FIFO wait with its remaining budget and exclusions.
-            let remaining_ms = remaining_deadline_ms(gate_deadline).unwrap_or(0);
+            // original FIFO wait with the remaining budget (caller deadline for Claude tool
+            // continuations when set, otherwise the SessionGate budget).
+            let wait_deadline = if is_claude_tool_continuation {
+                req_deadline.or(gate_deadline)
+            } else {
+                gate_deadline
+            };
+            let remaining_ms = remaining_deadline_ms(wait_deadline).unwrap_or(0);
             if remaining_ms == 0 {
                 return Err(ScheduleError::SessionQueueTimeout);
             }
