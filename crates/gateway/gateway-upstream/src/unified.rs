@@ -2131,6 +2131,9 @@ impl FailoverRunner {
                 let response_metadata = |channel| ResponseMetadata {
                     api_key_id: ctx.api_key.id.clone(),
                     root_session_id: effective_pre_session_id.clone(),
+                    subagent_parent: effective_parent_session_id
+                        .clone()
+                        .filter(|_| effective_session_id_source.as_deref() == Some("subagent")),
                     input_audio,
                     codex_owner: (channel == TargetChannel::CodexOAuth).then(|| {
                         CodexResponseOwner {

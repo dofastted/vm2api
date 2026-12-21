@@ -58,7 +58,7 @@ pub(super) fn resolve_unified_scheduler_identity(
             metadata_session = "";
         }
     }
-    let resolved = resolve_scheduler_session_identity_with_model(
+    let mut resolved = resolve_scheduler_session_identity_with_model(
         &SessionIdentityInput {
             request_id: ctx.request_id.as_str(),
             pool_id: origin_pool_id.as_str(),
@@ -71,6 +71,26 @@ pub(super) fn resolve_unified_scheduler_identity(
         },
         (!facts.requested_model.trim().is_empty()).then_some(facts.requested_model.as_str()),
     );
+    // Codex child threads (`spawn_agent`, guardian, review) share the root's `session-id`, so
+    // give each thread its own key under the root. Responses only: Claude agents are resolved
+    // separately, and other protocols never carry Codex thread fields.
+    let mut is_codex_child = false;
+    if ctx.endpoint_kind.wire_protocol() == WireProtocol::OpenAiResponses
+        && resolved.session_id_source.as_deref() == Some("explicit")
+    {
+        use gateway_proto::session_identity::{
+            derive_agent_session_id, resolve_codex_subthread_id, unwrap_ws_response_envelope,
+        };
+        let (body, outer) = unwrap_ws_response_envelope(inbound_body_json);
+        if let Some((root, thread)) =
+            resolve_codex_subthread_id(&ctx.headers, body, outer, &resolved.session_id)
+        {
+            resolved.session_id = derive_agent_session_id(&root, &thread);
+            resolved.parent_session_id = Some(root);
+            resolved.session_id_source = Some(CompactString::const_new("subagent"));
+            is_codex_child = true;
+        }
+    }
     // Exempt Claude Code `OfficialAuxiliary` / `summary_fork` / mid-turn side-calls from
     // `SessionGate` FIFO serialization (matching Node `handle-protocol.mjs` / `sticky-router.mjs`)
     // so concurrent title/compaction/WebFetch/summary calls never time out behind a long main turn.
@@ -125,7 +145,6 @@ pub(super) fn resolve_unified_scheduler_identity(
     } else {
         None
     };
-    let is_codex_child = resolved.session_id_source.as_deref() == Some("subagent");
     let session_id_source = resolved
         .session_id_source
         .or_else(|| Some(CompactString::const_new("generated_random")));
@@ -2857,10 +2876,10 @@ pub(super) fn resolve_gemini_target_channel_plan(
 pub(super) fn resolve_continuing_node_keys_for_family(
     engine: &SchedulerEngine,
     has_stable_scheduler_session: bool,
-    model_family: ModelFamily,
-    api_key_id: &str,
-    session_id: &str,
+    req: &scheduler_proto::AcquireRequest,
 ) -> Vec<NodeKey> {
+    let model_family = req.model_family;
+    let session_id = req.session_id.as_str();
     if !has_stable_scheduler_session
         || session_id.is_empty()
         || !matches!(
@@ -2876,12 +2895,9 @@ pub(super) fn resolve_continuing_node_keys_for_family(
         ModelFamily::Openai => Some("openai"),
         _ => None,
     };
+    // Same key the scheduler uses, so a child thread finds its root's daily entry.
     let lookup_sid = if model_family == ModelFamily::Openai {
-        scheduler_core::daily_gate::DailySessionLedger::session_key(
-            NodeType::CodexVm,
-            api_key_id,
-            &CompactString::from(session_id),
-        )
+        scheduler_core::daily_gate::DailySessionLedger::request_session_key(NodeType::CodexVm, req)
     } else {
         CompactString::from(session_id)
     };

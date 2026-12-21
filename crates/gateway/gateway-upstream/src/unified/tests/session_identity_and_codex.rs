@@ -81,7 +81,7 @@ fn codex_turn_identity(
     let parent = extract_inbound_parent_session_id(
         &ctx.headers,
         &body,
-        WireProtocol::OpenAiResponses,
+        ctx.endpoint_kind.wire_protocol(),
         facts.session_key.as_deref().unwrap_or_default(),
     );
     resolve_unified_scheduler_identity(
@@ -186,6 +186,25 @@ fn codex_ws_child_thread_is_recognised_from_client_metadata() {
     assert_eq!(ws.parent_session_id.as_deref(), Some(CODEX_ROOT));
     assert_eq!(ws.effective_pre_session_id, http.effective_pre_session_id);
     assert_ne!(ws.effective_pre_session_id.as_deref(), Some(CODEX_ROOT));
+    // The same thread fields on other protocols never derive a Codex child key.
+    for (kind, body) in [
+        (
+            InboundEndpointKind::AnthropicMessages,
+            json!({"model":"claude-sonnet-4-6","max_tokens":64,
+                "messages":[{"role":"user","content":CODEX_TASK}]}),
+        ),
+        (
+            InboundEndpointKind::OpenAiChatCompletions,
+            json!({"model":"gpt-5.5","messages":[{"role":"user","content":CODEX_TASK}]}),
+        ),
+    ] {
+        let mut body = body;
+        body["client_metadata"] =
+            json!({"session_id":CODEX_ROOT,"thread_id":child,"parent_thread_id":CODEX_ROOT});
+        let other = codex_turn_identity(kind, &[("session-id", CODEX_ROOT)], body);
+        assert_eq!(other.session_id_source.as_deref(), Some("explicit"));
+        assert_eq!(other.effective_pre_session_id.as_deref(), Some(CODEX_ROOT));
+    }
 }
 
 /// A child's own `previous_response_id` chain stays on one key, so it remains ordered.
@@ -2319,6 +2338,84 @@ fn codex_audio_request(
     }
 }
 
+/// #4716: a child thread's HTTP continuation that drops `client_metadata` but keeps the
+/// root `prompt_cache_key` must stay on the child's key, with its `subagent` source and root
+/// parent restored from the owner-checked response, instead of joining the root FIFO.
+#[tokio::test]
+async fn codex_child_continuation_without_markers_restores_the_child_identity() {
+    use http_body_util::{BodyExt, Full};
+    let (url, server) = spawn_qa_mock_server(|req| async move {
+        let _ = req.into_body().collect().await;
+        let event = json!({"type":"response.completed",
+            "response":{"id":"resp_child_review_1","status":"completed"}});
+        http::Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(Full::new(Bytes::from(format!(
+                "event: response.completed\ndata: {event}\n\n"
+            ))))
+            .unwrap()
+    })
+    .await;
+    let (runner, key, _) = codex_two_slot_runner(
+        url.clone(),
+        url,
+        Arc::new(scheduler_core::SystemClock),
+        true,
+    );
+    let child = "01a296db-eb72-7c32-8437-cdbbcb6f6c5d";
+    let turn = |id: &str, body: Value| {
+        let mut headers = HeaderMap::new();
+        headers.insert("session-id", HeaderValue::from_static(CODEX_ROOT));
+        headers.insert(
+            "user-agent",
+            HeaderValue::from_static("codex_exec/0.179.0 (Mac OS 27.3.0; arm64)"),
+        );
+        UnifiedRequestContext {
+            request_id: id.into(),
+            endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+            method: "POST".into(),
+            path: "/v1/responses".into(),
+            headers,
+            raw_body: Bytes::from(body.to_string()),
+            api_key: key.clone(),
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        }
+    };
+    let run = |ctx| async {
+        match runner.execute_unified(ctx).await.unwrap() {
+            UnifiedExecutionOutcome::Stream(mut response) => {
+                assert_eq!(response.status, StatusCode::OK);
+                while response.body_rx.recv().await.is_some() {}
+                response.response_metadata
+            }
+            other => panic!("{other:?}"),
+        }
+    };
+    let first = run(turn(
+        "child-first",
+        json!({"model":"gpt-5.4","stream":true,"prompt_cache_key":CODEX_ROOT,
+            "input":[{"type":"message","role":"user","content":CODEX_TASK}],
+            "client_metadata":{"session_id":CODEX_ROOT,"thread_id":child,
+                "x-codex-parent-thread-id":CODEX_ROOT,"x-openai-subagent":"collab_spawn"}}),
+    ))
+    .await;
+    let child_key = first.root_session_id.clone().unwrap();
+    assert_ne!(child_key, CODEX_ROOT);
+    assert_eq!(first.subagent_parent.as_deref(), Some(CODEX_ROOT));
+    let next = run(turn(
+        "child-next",
+        json!({"model":"gpt-5.4","stream":true,"prompt_cache_key":CODEX_ROOT,
+            "previous_response_id":"resp_child_review_1",
+            "input":[{"type":"message","role":"user","content":"continue"}]}),
+    ))
+    .await;
+    assert_eq!(next.root_session_id.as_deref(), Some(child_key.as_str()));
+    assert_eq!(next.subagent_parent.as_deref(), Some(CODEX_ROOT));
+    server.abort();
+}
+
 #[tokio::test]
 async fn codex_oversized_history_resumes_only_on_its_owner() {
     use http_body_util::{BodyExt, Full};
@@ -4340,23 +4437,28 @@ pub(super) fn resolve_continuing_node_keys_includes_openai_scoped_session_digest
         engine.now_ms(),
     );
 
-    let keys = resolve_continuing_node_keys_for_family(
-        &engine,
-        true,
-        ModelFamily::Openai,
-        "key-alpha",
-        "sess-cross-day-1",
-    );
+    let lookup = |key: &str, sid: &str, parent: Option<&str>| {
+        let mut req = scheduler_proto::AcquireRequest {
+            model_family: ModelFamily::Openai,
+            session_id: sid.into(),
+            session_id_source: parent.map(|_| "subagent".into()),
+            parent_session_id: parent.map(Into::into),
+            ..Default::default()
+        };
+        req.api_key_scope.api_key_id = key.into();
+        resolve_continuing_node_keys_for_family(&engine, true, &req)
+    };
+    let keys = lookup("key-alpha", "sess-cross-day-1", None);
     assert_eq!(keys, vec![CompactString::const_new("codex_vm:cx-1")]);
+    // #4716: after a cold restore only the root's daily entry exists; a Codex child thread
+    // looks it up with the scheduler's key and keeps the Continuing priority.
+    assert_eq!(
+        lookup("key-alpha", "child-thread-key", Some("sess-cross-day-1")),
+        keys
+    );
 
     // Different API key scope must not match another key's Codex session continuation.
-    let other_key = resolve_continuing_node_keys_for_family(
-        &engine,
-        true,
-        ModelFamily::Openai,
-        "key-beta",
-        "sess-cross-day-1",
-    );
+    let other_key = lookup("key-beta", "sess-cross-day-1", None);
     assert!(other_key.is_empty());
 }
 

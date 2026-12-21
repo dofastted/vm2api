@@ -2065,8 +2065,9 @@ fn codex_field<'a>(
     })
 }
 
-/// Codex child thread (`spawn_agent`, guardian, review): children share the root's
-/// `session-id` but carry their own thread ID plus a parent thread ID. Returns
+/// Codex Responses child thread (`spawn_agent`, guardian, review): children share the root's
+/// `session-id` but carry their own thread ID plus a parent thread ID. Callers must apply
+/// this only to OpenAI Responses requests (Claude agents use `resolve_claude_code_agent_id`). Returns
 /// `(root_session, thread)`; the root comes from `session-id` because guardian children
 /// send `prompt_cache_key = "guardian:<root>"`. Reads `client_metadata` too because WS
 /// turns lose the upgrade-scoped headers.
@@ -2166,27 +2167,6 @@ pub fn resolve_scheduler_session_identity_with_model(
             .map(CompactString::from)
     };
     if let Some(root) = explicit_root {
-        // Every Codex descendant shares the root `session-id`, so charge it to the root
-        // directly instead of its (possibly nested) parent thread.
-        if agent_id.is_none() {
-            if let Some((codex_root, thread)) =
-                resolve_codex_subthread_id(input.headers, eff, outer, &root)
-            {
-                return ResolvedSessionIdentity {
-                    session_id: derive_agent_session_id(&codex_root, &thread),
-                    legacy_session_id: None,
-                    audit_session_id,
-                    parent_session_id: Some(codex_root),
-                    session_id_source: Some(CompactString::const_new("subagent")),
-                    generated: false,
-                    is_ephemeral_probe,
-                    static_system_fingerprint: system_fp,
-                    tools_fingerprint: tools_fp,
-                    canonical_model,
-                    first_user_anchor,
-                };
-            }
-        }
         let explicit_parent = parent_for(&root);
         if let Some(aid) = agent_id {
             return ResolvedSessionIdentity {
