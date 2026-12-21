@@ -2231,6 +2231,8 @@ const VmTableRow = memo(function VmTableRow({
 
 export function VmTable({
   vms,
+  initialSort,
+  onSortChange,
   accounts,
   zoom = 100,
   showSlotCode = true,
@@ -2239,6 +2241,8 @@ export function VmTable({
   selection,
 }: {
   vms: Vm[]
+  initialSort?: { key: string; dir: 1 | -1 }
+  onSortChange?: (sort: { key: SortKey; dir: 1 | -1 } | undefined) => void
   accounts?: UsageAccountRow[]
   /** 列表放大，100–200。100 为原尺寸。 */
   zoom?: number
@@ -2252,7 +2256,11 @@ export function VmTable({
   const isMobile = useIsMobile()
   const actions = useVmActions()
   const now = useNow()
-  const [sort, setSort] = useState<{ key: SortKey; dir: 1 | -1 } | null>(null)
+  const [sort, setSort] = useState(() =>
+    initialSort && Object.hasOwn(SORT_VALUE, initialSort.key)
+      ? { key: initialSort.key as SortKey, dir: initialSort.dir }
+      : undefined
+  )
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set())
   const [grouped, setGrouped] = useBoolFlag('kin.vm.list-group', false)
   const [pinSec, setPinSec] = useBoolFlag('kin.vm.list-pin-sec', false)
@@ -2346,14 +2354,17 @@ export function VmTable({
     [grouped, rows, accounts, total]
   )
 
-  const onSort = (key: SortKey) =>
-    setSort((prev) =>
-      prev?.key === key
-        ? prev.dir === (ASC_FIRST.has(key) ? 1 : -1)
-          ? { key, dir: ASC_FIRST.has(key) ? -1 : 1 }
-          : null
-        : { key, dir: ASC_FIRST.has(key) ? 1 : -1 }
-    )
+  const onSort = (key: SortKey) => {
+    const first = ASC_FIRST.has(key) ? 1 : -1
+    const next: typeof sort =
+      sort?.key !== key
+        ? { key, dir: first }
+        : sort.dir === first
+          ? { key, dir: first === 1 ? -1 : 1 }
+          : undefined
+    setSort(next)
+    onSortChange?.(next)
+  }
 
   const measureFirstCol = () => {
     const raw = firstColHeaderRef.current?.getBoundingClientRect().width

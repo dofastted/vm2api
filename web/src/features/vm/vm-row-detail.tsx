@@ -46,6 +46,7 @@ import { vmHealthQueryOptions, type VmHealthRange } from './queries'
 import { riskFg } from './usage-meter'
 import {
   ClaudeQuotaObservations,
+  hideEmptyFiveHourCost,
   VmQuotaActions,
   WindowBar,
 } from './usage-windows'
@@ -249,11 +250,12 @@ function WindowsCard({
   theme?: VmPageTheme
 }) {
   const hasToken = Boolean(vm.has_token)
-  const windows = vmWindows(vm, now)
+  const stale = vm.gemini?.quota_status?.snapshot_state === 'stale'
+  const windows = stale ? [] : vmWindows(vm, now)
   const geminiUnprobeable =
     vm.gemini?.auth_method === 'oauth' && isGeminiQuotaUnprobeable(vm.gemini)
   const geminiGroups =
-    vm.gemini?.auth_method === 'oauth' && !geminiUnprobeable
+    vm.gemini?.auth_method === 'oauth' && !geminiUnprobeable && !stale
       ? (vm.gemini.account?.quota_groups ?? [])
       : []
   return (
@@ -455,6 +457,8 @@ function CostCard({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
       total: true,
     },
   ]
+  if (!acc.window_5h_requests && hideEmptyFiveHourCost(vm, ledger[0]))
+    rows.splice(1, 1)
   const perReq = week.req > 0 && week.cost > 0 ? week.cost / week.req : null
   return (
     <section className={CARD} aria-label='成本拆分'>
@@ -660,6 +664,41 @@ function RowDetailAccountStatus({ vm }: { vm: Vm }) {
 }
 
 /** 列表行展开区：请求健康 / 用量窗口 / 成本。 */
+function GeminiReauthAction({ vm }: { vm: Vm }) {
+  const actions = useVmActions()
+  const perms = useVmPerms(actions.perms)
+  const env = vm.gemini
+  if (
+    !perms.credential ||
+    !env ||
+    env.auth_method === 'api_key' ||
+    env.auth_state === 'disabled'
+  )
+    return null
+  if (
+    !env.oauth_imported &&
+    env.auth_state !== 'reauth_required' &&
+    env.auth_state !== 'unverified'
+  )
+    return null
+  return (
+    <Button
+      type='button'
+      variant='link'
+      size='sm'
+      className='h-6 px-0 text-xs'
+      onClick={(event) => actions.openReauth(vm, event.currentTarget)}
+    >
+      <KeyRound aria-hidden='true' />
+      {env.oauth_imported
+        ? '完成官方 Google 授权'
+        : env.auth_state === 'reauth_required'
+          ? '重新授权'
+          : '去授权'}
+    </Button>
+  )
+}
+
 export function VmRowDetail({
   vm,
   accounts,
@@ -691,6 +730,7 @@ export function VmRowDetail({
     >
       <div className='mb-2 flex flex-wrap items-center justify-between gap-2'>
         <RowDetailAccountStatus vm={vm} />
+        {vm.gemini && <GeminiReauthAction vm={vm} />}
         <Button
           type='button'
           variant='link'

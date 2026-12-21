@@ -5,7 +5,6 @@ import {
   buildRacks,
   codexWindowMode,
   rackTotals,
-  summaryWindows,
   vmWindows,
   zoneCounts,
 } from './vm-rack-model'
@@ -326,7 +325,7 @@ describe('Codex custom 24h window (#1744)', () => {
     const timing = windowTiming(rows[0], now)
     expect(timing.elapsedPct).toBeCloseTo(50, 5)
     expect(codexWindowMode(slot)).toBe('custom')
-    expect(summaryWindows(slot, now).map((w) => w.key)).toEqual(['24h'])
+    expect(vmWindows(slot, now).map((w) => w.key)).toEqual(['24h'])
   })
 })
 
@@ -366,8 +365,8 @@ describe('codexWindowMode & weekly-only Codex accounts', () => {
         windowMinutes: 10080,
       },
     ])
-    expect(summaryWindows(clean, now).map((w) => [w.key, w.label])).toEqual([
-      ['7d', '7 天已用'],
+    expect(vmWindows(clean, now).map((w) => [w.key, w.label])).toEqual([
+      ['7d', '7D'],
     ])
     expect(bladeState(clean)).toBe('live')
 
@@ -466,7 +465,7 @@ describe('codexWindowMode & weekly-only Codex accounts', () => {
       ['5h', 12],
       ['7d', 45],
     ])
-    expect(summaryWindows(team, now).map((w) => w.key)).toEqual(['5h', '7d'])
+    expect(vmWindows(team, now).map((w) => w.key)).toEqual(['5h', '7d'])
   })
 
   it('keeps both 5H and 7D placeholders for unprobed new accounts', () => {
@@ -489,10 +488,7 @@ describe('codexWindowMode & weekly-only Codex accounts', () => {
       ['5h', null],
       ['7d', null],
     ])
-    expect(summaryWindows(unprobed, now).map((w) => w.key)).toEqual([
-      '5h',
-      '7d',
-    ])
+    expect(vmWindows(unprobed, now).map((w) => w.key)).toEqual(['5h', '7d'])
     expect(bladeState(unprobed)).toBe('unprobed')
   })
 

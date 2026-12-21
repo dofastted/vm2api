@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { lazy, Suspense, useMemo, useState } from 'react'
 import {
   useMutation,
   useMutationState,
@@ -82,7 +82,6 @@ import {
   vmDeletePath,
   type VmDeleteResult,
 } from '@/features/vm/delete-vm'
-import { VmAccountTab } from '@/features/vm/detail-account-tab'
 import { VmOpsTab } from '@/features/vm/detail-ops-tab'
 import { VmOverviewTab } from '@/features/vm/detail-overview-tab'
 import { VmProxyTab } from '@/features/vm/detail-proxy-tab'
@@ -138,6 +137,10 @@ export function VmDetailPage() {
   return <VmDetailBody key={id} id={id} tab={tab} onTabChange={setTab} />
 }
 
+const VmAccountTab = lazy(() =>
+  import('./detail-account-tab').then((m) => ({ default: m.VmAccountTab }))
+)
+
 const SEED_TAB_POLL_MS = 4_000
 
 export function VmDetailBody({
@@ -150,6 +153,8 @@ export function VmDetailBody({
   onTabChange: (tab: string) => void
 }) {
   const navigate = useNavigate()
+  // 第一次进入账号页签后保持挂载，切换到桌面登录时保留授权链接和输入。
+  const [accountOpened, setAccountOpened] = useState(wantedTab === 'account')
   const [seedDebug, setSeedDebug] = useState(false)
   const qc = useQueryClient()
   const perms = useVmPerms()
@@ -567,7 +572,14 @@ export function VmDetailBody({
           saving={saveName.isPending}
           onSave={(name) => saveName.mutate(name)}
         />
-        <Tabs value={tab} onValueChange={onTabChange} className='min-w-0'>
+        <Tabs
+          value={tab}
+          onValueChange={(next) => {
+            if (next === 'account') setAccountOpened(true)
+            onTabChange(next)
+          }}
+          className='min-w-0'
+        >
           <TabsList className='w-full justify-start sm:w-fit'>
             <TabsTrigger value='overview'>概览</TabsTrigger>
             <TabsTrigger value='account'>账号</TabsTrigger>
@@ -600,31 +612,39 @@ export function VmDetailBody({
             costByModel={data.billing?.by_model}
             billing={data.billing}
           />
-          <VmAccountTab
-            id={id}
-            vm={vm}
-            acc={acc}
-            active={tab === 'account'}
-            credType={credType}
-            officialCc={officialCc}
-            tierKey={tierKey}
-            todayReadCache={todayReadCache}
-            todayWriteCache={todayWriteCache}
-            todayHit={todayHit}
-            today={today}
-            lifecycle={data.credential_lifecycle ?? vm.credential_lifecycle}
-            aggregate={data.credential_aggregate ?? vm.credential_aggregate}
-            history={data.credential_history ?? vm.credential_history}
-            canRefresh={canRefresh}
-            refreshBlocked={refreshBlocked}
-            busy={busy}
-            onNeedProxy={() => onTabChange('proxy')}
-            onAction={act}
-            onCredentialCommitted={async (_data, _target, what) => {
-              toast.success(what)
-              await refreshAll()
-            }}
-          />
+          {accountOpened && (
+            <Suspense
+              fallback={
+                tab === 'account' ? <p role='status'>正在加载账号…</p> : null
+              }
+            >
+              <VmAccountTab
+                id={id}
+                vm={vm}
+                acc={acc}
+                active={tab === 'account'}
+                credType={credType}
+                officialCc={officialCc}
+                tierKey={tierKey}
+                todayReadCache={todayReadCache}
+                todayWriteCache={todayWriteCache}
+                todayHit={todayHit}
+                today={today}
+                lifecycle={data.credential_lifecycle ?? vm.credential_lifecycle}
+                aggregate={data.credential_aggregate ?? vm.credential_aggregate}
+                history={data.credential_history ?? vm.credential_history}
+                canRefresh={canRefresh}
+                refreshBlocked={refreshBlocked}
+                busy={busy}
+                onNeedProxy={() => onTabChange('proxy')}
+                onAction={act}
+                onCredentialCommitted={async (_data, _target, what) => {
+                  toast.success(what)
+                  await refreshAll()
+                }}
+              />
+            </Suspense>
+          )}
           <VmProxyTab
             vm={vm}
             proxy={proxy}

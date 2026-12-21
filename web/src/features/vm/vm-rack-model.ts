@@ -91,20 +91,67 @@ function clampCodexPercent(value: unknown): number | null {
   return Math.max(0, Math.min(100, n))
 }
 
-function hasCustomCodexWindows(vm: Vm): boolean {
+function hasFiniteNumber(value: unknown): boolean {
+  if (value == null || value === '') return false
+  return Number.isFinite(Number(value))
+}
+
+function hasResetValue(value: unknown): boolean {
+  if (value == null) return false
+  if (typeof value === 'string') return value.trim().length > 0
+  if (typeof value === 'number') return Number.isFinite(value) && value > 0
+  return Boolean(value)
+}
+
+function hasCodexStandardWindowData(vm: Vm, key: '5h' | '7d'): boolean {
   const rows = vm.codex_usage?.windows
-  return Boolean(
-    isCodexVm(vm) &&
-    Array.isArray(rows) &&
-    rows.length > 0 &&
-    rows.some((w) => w?.id && w.id !== '5h' && w.id !== '7d')
+  const row = Array.isArray(rows) ? rows.find((w) => w?.id === key) : undefined
+  const ratio =
+    vm.codex_usage?.quota?.[`utilization_${key}`] ?? vm[`utilization_${key}`]
+  const reset =
+    row?.reset_at ??
+    vm.codex_usage?.quota?.[`reset_${key}`] ??
+    vm[`reset_${key}`]
+  return (
+    clampCodexPercent(row?.used_percent) != null ||
+    hasFiniteNumber(ratio) ||
+    hasResetValue(reset) ||
+    hasFiniteNumber(row?.reset_after_seconds)
   )
 }
 
-/** 5H → 7D → Fable；Codex 若含非 5h/7d 实际周期（如 24h）则按实际窗口展示；Gemini API Key 无订阅窗口。 */
+export type CodexWindowMode = 'custom' | 'weekly_only' | 'standard'
+
+/**
+ * 判定 Codex 槽位的窗口展示形态（各列表、详情、额度面板共用）：
+ * - `'custom'`：含非 5h/7d 的自定义周期（如 24h），按实际窗口展示；
+ * - `'weekly_only'`：仅探测到 7d 有数据、5h 无数据（如 pro/prolite 单周号），只展示 7d；
+ * - `'standard'`：双窗口（5h + 7d）、仅 5h 有数据，或 5h/7d 均未探测的新账号，保持 5h + 7d 两格。
+ */
+export function codexWindowMode(vm: Vm): CodexWindowMode {
+  if (!isCodexVm(vm)) return 'standard'
+  const rows = vm.codex_usage?.windows
+  if (
+    Array.isArray(rows) &&
+    rows.length > 0 &&
+    rows.some((w) => w?.id && w.id !== '5h' && w.id !== '7d')
+  ) {
+    return 'custom'
+  }
+  if (
+    hasCodexStandardWindowData(vm, '7d') &&
+    !hasCodexStandardWindowData(vm, '5h')
+  ) {
+    return 'weekly_only'
+  }
+  return 'standard'
+}
+
+/** 5H → 7D → Fable；Codex 若为自定义周期（如 24h）或仅探测到 7d 的单周号则只按实际窗口展示；Gemini API Key 无订阅窗口。 */
 export function vmWindows(vm: Vm, now = 0): WindowReadout[] {
   if (vm.gemini?.auth_method === 'api_key') return []
   const codex = isCodexVm(vm) ? vm.codex_usage : undefined
+  const mode = codexWindowMode(vm)
   const read = (w: WindowReadout): WindowReadout => {
     const reset = expiresAtToMs(w.reset)
     if (w.pct != null && reset > 0 && reset <= now) {
@@ -112,8 +159,10 @@ export function vmWindows(vm: Vm, now = 0): WindowReadout[] {
     }
     return w
   }
-  if (hasCustomCodexWindows(vm)) {
-    return (codex?.windows || []).map((w) => {
+  if (mode === 'custom') {
+    const rows = codex?.windows ?? []
+    const distinct = new Map(rows.map((row) => [row.id || row.label, row]))
+    return Array.from(distinct.values(), (w) => {
       const id = String(w.id || w.label || 'window')
       return read({
         key: id,
@@ -127,7 +176,9 @@ export function vmWindows(vm: Vm, now = 0): WindowReadout[] {
       })
     })
   }
-  const windows = (['5h', '7d'] as const).map((key) => {
+  const standardKeys: readonly ('5h' | '7d')[] =
+    mode === 'weekly_only' ? ['7d'] : ['5h', '7d']
+  const windows = standardKeys.map((key) => {
     const row = codex?.windows?.find((w) => w.id === key)
     const ratio =
       codex?.quota?.[`utilization_${key}`] ?? vm[`utilization_${key}`]
@@ -141,6 +192,7 @@ export function vmWindows(vm: Vm, now = 0): WindowReadout[] {
       note: null,
       reset:
         row?.reset_at ?? codex?.quota?.[`reset_${key}`] ?? vm[`reset_${key}`],
+      windowMinutes: row?.window_minutes ?? null,
     })
   })
   if (vm.gemini || codex) return windows

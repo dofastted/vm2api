@@ -49,6 +49,12 @@ const detailHarness = vi.hoisted(() => ({
     onClick?: () => void
     disabled?: boolean
   }>,
+  navigateSpy: vi.fn(),
+  menuItems: [] as Array<{
+    label: string
+    onSelect?: () => void
+    disabled?: boolean
+  }>,
   inputs: [] as Array<{
     ariaLabel?: string
     value?: unknown
@@ -231,13 +237,58 @@ vi.mock('@/components/ui/input', async (importOriginal) => {
   }
 })
 
+vi.mock('@/components/ui/dropdown-menu', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('@/components/ui/dropdown-menu')>()
+  const textOf = (node: unknown): string => {
+    if (typeof node === 'string' || typeof node === 'number')
+      return String(node)
+    if (Array.isArray(node)) return node.map(textOf).join('')
+    if (node && typeof node === 'object' && 'props' in node) {
+      return textOf(
+        (node as { props?: { children?: unknown } }).props?.children
+      )
+    }
+    return ''
+  }
+  return {
+    ...actual,
+    DropdownMenu: ({ children }: { children?: ReactNode }) => <>{children}</>,
+    DropdownMenuTrigger: ({ children }: { children?: ReactNode }) => (
+      <>{children}</>
+    ),
+    DropdownMenuContent: ({ children }: { children?: ReactNode }) => (
+      <div>{children}</div>
+    ),
+    DropdownMenuCheckboxItem: ({
+      children,
+      checked,
+    }: React.ComponentProps<typeof actual.DropdownMenuCheckboxItem>) => (
+      <div role='menuitemcheckbox' aria-checked={checked === true}>
+        {children}
+      </div>
+    ),
+    DropdownMenuItem: (
+      props: React.ComponentProps<typeof actual.DropdownMenuItem>
+    ) => {
+      detailHarness.menuItems.push({
+        label: textOf(props.children).trim(),
+        onSelect: props.onSelect as unknown as (() => void) | undefined,
+        disabled: props.disabled,
+      })
+      return <div role='menuitem'>{props.children}</div>
+    },
+    DropdownMenuSeparator: () => <hr />,
+  }
+})
+
 vi.mock('@/lib/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/api')>()
   return { ...actual, api: vi.fn() }
 })
 vi.mock('@tanstack/react-router', () => ({
   Link: ({ children }: { children?: ReactNode }) => <a>{children}</a>,
-  useNavigate: () => vi.fn(),
+  useNavigate: () => detailHarness.navigateSpy,
   useParams: () => ({ id: 'vm-01' }),
 }))
 vi.mock('@/features/vm/create-vm-dialog', () => ({
@@ -328,7 +379,7 @@ describe('VM today sort wording and query convergence', () => {
   })
 
   // 离开列表页再回来（槽位详情的「虚拟机列表」、浏览器后退），视图接着上次离开时的样子：
-  // 搜索词、状态、厂牌页签、供应商、页码、排序都从 sessionStorage 里存下的那份恢复。
+  // 搜索词、状态、平台、供应商、排序都从 sessionStorage 里存下的那份恢复。
   describe('VM list view restore', () => {
     const pad = (n: number) => String(n).padStart(2, '0')
     const ids = (from: number, to: number) =>
@@ -348,7 +399,7 @@ describe('VM today sort wording and query convergence', () => {
       kind: 'all',
       supplierFilter: 'all',
       page: 1,
-      sort: 'default',
+      sort: 'slot',
       dir: 'asc',
     }
     function renderSaved(saved: Record<string, unknown> | null) {
@@ -360,7 +411,12 @@ describe('VM today sort wording and query convergence', () => {
         sessionStorage: { getItem: (k: string) => store.get(k) ?? null },
       })
       vi.stubGlobal('localStorage', {
-        getItem: (k: string) => (k === 'kin_console_user' ? 'alice' : null),
+        getItem: (k: string) =>
+          k === 'kin_console_user'
+            ? 'alice'
+            : k === 'vm-list-view'
+              ? 'list'
+              : null,
       })
       detailHarness.inputs.length = 0
       const client = new QueryClient({
@@ -386,9 +442,8 @@ describe('VM today sort wording and query convergence', () => {
     it('starts from a blank view when nothing was saved', () => {
       const view = renderSaved(null)
       expect(view.search).toBe('')
-      expect(view.rows).toHaveLength(20)
-      expect(view.rows[0]).toBe('vm-01')
-      expect(view.rows).not.toContain('vm-03')
+      // 虚拟表格只预渲染首批行，编号升序下 Claude 在前。
+      expect(view.rows.slice(0, 3)).toEqual(ids(26, 28))
     })
 
     it('restores the view the user left with', () => {
@@ -405,19 +460,19 @@ describe('VM today sort wording and query convergence', () => {
       expect(renderSaved(savedWith({ kind: 'gpt' })).rows).toEqual([
         'vm-01',
         'vm-02',
-        ...ids(4, 21),
+        ...ids(4, 25),
+        'vm-03',
       ])
       expect(
         renderSaved(savedWith({ supplierFilter: 'vendor-b' })).rows
-      ).toEqual(['vm-10', 'vm-27'])
-      // 第 3 页：默认排序各厂牌独立编号、GPT 排在 Claude 前面，不可用的沉在最底下
-      const third = renderSaved(savedWith({ page: 3 }))
-      expect(third.rows).toEqual([...ids(42, 50), 'vm-03'])
-      expect(third.html).toContain('共 50 个 · 3 / 3')
-      // 「编号顺序」先比厂牌再比各家自己的编号，降序就是 GPT 从 vm-25 往回排
+      ).toEqual(['vm-27', 'vm-10'])
+      // 旧列表连续展示所有结果，先前的分页值不能截断列表。
+      expect(renderSaved(savedWith({ page: 3 })).rows).toEqual(
+        renderSaved(null).rows
+      )
       const newest = renderSaved(savedWith({ sort: 'slot', dir: 'desc' }))
       expect(newest.rows.slice(0, 3)).toEqual(['vm-25', 'vm-24', 'vm-23'])
-      expect(newest.html).toContain('降序')
+      expect(newest.html).toContain('当前降序，切到升序')
     })
 
     it('keeps the page usable when what was saved is no longer valid', () => {
@@ -428,7 +483,7 @@ describe('VM today sort wording and query convergence', () => {
         sort: 'no-such-sort',
       })
       expect(view.rows).toEqual(ids(40, 49))
-      expect(view.html).not.toContain('降序')
+      expect(view.html).toContain('当前升序，切到降序')
     })
   })
 

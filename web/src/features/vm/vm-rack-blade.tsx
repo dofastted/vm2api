@@ -402,7 +402,7 @@ function CalloutAction({
 }: {
   icon: ReactNode
   children: ReactNode
-  onClick: () => void
+  onClick: React.MouseEventHandler<HTMLButtonElement>
 }) {
   return (
     <button

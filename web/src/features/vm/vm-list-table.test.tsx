@@ -1163,7 +1163,7 @@ describe('Gemini VM page full UI alignment', () => {
       ['7d', 40],
     ])
     expect(gemini.seats_used).toBe(1)
-    expect(gemini.seats_max).toBe(1)
+    expect(gemini.seats_max).toBe(10)
 
     const renderNode = (node: ReactNode) =>
       renderToStaticMarkup(

@@ -32,6 +32,7 @@ import {
   geminiInferenceLabel,
   geminiInferenceErrorLabel,
   geminiModelAvailability,
+  isGeminiQuotaUnprobeable,
   geminiUnschedulableLabel,
   safeGoogleAppealUrl,
   safeGoogleValidationUrl,
@@ -568,8 +569,15 @@ function AntigravityUsage({ environment }: { environment: GeminiEnvironment }) {
     account?.state === 'error' ||
     account?.state === 'reauth_required' ||
     environment.quota_status?.snapshot_state === 'stale'
-  const groups = isOAuth ? (account?.quota_groups ?? []) : []
-  const modelAvailability = isOAuth
+  const unprobeable = isGeminiQuotaUnprobeable(environment)
+  const showQuota =
+    isOAuth &&
+    !unprobeable &&
+    environment.quota_status?.snapshot_state !== 'stale'
+  const groups = showQuota
+    ? (account?.quota_groups?.filter((group) => group.windows.length) ?? [])
+    : []
+  const modelAvailability = showQuota
     ? geminiModelAvailability(environment)
     : null
   const modelRows = modelAvailability?.models ?? []
@@ -584,7 +592,7 @@ function AntigravityUsage({ environment }: { environment: GeminiEnvironment }) {
             <p role='status' className='text-sm text-muted-foreground'>
               {account.state === 'error' || account.state === 'reauth_required'
                 ? ACCOUNT_LABELS[account.state]
-                : '额度快照已过期，显示上次成功的数据'}{' '}
+                : '额度快照已过期，待刷新'}{' '}
               · 数据时间 {localTime(account.data_at || account.checked_at)}
             </p>
           ) : null}
@@ -612,7 +620,9 @@ function AntigravityUsage({ environment }: { environment: GeminiEnvironment }) {
             </div>
           ) : (
             <p className='text-sm text-muted-foreground'>
-              共享额度窗口未提供。
+              {unprobeable
+                ? '当前计划不支持前置额度探测，额度可用性按实际请求上游返回判定。'
+                : '共享额度窗口未提供。'}
             </p>
           )}
           {modelRows.length ? (
@@ -674,7 +684,7 @@ function AntigravityUsage({ environment }: { environment: GeminiEnvironment }) {
   )
 }
 
-function GeminiBasicPrefs({
+export function GeminiBasicPrefs({
   environment,
   busy,
 }: {
@@ -689,11 +699,11 @@ function GeminiBasicPrefs({
   })
   const belongingPools = buildNodePoolsIndex(poolsQ.data).get(environment.id)
   const [name, setName] = useState(environment.name || '')
-  const [concurrency, setConcurrency] = useState(
-    environment.max_concurrency != null
-      ? String(environment.max_concurrency)
-      : ''
+  const effectiveConcurrency = environment.effective_max_concurrency
+  const savedConcurrency = String(
+    environment.max_concurrency ?? effectiveConcurrency ?? ''
   )
+  const [concurrency, setConcurrency] = useState(savedConcurrency)
   const [weight, setWeight] = useState(
     environment.weight != null ? String(environment.weight) : ''
   )
@@ -710,11 +720,7 @@ function GeminiBasicPrefs({
 
   useEffect(() => {
     setName(environment.name || '')
-    setConcurrency(
-      environment.max_concurrency != null
-        ? String(environment.max_concurrency)
-        : ''
-    )
+    setConcurrency(savedConcurrency)
     setWeight(environment.weight != null ? String(environment.weight) : '')
     setLevelMode(
       environment.schedule_level_mode === 'manual' ? 'manual' : 'auto'
@@ -729,27 +735,24 @@ function GeminiBasicPrefs({
   }, [
     environment.id,
     environment.name,
-    environment.max_concurrency,
+    savedConcurrency,
     environment.weight,
     environment.schedule_level,
     environment.schedule_level_mode,
   ])
 
-  const isApiKeyEnv = environment.auth_method === 'api_key'
   const save = useGeminiMutation({
     mutationFn: async () => {
       const payload: Record<string, unknown> = {
         name: name.trim(),
         schedule_level: levelMode === 'manual' ? level : null,
       }
-      if (isApiKeyEnv && concurrency.trim() !== '') {
+      if (concurrency !== savedConcurrency) {
         const parsed = Number(concurrency.trim())
         if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > 64) {
           throw new Error('同时请求数上限必须为 1 到 64 的整数')
         }
-        if (parsed !== environment.max_concurrency) {
-          payload.max_concurrency = parsed
-        }
+        payload.max_concurrency = parsed
       }
       if (weight.trim() === '') {
         if (environment.weight != null && environment.weight !== 10) {
@@ -811,9 +814,7 @@ function GeminiBasicPrefs({
           </div>
           <div className='space-y-1.5'>
             <Label htmlFor={`gemini-pref-conc-${environment.id}`}>
-              {isApiKeyEnv
-                ? '同时请求数上限（1–64）'
-                : '同时请求数上限（OAuth 固定）'}
+              同时请求数上限（1–64）
             </Label>
             <Input
               id={`gemini-pref-conc-${environment.id}`}
@@ -821,14 +822,15 @@ function GeminiBasicPrefs({
               min={1}
               max={64}
               step={1}
-              placeholder={isApiKeyEnv ? '默认（宿主配置）' : '1'}
-              value={isApiKeyEnv ? concurrency : '1'}
-              disabled={!isApiKeyEnv || busy || save.isPending}
+              placeholder={savedConcurrency ? '请输入 1–64' : '使用池默认值'}
+              value={concurrency}
+              disabled={busy || save.isPending}
               onChange={(e) => setConcurrency(e.target.value)}
             />
-            {!isApiKeyEnv ? (
+            {effectiveConcurrency != null &&
+            effectiveConcurrency !== environment.max_concurrency ? (
               <p className='text-[11px] text-muted-foreground'>
-                OAuth / Antigravity 单账号固定 1 在途隔离；多并发仅 API Key 生效
+                当前生效上限：{effectiveConcurrency}
               </p>
             ) : null}
           </div>
@@ -2593,7 +2595,8 @@ export function GeminiEnvironments({
             >
               {environment.oauth_imported
                 ? '完成官方 Google 授权'
-                : environment.auth_state === 'authorized'
+                : environment.auth_state === 'authorized' ||
+                    environment.auth_state === 'reauth_required'
                   ? '重新授权'
                   : 'Google 授权'}
             </Button>
@@ -2831,7 +2834,14 @@ export function GeminiEnvironments({
         <AntigravityUsage environment={environment} />
         <GeminiBasicPrefs environment={environment} busy={busy} />
         {perms.admin ? (
-          <GoogleAiPlanAccountCard envId={environment.id} />
+          <GoogleAiPlanAccountCard
+            envId={environment.id}
+            onRegularReauth={
+              environment.auth_method === 'oauth'
+                ? () => setReauthOpen(true)
+                : undefined
+            }
+          />
         ) : null}
         {environment.auth_method === 'oauth' &&
         environment.auth_state === 'authorized' ? (

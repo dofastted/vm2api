@@ -78,7 +78,7 @@ export default defineConfig({
             },
             {
               name: 'shared-vm-ui',
-              test: /[\\/]src[\\/](?:components[\\/]ui[\\/]progress\.tsx|features[\\/]pools[\\/]pool-badges\.tsx|features[\\/]vm[\\/]gemini-slot\.ts)$/,
+              test: /[\\/]src[\\/](?:components[\\/]ui[\\/]progress\.tsx|features[\\/]pools[\\/]pool-badges\.tsx|features[\\/]vm[\\/](?:gemini-slot|openai-degradation-state)\.ts)$/,
               includeDependenciesRecursively: false,
               priority: 5,
             },

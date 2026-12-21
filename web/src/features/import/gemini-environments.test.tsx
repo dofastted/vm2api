@@ -6,13 +6,16 @@ import {
   type useMutation as UseMutationFn,
 } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { expect, test, vi } from 'vitest'
+import { expect, onTestFinished, test, vi } from 'vitest'
 import * as apiModule from '@/lib/api'
 import { ApiError } from '@/lib/api'
 import { setSession } from '@/lib/session'
 import { proxiesQueryOptions } from '@/features/proxies/queries'
+import { GOOGLE_AI_PLAN_STATUS_KEY } from '@/features/settings/google-ai-plan-section'
 import { patchGeminiConfig } from '@/features/settings/queries'
+import { geminiSlot } from '@/features/vm/gemini-slot'
 import {
+  GeminiBasicPrefs,
   GeminiEnvironments,
   GeminiLogin,
   GeminiOperationError,
@@ -148,6 +151,7 @@ const routerSearch = vi.hoisted(() => ({
 }))
 
 vi.mock('@tanstack/react-router', () => ({
+  useNavigate: () => vi.fn(),
   Link: ({ children }: { children: string }) => <a>{children}</a>,
   useSearch: ({
     select,
@@ -1230,11 +1234,9 @@ test('OAuth concurrency can be raised from 1 and restored through account prefer
     max_concurrency: 1,
   } as GeminiEnvironment
   const api = vi.spyOn(apiModule, 'api').mockResolvedValue(environment)
-  geminiHarness.renderDialogs = true
   geminiHarness.hooks = { values: [], cursor: 0 }
   onTestFinished(() => {
     geminiHarness.hooks = null
-    geminiHarness.renderDialogs = false
     api.mockRestore()
     client.clear()
   })
@@ -1244,12 +1246,7 @@ test('OAuth concurrency can be raised from 1 and restored through account prefer
     geminiHarness.buttonClicks.length = 0
     renderToStaticMarkup(
       <QueryClientProvider client={client}>
-        <GeminiBasicPrefs
-          environment={environment}
-          busy={false}
-          onDirtyChange={vi.fn()}
-          onSaved={vi.fn()}
-        />
+        <GeminiBasicPrefs environment={environment} busy={false} />
       </QueryClientProvider>
     )
     return geminiHarness.inputs.find(
@@ -2251,7 +2248,7 @@ test('importGeminiProxyText handles cached panel/proxies payload with undefined 
   }
 })
 
-test('GeminiDetail exposes prominent regular reauth entry for reauth_required environments and bridges from unconfigured Google AI Plan card', () => {
+test('Gemini environment dialog exposes regular reauth and bridges from unconfigured Google AI Plan card', () => {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
@@ -2324,48 +2321,38 @@ test('GeminiDetail exposes prominent regular reauth entry for reauth_required en
     standalone_environments: [],
   })
 
-  // 1) Direct action='reauth' opens GeminiReauthPanel immediately on agy CLI OAuth mode
+  // Direct reauth opens GeminiReauthPanel immediately on agy CLI OAuth mode.
   const directHtml = renderToStaticMarkup(
     <QueryClientProvider client={client}>
-      <GeminiDetail id='gemini-reauth-1' action='reauth' />
+      <GeminiEnvironments environmentId='gemini-reauth-1' initialReauthOpen />
     </QueryClientProvider>
   )
-  expect(directHtml).toContain('data-gemini-reauth-banner=""')
   expect(directHtml).toContain('data-gemini-reauth-panel=""')
   expect(directHtml).toContain('data-gemini-cli-login=""')
   expect(directHtml).toContain('RT / JSON 登录')
   expect(directHtml).toContain('agy CLI 终端授权')
   expect(directHtml).not.toContain('>Google 授权<')
 
-  // 2) Normal detail entry (without ?action=reauth) still exposes prominent 重新授权 CTA and opens panel on click
+  // Normal entry exposes both the regular action and the Plan shortcut.
   geminiHarness.hooks = { values: [], cursor: 0 }
   const renderDetail = () => {
     geminiHarness.hooks!.cursor = 0
     geminiHarness.buttonClicks.length = 0
     return renderToStaticMarkup(
       <QueryClientProvider client={client}>
-        <GeminiDetail id='gemini-reauth-1' />
+        <GeminiEnvironments environmentId='gemini-reauth-1' />
       </QueryClientProvider>
     )
   }
   try {
     const initialHtml = renderDetail()
-    expect(initialHtml).toContain('data-gemini-reauth-banner=""')
+    expect(initialHtml).not.toContain('data-gemini-reauth-panel=""')
     const reauthButtons = geminiHarness.buttonClicks.filter(
       (b) => b.label === '重新授权'
     )
-    // Header primary CTA + Overview health card CTA + Account tab CTA
-    expect(reauthButtons.length).toBeGreaterThanOrEqual(3)
-
-    // Opening 编辑转发链路 shows unconfigured Google AI Plan warning + regular reauth shortcut
-    const planTrigger = geminiHarness.buttonClicks.find(
-      (b) => b.label === '编辑转发链路'
-    )
-    expect(planTrigger).toBeDefined()
-    planTrigger?.onClick?.()
-    const withPlanHtml = renderDetail()
-    expect(withPlanHtml).toContain('data-google-ai-plan-oauth-unconfigured=""')
-    expect(withPlanHtml).toContain(
+    expect(reauthButtons).toHaveLength(1)
+    expect(initialHtml).toContain('data-google-ai-plan-oauth-unconfigured=""')
+    expect(initialHtml).toContain(
       'Google AI Plan OAuth 未配置（仅用于独立 Google AI Plan 模式，不影响常规 Antigravity / craggemini 授权）'
     )
     const goRegularBtn = geminiHarness.buttonClicks.find(

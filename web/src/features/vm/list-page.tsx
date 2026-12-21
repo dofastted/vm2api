@@ -53,14 +53,12 @@ import { SlotIdentity } from '@/components/platform-chip'
 import { QueryGate } from '@/components/query-gate'
 import { SupplierFilterSelect } from '@/features/afo/supplier-filter'
 import {
+  buildSupplierFilterOptions,
   matchesSupplierFilter,
   type SupplierFilterValue,
 } from '@/features/afo/types'
 import { meQueryOptions } from '@/features/auth/queries'
-import {
-  GeminiStartupStatus,
-  type GeminiEnvironment,
-} from '@/features/import/gemini-environments'
+import type { GeminiEnvironment } from '@/features/import/gemini-environments'
 import {
   geminiInventoryOptions,
   geminiPayloadIssue,
@@ -127,24 +125,25 @@ import {
   type VmKindFilter,
   type VmSortKey,
 } from '@/features/vm/vm-table'
+import {
+  readListViewState,
+  trackListViewScroll,
+  type ListViewFilters,
+} from './list-view-state'
 import { resetNotice } from './reset-start-copy'
+import { VM_SORTS } from './vm-sort-options'
+
+const GeminiStartupStatus = lazy(() =>
+  import('@/features/import/gemini-environments').then((m) => ({
+    default: m.GeminiStartupStatus,
+  }))
+)
 
 const LazyCreateVmBody = lazy(() =>
   import('@/features/vm/create-vm-dialog').then((m) => ({
     default: m.CreateVmBody,
   }))
 )
-
-const SORT_CHIPS = [
-  ['slot', '编号顺序'],
-  ['status', '状态'],
-  ['name', '邮箱 / 名称'],
-  ['expiry', '订阅到期'],
-  ['remain', '5H 剩余'],
-  ['today', '今日花费 · 北京时间'],
-  ['total', '全周期总消耗'],
-  ['cache', '缓存命中'],
-] as const
 
 const SIZES: [RackSize, string, string][] = [
   ['s', '小', '小卡：一屏看全队'],
@@ -330,11 +329,55 @@ export function VmListPage() {
   })
   usePoolSeatStream()
   const qc = useQueryClient()
-  const [q, setQ] = useState('')
-  const [filter, setFilter] = useState<VmZoneFilter>('all')
-  const [kind, setKind] = useState<VmKindFilter>('all')
-  const [supplierFilter, setSupplierFilter] =
-    useState<SupplierFilterValue>('all')
+  const [savedView] = useState(readListViewState)
+  const [q, setQ] = useState(savedView?.q ?? '')
+  const [filter, setFilter] = useState<VmZoneFilter>(savedView?.filter ?? 'all')
+  const [kind, setKind] = useState<VmKindFilter>(savedView?.kind ?? 'all')
+  const [supplierFilter, setSupplierFilter] = useState<SupplierFilterValue>(
+    savedView?.supplierFilter ?? 'all'
+  )
+  const [tableSort, setTableSort] = useState(savedView?.tableSort)
+  const [sort, setSort] = useState<VmSortKey>(savedView?.sort ?? 'slot')
+  const [dir, setDir] = useState<'asc' | 'desc'>(savedView?.dir ?? 'asc')
+  // 卸载时整体写一次，而不是每改一项写一次；滚动位置由 trackListViewScroll 边滚边记。
+  const currentView: ListViewFilters = {
+    q,
+    filter,
+    kind,
+    supplierFilter,
+    page: 1,
+    sort,
+    dir,
+    tableSort,
+  }
+  const viewRef = useRef(currentView)
+  viewRef.current = currentView
+  useEffect(() => trackListViewScroll(() => viewRef.current), [])
+  // 回到本页时滚到离开前的位置。等列表拿到数据再滚（页面不够高会被夹掉），并且放到下一帧，
+  // 让过路由器「跳转后回到顶部」的那一次。Gemini 页签的槽来自另一份清单，要一起等。
+  const scrollRestored = useRef(false)
+  const vmsLoaded = vmsQ.data !== undefined && (!isAdmin || gemini.isFetched)
+  useEffect(() => {
+    const saved = savedView
+    if (!vmsLoaded || !saved || (saved.scrollY <= 0 && saved.page === 1)) return
+    const frame = requestAnimationFrame(() => {
+      if (scrollRestored.current) return
+      scrollRestored.current = true
+      // 分页版每页 20 行。首次返回连续列表时把页码换算为滚动距离，此后直接恢复像素位置。
+      const rowHeight =
+        saved.page > 1
+          ? document
+              .querySelector('[data-vm-table] [data-vm-row]')
+              ?.getBoundingClientRect().height
+          : 0
+      if (rowHeight) writePref(LS_VIEW, 'list')
+      window.scrollTo(
+        0,
+        saved.scrollY + (saved.page - 1) * 20 * (rowHeight ?? 0)
+      )
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [vmsLoaded, savedView])
   const [vmTheme, setVmThemeState] = useState<VmPageTheme>(() =>
     readVmPageTheme()
   )
@@ -350,7 +393,9 @@ export function VmListPage() {
     if (next === 'ops') setView('grid')
   }
   const [view, setViewState] = useState(() =>
-    readPref(LS_VIEW, ['grid', 'list'] as const, 'grid')
+    savedView && savedView.page > 1
+      ? 'list'
+      : readPref(LS_VIEW, ['grid', 'list'] as const, 'grid')
   )
   const [size, setSizeState] = useState(() =>
     readPref(LS_SIZE, ['s', 'm', 'l'] as const, 'l')
@@ -377,8 +422,6 @@ export function VmListPage() {
       // 写不进去只影响下次打开。
     }
   }
-  const [sort, setSort] = useState<VmSortKey>('slot')
-  const [dir, setDir] = useState<'asc' | 'desc'>('asc')
   const [resetTarget, setResetTarget] = useState<Vm | null>(null)
   const [resetMode, setResetMode] = useState<'keep' | 'traits'>('keep')
   const [resetInput, setResetInput] = useState('')
@@ -601,6 +644,21 @@ export function VmListPage() {
   const canBatch = canUseVmBatch(me.data?.role)
   const isAfoMode =
     me.data?.backend_mode === 'afo' || me.data?.afo_mode?.enabled === true
+  // 从存储里恢复出来的供应商筛选，对应的供应商可能已经不在了（那批槽都删了）。下拉对
+  // 不认识的值只会显示「全部供应商」，列表却是空的，所以直接退回「全部」。
+  useEffect(() => {
+    if (
+      !vmsLoaded ||
+      gemini.isError ||
+      supplierFilter === 'all' ||
+      supplierFilter === 'untagged'
+    )
+      return
+    const known = buildSupplierFilterOptions(slots).options.some(
+      (option) => option.id === supplierFilter
+    )
+    if (!known) setSupplierFilter('all')
+  }, [vmsLoaded, gemini.isError, supplierFilter, slots])
   const supplierScoped = useMemo(
     () => slots.filter((vm) => matchesSupplierFilter(vm, supplierFilter)),
     [slots, supplierFilter]
@@ -792,7 +850,9 @@ export function VmListPage() {
           </div>
         ) : kind === 'gemini' && geminiInventory ? (
           <div className='mb-3'>
-            <GeminiStartupStatus inventory={geminiInventory} />
+            <Suspense fallback={null}>
+              <GeminiStartupStatus inventory={geminiInventory} />
+            </Suspense>
           </div>
         ) : null}
         {isOpsTheme ? (
@@ -916,7 +976,7 @@ export function VmListPage() {
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent align='end'>
-                    {SORT_CHIPS.map(([key, label]) => (
+                    {VM_SORTS.map(([key, label]) => (
                       <SelectItem key={key} value={key}>
                         {label}
                       </SelectItem>
@@ -1105,6 +1165,8 @@ export function VmListPage() {
             ) : (
               <VmTable
                 vms={list}
+                initialSort={tableSort}
+                onSortChange={setTableSort}
                 zoom={zoom}
                 showSlotCode={showSlotCode}
                 theme={vmTheme}

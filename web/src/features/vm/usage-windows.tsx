@@ -29,7 +29,11 @@ import { ActiveUsageAction } from '@/features/vm/active-usage-action'
 import { ClaudeResetActions } from '@/features/vm/claude-reset-actions'
 import { OpenaiQuotaActions } from '@/features/vm/openai-quota-actions'
 import { riskFg, UsageMeter } from '@/features/vm/usage-meter'
-import { vmWindows, type WindowReadout } from '@/features/vm/vm-rack-model'
+import {
+  codexWindowMode,
+  vmWindows,
+  type WindowReadout,
+} from '@/features/vm/vm-rack-model'
 import type { WindowTiming } from '@/features/vm/window-timing'
 
 /**
@@ -322,6 +326,13 @@ export function VmUsageWindows({
 const LEDGER_GRID =
   'grid grid-cols-[2.25rem_minmax(max-content,1fr)_max-content] items-center gap-x-2 gap-y-1'
 
+export function hideEmptyFiveHourCost(
+  vm: Vm,
+  row: { cost: number; tokens: number }
+) {
+  return !row.cost && !row.tokens && codexWindowMode(vm) === 'weekly_only'
+}
+
 /**
  * 成本账：5H / 7D / 总计 × 费用 · token。整页每台槽位的费用与 token
  * 只在这里出现一次，官方价口径。
@@ -338,6 +349,7 @@ export function VmCostLedger({
   return (
     <div className={cn(LEDGER_GRID, 'min-w-0', className)}>
       {vmCostLedger(vm, accounts).map((r) => {
+        if (r.key === '5h' && hideEmptyFiveHourCost(vm, r)) return null
         const total = r.key === 'total'
         return (
           <div

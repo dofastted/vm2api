@@ -1,17 +1,12 @@
 import { storedUser } from '@/lib/session'
 import type { SupplierFilterValue } from '@/features/afo/types'
+import { ZONES, type VmZoneFilter } from './vm-rack-model'
 import { VM_SORTS } from './vm-sort-options'
-import {
-  VM_KINDS,
-  VM_STATES,
-  type VmKindFilter,
-  type VmSortKey,
-  type VmZoneFilter,
-} from './vm-table'
+import type { VmKindFilter, VmSortKey } from './vm-table'
 
 /**
  * 离开虚拟机列表页时的视图状态。同一个标签页里再回到本页——槽位详情的「虚拟机列表」、
- * 浏览器后退——筛选、搜索、页码、排序和滚动位置都还是离开时的样子。
+ * 浏览器后退——筛选、搜索、排序和滚动位置都还是离开时的样子。
  *
  * 放 sessionStorage：跟着标签页走，关掉即清。键名带当前登录用户，换人登录读不到上一个人
  * 搜过的内容。
@@ -24,6 +19,7 @@ export type ListViewFilters = {
   page: number
   sort: VmSortKey
   dir: 'asc' | 'desc'
+  tableSort?: { key: string; dir: 1 | -1 }
 }
 
 export type ListViewState = ListViewFilters & {
@@ -40,10 +36,9 @@ function listViewStateKey(user?: string | null): string {
 
 const ZONE_FILTERS: readonly string[] = [
   'all',
-  'available',
-  ...Object.keys(VM_STATES),
+  ...ZONES.map((zone) => zone.key),
 ]
-const KINDS: readonly string[] = ['all', ...Object.values(VM_KINDS)]
+const KINDS: readonly string[] = ['all', 'claude', 'gpt', 'gemini']
 const SORTS: readonly string[] = VM_SORTS.map(([key]) => key)
 
 const oneOf = <T extends string>(
@@ -64,6 +59,7 @@ export function parseListViewState(raw: string | null): ListViewState | null {
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
     return null
   const o = parsed as Record<string, unknown>
+  const column = o.tableSort as Partial<ListViewFilters['tableSort']> | null
   const text = (value: unknown) => (typeof value === 'string' ? value : null)
   const positive = (value: unknown, integer: boolean) =>
     typeof value === 'number' &&
@@ -76,8 +72,12 @@ export function parseListViewState(raw: string | null): ListViewState | null {
     kind: oneOf<VmKindFilter>(KINDS, o.kind) ?? 'all',
     supplierFilter: text(o.supplierFilter) ?? 'all',
     page: positive(o.page, true) ? (o.page as number) : 1,
-    sort: oneOf<VmSortKey>(SORTS, o.sort) ?? 'default',
+    sort: oneOf<VmSortKey>(SORTS, o.sort) ?? 'slot',
     dir: o.dir === 'desc' ? 'desc' : 'asc',
+    ...(typeof column?.key === 'string' &&
+    (column.dir === 1 || column.dir === -1)
+      ? { tableSort: { key: column.key, dir: column.dir } }
+      : {}),
     scrollY: positive(o.scrollY, false) ? (o.scrollY as number) : 0,
   }
 }

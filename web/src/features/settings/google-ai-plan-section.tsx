@@ -648,6 +648,12 @@ function GoogleAiPlanAccountCardBody({
   }
 
   const startOAuth = async () => {
+    if (oauthClientMissing) {
+      toast.info(
+        'Google AI Plan OAuth 未配置（仅用于独立 Google AI Plan 模式，不影响常规 Antigravity / CRAGGemini 授权）'
+      )
+      return
+    }
     setBusyAction('oauth_start')
     setTestResult(null)
     try {
@@ -701,6 +707,12 @@ function GoogleAiPlanAccountCardBody({
   }
 
   const refreshToken = async () => {
+    if (oauthClientMissing) {
+      toast.info(
+        'Google AI Plan OAuth 未配置，请先在「设置 → Gemini → 官方转发链路」配置 OAuth Client ID 与 Secret'
+      )
+      return
+    }
     setBusyAction('oauth_refresh')
     try {
       await api(

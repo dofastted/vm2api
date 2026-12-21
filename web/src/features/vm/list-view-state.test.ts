@@ -6,8 +6,8 @@ import {
   type ListViewFilters,
   type ListViewState,
 } from './list-view-state'
+import { ZONES } from './vm-rack-model'
 import { VM_SORTS } from './vm-sort-options'
-import { VM_KINDS, VM_STATES } from './vm-table'
 
 const KEY = 'kin.vm.list-view-state'
 const DEFAULTS: ListViewState = {
@@ -16,7 +16,7 @@ const DEFAULTS: ListViewState = {
   kind: 'all',
   supplierFilter: 'all',
   page: 1,
-  sort: 'default',
+  sort: 'slot',
   dir: 'asc',
   scrollY: 0,
 }
@@ -36,6 +36,8 @@ const parseOf = (value: unknown) => parseListViewState(JSON.stringify(value))
 describe('parseListViewState', () => {
   it('round-trips a saved view', () => {
     expect(parseOf(FULL)).toEqual(FULL)
+    const sorted = { ...FULL, tableSort: { key: 'health', dir: -1 } }
+    expect(parseOf(sorted)).toEqual(sorted)
   })
 
   it('returns null when there is nothing readable', () => {
@@ -65,10 +67,10 @@ describe('parseListViewState', () => {
   })
 
   it('keeps every zone, vendor tab and sort the list offers', () => {
-    for (const filter of ['all', 'available', ...Object.keys(VM_STATES)]) {
+    for (const filter of ['all', ...ZONES.map((zone) => zone.key)]) {
       expect(parseOf({ filter })).toEqual({ ...DEFAULTS, filter })
     }
-    for (const kind of ['all', ...Object.values(VM_KINDS)]) {
+    for (const kind of ['all', 'claude', 'gpt', 'gemini']) {
       expect(parseOf({ kind })).toEqual({ ...DEFAULTS, kind })
     }
     for (const [sort] of VM_SORTS) {

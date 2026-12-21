@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest'
 import {
   ClaudeQuotaObservations,
   VmQuotaActions,
+  VmCostLedger,
   VmUsageWindows,
 } from './usage-windows'
 
@@ -199,6 +200,19 @@ describe('Codex quota readings after a quota error', () => {
     expect(html).toContain('7D')
     expect(html).toContain('28%')
     expect(html).not.toContain('5H')
+    const weekly = {
+      id: 'weekly',
+      platform: 'openai',
+      utilization_7d: 0.28,
+    } as Vm
+    expect(renderToStaticMarkup(<VmCostLedger vm={weekly} />)).not.toContain(
+      '5H'
+    )
+    expect(
+      renderToStaticMarkup(
+        <VmCostLedger vm={{ ...weekly, window_5h_cost: 2 }} />
+      )
+    ).toContain('5H')
     expect(html).not.toContain('未探测')
     expect(html).not.toContain('>—<')
   })

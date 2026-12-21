@@ -20,10 +20,7 @@ import { PlatformChip } from '@/components/platform-chip'
 import { StatusMark } from '@/components/status-mark'
 import { SupplierTagDialog } from '@/features/afo/supplier-tag-dialog'
 import { meQueryOptions } from '@/features/auth/queries'
-import {
-  GeminiEnvironments,
-  type GeminiEnvironment,
-} from '@/features/import/gemini-environments'
+import type { GeminiEnvironment } from '@/features/import/gemini-environments'
 import {
   GEMINI_INVENTORY_KEY,
   enableGeminiEnvironment,
@@ -57,6 +54,12 @@ import { VmRecoveryDialog } from '@/features/vm/vm-recovery-dialog'
 import { VmTestDialog } from '@/features/vm/vm-test-dialog'
 
 // 统计弹窗带 recharts（约 100 KB gzip），只在点开时加载，不拖慢虚拟机列表和密钥页首屏。
+const GeminiEnvironments = lazy(() =>
+  import('@/features/import/gemini-environments').then((m) => ({
+    default: m.GeminiEnvironments,
+  }))
+)
+
 const VmStatsDialog = lazy(() =>
   import('@/features/vm/vm-stats-dialog').then((m) => ({
     default: m.VmStatsDialog,
@@ -115,6 +118,8 @@ export function VmActionsProvider({
   const [reclaimTarget, setReclaimTarget] = useState<Vm | null>(null)
   const [disableTarget, setDisableTarget] = useState<Vm | null>(null)
   const [recoverTarget, setRecoverTarget] = useState<Vm | null>(null)
+  const disableReturnRef = useRef<HTMLElement | null>(null)
+  const reauthReturnRef = useRef<HTMLElement | null>(null)
   const recoverReturnRef = useRef<HTMLElement | null>(null)
   const items = hasExternalSlots ? slots : list.data?.items
   const byId = (id: string | null) =>
@@ -329,10 +334,11 @@ export function VmActionsProvider({
           }
         : {}),
       openStats: (vm) => setStatsId(vm.id),
-      openReauth: (vm) =>
-        vm.gemini
-          ? setGeminiTarget({ vm, tab: 'account', reauthOpen: true })
-          : setReauthId(vm.id),
+      openReauth: (vm, trigger) => {
+        if (!vm.gemini) return setReauthId(vm.id)
+        reauthReturnRef.current = trigger ?? null
+        setGeminiTarget({ vm, tab: 'account', reauthOpen: true })
+      },
       openRecovery: (vm) => setRecoveryId(vm.id),
       refreshToken,
       probeGeminiUsage,
@@ -340,7 +346,7 @@ export function VmActionsProvider({
       ...(isAdmin ? { downloadGeminiJson } : {}),
       disableGemini: (vm, trigger) => {
         resetDisable()
-        dialogReturnRef.current = trigger ?? null
+        disableReturnRef.current = trigger ?? null
         setDisableTarget(vm)
       },
       enableGemini,
@@ -407,7 +413,16 @@ export function VmActionsProvider({
       {children}
       {isAdmin && geminiTarget && liveGeminiTarget ? (
         <Dialog open onOpenChange={(open) => !open && setGeminiTarget(null)}>
-          <DialogContent className='max-h-[85dvh] overflow-y-auto sm:max-w-2xl'>
+          <DialogContent
+            className='max-h-[85dvh] overflow-y-auto sm:max-w-2xl'
+            onCloseAutoFocus={(event) => {
+              const trigger = reauthReturnRef.current
+              reauthReturnRef.current = null
+              if (!trigger?.isConnected) return
+              event.preventDefault()
+              trigger.focus({ preventScroll: true })
+            }}
+          >
             <DialogHeader className='space-y-2'>
               <div className='flex flex-wrap items-center gap-2 pr-8'>
                 <PlatformChip kind='gemini' />
@@ -449,12 +464,14 @@ export function VmActionsProvider({
                 {liveGeminiTarget.id}
               </DialogDescription>
             </DialogHeader>
-            <GeminiEnvironments
-              key={`${liveGeminiTarget.id}:${geminiTarget.tab}:${geminiTarget.reauthOpen ? 'reauth' : 'view'}`}
-              environmentId={liveGeminiTarget.id}
-              initialTab={geminiTarget.tab}
-              initialReauthOpen={Boolean(geminiTarget.reauthOpen)}
-            />
+            <Suspense fallback={<p role='status'>正在加载 Gemini 环境…</p>}>
+              <GeminiEnvironments
+                key={`${liveGeminiTarget.id}:${geminiTarget.tab}:${geminiTarget.reauthOpen ? 'reauth' : 'view'}`}
+                environmentId={liveGeminiTarget.id}
+                initialTab={geminiTarget.tab}
+                initialReauthOpen={Boolean(geminiTarget.reauthOpen)}
+              />
+            </Suspense>
           </DialogContent>
         </Dialog>
       ) : null}
@@ -484,6 +501,33 @@ export function VmActionsProvider({
         vm={byId(recoveryId)}
         open={recoveryId != null}
         onOpenChange={(open) => !open && setRecoveryId(null)}
+      />
+      <ConfirmDialog
+        open={disableTarget != null}
+        onOpenChange={(open) => {
+          if (!open && !isDisabling()) setDisableTarget(null)
+        }}
+        title={`停用 Gemini 环境 ${disableTarget?.name || disableTarget?.id || ''}`}
+        desc={
+          <>
+            环境 {disableTarget?.id} 将退出调度，重新启用后才能接收新请求。
+            {disableTarget?.gemini?.auth_method === 'oauth' &&
+              disableTarget.gemini.crag_license?.scope === 'host' &&
+              '停用时将尝试释放宿主授权名额。若已释放，恢复推理需有效订阅并重新绑定名额。'}
+            {disableError && (
+              <span role='alert' className='block text-destructive'>
+                {disableError.message}
+              </span>
+            )}
+          </>
+        }
+        confirmText='停用环境'
+        destructive
+        isLoading={disablePending}
+        returnFocusRef={disableReturnRef}
+        handleConfirm={() => {
+          if (disableTarget && !isDisabling()) disableGemini(disableTarget)
+        }}
       />
       <ConfirmDialog
         open={recoverTarget != null}
