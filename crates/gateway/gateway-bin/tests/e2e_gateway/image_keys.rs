@@ -1120,8 +1120,11 @@ async fn panel_issue_and_call(
     let models = http
         .get(format!("http://{addr}/v1/models"))
         .bearer_auth(&token)
+        .header("connection", "upgrade")
         .send()
         .await
+        .unwrap()
+        .error_for_status()
         .unwrap()
         .json::<Value>()
         .await
@@ -1567,6 +1570,7 @@ async fn image_only_bridges_and_images_use_native_image_ops_and_confirmed_tcp_wr
         let result = http
             .post(format!("http://{addr}/v1/{path}"))
             .bearer_auth(IMAGE)
+            .header("connection", "keep-alive, Upgrade")
             .header("x-request-id", "client-reused")
             .json(&body)
             .send()
