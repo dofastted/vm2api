@@ -6,6 +6,16 @@ const fable51 = 'claude-fable-5-1'
 const legacyFable51 = 'claude-fable-5.1'
 
 describe('slot model allowlist compatibility', () => {
+  it('keeps 5.6 distinct from 5 while reusing saved dotted entries', () => {
+    for (const family of ['opus', 'sonnet']) {
+      const base = `claude-${family}-5`
+      const id = `${base}-6`
+      expect(matchesAllowedModel(base, id)).toBe(false)
+      expect(matchesAllowedModel(id, `${base}.6`)).toBe(true)
+      expect(toggleAllowedModel([`${base}.6`], id, true)).toEqual([id])
+    }
+  })
+
   it('checks the canonical model for a saved dotted id', () => {
     expect(matchesAllowedModel(fable51, legacyFable51)).toBe(true)
     expect(matchesAllowedModel(legacyFable51, fable51)).toBe(true)

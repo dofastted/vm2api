@@ -721,6 +721,8 @@ pub(super) fn is_opus_55_model_id(s: &str) -> bool {
 /// Match `model` against a slot's `allowed_models` allowlist
 /// (parity with `src/lib/pool/slot-model-gate.mjs:modelMatchesAllowlist`).
 pub(crate) fn model_matches_allowlist_entry(model: &str, allowed: &[CompactString]) -> bool {
+    use gateway_proto::is_claude_56_model_id;
+
     if allowed.is_empty() {
         return true;
     }
@@ -744,6 +746,9 @@ pub(crate) fn model_matches_allowlist_entry(model: &str, allowed: &[CompactStrin
             continue;
         }
         if is_opus_55_model_id(&a) != is_opus_55_model_id(&b) {
+            continue;
+        }
+        if is_claude_56_model_id(&a) != is_claude_56_model_id(&b) {
             continue;
         }
         if a.strip_prefix(b.as_str())

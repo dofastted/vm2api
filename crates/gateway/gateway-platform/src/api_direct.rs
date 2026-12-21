@@ -976,7 +976,22 @@ fn resolve_anthropic_direct_thinking_and_max_tokens(
         .max_tokens
         .unwrap_or(DEFAULT_ANTHROPIC_DIRECT_MAX_TOKENS)
         .max(1);
-    let mut thinking = match &draft.params().thinking {
+    // Resolve after endpoint model mapping, so aliases receive the target's thinking policy.
+    let mut mode = &draft.params().thinking;
+    let adaptive;
+    if gateway_proto::is_claude_56_model_id(&model_lower)
+        && !matches!(mode, ThinkingMode::Unspecified)
+    {
+        let display = match mode {
+            ThinkingMode::Adaptive { display }
+            | ThinkingMode::Enabled { display, .. }
+            | ThinkingMode::BetweenTools { display, .. } => display.clone(),
+            _ => None,
+        };
+        adaptive = ThinkingMode::Adaptive { display };
+        mode = &adaptive;
+    }
+    let mut thinking = match mode {
         ThinkingMode::Unspecified => None,
         ThinkingMode::Disabled => Some(json!({ "type": "disabled" })),
         ThinkingMode::Adaptive { display } => {

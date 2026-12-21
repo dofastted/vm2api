@@ -1239,9 +1239,14 @@ pub(super) fn cc_native_normalizes_between_tools_thinking_and_dotted_claude_mode
     // 1. `thinking: {"type": "between_tools"}` on `claude-sonnet-5-5` normalizes
     //    to CC native `adaptive` thinking so `clear_thinking_20251015` and strict CC/Anthropic
     //    wire parity both hold while preserving explicit `output_config.effort`.
-    for (effort, expected_effort) in [(Some("low"), "low"), (None, "medium")] {
+    for (model, effort, expected_effort) in [
+        ("claude-sonnet-5-5", Some("low"), "low"),
+        ("claude-sonnet-5-5", None, "medium"),
+        ("claude-sonnet-5-6", None, "medium"),
+        ("claude-opus-5.6", None, "medium"),
+    ] {
         let mut body = json!({
-            "model": "claude-sonnet-5-5",
+            "model": model,
             "max_tokens": 8192,
             "stream": true,
             "thinking": { "type": "between_tools" },

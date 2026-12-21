@@ -9,11 +9,13 @@ use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use compact_str::CompactString;
 use gateway_ir::WireProtocol;
+use gateway_proto::is_claude_56_model_id;
 use gateway_store::ApiKeyAuthRecord;
 use scheduler_proto::{NodeType, PoolBindingMode, PoolConfig};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::sync::Arc;
+use vm2_sched_helpers::dataplane::catalog::build_parity_entry;
 
 // ============================================================================
 // Models Catalog (`GET /v1/models`, `/models`, `/v1beta/models`, single-model)
@@ -186,6 +188,16 @@ fn default_claude_seed_models() -> Vec<Value> {
             &["low", "medium", "high", "xhigh"],
         ),
         (
+            "claude-sonnet-5-6",
+            "Sonnet 5.6",
+            "sonnet",
+            1000000,
+            128000,
+            true,
+            true,
+            &["low", "medium", "high", "xhigh"],
+        ),
+        (
             "claude-opus-5",
             "Opus 5",
             "opus",
@@ -198,6 +210,16 @@ fn default_claude_seed_models() -> Vec<Value> {
         (
             "claude-opus-5-5",
             "Opus 5.5",
+            "opus",
+            1000000,
+            128000,
+            true,
+            true,
+            &["low", "medium", "high", "xhigh"],
+        ),
+        (
+            "claude-opus-5-6",
+            "Opus 5.6",
             "opus",
             1000000,
             128000,
@@ -272,7 +294,7 @@ fn default_claude_seed_models() -> Vec<Value> {
                             "supported": thinking,
                             "types": {
                                 "adaptive": { "supported": effort },
-                                "enabled": { "supported": thinking },
+                                "enabled": { "supported": *thinking && !is_claude_56_model_id(id) },
                             }
                         },
                         "effort": {
@@ -495,6 +517,11 @@ fn models_from_policy_setting(
             item.as_object_mut()
                 .unwrap()
                 .insert("capabilities".to_owned(), caps.clone());
+        }
+        if source_name == "model-policy" && is_claude_56_model_id(eff_id) {
+            let mut meta = cfg_obj.clone();
+            meta.extend(item.as_object().unwrap().clone());
+            item = build_parity_entry(&meta);
         }
         rows.push((sort, item));
     }
@@ -1131,8 +1158,15 @@ pub async fn handle_models_route(
     let claude_models = claude_setting
         .ok()
         .flatten()
-        .map(|v| models_from_policy_setting(&v, "anthropic", "claude", "model-policy"))
-        .filter(|v| !v.is_empty())
+        .filter(|v| {
+            v.get("models")
+                .and_then(Value::as_object)
+                .is_some_and(|m| !m.is_empty())
+        })
+        .map(|mut v| {
+            vm2_catalog::claude::include_claude_56_models(&mut v);
+            models_from_policy_setting(&v, "anthropic", "claude", "model-policy")
+        })
         .unwrap_or_else(default_claude_seed_models);
     let gpt_doc = gpt_setting
         .ok()

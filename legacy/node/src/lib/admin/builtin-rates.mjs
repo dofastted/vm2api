@@ -3,7 +3,7 @@
  * Anthropic cache: 5m = 1.25× input, 1h = 2× input unless a published read/write differs.
  * OpenAI cache_5m = published cache_write (0 if none); cache_1h = cache_5m.
  */
-export const BUILTIN_SOURCE = 'builtin-2026-10-14'
+export const BUILTIN_SOURCE = 'builtin-2026-12-22'
 
 const WEB_SEARCH = 0.01
 const OPENAI_LONG = 272_000
@@ -69,6 +69,8 @@ const ANTHROPIC = {
   'claude-mythos-5': claude(10, 50, 1, 12.5, 20),
   'claude-mythos-5-1': claude(10, 50, 0.25, 12.5, 20),
   'claude-mythos-5-2': claude(8, 40, 0.2, 10, 16),
+  // Opus 5.6 Fast is Google Cloud only. These rates apply across channels.
+  'claude-opus-5-6': claude(4, 20, 0.2, 5, 8),
   'claude-opus-5-5': claude(4, 20, 0.2, 5, 8, {
     modes: { fast: tokenPrice(8, 40, 0.4, 10, 16) },
   }),
@@ -84,6 +86,7 @@ const ANTHROPIC = {
   'claude-opus-4-1': claude(15, 75, 1.5, 18.75, 30),
   'claude-opus-4': claude(15, 75, 1.5, 18.75, 30),
   'claude-3-opus': claude(15, 75, 1.5, 18.75, 30),
+  'claude-sonnet-5-6': claude(2, 10, 0.1, 2.5, 4),
   'claude-sonnet-5-5': claude(2, 10, 0.1, 2.5, 4),
   'claude-sonnet-5': claude(2, 10, 0.2, 2.5, 4),
   'claude-sonnet-4-6': claude(3, 15, 0.3, 3.75, 6),
@@ -365,6 +368,8 @@ export const BUILTIN_ALIASES = {
   'claude-mythos-5.2': 'claude-mythos-5-2',
   'claude-opus-5.5': 'claude-opus-5-5',
   'claude-sonnet-5.5': 'claude-sonnet-5-5',
+  'claude-opus-5.6': 'claude-opus-5-6',
+  'claude-sonnet-5.6': 'claude-sonnet-5-6',
   'claude-haiku-5.5': 'claude-haiku-5-5',
   'claude-haiku-3-5': 'claude-3-5-haiku',
   'gpt-3.5-turbo-0125': 'gpt-3.5-turbo',

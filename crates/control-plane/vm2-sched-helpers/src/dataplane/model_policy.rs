@@ -122,7 +122,10 @@ pub fn heuristic_capabilities(model_id: &str) -> Value {
     if m.contains("claude-sonnet-4-5") || m.contains("claude-opus-4-5") {
         return sonnet45();
     }
-    if opus_sonnet_55(&m) || m.contains("claude-fable-5") || m.contains("claude-mythos-5") {
+    if adaptive_only_opus_sonnet(&m)
+        || m.contains("claude-fable-5")
+        || m.contains("claude-mythos-5")
+    {
         return cap(
             1_000_000,
             true,
@@ -176,13 +179,13 @@ fn sonnet45() -> Value {
     )
 }
 
-/// `/claude-(?:opus|sonnet)-5(?:-5|\.5)(?![0-9])/`.
-fn opus_sonnet_55(m: &str) -> bool {
+/// `/claude-(?:opus|sonnet)-5[-.][56](?![0-9])/`.
+fn adaptive_only_opus_sonnet(m: &str) -> bool {
     for fam in ["claude-opus-5", "claude-sonnet-5"] {
         let mut from = 0;
         while let Some(pos) = m[from..].find(fam) {
             let rest = &m[from + pos + fam.len()..];
-            for suf in ["-5", ".5"] {
+            for suf in ["-5", ".5", "-6", ".6"] {
                 if let Some(after) = rest.strip_prefix(suf) {
                     if !after.starts_with(|c: char| c.is_ascii_digit()) {
                         return true;
