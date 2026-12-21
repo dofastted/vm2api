@@ -28,7 +28,7 @@ use gateway_ir::WireProtocol;
 use gateway_store::{ApiKeyAuthRecord, VmRuntimeRecord};
 use gateway_upstream::{
     CODEX_CAP_VIDEO_FILES, CODEX_CAP_VIDEO_MCP, CodexFileLookupResult, CodexFileOwnership,
-    CodexKernelFeatureError, CodexVideoFile, LeaseGuard,
+    CodexKernelFeatureError, CodexVideoFile, LeaseGuard, body_is_account_binding_changed,
 };
 use scheduler_proto::{ErrorClass, FailureReport, ModelFamily, NodeKey, ReleaseOutcome};
 use serde_json::{Value, json};
@@ -287,7 +287,6 @@ async fn handle_inner(
             model: &model,
             body: &body,
             owner: file.as_ref().map(|(_, owner, _)| owner),
-            account_id: file.as_ref().map(|(_, _, video)| &video.account_id),
             session,
         },
         deadline,
@@ -306,10 +305,10 @@ async fn handle_inner(
                 node_key: done.vm.node_key.clone(),
                 node_id: done.vm.vm_id.clone(),
                 account_ref: codex_account_ref(&done.vm).into(),
+                account_id: done.vm.account_id.clone(),
                 env_generation: done.env_generation,
-                binding_generation: None,
+                binding_generation: Some(done.binding_generation),
                 video: Some(CodexVideoFile {
-                    account_id: done.vm.account_id.clone(),
                     model: model.into(),
                     download_hash: None,
                 }),
@@ -381,7 +380,6 @@ struct Operation<'a> {
     body: &'a Value,
     /// Set for operations on an existing file, which only its own account can serve.
     owner: Option<&'a CodexFileOwnership>,
-    account_id: Option<&'a Option<CompactString>>,
     session: Option<CompactString>,
 }
 
@@ -389,6 +387,7 @@ struct Done {
     body: bytes::Bytes,
     vm: VmRuntimeRecord,
     env_generation: u64,
+    binding_generation: u64,
 }
 
 async fn dispatch(
@@ -472,18 +471,16 @@ async fn dispatch(
                 node_key: node.node_key.clone(),
                 ..Default::default()
             });
-        if operation
-            .owner
-            .is_some_and(|owner| owner.node_key != node.node_key)
-            || operation.account_id.is_some_and(|id| *id != vm.account_id)
-        {
-            guard.release_ok(None, None, None);
+        if operation.owner.is_some_and(|owner| {
+            owner.node_key != node.node_key || owner.account_id != vm.account_id
+        }) {
+            guard.release_aborted(Some("video_file_unavailable".into()));
             return Err(unavailable());
         }
         let env_generation = resolve_codex_env_generation(dp, &vm).await;
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
         let call = async {
-            let mut resp = dp
+            let (mut resp, binding) = dp
                 .failover
                 .codex_client()
                 .dispatch_video_op(
@@ -492,6 +489,7 @@ async fn dispatch(
                     operation.op,
                     operation.capability,
                     env_generation,
+                    operation.owner.and_then(|owner| owner.binding_generation),
                     &format!("{req_id}-a{attempt}"),
                     operation.body,
                     first_byte.min(left),
@@ -507,34 +505,50 @@ async fn dispatch(
                         e.to_string(),
                     ))
                 })?;
-            Ok::<_, CodexKernelFeatureError>((resp.status, resp.headers, raw))
-        };
-        let failure = |status: u16, error_class| FailureReport {
-            http_status: status,
-            error_class,
-            ..FailureReport::default()
+            Ok::<_, CodexKernelFeatureError>((resp.status, resp.headers, raw, binding))
         };
         match tokio::time::timeout_at(deadline, call).await {
-            Ok(Ok((status, _, body))) if status.is_success() => {
+            // A reply that fills the limit was cut off there.
+            Ok(Ok((status, _, body, _)))
+                if status.is_success() && body.len() >= MAX_RESPONSE_BYTES =>
+            {
+                guard.release_aborted(Some("video_reply_too_large".into()));
+                return Err(bad_reply());
+            }
+            Ok(Ok((status, _, body, binding_generation))) if status.is_success() => {
                 guard.commit();
                 guard.release_ok(None, None, None);
                 return Ok(Done {
                     body,
                     vm,
                     env_generation,
+                    binding_generation,
                 });
             }
-            Ok(Ok((status, up_headers, _))) => {
+            Ok(Ok((status, up_headers, body, _))) => {
+                // The slot was re-bound to another login, which does not hold this file.
+                if operation.owner.is_some()
+                    && status == StatusCode::CONFLICT
+                    && body_is_account_binding_changed(&body)
+                {
+                    guard.release_aborted(Some("video_file_unavailable".into()));
+                    return Err(unavailable());
+                }
                 // Many accounts simply lack video access. Only a rejected login says something
-                // about the account itself; anything else must not cool it down for text turns.
+                // about the account itself; anything else must neither cool it down for text
+                // turns nor count as a success that clears its recorded failures.
                 if status == StatusCode::UNAUTHORIZED {
                     guard.release_failure(
                         ReleaseOutcome::Error,
-                        failure(401, ErrorClass::AuthError),
+                        FailureReport {
+                            http_status: 401,
+                            error_class: ErrorClass::AuthError,
+                            ..FailureReport::default()
+                        },
                         None,
                     );
                 } else {
-                    guard.release_ok(None, None, None);
+                    guard.release_aborted(Some("video_request_failed".into()));
                 }
                 last = Some(upstream_rejection(status, &up_headers));
                 if !matches!(status.as_u16(), 401 | 402 | 403 | 429 | 500..=599) {
@@ -545,15 +559,11 @@ async fn dispatch(
                 err @ (CodexKernelFeatureError::UnsupportedCapability { .. }
                 | CodexKernelFeatureError::InvalidRequest(_)),
             )) => {
-                guard.release_ok(None, None, None);
+                guard.release_aborted(Some("video_unsupported".into()));
                 return Err(map_codex_feature_error(err));
             }
             Ok(Err(err)) => {
-                guard.release_failure(
-                    ReleaseOutcome::Error,
-                    failure(503, ErrorClass::Transport),
-                    None,
-                );
+                guard.release_aborted(Some("video_transport_failed".into()));
                 last = Some(map_codex_feature_error(err));
             }
             Err(_) => {

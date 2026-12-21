@@ -1435,8 +1435,8 @@ impl FailoverRunner {
         inbound_body_json: &Value,
         inbound_proto: WireProtocol,
         model_family: ModelFamily,
-    ) -> Result<Option<NodeKey>, UnifiedExecutionOutcome> {
-        let mut file_pinned_node_key: Option<NodeKey> = None;
+    ) -> Result<Option<crate::codex_uds::CodexFileOwnership>, UnifiedExecutionOutcome> {
+        let mut pinned: Option<crate::codex_uds::CodexFileOwnership> = None;
         for fid in crate::codex_uds::extract_referenced_file_ids(inbound_body_json) {
             let Ok(found) = self
                 .codex_file_registry()
@@ -1456,6 +1456,7 @@ impl FailoverRunner {
                 )));
             };
             match found {
+                // Files uploaded elsewhere are unknown here, and an expired record looks the same.
                 crate::codex_uds::CodexFileLookupResult::NotTracked => {}
                 crate::codex_uds::CodexFileLookupResult::ForbiddenOwner => {
                     let err = CanonicalStreamError {
@@ -1473,8 +1474,11 @@ impl FailoverRunner {
                     )));
                 }
                 crate::codex_uds::CodexFileLookupResult::Owned(rec) => {
-                    if let Some(ref existing) = file_pinned_node_key {
-                        if *existing != rec.node_key {
+                    if let Some(ref existing) = pinned {
+                        if existing.node_key != rec.node_key
+                            || existing.account_id != rec.account_id
+                            || existing.binding_generation != rec.binding_generation
+                        {
                             let err = CanonicalStreamError {
                                 code: CompactString::const_new("conflicting_file_accounts"),
                                 message: "Referenced file_ids belong to different Codex accounts and cannot be combined in one request".to_owned(),
@@ -1488,13 +1492,13 @@ impl FailoverRunner {
                             )));
                         }
                     } else {
-                        file_pinned_node_key = Some(rec.node_key);
+                        pinned = Some(rec);
                     }
                 }
             }
         }
         Ok(if model_family == ModelFamily::Openai {
-            file_pinned_node_key
+            pinned
         } else {
             None
         })
@@ -1783,7 +1787,7 @@ impl FailoverRunner {
             .cloned()
             .unwrap_or_else(|| CompactString::from(uuid::Uuid::new_v4().to_string()));
 
-        let active_file_pin = self
+        let codex_file_owner = self
             .resolve_codex_file_pin(ctx, inbound_body_json, inbound_proto, model_family)
             .await?;
 
@@ -1795,9 +1799,9 @@ impl FailoverRunner {
         let codex_response_owner = previous_metadata.and_then(|meta| meta.codex_owner.as_ref());
         if let Some(owner) = codex_response_owner {
             if model_family != ModelFamily::Openai
-                || active_file_pin
+                || codex_file_owner
                     .as_ref()
-                    .is_some_and(|key| key != owner.node_key)
+                    .is_some_and(|file| file.node_key != owner.node_key)
                 || pinned_node_key
                     .as_ref()
                     .is_some_and(|key| key != owner.node_key)
@@ -1805,8 +1809,10 @@ impl FailoverRunner {
                 return Err(super::previous_response_not_found(inbound_proto));
             }
         }
-        let codex_slot_pin =
-            active_file_pin.or_else(|| codex_response_owner.map(|owner| owner.node_key.clone()));
+        let codex_slot_pin = codex_file_owner
+            .as_ref()
+            .map(|file| file.node_key.clone())
+            .or_else(|| codex_response_owner.map(|owner| owner.node_key.clone()));
         let effective_node_cap = if pinned_node_key.is_some() || codex_slot_pin.is_some() {
             1
         } else {
@@ -1970,6 +1976,7 @@ impl FailoverRunner {
             materialize_images_cfg,
             session_id,
             codex_slot_pin,
+            codex_file_owner,
             pinned_node_key,
             effective_node_cap,
             max_attempts,
@@ -2081,6 +2088,7 @@ pub(super) struct UnifiedLoopPolicy<'a> {
     pub(super) materialize_images_cfg: bool,
     pub(super) session_id: CompactString,
     pub(super) codex_slot_pin: Option<NodeKey>,
+    pub(super) codex_file_owner: Option<crate::codex_uds::CodexFileOwnership>,
     pub(super) pinned_node_key: Option<NodeKey>,
     pub(super) effective_node_cap: usize,
     pub(super) max_attempts: usize,

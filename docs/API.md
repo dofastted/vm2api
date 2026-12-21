@@ -79,9 +79,11 @@ OpenAI 模型页的 Fast 开关只对已同步、已启用且目录明确声明 
 - **鉴权与载荷**：先校验 API Key、分组权限（`openai`/`all`）、额度/RPM 与并发，再读取请求体。支持 `multipart/form-data`（`file` 必填，可选 `purpose`/`use_case`）、`application/json`（`file_name` + `content_base64`；自动剥离入站伪造的 `account`/`env_generation`/`binding_generation`）及原始二进制（需携带 `x-kin-file-name`，可选 `x-kin-use-case`）。
 - **租户隔离与同账号钉选**：上传成功后登记 `file_id -> (api_key_id, node_key/account_ref)`。后续 `/v1/responses`、`/v1/chat/completions` 或 Responses WebSocket 携带 `input_audio`/`input_image`/`input_file`/`file` 的 `file_id`（含 `sediment://` 前缀）命中登记表时：
   - 若发起方 `api_key_id` 与上传方不一致，调度前直接返回 `403 file_access_denied`（零上游请求）；
-  - 若为同一 Key，调度自动将候选范围收窄回原上传 Codex 账号（不绕过池、租户或模型策略），保证 OpenAI `file_id` 回到上传时的同一账号；同一请求混用分属不同账号的已登记 `file_id` 返回 `400 conflicting_file_accounts`。
+  - 若为同一 Key，调度自动将候选范围收窄回原上传 Codex 账号（不绕过池、租户或模型策略），保证 OpenAI `file_id` 回到上传时的同一账号；同一请求混用分属不同账号的已登记 `file_id` 返回 `400 conflicting_file_accounts`；
+  - 登记同时记录上游账号与内核的 `binding_generation`。槽位换绑其他账号后，再引用旧文件返回 `404 file_unavailable`，不会发给新账号；同一账号刷新登录不受影响；
+  - 未登记的 `file_id`（含登记已过期）网关无法判断归属，按普通请求调度，由上游决定是否可用。
 
-- **归属登记的存放与生命周期**：配置了状态 Redis（`REDIS_STATE_URL`，未单独配置时用 `REDIS_URL`）时，登记写入 Redis，网关重启和多实例共享；未配置 Redis 时退回进程内有界表。有效期 24 小时，上传者每次命中都重新计时，到期自动删除，不写 PostgreSQL。Redis 已配置但不可用时返回 `503 file_registry_unavailable`，不猜测归属。登记过期后需要重新上传。
+- **归属登记的存放与生命周期**：配置了状态 Redis（`REDIS_STATE_URL`，未单独配置时用 `REDIS_URL`）时，登记写入 Redis，网关重启和多实例共享；未配置 Redis 时退回进程内有界表。有效期 24 小时，上传者每次命中都重新计时，到期自动删除，不写 PostgreSQL。Redis 已配置但不可用时返回 `503 file_registry_unavailable`，不猜测归属。登记过期后不再固定账号，需要重新上传。
 
 ### Codex 视频直传与理解 `/v1/openai/backend-api/*`
 
@@ -94,9 +96,9 @@ OpenAI 模型页的 Fast 开关只对已同步、已启用且目录明确声明 
 | 3 | `POST /v1/openai/backend-api/files/:file_id/uploaded` | 返回 `status`（`retry` 时稍后再确认）和 `download_url` |
 | 4 | `POST /v1/openai/backend-api/ps/mcp` | JSON-RPC：`initialize`、`tools/list`、`tools/call`，另在本地应答 `ping` 与 `notifications/initialized` |
 
-- **工具**：仅开放 `video_understanding.get_metadata`（`path.file_id` + `path.download_url`）与 `video_understanding.video_view`（`source_ref: "sediment://<file_id>"`）。请求正文上限 128 KiB，工具结果上限 64 MiB。
-- **归属**：创建时登记 API Key、槽位和上游账号，确认成功后再记下 `download_url` 的 SHA-256。确认和调用只允许原 Key，并固定回原账号；文件不存在、已过期、属于其他 Key、尚未确认或 `download_url` 不符时，一律返回 `404 video_file_unavailable`，不发往上游。存放与有效期同上。
-- **账号权限**：不少账号没有视频权限。创建阶段会换账号重试；上游的 402/403/429/5xx 不计入账号健康，不影响同账号的文本请求。上游拒绝返回 `video_request_failed`，不透出上游正文。
+- **工具**：仅开放 `video_understanding.get_metadata`（`path.file_id` + `path.download_url`）与 `video_understanding.video_view`（`source_ref: "sediment://<file_id>"`）。请求正文上限 128 KiB，工具结果上限取决于内核：0.5.25 起为 64 MiB，0.5.23 / 0.5.24 为 8 MiB；超限返回 502，不返回截断内容。
+- **归属**：创建时登记 API Key、槽位、上游账号和内核的 `binding_generation`，确认成功后再记下 `download_url` 的 SHA-256。确认和调用只允许原 Key，并固定回原账号；文件不存在、已过期、属于其他 Key、槽位已换绑其他账号、尚未确认或 `download_url` 不符时，一律返回 `404 video_file_unavailable`，不发往上游。存放与有效期同上。
+- **账号权限**：不少账号没有视频权限。创建阶段会换账号重试；除上游 401 按账号登录失效处理外，视频失败对账号健康没有影响：不冷却账号，也不清除已有的失败记录。上游拒绝返回 `video_request_failed`，保留状态码（上游 401 转为 502，避免误认为是调用方的 Key 失效），不透出上游正文。
 - 暂不写用量日志，也不计费。
 
 ### Codex Realtime 语音 `/v1/realtime/*`

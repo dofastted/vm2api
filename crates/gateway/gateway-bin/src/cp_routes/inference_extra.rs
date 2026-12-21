@@ -2177,6 +2177,7 @@ async fn handle_codex_files_upload_inner(
                                     node_key: node.node_key.clone(),
                                     node_id: vm.vm_id.clone(),
                                     account_ref: CompactString::from(acct_ref.as_str()),
+                                    account_id: vm.account_id.clone(),
                                     env_generation: outcome.env_generation,
                                     binding_generation: outcome.binding_generation,
                                     video: None,

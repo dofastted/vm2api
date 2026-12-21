@@ -542,7 +542,7 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
     }
 
     struct TwoVmFleet {
-        vms: Vec<Arc<VmRuntimeRecord>>,
+        vms: std::sync::Mutex<Vec<Arc<VmRuntimeRecord>>>,
         routing: Arc<RoutingSnapshot>,
     }
     impl FleetSnapshotStore for TwoVmFleet {
@@ -550,10 +550,11 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
             Arc::clone(&self.routing)
         }
         fn get_vm(&self, vm_id: &str) -> Option<Arc<VmRuntimeRecord>> {
-            self.vms.iter().find(|v| v.vm_id.as_str() == vm_id).cloned()
+            let vms = self.vms.lock().unwrap();
+            vms.iter().find(|v| v.vm_id.as_str() == vm_id).cloned()
         }
         fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>> {
-            self.vms.clone()
+            self.vms.lock().unwrap().clone()
         }
         fn get_api_endpoint(&self, _id: &str) -> Option<Arc<ApiEndpointRecord>> {
             None
@@ -599,6 +600,9 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
 
     let uds_listener = UnixListener::bind(&shared_sock).unwrap();
     let srv_vo = Arc::clone(&video_ops);
+    // Added to every account's `binding_generation`: a changed value is another login.
+    let rebound = Arc::new(AtomicUsize::new(0));
+    let srv_rebound = Arc::clone(&rebound);
     let srv_caps = Arc::clone(&advertise_caps);
     let srv_410 = Arc::clone(&sideband_return_410);
     let srv_fu = Arc::clone(&file_upload_hits);
@@ -617,6 +621,7 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
 
         while let Ok((stream, _)) = uds_listener.accept().await {
             let vo = Arc::clone(&srv_vo);
+            let rebound = Arc::clone(&srv_rebound);
             let caps = Arc::clone(&srv_caps);
             let r410 = Arc::clone(&srv_410);
             let fu = Arc::clone(&srv_fu);
@@ -630,6 +635,7 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
             tokio::spawn(async move {
                 let svc = service_fn(move |mut req: http::Request<Incoming>| {
                     let vo = Arc::clone(&vo);
+                    let rebound = rebound.load(Ordering::SeqCst);
                     let caps = Arc::clone(&caps);
                     let r410 = Arc::clone(&r410);
                     let fu = Arc::clone(&fu);
@@ -672,8 +678,8 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
                         if req.method() == http::Method::GET && path == "/internal/v1/accounts" {
                             let body = json!({
                                 "accounts": [
-                                    {"ref": "vm-codex-a", "env_generation": 2, "binding_generation": 101},
-                                    {"ref": "vm-codex-b", "env_generation": 3, "binding_generation": 202}
+                                    {"ref": "vm-codex-a", "env_generation": 2, "binding_generation": 101 + rebound},
+                                    {"ref": "vm-codex-b", "env_generation": 3, "binding_generation": 202 + rebound}
                                 ]
                             })
                             .to_string();
@@ -688,11 +694,29 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
                             .and_then(|rest| rest.split_once("/ops/video_"))
                         {
                             let raw = req.into_body().collect().await.unwrap().to_bytes();
-                            let body =
-                                serde_json::from_slice::<Value>(&raw).unwrap()["body"].take();
+                            let mut envelope = serde_json::from_slice::<Value>(&raw).unwrap();
+                            let body = envelope["body"].take();
+                            let current = rebound + if account == "vm-codex-a" { 101 } else { 202 };
+                            if envelope["binding_generation"] != current {
+                                return Ok(http::Response::builder()
+                                    .status(StatusCode::CONFLICT)
+                                    .header("x-kin-upstream-sent", "0")
+                                    .body(http_body_util::Full::new(Bytes::from_static(
+                                        br#"{"error":{"code":"account_binding_changed"}}"#,
+                                    )))
+                                    .unwrap());
+                            }
+                            let denied = body["file_name"]
+                                .as_str()
+                                .and_then(|name| name.strip_prefix("denied-"))
+                                .and_then(|status| status.parse().ok());
                             let (status, reply) = match op {
-                                "create" if body["file_name"] == "denied.mp4" => {
-                                    (403, json!({"error": {"code": "video_request_failed"}}))
+                                "create" if denied.is_some() => (
+                                    denied.unwrap(),
+                                    json!({"error": {"code": "video_request_failed"}}),
+                                ),
+                                "mcp" if body["id"] == "huge" => {
+                                    (200, json!({"result": "x".repeat(65 * 1024 * 1024)}))
                                 }
                                 "create" => (
                                     200,
@@ -886,10 +910,11 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
         proxy_ready: true,
         ..Default::default()
     });
-    let fleet: Arc<dyn FleetSnapshotStore> = Arc::new(TwoVmFleet {
-        vms: vec![vm_a, vm_b],
+    let slots = Arc::new(TwoVmFleet {
+        vms: std::sync::Mutex::new(vec![vm_a, vm_b]),
         routing: Arc::new(RoutingSnapshot::default()),
     });
+    let fleet: Arc<dyn FleetSnapshotStore> = slots.clone();
 
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
     engine.set_dataplane_owned_node_types(&DataplanePlatforms::all().owned_node_types());
@@ -1279,7 +1304,7 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
     let (a, b) = ("sk-tenant-a", "sk-tenant-b");
     let uploaded = "files/file_video_1/uploaded";
 
-    let (st, denied) = video(a, "files", create("denied.mp4")).await;
+    let (st, denied) = video(a, "files", create("denied-403")).await;
     assert_eq!(st, 403, "{denied}");
     assert_eq!(
         video_ops.lock().unwrap().len(),
@@ -1319,7 +1344,7 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
     ] {
         assert_eq!(video(key, "ps/mcp", body).await.0, 404);
     }
-    let (st, viewed) = video(a, "ps/mcp", view).await;
+    let (st, viewed) = video(a, "ps/mcp", view.clone()).await;
     assert_eq!((st, &viewed["id"]), (200, &json!("v")), "{viewed}");
     let (st, meta) = video(a, "ps/mcp", metadata("https://blob.invalid/get")).await;
     assert_eq!((st, &meta["id"]), (200, &json!(7)), "{meta}");
@@ -1343,6 +1368,110 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
             json!({"file_id": "file_video_1", "confirm": {"extension": true}})
         );
     }
+    let huge = json!({"jsonrpc": "2.0", "id": "huge", "method": "tools/list"});
+    let (st, cut) = video(a, "ps/mcp", huge).await;
+    assert_eq!(
+        (st, &cut["error"]["code"]),
+        (502, &json!("upstream_invalid_body")),
+        "an oversized reply must not pass as truncated JSON"
+    );
+
+    // C3) A slot re-bound to another login no longer holds the files, whether the kernel or the
+    //     fleet snapshot notices first. Nothing may be sent for the new account.
+    let reference = |file: &str| {
+        let app = app.clone();
+        let body = json!({"model": "gpt-5.4", "stream": false, "input": [
+            {"role": "user", "content": [{"type": "input_file", "file_id": file}]}]});
+        async move {
+            let (status, _, body) = resp_json_and_status(
+                app.oneshot(
+                    Request::post("/v1/responses")
+                        .header("x-api-key", "sk-tenant-a")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+            )
+            .await;
+            (status.as_u16(), body)
+        }
+    };
+    let swap_logins = |suffix: &str| {
+        for vm in slots.vms.lock().unwrap().iter_mut() {
+            let mut next = (**vm).clone();
+            let slot = next.vm_id.trim_start_matches("vm-").to_owned();
+            next.account_id = Some(format!("acct-{slot}{suffix}").into());
+            *vm = Arc::new(next);
+        }
+    };
+    let before = (
+        video_ops.lock().unwrap().len(),
+        responses_accounts.lock().unwrap().len(),
+    );
+    for kernel_first in [true, false] {
+        if kernel_first {
+            rebound.store(1, Ordering::SeqCst);
+        } else {
+            swap_logins("-new");
+        }
+        for (path, body) in [(uploaded, json!({})), ("ps/mcp", view.clone())] {
+            let (st, body) = video(a, path, body).await;
+            assert_eq!(st, 404, "kernel_first={kernel_first}: {body}");
+            assert_eq!(body["error"]["code"], "video_file_unavailable");
+        }
+        for file in ["file_audio_1", "file_video_1"] {
+            let (st, body) = reference(file).await;
+            assert_eq!(st, 404, "kernel_first={kernel_first} {file}: {body}");
+            assert_eq!(body["error"]["code"], "file_unavailable");
+        }
+        rebound.store(0, Ordering::SeqCst);
+        swap_logins("");
+    }
+    assert_eq!(
+        before,
+        (
+            video_ops.lock().unwrap().len(),
+            responses_accounts.lock().unwrap().len()
+        ),
+        "a re-bound slot must not receive the old login's files"
+    );
+    assert_eq!(video(a, "ps/mcp", view).await.0, 200);
+    assert_eq!(reference("file_audio_1").await.0, 200);
+
+    // C4) Failed video requests must not count as successes: earlier text failures stay recorded.
+    let slot_keys = ["codex_vm:vm-codex-a", "codex_vm:vm-codex-b"];
+    for key in slot_keys {
+        let acquire = serde_json::from_value(json!({
+            "request_id": key, "session_id": key, "origin_pool_id": "__virtual_codex__",
+            "model": "gpt-5.4-failing", "model_family": "openai",
+            "api_key_scope": {"allowed_pool_ids": ["__virtual_codex__"], "allowed_node_keys": [key]},
+        }))
+        .unwrap();
+        let lease = engine.acquire(acquire).await.unwrap();
+        assert_eq!(lease.selected_node.node_key, key);
+        engine.release(scheduler_proto::ReleaseRequest {
+            lease_id: lease.lease_id,
+            outcome: scheduler_proto::ReleaseOutcome::Error,
+            http_status: Some(504),
+            error_class: Some(scheduler_proto::ErrorClass::Timeout),
+            ..Default::default()
+        });
+    }
+    let failures = || slot_keys.map(|key| engine.node_health_snapshot(key).3);
+    assert_eq!(failures(), [1, 1]);
+    for status in [400, 402, 403, 429, 500] {
+        let (st, body) = video(a, "files", create(&format!("denied-{status}"))).await;
+        assert_eq!(st, status, "{body}");
+        assert_eq!(failures(), [1, 1], "after upstream {status}");
+    }
+    advertise_caps.store(false, Ordering::SeqCst);
+    codex_client.invalidate_capability_cache();
+    assert_eq!(video(a, "files", create("clip.mp4")).await.0, 501);
+    assert_eq!(failures(), [1, 1], "after a kernel without video support");
+    advertise_caps.store(true, Ordering::SeqCst);
+    codex_client.invalidate_capability_cache();
     apply_cfg(4, 1, 100);
 
     // D) Security Premise 2: Realtime call create + plain GET 426 + cross-tenant sideband/hangup

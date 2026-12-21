@@ -328,7 +328,11 @@ pub struct CodexFileOwnership {
     pub node_key: NodeKey,
     pub node_id: CompactString,
     pub account_ref: CompactString,
+    /// Upstream ChatGPT account, so a slot re-bound to another login cannot reuse the file.
+    pub account_id: Option<CompactString>,
     pub env_generation: u64,
+    /// Kernel login binding at upload time. Unlike `env_generation` it only changes when the
+    /// slot switches accounts, and the kernel sees that before the fleet snapshot does.
     pub binding_generation: Option<u64>,
     /// Present only for files created through the direct video upload route.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -338,8 +342,6 @@ pub struct CodexFileOwnership {
 /// Video upload state. The signed URLs and the video itself are never stored.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CodexVideoFile {
-    /// Upstream ChatGPT account, so a slot re-bound to another login cannot reuse the file.
-    pub account_id: Option<CompactString>,
     pub model: CompactString,
     /// SHA-256 of the confirmed `download_url`; `None` until the upload is confirmed.
     pub download_hash: Option<String>,
@@ -1016,6 +1018,11 @@ fn body_is_account_generation_mismatch(body: &[u8]) -> bool {
     body_has_account_error(body, &["account_generation_mismatch"])
 }
 
+/// The slot now holds another login than the pinned `binding_generation`.
+pub fn body_is_account_binding_changed(body: &[u8]) -> bool {
+    body_has_account_error(body, &["account_binding_changed"])
+}
+
 fn body_is_shared_account_unregistered(body: &[u8]) -> bool {
     body_has_account_error(body, &["account_not_found", "account_unknown"])
 }
@@ -1026,6 +1033,21 @@ fn stale_response_owner() -> GatewayError {
         code: "previous_response_not_found".into(),
         message: "Cannot resume the previous response on this slot.".into(),
     }
+}
+
+fn stale_file_owner() -> GatewayError {
+    GatewayError::Blocked {
+        http_status: 404,
+        code: "file_unavailable".into(),
+        message: "A referenced file is no longer available on its account; upload it again.".into(),
+    }
+}
+
+fn shared_account_unregistered(account_ref: &str) -> GatewayError {
+    GatewayError::from(UpstreamStreamError::new(
+        UpstreamTransportKind::Connect,
+        format!("shared codex kernel account '{account_ref}' not registered yet (pre-send)"),
+    ))
 }
 
 fn json_headers() -> HeaderMap {
@@ -1544,6 +1566,7 @@ impl CodexUdsClient {
             vm,
             &mut envelope.clone(),
             None,
+            None,
             use_packed,
             first_byte_timeout,
             stream_idle_timeout,
@@ -1584,6 +1607,28 @@ impl CodexUdsClient {
             || !same_account
         {
             return Err(stale_response_owner());
+        }
+        Ok(())
+    }
+
+    /// A file only exists on the account that received it, so its slot must still hold that login.
+    fn verify_file_owner(
+        &self,
+        vm: &VmRuntimeRecord,
+        file: Option<&CodexFileOwnership>,
+        account: Option<&CodexKernelAccount>,
+    ) -> Result<(), GatewayError> {
+        let Some(file) = file else { return Ok(()) };
+        let active = self
+            .fleet_store
+            .get_vm(&vm.vm_id)
+            .ok_or_else(stale_file_owner)?;
+        if active.node_key != file.node_key
+            || active.account_id != file.account_id
+            || (file.account_id.is_none() && file.binding_generation.is_none())
+            || account.is_some_and(|a| a.binding_generation != file.binding_generation)
+        {
+            return Err(stale_file_owner());
         }
         Ok(())
     }
@@ -1644,6 +1689,7 @@ impl CodexUdsClient {
         vm: &VmRuntimeRecord,
         prepared_envelope: &mut CodexKernelEnvelope,
         owner: Option<&CodexResponseOwner>,
+        file: Option<&CodexFileOwnership>,
         use_packed: bool,
         first_byte_timeout: Duration,
         stream_idle_timeout: Duration,
@@ -1666,6 +1712,7 @@ impl CodexUdsClient {
         // `CancelToken` propagation.
         if let Some(mock_base) = self.resolve_http_mock_url(vm) {
             self.verify_response_owner(vm, owner, None)?;
+            self.verify_file_owner(vm, file, None)?;
             if vm.dataplane.eq_ignore_ascii_case("http_mock")
                 && prepared_envelope
                     .options
@@ -1720,10 +1767,12 @@ impl CodexUdsClient {
                 binding_generation,
             })
         };
-        if shared && (owner.is_some() || prepared_envelope.account.is_none()) {
-            prepared_envelope.account = match lookup_account(owner.is_some()).await {
+        let pinned = owner.is_some() || file.is_some();
+        if shared && (pinned || prepared_envelope.account.is_none()) {
+            prepared_envelope.account = match lookup_account(pinned).await {
                 Some(account) => Some(account),
                 None if owner.is_some() => return Err(stale_response_owner()),
+                None if file.is_some() => return Err(shared_account_unregistered(&account_ref)),
                 None => Some(CodexKernelAccount {
                     account_ref: account_ref.clone(),
                     env_generation: 1,
@@ -1738,11 +1787,21 @@ impl CodexUdsClient {
             let payload = serde_json::to_vec(prepared_envelope)
                 .map_err(|e| GatewayError::Upstream(format!("serialize codex envelope: {e}")))?;
             self.verify_response_owner(vm, owner, prepared_envelope.account.as_ref())?;
-            let dedicated = owner.filter(|_| !shared);
-            let credential = if let Some(owner) = dedicated {
-                let credential = self.dedicated_credential_workspace(vm).await?;
-                if credential.is_some() && credential != owner.account_id {
-                    return Err(stale_response_owner());
+            self.verify_file_owner(vm, file, prepared_envelope.account.as_ref())?;
+            let dedicated = if shared {
+                None
+            } else {
+                owner
+                    .map(|owner| (&owner.account_id, stale_response_owner as fn() -> _))
+                    .or(file.map(|file| (&file.account_id, stale_file_owner as fn() -> _)))
+            };
+            let credential = if let Some((account_id, stale)) = dedicated {
+                let credential = self
+                    .dedicated_credential_workspace(vm)
+                    .await
+                    .map_err(|_| stale())?;
+                if credential.is_some() && credential != *account_id {
+                    return Err(stale());
                 }
                 credential
             } else {
@@ -1750,16 +1809,30 @@ impl CodexUdsClient {
             };
             let remote_workspace = dedicated
                 .filter(|_| credential.is_none())
-                .and_then(|owner| owner.account_id.as_deref());
-            let connection = self
+                .and_then(|(account_id, _)| account_id.as_deref());
+            let connection = match self
                 .checkout_or_dial_vm(vm, &target.socket_path, remote_workspace)
-                .await?;
-            if dedicated.is_some() && self.dedicated_credential_workspace(vm).await? != credential {
-                return Err(stale_response_owner());
+                .await
+            {
+                // The dialer only blocks when the slot no longer holds the pinned workspace.
+                Err(GatewayError::Blocked { .. }) if owner.is_none() && file.is_some() => {
+                    return Err(stale_file_owner());
+                }
+                other => other?,
+            };
+            if let Some((_, stale)) = dedicated
+                && self
+                    .dedicated_credential_workspace(vm)
+                    .await
+                    .map_err(|_| stale())?
+                    != credential
+            {
+                return Err(stale());
             }
             // A gate handshake or pooled sender checkout can outlive the slot binding.
             // Keep the original target/token and leave no await before send_request.
             self.verify_response_owner(vm, owner, prepared_envelope.account.as_ref())?;
+            self.verify_file_owner(vm, file, prepared_envelope.account.as_ref())?;
             let mut resp = self
                 .send_uds_request_on_connection(
                     connection,
@@ -1793,6 +1866,12 @@ impl CodexUdsClient {
                 )
             {
                 return Err(stale_response_owner());
+            }
+            if file.is_some()
+                && resp.status == StatusCode::CONFLICT
+                && body_is_account_binding_changed(&err_bytes)
+            {
+                return Err(stale_file_owner());
             }
             let mismatch = resp.status == StatusCode::CONFLICT
                 && body_is_account_generation_mismatch(&err_bytes);
@@ -1832,10 +1911,7 @@ impl CodexUdsClient {
         if owner.is_some() {
             return Err(stale_response_owner());
         }
-        Err(GatewayError::from(UpstreamStreamError::new(
-            UpstreamTransportKind::Connect,
-            format!("shared codex kernel account '{account_ref}' not registered yet (pre-send)"),
-        )))
+        Err(shared_account_unregistered(&account_ref))
     }
 
     /// Dispatch a Codex shared account operation (`POST /internal/v1/accounts/<ref>/ops/<op>`,
@@ -1848,6 +1924,37 @@ impl CodexUdsClient {
         account_ref: &str,
         op: &str,
         env_generation: u64,
+        request_id: Option<&str>,
+        body: Option<&serde_json::Value>,
+        headers: &BTreeMap<String, String>,
+        first_byte_timeout: Duration,
+        stream_idle_timeout: Duration,
+    ) -> Result<CodexUpstreamResponse, GatewayError> {
+        self.dispatch_bound_account_op(
+            vm,
+            account_ref,
+            op,
+            env_generation,
+            None,
+            request_id,
+            body,
+            headers,
+            first_byte_timeout,
+            stream_idle_timeout,
+        )
+        .await
+    }
+
+    /// `binding_generation` survives the `env_generation` retries below, so the kernel refuses
+    /// the operation once the slot holds another login.
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_bound_account_op(
+        &self,
+        vm: &VmRuntimeRecord,
+        account_ref: &str,
+        op: &str,
+        env_generation: u64,
+        binding_generation: Option<u64>,
         request_id: Option<&str>,
         body: Option<&serde_json::Value>,
         headers: &BTreeMap<String, String>,
@@ -1883,6 +1990,12 @@ impl CodexUdsClient {
             "env_generation".to_owned(),
             serde_json::Value::from(effective_gen.max(1)),
         );
+        if let Some(binding) = binding_generation {
+            env_obj.insert(
+                "binding_generation".to_owned(),
+                serde_json::Value::from(binding),
+            );
+        }
         if let Some(rid) = request_id.map(str::trim).filter(|s| !s.is_empty()) {
             env_obj.insert(
                 "request_id".to_owned(),
@@ -2226,6 +2339,8 @@ impl CodexUdsClient {
     }
 
     /// [`Self::dispatch_account_op`] for the video operations, which older kernels lack.
+    /// Runs on the login `binding_generation` names, or on the slot's current one, and returns
+    /// the binding it used.
     #[allow(clippy::too_many_arguments)]
     pub async fn dispatch_video_op(
         &self,
@@ -2234,27 +2349,52 @@ impl CodexUdsClient {
         op: &str,
         capability: &'static str,
         env_generation: u64,
+        binding_generation: Option<u64>,
         request_id: &str,
         body: &serde_json::Value,
         first_byte_timeout: Duration,
         stream_idle_timeout: Duration,
-    ) -> Result<CodexUpstreamResponse, CodexKernelFeatureError> {
+    ) -> Result<(CodexUpstreamResponse, u64), CodexKernelFeatureError> {
         let target = self.resolve_codex_target(vm);
         self.ensure_capability(vm, &target, capability, first_byte_timeout)
             .await?;
-        Ok(self
-            .dispatch_account_op(
+        // Dedicated kernels have neither account operations nor binding generations.
+        if !target.is_shared {
+            return Err(CodexKernelFeatureError::UnsupportedCapability {
+                capability,
+                detail: "video operations require the shared kernel".to_owned(),
+            });
+        }
+        let binding = match binding_generation {
+            Some(binding) => binding,
+            None => self
+                .resolve_shared_account_generations(
+                    &target.socket_path,
+                    target.token.as_deref(),
+                    account_ref,
+                    true,
+                )
+                .await
+                .and_then(|(_, binding)| binding)
+                .ok_or_else(|| CodexKernelFeatureError::KernelUnavailable {
+                    detail: "the kernel did not report the account binding".to_owned(),
+                })?,
+        };
+        let resp = self
+            .dispatch_bound_account_op(
                 vm,
                 account_ref,
                 op,
                 env_generation,
+                Some(binding),
                 Some(request_id),
                 Some(body),
                 &BTreeMap::new(),
                 first_byte_timeout,
                 stream_idle_timeout,
             )
-            .await?)
+            .await?;
+        Ok((resp, binding))
     }
 
     /// Forward a Codex 3-stage file upload to `POST /internal/v1/codex/files` (ABI 1) or
