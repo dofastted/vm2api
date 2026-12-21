@@ -432,7 +432,6 @@ pub(crate) fn valid_image_scope(req: &AcquireRequest) -> bool {
         && scope.allowed_models.contains(&req.model)
         && scope.pool_binding_mode == PoolBindingMode::StrictPool
         && !req.origin_pool_id.is_empty()
-        && !req.origin_pool_id.starts_with("__virtual_")
         && scope.default_pool_id.as_ref() == Some(&req.origin_pool_id)
         && scope.allowed_pool_ids.as_slice() == std::slice::from_ref(&req.origin_pool_id)
         && !scope.allowed_node_keys.is_empty()
@@ -4242,6 +4241,93 @@ mod api_endpoint_protocol_tests {
             1,
             "manual recovery must restore regular scheduling"
         );
+    }
+
+    /// An `all_resources` image key routes through the built-in virtual pools. A degraded,
+    /// weight-1 Codex account there must stay eligible for the image key and nobody else.
+    #[test]
+    fn image_key_admits_degraded_weight_one_member_of_builtin_virtual_pool() {
+        let now = 1_770_000_000_000u64;
+        let node = BackendNodeConfig {
+            node_key: CompactString::const_new("codex_vm:vm-virtual"),
+            node_type: NodeType::CodexVm,
+            node_id: CompactString::const_new("vm-virtual"),
+            provider: Provider::Openai,
+            protocol: Some(CompactString::const_new("openai_responses")),
+            owner_id: None,
+            plan_tier: Some(CompactString::const_new("plus")),
+            weight_tier_mode: WeightTierMode::Manual,
+            weight_tier: 1,
+            auto_weight_tier: None,
+            sub_weight: 10,
+            supported_models: vec![],
+            capacity: NodeCapacityConfig {
+                max_concurrency: 4,
+                max_sessions: 8,
+                ..Default::default()
+            },
+            enabled: true,
+            temp_unschedulable_until_ms: None,
+            temp_unschedulable_reason: None,
+            quota_override: None,
+            model_allowlist: vec![],
+            active_hours_window: None,
+            account_session_key: None,
+            has_spendable_credits: None,
+            codex_credits_expires_at_ms: None,
+            codex_credits_balance: None,
+        };
+        let snap = IndexedSnapshot::from_config(ConfigSnapshot {
+            config_version: 1,
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("__virtual_codex__"),
+                provider_scope: ProviderScope::Openai,
+                enabled: true,
+                members: vec![PoolMemberConfig {
+                    node_key: node.node_key.clone(),
+                    node_type: NodeType::CodexVm,
+                    node_id: node.node_id.clone(),
+                    enabled: true,
+                    member_role: MemberRole::Active,
+                    weight_tier_override: None,
+                    sub_weight_override: None,
+                    prompt_mask_override: None,
+                    member_order: 0,
+                }],
+                ..Default::default()
+            }],
+            nodes: vec![node.clone()],
+            ..Default::default()
+        });
+        let pool = &snap.raw.pools[0];
+        let nodes: DashMap<NodeKey, Arc<NodeRuntimeState>> = DashMap::new();
+        let rt = Arc::new(NodeRuntimeState::new());
+        rt.apply_telemetry_synced(&scheduler_proto::NodeTelemetryUpdate {
+            node_key: node.node_key.clone(),
+            openai_degraded_restricted: Some(true),
+            ..Default::default()
+        });
+        nodes.insert(node.node_key.clone(), rt);
+        let mut image = acq_req("gpt-image-2", ModelFamily::Openai, "openai.images");
+        image.origin_pool_id = pool.id.clone();
+        image.api_key_scope = scheduler_proto::ApiKeyScope {
+            api_key_id: "images".into(),
+            pool_binding_mode: PoolBindingMode::StrictPool,
+            default_pool_id: Some(pool.id.clone()),
+            allowed_pool_ids: vec![pool.id.clone()],
+            allowed_models: vec!["gpt-image-2".into()],
+            image_model_ids: Some(vec!["gpt-image-2".into()]),
+            owner_id: Some(CompactString::const_new(PLATFORM_OWNER_SENTINEL)),
+            strict_tenant_only: true,
+            allowed_node_keys: vec![node.node_key.clone()],
+        };
+        assert!(valid_image_scope(&image));
+        let (admitted, excluded) = filter_members(&snap, pool, &image, &nodes, now);
+        assert_eq!(admitted.len(), 1, "excluded={excluded:?}");
+        let mut regular = acq_req("gpt-6.3-astra", ModelFamily::Openai, "openai.responses");
+        regular.origin_pool_id = pool.id.clone();
+        let (admitted, _) = filter_members(&snap, pool, &regular, &nodes, now);
+        assert!(admitted.is_empty(), "standard keys keep the degraded gate");
     }
 
     #[tokio::test]

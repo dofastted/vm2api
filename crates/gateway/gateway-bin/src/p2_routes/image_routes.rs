@@ -8,7 +8,7 @@ use compact_str::CompactString;
 use gateway_ir::{
     IMAGE_MODELS, ImageModelSpec, ImageOperation, ImageProvider, resolve_image_model,
 };
-use gateway_store::{ApiKeyAuthRecord, ImageBilling, KeyMode};
+use gateway_store::{ApiKeyAuthRecord, IMAGE_ALL_RESOURCES, ImageBilling, KeyMode};
 use scheduler_core::admission::{
     PLATFORM_OWNER_SENTINEL, image_free_plan, image_member_matches, image_pool_supports_family,
     image_rules_match,
@@ -55,6 +55,7 @@ impl IntoResponse for ImageRouteError {
 
 pub(super) fn requested_image_pool<'a>(
     key: &ApiKeyAuthRecord,
+    config: &IndexedSnapshot,
     headers: &'a HeaderMap,
 ) -> Result<Option<&'a str>, ImageRouteError> {
     let mut values = headers.get_all("x-vm2api-pool").iter();
@@ -62,13 +63,38 @@ pub(super) fn requested_image_pool<'a>(
         return Ok(None);
     };
     let id = value.to_str().map_err(|_| ImageRouteError::InvalidHeader)?;
-    if values.next().is_some() || !vm2_panel::handlers::keyscope::valid_image_pool_id(id) {
+    let all = key.policy_str("pool_binding_mode") == Some(IMAGE_ALL_RESOURCES);
+    if values.next().is_some()
+        || !(vm2_panel::handlers::keyscope::valid_image_pool_id(id)
+            || (all && IndexedSnapshot::is_builtin_virtual_pool_id(id)))
+    {
         return Err(ImageRouteError::InvalidHeader);
     }
-    if !key.allowed_pool_ids.iter().any(|p| p == id) {
+    if !image_pool_ids(key, config).any(|p| p == id) {
         return Err(ImageRouteError::PoolDenied);
     }
     Ok(Some(id))
+}
+
+/// Pools an image key may route through: its bound pools, or for `all_resources` every pool of
+/// the live snapshot (built-in virtual pools included). Family and member checks happen later.
+fn image_pool_ids<'a>(
+    key: &'a ApiKeyAuthRecord,
+    config: &'a IndexedSnapshot,
+) -> Box<dyn Iterator<Item = &'a PoolId> + 'a> {
+    if key.policy_str("pool_binding_mode") == Some(IMAGE_ALL_RESOURCES) {
+        Box::new(config.raw.pools.iter().map(|pool| &pool.id))
+    } else {
+        Box::new(key.allowed_pool_ids.iter())
+    }
+}
+
+/// Fleet records leave platform ownership empty; snapshot nodes carry the platform sentinel.
+/// Only `all_resources` keys normalise this; bound keys keep the exact comparison.
+fn image_owner(owner: Option<&str>) -> Option<&str> {
+    owner
+        .map(str::trim)
+        .filter(|o| !o.is_empty() && *o != PLATFORM_OWNER_SENTINEL)
 }
 
 #[derive(Default)]
@@ -140,7 +166,8 @@ impl ImageSnapshot {
         key: &ApiKeyAuthRecord,
         headers: &HeaderMap,
     ) -> Result<Self, ImageRouteError> {
-        let requested = requested_image_pool(key, headers)?.map(PoolId::from);
+        let config = dp.engine.config_snapshot();
+        let requested = requested_image_pool(key, &config, headers)?.map(PoolId::from);
         let (gpt, google) = dp
             .auth_store
             .image_model_policies()
@@ -148,13 +175,9 @@ impl ImageSnapshot {
             .map_err(|_| ImageRouteError::PolicyUnavailable)?;
         let mut disabled = disabled_models(gpt, ImageProvider::Openai)?;
         disabled.extend(disabled_models(google, ImageProvider::Google)?);
-        let config = dp.engine.config_snapshot();
+        let all = key.policy_str("pool_binding_mode") == Some(IMAGE_ALL_RESOURCES);
         let mut nodes = HashMap::new();
-        for pool in key
-            .allowed_pool_ids
-            .iter()
-            .filter_map(|id| config.get_pool(id))
-        {
+        for pool in image_pool_ids(key, &config).filter_map(|id| config.get_pool(id)) {
             for member in &pool.members {
                 if nodes.contains_key(&member.node_key) {
                     continue;
@@ -165,24 +188,36 @@ impl ImageSnapshot {
                 if !matches!(node.node_type, NodeType::CodexVm | NodeType::GeminiEnv) {
                     continue;
                 }
-                let Some(vm) = dp.fleet_store.get_vm(&node.node_id) else {
-                    continue;
+                let vm = dp.fleet_store.get_vm(&node.node_id);
+                // `all_resources` only: host-managed Gemini environments have no VM record and
+                // the snapshot node is their only source of truth. Codex slots and bound keys
+                // always need one.
+                let mut facts = match &vm {
+                    Some(vm) => {
+                        if vm.node_key != node.node_key
+                            || !vm.schedulable
+                            || vm.account_id.as_ref().is_none_or(|id| id.trim().is_empty())
+                            || if all {
+                                image_owner(vm.owner_id.as_deref())
+                                    != image_owner(node.owner_id.as_deref())
+                            } else {
+                                vm.owner_id != node.owner_id
+                            }
+                        {
+                            continue;
+                        }
+                        ImageNode {
+                            fleet_models: vm.allowed_models.clone(),
+                            image_usage: vm.has_kernel_capability("image_usage_v1"),
+                            ..Default::default()
+                        }
+                    }
+                    None if all && node.node_type == NodeType::GeminiEnv => ImageNode::default(),
+                    None => continue,
                 };
-                if vm.node_key != node.node_key
-                    || !vm.schedulable
-                    || vm.account_id.as_ref().is_none_or(|id| id.trim().is_empty())
-                    || vm.owner_id != node.owner_id
-                {
-                    continue;
-                }
-                let mut facts = ImageNode {
-                    fleet_models: vm.allowed_models.clone(),
-                    image_usage: vm.has_kernel_capability("image_usage_v1"),
-                    ..Default::default()
-                };
-                if node.node_type == NodeType::CodexVm {
+                if let (NodeType::CodexVm, Some(vm)) = (node.node_type, &vm) {
                     facts.free =
-                        image_free_plan(node.plan_tier.as_deref()) || codex_vm_is_free_plan(&vm);
+                        image_free_plan(node.plan_tier.as_deref()) || codex_vm_is_free_plan(vm);
                     if !facts.free
                         && ![node.plan_tier.as_deref(), vm.plan_tier.as_deref()]
                             .into_iter()
@@ -249,14 +284,16 @@ pub(super) fn eligible_image_routes(
     op: ImageOperation,
     snapshot: &ImageSnapshot,
 ) -> Result<Vec<ImageRoute>, ImageRouteError> {
-    let default = key
-        .policy_str("default_pool_id")
-        .ok_or(ImageRouteError::PolicyConflict)?;
+    let default = key.policy_str("default_pool_id");
+    let bound = match key.policy_str("pool_binding_mode") {
+        Some("strict_pool") => default.is_some_and(|d| key.allowed_pool_ids.iter().any(|p| p == d)),
+        Some(IMAGE_ALL_RESOURCES) => default.is_none() && key.allowed_pool_ids.is_empty(),
+        _ => false,
+    };
     if key.key_mode != KeyMode::ImageOnly
         || key.policy_str("category") != Some("oauth")
         || key.policy_str("group_type") != Some("all")
-        || key.policy_str("pool_binding_mode") != Some("strict_pool")
-        || !key.allowed_pool_ids.iter().any(|p| p == default)
+        || !bound
         || key
             .allowed_pool_ids
             .iter()
@@ -291,7 +328,7 @@ pub(super) fn eligible_image_routes(
     let mut free = false;
     let mut model_filtered = false;
     let mut model_allowed = false;
-    for id in &key.allowed_pool_ids {
+    for id in image_pool_ids(key, &snapshot.config) {
         if snapshot.requested.as_ref().is_some_and(|p| p != id) {
             continue;
         }
@@ -343,7 +380,7 @@ pub(super) fn eligible_image_routes(
         eligible_node_keys.sort();
         eligible_node_keys.dedup();
         routes.push((
-            id != default,
+            default.is_some_and(|d| id != d),
             pool.provider_scope == ProviderScope::Mixed,
             ImageRoute {
                 canonical_id: spec.id,
@@ -423,7 +460,7 @@ fn image_scope(record: &ApiKeyRecord, pools: &[String], multiplier: f64) -> ApiK
         allowed_pool_ids: pools.iter().map(PoolId::from).collect(),
         tier_policy: Some(json!({
             "category":"oauth", "group_type":"all", "permission_tier":record.permission_tier,
-            "owner_id":record.owner_id, "pool_binding_mode":"strict_pool", "default_pool_id":record.default_pool_id
+            "owner_id":record.owner_id, "pool_binding_mode":record.pool_binding_mode, "default_pool_id":record.default_pool_id
         })),
         ..Default::default()
     }
@@ -452,7 +489,11 @@ impl ImageKeys for GatewayDataPlane {
             let routes = eligible_image_routes(&key, spec, ImageOperation::Generations, &snapshot);
             let reason = match &routes {
                 _ if snapshot.disabled.contains(spec.id) => Some("model_disabled"),
-                _ if pools.is_empty() => Some("select_pool"),
+                _ if pools.is_empty()
+                    && key.policy_str("pool_binding_mode") != Some(IMAGE_ALL_RESOURCES) =>
+                {
+                    Some("select_pool")
+                }
                 Err(ImageRouteError::Free) => Some("free_only"),
                 Err(ImageRouteError::PoolModelMismatch) => Some("image_pool_model_mismatch"),
                 Err(_) => Some("no_eligible_pool"),
@@ -532,7 +573,8 @@ async fn save_policy(
 ) -> Result<ApiKeyRecord, KeyError> {
     use vm2_store::StoreError;
     vm2_panel::handlers::keyscope::image_pool_binding(
-        record.default_pool_id.as_deref().unwrap_or_default(),
+        record.pool_binding_mode.as_deref(),
+        record.default_pool_id.as_deref(),
         pools,
     )?;
     let invalid = || KeyError::new("invalid_image_billing", "生图单价须为正数且最多八位小数");
@@ -761,6 +803,103 @@ mod tests {
         assert_eq!(
             routes(&key, &snapshot).unwrap_err(),
             ImageRouteError::PolicyConflict
+        );
+    }
+
+    /// Production shape: no scheduler_pools rows, accounts only in the built-in virtual pools.
+    #[test]
+    fn all_resources_routes_through_builtin_virtual_pools() {
+        let codex = json!({"node_type":"codex_vm","node_id":"c","node_key":"codex_vm:c","provider":"openai","plan_tier":"plus"});
+        let gemini = json!({"node_type":"gemini_env","node_id":"g","node_key":"gemini_env:g","provider":"google"});
+        let config = serde_json::from_value(json!({
+            "config_version":3, "nodes":[codex, gemini],
+            "pools":[
+                {"id":"__virtual_claude__","provider_scope":"anthropic","members":[]},
+                {"id":"__virtual_codex__","provider_scope":"openai","members":[codex]},
+                {"id":"__virtual_gemini__","provider_scope":"google","members":[gemini]},
+                {"id":"__virtual_all__","provider_scope":"mixed","members":[codex, gemini]}
+            ]
+        }))
+        .unwrap();
+        let snapshot = ImageSnapshot {
+            config: Arc::new(IndexedSnapshot::from_config(config)),
+            nodes: HashMap::from([
+                ("codex_vm:c".into(), ImageNode::default()),
+                ("gemini_env:g".into(), ImageNode::default()),
+            ]),
+            disabled: HashSet::new(),
+            requested: None,
+        };
+        let mut key = ApiKeyAuthRecord {
+            key_mode: KeyMode::ImageOnly,
+            allowed_models: vec!["gpt-image-2".into(), "gemini-3.1-flash-image".into()],
+            tier_policy: Some(
+                json!({"category":"oauth","group_type":"all","permission_tier":"platform","pool_binding_mode":"strict_pool","default_pool_id":"__virtual_codex__"}),
+            ),
+            ..Default::default()
+        };
+        let pools = |key: &ApiKeyAuthRecord, model: &str| {
+            eligible_image_routes(
+                key,
+                resolve_image_model(model).unwrap(),
+                ImageOperation::Generations,
+                &snapshot,
+            )
+            .map(|r| {
+                r.iter()
+                    .map(|r| r.chosen_pool_id.to_string())
+                    .collect::<Vec<_>>()
+            })
+        };
+        // A strict key cannot name a virtual pool, so an empty fleet leaves it unroutable.
+        assert_eq!(
+            pools(&key, "gpt-image-2").unwrap_err(),
+            ImageRouteError::PolicyConflict
+        );
+        let policy = key.tier_policy.as_mut().unwrap();
+        policy["pool_binding_mode"] = json!(IMAGE_ALL_RESOURCES);
+        policy["default_pool_id"] = Value::Null;
+        assert_eq!(
+            pools(&key, "gpt-image-2").unwrap(),
+            ["__virtual_codex__", "__virtual_all__"]
+        );
+        assert_eq!(
+            pools(&key, "gemini-3.1-flash-image").unwrap(),
+            ["__virtual_gemini__", "__virtual_all__"]
+        );
+        let route = &eligible_image_routes(
+            &key,
+            resolve_image_model("gpt-image-2").unwrap(),
+            ImageOperation::Generations,
+            &snapshot,
+        )
+        .unwrap()[0];
+        assert_eq!(route.eligible_node_keys, ["codex_vm:c"]);
+        assert_eq!(route.owner, PLATFORM_OWNER_SENTINEL);
+        // Bound pools and a default contradict the mode.
+        key.allowed_pool_ids = vec!["__virtual_codex__".into()];
+        assert_eq!(
+            pools(&key, "gpt-image-2").unwrap_err(),
+            ImageRouteError::PolicyConflict
+        );
+        key.allowed_pool_ids.clear();
+        let mut headers = HeaderMap::new();
+        headers.insert("x-vm2api-pool", "__virtual_gemini__".parse().unwrap());
+        assert_eq!(
+            requested_image_pool(&key, &snapshot.config, &headers),
+            Ok(Some("__virtual_gemini__"))
+        );
+        headers.insert("x-vm2api-pool", "missing".parse().unwrap());
+        assert_eq!(
+            requested_image_pool(&key, &snapshot.config, &headers),
+            Err(ImageRouteError::PoolDenied)
+        );
+        let mut strict = key.clone();
+        strict.tier_policy.as_mut().unwrap()["pool_binding_mode"] = json!("strict_pool");
+        headers.insert("x-vm2api-pool", "__virtual_codex__".parse().unwrap());
+        assert_eq!(
+            requested_image_pool(&strict, &snapshot.config, &headers),
+            Err(ImageRouteError::InvalidHeader)
         );
     }
 }

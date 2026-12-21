@@ -79,8 +79,12 @@ export function keyLimitsPayload(
   if (draft.image) {
     if (!isAdmin) throw new Error('仅管理员可签发生图专属密钥')
     const image = draft.image
+    const all = image.pool_binding_mode === 'all_resources'
     if (
-      !image.allowed_pool_ids.includes(image.default_pool_id) ||
+      (all
+        ? image.default_pool_id !== null || image.allowed_pool_ids.length > 0
+        : !image.default_pool_id ||
+          !image.allowed_pool_ids.includes(image.default_pool_id)) ||
       !image.allowed_models.length
     )
       throw new Error('请检查生图模型与默认池')
@@ -95,7 +99,7 @@ export function keyLimitsPayload(
       key_mode: 'image_only',
       category: 'oauth',
       group_type: 'all',
-      pool_binding_mode: 'strict_pool',
+      pool_binding_mode: image.pool_binding_mode,
       permission_tier: image.permission_tier,
       owner_id: image.owner_id,
       group_id: image.group_id,

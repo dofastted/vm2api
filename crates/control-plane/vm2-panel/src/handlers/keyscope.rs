@@ -781,8 +781,31 @@ pub fn valid_image_pool_id(id: &str) -> bool {
 }
 
 /// Validate the submitted set before legacy normalization can add a missing default.
-pub fn image_pool_binding(default: &str, pools: &[String]) -> KResult<PoolBinding> {
-    if !pools.iter().any(|id| id == default) || pools.iter().any(|id| !valid_image_pool_id(id)) {
+/// `all_resources` binds no pool: the gateway routes over every image-capable pool it knows.
+pub fn image_pool_binding(
+    mode: Option<&str>,
+    default: Option<&str>,
+    pools: &[String],
+) -> KResult<PoolBinding> {
+    if mode == Some(gateway_store::IMAGE_ALL_RESOURCES) {
+        if default.is_some() || !pools.is_empty() {
+            return Err(KeyError::new(
+                "invalid_image_pool_binding",
+                "全部可用资源模式不能指定账号池",
+            )
+            .with_status(422));
+        }
+        return Ok(PoolBinding {
+            pool_binding_mode: gateway_store::IMAGE_ALL_RESOURCES.into(),
+            default_pool_id: None,
+            allowed_pool_ids: Vec::new(),
+        });
+    }
+    let default = default.unwrap_or_default();
+    if mode != Some("strict_pool")
+        || !pools.iter().any(|id| id == default)
+        || pools.iter().any(|id| !valid_image_pool_id(id))
+    {
         return Err(
             KeyError::new("invalid_image_pool_binding", "默认池必须在已选生图池中")
                 .with_status(422),

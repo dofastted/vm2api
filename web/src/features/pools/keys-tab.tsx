@@ -98,7 +98,10 @@ export function PoolKeysTab({ pool }: { pool: SchedulerPool }) {
           masked: maskApiKeyItem(item),
           status: item.status || 'active',
           isDefault: def === pool.id,
-          bindingMode: item.pool_binding_mode || 'strict_pool',
+          bindingMode:
+            item.pool_binding_mode === 'legacy_scope'
+              ? 'legacy_scope'
+              : 'strict_pool',
           maxConcurrency: Number(item.max_concurrency || 0),
           rpm: Number(item.rpm || 0),
           item,
