@@ -2961,6 +2961,117 @@ async fn codex_daily_gate_scopes_counts_and_restores_committed_sessions() {
 }
 
 #[tokio::test]
+async fn only_codex_subagents_share_an_online_parents_daily_entry() {
+    use scheduler_core::{EngineOptions, ManualClock, SchedulerEngine};
+    use scheduler_proto::{
+        AnthropicQuotaPolicy, BootstrapRequest, CommitRequest, DrainRequest, ExcludeReason,
+        NodeQuotaOverride, ReleaseOutcome, ReleaseRequest, Role, ScheduleError,
+    };
+
+    let mut results = Vec::new();
+    for (family, source) in [
+        (ModelFamily::Claude, "subagent"),
+        (ModelFamily::Openai, "explicit"),
+        (ModelFamily::Openai, "subagent"),
+    ] {
+        let (mut node, model) = if family == ModelFamily::Claude {
+            let mut node = claude_node("one");
+            node.plan_tier = Some("max".into());
+            node.quota_override = Some(NodeQuotaOverride {
+                daily_session_limit: Some(2),
+                ..Default::default()
+            });
+            (node, "claude-sonnet-4-6")
+        } else {
+            let mut node = codex_node("one", None, None);
+            node.account_session_key = Some("openai:a".into());
+            (node, "gpt-5.1-codex")
+        };
+        node.capacity.max_concurrency = 8;
+        node.capacity.max_sessions = 8;
+        let mut policy = AnthropicQuotaPolicy::default();
+        policy.quota.daily_session_gate.enabled = true;
+        policy.quota.daily_session_gate.reset_timezone = "UTC".into();
+        let engine = SchedulerEngine::with_clock(
+            EngineOptions::default(),
+            Arc::new(ManualClock::new(1_765_065_600_000)),
+        );
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: "ep1".into(),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                nodes: vec![node.clone()],
+                pools: vec![pool_with(node)],
+                anthropic_quota: Some(policy),
+                codex_quota: CodexQuotaPolicy {
+                    daily_session_limit: 2,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let request = |sid: &str, source: &str| {
+            let mut req = make_req(model, family);
+            req.request_id = format!("r-{sid}").into();
+            req.session_id = sid.into();
+            req.session_id_source = Some(source.into());
+            req.api_key_scope.api_key_id = "alpha".into();
+            req.api_key_scope.allowed_pool_ids = vec![req.origin_pool_id.clone()];
+            req.api_key_scope.default_pool_id = Some(req.origin_pool_id.clone());
+            req.no_queue = true;
+            req
+        };
+        // Keep P online while Q enters with one daily slot still free.
+        let root = engine.acquire(request("P", "explicit")).await.unwrap();
+        engine.commit(CommitRequest {
+            lease_id: root.lease_id,
+        });
+        let mut child = request("Q", source);
+        child.parent_session_id = Some("P".into());
+        let child = engine.acquire(child).await.unwrap();
+        engine.commit(CommitRequest {
+            lease_id: child.lease_id.clone(),
+        });
+        engine.release(ReleaseRequest {
+            lease_id: child.lease_id,
+            outcome: ReleaseOutcome::Ok,
+            ..Default::default()
+        });
+        let rows = engine
+            .drain_persistence(DrainRequest {
+                max_items: 100,
+                ack_batch_id: None,
+                ack_only: false,
+            })
+            .unwrap()
+            .daily_session_creations;
+        let third_allowed = match engine.acquire(request("R", "explicit")).await {
+            Ok(_) => true,
+            Err(ScheduleError::PoolExhausted { explain, .. }) => {
+                assert!(explain.excluded.iter().any(|e| {
+                    e.reason == ExcludeReason::NewSessionBlocked
+                        && e.detail == "daily_session_limit"
+                }));
+                false
+            }
+            Err(err) => panic!("unexpected rejection for {family:?}/{source}: {err:?}"),
+        };
+        results.push((family, source, rows.len(), third_allowed));
+    }
+    assert_eq!(
+        results,
+        [
+            (ModelFamily::Claude, "subagent", 2, false),
+            (ModelFamily::Openai, "explicit", 2, false),
+            (ModelFamily::Openai, "subagent", 1, true),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn codex_child_of_an_online_root_without_daily_entry_is_admitted_on_a_full_account() {
     use scheduler_core::{EngineOptions, ManualClock, SchedulerEngine};
     use scheduler_proto::{BootstrapRequest, CommitRequest, ConfigSyncRequest, DrainRequest, Role};

@@ -318,9 +318,10 @@ impl SchedulerEngine {
         let (lease_id, daily_check_info, root_online) = {
             let mut st = rt.inner.lock();
             // Read before this lease marks the root online itself.
-            let root_online = parent_key
-                .as_ref()
-                .is_some_and(|pk| st.has_seat_for(pk, now));
+            let root_online = DailySessionLedger::codex_child_root(req).is_some()
+                && parent_key
+                    .as_ref()
+                    .is_some_and(|pk| st.has_seat_for(pk, now));
 
             // Selection, the CAS and queue handoff may all precede a sync.
             // Only charge the selected capacity while its version is current.
