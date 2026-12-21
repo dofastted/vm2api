@@ -514,6 +514,47 @@ test('PostgreSQL end-to-end engine, repos, read pool, metrics, aggregation, and 
   })
 })
 
+test('proxy migration preserves historical timestamps and rejects ambiguous ledger repairs', {
+  skip: !PG_URL,
+}, async () => {
+  await withTestSchema(PG_URL, async (schemaUrl) => {
+    const pool = new pg.Pool({ connectionString: schemaUrl, max: 2 })
+    try {
+      await applyPgMigrations(pool)
+      const original = (await pool.query("SELECT * FROM schema_migrations WHERE version='058'")).rows
+      assert.equal(original.length, 1)
+      for (const version of ['042', '043', '049', '056']) {
+        if (version === '056') await pool.query('DROP TABLE IF EXISTS scheduler_admission_state')
+        // The oldest branch predates the image policy columns as well as its ledger entry.
+        if (version === '042') await pool.query('ALTER TABLE api_keys DROP COLUMN key_mode, DROP COLUMN image_billing')
+        await pool.query('DELETE FROM schema_migrations WHERE version = $1', [version])
+        await pool.query("UPDATE schema_migrations SET name=$1, version=$2 WHERE version='058'", [
+          `${version}_proxies_retired_for.sql`,
+          version,
+        ])
+        await applyPgMigrations(pool)
+        assert.deepEqual((await pool.query("SELECT * FROM schema_migrations WHERE version='058'")).rows, original)
+        assert.deepEqual(await applyPgMigrations(pool), [])
+      }
+      await pool.query("DELETE FROM schema_migrations WHERE version='043'")
+      await pool.query(`INSERT INTO schema_migrations(version,name,checksum)
+        SELECT '043','043_proxies_retired_for.sql',checksum FROM schema_migrations WHERE version='058'`)
+      await assert.rejects(applyPgMigrations(pool), { code: '23505' })
+      await pool.query("DELETE FROM schema_migrations WHERE version='058'")
+      await pool.query('ALTER TABLE proxies DROP COLUMN retired_for')
+      await assert.rejects(applyPgMigrations(pool), /inconsistent proxies/)
+      await pool.query('ALTER TABLE proxies ADD COLUMN retired_for TEXT')
+      for (const checksum of ['', 'unknown', null]) {
+        await pool.query("UPDATE schema_migrations SET checksum=$1 WHERE version='043'", [checksum])
+        await assert.rejects(applyPgMigrations(pool), /inconsistent proxies/)
+      }
+      assert.equal((await pool.query("SELECT 1 FROM schema_migrations WHERE version='043'")).rowCount, 1)
+    } finally {
+      await pool.end()
+    }
+  })
+})
+
 test('applyPgMigrations detects and rebuilds an INVALID concurrent index left by an interrupted _notx migration', {
   skip: !PG_URL,
 }, async () => {

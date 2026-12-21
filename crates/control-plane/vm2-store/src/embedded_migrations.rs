@@ -57,4 +57,6 @@ pub const EMBEDDED_MIGRATIONS: &[(&str, &str)] = &[
     ("054_scheduler_seat_generations.sql", include_str!("../../../../migrations/054_scheduler_seat_generations.sql")),
     ("055_codex_drain_order.sql", include_str!("../../../../migrations/055_codex_drain_order.sql")),
     ("056_scheduler_admission.sql", include_str!("../../../../migrations/056_scheduler_admission.sql")),
+    ("057_request_quota_holds.sql", include_str!("../../../../migrations/057_request_quota_holds.sql")),
+    ("058_proxies_retired_for.sql", include_str!("../../../../migrations/058_proxies_retired_for.sql")),
 ];

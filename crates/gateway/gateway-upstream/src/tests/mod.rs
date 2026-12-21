@@ -229,13 +229,21 @@ impl FleetSnapshotStore for MockFleetStore {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct MockAuthStore {
-    deltas: Mutex<Vec<BillingDelta>>,
+    deltas: Arc<Mutex<Vec<BillingDelta>>>,
 }
 
 #[async_trait]
 impl AuthStore for MockAuthStore {
+    async fn reserve_request_quota(
+        &self,
+        _key_id: &str,
+        _request_id: &str,
+    ) -> Result<Option<Arc<dyn AuthStore>>, StoreError> {
+        Ok(Some(Arc::new(self.clone())))
+    }
+
     async fn authenticate_api_key(
         &self,
         _raw_key: &str,

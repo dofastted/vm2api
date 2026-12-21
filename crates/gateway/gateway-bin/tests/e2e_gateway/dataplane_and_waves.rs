@@ -687,63 +687,7 @@ pub(crate) async fn anthropic_dataplane_enforces_inbound_gates_quota_and_streami
         .unwrap();
     wired.store.risk.refresh_all().await.unwrap();
 
-    engine.bootstrap(BootstrapRequest {
-        controller_epoch: CompactString::const_new("ep-gates"),
-        role: Role::Leader,
-        config_version: Some(1),
-        config_snapshot: ConfigSnapshot {
-            config_version: 1,
-            nodes: vec![BackendNodeConfig {
-                node_key: CompactString::const_new("api_endpoint:ep1"),
-                node_type: NodeType::ApiEndpoint,
-                node_id: CompactString::const_new("ep1"),
-                provider: Provider::Anthropic,
-                protocol: Some(CompactString::const_new("anthropic")),
-                owner_id: None,
-                plan_tier: None,
-                weight_tier_mode: WeightTierMode::Manual,
-                weight_tier: 9,
-                auto_weight_tier: None,
-                sub_weight: 10,
-                supported_models: vec![],
-                capacity: NodeCapacityConfig {
-                    max_concurrency: 4,
-                    ..Default::default()
-                },
-                enabled: true,
-                temp_unschedulable_until_ms: None,
-                temp_unschedulable_reason: None,
-                quota_override: None,
-                model_allowlist: vec![],
-                active_hours_window: None,
-                account_session_key: None,
-                has_spendable_credits: None,
-                codex_credits_expires_at_ms: None,
-                codex_credits_balance: None,
-            }],
-            pools: vec![PoolConfig {
-                id: CompactString::const_new("__virtual_claude__"),
-                members: vec![PoolMemberConfig {
-                    node_key: CompactString::const_new("api_endpoint:ep1"),
-                    node_type: NodeType::ApiEndpoint,
-                    node_id: CompactString::const_new("ep1"),
-                    enabled: true,
-                    member_role: MemberRole::Active,
-                    weight_tier_override: None,
-                    sub_weight_override: None,
-                    prompt_mask_override: None,
-                    member_order: 1,
-                }],
-                ..Default::default()
-            }],
-            ..Default::default()
-        },
-        active_sticky_bindings: vec![],
-        active_penalties: vec![],
-        initial_telemetry: vec![],
-        sticky_reset_watermarks: vec![],
-        ..Default::default()
-    });
+    bootstrap_gates(&engine);
 
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
     let state = GatewayHttpState::new(
@@ -872,6 +816,87 @@ pub(crate) async fn anthropic_dataplane_enforces_inbound_gates_quota_and_streami
     up_task.abort();
     drop(wired);
     pg.cleanup().await;
+}
+
+#[cfg(unix)]
+pub(super) fn bootstrap_gates(engine: &SchedulerEngine) {
+    bootstrap_capacity(engine, None);
+}
+
+pub(super) fn bootstrap_capacity(engine: &SchedulerEngine, per_node: Option<u32>) {
+    let mut setup = BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep-gates"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            nodes: vec![BackendNodeConfig {
+                node_key: CompactString::const_new("api_endpoint:ep1"),
+                node_type: NodeType::ApiEndpoint,
+                node_id: CompactString::const_new("ep1"),
+                provider: Provider::Anthropic,
+                protocol: Some(CompactString::const_new("anthropic")),
+                owner_id: None,
+                plan_tier: None,
+                weight_tier_mode: WeightTierMode::Manual,
+                weight_tier: 9,
+                auto_weight_tier: None,
+                sub_weight: 10,
+                supported_models: vec![],
+                capacity: NodeCapacityConfig {
+                    max_concurrency: 4,
+                    ..Default::default()
+                },
+                enabled: true,
+                temp_unschedulable_until_ms: None,
+                temp_unschedulable_reason: None,
+                quota_override: None,
+                model_allowlist: vec![],
+                active_hours_window: None,
+                account_session_key: None,
+                has_spendable_credits: None,
+                codex_credits_expires_at_ms: None,
+                codex_credits_balance: None,
+            }],
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("__virtual_claude__"),
+                members: vec![PoolMemberConfig {
+                    node_key: CompactString::const_new("api_endpoint:ep1"),
+                    node_type: NodeType::ApiEndpoint,
+                    node_id: CompactString::const_new("ep1"),
+                    enabled: true,
+                    member_role: MemberRole::Active,
+                    weight_tier_override: None,
+                    sub_weight_override: None,
+                    prompt_mask_override: None,
+                    member_order: 1,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+        ..Default::default()
+    };
+    if let Some(cap) = per_node {
+        let cfg = &mut setup.config_snapshot;
+        cfg.nodes[0].capacity.max_concurrency = cap;
+        let mut second = cfg.nodes[0].clone();
+        second.node_id = "ep2".into();
+        second.node_key = "api_endpoint:ep2".into();
+        second.weight_tier = 4;
+        cfg.nodes[0].supported_models = vec!["claude-sonnet-4-6".into()];
+        let mut member = cfg.pools[0].members[0].clone();
+        member.node_id = second.node_id.clone();
+        member.node_key = second.node_key.clone();
+        member.member_order = 2;
+        cfg.nodes.push(second);
+        cfg.pools[0].members.push(member);
+    }
+    engine.bootstrap(setup);
 }
 
 #[cfg(unix)]

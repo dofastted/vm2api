@@ -241,6 +241,11 @@
     "rust"
    ]
   },
+  "request_quota_holds": {
+   "writers": [
+    "rust"
+   ]
+  },
   "risk_device_aliases": {
    "writers": [
     "node",

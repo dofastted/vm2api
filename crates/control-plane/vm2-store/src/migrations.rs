@@ -467,6 +467,17 @@ async fn run_locked(
             "CREATE TABLE IF NOT EXISTS schema_migrations (\n        version TEXT PRIMARY KEY,\n        name TEXT,\n        checksum TEXT,\n        applied_at TEXT\n      )",
         )
         .await?;
+    // An ordinary numbered migration runs too late: the old version is already in the map.
+    if files
+        .iter()
+        .any(|f| f.name == "058_proxies_retired_for.sql")
+    {
+        client
+            .batch_execute(include_str!(
+                "../../../../migrations/compat/proxy_history.sql"
+            ))
+            .await?;
+    }
     let applied = read_ledger(client).await?;
 
     let mut results = Vec::new();
