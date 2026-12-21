@@ -158,7 +158,11 @@ function GeminiCreditsBadge({ vm }: { vm: Vm }) {
 }
 
 /** Google Project ID 芯片。 */
-function GeminiProjectChip({ projectId }: { projectId?: string | null }) {
+export function GeminiProjectChip({
+  projectId,
+}: {
+  projectId?: string | null
+}) {
   const trimmed = String(projectId || '').trim()
   if (!trimmed) return null
   return (
@@ -171,7 +175,7 @@ function GeminiProjectChip({ projectId }: { projectId?: string | null }) {
       )}
     >
       <FolderKanban className='size-3 shrink-0 opacity-70' aria-hidden />
-      <span className='truncate'>{trimmed}</span>
+      项目 <span className='truncate'>{trimmed}</span>
     </span>
   )
 }
@@ -198,12 +202,7 @@ export function GeminiRowDetailQuota({ vm, now }: { vm: Vm; now: number }) {
         <span className='font-medium text-muted-foreground'>
           模型系列余量（剩余比例）
         </span>
-        <div className='flex items-center gap-1.5'>
-          {env.account?.project_id ? (
-            <GeminiProjectChip projectId={env.account.project_id} />
-          ) : null}
-          <GeminiCreditsBadge vm={vm} />
-        </div>
+        <GeminiCreditsBadge vm={vm} />
       </div>
       {families.length > 0 ? (
         <div className='grid gap-1.5'>

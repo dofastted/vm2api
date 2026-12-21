@@ -1,4 +1,12 @@
-import { useRef, useState, type KeyboardEvent } from 'react'
+import {
+  Fragment,
+  lazy,
+  Suspense,
+  useRef,
+  useState,
+  type CSSProperties,
+  type KeyboardEvent,
+} from 'react'
 import type { Vm } from '@/types/panel-vm'
 import { Activity, Clock3, Eye } from 'lucide-react'
 import { fmtNum, fmtUsd } from '@/lib/format'
@@ -23,9 +31,18 @@ import { Checkbox } from '@/components/ui/checkbox'
 import { VmActionMenu } from './vm-action-menu'
 import { useVmActions } from './vm-actions-context'
 import type { VmBatchSelection } from './vm-batch-model'
+import {
+  defaultPreferences,
+  listColumns,
+  type ListPreferences,
+} from './vm-list-columns'
 import { VendorIcon } from './vm-overview'
-import { VmRowDetail } from './vm-row-detail'
-import { VM_STATES, vmListState } from './vm-table'
+import { VM_STATES, vmListState, type VmKindFilter } from './vm-table'
+import { ListPlan, vendorCells, type MiddleCells } from './vm-vendor-fields'
+
+const VmRowDetail = lazy(() =>
+  import('./vm-row-detail').then((module) => ({ default: module.VmRowDetail }))
+)
 
 function HourlyHealth({ vm }: { vm: Vm }) {
   const buckets = healthBuckets(vm.health_24h)
@@ -70,7 +87,7 @@ function HourlyHealth({ vm }: { vm: Vm }) {
   )
 }
 
-function SlotStatus({ vm }: { vm: Vm }) {
+function SlotStatus({ vm, wide }: { vm: Vm; wide: boolean }) {
   const key = vmListState(vm)
   const { tone, label } = VM_STATES[key]
   const reason =
@@ -82,7 +99,10 @@ function SlotStatus({ vm }: { vm: Vm }) {
   return (
     <div
       role='cell'
-      className='min-w-0 text-end text-xs @min-[920px]/vms:text-start'
+      className={cn(
+        'min-w-0 text-end text-xs @min-[920px]/vms:text-start',
+        wide && 'col-span-3 @min-[920px]/vms:col-span-1'
+      )}
     >
       <span
         className='inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 font-semibold'
@@ -106,18 +126,28 @@ function SlotStatus({ vm }: { vm: Vm }) {
   )
 }
 
-function Account({ vm, onDetail }: { vm: Vm; onDetail: () => void }) {
+function Account({
+  vm,
+  onDetail,
+  showCode,
+  showTier,
+}: {
+  vm: Vm
+  onDetail: () => void
+  showCode: boolean
+  showTier: boolean
+}) {
   const pool = mainPoolOf(vm)
   const email = slotRawEmail(vm)
   const code = slotCodeOf(vm)
-  const name = slotCustomName(vm) || code || vm.id
+  const name = slotCustomName(vm) || (showCode ? code : email) || vm.id
   return (
     <button
       type='button'
       data-vm-name
       onClick={onDetail}
       className='flex min-h-11 min-w-0 items-center gap-2 rounded text-start hover:text-primary focus-visible:outline-ring sm:gap-3'
-      title={[name, code === name ? null : code, email]
+      title={[name, code === name ? null : code, email === name ? null : email]
         .filter(Boolean)
         .join(' · ')}
     >
@@ -138,14 +168,27 @@ function Account({ vm, onDetail }: { vm: Vm; onDetail: () => void }) {
       <span className='min-w-0 space-y-1'>
         <span className='flex items-baseline gap-2'>
           <strong className='truncate text-sm font-semibold'>{name}</strong>
-          {code && name !== code && (
-            <span className='shrink-0 font-mono text-xs text-muted-foreground'>
+          {showTier && <ListPlan vm={vm} mobile />}
+          {showCode && code && name !== code && (
+            <span
+              className={cn(
+                'max-w-[55%] shrink-0 truncate font-mono text-xs text-muted-foreground',
+                showTier && 'hidden @min-[920px]/vms:inline'
+              )}
+            >
               {code}
             </span>
           )}
         </span>
-        <span className='block truncate text-xs text-muted-foreground'>
-          {email || slotUnboundLabel(vm)}
+        <span className='flex gap-1 text-xs text-muted-foreground'>
+          {email !== name && (
+            <span className='truncate'>{email || slotUnboundLabel(vm)}</span>
+          )}
+          {showTier && showCode && code && name !== code && (
+            <span className='max-w-[45%] shrink-0 truncate font-mono @min-[920px]/vms:hidden'>
+              {code}
+            </span>
+          )}
         </span>
       </span>
     </button>
@@ -163,27 +206,69 @@ export function pageRows(vms: Vm[], page: number) {
   }
 }
 const grid =
-  'grid items-center gap-x-2 @min-[920px]/vms:grid-cols-[minmax(190px,2fr)_minmax(80px,0.85fr)_1fr_minmax(145px,1.65fr)_0.85fr_1.1fr_0.9fr_88px] @min-[920px]/vms:gap-x-4 @min-[920px]/vms:px-5'
-const headers = [
-  '槽位与账号',
-  '状态',
-  '在途 / 排队',
-  '近 24 小时成功率',
-  '今日请求',
-  '今日用量 · Token',
-  '今日费用',
-  '操作',
-]
+  'grid items-center gap-x-2 @min-[920px]/vms:grid-cols-[var(--vm-columns)] @min-[920px]/vms:gap-x-3 @min-[1000px]/vms:gap-x-4 @min-[920px]/vms:px-5 @min-[920px]/vms:[&>*]:order-none'
 const mobileLabel =
   'block text-xs text-muted-foreground @min-[920px]/vms:hidden'
 
+function commonCells(vm: Vm, maxTokens: number): MiddleCells {
+  return {
+    workload: (
+      <div
+        role='cell'
+        className='hidden items-center gap-1.5 @min-[920px]/vms:flex'
+      >
+        <Activity aria-hidden className='size-3.5 text-chart-2' />
+        <span className='sr-only'>在途</span>
+        {vm.inflight ?? '—'}{' '}
+        <Clock3 aria-hidden className='ms-1 size-3 text-muted-foreground' />
+        <span className='sr-only'>排队</span>
+        {vm.queue_depth ?? '—'}
+      </div>
+    ),
+    health: <HourlyHealth vm={vm} />,
+    requests: (
+      <div role='cell' className='order-1 space-y-1 @min-[920px]/vms:text-end'>
+        <span className={mobileLabel}>今日请求</span>
+        {vm.today_requests?.toLocaleString('en-US') ?? '—'}
+      </div>
+    ),
+    tokens: (
+      <div
+        role='cell'
+        className='order-2 space-y-1 @min-[920px]/vms:text-end'
+        title={vm.today_tokens?.toLocaleString('en-US')}
+      >
+        <span className={mobileLabel}>今日用量</span>
+        {vm.today_tokens == null ? '—' : fmtNum(vm.today_tokens)}
+        {vm.today_tokens != null && (
+          <div
+            aria-hidden
+            className='ms-auto mt-1.5 hidden h-1 max-w-28 overflow-hidden rounded bg-muted @min-[920px]/vms:block'
+          >
+            <div
+              className='h-full rounded bg-chart-2/80'
+              style={{
+                width: `${maxTokens ? (vm.today_tokens / maxTokens) * 100 : 0}%`,
+              }}
+            />
+          </div>
+        )}
+      </div>
+    ),
+  }
+}
+
 export function VmTable({
+  kind = 'all',
+  layout = defaultPreferences(kind),
   vms,
   selection,
   maxTokens = 0,
   page = 1,
   onPage,
 }: {
+  kind?: VmKindFilter
+  layout?: ListPreferences
   vms: Vm[]
   selection?: VmBatchSelection
   maxTokens?: number
@@ -191,15 +276,29 @@ export function VmTable({
   onPage?: (page: number) => void
 }) {
   const { openDetail } = useVmActions()
-  const [expanded, setExpanded] = useState<string | null>(null)
-  const now = useNow(30_000, expanded !== null)
+  const [expanded, setExpanded] = useState<Set<string>>(() => new Set())
+  const now = useNow(30_000, kind !== 'all' || expanded.size > 0)
   const table = useRef<HTMLDivElement>(null)
   const { pages, current, rows } = pageRows(vms, page)
+  const columns = listColumns(layout)
+  const headers = [
+    ...columns,
+    { id: 'actions', label: '操作', right: true, track: '88px' },
+  ]
+  const twelveCols = kind === 'claude' || kind === 'gemini'
+  function toggle(id: string) {
+    setExpanded((prev) => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
   const selected = selection
     ? rows.filter((vm) => selection.selectedIds.has(vm.id)).length
     : 0
   function turn(next: number) {
-    setExpanded(null)
+    setExpanded(new Set())
     onPage?.(next)
     table.current?.scrollIntoView({ block: 'start' })
     table.current?.focus({ preventScroll: true })
@@ -207,9 +306,9 @@ export function VmTable({
   function handleKey(e: KeyboardEvent<HTMLDivElement>, vm: Vm, index: number) {
     if (e.defaultPrevented || !e.currentTarget.contains(e.target as Node))
       return
-    if (e.key === 'Escape' && expanded === vm.id) {
+    if (e.key === 'Escape' && expanded.has(vm.id)) {
       e.preventDefault()
-      setExpanded(null)
+      toggle(vm.id)
       e.currentTarget
         .querySelector<HTMLButtonElement>('[data-quick-look]')
         ?.focus()
@@ -234,8 +333,27 @@ export function VmTable({
   }
   return (
     <>
+      {expanded.size > 0 && (
+        <div className='flex justify-end px-3 pb-2'>
+          <Button
+            variant='outline'
+            size='sm'
+            onClick={() => {
+              setExpanded(new Set())
+              table.current?.focus({ preventScroll: true })
+            }}
+          >
+            全部收起
+          </Button>
+        </div>
+      )}
       <div
         role='table'
+        style={
+          {
+            '--vm-columns': headers.map(({ track }) => track).join(' '),
+          } as CSSProperties
+        }
         ref={table}
         tabIndex={-1}
         aria-label='槽位列表'
@@ -248,13 +366,11 @@ export function VmTable({
             'sticky top-16 z-[1] hidden min-h-10 border-y bg-muted px-5 text-xs font-semibold text-muted-foreground @min-[920px]/vms:grid'
           )}
         >
-          {headers.map((name, index) => (
+          {headers.map(({ label, id, right }, index) => (
             <div
               role='columnheader'
-              key={name}
-              className={cn(
-                index >= 4 ? 'text-end' : 'flex items-center gap-2'
-              )}
+              key={id}
+              className={cn(right ? 'text-end' : 'flex items-center gap-2')}
             >
               {!index && selection && (
                 <Checkbox
@@ -274,12 +390,16 @@ export function VmTable({
                   }
                 />
               )}
-              {name}
+              {label}
             </div>
           ))}
         </div>
         {rows.map((vm, index) => {
-          const open = expanded === vm.id
+          const open = expanded.has(vm.id)
+          const cells =
+            kind === 'all'
+              ? commonCells(vm, maxTokens)
+              : vendorCells(kind, vm, now)
           const checked = selection?.selectedIds.has(vm.id)
           const detailId = `vm-row-detail-${vm.id}`
           return (
@@ -295,12 +415,16 @@ export function VmTable({
                 aria-selected={checked}
                 className={cn(
                   grid,
-                  'grid-cols-[1fr_1fr_1fr_88px] gap-y-2 rounded-xl p-3 text-[13px] tabular-nums hover:bg-muted/30 aria-selected:bg-primary/5 @min-[920px]/vms:min-h-[75px] @min-[920px]/vms:rounded-none'
+                  twelveCols ? 'grid-cols-12' : 'grid-cols-[1fr_1fr_1fr_88px]',
+                  'gap-y-2 rounded-xl p-3 text-[13px] tabular-nums hover:bg-muted/30 aria-selected:bg-primary/5 @min-[920px]/vms:min-h-[75px] @min-[920px]/vms:rounded-none'
                 )}
               >
                 <div
                   role='cell'
-                  className='col-span-3 flex min-w-0 items-center gap-2 @min-[920px]/vms:col-span-1'
+                  className={cn(
+                    twelveCols ? 'col-span-9' : 'col-span-3',
+                    'flex min-w-0 items-center gap-2 @min-[920px]/vms:col-span-1'
+                  )}
                 >
                   {selection && (
                     <Checkbox
@@ -311,55 +435,23 @@ export function VmTable({
                       }
                     />
                   )}
-                  <Account vm={vm} onDetail={() => openDetail(vm)} />
-                </div>
-                <SlotStatus vm={vm} />
-                <div
-                  role='cell'
-                  className='hidden items-center gap-1.5 @min-[920px]/vms:flex'
-                >
-                  <Activity aria-hidden className='size-3.5 text-chart-2' />
-                  <span className='sr-only'>在途</span>
-                  {vm.inflight ?? '—'}{' '}
-                  <Clock3
-                    aria-hidden
-                    className='ms-1 size-3 text-muted-foreground'
+                  <Account
+                    vm={vm}
+                    showCode={layout.showCode}
+                    showTier={kind === 'claude' || kind === 'gpt'}
+                    onDetail={() => openDetail(vm)}
                   />
-                  <span className='sr-only'>排队</span>
-                  {vm.queue_depth ?? '—'}
                 </div>
-                <HourlyHealth vm={vm} />
+                <SlotStatus vm={vm} wide={twelveCols} />
+                {layout.order.map((id) => (
+                  <Fragment key={id}>{cells[id]}</Fragment>
+                ))}
                 <div
                   role='cell'
-                  className='space-y-1 @min-[920px]/vms:text-end'
-                >
-                  <span className={mobileLabel}>今日请求</span>
-                  {vm.today_requests?.toLocaleString('en-US') ?? '—'}
-                </div>
-                <div
-                  role='cell'
-                  className='space-y-1 @min-[920px]/vms:text-end'
-                  title={vm.today_tokens?.toLocaleString('en-US')}
-                >
-                  <span className={mobileLabel}>今日用量</span>
-                  {vm.today_tokens == null ? '—' : fmtNum(vm.today_tokens)}
-                  {vm.today_tokens != null && (
-                    <div
-                      aria-hidden
-                      className='ms-auto mt-1.5 hidden h-1 max-w-28 overflow-hidden rounded bg-muted @min-[920px]/vms:block'
-                    >
-                      <div
-                        className='h-full rounded bg-chart-2/80'
-                        style={{
-                          width: `${maxTokens ? (vm.today_tokens / maxTokens) * 100 : 0}%`,
-                        }}
-                      />
-                    </div>
+                  className={cn(
+                    'order-5 min-w-0 space-y-1 wrap-anywhere @min-[920px]/vms:text-end',
+                    twelveCols && 'col-span-4 @min-[920px]/vms:col-span-1'
                   )}
-                </div>
-                <div
-                  role='cell'
-                  className='space-y-1 @min-[920px]/vms:text-end'
                 >
                   <span className={mobileLabel}>今日费用</span>
                   <strong className='font-semibold'>
@@ -368,7 +460,10 @@ export function VmTable({
                 </div>
                 <div
                   role='cell'
-                  className='flex justify-end text-muted-foreground'
+                  className={cn(
+                    'order-6 flex justify-end text-muted-foreground',
+                    twelveCols && 'col-span-3 @min-[920px]/vms:col-span-1'
+                  )}
                 >
                   <Button
                     variant='ghost'
@@ -379,7 +474,7 @@ export function VmTable({
                     aria-controls={open ? detailId : undefined}
                     aria-label={`${open ? '收起' : '展开'} ${vm.id} 明细`}
                     title='快看'
-                    onClick={() => setExpanded(open ? null : vm.id)}
+                    onClick={() => toggle(vm.id)}
                   >
                     <Eye />
                   </Button>
@@ -392,12 +487,20 @@ export function VmTable({
               {open && (
                 <div role='row'>
                   <div role='cell' aria-colspan={headers.length}>
-                    <VmRowDetail
-                      id={detailId}
-                      vm={vm}
-                      now={now}
-                      onOpenDetail={() => openDetail(vm)}
-                    />
+                    <Suspense
+                      fallback={
+                        <div role='status' className='p-4 text-sm'>
+                          加载快看中…
+                        </div>
+                      }
+                    >
+                      <VmRowDetail
+                        id={detailId}
+                        vm={vm}
+                        now={now}
+                        onOpenDetail={() => openDetail(vm)}
+                      />
+                    </Suspense>
                   </div>
                 </div>
               )}

@@ -14,8 +14,10 @@ import {
   VM_STATES,
   vmListState,
   type VmListState,
+  type VmKindFilter,
   type VmZoneFilter,
 } from './vm-table'
+import { VendorSummary } from './vm-vendor-fields'
 
 const colors = {
   anthropic: 'bg-brand-anthropic',
@@ -157,10 +159,12 @@ function Trend({ values }: { values: number[] }) {
 }
 
 export function VmOverview({
+  kind = 'all',
   vms,
   filter,
   onFilter,
 }: {
+  kind?: VmKindFilter
   vms: Vm[]
   filter: VmZoneFilter
   onFilter: (next: VmZoneFilter) => void
@@ -260,43 +264,47 @@ export function VmOverview({
           </div>
         </div>
       </div>
-      <div className='col-span-full flex items-center justify-between gap-1 border-t pt-2 @min-[920px]/vms:col-span-1 @min-[920px]/vms:block @min-[920px]/vms:border-0 @min-[920px]/vms:ps-[8%] @min-[920px]/vms:pt-0'>
-        <div className='items-center justify-between @min-[920px]/vms:flex'>
-          <span className='text-muted-foreground' title='北京时间'>
-            今日费用
-          </span>
-          <strong className='block text-sm sm:text-2xl'>
-            {pools.length ? fmtUsd(total, 2) : '—'}
-          </strong>
-        </div>
-        <div className='w-[62%] @min-[920px]/vms:w-full'>
-          <div
-            aria-hidden
-            className='my-1 flex h-1.5 gap-0.5 overflow-hidden rounded bg-muted sm:my-3 sm:h-2.5'
-          >
-            {total > 0 &&
-              pools.map((pool) => (
-                <i
+      {kind !== 'all' ? (
+        <VendorSummary kind={kind} vms={vms} />
+      ) : (
+        <div className='col-span-full flex items-center justify-between gap-1 border-t pt-2 @min-[920px]/vms:col-span-1 @min-[920px]/vms:block @min-[920px]/vms:border-0 @min-[920px]/vms:ps-[8%] @min-[920px]/vms:pt-0'>
+          <div className='items-center justify-between @min-[920px]/vms:flex'>
+            <span className='text-muted-foreground' title='北京时间'>
+              今日费用
+            </span>
+            <strong className='block text-sm sm:text-2xl'>
+              {pools.length ? fmtUsd(total, 2) : '—'}
+            </strong>
+          </div>
+          <div className='w-[62%] @min-[920px]/vms:w-full'>
+            <div
+              aria-hidden
+              className='my-1 flex h-1.5 gap-0.5 overflow-hidden rounded bg-muted sm:my-3 sm:h-2.5'
+            >
+              {total > 0 &&
+                pools.map((pool) => (
+                  <i
+                    key={pool}
+                    className={colors[pool]}
+                    style={{ flex: costs[pool] }}
+                  />
+                ))}
+            </div>
+            <div className='flex flex-wrap justify-between gap-1 text-[11px] sm:text-sm'>
+              {pools.map((pool) => (
+                <span
+                  className='inline-flex items-center gap-0.5 font-semibold sm:gap-1'
                   key={pool}
-                  className={colors[pool]}
-                  style={{ flex: costs[pool] }}
-                />
+                >
+                  <VendorIcon pool={pool} className='size-3 sm:size-4' />
+                  <span className='sr-only'>{MAIN_POOL_LABELS[pool]}</span>
+                  {fmtUsd(costs[pool], 2)}
+                </span>
               ))}
-          </div>
-          <div className='flex flex-wrap justify-between gap-1 text-[11px] sm:text-sm'>
-            {pools.map((pool) => (
-              <span
-                className='inline-flex items-center gap-0.5 font-semibold sm:gap-1'
-                key={pool}
-              >
-                <VendorIcon pool={pool} className='size-3 sm:size-4' />
-                <span className='sr-only'>{MAIN_POOL_LABELS[pool]}</span>
-                {fmtUsd(costs[pool], 2)}
-              </span>
-            ))}
+            </div>
           </div>
         </div>
-      </div>
+      )}
     </section>
   )
 }
