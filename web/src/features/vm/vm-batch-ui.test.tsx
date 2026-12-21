@@ -11,7 +11,6 @@ import { VmTable } from './vm-list-table'
 vi.mock('./vm-actions-context', () => ({ useVmActions: () => ({}) }))
 vi.mock('@/lib/api', () => ({ api: vi.fn() }))
 vi.mock('./vm-action-menu', () => ({ VmActionMenu: () => null }))
-vi.mock('./vm-owner-line', () => ({ VmRentedMark: () => null }))
 vi.mock('./vm-perms', () => ({
   useVmPerms: () => ({ admin: true, power: true, credential: true }),
 }))
@@ -100,6 +99,7 @@ describe('VM batch UI components', () => {
     const adminHtml = wrap(
       <VmBatchBar
         visibleVms={sampleVms}
+        pageIds={['vm-02']}
         selectedVms={[sampleVms[0]]}
         hiddenSelectedCount={1}
         perms={batchActionPermissions('admin')}
@@ -110,6 +110,9 @@ describe('VM batch UI components', () => {
       />
     )
     expect(adminHtml).toContain('已选 1 台')
+    expect(adminHtml).toContain('其他页已选 1 台')
+    expect(adminHtml).toContain('全选本页 (1)')
+    expect(adminHtml).toContain('全选筛选结果 (2)')
     expect(adminHtml).toContain('含 1 台不在当前筛选')
     expect(adminHtml).toContain('勾选受限 (1)')
     expect(adminHtml).toContain('勾选异常 (1)')
@@ -124,6 +127,7 @@ describe('VM batch UI components', () => {
     const userHtml = wrap(
       <VmBatchBar
         visibleVms={sampleVms}
+        pageIds={['vm-01', 'vm-02']}
         selectedVms={[sampleVms[0]]}
         hiddenSelectedCount={0}
         perms={batchActionPermissions('user')}
@@ -149,7 +153,7 @@ describe('VM batch UI components', () => {
       onToggleMany: () => undefined,
     }
     const batchTable = wrap(<VmTable vms={sampleVms} selection={selection} />)
-    expect(batchTable).toContain('aria-label="全选当前列表槽位"')
+    expect(batchTable).toContain('aria-label="全选本页槽位"')
     expect(batchTable).toContain('aria-label="选择 Alpha"')
     expect(batchTable).toContain('aria-selected="true"')
   })

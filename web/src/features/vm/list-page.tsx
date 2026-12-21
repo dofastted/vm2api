@@ -66,8 +66,8 @@ import { useVmWrite } from './use-vm-write'
 import { vmConfirmClass } from './vm-confirm-dialog'
 import { VmDeleteDialog } from './vm-delete-dialog'
 import { VmDialog } from './vm-dialog'
-import { VmTable } from './vm-list-table'
-import { VmListToolbar } from './vm-list-toolbar'
+import { pageRows, VmTable } from './vm-list-table'
+import { applicableSort, VmListToolbar } from './vm-list-toolbar'
 import { VmOverview, VmVendorTabs } from './vm-overview'
 import {
   filterVms,
@@ -328,7 +328,10 @@ export function VmListPage() {
     }
     return n
   }, [liveSelectedIds, visibleIdSet])
-  const orderedVisibleIds = useMemo(() => list.map((vm) => vm.id), [list])
+  const orderedVisibleIds = useMemo(
+    () => pageRows(list, page).rows.map((vm) => vm.id),
+    [list, page]
+  )
   const orderedVisibleIdsRef = useRef(orderedVisibleIds)
   orderedVisibleIdsRef.current = orderedVisibleIds
   const selectAnchorRef = useRef(selectAnchor)
@@ -470,24 +473,29 @@ export function VmListPage() {
         value={activeKind}
         className='@container/vms gap-3 sm:gap-5'
         onValueChange={(next) => {
-          setKind(next as VmKindFilter)
+          const nextKind = next as VmKindFilter
+          setKind(nextKind)
+          if (!applicableSort(sort, nextKind)) setSort('default')
           exitBatchMode()
           clearFilters()
         }}
       >
         <VmVendorTabs vms={slots} showGoogle={isAdmin}>
+          {activeKind === 'gemini' && gemini.isError && (
+            <GeminiMaintenanceLink />
+          )}
           <QueryGate
             loading={
-              vmsQ.isLoading ||
-              (!vmsQ.error &&
-                isAdmin &&
-                gemini.isLoading &&
-                (activeKind === 'gemini' ||
-                  (activeKind === 'all' && !vms.length)))
+              activeKind === 'gemini'
+                ? gemini.isLoading
+                : vmsQ.isLoading ||
+                  (!vmsQ.error &&
+                    isAdmin &&
+                    gemini.isLoading &&
+                    activeKind === 'all' &&
+                    !vms.length)
             }
-            error={
-              vmsQ.error ?? (activeKind === 'gemini' ? gemini.error : null)
-            }
+            error={activeKind === 'gemini' ? gemini.error : vmsQ.error}
             onRetry={refreshSlots}
             skeleton={<VmListSkeleton />}
           >
@@ -507,6 +515,7 @@ export function VmListPage() {
             <VmOverview vms={scoped} filter={filter} onFilter={changeFilter} />
             <section className='mt-3 min-w-0 sm:mt-5 @min-[920px]/vms:rounded-xl @min-[920px]/vms:border @min-[920px]/vms:bg-card @min-[920px]/vms:shadow-xs'>
               <VmListToolbar
+                kind={activeKind}
                 q={q}
                 onSearch={(value) => {
                   setQ(value)
@@ -543,6 +552,7 @@ export function VmListPage() {
               {canBatch && batchMode ? (
                 <VmBatchBar
                   visibleVms={list}
+                  pageIds={orderedVisibleIds}
                   selectedVms={selectedVms}
                   hiddenSelectedCount={hiddenSelectedCount}
                   perms={batchPerms}

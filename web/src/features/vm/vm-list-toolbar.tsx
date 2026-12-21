@@ -22,7 +22,12 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
-import { VM_STATES, type VmSortKey, type VmZoneFilter } from './vm-table'
+import {
+  VM_STATES,
+  type VmKindFilter,
+  type VmSortKey,
+  type VmZoneFilter,
+} from './vm-table'
 
 const sorts = [
   ['default', '默认排序', 'asc'],
@@ -30,15 +35,30 @@ const sorts = [
   ['rate', '成功率最低', 'asc'],
   ['requests', '今日请求', 'desc'],
   ['today', '今日花费 · 北京时间', 'desc'],
+  ['queue', '排队', 'desc'],
+  ['inflight', '在途', 'desc'],
+  ['seats', '会话占用', 'desc'],
+  ['tokens', '7 天 Token', 'desc'],
+  ['perReq', '7 天每请求花费', 'desc'],
   ['slot', '编号顺序', 'asc'],
   ['name', '邮箱 / 名称', 'asc'],
   ['expiry', '订阅到期', 'asc'],
   ['total', '全周期总消耗', 'desc'],
   ['cache', '缓存命中', 'desc'],
   ['remain', '5H 剩余', 'desc'],
+  ['7d', '7D 用量', 'desc'],
+  ['fable', 'Fable 用量', 'desc'],
+  ['models', '可用模型数', 'desc'],
 ] as const
 
+export function applicableSort(key: VmSortKey, kind: VmKindFilter) {
+  if (key === 'models') return kind === 'gemini'
+  if (key === 'fable') return kind === 'claude'
+  return true
+}
+
 export function VmListToolbar({
+  kind,
   q,
   onSearch,
   filter,
@@ -53,6 +73,7 @@ export function VmListToolbar({
   onRefresh,
   children,
 }: {
+  kind: VmKindFilter
   q: string
   onSearch: (q: string) => void
   filter: VmZoneFilter
@@ -68,6 +89,25 @@ export function VmListToolbar({
   children: ReactNode
 }) {
   const input = useRef<HTMLInputElement>(null)
+  const toolbar = useRef<HTMLElement>(null)
+  useEffect(() => {
+    const bar = toolbar.current
+    const section = bar?.parentElement
+    if (!bar || !section) return
+    // 供应商筛选与排序方向都会让吸顶栏换行。
+    const observer = new ResizeObserver(() => {
+      section.style.setProperty('--vm-toolbar-height', `${bar.offsetHeight}px`)
+    })
+    observer.observe(bar)
+    return () => observer.disconnect()
+  }, [])
+  const options = sorts
+    .filter(([key]) => applicableSort(key, kind))
+    .map(([key, label, direction]) => ({
+      key,
+      label: key === 'seats' && kind === 'gemini' ? '并发占用' : label,
+      direction,
+    }))
   useEffect(() => {
     function search(event: KeyboardEvent) {
       if (
@@ -103,6 +143,7 @@ export function VmListToolbar({
     'w-11 justify-center bg-card px-0 max-sm:data-[size=default]:h-11 max-sm:[&>span]:hidden! max-sm:[&>svg:last-child]:hidden sm:w-auto sm:gap-2 sm:px-3 data-[active=true]:border-primary'
   return (
     <search
+      ref={toolbar}
       aria-label='筛选与排序'
       className='sticky top-[var(--app-header-height)] z-10 mb-3 flex flex-wrap items-center gap-2 bg-background py-1.5 md:top-16 @min-[920px]/vms:static @min-[920px]/vms:mb-0 @min-[920px]/vms:bg-transparent @min-[920px]/vms:px-5 @min-[920px]/vms:py-4'
     >
@@ -156,16 +197,19 @@ export function VmListToolbar({
         <Select
           value={sort}
           onValueChange={(v) => {
-            const item = sorts.find(([key]) => key === v)
-            if (item) onSort(item[0], item[2])
+            const item = options.find(({ key }) => key === v)
+            if (item) onSort(item.key, item.direction)
           }}
         >
-          <SelectTrigger className={trigger} aria-label='排序字段'>
+          <SelectTrigger
+            className={trigger}
+            aria-label={`排序字段，${options.find((item) => item.key === sort)?.label}`}
+          >
             <ArrowDownUp />
             <SelectValue />
           </SelectTrigger>
           <SelectContent align='end'>
-            {sorts.map(([key, label]) => (
+            {options.map(({ key, label }) => (
               <SelectItem key={key} value={key}>
                 {label}
               </SelectItem>

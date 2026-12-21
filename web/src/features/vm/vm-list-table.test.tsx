@@ -37,7 +37,6 @@ vi.mock('./vm-action-menu', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./vm-action-menu')>()),
   VmActionMenu: () => null,
 }))
-vi.mock('./vm-owner-line', () => ({ VmRentedMark: () => null }))
 const perms = vi.hoisted(() => ({ admin: false }))
 vi.mock('./vm-perms', () => ({ useVmPerms: () => perms }))
 vi.mock('@tanstack/react-router', () => ({
@@ -160,6 +159,96 @@ describe('VM scheduling priority', () => {
 })
 
 describe('VM row interaction and health', () => {
+  function quickLook(slot: Vm, role = 'admin') {
+    const client = new QueryClient()
+    client.setQueryData(['panel', 'me'], { role })
+    return renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <VmRowDetail
+          id='look'
+          vm={slot}
+          now={Date.now()}
+          onOpenDetail={() => undefined}
+        />
+      </QueryClientProvider>
+    )
+  }
+
+  it('keeps slot probes admin-only and exposes scheduling to all three panel roles', () => {
+    const slot: Vm = {
+      id: 'bound',
+      node_id: 'vps',
+      proxy: { id: 'p', kind: 'local', host: 'localhost', latency_ms: 888 },
+    }
+    const admin = quickLook(slot)
+    expect(admin).toContain('出口为该节点本机')
+    expect(admin).toContain('点击探测出口')
+    expect(admin).not.toContain('888ms')
+    expect(admin).toContain('role="switch"')
+    expect(quickLook({ id: 'unbound' })).not.toContain('点击探测出口')
+    expect(
+      quickLook({
+        ...slot,
+        proxy: { ...slot.proxy!, blocked_reason: 'ipv6_disabled' },
+      })
+    ).not.toContain('点击探测出口')
+    for (const role of ['user', 'super', 'unknown']) {
+      const html = quickLook(slot, role)
+      expect(html).not.toContain('点击探测出口')
+      expect(html.includes('role="switch"')).toBe(role !== 'unknown')
+    }
+  })
+
+  it('separates live requests, queues and session capacity with missing, zero and unlimited readings', () => {
+    const codex = {
+      id: 'o',
+      platform: 'openai',
+      inflight: 1,
+      queue_depth: 0,
+      session_active: 3,
+      session_max: 0,
+      schedule_level: 7,
+    }
+    const html = quickLook(codex)
+    expect(html).toContain('在途 1')
+    expect(html).toContain('排队 0')
+    expect(html).toContain('调度等级 P7')
+    expect(html).toContain('会话占用 3 / 不限')
+    expect(quickLook({ ...codex, session_max: 5 })).toContain('会话占用 3 / 5')
+    expect(quickLook({ id: 'o', platform: 'openai' })).toContain(
+      '会话占用 — / —'
+    )
+    const claude = quickLook({ id: 'a', seats_used: 0, seats_max: 4 })
+    expect(claude).toContain('会话占位 0 / 4')
+    expect(claude).toContain('在途 —')
+    expect(claude).toContain('排队 —')
+    expect(claude).toContain('调度等级 —')
+  })
+
+  it('shows the concrete unavailable reason in ordinary and Google rows', () => {
+    const disabled: Vm['gemini'] = {
+      id: 'disabled',
+      name: 'Disabled',
+      proxy_id: 'p',
+      runtime_ready: false,
+      billing_ready: false,
+      kernel_version: '0.5.0',
+      created_at: null,
+      updated_at: null,
+      account: null,
+      auth_state: 'disabled',
+      auth_method: 'oauth',
+      models: [],
+    }
+    for (const gemini of [undefined, disabled]) {
+      const html = render({
+        gemini,
+        availability_state: 'unavailable',
+        unschedulable_text: '代理出口未就绪',
+      })
+      expect(html).toContain('>代理出口未就绪</span>')
+    }
+  })
   it('shows family limits and the waiting children on a Claude root seat', () => {
     const vm: Vm = {
       id: 'vm-01',

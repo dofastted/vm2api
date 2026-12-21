@@ -28,12 +28,7 @@ import {
   SLOT_LABEL,
 } from '@/lib/vm-health'
 import { platformLabel, slotCodeOf, slotRawEmail } from '@/lib/vm-kind'
-import {
-  claudeTier,
-  credentialStatus,
-  poolStatus,
-  vmSessionOccupancy,
-} from '@/lib/vm-status'
+import { claudeTier, credentialStatus, poolStatus } from '@/lib/vm-status'
 import {
   usageAccountForVm,
   vmCacheHitPct,
@@ -44,19 +39,24 @@ import {
 } from '@/lib/vm-usage'
 import { Button } from '@/components/ui/button'
 import { StatusMark } from '@/components/status-mark'
+import { meQueryOptions } from '@/features/auth/queries'
+import { ProxyChip } from '@/features/proxies/proxy-chip'
 import { AutoStopBadge } from './auto-stop-badge'
 import { CredentialLifecycleStrip } from './credential-lifecycle-panel'
 import { GeminiRowDetailQuota } from './gemini-account-quota'
-import { geminiCapacity } from './gemini-slot'
+import { SchedulableSwitch, vmSchedulableProps } from './schedulable-switch'
 import { riskFg } from './usage-meter'
 import {
   ClaudeQuotaObservations,
   VmQuotaActions,
   WindowBar,
 } from './usage-windows'
+import { batchActionPermissions } from './vm-action-permissions'
 import { useVmActions } from './vm-actions-context'
+import { VmRentedMark } from './vm-owner-line'
 import { useVmPerms } from './vm-perms'
 import { vmHealthQueryOptions, type VmHealthRange } from './vm-stats-model'
+import { listOccupancy } from './vm-table'
 import { codexWindowMode, summaryWindows, vmWindows } from './vm-windows'
 import { windowTiming } from './window-timing'
 
@@ -658,6 +658,45 @@ function RowDetailAccountStatus({ vm }: { vm: Vm }) {
   )
 }
 
+function QuickLookScheduling({ vm }: { vm: Vm }) {
+  const { data: me } = useQuery(meQueryOptions())
+  const { label, used, max, unlimited } = listOccupancy(vm)
+  const level = vm.schedule_level
+  return (
+    <div className='mb-3 flex flex-wrap items-center gap-x-4 gap-y-2 text-xs tabular-nums'>
+      <span>在途 {vm.inflight ?? '—'}</span>
+      <span>排队 {vm.queue_depth ?? '—'}</span>
+      <span>
+        调度等级{' '}
+        {level != null && level >= 1 && level <= 10 ? `P${level}` : '—'}
+      </span>
+      <span>
+        {label} {used ?? '—'} / {unlimited ? '不限' : (max ?? '—')}
+      </span>
+      {batchActionPermissions(me?.role).schedule && (
+        <span className='inline-flex items-center gap-2'>
+          调度
+          <SchedulableSwitch {...vmSchedulableProps(vm)} />
+        </span>
+      )}
+      {me?.role === 'admin' && (
+        <>
+          <VmRentedMark vm={vm} />
+          {!vm.gemini && (
+            <span className='inline-flex min-w-0 items-center gap-1'>
+              出口
+              <ProxyChip
+                vm={vm}
+                className='focus-visible:ring-2 focus-visible:ring-ring'
+              />
+            </span>
+          )}
+        </>
+      )}
+    </div>
+  )
+}
+
 function GeminiQuickLookSummary({
   vm,
   onOpenDetail,
@@ -691,8 +730,6 @@ function GeminiQuickLookSummary({
           ? geminiPlanLabel(env.account) || 'Google OAuth'
           : 'API Key'}
       </span>
-      <span>在途 {geminiCapacity(vm)}</span>
-      <span>排队 {vm.queue_depth ?? '—'}</span>
       <span>
         今日请求{' '}
         {env.usage?.today_requests == null
@@ -741,7 +778,6 @@ function QuickLookSummary({
   }
   const quickWindows = summaryWindows(vm, now)
   const today = vmTodayStats(vm, accounts)
-  const occ = vmSessionOccupancy(vm)
   const tier = claudeTier(vm)
   const statusTone = poolStatus(vm)
 
@@ -807,15 +843,6 @@ function QuickLookSummary({
             {tier.key !== 'none' ? tier.label || tier.text : platformLabel(vm)}
           </dd>
         </div>
-        {occ ? (
-          <div className='flex items-center gap-1.5'>
-            <dt className='text-muted-foreground'>占用</dt>
-            <dd className='font-mono font-medium tabular-nums'>
-              {occ.kind === 'gemini' ? '在途' : occ.label} {occ.used ?? '—'} /{' '}
-              {occ.max ?? '不限'}
-            </dd>
-          </div>
-        ) : null}
         <div className='flex items-center gap-1.5'>
           <dt className='text-muted-foreground'>今日请求</dt>
           <dd className='font-mono font-medium tabular-nums'>
@@ -864,6 +891,7 @@ export function VmRowDetail({
       <div className='mb-2 flex flex-wrap items-center justify-between gap-2'>
         <RowDetailAccountStatus vm={vm} />
       </div>
+      <QuickLookScheduling vm={vm} />
       <QuickLookSummary
         vm={vm}
         accounts={accounts}

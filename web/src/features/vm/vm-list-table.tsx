@@ -153,6 +153,15 @@ function Account({ vm, onDetail }: { vm: Vm; onDetail: () => void }) {
 }
 
 const pageSize = 20
+export function pageRows(vms: Vm[], page: number) {
+  const pages = Math.ceil(vms.length / pageSize)
+  const current = Math.max(1, Math.min(page, pages))
+  return {
+    pages,
+    current,
+    rows: vms.slice((current - 1) * pageSize, current * pageSize),
+  }
+}
 const grid =
   'grid items-center gap-x-2 @min-[920px]/vms:grid-cols-[minmax(190px,2fr)_minmax(80px,0.85fr)_1fr_minmax(145px,1.65fr)_0.85fr_1.1fr_0.9fr_88px] @min-[920px]/vms:gap-x-4 @min-[920px]/vms:px-5'
 const headers = [
@@ -185,11 +194,9 @@ export function VmTable({
   const [expanded, setExpanded] = useState<string | null>(null)
   const now = useNow(30_000, expanded !== null)
   const table = useRef<HTMLDivElement>(null)
-  const pages = Math.ceil(vms.length / pageSize)
-  const current = Math.min(page, pages)
-  const rows = vms.slice((current - 1) * pageSize, current * pageSize)
+  const { pages, current, rows } = pageRows(vms, page)
   const selected = selection
-    ? vms.filter((vm) => selection.selectedIds.has(vm.id)).length
+    ? rows.filter((vm) => selection.selectedIds.has(vm.id)).length
     : 0
   function turn(next: number) {
     setExpanded(null)
@@ -201,6 +208,7 @@ export function VmTable({
     if (e.defaultPrevented || !e.currentTarget.contains(e.target as Node))
       return
     if (e.key === 'Escape' && expanded === vm.id) {
+      e.preventDefault()
       setExpanded(null)
       e.currentTarget
         .querySelector<HTMLButtonElement>('[data-quick-look]')
@@ -231,7 +239,15 @@ export function VmTable({
         ref={table}
         tabIndex={-1}
         aria-label='槽位列表'
-        className='scroll-mt-28 space-y-2.5 outline-none @min-[920px]/vms:space-y-0'
+        className='scroll-mt-[var(--vm-offset)] space-y-2.5 outline-none [--vm-offset:calc(var(--app-header-height)+var(--vm-toolbar-height,56px)+8px)] md:[--vm-offset:calc(72px+var(--vm-toolbar-height,56px))] @min-[920px]/vms:space-y-0 @min-[920px]/vms:[--vm-offset:112px] [&_button]:scroll-mt-[var(--vm-offset)]'
+        onFocusCapture={(event) => {
+          if (
+            event.target !== event.currentTarget &&
+            event.currentTarget.contains(event.target)
+          ) {
+            event.target.scrollIntoView({ block: 'nearest' })
+          }
+        }}
       >
         <div
           role='row'
@@ -251,16 +267,16 @@ export function VmTable({
               {!index && selection && (
                 <Checkbox
                   checked={
-                    selected === vms.length
+                    selected === rows.length
                       ? true
                       : selected > 0
                         ? 'indeterminate'
                         : false
                   }
-                  aria-label='全选当前列表槽位'
+                  aria-label='全选本页槽位'
                   onCheckedChange={(checked) =>
                     selection.onToggleMany?.(
-                      vms.map((vm) => vm.id),
+                      rows.map((vm) => vm.id),
                       checked === true
                     )
                   }
