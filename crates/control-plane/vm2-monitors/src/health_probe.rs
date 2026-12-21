@@ -14,6 +14,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use gateway_proto::is_claude_56_model_id;
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use vm2_sched_helpers::dataplane::model_policy::ModelPolicy;
@@ -915,7 +916,10 @@ fn slot_allows_model(
                 if *a == b {
                     return true;
                 }
-                if fable51(a) != fable51(&b) || opus55(a) != opus55(&b) {
+                if fable51(a) != fable51(&b)
+                    || opus55(a) != opus55(&b)
+                    || is_claude_56_model_id(a) != is_claude_56_model_id(&b)
+                {
                     continue;
                 }
                 if a.starts_with(&format!("{b}-")) || b.starts_with(&format!("{a}-")) {

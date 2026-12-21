@@ -143,6 +143,29 @@ test('Sonnet 5.5 cache read is $0.10 per MTok', () => {
   assert.equal(c.cache_read_cost, 0.1)
 })
 
+test('Claude 5.6 canonical and dotted ids bill all five standard rates', () => {
+  const usage = {
+    input_tokens: 1_000_000,
+    output_tokens: 1_000_000,
+    cache_read_tokens: 1_000_000,
+    cache_creation_5m_tokens: 1_000_000,
+    cache_creation_1h_tokens: 1_000_000,
+  }
+  for (const [family, expected] of [
+    ['opus', [4, 20, 0.2, 5, 8]],
+    ['sonnet', [2, 10, 0.1, 2.5, 4]],
+  ]) {
+    const id = `claude-${family}-5-6`
+    assert.equal(resolvePrice(`claude-${family}-5.6`).id, id)
+    const c = calculateCost(usage, id)
+    assert.deepEqual(
+      [c.input_cost, c.output_cost, c.cache_read_cost, c.cache_creation_5m_cost, c.cache_creation_1h_cost],
+      expected,
+    )
+    assert.equal(calculateCost({ ...usage, speed: 'fast' }, id).mode, 'standard')
+  }
+})
+
 test('Fable 5 official: $10 / $50', () => {
   const c = calculateCost({ input_tokens: 100_000, output_tokens: 20_000 }, 'claude-fable-5')
   assert.equal(c.input_cost, 1)
@@ -272,7 +295,7 @@ test('GPT-5.5 official standard: $5 / $30 per MTok', () => {
   const c = calculateCost({ input_tokens: 200_000, output_tokens: 200_000 }, 'gpt-5.5')
   assert.equal(c.known, true)
   assert.equal(c.price_source, 'builtin')
-  assert.equal(c.price_version, 'builtin-2026-10-14')
+  assert.equal(c.price_version, 'builtin-2026-12-22')
   assert.equal(c.input_cost, 1)
   assert.equal(c.output_cost, 6)
   assert.equal(c.total_cost, 7)

@@ -1267,7 +1267,8 @@ impl CcNativeBuilder {
             .speed
             .as_deref()
             .map(|s| Value::String(s.to_owned()))
-            .or_else(|| extra.get("speed").filter(|v| !v.is_null()).cloned());
+            .or_else(|| extra.get("speed").filter(|v| !v.is_null()).cloned())
+            .filter(|_| !gateway_proto::is_claude_56_model_id(&model_lower));
         let service_tier = extra
             .get("service_tier")
             .filter(|v| !v.is_null())

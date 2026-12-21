@@ -1,6 +1,6 @@
 //! Three-layer USD pricing engine SSOT (`override > models.dev > builtin`) & quota sync-flush
 //! policy aligned 1:1 with `src/lib/admin/{builtin-rates,price-catalog,pricing}.mjs`
-//! (`BUILTIN_SOURCE = "builtin-2026-10-14"`).
+//! (`BUILTIN_SOURCE = "builtin-2026-12-22"`).
 
 use crate::error::parse_rfc3339_ms;
 use arc_swap::ArcSwap;
@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub const BUILTIN_PRICE_SOURCE: &str = "builtin";
-pub const BUILTIN_PRICE_VERSION: &str = "builtin-2026-12-19";
+pub const BUILTIN_PRICE_VERSION: &str = "builtin-2026-12-22";
 mod image_billing;
 pub use image_billing::*;
 pub const PRICING_CURRENCY: &str = "USD";
@@ -76,7 +76,7 @@ const fn band(
     }
 }
 
-/// Official Anthropic list-price snapshot (USD / 1M tokens) matching `builtin-rates.mjs:65-100` (26 models).
+/// Official Anthropic list-price snapshot (USD / 1M tokens) matching `builtin-rates.mjs`.
 const ANTHROPIC_RATES: &[AnthropicModelPrice] = &[
     AnthropicModelPrice {
         id: "claude-fable-5",
@@ -111,6 +111,13 @@ const ANTHROPIC_RATES: &[AnthropicModelPrice] = &[
     AnthropicModelPrice {
         id: "claude-mythos-5-2",
         standard: band(8.0, 40.0, 0.2, 10.0, 16.0),
+        fast: None,
+        long_tier: None,
+    },
+    AnthropicModelPrice {
+        id: "claude-opus-5-6",
+        standard: band(4.0, 20.0, 0.2, 5.0, 8.0),
+        // Fast is Google Cloud only. This table has no channel discriminator.
         fast: None,
         long_tier: None,
     },
@@ -165,6 +172,12 @@ const ANTHROPIC_RATES: &[AnthropicModelPrice] = &[
     AnthropicModelPrice {
         id: "claude-3-opus",
         standard: band(15.0, 75.0, 1.5, 18.75, 30.0),
+        fast: None,
+        long_tier: None,
+    },
+    AnthropicModelPrice {
+        id: "claude-sonnet-5-6",
+        standard: band(2.0, 10.0, 0.1, 2.5, 4.0),
         fast: None,
         long_tier: None,
     },
@@ -239,7 +252,7 @@ const ANTHROPIC_RATES: &[AnthropicModelPrice] = &[
     },
 ];
 
-/// Full 47-entry `BUILTIN_ALIASES` table matching `builtin-rates.mjs:360-408`.
+/// `BUILTIN_ALIASES` table matching `builtin-rates.mjs`.
 const BUILTIN_ALIASES: &[(&str, &str)] = &[
     ("fable", "claude-fable-5"),
     ("mythos", "claude-mythos-5"),
@@ -252,6 +265,8 @@ const BUILTIN_ALIASES: &[(&str, &str)] = &[
     ("claude-mythos-5.2", "claude-mythos-5-2"),
     ("claude-opus-5.5", "claude-opus-5-5"),
     ("claude-sonnet-5.5", "claude-sonnet-5-5"),
+    ("claude-opus-5.6", "claude-opus-5-6"),
+    ("claude-sonnet-5.6", "claude-sonnet-5-6"),
     ("claude-haiku-5.5", "claude-haiku-5-5"),
     ("claude-haiku-3-5", "claude-3-5-haiku"),
     ("gpt-3.5-turbo-0125", "gpt-3.5-turbo"),
@@ -1308,7 +1323,7 @@ impl CompiledCatalog {
 }
 
 // ============================================================================
-// Builtin 3-Platform Rate Tables (Anthropic 26 + OpenAI 59 + Google 17)
+// Builtin 3-Platform Rate Tables (Anthropic 28 + OpenAI 59 + Google 20)
 // ============================================================================
 
 #[derive(Clone, Copy, Default)]
@@ -3795,13 +3810,34 @@ mod tests {
 
     #[test]
     fn pricing_builtin_counts_aliases_and_decorations_match_node_ssot() {
-        assert_eq!(anthropic_builtin_map().len(), 26);
+        assert_eq!(anthropic_builtin_map().len(), 28);
         assert_eq!(openai_builtin_map().len(), 59);
         assert_eq!(google_builtin_map().len(), 20);
-        assert_eq!(BUILTIN_ALIASES.len(), 48);
+        assert_eq!(BUILTIN_ALIASES.len(), 50);
 
         let cat = PriceCatalog::new();
-        assert_eq!(cat.list_catalog(0).len(), 26 + 59 + 20);
+        assert_eq!(cat.list_catalog(0).len(), 28 + 59 + 20);
+        for (family, input) in [("opus", 4.0), ("sonnet", 2.0)] {
+            let id = format!("claude-{family}-5-6");
+            let alias = format!("claude-{family}-5.6");
+            assert_eq!(cat.resolve_price(&alias, 0).unwrap().id, id);
+            let usage = UnifiedPricingInput {
+                input_tokens: 1_000_000,
+                output_tokens: 1_000_000,
+                cache_read_tokens: 1_000_000,
+                cache_creation_tokens: 2_000_000,
+                cache_creation_5m_tokens: 1_000_000,
+                cache_creation_1h_tokens: 1_000_000,
+                ..Default::default()
+            };
+            let cost = cat.calculate_cost(&id, &usage, 1.0, 0);
+            assert_eq!(cost.db_pricing_model(), id);
+            close(cost.input_cost, input);
+            close(cost.output_cost, input * 5.0);
+            close(cost.cache_read_cost, input * 0.05);
+            close(cost.cache_creation_5m_cost, input * 1.25);
+            close(cost.cache_creation_1h_cost, input * 2.0);
+        }
         assert!(cat.resolve_price("gemini-3.1-flash-image", 0).is_none());
 
         // Family & dated aliases + vendor/bracket/ag-/variant/preview decorations

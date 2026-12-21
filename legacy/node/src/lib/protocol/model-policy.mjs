@@ -45,6 +45,14 @@ const FABLE_51_LEGACY_ID = 'claude-fable-5.1'
 const OPUS_55_ID = 'claude-opus-5-5'
 const OPUS_55_LEGACY_ID = 'claude-opus-5.5'
 const SONNET_55_ID = 'claude-sonnet-5-5'
+const OPUS_56_ID = 'claude-opus-5-6'
+const SONNET_56_ID = 'claude-sonnet-5-6'
+const DOTTED_IDS = new Map([
+  [FABLE_51_LEGACY_ID, FABLE_51_ID],
+  [OPUS_55_LEGACY_ID, OPUS_55_ID],
+  ['claude-opus-5.6', OPUS_56_ID],
+  ['claude-sonnet-5.6', SONNET_56_ID],
+])
 const HAIKU_55_ID = 'claude-haiku-5-5'
 const OPUS_55_COMPUTER_FROM = 'computer_20251124'
 const OPUS_55_COMPUTER_TO = 'computer_toolset_20260801'
@@ -326,6 +334,21 @@ export function seedDefaultPolicy() {
     aliases: ['sonnet'],
   })
 
+  add(SONNET_56_ID, {
+    display_name: 'Sonnet 5.6',
+    family: 'sonnet',
+    sort: 32,
+    capabilities: CAP_ADAPTIVE_ONLY,
+    betas: { pass_context_1m: true },
+    params: {
+      max_tokens_default: 128000,
+      max_tokens_cap: 128000,
+      on_enabled: 'convert_to_adaptive',
+      default_effort: 'medium',
+    },
+    aliases: ['claude-sonnet-5.6'],
+  })
+
   add('claude-opus-5', {
     display_name: 'Opus 5',
     family: 'opus',
@@ -357,6 +380,21 @@ export function seedDefaultPolicy() {
       default_effort: 'medium',
     },
     aliases: [OPUS_55_LEGACY_ID],
+  })
+
+  add(OPUS_56_ID, {
+    display_name: 'Opus 5.6',
+    family: 'opus',
+    sort: 37,
+    capabilities: CAP_ADAPTIVE_ONLY,
+    betas: { pass_context_1m: true },
+    params: {
+      max_tokens_default: 128000,
+      max_tokens_cap: 128000,
+      on_enabled: 'convert_to_adaptive',
+      default_effort: 'medium',
+    },
+    aliases: ['claude-opus-5.6'],
   })
 
   add('claude-fable-5', {
@@ -452,8 +490,7 @@ export function seedDefaultPolicy() {
       fable: 'claude-fable-5',
       'claude-fable-5.2': FABLE_52_ID,
       'claude-mythos-5.2': MYTHOS_52_ID,
-      [FABLE_51_LEGACY_ID]: FABLE_51_ID,
-      [OPUS_55_LEGACY_ID]: OPUS_55_ID,
+      ...Object.fromEntries(DOTTED_IDS),
     },
     catalog_mode: 'policy_only',
   }
@@ -487,10 +524,9 @@ export function normalizePolicy(raw) {
   if (raw.models && typeof raw.models === 'object') {
     // Old releases stored the unsupported dotted id. Preserve its overrides;
     // an explicitly configured canonical entry wins field-by-field below.
-    models[FABLE_51_ID] = deepMergeEntry(models[FABLE_51_ID], raw.models[FABLE_51_LEGACY_ID])
-    models[OPUS_55_ID] = deepMergeEntry(models[OPUS_55_ID], raw.models[OPUS_55_LEGACY_ID])
+    for (const [dotted, id] of DOTTED_IDS) models[id] = deepMergeEntry(models[id], raw.models[dotted])
     for (const [id, cfg] of Object.entries(raw.models)) {
-      if (!id || id === FABLE_51_LEGACY_ID || id === OPUS_55_LEGACY_ID) continue
+      if (!id || DOTTED_IDS.has(id)) continue
       const base =
         models[id] ||
         entry({
@@ -511,26 +547,15 @@ export function normalizePolicy(raw) {
       models[id] = deepMergeEntry(base, cfg)
     }
   }
-  models[FABLE_51_ID].aliases = [
-    ...new Set([
-      FABLE_51_LEGACY_ID,
-      ...[raw.models?.[FABLE_51_LEGACY_ID]?.aliases, raw.models?.[FABLE_51_ID]?.aliases].flatMap((aliases) =>
-        Array.isArray(aliases) ? aliases : [],
-      ),
-    ]),
-  ]
-  if ('id' in models[FABLE_51_ID]) models[FABLE_51_ID].id = FABLE_51_ID
-  models[OPUS_55_ID].aliases = [
-    ...new Set([
-      OPUS_55_LEGACY_ID,
-      ...[raw.models?.[OPUS_55_LEGACY_ID]?.aliases, raw.models?.[OPUS_55_ID]?.aliases].flatMap((aliases) =>
-        Array.isArray(aliases) ? aliases : [],
-      ),
-    ]),
-  ]
-  if ('id' in models[OPUS_55_ID]) models[OPUS_55_ID].id = OPUS_55_ID
+  for (const [dotted, id] of DOTTED_IDS) {
+    const names = [raw.models?.[dotted]?.aliases, raw.models?.[id]?.aliases].flatMap((aliases) =>
+      Array.isArray(aliases) ? aliases : [],
+    )
+    models[id].aliases = [...new Set([dotted, ...names])]
+    if ('id' in models[id]) models[id].id = id
+  }
   for (const [id, cfg] of Object.entries(models)) {
-    if (cfg.params?.on_enabled === 'convert_to_adaptive' && id !== OPUS_55_ID) {
+    if (cfg.params?.on_enabled === 'convert_to_adaptive' && ![OPUS_55_ID, OPUS_56_ID, SONNET_56_ID].includes(id)) {
       cfg.params = { ...cfg.params, on_enabled: 'passthrough' }
     }
     // Older panel rows copied adaptive-only onto models that still accept
@@ -557,8 +582,7 @@ export function normalizePolicy(raw) {
   const aliases = { ...seed.aliases, ...(raw.aliases || {}) }
   for (const [alias, target] of Object.entries(aliases)) {
     const normalized = String(target).trim().toLowerCase()
-    if (normalized === FABLE_51_LEGACY_ID) aliases[alias] = FABLE_51_ID
-    if (normalized === OPUS_55_LEGACY_ID) aliases[alias] = OPUS_55_ID
+    if (DOTTED_IDS.has(normalized)) aliases[alias] = DOTTED_IDS.get(normalized)
   }
   aliases[FABLE_51_LEGACY_ID] = FABLE_51_ID
   aliases[OPUS_55_LEGACY_ID] = OPUS_55_ID
@@ -596,7 +620,7 @@ function heuristicCapabilities(modelId = '') {
   if (/claude-haiku-5/.test(m)) return { ...CAP_HAIKU_55 }
   if (m.includes('haiku') || /claude-3[.-]/.test(m)) return { ...CAP_HAIKU }
   if (/claude-(sonnet|opus)-4-5/.test(m)) return { ...CAP_SONNET45 }
-  if (/claude-(?:opus|sonnet)-5(?:-5|\.5)(?![0-9])/.test(m) || /claude-(?:fable|mythos)-5/.test(m)) {
+  if (/claude-(?:opus|sonnet)-5[-.][56](?![0-9])/.test(m) || /claude-(?:fable|mythos)-5/.test(m)) {
     return { ...CAP_ADAPTIVE_ONLY }
   }
   if (/claude-(?:opus|sonnet)-5/.test(m) || /claude-opus-4-[78]/.test(m)) {
@@ -781,7 +805,10 @@ export function isModelEnabled(modelId = '') {
 }
 
 export function getCapabilities(modelId = '') {
-  return getModelEntry(modelId).capabilities
+  const { id, capabilities } = getModelEntry(modelId)
+  // A manually cloned 5.5 entry may still advertise between_tools. Keep its stored settings intact.
+  if (id === SONNET_56_ID || id === OPUS_56_ID) return { ...capabilities, supports_between_tools: false }
+  return capabilities
 }
 
 /**
@@ -1034,9 +1061,9 @@ function applyHaiku55Thinking(body) {
 }
 
 /**
- * Opus 5.5 and Sonnet 5.5 reject forced tool choice and legacy thinking.
+ * Opus and Sonnet 5.5/5.6 reject forced tool choice and legacy thinking.
  * Preserve tool choice and strictness; incompatible caller contracts are
- * rejected at ingress. Computer migration is Opus-only.
+ * rejected at ingress. Sonnet 5.6 also requires the computer toolset.
  * The patched CLI forwards caller fields, so this has to happen before the hop.
  */
 export function applyModelRequestRules(body = {}) {
@@ -1047,16 +1074,17 @@ export function applyModelRequestRules(body = {}) {
     if (canonical === HAIKU_55_ID) body.model = canonical
     return applyHaiku55Thinking(body)
   }
-  const opus55 = isOpus55Model(body.model)
-  if (!opus55 && canonical !== SONNET_55_ID) return body
-  if (canonical === OPUS_55_ID || canonical === SONNET_55_ID) body.model = canonical
+  const is56 = canonical === OPUS_56_ID || canonical === SONNET_56_ID
+  const migrateComputer = isOpus55Model(body.model) || is56
+  if (!migrateComputer && canonical !== SONNET_55_ID) return body
+  if (is56 || canonical === OPUS_55_ID || canonical === SONNET_55_ID) body.model = canonical
   if (body.thinking && typeof body.thinking === 'object') {
     const type = String(body.thinking.type || '').toLowerCase()
     if (type === 'disabled' || type === 'enabled' || body.thinking.budget_tokens != null) {
       body.thinking = adaptiveOnlyThinking(body.thinking)
     }
   }
-  if (opus55 && Array.isArray(body.tools)) {
+  if (migrateComputer && Array.isArray(body.tools)) {
     body.tools = body.tools.map((tool) => {
       if (!tool || typeof tool !== 'object') return tool
       if (tool.type !== OPUS_55_COMPUTER_FROM) return tool
@@ -1123,15 +1151,7 @@ export function getPolicyCatalogIds({ enabledOnly = false } = {}) {
 export function filterPublicModelIds(workerIds = []) {
   if (!loaded) loadModelPolicy()
   const mode = policy.catalog_mode || 'policy_only'
-  const ids = [
-    ...new Set(
-      (workerIds || []).filter(Boolean).map((id) => {
-        if (id === FABLE_51_LEGACY_ID) return FABLE_51_ID
-        if (id === OPUS_55_LEGACY_ID) return OPUS_55_ID
-        return id
-      }),
-    ),
-  ]
+  const ids = [...new Set((workerIds || []).filter(Boolean).map((id) => DOTTED_IDS.get(id) ?? id))]
 
   if (mode === 'worker_only') {
     return policy.models.auto?.enabled === false || ids.includes('auto') ? ids : [...ids, 'auto']
@@ -1158,7 +1178,7 @@ export function syncWorkerModelsIntoPolicy(workerIds = [], { displayNameOf = nul
   const added = []
   const enabled = policy.catalog_mode === 'worker_only'
   for (const workerId of workerIds || []) {
-    const id = workerId === FABLE_51_LEGACY_ID ? FABLE_51_ID : workerId === OPUS_55_LEGACY_ID ? OPUS_55_ID : workerId
+    const id = DOTTED_IDS.get(workerId) ?? workerId
     if (!id || !isCatalogModelId(id)) continue
     if (/^gpt/i.test(id)) continue
     if (policy.models[id]) continue
@@ -1230,7 +1250,7 @@ export function validateBetweenToolsThinking(body = {}, { code = 'thinking_incom
     error.body = { type: 'error', error: { type: 'invalid_request_error', code, message } }
     throw error
   }
-  if (getModelEntry(body.model).capabilities.supports_between_tools !== true)
+  if (getCapabilities(body.model).supports_between_tools !== true)
     invalid('The selected model does not support between_tools thinking.')
   if (Object.keys(body.thinking).some((key) => key !== 'type'))
     invalid('between_tools thinking accepts only type; additional thinking fields are not supported.')

@@ -22,6 +22,10 @@ import {
 } from '../../src/lib/admin/key-scope.mjs'
 import { classifyAnthropicModelTier, poolAllowsModel } from '../../src/lib/protocol/pool-model-policy.mjs'
 import { modelMatchesAllowlist } from '../../src/lib/pool/slot-model-gate.mjs'
+import { gatewayModelCatalog, resolveCatalogModel } from '../../src/lib/protocol/models.mjs'
+import { normalizePolicy } from '../../src/lib/protocol/model-policy.mjs'
+import { modelSupportsFastMode, prepareAnthropicRequest } from '../../src/lib/protocol/anthropic-policy.mjs'
+import { minCacheableTokens } from '../../src/lib/protocol/cache-ttl.mjs'
 
 const claude = { id: 'vm-01', platform: 'anthropic' }
 const codex = { id: 'vm-02', platform: 'openai', family: 'codex' }
@@ -399,6 +403,39 @@ test('keyScopeFromRequest preserves resource and tenant permission_tier without 
     assert.equal(tenantScope.permission_tier, 'tenant')
     assert.equal(keyAllowsVm(tenantScope, claude), true)
     assert.equal(keyAllowsVm(tenantScope, codex), false)
+  }
+})
+
+test('Claude 5.6 defaults preserve manual policy and pinned family aliases', () => {
+  const { data } = gatewayModelCatalog({ groupType: 'anthropic' })
+  assert.equal(resolveCatalogModel('opus').model, 'claude-opus-5')
+  assert.equal(resolveCatalogModel('sonnet').model, 'claude-sonnet-5-5')
+  for (const family of ['opus', 'sonnet']) {
+    const id = `claude-${family}-5-6`
+    const dotted = `claude-${family}-5.6`
+    const rows = data.filter((row) => row.id === id)
+    assert.equal(rows.length, 1)
+    assert.equal(rows[0].max_tokens, 128000)
+    assert.equal(rows[0].max_input_tokens, 1000000)
+    assert.equal(resolveCatalogModel(dotted).model, id)
+    assert.equal(minCacheableTokens(dotted), 512)
+    assert.equal(modelSupportsFastMode(id), false)
+    const saved = normalizePolicy({
+      models: {
+        [dotted]: { aliases: ['private'], params: { default_effort: 'low' } },
+        [id]: { enabled: false, display_name: 'Custom' },
+      },
+    })
+    assert.equal(saved.models[dotted], undefined)
+    assert.equal(saved.models[id].enabled, false)
+    assert.equal(saved.models[id].display_name, 'Custom')
+    assert.equal(saved.models[id].params.default_effort, 'low')
+    assert.deepEqual(saved.models[id].aliases, [dotted, 'private'])
+    assert.deepEqual(normalizePolicy(saved), saved)
+    assert.throws(() => prepareAnthropicRequest({ model: dotted, thinking: { type: 'between_tools' } }), {
+      status: 400,
+      message: /between_tools/,
+    })
   }
 })
 
