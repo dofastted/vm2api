@@ -1,6 +1,6 @@
 # Rust 业务流与 PostgreSQL、Redis 迁移跟踪
 
-**P0 进展**　[#4645](https://github.com/dofastted/vm2api/pull/4645) 已将代理迁移改为 `056`。两个独立的 Rust 网关在基线中确实能同时用掉最后一次额度。当前优先做 PG 次数预留、Redis 快速拒绝和 Rust 流式结算。[查看双进程验证及上线边界](p0.md)。
+**P0 进展**　[代码 #4772](https://github.com/dofastted/vm2api/pull/4772) 已同步 `dev b7564d184`，保留调度器 056、次数预留 057，代理迁移与 [#4645](https://github.com/dofastted/vm2api/pull/4645) 统一为 058。[双网关执行位授权与性能](execution.md)记录 P0-4 和 P0-5。共享模式默认关闭。[硬额度及迁移边界](p0.md)与以下首轮审计基线分开阅读。
 
 本次以 `dev` 的 [1b8c73783](https://github.com/dofastted/vm2api/commit/1b8c73783) 为基线，日期取该提交的 2026-12-21。另查 [#4645 的 0284fff8c](https://github.com/dofastted/vm2api/pull/4645)，其独有改动单独列出。项目里的 PG 指 PostgreSQL。下表描述仓库默认行为，线上路由、缓存开关和数据库版本没有实测。
 
@@ -20,6 +20,8 @@
 | P0-1 | 分支修复已推送，隔离库通过 | `vm2-store` 迁移、部署预检 | 旧代理版本按文件、校验和及列定义核验。上线前仍需用同版备份演练恢复 |
 | P0-2 | 统一入口已在本地实现，定向验证通过 | `gateway-bin`、`gateway-upstream`、`gateway-store` | 两进程争用一次 SSE 额度只有一个能派发。四种 Redis 配置下结果相同。完整网关回归有 4 项基线失败 |
 | P0-3 | [出站时序和隔离实验](dispatch.md) | `scheduler-core`、网关、对账 | 分开验证调度交接、收包、返回与结算。补齐持久入站、执行位恢复、流中断证据和跨节点接管 |
+| P0-4 | [共享授权已接入](execution.md) | Rust 调度器、状态 Redis | 兼容、优先级和候选选择留在引擎。所有权按节点统一申请和释放，满载等待释放通知 |
+| P0-5 | [两进程对照与故障验证](execution.md) | 双网关、PG、Redis、模拟上游 | 静态分片和共享容量交错测试。跨进程超占、退化、硬额度、重启和结算分开核验 |
 | P1-1 | 有历史数据，待复测 | `vm2-panel` 面板及 `vm2-store` | 同数据量和连接池复测密钥热读与风险聚合，分离借池、SQL、投影、压缩耗时。把新旧版本、错误数及 p95 一起归档 |
 | P1-2 | 分支已实现部分保护，待集成 | `vm2-gemini-admin`、`vm2-panel`、`gateway-bin/cp_wire`、集成列表 | 验证并发冷读只构建一次，代理写入不拖住列表，失效后旧构建不能覆盖新结果，核对字段、权限、分页和更新可见时间 |
 | P1-3 | 待定策略 | `gateway-store` 缓存与限流、`vm2-store` 失效桥接 | 热读与状态键分别观测。双 Redis、单 Redis、无 Redis、断线恢复均跑两进程用例，硬配额不得因降级超发 |
