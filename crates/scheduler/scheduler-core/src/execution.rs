@@ -22,8 +22,18 @@ pub type Claim<'a> = Pin<
     >,
 >;
 
+/// A request can wait on several compatible nodes but can obtain only one
+/// permit. Keep its place across unsuccessful cross-process races.
+pub trait ExecutionWait: Send + Sync {
+    fn update(&mut self, nodes: &[NodeKey]);
+    fn retry_ready(&self, node: &NodeKey) -> bool;
+}
+
 pub trait ExecutionBoard: Send + Sync {
     fn claim<'a>(&'a self, node: &'a NodeKey, capacity: u32) -> Claim<'a>;
     /// A notification is a hint to re-run authorization, never a grant.
     fn listen(&self) -> broadcast::Receiver<NodeKey>;
+    fn waiter(&self) -> Option<Box<dyn ExecutionWait + '_>> {
+        None
+    }
 }

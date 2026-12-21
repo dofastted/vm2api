@@ -19,6 +19,63 @@ function checkAlignment(rows) {
     assert.ok(sum <= r.handoff && r.handoff - sum < pathParts.length, 'invalid dispatch timeline')
   }
 }
+const coordination = ['grant', 'busy', 'sleep', 'residual', 'rounding']
+const counters = ['misses', 'wakes', 'suppressed']
+const streamParts = ['handoff', 'pg', 'queue', 'work', 'other']
+function streamTail(rows) {
+  // dual::send routes every third benchmark ID to the second node only.
+  const restricted = (r) => Number(r.id.slice('bench-'.length)) % 3 === 0
+  const streams = rows.filter((r) => r.stream).sort((a, b) => b.handoff - a.handoff)
+  assert.ok(streams.every((r) => /^bench-\d+$/.test(r.id) && (!restricted(r) || r.slot === 2)))
+  const slow = streams.slice(0, Math.ceil(streams.length * 0.05)).map((r) => ({
+    ...r,
+    work: r.sched - r.queue,
+    other: r.handoff - r.pg - r.sched,
+  }))
+  return [
+    ...streamParts.map((k) => mean(slow, k, 1000)),
+    stats(streams.filter(restricted), 'handoff'),
+    stats(
+      streams.filter((r) => !restricted(r)),
+      'handoff',
+    ),
+  ]
+}
+const mean = (rows, key, unit = 1) => (rows.reduce((sum, r) => sum + r[key], 0) / rows.length / unit).toFixed(3)
+function diagnostics(rows, runs) {
+  if (!runs[0].releases?.length) return Array(diagnosticFields.length).fill('')
+  const batches = runs.flatMap((run) => run.releases.map(([size, lag, write]) => ({ size, lag, write })))
+  const samples = rows.map((r) => {
+    assert.equal(r.wins, 1)
+    const residual = r.sched - r.sleep - r.grant - r.busy
+    assert.ok(residual >= -2, 'overlapping coordination durations')
+    return { ...r, suppressed: r.suppressed ?? 0, residual, rounding: r.sleep - r.queue }
+  })
+  // Same requests for every component. Independent percentiles are not additive.
+  samples.sort((a, b) => b.sched - b.queue - (a.sched - a.queue))
+  const tail = samples.slice(0, Math.ceil(samples.length * 0.05))
+  const atP95 = samples[samples.length - Math.ceil(samples.length * 0.95)]
+  return [
+    ...coordination.map((k) => stats(samples, k)),
+    ...counters.map((k) => mean(samples, k)),
+    mean(batches, 'size'),
+    stats(batches, 'lag'),
+    stats(batches, 'write'),
+    ...coordination.map((k) => mean(tail, k, 1000)),
+    ...counters.map((k) => mean(tail, k)),
+    ...coordination.map((k) => (atP95[k] / 1000).toFixed(3)),
+    ...counters.map((k) => atP95[k]),
+  ]
+}
+const diagnosticFields = [
+  ...coordination,
+  ...counters.map((k) => k + '_avg'),
+  'batch_avg',
+  'oldest_release_wait',
+  'release_rtt',
+  ...[...coordination, ...counters].map((k) => 'slow5_mean_' + k),
+  ...[...coordination, ...counters].map((k) => 'at_p95_' + k),
+]
 function stats(rows, field) {
   const values = rows
     .map((r) => r[field])
@@ -113,6 +170,8 @@ function report(label, runs) {
       ),
       ...pathParts.map((k) => stats(stream, k)),
       ...ingress(rows),
+      ...diagnostics(rows, runs),
+      ...(runs[0].pids ? streamTail(rows) : Array(streamParts.length + 2).fill('')),
     ].join(','),
   )
 }
@@ -154,6 +213,10 @@ console.log(
     'tail_attempts_missing',
     ...pathParts.map((k) => 'sse_' + k),
     ...timingColumns,
+    ...diagnosticFields,
+    ...streamParts.map((k) => 'slow5_sse_mean_' + k),
+    'handoff_sse_restricted',
+    'handoff_sse_flexible',
   ].join(','),
 )
 for (const path of process.argv.slice(2)) {
@@ -163,6 +226,10 @@ for (const path of process.argv.slice(2)) {
   const run = JSON.parse(line.slice('DISPATCH '.length))
   if (run.pids) {
     if (run.rows.some(r => r.ingress_id != null)) checkAlignment(run.rows)
+    if (path.endsWith('-previous.out')) {
+      assert.equal(run.mode, 'shared')
+      run.mode = 'previous'
+    }
     assert.equal(new Set(run.pids).size, 2)
     assert.equal(new Set(run.rows.map((r) => r.id)).size, 84)
     assert.equal(run.rows.length, 84)
