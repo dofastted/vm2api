@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
-import { Trash2 } from 'lucide-react'
+import { Clock3, Save, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { validTimezone } from '@/lib/timezone'
@@ -232,14 +232,10 @@ function structureEqual(a: ScheduleStructure, b: ScheduleStructure) {
 export function VmTestSchedule({
   vm,
   models,
-  clockIcon,
-  saveIcon,
   active = true,
 }: {
   vm: Vm
   models: { id: string }[]
-  clockIcon?: React.ReactNode
-  saveIcon?: React.ReactNode
   active?: boolean
 }) {
   const codex = isCodexVm(vm)
@@ -486,7 +482,7 @@ export function VmTestSchedule({
     <section className='space-y-3 border-t pt-3'>
       <div className='flex items-center justify-between gap-3'>
         <h3 className='flex items-center gap-1.5 text-sm font-medium'>
-          {clockIcon} 定时测试
+          <Clock3 className='size-4' /> 定时测试
         </h3>
         <div className='flex items-center gap-2'>
           {dirty && loaded.current ? (
@@ -739,7 +735,7 @@ export function VmTestSchedule({
               }
               loading={save.isPending}
             >
-              {saveIcon}
+              <Save />
               {deleted
                 ? enabled
                   ? '重建并启用'

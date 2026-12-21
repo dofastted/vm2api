@@ -6,15 +6,6 @@ export function supportsVmTerminal(vm: Vm) {
   return vm.node_platform !== 'darwin' && !isHostRuntimeVm(vm)
 }
 
-/** 内核故障的清理链还会调用 /recover，仅有调度权限时不能发起。 */
-export function canRecoverVm(
-  vm: Pick<Vm, 'restriction_reason'>,
-  recover: boolean,
-  power: boolean
-) {
-  return recover && (vm.restriction_reason !== 'kernel_faulted' || power)
-}
-
 export type VmBatchPermissions = {
   recover: boolean
   schedule: boolean

@@ -402,7 +402,7 @@ function CalloutAction({
 }: {
   icon: ReactNode
   children: ReactNode
-  onClick: React.MouseEventHandler<HTMLButtonElement>
+  onClick: () => void
 }) {
   return (
     <button
@@ -552,9 +552,7 @@ export function BladeCallout({
             perms.power ? (
               <CalloutAction
                 icon={<LifeBuoy />}
-                onClick={(event) =>
-                  actions.openRecovery(vm, event.currentTarget)
-                }
+                onClick={() => actions.openRecovery(vm)}
               >
                 恢复服务
               </CalloutAction>
@@ -562,7 +560,7 @@ export function BladeCallout({
           ) : canCred ? (
             <CalloutAction
               icon={<Link2 />}
-              onClick={(event) => actions.openReauth(vm, event.currentTarget)}
+              onClick={() => actions.openReauth(vm)}
             >
               重新授权
             </CalloutAction>
@@ -596,7 +594,7 @@ export function BladeCallout({
           canCred ? (
             <CalloutAction
               icon={<Download />}
-              onClick={(event) => actions.openReauth(vm, event.currentTarget)}
+              onClick={() => actions.openReauth(vm)}
             >
               绑定凭证
             </CalloutAction>

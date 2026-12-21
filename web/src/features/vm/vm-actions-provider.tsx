@@ -54,10 +54,7 @@ import { vmPermsFor } from '@/features/vm/vm-perms'
 import { VmSeats } from '@/features/vm/vm-rack-blade'
 import { VmReauthDialog } from '@/features/vm/vm-reauth-dialog'
 import { VmRecoveryDialog } from '@/features/vm/vm-recovery-dialog'
-import { ListTestDialog } from '@/features/vm/vm-test-dialog'
-import { batchActionPermissions } from './vm-action-permissions'
-import { VmConfirmDialog } from './vm-confirm-dialog'
-import type { VmDialogProps } from './vm-dialog'
+import { VmTestDialog } from '@/features/vm/vm-test-dialog'
 
 // 统计弹窗带 recharts（约 100 KB gzip），只在点开时加载，不拖慢虚拟机列表和密钥页首屏。
 const VmStatsDialog = lazy(() =>
@@ -90,7 +87,6 @@ export function VmActionsProvider({
   const isAfoMode =
     me.data?.backend_mode === 'afo' || me.data?.afo_mode?.enabled === true
   const perms = useMemo(() => vmPermsFor(me.data?.role), [me.data?.role])
-  const recoverAllowed = batchActionPermissions(me.data?.role).recover
   const hasExternalSlots = slots !== undefined
   const list = useQuery({
     ...vmsListQueryOptions(),
@@ -103,7 +99,6 @@ export function VmActionsProvider({
     reauthOpen?: boolean
   } | null>(null)
   const [testId, setTestId] = useState<string | null>(null)
-  const dialogReturnRef = useRef<HTMLElement | null>(null)
   const [statsId, setStatsId] = useState<string | null>(null)
   // 首次打开后保持挂载，关闭动画照常播放。
   const [statsOpened, setStatsOpened] = useState(false)
@@ -257,17 +252,14 @@ export function VmActionsProvider({
     onError: onToastError,
   })
   const {
-    error: recoverError,
-    reset: resetRecover,
     mutate: recoverState,
     isPending: recoverPending,
     variables: recoverVars,
   } = useMutation({
-    mutationKey: ['panel', 'clear-restriction'],
     mutationFn: (vm: Vm) => clearVmRestriction(vm),
     onSuccess: async (_data, vm) => {
       toast.success('已清除冷却 / 熔断并刷新状态')
-      setRecoverTarget((current) => (current === vm ? null : current))
+      setRecoverTarget(null)
       await invalidate(vm)
     },
     onError: onToastError,
@@ -322,11 +314,8 @@ export function VmActionsProvider({
         vm.gemini
           ? setGeminiTarget({ vm, tab: 'account' })
           : void navigate({ to: '/vm/$id', params: { id: vm.id } }),
-      openTest: (vm, trigger) => {
-        if (vm.gemini) return setGeminiTarget({ vm, tab: 'test' })
-        dialogReturnRef.current = trigger ?? null
-        setTestId(vm.id)
-      },
+      openTest: (vm) =>
+        vm.gemini ? setGeminiTarget({ vm, tab: 'test' }) : setTestId(vm.id),
       openProxy: (vm) => {
         if (vm.gemini) setGeminiTarget({ vm, tab: 'proxy' })
       },
@@ -340,16 +329,11 @@ export function VmActionsProvider({
           }
         : {}),
       openStats: (vm) => setStatsId(vm.id),
-      openReauth: (vm, trigger) => {
-        if (vm.gemini)
-          return setGeminiTarget({ vm, tab: 'account', reauthOpen: true })
-        dialogReturnRef.current = trigger ?? null
-        setReauthId(vm.id)
-      },
-      openRecovery: (vm, trigger) => {
-        dialogReturnRef.current = trigger ?? null
-        setRecoveryId(vm.id)
-      },
+      openReauth: (vm) =>
+        vm.gemini
+          ? setGeminiTarget({ vm, tab: 'account', reauthOpen: true })
+          : setReauthId(vm.id),
+      openRecovery: (vm) => setRecoveryId(vm.id),
       refreshToken,
       probeGeminiUsage,
       pullModels,
@@ -360,9 +344,7 @@ export function VmActionsProvider({
         setDisableTarget(vm)
       },
       enableGemini,
-      recoverAllowed,
       recover: (vm, trigger) => {
-        resetRecover()
         recoverReturnRef.current = trigger ?? null
         setRecoverTarget(vm)
       },
@@ -393,8 +375,6 @@ export function VmActionsProvider({
     }),
     [
       navigate,
-      recoverAllowed,
-      resetRecover,
       refreshToken,
       probeGeminiUsage,
       pullModels,
@@ -419,7 +399,6 @@ export function VmActionsProvider({
     ]
   )
 
-  const recoveryVm = byId(recoveryId)
   const liveGeminiTarget = geminiTarget
     ? (byId(geminiTarget.vm.id) ?? geminiTarget.vm)
     : null
@@ -480,15 +459,10 @@ export function VmActionsProvider({
           </DialogContent>
         </Dialog>
       ) : null}
-      {perms.test && (
-        <ListDialogSessions
-          items={items}
-          id={testId}
-          onClose={setTestId}
-          dialog={ListTestDialog}
-          returnFocusRef={dialogReturnRef}
-        />
-      )}
+      <VmTestDialog
+        vm={byId(testId)}
+        onOpenChange={(open) => !open && setTestId(null)}
+      />
       {statsOpened ? (
         <Suspense fallback={null}>
           <VmStatsDialog
@@ -498,66 +472,29 @@ export function VmActionsProvider({
           />
         </Suspense>
       ) : null}
-      {perms.credential && (
-        <ListDialogSessions
-          items={items}
-          id={reauthId}
-          onClose={setReauthId}
-          dialog={VmReauthDialog}
-          returnFocusRef={dialogReturnRef}
-        />
-      )}
-      {perms.power && recoveryVm && (
-        <VmRecoveryDialog
-          vm={recoveryVm}
-          open
-          returnFocusRef={dialogReturnRef}
-          onOpenChange={(open) => !open && setRecoveryId(null)}
-        />
-      )}
-      <VmConfirmDialog
-        vm={disableTarget}
-        error={disableError}
-        open={disableTarget != null}
-        onOpenChange={(open) => {
-          if (!open && !isDisabling()) setDisableTarget(null)
-        }}
-        title={`停用 Gemini 环境 ${disableTarget?.name || disableTarget?.id || ''}`}
-        desc={
-          <>
-            环境 {disableTarget?.id} 将退出调度，重新启用后才能接收新请求。
-            {disableTarget?.gemini?.auth_method === 'oauth' &&
-              disableTarget.gemini.crag_license?.scope === 'host' &&
-              '停用时将尝试释放宿主授权名额。若已释放，恢复推理需有效订阅并重新绑定名额。'}
-          </>
-        }
-        confirmText='停用环境'
-        destructive
-        isLoading={disablePending}
-        returnFocusRef={dialogReturnRef}
-        handleConfirm={() => {
-          if (disableTarget && !isDisabling()) disableGemini(disableTarget)
-        }}
+      <VmReauthDialog
+        vm={byId(reauthId)}
+        onOpenChange={(open) => !open && setReauthId(null)}
       />
-      <VmConfirmDialog
-        vm={recoverTarget}
-        error={recoverError}
+      <VmRecoveryDialog
+        vm={byId(recoveryId)}
+        open={recoveryId != null}
+        onOpenChange={(open) => !open && setRecoveryId(null)}
+      />
+      <ConfirmDialog
         open={recoverTarget != null}
         onOpenChange={(open) => !open && setRecoverTarget(null)}
         title='清除冷却 / 熔断'
         desc={
-          recoverTarget?.gemini
+          recoverTarget
             ? `清除 ${recoverTarget.id} 冷却或熔断限制并恢复调度。`
-            : `清除冷却或熔断限制并恢复调度。${recoverTarget?.restriction_reason === 'kernel_faulted' ? '将重启服务，中断在途对话。' : ''}`
+            : ''
         }
         confirmText='确认清除'
+        destructive
         isLoading={recoverPending}
         returnFocusRef={recoverReturnRef}
-        handleConfirm={() =>
-          recoverTarget &&
-          !qc.isMutating({ mutationKey: ['panel', 'clear-restriction'] }) &&
-          recoverState(recoverTarget)
-        }
+        handleConfirm={() => recoverTarget && recoverState(recoverTarget)}
       />
       {isAdmin && packageTarget ? (
         <VmPackageDialog
@@ -619,35 +556,4 @@ export function VmActionsProvider({
       ) : null}
     </VmActionsContext.Provider>
   )
-}
-
-/** 仅保活本页打开过且仍在列表中的槽位，离页后一起丢弃内存草稿。 */
-function ListDialogSessions({
-  items,
-  id,
-  onClose,
-  dialog: DialogComponent,
-  returnFocusRef,
-}: {
-  items: Vm[] | undefined
-  id: string | null
-  onClose: React.Dispatch<React.SetStateAction<string | null>>
-  dialog: React.ComponentType<VmDialogProps>
-  returnFocusRef: React.RefObject<HTMLElement | null>
-}) {
-  const [visited, setVisited] = useState<string[]>([])
-  if (id && !visited.includes(id)) setVisited([...visited, id])
-  return items
-    ?.filter((vm) => visited.includes(vm.id))
-    .map((vm) => (
-      <DialogComponent
-        key={vm.id}
-        vm={vm}
-        open={vm.id === id}
-        returnFocusRef={returnFocusRef}
-        onOpenChange={(open) => {
-          if (!open) onClose((current) => (current === vm.id ? null : current))
-        }}
-      />
-    ))
 }

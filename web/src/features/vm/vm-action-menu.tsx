@@ -288,7 +288,7 @@ export function VmActionMenu({
           onClick={(e) => e.stopPropagation()}
         >
           {perms.test ? (
-            <DropdownMenuItem onSelect={() => withTrigger(actions.openTest)}>
+            <DropdownMenuItem onSelect={() => actions.openTest(vm)}>
               <Play className='text-[color:var(--status-ok)]' />
               连通性测试
             </DropdownMenuItem>
@@ -299,9 +299,7 @@ export function VmActionMenu({
           </DropdownMenuItem>
           {perms.credential ? (
             <>
-              <DropdownMenuItem
-                onSelect={() => withTrigger(actions.openReauth)}
-              >
+              <DropdownMenuItem onSelect={() => actions.openReauth(vm)}>
                 <Link2 />
                 重新授权
               </DropdownMenuItem>
@@ -355,28 +353,22 @@ export function VmActionMenu({
           {perms.power ? (
             <>
               <DropdownMenuSeparator />
-              <DropdownMenuItem
-                onSelect={() => withTrigger(actions.openRecovery)}
-              >
+              <DropdownMenuItem onSelect={() => actions.openRecovery(vm)}>
                 <LifeBuoy />
                 恢复服务
               </DropdownMenuItem>
             </>
           ) : null}
-          {vm.restriction_reason !== 'kernel_faulted' || perms.power ? (
-            <>
-              <DropdownMenuSeparator />
-              <DropdownMenuItem
-                variant='destructive'
-                disabled={!restricted || actions.recoveringId === vm.id}
-                title={restrictedHint}
-                onSelect={() => withTrigger(actions.recover)}
-              >
-                <RotateCcw />
-                恢复状态
-              </DropdownMenuItem>
-            </>
-          ) : null}
+          <DropdownMenuSeparator />
+          <DropdownMenuItem
+            variant='destructive'
+            disabled={!restricted || actions.recoveringId === vm.id}
+            title={restrictedHint}
+            onSelect={() => withTrigger(actions.recover)}
+          >
+            <RotateCcw />
+            恢复状态
+          </DropdownMenuItem>
           {actions.reset ? (
             <DropdownMenuItem
               variant='destructive'

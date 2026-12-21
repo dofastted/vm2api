@@ -8,10 +8,21 @@ import {
 import { useQueryClient } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
 import { toast } from 'sonner'
+import { isCodexVm } from '@/lib/vm-kind'
 import { Button } from '@/components/ui/button'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
+import { SlotIdentity } from '@/components/platform-chip'
+import { CodexCredentialPanel } from '@/features/vm/codex-credential-panel'
+import { CredentialPanel } from '@/features/vm/credential-panel'
 import { vmQueryOptions, vmsListQueryOptions } from '@/features/vm/queries'
-import { CredentialPanel } from './credential-panel'
-import { VmDialog } from './vm-dialog'
+import { restoreDialogFocus } from './dialog-focus'
+import { useSessionPanel } from './use-session-panel'
 
 /** 重新授权：按平台复用导入凭证面板（Claude 授权流程 / Codex OAuth 导入）。 */
 export function VmReauthDialog({
@@ -65,46 +76,70 @@ export function VmReauthDialog({
       }),
     ])
   }
-  if (!vm) return null
-  return (
-    <VmDialog
-      vm={vm}
-      open={open}
-      onOpenChange={onOpenChange}
-      title='重新授权'
-      returnFocusRef={returnFocusRef}
-      blocked={blocked}
-      keepAlive
-    >
-      <div className='space-y-4' key={`${vm.id}-${revision}`}>
-        <p>生成授权链接或导入凭证，写入后覆盖当前槽位的令牌。</p>
-        {blocked && (
-          <p role='alert'>该槽需要已绑定且健康的 SOCKS5 才能换票。</p>
-        )}
-        {blocked && onNeedProxy && (
-          <Button size='sm' onClick={onNeedProxy}>
-            去绑定代理
-          </Button>
-        )}
-        {!blocked && onOpenDesktop && (
-          <Button
-            type='button'
-            size='sm'
-            variant='outline'
-            onClick={onOpenDesktop}
-          >
-            打开浏览器桌面
-          </Button>
-        )}
-        <div hidden={blocked}>
+  const session = useSessionPanel(
+    vm && !blocked ? (
+      <div key={`${vm.id}-${revision}`}>
+        {isCodexVm(vm) ? (
+          <CodexCredentialPanel vm={vm} onCommitted={handleCommitted} />
+        ) : (
           <CredentialPanel
             vm={vm}
             desktopSupported={Boolean(onOpenDesktop)}
             showConvert={false}
             onCommitted={handleCommitted}
           />
-        </div>
+        )}
       </div>
-    </VmDialog>
+    ) : null
+  )
+  return (
+    <>
+      <Dialog open={open} onOpenChange={onOpenChange}>
+        <DialogContent
+          className='flex max-h-[88vh] flex-col gap-3 sm:max-w-xl'
+          onCloseAutoFocus={restoreDialogFocus(returnFocusRef)}
+        >
+          <DialogHeader>
+            <DialogTitle className='flex items-center gap-2 text-base'>
+              重新授权
+              {vm ? <SlotIdentity vm={vm} compact /> : null}
+            </DialogTitle>
+            <DialogDescription>
+              生成授权链接或导入凭证，写入后覆盖当前槽位的令牌。
+            </DialogDescription>
+          </DialogHeader>
+          <div className='-me-3 min-h-0 flex-1 overflow-y-auto pe-3'>
+            {blocked ? (
+              <div className='space-y-3'>
+                <p className='text-sm text-muted-foreground'>
+                  该槽需要已绑定且健康的 SOCKS5 才能换票。
+                </p>
+                {onNeedProxy ? (
+                  <Button size='sm' onClick={onNeedProxy}>
+                    去绑定代理
+                  </Button>
+                ) : null}
+              </div>
+            ) : (
+              <>
+                {onOpenDesktop ? (
+                  <Button
+                    type='button'
+                    size='sm'
+                    className='mb-3'
+                    variant='outline'
+                    onClick={onOpenDesktop}
+                  >
+                    打开浏览器桌面
+                  </Button>
+                ) : null}
+                {session.outlet}
+              </>
+            )}
+          </div>
+        </DialogContent>
+      </Dialog>
+      {session.panel}
+    </>
   )
 }

@@ -1,74 +1,96 @@
-import { lazy, type ReactNode } from 'react'
-import { Clock3, Save, LifeBuoy, CircleAlert } from 'lucide-react'
-import { credTypeOf, credTypeLabel } from '@/lib/cred-type'
+import type { ReactNode, RefObject } from 'react'
+import type { Vm } from '@/types/panel-vm'
+import { credTypeOf } from '@/lib/cred-type'
 import { isCodexVm } from '@/lib/vm-kind'
-import { useVmTestChat } from './use-vm-test-chat'
-import { VmDialog, type VmDialogProps } from './vm-dialog'
-import { VmRecoveryDialog } from './vm-recovery-dialog'
-import { firstFailingCheck } from './vm-recovery-types'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
+import { SlotIdentity } from '@/components/platform-chip'
+import { VmTestPanel } from '@/features/vm/detail-test-tab'
+import { useVmTestChat } from '@/features/vm/use-vm-test-chat'
+import { VmTestSchedule } from '@/features/vm/vm-test-schedule'
 
-const VmTestPanel = lazy(() =>
-  import('./vm-dialog-panels').then((m) => ({ default: m.VmTestPanel }))
-)
-const LazySchedule = lazy(() =>
-  import('./vm-dialog-panels').then((m) => ({ default: m.VmTestSchedule }))
-)
+type TestChat = ReturnType<typeof useVmTestChat>
 
-const results = { firstFailingCheck, LifeBuoy, VmRecoveryDialog }
-export type TestResultBindings = typeof results
-export function VmTestSchedule(
-  props: React.ComponentProps<typeof LazySchedule>
-) {
-  return (
-    <LazySchedule
-      {...props}
-      clockIcon={<Clock3 className='size-4' />}
-      saveIcon={<Save />}
-    />
-  )
+function ListTestBody({ vm }: { vm: Vm }) {
+  const chat = useVmTestChat(vm)
+  return <TestBody vm={vm} chat={chat} />
 }
-export function ListTestDialog(props: VmDialogProps) {
-  const chat = useVmTestChat(props.vm, props.open)
+
+function TestBody({
+  vm,
+  chat,
+  schedule,
+}: {
+  vm: Vm
+  chat: TestChat
+  schedule?: ReactNode
+}) {
   return (
-    <VmTestDialog
-      {...props}
-      chat={chat}
-      keepAlive
+    <VmTestPanel
+      {...chat}
+      vm={vm}
+      credType={credTypeOf(vm)}
+      isCodex={isCodexVm(vm)}
+      dataplane={vm.resolved_dataplane}
+      cragKernelVersion={vm.resolved_crag_kernel_version}
       schedule={
-        <VmTestSchedule
-          vm={props.vm}
-          models={chat.models}
-          active={props.open}
-        />
+        schedule ?? <VmTestSchedule key={vm.id} vm={vm} models={chat.models} />
       }
     />
   )
 }
 
+/** 连通性测试：向当前实例发一条真实测试对话，验证凭证、代理与内核整条链路。 */
 export function VmTestDialog({
+  vm,
+  onOpenChange,
   chat,
   schedule,
-  ...props
-}: VmDialogProps & {
-  chat: ReturnType<typeof useVmTestChat>
-  schedule: ReactNode
-  keepAlive?: boolean
+  returnFocusRef,
+}: {
+  vm: Vm | null
+  onOpenChange: (open: boolean) => void
+  chat?: TestChat
+  schedule?: ReactNode
+  returnFocusRef?: RefObject<HTMLElement | null>
 }) {
-  const { vm } = props
   return (
-    <VmDialog {...props} title='测试连接'>
-      <VmTestPanel
-        {...chat}
-        resultBindings={results}
-        credentialLabel={credTypeLabel(credTypeOf(vm))}
-        noticeIcon={<CircleAlert className='size-4 shrink-0' aria-hidden />}
-        vm={vm}
-        credType={credTypeOf(vm)}
-        isCodex={isCodexVm(vm)}
-        dataplane={vm.resolved_dataplane}
-        cragKernelVersion={vm.resolved_crag_kernel_version}
-        schedule={schedule}
-      />
-    </VmDialog>
+    <Dialog open={vm != null} onOpenChange={onOpenChange}>
+      <DialogContent
+        className='flex max-h-[88vh] flex-col gap-3 sm:max-w-xl'
+        onCloseAutoFocus={(e) => {
+          const target = returnFocusRef?.current
+          if (target?.isConnected) {
+            e.preventDefault()
+            target.focus({ preventScroll: true })
+          }
+        }}
+      >
+        <DialogHeader>
+          <DialogTitle className='flex items-center gap-2 text-base'>
+            测试连接
+            {vm ? <SlotIdentity vm={vm} compact /> : null}
+          </DialogTitle>
+          <DialogDescription>
+            发送一条真实测试对话，将消耗少量上游额度；确认提交后才会发出请求。
+          </DialogDescription>
+        </DialogHeader>
+        <div className='-me-3 min-h-0 flex-1 overflow-y-auto pe-3'>
+          <div className='space-y-3 pb-1'>
+            {vm &&
+              (chat ? (
+                <TestBody vm={vm} chat={chat} schedule={schedule} />
+              ) : (
+                <ListTestBody key={vm.id} vm={vm} />
+              ))}
+          </div>
+        </div>
+      </DialogContent>
+    </Dialog>
   )
 }

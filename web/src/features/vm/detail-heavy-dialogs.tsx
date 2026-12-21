@@ -17,6 +17,7 @@ import {
 } from '@/components/ui/dialog'
 import { CragLicenseEditor } from '@/features/vm/crag-license-editor'
 import { vmCragLicenseQueryOptions } from '@/features/vm/queries'
+import { VmDesktopCard } from '@/features/vm/vm-desktop-card'
 import { isActiveVmPointer } from './active-vm'
 import { restoreDialogFocus } from './dialog-focus'
 import { NodeChip } from './node-chip'
@@ -24,9 +25,6 @@ import { useSessionPanel } from './use-session-panel'
 import { shellBindings } from './vm-shell-bindings'
 
 const VmMaintenance = lazy(() => import('./detail-maintenance'))
-const VmDesktopCard = lazy(() =>
-  import('./vm-desktop-card').then((m) => ({ default: m.VmDesktopCard }))
-)
 const SeedPolicyCard = lazy(() =>
   import('./seed-policy-card').then((m) => ({ default: m.SeedPolicyCard }))
 )
@@ -171,9 +169,7 @@ export function DetailHeavyDialogs(props: {
   const remote = isRemoteVm(vm)
   const desktop = useSessionPanel(
     desktopSupported ? (
-      <Suspense fallback={<p role='status'>正在加载浏览器桌面…</p>}>
-        <VmDesktopCard vm={vm} active={modal === 'desktop'} />
-      </Suspense>
+      <VmDesktopCard vm={vm} active={modal === 'desktop'} />
     ) : null
   )
   const cragTelemetry =
