@@ -3053,6 +3053,7 @@ impl WiredGatewayRuntime {
             api_direct_client,
         )
         .with_codex_client(codex_client)
+        .with_codex_file_cache(Arc::clone(&store.cache))
         .with_gemini_client(gemini_client)
         .with_spec_registry(Arc::clone(&spec_registry))
         .with_price_catalog(Arc::clone(&price_catalog))

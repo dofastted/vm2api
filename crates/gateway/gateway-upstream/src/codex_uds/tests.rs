@@ -1572,8 +1572,84 @@ async fn codex_uds_realtime_create_sideband_ws_and_hangup_with_capability_gate()
     let _ = std::fs::remove_dir_all(&project_root);
 }
 
-#[test]
-fn codex_file_and_realtime_registries_enforce_tenant_isolation_ttl_and_seq_safety() {
+fn shared_file_registry(url: &str, prefix: &str, ttl: Duration) -> CodexFileOwnershipRegistry {
+    let cache = GatewayCache::new(gateway_store::GatewayCacheConfig {
+        key_prefix: prefix.to_owned(),
+        redis_state_url: Some(url.to_owned()),
+        ..Default::default()
+    });
+    CodexFileOwnershipRegistry::new(ttl, 2).with_cache(Arc::new(cache))
+}
+
+fn video_ownership() -> CodexFileOwnership {
+    CodexFileOwnership {
+        api_key_id: "key-a".into(),
+        node_key: NodeKey::from("codex_vm:vm-a"),
+        node_id: "vm-a".into(),
+        account_ref: "vm-a".into(),
+        env_generation: 2,
+        binding_generation: None,
+        video: Some(CodexVideoFile {
+            account_id: Some("acct-a".into()),
+            model: "gpt-5.4".into(),
+            download_hash: Some("00ff".into()),
+        }),
+    }
+}
+
+#[tokio::test]
+async fn configured_but_unavailable_redis_rejects_file_ownership() {
+    let registry = shared_file_registry("redis://127.0.0.1:1", "test:", Duration::from_secs(60));
+    assert_eq!(
+        registry.record("file_1", video_ownership()).await,
+        Err(CodexFileRegistryUnavailable)
+    );
+    assert_eq!(
+        registry.lookup_checked("file_1", "key-a").await,
+        Err(CodexFileRegistryUnavailable)
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires isolated loopback VM2API_TEST_REDIS_STATE_URL"]
+async fn redis_file_ownership_is_shared_renewed_and_expires() {
+    let url = std::env::var("VM2API_TEST_REDIS_STATE_URL").unwrap();
+    assert!(url.starts_with("redis://127.0.0.1:"));
+    let prefix = format!("test:{}:", uuid::Uuid::new_v4());
+    let ttl = Duration::from_millis(900);
+    let mut registries = Vec::new();
+    for _ in 0..2 {
+        let cache = GatewayCache::connect(gateway_store::GatewayCacheConfig {
+            key_prefix: prefix.clone(),
+            redis_state_url: Some(url.clone()),
+            ..Default::default()
+        })
+        .await;
+        registries.push(CodexFileOwnershipRegistry::new(ttl, 2).with_cache(Arc::new(cache)));
+    }
+    let (first, second) = (&registries[0], &registries[1]);
+    let owned = Ok(CodexFileLookupResult::Owned(video_ownership()));
+    first.record("file_1", video_ownership()).await.unwrap();
+    // Each owner hit restarts the TTL, so the record outlives its original deadline.
+    for _ in 0..3 {
+        tokio::time::sleep(ttl / 2).await;
+        assert_eq!(second.lookup_checked("file_1", "key-a").await, owned);
+    }
+    // Another key neither sees the record nor keeps it alive.
+    tokio::time::sleep(ttl / 2).await;
+    assert_eq!(
+        second.lookup_checked("file_1", "key-b").await,
+        Ok(CodexFileLookupResult::ForbiddenOwner)
+    );
+    tokio::time::sleep(ttl * 2 / 3).await;
+    assert_eq!(
+        first.lookup_checked("file_1", "key-a").await,
+        Ok(CodexFileLookupResult::NotTracked)
+    );
+}
+
+#[tokio::test]
+async fn codex_file_and_realtime_registries_enforce_tenant_isolation_ttl_and_seq_safety() {
     let file_reg = CodexFileOwnershipRegistry::new(Duration::from_secs(60), 2);
     let own_a = CodexFileOwnership {
         api_key_id: CompactString::const_new("key-a"),
@@ -1582,18 +1658,28 @@ fn codex_file_and_realtime_registries_enforce_tenant_isolation_ttl_and_seq_safet
         account_ref: CompactString::const_new("vm-a"),
         env_generation: 2,
         binding_generation: Some(7),
+        video: None,
     };
-    file_reg.record("sediment://file_1", own_a.clone());
+    file_reg
+        .record("sediment://file_1", own_a.clone())
+        .await
+        .unwrap();
     assert_eq!(
-        file_reg.lookup_checked("file_1", "key-a"),
+        file_reg.lookup_checked("file_1", "key-a").await.unwrap(),
         CodexFileLookupResult::Owned(own_a.clone())
     );
     assert_eq!(
-        file_reg.lookup_checked("sediment://file_1", "key-b"),
+        file_reg
+            .lookup_checked("sediment://file_1", "key-b")
+            .await
+            .unwrap(),
         CodexFileLookupResult::ForbiddenOwner
     );
     assert_eq!(
-        file_reg.lookup_checked("file_unknown", "key-a"),
+        file_reg
+            .lookup_checked("file_unknown", "key-a")
+            .await
+            .unwrap(),
         CodexFileLookupResult::NotTracked
     );
 

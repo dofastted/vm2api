@@ -1429,7 +1429,7 @@ impl FailoverRunner {
         Ok(UnifiedExecutionOutcome::Immediate(rendered))
     }
 
-    pub(super) fn resolve_codex_file_pin(
+    pub(super) async fn resolve_codex_file_pin(
         &self,
         ctx: &UnifiedRequestContext,
         inbound_body_json: &Value,
@@ -1438,10 +1438,24 @@ impl FailoverRunner {
     ) -> Result<Option<NodeKey>, UnifiedExecutionOutcome> {
         let mut file_pinned_node_key: Option<NodeKey> = None;
         for fid in crate::codex_uds::extract_referenced_file_ids(inbound_body_json) {
-            match self
+            let Ok(found) = self
                 .codex_file_registry()
                 .lookup_checked(&fid, ctx.api_key.id.as_str())
-            {
+                .await
+            else {
+                let err = CanonicalStreamError {
+                    code: CompactString::const_new("file_registry_unavailable"),
+                    message: "File ownership cannot be verified right now; please retry".to_owned(),
+                    status: 503,
+                    retryable: true,
+                    is_context_length_exceeded: false,
+                };
+                return Err(UnifiedExecutionOutcome::Immediate(write_error_as(
+                    inbound_proto,
+                    &err,
+                )));
+            };
+            match found {
                 crate::codex_uds::CodexFileLookupResult::NotTracked => {}
                 crate::codex_uds::CodexFileLookupResult::ForbiddenOwner => {
                     let err = CanonicalStreamError {
@@ -1708,7 +1722,7 @@ impl FailoverRunner {
         )))
     }
 
-    pub(super) fn prepare_unified_loop_policy<'a>(
+    pub(super) async fn prepare_unified_loop_policy<'a>(
         &self,
         input: UnifiedLoopPolicyInput<'a>,
     ) -> Result<UnifiedLoopPolicy<'a>, UnifiedExecutionOutcome> {
@@ -1769,8 +1783,9 @@ impl FailoverRunner {
             .cloned()
             .unwrap_or_else(|| CompactString::from(uuid::Uuid::new_v4().to_string()));
 
-        let active_file_pin =
-            self.resolve_codex_file_pin(ctx, inbound_body_json, inbound_proto, model_family)?;
+        let active_file_pin = self
+            .resolve_codex_file_pin(ctx, inbound_body_json, inbound_proto, model_family)
+            .await?;
 
         let pinned_node_key = if panel_diagnostics {
             resolve_pinned_node_key(&ctx.headers, model_family, self.fleet_store().as_ref())

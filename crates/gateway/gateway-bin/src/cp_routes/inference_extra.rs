@@ -1518,7 +1518,7 @@ pub(crate) fn parse_codex_realtime_hangup_path(path: &str) -> Option<String> {
     None
 }
 
-fn header_trimmed<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+pub(super) fn header_trimmed<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers
         .get(name)
         .and_then(|v| v.to_str().ok())
@@ -1526,7 +1526,7 @@ fn header_trimmed<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
         .filter(|v| !v.is_empty())
 }
 
-fn map_codex_feature_error(err: CodexKernelFeatureError) -> Response {
+pub(super) fn map_codex_feature_error(err: CodexKernelFeatureError) -> Response {
     match err {
         CodexKernelFeatureError::UnsupportedCapability { capability, detail } => {
             localized_error_response(
@@ -1562,7 +1562,7 @@ fn map_codex_feature_error(err: CodexKernelFeatureError) -> Response {
     }
 }
 
-fn check_codex_key_scope(
+pub(super) fn check_codex_key_scope(
     api_key: &ApiKeyAuthRecord,
     explicit_model: Option<&str>,
     default_model: &str,
@@ -1616,7 +1616,7 @@ fn check_codex_key_scope(
     ))
 }
 
-fn collect_non_codex_vm_exclusions(dp: &GatewayDataPlane) -> Vec<NodeKey> {
+pub(super) fn collect_non_codex_vm_exclusions(dp: &GatewayDataPlane) -> Vec<NodeKey> {
     dp.engine
         .config_snapshot()
         .raw
@@ -1627,7 +1627,7 @@ fn collect_non_codex_vm_exclusions(dp: &GatewayDataPlane) -> Vec<NodeKey> {
         .collect()
 }
 
-async fn read_bounded_decompressed_body(
+pub(super) async fn read_bounded_decompressed_body(
     req: Request,
     max_bytes: usize,
     deadline: tokio::time::Instant,
@@ -2170,7 +2170,7 @@ async fn handle_codex_files_upload_inner(
                     if let Ok(parsed) = serde_json::from_slice::<Value>(&raw_resp) {
                         let (file_id_opt, enriched) = enrich_codex_file_response(parsed);
                         if let Some(fid) = file_id_opt {
-                            dp.failover.codex_file_registry().record(
+                            let saved = dp.failover.codex_file_registry().record(
                                 &fid,
                                 CodexFileOwnership {
                                     api_key_id: api_key.id.clone(),
@@ -2179,8 +2179,17 @@ async fn handle_codex_files_upload_inner(
                                     account_ref: CompactString::from(acct_ref.as_str()),
                                     env_generation: outcome.env_generation,
                                     binding_generation: outcome.binding_generation,
+                                    video: None,
                                 },
                             );
+                            if saved.await.is_err() {
+                                return localized_error_response(
+                                    WireProtocol::OpenAiResponses,
+                                    503,
+                                    "file_registry_unavailable",
+                                    "File ownership cannot be recorded right now; please upload again",
+                                );
+                            }
                         }
                         let body_bytes =
                             Bytes::from(serde_json::to_vec(&enriched).unwrap_or_default());
@@ -2262,7 +2271,7 @@ async fn handle_codex_files_upload_inner(
 }
 
 /// `POST /v1/realtime/calls` (and `/realtime/calls`): forwards SDP offer (`application/json`,
-/// `application/sdp`, or `multipart/form-data`) + query params to `kin-codex-kernel`, returning
+/// `application/sdp`, `text/plain`, or `multipart/form-data`) + query params to `kin-codex-kernel`, returning
 /// `Location` / `x-kin-realtime-call-id` and registering `call_id` ownership for tenant isolation.
 pub async fn handle_codex_realtime_create(
     state: &GatewayHttpState,
@@ -2390,6 +2399,7 @@ async fn handle_codex_realtime_create_inner(
     let ct_lower = ct.to_ascii_lowercase();
     if !(ct_lower.starts_with("application/json")
         || ct_lower.starts_with("application/sdp")
+        || ct_lower.starts_with("text/plain")
         || ct_lower.starts_with("multipart/form-data"))
     {
         return localized_error_response(
@@ -2397,7 +2407,7 @@ async fn handle_codex_realtime_create_inner(
             400,
             "invalid_request_error",
             format!(
-                "Unsupported Content-Type '{ct}' for realtime call; expected application/json, application/sdp, or multipart/form-data"
+                "Unsupported Content-Type '{ct}' for realtime call; expected application/json, application/sdp, text/plain, or multipart/form-data"
             ),
         );
     }

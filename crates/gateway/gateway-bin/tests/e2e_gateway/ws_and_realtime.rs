@@ -594,7 +594,11 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
     let hangup_bound_accounts: Arc<std::sync::Mutex<Vec<(String, String)>>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));
 
+    // (op, account, forwarded body)
+    let video_ops: Arc<std::sync::Mutex<Vec<(String, String, Value)>>> = Arc::default();
+
     let uds_listener = UnixListener::bind(&shared_sock).unwrap();
+    let srv_vo = Arc::clone(&video_ops);
     let srv_caps = Arc::clone(&advertise_caps);
     let srv_410 = Arc::clone(&sideband_return_410);
     let srv_fu = Arc::clone(&file_upload_hits);
@@ -612,6 +616,7 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
         use std::convert::Infallible;
 
         while let Ok((stream, _)) = uds_listener.accept().await {
+            let vo = Arc::clone(&srv_vo);
             let caps = Arc::clone(&srv_caps);
             let r410 = Arc::clone(&srv_410);
             let fu = Arc::clone(&srv_fu);
@@ -624,6 +629,7 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
 
             tokio::spawn(async move {
                 let svc = service_fn(move |mut req: http::Request<Incoming>| {
+                    let vo = Arc::clone(&vo);
                     let caps = Arc::clone(&caps);
                     let r410 = Arc::clone(&r410);
                     let fu = Arc::clone(&fu);
@@ -639,7 +645,13 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
                         let query = req.uri().query().unwrap_or("").to_owned();
                         if req.method() == http::Method::GET && path == "/internal/v1/describe" {
                             let cap_list = if caps.load(Ordering::SeqCst) {
-                                json!(["responses", "files_upload", "realtime_calls"])
+                                json!([
+                                    "responses",
+                                    "files_upload",
+                                    "realtime_calls",
+                                    "video_files_v1",
+                                    "video_mcp_v1"
+                                ])
                             } else {
                                 json!(["responses"])
                             };
@@ -669,6 +681,39 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
                                 .status(StatusCode::OK)
                                 .header("content-type", "application/json")
                                 .body(http_body_util::Full::new(Bytes::from(body)))
+                                .unwrap());
+                        }
+                        if let Some((account, op)) = path
+                            .strip_prefix("/internal/v1/accounts/")
+                            .and_then(|rest| rest.split_once("/ops/video_"))
+                        {
+                            let raw = req.into_body().collect().await.unwrap().to_bytes();
+                            let body =
+                                serde_json::from_slice::<Value>(&raw).unwrap()["body"].take();
+                            let (status, reply) = match op {
+                                "create" if body["file_name"] == "denied.mp4" => {
+                                    (403, json!({"error": {"code": "video_request_failed"}}))
+                                }
+                                "create" => (
+                                    200,
+                                    json!({"file_id": "file_video_1", "upload_url": "https://blob.invalid/put"}),
+                                ),
+                                "confirm" => (
+                                    200,
+                                    json!({"status": "success", "download_url": "https://blob.invalid/get"}),
+                                ),
+                                _ => (
+                                    200,
+                                    json!({"jsonrpc": "2.0", "id": body["id"], "result": {"content": []}}),
+                                ),
+                            };
+                            vo.lock()
+                                .unwrap()
+                                .push((op.to_owned(), account.to_owned(), body));
+                            return Ok(http::Response::builder()
+                                .status(status)
+                                .header("content-type", "application/json")
+                                .body(http_body_util::Full::new(Bytes::from(reply.to_string())))
                                 .unwrap());
                         }
                         if req.method() == http::Method::POST && path.ends_with("/files") {
@@ -1201,6 +1246,104 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
         sent_chat_payload["body"]["input"][0]["content"][0],
         json!({"type": "input_audio", "file_id": "file_audio_1"})
     );
+
+    // C2) Direct video upload: every step stays on the creating key and account, unconfirmed or
+    //     mismatched files never reach the kernel, and a video-only 403 leaves text turns alone.
+    let video = |key: &'static str, path: &'static str, body: Value| {
+        let app = app.clone();
+        async move {
+            let (status, _, body) = resp_json_and_status(
+                app.oneshot(
+                    Request::post(format!("/v1/openai/backend-api/{path}"))
+                        .header("x-api-key", key)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+            )
+            .await;
+            (status.as_u16(), body)
+        }
+    };
+    let create = |name: &str| json!({"file_name": name, "file_size": 9, "use_case": "codex", "codex_thread_id": "t1"});
+    let metadata = |url: &str| {
+        json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {
+            "name": "video_understanding.get_metadata",
+            "arguments": {"path": {"file_id": "file_video_1", "download_url": url}}}})
+    };
+    let view = json!({"jsonrpc": "2.0", "id": "v", "method": "tools/call", "params": {
+        "name": "video_understanding.video_view",
+        "arguments": {"source_ref": "sediment://file_video_1"}}});
+    let (a, b) = ("sk-tenant-a", "sk-tenant-b");
+    let uploaded = "files/file_video_1/uploaded";
+
+    let (st, denied) = video(a, "files", create("denied.mp4")).await;
+    assert_eq!(st, 403, "{denied}");
+    assert_eq!(
+        video_ops.lock().unwrap().len(),
+        2,
+        "both accounts are tried"
+    );
+    video_ops.lock().unwrap().clear();
+
+    // A cooled account would still answer, but only after queueing until the cooldown ends.
+    let (st, created) = tokio::time::timeout(
+        Duration::from_secs(5),
+        video(a, "files", create("clip.mp4")),
+    )
+    .await
+    .expect("a video-only 403 must not cool the account");
+    assert_eq!(st, 200, "{created}");
+    assert_eq!(created["upload_url"], "https://blob.invalid/put");
+    let owner = video_ops.lock().unwrap()[0].1.clone();
+    assert_eq!(owner, "vm-codex-b");
+    // Prefer the other account from here on; the file must keep its own.
+    apply_cfg(3, 100, 1);
+
+    for (key, path, body) in [
+        (b, uploaded, json!({})),
+        (a, "files/file_unknown/uploaded", json!({})),
+        (a, "ps/mcp", view.clone()),
+    ] {
+        let (st, body) = video(key, path, body).await;
+        assert_eq!(st, 404, "{body}");
+        assert_eq!(body["error"]["code"], "video_file_unavailable");
+    }
+    let (st, confirmed) = video(a, uploaded, json!({"extension": true})).await;
+    assert_eq!(st, 200, "{confirmed}");
+    for (key, body) in [
+        (b, view.clone()),
+        (a, metadata("https://blob.invalid/other")),
+    ] {
+        assert_eq!(video(key, "ps/mcp", body).await.0, 404);
+    }
+    let (st, viewed) = video(a, "ps/mcp", view).await;
+    assert_eq!((st, &viewed["id"]), (200, &json!("v")), "{viewed}");
+    let (st, meta) = video(a, "ps/mcp", metadata("https://blob.invalid/get")).await;
+    assert_eq!((st, &meta["id"]), (200, &json!(7)), "{meta}");
+    let (st, pong) = video(
+        a,
+        "ps/mcp",
+        json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
+    )
+    .await;
+    assert_eq!((st, &pong["result"]), (200, &json!({})));
+    let notice = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+    assert_eq!(video(a, "ps/mcp", notice).await.0, 202);
+    {
+        let seen = video_ops.lock().unwrap();
+        let ops: Vec<_> = seen.iter().map(|(op, _, _)| op.as_str()).collect();
+        assert_eq!(ops, ["create", "confirm", "mcp", "mcp"]);
+        assert!(seen.iter().all(|(_, account, _)| *account == owner));
+        assert!(seen[0].2.get("codex_thread_id").is_none());
+        assert_eq!(
+            seen[1].2,
+            json!({"file_id": "file_video_1", "confirm": {"extension": true}})
+        );
+    }
+    apply_cfg(4, 1, 100);
 
     // D) Security Premise 2: Realtime call create + plain GET 426 + cross-tenant sideband/hangup
     //    rejection + real TCP WebSocket bidirectional relay + 410 & hangup cleanup!

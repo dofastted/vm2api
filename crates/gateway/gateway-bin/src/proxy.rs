@@ -683,13 +683,18 @@ async fn handle_gateway_request(
         .await;
     }
 
-    // 5d3. Codex Kernel ABI 2 native `/v1/files` & `/v1/realtime/calls*` (Rust-only).
+    // 5d3. Codex Kernel ABI 2 native `/v1/files`, `/v1/realtime/calls*` and
+    //      `/v1/openai/backend-api/{files,ps/mcp}` video routes (Rust-only).
     if method == Method::POST {
         if crate::cp_routes::inference_extra::is_codex_files_path(&path) {
             return crate::cp_routes::inference_extra::handle_codex_files_upload(
                 &state, req, inflight,
             )
             .await;
+        }
+        if let Some(route) = crate::cp_routes::codex_video::parse_codex_video_path(&path) {
+            return crate::cp_routes::codex_video::handle_codex_video(&state, route, req, inflight)
+                .await;
         }
         if crate::cp_routes::inference_extra::is_codex_realtime_create_path(&path) {
             return crate::cp_routes::inference_extra::handle_codex_realtime_create(

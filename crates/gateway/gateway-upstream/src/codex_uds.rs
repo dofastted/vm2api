@@ -15,7 +15,7 @@ use gateway_platform::codex_oauth::{
     CODEX_KERNEL_RESPONSES_PACKED_PATH, CODEX_KERNEL_RESPONSES_PATH, CodexKernelAccount,
     CodexKernelEnvelope,
 };
-use gateway_store::{ApiEndpointRecord, FleetSnapshotStore, VmRuntimeRecord};
+use gateway_store::{ApiEndpointRecord, FleetSnapshotStore, GatewayCache, VmRuntimeRecord};
 use http::header::{
     CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, LOCATION, SEC_WEBSOCKET_KEY,
     SEC_WEBSOCKET_PROTOCOL, SEC_WEBSOCKET_VERSION, UPGRADE,
@@ -143,6 +143,8 @@ const MAX_MISMATCH_BODY_BYTES: usize = 64 * 1024;
 
 pub const CODEX_CAP_FILES_UPLOAD: &str = "files_upload";
 pub const CODEX_CAP_REALTIME_CALLS: &str = "realtime_calls";
+pub const CODEX_CAP_VIDEO_FILES: &str = "video_files_v1";
+pub const CODEX_CAP_VIDEO_MCP: &str = "video_mcp_v1";
 pub const CODEX_KERNEL_FILES_PATH: &str = "/internal/v1/codex/files";
 pub const CODEX_KERNEL_REALTIME_CALLS_PATH: &str = "/internal/v1/codex/realtime/calls";
 pub const CODEX_KERNEL_INTERRUPT_PATH: &str = "/internal/v1/interrupt";
@@ -320,7 +322,7 @@ pub fn extract_referenced_file_ids(body: &serde_json::Value) -> Vec<String> {
 
 /// Ownership record for a Codex uploaded `file_id`, enforcing same-tenant access and
 /// same-account scheduling stickiness.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CodexFileOwnership {
     pub api_key_id: CompactString,
     pub node_key: NodeKey,
@@ -328,6 +330,19 @@ pub struct CodexFileOwnership {
     pub account_ref: CompactString,
     pub env_generation: u64,
     pub binding_generation: Option<u64>,
+    /// Present only for files created through the direct video upload route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video: Option<CodexVideoFile>,
+}
+
+/// Video upload state. The signed URLs and the video itself are never stored.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CodexVideoFile {
+    /// Upstream ChatGPT account, so a slot re-bound to another login cannot reuse the file.
+    pub account_id: Option<CompactString>,
+    pub model: CompactString,
+    /// SHA-256 of the confirmed `download_url`; `None` until the upload is confirmed.
+    pub download_hash: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -346,12 +361,20 @@ struct StoredFileOwnership {
 const DEFAULT_FILE_OWNERSHIP_TTL: Duration = Duration::from_secs(24 * 3600);
 const DEFAULT_FILE_OWNERSHIP_MAX_ENTRIES: usize = 16_384;
 
-/// Bounded TTL in-memory registry mapping `file_id -> (api_key_id, node_key/account_ref)`.
-#[derive(Debug)]
+/// The shared ownership store cannot answer. Callers must reject the request: guessing would
+/// either leak another tenant's file or send it to an account that does not hold it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CodexFileRegistryUnavailable;
+
+/// TTL registry mapping `file_id -> (api_key_id, node_key/account_ref)`.
+///
+/// Uses state Redis when it is configured, so records survive a restart and are shared by all
+/// gateway instances. Without Redis it falls back to a bounded in-memory table.
 pub struct CodexFileOwnershipRegistry {
     ttl: Duration,
     max_entries: usize,
     entries: Mutex<HashMap<String, StoredFileOwnership>>,
+    cache: Option<Arc<GatewayCache>>,
 }
 
 impl Default for CodexFileOwnershipRegistry {
@@ -369,13 +392,37 @@ impl CodexFileOwnershipRegistry {
             ttl,
             max_entries: max_entries.max(1),
             entries: Mutex::new(HashMap::new()),
+            cache: None,
         }
     }
 
-    pub fn record(&self, file_id: &str, record: CodexFileOwnership) {
+    pub fn with_cache(mut self, cache: Arc<GatewayCache>) -> Self {
+        self.cache = Some(cache);
+        self
+    }
+
+    fn shared(&self) -> Option<&Arc<GatewayCache>> {
+        self.cache
+            .as_ref()
+            .filter(|cache| cache.is_state_redis_configured())
+    }
+
+    /// Insert or replace a record and restart its TTL.
+    pub async fn record(
+        &self,
+        file_id: &str,
+        record: CodexFileOwnership,
+    ) -> Result<(), CodexFileRegistryUnavailable> {
         let Some(norm_id) = normalize_codex_file_id(file_id) else {
-            return;
+            return Ok(());
         };
+        if let Some(cache) = self.shared() {
+            let value = serde_json::to_string(&record).map_err(|_| CodexFileRegistryUnavailable)?;
+            return cache
+                .codex_file_put(norm_id, &value, self.ttl)
+                .await
+                .ok_or(CodexFileRegistryUnavailable);
+        }
         let now = Instant::now();
         let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         map.retain(|_, v| v.expires_at > now);
@@ -395,36 +442,55 @@ impl CodexFileOwnershipRegistry {
                 expires_at: now + self.ttl,
             },
         );
+        Ok(())
     }
 
-    pub fn lookup_checked(&self, file_id: &str, caller_api_key_id: &str) -> CodexFileLookupResult {
+    /// Resolve a record for the calling key. A hit by its owner restarts the TTL.
+    pub async fn lookup_checked(
+        &self,
+        file_id: &str,
+        caller_api_key_id: &str,
+    ) -> Result<CodexFileLookupResult, CodexFileRegistryUnavailable> {
         let Some(norm_id) = normalize_codex_file_id(file_id) else {
-            return CodexFileLookupResult::NotTracked;
+            return Ok(CodexFileLookupResult::NotTracked);
         };
+        if let Some(cache) = self.shared() {
+            let Some(raw) = cache
+                .codex_file_get(norm_id)
+                .await
+                .ok_or(CodexFileRegistryUnavailable)?
+            else {
+                return Ok(CodexFileLookupResult::NotTracked);
+            };
+            let record: CodexFileOwnership =
+                serde_json::from_str(&raw).map_err(|_| CodexFileRegistryUnavailable)?;
+            if record.api_key_id.as_str() != caller_api_key_id {
+                return Ok(CodexFileLookupResult::ForbiddenOwner);
+            }
+            let alive = cache
+                .codex_file_touch(norm_id, self.ttl)
+                .await
+                .ok_or(CodexFileRegistryUnavailable)?;
+            return Ok(if alive {
+                CodexFileLookupResult::Owned(record)
+            } else {
+                CodexFileLookupResult::NotTracked
+            });
+        }
         let now = Instant::now();
         let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(entry) = map.get(norm_id) else {
-            return CodexFileLookupResult::NotTracked;
+        let Some(entry) = map.get_mut(norm_id) else {
+            return Ok(CodexFileLookupResult::NotTracked);
         };
         if entry.expires_at <= now {
             map.remove(norm_id);
-            return CodexFileLookupResult::NotTracked;
+            return Ok(CodexFileLookupResult::NotTracked);
         }
         if entry.record.api_key_id.as_str() != caller_api_key_id {
-            return CodexFileLookupResult::ForbiddenOwner;
+            return Ok(CodexFileLookupResult::ForbiddenOwner);
         }
-        CodexFileLookupResult::Owned(entry.record.clone())
-    }
-
-    pub fn len(&self) -> usize {
-        let now = Instant::now();
-        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        map.retain(|_, v| v.expires_at > now);
-        map.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        entry.expires_at = now + self.ttl;
+        Ok(CodexFileLookupResult::Owned(entry.record.clone()))
     }
 }
 
@@ -2157,6 +2223,38 @@ impl CodexUdsClient {
                     .to_owned(),
             })
         }
+    }
+
+    /// [`Self::dispatch_account_op`] for the video operations, which older kernels lack.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn dispatch_video_op(
+        &self,
+        vm: &VmRuntimeRecord,
+        account_ref: &str,
+        op: &str,
+        capability: &'static str,
+        env_generation: u64,
+        request_id: &str,
+        body: &serde_json::Value,
+        first_byte_timeout: Duration,
+        stream_idle_timeout: Duration,
+    ) -> Result<CodexUpstreamResponse, CodexKernelFeatureError> {
+        let target = self.resolve_codex_target(vm);
+        self.ensure_capability(vm, &target, capability, first_byte_timeout)
+            .await?;
+        Ok(self
+            .dispatch_account_op(
+                vm,
+                account_ref,
+                op,
+                env_generation,
+                Some(request_id),
+                Some(body),
+                &BTreeMap::new(),
+                first_byte_timeout,
+                stream_idle_timeout,
+            )
+            .await?)
     }
 
     /// Forward a Codex 3-stage file upload to `POST /internal/v1/codex/files` (ABI 1) or
