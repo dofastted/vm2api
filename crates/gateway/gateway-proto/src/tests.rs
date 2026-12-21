@@ -2440,23 +2440,25 @@ fn crag_604_tool_search_tool_result_handles_top_level_and_nested_content_tool_re
 fn spec_embedded_2_1_337_schema_and_69_builtin_tools() {
     let spec = ClaudeCodeSpec::embedded();
     assert_eq!(spec.schema_version, 1);
-    assert_eq!(spec.spec_revision, "2026-12-19.2");
-    assert_eq!(spec.claude_version, "2.1.348");
+    assert_eq!(spec.spec_revision, "2026-12-22.1");
+    assert_eq!(spec.claude_version, "2.1.354");
     assert_eq!(spec.version_policy.min_supported_version, "2.1.296");
-    assert_eq!(spec.version_policy.max_supported_version, "2.1.348");
+    assert_eq!(spec.version_policy.max_supported_version, "2.1.354");
     assert!(spec.version_policy.clamp_above_ceiling);
-    for beta_348 in [
+    for beta_354 in [
         "cyber-verification-status-2026-10-26",
         "dangerous-tool-use-2026-10-15",
         "dangerous-tool-use-classifier-tool-calls-2026-11-23",
+        "eager-harp-2026-12-17",
         "evaluate-safeguards-2026-11-21",
+        "evaluate-safeguards-tool-host-2026-12-17",
         "message-threads-2026-12-01",
         "token-counting-2024-11-01",
         "tool-call-token-2026-12-09",
     ] {
         assert!(
-            spec.wire_defaults.known_betas.contains(beta_348),
-            "expected CC 2.1.348 beta {beta_348} in known_betas"
+            spec.wire_defaults.known_betas.contains(beta_354),
+            "expected CC 2.1.354 beta {beta_354} in known_betas"
         );
     }
 
@@ -2605,7 +2607,7 @@ fn spec_registry_three_tier_fail_closed_hot_reload_and_no_content_leak() {
     let cur = reg.current();
     assert_eq!(cur.source, SpecSourceTier::EmbeddedBaseline);
     assert_eq!(cur.effective_path, None);
-    assert_eq!(cur.spec.claude_version, "2.1.348");
+    assert_eq!(cur.spec.claude_version, "2.1.354");
 
     // 2. Write Tier 2 cloud spec and hot-reload -> swaps atomically to CloudCrag.
     std::fs::write(&tier2_path, make_spec_json("2.1.340", "2026-12-10.1")).unwrap();
@@ -2650,7 +2652,7 @@ fn spec_registry_three_tier_fail_closed_hot_reload_and_no_content_leak() {
     std::fs::write(&tier2_path, bad_tier2.to_string()).unwrap();
     let fb_to_tier3 = reg.reload();
     assert_eq!(fb_to_tier3.source_tier, SpecSourceTier::EmbeddedBaseline);
-    assert_eq!(fb_to_tier3.claude_version, "2.1.348");
+    assert_eq!(fb_to_tier3.claude_version, "2.1.354");
     assert_eq!(fb_to_tier3.effective_path, None);
     assert_eq!(fb_to_tier3.fallback_warnings.len(), 2);
     for w in &fb_to_tier3.fallback_warnings {
@@ -4227,7 +4229,7 @@ fn cc_2_1_337_crag_6_0_17_golden_baseline_locks_mcp_ext_tool_wire_mapping() {
     );
     let baseline: serde_json::Value =
         serde_json::from_str(raw_baseline).expect("valid baseline json");
-    assert_eq!(baseline["claude_version"], "2.1.348");
+    assert_eq!(baseline["claude_version"], "2.1.354");
     assert_eq!(baseline["crag_version"], "6.0.40");
     let tools = &baseline["outbound_messages"]["tools"];
     assert_eq!(tools["mcp_ext_bridge"], true);

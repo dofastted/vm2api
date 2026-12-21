@@ -279,11 +279,11 @@ pub(super) fn cc_2_1_337_interactive_cli_full_rebuild_contract_parity() {
     let out_tr_a = CcNativeBuilder.fill(&draft_tr, &ctx).unwrap();
     let out_tr_b = CcNativeBuilder.fill(&draft_tr, &ctx).unwrap();
 
-    // Always `2.1.348 (external, cli)`, stream=true, Plan A 128000 for claude-fable-5-2,
+    // Always `2.1.354 (external, cli)`, stream=true, Plan A 128000 for claude-fable-5-2,
     // `display: "updates"`, 16 interactive betas!
     assert_eq!(
         out_tr_a.headers.get("user-agent").unwrap(),
-        "claude-cli/2.1.348 (external, cli)"
+        "claude-cli/2.1.354 (external, cli)"
     );
     assert!(out_tr_a.payload.stream);
     assert_eq!(out_tr_a.payload.max_tokens, 128_000);
