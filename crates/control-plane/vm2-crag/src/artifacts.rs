@@ -1113,9 +1113,13 @@ PY
     fi
     python3 - "$have" "$min" << 'PY' || return 1
 import re, sys
+# 与宿主 gemini_agy_patch.parse_agy_semver 一致：同号预发布版低于正式版。
 def parse(v):
-    m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:-[A-Za-z0-9._-]+)?", v.strip())
-    return tuple(int(x) for x in m.groups()) if m else None
+    m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:-([A-Za-z0-9._-]+))?", v.strip())
+    if not m:
+        return None
+    major, minor, patch, pre = m.groups()
+    return (int(major), int(minor), int(patch), pre is None, pre or "")
 have, need = parse(sys.argv[1]), parse(sys.argv[2])
 if need is None:
     raise SystemExit(f"manifest.json 的 min_agy_version 无效: {{sys.argv[2]}}")
@@ -1402,57 +1406,115 @@ mod tests {
     use std::process::Command;
 
     // #4773: the offline package used to copy the host's old agy next to a kernel that needs a
-    // newer one. Run the generated `align_agy` against a fake agy (no host fetcher available).
+    // newer one. Run the generated install.sh end to end against a fake agy (no host fetcher).
     #[test]
     fn offline_install_refuses_an_agy_below_the_payload_minimum() {
-        let script = build_craggemini_install_script("payload-2026.12.20-gemini-0.6.52", "0.6.52");
-        assert!(
-            Command::new("bash")
-                .arg("-n")
-                .arg("-c")
-                .arg(&script)
-                .status()
-                .unwrap()
-                .success(),
-            "generated install.sh must parse"
-        );
-        let start = script.find("align_agy() {").expect("align_agy");
-        let end = start + script[start..].find("\n}\n").expect("align_agy end") + 3;
+        let mut script =
+            build_craggemini_install_script("payload-2026.12.20-gemini-0.6.52", "0.6.52");
+        // Run the real entry unprivileged: drop the platform/root gates and root ownership, and
+        // leave no host fetcher so the script's own min_agy_version check decides.
+        for (from, to) in [
+            (
+                r#"if [[ "$(uname -s)" != "Linux" ]]"#,
+                r#"if false && [[ "$(uname -s)" != "Linux" ]]"#,
+            ),
+            (
+                r#"if [[ "${EUID:-$(id -u)}" -ne 0 ]]"#,
+                r#"if false && [[ "${EUID:-$(id -u)}" -ne 0 ]]"#,
+            ),
+            (" -o root -g root ", " "),
+            (
+                "GEMINI_FETCHER=/usr/local/lib/vm2api-gemini/scripts/fetch-default-gemini.py",
+                "GEMINI_FETCHER=/nonexistent/fetch-default-gemini.py",
+            ),
+        ] {
+            assert!(script.contains(from), "generated install.sh lost {from:?}");
+            script = script.replace(from, to);
+        }
         let dir = std::env::temp_dir().join(format!("vm2-crag-offline-agy-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let (stage, current) = (dir.join("stage"), dir.join("current"));
-        std::fs::create_dir_all(&stage).unwrap();
-        std::fs::create_dir_all(&current).unwrap();
+        let (pkg, bin, install) = (dir.join("pkg"), dir.join("bin"), dir.join("install"));
+        let gemini = install.join("share/gemini");
+        let current = gemini.join("current");
+        for d in [&pkg, &bin, &current] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let write_exec = |path: &Path, body: &str| {
+            std::fs::write(path, body).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        // No systemd unit: the script ends with the "installed to $TARGET" branch.
+        write_exec(&bin.join("systemctl"), "#!/bin/sh\nexit 1\n");
+        write_exec(&pkg.join("install.sh"), &script);
+        let mut sha = serde_json::Map::new();
+        for name in ["craggemini", "craggemini.payload.enc", "libagy_bridge.so"] {
+            std::fs::write(pkg.join(name), format!("new {name}")).unwrap();
+            let digest = hex::encode(Sha256::digest(format!("new {name}").as_bytes()));
+            sha.insert(name.into(), Value::from(digest));
+        }
+        std::fs::write(pkg.join("crag-license-public.pem"), "pem").unwrap();
         std::fs::write(
-            stage.join("manifest.json"),
-            r#"{"min_agy_version":"1.6.0"}"#,
+            pkg.join("manifest.json"),
+            json!({"min_agy_version": "1.6.0", "sha256": sha}).to_string(),
         )
         .unwrap();
+        std::fs::write(current.join("craggemini"), "old kernel").unwrap();
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let entries = || {
+            let mut names: Vec<String> = std::fs::read_dir(&gemini)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
         let run = |agy_version: &str| {
-            let agy = current.join("agy");
-            std::fs::write(&agy, format!("#!/bin/sh\necho {agy_version}\n")).unwrap();
-            std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let _ = std::fs::remove_file(stage.join("agy"));
-            let harness = format!(
-                "GEMINI_FETCHER=/nonexistent\n{}align_agy {} {}",
-                &script[start..end],
-                stage.display(),
-                agy.display()
+            write_exec(
+                &current.join("agy"),
+                &format!("#!/bin/sh\necho {agy_version}\n"),
             );
             Command::new("bash")
-                .arg("-c")
-                .arg(harness)
+                .arg(pkg.join("install.sh"))
+                .arg("--dir")
+                .arg(&install)
+                .env("PATH", &path)
                 .status()
                 .unwrap()
                 .success()
         };
-        assert!(
-            !run("1.5.27"),
-            "1.5.27 must not be paired with min_agy_version 1.6.0"
-        );
-        assert!(!stage.join("agy").exists());
+        for stale in ["1.5.27", "1.6.0-rc.1"] {
+            assert!(
+                !run(stale),
+                "agy {stale} must not be paired with min_agy_version 1.6.0"
+            );
+            assert_eq!(entries(), ["current"], "agy {stale}: no swap, no leftovers");
+            assert_eq!(
+                std::fs::read_to_string(current.join("craggemini")).unwrap(),
+                "old kernel"
+            );
+            assert!(
+                std::fs::read_to_string(current.join("agy"))
+                    .unwrap()
+                    .contains(stale)
+            );
+        }
         assert!(run("1.6.0"));
-        assert!(stage.join("agy").exists());
+        let after = entries();
+        assert_eq!(after.len(), 2, "{after:?}");
+        assert!(after[1].starts_with("previous."), "{after:?}");
+        assert_eq!(
+            std::fs::read_to_string(current.join("craggemini")).unwrap(),
+            "new craggemini"
+        );
+        assert!(
+            std::fs::read_to_string(current.join("agy"))
+                .unwrap()
+                .contains("1.6.0")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

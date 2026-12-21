@@ -318,7 +318,9 @@ export function buildGeminiHostUpgradeCommand(
     .trim()
     .replace(/^v/, '')
   if (/^\d{1,9}\.\d{1,9}\.\d{1,9}(?:-rc\.\d{1,9})?$/.test(cleanVer)) {
-    return `sudo curl -fsSL https://raw.githubusercontent.com/dofastted/vm2api/v${cleanVer}/deploy/install.sh -o ${dir}/deploy/install.sh.new && sudo mv -f ${dir}/deploy/install.sh.new ${dir}/deploy/install.sh && sudo bash ${dir}/deploy/install.sh prepare-gemini --dir ${dir}`
+    // prepare-gemini picks host components by ${dir}/VERSION, which an image-only upgrade
+    // leaves missing or stale; pin it to the running control plane first (#4773).
+    return `sudo curl -fsSL https://raw.githubusercontent.com/dofastted/vm2api/v${cleanVer}/deploy/install.sh -o ${dir}/deploy/install.sh.new && sudo mv -f ${dir}/deploy/install.sh.new ${dir}/deploy/install.sh && echo ${cleanVer} | sudo tee ${dir}/VERSION >/dev/null && sudo bash ${dir}/deploy/install.sh prepare-gemini --dir ${dir}`
   }
   return `curl -fsSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install-gemini.sh | sudo bash -s -- --dir ${dir}`
 }

@@ -1804,6 +1804,13 @@ pub async fn build(i: GeminiInputs<'_>) -> GeminiPlane {
         state: i.panel_state,
     }));
 
+    // The release this image ships (Dockerfile copies VERSION into the project root; Compose never
+    // mounts it). The host's own VERSION can lag behind an image-only upgrade, so the maintenance
+    // gate and its warning must compare against this one (#4773).
+    deps.control_plane_version = std::fs::read_to_string(project_root.join("VERSION"))
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty());
     let panel = Arc::new(GeminiPanel::new(deps));
     let _ = deferred.set(Arc::clone(&panel));
     // A committed terminal login starts the post-login onboarding (gate stays up until it passes).
