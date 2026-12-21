@@ -52,6 +52,7 @@ function VmMemoryBlockInner({ vm }: { vm: Vm }) {
   const qc = useQueryClient()
 
   const save = useMutation({
+    meta: { vmWrite: true },
     mutationFn: (memory: VmMemoryOption) =>
       patchVm<{ memory_raise?: { memory?: string } }>(vm.id, {
         machine: { memory },

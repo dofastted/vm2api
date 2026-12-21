@@ -6,7 +6,9 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
+import { BlockLeave } from '@/components/block-leave'
 import { CreateVmForm, useCreateVmDraft } from '@/features/vm/create-vm-form'
+import { useCloseGuard } from '@/features/vm/vm-write-guard'
 
 /**
  * 槽位页的快捷创建。完整的「创建 → 出口 → 账号 → 上线」在导入页；
@@ -24,8 +26,9 @@ export function CreateVmDialog({
   nodeId?: string
   returnFocusRef?: RefObject<HTMLElement | null>
 }) {
+  const guardedClose = useCloseGuard(onOpenChange)
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={guardedClose}>
       <DialogContent
         className='max-h-[90vh] overflow-y-auto sm:max-w-2xl'
         onCloseAutoFocus={(e) => {
@@ -57,5 +60,10 @@ export function CreateVmBody({
   onDone: () => void
 }) {
   const draft = useCreateVmDraft({ onCreated: onDone, nodeId })
-  return <CreateVmForm draft={draft} variant='dialog' onCancel={onDone} />
+  return (
+    <>
+      {draft.create.isPending ? <BlockLeave /> : null}
+      <CreateVmForm draft={draft} variant='dialog' onCancel={onDone} />
+    </>
+  )
 }

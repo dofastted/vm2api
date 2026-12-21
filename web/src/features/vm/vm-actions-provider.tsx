@@ -44,6 +44,7 @@ import {
 import { canReclaimVm, patchVmOwner } from '@/features/vm/vm-owner'
 import { vmPermsFor } from '@/features/vm/vm-perms'
 import { VmSeats } from '@/features/vm/vm-seats'
+import { useCloseGuard } from '@/features/vm/vm-write-guard'
 
 const GeminiEnvironments = lazy(() =>
   import('@/features/import/gemini-environments').then((m) => ({
@@ -273,6 +274,7 @@ export function VmActionsProvider({
     variables: disableVars,
   } = useMutation({
     mutationKey: disableKey,
+    meta: { vmWrite: true },
     mutationFn: (vm: Vm) =>
       api(`${geminiResource(vm.id)}/disable`, { method: 'POST' }),
     onSuccess: async (_data, vm) => {
@@ -305,6 +307,7 @@ export function VmActionsProvider({
     isPending: recoverPending,
     variables: recoverVars,
   } = useMutation({
+    meta: { vmWrite: true },
     mutationFn: (vm: Vm) => clearVmRestriction(vm),
     onSuccess: async (_data, vm) => {
       toast.success('已清除冷却 / 熔断并刷新状态')
@@ -334,6 +337,7 @@ export function VmActionsProvider({
     isPending: ownerPending,
     variables: ownerVars,
   } = useMutation({
+    meta: { vmWrite: true },
     mutationFn: ({ vm, user_id }: { vm: Vm; user_id: string | null }) =>
       patchVmOwner(vm.id, user_id, Boolean(vm.gemini)),
     onSuccess: async (_data, { vm, user_id }) => {
@@ -448,6 +452,7 @@ export function VmActionsProvider({
     ]
   )
 
+  const closeGemini = useCloseGuard((open) => !open && setGeminiTarget(null))
   const liveGeminiTarget = geminiTarget
     ? (byId(geminiTarget.vm.id) ?? geminiTarget.vm)
     : null
@@ -456,7 +461,7 @@ export function VmActionsProvider({
     <VmActionsContext.Provider value={actions}>
       {children}
       {isAdmin && geminiTarget && liveGeminiTarget ? (
-        <Dialog open onOpenChange={(open) => !open && setGeminiTarget(null)}>
+        <Dialog open onOpenChange={closeGemini}>
           <DialogContent
             className='max-h-[85dvh] overflow-y-auto sm:max-w-2xl'
             onCloseAutoFocus={(event) => {

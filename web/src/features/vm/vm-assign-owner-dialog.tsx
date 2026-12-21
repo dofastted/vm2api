@@ -58,7 +58,10 @@ export function VmAssignOwnerDialog({
   const empty = !users.isLoading && options.length === 0
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog
+      open={open}
+      onOpenChange={(next) => (next || !pending) && onOpenChange(next)}
+    >
       <DialogContent className='sm:max-w-md'>
         <DialogHeader>
           <DialogTitle>分配给租户</DialogTitle>

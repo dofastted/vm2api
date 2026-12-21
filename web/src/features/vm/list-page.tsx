@@ -115,6 +115,7 @@ import {
   type VmKindFilter,
   type VmSortKey,
 } from '@/features/vm/vm-table'
+import { useCloseGuard, VmWriteGuard } from '@/features/vm/vm-write-guard'
 import {
   readListViewState,
   trackListViewScroll,
@@ -806,8 +807,10 @@ export function VmListPage({
     </div>
   )
 
+  const closeCreate = useCloseGuard(setCreateOpen)
   const pageBody = (
     <>
+      {scope ? null : <VmWriteGuard />}
       <QueryGate
         loading={vmsQ.isLoading}
         error={vmsQ.error}
@@ -1233,7 +1236,7 @@ export function VmListPage({
           />
         </Suspense>
       ) : null}
-      <Dialog open={createOpen} onOpenChange={setCreateOpen}>
+      <Dialog open={createOpen} onOpenChange={closeCreate}>
         <DialogContent
           className='max-h-[90vh] overflow-y-auto sm:max-w-2xl'
           onCloseAutoFocus={(e) => {

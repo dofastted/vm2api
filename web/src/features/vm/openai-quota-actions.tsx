@@ -59,6 +59,7 @@ function useOpenaiQuotaActions(vm: Vm) {
   })
 
   const resetQuota = useMutation({
+    meta: { vmWrite: true },
     mutationFn: () =>
       api<OpenaiQuotaPayload>(
         `/api/panel/vms/${encodeURIComponent(vm.id)}/openai-quota/reset`,

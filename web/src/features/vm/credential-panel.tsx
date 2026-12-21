@@ -201,6 +201,7 @@ function ClaudeCredentialPanel({
     ])
 
   const gen = useMutation({
+    meta: { vmWrite: true },
     mutationFn: (force: boolean) =>
       api<{
         auth_url?: string
@@ -232,6 +233,7 @@ function ClaudeCredentialPanel({
   })
 
   const exchange = useMutation({
+    meta: { vmWrite: true },
     mutationFn: () =>
       api<CommitResult>(
         `/api/panel/vms/${encodeURIComponent(vmId)}/oauth/exchange-code`,
@@ -256,6 +258,7 @@ function ClaudeCredentialPanel({
   })
 
   const importCred = useMutation({
+    meta: { vmWrite: true },
     mutationFn: () => {
       const body: Record<string, unknown> = {
         vm_id: vmId,

@@ -75,6 +75,7 @@ function CredentialDialog({
   }, [cred.data])
 
   const save = useMutation({
+    meta: { vmWrite: true },
     mutationFn: (body: unknown) =>
       api(`/api/panel/vms/${encodeURIComponent(vmId)}/oauth/credential`, {
         method: 'PUT',

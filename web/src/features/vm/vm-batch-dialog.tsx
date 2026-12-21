@@ -20,7 +20,10 @@ import { Progress } from '@/components/ui/progress'
 import { ChoiceTiles } from '@/components/choice-tiles'
 import { SlotIdentity } from '@/components/platform-chip'
 import { clusterNodesQueryOptions } from '@/features/cluster/queries'
-import { GEMINI_INVENTORY_KEY } from '@/features/import/gemini-operations'
+import {
+  GEMINI_INVENTORY_KEY,
+  trackVmWrite,
+} from '@/features/import/gemini-operations'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { isActiveVmPointer } from '@/features/vm/active-vm'
 import { NodeGoneDeleteOption } from '@/features/vm/delete-active-hint'
@@ -209,16 +212,18 @@ export function VmBatchDialog({
     setStopRequested(false)
     setPhase('running')
 
-    const result = await runVmBatchOperation({
-      action,
-      targets,
-      resetMode,
-      activePlan,
-      forceNodeGone: forceNodeGone && goneIds.size > 0,
-      goneIds,
-      shouldStop: () => stopRef.current,
-      onProgress: (next) => setProgress(next),
-    })
+    const result = await trackVmWrite(qc, () =>
+      runVmBatchOperation({
+        action,
+        targets,
+        resetMode,
+        activePlan,
+        forceNodeGone: forceNodeGone && goneIds.size > 0,
+        goneIds,
+        shouldStop: () => stopRef.current,
+        onProgress: (next) => setProgress(next),
+      })
+    )
 
     const counts = summarizeBatchOutcomes(result.outcomes)
     const succeededIds = result.outcomes

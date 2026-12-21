@@ -51,6 +51,7 @@ function FullResetActions({
   const count = claudeResetCount(snapshot)
 
   const redeem = useMutation({
+    meta: { vmWrite: true },
     mutationFn: (card: ResetCredit) =>
       api<ResetPayload>(
         `/api/panel/vms/${encodeURIComponent(vm.id)}/claude-reset/redeem`,

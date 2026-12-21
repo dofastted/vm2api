@@ -46,6 +46,7 @@ export function VmPersonaEditor({ id, vm }: { id: string; vm: Vm }) {
   const inherits = configured === 'inherit'
   const canEdit = useVmPerms().admin
   const updatePersona = useMutation({
+    meta: { vmWrite: true },
     mutationFn: (next: SlotPersonaPreset) =>
       patchVm(id, { persona_preset: slotPersonaPatchValue(next) }),
     onSuccess: async (_data, next) => {
@@ -64,6 +65,7 @@ export function VmPersonaEditor({ id, vm }: { id: string; vm: Vm }) {
       toast.error(`更新系统提示词版本失败：${error.message}`),
   })
   const updateMask = useMutation({
+    meta: { vmWrite: true },
     mutationFn: (next: SlotPromptMaskOverride) =>
       patchVm(id, { prompt_mask_override: slotPromptMaskPatchValue(next) }),
     onSuccess: async (_data, next) => {

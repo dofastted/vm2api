@@ -474,6 +474,7 @@ export function useCreateVmDraft({
     runtimeType !== 'kvm'
 
   const create = useMutation({
+    meta: { vmWrite: true },
     mutationFn: async () => {
       // 纯非 ASCII 名称（如「测试槽」）清洗后为空：不发 id，让后端自动编号。
       const id = typedName ? vmIdOf(typedName) || undefined : undefined

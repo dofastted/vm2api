@@ -75,6 +75,7 @@ export function VmEngineEditor({
     [active, configured, resolved]
   )
   const inherit = useMutation({
+    meta: { vmWrite: true },
     mutationFn: () =>
       patchVm(id, { inference_engine: inferenceEnginePatchValue('auto') }),
     onSuccess: async () => {
@@ -298,6 +299,7 @@ function SlotKernelSwitch({
     setPending('v2')
   }
   const switchKernel = useMutation({
+    meta: { vmWrite: true },
     mutationFn: async (
       next: SlotKernelTarget
     ): Promise<

@@ -125,6 +125,7 @@ export function VmRecoveryDialog({
   }, [open, vmId])
 
   const recover = useMutation({
+    meta: { vmWrite: true },
     mutationFn: (id: string) =>
       api<RecoverReport>(`/api/panel/vms/${encodeURIComponent(id)}/recover`, {
         method: 'POST',
@@ -175,7 +176,10 @@ export function VmRecoveryDialog({
   const busy = pending || diagnose.isFetching
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog
+      open={open}
+      onOpenChange={(next) => (next || !pending) && onOpenChange(next)}
+    >
       <DialogContent className='flex max-h-[88vh] flex-col gap-3 sm:max-w-lg'>
         <DialogHeader>
           <DialogTitle className='flex items-center gap-2 text-base'>

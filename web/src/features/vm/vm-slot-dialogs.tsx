@@ -41,6 +41,7 @@ export function VmResetDialog({
   const [resetMode, setResetMode] = useState<'keep' | 'traits'>('keep')
   const [resetInput, setResetInput] = useState('')
   const resetVm = useMutation({
+    meta: { vmWrite: true },
     mutationFn: ({ id, mode }: { id: string; mode: 'keep' | 'traits' }) =>
       api(`/api/panel/vms/${encodeURIComponent(id)}/reset`, {
         method: 'POST',
@@ -116,6 +117,7 @@ export function VmDeleteDialog({
   const [forceDelete, setForceDelete] = useState(false)
   const nodeGone = useNodeGone(target)
   const deleteVm = useMutation({
+    meta: { vmWrite: true },
     mutationFn: async ({
       id,
       gemini,

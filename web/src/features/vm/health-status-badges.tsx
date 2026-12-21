@@ -27,7 +27,10 @@ import {
 } from '@/components/ui/dialog'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { StatusMark } from '@/components/status-mark'
-import { GEMINI_INVENTORY_KEY } from '@/features/import/gemini-operations'
+import {
+  GEMINI_INVENTORY_KEY,
+  trackVmWrite,
+} from '@/features/import/gemini-operations'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { clearVmRestriction } from '@/features/vm/clear-restriction'
 import { vmQueryOptions, vmsListQueryOptions } from '@/features/vm/queries'
@@ -296,7 +299,9 @@ export function HealthEvidenceDialog({
     setBusy(clearBan ? 'unban' : 'recover')
     setErrorMsg(null)
     try {
-      await clearVmRestriction(vm, clearBan ? { clearBan: true } : undefined)
+      await trackVmWrite(qc, () =>
+        clearVmRestriction(vm, clearBan ? { clearBan: true } : undefined)
+      )
       await Promise.all([
         qc.invalidateQueries({ queryKey: vmQueryOptions(vm.id).queryKey }),
         qc.invalidateQueries({ queryKey: vmsListQueryOptions().queryKey }),

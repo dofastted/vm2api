@@ -12,6 +12,7 @@ import { SlotIdentity } from '@/components/platform-chip'
 import { VmTestPanel } from '@/features/vm/detail-test-tab'
 import { useVmTestChat } from '@/features/vm/use-vm-test-chat'
 import { VmTestSchedule } from '@/features/vm/vm-test-schedule'
+import { useCloseGuard } from '@/features/vm/vm-write-guard'
 
 function TestBody({ vm }: { vm: Vm }) {
   const chat = useVmTestChat(vm)
@@ -36,8 +37,9 @@ export function VmTestDialog({
   vm: Vm | null
   onOpenChange: (open: boolean) => void
 }) {
+  const guardedClose = useCloseGuard(onOpenChange)
   return (
-    <Dialog open={vm != null} onOpenChange={onOpenChange}>
+    <Dialog open={vm != null} onOpenChange={guardedClose}>
       <DialogContent className='flex max-h-[88vh] flex-col gap-3 sm:max-w-xl'>
         <DialogHeader>
           <DialogTitle className='flex items-center gap-2 text-base'>

@@ -119,6 +119,7 @@ export function SubscriptionExpiryDialog({
   }, [open, vm, vmId])
 
   const { mutateAsync: saveExpiry, isPending } = useMutation({
+    meta: { vmWrite: true },
     mutationFn: async (nextValue: string | null) => {
       if (!vm) throw new Error('missing slot')
       if (vm.gemini) {

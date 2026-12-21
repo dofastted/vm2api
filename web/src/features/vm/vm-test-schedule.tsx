@@ -334,6 +334,7 @@ export function VmTestSchedule({
       !structureEqual(structure, defaultStructure())
 
   const save = useMutation({
+    meta: { vmWrite: true },
     onMutate: () => qc.cancelQueries({ queryKey }),
     mutationFn: () =>
       api<SchedulePayload>(endpoint, {
@@ -368,6 +369,7 @@ export function VmTestSchedule({
     onSettled: () => qc.invalidateQueries({ queryKey }),
   })
   const remove = useMutation({
+    meta: { vmWrite: true },
     onMutate: () => qc.cancelQueries({ queryKey }),
     mutationFn: () => api<SchedulePayload>(endpoint, { method: 'DELETE' }),
     onSuccess: (data) => {
@@ -385,6 +387,7 @@ export function VmTestSchedule({
     onSettled: () => qc.invalidateQueries({ queryKey }),
   })
   const saveDefault = useMutation({
+    meta: { vmWrite: true },
     mutationFn: () =>
       api<DefaultPayload>('/api/panel/test-schedule/default', {
         method: 'PUT',
@@ -399,6 +402,7 @@ export function VmTestSchedule({
     onError: (error: Error) => toast.error(error.message),
   })
   const syncSchedule = useMutation({
+    meta: { vmWrite: true },
     mutationFn: (scope: 'ids' | 'all') =>
       api<SyncPayload>('/api/panel/test-schedule/sync', {
         method: 'POST',

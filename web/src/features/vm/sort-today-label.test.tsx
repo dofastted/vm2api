@@ -50,6 +50,13 @@ const detailHarness = vi.hoisted(() => ({
     disabled?: boolean
   }>,
   navigateSpy: vi.fn(),
+  blockers: [] as Array<{
+    enableBeforeUnload?: boolean
+    shouldBlockFn: (args: {
+      current: { pathname: string; search: object }
+      next: { pathname: string; search: object }
+    }) => boolean
+  }>,
   menuItems: [] as Array<{
     label: string
     onSelect?: () => void
@@ -290,6 +297,9 @@ vi.mock('@tanstack/react-router', () => ({
   Link: ({ children }: { children?: ReactNode }) => <a>{children}</a>,
   useNavigate: () => detailHarness.navigateSpy,
   useParams: () => ({ id: 'vm-01' }),
+  useBlocker: (opts: (typeof detailHarness.blockers)[number]) => {
+    detailHarness.blockers.push(opts)
+  },
 }))
 vi.mock('@/features/vm/create-vm-dialog', () => ({
   CreateVmDialog: () => null,
@@ -1828,6 +1838,29 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
   })
 })
 
+function findByText(
+  node: ReactNode,
+  label: string
+): ReactElement<{ onClick: () => void }> {
+  const walk = (n: ReactNode): ReactElement<{ onClick: () => void }> | null => {
+    if (Array.isArray(n)) {
+      for (const child of n) {
+        const hit = walk(child)
+        if (hit) return hit
+      }
+      return null
+    }
+    if (!n || typeof n !== 'object' || !('props' in n)) return null
+    const el = n as ReactElement<{ onClick: () => void; children?: ReactNode }>
+    return el.props.children === label && 'onClick' in el.props
+      ? el
+      : walk(el.props.children)
+  }
+  const hit = walk(node)
+  if (!hit) throw new Error(`没有找到按钮：${label}`)
+  return hit
+}
+
 describe('VM destructive action confirmations', () => {
   afterEach(() => {
     environmentManager.setIsServer(() => defaultIsServer)
@@ -1946,6 +1979,98 @@ describe('VM destructive action confirmations', () => {
       ;(retryDialog.props.handleConfirm as () => void)()
       await new Promise((r) => setTimeout(r, 0))
       expect(patchCount).toBe(2)
+    } finally {
+      h.unmount()
+    }
+  })
+
+  it('keeps the dialog open and blocks leaving the page while a dialog write is in flight', async () => {
+    const h = await setupStatefulQueryHarness()
+    const { VmRecoveryDialog } = await import('./vm-recovery-dialog')
+    const { VmWriteGuard } = await import('./vm-write-guard')
+    const { QueryClientProvider } = await vi.importActual<
+      typeof import('@tanstack/react-query')
+    >('@tanstack/react-query')
+    let finish!: (value: unknown) => void
+    h.apiMock.mockImplementation((path: string) =>
+      path.endsWith('/recover')
+        ? new Promise((resolve) => (finish = resolve))
+        : Promise.resolve({ ok: true, checks: [] })
+    )
+    const onOpenChange = vi.fn()
+    const dialog = () =>
+      h.render(VmRecoveryDialog, {
+        vm: { id: 'vm-01', name: 'Slot 01' } as never,
+        open: true,
+        onOpenChange,
+      }) as ReactElement<{ onOpenChange: (open: boolean) => void }>
+    const guard = () => {
+      detailHarness.blockers = []
+      renderToStaticMarkup(
+        <QueryClientProvider client={h.client}>
+          <VmWriteGuard />
+        </QueryClientProvider>
+      )
+      return detailHarness.blockers[0]
+    }
+    try {
+      expect(guard()).toBeUndefined()
+      findByText(dialog(), '恢复服务（关机→开机）').props.onClick()
+      await new Promise((r) => setTimeout(r, 0))
+
+      dialog().props.onOpenChange(false)
+      expect(onOpenChange).not.toHaveBeenCalled()
+      const blocker = guard()
+      const at = (pathname: string, search = {}) => ({ pathname, search })
+      expect(blocker.enableBeforeUnload).toBe(true)
+      expect(
+        blocker.shouldBlockFn({ current: at('/vm'), next: at('/pools') })
+      ).toBe(true)
+      expect(
+        blocker.shouldBlockFn({
+          current: at('/vm', { platform: 'claude' }),
+          next: at('/vm'),
+        })
+      ).toBe(true)
+      expect(
+        blocker.shouldBlockFn({ current: at('/vm'), next: at('/vm') })
+      ).toBe(false)
+
+      finish({ ok: true, vm_id: 'vm-01', duration_ms: 1, steps: [] })
+      await vi.waitFor(() => expect(h.client.isMutating()).toBe(0))
+      expect(guard()).toBeUndefined()
+      dialog().props.onOpenChange(false)
+      expect(onOpenChange).toHaveBeenCalledWith(false)
+    } finally {
+      h.unmount()
+    }
+  })
+
+  it('asks again instead of clearing a supplier tag that changed after the dialog opened', async () => {
+    const h = await setupStatefulQueryHarness()
+    const { SupplierTagDialog } =
+      await import('@/features/afo/supplier-tag-dialog')
+    h.apiMock.mockResolvedValue({ ok: true })
+    const dialog = (supplier_id: string) =>
+      h.render(SupplierTagDialog, {
+        vm: { id: 'vm-01', supplier: { supplier_id } } as never,
+        open: true,
+        onOpenChange: vi.fn(),
+      })
+    const clear = (supplier: string) =>
+      findByText(dialog(supplier), '清除标记').props.onClick()
+    try {
+      dialog('sup-a')
+      clear('sup-b')
+      expect(h.apiMock).not.toHaveBeenCalled()
+      expect(h.toastMock.warning).toHaveBeenCalledWith(
+        '供应商标记已变更为 sup-b，请核对后重新操作。'
+      )
+
+      clear('sup-b')
+      await new Promise((r) => setTimeout(r, 0))
+      expect(h.apiMock).toHaveBeenCalledTimes(1)
+      expect(JSON.parse(h.apiMock.mock.calls[0][1].body).supplier).toBeNull()
     } finally {
       h.unmount()
     }

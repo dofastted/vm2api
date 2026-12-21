@@ -28,6 +28,7 @@ export function ConvertOauthToSetupButton({
   const [open, setOpen] = useState(false)
   const perms = useVmPerms()
   const convert = useMutation({
+    meta: { vmWrite: true },
     mutationFn: () =>
       api<ConvertOauthResult>(
         `/api/panel/vms/${encodeURIComponent(vm.id)}/oauth/to-setup-token`,

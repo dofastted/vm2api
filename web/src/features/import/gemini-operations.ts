@@ -284,6 +284,20 @@ export function useGeminiMutation<T, V>(
   }
 }
 
+/** 没走 useMutation 的写请求也登记到缓存，弹窗关闭和离开拦截才看得到它。 */
+export function trackVmWrite<T>(client: QueryClient, run: () => Promise<T>) {
+  const started = run()
+  return client
+    .getMutationCache()
+    .build<T, Error, void, unknown>(client, {
+      mutationFn: () => started,
+      meta: { vmWrite: true },
+      networkMode: 'always',
+      retry: false,
+    })
+    .execute()
+}
+
 export async function syncGeminiEnvironment(
   client: QueryClient,
   environment: GeminiEnvironment

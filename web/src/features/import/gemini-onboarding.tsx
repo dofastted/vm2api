@@ -17,7 +17,11 @@ import {
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import type { GeminiEnvironment } from './gemini-environments'
-import { GEMINI_INVENTORY_KEY, geminiResource } from './gemini-operations'
+import {
+  GEMINI_INVENTORY_KEY,
+  geminiResource,
+  trackVmWrite,
+} from './gemini-operations'
 
 export type GeminiOnboardingStepName =
   'token_exchange' | 'init' | 'probe_models' | 'smoke_chat'
@@ -376,6 +380,8 @@ export function GeminiOnboardingProgress({
   const client = useQueryClient()
   const [retryError, setRetryError] = useState<string | null>(null)
   const [retrying, setRetrying] = useState(false)
+  // 按钮重新渲染成禁用之前，也要拦住连点。
+  const retryPending = useRef(false)
   const [attempt, setAttempt] = useState(initial)
   const [generation, setGeneration] = useState(0)
   const [polledRun, setPolledRun] = useState<{
@@ -463,16 +469,21 @@ export function GeminiOnboardingProgress({
   }, [failedSyncKey, client])
 
   const retry = async () => {
+    if (retryPending.current) return
+    retryPending.current = true
     syncedFailureKeyRef.current = null
     setRetrying(true)
     setRetryError(null)
     try {
-      const reset = await retryGeminiOnboarding(environmentId, true)
+      const reset = await trackVmWrite(client, () =>
+        retryGeminiOnboarding(environmentId, true)
+      )
       setAttempt(reset.onboarding)
       setGeneration((previous) => previous + 1)
     } catch (error) {
       setRetryError(retryErrorText(error))
     } finally {
+      retryPending.current = false
       setRetrying(false)
     }
   }
@@ -596,6 +607,7 @@ export function GeminiOnboardingNotice({
 }) {
   const client = useQueryClient()
   const [busy, setBusy] = useState(false)
+  const retryPending = useRef(false)
   const [error, setError] = useState<string | null>(null)
   const notice = onboardingNotice(environment)
   if (!notice) return null
@@ -625,14 +637,19 @@ export function GeminiOnboardingNotice({
           : null))
       : null
   const retry = async () => {
+    if (retryPending.current) return
+    retryPending.current = true
     setBusy(true)
     setError(null)
     try {
-      await retryGeminiOnboarding(environment.id, true)
+      await trackVmWrite(client, () =>
+        retryGeminiOnboarding(environment.id, true)
+      )
       await client.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY })
     } catch (e) {
       setError(retryErrorText(e))
     } finally {
+      retryPending.current = false
       setBusy(false)
     }
   }

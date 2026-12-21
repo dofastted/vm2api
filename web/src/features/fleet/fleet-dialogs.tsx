@@ -12,6 +12,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
+import { BlockLeave } from '@/components/block-leave'
 import { ChoiceTiles } from '@/components/choice-tiles'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import type { WrapSyncReport } from '@/features/wrap/queries'
@@ -113,6 +114,7 @@ export function FleetDialogs({
 
   return (
     <>
+      {fleet.isPending || wrapSync.isPending ? <BlockLeave /> : null}
       <Dialog
         open={open === 'fleet'}
         onOpenChange={(next) => {

@@ -11,6 +11,7 @@ import {
 import { SlotIdentity } from '@/components/platform-chip'
 import { CredentialPanel } from '@/features/vm/credential-panel'
 import { vmQueryOptions, vmsListQueryOptions } from '@/features/vm/queries'
+import { useCloseGuard } from '@/features/vm/vm-write-guard'
 
 /** 重新授权：复用导入凭证面板（授权链接 / 粘贴 code / 直接写入）。 */
 export function VmReauthDialog({
@@ -21,8 +22,9 @@ export function VmReauthDialog({
   onOpenChange: (open: boolean) => void
 }) {
   const qc = useQueryClient()
+  const guardedClose = useCloseGuard(onOpenChange)
   return (
-    <Dialog open={vm != null} onOpenChange={onOpenChange}>
+    <Dialog open={vm != null} onOpenChange={guardedClose}>
       <DialogContent className='flex max-h-[88vh] flex-col gap-3 sm:max-w-xl'>
         <DialogHeader>
           <DialogTitle className='flex items-center gap-2 text-base'>

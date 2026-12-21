@@ -44,6 +44,7 @@ export function VmOwnerAdminCard({ vm }: { vm: Vm }) {
   }
 
   const { mutate: setOwner, isPending } = useMutation({
+    meta: { vmWrite: true },
     mutationFn: (user_id: string | null) => patchVmOwner(vm.id, user_id),
     onSuccess: async (_data, user_id) => {
       toast.success(user_id ? '已分配给租户' : '已收回进平台池')

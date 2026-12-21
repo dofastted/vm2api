@@ -51,6 +51,7 @@ export function AuthSchemeEditor({ vm }: { vm: Vm }) {
   const canEdit = useVmPerms().admin
 
   const save = useMutation({
+    meta: { vmWrite: true },
     mutationFn: () =>
       api<Record<string, unknown>>(
         `/api/panel/vms/${encodeURIComponent(vm.id)}`,

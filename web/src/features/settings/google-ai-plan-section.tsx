@@ -29,6 +29,7 @@ import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { SettingRow } from '@/components/setting-row'
+import { trackVmWrite } from '@/features/import/gemini-operations'
 import { flushStepperCommits } from './int-input'
 import { ChipGroup, DraftIntInput, PaneSection } from './scheduler-controls'
 
@@ -631,12 +632,14 @@ function GoogleAiPlanAccountCardBody({
   const setTransport = async (mode: GoogleAiPlanTransportMode) => {
     setBusyAction('transport')
     try {
-      await api(
-        `/api/panel/gemini/google-ai-plan/environments/${encodeURIComponent(envId)}/transport`,
-        {
-          method: 'PATCH',
-          body: JSON.stringify({ transport_mode: mode }),
-        }
+      await trackVmWrite(queryClient, () =>
+        api(
+          `/api/panel/gemini/google-ai-plan/environments/${encodeURIComponent(envId)}/transport`,
+          {
+            method: 'PATCH',
+            body: JSON.stringify({ transport_mode: mode }),
+          }
+        )
       )
       toast.success(`已切换请求链路：${formatTransportLabel(mode)}`)
       refreshStatus()
@@ -657,9 +660,11 @@ function GoogleAiPlanAccountCardBody({
     setBusyAction('oauth_start')
     setTestResult(null)
     try {
-      const res = await api<{ ok: boolean; session: OAuthSessionView }>(
-        `/api/panel/gemini/google-ai-plan/environments/${encodeURIComponent(envId)}/oauth/start`,
-        { method: 'POST', body: JSON.stringify({}) }
+      const res = await trackVmWrite(queryClient, () =>
+        api<{ ok: boolean; session: OAuthSessionView }>(
+          `/api/panel/gemini/google-ai-plan/environments/${encodeURIComponent(envId)}/oauth/start`,
+          { method: 'POST', body: JSON.stringify({}) }
+        )
       )
       setSession(res.session)
       setCallbackUrl('')
@@ -679,19 +684,23 @@ function GoogleAiPlanAccountCardBody({
     }
     setBusyAction('oauth_complete')
     try {
-      const res = await api<{
-        ok: boolean
-        session: OAuthSessionView
-        credential: GoogleAiPlanCredentialStatus
-      }>(
-        `/api/panel/gemini/google-ai-plan/environments/${encodeURIComponent(envId)}/oauth/complete`,
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            callback_url: trimmed,
-            ...(session?.session_id ? { session_id: session.session_id } : {}),
-          }),
-        }
+      const res = await trackVmWrite(queryClient, () =>
+        api<{
+          ok: boolean
+          session: OAuthSessionView
+          credential: GoogleAiPlanCredentialStatus
+        }>(
+          `/api/panel/gemini/google-ai-plan/environments/${encodeURIComponent(envId)}/oauth/complete`,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              callback_url: trimmed,
+              ...(session?.session_id
+                ? { session_id: session.session_id }
+                : {}),
+            }),
+          }
+        )
       )
       setSession(res.session)
       setCallbackUrl('')
@@ -715,9 +724,11 @@ function GoogleAiPlanAccountCardBody({
     }
     setBusyAction('oauth_refresh')
     try {
-      await api(
-        `/api/panel/gemini/google-ai-plan/environments/${encodeURIComponent(envId)}/oauth/refresh`,
-        { method: 'POST', body: JSON.stringify({}) }
+      await trackVmWrite(queryClient, () =>
+        api(
+          `/api/panel/gemini/google-ai-plan/environments/${encodeURIComponent(envId)}/oauth/refresh`,
+          { method: 'POST', body: JSON.stringify({}) }
+        )
       )
       toast.success('已通过 ES256 DPoP 刷新访问令牌')
       refreshStatus()
@@ -731,9 +742,11 @@ function GoogleAiPlanAccountCardBody({
   const unbindOAuth = async (): Promise<boolean> => {
     setBusyAction('oauth_unbind')
     try {
-      await api(
-        `/api/panel/gemini/google-ai-plan/environments/${encodeURIComponent(envId)}/oauth`,
-        { method: 'DELETE' }
+      await trackVmWrite(queryClient, () =>
+        api(
+          `/api/panel/gemini/google-ai-plan/environments/${encodeURIComponent(envId)}/oauth`,
+          { method: 'DELETE' }
+        )
       )
       setSession(null)
       setTestResult(null)
@@ -760,9 +773,11 @@ function GoogleAiPlanAccountCardBody({
   const runProbe = async () => {
     setBusyAction('probe')
     try {
-      const res = await api<ProbeResponse>(
-        `/api/panel/gemini/google-ai-plan/environments/${encodeURIComponent(envId)}/probe`,
-        { method: 'POST', body: JSON.stringify({}) }
+      const res = await trackVmWrite(queryClient, () =>
+        api<ProbeResponse>(
+          `/api/panel/gemini/google-ai-plan/environments/${encodeURIComponent(envId)}/probe`,
+          { method: 'POST', body: JSON.stringify({}) }
+        )
       )
       setProbeResult(res)
       if (res.ok) {
@@ -789,15 +804,17 @@ function GoogleAiPlanAccountCardBody({
     setBusyAction('test_chat')
     setTestResult(null)
     try {
-      const res = await api<TestChatResponse>(
-        `/api/panel/gemini/google-ai-plan/environments/${encodeURIComponent(envId)}/test-chat`,
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            model: testModel,
-            prompt: testPrompt.trim() || 'Reply with a single word: OK',
-          }),
-        }
+      const res = await trackVmWrite(queryClient, () =>
+        api<TestChatResponse>(
+          `/api/panel/gemini/google-ai-plan/environments/${encodeURIComponent(envId)}/test-chat`,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              model: testModel,
+              prompt: testPrompt.trim() || 'Reply with a single word: OK',
+            }),
+          }
+        )
       )
       setTestResult(res)
       if (res.ok) toast.success(`官方链路测试成功（${res.latency_ms}ms）`)

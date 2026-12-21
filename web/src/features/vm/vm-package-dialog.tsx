@@ -105,6 +105,7 @@ export function VmPackageDialog({
   }, [open, pack.data])
 
   const save = useMutation({
+    meta: { vmWrite: true },
     mutationFn: (body: unknown) =>
       api(`/api/panel/vms/${encodeURIComponent(vmId)}/package`, {
         method: 'PUT',

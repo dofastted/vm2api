@@ -20,6 +20,7 @@ export function CircuitField({ vm, now: pageNow }: { vm: Vm; now: number }) {
   const tick = useNow(open ? 1000 : 60_000)
   const now = open ? tick : pageNow
   const reset = useMutation({
+    meta: { vmWrite: true },
     mutationFn: () =>
       api(`/api/panel/vms/${encodeURIComponent(vm.id)}/circuit/reset`, {
         method: 'POST',

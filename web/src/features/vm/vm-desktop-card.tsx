@@ -73,6 +73,7 @@ export function VmDesktopCard({
     refetchInterval: active && !open ? 15_000 : false,
   })
   const toggle = useMutation({
+    meta: { vmWrite: true },
     mutationFn: (enabled: boolean) =>
       api<{ enabled: boolean; state: string }>(`${root}/desktop`, {
         method: 'POST',

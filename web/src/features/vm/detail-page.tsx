@@ -113,6 +113,7 @@ import {
   vmDetailTabs,
 } from '@/features/vm/vm-perms'
 import { readListPlatform } from '@/features/vm/vm-platform'
+import { VmWriteGuard } from '@/features/vm/vm-write-guard'
 import { resetNotice } from './reset-start-copy'
 
 function postVm<T = unknown>(id: string, path: string, body?: unknown) {
@@ -259,6 +260,7 @@ export function VmDetailBody({
   // 每个按钮按自己的 key 记进行中，可同时跑多个而互不覆盖。
   const jobKey = ['panel', 'vm-detail-job', id] as const
   const job = useMutation({
+    meta: { vmWrite: true },
     mutationKey: jobKey,
     mutationFn: (j: VmJob) => j.run(),
     onSuccess: async (data, j) => {
@@ -304,6 +306,7 @@ export function VmDetailBody({
       },
     })
   const saveTimezone = useMutation({
+    meta: { vmWrite: true },
     mutationFn: (body: Record<string, unknown>) =>
       api(`/api/panel/vms/${encodeURIComponent(id)}`, {
         method: 'PATCH',
@@ -322,6 +325,7 @@ export function VmDetailBody({
     onError: (error: Error) => toast.error(error.message),
   })
   const saveName = useMutation({
+    meta: { vmWrite: true },
     mutationFn: (name: string) =>
       api(`/api/panel/vms/${encodeURIComponent(id)}`, {
         method: 'PATCH',
@@ -335,6 +339,7 @@ export function VmDetailBody({
   })
 
   const saveSeed = useMutation({
+    meta: { vmWrite: true },
     mutationFn: (body: Record<string, unknown>) =>
       api<VmSeedSettings>(
         `/api/panel/vms/${encodeURIComponent(id)}/seed-settings`,
@@ -371,6 +376,7 @@ export function VmDetailBody({
   const deletePlan: DeleteActiveVmPlan = planDeleteActiveVm(vm, slotList)
   const nodeGone = useNodeGone(confirmDel ? vm : null)
   const remove = useMutation({
+    meta: { vmWrite: true },
     mutationFn: async (force: boolean) => {
       if (deletePlan.kind === 'switch') {
         await api(
@@ -393,11 +399,17 @@ export function VmDetailBody({
           ? `已切换活跃到 ${deletePlan.replacement.id} 并删除 ${id}`
           : '已删除'
       )
-      navigate({ to: '/vm', search: { platform: readListPlatform() } })
+      navigate({
+        to: '/vm',
+        search: { platform: readListPlatform() },
+        // 此时删除请求还没收尾，不能被自己的离开拦截挡住。
+        ignoreBlocker: true,
+      })
     },
     onError: (error: Error) => toast.error(error.message),
   })
   const resetVm = useMutation({
+    meta: { vmWrite: true },
     mutationFn: (mode: 'keep' | 'traits') => postVm(id, '/reset', { mode }),
     onSuccess: async (data, mode) => {
       const notice = resetNotice(mode, id, data)
@@ -458,6 +470,7 @@ export function VmDetailBody({
 
   return (
     <PageHeader title={slotDisplayTitle(vm)} fluid>
+      <VmWriteGuard />
       <QueryGate
         loading={detail.isLoading && !listVm}
         error={detail.error}

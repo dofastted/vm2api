@@ -148,6 +148,7 @@ export function CodexCredentialPanel({
   }
 
   const importCred = useMutation({
+    meta: { vmWrite: true },
     mutationFn: () =>
       api<CommitResult>('/api/panel/vms/import', {
         method: 'POST',
@@ -170,6 +171,7 @@ export function CodexCredentialPanel({
   })
 
   const gen = useMutation({
+    meta: { vmWrite: true },
     mutationFn: () =>
       api<{
         auth_url?: string
@@ -197,6 +199,7 @@ export function CodexCredentialPanel({
   })
 
   const exchange = useMutation({
+    meta: { vmWrite: true },
     mutationFn: () =>
       api<CommitResult>(
         `/api/panel/vms/${encodeURIComponent(vm.id)}/oauth/exchange-code`,
