@@ -590,7 +590,7 @@ impl FailoverRunner {
         }
 
         // Step 1c1d: When global `health_probe.cache_default` is enabled, short-circuit probes
-        // BEFORE client/protocol routing gates (`codex`, `gemini`, `blocked_client`, `claude_code_only`)
+        // BEFORE client/protocol routing gates (`codex`, `gemini`, `client_blocked`, `claude_code_only`)
         // while preserving API key authz (`group_type`, `allowed_models`) and official-CC exclusions.
         if !panel_diagnostics
             && previous_metadata.is_none()
@@ -914,7 +914,7 @@ impl FailoverRunner {
                                         "type": "error",
                                         "error": {
                                             "type": "permission_error",
-                                            "code": "blocked_client",
+                                            "code": "client_blocked",
                                             "message": format!("Client {} is not allowed", blocked.label),
                                         }
                                     }))
@@ -1095,7 +1095,7 @@ impl FailoverRunner {
                     if let Some(ref raw_json) = raw_json_opt {
                         if let Some(blocked) = blocked_client_for(raw_json, &routing_snap.raw) {
                             let err = CanonicalStreamError {
-                                code: CompactString::const_new("blocked_client"),
+                                code: CompactString::const_new("client_blocked"),
                                 message: format!("Client {} is not allowed", blocked.label),
                                 status: 403,
                                 retryable: false,
