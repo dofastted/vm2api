@@ -253,6 +253,12 @@ pub fn build_gateway_router(state: GatewayHttpState) -> Router {
 #[derive(Clone, Copy)]
 struct IngressStart(std::time::Instant, tokio::time::Instant);
 
+#[derive(Clone, Copy, Default)]
+struct CredentialTiming {
+    checked_us: u64,
+    lookup_us: u64,
+}
+
 async fn handle_gateway_request(
     State(state): State<GatewayHttpState>,
     mut req: Request,
@@ -271,16 +277,30 @@ async fn handle_gateway_request(
         tokio::time::Instant::now(),
     ));
     let operation = KeyOperation::classify(&req);
-    let image_key =
-        match image_key::check_credentials(&state, req.headers(), req.uri(), operation).await {
-            Ok(Some(key)) if key.key_mode == gateway_store::KeyMode::ImageOnly => Some(key),
-            Ok(Some(key)) => {
-                req.extensions_mut().insert(key);
-                None
-            }
-            Ok(None) => None,
-            Err(resp) => return resp,
-        };
+    let clock = tracing::enabled!(target: "gateway_dispatch::http", tracing::Level::DEBUG)
+        .then(std::time::Instant::now);
+    let mut timing = CredentialTiming::default();
+    let image_key = match image_key::check_credentials(
+        &state,
+        req.headers(),
+        req.uri(),
+        operation,
+        clock.map(|_| &mut timing),
+    )
+    .await
+    {
+        Ok(Some(key)) if key.key_mode == gateway_store::KeyMode::ImageOnly => Some(key),
+        Ok(Some(key)) => {
+            req.extensions_mut().insert(key);
+            None
+        }
+        Ok(None) => None,
+        Err(resp) => return resp,
+    };
+    if let Some(start) = clock {
+        timing.checked_us = start.elapsed().as_micros() as u64;
+        req.extensions_mut().insert(timing);
+    }
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
 

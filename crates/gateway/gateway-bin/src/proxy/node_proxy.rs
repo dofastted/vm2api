@@ -66,6 +66,7 @@ pub(crate) async fn proxy_http_streaming(
         req.headers(),
         req.uri(),
         super::KeyOperation::Other,
+        None,
     )
     .await
     {
@@ -141,6 +142,7 @@ pub(super) async fn proxy_websocket_upgrade(
         req.headers(),
         req.uri(),
         super::KeyOperation::Other,
+        None,
     )
     .await
     {

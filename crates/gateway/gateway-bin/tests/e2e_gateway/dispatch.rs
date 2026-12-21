@@ -27,6 +27,8 @@ struct Fields {
     lease: String,
     decide_us: u64,
     queue_ms: u64,
+    credentials_us: u64,
+    lookup_us: u64,
 }
 impl Visit for Fields {
     fn record_debug(&mut self, f: &Field, v: &dyn std::fmt::Debug) {
@@ -41,6 +43,8 @@ impl Visit for Fields {
         match f.name() {
             "decide_us" => self.decide_us = v,
             "queue_ms" => self.queue_ms = v,
+            "credentials_us" => self.credentials_us = v,
+            "lookup_us" => self.lookup_us = v,
             _ => {}
         }
     }
@@ -53,6 +57,8 @@ struct Timeline {
     eof: Option<tokio::sync::oneshot::Sender<()>>,
     decide_us: u64,
     queue_ms: u64,
+    credentials_us: u64,
+    lookup_us: u64,
 }
 #[derive(Clone, Default)]
 struct Probe(Arc<Mutex<HashMap<String, Timeline>>>);
@@ -76,7 +82,10 @@ impl Probe {
         {
             tx.send(()).expect("completion listener");
         }
-        if phase == "scheduler_end" {
+        if phase == "http" {
+            t.credentials_us = f.credentials_us;
+            t.lookup_us = f.lookup_us;
+        } else if phase == "scheduler_end" {
             assert!(!f.node.is_empty() && !f.lease.is_empty());
             t.matched = Some((f.node, f.lease));
             t.decide_us = f.decide_us;

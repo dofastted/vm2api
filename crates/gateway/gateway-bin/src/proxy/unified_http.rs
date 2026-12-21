@@ -293,6 +293,15 @@ async fn handle_unified_http_inner(
     req: Request,
     inflight: InflightGuard,
 ) -> Response {
+    if tracing::enabled!(target: "gateway_dispatch::http", tracing::Level::DEBUG) {
+        let timing = req
+            .extensions()
+            .get::<super::CredentialTiming>()
+            .copied()
+            .unwrap_or_default();
+        tracing::debug!(target: "gateway_dispatch::http", request_id = %req_id,
+            credentials_us = timing.checked_us, lookup_us = timing.lookup_us);
+    }
     let is_explicit_gap = crate::google_ai_plan_routes::is_explicit_google_ai_plan_request(
         req.uri().path(),
         req.headers(),
@@ -423,6 +432,7 @@ async fn handle_unified_http_inner(
         }
         frame
     }));
+    tracing::debug!(target: "gateway_dispatch::read_start", request_id = %req_id);
     let raw_bytes = match tokio::time::timeout_at(
         pre_auth_deadline,
         axum::body::to_bytes(body, body_limit),
@@ -446,6 +456,7 @@ async fn handle_unified_http_inner(
         }
     };
 
+    tracing::debug!(target: "gateway_dispatch::body_read", request_id = %req_id);
     let plain_bytes =
         match decompress_request_body_if_encoded(&mut parts.headers, raw_bytes, body_limit) {
             Ok(b) => b,
@@ -475,6 +486,7 @@ async fn handle_unified_http_inner(
             }
         };
 
+    tracing::debug!(target: "gateway_dispatch::decoded", request_id = %req_id);
     // Quick pre-auth platform fallback check so disabled platforms cleanly proxy to hosted Node
     // even before API-key/inbound-gate evaluation on non-owned families.
     if !is_explicit_gap && !state.dataplane_platforms.all_enabled() {
@@ -496,6 +508,7 @@ async fn handle_unified_http_inner(
         }
     }
 
+    tracing::debug!(target: "gateway_dispatch::auth_start", request_id = %req_id);
     let consume_rpm = !endpoint_kind.is_count_tokens();
     let (api_key, rpm_reservation) = match authenticate_and_gate_quota_inner(
         dp,
@@ -513,6 +526,7 @@ async fn handle_unified_http_inner(
         )),
         pre_verified_api_key,
         super::KeyOperation::Other,
+        Some(req_id.as_str()),
     )
     .await
     {
@@ -525,6 +539,7 @@ async fn handle_unified_http_inner(
         }
     };
 
+    tracing::debug!(target: "gateway_dispatch::admitted", request_id = %req_id);
     let panel_diagnostics =
         gateway_upstream::is_panel_diagnostics_request(&api_key, &parts.headers);
     let keepalive_plan = gateway_upstream::plan_pre_commit_keepalive(
@@ -563,6 +578,7 @@ async fn handle_unified_http_inner(
 
     // Enforce API key & user concurrency limit; hold RAII permit until streaming response completes.
     let inflight = Arc::new(inflight);
+    tracing::debug!(target: "gateway_dispatch::conc_start", request_id = %req_id);
     let conc_permit = if tokio::time::Instant::now() >= req_deadline {
         if let Some(reservation) = rpm_reservation {
             rollback_rpm_bounded(
@@ -628,6 +644,7 @@ async fn handle_unified_http_inner(
         }
     };
 
+    tracing::debug!(target: "gateway_dispatch::conc_end", request_id = %req_id);
     // P0-12: `image-model-bridge` — when Chat Completions or Responses requests a known
     // `gpt-image-*` model on a non-API key, serve through the unified `/v1/images/*` pipeline
     // and render the result back in the caller's protocol (non-streaming JSON or SSE).
@@ -677,6 +694,7 @@ async fn handle_unified_http_inner(
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default()
         .to_owned();
+    tracing::debug!(target: "gateway_dispatch::context_start", request_id = %req_id);
     let u_ctx = UnifiedRequestContext {
         request_id: req_id,
         endpoint_kind,

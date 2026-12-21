@@ -120,12 +120,43 @@ pub(in super::super) fn instrument(app: Router, engine: Arc<SchedulerEngine>) ->
             {
                 let m = &t.marks;
                 let a = counters.finished.lock().remove(id).expect("acquire timing");
-                let times = json!({
+                let mut times = json!({
                     "ingress_id": id,
                     "lease_id": t.matched.as_ref().expect("missing lease").1,
                     "handoff": us(*hand,start),
                     "matched": t.matched.as_ref().expect("missing lease").0,
                     "to_unified": us(m["unified"], start),
+                    "pre_pg": us(m["pg_start"],start),
+                    "credential_lookup":t.lookup_us,
+                    "credential_checks":t.credentials_us-t.lookup_us,
+                    "router_other":us(m["http"],start)-t.credentials_us,
+                    "pre_read":us(m["read_start"],m["http"]),
+                    "read_body":us(m["body_read"],m["read_start"]),
+                    "decode":us(m["decoded"],m["body_read"]),
+                    "platform":us(m["auth_start"],m["decoded"]),
+                    "auth":us(m["authenticated"],m["auth_start"]),
+                    "key_checks":us(m["rpm_start"],m["authenticated"]),
+                    "rpm":us(m["admitted"],m["rpm_start"]),
+                    "deadline":us(m["conc_start"],m["admitted"]),
+                    "concurrency":us(m["conc_end"],m["conc_start"]),
+                    "bridge":us(m["context_start"],m["conc_end"]),
+                    "context":us(m["unified"],m["context_start"]),
+                });
+                if m.contains_key("risk_start") {
+                    let gates = json!({
+                        "gate_setup":us(m["risk_start"],m["parsed"]),
+                        "gate_policy":us(m["risk_identity"],m["risk_start"]),
+                        "gate_identity":us(m["risk_refusal"],m["risk_identity"]),
+                        "gate_refusal":us(m["risk_hard"],m["risk_refusal"]),
+                        "gate_hard":us(m["risk_review"],m["risk_hard"]),
+                        "gate_review":us(m["gated"],m["risk_review"]),
+                    });
+                    times
+                        .as_object_mut()
+                        .unwrap()
+                        .extend(gates.as_object().unwrap().clone());
+                }
+                let timing = json!({
                     "parse": us(m["parsed"], m["unified"]),
                     "gates": us(m["gated"], m["parsed"]),
                     "policy": us(m["quota_start"],m["gated"]),
@@ -144,6 +175,10 @@ pub(in super::super) fn instrument(app: Router, engine: Arc<SchedulerEngine>) ->
                     "wins": a.wins, "grant": a.grant, "misses": a.misses,
                     "busy": a.busy
                 });
+                times
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(timing.as_object().unwrap().clone());
                 response
                     .headers_mut()
                     .insert("x-test-times", times.to_string().parse().unwrap());
