@@ -10,6 +10,7 @@ import {
 import { Button } from '@/components/ui/button'
 import {
   DropdownMenu,
+  DropdownMenuCheckboxItem,
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuTrigger,
@@ -22,6 +23,8 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
+import { defaultPreferences, type ListPreferences } from './vm-list-columns'
+import { VmListSettings } from './vm-list-settings'
 import {
   VM_STATES,
   type VmKindFilter,
@@ -59,6 +62,8 @@ export function applicableSort(key: VmSortKey, kind: VmKindFilter) {
 
 export function VmListToolbar({
   kind,
+  layout,
+  onLayout,
   q,
   onSearch,
   filter,
@@ -74,6 +79,8 @@ export function VmListToolbar({
   children,
 }: {
   kind: VmKindFilter
+  layout: ListPreferences
+  onLayout: (next: ListPreferences) => void
   q: string
   onSearch: (q: string) => void
   filter: VmZoneFilter
@@ -246,6 +253,7 @@ export function VmListToolbar({
         >
           <RefreshCw />
         </Button>
+        <VmListSettings kind={kind} value={layout} onChange={onLayout} />
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
             <Button
@@ -267,6 +275,17 @@ export function VmListToolbar({
             <DropdownMenuItem disabled={refreshing} onSelect={onRefresh}>
               <RefreshCw />
               刷新槽位
+            </DropdownMenuItem>
+            <DropdownMenuCheckboxItem
+              checked={layout.showCode}
+              onCheckedChange={(showCode) => onLayout({ ...layout, showCode })}
+            >
+              显示槽位编号
+            </DropdownMenuCheckboxItem>
+            <DropdownMenuItem
+              onSelect={() => onLayout(defaultPreferences(kind))}
+            >
+              恢复默认列表
             </DropdownMenuItem>
           </DropdownMenuContent>
         </DropdownMenu>

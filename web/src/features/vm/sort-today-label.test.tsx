@@ -267,6 +267,14 @@ vi.mock('@/components/ui/dropdown-menu', async (importOriginal) => {
     DropdownMenuContent: ({ children }: { children?: ReactNode }) => (
       <div>{children}</div>
     ),
+    DropdownMenuCheckboxItem: ({
+      children,
+      checked,
+    }: React.ComponentProps<typeof actual.DropdownMenuCheckboxItem>) => (
+      <div role='menuitemcheckbox' aria-checked={checked === true}>
+        {children}
+      </div>
+    ),
     DropdownMenuItem: (
       props: React.ComponentProps<typeof actual.DropdownMenuItem>
     ) => {
@@ -2237,10 +2245,21 @@ describe('VM destructive action confirmations', () => {
       tree = view()
       expect(find('data-quick-look', true)['aria-expanded']).toBe(true)
       expect(openDetail).not.toHaveBeenCalled()
+      click(find('data-quick-look', true, 1))
+      tree = view()
+      expect(find('data-quick-look', true)['aria-expanded']).toBe(true)
+      expect(find('data-quick-look', true, 1)['aria-expanded']).toBe(true)
       key('Escape')
       tree = view()
       expect(eye.focus).toHaveBeenCalledOnce()
       expect(find('data-quick-look', true)['aria-expanded']).toBe(false)
+      expect(find('data-quick-look', true, 1)['aria-expanded']).toBe(true)
+      click(find('data-quick-look', true))
+      tree = view()
+      click(find('children', '全部收起'))
+      tree = view()
+      expect(find('data-quick-look', true)['aria-expanded']).toBe(false)
+      expect(find('data-quick-look', true, 1)['aria-expanded']).toBe(false)
       key('Enter', 0, true)
       expect(openDetail).toHaveBeenCalledExactlyOnceWith(items[0])
       const toolbar = findNodes(page, (el) => el.type === VmListToolbar)[0]
