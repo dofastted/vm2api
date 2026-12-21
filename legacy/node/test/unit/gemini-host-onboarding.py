@@ -531,7 +531,7 @@ def test_client_terms_reason_fails_init_with_step_status_reason_and_identity():
         for fields in ({}, legacy):
             init, calls = run_unified_init(load, **fields)
             check(init, "首查 loadCodeAssist", status)
-            assert "（未读到宿主 agy 版本，用默认值）" in init["error_message"]
+            assert "（未读到宿主 agy 版本或 cl，用默认值）" in init["error_message"]
             assert len(calls) == 1 and calls[0][0].endswith(":loadCodeAssist")
     # Every reason Google listed is named, not only the first one.
     mixed = (403, {"error": {"details": [{"reason": reason}, {"reason": "ACCOUNT_SUSPENDED"}]}})

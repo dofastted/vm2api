@@ -3458,13 +3458,19 @@ def agy_build(agy_path):
                     cand = raw[0].strip() if raw else ""
                     if re.fullmatch(r"\d+\.\d+\.\d+(?:-[a-zA-Z0-9._-]+)?", cand):
                         version = cand
-                with agy_path.open("rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as data:
-                    found = {m.group(1) for m in _AGY_BUILD_CL_RE.finditer(data)}
-                # Only a single, unambiguous changelist identifies the build.
-                if len(found) == 1:
-                    cl = found.pop().decode("ascii")
-        except (OSError, ValueError, subprocess.SubprocessError):
-            version = cl = None
+        except (OSError, subprocess.SubprocessError):
+            version = None
+        try:
+            with agy_path.open("rb") as fh:
+                is_elf = fh.read(4) == b"\x7fELF"
+                if is_elf:
+                    with mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                        found = {m.group(1) for m in _AGY_BUILD_CL_RE.finditer(data)}
+                    # Only a single, unambiguous changelist identifies the build.
+                    if len(found) == 1:
+                        cl = found.pop().decode("ascii")
+        except (OSError, ValueError):
+            cl = None
     with _AGY_BUILD_CACHE_LOCK:
         if len(_AGY_BUILD_CACHE) >= 8:
             _AGY_BUILD_CACHE.clear()

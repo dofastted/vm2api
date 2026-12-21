@@ -2125,7 +2125,7 @@ def _agy_cli_build(raw):
         version, cl = raw.get("version"), raw.get("cl")
         if (
             isinstance(version, str)
-            and re.fullmatch(r"\d{1,4}\.\d{1,4}\.\d{1,6}", version)
+            and re.fullmatch(r"\d{1,4}\.\d{1,4}\.\d{1,6}(?:-[A-Za-z0-9._-]{1,32})?", version)
             and isinstance(cl, str)
             and re.fullmatch(r"\d{6,12}", cl)
         ):
@@ -2735,7 +2735,7 @@ def probe_oauth_token(
         }
     client = primary_ua.split(" (", 1)[0]
     if cli_identity and (cli_build or AGY_CLI_DEFAULT_BUILD) is AGY_CLI_DEFAULT_BUILD:
-        client += "（未读到宿主 agy 版本，用默认值）"
+        client += "（未读到宿主 agy 版本或 cl，用默认值）"
     # Align with Antigravity-Manager: Daily primary -> Prod -> Sandbox.
     assist_base = CODE_ASSIST_DAILY
     code_assist_headers = _code_assist_headers(auth_header, primary_ua)
