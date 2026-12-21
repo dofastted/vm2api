@@ -437,6 +437,20 @@ assert (
     ).code
     == "gemini_account_ineligible"
 )
+# Client terms are not a TOS violation, even when the message says "Terms of service".
+_tos_client = native._map_worker_error(
+    502,
+    {
+        "code": "upstream_http",
+        "upstream_status": 403,
+        "upstream_reason": "GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT",
+        "error": "Terms of service not supported by this client",
+    },
+)
+assert (_tos_client.code, _tos_client.upstream_reason) == (
+    "gemini_client_unsupported",
+    "GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT",
+)
 assert (
     native._payload_upstream_reason(
         {"message": "403 UNSUPPORTED_REGION and TOS_VIOLATION"},

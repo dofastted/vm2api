@@ -481,6 +481,7 @@ export function buildDirectEnvelope({
 }
 
 const UPSTREAM_403_REASON_TOKENS = [
+  'GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT',
   'TOS_VIOLATION',
   'ACCOUNT_SUSPENDED',
   'ACCOUNT_INELIGIBLE',
@@ -925,6 +926,10 @@ export function classifyUpstream403(obj, message, extracted = null) {
       reason: reason || 'ACCOUNT_SUSPENDED',
       proxyEdgeForbidden: false,
     }
+  }
+  // Terms this client cannot present ("Terms of service ..." in the text): not a TOS violation.
+  if (reason === 'GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT') {
+    return { status: 403, code: 'gemini_client_unsupported', reason, proxyEdgeForbidden: false }
   }
   const isTosText = TOS_DISABLED_TEXT_RE.test(hay)
   if (

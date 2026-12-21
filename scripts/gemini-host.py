@@ -2747,7 +2747,10 @@ def _onboarding_account_failure(account):
             "error_message": account.get("error_message"),
             "upstream_reason": reason,
         }
-    if eligibility in _ONBOARDING_ELIGIBILITY_CODES:
+    # client_unsupported is advisory (as in BLOCKING_ACCOUNT_ELIGIBILITIES): a usable project
+    # goes on to the smoke turn, whose real answer decides. Without one, the state check below
+    # still fails init with the account's own error.
+    if eligibility in _ONBOARDING_ELIGIBILITY_CODES and eligibility != "client_unsupported":
         code = _ONBOARDING_ELIGIBILITY_CODES[eligibility]
         if eligibility == "ineligible" and reason in ("ACCOUNT_SUSPENDED",):
             code = "gemini_account_suspended"
@@ -3428,8 +3431,12 @@ def read_account(
     platform=None,
     model=None,
     project_id=None,
+    stage=None,
 ):
     payload = {"proxy_url": proxy_url, "api_key": api_key, "oauth_token": oauth_token}
+    if stage == "init":
+        # Only the onboarding init step may (re)activate an account and allocate its project.
+        payload["stage"] = stage
     if isinstance(platform, str) and platform.strip():
         payload["platform"] = platform.strip().lower()
     if isinstance(model, str) and model.strip():
@@ -3453,7 +3460,13 @@ def read_account(
             capture_output=True,
             env=SYSTEM_ENV,
         )
-        return json.loads(result.stdout)
+        account = json.loads(result.stdout)
+        signals = account.pop("precheck_signals", None) if isinstance(account, dict) else None
+        if isinstance(signals, list) and signals:
+            # Recorded, not enforced: onboardUser and a real turn decide usability.
+            detail = _sanitize_host_error_detail("; ".join(str(x) for x in signals[:4]))
+            print(f"Gemini host op=account-read method={method} precheck={detail}", file=sys.stderr)
+        return account
     except subprocess.TimeoutExpired:
         return {
             "state": "error",
@@ -12018,6 +12031,7 @@ class Host:
             profile=profile_dir,
             timeout=OAUTH_ACCOUNT_READ_TIMEOUT,
             agy_path=self._agy_path(),
+            stage="init",
             **({"platform": platform} if platform else {}),
         )
         if not isinstance(account, dict):
@@ -13396,10 +13410,12 @@ class Host:
             **self.last_inference_view(env),
         }
 
-    def probe_imported_account(self, slot, proxy_url, credential, *, platform=None):
+    def probe_imported_account(self, slot, proxy_url, credential, *, platform=None, project_id=None):
         if credential["expiry"] <= time.time():
             return {"state": "reauth_required", "checked_at": now()}
         extra = {"platform": platform} if platform else {}
+        if project_id:
+            extra["project_id"] = project_id
         return read_account(
             self.uid_base + (slot % MAX_NETNS_SLOTS),
             proxy_url,
@@ -13576,6 +13592,11 @@ class Host:
             pull_kwargs["refresh_target"] = refresh_target
         tier_changed = False
         agy_refreshed = False
+        # The bound project: later reads keep it instead of activating the account again.
+        bound_project = (env.get("account") or {}).get("project_id")
+        binding_kwargs = (
+            {"project_id": bound_project} if isinstance(bound_project, str) and bound_project else {}
+        )
         if env.get("auth_method") == "api_key":
             api_key = json.loads((directory / "credential.json").read_bytes())[
                 "api_key"
@@ -13586,11 +13607,11 @@ class Host:
         elif env.get("oauth_imported"):
             credential = json.loads((directory / "oauth-import.json").read_bytes())
             account = self.probe_imported_account(
-                env["slot"], proxy_url, credential, platform=env_computer_platform(env)
+                env["slot"], proxy_url, credential, platform=env_computer_platform(env), **binding_kwargs
             )
         else:
             env_platform = env_computer_platform(env)
-            platform_kwargs = {"platform": env_platform} if env_platform else {}
+            platform_kwargs = {**({"platform": env_platform} if env_platform else {}), **binding_kwargs}
             self._heal_env_dir_perms(env)
             has_refresh, is_expired = self._profile_token_state(env)
             with self.lock:
@@ -13684,6 +13705,11 @@ class Host:
             )
             prev_plan_id = prev_account_snap.get("plan_id")
             prev_plan = prev_account_snap.get("plan")
+            if isinstance(account, dict) and account.get("binding_unconfirmed"):
+                # An incomplete or conflicting answer keeps the bound plan with the bound project.
+                for key in ("plan", "plan_id"):
+                    if prev_account_snap.get(key):
+                        account[key] = prev_account_snap[key]
             prev_elig_snap = prev_account_snap.get("eligibility")
             next_plan_id = account.get("plan_id") if isinstance(account, dict) else None
             next_plan = account.get("plan") if isinstance(account, dict) else None
