@@ -362,6 +362,7 @@
     "billing_applied_ops",
     "groups",
     "image_billing_holds",
+    "request_quota_holds",
     "users"
    ],
    "node_paths": [

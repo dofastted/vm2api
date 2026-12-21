@@ -1,0 +1,418 @@
+//! Isolated CLI-replay experiment. Run as the only test in this process.
+use super::*;
+use axum::{body::Body, http::Request};
+use futures_util::StreamExt;
+use http_body_util::BodyExt;
+use parking_lot::Mutex;
+use serde_json::json;
+use std::{collections::HashMap, time::Instant};
+use tower::ServiceExt;
+use tracing::{
+    Subscriber,
+    field::{Field, Visit},
+};
+use tracing_subscriber::{Layer, layer::Context, prelude::*};
+
+#[path = "dispatch/board.rs"]
+mod board;
+use board::Board;
+
+#[derive(Default)]
+struct Fields {
+    request_id: String,
+    decide_us: u64,
+    queue_ms: u64,
+}
+impl Visit for Fields {
+    fn record_debug(&mut self, f: &Field, v: &dyn std::fmt::Debug) {
+        if f.name() == "request_id" {
+            self.request_id = format!("{v:?}");
+        }
+    }
+    fn record_u64(&mut self, f: &Field, v: u64) {
+        match f.name() {
+            "decide_us" => self.decide_us = v,
+            "queue_ms" => self.queue_ms = v,
+            _ => {}
+        }
+    }
+}
+#[derive(Default)]
+struct Timeline {
+    marks: HashMap<&'static str, Instant>,
+    eof: Option<tokio::sync::oneshot::Sender<()>>,
+    decide_us: u64,
+    queue_ms: u64,
+}
+#[derive(Clone, Default)]
+struct Probe(Arc<Mutex<HashMap<String, Timeline>>>);
+impl Probe {
+    fn mark(&self, id: String, phase: &'static str, at: Instant, f: Fields) {
+        let mut map = self.0.lock();
+        let t = map.entry(id).or_default();
+        assert!(
+            t.marks.insert(phase, at).is_none(),
+            "duplicate phase {phase}"
+        );
+        if phase == "upstream_eof"
+            && let Some(tx) = t.eof.take()
+        {
+            tx.send(()).expect("completion listener");
+        }
+        if phase == "scheduler_end" {
+            t.decide_us = f.decide_us;
+            t.queue_ms = f.queue_ms;
+        }
+    }
+}
+impl<S: Subscriber> Layer<S> for Probe {
+    fn on_event(&self, e: &tracing::Event<'_>, _: Context<'_, S>) {
+        let now = Instant::now();
+        let Some(phase) = e.metadata().target().strip_prefix("gateway_dispatch::") else {
+            return;
+        };
+        let mut f = Fields::default();
+        e.record(&mut f);
+        self.mark(std::mem::take(&mut f.request_id), phase, now, f);
+    }
+}
+
+// The first hop receives the real serialized request; delay only AFTER receipt.
+// cli-replay echo supplies the protocol frames and terminal usage for both paths.
+async fn upstream(pg: &TestPg, probe: Probe) -> tokio::task::JoinHandle<()> {
+    let port: u16 = env::var("DISPATCH_REPLAY_PORT").unwrap().parse().unwrap();
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let router = Router::new().route(
+        "/v1/messages",
+        post(move |body: bytes::Bytes| {
+            let now = Instant::now();
+            let txt = std::str::from_utf8(&body).unwrap();
+            let pos = txt.find("bench-").expect("correlation marker");
+            let id = txt[pos..pos + 12].to_owned();
+            probe.mark(id.clone(), "wire", now, Fields::default());
+            let eof = probe.clone();
+            let client = http.clone();
+            async move {
+                sleep(Duration::from_millis(5)).await;
+                let res = client
+                    .post(format!("http://127.0.0.1:{port}/v1/messages"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(body)
+                    .send()
+                    .await
+                    .unwrap();
+                let ct = res.headers()[header::CONTENT_TYPE].clone();
+                let status = res.status();
+                let tail = futures_util::stream::once(async move {
+                    eof.mark(id, "upstream_eof", Instant::now(), Fields::default());
+                    Ok::<_, reqwest::Error>(bytes::Bytes::new())
+                });
+                (
+                    status,
+                    [(header::CONTENT_TYPE, ct)],
+                    Body::from_stream(res.bytes_stream().chain(tail)),
+                )
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    seed_e2e_pg(
+        &pg.pool,
+        KEY,
+        &format!("http://{}", listener.local_addr().unwrap()),
+    )
+    .await;
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() })
+}
+
+fn us(t: Instant, start: Instant) -> u64 {
+    t.checked_duration_since(start).unwrap().as_micros() as u64
+}
+
+async fn one(
+    app: Router,
+    probe: Probe,
+    i: usize,
+    start: Instant,
+    offer: Instant,
+    board: Option<Board>,
+) -> serde_json::Value {
+    let id = format!("bench-{i:06}");
+    let stream = i % 5 != 0;
+    let payload = json!({"model":"claude-sonnet-4-6","max_tokens":64,"stream":stream,
+            "messages":[{"role":"user","content":id}]})
+    .to_string();
+    let req = Request::post("/v1/messages")
+        .header("x-api-key", KEY)
+        .header("content-type", "application/json")
+        .header("x-request-id", &id)
+        .body(Body::from(payload.clone()))
+        .unwrap();
+    let ingress = Instant::now();
+    let release = if let Some(b) = board.clone() {
+        let op = uuid::Uuid::new_v4().to_string();
+        let p = b.admit(op, &id, i % 3 == 0, &payload).await.unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let trigger = if b.on_eof {
+            probe.0.lock().entry(id.clone()).or_default().eof = Some(tx);
+            None
+        } else {
+            Some(tx)
+        };
+        let rid = id.clone();
+        let task = tokio::spawn(async move {
+            timeout(Duration::from_secs(12), rx)
+                .await
+                .expect("ambiguous execution remains held")
+                .expect("release signal");
+            let before = Instant::now();
+            let peak = b.release(&p, &rid).await.unwrap().max(p.backlog);
+            (p, peak, us(Instant::now(), before))
+        });
+        Some((trigger, task))
+    } else {
+        None
+    };
+    let response = app.oneshot(req).await.unwrap();
+    let status = response.status();
+    let mut body = response.into_body();
+    let mut buf = Vec::new();
+    let mut token = None;
+    while let Some(frame) = body.frame().await {
+        if let Ok(bytes) = frame.unwrap().into_data() {
+            buf.extend_from_slice(&bytes);
+            if stream && token.is_none() && String::from_utf8_lossy(&buf).contains("\"text_delta\"")
+            {
+                token = Some(Instant::now());
+            }
+        }
+    }
+    let end = Instant::now();
+    let text = String::from_utf8(buf).unwrap();
+    let coordination = if let (Some(b), Some((trigger, task))) = (board, release) {
+        // A local pool rejection has no upstream body and will never signal EOF.
+        // Do not infer a refund from an ambiguous timeout or transport error.
+        let rejected =
+            status == StatusCode::SERVICE_UNAVAILABLE
+                && text.contains("pool_exhausted")
+                && probe.0.lock().get(&id).is_some_and(|t| {
+                    !t.marks.contains_key("handoff") && !t.marks.contains_key("wire")
+                });
+        let trigger = trigger.or_else(|| {
+            if rejected {
+                probe.0.lock().get_mut(&id)?.eof.take()
+            } else {
+                None
+            }
+        });
+        if let Some(tx) = trigger {
+            tx.send(()).expect("release listener");
+        }
+        let (p, peak, latency) = task.await.unwrap();
+        let peak = b.terminal(&p, &id, rejected).await.unwrap().max(peak);
+        if rejected {
+            b.await_rejection(&p).await.unwrap();
+        }
+        json!({"receipt":p.receipt,"match":p.matching,"wait":p.wait,
+            "slot":p.slot,"release":latency,"backlog":peak})
+    } else {
+        json!({})
+    };
+    assert!(status.is_success(), "{id} {status} {text}");
+    if stream {
+        let mut echo = String::new();
+        for line in text.lines().filter_map(|l| l.strip_prefix("data: ")) {
+            let event = serde_json::from_str::<serde_json::Value>(line).unwrap();
+            if let Some(s) = event["delta"]["text"].as_str() {
+                echo.push_str(s);
+            }
+        }
+        assert!(
+            echo.ends_with(&id) && token.is_some() && text.contains("message_stop"),
+            "{id} {echo}"
+        );
+    } else {
+        assert!(text.contains(&id));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&text).unwrap()["stop_reason"],
+            "end_turn"
+        );
+    }
+    let t = probe.0.lock().remove(&id).unwrap();
+    let m = t.marks;
+    assert_eq!(m.len(), 7, "{m:?}");
+    assert!(m["wire"] <= m["upstream_eof"] && m["upstream_eof"] <= end);
+    assert!(
+        ingress <= m["pg_start"]
+            && m["pg_end"] <= m["scheduler_start"]
+            && m["scheduler_end"] <= m["handoff"]
+            && m["handoff"] <= m["wire"]
+            && m["wire"] <= token.unwrap_or(end)
+    );
+    let mut row = json!({"id":id,"stream":stream,"ingress":us(ingress,start),
+        "offer_delay":us(ingress,offer),"offered_wire":us(m["wire"],offer),
+        "upstream_eof":us(m["upstream_eof"],ingress),
+        "pg":us(m["pg_end"],m["pg_start"]),"sched":us(m["scheduler_end"],m["scheduler_start"]),
+        "decide":t.decide_us,"queue":1000*t.queue_ms,"handoff":us(m["handoff"],ingress),
+        "wire":us(m["wire"],ingress),"token":token.map(|x|us(x,ingress)),"end":us(end,ingress)});
+    row.as_object_mut()
+        .unwrap()
+        .extend(coordination.as_object().unwrap().clone());
+    row
+}
+
+async fn reconcile(pg: &TestPg, n: usize, engine: &SchedulerEngine) {
+    let db = pg.pool.get().await.unwrap();
+    for tick in 0..300 {
+        let r = db
+            .query_one(
+                "SELECT requests, quota_requests_used,
+            (SELECT count(*) FROM billing_applied_ops),(SELECT count(*) FROM request_quota_holds),
+            (SELECT count(*) FROM usage_logs WHERE status=200),
+            (SELECT count(DISTINCT request_id) FROM request_attempts),
+            (SELECT count(*) FROM request_attempts) FROM api_keys WHERE id='ak_e2e_1'",
+                &[],
+            )
+            .await
+            .unwrap();
+        let totals: Vec<i64> = (0..7).map(|i| r.get(i)).collect();
+        let x = n as i64;
+        if totals == [x, x, x, 0, x, x, x] && engine.health().active_leases == 0 {
+            return;
+        }
+        if tick == 299 {
+            panic!(
+                "requests/used/ops/holds/usage/attempts/rows {totals:?} expected {n}, active {}",
+                engine.health().active_leases
+            );
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated durable PG/Redis and local cli-replay echo"]
+async fn dispatch_bench() {
+    let probe = Probe::default();
+    tracing_subscriber::registry()
+        .with(
+            probe.clone().with_filter(
+                tracing_subscriber::filter::Targets::new()
+                    .with_target("gateway_dispatch", tracing::Level::DEBUG),
+            ),
+        )
+        .init();
+    let pg = TestPg::open("dispatch").await.expect("test PG");
+    let up = upstream(&pg, probe.clone()).await;
+    // The minimal single-request fixture otherwise aborts auth refresh transactions
+    // on missing scheduler_pools and makes evidence writes fail under load.
+    pg.pool
+        .get()
+        .await
+        .unwrap()
+        .batch_execute(concat!(
+            include_str!("../../../../../migrations/008_scheduler_center.sql"),
+            include_str!("../../../../../migrations/020_refusal_evidence_logs.sql"),
+            include_str!("../../../../../migrations/023_evidence_files.sql")
+        ))
+        .await
+        .unwrap();
+    pg.pool.get().await.unwrap().batch_execute(
+        "UPDATE api_keys SET quota_requests=100000, quota_requests_used=0, max_concurrency=16, rpm=20000;
+         CREATE TABLE IF NOT EXISTS billing_applied_ops (
+            op_id TEXT PRIMARY KEY, api_key_id TEXT NOT NULL, applied_at TEXT NOT NULL
+         )").await.unwrap();
+    let dir = TempDir::new("dispatch");
+    let (app, _wired, engine) = wired_app(&dir.path, pg.url.clone(), pg.schema.clone()).await;
+    let number = |key, default| {
+        env::var(key)
+            .map(|v| v.parse::<usize>().unwrap())
+            .unwrap_or(default)
+    };
+    let burst = number("DISPATCH_BURST", 6);
+    let interval = number("DISPATCH_INTERVAL_MS", 100);
+    let count = number("DISPATCH_COUNT", 84);
+    let mode = env::var("DISPATCH_MODE").unwrap_or_else(|_| "base".to_owned());
+    let board = if mode == "base" {
+        None
+    } else {
+        let b = Board::open(pg.pool.clone(), &pg.schema, &mode)
+            .await
+            .unwrap();
+        b.init().await.unwrap();
+        Some(b)
+    };
+    let worker = board.as_ref().map(Board::projector);
+    let warm = 30;
+    for (offset, n) in [(0, warm), (warm, count)] {
+        let (burst, interval) = if offset == 0 {
+            (2, 80)
+        } else {
+            (burst, interval)
+        };
+        let start = Instant::now();
+        let mut tasks = tokio::task::JoinSet::new();
+        let mut rows = Vec::new();
+        for i in 0..n {
+            let offer = start + Duration::from_millis((i / burst * interval) as u64);
+            if i % burst == 0 {
+                tokio::time::sleep_until(offer.into()).await;
+            }
+            while tasks.len() >= 12 {
+                rows.push(tasks.join_next().await.unwrap().unwrap());
+            }
+            tasks.spawn(one(
+                app.clone(),
+                probe.clone(),
+                i + offset,
+                start,
+                offer,
+                board.clone(),
+            ));
+        }
+        while let Some(res) = tasks.join_next().await {
+            rows.push(res.unwrap());
+        }
+        let last_body = rows
+            .iter()
+            .map(|r| r["ingress"].as_u64().unwrap() + r["end"].as_u64().unwrap())
+            .max()
+            .unwrap();
+        let returned = start + Duration::from_micros(last_body);
+        reconcile(&pg, offset + n, &engine).await;
+        if let Some(b) = &board {
+            assert!(!worker.as_ref().unwrap().is_finished());
+            b.verify(offset + n, &mut rows).await.unwrap();
+        }
+        assert!(probe.0.lock().is_empty());
+        if offset > 0 {
+            let drain = us(Instant::now(), returned);
+            let billing:String=pg.pool.get().await.unwrap().query_one(
+                "SELECT json_build_object(
+                  'key',(SELECT row_to_json(k) FROM (SELECT id, quota_requests_used, requests, tokens_in, tokens_out, quota_used FROM api_keys WHERE id='ak_e2e_1') k),
+                  'usage',(SELECT row_to_json(a) FROM (SELECT api_key_id,count(*) total_logs,
+                    count(*) FILTER(WHERE status=200) ok_logs,sum(input_tokens) sum_tokens_in,
+                    sum(output_tokens) sum_tokens_out,sum(coalesce(actual_cost,total_cost*coalesce(rate_multiplier,1),0)) sum_cost
+                    FROM usage_logs GROUP BY api_key_id) a))::text",&[]).await.unwrap().get(0);
+            println!(
+                "DISPATCH {}",
+                json!({"mode":mode,"burst":burst,"interval_ms":interval,
+                "on_eof":board.as_ref().is_some_and(|b|b.on_eof),
+                "rows":rows,"drain":drain,"billing":serde_json::from_str::<serde_json::Value>(&billing).unwrap()})
+            );
+        }
+    }
+    up.abort();
+    if let Some(worker) = worker {
+        worker.abort();
+        let _ = worker.await;
+    }
+    if let Some(b) = board {
+        b.cleanup().await.unwrap();
+    }
+    pg.cleanup().await;
+}

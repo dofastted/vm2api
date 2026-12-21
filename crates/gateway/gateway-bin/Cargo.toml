@@ -81,4 +81,5 @@ webpki-roots.workspace = true
 zstd.workspace = true
 
 [dev-dependencies]
+redis.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

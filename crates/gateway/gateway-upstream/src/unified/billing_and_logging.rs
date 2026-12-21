@@ -715,6 +715,7 @@ pub(super) async fn record_usage_and_billing_impl(
 }
 
 pub(super) struct PreCommitRawSseCancelCtx<'a> {
+    pub(super) auth_store: &'a Arc<dyn gateway_store::AuthStore>,
     pub(super) ctx: &'a UnifiedRequestContext,
     pub(super) parsed_inbound: &'a ParsedInbound,
     pub(super) facts: &'a gateway_ir::RoutingFacts,
@@ -775,7 +776,7 @@ impl FailoverRunner {
             session_id_for_log(cancel.effective_device_id),
             cancel.attempt_has_tools,
             Some(CancelledUsageBilling {
-                auth_store: self.auth_store(),
+                auth_store: cancel.auth_store,
                 price_catalog: self.price_catalog(),
                 inbound_json: cancel.parsed_inbound.raw_json(),
                 target_channel: cancel.target_channel,
@@ -788,8 +789,8 @@ impl FailoverRunner {
                 upstream_service_tier: telemetry.observed_service_tier.as_deref(),
             }),
         ) {
-            let _ = self
-                .auth_store()
+            let _ = cancel
+                .auth_store
                 .record_billing_delta_with_stage(delta, staged)
                 .await;
         }
@@ -1774,6 +1775,7 @@ impl FailoverRunner {
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn record_unified_usage_and_billing(
         &self,
+        auth_store: &Arc<dyn gateway_store::AuthStore>,
         ctx: &UnifiedRequestContext,
         inbound_json: Option<&Value>,
         req_model: &str,
@@ -1795,7 +1797,7 @@ impl FailoverRunner {
     ) {
         record_usage_and_billing_impl(
             Some(self.engine().as_ref()),
-            self.auth_store(),
+            auth_store,
             self.log_sink(),
             self.price_catalog(),
             self.observability(),

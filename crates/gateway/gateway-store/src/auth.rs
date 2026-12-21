@@ -35,6 +35,7 @@ mod lua;
 mod panel_session;
 mod pg;
 mod quota;
+mod request_quota;
 mod self_usage;
 
 use billing::StagedOverlayOp;
@@ -126,6 +127,7 @@ impl Default for AuthStoreConfig {
 /// write-behind (routed to `redis-state` when configured), and synchronous cap-hit
 /// immediate flush + invalidation.
 pub struct GatewayAuthStore {
+    request_hold: Option<request_quota::RequestHold>,
     instance_id: String,
     next_op_seq: Arc<AtomicU64>,
     db: StoreDatabase,
@@ -182,6 +184,7 @@ impl GatewayAuthStore {
             .panel_admin
             .unwrap_or_else(resolve_panel_admin_from_env);
         let store = Arc::new(Self {
+            request_hold: None,
             instance_id: uuid::Uuid::new_v4().simple().to_string(),
             next_op_seq: Arc::new(AtomicU64::new(1)),
             db,
@@ -283,6 +286,8 @@ impl GatewayAuthStore {
 
     fn clone_handle(&self) -> Self {
         Self {
+            // A background flusher handles many unrelated ops. It never owns a request.
+            request_hold: None,
             instance_id: self.instance_id.clone(),
             next_op_seq: Arc::clone(&self.next_op_seq),
             db: self.db.clone(),
@@ -485,6 +490,14 @@ impl GatewayAuthStore {
 
 #[async_trait]
 impl AuthStore for GatewayAuthStore {
+    async fn reserve_request_quota(
+        &self,
+        key_id: &str,
+        request_id: &str,
+    ) -> Result<Option<Arc<dyn AuthStore>>, StoreError> {
+        self.reserve_request_quota_impl(key_id, request_id).await
+    }
+
     fn image_billing_pool(&self) -> Option<&crate::PgPool> {
         Some(self.db.pool())
     }
@@ -923,3 +936,7 @@ mod master_panel_auth_tests;
 #[cfg(test)]
 #[path = "auth/tests/atomic_window.rs"]
 mod atomic_window_tests;
+
+#[cfg(test)]
+#[path = "auth/tests/request_quota.rs"]
+mod request_quota_tests;

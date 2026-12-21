@@ -696,10 +696,11 @@ pub(crate) async fn unified_native_anthropic_nonstream_stalled_billing_stages_ov
         },
     );
 
+    #[derive(Clone)]
     struct StalledNativeBillingAuth {
-        keys: Mutex<HashMap<String, ApiKeyAuthRecord>>,
-        overlay_req_used: Mutex<HashMap<String, i64>>,
-        persisted_req_used: Mutex<HashMap<String, i64>>,
+        keys: Arc<Mutex<HashMap<String, ApiKeyAuthRecord>>>,
+        overlay_req_used: Arc<Mutex<HashMap<String, i64>>>,
+        persisted_req_used: Arc<Mutex<HashMap<String, i64>>>,
         active_conc: Arc<AtomicUsize>,
         billing_done: Arc<AtomicUsize>,
         billing_entered_count: Arc<AtomicUsize>,
@@ -710,6 +711,15 @@ pub(crate) async fn unified_native_anthropic_nonstream_stalled_billing_stages_ov
 
     #[async_trait]
     impl AuthStore for StalledNativeBillingAuth {
+        async fn reserve_request_quota(
+            &self,
+            key_id: &str,
+            _request_id: &str,
+        ) -> Result<Option<Arc<dyn AuthStore>>, StoreError> {
+            assert_eq!(key_id, "ak_unified_capped");
+            Ok(Some(Arc::new(self.clone())))
+        }
+
         async fn authenticate_api_key(
             &self,
             raw_key: &str,
@@ -804,9 +814,9 @@ pub(crate) async fn unified_native_anthropic_nonstream_stalled_billing_stages_ov
     }
 
     let auth: Arc<dyn AuthStore> = Arc::new(StalledNativeBillingAuth {
-        keys: Mutex::new(keys),
-        overlay_req_used: Mutex::new(HashMap::new()),
-        persisted_req_used: Mutex::new(HashMap::new()),
+        keys: Arc::new(Mutex::new(keys)),
+        overlay_req_used: Arc::new(Mutex::new(HashMap::new())),
+        persisted_req_used: Arc::new(Mutex::new(HashMap::new())),
         active_conc: Arc::clone(&active_conc),
         billing_done: Arc::clone(&billing_done),
         billing_entered_count: Arc::clone(&billing_entered_count),

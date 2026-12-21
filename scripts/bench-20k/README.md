@@ -4,6 +4,10 @@ End-to-end reproducible benchmark harness for measuring `vm2api` control-plane o
 
 ## Components
 
+The separate Rust dispatch experiment runs with `CLI_REPLAY=/path/to/cli-replay bash scripts/bench-20k/run-dispatch.sh` from the repository root on Linux. It starts isolated PG and Redis containers, exercises a wired Rust gateway, and reuses the offline billing reconciliation below. Use `--faults-only` for the quota and process restart checks. The script prints its output directory and removes only the containers it created. It needs Docker, Cargo, Bash, GNU timeout, Python 3, Node and the project's JS dependencies.
+
+`dispatch-report.mjs` reports nearest-rank p50/p95/p99 in milliseconds. `handoff` precedes request construction, `wire` measures delivery to the test upstream, and `upstream_eof`, `text_sse` and `end_sse` measure separate response events. `offered_wire` includes generator backpressure. The Redis board and event ledger are test fixtures. Both arms keep the real PG hard quota gate.
+
 | Script | Responsibility |
 | --- | --- |
 | `build-corpus.py` | Compiles byte-length-preserving redacted 100K-token (`350–450 KB/req`) multi-turn Anthropic request corpus (`corpus-100k.jsonl` + `manifest.json`). |

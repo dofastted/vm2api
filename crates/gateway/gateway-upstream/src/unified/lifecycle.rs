@@ -374,6 +374,7 @@ pub fn encode_pre_commit_stream_error(
 }
 
 pub(super) struct ClientCancelDropState {
+    pub(super) request_store: Option<Arc<dyn gateway_store::AuthStore>>,
     pub(super) log_cfg: ResolvedRequestLog,
     pub(super) requested_model: String,
     pub(super) stream: bool,
@@ -401,6 +402,13 @@ pub(super) struct ClientCancelDropState {
 }
 
 impl ClientCancelDropState {
+    pub(super) fn billing_store<'a>(
+        &'a self,
+        fallback: &'a Arc<dyn gateway_store::AuthStore>,
+    ) -> &'a Arc<dyn gateway_store::AuthStore> {
+        self.request_store.as_ref().unwrap_or(fallback)
+    }
+
     pub(super) fn reset_attempt_observed_billing(&mut self) {
         self.observed_usage = FlatUsage::default();
         self.extra_billing = ExtraBillingUsage::default();
@@ -464,6 +472,7 @@ impl ClientCancelDropGuard {
             ctx: ctx.clone(),
             started_at,
             state: ClientCancelDropState {
+                request_store: None,
                 log_cfg: ResolvedRequestLog::default(),
                 requested_model: String::new(),
                 stream: false,
@@ -537,7 +546,7 @@ impl Drop for ClientCancelDropGuard {
             .or(req_service_tier.as_deref());
         let billing = match (&self.billing_deps, self.state.target_channel) {
             (Some(deps), Some(target_channel)) => Some(CancelledUsageBilling {
-                auth_store: &deps.auth_store,
+                auth_store: self.state.billing_store(&deps.auth_store),
                 price_catalog: &deps.price_catalog,
                 inbound_json,
                 target_channel,
@@ -580,7 +589,7 @@ impl Drop for ClientCancelDropGuard {
             if let Some(deps) = &self.billing_deps
                 && let Ok(handle) = tokio::runtime::Handle::try_current()
             {
-                let auth_store = Arc::clone(&deps.auth_store);
+                let auth_store = Arc::clone(self.state.billing_store(&deps.auth_store));
                 let inflight_token = deps.inflight_token.clone();
                 handle.spawn(async move {
                     let _inflight = inflight_token;

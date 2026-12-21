@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# Run from the repo root. Needs Docker, cli-replay, Python 3, Cargo, and bench-20k dependencies.
+set -euo pipefail
+out=$(mktemp -d "${TMPDIR:-/tmp}/dispatch.XXXXXXXX")
+echo "Results in $out"
+bin=$(cargo test --locked -p gateway-bin --test e2e_gateway_integration --no-run --message-format=json |
+  python3 -c 'import json,sys
+for obj in map(json.loads, sys.stdin):
+    if obj.get("target",{}).get("name")=="e2e_gateway_integration" and obj.get("executable"):
+        print(obj["executable"])')
+test -x "$bin"
+cleanup() {
+  if [[ -n ${replay_pid:-} ]]; then kill "$replay_pid" 2>/dev/null || true; fi
+  for id in "${pg:-}" "${state:-}" "${cache:-}"; do
+    if [[ -n $id ]]; then docker rm -fv "$id" >/dev/null; fi
+  done
+}
+trap cleanup EXIT
+# Keep loopback ports stable across crash/restart. Fail if another process wins the bind.
+read -r pg_port cache_port state_port DISPATCH_REPLAY_PORT < <(python3 -c '
+import socket
+ports=[socket.socket() for _ in range(4)]
+for s in ports: s.bind(("127.0.0.1",0))
+print(*(s.getsockname()[1] for s in ports))')
+pg=$(docker run -d -p "127.0.0.1:$pg_port:5432" -e POSTGRES_USER=vm2api -e POSTGRES_PASSWORD=testpass \
+  -e POSTGRES_DB=vm2api postgres:18-alpine postgres -c fsync=on -c synchronous_commit=on -c full_page_writes=on)
+cache=$(docker run -d -p "127.0.0.1:$cache_port:6379" redis:8-alpine)
+state=$(docker run -d -p "127.0.0.1:$state_port:6379" redis:8-alpine \
+  redis-server --save "" --appendonly yes --appendfsync always --maxmemory-policy noeviction)
+unset TEST_PG_URL
+export VM2API_TEST_PG_URL="postgresql://vm2api:testpass@127.0.0.1:$pg_port/vm2api"
+export VM2API_TEST_REDIS_URL="redis://127.0.0.1:$cache_port/0"
+export VM2API_TEST_REDIS_STATE_URL="redis://127.0.0.1:$state_port/0"
+export DISPATCH_REPLAY_PORT VM2API_TEST_CONCURRENCY=2
+"${CLI_REPLAY:-cli-replay}" serve -addr "127.0.0.1:$DISPATCH_REPLAY_PORT" -scenario echo -speed -1 -history-size 400 >"$out/echo.log" 2>&1 &
+replay_pid=$!
+ready() {
+  for _ in {1..100}; do
+    if docker exec "$pg" pg_isready -h 127.0.0.1 -U vm2api >/dev/null 2>&1 &&
+       docker exec "$state" redis-cli ping 2>/dev/null | grep -q PONG; then return 0; fi
+    sleep .1
+  done
+  return 1
+}
+ready
+kill -0 "$replay_pid"
+"$bin" request_quota:: --test-threads=1 --nocapture >"$out/quota.log" 2>&1
+test_path=e2e_gateway::request_quota::dispatch
+export DISPATCH_BURST=6 DISPATCH_COUNT=84
+if [[ ${1:-} != --faults-only ]]; then
+  for profile in eof100 response40 eof40; do
+    export DISPATCH_INTERVAL_MS=${profile//[a-z]/} DISPATCH_RELEASE=${profile//[0-9]/}
+    runs=()
+    idx=0
+    for mode in base pg redis redis pg base redis pg pg redis; do
+      idx=$((idx+1))
+      file="$out/$profile-$idx-$mode.out"
+      if [[ -r /proc/pressure/io ]]; then
+        printf '%s %s %s %s\n' "$file" "$(cat /proc/loadavg)" "$(head -1 /proc/pressure/io)" "$(pgrep -xc rustc || true)" >>"$out/load.log"
+      fi
+      DISPATCH_MODE="$mode" timeout 60s "$bin" --exact "$test_path::dispatch_bench" --ignored --nocapture >"$file" 2>&1
+      runs+=("$file")
+    done
+    node scripts/bench-20k/dispatch-report.mjs "${runs[@]}" | tee "$out/$profile.csv"
+  done
+fi
+millis() { python3 -c 'import time; print(time.monotonic_ns()//1000000)'; }
+step() {
+  DISPATCH_STEP="$1" timeout 20s "$bin" --exact "$test_path::board::recovery" --ignored --nocapture >>"$out/$mode-fault.log" 2>&1
+}
+for mode in pg redis; do
+  export DISPATCH_MODE="$mode"
+  step seed
+  DISPATCH_SCHEMA=$(awk '/^SCHEMA /{print $2}' "$out/$mode-fault.log")
+  export DISPATCH_SCHEMA
+  test -n "$DISPATCH_SCHEMA"
+  start=$(millis)
+  docker kill "$state" >/dev/null
+  step redis_down
+  docker start "$state" >/dev/null
+  ready
+  redis_ready=$(millis)
+  docker kill "$pg" >/dev/null
+  step pg_down
+  docker start "$pg" >/dev/null
+  ready
+  pg_ready=$(millis)
+  step restore
+  end=$(millis)
+  echo "$mode redis_ms=$((redis_ready-start)) pg_ms=$((pg_ready-redis_ready)) restore_process_ms=$((end-pg_ready))"
+  grep -E '^(COMMITTED_UNACKED|PENDING|RECOVERY)' "$out/$mode-fault.log"
+done
