@@ -55,10 +55,9 @@ import {
   WindowBar,
 } from './usage-windows'
 import { useVmActions } from './vm-actions-context'
-import type { VmPageTheme } from './vm-page-theme'
 import { useVmPerms } from './vm-perms'
-import { summaryWindows, vmWindows } from './vm-rack-model'
 import { vmHealthQueryOptions, type VmHealthRange } from './vm-stats-model'
+import { codexWindowMode, summaryWindows, vmWindows } from './vm-windows'
 import { windowTiming } from './window-timing'
 
 const CARD = 'min-w-0 rounded-lg border bg-card p-3'
@@ -245,15 +244,7 @@ function HealthCard({ vm }: { vm: Vm }) {
   )
 }
 
-function WindowsCard({
-  vm,
-  now,
-  theme = 'default',
-}: {
-  vm: Vm
-  now: number
-  theme?: VmPageTheme
-}) {
+function WindowsCard({ vm, now }: { vm: Vm; now: number }) {
   const hasToken = Boolean(vm.has_token)
   const windows = vmWindows(vm, now)
   const geminiUnprobeable =
@@ -270,7 +261,7 @@ function WindowsCard({
           {vm.gemini?.auth_method === 'api_key'
             ? 'API Key 按量计费'
             : geminiUnprobeable
-              ? '不支持前置额度探测 · 按实际请求判定'
+              ? '额度未知，按实际请求判断'
               : '竖线 = 时间进度 · 节奏 = 用量% ÷ 时间%'}
         </span>
       </div>
@@ -402,9 +393,7 @@ function WindowsCard({
               </div>
             </div>
           ) : null}
-          {vm.gemini ? (
-            <GeminiRowDetailQuota vm={vm} now={now} theme={theme} />
-          ) : null}
+          {vm.gemini ? <GeminiRowDetailQuota vm={vm} now={now} /> : null}
         </div>
       )}
       <div className='mt-3 border-t pt-2.5'>
@@ -435,12 +424,16 @@ function CostCard({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
       tokens: today.tok,
       cost: today.today,
     },
-    {
-      label: '5H',
-      req: Number(acc.window_5h_requests ?? 0) || null,
-      tokens: ledger[0].tokens,
-      cost: ledger[0].cost,
-    },
+    ...(codexWindowMode(vm) === 'weekly_only'
+      ? []
+      : [
+          {
+            label: '5H',
+            req: Number(acc.window_5h_requests ?? 0) || null,
+            tokens: ledger[0].tokens,
+            cost: ledger[0].cost,
+          },
+        ]),
     {
       label: '7 天额度窗口',
       req: week.req || null,
@@ -850,16 +843,13 @@ export function VmRowDetail({
   now,
   onOpenDetail,
   id,
-  theme = 'default',
 }: {
   vm: Vm
   accounts?: UsageAccountRow[]
   now: number
   onOpenDetail: () => void
   id: string
-  theme?: VmPageTheme
 }) {
-  const isOps = theme === 'ops'
   const perms = useVmPerms()
   return (
     <div
@@ -868,9 +858,7 @@ export function VmRowDetail({
       aria-label={`${vm.id} 明细`}
       className={cn(
         'animate-vm-row-detail-in border-b py-3 pr-3 sm:pr-4',
-        isOps
-          ? 'border-border bg-[color:var(--ops-drawer-bg)] pl-3 sm:pl-4'
-          : 'border-border/40 bg-muted/40 pl-3 sm:pl-12'
+        'border-border/40 bg-muted/40 pl-3 sm:pl-12'
       )}
     >
       <div className='mb-2 flex flex-wrap items-center justify-between gap-2'>
@@ -895,7 +883,7 @@ export function VmRowDetail({
       ) : null}
       <div className='grid min-w-0 gap-3 lg:grid-cols-[1.3fr_1fr_1.1fr]'>
         <HealthCard vm={vm} />
-        <WindowsCard vm={vm} now={now} theme={theme} />
+        <WindowsCard vm={vm} now={now} />
         <CostCard vm={vm} accounts={accounts} />
       </div>
     </div>

@@ -2,9 +2,10 @@ import type { UsageAccountRow } from '@/types/panel-usage'
 import type { Vm } from '@/types/panel-vm'
 import { credTypeLabel, credTypeOf } from '@/lib/cred-type'
 import { subscriptionSortKey } from '@/lib/subscription-expiry'
+import { healthSummary } from '@/lib/vm-health'
 import {
   compareSlotOrder,
-  isCodexVm,
+  slotSeqOf,
   platformLabel,
   slotCodeOf,
   slotDisplayTitle,
@@ -14,23 +15,37 @@ import {
   availabilityStateOf,
   claudeTier,
   isRestrictedSchedule,
-  mainPoolCounts,
+  mainPoolOf,
   vmCredDead,
   vmFailedAt,
 } from '@/lib/vm-status'
 import { vmCacheHitPct, vmTotalCost } from '@/lib/vm-usage'
-import { Button } from '@/components/ui/button'
-import { PlatformChip } from '@/components/platform-chip'
-import {
-  vmWindows,
-  zoneOf,
-  type VmZoneFilter,
-} from '@/features/vm/vm-rack-model'
+import { vmWindows } from './vm-windows'
 
-export { VmOpsSummaryStrip, VmTable } from './vm-list-table'
+export const VM_STATES = {
+  normal: { label: '正常', tone: 'ok' },
+  restricted: { label: '受限', tone: 'warn' },
+  unavailable: { label: '不可用', tone: 'bad' },
+} as const
+export type VmListState = keyof typeof VM_STATES
+export type VmZoneFilter = VmListState | 'all' | 'available'
+export function vmListState(vm: Vm): VmListState {
+  if (availabilityStateOf(vm) === 'unavailable') return 'unavailable'
+  return isRestrictedSchedule(vm) ? 'restricted' : 'normal'
+}
 
 export type VmSortKey =
-  'slot' | 'name' | 'expiry' | 'today' | 'cache' | 'remain' | 'status' | 'total'
+  | 'slot'
+  | 'name'
+  | 'expiry'
+  | 'today'
+  | 'cache'
+  | 'remain'
+  | 'status'
+  | 'total'
+  | 'default'
+  | 'requests'
+  | 'rate'
 
 /**
  * 二态状态排序：可用（未受限优先，受限自动沉底）→ 不可用（按失效与关闭归底）。
@@ -68,6 +83,28 @@ export function sortVms(
   accounts?: UsageAccountRow[]
 ): Vm[] {
   const sign = dir === 'asc' ? 1 : -1
+  if (key === 'status')
+    return vms
+      .slice()
+      .sort(
+        (a, b) =>
+          sign * (statusRank(a) - statusRank(b)) || compareSlotOrder(a, b)
+      )
+  if (key === 'requests' || key === 'rate') {
+    const values = new Map(
+      vms.map((vm) => [
+        vm,
+        key === 'rate' ? healthSummary(vm.health_24h).pct : vm.today_requests,
+      ])
+    )
+    return vms.slice().sort((a, b) => {
+      const av = values.get(a),
+        bv = values.get(b)
+      if (av == null || bv == null)
+        return Number(av == null) - Number(bv == null)
+      return sign * (av - bv) || compareSlotOrder(a, b)
+    })
+  }
   const remain = new Map<Vm, number>()
   if (key === 'remain') {
     const now = Date.now()
@@ -87,8 +124,6 @@ export function sortVms(
         return vmCacheHitPct(vm, accounts) ?? -1
       case 'remain':
         return remain.get(vm) ?? 0
-      case 'status':
-        return statusRank(vm)
       default:
         return slotDisplayTitle(vm).toLowerCase()
     }
@@ -118,6 +153,13 @@ export function sortVms(
       if (ea !== eb) return sign * ((ea ?? 0) - (eb ?? 0))
       return deadCmp(a, b)
     }
+    if (key === 'default') {
+      // 各厂牌独立编号，同序号并排，便于跨平台查看。
+      return (
+        (slotSeqOf(a) ?? Infinity) - (slotSeqOf(b) ?? Infinity) ||
+        compareSlotOrder(a, b)
+      )
+    }
     if (key === 'slot') {
       return sign * compareSlotOrder(a, b)
     }
@@ -140,80 +182,12 @@ export function sortVms(
   })
 }
 
-/**
- * 按状态分区筛选 + 全文搜索。
- * 等级与凭证类型仍参与全文搜索（可以直接搜 "Max" / "OAuth"）。
- * `kind` 切 Claude / GPT 凭证面，默认全部。
- */
-export type VmKindFilter = 'all' | 'claude' | 'gpt' | 'gemini'
-
-export function matchesKind(vm: Vm, kind: VmKindFilter): boolean {
-  if (kind === 'all') return true
-  if (vm.gemini) return kind === 'gemini'
-  return isCodexVm(vm) ? kind === 'gpt' : kind === 'claude'
-}
-
-export function KindFilterChips({
-  vms,
-  kind,
-  onChange,
-  showGemini = false,
-}: {
-  vms: Vm[]
-  kind: VmKindFilter
-  onChange: (kind: VmKindFilter) => void
-  showGemini?: boolean
-}) {
-  const pools = mainPoolCounts(vms)
-  const formatPoolTip = (name: string, stat: (typeof pools)['anthropic']) =>
-    `${name} 池：可用 ${stat.available}${stat.restricted > 0 ? `（含受限 ${stat.restricted}）` : ''} / 总计 ${stat.total}（不可用 ${stat.unavailable}）`
-  const chips = [
-    [
-      'claude',
-      'claude',
-      'Anthropic',
-      pools.anthropic,
-      formatPoolTip('Anthropic', pools.anthropic),
-    ],
-    [
-      'gpt',
-      'codex',
-      'OpenAI',
-      pools.openai,
-      formatPoolTip('OpenAI', pools.openai),
-    ],
-    [
-      'gemini',
-      'gemini',
-      'Google',
-      pools.google,
-      formatPoolTip('Google', pools.google),
-    ],
-  ] as const
-  return (
-    <>
-      {chips
-        .filter(([key]) => key !== 'gemini' || showGemini)
-        .map(([key, chipKind, poolTitle, stat, tip]) => (
-          <Button
-            key={key}
-            size='sm'
-            variant={kind === key ? 'default' : 'outline'}
-            aria-pressed={kind === key}
-            aria-label={`筛选 ${poolTitle} 池`}
-            title={tip}
-            className='cursor-pointer gap-1.5 transition-colors duration-200'
-            onClick={() => onChange(kind === key ? 'all' : key)}
-          >
-            <PlatformChip kind={chipKind} />
-            <span className='tabular-nums'>
-              {stat.available}/{stat.total}
-            </span>
-          </Button>
-        ))}
-    </>
-  )
-}
+export const VM_KINDS = {
+  anthropic: 'claude',
+  openai: 'gpt',
+  google: 'gemini',
+} as const
+export type VmKindFilter = 'all' | (typeof VM_KINDS)[keyof typeof VM_KINDS]
 
 export function filterVms(
   vms: Vm[],
@@ -223,8 +197,15 @@ export function filterVms(
 ) {
   const needle = q.trim().toLowerCase()
   return vms.filter((vm) => {
-    if (!matchesKind(vm, kind)) return false
-    if (filter !== 'all' && zoneOf(vm) !== filter) return false
+    if (kind !== 'all' && VM_KINDS[mainPoolOf(vm)] !== kind) return false
+    if (filter === 'available' && availabilityStateOf(vm) !== 'available')
+      return false
+    if (
+      filter !== 'all' &&
+      filter !== 'available' &&
+      vmListState(vm) !== filter
+    )
+      return false
     if (!needle) return true
     const hay = [
       slotCodeOf(vm),

@@ -713,6 +713,11 @@ describe('VM today sort wording and query convergence', () => {
     client.setQueryData(['panel', 'me'], { role: 'admin' })
     client.setQueryData(['panel', 'vms'], { items: [] })
 
+    client.setQueryData(['panel', 'gemini-environments'], {
+      available: true,
+      environments: [],
+    })
+
     const noDataPage = renderToStaticMarkup(
       <QueryClientProvider client={client}>
         <VmListPage />

@@ -1,14 +1,6 @@
 import type { Vm } from '@/types/panel-vm'
 import { describe, expect, it } from 'vitest'
-import {
-  bladeState,
-  buildRacks,
-  codexWindowMode,
-  rackTotals,
-  summaryWindows,
-  vmWindows,
-  zoneCounts,
-} from './vm-rack-model'
+import { codexWindowMode, summaryWindows, vmWindows } from './vm-windows'
 import { windowTiming } from './window-timing'
 
 function vm(over: Partial<Vm> = {}): Vm {
@@ -24,196 +16,6 @@ function vm(over: Partial<Vm> = {}): Vm {
     ...over,
   }
 }
-
-const bad = (over: Partial<Vm> = {}) =>
-  vm({
-    availability: {
-      key: 'bad',
-      usable: false,
-      text: '无效凭证',
-      reason: 'credential_refresh_failed',
-    },
-    refresh_error: 'invalid_grant',
-    ...over,
-  })
-
-const revoked = (over: Partial<Vm> = {}) =>
-  vm({
-    schedulable: false,
-    schedule_disabled_reason: 'oauth_revoked',
-    refresh_error: 'oauth_revoked',
-    availability: {
-      key: 'off',
-      usable: false,
-      text: '调度关',
-      reason: 'oauth_revoked',
-    },
-    ...over,
-  })
-
-const off = (over: Partial<Vm> = {}) =>
-  vm({
-    schedulable: false,
-    schedule_state: 'off',
-    schedule_manual: true,
-    availability: {
-      key: 'off',
-      usable: false,
-      text: '调度关',
-      reason: 'disabled',
-    },
-    ...over,
-  })
-
-describe('zones', () => {
-  it('collapses all statuses into two top-level states (available / unavailable) while keeping restricted in available', () => {
-    const restricted = vm({
-      id: 'res',
-      availability_state: 'available',
-      restricted: true,
-      restrict_reasons: ['rate_limited_429'],
-      restriction_text: '429 冷却中',
-    })
-    expect(
-      zoneCounts([
-        vm(),
-        restricted,
-        bad({ id: 'b' }),
-        revoked({ id: 'r' }),
-        off({ id: 'o' }),
-      ])
-    ).toEqual({
-      available: 2,
-      unavailable: 3,
-    })
-  })
-})
-
-describe('buildRacks', () => {
-  const rows = [
-    vm({ id: 'a', node_id: 'n-2', node_name: 'netcup-02' }),
-    vm({ id: 'b' }),
-    bad({ id: 'c', node_id: 'n-2', node_name: 'netcup-02' }),
-    vm({ id: 'd', node_id: 'n-1' }),
-    off({ id: 'e' }),
-  ]
-
-  it('puts the control plane first, then nodes by label, falling back to node_id', () => {
-    expect(buildRacks(rows).map((r) => [r.nodeId, r.label])).toEqual([
-      [null, '本机'],
-      ['n-1', 'n-1'],
-      ['n-2', 'netcup-02'],
-    ])
-  })
-
-  it('segments each rack into available (with restricted sunk to bottom) and unavailable', () => {
-    const restricted = vm({
-      id: 'b-restricted',
-      restricted: true,
-      restrict_reasons: ['quota_gate_reached'],
-    })
-    const local = buildRacks([
-      off({ id: 'e' }),
-      restricted,
-      vm({ id: 'b2' }),
-      vm({ id: 'b1' }),
-    ])[0]
-    expect(
-      local.zones.map((z) => [z.zone.key, z.vms.map((v) => v.id)])
-    ).toEqual([
-      ['available', ['b2', 'b1', 'b-restricted']],
-      ['unavailable', ['e']],
-    ])
-  })
-
-  it('drops racks with nothing left after a zone filter', () => {
-    const unavailable = buildRacks(rows, 'unavailable')
-    expect(unavailable.map((r) => r.nodeId)).toEqual([null, 'n-2'])
-    expect(unavailable[0].vms.map((v) => v.id)).toEqual(['e'])
-    expect(unavailable[1].vms.map((v) => v.id)).toEqual(['c'])
-  })
-})
-
-describe('rackTotals', () => {
-  it('combines execution seats with GPT concurrency, not retained sessions', () => {
-    const t = rackTotals([
-      vm({
-        id: 'a',
-        seats_used: 2,
-        seats_max: 4,
-        window_5h_cost: 1.5,
-        window_5h_tokens: 100,
-        window_7d_cost: 10,
-        window_7d_tokens: 900,
-        total_cost: 40,
-        total_tokens: 5000,
-      }),
-      vm({
-        id: 'b',
-        platform: 'openai',
-        seats_max: null,
-        seats_used: null,
-        session_active: 5,
-        session_max: 9,
-        inflight: 1,
-        max_concurrency: 2,
-        window_7d_cost: 2,
-        total_cost: 3,
-      }),
-    ])
-    expect(t).toMatchObject({ seatsUsed: 3, seatsMax: 6, seatsUnknown: 0 })
-    expect(t.ledger.map((r) => [r.key, r.cost, r.tokens])).toEqual([
-      ['5h', 1.5, 100],
-      ['7d', 12, 900],
-      ['total', 43, 5000],
-    ])
-    expect(t.groups.available).toBe(2)
-    expect(t.groups.unavailable).toBe(0)
-  })
-
-  it('counts missing GPT readings as unknown and skips slots without a cap', () => {
-    const t = rackTotals([
-      vm({ id: 'a', platform: 'openai', max_concurrency: 4 }),
-      vm({ id: 'b', platform: 'openai', inflight: 2 }),
-    ])
-    expect(t).toMatchObject({ seatsUsed: 0, seatsMax: 4, seatsUnknown: 1 })
-  })
-
-  it('prefers the usage account row over the slot snapshot', () => {
-    const row = vm({ id: 'a', account_uuid: 'u-1', window_5h_tokens: 5 })
-    const t = rackTotals(
-      [row],
-      [{ account_id: 'u-1', vm_id: 'a', window_5h_tokens: 70 }]
-    )
-    expect(t.ledger[0].tokens).toBe(70)
-  })
-
-  it('keeps the mixed total label and amount stable across row order', () => {
-    const archived = vm({
-      id: 'archived',
-      account_uuid: 'acct-1',
-      lifetime_usage: { cost: 30, tokens: 300 },
-      total_cost: 8,
-      total_tokens: 80,
-    })
-    const retained = vm({
-      id: 'retained',
-      account_uuid: 'acct-2',
-      total_cost: 12,
-      total_tokens: 120,
-    })
-    const forward = rackTotals([archived, retained])
-    const reverse = rackTotals([retained, archived])
-    expect(forward.ledger[2]).toMatchObject({
-      key: 'total',
-      label: '总费用',
-      cost: 42,
-      tokens: 420,
-    })
-    expect(reverse.ledger[2]).toEqual(forward.ledger[2])
-  })
-})
-
 describe('vmWindows', () => {
   it('keeps each Rust window paired with its own reset and distinguishes missing from zero', () => {
     const reset = '2026-12-17T11:00:00Z'
@@ -276,20 +78,6 @@ describe('vmWindows', () => {
   })
 })
 
-describe('bladeState', () => {
-  it('separates dead, vacant, unprobed and live slots', () => {
-    expect(bladeState(bad())).toBe('dead')
-    expect(bladeState(revoked())).toBe('dead')
-    expect(bladeState(vm({ has_token: false, availability: undefined }))).toBe(
-      'vacant'
-    )
-    expect(
-      bladeState(vm({ utilization_5h: undefined, utilization_7d: undefined }))
-    ).toBe('unprobed')
-    expect(bladeState(vm({ utilization_5h: undefined }))).toBe('live')
-  })
-})
-
 describe('Codex custom 24h window (#1744)', () => {
   it('renders 24H window as live with 24h timing instead of 5H/7D', () => {
     const now = Date.parse('2026-11-24T12:00:00Z')
@@ -322,7 +110,6 @@ describe('Codex custom 24h window (#1744)', () => {
         windowMinutes: 1440,
       },
     ])
-    expect(bladeState(slot)).toBe('live')
     const timing = windowTiming(rows[0], now)
     expect(timing.elapsedPct).toBeCloseTo(50, 5)
     expect(codexWindowMode(slot)).toBe('custom')
@@ -369,7 +156,6 @@ describe('codexWindowMode & weekly-only Codex accounts', () => {
     expect(summaryWindows(clean, now).map((w) => [w.key, w.label])).toEqual([
       ['7d', '7 天已用'],
     ])
-    expect(bladeState(clean)).toBe('live')
 
     // Legacy / polluted backend payload with empty 5h placeholder (including phantom 300m).
     const legacy = vm({
@@ -493,7 +279,6 @@ describe('codexWindowMode & weekly-only Codex accounts', () => {
       '5h',
       '7d',
     ])
-    expect(bladeState(unprobed)).toBe('unprobed')
   })
 
   it('keeps custom 24h windows on actual window rows', () => {
