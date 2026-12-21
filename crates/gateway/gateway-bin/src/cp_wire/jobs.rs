@@ -449,7 +449,7 @@ impl vm2_slotjobs::world::EgressPort for ExecEgressPort {
     fn alive<'a>(&'a self, proxy_id: &'a str) -> BoxFut<'a, bool> {
         Box::pin(async move {
             match self.0.exec.get() {
-                Some(exec) => exec.helper_alive(proxy_id),
+                Some(exec) => exec.helper_alive(proxy_id).await,
                 None => true,
             }
         })

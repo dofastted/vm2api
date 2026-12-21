@@ -398,9 +398,9 @@ async fn persist_proxy_release_atomic_with<S: vm2_slot::exit_control::SlotRecord
         && remaining_bound_on_pid == 0
         && let Some(exec) = egress_exec
     {
-        if exec.helper_alive(pid) || !already_ok {
+        if !already_ok || exec.helper_alive(pid).await {
             exec.stop_proxy(pid, Some(&pool_cfg)).await;
-            if exec.helper_alive(pid) {
+            if exec.helper_alive(pid).await {
                 drop(ctl);
                 return Err(format!(
                     "egress_stop_failed: proxy {pid} egress helper still alive after stop"
@@ -1445,7 +1445,7 @@ impl SlotReconcileRuntime for GatewaySlotReconcileRuntime {
                     return Ok(json!({ "fixed": false, "skipped": "egress_unwired" }));
                 };
                 exec.stop_proxy(pid, Some(&pool_cfg)).await;
-                if exec.helper_alive(pid) {
+                if exec.helper_alive(pid).await {
                     return Err(format!("egress_stop_failed: proxy {pid} still alive"));
                 }
                 Ok(json!({ "fixed": true, "check": "A2", "proxy_id": pid }))
@@ -3408,8 +3408,11 @@ mod tests {
                 fn shared_routes(&self, _node_id: &str) -> usize {
                     0
                 }
-                fn helper_alive(&self, _proxy_id: &str) -> bool {
-                    self.alive.load(Ordering::Acquire)
+                fn helper_status<'a>(&'a self, _proxy_id: &'a str) -> vm2_hostports::BoxFut<'a, vm2_hostports::egress::HelperStatus> {
+                    use vm2_hostports::egress::HelperStatus;
+                    Box::pin(async move {
+                        if self.alive.load(Ordering::Acquire) { HelperStatus::Container } else { HelperStatus::Down }
+                    })
                 }
                 fn repair_proxy<'a>(
                     &'a self,

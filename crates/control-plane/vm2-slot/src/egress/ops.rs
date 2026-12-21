@@ -33,7 +33,7 @@ use crate::naming::{
 };
 use crate::socks::{bound_proxy_url, proxy_blocked_reason};
 
-/// Where control-plane helpers run (`egressRuntime()`; production: `process`).
+/// Where control-plane helpers run (`egressRuntime()`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Runtime {
     Process,
@@ -65,7 +65,7 @@ pub struct Egress<'a, D: EgressDocker, H: HostNet, P: HostProcs> {
     /// `KIN_PROXY_INTERNAL_PROBE=1`.
     pub internal_probe_env: bool,
     /// Container → host path (`toHostPath`), for helper container mounts.
-    pub host_path: &'a (dyn Fn(&str) -> String + Sync),
+    pub host_root: &'a str,
     /// `nativeDockerPlatform()`.
     pub platform: &'a str,
     /// `VM2API_CONTAINER_NAME || 'vm2api'` (helper image source in container runtime).
@@ -606,8 +606,24 @@ impl<'a, D: EgressDocker, H: HostNet, P: HostProcs> Egress<'a, D, H, P> {
             Ok(Some(i)) if !i.is_empty() => i,
             _ => return Err("egress_image_unknown".into()),
         };
-        let host_dir = (self.host_path)(dir);
-        let host_bin_dir = (self.host_path)(&jspath::dirname(self.bin));
+        let details = self
+            .docker
+            .inspect(self.self_container)
+            .await
+            .map_err(|_| "egress_mount_inspect_unavailable".to_owned())?;
+        let mounts = details
+            .inspected
+            .mounts
+            .as_ref()
+            .map(|v| {
+                crate::host_path::parse_mounts(&crate::jscompat_local::json::stringify(v), "/")
+            })
+            .unwrap_or_default();
+        let mapping =
+            crate::host_path::build_host_map(self.project_root, self.host_root, &mounts, "/");
+        let host_dir = crate::host_path::map_host_path(dir, &mapping, "/");
+        let host_bin_dir =
+            crate::host_path::map_host_path(&jspath::dirname(self.bin), &mapping, "/");
         let bin_name = jspath::basename(self.bin);
         let spec = egress_container_spec(&ContainerSpecInput {
             proxy_id,

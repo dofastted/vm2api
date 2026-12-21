@@ -296,14 +296,21 @@ impl EgressDocker for EngineEgressDocker {
             Err(e) => Err(docker_err(e, Missing::Container)),
         }
     }
-    async fn run_egress_container(&self, _argv: &[String]) -> Result<(), DockerError> {
-        // Control-plane helper containers are the `container` runtime only; vm2d runs helpers
-        // as processes (Node `egressRuntime()` returns 'process' unless KIN_EGRESS_RUNTIME says
-        // otherwise, and the fork pins it). Refused rather than half-implemented (H-13).
-        Err(DockerError::Api {
-            status: 501,
-            message: "egress container runtime is not supported by vm2d".into(),
-        })
+    async fn run_egress_container(&self, argv: &[String]) -> Result<(), DockerError> {
+        // Use the same daemon as inspect/remove, even when DOCKER_HOST points elsewhere.
+        let mut cmd = vec![
+            "docker".into(),
+            format!("--host=unix://{}", self.0.connector().path.display()),
+        ];
+        cmd.extend_from_slice(argv);
+        let result = sh(&[], None, &cmd, Duration::from_secs(30)).await;
+        if !result.ok {
+            return Err(DockerError::Api {
+                status: 502,
+                message: "egress container start failed".into(),
+            });
+        }
+        Ok(())
     }
     async fn kill(&self, name: &str, signal: &str) -> Result<(), DockerError> {
         self.0
@@ -685,6 +692,7 @@ pub struct EgressExec<D: EgressDocker + 'static, H: HostNet + 'static, P: HostPr
     pub host: H,
     pub procs: P,
     pub project_root: String,
+    pub container: Option<HelperContainer>,
     /// `resolveEgressBin({ projectRoot })`: (bin, Go kin-egress?).
     pub bin: PathBuf,
     pub engine_go: bool,
@@ -699,8 +707,18 @@ pub struct EgressExec<D: EgressDocker + 'static, H: HostNet + 'static, P: HostPr
 /// The production executor.
 pub type HostEgressExec = EgressExec<EngineEgressDocker, SystemHostNet, SystemHostProcs>;
 
-fn ident(p: &str) -> String {
-    p.to_owned()
+pub struct HelperContainer {
+    pub name: String,
+    pub platform: String,
+    pub host_root: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum HelperStatus {
+    Process(u32),
+    Container,
+    Pending,
+    Down,
 }
 
 impl<D: EgressDocker, H: HostNet, P: HostProcs> EgressExec<D, H, P> {
@@ -711,13 +729,17 @@ impl<D: EgressDocker, H: HostNet, P: HostProcs> EgressExec<D, H, P> {
             procs: &self.procs,
             project_root: &self.project_root,
             pool_config: cfg,
-            runtime: Runtime::Process,
+            runtime: if self.container.is_some() {
+                Runtime::Container
+            } else {
+                Runtime::Process
+            },
             bin,
             engine_go: self.engine_go,
             internal_probe_env: self.internal_probe_env,
-            host_path: &ident,
-            platform: "",
-            self_container: "",
+            host_root: self.container.as_ref().map_or("", |c| &c.host_root),
+            platform: self.container.as_ref().map_or("", |c| &c.platform),
+            self_container: self.container.as_ref().map_or("", |c| &c.name),
             poll: self.poll,
         }
     }
@@ -882,12 +904,20 @@ impl<D: EgressDocker, H: HostNet, P: HostProcs> EgressExec<D, H, P> {
         }))
     }
 
-    /// The bridge pass's `egressAlive(proxyId)` (slot-recovery.mjs:779): `inspectEgressProcessAsync`
-    /// → `ok || pending`; in the process runtime that is "the pid file names a live helper that
-    /// owns this exit's config" (`pending` only exists for helper containers).
-    pub fn helper_alive(&self, proxy_id: &str) -> bool {
+    pub async fn helper_status(&self, proxy_id: &str) -> HelperStatus {
+        if self.container.is_some() {
+            let name = vm2_slot::naming::egress_container_name(proxy_id);
+            return match self.docker.egress_container(&name).await {
+                Ok(Some(st)) if st.restarting => HelperStatus::Pending,
+                Ok(Some(st)) if st.running => HelperStatus::Container,
+                Ok(_) => HelperStatus::Down,
+                Err(_) => HelperStatus::Pending,
+            };
+        }
         let bin = self.bin.to_string_lossy().into_owned();
-        self.egress(None, &bin).helper_status(proxy_id).is_some()
+        self.egress(None, &bin)
+            .helper_status(proxy_id)
+            .map_or(HelperStatus::Down, |(pid, _)| HelperStatus::Process(pid))
     }
 
     /// `persistedEgressRoutes(projectRoot, sharedEgressId(nodeId)).length` (egress.mjs:2694): the
@@ -1064,8 +1094,11 @@ pub trait VmEgress: Send + Sync {
     ) -> BoxFut<'a, Value>;
     /// [`EgressExec::shared_routes`].
     fn shared_routes(&self, node_id: &str) -> usize;
-    /// [`EgressExec::helper_alive`].
-    fn helper_alive(&self, proxy_id: &str) -> bool;
+    fn helper_status<'a>(&'a self, proxy_id: &'a str) -> BoxFut<'a, HelperStatus>;
+    /// Bridge recovery must not replace a helper on an inconclusive Docker inspect.
+    fn helper_alive<'a>(&'a self, proxy_id: &'a str) -> BoxFut<'a, bool> {
+        Box::pin(async move { self.helper_status(proxy_id).await != HelperStatus::Down })
+    }
     /// [`EgressExec::repair_proxy`].
     fn repair_proxy<'a>(
         &'a self,
@@ -1142,8 +1175,8 @@ impl<D: EgressDocker, H: HostNet, P: HostProcs> VmEgress for EgressExec<D, H, P>
     fn shared_routes(&self, node_id: &str) -> usize {
         EgressExec::shared_routes(self, node_id)
     }
-    fn helper_alive(&self, proxy_id: &str) -> bool {
-        EgressExec::helper_alive(self, proxy_id)
+    fn helper_status<'a>(&'a self, proxy_id: &'a str) -> BoxFut<'a, HelperStatus> {
+        Box::pin(EgressExec::helper_status(self, proxy_id))
     }
     fn repair_proxy<'a>(
         &'a self,
@@ -1372,6 +1405,7 @@ mod p1_2_egress_scan_tests {
         )
         .await;
         let exec_a = EgressExec {
+            container: None,
             docker: EngineEgressDocker(Arc::new(Engine::unix(&sock_a, ""))),
             host: FakeHostNet,
             procs: SystemHostProcs {
@@ -1412,6 +1446,7 @@ mod p1_2_egress_scan_tests {
         )
         .await;
         let exec_b = EgressExec {
+            container: None,
             docker: EngineEgressDocker(Arc::new(Engine::unix(&sock_b, ""))),
             host: FakeHostNet,
             procs: SystemHostProcs {
