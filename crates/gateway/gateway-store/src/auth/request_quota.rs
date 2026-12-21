@@ -94,6 +94,7 @@ impl GatewayAuthStore {
         key_id: &str,
         request_id: &str,
     ) -> Result<Option<Arc<dyn AuthStore>>, StoreError> {
+        tracing::debug!(target: "gateway_dispatch::quota_start", %request_id);
         let marker = hint(&self.cache, key_id);
         if let Some(mut conn) = self.cache.state_redis_connection() {
             let full: Option<bool> = self
@@ -113,6 +114,7 @@ impl GatewayAuthStore {
         // must never turn into a future admission.
         tracing::debug!(target: "gateway_dispatch::pg_start", %request_id);
         let db = self.db.pool().get().await.map_err(db_error)?;
+        tracing::debug!(target: "gateway_dispatch::pg_connected", %request_id);
         let scoped = self.clone_handle();
         let key = key_id.to_owned();
         let request = request_id.to_owned();
@@ -161,9 +163,11 @@ impl GatewayAuthStore {
             )
             .await
             .map_err(db_error)?;
+        tracing::debug!(target: "gateway_dispatch::pg_prepared", request_id = %request);
         let Some(row) = tx.query_opt(&lock, &[&key]).await.map_err(db_error)? else {
             return Ok(None);
         };
+        tracing::debug!(target: "gateway_dispatch::pg_locked", request_id = %request);
         let limit: i64 = row.get(0);
         let used: i64 = row.get(1);
         let remaining = limit.saturating_sub(used);
@@ -182,6 +186,7 @@ impl GatewayAuthStore {
                 claimed: AtomicBool::new(false),
             });
         }
+        tracing::debug!(target: "gateway_dispatch::pg_written", request_id = %request);
         tx.commit().await.map_err(db_error)?;
         drop(db);
         if admitted {

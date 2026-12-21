@@ -439,6 +439,7 @@ impl FailoverRunner {
         cancel_state: &mut ClientCancelDropState,
     ) -> Result<UnifiedExecutionOutcome, GatewayError> {
         let inbound_proto = ctx.endpoint_kind.wire_protocol();
+        tracing::debug!(target: "gateway_dispatch::unified", request_id = %ctx.request_id);
 
         let pre_dispatch::PreDispatchIngressState {
             parsed_inbound,
@@ -480,6 +481,7 @@ impl FailoverRunner {
             pre_dispatch::PreDispatchIngressOutcome::ShortCircuit(outcome) => return Ok(outcome),
             pre_dispatch::PreDispatchIngressOutcome::Continue(state) => *state,
         };
+        tracing::debug!(target: "gateway_dispatch::parsed", request_id = %ctx.request_id);
         let has_previous_response_id = has_raw_previous_id || previous_metadata.is_some();
         let get_raw_body_json = || -> Option<Arc<Value>> { parsed_inbound.raw_json_arc() };
         let inbound_body_json: &Value = inbound_body_json_arc.as_deref().unwrap_or(&Value::Null);
@@ -560,6 +562,7 @@ impl FailoverRunner {
             pre_dispatch::PreDispatchGateOutcome::ShortCircuit(outcome) => return Ok(outcome),
             pre_dispatch::PreDispatchGateOutcome::Continue(ready) => *ready,
         };
+        tracing::debug!(target: "gateway_dispatch::gated", request_id = %ctx.request_id);
 
         let inflight_token: Option<Arc<dyn std::any::Any + Send + Sync>> =
             match (inflight_token, concurrency_guard) {
@@ -953,6 +956,7 @@ impl FailoverRunner {
                 {
                     Ok(acq) => {
                         tracing::debug!(target: "gateway_dispatch::scheduler_end",
+                            node = %acq.selected_node.node_key, lease = %acq.lease_id,
                             request_id = %ctx.request_id, decide_us = acq.explain.decide_us,
                             queue_ms = acq.session_gate_wait_ms.saturating_add(acq.explain.pool_queue_wait_ms.unwrap_or_default()));
                         if keep_home_eligible && acquired_with_session_pin(&acq) {
@@ -1297,6 +1301,7 @@ impl FailoverRunner {
             }
 
             // Step 2: Parse & normalize once into `Arc<NormalizedFlatRequest>` (+ C4 async image materialization).
+            tracing::debug!(target: "gateway_dispatch::slot_ready", request_id = %ctx.request_id);
             if shared_flat_opt.is_none() {
                 match self
                     .normalize_and_materialize_request(
@@ -1661,7 +1666,8 @@ impl FailoverRunner {
                 }
                 // Step 4: Strongly-typed PlatformBuilder::fill & Upstream Dispatch.
                 // Handoff is an attempt, before HTTP serialization, I/O and upstream headers.
-                tracing::debug!(target: "gateway_dispatch::handoff", request_id = %ctx.request_id);
+                tracing::debug!(target: "gateway_dispatch::handoff", request_id = %ctx.request_id,
+                    node = %node.node_key, lease = %acquired.lease_id);
                 let dispatched = match tokio::time::timeout_at(
                     tokio::time::Instant::from_std(deadline),
                     self.dispatch_built_attempt_with_sub_key(

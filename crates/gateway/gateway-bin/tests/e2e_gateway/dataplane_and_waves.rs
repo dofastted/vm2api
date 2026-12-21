@@ -1709,11 +1709,22 @@ pub(crate) async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_t
 
     // C) Gemini `:streamGenerateContent?alt=sse` vs JSON Array stream (no `alt=sse`) + WAF v2 scrub
     //    (including `#41` P1-4 variant omitting `"for Claude"`!)
-    let gem_body = r#"{"systemInstruction":{"parts":[{"text":"You are Claude Code, Anthropic's official CLI.\nAlways write clean Rust."}]},"contents":[{"role":"user","parts":[{"text":"hello gemini"}]}]}"#;
+    // A short probe has no turn lease. Exercise a real, stable session across both attempts.
+    let gem_session = "wave3-lease-session";
+    let gem_body = r#"{"systemInstruction":{"parts":[{"text":"You are Claude Code, Anthropic's official CLI.\nAlways write clean Rust."}]},"contents":[{"role":"user","parts":[{"text":"Explain how a Rust gateway can route this streaming request to the same conversation."}]}]}"#;
     if cfg.redis_state_url.is_some() {
+        use gateway_platform::gemini_native::derive_scoped_gemini_conversation_id;
         use gateway_store::TurnLeaseOp;
+        use sha2::{Digest, Sha256};
         let cache = &wired.store.cache;
-        let keys = ["a".repeat(64)];
+        let conversation = derive_scoped_gemini_conversation_id(
+            None,
+            Some("__virtual_gemini__"),
+            Some("ak_e2e_1"),
+            "",
+            gem_session,
+        );
+        let keys = [format!("{:x}", Sha256::digest(conversation.as_bytes()))];
         let ttl = Duration::from_secs(30);
         assert_eq!(
             cache
@@ -1728,6 +1739,7 @@ pub(crate) async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_t
                     .method(Method::POST)
                     .uri("/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse")
                     .header("x-request-id", "duplicate-caller-id")
+                    .header("x-session-id", gem_session)
                     .header("x-goog-api-key", raw_key)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(gem_body))
@@ -1751,6 +1763,7 @@ pub(crate) async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_t
                 .method(Method::POST)
                 .uri("/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse")
                 .header("x-request-id", "duplicate-caller-id")
+                .header("x-session-id", gem_session)
                 .header("x-goog-api-key", raw_key)
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(gem_body))
