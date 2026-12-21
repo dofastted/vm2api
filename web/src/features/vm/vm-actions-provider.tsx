@@ -53,13 +53,13 @@ import { VmReauthDialog } from '@/features/vm/vm-reauth-dialog'
 import { VmRecoveryDialog } from '@/features/vm/vm-recovery-dialog'
 import { VmTestDialog } from '@/features/vm/vm-test-dialog'
 
-// 统计弹窗带 recharts（约 100 KB gzip），只在点开时加载，不拖慢虚拟机列表和密钥页首屏。
 const GeminiEnvironments = lazy(() =>
   import('@/features/import/gemini-environments').then((m) => ({
     default: m.GeminiEnvironments,
   }))
 )
 
+// 统计弹窗带 recharts（约 100 KB gzip），只在点开时加载，不拖慢虚拟机列表和密钥页首屏。
 const VmStatsDialog = lazy(() =>
   import('@/features/vm/vm-stats-dialog').then((m) => ({
     default: m.VmStatsDialog,
