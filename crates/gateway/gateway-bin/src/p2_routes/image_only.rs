@@ -19,7 +19,7 @@ use axum::extract::ConnectInfo;
 use axum::http::{HeaderMap, HeaderValue, header, request::Parts};
 use axum::response::{IntoResponse, Response};
 use gateway_ir::{ImageModelSpec, ImageOperation, ImageProvider, WireProtocol};
-use gateway_store::{ApiKeyAuthRecord, VmRuntimeRecord};
+use gateway_store::{ApiKeyAuthRecord, IMAGE_ALL_RESOURCES, VmRuntimeRecord};
 use gateway_upstream::{CodexBodyStream, LeaseGuard};
 use serde_json::{Value, json};
 use settlement::Settlement;
@@ -251,10 +251,13 @@ impl ImageRequest {
         {
             return Err(ImageRouteError::Unavailable.into_response());
         }
-        // Host-managed Gemini environments have no VM record: dispatch by environment id
-        // like the standard Gemini images path. Codex slots always need their VM record.
+        // `all_resources` only: host-managed Gemini environments have no VM record, so dispatch
+        // by environment id like the standard Gemini images path. Codex slots and bound keys
+        // always need their VM record.
         let vm = dp.fleet_store.get_vm(&node.node_id);
-        if vm.is_none() && !google {
+        if vm.is_none()
+            && !(google && key.policy_str("pool_binding_mode") == Some(IMAGE_ALL_RESOURCES))
+        {
             return Err(ImageRouteError::Unavailable.into_response());
         }
         let exit_id = vm.as_deref().and_then(VmRuntimeRecord::exit_id);

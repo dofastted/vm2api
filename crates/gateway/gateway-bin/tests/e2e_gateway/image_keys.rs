@@ -32,7 +32,7 @@ impl FleetSnapshotStore for ImageFleet {
     fn get_vm(&self, id: &str) -> Option<Arc<VmRuntimeRecord>> {
         let kind = match id {
             "g" => "gemini_env",
-            "o" | "free" => "codex_vm",
+            "o" | "free" | "plat" => "codex_vm",
             _ => return None,
         };
         Some(Arc::new(VmRuntimeRecord {
@@ -566,6 +566,128 @@ async fn image_key_pool_writes_require_an_atomic_editor_transaction() {
         1
     );
     panel_issue_and_call(&pg, &app, &mut wired, &tmp).await;
+    wired.stop_background_jobs();
+    pg.cleanup().await;
+}
+
+/// `strict_pool` keys keep the pre-`all_resources` member rules in a physical pool: a node whose
+/// snapshot owner (`__platform__`) differs from its VM record (none) and a host-managed Gemini
+/// environment without a VM record both stay excluded, so routing and actual billing edits match
+/// dev.
+#[tokio::test]
+async fn strict_pool_keeps_legacy_member_rules() {
+    use vm2_panel::handlers::keys::image::ImageKeys;
+    use vm2_store::migrations::{LockScope, MigrateOptions, MigrationSource, apply_migrations};
+    let Some(pg) = TestPg::open("image_strict").await else {
+        return;
+    };
+    apply_migrations(
+        &gateway_store::StoreConfig {
+            database_url: Some(pg.url.clone()),
+            ..Default::default()
+        },
+        &MigrateOptions {
+            source: MigrationSource::Embedded,
+            lock_scope: LockScope::Schema,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let store = vm2_store::Store::new(
+        vm2_store::pool::Db::from_pool(pg.pool.clone()),
+        Arc::new(vm2_store::time::SystemClock),
+        vm2_store::config::CacheConfig {
+            disabled: true,
+            ..vm2_store::config::CacheConfig::from_env()
+        },
+        vm2_store::secure::SecretBox::new(None),
+    );
+    pg.pool.get().await.unwrap().batch_execute("INSERT INTO scheduler_pools (id,slug,name,description,enabled,provider_scope,created_at,updated_at) VALUES ('p1','p1','strict','',1,'mixed','now','now');
+        INSERT INTO scheduler_pool_members (pool_id,node_type,node_id,created_at,updated_at) VALUES
+        ('p1','codex_vm','o','now','now'), ('p1','codex_vm','plat','now','now'), ('p1','gemini_env','host-g','now','now')").await.unwrap();
+    let tmp = TempDir::new("image-strict");
+    let mut wired = image_runtime(&pg, &tmp).await;
+    let dp = &wired.dataplane;
+    let member = |kind: &str, id: &str| json!({"node_key":format!("{kind}:{id}"),"node_type":kind,"node_id":id});
+    let mut nodes = [
+        member("codex_vm", "o"),
+        member("codex_vm", "plat"),
+        member("gemini_env", "host-g"),
+    ];
+    let pools = json!([{"id":"p1","members":nodes.clone()}]);
+    for n in &mut nodes[..2] {
+        n["provider"] = json!("openai");
+        n["plan_tier"] = json!("plus");
+    }
+    nodes[1]["owner_id"] = json!("__platform__");
+    nodes[2]["provider"] = json!("google");
+    let version = dp.engine.config_snapshot().config_version() + 1;
+    assert!(
+        dp.engine
+            .sync_config(scheduler_proto::ConfigSyncRequest {
+                config_version: version,
+                config_snapshot: serde_json::from_value(
+                    json!({"config_version":version,"pools":pools,"nodes":nodes})
+                )
+                .unwrap(),
+            })
+            .applied
+    );
+    assert!(dp.fleet_store.get_vm("plat").unwrap().owner_id.is_none());
+    assert!(dp.fleet_store.get_vm("host-g").is_none());
+    let gpt = "gpt-image-2.6-flare";
+    let record = vm2_store::repos::api_keys::ApiKeyRecord {
+        id: "image-strict".into(),
+        key: "redacted".into(),
+        key_mode: "image_only".into(),
+        name: Some("strict".into()),
+        max_concurrency: Some(1),
+        status: Some("active".into()),
+        category: Some("oauth".into()),
+        group_type: Some("all".into()),
+        permission_tier: Some("platform".into()),
+        pool_binding_mode: Some("strict_pool".into()),
+        default_pool_id: Some("p1".into()),
+        allowed_models: Some(format!(r#"["{gpt}"]"#)),
+        image_billing: Some(json!({"mode":"actual"})),
+        created_at: Some(store.now_iso()),
+        updated_at: Some(store.now_iso()),
+        ..Default::default()
+    };
+    let catalog = dp.candidates(&record, &["p1".into()], 1.0).await.unwrap();
+    let model = |id: &str| {
+        catalog["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == id)
+            .unwrap()
+            .clone()
+    };
+    // Only the VM-backed, owner-matching Codex member routes; it declares image usage.
+    let codex = model(gpt);
+    assert_eq!(codex["pool_ids"], json!(["p1"]), "{codex}");
+    assert_eq!(codex["actual_available"], true, "{codex}");
+    let gemini = model("gemini-3.1-flash-image");
+    assert_eq!(gemini["reason"], "no_eligible_pool", "{gemini}");
+    let saved =
+        gateway_bin::validate_and_save_image_policy(dp, &store, &record, &["p1".into()], true)
+            .await
+            .unwrap();
+    assert_eq!(saved.image_billing, Some(json!({"mode":"actual"})));
+    // Editing the actual-billing key is still accepted.
+    let saved =
+        gateway_bin::validate_and_save_image_policy(dp, &store, &saved, &["p1".into()], false)
+            .await
+            .unwrap();
+    let mut gemini_key = saved;
+    gemini_key.allowed_models = Some(r#"["gemini-3.1-flash-image"]"#.into());
+    let error =
+        gateway_bin::validate_and_save_image_policy(dp, &store, &gemini_key, &["p1".into()], false)
+            .await
+            .unwrap_err();
+    assert_eq!(error.code.as_deref(), Some("image_model_unroutable"));
     wired.stop_background_jobs();
     pg.cleanup().await;
 }

@@ -90,6 +90,7 @@ fn image_pool_ids<'a>(
 }
 
 /// Fleet records leave platform ownership empty; snapshot nodes carry the platform sentinel.
+/// Only `all_resources` keys normalise this; bound keys keep the exact comparison.
 fn image_owner(owner: Option<&str>) -> Option<&str> {
     owner
         .map(str::trim)
@@ -174,6 +175,7 @@ impl ImageSnapshot {
             .map_err(|_| ImageRouteError::PolicyUnavailable)?;
         let mut disabled = disabled_models(gpt, ImageProvider::Openai)?;
         disabled.extend(disabled_models(google, ImageProvider::Google)?);
+        let all = key.policy_str("pool_binding_mode") == Some(IMAGE_ALL_RESOURCES);
         let mut nodes = HashMap::new();
         for pool in image_pool_ids(key, &config).filter_map(|id| config.get_pool(id)) {
             for member in &pool.members {
@@ -187,15 +189,20 @@ impl ImageSnapshot {
                     continue;
                 }
                 let vm = dp.fleet_store.get_vm(&node.node_id);
-                // Host-managed Gemini environments have no VM record; the snapshot node is
-                // their only source of truth. Codex slots always need one.
+                // `all_resources` only: host-managed Gemini environments have no VM record and
+                // the snapshot node is their only source of truth. Codex slots and bound keys
+                // always need one.
                 let mut facts = match &vm {
                     Some(vm) => {
                         if vm.node_key != node.node_key
                             || !vm.schedulable
                             || vm.account_id.as_ref().is_none_or(|id| id.trim().is_empty())
-                            || image_owner(vm.owner_id.as_deref())
-                                != image_owner(node.owner_id.as_deref())
+                            || if all {
+                                image_owner(vm.owner_id.as_deref())
+                                    != image_owner(node.owner_id.as_deref())
+                            } else {
+                                vm.owner_id != node.owner_id
+                            }
                         {
                             continue;
                         }
@@ -205,7 +212,7 @@ impl ImageSnapshot {
                             ..Default::default()
                         }
                     }
-                    None if node.node_type == NodeType::GeminiEnv => ImageNode::default(),
+                    None if all && node.node_type == NodeType::GeminiEnv => ImageNode::default(),
                     None => continue,
                 };
                 if let (NodeType::CodexVm, Some(vm)) = (node.node_type, &vm) {
