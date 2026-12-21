@@ -895,18 +895,65 @@ impl HostSubscription {
         let targets = self.kvm_bindings().await?;
         let mut failed = false;
         for vm in &targets {
-            let lic = self.license.get_license(vm, true);
-            let r = if lic.valid() && lic.scope() == Some("host") {
-                self.host.publish_kvm_binding(vm, false).await
-            } else {
-                self.host.block_kvm_binding(vm).await
-            };
-            if r.is_err() {
+            if !self.sync_kvm_binding(vm).await {
                 failed = true;
             }
         }
         if failed {
             return Err(fail("license_crag_kvm_sync_failed", 503));
+        }
+        Ok(())
+    }
+
+    /// Deliver the current host grant to one running local KVM guest (or block it when the slot's
+    /// license is no longer valid) and record the outcome. A guest whose delivery failed may have
+    /// been left behind its `sync-pending` fence on the old grant; it stays listed in
+    /// [`Self::kvm_sync_failures`] until a later delivery succeeds (#4793).
+    async fn sync_kvm_binding(&self, vm: &Value) -> bool {
+        let lic = self.license.get_license(vm, true);
+        let r = if lic.valid() && lic.scope() == Some("host") {
+            self.host.publish_kvm_binding(vm, false).await
+        } else {
+            self.host.block_kvm_binding(vm).await
+        };
+        let id = vm_id(vm).to_string();
+        match r {
+            Ok(_) => {
+                self.lock().kvm_sync_failed.remove(&id);
+                true
+            }
+            Err(e) => {
+                tracing::warn!(target: "crag-subscription", vm = %id, code = %e.code, "KVM guest license sync failed");
+                self.lock().kvm_sync_failed.insert(id, e.code);
+                false
+            }
+        }
+    }
+
+    /// Running local KVM slots whose last guest license delivery failed, with the failure code.
+    pub fn kvm_sync_failures(&self) -> std::collections::BTreeMap<String, String> {
+        self.lock().kvm_sync_failed.clone()
+    }
+
+    /// Re-deliver the host grant to every guest whose last delivery failed (the 15 s leader job).
+    /// Nothing else touches such a guest until the host rights change again, so without this a
+    /// slot fenced by a failed delivery keeps answering `license_invalid` (#4793).
+    pub async fn retry_failed_kvm_bindings(&self) -> CragResult<()> {
+        if self.lock().kvm_sync_failed.is_empty() || self.exclusive_active() {
+            return Ok(());
+        }
+        let targets = self.kvm_bindings().await?;
+        let pending = {
+            let mut g = self.lock();
+            g.kvm_sync_failed
+                .retain(|id, _| targets.iter().any(|vm| vm_id(vm) == id));
+            g.kvm_sync_failed.clone()
+        };
+        for vm in targets.iter().filter(|vm| pending.contains_key(vm_id(vm))) {
+            if self.exclusive_active() {
+                break;
+            }
+            self.sync_kvm_binding(vm).await;
         }
         Ok(())
     }

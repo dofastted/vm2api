@@ -171,6 +171,8 @@ pub(crate) struct Inner {
     pub admission_waiters: u32,
     pub last_expiry_probe: Option<(String, i64)>,
     pub last_force_status_probe: i64,
+    /// Running local KVM slot id → code of its last failed guest license delivery.
+    pub kvm_sync_failed: std::collections::BTreeMap<String, String>,
 }
 
 tokio::task_local! {

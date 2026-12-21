@@ -405,6 +405,19 @@ impl HostSubscription {
             if upgrade_available {
                 put(&mut out, "upgrade_available", Value::Bool(true));
             }
+            let sync_failed = self.kvm_sync_failures();
+            if !sync_failed.is_empty() {
+                put(
+                    &mut out,
+                    "kvm_sync_failed",
+                    Value::Array(
+                        sync_failed
+                            .into_iter()
+                            .map(|(vm, code)| serde_json::json!({ "vm_id": vm, "code": code }))
+                            .collect(),
+                    ),
+                );
+            }
             for (k, v) in runtime.unwrap_or_default() {
                 put(&mut out, &k, v);
             }

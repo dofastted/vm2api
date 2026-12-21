@@ -475,10 +475,28 @@ fn crag_failure(e: vm2_crag::CragError) -> crate::p8::LicenseFailure {
 #[async_trait::async_trait]
 impl crate::p8::SlotLicenses for FsSlotLicenses {
     fn get(&self, vm: &Value, initialize: bool, prefer_installed: bool) -> Value {
-        license_answer(
-            self.license
-                .get_crag_license(vm, initialize, prefer_installed),
-        )
+        let mut answer = license_answer(self.license.get_crag_license(
+            vm,
+            initialize,
+            prefer_installed,
+        ));
+        // The host-side files can be valid while the guest still sits behind a failed delivery's
+        // `sync-pending` fence on the old grant, where the kernel refuses every request (#4793).
+        let id = vm.get("id").and_then(Value::as_str).unwrap_or("");
+        if let Some(code) = self.subscription.kvm_sync_failures().get(id) {
+            if let Some(lic) = answer.get_mut("license").and_then(Value::as_object_mut) {
+                if lic.get("valid") == Some(&Value::Bool(true)) {
+                    lic.insert("valid".into(), Value::Bool(false));
+                    lic.insert("status".into(), Value::String("invalid".into()));
+                    lic.insert("code".into(), "license_crag_kvm_sync_failed".into());
+                    lic.insert(
+                        "message".into(),
+                        format!("The host grant has not reached this KVM guest ({code}); retrying automatically.").into(),
+                    );
+                }
+            }
+        }
+        answer
     }
     fn activate(&self, vm: &Value, code: &str) -> Result<Value, crate::p8::LicenseFailure> {
         self.license

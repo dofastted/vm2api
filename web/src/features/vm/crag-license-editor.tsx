@@ -33,6 +33,8 @@ const licenseMessages: Record<string, string> = {
     '注册码不属于本槽或当前机器。请使用下方机器码申请匹配的注册码。',
   license_crag_host_over_quota:
     '使用中的槽位超过充值可用槽位，本槽已暂停调度。请继续充值，或停止其他正在运行的 CRAG 槽。',
+  license_crag_kvm_sync_failed:
+    '宿主订阅授权未能下发到本槽虚拟机，内核会拒绝请求。系统每 15 秒自动重试；若持续出现，请检查此槽虚拟机状态。',
   license_unconfigured:
     '服务器尚未配置可信授权公钥或加密 CRAG 包。请联系管理员安装受信任的完整软件包后重试。',
   license_redeem_unavailable:
