@@ -346,13 +346,8 @@ impl ImageRequest {
             bill.outcome = "failed";
             result?
         } else {
-            let mut payload = self.read_json(body).await.map_err(|reason| {
-                tracing::warn!(
-                    request_id = id,
-                    model = self.model.id,
-                    reason,
-                    "rejected upstream image JSON"
-                );
+            let mut payload = self.read_json(body).await.map_err(|rejection| {
+                rejection.warn(&bill, "JSON");
                 broken()
             })?;
             if redacted {
@@ -381,7 +376,7 @@ impl ImageRequest {
         Ok(response)
     }
 
-    async fn read_json(&self, mut body: CodexBodyStream) -> Result<Value, &'static str> {
+    async fn read_json(&self, mut body: CodexBodyStream) -> Result<Value, delivery::Rejection> {
         let bytes = body
             .collect_bounded(MAX_ACTION_RESPONSE_BYTES)
             .await
