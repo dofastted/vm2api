@@ -95,9 +95,14 @@ NATIVE_OAUTH_USER_AGENT = "Go-http-client/1.1"
 ANTIGRAVITY_VERSION = "2.34.0"
 ANTIGRAVITY_HUB_CL = "1026637980"
 ANTIGRAVITY_API_CLIENT = "gl-node/22.21.1"
-AGY_CONSUMER_USER_AGENT = (
-    "antigravity/cli/1.6.0 (aidev_client; os_type={os_type}; arch=amd64; "
-    "cl=1046865824; auth_method=consumer)"
+AGY_CLI_UA_TEMPLATE = (
+    "antigravity/cli/{version} (aidev_client; os_type={os_type}; arch=amd64; "
+    "cl={cl}; auth_method=consumer)"
+)
+# The AGY build used when the host cannot read the installed one (version and cl as a pair).
+AGY_CLI_DEFAULT_BUILD = ("1.6.0", "1046865824")
+AGY_CONSUMER_USER_AGENT = AGY_CLI_UA_TEMPLATE.replace("{version}", AGY_CLI_DEFAULT_BUILD[0]).replace(
+    "{cl}", AGY_CLI_DEFAULT_BUILD[1]
 )
 OAUTH_REFRESH_INVALID_GRANT_BACKOFF_SECS = 0.5
 OAUTH_REFRESH_429_BACKOFF_SECS = 1.5
@@ -2113,9 +2118,22 @@ def refresh_profile_oauth_token(
     }
 
 
-def probe_oauth(
-    proxy_url, profile, *, oauth_clients=None, platform=None, stage=None, known_project=None
-):
+def _agy_cli_build(raw):
+    """(version, cl) the host read from its installed agy, else AGY_CLI_DEFAULT_BUILD itself
+    (the same object, so an error can say the default was sent)."""
+    if isinstance(raw, dict):
+        version, cl = raw.get("version"), raw.get("cl")
+        if (
+            isinstance(version, str)
+            and re.fullmatch(r"\d{1,4}\.\d{1,4}\.\d{1,6}", version)
+            and isinstance(cl, str)
+            and re.fullmatch(r"\d{6,12}", cl)
+        ):
+            return version, cl
+    return AGY_CLI_DEFAULT_BUILD
+
+
+def probe_oauth(proxy_url, profile, *, oauth_clients=None, platform=None, stage=None, agy_cli=None):
     token = read_token(profile)
     if token is None:
         return checked(
@@ -2148,7 +2166,14 @@ def probe_oauth(
                 if at_expired or refresh_res.get("state") == "reauth_required":
                     return _refresh_error_account(refresh_res)
                 pre_refresh_error = refresh_res
-    probe_kwargs = {"platform": platform, "stage": stage, "known_project": known_project}
+    # A profile read is an AGY login: eligibility goes out with the installed AGY's identity.
+    # `onboarded` keeps a token-refresh retry from activating the account a second time.
+    probe_kwargs = {
+        "platform": platform,
+        "stage": stage,
+        "cli_build": _agy_cli_build(agy_cli),
+        "onboarded": {},
+    }
     result = probe_oauth_token(proxy_url, token, **probe_kwargs)
     if result.get("state") == "reauth_required" and not refreshed_already:
         if pre_refresh_error is not None:
@@ -2593,43 +2618,43 @@ _ONBOARD_OPERATION_NAME = re.compile(r"operations/[A-Za-z0-9_-][A-Za-z0-9_.~:=-]
 _ONBOARD_RPC_STATUS = {4: 504, 7: 403, 8: 429, 14: 503, 16: 401}
 
 
-_EXPLICIT_ACCOUNT_REASONS = _BLOCKING_INELIGIBLE_REASONS | {"ACCOUNT_SUSPENDED"}
-
-
-def _client_terms_fallback(token, stage, data, bound_project=None):
-    """Whether a GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT answer may be read past.
-
-    Only an explicit consumer login (the AGY 1.6 token shape) qualifies, and only at the init
-    step (one onboardUser try; Google's answer and the smoke turn then decide) or for an account
-    the host already bound, which a later read never re-activates. Unbound periodic reads,
-    imports, GCP and legacy tokens without auth_method keep the eligibility error, and so does an
-    answer that also carries an explicit account reason (suspension, violation, region,
-    verification).
-    """
-    if (
-        (stage != "init" and not bound_project)
-        or token.get("auth_method") not in ("consumer", "personal_consumer")
-        or token.get("is_gcp_tos") is True
-        or not isinstance(data, dict)
-    ):
-        return False
-    reasons = set()
-    entries = data.get("ineligibleTiers")
-    for entry in entries if isinstance(entries, list) else ():
-        if isinstance(entry, dict):
-            reasons.add(entry.get("reasonCode"))
+def _eligibility_reasons(data):
+    """Every reason Google listed, verbatim, in the order given (codes only, no free text)."""
+    reasons = []
+    if not isinstance(data, dict):
+        return reasons
     err = data.get("error") if isinstance(data.get("error"), dict) else {}
-    details = err.get("details")
-    for item in details if isinstance(details, list) else ():
-        if isinstance(item, dict) and isinstance(item.get("reason"), str):
-            reasons.add(item["reason"].strip().upper())
-    return not reasons & _EXPLICIT_ACCOUNT_REASONS
+    details = err.get("details") if isinstance(err.get("details"), list) else []
+    tiers = data.get("ineligibleTiers") if isinstance(data.get("ineligibleTiers"), list) else []
+    for value in (
+        err.get("reason"),
+        err.get("reasonCode"),
+        *(item.get("reason") for item in details if isinstance(item, dict)),
+        *(entry.get("reasonCode") for entry in tiers if isinstance(entry, dict)),
+    ):
+        if isinstance(value, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{1,63}", value):
+            if value not in reasons:
+                reasons.append(value)
+    return reasons
 
 
-def _with_precheck(message, precheck_reasons):
-    if not precheck_reasons:
-        return message
-    return f"{message}（前置检查信号：{'；'.join(precheck_reasons)}）"
+def _client_terms_failure(step, status, data, client, email):
+    """GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT ends the read, as in AGY ("Eligibility check failed").
+
+    The message names the step, the HTTP status, Google's reasons and the client identity sent,
+    so a retry tells whether the identity is what Google refused.
+    """
+    reasons = "、".join(_eligibility_reasons(data)) or _UNSUPPORTED_GOOGLE_TOS
+    message = (
+        f"{step} 返回 HTTP {status}，reason {reasons}；发出的客户端身份 {client}。"
+        "Google 不向该客户端提供此账号所需的服务条款，初始化已停止。请先在官方 agy 中确认该账号可用，再重试初始化"
+    )
+    return checked(
+        "error",
+        **{**_GOOGLE_TOS_ERROR, "error_message": message},
+        **({"http_status": status} if status != 200 else {}),
+        **({"email": email} if email else {}),
+    )
 
 
 def _onboard_user(proxy_url, base, headers, body):
@@ -2663,11 +2688,11 @@ def _onboard_user(proxy_url, base, headers, body):
 
 
 def probe_oauth_token(
-    proxy_url, token, *, imported=False, platform=None, stage=None, known_project=None
+    proxy_url, token, *, imported=False, platform=None, cli_build=None, stage=None, onboarded=None
 ):
-    """stage="init" is the onboarding init step (first activation or explicit recovery). Every
-    other read only activates an account that has no project bound yet; known_project is the
-    host's current binding."""
+    """cli_build: (version, cl) of the AGY whose identity a profile read sends. stage="init":
+    the onboarding init step. onboarded: shared by the reads of one call, so a token-refresh
+    retry never activates the account twice."""
     credential = token.get("token")
     if not isinstance(credential, dict):
         return checked("error")
@@ -2682,24 +2707,20 @@ def probe_oauth_token(
         token.get("auth_method") in (None, "consumer", "personal_consumer")
         and token.get("is_gcp_tos") is not True
     )
-    # AGY 1.6 also writes consumer logins to the legacy file name (auth_method=consumer, no
-    # `unified` flag) and still sends its CLI identity for loadCodeAssist / onboardUser, so the
-    # file name does not pick the eligibility flow. Model and quota reads below keep the hub
-    # identity for those tokens.
     unified_file = consumer and token.get("unified") is True
-    unified_consumer = unified_file or (
-        consumer and token.get("auth_method") in ("consumer", "personal_consumer")
+    # AGY 1.6 also writes consumer logins to the legacy file name (auth_method=consumer, no
+    # `unified` flag) and checks eligibility with its CLI identity for those too.
+    cli_identity = unified_file or (
+        cli_build is not None and token.get("auth_method") in ("consumer", "personal_consumer")
+        and token.get("is_gcp_tos") is not True
     )
-    # An account the host already bound is never re-activated by a later read: a partial answer
-    # must not reallocate its project or rewrite its plan. Only init may allocate again.
-    bound_project = project_id_of(known_project)
-    may_onboard = stage == "init" or not bound_project
-    # Client-terms signals that init went past (see _client_terms_fallback). Logged by the
-    # host, never stored as an eligibility.
-    precheck_reasons = []
-    if unified_consumer:
-        # AGY 1.6.0 uses only ideType for post-login consumer eligibility checks.
-        primary_ua = AGY_CONSUMER_USER_AGENT.format(os_type=os_type)
+    # A new login (init) activates the account the way AGY does; later reads of a legacy-file
+    # token keep the existing flow, so they never activate an account that already has a tier.
+    unified_consumer = unified_file or (cli_identity and stage == "init")
+    if cli_identity:
+        # AGY 1.6 uses only ideType for post-login consumer eligibility checks.
+        version, cl = cli_build or AGY_CLI_DEFAULT_BUILD
+        primary_ua = AGY_CLI_UA_TEMPLATE.format(version=version, os_type=os_type, cl=cl)
         metadata = {"metadata": {"ideType": "ANTIGRAVITY"}}
     else:
         primary_ua = build_hub_user_agent(os_type)
@@ -2712,6 +2733,9 @@ def probe_oauth_token(
                 "pluginType": "GEMINI",
             }
         }
+    client = primary_ua.split(" (", 1)[0]
+    if cli_identity and (cli_build or AGY_CLI_DEFAULT_BUILD) is AGY_CLI_DEFAULT_BUILD:
+        client += "（未读到宿主 agy 版本，用默认值）"
     # Align with Antigravity-Manager: Daily primary -> Prod -> Sandbox.
     assist_base = CODE_ASSIST_DAILY
     code_assist_headers = _code_assist_headers(auth_header, primary_ua)
@@ -2726,18 +2750,16 @@ def probe_oauth_token(
         )
         user_status, user_data = user.result()
         assist_status, assist_data = assist.result()
+    user_email = text(user_data.get("email"), 254) if user_status == 200 else None
     if assist_status in (400, 403):
         failure = classify_http_error(assist_status, assist_data)
         if failure.get("upstream_reason") == _UNSUPPORTED_GOOGLE_TOS:
-            if not _client_terms_fallback(token, stage, assist_data, bound_project):
-                return checked("error", **failure)
-            # Continue as if Google had listed no tier: init asks onboardUser, a bound account
-            # keeps its binding below.
-            precheck_reasons.append(f"loadCodeAssist HTTP {assist_status} {_UNSUPPORTED_GOOGLE_TOS}")
-            assist_status, assist_data = 200, {}
+            return _client_terms_failure(
+                "首查 loadCodeAssist", assist_status, assist_data, client, user_email
+            )
     client_unsupported = (
         assist_status == 200
-        and not unified_consumer
+        and not cli_identity
         and parse_ineligibility(assist_data)[0] == "client_unsupported"
     )
     if client_unsupported:
@@ -2841,15 +2863,15 @@ def probe_oauth_token(
     onboard_tier = None
     if assist_status == 200:
         if consumer and _consumer_tos_rejected(assist_data):
-            if not _client_terms_fallback(token, stage, assist_data, bound_project):
-                return checked("error", **_GOOGLE_TOS_ERROR)
-            precheck_reasons.append(f"loadCodeAssist ineligibleTiers {_UNSUPPORTED_GOOGLE_TOS}")
-        onboard_tier = (
-            select_onboard_tier(assist_data, unified_consumer=unified_consumer)
-            if may_onboard
-            else None
-        )
-        if onboard_tier:
+            return _client_terms_failure("首查 loadCodeAssist", 200, assist_data, client, user_email)
+        onboard_tier = select_onboard_tier(assist_data, unified_consumer=unified_consumer)
+        if onboard_tier and onboarded is not None and "project" in onboarded:
+            # This call already asked onboardUser before a token refresh: never a second time.
+            onboard_project = onboarded["project"]
+        elif onboard_tier:
+            if onboarded is not None:
+                onboarded["project"] = None
+            step = f"onboardUser(tierId={onboard_tier})"
             onboard_body = {"tierId": onboard_tier, "metadata": metadata["metadata"]}
             existing_project = project_id_of(
                 assist_data.get("cloudaicompanionProject")
@@ -2869,60 +2891,20 @@ def probe_oauth_token(
                     onboard_project = project_id_of(
                         onboard_data.get("cloudaicompanionProject")
                     )
-                # The recheck describes eligibility; onboardUser already answered the activation.
-                recheck_status, recheck_data = get_json(
+                if onboarded is not None:
+                    onboarded["project"] = onboard_project
+                step = "复查 loadCodeAssist"
+                onboard_status, onboard_data = get_json(
                     proxy_url,
                     assist_base + "loadCodeAssist",
                     code_assist_headers,
                     metadata,
                     timeout=10,
                 )
-                recheck_terms = (
-                    consumer and _consumer_tos_rejected(recheck_data)
-                    if recheck_status == 200
-                    else recheck_status in (400, 403)
-                    and classify_http_error(recheck_status, recheck_data).get("upstream_reason")
-                    == _UNSUPPORTED_GOOGLE_TOS
-                )
-                if recheck_terms and not (
-                    consumer
-                    and (onboard_project or _client_terms_fallback(token, stage, recheck_data, bound_project))
-                ):
-                    return checked(
-                        "error",
-                        **{
-                            **_GOOGLE_TOS_ERROR,
-                            "error_message": f"初始化复查 loadCodeAssist：{_GOOGLE_TOS_ERROR['error_message']}",
-                        },
-                        **({"email": text(user_data.get("email"), 254)} if text(user_data.get("email"), 254) else {}),
-                    )
-                if recheck_terms:
-                    # Kept with the allocated project (or reported as missing below).
-                    precheck_reasons.append(
-                        f"复查 loadCodeAssist HTTP {recheck_status} {_UNSUPPORTED_GOOGLE_TOS}"
-                    )
-                if recheck_status == 200:
-                    if isinstance(assist_data.get("paidTier"), dict) and not recheck_data.get("paidTier"):
-                        # A recheck without paidTier does not downgrade the subscription.
-                        recheck_data = {**recheck_data, "paidTier": assist_data["paidTier"]}
-                    assist_data = recheck_data
-                elif recheck_status == 429:
-                    onboard_rate_limited = (recheck_status, recheck_data)
-                elif not recheck_terms:
-                    err_info = classify_http_error(recheck_status, recheck_data)
-                    err_info["error_message"] = _with_precheck(
-                        f"初始化复查 loadCodeAssist 失败：{err_info['error_message']}",
-                        precheck_reasons,
-                    )
-                    reauth = recheck_status == 401 or (
-                        imported and recheck_status == 403 and err_info["error_code"] != "gemini_proxy_error"
-                    )
-                    user_email = text(user_data.get("email"), 254)
-                    return checked(
-                        "reauth_required" if reauth else "error",
-                        **err_info,
-                        **({"email": user_email} if user_email else {}),
-                    )
+            if onboard_status == 200:
+                assist_data = onboard_data
+                if consumer and _consumer_tos_rejected(assist_data):
+                    return _client_terms_failure(step, 200, assist_data, client, user_email)
             elif onboard_status == 429:
                 onboard_rate_limited = (onboard_status, onboard_data)
             else:
@@ -2930,28 +2912,21 @@ def probe_oauth_token(
                     "gemini_inference_timeout" if onboard_status == 504 else "gemini_account_read_failed"
                 )
                 err_info = classify_http_error(onboard_status, onboard_data, default_code=default_code)
-                err_info["error_message"] = _with_precheck(
-                    f"初始化 onboardUser(tierId={onboard_tier}) 失败：{err_info['error_message']}",
-                    precheck_reasons,
-                )
+                if err_info.get("upstream_reason") == _UNSUPPORTED_GOOGLE_TOS:
+                    return _client_terms_failure(
+                        step, onboard_status, onboard_data, client, user_email
+                    )
                 reauth = onboard_status == 401 or (
                     imported
                     and onboard_status == 403
                     and err_info["error_code"] != "gemini_proxy_error"
-                    and err_info.get("upstream_reason") != _UNSUPPORTED_GOOGLE_TOS
                 )
-                user_email = text(user_data.get("email"), 254)
                 return checked(
                     "reauth_required" if reauth else "error",
                     **err_info,
                     **({"email": user_email} if user_email else {}),
                 )
     project = project_id_of(assist_data.get("cloudaicompanionProject")) or onboard_project
-    binding_unconfirmed = False
-    if not may_onboard and assist_status == 200 and project != bound_project:
-        # Missing or different project on a later read: keep the binding, flag it for review.
-        project = bound_project
-        binding_unconfirmed = True
     # Unified consumer activation allocates its own project. An import hint cannot
     # prove that an empty allocation succeeded.
     if not project and not (unified_consumer and onboard_tier):
@@ -2964,11 +2939,8 @@ def probe_oauth_token(
         return checked(
             "error",
             error_code="gemini_onboarding_project_missing",
-            error_message=_with_precheck(
-                "Google onboardUser 已结束，但操作结果和复查 loadCodeAssist 均未返回有效的 Code Assist 项目 ID",
-                precheck_reasons,
-            ),
-            **({"email": text(user_data.get("email"), 254)} if text(user_data.get("email"), 254) else {}),
+            error_message="Google onboardUser 已结束，但操作结果和复查 loadCodeAssist 均未返回有效的 Code Assist 项目 ID",
+            **({"email": user_email} if user_email else {}),
         )
     expiry = credential.get("expiry")
     if type(expiry) in (int, float):
@@ -3064,9 +3036,16 @@ def probe_oauth_token(
     model_data = {}
     summary_status = None
     summary_data = {}
+    if cli_identity:
+        # Model and quota reads keep their identity: the fixed CLI one for the unified file,
+        # the hub one for every other token.
+        code_assist_headers = _code_assist_headers(
+            auth_header,
+            AGY_CONSUMER_USER_AGENT.format(os_type=os_type)
+            if unified_file
+            else build_hub_user_agent(os_type),
+        )
     if assist_status == 200 and onboard_rate_limited is None:
-        if unified_consumer and not unified_file:
-            code_assist_headers = _code_assist_headers(auth_header, build_hub_user_agent(os_type))
         project_body = {"project": project} if project else {}
         models_deadline = time.monotonic() + float(FETCH_MODELS_TIMEOUT + 8)
         with ThreadPoolExecutor(max_workers=2) as executor:
@@ -3200,11 +3179,6 @@ def probe_oauth_token(
                 account["validation_url"] = err_info["validation_url"]
             if err_info.get("appeal_url") and not account.get("appeal_url"):
                 account["appeal_url"] = err_info["appeal_url"]
-    if binding_unconfirmed:
-        account["binding_unconfirmed"] = True
-    if precheck_reasons:
-        # Diagnostic only; the host logs and drops it, never stores it as an eligibility.
-        account["precheck_signals"] = precheck_reasons
     return checked(state, **account)
 
 
@@ -3450,7 +3424,7 @@ if __name__ == "__main__":
             oauth_clients=request.get("oauth_clients"),
             platform=request.get("platform"),
             stage=request.get("stage"),
-            known_project=request.get("project_id"),
+            agy_cli=request.get("agy_cli"),
         )
     elif sys.argv[1] == "oauth-token-refresh":
         raw_skew = request.get("skew_seconds", DEFAULT_TOKEN_REFRESH_SKEW_SECONDS)
@@ -3518,7 +3492,6 @@ if __name__ == "__main__":
             {"token": request["oauth_token"]},
             imported=True,
             platform=request.get("platform"),
-            known_project=request.get("project_id"),
         )
     elif sys.argv[1] == "oauth_refresh_import":
         result = probe_oauth_refresh_import(

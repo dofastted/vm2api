@@ -10,14 +10,12 @@ reaches the persisted state or the view.
 """
 
 import hashlib
-import io
 import json
 import os
 import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import redirect_stderr
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from types import SimpleNamespace
@@ -386,7 +384,7 @@ def test_init_validation_required_keeps_credential_and_retry_resumes():
 
 
 def run_unified_init(
-    load, *, onboard=None, polls=(), reload=None, profile_fields=None, token_name=None
+    load, *, onboard=None, polls=(), reload=None, profile_fields=None, token_name=None, agy=(None, None)
 ):
     """Exercise the real account reader and host init with a fresh AGY 1.6 consumer profile."""
     calls = []
@@ -427,7 +425,7 @@ def run_unified_init(
                 request["proxy_url"],
                 profile,
                 stage=request.get("stage"),
-                known_project=request.get("project_id"),
+                agy_cli=request.get("agy_cli"),
             )
             return SimpleNamespace(stdout=json.dumps(out).encode())
 
@@ -436,6 +434,7 @@ def run_unified_init(
 
     with (
         tempfile.TemporaryDirectory(prefix="gemini-unified-init-") as tmp,
+        patch.object(host_mod, "agy_build", return_value=agy),
         patch.object(host_mod, "check_root_owned"),
         patch.object(host_mod, "profile_secrets", side_effect=fake_profile_secrets),
         patch.object(host_mod, "read_account", side_effect=read),
@@ -504,122 +503,153 @@ def test_unified_pro_polls_for_project_with_cli_metadata():
     assert len(calls) == 7 and all(body == {"project": "proj-polled"} for _, body, _ in calls[5:])
 
 
-def test_tos_precheck_signal_does_not_end_init_before_onboarding():
-    """GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT on loadCodeAssist is only a signal: init activates
-    the consumer base tier like AGY and lets onboardUser and the smoke turn decide."""
+def test_client_terms_reason_fails_init_with_step_status_reason_and_identity():
+    """GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT ends init without activation, as AGY's "Eligibility
+    check failed" does. The error names the step, HTTP status, Google's reasons and the client
+    identity sent, keeps the email, and never carries a credential."""
     reason = "GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT"
     denial = {
         "ineligibleTiers": [{"tierId": "free-tier", "reasonCode": reason}],
         "allowedTiers": [{"id": "standard-tier", "isDefault": True}],
     }
-    activated = {"done": True, "response": {"cloudaicompanionProject": {"id": "proj-activated"}}}
-    for load in (
-        denial,
-        {**denial, "paidTier": {"id": "g1-pro-tier"}},
-        (403, {"error": {"message": "Terms of service", "details": [{"reason": reason}]}}),
-    ):
-        log = io.StringIO()
-        with redirect_stderr(log):
-            init, calls = run_unified_init(
-                load, onboard=activated, reload={"currentTier": {"id": "free-tier"}}
-            )
-        assert "op=account-read method=oauth precheck=loadCodeAssist" in log.getvalue()
-        assert reason in log.getvalue() and ACCESS not in log.getvalue()
-        assert init["status"] == "completed" and init["project_id"] == "proj-activated"
-        assert init["email"] == "pro@example.test"
-        assert not {"eligibility", "error_code", "upstream_reason", "precheck_signals"} & set(
-            init["_account"]
-        )
-        onboard = [body for url, body, _ in calls if url.endswith(":onboardUser")]
-        assert onboard == [{"tierId": "free-tier", "metadata": {"ideType": "ANTIGRAVITY"}}]
+    terms = (403, {"error": {"message": ACCESS, "details": [{"reason": reason}]}})
+    legacy = {"profile_fields": {}, "token_name": account_mod.TOKEN_NAME}
+    activated = {"done": True, "response": {"cloudaicompanionProject": {"id": "proj-new"}}}
+
+    def check(init, step, status, reasons=(reason,), client="antigravity/cli/1.6.0"):
+        assert init["status"] == "failed", init
+        assert init["error_code"] == "gemini_client_unsupported" and init["upstream_reason"] == reason
+        message = init["error_message"]
+        assert message.startswith(f"{step} 返回 HTTP {status}，reason "), message
+        assert all(r in message for r in reasons) and f"发出的客户端身份 {client}" in message, message
+        assert ACCESS not in message
+        assert init["_account"]["email"] == "pro@example.test"
+        assert init["_account"]["eligibility"] == "client_unsupported"
+
+    # First loadCodeAssist: no onboardUser, for both token file names.
+    for load, status in ((denial, 200), ({**denial, "paidTier": {"id": "g1-pro-tier"}}, 200), (terms, 403)):
+        for fields in ({}, legacy):
+            init, calls = run_unified_init(load, **fields)
+            check(init, "首查 loadCodeAssist", status)
+            assert "（未读到宿主 agy 版本，用默认值）" in init["error_message"]
+            assert len(calls) == 1 and calls[0][0].endswith(":loadCodeAssist")
+    # Every reason Google listed is named, not only the first one.
+    mixed = (403, {"error": {"details": [{"reason": reason}, {"reason": "ACCOUNT_SUSPENDED"}]}})
+    init, calls = run_unified_init(mixed, agy=("1.5.27", "1040000001"), **legacy)
+    check(init, "首查 loadCodeAssist", 403, (reason, "ACCOUNT_SUSPENDED"), "antigravity/cli/1.5.27")
+    assert "默认值" not in init["error_message"] and len(calls) == 1
+    # onboardUser refused: one activation try, then its own step in the error.
+    offered = {"allowedTiers": [{"id": "free-tier"}]}
+    init, calls = run_unified_init(offered, onboard=terms, **legacy)
+    check(init, "onboardUser(tierId=free-tier)", 403)
+    assert [u.rsplit(":", 1)[1] for u, _, _ in calls] == ["loadCodeAssist", "onboardUser"]
+    # The recheck after activation lists the reason: init fails there, named as the recheck.
+    init, calls = run_unified_init(offered, onboard=activated, reload=denial, **legacy)
+    check(init, "复查 loadCodeAssist", 200)
+    assert [u.rsplit(":", 1)[1] for u, _, _ in calls] == ["loadCodeAssist", "onboardUser", "loadCodeAssist"]
+    # An account Google already activated is not refused by an alternative tier's reason.
     init, _ = run_unified_init({
         **denial,
         "currentTier": {"id": "free-tier"},
         "cloudaicompanionProject": "active-project",
     })
     assert init["project_id"] == "active-project"
-    init, _ = run_unified_init({"paidTier": {"id": "g1-pro-tier"}}, onboard={"done": True}, reload=denial)
-    assert init["error_code"] == "gemini_onboarding_project_missing"
-    assert reason in init["error_message"]
 
 
-def test_legacy_file_consumer_token_uses_cli_identity_for_eligibility_only():
-    """AGY 1.6 also writes consumer logins to the legacy file name without `unified`."""
+def test_legacy_file_consumer_token_uses_installed_agy_identity_for_eligibility_only():
+    """AGY 1.6 also writes consumer logins to the legacy file name without `unified`: init
+    checks eligibility and activates with the installed AGY's identity, models stay on hub."""
     init, calls = run_unified_init(
-        {"allowedTiers": [{"id": "free-tier", "isDefault": True}]},
+        {"paidTier": {"id": "g1-pro-tier"}},
         onboard={"done": True, "response": {"cloudaicompanionProject": {"id": "proj-legacy"}}},
-        reload={"currentTier": {"id": "free-tier"}},
+        reload={"paidTier": {"id": "g1-pro-tier"}, "currentTier": {"id": "free-tier"}},
         profile_fields={},
         token_name=account_mod.TOKEN_NAME,
+        agy=("1.5.27", "1040000001"),
     )
-    assert init["status"] == "completed" and init["project_id"] == "proj-legacy"
+    assert init["status"] == "completed" and init["project_id"] == "proj-legacy", init
+    assert init["plan_id"] == "g1-pro-tier"
+    cli = (
+        "User-Agent: antigravity/cli/1.5.27 (aidev_client; os_type=linux; arch=amd64; "
+        "cl=1040000001; auth_method=consumer)"
+    )
+    assert [u.rsplit(":", 1)[1] for u, _, _ in calls[:3]] == ["loadCodeAssist", "onboardUser", "loadCodeAssist"]
     for url, body, ua in calls:
         if url.endswith((":loadCodeAssist", ":onboardUser")):
-            assert ua.startswith("User-Agent: antigravity/cli/") and "auth_method=consumer" in ua
+            assert ua == cli, ua
             assert body["metadata"] == {"ideType": "ANTIGRAVITY"}
         else:
-            assert ua.startswith("User-Agent: antigravity/hub/"), url
+            assert ua == "User-Agent: " + account_mod.build_hub_user_agent("linux"), url
+    assert calls[1][1] == {"tierId": "free-tier", "metadata": {"ideType": "ANTIGRAVITY"}}
 
 
-def test_onboard_result_and_recheck_are_judged_apart():
-    """onboardUser decides activation; a client-terms recheck keeps its project."""
-    reason = "GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT"
-    activated = {"done": True, "response": {"cloudaicompanionProject": {"id": "proj-new"}}}
-    legacy = {"profile_fields": {}, "token_name": account_mod.TOKEN_NAME}
-    for status in (400, 403):
-        terms = (status, {"error": {"message": "Terms of service", "details": [{"reason": reason}]}})
-        init, calls = run_unified_init(terms, onboard=activated, reload=terms, **legacy)
-        assert init["status"] == "completed" and init["project_id"] == "proj-new", init
-        assert [u.rsplit(":", 1)[1] for u, _, _ in calls[:3]] == [
-            "loadCodeAssist", "onboardUser", "loadCodeAssist",
-        ]
-        assert any(u.endswith(":fetchAvailableModels") for u, _, _ in calls)
-    terms = (403, {"error": {"message": "Terms of service", "details": [{"reason": reason}]}})
-    # onboardUser refused outright: its own error, with the step named.
-    init, _ = run_unified_init(terms, onboard=terms, **legacy)
-    assert init["error_code"] == "gemini_client_unsupported"
-    assert "onboardUser(tierId=free-tier)" in init["error_message"]
-    # Done without a project, then the same signal: still missing, not a client error.
-    init, _ = run_unified_init(terms, onboard={"done": True}, reload=terms, **legacy)
-    assert init["error_code"] == "gemini_onboarding_project_missing"
-    # An explicit account reason on the recheck is reported as such.
-    violation = {"ineligibleTiers": [{"tierId": "free-tier", "reasonCode": "TOS_VIOLATION"}]}
-    init, _ = run_unified_init(terms, onboard={"done": True}, reload=violation, **legacy)
-    assert init["error_code"] == "gemini_account_ineligible"
-    # The recheck keeps the plan when it leaves out paidTier.
-    pro = {"id": "g1-pro-tier", "name": "Google AI Pro"}
-    init, _ = run_unified_init(
-        {"paidTier": pro}, onboard=activated, reload={"currentTier": {"id": "free-tier"}}, **legacy
-    )
-    assert init["status"] == "completed" and init["plan_id"] == "g1-pro-tier"
+def test_init_token_refresh_retry_never_activates_twice():
+    """One init read asks onboardUser at most once, a token-refresh retry included."""
+    calls = []
+    models = iter(((401, {"error": {"message": "expired"}}), (200, {"models": {"gemini-3-pro": {}}})))
+
+    def google(proxy, url, header=None, body=None, **kwargs):
+        if url == account_mod.GOOGLE_USERINFO:
+            return 200, {"email": "pro@example.test"}
+        calls.append(url.rsplit(":", 1)[-1])
+        if url.endswith(":loadCodeAssist"):
+            return 200, {"paidTier": {"id": "g1-pro-tier"}}
+        if url.endswith(":onboardUser"):
+            return 200, {"done": True, "response": {"cloudaicompanionProject": {"id": "proj-once"}}}
+        if url.endswith(":fetchAvailableModels"):
+            return next(models)
+        return 200, {"groups": []}
+
+    token = {"auth_method": "consumer", "token": {"access_token": ACCESS, "expiry": "2099-01-01T00:00:00Z"}}
+    with (
+        tempfile.TemporaryDirectory(prefix="gemini-refresh-once-") as tmp,
+        patch.object(account_mod, "get_json", side_effect=google),
+        patch.object(account_mod, "read_token", return_value=token),
+        patch.object(account_mod, "_token_has_refresh", return_value=True),
+        patch.object(account_mod, "_resolve_oauth_clients", return_value={"consumer": ("id", "secret")}),
+        patch.object(account_mod, "_refresh_profile_token_locked", return_value=(token, {}, True)),
+    ):
+        account_mod.probe_oauth(PROXY, tmp, stage="init")
+    assert calls.count("onboardUser") == 1, calls
+    assert calls.count("fetchAvailableModels") == 2, calls
 
 
-def test_client_terms_fallback_is_consumer_init_only():
-    """GCP, tokens without auth_method, explicit account reasons and imports keep the error."""
-    reason = "GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT"
-    terms = (403, {"error": {"message": "Terms of service", "details": [{"reason": reason}]}})
-    listed = {"ineligibleTiers": [{"tierId": "free-tier", "reasonCode": reason}]}
-    gcp = {"auth_method": "gcp", "is_gcp_tos": True, "project_id": "old-proj"}
-    bare = {"auth_method": None, "project_id": "old-proj"}
-    for load, fields in ((terms, gcp), (terms, bare), (listed, bare)):
-        init, calls = run_unified_init(load, profile_fields=fields, token_name=account_mod.TOKEN_NAME)
-        assert init["status"] == "failed" and init["error_code"] == "gemini_client_unsupported", fields
-        assert not any(u.endswith(":onboardUser") for u, _, _ in calls)
-    mixed = (403, {"error": {"details": [{"reason": reason}, {"reason": "ACCOUNT_SUSPENDED"}]}})
-    init, calls = run_unified_init(mixed, profile_fields={}, token_name=account_mod.TOKEN_NAME)
-    assert init["status"] == "failed" and not any(u.endswith(":onboardUser") for u, _, _ in calls)
+def test_gcp_and_tokens_without_auth_method_keep_the_hub_identity():
+    """Only an explicit consumer login sends the AGY CLI identity; GCP, legacy tokens without
+    auth_method and imports keep the dev request shape."""
+    hub = "User-Agent: " + account_mod.build_hub_user_agent("linux")
+    current = {"currentTier": {"id": "standard-tier"}, "cloudaicompanionProject": "old-proj"}
+    for fields in (
+        {"auth_method": "gcp", "is_gcp_tos": True},
+        {"auth_method": "consumer", "is_gcp_tos": True},
+        {"auth_method": None},
+    ):
+        init, calls = run_unified_init(
+            current, profile_fields=fields, token_name=account_mod.TOKEN_NAME, agy=("1.6.0", "1046865824")
+        )
+        assert init["status"] == "completed" and init["project_id"] == "old-proj", (fields, init)
+        load_body = calls[0][1]
+        assert calls[0][2] == hub and load_body["metadata"]["ideName"] == "antigravity", fields
+        assert all(ua == hub for _, _, ua in calls), fields
+
+    seen = []
 
     def google(proxy, url, header=None, body=None, **kwargs):
         if url == account_mod.GOOGLE_USERINFO:
             return 200, {"email": "imported@example.test"}
-        assert url.endswith(":loadCodeAssist"), url
-        return terms
+        seen.append((url, next(h for h in header if h.startswith("User-Agent: ")), body))
+        if url.endswith(":loadCodeAssist"):
+            return 200, current
+        return 200, {"models": {}} if url.endswith(":fetchAvailableModels") else {"groups": []}
 
-    token = {"access_token": ACCESS, "expiry": "2099-01-01T00:00:00Z", "auth_method": "consumer"}
+    token = {"access_token": ACCESS, "expiry": "2099-01-01T00:00:00Z"}
     with patch.object(account_mod, "get_json", side_effect=google):
         for imported in (True, False):
-            res = account_mod.probe_oauth_token(PROXY, {"token": token, **token}, imported=imported)
-            assert res["error_code"] == "gemini_client_unsupported"
+            account_mod.probe_oauth_token(
+                PROXY, {"token": token, "auth_method": "consumer"}, imported=imported
+            )
+    assert seen and all(ua == hub for _, ua, _ in seen)
+    assert seen[0][2]["metadata"]["ideName"] == "antigravity"
 
 
 def test_unified_empty_project_rechecks_before_failing():
@@ -1248,88 +1278,6 @@ def test_periodic_refresh_keeps_inventory_live_and_discards_stale_results():
             assert not host.request("maintenance-status", {})["busy"]
 
 
-def test_periodic_read_keeps_bound_project_and_plan():
-    """A periodic read never re-activates a bound account or rewrites its project and plan."""
-    pro = {"id": "g1-pro-tier", "name": "Google AI Pro"}
-    activated = {"done": True, "response": {"cloudaicompanionProject": {"id": "proj-new"}}}
-    terms = (403, {"error": {"message": "Terms of service", "details": [{"reason": "GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT"}]}})
-    for first, token_fields in (
-        ({"paidTier": pro}, {}),  # incomplete: no project, no currentTier
-        ({"paidTier": pro, "currentTier": {"id": "free-tier"}, "cloudaicompanionProject": "proj-other"}, {}),
-        ({"currentTier": {"id": "free-tier"}}, {}),  # no paidTier, no project
-        (terms, {}),  # the signal an init fallback went past: the bound account stays usable
-        (terms, {"auth_method": "gcp", "is_gcp_tos": True}),  # GCP keeps the error
-    ):
-        calls = []
-
-        def google(proxy, url, header=None, body=None, **kwargs):
-            if url == account_mod.GOOGLE_USERINFO:
-                return 200, {"email": "pro@example.test"}
-            calls.append(url.rsplit(":", 1)[-1])
-            if url.endswith(":loadCodeAssist"):
-                return first if isinstance(first, tuple) else (200, first)
-            if url.endswith(":onboardUser"):
-                return 200, activated
-            if url.endswith(":fetchAvailableModels"):
-                assert body == {"project": "proj-old"}
-                return 200, {"models": {"gemini-3-pro": {}}}
-            if url.endswith(":retrieveUserQuotaSummary"):
-                return 200, {"groups": []}
-            raise AssertionError(url)
-
-        def read(uid, proxy, method, *, profile, **kwargs):
-            def run(cmd, *, input, **_):
-                request = json.loads(input)
-                assert "stage" not in request
-                out = account_mod.probe_oauth(
-                    request["proxy_url"], profile, known_project=request.get("project_id")
-                )
-                return SimpleNamespace(stdout=json.dumps(out).encode())
-
-            with patch.object(host_mod.subprocess, "run", side_effect=run):
-                return real_read(uid, proxy, method, profile=profile, **kwargs)
-
-        real_read = host_mod.read_account
-        with (
-            tempfile.TemporaryDirectory(prefix="gemini-periodic-") as tmp,
-            patch.object(host_mod, "check_root_owned"),
-            patch.object(host_mod, "read_account", side_effect=read),
-            patch.object(account_mod, "get_json", side_effect=google),
-        ):
-            directory = Path(tmp)
-            account = {"state": "ok", "project_id": "proj-old", "plan": "Google AI Pro", "plan_id": "g1-pro-tier"}
-            host = make_host(directory, {ENV_ID: env_record(ENV_ID, 0, account=account)})
-            try:
-                cli = directory / ENV_ID / PROFILE_A / account_mod.TOKEN_DIR
-                cli.mkdir(parents=True)
-                credential = cli / account_mod.TOKEN_NAME
-                credential.write_text(json.dumps({
-                    "auth_method": "consumer",
-                    "project_id": "proj-old",
-                    "token": {"access_token": ACCESS, "expiry": "2099-01-01T00:00:00Z"},
-                    **token_fields,
-                }))
-                credential.chmod(0o600)
-                with (
-                    patch.object(host, "env_uid", return_value=os.geteuid()),
-                    patch.object(host, "_profile_token_state", return_value=(False, False)),
-                ):
-                    for _ in range(2):
-                        host.refresh_account(
-                            host.environments[ENV_ID], PROXY, periodic=True, auto_pull_models=False
-                        )
-                saved = json.loads((directory / "environments.json").read_text())[ENV_ID]["account"]
-            finally:
-                host.close()
-        assert "onboardUser" not in calls, calls
-        assert saved["project_id"] == "proj-old" and saved["plan_id"] == "g1-pro-tier", saved
-        if token_fields:
-            assert saved["state"] == "error" and saved["eligibility"] == "client_unsupported", saved
-            continue
-        assert saved["state"] == "ok" and saved["binding_unconfirmed"] is True, saved
-        assert not {"eligibility", "error_code", "upstream_reason"} & set(saved), saved
-
-
 def test_periodic_model_pull_rechecks_binding_before_token_and_catalog_writes():
     entered, release = threading.Event(), threading.Event()
 
@@ -1368,7 +1316,6 @@ def test_periodic_model_pull_rechecks_binding_before_token_and_catalog_writes():
 if __name__ == "__main__":
     test_periodic_refresh_keeps_inventory_live_and_discards_stale_results()
     test_periodic_model_pull_rechecks_binding_before_token_and_catalog_writes()
-    test_periodic_read_keeps_bound_project_and_plan()
     test_admission_during_environment_save()
     test_admission_during_slow_cleanup()
     test_live_gate_contract_and_attempt_exclusion()
@@ -1378,10 +1325,10 @@ if __name__ == "__main__":
     test_login_flow_gates_then_runs_three_steps_and_releases()
     test_init_validation_required_keeps_credential_and_retry_resumes()
     test_unified_pro_polls_for_project_with_cli_metadata()
-    test_tos_precheck_signal_does_not_end_init_before_onboarding()
-    test_legacy_file_consumer_token_uses_cli_identity_for_eligibility_only()
-    test_onboard_result_and_recheck_are_judged_apart()
-    test_client_terms_fallback_is_consumer_init_only()
+    test_client_terms_reason_fails_init_with_step_status_reason_and_identity()
+    test_legacy_file_consumer_token_uses_installed_agy_identity_for_eligibility_only()
+    test_init_token_refresh_retry_never_activates_twice()
+    test_gcp_and_tokens_without_auth_method_keep_the_hub_identity()
     test_unified_empty_project_rechecks_before_failing()
     test_unified_operation_failure_is_terminal()
     test_seat_unavailable_and_empty_models_fail_without_touching_credential()

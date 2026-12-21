@@ -1812,11 +1812,10 @@ def test_strict_proxy_antigravity_ua_daily_first_and_429_backoff():
     assert len(load_calls) == 2, f"expected at most Daily + Sandbox on 429, got {len(load_calls)}"
     assert load_calls[0][0] == account_mod.CODE_ASSIST_DAILY + "loadCodeAssist"
     assert load_calls[1][0] == account_mod.CODE_ASSIST_SANDBOX + "loadCodeAssist"
-    # A consumer token checks eligibility with the AGY CLI identity, as AGY 1.6 does.
-    expected_win_ua = account_mod.AGY_CONSUMER_USER_AGENT.format(os_type="windows")
+    expected_win_ua = account_mod.build_hub_user_agent("windows")
     assert f"User-Agent: {expected_win_ua}" in load_calls[0][1]
     assert f"User-Agent: {expected_win_ua}" in load_calls[1][1]
-    assert load_calls[0][2] == {"metadata": {"ideType": "ANTIGRAVITY"}}
+    assert load_calls[0][2]["metadata"]["platform"] == "WINDOWS_AMD64"
     assert sleep_mock.called
     assert acc["state"] == "error", f"userinfo=200 + loadCodeAssist=429 must be state=error, got {acc}"
     assert acc["http_status"] == 429
