@@ -33,7 +33,7 @@ use vm2_panel::routes::spec::Method;
 use vm2_panel::routing::RoutingRuntime;
 use vm2_panel::state::PanelState;
 use vm2_review::jev::builtins::JevBuiltins;
-use vm2_review::jev::health::JudgeHealth;
+use vm2_review::jev::client::JevClient;
 use vm2_slot::vm_file::VmStore;
 use vm2_store::Store as Vm2Store;
 
@@ -53,7 +53,8 @@ pub struct CpRoutesState {
     pub cluster: Arc<ClusterManager>,
     pub engine: Arc<SchedulerEngine>,
     pub jev_builtins: Arc<JevBuiltins>,
-    pub jev_health: Arc<JudgeHealth>,
+    /// `Vm2RiskEngine`'s judge client (the one that reviews traffic).
+    pub jev_client: Arc<JevClient>,
     pub resync_wake: Option<Arc<Notify>>,
     pub http_direct: Client,
     pub codex_supervisor: Arc<CodexKernelSupervisor>,

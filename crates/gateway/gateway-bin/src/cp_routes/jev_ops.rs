@@ -3,9 +3,10 @@
 //! - `POST /api/panel/jev-intercept/quota`
 //! - `POST /api/panel/jev-intercept/resume`
 //!
-//! Also provides real `GatewayJevModelLister` and `GatewayJevRuntime` wired into `P5Deps` so
-//! `POST /api/panel/jev-intercept/models`, `PUT /api/panel/jev-intercept`, and
-//! `GET /api/panel/jev-intercept/health` share live `JudgeHealth` state & real HTTP model listing.
+//! Also provides the real `GatewayJevModelLister` wired into `P5Deps`. Key pauses, resume and
+//! health are those of `Vm2RiskEngine`'s judge client (`CpRoutesState::jev_client`), the same
+//! client `P5Deps::jev` (`PUT /api/panel/jev-intercept`, `GET /api/panel/jev-intercept/health`)
+//! uses.
 //!
 //! 1:1 port of:
 //! - `src/lib/admin/panel-routes.mjs:11652-11717`
@@ -28,7 +29,7 @@ use vm2_crag::artifacts::sha256_hex;
 use vm2_panel::acl::PanelRole;
 use vm2_panel::auth::AuthContext;
 use vm2_panel::body::read_json_body_or_empty;
-use vm2_panel::p5::{JevModelLister, JevRuntime, from_js, to_js};
+use vm2_panel::p5::{JevModelLister, from_js, to_js};
 use vm2_panel::response::{json as panel_json, ok as panel_ok};
 use vm2_panel::routes::spec::Method;
 use vm2_panel::state::PanelState;
@@ -36,7 +37,7 @@ use vm2_review::jev::config::{
     JEV_SETTING, JevConfig, decision_url, parse_policy_models, policy_models_url,
     public_jev_config, questions_for, questions_value, read_jev_config, resolved_policy_model,
 };
-use vm2_review::jev::health::{JudgeHealth, JudgeTarget, TargetSnapshot};
+use vm2_review::jev::health::JudgeTarget;
 use vm2_review::jev::http::{LONG_CONTEXT_HEADER, is_typesafe_systemone, read_http_error};
 use vm2_review::jev::verdict::{hits_of, policy_scores};
 use vm2_store::repos::jev_usage::JevUsageEvent;
@@ -158,32 +159,6 @@ fn jev_targets_from_config(cfg: &JevConfig) -> Vec<JudgeTarget> {
         });
     }
     out
-}
-
-/// Real `JevRuntime` adapter wired into `P5Deps` sharing `Arc<JudgeHealth>`.
-pub struct GatewayJevRuntime {
-    health: Arc<JudgeHealth>,
-}
-
-impl GatewayJevRuntime {
-    pub fn new(health: Arc<JudgeHealth>) -> Self {
-        Self { health }
-    }
-}
-
-impl JevRuntime for GatewayJevRuntime {
-    fn configure(&self, config: &JevConfig, api_keys_changed: bool) {
-        let targets = jev_targets_from_config(config);
-        self.health.configure(&targets, api_keys_changed);
-    }
-
-    fn health(&self) -> Vec<TargetSnapshot> {
-        self.health.snapshot()
-    }
-
-    fn usage_storage_errors(&self) -> u64 {
-        0
-    }
 }
 
 /// Real `JevModelLister` adapter for `POST /api/panel/jev-intercept/models`.
@@ -448,8 +423,11 @@ async fn jev_probe(Extension(cp): Extension<Arc<CpRoutesState>>, body: Body) -> 
                         row["http_status"] = json!(st);
                         row["message"] = json!(status_message(st));
                         if matches!(st, 401 | 429 | 529) {
-                            cp.jev_health
-                                .mark_retired(&target, st, CpRoutesState::now_ms());
+                            cp.jev_client.health().mark_retired(
+                                &target,
+                                st,
+                                CpRoutesState::now_ms(),
+                            );
                         }
                         note_probe_event(
                             &cp,
@@ -534,7 +512,8 @@ async fn jev_probe(Extension(cp): Extension<Arc<CpRoutesState>>, body: Body) -> 
                 if !resp.status().is_success() {
                     if matches!(st, 401 | 429 | 529) {
                         cp_ref
-                            .jev_health
+                            .jev_client
+                            .health()
                             .mark_retired(&tgt, st, CpRoutesState::now_ms());
                     }
                     let outcome = read_http_error(resp, deadline).await;
@@ -624,7 +603,7 @@ async fn jev_probe(Extension(cp): Extension<Arc<CpRoutesState>>, body: Body) -> 
         }
         let unsafe_verdict = eval_sample(unsafe_body.as_ref());
         let available = safe_verdict.is_some() && unsafe_verdict.is_some();
-        cp.jev_health.clear_retired(&target);
+        cp.jev_client.health().clear_retired(&target);
         row["available"] = json!(available);
         row["http_status"] = json!(200);
         row["safe_score"] = safe_verdict.map(|(s, _)| json!(s)).unwrap_or(Value::Null);
@@ -901,10 +880,9 @@ async fn jev_resume(
     let normalized_js = read_jev_config(&cp.jev_builtins, stored_raw.as_ref());
     let cfg = JevConfig::from_normalized(&normalized_js);
     let targets = jev_targets_from_config(&cfg);
-    cp.jev_health.configure(&targets, false);
 
-    // Clear retired state in-memory + invalidate Redis pause keys if any.
-    let resumed = cp.jev_health.resume_by_fingerprint(&fingerprint);
+    // Clear the pauses of the judge client that reviews traffic + invalidate Redis pause keys.
+    let resumed = cp.jev_client.resume(&cfg, &fingerprint);
     let mut cleared_prefixes = vec!["jev_paused".to_owned()];
     for t in &targets {
         let fp = t.fingerprint();
@@ -936,7 +914,7 @@ async fn jev_resume(
             "key_fingerprint": fp,
             "masked_key": mask_jev_key(&t.api_key),
             "label": t.label(),
-            "status": if cp.jev_health.is_retired(t) { "paused" } else { "normal" },
+            "status": if cp.jev_client.health().is_retired(t) { "paused" } else { "normal" },
             "last_http_status": Value::Null,
         }));
     }
@@ -992,7 +970,7 @@ mod tests {
     use axum::http::{Method as HttpMethod, Request};
     use http_body_util::BodyExt as _;
     use tower::ServiceExt as _;
-    use vm2_panel::p5::{NoModelLister, NoScopeVms, P5Deps};
+    use vm2_panel::p5::{JevRuntime, NoModelLister, NoScopeVms, P5Deps};
     use vm2_panel::store::{PgSessions, PgSettings, PgUsers};
     use vm2_panel::{Env as PanelEnv, PanelConfig, PanelStateBuilder};
 
@@ -1051,10 +1029,16 @@ mod tests {
             vm2_store::secure::SecretBox::new(None),
         );
 
-        let health = Arc::new(JudgeHealth::new());
-        let jev_runtime: Arc<dyn JevRuntime> =
-            Arc::new(GatewayJevRuntime::new(Arc::clone(&health)));
         let builtins = Arc::new(vm2_review::jev::builtins::JevBuiltins::fallback_graceful());
+        let client = Arc::new(vm2_review::jev::client::JevClient::new(
+            Arc::clone(&builtins),
+            Arc::new(vm2_review::jev::http::ReqwestTransport::new().unwrap()),
+            Arc::new(vm2_review::jev::usage::NoUsageSink),
+            vm2_review::jev::alert::FailureWatch::new(),
+            Arc::new(vm2_review::jev::client::SystemClock),
+            vm2_review::jev::client::ClientOptions::default(),
+        ));
+        let jev_runtime: Arc<dyn JevRuntime> = client.clone();
         let risk_store = gateway_store::vm2_risk_repo::Vm2RiskStore::new(
             gateway_store::StoreDatabase::Postgres(pool.clone()),
             Arc::new(gateway_store::GatewayCache::new(
@@ -1155,7 +1139,9 @@ mod tests {
             url: "https://judge-2.example/v1/systemone".into(),
             api_key: key_429.into(),
         };
-        health.mark_retired(&retired_target, 429, CpRoutesState::now_ms());
+        client
+            .health()
+            .mark_retired(&retired_target, 429, CpRoutesState::now_ms());
 
         let ev_ok = JevUsageEvent {
             id: Uuid::new_v4().to_string(),

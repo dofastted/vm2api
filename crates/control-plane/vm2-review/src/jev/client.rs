@@ -1,21 +1,20 @@
 //! The judge client: jev-intercept.mjs:1357 `classifyJev` with its targets and key rotation
 //! (:1280-1314 `jevKeyId`, `splitKeyLine`, `jevTargets`, `rearmJevKeys`, `keyCursor` /
-//! `shadowKeyCursor`), retirement on 401/429/529 until the keys change (no automatic recovery),
+//! `shadowKeyCursor`), pauses on 401 (until resumed) and 429/529 (timed cooldown, Node 2.0.205),
 //! host-level errors (`skipUrl`, key kept), the unavailable verdict, usage records per attempt
 //! (jev-usage.mjs) and the failure watch (jev-failure-alert.mjs).
 //!
 //! Built on [`super::cache`] (single flight + pass/block TTLs, DIFFERENCES D2) and
-//! [`super::health`] (per-key statistics, D3). The retired-key set is Node's: process-wide, shared
-//! by both lanes, written only by the authoritative lane, kept across config changes, and cleared
-//! for the configured targets only by a save that touches `api_keys` / `api_key`
-//! ([`JevClient::configure`] with `api_keys_changed`).
+//! [`super::health`] (per-key statistics and the paused-key map, D3). The paused-key map is Node's:
+//! process-wide, shared by both lanes, written only by the authoritative lane, kept across config
+//! changes; a 429/529 cooldown ends by itself, and any pause is cleared by a success, by
+//! [`JevClient::resume`] (panel resume), or for the configured targets by a save that touches
+//! `api_keys` / `api_key` ([`JevClient::configure`] with `api_keys_changed`).
 
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use parking_lot::Mutex;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 use vm2_jscompat::json::{self, Object, Value};
@@ -283,7 +282,6 @@ pub struct ClientOptions {
 }
 
 struct State {
-    retired: Mutex<HashSet<JsString>>,
     key_cursor: AtomicU64,
     shadow_cursor: AtomicU64,
     health: JudgeHealth,
@@ -342,7 +340,6 @@ impl JevClient {
             builtins,
             caches: LaneCaches::new(opts.cache),
             state: Arc::new(State {
-                retired: Mutex::new(HashSet::new()),
                 key_cursor: AtomicU64::new(0),
                 shadow_cursor: AtomicU64::new(0),
                 health: JudgeHealth::new(),
@@ -371,34 +368,30 @@ impl JevClient {
     }
 
     /// Install a (normalized) config: health targets follow it; when the save touched
-    /// `api_keys` / `api_key` the configured targets are re-armed (`rearmJevKeys`). Retired ids
-    /// of targets no longer configured stay retired, as in Node.
+    /// `api_keys` / `api_key` the configured targets are re-armed (`rearmJevKeys`). Pauses of
+    /// targets no longer configured are kept, as in Node.
     pub fn configure(&self, config: &JevConfig, api_keys_changed: bool) {
-        let targets = jev_targets(&config.api_keys, &config.base_url);
-        let mut retired = self.state.retired.lock();
-        if api_keys_changed {
-            for t in &targets {
-                retired.remove(&t.id());
-            }
-        }
-        let health: Vec<JudgeTarget> = targets.iter().map(Target::health_target).collect();
+        let health: Vec<JudgeTarget> = jev_targets(&config.api_keys, &config.base_url)
+            .iter()
+            .map(Target::health_target)
+            .collect();
         self.state.health.configure(&health, api_keys_changed);
-        let now = self.state.clock.now_ms();
-        for t in &targets {
-            if retired.contains(&t.id()) {
-                self.state.health.mark_retired(&t.health_target(), 0, now);
-            }
-        }
     }
 
-    /// Whether `target` is retired.
+    /// `resumeJevKeys(config, fingerprint)`: clear the pauses of `config`'s targets (all, or those
+    /// whose key fingerprint is `fingerprint`); returns the fingerprints that were paused.
+    pub fn resume(&self, config: &JevConfig, fingerprint: &str) -> Vec<String> {
+        self.configure(config, false);
+        self.state
+            .health
+            .resume_by_fingerprint_at(fingerprint, self.state.clock.now_ms())
+    }
+
+    /// Whether `target` is paused (401) or cooling down (429/529) now.
     pub fn is_retired(&self, target: &Target) -> bool {
-        self.state.retired.lock().contains(&target.id())
-    }
-
-    /// Every retired target id (`url\0key`), unordered (Node's `retiredJevKeys`).
-    pub fn retired_ids(&self) -> Vec<JsString> {
-        self.state.retired.lock().iter().cloned().collect()
+        self.state
+            .health
+            .is_retired_at(&target.health_target(), self.state.clock.now_ms())
     }
 
     /// `(keyCursor, shadowKeyCursor)`.
@@ -751,19 +744,14 @@ impl JevClient {
             };
         }
         let all = jev_targets(&config.api_keys, &config.base_url);
-        let targets: Vec<Target> = {
-            let retired = self.state.retired.lock();
-            all.iter()
-                .filter(|t| !retired.contains(&t.id()))
-                .cloned()
-                .collect()
-        };
+        let now_ms = self.state.clock.now_ms();
+        let targets: Vec<Target> = all
+            .iter()
+            .filter(|t| !self.state.health.is_retired_at(&t.health_target(), now_ms))
+            .cloned()
+            .collect();
         if targets.is_empty() {
-            let detail = if all.iter().any(|t| !t.api_key.is_empty()) {
-                w("密钥失效")
-            } else {
-                Vec::new()
-            };
+            let detail = paused_detail(&self.state, &all);
             // A replay still wins over "no keys" (Node checks the cache first).
             if let Some(Shared::Decided(v)) = cache.lookup(&key, Instant::now(), dedup) {
                 return replay(v);
@@ -990,11 +978,7 @@ async fn run(state: Arc<State>, plan: Plan) -> Shared {
                         }
                         super::http::JudgeReply::Status { status, .. } => {
                             health = Some(Err(ErrorClass::Http(status)));
-                            if matches!(status, 401 | 429 | 529) {
-                                if !target.api_key.is_empty() && !plan.observation_only {
-                                    state.retired.lock().insert(target.id());
-                                }
-                            } else {
+                            if !ErrorClass::Http(status).retires() {
                                 skip_url.push(target.url.clone());
                                 if http.is_empty() {
                                     http = match status {
@@ -1047,15 +1031,21 @@ async fn run(state: Arc<State>, plan: Plan) -> Shared {
             usage.outcome = "aborted";
         }
         pending.finish();
+        // Pauses are written here (401 / 429 / 529 on the authoritative lane) and cleared by a
+        // success, on the client's clock.
+        let now_ms = state.clock.now_ms();
         match health {
-            Some(Ok(())) => state
-                .health
-                .record_success(&health_target, started.elapsed()),
-            Some(Err(class)) => state.health.record_failure(
+            Some(Ok(())) => {
+                state
+                    .health
+                    .record_success_at(&health_target, started.elapsed(), now_ms)
+            }
+            Some(Err(class)) => state.health.record_failure_at(
                 &health_target,
                 class,
                 started.elapsed(),
                 plan.observation_only,
+                now_ms,
             ),
             None => {}
         }
@@ -1068,8 +1058,27 @@ async fn run(state: Arc<State>, plan: Plan) -> Shared {
     } else if !http.is_empty() {
         http
     } else {
-        w("密钥失效")
+        paused_detail(&state, &plan.targets)
     })
+}
+
+/// `pausedUnavailableDetail(all, now)`: why every key-bearing target is unusable.
+fn paused_detail(state: &State, all: &[Target]) -> JsString {
+    if !all.iter().any(|t| !t.api_key.is_empty()) {
+        return Vec::new();
+    }
+    let now_ms = state.clock.now_ms();
+    let statuses: Vec<u16> = all
+        .iter()
+        .filter_map(|t| state.health.retired_status_at(&t.health_target(), now_ms))
+        .collect();
+    if statuses.iter().any(|s| *s != 401) {
+        w("上游限流，冷却中")
+    } else if !statuses.is_empty() {
+        w("密钥失效")
+    } else {
+        w("服务暂不可用")
+    }
 }
 
 /// One attempt's usage row, recorded exactly once (see [`run`]).

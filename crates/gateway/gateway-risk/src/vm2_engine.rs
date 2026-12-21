@@ -928,6 +928,12 @@ impl Vm2RiskEngine {
         &self.gate
     }
 
+    /// The judge client that reviews traffic; the panel's JEV key state (pauses, resume, health)
+    /// is this client's.
+    pub fn jev_client(&self) -> &Arc<JevClient> {
+        &self.client
+    }
+
     pub fn distill_factory(&self) -> &DistillRules {
         &self.distill_factory
     }
