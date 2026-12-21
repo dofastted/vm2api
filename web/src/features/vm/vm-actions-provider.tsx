@@ -470,6 +470,9 @@ export function VmActionsProvider({
                 environmentId={liveGeminiTarget.id}
                 initialTab={geminiTarget.tab}
                 initialReauthOpen={Boolean(geminiTarget.reauthOpen)}
+                onDisable={(trigger) =>
+                  actions.disableGemini?.(liveGeminiTarget, trigger)
+                }
               />
             </Suspense>
           </DialogContent>

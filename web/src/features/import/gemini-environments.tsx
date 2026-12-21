@@ -2063,10 +2063,12 @@ export function GeminiEnvironments({
   environmentId,
   initialTab,
   initialReauthOpen = false,
+  onDisable,
 }: {
   environmentId?: string
   initialTab?: 'account' | 'proxy' | 'test'
   initialReauthOpen?: boolean
+  onDisable?: (trigger: HTMLElement) => void
 }) {
   const isImport = !environmentId
   const client = useQueryClient()
@@ -2285,7 +2287,6 @@ export function GeminiEnvironments({
         | 'create'
         | 'authorize_rt'
         | 'download_json'
-        | 'disable'
         | 'enable'
         | 'delete'
         | 'refresh'
@@ -2441,8 +2442,6 @@ export function GeminiEnvironments({
         )
         return
       }
-      if (action.type === 'disable')
-        await api(`${resource}/disable`, { method: 'POST' })
       if (action.type === 'enable' && action.id) {
         const payload = await enableGeminiEnvironment(action.id)
         const updated = unwrapGeminiEnvironment(payload)
@@ -2765,17 +2764,17 @@ export function GeminiEnvironments({
               启用
             </Button>
           ) : null}
-          <Button
-            type='button'
-            size='sm'
-            variant='outline'
-            disabled={busy || environment.auth_state === 'disabled'}
-            onClick={() =>
-              operation.mutate({ type: 'disable', id: environment.id })
-            }
-          >
-            停用
-          </Button>
+          {onDisable ? (
+            <Button
+              type='button'
+              size='sm'
+              variant='outline'
+              disabled={busy || environment.auth_state === 'disabled'}
+              onClick={(event) => onDisable(event.currentTarget)}
+            >
+              停用
+            </Button>
+          ) : null}
           <Button
             type='button'
             size='sm'
