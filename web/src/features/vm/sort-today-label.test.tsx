@@ -7,7 +7,7 @@ import {
   environmentManager,
   type useMutation as UseMutationFn,
 } from '@tanstack/react-query'
-import { renderToStaticMarkup } from 'react-dom/server'
+import { renderToReadableStream, renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError, api } from '@/lib/api'
 import { useCreateExit } from './create-exit-field'
@@ -621,7 +621,7 @@ describe('VM today sort wording and query convergence', () => {
     ).toContain('桌面')
   })
 
-  it('gates hidden account and desktop tab queries by active tab while keeping unified desktop queryKey', () => {
+  it('gates hidden account and desktop tab queries by active tab while keeping unified desktop queryKey', async () => {
     const client = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     })
@@ -651,20 +651,19 @@ describe('VM today sort wording and query convergence', () => {
         <VmDetailBody id='vm-01' tab='overview' onTabChange={() => {}} />
       </QueryClientProvider>
     )
-    expect(findQuery(['panel', 'vm', 'vm-01', 'official-cc'])?.enabled).toBe(
-      false
-    )
-    expect(findQuery(['panel', 'model-policy', 'anthropic'])?.enabled).toBe(
-      false
-    )
+    // 账号面板首次打开前尚未挂载，连禁用的订阅也不创建。
+    expect(findQuery(['panel', 'vm', 'vm-01', 'official-cc'])).toBeUndefined()
+    expect(findQuery(['panel', 'model-policy', 'anthropic'])).toBeUndefined()
     expect(findQuery(['panel', 'vm', 'vm-01', 'desktop'])?.enabled).toBe(false)
 
     recordedQueries.length = 0
-    renderToStaticMarkup(
+    const account = await renderToReadableStream(
       <QueryClientProvider client={client}>
         <VmDetailBody id='vm-01' tab='account' onTabChange={() => {}} />
       </QueryClientProvider>
     )
+    await account.allReady
+    await account.cancel()
     expect(findQuery(['panel', 'vm', 'vm-01', 'official-cc'])?.enabled).toBe(
       true
     )
@@ -680,9 +679,7 @@ describe('VM today sort wording and query convergence', () => {
       </QueryClientProvider>
     )
     expect(findQuery(['panel', 'vm', 'vm-01', 'desktop'])?.enabled).toBe(true)
-    expect(findQuery(['panel', 'vm', 'vm-01', 'official-cc'])?.enabled).toBe(
-      false
-    )
+    expect(findQuery(['panel', 'vm', 'vm-01', 'official-cc'])).toBeUndefined()
   })
 
   it('gates /api/panel/proxies in useCreateExit to admin users only', () => {

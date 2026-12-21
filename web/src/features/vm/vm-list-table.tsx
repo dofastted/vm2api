@@ -2257,7 +2257,8 @@ export function VmTable({
   const actions = useVmActions()
   const now = useNow()
   const [sort, setSort] = useState(() =>
-    initialSort && Object.hasOwn(SORT_VALUE, initialSort.key)
+    initialSort &&
+    Object.prototype.hasOwnProperty.call(SORT_VALUE, initialSort.key)
       ? { key: initialSort.key as SortKey, dir: initialSort.dir }
       : undefined
   )
