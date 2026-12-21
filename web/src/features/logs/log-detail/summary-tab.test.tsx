@@ -431,6 +431,51 @@ describe('SummaryTab structured error diagnostics (#1845)', () => {
     expect(summaryHtml).toContain('safety_buffering=缺失')
     expect(summaryHtml).toContain('top_p=0.98')
     expect(summaryHtml).not.toContain('错误信息')
+    // Without a live slot reading (non-Codex / unreadable), the signal line stays hidden.
+    expect(summaryHtml).not.toContain('codex-degradation-signal')
+
+    const withSignalHtml = renderToStaticMarkup(
+      <TooltipProvider>
+        <SummaryTab
+          row={degradedRow}
+          scrollToRedirect={false}
+          codexSignal={{
+            vmId: 'vm-11',
+            count: 2,
+            threshold: 3,
+            restricted: false,
+          }}
+        />
+      </TooltipProvider>
+    )
+    expect(withSignalHtml).toContain('data-slot="codex-degradation-signal"')
+    expect(withSignalHtml).toContain('该账号当前降智信号 2/3')
+    expect(withSignalHtml).toContain('不是这条日志写入时的计数')
+    expect(withSignalHtml).toContain('查看槽位')
+    expect(withSignalHtml).not.toContain('已受限')
+    // Review item 2: main label is Chinese 「降级」, English only in title.
+    expect(withSignalHtml).not.toContain('命中降级')
+    expect(withSignalHtml).toMatch(/title="degraded[^"]*"[^>]*>降级</)
+
+    // Suggestion A: restricted slots append 「· 已受限」 after the signal line.
+    const restrictedSignalHtml = renderToStaticMarkup(
+      <TooltipProvider>
+        <SummaryTab
+          row={degradedRow}
+          scrollToRedirect={false}
+          codexSignal={{
+            vmId: 'vm-11',
+            count: 3,
+            threshold: 3,
+            restricted: true,
+          }}
+        />
+      </TooltipProvider>
+    )
+    expect(restrictedSignalHtml).toContain(
+      'data-slot="codex-degradation-restricted"'
+    )
+    expect(restrictedSignalHtml).toContain('· 已受限')
 
     const cellHtml = renderToStaticMarkup(
       <TooltipProvider>
@@ -442,5 +487,9 @@ describe('SummaryTab structured error diagnostics (#1845)', () => {
     )
     expect(cellHtml).toContain('data-codex-degraded="true"')
     expect(cellHtml).toContain('降级')
+    // Suggestion C: amber-800 text on amber-500/15 for contrast at 10px.
+    expect(cellHtml).toMatch(
+      /class="[^"]*text-amber-800[^"]*" data-codex-degraded="true"|data-codex-degraded="true"[^>]*text-amber-800/
+    )
   })
 })
