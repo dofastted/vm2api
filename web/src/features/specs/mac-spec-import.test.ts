@@ -1,0 +1,282 @@
+import { describe, expect, it } from 'vitest'
+import {
+  MAC_FIELDS,
+  parseMacSpecImport,
+  specDraftErrors,
+  specPayload,
+  specPreviewRows,
+} from './custom-spec-model'
+
+// 全部为合成数据：机型参数取公开规格的形状，序列号 / UUID / MAC 为明显的占位假值。
+const FORM_SHAPE = {
+  name: '合成 Air M2',
+  os: 'macos',
+  hardware: {
+    model_identifier: 'Mac14,2',
+    model_name: 'MacBook Air',
+    arch: 'arm64',
+    chip_brand: 'Apple M2',
+    cores_total: 8,
+    cores_perf: 4,
+    cores_eff: 4,
+    threads: 8,
+    ram_gb: 16,
+    ssd_model: 'APPLE SSD AP0512Z',
+    macos_version: '15.7.3',
+    macos_build: '24G419',
+    serial_number: 'SYNTHETIC-SERIAL',
+    hardware_uuid: '00000000-0000-4000-8000-000000000000',
+  },
+  preset: {
+    theme: 'light',
+    locale: 'en_US.UTF-8',
+    timezone: 'America/Los_Angeles',
+  },
+  mac_oui: '3c:22:fb',
+}
+
+// kin-computer --spec-file 形状（后端 spec_kin_file 的输出 / spec_input_from_kin 的输入）。
+const KIN_SHAPE = {
+  model_identifier: 'Mac15,3',
+  arch: 'arm64',
+  model_name: 'MacBook Pro',
+  marketing_name: 'MacBook Pro (14-inch, M3, Nov 2023)',
+  chip_brand: 'Apple M3',
+  cores: { total: 8, perf: 4, eff: 4 },
+  threads: 8,
+  ram_gb: 24,
+  ssd_model: 'APPLE SSD AP1024Z',
+  board_id: 'J504AP',
+  min_macos: '14.1',
+  macos_product_version: '14.8.4',
+  macos_build_version: '23J319',
+  locale: 'ja_JP.UTF-8',
+  timezone: 'Asia/Tokyo',
+  mac_oui: '3c-22-fb',
+  en0_mac: '3c:22:fb:00:00:01',
+  provisioning_udid: 'SYNTHETIC-UDID',
+}
+
+function imported(doc: unknown, name = '') {
+  const res = parseMacSpecImport(JSON.stringify(doc), name)
+  if (!res.ok) throw new Error(res.error)
+  return res
+}
+
+describe('规格：导入用户自带的 macOS 特征值（正向）', () => {
+  it('本页保存格式 → 草稿通过表单校验，载荷按白名单写入', () => {
+    const { draft, ignored } = imported(FORM_SHAPE)
+    expect(draft.os).toBe('macos')
+    expect(draft.name).toBe('合成 Air M2')
+    expect(specDraftErrors(draft)).toEqual({})
+    const payload = specPayload(draft)
+    expect(payload).toEqual({
+      name: '合成 Air M2',
+      os: 'macos',
+      hardware: {
+        model_identifier: 'Mac14,2',
+        model_name: 'MacBook Air',
+        arch: 'arm64',
+        chip_brand: 'Apple M2',
+        cores_total: 8,
+        cores_perf: 4,
+        cores_eff: 4,
+        threads: 8,
+        ram_gb: 16,
+        ssd_model: 'APPLE SSD AP0512Z',
+        macos_version: '15.7.3',
+        macos_build: '24G419',
+      },
+      preset: {
+        theme: 'light',
+        locale: 'en_US.UTF-8',
+        timezone: 'America/Los_Angeles',
+      },
+      mac_oui: '3c:22:fb',
+    })
+    // 个人设备标识不进草稿、不进载荷，并告知被忽略。
+    const text = JSON.stringify(payload)
+    expect(text).not.toContain('SYNTHETIC-SERIAL')
+    expect(text).not.toContain('00000000-0000-4000-8000-000000000000')
+    expect(ignored).toEqual([
+      'hardware.hardware_uuid',
+      'hardware.serial_number',
+    ])
+  })
+
+  it('kin-computer --spec-file 格式 → 按后端同口径映射 cores / 版本字段', () => {
+    const { draft, ignored } = imported(KIN_SHAPE, '合成 Pro M3')
+    expect(draft.name).toBe('合成 Pro M3')
+    expect(draft.hardware).toMatchObject({
+      model_identifier: 'Mac15,3',
+      cores_total: '8',
+      cores_perf: '4',
+      cores_eff: '4',
+      ram_gb: '24',
+      macos_version: '14.8.4',
+      macos_build: '23J319',
+      board_id: 'J504AP',
+      min_macos: '14.1',
+    })
+    expect(draft.locale).toBe('ja_JP.UTF-8')
+    expect(draft.timezone).toBe('Asia/Tokyo')
+    expect(draft.macOui).toBe('3c-22-fb')
+    expect(specDraftErrors(draft)).toEqual({})
+    const payload = specPayload(draft)
+    expect(payload.hardware.cores_total).toBe(8)
+    expect(payload.hardware.ram_gb).toBe(24)
+    expect(payload.hardware.min_macos).toBe('14.1')
+    expect(payload.preset).toEqual({
+      locale: 'ja_JP.UTF-8',
+      timezone: 'Asia/Tokyo',
+    })
+    expect(JSON.stringify(payload)).not.toMatch(
+      /SYNTHETIC-UDID|3c:22:fb:00:00:01/
+    )
+    expect(ignored).toEqual(['en0_mac', 'provisioning_udid'])
+  })
+
+  it('表单支持的 macOS 字段全部原样导入，一个不丢（含 min_macos / board_id / boot_rom_version）', () => {
+    const full: Record<string, string> = {
+      model_identifier: 'Mac14,2',
+      model_name: 'MacBook Air',
+      marketing_name: 'MacBook Air (M2, 2022)',
+      arch: 'arm64',
+      chip_brand: 'Apple M2',
+      cores_total: '8',
+      cores_perf: '4',
+      cores_eff: '4',
+      threads: '8',
+      ram_gb: '16',
+      ssd_model: 'APPLE SSD AP0512Z',
+      macos_version: '15.7.3',
+      macos_build: '24G419',
+      min_macos: '12.4',
+      board_id: 'J413AP',
+      boot_rom_version: 'SYNTHETIC-ROM-1.0',
+    }
+    expect(Object.keys(full).sort()).toEqual(
+      MAC_FIELDS.map((f) => f.key).sort()
+    )
+    for (const doc of [{ hardware: full }, full]) {
+      const { draft, ignored } = imported(doc)
+      expect(draft.hardware).toEqual(full)
+      expect(ignored).toEqual([])
+      expect(specDraftErrors({ ...draft, name: '合成' })).toEqual({})
+    }
+  })
+
+  it('表单字段名优先于 kin 别名；类型不对的字段不静默丢弃而是列出', () => {
+    const { draft, ignored } = imported({
+      model_identifier: 'Mac14,2',
+      chip_brand: 'Apple M2',
+      macos_version: '15.7.3',
+      macos_product_version: '14.8.4',
+      ram_gb: [16],
+      cores: { total: 8, perf: 4, eff: 4, extra: 1 },
+      theme: 'blue',
+    })
+    expect(draft.hardware.macos_version).toBe('15.7.3')
+    expect(draft.hardware.cores_total).toBe('8')
+    expect('ram_gb' in draft.hardware).toBe(false)
+    expect(draft.theme).toBe('')
+    expect(ignored).toEqual([
+      'cores.extra',
+      'ram_gb（值应为文字或数字）',
+      'theme（只支持 light / dark）',
+    ])
+  })
+
+  it('本页格式里 hardware 之外的未知字段也列出', () => {
+    const { ignored } = imported({
+      ...FORM_SHAPE,
+      hardware: { model_identifier: 'Mac14,2', chip_brand: 'Apple M2' },
+      preset: { theme: 'dark', font: 'x' },
+      shared: true,
+    })
+    expect(ignored).toEqual(['preset.font', 'shared'])
+  })
+
+  it('导入值写进「写入预览」（identity.json / slot-hardware-manifest.json）', () => {
+    const rows = specPreviewRows(imported(FORM_SHAPE).draft)
+    const get = (key: string) => rows.find((r) => r.key === key)?.value
+    expect(get('target_guest_os')).toBe('macos')
+    expect(get('model_identifier')).toBe('Mac14,2')
+    expect(get('cpu_model')).toBe('Apple M2')
+    expect(get('macos')).toBe('15.7.3')
+    expect(get('theme')).toBe('light')
+  })
+
+  it('接受 darwin 别名与 UTF-8 BOM', () => {
+    const res = parseMacSpecImport(
+      '\uFEFF' + JSON.stringify({ ...FORM_SHAPE, os: 'darwin' })
+    )
+    expect(res.ok).toBe(true)
+  })
+})
+
+describe('规格：导入 macOS 特征值（校验失败）', () => {
+  it('空内容 / 非 JSON / 非对象 / 超长直接拒收，不回显原文', () => {
+    const secretish = '{"model_identifier": "Mac14,2", oops SYNTHETIC-TOKEN'
+    const cases = ['', secretish, '[1,2]', '"text"', 'x'.repeat(64 * 1024 + 1)]
+    for (const c of cases) {
+      const res = parseMacSpecImport(c)
+      expect(res.ok).toBe(false)
+      if (!res.ok) expect(res.error).not.toContain('SYNTHETIC-TOKEN')
+    }
+  })
+
+  it('非 macOS 特征值拒收（PC 规格仍走手动填写）', () => {
+    const res = parseMacSpecImport(
+      JSON.stringify({
+        os: 'linux',
+        hardware: { manufacturer: 'Synthetic Inc.' },
+      })
+    )
+    expect(res.ok).toBe(false)
+  })
+
+  it('没有任何 macOS 硬件字段时拒收', () => {
+    expect(
+      parseMacSpecImport(JSON.stringify({ name: 'x', ram_gb: 8 })).ok
+    ).toBe(false)
+  })
+
+  it('格式可读但数值不合规：导入成功，由原有表单校验拦下（与后端同口径）', () => {
+    const bad = (patch: Record<string, unknown>) =>
+      specDraftErrors(
+        imported({
+          ...FORM_SHAPE,
+          hardware: { ...FORM_SHAPE.hardware, ...patch },
+        }).draft
+      )
+    expect(bad({ cores_perf: 6 })['hardware.cores_perf']).toBe(
+      '性能核 + 能效核应等于总核数'
+    )
+    expect(bad({ chip_brand: 'Intel Core i7' })['hardware.chip_brand']).toMatch(
+      /Apple M/
+    )
+    expect(
+      bad({ macos_version: '15.1', macos_build: '' })['hardware.macos_build']
+    ).toMatch(/必须填写 Build/)
+    expect(
+      bad({ model_identifier: 'MacBook' })['hardware.model_identifier']
+    ).toBe('型号标识应形如 Mac14,2')
+    expect(
+      specDraftErrors({ ...imported(FORM_SHAPE).draft, macOui: '01:00:5e' })
+        .mac_oui
+    ).toMatch(/组播位/)
+    expect(bad({ min_macos: 'twelve' })['hardware.min_macos']).toBe(
+      '最低 macOS 版本应形如 12.4'
+    )
+    // 语言 / 时区原样带入，由表单指出不合规，不静默丢弃。
+    const presetBad = specDraftErrors(
+      imported({
+        ...FORM_SHAPE,
+        preset: { locale: 'xx_XX', timezone: 'not a zone' },
+      }).draft
+    )
+    expect(presetBad['preset.locale']).toBe('不支持的语言')
+    expect(presetBad['preset.timezone']).toMatch(/IANA/)
+  })
+})

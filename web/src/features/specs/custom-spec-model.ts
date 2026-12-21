@@ -116,6 +116,12 @@ export const MAC_FIELDS: SpecField[] = [
     kind: 'text',
     placeholder: '24G419',
   },
+  {
+    key: 'min_macos',
+    label: '最低 macOS',
+    kind: 'text',
+    placeholder: '12.4',
+  },
   { key: 'board_id', label: 'Board ID', kind: 'text', placeholder: 'J413AP' },
   { key: 'boot_rom_version', label: 'Boot ROM', kind: 'text' },
 ]
@@ -217,6 +223,8 @@ const MODEL_ID_RE = /^[A-Za-z]+[0-9]+,[0-9]+$/
 const OUI_RE = /^[0-9a-f]{2}([:-]?)[0-9a-f]{2}\1[0-9a-f]{2}$/i
 const MACOS_VERSION_RE = /^[0-9]{2}\.[0-9]{1,2}(\.[0-9]{1,2})?$/
 const MACOS_BUILD_RE = /^[0-9]{2}[A-Z][0-9]{1,4}[a-z]?$/
+/** 后端 `MIN_MACOS`：最低 macOS 版本形如 12 / 12.4 / 12.4.1。 */
+const MIN_MACOS_RE = /^[0-9]{2}(?:\.[0-9]{1,2}){0,2}$/
 const MAC_SSD_RE = /AP(0256|0512|1024|2048|4096)/
 /** kin-computer `_X64_PART_RE`：Intel Core iN-xxxx 或 Xeon W-xxxx 型号。 */
 const X64_PART_RE = /(?:i\d|W)-\w+/
@@ -308,6 +316,9 @@ export function specDraftErrors(d: SpecDraft): Record<string, string> {
     const ver = (hw.macos_version ?? '').trim()
     if (ver && !MACOS_VERSION_RE.test(ver))
       e['hardware.macos_version'] = 'macOS 版本应形如 15.7.3'
+    const minMacos = (hw.min_macos ?? '').trim()
+    if (minMacos && !MIN_MACOS_RE.test(minMacos))
+      e['hardware.min_macos'] = '最低 macOS 版本应形如 12.4'
     const build = (hw.macos_build ?? '').trim()
     if (build && !ver)
       e['hardware.macos_build'] = '填写 Build 时也要填 macOS 版本'
@@ -397,6 +408,158 @@ export function draftFromSpec(spec: {
     locale: spec.preset?.locale ?? '',
     timezone: spec.preset?.timezone ?? '',
     macOui: spec.mac_oui ?? '',
+  }
+}
+
+/** 导入 macOS 特征值的文本上限（单份规格，远小于数据库的 2 MiB）。 */
+export const MAC_SPEC_IMPORT_MAX_CHARS = 64 * 1024
+
+type Obj = Record<string, unknown>
+
+const SPEC_PRESET_KEYS: string[] = ['theme', 'locale', 'timezone']
+/** kin-computer `--spec-file` 字段 → 表单字段（后端 `spec_input_from_kin`）。 */
+const KIN_ALIASES: Record<string, string> = {
+  macos_product_version: 'macos_version',
+  macos_build_version: 'macos_build',
+}
+const KIN_CORES: Record<string, string> = {
+  total: 'cores_total',
+  perf: 'cores_perf',
+  eff: 'cores_eff',
+}
+
+function objOf(v: unknown): Obj | null {
+  return v && typeof v === 'object' && !Array.isArray(v) ? (v as Obj) : null
+}
+
+function scalarText(v: unknown): string | null {
+  if (typeof v === 'string') return v.trim()
+  if (typeof v === 'number' && Number.isFinite(v)) return String(v)
+  return null
+}
+
+/**
+ * 用户自带的 macOS 特征值 → 编辑草稿。接受两种已有格式：
+ * ① 本页保存格式 `{name?, os?, hardware, preset?, mac_oui?}`；
+ * ② kin-computer `--spec-file` 格式（字段对齐后端 `spec_input_from_kin`：
+ *    `cores.{total,perf,eff}`、`macos_product_version` / `macos_build_version`）。
+ * 只收表单白名单字段，序列号 / UUID / MAC 等个人设备标识一律不进草稿；结果仍走表单校验与后端校验。
+ * 出错时只给原因，不回显原文。
+ */
+export function parseMacSpecImport(
+  text: string,
+  fallbackName = ''
+):
+  | { ok: true; draft: SpecDraft; ignored: string[] }
+  | { ok: false; error: string } {
+  const raw = text.trim()
+  if (!raw) return { ok: false, error: '请先粘贴或选择 macOS 特征值 JSON' }
+  if (raw.length > MAC_SPEC_IMPORT_MAX_CHARS)
+    return { ok: false, error: '内容超过 64 KiB 上限' }
+  let doc: unknown
+  try {
+    doc = JSON.parse(raw.replace(/^\uFEFF/, ''))
+  } catch {
+    return { ok: false, error: '不是合法的 JSON' }
+  }
+  const root = objOf(doc)
+  if (!root) return { ok: false, error: '应为一个 JSON 对象（单台机器）' }
+  const osRaw = root.os ?? root.target_guest_os
+  const os = osRaw == null ? null : scalarText(osRaw)?.toLowerCase()
+  if (os != null && os !== 'macos' && os !== 'darwin')
+    return {
+      ok: false,
+      error: '这份特征值不是 macOS（os 应为 macos），请到 PC 规格手动填写',
+    }
+
+  // ① 有 hardware 对象：本页保存格式；② 否则按 kin-computer --spec-file 平铺格式读。
+  const hwSrc = objOf(root.hardware)
+  const src = hwSrc ?? root
+  const hwPath = hwSrc ? 'hardware.' : ''
+  const rootMeta = new Set(
+    hwSrc
+      ? ['name', 'os', 'target_guest_os', 'hardware', 'preset', 'mac_oui']
+      : ['name', 'os', 'target_guest_os', 'mac_oui', ...SPEC_PRESET_KEYS]
+  )
+  const allowed = new Set(MAC_FIELDS.map((f) => f.key))
+  const ignored: string[] = []
+  const badType = (path: string) => ignored.push(`${path}（值应为文字或数字）`)
+  const hardware: Record<string, string> = {}
+  const put = (key: string, value: unknown, path: string) => {
+    if (value == null) return
+    const s = scalarText(value)
+    if (s == null) badType(path)
+    else if (s && !(key in hardware)) hardware[key] = s
+  }
+  // 表单字段名优先；kin-computer 别名只补空缺（映射与后端 spec_input_from_kin 同口径）。
+  for (const [k, v] of Object.entries(src)) {
+    if (allowed.has(k)) put(k, v, hwPath + k)
+  }
+  for (const [k, v] of Object.entries(src)) {
+    if (allowed.has(k) || (!hwSrc && rootMeta.has(k))) continue
+    if (k === 'cores') {
+      const c = objOf(v)
+      if (!c) {
+        badType(hwPath + k)
+        continue
+      }
+      for (const [sub, val] of Object.entries(c)) {
+        const key = KIN_CORES[sub]
+        if (key) put(key, val, `${hwPath}cores.${sub}`)
+        else ignored.push(`${hwPath}cores.${sub}`)
+      }
+    } else if (KIN_ALIASES[k]) {
+      put(KIN_ALIASES[k], v, hwPath + k)
+    } else {
+      ignored.push(hwPath + k)
+    }
+  }
+  if (hwSrc) {
+    for (const k of Object.keys(root)) if (!rootMeta.has(k)) ignored.push(k)
+  }
+  if (!hardware.model_identifier && !hardware.chip_brand)
+    return {
+      ok: false,
+      error:
+        '没有识别到 macOS 硬件字段（至少需要 model_identifier 或 chip_brand）',
+    }
+
+  const presetPath = hwSrc ? 'preset.' : ''
+  let presetSrc: Obj = root
+  if (hwSrc) {
+    presetSrc = objOf(root.preset) ?? {}
+    if (root.preset != null && !objOf(root.preset)) badType('preset')
+    for (const k of Object.keys(presetSrc))
+      if (!SPEC_PRESET_KEYS.includes(k)) ignored.push(`preset.${k}`)
+  }
+  const presetText = (k: string) => {
+    if (presetSrc[k] == null) return ''
+    const s = scalarText(presetSrc[k])
+    if (s == null) badType(presetPath + k)
+    return s ?? ''
+  }
+  const theme = presetText('theme')
+  if (theme && theme !== 'light' && theme !== 'dark')
+    ignored.push(`${presetPath}theme（只支持 light / dark）`)
+  const textField = (k: string) => {
+    if (root[k] == null) return ''
+    const s = scalarText(root[k])
+    if (s == null) badType(k)
+    return s ?? ''
+  }
+  return {
+    ok: true,
+    ignored: [...new Set(ignored)].sort(),
+    draft: {
+      name: (textField('name') || fallbackName).slice(0, 64),
+      os: 'macos',
+      hardware,
+      theme: theme === 'light' || theme === 'dark' ? theme : '',
+      // 语言 / 时区原样带入，不合规由表单校验指出，不静默丢弃。
+      locale: presetText('locale'),
+      timezone: presetText('timezone'),
+      macOui: textField('mac_oui'),
+    },
   }
 }
 
