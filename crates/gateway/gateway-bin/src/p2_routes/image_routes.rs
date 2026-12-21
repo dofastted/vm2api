@@ -89,6 +89,13 @@ fn image_pool_ids<'a>(
     }
 }
 
+/// Fleet records leave platform ownership empty; snapshot nodes carry the platform sentinel.
+fn image_owner(owner: Option<&str>) -> Option<&str> {
+    owner
+        .map(str::trim)
+        .filter(|o| !o.is_empty() && *o != PLATFORM_OWNER_SENTINEL)
+}
+
 #[derive(Default)]
 struct ImageNode {
     free: bool,
@@ -179,24 +186,31 @@ impl ImageSnapshot {
                 if !matches!(node.node_type, NodeType::CodexVm | NodeType::GeminiEnv) {
                     continue;
                 }
-                let Some(vm) = dp.fleet_store.get_vm(&node.node_id) else {
-                    continue;
+                let vm = dp.fleet_store.get_vm(&node.node_id);
+                // Host-managed Gemini environments have no VM record; the snapshot node is
+                // their only source of truth. Codex slots always need one.
+                let mut facts = match &vm {
+                    Some(vm) => {
+                        if vm.node_key != node.node_key
+                            || !vm.schedulable
+                            || vm.account_id.as_ref().is_none_or(|id| id.trim().is_empty())
+                            || image_owner(vm.owner_id.as_deref())
+                                != image_owner(node.owner_id.as_deref())
+                        {
+                            continue;
+                        }
+                        ImageNode {
+                            fleet_models: vm.allowed_models.clone(),
+                            image_usage: vm.has_kernel_capability("image_usage_v1"),
+                            ..Default::default()
+                        }
+                    }
+                    None if node.node_type == NodeType::GeminiEnv => ImageNode::default(),
+                    None => continue,
                 };
-                if vm.node_key != node.node_key
-                    || !vm.schedulable
-                    || vm.account_id.as_ref().is_none_or(|id| id.trim().is_empty())
-                    || vm.owner_id != node.owner_id
-                {
-                    continue;
-                }
-                let mut facts = ImageNode {
-                    fleet_models: vm.allowed_models.clone(),
-                    image_usage: vm.has_kernel_capability("image_usage_v1"),
-                    ..Default::default()
-                };
-                if node.node_type == NodeType::CodexVm {
+                if let (NodeType::CodexVm, Some(vm)) = (node.node_type, &vm) {
                     facts.free =
-                        image_free_plan(node.plan_tier.as_deref()) || codex_vm_is_free_plan(&vm);
+                        image_free_plan(node.plan_tier.as_deref()) || codex_vm_is_free_plan(vm);
                     if !facts.free
                         && ![node.plan_tier.as_deref(), vm.plan_tier.as_deref()]
                             .into_iter()

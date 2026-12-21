@@ -1,7 +1,5 @@
 use super::*;
-use gateway_store::{
-    ConcurrencyPermit, ImageHoldError, UsageLogRow, VmRuntimeRecord, reserve_image, settle_image,
-};
+use gateway_store::{ConcurrencyPermit, ImageHoldError, UsageLogRow, reserve_image, settle_image};
 use gateway_upstream::{
     ImageAmount, ImageBillingQuote, ImageTokens, format_utc_rfc3339_ms, group_id_for_log,
 };
@@ -27,7 +25,7 @@ impl Settlement {
         key: &ApiKeyAuthRecord,
         req: &ImageRequest,
         parts: &Parts,
-        vm: &VmRuntimeRecord,
+        target: &ImageTarget,
         id: &str,
         quote: ImageBillingQuote,
         permit: ConcurrencyPermit,
@@ -74,11 +72,11 @@ impl Settlement {
         let google = req.model.provider == ImageProvider::Google;
         let model = Some(req.model.id.to_owned());
         let vm_id = if google {
-            gateway_store::canonical_gemini_vm_id(&vm.vm_id)
+            gateway_store::canonical_gemini_vm_id(&target.vm_id)
         } else {
-            vm.vm_id.to_string()
+            target.vm_id.clone()
         };
-        let account = vm.account_id.as_deref().map(str::to_owned);
+        let account = Some(target.account_id.clone());
         let protocol = match parts.uri.path() {
             "/v1/responses" => "openai.responses",
             "/v1/chat/completions" => "openai.chat",
@@ -114,15 +112,9 @@ impl Settlement {
             account_id: account.clone(),
             final_account_id: account.clone(),
             usage_account_id: Some(if google {
-                gateway_store::canonical_gemini_usage_account_id(
-                    &vm.vm_id,
-                    account.as_deref().unwrap_or_default(),
-                )
+                gateway_store::canonical_gemini_usage_account_id(&target.vm_id, &target.account_id)
             } else {
-                gateway_store::canonical_openai_usage_account_id(
-                    &vm.vm_id,
-                    account.as_deref().unwrap_or_default(),
-                )
+                gateway_store::canonical_openai_usage_account_id(&target.vm_id, &target.account_id)
             })
             .filter(|id| !id.is_empty()),
             attempt_count: Some(1),

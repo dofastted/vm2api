@@ -104,25 +104,44 @@ fn image_topology(engine: &SchedulerEngine, mixed: bool) {
     );
 }
 
-/// Production shape: Codex/Gemini accounts exist only in the built-in virtual pools.
+/// Production shape, built by the real `vm2-schedcfg` builder: no `scheduler_pools` rows, a
+/// platform Codex slot and a host-managed Gemini environment that has no VM record
+/// (`get_vm("host-g") == None`), both only in the built-in virtual pools.
 fn virtual_topology(engine: &SchedulerEngine) {
-    let o = json!({"node_key":"codex_vm:o","node_type":"codex_vm","node_id":"o","provider":"openai","plan_tier":"plus"});
-    let g = json!({"node_key":"gemini_env:g","node_type":"gemini_env","node_id":"g","provider":"google","supported_models":["nano-banana-2"]});
     let version = engine.config_snapshot().config_version() + 1;
-    let pools = json!([
-        {"id":"__virtual_claude__","provider_scope":"anthropic","members":[]},
-        {"id":"__virtual_codex__","provider_scope":"openai","members":[o]},
-        {"id":"__virtual_gemini__","provider_scope":"google","members":[g]},
-        {"id":"__virtual_all__","provider_scope":"mixed","members":[o, g]}
-    ]);
+    let input = vm2_schedcfg::TopologyInput {
+        config_version: version,
+        vms: vm2_schedcfg::list_vms(
+            &[
+                json!({"id":"o","status":"running","platform":"openai","kind":"codex",
+                "schedulable":true,"plan_type":"plus"}),
+            ],
+            &json!({}),
+            1_800_000_000_000.0,
+        ),
+        gemini_envs: vec![json!({"id":"host-g","enabled":true})],
+        ..Default::default()
+    };
+    let snapshot = vm2_schedcfg::build_config_snapshot(&input)
+        .config_snapshot()
+        .unwrap();
+    assert!(
+        snapshot
+            .pools
+            .iter()
+            .all(|p| p.id.starts_with("__virtual_"))
+    );
+    assert!(
+        snapshot
+            .nodes
+            .iter()
+            .any(|n| n.node_key == "gemini_env:host-g")
+    );
     assert!(
         engine
             .sync_config(scheduler_proto::ConfigSyncRequest {
                 config_version: version,
-                config_snapshot: serde_json::from_value(
-                    json!({"config_version":version,"pools":pools,"nodes":[o, g]})
-                )
-                .unwrap(),
+                config_snapshot: snapshot,
             })
             .applied
     );
@@ -710,7 +729,17 @@ async fn panel_issue_and_call(
             "/infer-admit",
             post(|| async { Json(json!({"allowed":true})) }),
         )
-        .route("/internal/v1/accounts/account-g/images/{op}", post(images));
+        .route("/internal/v1/accounts/account-g/images/{op}", post(images))
+        .route(
+            "/internal/v1/images/{op}",
+            post(|headers: axum::http::HeaderMap| async move {
+                // A VM-less host environment is addressed by its environment id.
+                assert_eq!(headers["x-account-id"], "host-g");
+                Json(
+                    json!({"data":[{"b64_json":PNG}],"usage":{"input_tokens":10,"output_tokens":100}}),
+                )
+            }),
+        );
     let a = tokio::spawn(async move { axum::serve(codex, mock).await.unwrap() });
     let b = tokio::spawn(async move { axum::serve(google, gem).await.unwrap() });
     wire_image_clients(wired, tmp);
@@ -975,7 +1004,12 @@ async fn panel_issue_and_call(
         assert_eq!(res.status(), 403, "{pool}");
         assert_eq!(res.json::<Value>().await.unwrap()["error"]["code"], code);
     }
-    for model in [gpt, "nano-banana-2"] {
+    // Codex: VM-backed slot. Gemini: host-managed environment without a VM record.
+    assert!(wired.dataplane.fleet_store.get_vm("host-g").is_none());
+    for (model, vm, account) in [
+        (gpt, "o", "account-o"),
+        ("nano-banana-2", "gemini:host-g", "host-g"),
+    ] {
         let res = http
             .post(format!("http://{addr}/v1/images/generations"))
             .bearer_auth(&token)
@@ -985,24 +1019,34 @@ async fn panel_issue_and_call(
             .unwrap();
         let id = res.headers()["x-request-id"].to_str().unwrap().to_owned();
         assert_eq!(res.status(), 200, "{}", res.text().await.unwrap());
-        let snap = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let row = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 if let Some(row) = db
                     .query_opt(
-                        "SELECT image_billing_snapshot FROM usage_logs WHERE request_id=$1",
+                        "SELECT image_billing_snapshot, vm_id, account_id FROM usage_logs WHERE request_id=$1",
                         &[&id],
                     )
                     .await
                     .unwrap()
                 {
-                    break row.get::<_, Value>(0);
+                    break row;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         })
         .await
         .unwrap();
-        assert_eq!(snap["actual_usd"], 0.04, "{model}");
+        assert_eq!(row.get::<_, Value>(0)["actual_usd"], 0.04, "{model}");
+        assert_eq!(
+            row.get::<_, Option<String>>(1).as_deref(),
+            Some(vm),
+            "{model}"
+        );
+        assert_eq!(
+            row.get::<_, Option<String>>(2).as_deref(),
+            Some(account),
+            "{model}"
+        );
     }
     let holds = db
         .query_one(
