@@ -3,6 +3,7 @@ import RFB from '@novnc/novnc'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { apiBase } from '@/lib/session'
+import { Button } from '@/components/ui/button'
 
 type Phase = 'connecting' | 'open' | 'closed' | 'error'
 
@@ -126,6 +127,8 @@ export function NoVncViewer({
   const hostRef = useRef<HTMLDivElement>(null)
   const [phase, setPhase] = useState<Phase>('connecting')
   const [detail, setDetail] = useState('')
+  // 「重新连接」每点一次加一：连接副作用靠它从头再跑一遍（重新申请票据、新建连接）。
+  const [reconnects, setReconnects] = useState(0)
   const activeRef = useRef(active)
   activeRef.current = active
   const onPhaseRef = useRef(onPhase)
@@ -158,6 +161,8 @@ export function NoVncViewer({
       setDetail(d)
       onPhaseRef.current?.(p, d)
     }
+    // 重连时上一轮的「连接中断」还挂在画面上，先撤掉，别让「重新连接」看起来没反应
+    report('connecting')
 
     // 注入 Ctrl+V 键序（同一条 WebSocket 上必然排在剪贴板写入之后）
     const injectCtrlV = () => {
@@ -352,7 +357,7 @@ export function NoVncViewer({
       document.removeEventListener('keydown', onDocKeyDown, true)
       rfb?.disconnect()
     }
-  }, [ticketPath, socketPath, handleRef])
+  }, [ticketPath, socketPath, handleRef, reconnects])
 
   return (
     <div className='relative h-full w-full overflow-hidden rounded-md bg-zinc-900'>
@@ -364,6 +369,17 @@ export function NoVncViewer({
             : null}
           {phase === 'closed' ? '桌面已断开' : null}
           {phase === 'error' ? `桌面不可用：${detail}` : null}
+          {phase === 'closed' || phase === 'error' ? (
+            <Button
+              type='button'
+              size='sm'
+              variant='outline'
+              className='ms-2 h-7'
+              onClick={() => setReconnects(reconnects + 1)}
+            >
+              重新连接
+            </Button>
+          ) : null}
         </div>
       ) : null}
     </div>
