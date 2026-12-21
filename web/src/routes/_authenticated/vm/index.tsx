@@ -1,10 +1,37 @@
-import { createFileRoute } from '@tanstack/react-router'
+import { createFileRoute, getRouteApi } from '@tanstack/react-router'
 import { meQueryOptions } from '@/features/auth/queries'
 import { proxiesQueryOptions } from '@/features/proxies/queries'
 import { VmListPage } from '@/features/vm/list-page'
 import { vmsListQueryOptions } from '@/features/vm/queries'
+import { parsePlatform, type VmPlatform } from '@/features/vm/vm-platform'
+
+// 组件里直接用 Route 会让路由文件单独成块，每个页面都要多下载一次。
+const vmRoute = getRouteApi('/_authenticated/vm/')
+
+function VmListRoute() {
+  const { platform } = vmRoute.useSearch()
+  const navigate = vmRoute.useNavigate()
+  return (
+    <VmListPage
+      openPlatform={platform}
+      onOpenPlatform={(next) =>
+        void navigate({
+          search: { platform: next },
+          // 打开记一条历史，后退即关闭；关闭时替换掉它，不留重复的一步。
+          replace: !next,
+          resetScroll: false,
+        })
+      }
+    />
+  )
+}
 
 export const Route = createFileRoute('/_authenticated/vm/')({
+  validateSearch: (
+    search: Record<string, unknown>
+  ): { platform?: VmPlatform } => ({
+    platform: parsePlatform(search.platform),
+  }),
   loader: ({ context }) => {
     const qc = context.queryClient
     void qc.ensureQueryData(vmsListQueryOptions()).catch(() => undefined)
@@ -27,5 +54,5 @@ export const Route = createFileRoute('/_authenticated/vm/')({
         .catch(() => undefined)
     }
   },
-  component: VmListPage,
+  component: VmListRoute,
 })

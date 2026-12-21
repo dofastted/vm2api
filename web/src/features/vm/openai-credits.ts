@@ -6,7 +6,6 @@ import { fmtAgo } from '@/lib/format'
 export const CODEX_CREDITS_TTL_MS = 10 * 60_000
 
 export type OpenaiQuotaPayload = {
-  vm_id?: string
   quota?: {
     utilization_5h?: number | null
     utilization_7d?: number | null

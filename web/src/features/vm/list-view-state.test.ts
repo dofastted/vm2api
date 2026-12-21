@@ -6,8 +6,8 @@ import {
   type ListViewFilters,
   type ListViewState,
 } from './list-view-state'
+import { ZONES } from './vm-rack-model'
 import { VM_SORTS } from './vm-sort-options'
-import { VM_KINDS, VM_STATES } from './vm-table'
 
 const KEY = 'kin.vm.list-view-state'
 const DEFAULTS: ListViewState = {
@@ -16,7 +16,7 @@ const DEFAULTS: ListViewState = {
   kind: 'all',
   supplierFilter: 'all',
   page: 1,
-  sort: 'default',
+  sort: 'slot',
   dir: 'asc',
   scrollY: 0,
 }
@@ -36,6 +36,8 @@ const parseOf = (value: unknown) => parseListViewState(JSON.stringify(value))
 describe('parseListViewState', () => {
   it('round-trips a saved view', () => {
     expect(parseOf(FULL)).toEqual(FULL)
+    const sorted = { ...FULL, tableSort: { key: 'health', dir: -1 } }
+    expect(parseOf(sorted)).toEqual(sorted)
   })
 
   it('returns null when there is nothing readable', () => {
@@ -65,10 +67,10 @@ describe('parseListViewState', () => {
   })
 
   it('keeps every zone, vendor tab and sort the list offers', () => {
-    for (const filter of ['all', 'available', ...Object.keys(VM_STATES)]) {
+    for (const filter of ['all', ...ZONES.map((zone) => zone.key)]) {
       expect(parseOf({ filter })).toEqual({ ...DEFAULTS, filter })
     }
-    for (const kind of ['all', ...Object.values(VM_KINDS)]) {
+    for (const kind of ['all', 'claude', 'gpt', 'gemini']) {
       expect(parseOf({ kind })).toEqual({ ...DEFAULTS, kind })
     }
     for (const [sort] of VM_SORTS) {
@@ -183,5 +185,32 @@ describe('readListViewState / trackListViewScroll', () => {
     vi.stubGlobal('window', undefined)
     expect(readListViewState()).toBeNull()
     expect(() => trackListViewScroll(() => FILTERS)()).not.toThrow()
+  })
+})
+
+describe('平台弹窗的视图状态', () => {
+  afterEach(() => vi.unstubAllGlobals())
+
+  it('按平台分开保存，并记录弹窗自己的滚动位置', () => {
+    const store = new Map<string, string>()
+    vi.stubGlobal('localStorage', { getItem: () => null })
+    vi.stubGlobal('window', {
+      sessionStorage: {
+        getItem: (key: string) => store.get(key) ?? null,
+        setItem: (key: string, value: string) => void store.set(key, value),
+      },
+    })
+    const scroller = Object.assign(new EventTarget(), { scrollTop: 0 })
+    const stop = trackListViewScroll(
+      () => FILTERS,
+      'claude',
+      scroller as unknown as HTMLElement
+    )
+    scroller.scrollTop = 260
+    scroller.dispatchEvent(new Event('scroll'))
+    stop()
+    expect(readListViewState('claude')).toEqual({ ...FILTERS, scrollY: 260 })
+    expect(readListViewState('gpt')).toBeNull()
+    expect(readListViewState()).toBeNull()
   })
 })

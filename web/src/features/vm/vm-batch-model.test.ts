@@ -3,9 +3,7 @@ import type { Vm } from '@/types/panel-vm'
 import { describe, expect, it, vi } from 'vitest'
 import { geminiSlot } from './gemini-slot'
 import {
-  batchActionPermissions,
   batchConfirmPhrase,
-  canUseVmBatch,
   matchesBatchConfirmPhrase,
   nodeGoneMapForTargets,
   orderBatchDeleteTargets,
@@ -14,9 +12,13 @@ import {
   quickSelectIds,
   runVmBatchOperation,
   summarizeBatchOutcomes,
-  toggleRangeSelection,
   type VmBatchExecutor,
 } from './vm-batch-model'
+import {
+  batchActionPermissions,
+  canUseVmBatch,
+  toggleRangeSelection,
+} from './vm-batch-selection'
 
 function makeGemini(
   id: string,
