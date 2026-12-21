@@ -38,12 +38,17 @@ import {
   priceSourceVariant,
   tiersSummary,
 } from '@/features/models/price-display'
-import { PriceOverrideDialog } from '@/features/models/price-override-dialog'
 import {
   invalidatePricing,
   pricingQueryOptions,
 } from '@/features/models/queries'
 import { type ModelsDevSyncResult, modelsDevSyncOutcome } from './page-messages'
+
+const PriceOverrideDialog = lazy(() =>
+  import('./price-override-dialog').then((m) => ({
+    default: m.PriceOverrideDialog,
+  }))
+)
 
 const RepriceDialog = lazy(() =>
   import('@/features/models/reprice-dialog').then((m) => ({
@@ -230,7 +235,16 @@ function CatalogTable({
               const price = row.effective
               return (
                 <TableRow key={`${row.platform}/${row.id}`}>
-                  <TableCell className='font-mono text-xs'>{row.id}</TableCell>
+                  <TableCell className='font-mono text-xs'>
+                    {row.id}
+                    {price?.image && (
+                      <div className='mt-1 text-muted-foreground'>
+                        每张 ${price.per_call?.image_output ?? '—'} · 每次 $
+                        {price.per_call?.image_request ?? '—'} · 图片输出 $
+                        {price.image.output}/百万
+                      </div>
+                    )}
+                  </TableCell>
                   <TableCell className='max-w-[10rem] truncate'>
                     {row.name || '—'}
                   </TableCell>
@@ -454,13 +468,17 @@ export function PricingTab() {
         />
       </div>
 
-      <PriceOverrideDialog
-        entry={edit}
-        open={Boolean(edit)}
-        onOpenChange={(next) => {
-          if (!next) setEdit(null)
-        }}
-      />
+      {edit && (
+        <Suspense fallback={<p role='status'>正在加载价格编辑器…</p>}>
+          <PriceOverrideDialog
+            entry={edit}
+            open
+            onOpenChange={(next) => {
+              if (!next) setEdit(null)
+            }}
+          />
+        </Suspense>
+      )}
       {repriceOpen ? (
         <Suspense fallback={null}>
           <RepriceDialog open onOpenChange={setRepriceOpen} />

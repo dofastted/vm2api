@@ -1148,6 +1148,7 @@ dependencies = [
  "hyper-util",
  "libc",
  "parking_lot",
+ "redis",
  "regex",
  "reqwest",
  "rustls",
@@ -1335,6 +1336,7 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+ "vm2-schedcfg",
  "webpki-roots 1.0.12",
 ]
 
@@ -4301,6 +4303,7 @@ dependencies = [
  "parking_lot",
  "percent-encoding",
  "regex",
+ "scheduler-proto",
  "scrypt 0.11.0",
  "serde",
  "serde_json",
@@ -4437,6 +4440,7 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "url",
+ "vm2-core",
  "vm2-oauth",
 ]
 

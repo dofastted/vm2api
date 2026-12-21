@@ -54,7 +54,7 @@ pub(crate) fn chatgpt_account_key(id: Option<&Value>) -> Option<String> {
     chatgpt_id_key(id.and_then(Value::as_str))
 }
 
-pub(crate) fn chatgpt_id_key(id: Option<&str>) -> Option<String> {
+pub fn chatgpt_id_key(id: Option<&str>) -> Option<String> {
     let id = id.map(str::trim).filter(|s| !s.is_empty())?;
     use sha2::{Digest, Sha256};
     Some(format!("openai:{:x}", Sha256::digest(id.as_bytes())))
@@ -75,6 +75,21 @@ pub fn resolve_codex_account_session_key(vm: &Value) -> String {
         }
     }
     String::new()
+}
+
+pub fn quota_grant(vm: &Value) -> scheduler_proto::CodexGrant {
+    scheduler_proto::CodexGrant {
+        account_key: codex_chatgpt_account_session_key(vm)
+            .unwrap_or_default()
+            .into(),
+        version: grant_version(vm),
+    }
+    .for_slot(vm["id"].as_str().unwrap_or_default().trim())
+}
+
+pub fn grant_version(vm: &Value) -> Option<u64> {
+    let version = vm.pointer("/codex/_token_version")?.as_f64()?;
+    (version >= 0.0 && version.fract() == 0.0).then_some(version as u64)
 }
 
 /// `isCodexVm(vm)` (vm/vm-kind.mjs:57).
@@ -129,35 +144,34 @@ fn empty_snapshot() -> Value {
     })
 }
 
-/// `extraToCodexSnapshot(extra)` (codex-usage.mjs:185). `ownDefined` = the key is present (JSON
-/// has no `undefined`).
+/// Read role fields first, including explicit nulls. A normalized copy can fill a
+/// missing key only on the role that owns that window, even before SQL backfill.
 pub fn extra_to_codex_snapshot(extra: Js<'_>) -> Value {
     // An array is an object in JS but owns none of these keys: the empty snapshot as well.
     let Some(Value::Object(m)) = extra else {
         return empty_snapshot();
     };
-    let pick = |own: &str, fallback: &str| own_or(m, own, fallback);
-    json!({
-        "primary_used_percent": opt_num(num_of(pick("codex_primary_used_percent", "codex_7d_used_percent"))),
-        "primary_reset_after_seconds": opt_num(int_of(pick("codex_primary_reset_after_seconds", "codex_7d_reset_after_seconds"))),
-        "primary_window_minutes": opt_num(int_of(pick("codex_primary_window_minutes", "codex_7d_window_minutes"))),
-        "primary_reset_at": truthy_or_null(pick("codex_primary_reset_at", "codex_7d_reset_at")),
-        "secondary_used_percent": opt_num(num_of(pick("codex_secondary_used_percent", "codex_5h_used_percent"))),
-        "secondary_reset_after_seconds": opt_num(int_of(pick("codex_secondary_reset_after_seconds", "codex_5h_reset_after_seconds"))),
-        "secondary_window_minutes": opt_num(int_of(pick("codex_secondary_window_minutes", "codex_5h_window_minutes"))),
-        "secondary_reset_at": truthy_or_null(pick("codex_secondary_reset_at", "codex_5h_reset_at")),
+    let owners = runtime_window_roles(m, [true, true]);
+    let mut snapshot = json!({
         "primary_over_secondary_percent": opt_num(num_of(m.get("codex_primary_over_secondary_percent"))),
         "updated_at": truthy_or_null(crate::js::or(m.get("codex_usage_updated_at"), m.get("updated_at"))),
-    })
-}
-
-/// `ownDefined(extra, own) ? extra[own] : extra[fallback]`.
-fn own_or<'a>(m: &'a Map<String, Value>, own: &str, fallback: &str) -> Js<'a> {
-    if m.contains_key(own) {
-        m.get(own)
-    } else {
-        m.get(fallback)
+    });
+    for role in ["primary", "secondary"] {
+        let window = owners
+            .iter()
+            .position(|&owner| owner == Some(role))
+            .map(|index| QuotaField::WINDOWS[index]);
+        let pick = |suffix: &str| {
+            m.get(&format!("codex_{role}_{suffix}"))
+                .or_else(|| m.get(&format!("codex_{}_{suffix}", window?.id())))
+        };
+        snapshot[format!("{role}_used_percent")] = opt_num(num_of(pick("used_percent")));
+        snapshot[format!("{role}_reset_after_seconds")] =
+            opt_num(int_of(pick("reset_after_seconds")));
+        snapshot[format!("{role}_window_minutes")] = opt_num(int_of(pick("window_minutes")));
+        snapshot[format!("{role}_reset_at")] = truthy_or_null(pick("reset_at"));
     }
+    snapshot
 }
 
 /// `codexWindowIdFromMinutes(minutes)` (codex-usage.mjs:275).
@@ -186,6 +200,7 @@ pub fn codex_window_id_from_minutes(minutes: Option<f64>) -> Option<String> {
 #[derive(Clone, Debug)]
 struct Win {
     id: String,
+    role: Option<&'static str>,
     used: Option<f64>,
     reset_at: Value,
     reset_after: Option<f64>,
@@ -193,6 +208,10 @@ struct Win {
 }
 
 impl Win {
+    fn has_data(&self) -> bool {
+        self.used.is_some() || self.reset_after.is_some() || !self.reset_at.is_null()
+    }
+
     fn to_json(&self) -> Value {
         json!({
             "id": self.id,
@@ -208,7 +227,7 @@ impl Win {
 /// `extractCodexWindows(snapshot)` (codex-usage.mjs:307).
 fn extract_codex_windows(snapshot: &Value) -> Vec<Win> {
     struct Slot {
-        primary: bool,
+        role: &'static str,
         minutes: Option<f64>,
         used: Option<f64>,
         reset_after: Option<f64>,
@@ -216,14 +235,14 @@ fn extract_codex_windows(snapshot: &Value) -> Vec<Win> {
         has_data: bool,
     }
     let s = Some(snapshot);
-    let raw = |role: &str| {
+    let raw = |role: &'static str| {
         let minutes = int_of(prop(s, &format!("{role}_window_minutes")));
         let used = num_of(prop(s, &format!("{role}_used_percent")));
         let reset_after = int_of(prop(s, &format!("{role}_reset_after_seconds")));
         let reset_at = truthy_or_null(prop(s, &format!("{role}_reset_at")));
         let has_data = used.is_some() || reset_after.is_some() || !reset_at.is_null();
         Slot {
-            primary: role == "primary",
+            role,
             minutes,
             used,
             reset_after,
@@ -245,13 +264,13 @@ fn extract_codex_windows(snapshot: &Value) -> Vec<Win> {
     let has = |id: &str| explicit.iter().any(|e| e.as_deref() == Some(id));
     let mut by_id: Vec<Win> = Vec::new();
     for sl in slots {
-        if sl.minutes.is_some_and(|m| m <= 0.0) {
+        if !sl.has_data || sl.minutes.is_some_and(|m| m <= 0.0) {
             continue;
         }
         let (id, window_minutes) = if sl.minutes.is_some() {
             (codex_window_id_from_minutes(sl.minutes), sl.minutes)
-        } else if sl.has_data {
-            let id = if sl.primary {
+        } else {
+            let id = if sl.role == "primary" {
                 if has("7d") && !has("5h") { "5h" } else { "7d" }
             } else if has("5h") && !has("7d") {
                 "7d"
@@ -262,14 +281,13 @@ fn extract_codex_windows(snapshot: &Value) -> Vec<Win> {
                 Some(id.to_owned()),
                 Some(if id == "5h" { 300.0 } else { 10080.0 }),
             )
-        } else {
-            continue;
         };
         let Some(id) = id else {
             continue;
         };
         let entry = Win {
             id,
+            role: Some(sl.role),
             used: sl.used,
             reset_at: sl.reset_at,
             reset_after: sl.reset_after,
@@ -378,6 +396,7 @@ fn stored_windows_and_roles(input: &Value, snapshot: &Value) -> Vec<Win> {
         let field = |suffix: &str| input.get(format!("codex_{id}_{suffix}"));
         windows.push(Win {
             id: id.to_owned(),
+            role: None,
             used: num_of(field("used_percent")),
             reset_after: int_of(field("reset_after_seconds")),
             reset_at: truthy_or_null(field("reset_at")),
@@ -400,7 +419,10 @@ pub fn build_codex_usage_view(input: Js<'_>, now: f64) -> Value {
     let limits = limits_of(&extracted);
     let quota = codex_limits_to_quota(&limits, now);
     let non_standard = extracted.iter().any(|w| w.id != "5h" && w.id != "7d");
-    let windows = if non_standard {
+    let has_5h = extracted.iter().any(|w| w.id == "5h" && w.has_data());
+    let has_7d = extracted.iter().any(|w| w.id == "7d" && w.has_data());
+    let weekly_only = !non_standard && has_7d && !has_5h;
+    let windows = if non_standard || weekly_only {
         Value::Array(extracted.iter().map(Win::to_json).collect())
     } else {
         let l = Some(&limits);
@@ -595,6 +617,75 @@ fn set_refresh_error(
     js_set(next_codex, "refresh_error_at", at);
 }
 
+/// A locked writer must see exactly the same legacy windows as the reader. Project only
+/// the window columns so account metadata, credits and cooldowns retain their own rules.
+pub fn materialize_runtime_windows(
+    extra: Value,
+    used: [Option<f64>; 2],
+    resets: [Option<&str>; 2],
+    usage_updated_at: Option<&str>,
+    updated_at: &str,
+) -> Value {
+    if used.iter().all(Option::is_none) && resets.iter().all(Option::is_none) {
+        return extra;
+    }
+    let mut row = json!({
+        "used_5h_pct": used[0], "used_7d_pct": used[1],
+        "reset_5h_at": resets[0], "reset_7d_at": resets[1],
+        "usage_updated_at": usage_updated_at, "updated_at": updated_at,
+    });
+    row["extra"] = extra;
+    Value::Object(backfill_codex_runtime_extra(&row, None))
+}
+
+/// Assign 5h and 7d together. `None` leaves a window in its normalized fields
+/// when a custom window occupies the other role.
+fn runtime_window_roles(
+    extra: &Map<String, Value>,
+    present: [bool; 2],
+) -> [Option<&'static str>; 2] {
+    // Node projects the same observation into both role and normalized keys.
+    // Only actual roles participate in implicit-minute inference and deduplication.
+    let raw = Value::Object(
+        extra
+            .iter()
+            .filter_map(|(key, value)| {
+                let key = key.strip_prefix("codex_")?;
+                (key.starts_with("primary_") || key.starts_with("secondary_"))
+                    .then(|| (key.to_owned(), value.clone()))
+            })
+            .collect(),
+    );
+    let windows = extract_codex_windows(&raw);
+    let preferred = ["secondary", "primary"];
+    let minutes = |role: &str| int_of(raw.get(format!("{role}_window_minutes")));
+    let mut owners = QuotaField::WINDOWS.map(|field| {
+        windows
+            .iter()
+            .find(|w| w.id == field.id())
+            .and_then(|w| w.role)
+            .or_else(|| {
+                preferred.into_iter().find(|role| {
+                    minutes(role).is_some_and(|m| Some(m as i64) == field.window_minutes())
+                })
+            })
+    });
+    // Minutes alone reserve a role, including custom durations. Give each
+    // remaining role to its usual window first, then to the unassigned sibling.
+    for (index, role) in preferred.into_iter().enumerate() {
+        if minutes(role).is_some() || owners.contains(&Some(role)) {
+            continue;
+        }
+        if let Some(target) = [index, 1 - index]
+            .into_iter()
+            .find(|&i| present[i] && owners[i].is_none())
+        {
+            owners[target] = Some(role);
+        }
+    }
+    owners
+}
+
 /// Backfill top-level `codex_slot_runtime` SQL columns (`reset_7d_at`, `used_7d_pct`, `reset_5h_at`,
 /// `used_5h_pct`, `limited_until_ms`, `usage_updated_at`) into an `extra` map even when `extra_json`
 /// already contains explicit `null` `codex_primary_*`/`codex_secondary_*` keys or only one window
@@ -618,15 +709,27 @@ pub fn backfill_codex_runtime_extra(
         js_spread(fallback_extra.filter(|x| truthy(Some(x))))
     };
 
-    let existing_limits = normalize_codex_limits(&extra_to_codex_snapshot(Some(&Value::Object(
-        merged_extra.clone(),
-    ))));
+    // A custom role can hide a standard window whose normalized copy still owns
+    // its original clock. Its SQL projection is not a new observation.
+    let stored = Value::Object(merged_extra.clone());
+    let fields = codex_quota_record::codex_reading_fields(Some(&stored), None);
+    let present = QuotaField::WINDOWS.map(|field| {
+        let id = field.id();
+        fields.get(field).is_some()
+            || !is_nullish(rt.get(format!("used_{id}_pct")))
+            || !is_nullish(rt.get(format!("reset_{id}_at")))
+    });
+    let [five_role, week_role] = runtime_window_roles(&merged_extra, present);
+    // Resolve against the original reset/window clock before introducing the
+    // SQL clock. A relative offset alone cannot supersede an absolute column.
+    let has_boundary = |reset| {
+        matches!(fields.get(reset).map(|field| &field.value),
+            Some(FieldValue::Window(w)) if !w.absolute_reset().is_null())
+    };
     #[allow(clippy::too_many_arguments)]
     let backfill_window = |extra: &mut Map<String, Value>,
-                           target_id: &str,
+                           target_role: Option<&str>,
                            target_mins: f64,
-                           preferred_role: &str,
-                           alt_role: &str,
                            legacy_prefix: &str,
                            sql_reset: Js<'_>,
                            sql_used: Js<'_>,
@@ -638,27 +741,27 @@ pub fn backfill_codex_runtime_extra(
         if !need_reset && !need_used {
             return false;
         }
-        let role_id = |m: &Map<String, Value>, role: &str| {
-            codex_window_id_from_minutes(int_of(m.get(&format!("codex_{role}_window_minutes"))))
-        };
-        let role_empty = |m: &Map<String, Value>, role: &str| {
-            let mins = int_of(m.get(&format!("codex_{role}_window_minutes")));
-            let used = num_of(m.get(&format!("codex_{role}_used_percent")));
-            let reset_at = truthy_or_null(m.get(&format!("codex_{role}_reset_at")));
-            let reset_after = int_of(m.get(&format!("codex_{role}_reset_after_seconds")));
-            mins.is_none() && used.is_none() && reset_at.is_null() && reset_after.is_none()
-        };
-        let target_role = if role_id(extra, preferred_role).as_deref() == Some(target_id) {
-            Some(preferred_role)
-        } else if role_id(extra, alt_role).as_deref() == Some(target_id) {
-            Some(alt_role)
-        } else if role_empty(extra, preferred_role) {
-            Some(preferred_role)
-        } else if role_empty(extra, alt_role) {
-            Some(alt_role)
-        } else {
-            None
-        };
+        // Only the fields recovered from 013 inherit the column clock. In particular,
+        // adding a percentage must not move a previously recorded reset to that time.
+        if let Some(at) = codex_sample_time_ms(prop(r, "usage_updated_at"))
+            .or_else(|| codex_sample_time_ms(prop(r, "updated_at")))
+        {
+            let used_key = format!("{legacy_prefix}_sampled_at");
+            let reset_key = format!("{legacy_prefix}_reset_sampled_at");
+            if need_reset {
+                extra.insert(reset_key, json!(at));
+            } else if has_reset
+                && !extra.contains_key(&reset_key)
+                && let Some(previous) = codex_sample_time_ms(extra.get(&used_key))
+                    .or_else(|| codex_sample_time_ms(extra.get("codex_usage_updated_at")))
+                    .or_else(|| codex_sample_time_ms(extra.get("updated_at")))
+            {
+                extra.insert(reset_key, json!(previous));
+            }
+            if need_used {
+                extra.insert(used_key, json!(at));
+            }
+        }
         let mut changed = false;
         if let Some(role) = target_role {
             let mins_key = format!("codex_{role}_window_minutes");
@@ -696,29 +799,25 @@ pub fn backfill_codex_runtime_extra(
     let mut backfilled = false;
     if backfill_window(
         &mut merged_extra,
-        "7d",
+        week_role,
         10080.0,
-        "primary",
-        "secondary",
         "codex_7d",
         prop(r, "reset_7d_at"),
         prop(r, "used_7d_pct"),
-        truthy(prop(Some(&existing_limits), "reset_7d_at")),
-        !is_nullish(prop(Some(&existing_limits), "used_7d_percent")),
+        has_boundary(QuotaField::Reset7d),
+        fields.get(QuotaField::Window7d).is_some(),
     ) {
         backfilled = true;
     }
     if backfill_window(
         &mut merged_extra,
-        "5h",
+        five_role,
         300.0,
-        "secondary",
-        "primary",
         "codex_5h",
         prop(r, "reset_5h_at"),
         prop(r, "used_5h_pct"),
-        truthy(prop(Some(&existing_limits), "reset_5h_at")),
-        !is_nullish(prop(Some(&existing_limits), "used_5h_percent")),
+        has_boundary(QuotaField::Reset5h),
+        fields.get(QuotaField::Window5h).is_some(),
     ) {
         backfilled = true;
     }
@@ -743,10 +842,27 @@ pub fn backfill_codex_runtime_extra(
     merged_extra
 }
 
+pub(crate) fn runtime_grant_matches(vm: &Value, row: &Value) -> bool {
+    match row.pointer("/extra/codex_grant_version") {
+        Some(version) => version
+            .as_u64()
+            .is_some_and(|v| Some(v) == grant_version(vm)),
+        None => {
+            grant_version(vm).is_none()
+                || scheduler_proto::codex_quota::legacy_quota_owned(
+                    &row["extra"],
+                    chatgpt_account_key(row.get("chatgpt_account_id")).as_deref(),
+                    codex_chatgpt_account_session_key(vm).as_deref(),
+                )
+        }
+    }
+}
+
 /// `mergeCodexRuntimeIntoVm(vm, rt)` (pool/codex-runtime-store.mjs:129): the pure overlay of the
 /// live `codex_slot_runtime` record (see [`build_codex_node`] for its shape) onto a raw record or a
 /// `summarizeVm()` summary. `now` is the clock `buildCodexUsageView` reads (`Date.now()` in Node).
 pub fn merge_codex_runtime_into_vm(vm: &Value, rt: Option<&Value>, now: f64) -> Value {
+    let rt = rt.filter(|r| runtime_grant_matches(vm, r));
     if !truthy(Some(vm)) || !is_codex_vm(vm) {
         return vm.clone();
     }
@@ -799,8 +915,14 @@ pub fn merge_codex_runtime_into_vm(vm: &Value, rt: Option<&Value>, now: f64) -> 
             row.get("chatgpt_account_id").and_then(Value::as_str),
         )
     });
+    let row_owner = chatgpt_account_key(prop(r, "chatgpt_account_id"));
+    let projected_owner = owner.as_deref().or(row_owner.as_deref()).or_else(|| {
+        prop(r, "extra")?
+            .get(codex_quota_record::ACCOUNT_KEY)?
+            .as_str()
+    });
     let own_error =
-        codex_quota_record::refresh_error_owned(owner.as_deref(), rt.get("extra"), r.is_some())
+        codex_quota_record::refresh_error_owned(projected_owner, rt.get("extra"), r.is_some())
             .then(|| prop(Some(rt), "refresh_error").filter(|x| truthy(Some(x))))
             .flatten()
             .map(|err| (err, prop(Some(rt), "refresh_error_at")));
@@ -1461,14 +1583,14 @@ pub fn build_codex_node(
         prop(v, "max_sessions_override"),
     ]) != Some(&Value::Bool(false));
     let explicit_max_sessions = if policy_sess_pinned {
-        positive_int_or_null(coalesce(&[
+        coalesce(&[
             prop(policy, "session_slots"),
             prop(policy, "sessionSlots"),
             prop(policy, "max_sessions"),
             prop(policy, "maxSessions"),
             prop(v, "session_slots"),
             prop(v, "max_sessions"),
-        ]))
+        ])
     } else {
         None
     };
@@ -1479,24 +1601,42 @@ pub fn build_codex_node(
         256.0,
         ctx.default_vm_conc,
     );
-    let fallback_max_sessions = positive_int_or_null(prop(v, "max_sessions")).unwrap_or(max_conc);
-    let max_sessions = clamp_int(
-        explicit_max_sessions.map(n).as_ref(),
-        1.0,
-        256.0,
-        fallback_max_sessions,
-    );
-    let max_primary = optional_positive_int(coalesce(&[
-        prop(policy, "max_primary_sessions"),
-        prop(policy, "maxPrimarySessions"),
-        prop(v, "max_primary_sessions"),
-    ]))
+    // The panel resolves inherited limits onto the VM summary. Zero is unlimited.
+    let session_limit = explicit_max_sessions.or_else(|| prop(v, "max_sessions"));
+    let max_sessions = if session_limit.and_then(Value::as_f64) == Some(0.0) {
+        0.0
+    } else {
+        positive_int_or_null(session_limit)
+            .unwrap_or(max_conc)
+            .min(256.0)
+    };
+    let primary_ov_off = coalesce(&[
+        prop(policy, "maxPrimarySessionsOverride"),
+        prop(v, "max_primary_sessions_override"),
+    ]) == Some(&Value::Bool(false));
+    let max_primary = if primary_ov_off {
+        None
+    } else {
+        optional_positive_int(coalesce(&[
+            prop(policy, "max_primary_sessions"),
+            prop(policy, "maxPrimarySessions"),
+            prop(v, "max_primary_sessions"),
+        ]))
+    }
     .or(ctx.default_primary_sessions);
-    let raw_sub = coalesce(&[
-        prop(policy, "max_subagents_per_session"),
-        prop(policy, "maxSubagentsPerSession"),
-        prop(v, "max_subagents_per_session"),
-    ]);
+    let sub_ov_off = coalesce(&[
+        prop(policy, "maxSubagentsPerSessionOverride"),
+        prop(v, "max_subagents_per_session_override"),
+    ]) == Some(&Value::Bool(false));
+    let raw_sub = if sub_ov_off {
+        None
+    } else {
+        coalesce(&[
+            prop(policy, "max_subagents_per_session"),
+            prop(policy, "maxSubagentsPerSession"),
+            prop(v, "max_subagents_per_session"),
+        ])
+    };
     let max_subagents = if !is_nullish(raw_sub) && is_integer_number(raw_sub) {
         Some(to_number(raw_sub).max(0.0))
     } else {
@@ -2325,5 +2465,164 @@ mod codex_credits_tests {
         let (lvl, auto) = codex_schedule_level(&vm_stale, now, true, None);
         assert!(auto);
         assert_eq!(lvl, 5.0);
+    }
+
+    #[test]
+    fn codex_seat_limits_survive_list_vms_and_snapshot() {
+        let routing = json!({"pool":{"max_primary_sessions":3,"max_subagents_per_session":2}});
+        let vm = json!({"id":"cx-seat", "platform":"openai", "codex_kernel":true,
+        "status":"running", "policy":{
+            "maxPrimarySessionsOverride":true, "maxPrimarySessions":1,
+            "maxSubagentsPerSessionOverride":true, "maxSubagentsPerSession":0
+        }});
+        let input = crate::TopologyInput {
+            vms: crate::list_vms(&[vm], &routing, 1_800_000_000_000.0),
+            routing,
+            ..Default::default()
+        };
+        let snapshot = crate::build_config_snapshot(&input).snapshot;
+        let capacity = &snapshot["nodes"][0]["capacity"];
+        assert_eq!(capacity["max_primary_sessions"], 1);
+        assert_eq!(capacity["max_subagents_per_session"], 0);
+    }
+
+    #[test]
+    fn codex_session_seat_overrides_respect_override_flags() {
+        let now = 1_800_000_000_000.0;
+        let input = crate::TopologyInput::default();
+        let routing_js = vm2_sched_helpers::slot::json_bridge::from_serde(&input.routing);
+        let ctx = SlotCtx {
+            routing: &input.routing,
+            routing_js: &routing_js,
+            env: &input.slot_env,
+            project_root: &input.project_root,
+            process_arch: "x86_64",
+            manifest_fs: input.manifest_fs.as_ref(),
+            health: None,
+            now,
+            reset_priority: true,
+            default_vm_conc: 4.0,
+            default_vm_rpm: None,
+            default_primary_sessions: Some(2.0),
+            default_subagents: Some(3.0),
+        };
+        let vm = json!({
+            "id": "cx-stale-ov",
+            "platform": "openai",
+            "codex_kernel": true,
+            "status": "running",
+            "policy": {
+                "maxPrimarySessionsOverride": false,
+                "maxPrimarySessions": 9,
+                "maxSubagentsPerSessionOverride": false,
+                "maxSubagentsPerSession": 8
+            }
+        });
+        let out = build_codex_node(&vm, None, 0, None, None, &ctx).expect("codex node");
+        assert_eq!(out.node["capacity"]["max_primary_sessions"], json!(2));
+        assert_eq!(out.node["capacity"]["max_subagents_per_session"], json!(3));
+        let mut unlimited = vm;
+        unlimited["max_sessions"] = json!(0);
+        let out = build_codex_node(&unlimited, None, 0, None, None, &ctx).unwrap();
+        assert_eq!(out.node["capacity"]["max_sessions"], 0);
+    }
+
+    #[test]
+    fn build_codex_usage_view_handles_weekly_only_dual_unprobed_and_custom_windows() {
+        let now = 1_800_000_000_000.0;
+        let reset_5h = vm2_core::jscompat_local::time::iso_millis(now + 3_600_000.0).unwrap();
+        let reset_7d =
+            vm2_core::jscompat_local::time::iso_millis(now + 3.0 * 86_400_000.0).unwrap();
+        let reset_24h = vm2_core::jscompat_local::time::iso_millis(now + 43_200_000.0).unwrap();
+
+        // 1. Weekly-only (pro/prolite): primary 7d, secondary null -> outputs only 7d.
+        let weekly = build_codex_usage_view(
+            Some(&json!({
+                "codex_primary_used_percent": 24,
+                "codex_primary_window_minutes": 10080,
+                "codex_primary_reset_at": reset_7d,
+                "codex_secondary_used_percent": null,
+                "codex_secondary_window_minutes": null,
+                "codex_secondary_reset_at": null,
+            })),
+            now,
+        );
+        let weekly_wins = weekly["windows"].as_array().expect("weekly windows");
+        assert_eq!(weekly_wins.len(), 1);
+        assert_eq!(weekly_wins[0]["id"], json!("7d"));
+        assert_eq!(weekly_wins[0]["used_percent"], json!(24));
+        assert_eq!(weekly_wins[0]["window_minutes"], json!(10080));
+        assert_eq!(weekly_wins[0]["reset_at"], json!(reset_7d));
+        assert_eq!(weekly["limits"]["window_5h_minutes"], Value::Null);
+        assert_eq!(weekly["limits"]["used_5h_percent"], Value::Null);
+        assert_eq!(weekly["limits"]["used_7d_percent"], json!(24));
+
+        // 1b. Weekly-only with phantom secondary_window_minutes=300 and all-null 5h fields:
+        // must drop the phantom 300m window and emit only 7d.
+        let polluted = build_codex_usage_view(
+            Some(&json!({
+                "primary_used_percent": 18,
+                "primary_window_minutes": 10080,
+                "primary_reset_at": reset_7d,
+                "secondary_used_percent": null,
+                "secondary_window_minutes": 300,
+                "secondary_reset_at": null,
+                "secondary_reset_after_seconds": null,
+            })),
+            now,
+        );
+        let polluted_wins = polluted["windows"].as_array().expect("polluted windows");
+        assert_eq!(polluted_wins.len(), 1);
+        assert_eq!(polluted_wins[0]["id"], json!("7d"));
+        assert_eq!(polluted["limits"]["window_5h_minutes"], Value::Null);
+        assert_eq!(polluted["limits"]["used_5h_percent"], Value::Null);
+
+        // 2. Dual-window (team): both 5h and 7d -> outputs [5h, 7d].
+        let dual = build_codex_usage_view(
+            Some(&json!({
+                "codex_primary_used_percent": 12,
+                "codex_primary_window_minutes": 300,
+                "codex_primary_reset_at": reset_5h,
+                "codex_secondary_used_percent": 40,
+                "codex_secondary_window_minutes": 10080,
+                "codex_secondary_reset_at": reset_7d,
+            })),
+            now,
+        );
+        let dual_ids: Vec<&str> = dual["windows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|w| w["id"].as_str())
+            .collect();
+        assert_eq!(dual_ids, vec!["5h", "7d"]);
+        assert_eq!(dual["limits"]["window_5h_minutes"], json!(300));
+        assert_eq!(dual["limits"]["window_7d_minutes"], json!(10080));
+
+        // 3. Unprobed new account: no window data -> keeps [5h, 7d] placeholders with nulls.
+        let unprobed = build_codex_usage_view(Some(&json!({})), now);
+        let unprobed_wins = unprobed["windows"].as_array().unwrap();
+        assert_eq!(unprobed_wins.len(), 2);
+        assert_eq!(unprobed_wins[0]["id"], json!("5h"));
+        assert_eq!(unprobed_wins[0]["used_percent"], Value::Null);
+        assert_eq!(unprobed_wins[0]["window_minutes"], Value::Null);
+        assert_eq!(unprobed_wins[1]["id"], json!("7d"));
+        assert_eq!(unprobed_wins[1]["used_percent"], Value::Null);
+        assert_eq!(unprobed_wins[1]["window_minutes"], Value::Null);
+
+        // 4. Custom window (24h): keeps actual custom window only.
+        let custom = build_codex_usage_view(
+            Some(&json!({
+                "codex_primary_used_percent": 7,
+                "codex_primary_window_minutes": 1440,
+                "codex_primary_reset_at": reset_24h,
+            })),
+            now,
+        );
+        let custom_wins = custom["windows"].as_array().unwrap();
+        assert_eq!(custom_wins.len(), 1);
+        assert_eq!(custom_wins[0]["id"], json!("24h"));
+        assert_eq!(custom_wins[0]["used_percent"], json!(7));
+        assert_eq!(custom_wins[0]["window_minutes"], json!(1440));
     }
 }

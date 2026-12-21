@@ -71,8 +71,15 @@ pub fn store_paths(store_root: &Path) -> StorePaths {
 
 /// `ensureStoreLayout(storeRoot)`.
 pub fn ensure_store_layout(store_root: &Path) -> std::io::Result<StorePaths> {
+    ensure_layout_for_version(store_root, None)
+}
+
+fn ensure_layout_for_version(
+    store_root: &Path,
+    version: Option<&str>,
+) -> std::io::Result<StorePaths> {
     let p = store_paths(store_root);
-    for d in [
+    let dirs = [
         &p.root,
         &p.claude_dir,
         &p.versions_dir,
@@ -80,7 +87,16 @@ pub fn ensure_store_layout(store_root: &Path) -> std::io::Result<StorePaths> {
         &p.locks_dir,
         &p.profiles_dir,
         &p.manifests_dir,
-    ] {
+    ];
+    for dir in dirs {
+        let rel = dir.strip_prefix(&p.root).map_err(std::io::Error::other)?;
+        crate::shared_store::check_store_path(&p.root, rel, false)?;
+    }
+    if let Some(version) = version {
+        let rel = Path::new("claude/versions").join(version).join("claude");
+        crate::shared_store::check_store_path(&p.root, &rel, true)?;
+    }
+    for d in dirs {
         use std::os::unix::fs::DirBuilderExt;
         std::fs::DirBuilder::new()
             .recursive(true)
@@ -663,7 +679,7 @@ pub fn atomic_switch_current(store_root: &Path, next: &str) -> Value {
     if !is_claude_semver(next) {
         return fail("invalid_version", format!("invalid version: {next}"));
     }
-    let p = match ensure_store_layout(store_root) {
+    let p = match ensure_layout_for_version(store_root, Some(next)) {
         Ok(p) => p,
         Err(e) => return fail("store_unavailable", e.to_string()),
     };
@@ -719,8 +735,16 @@ pub fn prune_unused_versions(
     alive: &dyn Fn(i64) -> bool,
 ) -> Value {
     let p = store_paths(store_root);
+    let versions = Path::new("claude/versions");
+    if let Err(e) = crate::shared_store::check_store_path(&p.root, versions, false) {
+        return fail("store_unavailable", e.to_string());
+    }
     if !p.versions_dir.exists() {
         return json!({ "removed": [], "kept": [] });
+    }
+    if let Err(e) = crate::shared_store::check_store_path(&p.root, Path::new("claude/locks"), false)
+    {
+        return fail("store_unavailable", e.to_string());
     }
     let current = read_symlink_version(&p.current_link);
     let previous = read_symlink_version(&p.previous_link);
@@ -771,9 +795,9 @@ pub fn prune_unused_versions(
             kept.push(v);
             continue;
         }
-        let bin = dir.join("claude");
-        if bin.exists() {
-            let _ = std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o600));
+        let relative = Path::new("claude/versions").join(&v);
+        if let Err(e) = crate::shared_store::check_store_path(&p.root, &relative, false) {
+            return fail("store_unavailable", e.to_string());
         }
         match std::fs::remove_dir_all(&dir) {
             Ok(()) => removed.push(v),
@@ -826,10 +850,6 @@ pub fn seed_initial_claude_version(
     version: &str,
     wire_profile: Option<&Value>,
 ) -> Value {
-    let p = match ensure_store_layout(r.store_root) {
-        Ok(p) => p,
-        Err(e) => return fail("store_unavailable", e.to_string()),
-    };
     let mut m = r.manifest.as_object().cloned().unwrap_or_default();
     if !js::truthy(m.get("version")) {
         m.insert("version".into(), json!(version));
@@ -866,6 +886,10 @@ pub fn seed_initial_claude_version(
         );
     }
     let ver = check["version"].as_str().unwrap_or("").to_string();
+    let p = match ensure_layout_for_version(r.store_root, Some(&ver)) {
+        Ok(p) => p,
+        Err(e) => return fail("store_unavailable", e.to_string()),
+    };
     let dest = p.versions_dir.join(&ver).join("claude");
     let r2: std::io::Result<Value> = (|| {
         install_binary_read_only(r.source_binary, &dest)?;
@@ -929,15 +953,15 @@ where
             "upgradeClaudeStore requires a fail-closed runShadowProbe runner".into(),
         );
     };
-    let p = match ensure_store_layout(r.store_root) {
-        Ok(p) => p,
-        Err(e) => return fail("store_unavailable", e.to_string()),
-    };
     let check = verify_light_manifest(r.manifest, r.issuer_pem, r.expected_issuer_id, r.arch);
     if check["ok"] != json!(true) {
         return check;
     }
     let ver = check["version"].as_str().unwrap_or("").to_string();
+    let p = match ensure_layout_for_version(r.store_root, Some(&ver)) {
+        Ok(p) => p,
+        Err(e) => return fail("store_unavailable", e.to_string()),
+    };
     let stage = p.staging_dir.join(format!("{ver}-{}", rand_hex(3)));
     if let Err(e) = std::fs::create_dir(&stage) {
         return fail("store_unavailable", e.to_string());
@@ -979,6 +1003,7 @@ where
         let profile_path = p.profiles_dir.join(format!("{}.json", check["sha256"].as_str().unwrap_or("")));
         let manifest_path = p.manifests_dir.join(format!("claude-official-{ver}.sig.json"));
         let w: std::io::Result<()> = (|| {
+            ensure_layout_for_version(r.store_root, Some(&ver))?;
             install_binary_read_only(&staged, &dest)?;
             write_json_atomic(&profile_path, report.get("wireProfile").unwrap_or(&Value::Null), 0o444)?;
             write_json_atomic(&manifest_path, &signed_manifest_json(&check, r.manifest.get("signature").unwrap_or(&Value::Null)), 0o444)

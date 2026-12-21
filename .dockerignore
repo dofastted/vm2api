@@ -16,6 +16,8 @@ data
 docs/images
 test
 legacy/node/test
+legacy/scripts/seed-mock-sqlite.mjs
+legacy/scripts/verify-pg-migration-e2e.mjs
 scripts/ci
 patches
 .local

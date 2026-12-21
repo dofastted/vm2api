@@ -1474,3 +1474,103 @@ fn responses_image_variants_and_image_token_usage_roundtrip() {
     assert_eq!(u_json["input_tokens_details"]["image_tokens"], 80);
     assert_eq!(u_json["output_tokens_details"]["image_tokens"], 32);
 }
+
+fn mcp_snapshot_function(field: &str) -> Value {
+    json!({"type":"function","name":"js","strict":false,
+        "description":field,
+        "parameters":{"type":"object","properties":{(field):{"type":"string"}},"required":[field],"additionalProperties":false}})
+}
+
+fn mcp_snapshot_batch(field: &str) -> Value {
+    json!({"type":"additional_tools","tools":[{"type":"namespace","name":"mcp__cua_repl",
+        "tools":[mcp_snapshot_function(field)]}]})
+}
+
+#[test]
+fn mcp_snapshot_latest_definition_preserves_calls_siblings_and_compaction() {
+    let mut old = mcp_snapshot_batch("old");
+    let other = json!({"type":"function","name":"other","parameters":{"type":"object"}});
+    old["tools"][0]["tools"]
+        .as_array_mut()
+        .unwrap()
+        .push(other.clone());
+    let call = json!({"type":"function_call","name":"js","namespace":"mcp__cua_repl","call_id":"c1","arguments":"{}"});
+    let result = json!({"type":"function_call_output","call_id":"c1","output":"done"});
+    let sealed = json!({"type":"compaction","encrypted_content":"synthetic_example"});
+    let last = mcp_snapshot_batch("code");
+    let mut req = json!({"model":"gpt-6.3-astra","input":[old,call,result,mcp_snapshot_batch("completion_summary"),sealed,last,last,{"role":"user","content":"ok"}]});
+    for wire in [
+        req.clone(),
+        json!({"type":"response.create","response": req.clone()}),
+    ] {
+        let parsed = OpenAiResponsesWireParser
+            .parse(&serde_json::to_vec(&wire).unwrap(), &HeaderMap::new())
+            .unwrap();
+        assert_eq!(parsed.tools.len(), 2);
+        let tool = parsed
+            .tools
+            .iter()
+            .find(|t| t.name == "mcp__cua_repl__js")
+            .unwrap();
+        assert_eq!(
+            tool.input_schema,
+            mcp_snapshot_function("code")["parameters"]
+        );
+        assert_eq!(tool.namespace.as_deref(), Some("mcp__cua_repl"));
+    }
+    reconcile_mcp_snapshots(req.as_object_mut().unwrap());
+    assert_eq!(req["input"][0]["tools"][0]["tools"], json!([other]));
+    assert_eq!(req["input"][1], call);
+    assert_eq!(req["input"][2], result);
+    assert_eq!(req["input"][3], sealed);
+    assert_eq!(req["input"][4], last);
+    assert_eq!(req["input"].as_array().unwrap().len(), 6);
+    let once = req.clone();
+    reconcile_mcp_snapshots(req.as_object_mut().unwrap());
+    assert_eq!(req, once);
+}
+
+#[test]
+fn mcp_snapshot_same_batch_and_top_level_conflicts_still_fail() {
+    let mut invalid = mcp_snapshot_batch("a");
+    invalid["tools"][0]["tools"]
+        .as_array_mut()
+        .unwrap()
+        .push(mcp_snapshot_function("b"));
+    let old = mcp_snapshot_batch("old");
+    let new = mcp_snapshot_batch("new");
+    for req in [
+        json!({"model":"gpt-6-astra","input":[invalid,new,{"role":"user","content":"x"}]}),
+        json!({"model":"gpt-6-astra","tools":old["tools"],"input":[new,{"role":"user","content":"x"}]}),
+        json!({"model":"gpt-6-astra","input":[{"type":"additional_tools","tool":mcp_snapshot_function("a")},{"type":"additional_tools","tool":mcp_snapshot_function("b")},{"role":"user","content":"x"}]}),
+    ] {
+        assert!(
+            OpenAiResponsesWireParser
+                .parse(&serde_json::to_vec(&req).unwrap(), &HeaderMap::new())
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn mcp_snapshot_singular_flat_and_namespaces_are_isolated() {
+    let mut a = mcp_snapshot_function("a");
+    a["name"] = json!("mcp__calendar__read");
+    let mut b = a.clone();
+    b["parameters"] = mcp_snapshot_function("b")["parameters"].clone();
+    let mut other = mcp_snapshot_batch("x");
+    other["tools"][0]["name"] = json!("mcp__second");
+    let mut req = json!({"model":"gpt-6-astra","input":[{"type":"additional_tools","tool":a},other,mcp_snapshot_batch("a"),mcp_snapshot_batch("b"),{"type":"additional_tools","tools":[b]}, {"role":"user","content":"x"}]});
+    let parsed = OpenAiResponsesWireParser
+        .parse(&serde_json::to_vec(&req).unwrap(), &HeaderMap::new())
+        .unwrap();
+    assert_eq!(parsed.tools.len(), 3);
+    reconcile_mcp_snapshots(req.as_object_mut().unwrap());
+    assert_eq!(req["input"][0], other);
+    assert_eq!(req["input"][1], mcp_snapshot_batch("b"));
+    assert_eq!(req["input"][2]["tools"][0], b);
+    let mut repeated = json!({"input":[mcp_snapshot_batch("a"),mcp_snapshot_batch("a")]});
+    let original = repeated.clone();
+    reconcile_mcp_snapshots(repeated.as_object_mut().unwrap());
+    assert_eq!(repeated, original);
+}

@@ -351,7 +351,9 @@ export function VmStatusBoard(props: Props) {
                   cost5={cost5}
                   cost7={cost7}
                 />
-                <PrevWindowMeter w={billing?.prev_window_5h} />
+                {five || billing?.prev_window_5h ? (
+                  <PrevWindowMeter w={billing?.prev_window_5h} />
+                ) : null}
               </>
             ) : (
               <>
@@ -520,6 +522,36 @@ export function VmStatusBoard(props: Props) {
                         ) : !vm.daily_sessions.enabled ? (
                           ' · 已关闭'
                         ) : null}
+                      </div>
+                    </div>
+                  </Field>
+                ) : null}
+                {vm.daily_sessions?.hourly_active ? (
+                  <Field label='近 1 小时新会话' compact>
+                    <div className='space-y-0.5 tabular-nums'>
+                      <div
+                        className={
+                          vm.daily_sessions.hourly_blocked
+                            ? 'font-medium text-[color:var(--status-caution)]'
+                            : undefined
+                        }
+                      >
+                        {vm.daily_sessions.hourly_used ?? 0} /{' '}
+                        {vm.daily_sessions.hourly_limit}
+                      </div>
+                      <div className='text-[11px] text-muted-foreground'>
+                        {vm.daily_sessions.hourly_blocked &&
+                        vm.daily_sessions.hourly_release_at_ms ? (
+                          <>
+                            <ResetAt
+                              value={vm.daily_sessions.hourly_release_at_ms}
+                              now={now}
+                            />
+                            {' 释放 1 个'}
+                          </>
+                        ) : (
+                          '滚动 60 分钟'
+                        )}
                       </div>
                     </div>
                   </Field>

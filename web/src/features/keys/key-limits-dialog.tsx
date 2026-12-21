@@ -1,6 +1,14 @@
-import { useEffect, useId, useState, type ReactNode } from 'react'
+import {
+  lazy,
+  Suspense,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react'
 import type { ApiEndpoint } from '@/types/panel-api-endpoints'
-import type { ApiKeyItem } from '@/types/panel-keys'
+import type { ApiKeyItem, ImagePolicy } from '@/types/panel-keys'
 import type { PoolBindingMode, SchedulerPool } from '@/types/panel-pools'
 import type { PanelUser } from '@/types/panel-users'
 import type { Vm } from '@/types/panel-vm'
@@ -30,6 +38,7 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { Skeleton } from '@/components/ui/skeleton'
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import type { GeminiEnvironment } from '@/features/import/gemini-environments'
 import {
   PoolModelsBadge,
@@ -44,6 +53,8 @@ import {
 } from '@/features/pools/pool-rules'
 import type { KeyGroupType, KeyLimitsDraft } from './key-payload'
 import { keyVmSelection, vmsInScope } from './key-vm-selection'
+
+const ImageKeyFields = lazy(() => import('./image-key-fields'))
 
 const CONC = [0, 1, 2, 4, 8, 16, 20, 32, 64]
 const QUOTA_CREATE = [0, 1000, 5000, 10000, 50000]
@@ -165,6 +176,10 @@ function NumSelect({
 }
 
 export type KeyLimitsDialogProps = {
+  isAdmin?: boolean
+  startImage?: boolean
+  onReissue?: () => void
+  saveError?: Error | null
   mode: 'create' | 'edit'
   open: boolean
   onOpenChange: (open: boolean) => void
@@ -185,6 +200,10 @@ export type KeyLimitsDialogProps = {
 }
 
 export function KeyLimitsDialog({
+  isAdmin = false,
+  startImage = false,
+  onReissue,
+  saveError,
   mode,
   open,
   onOpenChange,
@@ -204,7 +223,6 @@ export function KeyLimitsDialog({
   geminiEnvs,
 }: KeyLimitsDialogProps) {
   const uid = useId()
-  const isAdmin = pools !== undefined
   const [draft, setDraft] = useState<KeyLimitsDraft>(() =>
     buildDraftFor(mode, initial, isAdmin)
   )
@@ -216,15 +234,41 @@ export function KeyLimitsDialog({
     fieldId: string
     message: string
   } | null>(null)
+  const [image, setImage] = useState(
+    initial?.key_mode === 'image_only' || startImage
+  )
+  const [policy, setPolicy] = useState<ImagePolicy | null>(null)
+  const [discard, setDiscard] = useState(false)
+  const dirty = useRef(false)
+  const conflict =
+    saveError &&
+    'code' in saveError &&
+    saveError.code === 'image_config_conflict'
+  function close() {
+    if (pending) return
+    if (image && dirty.current) {
+      setDiscard(true)
+      return
+    }
+    onOpenChange(false)
+  }
+  const submitting = useRef(false)
+  useEffect(() => {
+    if (!pending) submitting.current = false
+  }, [pending, saveError])
 
   useEffect(() => {
     setSubmitError(null)
     setQuotaUsdBadInput(false)
     if (!open) return
+    dirty.current = false
+    setDiscard(false)
+    setImage(initial?.key_mode === 'image_only' || startImage)
+    setPolicy(null)
     const next = buildDraftFor(mode, initial, isAdmin)
     setQuotaUsdText(String(next.quota_usd))
     setDraft(next)
-  }, [open, mode, initial, isAdmin])
+  }, [open, mode, initial, isAdmin, startImage])
 
   const quotaOpts = mode === 'edit' ? QUOTA_EDIT : QUOTA_CREATE
   const rpmOpts = mode === 'edit' ? RPM_EDIT : RPM_CREATE
@@ -246,7 +290,9 @@ export function KeyLimitsDialog({
     ownerId: draft.owner_id,
     filterByOwner: isAdmin,
   })
-  const selection = keyVmSelection(draft, vms, vmsReady, { isAdmin })
+  const selection = image
+    ? null
+    : keyVmSelection(draft, vms, vmsReady, { isAdmin })
   const showEndpointPicker =
     !isStrictPool &&
     (draft.category === 'api' || draft.category === 'all') &&
@@ -304,7 +350,7 @@ export function KeyLimitsDialog({
   }
 
   function handleSubmit() {
-    if (pending) return
+    if (pending || submitting.current || conflict) return
     if (mode === 'create' && !draft.name.trim()) {
       fail('name', '请填写密钥名称')
       return
@@ -314,6 +360,18 @@ export function KeyLimitsDialog({
       fail('quota-usd', parsedUsd.message)
       return
     }
+    if (image) {
+      if (!isAdmin || !policy || poolsLoading || poolsError) return
+      submitting.current = true
+      onSubmit({
+        ...draft,
+        quota_usd: parsedUsd.value,
+        image: policy,
+        imageVersion: initial?.image_config_version,
+      })
+      return
+    }
+    if (!selection) return
     if (isStrictPool && effectiveAllowedPools.length === 0) {
       fail('default-pool', '至少选择 1 个分组池')
       return
@@ -345,6 +403,7 @@ export function KeyLimitsDialog({
       return
     }
     setSubmitError(null)
+    submitting.current = true
     onSubmit({ ...selection.draft, quota_usd: parsedUsd.value })
   }
 
@@ -352,8 +411,7 @@ export function KeyLimitsDialog({
     <Dialog
       open={open}
       onOpenChange={(next) => {
-        if (pending && !next) return
-        onOpenChange(next)
+        if (!next) close()
       }}
     >
       <DialogContent className='flex max-h-[90dvh] flex-col overflow-hidden sm:max-w-2xl'>
@@ -379,6 +437,9 @@ export function KeyLimitsDialog({
         <form
           noValidate
           autoComplete='off'
+          onChange={() => {
+            dirty.current = true
+          }}
           className='flex min-h-0 flex-1 flex-col gap-4'
           onSubmit={(e) => {
             e.preventDefault()
@@ -386,8 +447,55 @@ export function KeyLimitsDialog({
           }}
         >
           <div className='min-h-0 flex-1 space-y-4 overflow-y-auto pr-1'>
+            {isAdmin &&
+              (mode === 'create' ? (
+                <fieldset
+                  className='flex flex-wrap gap-x-5 text-sm'
+                  disabled={pending}
+                >
+                  <legend className='mb-1 font-medium'>密钥用途</legend>
+                  {[false, true].map((only) => (
+                    <label key={String(only)} className={CHK_SM}>
+                      <input
+                        type='radio'
+                        name={`${uid}-purpose`}
+                        checked={only === image}
+                        onChange={() => {
+                          setImage(only)
+                          setPolicy(null)
+                          updateDraft((d) => ({
+                            ...blankDraft(true),
+                            name: d.name,
+                            quota_usd: d.quota_usd,
+                            quota_requests: d.quota_requests,
+                            max_concurrency: d.max_concurrency,
+                            rpm: d.rpm,
+                            expires_in_days: d.expires_in_days,
+                          }))
+                        }}
+                      />
+                      {only ? '生图专属密钥' : '普通密钥'}
+                    </label>
+                  ))}
+                </fieldset>
+              ) : (
+                <div className='flex items-center gap-3 text-sm'>
+                  用途 · {image ? '生图专属密钥' : '普通密钥'}
+                  {onReissue && (
+                    <Button
+                      type='button'
+                      size='sm'
+                      variant='outline'
+                      disabled={pending}
+                      onClick={onReissue}
+                    >
+                      更换用途并新建
+                    </Button>
+                  )}
+                </div>
+              ))}
             <div className='grid gap-3 sm:grid-cols-2'>
-              {mode === 'create' ? (
+              {mode === 'create' || image ? (
                 <Field label='名称' htmlFor={`${uid}-name`}>
                   <Input
                     id={`${uid}-name`}
@@ -401,7 +509,7 @@ export function KeyLimitsDialog({
                   />
                 </Field>
               ) : null}
-              {isAdmin ? (
+              {isAdmin && !image ? (
                 <Field label='分类' htmlFor={`${uid}-category`}>
                   <Select
                     value={draft.category}
@@ -526,8 +634,20 @@ export function KeyLimitsDialog({
               ) : null}
             </div>
 
+            {image && isAdmin && open && (
+              <Suspense fallback={<Skeleton className='h-32' />}>
+                <ImageKeyFields
+                  initial={initial}
+                  pools={pools}
+                  poolsLoading={poolsLoading}
+                  poolsError={poolsError}
+                  users={users}
+                  onPolicy={setPolicy}
+                />
+              </Suspense>
+            )}
             {/* 管理员：统一分组池绑定（取代废弃的虚拟 group_type='pool'） */}
-            {isAdmin ? (
+            {isAdmin && !image ? (
               <section className='space-y-3 rounded-lg border bg-muted/20 p-3'>
                 <div className='grid gap-3 sm:grid-cols-2'>
                   <Field
@@ -750,7 +870,7 @@ export function KeyLimitsDialog({
             ) : null}
 
             {/* 管理员：权限层级、属主、允许 API 渠道与允许 Gemini 环境 */}
-            {isAdmin ? (
+            {isAdmin && !image ? (
               <section className='space-y-3 rounded-lg border p-3'>
                 <div className='grid gap-3 sm:grid-cols-2'>
                   <Field
@@ -977,7 +1097,7 @@ export function KeyLimitsDialog({
             ) : null}
 
             {/* 兼容旧作用域（非 strict_pool 时展示） */}
-            {!isStrictPool ? (
+            {selection && !isStrictPool ? (
               <div className='grid gap-3 sm:grid-cols-2'>
                 {isApi ? (
                   <div className='space-y-1 sm:col-span-2'>
@@ -1200,22 +1320,27 @@ export function KeyLimitsDialog({
               </div>
             ) : null}
 
-            <div>
-              <Field label='允许的模型' htmlFor={`${uid}-allowed-models`}>
-                <Input
-                  id={`${uid}-allowed-models`}
-                  value={draft.allowed_models}
-                  placeholder='留空不限，例如 claude-sonnet-5, gpt-6-sol'
-                  onChange={(e) =>
-                    setDraft((d) => ({ ...d, allowed_models: e.target.value }))
-                  }
-                />
-              </Field>
-              <p className='mt-1 text-xs text-muted-foreground'>
-                按客户端请求里写的模型名匹配（不分大小写，映射前，Claude Code 的
-                [1m] 后缀自动忽略），逗号分隔；名单外的模型直接返回 400。
-              </p>
-            </div>
+            {!image && (
+              <div>
+                <Field label='允许的模型' htmlFor={`${uid}-allowed-models`}>
+                  <Input
+                    id={`${uid}-allowed-models`}
+                    value={draft.allowed_models}
+                    placeholder='留空不限，例如 claude-sonnet-5, gpt-6-sol'
+                    onChange={(e) =>
+                      setDraft((d) => ({
+                        ...d,
+                        allowed_models: e.target.value,
+                      }))
+                    }
+                  />
+                </Field>
+                <p className='mt-1 text-xs text-muted-foreground'>
+                  按客户端请求里写的模型名匹配（不分大小写，映射前，Claude Code
+                  的 [1m] 后缀自动忽略），逗号分隔；名单外的模型直接返回 400。
+                </p>
+              </div>
+            )}
           </div>
 
           {submitError ? (
@@ -1228,20 +1353,49 @@ export function KeyLimitsDialog({
             </p>
           ) : null}
 
+          {saveError && (
+            <p className='text-sm text-destructive' role='alert'>
+              {saveError.message}
+            </p>
+          )}
           <DialogFooter>
             <Button
               type='button'
               variant='outline'
-              onClick={() => onOpenChange(false)}
+              onClick={close}
               disabled={pending}
             >
               取消
             </Button>
-            <Button type='submit' disabled={pending} loading={pending}>
+            <Button
+              type='submit'
+              disabled={
+                pending ||
+                !!conflict ||
+                (image && (!policy || !isAdmin || poolsLoading || poolsError))
+              }
+              loading={pending}
+            >
               {mode === 'create' ? '生成密钥' : '保存密钥'}
             </Button>
           </DialogFooter>
         </form>
+        {discard && (
+          <ConfirmDialog
+            open
+            onOpenChange={setDiscard}
+            title='放弃生图密钥草稿？'
+            desc='关闭后会丢失尚未保存的模型选择和价格。'
+            confirmText='放弃草稿'
+            cancelBtnText='继续编辑'
+            destructive
+            isLoading={pending}
+            handleConfirm={() => {
+              setDiscard(false)
+              onOpenChange(false)
+            }}
+          />
+        )}
       </DialogContent>
     </Dialog>
   )

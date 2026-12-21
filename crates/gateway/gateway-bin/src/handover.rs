@@ -49,7 +49,22 @@ pub async fn hydrate_scheduler_state_from_store(
             return Err(e);
         }
     };
-    let penalties = match store.load_active_node_penalties(now_ms).await {
+    let snapshot = engine.config_snapshot();
+    // A standby may boot long before promotion. It cannot reserve a writer
+    // epoch until SIGUSR2 owns the data-dir lock.
+    if (engine.role() != Role::Standby || context == "SIGUSR2")
+        && snapshot
+            .raw
+            .nodes
+            .iter()
+            .any(|node| node.node_type == scheduler_proto::NodeType::CodexVm)
+    {
+        store.prepare_codex_writer().await?;
+    }
+    let penalties = match store
+        .load_penalties_for_topology(now_ms, |key| snapshot.codex_grant(key))
+        .await
+    {
         Ok(rows) => rows,
         Err(e) => {
             warn!(context, table = "scheduler_node_penalties", error = %e, "failed to load scheduler state table from DB");
@@ -78,6 +93,23 @@ pub async fn hydrate_scheduler_state_from_store(
             return Err(e);
         }
     };
+    // Read after P/H so a binding that committed during the loads also
+    // covers a mixture of pre-bind and post-bind rows.
+    let unresolved: Vec<_> = snapshot
+        .raw
+        .nodes
+        .iter()
+        .filter(|node| {
+            snapshot.codex_grant(&node.node_key).is_some_and(|grant| {
+                grant.version.is_some()
+                    && scheduler_proto::codex_quota::quota_account(&grant.account_key).is_none()
+            })
+        })
+        .map(|node| node.node_id.to_string())
+        .collect();
+    for (id, owner) in store.load_codex_bindings(&unresolved).await? {
+        engine.restore_codex_binding(&format!("codex_vm:{id}").into(), &owner);
+    }
     let (s_cnt, p_cnt) = if !stickies.is_empty() || !penalties.is_empty() || !watermarks.is_empty()
     {
         let counts = engine.hydrate_persisted_state(&stickies, &penalties, &watermarks);
@@ -137,11 +169,21 @@ pub async fn drain_and_persist_scheduler_state(
     store: Option<&SchedulerPersistenceStore>,
     context: &str,
 ) -> usize {
+    flush_scheduler_deltas(engine, store, context).await.0
+}
+
+// A zero write count can mean a concurrent flusher already committed the
+// mutation. Panel callers need to distinguish this from a failed batch.
+pub(crate) async fn flush_scheduler_deltas(
+    engine: &SchedulerEngine,
+    store: Option<&SchedulerPersistenceStore>,
+    context: &str,
+) -> (usize, bool) {
     const MAX_BATCHES_PER_PASS: usize = 64;
     const MAX_ITEMS_PER_BATCH: usize = 512;
 
     if engine.health().role == Role::Standby {
-        return 0;
+        return (0, false);
     }
 
     let mut total_persisted = 0usize;
@@ -157,32 +199,41 @@ pub async fn drain_and_persist_scheduler_state(
 
         let batch_items = batch_items(&drained);
         if batch_items == 0 {
-            break;
+            return (total_persisted, true);
         }
 
         if let Some(st) = store {
-            match st.persist_drain_batch(&drained).await {
-                Ok(n) => {
-                    total_persisted += n;
-                    if let Some(batch_id) = drained.batch_id {
-                        let _ = engine.drain_persistence(DrainRequest {
+            match st.persist_drain_outcome(&drained).await {
+                Ok(outcome) => {
+                    total_persisted += outcome.written;
+                    // Retire only a fully accounted transaction. The ring checks
+                    // each marker revision, preserving concurrent replacements.
+                    if outcome.written + outcome.rejected + outcome.no_op != batch_items {
+                        warn!(
+                            context,
+                            batch_items,
+                            ?outcome,
+                            "incomplete drain outcome; keeping markers"
+                        );
+                        break;
+                    }
+                    if let Some(batch_id) = drained.batch_id
+                        && let Err(error) = engine.drain_persistence(DrainRequest {
                             max_items: 0,
                             ack_batch_id: Some(batch_id),
                             ack_only: true,
-                        });
+                        })
+                    {
+                        warn!(context, %error, ?outcome, "committed drain could not be acknowledged");
+                        break;
                     }
                     info!(
                         context,
-                        persisted = n,
-                        sticky_upserts = drained.sticky_upserts.len(),
-                        sticky_deletes = drained.sticky_deletes.len(),
-                        penalty_upserts = drained.penalty_upserts.len(),
-                        penalty_deletes = drained.penalty_deletes.len(),
-                        health_upserts = drained.credential_health_upserts.len(),
-                        health_deletes = drained.credential_health_deletes.len(),
-                        reset_watermarks = drained.sticky_reset_watermarks.len(),
+                        persisted = outcome.written,
+                        rejected = outcome.rejected,
+                        no_op = outcome.no_op,
                         remaining = drained.remaining,
-                        "persisted DirtyDeltaRing batch to DB"
+                        "settled DirtyDeltaRing batch"
                     );
                 }
                 Err(e) => {
@@ -208,11 +259,11 @@ pub async fn drain_and_persist_scheduler_state(
         }
 
         if drained.remaining == 0 {
-            break;
+            return (total_persisted, true);
         }
     }
 
-    total_persisted
+    (total_persisted, false)
 }
 
 #[repr(u8)]

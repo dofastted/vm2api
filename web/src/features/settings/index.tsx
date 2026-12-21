@@ -444,6 +444,18 @@ export function SettingsPage() {
                                 unknown
                               >)
                             : null
+                        const currentHourlyLimits =
+                          (currentDaily.hourly_tier_limits as
+                            Record<string, unknown> | undefined) || {}
+                        const patchHourlyLimits =
+                          patchDaily?.hourly_tier_limits &&
+                          typeof patchDaily.hourly_tier_limits === 'object' &&
+                          !Array.isArray(patchDaily.hourly_tier_limits)
+                            ? (patchDaily.hourly_tier_limits as Record<
+                                string,
+                                unknown
+                              >)
+                            : null
                         return {
                           ...current,
                           quota: {
@@ -470,6 +482,14 @@ export function SettingsPage() {
                                           tier_limits: {
                                             ...currentDailyLimits,
                                             ...patchDailyLimits,
+                                          },
+                                        }
+                                      : {}),
+                                    ...(patchHourlyLimits
+                                      ? {
+                                          hourly_tier_limits: {
+                                            ...currentHourlyLimits,
+                                            ...patchHourlyLimits,
                                           },
                                         }
                                       : {}),

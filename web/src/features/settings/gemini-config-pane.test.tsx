@@ -24,6 +24,7 @@ import {
   formatTransportLabel,
   GoogleAiPlanAccountCard,
   GoogleAiPlanConfigSection,
+  isGoogleAiPlanOAuthConfigured,
   mergeGoogleAiPlanDraft,
   normalizeGoogleAiPlanStatus,
   resolveOAuthPollOutcome,
@@ -1609,6 +1610,134 @@ describe('GeminiConfigPane scheduling strategy inherit (null) support', () => {
       )
     } finally {
       slotFixture.hookHarness = null
+      slotFixture.googleAiPlanStatus = null
+      apiSpy.mockRestore()
+    }
+  })
+
+  it('disables Google AI Plan OAuth start and explains regular Antigravity/craggemini auth when OAuth client is unconfigured, while keeping configured flow working', async () => {
+    expect(isGoogleAiPlanOAuthConfigured(null)).toBe(false)
+    expect(
+      isGoogleAiPlanOAuthConfigured({
+        ...DEFAULT_GOOGLE_AI_PLAN_CONFIG,
+        oauth_client_configured: false,
+      })
+    ).toBe(false)
+    expect(
+      isGoogleAiPlanOAuthConfigured({
+        ...DEFAULT_GOOGLE_AI_PLAN_CONFIG,
+        oauth_client_configured: true,
+      })
+    ).toBe(true)
+    expect(
+      normalizeGoogleAiPlanStatus({
+        config: {
+          oauth_client_id: 'cid.apps.googleusercontent.com',
+          oauth_client_secret: '********',
+          has_custom_oauth_secret: true,
+        },
+      })?.config.oauth_client_configured
+    ).toBe(true)
+    expect(
+      normalizeGoogleAiPlanStatus({
+        config: {
+          oauth_client_id: '',
+          oauth_client_secret: '',
+        },
+      })?.config.oauth_client_configured
+    ).toBe(false)
+
+    const apiSpy = vi
+      .spyOn(apiModule, 'api')
+      .mockResolvedValue({ ok: true, session: { state: 'pending' } } as never)
+    const onRegularReauth = vi.fn()
+
+    try {
+      // 1) Unconfigured Google AI Plan OAuth client: button disabled, clear notice, no 400 request
+      slotFixture.googleAiPlanStatus = {
+        ok: true,
+        runtime: 'rust',
+        config: {
+          ...DEFAULT_GOOGLE_AI_PLAN_CONFIG,
+          oauth_client_configured: false,
+        },
+        ready_account_count: 0,
+        accounts: {
+          'gem-crag-1': {
+            credential: {
+              bound: false,
+              ready: false,
+              reauth_required: false,
+              has_dpop_key: false,
+            },
+            transport_mode: 'craggemini',
+            effective_transport: 'craggemini',
+            standalone: false,
+          },
+        },
+        standalone_environments: [],
+      }
+      slotFixture.buttonClicks.length = 0
+      const unconfiguredHtml = renderToStaticMarkup(
+        <GoogleAiPlanAccountCard
+          envId='gem-crag-1'
+          onRegularReauth={onRegularReauth}
+        />
+      )
+      expect(unconfiguredHtml).toContain('未配置 OAuth 客户端')
+      expect(unconfiguredHtml).toContain(
+        'data-google-ai-plan-oauth-unconfigured=""'
+      )
+      expect(unconfiguredHtml).toContain(
+        'Google AI Plan OAuth 未配置（仅用于独立 Google AI Plan 模式，不影响常规 Antigravity / craggemini 授权）'
+      )
+      const disabledStart = slotFixture.buttonClicks.find(
+        (b) => b.label === '开始 Google AI Plan 授权'
+      )
+      expect(disabledStart?.disabled).toBe(true)
+      await disabledStart?.onClick?.()
+      expect(apiSpy).not.toHaveBeenCalled()
+
+      const regularBtn = slotFixture.buttonClicks.find(
+        (b) => b.label === '前往常规重新授权'
+      )
+      expect(regularBtn).toBeDefined()
+      regularBtn?.onClick?.()
+      expect(onRegularReauth).toHaveBeenCalledTimes(1)
+
+      // 2) Configured Google AI Plan OAuth client: normal flow works without warning
+      slotFixture.googleAiPlanStatus = {
+        ok: true,
+        runtime: 'rust',
+        config: {
+          ...DEFAULT_GOOGLE_AI_PLAN_CONFIG,
+          oauth_client_id: 'cid.apps.googleusercontent.com',
+          oauth_client_secret: '********',
+          oauth_client_configured: true,
+          has_custom_oauth_secret: true,
+        },
+        ready_account_count: 0,
+        accounts: {},
+        standalone_environments: [],
+      }
+      slotFixture.buttonClicks.length = 0
+      const configuredHtml = renderToStaticMarkup(
+        <GoogleAiPlanAccountCard envId='gem-crag-1' />
+      )
+      expect(configuredHtml).not.toContain(
+        'data-google-ai-plan-oauth-unconfigured=""'
+      )
+      expect(configuredHtml).not.toContain('未配置 OAuth 客户端')
+      const enabledStart = slotFixture.buttonClicks.find(
+        (b) => b.label === '开始 Google AI Plan 授权'
+      )
+      expect(enabledStart?.disabled).toBe(false)
+      await enabledStart?.onClick?.()
+      expect(apiSpy).toHaveBeenCalledWith(
+        '/api/panel/gemini/google-ai-plan/environments/gem-crag-1/oauth/start',
+        { method: 'POST', body: '{}' }
+      )
+    } finally {
       slotFixture.googleAiPlanStatus = null
       apiSpy.mockRestore()
     }

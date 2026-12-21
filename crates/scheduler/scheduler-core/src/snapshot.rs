@@ -264,11 +264,26 @@ impl IndexedSnapshot {
             .and_then(|&idx| self.raw.nodes.get(idx))
     }
 
+    pub fn codex_grant(&self, key: &str) -> Option<scheduler_proto::CodexGrant> {
+        let node = self.get_node(key)?;
+        (node.node_type == scheduler_proto::NodeType::CodexVm).then(|| {
+            scheduler_proto::CodexGrant {
+                account_key: node.account_session_key.clone().unwrap_or_default(),
+                version: self.raw.codex_grant_versions.get(key).copied(),
+            }
+        })
+    }
+
     pub fn get_node_rt(&self, node_key: &str) -> Option<&Arc<NodeRuntimeState>> {
         self.nodes_by_key
             .get(node_key)
             .and_then(|&idx| self.node_rts.get(idx))
             .and_then(|o| o.as_ref())
+    }
+
+    pub(crate) fn is_enabled_member(&self, pool: &PoolId, node: &NodeKey) -> bool {
+        self.get_node(node).is_some_and(|cfg| cfg.enabled)
+            && self.pools_for_node(node).contains(pool)
     }
 
     pub fn pools_for_node(&self, node_key: &str) -> &[PoolId] {

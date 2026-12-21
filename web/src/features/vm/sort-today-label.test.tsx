@@ -7,11 +7,17 @@ import {
   environmentManager,
   type useMutation as UseMutationFn,
 } from '@tanstack/react-query'
-import { renderToStaticMarkup } from 'react-dom/server'
+import { renderToReadableStream, renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError, api } from '@/lib/api'
 import { useCreateExit } from './create-exit-field'
+import {
+  buildVmRecentEvents,
+  quotaEvidence,
+  windowSample,
+} from './detail-events'
 import { VmDetailBody, VmDetailPage } from './detail-page'
+import { keepFocusOnDisable } from './dialog-focus'
 import { VmListEmptyState, VmListPage } from './list-page'
 import {
   geminiCragSubscriptionQueryOptions,
@@ -20,6 +26,7 @@ import {
   vmSeedUploadLogQueryOptions,
 } from './queries'
 import { VmActionsProvider } from './vm-actions-provider'
+import { VmRowDetail } from './vm-row-detail'
 
 const recordedQueries = vi.hoisted(
   () =>
@@ -48,6 +55,11 @@ const detailHarness = vi.hoisted(() => ({
     onClick?: () => void
     disabled?: boolean
   }>,
+  menuItems: [] as Array<{
+    label: string
+    onSelect?: () => void
+    disabled?: boolean
+  }>,
   inputs: [] as Array<{
     ariaLabel?: string
     value?: unknown
@@ -62,6 +74,7 @@ const detailHarness = vi.hoisted(() => ({
     | ((
         options: UseMutationOptions<unknown, Error, unknown, unknown>
       ) => boolean),
+  navigateSpy: vi.fn(),
 }))
 
 vi.mock('react', async (importOriginal) => {
@@ -230,13 +243,50 @@ vi.mock('@/components/ui/input', async (importOriginal) => {
   }
 })
 
+vi.mock('@/components/ui/dropdown-menu', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('@/components/ui/dropdown-menu')>()
+  const textOf = (node: unknown): string => {
+    if (typeof node === 'string' || typeof node === 'number')
+      return String(node)
+    if (Array.isArray(node)) return node.map(textOf).join('')
+    if (node && typeof node === 'object' && 'props' in node) {
+      return textOf(
+        (node as { props?: { children?: unknown } }).props?.children
+      )
+    }
+    return ''
+  }
+  return {
+    ...actual,
+    DropdownMenu: ({ children }: { children?: ReactNode }) => <>{children}</>,
+    DropdownMenuTrigger: ({ children }: { children?: ReactNode }) => (
+      <>{children}</>
+    ),
+    DropdownMenuContent: ({ children }: { children?: ReactNode }) => (
+      <div>{children}</div>
+    ),
+    DropdownMenuItem: (
+      props: React.ComponentProps<typeof actual.DropdownMenuItem>
+    ) => {
+      detailHarness.menuItems.push({
+        label: textOf(props.children).trim(),
+        onSelect: props.onSelect as unknown as (() => void) | undefined,
+        disabled: props.disabled,
+      })
+      return <div role='menuitem'>{props.children}</div>
+    },
+    DropdownMenuSeparator: () => <hr />,
+  }
+})
+
 vi.mock('@/lib/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/api')>()
   return { ...actual, api: vi.fn() }
 })
 vi.mock('@tanstack/react-router', () => ({
   Link: ({ children }: { children?: ReactNode }) => <a>{children}</a>,
-  useNavigate: () => vi.fn(),
+  useNavigate: () => detailHarness.navigateSpy,
   useParams: () => ({ id: 'vm-01' }),
 }))
 vi.mock('@/features/vm/create-vm-dialog', () => ({
@@ -266,6 +316,31 @@ vi.mock('@/components/ui/select', () => ({
 describe('VM today sort wording and query convergence', () => {
   beforeEach(() => {
     recordedQueries.length = 0
+  })
+
+  it('offers a retry button when the /vm list fails to load (review suggestion B)', () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, retryOnMount: false } },
+    })
+    client.setQueryData(['panel', 'me'], { role: 'admin' })
+    client
+      .getQueryCache()
+      .build(client, { queryKey: ['panel', 'vms'] })
+      .setState({
+        status: 'error',
+        error: new Error('upstream 500'),
+        fetchStatus: 'idle',
+      })
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <VmListPage />
+      </QueryClientProvider>
+    )
+    expect(html).toContain('加载失败')
+    expect(html).toContain('upstream 500')
+    expect(html).toMatch(
+      /<button[^>]*>(?:<span[^>]*>)?重试(?:<\/span>)?<\/button>/
+    )
   })
 
   it('names the Shanghai-calendar sort as Beijing time and does not poll /usage for admin', () => {
@@ -398,12 +473,12 @@ describe('VM today sort wording and query convergence', () => {
     ])
   })
 
-  // #4052 (@dumplin233): the desktop tab follows the server's capability, so a
+  // #4052 (@dumplin233): the desktop entry follows the server's capability, so a
   // Docker-backed GPT slot can host a companion. A GPT slot on host runtime —
   // and an older server that sends no `desktop_supported` at all — must keep
-  // the tab hidden rather than offering an entry that 409s `no_container`.
-  it('shows the desktop tab for a GPT slot only when the server reports support', () => {
-    const renderTabs = (detail: Record<string, unknown>) => {
+  // the entry hidden rather than offering an entry that 409s `no_container`.
+  it('shows the desktop entry in more menu for a GPT slot only when the server reports support', () => {
+    const renderDetail = (detail: Record<string, unknown>) => {
       const client = new QueryClient({
         defaultOptions: { queries: { retry: false } },
       })
@@ -420,22 +495,24 @@ describe('VM today sort wording and query convergence', () => {
     }
     const gpt = { id: 'vm-01', name: 'slot-01', platform: 'openai' }
 
-    // Docker-backed GPT slot, server says supported -> tab is offered.
-    expect(renderTabs({ vm: gpt, desktop_supported: true })).toContain('桌面')
-    // Host-runtime GPT slot, server says unsupported -> no tab.
-    expect(renderTabs({ vm: gpt, desktop_supported: false })).not.toContain(
-      '桌面'
+    // Docker-backed GPT slot, server says supported -> entry is offered.
+    expect(renderDetail({ vm: gpt, desktop_supported: true })).toContain(
+      '浏览器桌面'
+    )
+    // Host-runtime GPT slot, server says unsupported -> no entry.
+    expect(renderDetail({ vm: gpt, desktop_supported: false })).not.toContain(
+      '浏览器桌面'
     )
     // Older server omits the field -> fall back to the pre-#4052 rule.
-    expect(renderTabs({ vm: gpt })).not.toContain('桌面')
+    expect(renderDetail({ vm: gpt })).not.toContain('浏览器桌面')
     expect(
-      renderTabs({
+      renderDetail({
         vm: { id: 'vm-01', name: 'slot-01', platform: 'anthropic' },
       })
-    ).toContain('桌面')
+    ).toContain('浏览器桌面')
   })
 
-  it('gates hidden account and desktop tab queries by active tab while keeping unified desktop queryKey', () => {
+  it('gates hidden account and desktop queries by active tab/dialog while keeping unified desktop queryKey', async () => {
     const client = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     })
@@ -458,6 +535,14 @@ describe('VM today sort wording and query convergence', () => {
       recordedQueries.find(
         (q) => JSON.stringify(q.queryKey) === JSON.stringify(key)
       )
+    const desktopKey = ['panel', 'vm', 'vm-01', 'desktop']
+    const expectDesktopInactive = () => {
+      for (const query of recordedQueries) {
+        if (JSON.stringify(query.queryKey) === JSON.stringify(desktopKey)) {
+          expect(query.enabled).toBe(false)
+        }
+      }
+    }
 
     recordedQueries.length = 0
     renderToStaticMarkup(
@@ -471,7 +556,7 @@ describe('VM today sort wording and query convergence', () => {
     expect(findQuery(['panel', 'model-policy', 'anthropic'])?.enabled).toBe(
       false
     )
-    expect(findQuery(['panel', 'vm', 'vm-01', 'desktop'])?.enabled).toBe(false)
+    expectDesktopInactive()
 
     recordedQueries.length = 0
     renderToStaticMarkup(
@@ -485,18 +570,67 @@ describe('VM today sort wording and query convergence', () => {
     expect(findQuery(['panel', 'model-policy', 'anthropic'])?.enabled).toBe(
       true
     )
-    expect(findQuery(['panel', 'vm', 'vm-01', 'desktop'])?.enabled).toBe(false)
+    expectDesktopInactive()
 
-    recordedQueries.length = 0
-    renderToStaticMarkup(
-      <QueryClientProvider client={client}>
-        <VmDetailBody id='vm-01' tab='desktop' onTabChange={() => {}} />
-      </QueryClientProvider>
+    const desktopCard = vi.spyOn(
+      await import('./vm-desktop-card'),
+      'VmDesktopCard'
     )
-    expect(findQuery(['panel', 'vm', 'vm-01', 'desktop'])?.enabled).toBe(true)
-    expect(findQuery(['panel', 'vm', 'vm-01', 'official-cc'])?.enabled).toBe(
-      false
+    const panels = vi.spyOn(
+      await import('./use-session-panel'),
+      'useSessionPanel'
     )
+    detailHarness.hooks = { values: [], cursor: 0 }
+    const renderOverview = async () => {
+      desktopCard.mockClear()
+      detailHarness.hooks!.cursor = 0
+      detailHarness.menuItems.length = 0
+      panels.mockClear()
+      recordedQueries.length = 0
+      renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <VmDetailBody id='vm-01' tab='overview' onTabChange={() => {}} />
+        </QueryClientProvider>
+      )
+      // SSR 没有 portal 宿主，直接渲染详情传给会话面板的真实元素。
+      const desktop = panels.mock.calls.find(([child]) => {
+        const panel = (
+          child as ReactElement<{
+            children?: ReactElement<{ active?: boolean }>
+          }> | null
+        )?.props.children
+        return typeof panel?.props?.active === 'boolean'
+      })?.[0]
+      expect(desktop).toBeDefined()
+      expect(findQuery(['panel', 'vm', 'vm-01', 'official-cc'])?.enabled).toBe(
+        false
+      )
+      recordedQueries.length = 0
+      expect(desktopCard).not.toHaveBeenCalled()
+      const stream = await renderToReadableStream(
+        <QueryClientProvider client={client}>{desktop}</QueryClientProvider>
+      )
+      await stream.allReady
+      await stream.cancel()
+      expect(desktopCard).toHaveBeenCalled()
+      expect(desktopCard.mock.lastCall?.[0].vm.id).toBe('vm-01')
+      expect(findQuery(['panel', 'vm', 'vm-01', 'official-cc'])).toBeUndefined()
+    }
+    try {
+      await renderOverview()
+      expect(findQuery(desktopKey)?.enabled).toBe(false)
+      const item = detailHarness.menuItems.find(
+        ({ label }) => label === '浏览器桌面'
+      )
+      expect(item?.onSelect).toBeDefined()
+      item?.onSelect?.()
+      await renderOverview()
+      expect(findQuery(desktopKey)?.enabled).toBe(true)
+    } finally {
+      detailHarness.hooks = null
+      desktopCard.mockRestore()
+      panels.mockRestore()
+    }
   })
 
   it('gates /api/panel/proxies in useCreateExit to admin users only', () => {
@@ -748,29 +882,30 @@ describe('VM today sort wording and query convergence', () => {
     })
     detailHarness.hooks = { values: [], cursor: 0 }
 
-    const renderOps = () => {
+    const renderDetail = () => {
       detailHarness.hooks!.cursor = 0
       detailHarness.confirmDialogs.length = 0
       detailHarness.buttonClicks.length = 0
+      detailHarness.menuItems.length = 0
       detailHarness.inputs.length = 0
       detailHarness.mutations.length = 0
       return renderToStaticMarkup(
         <QueryClientProvider client={client}>
-          <VmDetailBody id='vm-01' tab='ops' onTabChange={() => {}} />
+          <VmDetailBody id='vm-01' tab='overview' onTabChange={() => {}} />
         </QueryClientProvider>
       )
     }
 
     try {
-      renderOps()
-      const deleteTrigger = detailHarness.buttonClicks.find(
-        (b) => b.label === '删除此实例'
+      renderDetail()
+      const deleteTrigger = detailHarness.menuItems.find(
+        (b) => b.label === '删除槽位'
       )
       expect(deleteTrigger).toBeDefined()
-      deleteTrigger?.onClick?.()
+      deleteTrigger?.onSelect?.()
       expect(apiMock).not.toHaveBeenCalled()
 
-      renderOps()
+      renderDetail()
       const dialogBeforeId = detailHarness.confirmDialogs.find(
         (d) => d.title === '删除 vm-01'
       )
@@ -785,7 +920,7 @@ describe('VM today sort wording and query convergence', () => {
       )
       expect(idInput).toBeDefined()
       idInput?.onChange?.({ target: { value: 'wrong-id' } })
-      renderOps()
+      renderDetail()
       expect(
         detailHarness.confirmDialogs.find((d) => d.title === '删除 vm-01')
           ?.disabled
@@ -795,7 +930,7 @@ describe('VM today sort wording and query convergence', () => {
       detailHarness.inputs
         .find((i) => i.ariaLabel === '确认 ID')
         ?.onChange?.({ target: { value: 'vm-01' } })
-      renderOps()
+      renderDetail()
       const dialogAfterId = detailHarness.confirmDialogs.find(
         (d) => d.title === '删除 vm-01'
       )
@@ -809,7 +944,7 @@ describe('VM today sort wording and query convergence', () => {
       detailHarness.pendingPredicate = (opts) =>
         String(opts.mutationFn).includes('vmDeletePath')
       apiMock.mockClear()
-      const pendingHtml = renderOps()
+      const pendingHtml = renderDetail()
       const pendingDialog = detailHarness.confirmDialogs.find(
         (d) => d.title === '删除 vm-01'
       )
@@ -827,6 +962,23 @@ describe('VM today sort wording and query convergence', () => {
     }
   })
 })
+
+// 浅渲染继续核对最内层的 ConfirmDialog，覆盖模板转发的危险样式和对象标识。
+async function renderVmConfirmation(
+  element: ReactElement<Record<string, unknown>>
+) {
+  const { VmConfirmDialog } = await import('./vm-confirm-dialog')
+  expect(element.type).toBe(VmConfirmDialog)
+  const dialog = VmConfirmDialog(
+    element.props as React.ComponentProps<typeof VmConfirmDialog>
+  )
+  expect(dialog.type).toBe(
+    (await import('@/components/confirm-dialog')).ConfirmDialog
+  )
+  expect(dialog.props.destructive).toBe(true)
+  expect(dialog.props.title).toContain('vm-01')
+  return dialog
+}
 
 const defaultIsServer = environmentManager.isServer()
 
@@ -1543,42 +1695,23 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
     }
   )
 
-  it('registers zero cache observers in VmActionsProvider when slots are provided and one when omitted', async () => {
+  it('registers zero cache observers in VmActionsProvider when slots are provided and navigates directly on openDetail', async () => {
     const mountWithSlots = async (
       slots?: Array<{ id: string; name?: string }>
     ) => {
+      detailHarness.navigateSpy.mockReset()
       const h = await setupStatefulQueryHarness()
       h.client.setQueryData(['panel', 'me'], { role: 'admin' })
       h.client.setQueryData(['panel', 'vms'], {
         items: [{ id: 'vm-cache', name: 'from-cache' }],
       })
       const { VmActionsProvider } = await import('./vm-actions-provider')
-      const { VmDetailCard } = await import('./vm-detail-card')
-      const findDetailCard = (
-        node: ReactNode
-      ): ReactElement<{ vm: { id: string; name?: string } | null }> | null => {
-        if (!node || typeof node !== 'object') return null
-        if (Array.isArray(node)) {
-          for (const c of node) {
-            const hit = findDetailCard(c)
-            if (hit) return hit
-          }
-          return null
-        }
-        const el = node as ReactElement<{
-          children?: ReactNode
-          vm?: { id: string; name?: string } | null
-        }>
-        if (el.type === VmDetailCard) return el as never
-        return findDetailCard(el.props?.children)
-      }
       try {
-        let tree = h.render(VmActionsProvider, { slots, children: null })
+        const tree = h.render(VmActionsProvider, { slots, children: null })
         const ctxEl = tree as ReactElement<{
           value: { openDetail: (vm: { id: string }) => void }
         }>
         ctxEl.props.value.openDetail({ id: 'vm-external' })
-        tree = h.render(VmActionsProvider, { slots, children: null })
         const observers =
           h.client
             .getQueryCache()
@@ -1586,7 +1719,7 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
             ?.getObserversCount() ?? 0
         return {
           observers,
-          detailVm: findDetailCard(tree)?.props.vm ?? null,
+          navCalls: detailHarness.navigateSpy.mock.calls.slice(),
         }
       } finally {
         h.unmount()
@@ -1597,10 +1730,9 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
       { id: 'vm-external', name: 'from-prop' },
     ])
     expect(withExternal.observers).toBe(0)
-    expect(withExternal.detailVm).toEqual({
-      id: 'vm-external',
-      name: 'from-prop',
-    })
+    expect(withExternal.navCalls).toEqual([
+      [{ to: '/vm/$id', params: { id: 'vm-external' } }],
+    ])
 
     const withoutExternal = await mountWithSlots(undefined)
     expect(withoutExternal.observers).toBe(1)
@@ -1661,6 +1793,318 @@ describe('VM destructive action confirmations', () => {
     vi.doUnmock('@tanstack/react-query')
     vi.doUnmock('sonner')
     vi.doUnmock('@/lib/api')
+  })
+
+  it('ignores only the generated export timestamps when comparing JSON drafts', async () => {
+    const { exportBaseline } = await import('./use-json-draft')
+    const credential = (time: string) => ({
+      source: 'oauth',
+      export: {
+        exported_at: time,
+        account: { exported_at: 'saved', token: 'a' },
+      },
+    })
+    const pack = (time: string) => ({
+      exported_at: time,
+      credential: credential(time),
+      other: { exported_at: 'saved' },
+    })
+    const original = pack('first')
+    const baseline = exportBaseline(original, 'package')
+    expect(exportBaseline(credential('first'), 'credential')).toBe(
+      exportBaseline(credential('next'), 'credential')
+    )
+    expect(baseline).toBe(exportBaseline(pack('next'), 'package'))
+    expect(original).toEqual(pack('first'))
+    const changed = pack('next')
+    changed.credential.export.account.token = 'b'
+    expect(exportBaseline(changed, 'package')).not.toBe(baseline)
+    expect(exportBaseline(changed.credential, 'credential')).not.toBe(
+      exportBaseline(credential('first'), 'credential')
+    )
+    expect(
+      exportBaseline(
+        { ...original, other: { exported_at: 'changed' } },
+        'package'
+      )
+    ).not.toBe(baseline)
+  })
+
+  it('keeps the original owner-derived supplier ID with the edited name until explicitly reloaded', async () => {
+    const h = await setupStatefulQueryHarness()
+    const write = vi
+      .spyOn(
+        await import('@/features/import/gemini-operations'),
+        'useGeminiWrite'
+      )
+      .mockReturnValue(undefined)
+    const { SupplierTagDialog } =
+      await import('@/features/afo/supplier-tag-dialog')
+    const render = (owner: string, open = true) =>
+      h.render(SupplierTagDialog, {
+        vm: { id: 'cc-01', owner_user_id: owner },
+        slotDialog: true,
+        preserveDraft: true,
+        open,
+        onOpenChange: vi.fn(),
+      })
+    type Element = ReactElement<{
+      id?: string
+      value?: string
+      children?: ReactNode
+      disabled?: boolean
+      onClick?: () => void
+      onChange?: (event: { target: { value: string } }) => void
+    }>
+    function get(node: ReactNode, label: string): Element['props'] | undefined {
+      if (Array.isArray(node))
+        return node.map((child) => get(child, label)).find(Boolean)
+      const props = (node as Element | null)?.props
+      if (!props) return
+      if (props.id === label || props.children === label) return props
+      return get(props.children, label)
+    }
+    try {
+      const initial = render('bob')
+      expect(get(initial, 'afo-supplier-id')?.value).toBe('bob')
+      get(initial, 'afo-supplier-name')?.onChange?.({
+        target: { value: 'BobName' },
+      })
+      get(render('bob'), 'afo-supplier-email')?.onChange?.({
+        target: { value: 'bob@example.test' },
+      })
+      render('alice', false)
+      const stale = render('alice')
+      expect(get(stale, 'afo-supplier-id')?.value).toBe('bob')
+      expect(get(stale, 'afo-supplier-name')?.value).toBe('BobName')
+      expect(get(stale, 'afo-supplier-email')?.value).toBe('bob@example.test')
+      expect(get(stale, '保存标记')?.disabled).toBe(true)
+      get(stale, '保存标记')?.onClick?.()
+      expect(h.client.isMutating()).toBe(0)
+      get(stale, '放弃旧草稿并载入最新标记')?.onClick?.()
+      const latest = render('alice')
+      expect(get(latest, 'afo-supplier-id')?.value).toBe('alice')
+      expect(get(latest, 'afo-supplier-name')?.value).toBe('')
+      expect(get(latest, 'afo-supplier-email')?.value).toBe('')
+    } finally {
+      write.mockRestore()
+      h.unmount()
+    }
+  })
+
+  it.each([
+    ['other', 'source'],
+    ['account', 'new source'],
+  ])(
+    'expires JSON drafts on account or source replacement (%s, %s)',
+    async (account, source) => {
+      const h = await setupStatefulQueryHarness()
+      const { useJsonDraft } = await import('./use-json-draft')
+      const drafts = new Map()
+      function Host({ account, source }: { account: string; source: string }) {
+        const draft = useJsonDraft(
+          drafts,
+          'vm',
+          { id: 'vm', key: account },
+          source,
+          source
+        )
+        return (
+          <button
+            disabled={draft.expired}
+            onClick={() => draft.setDraft('edited')}
+          >
+            {draft.text}
+          </button>
+        )
+      }
+      const render = (account: string, source: string) =>
+        (
+          h.render(Host, { account, source }) as ReactElement<{
+            children: string
+            disabled: boolean
+            onClick: () => void
+          }>
+        ).props
+      try {
+        render('account', 'source').onClick()
+        expect(render('account', 'source').children).toBe('edited')
+        expect(render(account, source)).toMatchObject({
+          children: source,
+          disabled: true,
+        })
+        expect(drafts.get('vm')).toBe('expired')
+        expect(render('account', 'source').disabled).toBe(true)
+      } finally {
+        h.unmount()
+      }
+    }
+  )
+
+  it('settles a late owner receipt without locking or closing the next assignment', async () => {
+    const h = await setupStatefulQueryHarness()
+    h.client.setQueryData(['panel', 'me'], { role: 'admin' })
+    const { VmActionsProvider } = await import('./vm-actions-provider')
+    const { VmAssignOwnerDialog } = await import('./vm-assign-owner-dialog')
+    const first = { id: 'cc-02' },
+      second = { id: 'gpt-01' }
+    const render = (slots = [first, second]) =>
+      h.render(VmActionsProvider, { slots, children: null }) as ReactElement<{
+        value: { openAssignOwner: (vm: typeof first) => void }
+        children: ReactNode[]
+      }>
+    const assignment = (tree: ReturnType<typeof render>) => {
+      const elements = tree.props.children.flatMap(
+        (node) =>
+          (node as ReactElement<{ children: ReactNode[] }> | null)?.props
+            ?.children ?? []
+      )
+      return (
+        elements.find(
+          (node) => (node as ReactElement)?.type === VmAssignOwnerDialog
+        ) as ReactElement<React.ComponentProps<typeof VmAssignOwnerDialog>>
+      ).props
+    }
+    let finish!: (response: unknown) => void
+    h.apiMock.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve
+        })
+    )
+    try {
+      render().props.value.openAssignOwner(first)
+      const original = assignment(render())
+      original.onConfirm('alice')
+      original.onConfirm('alice')
+      await vi.waitFor(() => expect(h.apiMock).toHaveBeenCalledTimes(1))
+      render([second]).props.value.openAssignOwner(second)
+      expect(assignment(render([second]))).toMatchObject({
+        vm: second,
+        open: true,
+        pending: false,
+      })
+      finish({ vm: { id: 'receipt-owner' } })
+      await vi.waitFor(() => expect(h.client.isMutating()).toBe(0))
+      expect(h.toastMock.success).toHaveBeenCalledWith(
+        expect.stringContaining('receipt-owner')
+      )
+      expect(assignment(render([second]))).toMatchObject({
+        vm: second,
+        open: true,
+        pending: false,
+      })
+    } finally {
+      h.unmount()
+    }
+  })
+
+  it('deduplicates each detail job until its own settlement and tracks every pending write', async () => {
+    const h = await setupStatefulQueryHarness()
+    const { useVmWrite } = await import('./use-vm-write')
+    const finish = new Map<string, () => void>()
+    const request = vi.fn(
+      (key: string) => new Promise<void>((resolve) => finish.set(key, resolve))
+    )
+    function Host({ path }: { path: string }) {
+      const write = useVmWrite('source', (key: string) => key, {
+        mutationFn: request,
+        lockKey: (key) => key,
+      })
+      return <button onClick={() => write.mutateAsync(path)} />
+    }
+    const submit = (path: string) => {
+      const button = h.render(Host, { path }) as ReactElement<{
+        onClick: () => Promise<void>
+      }>
+      return button.props.onClick
+    }
+    const pending = () =>
+      h.client.isMutating({ predicate: (m) => m.meta?.vmWrite === 'source' })
+    const probeClick = submit('/probe')
+    const probe = probeClick()
+    await expect(probeClick()).rejects.toThrow('操作正在进行')
+    const stopClick = submit('/stop')
+    const stop = stopClick()
+    await expect(stopClick()).rejects.toThrow('操作正在进行')
+    expect(pending()).toBe(2)
+    expect(request.mock.calls.map(([path]) => path)).toEqual([
+      '/probe',
+      '/stop',
+    ])
+    finish.get('/stop')!()
+    await stop
+    expect(pending()).toBe(1)
+    await expect(submit('/probe')()).rejects.toThrow('操作正在进行')
+    const retry = submit('/stop')()
+    await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(3))
+    finish.get('/probe')!()
+    await probe
+    expect(pending()).toBe(1)
+    finish.get('/stop')!()
+    await retry
+    expect(pending()).toBe(0)
+    h.unmount()
+  })
+
+  it('keeps a submitted VM write in the cache and reports the receipt after unmount', async () => {
+    const h = await setupStatefulQueryHarness()
+    const { useVmWrite } = await import('./use-vm-write')
+    let finish!: (value: { vm: { id: string } }) => void
+    const request = vi.fn(
+      () =>
+        new Promise<{ vm: { id: string } }>((resolve) => {
+          finish = resolve
+        })
+    )
+    function Host() {
+      const write = useVmWrite('source', '分配给租户', { mutationFn: request })
+      return <button onClick={() => write.mutate()}>分配</button>
+    }
+    const button = h.render(Host, {}) as ReactElement<{ onClick: () => void }>
+    button.props.onClick()
+    button.props.onClick()
+    await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(1))
+    h.unmount()
+    const filters = {
+      predicate: (m: { meta?: Record<string, unknown> }) =>
+        m.meta?.vmWrite === 'source',
+    }
+    expect(h.client.isMutating(filters)).toBe(1)
+    finish({ vm: { id: 'receipt' } })
+    await vi.waitFor(() => expect(h.client.isMutating(filters)).toBe(0))
+    expect(h.toastMock.success).toHaveBeenCalledWith(
+      '槽位 receipt · 分配给租户成功。'
+    )
+  })
+
+  it('invalidates an open confirmation even when the original value later returns', async () => {
+    const h = await setupStatefulQueryHarness()
+    const { useBoundConfirm } = await import('./use-vm-write')
+    function Host({ proxy }: { proxy: string }) {
+      const [open, setOpen] = useBoundConfirm(['vm-01', proxy])
+      return (
+        <button aria-expanded={open} onClick={() => setOpen(true)}>
+          解绑
+        </button>
+      )
+    }
+    const render = (proxy: string) =>
+      (
+        h.render(Host, { proxy }) as ReactElement<{
+          onClick: () => void
+          'aria-expanded': boolean
+        }>
+      ).props
+    try {
+      render('a').onClick()
+      expect(render('a')['aria-expanded']).toBe(true)
+      expect(render('b')['aria-expanded']).toBe(false)
+      expect(render('a')['aria-expanded']).toBe(false)
+      expect(h.toastMock.warning).toHaveBeenCalledTimes(1)
+    } finally {
+      h.unmount()
+    }
   })
 
   it('prevents duplicate PATCH calls when ClearManualExpiry ConfirmDialog confirm fires twice rapidly and allows retry after error', async () => {
@@ -1885,8 +2329,15 @@ describe('VM destructive action confirmations', () => {
         onDelete: vi.fn(),
         children: null,
       })
+      const { VmConfirmDialog } = await import('./vm-confirm-dialog')
+      const recoverTree = await renderVmConfirmation(
+        findNodes(
+          providerTree,
+          (el) => el.type === VmConfirmDialog && el.props.open === true
+        )[0]
+      )
       const recoverDialog = findNodes(
-        providerTree,
+        recoverTree,
         (el) => el.type === ConfirmDialog && el.props.open === true
       )[0]
       expect(recoverDialog).toBeDefined()
@@ -1944,8 +2395,20 @@ describe('VM destructive action confirmations', () => {
           ) => void
         )(vm1, row1Trigger)
         listTree = hList.render(VmListPage, {})
-        const delDlg = findNodes(
+        const { VmDeleteDialog } = await import('./vm-delete-dialog')
+        const deletion = findNodes(
           listTree,
+          (el) => el.type === VmDeleteDialog
+        )[0]
+        expect(deletion).toBeDefined()
+        const deleteTree = await renderVmConfirmation(
+          VmDeleteDialog(
+            deletion.props as React.ComponentProps<typeof VmDeleteDialog>
+          )
+        )
+        expect(deleteTree.props.initialFocusRef).toBeDefined()
+        const delDlg = findNodes(
+          deleteTree,
           (el) => el.type === ListConfirmDialog && el.props.open === true
         )[0]
         expect(delDlg).toBeDefined()
@@ -1959,6 +2422,617 @@ describe('VM destructive action confirmations', () => {
       h.unmount()
     }
   })
+
+  const findScheduleNodes = (
+    node: ReactNode,
+    pred: (el: ReactElement<Record<string, unknown>>) => boolean
+  ): ReactElement<Record<string, unknown>>[] => {
+    const out: ReactElement<Record<string, unknown>>[] = []
+    const walk = (n: ReactNode) => {
+      if (!n || typeof n !== 'object') return
+      if (Array.isArray(n)) {
+        n.forEach(walk)
+        return
+      }
+      const el = n as ReactElement<Record<string, unknown>>
+      if (pred(el)) out.push(el)
+      if (el.props?.children) walk(el.props.children as ReactNode)
+    }
+    walk(node)
+    return out
+  }
+
+  it('keeps the slot header and supports global dialogs with their own focus and Escape handling', async () => {
+    const { VmDialog } = await import('./vm-dialog')
+    const content = vi
+      .spyOn(await import('@/components/ui/dialog'), 'DialogContent')
+      .mockImplementation(({ children }) => <div>{children}</div>)
+    const props = {
+      open: true,
+      title: '操作',
+      onOpenChange: vi.fn(),
+      children: '正文',
+    }
+    try {
+      const slot = renderToStaticMarkup(
+        <VmDialog {...props} vm={{ id: 'vm-01', name: 'Alpha' }} />
+      )
+      expect(slot).toContain('Alpha')
+      expect(slot).toContain('<code>vm-01</code>')
+      expect(slot).toContain('关闭')
+      expect(slot).not.toMatch(/<button[^>]*disabled=""/)
+      expect(content.mock.calls[0][0].onEscapeKeyDown).toBeUndefined()
+      const focus = vi.fn()
+      const escape = vi.fn()
+      const global = renderToStaticMarkup(
+        <VmDialog
+          {...props}
+          description={<strong>全局范围</strong>}
+          closeLabel='完成'
+          initialFocusRef={{ current: { focus } as unknown as HTMLElement }}
+          onEscapeKeyDown={escape}
+        />
+      )
+      expect(global).toContain('<strong>全局范围</strong>')
+      expect(global).not.toContain('<code>')
+      expect(global).not.toContain('Claude')
+      expect(global).toContain('完成')
+      const dialog = content.mock.calls[1][0]
+      expect(dialog.onEscapeKeyDown).toBe(escape)
+      dialog.onOpenAutoFocus?.(new Event('focus'))
+      expect(focus).toHaveBeenCalledWith({ preventScroll: true })
+      const locked = renderToStaticMarkup(
+        <VmDialog
+          {...props}
+          description='兑换'
+          closeLabel='取消'
+          closeDisabled
+        />
+      )
+      expect(locked).toMatch(/<button[^>]*disabled=""/)
+      expect(locked).toContain('取消')
+      expect(locked).not.toContain('inert=""')
+      expect(content.mock.calls[2][0].showCloseButton).toBe(false)
+      expect(content.mock.calls[2][0]['aria-busy']).toBe(false)
+    } finally {
+      content.mockRestore()
+    }
+  })
+
+  it('keeps focus in the dialog only when a disabled control loses it to the body', () => {
+    class Control {
+      disabled = false
+      matches(selector: string) {
+        return selector === ':disabled' && this.disabled
+      }
+    }
+    vi.stubGlobal('HTMLElement', Control)
+    const target = new Control()
+    const body = new Control()
+    const ownerDocument = { body, activeElement: body }
+    const dialog = Object.assign(new EventTarget(), {
+      ownerDocument,
+      dataset: { state: 'open' },
+      ariaBusy: 'false',
+      ariaHidden: 'false',
+    })
+    const focus = vi.fn()
+    const detach = keepFocusOnDisable(dialog as unknown as HTMLElement, {
+      current: { focus } as unknown as HTMLButtonElement,
+    })
+    const blur = (relatedTarget: Control | null = null) => {
+      const event = new Event('focusout')
+      Object.defineProperties(event, {
+        target: { value: target },
+        relatedTarget: { value: relatedTarget },
+      })
+      dialog.dispatchEvent(event)
+    }
+    blur()
+    target.disabled = true
+    blur(new Control())
+    ownerDocument.activeElement = new Control()
+    blur()
+    ownerDocument.activeElement = body
+    dialog.ariaHidden = 'true'
+    blur()
+    dialog.ariaHidden = 'false'
+    dialog.ariaBusy = 'true'
+    blur()
+    dialog.ariaBusy = 'false'
+    dialog.dataset.state = 'closed'
+    blur()
+    expect(focus).not.toHaveBeenCalled()
+
+    dialog.dataset.state = 'open'
+    blur()
+    expect(focus).toHaveBeenCalledWith({ preventScroll: true })
+    detach()
+    blur()
+    expect(focus).toHaveBeenCalledTimes(1)
+  })
+
+  it('blocks stale GPT imports while reading and retains the last usable draft on read failure', async () => {
+    const h = await setupStatefulQueryHarness()
+    const { CodexCredentialPanel } = await import('./codex-credential-panel')
+    const render = () =>
+      h.render(CodexCredentialPanel, { vm: { id: 'vm-b', platform: 'openai' } })
+    const field = (id: string) =>
+      findScheduleNodes(render(), (el) => el.props.id === id)[0].props
+    const select = (name: string, text: () => Promise<string>) => {
+      const file = findScheduleNodes(
+        render(),
+        (el) => el.props.type === 'file'
+      )[0]
+      ;(file.props.onChange as (event: unknown) => void)({
+        target: { files: [{ name, size: 3, text }] },
+      })
+    }
+    const submit = () =>
+      findScheduleNodes(
+        render(),
+        (el) => el.props.children === '导入 GPT OAuth'
+      )[0].props
+    try {
+      const mode = findScheduleNodes(
+        render(),
+        (el) => el.props.value === 'oauth'
+      )[0]
+      ;(mode.props.onChange as (value: string) => void)('json')
+      ;(field('codex-import-text').onChange as (event: unknown) => void)({
+        target: { value: 'OLD' },
+      })
+      select('broken.json', async () => {
+        throw new Error('mock')
+      })
+      await Promise.resolve()
+      expect(field('codex-import-text').value).toBe('OLD')
+      expect(JSON.stringify(render())).toContain('文件读取失败')
+      const oldClick = submit().onClick as () => void
+      let finish!: (value: string) => void
+      select(
+        'new.json',
+        () =>
+          new Promise((resolve) => {
+            finish = resolve
+          })
+      )
+      expect(submit().disabled).toBe(true)
+      expect(JSON.stringify(render())).toContain('new.json')
+      oldClick()
+      await Promise.resolve()
+      expect(h.apiMock).not.toHaveBeenCalled()
+      finish('NEW')
+      await Promise.resolve()
+      expect(submit().disabled).toBe(false)
+      select('bad.json', async () => {
+        throw new Error('mock')
+      })
+      await Promise.resolve()
+      expect(JSON.stringify(render())).toContain('文件读取失败')
+      expect(JSON.stringify(render())).toContain('new.json')
+      expect(h.apiMock).not.toHaveBeenCalled()
+      h.apiMock.mockRejectedValue(new Error('mock import failure'))
+      const click = submit().onClick as () => void
+      click()
+      click()
+      await vi.waitFor(() => expect(h.apiMock).toHaveBeenCalledTimes(1))
+      expect(h.apiMock).toHaveBeenCalledWith('/api/panel/vms/import', {
+        method: 'POST',
+        body: JSON.stringify({
+          vm_id: 'vm-b',
+          type: 'codex',
+          mode: 'json',
+          auth_json: 'NEW',
+        }),
+      })
+    } finally {
+      h.unmount()
+    }
+  })
+
+  it.each(['test', 'recovery'])(
+    'suppresses a cached healthy sample during and after a failed %s recheck',
+    async (surface) => {
+      const h = await setupStatefulQueryHarness({ retry: false })
+      const { TestChatResultCard } = await import('./test-chat-result-card')
+      const { default: VmRecoveryPanel } = await import('./vm-recovery-panel')
+      const { firstFailingCheck, firstRecoverFailure } =
+        await import('./vm-recovery-types')
+      const { LifeBuoy } = await import('lucide-react')
+      const { VmRecoveryDialog } = await import('./vm-recovery-dialog')
+      const vm = { id: 'vm-a' }
+      const queryKey = ['panel', 'vm', vm.id, 'diagnose']
+      const checked_at = '2026-12-11T10:00:00Z'
+      h.client.setQueryDefaults(queryKey, { staleTime: Infinity })
+      h.client.setQueryData(queryKey, { ok: true, checked_at, checks: [] })
+      const view = () =>
+        JSON.stringify(
+          surface === 'test'
+            ? h.render(TestChatResultCard, {
+                bindings: { LifeBuoy, VmRecoveryDialog, firstFailingCheck },
+                vm,
+                running: false,
+                result: {
+                  ok: false,
+                  status: 503,
+                  error: { message: '503 failure' },
+                  log: [],
+                },
+              })
+            : h.render(VmRecoveryPanel, {
+                vm,
+                firstFailingCheck,
+                firstRecoverFailure,
+              })
+        )
+      try {
+        expect(view()).toContain(checked_at)
+        expect(view()).toContain('正常')
+        let reject!: (error: Error) => void
+        h.apiMock.mockImplementation(
+          () =>
+            new Promise((_, fail) => {
+              reject = fail
+            })
+        )
+        const recheck = h.client.refetchQueries({ queryKey })
+        expect(view()).toContain('正在检查')
+        expect(view()).not.toContain('正常')
+        reject(new Error('MOCK error'))
+        await recheck
+        expect(h.client.getQueryData(queryKey)).toMatchObject({ ok: true })
+        expect(view()).toContain('MOCK error')
+        expect(view()).not.toContain('正常')
+      } finally {
+        h.unmount()
+      }
+    }
+  )
+
+  it.each([
+    ['anthropic', 'onModelChange', 'another', 'first'],
+    ['anthropic', 'onPromptChange', 'Z', 'hello'],
+    ['anthropic', 'onMaxTokensChange', 128, 8192],
+    ['openai', 'onReasoningEffortChange', 'high', 'medium'],
+  ] as const)(
+    'tracks new schedule edits across visibility changes: %s %s',
+    async (platform, field, value, initial) => {
+      const h = await setupStatefulQueryHarness()
+      const { VmTestSchedule } = await import('./vm-test-schedule')
+      const { VmTestParameters } = await import('./detail-test-tab')
+      h.client.setQueryData(['panel', 'me'], { role: 'admin' })
+      h.client.setQueryData(['panel', 'vm', 'vm-01', 'test-schedule'], {
+        schedule: null,
+      })
+      h.client.setQueryData(['panel', 'test-schedule', 'default'], {
+        schedule: null,
+      })
+      h.apiMock.mockResolvedValue({ schedule: null })
+      const renderPlan = (active: boolean) =>
+        h.render(VmTestSchedule, {
+          vm: { id: 'vm-01', platform } as never,
+          models: [{ id: 'first' }, { id: 'another' }],
+          active,
+        })
+      const dirty = (tree: ReactNode) =>
+        findScheduleNodes(tree, (el) => el.props.children === '未保存').length >
+        0
+      try {
+        const tree = renderPlan(true)
+        expect(dirty(tree)).toBe(false)
+        const [params] = findScheduleNodes(
+          tree,
+          (el) => el.type === VmTestParameters
+        )
+        const edit = params.props[field] as (next: string | number) => void
+        edit(value)
+        expect(dirty(renderPlan(true))).toBe(true)
+        renderPlan(false)
+        expect(h.seenQueryOpts.slice(-2)).toMatchObject([
+          { enabled: false, refetchInterval: false },
+          { enabled: false },
+        ])
+        expect(dirty(renderPlan(true))).toBe(true)
+        edit(initial)
+        expect(dirty(renderPlan(true))).toBe(false)
+      } finally {
+        h.unmount()
+      }
+    }
+  )
+
+  it.each([
+    ['untouched', false, '保存计划', false],
+    ['edited then reset', true, '重置草稿', false],
+    ['edited then rebuilt', true, '重建并启用', true],
+    ['edited then paused', true, '重建为暂停计划', false],
+    ['never saved', true, '保存计划', false],
+  ] as const)(
+    'reconciles an empty schedule after reopen: %s',
+    async (scenario, edited, action, expectedEnabled) => {
+      const h = await setupStatefulQueryHarness()
+      const { VmTestSchedule } = await import('./vm-test-schedule')
+      const { VmTestParameters } = await import('./detail-test-tab')
+      const { TimezonePicker } = await import('./timezone-picker')
+      const { Button } = await import('@/components/ui/button')
+      const key = ['panel', 'vm', 'vm-01', 'test-schedule']
+      const existing = scenario !== 'never saved'
+      const original = {
+        enabled: true,
+        frequency: 'weekly',
+        weekdays: [2],
+        time: '11:00',
+        timezone: 'Asia/Shanghai',
+        mode: 'preheat',
+        auto_renew: true,
+        model: 'old',
+        prompt: 'E',
+        max_tokens: 128,
+      }
+      h.client.setQueryData(['panel', 'me'], { role: 'admin' })
+      h.client.setQueryData(key, { schedule: existing ? original : null })
+      h.client.setQueryData(['panel', 'test-schedule', 'default'], {
+        schedule: null,
+      })
+      let server = existing ? original : null
+      h.apiMock.mockImplementation(async (path, options) => {
+        if (path.endsWith('/default')) return { schedule: null }
+        if (options?.method === 'PUT') server = JSON.parse(options.body)
+        return { schedule: server }
+      })
+      const render = (active = true) => {
+        const tree = h.render(VmTestSchedule, {
+          vm: { id: 'vm-01' } as never,
+          models: [{ id: 'first' }],
+          active,
+        })
+        const [params] = findScheduleNodes(
+          tree,
+          (el) => el.type === VmTestParameters
+        )
+        const [toggle] = findScheduleNodes(
+          tree,
+          (el) => el.props['aria-label'] === '启用定时测试'
+        )
+        const [timezone] = findScheduleNodes(
+          tree,
+          (el) => el.type === TimezonePicker
+        )
+        const buttons = findScheduleNodes(tree, (el) => el.type === Button)
+        return {
+          params: params.props,
+          enabled: toggle.props.checked,
+          toggle: toggle.props.onCheckedChange as (checked: boolean) => void,
+          setZone: timezone.props.onChange as (zone: string) => void,
+          dirty:
+            findScheduleNodes(tree, (el) => el.props.children === '未保存')
+              .length > 0,
+          deleted:
+            findScheduleNodes(
+              tree,
+              (el) =>
+                el.props.role === 'alert' &&
+                JSON.stringify(el.props.children).includes('原计划已被删除')
+            ).length > 0,
+          button: (label: string) =>
+            buttons.find((el) =>
+              JSON.stringify(el.props.children).includes(label)
+            )?.props,
+        }
+      }
+      try {
+        render()
+        const initial = render()
+        expect(initial.enabled).toBe(existing)
+        if (edited) (initial.params.onPromptChange as (s: string) => void)('Z')
+        render(false)
+        server = null
+        h.client.setQueryData(key, { schedule: null })
+        render()
+        render(false)
+        const reopened = render()
+        expect(reopened).toMatchObject({
+          enabled: existing && edited,
+          dirty: edited,
+          deleted: existing && edited,
+          params: {
+            model: existing && edited ? 'old' : 'first',
+            prompt: edited ? 'Z' : 'hello',
+            maxTokens: existing && edited ? 128 : 8192,
+          },
+        })
+        if (existing && edited) {
+          expect(reopened.button('保存计划')).toBeUndefined()
+          expect(reopened.button('同步到全部槽')?.disabled).toBe(true)
+          expect(reopened.button('同步到本槽')?.disabled).toBe(true)
+          if (action === '重置草稿')
+            (reopened.button(action)?.onClick as () => void)()
+          if (action === '重建为暂停计划') reopened.toggle(false)
+        }
+        render().setZone('Asia/Tokyo')
+        const rebuild = action.startsWith('重建')
+        const save = render().button(rebuild ? action : '保存计划')
+        expect(save?.disabled).toBe(false)
+        ;(save?.onClick as () => void)()
+        await vi.waitFor(() =>
+          expect(server).toMatchObject({
+            enabled: expectedEnabled,
+            timezone: 'Asia/Tokyo',
+            model: rebuild ? 'old' : 'first',
+            prompt: rebuild || !existing ? 'Z' : 'hello',
+            max_tokens: rebuild ? 128 : 8192,
+            mode: rebuild ? 'preheat' : 'test',
+            auto_renew: rebuild,
+            frequency: rebuild ? 'weekly' : 'daily',
+          })
+        )
+        expect(render().deleted).toBe(false)
+      } finally {
+        h.unmount()
+      }
+    }
+  )
+
+  it('locks a pending plan across reopen and only advances the saved baseline on success', async () => {
+    const h = await setupStatefulQueryHarness()
+    const { VmTestSchedule } = await import('./vm-test-schedule')
+    const { VmTestParameters } = await import('./detail-test-tab')
+    const { Button } = await import('@/components/ui/button')
+    const key = ['panel', 'vm', 'vm-01', 'test-schedule']
+    const schedule = {
+      enabled: true,
+      frequency: 'daily',
+      time: '09:00',
+      timezone: 'Asia/Shanghai',
+      model: 'first',
+      prompt: 'E',
+      max_tokens: 128,
+    }
+    h.client.setQueryData(['panel', 'me'], { role: 'admin' })
+    h.client.setQueryData(key, { schedule })
+    h.client.setQueryData(['panel', 'test-schedule', 'default'], {
+      schedule: null,
+    })
+    let finish!: () => void
+    const pending = new Promise<void>((resolve) => {
+      finish = resolve
+    })
+    let saved = schedule
+    h.apiMock.mockImplementation(async (_path, options) => {
+      if (options?.method === 'PUT') {
+        await pending
+        saved = JSON.parse(options.body)
+      }
+      return { schedule: saved }
+    })
+    const renderPlan = (active = true) => {
+      const tree = h.render(VmTestSchedule, {
+        vm: { id: 'vm-01' } as never,
+        models: [{ id: 'first' }],
+        active,
+      })
+      const [params] = findScheduleNodes(
+        tree,
+        (el) => el.type === VmTestParameters
+      )
+      const [save] = findScheduleNodes(
+        tree,
+        (el) =>
+          el.type === Button &&
+          JSON.stringify(el.props.children).includes('保存计划')
+      )
+      return {
+        params: params.props,
+        save: save.props.onClick as () => void,
+        dirty:
+          findScheduleNodes(tree, (el) => el.props.children === '未保存')
+            .length > 0,
+      }
+    }
+    try {
+      renderPlan()
+      const edit = renderPlan().params.onPromptChange as (value: string) => void
+      edit('V')
+      renderPlan().save()
+      await vi.waitFor(() =>
+        expect(h.apiMock).toHaveBeenCalledWith(
+          '/api/panel/vms/vm-01/test-schedule',
+          expect.objectContaining({ method: 'PUT' })
+        )
+      )
+      renderPlan(false)
+      expect(renderPlan().params.disabled).toBe(true)
+      // A queued input event can still reach the previous handler after the UI locks.
+      edit('W')
+      finish()
+      await vi.waitFor(() => expect(renderPlan().params.disabled).toBe(false))
+      expect(h.client.getQueryData(key)).toMatchObject({
+        schedule: { prompt: 'V' },
+      })
+      expect(renderPlan()).toMatchObject({
+        params: { prompt: 'W' },
+        dirty: true,
+      })
+    } finally {
+      finish()
+      h.unmount()
+    }
+  })
+
+  it.each(['anthropic', 'openai'])(
+    'saves only the timezone change after a temporary %s chat',
+    async (platform) => {
+      const h = await setupStatefulQueryHarness()
+      const codex = platform === 'openai'
+      const plan = {
+        enabled: true,
+        frequency: 'daily',
+        time: '09:00',
+        timezone: 'Asia/Shanghai',
+        model: codex ? 'gpt-scheduled' : 'claude-scheduled',
+        prompt: 'SCHEDULED',
+        ...(codex ? { reasoning_effort: 'high' } : { max_tokens: 128 }),
+      }
+      h.client.setQueryData(['panel', 'me'], { role: 'admin' })
+      h.client.setQueryData(['panel', 'vm', 'vm-01', 'test-schedule'], {
+        schedule: plan,
+      })
+      h.client.setQueryData(['panel', 'test-schedule', 'default'], {
+        schedule: null,
+      })
+      h.apiMock.mockResolvedValue({ schedule: plan })
+      const { VmTestSchedule } = await import('./vm-test-schedule')
+      const { TimezonePicker } = await import('./timezone-picker')
+      const { Button } = await import('@/components/ui/button')
+      try {
+        // Simulate the old caller forwarding every temporary chat field, including a different model catalog.
+        const props = {
+          vm: { id: 'vm-01', platform } as never,
+          models: [{ id: 'temporary' }],
+          model: 'temporary',
+          prompt: 'Q',
+          maxTokens: 8192,
+          reasoningEffort: 'low',
+          onLoadSchedule: vi.fn(),
+          onPromptChange: vi.fn(),
+        }
+        h.render(VmTestSchedule, props)
+        const tree = h.render(VmTestSchedule, props)
+        const [timezone] = findScheduleNodes(
+          tree,
+          (el) => el.type === TimezonePicker
+        )
+        ;(timezone.props.onChange as (zone: string) => void)('Asia/Tokyo')
+        const [save] = findScheduleNodes(
+          h.render(VmTestSchedule, props),
+          (el) =>
+            el.type === Button &&
+            JSON.stringify(el.props.children).includes('保存计划')
+        )
+        ;(save.props.onClick as () => void)()
+        await vi.waitFor(() =>
+          expect(h.apiMock).toHaveBeenCalledWith(
+            '/api/panel/vms/vm-01/test-schedule',
+            expect.objectContaining({ method: 'PUT' })
+          )
+        )
+        const call = h.apiMock.mock.calls.find(
+          ([, options]) => (options as RequestInit)?.method === 'PUT'
+        )
+        expect(JSON.parse(String((call?.[1] as RequestInit).body))).toEqual({
+          ...plan,
+          timezone: 'Asia/Tokyo',
+          minute: 0,
+          weekdays: [1],
+          mode: 'test',
+          auto_renew: false,
+        })
+      } finally {
+        h.unmount()
+      }
+    }
+  )
 
   it('describes cross-type syncAll impact accurately and submits explicit auto_renew (both false and true)', async () => {
     const runSyncCase = async (
@@ -1987,24 +3061,6 @@ describe('VM destructive action confirmations', () => {
       const { ConfirmDialog } = await import('@/components/confirm-dialog')
       const { Button } = await import('@/components/ui/button')
       const { VmTestSchedule } = await import('./vm-test-schedule')
-      const findNodes = (
-        node: ReactNode,
-        pred: (el: ReactElement<Record<string, unknown>>) => boolean
-      ): ReactElement<Record<string, unknown>>[] => {
-        const out: ReactElement<Record<string, unknown>>[] = []
-        const walk = (n: ReactNode) => {
-          if (!n || typeof n !== 'object') return
-          if (Array.isArray(n)) {
-            n.forEach(walk)
-            return
-          }
-          const el = n as ReactElement<Record<string, unknown>>
-          if (pred(el)) out.push(el)
-          if (el.props?.children) walk(el.props.children as ReactNode)
-        }
-        walk(node)
-        return out
-      }
       try {
         const props = {
           vm: { id: 'vm-01', name: 'Slot 01' } as never,
@@ -2017,7 +3073,7 @@ describe('VM destructive action confirmations', () => {
           onLoadSchedule: vi.fn(),
         }
         let tree = h.render(VmTestSchedule, props)
-        const syncAllBtn = findNodes(
+        const syncAllBtn = findScheduleNodes(
           tree,
           (el) =>
             el.type === Button &&
@@ -2027,7 +3083,7 @@ describe('VM destructive action confirmations', () => {
         expect(syncAllBtn).toBeDefined()
         ;(syncAllBtn.props.onClick as () => void)()
         tree = h.render(VmTestSchedule, props)
-        const dialog = findNodes(
+        const dialog = findScheduleNodes(
           tree,
           (el) => el.type === ConfirmDialog && el.props.open === true
         )[0]
@@ -2155,8 +3211,15 @@ describe('VM destructive action confirmations', () => {
         ;(resetBtn.props.onClick as () => void)()
         expect(h.apiMock).not.toHaveBeenCalled()
         circuitTree = h.render(CircuitField, circuitProps)
+        const { VmConfirmDialog } = await import('./vm-confirm-dialog')
+        const circuitConfirm = await renderVmConfirmation(
+          findElements(
+            circuitTree,
+            (el) => el.type === VmConfirmDialog && el.props.open === true
+          )[0]
+        )
         const circuitDialog = findElements(
-          circuitTree,
+          circuitConfirm,
           (el) => el.type === ConfirmDialog && el.props.open === true
         )[0]
         expect(circuitDialog).toBeDefined()
@@ -2202,8 +3265,15 @@ describe('VM destructive action confirmations', () => {
           slots: [slot],
           children: null,
         })
+        const { VmConfirmDialog } = await import('./vm-confirm-dialog')
+        const recoverTree = await renderVmConfirmation(
+          findElements(
+            providerTree,
+            (el) => el.type === VmConfirmDialog && el.props.open === true
+          )[0]
+        )
         const recoverDialog = findElements(
-          providerTree,
+          recoverTree,
           (el) =>
             el.type === ConfirmDialog &&
             el.props.open === true &&
@@ -2476,5 +3546,422 @@ describe('VM destructive action confirmations', () => {
       clearIntervalSpy.mockRestore()
       vi.useRealTimers()
     }
+  })
+})
+
+describe('unified VM detail skeleton and quick look', () => {
+  afterEach(() => {
+    detailHarness.hooks = null
+    detailHarness.buttonClicks.length = 0
+    detailHarness.menuItems.length = 0
+    vi.restoreAllMocks()
+  })
+
+  it('renders unified 3-tab detail skeleton, unprovided rings, 7d chart, and opens test dialog without auto-sending', () => {
+    const apiMock = vi.mocked(api)
+    apiMock.mockReset()
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    client.setQueryData(['panel', 'me'], { role: 'admin' })
+    client.setQueryData(['panel', 'vms'], {
+      items: [
+        {
+          id: 'vm-01',
+          name: 'claude-prod-01',
+          state: 'running',
+          schedulable: true,
+          platform: 'anthropic',
+          credential_mode: 'oauth',
+          has_token: true,
+          has_refresh: true,
+          runtime_type: 'docker',
+          node_id: 'node-a',
+          node_name: 'Node A',
+        },
+      ],
+    })
+    client.setQueryData(['panel', 'vm', 'vm-01'], {
+      vm: {
+        id: 'vm-01',
+        name: 'claude-prod-01',
+        state: 'running',
+        schedulable: true,
+        platform: 'anthropic',
+        credential_mode: 'oauth',
+        has_token: true,
+        has_refresh: true,
+        runtime_type: 'docker',
+        node_id: 'node-a',
+        node_name: 'Node A',
+      },
+      account: {
+        tier: 'Max 20x',
+        email: 'ops@example.com',
+      },
+      billing: {
+        usage_stats: {
+          days: 7,
+          history: [
+            {
+              day: '2026-12-13',
+              requests: 12,
+              errors: 0,
+              total_cost: 1.5,
+              input_tokens: 100,
+              output_tokens: 50,
+              cache_read_tokens: 0,
+              cache_creation_tokens: 0,
+              duration_ms_sum: 2400,
+              duration_n: 12,
+            },
+            {
+              day: '2026-12-19',
+              requests: 8,
+              errors: 1,
+              total_cost: 0.9,
+              input_tokens: 80,
+              output_tokens: 40,
+              cache_read_tokens: 0,
+              cache_creation_tokens: 0,
+              duration_ms_sum: 1600,
+              duration_n: 8,
+            },
+          ],
+        },
+      },
+    })
+
+    detailHarness.hooks = { values: [], cursor: 0 }
+    const render = () => {
+      detailHarness.hooks!.cursor = 0
+      detailHarness.buttonClicks.length = 0
+      detailHarness.menuItems.length = 0
+      return renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <VmDetailBody id='vm-01' tab='overview' onTabChange={() => {}} />
+        </QueryClientProvider>
+      )
+    }
+
+    const html = render()
+    expect(html).toContain('claude-prod-01')
+    expect(html).toContain('官方额度')
+    expect(html).toContain('未提供')
+    expect(html).toContain('近 7 天请求')
+    expect(html).toContain('20')
+    expect(html).toContain('运行概览')
+    expect(html).toContain('账号与授权')
+    expect(html).toContain('网络与调度')
+    expect(html).toContain('健康检查')
+    expect(html).toContain('近期事件')
+    expect(html).toContain('role="img"')
+
+    const testBtn = detailHarness.buttonClicks.find(
+      (b) => b.label === '测试连接'
+    )
+    expect(testBtn).toBeDefined()
+    testBtn?.onClick?.()
+    expect(apiMock).not.toHaveBeenCalled()
+  })
+
+  it('filters tabs and more-menu actions by user vs admin, GPT vs Claude, and platform runtime', () => {
+    const setupClient = (
+      role: 'admin' | 'user' | 'super',
+      vmPatch: Record<string, unknown>,
+      desktopSupported?: boolean
+    ) => {
+      const client = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      })
+      client.setQueryData(['panel', 'me'], { role })
+      const vm = {
+        id: 'vm-01',
+        name: 'slot-01',
+        state: 'running',
+        schedulable: true,
+        has_token: true,
+        has_refresh: true,
+        ...vmPatch,
+      }
+      client.setQueryData(['panel', 'vms'], { items: [vm] })
+      client.setQueryData(['panel', 'vm', 'vm-01'], {
+        vm,
+        account: {},
+        desktop_supported: desktopSupported,
+      })
+
+      detailHarness.hooks = { values: [], cursor: 0 }
+      detailHarness.hooks.cursor = 0
+      detailHarness.menuItems.length = 0
+      const html = renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <VmDetailBody id='vm-01' tab='overview' onTabChange={() => {}} />
+        </QueryClientProvider>
+      )
+      return {
+        html,
+        labels: detailHarness.menuItems.map((m) => m.label),
+      }
+    }
+
+    const userView = setupClient('user', {
+      platform: 'anthropic',
+      credential_mode: 'oauth',
+      runtime_type: 'docker',
+    })
+    expect(userView.html).toContain('网络与调度')
+    expect(userView.html).not.toContain('网络出口')
+    expect(userView.labels).not.toContain('编辑名称')
+    expect(userView.labels).not.toContain('管理归属')
+    expect(userView.labels).not.toContain('运行维护')
+    expect(userView.labels).not.toContain('删除槽位')
+
+    const gptAdmin = setupClient(
+      'admin',
+      {
+        platform: 'openai',
+        credential_mode: 'codex_oauth',
+        runtime_type: 'remote',
+        node_platform: 'linux',
+      },
+      false
+    )
+    expect(gptAdmin.html).toContain('网络与调度')
+    expect(gptAdmin.labels).toContain('使用重置券')
+    expect(gptAdmin.labels).not.toContain('编辑凭据')
+    expect(gptAdmin.labels).not.toContain('初始化配置')
+    expect(gptAdmin.labels).not.toContain('管理宿主订阅')
+    expect(gptAdmin.labels).not.toContain('浏览器桌面')
+    expect(gptAdmin.labels).not.toContain('槽位终端')
+
+    const macClaudeAdmin = setupClient(
+      'admin',
+      {
+        platform: 'anthropic',
+        credential_mode: 'oauth',
+        runtime_type: 'host',
+        node_platform: 'darwin',
+      },
+      true
+    )
+    expect(macClaudeAdmin.labels).toContain('编辑凭据')
+    expect(macClaudeAdmin.labels).toContain('浏览器桌面')
+    expect(macClaudeAdmin.labels).not.toContain('槽位终端')
+    const native = setupClient('admin', { node_platform: 'darwin' })
+    expect(native.labels).not.toContain('浏览器桌面')
+    expect(native.labels).not.toContain('槽位终端')
+    expect(setupClient('admin', { runtime_type: 'kvm' }).labels).not.toContain(
+      '浏览器桌面'
+    )
+    const restricted = setupClient('super', {
+      circuit: {
+        state: 'open',
+        failures: 3,
+        threshold: 3,
+        open_until: Date.now() + 30000,
+      },
+    })
+    expect(restricted.labels).toEqual(['清除冷却 / 熔断'])
+    expect(setupClient('super', {}).html).not.toContain('更多操作')
+    expect(macClaudeAdmin.labels).not.toContain('管理宿主订阅')
+    expect(macClaudeAdmin.labels).not.toContain('使用重置券')
+  })
+
+  it('derives recent events strictly from existing timestamps without fabricating missing records', () => {
+    const emptyEvents = buildVmRecentEvents({
+      vm: { id: 'vm-empty' } as never,
+    })
+    expect(emptyEvents).toEqual([])
+
+    const events = buildVmRecentEvents({
+      vm: {
+        id: 'vm-01',
+        platform: 'anthropic',
+        credential_mode: 'oauth',
+        has_token: true,
+        last_probe_check: {
+          at: '2026-12-19T10:00:00Z',
+          ok: true,
+          summary: '200 OK',
+        },
+        refreshed_at: '2026-12-19T09:00:00Z',
+      } as never,
+      sessionTest: {
+        ok: true,
+        model: 'claude-sonnet-4-6',
+        durationMs: 420,
+        ttftMs: 180,
+        atMs: Date.parse('2026-12-19T11:00:00Z'),
+      },
+    })
+    expect(events.map((e) => e.kind)).toEqual(['test', 'quota', 'credential'])
+    expect(events[0]?.detail).toContain('首字耗时 180 ms')
+  })
+
+  it('compares sample times across quota sources without treating cache reads or credit lookups as samples', () => {
+    const older = '2026-12-19T08:00:00Z'
+    const newer = '2026-12-19T09:00:00Z'
+    const readAt = '2026-12-19T10:00:00Z'
+    const vm = {
+      id: 'vm-01',
+      platform: 'openai',
+      codex_credits: { fetched_at: readAt },
+      reset_credits: { fetched_at: readAt },
+    }
+    expect(buildVmRecentEvents({ vm })).toEqual([])
+    const acc = {
+      last_probe_check: {
+        via: 'passive-headers',
+        at: readAt,
+        data_at: older,
+        ok: true,
+      },
+      last_probe: { at: newer, ok: true },
+    }
+    expect(quotaEvidence(vm, acc)).toMatchObject({
+      sampledAt: Date.parse(newer),
+      passive: false,
+      passiveAt: Date.parse(older),
+    })
+    expect(
+      buildVmRecentEvents({ vm, acc }).map((event) => event.timeMs)
+    ).toEqual([Date.parse(newer)])
+    const events = buildVmRecentEvents({
+      vm: {
+        ...vm,
+        openai_degradation: {
+          status: 'unknown',
+          consecutive_degraded: 0,
+          last_probe_at: readAt,
+          last_probe_result: 'error',
+          last_probe_detail: 'timeout',
+        },
+      },
+    })
+    expect(events).toMatchObject([
+      { tone: 'warn', detail: 'timeout', title: 'Codex 降级检查失败' },
+    ])
+  })
+
+  it('keeps successful refresh, later errors and auto-stop cancellation on their own Shanghai clocks', () => {
+    const vm = {
+      id: 'slot',
+      refreshed_at: '2026-12-19T09:00:00Z',
+      refresh_error: 'invalid_grant',
+      refresh_error_at: '2026-12-19T13:00:00Z',
+    }
+    const autoStop = {
+      state: 'cancelled' as const,
+      reason: 'cancel',
+      detected_at: '2026-12-19T08:00:00Z',
+      due_at: '2026-12-19T12:00:00Z',
+      cancelled_at: '2026-12-19T11:00:00Z',
+      stopped_at: null,
+      remaining_sec: null,
+      attempts: 0,
+      last_error: null,
+    }
+    expect(buildVmRecentEvents({ vm, autoStop })).toMatchObject([
+      {
+        title: '凭据刷新失败',
+        timeText: '12-19 21:00:00',
+        detail: 'invalid_grant',
+      },
+      { title: '自动关机已取消', timeText: '12-19 19:00:00' },
+      { title: '凭据刷新成功', timeText: '12-19 17:00:00' },
+    ])
+    expect(
+      buildVmRecentEvents({ vm: { ...vm, refreshed_at: undefined } })
+    ).toMatchObject([{ title: '凭据刷新失败' }])
+    expect(
+      buildVmRecentEvents({
+        vm: { ...vm, refresh_error_at: undefined },
+        autoStop: { ...autoStop, cancelled_at: null },
+      })
+    ).toMatchObject([{ title: '凭据刷新成功' }])
+  })
+
+  it('keeps each ring on its own official or passive sample even when the summary is newer', () => {
+    const sample = {
+      sampled_at: '2026-12-19T08:30:00Z',
+      stale: true,
+      utilization: 0.5,
+      status: null,
+      reset: null,
+    }
+    const week = { ...sample, sampled_at: '2026-12-19T14:00:00Z', stale: false }
+    const vm = {
+      id: 'slot',
+      quota_observations: {
+        official: { '5h': sample, '7d': week, updated_at: week.sampled_at },
+        passive: { '5h': null, '7d': null },
+      },
+    }
+    expect(windowSample(vm, '5h')).toMatchObject({
+      clock: '12-19 16:30:00',
+      stale: true,
+    })
+    expect(windowSample(vm, '7d')).toMatchObject({
+      clock: '12-19 22:00:00',
+      stale: false,
+    })
+    expect(windowSample(vm, '24h')).toBeNull()
+    const missing = {
+      ...vm,
+      quota_observations: {
+        ...vm.quota_observations,
+        official: { ...vm.quota_observations.official, '5h': null },
+      },
+    }
+    expect(windowSample(missing, '5h')?.clock).toBeNull()
+    expect(
+      windowSample(
+        {
+          ...missing,
+          quota_observations: {
+            ...missing.quota_observations,
+            passive: { '5h': sample, '7d': null },
+          },
+        },
+        '5h'
+      )
+    ).toMatchObject({ clock: '12-19 16:30:00', passive: true })
+  })
+
+  it('renders compact quick-look summary strip in VmRowDetail for non-Gemini VMs', () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    client.setQueryData(['panel', 'me'], { role: 'user' })
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <VmRowDetail
+          id='vm-q1'
+          vm={
+            {
+              id: 'vm-q1',
+              name: 'quick-01',
+              state: 'running',
+              schedulable: true,
+              platform: 'anthropic',
+              credential_mode: 'oauth',
+              has_token: true,
+              runtime_type: 'docker',
+              proxy_label: 'us-west-1',
+              today_requests: 42,
+              today_cost_usd: 1.25,
+            } as never
+          }
+          now={Date.now()}
+          onOpenDetail={() => {}}
+        />
+      </QueryClientProvider>
+    )
+    expect(html).toContain('data-vm-quick-summary=""')
+    expect(html).toContain('未提供')
+    expect(html).toContain('今日请求')
+    expect(html).toContain('42')
+    expect(html).toContain('打开完整详情 →')
   })
 })

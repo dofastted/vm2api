@@ -168,6 +168,11 @@ export function PlatformAccountList({
                     {daily.limit > 0 ? daily.limit : '不限'}
                   </span>
                 ) : null}
+                {daily?.hourly_active ? (
+                  <span className='tabular-nums'>
+                    近 1 小时：{daily.hourly_used ?? 0}/{daily.hourly_limit}
+                  </span>
+                ) : null}
               </div>
             </div>
             <Link

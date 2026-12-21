@@ -360,14 +360,25 @@ impl AttemptTelemetry for NoTelemetry {
 /// (`mirrorWorkerCredentialsToVm` + `slotHost(vm).syncCredentials`). Implemented by the slot actor.
 #[async_trait::async_trait]
 pub trait RefreshPublisher: Send + Sync {
-    async fn after_refresh(&self, vm_id: &str, slot_dir: &Path) -> Result<(), String>;
+    /// Only an actual exchange proves the grant live. A publication retry may replay an old file.
+    async fn after_refresh(
+        &self,
+        vm_id: &str,
+        slot_dir: &Path,
+        refreshed: bool,
+    ) -> Result<(), String>;
 }
 
 pub struct NoPublish;
 
 #[async_trait::async_trait]
 impl RefreshPublisher for NoPublish {
-    async fn after_refresh(&self, _vm_id: &str, _slot_dir: &Path) -> Result<(), String> {
+    async fn after_refresh(
+        &self,
+        _vm_id: &str,
+        _slot_dir: &Path,
+        _refreshed: bool,
+    ) -> Result<(), String> {
         Ok(())
     }
 }
@@ -566,7 +577,8 @@ impl WorkerExecutor {
             return Ok(());
         };
         let cap = budget.unwrap_or(self.publish_budget);
-        match tokio::time::timeout(cap, self.publisher.after_refresh(vm_id, slot_dir)).await {
+        match tokio::time::timeout(cap, self.publisher.after_refresh(vm_id, slot_dir, false)).await
+        {
             Ok(res) => res,
             Err(_) => Err(format!(
                 "credential publish timed out after {}ms",
@@ -774,7 +786,11 @@ impl WorkerExecutor {
                     let cap = self.publish_budget;
                     let published = match tokio::time::timeout(
                         cap,
-                        self.publisher.after_refresh(&vm_id, slot_dir),
+                        self.publisher.after_refresh(
+                            &vm_id,
+                            slot_dir,
+                            js::truthy(payload.pointer("/body/refreshed")),
+                        ),
                     )
                     .await
                     {

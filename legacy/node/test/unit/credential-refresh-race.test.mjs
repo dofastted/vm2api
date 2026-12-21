@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { buildProbeOne } from '../../src/lib/admin/panel-api.mjs'
 import {
   PROACTIVE_REFRESH_SKEW_MS,
   REFRESH_SKEW_MS,
@@ -28,6 +29,50 @@ function grant(refreshToken, expiresAt, extra = {}) {
 }
 
 const readGrant = (file) => JSON.parse(fs.readFileSync(file, 'utf8')).claudeAiOauth
+
+test('usage 401 checks the refresh grant once and only a confirmed rejection parks the slot', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-refresh-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  fs.mkdirSync(path.join(root, 'vms'))
+  const id = 'vm-09'
+  const vmPath = path.join(root, 'vms', `${id}.json`)
+  for (const outcome of ['success', 'worker_timeout', 'invalid_grant']) {
+    const vm = { id, status: 'running', schedulable: true, claude: { has_access: true, has_refresh: true } }
+    fs.writeFileSync(vmPath, JSON.stringify(vm))
+    const account = { unified: {} }
+    let probes = 0
+    let refreshes = 0
+    const result = await buildProbeOne({
+      cfg: { paths: { project: root } },
+      id,
+      accountQuota: { ensure() {}, repo: { get: () => account, save() {} }, ingestOAuthUsage() {} },
+      routingConfig: { dead_slot_reap: { enabled: true } },
+      usageCache: {
+        clear() {},
+        async load() {
+          if (++probes === 2) return { ok: true, usage_status: 200 }
+          const message = outcome === 'success' ? 'has expired' : 'has been revoked'
+          return { ok: false, usage_status: 401, usage_error: `OAuth access token ${message}.` }
+        },
+      },
+      refreshCredential: async (exec, opts) => {
+        assert.equal(exec.vmId, id)
+        assert.equal(opts.force, true)
+        refreshes++
+        return outcome === 'success' ? { ok: true, refreshed: true } : { ok: false, error: { code: outcome } }
+      },
+    })
+    assert.equal(refreshes, 1)
+    assert.equal(probes, outcome === 'success' ? 2 : 1)
+    assert.equal(result.data.ok, outcome === 'success')
+    const saved = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+    const rejected = outcome === 'invalid_grant'
+    assert.equal(saved.schedulable, !rejected)
+    assert.equal(saved.claude.refresh_error, rejected ? 'oauth_revoked' : undefined)
+    assert.equal(saved.auto_stop?.state, rejected ? 'pending' : undefined)
+    if (rejected) assert.equal(needsScheduledRefresh(saved), false)
+  }
+})
 
 test('scheduled refresh is due before the in-slot CLI 5-minute window', () => {
   assert.ok(PROACTIVE_REFRESH_SKEW_MS >= REFRESH_SKEW_MS + 5 * 60 * 1000, 'must beat the CLI by a full monitor tick')

@@ -211,6 +211,14 @@ export function ModelDisplayWithRedirect({
   const audit = resolveModelAuditDisplay(row)
   const model = audit.primaryBillingModel
   const fullModel = row.originalModel || row.model || '-'
+  const codexDeg =
+    row.codexDegradation?.degraded === true ||
+    row.errorDetails?.codex_degraded === true
+  const codexDegDetail =
+    row.codexDegradation?.detail ||
+    (typeof row.errorDetails?.codex_degraded_detail === 'string'
+      ? row.errorDetails.codex_degraded_detail
+      : '上游响应命中模型降级指纹')
   return (
     <div className='flex min-w-0 flex-col'>
       <div className='flex min-w-0 items-center gap-1.5'>
@@ -227,6 +235,22 @@ export function ModelDisplayWithRedirect({
         ) : (
           <span className='truncate'>-</span>
         )}
+        {codexDeg ? (
+          <TooltipButton
+            dataSlot='codex-degraded-badge'
+            contentClassName='max-w-xs text-xs'
+            content={codexDegDetail}
+            buttonClassName={`relative z-10 inline-flex shrink-0 cursor-help rounded-xs ${LOG_FOCUS_RING}`}
+          >
+            <Badge
+              variant='outline'
+              data-codex-degraded='true'
+              className='h-4 border-amber-500/40 bg-amber-500/15 px-1 text-[10px] font-medium whitespace-nowrap text-amber-800 dark:text-amber-300'
+            >
+              降级
+            </Badge>
+          </TooltipButton>
+        ) : null}
         {audit.hasRedirect ? (
           <button
             type='button'

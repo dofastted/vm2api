@@ -6,6 +6,9 @@ use scheduler_core::{EngineOptions, ManualClock, SchedulerEngine};
 use scheduler_proto::*;
 use std::sync::Arc;
 
+#[path = "account_concurrency/execution.rs"]
+mod execution;
+
 const ACCOUNT: &str = "openai:0123456789abcdef";
 const POOL: &str = "pool_codex";
 

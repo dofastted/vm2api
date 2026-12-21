@@ -186,45 +186,22 @@ function loadDotEnv(root = ROOT) {
 
 export async function readPoolRows({ root = ROOT, env = process.env } = {}) {
   const mergedEnv = { ...loadDotEnv(root), ...env }
-  const driver = resolveDbDriver({ env: mergedEnv })
-  if (driver === 'postgres') {
-    const pgConfig = resolvePgConfig({ env: mergedEnv })
-    if (!pgConfig) return null
-    const Client = pg.Client || pg.default?.Client
-    const client = new Client(pgConfig)
-    try {
-      await client.connect()
-      const res = await client.query(
-        'SELECT id, name, protocol, host, port, username, password, status, enabled, bound_vm_id, last_error FROM proxies',
-      )
-      return res.rows
-    } catch {
-      return null
-    } finally {
-      await client.end().catch(() => {})
-    }
-  }
+  resolveDbDriver({ env: mergedEnv })
+  const pgConfig = resolvePgConfig({ env: mergedEnv })
+  if (!pgConfig) return null
+  const Client = pg.Client || pg.default?.Client
+  const client = new Client(pgConfig)
   try {
-    const candidates = [
-      mergedEnv.KIN_DB_PATH,
-      path.join(root, 'data', 'kin.db'),
-      path.join(root, '.local', 'arm64', 'data', 'kin.db'),
-    ].filter(Boolean)
-    const dbPath = candidates.find((p) => fs.existsSync(p))
-    if (!dbPath) return null
-    const { DatabaseSync } = await import('node:sqlite')
-    const db = new DatabaseSync(dbPath, { readOnly: true })
-    try {
-      return db
-        .prepare(
-          'select id,name,protocol,host,port,username,password,status,enabled,bound_vm_id,last_error from proxies',
-        )
-        .all()
-    } finally {
-      db.close()
-    }
+    await client.connect()
+    const res = await client.query(
+      'SELECT id, name, protocol, host, port, username, password, status, enabled, bound_vm_id, last_error FROM proxies',
+    )
+    return res.rows
   } catch {
+    console.warn('[verify-oauth-egress] PostgreSQL proxy lookup failed. Pool bindings cannot be verified.')
     return null
+  } finally {
+    await client.end().catch(() => console.warn('[verify-oauth-egress] PostgreSQL client close failed.'))
   }
 }
 

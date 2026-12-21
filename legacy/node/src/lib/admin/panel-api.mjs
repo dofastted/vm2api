@@ -46,10 +46,14 @@ import {
   markUnschedulable,
 } from '../vm/vm-registry.mjs'
 import {
+  classifyCredentialRefresh,
   clearRecoverableVmCooldown,
+  hasRefreshPresence,
   markVmRefreshError,
   readWorkerCredentialFile,
+  refreshErrorCodeOf,
 } from '../oauth/oauth-credentials.mjs'
+import { ensureWorkerCredential } from '../transport/go-worker-client.mjs'
 import {
   resolveInferenceEngine,
   resolveCragKernelVersion,
@@ -1677,7 +1681,7 @@ function applyFableProbeResult(accountQuota, accountId, found) {
 function organizationDisabledProbe(result = {}) {
   return isOrganizationDisabledUsageResult(result)
 }
-function fatalUsageCredentialFailure(result = {}) {
+function usageCredentialFailure(result = {}) {
   if (result?.ok === true || result?.usage_scope_missing) return false
   const status = Number(result?.usage_status || result?.status || 0)
   const text = String(result?.usage_error || result?.error || result?.fable?.error || '').toLowerCase()
@@ -1747,6 +1751,7 @@ export async function buildProbeOne({
   id,
   force = false,
   usageCache = null,
+  refreshCredential = ensureWorkerCredential,
   hop = true,
   fableProbe = probeFableEntitlement,
   routingConfig = {},
@@ -1880,15 +1885,37 @@ export async function buildProbeOne({
         ...(headerProbe ? { ...headerProbe, error: null } : {}),
       }
     : await runUsageProbe(exec, vm, force)
-  if (
-    !skipHop &&
-    fatalUsageCredentialFailure(result) &&
-    didProbeCredentialRotate(preProbeCred, { exec, projectRoot: cfg.paths.project, id, lifecycleTracker })
-  ) {
+  const reprobe = () => {
     cache.clear(accountId)
     const freshVm = getVm(cfg.paths.project, id) || vm
-    const freshExec = { ...exec, oauth: freshVm.claude, vm: freshVm }
-    result = await runUsageProbe(freshExec, freshVm, true)
+    return runUsageProbe({ ...exec, oauth: freshVm.claude, vm: freshVm }, freshVm, true)
+  }
+  const rotated = (before) =>
+    didProbeCredentialRotate(before, { exec, projectRoot: cfg.paths.project, id, lifecycleTracker })
+  if (!skipHop && usageCredentialFailure(result) && rotated(preProbeCred)) result = await reprobe()
+
+  // A usage 401 only rejects the access token. Even "revoked" can race a rotation.
+  let refreshable = false
+  let grantRejected = false
+  if (!skipHop && usageCredentialFailure(result) && !organizationDisabledProbe(result)) {
+    const current = getVm(cfg.paths.project, id) || vm
+    const before = snapshotProbeCredential(exec, current, lifecycleTracker, id)
+    refreshable = !!before.refreshToken || hasRefreshPresence(current.claude) || !!current.has_refresh
+    if (refreshable) {
+      const refresh = await refreshCredential({ ...exec, vm: current, oauth: current.claude }, { force: true })
+      if (refresh.ok || rotated(before)) {
+        result = await reprobe()
+      } else {
+        grantRejected =
+          classifyCredentialRefresh(refresh) === 'fatal' &&
+          ['invalid_grant', 'invalid_refresh_token', 'oauth_revoked'].includes(refreshErrorCodeOf(refresh))
+      }
+      // The panel also reads last_probe and Fable text as grant evidence.
+      if (!grantRejected && usageCredentialFailure(result) && !organizationDisabledProbe(result)) {
+        const error = refresh.ok ? 'Usage access token rejected after refresh' : 'Usage credential refresh unavailable'
+        result = attachUsageFetchMeta({ ...result, error, usage_error: error, fable: null }, getUsageFetchMeta(result))
+      }
+    }
   }
   // The probe heard the same org refusal the runtime 400/401/403 classifier
   // parks on: park now, without waiting for real traffic to trip it again.
@@ -1914,23 +1941,18 @@ export async function buildProbeOne({
         },
       )
     } catch {}
-  } else if (fatalUsageCredentialFailure(result)) {
-    try {
-      markVmRefreshError(
-        path.join(cfg.paths.project, 'vms', `${id}.json`),
-        {
-          error: {
-            code: result.usage_status === 401 ? 'oauth_revoked' : 'invalid_grant',
-            message: result.usage_error || result.error || 'OAuth credential was rejected',
-          },
+  } else if (grantRejected || (!refreshable && usageCredentialFailure(result))) {
+    markVmRefreshError(
+      path.join(cfg.paths.project, 'vms', `${id}.json`),
+      {
+        grant_rejected: grantRejected,
+        error: {
+          code: grantRejected || result.usage_status === 401 ? 'oauth_revoked' : 'invalid_grant',
+          message: grantRejected ? 'OAuth refresh grant was rejected' : result.usage_error || result.error,
         },
-        {
-          lifecycleTracker,
-          deadSlotReapConfig: routingConfig?.dead_slot_reap,
-          actor: 'system',
-        },
-      )
-    } catch {}
+      },
+      { lifecycleTracker, deadSlotReapConfig: routingConfig?.dead_slot_reap, actor: 'system' },
+    )
   }
   // A failed/missing profile must not let usage replace an already verified plan.
   const profile = [result, acc?.unified, vm.claude, vm].find(
@@ -2059,7 +2081,8 @@ export async function buildProbeOne({
   }
   // The org-refusal park above (or tier concurrency sync) rewrote vm.json;
   // re-read so the probe response reflects the updated slot state.
-  const vmFresh = organizationDisabledProbe(result) || syncedConcurrency ? getVm(cfg.paths.project, id) : null
+  const vmFresh =
+    refreshable || organizationDisabledProbe(result) || syncedConcurrency ? getVm(cfg.paths.project, id) : null
   const vmView = vmFresh || vm
   const availability = evaluateAccount({
     vm: vmView,

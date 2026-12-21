@@ -111,6 +111,30 @@ fn optional_pool_strategy(pool: &serde_json::Map<String, Value>, code: &str, msg
     Ok(())
 }
 
+#[test]
+fn pool_session_limits_reject_invalid_values_and_allow_clear() {
+    for (key, min, max) in [
+        ("max_primary_sessions", 1, 20),
+        ("max_subagents_per_session", 0, 20),
+        ("unbound_idle_first_window_seconds", 0, 86400),
+    ] {
+        for bad in [
+            serde_json::json!(min - 1),
+            serde_json::json!(max + 1),
+            serde_json::json!(1.5),
+            serde_json::json!(true),
+        ] {
+            assert!(
+                pool(&serde_json::json!({"pool":{(key):bad}})).is_err(),
+                "{key} {bad}"
+            );
+        }
+        for ok in [Value::Null, Value::from(min), Value::from(max)] {
+            assert!(pool(&serde_json::json!({"pool":{(key):ok}})).is_ok());
+        }
+    }
+}
+
 /// Validate global `routing.pool` patch (`pool` plain object and optional `pool.strategy`).
 pub fn pool(body: &Value) -> VResult {
     let Some(b) = plain_object(Some(body)) else {
@@ -122,6 +146,18 @@ pub fn pool(body: &Value) -> VResult {
     let Some(pool) = plain_object(b.get("pool")) else {
         return Err(bad("invalid_pool", "pool 必须是对象"));
     };
+    for (key, min, max) in [
+        ("max_primary_sessions", 1.0, 20.0),
+        ("max_subagents_per_session", 0.0, 20.0),
+        ("unbound_idle_first_window_seconds", 0.0, 86_400.0),
+    ] {
+        if let Some(value) = pool.get(key).filter(|v| !v.is_null()) {
+            if !value.is_number() {
+                return Err(bad("invalid_pool", format!("pool.{key} 必须是整数")));
+            }
+            v_int(pool, key, min, max, "pool", "invalid_pool")?;
+        }
+    }
     optional_pool_strategy(
         pool,
         "invalid_pool",
@@ -1021,7 +1057,14 @@ pub fn quota(body: &Value, current_quota: Js<'_>) -> VResult {
             return Err(bad(code, "quota.daily_session_gate 必须是对象"));
         };
         for k in keys(g) {
-            if !["enabled", "reset_timezone", "tier_limits"].contains(&k.as_str()) {
+            if ![
+                "enabled",
+                "reset_timezone",
+                "tier_limits",
+                "hourly_tier_limits",
+            ]
+            .contains(&k.as_str())
+            {
                 return Err(bad(code, format!("quota.daily_session_gate.{k} 不受支持")));
             }
         }
@@ -1037,22 +1080,28 @@ pub fn quota(body: &Value, current_quota: Js<'_>) -> VResult {
                 ));
             }
         }
-        if g.contains_key("tier_limits") {
-            let Some(t) = plain_object(g.get("tier_limits")) else {
-                return Err(bad(code, "quota.daily_session_gate.tier_limits 必须是对象"));
+        for field in ["tier_limits", "hourly_tier_limits"] {
+            if !g.contains_key(field) {
+                continue;
+            }
+            let Some(t) = plain_object(g.get(field)) else {
+                return Err(bad(
+                    code,
+                    format!("quota.daily_session_gate.{field} 必须是对象"),
+                ));
             };
             for k in keys(t) {
                 if !DAILY_TIERS.contains(&k.as_str()) {
                     return Err(bad(
                         code,
-                        format!("quota.daily_session_gate.tier_limits.{k} 不是有效的等级"),
+                        format!("quota.daily_session_gate.{field}.{k} 不是有效的等级"),
                     ));
                 }
                 if !matches!(int_of(t.get(&k)), Some(n) if (0.0..=100_000.0).contains(&n)) {
                     return Err(bad(
                         code,
                         format!(
-                            "quota.daily_session_gate.tier_limits.{k} 必须是 0 到 100000 之间的整数"
+                            "quota.daily_session_gate.{field}.{k} 必须是 0 到 100000 之间的整数"
                         ),
                     ));
                 }

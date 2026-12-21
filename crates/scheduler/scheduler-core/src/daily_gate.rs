@@ -15,6 +15,9 @@ use std::collections::{HashMap, HashSet};
 /// Cross-day retention window for committed session continuations (7 days, matching Node SSOT).
 pub const DAILY_HISTORY_RETENTION_MS: u64 = 7 * 86_400_000;
 
+/// Rolling window for the hourly new-session limit.
+pub const HOURLY_WINDOW_MS: u64 = 3_600_000;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SessionContinuationEntry {
     platform: CompactString,
@@ -31,6 +34,9 @@ struct AccountDailyState {
     pending_leases: HashMap<LeaseId, CompactString>,
     /// Multi-day committed session history (`session_id -> latest created_at_ms`), pruned to 7 days.
     committed_history: HashMap<CompactString, u64>,
+    /// First-creation time of sessions created within the rolling hourly window
+    /// (`session_id -> created_at_ms`). Survives the daily rollover on purpose.
+    hourly_created: HashMap<CompactString, u64>,
 }
 
 impl AccountDailyState {
@@ -46,17 +52,54 @@ impl AccountDailyState {
         }
     }
 
-    fn effective_used(&self) -> u32 {
-        let base = self
-            .telemetry_baseline
-            .max(self.committed_sessions.len() as u32);
+    fn pending_distinct(&self) -> u32 {
         let mut pending_distinct: HashSet<&str> = HashSet::new();
         for sid in self.pending_leases.values() {
             if !self.committed_sessions.contains(sid) {
                 pending_distinct.insert(sid.as_str());
             }
         }
-        base.saturating_add(pending_distinct.len() as u32)
+        pending_distinct.len() as u32
+    }
+
+    fn effective_used(&self) -> u32 {
+        let base = self
+            .telemetry_baseline
+            .max(self.committed_sessions.len() as u32);
+        base.saturating_add(self.pending_distinct())
+    }
+
+    fn prune_hourly(&mut self, now_ms: u64) {
+        let cutoff = now_ms.saturating_sub(HOURLY_WINDOW_MS);
+        self.hourly_created.retain(|_, &mut ts| ts > cutoff);
+    }
+
+    /// New sessions created in the last hour plus distinct in-flight reservations.
+    fn hourly_used(&mut self, now_ms: u64) -> u32 {
+        self.prune_hourly(now_ms);
+        let mut pending_distinct: HashSet<&str> = HashSet::new();
+        for sid in self.pending_leases.values() {
+            if !self.committed_sessions.contains(sid) && !self.hourly_created.contains_key(sid) {
+                pending_distinct.insert(sid.as_str());
+            }
+        }
+        (self.hourly_created.len() as u32).saturating_add(pending_distinct.len() as u32)
+    }
+
+    /// Both gates must have room for one more new session.
+    fn has_room(
+        &mut self,
+        limits: SessionGateLimits,
+        node_telemetry_used: u32,
+        now_ms: u64,
+    ) -> bool {
+        if limits.daily > 0 && self.effective_used().max(node_telemetry_used) >= limits.daily {
+            return false;
+        }
+        if limits.hourly > 0 && self.hourly_used(now_ms) >= limits.hourly {
+            return false;
+        }
+        true
     }
 
     fn is_session_known(&self, session_id: &str) -> bool {
@@ -75,6 +118,23 @@ impl AccountDailyState {
         self.committed_history
             .get(session_id)
             .is_some_and(|&ts| ts >= cutoff)
+    }
+}
+
+/// Effective new-session limits for one account (`0` = that gate is off).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SessionGateLimits {
+    pub daily: u32,
+    pub hourly: u32,
+}
+
+impl SessionGateLimits {
+    pub const fn daily_only(daily: u32) -> Self {
+        Self { daily, hourly: 0 }
+    }
+
+    pub const fn is_off(self) -> bool {
+        self.daily == 0 && self.hourly == 0
     }
 }
 
@@ -115,6 +175,26 @@ impl DailySessionLedger {
         }
         let tier_key = AnthropicQuotaPolicy::resolve_daily_session_tier(effective_plan_tier);
         gate.tier_limits.get(tier_key).copied().unwrap_or(0)
+    }
+
+    /// Resolve the rolling-hour new-session limit (`0` = unlimited). Claude VMs only.
+    pub fn resolve_hourly_limit(
+        policy: Option<&AnthropicQuotaPolicy>,
+        node: &BackendNodeConfig,
+        effective_plan_tier: Option<&str>,
+    ) -> u32 {
+        if node.node_type != NodeType::ClaudeVm {
+            return 0;
+        }
+        let Some(pol) = policy else {
+            return 0;
+        };
+        let gate = &pol.quota.daily_session_gate;
+        if !gate.enabled {
+            return 0;
+        }
+        let tier_key = AnthropicQuotaPolicy::resolve_daily_session_tier(effective_plan_tier);
+        gate.hourly_tier_limits.get(tier_key).copied().unwrap_or(0)
     }
 
     /// Persist a scoped digest, never a caller key or raw Codex session ID.
@@ -219,7 +299,29 @@ impl DailySessionLedger {
         reset_tz: &str,
         now_ms: u64,
     ) -> bool {
-        if limit == 0 || exempt {
+        self.is_available_gated(
+            account_key,
+            SessionGateLimits::daily_only(limit),
+            node_telemetry_used,
+            session_id,
+            exempt,
+            reset_tz,
+            now_ms,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn is_available_gated(
+        &self,
+        account_key: &str,
+        limits: SessionGateLimits,
+        node_telemetry_used: u32,
+        session_id: Option<&str>,
+        exempt: bool,
+        reset_tz: &str,
+        now_ms: u64,
+    ) -> bool {
+        if limits.is_off() || exempt {
             return true;
         }
         let bucket = day_bucket_id(now_ms, reset_tz);
@@ -231,9 +333,30 @@ impl DailySessionLedger {
                     return true;
                 }
             }
-            return st.effective_used().max(node_telemetry_used) < limit;
+            return st.has_room(limits, node_telemetry_used, now_ms);
         }
-        node_telemetry_used < limit
+        limits.daily == 0 || node_telemetry_used < limits.daily
+    }
+
+    /// Rolling-hour new sessions (committed + pending) for panel observability.
+    pub fn hourly_used(&self, account_key: &str, now_ms: u64) -> u32 {
+        self.accounts
+            .get(account_key)
+            .map(|e| e.lock().hourly_used(now_ms))
+            .unwrap_or(0)
+    }
+
+    /// When the oldest session in the rolling hour ages out (frees one hourly seat).
+    pub fn next_hourly_release_ms(&self, account_key: &str, now_ms: u64) -> u64 {
+        let oldest = self.accounts.get(account_key).and_then(|e| {
+            let mut st = e.lock();
+            st.prune_hourly(now_ms);
+            st.hourly_created.values().min().copied()
+        });
+        oldest
+            .map(|ts| ts.saturating_add(HOURLY_WINDOW_MS))
+            .unwrap_or(now_ms)
+            .max(now_ms + 1_000)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -248,7 +371,31 @@ impl DailySessionLedger {
         reset_tz: &str,
         now_ms: u64,
     ) -> bool {
-        if limit == 0 || exempt || session_id.is_empty() {
+        self.try_reserve_gated(
+            account_key,
+            SessionGateLimits::daily_only(limit),
+            node_telemetry_used,
+            lease_id,
+            session_id,
+            exempt,
+            reset_tz,
+            now_ms,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_reserve_gated(
+        &self,
+        account_key: &CompactString,
+        limits: SessionGateLimits,
+        node_telemetry_used: u32,
+        lease_id: &LeaseId,
+        session_id: &CompactString,
+        exempt: bool,
+        reset_tz: &str,
+        now_ms: u64,
+    ) -> bool {
+        if limits.is_off() || exempt || session_id.is_empty() {
             return true;
         }
         let bucket = day_bucket_id(now_ms, reset_tz);
@@ -263,8 +410,7 @@ impl DailySessionLedger {
         }
         // Each racing lease owns its reservation. Losing the first lease must not
         // release a seat still held by another attempt for the same session.
-        if !st.is_session_known(session_id) && st.effective_used().max(node_telemetry_used) >= limit
-        {
+        if !st.is_session_known(session_id) && !st.has_room(limits, node_telemetry_used, now_ms) {
             return false;
         }
         st.pending_leases
@@ -316,6 +462,9 @@ impl DailySessionLedger {
             let mut st = entry.lock();
             st.ensure_day(bucket, now_ms);
             st.pending_leases.remove(lease_id);
+            if !st.committed_history.contains_key(session_id) {
+                st.hourly_created.insert(session_id.clone(), now_ms);
+            }
             let inserted = st.committed_sessions.insert(session_id.clone());
             st.committed_history
                 .entry(session_id.clone())
@@ -356,6 +505,7 @@ impl DailySessionLedger {
         let today_bucket = day_bucket_id(now_ms, reset_tz);
         let today_key = day_key_for_ms(now_ms, reset_tz);
         let mut loaded = 0usize;
+        let mut first_seen: HashMap<(CompactString, CompactString), u64> = HashMap::new();
 
         for dto in creations {
             let acc_key = dto.account_key.as_str().trim();
@@ -375,6 +525,10 @@ impl DailySessionLedger {
                 if dto.day_key.as_str() == today_key {
                     st.committed_sessions.insert(sid_cs.clone());
                 }
+                first_seen
+                    .entry((acc_cs.clone(), sid_cs.clone()))
+                    .and_modify(|ts| *ts = (*ts).min(dto.created_at_ms))
+                    .or_insert(dto.created_at_ms);
                 st.committed_history
                     .entry(sid_cs.clone())
                     .and_modify(|ts| *ts = (*ts).max(dto.created_at_ms))
@@ -394,6 +548,17 @@ impl DailySessionLedger {
                 },
             );
             loaded += 1;
+        }
+        let hourly_cutoff = now_ms.saturating_sub(HOURLY_WINDOW_MS);
+        for ((acc, sid), first) in first_seen {
+            if first <= hourly_cutoff {
+                continue;
+            }
+            if let Some(entry) = self.accounts.get(&acc) {
+                let mut st = entry.lock();
+                let ts = st.hourly_created.entry(sid).or_insert(first);
+                *ts = (*ts).min(first);
+            }
         }
         loaded
     }
@@ -487,6 +652,7 @@ impl DailySessionLedger {
         for entry in self.accounts.iter() {
             let mut st = entry.value().lock();
             st.committed_history.retain(|_, &mut ts| ts >= cutoff);
+            st.prune_hourly(now_ms);
         }
         removed
     }
@@ -576,6 +742,53 @@ pub fn next_day_reset_ms(now_ms: u64, reset_tz: &str) -> u64 {
 #[cfg(test)]
 mod daily_gate_prune_tests {
     use super::*;
+
+    #[test]
+    fn hourly_limit_blocks_new_sessions_until_the_oldest_ages_out() {
+        let ledger = DailySessionLedger::new();
+        let acc = CompactString::from("acct-h");
+        let limits = SessionGateLimits {
+            daily: 0,
+            hourly: 2,
+        };
+        let t0 = 1_700_000_000_000u64;
+        for (i, sid) in ["s1", "s2"].into_iter().enumerate() {
+            let lease = LeaseId::from(format!("l{i}"));
+            let sid = CompactString::from(sid);
+            let now = t0 + i as u64 * 60_000;
+            assert!(ledger.try_reserve_gated(&acc, limits, 0, &lease, &sid, false, "UTC", now));
+            ledger.commit(&acc, &lease, &sid, "UTC", now);
+        }
+        let s3 = CompactString::from("s3");
+        let at = t0 + 120_000;
+        assert_eq!(ledger.hourly_used(&acc, at), 2);
+        assert!(!ledger.try_reserve_gated(&acc, limits, 0, &"l3".into(), &s3, false, "UTC", at));
+        // Continuing an existing session is never blocked.
+        assert!(ledger.is_available_gated(&acc, limits, 0, Some("s1"), false, "UTC", at));
+        assert_eq!(
+            ledger.next_hourly_release_ms(&acc, at),
+            t0 + HOURLY_WINDOW_MS
+        );
+        let later = t0 + HOURLY_WINDOW_MS + 1;
+        assert_eq!(ledger.hourly_used(&acc, later), 1);
+        assert!(ledger.try_reserve_gated(&acc, limits, 0, &"l3".into(), &s3, false, "UTC", later));
+    }
+
+    #[test]
+    fn daily_and_hourly_limits_both_apply() {
+        let ledger = DailySessionLedger::new();
+        let acc = CompactString::from("acct-dh");
+        let limits = SessionGateLimits {
+            daily: 1,
+            hourly: 5,
+        };
+        let t0 = 1_700_000_000_000u64;
+        let s1 = CompactString::from("s1");
+        assert!(ledger.try_reserve_gated(&acc, limits, 0, &"a".into(), &s1, false, "UTC", t0));
+        ledger.commit(&acc, &"a".into(), &s1, "UTC", t0);
+        let s2 = CompactString::from("s2");
+        assert!(!ledger.try_reserve_gated(&acc, limits, 0, &"b".into(), &s2, false, "UTC", t0 + 1));
+    }
 
     #[test]
     fn prune_expired_removes_stale_session_index_entries() {

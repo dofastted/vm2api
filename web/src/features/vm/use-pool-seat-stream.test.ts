@@ -1,5 +1,6 @@
 import type { PoolProxySnapshot, PoolSeatSnapshot, Vm } from '@/types/panel-vm'
 import { describe, expect, it } from 'vitest'
+import { seatTitle, vmSessionOccupancy } from '@/lib/vm-status'
 import type { GeminiEnvironment } from '@/features/import/gemini-environments'
 import {
   mergeGeminiEnvironmentSeat,
@@ -57,6 +58,16 @@ describe('seat stream frames', () => {
   it('treats CRLF line endings like LF', () => {
     const { frames } = parseSseFrames('event: seats\r\ndata: {}\r\n\r\n')
     expect(frames).toEqual([{ event: 'seats', data: '{}' }])
+  })
+
+  it('extracts optional SSE id fields for cursor-based streams', () => {
+    const { frames, rest } = parseSseFrames(
+      'id: 1734567890:7\nevent: log\ndata: {"id":"log_1"}\n\n'
+    )
+    expect(frames).toEqual([
+      { event: 'log', data: '{"id":"log_1"}', id: '1734567890:7' },
+    ])
+    expect(rest).toBe('')
   })
 })
 
@@ -167,6 +178,21 @@ describe('seat snapshot merge', () => {
       )
       expect(next.seat_sessions).toEqual([updated])
     }
+  })
+
+  it('updates the effective Codex denominator even when only the limit changes', () => {
+    const vm: Vm = { id: 'c', platform: 'openai', sessions: { active: 1, max: 0 } }
+    const frame = (max: number): PoolSeatSnapshot => ({
+      ...snap({}),
+      codex_seats: { c: { seats_used: 1, seats_max: max, inflight: 1, queue_depth: 0 } },
+    })
+    const full = mergeSeatVm(vm, frame(1))
+    expect(vmSessionOccupancy(full)).toMatchObject({ max: 1, isFull: true })
+    expect(seatTitle(full)).toContain('会话占用 1/1')
+    const expanded = mergeSeatVm(full, frame(2))
+    expect(expanded.session_max).toBe(2)
+    expect(vmSessionOccupancy(expanded)?.isFull).toBe(false)
+    expect(vmSessionOccupancy(mergeSeatVm(expanded, frame(0)))?.max).toBeNull()
   })
 
   it('merges Codex inflight and session_active from snap.codex_seats without clobbering seats_*', () => {

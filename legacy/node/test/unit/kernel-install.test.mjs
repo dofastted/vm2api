@@ -146,6 +146,17 @@ for (const kernel of ['crag', 'cli-node']) {
   }
   test(`${kernel} cluster installation publishes VM settings before restart`, async (t) => {
     const { root, home, run } = fixture(t, { node_id: 'node-settings' })
+    if (kernel === 'crag') {
+      const previous = process.env.DOCKER_DEFAULT_PLATFORM
+      t.after(() => {
+        if (previous === undefined) delete process.env.DOCKER_DEFAULT_PLATFORM
+        else process.env.DOCKER_DEFAULT_PLATFORM = previous
+      })
+      process.env.DOCKER_DEFAULT_PLATFORM = 'linux/arm64'
+      seedEncryptedPackage(root, { arch: 'amd64', softwareVersion: '6.0.38' })
+      seedEncryptedPackage(root, { arch: 'arm64', softwareVersion: '6.0.39' })
+      assert.equal(describeKernelCatalog(root)[1].version, '6.0.39')
+    }
     let published = false
     const life = lifecycle(root, {
       checkCragLicense: () => ({ ok: true }),
@@ -172,6 +183,7 @@ for (const kernel of ['crag', 'cli-node']) {
     })
     const result = await installKernelTargets({ projectRoot: root, targets: target(kernel), ops: life.ops })
     assert.equal(result.ok, true, JSON.stringify(result))
+    if (kernel === 'crag') assert.equal(getVm(root, 'vm-13').kernel_installation.version, '6.0.38')
   })
 }
 

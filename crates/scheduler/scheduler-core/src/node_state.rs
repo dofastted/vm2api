@@ -9,14 +9,14 @@
 
 use compact_str::CompactString;
 use parking_lot::Mutex;
-use scheduler_proto::codex_quota::{FutureClamp, incoming_wins, quota_account};
+use scheduler_proto::codex_quota::{FutureClamp, QuotaOrigin, incoming_wins, quota_account};
 use scheduler_proto::{
     ActiveHoursWindow, BackendNodeConfig, LeaseId, ModelGroupQuotaTelemetry, NodeCapacityConfig,
     NodeQuotaOverride, NodeTelemetryUpdate, RestrictReason, ScopedSessionKey, TelemetrySource,
     TransientBanCause,
 };
 use smallvec::SmallVec;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 pub const FLAG_KERNEL_BUSY: u16 = 1 << 0;
@@ -85,7 +85,7 @@ pub struct ModelCooldownEntry {
 
 #[derive(Clone, Debug)]
 pub struct RecentStickSlot {
-    pub session_id: CompactString,
+    pub key: ScopedSessionKey,
     pub machine_id: Option<CompactString>,
     pub last_seen_ms: u64,
     pub expires_at_ms: u64,
@@ -314,6 +314,15 @@ pub struct QuotaSample {
     pub sampled_ms: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CodexPanelSample {
+    /// (value, ingress time) for the two independently sampled fields.
+    pub used: Option<(f32, u64)>,
+    pub reset: Option<(u64, u64)>,
+    pub used_pending: bool,
+    pub reset_pending: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct NodeMutable {
     // Telemetry state (updated in-place via /nodes/telemetry without ArcSwap rebuild)
@@ -349,11 +358,18 @@ pub struct NodeMutable {
     /// The last future sample time clamped per field (`codex_quota::FutureClamp`): the same
     /// skewed reading re-sent keeps the time it got the first time.
     pub quota_future_clamps: [Option<FutureClamp>; 5],
-    /// Whether the field's `quota_reading_sampled_ms` came from a passive traffic frame this node
-    /// observed itself (a persisted seed does not replace it on a tie).
-    pub quota_reading_passive: [bool; 5],
+    /// Where each field's reading came from (`codex_quota::QuotaOrigin`): a passive frame this
+    /// node took itself and has not seen committed, a committed row revision, vm.json, or an
+    /// official / control-plane copy. A persisted seed decides a same-time tie by it.
+    pub quota_reading_origin: [QuotaOrigin; 5],
+    /// Counter of the passive Codex frames this node applied (`QuotaOrigin::Local`).
+    pub codex_grant: Option<scheduler_proto::CodexGrant>,
+    pub quota_passive_gen: u64,
+    pub codex_seed_pending: bool,
     pub host_memory_pressure: bool,
     pub new_sessions_blocked: bool,
+    /// OpenAI Codex degraded-model restriction set by the `openai-degraded` plugin.
+    pub openai_degraded_restricted: bool,
     pub daily_sessions_used: u32,
     pub proxy_ready: bool,
     pub crag_license_ok: bool,
@@ -384,6 +400,7 @@ pub struct NodeMutable {
     pub dataplane_reported_codex_credits: bool,
     pub external_in_flight: u32,
     pub runtime_capabilities: BTreeMap<String, bool>,
+    pub worker_capability_overrides: BTreeMap<String, bool>,
     pub runtime_max_concurrency: Option<u32>,
     pub dataplane_reported_runtime_max_concurrency: bool,
     pub cached_cfg_max_concurrency: Option<u32>,
@@ -402,16 +419,22 @@ pub struct NodeMutable {
     pub committed_leases: HashSet<LeaseId>,
     pub active_sessions: HashMap<ScopedSessionKey, u32>,
     pub active_session_machines: HashMap<ScopedSessionKey, CompactString>,
+    pub active_session_parents: HashMap<ScopedSessionKey, ScopedSessionKey>,
     pub active_primary_sessions: HashMap<ScopedSessionKey, u32>,
     pub active_subagents: HashMap<ScopedSessionKey, u32>,
     /// Sticky execution seats held across turns until idle TTL expiry (evictable via LRU when full).
     pub held_seats: HashMap<ScopedSessionKey, HeldSeatEntry>,
+    // Expiry includes temporarily active roots. LRU only indexes evictable seats.
+    pub held_expiry: BTreeSet<(u64, ScopedSessionKey)>,
+    pub idle_lru: BTreeSet<(u64, u64, ScopedSessionKey)>,
+    pub idle_primary: u32,
+    pub online_roots: u32,
     pub rpm_ring: VecDeque<u64>,
     /// Bounded top-4 most recent distinct sticky sessions on this node (for O(1) idle-first check).
     pub recent_sessions: SmallVec<[RecentStickSlot; 4]>,
     /// Bounded per-node read-only index of recently served OpenAI (`codex_vm`) conversations
-    /// (`session_id -> held_until_ms`), avoiding O(|session_sticks|) scans in `live_snapshot()`.
-    pub codex_recent_sessions: HashMap<CompactString, u64>,
+    /// (scoped by pool, family and caller), avoiding O(|session_sticks|) scans in `live_snapshot()`.
+    pub codex_recent_sessions: HashMap<ScopedSessionKey, HeldSeatEntry>,
 
     // Health / cooldown / sink state
     pub sink_seq: u64,
@@ -450,10 +473,6 @@ pub struct NodeMutable {
     pub transient_ban_wait: Option<&'static str>,
 }
 
-/// Idle conversation retention window for OpenAI (`codex_vm`) session occupancy visibility
-/// (matches `sessions.idle_min = 5` on the VM panel). Strictly read-only observability: does not
-/// alter admission or `unbound_idle_first_window_seconds` routing behavior.
-pub const CODEX_RECENT_SESSION_WINDOW_MS: u64 = 5 * 60 * 1_000;
 /// Cap on per-node retained OpenAI recent session entries for observability.
 const CODEX_RECENT_SESSION_MAX_ENTRIES: usize = 256;
 
@@ -509,10 +528,14 @@ impl Default for NodeMutable {
             quota_sample_account: None,
             quota_samples: [None; 2],
             quota_reading_sampled_ms: [None; 5],
-            quota_future_clamps: [None; 5],
-            quota_reading_passive: [false; 5],
+            quota_future_clamps: Default::default(),
+            quota_reading_origin: [QuotaOrigin::Copy; 5],
+            codex_grant: None,
+            quota_passive_gen: 0,
+            codex_seed_pending: false,
             host_memory_pressure: false,
             new_sessions_blocked: false,
+            openai_degraded_restricted: false,
             daily_sessions_used: 0,
             proxy_ready: true,
             crag_license_ok: true,
@@ -539,6 +562,7 @@ impl Default for NodeMutable {
             dataplane_reported_codex_credits: false,
             external_in_flight: 0,
             runtime_capabilities: BTreeMap::new(),
+            worker_capability_overrides: BTreeMap::new(),
             runtime_max_concurrency: None,
             dataplane_reported_runtime_max_concurrency: false,
             cached_cfg_max_concurrency: None,
@@ -551,9 +575,14 @@ impl Default for NodeMutable {
             committed_leases: HashSet::new(),
             active_sessions: HashMap::new(),
             active_session_machines: HashMap::new(),
+            active_session_parents: HashMap::new(),
             active_primary_sessions: HashMap::new(),
             active_subagents: HashMap::new(),
             held_seats: HashMap::new(),
+            held_expiry: BTreeSet::new(),
+            idle_lru: BTreeSet::new(),
+            idle_primary: 0,
+            online_roots: 0,
             rpm_ring: VecDeque::new(),
             recent_sessions: SmallVec::new(),
             codex_recent_sessions: HashMap::new(),
@@ -759,6 +788,7 @@ impl NodeMutable {
             || self.quota_5h_fallback_expires_at_ms.is_some()
             || self.quota_7d_fallback_expires_at_ms.is_some()
             || self.quota_fable_7d_fallback_expires_at_ms.is_some()
+            || self.openai_degraded_restricted
         {
             f |= FLAG_COLD_INSPECT;
         }
@@ -786,9 +816,9 @@ impl NodeMutable {
             self.compute_flags(),
         );
         fast.active_sessions_count
-            .store(self.active_sessions.len() as u32, Ordering::Release);
+            .store(self.online_root_count(), Ordering::Release);
         fast.active_primary_sessions_count
-            .store(self.active_primary_sessions.len() as u32, Ordering::Release);
+            .store(self.online_root_count(), Ordering::Release);
         let (occ_count, oldest_idle, earliest_exp) = self.held_seat_summary_unpruned();
         fast.occupied_seats_count
             .store(occ_count, Ordering::Release);
@@ -843,23 +873,19 @@ impl NodeMutable {
     /// Record a live sticky session sighting in O(1) bounded top-4 recent slots.
     pub fn record_recent_session(
         &mut self,
-        session_id: &str,
+        key: &ScopedSessionKey,
         machine_id: Option<&str>,
         last_seen_ms: u64,
         expires_at_ms: u64,
         fast: &AtomicNodeFast,
     ) {
-        if session_id.is_empty() {
+        if key.session_id.is_empty() {
             return;
         }
         let mid = machine_id
             .filter(|s| !s.is_empty())
             .map(CompactString::from);
-        if let Some(slot) = self
-            .recent_sessions
-            .iter_mut()
-            .find(|s| s.session_id.as_str() == session_id)
-        {
+        if let Some(slot) = self.recent_sessions.iter_mut().find(|s| s.key == *key) {
             if mid.is_some() {
                 slot.machine_id = mid;
             }
@@ -867,7 +893,7 @@ impl NodeMutable {
             slot.expires_at_ms = expires_at_ms;
         } else if self.recent_sessions.len() < 4 {
             self.recent_sessions.push(RecentStickSlot {
-                session_id: CompactString::from(session_id),
+                key: key.clone(),
                 machine_id: mid,
                 last_seen_ms,
                 expires_at_ms,
@@ -880,7 +906,7 @@ impl NodeMutable {
         {
             if last_seen_ms >= min_slot.last_seen_ms {
                 self.recent_sessions[min_idx] = RecentStickSlot {
-                    session_id: CompactString::from(session_id),
+                    key: key.clone(),
                     machine_id: mid,
                     last_seen_ms,
                     expires_at_ms,
@@ -900,12 +926,8 @@ impl NodeMutable {
             .store(soonest.unwrap_or(0), Ordering::Release);
     }
 
-    pub fn remove_recent_session(&mut self, session_id: &str, fast: &AtomicNodeFast) {
-        if let Some(pos) = self
-            .recent_sessions
-            .iter()
-            .position(|s| s.session_id.as_str() == session_id)
-        {
+    pub fn remove_recent_session(&mut self, key: &ScopedSessionKey, fast: &AtomicNodeFast) {
+        if let Some(pos) = self.recent_sessions.iter().position(|s| s.key == *key) {
             self.recent_sessions.swap_remove(pos);
             let max_recent = self
                 .recent_sessions
@@ -916,43 +938,44 @@ impl NodeMutable {
             fast.last_recent_session_ms
                 .store(max_recent, Ordering::Release);
         }
-        self.codex_recent_sessions.remove(session_id);
+        self.codex_recent_sessions.remove(key);
     }
 
     pub fn record_codex_recent_session(
         &mut self,
-        session_id: &str,
+        key: &ScopedSessionKey,
         held_until_ms: u64,
         now_ms: u64,
     ) {
-        let session_id = session_id.trim();
-        if session_id.is_empty() || held_until_ms <= now_ms {
+        if key.session_id.is_empty() || held_until_ms <= now_ms {
             return;
         }
         if self.codex_recent_sessions.len() >= 32 {
-            self.codex_recent_sessions
-                .retain(|_, until| *until > now_ms);
+            self.prune_expired_codex_recent_sessions(now_ms);
         }
-        if let Some(prev) = self.codex_recent_sessions.get_mut(session_id) {
-            *prev = (*prev).max(held_until_ms);
-            return;
-        }
-        if self.codex_recent_sessions.len() >= CODEX_RECENT_SESSION_MAX_ENTRIES {
-            if let Some(oldest_key) = self
+        if self.codex_recent_sessions.len() >= CODEX_RECENT_SESSION_MAX_ENTRIES
+            && !self.codex_recent_sessions.contains_key(key)
+            && let Some(oldest) = self
                 .codex_recent_sessions
                 .iter()
-                .min_by_key(|(_, until)| **until)
+                .min_by_key(|(_, h)| h.held_until_ms)
                 .map(|(k, _)| k.clone())
-            {
-                self.codex_recent_sessions.remove(&oldest_key);
-            }
+        {
+            self.codex_recent_sessions.remove(&oldest);
         }
-        self.codex_recent_sessions
-            .insert(CompactString::from(session_id), held_until_ms);
+        self.codex_recent_sessions.insert(
+            key.clone(),
+            HeldSeatEntry {
+                last_seen_ms: now_ms,
+                held_until_ms,
+                is_primary: true,
+            },
+        );
     }
 
     pub fn remove_codex_recent_session(&mut self, session_id: &str) {
-        self.codex_recent_sessions.remove(session_id);
+        self.codex_recent_sessions
+            .retain(|k, _| k.session_id != session_id);
     }
 
     pub fn clear_codex_recent_sessions(&mut self) {
@@ -1241,6 +1264,12 @@ impl NodeMutable {
             self.model_allowlist_live = v.clone().unwrap_or_default();
             became_freer = true;
         }
+        if let Some(v) = upd.openai_degraded_restricted {
+            if self.openai_degraded_restricted && !v {
+                became_freer = true;
+            }
+            self.openai_degraded_restricted = v;
+        }
         if let Some(groups) = &upd.model_group_quotas {
             if source == TelemetrySource::DataPlane {
                 self.dataplane_reported_model_group_quotas = true;
@@ -1309,7 +1338,7 @@ impl NodeMutable {
                 }
                 if let Some(at) = cp_credits_at {
                     self.quota_reading_sampled_ms[2] = Some(at);
-                    self.quota_reading_passive[2] = false;
+                    self.quota_reading_origin[2] = QuotaOrigin::Copy;
                     if self.codex_credits_expires_at_ms.is_some() {
                         self.codex_credits_expires_at_ms =
                             Some(at.saturating_add(scheduler_proto::CODEX_CREDITS_TTL_MS));
@@ -1330,13 +1359,22 @@ impl NodeMutable {
             self.external_in_flight = v;
         }
         if let Some(caps) = &upd.runtime_capabilities {
+            let mut caps = caps.clone();
+            // A concurrent topology refresh may still describe the installed payload.
+            caps.extend(self.worker_capability_overrides.clone());
             if caps
                 .iter()
                 .any(|(k, &v)| v && !self.runtime_capabilities.get(k).copied().unwrap_or(false))
             {
                 became_freer = true;
             }
-            self.runtime_capabilities = caps.clone();
+            self.runtime_capabilities = caps;
+        }
+        for (key, &supported) in &upd.worker_capability_overrides {
+            self.worker_capability_overrides
+                .insert(key.clone(), supported);
+            let prev = self.runtime_capabilities.insert(key.clone(), supported);
+            became_freer |= supported && prev != Some(true);
         }
         if let Some(add_caps) = &upd.runtime_capabilities_add {
             for (k, &v) in add_caps {
@@ -1392,12 +1430,73 @@ impl NodeMutable {
     }
 
     pub fn prune_expired_held_seats(&mut self, now_ms: u64) -> bool {
-        let before = self.held_seats.len();
+        let mut changed = false;
+        while let Some((expiry, key)) = self.held_expiry.first() {
+            if *expiry > now_ms {
+                break;
+            }
+            let key = key.clone();
+            self.remove_held_seat(&key);
+            changed = true;
+        }
+        changed
+    }
+
+    pub(crate) fn set_idle(&mut self, key: &ScopedSessionKey, idle: bool) {
+        let Some(seat) = self.held_seats.get(key) else {
+            return;
+        };
+        let entry = (seat.last_seen_ms, seat.held_until_ms, key.clone());
+        if idle {
+            if self.idle_lru.insert(entry) && seat.is_primary {
+                self.idle_primary += 1;
+            }
+        } else if self.idle_lru.remove(&entry) && seat.is_primary {
+            self.idle_primary -= 1;
+        }
+    }
+
+    // Called before adding a turn and after removing it, while holding the node lock.
+    pub(crate) fn begin_root_turn(&mut self, root: &ScopedSessionKey) {
+        if !self.has_online_root(root) {
+            self.online_roots += 1;
+            self.set_idle(root, false);
+        }
+    }
+
+    pub(crate) fn end_root_turn(&mut self, root: &ScopedSessionKey) {
+        if !self.has_online_root(root) {
+            self.online_roots -= 1;
+            self.set_idle(root, self.can_be_idle(root));
+        }
+    }
+
+    pub(crate) fn can_be_idle(&self, key: &ScopedSessionKey) -> bool {
+        !self.has_online_root(key) && !self.active_session_parents.contains_key(key)
+    }
+
+    pub(crate) fn rebuild_held_indexes(&mut self) {
+        self.held_expiry.clear();
+        self.idle_lru.clear();
+        self.idle_primary = 0;
+        for (key, seat) in &self.held_seats {
+            self.held_expiry.insert((seat.held_until_ms, key.clone()));
+            if self.can_be_idle(key) {
+                self.idle_lru
+                    .insert((seat.last_seen_ms, seat.held_until_ms, key.clone()));
+                self.idle_primary += u32::from(seat.is_primary);
+            }
+        }
+    }
+
+    pub fn prune_expired_codex_recent_sessions(&mut self, now_ms: u64) -> bool {
+        let before = self.codex_recent_sessions.len();
         if before == 0 {
             return false;
         }
-        self.held_seats.retain(|_, h| h.held_until_ms > now_ms);
-        self.held_seats.len() != before
+        self.codex_recent_sessions
+            .retain(|_, h| h.held_until_ms > now_ms);
+        self.codex_recent_sessions.len() != before
     }
 
     pub fn upsert_held_seat(
@@ -1412,80 +1511,88 @@ impl NodeMutable {
         }
         self.prune_expired_held_seats(now_ms);
         let held_until_ms = now_ms.saturating_add(hold_ttl_ms);
-        self.held_seats
-            .entry(session_key)
-            .and_modify(|h| {
-                h.last_seen_ms = h.last_seen_ms.max(now_ms);
-                h.held_until_ms = h.held_until_ms.max(held_until_ms);
-                h.is_primary = h.is_primary || is_primary;
-            })
-            .or_insert(HeldSeatEntry {
-                last_seen_ms: now_ms,
-                held_until_ms,
-                is_primary,
-            });
+        let mut seat = HeldSeatEntry {
+            last_seen_ms: now_ms,
+            held_until_ms,
+            is_primary,
+        };
+        if let Some(previous) = self.held_seats.get(&session_key) {
+            seat.last_seen_ms = seat.last_seen_ms.max(previous.last_seen_ms);
+            seat.held_until_ms = seat.held_until_ms.max(previous.held_until_ms);
+            seat.is_primary |= previous.is_primary;
+            self.remove_held_seat(&session_key);
+        }
+        self.held_expiry
+            .insert((seat.held_until_ms, session_key.clone()));
+        self.held_seats.insert(session_key.clone(), seat);
+        if self.can_be_idle(&session_key) {
+            self.set_idle(&session_key, true);
+        }
     }
 
     pub fn remove_held_seat(&mut self, session_key: &ScopedSessionKey) -> bool {
-        self.held_seats.remove(session_key).is_some()
+        self.set_idle(session_key, false);
+        let Some(seat) = self.held_seats.remove(session_key) else {
+            return false;
+        };
+        self.held_expiry
+            .remove(&(seat.held_until_ms, session_key.clone()));
+        true
     }
 
-    pub fn remove_held_seats_for_session_id(&mut self, session_id: &str) -> bool {
-        if session_id.is_empty() || self.held_seats.is_empty() {
-            return false;
-        }
-        let before = self.held_seats.len();
-        self.held_seats
-            .retain(|k, _| k.session_id.as_str() != session_id);
-        self.held_seats.len() != before
+    pub fn has_online_root(&self, key: &ScopedSessionKey) -> bool {
+        self.active_primary_sessions.contains_key(key) || self.active_subagents.contains_key(key)
     }
 
     pub fn has_seat_for(&self, session_key: &ScopedSessionKey, now_ms: u64) -> bool {
-        self.active_sessions.contains_key(session_key)
+        self.has_online_root(session_key)
             || self
                 .held_seats
                 .get(session_key)
                 .is_some_and(|h| h.held_until_ms > now_ms)
     }
 
+    pub fn online_root_count(&self) -> u32 {
+        self.online_roots
+    }
+
+    // Dry-run reads cannot prune. Only visit the expired prefix in that case.
+    fn expired_idle_count(&self, now_ms: u64, primary_only: bool) -> u32 {
+        self.held_expiry
+            .iter()
+            .take_while(|(expiry, _)| *expiry <= now_ms)
+            .filter(|(_, key)| {
+                self.can_be_idle(key) && (!primary_only || self.held_seats[key].is_primary)
+            })
+            .count() as u32
+    }
+
     pub fn occupied_seat_count_at(&self, now_ms: u64) -> u32 {
-        let mut total = self.active_sessions.len() as u32;
-        for (sk, h) in &self.held_seats {
-            if h.held_until_ms > now_ms && !self.active_sessions.contains_key(sk) {
-                total = total.saturating_add(1);
-            }
-        }
-        total
+        self.online_roots + self.idle_lru.len() as u32 - self.expired_idle_count(now_ms, false)
     }
 
     pub fn occupied_primary_seat_count_at(&self, now_ms: u64) -> u32 {
-        let mut total = self.active_primary_sessions.len() as u32;
-        for (sk, h) in &self.held_seats {
-            if h.is_primary
-                && h.held_until_ms > now_ms
-                && !self.active_primary_sessions.contains_key(sk)
-            {
-                total = total.saturating_add(1);
-            }
-        }
-        total
+        self.online_roots + self.idle_primary - self.expired_idle_count(now_ms, true)
     }
 
     pub fn oldest_idle_held_last_seen_ms(&self, now_ms: u64) -> u64 {
-        self.held_seats
+        self.idle_lru
             .iter()
-            .filter(|(sk, h)| h.held_until_ms > now_ms && !self.active_sessions.contains_key(*sk))
-            .map(|(_, h)| h.last_seen_ms)
-            .min()
-            .unwrap_or(0)
+            .find(|(_, end, _)| *end > now_ms)
+            .map_or(0, |entry| entry.0)
+    }
+
+    fn oldest_idle_key(&self, now_ms: u64, primary_only: bool) -> Option<&ScopedSessionKey> {
+        self.idle_lru
+            .iter()
+            .find(|(_, end, key)| {
+                *end > now_ms && (!primary_only || self.held_seats[key].is_primary)
+            })
+            .map(|entry| &entry.2)
     }
 
     pub fn has_evictable_idle_held_seat(&self, now_ms: u64, primary_only: bool) -> bool {
-        self.held_seats.iter().any(|(sk, h)| {
-            h.held_until_ms > now_ms
-                && !self.active_sessions.contains_key(sk)
-                && (!primary_only || h.is_primary)
-        })
+        self.oldest_idle_key(now_ms, primary_only).is_some()
     }
 
     pub fn evict_oldest_idle_held_seat(
@@ -1493,48 +1600,16 @@ impl NodeMutable {
         now_ms: u64,
         primary_only: bool,
     ) -> Option<ScopedSessionKey> {
-        let victim = self
-            .held_seats
-            .iter()
-            .filter(|(sk, h)| {
-                h.held_until_ms > now_ms
-                    && !self.active_sessions.contains_key(*sk)
-                    && (!primary_only || h.is_primary)
-            })
-            .min_by(|(ka, ha), (kb, hb)| {
-                ha.last_seen_ms
-                    .cmp(&hb.last_seen_ms)
-                    .then_with(|| ha.held_until_ms.cmp(&hb.held_until_ms))
-                    .then_with(|| ka.session_id.cmp(&kb.session_id))
-            })
-            .map(|(k, _)| k.clone())?;
-        self.held_seats.remove(&victim);
+        let victim = self.oldest_idle_key(now_ms, primary_only)?.clone();
+        self.remove_held_seat(&victim);
         Some(victim)
     }
 
     fn held_seat_summary_unpruned(&self) -> (u32, u64, u64) {
-        let mut total = self.active_sessions.len() as u32;
-        let mut oldest_idle = u64::MAX;
-        let mut earliest_exp = u64::MAX;
-        for (sk, h) in &self.held_seats {
-            earliest_exp = earliest_exp.min(h.held_until_ms);
-            if !self.active_sessions.contains_key(sk) {
-                total = total.saturating_add(1);
-                oldest_idle = oldest_idle.min(h.last_seen_ms);
-            }
-        }
         (
-            total,
-            if oldest_idle == u64::MAX {
-                0
-            } else {
-                oldest_idle
-            },
-            if earliest_exp == u64::MAX {
-                0
-            } else {
-                earliest_exp
-            },
+            self.online_roots + self.idle_lru.len() as u32,
+            self.idle_lru.first().map_or(0, |entry| entry.0),
+            self.held_expiry.first().map_or(0, |entry| entry.0),
         )
     }
 
@@ -1689,11 +1764,11 @@ impl NodeMutable {
             max_concurrency: self.effective_max_concurrency(cap),
             account_in_flight: 0,
             account_max_concurrency: 0,
-            active_sessions: self.active_sessions.len() as u32,
+            active_sessions: self.online_root_count(),
             occupied_seats: self.occupied_seat_count_at(now_ms),
             oldest_idle_held_ms: self.oldest_idle_held_last_seen_ms(now_ms),
             max_sessions: cap.max_sessions,
-            active_primary_sessions: self.active_primary_sessions.len() as u32,
+            active_primary_sessions: self.online_root_count(),
             max_primary_sessions: cap.max_primary_sessions.unwrap_or(0),
             recent_rpm: self.recent_rpm_at(now_ms),
             max_rpm: cap.max_rpm.unwrap_or(0),
@@ -1713,11 +1788,11 @@ impl NodeMutable {
             max_concurrency: self.effective_max_concurrency(cap),
             account_in_flight: 0,
             account_max_concurrency: 0,
-            active_sessions: self.active_sessions.len() as u32,
+            active_sessions: self.online_root_count(),
             occupied_seats,
             oldest_idle_held_ms,
             max_sessions: cap.max_sessions,
-            active_primary_sessions: self.active_primary_sessions.len() as u32,
+            active_primary_sessions: self.online_root_count(),
             max_primary_sessions: cap.max_primary_sessions.unwrap_or(0),
             recent_rpm: self.rpm_ring.len() as u32,
             max_rpm: cap.max_rpm.unwrap_or(0),
@@ -1780,7 +1855,65 @@ impl NodeRuntimeState {
         now_ms: u64,
         account: Option<&CompactString>,
     ) -> bool {
+        self.apply_telemetry_checked(upd, control_plane_only, source, now_ms, account, |_| true)
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn bind_codex_grant(&self, grant: scheduler_proto::CodexGrant) {
         let mut st = self.inner.lock();
+        if let Some(previous) = &st.codex_grant
+            && (previous.version != grant.version
+                || (previous.account_key != grant.account_key
+                    && quota_account(&previous.account_key).is_some()))
+        {
+            // An empty seed is still a generation change. Keep the frame counter monotonic
+            // so an acknowledgement in flight can never match the new occupant's first frame.
+            st.quota_samples = [None; 2];
+            st.quota_reading_sampled_ms = [None; 5];
+            st.quota_future_clamps = Default::default();
+            st.quota_reading_origin = [QuotaOrigin::Copy; 5];
+            st.quota_sample_account = None;
+            st.codex_seed_pending = false;
+            st.permanent_unschedulable = false;
+            st.permanent_reason = None;
+            st.node_cooldown_until_ms = 0;
+            st.node_cooldown_reason = None;
+            st.node_cooldown_step = 0;
+            st.model_cooldowns.clear();
+            st.model_group_cooldowns.clear();
+            if st.dataplane_locked_unschedulable {
+                st.clear_credential_lock();
+            }
+            st.quota_util_5h_pct = 0.0;
+            st.quota_util_7d_pct = 0.0;
+            st.quota_reset_5h_at_ms = None;
+            st.quota_reset_7d_at_ms = None;
+            st.quota_5h_fallback_expires_at_ms = None;
+            st.quota_7d_fallback_expires_at_ms = None;
+            st.has_spendable_credits_live = None;
+            st.codex_credits_balance = None;
+            st.codex_credits_expires_at_ms = None;
+            st.dataplane_reported_codex_credits = false;
+            st.sync_fast(&self.fast);
+        }
+        st.codex_grant = Some(grant);
+    }
+
+    pub(crate) fn apply_telemetry_checked(
+        &self,
+        upd: &NodeTelemetryUpdate,
+        control_plane_only: bool,
+        source: TelemetrySource,
+        now_ms: u64,
+        account: Option<&CompactString>,
+        still_current: impl FnOnce(&NodeMutable) -> bool,
+    ) -> Option<bool> {
+        let mut st = self.inner.lock();
+        // A slot can be reassigned while a response waits for this lock. Validate
+        // against the live snapshot here, before changing any admission fields.
+        if !still_current(&st) {
+            return None;
+        }
         let official = upd.quota_official_probe == Some(true);
         let codex = upd.node_key.as_str().starts_with("codex_vm:");
         let dataplane = source == TelemetrySource::DataPlane && account.is_some();
@@ -1800,8 +1933,8 @@ impl NodeRuntimeState {
             if switched || !codex {
                 st.quota_samples = [None; 2];
                 st.quota_reading_sampled_ms = [None; 5];
-                st.quota_future_clamps = [None; 5];
-                st.quota_reading_passive = [false; 5];
+                st.quota_future_clamps = Default::default();
+                st.quota_reading_origin = [QuotaOrigin::Copy; 5];
             }
             if switched {
                 st.quota_util_5h_pct = 0.0;
@@ -1849,12 +1982,13 @@ impl NodeRuntimeState {
             for (memo, stored) in st
                 .quota_future_clamps
                 .iter_mut()
-                .zip(upd.codex_quota_future)
+                .zip(upd.codex_quota_future.iter().cloned())
             {
                 FutureClamp::restore(memo, stored);
             }
         }
         let mut skip = [false; 5];
+        let mut frame_counted = false;
         for (i, stamp) in stamps.iter_mut().enumerate() {
             if !present[i] {
                 continue;
@@ -1871,12 +2005,14 @@ impl NodeRuntimeState {
             } else {
                 FutureClamp::apply(&mut st.quota_future_clamps[i], raw, now_ms)
             };
-            // A cold start picks the committed reading on a tie, so the seed replaces a held
-            // official copy of the same time; it never replaces this node's own passive frame.
-            let field_order = if upd.codex_persisted_seed && !st.quota_reading_passive[i] {
-                scheduler_proto::codex_quota::SampleOrder::PassiveFrame
-            } else {
-                order
+            // A cold start picks the committed reading on a tie. A seed replaces a held value of
+            // the same time only when its origin is at least as committed (#4680 review P1-3).
+            let field_order = match upd.codex_seed_origin {
+                Some(origin) if origin.seed_wins_tie(st.quota_reading_origin[i]) => {
+                    scheduler_proto::codex_quota::SampleOrder::PassiveFrame
+                }
+                Some(_) => scheduler_proto::codex_quota::SampleOrder::Timestamp,
+                None => order,
             };
             if codex && !field_order.accepts(Some(at), st.quota_reading_sampled_ms[i], now_ms) {
                 skip[i] = true;
@@ -1884,7 +2020,15 @@ impl NodeRuntimeState {
             }
             *stamp = Some(at);
             st.quota_reading_sampled_ms[i] = Some(at);
-            st.quota_reading_passive[i] = passive;
+            if codex && passive && !frame_counted {
+                st.quota_passive_gen += 1;
+                frame_counted = true;
+            }
+            st.quota_reading_origin[i] = if passive {
+                QuotaOrigin::Local(st.quota_passive_gen)
+            } else {
+                upd.codex_seed_origin.unwrap_or_default()
+            };
         }
         let mut trimmed;
         let upd = if skip.contains(&true) {
@@ -1946,7 +2090,7 @@ impl NodeRuntimeState {
             }
         }
         st.sync_fast(&self.fast);
-        freer
+        Some(freer)
     }
 
     pub fn set_cfg_max_concurrency(&self, max_concurrency: u32) {

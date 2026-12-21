@@ -49,6 +49,7 @@ export const CRAGGEMINI_ASSETS = [
 ] as const
 
 type Access = {
+  crag_asset?: string
   products: Record<
     ArtifactProduct,
     { download_available: boolean; code?: string }
@@ -160,6 +161,11 @@ export function ArtifactDownload({
   const allowed = access.data?.products?.[product]?.download_available === true
   const needCatalog = enabled && allowed && (showVersionPicker || !tag)
   const catalog = useArtifactCatalog(product, needCatalog)
+  const cragAsset =
+    access.data?.crag_asset === 'crag-v2-licensed-arm64.tar.gz' ||
+    (product === 'crag' && catalog.data?.arch === 'linux-arm64')
+      ? 'crag-v2-licensed-arm64.tar.gz'
+      : CRAG_ASSETS[0]
   const isGemini = product === 'craggemini'
   const maintenanceEnabled = enabled && isGemini && allowed && showSystemInstall
   const maintenance = useQuery({
@@ -389,7 +395,7 @@ export function ArtifactDownload({
 
   async function downloadCragDirect() {
     if (!allowed || isGemini || !effectiveTag || pendingMode) return
-    const asset = CRAG_ASSETS[0]
+    const asset = cragAsset
     setPendingMode('single')
     setError('')
     setSingleLink(null)
@@ -419,8 +425,8 @@ export function ArtifactDownload({
 
   const code = access.data?.products?.[product]?.code
   const githubCragUrl =
-    product === 'crag' && effectiveTag
-      ? `https://github.com/dofastted/vm2api/releases/download/${encodeURIComponent(effectiveTag)}/crag-v2-licensed-amd64.tar.gz`
+    product === 'crag' && effectiveTag && access.data
+      ? `https://github.com/dofastted/vm2api/releases/download/${encodeURIComponent(effectiveTag)}/${cragAsset}`
       : null
   const bundleBytes = totalReleaseBytes(selectedRelease)
   const canInstallToSystem = Boolean(isGemini && showSystemInstall && snapshot)

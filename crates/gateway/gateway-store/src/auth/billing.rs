@@ -1286,7 +1286,14 @@ impl GatewayAuthStore {
         if acc.is_empty() {
             return false;
         }
-        let op_id = self.next_billing_op_id();
+        let op_id = if let Some(hold) = &self.request_hold {
+            if !hold.claim(&delta.api_key_id, delta.requests) {
+                return false;
+            }
+            hold.op_id.clone()
+        } else {
+            self.next_billing_op_id()
+        };
 
         self.pending_overlay
             .entry(delta.api_key_id.to_string())
@@ -1348,7 +1355,8 @@ impl GatewayAuthStore {
             },
         };
 
-        let mut hit_cap = delta.force_sync_flush || !self.write_behind_enabled;
+        let mut hit_cap =
+            self.request_hold.is_some() || delta.force_sync_flush || !self.write_behind_enabled;
         if let Some(rec) = effective_rec {
             if is_record_quota_capped(&rec, now_ms) {
                 hit_cap = true;

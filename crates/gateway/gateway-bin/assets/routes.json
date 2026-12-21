@@ -984,6 +984,16 @@
   },
   {
    "method": "GET",
+   "path": "/api/panel/usage-logs/stream",
+   "aliases": [],
+   "group": "panel",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "GET",
    "path": "/api/panel/usage-logs/summary",
    "aliases": [],
    "group": "panel",
@@ -6331,6 +6341,17 @@
   {
    "method": "POST",
    "path": "/api/panel/plugins/:id/run",
+   "aliases": [],
+   "group": "panel",
+   "node_impl": "rust-only (crates/control-plane/vm2-panel/src/handlers/plugins.rs)",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "POST",
+   "path": "/api/panel/plugins/:id/recover",
    "aliases": [],
    "group": "panel",
    "node_impl": "rust-only (crates/control-plane/vm2-panel/src/handlers/plugins.rs)",

@@ -1475,7 +1475,7 @@ describe('PoolMembersTab member quota ratios, restricted state, and draft preser
       expect(inheritIdx).toBeGreaterThan(-1)
       expect(inheritIdx).toBeLessThan(balancedIdx)
       expect(firstOpenHtml).toContain('id="pool-form-idle-first-window"')
-      expect(firstOpenHtml).toContain('Claude / Google / 混合池默认 300')
+      expect(firstOpenHtml).toContain('留空跟随全局（默认 300 秒）')
 
       // 2. 改名称和队列深度 -> 同池 ID 轮询返回新对象仅改 description -> 不得冲掉编辑及 dirty 状态
       const nameInput = detailMock.inputs.find(

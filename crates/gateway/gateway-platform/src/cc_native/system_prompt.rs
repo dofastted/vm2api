@@ -1,8 +1,11 @@
 //! Official CC `2.1.337` fixed system prompt templates, model catalog, and guidance rendering.
 
 use super::CC_NATIVE_VERSION;
+use super::CcPromptMode;
 use super::messages::make_text_block_no_global_scope;
-use gateway_ir::{AttemptDraft, CacheTtl, DirectiveOrigin, DirectivePos, ReminderWrapper};
+use gateway_ir::{
+    AttemptDraft, CacheTtl, DirectiveOrigin, DirectivePos, OfficialHarnessKind, ReminderWrapper,
+};
 use gateway_proto::wire::anthropic::strip_official_boilerplate_from_reminder_text;
 use serde_json::{Map, Value, json};
 
@@ -70,20 +73,29 @@ pub(super) fn build_cc_2_1_337_minimal_official_blocks(fp3: &str, is_subagent: b
 
 pub(super) fn build_custom_or_zero_system_blocks(
     draft: &AttemptDraft,
+    prompt_mode: CcPromptMode,
     default_ttl: CacheTtl,
 ) -> Option<Vec<Value>> {
     let mut blocks = Vec::new();
     for dir in draft.directives() {
-        if dir.position != DirectivePos::Leading
-            || dir.origin != DirectiveOrigin::CustomSystem
-            || dir.turn_controls.is_some()
-        {
+        if dir.position != DirectivePos::Leading || dir.turn_controls.is_some() {
             continue;
         }
-        let effective = match strip_official_boilerplate_from_reminder_text(&dir.text) {
+        let source_text: String = match dir.origin {
+            DirectiveOrigin::CustomSystem => dir.text.clone(),
+            // In `Zero` mode, preserve any non-environment custom instructions that were
+            // co-located inside an inbound leading `# Environment` block directly in `system[]`.
+            DirectiveOrigin::OfficialHarness(OfficialHarnessKind::OfficialEnvBlock)
+                if prompt_mode == CcPromptMode::Zero =>
+            {
+                gateway_proto::body_prep::strip_official_env_section_from_directive(&dir.text)
+            }
+            _ => continue,
+        };
+        let effective = match strip_official_boilerplate_from_reminder_text(&source_text) {
             Some(cleaned) if cleaned.trim().is_empty() => continue,
             Some(cleaned) => cleaned,
-            None => dir.text.trim().to_owned(),
+            None => source_text.trim().to_owned(),
         };
         if effective.is_empty() {
             continue;

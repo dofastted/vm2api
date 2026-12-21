@@ -1,6 +1,29 @@
 import type { VmUsageStatsDay, VmUsageStatsRank } from '@/types/panel-vm'
 
+export type ImageBilling =
+  | { mode: 'actual' }
+  | {
+      mode: 'per_image' | 'per_request'
+      unit_price_usd?: number
+      model_prices_usd?: Record<string, number>
+    }
+
+export type ImagePolicy = {
+  key_mode: 'image_only'
+  permission_tier: 'platform' | 'tenant'
+  owner_id: string | null
+  group_id: number
+  default_pool_id: string
+  allowed_pool_ids: string[]
+  allowed_models: string[]
+  image_billing: ImageBilling
+}
+
 export type ApiKeyItem = {
+  key_mode?: 'standard' | 'image_only'
+  image_config_version?: string
+  image_billing?: ImageBilling
+  group_id?: number
   id: string
   name?: string
   /** 旧字段别名。列表请用 `key_prefix` / `maskApiKeyItem()`。 */

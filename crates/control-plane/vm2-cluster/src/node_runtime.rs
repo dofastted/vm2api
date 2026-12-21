@@ -830,7 +830,12 @@ impl ClusterRefreshPublisher {
 
 #[async_trait::async_trait]
 impl vm2_oauth::worker::RefreshPublisher for ClusterRefreshPublisher {
-    async fn after_refresh(&self, vm_id: &str, slot_dir: &Path) -> Result<(), String> {
+    async fn after_refresh(
+        &self,
+        vm_id: &str,
+        slot_dir: &Path,
+        _refreshed: bool,
+    ) -> Result<(), String> {
         self.publish_with_tries(vm_id, slot_dir, self.tries).await
     }
 }

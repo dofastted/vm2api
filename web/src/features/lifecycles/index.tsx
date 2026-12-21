@@ -42,6 +42,7 @@ import {
 } from '@/components/ui/tooltip'
 import { PageHeader } from '@/components/page-header'
 import { PlatformChip } from '@/components/platform-chip'
+import { meQueryOptions } from '@/features/auth/queries'
 import { BentoCard } from '@/features/statistics/bento'
 import {
   EVENT_TYPE_FILTER_OPTIONS,
@@ -59,6 +60,7 @@ import { LifecycleDetailSheet } from './lifecycle-detail-sheet'
 import {
   credentialLifecycleEventsQueryOptions,
   credentialLifecyclesQueryOptions,
+  lifecycleRefreshOptions,
 } from './queries'
 
 export type LifecycleViewTab = 'ledger' | 'events'
@@ -966,9 +968,10 @@ export function LifecyclesPage() {
   const [searchQuery, setSearchQuery] = useState('')
   const [limit, setLimit] = useState<number>(20)
   const [offset, setOffset] = useState<number>(0)
-  const [selected, setSelected] = useState<CredentialLifecycleSummary | null>(
-    null
-  )
+  const [selectedId, setSelectedId] = useState<string | null>(null)
+  const me = useQuery(meQueryOptions())
+  const tenant = me.data?.role !== 'admin' && me.data?.role !== 'super'
+  const refresh = lifecycleRefreshOptions(tenant)
 
   const since = useMemo(() => resolveRangeSince(timeRange), [timeRange])
 
@@ -999,12 +1002,19 @@ export function LifecyclesPage() {
     [provider, eventType, searchQuery, since, limit, offset]
   )
 
-  const lifecyclesQuery = useQuery(
-    credentialLifecyclesQueryOptions(ledgerParams)
-  )
-  const eventsQuery = useQuery(
-    credentialLifecycleEventsQueryOptions(eventsParams, view === 'events')
-  )
+  const lifecyclesQuery = useQuery({
+    ...credentialLifecyclesQueryOptions(ledgerParams),
+    ...refresh,
+  })
+  const eventsQuery = useQuery({
+    ...credentialLifecycleEventsQueryOptions(eventsParams, view === 'events'),
+    ...refresh,
+  })
+  const selected =
+    lifecyclesQuery.data?.lifecycles.find(
+      (row) => row.lifecycle_id === selectedId
+    ) ?? null
+  if (selectedId && !selected) setSelectedId(null)
 
   const hasFilters =
     Boolean(provider) ||
@@ -1040,7 +1050,7 @@ export function LifecyclesPage() {
   return (
     <PageHeader
       title='账号生命周期'
-      description='全平台凭证导入、换号、吊销/封禁与自动关机台账及事件流水；普通租户自动仅展示本人归属账号'
+      description='查看凭证导入、换号、吊销、封禁与自动关机记录。普通租户仅可查看当前分配给自己的槽位中属于本人的记录。'
       fluid
       extra={
         <div className='flex items-center gap-2'>
@@ -1285,7 +1295,7 @@ export function LifecyclesPage() {
               items={lifecyclesQuery.data?.lifecycles ?? []}
               loading={lifecyclesQuery.isLoading}
               error={lifecyclesQuery.error as Error | null}
-              onSelect={setSelected}
+              onSelect={(row) => setSelectedId(row.lifecycle_id)}
             />
           </TabsContent>
           <TabsContent value='events' className='mt-0'>
@@ -1311,8 +1321,9 @@ export function LifecyclesPage() {
 
       <LifecycleDetailSheet
         record={selected}
+        tenant={tenant}
         onOpenChange={(open) => {
-          if (!open) setSelected(null)
+          if (!open) setSelectedId(null)
         }}
       />
     </PageHeader>

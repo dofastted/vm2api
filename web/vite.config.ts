@@ -64,7 +64,7 @@ export default defineConfig({
               test: /[\\/]node_modules[\\/]lucide-react[\\/]/,
               minShareCount: 4,
               entriesAware: true,
-              entriesAwareMergeThreshold: 6 * 1024,
+              entriesAwareMergeThreshold: 8 * 1024,
               priority: 10,
             },
             {
@@ -78,7 +78,7 @@ export default defineConfig({
             },
             {
               name: 'shared-vm-ui',
-              test: /[\\/]src[\\/](?:components[\\/]ui[\\/]progress\.tsx|features[\\/]pools[\\/]pool-badges\.tsx|features[\\/]vm[\\/]gemini-slot\.ts)$/,
+              test: /[\\/]src[\\/](?:components[\\/]ui[\\/]progress\.tsx|features[\\/]pools[\\/]pool-badges\.tsx|features[\\/]vm[\\/](?:(?:gemini-slot|vm-action-permissions)\.ts|(?:vm-dialog-actions|vm-confirm-dialog|pending-vm-write)\.tsx))$/,
               includeDependenciesRecursively: false,
               priority: 5,
             },

@@ -41,7 +41,9 @@ export function VmCostByModel({
         </p>
       </CardHeader>
       <CardContent
-        className={compact ? 'overflow-x-auto px-3.5' : 'overflow-x-auto'}
+        className={
+          compact ? 'min-w-0 overflow-x-auto px-3.5' : 'overflow-x-auto'
+        }
       >
         <Table>
           <TableHeader>

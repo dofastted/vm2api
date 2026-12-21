@@ -89,6 +89,7 @@
    "scripts/ci/",
    "scripts/fetch-artifact-grant.mjs",
    "scripts/fetch-payload.mjs",
+   "scripts/perf/pg-redis-inheritance/",
    "scripts/run-isolated-tests.mjs",
    "scripts/rust-cache-gc.sh",
    "scripts/sync-agy-acp-spec.mjs",
@@ -99,8 +100,12 @@
    "scripts/verify-init-telemetry-sync.mjs",
    "scripts/verify-oauth-egress.mjs",
    "scripts/verify-os-image-secrets.mjs",
-   "scripts/verify-pg-migration-e2e.mjs",
    "scripts/wt-gc.mjs"
+  ],
+  "sqlite_migration_scripts": [
+   "legacy/scripts/migrate-sqlite-to-pg.mjs",
+   "legacy/scripts/seed-mock-sqlite.mjs",
+   "legacy/scripts/verify-pg-migration-e2e.mjs"
   ],
   "legacy_node_scripts": [
    "legacy/scripts/align-remaining-slots.mjs",
@@ -113,14 +118,12 @@
    "legacy/scripts/issue-gemini-release-code.mjs",
    "legacy/scripts/jev-replay.mjs",
    "legacy/scripts/migrate-legacy-cluster-slots.mjs",
-   "legacy/scripts/migrate-sqlite-to-pg.mjs",
    "legacy/scripts/outbound-replay.mjs",
    "legacy/scripts/outbound-shape.mjs",
    "legacy/scripts/protocol-baseline/",
    "legacy/scripts/redaction-replay.mjs",
    "legacy/scripts/replay-schedule-state.mjs",
    "legacy/scripts/seed-crag.mjs",
-   "legacy/scripts/seed-mock-sqlite.mjs",
    "legacy/scripts/seed-required-env.mjs",
    "legacy/scripts/shot-vm-body.mjs",
    "legacy/scripts/slot-inventory.mjs",
@@ -189,6 +192,7 @@
    "state": "rust",
    "route_groups": [],
    "tables": [
+    "codex_drain_order",
     "scheduler_credential_health_states",
     "scheduler_node_penalties",
     "scheduler_outbox",
@@ -358,7 +362,10 @@
     "api_key_pool_bindings",
     "api_keys",
     "auth_cache_invalidation_outbox",
+    "billing_applied_ops",
     "groups",
+    "image_billing_holds",
+    "request_quota_holds",
     "users"
    ],
    "node_paths": [
@@ -475,6 +482,7 @@
     "oauth"
    ],
    "tables": [
+    "codex_slot_revision",
     "codex_slot_runtime",
     "credential_lifecycle_events",
     "credential_lifecycles"

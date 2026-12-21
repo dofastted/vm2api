@@ -226,6 +226,7 @@ fn acquire_response_has_no_fallback_candidates_field() {
         lease_id: CompactString::const_new("ls_1"),
         lease_ttl_ms: 120_000,
         selected_node: SelectedNodeInfo {
+            codex_grant: Default::default(),
             node_key: CompactString::const_new("claude_vm:vm-01"),
             node_type: NodeType::ClaudeVm,
             node_id: CompactString::const_new("vm-01"),
@@ -335,6 +336,7 @@ fn switch_heartbeat_commit_release_roundtrip() {
             protocol: CompactString::const_new("anthropic"),
             machine_id: None,
             session_id: CompactString::const_new("550e8400-e29b-41d4-a716-446655440000"),
+            raw_session_id: None,
             legacy_session_id: None,
             session_id_source: None,
             parent_session_id: None,
@@ -824,6 +826,7 @@ fn three_pool_two_state_and_strategy_contract_serde() {
             r#""new_sessions_blocked""#,
         ),
         (RestrictReason::ActiveHoursRest, r#""active_hours_rest""#),
+        (RestrictReason::OpenaiDegraded, r#""openai_degraded""#),
     ] {
         assert_eq!(serde_json::to_string(&variant).unwrap(), wire);
         let decoded: RestrictReason = serde_json::from_str(wire).unwrap();
@@ -1231,6 +1234,7 @@ fn credential_health_policy_defaults_enforce_and_ipc_contracts_roundtrip() {
 
     // New persisted DTO & health observe round-trip
     let dto = PersistedCredentialHealthDto {
+        codex_grant: Default::default(),
         node_key: CompactString::const_new("claude_vm:vm1"),
         node_type: NodeType::ClaudeVm,
         node_id: CompactString::const_new("vm1"),
@@ -1256,6 +1260,7 @@ fn credential_health_policy_defaults_enforce_and_ipc_contracts_roundtrip() {
     assert_eq!(decoded_boot.credential_health_states, vec![dto.clone()]);
 
     let del = CredentialHealthDeleteKeyDto {
+        codex_grant: Default::default(),
         node_key: CompactString::const_new("claude_vm:vm1"),
         node_type: NodeType::ClaudeVm,
         node_id: CompactString::const_new("vm1"),

@@ -26,7 +26,21 @@ pub const DEFAULT_ARTIFACT_BROKER_URL: &str = "https://dl.vm2api.org";
 pub const DEFAULT_GEMINI_AUTHORITY_URL: &str = "https://www.vm2api.org/gemini";
 
 pub const PRODUCTS: &[&str] = &["crag", "craggemini"];
-pub const CRAG_REQUIRED_ASSETS: &[&str] = &["crag-v2-licensed-amd64.tar.gz"];
+pub fn crag_asset() -> &'static str {
+    if vm2_core::crag_target::process_arch() == "arm64" {
+        crate::release_kernel::CRAG_ARM64_ASSET
+    } else {
+        crate::release_kernel::CRAG_AMD64_ASSET
+    }
+}
+
+fn artifact_arch(product: &str) -> &'static str {
+    if product == "crag" && vm2_core::crag_target::process_arch() == "arm64" {
+        "linux-arm64"
+    } else {
+        "linux-amd64"
+    }
+}
 pub const CRAG_OPTIONAL_ASSETS: &[&str] = &["manifest.json"];
 pub const CRAGGEMINI_REQUIRED_ASSETS: &[&str] = &[
     "craggemini",
@@ -119,7 +133,7 @@ pub fn is_valid_product(product: &str) -> bool {
 
 pub fn is_valid_asset(product: &str, asset: &str) -> bool {
     match product {
-        "crag" => asset == "crag-v2-licensed-amd64.tar.gz" || asset == "manifest.json",
+        "crag" => asset == crag_asset() || asset == "manifest.json",
         "craggemini" => CRAGGEMINI_REQUIRED_ASSETS.contains(&asset),
         _ => false,
     }
@@ -201,23 +215,16 @@ pub fn read_artifact_issuer(
     }
 
     let pem_sha = if product == "crag" {
+        let (key, arch) = if vm2_core::crag_target::process_arch() == "arm64" {
+            ("cragDefaultLinuxArm64", "arm64")
+        } else {
+            ("cragDefaultLinuxAmd64", "amd64")
+        };
         descriptor
-            .get("cragDefaultLinuxAmd64")
+            .get(key)
             .and_then(|v| v.get("issuer_public_key_sha256"))
             .and_then(Value::as_str)
-            .or_else(|| {
-                descriptor
-                    .get("files")
-                    .and_then(Value::as_array)
-                    .and_then(|arr| {
-                        arr.iter().find(|f| {
-                            f.get("path").and_then(Value::as_str)
-                                == Some("share/crag/kernels/v2/amd64/crag-license-public.pem")
-                        })
-                    })
-                    .and_then(|f| f.get("sha256"))
-                    .and_then(Value::as_str)
-            })
+            .or_else(|| crate::package::issuer_pin(&descriptor, arch))
     } else {
         descriptor
             .get("geminiPublicKeyPin")
@@ -347,7 +354,7 @@ pub fn validate_artifact_grant_response(
     if v != 1
         || c_product != product
         || c_host != host_id
-        || c_arch != "linux-amd64"
+        || c_arch != artifact_arch(product)
         || !jti_ok
         || iat < 0
         || iat > now_s + 30
@@ -588,7 +595,7 @@ pub async fn get_purchased_artifact_broker(
         "artifact-grant",
         &host_id,
         Some(&cred),
-        json!({ "arch": "linux-amd64" }),
+        json!({ "arch": artifact_arch(product) }),
     )
     .await
     {
@@ -680,15 +687,14 @@ fn normalize_catalog_release(product: &str, row: &Value) -> Option<Value> {
             return None;
         }
         let ver_match = tag.split("-crag-").nth(1)?.to_owned();
-        for name in CRAG_REQUIRED_ASSETS {
-            let entry = raw_assets.get(*name)?.as_object()?;
-            let size = entry.get("size")?.as_i64()?;
-            let sha = entry.get("sha256")?.as_str()?;
-            if size <= 0 || !is_hex64(sha) {
-                return None;
-            }
-            assets.insert((*name).to_owned(), json!({ "size": size, "sha256": sha }));
+        let name = crag_asset();
+        let entry = raw_assets.get(name)?.as_object()?;
+        let size = entry.get("size")?.as_i64()?;
+        let sha = entry.get("sha256")?.as_str()?;
+        if size <= 0 || !is_hex64(sha) {
+            return None;
         }
+        assets.insert(name.to_owned(), json!({ "size": size, "sha256": sha }));
         for name in CRAG_OPTIONAL_ASSETS {
             if let Some(entry) = raw_assets.get(*name).and_then(Value::as_object) {
                 if let (Some(size), Some(sha)) = (
@@ -737,8 +743,10 @@ pub async fn list_purchased_artifact_releases(
     let broker = get_purchased_artifact_broker(project_root, data_dir, product, None).await?;
     let fetch = NodeFetch;
     let url = format!(
-        "{}/v1/catalog?product={}&arch=linux-amd64",
-        broker.broker_url, product
+        "{}/v1/catalog?product={}&arch={}",
+        broker.broker_url,
+        product,
+        artifact_arch(product)
     );
     let resp = fetch
         .fetch(FetchRequest {
@@ -773,7 +781,12 @@ pub async fn list_purchased_artifact_releases(
 
     let data: Value = serde_json::from_slice(&resp.body)
         .map_err(|_| ArtifactError::new("artifact_catalog_invalid", 502))?;
-    if data.get("ok") != Some(&Value::Bool(true)) {
+    if data.get("ok") != Some(&Value::Bool(true))
+        || data
+            .get("arch")
+            .is_some_and(|a| a != artifact_arch(product))
+        || data.get("product").is_some_and(|p| p != product)
+    {
         return Err(ArtifactError::new("artifact_catalog_invalid", 502));
     }
     let raw_releases = data
@@ -803,7 +816,7 @@ pub async fn list_purchased_artifact_releases(
 
     Ok(json!({
         "product": product,
-        "arch": "linux-amd64",
+        "arch": artifact_arch(product),
         "broker_url": broker.broker_url,
         "releases": releases,
     }))
@@ -838,7 +851,7 @@ async fn presign_with_broker(
     }
     let body = serde_json::to_vec(&json!({
         "product": product,
-        "arch": "linux-amd64",
+        "arch": artifact_arch(product),
         "tag": tag,
         "asset": asset,
         "ttl_seconds": ttl,
@@ -895,6 +908,12 @@ async fn presign_with_broker(
         .ok_or_else(|| ArtifactError::new("artifact_link_invalid", 502))?;
     let origin = parsed.origin().ascii_serialization();
     if data.get("ok") != Some(&Value::Bool(true))
+        || data
+            .get("arch")
+            .is_some_and(|a| a != artifact_arch(product))
+        || data.get("product").is_some_and(|p| p != product)
+        || data.get("asset").is_some_and(|a| a != asset)
+        || data.get("tag").is_some_and(|t| t != tag)
         || data.get("route").and_then(Value::as_str) != Some("worker_signed")
         || origin != broker.broker_url
         || !parsed.username().is_empty()
@@ -962,7 +981,7 @@ pub async fn create_purchased_artifact_bundle_links(
         .unwrap_or(Value::Null);
     Ok(json!({
         "product": product,
-        "arch": "linux-amd64",
+        "arch": artifact_arch(product),
         "tag": tag,
         "expires_at": expires_at,
         "files": files,
@@ -1132,8 +1151,12 @@ async fn download_broker_asset(
     max_bytes: usize,
 ) -> Result<Vec<u8>, ArtifactError> {
     let url = format!(
-        "{}/v1/download/{}/linux-amd64/{}/{}",
-        broker.broker_url, product, tag, asset
+        "{}/v1/download/{}/{}/{}/{}",
+        broker.broker_url,
+        product,
+        artifact_arch(product),
+        tag,
+        asset
     );
     let resp = fetch
         .fetch(FetchRequest {

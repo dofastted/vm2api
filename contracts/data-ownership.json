@@ -68,6 +68,12 @@
     "rust"
    ]
   },
+  "billing_applied_ops": {
+   "writers": [
+    "node",
+    "rust"
+   ]
+  },
   "cluster_node_direct_links": {
    "writers": [
     "node",
@@ -77,6 +83,16 @@
   "cluster_nodes": {
    "writers": [
     "node",
+    "rust"
+   ]
+  },
+  "codex_drain_order": {
+   "writers": [
+    "rust"
+   ]
+  },
+  "codex_slot_revision": {
+   "writers": [
     "rust"
    ]
   },
@@ -119,6 +135,11 @@
   "groups": {
    "writers": [
     "node",
+    "rust"
+   ]
+  },
+  "image_billing_holds": {
+   "writers": [
     "rust"
    ]
   },
@@ -217,6 +238,11 @@
   "request_log_debug": {
    "writers": [
     "node",
+    "rust"
+   ]
+  },
+  "request_quota_holds": {
+   "writers": [
     "rust"
    ]
   },

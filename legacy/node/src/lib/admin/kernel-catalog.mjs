@@ -4,6 +4,7 @@ import path from 'node:path'
 import { Readable, Transform, Writable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { createGunzip } from 'node:zlib'
+import { cragArchive, cragIssuerPin } from './artifact-grant.mjs'
 import { CRAG_CLAUDE_DIR_RE, CRAG_CLAUDE_PATH_RE } from '../vm/slot-engine.mjs'
 import {
   cragTargetArch,
@@ -12,6 +13,7 @@ import {
   describeKernelPayload,
   hasCustomKernelOverride,
   inspectLinuxAmd64Elf,
+  missingCragPackageResult,
   verifyCragV2Tree,
   wrapCliTemplateDir,
   WRAP_KERNEL_BIN,
@@ -51,8 +53,15 @@ const archFor = (projectRoot, kernel, runtimeOptions) =>
   kernel === 'crag' ? cragTargetArch(projectRoot, runtimeOptions) : 'amd64'
 export const CRAG_PINNED_RELEASES = [
   {
+    tag: 'payload-2026.12.20-crag-6.0.40',
+    label: '6.0.40（推荐）修复 SHM 零注入完整剥离原生 CC 提示词/环境并原样透传入站 system，恢复最简 official 与完整 official_full 三档兼容（绑定 CC 2.1.348，密钥零轮换）',
+    size: 169132150,
+    manifestSha256: 'e25f91c1e9780b2a7fe9891798bcd5bf53eb9f15e47fe447fc54b675db3e19a3',
+    sha256: '0d1713690fd23a4e9fd023ceac97f8e2357f1537852f752c399319b79df1a38e',
+  },
+  {
     tag: 'payload-2026.12.19-crag-6.0.39',
-    label: '6.0.39（推荐）绑定 CC 2.1.348、内置版本锚定 Repair-First 门禁与 vm2api 协议全对齐（crag#131），密钥零轮换',
+    label: '6.0.39 绑定 CC 2.1.348、内置版本锚定 Repair-First 门禁与 vm2api 协议全对齐（crag#131），密钥零轮换',
     size: 169089093,
     manifestSha256: '85368a96ec373584706f92dd898e0ac6cd25592d74843a84f13f7448c5315197',
     sha256: 'b4f9573ce558b351375fcfe58f0d0af30f73b41c3a43f9625c9a4d318cfbb689',
@@ -717,7 +726,8 @@ function verifiedPackage(root, arch = cragV2Arch(), extraVerifyOpts = null) {
   try {
     const before = fingerprint(root)
     const cached = verificationCache.get(key)
-    if (cached?.fingerprint === before) return cached.result
+    // The external Claude store is outside the package fingerprint.
+    if (!allowUnbundled && cached?.fingerprint === before) return cached.result
     verificationCache.delete(key)
     const result = verifyCragV2Tree(root, {
       arch,
@@ -826,11 +836,12 @@ export function describeKernelCatalog(projectRoot, runtimeOptions) {
   }
   let crag
   try {
-    const cragArch = archFor(projectRoot, 'crag', runtimeOptions)
+    const cragArch = runtimeOptions?.slotArch ?? archFor(projectRoot, 'crag', runtimeOptions)
+    if (!['amd64', 'arm64'].includes(cragArch)) throw coded('crag_v2_arch_mismatch', '不支持此 CRAG 架构')
     const root = cragV2PackageRoot(projectRoot, cragArch)
     const verified = root
       ? verifiedPackage(root, cragArch, runtimeOptions)
-      : { ok: false, code: 'crag_v2_package_missing' }
+      : missingCragPackageResult(projectRoot, cragArch)
     const release = root ? selectedReleaseInfo(projectRoot, 'crag', root, cragArch) : {}
     if (verified.ok && !release.payload_tag) {
       const manifestSha256 = crypto
@@ -930,8 +941,9 @@ const CRAG_TAR_CLAUDE_FILES = new Set(['claude', 'LICENSE.md', 'THIRD_PARTY_NOTI
 // Parse the bounded ustar stream ourselves. No external extractor ever sees an
 // unchecked name, link, extension record, device, duplicate, or numeric size.
 export class PackageTar extends Writable {
-  constructor(root) {
+  constructor(root, asset = CRAG_V2_RELEASE_ASSET) {
     super()
+    this.wrapper = asset.slice(0, -'.tar.gz'.length)
     this.root = root
     this.header = Buffer.alloc(512)
     this.used = 0
@@ -990,7 +1002,7 @@ export class PackageTar extends Writable {
     )
       throw coded('crag_v2_archive_invalid', 'CRAG tar 路径不安全')
     if (name === '.' && !directory) throw coded('crag_v2_archive_invalid', 'CRAG tar 根路径无效')
-    const wrapper = 'crag-v2-licensed-amd64'
+    const wrapper = this.wrapper
     if (name !== '.') {
       const wrapped = name === wrapper || name.startsWith(`${wrapper}/`)
       const layout = wrapped ? 'wrapped' : 'bare'
@@ -1104,6 +1116,10 @@ export class PackageTar extends Writable {
     done(error)
   }
 }
+export function extractCragArchive(stage, asset) {
+  return [limitBytes(MAX_EXPANDED, 'crag_v2_archive_invalid'), new PackageTar(stage, asset)]
+}
+
 function makeReadonly(root) {
   for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
     const file = path.join(root, entry.name)
@@ -1337,11 +1353,8 @@ function pinnedAuthority(projectRoot, arch) {
       .export({ format: 'der', type: 'spki' })
     return (pem) => key.equals(crypto.createPublicKey(pem).export({ format: 'der', type: 'spki' }))
   }
-  const issuerPath = `share/crag/kernels/v2/${arch}/crag-license-public.pem`
-  const files = releasePayload(projectRoot)?.files
-  const pins = Array.isArray(files) ? files.filter((file) => file?.path === issuerPath) : []
-  const sha256 = pins[0]?.sha256
-  if (pins.length !== 1 || typeof sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(sha256)) {
+  const sha256 = cragIssuerPin(releasePayload(projectRoot), arch)
+  if (typeof sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(sha256)) {
     throw coded('crag_v2_authority_missing', '缺少可信 CRAG 发行公钥')
   }
   return (pem) => crypto.createHash('sha256').update(pem).digest('hex') === sha256
@@ -1398,12 +1411,16 @@ export async function pullKernelRelease(
   }
   let stage, published, lock, pointerTemp
   try {
+    const targetArch = archFor(projectRoot, kernel, runtimeOptions)
+    if (!['amd64', 'arm64'].includes(targetArch)) throw coded('crag_v2_arch_mismatch', '不支持此 CRAG 架构')
+    const cragAsset = cragArchive(targetArch)
     let payload = null
     let specs = null
     let r2Release = null
     let r2Broker = null
     if (kernel === 'crag' && normalizedSource === 'cf_r2') {
       r2Broker = await getPurchasedArtifactBroker(projectRoot, 'crag', {
+        arch: `linux-${targetArch}`,
         subscription: cragSubscription,
         fetchImpl,
         brokerUrl,
@@ -1431,13 +1448,13 @@ export async function pullKernelRelease(
       if (!parsedR2) {
         throw coded('crag_r2_release_not_found', `CF R2 仓库标签格式无效 (${r2Release.tag})`)
       }
-      const tarInfo = r2Release.assets[CRAG_V2_RELEASE_ASSET]
+      const tarInfo = r2Release.assets[cragAsset]
       specs = [
         {
           ok: true,
           tag: `v${parsedR2.baseVersion}`,
           version: parsedR2.baseVersion,
-          asset: CRAG_V2_RELEASE_ASSET,
+          asset: cragAsset,
           size: tarInfo.size,
           sha256: tarInfo.sha256,
         },
@@ -1447,7 +1464,7 @@ export async function pullKernelRelease(
         payload_tag: r2Release.tag,
         assets: [
           {
-            name: CRAG_V2_RELEASE_ASSET,
+            name: cragAsset,
             size: tarInfo.size,
             digest: `sha256:${tarInfo.sha256}`,
           },
@@ -1457,11 +1474,12 @@ export async function pullKernelRelease(
       payload = await fetchKernelReleaseMetadata({
         tag,
         kernel,
+        cragAsset,
         cragReleaseTag: kernel === 'crag' && !latest ? releasePayload(projectRoot)?.crag_release || '' : '',
         fetchImpl,
       })
       specs =
-        kernel === 'cli-node' ? [selectKernelAsset(payload), selectCliNodeAsset(payload)] : [selectCragV2Asset(payload)]
+        kernel === 'cli-node' ? [selectKernelAsset(payload), selectCliNodeAsset(payload)] : [selectCragV2Asset(payload, cragAsset)]
       for (const spec of specs) {
         if (!spec.ok) return spec
         if (payload.assets.filter((asset) => asset?.name === spec.asset).length !== 1)
@@ -1473,8 +1491,6 @@ export async function pullKernelRelease(
       (kernel === 'cli-node' && hasCustomKernelOverride(projectRoot))
     )
       throw coded('kernel_override_active', '已配置显式内核路径，请先移除覆盖配置再拉取')
-    const targetArch = archFor(projectRoot, kernel, runtimeOptions)
-    if (kernel === 'crag' && targetArch !== 'amd64') throw coded('crag_v2_arch_mismatch', '当前发行包仅支持 amd64')
     const pinned = kernel === 'crag' ? pinnedAuthority(projectRoot, targetArch) : null
     const base = baseFor(projectRoot, kernel)
     lock = acquireKernelCacheLock(projectRoot, kernel)
@@ -1485,7 +1501,7 @@ export async function pullKernelRelease(
     const release = {
       tag: payload.tag_name,
       version: specs[0].version,
-      asset: kernel === 'crag' ? CRAG_V2_RELEASE_ASSET : 'kin-kernel,cli-node',
+      asset: kernel === 'crag' ? cragAsset : 'kin-kernel,cli-node',
       ...(payload.payload_tag ? { payload_tag: payload.payload_tag } : {}),
       ...(kernel === 'crag' ? { source: normalizedSource } : {}),
     }
@@ -1496,41 +1512,54 @@ export async function pullKernelRelease(
       fs.writeFileSync(path.join(stage, 'kin-kernel'), wrapKernelWrapperScript(), { mode: 0o755, flag: 'wx' })
       fs.writeFileSync(path.join(stage, 'RELEASE.json'), JSON.stringify(metadata), { flag: 'wx' })
     } else {
-      const pin = CRAG_PINNED_RELEASES.find((entry) => entry.tag === release.payload_tag)
+      const descriptor = releasePayload(projectRoot)
+      const pin = CRAG_PINNED_RELEASES.find((entry) => targetArch === 'amd64' && entry.tag === release.payload_tag)
+      const files = release.payload_tag && descriptor?.crag_release === release.payload_tag ? descriptor.files || [] : []
+      const filePin = (name) => {
+        const matches = files.filter((file) => file.path === name)
+        if (matches.length > 1 || (matches.length && !/^[a-f0-9]{64}$/.test(matches[0].sha256)))
+          throw coded('crag_v2_digest_mismatch', 'CRAG 发行记录重复或无效')
+        return matches[0]
+      }
+      const archivePin = filePin(`dist/${cragAsset}`)
+      const manifestPin = filePin(`share/crag/kernels/v2/${targetArch}/manifest.json`)
+      if (Boolean(archivePin) !== Boolean(manifestPin)) throw coded('crag_v2_digest_missing', 'CRAG 发行记录不完整')
+      if (archivePin && (archivePin.asset !== cragAsset || (pin && archivePin.sha256 !== pin.sha256)))
+        throw coded('crag_v2_digest_mismatch', 'CRAG 发行记录不一致')
       if (pin && specs[0].size !== pin.size) throw coded('kernel_size_mismatch', 'CRAG 发行包大小不匹配')
-      const standard = releasePayload(projectRoot)?.crag_authorization
-      const remoteDigest = payload.assets.find((asset) => asset?.name === CRAG_V2_RELEASE_ASSET)?.digest
-      const sha256 =
-        pin?.sha256 ||
+      if (archivePin && specs[0].size !== archivePin.size) throw coded('kernel_size_mismatch', 'CRAG 发行包大小不匹配')
+      const standard = descriptor?.crag_authorization
+      const remoteDigest = payload.assets.find((asset) => asset?.name === cragAsset)?.digest
+      const sha256 = pin?.sha256 || archivePin?.sha256 ||
         (typeof remoteDigest === 'string' && /^sha256:[a-f0-9]{64}$/.test(remoteDigest) ? remoteDigest.slice(7) : '')
-      if (standard && !sha256) throw coded('crag_v2_digest_missing', 'CRAG 发行未提供可信归档摘要')
+      const v6 = release.version.startsWith('6.')
+      if ((standard || targetArch === 'arm64' || v6) && !sha256) throw coded('crag_v2_digest_missing', 'CRAG 发行未提供可信归档摘要')
       const response =
         normalizedSource === 'cf_r2'
           ? (
               await openPurchasedArtifactStream(
                 projectRoot,
-                { product: 'crag', tag: r2Release.tag, asset: CRAG_V2_RELEASE_ASSET },
+                { product: 'crag', tag: r2Release.tag, asset: cragAsset },
                 { broker: r2Broker, fetchImpl },
               )
             ).response
-          : await openKernelReleaseAsset(specs[0].url, fetchImpl, CRAG_V2_RELEASE_ASSET)
+          : await openKernelReleaseAsset(specs[0].url, fetchImpl, cragAsset)
       await pipeline(
         responseBody(response, MAX_ARCHIVE, 'crag_v2_too_large'),
         limitBytes(MAX_ARCHIVE, 'crag_v2_too_large', specs[0].size, sha256),
         createGunzip(),
-        limitBytes(MAX_EXPANDED, 'crag_v2_archive_invalid'),
-        new PackageTar(stage),
+        ...extractCragArchive(stage, cragAsset),
       )
-      const verified = verifyCragV2Tree(stage, { arch: targetArch })
+      const verified = verifyCragV2Tree(stage, { arch: targetArch, allowUnbundledStore: false })
       if (!verified.ok) throw coded(verified.code, 'CRAG 签名加密包校验失败')
       const { manifest } = verified
-      if (
-        pin &&
-        crypto
-          .createHash('sha256')
-          .update(fs.readFileSync(path.join(stage, 'manifest.json')))
-          .digest('hex') !== pin.manifestSha256
-      ) {
+      const digest = crypto.createHash('sha256').update(fs.readFileSync(path.join(stage, 'manifest.json'))).digest('hex')
+      const flat = payload.assets.filter((file) => file.name === `crag-v2-${targetArch}-v${release.version}-manifest.json`)
+      if (flat.length > 1 || (flat.length && flat[0].digest !== `sha256:${digest}`) ||
+          [pin?.manifestSha256, manifestPin?.sha256, r2Release?.manifest_sha256, r2Release?.assets['manifest.json']?.sha256]
+            .some((hash) => hash !== undefined && hash !== digest) ||
+          ((targetArch === 'arm64' || v6 || manifest.software_version !== undefined) && manifest.software_version !== release.version) ||
+          (v6 && manifest.kernel_generation !== 6)) {
         throw coded('crag_v2_digest_mismatch', 'CRAG 签名包的 manifest 与发行记录不一致')
       }
       if (
@@ -1572,7 +1601,6 @@ export async function pullKernelRelease(
         ? error.code
         : 'kernel_pull_failed'
     let message = 'CRAG 拉取失败；需官方签名加密发行包'
-    if (code === 'crag_v2_arch_mismatch' && error.message === '当前发行包仅支持 amd64') message = error.message
     if (code === 'crag_v2_authority_missing') message = '缺少可信 CRAG 发行公钥，请先更新到官方镜像或发行版'
     if (code === 'crag_v2_authority_mismatch') message = 'CRAG 发行公钥与本机可信公钥不匹配'
     if (code === 'crag_v2_identity_mismatch') message = 'CRAG 载荷不属于当前官方发行身份'

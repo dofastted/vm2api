@@ -325,6 +325,7 @@ async fn init_test_pg_schema(pool: &PgPool) {
                 vm_owner_user_id TEXT,
                 image_model TEXT,
                 image_usage TEXT,
+                image_billing_snapshot JSONB,
                 image_input_tokens BIGINT,
                 image_output_tokens BIGINT,
                 image_cost DOUBLE PRECISION,
@@ -448,6 +449,7 @@ async fn init_test_pg_schema(pool: &PgPool) {
                 confirm_deadline_ms BIGINT NOT NULL DEFAULT 0,
                 history_json TEXT NOT NULL DEFAULT '[]',
                 updated_at TEXT NOT NULL,
+                codex_grant TEXT,
                 PRIMARY KEY (node_type, node_id, axis, scope_kind, scope_id)
             );
             "#,
@@ -1304,7 +1306,7 @@ async fn log_sink_backpressure_drops_debug_before_usage_and_truncates_512k_utf8(
     assert_eq!(parsed["_truncated"], serde_json::Value::Bool(true));
 
     // Verify PG UNNEST SQL column counts match 78 / 29 / 3 exactly.
-    assert_eq!(USAGE_LOG_COLUMNS.len(), 78);
+    assert_eq!(USAGE_LOG_COLUMNS.len(), 79);
     assert_eq!(REQUEST_ATTEMPT_COLUMNS.len(), 29);
     assert_eq!(REQUEST_DEBUG_COLUMNS.len(), 3);
     let usage_sql = build_unnest_insert_sql(
@@ -1313,6 +1315,7 @@ async fn log_sink_backpressure_drops_debug_before_usage_and_truncates_512k_utf8(
         "ON CONFLICT (request_id) DO NOTHING",
     );
     assert!(usage_sql.contains("$78::text[]"));
+    assert!(usage_sql.contains("$79::jsonb[]"));
     let att_sql = build_unnest_insert_sql("request_attempts", REQUEST_ATTEMPT_COLUMNS, "");
     assert!(att_sql.contains("$29::text[]"));
 
@@ -1465,6 +1468,7 @@ async fn risk_snapshot_store_caches_policy_and_escalates_device_violations() {
         RiskStoreConfig {
             refresh_interval: Duration::from_secs(60),
             ban_steps_min: vec![10, 10, 0],
+            ..RiskStoreConfig::default()
         },
     );
 
@@ -3740,8 +3744,12 @@ async fn daily_session_creations_persist_drain_load_and_prune() {
         daily_session_creations: vec![row_old.clone(), row_recent.clone(), row_recent.clone()],
         ..Default::default()
     };
-    assert_eq!(store.persist_drain_batch(&batch).await.unwrap(), 3);
-    assert_eq!(store.persist_drain_batch(&batch).await.unwrap(), 3);
+    // Both transactions settle three inputs. Deduplication and ON CONFLICT
+    // DO NOTHING must not be counted as physical inserts.
+    for expected in [(2, 0, 1), (0, 0, 3)] {
+        let result = store.persist_drain_outcome(&batch).await.unwrap();
+        assert_eq!((result.written, result.rejected, result.no_op), expected);
+    }
 
     let all = store.load_daily_session_creations(0).await.unwrap();
     assert_eq!(all, vec![row_old, row_recent.clone()]);
@@ -3766,6 +3774,7 @@ async fn credential_health_states_persist_drain_and_load_roundtrip() {
     };
     let store = SchedulerPersistenceStore::new(pg.db());
     let dto_ban = scheduler_proto::PersistedCredentialHealthDto {
+        codex_grant: Default::default(),
         node_key: CompactString::const_new("claude_vm:vm1"),
         node_type: scheduler_proto::NodeType::ClaudeVm,
         node_id: CompactString::const_new("vm1"),
@@ -3783,6 +3792,7 @@ async fn credential_health_states_persist_drain_and_load_roundtrip() {
         updated_at_ms: 10_000,
     };
     let dto_cap_expired = scheduler_proto::PersistedCredentialHealthDto {
+        codex_grant: Default::default(),
         node_key: CompactString::const_new("claude_vm:vm1"),
         node_type: scheduler_proto::NodeType::ClaudeVm,
         node_id: CompactString::const_new("vm1"),
@@ -3813,6 +3823,7 @@ async fn credential_health_states_persist_drain_and_load_roundtrip() {
     let del_batch = scheduler_proto::DrainResponse {
         ok: true,
         credential_health_deletes: vec![scheduler_proto::CredentialHealthDeleteKeyDto {
+            codex_grant: Default::default(),
             node_key: CompactString::const_new("claude_vm:vm1"),
             node_type: scheduler_proto::NodeType::ClaudeVm,
             node_id: CompactString::const_new("vm1"),

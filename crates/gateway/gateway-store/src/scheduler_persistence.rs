@@ -17,16 +17,17 @@ use crate::runtime_view::persist_api_endpoint_key_cooldown;
 use crate::traits::FleetSnapshotStore;
 use compact_str::CompactString;
 use scheduler_proto::{
-    BackendNodeConfig, ClientSystemPolicy, ConfigSnapshot, CredentialHealthDeleteKeyDto,
-    CredentialHealthMode, CredentialHealthPolicy, DailySessionCreationDto, DrainResponse,
-    GlobalPromptPolicy, IntraTierStrategy, JevProfile, MainPoolKind, MemberRole, ModelFamily,
-    NodeCapacityConfig, NodePenaltyDto, NodeType, PersistedCredentialHealthDto, PoolConfig, PoolId,
-    PoolMemberConfig, PoolRole, PromptMaskMode, Provider, ProviderScope, SessionOverflowPolicy,
-    StickyBindingDto, StickyResetWatermarkDto, StickyScopeKind, SystemPromptMode, WeightTierMode,
+    BackendNodeConfig, ClientSystemPolicy, ConfigSnapshot, CredentialHealthMode,
+    CredentialHealthPolicy, DailySessionCreationDto, DrainResponse, GlobalPromptPolicy,
+    IntraTierStrategy, JevProfile, MainPoolKind, MemberRole, ModelFamily, NodeCapacityConfig,
+    NodePenaltyDto, NodeType, PersistedCredentialHealthDto, PoolConfig, PoolId, PoolMemberConfig,
+    PoolRole, PromptMaskMode, Provider, ProviderScope, SessionOverflowPolicy, StickyBindingDto,
+    StickyResetWatermarkDto, StickyScopeKind, SystemPromptMode, WeightTierMode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicI64, Ordering};
 
 pub const PERMANENT_PENALTY_THRESHOLD_MS: u64 = 8_000_000_000_000_000;
 pub const RESET_WATERMARKS_SETTING_KEY: &str = "scheduler_sticky_reset_watermarks";
@@ -34,6 +35,121 @@ pub const RESET_WATERMARKS_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 pub const RESET_WATERMARKS_MAX_ENTRIES: usize = 4_096;
 pub const SETTINGS_KEY_PRICE_OVERRIDES: &str = "model_price_overrides";
 pub const SETTINGS_KEY_MODELS_DEV: &str = "price_catalog_modelsdev";
+
+/// Keep the final operation for each resolved business key. For older
+/// senders the two arrays retain their historical upserts-then-deletes order.
+/// Non-Codex keys keep the two SQL phases independent for compatibility.
+async fn coalesce_deltas<U, D, K: Eq + std::hash::Hash + Serialize>(
+    tx: &deadpool_postgres::Transaction<'_>,
+    epoch: i64,
+    upserts: &mut Vec<U>,
+    deletes: &mut Vec<D>,
+    revisions: &[u64],
+    upsert_key: impl FnMut(&mut U) -> Option<DeltaKey<K>>,
+    delete_key: impl FnMut(&mut D) -> Option<DeltaKey<K>>,
+) -> Result<usize, StoreError> {
+    let len = upserts.len() + deletes.len();
+    if !revisions.is_empty() && revisions.len() != len {
+        return Err(StoreError::Database("inconsistent drain revisions".into()));
+    }
+    let mut latest = HashMap::with_capacity(len);
+    let mut rejected = 0;
+    let keys = upserts
+        .iter_mut()
+        .map(upsert_key)
+        .chain(deletes.iter_mut().map(delete_key));
+    for (index, key) in keys.enumerate() {
+        let Some(key) = key else {
+            rejected += 1;
+            continue;
+        };
+        let order = (revisions.get(index).copied(), index);
+        let held = latest.entry(key).or_insert(order);
+        *held = order.max(*held);
+    }
+    let mut keep = vec![false; len];
+    let mut ids = Vec::new();
+    let mut scopes = Vec::new();
+    let mut versions = Vec::new();
+    let mut operations = Vec::new();
+    let mut indices = Vec::new();
+    for (key, (rev, index)) in latest {
+        if key.node_type != "codex_vm" {
+            keep[index] = true;
+            continue;
+        }
+        ids.push(key.id);
+        scopes.push(serde_json::to_string(&key.scope)?);
+        versions.push(key.version.map(|v| v.to_string()));
+        operations.push(
+            i64::try_from(rev.unwrap_or(0))
+                .map_err(|_| StoreError::Database("invalid Codex drain revision".into()))?,
+        );
+        indices.push(index);
+    }
+    if !ids.is_empty() {
+        // The scope tuple is a string for P and a three-element array for H.
+        // Revision zero is the old wire format. It can only follow another
+        // unsequenced writer, never a sequenced write or tombstone.
+        let rows = tx.query(
+            "WITH incoming AS (
+                SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::bigint[])
+                  WITH ORDINALITY AS d(vm_id,scope_key,version,rev,ord)
+             ), advanced AS (
+                INSERT INTO codex_drain_order AS held(vm_id,scope_key,grant_version,writer_epoch,operation_rev)
+                SELECT vm_id,scope_key,version::numeric,$5,rev FROM incoming
+                ON CONFLICT (vm_id,scope_key) DO UPDATE SET
+                    grant_version=excluded.grant_version,writer_epoch=excluded.writer_epoch,
+                    operation_rev=excluded.operation_rev
+                WHERE held.grant_version IS DISTINCT FROM excluded.grant_version
+                   OR (excluded.operation_rev=0 AND held.operation_rev=0)
+                   OR (excluded.operation_rev>0 AND (held.writer_epoch,held.operation_rev)
+                       < (excluded.writer_epoch,excluded.operation_rev))
+                RETURNING vm_id,scope_key
+             ) SELECT ord FROM incoming JOIN advanced USING(vm_id,scope_key)",
+            &[&ids, &scopes, &versions, &operations, &epoch],
+        ).await.map_err(|e| StoreError::Database(e.to_string()))?;
+        rejected += indices.len() - rows.len();
+        for row in rows {
+            keep[indices[row.get::<_, i64>(0) as usize - 1]] = true;
+        }
+    }
+    let mut keep = keep.into_iter();
+    upserts.retain(|_| keep.next() == Some(true));
+    deletes.retain(|_| keep.next() == Some(true));
+    Ok(rejected)
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct DeltaKey<K> {
+    node_type: String,
+    id: String,
+    scope: K,
+    version: Option<u64>,
+    delete_phase: bool,
+}
+
+impl<K> DeltaKey<K> {
+    fn new(
+        nt: &str,
+        id: &str,
+        scope: K,
+        grant: &scheduler_proto::CodexGrant,
+        delete: bool,
+    ) -> Self {
+        Self {
+            node_type: nt.to_owned(),
+            id: id.to_owned(),
+            scope,
+            version: if nt == "codex_vm" {
+                grant.version
+            } else {
+                None
+            },
+            delete_phase: delete && nt != "codex_vm",
+        }
+    }
+}
 
 /// Raw row loaded from `cluster_node_direct_links`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -56,15 +172,65 @@ pub enum ProxyIdLookup {
     Unavailable,
 }
 
+/// Terminal dispositions for one committed drain. Rejections retire stale
+/// grants, while duplicates and unmatched deletes require no further work.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrainOutcome {
+    pub written: usize,
+    pub rejected: usize,
+    pub no_op: usize,
+}
+
 /// Dual-engine persistence layer for scheduler sticky bindings, node penalties,
 /// reset watermarks, pricing settings, and cluster direct-link targets.
 pub struct SchedulerPersistenceStore {
     db: StoreDatabase,
+    codex_epoch: AtomicI64,
 }
 
 impl SchedulerPersistenceStore {
     pub fn new(db: StoreDatabase) -> Self {
-        Self { db }
+        Self {
+            db,
+            codex_epoch: AtomicI64::new(0),
+        }
+    }
+
+    // A store belongs to one gateway writer. Reserve its epoch before accepting
+    // traffic so a deferred first drain cannot outrank the next leader.
+    pub async fn prepare_codex_writer(&self) -> Result<(), StoreError> {
+        let StoreDatabase::Postgres(pool) = &self.db;
+        let client = pool
+            .get()
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        self.writer_epoch(&client).await.map(|_| ())
+    }
+
+    async fn writer_epoch(
+        &self,
+        client: &impl deadpool_postgres::GenericClient,
+    ) -> Result<i64, StoreError> {
+        let epoch = self.codex_epoch.load(Ordering::Acquire);
+        if epoch != 0 {
+            return Ok(epoch);
+        }
+        let next = client
+            .query_one(
+                "SELECT nextval(pg_get_serial_sequence('codex_drain_order','writer_epoch'))",
+                &[],
+            )
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?
+            .try_get(0)
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        match self
+            .codex_epoch
+            .compare_exchange(0, next, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => Ok(next),
+            Err(current) => Ok(current),
+        }
     }
 
     pub fn db(&self) -> &StoreDatabase {
@@ -136,6 +302,117 @@ impl SchedulerPersistenceStore {
         }
     }
 
+    /// Only the revision row proves a committed binding while vm.json still
+    /// has a slot fallback. A penalty alone could belong to a retired account.
+    pub async fn load_codex_bindings(
+        &self,
+        ids: &[String],
+    ) -> Result<Vec<(String, scheduler_proto::CodexGrant)>, StoreError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let StoreDatabase::Postgres(pool) = &self.db;
+        let client = pool
+            .get()
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let rows = client
+            .query(
+                "SELECT vm_id,grant_account,grant_version::text FROM codex_slot_revision
+             WHERE vm_id=ANY($1) AND grant_version IS NOT NULL AND grant_account IS NOT NULL",
+                &[&ids],
+            )
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        rows.into_iter()
+            .map(|row| {
+                let version = row
+                    .get::<_, &str>(2)
+                    .parse()
+                    .map_err(|_| StoreError::Database("invalid Codex revision version".into()))?;
+                Ok((
+                    row.get(0),
+                    scheduler_proto::CodexGrant {
+                        account_key: row.get::<_, String>(1).into(),
+                        version: Some(version),
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    /// Bootstrap and promotion both run this fence before loading health. Include
+    /// health-only slots: a pre-048 revocation may be their only admission guard.
+    pub async fn load_penalties_for_topology(
+        &self,
+        now_ms: u64,
+        grant_for: impl Fn(&str) -> Option<scheduler_proto::CodexGrant>,
+    ) -> Result<Vec<NodePenaltyDto>, StoreError> {
+        let rows = self.load_active_node_penalties(now_ms).await?;
+        let mut legacy = BTreeMap::new();
+        for p in &rows {
+            if p.node_type == NodeType::CodexVm
+                && let Some(grant) = grant_for(&p.node_key)
+                && !grant.is_empty()
+                && (p.codex_grant.account_key.is_empty() || grant.completes(&p.codex_grant))
+            {
+                legacy.insert(p.node_id.to_string(), grant);
+            }
+        }
+        let StoreDatabase::Postgres(pool) = &self.db;
+        let mut client = pool
+            .get()
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let db_error = |e: tokio_postgres::Error| StoreError::Database(e.to_string());
+        let health = match client.query("SELECT DISTINCT node_id,codex_grant FROM scheduler_credential_health_states
+            WHERE node_type='codex_vm' AND (codex_grant IS NULL OR codex_grant::jsonb->>'account_key' IN ('','codex_vm:' || node_id))
+            AND NOT (axis='capacity' AND until_ms <= $1)", &[&(now_ms as i64)]).await {
+            Ok(rows) => rows,
+            Err(e) if is_pg_missing_table(&e) => Vec::new(),
+            Err(e) => return Err(db_error(e)),
+        };
+        for row in &health {
+            let id: String = row.get(0);
+            let previous = row
+                .get::<_, Option<String>>(1)
+                .map(|s| serde_json::from_str(&s))
+                .transpose()
+                .map_err(|_| StoreError::Database("invalid Codex health grant".into()))?;
+            if let Some(grant) = grant_for(&format!("codex_vm:{id}")).filter(|g| !g.is_empty())
+                && previous
+                    .as_ref()
+                    .is_none_or(|old: &scheduler_proto::CodexGrant| {
+                        old.account_key.is_empty() || grant.completes(old)
+                    })
+            {
+                legacy.insert(id, grant);
+            }
+        }
+        if legacy.is_empty() {
+            return Ok(rows);
+        }
+        for (id, grant) in legacy {
+            let tx = client.transaction().await.map_err(db_error)?;
+            if crate::codex_grant::claim_codex_grant(&tx, &id, &grant)
+                .await
+                .map_err(db_error)?
+            {
+                // The revision may predate this legacy row (rolling upgrade).
+                crate::codex_grant::adopt_legacy_state(
+                    &tx,
+                    &id,
+                    &serde_json::json!(grant.for_slot(&id)).to_string(),
+                )
+                .await
+                .map_err(db_error)?;
+            }
+            tx.commit().await.map_err(db_error)?;
+        }
+        drop(client);
+        self.load_active_node_penalties(now_ms).await
+    }
+
     /// Load all active `scheduler_node_penalties` rows (gracefully empty if table is absent).
     pub async fn load_active_node_penalties(
         &self,
@@ -149,12 +426,7 @@ impl SchedulerPersistenceStore {
                     .await
                     .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
                 let rows = match client
-                    .query(
-                        "SELECT node_type, node_id, model_scope, reason, cooldown_until_ms, ladder_step
-                         FROM scheduler_node_penalties
-                         WHERE cooldown_until_ms > $1",
-                        &[&now_i64],
-                    )
+                    .query(crate::codex_grant::ACTIVE_PENALTIES, &[&now_i64])
                     .await
                 {
                     Ok(rows) => rows,
@@ -169,9 +441,14 @@ impl SchedulerPersistenceStore {
                     let reason: String = r.get(3);
                     let until: i64 = r.get(4);
                     let step: i32 = r.try_get::<_, i32>(5).unwrap_or(0);
-                    if let Some(dto) =
+                    if let Some(mut dto) =
                         decode_penalty_row(&nt, &nid, &scope, &reason, until, step as i64, now_ms)
                     {
+                        if let Some(raw) = r.get::<_, Option<String>>(6) {
+                            dto.codex_grant = serde_json::from_str(&raw).map_err(|_| {
+                                StoreError::Database("invalid Codex penalty grant".into())
+                            })?;
+                        }
                         out.push(dto);
                     }
                 }
@@ -298,7 +575,7 @@ impl SchedulerPersistenceStore {
                 let rows = match client
                     .query(
                         "SELECT node_type, node_id, axis, scope_kind, scope_id, channel, code,
-                                source, observed_at_ms, until_ms, confirm_deadline_ms, history_json
+                                source, observed_at_ms, until_ms, confirm_deadline_ms, history_json, codex_grant
                          FROM scheduler_credential_health_states
                          WHERE NOT (axis = 'capacity' AND until_ms <= $1)
                          ORDER BY node_type ASC, node_id ASC, axis ASC, scope_kind ASC, scope_id ASC",
@@ -329,6 +606,13 @@ impl SchedulerPersistenceStore {
                     let history_json: String = r.get(11);
                     let obs_u64 = observed_at_ms.max(0) as u64;
                     out.push(PersistedCredentialHealthDto {
+                        codex_grant: r
+                            .get::<_, Option<String>>(12)
+                            .as_deref()
+                            .map(serde_json::from_str)
+                            .transpose()
+                            .map_err(|_| StoreError::Database("invalid Codex health grant".into()))?
+                            .unwrap_or_default(),
                         node_key: CompactString::from(format!("{nt_raw}:{node_id}")),
                         node_type,
                         node_id: CompactString::from(node_id),
@@ -354,6 +638,13 @@ impl SchedulerPersistenceStore {
     /// `penalty_deletes`, `sticky_reset_watermarks`, `daily_session_creations`,
     /// `credential_health_upserts`, `credential_health_deletes`) atomically to PostgreSQL 18.
     pub async fn persist_drain_batch(&self, batch: &DrainResponse) -> Result<usize, StoreError> {
+        Ok(self.persist_drain_outcome(batch).await?.written)
+    }
+
+    pub async fn persist_drain_outcome(
+        &self,
+        batch: &DrainResponse,
+    ) -> Result<DrainOutcome, StoreError> {
         let total = batch.sticky_upserts.len()
             + batch.sticky_deletes.len()
             + batch.penalty_upserts.len()
@@ -363,8 +654,11 @@ impl SchedulerPersistenceStore {
             + batch.credential_health_upserts.len()
             + batch.credential_health_deletes.len();
         if total == 0 {
-            return Ok(0);
+            return Ok(DrainOutcome::default());
         }
+
+        let mut written = 0_u64;
+        let mut rejected = 0;
 
         // Deduplicate by primary key (last-write-wins) to prevent PG SQLSTATE 21000 on UNNEST.
         let mut sticky_map: HashMap<
@@ -385,21 +679,13 @@ impl SchedulerPersistenceStore {
         let sticky_upserts: Vec<StickyBindingDto> = sticky_map.into_values().collect();
         let sticky_deletes = batch.sticky_deletes.clone();
 
-        let mut penalty_map: HashMap<(NodeType, String, String), NodePenaltyDto> =
-            HashMap::with_capacity(batch.penalty_upserts.len());
-        for p in &batch.penalty_upserts {
-            let scope = if p.model_scope.trim().is_empty() {
-                "*".to_owned()
-            } else {
-                p.model_scope.to_string()
-            };
-            let mut normalized = p.clone();
-            normalized.model_scope = CompactString::from(scope.as_str());
-            penalty_map.insert((p.node_type, p.node_id.to_string(), scope), normalized);
+        let mut penalty_upserts = batch.penalty_upserts.clone();
+        for p in &mut penalty_upserts {
+            if p.model_scope.trim().is_empty() {
+                p.model_scope = "*".into();
+            }
         }
-        let penalty_upserts: Vec<NodePenaltyDto> = penalty_map.into_values().collect();
-
-        let penalty_deletes: Vec<(String, String, String)> = batch
+        let mut penalty_deletes: Vec<_> = batch
             .penalty_deletes
             .iter()
             .filter_map(|d| {
@@ -409,7 +695,12 @@ impl SchedulerPersistenceStore {
                 } else {
                     d.model_scope.to_string()
                 };
-                Some((nt.to_owned(), nid.to_owned(), scope))
+                Some((
+                    nt.to_owned(),
+                    nid.to_owned(),
+                    scope,
+                    d.codex_grant.clone().for_slot(nid),
+                ))
             })
             .collect();
 
@@ -427,42 +718,8 @@ impl SchedulerPersistenceStore {
                 .or_insert_with(|| d.clone());
         }
         let daily_creations: Vec<DailySessionCreationDto> = daily_map.into_values().collect();
-        let mut health_upsert_map: HashMap<
-            (NodeType, String, String, String, String),
-            PersistedCredentialHealthDto,
-        > = HashMap::with_capacity(batch.credential_health_upserts.len());
-        for h in &batch.credential_health_upserts {
-            health_upsert_map.insert(
-                (
-                    h.node_type,
-                    h.node_id.to_string(),
-                    h.axis.to_string(),
-                    h.scope_kind.to_string(),
-                    h.scope_id.to_string(),
-                ),
-                h.clone(),
-            );
-        }
-        let health_upserts: Vec<PersistedCredentialHealthDto> =
-            health_upsert_map.into_values().collect();
-        let mut health_delete_map: HashMap<
-            (String, String, String, String, String),
-            CredentialHealthDeleteKeyDto,
-        > = HashMap::with_capacity(batch.credential_health_deletes.len());
-        for d in &batch.credential_health_deletes {
-            health_delete_map.insert(
-                (
-                    d.node_type.as_str().to_owned(),
-                    d.node_id.to_string(),
-                    d.axis.to_string(),
-                    d.scope_kind.to_string(),
-                    d.scope_id.to_string(),
-                ),
-                d.clone(),
-            );
-        }
-        let health_deletes: Vec<CredentialHealthDeleteKeyDto> =
-            health_delete_map.into_values().collect();
+        let mut health_upserts = batch.credential_health_upserts.clone();
+        let mut health_deletes = batch.credential_health_deletes.clone();
         let now_ms = current_time_ms();
         let now_iso = ms_to_iso(now_ms);
 
@@ -528,7 +785,7 @@ impl SchedulerPersistenceStore {
                         .map(|s| s.generation.max(1) as i64)
                         .collect();
 
-                    tx.execute(
+                    written += tx.execute(
                         "INSERT INTO scheduler_sticky_bindings (
                             scope_kind, pool_id, model_family, identity_id, node_type, node_id, machine_id,
                             stood_in, bound_at_ms, last_seen_ms, expires_at_ms, hits, generation
@@ -584,20 +841,153 @@ impl SchedulerPersistenceStore {
                         .iter()
                         .map(|d| d.identity_id.to_string())
                         .collect();
-                    tx.execute(
-                        "DELETE FROM scheduler_sticky_bindings AS t
+                    written += tx
+                        .execute(
+                            "DELETE FROM scheduler_sticky_bindings AS t
                          USING UNNEST($1::text[], $2::text[], $3::text[], $4::text[])
                            AS d(scope_kind, pool_id, model_family, identity_id)
                          WHERE t.scope_kind = d.scope_kind
                            AND t.pool_id = d.pool_id
                            AND t.model_family = d.model_family
                            AND t.identity_id = d.identity_id",
-                        &[&scope_kinds, &pool_ids, &model_families, &identity_ids],
-                    )
-                    .await
-                    .map_err(|e| StoreError::Database(e.to_string()))?;
+                            &[&scope_kinds, &pool_ids, &model_families, &identity_ids],
+                        )
+                        .await
+                        .map_err(|e| StoreError::Database(e.to_string()))?;
                 }
 
+                // Keep all identities until the slot lock is held. A stale key in one
+                // delta must not veto its sibling's already claimed account.
+                let mut grants = BTreeMap::new();
+                for (id, grant) in penalty_upserts
+                    .iter()
+                    .filter(|p| p.node_type == NodeType::CodexVm)
+                    .map(|p| (p.node_id.as_str(), &p.codex_grant))
+                    .chain(
+                        penalty_deletes
+                            .iter()
+                            .filter(|d| d.0 == "codex_vm")
+                            .map(|d| (d.1.as_str(), &d.3)),
+                    )
+                    .chain(
+                        health_upserts
+                            .iter()
+                            .filter(|h| h.node_type == NodeType::CodexVm)
+                            .map(|h| (h.node_id.as_str(), &h.codex_grant)),
+                    )
+                    .chain(
+                        health_deletes
+                            .iter()
+                            .filter(|h| h.node_type == NodeType::CodexVm)
+                            .map(|h| (h.node_id.as_str(), &h.codex_grant)),
+                    )
+                {
+                    grants
+                        .entry(id.to_owned())
+                        .or_insert_with(BTreeMap::new)
+                        .insert(
+                            (grant.version, grant.account_key.clone()),
+                            grant.clone().for_slot(id),
+                        );
+                }
+                let epoch = if grants.is_empty() {
+                    0
+                } else {
+                    self.writer_epoch(&tx).await?
+                };
+                let mut accepted = HashMap::new();
+                for (id, candidates) in grants {
+                    // A higher generation retires all older ones. For a tie, prefer
+                    // the identified account on first claim. A held revision always
+                    // wins, including an as-yet unbound slot fallback.
+                    let mut candidates = candidates.into_values().rev().peekable();
+                    let newest = candidates.peek().and_then(|g| g.version);
+                    for grant in candidates.take_while(|g| g.version == newest) {
+                        if crate::codex_grant::claim_codex_grant(&tx, &id, &grant)
+                            .await
+                            .map_err(|e| StoreError::Database(e.to_string()))?
+                        {
+                            accepted.insert(id, grant);
+                            break;
+                        }
+                        // A batch containing only pre-bind observations may arrive
+                        // after the CAS. An exact owner in a mixed batch wins first.
+                        if let Some(version) = grant.version
+                            && scheduler_proto::codex_quota::quota_account(&grant.account_key).is_none()
+                            && let Some(row) = tx.query_opt(
+                                "SELECT grant_account FROM codex_slot_revision WHERE vm_id=$1
+                                 AND grant_version=$2::text::numeric AND grant_account IS NOT NULL FOR UPDATE",
+                                &[&id, &version.to_string()],
+                            ).await.map_err(|e| StoreError::Database(e.to_string()))?
+                        {
+                            let mut owner = grant.clone();
+                            owner.account_key = row.get::<_, String>(0).into();
+                            if owner.resolve(&id, &grant).is_some() {
+                                accepted.insert(id, owner);
+                                break;
+                            }
+                        }
+                    }
+                }
+                // A revision identifies the owner, not the winning operation.
+                // Reject stale evidence before comparing revisions per SQL key.
+                let resolve = |nt: &str, id: &str, grant: &mut scheduler_proto::CodexGrant| {
+                    if nt == "codex_vm" {
+                        *grant = accepted.get(id)?.resolve(id, grant)?.for_slot(id);
+                    }
+                    Some(())
+                };
+                rejected += coalesce_deltas(
+                    &tx,
+                    epoch,
+                    &mut penalty_upserts,
+                    &mut penalty_deletes,
+                    &batch.penalty_revisions,
+                    |p| {
+                        let nt = p.node_type.as_str();
+                        resolve(nt, &p.node_id, &mut p.codex_grant)?;
+                        Some(DeltaKey::new(
+                            nt,
+                            &p.node_id,
+                            p.model_scope.to_string(),
+                            &p.codex_grant,
+                            false,
+                        ))
+                    },
+                    |d| {
+                        resolve(&d.0, &d.1, &mut d.3)?;
+                        Some(DeltaKey::new(&d.0, &d.1, d.2.clone(), &d.3, true))
+                    },
+                )
+                .await?;
+                rejected += coalesce_deltas(
+                    &tx,
+                    epoch,
+                    &mut health_upserts,
+                    &mut health_deletes,
+                    &batch.credential_health_revisions,
+                    |h| {
+                        resolve(h.node_type.as_str(), &h.node_id, &mut h.codex_grant)?;
+                        Some(DeltaKey::new(
+                            h.node_type.as_str(),
+                            &h.node_id,
+                            (h.axis.clone(), h.scope_kind.clone(), h.scope_id.clone()),
+                            &h.codex_grant,
+                            false,
+                        ))
+                    },
+                    |h| {
+                        resolve(h.node_type.as_str(), &h.node_id, &mut h.codex_grant)?;
+                        Some(DeltaKey::new(
+                            h.node_type.as_str(),
+                            &h.node_id,
+                            (h.axis.clone(), h.scope_kind.clone(), h.scope_id.clone()),
+                            &h.codex_grant,
+                            true,
+                        ))
+                    },
+                )
+                .await?;
                 if !penalty_upserts.is_empty() {
                     let node_types: Vec<String> = penalty_upserts
                         .iter()
@@ -645,17 +1035,32 @@ impl SchedulerPersistenceStore {
                             }
                         })
                         .collect();
-                    tx.execute(
+                    let grant_json = penalty_upserts
+                        .iter()
+                        .map(|p| {
+                            (p.node_type == NodeType::CodexVm)
+                                .then(|| serde_json::to_string(&p.codex_grant))
+                                .transpose()
+                        })
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|_| {
+                            StoreError::Database("cannot encode Codex penalty grant".into())
+                        })?;
+                    written += tx.execute(
                         "INSERT INTO scheduler_node_penalties (
-                            node_type, node_id, model_scope, reason, cooldown_until_ms, ladder_step, updated_at
+                            node_type, node_id, model_scope, reason, cooldown_until_ms, ladder_step, updated_at,codex_grant,codex_penalty
                          )
-                         SELECT * FROM UNNEST(
-                            $1::text[], $2::text[], $3::text[], $4::text[], $5::bigint[], $6::integer[], $7::text[]
-                         )
+                         SELECT d.*, CASE WHEN d.node_type='codex_vm' THEN jsonb_build_object(
+                            'reason',d.reason,'cooldown_until_ms',d.until_ms,'ladder_step',d.step,'updated_at',d.updated_at) END
+                         FROM UNNEST(
+                            $1::text[], $2::text[], $3::text[], $4::text[], $5::bigint[], $6::integer[], $7::text[], $8::text[]
+                         ) AS d(node_type,node_id,scope,reason,until_ms,step,updated_at,grant_json)
                          ON CONFLICT (node_type, node_id, model_scope) DO UPDATE SET
                             reason = EXCLUDED.reason,
                             cooldown_until_ms = EXCLUDED.cooldown_until_ms,
                             ladder_step = EXCLUDED.ladder_step,
+                            codex_grant = EXCLUDED.codex_grant,
+                            codex_penalty = EXCLUDED.codex_penalty,
                             updated_at = EXCLUDED.updated_at",
                         &[
                             &node_types,
@@ -665,6 +1070,7 @@ impl SchedulerPersistenceStore {
                             &untils,
                             &steps,
                             &updated_ats,
+                            &grant_json,
                         ],
                     )
                     .await
@@ -677,14 +1083,21 @@ impl SchedulerPersistenceStore {
                     let node_ids: Vec<String> =
                         penalty_deletes.iter().map(|d| d.1.clone()).collect();
                     let scopes: Vec<String> = penalty_deletes.iter().map(|d| d.2.clone()).collect();
-                    tx.execute(
+                    let grants: Vec<_> = penalty_deletes
+                        .iter()
+                        .map(|d| serde_json::json!(d.3).to_string())
+                        .collect();
+                    written += tx.execute(
                         "DELETE FROM scheduler_node_penalties AS t
-                         USING UNNEST($1::text[], $2::text[], $3::text[])
-                           AS d(node_type, node_id, model_scope)
+                         USING UNNEST($1::text[], $2::text[], $3::text[], $4::text[])
+                           AS d(node_type, node_id, model_scope, grant_json)
                          WHERE t.node_type = d.node_type
                            AND t.node_id = d.node_id
+                           AND (t.node_type <> 'codex_vm' OR t.codex_grant::jsonb=d.grant_json::jsonb
+                                OR (t.codex_grant::jsonb->>'account_key' = '' AND
+                                    jsonb_set(t.codex_grant::jsonb,'{account_key}',to_jsonb('codex_vm:' || t.node_id))=d.grant_json::jsonb))
                            AND t.model_scope = d.model_scope",
-                        &[&node_types, &node_ids, &scopes],
+                        &[&node_types, &node_ids, &scopes, &grants],
                     )
                     .await
                     .map_err(|e| StoreError::Database(e.to_string()))?;
@@ -705,7 +1118,7 @@ impl SchedulerPersistenceStore {
                     let existing = parse_and_filter_watermarks(existing_val.as_ref(), now_ms);
                     let merged = merge_reset_watermarks(&existing, &watermarks, now_ms);
                     let encoded = serde_json::to_string(&merged)?;
-                    tx.execute(
+                    written += tx.execute(
                         "INSERT INTO settings (key, value, updated_at) VALUES ($1, $2, $3)
                          ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at",
                         &[&RESET_WATERMARKS_SETTING_KEY, &encoded, &now_iso],
@@ -748,7 +1161,7 @@ impl SchedulerPersistenceStore {
                             .iter()
                             .map(|d| d.created_at_ms as i64)
                             .collect();
-                        tx.execute(
+                        written += tx.execute(
                             "INSERT INTO vm_daily_session_creations (
                                 platform, account_key, day_key, session_id, vm_id, created_at
                              )
@@ -839,15 +1252,26 @@ impl SchedulerPersistenceStore {
                                     }
                                 })
                                 .collect();
-                            tx.execute(
+                            let grant_json = health_upserts
+                                .iter()
+                                .map(|h| {
+                                    (h.node_type == NodeType::CodexVm)
+                                        .then(|| serde_json::to_string(&h.codex_grant))
+                                        .transpose()
+                                })
+                                .collect::<Result<Vec<_>, _>>()
+                                .map_err(|_| {
+                                    StoreError::Database("cannot encode Codex health grant".into())
+                                })?;
+                            written += tx.execute(
                                 "INSERT INTO scheduler_credential_health_states (
                                     node_type, node_id, axis, scope_kind, scope_id, channel, code,
-                                    source, observed_at_ms, until_ms, confirm_deadline_ms, history_json, updated_at
+                                    source, observed_at_ms, until_ms, confirm_deadline_ms, history_json, updated_at, codex_grant
                                  )
                                  SELECT * FROM UNNEST(
                                     $1::text[], $2::text[], $3::text[], $4::text[], $5::text[],
                                     $6::text[], $7::text[], $8::text[], $9::bigint[], $10::bigint[],
-                                    $11::bigint[], $12::text[], $13::text[]
+                                    $11::bigint[], $12::text[], $13::text[], $14::text[]
                                  )
                                  ON CONFLICT (node_type, node_id, axis, scope_kind, scope_id) DO UPDATE SET
                                     channel = EXCLUDED.channel,
@@ -857,6 +1281,7 @@ impl SchedulerPersistenceStore {
                                     until_ms = EXCLUDED.until_ms,
                                     confirm_deadline_ms = EXCLUDED.confirm_deadline_ms,
                                     history_json = EXCLUDED.history_json,
+                                    codex_grant = EXCLUDED.codex_grant,
                                     updated_at = EXCLUDED.updated_at",
                                 &[
                                     &node_types,
@@ -872,6 +1297,7 @@ impl SchedulerPersistenceStore {
                                     &confirm_deadlines,
                                     &histories,
                                     &updated_ats,
+                                    &grant_json,
                                 ],
                             )
                             .await
@@ -896,16 +1322,23 @@ impl SchedulerPersistenceStore {
                                 .iter()
                                 .map(|d| d.scope_id.to_string())
                                 .collect();
-                            tx.execute(
+                            let grants: Vec<_> = health_deletes
+                                .iter()
+                                .map(|h| serde_json::json!(h.codex_grant).to_string())
+                                .collect();
+                            written += tx.execute(
                                 "DELETE FROM scheduler_credential_health_states AS t
-                                 USING UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[])
-                                   AS d(node_type, node_id, axis, scope_kind, scope_id)
+                                 USING UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[])
+                                   AS d(node_type, node_id, axis, scope_kind, scope_id, grant_json)
                                  WHERE t.node_type = d.node_type
                                    AND t.node_id = d.node_id
+                                   AND (t.node_type <> 'codex_vm' OR t.codex_grant::jsonb=d.grant_json::jsonb
+                                        OR (t.codex_grant::jsonb->>'account_key' = '' AND
+                                            jsonb_set(t.codex_grant::jsonb,'{account_key}',to_jsonb('codex_vm:' || t.node_id))=d.grant_json::jsonb))
                                    AND t.axis = d.axis
                                    AND t.scope_kind = d.scope_kind
                                    AND t.scope_id = d.scope_id",
-                                &[&node_types, &node_ids, &axes, &scope_kinds, &scope_ids],
+                                &[&node_types, &node_ids, &axes, &scope_kinds, &scope_ids, &grants],
                             )
                             .await
                             .map_err(|e| StoreError::Database(e.to_string()))?;
@@ -919,10 +1352,18 @@ impl SchedulerPersistenceStore {
                     }
                 }
 
+                let written = written as usize;
+                let no_op = total.checked_sub(written + rejected).ok_or_else(|| {
+                    StoreError::Database("drain affected more rows than submitted".into())
+                })?;
                 tx.commit()
                     .await
                     .map_err(|e| StoreError::Database(e.to_string()))?;
-                Ok(total)
+                Ok(DrainOutcome {
+                    written,
+                    rejected,
+                    no_op,
+                })
             }
         }
     }
@@ -1486,7 +1927,7 @@ impl SchedulerPersistenceStore {
             let raw_client_policy: String = r.get(25);
             let raw_jev: String = r.get(26);
             let raw_caps: String = r.try_get(27).unwrap_or_else(|_| "[]".to_string());
-            let raw_allowed_models: String = r.try_get(28).unwrap_or_else(|_| "[]".to_string());
+            let raw_allowed_models: String = r.try_get(28).unwrap_or_default();
             let raw_prompt_mask_mode: String =
                 r.try_get(29).unwrap_or_else(|_| "inherit".to_string());
 
@@ -1495,8 +1936,6 @@ impl SchedulerPersistenceStore {
             let members = members_by_pool.remove(&id).unwrap_or_default();
             let unbound_idle_first_window_seconds = resolve_db_pool_idle_first_window_seconds(
                 raw_idle_first,
-                main_pool,
-                provider_scope,
                 routing_strategies.idle_first_window_seconds,
             );
             let pool_id = PoolId::from(id.as_str());
@@ -1560,6 +1999,9 @@ impl SchedulerPersistenceStore {
                 client_system_policy: parse_client_system_policy(&raw_client_policy),
                 jev_profile: parse_jev_profile(&raw_jev),
                 required_runtime_capabilities: parse_json_string_list(&raw_caps),
+                image_model_rules_invalid: !crate::topology_inputs::valid_pool_model_rules(
+                    &raw_allowed_models,
+                ),
                 allowed_models: parse_json_string_list(&raw_allowed_models)
                     .into_iter()
                     .map(CompactString::from)
@@ -1577,92 +2019,39 @@ impl SchedulerPersistenceStore {
             .cloned()
             .collect();
 
-        let make_virtual = |id: &str,
-                            name: &str,
-                            provider_scope: ProviderScope,
-                            intra_tier_strategy: IntraTierStrategy,
-                            prompt_mode: SystemPromptMode,
-                            idle_first_window: u64,
-                            machine_sticky_enabled: bool,
-                            session_ttl_seconds: u64,
-                            members: Vec<PoolMemberConfig>| PoolConfig {
-            id: PoolId::from(id),
-            slug: CompactString::from(id),
-            name: CompactString::from(name),
-            enabled: true,
-            exclusive_members: false,
-            provider_scope,
-            main_pool: MainPoolKind::from_provider_scope(provider_scope),
-            sort_order: 10_000,
-            intra_tier_strategy,
-            session_overflow_policy: SessionOverflowPolicy::SpillImmediately,
-            unbound_idle_first_window_seconds: idle_first_window,
-            system_prompt_mode: prompt_mode,
-            machine_sticky_enabled,
-            session_sticky_enabled: true,
-            session_ttl_seconds,
-            members,
-            ..Default::default()
-        };
-
-        let virtual_pools = [
-            make_virtual(
-                "__virtual_claude__",
-                "Virtual Legacy Claude",
-                ProviderScope::Anthropic,
-                routing_strategies.global,
-                SystemPromptMode::InheritGlobal,
-                routing_strategies.idle_first_window_seconds,
-                true,
-                86_400,
-                claude_members,
-            ),
-            make_virtual(
-                "__virtual_codex__",
-                "Virtual Legacy Codex",
-                ProviderScope::Openai,
-                routing_strategies.codex,
-                SystemPromptMode::Passthrough,
-                0,
-                true,
-                86_400,
-                codex_members,
-            ),
-            make_virtual(
-                "__virtual_gemini__",
-                "Virtual Legacy Gemini",
-                ProviderScope::Google,
-                routing_strategies.gemini,
-                SystemPromptMode::Passthrough,
-                routing_strategies.idle_first_window_seconds,
-                false,
-                1_800,
-                gemini_members,
-            ),
-            make_virtual(
-                "__virtual_api__",
-                "Virtual Legacy API",
-                ProviderScope::Api,
-                routing_strategies.global,
-                SystemPromptMode::InheritGlobal,
-                0,
-                true,
-                86_400,
-                api_members,
-            ),
-            make_virtual(
-                "__virtual_all__",
-                "Virtual Legacy All",
-                ProviderScope::Mixed,
-                routing_strategies.global,
-                SystemPromptMode::InheritGlobal,
-                routing_strategies.idle_first_window_seconds,
-                true,
-                86_400,
-                all_members,
-            ),
-        ];
-        for vp in virtual_pools {
+        // Use the same virtual pool policy during PG startup and control-plane refresh.
+        let virtual_pools = vm2_schedcfg::pools::VirtualCfg::from_routing(&routing_snap.raw)
+            .virtual_pools(vec![], vec![], vec![], vec![]);
+        for value in virtual_pools {
+            let settings: PoolConfig = serde_json::from_value(value)
+                .map_err(|e| StoreError::Database(format!("invalid virtual pool settings: {e}")))?;
+            let members = match settings.provider_scope {
+                ProviderScope::Anthropic => claude_members.clone(),
+                ProviderScope::Openai => codex_members.clone(),
+                ProviderScope::Google => gemini_members.clone(),
+                ProviderScope::Api => api_members.clone(),
+                ProviderScope::Mixed => all_members.clone(),
+            };
+            // PG warm-up has its own queue policy. Only share the seat settings.
+            let vp = PoolConfig {
+                id: settings.id,
+                slug: settings.slug,
+                name: settings.name,
+                enabled: true,
+                exclusive_members: false,
+                provider_scope: settings.provider_scope,
+                main_pool: MainPoolKind::from_provider_scope(settings.provider_scope),
+                sort_order: 10_000,
+                intra_tier_strategy: settings.intra_tier_strategy,
+                session_overflow_policy: SessionOverflowPolicy::SpillImmediately,
+                unbound_idle_first_window_seconds: settings.unbound_idle_first_window_seconds,
+                system_prompt_mode: settings.system_prompt_mode,
+                machine_sticky_enabled: settings.provider_scope != ProviderScope::Google,
+                session_sticky_enabled: settings.session_sticky_enabled,
+                session_ttl_seconds: settings.session_ttl_seconds,
+                members,
+                ..Default::default()
+            };
             if !pools_by_id.contains(vp.id.as_str()) {
                 pools_by_id.insert(vp.id.to_string());
                 pools.push(vp);
@@ -1679,6 +2068,7 @@ impl SchedulerPersistenceStore {
             pools,
             nodes,
             gemini_turn_bindings: Default::default(),
+            codex_grant_versions: Default::default(),
             codex_quota: Default::default(),
             anthropic_quota: None,
             credential_health,
@@ -1864,22 +2254,11 @@ fn parse_intra_tier_strategy(raw: &str) -> IntraTierStrategy {
 
 fn resolve_db_pool_idle_first_window_seconds(
     raw_override: Option<i32>,
-    main_pool: Option<MainPoolKind>,
-    provider_scope: ProviderScope,
     global_idle_first_window_seconds: u64,
 ) -> u64 {
-    if let Some(secs) = raw_override {
-        return secs.clamp(0, 86_400) as u64;
-    }
-    if matches!(
-        main_pool,
-        Some(MainPoolKind::Anthropic | MainPoolKind::Google)
-    ) || provider_scope == ProviderScope::Mixed
-    {
-        global_idle_first_window_seconds
-    } else {
-        0
-    }
+    raw_override
+        .map(|secs| secs.clamp(0, 86_400) as u64)
+        .unwrap_or(global_idle_first_window_seconds)
 }
 
 fn parse_session_overflow_policy(raw: &str) -> SessionOverflowPolicy {
@@ -2121,6 +2500,7 @@ fn decode_penalty_row(
     let nt = parse_node_type(node_type)?;
     let until = cooldown_until_ms.max(0) as u64;
     Some(NodePenaltyDto {
+        codex_grant: Default::default(),
         node_key: CompactString::from(format!("{}:{}", nt.as_str(), node_id)),
         node_type: nt,
         node_id: CompactString::from(node_id),
@@ -2327,51 +2707,17 @@ mod strategy_resolution_tests {
             IntraTierStrategy::Fill
         );
 
-        // Per-pool unbound_idle_first_window_seconds override (migration 029) & scope inheritance.
-        assert_eq!(
-            resolve_db_pool_idle_first_window_seconds(
-                Some(450),
-                Some(MainPoolKind::Openai),
-                ProviderScope::Openai,
-                120
-            ),
-            450
-        );
-        assert_eq!(
-            resolve_db_pool_idle_first_window_seconds(
-                Some(0),
-                Some(MainPoolKind::Anthropic),
-                ProviderScope::Anthropic,
-                120
-            ),
-            0
-        );
-        assert_eq!(
-            resolve_db_pool_idle_first_window_seconds(
-                Some(999_999),
-                Some(MainPoolKind::Google),
-                ProviderScope::Google,
-                120
-            ),
-            86_400
-        );
-        assert_eq!(
-            resolve_db_pool_idle_first_window_seconds(
-                None,
-                Some(MainPoolKind::Anthropic),
-                ProviderScope::Anthropic,
-                120
-            ),
-            120
-        );
-        assert_eq!(
-            resolve_db_pool_idle_first_window_seconds(
-                None,
-                Some(MainPoolKind::Openai),
-                ProviderScope::Openai,
-                120
-            ),
-            0
-        );
+        // Every provider inherits the global window unless explicitly overridden.
+        for (value, expected) in [
+            (Some(450), 450),
+            (Some(0), 0),
+            (Some(999_999), 86_400),
+            (None, 120),
+        ] {
+            assert_eq!(
+                resolve_db_pool_idle_first_window_seconds(value, 120),
+                expected
+            );
+        }
     }
 }

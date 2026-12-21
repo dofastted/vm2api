@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { Fragment, useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
 import { SlidersHorizontal } from 'lucide-react'
@@ -14,6 +14,7 @@ import { cn } from '@/lib/utils'
 import { isCodexVm } from '@/lib/vm-kind'
 import {
   seatTitle,
+  sessionBreakdown,
   vmSessionOccupancy,
   warmupPhaseLabel,
 } from '@/lib/vm-status'
@@ -89,19 +90,22 @@ function SeatSessionList({ sessions }: { sessions: Vm['seat_sessions'] }) {
         <li
           key={`${seat.index}:${seat.session_id}`}
           className='truncate'
-          title={seat.session_id}
+          title={shortSession(String(seat.session_id || ''))}
         >
           #{Number(seat.index)}{' '}
           {shortSession(String(seat.session_id || '')) || '—'}
           <span className='ms-1 font-sans'>
             {seat.state === 'active'
-              ? '进行中'
+              ? '在线'
               : seat.state === 'held'
-                ? '粘性'
+                ? '保留中'
                 : '占用'}
             {Number(seat.inflight) > 1 ? ` ×${seat.inflight}` : ''}
-            {seat.subagents_max != null
-              ? ` · 子代理 ${seat.subagents_running ?? 0}/${seat.subagents_max} · 排队 ${seat.subagents_queued ?? 0}`
+            {!seat.parent_session_id &&
+            (seat.subagents_max != null ||
+              seat.subagents_running ||
+              seat.subagents_queued)
+              ? ` · 子代理 ${seat.subagents_running ?? 0}/${seat.subagents_max ?? '不限'} · 排队 ${seat.subagents_queued ?? 0}`
               : ''}
           </span>
         </li>
@@ -163,8 +167,8 @@ export function VmSchedulingBlock({
   const concMax = conc?.max ?? Number(vm.max_concurrency ?? 0)
   const rpmMax = rpm?.max ?? Number(vm.max_rpm ?? 0)
   const rpmNow = rpm?.n ?? (Number(vm.rpm) || 0)
-  const seatsMax = Number(vm.seats_max ?? vm.session_slots ?? 0)
   const occ = vmSessionOccupancy(vm)
+  const seatsMax = codex ? (occ?.max ?? '不限') : (vm.seats_max ?? vm.session_slots ?? '—')
   const queued = Number(vm.queue_depth) || 0
   const custom = overrideCount(vm)
   const policy = codex
@@ -263,6 +267,11 @@ export function VmSchedulingBlock({
           {occ.used != null && occ.max != null && occ.max > 0 ? (
             <SeatCells used={occ.used} max={occ.max} size='sm' />
           ) : null}
+          {sessionBreakdown(vm) && (
+            <div className='text-xs text-muted-foreground'>
+              {sessionBreakdown(vm)}
+            </div>
+          )}
           <SeatSessionList sessions={occ.sessions} />
         </div>
       ) : null}
@@ -304,36 +313,32 @@ export function VmSchedulingBlock({
             }
           />
         )}
-        {codex ? null : (
+
+        <Tile
+          label='主会话上限'
+          value={vm.max_primary_sessions ?? seatsMax}
+          own={vm.max_primary_sessions_override}
+          title={
+            vm.max_primary_sessions_override
+              ? `当前实例单独指定；全局 ${inherited?.max_primary_sessions ?? seatsMax}`
+              : '跟随全局；未设置全局时等于会话占位上限'
+          }
+        />
+
+        <div className='col-span-2'>
           <Tile
-            label='主会话上限'
-            value={vm.max_primary_sessions ?? seatsMax}
-            own={vm.max_primary_sessions_override}
+            label='每个主会话的子代理上限'
+            value={vm.max_subagents_per_session ?? '不限（共享主会话占位）'}
+            own={vm.max_subagents_per_session_override}
             title={
-              vm.max_primary_sessions_override
-                ? `当前实例单独指定；全局 ${inherited?.max_primary_sessions ?? seatsMax}`
-                : '跟随全局；未设置全局时等于会话占位上限'
+              vm.max_subagents_per_session_override
+                ? `当前实例单独指定；全局 ${inherited?.max_subagents_per_session ?? '不限'}`
+                : vm.max_subagents_per_session == null
+                  ? '跟随全局，留空时子代理并发仅受实例容量限制'
+                  : `跟随全局；每个主会话最多 ${vm.max_subagents_per_session} 个`
             }
           />
-        )}
-        {codex ? null : (
-          <div className='col-span-2'>
-            <Tile
-              label='每个主会话的子代理上限'
-              value={
-                vm.max_subagents_per_session ?? '关闭(子代理各占一个会话占位)'
-              }
-              own={vm.max_subagents_per_session_override}
-              title={
-                vm.max_subagents_per_session_override
-                  ? `当前实例单独指定；全局 ${inherited?.max_subagents_per_session ?? '关闭'}`
-                  : vm.max_subagents_per_session == null
-                    ? '跟随全局；全局留空时关闭家族模式'
-                    : `跟随全局；每个主会话最多 ${vm.max_subagents_per_session} 个`
-              }
-            />
-          </div>
-        )}
+        </div>
         {codex ? (
           <Tile
             label='活跃对话窗口上限'
@@ -414,7 +419,7 @@ export function VmSchedulingBlock({
                 : dailyInfo
                   ? ' · 全局闸门未启用'
                   : ''
-              return (
+              const tile = (
                 <Tile
                   key={key}
                   label={label}
@@ -426,6 +431,27 @@ export function VmSchedulingBlock({
                       : `跟随全局${tzHint}`
                   }
                 />
+              )
+              if (!daily?.hourly_active) return tile
+              return (
+                <Fragment key={key}>
+                  {tile}
+                  <Tile
+                    label='每小时新会话'
+                    value={
+                      <span
+                        className={
+                          daily.hourly_blocked
+                            ? 'text-[color:var(--status-caution)]'
+                            : undefined
+                        }
+                      >
+                        {daily.hourly_used ?? 0}/{daily.hourly_limit}
+                      </span>
+                    }
+                    title='滚动 60 分钟内新建会话数（含在途），跟随全局等级上限'
+                  />
+                </Fragment>
               )
             })}
       </div>
@@ -604,7 +630,7 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
               {codex ? null : (
                 <KnobRow
                   label='会话占位上限'
-                  desc='控制每台 VM 的会话占位数。已成功对话在空闲窗口内保持粘性占座，新会话优先分配到有空闲会话占位的实例，全池满座时按最久未活动（LRU）挤出空闲占座；开启家族模式时，主会话与子代理共同占用本 VM 的会话占位。'
+                  desc='控制每台 VM 的会话占位数。已成功对话在空闲窗口内保持粘性占座，新会话优先分配到有空闲会话占位的实例，全池满座时按最久未活动（LRU）挤出空闲占座；主会话与子代理共享一个会话占位。'
                   inheritedText={String(inherited?.session_slots ?? '—')}
                   own={draft.seats.own}
                   onOwnChange={(own) =>
@@ -633,67 +659,65 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
                   />
                 </KnobRow>
               )}
-              {codex ? null : (
-                <KnobRow
+
+              <KnobRow
+                label='主会话上限'
+                desc='每台 VM 同时占用的主会话数。留空全局时默认跟随会话占位上限。'
+                inheritedText={String(
+                  inherited?.max_primary_sessions ?? vm.session_slots ?? '—'
+                )}
+                own={draft.primary.own}
+                onOwnChange={(own) =>
+                  setDraft({ ...draft, primary: { ...draft.primary, own } })
+                }
+                disabled={pending}
+              >
+                <FamilyLimitSelect
                   label='主会话上限'
-                  desc='家族模式下每台 VM 同时占用的根会话（主会话）数。留空全局时默认跟随会话占位上限。'
-                  inheritedText={String(
-                    inherited?.max_primary_sessions ?? vm.session_slots ?? '—'
-                  )}
-                  own={draft.primary.own}
-                  onOwnChange={(own) =>
-                    setDraft({ ...draft, primary: { ...draft.primary, own } })
-                  }
-                  disabled={pending}
-                >
-                  <FamilyLimitSelect
-                    label='主会话上限'
-                    min={1}
-                    value={draft.primary.value}
-                    onChange={(value) =>
-                      value != null &&
-                      setDraft({
-                        ...draft,
-                        primary: { own: true, value },
-                      })
-                    }
-                    disabled={pending}
-                  />
-                </KnobRow>
-              )}
-              {codex ? null : (
-                <KnobRow
-                  label='每个主会话的子代理上限'
-                  desc='开启家族模式后限制每个主会话并发的子代理数；0 表示子代理在根 VM 排队直至超时，全局留空时默认关闭家族模式。'
-                  inheritedText={
-                    inherited?.max_subagents_per_session == null
-                      ? '关闭(子代理各占一个会话占位)'
-                      : String(inherited.max_subagents_per_session)
-                  }
-                  own={draft.subagents.own}
-                  onOwnChange={(own) =>
+                  min={1}
+                  value={draft.primary.value}
+                  onChange={(value) =>
+                    value != null &&
                     setDraft({
                       ...draft,
-                      subagents: { ...draft.subagents, own },
+                      primary: { own: true, value },
                     })
                   }
                   disabled={pending}
-                >
-                  <FamilyLimitSelect
-                    label='每个主会话的子代理上限'
-                    min={0}
-                    value={draft.subagents.value}
-                    onChange={(value) =>
-                      value != null &&
-                      setDraft({
-                        ...draft,
-                        subagents: { own: true, value },
-                      })
-                    }
-                    disabled={pending}
-                  />
-                </KnobRow>
-              )}
+                />
+              </KnobRow>
+
+              <KnobRow
+                label='每个主会话的子代理上限'
+                desc='每个主会话可同时运行的子代理数。0 表示本机禁止子代理，留空时仅受实例容量限制。'
+                inheritedText={
+                  inherited?.max_subagents_per_session == null
+                    ? '不限（共享主会话占位）'
+                    : String(inherited.max_subagents_per_session)
+                }
+                own={draft.subagents.own}
+                onOwnChange={(own) =>
+                  setDraft({
+                    ...draft,
+                    subagents: { ...draft.subagents, own },
+                  })
+                }
+                disabled={pending}
+              >
+                <FamilyLimitSelect
+                  label='每个主会话的子代理上限'
+                  min={0}
+                  value={draft.subagents.value}
+                  onChange={(value) =>
+                    value != null &&
+                    setDraft({
+                      ...draft,
+                      subagents: { own: true, value },
+                    })
+                  }
+                  disabled={pending}
+                />
+              </KnobRow>
               <KnobRow
                 label='同时请求数'
                 desc={

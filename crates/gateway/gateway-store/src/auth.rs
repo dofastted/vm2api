@@ -29,10 +29,13 @@ use std::time::{Duration, Instant};
 
 mod billing;
 mod concurrency_rpm;
+mod images;
+pub use images::*;
 mod lua;
 mod panel_session;
 mod pg;
 mod quota;
+mod request_quota;
 mod self_usage;
 
 use billing::StagedOverlayOp;
@@ -124,6 +127,7 @@ impl Default for AuthStoreConfig {
 /// write-behind (routed to `redis-state` when configured), and synchronous cap-hit
 /// immediate flush + invalidation.
 pub struct GatewayAuthStore {
+    request_hold: Option<request_quota::RequestHold>,
     instance_id: String,
     next_op_seq: Arc<AtomicU64>,
     db: StoreDatabase,
@@ -180,6 +184,7 @@ impl GatewayAuthStore {
             .panel_admin
             .unwrap_or_else(resolve_panel_admin_from_env);
         let store = Arc::new(Self {
+            request_hold: None,
             instance_id: uuid::Uuid::new_v4().simple().to_string(),
             next_op_seq: Arc::new(AtomicU64::new(1)),
             db,
@@ -281,6 +286,8 @@ impl GatewayAuthStore {
 
     fn clone_handle(&self) -> Self {
         Self {
+            // A background flusher handles many unrelated ops. It never owns a request.
+            request_hold: None,
             instance_id: self.instance_id.clone(),
             next_op_seq: Arc::clone(&self.next_op_seq),
             db: self.db.clone(),
@@ -483,6 +490,18 @@ impl GatewayAuthStore {
 
 #[async_trait]
 impl AuthStore for GatewayAuthStore {
+    async fn reserve_request_quota(
+        &self,
+        key_id: &str,
+        request_id: &str,
+    ) -> Result<Option<Arc<dyn AuthStore>>, StoreError> {
+        self.reserve_request_quota_impl(key_id, request_id).await
+    }
+
+    fn image_billing_pool(&self) -> Option<&crate::PgPool> {
+        Some(self.db.pool())
+    }
+
     async fn authenticate_api_key(
         &self,
         raw_key: &str,
@@ -577,8 +596,8 @@ impl AuthStore for GatewayAuthStore {
             // 4. Authoritative DB lookup (PG18 pool)
             let mut l2_ver_before = None;
             let baseline = match baseline_opt {
-                Some(rec) => rec,
-                None => {
+                Some(rec) if rec.key_mode == crate::models::KeyMode::Standard => rec,
+                _ => {
                     from_db = true;
                     l2_ver_before = self
                         .cache
@@ -605,7 +624,7 @@ impl AuthStore for GatewayAuthStore {
                     .await;
             }
             if consistent {
-                if from_db {
+                if from_db && baseline.key_mode == crate::models::KeyMode::Standard {
                     let wrapped = VersionedCacheEnvelope {
                         v: CACHE_SCHEMA_VERSION,
                         data: baseline,
@@ -773,6 +792,19 @@ impl AuthStore for GatewayAuthStore {
         }
     }
 
+    async fn image_model_policies(
+        &self,
+    ) -> Result<(Option<serde_json::Value>, Option<serde_json::Value>), StoreError> {
+        let StoreDatabase::Postgres(pool) = &self.db;
+        let client = pool
+            .get()
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let row = client.query_one("SELECT (SELECT value::jsonb FROM settings WHERE key='gpt_model_policy'), (SELECT value::jsonb FROM settings WHERE key='gemini_model_policy')", &[])
+            .await.map_err(|_| StoreError::Database("Cannot read image model policies".into()))?;
+        Ok((row.get(0), row.get(1)))
+    }
+
     async fn read_setting_json(&self, key: &str) -> Result<Option<serde_json::Value>, StoreError> {
         let key_s = key.trim();
         if key_s.is_empty() {
@@ -904,3 +936,7 @@ mod master_panel_auth_tests;
 #[cfg(test)]
 #[path = "auth/tests/atomic_window.rs"]
 mod atomic_window_tests;
+
+#[cfg(test)]
+#[path = "auth/tests/request_quota.rs"]
+mod request_quota_tests;

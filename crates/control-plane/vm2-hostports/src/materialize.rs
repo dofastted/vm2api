@@ -380,18 +380,20 @@ pub fn materialize_crag_v2(
             if arch != "amd64" && env.package_root("amd64").ok().flatten().is_some() {
                 return fail(
                     "crag_v2_arch_mismatch",
-                    format!("CRAG v2 arch amd64 does not match {arch}"),
+                    format!(
+                        "CRAG v2 arch amd64 does not match {arch}. Select crag-v2-licensed-{arch}.tar.gz in /wrap"
+                    ),
                 );
             }
             return fail(
                 "crag_v2_package_missing",
-                "CRAG v2 package missing (share/crag/kernels/v2/<arch> or KIN_CRAG_V2_ROOT)",
+                format!("CRAG v2 package missing. Select crag-v2-licensed-{arch}.tar.gz in /wrap"),
             );
         }
         Ok(Some(s)) => s,
     };
     let custom_os = env.is_custom_os_slot(Some(vm));
-    let store_root_str = env.shared_store_dir();
+    let store_root_str = env.store_for_arch(&arch);
     let mut opts = vm2_crag::package::VerifyOpts::new(&arch);
     if custom_os {
         opts.allow_unbundled_store = true;
@@ -626,7 +628,7 @@ pub fn inspect_kernel_change(ctx: &LayoutCtx<'_>, vm: &Value, dataplane: &str) -
             Ok(Some(s)) => s,
         };
         let custom_os = env.is_custom_os_slot(Some(vm));
-        let store_root_str = env.shared_store_dir();
+        let store_root_str = env.store_for_arch(&arch);
         let mut opts = vm2_crag::package::VerifyOpts::new(&arch);
         if custom_os {
             opts.allow_unbundled_store = true;
@@ -801,6 +803,31 @@ pub(crate) mod tests {
             now_ms: || 1_700_000_000_000,
         };
         (FsPackageTrust::new(pkg_env), wrap)
+    }
+
+    #[test]
+    fn docker_platform_selects_the_same_crag_package_store_and_image() {
+        let platform = "linux/arm64/v8";
+        let env = vm2_slot::env::SlotEnv::empty().with("DOCKER_DEFAULT_PLATFORM", platform);
+        let package = vm2_crag::package::PackageEnv {
+            host_arch: "amd64".into(),
+            docker_default_platform: platform.into(),
+            ..vm2_crag::package::PackageEnv::from_process(std::path::PathBuf::new())
+        };
+        let vm = json!({"dataplane": "crag", "kernel": "debian-12", "runtime": {"type": "docker"}});
+        let image = vm2_slot::naming::docker_slot_image(
+            &vm2_slot::json_bridge::from_serde(&vm),
+            &vm2_slot::jscompat_local::json::JsValue::Null,
+            &env,
+        );
+        assert_eq!(package.slot_arch(&vm), "arm64");
+        assert!(image.ends_with("-arm64"));
+        assert!(
+            package
+                .store_for_arch(&package.slot_arch(&vm))
+                .ends_with("/arm64")
+        );
+        assert_eq!(package.slot_arch(&json!({"node_id": "remote"})), "amd64");
     }
 
     #[test]

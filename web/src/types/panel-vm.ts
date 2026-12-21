@@ -219,6 +219,19 @@ export type OpenAiDegradationState = {
   last_error_at?: string | null
   last_model?: string | null
   last_action?: string | null
+  detection_source?:
+    'passive' | 'audio_probe' | 'manual_recover' | string | null
+  last_signals?: Record<string, unknown> | null
+  restricted?: boolean
+  restricted_at?: string | null
+  restricted_reason?: string | null
+  /** 下一轮定时检测是否会探测该槽位（normal 槽位仅手动测试）。 */
+  scheduled_eligible?: boolean
+  next_scheduled_probe_at?: string | null
+  /** 连续降智信号达到该次数后置入受限。 */
+  degraded_threshold?: number
+  /** 受限期间生图专属密钥仍可调用该槽位。 */
+  image_key_available?: boolean
 }
 
 export type CragLicenseStatus = {
@@ -483,6 +496,8 @@ export type VmPhysicalFeatures = {
 
 /** 单台 VM 上一个被 client session 占住的槽位。 */
 export type SeatOccupant = {
+  is_primary?: boolean
+  parent_session_id?: string | null
   index: number
   session_id: string
   state: 'active' | 'held' | 'idle' | string
@@ -1066,6 +1081,8 @@ export type Vm = {
     last_fatal_at: string | null
   } | null
   /** 预调度会话占位簿：正在占用槽位的 client session 数。对话结束即释放，粘性 TTL 不占槽（Codex 为 null）。 */
+  online_sessions?: number
+  held_sessions?: number
   seats_used?: number | null
   /** 会话占位上限（VM 覆盖 → 全局 `inference.session_slots`）。 */
   seats_max?: number | null
@@ -1127,6 +1144,8 @@ export type ViewerUsage = {
 
 /** 单台 VM 的实时会话占位；缺席的 VM 表示空闲（全 0）。 */
 export type PoolSeatLive = {
+  online_sessions?: number
+  held_sessions?: number
   seats_used: number
   seats_max: number
   queue_depth: number
@@ -1378,6 +1397,8 @@ export type DailySessionGateConfig = {
   enabled: boolean
   reset_timezone: string
   tier_limits: Record<DailySessionTierKey, number>
+  /** New sessions per rolling 60 minutes per tier (0 = unlimited). */
+  hourly_tier_limits: Record<DailySessionTierKey, number>
 }
 
 export type VmDailySessionsView = {
@@ -1394,6 +1415,14 @@ export type VmDailySessionsView = {
   reset_at_ms: number
   tier_key: DailySessionTierKey
   source: 'override' | 'tier' | 'disabled' | 'unsupported'
+  /** Rolling 60-minute gate (Claude only; absent on older servers). */
+  hourly_active?: boolean
+  hourly_used?: number
+  hourly_limit?: number
+  hourly_remaining?: number | null
+  hourly_blocked?: boolean
+  /** When the oldest session in the window ages out; set only while blocked. */
+  hourly_release_at_ms?: number | null
 }
 
 export type VmQuotaView = {

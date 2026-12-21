@@ -729,6 +729,7 @@ pub async fn handle_user_usage(
                 (allowed, default_owner_id_opt.clone(), default_owner_strict)
             };
         let scope = ApiKeyScope {
+            image_model_ids: None,
             api_key_id: api_key.id.clone(),
             pool_binding_mode,
             default_pool_id: default_pool_id.clone(),
@@ -751,6 +752,7 @@ pub async fn handle_user_usage(
             protocol: CompactString::from(protocol),
             machine_id: None,
             session_id,
+            raw_session_id: None,
             legacy_session_id: None,
             session_id_source: None,
             parent_session_id: None,

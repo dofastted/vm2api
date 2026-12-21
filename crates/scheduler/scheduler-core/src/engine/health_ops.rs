@@ -80,6 +80,7 @@ impl SchedulerEngine {
         if policy.mode_for_node_type(node_type) != CredentialHealthMode::Enforce {
             return None;
         }
+        let _guard = self.health_tracker.lock_codex(node_key);
         let verdict = self.health_tracker.verdict_for(node_key, now_ms)?;
         self.apply_health_verdict_to_node(node_key, &verdict)
     }
@@ -102,6 +103,7 @@ impl SchedulerEngine {
                 {
                     continue;
                 }
+                let _guard = self.health_tracker.lock_codex(&dto.node_key);
                 if let Some(v) = self.health_tracker.verdict_for(dto.node_key.as_str(), now) {
                     self.apply_health_verdict_to_node(dto.node_key.as_str(), &v);
                 }
@@ -111,6 +113,16 @@ impl SchedulerEngine {
     }
 
     pub fn observe_health(&self, req: HealthObserveRequest) -> HealthObserveResponse {
+        let _guard = self.health_tracker.lock_codex(&req.node_key);
+        if !self.health_tracker.accepts(&req.node_key, &req.codex_grant) {
+            return HealthObserveResponse {
+                ok: false,
+                accepted: 0,
+                mode: self.credential_health_mode_for(&req.node_key),
+                breaker_tripped: false,
+                verdict: None,
+            };
+        }
         let now = self.now_ms();
         let snap = self.config.load();
         let resp = self
@@ -147,6 +159,7 @@ impl SchedulerEngine {
         &self,
         req: HealthCredentialReplacedRequest,
     ) -> HealthCredentialReplacedResponse {
+        let guard = self.health_tracker.lock_codex(&req.node_key);
         let now = self.now_ms();
         let resp = self
             .health_tracker
@@ -170,6 +183,7 @@ impl SchedulerEngine {
                     st.sync_fast(&rt.fast);
                 }
             }
+            drop(guard);
             self.try_handoff_for_node(&req.node_key);
         }
         resp
@@ -210,6 +224,36 @@ impl SchedulerEngine {
         snap: &IndexedSnapshot,
         now: u64,
     ) -> FailureVerdict {
+        let _guard = self.health_tracker.lock_codex(&lease.node_key);
+        // Topology binds the tracker and node together before publishing the
+        // snapshot. Resolve both the lease and the snapshot under that lock.
+        let mut bound;
+        let lease = if lease.node_type == NodeType::CodexVm {
+            let Some(owner) = self
+                .health_tracker
+                .resolve(&lease.node_key, &lease.codex_grant)
+            else {
+                return FailureVerdict::Recorded;
+            };
+            if self
+                .config
+                .load()
+                .codex_grant(&lease.node_key)
+                .and_then(|g| owner.resolve(&lease.node_key, &g))
+                .is_none()
+            {
+                return FailureVerdict::Recorded;
+            }
+            if owner == lease.codex_grant {
+                lease
+            } else {
+                bound = lease.clone();
+                bound.codex_grant = owner;
+                &bound
+            }
+        } else {
+            lease
+        };
         let mode = snap
             .raw
             .credential_health
@@ -339,6 +383,13 @@ impl SchedulerEngine {
                     {
                         if let Some(rt) = self.nodes.get(&lease.node_key) {
                             let mut st = rt.inner.lock();
+                            if st
+                                .codex_grant
+                                .as_ref()
+                                .is_some_and(|g| g != &lease.codex_grant)
+                            {
+                                return FailureVerdict::Recorded;
+                            }
                             if st.node_cooldown_until_ms <= now
                                 || until_ms >= st.node_cooldown_until_ms
                             {
@@ -362,12 +413,20 @@ impl SchedulerEngine {
                     {
                         if let Some(rt) = self.nodes.get(&lease.node_key) {
                             let mut st = rt.inner.lock();
+                            if st
+                                .codex_grant
+                                .as_ref()
+                                .is_some_and(|g| g != &lease.codex_grant)
+                            {
+                                return FailureVerdict::Recorded;
+                            }
                             st.permanent_unschedulable = true;
                             st.permanent_reason = Some(CompactString::const_new("account_banned"));
                             st.sync_fast(&rt.fast);
                         }
                         self.delta_ring
                             .record_penalty_upsert(scheduler_proto::NodePenaltyDto {
+                                codex_grant: lease.codex_grant.clone(),
                                 node_key: lease.node_key.clone(),
                                 node_type: lease.node_type,
                                 node_id: lease.node_id.clone(),
@@ -595,8 +654,70 @@ impl SchedulerEngine {
         due.len()
     }
 
+    /// A revalidation can clear only the exact node penalty it probed.
+    pub fn clear_codex_quota_penalty(
+        &self,
+        key: &str,
+        grant: &scheduler_proto::CodexGrant,
+        until: u64,
+    ) -> bool {
+        let Some(rt) = self.nodes.get(key) else {
+            return false;
+        };
+        let mut st = rt.inner.lock();
+        if st.codex_grant.as_ref() != Some(grant)
+            || st.permanent_unschedulable
+            || st.node_cooldown_until_ms != until
+            || st.node_cooldown_reason.as_deref() != Some("quota_exhausted")
+        {
+            return false;
+        }
+        st.node_cooldown_until_ms = 0;
+        st.node_cooldown_reason = None;
+        st.node_cooldown_step = 0;
+        if st.sink_is_rate_limit {
+            st.sink_seq = 0;
+            st.sink_is_rate_limit = false;
+            st.sink_expires_at_ms = 0;
+        }
+        st.sync_fast(&rt.fast);
+        drop(st);
+        drop(rt);
+        let node_key = scheduler_proto::NodeKey::from(key);
+        self.delta_ring
+            .record_penalty_delete(scheduler_proto::PenaltyDeleteKeyDto {
+                node_key: node_key.clone(),
+                model_scope: "*".into(),
+                codex_grant: grant.clone(),
+            });
+        self.try_handoff_for_node(&node_key);
+        true
+    }
+
     /// `POST /internal/v1/admin/unrest`
     pub fn unrest(&self, req: UnrestRequest) -> UnrestResponse {
+        let grant = self
+            .config
+            .load()
+            .codex_grant(&req.node_key)
+            .unwrap_or_default();
+        self.unrest_for_grant(req, &grant)
+    }
+
+    pub fn unrest_for_grant(
+        &self,
+        req: UnrestRequest,
+        grant: &scheduler_proto::CodexGrant,
+    ) -> UnrestResponse {
+        let guard = self.health_tracker.lock_codex(&req.node_key);
+        if !self.health_tracker.accepts(&req.node_key, grant) {
+            return UnrestResponse {
+                ok: false,
+                node_key: req.node_key,
+                cleared_cooldowns: 0,
+                sink_cleared: false,
+            };
+        }
         let now = self.now_ms();
         let resp = health::unrest_node(
             &self.nodes,
@@ -628,6 +749,7 @@ impl SchedulerEngine {
         if resp.cleared_cooldowns > 0 {
             self.persistence_wake.notify_one();
         }
+        drop(guard);
         self.try_handoff_for_node(&req.node_key);
         resp
     }

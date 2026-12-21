@@ -42,6 +42,7 @@ impl SchedulerEngine {
         let (tx, rx) = oneshot::channel();
         queue.waiters_count.fetch_add(1, Ordering::AcqRel);
         let now_enq = self.now_ms();
+        let queued_root = self.verified_parent(req, pool, now_enq);
         {
             let mut inner = queue.inner.lock();
             inner.push_back(AdmissionTicket {
@@ -50,6 +51,7 @@ impl SchedulerEngine {
                 enqueued_at_ms: now_enq,
                 claimed: None,
                 req: Arc::new(req.clone()),
+                queued_root,
                 session_key: session_key.clone(),
                 continuing_node,
                 own_continuing_node,
@@ -86,7 +88,7 @@ impl SchedulerEngine {
     /// when that lane is full they fall back to the regular `queue_max` lane, so a switch is never
     /// rejected earlier than before. Either way a switch ticket waits the regular `plan.wait_ms`:
     /// it is looking for any servable node, not waiting for its old one, so the sticky wait
-    /// (`sticky_wait_timeout_ms`) does not apply and it never hangs longer than a regular queue
+    /// (`session_busy_wait_ms`) does not apply and it never hangs longer than a regular queue
     /// ticket would (decision 4).
     pub(super) async fn wait_joint_pool_queues(
         &self,
@@ -103,6 +105,8 @@ impl SchedulerEngine {
         queued_req.transient_tried_nodes.clear();
         let queued_req = Arc::new(queued_req);
         let claimed = Arc::new(AtomicBool::new(false));
+        // Cancellation is local to each queue. Live attribution follows the joint claim.
+        let ticket_id = self.pool_queues.alloc_ticket_id();
         let now_enq = self.now_ms();
 
         let mut guards = Vec::with_capacity(plans.len());
@@ -126,8 +130,8 @@ impl SchedulerEngine {
                 } else {
                     TicketPriority::Normal
                 };
-            let ticket_id = self.pool_queues.alloc_ticket_id();
             let (tx, rx) = oneshot::channel();
+            let queued_root = self.verified_parent(req, &plan.pool, now_enq);
             queue.waiters_count.fetch_add(1, Ordering::AcqRel);
             {
                 let mut inner = queue.inner.lock();
@@ -137,11 +141,15 @@ impl SchedulerEngine {
                     enqueued_at_ms: now_enq,
                     claimed: Some(Arc::clone(&claimed)),
                     req: Arc::clone(&queued_req),
+                    queued_root,
                     session_key: plan.s_key.clone(),
                     continuing_node: plan.continuing_node.clone(),
                     own_continuing_node: plan.own_continuing_node.clone(),
-                    only_node: admission::bound_audio_home(req, plan.continuing_node.as_ref())
-                        .cloned(),
+                    only_node: admission::bound_continuation_home(
+                        req,
+                        plan.continuing_node.as_ref(),
+                    )
+                    .cloned(),
                     machine_home_key: plan.machine_home_key.clone(),
                     preserve_machine_home: plan.preserve_machine_home,
                     tx,

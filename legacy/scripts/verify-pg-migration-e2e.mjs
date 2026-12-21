@@ -6,7 +6,7 @@
  *   - Phase A (Tier 1 + 5A): 33-table extreme-edge-case Mock SQLite seed -> PG migration ->
  *     field-by-field row parity check (first/mid/last of every table) -> idempotent re-run ->
  *     post-migration BIGSERIAL sequence continuity inserts.
- *   - Phase B (Tier 3): Live `node src/server.mjs` HTTP full CRUD (users, api-keys + live auth/rotate/disable
+ *   - Phase B (Tier 3): Live `node legacy/node/src/server.mjs` HTTP full CRUD (users, api-keys + live auth/rotate/disable
  *     L1+Redis cache invalidation, vm-pools + 409, api-endpoints + keys, proxies, pricing/reprice/routing/backups) ->
  *     online PG backup + dirty write + restore -> SIGTERM + reboot persistence check.
  *   - Phase C (Tier 6): 50-concurrency mixed HTTP + 2,000 Mock PG write burst -> Event Loop Lag p99 ->
@@ -26,15 +26,15 @@ import { performance, monitorEventLoopDelay } from 'node:perf_hooks'
 import { fileURLToPath } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
 
-import { seedMockSqlite, MOCK_DB_SECRET } from '../legacy/scripts/seed-mock-sqlite.mjs'
-import { migrateSqliteToPostgres, MIGRATION_TABLES } from '../legacy/scripts/migrate-sqlite-to-pg.mjs'
-import { createPgPool } from '../legacy/node/src/lib/db/pg/pg-pool.mjs'
-import { resolvePgConfig } from '../legacy/node/src/lib/db/pg/config.mjs'
-import { applyPgMigrations } from '../legacy/node/src/lib/db/pg/migrations-runner.mjs'
-import { runDashboardAggregation } from '../legacy/node/src/lib/db/pg/dashboard-aggregator.mjs'
+import { seedMockSqlite, MOCK_DB_SECRET } from './seed-mock-sqlite.mjs'
+import { migrateSqliteToPostgres, MIGRATION_TABLES } from './migrate-sqlite-to-pg.mjs'
+import { createPgPool } from '../node/src/lib/db/pg/pg-pool.mjs'
+import { resolvePgConfig } from '../node/src/lib/db/pg/config.mjs'
+import { applyPgMigrations } from '../node/src/lib/db/pg/migrations-runner.mjs'
+import { runDashboardAggregation } from '../node/src/lib/db/pg/dashboard-aggregator.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
-const REPO_ROOT = path.resolve(__dirname, '..')
+const REPO_ROOT = path.resolve(__dirname, '../..')
 
 function parseArgs(argv) {
   const opts = {
@@ -218,7 +218,7 @@ async function spotCheckAllTablesFieldByField(sqlitePath, pgPool) {
   return { ok: mismatches.length === 0, tablesChecked, rowsChecked, fieldsChecked, mismatches }
 }
 
-/** Start `src/server.mjs` and wait for `/health` === 200. */
+/** Start `legacy/node/src/server.mjs` and wait for `/health` === 200. */
 async function startServer({ port, projectRoot, pgUrl, redisUrl, masterKey }) {
   fs.mkdirSync(path.join(projectRoot, 'data'), { recursive: true })
   fs.mkdirSync(path.join(projectRoot, 'config'), { recursive: true })
@@ -452,7 +452,7 @@ async function main() {
     }
 
     // =========================================================================
-    // PHASE B (Tier 3): Live `src/server.mjs` Full HTTP CRUD + Auth Cache +
+    // PHASE B (Tier 3): Live `legacy/node/src/server.mjs` Full HTTP CRUD + Auth Cache +
     // Online PG Backup/Restore + Restart Persistence
     // =========================================================================
     console.log(
@@ -1135,6 +1135,7 @@ async function main() {
       fs.copyFileSync(mockDbPath, cutSqlite)
       const origSqliteSha = sha256File(cutSqlite)
       fs.symlinkSync(path.join(REPO_ROOT, 'scripts'), path.join(cutDir, 'scripts'))
+      fs.symlinkSync(path.join(REPO_ROOT, 'legacy'), path.join(cutDir, 'legacy'))
       fs.symlinkSync(path.join(REPO_ROOT, 'node_modules'), path.join(cutDir, 'node_modules'))
 
       // Initial SQLite .env
@@ -1154,7 +1155,7 @@ async function main() {
         { mode: 0o600 },
       )
 
-      // Fake `systemctl` shim that actually launches/stops `node src/server.mjs` with `.env` + drop-in!
+      // Fake `systemctl` shim that launches/stops the legacy server with `.env` + drop-in.
       const pidFile = path.join(cutDir, 'vm2api.pid')
       const srvLog = path.join(cutDir, 'vm2api.log')
       const shimScript = `#!/usr/bin/env bash

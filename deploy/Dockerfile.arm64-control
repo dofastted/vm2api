@@ -1,4 +1,4 @@
-# ARM64 control plane with the linux amd64 slot payloads pinned in deploy/payload.json.
+# ARM64 control plane and native CRAG slots. Older releases can omit CRAG.
 # Runtime dependencies are pinned independently of the checkout VERSION.
 ARG NODE_IMAGE=node:24-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8
 # The prebuilt Rust payloads require GLIBC_2.39 (Ubuntu 24.04).
@@ -36,7 +36,7 @@ COPY Cargo.toml Cargo.lock rust-toolchain.toml mise.toml ./
 COPY crates/ ./crates/
 COPY config/claude-code-spec.json ./config/claude-code-spec.json
 COPY migrations/ ./migrations/
-COPY legacy/node/src/lib/admin/codex-kernel-updates.json ./legacy/node/src/lib/admin/codex-kernel-updates.json
+COPY config/codex-kernel-updates.json ./config/codex-kernel-updates.json
 # Note: Debian bookworm on arm64 does not ship x86_64-linux-musl-gcc for cross-compiling `ring`;
 # cluster-bin-amd64 keeps static Go kin-egress as fallback unless the kin-proxy-linux-amd64
 # release asset is staged at /opt/vm2api/cluster-bin-amd64/kin-proxy.
@@ -61,9 +61,14 @@ RUN pnpm build && node scripts/compress-dist.mjs
 
 FROM --platform=linux/arm64 ${NODE_IMAGE} AS payload
 WORKDIR /src
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+COPY legacy/node/src ./legacy/node/src
+COPY config ./config
 COPY deploy/payload.json deploy/payload.json
 COPY scripts/fetch-payload.mjs scripts/fetch-payload.mjs
-RUN node scripts/fetch-payload.mjs --dest /payload --skip-os
+COPY scripts/panel-upgrade.sh scripts/panel-upgrade.sh
+RUN node scripts/fetch-payload.mjs --dest /payload --skip-os --crag-arch all
 
 # Native CLI only for local ARM slots; the portable x86 payload stays untouched.
 FROM --platform=linux/arm64 ${NODE_IMAGE} AS native-cli
@@ -95,6 +100,7 @@ COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --no-audit --no-fund
 COPY legacy/node/src ./legacy/node/src
 COPY legacy/scripts ./legacy/scripts
+COPY crates/control-plane/vm2-slot/data/slotdrv/*-seccomp.json ./crates/control-plane/vm2-slot/data/slotdrv/
 COPY config/ /opt/vm2api/config/
 COPY migrations/ /opt/vm2api/migrations/
 COPY scripts ./scripts
@@ -149,7 +155,6 @@ ENV NODE_ENV=production \
     KIN_GATEWAY_BIN=/opt/vm2api/bin/kin-gateway \
     KIN_CLUSTER_WORKER_BIN=/opt/vm2api/cluster-bin-amd64/kin-worker \
     KIN_CLUSTER_GATE_BIN=/opt/vm2api/cluster-bin-amd64/kin-slot-gate \
-    KIN_NATIVE_CLI_ROOT=/opt/vm2api/image-native-cli \
-    DOCKER_DEFAULT_PLATFORM=linux/amd64
+    KIN_NATIVE_CLI_ROOT=/opt/vm2api/image-native-cli
 EXPOSE 8787
 ENTRYPOINT ["/usr/local/bin/vm2api-entrypoint"]

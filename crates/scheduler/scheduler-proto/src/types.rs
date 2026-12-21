@@ -57,7 +57,9 @@ pub enum ProviderScope {
     Mixed,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelFamily {
     Claude,
@@ -218,6 +220,12 @@ pub enum RestrictReason {
     QuotaGateReached,
     NewSessionsBlocked,
     ActiveHoursRest,
+    /// OpenAI Codex frontier slot was placed into scheduling restriction after repeated
+    /// degraded-model detections (`openai-degraded` plugin). Regular API key scheduling
+    /// skips this slot until manually recovered; admin diagnostics/probes and dedicated
+    /// image-gen API keys remain exempt.
+    #[serde(rename = "openai_degraded")]
+    OpenaiDegraded,
 }
 
 impl RestrictReason {
@@ -233,6 +241,7 @@ impl RestrictReason {
             Self::QuotaGateReached => "quota_gate_reached",
             Self::NewSessionsBlocked => "new_sessions_blocked",
             Self::ActiveHoursRest => "active_hours_rest",
+            Self::OpenaiDegraded => "openai_degraded",
         }
     }
 }
@@ -464,7 +473,7 @@ pub enum ErrorClass {
 }
 
 /// Pool + model_family + api_key_id isolated session key used by both SessionGate and L1 session_sticks.
-#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub struct ScopedSessionKey {
     pub pool_id: PoolId,
     pub model_family: ModelFamily,

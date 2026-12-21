@@ -366,6 +366,75 @@ pub(crate) async fn unified_messages_pre_commit_deadline_bounds_slow_ingress_and
     assert_eq!(upstream_hits.load(Ordering::SeqCst), 0);
     assert_eq!(engine.health().active_leases, 0);
 
+    // Subcase A2 (#4711): a body that stalls after a partial upload leaves a structured warn log
+    // with the stage and the wire bytes read so far, not a silent 504.
+    #[derive(Clone, Default)]
+    struct LogBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for LogBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+        type Writer = Self;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+    let logs = LogBuf::default();
+    let log_guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(logs.clone())
+            .finish(),
+    );
+    let partial_body = Body::from_stream(stream::unfold(0u8, |step| async move {
+        match step {
+            0 => Some((Ok::<Bytes, Infallible>(Bytes::from(vec![b' '; 1024])), 1)),
+            _ => {
+                tokio::time::sleep(Duration::from_millis(450)).await;
+                None
+            }
+        }
+    }));
+    let resp_partial = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/messages")
+                .header("x-api-key", "sk-unified-ingress-dl")
+                .header("anthropic-version", "2023-06-01")
+                .header("x-request-id", "req-4711-slow-body")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CONTENT_LENGTH, "4096")
+                .body(partial_body)
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    drop(log_guard);
+    assert_eq!(resp_partial.status(), StatusCode::GATEWAY_TIMEOUT);
+    let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    let line = logged
+        .lines()
+        .find(|l| l.contains("req-4711-slow-body"))
+        .unwrap_or_else(|| panic!("no pre-commit failure log for slow body: {logged}"));
+    for field in [
+        "stage=reading_body",
+        "bytes_read=1024",
+        "content_length=4096",
+        "path=/v1/messages",
+        "error_code=gateway_timeout",
+        "elapsed_ms=",
+    ] {
+        assert!(line.contains(field), "missing `{field}` in: {line}");
+    }
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 0);
+
     // Subcase B: Slow auth lookup (>150ms) returns 504 with zero upstream dispatches.
     auth_concrete.auth_delay_ms.store(450, Ordering::SeqCst);
     auth_concrete.conc_delay_ms.store(0, Ordering::SeqCst);
@@ -627,10 +696,11 @@ pub(crate) async fn unified_native_anthropic_nonstream_stalled_billing_stages_ov
         },
     );
 
+    #[derive(Clone)]
     struct StalledNativeBillingAuth {
-        keys: Mutex<HashMap<String, ApiKeyAuthRecord>>,
-        overlay_req_used: Mutex<HashMap<String, i64>>,
-        persisted_req_used: Mutex<HashMap<String, i64>>,
+        keys: Arc<Mutex<HashMap<String, ApiKeyAuthRecord>>>,
+        overlay_req_used: Arc<Mutex<HashMap<String, i64>>>,
+        persisted_req_used: Arc<Mutex<HashMap<String, i64>>>,
         active_conc: Arc<AtomicUsize>,
         billing_done: Arc<AtomicUsize>,
         billing_entered_count: Arc<AtomicUsize>,
@@ -641,6 +711,15 @@ pub(crate) async fn unified_native_anthropic_nonstream_stalled_billing_stages_ov
 
     #[async_trait]
     impl AuthStore for StalledNativeBillingAuth {
+        async fn reserve_request_quota(
+            &self,
+            key_id: &str,
+            _request_id: &str,
+        ) -> Result<Option<Arc<dyn AuthStore>>, StoreError> {
+            assert_eq!(key_id, "ak_unified_capped");
+            Ok(Some(Arc::new(self.clone())))
+        }
+
         async fn authenticate_api_key(
             &self,
             raw_key: &str,
@@ -735,9 +814,9 @@ pub(crate) async fn unified_native_anthropic_nonstream_stalled_billing_stages_ov
     }
 
     let auth: Arc<dyn AuthStore> = Arc::new(StalledNativeBillingAuth {
-        keys: Mutex::new(keys),
-        overlay_req_used: Mutex::new(HashMap::new()),
-        persisted_req_used: Mutex::new(HashMap::new()),
+        keys: Arc::new(Mutex::new(keys)),
+        overlay_req_used: Arc::new(Mutex::new(HashMap::new())),
+        persisted_req_used: Arc::new(Mutex::new(HashMap::new())),
         active_conc: Arc::clone(&active_conc),
         billing_done: Arc::clone(&billing_done),
         billing_entered_count: Arc::clone(&billing_entered_count),

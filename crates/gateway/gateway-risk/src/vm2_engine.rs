@@ -780,9 +780,9 @@ pub struct Vm2RiskEngine {
     gate: Arc<Gate>,
     client: Arc<JevClient>,
     user_jev_docs: Arc<DashMap<String, Vec<u16>>>,
-    chunk_index: std::sync::OnceLock<Arc<ArcSwap<crate::minhash::ChunkGuardIndex>>>,
     builtins: Arc<JevBuiltins>,
-    distill_raw: Option<JsValue>,
+    project_root: PathBuf,
+    distill_raw: parking_lot::RwLock<Option<JsValue>>,
     distill_factory: Arc<DistillRules>,
     env_policy_mode: Option<String>,
     gate_config: Arc<ArcSwap<GateConfig>>,
@@ -883,9 +883,9 @@ impl Vm2RiskEngine {
             gate,
             client,
             user_jev_docs,
-            chunk_index: std::sync::OnceLock::new(),
             builtins,
-            distill_raw,
+            project_root: project_root.to_path_buf(),
+            distill_raw: parking_lot::RwLock::new(distill_raw),
             distill_factory,
             env_policy_mode,
             gate_config: Arc::new(ArcSwap::new(initial_cfg)),
@@ -928,6 +928,31 @@ impl Vm2RiskEngine {
         &self.gate
     }
 
+    pub fn distill_factory(&self) -> &DistillRules {
+        &self.distill_factory
+    }
+
+    /// Read `config/distill-rules.json` (or legacy `src/config/distill-rules.json`) as JSON.
+    pub fn read_disk_distill_rules_json(&self) -> Option<JsonValue> {
+        for rel in ["config/distill-rules.json", "src/config/distill-rules.json"] {
+            let path = self.project_root.join(rel);
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                if let Ok(parsed) = serde_json::from_str::<JsonValue>(&raw) {
+                    return Some(parsed);
+                }
+            }
+        }
+        None
+    }
+
+    /// Re-read `config/distill-rules.json` from disk and unconditionally rebuild `GateConfig`
+    /// so panel `PUT /api/panel/distill` writes take effect immediately without restart.
+    pub fn reload_distill_rules_from_disk(&self) {
+        let fresh = load_distill_rules_raw(&self.project_root);
+        *self.distill_raw.write() = fresh;
+        self.force_rebuild_gate_config();
+    }
+
     pub fn replay400(&self) -> &Arc<Upstream400Replay> {
         &self.replay400
     }
@@ -947,10 +972,11 @@ impl Vm2RiskEngine {
     }
 
     fn rebuild_gate_config_from(&self, snap: &RefusalPolicySnapshot) {
+        let raw = self.distill_raw.read().clone();
         let next = build_gate_config_from_snapshot(
             snap,
             &self.builtins,
-            self.distill_raw.as_ref(),
+            raw.as_ref(),
             &self.distill_factory,
             self.env_policy_mode.as_deref(),
         );
@@ -1339,52 +1365,9 @@ impl Vm2RiskEngine {
             ) {
                 return Some(vm2_gate::evaluate::decision_from_block(stored));
             }
-            if let Some(chunk_idx_arc) = self.chunk_index.get() {
-                let slices = crate::auto_backfill::extract_refusal_learning_slices(
-                    body_ctx.and_then(|c| c.inbound_json),
-                    body_ctx.and_then(|c| c.normalized_flat),
-                    fallback_tail_text,
-                );
-                let refs: Vec<&str> = slices.iter().map(|s| s.text.as_str()).collect();
-                if let Some(matched) = chunk_idx_arc.load().match_slices(&refs, now_ms) {
-                    let err = vm2_risk::copy::make_error(
-                        "policy_blocked",
-                        "refusal_guard",
-                        Some("当前提示词包含曾被拒答的攻击片段，请修改后再试。"),
-                        None,
-                        None,
-                        400,
-                        Some(request_id),
-                    );
-                    return Some(vm2_gate::evaluate::decision_from_block(
-                        vm2_risk::gate::GateBlock {
-                            shape: vm2_risk::gate::BlockShape::Stored,
-                            kind: "chunk".into(),
-                            via: "refusal-guard".into(),
-                            final_state: "refusal_guard".into(),
-                            error_message: Some(err.message()),
-                            error: Some(err),
-                            intercept: vm2_risk::copy::gate_verdict(
-                                false,
-                                "refusal",
-                                matched.match_kind,
-                                "",
-                            ),
-                            device_id: device_id.clone(),
-                            fingerprint: Some(matched.fingerprint),
-                            reason: Some("refusal_chunk".into()),
-                            ..Default::default()
-                        },
-                    ));
-                }
-            }
         }
 
         None
-    }
-
-    pub fn set_chunk_index(&self, chunk_index: Arc<ArcSwap<crate::minhash::ChunkGuardIndex>>) {
-        let _ = self.chunk_index.set(chunk_index);
     }
 
     /// Tier-1 `refusal_guard` block check returning `(http_status, code, message)`.
@@ -2087,6 +2070,103 @@ mod tests {
             outcome.decision.is_pass(),
             "pure tool_result / system-reminder turn must Allow even with fail_open=false, got {:?}",
             outcome.decision.error
+        );
+    }
+
+    #[test]
+    fn distill_disk_reload_and_pg_override_and_inactive_policy_work_together() {
+        let builtins = JevBuiltins::fallback_graceful();
+        let disk_raw = to_js(&json!({
+            "enabled": false,
+            "hard_needles": ["disk-only-needle"],
+            "error": { "status": 403, "message": "from disk" }
+        }));
+        let factory = DistillRules::factory(&disk_raw);
+
+        // 1. File-only deployment (no PG `distill_rules` row): disk rules apply on both paths.
+        let file_only_snap = RefusalPolicySnapshot {
+            settings: BTreeMap::new(),
+            refusal_guards: Vec::new(),
+            distill_rules: vec![json!({
+                "enabled": false,
+                "hard_needles": ["disk-only-needle"],
+                "error": { "status": 403, "message": "from disk" }
+            })],
+            jev_config: JsonValue::Null,
+            dynamic_rules: Vec::new(),
+            loaded_at_ms: 1,
+        };
+        let file_cfg = build_gate_config_from_snapshot(
+            &RefusalPolicySnapshot {
+                distill_rules: Vec::new(),
+                ..file_only_snap.clone()
+            },
+            &builtins,
+            Some(&disk_raw),
+            &factory,
+            None,
+        );
+        assert!(
+            !file_cfg.distill.enabled,
+            "disk enabled=false must apply when PG has no distill_rules row"
+        );
+        assert_eq!(file_cfg.distill.error.status, 403.0);
+        let file_standalone = crate::rules::DistillRulesConfig::from_snapshot(
+            &file_only_snap.distill_rules,
+            &file_only_snap.settings,
+        );
+        assert!(!file_standalone.enabled);
+        assert_eq!(file_standalone.error_status, 403);
+
+        // 2. Legacy ph24 PG override present: explicit PG override beats container-image disk file.
+        let mut pg_settings = BTreeMap::new();
+        pg_settings.insert(
+            "distill_rules".to_owned(),
+            json!({
+                "enabled": true,
+                "hard_needles": ["pg-override-needle"],
+                "error": { "status": 400, "message": "from pg" }
+            }),
+        );
+        let pg_snap = RefusalPolicySnapshot {
+            settings: pg_settings.clone(),
+            distill_rules: vec![json!({
+                "enabled": true,
+                "hard_needles": ["pg-override-needle"],
+                "error": { "status": 400, "message": "from pg" }
+            })],
+            ..file_only_snap
+        };
+        let pg_cfg =
+            build_gate_config_from_snapshot(&pg_snap, &builtins, Some(&disk_raw), &factory, None);
+        assert!(
+            pg_cfg.distill.enabled,
+            "explicit PG distill_rules override must win over host disk file"
+        );
+        assert_eq!(pg_cfg.distill.error.status, 400.0);
+        let pg_standalone = crate::rules::DistillRulesConfig::from_snapshot(
+            &pg_snap.distill_rules,
+            &pg_snap.settings,
+        );
+        assert!(pg_standalone.enabled);
+        assert_eq!(pg_standalone.error_status, 400);
+
+        // 3. Explicit inactive hard policy (`risk_audit_policy.hard_rules_enabled = false`) wins over all.
+        let disk_on = to_js(&json!({ "enabled": true }));
+        let mut off_settings = pg_settings;
+        off_settings.insert(
+            "risk_audit_policy".to_owned(),
+            json!({ "hard_rules_enabled": false }),
+        );
+        let off_snap = RefusalPolicySnapshot {
+            settings: off_settings,
+            ..pg_snap
+        };
+        let off_cfg =
+            build_gate_config_from_snapshot(&off_snap, &builtins, Some(&disk_on), &factory, None);
+        assert!(
+            !off_cfg.distill.enabled,
+            "inactive hard policy must still disable distill"
         );
     }
 }

@@ -667,6 +667,7 @@ impl CodexOAuthBuilder {
         }
         let raw_val = self.envelope_config.raw_inbound_body.as_ref()?;
         let mut obj = unwrap_native_responses_object(raw_val)?;
+        gateway_proto::wire::openai_responses::reconcile_mcp_snapshots(&mut obj);
         let is_native_responses_shape = obj.contains_key("input")
             || obj.contains_key("previous_response_id")
             || obj.get("generate").and_then(Value::as_bool) == Some(false);

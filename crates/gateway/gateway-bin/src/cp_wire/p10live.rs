@@ -455,42 +455,68 @@ fn replace_rank(cur: Option<&SeatRank>, next: &SeatRank) -> bool {
     false
 }
 
-fn build_seat_entry(node: &Value, rank: Option<&SeatRank>, default_main_pool: &str) -> Value {
-    let live_max = [
-        num0(node.get("max_sessions")),
-        num0(node.get("effective_max_concurrency")),
-        num0(node.get("max_concurrency")),
-    ]
-    .into_iter()
-    .find(|v| *v != 0.0)
-    .unwrap_or(0.0);
-    let sessions: Vec<Value> = node
+fn live_seat_sessions(node: &Value) -> Vec<Value> {
+    use vm2_panel::handlers::slots::view::seat_session_label;
+    let live_max_subagents = node.get("max_subagents_per_session");
+    node
         .get("sessions")
         .and_then(Value::as_array)
         .map(|ss| {
             ss.iter()
+                .filter(|s| num0(s.get("recent_until_ms")) == 0.0)
                 .enumerate()
                 .map(|(i, s)| {
                     let inflight = num0(s.get("inflight"));
                     let held = num0(s.get("held_until_ms"));
                     let held = (held > 0.0).then_some(held);
+                    let subagents_running = num0(s.get("subagents_running"));
                     json!({
                         "index": i + 1,
-                        "session_id": s.get("session_id").filter(|v| truthy(v)).map(to_js_string).unwrap_or_default(),
-                        "state": if inflight > 0.0 { "active" } else if held.is_some() { "held" } else { "occupied" },
+                        "session_id": seat_session_label(s.get("session_id")).unwrap_or_default(),
+                        "state": if inflight > 0.0 || subagents_running > 0.0 { "active" } else if held.is_some() { "held" } else { "occupied" },
                         "inflight": n(inflight),
                         "is_primary": s.get("is_primary").is_some_and(truthy),
-                        "subagents_running": 0,
-                        "subagents_queued": 0,
-                        "subagents_max": null,
+                        "subagents_running": n(subagents_running),
+                        "subagents_queued": n(num0(s.get("subagents_queued"))),
+                        "parent_session_id": seat_session_label(s.get("parent_session_id")),
+                        "subagents_max": live_max_subagents,
                         "held_until": held.map_or(Value::Null, n),
                     })
                 })
                 .collect()
         })
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+fn build_seat_entry(node: &Value, rank: Option<&SeatRank>, default_main_pool: &str) -> Value {
+    let live_max = [
+        num0(node.get("max_primary_sessions")),
+        num0(node.get("max_sessions")),
+    ]
+    .into_iter()
+    .filter(|v| *v > 0.0)
+    .reduce(f64::min)
+    .or_else(|| {
+        if default_main_pool == "openai" {
+            return None;
+        }
+        [
+            num0(node.get("effective_max_concurrency")),
+            num0(node.get("max_concurrency")),
+        ]
+        .into_iter()
+        .find(|v| *v > 0.0)
+    })
+    .unwrap_or(0.0);
+    let sessions = live_seat_sessions(node);
     let in_flight = num0(node.get("in_flight"));
     let used = match nn(node.get("active_sessions")) {
+        _ if default_main_pool == "openai"
+            && nn(node.get("online_sessions")).is_some()
+            && nn(node.get("held_sessions")).is_some() =>
+        {
+            num0(node.get("online_sessions")) + num0(node.get("held_sessions"))
+        }
         Some(v) => num0(Some(v)),
         None => sessions.len() as f64,
     };
@@ -539,6 +565,11 @@ fn build_seat_entry(node: &Value, rank: Option<&SeatRank>, default_main_pool: &s
     }
     if let Some(rpm) = node.get("recent_rpm").and_then(Value::as_u64) {
         s.insert("rpm".into(), json!(rpm));
+    }
+    for field in ["online_sessions", "held_sessions"] {
+        if let Some(value) = node.get(field) {
+            s.insert(field.into(), value.clone());
+        }
     }
     s.insert("sessions".into(), Value::Array(sessions));
     s.insert(
@@ -596,31 +627,7 @@ fn build_gemini_seat_entry(node: &Value, rank: Option<&SeatRank>) -> Value {
         "queue_depth".into(),
         n(node_queue.unwrap_or_else(|| rank.map_or(0.0, |r| r.depth))),
     );
-    let sessions: Vec<Value> = node
-        .get("sessions")
-        .and_then(Value::as_array)
-        .map(|ss| {
-            ss.iter()
-                .enumerate()
-                .map(|(i, s)| {
-                    let inflight = num0(s.get("inflight"));
-                    let held = num0(s.get("held_until_ms"));
-                    let held = (held > 0.0).then_some(held);
-                    json!({
-                        "index": i + 1,
-                        "session_id": s.get("session_id").filter(|v| truthy(v)).map(to_js_string).unwrap_or_default(),
-                        "state": if inflight > 0.0 { "active" } else if held.is_some() { "held" } else { "occupied" },
-                        "inflight": n(inflight),
-                        "is_primary": s.get("is_primary").is_some_and(truthy),
-                        "subagents_running": 0,
-                        "subagents_queued": 0,
-                        "subagents_max": null,
-                        "held_until": held.map_or(Value::Null, n),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let sessions = live_seat_sessions(node);
     let active_sessions = match nn(node.get("active_sessions")) {
         Some(v) => num0(Some(v)),
         None => sessions.len() as f64,
@@ -636,6 +643,11 @@ fn build_gemini_seat_entry(node: &Value, rank: Option<&SeatRank>) -> Value {
     }
     if let Some(rpm) = node.get("recent_rpm").and_then(Value::as_u64) {
         s.insert("rpm".into(), json!(rpm));
+    }
+    for field in ["online_sessions", "held_sessions"] {
+        if let Some(value) = node.get(field) {
+            s.insert(field.into(), value.clone());
+        }
     }
     s.insert("sessions".into(), Value::Array(sessions));
     s.insert(
@@ -1209,9 +1221,13 @@ pub fn build_daily_sessions_map(
             acc_key.as_str()
         };
         let (used, pending) = engine.daily_session_counts(lookup_key, &node_key, reset_tz, now_u64);
-        if let Some(view) = vm2_panel::handlers::slots::view::build_daily_session_view(
+        if let Some(mut view) = vm2_panel::handlers::slots::view::build_daily_session_view(
             vm, routing, used, pending, now_f,
         ) {
+            let (h_used, h_release) = engine.hourly_session_counts(lookup_key, now_u64);
+            vm2_panel::handlers::slots::view::attach_hourly_session_view(
+                &mut view, vm, routing, h_used, h_release,
+            );
             out.insert(id.to_owned(), view);
         }
     }
@@ -1763,6 +1779,30 @@ mod codex_routing_summary_tests {
     }
 
     #[test]
+    fn panel_seat_ids_are_opaque_and_parent_links_still_match() {
+        let rows = live_seat_sessions(&json!({"sessions":[
+            {"session_id":"fake-private-root", "is_primary":true},
+            {"session_id":"fake-private-child", "parent_session_id":"fake-private-root"}
+        ]}));
+        assert!(!json!(rows).to_string().contains("fake-private"));
+        assert_eq!(rows[0]["session_id"], rows[1]["parent_session_id"]);
+        assert_ne!(rows[0]["session_id"], rows[1]["session_id"]);
+        assert!(rows[0]["parent_session_id"].is_null());
+    }
+
+    #[test]
+    fn primary_limit_bounds_live_denominator() {
+        let row = build_seat_entry(
+            &json!({"max_sessions":6,"max_primary_sessions":2,
+            "max_subagents_per_session":3,"active_sessions":2}),
+            None,
+            "anthropic",
+        );
+        assert_eq!(row["seats_used"], 2);
+        assert_eq!(row["seats_max"], 2);
+    }
+
+    #[test]
     fn seat_snapshot_exports_weight_tier_rpm_and_gemini_sessions() {
         let live = json!({
             "global_queue_depth": 0,
@@ -1821,5 +1861,44 @@ mod codex_routing_summary_tests {
         assert_eq!(snap["gemini_seats"]["gem-1"]["rpm"], json!(8));
         assert_eq!(snap["gemini_seats"]["gem-1"]["weight_tier"], json!(4));
         assert_eq!(snap["gemini_seats"]["gem-1"]["queue_depth"], json!(1));
+    }
+
+    #[test]
+    fn seat_snapshot_projects_live_subagent_counts_and_cap() {
+        let live = json!({
+            "pools": [],
+            "nodes": [
+                {
+                    "node_key": "claude_vm:vm-1",
+                    "node_type": "claude_vm",
+                    "node_id": "vm-1",
+                    "schedulable": true,
+                    "in_flight": 4,
+                    "online_sessions": 1,
+                    "held_sessions": 0,
+                    "active_sessions": 1,
+                    "max_sessions": 4,
+                    "max_concurrency": 8,
+                    "max_subagents_per_session": 3,
+                    "sessions": [
+                        {
+                            "session_id": "p1",
+                            "inflight": 1,
+                            "is_primary": true,
+                            "subagents_running": 3,
+                            "subagents_queued": 2,
+                            "held_until_ms": null
+                        }
+                    ]
+                }
+            ]
+        });
+        let snap = seat_snapshot(Some(&live), 50.0);
+        let p1 = &snap["seats"]["vm-1"]["sessions"][0];
+        assert_eq!(p1["subagents_running"], json!(3));
+        assert_eq!(p1["subagents_queued"], json!(2));
+        assert_eq!(snap["seats"]["vm-1"]["online_sessions"], 1);
+        assert_eq!(snap["seats"]["vm-1"]["held_sessions"], 0);
+        assert_eq!(p1["subagents_max"], json!(3));
     }
 }
