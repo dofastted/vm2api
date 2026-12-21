@@ -1,20 +1,44 @@
 //! Clock and cancellation shared by every translation attempt of one gateway request.
 
+use std::sync::Arc;
+#[cfg(not(test))]
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use tokio::sync::Notify;
 
 use crate::error::TranslationError;
 
-/// Monotonic milliseconds since the process started, on Tokio's clock: budgets and deadlines are
-/// absolute values on this clock, and a test with `start_paused = true` moves it.
+/// Monotonic milliseconds on Tokio's clock since the process started: budgets and deadlines are
+/// absolute values on this clock, and a test with `start_paused = true` moves it. Under this
+/// crate's unit tests each runtime counts from its own first call instead: a paused runtime has a
+/// clock of its own, and one anchor would make every test count from whichever test asked the
+/// time first, at whatever paused time that was.
 pub fn now_ms() -> f64 {
+    #[cfg(not(test))]
     static START: OnceLock<tokio::time::Instant> = OnceLock::new();
-    let start = START.get_or_init(tokio::time::Instant::now);
+    #[cfg(test)]
+    thread_local! {
+        static START: std::cell::Cell<(Option<tokio::runtime::Id>, Option<tokio::time::Instant>)> =
+            const { std::cell::Cell::new((None, None)) };
+    }
+    #[cfg(not(test))]
+    let start = *START.get_or_init(tokio::time::Instant::now);
+    #[cfg(test)]
+    let start = START.with(|cell| {
+        let runtime = tokio::runtime::Handle::try_current()
+            .ok()
+            .map(|handle| handle.id());
+        let (owner, start) = cell.get();
+        let start = start
+            .filter(|_| owner == runtime)
+            .unwrap_or_else(tokio::time::Instant::now);
+        cell.set((runtime, Some(start)));
+        start
+    });
     tokio::time::Instant::now()
-        .duration_since(*start)
+        .duration_since(start)
         .as_secs_f64()
         * 1000.0
 }
@@ -109,26 +133,54 @@ mod tests {
     const CANCELLED: Result<(), TranslationError> =
         Err(TranslationError::new("translation_cancelled"));
 
-    /// Tokio's paused clock reads a few milliseconds of real start-up time short of the instant a
-    /// timer fires, so the tests compare with a tolerance.
-    fn near(actual: f64, expected: f64) {
+    /// Time is paused, so the clock only moves to a timer that fired: a reading is at least the
+    /// timers that fired by then, and short of the ones still waiting.
+    fn between(actual: f64, fired_ms: f64, waiting_ms: f64) {
         assert!(
-            (actual - expected).abs() < 50.0,
-            "{actual} is not close to {expected}"
+            fired_ms <= actual && actual < waiting_ms,
+            "{actual} is not in [{fired_ms}, {waiting_ms})"
         );
+    }
+
+    #[test]
+    fn each_paused_runtime_has_a_clock_of_its_own() {
+        // Each `#[tokio::test]` is a runtime with a paused clock of its own, and the harness runs
+        // the tests in any order: with one anchor, the test that asked the time first, 500 ms into
+        // its own, moved the zero of every other test. So a runtime starts its clock where it first
+        // asks, whatever time that is in its own runtime.
+        let clock = |asked_after_ms: u64| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .start_paused(true)
+                .build()
+                .unwrap()
+                .block_on(async move {
+                    tokio::time::sleep(Duration::from_millis(asked_after_ms)).await;
+                    let began = now_ms();
+                    tokio::time::sleep(Duration::from_millis(1_500)).await;
+                    (began, now_ms() - began)
+                })
+        };
+        for asked_after_ms in [500_u64, 0, 7_000] {
+            let (first, elapsed) = clock(asked_after_ms);
+            assert_eq!(first, 0.0);
+            between(elapsed, 1_500.0, f64::INFINITY);
+        }
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_token_cancelled_before_the_wait_resolves_without_passing_time() {
+        let began = now_ms();
         let cancel = Cancel::new();
         cancel.cancel();
         cancel.cancelled().await;
         assert_eq!(cancel.sleep(1000).await, CANCELLED);
-        near(now_ms(), 0.0);
+        between(now_ms() - began, 0.0, 1_000.0);
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_cancel_during_the_wait_wakes_every_waiter() {
+        let began = now_ms();
         let cancel = Cancel::new();
         let mover = cancel.clone();
         tokio::spawn(async move {
@@ -141,11 +193,13 @@ mod tests {
             cancel.sleep(10_000)
         );
         assert_eq!((b, c), (CANCELLED, CANCELLED));
-        near(now_ms(), 500.0);
+        // At the cancel, not when the sleeps would have run out.
+        between(now_ms() - began, 500.0, 10_000.0);
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_child_stops_with_its_parent_but_not_the_other_way_round() {
+        let began = now_ms();
         let parent = Cancel::new();
         let child = Cancel::child(&parent);
         assert!(!child.is_cancelled());
@@ -156,7 +210,7 @@ mod tests {
         });
         let ((), b) = tokio::join!(child.cancelled(), child.sleep(10_000));
         assert_eq!(b, CANCELLED);
-        near(now_ms(), 100.0);
+        between(now_ms() - began, 100.0, 10_000.0);
 
         let parent = Cancel::new();
         let child = Cancel::child(&parent);
@@ -168,8 +222,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn the_clock_follows_tokio_time() {
-        near(now_ms(), 0.0);
+        let began = now_ms();
         tokio::time::sleep(Duration::from_millis(1500)).await;
-        near(now_ms(), 1500.0);
+        between(now_ms() - began, 1500.0, f64::INFINITY);
     }
 }
