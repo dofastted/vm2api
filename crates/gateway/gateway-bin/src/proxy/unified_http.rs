@@ -753,6 +753,36 @@ async fn handle_unified_http_inner(
     }
 }
 
+const QUOTA_GUARD_REQUEST_TOO_LARGE_MESSAGE: &str = "临近额度闸线，本请求预估未命中缓存过大，未发往上游。请缩短上下文、等待窗口重置，或改用其他模型。Near the quota safety line, this large uncached request is not eligible on any account; shorten the context, wait for the window to reset, or switch to another model.";
+
+/// Local 429 when every account that could take this request was excluded by the large-cold
+/// quota guard: nothing was ranked (a merely busy candidate is still ranked), at least one
+/// exclusion is the guard, and the rest are members that could never serve it (missing,
+/// disabled, out of scope). No `Retry-After`: resending the same request cannot succeed.
+pub(super) fn quota_guard_rejection(
+    err: &scheduler_proto::ScheduleError,
+) -> Option<CanonicalStreamError> {
+    let scheduler_proto::ScheduleError::PoolExhausted { explain, .. } = err else {
+        return None;
+    };
+    let is_guard = |e: &scheduler_proto::ExcludedEntry| {
+        e.reason == scheduler_proto::ExcludeReason::QuotaExhausted
+            && e.detail == "quota_guard_request_too_large"
+    };
+    let whole_pool = explain.order.is_empty()
+        && explain.excluded.iter().any(is_guard)
+        && explain.excluded.iter().all(|e| {
+            is_guard(e) || vm2_sched_helpers::dataplane::gemini::is_structural_exclusion(e.reason)
+        });
+    whole_pool.then(|| CanonicalStreamError {
+        code: CompactString::const_new("quota_guard_request_too_large"),
+        message: QUOTA_GUARD_REQUEST_TOO_LARGE_MESSAGE.to_owned(),
+        status: 429,
+        retryable: false,
+        is_context_length_exceeded: false,
+    })
+}
+
 /// Maps a unified-dataplane error to the client error (and optional `Retry-After` seconds).
 fn unified_error_canonical(
     dp: &GatewayDataPlane,
@@ -790,6 +820,9 @@ fn unified_error_canonical(
                 &sched_err,
                 scheduler_proto::ScheduleError::PoolQueueFull { .. }
             );
+            if let Some(canonical) = quota_guard_rejection(&sched_err) {
+                return (canonical, None);
+            }
             let (status, code_str, retryable) = if is_model_unsupported {
                 (404, "model_not_found", false)
             } else if is_queue_full {

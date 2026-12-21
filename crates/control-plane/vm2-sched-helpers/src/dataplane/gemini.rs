@@ -6,7 +6,7 @@ use scheduler_proto::{DecisionExplain, ExcludeReason};
 /// Exclusions that say nothing about whether a Gemini account could serve this request
 /// (it is not in this pool / key scope / tenant, not configured, or never offered the model).
 /// They neither prove nor disprove pool-wide quota exhaustion and are ignored.
-fn is_structural_exclusion(reason: ExcludeReason) -> bool {
+pub fn is_structural_exclusion(reason: ExcludeReason) -> bool {
     use ExcludeReason as R;
     matches!(
         reason,
