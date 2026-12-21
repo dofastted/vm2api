@@ -1709,6 +1709,80 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
       h.unmount()
     }
   })
+
+  it('offers the new slot from the created toast without navigating on its own', async () => {
+    const h = await setupStatefulQueryHarness()
+    h.client.setQueryData(['panel', 'me'], { role: 'admin' })
+    h.client.setQueryData(['panel', 'vms', 'create-options'], {
+      vm: { default_runtime: 'docker' },
+      kvm: { available: false },
+    })
+    const { useCreateVmDraft } = await import('./create-vm-form')
+    let latestDraft: ReturnType<typeof useCreateVmDraft> = null!
+    function DraftProbe() {
+      latestDraft = useCreateVmDraft({})
+      return null
+    }
+    /** 提交一次，返回「已创建」提示上的按钮。 */
+    const createdToastAction = async () => {
+      h.toastMock.success.mockClear()
+      detailHarness.navigateSpy.mockClear()
+      latestDraft.create.mutate()
+      await vi.waitFor(() =>
+        expect(h.toastMock.success).toHaveBeenCalledTimes(1)
+      )
+      // 提示出现时还停在原页：去不去详情由用户点
+      expect(detailHarness.navigateSpy).not.toHaveBeenCalled()
+      return h.toastMock.success.mock.calls[0][1]?.action
+    }
+
+    try {
+      h.apiMock.mockResolvedValue({ id: 'vm-new' })
+      h.render(DraftProbe, {})
+      expect(h.toastMock.success.mock.calls).toHaveLength(0)
+      const action = await createdToastAction()
+      expect(h.toastMock.success.mock.calls[0][0]).toBe('已创建 vm-new')
+      action!.onClick()
+      expect(detailHarness.navigateSpy).toHaveBeenLastCalledWith({
+        to: '/vm/$id',
+        params: { id: 'vm-new' },
+      })
+    } finally {
+      h.unmount()
+    }
+  })
+
+  it('keeps the shortcut on the created-but-failed-to-start warning', async () => {
+    const h = await setupStatefulQueryHarness()
+    h.client.setQueryData(['panel', 'me'], { role: 'admin' })
+    h.client.setQueryData(['panel', 'vms', 'create-options'], {
+      vm: { default_runtime: 'docker' },
+      kvm: { available: false },
+    })
+    h.apiMock.mockResolvedValue({ id: 'vm-new', start_error: '开机超时' })
+    const { useCreateVmDraft } = await import('./create-vm-form')
+    let latestDraft: ReturnType<typeof useCreateVmDraft> = null!
+    function DraftProbe() {
+      latestDraft = useCreateVmDraft({})
+      return null
+    }
+    try {
+      h.render(DraftProbe, {})
+      latestDraft.create.mutate()
+      await vi.waitFor(() => expect(h.toastMock.warning).toHaveBeenCalled())
+      // 槽已经建出来了，开机失败也要能点过去看
+      const [message, options] = h.toastMock.warning.mock.calls[0]
+      expect(message).toBe('已创建 vm-new，开机失败：开机超时')
+      expect(h.toastMock.success).not.toHaveBeenCalled()
+      options.action.onClick()
+      expect(detailHarness.navigateSpy).toHaveBeenLastCalledWith({
+        to: '/vm/$id',
+        params: { id: 'vm-new' },
+      })
+    } finally {
+      h.unmount()
+    }
+  })
 })
 
 describe('VM destructive action confirmations', () => {
