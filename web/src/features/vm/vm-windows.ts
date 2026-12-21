@@ -98,19 +98,6 @@ function hasCodexStandardWindowData(vm: Vm, key: '5h' | '7d'): boolean {
 
 export type CodexWindowMode = 'custom' | 'weekly_only' | 'standard'
 
-/** 仅有 5H 或尚无读数时，列表保留两格，但概况不能据此确认双窗口。 */
-export function codexWindowEvidence(vm: Vm): CodexWindowMode | 'unconfirmed' {
-  const rows = vm.codex_usage?.windows
-  if (
-    Array.isArray(rows) &&
-    rows.some((w) => w?.id && w.id !== '5h' && w.id !== '7d')
-  ) {
-    return 'custom'
-  }
-  if (!hasCodexStandardWindowData(vm, '7d')) return 'unconfirmed'
-  return hasCodexStandardWindowData(vm, '5h') ? 'standard' : 'weekly_only'
-}
-
 /**
  * 判定 Codex 槽位的窗口展示形态（各列表、详情、额度面板共用）：
  * - `'custom'`：含非 5h/7d 的自定义周期（如 24h），按实际窗口展示；
@@ -119,8 +106,21 @@ export function codexWindowEvidence(vm: Vm): CodexWindowMode | 'unconfirmed' {
  */
 export function codexWindowMode(vm: Vm): CodexWindowMode {
   if (!isCodexVm(vm)) return 'standard'
-  const evidence = codexWindowEvidence(vm)
-  return evidence === 'unconfirmed' ? 'standard' : evidence
+  const rows = vm.codex_usage?.windows
+  if (
+    Array.isArray(rows) &&
+    rows.length > 0 &&
+    rows.some((w) => w?.id && w.id !== '5h' && w.id !== '7d')
+  ) {
+    return 'custom'
+  }
+  if (
+    hasCodexStandardWindowData(vm, '7d') &&
+    !hasCodexStandardWindowData(vm, '5h')
+  ) {
+    return 'weekly_only'
+  }
+  return 'standard'
 }
 
 /** 5H → 7D → Fable；Codex 若为自定义周期（如 24h）或仅探测到 7d 的单周号则只按实际窗口展示；Gemini API Key 无订阅窗口。 */
@@ -174,15 +174,13 @@ export function vmWindows(vm: Vm, now = 0): WindowReadout[] {
   if (vm.gemini || codex) return windows
   const fable = fableRow(vm)
   if (fable) {
-    windows.push(
-      read({
-        key: 'fable',
-        label: 'Fable',
-        pct: fable.kind === 'bar' ? fable.pct : null,
-        note: fable.kind === 'note' ? fable.text : null,
-        reset: vm.reset_7d_oi,
-      })
-    )
+    windows.push({
+      key: 'fable',
+      label: 'Fable',
+      pct: fable.kind === 'bar' ? fable.pct : null,
+      note: fable.kind === 'note' ? fable.text : null,
+      reset: vm.reset_7d_oi,
+    })
   }
   return windows
 }

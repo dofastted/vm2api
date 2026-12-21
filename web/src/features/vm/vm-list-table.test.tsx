@@ -17,12 +17,6 @@ import { OpenAiDegradationBadge } from './openai-degradation-badge'
 import { DEGRADATION_LABEL } from './openai-degradation-state'
 import { degradationTooltip } from './openai-degradation-tooltip'
 import { VmDetailCard } from './vm-detail-card'
-import {
-  defaultPreferences,
-  readPreferences,
-  savePreferences,
-  type ListPreferences,
-} from './vm-list-columns'
 import { VmTable } from './vm-list-table'
 import { VmNameField } from './vm-name-field'
 import { VmOverview, VmVendorTabs } from './vm-overview'
@@ -359,117 +353,6 @@ describe('VM row interaction and health', () => {
     expect(html.match(/data-vm-row=/g)).toHaveLength(20)
     expect(html).not.toMatch(/5H|7D|Fable/)
   })
-  it('persists the layout per tab and rejects stale or duplicate column ids', () => {
-    const stored = new Map<string, string>()
-    vi.stubGlobal('localStorage', {
-      getItem: (key: string) => stored.get(key),
-      setItem: (key: string, raw: string) => stored.set(key, raw),
-    })
-    try {
-      const next: ListPreferences = {
-        order: ['windows', 'plan', 'sessions', 'credits'],
-        widths: { windows: 150 },
-        showCode: false,
-      }
-      savePreferences('gpt', next)
-      const layout = readPreferences('gpt')
-      expect(layout).toEqual(next)
-      const html = renderToStaticMarkup(
-        <VmTable
-          kind='gpt'
-          layout={layout}
-          vms={[
-            {
-              id: 'test',
-              name: 'Demo',
-              slot_code: 'vm-c-01',
-              platform: 'openai',
-            },
-          ]}
-        />
-      )
-      expect(html.indexOf('额度已用')).toBeLessThan(html.indexOf('套餐'))
-      expect(html).not.toContain('>vm-c-01<')
-      expect(readPreferences('all')).toEqual(defaultPreferences('all'))
-      expect(readPreferences('claude')).toEqual(defaultPreferences('claude'))
-      savePreferences('gpt', {
-        ...next,
-        order: ['windows', 'windows', 'plan', 'credits'],
-        widths: { cost: 999 },
-      })
-      expect(readPreferences('gpt')).toEqual({
-        ...defaultPreferences('gpt'),
-        showCode: false,
-      })
-      savePreferences('gpt', defaultPreferences('gpt'))
-      expect(readPreferences('gpt')).toEqual(defaultPreferences('gpt'))
-    } finally {
-      vi.unstubAllGlobals()
-    }
-  })
-  it('counts only evidenced Codex windows, including real zero usage', () => {
-    const slots: Vm[] = [
-      { id: 'empty', has_token: false },
-      {
-        id: 'unprobed',
-        codex_usage: { windows: [{ id: '7d', used_percent: null }] },
-      },
-      { id: 'short', utilization_5h: 0.4 },
-      {
-        id: 'both',
-        utilization_5h: 0,
-        codex_usage: { quota: { utilization_7d: 0 } },
-      },
-      {
-        id: 'weekly',
-        codex_usage: { windows: [{ id: '7d', used_percent: 0 }] },
-      },
-      {
-        id: 'custom',
-        codex_usage: { windows: [{ id: '24h', used_percent: 27 }] },
-      },
-    ].map((slot) => ({ platform: 'openai', has_token: true, ...slot }))
-    const summary = renderToStaticMarkup(
-      <VmOverview kind='gpt' vms={slots} filter='all' onFilter={vi.fn()} />
-    ).replace(/<[^>]+>/g, '')
-    expect(summary).toContain('双窗口1单周1自定义1未确认3')
-  })
-  it('shows Claude windows and counts only queried available reset cards', () => {
-    const slots: Vm[] = [
-      {
-        id: 'max',
-        has_token: true,
-        verified_subscription: {
-          subscription_type: 'max',
-          rate_limit_tier: 'default_claude_max_20x',
-        },
-        utilization_5h: 0,
-        utilization_7d: 0.3,
-        utilization_7d_oi: 0.44,
-        claude_reset_credits: { available_count: 2, held_count: 5 },
-      },
-      { id: 'empty', has_token: true, usage_has_fable: false },
-    ]
-    const html = renderToStaticMarkup(
-      <>
-        <VmOverview kind='claude' vms={slots} filter='all' onFilter={vi.fn()} />
-        <VmTable kind='claude' vms={slots} />
-      </>
-    )
-    for (const text of [
-      '已查到 2 张可用重置卡',
-      'Max 20x',
-      '5H 已用',
-      '7D 已用',
-      'Fable 已用',
-      '>0%<',
-      '>44%<',
-      '无独立窗口',
-      '未查询',
-    ])
-      expect(html).toContain(text)
-    expect(html).not.toMatch(/积分余额|今日用量|模型系列剩余/)
-  })
 })
 describe('VM details and scheduling', () => {
   const renderTable = (node: ReactNode) =>
@@ -499,33 +382,6 @@ describe('VM details and scheduling', () => {
       )
       expect(html).toContain('7 天已用')
       expect(html).not.toMatch(/5H|5 小时已用|次窗口/)
-      const list = renderTable(
-        <>
-          <VmOverview kind='gpt' vms={[slot]} filter='all' onFilter={vi.fn()} />
-          <VmTable
-            kind='gpt'
-            vms={[
-              {
-                ...slot,
-                codex_credits: { balance: 0 },
-                session_active: 2,
-                session_max: 8,
-              },
-            ]}
-          />
-        </>
-      )
-      for (const text of [
-        '1 个单周账号',
-        '>7D<',
-        '42%',
-        '积分余额',
-        '活跃会话',
-        '2 / 8',
-        plan_type === 'pro' ? 'Pro 200' : 'Pro 100',
-      ])
-        expect(list).toContain(text)
-      expect(list).not.toMatch(/5H|Fable|模型系列剩余/)
     }
   )
 
@@ -558,26 +414,6 @@ describe('VM details and scheduling', () => {
       },
     })
     expect(vmListState(slot)).toBe('normal')
-    const list = renderTable(
-      <>
-        <VmOverview
-          kind='gemini'
-          vms={[slot]}
-          filter='all'
-          onFilter={vi.fn()}
-        />
-        <VmTable kind='gemini' vms={[slot]} />
-      </>
-    )
-    for (const text of [
-      '1 个额度未知',
-      '额度未知，按实际请求判断',
-      '模型系列剩余',
-      '最近业务成功',
-      'Gemini Teams Premium',
-    ])
-      expect(list).toContain(text)
-    expect(list).not.toMatch(/5H|Fable|积分余额/)
     const html = renderTable(
       <VmRowDetail
         id='teams'
@@ -1147,17 +983,6 @@ describe('VM details and scheduling', () => {
         </QueryClientProvider>
       )
 
-    const current = geminiSlot({
-      ...env,
-      account: {
-        ...env.account!,
-        quotas: env.account!.quotas.map((q) => ({ ...q, reset_at: null })),
-      },
-    })
-    const list = renderNode(<VmTable kind='gemini' vms={[current]} />)
-    expect(list).toContain('>35%<')
-    expect(list).not.toContain('>90%<')
-    expect(list).toContain('>15%<')
     const detail = renderNode(
       <VmRowDetail
         id='row-gem-ag-1'

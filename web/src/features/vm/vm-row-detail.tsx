@@ -27,12 +27,7 @@ import {
   SLOT_BG,
   SLOT_LABEL,
 } from '@/lib/vm-health'
-import {
-  isCodexVm,
-  platformLabel,
-  slotCodeOf,
-  slotRawEmail,
-} from '@/lib/vm-kind'
+import { platformLabel, slotCodeOf, slotRawEmail } from '@/lib/vm-kind'
 import { claudeTier, credentialStatus, poolStatus } from '@/lib/vm-status'
 import {
   usageAccountForVm,
@@ -48,10 +43,8 @@ import { meQueryOptions } from '@/features/auth/queries'
 import { ProxyChip } from '@/features/proxies/proxy-chip'
 import { AutoStopBadge } from './auto-stop-badge'
 import { CredentialLifecycleStrip } from './credential-lifecycle-panel'
-import { GeminiProjectChip, GeminiRowDetailQuota } from './gemini-account-quota'
-import { OpenAiDegradationBadge } from './openai-degradation-badge'
+import { GeminiRowDetailQuota } from './gemini-account-quota'
 import { SchedulableSwitch, vmSchedulableProps } from './schedulable-switch'
-import { SubscriptionExpiryBadge } from './subscription-expiry-badge'
 import { riskFg } from './usage-meter'
 import {
   ClaudeQuotaObservations,
@@ -737,7 +730,6 @@ function GeminiQuickLookSummary({
           ? geminiPlanLabel(env.account) || 'Google OAuth'
           : 'API Key'}
       </span>
-      <GeminiProjectChip projectId={env.account?.project_id} />
       <span>
         今日请求{' '}
         {env.usage?.today_requests == null
@@ -898,18 +890,6 @@ export function VmRowDetail({
     >
       <div className='mb-2 flex flex-wrap items-center justify-between gap-2'>
         <RowDetailAccountStatus vm={vm} />
-        <div className='flex flex-wrap items-center gap-2 text-xs'>
-          <SubscriptionExpiryBadge vm={vm} now={now} />
-          {isCodexVm(vm) && (
-            <span>
-              可用重置卡{' '}
-              {vm.reset_credits?.available_count == null
-                ? '未查询'
-                : `${vm.reset_credits.available_count} 张`}
-            </span>
-          )}
-          {vm.openai_degradation && <OpenAiDegradationBadge vm={vm} compact />}
-        </div>
       </div>
       <QuickLookScheduling vm={vm} />
       <QuickLookSummary
