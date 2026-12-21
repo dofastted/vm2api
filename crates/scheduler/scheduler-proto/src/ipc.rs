@@ -472,6 +472,10 @@ pub struct AcquireRequest {
     /// that should preserve degraded (`Standby`) session affinity until the next fresh user turn.
     #[serde(default)]
     pub is_tool_continuation: bool,
+    /// True only when the inbound turn actually ends in a `tool_result` (excludes pure-text
+    /// turns that merely carry `previous_response_id`).
+    #[serde(default)]
+    pub has_trailing_tool_results: bool,
     /// Verified issuing slot for this response, independent of the session's text affinity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_response_node: Option<NodeKey>,
@@ -550,6 +554,7 @@ impl Default for AcquireRequest {
             exclude_nodes: Vec::new(),
             transient_tried_nodes: Vec::new(),
             is_tool_continuation: false,
+            has_trailing_tool_results: false,
             codex_response_node: None,
             keep_pin_on_model_gate: false,
             model_gated_node_keys: Vec::new(),

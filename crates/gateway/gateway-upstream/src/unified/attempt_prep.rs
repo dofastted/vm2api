@@ -73,6 +73,7 @@ pub(super) struct AcquireRequestBuildCtx<'a> {
     pub(super) anthropic_prompt_risk: Option<AnthropicPromptRisk>,
     pub(super) quota_turn: Option<&'a quota_reads::QuotaTurn>,
     pub(super) is_tool_continuation: bool,
+    pub(super) has_trailing_tool_results: bool,
     pub(super) deadline: Instant,
 }
 
@@ -1111,6 +1112,7 @@ impl FailoverRunner {
             estimated_uncached_tokens: anthropic_uncached_tokens,
             verified_quota_read: acq.quota_turn.and_then(|turn| turn.read.clone()),
             is_tool_continuation: acq.is_tool_continuation,
+            has_trailing_tool_results: acq.has_trailing_tool_results,
             codex_response_node: acq.codex_response_node.cloned(),
             // Matches `isFableModel` in `src/lib/pool/upstream-error-policy.mjs:208` (`cc_native.rs:939`):
             // never misclassify `claude-opus-*` as Max-only Fable!

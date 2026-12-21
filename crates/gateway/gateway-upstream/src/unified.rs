@@ -718,6 +718,7 @@ impl FailoverRunner {
             is_tool_continuation: has_trailing_tool_results
                 || has_previous_response_id
                 || bound_audio,
+            has_trailing_tool_results,
             deadline,
         };
         let build_acq_req = |attempt_no: u32,
