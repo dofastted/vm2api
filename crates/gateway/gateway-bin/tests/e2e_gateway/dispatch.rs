@@ -2,6 +2,7 @@
 use super::*;
 use axum::{body::Body, http::Request};
 use futures_util::StreamExt;
+use gateway_store::LogSink;
 use http_body_util::BodyExt;
 use parking_lot::Mutex;
 use serde_json::json;
@@ -26,6 +27,8 @@ struct Fields {
     lease: String,
     decide_us: u64,
     queue_ms: u64,
+    credentials_us: u64,
+    lookup_us: u64,
 }
 impl Visit for Fields {
     fn record_debug(&mut self, f: &Field, v: &dyn std::fmt::Debug) {
@@ -40,6 +43,8 @@ impl Visit for Fields {
         match f.name() {
             "decide_us" => self.decide_us = v,
             "queue_ms" => self.queue_ms = v,
+            "credentials_us" => self.credentials_us = v,
+            "lookup_us" => self.lookup_us = v,
             _ => {}
         }
     }
@@ -52,6 +57,8 @@ struct Timeline {
     eof: Option<tokio::sync::oneshot::Sender<()>>,
     decide_us: u64,
     queue_ms: u64,
+    credentials_us: u64,
+    lookup_us: u64,
 }
 #[derive(Clone, Default)]
 struct Probe(Arc<Mutex<HashMap<String, Timeline>>>);
@@ -75,7 +82,10 @@ impl Probe {
         {
             tx.send(()).expect("completion listener");
         }
-        if phase == "scheduler_end" {
+        if phase == "http" {
+            t.credentials_us = f.credentials_us;
+            t.lookup_us = f.lookup_us;
+        } else if phase == "scheduler_end" {
             assert!(!f.node.is_empty() && !f.lease.is_empty());
             t.matched = Some((f.node, f.lease));
             t.decide_us = f.decide_us;
@@ -326,6 +336,80 @@ async fn reconcile(pg: &TestPg, n: usize, engine: Option<&SchedulerEngine>) {
         }
         sleep(Duration::from_millis(20)).await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unlimited_ingress_keeps_caller_id_out_of_leases_and_logs() {
+    let Some(pg) = TestPg::open("unlimited").await else {
+        return;
+    };
+    let (finish, rx) = tokio::sync::watch::channel(false);
+    let upstream = Router::new().route(
+        "/v1/messages",
+        post(move || {
+            let stream = gated_sse_body(rx.clone());
+            async move { ([(header::CONTENT_TYPE, "text/event-stream")], stream) }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    seed_e2e_pg(
+        &pg.pool,
+        KEY,
+        &format!("http://{}", listener.local_addr().unwrap()),
+    )
+    .await;
+    let task = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let tmp = TempDir::new("unlimited");
+    let (app, mut wired, engine) = wired_app(&tmp.path, pg.url.clone(), pg.schema.clone()).await;
+    let request = || {
+        Request::post("/v1/messages")
+        .header("x-api-key", KEY)
+        .header("x-request-id", "repeat")
+        .header("x-kin-ingress-id", "untrusted")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"model":"claude-sonnet-4-6","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hello"}]}"#))
+        .unwrap()
+    };
+    let mut ids = Vec::new();
+    let mut responses = Vec::new();
+    for _ in 0..2 {
+        let resp = timeout(Duration::from_secs(6), app.clone().oneshot(request()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()["x-request-id"], "repeat");
+        let id = resp.headers()["x-kin-ingress-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(uuid::Uuid::parse_str(&id).is_ok());
+        ids.push(id);
+        responses.push(resp);
+    }
+    assert_ne!(ids[0], ids[1]);
+    assert_eq!(engine.health().active_leases, 2);
+    finish.send_replace(true);
+    for resp in responses {
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(String::from_utf8_lossy(&body).contains("message_stop"));
+    }
+    wired
+        .store
+        .logs
+        .drain(Duration::from_secs(5))
+        .await
+        .unwrap();
+    let count: i64 = pg.pool.get().await.unwrap().query_one(
+        "SELECT count(DISTINCT request_id) FROM usage_logs JOIN request_attempts USING(request_id)
+         WHERE request_id=ANY($1)", &[&ids]
+    ).await.unwrap().get(0);
+    assert_eq!(count, 2);
+    assert_eq!(engine.health().active_leases, 0);
+    wired.stop_background_jobs();
+    task.abort();
+    drop(wired);
+    pg.cleanup().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

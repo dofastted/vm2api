@@ -2,6 +2,10 @@
 
 **P0-9**　[入站协调保留版](p09-retained.md)记录 Redis RPM 校窗计数、拒绝索引检查和复测范围。
 
+**P0-8A**　[入站到 PG 预留的耗时与门禁分段](p08a-ingress-timing.md)给出双网关计时边界与复现命令。
+
+**P0-7A**　[统一 Rust 入站身份](p07a-ingress.md)覆盖普通 HTTP、Agent Sessions、图片、搜索和 WebSocket 轮次。调度策略实验单独验收。
+
 **P0-7**　[入站身份与执行链路校验](ingress-identity.md)覆盖共享执行位和请求限次路径，隔离重复客户端关联号。调度策略实验单独跟踪。
 
 **P0 进展**　[代码 #4772](https://github.com/dofastted/vm2api/pull/4772) 已同步 `dev b7564d184`，保留调度器 056、次数预留 057，代理迁移与 [#4645](https://github.com/dofastted/vm2api/pull/4645) 统一为 058。[双网关执行位授权与性能](execution.md)记录 P0-4 和 P0-5。共享模式默认关闭。[硬额度及迁移边界](p0.md)与以下首轮审计基线分开阅读。

@@ -16,6 +16,7 @@ export type LogErrorDetails = Record<string, string | number | boolean>
 
 /** 拦截网关单次裁决结构（usage_logs.intercept）。 */
 export type InterceptVerdict = {
+  foreign_session?: 'unknown_history' | 'lookup_failed'
   kind: 'pass' | 'block'
   by: string
   keyword?: string

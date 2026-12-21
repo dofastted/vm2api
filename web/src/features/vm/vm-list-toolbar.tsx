@@ -25,34 +25,13 @@ import {
 } from '@/components/ui/select'
 import { defaultPreferences, type ListPreferences } from './vm-list-columns'
 import { VmListSettings } from './vm-list-settings'
+import { VM_SORTS } from './vm-sort-options'
 import {
   VM_STATES,
   type VmKindFilter,
   type VmSortKey,
   type VmZoneFilter,
 } from './vm-table'
-
-const sorts = [
-  ['default', '默认排序', 'asc'],
-  ['status', '异常优先', 'desc'],
-  ['rate', '成功率最低', 'asc'],
-  ['requests', '今日请求', 'desc'],
-  ['today', '今日花费 · 北京时间', 'desc'],
-  ['queue', '排队', 'desc'],
-  ['inflight', '在途', 'desc'],
-  ['seats', '会话占用', 'desc'],
-  ['tokens', '7 天 Token', 'desc'],
-  ['perReq', '7 天每请求花费', 'desc'],
-  ['slot', '编号顺序', 'asc'],
-  ['name', '邮箱 / 名称', 'asc'],
-  ['expiry', '订阅到期', 'asc'],
-  ['total', '全周期总消耗', 'desc'],
-  ['cache', '缓存命中', 'desc'],
-  ['remain', '5H 剩余', 'desc'],
-  ['7d', '7D 用量', 'desc'],
-  ['fable', 'Fable 用量', 'desc'],
-  ['models', '可用模型数', 'desc'],
-] as const
 
 export function applicableSort(key: VmSortKey, kind: VmKindFilter) {
   if (key === 'models') return kind === 'gemini'
@@ -108,13 +87,13 @@ export function VmListToolbar({
     observer.observe(bar)
     return () => observer.disconnect()
   }, [])
-  const options = sorts
-    .filter(([key]) => applicableSort(key, kind))
-    .map(([key, label, direction]) => ({
+  const options = VM_SORTS.filter(([key]) => applicableSort(key, kind)).map(
+    ([key, label, direction]) => ({
       key,
       label: key === 'seats' && kind === 'gemini' ? '并发占用' : label,
       direction,
-    }))
+    })
+  )
   useEffect(() => {
     function search(event: KeyboardEvent) {
       if (

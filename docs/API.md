@@ -514,6 +514,29 @@ Claude Code Usage Policy `API Error`（含内核报成 400 的）不换号、不
 
 客户端断开不计 SLA、不处罚账号。
 
+### Claude 订阅账号的外来会话检查
+
+管理面板 `/console#/settings/pool` →「辅助设置」→「拒绝外来会话」。应用到草稿并保存后生效。建议升级后先观察，再根据请求日志中的「风控与审核裁决」决定是否强制执行。升级时不从旧日志或调度粘性记录推断可信会话，已有会话可能需要新建。
+
+`PUT /api/panel/routing` 示例
+
+```json
+{"pool":{"reject_foreign_session":"observe","foreign_session_retention_days":30}}
+```
+
+| 模式 | 遇到没有本地可信记录的历史会话 |
+|---|---|
+| `off`（默认） | 不检查，也不登记 |
+| `observe` | 放行并标记 `intercept.foreign_session=unknown_history`，本次成功也不登记 |
+| `enforce` | 在投递给 Claude VM 前返回 400 `foreign_session_rejected`，提示使用 `/clear` 或新建会话 |
+
+分组池粘性设置及 `PATCH /api/panel/pools/:id` 的 `reject_foreign_session` 可覆盖全局模式，传 `null` 恢复继承。回落到不同池时，入口池与实际池取较严格的模式。仅检查统一推理路径中实际发给 Claude 订阅 VM 的请求，含兼容协议。API 端点、其他平台和管理员钉选诊断不参与。本功能不限制已登记会话换号，也不改变出站 UUID 重建。
+
+- 出现助手回复、工具调用或结果、思考块、已识别的压缩续聊标记、`previous_response_id` 等即视为携带历史。普通用户文本中的引用无法可靠判断来源。
+- 同一平台用户可跨密钥续聊，无用户归属时按密钥隔离。授权检查照常执行。优先识别入站会话 ID，缺少时使用首轮用户内容、系统提示及工具定义派生摘要。相同开场可能匹配，提示或工具变化可能造成未命中。已验证的 Claude Code 子代理可沿用同一用户已登记的父会话。
+- 观察和强制模式只在无历史的正常首轮成功后登记。流式响应以首个有效业务帧为准。失败请求、辅助调用和本地探测不建立信任。命中后成功续聊会刷新时间。查询失败时观察模式记录 `lookup_failed`，强制模式返回 503 `session_verification_unavailable`。成功后写入失败会记录服务端警告，下一轮可能被拒绝。
+- PostgreSQL 迁移 060 新增 `claude_session_trust`，仅存作用域内的会话摘要与最后成功时间。全局 `foreign_session_retention_days` 支持 7、30、90、180 或 0（默认永久）。查询时判断是否过期，成功写入时分批清理过期记录。关闭功能不会清空已登记记录。
+
 ### 新号隔离窗口
 
 `PUT /api/panel/routing` 可设置 `routing.pool.fresh_account_isolation_ms`（默认 `0` 关闭）。开启后，账号入池 N 毫秒内不承接**已绑定其他 VM 的续入会话**：把另一个账号的完整对话历史重放到一个全新账号，是供应商侧的强风控信号（同一段转写近期出现在不同账号上=换号关联）。这类请求继续等待老号或按常规回落。

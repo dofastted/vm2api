@@ -20,44 +20,153 @@ function checkAlignment(rows) {
   }
 }
 function stats(rows, field) {
-  const values = rows.map(r => r[field]).filter(Number.isFinite).sort((a, b) => a - b)
+  const values = rows
+    .map((r) => r[field])
+    .filter(Number.isFinite)
+    .sort((a, b) => a - b)
   if (!values.length) return ''
-  return [0.5, 0.95, 0.99].map(p => (values[Math.ceil(p * values.length) - 1] / 1000).toFixed(3)).join('/')
+  return [0.5, 0.95, 0.99].map((p) => (values[Math.ceil(p * values.length) - 1] / 1000).toFixed(3)).join('/')
 }
+const ingressParts = [
+  'credential_lookup',
+  'credential_checks',
+  'router_other',
+  'pre_read',
+  'read_body',
+  'decode',
+  'platform',
+  'auth',
+  'key_checks',
+  'rpm',
+  'deadline',
+  'concurrency',
+  'bridge',
+  'context',
+]
+const beforePg = ['to_unified', 'parse', 'gates', 'policy', 'redis_hint']
+const pgParts = ['pg_pool', 'pg_setup', 'pg_lock', 'pg_insert', 'pg_commit']
+const gateParts = ['gate_setup', 'gate_policy', 'gate_identity', 'gate_refusal', 'gate_hard', 'gate_review']
+const stages = ['pre_pg', ...ingressParts, ...beforePg, ...gateParts, ...pgParts, 'before_match']
+const sseStages = stages.filter((k) => !pathParts.includes(k))
+const timingColumns = [
+  ...sseStages.map((k) => 'sse_' + k),
+  ...stages.map((k) => 'pre_pg_tail_' + k),
+  ...stages.map((k) => 'handoff_tail_' + k),
+]
+
+function checkSpan(row, field, parts) {
+  const total = parts.reduce((n, k) => n + row[k], 0)
+  assert.ok(total <= row[field] && row[field] - total < parts.length, 'invalid timeline for ' + field)
+}
+
+function ingress(rows) {
+  // Older and single-gateway samples do not have these markers.
+  if (rows.every((r) => r.pre_pg == null)) return Array(timingColumns.length).fill('')
+  for (const row of rows) {
+    checkSpan(row, 'to_unified', ingressParts)
+    checkSpan(row, 'pre_pg', beforePg)
+    checkSpan(row, 'pg', pgParts)
+    if (row.gate_setup != null) checkSpan(row, 'gates', gateParts)
+    assert.ok(row.pre_pg + row.pg + row.before_match + row.sched <= row.handoff)
+  }
+  const sse = rows.filter((r) => r.stream)
+  const tail = (field) => {
+    const slow = [...sse].sort((a, b) => b[field] - a[field]).slice(0, Math.ceil(sse.length * 0.05))
+    return stages.map((k) =>
+      slow.length && slow.every((r) => Number.isFinite(r[k]))
+        ? (slow.reduce((n, r) => n + r[k], 0) / slow.length / 1000).toFixed(3)
+        : '',
+    )
+  }
+  return [...sseStages.map((k) => stats(sse, k)), ...tail('pre_pg'), ...tail('handoff')]
+}
+
 function report(label, runs) {
-  const rows = runs.flatMap(r => r.rows)
+  const rows = runs.flatMap((r) => r.rows)
   const span = runs.reduce((sum, run) => {
-    const first = Math.min(...run.rows.map(r => r.ingress))
-    return sum + Math.max(...run.rows.map(r => r.ingress + r.wire)) - first
+    const first = Math.min(...run.rows.map((r) => r.ingress))
+    return sum + Math.max(...run.rows.map((r) => r.ingress + r.wire)) - first
   }, 0)
-  const stream = rows.filter(r => r.stream)
-  const other = rows.filter(r => !r.stream)
-  console.log([label, rows.length, (1e6 * rows.length / span).toFixed(1),
-    ...fields.map(f => stats(rows, f)),
-    stats(stream, 'wire'), stats(other, 'wire'), stats(stream, 'token'), stats(stream, 'end'), stats(other, 'end'),
-    runs[0].pids ? '' : Math.max(...rows.map(r => r.backlog ?? 0)), stats(runs, 'drain'),
-    stats(stream, 'handoff'), stats(other, 'handoff'),
-    stats(rows.map(r => ({ work: r.sched - r.queue })), 'work'),
-    ...['holds', 0, 1, 2].map(key => runs[0].pids
-      ? Math.max(...runs.map(r => key === 'holds' ? r.holds : r.missing[key])) : ''),
-    ...pathParts.map(k => stats(stream, k)),
-  ].join(','))
+  const stream = rows.filter((r) => r.stream)
+  const other = rows.filter((r) => !r.stream)
+  console.log(
+    [
+      label,
+      rows.length,
+      ((1e6 * rows.length) / span).toFixed(1),
+      ...fields.map((f) => stats(rows, f)),
+      stats(stream, 'wire'),
+      stats(other, 'wire'),
+      stats(stream, 'token'),
+      stats(stream, 'end'),
+      stats(other, 'end'),
+      runs[0].pids ? '' : Math.max(...rows.map((r) => r.backlog ?? 0)),
+      stats(runs, 'drain'),
+      stats(stream, 'handoff'),
+      stats(other, 'handoff'),
+      stats(
+        rows.map((r) => ({ work: r.sched - r.queue })),
+        'work',
+      ),
+      ...['holds', 0, 1, 2].map((key) =>
+        runs[0].pids ? Math.max(...runs.map((r) => (key === 'holds' ? r.holds : r.missing[key]))) : '',
+      ),
+      ...pathParts.map((k) => stats(stream, k)),
+      ...ingress(rows),
+    ].join(','),
+  )
 }
-const fields = ['handoff', 'wire', 'pg', 'sched', 'decide', 'queue', 'receipt', 'wait', 'match', 'release', 'projection', 'offer_delay', 'offered_wire', 'upstream_eof']
-console.log(['run', 'n', 'dispatch_rps', ...fields, 'wire_sse', 'wire_json', 'text_sse', 'end_sse', 'end_json', 'peak_events', 'drain',
-  'handoff_sse', 'handoff_json', 'sched_minus_queue', 'tail_holds', 'tail_bills_missing', 'tail_usage_missing', 'tail_attempts_missing',
-  ...pathParts.map(k => 'sse_' + k)].join(','))
+const fields = [
+  'handoff',
+  'wire',
+  'pg',
+  'sched',
+  'decide',
+  'queue',
+  'receipt',
+  'wait',
+  'match',
+  'release',
+  'projection',
+  'offer_delay',
+  'offered_wire',
+  'upstream_eof',
+]
+console.log(
+  [
+    'run',
+    'n',
+    'dispatch_rps',
+    ...fields,
+    'wire_sse',
+    'wire_json',
+    'text_sse',
+    'end_sse',
+    'end_json',
+    'peak_events',
+    'drain',
+    'handoff_sse',
+    'handoff_json',
+    'sched_minus_queue',
+    'tail_holds',
+    'tail_bills_missing',
+    'tail_usage_missing',
+    'tail_attempts_missing',
+    ...pathParts.map((k) => 'sse_' + k),
+    ...timingColumns,
+  ].join(','),
+)
 for (const path of process.argv.slice(2)) {
   const text = fs.readFileSync(path, 'utf8')
   assert.match(text, /test result: ok\. 1 passed/)
-  const line = text.split('\n').find(l => l.startsWith('DISPATCH '))
+  const line = text.split('\n').find((l) => l.startsWith('DISPATCH '))
   const run = JSON.parse(line.slice('DISPATCH '.length))
   if (run.pids) {
     if (run.rows.some(r => r.ingress_id != null)) checkAlignment(run.rows)
     assert.equal(new Set(run.pids).size, 2)
-    assert.equal(new Set(run.rows.map(r => r.id)).size, 84)
+    assert.equal(new Set(run.rows.map((r) => r.id)).size, 84)
     assert.equal(run.rows.length, 84)
-    assert.equal(run.rows.filter(r => r.stream).length, 67)
+    assert.equal(run.rows.filter((r) => r.stream).length, 67)
     assert.equal(Number(run.billing.key.requests), 114)
   }
   const check = reconcileApiKeyBilling([run.billing.key], [run.billing.usage])

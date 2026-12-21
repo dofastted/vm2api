@@ -21,11 +21,12 @@ import {
 } from '@/features/settings/google-ai-plan-section'
 import { patchGeminiConfig } from '@/features/settings/queries'
 import { GeminiDetail } from '@/features/vm/gemini-detail-page'
+import { geminiSlot } from '@/features/vm/gemini-slot'
 import {
   reauthorizeGeminiWithRt,
   useGeminiWrites,
 } from '@/features/vm/use-gemini-writes'
-import { EnvironmentData } from './gemini-account-panels'
+import { EnvironmentData, GeminiBasicPrefs } from './gemini-account-panels'
 import {
   GeminiEnvironments,
   GeminiLogin,
@@ -91,6 +92,8 @@ const geminiHarness = vi.hoisted(() => ({
     disabled?: boolean
   }>,
   inputs: [] as Array<{
+    id?: string
+    disabled?: boolean
     ariaLabel?: string
     value?: unknown
     onChange?: (e: { target: { value: string } }) => void
@@ -227,6 +230,8 @@ vi.mock('@/components/ui/input', async (importOriginal) => {
     ...actual,
     Input: (props: React.ComponentProps<typeof actual.Input>) => {
       geminiHarness.inputs.push({
+        id: props.id,
+        disabled: props.disabled,
         ariaLabel: props['aria-label'],
         value: props.value,
         onChange: props.onChange as unknown as (e: {
@@ -2263,6 +2268,61 @@ test('Gemini telemetry & fingerprint API helpers match frozen backend routes and
   } finally {
     fetchSpy.mockRestore()
     vi.unstubAllGlobals()
+  }
+})
+
+test('OAuth concurrency can be raised from 1 and restored through account preferences', () => {
+  const client = new QueryClient()
+  const environment = {
+    id: 'gemini-sim',
+    name: 'Gemini',
+    auth_method: 'oauth',
+    max_concurrency: 1,
+  } as GeminiEnvironment
+  const api = vi.spyOn(apiModule, 'api').mockResolvedValue(environment)
+  geminiHarness.renderDialogs = true
+  geminiHarness.hooks = { values: [], cursor: 0 }
+  onTestFinished(() => {
+    geminiHarness.hooks = null
+    geminiHarness.renderDialogs = false
+    api.mockRestore()
+    client.clear()
+  })
+  const render = () => {
+    geminiHarness.hooks!.cursor = 0
+    geminiHarness.inputs.length = 0
+    geminiHarness.buttonClicks.length = 0
+    renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <GeminiBasicPrefs
+          environment={environment}
+          busy={false}
+          onDirtyChange={vi.fn()}
+          onSaved={vi.fn()}
+        />
+      </QueryClientProvider>
+    )
+    return geminiHarness.inputs.find(
+      (input) => input.id === 'gemini-pref-conc-gemini-sim'
+    )!
+  }
+  for (const limit of [4, 1]) {
+    geminiHarness.hooks.values = []
+    expect(geminiSlot(environment).seats_max).toBe(environment.max_concurrency)
+    const input = render()
+    expect(input.disabled).toBe(false)
+    expect(input.value).toBe(String(environment.max_concurrency))
+    input.onChange!({ target: { value: String(limit) } })
+    expect(render().value).toBe(String(limit))
+    geminiHarness.buttonClicks.find((b) => b.label === '保存配置')!.onClick!()
+    expect(api).toHaveBeenLastCalledWith(
+      '/api/panel/gemini/environments/gemini-sim/prefs',
+      expect.objectContaining({
+        method: 'PATCH',
+        body: expect.stringContaining(`"max_concurrency":${limit}`),
+      })
+    )
+    environment.max_concurrency = limit
   }
 })
 

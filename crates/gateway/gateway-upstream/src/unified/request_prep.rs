@@ -28,6 +28,7 @@ pub(super) struct UnifiedSchedulerIdentityResolution {
     pub(super) parent_session_id: Option<CompactString>,
     pub(super) is_ephemeral_probe: bool,
     pub(super) has_stable_session: bool,
+    pub(super) is_auxiliary_or_side_call: bool,
 }
 
 pub(super) fn resolve_unified_scheduler_identity(
@@ -180,6 +181,7 @@ pub(super) fn resolve_unified_scheduler_identity(
         parent_session_id,
         is_ephemeral_probe,
         has_stable_session,
+        is_auxiliary_or_side_call,
     }
 }
 

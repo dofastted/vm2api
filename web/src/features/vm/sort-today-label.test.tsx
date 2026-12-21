@@ -385,6 +385,111 @@ describe('VM today sort wording and query convergence', () => {
     )
   })
 
+  // 离开列表页再回来（槽位详情的「虚拟机列表」、浏览器后退），视图接着上次离开时的样子：
+  // 搜索词、状态、厂牌页签、供应商、页码、排序都从 sessionStorage 里存下的那份恢复。
+  describe('VM list view restore', () => {
+    const pad = (n: number) => String(n).padStart(2, '0')
+    const ids = (from: number, to: number) =>
+      Array.from({ length: to - from + 1 }, (_, i) => `vm-${pad(from + i)}`)
+    // 50 台：vm-01..25 是 GPT，vm-26..50 是 Claude；vm-03 不可用（默认排序沉底）；
+    // vm-10、vm-27 挂了号商 vendor-b。
+    const items = Array.from({ length: 50 }, (_, i) => ({
+      id: `vm-${pad(i + 1)}`,
+      name: `slot-${pad(i + 1)}`,
+      platform: i < 25 ? 'openai' : 'anthropic',
+      availability_state: i === 2 ? 'unavailable' : ('available' as const),
+      ...([9, 26].includes(i) ? { supplier_id: 'vendor-b' } : {}),
+    }))
+    const blank = {
+      q: '',
+      filter: 'all',
+      kind: 'all',
+      supplierFilter: 'all',
+      page: 1,
+      sort: 'default',
+      dir: 'asc',
+    }
+    function renderSaved(saved: Record<string, unknown> | null) {
+      const store = new Map<string, string>()
+      if (saved) {
+        store.set('kin.vm.list-view-state:alice', JSON.stringify(saved))
+      }
+      vi.stubGlobal('window', {
+        sessionStorage: { getItem: (k: string) => store.get(k) ?? null },
+      })
+      vi.stubGlobal('localStorage', {
+        getItem: (k: string) => (k === 'kin_console_user' ? 'alice' : null),
+      })
+      detailHarness.inputs.length = 0
+      const client = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      })
+      client.setQueryData(['panel', 'me'], { role: 'admin' })
+      client.setQueryData(['panel', 'vms'], { items })
+      const html = renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <VmListPage />
+        </QueryClientProvider>
+      )
+      return {
+        html,
+        rows: [...html.matchAll(/展开 (vm-\d+) 明细/g)].map((m) => m[1]),
+        search: detailHarness.inputs.find(
+          (input) => input.ariaLabel === '搜索槽位'
+        )?.value,
+      }
+    }
+    afterEach(() => vi.unstubAllGlobals())
+
+    it('starts from a blank view when nothing was saved', () => {
+      const view = renderSaved(null)
+      expect(view.search).toBe('')
+      expect(view.rows).toHaveLength(20)
+      expect(view.rows[0]).toBe('vm-01')
+      expect(view.rows).not.toContain('vm-03')
+    })
+
+    it('restores the view the user left with', () => {
+      const savedWith = (patch: Record<string, unknown>) => ({
+        ...blank,
+        ...patch,
+      })
+      const search = renderSaved(savedWith({ q: 'vm-4' }))
+      expect(search.search).toBe('vm-4')
+      expect(search.rows).toEqual(ids(40, 49))
+      expect(renderSaved(savedWith({ filter: 'unavailable' })).rows).toEqual([
+        'vm-03',
+      ])
+      expect(renderSaved(savedWith({ kind: 'gpt' })).rows).toEqual([
+        'vm-01',
+        'vm-02',
+        ...ids(4, 21),
+      ])
+      expect(
+        renderSaved(savedWith({ supplierFilter: 'vendor-b' })).rows
+      ).toEqual(['vm-10', 'vm-27'])
+      // 第 3 页：默认排序各厂牌独立编号、GPT 排在 Claude 前面，不可用的沉在最底下
+      const third = renderSaved(savedWith({ page: 3 }))
+      expect(third.rows).toEqual([...ids(42, 50), 'vm-03'])
+      expect(third.html).toContain('共 50 个 · 3 / 3')
+      // 「编号顺序」先比厂牌再比各家自己的编号，降序就是 GPT 从 vm-25 往回排
+      const newest = renderSaved(savedWith({ sort: 'slot', dir: 'desc' }))
+      expect(newest.rows.slice(0, 3)).toEqual(['vm-25', 'vm-24', 'vm-23'])
+      expect(newest.html).toContain('降序')
+    })
+
+    it('keeps the page usable when what was saved is no longer valid', () => {
+      const view = renderSaved({
+        q: 'vm-4',
+        filter: 'gone-with-an-update',
+        page: -1,
+        sort: 'no-such-sort',
+      })
+      expect(view.rows).toEqual(ids(40, 49))
+      expect(view.html).not.toContain('降序')
+    })
+  })
+
   it('uses non-polling vms list instead of dashboard polling on VmDetailPage for admin', () => {
     const client = new QueryClient({
       defaultOptions: { queries: { retry: false } },
@@ -1705,6 +1810,80 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
         String((createCall?.[1] as { body?: string })?.body || '{}')
       )
       expect(body.proxy_id).toBeUndefined()
+    } finally {
+      h.unmount()
+    }
+  })
+
+  it('offers the new slot from the created toast without navigating on its own', async () => {
+    const h = await setupStatefulQueryHarness()
+    h.client.setQueryData(['panel', 'me'], { role: 'admin' })
+    h.client.setQueryData(['panel', 'vms', 'create-options'], {
+      vm: { default_runtime: 'docker' },
+      kvm: { available: false },
+    })
+    const { useCreateVmDraft } = await import('./create-vm-form')
+    let latestDraft: ReturnType<typeof useCreateVmDraft> = null!
+    function DraftProbe() {
+      latestDraft = useCreateVmDraft({})
+      return null
+    }
+    /** 提交一次，返回「已创建」提示上的按钮。 */
+    const createdToastAction = async () => {
+      h.toastMock.success.mockClear()
+      detailHarness.navigateSpy.mockClear()
+      latestDraft.create.mutate()
+      await vi.waitFor(() =>
+        expect(h.toastMock.success).toHaveBeenCalledTimes(1)
+      )
+      // 提示出现时还停在原页：去不去详情由用户点
+      expect(detailHarness.navigateSpy).not.toHaveBeenCalled()
+      return h.toastMock.success.mock.calls[0][1]?.action
+    }
+
+    try {
+      h.apiMock.mockResolvedValue({ id: 'vm-new' })
+      h.render(DraftProbe, {})
+      expect(h.toastMock.success.mock.calls).toHaveLength(0)
+      const action = await createdToastAction()
+      expect(h.toastMock.success.mock.calls[0][0]).toBe('已创建 vm-new')
+      action!.onClick()
+      expect(detailHarness.navigateSpy).toHaveBeenLastCalledWith({
+        to: '/vm/$id',
+        params: { id: 'vm-new' },
+      })
+    } finally {
+      h.unmount()
+    }
+  })
+
+  it('keeps the shortcut on the created-but-failed-to-start warning', async () => {
+    const h = await setupStatefulQueryHarness()
+    h.client.setQueryData(['panel', 'me'], { role: 'admin' })
+    h.client.setQueryData(['panel', 'vms', 'create-options'], {
+      vm: { default_runtime: 'docker' },
+      kvm: { available: false },
+    })
+    h.apiMock.mockResolvedValue({ id: 'vm-new', start_error: '开机超时' })
+    const { useCreateVmDraft } = await import('./create-vm-form')
+    let latestDraft: ReturnType<typeof useCreateVmDraft> = null!
+    function DraftProbe() {
+      latestDraft = useCreateVmDraft({})
+      return null
+    }
+    try {
+      h.render(DraftProbe, {})
+      latestDraft.create.mutate()
+      await vi.waitFor(() => expect(h.toastMock.warning).toHaveBeenCalled())
+      // 槽已经建出来了，开机失败也要能点过去看
+      const [message, options] = h.toastMock.warning.mock.calls[0]
+      expect(message).toBe('已创建 vm-new，开机失败：开机超时')
+      expect(h.toastMock.success).not.toHaveBeenCalled()
+      options.action.onClick()
+      expect(detailHarness.navigateSpy).toHaveBeenLastCalledWith({
+        to: '/vm/$id',
+        params: { id: 'vm-new' },
+      })
     } finally {
       h.unmount()
     }
@@ -4056,5 +4235,65 @@ describe('unified VM detail skeleton and quick look', () => {
     expect(html).toContain('今日请求')
     expect(html).toContain('42')
     expect(html).toContain('打开完整详情 →')
+  })
+})
+
+// 放在文件最后：这条用例用的有状态夹具会替换 react / react-query 的模块替身，
+// 之后再用「裸的」动态 import 取模块的用例会拿到过期替身。
+describe('VM list view restore with effects', () => {
+  afterEach(() => vi.unstubAllGlobals())
+
+  it('drops a saved supplier filter once that supplier has no slots left', async () => {
+    // 「退回全部」写在副作用里，静态渲染不跑副作用：这里用能跑副作用的夹具渲染两轮
+    const items = Array.from({ length: 50 }, (_, i) => ({
+      id: `vm-${String(i + 1).padStart(2, '0')}`,
+      name: `slot-${i + 1}`,
+      platform: 'openai',
+    }))
+    const h = await setupStatefulQueryHarness()
+    h.client.setQueryData(['panel', 'me'], { role: 'admin' })
+    h.client.setQueryData(['panel', 'vms'], { items })
+    vi.stubGlobal('window', {
+      scrollY: 0,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      sessionStorage: {
+        getItem: (k: string) =>
+          k.endsWith(':alice')
+            ? JSON.stringify({
+                q: '',
+                filter: 'all',
+                kind: 'all',
+                supplierFilter: 'gone-supplier',
+                page: 1,
+                sort: 'default',
+                dir: 'asc',
+              })
+            : null,
+      },
+    })
+    vi.stubGlobal('localStorage', {
+      getItem: (k: string) => (k === 'kin_console_user' ? 'alice' : null),
+    })
+    const { VmListPage } = await import('./list-page')
+    const { VmTable } = await import('./vm-list-table')
+    const rowsOf = (node: unknown): unknown[] => {
+      if (Array.isArray(node)) return node.flatMap(rowsOf)
+      if (!node || typeof node !== 'object' || !('type' in node)) return []
+      const el = node as {
+        type: unknown
+        props: { vms?: unknown[]; children?: unknown }
+      }
+      if (el.type === VmTable) return el.props.vms ?? []
+      return rowsOf(el.props.children)
+    }
+    try {
+      // 第一轮照存下来的号商筛，列表是空的；副作用发现这个号商已经没有槽，退回「全部」
+      expect(rowsOf(h.render(VmListPage, {}))).toHaveLength(0)
+      // 表格组件拿到的是整份筛选结果（分页在它内部做）：50 台都在
+      expect(rowsOf(h.render(VmListPage, {}))).toHaveLength(items.length)
+    } finally {
+      h.unmount()
+    }
   })
 })

@@ -349,8 +349,12 @@ export function GeminiBasicPrefs({
     level?: number | null
   }>({})
   const name = draft.name ?? environment.name ?? ''
-  const concurrency =
-    draft.concurrency ?? String(environment.max_concurrency ?? '')
+  const effectiveConcurrency = environment.effective_max_concurrency
+  const savedConcurrency = String(
+    environment.max_concurrency ?? effectiveConcurrency ?? ''
+  )
+  const concurrency = draft.concurrency ?? savedConcurrency
+  const concurrencyChanged = concurrency !== savedConcurrency
   const weight = draft.weight ?? String(environment.weight ?? '')
   const manualLevel =
     draft.level !== undefined
@@ -361,11 +365,9 @@ export function GeminiBasicPrefs({
   const levelMode = manualLevel == null ? 'auto' : 'manual'
   const level = manualLevel ?? 5
 
-  const isApiKeyEnv = environment.auth_method === 'api_key'
   const dirty =
     name !== (environment.name ?? '') ||
-    (isApiKeyEnv &&
-      concurrency !== String(environment.max_concurrency ?? '')) ||
+    concurrencyChanged ||
     weight !== String(environment.weight ?? '') ||
     manualLevel !==
       (environment.schedule_level_mode === 'manual'
@@ -379,14 +381,12 @@ export function GeminiBasicPrefs({
         name: name.trim(),
         schedule_level: levelMode === 'manual' ? level : null,
       }
-      if (isApiKeyEnv && concurrency.trim() !== '') {
+      if (concurrencyChanged) {
         const parsed = Number(concurrency.trim())
         if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > 64) {
           throw new Error('同时请求数上限必须为 1 到 64 的整数')
         }
-        if (parsed !== environment.max_concurrency) {
-          payload.max_concurrency = parsed
-        }
+        payload.max_concurrency = parsed
       }
       if (weight.trim() === '') {
         if (environment.weight != null && environment.weight !== 10) {
@@ -442,9 +442,7 @@ export function GeminiBasicPrefs({
         </div>
         <div className='space-y-1.5'>
           <Label htmlFor={`gemini-pref-conc-${environment.id}`}>
-            {isApiKeyEnv
-              ? '同时请求数上限（1–64）'
-              : '同时请求数上限（OAuth 固定）'}
+            同时请求数上限（1–64）
           </Label>
           <Input
             id={`gemini-pref-conc-${environment.id}`}
@@ -452,16 +450,17 @@ export function GeminiBasicPrefs({
             min={1}
             max={64}
             step={1}
-            placeholder={isApiKeyEnv ? '默认（宿主配置）' : '1'}
-            value={isApiKeyEnv ? concurrency : '1'}
-            disabled={!isApiKeyEnv || busy || save.isPending}
+            placeholder={savedConcurrency ? '请输入 1–64' : '使用池默认值'}
+            value={concurrency}
+            disabled={busy || save.isPending}
             onChange={(e) =>
               setDraft({ ...draft, concurrency: e.target.value })
             }
           />
-          {!isApiKeyEnv ? (
+          {effectiveConcurrency != null &&
+          effectiveConcurrency !== environment.max_concurrency ? (
             <p className='text-[11px] text-muted-foreground'>
-              OAuth / Antigravity 单账号固定 1 在途隔离；多并发仅 API Key 生效
+              当前生效上限：{effectiveConcurrency}
             </p>
           ) : null}
         </div>

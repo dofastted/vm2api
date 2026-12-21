@@ -2933,6 +2933,7 @@ impl UnifiedPreDispatchGate {
         intercept_out: &mut Option<String>,
         out_concurrency_guard: &mut Option<PreflightConcurrencyGuard>,
     ) -> Result<PreDispatchDecision, RiskError> {
+        tracing::debug!(target: "gateway_dispatch::risk_start", request_id = %input.request_id);
         let refusal_guard_message = match input.protocol.as_str() {
             _ if is_openai_platform_model(&input.model) => OPENAI_REFUSAL_GUARD_MESSAGE,
             "anthropic" | "anthropic.messages" => REFUSAL_GUARD_MESSAGE,
@@ -3020,6 +3021,7 @@ impl UnifiedPreDispatchGate {
             }
         }
 
+        tracing::debug!(target: "gateway_dispatch::risk_identity", request_id = %input.request_id);
         let has_identity = principal.session_id.is_some()
             || principal.device_id.is_some()
             || principal.api_key_id.is_some();
@@ -3138,6 +3140,7 @@ impl UnifiedPreDispatchGate {
             }
         }
 
+        tracing::debug!(target: "gateway_dispatch::risk_refusal", request_id = %input.request_id);
         // Tier 1.2: Vm2RiskEngine RiskIndex cooldowns & stored refusal guards (exact + MinHash)
         if let Some(ref vm2) = self.vm2_engine {
             if !panel_diagnostics {
@@ -3258,6 +3261,7 @@ impl UnifiedPreDispatchGate {
             }
         }
 
+        tracing::debug!(target: "gateway_dispatch::risk_hard", request_id = %input.request_id);
         // =========================================================================
         // Tier 2: 6 Preflight Hard Rules gated by `risk_audit_policy.hard_rules_enabled`
         // =========================================================================
@@ -3480,6 +3484,7 @@ impl UnifiedPreDispatchGate {
             }
         }
 
+        tracing::debug!(target: "gateway_dispatch::risk_review", request_id = %input.request_id);
         // =========================================================================
         // Tier 3: JEV Routing (fused `vm2-gate` or standalone `JevClassifier`)
         // =========================================================================

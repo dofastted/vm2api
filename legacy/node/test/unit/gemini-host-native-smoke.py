@@ -457,6 +457,24 @@ assert (
     )
     == "TOS_VIOLATION"
 )
+# An explicit ban code next to the client-terms signal still bans, whatever its position.
+_terms_msg = "Terms of service are not supported by this client"
+for _ban, _expected in (("TOS_VIOLATION", "gemini_account_ineligible"), ("ACCOUNT_SUSPENDED", "gemini_account_suspended")):
+    for _error in (
+        {"details": [{"reason": "GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT"}, {"reason": _ban}]},
+        {"details": [{"reason": _ban}, {"reason": "GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT"}]},
+        {"reason": _ban, "details": [{"reason": "GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT"}]},
+    ):
+        _mixed = native._map_worker_error(403, {"error": {"code": 403, "message": _terms_msg, **_error}})
+        assert (_mixed.code, _mixed.upstream_reason) == (_expected, _ban), (_error, _mixed.code, _mixed.upstream_reason)
+_terms_only = native._map_worker_error(
+    403,
+    {"error": {"code": 403, "message": _terms_msg, "details": [{"reason": "GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT"}]}},
+)
+assert (_terms_only.code, _terms_only.upstream_reason) == (
+    "gemini_client_unsupported",
+    "GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT",
+)
 # Regression: 403 ToS violation carrying a Google appeal URL (forms.gle) must NOT be misclassified
 # as validation_required, and must preserve both the real error text and safe appeal URL.
 tos_with_appeal = native._map_worker_error(

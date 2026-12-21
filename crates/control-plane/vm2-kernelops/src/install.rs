@@ -24,7 +24,7 @@
 
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -358,19 +358,29 @@ struct Active {
     token: u64,
 }
 
-/// One kernel-cache reservation (`reserveKernelInstallCache`): released at most once, and only
-/// while it is still the cache's current reservation.
+/// One kernel-cache reservation (`reserveKernelInstallCache`): multiple concurrent installs of
+/// the same kernel share the cache while blocking `pull` from overwriting it until every holder
+/// has released.
 pub struct CacheReservation {
-    caches: Arc<Mutex<HashMap<PathBuf, u64>>>,
+    caches: Arc<Mutex<HashMap<PathBuf, HashSet<u64>>>>,
     key: PathBuf,
     token: u64,
 }
 
 impl CacheReservation {
     pub fn release(self) {
+        drop(self);
+    }
+}
+
+impl Drop for CacheReservation {
+    fn drop(&mut self) {
         let mut m = self.caches.lock();
-        if m.get(&self.key) == Some(&self.token) {
-            m.remove(&self.key);
+        if let Some(holders) = m.get_mut(&self.key) {
+            holders.remove(&self.token);
+            if holders.is_empty() {
+                m.remove(&self.key);
+            }
         }
     }
 }
@@ -380,7 +390,7 @@ impl CacheReservation {
 #[derive(Default)]
 pub struct InstallRegistry {
     active: Mutex<HashMap<String, Arc<Active>>>,
-    caches: Arc<Mutex<HashMap<PathBuf, u64>>>,
+    caches: Arc<Mutex<HashMap<PathBuf, HashSet<u64>>>>,
     safety: Mutex<HashMap<String, String>>,
     next: std::sync::atomic::AtomicU64,
 }
@@ -394,24 +404,22 @@ impl InstallRegistry {
         self.next.fetch_add(1, Ordering::SeqCst) + 1
     }
 
-    /// `reserveKernelInstallCache(projectRoot, kernel)` → `None` when another install holds it.
-    pub fn reserve_cache(
-        &self,
-        project_root: &std::path::Path,
-        kernel: &str,
-    ) -> Option<CacheReservation> {
+    /// `reserveKernelInstallCache(projectRoot, kernel)`: registers a shared install holder on
+    /// this kernel's cache directory so concurrent slot installs can read the cached package
+    /// in parallel while `cache_installing` blocks `pull` until the last holder releases.
+    pub fn reserve_cache(&self, project_root: &std::path::Path, kernel: &str) -> CacheReservation {
         let key = cache_base(project_root, kernel);
-        let mut m = self.caches.lock();
-        if m.contains_key(&key) {
-            return None;
-        }
         let token = self.token();
-        m.insert(key.clone(), token);
-        Some(CacheReservation {
+        self.caches
+            .lock()
+            .entry(key.clone())
+            .or_default()
+            .insert(token);
+        CacheReservation {
             caches: self.caches.clone(),
             key,
             token,
-        })
+        }
     }
 
     /// `ensureKernelCacheNotInstalling(base)` (the pull checks it).
@@ -1009,20 +1017,8 @@ impl Installer {
                 s(&vm, "status") == Some("stopped")
             };
         if has_tag {
-            match self.registry.reserve_cache(&self.project_root, &kernel) {
-                None => {
-                    run.interrupted = resume_id.is_some();
-                    return Ok(failure(
-                        &target,
-                        "kernel_pull_busy",
-                        "正在重装同类内核，请稍后重试或强制取消进行中的安装",
-                        false,
-                    ));
-                }
-                Some(r) => {
-                    *active.release_cache.lock() = Some(r);
-                }
-            }
+            let r = self.registry.reserve_cache(&self.project_root, &kernel);
+            *active.release_cache.lock() = Some(r);
         }
         let desired = desired_vm(&vm, &kernel);
         let desired_for_admission = desired.clone();
@@ -1841,4 +1837,35 @@ fn begin_journal_node(
 ) {
     migrate_schedule_record(record);
     vm2_slot::lifecycle::kernel_op::begin_journal(record, operation_id, target, resume, now_ms);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn reserve_cache_allows_concurrent_holders_and_blocks_pull_until_all_release() {
+        let reg = InstallRegistry::new();
+        let root = Path::new("/tmp/vm2api-cache-test");
+
+        assert!(!reg.cache_installing(root, "cli-node"));
+        let first = reg.reserve_cache(root, "cli-node");
+        let second = reg.reserve_cache(root, "cli-node");
+        let other = reg.reserve_cache(root, "crag");
+
+        assert!(reg.cache_installing(root, "cli-node"));
+        assert!(reg.cache_installing(root, "crag"));
+
+        first.release();
+        assert!(reg.cache_installing(root, "cli-node"));
+
+        second.release();
+        assert!(!reg.cache_installing(root, "cli-node"));
+        assert!(reg.cache_installing(root, "crag"));
+
+        // Dropping without explicit release() also clears the holder.
+        drop(other);
+        assert!(!reg.cache_installing(root, "crag"));
+    }
 }

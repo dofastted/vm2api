@@ -1547,8 +1547,7 @@ pub(crate) async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
     assert_eq!(st_smr, StatusCode::BAD_REQUEST);
     assert_eq!(v_smr["error"]["code"], "model_required");
 
-    let (st_sok, _, v_sok) = resp_json_and_status(
-        app.clone()
+    let search_resp = app.clone()
             .oneshot(
                 Request::post("/v1/alpha/search")
                     .header("x-request-id", "search-retry")
@@ -1562,9 +1561,14 @@ pub(crate) async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
                     .unwrap(),
             )
             .await
-            .unwrap(),
-    )
-    .await;
+            .unwrap();
+    assert_eq!(search_resp.headers()["x-request-id"], "search-retry");
+    let search_id = search_resp.headers()["x-kin-ingress-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(search_id, "search-retry");
+    let (st_sok, _, v_sok) = resp_json_and_status(search_resp).await;
     assert_eq!(st_sok, StatusCode::OK);
     // Secret restored on response!
     assert_eq!(v_sok["results"][0]["snippet"], "Found Lookup SECRET_P2_999");
@@ -1574,7 +1578,7 @@ pub(crate) async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
         assert_eq!(cap[0].0, "cvm_fail:search");
         assert_eq!(cap[1].0, "cvm_ok:search");
         for (_, envelope) in cap.iter() {
-            assert_eq!(envelope["request_id"], "search-retry");
+            assert_eq!(envelope["request_id"], search_id);
             let turn: Value = serde_json::from_str(
                 envelope["headers"]["x-codex-turn-metadata"]
                     .as_str()
@@ -1836,8 +1840,8 @@ pub(crate) async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
         let client = pg.pool.get().await.unwrap();
         let search = client
             .query_one(
-                "SELECT inbound_device_id FROM usage_logs WHERE request_id = 'search-retry'",
-                &[],
+                "SELECT inbound_device_id FROM usage_logs WHERE request_id = $1",
+                &[&search_id],
             )
             .await
             .unwrap();

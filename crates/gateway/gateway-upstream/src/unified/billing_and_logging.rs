@@ -1320,6 +1320,10 @@ impl FailoverRunner {
                 };
                 ("refusal-guard", state, Some("refusal"))
             }
+            "foreign_session_rejected" => ("foreign-session", "foreign_session_rejected", None),
+            "session_verification_unavailable" => {
+                ("foreign-session", "session_verification_unavailable", None)
+            }
             "distill_blocked" => ("distill-detect", "distill_blocked", Some("refusal")),
             "rate_limit_exceeded" => ("traffic-guard", "rate_limit_exceeded", None),
             "concurrency_limit_exceeded" => ("traffic-guard", "concurrency_limit_exceeded", None),
