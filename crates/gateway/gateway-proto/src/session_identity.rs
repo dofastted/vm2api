@@ -2044,6 +2044,51 @@ fn resolve_claude_code_agent_id(
     Some(CompactString::from(out))
 }
 
+fn codex_field<'a>(
+    headers: &'a HeaderMap,
+    eff: &'a Value,
+    outer: Option<&'a Value>,
+    header: &str,
+    body_keys: &[&str],
+) -> Option<&'a str> {
+    header_non_empty(headers, header).or_else(|| {
+        [Some(eff), outer]
+            .into_iter()
+            .flatten()
+            .flat_map(|src| [Some(src), src.get("client_metadata")])
+            .flatten()
+            .find_map(|obj| {
+                body_keys
+                    .iter()
+                    .find_map(|k| obj.get(*k)?.as_str().and_then(sanitize_explicit_session_id))
+            })
+    })
+}
+
+/// Codex child thread (`spawn_agent`, guardian, review): children share the root's
+/// `session-id` but carry their own thread ID plus a parent thread ID. Returns
+/// `(root_session, thread)`; the root comes from `session-id` because guardian children
+/// send `prompt_cache_key = "guardian:<root>"`. Reads `client_metadata` too because WS
+/// turns lose the upgrade-scoped headers.
+pub fn resolve_codex_subthread_id(
+    headers: &HeaderMap,
+    eff: &Value,
+    outer: Option<&Value>,
+    caller: &str,
+) -> Option<(CompactString, CompactString)> {
+    let parent = codex_field(
+        headers,
+        eff,
+        outer,
+        "x-codex-parent-thread-id",
+        &["x-codex-parent-thread-id", "parent_thread_id"],
+    )?;
+    let thread = codex_field(headers, eff, outer, "thread-id", &["thread_id"])?;
+    let root = codex_field(headers, eff, outer, "session-id", &["session_id"]).unwrap_or(caller);
+    (thread != root && thread != caller && thread != parent)
+        .then(|| (CompactString::from(root), CompactString::from(thread)))
+}
+
 /// Resolve scheduler `session_id`, `legacy_session_id`, `audit_session_id`, `parent_session_id`,
 /// and `session_id_source` across all 3 platforms (Anthropic, OpenAI/Codex, Gemini).
 pub fn resolve_scheduler_session_identity(
@@ -2121,6 +2166,27 @@ pub fn resolve_scheduler_session_identity_with_model(
             .map(CompactString::from)
     };
     if let Some(root) = explicit_root {
+        // Every Codex descendant shares the root `session-id`, so charge it to the root
+        // directly instead of its (possibly nested) parent thread.
+        if agent_id.is_none() {
+            if let Some((codex_root, thread)) =
+                resolve_codex_subthread_id(input.headers, eff, outer, &root)
+            {
+                return ResolvedSessionIdentity {
+                    session_id: derive_agent_session_id(&codex_root, &thread),
+                    legacy_session_id: None,
+                    audit_session_id,
+                    parent_session_id: Some(codex_root),
+                    session_id_source: Some(CompactString::const_new("subagent")),
+                    generated: false,
+                    is_ephemeral_probe,
+                    static_system_fingerprint: system_fp,
+                    tools_fingerprint: tools_fp,
+                    canonical_model,
+                    first_user_anchor,
+                };
+            }
+        }
         let explicit_parent = parent_for(&root);
         if let Some(aid) = agent_id {
             return ResolvedSessionIdentity {

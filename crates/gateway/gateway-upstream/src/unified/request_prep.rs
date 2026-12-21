@@ -125,11 +125,18 @@ pub(super) fn resolve_unified_scheduler_identity(
     } else {
         None
     };
+    let is_codex_child = resolved.session_id_source.as_deref() == Some("subagent");
     let session_id_source = resolved
         .session_id_source
         .or_else(|| Some(CompactString::const_new("generated_random")));
     let parent_session_id = match ctx.endpoint_kind.wire_protocol() {
         WireProtocol::Anthropic if facts.client_origin.is_verified_official_cc() => {
+            resolved.parent_session_id
+        }
+        // A structural Codex child thread (own thread ID plus a parent thread ID under the
+        // root `session-id`) names its root directly. App-server hosts (T3 Code) replace the
+        // UA and originator, so the version fingerprint cannot gate this case.
+        WireProtocol::OpenAiResponses if is_codex_child && inbound_parent_session_id.is_some() => {
             resolved.parent_session_id
         }
         // Require the CLI version fingerprint. Originator or installation ID alone
@@ -1414,9 +1421,15 @@ pub(super) fn extract_inbound_parent_session_id(
     };
     let (inner, outer) = unwrap_ws_response_envelope(body);
     let own = extract_direct_caller_session(metadata_session, headers, inner, outer);
+    // A Codex child thread shares its root's `session-id`, so its parent equals `own`.
+    let codex_child = protocol == WireProtocol::OpenAiResponses
+        && own.as_deref().is_some_and(|root| {
+            gateway_proto::session_identity::resolve_codex_subthread_id(headers, inner, outer, root)
+                .is_some()
+        });
     let valid = |raw: &str| {
         let id = sanitize_explicit_session_id(raw)?;
-        if own.as_deref() == Some(id)
+        if (own.as_deref() == Some(id) && !codex_child)
             || (protocol == WireProtocol::Anthropic
                 && !gateway_proto::inbound::is_non_zero_uuid(id))
         {

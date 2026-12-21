@@ -53,6 +53,174 @@ fn responses_parent_requires_codex_cli_identity() {
     }
 }
 
+/// Runs the production identity path for one Codex Responses turn.
+fn codex_turn_identity(
+    kind: InboundEndpointKind,
+    hdrs: &[(&'static str, &'static str)],
+    body: Value,
+) -> request_prep::UnifiedSchedulerIdentityResolution {
+    let mut headers = HeaderMap::new();
+    for (k, v) in hdrs {
+        headers.insert(*k, HeaderValue::from_static(v));
+    }
+    let ctx = UnifiedRequestContext {
+        request_id: "codex-thread-turn".into(),
+        endpoint_kind: kind,
+        method: "POST".into(),
+        path: "/v1/responses".into(),
+        headers,
+        raw_body: Bytes::from(serde_json::to_vec(&body).unwrap()),
+        api_key: ApiKeyAuthRecord::default(),
+        client_ip: None,
+        device_id: None,
+        enabled_platforms: EnabledTargetPlatforms::all(),
+    };
+    let facts = parse_inbound_normalized(&ctx.endpoint_kind, &ctx.raw_body, &ctx.headers)
+        .unwrap()
+        .facts;
+    let parent = extract_inbound_parent_session_id(
+        &ctx.headers,
+        &body,
+        WireProtocol::OpenAiResponses,
+        facts.session_key.as_deref().unwrap_or_default(),
+    );
+    resolve_unified_scheduler_identity(
+        &ctx,
+        &facts,
+        &"p".into(),
+        None,
+        &body,
+        parent.as_ref(),
+        false,
+    )
+}
+
+const CODEX_ROOT: &str = "01a296cb-4931-7d92-be8a-e75a05f0daad";
+const CODEX_TASK: &str = "Audit the scheduler crate for lock ordering problems and report each finding with its file, line and a minimal reproduction.";
+
+/// #4716: Codex 0.179 `spawn_agent` / guardian children reuse the root `session-id`
+/// (and, for `spawn_agent`, its `prompt_cache_key`), so they used to share the root's
+/// SessionGate FIFO. Each thread now gets its own key and every child is charged to the
+/// root, including app-server hosts (T3 Code) whose UA carries no `codex_*` version.
+#[test]
+fn codex_child_threads_queue_independently_under_the_root() {
+    let turn = |ua: &'static str, thread: &'static str, subagent: Option<&'static str>| {
+        let mut hdrs = vec![
+            ("user-agent", ua),
+            ("originator", "codex_exec"),
+            ("session-id", CODEX_ROOT),
+            ("thread-id", thread),
+        ];
+        if let Some(kind) = subagent {
+            hdrs.push(("x-codex-parent-thread-id", CODEX_ROOT));
+            hdrs.push(("x-openai-subagent", kind));
+        }
+        // Guardian children prefix the cache key but keep the root `session-id`.
+        let pck = match subagent {
+            Some("guardian") => format!("guardian:{CODEX_ROOT}"),
+            _ => CODEX_ROOT.to_owned(),
+        };
+        codex_turn_identity(
+            InboundEndpointKind::OpenAiResponsesHttp,
+            &hdrs,
+            json!({"model":"gpt-5.5","prompt_cache_key":pck,"store":false,
+                "input":[{"type":"message","role":"user","content":CODEX_TASK}]}),
+        )
+    };
+    let exec = "codex_exec/0.179.0 (Mac OS 27.3.0; arm64) unknown (codex_exec; 0.179.0)";
+    let host = "t3code/0.179.0 (Mac OS 27.3.0; arm64) unknown (t3code; 0.0.1)";
+    let main = turn(exec, CODEX_ROOT, None);
+    assert_eq!(main.effective_pre_session_id.as_deref(), Some(CODEX_ROOT));
+    assert_eq!(main.parent_session_id, None);
+    let children = [
+        turn(
+            exec,
+            "01a296cb-49d9-7f22-9964-d6afd93c7d7d",
+            Some("collab_spawn"),
+        ),
+        turn(
+            host,
+            "01a296cb-49e0-7163-b23c-793a91490fe8",
+            Some("collab_spawn"),
+        ),
+        turn(
+            exec,
+            "01a2970c-b704-7273-baa8-3060fb9ff33e",
+            Some("guardian"),
+        ),
+    ];
+    let mut keys = std::collections::HashSet::from([main.effective_pre_session_id.clone()]);
+    for child in &children {
+        assert_eq!(child.session_id_source.as_deref(), Some("subagent"));
+        assert_eq!(child.parent_session_id.as_deref(), Some(CODEX_ROOT));
+        assert!(keys.insert(child.effective_pre_session_id.clone()));
+    }
+    assert_eq!(keys.len(), 4);
+}
+
+/// WS turns lose the upgrade-scoped headers (`x-codex-parent-thread-id`, turn metadata),
+/// so a child must be recognised from `client_metadata` alone.
+#[test]
+fn codex_ws_child_thread_is_recognised_from_client_metadata() {
+    let child = "01a296cd-97f3-7270-a61a-3bfb52179be0";
+    let ws = codex_turn_identity(
+        InboundEndpointKind::OpenAiResponsesWs,
+        &[("user-agent", "t3code/0.179.0"), ("originator", "t3code")],
+        json!({"type":"response.create","model":"gpt-5.5","prompt_cache_key":CODEX_ROOT,
+            "input":[{"type":"message","role":"user","content":CODEX_TASK}],
+            "client_metadata":{"session_id":CODEX_ROOT,"thread_id":child,
+                "x-codex-parent-thread-id":CODEX_ROOT,"x-openai-subagent":"guardian"}}),
+    );
+    let http = codex_turn_identity(
+        InboundEndpointKind::OpenAiResponsesHttp,
+        &[
+            ("user-agent", "codex_exec/0.179.0"),
+            ("session-id", CODEX_ROOT),
+            ("thread-id", child),
+            ("x-codex-parent-thread-id", CODEX_ROOT),
+        ],
+        json!({"model":"gpt-5.5","prompt_cache_key":CODEX_ROOT,
+            "input":[{"type":"message","role":"user","content":CODEX_TASK}]}),
+    );
+    assert_eq!(ws.session_id_source.as_deref(), Some("subagent"));
+    assert_eq!(ws.parent_session_id.as_deref(), Some(CODEX_ROOT));
+    assert_eq!(ws.effective_pre_session_id, http.effective_pre_session_id);
+    assert_ne!(ws.effective_pre_session_id.as_deref(), Some(CODEX_ROOT));
+}
+
+/// A child's own `previous_response_id` chain stays on one key, so it remains ordered.
+#[test]
+fn codex_child_continuation_keeps_the_child_key() {
+    let child = "01a296db-eb72-7c32-8437-cdbbcb6f6c5d";
+    let turn = |body: Value| {
+        codex_turn_identity(
+            InboundEndpointKind::OpenAiResponsesWs,
+            &[
+                ("user-agent", "codex_exec/0.179.0"),
+                ("session-id", CODEX_ROOT),
+            ],
+            body,
+        )
+    };
+    let meta =
+        json!({"session_id":CODEX_ROOT,"thread_id":child,"x-codex-parent-thread-id":CODEX_ROOT});
+    let first = turn(
+        json!({"model":"gpt-5.5","prompt_cache_key":CODEX_ROOT,"client_metadata":meta,
+        "input":[{"type":"message","role":"user","content":CODEX_TASK}]}),
+    );
+    let next = turn(
+        json!({"model":"gpt-5.5","prompt_cache_key":CODEX_ROOT,"client_metadata":meta,
+        "previous_response_id":"resp_child_turn_1",
+        "input":[{"type":"function_call_output","call_id":"call_1","output":"ok"}]}),
+    );
+    assert_eq!(first.session_id_source.as_deref(), Some("subagent"));
+    assert_eq!(
+        next.effective_pre_session_id,
+        first.effective_pre_session_id
+    );
+    assert_eq!(next.parent_session_id.as_deref(), Some(CODEX_ROOT));
+}
+
 pub(super) fn unified_scheduler_identity_sets_non_ephemeral_sticky_and_gate_for_stateless_anthropic_and_gemini()
  {
     let api_key = ApiKeyAuthRecord {
