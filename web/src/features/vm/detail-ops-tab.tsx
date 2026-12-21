@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { lazy, Suspense, useState } from 'react'
 import type { Vm, VmKernelSnapshot, VmProxySnap } from '@/types/panel-vm'
 import {
   isCodexVm,
@@ -22,13 +22,16 @@ import { ChoiceTiles } from '@/components/choice-tiles'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { isActiveVmPointer } from '@/features/vm/active-vm'
 import { Field } from '@/features/vm/detail-section-primitives'
-import { VmEngineEditor } from '@/features/vm/engine-editor'
 import { VmEnvironmentCard } from '@/features/vm/environment-card'
 import { NodeChip } from '@/features/vm/node-chip'
 import { VmPhysicalFeaturesCard } from '@/features/vm/physical-features-card'
 import { RuntimeChip } from '@/features/vm/runtime-chip'
 import { VmOwnerAdminCard } from '@/features/vm/vm-owner-admin-card'
 import { VmShellCard } from '@/features/vm/vm-shell-card'
+
+const VmEngineEditor = lazy(() =>
+  import('./engine-editor').then((m) => ({ default: m.VmEngineEditor }))
+)
 
 export function KernelRepairChoices({
   remote,
@@ -153,7 +156,9 @@ export function VmOpsTab(props: VmOpsTabProps) {
     <TabsContent value='ops' className='space-y-3 pt-4'>
       <VmOwnerAdminCard vm={vm} />
       {!gpt ? (
-        <VmEngineEditor id={vm.id} vm={vm} kernel={props.kernel} />
+        <Suspense fallback={<p role='status'>正在加载推理引擎设置…</p>}>
+          <VmEngineEditor id={vm.id} vm={vm} kernel={props.kernel} />
+        </Suspense>
       ) : null}
       {legacyContainerCodex ? (
         <Card className='border-amber-500/40 bg-amber-500/5'>

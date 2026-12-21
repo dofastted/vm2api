@@ -23,11 +23,10 @@ import { Button } from '@/components/ui/button'
 import { PlatformChip } from '@/components/platform-chip'
 import {
   vmWindows,
-  zoneOf,
+  matchesZone,
   type VmZoneFilter,
 } from '@/features/vm/vm-rack-model'
-
-export { VmOpsSummaryStrip, VmTable } from './vm-list-table'
+import type { VmPlatform } from './vm-platform'
 
 export type VmSortKey =
   'slot' | 'name' | 'expiry' | 'today' | 'cache' | 'remain' | 'status' | 'total'
@@ -145,7 +144,7 @@ export function sortVms(
  * 等级与凭证类型仍参与全文搜索（可以直接搜 "Max" / "OAuth"）。
  * `kind` 切 Claude / GPT 凭证面，默认全部。
  */
-export type VmKindFilter = 'all' | 'claude' | 'gpt' | 'gemini'
+export type VmKindFilter = 'all' | VmPlatform
 
 export function matchesKind(vm: Vm, kind: VmKindFilter): boolean {
   if (kind === 'all') return true
@@ -224,7 +223,7 @@ export function filterVms(
   const needle = q.trim().toLowerCase()
   return vms.filter((vm) => {
     if (!matchesKind(vm, kind)) return false
-    if (filter !== 'all' && zoneOf(vm) !== filter) return false
+    if (!matchesZone(vm, filter)) return false
     if (!needle) return true
     const hay = [
       slotCodeOf(vm),

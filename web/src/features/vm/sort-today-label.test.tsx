@@ -402,7 +402,7 @@ describe('VM today sort wording and query convergence', () => {
       sort: 'slot',
       dir: 'asc',
     }
-    function renderSaved(saved: Record<string, unknown> | null) {
+    async function renderSaved(saved: Record<string, unknown> | null) {
       const store = new Map<string, string>()
       if (saved) {
         store.set('kin.vm.list-view-state:alice', JSON.stringify(saved))
@@ -424,11 +424,14 @@ describe('VM today sort wording and query convergence', () => {
       })
       client.setQueryData(['panel', 'me'], { role: 'admin' })
       client.setQueryData(['panel', 'vms'], { items })
-      const html = renderToStaticMarkup(
+      // 列表视图按需加载，等流渲染完整后再取 HTML。
+      const stream = await renderToReadableStream(
         <QueryClientProvider client={client}>
           <VmListPage />
         </QueryClientProvider>
       )
+      await stream.allReady
+      const html = await new Response(stream).text()
       return {
         html,
         rows: [...html.matchAll(/展开 (vm-\d+) 明细/g)].map((m) => m[1]),
@@ -439,44 +442,44 @@ describe('VM today sort wording and query convergence', () => {
     }
     afterEach(() => vi.unstubAllGlobals())
 
-    it('starts from a blank view when nothing was saved', () => {
-      const view = renderSaved(null)
+    it('starts from a blank view when nothing was saved', async () => {
+      const view = await renderSaved(null)
       expect(view.search).toBe('')
       // 虚拟表格只预渲染首批行，编号升序下 Claude 在前。
       expect(view.rows.slice(0, 3)).toEqual(ids(26, 28))
     })
 
-    it('restores the view the user left with', () => {
+    it('restores the view the user left with', async () => {
       const savedWith = (patch: Record<string, unknown>) => ({
         ...blank,
         ...patch,
       })
-      const search = renderSaved(savedWith({ q: 'vm-4' }))
+      const search = await renderSaved(savedWith({ q: 'vm-4' }))
       expect(search.search).toBe('vm-4')
       expect(search.rows).toEqual(ids(40, 49))
-      expect(renderSaved(savedWith({ filter: 'unavailable' })).rows).toEqual([
-        'vm-03',
-      ])
-      expect(renderSaved(savedWith({ kind: 'gpt' })).rows).toEqual([
+      expect(
+        (await renderSaved(savedWith({ filter: 'unavailable' }))).rows
+      ).toEqual(['vm-03'])
+      expect((await renderSaved(savedWith({ kind: 'gpt' }))).rows).toEqual([
         'vm-01',
         'vm-02',
         ...ids(4, 25),
         'vm-03',
       ])
       expect(
-        renderSaved(savedWith({ supplierFilter: 'vendor-b' })).rows
+        (await renderSaved(savedWith({ supplierFilter: 'vendor-b' }))).rows
       ).toEqual(['vm-27', 'vm-10'])
       // 旧列表连续展示所有结果，先前的分页值不能截断列表。
-      expect(renderSaved(savedWith({ page: 3 })).rows).toEqual(
-        renderSaved(null).rows
+      expect((await renderSaved(savedWith({ page: 3 }))).rows).toEqual(
+        (await renderSaved(null)).rows
       )
-      const newest = renderSaved(savedWith({ sort: 'slot', dir: 'desc' }))
+      const newest = await renderSaved(savedWith({ sort: 'slot', dir: 'desc' }))
       expect(newest.rows.slice(0, 3)).toEqual(['vm-25', 'vm-24', 'vm-23'])
       expect(newest.html).toContain('当前降序，切到升序')
     })
 
-    it('keeps the page usable when what was saved is no longer valid', () => {
-      const view = renderSaved({
+    it('keeps the page usable when what was saved is no longer valid', async () => {
+      const view = await renderSaved({
         q: 'vm-4',
         filter: 'gone-with-an-update',
         page: -1,
@@ -1143,6 +1146,8 @@ async function setupStatefulQueryHarness(opts?: {
 }
 
 describe('OfficialCcCard cross-tab progress tracking', () => {
+  // 前面的用例渲染列表时会触发按需加载；等它们落定再重置模块，否则会混进未 mock 的 react。
+  beforeEach(() => vi.dynamicImportSettled())
   afterEach(() => {
     environmentManager.setIsServer(() => defaultIsServer)
     vi.useRealTimers()
@@ -1650,7 +1655,6 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
         items: [{ id: 'vm-cache', name: 'from-cache' }],
       })
       const { VmActionsProvider } = await import('./vm-actions-provider')
-      const { VmDetailCard } = await import('./vm-detail-card')
       const findDetailCard = (
         node: ReactNode
       ): ReactElement<{ vm: { id: string; name?: string } | null }> | null => {
@@ -1666,7 +1670,9 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
           children?: ReactNode
           vm?: { id: string; name?: string } | null
         }>
-        if (el.type === VmDetailCard) return el as never
+        // 详情卡按需加载，按它独有的 props 识别：带 vm 且带 accounts。
+        if (el.props && 'vm' in el.props && 'accounts' in el.props)
+          return el as never
         return findDetailCard(el.props?.children)
       }
       try {
@@ -2069,8 +2075,6 @@ describe('VM destructive action confirmations', () => {
       hList.client.setQueryData(['panel', 'me'], { role: 'admin' })
       hList.client.setQueryData(['panel', 'vms'], { items: [vm1, vm2] })
       hList.client.setQueryData(['panel', 'proxies'], { proxies: [] })
-      const { ConfirmDialog: ListConfirmDialog } =
-        await import('@/components/confirm-dialog')
       const { VmActionsProvider: ListActionsProvider } =
         await import('./vm-actions-provider')
       const { VmListPage } = await import('./list-page')
@@ -2090,13 +2094,13 @@ describe('VM destructive action confirmations', () => {
         listTree = hList.render(VmListPage, {})
         const resetDlg = findNodes(
           listTree,
-          (el) => el.type === ListConfirmDialog && el.props.open === true
+          (el) => el.props.target === vm1 && !!el.props.returnFocusRef
         )[0]
         expect(resetDlg).toBeDefined()
         expect(
           (resetDlg.props.returnFocusRef as { current: unknown })?.current
         ).toBe(row1Trigger)
-        ;(resetDlg.props.onOpenChange as (open: boolean) => void)(false)
+        ;(resetDlg.props.onClose as () => void)()
 
         listTree = hList.render(VmListPage, {})
         const providerEl2 = findNodes(
@@ -2112,7 +2116,7 @@ describe('VM destructive action confirmations', () => {
         listTree = hList.render(VmListPage, {})
         const delDlg = findNodes(
           listTree,
-          (el) => el.type === ListConfirmDialog && el.props.open === true
+          (el) => el.props.target === vm1 && !!el.props.returnFocusRef
         )[0]
         expect(delDlg).toBeDefined()
         expect(
@@ -2412,7 +2416,9 @@ describe('VM destructive action confirmations', () => {
     const h = await setupStatefulQueryHarness()
     h.client.setQueryData(['panel', 'me'], { role: 'admin' })
     const { VmActionsProvider } = await import('./vm-actions-provider')
-    const { VmPackageDialog } = await import('./vm-package-dialog')
+    // 打包弹窗按需加载，按它独有的 props 识别。
+    const isPackageDialog = (el: ReactElement<Record<string, unknown>>) =>
+      'vmId' in el.props && 'kind' in el.props
     try {
       const slots = Array.from({ length: 60 }, (_, idx) => ({
         id: `vm-${idx + 1}`,
@@ -2423,9 +2429,7 @@ describe('VM destructive action confirmations', () => {
         slots,
         children: null,
       })
-      expect(
-        findElements(providerTree, (el) => el.type === VmPackageDialog)
-      ).toHaveLength(0)
+      expect(findElements(providerTree, isPackageDialog)).toHaveLength(0)
 
       // 2) Calling openPackage mounts a single VmPackageDialog on demand for that slot
       const ctxValue = (
@@ -2444,10 +2448,7 @@ describe('VM destructive action confirmations', () => {
         slots,
         children: null,
       })
-      const dialogs = findElements(
-        providerTree,
-        (el) => el.type === VmPackageDialog
-      )
+      const dialogs = findElements(providerTree, isPackageDialog)
       expect(dialogs).toHaveLength(1)
       expect(dialogs[0].props.vmId).toBe('vm-43')
       expect(dialogs[0].props.kind).toBe('vm')
@@ -2459,9 +2460,7 @@ describe('VM destructive action confirmations', () => {
         slots,
         children: null,
       })
-      expect(
-        findElements(providerTree, (el) => el.type === VmPackageDialog)
-      ).toHaveLength(0)
+      expect(findElements(providerTree, isPackageDialog)).toHaveLength(0)
 
       // 4) VmActionMenu never mounts VmPackageDialog and registers zero extra ['panel','me'] observers
       const hMenu = await setupStatefulQueryHarness()

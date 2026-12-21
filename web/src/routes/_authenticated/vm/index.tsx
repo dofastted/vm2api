@@ -2,8 +2,32 @@ import { createFileRoute } from '@tanstack/react-router'
 import { meQueryOptions } from '@/features/auth/queries'
 import { VmListPage } from '@/features/vm/list-page'
 import { vmsListQueryOptions } from '@/features/vm/queries'
+import { parsePlatform, type VmPlatform } from '@/features/vm/vm-platform'
+
+function VmListRoute() {
+  const { platform } = Route.useSearch()
+  const navigate = Route.useNavigate()
+  return (
+    <VmListPage
+      openPlatform={platform}
+      onOpenPlatform={(next) =>
+        void navigate({
+          search: { platform: next },
+          // 打开记一条历史，后退即关闭；关闭时替换掉它，不留重复的一步。
+          replace: !next,
+          resetScroll: false,
+        })
+      }
+    />
+  )
+}
 
 export const Route = createFileRoute('/_authenticated/vm/')({
+  validateSearch: (
+    search: Record<string, unknown>
+  ): { platform?: VmPlatform } => ({
+    platform: parsePlatform(search.platform),
+  }),
   loader: ({ context }) => {
     const qc = context.queryClient
     void qc.ensureQueryData(vmsListQueryOptions()).catch(() => undefined)
@@ -30,5 +54,5 @@ export const Route = createFileRoute('/_authenticated/vm/')({
         .catch(() => undefined)
     }
   },
-  component: VmListPage,
+  component: VmListRoute,
 })

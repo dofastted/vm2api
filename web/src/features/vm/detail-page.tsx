@@ -86,7 +86,6 @@ import { VmOpsTab } from '@/features/vm/detail-ops-tab'
 import { VmOverviewTab } from '@/features/vm/detail-overview-tab'
 import { VmProxyTab } from '@/features/vm/detail-proxy-tab'
 import { VmDetailSkeleton } from '@/features/vm/detail-skeleton'
-import { VmTestTab } from '@/features/vm/detail-test-tab'
 import { bootOutcome, vmTodayCounts } from '@/features/vm/detail-today'
 import { NodeChip } from '@/features/vm/node-chip'
 import { OpenAiDegradationBadge } from '@/features/vm/openai-degradation-badge'
@@ -102,7 +101,6 @@ import {
   SchedulableSwitch,
   vmSchedulableProps,
 } from '@/features/vm/schedulable-switch'
-import { SeedPolicyCard } from '@/features/vm/seed-policy-card'
 import { seedSaveState } from '@/features/vm/seed-settings'
 import { usePoolSeatStream } from '@/features/vm/use-pool-seat-stream'
 import { useVmTestChat } from '@/features/vm/use-vm-test-chat'
@@ -114,7 +112,7 @@ import {
   visibleTab,
   vmDetailTabs,
 } from '@/features/vm/vm-perms'
-import { VmTestSchedule } from '@/features/vm/vm-test-schedule'
+import { readListPlatform } from '@/features/vm/vm-platform'
 import { resetNotice } from './reset-start-copy'
 
 function postVm<T = unknown>(id: string, path: string, body?: unknown) {
@@ -137,6 +135,15 @@ export function VmDetailPage() {
   return <VmDetailBody key={id} id={id} tab={tab} onTabChange={setTab} />
 }
 
+const SeedPolicyCard = lazy(() =>
+  import('./seed-policy-card').then((m) => ({ default: m.SeedPolicyCard }))
+)
+const VmTestTab = lazy(() =>
+  import('./detail-test-tab').then((m) => ({ default: m.VmTestTab }))
+)
+const VmTestSchedule = lazy(() =>
+  import('./vm-test-schedule').then((m) => ({ default: m.VmTestSchedule }))
+)
 const VmAccountTab = lazy(() =>
   import('./detail-account-tab').then((m) => ({ default: m.VmAccountTab }))
 )
@@ -386,7 +393,7 @@ export function VmDetailBody({
           ? `已切换活跃到 ${deletePlan.replacement.id} 并删除 ${id}`
           : '已删除'
       )
-      navigate({ to: '/vm' })
+      navigate({ to: '/vm', search: { platform: readListPlatform() } })
     },
     onError: (error: Error) => toast.error(error.message),
   })
@@ -458,7 +465,9 @@ export function VmDetailBody({
       >
         <div className='mb-4 flex min-w-0 flex-wrap items-center gap-2'>
           <Button variant='ghost' size='sm' asChild>
-            <Link to='/vm'>列表</Link>
+            <Link to='/vm' search={{ platform: readListPlatform() }}>
+              列表
+            </Link>
           </Button>
           {slotList.length > 1 ? (
             <Select
@@ -710,16 +719,18 @@ export function VmDetailBody({
               })
             }
           />
-          {perms.test ? (
-            <VmTestTab
-              {...test}
-              vm={vm}
-              credType={credType}
-              isCodex={isCodexVm(vm)}
-              dataplane={vm.resolved_dataplane}
-              cragKernelVersion={vm.resolved_crag_kernel_version}
-              schedule={<VmTestSchedule key={vm.id} vm={vm} {...test} />}
-            />
+          {perms.test && tab === 'test' ? (
+            <Suspense fallback={<p role='status'>正在加载测试…</p>}>
+              <VmTestTab
+                {...test}
+                vm={vm}
+                credType={credType}
+                isCodex={isCodexVm(vm)}
+                dataplane={vm.resolved_dataplane}
+                cragKernelVersion={vm.resolved_crag_kernel_version}
+                schedule={<VmTestSchedule key={vm.id} vm={vm} {...test} />}
+              />
+            </Suspense>
           ) : null}
           {perms.admin ? (
             <>
@@ -754,24 +765,28 @@ export function VmDetailBody({
               ) : null}
               <TabsContent value='seed' className='pt-4'>
                 {seed.data ? (
-                  <SeedPolicyCard
-                    key={id}
-                    seed={seed.data}
-                    slot={seedSlot}
-                    telemetry={kernel?.telemetry}
-                    cragTelemetry={cragTelemetry}
-                    saving={saveSeed.isPending}
-                    readError={seed.isError ? seed.error.message : null}
-                    debug={seedDebug}
-                    onDebug={setSeedDebug}
-                    uploadLog={seedUploadLog.data}
-                    uploadLoading={seedUploadLog.isPending && seedDebug}
-                    uploadError={
-                      seedUploadLog.isError ? seedUploadLog.error.message : null
-                    }
-                    proxyTimezone={proxy.geo?.timezone || ''}
-                    onSave={(next) => saveSeed.mutateAsync(next)}
-                  />
+                  <Suspense fallback={<p role='status'>正在加载种子策略…</p>}>
+                    <SeedPolicyCard
+                      key={id}
+                      seed={seed.data}
+                      slot={seedSlot}
+                      telemetry={kernel?.telemetry}
+                      cragTelemetry={cragTelemetry}
+                      saving={saveSeed.isPending}
+                      readError={seed.isError ? seed.error.message : null}
+                      debug={seedDebug}
+                      onDebug={setSeedDebug}
+                      uploadLog={seedUploadLog.data}
+                      uploadLoading={seedUploadLog.isPending && seedDebug}
+                      uploadError={
+                        seedUploadLog.isError
+                          ? seedUploadLog.error.message
+                          : null
+                      }
+                      proxyTimezone={proxy.geo?.timezone || ''}
+                      onSave={(next) => saveSeed.mutateAsync(next)}
+                    />
+                  </Suspense>
                 ) : (
                   <p className='text-sm text-muted-foreground'>
                     {seed.isError ? '种子策略读取失败' : '读取种子策略…'}

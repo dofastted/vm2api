@@ -1,7 +1,7 @@
 import { type ReactNode } from 'react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
-import { renderToStaticMarkup } from 'react-dom/server'
+import { renderToReadableStream, renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import {
   classifyGeminiQuotaFamily,
@@ -1132,7 +1132,7 @@ describe('Codex rack concurrency', () => {
 })
 
 describe('Gemini VM page full UI alignment', () => {
-  it('renders Gemini OAuth quota windows, health, seats, cost ledger, pulse, row detail, and sorting', () => {
+  it('renders Gemini OAuth quota windows, health, seats, cost ledger, pulse, row detail, and sorting', async () => {
     const buckets = Array.from({ length: 48 }, (_, i): [number, number] =>
       i === 47 ? [19, 1] : [0, 0]
     )
@@ -1274,7 +1274,13 @@ describe('Gemini VM page full UI alignment', () => {
     expect(table).not.toContain('普通槽 24h')
 
     // 2. Grid L and S cards render aligned quota bars, cost ledger, seats, and Gemini stripe
-    const rackL = renderNode(<VmRack vms={[gemini]} filter='all' size='l' />)
+    const rackStream = await renderToReadableStream(
+      <QueryClientProvider client={new QueryClient()}>
+        <VmRack vms={[gemini]} filter='all' size='l' />
+      </QueryClientProvider>
+    )
+    await rackStream.allReady
+    const rackL = await new Response(rackStream).text()
     expect(rackL).toContain('--tier-gemini-solid')
     expect(rackL).toContain('75%')
     expect(rackL).toContain('40%')
@@ -4276,6 +4282,7 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
       useReducer: (_reducer: unknown, initial: unknown) => [initial, () => {}],
       useSyncExternalStore: (_subscribe: unknown, getSnapshot: () => unknown) =>
         getSnapshot(),
+      useContext: () => null,
       useLayoutEffect: () => {},
       useEffect: () => {},
     }))
@@ -4642,6 +4649,7 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
       },
       useReducer: (_r: unknown, init: unknown) => [init, () => {}],
       useSyncExternalStore: (_sub: unknown, get: () => unknown) => get(),
+      useContext: () => null,
       useLayoutEffect: (fn: () => void, deps?: readonly unknown[]) => {
         const idx = cursor.e++
         if (!sameDeps(effectDeps[idx], deps)) {

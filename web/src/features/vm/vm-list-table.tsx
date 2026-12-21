@@ -87,6 +87,7 @@ import {
   vmTodayStats,
   vmWeekOutcome,
 } from '@/lib/vm-usage'
+import { useBoolFlag } from '@/hooks/use-bool-flag'
 import { useIsMobile } from '@/hooks/use-mobile'
 import { useNow } from '@/hooks/use-now'
 import {
@@ -122,12 +123,11 @@ import { riskFg, RISK_SOLID, riskLevel } from '@/features/vm/usage-meter'
 import { PlatformMark, SlotCodeBadge } from '@/features/vm/vm-account-identity'
 import { VmActionMenu } from '@/features/vm/vm-action-menu'
 import { useVmActions } from '@/features/vm/vm-actions-context'
-import type { VmBatchSelection } from '@/features/vm/vm-batch-model'
+import type { VmBatchSelection } from '@/features/vm/vm-batch-selection'
 import {
   compactGeminiPlanBadge,
   HeatQuotaTile,
   SLOT_HEIGHT,
-  useBoolFlag,
 } from '@/features/vm/vm-heatmap-matrix'
 import type { VmPageTheme } from '@/features/vm/vm-page-theme'
 import { useVmPerms } from '@/features/vm/vm-perms'

@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { api } from '@/lib/api'
 import { clearVmRestriction, restrictionTitle } from './clear-restriction'
 import { VmBatchBar } from './vm-batch-bar'
-import { batchActionPermissions } from './vm-batch-model'
+import { batchActionPermissions } from './vm-batch-selection'
 import { VmTable } from './vm-list-table'
 import { VmRack } from './vm-rack'
 

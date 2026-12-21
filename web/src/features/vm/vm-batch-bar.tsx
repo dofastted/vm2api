@@ -15,8 +15,8 @@ import {
   partitionBatchTargets,
   quickSelectIds,
   type VmBatchAction,
-  type VmBatchPermissions,
 } from '@/features/vm/vm-batch-model'
+import type { VmBatchPermissions } from '@/features/vm/vm-batch-selection'
 
 export function VmBatchBar({
   visibleVms,

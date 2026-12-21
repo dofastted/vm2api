@@ -2,7 +2,10 @@ import { Link } from '@tanstack/react-router'
 import type { PoolBriefRef, SchedulerPool } from '@/types/panel-pools'
 import { Network } from 'lucide-react'
 import { cn } from '@/lib/utils'
-import { isPromptLockedProvider, SYSTEM_PROMPT_MODE_LABELS } from './pool-rules'
+import {
+  isPromptLockedProvider,
+  SYSTEM_PROMPT_MODE_LABELS,
+} from './pool-normalize'
 
 /** 将分组池列表按节点 ID 索引为所属分组池数组（用于 `/vm` 与 `/import` 对齐展示）。 */
 export function buildNodePoolsIndex(

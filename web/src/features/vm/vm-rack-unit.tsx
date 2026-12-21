@@ -12,7 +12,7 @@ import {
 } from '@/lib/vm-status'
 import { vmCostLedger } from '@/lib/vm-usage'
 import { Checkbox } from '@/components/ui/checkbox'
-import { GeminiFamilyMiniStrip } from '@/features/vm/gemini-account-quota'
+import { GeminiFamilyMiniStrip } from '@/features/vm/gemini-account-quota-lazy'
 import { RISK_SOLID, riskFg, riskLevel } from '@/features/vm/usage-meter'
 import { VmAccountIdentity } from '@/features/vm/vm-account-identity'
 import { useVmActions } from '@/features/vm/vm-actions-context'
@@ -23,13 +23,13 @@ import {
   CardOverlayTrigger,
   GeminiSlotStatus,
   tierStyle,
-  VmSeats,
 } from '@/features/vm/vm-rack-blade'
 import {
   bladeState,
   vmWindows,
   type WindowReadout,
 } from '@/features/vm/vm-rack-model'
+import { VmSeats } from '@/features/vm/vm-seats'
 
 function MiniColumn({ w, now }: { w: WindowReadout; now: number }) {
   const reset = w.reset ? resetCountdown(w.reset, now) : null

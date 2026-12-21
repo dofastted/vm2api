@@ -17,7 +17,7 @@ import {
 import { claudeTier } from '@/lib/vm-status'
 import { NodePoolBadges } from '@/features/pools/node-pool-badges'
 import { ActiveVmBadge } from '@/features/vm/active-vm-badge'
-import { GeminiCreditsBadge } from '@/features/vm/gemini-account-quota'
+import { GeminiCreditsBadge } from '@/features/vm/gemini-account-quota-lazy'
 import { SubscriptionExpiryBadge } from '@/features/vm/subscription-expiry-badge'
 import { VmRentedMark } from '@/features/vm/vm-owner-line'
 import type { VmPageTheme } from '@/features/vm/vm-page-theme'
@@ -28,7 +28,7 @@ export function PlatformMark({ vm }: { vm: Vm }) {
   const label = vm.gemini ? 'Gemini' : gpt ? 'openai' : 'anthropic'
   return (
     <span
-      className='inline-flex size-3.5 shrink-0 items-center justify-center'
+      className='inline-flex size-4 shrink-0 items-center justify-center'
       role='img'
       aria-label={label}
       title={label}

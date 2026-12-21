@@ -82,6 +82,39 @@ export default defineConfig({
               includeDependenciesRecursively: false,
               priority: 5,
             },
+            // 旧机架由几十个小文件组成。只合并 VM 页独有的模块：列表与单槽页
+            // 共用的一块、列表独用的一块，别的页面不会因此多下载。
+            {
+              name: 'vm-slot-ui',
+              test: /[\\/]src[\\/]features[\\/](?:afo[\\/](?:types|supplier-badge)|vm[\\/](?:clear-restriction|schedulable-switch|vm-recovery-types|usage-meter|vm-rack-model|active-usage-model|active-usage-action|claude-reset-cards|claude-reset-compact|usage-windows|openai-degradation-tooltip|openai-degradation-badge|openai-credits|openai-quota-actions))\.tsx?$/,
+              includeDependenciesRecursively: false,
+              priority: 5,
+            },
+            {
+              name: 'vm-account-meta',
+              test: /[\\/]src[\\/](?:lib[\\/]subscription-expiry|features[\\/]pools[\\/]node-pool-badges|features[\\/]vm[\\/](?:vm-owner|vm-perms))\.tsx?$/,
+              includeDependenciesRecursively: false,
+              priority: 5,
+            },
+            {
+              name: 'gemini-account-status',
+              test: /[\\/]src[\\/]lib[\\/]gemini-(?:account-status|recovery)\.ts$/,
+              includeDependenciesRecursively: false,
+              priority: 5,
+            },
+            {
+              // 单槽页和列表详情弹窗共用的小块。
+              name: 'vm-detail-ui',
+              test: /[\\/]src[\\/]features[\\/]vm[\\/](?:probe-status|detail-cost-by-model|dataplane-contract|openai-plan-badge|scheduling-steps|vm-scheduling|vm-scheduling-model|vm-memory-block|delete-active-hint|use-vm-test-chat|health-status-badges)\.tsx?$/,
+              includeDependenciesRecursively: false,
+              priority: 5,
+            },
+            {
+              name: 'vm-rack-ui',
+              test: /[\\/]src[\\/](?:hooks[\\/]use-bool-flag|lib[\\/]gemini-quota-groups|features[\\/]proxies[\\/]proxy-chip|features[\\/]vm[\\/](?:vm-actions-context|vm-seats|vm-rack-blade|vm-rack-unit|vm-rack|gemini-account-quota-lazy|subscription-expiry-badge|vm-owner-line|vm-account-identity|vm-action-menu))\.tsx?$/,
+              includeDependenciesRecursively: false,
+              priority: 5,
+            },
           ],
         },
       },

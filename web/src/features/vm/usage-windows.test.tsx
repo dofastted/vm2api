@@ -2,9 +2,9 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
+import { GeminiQuotaActions } from './gemini-quota-actions'
 import {
   ClaudeQuotaObservations,
-  VmQuotaActions,
   VmCostLedger,
   VmUsageWindows,
 } from './usage-windows'
@@ -227,7 +227,7 @@ describe('GeminiQuotaActions', () => {
     ) =>
       renderToStaticMarkup(
         <QueryClientProvider client={client}>
-          <VmQuotaActions
+          <GeminiQuotaActions
             vm={
               {
                 id: 'gem-1',
@@ -250,7 +250,6 @@ describe('GeminiQuotaActions', () => {
                 },
               } as Vm
             }
-            now={0}
           />
         </QueryClientProvider>
       )

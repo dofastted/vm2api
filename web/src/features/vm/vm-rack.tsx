@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef } from 'react'
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
 import type { UsageAccountRow } from '@/types/panel-usage'
 import type { Vm } from '@/types/panel-vm'
 import { Plus, Server } from 'lucide-react'
@@ -10,12 +10,10 @@ import { useNow } from '@/hooks/use-now'
 import {
   DEFAULT_VIRTUAL_WINDOW_RECT,
   LIST_VIRTUALIZE_THRESHOLD,
-  useElementScrollMargin,
   useResponsiveGridColumns,
-  useWindowVirtualizer,
-} from '@/hooks/use-virtualizer'
+} from '@/hooks/virtual-layout'
 import { StatusMark } from '@/components/status-mark'
-import type { VmBatchSelection } from '@/features/vm/vm-batch-model'
+import type { VmBatchSelection } from '@/features/vm/vm-batch-selection'
 import type { VmPageTheme } from '@/features/vm/vm-page-theme'
 import { VmBlade, type RackSize } from '@/features/vm/vm-rack-blade'
 import {
@@ -50,6 +48,73 @@ const BLADE_ROW_HEIGHT_PX: Record<RackSize, number> = {
   l: 300,
 }
 
+export type ZoneRows = {
+  /** 已滚出视口上方、下方的占位高度。 */
+  top: number
+  bottom: number
+  rows: { index: number; key: React.Key }[]
+  measure?: (el: Element | null) => void
+}
+
+export type ZoneRowsProps = {
+  containerRef: React.RefObject<HTMLDivElement | null>
+  rowCount: number
+  cols: number
+  rowHeight: number
+  children: (state: ZoneRows) => React.ReactNode
+}
+
+const ROW_GAP = 8
+
+const VirtualZoneRows = lazy(() =>
+  import('@/features/vm/vm-rack-virtual').then((m) => ({
+    default: m.VirtualZoneRows,
+  }))
+)
+
+/** 滚动前只画首屏几行，其余按估高占位；第一次滚动才下载虚拟化库。接管时只换要画的行，
+ * 已有卡片不重新挂载，键盘焦点和打开的菜单都不丢。 */
+function ZoneRowsSlot(props: ZoneRowsProps) {
+  const [scrolled, setScrolled] = useState(false)
+  const [live, setLive] = useState<ZoneRows | null>(null)
+  useEffect(() => {
+    // capture：弹窗里的滚动区不冒泡到 window，也要接到。
+    const start = () => setScrolled(true)
+    const options = { capture: true, once: true, passive: true }
+    window.addEventListener('scroll', start, options)
+    window.addEventListener('resize', start, options)
+    return () => {
+      window.removeEventListener('scroll', start, options)
+      window.removeEventListener('resize', start, options)
+    }
+  }, [])
+  const { rowCount, rowHeight, children } = props
+  const shown = Math.min(
+    rowCount,
+    Math.ceil(
+      Math.max(
+        DEFAULT_VIRTUAL_WINDOW_RECT.height,
+        typeof window === 'undefined' ? 0 : window.innerHeight
+      ) / rowHeight
+    ) + 3
+  )
+  const first: ZoneRows = {
+    top: 0,
+    bottom: (rowCount - shown) * (rowHeight + ROW_GAP),
+    rows: Array.from({ length: shown }, (_, index) => ({ index, key: index })),
+  }
+  return (
+    <>
+      {children(live ?? first)}
+      {scrolled ? (
+        <Suspense fallback={null}>
+          <VirtualZoneRows {...props} onRows={setLive} />
+        </Suspense>
+      ) : null}
+    </>
+  )
+}
+
 function RackZoneGrid({
   zoneVms,
   accounts,
@@ -77,25 +142,6 @@ function RackZoneGrid({
     8,
     shouldVirtualize
   )
-  const scrollMargin = useElementScrollMargin(containerRef, shouldVirtualize)
-  const rowCount = Math.ceil(zoneVms.length / cols)
-  const rowVirtualizer = useWindowVirtualizer({
-    enabled: shouldVirtualize,
-    count: shouldVirtualize ? rowCount : 0,
-    estimateSize: () => BLADE_ROW_HEIGHT_PX[size],
-    gap: 8,
-    overscan: 3,
-    scrollMargin,
-    initialRect: DEFAULT_VIRTUAL_WINDOW_RECT,
-  })
-  const rowVirtualizerRef = useRef(rowVirtualizer)
-  rowVirtualizerRef.current = rowVirtualizer
-  useEffect(() => {
-    if (shouldVirtualize) {
-      rowVirtualizerRef.current.measure()
-    }
-  }, [shouldVirtualize, cols, size])
-
   const renderCard = (vm: Vm) =>
     size === 's' ? (
       <VmUnit
@@ -136,49 +182,40 @@ function RackZoneGrid({
     )
   }
 
-  const virtualRows = rowVirtualizer.getVirtualItems()
-  const topPad =
-    virtualRows.length > 0
-      ? Math.max(0, virtualRows[0].start - scrollMargin)
-      : 0
-  const bottomPad =
-    virtualRows.length > 0
-      ? Math.max(
-          0,
-          rowVirtualizer.getTotalSize() -
-            (virtualRows[virtualRows.length - 1].end - scrollMargin)
-        )
-      : 0
-
   return (
     <div className='p-2 sm:px-3 sm:pt-2.5 sm:pb-3'>
-      <div
-        ref={containerRef}
-        data-virtualized='true'
-        className='flex flex-col gap-2'
-        style={{
-          paddingTop: `${topPad}px`,
-          paddingBottom: `${bottomPad}px`,
-        }}
+      <ZoneRowsSlot
+        containerRef={containerRef}
+        rowCount={Math.ceil(zoneVms.length / cols)}
+        cols={cols}
+        rowHeight={BLADE_ROW_HEIGHT_PX[size]}
       >
-        {virtualRows.map((vr) => {
-          const rowVms = zoneVms.slice(vr.index * cols, (vr.index + 1) * cols)
-          return (
-            <div
-              key={vr.key}
-              ref={rowVirtualizer.measureElement}
-              data-index={vr.index}
-              data-virtual-row={vr.index}
-              className='grid gap-2'
-              style={{
-                gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))`,
-              }}
-            >
-              {rowVms.map(renderCard)}
-            </div>
-          )
-        })}
-      </div>
+        {({ top, bottom, rows, measure }) => (
+          <div
+            ref={containerRef}
+            data-virtualized='true'
+            className='flex flex-col gap-2'
+            style={{ paddingTop: `${top}px`, paddingBottom: `${bottom}px` }}
+          >
+            {rows.map((row) => (
+              <div
+                key={row.key}
+                ref={measure}
+                data-index={row.index}
+                data-virtual-row={row.index}
+                className='grid gap-2'
+                style={{
+                  gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))`,
+                }}
+              >
+                {zoneVms
+                  .slice(row.index * cols, (row.index + 1) * cols)
+                  .map(renderCard)}
+              </div>
+            ))}
+          </div>
+        )}
+      </ZoneRowsSlot>
     </div>
   )
 }

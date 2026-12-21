@@ -187,3 +187,30 @@ describe('readListViewState / trackListViewScroll', () => {
     expect(() => trackListViewScroll(() => FILTERS)()).not.toThrow()
   })
 })
+
+describe('平台弹窗的视图状态', () => {
+  afterEach(() => vi.unstubAllGlobals())
+
+  it('按平台分开保存，并记录弹窗自己的滚动位置', () => {
+    const store = new Map<string, string>()
+    vi.stubGlobal('localStorage', { getItem: () => null })
+    vi.stubGlobal('window', {
+      sessionStorage: {
+        getItem: (key: string) => store.get(key) ?? null,
+        setItem: (key: string, value: string) => void store.set(key, value),
+      },
+    })
+    const scroller = Object.assign(new EventTarget(), { scrollTop: 0 })
+    const stop = trackListViewScroll(
+      () => FILTERS,
+      'claude',
+      scroller as unknown as HTMLElement
+    )
+    scroller.scrollTop = 260
+    scroller.dispatchEvent(new Event('scroll'))
+    stop()
+    expect(readListViewState('claude')).toEqual({ ...FILTERS, scrollY: 260 })
+    expect(readListViewState('gpt')).toBeNull()
+    expect(readListViewState()).toBeNull()
+  })
+})

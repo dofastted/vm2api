@@ -27,7 +27,7 @@ import {
 } from '@/features/cluster/model'
 import type { SshPanelTab } from '@/features/cluster/ssh-panel'
 import { ActiveVmBadge } from '@/features/vm/active-vm-badge'
-import { TierBadge } from '@/features/vm/vm-rack-blade'
+import { TierBadge } from '@/features/vm/tier-badge'
 
 const CLUSTER_ICON_NODES = {
   plus: (

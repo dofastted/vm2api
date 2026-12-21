@@ -1,4 +1,4 @@
-import { memo, type CSSProperties, type ReactNode } from 'react'
+import { lazy, memo, Suspense, type CSSProperties, type ReactNode } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import type { UsageAccountRow } from '@/types/panel-usage'
 import type { Vm } from '@/types/panel-vm'
@@ -17,13 +17,11 @@ import { tierVisual } from '@/lib/tier-visual'
 import { cn } from '@/lib/utils'
 import { isCodexVm } from '@/lib/vm-kind'
 import {
-  claudeTier,
   credentialStatus,
   isRestrictedSchedule,
   poolStatus,
   restrictionBadgeText,
   restrictionCopy,
-  seatTitle,
   vmFailedAt,
   vmManuallyOff,
 } from '@/lib/vm-status'
@@ -33,11 +31,10 @@ import { StatusMark } from '@/components/status-mark'
 import { GeminiMockBadge, SupplierBadge } from '@/features/afo/supplier-badge'
 import { meQueryOptions } from '@/features/auth/queries'
 import { ProxyChip } from '@/features/proxies/proxy-chip'
-import { AutoStopBadge } from '@/features/vm/auto-stop-badge'
 import {
   GeminiInlineQuotaPanel,
   GeminiProjectChip,
-} from '@/features/vm/gemini-account-quota'
+} from '@/features/vm/gemini-account-quota-lazy'
 import { OpenAiDegradationBadge } from '@/features/vm/openai-degradation-badge'
 import { CodexQuotaRetry } from '@/features/vm/openai-quota-actions'
 import {
@@ -54,11 +51,15 @@ import { VmActionMenu } from '@/features/vm/vm-action-menu'
 import { useVmActions } from '@/features/vm/vm-actions-context'
 import type { VmPageTheme } from '@/features/vm/vm-page-theme'
 import { useVmPerms } from '@/features/vm/vm-perms'
-import {
-  bladeState,
-  rackCapacity,
-  type BladeState,
-} from '@/features/vm/vm-rack-model'
+import { bladeState, type BladeState } from '@/features/vm/vm-rack-model'
+import { VmSeats } from '@/features/vm/vm-seats'
+
+// 只有个别槽位才会出现的部件，等真的要画时再下载。
+const AutoStopBadge = lazy(() =>
+  import('@/features/vm/auto-stop-badge').then((m) => ({
+    default: m.AutoStopBadge,
+  }))
+)
 
 export type RackSize = 's' | 'm' | 'l'
 
@@ -89,22 +90,6 @@ const CREDENTIAL_DEATH =
 export function tierStyle(vm: Vm): CSSProperties | undefined {
   const skin = tierVisual(vm)
   return TIER_VARS[skin.accent ?? skin.key]
-}
-
-export function TierBadge({ vm, className }: { vm: Vm; className?: string }) {
-  const skin = tierVisual(vm)
-  if (skin.key === 'none') return null
-  return (
-    <span
-      className={cn(
-        'inline-flex h-[18px] shrink-0 items-center rounded-[5px] px-1.5 text-[10px] leading-none font-bold tracking-[0.04em] uppercase',
-        skin.badge,
-        className
-      )}
-    >
-      {claudeTier(vm).label}
-    </span>
-  )
 }
 
 export const BLADE_STATE_CLASS: Record<BladeState, string> = {
@@ -277,88 +262,6 @@ export function GeminiSlotStatus({
   )
 }
 
-/** Claude 展示会话占位，GPT 和 Gemini 展示在途请求与并发上限。 */
-export function VmSeats({
-  vm,
-  compact = false,
-}: {
-  vm: Vm
-  compact?: boolean
-}) {
-  const capacity = rackCapacity(vm)
-  if (!capacity) return null
-  const { kind, used, max } = capacity
-  if (used == null)
-    return <span title='控制面在途请求数未知'>在途 —/{max}</span>
-  const queued = Number(vm.queue_depth) || 0
-  const codexSessionActive =
-    Number(vm.sessions?.active ?? vm.session_active ?? 0) || 0
-  const codexSessionMax =
-    Number(vm.sessions?.max ?? vm.session_max ?? vm.max_sessions ?? 0) || 0
-  const share = (n: number) => (max > 0 ? Math.min(100, (n / max) * 100) : 0)
-  const active = share(used)
-  return (
-    <span
-      className={cn(
-        'inline-flex min-w-0 items-center overflow-hidden whitespace-nowrap',
-        compact ? 'gap-1' : 'gap-1.5'
-      )}
-      title={
-        kind === 'codex'
-          ? `GPT 在途请求 ${used}/${max}（并发上限） · 会话占用 ${codexSessionActive}/${codexSessionMax > 0 ? codexSessionMax : '不限'}${queued ? ` · 排队 ${queued}` : ''}`
-          : queued
-            ? `${seatTitle(vm)}；排队 ${queued} = 粘住本机、等本机会话占位释放的请求数`
-            : seatTitle(vm)
-      }
-    >
-      {compact ? null : <span>{kind === 'claude' ? '会话占位' : '在途'}</span>}
-      <span
-        aria-hidden='true'
-        className={cn(
-          'relative h-1.5 shrink-0 overflow-hidden rounded-full track-recessed',
-          compact ? (kind === 'codex' ? 'w-5' : 'w-7') : 'w-12'
-        )}
-      >
-        <i
-          className='absolute inset-y-0 left-0 bg-primary motion-safe:transition-[width] motion-safe:duration-300'
-          style={{ width: `${active}%` }}
-        />
-      </span>
-      <span className='shrink-0 tabular-nums'>
-        <b
-          className={cn(
-            'font-semibold',
-            max > 0 && used >= max
-              ? 'text-[color:var(--status-caution)]'
-              : 'text-foreground'
-          )}
-        >
-          {used}
-        </b>
-        /{max}
-      </span>
-      {kind === 'codex' ? (
-        <span
-          className={cn(
-            'min-w-0 truncate tabular-nums',
-            codexSessionMax > 0 &&
-              codexSessionActive >= codexSessionMax &&
-              'text-[color:var(--status-caution)]'
-          )}
-        >
-          会话 {codexSessionActive}/
-          {codexSessionMax > 0 ? codexSessionMax : compact ? '∞' : '不限'}
-        </span>
-      ) : null}
-      {queued ? (
-        <span className='shrink-0 font-medium text-[color:var(--status-warn)] tabular-nums'>
-          {compact ? `+${queued}` : `排队 ${queued}`}
-        </span>
-      ) : null}
-    </span>
-  )
-}
-
 function Callout({
   tone,
   title,
@@ -479,13 +382,15 @@ export function BladeCallout({
           ) : null}
           {vm.auto_stop?.state === 'pending' ||
           vm.auto_stop?.state === 'completed' ? (
-            <AutoStopBadge
-              vmId={vm.id}
-              isGemini
-              autoStop={vm.auto_stop}
-              canCancel={Boolean(perms.power || perms.admin)}
-              compact
-            />
+            <Suspense fallback={null}>
+              <AutoStopBadge
+                vmId={vm.id}
+                isGemini
+                autoStop={vm.auto_stop}
+                canCancel={Boolean(perms.power || perms.admin)}
+                compact
+              />
+            </Suspense>
           ) : null}
           {lifeLine(vm, accounts)}
         </Callout>
@@ -574,12 +479,14 @@ export function BladeCallout({
         ) : null}
         {vm.auto_stop?.state === 'pending' ||
         vm.auto_stop?.state === 'completed' ? (
-          <AutoStopBadge
-            vmId={vm.id}
-            autoStop={vm.auto_stop}
-            canCancel={Boolean(perms.power || perms.admin)}
-            compact
-          />
+          <Suspense fallback={null}>
+            <AutoStopBadge
+              vmId={vm.id}
+              autoStop={vm.auto_stop}
+              canCancel={Boolean(perms.power || perms.admin)}
+              compact
+            />
+          </Suspense>
         ) : null}
         {lifeLine(vm, accounts)}
       </Callout>

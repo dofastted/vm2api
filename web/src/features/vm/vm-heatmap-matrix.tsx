@@ -72,6 +72,7 @@ import {
   vmTodayStats,
   vmTotalCost,
 } from '@/lib/vm-usage'
+import { useBoolFlag } from '@/hooks/use-bool-flag'
 import { useNow } from '@/hooks/use-now'
 import {
   DEFAULT_VIRTUAL_WINDOW_RECT,
@@ -99,7 +100,7 @@ import {
 import { PlatformMark, SlotCodeBadge } from '@/features/vm/vm-account-identity'
 import { VmActionMenu } from '@/features/vm/vm-action-menu'
 import { useVmActions } from '@/features/vm/vm-actions-context'
-import type { VmBatchSelection } from '@/features/vm/vm-batch-model'
+import type { VmBatchSelection } from '@/features/vm/vm-batch-selection'
 import {
   vmWindows,
   ZONES,
@@ -244,25 +245,6 @@ function buildCardMetrics(
     spend: vmTotalCost(vm, accounts),
     displayName,
   }
-}
-
-export function useBoolFlag(key: string, fallback: boolean) {
-  const [on, setOn] = useState(() => {
-    try {
-      const raw = localStorage.getItem(key)
-      return raw == null ? fallback : raw === '1'
-    } catch {
-      return fallback
-    }
-  })
-  useEffect(() => {
-    try {
-      localStorage.setItem(key, on ? '1' : '0')
-    } catch {
-      /* 隐私模式写不进去仅当前会话生效 */
-    }
-  }, [key, on])
-  return [on, setOn] as const
 }
 
 export function compactGeminiPlanBadge(plan: string | null): string | null {
@@ -790,7 +772,7 @@ const HeatCard = memo(function HeatCard({
                   className='relative z-[1] inline-flex items-center gap-0.5 underline underline-offset-2 hover:opacity-80'
                 >
                   {googleBadge.urlLabel}
-                  <ExternalLink className='size-2.5 shrink-0' aria-hidden />
+                  <ExternalLink className='size-3 shrink-0' aria-hidden />
                 </a>
               ) : null}
             </span>
@@ -1270,9 +1252,9 @@ export function VmHeatmapMatrix({
               <span>{chip.label}</span>
               {active ? (
                 sort.dir > 0 ? (
-                  <ArrowUp className='size-2.5' />
+                  <ArrowUp className='size-3' />
                 ) : (
-                  <ArrowDown className='size-2.5' />
+                  <ArrowDown className='size-3' />
                 )
               ) : null}
             </button>

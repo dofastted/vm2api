@@ -1,5 +1,5 @@
 import type { Vm } from '@/types/panel-vm'
-import { renderToStaticMarkup } from 'react-dom/server'
+import { renderToReadableStream, renderToStaticMarkup } from 'react-dom/server'
 import { toast } from 'sonner'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { api } from '@/lib/api'
@@ -81,7 +81,11 @@ vi.mock('@/features/vm/vm-actions-context', () => ({
 it('offers a quota-only retry for an unprobed GPT slot', async () => {
   vi.clearAllMocks()
   mocks.mutations.length = 0
-  const html = renderToStaticMarkup(<BladeCallout vm={vm} state='unprobed' />)
+  const stream = await renderToReadableStream(
+    <BladeCallout vm={vm} state='unprobed' />
+  )
+  await stream.allReady
+  const html = await new Response(stream).text()
   expect(html).toContain('刷新额度')
   expect(html).not.toContain('刷新并探测')
   vi.mocked(api).mockResolvedValue({})
