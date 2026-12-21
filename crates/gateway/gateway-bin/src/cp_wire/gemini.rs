@@ -3246,7 +3246,7 @@ mod tests {
                     "last_inference": null,
                     "max_concurrency": 4,
                     "max_sessions": 8,
-                    "models": ["gemini-2.5-pro", "gemini-2.5-flash"],
+                    "models": ["gemini-2.5-pro", "gemini-2.5-flash", "gemini-4-neon-low", "gemini-4-neon-high", "gemini-3.1-pro-high", "gemini-3.1-pro-low", "gemini-3-flash", "gemini-3.1-flash-image"],
                     "models_discovered": ["gemini-2.5-pro", "gemini-2.5-flash"],
                     "proxy_id": format!("px-{:02}", i % 10),
                     "runtime_ready": true,
@@ -3314,9 +3314,33 @@ mod tests {
         let (svc, _pers) = make_proxy_service(Vec::new());
         let mut deps = GeminiPanelDeps::new(host_client.clone(), Arc::new(StubMaintenance));
         deps.proxy_pool = Some(Arc::new(ServiceProxyView::new(svc)));
+        deps.catalog = Arc::new(GeminiEnvCatalog {
+            policy: Arc::new(vm2_catalog::Live::new(
+                vm2_catalog::gemini_policy::policy::ModelPolicy::seed(),
+            )),
+        });
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&reads);
+        let io_thread = std::thread::current().id();
+        deps.scheduler = Arc::new(DispatchSchedulerView {
+            engine: Arc::new(SchedulerEngine::new(
+                scheduler_core::EngineOptions::default(),
+            )),
+            on_resync: Arc::new(|_| {}),
+            routing: Arc::new(move || {
+                assert_ne!(
+                    std::thread::current().id(),
+                    io_thread,
+                    "inventory projection must leave the admission I/O thread"
+                );
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                json!({"pool":{"reset_priority":true}})
+            }),
+        });
         let panel = Arc::new(GeminiPanel::new(deps));
 
         // 1. Real `GET /api/panel/gemini` over >1.5 MiB UDS response -> available=true, 150 envs!
+        let started = std::time::Instant::now();
         let auth = admin_auth();
         let (status, doc) = resp_json(
             vm2_gemini_admin::axum_routes::dispatch_buffered(
@@ -3343,6 +3367,8 @@ mod tests {
             "GET /api/panel/gemini must return all 150 environments"
         );
 
+        eprintln!("150-env UDS inventory {:?}", started.elapsed());
+        assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 1);
         // 2. Real chunked >1.5 MiB `/list` -> `GET /api/panel/suppliers` aggregation includes all 150 Gemini suppliers!
         let listed = HostApi::call(host_client.as_ref(), "list", json!({}))
             .await

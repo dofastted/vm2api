@@ -280,6 +280,8 @@ pub struct GeminiPanel {
     env_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Inventory SWR cache (`inventoryCache`, `inventoryInflight`, `inventoryEpoch`).
     pub(crate) inv: Mutex<envs::InvState>,
+    /// Bound CPU work independently of the host RPCs and the gateway's Tokio workers.
+    inventory_cpu: Arc<tokio::sync::Semaphore>,
     /// `pendingGeminiSeats`: proxy id -> creates/moves in flight holding a seat.
     pub(crate) pending_seats: Mutex<HashMap<String, usize>>,
     /// `reservedAutoProxyIds` / `reservedAutoProxyIps` (automatic picks in flight).
@@ -303,6 +305,7 @@ impl GeminiPanel {
             last_good: LastGoodInventory::new(),
             env_locks: Mutex::new(HashMap::new()),
             inv: Mutex::new(envs::InvState::default()),
+            inventory_cpu: Arc::new(tokio::sync::Semaphore::new(2)),
             usage_probe: Mutex::new(None),
             pending_seats: Mutex::new(HashMap::new()),
             auto_reservations: Mutex::new((Vec::new(), Vec::new())),

@@ -169,6 +169,8 @@ pub(crate) struct InvCtx {
     /// `None` = no supplier store.
     suppliers: Option<HashMap<String, Value>>,
     runtime: HashMap<String, Value>,
+    reset_priority: bool,
+    inflight: HashMap<String, Value>,
     /// One copy of the proxy pool per load, shared by the overlay digest, every row's view and the
     /// cache hits of that load (never one pool lock per environment).
     proxies: Option<Arc<ProxySnapshot>>,
@@ -405,6 +407,11 @@ impl GeminiPanel {
             prefs: self.deps.prefs.snapshot(),
             suppliers: self.deps.supplier_tags.as_ref().map(|s| s.map()),
             runtime: self.deps.scheduler.environment_restrictions(env_ids),
+            reset_priority: self.deps.scheduler.reset_priority(),
+            inflight: env_ids
+                .iter()
+                .filter_map(|id| self.deps.scheduler.inflight_of(id).map(|v| (id.clone(), v)))
+                .collect(),
             proxies,
             slots,
         }
@@ -494,7 +501,11 @@ impl GeminiPanel {
             billing_ready: self.deps.billing.is_some(),
             owner_user_id: owner,
             usage: opts.usage,
-            inflight: self.deps.scheduler.inflight_of(id),
+            inflight: match ctx {
+                Some(c) => c.inflight.get(id).cloned(),
+                None => self.deps.scheduler.inflight_of(id),
+            },
+            reset_priority: ctx.map(|c| c.reset_priority),
             scheduler: Some(self.deps.scheduler.as_ref()),
             now_ms: now,
             slot_pref: Some(pref),
@@ -540,7 +551,7 @@ impl GeminiPanel {
                     .as_bool()
                     .unwrap_or(false),
             ),
-            Value::Bool(self.deps.scheduler.reset_priority()),
+            Value::Bool(ctx.reset_priority),
         ]);
         let mut items = vec![global.clone()];
         let mut rows = HashMap::new();
@@ -576,7 +587,7 @@ impl GeminiPanel {
                 owner.map_or(Value::Null, Value::from),
                 supplier,
                 proxy_digest.map_or(Value::Null, |u| Value::from(sha256_hex(&u))),
-                self.deps.scheduler.inflight_of(&id).unwrap_or(Value::Null),
+                ctx.inflight.get(&id).cloned().unwrap_or(Value::Null),
                 ctx.prefs.resolved(&id),
                 ctx.prefs.get(&id)["subscription_expires_account"].clone(),
                 rf("restriction"),
@@ -642,7 +653,6 @@ impl GeminiPanel {
             .and_then(Value::as_array)
             .map(Vec::as_slice)
             .unwrap_or_default();
-        self.deps.slot_sync.sync_for_read(envs, true);
         // Views are reused row by row across reprojections and fresh `list` responses alike:
         // adding one account renders that account only instead of all 50+.
         let reuse = previous.filter(|p| p.overlay_global == overlay.global);
@@ -747,6 +757,28 @@ impl GeminiPanel {
         self.deps.inventory_swr_ms.map_or(2_000, |v| v.max(0))
     }
 
+    // A single poll can spend seconds in catalog projection, cloning and ETag computation.
+    // Keep the permit in the blocking task even if the HTTP caller times out.
+    async fn inventory_work<T: Send + 'static>(
+        self: &Arc<Self>,
+        work: impl FnOnce(&Self) -> Result<T, PanelError> + Send + 'static,
+    ) -> Result<T, PanelError> {
+        let permit = tokio::time::timeout(
+            INVENTORY_LOAD_TIMEOUT,
+            self.inventory_cpu.clone().acquire_owned(),
+        )
+        .await
+        .map_err(|_| PanelError::host("gemini_host_timeout", 504))?
+        .map_err(|_| PanelError::host("gemini_host_unavailable", 503))?;
+        let panel = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            work(&panel)
+        })
+        .await
+        .map_err(|_| PanelError::host("gemini_host_unavailable", 503))?
+    }
+
     fn stale_ms(&self) -> i64 {
         let swr = self.swr_ms();
         if swr > 0 {
@@ -825,29 +857,36 @@ impl GeminiPanel {
         .await;
         let billing_ms = billing_started.elapsed().as_millis();
         let pg_queries = slots.as_ref().map_or(0, |b| b.queries);
-        let billing = Arc::new(billing);
-        let overlay_started = Instant::now();
-        let ctx = self.inventory_ctx(&live_ids, slots.map(Arc::new), proxies);
-        let overlay = self.compute_overlay(&view["environments"], &ctx);
-        let overlay_ms = overlay_started.elapsed().as_millis();
-        let previous = if force_refresh {
-            None
-        } else {
-            self.inv.lock().last.clone()
-        };
-        let project_started = Instant::now();
-        let entry = Arc::new(self.project_entry(
-            ctx.now,
-            Arc::new(view),
-            subscription,
-            billing,
-            overlay,
-            &ctx,
-            previous.as_deref(),
-        )?);
-        let project_ms = project_started.elapsed().as_millis();
-        let total_ms = started.elapsed().as_millis();
         let envs = live_ids.len();
+        // An overlay-only refresh has no new host metadata to persist.
+        if let Some(rows) = view["environments"].as_array() {
+            self.deps.slot_sync.sync_for_read(rows, true);
+        }
+        let (entry, overlay_ms, project_ms) = self
+            .inventory_work(move |panel| {
+                let overlay_started = Instant::now();
+                let ctx = panel.inventory_ctx(&live_ids, slots.map(Arc::new), proxies);
+                let overlay = panel.compute_overlay(&view["environments"], &ctx);
+                let overlay_ms = overlay_started.elapsed().as_millis();
+                let previous = if force_refresh {
+                    None
+                } else {
+                    panel.inv.lock().last.clone()
+                };
+                let project_started = Instant::now();
+                let entry = Arc::new(panel.project_entry(
+                    ctx.now,
+                    Arc::new(view),
+                    subscription,
+                    Arc::new(billing),
+                    overlay,
+                    &ctx,
+                    previous.as_deref(),
+                )?);
+                Ok((entry, overlay_ms, project_started.elapsed().as_millis()))
+            })
+            .await?;
+        let total_ms = started.elapsed().as_millis();
         if total_ms >= INVENTORY_SLOW_MS {
             tracing::warn!(
                 envs,
@@ -946,6 +985,37 @@ impl GeminiPanel {
         self.register_load(&mut st, forced)
     }
 
+    fn refresh_overlay(&self, base: Arc<InvEntry>) -> Result<Arc<InvEntry>, PanelError> {
+        let ids = env_ids_of(&base.raw_view["environments"]);
+        // The load's own pool copy: a cache hit costs no pool lock at all.
+        let ctx = self.inventory_ctx(&ids, base.slots.clone(), base.proxies.clone());
+        let current = self.compute_overlay(&base.raw_view["environments"], &ctx);
+        let any_row_expired = base.row_keys.iter().any(|(id, (_, rendered))| {
+            base.views_by_id
+                .get(id)
+                .is_some_and(|kept| row_needs_reproject(kept, id, *rendered, &ctx))
+        });
+        if current.stamp != base.overlay_stamp || any_row_expired {
+            let re = Arc::new(self.project_entry(
+                base.at,
+                base.raw_view.clone(),
+                base.subscription.clone(),
+                base.billing.clone(),
+                current,
+                &ctx,
+                Some(&base),
+            )?);
+            let mut st = self.inv.lock();
+            if st.cache.as_ref().is_some_and(|c| Arc::ptr_eq(c, &base)) {
+                st.cache = Some(re.clone());
+                st.last = Some(re.clone());
+            }
+            drop(st);
+            return Ok(re);
+        }
+        Ok(base)
+    }
+
     /// `GET /api/panel/gemini`.
     pub(super) async fn inventory(
         self: &Arc<Self>,
@@ -961,7 +1031,7 @@ impl GeminiPanel {
             _ => None,
         };
         let swr = self.swr_ms();
-        let (mut base, cache_status): (Arc<InvEntry>, &str) = if swr > 0 && !bypass {
+        let (base, cache_status): (Arc<InvEntry>, &str) = if swr > 0 && !bypass {
             enum Plan {
                 Use(Arc<InvEntry>, &'static str),
                 Await(SharedLoad, &'static str),
@@ -989,7 +1059,11 @@ impl GeminiPanel {
                 }
             };
             match plan {
-                Plan::Use(entry, status) => (entry, status),
+                Plan::Use(entry, status) => (
+                    self.inventory_work(move |p| p.refresh_overlay(entry))
+                        .await?,
+                    status,
+                ),
                 Plan::Await(f, status) => (f.await?, status),
             }
         } else if bypass {
@@ -1002,35 +1076,6 @@ impl GeminiPanel {
             let entry = self.clone().bounded_load(false, epoch, seq).await?;
             (entry, "miss")
         };
-        if cache_status == "hit" || cache_status == "stale" {
-            let ids = env_ids_of(&base.raw_view["environments"]);
-            // The load's own pool copy: a cache hit costs no pool lock at all.
-            let ctx = self.inventory_ctx(&ids, base.slots.clone(), base.proxies.clone());
-            let current = self.compute_overlay(&base.raw_view["environments"], &ctx);
-            let any_row_expired = base.row_keys.iter().any(|(id, (_, rendered))| {
-                base.views_by_id
-                    .get(id)
-                    .is_some_and(|kept| row_needs_reproject(kept, id, *rendered, &ctx))
-            });
-            if current.stamp != base.overlay_stamp || any_row_expired {
-                let re = Arc::new(self.project_entry(
-                    base.at,
-                    base.raw_view.clone(),
-                    base.subscription.clone(),
-                    base.billing.clone(),
-                    current,
-                    &ctx,
-                    Some(&base),
-                )?);
-                let mut st = self.inv.lock();
-                if st.cache.as_ref().is_some_and(|c| Arc::ptr_eq(c, &base)) {
-                    st.cache = Some(re.clone());
-                    st.last = Some(re.clone());
-                }
-                drop(st);
-                base = re;
-            }
-        }
         let full = base.body["data"].clone();
         let (inventory, body, etag) = if filter_owner.is_some() || filter_supplier.is_some() {
             let suppliers = filter_supplier
