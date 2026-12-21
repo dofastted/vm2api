@@ -3048,9 +3048,11 @@ impl UnifiedPreDispatchGate {
                         is_gemini_scope,
                     )
             };
+            tracing::debug!(target: "gateway_dispatch::risk_lookup", request_id = %input.request_id);
             let ban = match cached {
                 Some(hit) => hit,
                 None => {
+                    tracing::debug!(target: "gateway_dispatch::risk_ban_miss", request_id = %input.request_id);
                     let mut fetched = self.store.find_device_or_session_ban(&principal).await?;
                     if let Some(ref candidate) = fetched {
                         if !is_active_enforced(candidate)
@@ -3080,6 +3082,7 @@ impl UnifiedPreDispatchGate {
                             }
                         }
                     }
+                    tracing::debug!(target: "gateway_dispatch::risk_publish", request_id = %input.request_id);
                     if let Ok(mut g) = self.ban_cache.write() {
                         g.insert(cache_key, fetched.clone(), now_ms);
                     }
@@ -3158,6 +3161,7 @@ impl UnifiedPreDispatchGate {
             }
         }
 
+        tracing::debug!(target: "gateway_dispatch::risk_snapshot", request_id = %input.request_id);
         // Tier 1.2b: Snapshot refusal guards exact + MinHash check offloaded to spawn_blocking
         if !input.is_auto_mode_classifier {
             if let Some(text) = input.refusal_text.as_ref().filter(|text| {
@@ -3169,6 +3173,7 @@ impl UnifiedPreDispatchGate {
                 let index = self.guard_index_for(snapshot.loaded_at_ms, &snapshot.refusal_guards);
                 let model_owned = input.model.to_string();
                 let text_owned = text.clone();
+                tracing::debug!(target: "gateway_dispatch::risk_snapshot_scan", request_id = %input.request_id);
                 let guard_match = tokio::task::spawn_blocking(move || {
                     find_refusal_guard_match(
                         &index,
@@ -3203,6 +3208,7 @@ impl UnifiedPreDispatchGate {
             }
         }
 
+        tracing::debug!(target: "gateway_dispatch::risk_chunks", request_id = %input.request_id);
         // Check chunks once here for both runtimes. Only this layer has the authenticated
         // principal, and the fused engine repeats its own Tier 1 checks during run_gate.
         let principal_hash = principal_hash_hex(&gateway_store::canonical_principal_id(&principal));
@@ -3229,6 +3235,7 @@ impl UnifiedPreDispatchGate {
             }
         }
 
+        tracing::debug!(target: "gateway_dispatch::risk_replay", request_id = %input.request_id);
         // Tier 1.3: Exact-resend upstream 400 guard (`vm2-risk::replay400`)
         if let (Some(vm2), Some(ctx)) = (self.vm2_engine.as_ref(), body_ctx) {
             let upstream_400_on =

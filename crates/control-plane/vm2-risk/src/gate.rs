@@ -209,7 +209,9 @@ pub fn match_stored_refusal(
             });
         }
     }
-    if !opts.use_fingerprints {
+    // Device enforcement above does not depend on stored prompt guards.
+    // Avoid normalizing the entire request when nothing can match it.
+    if !opts.use_fingerprints || !index.has_guard_records() {
         return None;
     }
     let fingerprint = opts
@@ -226,7 +228,7 @@ pub fn match_stored_refusal(
             row: Some(guard_record_value(&rec)),
         });
     }
-    if !opts.similarity_enabled {
+    if !opts.similarity_enabled || !index.has_guard_signatures() {
         return None;
     }
     let signature = refusal_request_signature(req.inbound, req.body)?;
@@ -734,3 +736,7 @@ pub fn match_value(m: &RefusalMatch) -> Value {
     }
     o.set("row", m.row.clone().unwrap_or(Value::Null)).done()
 }
+
+#[cfg(test)]
+#[path = "gate_tests.rs"]
+mod tests;

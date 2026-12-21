@@ -1,5 +1,7 @@
 # Rust 业务流与 PostgreSQL、Redis 迁移跟踪
 
+**P0-9**　[入站协调保留版](p09-retained.md)记录 Redis RPM 校窗计数、拒绝索引检查和复测范围。
+
 **P0 进展**　[代码 #4772](https://github.com/dofastted/vm2api/pull/4772) 已同步 `dev b7564d184`，保留调度器 056、次数预留 057，代理迁移与 [#4645](https://github.com/dofastted/vm2api/pull/4645) 统一为 058。[双网关执行位授权与性能](execution.md)记录 P0-4 和 P0-5。共享模式默认关闭。[硬额度及迁移边界](p0.md)与以下首轮审计基线分开阅读。
 
 本次以 `dev` 的 [1b8c73783](https://github.com/dofastted/vm2api/commit/1b8c73783) 为基线，日期取该提交的 2026-12-21。另查 [#4645 的 0284fff8c](https://github.com/dofastted/vm2api/pull/4645)，其独有改动单独列出。项目里的 PG 指 PostgreSQL。下表描述仓库默认行为，线上路由、缓存开关和数据库版本没有实测。

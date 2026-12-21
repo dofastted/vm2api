@@ -53,6 +53,13 @@ impl Probe {
     fn mark(&self, id: String, phase: &'static str, at: Instant, f: Fields) {
         let mut map = self.0.lock();
         let t = map.entry(id).or_default();
+        // The fused engine checks Tier 1 again during review. Attribute
+        // only the first config read to the pre-dispatch refusal check.
+        let phase = if phase == "risk_config_ready" && t.marks.contains_key("risk_snapshot") {
+            "review_config_ready"
+        } else {
+            phase
+        };
         assert!(
             t.marks.insert(phase, at).is_none(),
             "duplicate phase {phase}"

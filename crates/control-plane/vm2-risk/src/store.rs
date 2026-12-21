@@ -26,6 +26,13 @@ pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub trait RiskReads: Send + Sync {
     /// `RefusalDeviceBlocksRepo.get(deviceId)`: a running timed ban.
     fn device_get(&self, device_id: &str, now_ms: i64) -> Option<DeviceBanRecord>;
+    /// Stores without an authoritative emptiness check always run matching.
+    fn has_guard_records(&self) -> bool {
+        true
+    }
+    fn has_guard_signatures(&self) -> bool {
+        true
+    }
     /// `RefusalGuardsRepo.get(fingerprint)`.
     fn guard_get(&self, fingerprint: &str, now_ms: i64) -> GuardLookup;
     /// `RefusalGuardsRepo.nearest(signature, threshold)`.
@@ -60,6 +67,12 @@ impl<T: RiskReads + ?Sized> RiskReads for Arc<T> {
     fn device_get(&self, device_id: &str, now_ms: i64) -> Option<DeviceBanRecord> {
         (**self).device_get(device_id, now_ms)
     }
+    fn has_guard_records(&self) -> bool {
+        (**self).has_guard_records()
+    }
+    fn has_guard_signatures(&self) -> bool {
+        (**self).has_guard_signatures()
+    }
     fn guard_get(&self, fingerprint: &str, now_ms: i64) -> GuardLookup {
         (**self).guard_get(fingerprint, now_ms)
     }
@@ -79,6 +92,12 @@ impl<T: RiskReads + ?Sized> RiskReads for Arc<T> {
 impl RiskReads for RiskIndex {
     fn device_get(&self, device_id: &str, now_ms: i64) -> Option<DeviceBanRecord> {
         RiskIndex::device_get(self, device_id, now_ms)
+    }
+    fn has_guard_records(&self) -> bool {
+        RiskIndex::has_guard_records(self)
+    }
+    fn has_guard_signatures(&self) -> bool {
+        RiskIndex::has_guard_signatures(self)
     }
     fn guard_get(&self, fingerprint: &str, now_ms: i64) -> GuardLookup {
         RiskIndex::guard_get(self, fingerprint, now_ms)
@@ -138,6 +157,12 @@ impl RiskBackend {
 impl RiskReads for RiskBackend {
     fn device_get(&self, device_id: &str, now_ms: i64) -> Option<DeviceBanRecord> {
         self.index().device_get(device_id, now_ms)
+    }
+    fn has_guard_records(&self) -> bool {
+        self.index().has_guard_records()
+    }
+    fn has_guard_signatures(&self) -> bool {
+        self.index().has_guard_signatures()
     }
     fn guard_get(&self, fingerprint: &str, now_ms: i64) -> GuardLookup {
         self.index().guard_get(fingerprint, now_ms)

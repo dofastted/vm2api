@@ -1303,6 +1303,7 @@ impl Vm2RiskEngine {
         body_ctx: Option<&PreDispatchBodyContext<'_>>,
     ) -> Option<Decision> {
         let cfg = self.current_gate_config();
+        tracing::debug!(target: "gateway_dispatch::risk_config_ready", %request_id);
         let inbound_js = build_review_body_for_protocol(
             protocol,
             model,

@@ -704,6 +704,16 @@ impl RiskIndex {
 
     // ------------------------------------------------------------------ refusal fingerprints
 
+    // A read under the same lock as reload and incremental changes. Do not
+    // memoize an empty index across requests or scan expiration times here.
+    pub(crate) fn has_guard_records(&self) -> bool {
+        !self.guards.read().by_fp.is_empty()
+    }
+
+    pub(crate) fn has_guard_signatures(&self) -> bool {
+        !self.guards.read().signatures.is_empty()
+    }
+
     /// `RefusalGuardsRepo.get(fp)`.
     pub fn guard_get(&self, fingerprint: &str, now_ms: i64) -> GuardLookup {
         if fingerprint.is_empty() {
