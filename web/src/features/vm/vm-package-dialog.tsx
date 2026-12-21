@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type RefObject } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
@@ -17,7 +17,6 @@ import { meQueryOptions } from '@/features/auth/queries'
 import { fetchGeminiPackage } from '@/features/import/gemini-operations'
 import { vmQueryOptions } from '@/features/vm/queries'
 import { PackageFacts } from '@/features/vm/vm-package-view'
-import { restoreDialogFocus } from './dialog-focus'
 
 function packageFilename(id: string, kind: 'vm' | 'gemini' = 'vm') {
   const d = new Date()
@@ -70,13 +69,11 @@ export function VmPackageDialog({
   kind = 'vm',
   open,
   onOpenChange,
-  returnFocusRef,
 }: {
   vmId: string
   kind?: 'vm' | 'gemini'
   open: boolean
   onOpenChange: (v: boolean) => void
-  returnFocusRef?: RefObject<HTMLElement | null>
 }) {
   const isGemini = kind === 'gemini'
   const qc = useQueryClient()
@@ -146,10 +143,7 @@ export function VmPackageDialog({
         }
       }}
     >
-      <DialogContent
-        className='max-h-[90dvh] gap-4 overflow-y-auto p-4 sm:max-w-4xl sm:gap-5 sm:p-6'
-        onCloseAutoFocus={restoreDialogFocus(returnFocusRef)}
-      >
+      <DialogContent className='max-h-[90dvh] gap-4 overflow-y-auto p-4 sm:max-w-4xl sm:gap-5 sm:p-6'>
         <DialogHeader>
           <DialogTitle className='text-xl tracking-tight'>
             {isGemini ? '导出 Gemini 完整环境包' : '完整虚拟机信息'}

@@ -17,16 +17,16 @@ import { prepareLoginTerminal } from './login-terminal-start'
 
 /**
  * Native CC obtains the grant; the panel importer remains its owner.
+ * 以账号 tab 内嵌面板呈现（非 Dialog）：授权期间可自由切换到「桌面」
+ * tab 完成浏览器登录再切回——授权链接、交互终端与提交状态随 tab 保活。
  */
 export function ClaudeLogin({
   vm,
   disabled,
-  desktopSupported,
   onLogin,
 }: {
   vm: Vm
   disabled?: boolean
-  desktopSupported?: boolean
   onLogin: (result: LoginCommit) => void | Promise<void>
 }) {
   const [expanded, setExpanded] = useState(false)
@@ -84,9 +84,7 @@ export function ClaudeLogin({
     <div className='space-y-2'>
       <p className='text-xs text-muted-foreground'>
         使用随 CRAG 发布的官方 Claude Code 交互登录，凭证由面板保存与同步。
-        {desktopSupported
-          ? '生成链接后可打开「浏览器桌面」完成登录，再切回粘贴授权码。'
-          : null}
+        授权面板内嵌在本页：生成链接后可先切到「桌面」标签页完成登录，再切回粘贴授权码。
       </p>
       <Button
         type='button'
@@ -166,7 +164,7 @@ export function ClaudeLogin({
                 ) : null}
               </div>
               <p className='text-xs text-muted-foreground'>
-                请在使用当前实例所绑代理出口的浏览器中打开链接。
+                请在使用当前实例所绑代理出口的浏览器中打开链接（「桌面」标签页内置浏览器默认走当前实例出口）。
               </p>
             </div>
             <form

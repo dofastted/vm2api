@@ -5,7 +5,6 @@ import {
   validTimezone,
   zoneNowLabel,
 } from '@/lib/timezone'
-import { useNow } from '@/hooks/use-now'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Field } from '@/features/vm/detail-section-primitives'
@@ -30,7 +29,6 @@ export function VmEnvironmentCard({
   onSave,
   onFollowProxy,
 }: VmEnvironmentCardProps) {
-  const now = useNow()
   const current = String(vm.timezone || '')
   const [draft, setDraft] = useState(current)
   // 槽位切换或后端回写新时区后，草稿跟随服务端值重置。
@@ -62,7 +60,7 @@ export function VmEnvironmentCard({
                   '自动'}
               </span>
               <span className='field-metric text-muted-foreground'>
-                {zoneNowLabel(current, now)}
+                {zoneNowLabel(current)}
               </span>
             </span>
           ) : (

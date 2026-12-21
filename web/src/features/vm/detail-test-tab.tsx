@@ -20,28 +20,24 @@ import {
 import { TestChatResultCard } from '@/features/vm/test-chat-result-card'
 import type { TestChatResult } from '@/features/vm/test-chat-types'
 
-type TestParameterProps = {
-  disabled?: boolean
+type VmTestTabProps = {
+  vm: Vm
   models: { id: string; label?: string; display_name?: string }[]
   model: string
   prompt: string
   maxTokens: number
   reasoningEffort: string
-  isCodex?: boolean
-  onModelChange: (value: string) => void
-  onPromptChange: (value: string) => void
-  onMaxTokensChange: (value: number) => void
-  onReasoningEffortChange: (value: string) => void
-}
-
-type VmTestTabProps = TestParameterProps & {
-  vm: Vm
   credType: CredType
+  isCodex?: boolean
   dataplane?: string | null
   cragKernelVersion?: 'legacy' | 'v2' | null
   result: TestChatResult | null
   running: boolean
   modelsRefreshing: boolean
+  onModelChange: (value: string) => void
+  onPromptChange: (value: string) => void
+  onMaxTokensChange: (value: number) => void
+  onReasoningEffortChange: (value: string) => void
   onTest: () => void
   onRefreshModels: () => void
   canRefreshModels?: boolean
@@ -58,93 +54,6 @@ const CODEX_EFFORTS = [
   { id: 'ultra', label: 'ultra' },
 ] as const
 
-export function VmTestParameters({
-  disabled,
-  models,
-  model,
-  prompt,
-  maxTokens,
-  reasoningEffort,
-  isCodex,
-  onModelChange,
-  onPromptChange,
-  onMaxTokensChange,
-  onReasoningEffortChange,
-}: TestParameterProps) {
-  return (
-    <>
-      <div className='space-y-1.5'>
-        <Label>模型</Label>
-        <Select
-          disabled={disabled}
-          value={model || models[0]?.id || ''}
-          onValueChange={onModelChange}
-        >
-          <SelectTrigger>
-            <SelectValue placeholder='选择模型' />
-          </SelectTrigger>
-          <SelectContent>
-            {model && !models.some((item) => item.id === model) ? (
-              <SelectItem value={model}>{model}</SelectItem>
-            ) : null}
-            {models.map((m) => (
-              <SelectItem key={m.id} value={m.id}>
-                {m.label || m.display_name || m.id}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-      </div>
-      <div className='space-y-1.5'>
-        <Label>Prompt</Label>
-        <Textarea
-          disabled={disabled}
-          value={prompt}
-          onChange={(event) => onPromptChange(event.target.value)}
-        />
-      </div>
-      <div className='space-y-1.5'>
-        <Label>{isCodex ? '思考档位' : '思考预算'}</Label>
-        {isCodex ? (
-          <Select
-            disabled={disabled}
-            value={reasoningEffort}
-            onValueChange={onReasoningEffortChange}
-          >
-            <SelectTrigger className='w-40'>
-              <SelectValue placeholder='medium' />
-            </SelectTrigger>
-            <SelectContent>
-              {CODEX_EFFORTS.map((item) => (
-                <SelectItem key={item.id} value={item.id}>
-                  {item.label}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        ) : (
-          <Input
-            disabled={disabled}
-            type='number'
-            min={1}
-            max={128000}
-            className='w-32'
-            value={maxTokens}
-            onChange={(event) => {
-              const value = Number(event.target.value)
-              onMaxTokensChange(
-                !Number.isFinite(value) || value <= 0
-                  ? 8192
-                  : Math.min(128000, Math.max(1, Math.floor(value)))
-              )
-            }}
-          />
-        )}
-      </div>
-    </>
-  )
-}
-
 export function VmTestTab(props: VmTestTabProps) {
   return (
     <TabsContent value='test' className='space-y-3 pt-4'>
@@ -157,6 +66,11 @@ export function VmTestTab(props: VmTestTabProps) {
 export function VmTestPanel(props: VmTestTabProps & { className?: string }) {
   const {
     vm,
+    models,
+    model,
+    prompt,
+    maxTokens,
+    reasoningEffort,
     credType,
     isCodex = false,
     dataplane,
@@ -164,6 +78,10 @@ export function VmTestPanel(props: VmTestTabProps & { className?: string }) {
     result,
     running,
     modelsRefreshing,
+    onModelChange,
+    onPromptChange,
+    onMaxTokensChange,
+    onReasoningEffortChange,
     onTest,
     onRefreshModels,
     canRefreshModels = true,
@@ -177,7 +95,67 @@ export function VmTestPanel(props: VmTestTabProps & { className?: string }) {
           <CardTitle className='text-sm'>发一条测试对话</CardTitle>
         </CardHeader>
         <CardContent className='space-y-3 pt-0'>
-          <VmTestParameters {...props} />
+          <div className='space-y-1.5'>
+            <Label>模型</Label>
+            <Select
+              value={model || models[0]?.id || ''}
+              onValueChange={onModelChange}
+            >
+              <SelectTrigger>
+                <SelectValue placeholder='选择模型' />
+              </SelectTrigger>
+              <SelectContent>
+                {models.map((m) => (
+                  <SelectItem key={m.id} value={m.id}>
+                    {m.label || m.display_name || m.id}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+          <div className='space-y-1.5'>
+            <Label>Prompt</Label>
+            <Textarea
+              value={prompt}
+              onChange={(event) => onPromptChange(event.target.value)}
+            />
+          </div>
+          <div className='space-y-1.5'>
+            <Label>{isCodex ? '思考档位' : '思考预算'}</Label>
+            {isCodex ? (
+              <Select
+                value={reasoningEffort}
+                onValueChange={onReasoningEffortChange}
+              >
+                <SelectTrigger className='w-40'>
+                  <SelectValue placeholder='medium' />
+                </SelectTrigger>
+                <SelectContent>
+                  {CODEX_EFFORTS.map((item) => (
+                    <SelectItem key={item.id} value={item.id}>
+                      {item.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            ) : (
+              <Input
+                type='number'
+                min={1}
+                max={128000}
+                className='w-32'
+                value={maxTokens}
+                onChange={(event) => {
+                  const value = Number(event.target.value)
+                  onMaxTokensChange(
+                    !Number.isFinite(value) || value <= 0
+                      ? 8192
+                      : Math.min(128000, Math.max(1, Math.floor(value)))
+                  )
+                }}
+              />
+            )}
+          </div>
           <div className='space-y-1'>
             <Label>凭证</Label>
             <p className='text-xs text-muted-foreground'>

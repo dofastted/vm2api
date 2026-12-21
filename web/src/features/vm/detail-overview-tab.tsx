@@ -56,7 +56,7 @@ export function periodOf(
   }
 }
 
-export function OpenaiWindowStats({
+function OpenaiWindowStats({
   billing,
   vm,
   lifecycle,
@@ -89,25 +89,18 @@ export function OpenaiWindowStats({
         {windows.map(({ label, row }) => (
           <div key={label} className='rounded-md border px-3 py-2'>
             <div className='text-xs text-muted-foreground'>{label}</div>
-            {row ? (
-              <>
-                {' '}
-                <div className='mt-1 text-lg font-semibold tabular-nums'>
-                  {fmtUsd(row.cost, 2)}
-                </div>
-                <div className='mt-1 space-y-0.5 font-mono text-[11px] text-muted-foreground tabular-nums'>
-                  <div>{fmtNum(row.requests)} req</div>
-                  <div>
-                    入 {fmtNum(row.input)} · 出 {fmtNum(row.output)}
-                  </div>
-                  <div>
-                    缓存 {fmtNum(row.read)} / {fmtNum(row.write)}
-                  </div>
-                </div>
-              </>
-            ) : (
-              <div className='mt-1 text-sm text-muted-foreground'>未提供</div>
-            )}
+            <div className='mt-1 text-lg font-semibold tabular-nums'>
+              {fmtUsd(row?.cost || 0, 2)}
+            </div>
+            <div className='mt-1 space-y-0.5 font-mono text-[11px] text-muted-foreground tabular-nums'>
+              <div>{fmtNum(row?.requests || 0)} req</div>
+              <div>
+                入 {fmtNum(row?.input || 0)} · 出 {fmtNum(row?.output || 0)}
+              </div>
+              <div>
+                缓存 {fmtNum(row?.read || 0)} / {fmtNum(row?.write || 0)}
+              </div>
+            </div>
           </div>
         ))}
         <VmLifetimeMetric

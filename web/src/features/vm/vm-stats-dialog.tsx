@@ -36,12 +36,7 @@ import {
 import { fmtResetClock, resetCountdown } from '@/lib/fable-status'
 import { fmtMs, fmtNum, fmtUsd } from '@/lib/format'
 import { cn } from '@/lib/utils'
-import {
-  isCodexVm,
-  slotCodeOf,
-  slotDisplayTitle,
-  slotRawEmail,
-} from '@/lib/vm-kind'
+import { slotCodeOf, slotDisplayTitle, slotRawEmail } from '@/lib/vm-kind'
 import { accountStatus, vmRunning } from '@/lib/vm-status'
 import {
   fmtHitPct,
@@ -63,9 +58,6 @@ import { SlotIdentity } from '@/components/platform-chip'
 import { StatusMark } from '@/components/status-mark'
 import { CredentialLifecyclePanel } from '@/features/vm/credential-lifecycle-panel'
 import { VmCostByModel } from '@/features/vm/detail-cost-by-model'
-import { OpenaiWindowStats, periodOf } from '@/features/vm/detail-overview-tab'
-import { VmLifetimeMetric } from '@/features/vm/detail-section-primitives'
-import { vmTodayCounts } from '@/features/vm/detail-today'
 import { vmStatsDetailQueryOptions } from '@/features/vm/queries'
 import { riskFg, UsageMeter } from '@/features/vm/usage-meter'
 import {
@@ -728,7 +720,7 @@ function QuotaWindows({
   )
 }
 
-export function StatsBody({
+function StatsBody({
   vm: slot,
   accounts,
 }: {
@@ -742,54 +734,8 @@ export function StatsBody({
   const billing = detail.data?.billing
   const usage = billing?.usage_stats ?? null
   const view = summarizeUsageStats(usage)
-  const todayCounts = vmTodayCounts(vm, billing)
-  const todayPeriod = periodOf(billing, 'today')
-  const today = vmTodayStats(
-    vm.gemini
-      ? vm
-      : {
-          ...vm,
-          today_requests: todayCounts.requests,
-          today_input_tokens: todayCounts.input,
-          today_output_tokens: todayCounts.output,
-          today_cache_read_tokens:
-            vm.today_cache_read_tokens ?? todayPeriod?.read,
-          today_cache_creation_tokens:
-            vm.today_cache_creation_tokens ?? todayPeriod?.write,
-          today_cost: vm.today_cost ?? todayPeriod?.cost,
-        },
-    accounts
-  )
-  const lifecycle = detail.data?.credential_lifecycle ?? vm.credential_lifecycle
+  const today = vmTodayStats(vm, accounts)
   const week = vmWeekOutcome(vm, accounts)
-  const todayCard = (
-    <InfoCard
-      tone='bg-cyan-500/15 text-cyan-600 dark:text-cyan-400'
-      icon={<Clock />}
-      title='今日概览'
-      rows={[
-        { label: '费用', value: fmtUsd(today.today, 2) },
-        { label: '请求', value: fmtNum(today.req) },
-        { label: 'Tokens', value: fmtTokens(today.tok) },
-        ...(!vm.gemini
-          ? [
-              {
-                label: '入 / 出',
-                value: `${fmtNum(today.inn)} / ${fmtNum(today.out)}`,
-              },
-              {
-                label: '缓存 读 / 写',
-                value: `${fmtNum(today.read)} / ${fmtNum(today.write)}`,
-              },
-            ]
-          : []),
-        {
-          label: '缓存命中',
-          value: fmtHitPct(today.hit),
-        },
-      ]}
-    />
-  )
 
   return (
     <div className='space-y-3 pb-1'>
@@ -839,30 +785,11 @@ export function StatsBody({
       />
 
       <CredentialLifecyclePanel
-        lifecycle={lifecycle}
+        lifecycle={detail.data?.credential_lifecycle ?? vm.credential_lifecycle}
         aggregate={detail.data?.credential_aggregate ?? vm.credential_aggregate}
         history={detail.data?.credential_history ?? vm.credential_history}
       />
 
-      {vm.gemini ? null : isCodexVm(vm) ? (
-        <OpenaiWindowStats vm={vm} lifecycle={lifecycle} billing={billing} />
-      ) : (
-        <VmLifetimeMetric
-          vm={vm}
-          lifecycle={lifecycle}
-          accounts={accounts}
-          label='全生命周期'
-          className='rounded-xl border bg-card p-3'
-        />
-      )}
-
-      {!view &&
-      !vm.gemini &&
-      (todayPeriod ||
-        vm.today_requests != null ||
-        vm.today_input_tokens != null)
-        ? todayCard
-        : null}
       {detail.isLoading ? (
         <div className='space-y-3'>
           <div className='grid grid-cols-2 gap-3 lg:grid-cols-4'>
@@ -920,7 +847,20 @@ export function StatsBody({
           </div>
 
           <div className='grid gap-3 lg:grid-cols-3'>
-            {todayCard}
+            <InfoCard
+              tone='bg-cyan-500/15 text-cyan-600 dark:text-cyan-400'
+              icon={<Clock />}
+              title='今日概览'
+              rows={[
+                { label: '费用', value: fmtUsd(today.today, 2) },
+                { label: '请求', value: fmtNum(today.req) },
+                { label: 'Tokens', value: fmtTokens(today.tok) },
+                {
+                  label: '缓存命中',
+                  value: fmtHitPct(today.hit),
+                },
+              ]}
+            />
             <InfoCard
               tone='bg-rose-500/15 text-rose-600 dark:text-rose-400'
               icon={<Gauge />}

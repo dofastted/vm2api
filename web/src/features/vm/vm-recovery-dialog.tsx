@@ -1,4 +1,4 @@
-import { useEffect, useState, type RefObject } from 'react'
+import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
 import { Check, CircleAlert, Loader2, Minus, X } from 'lucide-react'
@@ -26,7 +26,6 @@ import {
   type RecoverReport,
   type RecoverStep,
 } from '@/features/vm/vm-recovery-types'
-import { restoreDialogFocus } from './dialog-focus'
 
 const CHECK_TONE: Record<CheckStatus, { icon: typeof Check; color: string }> = {
   ok: { icon: Check, color: 'var(--status-ok)' },
@@ -111,12 +110,10 @@ export function VmRecoveryDialog({
   vm,
   open,
   onOpenChange,
-  returnFocusRef,
 }: {
   vm: Vm | null
   open: boolean
   onOpenChange: (open: boolean) => void
-  returnFocusRef?: RefObject<HTMLElement | null>
 }) {
   const qc = useQueryClient()
   const vmId = vm?.id ?? ''
@@ -179,10 +176,7 @@ export function VmRecoveryDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent
-        className='flex max-h-[88vh] flex-col gap-3 sm:max-w-lg'
-        onCloseAutoFocus={restoreDialogFocus(returnFocusRef)}
-      >
+      <DialogContent className='flex max-h-[88vh] flex-col gap-3 sm:max-w-lg'>
         <DialogHeader>
           <DialogTitle className='flex items-center gap-2 text-base'>
             恢复服务

@@ -1,4 +1,4 @@
-import { useEffect, useState, type RefObject } from 'react'
+import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
@@ -14,7 +14,6 @@ import {
 import { Textarea } from '@/components/ui/textarea'
 import { meQueryOptions } from '@/features/auth/queries'
 import { vmCredentialQueryOptions, vmQueryOptions } from '@/features/vm/queries'
-import { restoreDialogFocus } from './dialog-focus'
 
 function credExportFilename(id: string) {
   const d = new Date()
@@ -55,16 +54,14 @@ export function CredentialEditorButton({ vmId }: { vmId: string }) {
   )
 }
 
-export function CredentialDialog({
+function CredentialDialog({
   vmId,
   open,
   onOpenChange,
-  returnFocusRef,
 }: {
   vmId: string
   open: boolean
   onOpenChange: (v: boolean) => void
-  returnFocusRef?: RefObject<HTMLElement | null>
 }) {
   const qc = useQueryClient()
   const [text, setText] = useState('')
@@ -117,10 +114,7 @@ export function CredentialDialog({
         }
       }}
     >
-      <DialogContent
-        className='sm:max-w-2xl'
-        onCloseAutoFocus={restoreDialogFocus(returnFocusRef)}
-      >
+      <DialogContent className='sm:max-w-2xl'>
         <DialogHeader>
           <DialogTitle>编辑槽位凭证</DialogTitle>
           <DialogDescription>

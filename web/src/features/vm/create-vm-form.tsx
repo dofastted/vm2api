@@ -986,7 +986,7 @@ export function CreateVmForm({
       {d.platform === 'anthropic' ? (
         <Section
           title='形态'
-          hint='容器轻、快；虚拟机给每个槽一台独立的机器。勾选浏览器桌面会为 Claude 槽创建伴生容器，共享本槽出口；创建后也可在详情页「更多操作 → 浏览器桌面」随时开启或关闭。'
+          hint='容器轻、快；虚拟机给每个槽一台独立的机器。勾选浏览器桌面会为 Claude 槽创建伴生容器，共享本槽出口；创建后也可在槽位「桌面」页签随时开启或关闭。'
           action={
             d.desktopAllowed ? (
               <label

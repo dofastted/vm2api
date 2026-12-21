@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type RefObject } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
 import { toast } from 'sonner'
@@ -31,7 +31,6 @@ import {
 } from '@/features/import/gemini-operations'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { vmQueryOptions, vmsListQueryOptions } from '@/features/vm/queries'
-import { restoreDialogFocus } from './dialog-focus'
 
 const PRESETS: ReadonlyArray<[string, number]> = [
   ['+7 天', 7],
@@ -99,12 +98,10 @@ export function SubscriptionExpiryDialog({
   vm,
   open,
   onOpenChange,
-  returnFocusRef,
 }: {
   vm: Vm | null
   open: boolean
   onOpenChange: (open: boolean) => void
-  returnFocusRef?: RefObject<HTMLElement | null>
 }) {
   const qc = useQueryClient()
   const [dateValue, setDateValue] = useState('')
@@ -187,7 +184,6 @@ export function SubscriptionExpiryDialog({
         className='sm:max-w-md'
         onEscapeKeyDown={stop}
         onPointerDownOutside={stop}
-        onCloseAutoFocus={restoreDialogFocus(returnFocusRef)}
       >
         <DialogHeader>
           <DialogTitle>设置订阅到期时间</DialogTitle>

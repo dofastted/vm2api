@@ -1,10 +1,11 @@
-import { useMemo, useRef, useState } from 'react'
+import { useMemo, useState } from 'react'
 import type { Vm } from '@/types/panel-vm'
 import { api } from '@/lib/api'
+import { fmtResetClock, resetCountdown } from '@/lib/fable-status'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
-import type { SlashCommand } from '@/components/ws-terminal-lazy'
-import type { shellBindings } from './vm-shell-bindings'
+import { type SlashCommand, WsTerminal } from '@/components/ws-terminal-lazy'
+import { probeSourceLabel } from '@/features/vm/probe-status'
 
 const RED = '\x1b[31m'
 const GREEN = '\x1b[32m'
@@ -44,9 +45,7 @@ type Step = {
   error?: string
 } | null
 
-type UsageFormat = typeof shellBindings.format
-
-function windowRow(label: string, w: UsageWindow, format: UsageFormat): string {
+function windowRow(label: string, w: UsageWindow): string {
   const head = `  ${label.padEnd(8)}`
   const ratio = Number(w?.utilization)
   if (w?.utilization == null || !Number.isFinite(ratio)) {
@@ -56,8 +55,8 @@ function windowRow(label: string, w: UsageWindow, format: UsageFormat): string {
   const fill = Math.min(BAR, Math.round((used / 100) * BAR))
   const tone = used >= 90 ? RED : used >= 70 ? YELLOW : GREEN
   const bar = `${tone}${'█'.repeat(fill)}${DIM}${'░'.repeat(BAR - fill)}${RESET}`
-  const reset = format.fmtResetClock(w.resets_at)
-  const left = format.resetCountdown(w.resets_at)
+  const reset = fmtResetClock(w.resets_at)
+  const left = resetCountdown(w.resets_at)
   const tail = reset
     ? `  ${DIM}重置 ${reset}${left ? `（${left}）` : ''}${RESET}`
     : ''
@@ -66,24 +65,22 @@ function windowRow(label: string, w: UsageWindow, format: UsageFormat): string {
   return `${head}${bar} ${tone}${String(used).padStart(3)}%${RESET}${tail}${status}`
 }
 
-function usageLines(p: UsageProbe, format: UsageFormat): string[] {
+function usageLines(p: UsageProbe): string[] {
   const meta = [
     p.subscription_type ? `套餐 ${p.subscription_type}` : null,
-    `来源 ${format.probeSourceLabel(p.source)}${p.via ? ` · ${p.via}` : ''}`,
-    format.fmtResetClock(p.probed_at),
+    `来源 ${probeSourceLabel(p.source)}${p.via ? ` · ${p.via}` : ''}`,
+    fmtResetClock(p.probed_at),
   ]
     .filter(Boolean)
     .join(' · ')
   const lines = [
     `${DIM}${meta}${RESET}`,
-    windowRow('5h', p.five_hour, format),
-    windowRow('7d', p.seven_day, format),
+    windowRow('5h', p.five_hour),
+    windowRow('7d', p.seven_day),
   ]
-  if (p.seven_day_oi) lines.push(windowRow('Fable', p.seven_day_oi, format))
-  if (p.seven_day_sonnet)
-    lines.push(windowRow('Sonnet', p.seven_day_sonnet, format))
-  if (p.extra_usage?.is_enabled)
-    lines.push(windowRow('Extra', p.extra_usage, format))
+  if (p.seven_day_oi) lines.push(windowRow('Fable', p.seven_day_oi))
+  if (p.seven_day_sonnet) lines.push(windowRow('Sonnet', p.seven_day_sonnet))
+  if (p.extra_usage?.is_enabled) lines.push(windowRow('Extra', p.extra_usage))
   if (p.ok === false || p.error) {
     lines.push(`${RED}✗ ${p.error || '探测失败'}${RESET}`)
   }
@@ -115,15 +112,11 @@ function postVm<T>(id: string, path: string) {
 export function VmShellCard({
   vm,
   onChanged,
-  Terminal,
-  format,
-}: typeof shellBindings & {
+}: {
   vm: Vm
   onChanged: () => void
 }) {
   const [open, setOpen] = useState(false)
-  const [connected, setConnected] = useState(false)
-  const closeRef = useRef<HTMLButtonElement>(null)
   const id = vm.id
   const container = String(
     (vm.runtime as Record<string, unknown> | undefined)?.container ||
@@ -153,7 +146,7 @@ export function VmShellCard({
         run: async () => {
           const probe = await postVm<UsageProbe>(id, '/probe')
           onChanged()
-          return usageLines(probe, format)
+          return usageLines(probe)
         },
       },
       {
@@ -192,7 +185,7 @@ export function VmShellCard({
         },
       },
     ],
-    [id, onChanged, format]
+    [id, onChanged]
   )
 
   return (
@@ -201,37 +194,20 @@ export function VmShellCard({
         <CardTitle className='text-sm'>终端</CardTitle>
         {open ? (
           <Button
-            ref={closeRef}
             size='sm'
             variant='ghost'
             className='h-7'
             onClick={() => setOpen(false)}
           >
-            关闭终端
+            关闭
           </Button>
         ) : null}
       </CardHeader>
       <CardContent className='pt-0'>
         {open ? (
-          <div
-            data-shell-connected={connected || undefined}
-            className='h-[320px] max-w-full min-w-0 overflow-hidden sm:h-[420px]'
-            onKeyDownCapture={(event) => {
-              if (
-                event.ctrlKey &&
-                event.altKey &&
-                event.shiftKey &&
-                event.code === 'KeyF'
-              ) {
-                event.preventDefault()
-                event.stopPropagation()
-                closeRef.current?.focus()
-              }
-            }}
-          >
-            <Terminal
-              key={id}
-              onConnectionChange={setConnected}
+          <div className='h-[320px] max-w-full min-w-0 overflow-hidden sm:h-[420px]'>
+            <WsTerminal
+              key={`${id}:${vm.resolved_dataplane}:${vm.resolved_crag_kernel_version}`}
               ticketPath={`/api/panel/vms/${encodeURIComponent(id)}/shell-ticket`}
               socketPath={`/api/panel/vms/${encodeURIComponent(id)}/shell`}
               commands={commands}
@@ -249,12 +225,6 @@ export function VmShellCard({
               <span className='font-mono'>/help</span> 查看快捷指令
             </span>
           </div>
-        )}
-        {connected && (
-          <p className='mt-2 text-xs text-muted-foreground'>
-            Esc 发送给终端。按 Ctrl + Alt + Shift + F 移出终端，再按 Esc
-            隐藏窗口并保留会话。
-          </p>
         )}
       </CardContent>
     </Card>
