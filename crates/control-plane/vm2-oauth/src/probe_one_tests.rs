@@ -14,6 +14,7 @@ struct FakeHost {
     vms: HashMap<String, Value>,
     codex_quota: Mutex<Option<Value>>,
     codex_calls: AtomicUsize,
+    refresh_calls: AtomicUsize,
     last_probes: Mutex<Vec<(String, Value)>>,
     panic_on_ensure: std::sync::atomic::AtomicBool,
 }
@@ -77,7 +78,13 @@ impl ProbeHost for FakeHost {
         json!("ok")
     }
     async fn mark_org_disabled(&self, _: &str, _: Value) {}
-    async fn mark_refresh_error(&self, _: &str, _: &str, _: &Value) {}
+    async fn force_refresh(&self, _: &Value) -> Value {
+        self.refresh_calls.fetch_add(1, Ordering::SeqCst);
+        json!({"ok": true, "refreshed": true})
+    }
+    async fn mark_refresh_error(&self, _: &str, _: Value) {
+        panic!("unexpected credential park")
+    }
     async fn persist_subscription_profile(&self, _: &str, _: &Value) -> Option<Value> {
         None
     }
@@ -184,6 +191,54 @@ fn claude_vm() -> Value {
         "credential_mode": "oauth",
         "claude": { "has_access": true, "has_refresh": true, "account_uuid": "acct-cl" },
     })
+}
+
+#[tokio::test]
+async fn successful_refresh_heals_a_legacy_usage_park_even_without_a_version_bump() {
+    let mut vm = claude_vm();
+    vm["status"] = json!("paused");
+    vm["schedulable"] = json!(false);
+    vm["unschedulable"] = json!({"reason": "oauth_revoked"});
+    vm["auto_stop"] = json!({"state": "pending", "reason": "oauth_revoked"});
+    vm["claude"]["refresh_error"] = json!("oauth_revoked");
+    vm["claude"]["expires_at"] = json!(NOW + 7_200_000);
+    assert!(crate::monitor::needs_scheduled_refresh(
+        &vm, NOW as f64, 0.0
+    ));
+    let host = FakeHost::with(std::slice::from_ref(&vm));
+    let cache = cache();
+    let rejected = json!({
+        "ok": false, "usage_status": 401, "usage_error": "OAuth access token has been revoked."
+    });
+    cache
+        .load(
+            "acct-cl",
+            || async {
+                Fetched {
+                    result: rejected,
+                    meta: None,
+                }
+            },
+            false,
+            true,
+        )
+        .await;
+    let result = build_probe_one(&host, &FakePorts, &cache, "vm-cl", false, true).await;
+    assert_eq!(host.refresh_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(result["data"]["ok"], true, "{result}");
+    crate::import::persist_oauth_to_vm(
+        &mut vm,
+        &json!({"access_token":"live", "refresh_token":"same"}),
+        &crate::import::PersistOptions {
+            accept_live_grant: true,
+            ..Default::default()
+        },
+        NOW,
+    );
+    assert_eq!(vm["schedulable"], true);
+    assert_eq!(vm["status"], "running");
+    assert!(vm["claude"]["refresh_error"].is_null());
+    assert!(vm["auto_stop"].is_null());
 }
 
 fn codex_quota_ok() -> Value {

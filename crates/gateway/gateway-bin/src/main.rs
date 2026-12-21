@@ -138,6 +138,7 @@ async fn run_gateway(
         &cfg,
         Arc::clone(&engine),
         Some(Arc::clone(&handover)),
+        route_ownership.any_rust_mounted(),
     )
     .await
     {
@@ -348,8 +349,8 @@ async fn run_gateway(
     let (http_shutdown_tx, http_shutdown_rx) = oneshot::channel::<()>();
     let server_handle = tokio::spawn(async move {
         if let Err(e) = axum::serve(
-            listener,
-            router.into_make_service_with_connect_info::<SocketAddr>(),
+            gateway_bin::image_transport::GatewayListener(listener),
+            router.into_make_service_with_connect_info::<gateway_bin::image_transport::GatewayConnection>(),
         )
         .with_graceful_shutdown(async move {
             let _ = http_shutdown_rx.await;

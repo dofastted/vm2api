@@ -14,6 +14,7 @@
 pub mod client_ip;
 pub mod commit;
 pub mod config;
+pub mod crag_target;
 pub mod crypto;
 pub mod env;
 pub mod errors;

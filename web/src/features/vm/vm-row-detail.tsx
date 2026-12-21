@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import type { UsageAccountRow } from '@/types/panel-usage'
 import type { Vm } from '@/types/panel-vm'
-import { ExternalLink } from 'lucide-react'
+import { ExternalLink, KeyRound } from 'lucide-react'
 import {
   expiresAtToMs,
   fmtResetClock,
@@ -16,6 +16,7 @@ import {
   geminiInferenceErrorAction,
   geminiInferenceErrorLabel,
   geminiQuotaLabel,
+  isGeminiQuotaUnprobeable,
 } from '@/lib/gemini-account-status'
 import { geminiPlanLabel } from '@/lib/gemini-plan'
 import { cn } from '@/lib/utils'
@@ -26,8 +27,13 @@ import {
   SLOT_BG,
   SLOT_LABEL,
 } from '@/lib/vm-health'
-import { slotCodeOf, slotRawEmail } from '@/lib/vm-kind'
-import { credentialStatus, poolStatus } from '@/lib/vm-status'
+import { platformLabel, slotCodeOf, slotRawEmail } from '@/lib/vm-kind'
+import {
+  claudeTier,
+  credentialStatus,
+  poolStatus,
+  vmSessionOccupancy,
+} from '@/lib/vm-status'
 import {
   usageAccountForVm,
   vmCacheHitPct,
@@ -41,7 +47,7 @@ import { StatusMark } from '@/components/status-mark'
 import { AutoStopBadge } from './auto-stop-badge'
 import { CredentialLifecycleStrip } from './credential-lifecycle-panel'
 import { GeminiRowDetailQuota } from './gemini-account-quota'
-import { vmHealthQueryOptions, type VmHealthRange } from './queries'
+import { geminiCapacity } from './gemini-slot'
 import { riskFg } from './usage-meter'
 import {
   ClaudeQuotaObservations,
@@ -51,7 +57,8 @@ import {
 import { isReadOnlyActions, useOptionalVmActions } from './vm-actions-context'
 import type { VmPageTheme } from './vm-page-theme'
 import { useVmPerms } from './vm-perms'
-import { vmWindows } from './vm-rack-model'
+import { summaryWindows, vmWindows } from './vm-rack-model'
+import { vmHealthQueryOptions, type VmHealthRange } from './vm-stats-model'
 import { windowTiming } from './window-timing'
 
 const CARD = 'min-w-0 rounded-lg border bg-card p-3'
@@ -249,8 +256,10 @@ function WindowsCard({
 }) {
   const hasToken = Boolean(vm.has_token)
   const windows = vmWindows(vm, now)
+  const geminiUnprobeable =
+    vm.gemini?.auth_method === 'oauth' && isGeminiQuotaUnprobeable(vm.gemini)
   const geminiGroups =
-    vm.gemini?.auth_method === 'oauth'
+    vm.gemini?.auth_method === 'oauth' && !geminiUnprobeable
       ? (vm.gemini.account?.quota_groups ?? [])
       : []
   return (
@@ -260,13 +269,21 @@ function WindowsCard({
         <span className={CARD_NOTE}>
           {vm.gemini?.auth_method === 'api_key'
             ? 'API Key 按量计费'
-            : '竖线 = 时间进度 · 节奏 = 用量% ÷ 时间%'}
+            : geminiUnprobeable
+              ? '不支持前置额度探测 · 按实际请求判定'
+              : '竖线 = 时间进度 · 节奏 = 用量% ÷ 时间%'}
         </span>
       </div>
       {vm.gemini?.auth_method === 'api_key' ? (
         <p className='text-xs text-muted-foreground'>
           Gemini API Key 不提供 Antigravity
           订阅额度窗口，费用与请求统计见右侧成本卡。
+        </p>
+      ) : geminiUnprobeable ? (
+        <p className='text-xs text-muted-foreground'>
+          当前计划（Business / Workspace Team
+          等）不支持前置额度探测，额度可用性按实际请求上游返回（如
+          429）判定，请求统计见右侧成本卡。
         </p>
       ) : (
         <div className='grid gap-3'>
@@ -648,7 +665,189 @@ function RowDetailAccountStatus({ vm }: { vm: Vm }) {
   )
 }
 
-/** 列表行展开区：请求健康 / 用量窗口 / 成本。 */
+function GeminiQuickLookSummary({
+  vm,
+  onOpenDetail,
+}: {
+  vm: Vm
+  onOpenDetail?: () => void
+}) {
+  const env = vm.gemini!
+  const actions = useOptionalVmActions()
+  const perms = useVmPerms(actions?.perms)
+  const showReauth =
+    typeof actions?.openReauth === 'function' &&
+    perms.credential &&
+    env.auth_method !== 'api_key' &&
+    env.auth_state !== 'disabled' &&
+    (env.auth_state === 'reauth_required' ||
+      env.auth_state === 'unverified' ||
+      Boolean(env.oauth_imported))
+  const reauthText = env.oauth_imported
+    ? '完成官方 Google 授权'
+    : env.auth_state === 'reauth_required'
+      ? '重新授权'
+      : '去授权'
+  return (
+    <div
+      data-vm-quick-summary=''
+      className='mb-3 flex flex-wrap items-center gap-x-5 gap-y-2 rounded-lg border bg-card px-3 py-2.5 text-xs tabular-nums'
+    >
+      <span>
+        {env.auth_method === 'oauth'
+          ? geminiPlanLabel(env.account) || 'Google OAuth'
+          : 'API Key'}
+      </span>
+      <span>在途 {geminiCapacity(vm)}</span>
+      <span>排队 {vm.queue_depth ?? '—'}</span>
+      <span>
+        今日请求{' '}
+        {env.usage?.today_requests == null
+          ? '—'
+          : fmtNum(env.usage.today_requests)}
+      </span>
+      {onOpenDetail ? (
+        <div className='ms-auto flex items-center gap-2'>
+          {showReauth ? (
+            <Button
+              type='button'
+              size='sm'
+              className='h-7 text-xs'
+              onClick={(event) => actions.openReauth(vm, event.currentTarget)}
+            >
+              <KeyRound className='size-3.5' aria-hidden='true' />
+              {reauthText}
+            </Button>
+          ) : null}
+          <Button
+            type='button'
+            variant='link'
+            size='sm'
+            className='h-7 px-0 text-xs'
+            onClick={onOpenDetail}
+          >
+            打开完整详情 →
+          </Button>
+        </div>
+      ) : null}
+    </div>
+  )
+}
+
+function QuickLookSummary({
+  vm,
+  accounts,
+  now,
+  onOpenDetail,
+}: {
+  vm: Vm
+  accounts?: UsageAccountRow[]
+  now: number
+  onOpenDetail?: () => void
+}) {
+  if (vm.gemini) {
+    return <GeminiQuickLookSummary vm={vm} onOpenDetail={onOpenDetail} />
+  }
+  const quickWindows = summaryWindows(vm, now)
+  const today = vmTodayStats(vm, accounts)
+  const occ = vmSessionOccupancy(vm)
+  const tier = claudeTier(vm)
+  const statusTone = poolStatus(vm)
+
+  const renderBar = ({ key, label, window }: (typeof quickWindows)[number]) => {
+    const pct = window?.pct
+    const reset = resetCountdown(window?.reset, now)
+    const valid = pct != null && Number.isFinite(pct)
+    const clamped = valid ? Math.max(0, Math.min(100, pct)) : 0
+    const toneColor = !valid
+      ? 'var(--track)'
+      : clamped >= 100
+        ? 'var(--status-bad)'
+        : clamped >= 95
+          ? 'var(--status-warn)'
+          : clamped >= 85
+            ? 'var(--status-caution)'
+            : 'var(--status-ok)'
+    return (
+      <div key={key} className='min-w-0 space-y-1'>
+        <div className='flex items-baseline justify-between gap-2 text-xs'>
+          <span className='text-muted-foreground'>{label}</span>
+          <b className='font-mono tabular-nums'>
+            {valid ? `${Math.round(clamped)}%` : window?.note || '未提供'}
+          </b>
+        </div>
+        <div
+          className='h-1.5 overflow-hidden rounded-full bg-[color:var(--track)]'
+          aria-hidden='true'
+        >
+          <div
+            className='h-full rounded-full'
+            style={{
+              width: `${valid ? clamped : 0}%`,
+              backgroundColor: toneColor,
+            }}
+          />
+        </div>
+        {reset ? (
+          <p className='text-xs text-muted-foreground'>{reset}后重置</p>
+        ) : null}
+      </div>
+    )
+  }
+
+  return (
+    <div
+      data-vm-quick-summary=''
+      className='mb-3 flex flex-wrap items-center gap-x-5 gap-y-2.5 rounded-lg border bg-card px-3 py-2.5'
+    >
+      <StatusMark tone={statusTone} variant='pill' />
+      <div
+        className={cn(
+          'grid min-w-[14rem] flex-1 gap-4 sm:max-w-xs',
+          quickWindows.length === 1 ? 'grid-cols-1' : 'grid-cols-2'
+        )}
+      >
+        {quickWindows.map(renderBar)}
+      </div>
+      <dl className='flex flex-wrap items-center gap-x-5 gap-y-1 text-xs'>
+        <div className='flex items-center gap-1.5'>
+          <dt className='text-muted-foreground'>平台</dt>
+          <dd className='font-medium'>
+            {tier.key !== 'none' ? tier.label || tier.text : platformLabel(vm)}
+          </dd>
+        </div>
+        {occ ? (
+          <div className='flex items-center gap-1.5'>
+            <dt className='text-muted-foreground'>占用</dt>
+            <dd className='font-mono font-medium tabular-nums'>
+              {occ.kind === 'gemini' ? '在途' : occ.label} {occ.used ?? '—'} /{' '}
+              {occ.max ?? '不限'}
+            </dd>
+          </div>
+        ) : null}
+        <div className='flex items-center gap-1.5'>
+          <dt className='text-muted-foreground'>今日请求</dt>
+          <dd className='font-mono font-medium tabular-nums'>
+            {fmtNum(today.req)}
+          </dd>
+        </div>
+      </dl>
+      {onOpenDetail ? (
+        <Button
+          type='button'
+          variant='link'
+          size='sm'
+          className='ms-auto h-7 px-0 text-xs'
+          onClick={onOpenDetail}
+        >
+          打开完整详情 →
+        </Button>
+      ) : null}
+    </div>
+  )
+}
+
+/** 列表行展开区：快看概要 / 请求健康 / 用量窗口 / 成本。 */
 export function VmRowDetail({
   vm,
   accounts,
@@ -683,18 +882,13 @@ export function VmRowDetail({
     >
       <div className='mb-2 flex flex-wrap items-center justify-between gap-2'>
         <RowDetailAccountStatus vm={vm} />
-        {readOnly ? null : (
-          <Button
-            type='button'
-            variant='link'
-            size='sm'
-            className='h-6 px-0 text-xs'
-            onClick={onOpenDetail}
-          >
-            打开完整详情 →
-          </Button>
-        )}
       </div>
+      <QuickLookSummary
+        vm={vm}
+        accounts={accounts}
+        now={now}
+        onOpenDetail={readOnly ? undefined : onOpenDetail}
+      />
       {vm.auto_stop?.state === 'pending' ||
       vm.auto_stop?.state === 'completed' ? (
         <div className='mb-3'>

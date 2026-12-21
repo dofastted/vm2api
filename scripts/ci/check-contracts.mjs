@@ -369,8 +369,11 @@ function isIncludedFileCovered(stage, includeEntry) {
   })
 }
 
-export function findUncoveredRustIncludes(root = REPO_ROOT, dockerfiles = SCHEDULER_DOCKERFILES) {
-  const includes = findCrossDirRustIncludes(root)
+export function findUncoveredRustIncludes(
+  root = REPO_ROOT,
+  dockerfiles = SCHEDULER_DOCKERFILES,
+  includes = findCrossDirRustIncludes(root),
+) {
   const missing = []
   for (const rel of dockerfiles) {
     const body = fs.readFileSync(path.join(root, rel), 'utf8')
@@ -392,13 +395,18 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   for (const d of drift) {
     console.error(`[check-contracts] DRIFT ${d.source} (${d.sourceBytes} B) != ${d.copy} (${d.copyBytes} B)`)
   }
-  const missingIncludes = findUncoveredRustIncludes()
+  const includes = findCrossDirRustIncludes()
+  const legacyIncludes = includes.filter((inc) => inc.repoRel.startsWith('legacy/'))
+  for (const inc of legacyIncludes) {
+    console.error(`[check-contracts] Rust build depends on legacy asset: ${inc.rsFile} -> ${inc.repoRel}`)
+  }
+  const missingIncludes = findUncoveredRustIncludes(REPO_ROOT, SCHEDULER_DOCKERFILES, includes)
   for (const m of missingIncludes) {
     console.error(
       `[check-contracts] MISSING DOCKERFILE COPY in ${m.dockerfile}: ${m.repoRel} (included by ${m.rsFile})`,
     )
   }
-  if (drift.length || missingIncludes.length) process.exit(1)
+  if (drift.length || missingIncludes.length || legacyIncludes.length) process.exit(1)
   console.log(
     `[check-contracts] OK ${COPY_PAIRS.length} vendored copies byte-identical; ${SCHEDULER_DOCKERFILES.length} Dockerfiles cover all cross-dir Rust includes`,
   )

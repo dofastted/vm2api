@@ -165,6 +165,7 @@ pub(super) async fn gemini_quota_exhausted_cooldown_refuses_probe_one_until_expi
         protocol: CompactString::const_new("google"),
         machine_id: None,
         session_id: CompactString::from(sid),
+        raw_session_id: None,
         legacy_session_id: None,
         session_id_source: Some(CompactString::const_new("caller")),
         parent_session_id: None,

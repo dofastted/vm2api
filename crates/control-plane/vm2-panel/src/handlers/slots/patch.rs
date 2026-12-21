@@ -931,6 +931,9 @@ async fn run_patch(
             );
         }
         engine_switch = Some(r);
+        if let Some(r) = rt {
+            r.scheduler_changed();
+        }
     }
     if let Some(l) = level {
         policy_patch(lc, id, |p| {

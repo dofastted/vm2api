@@ -1743,3 +1743,1497 @@ pub(super) async fn gemini_idless_continuation_call_id_restore_negative_guards()
 
     server.abort();
 }
+
+pub(super) async fn gemini_lineage_isolates_concurrent_branches_and_preserves_multi_turn_continuity()
+ {
+    #[derive(Debug, Clone)]
+    struct CapturedTurn {
+        conv_header: Option<String>,
+        reset_header: Option<String>,
+        env_conv_id: Option<String>,
+    }
+
+    let scripted = Arc::new(Mutex::new(std::collections::VecDeque::<String>::new()));
+    let captured = Arc::new(Mutex::new(Vec::<CapturedTurn>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv_scripted = Arc::clone(&scripted);
+    let srv_captured = Arc::clone(&captured);
+    let server = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let scripted = Arc::clone(&srv_scripted);
+            let captured = Arc::clone(&srv_captured);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let scripted = Arc::clone(&scripted);
+                    let captured = Arc::clone(&captured);
+                    async move {
+                        let conv_header = req
+                            .headers()
+                            .get("x-craggemini-conversation-id")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        let reset_header = req
+                            .headers()
+                            .get("x-craggemini-session-reset")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        let req_bytes = http_body_util::BodyExt::collect(req.into_body())
+                            .await
+                            .unwrap()
+                            .to_bytes();
+                        let req_json: serde_json::Value =
+                            serde_json::from_slice(&req_bytes).unwrap();
+                        let env_conv_id = req_json
+                            .get("conversation_id")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned);
+                        captured.lock().unwrap().push(CapturedTurn {
+                            conv_header,
+                            reset_header,
+                            env_conv_id,
+                        });
+                        let body = scripted.lock().unwrap().pop_front().unwrap();
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "text/event-stream")
+                                .body(http_body_util::Full::new(Bytes::from(body)))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = hyper_http1::Builder::new().serve_connection(io, svc).await;
+            });
+        }
+    });
+
+    let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep-lineage-v2"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            nodes: vec![BackendNodeConfig {
+                node_key: CompactString::const_new("gemini_env:gem-lin"),
+                node_type: NodeType::GeminiEnv,
+                node_id: CompactString::const_new("gem-lin"),
+                provider: Provider::Google,
+                protocol: None,
+                owner_id: None,
+                plan_tier: None,
+                weight_tier_mode: WeightTierMode::Manual,
+                weight_tier: 10,
+                auto_weight_tier: None,
+                sub_weight: 10,
+                supported_models: vec![],
+                capacity: NodeCapacityConfig {
+                    max_concurrency: 4,
+                    ..Default::default()
+                },
+                enabled: true,
+                temp_unschedulable_until_ms: None,
+                temp_unschedulable_reason: None,
+                quota_override: None,
+                model_allowlist: vec![],
+                active_hours_window: None,
+                account_session_key: None,
+                has_spendable_credits: None,
+                codex_credits_expires_at_ms: None,
+                codex_credits_balance: None,
+            }],
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("__virtual_gemini__"),
+                members: vec![PoolMemberConfig {
+                    node_key: CompactString::const_new("gemini_env:gem-lin"),
+                    node_type: NodeType::GeminiEnv,
+                    node_id: CompactString::const_new("gem-lin"),
+                    enabled: true,
+                    member_role: MemberRole::Active,
+                    weight_tier_override: Some(10),
+                    sub_weight_override: None,
+                    prompt_mask_override: None,
+                    member_order: 1,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+        ..Default::default()
+    });
+    let mut fleet = MockFleetStore::default();
+    fleet.vms.insert(
+        "gem-lin".to_owned(),
+        Arc::new(VmRuntimeRecord {
+            vm_id: CompactString::const_new("gem-lin"),
+            node_key: CompactString::const_new("gemini_env:gem-lin"),
+            dataplane: CompactString::const_new("http_mock"),
+            account_id: Some(CompactString::const_new("gem-lin")),
+            proxy_url: Some(format!("http://{addr}")),
+            schedulable: true,
+            ..VmRuntimeRecord::default()
+        }),
+    );
+    let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
+    let log_sink = Arc::new(MockLogSink::default());
+    let runner = FailoverRunner::with_config(
+        Arc::clone(&engine),
+        Arc::new(MockAuthStore::default()),
+        Arc::clone(&fleet_arc),
+        Arc::clone(&log_sink) as Arc<dyn LogSink>,
+        Arc::new(NoopPreDispatchGate),
+        Arc::new(CragUdsClient::new(
+            PathBuf::from("/virtual"),
+            Arc::clone(&fleet_arc),
+            Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
+        )),
+        Arc::new(ApiDirectClient::default()),
+        FailoverConfig {
+            delivery_mode: SseMode::Realtime,
+            max_accounts_per_request: 1,
+            max_same_account_retries: 0,
+            ..Default::default()
+        },
+    );
+    let api_key = ApiKeyAuthRecord {
+        id: CompactString::const_new("ak_lin_v2"),
+        owner_id: Some(CompactString::const_new("user_lin_v2")),
+        role: CompactString::const_new("user"),
+        status: CompactString::const_new("active"),
+        allowed_pool_ids: vec![CompactString::const_new("__virtual_gemini__")],
+        rate_multiplier: 1.0,
+        ..Default::default()
+    };
+
+    let make_req = |req_id: &str, messages: serde_json::Value, stream: bool| {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-session-id",
+            HeaderValue::from_static("shared-sess-anchor-v2"),
+        );
+        let body = serde_json::json!({
+            "model": "gemini-3-pro",
+            "stream": stream,
+            "max_tokens": 128,
+            "tools": [{"name": "read_file", "input_schema": {"type": "object"}}],
+            "messages": messages,
+        });
+        UnifiedRequestContext {
+            request_id: CompactString::from(req_id),
+            endpoint_kind: InboundEndpointKind::AnthropicMessages,
+            method: "POST".to_owned(),
+            path: "/v1/messages".to_owned(),
+            headers,
+            raw_body: Bytes::from(serde_json::to_vec(&body).unwrap()),
+            api_key: api_key.clone(),
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        }
+    };
+
+    // Branch 1 Turn 1: emits pending tool call `call_b1_1` on `base_conv_id`
+    scripted.lock().unwrap().push_back(
+        concat!(
+            "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"id\":\"call_b1_1\",\"name\":\"read_file\",\"args\":{\"path\":\"a.rs\"}}}]},\"finishReason\":\"STOP\"}]}\n\n",
+            "event: kin_provider_result\n",
+            "data: {\"awaiting_tool_results\":true}\n\n",
+            "data: [DONE]\n\n"
+        )
+        .to_owned(),
+    );
+    let out_b1_t1 = runner
+        .execute_unified(make_req(
+            "req-b1-t1",
+            serde_json::json!([{"role": "user", "content": "Inspect a.rs"}]),
+            false,
+        ))
+        .await
+        .unwrap();
+    let UnifiedExecutionOutcome::Immediate(resp) = out_b1_t1 else {
+        panic!("expected immediate response for b1 t1");
+    };
+    assert_eq!(resp.status, StatusCode::OK);
+    let base_conv_id = captured.lock().unwrap()[0]
+        .env_conv_id
+        .clone()
+        .expect("b1 t1 must emit conversation_id");
+
+    // Branch 2 Turn 2 (shares X-Session-Id while Branch 1 awaits `call_b1_1`):
+    // self-consistent tool pair with DIFFERENT explicit ID `call_b2_1`, settles as plain text.
+    scripted.lock().unwrap().push_back(
+        concat!(
+            "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Branch 2 answer\"}]},\"finishReason\":\"STOP\"}]}\n\n",
+            "event: kin_provider_result\n",
+            "data: {\"awaiting_tool_results\":false}\n\n",
+            "data: [DONE]\n\n"
+        )
+        .to_owned(),
+    );
+    let out_b2_t2 = runner
+        .execute_unified(make_req(
+            "req-b2-t2",
+            serde_json::json!([
+                {"role": "user", "content": "Inspect a.rs"},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "call_b2_1", "name": "read_file", "input": {"path": "b.rs"}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_b2_1", "content": "fn b(){}"}]}
+            ]),
+            false,
+        ))
+        .await
+        .unwrap();
+    let UnifiedExecutionOutcome::Immediate(resp) = out_b2_t2 else {
+        panic!("expected immediate response for b2 t2");
+    };
+    assert_eq!(resp.status, StatusCode::OK);
+    assert!(
+        resp.headers.get("x-vm2api-local-tool-drain").is_none(),
+        "Branch 2 must never falsely mark itself as Branch 1's local tool drain"
+    );
+    let branch_conv_id = captured.lock().unwrap()[1]
+        .env_conv_id
+        .clone()
+        .expect("b2 t2 must emit conversation_id");
+    assert!(
+        branch_conv_id.starts_with("cs_"),
+        "Branch 2 must isolate onto cs_<24hex>, got {branch_conv_id}"
+    );
+    assert_ne!(branch_conv_id, base_conv_id);
+    assert_eq!(log_sink.merges.lock().unwrap().len(), 0);
+
+    // Branch 2 Turn 3: plain-text follow-up echoing Turn 1 + Turn 2 (after plain-text settlement!)
+    // MUST stay on the exact same `branch_conv_id` (not snap back to `base_conv_id`).
+    scripted.lock().unwrap().push_back(
+        concat!(
+            "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Branch 2 turn 3\"}]},\"finishReason\":\"STOP\"}]}\n\n",
+            "event: kin_provider_result\n",
+            "data: {\"awaiting_tool_results\":false}\n\n",
+            "data: [DONE]\n\n"
+        )
+        .to_owned(),
+    );
+    let out_b2_t3 = runner
+        .execute_unified(make_req(
+            "req-b2-t3",
+            serde_json::json!([
+                {"role": "user", "content": "Inspect a.rs"},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "call_b2_1", "name": "read_file", "input": {"path": "b.rs"}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_b2_1", "content": "fn b(){}"}]},
+                {"role": "assistant", "content": "Branch 2 answer"},
+                {"role": "user", "content": "Follow up on branch 2"}
+            ]),
+            false,
+        ))
+        .await
+        .unwrap();
+    let UnifiedExecutionOutcome::Immediate(resp) = out_b2_t3 else {
+        panic!("expected immediate response for b2 t3");
+    };
+    assert_eq!(resp.status, StatusCode::OK);
+    assert_eq!(
+        captured.lock().unwrap()[2].env_conv_id.as_deref(),
+        Some(branch_conv_id.as_str()),
+        "Branch 2 Turn 3 must stay on branch conversation_id after plain-text settlement"
+    );
+
+    // Branch 2 Turn 4 (streaming): continues on `branch_conv_id` with another tool batch
+    scripted.lock().unwrap().push_back(
+        concat!(
+            "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Branch 2 turn 4\"}]},\"finishReason\":\"STOP\"}]}\n\n",
+            "event: kin_provider_result\n",
+            "data: {\"awaiting_tool_results\":false}\n\n",
+            "data: [DONE]\n\n"
+        )
+        .to_owned(),
+    );
+    let out_b2_t4 = runner
+        .execute_unified(make_req(
+            "req-b2-t4",
+            serde_json::json!([
+                {"role": "user", "content": "Inspect a.rs"},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "call_b2_1", "name": "read_file", "input": {"path": "b.rs"}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_b2_1", "content": "fn b(){}"}]},
+                {"role": "assistant", "content": "Branch 2 answer"},
+                {"role": "user", "content": "Follow up on branch 2"},
+                {"role": "assistant", "content": "Branch 2 turn 3"},
+                {"role": "user", "content": "And one more question"}
+            ]),
+            true,
+        ))
+        .await
+        .unwrap();
+    let UnifiedExecutionOutcome::Stream(s) = out_b2_t4 else {
+        panic!("expected stream response for b2 t4");
+    };
+    let _ = collect_rx_bytes(s.body_rx).await;
+    wait_until_zero_leases(&engine, 500).await;
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    assert_eq!(
+        captured.lock().unwrap()[3].env_conv_id.as_deref(),
+        Some(branch_conv_id.as_str()),
+        "Branch 2 Turn 4 must stay on branch conversation_id"
+    );
+
+    // Branch 1 Turn 2: now sends `call_b1_1` tool result -> MUST still route to `base_conv_id` and fold!
+    scripted.lock().unwrap().push_back(
+        concat!(
+            "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"id\":\"call_b1_2\",\"name\":\"read_file\",\"args\":{\"path\":\"c.rs\"}}}]},\"finishReason\":\"STOP\"}]}\n\n",
+            "event: kin_provider_result\n",
+            "data: {\"awaiting_tool_results\":true,\"local_tool_drain\":true}\n\n",
+            "data: [DONE]\n\n"
+        )
+        .to_owned(),
+    );
+    let out_b1_t2 = runner
+        .execute_unified(make_req(
+            "req-b1-t2",
+            serde_json::json!([
+                {"role": "user", "content": "Inspect a.rs"},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "call_b1_1", "name": "read_file", "input": {"path": "a.rs"}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_b1_1", "content": "fn a(){}"}]}
+            ]),
+            false,
+        ))
+        .await
+        .unwrap();
+    let UnifiedExecutionOutcome::Immediate(resp) = out_b1_t2 else {
+        panic!("expected immediate response for b1 t2");
+    };
+    assert_eq!(resp.status, StatusCode::OK);
+    assert_eq!(
+        captured.lock().unwrap()[4].env_conv_id.as_deref(),
+        Some(base_conv_id.as_str()),
+        "Branch 1 Turn 2 must still route to base_conv_id untouched by Branch 2"
+    );
+    assert_eq!(
+        resp.headers
+            .get("x-vm2api-local-tool-drain")
+            .and_then(|v| v.to_str().ok()),
+        Some("1")
+    );
+    let merges = log_sink.merges.lock().unwrap();
+    assert_eq!(merges.len(), 1);
+    assert_eq!(merges[0].0, "req-b1-t1");
+
+    let cap = captured.lock().unwrap();
+    for (idx, turn) in cap.iter().enumerate() {
+        assert!(
+            turn.reset_header.is_none(),
+            "turn {idx} must never emit x-craggemini-session-reset on shared session"
+        );
+        assert_eq!(turn.conv_header, turn.env_conv_id);
+    }
+    server.abort();
+}
+
+pub(super) async fn gemini_cold_start_400_self_heals_once_on_same_slot_without_reset_or_ban() {
+    #[derive(Debug, Clone)]
+    struct SeenReq {
+        conv_id: String,
+        reset_hdr: Option<String>,
+    }
+
+    #[derive(Clone, Copy)]
+    enum MismatchMode {
+        Http400Batch,
+        PreCommitSseNoMatch,
+    }
+
+    for (stream, mode) in [
+        (false, MismatchMode::Http400Batch),
+        (true, MismatchMode::Http400Batch),
+        (false, MismatchMode::PreCommitSseNoMatch),
+        (true, MismatchMode::PreCommitSseNoMatch),
+    ] {
+        let stale_base_conv_id =
+            gateway_platform::gemini_native::derive_scoped_gemini_conversation_id_with_reset(
+                Some("user:user_cold_v2"),
+                Some("__virtual_gemini__"),
+                Some("ak_cold_v2"),
+                "gem-cold",
+                "sess-cold-v2",
+                0,
+            );
+        let srv_stale_base = stale_base_conv_id.clone();
+        let seen = Arc::new(Mutex::new(Vec::<SeenReq>::new()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_seen = Arc::clone(&seen);
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let seen = Arc::clone(&srv_seen);
+                let stale_base = srv_stale_base.clone();
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let seen = Arc::clone(&seen);
+                        let stale_base = stale_base.clone();
+                        async move {
+                            let reset_hdr = req
+                                .headers()
+                                .get("x-craggemini-session-reset")
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_owned);
+                            let req_bytes = http_body_util::BodyExt::collect(req.into_body())
+                                .await
+                                .unwrap()
+                                .to_bytes();
+                            let req_json: serde_json::Value =
+                                serde_json::from_slice(&req_bytes).unwrap();
+                            let conv_id = req_json
+                                .get("conversation_id")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("")
+                                .to_owned();
+                            seen.lock().unwrap().push(SeenReq {
+                                conv_id: conv_id.clone(),
+                                reset_hdr,
+                            });
+                            if conv_id == stale_base {
+                                return match mode {
+                                    MismatchMode::Http400Batch => Ok::<_, Infallible>(
+                                        Response::builder()
+                                            .status(StatusCode::BAD_REQUEST)
+                                            .header("content-type", "application/json")
+                                            .body(http_body_util::Full::new(Bytes::from_static(
+                                                br#"{"error":{"type":"invalid_request_error","code":"unmatched_tool_result","message":"a tool batch requires exactly one result for each tool_use id"}}"#,
+                                            )))
+                                            .unwrap(),
+                                    ),
+                                    MismatchMode::PreCommitSseNoMatch => Ok::<_, Infallible>(
+                                        Response::builder()
+                                            .status(StatusCode::OK)
+                                            .header("content-type", "text/event-stream")
+                                            .body(http_body_util::Full::new(Bytes::from_static(
+                                                b"event: error\ndata: {\"error\":{\"code\":\"unmatched_tool_result\",\"status\":400,\"message\":\"no matching call in this conversation\"}}\n\n",
+                                            )))
+                                            .unwrap(),
+                                    ),
+                                };
+                            }
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "text/event-stream")
+                                    .body(http_body_util::Full::new(Bytes::from_static(
+                                        b"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Healed OK\"}]},\"finishReason\":\"STOP\"}]}\n\nevent: kin_provider_result\ndata: {\"awaiting_tool_results\":false}\n\ndata: [DONE]\n\n",
+                                    )))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = hyper_http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-cold-heal"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                nodes: vec![BackendNodeConfig {
+                    node_key: CompactString::const_new("gemini_env:gem-cold"),
+                    node_type: NodeType::GeminiEnv,
+                    node_id: CompactString::const_new("gem-cold"),
+                    provider: Provider::Google,
+                    protocol: None,
+                    owner_id: None,
+                    plan_tier: None,
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 10,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: NodeCapacityConfig {
+                        max_concurrency: 4,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: None,
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
+                }],
+                pools: vec![PoolConfig {
+                    id: CompactString::const_new("__virtual_gemini__"),
+                    members: vec![PoolMemberConfig {
+                        node_key: CompactString::const_new("gemini_env:gem-cold"),
+                        node_type: NodeType::GeminiEnv,
+                        node_id: CompactString::const_new("gem-cold"),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: Some(10),
+                        sub_weight_override: None,
+                        prompt_mask_override: None,
+                        member_order: 1,
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            active_sticky_bindings: vec![],
+            active_penalties: vec![],
+            initial_telemetry: vec![],
+            sticky_reset_watermarks: vec![],
+            ..Default::default()
+        });
+        let mut fleet = MockFleetStore::default();
+        fleet.vms.insert(
+            "gem-cold".to_owned(),
+            Arc::new(VmRuntimeRecord {
+                vm_id: CompactString::const_new("gem-cold"),
+                node_key: CompactString::const_new("gemini_env:gem-cold"),
+                dataplane: CompactString::const_new("http_mock"),
+                account_id: Some(CompactString::const_new("gem-cold")),
+                proxy_url: Some(format!("http://{addr}")),
+                schedulable: true,
+                ..VmRuntimeRecord::default()
+            }),
+        );
+        let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
+        let runner = FailoverRunner::with_config(
+            Arc::clone(&engine),
+            Arc::new(MockAuthStore::default()),
+            Arc::clone(&fleet_arc),
+            Arc::new(MockLogSink::default()) as Arc<dyn LogSink>,
+            Arc::new(NoopPreDispatchGate),
+            Arc::new(CragUdsClient::new(
+                PathBuf::from("/virtual"),
+                Arc::clone(&fleet_arc),
+                Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
+            )),
+            Arc::new(ApiDirectClient::default()),
+            FailoverConfig {
+                delivery_mode: SseMode::Realtime,
+                max_accounts_per_request: 1,
+                max_same_account_retries: 0,
+                ..Default::default()
+            },
+        );
+        let api_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("ak_cold_v2"),
+            owner_id: Some(CompactString::const_new("user_cold_v2")),
+            role: CompactString::const_new("user"),
+            status: CompactString::const_new("active"),
+            allowed_pool_ids: vec![CompactString::const_new("__virtual_gemini__")],
+            rate_multiplier: 1.0,
+            ..Default::default()
+        };
+
+        let make_req = |req_id: &str, messages: serde_json::Value| {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-session-id", HeaderValue::from_static("sess-cold-v2"));
+            let body = serde_json::json!({
+                "model": "gemini-3-pro",
+                "stream": stream,
+                "max_tokens": 128,
+                "tools": [{"name": "read_file", "input_schema": {"type": "object"}}],
+                "messages": messages,
+            });
+            UnifiedRequestContext {
+                request_id: CompactString::from(req_id),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                headers,
+                raw_body: Bytes::from(serde_json::to_vec(&body).unwrap()),
+                api_key: api_key.clone(),
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            }
+        };
+
+        let t1_messages = serde_json::json!([
+            {"role": "user", "content": "Read foo.rs"},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "call_cold_1", "name": "read_file", "input": {"path": "foo.rs"}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_cold_1", "content": "ok"}]}
+        ]);
+        let out = runner
+            .execute_unified(make_req("req-cold-1", t1_messages))
+            .await
+            .unwrap();
+        match out {
+            UnifiedExecutionOutcome::Immediate(resp) => {
+                assert_eq!(resp.status, StatusCode::OK);
+                assert!(String::from_utf8_lossy(&resp.body).contains("Healed OK"));
+            }
+            UnifiedExecutionOutcome::Stream(s) => {
+                let bytes = collect_rx_bytes(s.body_rx).await;
+                assert!(String::from_utf8_lossy(&bytes).contains("Healed OK"));
+                wait_until_zero_leases(&engine, 500).await;
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            UnifiedExecutionOutcome::FallbackToNode => {
+                panic!("unexpected FallbackToNode");
+            }
+        }
+
+        let healed_conv_id = {
+            let cap = seen.lock().unwrap();
+            assert_eq!(cap.len(), 2, "must perform exactly 1 reactive retry");
+            assert_eq!(
+                cap[0].conv_id, stale_base_conv_id,
+                "hop 1 must attempt base_conv_id"
+            );
+            assert!(
+                cap[1].conv_id.starts_with("cs_") && cap[1].conv_id != stale_base_conv_id,
+                "hop 2 must isolate onto a distinct cs_<24hex> branch: {}",
+                cap[1].conv_id
+            );
+            assert!(cap.iter().all(|r| r.reset_hdr.is_none()));
+            cap[1].conv_id.clone()
+        };
+
+        // Follow-up turn continues on the healed `cs_<24hex>` branch without hitting 400 again!
+        let t2_messages = serde_json::json!([
+            {"role": "user", "content": "Read foo.rs"},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "call_cold_1", "name": "read_file", "input": {"path": "foo.rs"}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_cold_1", "content": "ok"}]},
+            {"role": "assistant", "content": "Healed OK"},
+            {"role": "user", "content": "Continue please"}
+        ]);
+        let out2 = runner
+            .execute_unified(make_req("req-cold-2", t2_messages))
+            .await
+            .unwrap();
+        match out2 {
+            UnifiedExecutionOutcome::Immediate(resp) => assert_eq!(resp.status, StatusCode::OK),
+            UnifiedExecutionOutcome::Stream(s) => {
+                let _ = collect_rx_bytes(s.body_rx).await;
+                wait_until_zero_leases(&engine, 500).await;
+            }
+            UnifiedExecutionOutcome::FallbackToNode => {
+                panic!("unexpected FallbackToNode");
+            }
+        }
+        let cap = seen.lock().unwrap();
+        assert_eq!(cap.len(), 3);
+        assert_eq!(
+            cap[2].conv_id, healed_conv_id,
+            "follow-up must stay on healed cs_<24hex> branch"
+        );
+        server.abort();
+    }
+}
+
+pub(super) async fn gemini_validator_rejects_broken_histories_without_reactive_retry() {
+    use gateway_ir::{AttemptDraft, WireProtocol};
+    use gateway_store::RiskPrincipal;
+    let parse_and_validate = |proto: WireProtocol, body: serde_json::Value| {
+        let endpoint = match proto {
+            WireProtocol::Anthropic => InboundEndpointKind::AnthropicMessages,
+            WireProtocol::Gemini => InboundEndpointKind::Gemini {
+                path_and_query: "/v1beta/models/gemini-3-pro:generateContent".to_owned(),
+            },
+            WireProtocol::OpenAiResponses => InboundEndpointKind::OpenAiResponsesHttp,
+            WireProtocol::OpenAiChat => InboundEndpointKind::OpenAiChatCompletions,
+        };
+        let raw = Bytes::from(serde_json::to_vec(&body).unwrap());
+        let flat =
+            gateway_proto::convert::parse_inbound_normalized(&endpoint, &raw, &HeaderMap::new())
+                .unwrap();
+        let draft = AttemptDraft::from_shared(Arc::new(flat));
+        validate_gemini_tool_history_strictly_paired(proto, Some(&body), &draft)
+    };
+
+    // 1. Missing 1 of 2 tool results (invariants.rs synthesizes `[tool_result unavailable]`)
+    assert!(
+        !parse_and_validate(
+            WireProtocol::Anthropic,
+            serde_json::json!({
+                "model": "gemini-3-pro",
+                "messages": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": [
+                        {"type": "tool_use", "id": "call_m1", "name": "Read", "input": {}},
+                        {"type": "tool_use", "id": "call_m2", "name": "Glob", "input": {}}
+                    ]},
+                    {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": "call_m1", "content": "only one"}
+                    ]}
+                ]
+            }),
+        )
+        .is_self_consistent()
+    );
+
+    // 2. Orphan tool result (invariants.rs downgrades to `[tool_result (...)]: ...` text)
+    assert!(
+        !parse_and_validate(
+            WireProtocol::Anthropic,
+            serde_json::json!({
+                "model": "gemini-3-pro",
+                "messages": [
+                    {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": "call_orphan_1", "content": "stray"}
+                    ]}
+                ]
+            }),
+        )
+        .is_self_consistent()
+    );
+
+    // 3. Id-less Gemini functionResponse
+    assert_eq!(
+        parse_and_validate(
+            WireProtocol::Gemini,
+            serde_json::json!({
+                "contents": [
+                    {"role": "user", "parts": [{"text": "hi"}]},
+                    {"role": "model", "parts": [{"functionCall": {"name": "Read", "args": {}}}]},
+                    {"role": "user", "parts": [{"functionResponse": {"name": "Read", "response": {"ok": true}}}]}
+                ]
+            }),
+        ),
+        DraftToolHistoryValidation::ContainsIdlessOrSyntheticToolIds
+    );
+
+    // 4. Unresolved previous_response_id
+    assert_eq!(
+        parse_and_validate(
+            WireProtocol::OpenAiResponses,
+            serde_json::json!({
+                "model": "gemini-3-pro",
+                "previous_response_id": "resp_missing_123",
+                "input": "continue"
+            }),
+        ),
+        DraftToolHistoryValidation::UnresolvedPreviousResponseId
+    );
+
+    // End-to-end: mock returns CRAGGemini 400 unmatched_tool_result.
+    // - Broken client histories make EXACTLY 1 hop (zero reactive retry).
+    // - Self-consistent history exhausting its 1 reactive retry records `state_reference_invalid`
+    //   into PreDispatchGate (never `tool_pair_broken` or `unmatched_tool_result`).
+    struct RecordingGate {
+        replay_codes: Mutex<Vec<Option<String>>>,
+        refusal_codes: Mutex<Vec<Option<String>>>,
+    }
+    #[async_trait]
+    impl PreDispatchGate for RecordingGate {
+        async fn evaluate(
+            &self,
+            _input: &PreDispatchInput<'_>,
+        ) -> Result<PreDispatchDecision, RiskError> {
+            Ok(PreDispatchDecision::Allow)
+        }
+        fn remember_upstream_400_replay(
+            &self,
+            _api_key_id: Option<&str>,
+            _protocol: &str,
+            _path: &str,
+            _raw_body: &[u8],
+            _http_status: u16,
+            error_code: Option<&str>,
+            _error_message: &str,
+            _stop_reason: Option<&str>,
+            _request_id: &str,
+        ) {
+            self.replay_codes
+                .lock()
+                .unwrap()
+                .push(error_code.map(str::to_owned));
+        }
+        async fn record_upstream_400_refusal_or_session_ban(
+            &self,
+            _principal: &RiskPrincipal,
+            _request_id: &str,
+            _http_status: u16,
+            error_code: Option<&str>,
+            _error_message: &str,
+            _stop_reason: Option<&str>,
+        ) -> Result<Option<gateway_store::BanRecord>, RiskError> {
+            self.refusal_codes
+                .lock()
+                .unwrap()
+                .push(error_code.map(str::to_owned));
+            Ok(None)
+        }
+    }
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv_hits = Arc::clone(&hits);
+    let server = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let hits = Arc::clone(&srv_hits);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |_req: Request<Incoming>| {
+                    let hits = Arc::clone(&hits);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::BAD_REQUEST)
+                                .header("content-type", "application/json")
+                                .body(http_body_util::Full::new(Bytes::from_static(
+                                    br#"{"error":{"type":"invalid_request_error","code":"unmatched_tool_result","message":"a tool batch requires exactly one result for each tool_use id"}}"#,
+                                )))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = hyper_http1::Builder::new().serve_connection(io, svc).await;
+            });
+        }
+    });
+
+    let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep-val-neg"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            nodes: vec![BackendNodeConfig {
+                node_key: CompactString::const_new("gemini_env:gem-val"),
+                node_type: NodeType::GeminiEnv,
+                node_id: CompactString::const_new("gem-val"),
+                provider: Provider::Google,
+                protocol: None,
+                owner_id: None,
+                plan_tier: None,
+                weight_tier_mode: WeightTierMode::Manual,
+                weight_tier: 10,
+                auto_weight_tier: None,
+                sub_weight: 10,
+                supported_models: vec![],
+                capacity: NodeCapacityConfig {
+                    max_concurrency: 4,
+                    ..Default::default()
+                },
+                enabled: true,
+                temp_unschedulable_until_ms: None,
+                temp_unschedulable_reason: None,
+                quota_override: None,
+                model_allowlist: vec![],
+                active_hours_window: None,
+                account_session_key: None,
+                has_spendable_credits: None,
+                codex_credits_expires_at_ms: None,
+                codex_credits_balance: None,
+            }],
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("__virtual_gemini__"),
+                members: vec![PoolMemberConfig {
+                    node_key: CompactString::const_new("gemini_env:gem-val"),
+                    node_type: NodeType::GeminiEnv,
+                    node_id: CompactString::const_new("gem-val"),
+                    enabled: true,
+                    member_role: MemberRole::Active,
+                    weight_tier_override: Some(10),
+                    sub_weight_override: None,
+                    prompt_mask_override: None,
+                    member_order: 1,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+        ..Default::default()
+    });
+    let mut fleet = MockFleetStore::default();
+    fleet.vms.insert(
+        "gem-val".to_owned(),
+        Arc::new(VmRuntimeRecord {
+            vm_id: CompactString::const_new("gem-val"),
+            node_key: CompactString::const_new("gemini_env:gem-val"),
+            dataplane: CompactString::const_new("http_mock"),
+            account_id: Some(CompactString::const_new("gem-val")),
+            proxy_url: Some(format!("http://{addr}")),
+            schedulable: true,
+            ..VmRuntimeRecord::default()
+        }),
+    );
+    let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
+    let gate = Arc::new(RecordingGate {
+        replay_codes: Mutex::new(Vec::new()),
+        refusal_codes: Mutex::new(Vec::new()),
+    });
+    let runner = FailoverRunner::with_config(
+        Arc::clone(&engine),
+        Arc::new(MockAuthStore::default()),
+        Arc::clone(&fleet_arc),
+        Arc::new(MockLogSink::default()) as Arc<dyn LogSink>,
+        Arc::clone(&gate) as Arc<dyn PreDispatchGate>,
+        Arc::new(CragUdsClient::new(
+            PathBuf::from("/virtual"),
+            Arc::clone(&fleet_arc),
+            Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
+        )),
+        Arc::new(ApiDirectClient::default()),
+        FailoverConfig {
+            delivery_mode: SseMode::Realtime,
+            max_accounts_per_request: 1,
+            max_same_account_retries: 0,
+            ..Default::default()
+        },
+    );
+    let api_key = ApiKeyAuthRecord {
+        id: CompactString::const_new("ak_val_neg"),
+        owner_id: Some(CompactString::const_new("user_val_neg")),
+        role: CompactString::const_new("user"),
+        status: CompactString::const_new("active"),
+        allowed_pool_ids: vec![CompactString::const_new("__virtual_gemini__")],
+        rate_multiplier: 1.0,
+        ..Default::default()
+    };
+
+    for (req_id, body) in [
+        (
+            "req-broken-missing",
+            serde_json::json!({
+                "model": "gemini-3-pro",
+                "stream": false,
+                "messages": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": [
+                        {"type": "tool_use", "id": "call_m1", "name": "Read", "input": {}},
+                        {"type": "tool_use", "id": "call_m2", "name": "Glob", "input": {}}
+                    ]},
+                    {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": "call_m1", "content": "only one"}
+                    ]}
+                ]
+            }),
+        ),
+        (
+            "req-broken-orphan",
+            serde_json::json!({
+                "model": "gemini-3-pro",
+                "stream": false,
+                "messages": [
+                    {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": "call_orphan_1", "content": "stray"}
+                    ]}
+                ]
+            }),
+        ),
+    ] {
+        hits.store(0, Ordering::SeqCst);
+        let mut headers = HeaderMap::new();
+        headers.insert("x-session-id", HeaderValue::from_static("sess-val-neg"));
+        let out = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new(req_id),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                headers,
+                raw_body: Bytes::from(serde_json::to_vec(&body).unwrap()),
+                api_key: api_key.clone(),
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(resp) = out else {
+            panic!("expected immediate 400");
+        };
+        assert_eq!(resp.status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "{req_id} must NOT trigger reactive retry"
+        );
+    }
+
+    // Broken cases must NOT receive the `state_reference_invalid` override.
+    assert!(
+        gate.replay_codes
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|c| c.as_deref() != Some("state_reference_invalid"))
+    );
+
+    // Self-consistent history that still gets 400 on retry hop MUST pass `state_reference_invalid`.
+    gate.replay_codes.lock().unwrap().clear();
+    gate.refusal_codes.lock().unwrap().clear();
+    hits.store(0, Ordering::SeqCst);
+    let mut headers = HeaderMap::new();
+    headers.insert("x-session-id", HeaderValue::from_static("sess-val-ok"));
+    let ok_body = serde_json::json!({
+        "model": "gemini-3-pro",
+        "stream": false,
+        "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "call_ok_1", "name": "Read", "input": {}}
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "call_ok_1", "content": "ok"}
+            ]}
+        ]
+    });
+    let out = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req-ok-still-400"),
+            endpoint_kind: InboundEndpointKind::AnthropicMessages,
+            method: "POST".to_owned(),
+            path: "/v1/messages".to_owned(),
+            headers,
+            raw_body: Bytes::from(serde_json::to_vec(&ok_body).unwrap()),
+            api_key,
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        })
+        .await
+        .unwrap();
+    let UnifiedExecutionOutcome::Immediate(resp) = out else {
+        panic!("expected immediate 400");
+    };
+    assert_eq!(resp.status, StatusCode::BAD_REQUEST);
+    assert_eq!(hits.load(Ordering::SeqCst), 2, "must retry exactly once");
+    assert_eq!(
+        gate.replay_codes.lock().unwrap().as_slice(),
+        &[Some("state_reference_invalid".to_owned())]
+    );
+    assert_eq!(
+        gate.refusal_codes.lock().unwrap().as_slice(),
+        &[Some("state_reference_invalid".to_owned())]
+    );
+
+    server.abort();
+
+    // P1-1: Broken client history returning "tool result has no matching call in this conversation"
+    // must NOT be de-poisoned via text matching — unified.rs leaves the upstream code unoverridden
+    // and gateway-risk classifies it as blockable `tool_pair_broken`.
+    let no_match_hits = Arc::new(AtomicUsize::new(0));
+    let nm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let nm_addr = nm_listener.local_addr().unwrap();
+    let nm_srv_hits = Arc::clone(&no_match_hits);
+    let nm_server = tokio::spawn(async move {
+        while let Ok((stream, _)) = nm_listener.accept().await {
+            let hits = Arc::clone(&nm_srv_hits);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |_req: Request<Incoming>| {
+                    let hits = Arc::clone(&hits);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::BAD_REQUEST)
+                                .header("content-type", "application/json")
+                                .body(http_body_util::Full::new(Bytes::from_static(
+                                    br#"{"error":{"type":"invalid_request_error","code":"unmatched_tool_result","message":"tool result has no matching call in this conversation"}}"#,
+                                )))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = hyper_http1::Builder::new().serve_connection(io, svc).await;
+            });
+        }
+    });
+    let mut nm_fleet = MockFleetStore::default();
+    nm_fleet.vms.insert(
+        "gem-val".to_owned(),
+        Arc::new(VmRuntimeRecord {
+            vm_id: CompactString::const_new("gem-val"),
+            node_key: CompactString::const_new("gemini_env:gem-val"),
+            dataplane: CompactString::const_new("http_mock"),
+            account_id: Some(CompactString::const_new("gem-val")),
+            proxy_url: Some(format!("http://{nm_addr}")),
+            schedulable: true,
+            ..VmRuntimeRecord::default()
+        }),
+    );
+    let nm_fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(nm_fleet);
+    let nm_gate = Arc::new(RecordingGate {
+        replay_codes: Mutex::new(Vec::new()),
+        refusal_codes: Mutex::new(Vec::new()),
+    });
+    let nm_runner = FailoverRunner::with_config(
+        Arc::clone(&engine),
+        Arc::new(MockAuthStore::default()),
+        Arc::clone(&nm_fleet_arc),
+        Arc::new(MockLogSink::default()) as Arc<dyn LogSink>,
+        Arc::clone(&nm_gate) as Arc<dyn PreDispatchGate>,
+        Arc::new(CragUdsClient::new(
+            PathBuf::from("/virtual"),
+            Arc::clone(&nm_fleet_arc),
+            Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
+        )),
+        Arc::new(ApiDirectClient::default()),
+        FailoverConfig {
+            delivery_mode: SseMode::Realtime,
+            max_accounts_per_request: 1,
+            max_same_account_retries: 0,
+            ..Default::default()
+        },
+    );
+    let mut nm_headers = HeaderMap::new();
+    nm_headers.insert("x-session-id", HeaderValue::from_static("sess-p1-1-broken"));
+    let orphan_body = serde_json::json!({
+        "model": "gemini-3-pro",
+        "stream": false,
+        "messages": [
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "call_orphan_p1_1", "content": "stray"}
+            ]}
+        ]
+    });
+    let nm_out = nm_runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req-p1-1-broken-nomatch"),
+            endpoint_kind: InboundEndpointKind::AnthropicMessages,
+            method: "POST".to_owned(),
+            path: "/v1/messages".to_owned(),
+            headers: nm_headers,
+            raw_body: Bytes::from(serde_json::to_vec(&orphan_body).unwrap()),
+            api_key: ApiKeyAuthRecord {
+                id: CompactString::const_new("ak_val_neg"),
+                owner_id: Some(CompactString::const_new("user_val_neg")),
+                role: CompactString::const_new("user"),
+                status: CompactString::const_new("active"),
+                allowed_pool_ids: vec![CompactString::const_new("__virtual_gemini__")],
+                rate_multiplier: 1.0,
+                ..Default::default()
+            },
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        })
+        .await
+        .unwrap();
+    let UnifiedExecutionOutcome::Immediate(nm_resp) = nm_out else {
+        panic!("expected immediate 400");
+    };
+    assert_eq!(nm_resp.status, StatusCode::BAD_REQUEST);
+    assert_eq!(no_match_hits.load(Ordering::SeqCst), 1);
+    let recorded_codes = nm_gate.replay_codes.lock().unwrap().clone();
+    assert_eq!(recorded_codes.len(), 1);
+    assert_ne!(
+        recorded_codes[0].as_deref(),
+        Some("state_reference_invalid"),
+        "broken history must NOT be overridden to state_reference_invalid"
+    );
+    let raw_nm_err = r#"{"error":{"type":"invalid_request_error","code":"unmatched_tool_result","message":"tool result has no matching call in this conversation"}}"#;
+    let verdict = gateway_risk::classify_upstream_400_error(
+        400,
+        recorded_codes[0].as_deref(),
+        raw_nm_err,
+        None,
+    )
+    .expect("tool_pair_broken verdict");
+    assert_eq!(verdict.category, "tool_pair_broken");
+    assert!(verdict.block_session);
+    nm_server.abort();
+}
+
+pub(super) async fn gemini_lineage_isolates_concurrent_inflight_requests_before_settlement() {
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let use_barrier = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let seen_conv_ids = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv_barrier = Arc::clone(&barrier);
+    let srv_use_barrier = Arc::clone(&use_barrier);
+    let srv_seen = Arc::clone(&seen_conv_ids);
+    let server = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let barrier = Arc::clone(&srv_barrier);
+            let use_barrier = Arc::clone(&srv_use_barrier);
+            let seen = Arc::clone(&srv_seen);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let barrier = Arc::clone(&barrier);
+                    let use_barrier = Arc::clone(&use_barrier);
+                    let seen = Arc::clone(&seen);
+                    async move {
+                        let req_bytes = http_body_util::BodyExt::collect(req.into_body())
+                            .await
+                            .unwrap()
+                            .to_bytes();
+                        let req_json: serde_json::Value =
+                            serde_json::from_slice(&req_bytes).unwrap();
+                        let conv_id = req_json
+                            .get("conversation_id")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        seen.lock().unwrap().push(conv_id);
+                        if use_barrier.load(Ordering::SeqCst) {
+                            // Hold both concurrent requests in-flight simultaneously before returning.
+                            let _ =
+                                tokio::time::timeout(Duration::from_secs(5), barrier.wait()).await;
+                        }
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "text/event-stream")
+                                .body(http_body_util::Full::new(Bytes::from_static(
+                                    b"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Turn reply\"}]},\"finishReason\":\"STOP\"}]}\n\nevent: kin_provider_result\ndata: {\"awaiting_tool_results\":false}\n\ndata: [DONE]\n\n",
+                                )))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = hyper_http1::Builder::new().serve_connection(io, svc).await;
+            });
+        }
+    });
+
+    let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep-inflight-v2"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            nodes: vec![BackendNodeConfig {
+                node_key: CompactString::const_new("gemini_env:gem-inf"),
+                node_type: NodeType::GeminiEnv,
+                node_id: CompactString::const_new("gem-inf"),
+                provider: Provider::Google,
+                protocol: None,
+                owner_id: None,
+                plan_tier: None,
+                weight_tier_mode: WeightTierMode::Manual,
+                weight_tier: 10,
+                auto_weight_tier: None,
+                sub_weight: 10,
+                supported_models: vec![],
+                capacity: NodeCapacityConfig {
+                    max_concurrency: 4,
+                    ..Default::default()
+                },
+                enabled: true,
+                temp_unschedulable_until_ms: None,
+                temp_unschedulable_reason: None,
+                quota_override: None,
+                model_allowlist: vec![],
+                active_hours_window: None,
+                account_session_key: None,
+                has_spendable_credits: None,
+                codex_credits_expires_at_ms: None,
+                codex_credits_balance: None,
+            }],
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("__virtual_gemini__"),
+                members: vec![PoolMemberConfig {
+                    node_key: CompactString::const_new("gemini_env:gem-inf"),
+                    node_type: NodeType::GeminiEnv,
+                    node_id: CompactString::const_new("gem-inf"),
+                    enabled: true,
+                    member_role: MemberRole::Active,
+                    weight_tier_override: Some(10),
+                    sub_weight_override: None,
+                    prompt_mask_override: None,
+                    member_order: 1,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+        ..Default::default()
+    });
+    let mut fleet = MockFleetStore::default();
+    fleet.vms.insert(
+        "gem-inf".to_owned(),
+        Arc::new(VmRuntimeRecord {
+            vm_id: CompactString::const_new("gem-inf"),
+            node_key: CompactString::const_new("gemini_env:gem-inf"),
+            dataplane: CompactString::const_new("http_mock"),
+            account_id: Some(CompactString::const_new("gem-inf")),
+            proxy_url: Some(format!("http://{addr}")),
+            schedulable: true,
+            ..VmRuntimeRecord::default()
+        }),
+    );
+    let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
+    let runner = FailoverRunner::with_config(
+        Arc::clone(&engine),
+        Arc::new(MockAuthStore::default()),
+        Arc::clone(&fleet_arc),
+        Arc::new(MockLogSink::default()) as Arc<dyn LogSink>,
+        Arc::new(NoopPreDispatchGate),
+        Arc::new(CragUdsClient::new(
+            PathBuf::from("/virtual"),
+            Arc::clone(&fleet_arc),
+            Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
+        )),
+        Arc::new(ApiDirectClient::default()),
+        FailoverConfig {
+            delivery_mode: SseMode::Realtime,
+            max_accounts_per_request: 1,
+            max_same_account_retries: 0,
+            ..Default::default()
+        },
+    );
+    let api_key = ApiKeyAuthRecord {
+        id: CompactString::const_new("ak_inf_v2"),
+        owner_id: Some(CompactString::const_new("user_inf_v2")),
+        role: CompactString::const_new("user"),
+        status: CompactString::const_new("active"),
+        allowed_pool_ids: vec![CompactString::const_new("__virtual_gemini__")],
+        rate_multiplier: 1.0,
+        ..Default::default()
+    };
+    let make_req = |req_id: &str, messages: serde_json::Value| {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-session-id",
+            HeaderValue::from_static("shared-inflight-sess"),
+        );
+        let body = serde_json::json!({
+            "model": "gemini-3-pro",
+            "stream": false,
+            "max_tokens": 128,
+            "tools": [{"name": "read_file", "input_schema": {"type": "object"}}],
+            "messages": messages,
+        });
+        UnifiedRequestContext {
+            request_id: CompactString::from(req_id),
+            endpoint_kind: InboundEndpointKind::AnthropicMessages,
+            method: "POST".to_owned(),
+            path: "/v1/messages".to_owned(),
+            headers,
+            raw_body: Bytes::from(serde_json::to_vec(&body).unwrap()),
+            api_key: api_key.clone(),
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        }
+    };
+    let base_conv_id =
+        gateway_platform::gemini_native::derive_scoped_gemini_conversation_id_with_reset(
+            Some("user:user_inf_v2"),
+            Some("__virtual_gemini__"),
+            Some("ak_inf_v2"),
+            "gem-inf",
+            "shared-inflight-sess",
+            0,
+        );
+
+    // Case A: Two concurrent Turn-1 requests with identical initial prompt MUST receive distinct conv IDs.
+    let (r1, r2) = tokio::join!(
+        runner.execute_unified(make_req(
+            "req-inf-a1",
+            serde_json::json!([{"role": "user", "content": "Same initial prompt"}]),
+        )),
+        runner.execute_unified(make_req(
+            "req-inf-a2",
+            serde_json::json!([{"role": "user", "content": "Same initial prompt"}]),
+        )),
+    );
+    assert!(
+        matches!(r1.unwrap(), UnifiedExecutionOutcome::Immediate(r) if r.status == StatusCode::OK)
+    );
+    assert!(
+        matches!(r2.unwrap(), UnifiedExecutionOutcome::Immediate(r) if r.status == StatusCode::OK)
+    );
+    let pair_a = seen_conv_ids.lock().unwrap().clone();
+    assert_eq!(pair_a.len(), 2);
+    assert_ne!(
+        pair_a[0], pair_a[1],
+        "concurrent Turn-1 requests must not share conversation_id: {pair_a:?}"
+    );
+    assert!(
+        pair_a.iter().any(|id| id == &base_conv_id),
+        "one concurrent Turn-1 request should claim base_conv_id: {pair_a:?}"
+    );
+
+    // Case B: Two concurrent Turn-2 forks from the exact same settled Turn-1 prefix
+    // MUST receive distinct conversation IDs (in-flight lease prevents both reusing `base_conv_id`).
+    seen_conv_ids.lock().unwrap().clear();
+    let (f1, f2) = tokio::join!(
+        runner.execute_unified(make_req(
+            "req-inf-b1",
+            serde_json::json!([
+                {"role": "user", "content": "Same initial prompt"},
+                {"role": "assistant", "content": "Turn reply"},
+                {"role": "user", "content": "Fork A"}
+            ]),
+        )),
+        runner.execute_unified(make_req(
+            "req-inf-b2",
+            serde_json::json!([
+                {"role": "user", "content": "Same initial prompt"},
+                {"role": "assistant", "content": "Turn reply"},
+                {"role": "user", "content": "Fork B"}
+            ]),
+        )),
+    );
+    assert!(
+        matches!(f1.unwrap(), UnifiedExecutionOutcome::Immediate(r) if r.status == StatusCode::OK)
+    );
+    assert!(
+        matches!(f2.unwrap(), UnifiedExecutionOutcome::Immediate(r) if r.status == StatusCode::OK)
+    );
+    let pair_b = seen_conv_ids.lock().unwrap().clone();
+    assert_eq!(pair_b.len(), 2);
+    assert_ne!(
+        pair_b[0], pair_b[1],
+        "concurrent Turn-2 forks from identical prefix must receive distinct conversation IDs: {pair_b:?}"
+    );
+
+    use_barrier.store(false, Ordering::SeqCst);
+    server.abort();
+}
+
+pub(super) fn gemini_lineage_digest_distinguishes_same_length_base64_media() {
+    use gateway_ir::{FlatBlock, FlatItem, FlatMedia, FlatRole, MediaKind, MediaSource};
+    let mk_item = |b64: &str| {
+        vec![FlatItem {
+            turn_index: 0,
+            role: FlatRole::User,
+            block: FlatBlock::Media(FlatMedia {
+                kind: MediaKind::Image,
+                media_type: CompactString::const_new("image/png"),
+                source: MediaSource::Base64 {
+                    data: b64.to_owned(),
+                },
+                detail: None,
+                filename: None,
+                context: None,
+                citations: None,
+                video_metadata: None,
+                media_resolution: None,
+            }),
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: true,
+        }]
+    };
+    let d1 = compute_gemini_items_lineage_digest(&mk_item("AAAA"));
+    let d2 = compute_gemini_items_lineage_digest(&mk_item("BBBB"));
+    assert!(d1.is_some() && d2.is_some());
+    assert_ne!(
+        d1, d2,
+        "same-length distinct Base64 media must not collide in lineage digest"
+    );
+}

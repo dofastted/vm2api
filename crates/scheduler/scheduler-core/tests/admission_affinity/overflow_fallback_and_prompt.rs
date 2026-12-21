@@ -520,6 +520,19 @@ pub(crate) async fn subagent_follows_parent_vm_and_respects_max_subagents_limit(
         ..Default::default()
     });
 
+    // A legacy routing row cannot establish parentage. Start the parent on vm1.
+    let mut parent = base_req(
+        "root",
+        "pool_1",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "parent-uuid",
+        None,
+    );
+    parent.exclude_nodes.push("claude_vm:vm2".into());
+    let root = eng.acquire(parent).await.unwrap();
+    assert_eq!(root.selected_node.node_key, "claude_vm:vm1");
+
     // Subagent 1 follows parent on vm1 (even though vm2 has higher tier 9!)
     let mut sub1 = base_req(
         "sub1",
@@ -550,8 +563,82 @@ pub(crate) async fn subagent_follows_parent_vm_and_respects_max_subagents_limit(
     let r2 = eng.acquire(sub2).await.unwrap();
     assert_eq!(r2.selected_node.node_key, "claude_vm:vm2");
 
+    release_ok(&eng, &root.lease_id);
     release_ok(&eng, &r1.lease_id);
     release_ok(&eng, &r2.lease_id);
+}
+
+#[tokio::test]
+async fn codex_audio_child_follows_fallback_parent_after_primary_recovers() {
+    let eng = SchedulerEngine::new(EngineOptions::default());
+    let vm = NodeType::CodexVm;
+    let pool = |id: &str, slot: &str| PoolConfig {
+        id: id.into(),
+        members: vec![member_cfg(&format!("codex_vm:{slot}"), vm, slot, 1)],
+        queue_wait_ms: 0,
+        ..Default::default()
+    };
+    let mut primary = pool("primary", "b");
+    primary.fallback_pool_id = Some("fallback".into());
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: "ep1".into(),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![primary, pool("fallback", "a")],
+            nodes: vec![
+                node_cfg("codex_vm:a", vm, "a", Provider::Openai, 1, 2, 2),
+                node_cfg("codex_vm:b", vm, "b", Provider::Openai, 1, 2, 2),
+            ],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let mut req = base_req(
+        "bind",
+        "primary",
+        "gpt-6.3-astra",
+        ModelFamily::Openai,
+        "parent",
+        None,
+    );
+    req.protocol = "openai.responses".into();
+    req.api_key_scope.allowed_pool_ids.push("fallback".into());
+    req.exclude_nodes.push("codex_vm:b".into());
+    let parent = eng.acquire(req.clone()).await.unwrap();
+    assert_eq!(parent.resolved_pool_id, "fallback");
+    eng.commit(CommitRequest {
+        lease_id: parent.lease_id.clone(),
+    });
+    release_ok(&eng, &parent.lease_id);
+
+    req.exclude_nodes.clear();
+    req.request_id = "audio-rejection".into();
+    req.input_audio = true;
+    let audio = eng.acquire(req.clone()).await.unwrap();
+    assert_eq!(audio.selected_node.node_key, "codex_vm:a");
+    eng.release(ReleaseRequest {
+        lease_id: audio.lease_id,
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(400),
+        error_signature: Some("codex_audio_unsupported".into()),
+        ..Default::default()
+    });
+    req.request_id = "continue-resp-a".into();
+    req.session_id = "child".into();
+    req.parent_session_id = Some("parent".into());
+    req.is_tool_continuation = true;
+    let err = eng.acquire(req).await.unwrap_err();
+    let ScheduleError::PoolExhausted { explain, .. } = err else {
+        panic!("{err:?}")
+    };
+    assert!(
+        explain
+            .excluded
+            .iter()
+            .any(|e| e.node == "codex_vm:a" && e.detail == "codex_audio_unsupported")
+    );
 }
 
 pub(crate) async fn fallback_chain_depth_3_cycle_safe_and_turn2_continues_on_fallback_pool() {

@@ -15,6 +15,20 @@ use std::time::Duration;
 
 #[async_trait]
 pub trait AuthStore: Send + Sync {
+    /// A request-scoped billing handle. None means the last unit is already held or used.
+    /// Implementations without a durable arbiter must not grant a capped request.
+    async fn reserve_request_quota(
+        &self,
+        _key_id: &str,
+        _request_id: &str,
+    ) -> Result<Option<Arc<dyn AuthStore>>, StoreError> {
+        Err(StoreError::NotImplemented("request quota reservations"))
+    }
+
+    fn image_billing_pool(&self) -> Option<&crate::PgPool> {
+        None
+    }
+
     async fn authenticate_api_key(
         &self,
         raw_key: &str,
@@ -123,6 +137,15 @@ pub trait AuthStore: Send + Sync {
         _before: Option<&KeyRecentCursor>,
     ) -> Result<KeyRecentRequestsPage, StoreError> {
         Ok(KeyRecentRequestsPage::default())
+    }
+
+    async fn image_model_policies(
+        &self,
+    ) -> Result<(Option<serde_json::Value>, Option<serde_json::Value>), StoreError> {
+        Ok((
+            self.read_setting_json("gpt_model_policy").await?,
+            self.read_setting_json("gemini_model_policy").await?,
+        ))
     }
 
     async fn read_setting_json(&self, _key: &str) -> Result<Option<serde_json::Value>, StoreError> {
@@ -263,6 +286,10 @@ pub trait RiskDataStore: Send + Sync {
         _now_ms: u64,
     ) -> Result<bool, StoreError> {
         Ok(false)
+    }
+
+    async fn trip_chunk_guard(&self, _turn_sha256: &str) -> Result<(), StoreError> {
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -56,6 +56,7 @@ import {
   SLOT_BG,
 } from '@/lib/vm-health'
 import {
+  isCodexVm,
   isAutoSlotName,
   slotCodeOf,
   slotCustomName,
@@ -120,6 +121,7 @@ import { SubscriptionExpiryBadge } from '@/features/vm/subscription-expiry-badge
 import { riskFg, RISK_SOLID, riskLevel } from '@/features/vm/usage-meter'
 import { PlatformMark, SlotCodeBadge } from '@/features/vm/vm-account-identity'
 import { VmActionMenu } from '@/features/vm/vm-action-menu'
+import { canRecoverVm } from '@/features/vm/vm-action-permissions'
 import {
   isReadOnlyActions,
   useVmActions,
@@ -658,6 +660,13 @@ function SchedCell({ vm, now }: { vm: Vm; now: number }) {
     [reason, geminiSummary?.title].filter(Boolean).join('\n') || undefined
   return (
     <>
+      {/* 模型降级状态放在调度列最前，手机和桌面不横滚可见；平板（md–lg，侧栏展开）改在首列显示。非 Codex 槽位返回 null。 */}
+      <span
+        data-degradation-in='sched'
+        className='contents md:max-lg:hidden max-sm:[&_[data-count-prefix]]:hidden'
+      >
+        <OpenAiDegradationBadge vm={vm} compact />
+      </span>
       <SchedulableSwitch
         {...vmSchedulableProps(vm)}
         readOnly={isReadOnlyActions(actions)}
@@ -763,10 +772,13 @@ function SchedCell({ vm, now }: { vm: Vm; now: number }) {
         vm={vm}
         now={now}
         compact
-        canRecover={Boolean(perms.power || perms.admin)}
+        canRecover={
+          vm.gemini
+            ? Boolean(perms.power || perms.admin)
+            : canRecoverVm(vm, actions.recoverAllowed, perms.power)
+        }
         canUnban={Boolean(perms.admin)}
       />
-      <OpenAiDegradationBadge vm={vm} compact />
       {vm.auto_stop?.state === 'pending' ||
       vm.auto_stop?.state === 'completed' ? (
         <AutoStopBadge
@@ -1328,6 +1340,15 @@ function ProdCell({
     <>
       <PlatformMark vm={vm} />
       {showSlotCode && code ? <SlotCodeBadge code={code} /> : null}
+      {/* 平板（md–lg，侧栏展开）首列放在邮箱前：长邮箱只会截掉邮箱尾部，状态和生图可用标签始终可见。 */}
+      {isCodexVm(vm) ? (
+        <span
+          data-degradation-in='first'
+          className='hidden shrink-0 items-center gap-1 md:max-lg:inline-flex'
+        >
+          <OpenAiDegradationBadge vm={vm} compact />
+        </span>
+      ) : null}
       {!mobile && plan && plan !== '—' ? (
         <span
           className={cn(
@@ -2164,7 +2185,8 @@ const VmTableRow = memo(function VmTableRow({
             firstLeft,
             'flex min-w-0 items-center overflow-hidden border-r border-[color:var(--hairline)] whitespace-nowrap',
             isMobile ? 'gap-1 px-1.5' : 'gap-1.5 px-2',
-            dim && 'opacity-50'
+            // 手动关闭时淡出首列，但平板放在首列的模型降级徽章保持原色（与调度列一致）。
+            dim && '[&>*:not([data-degradation-in])]:opacity-50'
           )}
         >
           <ProdCell

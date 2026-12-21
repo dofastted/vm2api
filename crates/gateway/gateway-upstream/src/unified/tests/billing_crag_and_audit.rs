@@ -370,6 +370,7 @@ pub(super) async fn usage_log_row_parity_across_crag_uds_codex_uds_and_craggemin
     test_engine.hydrate_persisted_state(
         &[],
         &[scheduler_proto::NodePenaltyDto {
+            codex_grant: Default::default(),
             node_key: "gemini_env:gemini-1".into(),
             node_id: "gemini-1".into(),
             node_type: NodeType::GeminiEnv,
@@ -1426,13 +1427,13 @@ pub(super) async fn unified_crag_uds_400k_zero_dom_reparse_fast_path_and_http_mo
         assert!(mock_json.get("crag_env").is_none());
     }
 
-    // `persona_preset=official` now emits full 4-block CC 2.1.337 `system[]` by default
-    // (matching `-strict-v337`).
+    // `persona_preset=official` (最简提示词) emits minimal 2-block `[billing, CLI_IDENTITY]` by default,
+    // distinct from `official_full` (4 blocks above).
     fleet.vms.lock().unwrap()[0].persona_preset = Some("official".to_owned());
     {
         let out_off = runner
             .execute_unified(UnifiedRequestContext {
-                request_id: CompactString::const_new("req-http-mock-official-4blk"),
+                request_id: CompactString::const_new("req-http-mock-official-2blk"),
                 method: "POST".to_owned(),
                 path: "/v1/messages".to_owned(),
                 endpoint_kind: InboundEndpointKind::AnthropicMessages,
@@ -1455,12 +1456,12 @@ pub(super) async fn unified_crag_uds_400k_zero_dom_reparse_fast_path_and_http_mo
             .unwrap();
         assert!(
             matches!(out_off, UnifiedExecutionOutcome::Immediate(r) if r.status == StatusCode::OK),
-            "official 4-block HTTP mock must succeed"
+            "official 2-block minimal HTTP mock must succeed"
         );
         let bodies = captured_mock_http.lock().unwrap();
         assert_eq!(bodies.len(), 2);
         let wire: Value = serde_json::from_slice(bodies.last().unwrap()).unwrap();
-        assert_eq!(wire["system"].as_array().unwrap().len(), 4);
+        assert_eq!(wire["system"].as_array().unwrap().len(), 2);
     }
 
     // Short wire under 512-token minimum (`zero` preset with no system blocks) must still
@@ -2726,6 +2727,17 @@ pub(super) async fn stage3_unified_crag_caller_cwd_and_delegated_count_tokens() 
     vm_none.kernel_capabilities.push(CompactString::const_new(
         gateway_store::CAP_REQUEST_CACHE_TTL_NONE,
     ));
+    // The previous live report advertises count_tokens only. An installed capability
+    // is a fallback only before a runtime report arrives (#4718).
+    assert!(!vm_supports_request_cache_ttl_none(&engine, &vm_none));
+    engine
+        .config_snapshot()
+        .get_node_rt(vm.node_key.as_str())
+        .unwrap()
+        .inner
+        .lock()
+        .runtime_capabilities
+        .clear();
     assert!(vm_supports_request_cache_ttl_none(&engine, &vm_none));
     let mut vm_none_shm = vm_none.clone();
     vm_none_shm.dataplane = CompactString::const_new("shm");
@@ -4477,16 +4489,20 @@ pub(super) async fn craggemini_cancel_billing_stream_and_non_stream() {
     let next_chunks: Arc<std::sync::Mutex<std::collections::VecDeque<Vec<Bytes>>>> =
         Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
     let chunk_sent_notify = Arc::new(tokio::sync::Notify::new());
+    let second_chunk = Arc::new(tokio::sync::Notify::new());
+    let release_second = Arc::clone(&second_chunk);
     let next_chunks_srv = Arc::clone(&next_chunks);
     let chunk_sent_srv = Arc::clone(&chunk_sent_notify);
 
     let srv_handle = tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             let queue = Arc::clone(&next_chunks_srv);
+            let release = Arc::clone(&release_second);
             let sent = Arc::clone(&chunk_sent_srv);
             tokio::spawn(async move {
                 let svc = service_fn(move |req: http::Request<hyper::body::Incoming>| {
                     let queue = Arc::clone(&queue);
+                    let release = Arc::clone(&release);
                     let sent = Arc::clone(&sent);
                     async move {
                         let path = req.uri().path().to_owned();
@@ -4542,7 +4558,10 @@ pub(super) async fn craggemini_cancel_billing_stream_and_non_stream() {
                         let chunks = queue.lock().unwrap().pop_front().unwrap_or_default();
                         let (tx, rx) = mpsc::channel::<Bytes>(8);
                         tokio::spawn(async move {
-                            for chunk in chunks {
+                            for (index, chunk) in chunks.into_iter().enumerate() {
+                                if index == 1 {
+                                    release.notified().await;
+                                }
                                 if tx.send(chunk).await.is_err() {
                                     return;
                                 }
@@ -4580,7 +4599,10 @@ pub(super) async fn craggemini_cancel_billing_stream_and_non_stream() {
     let build_runner = || {
         let clock = Arc::new(ManualClock::new(50_000));
         let engine = Arc::new(SchedulerEngine::with_clock(
-            EngineOptions::default(),
+            EngineOptions {
+                lease_ttl_ms: 120,
+                ..Default::default()
+            },
             Arc::clone(&clock) as Arc<dyn scheduler_core::Clock>,
         ));
         engine.set_dataplane_owned_node_types(&[NodeType::GeminiEnv]);
@@ -4687,6 +4709,7 @@ pub(super) async fn craggemini_cancel_billing_stream_and_non_stream() {
             )),
             api_direct,
             FailoverConfig {
+                stream_channel_capacity: 1,
                 max_accounts_per_request: 1,
                 max_same_account_retries: 0,
                 ..Default::default()
@@ -4805,7 +4828,7 @@ pub(super) async fn craggemini_cancel_billing_stream_and_non_stream() {
     {
         next_chunks.lock().unwrap().push_back(vec![Bytes::from_static(
             b"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"chunk1\"}]}}],\"usageMetadata\":{\"promptTokenCount\":1000,\"cachedContentTokenCount\":250,\"candidatesTokenCount\":15,\"thoughtsTokenCount\":10,\"totalTokenCount\":1025}}\n\n",
-        )]);
+        ), Bytes::from_static(b"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"chunk2\"}]}}]}\n\n")]);
         let (runner, _engine, auth_store, log_sink) = build_runner();
         let outcome = runner
             .execute_unified(make_gem_req("req-gem-stream-usage-cancel", true))
@@ -4814,6 +4837,26 @@ pub(super) async fn craggemini_cancel_billing_stream_and_non_stream() {
         let UnifiedExecutionOutcome::Stream(mut stream_resp) = outcome else {
             panic!("expected stream response");
         };
+        // Hold the first frame in a capacity-one channel. The next frame blocks
+        // the pump for several lease ticks while the independent guard renews.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while stream_resp.body_rx.capacity() != 0 {
+                tokio::task::yield_now().await;
+            }
+            second_chunk.notify_one();
+            chunk_sent_notify.notified().await;
+            let marks = || {
+                log_sink
+                    .stream_marks
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            };
+            let before = marks();
+            while marks() < before + 3 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("heartbeat stalled while downstream was full");
         let first = tokio::time::timeout(Duration::from_secs(2), stream_resp.body_rx.recv())
             .await
             .unwrap();
@@ -5216,4 +5259,164 @@ pub(super) async fn intercept_propagates_across_all_four_usage_log_paths() {
     assert_eq!(rows_blk[0].intercept.as_deref(), Some(BLOCK_INTERCEPT));
 
     srv_handle.abort();
+}
+
+pub(super) async fn codex_billing_canonicalizes_openai_usage_account_and_fast_alias_priority() {
+    let auth_store = Arc::new(CaptureBillingAuthStore::new());
+    let auth_store_dyn: Arc<dyn gateway_store::AuthStore> = auth_store.clone();
+    let log_sink = Arc::new(CaptureLogSink::new());
+    let log_sink_dyn: Arc<dyn LogSink> = log_sink.clone();
+    let price_catalog = Arc::new(PriceCatalog::new());
+
+    let api_key = ApiKeyAuthRecord {
+        id: CompactString::const_new("key_codex_fast_1"),
+        rate_multiplier: 1.0,
+        ..ApiKeyAuthRecord::default()
+    };
+    let make_ctx = |req_id: &str| UnifiedRequestContext {
+        request_id: CompactString::from(req_id),
+        endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+        method: "POST".to_owned(),
+        path: "/v1/responses".to_owned(),
+        headers: HeaderMap::new(),
+        raw_body: Bytes::from_static(br#"{"model":"gpt-5.5-fast","input":"hi"}"#),
+        api_key: api_key.clone(),
+        client_ip: None,
+        device_id: None,
+        enabled_platforms: EnabledTargetPlatforms::all(),
+    };
+    let usage = FlatUsage {
+        input_tokens: Some(100_000),
+        output_tokens: Some(10_000),
+        cache_read_input_tokens: Some(20_000),
+        ..FlatUsage::default()
+    };
+
+    // 1. Codex `-fast` alias rewritten to base `up_model = "gpt-5.5"` with omitted/default
+    //    inbound service_tier must still bill at `priority` (2.5x) and write `openai:<acct>`.
+    for (req_id, inbound_tier) in [
+        ("req_codex_fast_none", None),
+        ("req_codex_fast_def", Some("default")),
+    ] {
+        record_usage_and_billing_standalone(
+            None,
+            &auth_store_dyn,
+            &log_sink_dyn,
+            &price_catalog,
+            None,
+            &make_ctx(req_id),
+            None,
+            "gpt-5.5-fast",
+            "gpt-5.5",
+            "vm-09",
+            "acct-chatgpt-9",
+            TargetChannel::CodexOAuth,
+            &usage,
+            &ExtraBillingUsage::default(),
+            true,
+            None,
+            false,
+            inbound_tier,
+            420,
+            None,
+            UnifiedUsageLogMeta::default(),
+        )
+        .await;
+    }
+
+    // 2. When Codex `account_id` falls back to `slot_id`, `usage_account_id` must stay `None`
+    //    instead of writing a bare `vm-09` into lifetime accounting.
+    record_usage_and_billing_standalone(
+        None,
+        &auth_store_dyn,
+        &log_sink_dyn,
+        &price_catalog,
+        None,
+        &make_ctx("req_codex_slot_only"),
+        None,
+        "gpt-5.5",
+        "gpt-5.5",
+        "vm-09",
+        "vm-09",
+        TargetChannel::CodexOAuth,
+        &usage,
+        &ExtraBillingUsage::default(),
+        false,
+        None,
+        false,
+        None,
+        200,
+        None,
+        UnifiedUsageLogMeta::default(),
+    )
+    .await;
+
+    let rows = log_sink.take_usage_rows();
+    assert_eq!(rows.len(), 3);
+    for idx in [0, 1] {
+        assert_eq!(
+            rows[idx].usage_account_id.as_deref(),
+            Some("openai:acct-chatgpt-9")
+        );
+        assert_eq!(rows[idx].account_id.as_deref(), Some("acct-chatgpt-9"));
+        assert_eq!(rows[idx].service_tier.as_deref(), Some("fast"));
+        assert!(
+            (rows[idx].total_cost.unwrap_or(0.0) - 2.025).abs() < 1e-6,
+            "expected priority total_cost $2.025, got {:?}",
+            rows[idx].total_cost
+        );
+    }
+    assert_eq!(rows[2].usage_account_id, None);
+    assert_eq!(rows[2].service_tier.as_deref(), Some("standard"));
+    assert!((rows[2].total_cost.unwrap_or(0.0) - 0.81).abs() < 1e-6);
+
+    // 3. Client-cancelled Codex `-fast` request also promotes `priority` and keeps canonical usage_account_id.
+    let cancel_ctx = make_ctx("req_codex_fast_cancel");
+    let cancel_billing = CancelledUsageBilling {
+        auth_store: &auth_store_dyn,
+        price_catalog: &price_catalog,
+        inbound_json: None,
+        target_channel: TargetChannel::CodexOAuth,
+        observed_usage: Some(&usage),
+        extra_billing: None,
+        persona_hide: None,
+        cache_ttl: None,
+        fast_mode: false,
+        service_tier: None,
+        upstream_service_tier: None,
+    };
+    let _ = enqueue_client_cancelled_usage_log(
+        None,
+        &log_sink_dyn,
+        None,
+        &cancel_ctx,
+        "gpt-5.5-fast",
+        Some("gpt-5.5"),
+        true,
+        ResolvedRequestLog::default(),
+        Instant::now(),
+        Some("vm-09"),
+        Some("acct-chatgpt-9"),
+        Some("openai:acct-chatgpt-9"),
+        Some("codex-kernel"),
+        1,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+        Some(cancel_billing),
+    );
+    let cancel_rows = log_sink.take_usage_rows();
+    assert_eq!(cancel_rows.len(), 1);
+    assert_eq!(
+        cancel_rows[0].usage_account_id.as_deref(),
+        Some("openai:acct-chatgpt-9")
+    );
+    assert_eq!(cancel_rows[0].service_tier.as_deref(), Some("fast"));
+    assert!((cancel_rows[0].total_cost.unwrap_or(0.0) - 2.025).abs() < 1e-6);
 }

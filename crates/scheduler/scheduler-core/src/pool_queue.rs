@@ -51,6 +51,7 @@ pub struct ReservedSlot {
     pub preserve_machine_home: bool,
     pub session_key: ScopedSessionKey,
     pub parent_session_key: Option<ScopedSessionKey>,
+    pub(crate) ancestors: Option<Arc<crate::lease::SessionAncestor>>,
     pub daily_account_key: Option<CompactString>,
     /// Shared upstream account key reserved in `AccountConcurrency` for this slot.
     pub account_key: Option<CompactString>,
@@ -64,6 +65,8 @@ pub struct AdmissionTicket {
     /// Shared atomic claim guard when one request waits jointly across primary + fallback pools.
     pub claimed: Option<Arc<AtomicBool>>,
     pub req: Arc<AcquireRequest>,
+    /// Attribution at enqueue. Handoff revalidates the declared parent in `req`.
+    pub queued_root: Option<ScopedSessionKey>,
     pub session_key: ScopedSessionKey,
     pub continuing_node: Option<NodeKey>,
     pub own_continuing_node: Option<NodeKey>,

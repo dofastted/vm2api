@@ -1,87 +1,32 @@
-import { useState } from 'react'
-import { useMutation, useQueryClient } from '@tanstack/react-query'
-import type { ActiveUsageQueryResult, Vm } from '@/types/panel-vm'
+import { useRef } from 'react'
+import type { Vm } from '@/types/panel-vm'
 import { RefreshCw } from 'lucide-react'
-import { toast } from 'sonner'
-import { api } from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/confirm-dialog'
-import { dashboardQueryOptions } from '@/features/overview/queries'
 import {
   ACTIVE_USAGE_WINDOW_LABELS,
-  conflictStillDivergent,
-  describeActiveUsageOutcome,
   formatQuotaRatioPct,
 } from './active-usage-model'
-import { vmQueryOptions, vmsListQueryOptions } from './queries'
+import { useActiveUsage } from './use-active-usage'
+import { VmDialogPending } from './vm-dialog-actions'
 import { useVmPerms } from './vm-perms'
 
 export function ActiveUsageAction({ vm }: { vm: Vm }) {
-  const qc = useQueryClient()
   const canUse = useVmPerms().usageQuery
-  const [conflict, setConflict] = useState<{
-    vmId: string
-    result: ActiveUsageQueryResult
-  } | null>(null)
-  const [confirmOpen, setConfirmOpen] = useState(false)
-
-  const query = useMutation({
-    mutationKey: ['active-usage', vm.id],
-    mutationFn: (opts?: { forceReconcile?: boolean }) =>
-      api<ActiveUsageQueryResult>(
-        `/api/panel/vms/${encodeURIComponent(vm.id)}/usage/query`,
-        {
-          method: 'POST',
-          ...(opts?.forceReconcile
-            ? { body: JSON.stringify({ force_reconcile: true }) }
-            : {}),
-          signal: AbortSignal.timeout(75_000),
-        }
-      ),
-    onSuccess: async (data, variables) => {
-      const forced = Boolean(variables?.forceReconcile)
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: vmQueryOptions(vm.id).queryKey }),
-        qc.invalidateQueries({ queryKey: vmsListQueryOptions().queryKey }),
-        qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey }),
-      ])
-      const outcome = describeActiveUsageOutcome(data, forced)
-      if (outcome.kind === 'reconciled') {
-        setConflict(null)
-        setConfirmOpen(false)
-        toast.success(outcome.message)
-        return
-      }
-      setConfirmOpen(false)
-      if (outcome.canForceReconcile && data) {
-        setConflict({ vmId: vm.id, result: data })
-        toast.warning(outcome.message, {
-          action: {
-            label: '按官方校准',
-            onClick: () => setConfirmOpen(true),
-          },
-        })
-        return
-      }
-      setConflict(null)
-      toast.warning(outcome.message)
-    },
-    onError: (error: Error) => toast.error(error.message),
-  })
-
+  const trigger = useRef<HTMLButtonElement>(null)
+  const {
+    query,
+    activeOutcome,
+    retainedWindows,
+    canForceReconcile,
+    confirmOpen,
+    setConfirmOpen,
+    submit,
+  } = useActiveUsage(vm)
   if (!canUse) return null
   const unsupported = ['official-setup-token', 'apikey'].includes(
     vm.credential_mode || ''
   )
-  const activeOutcome =
-    conflict?.vmId === vm.id
-      ? describeActiveUsageOutcome(conflict.result, false)
-      : null
-  const canForceReconcile = Boolean(
-    activeOutcome?.canForceReconcile &&
-    conflictStillDivergent(vm, activeOutcome.retainedWindows)
-  )
-  const retainedWindows = activeOutcome?.retainedWindows ?? []
   const forcePending =
     query.isPending && Boolean(query.variables?.forceReconcile)
 
@@ -92,6 +37,7 @@ export function ActiveUsageAction({ vm }: { vm: Vm }) {
       onClick={(event) => event.stopPropagation()}
       onKeyDown={(event) => event.stopPropagation()}
     >
+      <VmDialogPending pending={query.isPending} />
       <Button
         type='button'
         size='sm'
@@ -104,7 +50,7 @@ export function ActiveUsageAction({ vm }: { vm: Vm }) {
             ? '当前凭证不支持官方额度查询，请导入完整 OAuth'
             : '查询官方最新额度并更新用量'
         }
-        onClick={() => query.mutate(undefined)}
+        onClick={() => submit()}
       >
         <RefreshCw className='size-3' />
         {query.isPending && !forcePending ? '查询中' : '主动查询'}
@@ -118,13 +64,16 @@ export function ActiveUsageAction({ vm }: { vm: Vm }) {
           disabled={query.isPending || !vm.has_token || unsupported}
           loading={forcePending}
           title='距上次推理不足 5 分钟，确认已在外部重置且无在途消耗后可强制同步官方读数'
+          ref={trigger}
           onClick={() => setConfirmOpen(true)}
         >
           {forcePending ? '校准中' : '按官方校准'}
         </Button>
       ) : null}
       <ConfirmDialog
-        open={confirmOpen && canForceReconcile}
+        open={confirmOpen}
+        returnFocusRef={trigger}
+        disabled={!vm.has_token || unsupported || query.isPending}
         onOpenChange={(open) => {
           if (!open && !query.isPending) setConfirmOpen(false)
         }}
@@ -164,7 +113,7 @@ export function ActiveUsageAction({ vm }: { vm: Vm }) {
         confirmText='确认按官方校准'
         cancelBtnText='保留保守值'
         isLoading={forcePending}
-        handleConfirm={() => query.mutate({ forceReconcile: true })}
+        handleConfirm={() => submit(true)}
       />
     </div>
   )

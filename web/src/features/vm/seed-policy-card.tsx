@@ -30,6 +30,8 @@ import {
   type SeedSlotContext,
 } from '@/features/vm/seed-settings'
 import { telemetryEnabled } from '@/features/vm/telemetry-policy'
+import { useBoundConfirm } from './use-vm-write'
+import { vmConfirmClass } from './vm-confirm-dialog'
 
 type ObservedTelemetry = NonNullable<VmKernelSnapshot['telemetry']>
 
@@ -230,6 +232,7 @@ function ToggleRow({
 }
 
 export function SeedPolicyCard({
+  vmId,
   seed,
   slot,
   telemetry,
@@ -244,6 +247,7 @@ export function SeedPolicyCard({
   uploadError,
   proxyTimezone = '',
 }: {
+  vmId?: string
   seed: VmSeedSettings
   slot: SeedSlotContext
   telemetry?: ObservedTelemetry | null
@@ -260,7 +264,6 @@ export function SeedPolicyCard({
 }) {
   const [locked, setLocked] = useState(true)
   const [askUnlock, setAskUnlock] = useState(false)
-  const [askSave, setAskSave] = useState(false)
   const saved = seedDraftOf(seed, slot)
   const [baseline, setBaseline] = useState<SeedDraft>(saved)
   const [draft, setDraft] = useState<SeedDraft>(saved)
@@ -272,6 +275,10 @@ export function SeedPolicyCard({
     }
   }, [seed, slot, locked, saving])
 
+  const [askSave, setAskSave] = useBoundConfirm(
+    [vmId, saved, draft, readError],
+    saving
+  )
   const dirty = !sameDraft(draft, baseline)
   const on = telemetryEnabled(draft)
   const live = telemetryLive(seed, telemetry)
@@ -549,6 +556,7 @@ export function SeedPolicyCard({
           </Button>
         </div>
         <ConfirmDialog
+          className={vmConfirmClass}
           open={askUnlock}
           onOpenChange={setAskUnlock}
           title='解锁初始化配置'
@@ -563,15 +571,18 @@ export function SeedPolicyCard({
           }}
         />
         <ConfirmDialog
+          className={vmConfirmClass}
           open={askSave}
           onOpenChange={setAskSave}
-          title='确认写入配置'
+          title={vmId ? `确认写入配置 ${vmId}` : '确认写入配置'}
+          disabled={editDisabled}
           desc='只发布本次显式修改到当前实例的配置文件及原生通路，不更换身份或凭据。手动系统时区不会覆盖遥测的当前出口时区；发布完成与实例确认分开显示。'
           confirmText='确认写入'
           cancelBtnText='取消'
           isLoading={saving}
           handleConfirm={async () => {
             try {
+              if (editDisabled) return
               await onSave(seedSaveBody(draft, baseline))
               setAskSave(false)
               setLocked(true)

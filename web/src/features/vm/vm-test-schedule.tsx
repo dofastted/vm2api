@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState } from 'react'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
-import { Clock3, Save, Trash2 } from 'lucide-react'
+import { Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { validTimezone } from '@/lib/timezone'
@@ -20,7 +20,10 @@ import {
 import { Switch } from '@/components/ui/switch'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { meQueryOptions } from '@/features/auth/queries'
+import { VmTestParameters } from '@/features/vm/detail-test-tab'
 import { TimezonePicker } from '@/features/vm/timezone-picker'
+import { useVmWrite } from './use-vm-write'
+import { vmConfirmClass } from './vm-confirm-dialog'
 
 type ScheduleFrequency = 'hourly' | 'daily' | 'weekly'
 
@@ -91,15 +94,15 @@ type SyncPayload = {
   schedule: ScheduleStructure
 }
 
-type TestParams = {
-  vm: Vm
-  models: { id: string }[]
-  model: string
-  prompt: string
-  maxTokens: number
-  reasoningEffort: string
-  onPromptChange: (value: string) => void
-  onLoadSchedule: (schedule: TestSchedule) => void
+type PlanParams = Pick<
+  TestSchedule,
+  'model' | 'prompt' | 'max_tokens' | 'reasoning_effort'
+>
+
+const DEFAULT_PARAMS = {
+  prompt: 'hello',
+  max_tokens: 8192,
+  reasoning_effort: 'medium',
 }
 
 const WEEKDAY_OPTIONS = [
@@ -164,8 +167,8 @@ export type FormState = {
   autoRenew: boolean
   model: string
   prompt: string
-  maxTokens: number
-  reasoningEffort: string
+  maxTokens: number | null
+  reasoningEffort: string | null
   codex: boolean
 }
 
@@ -193,8 +196,8 @@ function formFrom(schedule: TestSchedule): FormState {
     autoRenew: scheduleAutoRenewFrom(schedule),
     model: schedule.model,
     prompt: schedule.prompt,
-    maxTokens: schedule.max_tokens ?? 0,
-    reasoningEffort: schedule.reasoning_effort ?? '',
+    maxTokens: schedule.max_tokens,
+    reasoningEffort: schedule.reasoning_effort,
     codex: schedule.reasoning_effort != null,
   }
 }
@@ -231,13 +234,18 @@ function structureEqual(a: ScheduleStructure, b: ScheduleStructure) {
 export function VmTestSchedule({
   vm,
   models,
-  model,
-  prompt,
-  maxTokens,
-  reasoningEffort,
-  onPromptChange,
-  onLoadSchedule,
-}: TestParams) {
+  clockIcon,
+  saveIcon,
+  active = true,
+  onPendingChange,
+}: {
+  vm: Vm
+  models: { id: string }[]
+  clockIcon?: React.ReactNode
+  saveIcon?: React.ReactNode
+  active?: boolean
+  onPendingChange?: (pending: boolean) => void
+}) {
   const codex = isCodexVm(vm)
   const qc = useQueryClient()
   const me = useQuery(meQueryOptions())
@@ -251,6 +259,8 @@ export function VmTestSchedule({
   const [enabled, setEnabled] = useState(false)
   const [scheduleMode, setScheduleMode] = useState<ScheduleMode>('test')
   const [autoRenew, setAutoRenew] = useState(false)
+  // 两个计划入口只共享模型目录，临时对话的编辑不参与保存或跨槽同步。
+  const [draft, setDraft] = useState<Partial<PlanParams>>({})
   const [structure, setStructure] =
     useState<ScheduleStructure>(defaultStructure)
   const [confirmKind, setConfirmKind] = useState<
@@ -259,6 +269,7 @@ export function VmTestSchedule({
   const idBase = useId()
   const scheduleQuery = useQuery({
     queryKey,
+    enabled: active,
     queryFn: ({ queryKey: key, signal }) =>
       api<SchedulePayload>(
         `/api/panel/vms/${encodeURIComponent(key[2])}/test-schedule`,
@@ -266,17 +277,24 @@ export function VmTestSchedule({
       ),
     retry: false,
     // Another tab, another admin or "sync to all" may change this plan while it is open.
-    refetchInterval: 30_000,
+    refetchInterval: active ? 30_000 : false,
   })
   const defaultQuery = useQuery({
     queryKey: ['panel', 'test-schedule', 'default'] as const,
+    enabled: active,
     queryFn: ({ signal }) =>
       api<DefaultPayload>('/api/panel/test-schedule/default', { signal }),
     retry: false,
   })
   const saved = scheduleQuery.data?.schedule || null
 
-  const selectedModel = model || models[0]?.id || ''
+  const defaultModel = models[0]?.id || ''
+  const {
+    model: selectedModel = defaultModel,
+    prompt = DEFAULT_PARAMS.prompt,
+    max_tokens: maxTokens = DEFAULT_PARAMS.max_tokens,
+    reasoning_effort: reasoningEffort = DEFAULT_PARAMS.reasoning_effort,
+  } = draft
   const form: FormState = {
     enabled,
     structure,
@@ -288,7 +306,40 @@ export function VmTestSchedule({
     reasoningEffort,
     codex,
   }
+  const [confirmation, setConfirmation] = useState('')
+  const version = JSON.stringify([
+    vm.id,
+    saved,
+    models.map((m) => m.id),
+    me.data?.role,
+  ])
+  const ask = (kind: NonNullable<typeof confirmKind>) => {
+    setConfirmation(version)
+    setConfirmKind(kind)
+  }
   const modeFields = scheduleModePayload(scheduleMode, autoRenew)
+  const newPlanEdited =
+    enabled ||
+    scheduleMode !== 'test' ||
+    autoRenew ||
+    selectedModel !== defaultModel ||
+    prompt !== DEFAULT_PARAMS.prompt ||
+    (codex
+      ? reasoningEffort !== DEFAULT_PARAMS.reasoning_effort
+      : maxTokens !== DEFAULT_PARAMS.max_tokens) ||
+    !structureEqual(structure, defaultStructure())
+  const deleted = stale && !saved
+  const dirty = saved ? !formShows(form, saved) : deleted || newPlanEdited
+  const resetPlan = () => {
+    base.current = null
+    setStale(false)
+    setEnabled(false)
+    setDraft({})
+    setScheduleMode('test')
+    setAutoRenew(false)
+    setStructure(defaultStructure())
+    setConfirmKind(null)
+  }
   const adopt = (schedule: TestSchedule) => {
     base.current = schedule
     setStale(false)
@@ -296,7 +347,7 @@ export function VmTestSchedule({
     setStructure(structureFromSchedule(schedule))
     setScheduleMode(scheduleModeFrom(schedule.mode))
     setAutoRenew(scheduleAutoRenewFrom(schedule))
-    onLoadSchedule(schedule)
+    setDraft(schedule)
   }
 
   useEffect(() => {
@@ -314,10 +365,22 @@ export function VmTestSchedule({
       return
     }
     if (!schedule) {
+      // 首次新建没有基线。已有计划被删除时，先用旧基线判断是否需要保留编辑。
+      if (!base.current && !stale) return
+      if (base.current && formShows(form, base.current)) {
+        resetPlan()
+        return
+      }
       base.current = null
+      setStale(true)
+      setConfirmKind(null)
       return
     }
-    const action = reconcileSchedule(form, base.current, schedule)
+    // 新计划还没有服务端基线，重开时也要保护本地编辑。
+    const action =
+      !base.current && (newPlanEdited || stale) && dirty
+        ? 'stale'
+        : reconcileSchedule(form, base.current, schedule)
     if (action === 'track') {
       base.current = schedule
       setStale(false)
@@ -326,14 +389,7 @@ export function VmTestSchedule({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- re-run on new data, not on each keystroke
   }, [defaultQuery.data?.schedule, scheduleQuery.data])
 
-  const dirty = saved
-    ? !formShows(form, saved)
-    : enabled ||
-      scheduleMode !== 'test' ||
-      autoRenew ||
-      !structureEqual(structure, defaultStructure())
-
-  const save = useMutation({
+  const save = useVmWrite(vm.id, '保存定时测试', {
     onMutate: () => qc.cancelQueries({ queryKey }),
     mutationFn: () =>
       api<SchedulePayload>(endpoint, {
@@ -350,16 +406,9 @@ export function VmTestSchedule({
         }),
       }),
     onSuccess: (data) => {
+      base.current = data.schedule
+      setStale(false)
       qc.setQueryData(queryKey, data)
-      if (data.schedule) {
-        base.current = data.schedule
-        setStale(false)
-        setEnabled(data.schedule.enabled)
-        setStructure(structureFromSchedule(data.schedule))
-        setScheduleMode(scheduleModeFrom(data.schedule.mode))
-        setAutoRenew(scheduleAutoRenewFrom(data.schedule))
-        onPromptChange(data.schedule.prompt)
-      }
       toast.success(
         data.schedule?.enabled ? '定时测试已启用' : '测试计划已保存'
       )
@@ -367,24 +416,18 @@ export function VmTestSchedule({
     onError: (error: Error) => toast.error(error.message),
     onSettled: () => qc.invalidateQueries({ queryKey }),
   })
-  const remove = useMutation({
+  const remove = useVmWrite(vm.id, '删除定时测试', {
     onMutate: () => qc.cancelQueries({ queryKey }),
     mutationFn: () => api<SchedulePayload>(endpoint, { method: 'DELETE' }),
     onSuccess: (data) => {
+      resetPlan()
       qc.setQueryData(queryKey, data)
-      base.current = null
-      setStale(false)
-      setEnabled(false)
-      setScheduleMode('test')
-      setAutoRenew(false)
-      setStructure(defaultStructure())
-      setConfirmKind(null)
       toast.success('测试计划已删除')
     },
     onError: (error: Error) => toast.error(error.message),
     onSettled: () => qc.invalidateQueries({ queryKey }),
   })
-  const saveDefault = useMutation({
+  const saveDefault = useVmWrite(vm.id, '保存全局默认模板', {
     mutationFn: () =>
       api<DefaultPayload>('/api/panel/test-schedule/default', {
         method: 'PUT',
@@ -398,52 +441,69 @@ export function VmTestSchedule({
     },
     onError: (error: Error) => toast.error(error.message),
   })
-  const syncSchedule = useMutation({
-    mutationFn: (scope: 'ids' | 'all') =>
-      api<SyncPayload>('/api/panel/test-schedule/sync', {
-        method: 'POST',
-        body: JSON.stringify({
-          scope,
-          ...(scope === 'ids' ? { vm_ids: [vm.id] } : {}),
-          schedule: { ...structure, ...modeFields },
-          // "All slots" copies the whole scheduled test, switch included.
-          ...(scope === 'all'
-            ? {
-                test: {
-                  enabled,
-                  model: selectedModel,
-                  prompt: prompt.trim(),
-                  ...modeFields,
-                  ...(codex
-                    ? { reasoning_effort: reasoningEffort }
-                    : { max_tokens: maxTokens }),
-                },
-              }
-            : {}),
+  const syncSchedule = useVmWrite(
+    vm.id,
+    (scope: 'ids' | 'all') =>
+      scope === 'all' ? '覆盖全部定时测试' : '同步本槽时间',
+    {
+      mutationFn: (scope: 'ids' | 'all') =>
+        api<SyncPayload>('/api/panel/test-schedule/sync', {
+          method: 'POST',
+          body: JSON.stringify({
+            scope,
+            ...(scope === 'ids' ? { vm_ids: [vm.id] } : {}),
+            schedule: { ...structure, ...modeFields },
+            // "All slots" copies the whole scheduled test, switch included.
+            ...(scope === 'all'
+              ? {
+                  test: {
+                    enabled,
+                    model: selectedModel,
+                    prompt: prompt.trim(),
+                    ...modeFields,
+                    ...(codex
+                      ? { reasoning_effort: reasoningEffort }
+                      : { max_tokens: maxTokens }),
+                  },
+                }
+              : {}),
+          }),
         }),
-      }),
-    onSuccess: (data, scope) => {
-      setConfirmKind(null)
-      toast.success(
-        scope === 'all'
-          ? `已把定时测试同步到 ${data.updated.length} 个槽`
-          : `已覆盖 ${data.updated.length} 个槽的调度时间`
-      )
-      void qc.invalidateQueries({
-        predicate: (query) =>
-          query.queryKey[0] === 'panel' &&
-          query.queryKey[1] === 'vm' &&
-          query.queryKey[3] === 'test-schedule',
-      })
-    },
-    onError: (error: Error) => toast.error(error.message),
-  })
+      onSuccess: (data, scope) => {
+        setConfirmKind(null)
+        toast.success(
+          scope === 'all'
+            ? `已把定时测试同步到 ${data.updated.length} 个槽`
+            : `已覆盖 ${data.updated.length} 个槽的调度时间`
+        )
+        void qc.invalidateQueries({
+          predicate: (query) =>
+            query.queryKey[0] === 'panel' &&
+            query.queryKey[1] === 'vm' &&
+            query.queryKey[3] === 'test-schedule',
+        })
+      },
+      onError: (error: Error) => toast.error(error.message),
+    }
+  )
   const busy =
     save.isPending ||
     remove.isPending ||
     saveDefault.isPending ||
     syncSchedule.isPending
+  useEffect(() => {
+    if (!busy || !onPendingChange) return
+    onPendingChange(true)
+    return () => onPendingChange(false)
+  }, [busy, onPendingChange])
 
+  const invalid = !!confirmKind && confirmation !== version
+  useEffect(() => {
+    if (invalid && !busy) {
+      setConfirmKind(null)
+      toast.warning('测试计划已变化，请重新确认。')
+    }
+  }, [invalid, busy])
   const toggleWeekday = (value: number, checked: boolean) => {
     setStructure((prev) => {
       const set = new Set(prev.weekdays || [])
@@ -458,7 +518,7 @@ export function VmTestSchedule({
     <section className='space-y-3 border-t pt-3'>
       <div className='flex items-center justify-between gap-3'>
         <h3 className='flex items-center gap-1.5 text-sm font-medium'>
-          <Clock3 className='size-4' /> 定时测试
+          {clockIcon} 定时测试
         </h3>
         <div className='flex items-center gap-2'>
           {dirty && loaded.current ? (
@@ -478,15 +538,18 @@ export function VmTestSchedule({
           className='flex items-center gap-2 text-xs text-amber-600'
           role='alert'
         >
-          <span>此槽的计划已在别处修改，保存会覆盖它。</span>
+          <span>
+            {deleted
+              ? '原计划已被删除。已保留本地草稿，重建并启用后才会恢复定时调用。'
+              : '此槽的计划已在别处修改，保存会覆盖它。'}
+          </span>
           <Button
             size='sm'
             variant='ghost'
-            onClick={() =>
-              scheduleQuery.data?.schedule && adopt(scheduleQuery.data.schedule)
-            }
+            disabled={busy}
+            onClick={() => (saved ? adopt(saved) : resetPlan())}
           >
-            载入最新
+            {deleted ? '重置草稿' : '载入最新'}
           </Button>
         </div>
       ) : null}
@@ -515,6 +578,7 @@ export function VmTestSchedule({
             <div className='space-y-1.5 sm:col-span-2'>
               <Label htmlFor={`vm-test-frequency-${vm.id}`}>频率</Label>
               <Select
+                disabled={busy}
                 value={structure.frequency}
                 onValueChange={(value: ScheduleFrequency) =>
                   setStructure((prev) => ({
@@ -541,6 +605,7 @@ export function VmTestSchedule({
               <div className='space-y-1.5'>
                 <Label htmlFor={`vm-test-minute-${vm.id}`}>分钟</Label>
                 <Select
+                  disabled={busy}
                   value={String(structure.minute ?? 0)}
                   onValueChange={(value) =>
                     setStructure((prev) => ({ ...prev, minute: Number(value) }))
@@ -562,6 +627,7 @@ export function VmTestSchedule({
               <div className='space-y-1.5'>
                 <Label htmlFor={`vm-test-time-${vm.id}`}>时刻</Label>
                 <Input
+                  disabled={busy}
                   id={`vm-test-time-${vm.id}`}
                   type='time'
                   value={structure.time || '09:00'}
@@ -578,6 +644,7 @@ export function VmTestSchedule({
             <div className='space-y-1.5'>
               <Label htmlFor={`${idBase}-tz`}>时区</Label>
               <TimezonePicker
+                disabled={busy}
                 id={`${idBase}-tz`}
                 value={structure.timezone}
                 onChange={(timezone) =>
@@ -606,6 +673,7 @@ export function VmTestSchedule({
                         className='flex items-center gap-2 text-sm'
                       >
                         <Checkbox
+                          disabled={busy}
                           id={dayId}
                           checked={checked}
                           onCheckedChange={(next) =>
@@ -623,6 +691,7 @@ export function VmTestSchedule({
             <div className='space-y-1.5 sm:col-span-2'>
               <Label htmlFor={`${idBase}-mode`}>运行模式</Label>
               <Select
+                disabled={busy}
                 value={scheduleMode}
                 onValueChange={(value: ScheduleMode) => {
                   setScheduleMode(value)
@@ -650,7 +719,7 @@ export function VmTestSchedule({
                 <Checkbox
                   id={`${idBase}-ar`}
                   checked={autoRenew}
-                  disabled={scheduleMode !== 'preheat'}
+                  disabled={busy || scheduleMode !== 'preheat'}
                   onCheckedChange={(next) => setAutoRenew(next === true)}
                 />
                 5 小时窗口结束后自动续热
@@ -661,6 +730,34 @@ export function VmTestSchedule({
             </div>
           </div>
 
+          <details className='space-y-3'>
+            <summary className='cursor-pointer text-sm'>
+              计划参数 · {selectedModel || '选择模型'}
+            </summary>
+            <VmTestParameters
+              disabled={busy}
+              models={models}
+              isCodex={codex}
+              model={selectedModel}
+              prompt={prompt}
+              maxTokens={maxTokens ?? DEFAULT_PARAMS.max_tokens}
+              reasoningEffort={
+                reasoningEffort ?? DEFAULT_PARAMS.reasoning_effort
+              }
+              onModelChange={(model) =>
+                setDraft((prev) => ({ ...prev, model }))
+              }
+              onPromptChange={(prompt) =>
+                setDraft((prev) => ({ ...prev, prompt }))
+              }
+              onMaxTokensChange={(max_tokens) =>
+                setDraft((prev) => ({ ...prev, max_tokens }))
+              }
+              onReasoningEffortChange={(reasoning_effort) =>
+                setDraft((prev) => ({ ...prev, reasoning_effort }))
+              }
+            />
+          </details>
           <div className='flex flex-wrap items-center gap-2'>
             <Button
               size='sm'
@@ -674,7 +771,12 @@ export function VmTestSchedule({
               }
               loading={save.isPending}
             >
-              <Save /> 保存计划
+              {saveIcon}
+              {deleted
+                ? enabled
+                  ? '重建并启用'
+                  : '重建为暂停计划'
+                : '保存计划'}
             </Button>
             {saved ? (
               <Button
@@ -683,7 +785,7 @@ export function VmTestSchedule({
                 className='size-8'
                 aria-label='删除定时测试'
                 title='删除定时测试'
-                onClick={() => setConfirmKind('remove')}
+                onClick={() => ask('remove')}
                 disabled={busy}
                 loading={remove.isPending}
               >
@@ -693,16 +795,16 @@ export function VmTestSchedule({
             <Button
               size='sm'
               variant='outline'
-              disabled={busy}
-              onClick={() => setConfirmKind('sync')}
+              disabled={busy || deleted}
+              onClick={() => ask('sync')}
             >
               同步到本槽
             </Button>
             <Button
               size='sm'
               variant='destructive-outline'
-              disabled={busy || !selectedModel || !prompt.trim()}
-              onClick={() => setConfirmKind('syncAll')}
+              disabled={busy || deleted || !selectedModel || !prompt.trim()}
+              onClick={() => ask('syncAll')}
             >
               同步到全部槽
             </Button>
@@ -744,14 +846,16 @@ export function VmTestSchedule({
                 </p>
               ) : null}
             </div>
-          ) : (
+          ) : deleted ? null : (
             <p className='text-xs text-muted-foreground'>尚未创建计划</p>
           )}
         </>
       )}
 
       <ConfirmDialog
+        className={vmConfirmClass}
         open={confirmKind != null}
+        disabled={invalid || busy}
         onOpenChange={(open) => !open && setConfirmKind(null)}
         title={
           confirmKind === 'remove'
@@ -764,7 +868,7 @@ export function VmTestSchedule({
           confirmKind === 'remove'
             ? `删除槽位 ${vm.id} 定时测试并恢复默认，不可恢复。`
             : confirmKind === 'sync'
-              ? `同步调度时间、模式与自动续热到本槽${saved ? '' : '（无计划将新建且暂停）'}，不改 Prompt、模型与开关。`
+              ? `同步调度时间、模式与自动续热到本槽 ${vm.id}${saved ? '' : '（无计划将新建且暂停）'}，不改 Prompt、模型与开关。`
               : `把本槽设定（${enabled ? '启用' : '暂停'}、调度、模式、自动续热、模型、Prompt、${codex ? 'effort' : 'token 上限'}）覆盖有权限槽，免先保存；跨类型槽同步开关、调度、模式与自动续热（含关闭值），模型与 Prompt 沿用已有或默认值。`
         }
         confirmText={
@@ -779,9 +883,12 @@ export function VmTestSchedule({
           confirmKind === 'remove' ? remove.isPending : syncSchedule.isPending
         }
         handleConfirm={() =>
-          confirmKind === 'remove'
+          !invalid &&
+          !busy &&
+          confirmKind &&
+          (confirmKind === 'remove'
             ? remove.mutate()
-            : syncSchedule.mutate(confirmKind === 'sync' ? 'ids' : 'all')
+            : syncSchedule.mutate(confirmKind === 'sync' ? 'ids' : 'all'))
         }
       />
     </section>

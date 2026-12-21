@@ -63,6 +63,8 @@ pub struct GatewayStreamResponse {
     pub headers: HeaderMap,
     pub body_rx: mpsc::Receiver<Bytes>,
     pub selected_node: Option<NodeKey>,
+    /// Captured when the upstream was selected, before any workspace rotation.
+    pub response_metadata: crate::ResponseMetadata,
     /// Graceful turn-interrupt signal shared with the background stream pump.
     pub cancel_token: Option<crate::codex_ws::CancelToken>,
 }
@@ -306,7 +308,11 @@ pub enum CodexAccessRefreshOutcome {
     /// Access token rotated and persisted to `vms/<id>/codex-credentials.json`; replay once on same slot.
     Rotated,
     /// OAuth token endpoint reported explicit revocation/dead grant; park slot and fail over.
-    GrantDead { reason: CompactString },
+    GrantDead {
+        reason: CompactString,
+        grant: scheduler_proto::CodexGrant,
+        observed_at_ms: u64,
+    },
     /// Refresh skipped (e.g. shared kernel mode, missing RT, or transient network failure).
     Skipped { reason: CompactString },
 }
@@ -315,6 +321,7 @@ pub enum CodexAccessRefreshOutcome {
 pub type CodexPerSlotRefreshHook = Arc<
     dyn Fn(
             String,
+            scheduler_proto::CodexGrant,
         )
             -> std::pin::Pin<Box<dyn std::future::Future<Output = CodexAccessRefreshOutcome> + Send>>
         + Send
@@ -342,12 +349,14 @@ pub struct FailoverRunner {
     pub(crate) quota_reads: Arc<crate::unified::quota_reads::QuotaReads>,
     previous_responses: Arc<crate::unified::PreviousResponseStore>,
     gemini_tool_continuations: Arc<crate::unified::GeminiToolContinuationStore>,
+    gemini_conversation_lineage: Arc<crate::unified::GeminiConversationLineageStore>,
     gemini_session_presets: Arc<crate::unified::GeminiSessionPresetStore>,
     codex_files: Arc<crate::codex_uds::CodexFileOwnershipRegistry>,
     codex_realtime: Arc<crate::codex_uds::CodexRealtimeCallRegistry>,
     codex_runtime_persist_hook: Option<CodexRuntimePersistHook>,
     anthropic_quota_persist_hook: Option<AnthropicQuotaPersistHook>,
     codex_per_slot_refresh_hook: Option<CodexPerSlotRefreshHook>,
+    codex_degraded_passive_hook: Option<crate::codex_degraded::CodexDegradedPassiveHook>,
     config: FailoverConfig,
 }
 
@@ -425,12 +434,16 @@ impl FailoverRunner {
             quota_reads: Arc::default(),
             previous_responses: Arc::new(crate::unified::PreviousResponseStore::new()),
             gemini_tool_continuations: Arc::new(crate::unified::GeminiToolContinuationStore::new()),
+            gemini_conversation_lineage: Arc::new(
+                crate::unified::GeminiConversationLineageStore::new(),
+            ),
             gemini_session_presets: Arc::new(crate::unified::GeminiSessionPresetStore::new()),
             codex_files: Arc::new(crate::codex_uds::CodexFileOwnershipRegistry::default()),
             codex_realtime: Arc::new(crate::codex_uds::CodexRealtimeCallRegistry::default()),
             codex_runtime_persist_hook: None,
             anthropic_quota_persist_hook: None,
             codex_per_slot_refresh_hook: None,
+            codex_degraded_passive_hook: None,
             config,
         }
     }
@@ -453,6 +466,10 @@ impl FailoverRunner {
         self
     }
 
+    pub fn codex_runtime_persist_hook(&self) -> Option<&CodexRuntimePersistHook> {
+        self.codex_runtime_persist_hook.as_ref()
+    }
+
     pub fn with_codex_runtime_persist_hook(mut self, hook: CodexRuntimePersistHook) -> Self {
         self.codex_runtime_persist_hook = Some(hook);
         self
@@ -468,25 +485,114 @@ impl FailoverRunner {
         self
     }
 
-    /// Emit parsed Codex runtime telemetry (`x-codex-*` windows/credits/park) to the non-blocking
-    /// PG `codex_slot_runtime` write-behind channel (`P1-1`).
-    pub fn record_codex_runtime_response(
+    pub fn report_codex_revocation(
+        engine: &SchedulerEngine,
+        node_key: NodeKey,
+        grant: &scheduler_proto::CodexGrant,
+        observed_at_ms: u64,
+        reason: CompactString,
+    ) -> bool {
+        let source = scheduler_proto::TelemetrySource::DataPlane;
+        engine
+            .update_telemetry_from_at(
+                source,
+                scheduler_proto::TelemetryBatchRequest {
+                    source,
+                    nodes: vec![scheduler_proto::NodeTelemetryUpdate {
+                        node_key,
+                        schedulable: Some(false),
+                        unschedulable_reason: Some(Some(reason)),
+                        ..Default::default()
+                    }],
+                },
+                observed_at_ms,
+                grant,
+            )
+            .updated
+            == 1
+    }
+
+    pub fn with_codex_degraded_passive_hook(
+        mut self,
+        hook: crate::codex_degraded::CodexDegradedPassiveHook,
+    ) -> Self {
+        self.codex_degraded_passive_hook = Some(hook);
+        self
+    }
+
+    pub fn codex_degraded_passive_hook(
         &self,
+    ) -> Option<&crate::codex_degraded::CodexDegradedPassiveHook> {
+        self.codex_degraded_passive_hook.as_ref()
+    }
+
+    /// Apply a Codex upstream response to the scheduler node and emit its parsed runtime
+    /// telemetry (`x-codex-*` windows/credits/park) to the non-blocking PG `codex_slot_runtime`
+    /// write-behind channel (`P1-1`), both under the slot's quota order lock
+    /// ([`codex_quota_order_lock`]).
+    pub fn apply_codex_response(
+        &self,
+        node_key: NodeKey,
         vm_id: &str,
+        grant: &scheduler_proto::CodexGrant,
         status: StatusCode,
         headers: &HeaderMap,
         body_snippet: Option<&str>,
-    ) {
-        let Some(ref hook) = self.codex_runtime_persist_hook else {
-            return;
-        };
-        let now_ms = self.engine.now_ms();
-        if let Some(mut ev) =
-            extract_codex_runtime_persist_event(vm_id, status, headers, body_snippet, now_ms)
+    ) -> Option<scheduler_proto::QuotaHeaders> {
+        Self::apply_codex_response_on(
+            &self.engine,
+            self.codex_runtime_persist_hook.as_ref(),
+            node_key,
+            (vm_id, grant),
+            status,
+            headers,
+            body_snippet,
+        )
+    }
+
+    pub fn apply_codex_response_on(
+        engine: &SchedulerEngine,
+        hook: Option<&CodexRuntimePersistHook>,
+        node_key: NodeKey,
+        request: (&str, &scheduler_proto::CodexGrant),
+        status: StatusCode,
+        headers: &HeaderMap,
+        body_snippet: Option<&str>,
+    ) -> Option<scheduler_proto::QuotaHeaders> {
+        let (vm_id, grant) = request;
+        let _order = codex_quota_order_lock(vm_id).lock();
+        let now_ms = engine.now_ms();
+        let before = engine.codex_quota_origins(node_key.as_str()).0;
+        let result = crate::quota_headers::apply_response_at(
+            engine,
+            node_key.clone(),
+            status,
+            headers,
+            body_snippet,
+            crate::quota_headers::ResponseSample::Codex(now_ms, grant),
+        );
+        if result.is_some_and(|batch| batch.updated == 0)
+            || !engine
+                .config_snapshot()
+                .codex_grant(&node_key)
+                .is_some_and(|g| g.resolve(vm_id, grant).is_some())
         {
-            ev.account_key = codex_node_account_key(&self.engine, vm_id);
+            return None;
+        }
+        if let Some(hook) = hook
+            && let Some(mut ev) = extract_codex_runtime_persist_event(
+                grant,
+                vm_id,
+                status,
+                headers,
+                body_snippet,
+                now_ms,
+            )
+        {
+            ev.passive_gens = frame_gens(engine, node_key.as_str(), before);
             hook(ev);
         }
+        to_scheduler_quota_headers_with_context(headers, body_snippet, now_ms)
     }
 
     /// Build the passive in-stream rate-limit observer for one Codex attempt (#4496).
@@ -499,12 +605,14 @@ impl FailoverRunner {
         &self,
         node_key: NodeKey,
         vm_id: &str,
+        grant: scheduler_proto::CodexGrant,
     ) -> (CodexRateLimitTap, FrameQuotaCell) {
         Self::codex_rate_limit_tap_on(
             Arc::clone(&self.engine),
             self.codex_runtime_persist_hook.clone(),
             node_key,
             vm_id,
+            grant,
         )
     }
 
@@ -514,83 +622,94 @@ impl FailoverRunner {
         hook: Option<CodexRuntimePersistHook>,
         node_key: NodeKey,
         vm_id: &str,
+        grant: scheduler_proto::CodexGrant,
     ) -> (CodexRateLimitTap, FrameQuotaCell) {
         let cell: FrameQuotaCell = Arc::default();
         let vm_id = vm_id.to_owned();
         let sink = Arc::clone(&cell);
-        let account = codex_node_account_key(&engine, &vm_id);
-        let mut sampled = [None; 3];
-        let tap = CodexRateLimitTap::with_delta(Box::new(move |headers, merged| {
-            if account != codex_node_account_key(&engine, &vm_id) {
-                return;
-            }
-            let now_ms = engine.now_ms();
-            let _ = apply_upstream_response_telemetry(
-                &engine,
-                node_key.clone(),
-                StatusCode::OK,
-                headers,
-                None,
-            );
-            if let Some(hook) = hook.as_ref()
-                && let Some(mut ev) = extract_codex_runtime_persist_event(
-                    &vm_id,
+        // Per field (`QuotaField` order): when the stream last sampled it.
+        let mut sampled = [None; 5];
+        let mut generations = [0; 5];
+        let clock = engine.clone();
+        let tap = CodexRateLimitTap::with_delta(
+            Some(codex_quota_order_lock(&vm_id)),
+            Box::new(move || clock.now_ms()),
+            Box::new(move |headers, merged, now_ms| {
+                let before = engine.codex_quota_origins(node_key.as_str()).0;
+                let result = crate::quota_headers::apply_response_at(
+                    &engine,
+                    node_key.clone(),
                     StatusCode::OK,
-                    merged,
+                    headers,
                     None,
-                    now_ms,
-                )
-            {
-                // The write-behind event includes the whole turn so a dropped earlier event
-                // does not lose a window. Only the delta advances its sampling clock, and only
-                // the delta's fields (what the node just took) can win a same-ms tie in PG.
-                let delta = crate::quota_headers::parse_codex_ratelimit_headers(headers, now_ms)
-                    .unwrap_or_default();
-                let mut fresh = [false; 5];
-                for (i, (id, present)) in [
-                    (
-                        "5h",
-                        delta.quota_util_5h_pct.is_some() || delta.quota_reset_5h_at_ms.is_some(),
-                    ),
-                    (
-                        "7d",
-                        delta.quota_util_7d_pct.is_some() || delta.quota_reset_7d_at_ms.is_some(),
-                    ),
-                ]
-                .into_iter()
-                .enumerate()
+                    crate::quota_headers::ResponseSample::Codex(now_ms, &grant),
+                );
+                if result.is_some_and(|batch| batch.updated == 0)
+                    || !engine
+                        .config_snapshot()
+                        .codex_grant(&node_key)
+                        .is_some_and(|g| g.resolve(&vm_id, &grant).is_some())
                 {
-                    if present {
-                        sampled[i] = Some(now_ms);
-                        // A window's reset is dated by the window's own time here.
-                        fresh[i] = true;
-                        fresh[i + 3] = true;
+                    return;
+                }
+                if let Some(hook) = hook.as_ref()
+                    && let Some(mut ev) = extract_codex_runtime_persist_event(
+                        &grant,
+                        &vm_id,
+                        StatusCode::OK,
+                        merged,
+                        None,
+                        now_ms,
+                    )
+                {
+                    // The write-behind event includes the whole turn so a dropped earlier event
+                    // does not lose a window. Only the fields the delta carries (what the node just
+                    // took) advance their own sampling clock and can win a same-ms tie in PG; a
+                    // utilization and a reset of the same window are dated independently.
+                    let delta =
+                        crate::quota_headers::parse_codex_ratelimit_headers(headers, now_ms)
+                            .unwrap_or_default();
+                    let credits =
+                        crate::quota_headers::parse_codex_credits_headers(headers, now_ms);
+                    let present = [
+                        delta.quota_util_5h_pct.is_some(),
+                        delta.quota_util_7d_pct.is_some(),
+                        credits.is_some(),
+                        delta.quota_reset_5h_at_ms.is_some(),
+                        delta.quota_reset_7d_at_ms.is_some(),
+                    ];
+                    let installed = frame_gens(&engine, node_key.as_str(), before);
+                    for (i, present) in present.into_iter().enumerate() {
+                        if present {
+                            sampled[i] = Some(now_ms);
+                            generations[i] = installed[i];
+                        }
                     }
-                    if let Some(at) = sampled[i] {
-                        ev.extra_patch
-                            .insert(format!("codex_{id}_sampled_at"), serde_json::json!(at));
+                    for (id, used, reset) in [("5h", 0, 3), ("7d", 1, 4)] {
+                        for (suffix, i) in [("sampled_at", used), ("reset_sampled_at", reset)] {
+                            if let Some(at) = sampled[i] {
+                                ev.extra_patch
+                                    .insert(format!("codex_{id}_{suffix}"), serde_json::json!(at));
+                            }
+                        }
                     }
+                    ev.carried = present.map(|p| !p);
+                    ev.passive_gens = generations;
+                    if let (Some(c), Some(at)) = (&mut ev.credits, sampled[2]) {
+                        c.fetched_at_ms = at;
+                    }
+                    hook(ev);
                 }
-                if crate::quota_headers::parse_codex_credits_headers(headers, now_ms).is_some() {
-                    sampled[2] = Some(now_ms);
-                    fresh[2] = true;
+                let quota = to_scheduler_quota_headers_with_context(merged, None, now_ms);
+                let retry_after_sec = parse_retry_after_sec(merged, now_ms);
+                if quota.is_some() || retry_after_sec.is_some() {
+                    *sink.lock() = Some(FrameQuotaObservation {
+                        quota,
+                        retry_after_sec,
+                    });
                 }
-                ev.carried = fresh.map(|f| !f);
-                if let (Some(c), Some(at)) = (&mut ev.credits, sampled[2]) {
-                    c.fetched_at_ms = at;
-                }
-                ev.account_key = account.clone();
-                hook(ev);
-            }
-            let quota = to_scheduler_quota_headers_with_context(merged, None, now_ms);
-            let retry_after_sec = parse_retry_after_sec(merged, now_ms);
-            if quota.is_some() || retry_after_sec.is_some() {
-                *sink.lock() = Some(FrameQuotaObservation {
-                    quota,
-                    retry_after_sec,
-                });
-            }
-        }));
+            }),
+        );
         (tap, cell)
     }
 
@@ -687,6 +806,7 @@ impl FailoverRunner {
     pub async fn refresh_codex_per_slot_if_eligible(
         &self,
         vm: &gateway_store::VmRuntimeRecord,
+        grant: &scheduler_proto::CodexGrant,
     ) -> CodexAccessRefreshOutcome {
         if self.codex_client.is_shared_target(vm) {
             return CodexAccessRefreshOutcome::Skipped {
@@ -698,7 +818,7 @@ impl FailoverRunner {
                 reason: CompactString::const_new("no_refresh_hook"),
             };
         };
-        hook(vm.vm_id.to_string()).await
+        hook(vm.vm_id.to_string(), grant.clone()).await
     }
 
     pub fn codex_client(&self) -> &Arc<CodexUdsClient> {
@@ -731,6 +851,12 @@ impl FailoverRunner {
 
     pub fn gemini_tool_continuations(&self) -> &Arc<crate::unified::GeminiToolContinuationStore> {
         &self.gemini_tool_continuations
+    }
+
+    pub fn gemini_conversation_lineage(
+        &self,
+    ) -> &Arc<crate::unified::GeminiConversationLineageStore> {
+        &self.gemini_conversation_lineage
     }
 
     pub fn gemini_session_presets(&self) -> &Arc<crate::unified::GeminiSessionPresetStore> {
@@ -1087,14 +1213,33 @@ pub(crate) fn extract_rejected_betas_from_error_body(
     found
 }
 
-/// The `account_session_key` of slot `vm_id`'s Codex node right now: the account a passive
-/// reading of this response belongs to (the quota merge rule keys on it).
-fn codex_node_account_key(engine: &SchedulerEngine, vm_id: &str) -> CompactString {
+/// Stripes of the per-slot Codex quota order lock.
+const CODEX_QUOTA_ORDER_STRIPES: usize = 64;
+static CODEX_QUOTA_ORDER: [parking_lot::Mutex<()>; CODEX_QUOTA_ORDER_STRIPES] =
+    [const { parking_lot::const_mutex(()) }; CODEX_QUOTA_ORDER_STRIPES];
+
+/// The slot's Codex quota order lock. A passive reading is applied to the scheduler node and
+/// handed to the write-behind queue under it, so the node and the queue (and through it PG)
+/// order two readings of the same millisecond the same way (#4680 review P1-2). Neither step
+/// blocks: the node update is in memory and the queue send is `try_send`.
+fn codex_quota_order_lock(vm_id: &str) -> &'static parking_lot::Mutex<()> {
+    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+    let hash = BuildHasherDefault::<DefaultHasher>::default().hash_one(vm_id.trim());
+    &CODEX_QUOTA_ORDER[(hash % CODEX_QUOTA_ORDER_STRIPES as u64) as usize]
+}
+
+/// Per field, the node's passive frame counter value of a frame applied after the counter read
+/// `before` (under the order lock: the frame just applied), `0` for a field it did not install.
+fn frame_gens(engine: &SchedulerEngine, node_key: &str, before: u64) -> [u64; 5] {
     engine
-        .config_snapshot()
-        .get_node(&format!("codex_vm:{vm_id}"))
-        .and_then(|n| n.account_session_key.clone())
-        .unwrap_or_default()
+        .codex_quota_origins(node_key)
+        .1
+        .map(|origin| match origin {
+            scheduler_proto::codex_quota::QuotaOrigin::Local(generation) if generation > before => {
+                generation
+            }
+            _ => 0,
+        })
 }
 
 #[cfg(test)]
@@ -1113,6 +1258,7 @@ mod keep_session_home_tests {
             lease_id: CompactString::const_new("lease-stub"),
             lease_ttl_ms: 120_000,
             selected_node: SelectedNodeInfo {
+                codex_grant: Default::default(),
                 node_key: NodeKey::from("claude_vm:vm1"),
                 node_type: NodeType::ClaudeVm,
                 node_id: CompactString::const_new("vm1"),

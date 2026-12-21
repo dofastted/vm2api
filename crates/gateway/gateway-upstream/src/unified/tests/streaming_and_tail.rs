@@ -435,7 +435,7 @@ pub(super) fn prompt_lock_config1_config2_forbids_passthrough_and_honors_per_vm_
         );
     }
 
-    // 2. Per-VM `vm.persona_preset` overrides global preset!
+    // 2. Per-VM `vm.persona_preset` overrides global preset (`official` AND single-VM `zero`)!
     let (p_vm, pt_vm, fixed_vm) = resolve_slot_prompt_flags(
         TargetChannel::CcNativeShm,
         true,
@@ -451,6 +451,22 @@ pub(super) fn prompt_lock_config1_config2_forbids_passthrough_and_honors_per_vm_
     assert_eq!(p_vm.as_deref(), Some("official"));
     assert!(!pt_vm);
     assert!(fixed_vm);
+
+    let (p_vm_zero, pt_vm_zero, fixed_vm_zero) = resolve_slot_prompt_flags(
+        TargetChannel::CcNativeCrag,
+        true,
+        false,
+        false,
+        true,
+        true,
+        Some("zero"),
+        Some("official_full"),
+        None,
+        &inherit,
+    );
+    assert_eq!(p_vm_zero.as_deref(), Some("zero"));
+    assert!(!pt_vm_zero);
+    assert!(!fixed_vm_zero);
 
     // 3. Explicit pool `SystemPromptMode::Passthrough` on CRAG CC native enforces ZERO
     //    passthrough (`official_passthrough=false`, `fixed_official=true`, preset="official_full").
@@ -620,6 +636,27 @@ pub(super) fn prompt_lock_config1_config2_forbids_passthrough_and_honors_per_vm_
 
 pub(super) async fn unified_subagent_parent_session_nonstreaming_compaction_advisor_and_raw_sse_iterations()
  {
+    let cc_parent = |headers: &HeaderMap, body: &Value| {
+        extract_inbound_parent_session_id(headers, body, WireProtocol::Anthropic, "")
+    };
+    let codex_parent = |headers: &HeaderMap, body: &Value| {
+        extract_inbound_parent_session_id(headers, body, WireProtocol::OpenAiResponses, "")
+    };
+    let mut invalid = HeaderMap::new();
+    invalid.insert(
+        "x-claude-code-parent-session-id",
+        HeaderValue::from_static("00000000-0000-0000-0000-000000000000"),
+    );
+    let own = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let parent = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    let nested = json!({"root_session_id":own,"metadata":{"user_id":{"parent_session_id":parent}}});
+    assert_eq!(
+        extract_inbound_parent_session_id(&invalid, &nested, WireProtocol::Anthropic, own)
+            .as_deref(),
+        Some(parent)
+    );
+    assert!(codex_parent(&invalid, &nested).is_none());
+    assert!(cc_parent(&invalid, &json!({"parent_thread_id":"fake-parent"})).is_none());
     // 1. Subagent `parent_session_id` extraction from header and JSON body fallback.
     let mut hdrs = HeaderMap::new();
     hdrs.insert(
@@ -627,16 +664,102 @@ pub(super) async fn unified_subagent_parent_session_nonstreaming_compaction_advi
         HeaderValue::from_static("11111111-1111-4111-8111-111111111111"),
     );
     assert_eq!(
-        extract_inbound_parent_session_id(&hdrs, &json!({})).as_deref(),
+        cc_parent(&hdrs, &json!({})).as_deref(),
         Some("11111111-1111-4111-8111-111111111111")
     );
     assert_eq!(
-        extract_inbound_parent_session_id(
+        cc_parent(
             &HeaderMap::new(),
             &json!({"metadata": {"parent_session_id": "22222222-2222-4222-8222-222222222222"}}),
         )
         .as_deref(),
         Some("22222222-2222-4222-8222-222222222222")
+    );
+    // CC Desktop 3P JSON object & stringified `metadata.user_id` parent/root fields
+    assert_eq!(
+        cc_parent(
+            &HeaderMap::new(),
+            &json!({
+                "metadata": {
+                    "user_id": {
+                        "session_id": "child-1",
+                        "parent_session_id": "33333333-3333-4333-8333-333333333333"
+                    }
+                }
+            }),
+        )
+        .as_deref(),
+        Some("33333333-3333-4333-8333-333333333333")
+    );
+    assert_eq!(
+        cc_parent(
+            &HeaderMap::new(),
+            &json!({
+                "metadata": {
+                    "user_id": "{\"session_id\":\"child-2\",\"root_session_id\":\"44444444-4444-4444-8444-444444444444\"}"
+                }
+            }),
+        )
+        .as_deref(),
+        Some("44444444-4444-4444-8444-444444444444")
+    );
+    // Codex parent thread header and body/client_metadata fields
+    let mut codex_hdrs = HeaderMap::new();
+    codex_hdrs.insert(
+        "x-codex-parent-thread-id",
+        HeaderValue::from_static("thread-parent-1"),
+    );
+    assert_eq!(
+        codex_parent(&codex_hdrs, &json!({})).as_deref(),
+        Some("thread-parent-1")
+    );
+    assert_eq!(
+        codex_parent(
+            &HeaderMap::new(),
+            &json!({"client_metadata": {"x-codex-parent-thread-id": "thread-parent-2"}}),
+        )
+        .as_deref(),
+        Some("thread-parent-2")
+    );
+    assert_eq!(
+        codex_parent(
+            &HeaderMap::new(),
+            &json!({"parent_thread_id": "thread-parent-3"}),
+        )
+        .as_deref(),
+        Some("thread-parent-3")
+    );
+    // Explicit parent_session_id must win over child session_id even when cc_is_subagent=true.
+    let sub_body = json!({
+        "model": "claude-sonnet-4-6",
+        "system": "x-anthropic-billing-header: cc_version=2.1.345.abc; cc_entrypoint=local-agent; cc_is_subagent=true;",
+        "metadata": {
+            "user_id": {
+                "device_id": "1111111111111111111111111111111111111111111111111111111111111111",
+                "account_uuid": "",
+                "session_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                "parent_session_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+            }
+        },
+        "messages": [{"role": "user", "content": "search the repo for auth bugs"}]
+    });
+    let explicit_parent = cc_parent(&HeaderMap::new(), &sub_body);
+    let sub_resolved = gateway_proto::session_identity::resolve_scheduler_session_identity(
+        &gateway_proto::session_identity::SessionIdentityInput {
+            request_id: "req-sub-explicit-parent",
+            pool_id: "__virtual_claude__",
+            api_key_id: "k1",
+            machine_id: None,
+            explicit_metadata_session_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            explicit_parent_session_id: explicit_parent.as_deref(),
+            headers: &HeaderMap::new(),
+            body_json: &sub_body,
+        },
+    );
+    assert_eq!(
+        sub_resolved.parent_session_id.as_deref(),
+        Some("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"),
+        "explicit parent_session_id must not be overwritten with child session_id"
     );
 
     // 2. Non-streaming JSON decoding preserves `compaction`, `server_tool_use`,
@@ -1590,9 +1713,10 @@ pub(super) fn cc_persona_mask_audit_and_generic_stream_mask_state_deduct_once_an
     use gateway_proto::wire::InboundParser;
     use gateway_proto::wire::anthropic::AnthropicWireParser;
 
-    // Config 1 (`official`) and Config 2 (`official_full`) both default to full 4-block CC 2.1.337 sections.
+    // Config 1 (`official`, 最简提示词) defaults to minimal (all sections false);
+    // Config 2 (`official_full`, 完整版) defaults to full 4-block CC 2.1.337 sections.
     let cfg1 = CcPromptSectionsConfig::default_for_preset("official");
-    assert!(cfg1.core_prompt && cfg1.behavior_guidance && cfg1.environment.enabled);
+    assert!(!cfg1.core_prompt && !cfg1.behavior_guidance && !cfg1.environment.enabled);
     let cfg2 = CcPromptSectionsConfig::default_for_preset("official_full");
     assert!(cfg2.core_prompt && cfg2.behavior_guidance && cfg2.environment.enabled);
 

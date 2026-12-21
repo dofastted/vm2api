@@ -39,6 +39,8 @@ import {
 import { useLocalProxyLabelOpts } from '@/features/proxies/use-vps-ip'
 import { Field } from '@/features/vm/detail-section-primitives'
 import { proxyHealthOf } from '@/features/vm/proxy-health'
+import { useBoundConfirm } from './use-vm-write'
+import { vmConfirmClass } from './vm-confirm-dialog'
 
 type VmProxyTabProps = {
   vm: Vm
@@ -61,6 +63,20 @@ type VmProxyTabProps = {
 }
 
 export function VmProxyTab(props: VmProxyTabProps) {
+  const body = useProxyPanelBody(props)
+  return (
+    <TabsContent value='proxy' className='space-y-3 pt-4'>
+      {body}
+    </TabsContent>
+  )
+}
+
+export function VmProxyPanel(props: VmProxyTabProps) {
+  const body = useProxyPanelBody(props)
+  return <div className='space-y-3'>{body}</div>
+}
+
+function useProxyPanelBody(props: VmProxyTabProps) {
   const {
     vm,
     proxy,
@@ -86,8 +102,11 @@ export function VmProxyTab(props: VmProxyTabProps) {
   const selected = free.find((p) => p.id === selectedId)
   const [pickerOpen, setPickerOpen] = useState(false)
   const [nodeQuery, setNodeQuery] = useState('')
-  const [confirmUnbind, setConfirmUnbind] = useState(false)
   const unbinding = busy('proxy:unbind')
+  const [confirmUnbind, setConfirmUnbind] = useBoundConfirm(
+    [vm.id, boundId, canManage],
+    unbinding
+  )
   const q = nodeQuery.trim().toLowerCase()
   // 下拉里显示的是带节点名的标签（本地代理），裸地址匹配不到它，两边都比。
   const matched = q
@@ -99,7 +118,7 @@ export function VmProxyTab(props: VmProxyTabProps) {
     : free
 
   return (
-    <TabsContent value='proxy' className='space-y-3 pt-4'>
+    <>
       <Card>
         <CardHeader className='pb-2'>
           <CardTitle className='text-sm'>
@@ -297,6 +316,7 @@ export function VmProxyTab(props: VmProxyTabProps) {
               {/* 自己过滤：与代理页同一套子串匹配，cmdk 默认的模糊打分会把不相干的地址也排进来。 */}
               <Command shouldFilter={false}>
                 <CommandInput
+                  aria-label='筛选可用出口'
                   value={nodeQuery}
                   onValueChange={setNodeQuery}
                   placeholder='筛选可用节点：名称、地址、国家或时区'
@@ -334,7 +354,10 @@ export function VmProxyTab(props: VmProxyTabProps) {
             onClick={onBind}
             loading={busy('proxy:bind')}
             disabled={
-              !selectedId || selectedId === boundId || busy('proxy:unbind')
+              !selected ||
+              !selectedId ||
+              selectedId === boundId ||
+              busy('proxy:unbind')
             }
           >
             绑定
@@ -344,6 +367,7 @@ export function VmProxyTab(props: VmProxyTabProps) {
         <p className='text-sm text-muted-foreground'>池里没有可绑的空闲出口</p>
       )}
       <ConfirmDialog
+        className={vmConfirmClass}
         open={confirmUnbind}
         onOpenChange={setConfirmUnbind}
         title='解绑代理'
@@ -352,11 +376,12 @@ export function VmProxyTab(props: VmProxyTabProps) {
         destructive
         isLoading={unbinding}
         handleConfirm={() => {
+          if (!canManage || !boundId || unbinding) return
           void Promise.resolve(onUnbind()).then(
             (ok) => ok !== false && setConfirmUnbind(false)
           )
         }}
       />
-    </TabsContent>
+    </>
   )
 }

@@ -56,6 +56,7 @@ impl FailoverRunner {
             draft,
             slot_ctx,
             vm_rec,
+            None,
             ep_rec,
             None,
             eff_cfg,
@@ -172,6 +173,7 @@ impl FailoverRunner {
         draft: &AttemptDraft,
         slot_ctx: &SlotContext,
         vm_rec: Option<&gateway_store::VmRuntimeRecord>,
+        codex_response_owner: Option<&super::CodexResponseOwner>,
         ep_rec: Option<&ApiEndpointRecord>,
         selected_sub_key: Option<&SelectedSubKey>,
         eff_cfg: &FailoverConfig,
@@ -326,21 +328,33 @@ impl FailoverRunner {
                 if matches!(
                     slot_ctx.channel,
                     TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
-                ) {
+                ) && matches!(effective_preset_for_sections, "official" | "official_full")
+                {
                     let env = &mut resolved_sections.environment;
                     let compat = &routing_raw["compatibility"];
-                    let enabled = |key: &str| {
-                        compat[key][effective_preset_for_sections]
-                            .as_bool()
-                            .unwrap_or(true)
-                    };
-                    // The panel's two switches select slot facts even for a pool preset.
-                    let master = enabled("persona_env_presets");
-                    env.timezone = master && enabled("persona_timezone_presets");
-                    env.locale = master && enabled("persona_locale_presets");
-                    if let Some(vm) = vm_rec {
-                        env.timezone_value = vm.slot_timezone.clone();
-                        env.locale_value = vm.slot_locale.clone();
+                    let env_default = effective_preset_for_sections == "official_full";
+                    // The panel's two switches select slot facts even for a pool preset;
+                    // `official` defaults `persona_env_presets` to `false` (minimal prompt),
+                    // whereas `official_full` defaults to `true`.
+                    let master = compat["persona_env_presets"][effective_preset_for_sections]
+                        .as_bool()
+                        .unwrap_or(env_default);
+                    let tz_on = compat["persona_timezone_presets"][effective_preset_for_sections]
+                        .as_bool()
+                        .unwrap_or(true);
+                    let loc_on = compat["persona_locale_presets"][effective_preset_for_sections]
+                        .as_bool()
+                        .unwrap_or(true);
+                    env.timezone = master && tz_on;
+                    env.locale = master && loc_on;
+                    if master {
+                        if let Some(vm) = vm_rec {
+                            env.timezone_value = vm.slot_timezone.clone();
+                            env.locale_value = vm.slot_locale.clone();
+                        }
+                    } else {
+                        env.timezone_value = None;
+                        env.locale_value = None;
                     }
                 }
                 let supports_ct_prompt_spec =
@@ -470,6 +484,7 @@ impl FailoverRunner {
                         outbound_max_tokens: Some(outbound.payload.max_tokens),
                         persona_hide: attempt_persona_hide.clone(),
                         persona_mask: attempt_persona_mask.clone(),
+                        codex_kernel_account: None,
                         codex_interrupt_transport: None,
                     };
                     let ep = ApiEndpointRecord {
@@ -572,6 +587,7 @@ impl FailoverRunner {
                     outbound_max_tokens: Some(outbound.payload.max_tokens),
                     persona_hide: attempt_persona_hide,
                     persona_mask: attempt_persona_mask,
+                    codex_kernel_account: None,
                     codex_interrupt_transport: None,
                 };
                 let mut hdr_map = BTreeMap::new();
@@ -852,6 +868,7 @@ impl FailoverRunner {
                     outbound_max_tokens: None,
                     persona_hide: None,
                     persona_mask: None,
+                    codex_kernel_account: None,
                     codex_interrupt_transport: None,
                 };
 
@@ -873,12 +890,14 @@ impl FailoverRunner {
                     .dispatch_responses_in_place(
                         vm,
                         &mut envelope,
+                        codex_response_owner,
                         false,
                         fb_timeout,
                         idle_timeout,
                         Some(direct_ws_cancel.clone()),
                     )
                     .await?;
+                attempt_meta.codex_kernel_account = envelope.account;
                 attempt_meta.outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
                     body: serde_json::to_value(&envelope.body).ok(),
                     body_source: Some(if envelope.body.is_raw_passthrough() {
@@ -927,6 +946,7 @@ impl FailoverRunner {
                 let default_google_search = resolve_gemini_default_google_search(routing_raw);
                 let mut outbound = GeminiNativeBuilder::default()
                     .with_default_google_search(default_google_search)
+                    .with_routing_acp_overrides(routing_raw)
                     .fill(draft, slot_ctx)
                     .map_err(|e| {
                         GatewayError::Proto(gateway_proto::ProtoError::InvalidRequest(
@@ -1074,6 +1094,7 @@ impl FailoverRunner {
                     outbound_max_tokens: None,
                     persona_hide,
                     persona_mask,
+                    codex_kernel_account: None,
                     codex_interrupt_transport: None,
                 };
                 Ok((
@@ -1144,6 +1165,7 @@ impl FailoverRunner {
                     outbound_max_tokens: None,
                     persona_hide,
                     persona_mask,
+                    codex_kernel_account: None,
                     codex_interrupt_transport: None,
                 };
                 Ok((
@@ -1232,6 +1254,7 @@ impl FailoverRunner {
                             outbound_max_tokens: None,
                             persona_hide: None,
                             persona_mask: None,
+                            codex_kernel_account: None,
                             codex_interrupt_transport: None,
                         };
                         publish_session(attempt_meta.outbound_session_id.as_deref());
@@ -1311,6 +1334,7 @@ impl FailoverRunner {
                             outbound_max_tokens: None,
                             persona_hide: None,
                             persona_mask: None,
+                            codex_kernel_account: None,
                             codex_interrupt_transport: None,
                         };
                         publish_session(attempt_meta.outbound_session_id.as_deref());
@@ -1401,6 +1425,7 @@ impl FailoverRunner {
                             outbound_max_tokens: None,
                             persona_hide: None,
                             persona_mask: None,
+                            codex_kernel_account: None,
                             codex_interrupt_transport: None,
                         };
                         publish_session(attempt_meta.outbound_session_id.as_deref());
@@ -1473,6 +1498,7 @@ impl FailoverRunner {
                             outbound_max_tokens: None,
                             persona_hide: None,
                             persona_mask: None,
+                            codex_kernel_account: None,
                             codex_interrupt_transport: None,
                         };
                         publish_session(attempt_meta.outbound_session_id.as_deref());

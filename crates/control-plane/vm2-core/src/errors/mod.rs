@@ -105,6 +105,7 @@ pub mod error_code {
     pub const SCHEDULER_UNAVAILABLE: &str = "scheduler_unavailable";
     pub const FABLE_REQUIRES_MAX: &str = "fable_requires_max";
     pub const DAILY_SESSION_LIMIT: &str = "daily_session_limit";
+    pub const HOURLY_SESSION_LIMIT: &str = "hourly_session_limit";
     pub const NATIVE_HANDOFF_MISSING: &str = "native_handoff_missing";
     pub const NATIVE_HANDOFF_INVALID: &str = "native_handoff_invalid";
     pub const NATIVE_HANDOFF_CONFLICT: &str = "native_handoff_conflict";

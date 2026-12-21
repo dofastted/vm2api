@@ -76,6 +76,27 @@ beforeEach(() => {
 })
 
 describe('openai-credits formatting and state', () => {
+  it('uses the receipt slot for refresh, reset and consumed-credit warning notifications', async () => {
+    renderToStaticMarkup(<OpenaiQuotaActions vm={makeVm()} now={NOW} />)
+    const [refresh, reset] = mocks.mutations
+    await refresh.onSuccess?.({
+      vm_id: 'receipt-refresh',
+      reset_credits: { available_count: 3 },
+    })
+    expect(toast.success).toHaveBeenCalledWith(
+      'receipt-refresh · 已刷新额度和积分 · 重置券 3 张'
+    )
+    await reset.onSuccess?.({ vm_id: 'receipt-reset' })
+    expect(toast.success).toHaveBeenCalledWith('receipt-reset 已使用一张重置券')
+    await reset.onSuccess?.({
+      vm_id: 'receipt-warning',
+      warning: 'reset_credit_cache_refresh_failed',
+    })
+    expect(toast.warning).toHaveBeenCalledWith(
+      'receipt-warning 重置券已消费，但回读额度失败，请再点刷新'
+    )
+  })
+
   it('formats decimal balances with thousands separators without losing arbitrary precision', () => {
     expect(formatCodexCreditBalance('62408.90')).toBe('62,408.90')
     expect(
@@ -299,5 +320,43 @@ describe('OpenAI 24h window rendering (#1744)', () => {
       ],
     })
     expect(msg).toContain('已刷新额度（24h 1%）')
+  })
+
+  it('renders only 7 天已用 in OpenaiQuotaPanel for weekly-only Codex accounts', () => {
+    const reset7d = new Date(NOW + 5 * 86_400_000).toISOString()
+    const html = renderToStaticMarkup(
+      <OpenaiQuotaPanel
+        vm={makeVm({
+          utilization_5h: null,
+          utilization_7d: 0.34,
+          reset_5h: undefined,
+          reset_7d: reset7d,
+          codex_usage: {
+            windows: [
+              {
+                id: '5h',
+                label: '5h',
+                used_percent: null,
+                window_minutes: 300,
+                reset_at: null,
+              },
+              {
+                id: '7d',
+                label: '7d',
+                used_percent: 34,
+                window_minutes: 10080,
+                reset_at: reset7d,
+              },
+            ],
+          },
+        })}
+        now={NOW}
+      />
+    )
+    expect(html).toContain('7 天已用')
+    expect(html).toContain('7d 重置')
+    expect(html).not.toContain('5 小时已用')
+    expect(html).not.toContain('5h 重置')
+    expect(html).not.toContain('未探测')
   })
 })

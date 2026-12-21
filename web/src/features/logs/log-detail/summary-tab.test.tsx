@@ -2,6 +2,7 @@ import type { UsageLogRow } from '@/types/panel-usage-logs'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import { TooltipProvider } from '@/components/ui/tooltip'
+import { ModelDisplayWithRedirect } from '../log-cells'
 import { SummaryTab } from './summary-tab'
 
 vi.mock('@tanstack/react-router', () => ({
@@ -90,6 +91,39 @@ function baseRow(overrides: Partial<UsageLogRow> = {}): UsageLogRow {
 }
 
 describe('SummaryTab structured error diagnostics (#1845)', () => {
+  it('shows locked image counts and the reason when reported usage is incomplete', () => {
+    const html = renderToStaticMarkup(
+      <TooltipProvider>
+        <SummaryTab
+          scrollToRedirect={false}
+          row={baseRow({
+            costBreakdown: {
+              input: null,
+              output: null,
+              cacheRead: null,
+              cacheCreation: null,
+              baseTotal: null,
+              groupMultiplier: 1,
+              pricingModel: null,
+              imageBilling: {
+                mode: 'actual',
+                requested_n: 4,
+                delivered_images: 0,
+                charged_requests: 0,
+                usage_present: false,
+                outcome: 'usage_incomplete',
+                actual_usd: null,
+              },
+            },
+          })}
+        />
+      </TooltipProvider>
+    )
+    expect(html).toContain('生图账单')
+    expect(html).toContain('申请 4 张')
+    expect(html).toContain('未扣费')
+    expect(html).toContain('usage_incomplete')
+  })
   it('renders upstreamType and #1705 errorDetails badges in normal mode', () => {
     const html = renderToStaticMarkup(
       <TooltipProvider>
@@ -354,5 +388,108 @@ describe('SummaryTab structured error diagnostics (#1845)', () => {
     expect(nativeUltraHtml).toContain('text-purple-800')
     expect(nativeUltraHtml).toContain('>ultra<')
     expect(nativeUltraHtml).not.toContain('ultra/xhigh')
+  })
+
+  it('renders codex degradation notice card and table badge without showing a fake error section on 200 degraded rows', () => {
+    const degradedRow = baseRow({
+      statusCode: 200,
+      upstreamStatus: 200,
+      finalState: 'verified',
+      errorCode: null,
+      errorMessage: null,
+      upstreamType: null,
+      errorOwner: null,
+      model: 'gpt-6.3-astra',
+      originalModel: 'gpt-6.3-astra',
+      actualResponseModel: 'gpt-6.3-astra',
+      codexDegradation: {
+        degraded: true,
+        reason: 'safety_buffering_absent_and_top_p_098',
+        detail: 'HTTP 响应缺少 x-codex-safety-buffering-enabled 且 top_p=0.98',
+        model: 'gpt-6.3-astra',
+        safetyBufferingEnabled: null,
+        observedTopP: 0.98,
+        transport: 'http-sse',
+      },
+      errorDetails: {
+        codex_degraded: true,
+        codex_degraded_reason: 'safety_buffering_absent_and_top_p_098',
+        codex_degraded_detail:
+          'HTTP 响应缺少 x-codex-safety-buffering-enabled 且 top_p=0.98',
+        codex_observed_top_p: 0.98,
+        codex_transport: 'http-sse',
+      },
+    })
+
+    const summaryHtml = renderToStaticMarkup(
+      <TooltipProvider>
+        <SummaryTab row={degradedRow} scrollToRedirect={false} />
+      </TooltipProvider>
+    )
+    expect(summaryHtml).toContain('data-slot="codex-degradation-card"')
+    expect(summaryHtml).toContain('上游模型降级指纹')
+    expect(summaryHtml).toContain('safety_buffering=缺失')
+    expect(summaryHtml).toContain('top_p=0.98')
+    expect(summaryHtml).not.toContain('错误信息')
+    // Without a live slot reading (non-Codex / unreadable), the signal line stays hidden.
+    expect(summaryHtml).not.toContain('codex-degradation-signal')
+
+    const withSignalHtml = renderToStaticMarkup(
+      <TooltipProvider>
+        <SummaryTab
+          row={degradedRow}
+          scrollToRedirect={false}
+          codexSignal={{
+            vmId: 'vm-11',
+            count: 2,
+            threshold: 3,
+            restricted: false,
+          }}
+        />
+      </TooltipProvider>
+    )
+    expect(withSignalHtml).toContain('data-slot="codex-degradation-signal"')
+    expect(withSignalHtml).toContain('该账号当前降智信号 2/3')
+    expect(withSignalHtml).toContain('不是这条日志写入时的计数')
+    expect(withSignalHtml).toContain('查看槽位')
+    expect(withSignalHtml).not.toContain('已受限')
+    // Review item 2: main label is Chinese 「降级」, English only in title.
+    expect(withSignalHtml).not.toContain('命中降级')
+    expect(withSignalHtml).toMatch(/title="degraded[^"]*"[^>]*>降级</)
+
+    // Suggestion A: restricted slots append 「· 已受限」 after the signal line.
+    const restrictedSignalHtml = renderToStaticMarkup(
+      <TooltipProvider>
+        <SummaryTab
+          row={degradedRow}
+          scrollToRedirect={false}
+          codexSignal={{
+            vmId: 'vm-11',
+            count: 3,
+            threshold: 3,
+            restricted: true,
+          }}
+        />
+      </TooltipProvider>
+    )
+    expect(restrictedSignalHtml).toContain(
+      'data-slot="codex-degradation-restricted"'
+    )
+    expect(restrictedSignalHtml).toContain('· 已受限')
+
+    const cellHtml = renderToStaticMarkup(
+      <TooltipProvider>
+        <ModelDisplayWithRedirect
+          row={degradedRow}
+          onRedirectClick={() => {}}
+        />
+      </TooltipProvider>
+    )
+    expect(cellHtml).toContain('data-codex-degraded="true"')
+    expect(cellHtml).toContain('降级')
+    // Suggestion C: amber-800 text on amber-500/15 for contrast at 10px.
+    expect(cellHtml).toMatch(
+      /class="[^"]*text-amber-800[^"]*" data-codex-degraded="true"|data-codex-degraded="true"[^>]*text-amber-800/
+    )
   })
 })

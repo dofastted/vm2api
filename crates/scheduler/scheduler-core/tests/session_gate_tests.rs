@@ -2289,3 +2289,183 @@ async fn distinct_api_keys_sharing_same_session_id_do_not_collide_in_gate_or_sti
     release_ok_lease(&engine, lease_b2.lease_id);
     assert_eq!(engine.health().active_session_gates, 0);
 }
+
+#[tokio::test]
+async fn claude_tool_continuation_waits_for_long_holder_past_session_queue_timeout() {
+    let engine = build_two_node_engine();
+    resync_pool(&engine, 2, |p| {
+        p.session_queue_timeout_ms = 80;
+        p.session_overflow_policy = SessionOverflowPolicy::Strict;
+    });
+
+    // Claude tool_result continuation waits for its in-flight long turn instead of 429.
+    let sid = "550e8400-e29b-41d4-a716-446655440901";
+    let mut holder_req = make_req("req_tc_holder", "pool_1", ModelFamily::Claude, sid);
+    holder_req.min_config_version = 2;
+    let holder = engine.acquire(holder_req).await.unwrap();
+
+    let mut waiter_req = make_req("req_tc_waiter", "pool_1", ModelFamily::Claude, sid);
+    waiter_req.min_config_version = 2;
+    waiter_req.is_tool_continuation = true;
+    waiter_req.has_trailing_tool_results = true;
+    waiter_req.max_wait_ms = Some(1_500);
+    let started = std::time::Instant::now();
+    let waiter = tokio::spawn({
+        let engine = Arc::clone(&engine);
+        async move { engine.acquire(waiter_req).await }
+    });
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    release_ok_lease(&engine, holder.lease_id);
+    let waiter_lease = waiter
+        .await
+        .unwrap()
+        .expect("tool continuation must wait for the active turn, not time out at 80ms");
+    assert!(started.elapsed() >= Duration::from_millis(200));
+    release_ok_lease(&engine, waiter_lease.lease_id);
+
+    // Caller deadline still bounds the wait: an expired/zero budget never queues.
+    let mut holder_zero_req = make_req("req_tc_holder_zero", "pool_1", ModelFamily::Claude, sid);
+    holder_zero_req.min_config_version = 2;
+    let holder_zero = engine.acquire(holder_zero_req).await.unwrap();
+    let mut zero_req = make_req("req_tc_zero", "pool_1", ModelFamily::Claude, sid);
+    zero_req.min_config_version = 2;
+    zero_req.is_tool_continuation = true;
+    zero_req.has_trailing_tool_results = true;
+    zero_req.max_wait_ms = Some(0);
+    let started_zero = std::time::Instant::now();
+    let err = engine
+        .acquire(zero_req)
+        .await
+        .expect_err("max_wait_ms=0 must not enqueue or extend the caller deadline");
+    assert_eq!(err.code(), ErrorCode::SessionQueueTimeout);
+    assert!(started_zero.elapsed() < Duration::from_millis(50));
+    release_ok_lease(&engine, holder_zero.lease_id);
+
+    // A finite budget shorter than holder release still times out at the caller deadline.
+    let mut holder_bounded_req =
+        make_req("req_tc_holder_bounded", "pool_1", ModelFamily::Claude, sid);
+    holder_bounded_req.min_config_version = 2;
+    let holder_bounded = engine.acquire(holder_bounded_req).await.unwrap();
+    let mut bounded_req = make_req("req_tc_bounded", "pool_1", ModelFamily::Claude, sid);
+    bounded_req.min_config_version = 2;
+    bounded_req.is_tool_continuation = true;
+    bounded_req.has_trailing_tool_results = true;
+    bounded_req.max_wait_ms = Some(120);
+    let started_bounded = std::time::Instant::now();
+    let err = engine
+        .acquire(bounded_req)
+        .await
+        .expect_err("tool continuation must not outlive max_wait_ms");
+    assert_eq!(err.code(), ErrorCode::SessionQueueTimeout);
+    assert!(started_bounded.elapsed() >= Duration::from_millis(100));
+    assert!(started_bounded.elapsed() < Duration::from_millis(300));
+    release_ok_lease(&engine, holder_bounded.lease_id);
+
+    // A non-tool request keeps the configured short queue timeout.
+    let sid2 = "550e8400-e29b-41d4-a716-446655440902";
+    let mut holder2_req = make_req("req_tc_holder2", "pool_1", ModelFamily::Claude, sid2);
+    holder2_req.min_config_version = 2;
+    let holder2 = engine.acquire(holder2_req).await.unwrap();
+    let mut normal_req = make_req("req_tc_normal", "pool_1", ModelFamily::Claude, sid2);
+    normal_req.min_config_version = 2;
+    let err = engine
+        .acquire(normal_req)
+        .await
+        .expect_err("non-tool waiter must still obey session_queue_timeout_ms");
+    assert_eq!(err.code(), ErrorCode::SessionQueueTimeout);
+    release_ok_lease(&engine, holder2.lease_id);
+    assert_eq!(engine.health().active_session_gates, 0);
+}
+
+#[tokio::test]
+async fn claude_previous_response_id_without_trailing_tool_result_keeps_session_queue_timeout() {
+    let engine = build_two_node_engine();
+    resync_pool(&engine, 2, |p| {
+        p.session_queue_timeout_ms = 80;
+        p.session_overflow_policy = SessionOverflowPolicy::Strict;
+    });
+
+    // A plain-text follow-up with previous_response_id is still a tool-continuation for
+    // affinity, but it has no trailing tool_result and must keep the normal queue timeout.
+    let sid = "550e8400-e29b-41d4-a716-446655440903";
+    let mut holder_req = make_req("req_prev_holder", "pool_1", ModelFamily::Claude, sid);
+    holder_req.min_config_version = 2;
+    let holder = engine.acquire(holder_req).await.unwrap();
+
+    let mut waiter_req = make_req("req_prev_waiter", "pool_1", ModelFamily::Claude, sid);
+    waiter_req.min_config_version = 2;
+    waiter_req.is_tool_continuation = true;
+    waiter_req.has_trailing_tool_results = false;
+    waiter_req.max_wait_ms = Some(400);
+    let started = std::time::Instant::now();
+    let err = engine
+        .acquire(waiter_req)
+        .await
+        .expect_err("plain-text previous_response_id must not widen the queue timeout");
+    let elapsed = started.elapsed();
+    assert_eq!(err.code(), ErrorCode::SessionQueueTimeout);
+    assert!(elapsed >= Duration::from_millis(60));
+    assert!(elapsed < Duration::from_millis(250));
+    release_ok_lease(&engine, holder.lease_id);
+    assert_eq!(engine.health().active_session_gates, 0);
+}
+
+#[tokio::test]
+async fn claude_tool_continuation_overflow_fallback_keeps_gate_deadline_without_caller_budget() {
+    let engine = build_two_node_engine();
+    let mut snap = engine.config_snapshot().raw.clone();
+    snap.config_version = 2;
+    snap.anthropic_quota = Some(AnthropicQuotaPolicy::default());
+    snap.pools[0].session_queue_timeout_ms = 60_000;
+    snap.pools[0].session_overflow_policy = SessionOverflowPolicy::SpillImmediately;
+    assert!(
+        engine
+            .sync_config(ConfigSyncRequest {
+                config_version: 2,
+                config_snapshot: snap,
+            })
+            .applied
+    );
+    let standby = engine.config_snapshot().raw.nodes[1].node_key.clone();
+    engine.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::DataPlane,
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: standby,
+            quota_util_5h_pct: Some(100.0),
+            ..Default::default()
+        }],
+    });
+
+    // No caller deadline: after the 15s overflow attempt fails on the quota-exhausted
+    // stand-in, the continuation must fall back to the remaining SessionGate deadline
+    // instead of treating the absent caller deadline as zero budget.
+    let sid = "550e8400-e29b-41d4-a716-446655440904";
+    let mut holder_req = make_req("req_ovf_tc_holder", "pool_1", ModelFamily::Claude, sid);
+    holder_req.min_config_version = 2;
+    let holder = engine.acquire(holder_req).await.unwrap();
+    engine.commit(CommitRequest {
+        lease_id: holder.lease_id.clone(),
+    });
+
+    let mut waiter_req = make_req("req_ovf_tc_waiter", "pool_1", ModelFamily::Claude, sid);
+    waiter_req.min_config_version = 2;
+    waiter_req.is_tool_continuation = true;
+    waiter_req.has_trailing_tool_results = true;
+    let waiter = tokio::spawn({
+        let engine = Arc::clone(&engine);
+        async move { engine.acquire(waiter_req).await }
+    });
+    tokio::time::sleep(Duration::from_millis(16_000)).await;
+    release_ok_lease(&engine, holder.lease_id);
+    let waiter_lease = tokio::time::timeout(Duration::from_secs(3), waiter)
+        .await
+        .expect("overflow fallback must keep waiting for the FIFO holder")
+        .unwrap()
+        .expect("overflow fallback must use the remaining gate deadline");
+    assert_eq!(
+        waiter_lease.selected_node.node_key,
+        holder.selected_node.node_key
+    );
+    release_ok_lease(&engine, waiter_lease.lease_id);
+    assert_eq!(engine.health().active_session_gates, 0);
+}

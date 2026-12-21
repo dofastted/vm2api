@@ -37,4 +37,5 @@ tokio-rustls.workspace = true
 tracing.workspace = true
 url.workspace = true
 uuid.workspace = true
+vm2-schedcfg.workspace = true
 webpki-roots.workspace = true

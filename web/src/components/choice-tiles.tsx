@@ -91,17 +91,23 @@ export function Segmented<T extends string>({
   options,
   label,
   className,
+  itemClassName,
+  disabled,
 }: {
   value: T
   onChange: (next: T) => void
   options: { value: T; label: ReactNode }[]
   label: string
   className?: string
+  /** 追加到每个选项上，例如窄屏 44px 触控高度。 */
+  itemClassName?: string
+  disabled?: boolean
 }) {
   return (
     <RadioGroupPrimitive.Root
       aria-label={label}
       value={value}
+      disabled={disabled}
       onValueChange={(next) => {
         const hit = options.find((o) => o.value === next)
         if (hit) onChange(hit.value)
@@ -117,8 +123,10 @@ export function Segmented<T extends string>({
           value={o.value}
           className={cn(
             'h-7 min-w-11 rounded-md px-2 text-sm text-muted-foreground tabular-nums transition-colors duration-150 outline-none sm:px-2.5',
-            'hover:text-foreground focus-visible:ring-[3px] focus-visible:ring-select-border/40',
-            'data-[state=checked]:bg-select-surface data-[state=checked]:font-medium data-[state=checked]:text-select-fg data-[state=checked]:shadow-[inset_0_0_0_1px_var(--select-border)]'
+            'hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring',
+            'disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:text-muted-foreground',
+            'data-[state=checked]:bg-select-surface data-[state=checked]:font-medium data-[state=checked]:text-select-fg data-[state=checked]:shadow-[inset_0_0_0_1px_var(--select-border)]',
+            itemClassName
           )}
         >
           {o.label}

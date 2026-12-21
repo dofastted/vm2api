@@ -1,13 +1,28 @@
 export type OpenAiDegradationStatus = 'unknown' | 'normal' | 'degraded'
 
+export type OpenAiDegradationSignals = {
+  source?: string | null
+  degraded?: boolean
+  model?: string | null
+  response_model?: string | null
+  model_class?: string | null
+  transport?: string | null
+  safety_buffering_enabled?: boolean | null
+  safety_buffering_faster_model?: string | null
+  observed_top_p?: number | null
+  request_specified_top_p?: boolean
+  reason?: string | null
+  detail?: string | null
+}
+
 export type OpenAiDegradedConfig = {
   interval_sec: number
   model: string
   degraded_threshold: number
   max_busy_retries: number
-  auto_promote_enabled: boolean
-  auto_promote_level: number
   auto_switch_proxy: boolean
+  passive_detect_enabled: boolean
+  restrict_on_degraded: boolean
   timeout_ms: number
   concurrency: number
 }
@@ -19,6 +34,7 @@ export type PluginStats = {
   degraded: number
   unknown: number
   with_error: number
+  restricted?: number
 }
 
 export type PluginLastRunSummary = {
@@ -52,6 +68,10 @@ export type PluginSummary = {
   last_run_at: string | null
   last_run_summary: PluginLastRunSummary | null
   updated_at: string | null
+  /** 下一轮定时检测的时间；定时探针停用时为 null。 */
+  next_scheduled_run_at?: string | null
+  /** 下一轮定时检测会探测的槽位数（降级、受限、未探测且运行中）。 */
+  scheduled_target_count?: number
   stats: PluginStats
 }
 
@@ -88,9 +108,21 @@ export type PluginSlotState = {
   last_error_at: string | null
   last_model: string | null
   last_action: string | null
+  detection_source?:
+    'passive' | 'audio_probe' | 'manual_recover' | string | null
+  last_signals?: OpenAiDegradationSignals | null
+  restricted?: boolean
+  restricted_at?: string | null
+  restricted_reason?: string | null
   tried_proxies: string[]
   switches: PluginSwitchRecord[]
   updated_at: string | null
+  /** 下一轮定时检测是否会探测该槽位；normal 槽位只在手动测试时探测。 */
+  scheduled_eligible?: boolean
+  next_scheduled_probe_at?: string | null
+  degraded_threshold?: number
+  /** 受限期间生图专属密钥仍可调用该槽位。 */
+  image_key_available?: boolean
 }
 
 export type PluginRunRecord = {

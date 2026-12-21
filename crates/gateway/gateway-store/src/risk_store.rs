@@ -49,6 +49,15 @@ fn step_expires_at_ms(steps: &[u64], violations: u32, now_ms: u64) -> Option<u64
 
 const DEFAULT_SNAPSHOT_REFRESH_INTERVAL_MS: u64 = 15_000;
 
+/// A single refusal is provisional for the same 30 minutes as a young dynamic rule.
+pub const CHUNK_GUARD_TTL_MS: u64 = 30 * 60_000;
+
+pub fn chunk_guard_expires_at_ms(occurred_at_ms: u64) -> i64 {
+    occurred_at_ms
+        .saturating_add(CHUNK_GUARD_TTL_MS)
+        .min(i64::MAX as u64) as i64
+}
+
 /// Compute the SHA-256 subject key matching `src/lib/db/repos/refusal-device-blocks-repo.mjs`:
 /// `'risk:' + sha256(JSON.stringify([principal || '', kind, value]))`.
 pub fn risk_subject_key(principal: &str, kind: &str, value: &str) -> Option<String> {
@@ -135,6 +144,10 @@ fn parse_snapshot_ban_steps(settings: &BTreeMap<String, serde_json::Value>) -> O
 pub struct RiskStoreConfig {
     pub refresh_interval: Duration,
     pub ban_steps_min: Vec<u64>,
+    /// Optional project root from which `config/distill-rules.json` (or legacy
+    /// `src/config/distill-rules.json`) is loaded on every refresh. Defaults to `None` so unit
+    /// tests never read `./config/distill-rules.json` from the working directory.
+    pub distill_rules_root: Option<std::path::PathBuf>,
 }
 
 impl Default for RiskStoreConfig {
@@ -142,8 +155,22 @@ impl Default for RiskStoreConfig {
         Self {
             refresh_interval: Duration::from_millis(DEFAULT_SNAPSHOT_REFRESH_INTERVAL_MS),
             ban_steps_min: DEFAULT_BAN_STEPS_MIN.to_vec(),
+            distill_rules_root: None,
         }
     }
+}
+
+/// Load `config/distill-rules.json` (or legacy `src/config/distill-rules.json`) from `root`.
+fn load_disk_distill_rules(root: &std::path::Path) -> Option<Vec<serde_json::Value>> {
+    for rel in ["config/distill-rules.json", "src/config/distill-rules.json"] {
+        let path = root.join(rel);
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) {
+                return Some(parse_distill_rules(parsed));
+            }
+        }
+    }
+    None
 }
 
 /// Async cached risk snapshot store implementing `RiskDataStore` with zero blocking sync DB
@@ -153,6 +180,7 @@ pub struct RiskSnapshotStore {
     cache: Arc<GatewayCache>,
     snapshot: Arc<ArcSwap<RefusalPolicySnapshot>>,
     ban_steps_min: Vec<u64>,
+    distill_rules_root: Option<std::path::PathBuf>,
     /// In-memory L1 cache of active bans keyed by DB primary key (`device_id` / `session_id`).
     device_bans: Arc<DashMap<String, BanRecord>>,
     session_bans: Arc<DashMap<String, BanRecord>>,
@@ -180,6 +208,7 @@ impl RiskSnapshotStore {
             } else {
                 config.ban_steps_min
             },
+            distill_rules_root: config.distill_rules_root,
             device_bans: Arc::new(DashMap::new()),
             session_bans: Arc::new(DashMap::new()),
             device_aliases: Arc::new(DashMap::new()),
@@ -252,6 +281,15 @@ impl RiskSnapshotStore {
         let mut loaded = match &self.db {
             StoreDatabase::Postgres(pool) => load_risk_state_pg(pool, &now_iso_str, now_ms).await?,
         };
+        if !loaded.distill_rules_row_present {
+            if let Some(disk_rules) = self
+                .distill_rules_root
+                .as_deref()
+                .and_then(load_disk_distill_rules)
+            {
+                loaded.snapshot.distill_rules = disk_rules;
+            }
+        }
 
         // Ensure loaded_at_ms advances strictly monotonically even across same-ms refreshes so
         // downstream snapshot watchers (e.g. ban_cache invalidation) never skip consecutive refreshes.
@@ -1451,6 +1489,35 @@ impl RiskDataStore for RiskSnapshotStore {
         Ok(n > 0)
     }
 
+    async fn trip_chunk_guard(&self, turn_sha256: &str) -> Result<(), StoreError> {
+        let StoreDatabase::Postgres(pool) = &self.db;
+        let client = pool
+            .get()
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        // The same turn can be a prior turn under several fingerprints. Filter the
+        // current column atomically so a concurrent writer's other turns survive.
+        let changed = client.execute(
+            "UPDATE refusal_guards SET chunk_signatures = CASE
+               WHEN jsonb_typeof(chunk_signatures::jsonb) = 'array' THEN (
+                 SELECT jsonb_agg(entry ORDER BY pos)::text
+                 FROM jsonb_array_elements(chunk_signatures::jsonb) WITH ORDINALITY AS chunks(entry, pos)
+                 WHERE entry->>'turn_sha256' IS DISTINCT FROM $1::text
+               ) END
+             WHERE strpos(chunk_signatures, $1) > 0 AND CASE
+               WHEN pg_input_is_valid(chunk_signatures, 'jsonb') THEN
+                 chunk_signatures::jsonb @> jsonb_build_array(jsonb_build_object('turn_sha256', $1::text))
+                 OR chunk_signatures::jsonb->>'turn_sha256' = $1
+               ELSE false END",
+            &[&turn_sha256],
+        ).await.map_err(|e| StoreError::Database(e.to_string()))?;
+        drop(client);
+        if changed > 0 {
+            self.notify_guards_changed().await;
+        }
+        Ok(())
+    }
+
     async fn remember_chunk_guard(
         &self,
         fingerprint: &str,
@@ -1472,6 +1539,7 @@ impl RiskDataStore for RiskSnapshotStore {
             current_time_ms()
         };
         let now_iso = ms_to_iso(ts_ms);
+        let deadline = ms_to_iso(chunk_guard_expires_at_ms(ts_ms) as u64);
         let model_owned = model.trim().to_string();
         let err = error_message
             .map(str::trim)
@@ -1495,18 +1563,20 @@ impl RiskDataStore for RiskSnapshotStore {
                 "INSERT INTO refusal_guards (
                     fingerprint, model, first_seen_at, last_seen_at, hit_count,
                     source_request_id, error_message, preview, expires_at, chunk_signatures
-                 ) VALUES ($1, $2, $3, $3, 0, $4, $5, $6, NULL, $7)
+                 ) VALUES ($1, $2, $3, $3, 0, $4, $5, $6, $8, $7)
                  ON CONFLICT(fingerprint) DO UPDATE SET
                     last_seen_at = EXCLUDED.last_seen_at,
                     source_request_id = COALESCE(EXCLUDED.source_request_id, refusal_guards.source_request_id),
                     error_message = COALESCE(EXCLUDED.error_message, refusal_guards.error_message),
                     preview = COALESCE(EXCLUDED.preview, refusal_guards.preview),
                     chunk_signatures = COALESCE(EXCLUDED.chunk_signatures, refusal_guards.chunk_signatures),
-                    expires_at = NULL",
-                &[&fp, &model_owned, &now_iso, &req_id, &err, &prev, &chunks],
+                    expires_at = CASE WHEN refusal_guards.expires_at IS NOT NULL
+                        THEN GREATEST(refusal_guards.expires_at, EXCLUDED.expires_at) END",
+                &[&fp, &model_owned, &now_iso, &req_id, &err, &prev, &chunks, &deadline],
             )
             .await
             .map_err(|e| StoreError::Database(e.to_string()))?;
+        drop(client);
         self.notify_guards_changed().await;
         Ok(())
     }
@@ -1569,6 +1639,7 @@ fn dynamic_rule_from_row(r: &tokio_postgres::Row) -> RiskDynamicRuleRecord {
 
 struct LoadedRiskState {
     snapshot: RefusalPolicySnapshot,
+    distill_rules_row_present: bool,
     device_bans: Vec<(String, BanRecord)>,
     session_bans: Vec<(String, BanRecord)>,
     device_aliases: Vec<(String, String)>,
@@ -1594,6 +1665,8 @@ async fn load_risk_state_pg(
 
     let mut settings = BTreeMap::new();
     let mut distill_rules = Vec::new();
+    // Default `true` on query error so transient PG errors never silently swap in disk rules.
+    let mut distill_rules_row_present = true;
     let mut jev_config = serde_json::Value::Null;
 
     let keys: Vec<&str> = REFUSAL_POLICY_SETTING_KEYS
@@ -1608,6 +1681,7 @@ async fn load_risk_state_pg(
         )
         .await
     {
+        distill_rules_row_present = false;
         for r in rows {
             let k: String = r.get(0);
             let raw_v: String = r.get(1);
@@ -1616,6 +1690,7 @@ async fn load_risk_state_pg(
             if REFUSAL_POLICY_SETTING_KEYS.contains(&k.as_str()) {
                 settings.insert(k, parsed);
             } else if k == DISTILL_RULES_SETTING_KEY {
+                distill_rules_row_present = true;
                 distill_rules = parse_distill_rules(parsed);
             } else if k == JEV_INTERCEPT_SETTING_KEY {
                 jev_config = parsed;
@@ -1772,6 +1847,7 @@ async fn load_risk_state_pg(
             dynamic_rules,
             loaded_at_ms: now_ms,
         },
+        distill_rules_row_present,
         device_bans,
         session_bans,
         device_aliases,

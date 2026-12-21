@@ -449,6 +449,8 @@ impl StickyBinding {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NodePenalty {
+    #[serde(skip)]
+    pub codex_grant: Option<gateway_store::codex_grant::CodexGrant>,
     pub node_type: String,
     pub node_id: String,
     pub model_scope: String,
@@ -461,6 +463,9 @@ pub struct NodePenalty {
 impl NodePenalty {
     fn from_row(r: &Row) -> Self {
         NodePenalty {
+            codex_grant: r
+                .get::<_, Option<String>>("codex_grant")
+                .and_then(|s| serde_json::from_str(&s).ok()),
             node_type: r.get("node_type"),
             node_id: r.get("node_id"),
             model_scope: r.get("model_scope"),
@@ -531,30 +536,6 @@ impl CredentialHealthState {
     }
 }
 
-/// Upsert input for PG 034 `scheduler_credential_health_states`.
-#[derive(Clone, Debug, Default, Deserialize)]
-pub struct CredentialHealthStateEntry {
-    pub node_type: String,
-    pub node_id: String,
-    pub axis: String,
-    #[serde(default)]
-    pub scope_kind: Option<String>,
-    #[serde(default)]
-    pub scope_id: Option<String>,
-    pub channel: String,
-    pub code: String,
-    pub source: String,
-    pub observed_at_ms: i64,
-    #[serde(default)]
-    pub until_ms: i64,
-    #[serde(default)]
-    pub confirm_deadline_ms: i64,
-    #[serde(default)]
-    pub history_json: Option<String>,
-    #[serde(default)]
-    pub updated_at: Option<String>,
-}
-
 /// Filter of `queryStickyBindings` / `deleteStickyBindings` (`nowMs` defaults to the clock).
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
@@ -604,21 +585,6 @@ pub struct StickyEntry {
     pub generation: Option<i64>,
 }
 
-/// Penalty upsert entry (`upsertNodePenalty`).
-#[derive(Clone, Debug, Default, Deserialize)]
-pub struct PenaltyEntry {
-    pub node_type: String,
-    pub node_id: String,
-    #[serde(default)]
-    pub model_scope: Option<String>,
-    pub reason: String,
-    pub cooldown_until_ms: i64,
-    #[serde(default)]
-    pub ladder_step: Option<i64>,
-    #[serde(default)]
-    pub updated_at: Option<String>,
-}
-
 /// Result of [`SchedulerPoolsRepo::bootstrap`].
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct BootstrapReport {
@@ -660,6 +626,55 @@ fn map_constraint(e: StoreError, op_remove: bool) -> StoreError {
     e
 }
 
+fn image_binding_conflict() -> StoreError {
+    StoreError::rejected(
+        "image_key_binding_conflict",
+        "生图专属密钥的账号池绑定请在密钥编辑中修改",
+    )
+}
+
+async fn lock_standard_key(tx: &tokio_postgres::Transaction<'_>, id: &str) -> Result<()> {
+    if tx
+        .query_opt(
+            "SELECT to_jsonb(k)->>'key_mode' FROM api_keys k WHERE id=$1 FOR UPDATE",
+            &[&id],
+        )
+        .await?
+        .is_some_and(|r| r.get::<_, Option<String>>(0).as_deref() == Some("image_only"))
+    {
+        return Err(image_binding_conflict());
+    }
+    Ok(())
+}
+
+/// The caller holds the pool row FOR UPDATE so a concurrent binding cannot appear
+/// between the reference check and deletion (including the legacy VM pool mirror).
+pub async fn check_image_pool_delete(tx: &tokio_postgres::Transaction<'_>, id: &str) -> Result<()> {
+    if tx.query_opt("SELECT 1 FROM api_keys k WHERE to_jsonb(k)->>'key_mode'='image_only' AND (k.default_pool_id=$1 OR EXISTS (SELECT 1 FROM api_key_pool_bindings b WHERE b.api_key_id=k.id AND b.pool_id=$1)) LIMIT 1", &[&id]).await?.is_some() {
+        return Err(image_binding_conflict());
+    }
+    Ok(())
+}
+
+pub(super) async fn replace_bindings(
+    tx: &tokio_postgres::Transaction<'_>,
+    id: &str,
+    pools: &[String],
+    default: Option<&str>,
+    now: &str,
+) -> Result<()> {
+    tx.execute(
+        "DELETE FROM api_key_pool_bindings WHERE api_key_id = $1",
+        &[&id],
+    )
+    .await?;
+    for pid in pools {
+        let is_default = i32::from(Some(pid.as_str()) == default);
+        tx.execute("INSERT INTO api_key_pool_bindings (api_key_id, pool_id, is_default, created_at) VALUES ($1, $2, $3, $4)", &[&id, pid, &is_default, &now]).await?;
+    }
+    Ok(())
+}
+
 /// `/^pool_[a-f0-9]{8}$/`: a legacy vm_pools id mirrored into `api_keys.vm_pool_id`.
 fn legacy_pool_id(pid: Option<&str>) -> Option<String> {
     let p = pid?;
@@ -684,6 +699,34 @@ pub struct SchedulerPoolsRepo {
 }
 
 impl SchedulerPoolsRepo {
+    pub(super) async fn lock_image_pools(
+        tx: &tokio_postgres::Transaction<'_>,
+        pools: &[String],
+    ) -> Result<Vec<SchedulerPool>> {
+        let rows = tx
+            .query(
+                "SELECT * FROM scheduler_pools WHERE id=ANY($1) ORDER BY id FOR UPDATE",
+                &[&pools],
+            )
+            .await?;
+        if rows.len() != pools.len() {
+            return Err(StoreError::rejected(
+                "invalid_image_pool_binding",
+                "生图池不存在或重复",
+            ));
+        }
+        let mut locked = Vec::with_capacity(rows.len());
+        for row in rows {
+            let pool_id: &str = row.get("id");
+            let members = tx.query(MEMBERS_BY_POOL, &[&pool_id]).await?;
+            locked.push(SchedulerPool::from_row(
+                &row,
+                members.iter().map(PoolMember::from_row).collect(),
+            ));
+        }
+        Ok(locked)
+    }
+
     pub fn new(store: Store) -> Self {
         Self { store }
     }
@@ -1048,11 +1091,19 @@ impl SchedulerPoolsRepo {
 
     /// `remove(id)` (FK RESTRICT on bindings → `scheduler_pool_in_use`).
     pub async fn remove(&self, id: &str) -> Result<Committed<bool>> {
-        let c = self.store.db().write().await?;
-        let n = c
+        let mut c = self.store.db().write().await?;
+        let tx = c.transaction().await?;
+        tx.query_opt(
+            "SELECT id FROM scheduler_pools WHERE id=$1 FOR UPDATE",
+            &[&id],
+        )
+        .await?;
+        check_image_pool_delete(&tx, id).await?;
+        let n = tx
             .execute("DELETE FROM scheduler_pools WHERE id = $1", &[&id])
             .await
             .map_err(|e| map_constraint(e.into(), true))?;
+        tx.commit().await?;
         Ok(committed_if(n > 0, n > 0, POOL_TABLES))
     }
 
@@ -1238,13 +1289,16 @@ impl SchedulerPoolsRepo {
     }
 
     pub async fn delete_bindings_for_key(&self, api_key_id: &str) -> Result<Committed<u64>> {
-        let c = self.store.db().write().await?;
-        let n = c
+        let mut c = self.store.db().write().await?;
+        let tx = c.transaction().await?;
+        lock_standard_key(&tx, api_key_id).await?;
+        let n = tx
             .execute(
                 "DELETE FROM api_key_pool_bindings WHERE api_key_id = $1",
                 &[&api_key_id],
             )
             .await?;
+        tx.commit().await?;
         Ok(committed_if(n, n > 0, &["api_key_pool_bindings"]))
     }
 
@@ -1271,19 +1325,8 @@ impl SchedulerPoolsRepo {
         {
             let mut conn = self.store.db().write().await?;
             let tx = conn.transaction().await?;
-            tx.execute(
-                "DELETE FROM api_key_pool_bindings WHERE api_key_id = $1",
-                &[&api_key_id],
-            )
-            .await?;
-            for pid in &unique {
-                let is_default = (Some(pid) == resolved.as_ref()) as i32;
-                tx.execute(
-                    "INSERT INTO api_key_pool_bindings (api_key_id, pool_id, is_default, created_at) VALUES ($1, $2, $3, $4)",
-                    &[&api_key_id, pid, &is_default, &now],
-                )
-                .await?;
-            }
+            lock_standard_key(&tx, api_key_id).await?;
+            replace_bindings(&tx, api_key_id, &unique, resolved.as_deref(), &now).await?;
             match binding_mode {
                 Some(mode) => {
                     tx.execute(
@@ -1320,21 +1363,18 @@ impl SchedulerPoolsRepo {
         let now = self.store.now_iso();
         let mut conn = self.store.db().write().await?;
         let tx = conn.transaction().await?;
-        let exists = |pid: String| {
-            let tx = &tx;
-            async move {
-                Ok::<bool, StoreError>(
-                    tx.query_opt("SELECT id FROM scheduler_pools WHERE id = $1", &[&pid])
-                        .await?
-                        .is_some(),
-                )
-            }
-        };
-        if !exists(id.to_string()).await? {
+        let locked = tx
+            .query(
+                "SELECT id FROM scheduler_pools WHERE id=$1 OR id=$2 ORDER BY id FOR UPDATE",
+                &[&id, &target],
+            )
+            .await?;
+        if !locked.iter().any(|row| row.get::<_, &str>(0) == id) {
             return Ok(Committed::new(false, super::Invalidation::none()));
         }
+        check_image_pool_delete(&tx, id).await?;
         if let Some(t) = &target {
-            if t == id || !exists(t.clone()).await? {
+            if t == id || locked.len() != 2 {
                 return Err(StoreError::rejected(
                     "invalid_migrate_target",
                     "迁移目标分组池不存在或无效",
@@ -1648,33 +1688,6 @@ impl SchedulerPoolsRepo {
 
     // ------------------------------------------------------------------ node penalties
 
-    pub async fn upsert_node_penalty(&self, e: &PenaltyEntry) -> Result<()> {
-        let updated = e
-            .updated_at
-            .clone()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| self.store.now_iso());
-        let ladder = to_i32(e.ladder_step.unwrap_or(0) as f64)?;
-        let c = self.store.db().write().await?;
-        c.execute(
-            "INSERT INTO scheduler_node_penalties (node_type, node_id, model_scope, reason, cooldown_until_ms, ladder_step, updated_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7) \
-             ON CONFLICT (node_type, node_id, model_scope) DO UPDATE SET reason = excluded.reason, \
-             cooldown_until_ms = excluded.cooldown_until_ms, ladder_step = excluded.ladder_step, updated_at = excluded.updated_at",
-            &[
-                &e.node_type,
-                &e.node_id,
-                &e.model_scope.clone().unwrap_or_else(|| "*".into()),
-                &e.reason,
-                &e.cooldown_until_ms,
-                &ladder,
-                &updated,
-            ],
-        )
-        .await?;
-        Ok(())
-    }
-
     pub async fn list_active_node_penalties(
         &self,
         now_ms: Option<i64>,
@@ -1683,47 +1696,73 @@ impl SchedulerPoolsRepo {
         let c = self.store.db().hot().await?;
         let rows = c
             .query(
-                "SELECT * FROM scheduler_node_penalties WHERE cooldown_until_ms > $1 ORDER BY node_type, node_id, model_scope",
+                &format!(
+                    "{} ORDER BY node_type, node_id, model_scope",
+                    gateway_store::codex_grant::ACTIVE_PENALTIES
+                ),
                 &[&now],
             )
             .await?;
         Ok(rows.iter().map(NodePenalty::from_row).collect())
     }
 
-    pub async fn delete_node_penalty(
+    pub async fn clear_codex_quota_penalty(
+        &self,
+        id: &str,
+        grant: &gateway_store::codex_grant::CodexGrant,
+        until: i64,
+    ) -> Result<bool> {
+        let mut c = self.store.db().write().await?;
+        let tx = c.transaction().await?;
+        if !gateway_store::codex_grant::claim_codex_grant(&tx, id, grant).await? {
+            return Ok(false);
+        }
+        let grant_json = serde_json::json!(grant.clone().for_slot(id)).to_string();
+        let deleted=tx.execute("DELETE FROM scheduler_node_penalties WHERE node_type='codex_vm' AND node_id=$1 AND model_scope='*'
+            AND COALESCE(codex_penalty->>'reason',reason)='quota_exhausted'
+            AND COALESCE((codex_penalty->>'cooldown_until_ms')::bigint,cooldown_until_ms)=$2
+            AND codex_grant::jsonb=$3::text::jsonb",&[&id,&until,&grant_json]).await?;
+        tx.commit().await?;
+        Ok(deleted > 0)
+    }
+
+    pub async fn delete_node_penalties(
         &self,
         node_type: &str,
         node_id: &str,
         model_scope: Option<&str>,
-    ) -> Result<bool> {
-        let c = self.store.db().write().await?;
-        Ok(c
-            .execute(
-                "DELETE FROM scheduler_node_penalties WHERE node_type = $1 AND node_id = $2 AND model_scope = $3",
-                &[&node_type, &node_id, &model_scope.unwrap_or("*")],
-            )
-            .await?
-            > 0)
-    }
-
-    pub async fn delete_node_penalties_all_scopes(
-        &self,
-        node_type: &str,
-        node_id: &str,
+        grant: &gateway_store::codex_grant::CodexGrant,
     ) -> Result<u64> {
-        let c = self.store.db().write().await?;
-        Ok(c.execute(
-            "DELETE FROM scheduler_node_penalties WHERE node_type = $1 AND node_id = $2",
-            &[&node_type, &node_id],
-        )
-        .await?)
+        let mut c = self.store.db().write().await?;
+        let tx = c.transaction().await?;
+        if node_type == "codex_vm"
+            && (grant.is_empty()
+                || !gateway_store::codex_grant::claim_codex_grant(&tx, node_id, grant).await?)
+        {
+            return Ok(0);
+        }
+        let deleted = tx
+            .execute(
+                "DELETE FROM scheduler_node_penalties WHERE node_type=$1 AND node_id=$2
+            AND ($3::text IS NULL OR model_scope=$3)
+            AND (node_type<>'codex_vm' OR codex_grant::jsonb=$4::text::jsonb)",
+                &[
+                    &node_type,
+                    &node_id,
+                    &model_scope,
+                    &serde_json::json!(grant.clone().for_slot(node_id)).to_string(),
+                ],
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(deleted)
     }
 
     pub async fn purge_expired_node_penalties(&self, now_ms: Option<i64>) -> Result<u64> {
         let now = now_ms.unwrap_or_else(|| self.store.now_ms());
         let c = self.store.db().write().await?;
         Ok(c.execute(
-            "DELETE FROM scheduler_node_penalties WHERE cooldown_until_ms <= $1",
+            "DELETE FROM scheduler_node_penalties WHERE COALESCE((codex_penalty->>'cooldown_until_ms')::bigint,cooldown_until_ms) <= $1",
             &[&now],
         )
         .await?)
@@ -1749,78 +1788,6 @@ impl SchedulerPoolsRepo {
             )
             .await?;
         Ok(rows.iter().map(CredentialHealthState::from_row).collect())
-    }
-
-    /// Upsert one PG 034 `scheduler_credential_health_states` row.
-    pub async fn upsert_credential_health_state(
-        &self,
-        e: &CredentialHealthStateEntry,
-    ) -> Result<()> {
-        let scope_kind = e
-            .scope_kind
-            .as_deref()
-            .map(js_trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("account");
-        let scope_id = e.scope_id.as_deref().unwrap_or("");
-        let history_json = e
-            .history_json
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("[]");
-        let updated = e
-            .updated_at
-            .clone()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| self.store.now_iso());
-        let c = self.store.db().write().await?;
-        c.execute(
-            "INSERT INTO scheduler_credential_health_states \
-             (node_type, node_id, axis, scope_kind, scope_id, channel, code, source, \
-              observed_at_ms, until_ms, confirm_deadline_ms, history_json, updated_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) \
-             ON CONFLICT (node_type, node_id, axis, scope_kind, scope_id) DO UPDATE SET \
-             channel = EXCLUDED.channel, code = EXCLUDED.code, source = EXCLUDED.source, \
-             observed_at_ms = EXCLUDED.observed_at_ms, until_ms = EXCLUDED.until_ms, \
-             confirm_deadline_ms = EXCLUDED.confirm_deadline_ms, history_json = EXCLUDED.history_json, \
-             updated_at = EXCLUDED.updated_at",
-            &[
-                &e.node_type,
-                &e.node_id,
-                &e.axis,
-                &scope_kind,
-                &scope_id,
-                &e.channel,
-                &e.code,
-                &e.source,
-                &e.observed_at_ms,
-                &e.until_ms,
-                &e.confirm_deadline_ms,
-                &history_json,
-                &updated,
-            ],
-        )
-        .await?;
-        Ok(())
-    }
-
-    /// Delete one PG 034 `scheduler_credential_health_states` slot.
-    pub async fn delete_credential_health_state(
-        &self,
-        node_type: &str,
-        node_id: &str,
-        axis: &str,
-        scope_kind: &str,
-        scope_id: &str,
-    ) -> Result<bool> {
-        let c = self.store.db().write().await?;
-        Ok(c.execute(
-            "DELETE FROM scheduler_credential_health_states \
-             WHERE node_type = $1 AND node_id = $2 AND axis = $3 AND scope_kind = $4 AND scope_id = $5",
-            &[&node_type, &node_id, &axis, &scope_kind, &scope_id],
-        )
-        .await?
-            > 0)
     }
 
     /// Purge expired capacity rows in PG 034 `scheduler_credential_health_states`.

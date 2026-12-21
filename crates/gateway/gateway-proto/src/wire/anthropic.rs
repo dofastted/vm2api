@@ -264,7 +264,7 @@ pub fn advisor_encrypted_content_allowed_on_account(
 }
 
 static CODEX_UA_VER_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\bcodex_cli(?:_rs)?/([0-9A-Za-z._-]+)").unwrap());
+    LazyLock::new(|| Regex::new(r"(?i)\bcodex_(?:cli(?:_rs)?|exec)/([0-9A-Za-z._-]+)").unwrap());
 static AGY_UA_VER_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(?:antigravity|agy-cli)/([0-9A-Za-z._-]+)").unwrap());
 static LEADING_CAVEAT_BLOCK_RE: LazyLock<Regex> = LazyLock::new(|| {

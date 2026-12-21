@@ -150,6 +150,8 @@ pub struct PanelData {
     pub key_usage: std::sync::Arc<dyn KeyUsageStats>,
     /// `routing.concurrency.default_key_concurrency ?? default_max_per_account ?? 20`.
     pub default_key_concurrency: f64,
+    /// Optional live reader overriding [`Self::default_key_concurrency`] when routing reloads.
+    pub live_default_key_concurrency: Option<std::sync::Arc<dyn Fn() -> f64 + Send + Sync>>,
     /// SWR cache of `GET /api/panel/api-keys` (`dash:panel:` namespace).
     pub key_list_cache: std::sync::Arc<crate::swr::PanelCache>,
     /// Proxy / request-log facts and the usage-profile writer for onboarding.
@@ -188,12 +190,20 @@ impl PanelData {
             slots,
             key_usage: std::sync::Arc::new(NoKeyUsage),
             default_key_concurrency: 20.0,
+            live_default_key_concurrency: None,
             key_list_cache: std::sync::Arc::new(crate::swr::PanelCache::new(std::sync::Arc::new(
                 move || clock_store.now_ms(),
             ))),
             facts: std::sync::Arc::new(NoOnboardingFacts),
             key_inflight: std::sync::Arc::new(NoKeyInflight),
         }
+    }
+
+    pub fn effective_default_key_concurrency(&self) -> f64 {
+        self.live_default_key_concurrency
+            .as_ref()
+            .map(|f| f())
+            .unwrap_or(self.default_key_concurrency)
     }
 }
 

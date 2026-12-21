@@ -53,13 +53,15 @@ impl CodexCreditsHeaders {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CodexRuntimePersistEvent {
     pub vm_id: CompactString,
-    /// The scheduler node's `account_session_key` at emit time (the key the quota merge rule
-    /// orders readings by); empty when the emitter does not know it.
-    pub account_key: CompactString,
+    pub grant: scheduler_proto::CodexGrant,
     pub observed_at_ms: u64,
     /// Indexed by [`scheduler_proto::codex_quota::QuotaField`]: a field the stream repeated from
     /// an earlier frame instead of sampling it in this one. It fills a gap but never wins a tie.
     pub carried: scheduler_proto::codex_quota::Applied,
+    /// Indexed like `carried`: the scheduler node's passive frame counter value of the frame that
+    /// installed the field on the node (`QuotaOrigin::Local`), `0` when the node did not take it.
+    /// Once the write-behind committed the field, the node learns it is the committed row value.
+    pub passive_gens: [u64; 5],
     pub extra_patch: serde_json::Map<String, serde_json::Value>,
     pub used_5h_pct: Option<f64>,
     pub used_7d_pct: Option<f64>,
@@ -724,6 +726,7 @@ fn unix_ms_to_iso(ms: u64) -> String {
 /// Extract a canonical `codex_slot_runtime` persistence event from a Codex upstream response,
 /// mirroring `extraFromCodexHeaders` + `ingestCodexHop` (`handle-codex.mjs:308-334`).
 pub fn extract_codex_runtime_persist_event(
+    grant: &scheduler_proto::CodexGrant,
     vm_id: &str,
     status: StatusCode,
     headers: &HeaderMap,
@@ -875,9 +878,10 @@ pub fn extract_codex_runtime_persist_event(
 
     Some(CodexRuntimePersistEvent {
         vm_id: CompactString::from(vm_id_clean),
-        account_key: CompactString::default(),
+        grant: grant.clone(),
         observed_at_ms: now_ms,
         carried: [false; 5],
+        passive_gens: [0; 5],
         extra_patch: extra,
         used_5h_pct: parsed_rl
             .as_ref()
@@ -2500,6 +2504,9 @@ pub fn apply_passive_quota_headers(
     node_key: NodeKey,
     headers: &HeaderMap,
 ) -> Option<TelemetryBatchResponse> {
+    if node_key.starts_with("codex_vm:") {
+        return None;
+    }
     let now_ms = engine.now_ms();
     let parsed = parse_anthropic_ratelimit_headers(headers)
         .or_else(|| parse_codex_ratelimit_headers(headers, now_ms));
@@ -2540,7 +2547,36 @@ pub fn apply_upstream_response_telemetry(
     headers: &HeaderMap,
     body_snippet: Option<&str>,
 ) -> Option<TelemetryBatchResponse> {
-    let now_ms = engine.now_ms();
+    if node_key.starts_with("codex_vm:") {
+        return None;
+    }
+    apply_response_at(
+        engine,
+        node_key,
+        status,
+        headers,
+        body_snippet,
+        ResponseSample::Other,
+    )
+}
+
+pub(crate) enum ResponseSample<'a> {
+    Other,
+    Codex(u64, &'a scheduler_proto::CodexGrant),
+}
+
+pub(crate) fn apply_response_at(
+    engine: &SchedulerEngine,
+    node_key: NodeKey,
+    status: StatusCode,
+    headers: &HeaderMap,
+    body_snippet: Option<&str>,
+    sample: ResponseSample<'_>,
+) -> Option<TelemetryBatchResponse> {
+    let now_ms = match sample {
+        ResponseSample::Other => engine.now_ms(),
+        ResponseSample::Codex(at, _) => at,
+    };
     let signals = parse_passive_upstream_signals(status, headers, body_snippet, now_ms);
 
     let util_5h = signals.quota.quota_util_5h_pct.or(if signals.rejected_5h {
@@ -2656,13 +2692,15 @@ pub fn apply_upstream_response_telemetry(
         ..Default::default()
     };
 
-    Some(engine.update_telemetry_from(
-        TelemetrySource::DataPlane,
-        TelemetryBatchRequest {
-            source: TelemetrySource::DataPlane,
-            nodes: vec![upd],
-        },
-    ))
+    let source = TelemetrySource::DataPlane;
+    let req = TelemetryBatchRequest {
+        source,
+        nodes: vec![upd],
+    };
+    Some(match sample {
+        ResponseSample::Other => engine.update_telemetry_from(source, req),
+        ResponseSample::Codex(at, grant) => engine.update_telemetry_from_at(source, req, at, grant),
+    })
 }
 
 #[cfg(test)]
@@ -3717,9 +3755,15 @@ mod tests {
         );
         assert!(parse_codex_credits_headers(&incomplete, now_ms).is_none());
 
-        let ev =
-            extract_codex_runtime_persist_event("vm-codex-1", StatusCode::OK, &hdrs, None, now_ms)
-                .expect("runtime persist event");
+        let ev = extract_codex_runtime_persist_event(
+            &scheduler_proto::CodexGrant::default(),
+            "vm-codex-1",
+            StatusCode::OK,
+            &hdrs,
+            None,
+            now_ms,
+        )
+        .expect("runtime persist event");
         assert_eq!(ev.vm_id.as_str(), "vm-codex-1");
         assert_eq!(ev.used_5h_pct, Some(100.0));
         assert_eq!(ev.used_7d_pct, Some(88.0));

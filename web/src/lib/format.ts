@@ -110,6 +110,18 @@ export function fmtAgo(value: unknown, now: number = Date.now()): string {
   return `${Math.floor(h / 24)} 天前`
 }
 
+/** 未来 ISO 时间 → `即将` / `5 分钟后` / `3 小时后` / `2 天后`；无法解析返回空串。 */
+export function fmtIn(value: unknown, now: number = Date.now()): string {
+  const t = Date.parse(String(value ?? ''))
+  if (!Number.isFinite(t)) return ''
+  const min = Math.ceil((t - now) / 60000)
+  if (min <= 0) return '即将'
+  if (min < 60) return `${min} 分钟后`
+  const h = Math.floor(min / 60)
+  if (h < 24) return `${h} 小时后`
+  return `${Math.floor(h / 24)} 天后`
+}
+
 export function fmtMs(ms: unknown): string {
   if (ms == null || !Number.isFinite(Number(ms))) return '—'
   const n = Number(ms)

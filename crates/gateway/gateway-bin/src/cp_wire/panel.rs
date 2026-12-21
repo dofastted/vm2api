@@ -98,6 +98,19 @@ pub fn parse_worker_json(bytes: &[u8], status: u16) -> Value {
 }
 
 pub fn slot_account_id(vm: &Value, project_root: &Path, vm_id: &str) -> String {
+    if vm2_schedcfg::codex::is_codex_vm(vm) {
+        return [
+            "/codex/chatgpt_account_id",
+            "/codex/account_id",
+            "/org_uuid",
+        ]
+        .into_iter()
+        .filter_map(|path| vm.pointer(path)?.as_str())
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .unwrap_or(vm_id)
+        .to_owned();
+    }
     let home = project_root.join("vms").join(vm_id).join("cli-home");
     let cred = vm2_oauth::credfile::read_worker_credential_file(&home);
     cred.as_ref()
@@ -426,6 +439,24 @@ impl SlotDetailKernel {
 }
 
 /// `readSanitizedCodexComputerProfile(projectRoot, vm)` of every Codex record (panel-api.mjs:308).
+/// `openai_degradation` for every Codex VM row (never-probed slots as `unknown`), with the
+/// plugin's scheduled-round eligibility and next-check time. Non-Codex rows get no entry.
+fn openai_degradation_views(
+    records: &[Value],
+    states: &HashMap<String, vm2_store::repos::plugins::PluginSlotStateRecord>,
+    sched: &vm2_monitors::openai_degraded::ScheduleContext,
+) -> HashMap<String, Value> {
+    records
+        .iter()
+        .filter(|v| vm2_schedcfg::codex::is_codex_vm(v))
+        .filter_map(|v| {
+            let id = v.get("id").and_then(Value::as_str)?;
+            let status = v.get("status").and_then(Value::as_str).unwrap_or("stopped");
+            Some((id.to_owned(), sched.vm_view(status, states.get(id))))
+        })
+        .collect()
+}
+
 fn codex_computer_profiles(
     project_root: &std::path::Path,
     records: &[Value],
@@ -482,11 +513,16 @@ impl FileSlotData {
                     )
                 };
                 let plugins = st.plugins();
-                let degraded = plugins.slot_state_map(vm2_monitors::openai_degraded::PLUGIN_ID);
+                let degraded = async {
+                    let id = vm2_monitors::openai_degraded::PLUGIN_ID;
+                    let (states, rec) =
+                        tokio::join!(plugins.slot_state_map(id), plugins.get_plugin(id));
+                    states.ok().map(|m| (m, rec.ok().flatten()))
+                };
                 let ((l, l_ms), (i, i_ms), d) = tokio::join!(lifecycles, identities, degraded);
                 phases.push(("lifecycles", l_ms));
                 phases.push(("identities", i_ms));
-                (l, i, d.ok())
+                (l, i, d)
             }
             None => (None, None, None),
         };
@@ -507,16 +543,14 @@ impl FileSlotData {
             live.fill_with(records, &mut inputs, live_cache_ms).await;
         }
         inputs.codex_computer_profiles = codex_computer_profiles(&self.project_root, records);
-        if let Some(map) = degraded {
-            inputs.openai_degradation = map
-                .into_iter()
-                .map(|(vid, rec)| {
-                    (
-                        vid,
-                        vm2_monitors::openai_degraded::vm_degradation_view(&rec),
-                    )
-                })
-                .collect();
+        if let Some((states, plugin_rec)) = degraded {
+            // Every Codex slot gets a view (never-probed ones as `unknown`) carrying the same
+            // scheduled-round eligibility / next-check time the plugin page shows.
+            let sched = vm2_monitors::openai_degraded::ScheduleContext::from_record(
+                plugin_rec.as_ref(),
+                vm2_jscompat::time::now_millis() as i64,
+            );
+            inputs.openai_degradation = openai_degradation_views(records, &states, &sched);
         }
         inputs.ipv6_enabled =
             vm2_panel::handlers::slots::view::ipv6_enabled_of(inputs.proxy_pool.as_ref());
@@ -554,17 +588,24 @@ impl FileSlotData {
 
 pub(crate) fn apply_codex_samples(
     vm: &mut Value,
-    samples: [Option<scheduler_core::node_state::QuotaSample>; 2],
+    samples: [scheduler_core::node_state::CodexPanelSample; 2],
     now: f64,
 ) {
+    use scheduler_proto::codex_quota::{QuotaField, SampleOrder};
     use vm2_sched_helpers::dataplane::window;
-    if samples.iter().all(Option::is_none) {
+    use vm2_schedcfg::codex_quota_record::{codex_reading_fields, stored_windows};
+    if samples
+        .iter()
+        .all(|s| s.used.is_none() && s.reset.is_none())
+    {
         return;
     }
     let usage = &vm["codex"]["usage"];
-    let updated = window::parse_timestamp_ms(usage.get("updated_at"))
+    let stored = codex_reading_fields(stored_windows(&vm["codex"]), None);
+    let legacy_time = window::parse_timestamp_ms(usage.get("updated_at"))
         .or_else(|| window::parse_timestamp_ms(usage["snapshot"].get("updated_at")))
-        .unwrap_or_default();
+        .filter(|ms| *ms > 0.0)
+        .map(|ms| ms as u64);
     let rows = usage["windows"]
         .as_array()
         .map(Vec::as_slice)
@@ -578,9 +619,11 @@ pub(crate) fn apply_codex_samples(
     }
     let mut snapshot = json!({"primary_used_percent":null});
     let mut changed = false;
-    for ((key, role, minutes), sample) in [("5h", "secondary", 300), ("7d", "primary", 10080)]
-        .into_iter()
-        .zip(samples)
+    for (index, ((key, role, minutes), sample)) in
+        [("5h", "secondary", 300), ("7d", "primary", 10080)]
+            .into_iter()
+            .zip(samples)
+            .enumerate()
     {
         let row = rows.iter().find(|w| w["id"] == key).unwrap_or(&Value::Null);
         let mut pct = row.get("used_percent").cloned().unwrap_or_else(|| {
@@ -594,25 +637,42 @@ pub(crate) fn apply_codex_samples(
             .get("reset_at")
             .unwrap_or(&usage["quota"][format!("reset_{key}")])
             .clone();
-        // A live sample is a passive frame: under the one merge rule it wins a same-ms tie
-        // with the stored reading, as it did on the node (#4663 review P2-4).
-        if let Some(s) = sample.filter(|s| {
-            scheduler_proto::codex_quota::SampleOrder::PassiveFrame.accepts(
-                Some(s.sampled_ms),
-                (updated > 0.0).then_some(updated as u64),
-                now as u64,
-            ) && s.sampled_ms as f64 + window::history_window_ms(key) > now
-                && s.reset_ms.is_none_or(|ms| ms as f64 > now)
-        }) {
-            pct = json!(s.used_pct);
-            if let Some(ms) = s.reset_ms {
-                reset = json!(window::iso(ms as f64));
-            } else if window::parse_reset_ms(Some(&reset)) <= now {
-                reset = Value::Null;
-            }
+        let wins = |field, value: &Value, at: u64, pending: bool| {
+            let held = stored
+                .get(field)
+                .and_then(|v| v.at)
+                .or_else(|| legacy_time.filter(|_| !value.is_null()));
+            let order = if pending {
+                SampleOrder::PassiveFrame
+            } else {
+                SampleOrder::Timestamp
+            };
+            order.accepts(Some(at), held, now as u64)
+        };
+        if let Some((ms, at)) = sample.reset
+            && ms as f64 > now
+            && wins(QuotaField::RESETS[index], &reset, at, sample.reset_pending)
+        {
+            reset = json!(window::iso(ms as f64));
             changed = true;
         }
-        snapshot[format!("{role}_window_minutes")] = json!(minutes);
+        if let Some((used, at)) = sample.used
+            && at as f64 + window::history_window_ms(key) > now
+            && sample.reset.is_none_or(|(ms, _)| ms as f64 > now)
+            && wins(QuotaField::WINDOWS[index], &pct, at, sample.used_pending)
+        {
+            pct = json!(used);
+            changed = true;
+            if window::parse_reset_ms(Some(&reset)) <= now {
+                reset = Value::Null;
+            }
+        }
+        let has_window = !pct.is_null() || !reset.is_null();
+        snapshot[format!("{role}_window_minutes")] = if has_window {
+            json!(minutes)
+        } else {
+            Value::Null
+        };
         snapshot[format!("{role}_used_percent")] = pct;
         snapshot[format!("{role}_reset_at")] = reset;
     }
@@ -668,10 +728,10 @@ impl vm2_panel::handlers::slots::SlotDataSource for FileSlotData {
                 let mut vm =
                     vm2_schedcfg::codex::merge_codex_runtime_into_vm(&val, rt.as_ref(), now);
                 if let Some(live) = &self.live {
-                    let account = vm2_schedcfg::codex::resolve_codex_account_session_key(&vm);
+                    let grant = vm2_schedcfg::codex::quota_grant(&vm);
                     let samples = live
                         .engine
-                        .node_quota_samples(&format!("codex_vm:{id}"), &account);
+                        .codex_panel_samples(&format!("codex_vm:{id}"), &grant);
                     apply_codex_samples(&mut vm, samples, now);
                 }
                 out.push(vm);
@@ -811,11 +871,37 @@ impl vm2_panel::p7::GeminiInventory for HostGeminiInventory {
 }
 
 /// Scheduler side effects of pool writes.
-pub struct ResyncHooks(pub ResyncCallback);
+pub struct ResyncHooks {
+    pub on_resync: ResyncCallback,
+    pub engine: Arc<SchedulerEngine>,
+    pub store: Arc<gateway_store::SchedulerPersistenceStore>,
+}
 
+#[async_trait::async_trait]
 impl vm2_panel::p7::SchedulerHooks for ResyncHooks {
     fn config_changed(&self, reason: &str) {
-        (self.0)(reason);
+        (self.on_resync)(reason);
+    }
+
+    async fn delete_sticky(
+        &self,
+        query: scheduler_proto::StickyQuery,
+    ) -> Result<usize, &'static str> {
+        let health = self.engine.health();
+        if !health.bootstrapped || health.role != scheduler_proto::Role::Leader {
+            return Err("scheduler_unavailable");
+        }
+        let result = self.engine.delete_sticky(&query);
+        let (_, settled) = crate::handover::flush_scheduler_deltas(
+            &self.engine,
+            Some(&self.store),
+            "panel-sticky",
+        )
+        .await;
+        if !settled {
+            return Err("sticky_persistence_failed");
+        }
+        Ok(result.deleted)
     }
 }
 
@@ -995,6 +1081,23 @@ pub fn apply_boot_logging(
     }
 }
 
+/// Resolve default per-key concurrency from live `routing.json` (`default_key_concurrency` →
+/// `default_max_per_account` → `20.0`).
+pub fn resolve_default_key_concurrency(routing: &Value) -> f64 {
+    for ptr in [
+        "/concurrency/default_key_concurrency",
+        "/concurrency/default_max_per_account",
+    ] {
+        if let Some(v) = routing.pointer(ptr).filter(|v| !v.is_null()) {
+            let n = vm2_store::jscompat_local::to_number(v);
+            if n.is_finite() && n > 0.0 {
+                return n;
+            }
+        }
+    }
+    20.0
+}
+
 /// Resolve `max_body_bytes` (default 128 MiB matching Node / `KIN_MAX_BODY`, falling back to
 /// `cfg_max_body_bytes` when larger or explicitly configured).
 pub fn resolve_panel_max_body_bytes(env: &vm2_core::EnvMap, cfg_max_body_bytes: usize) -> f64 {
@@ -1022,6 +1125,7 @@ pub fn resolve_panel_max_body_bytes(env: &vm2_core::EnvMap, cfg_max_body_bytes: 
 
 /// Inputs of [`build`].
 pub struct PanelInputs<'a> {
+    pub image_keys: Option<crate::proxy::GatewayDataPlane>,
     pub env: &'a vm2_core::EnvMap,
     pub project_root: PathBuf,
     pub data_dir: PathBuf,
@@ -1050,6 +1154,7 @@ pub struct PanelInputs<'a> {
     pub spec_registry: Arc<SpecRegistry>,
     pub host_memory: Arc<HostMemoryPressure>,
     pub risk: Arc<vm2_risk::writer::RiskWriter>,
+    pub distill_factory: Option<vm2_review::distill::DistillRules>,
     pub jev_builtins: Arc<vm2_review::jev::builtins::JevBuiltins>,
     pub jev_runtime: Arc<dyn vm2_panel::p5::JevRuntime>,
     pub jev_models: Arc<dyn vm2_panel::p5::JevModelLister>,
@@ -1228,23 +1333,29 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
         backup: Some(backup.clone()),
         routing: Some(i.routing.clone()),
         notify: Some(i.notify.clone()),
-        distill_factory: None,
+        distill_factory: i.distill_factory.clone(),
         evidence: Some(evidence_store(
             &i.data_dir,
             i.env,
             &i.routing_doc,
             Some(Arc::clone(&i.gateway_store.observability)),
+            Some(i.live_routing.clone()),
         )),
     });
 
     let gemini_inventory: Arc<std::sync::OnceLock<Arc<dyn vm2_gemini_admin::host_api::HostApi>>> =
         Arc::new(std::sync::OnceLock::new());
     let _ = gemini_inventory.set(i.gemini_host.clone());
+    let migration_registry = vm2_cluster::migration::Migrations::new();
     let p7 = Arc::new(vm2_panel::p7::P7Deps {
         store: i.store.clone(),
         slots: dir.clone(),
         gemini: Arc::new(HostGeminiInventory(gemini_inventory.clone())),
-        scheduler: Arc::new(ResyncHooks(i.on_resync.clone())),
+        scheduler: Arc::new(ResyncHooks {
+            on_resync: i.on_resync.clone(),
+            engine: i.engine.clone(),
+            store: i.gateway_store.scheduler_store.clone(),
+        }),
         routing: Arc::new(OutboundProfile {
             routing: i.live_routing.clone(),
             spec_registry: i.spec_registry.clone(),
@@ -1263,6 +1374,7 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
                 i.engine.clone(),
                 i.host.routing.clone(),
                 i.host.env.clone(),
+                Arc::clone(&migration_registry),
             ),
             // Aligned with PG migration 030 (`created_by`, `created_by_role`).
             creator_columns: true,
@@ -1272,6 +1384,9 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
 
     // P10 full assembly.
     let mut p10 = vm2_panel::p10::P10Deps::new(&i.config_root);
+    if let Some(dp) = &i.image_keys {
+        p10.image_keys = Some(Arc::new(dp.clone()));
+    }
     p10.routing = Some(i.routing.clone());
     p10.pool_cache = usage.cache.clone();
     p10.slots = Arc::new(FileLegacySlots {
@@ -1451,11 +1566,19 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
             gateway_store: i.gateway_store.clone(),
             live: usage.live.clone(),
         });
+        let routing_for_keys = i.live_routing.clone();
+        data.live_default_key_concurrency = Some(Arc::new(move || {
+            resolve_default_key_concurrency(&routing_for_keys())
+        }));
         data
     })
     .ownership(Arc::new(SlotOwnership {
         vm_store: i.slots.vm_store.clone(),
         proxies: i.slots.proxies.clone(),
+    }))
+    .migrations(Arc::new(crate::cp_wire::p6::VmStoreMigrationGate {
+        store: i.slots.vm_store.clone(),
+        registry: migration_registry,
     }))
     .usage(usage)
     .managed_keys(Arc::new(DataPlaneManagedKeys(i.gateway_store.clone())))
@@ -1508,7 +1631,7 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
 #[cfg(test)]
 mod quota_tests {
     use super::*;
-    use scheduler_core::node_state::QuotaSample;
+    use scheduler_core::node_state::CodexPanelSample;
     use vm2_panel::handlers::slots::{
         ListInputs,
         billing::account_windows_for_billing,
@@ -1524,20 +1647,15 @@ mod quota_tests {
                 {"id":"5h","used_percent":87}, {"id":"7d","used_percent":31,"reset_at":"2027-01-17T00:00:00Z"}
             ]}
         }});
-        let sample = QuotaSample {
-            used_pct: 1.0,
-            reset_ms: Some(now as u64 + 3600000),
-            sampled_ms: now as u64,
+        let sample = |at| CodexPanelSample {
+            used: Some((1.0, at)),
+            reset: Some((now as u64 + 3600000, at)),
+            used_pending: true,
+            reset_pending: true,
         };
         apply_codex_samples(
             &mut raw,
-            [
-                Some(sample),
-                Some(QuotaSample {
-                    sampled_ms: now as u64 - 1000,
-                    ..sample
-                }),
-            ],
+            [sample(now as u64), sample(now as u64 - 1000)],
             now,
         );
         let listed = summarize_vm(&raw, now);
@@ -1567,6 +1685,52 @@ mod quota_tests {
             assert_eq!(vm["reset_5h"], windows[0]["reset_5h"]);
             assert_eq!(vm["reset_7d"], windows[0]["reset_7d"]);
         }
+    }
+
+    #[test]
+    fn apply_codex_samples_weekly_only_does_not_fabricate_5h_window_minutes() {
+        let now = 1_800_000_000_000.0;
+        let reset_7d_ms = now as u64 + 5 * 86_400_000;
+        let mut raw = json!({
+            "id": "vm-weekly",
+            "platform": "openai",
+            "codex": {
+                "has_access": true,
+                "usage": {
+                    "updated_at": now - 5_000.0,
+                    "windows": [
+                        {"id": "7d", "used_percent": 12, "window_minutes": 10080, "reset_at": "2027-01-17T00:00:00Z"}
+                    ]
+                }
+            }
+        });
+        let sample_7d = CodexPanelSample {
+            used: Some((19.0, now as u64)),
+            reset: Some((reset_7d_ms, now as u64)),
+            used_pending: true,
+            reset_pending: true,
+        };
+        apply_codex_samples(&mut raw, [CodexPanelSample::default(), sample_7d], now);
+
+        let usage = &raw["codex"]["usage"];
+        let windows = usage["windows"].as_array().expect("windows array");
+        assert_eq!(windows.len(), 1, "weekly-only must keep only 7d window");
+        assert_eq!(windows[0]["id"], json!("7d"));
+        assert_eq!(windows[0]["used_percent"], json!(19));
+        assert_eq!(windows[0]["window_minutes"], json!(10080));
+        assert_eq!(usage["limits"]["window_5h_minutes"], Value::Null);
+        assert_eq!(usage["limits"]["used_5h_percent"], Value::Null);
+        assert_eq!(usage["limits"]["reset_5h_at"], Value::Null);
+        assert_eq!(usage["limits"]["window_7d_minutes"], json!(10080));
+        assert_eq!(usage["limits"]["used_7d_percent"], json!(19));
+
+        let listed = summarize_vm(&raw, now);
+        assert_eq!(listed["utilization_5h"], Value::Null);
+        assert_eq!(listed["utilization_7d"], json!(0.19));
+        assert_eq!(
+            listed["codex_usage"]["windows"].as_array().unwrap().len(),
+            1
+        );
     }
 
     #[tokio::test]
@@ -1630,6 +1794,10 @@ mod quota_tests {
                         updated_at: "2026-12-18T10:00:00.000Z".into(),
                         ..Default::default()
                     },
+                    &scheduler_proto::CodexGrant {
+                        account_key: format!("codex_vm:codex-{i}").into(),
+                        version: None,
+                    },
                 )
                 .await
                 .expect("upsert")
@@ -1667,5 +1835,79 @@ mod quota_tests {
             .batch_execute(&format!("DROP SCHEMA \"{schema}\" CASCADE"))
             .await
             .ok();
+    }
+}
+
+#[cfg(test)]
+mod openai_degradation_view_tests {
+    use super::*;
+    use vm2_monitors::openai_degraded::ScheduleContext;
+    use vm2_store::repos::plugins::{PluginRecord, PluginSlotStateRecord};
+
+    #[test]
+    fn codex_rows_get_schedule_views_and_claude_rows_get_none() {
+        let now = 1_800_000_000_000_i64;
+        let plugin = PluginRecord {
+            id: "openai-degraded".into(),
+            enabled: true,
+            config: json!({ "interval_sec": 300 }),
+            last_run_at: Some(vm2_slot::util::iso_from_ms(now - 60_000)),
+            ..Default::default()
+        };
+        let sched = ScheduleContext::from_record(Some(&plugin), now);
+        let records = vec![
+            json!({ "id": "vm-c-new", "platform": "openai", "status": "running", "codex": {} }),
+            json!({ "id": "vm-c-res", "platform": "openai", "status": "running", "codex": {} }),
+            json!({ "id": "vm-c-ok", "platform": "openai", "status": "running", "codex": {} }),
+            json!({ "id": "vm-a-1", "platform": "anthropic", "status": "running" }),
+        ];
+        let mut states = HashMap::new();
+        states.insert(
+            "vm-c-res".to_owned(),
+            PluginSlotStateRecord {
+                vm_id: "vm-c-res".into(),
+                status: "normal".into(),
+                consecutive_degraded: 0,
+                restricted: true,
+                ..Default::default()
+            },
+        );
+        states.insert(
+            "vm-c-ok".to_owned(),
+            PluginSlotStateRecord {
+                vm_id: "vm-c-ok".into(),
+                status: "normal".into(),
+                ..Default::default()
+            },
+        );
+        // A state row for a Claude slot must never surface on it.
+        states.insert(
+            "vm-a-1".to_owned(),
+            PluginSlotStateRecord {
+                vm_id: "vm-a-1".into(),
+                status: "degraded".into(),
+                ..Default::default()
+            },
+        );
+
+        let views = openai_degradation_views(&records, &states, &sched);
+        assert!(!views.contains_key("vm-a-1"));
+        assert_eq!(views.len(), 3);
+
+        let next = json!(vm2_slot::util::iso_from_ms(now + 240_000));
+        let new = &views["vm-c-new"];
+        assert_eq!(new["status"], "unknown");
+        assert_eq!(new["scheduled_eligible"], true);
+        assert_eq!(new["next_scheduled_probe_at"], next);
+
+        let res = &views["vm-c-res"];
+        assert_eq!(res["restricted"], true);
+        assert_eq!(res["image_key_available"], true);
+        assert_eq!(res["scheduled_eligible"], true);
+        assert_eq!(res["degraded_threshold"], 3);
+
+        let ok = &views["vm-c-ok"];
+        assert_eq!(ok["scheduled_eligible"], false);
+        assert_eq!(ok["next_scheduled_probe_at"], Value::Null);
     }
 }

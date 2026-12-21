@@ -87,6 +87,22 @@ pub fn quota_account(session_key: &str) -> Option<&str> {
     (!k.is_empty() && !k.starts_with("codex_vm:")).then_some(k)
 }
 
+/// A passive marker owns its windows. Only pre-marker rows (013) need
+/// the hashed dedicated column, never a replacement for a different marker.
+pub fn runtime_quota_account<'a>(extra: &'a Value, column: Option<&'a str>) -> Option<&'a str> {
+    match extra.get("codex_quota_account") {
+        Some(marker) => marker.as_str(),
+        None => column,
+    }
+}
+
+pub fn legacy_quota_owned(extra: &Value, column: Option<&str>, account: Option<&str>) -> bool {
+    extra.get("codex_grant_version").is_none()
+        && account.is_some_and(|key| {
+            key.starts_with("openai:") && runtime_quota_account(extra, column) == Some(key)
+        })
+}
+
 /// Below this a positive epoch number is seconds, at or above it milliseconds (1e12 ms is
 /// 2001-09-09; 1e12 s is the year 33658).
 const SECONDS_BELOW: f64 = 1e12;
@@ -247,45 +263,111 @@ impl SampleOrder {
     }
 }
 
+/// Where a node's quota field came from. A restart / promotion seed re-enters committed readings;
+/// at an equal sample time this decides whether it replaces the held value (#4680 review P1-3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum QuotaOrigin {
+    /// An official probe or control-plane copy (what a cold start would pick on a tie is the
+    /// committed reading, so a seed replaces it).
+    #[default]
+    Copy,
+    /// A passive frame this node took itself (`gen`, the node's frame counter), not yet known to
+    /// be committed.
+    Local(u64),
+    /// The committed runtime row at revision `rev` (or a local frame acknowledged as committed
+    /// in it).
+    Row(u64),
+    /// vm.json while the runtime row is known to be absent.
+    Disk,
+    /// vm.json because the runtime rows could not be read: it is not known to be the committed
+    /// reading, so it only fills a gap or replaces a strictly older value.
+    DiskFallback,
+}
+
+impl QuotaOrigin {
+    /// Whether a seed of this origin replaces a held value of origin `held` sampled at the same
+    /// time. Never an unacknowledged local frame; a row only by a revision at least as new; the
+    /// disk never a row value.
+    pub fn seed_wins_tie(self, held: Self) -> bool {
+        match (self, held) {
+            (_, Self::Local(_)) | (Self::DiskFallback | Self::Copy | Self::Local(_), _) => false,
+            (Self::Row(new), Self::Row(old)) => new >= old,
+            (Self::Row(_), _) => true,
+            (Self::Disk, Self::Row(_)) => false,
+            (Self::Disk, _) => true,
+        }
+    }
+}
+
 /// High-water mark of a skewed producer. Replaying any earlier future stamp cannot
 /// move the comparison clock forward, even if another future stamp intervened.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct FutureClamp {
     raw: u64,
     clamped: u64,
+    // Remember only actual skewed stamps still above the effective sample time. A normal
+    // observation between two producer stamps must still advance the reading.
+    #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    earlier: std::collections::BTreeSet<u64>,
 }
 
 impl FutureClamp {
     pub fn from_record(value: &Value) -> Option<Self> {
         let raw = value.get("raw")?.as_u64()?;
         let clamped = value.get("clamped")?.as_u64()?;
-        (raw > clamped && clamped > 0).then_some(Self { raw, clamped })
+        let earlier = value
+            .get("earlier")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_u64)
+            .filter(|at| *at > clamped && *at < raw)
+            .collect();
+        (raw > clamped && clamped > 0).then_some(Self {
+            raw,
+            clamped,
+            earlier,
+        })
     }
 
     /// A promotion can race live traffic. Restore the highest producer stamp and keep
     /// its first observation time even if another writer observed it later.
     pub fn restore(memo: &mut Option<Self>, stored: Option<Self>) {
-        if let Some(next) = stored
-            && memo.is_none_or(|old| {
-                next.raw > old.raw || (next.raw == old.raw && next.clamped < old.clamped)
-            })
-        {
-            *memo = Some(next);
+        let Some(mut next) = stored else { return };
+        if let Some(old) = memo {
+            if old.raw > next.raw || (old.raw == next.raw && old.clamped < next.clamped) {
+                std::mem::swap(old, &mut next);
+            }
+            next.earlier.insert(old.raw);
+            next.earlier.append(&mut old.earlier);
+            next.earlier
+                .retain(|at| *at > next.clamped && *at < next.raw);
         }
+        *memo = Some(next);
     }
 
     /// The incoming time `at` as stored and compared at `now_ms`, remembering a clamp.
     pub fn apply(memo: &mut Option<FutureClamp>, at: u64, now_ms: u64) -> u64 {
         match memo {
-            Some(m) if m.raw == at || (at > now_ms && at < m.raw) => {
+            Some(m) if m.raw == at || m.earlier.contains(&at) || (at > now_ms && at < m.raw) => {
                 m.clamped = clamp_sample_time(m.clamped, now_ms);
+                if at < m.raw && at > m.clamped {
+                    m.earlier.insert(at);
+                }
                 m.clamped
             }
             _ if at <= now_ms => at,
             _ => {
+                let mut earlier = std::collections::BTreeSet::new();
+                if let Some(old) = memo.take().filter(|old| old.raw > now_ms) {
+                    earlier = old.earlier;
+                    earlier.retain(|stamp| *stamp > now_ms);
+                    earlier.insert(old.raw);
+                }
                 *memo = Some(FutureClamp {
                     raw: at,
                     clamped: now_ms,
+                    earlier,
                 });
                 now_ms
             }
@@ -314,7 +396,7 @@ impl<T> Default for QuotaFields<T> {
     fn default() -> Self {
         Self {
             account: None,
-            future: [None; 5],
+            future: Default::default(),
             fields: Default::default(),
         }
     }
@@ -346,7 +428,7 @@ pub fn merge_fields<T>(
     let switched = matches!((&out.account, &incoming.account), (Some(a), Some(b)) if a != b);
     if switched {
         out.fields = Default::default();
-        out.future = [None; 5];
+        out.future = Default::default();
     }
     if incoming.account.is_some() {
         out.account = incoming.account;
@@ -383,17 +465,27 @@ pub fn newest_fields<T: Clone>(
     account: Option<&str>,
     now_ms: u64,
 ) -> QuotaFields<T> {
+    newest_fields_sourced(sources, account, now_ms).0
+}
+
+/// [`newest_fields`], also naming per field the index in `sources` it was picked from.
+pub fn newest_fields_sourced<T: Clone>(
+    sources: &[&QuotaFields<T>],
+    account: Option<&str>,
+    now_ms: u64,
+) -> (QuotaFields<T>, [Option<usize>; 5]) {
     let mut out = QuotaFields {
         account: account.map(str::to_owned),
         ..Default::default()
     };
-    for src in sources {
+    let mut from = [None; 5];
+    for (index, src) in sources.iter().enumerate() {
         if let (Some(want), Some(have)) = (account, src.account.as_deref())
             && want != have
         {
             continue;
         }
-        for (memo, stored) in out.future.iter_mut().zip(src.future) {
+        for (memo, stored) in out.future.iter_mut().zip(src.future.iter().cloned()) {
             FutureClamp::restore(memo, stored);
         }
         for f in QuotaField::ALL {
@@ -403,10 +495,11 @@ pub fn newest_fields<T: Clone>(
                 SampleOrder::PassiveFrame.accepts(rank, Some(best.at.unwrap_or(0)), now_ms)
             }) {
                 out.set(f, Some(cand.clone()));
+                from[f as usize] = Some(index);
             }
         }
     }
-    out
+    (out, from)
 }
 
 #[cfg(test)]
@@ -433,7 +526,7 @@ mod tests {
         QuotaFields {
             account: account.map(str::to_owned),
             fields: [w5, w7, credits, None, None],
-            future: [None; 5],
+            future: Default::default(),
         }
     }
 

@@ -2,11 +2,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { GeminiEnvironment } from '@/features/import/gemini-environments'
 import {
   buildProxyMap,
+  geminiCapacity,
   geminiQuotaWindows,
   geminiSlot,
   geminiSlotExpiryEpoch,
   hasGeminiPendingExpiry,
 } from './gemini-slot'
+import { geminiSampleTime, geminiSharedWindows } from './vm-stats-model'
 
 const now = '2026-11-29T12:00:00Z'
 const future = '2026-11-30T12:00:00Z'
@@ -54,6 +56,45 @@ function environment(): GeminiEnvironment {
 describe('Gemini quota window freshness', () => {
   beforeEach(() => vi.useFakeTimers({ now: new Date(now) }))
   afterEach(() => vi.useRealTimers())
+
+  it('uses quota timestamps and keeps model-only, stale and missing shared periods distinct', () => {
+    const env = environment()
+    const account = env.account!
+    account.usage_probed_at = past
+    account.data_at = future
+    expect(geminiSampleTime(env)).toBe(Date.parse(past))
+    account.usage_probed_at = null
+    expect(geminiSampleTime(env)).toBe(Date.parse(now))
+    account.quotas = [
+      { model: env.models[0], remaining_fraction: 0.6, reset_at: future },
+    ]
+    const read = (stale = false) => geminiSharedWindows(env, Date.now(), stale)
+    expect(read().map(({ pct, reset }) => [pct, reset])).toEqual([
+      [null, null],
+      [null, null],
+    ])
+    account.quota_groups = [
+      {
+        name: 'Gemini',
+        windows: [
+          {
+            id: 'gemini-5h',
+            period: '5h',
+            remaining_fraction: 0.75,
+            reset_at: future,
+          },
+        ],
+      },
+    ]
+    expect(read()).toMatchObject([
+      { pct: 25, reset: future },
+      { pct: null, reset: null },
+    ])
+    expect(read(true)).toMatchObject([
+      { pct: null, reset: null, note: expect.stringContaining('待刷新') },
+      { pct: null, reset: null },
+    ])
+  })
 
   it.each([past, now])(
     'discards reset windows at or before now: %s',
@@ -544,6 +585,10 @@ describe('Gemini quota window freshness', () => {
     expect(oauthSlot.seats_used).toBe(1)
     expect(oauthSlot.seats_max).toBe(20)
     expect(oauthSlot.inflight).toBe(1)
+    expect(geminiCapacity(oauthSlot)).toBe('1 / 20')
+    delete oauthEnv.max_concurrency
+    delete oauthEnv.effective_max_concurrency
+    expect(geminiCapacity(geminiSlot(oauthEnv))).toBe('1 / —')
 
     const apiKeyEnv = environment()
     apiKeyEnv.auth_method = 'api_key'
@@ -660,5 +705,44 @@ describe('Gemini quota window freshness', () => {
     expect(
       geminiSlot(env, undefined, undefined, afterReset).utilization_5h
     ).toBeNull()
+  })
+
+  it('does not synthesize 5h/7d utilization from tab_* autocomplete quotas on Workspace Business plans', () => {
+    const env = environment()
+    env.account!.plan = 'Gemini Teams Premium'
+    env.account!.plan_id = 'ws-gemini-teams-premium-tier'
+    env.account!.quota_groups = []
+    env.account!.quotas = [
+      {
+        model: 'tab_flash_lite_preview',
+        remaining_fraction: 1,
+        reset_at: null,
+      },
+      {
+        model: 'tab_jump_flash_lite_preview',
+        remaining_fraction: 1,
+        reset_at: null,
+      },
+    ]
+    env.quota_status = {
+      state: 'unprobeable',
+      probe_supported: false,
+      model_count: 2,
+      exhausted_models: [],
+      unknown_count: 0,
+      reset_at: null,
+      checked_at: '2026-12-20T05:55:35Z',
+      snapshot_state: 'fresh',
+    }
+    const vm = geminiSlot(
+      env,
+      undefined,
+      undefined,
+      Date.parse('2026-12-20T06:00:00Z')
+    )
+    expect(vm.availability_state).toBe('available')
+    expect(vm.restricted).toBe(false)
+    expect(vm.utilization_5h).toBeNull()
+    expect(vm.utilization_7d).toBeNull()
   })
 })

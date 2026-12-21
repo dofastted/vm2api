@@ -21,7 +21,8 @@ mod redis_slot;
 mod state;
 mod turn_lease;
 pub use listeners::{
-    spawn_pg_notify_listener, spawn_redis_invalidation_subscriber, spawn_redis_reconnect_supervisor,
+    RedisUsageLogsEvent, spawn_pg_notify_listener, spawn_redis_invalidation_subscriber,
+    spawn_redis_reconnect_supervisor, spawn_redis_usage_logs_subscriber,
 };
 use redis_slot::{RedisSlot, distinct_state_url, redis_urls_equivalent};
 use state::{
@@ -29,6 +30,34 @@ use state::{
     PendingKeyInvalidationSet,
 };
 pub use turn_lease::TurnLeaseOp;
+
+/// One sequenced entry persisted in `{key_prefix}usage_logs:journal` for provable cross-instance
+/// continuity and gap detection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageLogsJournalEntry {
+    #[serde(default, rename = "gen")]
+    pub generation: Option<String>,
+    pub seq: u64,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub ts: i64,
+    #[serde(default)]
+    pub ids: Vec<String>,
+    #[serde(default)]
+    pub row_ids: Vec<String>,
+    #[serde(default)]
+    pub live_recent_only: bool,
+    #[serde(default)]
+    pub gap: bool,
+}
+
+/// Atomic `(publisher_gen, seq)` watermark snapshot read from Redis.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UsageLogsWatermark {
+    pub generation: Option<String>,
+    pub seq: u64,
+}
 
 pub const PG_NOTIFY_CHANNEL: &str = "vm2api_cache_invalidate";
 
@@ -395,6 +424,326 @@ impl GatewayCache {
 
     pub fn invalidation_channel(&self) -> String {
         format!("{}invalidation", self.key_prefix)
+    }
+
+    /// Cache-Redis Pub/Sub channel used to hint other processes when a batch of
+    /// `usage_logs` / `request_attempts` / `live:recent` IDs has been committed.
+    pub fn usage_logs_notify_channel(&self) -> String {
+        format!("{}usage_logs:committed", self.key_prefix)
+    }
+
+    /// Monotonic cross-instance sequence key proving continuity of usage-log notifications.
+    pub fn usage_logs_seq_key(&self) -> String {
+        format!("{}usage_logs:seq", self.key_prefix)
+    }
+
+    /// Publisher generation key rotated atomically whenever `usage_logs:seq` resets or regresses,
+    /// or when Redis is flushed/restarted, so subscribers never mistake a reset seq for continuity.
+    pub fn usage_logs_gen_key(&self) -> String {
+        format!("{}usage_logs:gen", self.key_prefix)
+    }
+
+    /// Bounded ZSET journal keyed by monotonic `seq` enabling exact gap detection & backfill.
+    pub fn usage_logs_journal_key(&self) -> String {
+        format!("{}usage_logs:journal", self.key_prefix)
+    }
+
+    /// Fail-open publish of a usage-logs committed/recent batch hint on the cache Redis.
+    pub async fn publish_usage_logs_hint(&self, payload: &str) -> bool {
+        let Some(mut conn) = self.redis_connection() else {
+            return false;
+        };
+        let channel = self.usage_logs_notify_channel();
+        let res: Option<i64> = self
+            .redis_op(async {
+                redis::cmd("PUBLISH")
+                    .arg(&channel)
+                    .arg(payload)
+                    .query_async(&mut conn)
+                    .await
+            })
+            .await;
+        res.is_some()
+    }
+
+    /// Atomically assign the next monotonic sequence (`INCR usage_logs:seq`) under a publisher
+    /// generation (`usage_logs:gen`), rotating the generation and clearing stale journal entries
+    /// whenever `seq` resets/regresses or Redis was flushed. Records the event in the bounded ZSET
+    /// journal (`usage_logs:journal`, max 4,096 entries, 120 s TTL) and publishes the sequenced
+    /// hint on `usage_logs:committed`.
+    ///
+    /// Returns `Some(seq)` on success, or `None` when Redis is unavailable or errors.
+    pub async fn publish_usage_logs_event(
+        &self,
+        ids: &[String],
+        row_ids: &[String],
+        ts_ms: i64,
+        live_recent_only: bool,
+        gap: bool,
+    ) -> Option<u64> {
+        const JOURNAL_MAX_ENTRIES: i64 = 4_096;
+        const JOURNAL_TTL_MS: i64 = 120_000;
+        const PUBLISH_USAGE_LOG_EVENT_LUA: &str = r#"
+local seq_existed = redis.call('EXISTS', KEYS[1])
+local gen = redis.call('GET', KEYS[3])
+local top = redis.call('ZREVRANGE', KEYS[2], 0, 0, 'WITHSCORES')
+local seq = redis.call('INCR', KEYS[1])
+local regressed = (#top >= 2) and (seq <= tonumber(top[2]))
+if (not gen) or (seq_existed == 0) or (seq == 1) or regressed then
+  local next_num = 1
+  if gen then
+    local sep = string.find(gen, ':', 1, true)
+    if sep then
+      local n = tonumber(string.sub(gen, 1, sep - 1))
+      if n then next_num = n + 1 end
+    end
+  end
+  gen = tostring(next_num) .. ':' .. ARGV[5]
+  redis.call('SET', KEYS[3], gen)
+  redis.call('DEL', KEYS[2])
+end
+local payload = '{"gen":"' .. gen .. '","seq":' .. seq .. ',' .. ARGV[2] .. '}'
+redis.call('ZADD', KEYS[2], seq, payload)
+local count = redis.call('ZCARD', KEYS[2])
+local cap = tonumber(ARGV[3])
+if count > cap then
+  redis.call('ZREMRANGEBYRANK', KEYS[2], 0, count - cap - 1)
+end
+local ttl = tonumber(ARGV[4])
+redis.call('PEXPIRE', KEYS[2], ttl)
+redis.call('PEXPIRE', KEYS[1], ttl * 10)
+redis.call('PEXPIRE', KEYS[3], ttl * 10)
+redis.call('PUBLISH', ARGV[1], payload)
+return seq
+"#;
+        let mut conn = self.redis_connection()?;
+        let seq_key = self.usage_logs_seq_key();
+        let journal_key = self.usage_logs_journal_key();
+        let gen_key = self.usage_logs_gen_key();
+        let channel = self.usage_logs_notify_channel();
+        let nonce = uuid::Uuid::new_v4().simple().to_string();
+        let tail_obj = serde_json::json!({
+            "source": self.instance_id(),
+            "ts": ts_ms,
+            "ids": ids,
+            "row_ids": row_ids,
+            "live_recent_only": live_recent_only,
+            "gap": gap,
+        })
+        .to_string();
+        let inner = tail_obj
+            .strip_prefix('{')
+            .and_then(|s| s.strip_suffix('}'))
+            .unwrap_or("");
+        let seq: i64 = self
+            .redis_op(async {
+                redis::cmd("EVAL")
+                    .arg(PUBLISH_USAGE_LOG_EVENT_LUA)
+                    .arg(3)
+                    .arg(&seq_key)
+                    .arg(&journal_key)
+                    .arg(&gen_key)
+                    .arg(&channel)
+                    .arg(inner)
+                    .arg(JOURNAL_MAX_ENTRIES)
+                    .arg(JOURNAL_TTL_MS)
+                    .arg(&nonce)
+                    .query_async(&mut conn)
+                    .await
+            })
+            .await?;
+        u64::try_from(seq).ok()
+    }
+
+    /// Atomically read the current global usage-logs `(publisher_gen, seq)` watermark via `MGET`
+    /// (`seq == 0` when unset, `None` on Redis error).
+    pub async fn read_usage_logs_watermark(&self) -> Option<UsageLogsWatermark> {
+        let mut conn = self.redis_connection()?;
+        let gen_key = self.usage_logs_gen_key();
+        let seq_key = self.usage_logs_seq_key();
+        let vals: Vec<Option<String>> = self
+            .redis_op(async {
+                redis::cmd("MGET")
+                    .arg(&gen_key)
+                    .arg(&seq_key)
+                    .query_async(&mut conn)
+                    .await
+            })
+            .await?;
+        let generation = vals
+            .first()
+            .and_then(|v| v.as_ref())
+            .filter(|s| !s.is_empty())
+            .cloned();
+        let seq = vals
+            .get(1)
+            .and_then(|v| v.as_ref())
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        Some(UsageLogsWatermark { generation, seq })
+    }
+
+    /// Read sequenced journal entries in `[min_seq, max_seq]` (inclusive, ordered by `seq ASC`).
+    /// Returns `None` on Redis failure so callers fail closed / reset epoch.
+    pub async fn read_usage_logs_journal_range(
+        &self,
+        min_seq: u64,
+        max_seq: u64,
+    ) -> Option<Vec<UsageLogsJournalEntry>> {
+        if min_seq > max_seq {
+            return Some(Vec::new());
+        }
+        let mut conn = self.redis_connection()?;
+        let journal_key = self.usage_logs_journal_key();
+        let raw_entries: Vec<String> = self
+            .redis_op(async {
+                redis::cmd("ZRANGEBYSCORE")
+                    .arg(&journal_key)
+                    .arg(min_seq as i64)
+                    .arg(max_seq as i64)
+                    .query_async(&mut conn)
+                    .await
+            })
+            .await?;
+        let mut out = Vec::with_capacity(raw_entries.len());
+        for raw in raw_entries {
+            if let Ok(entry) = serde_json::from_str::<UsageLogsJournalEntry>(&raw) {
+                out.push(entry);
+            }
+        }
+        out.sort_by_key(|e| e.seq);
+        Some(out)
+    }
+
+    /// Test helper: advance `usage_logs:seq` without writing journal entries to simulate an
+    /// evicted/unprovable cross-instance gap.
+    #[doc(hidden)]
+    pub async fn bump_usage_logs_seq_without_journal(&self, delta: i64) -> Option<u64> {
+        let mut conn = self.redis_connection()?;
+        let seq_key = self.usage_logs_seq_key();
+        let next: i64 = self
+            .redis_op(async {
+                redis::cmd("INCRBY")
+                    .arg(&seq_key)
+                    .arg(delta)
+                    .query_async(&mut conn)
+                    .await
+            })
+            .await?;
+        u64::try_from(next).ok()
+    }
+
+    /// Test helper: delete `usage_logs:seq` (and optionally `usage_logs:journal` / `usage_logs:gen`)
+    /// to simulate seq reset or Redis flush in integration tests.
+    #[doc(hidden)]
+    pub async fn delete_usage_logs_keys(&self, delete_all: bool) -> Option<i64> {
+        let mut conn = self.redis_connection()?;
+        let seq_key = self.usage_logs_seq_key();
+        let journal_key = self.usage_logs_journal_key();
+        let gen_key = self.usage_logs_gen_key();
+        self.redis_op(async {
+            let mut cmd = redis::cmd("DEL");
+            cmd.arg(&seq_key);
+            if delete_all {
+                cmd.arg(&journal_key).arg(&gen_key);
+            }
+            cmd.query_async(&mut conn).await
+        })
+        .await
+    }
+
+    /// Read the active `{prefix}live:recent` ZSET window (`min_score_ms..=+inf`, up to `limit`
+    /// items sorted stably by `(score ASC, member ASC)`) and batch-`MGET` their
+    /// `{prefix}live:recent:req:{id}` payloads.
+    ///
+    /// Returns `None` when cache Redis is unavailable or any Redis call fails so the caller can
+    /// distinguish an empty window from a Redis outage.
+    pub async fn read_live_recent_window(
+        &self,
+        min_score_ms: i64,
+        limit: usize,
+    ) -> Option<Vec<(String, i64, Option<String>)>> {
+        let mut conn = self.redis_connection()?;
+        let cap = limit.clamp(1, 5_000) as isize;
+        let zset_key = self.redis_key(crate::observability::LIVE_RECENT_ZSET_KEY);
+        let pairs: Vec<(String, f64)> = self
+            .redis_op(async {
+                redis::cmd("ZRANGEBYSCORE")
+                    .arg(&zset_key)
+                    .arg(min_score_ms)
+                    .arg("+inf")
+                    .arg("WITHSCORES")
+                    .arg("LIMIT")
+                    .arg(0isize)
+                    .arg(cap)
+                    .query_async(&mut conn)
+                    .await
+            })
+            .await?;
+        if pairs.is_empty() {
+            return Some(Vec::new());
+        }
+        let mut payloads: Vec<Option<String>> = Vec::with_capacity(pairs.len());
+        for chunk in pairs.chunks(128) {
+            let keys: Vec<String> = chunk
+                .iter()
+                .map(|(id, _)| {
+                    self.redis_key(&format!(
+                        "{}{}",
+                        crate::observability::LIVE_RECENT_REQ_PREFIX,
+                        id
+                    ))
+                })
+                .collect();
+            let batch: Vec<Option<String>> = self
+                .redis_op(async { redis::cmd("MGET").arg(&keys).query_async(&mut conn).await })
+                .await?;
+            if batch.len() == chunk.len() {
+                payloads.extend(batch);
+            } else {
+                payloads.extend(std::iter::repeat_n(None, chunk.len()));
+            }
+        }
+        Some(
+            pairs
+                .into_iter()
+                .zip(payloads)
+                .map(|((id, score), payload)| (id, score as i64, payload))
+                .collect(),
+        )
+    }
+
+    /// Batch-`MGET` `{prefix}live:recent:req:{id}` for specific request IDs.
+    pub async fn mget_live_recent_entries(
+        &self,
+        request_ids: &[String],
+    ) -> Option<std::collections::HashMap<String, String>> {
+        if request_ids.is_empty() {
+            return Some(std::collections::HashMap::new());
+        }
+        let mut conn = self.redis_connection()?;
+        let mut out = std::collections::HashMap::with_capacity(request_ids.len());
+        for chunk in request_ids.chunks(128) {
+            let keys: Vec<String> = chunk
+                .iter()
+                .map(|id| {
+                    self.redis_key(&format!(
+                        "{}{}",
+                        crate::observability::LIVE_RECENT_REQ_PREFIX,
+                        id
+                    ))
+                })
+                .collect();
+            let batch: Vec<Option<String>> = self
+                .redis_op(async { redis::cmd("MGET").arg(&keys).query_async(&mut conn).await })
+                .await?;
+            for (id, payload) in chunk.iter().zip(batch) {
+                if let Some(p) = payload.filter(|s| !s.is_empty()) {
+                    out.insert(id.clone(), p);
+                }
+            }
+        }
+        Some(out)
     }
 
     pub fn command_timeout(&self) -> Duration {

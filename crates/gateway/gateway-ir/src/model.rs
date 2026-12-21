@@ -492,9 +492,10 @@ pub enum SealedBlob {
         encrypted_content: String,
         summary: Vec<String>,
     },
-    /// Stream-only reservation for a Responses video callback. The final item is
-    /// carried as `Opaque(OpenAiResponses)`, just like its subsequent replay.
-    ResponsesVideoItemAdded {
+    /// Stream-only reservation for a Responses callback item (video or tool search). The final
+    /// item is carried as `Opaque(OpenAiResponses)`, just like its subsequent replay.
+    #[serde(alias = "responses_video_item_added")]
+    ResponsesCallbackItemAdded {
         item: Value,
     },
     Opaque {
@@ -507,7 +508,7 @@ impl SealedBlob {
     pub fn vendor_proto(&self) -> VendorProto {
         match self {
             Self::AnthropicRedactedThinking { .. } => VendorProto::Anthropic,
-            Self::ResponsesEncryptedContent { .. } | Self::ResponsesVideoItemAdded { .. } => {
+            Self::ResponsesEncryptedContent { .. } | Self::ResponsesCallbackItemAdded { .. } => {
                 VendorProto::OpenAiResponses
             }
             Self::Opaque { proto, .. } => *proto,

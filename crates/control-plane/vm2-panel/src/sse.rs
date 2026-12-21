@@ -100,6 +100,7 @@ impl PanelStreams {
 pub fn is_panel_stream_request(path: &str, accept: &str) -> bool {
     path == "/api/panel/pool/stream"
         || path == "/api/panel/scheduler/events"
+        || path == "/api/panel/usage-logs/stream"
         || (path.starts_with("/api/panel/") && accept.contains("text/event-stream"))
 }
 
@@ -154,13 +155,36 @@ impl SseFrame {
 }
 
 /// Options for [`sse_response`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SseOptions {
     /// Written first (`: connected` for scheduler events; none for pool/stream).
     pub preamble: Option<String>,
     /// Heartbeat period and comment text (`ping` every 15 s for pool/stream, `keep-alive` for events).
     pub heartbeat: Duration,
     pub heartbeat_comment: String,
+    /// Optional per-frame send deadline for slow consumers; when exceeded, the stream emits
+    /// `timeout_frame` (best-effort non-blocking) and closes so the connection cannot stall.
+    pub send_timeout: Option<Duration>,
+    /// Optional frame attempted (non-blocking) when `send_timeout` expires before closing.
+    pub timeout_frame: Option<SseFrame>,
+    /// Optional callback invoked when a slow consumer exceeds `send_timeout`.
+    pub on_send_timeout: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Optional revocation/abort signal (`true` = terminate immediately, interrupting in-flight
+    /// slow sends and discarding any buffered frames not yet flushed to the client).
+    pub abort_rx: Option<watch::Receiver<bool>>,
+}
+
+impl std::fmt::Debug for SseOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SseOptions")
+            .field("preamble", &self.preamble)
+            .field("heartbeat", &self.heartbeat)
+            .field("heartbeat_comment", &self.heartbeat_comment)
+            .field("send_timeout", &self.send_timeout)
+            .field("timeout_frame", &self.timeout_frame)
+            .field("has_abort_rx", &self.abort_rx.is_some())
+            .finish()
+    }
 }
 
 impl Default for SseOptions {
@@ -169,6 +193,63 @@ impl Default for SseOptions {
             preamble: None,
             heartbeat: Duration::from_secs(15),
             heartbeat_comment: "ping".to_owned(),
+            send_timeout: None,
+            timeout_frame: None,
+            on_send_timeout: None,
+            abort_rx: None,
+        }
+    }
+}
+
+async fn wait_aborted(abort_rx: &mut Option<watch::Receiver<bool>>) {
+    match abort_rx {
+        None => std::future::pending::<()>().await,
+        Some(rx) => loop {
+            if *rx.borrow_and_update() {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                return;
+            }
+        },
+    }
+}
+
+async fn send_sse_bytes(
+    tx: &tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
+    ticket: &mut StreamTicket,
+    abort_rx: &mut Option<watch::Receiver<bool>>,
+    bytes: Bytes,
+    opts: &SseOptions,
+) -> bool {
+    if abort_rx.as_ref().is_some_and(|r| *r.borrow()) {
+        return false;
+    }
+    match opts.send_timeout {
+        None => {
+            tokio::select! {
+                biased;
+                _ = wait_aborted(abort_rx) => false,
+                _ = ticket.closed() => false,
+                res = tx.send(Ok(bytes)) => res.is_ok(),
+            }
+        }
+        Some(deadline) => {
+            tokio::select! {
+                biased;
+                _ = wait_aborted(abort_rx) => false,
+                _ = ticket.closed() => false,
+                res = tx.send(Ok(bytes)) => res.is_ok(),
+                _ = tokio::time::sleep(deadline) => {
+                    if let Some(cb) = &opts.on_send_timeout {
+                        cb();
+                    }
+                    if let Some(frame) = &opts.timeout_frame {
+                        let _ = tx.try_send(Ok(frame.to_bytes()));
+                    }
+                    false
+                }
+            }
         }
     }
 }
@@ -177,19 +258,26 @@ impl Default for SseOptions {
 pub fn sse_response<S>(
     mut ticket: StreamTicket,
     frames: S,
-    opts: SseOptions,
+    mut opts: SseOptions,
 ) -> axum::response::Response
 where
     S: Stream<Item = SseFrame> + Send + 'static,
 {
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(64);
+    let mut abort_rx = opts.abort_rx.take();
+    let body_abort_rx = abort_rx.clone();
     tokio::spawn(async move {
         if let Some(pre) = &opts.preamble {
-            if tx
-                .send(Ok(SseFrame::Comment(pre.clone()).to_bytes()))
-                .await
-                .is_err()
+            if !send_sse_bytes(
+                &tx,
+                &mut ticket,
+                &mut abort_rx,
+                SseFrame::Comment(pre.clone()).to_bytes(),
+                &opts,
+            )
+            .await
             {
+                drop(ticket);
                 return;
             }
         }
@@ -198,16 +286,24 @@ where
             tokio::time::interval_at(tokio::time::Instant::now() + opts.heartbeat, opts.heartbeat);
         loop {
             tokio::select! {
+                biased;
+                _ = wait_aborted(&mut abort_rx) => break,
                 _ = ticket.closed() => break,
                 _ = tx.closed() => break,
                 _ = beat.tick() => {
-                    if tx.send(Ok(SseFrame::Comment(opts.heartbeat_comment.clone()).to_bytes())).await.is_err() {
+                    if !send_sse_bytes(
+                        &tx,
+                        &mut ticket,
+                        &mut abort_rx,
+                        SseFrame::Comment(opts.heartbeat_comment.clone()).to_bytes(),
+                        &opts,
+                    ).await {
                         break;
                     }
                 }
                 next = frames.next() => match next {
                     Some(frame) => {
-                        if tx.send(Ok(frame.to_bytes())).await.is_err() {
+                        if !send_sse_bytes(&tx, &mut ticket, &mut abort_rx, frame.to_bytes(), &opts).await {
                             break;
                         }
                     }
@@ -217,7 +313,10 @@ where
         }
         drop(ticket);
     });
-    sse_headers(axum::body::Body::from_stream(tokio_stream_from(rx)))
+    sse_headers(axum::body::Body::from_stream(tokio_stream_from_abortable(
+        rx,
+        body_abort_rx,
+    )))
 }
 
 /// A stream whose chunks are already SSE-encoded (the pool hub writes its own frames and pings);
@@ -295,6 +394,18 @@ fn tokio_stream_from<T: Send + 'static>(
     mut rx: tokio::sync::mpsc::Receiver<T>,
 ) -> impl Stream<Item = T> + Send + 'static {
     futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx))
+}
+
+fn tokio_stream_from_abortable<T: Send + 'static>(
+    mut rx: tokio::sync::mpsc::Receiver<T>,
+    abort_rx: Option<watch::Receiver<bool>>,
+) -> impl Stream<Item = T> + Send + 'static {
+    futures_util::stream::poll_fn(move |cx| {
+        if abort_rx.as_ref().is_some_and(|r| *r.borrow()) {
+            return std::task::Poll::Ready(None);
+        }
+        rx.poll_recv(cx)
+    })
 }
 
 // ------------------------------------------------------------------------------------ hub

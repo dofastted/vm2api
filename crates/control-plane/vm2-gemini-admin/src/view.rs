@@ -308,6 +308,20 @@ pub fn account_view(account: Option<&Value>) -> Option<Value> {
         "quota_groups",
         Value::Array(quota_groups(a.get("quota_groups"))),
     );
+    let usage_groups = items(a.get("usage_groups"), 12, |g| {
+        let name = text(g.get("name"), 128)?;
+        let mut o = Map::new();
+        put(&mut o, "name", name);
+        if let Some(desc) = text(g.get("description"), 512) {
+            put(&mut o, "description", desc);
+        }
+        let buckets = items(g.get("buckets"), 8, |b| quota_window(b, true));
+        put(&mut o, "buckets", Value::Array(buckets));
+        Some(Value::Object(o))
+    });
+    if !usage_groups.is_empty() {
+        put(&mut m, "usage_groups", Value::Array(usage_groups));
+    }
     if let Some(s) = a
         .get("usage_source")
         .and_then(Value::as_str)

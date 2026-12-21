@@ -85,7 +85,7 @@ const LOAD_API_KEY_PG_BY_HASH_SQL: &str = r#"SELECT
     k.last_used_at,
     COALESCE(to_jsonb(k) ->> 'device_id_trust', 'trusted'),
     CASE WHEN to_jsonb(k) ? 'key_mode' THEN to_jsonb(k) ->> 'key_mode' ELSE 'standard' END,
-    to_jsonb(k) ->> 'image_billing'
+    to_jsonb(k) ->> 'image_billing', k.xmin::text
  FROM api_keys k
  LEFT JOIN users u ON u.id = k.user_id AND u.deleted_at IS NULL
  LEFT JOIN groups g ON g.id = COALESCE(k.group_id, 1) AND g.deleted_at IS NULL
@@ -137,7 +137,7 @@ const LOAD_API_KEY_PG_BY_ID_SQL: &str = r#"SELECT
     k.last_used_at,
     COALESCE(to_jsonb(k) ->> 'device_id_trust', 'trusted'),
     CASE WHEN to_jsonb(k) ? 'key_mode' THEN to_jsonb(k) ->> 'key_mode' ELSE 'standard' END,
-    to_jsonb(k) ->> 'image_billing'
+    to_jsonb(k) ->> 'image_billing', k.xmin::text
  FROM api_keys k
  LEFT JOIN users u ON u.id = k.user_id AND u.deleted_at IS NULL
  LEFT JOIN groups g ON g.id = COALESCE(k.group_id, 1) AND g.deleted_at IS NULL
@@ -291,13 +291,29 @@ pub(super) async fn load_api_key_pg_with_client(
 
     let mut allowed_pool_ids: Vec<PoolId> = Vec::new();
     let mut default_binding_pool_id: Option<String> = None;
-    if let Ok(pool_stmt) = client.prepare_cached(LOAD_API_KEY_POOLS_PG_SQL).await {
-        if let Ok(pool_rows) = client.query(&pool_stmt, &[&id]).await {
+    // A concurrent key+bindings commit must never combine two policy generations.
+    let bindings = async {
+        if key_mode == KeyMode::ImageOnly {
+            let version: String = row.get(45);
+            let sql = "SELECT b.pool_id, b.is_default::integer FROM api_key_pool_bindings b JOIN api_keys k ON k.id=b.api_key_id WHERE k.id=$1 AND k.xmin::text=$2 ORDER BY b.pool_id";
+            let stmt = client.prepare_cached(sql).await?;
+            return client.query(&stmt, &[&id, &version]).await;
+        }
+        let stmt = client.prepare_cached(LOAD_API_KEY_POOLS_PG_SQL).await?;
+        client.query(&stmt, &[&id]).await
+    }.await;
+    match bindings {
+        Err(_) if key_mode == KeyMode::ImageOnly => return Err(invalid_policy()),
+        Err(_) => {} // legacy schemas can predate the bindings table
+        Ok(pool_rows) => {
             for pr in pool_rows {
-                let pid: String = pr.get(0);
-                let is_def: i32 = pr.get(1);
+                let pid: String = pr.try_get(0).map_err(|_| invalid_policy())?;
+                let is_def: i32 = pr.try_get(1).map_err(|_| invalid_policy())?;
                 if key_mode == KeyMode::ImageOnly
-                    && (pid.trim().is_empty() || (is_def != 0 && default_binding_pool_id.is_some()))
+                    && (pid.trim().is_empty()
+                        || pid.starts_with("__virtual_")
+                        || !matches!(is_def, 0 | 1)
+                        || (is_def != 0 && default_binding_pool_id.is_some()))
                 {
                     return Err(invalid_policy());
                 }
@@ -315,15 +331,16 @@ pub(super) async fn load_api_key_pg_with_client(
     {
         return Err(invalid_policy());
     }
-    let effective_vm_pool_id = if group_type.trim().eq_ignore_ascii_case("gemini") {
-        None
-    } else {
-        vm_pool_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-    };
+    let effective_vm_pool_id =
+        if key_mode == KeyMode::ImageOnly || group_type.trim().eq_ignore_ascii_case("gemini") {
+            None
+        } else {
+            vm_pool_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
     if allowed_pool_ids.is_empty() {
         if let Some(pid) = &effective_vm_pool_id {
             allowed_pool_ids.push(CompactString::from(pid.as_str()));
@@ -467,7 +484,7 @@ pub(super) async fn load_api_key_pg_with_client(
 // 1:1 parity with `src/lib/admin/api-keys.mjs` `_applyUsageBatchToPg`, hardened with per-op
 // idempotent ledger deduplication (`billing_applied_ops`) so duplicate Redis fallback/lease replay
 // never double-charges PostgreSQL.
-const APPLY_BILLING_OPS_PG_SQL: &str = r#"
+pub(super) const APPLY_BILLING_OPS_PG_SQL: &str = r#"
   WITH incoming AS (
     SELECT * FROM UNNEST(
       $2::text[],
@@ -494,6 +511,7 @@ const APPLY_BILLING_OPS_PG_SQL: &str = r#"
   agg AS (
     SELECT
       i.key_id AS id,
+      bool_and(i.op_id LIKE 'img:%') AS image_only,
       SUM(i.requests)::bigint AS requests,
       SUM(i.quota_requests_used)::bigint AS quota_requests_used,
       SUM(i.tokens_in)::bigint AS tokens_in,
@@ -515,11 +533,13 @@ const APPLY_BILLING_OPS_PG_SQL: &str = r#"
     tokens_out = COALESCE(k.tokens_out, 0) + v.tokens_out,
     cache_read_tokens = COALESCE(k.cache_read_tokens, 0) + v.cache_read_tokens,
     cache_creation_tokens = COALESCE(k.cache_creation_tokens, 0) + v.cache_creation_tokens,
-    quota_used = COALESCE(k.quota_used, 0) + v.cost,
+    quota_used = CASE WHEN v.image_only THEN round(COALESCE(k.quota_used, 0)::numeric + v.cost::numeric, 8)::float8
+                      ELSE COALESCE(k.quota_used, 0) + v.cost END,
     usage_5h = CASE
       WHEN k.window_5h_start IS NULL OR k.window_5h_start = ''
         OR (EXTRACT(EPOCH FROM (($1::text)::timestamptz - NULLIF(k.window_5h_start, '')::timestamptz)) * 1000) >= 18000000
       THEN v.cost
+      WHEN v.image_only THEN round(COALESCE(k.usage_5h, 0)::numeric + v.cost::numeric, 8)::float8
       ELSE COALESCE(k.usage_5h, 0) + v.cost
     END,
     window_5h_start = CASE
@@ -532,6 +552,7 @@ const APPLY_BILLING_OPS_PG_SQL: &str = r#"
       WHEN k.window_1d_start IS NULL OR k.window_1d_start = ''
         OR (EXTRACT(EPOCH FROM (($1::text)::timestamptz - NULLIF(k.window_1d_start, '')::timestamptz)) * 1000) >= 86400000
       THEN v.cost
+      WHEN v.image_only THEN round(COALESCE(k.usage_1d, 0)::numeric + v.cost::numeric, 8)::float8
       ELSE COALESCE(k.usage_1d, 0) + v.cost
     END,
     window_1d_start = CASE
@@ -544,6 +565,7 @@ const APPLY_BILLING_OPS_PG_SQL: &str = r#"
       WHEN k.window_7d_start IS NULL OR k.window_7d_start = ''
         OR (EXTRACT(EPOCH FROM (($1::text)::timestamptz - NULLIF(k.window_7d_start, '')::timestamptz)) * 1000) >= 604800000
       THEN v.cost
+      WHEN v.image_only THEN round(COALESCE(k.usage_7d, 0)::numeric + v.cost::numeric, 8)::float8
       ELSE COALESCE(k.usage_7d, 0) + v.cost
     END,
     window_7d_start = CASE
@@ -554,7 +576,9 @@ const APPLY_BILLING_OPS_PG_SQL: &str = r#"
     END,
     status = CASE
       WHEN k.status = 'active' AND (
-        (COALESCE(k.quota, 0) > 0 AND (COALESCE(k.quota_used, 0) + v.cost) >= k.quota)
+        (COALESCE(k.quota, 0) > 0 AND CASE WHEN v.image_only
+            THEN round(COALESCE(k.quota_used, 0)::numeric + v.cost::numeric, 8) >= round(k.quota::numeric, 8)
+            ELSE (COALESCE(k.quota_used, 0) + v.cost) >= k.quota END)
         OR (COALESCE(k.quota_requests, 0) > 0 AND (COALESCE(k.quota_requests_used, 0) + v.quota_requests_used) >= k.quota_requests)
       )
       THEN 'quota_exhausted'
@@ -628,6 +652,50 @@ pub(super) async fn commit_billing_ops_pg(
         .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
     ensure_billing_ops_table_pg(&client, table_ready).await?;
 
+    // A release racing settlement must have one winner. Consume only the exact
+    // (op, key) pairs still held, in the same transaction as the op ledger,
+    // usage counters and money. A replay after release cannot debit the key.
+    let mut reserved_ops = Vec::new();
+    let mut reserved_keys = Vec::new();
+    for (op, delta) in &deduped {
+        if op.starts_with("req:") {
+            if delta.requests != 1 || delta.quota_requests_used != 1 {
+                return Err(StoreError::Database("invalid request hold delta".into()));
+            }
+            reserved_ops.push(op.clone());
+            reserved_keys.push(delta.key_id.clone());
+        }
+    }
+    let mut transaction = if strong_commit || !reserved_ops.is_empty() {
+        let tx = client
+            .transaction()
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        tx.batch_execute("SET LOCAL synchronous_commit = on")
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        Some(tx)
+    } else {
+        None
+    };
+    if !reserved_ops.is_empty()
+        && let Some(tx) = &transaction
+    {
+        let consumed = tx
+            .query(
+                "DELETE FROM request_quota_holds h
+                 USING unnest($1::text[], $2::text[]) AS o(op_id,key_id)
+                 WHERE h.op_id=o.op_id AND h.api_key_id=o.key_id RETURNING h.op_id",
+                &[&reserved_ops, &reserved_keys],
+            )
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?
+            .into_iter()
+            .map(|row| row.get::<_, String>(0))
+            .collect::<std::collections::HashSet<_>>();
+        deduped.retain(|op, _| !op.starts_with("req:") || consumed.contains(op));
+    }
+
     let n = deduped.len();
     let mut op_ids = Vec::with_capacity(n);
     let mut ids = Vec::with_capacity(n);
@@ -657,14 +725,7 @@ pub(super) async fn commit_billing_ops_pg(
         );
     }
 
-    let rows = if strong_commit {
-        let tx = client
-            .transaction()
-            .await
-            .map_err(|e| StoreError::Database(e.to_string()))?;
-        tx.batch_execute("SET LOCAL synchronous_commit = on")
-            .await
-            .map_err(|e| StoreError::Database(e.to_string()))?;
+    let rows = if let Some(tx) = transaction.take() {
         let stmt = tx
             .prepare_cached(APPLY_BILLING_OPS_PG_SQL)
             .await
@@ -693,6 +754,7 @@ pub(super) async fn commit_billing_ops_pg(
             .map_err(|e| StoreError::Database(e.to_string()))?;
         rows
     } else {
+        drop(transaction);
         let stmt = client
             .prepare_cached(APPLY_BILLING_OPS_PG_SQL)
             .await

@@ -13,6 +13,11 @@ use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 pub struct SessionStick {
+    pub(crate) publisher: std::sync::Weak<parking_lot::Mutex<crate::lease::SessionPublication>>,
+    pub is_primary: bool,
+    pub raw_session_id: Option<CompactString>,
+    pub root_session_id: Option<CompactString>,
+    pub model_gate_hint: Option<NodeKey>,
     pub pinned_node: NodeKey,
     pub node_type: NodeType,
     pub node_id: CompactString,
@@ -29,6 +34,12 @@ pub struct SessionStick {
 }
 
 impl SessionStick {
+    // Commit and release can share a clock tick. Only advance the ordering
+    // stamp, leaving idle start, expiry and the configured window on wall time.
+    pub(crate) fn advance_activity(&mut self, now: u64) {
+        self.last_seen_ms = now.max(self.last_seen_ms.saturating_add(1));
+    }
+
     pub fn to_dto(&self, key: &ScopedSessionKey) -> StickyBindingDto {
         StickyBindingDto {
             scope_kind: StickyScopeKind::Session,
@@ -45,22 +56,6 @@ impl SessionStick {
             expires_at_ms: self.expires_at_ms,
             hits: self.hits,
             generation: self.generation,
-        }
-    }
-
-    pub fn from_dto(dto: &StickyBindingDto) -> Self {
-        Self {
-            pinned_node: dto.node_key.clone(),
-            node_type: dto.node_type,
-            node_id: dto.node_id.clone(),
-            machine_id: dto.machine_id.clone(),
-            stood_in: dto.stood_in,
-            bound_at_ms: dto.bound_at_ms,
-            last_seen_ms: dto.last_seen_ms,
-            expires_at_ms: dto.expires_at_ms,
-            hits: dto.hits,
-            generation: dto.generation.max(1),
-            stand_in_node: None,
         }
     }
 }
@@ -119,17 +114,6 @@ pub fn get_live_session_stick(
     if let Some(entry) = sticks.get(key) {
         if now_ms <= entry.expires_at_ms {
             return Some(entry.clone());
-        }
-    }
-    // Backward-compatible fallback for pre-upgrade hydrated bindings persisted without `api_key_id`.
-    // Never matches another tenant's non-empty `api_key_id`.
-    if !key.api_key_id.is_empty() {
-        let legacy_unscoped =
-            ScopedSessionKey::new(&key.pool_id, key.model_family, &key.session_id);
-        if let Some(entry) = sticks.get(&legacy_unscoped) {
-            if now_ms <= entry.expires_at_ms {
-                return Some(entry.clone());
-            }
         }
     }
     None
