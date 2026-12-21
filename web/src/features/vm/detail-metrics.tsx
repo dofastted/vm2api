@@ -17,7 +17,7 @@ import {
 } from '@/features/vm/detail-events'
 import { QuotaRing, SevenDayRequestsCard } from '@/features/vm/detail-visuals'
 import { describeCodexCredits } from '@/features/vm/openai-credits'
-import { summaryWindows, type WindowReadout } from '@/features/vm/vm-windows'
+import { summaryWindows, type WindowReadout } from '@/features/vm/vm-rack-model'
 
 function windowSubLabel(
   w: WindowReadout | undefined,

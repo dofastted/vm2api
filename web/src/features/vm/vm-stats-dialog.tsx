@@ -59,6 +59,7 @@ import {
   ClaudeQuotaObservations,
   VmQuotaActions,
 } from '@/features/vm/usage-windows'
+import { codexWindowMode, vmWindows } from '@/features/vm/vm-rack-model'
 import {
   geminiSharedWindows,
   geminiSampleTime,
@@ -69,7 +70,6 @@ import {
   summarizeUsageStats,
   type StatsDayPoint,
 } from '@/features/vm/vm-stats-model'
-import { codexWindowMode, vmWindows } from '@/features/vm/vm-windows'
 import { VmDialog } from './vm-dialog'
 
 /** tokens 量级大，K / M / B 缩写比千分位好读。 */

@@ -104,7 +104,6 @@ import { clearVmRestriction } from './clear-restriction'
 import { VmDetailSkeleton } from './detail-skeleton'
 import { GeminiDeleteDialog } from './gemini-delete-dialog'
 import { GeminiMetrics, GeminiOverview } from './gemini-detail-summary'
-import { GeminiSeats } from './gemini-seats'
 import { geminiCapacity, geminiPayloadReady, geminiSlot } from './gemini-slot'
 import { vmSchedulableProps } from './schedulable-switch'
 import { reauthorizeGeminiWithRt, useGeminiWrites } from './use-gemini-writes'
@@ -117,6 +116,7 @@ import { VmDialogActions } from './vm-dialog-actions'
 import { VmOwnerAdminCard } from './vm-owner-admin-card'
 import { VmPackageDialog } from './vm-package-dialog'
 import { vmPermsFor } from './vm-perms'
+import { VmSeats } from './vm-rack-blade'
 import { geminiSnapshotStale } from './vm-stats-model'
 
 const GeminiTestPanel = lazy(() =>
@@ -992,7 +992,7 @@ function GeminiWorkspace({
             <p className='text-sm'>
               {scheduling} ·{' '}
               {vm.seats_max != null ? (
-                <GeminiSeats vm={vm} />
+                <VmSeats vm={{ ...vm, queue_depth: undefined }} />
               ) : (
                 `在途 ${geminiCapacity(vm)}`
               )}{' '}

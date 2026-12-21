@@ -10,7 +10,7 @@ import { isGeminiQuotaUnprobeable } from '@/lib/gemini-account-status'
 import { ESTIMATE_STATUS_ZH } from '@/lib/vm-usage'
 import type { GeminiEnvironment } from '@/features/import/gemini-environments'
 import { geminiQuotaWindows } from './gemini-slot'
-import type { WindowReadout } from './vm-windows'
+import type { WindowReadout } from './vm-rack-model'
 
 export function vmStatsDetailQueryOptions(id: string, isGemini = false) {
   return queryOptions({

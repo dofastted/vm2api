@@ -7,10 +7,12 @@ import { clearVmRestriction, restrictionTitle } from './clear-restriction'
 import { VmBatchBar } from './vm-batch-bar'
 import { batchActionPermissions } from './vm-batch-model'
 import { VmTable } from './vm-list-table'
+import { VmRack } from './vm-rack'
 
 vi.mock('./vm-actions-context', () => ({ useVmActions: () => ({}) }))
 vi.mock('@/lib/api', () => ({ api: vi.fn() }))
 vi.mock('./vm-action-menu', () => ({ VmActionMenu: () => null }))
+vi.mock('./vm-owner-line', () => ({ VmRentedMark: () => null }))
 vi.mock('./vm-perms', () => ({
   useVmPerms: () => ({ admin: true, power: true, credential: true }),
 }))
@@ -99,7 +101,6 @@ describe('VM batch UI components', () => {
     const adminHtml = wrap(
       <VmBatchBar
         visibleVms={sampleVms}
-        pageIds={['vm-02']}
         selectedVms={[sampleVms[0]]}
         hiddenSelectedCount={1}
         perms={batchActionPermissions('admin')}
@@ -110,9 +111,6 @@ describe('VM batch UI components', () => {
       />
     )
     expect(adminHtml).toContain('已选 1 台')
-    expect(adminHtml).toContain('其他页已选 1 台')
-    expect(adminHtml).toContain('全选本页 (1)')
-    expect(adminHtml).toContain('全选筛选结果 (2)')
     expect(adminHtml).toContain('含 1 台不在当前筛选')
     expect(adminHtml).toContain('勾选受限 (1)')
     expect(adminHtml).toContain('勾选异常 (1)')
@@ -127,7 +125,6 @@ describe('VM batch UI components', () => {
     const userHtml = wrap(
       <VmBatchBar
         visibleVms={sampleVms}
-        pageIds={['vm-01', 'vm-02']}
         selectedVms={[sampleVms[0]]}
         hiddenSelectedCount={0}
         perms={batchActionPermissions('user')}
@@ -143,7 +140,7 @@ describe('VM batch UI components', () => {
     expect(userHtml).not.toContain('删除 (')
   })
 
-  it('renders checkboxes in VmTable only when selection mode is active', () => {
+  it('renders checkboxes in VmTable and VmRack only when selection mode is active', () => {
     const defaultTable = wrap(<VmTable vms={sampleVms} />)
     expect(defaultTable).not.toContain('role="checkbox"')
 
@@ -153,9 +150,49 @@ describe('VM batch UI components', () => {
       onToggleMany: () => undefined,
     }
     const batchTable = wrap(<VmTable vms={sampleVms} selection={selection} />)
-    expect(batchTable).toContain('aria-label="全选本页槽位"')
+    expect(batchTable).toContain('aria-label="全选当前列表槽位"')
     expect(batchTable).toContain('aria-label="选择 Alpha"')
     expect(batchTable).toContain('aria-selected="true"')
+
+    const defaultRackL = wrap(<VmRack vms={sampleVms} filter='all' size='l' />)
+    expect(defaultRackL).not.toContain('role="checkbox"')
+
+    for (const size of ['l', 's'] as const) {
+      const batchRack = wrap(
+        <VmRack
+          vms={sampleVms}
+          filter='all'
+          size={size}
+          selection={selection}
+        />
+      )
+      expect(batchRack).toContain('role="checkbox"')
+      expect(batchRack).toContain('aria-label="选择 Alpha"')
+      expect(batchRack).toContain('取消本区')
+    }
+  })
+
+  it('treats account_missing and account_disabled unschedulable reasons as credential reauth', () => {
+    for (const reason of ['account_missing', 'account_disabled']) {
+      const html = wrap(
+        <VmRack
+          vms={[
+            {
+              id: `vm-${reason}`,
+              name: reason,
+              has_token: true,
+              schedulable: false,
+              schedule_state: 'unschedulable',
+              unschedulable_reason: reason,
+            },
+          ]}
+          filter='all'
+          size='l'
+        />
+      )
+      expect(html).toContain('重新授权')
+      expect(html).not.toContain('恢复服务')
+    }
   })
 
   it('maps kernel_faulted and restriction_text fallbacks in restrictionTitle', () => {

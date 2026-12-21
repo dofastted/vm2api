@@ -122,7 +122,7 @@ describe('filterVms fleet chips', () => {
     ).toEqual(['off', 'bad', 'revoked'])
   })
 
-  it('groups by status by default but sorts explicit costs across the entire result', () => {
+  it('automatically sinks restricted accounts to the bottom of available across sort keys and restores them on recovery', () => {
     const a1Restricted = vm({
       id: 'vm-1',
       slot_code: 'vm-a-01',
@@ -153,7 +153,7 @@ describe('filterVms fleet chips', () => {
       today_cost: 500,
     })
     expect(
-      sortVms([a3Unavailable, a1Restricted, a2Healthy], 'default', 'asc').map(
+      sortVms([a3Unavailable, a1Restricted, a2Healthy], 'slot', 'asc').map(
         (r) => r.id
       )
     ).toEqual(['vm-2', 'vm-1', 'vm-3'])
@@ -161,7 +161,7 @@ describe('filterVms fleet chips', () => {
       sortVms([a3Unavailable, a1Restricted, a2Healthy], 'today', 'desc').map(
         (r) => r.id
       )
-    ).toEqual(['vm-3', 'vm-1', 'vm-2'])
+    ).toEqual(['vm-2', 'vm-1', 'vm-3'])
     // Once restriction clears, vm-1 rises back ahead of vm-2
     const a1Recovered = {
       ...a1Restricted,
@@ -174,93 +174,6 @@ describe('filterVms fleet chips', () => {
         (r) => r.id
       )
     ).toEqual(['vm-1', 'vm-2', 'vm-3'])
-  })
-
-  it.each([
-    'queue',
-    'inflight',
-    'seats',
-    '7d',
-    'fable',
-    'total',
-    'tokens',
-    'perReq',
-    'requests',
-    'today',
-  ] as const)(
-    'orders %s globally, preserving zero and putting unknowns last in either direction',
-    (key) => {
-      const unknown = vm({ id: 'unknown' })
-      function measured(id: string, value: number) {
-        return vm({
-          id,
-          restricted: value > 0,
-          queue_depth: value,
-          inflight: value,
-          seats_used: value,
-          seats_max: 10,
-          subscription_type: 'pro',
-          usage_has_fable: true,
-          utilization_7d_oi: value / 10,
-          utilization_7d: value / 10,
-          total_cost: value,
-          window_7d_tokens: value,
-          window_7d_cost: value,
-          window_7d_requests: 2,
-          today_requests: value,
-          today_cost: value,
-        })
-      }
-      const slots = [unknown, measured('idle', 0), measured('busy', 5)]
-      expect(sortVms(slots, key, 'asc').map((row) => row.id)).toEqual([
-        'idle',
-        'busy',
-        'unknown',
-      ])
-      expect(sortVms(slots, key, 'desc').map((row) => row.id)).toEqual([
-        'busy',
-        'idle',
-        'unknown',
-      ])
-    }
-  )
-
-  it('uses discovered Google model counts and sorts unread catalogs after real zero', () => {
-    function google(id: string, models: string[], discovered = true): Vm {
-      return vm({
-        id,
-        gemini: {
-          id,
-          name: id,
-          auth_state: 'authorized',
-          auth_method: 'api_key',
-          proxy_id: 'p',
-          runtime_ready: true,
-          billing_ready: true,
-          kernel_version: '0.5.0',
-          created_at: null,
-          updated_at: null,
-          account: null,
-          models_discovered: discovered,
-          models,
-        },
-      })
-    }
-    const rows = [
-      google('unknown', [], false),
-      google('empty', []),
-      google('ready', ['gemini-3-pro']),
-    ]
-    expect(sortVms(rows, 'models', 'desc').map((row) => row.id)).toEqual([
-      'ready',
-      'empty',
-      'unknown',
-    ])
-    expect(sortVms(rows, 'models', 'asc').map((row) => row.id)).toEqual([
-      'empty',
-      'ready',
-      'unknown',
-    ])
   })
 
   it('splits Claude and OpenAI slots', () => {

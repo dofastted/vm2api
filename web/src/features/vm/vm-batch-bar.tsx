@@ -21,7 +21,6 @@ import {
 
 export function VmBatchBar({
   visibleVms,
-  pageIds,
   selectedVms,
   hiddenSelectedCount,
   perms,
@@ -33,7 +32,6 @@ export function VmBatchBar({
   className,
 }: {
   visibleVms: readonly Vm[]
-  pageIds: string[]
   selectedVms: readonly Vm[]
   hiddenSelectedCount: number
   perms: VmBatchPermissions
@@ -51,8 +49,6 @@ export function VmBatchBar({
   ).length
   const allVisibleSelected =
     visibleIds.length > 0 && visibleSelectedCount === visibleIds.length
-  const pageSelected = pageIds.filter((id) => selectedIdSet.has(id)).length
-  const otherPages = visibleSelectedCount - pageSelected
 
   const restrictedIds = quickSelectIds(visibleVms, 'restricted')
   const deadIds = quickSelectIds(visibleVms, 'dead')
@@ -80,11 +76,6 @@ export function VmBatchBar({
           <CheckSquare className='size-3.5 text-primary' aria-hidden='true' />
           已选 {selectedVms.length} 台
         </span>
-        {otherPages > 0 && (
-          <span className='text-xs text-muted-foreground'>
-            其他页已选 {otherPages} 台
-          </span>
-        )}
         {hiddenSelectedCount > 0 ? (
           <span className='text-[11px] text-muted-foreground tabular-nums'>
             （含 {hiddenSelectedCount} 台不在当前筛选）
@@ -99,25 +90,12 @@ export function VmBatchBar({
           size='sm'
           variant='ghost'
           className='h-7 px-2 text-xs'
-          disabled={!pageIds.length}
-          onClick={() => onSelectIds(pageIds, 'toggle-all')}
-        >
-          {pageIds.length && pageSelected === pageIds.length
-            ? '取消全选本页'
-            : '全选本页'}{' '}
-          ({pageIds.length})
-        </Button>
-        <Button
-          type='button'
-          size='sm'
-          variant='ghost'
-          className='h-7 px-2 text-xs'
           disabled={visibleIds.length === 0}
           onClick={() => onSelectIds(visibleIds, 'toggle-all')}
         >
           {allVisibleSelected
-            ? `取消全选筛选结果 (${visibleIds.length})`
-            : `全选筛选结果 (${visibleIds.length})`}
+            ? `取消全选 (${visibleIds.length})`
+            : `全选当前 (${visibleIds.length})`}
         </Button>
         <Button
           type='button'

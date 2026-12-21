@@ -45,26 +45,21 @@ function cleanBucket(b: unknown): HealthBucket {
   ]
 }
 
-export function healthBuckets(
-  raw: ReadonlyArray<unknown> | null | undefined,
-  length = 48
-): HealthBucket[] {
-  const buckets = Array.isArray(raw) ? raw.map(cleanBucket) : []
-  return buckets.length >= length
-    ? buckets.slice(-length)
-    : [
-        ...Array.from({ length: length - buckets.length }, (): HealthBucket => [
-          0, 0,
-        ]),
-        ...buckets,
-      ]
-}
-
 export function healthSummary(
   raw: ReadonlyArray<unknown> | null | undefined,
   length = 48
 ): HealthSummary {
-  const padded = healthBuckets(raw, length)
+  const buckets = Array.isArray(raw) ? raw.map(cleanBucket) : []
+  const padded: HealthBucket[] =
+    buckets.length >= length
+      ? buckets.slice(-length)
+      : [
+          ...Array.from(
+            { length: length - buckets.length },
+            (): HealthBucket => [0, 0]
+          ),
+          ...buckets,
+        ]
   let ok = 0
   let err = 0
   let active = 0
