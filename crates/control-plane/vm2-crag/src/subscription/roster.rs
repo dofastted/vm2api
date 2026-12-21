@@ -13,7 +13,7 @@
 use super::files::MAX_DEFERRED_RELEASE_BYTES;
 use super::rights::{Confirmed, LocalRights, Previous};
 use super::{
-    BoxFut, HostSubscription, KvmSync, KvmSyncState, RuntimeSnapshot, SnapshotArgs, fail,
+    BoxFut, HostSubscription, Inner, KvmSync, KvmSyncState, RuntimeSnapshot, SnapshotArgs, fail,
     invalid_rights, is_digest, is_kvm_runtime, is_valid_vm_id, sync_pending, vm_id, vm_node,
     vm_status,
 };
@@ -29,6 +29,26 @@ const MAX_DEFERRED_RELEASES: usize = 10_000;
 pub const KVM_SYNC_SLOT_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
 /// Longest a retry pass starts new slots for (the 15 s job is cut at 30 s).
 pub const KVM_SYNC_PASS_BUDGET: std::time::Duration = std::time::Duration::from_secs(15);
+
+impl Inner {
+    /// A renewal can be cancelled after the new grant is saved. Transfer the takeover check
+    /// to per-guest entries before the first delivery so the next pass can finish it.
+    fn reconcile_kvm_targets(&mut self, targets: &[Value]) {
+        self.kvm_sync
+            .retain(|id, _| targets.iter().any(|vm| vm_id(vm) == id));
+        if self.kvm_reconcile_due {
+            for vm in targets {
+                self.kvm_sync
+                    .entry(vm_id(vm).to_string())
+                    .or_insert(KvmSync {
+                        state: KvmSyncState::Unverified,
+                        code: KvmSyncState::Unverified.as_str().into(),
+                    });
+            }
+            self.kvm_reconcile_due = false;
+        }
+    }
+}
 
 fn sha_hex(s: &str) -> String {
     hex::encode(Sha256::digest(s.as_bytes()))
@@ -899,8 +919,7 @@ impl HostSubscription {
     /// pending startup / takeover reconciliation.
     pub(crate) async fn restore_kvm_bindings(&self) -> CragResult<()> {
         let targets = self.kvm_bindings().await?;
-        self.lock().kvm_reconcile_due = false;
-        self.retain_kvm_sync(&targets);
+        self.lock().reconcile_kvm_targets(&targets);
         let mut failed = false;
         for vm in &targets {
             if self.sync_kvm_binding(vm).await.is_err() {
@@ -961,13 +980,6 @@ impl HostSubscription {
         }
     }
 
-    /// A slot that stopped or left the host subscription has nothing left to deliver.
-    fn retain_kvm_sync(&self, targets: &[Value]) {
-        self.lock()
-            .kvm_sync
-            .retain(|id, _| targets.iter().any(|vm| vm_id(vm) == id));
-    }
-
     /// Running local KVM slots whose guest is not confirmed on the current host grant.
     pub fn kvm_sync_pending(&self) -> std::collections::BTreeMap<String, KvmSync> {
         self.lock().kvm_sync.clone()
@@ -977,8 +989,8 @@ impl HostSubscription {
     /// guest fenced by a failed delivery until the host rights change again. After startup or a
     /// leader takeover (`recover()`) every running local KVM guest is checked first, since the
     /// failures another process recorded are gone. Each slot gets at most
-    /// [`KVM_SYNC_SLOT_BUDGET`], the pass [`KVM_SYNC_PASS_BUDGET`], and the next pass starts after
-    /// the last slot this one reached, so slow guests cannot starve the ones behind them.
+    /// [`KVM_SYNC_SLOT_BUDGET`], the pass [`KVM_SYNC_PASS_BUDGET`]. A guest cut short by the
+    /// pass deadline gets the first full budget next time.
     pub async fn retry_failed_kvm_bindings(&self) -> CragResult<()> {
         {
             let g = self.lock();
@@ -989,17 +1001,7 @@ impl HostSubscription {
         let targets = self.kvm_bindings().await?;
         let order: Vec<String> = {
             let mut g = self.lock();
-            if g.kvm_reconcile_due {
-                g.kvm_reconcile_due = false;
-                for vm in &targets {
-                    g.kvm_sync.entry(vm_id(vm).to_string()).or_insert(KvmSync {
-                        state: KvmSyncState::Unverified,
-                        code: KvmSyncState::Unverified.as_str().into(),
-                    });
-                }
-            }
-            g.kvm_sync
-                .retain(|id, _| targets.iter().any(|vm| vm_id(vm) == id));
+            g.reconcile_kvm_targets(&targets);
             let ids: Vec<String> = g.kvm_sync.keys().cloned().collect();
             let at = g
                 .kvm_sync_cursor
@@ -1028,12 +1030,14 @@ impl HostSubscription {
                     continue;
                 }
             }
-            self.lock().kvm_sync_cursor = Some(id.clone());
             let budget = left.min(KVM_SYNC_SLOT_BUDGET);
-            if tokio::time::timeout(budget, self.sync_kvm_binding(vm))
+            let timed_out = tokio::time::timeout(budget, self.sync_kvm_binding(vm))
                 .await
-                .is_err()
-            {
+                .is_err();
+            if !timed_out || budget == KVM_SYNC_SLOT_BUDGET {
+                self.lock().kvm_sync_cursor = Some(id.clone());
+            }
+            if timed_out {
                 self.record_kvm_sync(
                     id,
                     Some(KvmSync {

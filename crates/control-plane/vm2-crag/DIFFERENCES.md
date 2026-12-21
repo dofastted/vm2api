@@ -122,10 +122,11 @@ stays `blocked` until the license is valid again; stopped or unsubscribed slots 
 process and every `recover()` (startup, leader takeover) mark all running local KVM guests
 `unverified` and drop the delivery cache, so the next pass re-reads each guest's fence and
 digests. The 15 s `crag_subscription_expiry_refresh` job retries them with a 10 s budget per slot,
-15 s per pass, resuming after the last slot it reached. The projection queue releases its pending
-count when a caller is cancelled. `status()` lists `kvm_sync_pending: [{ vm_id, state, code }]`
+15 s per pass. A guest cut short by the pass deadline gets a full budget on the next pass.
+The projection queue releases its pending count when a caller is cancelled.
+`status()` lists `kvm_sync_pending: [{ vm_id, state, code }]`
 (shown on the subscription page), and the per-slot `crag-license` answer carries `guest_sync`
-beside the unchanged host-side license. Tests: `shop::jobs::tests` (2), `kvm::tests` step 7.
+beside the unchanged host-side license. Tests: `shop::jobs::tests` (4), `kvm::tests` step 7.
 
 ## Not ported here (where it lives instead)
 - Cluster (`node_id`) slots: `publishClusterSubscription` (cluster/crag-subscription-files.mjs),

@@ -179,7 +179,7 @@ pub(crate) struct Inner {
     /// Every running local KVM slot must be checked against its guest on the next retry pass
     /// (set by `recover()`: startup, leader takeover, panel resume).
     pub kvm_reconcile_due: bool,
-    /// Last slot the retry pass started on; the next pass starts after it.
+    /// Last slot that finished or exhausted its full budget; the next pass starts after it.
     pub kvm_sync_cursor: Option<String>,
 }
 

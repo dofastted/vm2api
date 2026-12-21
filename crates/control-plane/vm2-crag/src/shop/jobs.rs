@@ -118,7 +118,7 @@ pub fn register_subscription_refresh(
 mod tests {
     use crate::error::{CragError, CragResult};
     use crate::license::{
-        ActivateOpts, HostClaims, LicenseBackend, LicenseError, LicenseView, TargetIds,
+        ActivateOpts, HostClaims, LicenseBackend, LicenseError, LicenseView, SlotLimit, TargetIds,
     };
     use crate::subscription::{
         BoxFut, HostSubscription, KvmSyncState, ReadyOpts, RuntimeSnapshot, SnapshotArgs,
@@ -138,6 +138,7 @@ mod tests {
         Fail,
         NotDelivered,
         Hang,
+        DeliverAfter(u64),
     }
 
     /// Running local KVM slots; each delivery takes the next scripted outcome, then succeeds.
@@ -145,6 +146,7 @@ mod tests {
         targets: Vec<&'static str>,
         script: Mutex<HashMap<String, VecDeque<Outcome>>>,
         publishes: Mutex<HashMap<String, u32>>,
+        delivered: Mutex<Vec<String>>,
         forgets: Mutex<u32>,
     }
 
@@ -159,6 +161,7 @@ mod tests {
                         .collect(),
                 ),
                 publishes: Mutex::new(HashMap::new()),
+                delivered: Mutex::new(Vec::new()),
                 forgets: Mutex::new(0),
             })
         }
@@ -203,12 +206,17 @@ mod tests {
                     .and_then(VecDeque::pop_front);
                 match next {
                     Some(Outcome::Fail) => {
-                        Err(CragError::new("crag_subscription_projection_failed", 503))
+                        return Err(CragError::new("crag_subscription_projection_failed", 503));
                     }
-                    Some(Outcome::NotDelivered) => Ok(false),
+                    Some(Outcome::NotDelivered) => return Ok(false),
                     Some(Outcome::Hang) => std::future::pending().await,
-                    None => Ok(true),
+                    Some(Outcome::DeliverAfter(secs)) => {
+                        tokio::time::sleep(Duration::from_secs(secs)).await;
+                    }
+                    None => {}
                 }
+                self.delivered.lock().unwrap().push(id);
+                Ok(true)
             })
         }
         fn block_kvm_binding<'a>(&'a self, _: &'a Value) -> BoxFut<'a, CragResult<bool>> {
@@ -247,12 +255,26 @@ mod tests {
     impl LicenseBackend for License {
         fn verify_host_entitlement(
             &self,
-            _: &str,
-            _: &str,
+            code: &str,
+            host_id: &str,
             _: bool,
             _: Option<&Value>,
         ) -> Result<HostClaims, LicenseError> {
-            unimplemented!()
+            let (revision, expires_at) = match code {
+                "expired" => (1, 1),
+                "renewed" => (2, 3600),
+                _ => return Err(LicenseError::invalid()),
+            };
+            Ok(HostClaims {
+                version: 1,
+                product: "crag".into(),
+                host_id: host_id.into(),
+                revision,
+                issued_at: 0,
+                expires_at,
+                slot_limit: SlotLimit::Unlimited,
+                roster: None,
+            })
         }
         fn target_ids(&self, _: Option<&Value>, _: bool) -> Result<TargetIds, LicenseError> {
             unimplemented!()
@@ -290,12 +312,12 @@ mod tests {
         }
     }
 
-    struct NoFetch;
+    struct Renewal;
 
-    impl crate::fetch::Fetch for NoFetch {
+    impl crate::fetch::Fetch for Renewal {
         fn fetch(
             &self,
-            _: crate::fetch::FetchRequest,
+            request: crate::fetch::FetchRequest,
         ) -> std::pin::Pin<
             Box<
                 dyn std::future::Future<
@@ -304,7 +326,19 @@ mod tests {
                     + '_,
             >,
         > {
-            unimplemented!()
+            assert!(request.url.ends_with("/host-subscriptions/status"));
+            Box::pin(async {
+                Ok(crate::fetch::FetchResponse {
+                    status: 200,
+                    headers: vec![("content-type".into(), "application/json".into())],
+                    body: json!({"ok": true, "data": {
+                        "entitlement": "renewed", "revision": 2,
+                        "expires_at": 3600, "slot_limit": "unlimited"
+                    }})
+                    .to_string()
+                    .into_bytes(),
+                })
+            })
         }
     }
 
@@ -329,7 +363,7 @@ mod tests {
                     kin_data_dir: Some(dir.to_path_buf()),
                     origin: crate::authority::AUTHORITY.into(),
                     sources: crate::host_id::IdentitySources {
-                        machine_id_files: None,
+                        machine_id_files: Some(vec![dir.join("machine-id")]),
                         net_directory: none.clone(),
                         dmi_uuid_file: none.clone(),
                         cpu_info_file: none.clone(),
@@ -338,8 +372,8 @@ mod tests {
                         containerized: false,
                     },
                 },
-                crate::env::HostEnv::harness("kvm-retry", crate::env::ManualClock::new(0)),
-                Arc::new(NoFetch),
+                crate::env::HostEnv::harness("kvm-retry", crate::env::ManualClock::new(2000)),
+                Arc::new(Renewal),
                 host.clone(),
                 Arc::new(License),
             )
@@ -365,6 +399,97 @@ mod tests {
             .into_iter()
             .map(|(id, e)| (id, e.state, e.code))
             .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn takeover_retries_guests_missed_when_renewal_times_out() {
+        let dir = host_dir("kvm-renewal");
+        let slow: &[Outcome] = &[Outcome::DeliverAfter(8)];
+        let host = Host::new(
+            vec!["vm-1", "vm-2", "vm-3", "vm-4", "vm-a"],
+            &[
+                ("vm-1", slow),
+                ("vm-2", slow),
+                ("vm-3", slow),
+                ("vm-4", slow),
+            ],
+        );
+        let (sub, runner) = process(&dir, &host);
+        // The subscription checks exact directory modes even with a group-writable umask.
+        for path in [&dir, &sub.paths().base, &sub.paths().public_dir] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        sub.storage(true).unwrap();
+        crate::fsx::publish(sub.env(), &dir.join("machine-id"), &[b'1'; 32], 0o644, true).unwrap();
+        crate::fsx::publish(sub.env(), &sub.paths().key_file, &[b'A'; 43], 0o600, true).unwrap();
+        crate::fsx::publish(
+            sub.env(),
+            &sub.paths().entitlement_file,
+            b"expired",
+            0o644,
+            true,
+        )
+        .unwrap();
+        sub.recover(false).await.unwrap();
+
+        let ran = runner.trigger("crag_subscription_expiry_refresh").await;
+        assert!(
+            matches!(ran, TriggerResult::Ran(Err(ref e)) if e == "timeout"),
+            "{ran:?}"
+        );
+        assert_eq!(sub.read_local_rights().unwrap().claims.unwrap().revision, 2);
+        assert_eq!(host.publishes("vm-a"), 0);
+        assert_eq!(
+            pending(&sub)
+                .iter()
+                .map(|e| (e.0.as_str(), e.1))
+                .collect::<Vec<_>>(),
+            [
+                ("vm-4", KvmSyncState::Unverified),
+                ("vm-a", KvmSyncState::Unverified),
+            ]
+        );
+
+        tick(&runner).await;
+        assert_eq!(
+            *host.delivered.lock().unwrap(),
+            ["vm-1", "vm-2", "vm-3", "vm-4", "vm-a"]
+        );
+        assert!(pending(&sub).is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn truncated_guest_gets_a_full_retry_while_first_guest_still_hangs() {
+        let dir = host_dir("kvm-truncated");
+        let host = Host::new(
+            vec!["vm-1", "vm-2"],
+            &[
+                ("vm-1", &[Outcome::Hang, Outcome::Hang]),
+                (
+                    "vm-2",
+                    &[Outcome::DeliverAfter(6), Outcome::DeliverAfter(6)],
+                ),
+            ],
+        );
+        let (sub, runner) = process(&dir, &host);
+        tick(&runner).await;
+        assert_eq!(host.publishes("vm-2"), 1);
+        assert!(host.delivered.lock().unwrap().is_empty());
+        assert_eq!(pending(&sub).len(), 2);
+
+        tick(&runner).await;
+        assert_eq!(*host.delivered.lock().unwrap(), ["vm-2"]);
+        assert_eq!(host.publishes("vm-1"), 2);
+        assert_eq!(
+            pending(&sub),
+            [(
+                "vm-1".into(),
+                KvmSyncState::Failed,
+                "crag_subscription_projection_timeout".into()
+            )]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// #4793: a host-rights change re-delivers the grant to every running guest; a guest whose
@@ -411,8 +536,8 @@ mod tests {
 
     /// #4793: the failures one process recorded are gone after a restart or a leader takeover,
     /// so the new leader checks every running guest (bounded, the projection re-reads the guest's
-    /// fence and digests). A pass gives each slot a bounded budget and resumes after the last slot
-    /// it reached, so guests that hang cannot keep the ones behind them from being retried.
+    /// fence and digests). A pass gives each slot a bounded budget so guests that hang cannot
+    /// keep the ones behind them from being retried.
     #[tokio::test(start_paused = true)]
     async fn new_leader_reconciles_guests_and_slow_guests_do_not_starve_the_rest() {
         let dir = host_dir("kvm-takeover");
@@ -457,7 +582,7 @@ mod tests {
         assert_eq!(
             host.publishes("vm-3"),
             2,
-            "the next pass starts after the last slot reached"
+            "the next pass reaches the third guest even if the second hangs again"
         );
         let p = pending(&sub);
         assert_eq!(
