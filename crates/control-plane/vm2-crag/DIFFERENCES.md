@@ -111,6 +111,17 @@ is admitted against the seat limit as usual. The seat limit is checked once, by 
 admission. Test: vm2-kernelops `tests/crag_update_admission.rs` (fails without the fix with the
 production error text).
 
+**C-16 (#4793) A failed KVM guest re-delivery is recorded per slot and retried.** Node's
+`restoreKvmBindings` throws one `license_crag_kvm_sync_failed` without naming the slot, and the
+guest it failed on (blocked by `publishLocal`, `sync-pending reason=subscription_blocked`, old
+`entitlement.code`) is only repaired by `admitInference` / `resyncSlotBinding` on a later request.
+Rust has no caller of those two, so such a guest stayed fenced until the host rights changed
+again. `restore_kvm_bindings` now records each failed slot (`kvm_sync_failures()`, WARN with the
+vm id), the 15 s `crag_subscription_expiry_refresh` job re-delivers to them until it succeeds,
+`status()` lists them as `kvm_sync_failed: [{ vm_id, code }]`, and the panel's per-slot
+`crag-license` reports `license_crag_kvm_sync_failed` while the slot is listed. Test:
+`shop::jobs::tests::failed_kvm_guest_delivery_is_reported_and_retried_by_the_refresh_job`.
+
 ## Not ported here (where it lives instead)
 - Cluster (`node_id`) slots: `publishClusterSubscription` (cluster/crag-subscription-files.mjs),
   `projectRemoteGrant`, `publishRemoteCustomKvmCragLicense` — S10 (Remote driver) implements
