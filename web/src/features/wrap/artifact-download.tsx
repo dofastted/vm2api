@@ -424,6 +424,10 @@ export function ArtifactDownload({
   if (!enabled) return null
 
   const code = access.data?.products?.[product]?.code
+  const githubCragUrl =
+    product === 'crag' && effectiveTag && access.data
+      ? `https://github.com/dofastted/vm2api/releases/download/${encodeURIComponent(effectiveTag)}/${cragAsset}`
+      : null
   const bundleBytes = totalReleaseBytes(selectedRelease)
   const canInstallToSystem = Boolean(isGemini && showSystemInstall && snapshot)
   const installLabel = !hasInstalledPayload
@@ -467,6 +471,17 @@ export function ArtifactDownload({
             >
               购买或兑换订阅
             </Link>
+          ) : null}
+          {githubCragUrl ? (
+            <a
+              href={githubCragUrl}
+              target='_blank'
+              rel='noreferrer'
+              className='inline-flex items-center gap-1 text-primary underline underline-offset-4'
+            >
+              <ExternalLink aria-hidden='true' className='size-3.5' />
+              GitHub 渠道下载
+            </a>
           ) : null}
         </div>
       ) : (
@@ -548,17 +563,32 @@ export function ArtifactDownload({
                   </Button>
                 </>
               ) : (
-                <Button
-                  type='button'
-                  variant='default'
-                  className='min-h-11'
-                  disabled={!effectiveTag || Boolean(pendingMode)}
-                  loading={pendingMode === 'single'}
-                  onClick={() => void downloadCragDirect()}
-                >
-                  <Download aria-hidden='true' className='size-4' />
-                  CF R2 专线直接下载
-                </Button>
+                <>
+                  <Button
+                    type='button'
+                    variant='default'
+                    className='min-h-11'
+                    disabled={!effectiveTag || Boolean(pendingMode)}
+                    loading={pendingMode === 'single'}
+                    onClick={() => void downloadCragDirect()}
+                  >
+                    <Download aria-hidden='true' className='size-4' />
+                    CF R2 专线直接下载
+                  </Button>
+                  {githubCragUrl ? (
+                    <Button
+                      type='button'
+                      variant='outline'
+                      className='min-h-11'
+                      asChild
+                    >
+                      <a href={githubCragUrl} target='_blank' rel='noreferrer'>
+                        <ExternalLink aria-hidden='true' className='size-3.5' />
+                        GitHub 渠道下载
+                      </a>
+                    </Button>
+                  ) : null}
+                </>
               )}
             </div>
           </div>
@@ -763,7 +793,7 @@ export function ArtifactDownload({
           <div className='flex flex-wrap items-center gap-2'>
             <h2 id={headingId} className='font-semibold'>
               {product === 'crag'
-                ? 'CRAG 内核下载（CF R2）'
+                ? 'CRAG 内核下载（CF R2 / GitHub）'
                 : 'CRAGGemini 一键下载与安装'}
             </h2>
             <Badge variant={allowed ? 'secondary' : 'outline'}>
@@ -790,7 +820,7 @@ export function ArtifactDownload({
         </div>
         <p className='text-xs text-muted-foreground'>
           {product === 'crag'
-            ? '宿主机订阅生效后，可通过 CF R2 下载 CRAG 完整内核包。'
+            ? '支持双渠道下载 CRAG 完整内核包：已订阅宿主机可点击 CF R2 专线直接下载，或通过 GitHub Releases 下载。'
             : '无需手动挑选单个文件：选择版本后可直接点击一键下载并安装到本机系统，或直接下载含自动安装脚本的完整安装包 (.tar.gz)。'}
         </p>
         {content}

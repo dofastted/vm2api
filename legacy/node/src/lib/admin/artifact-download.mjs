@@ -13,8 +13,7 @@ export const CRAGGEMINI_REQUIRED_ASSETS = Object.freeze([
 ])
 
 export const CRAG_REQUIRED_ASSETS = Object.freeze([cragArchive()])
-export const KERNEL_CRAG_RELEASE_ASSET = 'kin-kernel-crag'
-export const CRAG_OPTIONAL_ASSETS = Object.freeze(['manifest.json', KERNEL_CRAG_RELEASE_ASSET])
+export const CRAG_OPTIONAL_ASSETS = Object.freeze(['manifest.json'])
 
 const CRAG_TAG_RE = /^payload-\d{4}\.\d{2}\.\d{2}-crag-(\d+\.\d+\.\d+(?:-legacy)?)$/
 const GEMINI_TAG_RE = /^payload-\d{4}\.\d{2}\.\d{2}-gemini-(\d+\.\d+\.\d+(?:-rc\.\d+)?)$/
@@ -50,11 +49,11 @@ function compareSemverDesc(left, right) {
   return 0
 }
 
-export function readArtifactIssuer(projectRoot, product, arch = nativeCragArch, descriptor = null) {
+export function readArtifactIssuer(projectRoot, product, arch = nativeCragArch) {
   const spec = specs[product]
   if (!spec) throw failure('artifact_product_invalid', 400)
   try {
-    descriptor ??= JSON.parse(fs.readFileSync(path.join(projectRoot, 'deploy/payload.json'), 'utf8'))
+    const descriptor = JSON.parse(fs.readFileSync(path.join(projectRoot, 'deploy/payload.json'), 'utf8'))
     const auth =
       product === 'crag'
         ? descriptor.crag_authorization
@@ -150,7 +149,7 @@ function normalizeCatalogRelease(product, row, arch) {
   }
   if (product === 'crag') {
     const match = CRAG_TAG_RE.exec(row.tag)
-    if (!match || (row.channel !== undefined && row.channel !== 'stable')) return null
+    if (!match) return null
     const assets = {}
     const archive = cragArchive(arch.slice(6))
     const file = row.assets[archive]
@@ -158,7 +157,6 @@ function normalizeCatalogRelease(product, row, arch) {
       return null
     assets[archive] = { size: file.size, sha256: file.sha256 }
     for (const name of CRAG_OPTIONAL_ASSETS) {
-      if (name === KERNEL_CRAG_RELEASE_ASSET && arch !== 'linux-amd64') continue
       const entry = row.assets[name]
       if (
         entry &&
@@ -172,7 +170,7 @@ function normalizeCatalogRelease(product, row, arch) {
     }
     return {
       tag: row.tag,
-      version: match[1],
+      version: typeof row.version === 'string' && row.version ? row.version : match[1],
       channel: typeof row.channel === 'string' && row.channel ? row.channel : 'stable',
       ...(typeof row.manifest_sha256 === 'string' && HEX64_RE.test(row.manifest_sha256)
         ? { manifest_sha256: row.manifest_sha256 }

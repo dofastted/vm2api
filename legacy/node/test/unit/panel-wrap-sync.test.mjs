@@ -206,7 +206,12 @@ function releaseFetch(
         headers: { 'content-length': String(ccBytes.length) },
       })
     }
-    if (href.endsWith('/releases/assets/6')) assert.fail('CRAG must never use the GitHub asset API')
+    if (href.endsWith('/releases/assets/6')) {
+      return new Response(cragBytes, {
+        status: 200,
+        headers: { 'content-length': String(cragBytes.length) },
+      })
+    }
     throw new Error(`unexpected ${href}`)
   }
 }
@@ -301,8 +306,7 @@ test('github kernel release replaces host kernel and syncs stopped slots', async
     assert.ok(
       fs.readFileSync(path.join(project, 'share', 'wrap-cli', 'cc-node')).equals(fakeElf64Amd64('github-cc-node')),
     )
-    assert.equal(response.body.data.release.crag_skipped, true)
-    assert.equal(fs.existsSync(path.join(project, 'share', 'crag', 'kin-kernel')), false)
+    assert.ok(fs.readFileSync(path.join(project, 'share', 'crag', 'kin-kernel')).equals(fakeElf64Amd64('github-crag')))
     assert.equal(response.body.data.release.cli_node, 'cli-node')
     assert.equal(response.body.data.release.cc_node, 'cc-node')
     assert.ok(

@@ -503,6 +503,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
     console.log(JSON.stringify(await updateCrag(root, { tag, latest, api: localPanelApi(root) })))
   } catch (error) {
     console.error(`CRAG update failed: ${error.message}; check slot state before submitting another update`)
-    process.exitCode = error.message === 'crag_purchase_required' ? 3 : 1
+    process.exitCode = 1
   }
 }

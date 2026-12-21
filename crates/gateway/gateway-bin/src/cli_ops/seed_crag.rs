@@ -531,16 +531,15 @@ pub fn seed_crag_factory(root: &Path, image_root: &Path, arch: &str) -> Result<V
     let destination = base.join(arch);
     let image_pkg = image_root.join("kernels/v2").join(arch);
     let pointer = read_pointer(&base, arch);
-    if !image_pkg.try_exists().map_err(|e| e.to_string())? {
+    if arch == "arm64" && !image_pkg.exists() {
         if !destination.exists() && !pointer.exists {
             eprintln!(
-                "CRAG: download the licensed {arch} package from CF R2 in /wrap after subscription activation"
+                "CRAG: missing crag-v2-licensed-arm64.tar.gz; select a release with a native Linux ARM64 package in /wrap"
             );
         }
-        return Ok(json!({
-            "ok": true, "seeded": false, "upgraded": false, "changed": false,
-            "store_changed": false, "reason": "image_package_missing",
-        }));
+        return Ok(
+            json!({"ok":true, "seeded":false, "changed":false, "reason":"image_package_missing"}),
+        );
     }
     let digests = DigestCache::default();
 
@@ -570,6 +569,17 @@ pub fn seed_crag_factory(root: &Path, image_root: &Path, arch: &str) -> Result<V
             "store_changed": store_sync.changed,
             "version": version,
             "claude_version": claude_version,
+        }));
+    }
+
+    if !image_pkg.exists() {
+        return Ok(json!({
+            "ok": true,
+            "seeded": false,
+            "upgraded": false,
+            "changed": false,
+            "store_changed": false,
+            "reason": "image_package_missing",
         }));
     }
 
