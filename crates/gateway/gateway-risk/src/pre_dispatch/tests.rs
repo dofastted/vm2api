@@ -1132,6 +1132,7 @@ async fn upstream_400_refusal_and_session_ban_writeback() {
         "Unsupported inline media MIME type: audio/ogg",
         "Audio input is not supported for this model",
         "a tool batch requires exactly one result for each tool_use id",
+        "Function call is missing a thought_signature in functionCall parts. This is required for tools to work correctly.",
     ] {
         let v = classify_upstream_400_error(400, Some("invalid_request_error"), msg, None).unwrap();
         assert_eq!(v.category, "capability_unsupported", "{msg}");

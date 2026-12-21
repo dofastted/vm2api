@@ -529,7 +529,6 @@ pub fn classify_upstream_400_error(
     } else if code == "thinking_incompatible"
         || combined.contains("invalid signature in thinking")
         || combined.contains("thinking.budget_tokens")
-        || combined.contains("thought_signature")
         || combined.contains("must contain thinking")
     {
         "thinking_history_broken"

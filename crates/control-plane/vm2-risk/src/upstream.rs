@@ -564,7 +564,7 @@ static TOOL_PAIR_RE: Re = Re::new(
 );
 const THINKING_CODES: &[&str] = &["thinking_incompatible"];
 static THINKING_RE: Re = Re::new(
-    r#"invalid signature in thinking|thinking(?: or redacted_thinking)? blocks?[^.\n]{0,120}cannot be modified|expected [`'"]?thinking|must contain thinking|each thinking block|thinking\.budget_tokens|adaptive thinking|does not support adaptive|thought[_\s-]?signature|between_tools|reasoning[^.\n]{0,80}encrypted_content|encrypted_content[^.\n]{0,80}reasoning"#,
+    r#"invalid signature in thinking|thinking(?: or redacted_thinking)? blocks?[^.\n]{0,120}cannot be modified|expected [`'"]?thinking|must contain thinking|each thinking block|thinking\.budget_tokens|adaptive thinking|does not support adaptive|between_tools|reasoning[^.\n]{0,80}encrypted_content|encrypted_content[^.\n]{0,80}reasoning"#,
     "i",
 );
 static SEARCH_OR_CACHE_RE: Re = Re::new(
@@ -617,10 +617,10 @@ static BETA_OR_HEADER_RE: Re = Re::new(
     "i",
 );
 
-/// The model or account lacks a feature the request asks for. Nothing about the session is broken,
-/// so the caller only needs the upstream's own answer.
+/// The model or account lacks a feature the request asks for, or Gemini wants a `thought_signature`
+/// the client did not replay. Neither is abuse, so the caller only needs the upstream's own answer.
 static CAPABILITY_RE: Re = Re::new(
-    r"fast mode is not enabled|domains are not accessible|unsupported inline media mime type|audio input is not supported|tool batch requires (?:exactly )?one result",
+    r"fast mode is not enabled|domains are not accessible|unsupported inline media mime type|audio input is not supported|tool batch requires (?:exactly )?one result|thought[_\s-]?signature",
     "i",
 );
 
@@ -981,6 +981,15 @@ mod tests {
             ),
             crate::replay400::RememberOutcome::Skipped(_)
         ));
+
+        let missing_signature = mk_400(
+            Some("INVALID_ARGUMENT"),
+            "Function call is missing a thought_signature in functionCall parts. This is required for tools to work correctly.",
+        );
+        let signature_verdict =
+            classify_upstream_400(&missing_signature, &[], None).expect("signature 400 verdict");
+        assert_eq!(signature_verdict.category, "capability_unsupported");
+        assert!(!signature_verdict.block_session);
 
         let unoverridden_no_match = mk_400(
             Some("unmatched_tool_result"),
