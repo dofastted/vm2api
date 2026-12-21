@@ -125,6 +125,14 @@ export type CragHostStatus = {
     slot_limit?: number
   }>
   reclaim_pending_count?: number
+  /** Running local KVM slots whose guest is not confirmed on the current host grant: the
+   * guest may still hold the old grant behind a `sync-pending` fence, where the kernel
+   * refuses requests. Retried every 15 s until a delivery is confirmed. */
+  kvm_sync_pending?: Array<{
+    vm_id: string
+    state: 'unverified' | 'failed' | 'blocked'
+    code: string
+  }>
   reclaim_supported?: boolean
   upgrade_available?: boolean
   runtime?: CragRuntime

@@ -33,8 +33,6 @@ const licenseMessages: Record<string, string> = {
     '注册码不属于本槽或当前机器。请使用下方机器码申请匹配的注册码。',
   license_crag_host_over_quota:
     '使用中的槽位超过充值可用槽位，本槽已暂停调度。请继续充值，或停止其他正在运行的 CRAG 槽。',
-  license_crag_kvm_sync_failed:
-    '宿主订阅授权未能下发到本槽虚拟机，内核会拒绝请求。系统每 15 秒自动重试；若持续出现，请检查此槽虚拟机状态。',
   license_unconfigured:
     '服务器尚未配置可信授权公钥或加密 CRAG 包。请联系管理员安装受信任的完整软件包后重试。',
   license_redeem_unavailable:
@@ -51,6 +49,17 @@ const licenseMessages: Record<string, string> = {
   issuer_mismatch: '授权服务不认可目标内核的发行方，本次未兑换。',
   crag_v2_unsupported_placement:
     '此槽不支持该授权方式。设备兑换码需要本机 Linux Docker 槽。',
+}
+
+/** 宿主侧授权文件有效不代表虚拟机内已同步；这里只报同步状态，不替内核下结论。 */
+const guestSyncMessages: Record<
+  NonNullable<CragLicenseResponse['guest_sync']>['state'],
+  string
+> = {
+  failed:
+    '宿主订阅授权尚未同步到本槽虚拟机，内核可能拒绝请求。系统每 15 秒自动重试，直到确认同步成功。',
+  unverified: '控制面刚启动或切换，正在核对本槽虚拟机内的授权。',
+  blocked: '本槽授权当前无效，已暂停虚拟机内的授权；授权恢复后会自动重新同步。',
 }
 
 const statusLabels: Record<CragLicenseStatus['status'], string> = {
@@ -213,6 +222,11 @@ export function CragLicenseEditor({
         </p>
       ) : null}
       {license ? <CragLicenseSummary license={license} /> : null}
+      {data?.guest_sync ? (
+        <p role='alert' className='text-sm leading-relaxed text-destructive'>
+          {guestSyncMessages[data.guest_sync.state]}（{data.guest_sync.code}）
+        </p>
+      ) : null}
       {statusMessage ? (
         <p
           role='status'
