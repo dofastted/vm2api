@@ -1,4 +1,4 @@
-/** 顺序始终包含账号/出口占位；关闭常显只过滤渲染，不改存储。 */
+/** 顺序始终包含全部列；关闭常显或隐藏列只过滤渲染，不改顺序。 */
 export const COL_ORDER_STORAGE_KEY = 'kin.vm.col-order'
 export const DEFAULT_COL_ORDER: readonly string[] = [
   'account',
@@ -64,6 +64,49 @@ export function writeColOrder(
     else storage.setItem(COL_ORDER_STORAGE_KEY, JSON.stringify(sanitized))
   } catch {
     /* 隐私模式下写不进去，仅在当前会话内生效 */
+  }
+}
+
+export const COL_HIDDEN_STORAGE_KEY = 'kin.vm.col-hidden'
+
+export function readHiddenCols(storage: Pick<Storage, 'getItem'>): string[] {
+  try {
+    const raw = JSON.parse(storage.getItem(COL_HIDDEN_STORAGE_KEY) || '[]')
+    return Array.isArray(raw)
+      ? DEFAULT_COL_ORDER.filter((id) => raw.includes(id))
+      : []
+  } catch {
+    return []
+  }
+}
+
+export function writeHiddenCols(
+  hidden: readonly string[],
+  storage: Pick<Storage, 'setItem' | 'removeItem'>
+): void {
+  try {
+    if (hidden.length)
+      storage.setItem(COL_HIDDEN_STORAGE_KEY, JSON.stringify(hidden))
+    else storage.removeItem(COL_HIDDEN_STORAGE_KEY)
+  } catch {
+    /* 隐私模式下写不进去，仅在当前会话内生效 */
+  }
+}
+
+/**
+ * 列偏好按范围（全部 / 三个平台）各存一份：键名后面加 `.范围`。
+ * 没存过时读不带后缀的旧键，旧偏好因此成为各范围的初始值，但旧键不再写入。
+ * 恢复默认写空串而不是删键，否则下次又会读回旧偏好。
+ */
+export function scopedColStorage(
+  scope: string
+): Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> {
+  const scoped = (key: string) => `${key}.${scope}`
+  return {
+    getItem: (key) =>
+      localStorage.getItem(scoped(key)) ?? localStorage.getItem(key),
+    setItem: (key, value) => localStorage.setItem(scoped(key), value),
+    removeItem: (key) => localStorage.setItem(scoped(key), ''),
   }
 }
 

@@ -16,10 +16,11 @@ import {
   quickSelectIds,
   type VmBatchAction,
 } from '@/features/vm/vm-batch-model'
-import type { VmBatchPermissions } from '@/features/vm/vm-batch-selection'
+import { type VmBatchPermissions } from '@/features/vm/vm-batch-selection'
 
 export function VmBatchBar({
   visibleVms,
+  pageIds,
   selectedVms,
   hiddenSelectedCount,
   perms,
@@ -29,7 +30,10 @@ export function VmBatchBar({
   onExit,
   className,
 }: {
+  /** 全部筛选结果。 */
   visibleVms: readonly Vm[]
+  /** 表格分页时本页的槽位；不分页时不传。 */
+  pageIds?: readonly string[]
   selectedVms: readonly Vm[]
   hiddenSelectedCount: number
   perms: VmBatchPermissions
@@ -46,6 +50,12 @@ export function VmBatchBar({
   ).length
   const allVisibleSelected =
     visibleIds.length > 0 && visibleSelectedCount === visibleIds.length
+
+  const paged = pageIds != null && pageIds.length < visibleIds.length
+  const pageSelectedCount = paged
+    ? pageIds.filter((id) => selectedIdSet.has(id)).length
+    : visibleSelectedCount
+  const otherPagesCount = visibleSelectedCount - pageSelectedCount
 
   const restrictedIds = quickSelectIds(visibleVms, 'restricted')
   const deadIds = quickSelectIds(visibleVms, 'dead')
@@ -73,6 +83,11 @@ export function VmBatchBar({
           <CheckSquare className='size-3.5 text-primary' aria-hidden='true' />
           已选 {selectedVms.length} 台
         </span>
+        {otherPagesCount > 0 ? (
+          <span className='text-[11px] text-muted-foreground tabular-nums'>
+            （本页 {pageSelectedCount} 台，其他页 {otherPagesCount} 台）
+          </span>
+        ) : null}
         {hiddenSelectedCount > 0 ? (
           <span className='text-[11px] text-muted-foreground tabular-nums'>
             （含 {hiddenSelectedCount} 台不在当前筛选）
@@ -82,6 +97,19 @@ export function VmBatchBar({
           orientation='vertical'
           className='mx-1 hidden h-4 sm:block'
         />
+        {paged ? (
+          <Button
+            type='button'
+            size='sm'
+            variant='ghost'
+            className='h-7 px-2 text-xs'
+            onClick={() => onSelectIds([...pageIds], 'toggle-all')}
+          >
+            {pageSelectedCount === pageIds.length
+              ? `取消本页 (${pageIds.length})`
+              : `全选本页 (${pageIds.length})`}
+          </Button>
+        ) : null}
         <Button
           type='button'
           size='sm'
@@ -92,7 +120,7 @@ export function VmBatchBar({
         >
           {allVisibleSelected
             ? `取消全选 (${visibleIds.length})`
-            : `全选当前 (${visibleIds.length})`}
+            : `${paged ? '全选全部筛选结果' : '全选当前'} (${visibleIds.length})`}
         </Button>
         <Button
           type='button'

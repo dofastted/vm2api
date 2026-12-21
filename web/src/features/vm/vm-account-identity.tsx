@@ -33,7 +33,7 @@ export function PlatformMark({ vm }: { vm: Vm }) {
       aria-label={label}
       title={label}
     >
-      <Icon className='size-3.5' aria-hidden />
+      <Icon className='size-4' aria-hidden />
     </span>
   )
 }

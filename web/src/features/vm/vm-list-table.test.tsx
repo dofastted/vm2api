@@ -2,7 +2,7 @@ import { type ReactNode } from 'react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
 import { renderToReadableStream, renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   classifyGeminiQuotaFamily,
   formatGeminiCredits,
@@ -65,8 +65,11 @@ import {
   isDefaultColOrder,
   moveCol,
   readColOrder,
+  readHiddenCols,
   sanitizeColOrder,
+  scopedColStorage,
   writeColOrder,
+  writeHiddenCols,
 } from './vm-table-columns'
 
 let mockIsMobile = false
@@ -4791,5 +4794,51 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
       vi.doUnmock('@tanstack/react-query')
       vi.doUnmock('./vm-actions-context')
     }
+  })
+})
+
+describe('按平台保存的列偏好与分页', () => {
+  afterEach(() => vi.unstubAllGlobals())
+
+  it('旧偏好作为各平台初始值，改动互不影响，恢复默认后不再读回旧值', () => {
+    const store = new Map([[COL_ORDER_STORAGE_KEY, '["queue"]']])
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => void store.set(key, value),
+      removeItem: (key: string) => void store.delete(key),
+    })
+    const claude = scopedColStorage('claude')
+    const gpt = scopedColStorage('gpt')
+    expect(readColOrder(claude)[0]).toBe('queue')
+    writeColOrder(DEFAULT_COL_ORDER, claude)
+    expect(readColOrder(claude)).toEqual(DEFAULT_COL_ORDER)
+    expect(readColOrder(gpt)[0]).toBe('queue')
+    writeHiddenCols(['queue'], claude)
+    expect(readHiddenCols(claude)).toEqual(['queue'])
+    expect(readHiddenCols(gpt)).toEqual([])
+    claude.setItem('kin.vm.col-hidden', '{"broken":1}')
+    expect(readHiddenCols(claude)).toEqual([])
+  })
+
+  it('超过一页才出现翻页条，页码越界时停在最后一页', () => {
+    const vms = Array.from({ length: 70 }, (_, i) => ({ id: `vm-${i + 1}` }))
+    const render = (page: number, count: number) =>
+      renderToStaticMarkup(
+        <QueryClientProvider client={new QueryClient()}>
+          <VmTable
+            vms={vms.slice(0, count)}
+            page={page}
+            onPageChange={() => {}}
+            selection={{
+              selectedIds: new Set(),
+              onToggle: () => {},
+              onToggleMany: () => {},
+            }}
+          />
+        </QueryClientProvider>
+      )
+    expect(render(1, 50)).not.toContain('槽位分页')
+    expect(render(9, 70)).toContain('共 70 个 · 2 / 2 页')
+    expect(render(1, 70)).toContain('aria-label="全选本页槽位"')
   })
 })

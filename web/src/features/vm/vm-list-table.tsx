@@ -143,12 +143,16 @@ import {
 import { VmRowDetail } from '@/features/vm/vm-row-detail'
 import { schedulingPriorityTextClass } from '@/features/vm/vm-type-visual'
 import { windowTiming } from '@/features/vm/window-timing'
+import { VmColumnSettings } from './vm-column-settings'
 import {
   DEFAULT_COL_ORDER,
   isDefaultColOrder,
   moveCol,
   readColOrder,
+  readHiddenCols,
+  scopedColStorage,
   writeColOrder,
+  writeHiddenCols,
 } from './vm-table-columns'
 
 /** 行内点到这些元素时不切换展开。 */
@@ -708,7 +712,7 @@ function SchedCell({ vm, now }: { vm: Vm; now: number }) {
               className='inline-flex items-center gap-0.5 underline underline-offset-2 hover:opacity-80'
             >
               {googleBadge.urlLabel}
-              <ExternalLink className='size-2.5 shrink-0' aria-hidden />
+              <ExternalLink className='size-3 shrink-0' aria-hidden />
             </a>
           ) : null}
         </span>
@@ -1880,52 +1884,66 @@ function ToggleBtn({
   )
 }
 
-function useFirstColWidth() {
+type ColStorage = ReturnType<typeof scopedColStorage>
+
+function useFirstColWidth(storage: ColStorage) {
   const [width, setWidthState] = useState<number | null>(() =>
-    readFirstColWidth()
+    readFirstColWidth(storage)
   )
   const setWidth = useCallback(
     (next: number | null | ((prev: number | null) => number | null)) => {
       setWidthState((prev) => {
         const resolved = typeof next === 'function' ? next(prev) : next
         const clamped = resolved == null ? null : clampFirstColWidth(resolved)
-        writeFirstColWidth(clamped)
+        writeFirstColWidth(clamped, storage)
         return clamped
       })
     },
-    []
+    [storage]
   )
   return [width, setWidth] as const
 }
 
 /** 可移动列宽：按列 id 存取；清空后 removeItem，与首列存储互不干扰。 */
-function useDataColWidths() {
+function useDataColWidths(storage: ColStorage) {
   const [widths, setWidthsState] = useState<Record<string, number>>(() =>
-    readDataColWidths()
+    readDataColWidths(storage)
   )
-  const setWidth = useCallback((key: string, next: number | null) => {
-    setWidthsState((prev) => {
-      const out = { ...prev }
-      if (next == null) delete out[key]
-      else out[key] = clampDataColWidth(next)
-      writeDataColWidths(out)
-      return out
-    })
-  }, [])
+  const setWidth = useCallback(
+    (key: string, next: number | null) => {
+      setWidthsState((prev) => {
+        const out = { ...prev }
+        if (next == null) delete out[key]
+        else out[key] = clampDataColWidth(next)
+        writeDataColWidths(out, storage)
+        return out
+      })
+    },
+    [storage]
+  )
   const resetWidths = useCallback(() => {
-    writeDataColWidths({})
+    writeDataColWidths({}, storage)
     setWidthsState({})
-  }, [])
+  }, [storage])
   return [widths, setWidth, resetWidths] as const
 }
 
-function useColOrder() {
-  const [order, setOrderState] = useState(() => readColOrder())
+function useColOrder(storage: ColStorage) {
+  const [order, setOrderState] = useState(() => readColOrder(storage))
   const setOrder = (next: string[]) => {
-    writeColOrder(next)
+    writeColOrder(next, storage)
     setOrderState(next)
   }
   return [order, setOrder] as const
+}
+
+function useHiddenCols(storage: ColStorage) {
+  const [hidden, setHiddenState] = useState(() => readHiddenCols(storage))
+  const setHidden = (next: string[]) => {
+    writeHiddenCols(next, storage)
+    setHiddenState(next)
+  }
+  return [hidden, setHidden] as const
 }
 
 /** 所有可移动列表头共用把手，调宽手势不冒泡为换序拖动。 */
@@ -2229,8 +2247,15 @@ const VmTableRow = memo(function VmTableRow({
   )
 })
 
+/** 表格每页行数；不足一页时不出现翻页条，和旧版一样。 */
+export const VM_TABLE_PAGE_SIZE = 50
+
 export function VmTable({
   vms,
+  colScope = 'all',
+  page = 1,
+  onPageChange,
+  onPageIds,
   initialSort,
   onSortChange,
   accounts,
@@ -2241,6 +2266,13 @@ export function VmTable({
   selection,
 }: {
   vms: Vm[]
+  /** 列宽、顺序、显隐按范围各记一份；换范围时由调用方用 `key` 重建。 */
+  colScope?: string
+  page?: number
+  /** 不传则不分页。 */
+  onPageChange?: (page: number) => void
+  /** 本页实际行序（含表头排序），供批量勾选使用。 */
+  onPageIds?: (ids: string[]) => void
   initialSort?: { key: string; dir: 1 | -1 }
   onSortChange?: (sort: { key: SortKey; dir: 1 | -1 } | undefined) => void
   accounts?: UsageAccountRow[]
@@ -2265,10 +2297,12 @@ export function VmTable({
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set())
   const [grouped, setGrouped] = useBoolFlag('kin.vm.list-group', false)
   const [pinSec, setPinSec] = useBoolFlag('kin.vm.list-pin-sec', false)
-  const [firstColWidth, setFirstColWidth] = useFirstColWidth()
+  const colStorage = useMemo(() => scopedColStorage(colScope), [colScope])
+  const [firstColWidth, setFirstColWidth] = useFirstColWidth(colStorage)
   const [dataColWidths, setDataColWidth, resetDataColWidths] =
-    useDataColWidths()
-  const [colOrder, setColOrder] = useColOrder()
+    useDataColWidths(colStorage)
+  const [colOrder, setColOrder] = useColOrder(colStorage)
+  const [hiddenCols, setHiddenCols] = useHiddenCols(colStorage)
   const [draggingCol, setDraggingCol] = useState<string | null>(null)
   const [colDrop, setColDrop] = useState<{
     id: string
@@ -2339,7 +2373,7 @@ export function VmTable({
     }),
     [total.gemini, total.n, theme]
   )
-  const sections = useMemo(
+  const allSections = useMemo(
     () =>
       grouped
         ? ZONES.map(({ key: k }) => {
@@ -2354,6 +2388,29 @@ export function VmTable({
         : [{ key: 'all' as const, rows, agg: total, head: false }],
     [grouped, rows, accounts, total]
   )
+  const pages = onPageChange
+    ? Math.max(1, Math.ceil(rows.length / VM_TABLE_PAGE_SIZE))
+    : 1
+  const currentPage = Math.min(page, pages)
+  // 先分组排序再切页：组头的台数和汇总仍按整组算，只有行按页显示。
+  const sections = useMemo(() => {
+    if (pages === 1) return allSections.map((g) => ({ ...g, pageRows: g.rows }))
+    const start = (currentPage - 1) * VM_TABLE_PAGE_SIZE
+    const onPage = new Set(
+      allSections
+        .flatMap((g) => g.rows)
+        .slice(start, start + VM_TABLE_PAGE_SIZE)
+    )
+    return allSections
+      .map((g) => ({ ...g, pageRows: g.rows.filter((r) => onPage.has(r)) }))
+      .filter((g) => g.pageRows.length)
+  }, [allSections, pages, currentPage])
+  const pageKey = sections
+    .flatMap((g) => g.pageRows.map((r) => r.vm.id))
+    .join('\n')
+  useEffect(() => {
+    onPageIds?.(pageKey ? pageKey.split('\n') : [])
+  }, [onPageIds, pageKey])
 
   const onSort = (key: SortKey) => {
     const first = ASC_FIRST.has(key) ? 1 : -1
@@ -2556,12 +2613,20 @@ export function VmTable({
   const stickyLeft = 'sticky z-[2] bg-[var(--row-bg)]'
   // 账号、出口单独成列只在「次要信息常显」时；不常显时不占槽位格宽度。
   const accountCol = pinSec
-  const visibleCols = useMemo(
+  const settingCols = useMemo(
     () =>
       visibleColOrder(colOrder, accountCol).map((id) =>
         COLS.find((c) => c.id === id)!
       ),
     [colOrder, accountCol]
+  )
+  const shownOrder = useMemo(
+    () => colOrder.filter((id) => !hiddenCols.includes(id)),
+    [colOrder, hiddenCols]
+  )
+  const visibleCols = useMemo(
+    () => settingCols.filter((c) => !hiddenCols.includes(c.id)),
+    [settingCols, hiddenCols]
   )
   const flatItems = useMemo(() => {
     const out: Array<
@@ -2579,7 +2644,7 @@ export function VmTable({
         out.push({ kind: 'group', key: `group-${sec.key}`, sec, isCol })
       }
       if (!isCol) {
-        for (const r of sec.rows) {
+        for (const r of sec.pageRows) {
           out.push({ kind: 'row', key: r.vm.id, row: r })
         }
       }
@@ -2638,7 +2703,7 @@ export function VmTable({
     firstColWidth,
     dataColWidths,
     accountCol,
-    colOrder,
+    shownOrder,
     isMobile,
     coarse
   )
@@ -2647,10 +2712,10 @@ export function VmTable({
     firstColWidth,
     dataColWidths,
     accountCol,
-    colOrder,
+    shownOrder,
     isMobile
   )
-  const allRowIds = rows.map((r) => r.vm.id)
+  const allRowIds = sections.flatMap((g) => g.pageRows.map((r) => r.vm.id))
   const selectedRowCount = selection
     ? allRowIds.filter((id) => selection.selectedIds.has(id)).length
     : 0
@@ -2679,6 +2744,7 @@ export function VmTable({
           </Button>
         ) : null}
         {!isDefaultColOrder(colOrder) ||
+        hiddenCols.length > 0 ||
         Object.keys(dataColWidths).length > 0 ? (
           <Button
             type='button'
@@ -2687,6 +2753,7 @@ export function VmTable({
             className='h-7 gap-1 px-2 text-xs'
             onClick={() => {
               setColOrder([...DEFAULT_COL_ORDER])
+              setHiddenCols([])
               resetDataColWidths()
             }}
           >
@@ -2694,6 +2761,13 @@ export function VmTable({
             还原列布局
           </Button>
         ) : null}
+        <VmColumnSettings
+          columns={settingCols}
+          order={colOrder}
+          hidden={hiddenCols}
+          onOrderChange={setColOrder}
+          onHiddenChange={setHiddenCols}
+        />
         <ToggleBtn
           on={grouped}
           icon={Layers}
@@ -2775,7 +2849,7 @@ export function VmTable({
                 )}
               >
                 <Checkbox
-                  aria-label='全选当前列表槽位'
+                  aria-label={pages > 1 ? '全选本页槽位' : '全选当前列表槽位'}
                   className='data-[state=indeterminate]:border-primary data-[state=indeterminate]:bg-primary/20 data-[state=indeterminate]:text-primary'
                   checked={
                     allSelected ? true : someSelected ? 'indeterminate' : false
@@ -2922,9 +2996,9 @@ export function VmTable({
                       {headerLabel}
                       {active ? (
                         sort.dir > 0 ? (
-                          <ArrowUp className='size-2.5' />
+                          <ArrowUp className='size-3' />
                         ) : (
-                          <ArrowDown className='size-2.5' />
+                          <ArrowDown className='size-3' />
                         )
                       ) : null}
                     </button>
@@ -3117,6 +3191,36 @@ export function VmTable({
           ) : null}
         </div>
       </div>
+      {pages > 1 ? (
+        <nav
+          aria-label='槽位分页'
+          className='flex items-center justify-end gap-2 text-xs text-muted-foreground tabular-nums'
+        >
+          <span aria-live='polite'>
+            共 {rows.length} 个 · {currentPage} / {pages} 页
+          </span>
+          {(
+            [
+              ['上一页', currentPage - 1],
+              ['下一页', currentPage + 1],
+            ] as const
+          ).map(([label, target]) => (
+            <Button
+              key={label}
+              type='button'
+              size='sm'
+              variant='outline'
+              disabled={target < 1 || target > pages}
+              onClick={() => {
+                onPageChange?.(target)
+                tableRef.current?.scrollIntoView({ block: 'start' })
+              }}
+            >
+              {label}
+            </Button>
+          ))}
+        </nav>
+      ) : null}
       {isOps ? (
         <p className='px-1 text-[11.5px] text-[color:var(--text-tertiary)]'>
           操作提示：

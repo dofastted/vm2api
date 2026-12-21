@@ -385,6 +385,7 @@ export function VmListPage({
   const [kindFilter, setKind] = useState<VmKindFilter>(savedView?.kind ?? 'all')
   const kind = scope ?? kindFilter
   const [page, setPage] = useState(savedView?.page ?? 1)
+  const [pageIds, setPageIds] = useState<string[]>([])
   const [supplierFilter, setSupplierFilter] = useState<SupplierFilterValue>(
     savedView?.supplierFilter ?? 'all'
   )
@@ -688,11 +689,12 @@ export function VmListPage({
   }, [liveSelectedIds, visibleIdSet])
   const isOpsTheme = vmTheme === 'ops'
   const orderedVisibleIds = useMemo(() => {
-    if (view === 'list' || isOpsTheme) return list.map((vm) => vm.id)
+    if (view === 'list') return pageIds
+    if (isOpsTheme) return list.map((vm) => vm.id)
     return buildRacks(list, filter).flatMap((rack) =>
       rack.zones.flatMap((z) => z.vms.map((vm) => vm.id))
     )
-  }, [list, view, filter, isOpsTheme])
+  }, [list, view, filter, isOpsTheme, pageIds])
   const orderedVisibleIdsRef = useRef(orderedVisibleIds)
   orderedVisibleIdsRef.current = orderedVisibleIds
   const selectAnchorRef = useRef(selectAnchor)
@@ -913,7 +915,7 @@ export function VmListPage({
                     else setBatchMode(true)
                   }}
                 >
-                  <CheckSquare className='size-3.5' />
+                  <CheckSquare />
                   批量操作
                 </Button>
                 <Separator
@@ -935,7 +937,7 @@ export function VmListPage({
               className='gap-1.5'
               onClick={() => setShowSlotCode(!showSlotCode)}
             >
-              <Hash className='size-3.5' />
+              <Hash />
               槽位编号
             </Button>
             {!(isOpsTheme && view === 'grid') ? (
@@ -1104,6 +1106,7 @@ export function VmListPage({
           <Suspense fallback={null}>
             <VmBatchBar
               visibleVms={list}
+              pageIds={view === 'list' ? pageIds : undefined}
               selectedVms={selectedVms}
               hiddenSelectedCount={hiddenSelectedCount}
               perms={batchPerms}
@@ -1159,6 +1162,10 @@ export function VmListPage({
                 <VmTable
                   key={kind}
                   vms={list}
+                  colScope={kind}
+                  page={page}
+                  onPageChange={setPage}
+                  onPageIds={setPageIds}
                   initialSort={tableSort}
                   onSortChange={setTableSort}
                   zoom={zoom}
