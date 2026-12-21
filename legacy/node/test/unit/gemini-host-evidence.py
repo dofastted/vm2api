@@ -907,7 +907,9 @@ with tempfile.TemporaryDirectory(prefix="gemini-business-evidence-") as temporar
             patch.object(
                 host,
                 "_sync_profile_token",
-                side_effect=lambda env, run: synced_tokens.append(env["id"]) or True,
+                side_effect=lambda env, run, *, initial_bytes: synced_tokens.append(
+                    (env["id"], initial_bytes)
+                ) or True,
             ),
             patch.object(
                 host,
@@ -940,7 +942,7 @@ with tempfile.TemporaryDirectory(prefix="gemini-business-evidence-") as temporar
             assert probe_res["groups"][0]["description"] == (
                 "Models within this group: Gemini 4 Hydrogen"
             )
-            assert synced_tokens == [OAUTH]
+            assert synced_tokens == [(OAUTH, b"{}")]
             persisted_acc = host.environments[OAUTH]["account"]
             assert persisted_acc["usage_source"] == "agy_usage"
             assert persisted_acc["checked_at"] == prev_checked_at
