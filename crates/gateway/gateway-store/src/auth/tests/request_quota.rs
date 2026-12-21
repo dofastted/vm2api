@@ -68,6 +68,25 @@ fn operation(op: &str) -> (String, AccumulatedBillingDelta) {
 }
 
 #[tokio::test]
+async fn legacy_null_status_allows_reservation_with_remaining_quota() {
+    let Some(pg) = fixture().await else { return };
+    let db = pg.pool.get().await.unwrap();
+    db.execute("UPDATE api_keys SET status=NULL WHERE id='k'", &[])
+        .await
+        .unwrap();
+    let hold = store(&pg)
+        .reserve_request_quota("k", "legacy")
+        .await
+        .unwrap()
+        .expect("legacy key has one request left");
+    assert!(live_op(&pg).await.is_some());
+    drop(hold);
+    released(&pg).await;
+    drop(db);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
 async fn parallel_last_unit_refund_late_replay_and_exactly_one_charge() {
     let Some(pg) = fixture().await else { return };
     let a = store(&pg);
