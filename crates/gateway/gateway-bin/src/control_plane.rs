@@ -1041,7 +1041,14 @@ impl ControlPlaneRuntime {
                 .as_ref()
                 .map(|s| Arc::clone(&s.list_cache)),
         });
-        let gateway_plugins = Arc::new(GatewayPlugins::new(plugin_world));
+        let gateway_plugins = Arc::new(GatewayPlugins::new(
+            plugin_world,
+            Arc::new(crate::cp_wire::plugins::GatewayTranslationWorld {
+                store: vm2_store.clone(),
+            }),
+            Arc::clone(&wired.translation),
+        ));
+        gateway_plugins.load_translation().await;
         late_plugins.attach(Arc::clone(&gateway_plugins));
         wired.attach_codex_degraded_monitor(Arc::clone(&gateway_plugins.openai_degraded));
 

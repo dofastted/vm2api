@@ -1,0 +1,252 @@
+//! Data-plane hook of the optional `claude-translation` plugin.
+//!
+//! The gateway knows only this trait. The plugin lives in its own crate, stays off until an
+//! administrator switches it on, and is attached by the binary. With nothing attached, or while
+//! the plugin is disabled, a request is not looked at.
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use async_trait::async_trait;
+use compact_str::CompactString;
+use gateway_ir::{CanonicalStreamError, FlatItem, NormalizedFlatRequest};
+
+/// Which traffic the plugin is asked about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PromptTranslationScope {
+    /// The request is bound for a managed Claude Code slot: the only upstream the plugin serves.
+    pub claude_slot: bool,
+    /// Only the Anthropic protocol carries typed `AskUserQuestion` answers.
+    pub anthropic_inbound: bool,
+}
+
+/// The gateway's time for the request being translated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PromptTranslationBudget {
+    /// When the gateway gives up on the request.
+    pub deadline: Instant,
+    /// The time the gateway allowed from receiving the request to `deadline`.
+    pub total_ms: u64,
+}
+
+/// What the plugin did with a request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PromptTranslation {
+    /// The plugin is off, or the current turn needed no translation.
+    Untouched,
+    /// Items were rewritten; the request's derived facts are stale until `after_parse()` runs.
+    Changed,
+    /// The plugin is configured to fail closed: the request must not be forwarded.
+    Rejected {
+        code: &'static str,
+        reason: &'static str,
+    },
+}
+
+/// The `claude-translation` plugin, as the gateway sees it.
+#[async_trait]
+pub trait PromptTranslator: Send + Sync {
+    /// Whether requests are translated at all. Answered from a snapshot; nothing is locked.
+    fn enabled(&self) -> bool;
+    /// Rewrite the current user turn of `items` in place. History, tool calls, tool results and
+    /// read-only assets are the plugin's to leave alone.
+    async fn translate(
+        &self,
+        items: &mut [FlatItem],
+        scope: PromptTranslationScope,
+        budget: PromptTranslationBudget,
+    ) -> PromptTranslation;
+}
+
+/// Step 2b: let the plugin rewrite the current user turn of an already normalised request.
+pub(crate) async fn translate_prompt(
+    translator: Option<&Arc<dyn PromptTranslator>>,
+    parsed: &mut NormalizedFlatRequest,
+    scope: PromptTranslationScope,
+    budget: PromptTranslationBudget,
+) -> Result<(), CanonicalStreamError> {
+    let (Some(translator), true) = (translator, scope.claude_slot) else {
+        return Ok(());
+    };
+    if !translator.enabled() {
+        return Ok(());
+    }
+    match translator.translate(&mut parsed.items, scope, budget).await {
+        PromptTranslation::Untouched => Ok(()),
+        // The items changed under the repairs and facts `after_parse()` derived from them.
+        PromptTranslation::Changed => {
+            parsed.after_parse();
+            Ok(())
+        }
+        PromptTranslation::Rejected { code, reason } => Err(CanonicalStreamError {
+            code: CompactString::from(code),
+            message: format!("claude-translation plugin rejected the request: {code} ({reason})"),
+            status: 503,
+            retryable: false,
+            is_context_length_exceeded: false,
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gateway_ir::{FlatBlock, FlatRole};
+
+    struct Recorder {
+        enabled: bool,
+        outcome: PromptTranslation,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl PromptTranslator for Recorder {
+        fn enabled(&self) -> bool {
+            self.enabled
+        }
+
+        async fn translate(
+            &self,
+            items: &mut [FlatItem],
+            _scope: PromptTranslationScope,
+            _budget: PromptTranslationBudget,
+        ) -> PromptTranslation {
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // The fake plugin translates the current turn only, like the real one.
+            if self.outcome == PromptTranslation::Changed
+                && let Some(FlatItem {
+                    role: FlatRole::User,
+                    block: FlatBlock::Text { text, .. },
+                    ..
+                }) = items.last_mut()
+            {
+                // The placeholder is something a translation may carry into a turn.
+                *text = "Continue [undefined]".to_owned();
+            }
+            self.outcome.clone()
+        }
+    }
+
+    fn request() -> NormalizedFlatRequest {
+        let mut req = NormalizedFlatRequest {
+            items: vec![
+                FlatItem::user_text(0, "历史需求"),
+                FlatItem::assistant_text(1, "历史回复"),
+                FlatItem::user_text(2, "继续"),
+            ],
+            ..Default::default()
+        };
+        req.after_parse();
+        req
+    }
+
+    fn text_of(item: &FlatItem) -> &str {
+        let FlatBlock::Text { text, .. } = &item.block else {
+            panic!("a text block");
+        };
+        text
+    }
+
+    fn budget() -> PromptTranslationBudget {
+        PromptTranslationBudget {
+            deadline: Instant::now() + std::time::Duration::from_secs(10),
+            total_ms: 10_000,
+        }
+    }
+
+    #[tokio::test]
+    async fn nothing_is_called_for_other_upstreams_or_while_the_plugin_is_off() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let translator: Arc<dyn PromptTranslator> = Arc::new(Recorder {
+            enabled: false,
+            outcome: PromptTranslation::Changed,
+            calls: Arc::clone(&calls),
+        });
+        let mut req = request();
+        let claude = PromptTranslationScope {
+            claude_slot: true,
+            anthropic_inbound: true,
+        };
+        // No plugin attached.
+        translate_prompt(None, &mut req, claude, budget())
+            .await
+            .unwrap();
+        // Plugin attached but switched off.
+        translate_prompt(Some(&translator), &mut req, claude, budget())
+            .await
+            .unwrap();
+        // Switched on, but the request goes to a Codex slot.
+        let on: Arc<dyn PromptTranslator> = Arc::new(Recorder {
+            enabled: true,
+            outcome: PromptTranslation::Changed,
+            calls: Arc::clone(&calls),
+        });
+        translate_prompt(
+            Some(&on),
+            &mut req,
+            PromptTranslationScope {
+                claude_slot: false,
+                anthropic_inbound: false,
+            },
+            budget(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(text_of(&req.items[2]), "继续");
+    }
+
+    #[tokio::test]
+    async fn a_translation_rewrites_only_what_the_plugin_touched_and_a_rejection_is_a_503() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let on = |outcome| -> Arc<dyn PromptTranslator> {
+            Arc::new(Recorder {
+                enabled: true,
+                outcome,
+                calls: Arc::clone(&calls),
+            })
+        };
+        let claude = PromptTranslationScope {
+            claude_slot: true,
+            anthropic_inbound: true,
+        };
+        let mut req = request();
+        translate_prompt(
+            Some(&on(PromptTranslation::Untouched)),
+            &mut req,
+            claude,
+            budget(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(text_of(&req.items[2]), "继续");
+        translate_prompt(
+            Some(&on(PromptTranslation::Changed)),
+            &mut req,
+            claude,
+            budget(),
+        )
+        .await
+        .unwrap();
+        // The rewritten items went through the request's invariants again: the placeholder is
+        // scrubbed exactly as it would have been on the way in. History is not touched.
+        assert_eq!(text_of(&req.items[2]), "Continue ");
+        assert_eq!(text_of(&req.items[0]), "历史需求");
+        let error = translate_prompt(
+            Some(&on(PromptTranslation::Rejected {
+                code: "translation_auth",
+                reason: "translation_auth",
+            })),
+            &mut req,
+            claude,
+            budget(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.status, 503);
+        assert_eq!(error.code.as_str(), "translation_auth");
+        assert!(!error.retryable);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 3);
+    }
+}

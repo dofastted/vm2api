@@ -647,6 +647,8 @@ pub(super) enum Step2NormalizeAbort {
     PreDeadline(CanonicalStreamError),
     MaterializeTimeout(CanonicalStreamError),
     MaterializeError(GatewayError),
+    /// The `claude-translation` plugin is configured to fail closed.
+    Translation(CanonicalStreamError),
 }
 
 impl FailoverRunner {
@@ -820,6 +822,7 @@ impl FailoverRunner {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn normalize_and_materialize_request(
         &self,
         parsed_inbound: &ParsedInbound,
@@ -828,6 +831,7 @@ impl FailoverRunner {
         materialize_images_cfg: bool,
         deadline: Instant,
         eff_deadline_ms: u64,
+        claude_slot: bool,
     ) -> Result<Arc<NormalizedFlatRequest>, Step2NormalizeAbort> {
         let mut parsed = parsed_inbound
             .parse_owned(headers)
@@ -840,6 +844,23 @@ impl FailoverRunner {
         {
             parsed.after_parse();
         }
+        // Step 2b: the `claude-translation` plugin may rewrite the current user turn. It runs before
+        // the image fetch so neither waits on the other, and inside the gateway's own deadline.
+        crate::prompt_translation::translate_prompt(
+            self.prompt_translator(),
+            &mut parsed,
+            crate::prompt_translation::PromptTranslationScope {
+                claude_slot,
+                anthropic_inbound: parsed_inbound.endpoint_kind.wire_protocol()
+                    == WireProtocol::Anthropic,
+            },
+            crate::prompt_translation::PromptTranslationBudget {
+                deadline,
+                total_ms: eff_deadline_ms,
+            },
+        )
+        .await
+        .map_err(Step2NormalizeAbort::Translation)?;
         if parsed.facts.has_remote_images && materialize_images_cfg {
             let mat_rem = deadline.saturating_duration_since(Instant::now());
             if mat_rem.is_zero() {
