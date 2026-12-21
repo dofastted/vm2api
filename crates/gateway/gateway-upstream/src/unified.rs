@@ -201,7 +201,7 @@ use failure_and_retry::{
     is_advisor_tool_result_unprocessable_400, is_codex_account_model_unsupported,
     is_gemini_model_capacity_exhausted, is_invalid_encrypted_content_400,
     is_unsatisfiable_schema_400, observe_sse_billing_frame, pending_from_pre_commit_sse_error,
-    push_pre_commit_auth_dead_telemetry, release_active_lease_with_failure,
+    push_pre_commit_auth_dead_telemetry, quota_guard_rejection, release_active_lease_with_failure,
     render_pending_terminal_response, render_wire_error_response,
     resolve_unified_pre_commit_failure, scheduler_attempt_timings, scheduler_wait_ms,
     selection_notes, should_repair_thinking_signature, truncate_utf8, with_no_retry_header,
@@ -861,6 +861,7 @@ impl FailoverRunner {
                         effective_device_id.as_ref(),
                         started_at,
                         &sched_err,
+                        None,
                     );
                     return Err(GatewayError::Schedule(sched_err));
                 }
@@ -906,6 +907,7 @@ impl FailoverRunner {
                             }
                             return Ok(UnifiedExecutionOutcome::Immediate(resp));
                         }
+                        let guard = quota_guard_rejection(&sched_err);
                         self.record_schedule_rejection(
                             &ctx,
                             &parsed_inbound,
@@ -915,7 +917,14 @@ impl FailoverRunner {
                             effective_device_id.as_ref(),
                             started_at,
                             &sched_err,
+                            guard.as_ref(),
                         );
+                        if let Some(canonical) = guard {
+                            return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
+                                inbound_proto,
+                                &canonical,
+                            )));
+                        }
                         return Err(GatewayError::Schedule(sched_err));
                     }
                 }
@@ -958,6 +967,7 @@ impl FailoverRunner {
                         (acq, allowed_keys)
                     }
                     Err(sched_err) => {
+                        let guard = quota_guard_rejection(&sched_err);
                         self.record_schedule_rejection(
                             &ctx,
                             &parsed_inbound,
@@ -967,7 +977,14 @@ impl FailoverRunner {
                             effective_device_id.as_ref(),
                             started_at,
                             &sched_err,
+                            guard.as_ref(),
                         );
+                        if let Some(canonical) = guard {
+                            return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
+                                inbound_proto,
+                                &canonical,
+                            )));
+                        }
                         if input_audio
                             && sched_err.explain().is_some_and(|e| {
                                 e.order.is_empty()

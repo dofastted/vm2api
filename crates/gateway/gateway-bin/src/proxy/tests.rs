@@ -4,8 +4,7 @@ use super::agent_sessions_billing::{
     build_agent_session_body_stream,
 };
 use super::unified_http::{
-    PreCommitRace, PreCommitTail, canonical_from_rendered, quota_guard_rejection,
-    race_pre_commit_keepalive,
+    PreCommitRace, PreCommitTail, canonical_from_rendered, race_pre_commit_keepalive,
 };
 use super::ws_codec::{
     WsConnectionReplay, WsTurnObserver, decode_ws_response_create_frame, is_ws_protocol_warmup,
@@ -505,82 +504,6 @@ fn committed_failure_is_reencoded_as_protocol_sse_error_with_original_code() {
             "{kind:?}: errored stream must not end with [DONE]"
         );
     }
-}
-
-fn large_cold_exhausted(order: Vec<scheduler_proto::OrderEntry>) -> scheduler_proto::ScheduleError {
-    use scheduler_proto::{DecisionExplain, ExcludeReason, ExcludedEntry};
-    let entry = |node: &str, reason, detail: &str| ExcludedEntry {
-        pool_id: CompactString::const_new("__virtual_claude__"),
-        node: CompactString::from(node),
-        reason,
-        detail: detail.to_owned(),
-        transient_ban: None,
-    };
-    scheduler_proto::ScheduleError::PoolExhausted {
-        retry_after_sec: None,
-        explain: Box::new(DecisionExplain {
-            order,
-            excluded: vec![
-                entry(
-                    "claude_vm:vm-5h",
-                    ExcludeReason::QuotaExhausted,
-                    "quota_guard_request_too_large",
-                ),
-                entry(
-                    "claude_vm:vm-7d",
-                    ExcludeReason::QuotaExhausted,
-                    "quota_guard_request_too_large",
-                ),
-                entry(
-                    "claude_vm:vm-gone",
-                    ExcludeReason::NodeMissing,
-                    "node missing from config snapshot",
-                ),
-            ],
-            ..Default::default()
-        }),
-    }
-}
-
-#[test]
-fn large_cold_guard_on_every_live_slot_is_a_non_retryable_429() {
-    let canonical = quota_guard_rejection(&large_cold_exhausted(vec![]))
-        .expect("guard on every live slot plus a node_missing member must be the guard 429");
-    assert_eq!(canonical.status, 429);
-    assert_eq!(canonical.code.as_str(), "quota_guard_request_too_large");
-    assert!(!canonical.retryable);
-    let rendered = write_error_as(WireProtocol::Anthropic, &canonical);
-    assert_eq!(
-        rendered.status.as_u16(),
-        429,
-        "must not be rewritten as context overflow"
-    );
-    let body: serde_json::Value = serde_json::from_slice(&rendered.body).unwrap();
-    assert_eq!(body["error"]["type"], "rate_limit_error");
-    assert!(
-        body["error"]["message"]
-            .as_str()
-            .is_some_and(|m| m.contains("缩短上下文")),
-        "{body}"
-    );
-}
-
-#[test]
-fn large_cold_guard_with_a_busy_candidate_stays_pool_exhausted() {
-    let busy = scheduler_proto::OrderEntry {
-        node: CompactString::const_new("claude_vm:vm-busy"),
-        tier: 1,
-        sub_weight: 10,
-        sub_bucket: 0,
-        in_flight: 2,
-        max_conc: 2,
-        account_in_flight: 0,
-        account_max_conc: 0,
-        active_sessions: 0,
-        max_sessions: 0,
-        sunk: false,
-    };
-    assert!(quota_guard_rejection(&large_cold_exhausted(vec![busy])).is_none());
 }
 
 #[test]

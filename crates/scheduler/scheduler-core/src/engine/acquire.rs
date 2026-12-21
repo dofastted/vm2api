@@ -1452,6 +1452,7 @@ impl SchedulerEngine {
             if !excluded.is_empty() {
                 explain.excluded.extend(excluded);
             }
+            explain.admitted_before_rank |= !admitted.is_empty();
             // With no live binding (e.g. after a restart), an audio exclusion cannot
             // establish that a different slot owns the continuation.
             if req.input_audio

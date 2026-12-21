@@ -2016,6 +2016,47 @@ pub(super) fn apply_terminal_upstream_error_relay(
     rendered
 }
 
+const QUOTA_GUARD_REQUEST_TOO_LARGE_MESSAGE: &str = "临近额度闸线，本请求预估未命中缓存过大，未发往上游。请缩短上下文、等待窗口重置，或改用其他模型。Near the quota safety line, this large uncached request is not eligible on any account; shorten the context, wait for the window to reset, or switch to another model.";
+
+/// PANEL_API `guard_large_cold`: when every account that could take this request was excluded
+/// by the large-cold quota guard, the client gets a local non-retryable 429 instead of a
+/// retryable `pool_exhausted`. Any admitted candidate (even a busy one that spilled out of
+/// `order`) or any other blocking exclusion keeps the original error. Only members that could
+/// never serve the request (missing from the snapshot, disabled, outside the key scope or
+/// tenant) are ignored.
+pub(super) fn quota_guard_rejection(
+    sched_err: &scheduler_proto::ScheduleError,
+) -> Option<CanonicalStreamError> {
+    use scheduler_proto::ExcludeReason as R;
+    let scheduler_proto::ScheduleError::PoolExhausted { explain, .. } = sched_err else {
+        return None;
+    };
+    let is_guard = |e: &scheduler_proto::ExcludedEntry| {
+        e.reason == R::QuotaExhausted && e.detail == "quota_guard_request_too_large"
+    };
+    let whole_pool = !explain.admitted_before_rank
+        && explain.order.is_empty()
+        && explain.excluded.iter().any(is_guard)
+        && explain.excluded.iter().all(|e| {
+            is_guard(e)
+                || matches!(
+                    e.reason,
+                    R::NodeMissing
+                        | R::MemberDisabled
+                        | R::NodeDisabled
+                        | R::KeyScopeFiltered
+                        | R::TenantMismatch
+                )
+        });
+    whole_pool.then(|| CanonicalStreamError {
+        code: CompactString::const_new("quota_guard_request_too_large"),
+        message: QUOTA_GUARD_REQUEST_TOO_LARGE_MESSAGE.to_owned(),
+        status: 429,
+        retryable: false,
+        is_context_length_exceeded: false,
+    })
+}
+
 /// Format a compact structured log summary and serialized JSON `error_details` from [`scheduler_proto::ScheduleError`].
 pub fn summarize_schedule_error(
     sched_err: &scheduler_proto::ScheduleError,
