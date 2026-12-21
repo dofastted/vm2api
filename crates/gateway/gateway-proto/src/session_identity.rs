@@ -2065,6 +2065,15 @@ fn codex_field<'a>(
     })
 }
 
+/// Root session a Codex request declares (`session-id`), whatever its cache key says.
+pub fn codex_root_session_id<'a>(
+    headers: &'a HeaderMap,
+    eff: &'a Value,
+    outer: Option<&'a Value>,
+) -> Option<&'a str> {
+    codex_field(headers, eff, outer, "session-id", &["session_id"])
+}
+
 /// Codex Responses child thread (`spawn_agent`, guardian, review): children share the root's
 /// `session-id` but carry their own thread ID plus a parent thread ID. Callers must apply
 /// this only to OpenAI Responses requests (Claude agents use `resolve_claude_code_agent_id`). Returns
@@ -2085,7 +2094,7 @@ pub fn resolve_codex_subthread_id(
         &["x-codex-parent-thread-id", "parent_thread_id"],
     )?;
     let thread = codex_field(headers, eff, outer, "thread-id", &["thread_id"])?;
-    let root = codex_field(headers, eff, outer, "session-id", &["session_id"]).unwrap_or(caller);
+    let root = codex_root_session_id(headers, eff, outer).unwrap_or(caller);
     (thread != root && thread != caller && thread != parent)
         .then(|| (CompactString::from(root), CompactString::from(thread)))
 }

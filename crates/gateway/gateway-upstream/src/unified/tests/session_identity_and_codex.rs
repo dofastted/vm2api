@@ -2344,16 +2344,20 @@ fn codex_audio_request(
 #[tokio::test]
 async fn codex_child_continuation_without_markers_restores_the_child_identity() {
     use http_body_util::{BodyExt, Full};
-    let (url, server) = spawn_qa_mock_server(|req| async move {
-        let _ = req.into_body().collect().await;
-        let event = json!({"type":"response.completed",
-            "response":{"id":"resp_child_review_1","status":"completed"}});
-        http::Response::builder()
-            .header("content-type", "text/event-stream")
-            .body(Full::new(Bytes::from(format!(
-                "event: response.completed\ndata: {event}\n\n"
-            ))))
-            .unwrap()
+    let turns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (url, server) = spawn_qa_mock_server(move |req| {
+        let n = turns.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        async move {
+            let _ = req.into_body().collect().await;
+            let event = json!({"type":"response.completed",
+                "response":{"id":format!("resp_child_review_{n}"),"status":"completed"}});
+            http::Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(Full::new(Bytes::from(format!(
+                    "event: response.completed\ndata: {event}\n\n"
+                ))))
+                .unwrap()
+        }
     })
     .await;
     let (runner, key, _) = codex_two_slot_runner(
@@ -2363,7 +2367,7 @@ async fn codex_child_continuation_without_markers_restores_the_child_identity() 
         true,
     );
     let child = "01a296db-eb72-7c32-8437-cdbbcb6f6c5d";
-    let turn = |id: &str, body: Value| {
+    let turn = |id: &str, kind: InboundEndpointKind, body: Value| {
         let mut headers = HeaderMap::new();
         headers.insert("session-id", HeaderValue::from_static(CODEX_ROOT));
         headers.insert(
@@ -2372,7 +2376,7 @@ async fn codex_child_continuation_without_markers_restores_the_child_identity() 
         );
         UnifiedRequestContext {
             request_id: id.into(),
-            endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+            endpoint_kind: kind,
             method: "POST".into(),
             path: "/v1/responses".into(),
             headers,
@@ -2395,6 +2399,7 @@ async fn codex_child_continuation_without_markers_restores_the_child_identity() 
     };
     let first = run(turn(
         "child-first",
+        InboundEndpointKind::OpenAiResponsesHttp,
         json!({"model":"gpt-5.4","stream":true,"prompt_cache_key":CODEX_ROOT,
             "input":[{"type":"message","role":"user","content":CODEX_TASK}],
             "client_metadata":{"session_id":CODEX_ROOT,"thread_id":child,
@@ -2406,6 +2411,7 @@ async fn codex_child_continuation_without_markers_restores_the_child_identity() 
     assert_eq!(first.subagent_parent.as_deref(), Some(CODEX_ROOT));
     let next = run(turn(
         "child-next",
+        InboundEndpointKind::OpenAiResponsesHttp,
         json!({"model":"gpt-5.4","stream":true,"prompt_cache_key":CODEX_ROOT,
             "previous_response_id":"resp_child_review_1",
             "input":[{"type":"message","role":"user","content":"continue"}]}),
@@ -2413,6 +2419,48 @@ async fn codex_child_continuation_without_markers_restores_the_child_identity() 
     .await;
     assert_eq!(next.root_session_id.as_deref(), Some(child_key.as_str()));
     assert_eq!(next.subagent_parent.as_deref(), Some(CODEX_ROOT));
+    // A guardian child keeps its `guardian:<root>` cache key on every turn. Its unmarked
+    // continuations over HTTP and the WS global fallback must still restore the child.
+    let guardian = "01a2970c-b704-7273-baa8-3060fb9ff33e";
+    let guardian_key = format!("guardian:{CODEX_ROOT}");
+    let first = run(turn(
+        "guardian-first",
+        InboundEndpointKind::OpenAiResponsesHttp,
+        json!({"model":"gpt-5.4","stream":true,"prompt_cache_key":guardian_key,
+            "input":[{"type":"message","role":"user","content":CODEX_TASK}],
+            "client_metadata":{"session_id":CODEX_ROOT,"thread_id":guardian,
+                "x-codex-parent-thread-id":CODEX_ROOT,"x-openai-subagent":"guardian"}}),
+    ))
+    .await;
+    let guardian_child = first.root_session_id.clone().unwrap();
+    assert_ne!(guardian_child, child_key);
+    assert_eq!(first.subagent_parent.as_deref(), Some(CODEX_ROOT));
+    for (id, kind, previous) in [
+        (
+            "guardian-http",
+            InboundEndpointKind::OpenAiResponsesHttp,
+            "resp_child_review_3",
+        ),
+        (
+            "guardian-ws",
+            InboundEndpointKind::OpenAiResponsesWs,
+            "resp_child_review_4",
+        ),
+    ] {
+        let mut body = json!({"model":"gpt-5.4","stream":true,
+            "prompt_cache_key":guardian_key,"previous_response_id":previous,
+            "input":[{"type":"message","role":"user","content":"continue"}]});
+        if matches!(kind, InboundEndpointKind::OpenAiResponsesWs) {
+            body["type"] = json!("response.create");
+        }
+        let next = run(turn(id, kind, body)).await;
+        assert_eq!(
+            next.root_session_id.as_deref(),
+            Some(guardian_child.as_str()),
+            "{id}"
+        );
+        assert_eq!(next.subagent_parent.as_deref(), Some(CODEX_ROOT), "{id}");
+    }
     server.abort();
 }
 
