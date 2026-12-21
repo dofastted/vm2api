@@ -162,6 +162,7 @@ pub(super) async fn check_credentials(
     headers: &HeaderMap,
     uri: &Uri,
     operation: KeyOperation,
+    mut timing: Option<&mut super::CredentialTiming>,
 ) -> Result<Option<ApiKeyAuthRecord>, Response> {
     let tokens = credentials(headers, uri);
     if tokens.is_empty() {
@@ -194,19 +195,22 @@ pub(super) async fn check_credentials(
     let deadline = tokio::time::Instant::now() + Duration::from_millis(ms);
     let mut verified = None;
     for token in &tokens {
-        let Some(key) =
-            tokio::time::timeout_at(deadline, dp.auth_store.authenticate_api_key(token))
-                .await
-                .map_err(|_| {
-                    localized_error_response(
-                        WireProtocol::OpenAiChat,
-                        504,
-                        "gateway_timeout",
-                        format!("pre-commit deadline ({ms}ms) exceeded during authentication"),
-                    )
-                })?
-                .map_err(|_| unavailable())?
-        else {
+        let began = timing.as_ref().map(|_| std::time::Instant::now());
+        let key = tokio::time::timeout_at(deadline, dp.auth_store.authenticate_api_key(token))
+            .await
+            .map_err(|_| {
+                localized_error_response(
+                    WireProtocol::OpenAiChat,
+                    504,
+                    "gateway_timeout",
+                    format!("pre-commit deadline ({ms}ms) exceeded during authentication"),
+                )
+            })?
+            .map_err(|_| unavailable())?;
+        if let (Some(timing), Some(began)) = (timing.as_deref_mut(), began) {
+            timing.lookup_us += began.elapsed().as_micros() as u64;
+        }
+        let Some(key) = key else {
             continue;
         };
         if key.key_mode == KeyMode::ImageOnly
@@ -251,6 +255,7 @@ pub(super) async fn dispatch(
                 None,
                 Some(key),
                 operation,
+                None,
             )
             .await
             {
@@ -352,6 +357,7 @@ pub(super) async fn dispatch(
             )),
             Some(key),
             operation,
+            None,
         )
         .await?;
         request
