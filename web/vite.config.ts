@@ -45,6 +45,15 @@ export default defineConfig({
               test: /[\\/]node_modules[\\/](?:@radix-ui|radix-ui)[\\/]/,
               priority: 16,
             },
+            // 小控件和它的封装放在一起，分法固定：VM 页用到哪些控件，不影响
+            // 别的页面下载什么。
+            {
+              name: (id) =>
+                `ui-${/(?:checkbox|progress)/.test(id) ? 'check' : id.match(/(label|popover|select|switch|tabs)/)?.[1]}`,
+              test: /[\\/](?:node_modules[\\/]@radix-ui[\\/]react-(?:checkbox|progress|label|popover|select|switch|tabs)[\\/].*|src[\\/]components[\\/]ui[\\/](?:label|popover|switch)\.tsx)$/,
+              includeDependenciesRecursively: false,
+              priority: 17,
+            },
             {
               name: 'vendor-radix',
               test: /[\\/]node_modules[\\/](?:@radix-ui|radix-ui)[\\/]/,
@@ -79,6 +88,19 @@ export default defineConfig({
             {
               name: 'shared-vm-ui',
               test: /[\\/]src[\\/](?:components[\\/]ui[\\/]progress\.tsx|features[\\/]pools[\\/]pool-badges\.tsx|features[\\/]vm[\\/](?:gemini-slot|openai-degradation-state)\.ts)$/,
+              includeDependenciesRecursively: false,
+              priority: 5,
+            },
+            // VM 列表和日志页首屏都要的几个小文件，合成一次请求。
+            {
+              name: 'list-ui',
+              test: /[\\/](?:src[\\/]hooks[\\/]virtual-layout\.ts|lucide-react[\\/]dist[\\/]esm[\\/]icons[\\/](?:palette|columns-3)\.js)$/,
+              includeDependenciesRecursively: false,
+              priority: 12,
+            },
+            {
+              name: 'credential-lifecycle',
+              test: /[\\/]src[\\/]features[\\/](?:lifecycles[\\/]labels|vm[\\/]credential-lifecycle-panel)\.tsx?$/,
               includeDependenciesRecursively: false,
               priority: 5,
             },

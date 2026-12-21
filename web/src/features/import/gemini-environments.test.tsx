@@ -393,7 +393,7 @@ test('Gemini shows the socket failure without claiming the service is disabled',
   expect(asUser).not.toContain('启动 Google 授权终端并开始导入')
 })
 
-test('VM details distinguish missing Antigravity files from OAuth host prerequisites', () => {
+test('VM details distinguish missing Antigravity files from OAuth host prerequisites', async () => {
   const html = showGemini(true, 'vm', 'oauth', {
     payload_state: 'not_configured',
     payload_issue: 'gemini_payload_incomplete',
@@ -428,6 +428,9 @@ test('VM details distinguish missing Antigravity files from OAuth host prerequis
     payload_state: 'installed',
     release_activated: true,
   }
+  // 账号卡按需加载：先渲染一次触发下载。
+  showGemini(true, 'vm', 'oauth', planStatus, 'admin')
+  await vi.dynamicImportSettled()
   expect(showGemini(true, 'vm', 'oauth', planStatus, 'admin')).toContain(
     '未绑定官方 OAuth'
   )
@@ -2135,6 +2138,19 @@ test('ImportPage on /import?tab=gemini does not fetch /api/panel/dashboard or mo
         q.queryKey[1] === 'dashboard'
     )
   try {
+    // 两个页签都按需加载：先各渲染一次触发下载，之后的渲染才是同步的。
+    client.setQueryData(['panel', 'me'], { role: 'admin' })
+    client.setQueryData(['panel', 'dashboard'], { vms: [] })
+    for (const tab of ['gemini', undefined]) {
+      routerSearch.tab = tab
+      renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <ImportPage />
+        </QueryClientProvider>
+      )
+    }
+    await vi.dynamicImportSettled()
+
     // 1) Admin entering /import?tab=gemini: dashboard query is disabled and OnboardFlow is not mounted
     geminiHarness.queries = []
     routerSearch.tab = 'gemini'

@@ -20,7 +20,7 @@ import {
   normalizeProviderScope,
   normalizeOptionalIdleFirstWindowSeconds,
   POOL_LOCKED_DEFAULTS,
-} from './pool-normalize'
+} from './pool-rules'
 
 function normalizePool(raw: Record<string, unknown>): SchedulerPool {
   const provider_scope = normalizeProviderScope(

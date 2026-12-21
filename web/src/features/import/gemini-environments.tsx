@@ -1,4 +1,12 @@
-import { useEffect, useId, useMemo, useRef, useState } from 'react'
+import {
+  lazy,
+  Suspense,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import type {
@@ -64,14 +72,11 @@ import {
 import { WeightTierBadge } from '@/features/pools/pool-badges'
 import { schedulerPoolsQueryOptions } from '@/features/pools/queries'
 import { GeminiMaintenanceLink } from '@/features/settings/gemini-maintenance-link'
-import { GoogleAiPlanAccountCard } from '@/features/settings/google-ai-plan-section'
 import { usersQueryOptions } from '@/features/users/queries'
 import { AutoStopBadge } from '@/features/vm/auto-stop-badge'
 import { CredentialLifecyclePanel } from '@/features/vm/credential-lifecycle-panel'
 import { geminiSlot } from '@/features/vm/gemini-slot'
-import { SubscriptionExpiryDialog } from '@/features/vm/subscription-expiry-dialog'
 import { resolveOwnerUsername } from '@/features/vm/vm-owner'
-import { VmPackageDialog } from '@/features/vm/vm-package-dialog'
 import { useVmPerms } from '@/features/vm/vm-perms'
 import {
   GEMINI_IMPORT_FORMAT_LABELS,
@@ -117,7 +122,26 @@ import {
   useGeminiMutation,
 } from './gemini-operations'
 import { GeminiProxyPanel } from './gemini-proxy-panel'
-import { GeminiTestPanel } from './gemini-test-panel'
+
+// 这几块只在打开某个环境后才用到，不进导入页和环境弹窗的首次下载。
+const GoogleAiPlanAccountCard = lazy(() =>
+  import('@/features/settings/google-ai-plan-section').then((m) => ({
+    default: m.GoogleAiPlanAccountCard,
+  }))
+)
+const SubscriptionExpiryDialog = lazy(() =>
+  import('@/features/vm/subscription-expiry-dialog').then((m) => ({
+    default: m.SubscriptionExpiryDialog,
+  }))
+)
+const VmPackageDialog = lazy(() =>
+  import('@/features/vm/vm-package-dialog').then((m) => ({
+    default: m.VmPackageDialog,
+  }))
+)
+const GeminiTestPanel = lazy(() =>
+  import('./gemini-test-panel').then((m) => ({ default: m.GeminiTestPanel }))
+)
 
 type QuotaReading = {
   remaining_fraction: number | null
@@ -1109,11 +1133,13 @@ function EnvironmentData({
                 {subExpiry ? '修改' : '设置'}
               </Button>
               {subDialogOpen ? (
-                <SubscriptionExpiryDialog
-                  vm={envVm}
-                  open={subDialogOpen}
-                  onOpenChange={setSubDialogOpen}
-                />
+                <Suspense fallback={null}>
+                  <SubscriptionExpiryDialog
+                    vm={envVm}
+                    open={subDialogOpen}
+                    onOpenChange={setSubDialogOpen}
+                  />
+                </Suspense>
               ) : null}
             </>
           ) : null}
@@ -1482,10 +1508,12 @@ function GeminiDetails({
         value='test'
         className='pt-2 data-[state=inactive]:hidden'
       >
-        <GeminiTestPanel
-          key={JSON.stringify([environment.id, environment.proxy_id])}
-          environment={environment}
-        />
+        <Suspense fallback={null}>
+          <GeminiTestPanel
+            key={JSON.stringify([environment.id, environment.proxy_id])}
+            environment={environment}
+          />
+        </Suspense>
       </TabsContent>
     </Tabs>
   )
@@ -2634,14 +2662,16 @@ export function GeminiEnvironments({
                 导出完整包
               </Button>
               {exportPackId === environment.id ? (
-                <VmPackageDialog
-                  kind='gemini'
-                  vmId={environment.id}
-                  open
-                  onOpenChange={(open) => {
-                    if (!open) setExportPackId(null)
-                  }}
-                />
+                <Suspense fallback={null}>
+                  <VmPackageDialog
+                    kind='gemini'
+                    vmId={environment.id}
+                    open
+                    onOpenChange={(open) => {
+                      if (!open) setExportPackId(null)
+                    }}
+                  />
+                </Suspense>
               ) : null}
             </>
           ) : null}
@@ -2833,14 +2863,16 @@ export function GeminiEnvironments({
         <AntigravityUsage environment={environment} />
         <GeminiBasicPrefs environment={environment} busy={busy} />
         {perms.admin ? (
-          <GoogleAiPlanAccountCard
-            envId={environment.id}
-            onRegularReauth={
-              environment.auth_method === 'oauth'
-                ? () => setReauthOpen(true)
-                : undefined
-            }
-          />
+          <Suspense fallback={null}>
+            <GoogleAiPlanAccountCard
+              envId={environment.id}
+              onRegularReauth={
+                environment.auth_method === 'oauth'
+                  ? () => setReauthOpen(true)
+                  : undefined
+              }
+            />
+          </Suspense>
         ) : null}
         {environment.auth_method === 'oauth' &&
         environment.auth_state === 'authorized' ? (

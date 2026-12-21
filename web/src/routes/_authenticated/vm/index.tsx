@@ -1,12 +1,16 @@
-import { createFileRoute } from '@tanstack/react-router'
+import { createFileRoute, getRouteApi } from '@tanstack/react-router'
 import { meQueryOptions } from '@/features/auth/queries'
+import { proxiesQueryOptions } from '@/features/proxies/queries'
 import { VmListPage } from '@/features/vm/list-page'
 import { vmsListQueryOptions } from '@/features/vm/queries'
 import { parsePlatform, type VmPlatform } from '@/features/vm/vm-platform'
 
+// 组件里直接用 Route 会让路由文件单独成块，每个页面都要多下载一次。
+const vmRoute = getRouteApi('/_authenticated/vm/')
+
 function VmListRoute() {
-  const { platform } = Route.useSearch()
-  const navigate = Route.useNavigate()
+  const { platform } = vmRoute.useSearch()
+  const navigate = vmRoute.useNavigate()
   return (
     <VmListPage
       openPlatform={platform}
@@ -38,11 +42,7 @@ export const Route = createFileRoute('/_authenticated/vm/')({
           qc.ensureQueryData(geminiInventoryOptions())
         )
         .catch(() => undefined)
-      void import('@/features/proxies/queries')
-        .then(({ proxiesQueryOptions }) =>
-          qc.ensureQueryData(proxiesQueryOptions())
-        )
-        .catch(() => undefined)
+      void qc.ensureQueryData(proxiesQueryOptions()).catch(() => undefined)
     }
     const cachedMe = qc.getQueryData(meQueryOptions().queryKey)
     if (cachedMe) {
