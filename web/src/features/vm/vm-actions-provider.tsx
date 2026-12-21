@@ -3,12 +3,28 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useNavigate } from '@tanstack/react-router'
 import type { UsageAccountRow } from '@/types/panel-usage'
 import type { Vm } from '@/types/panel-vm'
+import { BarChart3 } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
+import { slotCodeOf, slotDisplayTitle } from '@/lib/vm-kind'
+import { poolStatus } from '@/lib/vm-status'
+import { Button } from '@/components/ui/button'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
 import { ConfirmDialog } from '@/components/confirm-dialog'
+import { PlatformChip } from '@/components/platform-chip'
+import { StatusMark } from '@/components/status-mark'
 import { SupplierTagDialog } from '@/features/afo/supplier-tag-dialog'
 import { meQueryOptions } from '@/features/auth/queries'
-import type { GeminiEnvironment } from '@/features/import/gemini-environments'
+import {
+  GeminiEnvironments,
+  type GeminiEnvironment,
+} from '@/features/import/gemini-environments'
 import {
   GEMINI_INVENTORY_KEY,
   enableGeminiEnvironment,
@@ -22,6 +38,10 @@ import {
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { clearVmRestriction } from '@/features/vm/clear-restriction'
 import { vmQueryOptions, vmsListQueryOptions } from '@/features/vm/queries'
+import {
+  SchedulableSwitch,
+  vmSchedulableProps,
+} from '@/features/vm/schedulable-switch'
 import { SubscriptionExpiryDialog } from '@/features/vm/subscription-expiry-dialog'
 import {
   VmActionsContext,
@@ -31,6 +51,7 @@ import { VmAssignOwnerDialog } from '@/features/vm/vm-assign-owner-dialog'
 import { canReclaimVm, patchVmOwner } from '@/features/vm/vm-owner'
 import { VmPackageDialog } from '@/features/vm/vm-package-dialog'
 import { vmPermsFor } from '@/features/vm/vm-perms'
+import { VmSeats } from '@/features/vm/vm-rack-blade'
 import { VmReauthDialog } from '@/features/vm/vm-reauth-dialog'
 import { VmRecoveryDialog } from '@/features/vm/vm-recovery-dialog'
 import { ListTestDialog } from '@/features/vm/vm-test-dialog'
@@ -76,6 +97,11 @@ export function VmActionsProvider({
     enabled: !hasExternalSlots,
     subscribed: !hasExternalSlots,
   })
+  const [geminiTarget, setGeminiTarget] = useState<{
+    vm: Vm
+    tab: 'account' | 'proxy' | 'test'
+    reauthOpen?: boolean
+  } | null>(null)
   const [testId, setTestId] = useState<string | null>(null)
   const dialogReturnRef = useRef<HTMLElement | null>(null)
   const [statsId, setStatsId] = useState<string | null>(null)
@@ -294,25 +320,15 @@ export function VmActionsProvider({
     () => ({
       openDetail: (vm) =>
         vm.gemini
-          ? void navigate({ to: '/vm/gemini/$id', params: { id: vm.id } })
+          ? setGeminiTarget({ vm, tab: 'account' })
           : void navigate({ to: '/vm/$id', params: { id: vm.id } }),
       openTest: (vm, trigger) => {
-        if (vm.gemini)
-          return void navigate({
-            to: '/vm/gemini/$id',
-            params: { id: vm.id },
-            search: { action: 'test' },
-          })
+        if (vm.gemini) return setGeminiTarget({ vm, tab: 'test' })
         dialogReturnRef.current = trigger ?? null
         setTestId(vm.id)
       },
       openProxy: (vm) => {
-        if (vm.gemini)
-          void navigate({
-            to: '/vm/gemini/$id',
-            params: { id: vm.id },
-            search: { action: 'proxy' },
-          })
+        if (vm.gemini) setGeminiTarget({ vm, tab: 'proxy' })
       },
       ...(isAdmin
         ? {
@@ -326,11 +342,7 @@ export function VmActionsProvider({
       openStats: (vm) => setStatsId(vm.id),
       openReauth: (vm, trigger) => {
         if (vm.gemini)
-          return void navigate({
-            to: '/vm/gemini/$id',
-            params: { id: vm.id },
-            search: { action: 'reauth' },
-          })
+          return setGeminiTarget({ vm, tab: 'account', reauthOpen: true })
         dialogReturnRef.current = trigger ?? null
         setReauthId(vm.id)
       },
@@ -374,10 +386,7 @@ export function VmActionsProvider({
             openAssignOwner: (vm) => setAssignId(vm.id),
             reclaimOwner: (vm) => setReclaimTarget(vm),
             openSupplierTag: (vm) => setSupplierTagId(vm.id),
-            openSubscriptionExpiry: (vm, trigger) => {
-              dialogReturnRef.current = trigger ?? null
-              setSubExpiryId(vm.id)
-            },
+            openSubscriptionExpiry: (vm) => setSubExpiryId(vm.id),
             ownerBusyId,
           }
         : {}),
@@ -411,10 +420,66 @@ export function VmActionsProvider({
   )
 
   const recoveryVm = byId(recoveryId)
+  const liveGeminiTarget = geminiTarget
+    ? (byId(geminiTarget.vm.id) ?? geminiTarget.vm)
+    : null
 
   return (
     <VmActionsContext.Provider value={actions}>
       {children}
+      {isAdmin && geminiTarget && liveGeminiTarget ? (
+        <Dialog open onOpenChange={(open) => !open && setGeminiTarget(null)}>
+          <DialogContent className='max-h-[85dvh] overflow-y-auto sm:max-w-2xl'>
+            <DialogHeader className='space-y-2'>
+              <div className='flex flex-wrap items-center gap-2 pr-8'>
+                <PlatformChip kind='gemini' />
+                {slotCodeOf(liveGeminiTarget) ? (
+                  <span className='rounded border border-border/70 bg-muted/60 px-1.5 py-0.5 font-mono text-xs font-medium text-muted-foreground tabular-nums'>
+                    {slotCodeOf(liveGeminiTarget)}
+                  </span>
+                ) : null}
+                <DialogTitle className='truncate'>
+                  {slotDisplayTitle(liveGeminiTarget)}
+                </DialogTitle>
+                <StatusMark
+                  variant='pill'
+                  tone={poolStatus(liveGeminiTarget)}
+                />
+                <div className='ms-auto flex items-center gap-2'>
+                  <VmSeats vm={liveGeminiTarget} compact />
+                  <SchedulableSwitch
+                    {...vmSchedulableProps(liveGeminiTarget)}
+                  />
+                  <Button
+                    type='button'
+                    size='sm'
+                    variant='outline'
+                    className='h-7 gap-1 px-2 text-xs'
+                    onClick={() => setStatsId(liveGeminiTarget.id)}
+                  >
+                    <BarChart3 className='size-3.5' />
+                    查看统计
+                  </Button>
+                </div>
+              </div>
+              <DialogDescription>
+                Gemini 宿主环境
+                {slotCodeOf(liveGeminiTarget)
+                  ? ` · ${slotCodeOf(liveGeminiTarget)}`
+                  : ''}
+                {' · '}
+                {liveGeminiTarget.id}
+              </DialogDescription>
+            </DialogHeader>
+            <GeminiEnvironments
+              key={`${liveGeminiTarget.id}:${geminiTarget.tab}:${geminiTarget.reauthOpen ? 'reauth' : 'view'}`}
+              environmentId={liveGeminiTarget.id}
+              initialTab={geminiTarget.tab}
+              initialReauthOpen={Boolean(geminiTarget.reauthOpen)}
+            />
+          </DialogContent>
+        </Dialog>
+      ) : null}
       {perms.test && (
         <ListDialogSessions
           items={items}
@@ -524,7 +589,6 @@ export function VmActionsProvider({
           />
           <SubscriptionExpiryDialog
             vm={byId(subExpiryId)}
-            returnFocusRef={dialogReturnRef}
             open={subExpiryId != null}
             onOpenChange={(open) => !open && setSubExpiryId(null)}
           />

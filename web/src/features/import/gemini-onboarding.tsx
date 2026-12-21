@@ -17,11 +17,7 @@ import {
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import type { GeminiEnvironment } from './gemini-environments'
-import {
-  GEMINI_INVENTORY_KEY,
-  geminiResource,
-  useGeminiWrite,
-} from './gemini-operations'
+import { GEMINI_INVENTORY_KEY, geminiResource } from './gemini-operations'
 
 export type GeminiOnboardingStepName =
   'token_exchange' | 'init' | 'probe_models' | 'smoke_chat'
@@ -186,9 +182,7 @@ const STATUS_TEXT: Record<GeminiOnboardingStatus, string> = {
   failed: '失败',
 }
 
-function allowsFallbackActionUrl(
-  errorCode: string | null | undefined
-): boolean {
+function allowsFallbackActionUrl(errorCode: string | null | undefined): boolean {
   return (
     errorCode === 'gemini_account_verification_required' ||
     errorCode === 'gemini_account_suspended' ||
@@ -221,9 +215,7 @@ export function GeminiOnboardingSteps({
           shown === 'failed' && allowsFallbackActionUrl(step.error_code)
         const validation =
           safeGoogleValidationUrl(step.validation_url) ??
-          (allowFallback
-            ? safeGoogleValidationUrl(fallbackValidationUrl)
-            : null)
+          (allowFallback ? safeGoogleValidationUrl(fallbackValidationUrl) : null)
         const appeal =
           safeGoogleAppealUrl(step.appeal_url) ??
           (allowFallback ? safeGoogleAppealUrl(fallbackAppealUrl) : null)
@@ -380,8 +372,6 @@ export function GeminiOnboardingProgress({
   const client = useQueryClient()
   const [retryError, setRetryError] = useState<string | null>(null)
   const [retrying, setRetrying] = useState(false)
-  const retryPending = useRef(false)
-  const begin = useGeminiWrite()
   const [attempt, setAttempt] = useState(initial)
   const [generation, setGeneration] = useState(0)
   const [polledRun, setPolledRun] = useState<{
@@ -392,13 +382,7 @@ export function GeminiOnboardingProgress({
   const doneRef = useRef(false)
   const syncedFailureKeyRef = useRef<string | null>(null)
   const query = useQuery({
-    queryKey: [
-      'panel',
-      'gemini-onboarding',
-      environmentId,
-      attempt?.run_id,
-      generation,
-    ],
+    queryKey: ['panel', 'gemini-onboarding', environmentId, attempt?.run_id, generation],
     queryFn: ({ signal }) => fetchGeminiOnboarding(environmentId, signal),
     refetchOnMount: 'always',
     retry: false,
@@ -418,23 +402,21 @@ export function GeminiOnboardingProgress({
   useEffect(() => {
     if (!polledRunId) return
     setPolledRun((previous) => {
-      if (
-        previous?.environmentId === environmentId &&
-        previous.generation === generation
-      ) {
+      if (previous?.environmentId === environmentId && previous.generation === generation) {
         return previous
       }
       return { environmentId, generation, runId: polledRunId }
     })
   }, [environmentId, generation, polledRunId])
   // Legacy hosts omit run_id and reuse started_at across retries.
-  const runId =
-    attempt?.run_id ||
-    (polledRun?.environmentId === environmentId &&
-    polledRun.generation === generation
+  const runId = attempt?.run_id ||
+    (polledRun?.environmentId === environmentId && polledRun.generation === generation
       ? polledRun.runId
       : undefined)
-  const stale = fresh && runId && query.data?.onboarding?.run_id !== runId
+  const stale =
+    fresh &&
+    runId &&
+    query.data?.onboarding?.run_id !== runId
   const current = fresh && !stale ? query.data : undefined
   const onboarding = current?.onboarding ?? attempt ?? null
   const environment = current?.environment
@@ -469,22 +451,16 @@ export function GeminiOnboardingProgress({
   }, [failedSyncKey, client])
 
   const retry = async () => {
-    if (retryPending.current) return
-    retryPending.current = true
     syncedFailureKeyRef.current = null
     setRetrying(true)
     setRetryError(null)
-    const finish = begin?.('重试账号接入验证')
     try {
       const reset = await retryGeminiOnboarding(environmentId, true)
-      finish?.('success')
       setAttempt(reset.onboarding)
       setGeneration((previous) => previous + 1)
     } catch (error) {
-      finish?.('error')
       setRetryError(retryErrorText(error))
     } finally {
-      retryPending.current = false
       setRetrying(false)
     }
   }
@@ -594,10 +570,7 @@ export function GeminiOnboardingPanel({
 export function GeminiOnboardingNotice({
   environment,
 }: {
-  environment: Pick<
-    GeminiEnvironment,
-    'id' | 'onboarding' | 'onboarding_gate'
-  > & {
+  environment: Pick<GeminiEnvironment, 'id' | 'onboarding' | 'onboarding_gate'> & {
     validation_url?: string | null
     appeal_url?: string | null
     account?: {
@@ -608,16 +581,12 @@ export function GeminiOnboardingNotice({
 }) {
   const client = useQueryClient()
   const [busy, setBusy] = useState(false)
-  const retryPending = useRef(false)
   const [error, setError] = useState<string | null>(null)
   const notice = onboardingNotice(environment)
-  const begin = useGeminiWrite()
   if (!notice) return null
   const ob = environment.onboarding
   const failedStep =
-    ob?.status === 'failed' && ob.current_step
-      ? ob.steps[ob.current_step]
-      : undefined
+    ob?.status === 'failed' && ob.current_step ? ob.steps[ob.current_step] : undefined
   const allowFallback =
     notice.tone === 'failed' && allowsFallbackActionUrl(failedStep?.error_code)
   const validation =
@@ -639,20 +608,14 @@ export function GeminiOnboardingNotice({
           : null))
       : null
   const retry = async () => {
-    if (retryPending.current) return
-    retryPending.current = true
     setBusy(true)
     setError(null)
-    const finish = begin?.('重试账号接入验证')
     try {
       await retryGeminiOnboarding(environment.id, true)
       await client.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY })
-      finish?.('success')
     } catch (e) {
-      finish?.('error')
       setError(retryErrorText(e))
     } finally {
-      retryPending.current = false
       setBusy(false)
     }
   }

@@ -15,6 +15,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
+import { CragLicenseEditor } from '@/features/vm/crag-license-editor'
 import { vmCragLicenseQueryOptions } from '@/features/vm/queries'
 import { isActiveVmPointer } from './active-vm'
 import { restoreDialogFocus } from './dialog-focus'
@@ -22,11 +23,6 @@ import { NodeChip } from './node-chip'
 import { useSessionPanel } from './use-session-panel'
 import { shellBindings } from './vm-shell-bindings'
 
-const CragLicenseEditor = lazy(() =>
-  import('./crag-license-editor').then((m) => ({
-    default: m.CragLicenseEditor,
-  }))
-)
 const VmMaintenance = lazy(() => import('./detail-maintenance'))
 const VmDesktopCard = lazy(() =>
   import('./vm-desktop-card').then((m) => ({ default: m.VmDesktopCard }))

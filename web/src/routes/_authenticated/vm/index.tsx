@@ -1,6 +1,5 @@
 import { createFileRoute } from '@tanstack/react-router'
 import { meQueryOptions } from '@/features/auth/queries'
-import { proxiesQueryOptions } from '@/features/proxies/queries'
 import { VmListPage } from '@/features/vm/list-page'
 import { vmsListQueryOptions } from '@/features/vm/queries'
 
@@ -15,7 +14,11 @@ export const Route = createFileRoute('/_authenticated/vm/')({
           qc.ensureQueryData(geminiInventoryOptions())
         )
         .catch(() => undefined)
-      void qc.ensureQueryData(proxiesQueryOptions()).catch(() => undefined)
+      void import('@/features/proxies/queries')
+        .then(({ proxiesQueryOptions }) =>
+          qc.ensureQueryData(proxiesQueryOptions())
+        )
+        .catch(() => undefined)
     }
     const cachedMe = qc.getQueryData(meQueryOptions().queryKey)
     if (cachedMe) {

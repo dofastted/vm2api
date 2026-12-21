@@ -47,7 +47,7 @@ import { StatusMark } from '@/components/status-mark'
 import { AutoStopBadge } from './auto-stop-badge'
 import { CredentialLifecycleStrip } from './credential-lifecycle-panel'
 import { GeminiRowDetailQuota } from './gemini-account-quota'
-import { geminiCapacity } from './gemini-slot'
+import { vmHealthQueryOptions, type VmHealthRange } from './queries'
 import { riskFg } from './usage-meter'
 import {
   ClaudeQuotaObservations,
@@ -58,7 +58,6 @@ import { useVmActions } from './vm-actions-context'
 import type { VmPageTheme } from './vm-page-theme'
 import { useVmPerms } from './vm-perms'
 import { summaryWindows, vmWindows } from './vm-rack-model'
-import { vmHealthQueryOptions, type VmHealthRange } from './vm-stats-model'
 import { windowTiming } from './window-timing'
 
 const CARD = 'min-w-0 rounded-lg border bg-card p-3'
@@ -743,9 +742,7 @@ function QuickLookSummary({
   now: number
   onOpenDetail: () => void
 }) {
-  if (vm.gemini) {
-    return <GeminiQuickLookSummary vm={vm} onOpenDetail={onOpenDetail} />
-  }
+  if (vm.gemini) return null
   const quickWindows = summaryWindows(vm, now)
   const today = vmTodayStats(vm, accounts)
   const occ = vmSessionOccupancy(vm)
@@ -875,6 +872,17 @@ export function VmRowDetail({
     >
       <div className='mb-2 flex flex-wrap items-center justify-between gap-2'>
         <RowDetailAccountStatus vm={vm} />
+        {vm.gemini ? (
+          <Button
+            type='button'
+            variant='link'
+            size='sm'
+            className='h-6 px-0 text-xs'
+            onClick={onOpenDetail}
+          >
+            打开完整详情 →
+          </Button>
+        ) : null}
       </div>
       <QuickLookSummary
         vm={vm}

@@ -1,4 +1,4 @@
-import { useEffect, useState, type RefObject } from 'react'
+import { useEffect, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
 import { Button } from '@/components/ui/button'
@@ -18,7 +18,6 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { usersQueryOptions } from '@/features/users/queries'
-import { restoreDialogFocus } from '@/features/vm/dialog-focus'
 import {
   assignableUsers,
   resolveOwnerUsername,
@@ -29,14 +28,12 @@ export function VmAssignOwnerDialog({
   vm,
   open,
   pending,
-  returnFocusRef,
   onOpenChange,
   onConfirm,
 }: {
   vm: Vm | null
   open: boolean
   pending?: boolean
-  returnFocusRef?: RefObject<HTMLElement | null>
   onOpenChange: (open: boolean) => void
   onConfirm: (userId: string) => void
 }) {
@@ -46,28 +43,23 @@ export function VmAssignOwnerDialog({
   })
   const options = assignableUsers(users.data?.items)
   const [userId, setUserId] = useState('')
-  const vmId = vm?.id
-  const owner = vm?.owner_user_id
 
   useEffect(() => {
-    if (!open || !vmId) return
+    if (!open || !vm) return
     const list = assignableUsers(users.data?.items)
-    const current = String(owner || '').trim()
+    const current = String(vm.owner_user_id || '').trim()
     if (current && list.some((u) => u.id === current)) {
       setUserId(current)
       return
     }
     setUserId(list[0]?.id || '')
-  }, [open, vmId, owner, users.data?.items])
+  }, [open, vm?.id, vm?.owner_user_id, users.data?.items])
 
   const empty = !users.isLoading && options.length === 0
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent
-        className='sm:max-w-md'
-        onCloseAutoFocus={restoreDialogFocus(returnFocusRef)}
-      >
+      <DialogContent className='sm:max-w-md'>
         <DialogHeader>
           <DialogTitle>分配给租户</DialogTitle>
           <DialogDescription>

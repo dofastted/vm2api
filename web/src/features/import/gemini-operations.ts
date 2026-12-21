@@ -1,11 +1,4 @@
 import {
-  createContext,
-  useContext,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-} from 'react'
-import {
   keepPreviousData,
   queryOptions,
   useIsMutating,
@@ -16,6 +9,7 @@ import {
 } from '@tanstack/react-query'
 import { api, isApiError } from '@/lib/api'
 import { PROXIES_QUERY_KEY } from '@/features/proxies/queries'
+import type { GeminiOAuthImportPayload } from './gemini-account-import'
 import type { GeminiEnvironment, GeminiInventory } from './gemini-environments'
 
 export const GEMINI_ROOT = '/api/panel/gemini'
@@ -239,81 +233,43 @@ export function geminiSeatsFullText(limit: number) {
   return `每条代理的 Gemini 环境名额都已占用（每条 ${limit} 个）。`
 }
 
+/**
+ * Batch import: the row for each of `count` new accounts. The chosen row first,
+ * then the other rows with free Gemini seats in list order, one entry per free
+ * seat; `null` means no seat is left. Unknown seats put every account on the
+ * chosen row, as before.
+ */
+export function geminiBatchProxyIds(
+  chosenId: string,
+  rows: readonly { id: string }[],
+  count: number,
+  seats: GeminiSeats | null | undefined
+): (string | null)[] {
+  if (!seats) return Array.from({ length: count }, () => chosenId || null)
+  const chosen = rows.find((proxy) => proxy.id === chosenId)
+  const ordered = chosen
+    ? [chosen, ...rows.filter((proxy) => proxy.id !== chosenId)]
+    : rows
+  const out: (string | null)[] = []
+  for (const proxy of ordered) {
+    const free = geminiSeatsOf(proxy.id, seats).free
+    for (let taken = 0; taken < free && out.length < count; taken += 1) {
+      out.push(proxy.id)
+    }
+  }
+  while (out.length < count) out.push(null)
+  return out
+}
+
 export function useGeminiBusy() {
   return useIsMutating(mutationFilter) > 0
 }
 
-export type GeminiWriteResult =
-  'success' | 'error' | 'cancelled' | 'unknown' | 'changed'
-export type BeginGeminiWrite = (
-  action: string
-) => (result: GeminiWriteResult, detached?: boolean) => void
-
-export const GeminiWriteContext = createContext<BeginGeminiWrite | undefined>(
-  undefined
-)
-
-/** 绑定到发起请求的面板实例。库存恢复后新挂载的同 ID 面板无法接收旧实例的结果。 */
-export function useGeminiWrite() {
-  const begin = useContext(GeminiWriteContext)
-  const mounted = useRef(false)
-  useLayoutEffect(() => {
-    mounted.current = true
-    return () => {
-      mounted.current = false
-    }
-  }, [])
-  return useMemo<BeginGeminiWrite | undefined>(() => {
-    if (!begin) return
-    return (action) => {
-      const finish = begin(action)
-      return (result, detached) => finish(result, detached || !mounted.current)
-    }
-  }, [begin])
-}
-
-type WriteOptions<T, V> = Omit<
-  UseMutationOptions<T, Error, V, ReturnType<BeginGeminiWrite> | undefined>,
-  'onMutate'
-> & {
-  write?: string | ((variables: V) => string | undefined)
-}
-
-// 使用 mutation 自身的生命周期，组件卸载后逐次 mutate 的回调不会再执行。
-export function trackedGeminiMutationOptions<T, V>(
-  begin: BeginGeminiWrite | undefined,
-  { write, ...options }: WriteOptions<T, V>
-): UseMutationOptions<T, Error, V, ReturnType<BeginGeminiWrite> | undefined> {
-  if (!begin || !write) return options
-  return {
-    ...options,
-    onMutate: (variables) => {
-      const action = typeof write === 'function' ? write(variables) : write
-      return action ? begin(action) : undefined
-    },
-    onSettled: async (data, error, variables, finish, context) => {
-      try {
-        await options.onSettled?.(data, error, variables, finish, context)
-      } finally {
-        const failed =
-          error ||
-          (data &&
-            typeof data === 'object' &&
-            'ok' in data &&
-            data.ok === false)
-        finish?.(failed ? 'error' : 'success')
-      }
-    },
-  }
-}
-
-export function useTrackedGeminiMutation<T, V>(options: WriteOptions<T, V>) {
-  return useMutation(trackedGeminiMutationOptions(useGeminiWrite(), options))
-}
-
-export function useGeminiMutation<T, V>(options: WriteOptions<T, V>) {
+export function useGeminiMutation<T, V>(
+  options: UseMutationOptions<T, Error, V>
+) {
   const client = useQueryClient()
-  const mutation = useTrackedGeminiMutation({
+  const mutation = useMutation({
     ...options,
     ...mutationFilter,
     networkMode: 'always',
@@ -321,13 +277,9 @@ export function useGeminiMutation<T, V>(options: WriteOptions<T, V>) {
   })
   return {
     ...mutation,
-    mutate: (
-      variables: V,
-      callbacks?: Parameters<typeof mutation.mutate>[1]
-    ) => {
+    mutate: (variables: V) => {
       // The mutation cache marks pending synchronously, including before a UI rerender.
-      if (!client.isMutating(mutationFilter))
-        mutation.mutate(variables, callbacks)
+      if (!client.isMutating(mutationFilter)) mutation.mutate(variables)
     },
   }
 }
@@ -483,6 +435,19 @@ export function fetchGeminiPackage(id: string) {
   return api<Record<string, unknown>>(`${geminiResource(id)}/package`, {
     method: 'GET',
     cache: 'no-store',
+  })
+}
+
+export function reauthorizeGeminiWithRt(
+  id: string,
+  oauthAccount: GeminiOAuthImportPayload
+) {
+  return api<GeminiEnvironment>(`${geminiResource(id)}/authorization`, {
+    method: 'PUT',
+    body: JSON.stringify({
+      mode: 'refresh_token',
+      oauth_account: oauthAccount,
+    }),
   })
 }
 

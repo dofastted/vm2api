@@ -46,7 +46,6 @@ import { accountStatus, vmRunning } from '@/lib/vm-status'
 import {
   fmtHitPct,
   fmtWindowSpan,
-  usageAccountForVm,
   vmTodayStats,
   vmWeekOutcome,
   vmWindowCosts,
@@ -67,18 +66,14 @@ import { VmCostByModel } from '@/features/vm/detail-cost-by-model'
 import { OpenaiWindowStats, periodOf } from '@/features/vm/detail-overview-tab'
 import { VmLifetimeMetric } from '@/features/vm/detail-section-primitives'
 import { vmTodayCounts } from '@/features/vm/detail-today'
+import { vmStatsDetailQueryOptions } from '@/features/vm/queries'
 import { riskFg, UsageMeter } from '@/features/vm/usage-meter'
 import {
   ClaudeQuotaObservations,
   VmQuotaActions,
 } from '@/features/vm/usage-windows'
-import { codexWindowMode, vmWindows } from '@/features/vm/vm-rack-model'
+import { vmWindows } from '@/features/vm/vm-rack-model'
 import {
-  geminiSharedWindows,
-  geminiSampleTime,
-  geminiSnapshotStale,
-  fmtClock,
-  vmStatsDetailQueryOptions,
   projectionView,
   summarizeUsageStats,
   type StatsDayPoint,
@@ -493,7 +488,7 @@ type WindowCell = {
   pct: number | null
   /** 起止或重置时刻。 */
   when: string
-  cost: number | null
+  cost: number
   requests: number | null
   tokens: number | null
 }
@@ -508,7 +503,7 @@ const periodTokens = (p: VmBillingPeriod) =>
 function WindowLine({ cell }: { cell: WindowCell }) {
   const { pct } = cell
   const nums = [
-    cell.cost == null ? '—' : fmtUsd(cell.cost, 2),
+    fmtUsd(cell.cost, 2),
     cell.requests == null ? null : `${fmtNum(cell.requests)} req`,
     cell.tokens == null ? null : `${fmtTokens(cell.tokens)} tok`,
   ].filter(Boolean)
@@ -589,39 +584,29 @@ function closedCell(label: string, w: VmClosedWindow | null | undefined) {
   } satisfies WindowCell
 }
 
-/** 上个窗口靠后端在窗口翻转时归档，翻转前没有记录。 */
+/**
+ * 额度窗口：上个窗口 / 当前窗口各含 5H 与 7D，第三张是本窗口预计剩余 5H。
+ * 上个窗口靠后端在窗口翻转时归档，翻转前没有记录。
+ */
 function QuotaWindows({
   vm,
-  stale,
   accounts,
   billing,
   loading,
 }: {
   vm: Vm
-  stale: boolean
   accounts?: UsageAccountRow[]
   billing: VmDetailPayload['billing']
   loading: boolean
 }) {
   const now = useNow()
   const hasToken = Boolean(vm.has_token)
-  const account = vm.gemini && usageAccountForVm(vm, accounts)
-  const fallback = vm.gemini
-    ? {
-        h5: account?.window_5h_cost ?? vm.window_5h_cost ?? null,
-        d7: account?.window_7d_cost ?? vm.window_7d_cost ?? null,
-      }
-    : vmWindowCosts(vm, accounts)
-  const windows = vm.gemini
-    ? geminiSharedWindows(vm.gemini, now, stale)
-    : vmWindows(vm, now)
-  const sampled =
-    vm.gemini && windows.length ? geminiSampleTime(vm.gemini) : null
+  const fallback = vmWindowCosts(vm, accounts)
   const live: Record<string, VmBillingPeriod | null | undefined> = {
     '5h': billing?.window_5h,
     '7d': billing?.window_7d,
   }
-  const current: WindowCell[] = windows.map((w) => {
+  const current: WindowCell[] = vmWindows(vm, now).map((w) => {
     const period = live[w.key]
     const clock = hasToken ? fmtResetClock(w.reset) : null
     const left = hasToken ? resetCountdown(w.reset, now) : null
@@ -641,27 +626,19 @@ function QuotaWindows({
       tokens: period ? periodTokens(period) : null,
     }
   })
-  const weeklyOnly = codexWindowMode(vm) === 'weekly_only'
   const prev = [
-    ['5H', billing?.prev_window_5h],
-    ['7D', billing?.prev_window_7d],
-  ] as const
-  const proj = weeklyOnly
-    ? null
-    : projectionView(
-        billing?.window_5h_projection,
-        vm.estimate_5h,
-        Boolean(billing?.prev_window_5h)
-      )
+    closedCell('5H', billing?.prev_window_5h),
+    closedCell('7D', billing?.prev_window_7d),
+  ]
+  const proj = projectionView(
+    billing?.window_5h_projection,
+    vm.estimate_5h,
+    Boolean(billing?.prev_window_5h)
+  )
   const spent5 = live['5h']?.total_cost ?? fallback.h5
 
   return (
-    <div
-      className={cn(
-        'grid gap-3',
-        weeklyOnly ? 'lg:grid-cols-2' : 'lg:grid-cols-3'
-      )}
-    >
+    <div className='grid gap-3 lg:grid-cols-3'>
       <WindowCard
         tone='bg-slate-500/15 text-slate-600 dark:text-slate-300'
         icon={<History />}
@@ -671,21 +648,20 @@ function QuotaWindows({
         {loading ? (
           <Skeleton className='h-32 rounded-lg' />
         ) : (
-          prev.map(([label, record]) => {
-            const cell = closedCell(label, record)
-            if (cell) return <WindowLine key={cell.key} cell={cell} />
-            if (weeklyOnly && label === '5H') return null
-            return (
-              <div key={label} className='min-w-0 space-y-1'>
+          prev.map((cell, i) =>
+            cell ? (
+              <WindowLine key={cell.key} cell={cell} />
+            ) : (
+              <div key={i} className='min-w-0 space-y-1'>
                 <span className='text-xs font-medium text-muted-foreground'>
-                  {label}
+                  {i === 0 ? '5H' : '7D'}
                 </span>
                 <p className='text-[11px] text-muted-foreground'>
                   暂无记录 · 窗口翻转后开始记录
                 </p>
               </div>
             )
-          })
+          )
         )}
       </WindowCard>
 
@@ -695,11 +671,6 @@ function QuotaWindows({
         title='当前窗口'
         meta='官方价'
       >
-        {sampled != null ? (
-          <p className='text-xs text-muted-foreground'>
-            最近采样 {fmtClock(sampled)}
-          </p>
-        ) : null}
         {current.length ? (
           current.map((cell) => <WindowLine key={cell.key} cell={cell} />)
         ) : (
@@ -713,51 +684,46 @@ function QuotaWindows({
         </div>
       </WindowCard>
 
-      {proj && (
-        <WindowCard
-          tone='bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
-          icon={<Hourglass />}
-          title='预计剩余 5H 额度'
-        >
-          {loading ? (
-            <Skeleton className='h-32 rounded-lg' />
-          ) : (
-            <>
-              <div>
-                <p
-                  className={cn(
-                    'text-2xl leading-tight font-bold tabular-nums',
-                    proj.remaining == null &&
-                      'text-[color:var(--text-tertiary)]'
-                  )}
-                >
-                  {proj.remaining == null ? '—' : fmtUsd(proj.remaining, 2)}
-                </p>
-                <p className='mt-1 text-[11px] text-muted-foreground'>
-                  {proj.basis}
-                </p>
-              </div>
-              <dl className='space-y-1.5 text-xs'>
-                <div className='flex justify-between gap-3'>
-                  <dt className='text-muted-foreground'>本窗口已花</dt>
-                  <dd className='font-mono tabular-nums'>
-                    {spent5 == null ? '—' : fmtUsd(spent5, 2)}
-                  </dd>
-                </div>
-                <div className='flex justify-between gap-3'>
-                  <dt className='text-muted-foreground'>窗口总额度</dt>
-                  <dd className='font-mono tabular-nums'>
-                    {proj.total == null ? '—' : `≈ ${fmtUsd(proj.total, 2)}`}
-                  </dd>
-                </div>
-              </dl>
-              <p className='mt-auto text-[11px] text-[color:var(--text-tertiary)]'>
-                按官方价估算；账号在网关外使用会偏低
+      <WindowCard
+        tone='bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+        icon={<Hourglass />}
+        title='预计剩余 5H 额度'
+      >
+        {loading ? (
+          <Skeleton className='h-32 rounded-lg' />
+        ) : (
+          <>
+            <div>
+              <p
+                className={cn(
+                  'text-2xl leading-tight font-bold tabular-nums',
+                  proj.remaining == null && 'text-[color:var(--text-tertiary)]'
+                )}
+              >
+                {proj.remaining == null ? '—' : fmtUsd(proj.remaining, 2)}
               </p>
-            </>
-          )}
-        </WindowCard>
-      )}
+              <p className='mt-1 text-[11px] text-muted-foreground'>
+                {proj.basis}
+              </p>
+            </div>
+            <dl className='space-y-1.5 text-xs'>
+              <div className='flex justify-between gap-3'>
+                <dt className='text-muted-foreground'>本窗口已花</dt>
+                <dd className='font-mono tabular-nums'>{fmtUsd(spent5, 2)}</dd>
+              </div>
+              <div className='flex justify-between gap-3'>
+                <dt className='text-muted-foreground'>窗口总额度</dt>
+                <dd className='font-mono tabular-nums'>
+                  {proj.total == null ? '—' : `≈ ${fmtUsd(proj.total, 2)}`}
+                </dd>
+              </div>
+            </dl>
+            <p className='mt-auto text-[11px] text-[color:var(--text-tertiary)]'>
+              按官方价估算；账号在网关外使用会偏低
+            </p>
+          </>
+        )}
+      </WindowCard>
     </div>
   )
 }
@@ -765,11 +731,9 @@ function QuotaWindows({
 export function StatsBody({
   vm: slot,
   accounts,
-  stale = Boolean(slot.gemini && geminiSnapshotStale(slot.gemini)),
 }: {
   vm: Vm
   accounts?: UsageAccountRow[]
-  stale?: boolean
 }) {
   const detail = useQuery(
     vmStatsDetailQueryOptions(slot.id, Boolean(slot.gemini))
@@ -869,7 +833,6 @@ export function StatsBody({
 
       <QuotaWindows
         vm={vm}
-        stale={stale}
         accounts={accounts}
         billing={billing}
         loading={detail.isLoading}

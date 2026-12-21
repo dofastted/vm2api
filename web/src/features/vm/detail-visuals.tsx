@@ -1,16 +1,12 @@
 import { useId } from 'react'
-import type { VmDetailPayload } from '@/types/panel-vm'
-import { Activity, ChartColumn, KeyRound, Power, RefreshCw } from 'lucide-react'
-import { fmtNum, fmtUsd } from '@/lib/format'
+import { Activity, KeyRound, Power, RefreshCw } from 'lucide-react'
+import { fmtNum } from '@/lib/format'
 import { cn } from '@/lib/utils'
-import { Button } from '@/components/ui/button'
 import {
-  EVENT_DOT_CLS,
   ringToneForPct,
   type RingTone,
   type VmRecentEvent,
 } from '@/features/vm/detail-events'
-import { summarizeUsageStats } from './vm-stats-model'
 
 export function EventIcon({ kind }: { kind: VmRecentEvent['kind'] }) {
   switch (kind) {
@@ -25,42 +21,6 @@ export function EventIcon({ kind }: { kind: VmRecentEvent['kind'] }) {
     default:
       return <Activity className='size-3.5' aria-hidden='true' />
   }
-}
-
-export function RecentEvents({ events }: { events: VmRecentEvent[] }) {
-  return events.length > 0 ? (
-    <ol className='space-y-4'>
-      {events.slice(0, 4).map((ev, idx, arr) => (
-        <li key={ev.id} className='relative flex items-start gap-3 text-sm'>
-          {idx < arr.length - 1 ? (
-            <span
-              aria-hidden='true'
-              className='absolute top-8 bottom-[-14px] left-[13px] w-px bg-border'
-            />
-          ) : null}
-          <span
-            className={cn(
-              'relative z-[1] grid size-7 shrink-0 place-items-center rounded-full',
-              EVENT_DOT_CLS[ev.tone]
-            )}
-          >
-            <EventIcon kind={ev.kind} />
-          </span>
-          <div className='min-w-0 flex-1'>
-            <strong className='block text-sm font-semibold'>{ev.title}</strong>
-            <p className='mt-0.5 text-xs text-muted-foreground'>{ev.detail}</p>
-          </div>
-          <time className='shrink-0 pt-0.5 text-xs text-muted-foreground tabular-nums'>
-            {ev.timeText}
-          </time>
-        </li>
-      ))}
-    </ol>
-  ) : (
-    <p className='py-6 text-center text-xs text-muted-foreground'>
-      暂无近期探测、凭据或诊断时间记录
-    </p>
-  )
 }
 
 const RING_STROKE: Record<RingTone, string> = {
@@ -271,89 +231,5 @@ export function SevenDayRequestsChart({
         })}
       </figcaption>
     </figure>
-  )
-}
-export function SevenDayRequestsCard({
-  detail,
-  now,
-  onOpenStats,
-}: {
-  detail?: VmDetailPayload | null
-  now: number
-  onOpenStats: (trigger: HTMLElement) => void
-}) {
-  const usageStats = detail?.billing?.usage_stats
-  const recent7 = usageStats?.history?.length
-    ? summarizeUsageStats({ days: 7, history: usageStats.history }, now)
-    : null
-  const hasHistory =
-    recent7 &&
-    usageStats?.history.some((row) =>
-      recent7.points.some((p) => p.day === row.day)
-    )
-  const points: DailyRequestPoint[] =
-    hasHistory && Number.isFinite(recent7.summary.requests)
-      ? recent7.points.map((p) => ({
-          day: p.day,
-          label: p.label.replace('-', '/'),
-          requests: p.requests,
-          errors: p.errors,
-        }))
-      : []
-
-  const totalRequestsText =
-    hasHistory && Number.isFinite(recent7.summary.requests)
-      ? fmtNum(recent7.summary.requests)
-      : '—'
-  const successRate =
-    hasHistory &&
-    recent7.summary.requests > 0 &&
-    Number.isFinite(recent7.summary.errors)
-      ? `${Math.max(0, Math.min(100, ((recent7.summary.requests - recent7.summary.errors) / recent7.summary.requests) * 100)).toFixed(1)}%`
-      : '—'
-  const totalCostText =
-    hasHistory && Number.isFinite(recent7.summary.cost)
-      ? fmtUsd(recent7.summary.cost, 2)
-      : '—'
-
-  return (
-    <section className='min-w-0 rounded-xl border bg-card p-5'>
-      <div className='mb-4 flex min-h-8 items-center justify-between gap-2'>
-        <h2 className='text-[17px] font-semibold'>近 7 天请求</h2>
-        <Button
-          type='button'
-          variant='ghost'
-          size='sm'
-          className='h-8 gap-1.5 px-2 text-xs text-[color:var(--select-fg)] hover:bg-[color:var(--select-surface)] hover:text-[color:var(--select-fg)]'
-          onClick={(e) => onOpenStats(e.currentTarget)}
-        >
-          <ChartColumn className='size-3.5' aria-hidden='true' />
-          查看统计
-        </Button>
-      </div>
-
-      <div className='grid grid-cols-3 gap-3'>
-        <div className='min-w-0'>
-          <span className='text-xs text-muted-foreground'>请求总数</span>
-          <b className='mt-1 block truncate text-xl leading-tight font-semibold tracking-tight tabular-nums sm:text-[26px]'>
-            {totalRequestsText}
-          </b>
-        </div>
-        <div className='min-w-0'>
-          <span className='text-xs text-muted-foreground'>成功率</span>
-          <b className='mt-1 block truncate text-xl leading-tight font-semibold tracking-tight tabular-nums sm:text-2xl'>
-            {successRate}
-          </b>
-        </div>
-        <div className='min-w-0'>
-          <span className='text-xs text-muted-foreground'>费用 · 官方价</span>
-          <b className='mt-1 block truncate text-xl leading-tight font-semibold tracking-tight tabular-nums sm:text-2xl'>
-            {totalCostText}
-          </b>
-        </div>
-      </div>
-
-      <SevenDayRequestsChart points={points} className='mt-4' />
-    </section>
   )
 }

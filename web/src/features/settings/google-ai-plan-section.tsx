@@ -29,7 +29,6 @@ import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { SettingRow } from '@/components/setting-row'
-import type { BeginGeminiWrite } from '@/features/import/gemini-operations'
 import { flushStepperCommits } from './int-input'
 import { ChipGroup, DraftIntInput, PaneSection } from './scheduler-controls'
 
@@ -542,7 +541,6 @@ const GAP_TIMEOUT_FIELDS = [
  */
 type GoogleAiPlanAccountCardProps = {
   envId: string
-  beginWrite?: BeginGeminiWrite
   standalone?: boolean
   title?: string
   onDeleteStandalone?: (id: string) => void
@@ -558,7 +556,6 @@ export function GoogleAiPlanAccountCard(props: GoogleAiPlanAccountCardProps) {
 
 function GoogleAiPlanAccountCardBody({
   envId,
-  beginWrite,
   standalone = false,
   title,
   onDeleteStandalone,
@@ -632,7 +629,6 @@ function GoogleAiPlanAccountCardBody({
   }, [sessionId, sessionState, envId, refreshStatus])
 
   const setTransport = async (mode: GoogleAiPlanTransportMode) => {
-    const finish = beginWrite?.('切换官方转发链路')
     setBusyAction('transport')
     try {
       await api(
@@ -642,11 +638,9 @@ function GoogleAiPlanAccountCardBody({
           body: JSON.stringify({ transport_mode: mode }),
         }
       )
-      finish?.('success')
       toast.success(`已切换请求链路：${formatTransportLabel(mode)}`)
       refreshStatus()
     } catch (err) {
-      finish?.('error')
       toast.error(errorMessage(err, '切换请求链路失败'))
     } finally {
       setBusyAction(null)
@@ -654,13 +648,6 @@ function GoogleAiPlanAccountCardBody({
   }
 
   const startOAuth = async () => {
-    if (oauthClientMissing) {
-      toast.info(
-        'Google AI Plan OAuth 未配置（仅用于独立 Google AI Plan 模式，不影响常规 Antigravity / CRAGGemini 授权）'
-      )
-      return
-    }
-    const finish = beginWrite?.('生成官方 OAuth 授权链接')
     setBusyAction('oauth_start')
     setTestResult(null)
     try {
@@ -668,12 +655,10 @@ function GoogleAiPlanAccountCardBody({
         `/api/panel/gemini/google-ai-plan/environments/${encodeURIComponent(envId)}/oauth/start`,
         { method: 'POST', body: JSON.stringify({}) }
       )
-      finish?.(res.ok === false ? 'error' : 'success')
       setSession(res.session)
       setCallbackUrl('')
       toast.success('已生成官方 OAuth + PKCE + DPoP 授权链接')
     } catch (err) {
-      finish?.('error')
       toast.error(errorMessage(err, '启动 Google AI Plan 授权失败'))
     } finally {
       setBusyAction(null)
@@ -687,7 +672,6 @@ function GoogleAiPlanAccountCardBody({
       return
     }
     setBusyAction('oauth_complete')
-    const finish = beginWrite?.('完成官方 OAuth 授权')
     try {
       const res = await api<{
         ok: boolean
@@ -703,7 +687,6 @@ function GoogleAiPlanAccountCardBody({
           }),
         }
       )
-      finish?.(res.ok === false ? 'error' : 'success')
       setSession(res.session)
       setCallbackUrl('')
       toast.success(
@@ -711,7 +694,6 @@ function GoogleAiPlanAccountCardBody({
       )
       refreshStatus()
     } catch (err) {
-      finish?.('error')
       toast.error(errorMessage(err, '完成授权失败'))
     } finally {
       setBusyAction(null)
@@ -719,24 +701,15 @@ function GoogleAiPlanAccountCardBody({
   }
 
   const refreshToken = async () => {
-    if (oauthClientMissing) {
-      toast.info(
-        'Google AI Plan OAuth 未配置，请先在「设置 → Gemini → 官方转发链路」配置 OAuth Client ID 与 Secret'
-      )
-      return
-    }
-    const finish = beginWrite?.('刷新官方访问令牌')
     setBusyAction('oauth_refresh')
     try {
       await api(
         `/api/panel/gemini/google-ai-plan/environments/${encodeURIComponent(envId)}/oauth/refresh`,
         { method: 'POST', body: JSON.stringify({}) }
       )
-      finish?.('success')
       toast.success('已通过 ES256 DPoP 刷新访问令牌')
       refreshStatus()
     } catch (err) {
-      finish?.('error')
       toast.error(errorMessage(err, '刷新令牌失败'))
     } finally {
       setBusyAction(null)
@@ -744,14 +717,12 @@ function GoogleAiPlanAccountCardBody({
   }
 
   const unbindOAuth = async (): Promise<boolean> => {
-    const finish = beginWrite?.('解绑官方 OAuth')
     setBusyAction('oauth_unbind')
     try {
       await api(
         `/api/panel/gemini/google-ai-plan/environments/${encodeURIComponent(envId)}/oauth`,
         { method: 'DELETE' }
       )
-      finish?.('success')
       setSession(null)
       setTestResult(null)
       setStandaloneUnbindConfirm(false)
@@ -759,7 +730,6 @@ function GoogleAiPlanAccountCardBody({
       refreshStatus()
       return true
     } catch (err) {
-      finish?.('error')
       toast.error(errorMessage(err, '解绑失败'))
       return false
     } finally {
@@ -776,14 +746,12 @@ function GoogleAiPlanAccountCardBody({
   }
 
   const runProbe = async () => {
-    const finish = beginWrite?.('探测官方代理')
     setBusyAction('probe')
     try {
       const res = await api<ProbeResponse>(
         `/api/panel/gemini/google-ai-plan/environments/${encodeURIComponent(envId)}/probe`,
         { method: 'POST', body: JSON.stringify({}) }
       )
-      finish?.(res.ok ? 'success' : 'error')
       setProbeResult(res)
       if (res.ok) {
         toast.success(`代理探测连通（${res.latency_ms}ms）`)
@@ -791,7 +759,6 @@ function GoogleAiPlanAccountCardBody({
         toast.error(res.error || '代理探测失败')
       }
     } catch (err) {
-      finish?.('error')
       const msg = errorMessage(err, '代理探测失败')
       setProbeResult({
         ok: false,
@@ -807,7 +774,6 @@ function GoogleAiPlanAccountCardBody({
   }
 
   const runTestChat = async () => {
-    const finish = beginWrite?.('测试官方链路')
     setBusyAction('test_chat')
     setTestResult(null)
     try {
@@ -821,12 +787,10 @@ function GoogleAiPlanAccountCardBody({
           }),
         }
       )
-      finish?.(res.ok ? 'success' : 'error')
       setTestResult(res)
       if (res.ok) toast.success(`官方链路测试成功（${res.latency_ms}ms）`)
       else toast.error(res.error || '测试失败')
     } catch (err) {
-      finish?.('error')
       const msg = errorMessage(err, '官方链路测试失败')
       setTestResult({
         ok: false,
