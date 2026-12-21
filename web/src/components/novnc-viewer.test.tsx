@@ -210,6 +210,109 @@ describe('NoVncViewer active-tab scoping and paste status', () => {
     expect(toast.success).toHaveBeenCalledWith('桌面剪贴板已同步到本机')
   })
 
+  describe('first-connect retries', () => {
+    // 连接副作用用 window.setTimeout 排重连；这里把回调收进来手动触发，不依赖真实计时。
+    const timers: Array<() => void> = []
+    const onPhase = vi.fn()
+    let lastCleanup: (() => void) | undefined
+
+    function stubTimers() {
+      vi.stubGlobal('window', {
+        isSecureContext: true,
+        location: { origin: 'https://panel.example' },
+        setTimeout: (fn: () => void) => {
+          timers.push(fn)
+          return timers.length
+        },
+        clearTimeout: vi.fn(),
+      })
+    }
+    async function mount() {
+      state.cursor = 0
+      state.refCursor = 0
+      state.effects = []
+      state.refs[0] = { current: hostNode }
+      renderToStaticMarkup(
+        <NoVncViewer
+          ticketPath='/api/panel/vms/vm-1/desktop-ticket'
+          socketPath='/api/panel/vms/vm-1/desktop/ws'
+          active={true}
+          onPhase={onPhase}
+        />
+      )
+      cleanups = state.effects.map((effect) => effect())
+      lastCleanup = cleanups[cleanups.length - 1] as (() => void) | undefined
+      await Promise.resolve()
+      await Promise.resolve()
+    }
+    const settle = async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    }
+    const errors = () => onPhase.mock.calls.filter((c) => c[0] === 'error')
+
+    beforeEach(() => {
+      timers.length = 0
+      onPhase.mockReset()
+      stubTimers()
+    })
+
+    it('reconnects with a fresh ticket while the desktop is still starting', async () => {
+      await mount()
+      expect(state.rfb).not.toBeNull()
+      const first = state.rfb
+
+      // 伴生容器刚启动，VNC 套接字还没出现：对端在握手前直接关掉连接。
+      first?.listeners.get('disconnect')?.({ detail: { clean: false } })
+      expect(errors()).toEqual([])
+      expect(onPhase).toHaveBeenLastCalledWith(
+        'connecting',
+        expect.stringContaining('第 2 次')
+      )
+      expect(timers).toHaveLength(1)
+
+      timers[0]()
+      await settle()
+      expect(state.rfb).not.toBeNull()
+      expect(state.rfb).not.toBe(first)
+      state.rfb?.listeners.get('connect')?.({})
+      expect(onPhase).toHaveBeenLastCalledWith('open', '')
+
+      // 连上之后再断开不重连：沿用原来的「桌面不可用：连接中断」。
+      state.rfb?.listeners.get('disconnect')?.({ detail: { clean: false } })
+      expect(errors()).toEqual([['error', '连接中断']])
+      expect(timers).toHaveLength(1)
+    })
+
+    it('gives up with a message that says it retried', async () => {
+      await mount()
+      for (let attempt = 0; attempt < 12; attempt++) {
+        state.rfb?.listeners.get('disconnect')?.({ detail: { clean: false } })
+        expect(errors()).toEqual([])
+        expect(timers).toHaveLength(attempt + 1)
+        timers[attempt]()
+        await settle()
+      }
+      state.rfb?.listeners.get('disconnect')?.({ detail: { clean: false } })
+      expect(errors()).toEqual([
+        ['error', '连接中断（已自动重试 12 次，桌面容器仍未就绪）'],
+      ])
+      expect(timers).toHaveLength(12)
+    })
+
+    it('stops retrying once the viewer is closed', async () => {
+      await mount()
+      state.rfb?.listeners.get('disconnect')?.({ detail: { clean: false } })
+      expect(timers).toHaveLength(1)
+      lastCleanup?.()
+      const closed = state.rfb
+      timers[0]()
+      await settle()
+      expect(state.rfb).toBe(closed)
+      expect(closed?.disconnect).toHaveBeenCalled()
+    })
+  })
+
   it('distinguishes sent vs fallback_clipboard paste outcomes for toolbar feedback', async () => {
     const handleRef: { current: NoVncHandle | null } = { current: null }
     renderViewer({ active: true, handleRef })
