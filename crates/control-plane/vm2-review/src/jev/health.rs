@@ -4,7 +4,7 @@
 //! Targets and pauses keep Node 2.0.205's semantics (jev-intercept.mjs `pauseJevKey`,
 //! `activePause`, `resumeJevKeys`, `rearmJevKeys`): a target is `url + "\0" + api_key`
 //! (`jevKeyId`); an authoritative-lane 401 pauses a key-bearing target until it is resumed (panel
-//! resume, a passing probe, or a save that touches `api_keys`/`api_key`); 429/529 put it in a
+//! resume, a passing probe, or re-adding the target in a key edit); 429/529 put it in a
 //! cooldown of 30s / 60s / 120s / 300s by strike count, after which it is tried again. A review
 //! success clears a cooldown. A response that arrives late (it was in flight when the 401 came)
 //! never lifts or shortens a 401 pause. Pauses survive config changes. Network/host errors never
@@ -262,18 +262,19 @@ impl JudgeHealth {
         Self::default()
     }
 
-    /// Install the configured targets. Unknown targets get fresh stats; targets no longer
-    /// configured are dropped (bounded memory). `api_keys_changed` mirrors Node's
-    /// `applyJevPatch`: when the save touched `api_keys`/`api_key`, every target still
-    /// configured is re-armed (`rearmJevKeys`).
+    /// Install the configured targets. A key edit re-arms newly added URL/key pairs, including
+    /// previously removed pairs. Unchanged targets keep their pauses and backoff counts.
     pub fn configure(&self, targets: &[JudgeTarget], api_keys_changed: bool) {
+        let mut entries = self.entries.lock();
         if api_keys_changed {
             let mut pauses = self.pauses.lock();
             for t in targets {
-                pauses.remove(&t.id());
+                let id = t.id();
+                if !entries.contains_key(&id) {
+                    pauses.remove(&id);
+                }
             }
         }
-        let mut entries = self.entries.lock();
         let mut order = Vec::with_capacity(targets.len());
         let mut next = HashMap::with_capacity(targets.len());
         for t in targets {

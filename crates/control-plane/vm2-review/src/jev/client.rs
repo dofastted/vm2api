@@ -7,9 +7,8 @@
 //! Built on [`super::cache`] (single flight + pass/block TTLs, DIFFERENCES D2) and
 //! [`super::health`] (per-key statistics and the paused-key map, D3). The paused-key map is Node's:
 //! process-wide, shared by both lanes, written only by the authoritative lane, kept across config
-//! changes; a 429/529 cooldown ends by itself, and any pause is cleared by a success, by
-//! [`JevClient::resume`] (panel resume), or for the configured targets by a save that touches
-//! `api_keys` / `api_key` ([`JevClient::configure`] with `api_keys_changed`).
+//! changes. A 429/529 cooldown expires or ends on success. A 401 pause requires a panel resume,
+//! a passing probe, or re-adding the target in a key edit.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -353,9 +352,7 @@ impl JevClient {
         &self.caches
     }
 
-    /// Install a (normalized) config: health targets follow it; when the save touched
-    /// `api_keys` / `api_key` the configured targets are re-armed (`rearmJevKeys`). Pauses of
-    /// targets no longer configured are kept, as in Node.
+    /// Install a normalized config. Explicit key edits re-arm only newly configured targets.
     pub fn configure(&self, config: &JevConfig, api_keys_changed: bool) {
         let health: Vec<JudgeTarget> = jev_targets(&config.api_keys, &config.base_url)
             .iter()

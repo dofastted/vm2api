@@ -329,8 +329,8 @@ pub fn is_typesafe_base(base: &str) -> bool {
 }
 
 pub fn is_typesafe_key_line(line: &str) -> bool {
-    let target = line.split_whitespace().next().unwrap_or_default();
-    !target.starts_with("https://") && !target.starts_with("http://") || is_typesafe_base(target)
+    let (base, _) = split_key_line(&w(line));
+    base.is_empty() || is_typesafe_base(&lossy(&base))
 }
 
 fn official_targets(base: Option<&Value>, keys: &Value, endpoints: Option<&Value>) -> bool {
@@ -1386,7 +1386,7 @@ pub enum PatchOutcome {
 }
 
 /// `applyJevPatch(settings, body)` without the side effects: the caller writes `stored` to the
-/// `jev_intercept` setting and, when `api_keys_changed`, re-arms retired keys
+/// `jev_intercept` setting and, when `api_keys_changed`, re-arms newly configured targets
 /// ([`super::client::JevClient::configure`]).
 pub fn apply_jev_patch(
     b: &JevBuiltins,

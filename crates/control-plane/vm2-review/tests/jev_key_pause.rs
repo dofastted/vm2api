@@ -187,6 +187,51 @@ async fn saving_timeout_with_unchanged_endpoint_keeps_auth_and_rate_limit_pauses
 }
 
 #[tokio::test]
+async fn editing_another_endpoint_preserves_the_first_keys_pause() {
+    for status in [401, 429, 529] {
+        let (client, judge, clock, cfg) = setup(status);
+        let mut saved = save(
+            &client,
+            &cfg,
+            r#"{"endpoints":[{"base_url":"https://judge.example"},{"base_url":"https://b.example","api_keys":["sk-judge-test-2"]}]}"#,
+        );
+        client
+            .classify_raw(&w("first review"), Some(&saved), None)
+            .await;
+        let first = JudgeTarget {
+            url: "https://judge.example/v1/systemone".into(),
+            api_key: KEY.into(),
+        };
+        let pause = || client.health().retired_status_at(&first, clock.now_ms());
+        assert_eq!(pause(), Some(status));
+        for (text, keys, expected_key) in [
+            ("after clearing B", vec![], ""),
+            (
+                "after replacing B",
+                vec!["sk-judge-test-3"],
+                "sk-judge-test-3",
+            ),
+        ] {
+            let patch = serde_json::json!({"endpoints": [
+                {"base_url":"https://judge.example", "from_base_url":"https://judge.example"},
+                {"base_url":"https://b.example", "from_base_url":"https://b.example", "api_keys":keys, "append":false}
+            ]});
+            saved = save(&client, &saved, &patch.to_string());
+            assert_eq!(pause(), Some(status));
+            client.classify_raw(&w(text), Some(&saved), None).await;
+            assert_eq!(
+                *judge.last_target.lock(),
+                ("https://b.example/v1/systemone".into(), expected_key.into())
+            );
+        }
+        let config = JevConfig::from_normalized(&saved);
+        let fp = first.fingerprint();
+        assert_eq!(client.resume(&config, &fp), vec![fp]);
+        assert_eq!(pause(), None);
+    }
+}
+
+#[tokio::test]
 async fn a_keyless_secondary_endpoint_receives_its_own_unauthenticated_request() {
     let (client, judge, _, cfg) = setup(429);
     let saved = save(
@@ -228,7 +273,7 @@ fn the_settings_page_replaces_a_key_through_endpoints() {
     };
 
     // `model-settings.tsx` sends one row per address; "clear saved" replaces its keys (and the
-    // save re-arms the configured targets).
+    // save re-arms the new targets).
     let (keys, changed) = keys_after(
         r#"{"base_url":"https://judge.example","endpoints":[{"base_url":"https://judge.example","from_base_url":"https://judge.example","api_keys":["sk-judge-test-2"],"append":false},{"base_url":"https://judge-2.example","api_keys":["sk-judge-test-3"],"append":true}]}"#,
     );
