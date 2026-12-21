@@ -77,6 +77,8 @@ test_path=e2e_gateway::request_quota::dispatch
 export DISPATCH_BURST=6 DISPATCH_COUNT=84
 if [[ ${1:-} == --dual ]]; then
   KIN_EXECUTION_BOARD=redis "$bin" request_quota:: --test-threads=1 --nocapture >"$out/shared-quota.log" 2>&1
+  timeout 60s "$bin" --exact "$test_path::dual::repeated_caller_id" --ignored --nocapture >"$out/repeat.log" 2>&1
+  grep -q 'test result: ok. 1 passed' "$out/repeat.log"
   for mode in uncoordinated shared; do
     DISPATCH_MODE="$mode" timeout 60s "$bin" --exact "$test_path::dual::held_streams" --ignored --nocapture >"$out/held-$mode.log" 2>&1
     grep -E 'before release|third headers|epoch loss' "$out/held-$mode.log"

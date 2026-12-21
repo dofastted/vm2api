@@ -642,8 +642,19 @@ async fn handle_unified_http_inner(
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default()
         .to_owned();
+    // A caller can reuse a correlation ID while an earlier stream is still
+    // open. Never let that select a cached scheduler reply or merge PG log
+    // rows for two independently admitted operations. Generate once, before
+    // the cancellation guard, quota hold and any transport retries.
+    let separate_ingress = parts.headers.contains_key("x-request-id")
+        && (dp.failover.engine().has_execution_board() || api_key.effective_quota_requests() > 0);
+    let ingress_id = if separate_ingress {
+        CompactString::from(uuid::Uuid::new_v4().to_string())
+    } else {
+        req_id.clone()
+    };
     let u_ctx = UnifiedRequestContext {
-        request_id: req_id.clone(),
+        request_id: ingress_id.clone(),
         endpoint_kind,
         method: parts.method.as_str().to_owned(),
         path: parts.uri.path().to_owned(),
@@ -669,6 +680,15 @@ async fn handle_unified_http_inner(
                 pre_commit_keepalive,
             )
             .await
+    };
+    let identify = |mut response: Response| {
+        if separate_ingress
+            && response.extensions().get::<NodeProxiedResponse>().is_none()
+            && let Ok(id) = HeaderValue::from_str(ingress_id.as_str())
+        {
+            response.headers_mut().insert("x-kin-ingress-id", id);
+        }
+        response
     };
     let result = match keepalive_plan {
         None => exec.await,
@@ -698,12 +718,12 @@ async fn handle_unified_http_inner(
                 }
                 PreCommitRace::Committed(rx) => {
                     // A committed 200 stream keeps its RPM reservation, like any streamed reply.
-                    return committed_sse_response(rx, inflight, conc_permit);
+                    return identify(committed_sse_response(rx, inflight, conc_permit));
                 }
             }
         }
     };
-    match result {
+    let response = match result {
         Ok(UnifiedExecutionOutcome::FallbackToNode) => {
             drop(conc_permit);
             if let Some(reservation) = rpm_reservation {
@@ -750,7 +770,8 @@ async fn handle_unified_http_inner(
             }
             resp
         }
-    }
+    };
+    identify(response)
 }
 
 /// Maps a unified-dataplane error to the client error (and optional `Retry-After` seconds).

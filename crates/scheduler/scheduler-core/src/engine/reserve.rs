@@ -20,6 +20,10 @@ pub(super) enum Authorization {
 }
 
 impl SchedulerEngine {
+    pub fn has_execution_board(&self) -> bool {
+        self.execution.get().is_some()
+    }
+
     /// Install once during gateway startup, before accepting any requests.
     pub fn install_execution_board(
         &self,
