@@ -26,7 +26,7 @@ impl RequestHold {
     }
 }
 
-fn hint(cache: &GatewayCache, key: &str) -> String {
+pub(super) fn hint(cache: &GatewayCache, key: &str) -> String {
     cache.redis_key(&format!("quota:requests:full:{key}"))
 }
 
@@ -93,10 +93,13 @@ impl GatewayAuthStore {
         &self,
         key_id: &str,
         request_id: &str,
+        hint_clear: bool,
     ) -> Result<Option<Arc<dyn AuthStore>>, StoreError> {
         tracing::debug!(target: "gateway_dispatch::quota_start", %request_id);
         let marker = hint(&self.cache, key_id);
-        if let Some(mut conn) = self.cache.state_redis_connection() {
+        // A positive hint could have expired during risk checks. Re-read it.
+        // A missed update on a clear hint still reaches the same PG row lock.
+        if !hint_clear && let Some(mut conn) = self.cache.state_redis_connection() {
             let full: Option<bool> = self
                 .cache
                 .state_redis_op(async {

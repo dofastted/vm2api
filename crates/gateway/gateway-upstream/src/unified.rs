@@ -397,6 +397,29 @@ impl FailoverRunner {
         pre_commit_keepalive: Option<Arc<std::sync::atomic::AtomicBool>>,
         ws_replay: Option<ResponseMetadata>,
     ) -> Result<UnifiedExecutionOutcome, GatewayError> {
+        self.execute_unified_admitted(
+            ctx,
+            ingress_started_at,
+            ingress_deadline,
+            inflight_token,
+            pre_commit_keepalive,
+            ws_replay,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_unified_admitted(
+        &self,
+        ctx: UnifiedRequestContext,
+        ingress_started_at: Option<Instant>,
+        ingress_deadline: Option<Instant>,
+        inflight_token: Option<Arc<dyn std::any::Any + Send + Sync>>,
+        pre_commit_keepalive: Option<Arc<std::sync::atomic::AtomicBool>>,
+        ws_replay: Option<ResponseMetadata>,
+        quota_hint_clear: bool,
+    ) -> Result<UnifiedExecutionOutcome, GatewayError> {
         let started_at = Instant::now();
         let mut cancel_guard = ClientCancelDropGuard::new(
             Arc::clone(self.engine()),
@@ -420,6 +443,7 @@ impl FailoverRunner {
             inflight_token,
             pre_commit_keepalive,
             ws_replay,
+            quota_hint_clear,
             cancel_guard.state_mut(),
         ))
         .await;
@@ -437,6 +461,7 @@ impl FailoverRunner {
         inflight_token: Option<Arc<dyn std::any::Any + Send + Sync>>,
         pre_commit_keepalive: Option<Arc<std::sync::atomic::AtomicBool>>,
         ws_replay: Option<ResponseMetadata>,
+        quota_hint_clear: bool,
         cancel_state: &mut ClientCancelDropState,
     ) -> Result<UnifiedExecutionOutcome, GatewayError> {
         let inbound_proto = ctx.endpoint_kind.wire_protocol();
@@ -646,8 +671,11 @@ impl FailoverRunner {
         {
             let reservation = tokio::time::timeout_at(
                 tokio::time::Instant::from_std(deadline),
-                self.auth_store()
-                    .reserve_request_quota(&ctx.api_key.id, &ctx.request_id),
+                self.auth_store().reserve_after_admission(
+                    &ctx.api_key.id,
+                    &ctx.request_id,
+                    quota_hint_clear,
+                ),
             )
             .await;
             match reservation {
