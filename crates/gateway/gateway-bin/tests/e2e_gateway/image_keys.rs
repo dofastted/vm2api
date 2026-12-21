@@ -731,6 +731,19 @@ async fn panel_request(app: &Router, req: Builder, body: Value) -> (u16, Value) 
     (status.as_u16(), result)
 }
 
+fn codex_image_response() -> Value {
+    json!({
+        "created": 1, "model": "gpt-image-2-codex", "size": "1024x1024",
+        "quality": "low", "output_format": "png", "background": "opaque",
+        "data": [{"b64_json": PNG}],
+        "usage": {
+            "input_tokens": 10, "output_tokens": 100, "total_tokens": 110,
+            "input_tokens_details": {"text_tokens": 10, "image_tokens": 0},
+            "output_tokens_details": {"image_tokens": 100}
+        }
+    })
+}
+
 async fn panel_issue_and_call(
     pg: &TestPg,
     app: &Router,
@@ -845,7 +858,10 @@ async fn panel_issue_and_call(
             json!({"data":[{"b64_json":PNG}],"usage":{"input_tokens":10,"output_tokens":100,"input_tokens_details":{"text_tokens":10,"image_tokens":0},"output_tokens_details":{"image_tokens":100}}}),
         )
     };
-    let mock = Router::new().route("/internal/v1/accounts/o/ops/{op}", post(images));
+    let mock = Router::new().route(
+        "/internal/v1/accounts/o/ops/{op}",
+        post(|| async { Json(codex_image_response()) }),
+    );
     let gem = Router::new()
         .route(
             "/infer-admit",
@@ -1140,12 +1156,13 @@ async fn panel_issue_and_call(
             .await
             .unwrap();
         let id = res.headers()["x-request-id"].to_str().unwrap().to_owned();
-        assert_eq!(res.status(), 200, "{}", res.text().await.unwrap());
+        assert_eq!(res.status(), 200, "{model}");
+        assert!(res.json::<Value>().await.unwrap()["data"][0]["b64_json"] == PNG);
         let row = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 if let Some(row) = db
                     .query_opt(
-                        "SELECT image_billing_snapshot, vm_id, account_id FROM usage_logs WHERE request_id=$1",
+                        "SELECT image_billing_snapshot, vm_id, account_id, total_cost FROM usage_logs WHERE request_id=$1",
                         &[&id],
                     )
                     .await
@@ -1159,6 +1176,7 @@ async fn panel_issue_and_call(
         .await
         .unwrap();
         assert_eq!(row.get::<_, Value>(0)["actual_usd"], 0.04, "{model}");
+        assert_eq!(row.get::<_, f64>(3), 0.04, "{model}");
         assert_eq!(
             row.get::<_, Option<String>>(1).as_deref(),
             Some(vm),
@@ -1361,9 +1379,13 @@ async fn image_only_bridges_and_images_use_native_image_ops_and_confirmed_tcp_wr
     let google = UnixListener::bind(dir.join("craggemini.sock")).unwrap();
     async fn codex_images(Json(v): Json<Value>) -> axum::response::Response {
         let body = &v["body"];
-        assert_eq!(body["model"], "gpt-image-2.6-flare");
         assert!(body.get("messages").is_none() && body.get("input").is_none());
         let prompt = body["prompt"].as_str().unwrap();
+        let expected_model = match prompt {
+            "codex base" => "gpt-image-2",
+            _ => "gpt-image-2.6-flare",
+        };
+        assert_eq!(body["model"], expected_model);
         let usage = json!({"input_tokens":10,"output_tokens":100,"input_tokens_details":{"text_tokens":10,"image_tokens":0},"output_tokens_details":{"image_tokens":100}});
         if body["stream"] == true {
             let frame = format!(
@@ -1389,6 +1411,8 @@ async fn image_only_bridges_and_images_use_native_image_ops_and_confirmed_tcp_wr
             body["n"].as_u64().unwrap_or(1)
         };
         let output = match prompt {
+            "codex base" | "codex flare" => codex_image_response(),
+            "wrong model" => json!({"model":"gpt-image-2","data":[{"b64_json":PNG}]}),
             "empty" => json!({"data":[]}),
             "error" => json!({"error":{"message":"failed"},"data":[{"b64_json":PNG}]}),
             "disconnect" => {
@@ -1480,6 +1504,19 @@ async fn image_only_bridges_and_images_use_native_image_ops_and_confirmed_tcp_wr
     let image = "images/generations";
     for (path, body, status, delivered) in [
         (
+            image,
+            json!({"model":gpt,"prompt":"codex flare","n":1}),
+            200,
+            1,
+        ),
+        (
+            image,
+            json!({"model":"gpt-image-2","prompt":"codex base","n":1}),
+            200,
+            1,
+        ),
+        (image, json!({"model":gpt,"prompt":"wrong model"}), 502, 0),
+        (
             "chat/completions",
             json!({"model":gpt,"messages":[{"role":"user","content":"draw"}]}),
             200,
@@ -1542,14 +1579,27 @@ async fn image_only_bridges_and_images_use_native_image_ops_and_confirmed_tcp_wr
         assert!(id.starts_with("img_") && ids.insert(id.clone()));
         let code = result.status();
         let text = result.text().await.unwrap();
-        assert_eq!(code, status, "{body} {text}");
+        assert_eq!(code, status, "{path} {}", body["model"]);
+        let log = wait_log(&id).await;
+        if matches!(body["prompt"].as_str(), Some("codex base" | "codex flare")) {
+            let result: Value = serde_json::from_str(&text).unwrap();
+            assert!(result["data"][0]["b64_json"] == PNG);
+            let row = db
+                .query_one(
+                    "SELECT model, total_cost FROM usage_logs WHERE request_id=$1",
+                    &[&id],
+                )
+                .await
+                .unwrap();
+            assert_eq!(row.get::<_, String>(0), body["model"]);
+            assert_eq!(row.get::<_, f64>(1), 0.04);
+        }
         if path == "chat/completions" {
             assert!(text.contains("data:image/png;base64,"), "{text}");
         }
         if path == "responses" {
             assert!(text.contains("image_generation_call"));
         }
-        let log = wait_log(&id).await;
         assert_eq!(log["delivered_images"], delivered, "{body} {log}");
         assert_eq!(log["actual_usd"], 0.04 * delivered as f64);
         assert_eq!(log["charged_requests"], delivered.min(1));
