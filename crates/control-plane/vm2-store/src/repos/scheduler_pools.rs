@@ -274,6 +274,7 @@ pub struct SchedulerPool {
     pub allowed_models_json: String,
     pub prompt_mask_mode: String,
     pub claude_client_policy: Option<String>,
+    pub reject_foreign_session: Option<String>,
     pub config_version: i64,
     pub members: Vec<PoolMember>,
     pub created_at: String,
@@ -341,6 +342,7 @@ impl SchedulerPool {
             allowed_models_json,
             prompt_mask_mode,
             claude_client_policy,
+            reject_foreign_session: r.try_get("reject_foreign_session").unwrap_or(None),
             config_version: if cv == 0 { 1 } else { cv },
             members,
             created_at: r.get("created_at"),
@@ -887,6 +889,11 @@ impl SchedulerPoolsRepo {
             Box::new(to_i64(num("config_version", 1.0))?),
             Box::new(js.str_or("created_at").unwrap_or_else(|| now.clone())),
             Box::new(js.str_or("updated_at").unwrap_or_else(|| now.clone())),
+            Box::new(
+                js.get("reject_foreign_session")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            ),
         ];
         let sql = "INSERT INTO scheduler_pools (id, slug, name, description, enabled, exclusive_members, provider_scope, \
              plan_tags_json, pool_role, sort_order, fallback_pool_id, allow_cross_prompt_fallback, intra_tier_strategy, \
@@ -894,9 +901,9 @@ impl SchedulerPoolsRepo {
              machine_ttl_seconds, session_sticky_enabled, session_ttl_seconds, session_busy_wait_ms, \
              session_overflow_policy, unbound_idle_first_window_seconds, system_prompt_mode, system_prompt_preset, \
              system_prompt_text, client_system_policy, jev_profile, required_runtime_capabilities_json, \
-             allowed_models_json, prompt_mask_mode, claude_client_policy, config_version, created_at, updated_at) \
+             allowed_models_json, prompt_mask_mode, claude_client_policy, config_version, created_at, updated_at, reject_foreign_session) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, \
-             $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36)";
+             $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37)";
         {
             let c = self.store.db().write().await?;
             c.execute(sql, &refs(&params))
@@ -1046,6 +1053,13 @@ impl SchedulerPoolsRepo {
             Box::new(claude_client_policy),
             Box::new(now),
             Box::new(id.to_string()),
+            Box::new(if p.defined("reject_foreign_session") {
+                p.get("reject_foreign_session")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            } else {
+                ex.reject_foreign_session.clone()
+            }),
         ];
         let sql = "UPDATE scheduler_pools SET slug = $1, name = $2, description = $3, enabled = $4, \
              exclusive_members = $5, provider_scope = $6, plan_tags_json = $7, pool_role = $8, sort_order = $9, \
@@ -1056,7 +1070,7 @@ impl SchedulerPoolsRepo {
              unbound_idle_first_window_seconds = $23, system_prompt_mode = $24, system_prompt_preset = $25, \
              system_prompt_text = $26, client_system_policy = $27, jev_profile = $28, \
              required_runtime_capabilities_json = $29, allowed_models_json = $30, prompt_mask_mode = $31, \
-             claude_client_policy = $32, config_version = config_version + 1, updated_at = $33 \
+             claude_client_policy = $32, reject_foreign_session = $35, config_version = config_version + 1, updated_at = $33 \
              WHERE id = $34";
         tx.execute(sql, &refs(&params))
             .await

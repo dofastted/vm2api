@@ -818,6 +818,18 @@ pub fn validate_pool_input(
     out.insert("allowed_models".into(), allowed_models);
     out.insert("prompt_mask_mode".into(), json!(prompt_mask_mode));
     out.insert("claude_client_policy".into(), claude_client_policy);
+    let foreign = raw
+        .get("reject_foreign_session")
+        .or_else(|| ex("reject_foreign_session"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    if !foreign.is_null() && !matches!(foreign.as_str(), Some("off" | "observe" | "enforce")) {
+        return Err(bad(
+            "invalid_reject_foreign_session",
+            "外来会话策略必须是 null、off、observe 或 enforce",
+        ));
+    }
+    out.insert("reject_foreign_session".into(), foreign);
     Ok(out)
 }
 
@@ -3316,6 +3328,37 @@ mod saturation_attribute_tests {
         assert_eq!(
             attribute_saturation(Some(&reasons), Some(&node)),
             vec!["kernel_busy", "rpm_full"]
+        );
+    }
+
+    #[test]
+    fn foreign_session_override_inherits_and_survives_partial_updates() {
+        use super::validate_pool_input;
+        let pool = json!({"name":"Claude", "slug":"claude", "provider_scope":"anthropic", "system_prompt_mode":"inherit_global", "reject_foreign_session":"observe"});
+        let patched =
+            validate_pool_input(&json!({"name":"Renamed"}), Some(&pool), &json!({})).unwrap();
+        assert_eq!(patched["reject_foreign_session"], "observe");
+        for v in [
+            json!(null),
+            json!("off"),
+            json!("observe"),
+            json!("enforce"),
+        ] {
+            let out = validate_pool_input(
+                &json!({"reject_foreign_session":v}),
+                Some(&pool),
+                &json!({}),
+            )
+            .unwrap();
+            assert_eq!(out["reject_foreign_session"], v);
+        }
+        assert!(
+            validate_pool_input(
+                &json!({"reject_foreign_session":true}),
+                Some(&pool),
+                &json!({})
+            )
+            .is_err()
         );
     }
 

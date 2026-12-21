@@ -146,6 +146,22 @@ pub fn pool(body: &Value) -> VResult {
     let Some(pool) = plain_object(b.get("pool")) else {
         return Err(bad("invalid_pool", "pool 必须是对象"));
     };
+    if let Some(v) = pool.get("reject_foreign_session")
+        && !matches!(v.as_str(), Some("off" | "observe" | "enforce"))
+    {
+        return Err(bad(
+            "invalid_pool",
+            "pool.reject_foreign_session 必须是 off、observe 或 enforce",
+        ));
+    }
+    if let Some(v) = pool.get("foreign_session_retention_days")
+        && !matches!(v.as_u64(), Some(0 | 7 | 30 | 90 | 180))
+    {
+        return Err(bad(
+            "invalid_pool",
+            "会话记录保留天数必须是 0、7、30、90 或 180",
+        ));
+    }
     for (key, min, max) in [
         ("max_primary_sessions", 1.0, 20.0),
         ("max_subagents_per_session", 0.0, 20.0),

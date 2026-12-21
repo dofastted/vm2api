@@ -66,6 +66,8 @@
   },
   "pool": {
     "strategy": "balanced",
+    "reject_foreign_session": "off",
+    "foreign_session_retention_days": 0,
     "max_subagents_per_session": null,
     "max_primary_sessions": null,
     "queue_max": 50,

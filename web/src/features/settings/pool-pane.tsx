@@ -7,6 +7,7 @@ import {
   Hourglass,
   Layers,
   Link2,
+  ShieldCheck,
   type LucideIcon,
 } from 'lucide-react'
 import { fmtDuration } from '@/lib/format'
@@ -38,7 +39,12 @@ import { SettingsDialog } from './settings-dialog'
 import { useSettingsDialog } from './use-settings-dialog'
 
 type Obj = Record<string, unknown>
-type PoolDialog = 'strategy' | 'seats' | 'queue' | 'retry'
+type PoolDialog = 'strategy' | 'seats' | 'queue' | 'retry' | 'foreign'
+const foreignSessionModes: [string, string][] = [
+  ['off', '关闭'],
+  ['observe', '观察模式'],
+  ['enforce', '强制执行'],
+]
 
 type PoolPaneProps = {
   pool: Obj
@@ -394,7 +400,13 @@ export function PoolPane({
     const poolDraft = drafts.pool
     const failoverDraft = drafts.failover
     const inferenceDraft = drafts.inference
-    if (dialog === 'strategy') {
+    if (dialog === 'foreign') {
+      onPoolChange({
+        reject_foreign_session: poolDraft.reject_foreign_session ?? 'off',
+        foreign_session_retention_days:
+          poolDraft.foreign_session_retention_days ?? 0,
+      })
+    } else if (dialog === 'strategy') {
       const rawIdleWin = poolDraft.unbound_idle_first_window_seconds
       onPoolChange({
         strategy: poolDraft.strategy,
@@ -464,7 +476,9 @@ export function PoolPane({
         ? '会话占位容量'
         : dialog === 'queue'
           ? '排队等待'
-          : '重试与切号'
+          : dialog === 'foreign'
+            ? '拒绝外来会话'
+            : '重试与切号'
 
   return (
     <div className='space-y-4'>
@@ -508,6 +522,18 @@ export function PoolPane({
       </div>
       <div className='flex flex-wrap items-center gap-x-4 gap-y-2 rounded-lg border px-3 py-2 text-xs'>
         <span className='font-medium'>辅助设置</span>
+        <button
+          type='button'
+          disabled={saving}
+          className='inline-flex min-h-11 items-center gap-1 text-primary hover:underline disabled:cursor-not-allowed disabled:opacity-50'
+          onClick={openDialog('foreign')}
+        >
+          <ShieldCheck className='size-3.5' aria-hidden />
+          拒绝外来会话 ·{' '}
+          {foreignSessionModes.find(
+            ([key]) => key === pool.reject_foreign_session
+          )?.[1] ?? '关闭'}
+        </button>
         <button
           type='button'
           disabled={saving}
@@ -773,6 +799,48 @@ export function PoolPane({
               )}
               deadline={deadline}
             />
+          </>
+        ) : null}
+        {dialog === 'foreign' ? (
+          <>
+            <div className='space-y-3'>
+              <p className='text-sm'>
+                Claude
+                订阅账号收到带历史回复或工具结果的请求时，检查当前用户在本平台的会话记录。分组池可独立覆盖此设置。
+              </p>
+              <ChipGroup
+                label='外来会话处理方式'
+                value={String(poolDraft.reject_foreign_session ?? 'off')}
+                options={foreignSessionModes}
+                onChange={(value) =>
+                  updateDraft('pool', { reject_foreign_session: value })
+                }
+              />
+              <p className='text-xs leading-5 text-muted-foreground'>
+                建议先观察。观察模式会放行并在请求日志中标记未验证的历史。强制执行时会拒绝这些请求，提示用户新建会话。开启前已有的对话也可能被拒绝。
+              </p>
+            </div>
+            <div className='space-y-3 rounded-lg border p-3'>
+              <p className='text-sm font-medium'>可信会话记录保留期限</p>
+              <ChipGroup
+                label='可信会话记录保留期限'
+                value={Number(poolDraft.foreign_session_retention_days ?? 0)}
+                options={[
+                  [7, '7 天'],
+                  [30, '30 天'],
+                  [90, '90 天'],
+                  [180, '180 天'],
+                  [0, '永久'],
+                ]}
+                onChange={(value) =>
+                  updateDraft('pool', { foreign_session_retention_days: value })
+                }
+              />
+              <p className='text-xs leading-5 text-muted-foreground'>
+                所有分组共用。按最后一次成功请求计算，过期后续聊需要重新验证。仅保存会话标识摘要和时间。缺少会话
+                ID 时根据首轮内容等信息推断，可能误判。
+              </p>
+            </div>
           </>
         ) : null}
         {dialog === 'retry' ? (
