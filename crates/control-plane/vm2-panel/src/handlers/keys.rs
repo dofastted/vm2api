@@ -506,8 +506,11 @@ pub async fn save_image_policy(
         &[vm2_store::repos::scheduler_pools::SchedulerPool],
     ) -> Result<(), vm2_store::StoreError>,
 ) -> Result<ApiKeyRecord, KeyError> {
-    let binding =
-        ks::image_pool_binding(record.default_pool_id.as_deref().unwrap_or_default(), pools)?;
+    let binding = ks::image_pool_binding(
+        record.pool_binding_mode.as_deref(),
+        record.default_pool_id.as_deref(),
+        pools,
+    )?;
     store
         .api_keys()
         .write_image_policy(record, &binding.allowed_pool_ids, write, validate)

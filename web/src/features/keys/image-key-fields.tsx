@@ -1,6 +1,11 @@
 import { useEffect, useId, useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import type { ApiKeyItem, ImageBilling, ImagePolicy } from '@/types/panel-keys'
+import type {
+  ApiKeyItem,
+  ImageBilling,
+  ImagePolicy,
+  ImagePoolBindingMode,
+} from '@/types/panel-keys'
 import type { SchedulerPool } from '@/types/panel-pools'
 import type { Price } from '@/types/panel-pricing'
 import type { PanelUser } from '@/types/panel-users'
@@ -41,7 +46,7 @@ const reasons: Record<string, string> = {
   select_pool: '请先选择账号池',
   free_only: '仅有免费账号',
   image_pool_model_mismatch: '池内模型规则不匹配',
-  no_eligible_pool: '已选池无符合归属和能力要求的节点',
+  no_eligible_pool: '没有符合归属和能力要求的可用账号',
   image_price_missing: '缺少完整价表',
   image_usage_not_supported: '部分节点未声明 image_usage_v1 用量能力',
 }
@@ -130,6 +135,12 @@ export default function ImageKeyFields({
   const fixed = prior?.mode === 'actual' ? undefined : prior
   const [owner, setOwner] = useState(initial?.owner_id || '')
   const [group, setGroup] = useState(initial?.group_id ?? 1)
+  const [binding, setBinding] = useState<ImagePoolBindingMode>(
+    initial && initial.pool_binding_mode !== 'all_resources'
+      ? 'strict_pool'
+      : 'all_resources'
+  )
+  const all = binding === 'all_resources'
   const [ids, setIds] = useState(initial?.allowed_pool_ids ?? [])
   const [primary, setPrimary] = useState(initial?.default_pool_id || '')
   const [selected, setSelected] = useState(initial?.allowed_models ?? [])
@@ -150,7 +161,8 @@ export default function ImageKeyFields({
     purpose: 'image_only',
     permission_tier: tier,
     group_id: String(group),
-    pool_ids: [...ids].sort().join(','),
+    pool_binding_mode: binding,
+    pool_ids: all ? '' : [...ids].sort().join(','),
   })
   if (owner) params.set('owner_id', owner)
   const query = useQuery({
@@ -189,9 +201,13 @@ export default function ImageKeyFields({
       return query.error?.message || '无法读取生图候选'
     if (initial && !initial.image_config_version)
       return '配置版本缺失，请刷新密钥列表'
-    if (ids.some((id) => !options.some((p) => p.id === id && p.enabled)))
+    if (
+      !all &&
+      ids.some((id) => !options.some((p) => p.id === id && p.enabled))
+    )
       return '请移除已停用或失效的账号池'
-    if (!ids.includes(primary)) return '请选择至少一个账号池并指定默认池'
+    if (!all && !ids.includes(primary))
+      return '请选择至少一个账号池并指定默认池'
     if (!selected.length) return '请选择允许调用的生图模型'
     if (unit.trim() && !parsePrice(unit))
       return '统一单价须为正数，最多八位小数'
@@ -224,8 +240,9 @@ export default function ImageKeyFields({
       permission_tier: tier,
       owner_id: owner || null,
       group_id: group,
-      allowed_pool_ids: ids,
-      default_pool_id: primary,
+      pool_binding_mode: binding,
+      allowed_pool_ids: all ? [] : ids,
+      default_pool_id: all ? null : primary,
       allowed_models: selected,
       image_billing: billing,
     } satisfies ImagePolicy
@@ -238,6 +255,8 @@ export default function ImageKeyFields({
     catalog,
     initial,
     options,
+    all,
+    binding,
     ids,
     primary,
     selected,
@@ -315,56 +334,82 @@ export default function ImageKeyFields({
           </select>
         </label>
       </div>
-      <fieldset className='space-y-1 rounded-lg border p-3'>
-        <legend>严格账号池 · 按模型自动选路</legend>
-        {!options.length && !poolsLoading && (
-          <p>暂无可选的 OpenAI、Gemini 或混合池</p>
-        )}
-        {options.map((pool) => (
-          <div
-            className='flex flex-wrap items-center justify-between gap-2'
-            key={pool.id}
-          >
-            <label className={label}>
-              <input
-                type='checkbox'
-                checked={ids.includes(pool.id)}
-                disabled={!pool.enabled && !ids.includes(pool.id)}
-                onChange={(e) => togglePool(pool.id, e.target.checked)}
-              />
-              <span className='break-all'>
-                {pool.name}
-                {!pool.enabled ? ' · 已停用' : ''}
-              </span>
-              <ProviderScopeBadge scope={pool.provider_scope} />
-            </label>
-            {ids.includes(pool.id) && (
+      <fieldset className='flex flex-wrap gap-x-4'>
+        <legend className='mb-1 font-medium'>可用资源</legend>
+        {(
+          [
+            ['all_resources', '全部可用资源（含受限账号）'],
+            ['strict_pool', '指定账号池'],
+          ] as const
+        ).map(([value, text]) => (
+          <label className={label} key={value}>
+            <input
+              type='radio'
+              name={`${uid}-binding`}
+              checked={binding === value}
+              onChange={() => setBinding(value)}
+            />
+            {text}
+          </label>
+        ))}
+      </fieldset>
+      {all ? (
+        <p className='text-muted-foreground'>
+          按模型自动选路：OpenAI 与 Gemini
+          生图模型使用所有有额度的账号，无需先建账号池。
+        </p>
+      ) : (
+        <fieldset className='space-y-1 rounded-lg border p-3'>
+          <legend>严格账号池 · 按模型自动选路</legend>
+          {!options.length && !poolsLoading && (
+            <p>暂无可选的 OpenAI、Gemini 或混合池</p>
+          )}
+          {options.map((pool) => (
+            <div
+              className='flex flex-wrap items-center justify-between gap-2'
+              key={pool.id}
+            >
               <label className={label}>
                 <input
-                  type='radio'
-                  name={`${uid}-default`}
-                  checked={primary === pool.id}
-                  aria-label={`默认池 ${pool.name}`}
-                  onChange={() => setPrimary(pool.id)}
+                  type='checkbox'
+                  checked={ids.includes(pool.id)}
+                  disabled={!pool.enabled && !ids.includes(pool.id)}
+                  onChange={(e) => togglePool(pool.id, e.target.checked)}
                 />
-                默认池
+                <span className='break-all'>
+                  {pool.name}
+                  {!pool.enabled ? ' · 已停用' : ''}
+                </span>
+                <ProviderScopeBadge scope={pool.provider_scope} />
               </label>
-            )}
-          </div>
-        ))}
-        {ids
-          .filter((id) => !options.some((p) => p.id === id))
-          .map((id) => (
-            <Button
-              key={id}
-              variant='outline'
-              type='button'
-              onClick={() => togglePool(id, false)}
-            >
-              移除失效池 {id}
-            </Button>
+              {ids.includes(pool.id) && (
+                <label className={label}>
+                  <input
+                    type='radio'
+                    name={`${uid}-default`}
+                    checked={primary === pool.id}
+                    aria-label={`默认池 ${pool.name}`}
+                    onChange={() => setPrimary(pool.id)}
+                  />
+                  默认池
+                </label>
+              )}
+            </div>
           ))}
-      </fieldset>
+          {ids
+            .filter((id) => !options.some((p) => p.id === id))
+            .map((id) => (
+              <Button
+                key={id}
+                variant='outline'
+                type='button'
+                onClick={() => togglePool(id, false)}
+              >
+                移除失效池 {id}
+              </Button>
+            ))}
+        </fieldset>
+      )}
       <fieldset className='flex flex-wrap gap-x-4'>
         <legend className='mb-1 font-medium'>计费方式</legend>
         {(['per_image', 'per_request', 'actual'] as const).map((value) => (
@@ -504,7 +549,7 @@ export default function ImageKeyFields({
       <div role='status'>
         {typeof result === 'string'
           ? result
-          : `生图专属 · ${ids.length} 个池 · ${selected.length} 个模型 · ${prices[mode]}`}
+          : `生图专属 · ${all ? '全部可用资源' : `${ids.length} 个池`} · ${selected.length} 个模型 · ${prices[mode]}`}
       </div>
       {query.isError && (
         <Button

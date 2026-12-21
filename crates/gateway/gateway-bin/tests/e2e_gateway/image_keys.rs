@@ -104,6 +104,30 @@ fn image_topology(engine: &SchedulerEngine, mixed: bool) {
     );
 }
 
+/// Production shape: Codex/Gemini accounts exist only in the built-in virtual pools.
+fn virtual_topology(engine: &SchedulerEngine) {
+    let o = json!({"node_key":"codex_vm:o","node_type":"codex_vm","node_id":"o","provider":"openai","plan_tier":"plus"});
+    let g = json!({"node_key":"gemini_env:g","node_type":"gemini_env","node_id":"g","provider":"google","supported_models":["nano-banana-2"]});
+    let version = engine.config_snapshot().config_version() + 1;
+    let pools = json!([
+        {"id":"__virtual_claude__","provider_scope":"anthropic","members":[]},
+        {"id":"__virtual_codex__","provider_scope":"openai","members":[o]},
+        {"id":"__virtual_gemini__","provider_scope":"google","members":[g]},
+        {"id":"__virtual_all__","provider_scope":"mixed","members":[o, g]}
+    ]);
+    assert!(
+        engine
+            .sync_config(scheduler_proto::ConfigSyncRequest {
+                config_version: version,
+                config_snapshot: serde_json::from_value(
+                    json!({"config_version":version,"pools":pools,"nodes":[o, g]})
+                )
+                .unwrap(),
+            })
+            .applied
+    );
+}
+
 #[test]
 fn google_seed_matches_image_registry() {
     let seed = vm2_catalog::gemini::seed("2026-12-19T00:00:00Z");
@@ -203,6 +227,37 @@ async fn image_key_migration_preserves_legacy_text_and_enforces_exclusive_policy
             "{assignment}"
         );
     }
+    client
+        .batch_execute(include_str!(
+            "../../../../../migrations/059_image_key_all_resources.sql"
+        ))
+        .await
+        .unwrap();
+    for assignment in [
+        "pool_binding_mode='all_resources'",
+        "pool_binding_mode='other',default_pool_id=NULL",
+        "default_pool_id=NULL",
+    ] {
+        let err = client
+            .execute(
+                &format!("UPDATE api_keys SET {assignment} WHERE id='images'"),
+                &[],
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.as_db_error().unwrap().constraint(),
+            Some("api_keys_image_policy_ck"),
+            "{assignment}"
+        );
+    }
+    client
+        .execute(
+            "UPDATE api_keys SET pool_binding_mode='all_resources',default_pool_id=NULL WHERE id='images'",
+            &[],
+        )
+        .await
+        .unwrap();
     for billing in [
         r#"{"mode":"actual"}"#,
         r#"{"mode":"per_request","model_prices_usd":{"gpt-image-2":0.1}}"#,
@@ -841,6 +896,131 @@ async fn panel_issue_and_call(
         200
     );
     assert!(list().send().await.unwrap().status().is_client_error());
+    virtual_topology(&wired.dataplane.engine);
+    let catalog = async |query: &str| {
+        let (status, body) = panel_request(
+            app,
+            Request::get(format!("/api/panel/models?purpose=image_only{query}")),
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, 200, "{}", body["error"]);
+        body["data"]["models"].as_array().unwrap().clone()
+    };
+    let strict = catalog("").await;
+    assert!(strict.iter().all(|m| m["reason"] == "select_pool"));
+    let all = catalog("&pool_binding_mode=all_resources").await;
+    for (id, pool) in [
+        (gpt, "__virtual_codex__"),
+        ("gemini-3.1-flash-image", "__virtual_gemini__"),
+    ] {
+        let model = all.iter().find(|m| m["id"] == id).unwrap();
+        assert_eq!(model["available"], true, "{model}");
+        assert_eq!(model["pool_ids"][0], pool, "{model}");
+    }
+    assert!(
+        all.iter()
+            .any(|m| m["id"] == gpt && m["actual_available"] == true)
+    );
+    let mut payload = json!({"name":"all","key_mode":"image_only","pool_binding_mode":"all_resources","allowed_models":[gpt,"nano-banana-2"],"image_billing":{"mode":"per_image","unit_price_usd":0.04}});
+    for (field, value) in [
+        ("default_pool_id", json!("__virtual_codex__")),
+        ("allowed_pool_ids", json!(["__virtual_codex__"])),
+        ("allowed_pool_ids", json!(["p1"])),
+    ] {
+        let mut bad = payload.clone();
+        bad[field] = value;
+        assert_eq!(
+            panel_request(app, Request::post(path), bad).await.0,
+            422,
+            "{field}"
+        );
+    }
+    let standard = json!({"name":"plain","pool_binding_mode":"all_resources"});
+    assert_eq!(
+        panel_request(app, Request::post(path), standard).await.0,
+        400
+    );
+    payload["default_pool_id"] = Value::Null;
+    let (status, created) = panel_request(app, Request::post(path), payload).await;
+    assert_eq!(status, 201, "{}", created["error"]);
+    let item = &created["item"];
+    assert_eq!(item["pool_binding_mode"], "all_resources");
+    assert_eq!(item["allowed_pool_ids"], json!([]));
+    assert!(item["default_pool_id"].is_null());
+    let token = item["key"].as_str().unwrap().to_owned();
+    let key_id = item["id"].as_str().unwrap().to_owned();
+    let models = http
+        .get(format!("http://{addr}/v1/models"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(models["data"].as_array().unwrap().len(), 2, "{models}");
+    for (model, pool, code) in [
+        (gpt, "__virtual_gemini__", "image_pool_not_allowed"),
+        (gpt, "p1", "image_pool_not_allowed"),
+    ] {
+        let res = http
+            .post(format!("http://{addr}/v1/images/generations"))
+            .bearer_auth(&token)
+            .header("x-vm2api-pool", pool)
+            .json(&json!({"model":model,"prompt":"draw"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 403, "{pool}");
+        assert_eq!(res.json::<Value>().await.unwrap()["error"]["code"], code);
+    }
+    for model in [gpt, "nano-banana-2"] {
+        let res = http
+            .post(format!("http://{addr}/v1/images/generations"))
+            .bearer_auth(&token)
+            .json(&json!({"model":model,"prompt":"draw"}))
+            .send()
+            .await
+            .unwrap();
+        let id = res.headers()["x-request-id"].to_str().unwrap().to_owned();
+        assert_eq!(res.status(), 200, "{}", res.text().await.unwrap());
+        let snap = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(row) = db
+                    .query_opt(
+                        "SELECT image_billing_snapshot FROM usage_logs WHERE request_id=$1",
+                        &[&id],
+                    )
+                    .await
+                    .unwrap()
+                {
+                    break row.get::<_, Value>(0);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(snap["actual_usd"], 0.04, "{model}");
+    }
+    let holds = db
+        .query_one(
+            "SELECT count(*) FROM image_billing_holds WHERE api_key_id=$1",
+            &[&key_id],
+        )
+        .await
+        .unwrap();
+    assert_eq!(holds.get::<_, i64>(0), 0);
+    let version = item["image_config_version"].as_str().unwrap();
+    let (status, edited) = panel_request(
+        app,
+        Request::patch(format!("{path}/{key_id}")).header("if-match", version),
+        json!({"image_billing":{"mode":"per_request","unit_price_usd":0.1}}),
+    )
+    .await;
+    assert_eq!(status, 200, "{}", edited["error"]);
+    assert_eq!(edited["item"]["pool_binding_mode"], "all_resources");
     server.abort();
     a.abort();
     b.abort();
