@@ -3514,6 +3514,7 @@ mod overload_reason_split_tests {
             owner_id: node.owner_id.clone(),
             strict_tenant_only: true,
             allowed_models: vec![req.model.clone()],
+            resource_routes: Vec::new(),
             image_model_ids: Some(vec![req.model.to_string(), snapshot.into()]),
         };
         let engine = crate::SchedulerEngine::new(Default::default());
@@ -4333,6 +4334,7 @@ mod api_endpoint_protocol_tests {
             default_pool_id: Some(pool.id.clone()),
             allowed_pool_ids: vec![pool.id.clone()],
             allowed_models: vec!["gpt-image-2".into()],
+            resource_routes: Vec::new(),
             image_model_ids: Some(vec!["gpt-image-2".into()]),
             owner_id: Some(CompactString::const_new(PLATFORM_OWNER_SENTINEL)),
             strict_tenant_only: true,

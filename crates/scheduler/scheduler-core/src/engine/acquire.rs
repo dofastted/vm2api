@@ -127,6 +127,17 @@ impl SchedulerEngine {
             ));
         }
         self.check_image_attempt(req, &hit.response.lease_id)?;
+        let routes = &req.api_key_scope.resource_routes;
+        if !routes.is_empty()
+            && !routes.iter().any(|route| {
+                route.pool_id == hit.response.resolved_pool_id
+                    && route
+                        .node_keys
+                        .contains(&hit.response.selected_node.node_key)
+            })
+        {
+            return Err(ScheduleError::Forbidden("resource_scope_conflict".into()));
+        }
         if req.api_key_scope.image_model_ids.is_some()
             && hit.response.explain.config_version != self.config_snapshot().config_version()
         {
@@ -1306,7 +1317,30 @@ impl SchedulerEngine {
                     self.resolve_parent_node_key(Some(&key), &req.origin_pool_id, now)
                 })
         });
-        let mut cur_pool = if !is_downgraded
+        // Keep the actual pool's admission, model and prompt policy on every pass.
+        // Never follow a configured fallback outside this key's explicit union.
+        let routes = &req.api_key_scope.resource_routes;
+        let mut passes = Vec::with_capacity(routes.len());
+        for route in routes {
+            if is_downgraded && route.pool_id != start_pool.id {
+                continue;
+            }
+            let Ok(pool) = snap.resolve_authorized_pool(&route.pool_id, &req.api_key_scope) else {
+                continue;
+            };
+            let mut pass = pool.clone();
+            pass.members
+                .retain(|member| member.enabled && route.node_keys.contains(&member.node_key));
+            if !pass.members.is_empty() {
+                passes.push(pass);
+            }
+        }
+        let mut passes = passes.iter();
+        let mut cur_pool = if !routes.is_empty() {
+            passes
+                .next()
+                .ok_or_else(|| ScheduleError::Forbidden("resource_scope_conflict".into()))?
+        } else if !is_downgraded
             && !req.is_ephemeral_probe
             && continuation_home.is_none()
             && req.api_key_scope.image_model_ids.is_none()
@@ -2553,12 +2587,15 @@ impl SchedulerEngine {
             }
 
             // Stage 4: Pool-level ordered fallback chain (max depth 3, cycle-safe, auth + prompt guard)
+            if !bound_here && let Some(next) = passes.next() {
+                explain.record_fallback(&next.id);
+                cur_pool = next;
+                continue;
+            }
             let mut advanced_fallback = false;
-            if let Some(next_id) = cur_pool
-                .fallback_pool_id
-                .as_ref()
-                .filter(|_| !bound_here && req.api_key_scope.image_model_ids.is_none())
-            {
+            if let Some(next_id) = cur_pool.fallback_pool_id.as_ref().filter(|_| {
+                routes.is_empty() && !bound_here && req.api_key_scope.image_model_ids.is_none()
+            }) {
                 if !is_downgraded && visited_pools.len() < 3 && !visited_pools.contains(next_id) {
                     if let Ok(next_pool) = snap.resolve_authorized_pool(next_id, &req.api_key_scope)
                     {

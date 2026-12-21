@@ -478,7 +478,7 @@ impl GatewayAuthStore {
         }
     }
 
-    async fn load_key_by_id_from_db(
+    pub async fn load_key_by_id_from_db(
         &self,
         key_id: &str,
     ) -> Result<Option<ApiKeyAuthRecord>, StoreError> {
@@ -669,7 +669,11 @@ impl AuthStore for GatewayAuthStore {
                     .await;
             }
             if consistent {
-                if from_db && baseline.key_mode == crate::models::KeyMode::Standard {
+                // Older gateways share this cache and cannot enforce a resource union.
+                if from_db
+                    && baseline.key_mode == crate::models::KeyMode::Standard
+                    && !baseline.has_resource_scope()
+                {
                     let wrapped = VersionedCacheEnvelope {
                         v: CACHE_SCHEMA_VERSION,
                         data: baseline,

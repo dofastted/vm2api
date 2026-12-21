@@ -979,8 +979,17 @@ impl BackendNodeConfig {
     }
 }
 
+/// A pass over an authorized pool. Mixed pools have separate account and channel passes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceRoute {
+    pub pool_id: PoolId,
+    pub node_keys: Vec<NodeKey>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApiKeyScope {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resource_routes: Vec<ResourceRoute>,
     #[serde(default)]
     pub api_key_id: CompactString,
     #[serde(default)]

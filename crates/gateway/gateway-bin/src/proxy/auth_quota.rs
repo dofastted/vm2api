@@ -524,6 +524,25 @@ pub(super) async fn authenticate_and_gate_quota_inner(
     if !authorize_key_operation(&api_key, operation) {
         return Err(image_forbidden());
     }
+    if api_key.has_resource_scope() {
+        let mut requested = headers.get_all("x-vm2api-pool").iter();
+        let pool = requested
+            .next()
+            .map(|v| v.to_str().unwrap_or_default().trim());
+        if requested.next().is_some()
+            || pool == Some("")
+            || api_key
+                .resource_routes(&dp.engine.config_snapshot().raw, pool, None, false)
+                .is_empty()
+        {
+            return Err(localized_error_response(
+                proto,
+                403,
+                "pool_forbidden",
+                "No authorized resources for this request",
+            ));
+        }
+    }
     if let Some(limiter) = rate_limiter {
         if let Err(retry_after) = limiter.check_authenticated(&api_key) {
             let mut resp = localized_error_response(
