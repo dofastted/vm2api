@@ -4,8 +4,8 @@
 //! `vm-package-card-ui.test.tsx` 断言过的同一份），走后端真实的入库校验、落盘、固定副本、
 //! 建计算机流程；`kin-computer` 换成只记录 argv 的替身（不执行真实二进制）。
 //!
-//! 夹具：落在 `VM2_FIXTURE_ROOT`（未设置则为 `TMPDIR` 下的 `vm2-import-macos-fixtures`，与本 crate
-//! 其他测试的 `scratch()` 同处）下按用例名 + 进程号新建的目录；**不删除**，留作证据。不联网。
+//! 临时目录：每个用例在系统临时目录下新建一个唯一目录（用例名 + 进程号 + 纳秒），
+//! 只往里写，用例结束（含 panic）时由 [`TempRoot`] 的 `Drop` 整个删除；不碰其他夹具或共享目录。不联网。
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -27,14 +27,31 @@ use vm2_slot::package_import::parse_vm_package;
 
 const NOW: &str = "2026-12-22T00:00:00.000Z";
 
-/// 新建且保留的夹具目录（不清理）。
-fn fixture(tag: &str) -> PathBuf {
-    let base = std::env::var_os("VM2_FIXTURE_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::temp_dir().join("vm2-import-macos-fixtures"));
-    let dir = base.join(format!("{tag}-{}", std::process::id()));
-    fs::create_dir_all(&dir).unwrap();
-    dir
+/// 本用例独占的临时目录，`Drop` 时删除。
+///
+/// 末级目录用 `create_dir`（不是 `create_dir_all`）：同名目录已存在就直接失败，
+/// 保证删除的只会是本用例自己刚建的目录。
+struct TempRoot(PathBuf);
+
+impl TempRoot {
+    fn new(tag: &str) -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "vm2-import-macos-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for TempRoot {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 /// web 端「导入 macOS 特征值 → 保存」发出的 POST /api/panel/computer-specs 请求体
@@ -141,8 +158,8 @@ impl ComputerTool for RecordingTool {
 
 #[test]
 fn imported_macos_spec_is_stored_pinned_and_drives_the_computer_build() {
-    let root = fixture("spec-effect");
-    let root_str = root.to_string_lossy().to_string();
+    let tmp = TempRoot::new("spec-effect");
+    let root_str = tmp.0.to_string_lossy().to_string();
     let env = SlotEnv::empty();
     let store = ComputerSpecStore::new(computer_specs_root(&root_str, &env));
 
