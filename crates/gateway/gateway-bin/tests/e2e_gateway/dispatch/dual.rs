@@ -3,24 +3,98 @@ use super::*;
 use axum::middleware::{self, Next};
 use serde_json::Value;
 
-struct Claims(Arc<AtomicUsize>);
+#[derive(Default)]
+struct Sample {
+    node: String,
+    outcome: i64,
+    claim_us: u64,
+}
+
+impl Visit for Sample {
+    fn record_debug(&mut self, f: &Field, v: &dyn std::fmt::Debug) {
+        if f.name() == "node" {
+            self.node = format!("{v:?}");
+        }
+    }
+    fn record_i64(&mut self, f: &Field, value: i64) {
+        if f.name() == "outcome" {
+            self.outcome = value;
+        }
+    }
+    fn record_u64(&mut self, f: &Field, value: u64) {
+        if f.name() == "claim_us" {
+            self.claim_us = value;
+        }
+    }
+}
+
+#[derive(Default)]
+struct Attempts {
+    authorized: String,
+    wins: u64,
+    grant: u64,
+    misses: u64,
+    busy: u64,
+}
+
+#[derive(Default)]
+struct Counters {
+    count: AtomicUsize,
+    // acquire_with_deadline is awaited inline by the measured HTTP/1 request.
+    // Match the two markers on the same task, even across worker migrations.
+    active: Mutex<HashMap<tokio::task::Id, Attempts>>,
+    finished: Mutex<HashMap<String, Attempts>>,
+}
+
+struct Claims(Arc<Counters>);
 
 impl<S: Subscriber> Layer<S> for Claims {
     fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
-        if event.metadata().target() == "gateway_execution" {
-            self.0.fetch_add(1, Ordering::SeqCst);
+        let target = event.metadata().target();
+        let mut s = Sample::default();
+        let id = tokio::task::id();
+        match target {
+            "gateway_dispatch::scheduler_start" => {
+                self.0.active.lock().insert(id, Attempts::default());
+            }
+            "gateway_dispatch::scheduler_end" => {
+                let mut f = Fields::default();
+                event.record(&mut f);
+                let totals = self.0.active.lock().remove(&id).expect("unmatched acquire");
+                if totals.wins != 0 {
+                    assert_eq!(totals.authorized, f.node, "grant and lease disagree");
+                }
+                self.0.finished.lock().insert(f.request_id, totals);
+            }
+            "gateway_execution" => {
+                self.0.count.fetch_add(1, Ordering::SeqCst);
+                event.record(&mut s);
+                if let Some(a) = self.0.active.lock().get_mut(&id) {
+                    if s.outcome == 1 {
+                        a.authorized = s.node;
+                        a.wins += 1;
+                        a.grant += s.claim_us;
+                    } else {
+                        a.misses += 1;
+                        a.busy += s.claim_us;
+                    }
+                }
+            }
+            _ => {}
         }
     }
 }
 
 pub(in super::super) fn instrument(app: Router, engine: Arc<SchedulerEngine>) -> Router {
     let probe = Probe::default();
-    let claims = Arc::new(AtomicUsize::new(0));
+    let claims = Arc::new(Counters::default());
     tracing_subscriber::registry()
         .with(
             Claims(claims.clone()).with_filter(
                 tracing_subscriber::filter::Targets::new()
-                    .with_target("gateway_execution", tracing::Level::DEBUG),
+                    .with_target("gateway_execution", tracing::Level::DEBUG)
+                    .with_target("gateway_dispatch::scheduler_start", tracing::Level::DEBUG)
+                    .with_target("gateway_dispatch::scheduler_end", tracing::Level::DEBUG),
             ),
         )
         .with(
@@ -30,26 +104,45 @@ pub(in super::super) fn instrument(app: Router, engine: Arc<SchedulerEngine>) ->
             ),
         )
         .init();
+    let timeline = claims.clone();
     let timing = middleware::from_fn(move |req: Request<Body>, next: Next| {
         let start = Instant::now();
-        let id = req
-            .headers()
-            .get("x-request-id")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or_default()
-            .to_owned();
         let probe = probe.clone();
+        let counters = timeline.clone();
         async move {
             let mut response = next.run(req).await;
-            if let Some(t) = probe.0.lock().remove(&id)
+            if let Some(id) = response
+                .headers()
+                .get("x-kin-ingress-id")
+                .and_then(|v| v.to_str().ok())
+                && let Some(t) = probe.0.lock().remove(id)
                 && let Some(hand) = t.marks.get("handoff")
             {
                 let m = &t.marks;
+                let a = counters.finished.lock().remove(id).expect("acquire timing");
                 let times = json!({
+                    "ingress_id": id,
+                    "lease_id": t.matched.as_ref().expect("missing lease").1,
                     "handoff": us(*hand,start),
+                    "matched": t.matched.as_ref().expect("missing lease").0,
+                    "to_unified": us(m["unified"], start),
+                    "parse": us(m["parsed"], m["unified"]),
+                    "gates": us(m["gated"], m["parsed"]),
+                    "policy": us(m["quota_start"],m["gated"]),
+                    "redis_hint": us(m["pg_start"],m["quota_start"]),
+                    "pg_pool": us(m["pg_connected"],m["pg_start"]),
+                    "pg_setup": us(m["pg_prepared"],m["pg_connected"]),
+                    "pg_lock": us(m["pg_locked"],m["pg_prepared"]),
+                    "pg_insert": us(m["pg_written"],m["pg_locked"]),
+                    "pg_commit": us(m["pg_end"],m["pg_written"]),
+                    "before_match": us(m["scheduler_start"],m["pg_end"]),
+                    "slot_context": us(m["slot_ready"],m["scheduler_end"]),
+                    "build": us(*hand,m["slot_ready"]),
                     "pg": us(m["pg_end"],m["pg_start"]),
                     "sched": us(m["scheduler_end"],m["scheduler_start"]),
-                    "queue": t.queue_ms*1000, "decide": t.decide_us
+                    "queue": t.queue_ms*1000, "decide": t.decide_us,
+                    "wins": a.wins, "grant": a.grant, "misses": a.misses,
+                    "busy": a.busy
                 });
                 response
                     .headers_mut()
@@ -65,7 +158,9 @@ pub(in super::super) fn instrument(app: Router, engine: Arc<SchedulerEngine>) ->
         )
         .route(
             "/test-claims",
-            axum::routing::get(move || async move { claims.load(Ordering::SeqCst).to_string() }),
+            axum::routing::get(
+                move || async move { claims.count.load(Ordering::SeqCst).to_string() },
+            ),
         )
 }
 
@@ -97,6 +192,8 @@ async fn send(
         resp.text().await.unwrap()
     );
     let mut row: Value = serde_json::from_slice(resp.headers()["x-test-times"].as_bytes()).unwrap();
+    assert_eq!(resp.headers()["x-request-id"], id.as_str());
+    assert_ne!(row["ingress_id"], id);
     let mut token = None;
     let mut bytes = Vec::new();
     while let Some(chunk) = resp.chunk().await.unwrap() {
@@ -135,6 +232,11 @@ async fn send(
     if restricted {
         assert_eq!(ep, 2, "incompatible dispatch");
     }
+    assert_eq!(
+        row["matched"],
+        format!("api_endpoint:ep{ep}"),
+        "lease and actual upstream disagree"
+    );
     let wire = t.marks["wire"];
     let eof = t.marks["upstream_eof"];
     assert!(start <= wire && wire <= eof && eof <= end);
@@ -316,9 +418,29 @@ async fn two_gateways() {
             .collect();
         reconcile(&pg, offset + count, None).await;
         check_drained(&pg, &http, &urls).await;
+        let drain = us(Instant::now(), origin + Duration::from_micros(last));
+        let ids: Vec<_> = rows
+            .iter()
+            .map(|r| r["ingress_id"].as_str().unwrap())
+            .collect();
+        let joined: i64 = pg.pool.get().await.unwrap().query_one(
+            "SELECT count(DISTINCT request_id) FROM usage_logs JOIN request_attempts USING(request_id)
+             WHERE request_id=ANY($1)", &[&ids]
+        ).await.unwrap().get(0);
+        assert_eq!(joined, count as i64, "PG ingress links");
+        let leases: std::collections::HashSet<_> = rows
+            .iter()
+            .map(|r| r["lease_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(leases.len(), count, "reused lease");
+        if mode == "shared" {
+            assert!(
+                rows.iter().all(|r| r["wins"] == 1),
+                "missing or duplicate grant"
+            );
+        }
         assert!(probe.0.lock().is_empty());
         if offset > 0 {
-            let drain = us(Instant::now(), origin + Duration::from_micros(last));
             println!(
                 "DISPATCH {}",
                 json!({"mode":mode,"balanced":balanced,"interval_ms":interval,"pids":[a.id(),b.id()],
@@ -362,7 +484,17 @@ async fn checkpoint(dir: &std::path::Path, name: &str) {
 #[ignore = "run-dispatch.sh --dual, dedicated Redis namespace"]
 async fn held_streams() {
     let mode = env::var("DISPATCH_MODE").unwrap();
-    assert!(matches!(mode.as_str(), "uncoordinated" | "shared"));
+    held_case(&mode, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated PG and state Redis"]
+async fn repeated_caller_id() {
+    held_case("shared", true).await;
+}
+
+async fn held_case(mode: &str, repeat: bool) {
+    assert!(matches!(mode, "uncoordinated" | "shared"));
     let shared = mode == "shared";
     let pg = TestPg::open("held").await.unwrap();
     let (keep_local, local_rx) = tokio::sync::watch::channel(false);
@@ -396,8 +528,8 @@ async fn held_streams() {
     endpoints(&pg).await;
     let dirs = [TempDir::new("held-a"), TempDir::new("held-b")];
     let ((mut a, x), (mut b, y)) = tokio::join!(
-        launch_with(&pg, &dirs[0], Some(&mode)),
-        launch_with(&pg, &dirs[1], Some(&mode))
+        launch_with(&pg, &dirs[0], Some(mode)),
+        launch_with(&pg, &dirs[1], Some(mode))
     );
     assert_ne!(a.id(), b.id());
     let urls = [x, y];
@@ -455,10 +587,13 @@ async fn held_streams() {
         .expect("both gateways must resubscribe after Redis restart");
         eprintln!("both subscribed after readiness {:?}", began.elapsed());
     }
-    let third = start(0, "hold-3");
+    // A second HTTP ingress may echo the same caller ID while the first
+    // stream is open. It still needs a new reservation, lease and log row.
+    let third = start(0, if repeat { "hold-1" } else { "hold-3" });
     if shared {
         timeout(Duration::from_secs(3), async {
             while metric(&http, &urls[0], "/test-claims").await < 2 {
+                assert_eq!(hits.load(Ordering::SeqCst), 2, "reused an active lease");
                 sleep(Duration::from_millis(10)).await;
             }
         })
@@ -506,6 +641,13 @@ async fn held_streams() {
         .unwrap()
         .unwrap();
     eprintln!("{mode} release to third headers {:?}", wake.elapsed());
+    let ids = [&first, &second, &third]
+        .map(|r| r.headers()["x-kin-ingress-id"].to_str().unwrap().to_owned());
+    if repeat {
+        assert_eq!(first.headers()["x-request-id"], "hold-1");
+        assert_eq!(third.headers()["x-request-id"], "hold-1");
+        assert_ne!(ids[0], ids[2]);
+    }
     // Only gateway B has finished. A cannot be woken by its own completion.
     keep_local.send_replace(true);
     for r in [first, second, third] {
@@ -514,6 +656,11 @@ async fn held_streams() {
     }
     assert_eq!(hits.load(Ordering::SeqCst), 3);
     reconcile(&pg, 3, None).await;
+    let rows: i64 = db.query_one(
+        "SELECT count(DISTINCT request_id) FROM usage_logs JOIN request_attempts USING(request_id)
+         WHERE request_id=ANY($1)", &[&ids.as_slice()]
+    ).await.unwrap().get(0);
+    assert_eq!(rows, 3);
     check_drained(&pg, &http, &urls).await;
     drop(db);
     if let Some(dir) = &faults {

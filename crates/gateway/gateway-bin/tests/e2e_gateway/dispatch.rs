@@ -22,13 +22,18 @@ use board::Board;
 #[derive(Default)]
 struct Fields {
     request_id: String,
+    node: String,
+    lease: String,
     decide_us: u64,
     queue_ms: u64,
 }
 impl Visit for Fields {
     fn record_debug(&mut self, f: &Field, v: &dyn std::fmt::Debug) {
-        if f.name() == "request_id" {
-            self.request_id = format!("{v:?}");
+        match f.name() {
+            "request_id" => self.request_id = format!("{v:?}"),
+            "node" => self.node = format!("{v:?}"),
+            "lease" => self.lease = format!("{v:?}"),
+            _ => {}
         }
     }
     fn record_u64(&mut self, f: &Field, v: u64) {
@@ -42,6 +47,7 @@ impl Visit for Fields {
 #[derive(Default)]
 struct Timeline {
     endpoint: String,
+    matched: Option<(String, String)>,
     marks: HashMap<&'static str, Instant>,
     eof: Option<tokio::sync::oneshot::Sender<()>>,
     decide_us: u64,
@@ -70,8 +76,16 @@ impl Probe {
             tx.send(()).expect("completion listener");
         }
         if phase == "scheduler_end" {
+            assert!(!f.node.is_empty() && !f.lease.is_empty());
+            t.matched = Some((f.node, f.lease));
             t.decide_us = f.decide_us;
             t.queue_ms = f.queue_ms;
+        } else if phase == "handoff" {
+            assert_eq!(
+                t.matched.as_ref(),
+                Some(&(f.node, f.lease)),
+                "lease changed before dispatch"
+            );
         }
     }
 }
@@ -190,6 +204,10 @@ async fn one(
     };
     let response = app.oneshot(req).await.unwrap();
     let status = response.status();
+    let ingress_id = response.headers()["x-kin-ingress-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
     let mut body = response.into_body();
     let mut buf = Vec::new();
     let mut token = None;
@@ -208,11 +226,15 @@ async fn one(
         // A local pool rejection has no upstream body and will never signal EOF.
         // Do not infer a refund from an ambiguous timeout or transport error.
         let rejected =
-            status == StatusCode::SERVICE_UNAVAILABLE
-                && text.contains("pool_exhausted")
-                && probe.0.lock().get(&id).is_some_and(|t| {
-                    !t.marks.contains_key("handoff") && !t.marks.contains_key("wire")
-                });
+            status == StatusCode::SERVICE_UNAVAILABLE && text.contains("pool_exhausted") && {
+                let timelines = probe.0.lock();
+                timelines
+                    .get(&ingress_id)
+                    .is_some_and(|t| !t.marks.contains_key("handoff"))
+                    && timelines
+                        .get(&id)
+                        .is_none_or(|t| !t.marks.contains_key("wire"))
+            };
         let trigger = trigger.or_else(|| {
             if rejected {
                 probe.0.lock().get_mut(&id)?.eof.take()
@@ -253,9 +275,10 @@ async fn one(
             "end_turn"
         );
     }
-    let t = probe.0.lock().remove(&id).unwrap();
-    let m = t.marks;
-    assert_eq!(m.len(), 7, "{m:?}");
+    let t = probe.0.lock().remove(&ingress_id).unwrap();
+    let mut m = t.marks;
+    m.extend(probe.0.lock().remove(&id).unwrap().marks);
+    assert_eq!(m.len(), 16, "{m:?}");
     assert!(m["wire"] <= m["upstream_eof"] && m["upstream_eof"] <= end);
     assert!(
         ingress <= m["pg_start"]
@@ -264,7 +287,7 @@ async fn one(
             && m["handoff"] <= m["wire"]
             && m["wire"] <= token.unwrap_or(end)
     );
-    let mut row = json!({"id":id,"stream":stream,"ingress":us(ingress,start),
+    let mut row = json!({"id":id,"ingress_id":ingress_id,"stream":stream,"ingress":us(ingress,start),
         "offer_delay":us(ingress,offer),"offered_wire":us(m["wire"],offer),
         "upstream_eof":us(m["upstream_eof"],ingress),
         "pg":us(m["pg_end"],m["pg_start"]),"sched":us(m["scheduler_end"],m["scheduler_start"]),
