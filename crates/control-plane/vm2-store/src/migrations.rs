@@ -470,7 +470,7 @@ async fn run_locked(
     // An ordinary numbered migration runs too late: the old version is already in the map.
     if files
         .iter()
-        .any(|f| f.name == "056_proxies_retired_for.sql")
+        .any(|f| f.name == "058_proxies_retired_for.sql")
     {
         client
             .batch_execute(include_str!(

@@ -237,7 +237,7 @@ export async function applyPgMigrations(
         applied_at TEXT
       )
     `)
-    if (files.includes('056_proxies_retired_for.sql')) {
+    if (files.includes('058_proxies_retired_for.sql')) {
       await client.query(fs.readFileSync(path.join(PG_MIGRATIONS_DIR, 'compat/proxy_history.sql'), 'utf8'))
     }
     const existingRes = await client.query('SELECT version, checksum FROM schema_migrations')

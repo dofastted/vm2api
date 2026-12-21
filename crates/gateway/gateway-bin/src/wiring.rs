@@ -6415,7 +6415,7 @@ mod tests {
                 .collect();
             if !missing.is_empty()
                 || !embedded.iter().any(|n| n == "042_api_keys_image_policy.sql")
-                || !embedded.iter().any(|n| n == "056_proxies_retired_for.sql")
+                || !embedded.iter().any(|n| n == "058_proxies_retired_for.sql")
             {
                 return Err(format!(
                     "expected all embedded migrations applied, missing {missing:?} (applied {applied:?})"
@@ -6435,7 +6435,7 @@ mod tests {
                 .get()
                 .await
                 .map_err(|e| format!("seed client failed: {e}"))?;
-            // 042 (`api_keys.key_mode` / `image_billing`) and 056 (`proxies.retired_for`) landed.
+            // 042 (`api_keys.key_mode` / `image_billing`) and 058 (`proxies.retired_for`) landed.
             let cols: i64 = c
                 .query_one(
                     "SELECT COUNT(*) FROM information_schema.columns \
@@ -6445,10 +6445,10 @@ mod tests {
                     &[],
                 )
                 .await
-                .map_err(|e| format!("042/056 column probe failed: {e}"))?
+                .map_err(|e| format!("042/058 column probe failed: {e}"))?
                 .get(0);
             if cols != 3 {
-                return Err(format!("expected 042+056 columns (3), found {cols}"));
+                return Err(format!("expected 042+058 columns (3), found {cols}"));
             }
             c.batch_execute(
                 r#"

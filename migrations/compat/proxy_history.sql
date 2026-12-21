@@ -6,7 +6,7 @@ DECLARE
 BEGIN
     SELECT * INTO STRICT previous FROM schema_migrations
     WHERE name IN ('042_proxies_retired_for.sql', '043_proxies_retired_for.sql',
-                   '049_proxies_retired_for.sql')
+                   '049_proxies_retired_for.sql', '056_proxies_retired_for.sql')
     FOR UPDATE;
 
     IF previous.version <> left(previous.name, 3)
@@ -23,9 +23,9 @@ BEGIN
     THEN
         RAISE EXCEPTION 'inconsistent proxies.retired_for migration history';
     END IF;
-    -- A conflicting 056 or multiple historical rows abort the entire statement.
+    -- A conflicting 058 or multiple historical rows abort the entire statement.
     UPDATE schema_migrations
-       SET version = '056', name = '056_proxies_retired_for.sql'
+       SET version = '058', name = '058_proxies_retired_for.sql'
      WHERE version = previous.version;
 EXCEPTION WHEN no_data_found THEN
     RETURN;

@@ -521,25 +521,26 @@ test('proxy migration preserves historical timestamps and rejects ambiguous ledg
     const pool = new pg.Pool({ connectionString: schemaUrl, max: 2 })
     try {
       await applyPgMigrations(pool)
-      const original = (await pool.query("SELECT * FROM schema_migrations WHERE version='056'")).rows
+      const original = (await pool.query("SELECT * FROM schema_migrations WHERE version='058'")).rows
       assert.equal(original.length, 1)
-      for (const version of ['042', '043', '049']) {
+      for (const version of ['042', '043', '049', '056']) {
+        if (version === '056') await pool.query('DROP TABLE IF EXISTS scheduler_admission_state')
         // The oldest branch predates the image policy columns as well as its ledger entry.
         if (version === '042') await pool.query('ALTER TABLE api_keys DROP COLUMN key_mode, DROP COLUMN image_billing')
         await pool.query('DELETE FROM schema_migrations WHERE version = $1', [version])
-        await pool.query("UPDATE schema_migrations SET name=$1, version=$2 WHERE version='056'", [
+        await pool.query("UPDATE schema_migrations SET name=$1, version=$2 WHERE version='058'", [
           `${version}_proxies_retired_for.sql`,
           version,
         ])
         await applyPgMigrations(pool)
-        assert.deepEqual((await pool.query("SELECT * FROM schema_migrations WHERE version='056'")).rows, original)
+        assert.deepEqual((await pool.query("SELECT * FROM schema_migrations WHERE version='058'")).rows, original)
         assert.deepEqual(await applyPgMigrations(pool), [])
       }
       await pool.query("DELETE FROM schema_migrations WHERE version='043'")
       await pool.query(`INSERT INTO schema_migrations(version,name,checksum)
-        SELECT '043','043_proxies_retired_for.sql',checksum FROM schema_migrations WHERE version='056'`)
+        SELECT '043','043_proxies_retired_for.sql',checksum FROM schema_migrations WHERE version='058'`)
       await assert.rejects(applyPgMigrations(pool), { code: '23505' })
-      await pool.query("DELETE FROM schema_migrations WHERE version='056'")
+      await pool.query("DELETE FROM schema_migrations WHERE version='058'")
       await pool.query('ALTER TABLE proxies DROP COLUMN retired_for')
       await assert.rejects(applyPgMigrations(pool), /inconsistent proxies/)
       await pool.query('ALTER TABLE proxies ADD COLUMN retired_for TEXT')
