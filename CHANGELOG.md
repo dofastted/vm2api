@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.0.242 — 2026-12-22
+
+## 诊断日志
+
+- **Codex 生图**　使用生图专属密钥遇到 `502 invalid_image_response` 时，可以按 `request_id` 查找网关的 `rejected upstream image JSON` 或 `rejected upstream image SSE` 警告。日志会给出拒收原因 `reason`。例如遇到 `model_mismatch` 时，可以对照请求模型 `model` 和上游返回的 `upstream_model`。流式生图失败时，还可以查看上游的 `error_code` 和 `error_type`。上游标签经过清洗，缺失时显示 `-`。（#4831）
+- 本版仅增加排查信息，沿用原有的响应校验和计费规则。具体的 502 原因需要在升级后复测确认。
+
+## 升级说明
+
+- 从 v2.0.241 升级没有新增数据库迁移，蓝绿部署无需 `--restart`。从 v2.0.238 跨版升级时，迁移 059 仍需 `--restart`。
+
 ## 2.0.241 — 2026-12-21
 
 ## 问题修复
