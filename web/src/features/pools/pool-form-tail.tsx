@@ -354,43 +354,38 @@ export function PoolFormTail({
               }))
             }
           />
-          {draft.intra_tier_strategy === 'cache_first' ||
-          draft.intra_tier_strategy === 'inherit' ? (
-            <div className='space-y-1.5 sm:col-span-2'>
-              <Label htmlFor='pool-form-idle-first-window'>
-                无绑定会话空闲优先窗口（秒，0–86400，留空跟随全局；仅在生效策略为
-                cache_first 时生效，未设全局时 Claude / Google / 混合池默认
-                300、其他池为 0；0 关闭）
-              </Label>
-              <Input
-                id='pool-form-idle-first-window'
-                type='number'
-                min={0}
-                max={86400}
-                step={60}
-                disabled={pending}
-                placeholder='留空跟随全局（Claude / Google / 混合池默认 300）'
-                value={
-                  draft.unbound_idle_first_window_seconds == null
-                    ? ''
-                    : String(draft.unbound_idle_first_window_seconds)
-                }
-                onChange={(e) => {
-                  const raw = e.target.value.trim()
-                  setDraft((prev) => ({
-                    ...prev,
-                    unbound_idle_first_window_seconds:
-                      raw === ''
-                        ? null
-                        : Math.min(
-                            86400,
-                            Math.max(0, Math.trunc(Number(raw) || 0))
-                          ),
-                  }))
-                }}
-              />
-            </div>
-          ) : null}
+          <div className='space-y-1.5 sm:col-span-2'>
+            <Label htmlFor='pool-form-idle-first-window'>
+              会话空闲保留窗口（秒，0–86400，所有策略生效，0 关闭）
+            </Label>
+            <Input
+              id='pool-form-idle-first-window'
+              type='number'
+              min={0}
+              max={86400}
+              step={1}
+              disabled={pending}
+              placeholder='留空跟随全局（默认 300 秒）'
+              value={
+                draft.unbound_idle_first_window_seconds == null
+                  ? ''
+                  : String(draft.unbound_idle_first_window_seconds)
+              }
+              onChange={(e) => {
+                const raw = e.target.value.trim()
+                setDraft((prev) => ({
+                  ...prev,
+                  unbound_idle_first_window_seconds:
+                    raw === ''
+                      ? null
+                      : Math.min(
+                          86400,
+                          Math.max(0, Math.trunc(Number(raw) || 0))
+                        ),
+                }))
+              }}
+            />
+          </div>
           <S
             id='pool-form-overflow'
             label='场景 C 单机占满溢出策略'

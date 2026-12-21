@@ -144,35 +144,34 @@ fn empty_snapshot() -> Value {
     })
 }
 
-/// `extraToCodexSnapshot(extra)` (codex-usage.mjs:185). `ownDefined` = the key is present (JSON
-/// has no `undefined`).
+/// Read role fields first, including explicit nulls. A normalized copy can fill a
+/// missing key only on the role that owns that window, even before SQL backfill.
 pub fn extra_to_codex_snapshot(extra: Js<'_>) -> Value {
     // An array is an object in JS but owns none of these keys: the empty snapshot as well.
     let Some(Value::Object(m)) = extra else {
         return empty_snapshot();
     };
-    let pick = |own: &str, fallback: &str| own_or(m, own, fallback);
-    json!({
-        "primary_used_percent": opt_num(num_of(pick("codex_primary_used_percent", "codex_7d_used_percent"))),
-        "primary_reset_after_seconds": opt_num(int_of(pick("codex_primary_reset_after_seconds", "codex_7d_reset_after_seconds"))),
-        "primary_window_minutes": opt_num(int_of(pick("codex_primary_window_minutes", "codex_7d_window_minutes"))),
-        "primary_reset_at": truthy_or_null(pick("codex_primary_reset_at", "codex_7d_reset_at")),
-        "secondary_used_percent": opt_num(num_of(pick("codex_secondary_used_percent", "codex_5h_used_percent"))),
-        "secondary_reset_after_seconds": opt_num(int_of(pick("codex_secondary_reset_after_seconds", "codex_5h_reset_after_seconds"))),
-        "secondary_window_minutes": opt_num(int_of(pick("codex_secondary_window_minutes", "codex_5h_window_minutes"))),
-        "secondary_reset_at": truthy_or_null(pick("codex_secondary_reset_at", "codex_5h_reset_at")),
+    let owners = runtime_window_roles(m, [true, true]);
+    let mut snapshot = json!({
         "primary_over_secondary_percent": opt_num(num_of(m.get("codex_primary_over_secondary_percent"))),
         "updated_at": truthy_or_null(crate::js::or(m.get("codex_usage_updated_at"), m.get("updated_at"))),
-    })
-}
-
-/// `ownDefined(extra, own) ? extra[own] : extra[fallback]`.
-fn own_or<'a>(m: &'a Map<String, Value>, own: &str, fallback: &str) -> Js<'a> {
-    if m.contains_key(own) {
-        m.get(own)
-    } else {
-        m.get(fallback)
+    });
+    for role in ["primary", "secondary"] {
+        let window = owners
+            .iter()
+            .position(|&owner| owner == Some(role))
+            .map(|index| QuotaField::WINDOWS[index]);
+        let pick = |suffix: &str| {
+            m.get(&format!("codex_{role}_{suffix}"))
+                .or_else(|| m.get(&format!("codex_{}_{suffix}", window?.id())))
+        };
+        snapshot[format!("{role}_used_percent")] = opt_num(num_of(pick("used_percent")));
+        snapshot[format!("{role}_reset_after_seconds")] =
+            opt_num(int_of(pick("reset_after_seconds")));
+        snapshot[format!("{role}_window_minutes")] = opt_num(int_of(pick("window_minutes")));
+        snapshot[format!("{role}_reset_at")] = truthy_or_null(pick("reset_at"));
     }
+    snapshot
 }
 
 /// `codexWindowIdFromMinutes(minutes)` (codex-usage.mjs:275).
@@ -731,7 +730,6 @@ pub fn backfill_codex_runtime_extra(
     let backfill_window = |extra: &mut Map<String, Value>,
                            target_role: Option<&str>,
                            target_mins: f64,
-                           preferred_role: &str,
                            legacy_prefix: &str,
                            sql_reset: Js<'_>,
                            sql_used: Js<'_>,
@@ -785,13 +783,6 @@ pub fn backfill_codex_runtime_extra(
         }
         if need_reset && !truthy(extra.get(&format!("{legacy_prefix}_reset_at"))) {
             if let Some(v) = sql_reset {
-                // The preferred role falls back to this normalized key. When the
-                // other role owns the reset, don't give both windows its deadline.
-                if target_role.is_some_and(|role| role != preferred_role) {
-                    extra
-                        .entry(format!("codex_{preferred_role}_reset_at"))
-                        .or_insert(Value::Null);
-                }
                 js_set(extra, &format!("{legacy_prefix}_reset_at"), v.clone());
                 changed = true;
             }
@@ -810,7 +801,6 @@ pub fn backfill_codex_runtime_extra(
         &mut merged_extra,
         week_role,
         10080.0,
-        "primary",
         "codex_7d",
         prop(r, "reset_7d_at"),
         prop(r, "used_7d_pct"),
@@ -823,7 +813,6 @@ pub fn backfill_codex_runtime_extra(
         &mut merged_extra,
         five_role,
         300.0,
-        "secondary",
         "codex_5h",
         prop(r, "reset_5h_at"),
         prop(r, "used_5h_pct"),
@@ -1594,14 +1583,14 @@ pub fn build_codex_node(
         prop(v, "max_sessions_override"),
     ]) != Some(&Value::Bool(false));
     let explicit_max_sessions = if policy_sess_pinned {
-        positive_int_or_null(coalesce(&[
+        coalesce(&[
             prop(policy, "session_slots"),
             prop(policy, "sessionSlots"),
             prop(policy, "max_sessions"),
             prop(policy, "maxSessions"),
             prop(v, "session_slots"),
             prop(v, "max_sessions"),
-        ]))
+        ])
     } else {
         None
     };
@@ -1612,24 +1601,42 @@ pub fn build_codex_node(
         256.0,
         ctx.default_vm_conc,
     );
-    let fallback_max_sessions = positive_int_or_null(prop(v, "max_sessions")).unwrap_or(max_conc);
-    let max_sessions = clamp_int(
-        explicit_max_sessions.map(n).as_ref(),
-        1.0,
-        256.0,
-        fallback_max_sessions,
-    );
-    let max_primary = optional_positive_int(coalesce(&[
-        prop(policy, "max_primary_sessions"),
-        prop(policy, "maxPrimarySessions"),
-        prop(v, "max_primary_sessions"),
-    ]))
+    // The panel resolves inherited limits onto the VM summary. Zero is unlimited.
+    let session_limit = explicit_max_sessions.or_else(|| prop(v, "max_sessions"));
+    let max_sessions = if session_limit.and_then(Value::as_f64) == Some(0.0) {
+        0.0
+    } else {
+        positive_int_or_null(session_limit)
+            .unwrap_or(max_conc)
+            .min(256.0)
+    };
+    let primary_ov_off = coalesce(&[
+        prop(policy, "maxPrimarySessionsOverride"),
+        prop(v, "max_primary_sessions_override"),
+    ]) == Some(&Value::Bool(false));
+    let max_primary = if primary_ov_off {
+        None
+    } else {
+        optional_positive_int(coalesce(&[
+            prop(policy, "max_primary_sessions"),
+            prop(policy, "maxPrimarySessions"),
+            prop(v, "max_primary_sessions"),
+        ]))
+    }
     .or(ctx.default_primary_sessions);
-    let raw_sub = coalesce(&[
-        prop(policy, "max_subagents_per_session"),
-        prop(policy, "maxSubagentsPerSession"),
-        prop(v, "max_subagents_per_session"),
-    ]);
+    let sub_ov_off = coalesce(&[
+        prop(policy, "maxSubagentsPerSessionOverride"),
+        prop(v, "max_subagents_per_session_override"),
+    ]) == Some(&Value::Bool(false));
+    let raw_sub = if sub_ov_off {
+        None
+    } else {
+        coalesce(&[
+            prop(policy, "max_subagents_per_session"),
+            prop(policy, "maxSubagentsPerSession"),
+            prop(v, "max_subagents_per_session"),
+        ])
+    };
     let max_subagents = if !is_nullish(raw_sub) && is_integer_number(raw_sub) {
         Some(to_number(raw_sub).max(0.0))
     } else {
@@ -2458,6 +2465,66 @@ mod codex_credits_tests {
         let (lvl, auto) = codex_schedule_level(&vm_stale, now, true, None);
         assert!(auto);
         assert_eq!(lvl, 5.0);
+    }
+
+    #[test]
+    fn codex_seat_limits_survive_list_vms_and_snapshot() {
+        let routing = json!({"pool":{"max_primary_sessions":3,"max_subagents_per_session":2}});
+        let vm = json!({"id":"cx-seat", "platform":"openai", "codex_kernel":true,
+        "status":"running", "policy":{
+            "maxPrimarySessionsOverride":true, "maxPrimarySessions":1,
+            "maxSubagentsPerSessionOverride":true, "maxSubagentsPerSession":0
+        }});
+        let input = crate::TopologyInput {
+            vms: crate::list_vms(&[vm], &routing, 1_800_000_000_000.0),
+            routing,
+            ..Default::default()
+        };
+        let snapshot = crate::build_config_snapshot(&input).snapshot;
+        let capacity = &snapshot["nodes"][0]["capacity"];
+        assert_eq!(capacity["max_primary_sessions"], 1);
+        assert_eq!(capacity["max_subagents_per_session"], 0);
+    }
+
+    #[test]
+    fn codex_session_seat_overrides_respect_override_flags() {
+        let now = 1_800_000_000_000.0;
+        let input = crate::TopologyInput::default();
+        let routing_js = vm2_sched_helpers::slot::json_bridge::from_serde(&input.routing);
+        let ctx = SlotCtx {
+            routing: &input.routing,
+            routing_js: &routing_js,
+            env: &input.slot_env,
+            project_root: &input.project_root,
+            process_arch: "x86_64",
+            manifest_fs: input.manifest_fs.as_ref(),
+            health: None,
+            now,
+            reset_priority: true,
+            default_vm_conc: 4.0,
+            default_vm_rpm: None,
+            default_primary_sessions: Some(2.0),
+            default_subagents: Some(3.0),
+        };
+        let vm = json!({
+            "id": "cx-stale-ov",
+            "platform": "openai",
+            "codex_kernel": true,
+            "status": "running",
+            "policy": {
+                "maxPrimarySessionsOverride": false,
+                "maxPrimarySessions": 9,
+                "maxSubagentsPerSessionOverride": false,
+                "maxSubagentsPerSession": 8
+            }
+        });
+        let out = build_codex_node(&vm, None, 0, None, None, &ctx).expect("codex node");
+        assert_eq!(out.node["capacity"]["max_primary_sessions"], json!(2));
+        assert_eq!(out.node["capacity"]["max_subagents_per_session"], json!(3));
+        let mut unlimited = vm;
+        unlimited["max_sessions"] = json!(0);
+        let out = build_codex_node(&unlimited, None, 0, None, None, &ctx).unwrap();
+        assert_eq!(out.node["capacity"]["max_sessions"], 0);
     }
 
     #[test]

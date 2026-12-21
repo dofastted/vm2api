@@ -17,7 +17,7 @@
  *   - Multi-tenant, multi-protocol, DST-spanning, unpriced & upstream-400 usage_logs
  *
  * Usage:
- *   node scripts/seed-mock-sqlite.mjs --out /path/to/mock-kin.db [--usage-count 400] [--json]
+ *   node legacy/scripts/seed-mock-sqlite.mjs --out /path/to/mock-kin.db [--usage-count 400] [--json]
  */
 
 import crypto from 'node:crypto'

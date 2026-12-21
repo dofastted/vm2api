@@ -39,6 +39,7 @@ use vm2_panel::p8::wiring::KernelInstaller as _;
 use vm2_sched_helpers::dataplane::{quota_oauth, window};
 use vm2_slot::jscompat_local::json::{JsObject, JsValue};
 use vm2_slot::json_bridge::{from_serde, to_serde};
+use vm2_slot::package_import::{Committed as CommittedPackage, PkgError};
 use vm2_store::flushers::QuotaFlusher;
 use vm2_store::repos::credential_lifecycles::LifecycleScope;
 
@@ -960,7 +961,10 @@ fn apply_oauth_usage(
         let last_official = window::parse_timestamp_ms(u["quota_observed_at"]["official"].get(key));
         let recent = sample.into_iter().chain(latest_activity).reduce(f64::max);
         let remaining = recent.map_or(0.0, |t| (300_000.0 - (start - t)).max(0.0));
-        let large_drop = live && current.is_some_and(|v| v >= 0.4 && used <= 0.15);
+        // As in Node's extraIsLiveOpen, a fresh official reading can reopen a limited window.
+        let live_open =
+            live && !window::is_limited(header.get("status"), header.get("utilization"));
+        let large_drop = live_open && current.is_some_and(|v| v >= 0.4 && used <= 0.15);
         let reason = if !chk.allowed {
             Some("reset_boundary")
         } else if active && opts.inflight > 0.0 {
@@ -969,7 +973,7 @@ fn apply_oauth_usage(
             || recent.is_some_and(|t| t >= start || t > probed_ms.unwrap_or(now_ms))
         {
             Some("newer_headers")
-        } else if live && used >= 1.0 && reset > window::parse_reset_ms(off_obj.get("reset")) {
+        } else if live_open && used >= 1.0 && reset > window::parse_reset_ms(off_obj.get("reset")) {
             Some("official_leftover_limit")
         } else if large_drop && remaining > 0.0 && !opts.force_reconcile {
             Some("settle_window")
@@ -999,11 +1003,10 @@ fn apply_oauth_usage(
             off_obj["reset"] = header["reset"].clone();
         }
         let same_reset = header["reset"] == off_obj["reset"];
-        let was_limited = window::is_official_window_limited(header, now_ms);
         write_official_win(acc, key, off_obj.clone(), &now_iso);
         // Background probes can advance a live counter. A decrease in the same
         // window needs explicit calibration or a new reset boundary.
-        if !active && live && current.is_some_and(|v| v > used) && same_reset && !was_limited {
+        if !active && live_open && current.is_some_and(|v| v > used) && same_reset {
             continue;
         }
         store_header(acc, key, off_obj, &now_iso);
@@ -1727,7 +1730,16 @@ fn mark_slot_inactive(store: &vm2_store::Store, slot_id: &str) -> Result<(), Str
     .map_err(|e| e.to_string())
 }
 
-/// A rolled-back create gives its registry row back; a PG failure is retried in the
+pub(super) fn registry_release(
+    store: vm2_store::Store,
+) -> vm2_hostports::create_env::ReleaseSlotFn {
+    Arc::new(move |id, provider| {
+        let slot_id = vm2_slot::slot_code::canonical_slot_id(id, provider);
+        release_slot_row(&store, &slot_id);
+    })
+}
+
+/// A delete or rolled-back create gives its registry row back; a PG failure is retried in the
 /// background until the row is inactive or the slot is activated again.
 fn release_slot_row(store: &vm2_store::Store, slot_id: &str) {
     let _g = REGISTRY_LOCK.lock();
@@ -1770,7 +1782,13 @@ fn ensure_slot_code(
         created_at: created_at.map(str::to_owned),
         ..Default::default()
     };
-    vm2_slot::slot_code::ensure_slot(&mut repo, &args, &vm2_jscompat::time::now_iso()).ok()
+    // Only HostCreateEnv supplies created_at. Refresh and backfill are partial updates.
+    let ensure = if created_at.is_some() {
+        vm2_slot::slot_code::ensure_created_slot
+    } else {
+        vm2_slot::slot_code::ensure_slot
+    };
+    ensure(&mut repo, &args, &vm2_jscompat::time::now_iso()).ok()
 }
 
 // ----------------------------------------------------------------------------- tenant gate
@@ -2260,10 +2278,7 @@ impl P6Runtime {
             // retry under the same id). Synchronous like `ensure_slot`, before the id is free
             // again, so it can never land on the row a retry has just activated. A PG failure
             // is logged and retried; a later activation of the id cancels that retry.
-            release_slot: Some(Arc::new(move |id: &str, provider: &str| {
-                let slot_id = vm2_slot::slot_code::canonical_slot_id(id, provider);
-                release_slot_row(&store_release, &slot_id);
-            })),
+            release_slot: Some(registry_release(store_release)),
             proxy_row: Arc::new({
                 let svc = proxies_c.clone();
                 move |proxy_id: &str| {
@@ -3152,36 +3167,30 @@ impl vm2_slot::package_import::PackageCredentials for GatewayPackageCredentials 
         )
     }
 
-    fn replacement_version(
+    fn with_codex_replacement(
         &self,
         id: &str,
         record: &JsObject,
-    ) -> Result<f64, vm2_slot::package_import::PkgError> {
+        apply: &mut dyn FnMut(f64) -> Result<CommittedPackage, PkgError>,
+    ) -> Result<CommittedPackage, PkgError> {
+        use vm2_store::repos::codex_slot_runtime::CodexReplacement;
         let handle = package_runtime()?;
         let candidate = vm2_slot::package_import::next_codex_version(record);
-        tokio::task::block_in_place(|| {
-            handle.block_on(
-                self.store
-                    .codex_slot_runtime()
-                    .replacement_version(id, candidate),
-            )
-        })
-        .map_err(|_| vm2_slot::package_import::PkgError {
+        let failed = |_| vm2_slot::package_import::PkgError {
             status: 503,
             code: "codex_grant_failed".into(),
             message: "读取槽位授权代次失败".into(),
+        };
+        let mut conn = tokio::task::block_in_place(|| handle.block_on(self.store.db().write()))
+            .map_err(failed)?;
+        let pending = tokio::task::block_in_place(|| {
+            handle.block_on(CodexReplacement::begin(&mut conn, id, candidate))
         })
-    }
-
-    fn commit_codex(
-        &self,
-        id: &str,
-        record: &JsObject,
-    ) -> Result<(), vm2_slot::package_import::PkgError> {
-        let handle = package_runtime()?;
-        let vm = to_serde(&JsValue::Object(record.clone()));
+        .map_err(failed)?;
+        let saved = apply(pending.version())?;
+        let vm = to_serde(&JsValue::Object(saved.vm.clone()));
         let result = tokio::task::block_in_place(|| {
-            handle.block_on(commit_package_grant(&self.store, id, &vm))
+            handle.block_on(pending.commit(&vm2_schedcfg::codex::quota_grant(&vm)))
         });
         if !handle_codex_runtime_delete_after_import(id, result, self.store.cache().as_ref()) {
             return Err(vm2_slot::package_import::PkgError {
@@ -3190,7 +3199,7 @@ impl vm2_slot::package_import::PackageCredentials for GatewayPackageCredentials 
                 message: "提交槽位授权失败".into(),
             });
         }
-        Ok(())
+        Ok(saved)
     }
 
     fn write(
@@ -5219,6 +5228,74 @@ fn import_start_opts() -> vm2_slot::lifecycle::StartOpts {
 #[cfg(test)]
 mod usage_window_tests {
     use super::*;
+
+    fn five_hour_drop(previous: f64, active: bool) -> (Value, Value, Value) {
+        let book = AccountQuotaBook::new(None);
+        book.load(
+            json!({"account_id":"acct", "vm_id":"slot"})
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        let now = 1_800_000_000_000_i64;
+        let ingest = |at: i64, used: f64| {
+            let probe = json!({
+                "ok":true, "limits_present":true, "usage_status":200,
+                "probed_at":window::iso(at as f64),
+                "five_hour":{"utilization":used, "resets_at":window::iso((now + 3600000) as f64)},
+                "seven_day":{"utilization":0.24, "resets_at":window::iso((now + 86400000) as f64)}
+            });
+            let opts = OauthIngestOpts {
+                started_at: Some(json!(at - 10)),
+                active_calibration: active,
+                ..Default::default()
+            };
+            book.ingest_oauth_usage("acct", &probe, &opts, at as f64)
+                .unwrap()
+        };
+        let (before, _) = ingest(now, previous);
+        assert_eq!(before["unified"]["headers"]["5h"]["utilization"], previous);
+        let at = now + 200;
+        let (row, result) = ingest(at, 0.12);
+        let unified = &row["unified"];
+        assert_eq!(unified["official"]["5h"]["utilization"], 0.12);
+        let admission = quota_oauth::official_quota_admission(Some(unified), at as u64).unwrap();
+        assert_eq!(admission.util_5h_pct, Some(12.0));
+        let snapshot = crate::cp_wire::p10live::format_account(&row, None, 0.0, at as f64);
+        let quota =
+            vm2_panel::handlers::slots::quota::quota_from_account(Some(&snapshot), None, at as f64);
+        (unified["headers"]["5h"].clone(), quota, result.calibration)
+    }
+
+    #[test]
+    fn usage_query_reconciles_a_full_window_immediately() {
+        let (header, quota, cal) = five_hour_drop(1.0, true);
+        assert_eq!(cal["retained_windows"], json!([]));
+        assert_eq!(cal["reconciled"], true);
+        assert_eq!(cal["can_force_reconcile"], false);
+        assert_eq!(header["utilization"], 0.12);
+        assert_eq!(header["status"], "active");
+        assert_eq!(quota["utilization_5h"], 0.12);
+    }
+
+    #[test]
+    fn single_and_fleet_probes_reopen_a_full_window_immediately() {
+        // build_probe_all delegates each slot to build_probe_one with active calibration off.
+        let (header, quota, _) = five_hour_drop(1.0, false);
+        assert_eq!(quota["utilization_5h"], 0.12);
+        assert_eq!(header["utilization"], 0.12);
+        assert_eq!(header["status"], "active");
+    }
+
+    #[test]
+    fn usage_query_retains_a_recent_open_window_on_large_drop() {
+        let (header, quota, cal) = five_hour_drop(0.55, true);
+        assert_eq!(cal["retained_windows"][0]["reason"], "settle_window");
+        assert_eq!(cal["reconciled"], false);
+        assert_eq!(cal["can_force_reconcile"], true);
+        assert_eq!(header["utilization"], 0.55);
+        assert_eq!(quota["utilization_5h"], 0.55);
+    }
 
     #[test]
     fn live_quota_reaches_vm_list_and_detail_per_window() {

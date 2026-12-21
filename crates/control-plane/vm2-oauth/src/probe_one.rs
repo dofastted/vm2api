@@ -73,8 +73,9 @@ pub trait ProbeHost: Send + Sync {
     fn cred_status(&self, availability: &Value) -> Value;
     /// `markUnschedulable(project, id, 'organization_disabled', detail, { lifecycleTracker, deadSlotReapConfig })`.
     async fn mark_org_disabled(&self, id: &str, detail: Value);
-    /// `markVmRefreshError(vmPath, { error: { code, message } }, { lifecycleTracker, deadSlotReapConfig })`.
-    async fn mark_refresh_error(&self, id: &str, code: &str, message: &Value);
+    /// Guarded worker exchange, including credential publication on success.
+    async fn force_refresh(&self, vm: &Value) -> Value;
+    async fn mark_refresh_error(&self, id: &str, result: Value);
     /// `persistVmSubscriptionProfile(project, id, profile)` → saved.
     async fn persist_subscription_profile(&self, id: &str, profile: &Value) -> Option<Value>;
     /// `persistVmSubscription(project, id, profile, { accountUuid, orgUuid })` → the updated record.
@@ -239,8 +240,8 @@ fn has_claude_credential(vm: &Value) -> bool {
     crate::monitor::has_credential_presence(vm.get("claude"))
 }
 
-/// `fatalUsageCredentialFailure(result)`.
-pub fn fatal_usage_credential_failure(r: &Value) -> bool {
+/// Access rejection can race credential rotation, even when the message says revoked.
+fn usage_credential_failure(r: &Value) -> bool {
     if r.get("ok") == Some(&Value::Bool(true)) || truthy(r.get("usage_scope_missing")) {
         return false;
     }
@@ -286,16 +287,13 @@ fn snapshot_cred(host: &dyn ProbeHost, id: &str, vm: &Value) -> CredSnap {
         access: js::str_or_empty(js::get(c, "access_token")),
         refresh: js::str_or_empty(js::get(c, "refresh_token")),
         version: nz(js::get(c, "_token_version")),
-        expires: s(js::get(c, "expires_at"))
-            .map(Value::String)
-            .unwrap_or(Value::Null),
+        // did_rotate compares JSON values. Stringifying numeric timestamps fakes a rotation.
+        expires: nz(js::get(c, "expires_at")),
         vm_refreshed: s(js::get(claude, "refreshed_at"))
             .map(Value::String)
             .unwrap_or(Value::Null),
         vm_version: nz(js::get(claude, "_token_version")),
-        vm_expires: s(js::get(claude, "expires_at"))
-            .map(Value::String)
-            .unwrap_or(Value::Null),
+        vm_expires: nz(js::get(claude, "expires_at")),
         lifecycle_refreshed: host
             .lifecycle_summary(id)
             .and_then(|l| s(l.get("last_refreshed_at")))
@@ -567,15 +565,54 @@ pub async fn build_probe_one(
     } else {
         run_probe(force, exec.clone()).await
     };
-    if !skip_hop
-        && fatal_usage_credential_failure(&fetched.result)
-        && pre.as_ref().is_some_and(|b| did_rotate(host, id, b))
-    {
+    let reprobe = || {
         cache.clear(Some(&account_id));
         let fresh_vm = host.vm(id).unwrap_or_else(|| vm.clone());
-        let mut fresh_exec = exec.clone();
-        fresh_exec.vm = fresh_vm;
-        fetched = run_probe(true, fresh_exec).await;
+        run_probe(true, host.exec(&fresh_vm))
+    };
+    if !skip_hop
+        && usage_credential_failure(&fetched.result)
+        && pre.as_ref().is_some_and(|b| did_rotate(host, id, b))
+    {
+        fetched = reprobe().await;
+    }
+    let mut refreshable = false;
+    let mut grant_rejected = false;
+    if !skip_hop && usage_credential_failure(&fetched.result) && !host.org_disabled(&fetched.result)
+    {
+        let current = host.vm(id).unwrap_or_else(|| vm.clone());
+        let before = snapshot_cred(host, id, &current);
+        refreshable = !before.refresh.is_empty()
+            || crate::monitor::has_refresh_presence(current.get("claude"))
+            || truthy(current.get("has_refresh"));
+        if refreshable {
+            let refresh = host.force_refresh(&current).await;
+            let ok = truthy(refresh.get("ok"));
+            if ok || did_rotate(host, id, &before) {
+                fetched = reprobe().await;
+            } else {
+                grant_rejected = crate::revocation::classify_credential_refresh(&refresh)
+                    == "fatal"
+                    && matches!(
+                        crate::revocation::refresh_error_code_of(&refresh).as_str(),
+                        "invalid_grant" | "invalid_refresh_token" | "oauth_revoked"
+                    );
+            }
+            // The panel also reads last_probe and Fable text as grant evidence.
+            if !grant_rejected
+                && usage_credential_failure(&fetched.result)
+                && !host.org_disabled(&fetched.result)
+            {
+                let error = if ok {
+                    "Usage access token rejected after refresh"
+                } else {
+                    "Usage credential refresh unavailable"
+                };
+                fetched.result["error"] = json!(error);
+                fetched.result["usage_error"] = json!(error);
+                fetched.result["fable"] = Value::Null;
+            }
+        }
     }
     let result = fetched.result.clone();
     let org_disabled = host.org_disabled(&result);
@@ -601,7 +638,16 @@ pub async fn build_probe_one(
             }),
         )
         .await;
-    } else if fatal_usage_credential_failure(&result) {
+    } else if grant_rejected {
+        host.mark_refresh_error(
+            id,
+            json!({
+                "grant_rejected": true,
+                "error": { "code": "oauth_revoked", "message": "OAuth refresh grant was rejected" }
+            }),
+        )
+        .await;
+    } else if !refreshable && usage_credential_failure(&result) {
         let code = if result.get("usage_status").and_then(Value::as_f64) == Some(401.0) {
             "oauth_revoked"
         } else {
@@ -611,7 +657,8 @@ pub async fn build_probe_one(
             .filter(|v| truthy(Some(v)))
             .cloned()
             .unwrap_or(json!("OAuth credential was rejected"));
-        host.mark_refresh_error(id, code, &message).await;
+        host.mark_refresh_error(id, json!({"error": {"code":code, "message":message}}))
+            .await;
     }
     let is_profile = |r: Option<&Value>| {
         r.is_some_and(|r| {
@@ -769,7 +816,7 @@ pub async fn build_probe_one(
         let cur = host.vm(id).unwrap_or_else(|| vm.clone());
         synced = host.sync_tier_concurrency(&cur, id, t);
     }
-    let vm_view = if org_disabled || synced {
+    let vm_view = if refreshable || org_disabled || synced {
         host.vm(id).unwrap_or_else(|| vm.clone())
     } else {
         vm.clone()

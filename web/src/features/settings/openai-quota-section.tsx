@@ -176,7 +176,7 @@ function OpenAISessions({
       <StepperSetting
         id='openai-sessions'
         label='活跃对话窗口上限'
-        desc='每个账号的活跃对话窗口；0 = 不限，空闲 5 分钟后回收。'
+        desc='每个账号的会话占位上限，0 表示不限。'
         value={policy.max_sessions}
         min={0}
         max={256}
@@ -190,7 +190,7 @@ function OpenAISessions({
         onChange={(max_sessions) => onChange({ max_sessions })}
       />
       <p className='rounded-md border bg-muted/30 px-3 py-2 text-xs leading-5 text-muted-foreground'>
-        会话窗口的空闲回收固定为 5 分钟；主池调度策略可在上方「OpenAI
+        会话保留时长跟随「无绑定会话空闲优先窗口」。主池调度策略可在上方「OpenAI
         主池调度策略」独立配置。
       </p>
     </div>
@@ -314,7 +314,7 @@ export function OpenaiQuotaSection({
             value={
               effective.max_sessions ? String(effective.max_sessions) : '不限'
             }
-            desc='活跃对话窗口，5 分钟空闲回收'
+            desc='会话占位上限，空闲时长跟随调度设置'
             pending={pendingCards ? !!pendingCards.sessions : pending}
             disabled={saving}
             onClick={openDialog('sessions')}

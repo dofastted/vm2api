@@ -3076,10 +3076,11 @@ async fn migrate_host(
 // #4057 Independent Codex Kernel Maintenance (`GET/POST /api/panel/kernels/codex`)
 // 1:1 port of `src/lib/admin/codex-kernel-maintenance.mjs` & `panel-routes.mjs:5572-5587`
 
-const CODEX_CATALOG_URL: &str = "https://raw.githubusercontent.com/dofastted/vm2api/main/src/lib/admin/codex-kernel-updates.json";
+const CODEX_CATALOG_URL: &str =
+    "https://raw.githubusercontent.com/dofastted/vm2api/main/config/codex-kernel-updates.json";
 const CODEX_RELEASE_BASE: &str = "https://github.com/dofastted/vm2api/releases/download/";
 const CODEX_SHIPPED_CATALOG_RAW: &str =
-    include_str!("../../../../../legacy/node/src/lib/admin/codex-kernel-updates.json");
+    include_str!("../../../../../config/codex-kernel-updates.json");
 const CODEX_MAX_ASSET_BYTES: u64 = 64 * 1024 * 1024;
 const CODEX_MAX_CATALOG_BYTES: usize = 128 * 1024;
 

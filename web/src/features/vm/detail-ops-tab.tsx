@@ -5,6 +5,7 @@ import { NodeChip } from '@/features/vm/node-chip'
 import { VmOwnerAdminCard } from '@/features/vm/vm-owner-admin-card'
 import { VmShellCard } from '@/features/vm/vm-shell-card'
 import { VmOpsContent, type VmOpsProps } from './detail-maintenance'
+import { VmDialog } from './vm-dialog'
 import { shellBindings } from './vm-shell-bindings'
 
 export { KernelRepairChoices } from './detail-maintenance'
@@ -28,6 +29,7 @@ export function VmOpsPanel(
   const { vm, showOwnerCard = true, showShellCard = true } = props
   return (
     <VmOpsContent
+      VmDialog={VmDialog}
       {...props}
       active={isActiveVmPointer(vm)}
       node={<NodeChip nodeId={vm.node_id} className='text-[11px]' />}

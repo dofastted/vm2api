@@ -145,6 +145,15 @@ impl SchedulerEngine {
             .usage_counts(account_key, node_used, reset_tz, now_ms)
     }
 
+    /// `(rolling-hour new sessions incl. pending, ms when the oldest one ages out)`.
+    pub fn hourly_session_counts(&self, account_key: &str, now_ms: u64) -> (u32, u64) {
+        (
+            self.daily_ledger.hourly_used(account_key, now_ms),
+            self.daily_ledger
+                .next_hourly_release_ms(account_key, now_ms),
+        )
+    }
+
     /// Helper for tests & observability to inspect current active sessions on a node.
     pub fn node_active_sessions(&self, node_key: &str) -> usize {
         self.nodes

@@ -2039,7 +2039,7 @@ pub(super) async fn fast_path_decays_expired_quota_before_ranking() {
 /// R8: `deny` Tier-10 nodes that admission accepts but every reservation refuses
 /// (`max_subagents_per_session = 0` is only checked when reserving), plus one Tier-5 node that
 /// takes the subagent request.
-fn probe_budget_engine(deny: usize) -> Arc<SchedulerEngine> {
+async fn probe_budget_engine(deny: usize) -> Arc<SchedulerEngine> {
     let mut nodes = Vec::new();
     let mut members = Vec::new();
     for i in 0..deny {
@@ -2058,7 +2058,11 @@ fn probe_budget_engine(deny: usize) -> Arc<SchedulerEngine> {
         members,
         ..Default::default()
     };
-    boot_pool(EngineOptions::default(), pool, nodes, vec![])
+    let eng = boot_pool(EngineOptions::default(), pool, nodes, vec![]);
+    eng.acquire(req("root-x", "p_budget", "claude-sonnet-4-6", "parent-x"))
+        .await
+        .unwrap();
+    eng
 }
 
 fn subagent_req(rid: &str) -> AcquireRequest {
@@ -2078,14 +2082,14 @@ pub(super) async fn selection_probe_budget_caps_at_64() {
 
     // 63 refusing nodes + the Tier-5 node = 64 distinct probes: still inside the budget, even
     // though the LRU-evict pass re-probes all 63 (re-probes do not consume budget).
-    let eng = probe_budget_engine(63);
+    let eng = probe_budget_engine(63).await;
     let ok = eng.acquire(subagent_req("b63")).await.unwrap();
     assert_eq!(ok.selected_node.node_key, "claude_vm:ok");
     release_ok(&eng, &ok.lease_id);
 
     // 64 refusing nodes spend the whole budget: the 65th candidate is "no candidate this
     // round", so the request exhausts instead of probing further.
-    let eng = probe_budget_engine(64);
+    let eng = probe_budget_engine(64).await;
     match eng.acquire(subagent_req("b64")).await {
         Err(ScheduleError::PoolExhausted { .. }) => {}
         other => panic!("expected PoolExhausted after 64 probes, got {other:?}"),
@@ -2101,7 +2105,7 @@ pub(super) async fn selection_probe_budget_caps_at_64() {
 /// R9: `probe_budget_used` counts the distinct nodes probed by the decision (R8), on success and
 /// on exhaustion alike, and in the read-only dry-run.
 pub(super) async fn explain_reports_probe_budget_used() {
-    let eng = probe_budget_engine(63);
+    let eng = probe_budget_engine(63).await;
     let ok = eng.acquire(subagent_req("u63")).await.unwrap();
     assert_eq!(ok.selected_node.node_key, "claude_vm:ok");
     assert_eq!(ok.explain.probe_budget_used, 64);
@@ -2109,7 +2113,7 @@ pub(super) async fn explain_reports_probe_budget_used() {
     let dry = eng.explain(subagent_req("u63-dry")).await.unwrap();
     assert_eq!(dry.explain.probe_budget_used, 64);
 
-    let eng = probe_budget_engine(64);
+    let eng = probe_budget_engine(64).await;
     match eng.acquire(subagent_req("u64")).await {
         Err(ScheduleError::PoolExhausted { explain, .. }) => {
             assert_eq!(explain.probe_budget_used, 64)

@@ -1,5 +1,5 @@
-import { useRef, useState } from 'react'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useEffect, useRef, useState } from 'react'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
@@ -9,6 +9,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/switch'
 import { type NoVncHandle, NoVncViewer } from '@/components/novnc-viewer-lazy'
+import { useVmWrite } from './use-vm-write'
 
 type DesktopStatus = {
   enabled: boolean
@@ -39,7 +40,9 @@ const STATE_TEXT: Record<DesktopStatus['state'], string> = {
 export function VmDesktopCard({
   vm,
   active,
+  onPendingChange,
 }: {
+  onPendingChange?: (pending: boolean) => void
   vm: Vm
   /**
    * 「桌面」页签当前是否选中。页签改为 forceMount 保活连接后本卡片在任意
@@ -72,20 +75,30 @@ export function VmDesktopCard({
     // 打开 noVNC 后状态不再轮询（连接本身即活性信号）；页签未选中时不请求也不轮询。
     refetchInterval: active && !open ? 15_000 : false,
   })
-  const toggle = useMutation({
-    mutationFn: (enabled: boolean) =>
-      api<{ enabled: boolean; state: string }>(`${root}/desktop`, {
-        method: 'POST',
-        body: JSON.stringify({ enabled }),
-      }),
-    onSuccess: (r) => {
-      if (!r.enabled) setOpen(false)
-      if (r.state === 'pending_slot_start')
-        toast.info('已启用，槽位启动后自动拉起桌面')
-      void qc.invalidateQueries({ queryKey: desktopKey })
-    },
-    onError: (e) => toast.error(e instanceof Error ? e.message : String(e)),
-  })
+  const toggle = useVmWrite(
+    id,
+    (enabled: boolean) => (enabled ? '启用桌面' : '停用桌面'),
+    {
+      mutationFn: (enabled: boolean) =>
+        api<{ enabled: boolean; state: string }>(`${root}/desktop`, {
+          method: 'POST',
+          body: JSON.stringify({ enabled }),
+        }),
+      onSuccess: (r) => {
+        if (!r.enabled) setOpen(false)
+        if (r.state === 'pending_slot_start')
+          toast.info('已启用，槽位启动后自动拉起桌面')
+        void qc.invalidateQueries({ queryKey: desktopKey })
+      },
+      onError: (e) => toast.error(e instanceof Error ? e.message : String(e)),
+    }
+  )
+
+  useEffect(() => {
+    if (!toggle.isPending || !onPendingChange) return
+    onPendingChange(true)
+    return () => onPendingChange(false)
+  }, [toggle.isPending, onPendingChange])
 
   const s = status.data
   if (status.isError || (s && !s.supported)) {

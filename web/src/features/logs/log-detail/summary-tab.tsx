@@ -54,6 +54,7 @@ import {
   terminalStateLabel,
   viaLabel,
 } from '../log-display'
+import type { CodexSignalSnapshot } from './codex-signal'
 
 function SectionTitle({
   icon: Icon,
@@ -374,9 +375,11 @@ function RiskAuditCard({ row }: { row: UsageLogRow }) {
 export function SummaryTab({
   row,
   scrollToRedirect,
+  codexSignal,
 }: {
   row: UsageLogRow
   scrollToRedirect: boolean
+  codexSignal?: CodexSignalSnapshot | null
 }) {
   const [cacheTipOpen, setCacheTipOpen] = useState(false)
   const [mismatchTipOpen, setMismatchTipOpen] = useState(false)
@@ -1066,9 +1069,10 @@ export function SummaryTab({
             <div className='flex flex-wrap items-center gap-1.5'>
               <Badge
                 variant='outline'
-                className='border-amber-500/40 bg-amber-500/15 font-mono text-[11px] text-amber-700 dark:text-amber-300'
+                className='border-amber-500/40 bg-amber-500/15 text-[11px] text-amber-800 dark:text-amber-300'
+                title='degraded：这条请求命中上游降级指纹'
               >
-                命中降级
+                降级
               </Badge>
               {codexDeg.model ? (
                 <Badge variant='outline' className='font-mono text-[11px]'>
@@ -1098,6 +1102,36 @@ export function SummaryTab({
               <p className='text-xs text-amber-900 dark:text-amber-200'>
                 {codexDeg.detail}
               </p>
+            ) : null}
+            {codexSignal ? (
+              <div
+                data-slot='codex-degradation-signal'
+                className='flex flex-wrap items-center gap-x-2 gap-y-1 border-t border-amber-500/25 pt-2 text-xs text-amber-900 dark:text-amber-200'
+              >
+                <span className='font-medium tabular-nums'>
+                  该账号当前降智信号 {codexSignal.count}/{codexSignal.threshold}
+                  {codexSignal.restricted ? (
+                    <span
+                      data-slot='codex-degradation-restricted'
+                      className='font-semibold text-amber-800 dark:text-amber-300'
+                    >
+                      {' '}
+                      · 已受限
+                    </span>
+                  ) : null}
+                </span>
+                <span className='text-[11px] text-amber-800/80 dark:text-amber-200/70'>
+                  （打开详情时的实时值，不是这条日志写入时的计数）
+                </span>
+                <Link
+                  to='/vm/$id'
+                  params={{ id: codexSignal.vmId }}
+                  className='ms-auto inline-flex items-center gap-1 rounded-xs font-medium text-primary underline-offset-2 outline-none hover:underline focus-visible:ring-[3px] focus-visible:ring-ring/50'
+                >
+                  查看槽位
+                  <ArrowRight className='size-3' aria-hidden='true' />
+                </Link>
+              </div>
             ) : null}
           </div>
         </div>

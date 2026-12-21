@@ -49,6 +49,15 @@ fn step_expires_at_ms(steps: &[u64], violations: u32, now_ms: u64) -> Option<u64
 
 const DEFAULT_SNAPSHOT_REFRESH_INTERVAL_MS: u64 = 15_000;
 
+/// A single refusal is provisional for the same 30 minutes as a young dynamic rule.
+pub const CHUNK_GUARD_TTL_MS: u64 = 30 * 60_000;
+
+pub fn chunk_guard_expires_at_ms(occurred_at_ms: u64) -> i64 {
+    occurred_at_ms
+        .saturating_add(CHUNK_GUARD_TTL_MS)
+        .min(i64::MAX as u64) as i64
+}
+
 /// Compute the SHA-256 subject key matching `src/lib/db/repos/refusal-device-blocks-repo.mjs`:
 /// `'risk:' + sha256(JSON.stringify([principal || '', kind, value]))`.
 pub fn risk_subject_key(principal: &str, kind: &str, value: &str) -> Option<String> {
@@ -1480,6 +1489,35 @@ impl RiskDataStore for RiskSnapshotStore {
         Ok(n > 0)
     }
 
+    async fn trip_chunk_guard(&self, turn_sha256: &str) -> Result<(), StoreError> {
+        let StoreDatabase::Postgres(pool) = &self.db;
+        let client = pool
+            .get()
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        // The same turn can be a prior turn under several fingerprints. Filter the
+        // current column atomically so a concurrent writer's other turns survive.
+        let changed = client.execute(
+            "UPDATE refusal_guards SET chunk_signatures = CASE
+               WHEN jsonb_typeof(chunk_signatures::jsonb) = 'array' THEN (
+                 SELECT jsonb_agg(entry ORDER BY pos)::text
+                 FROM jsonb_array_elements(chunk_signatures::jsonb) WITH ORDINALITY AS chunks(entry, pos)
+                 WHERE entry->>'turn_sha256' IS DISTINCT FROM $1::text
+               ) END
+             WHERE strpos(chunk_signatures, $1) > 0 AND CASE
+               WHEN pg_input_is_valid(chunk_signatures, 'jsonb') THEN
+                 chunk_signatures::jsonb @> jsonb_build_array(jsonb_build_object('turn_sha256', $1::text))
+                 OR chunk_signatures::jsonb->>'turn_sha256' = $1
+               ELSE false END",
+            &[&turn_sha256],
+        ).await.map_err(|e| StoreError::Database(e.to_string()))?;
+        drop(client);
+        if changed > 0 {
+            self.notify_guards_changed().await;
+        }
+        Ok(())
+    }
+
     async fn remember_chunk_guard(
         &self,
         fingerprint: &str,
@@ -1501,6 +1539,7 @@ impl RiskDataStore for RiskSnapshotStore {
             current_time_ms()
         };
         let now_iso = ms_to_iso(ts_ms);
+        let deadline = ms_to_iso(chunk_guard_expires_at_ms(ts_ms) as u64);
         let model_owned = model.trim().to_string();
         let err = error_message
             .map(str::trim)
@@ -1524,18 +1563,20 @@ impl RiskDataStore for RiskSnapshotStore {
                 "INSERT INTO refusal_guards (
                     fingerprint, model, first_seen_at, last_seen_at, hit_count,
                     source_request_id, error_message, preview, expires_at, chunk_signatures
-                 ) VALUES ($1, $2, $3, $3, 0, $4, $5, $6, NULL, $7)
+                 ) VALUES ($1, $2, $3, $3, 0, $4, $5, $6, $8, $7)
                  ON CONFLICT(fingerprint) DO UPDATE SET
                     last_seen_at = EXCLUDED.last_seen_at,
                     source_request_id = COALESCE(EXCLUDED.source_request_id, refusal_guards.source_request_id),
                     error_message = COALESCE(EXCLUDED.error_message, refusal_guards.error_message),
                     preview = COALESCE(EXCLUDED.preview, refusal_guards.preview),
                     chunk_signatures = COALESCE(EXCLUDED.chunk_signatures, refusal_guards.chunk_signatures),
-                    expires_at = NULL",
-                &[&fp, &model_owned, &now_iso, &req_id, &err, &prev, &chunks],
+                    expires_at = CASE WHEN refusal_guards.expires_at IS NOT NULL
+                        THEN GREATEST(refusal_guards.expires_at, EXCLUDED.expires_at) END",
+                &[&fp, &model_owned, &now_iso, &req_id, &err, &prev, &chunks, &deadline],
             )
             .await
             .map_err(|e| StoreError::Database(e.to_string()))?;
+        drop(client);
         self.notify_guards_changed().await;
         Ok(())
     }

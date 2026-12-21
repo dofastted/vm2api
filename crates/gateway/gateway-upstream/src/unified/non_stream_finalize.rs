@@ -428,6 +428,7 @@ impl FailoverRunner {
         });
         cancel_state.mark_finalized();
         self.record_unified_usage_and_billing(
+            cancel_state.billing_store(self.auth_store()),
             ctx,
             parsed_inbound.raw_json(),
             &facts.requested_model,
@@ -755,6 +756,7 @@ impl FailoverRunner {
                 });
                 cancel_state.mark_finalized();
                 self.record_unified_usage_and_billing(
+                    cancel_state.billing_store(self.auth_store()),
                     ctx,
                     parsed_inbound.raw_json(),
                     &facts.requested_model,

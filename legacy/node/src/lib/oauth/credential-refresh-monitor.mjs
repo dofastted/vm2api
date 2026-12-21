@@ -87,13 +87,25 @@ export function shouldForceRefresh(vm) {
   return true
 }
 
+// Legacy usage parks can auto-close before the normal early refresh window.
+export function needsGrantVerification(vm) {
+  return (
+    (vm?.unschedulable?.reason || vm?.schedule_disabled_reason) === 'oauth_revoked' &&
+    !vm?.unschedulable?.detail?.grant_rejected
+  )
+}
+
 /** Due 15 minutes ahead so the host refresh always beats the in-slot CLI's 5-minute refresh. */
 export function needsScheduledRefresh(vm, now = Date.now(), skewMs = PROACTIVE_REFRESH_SKEW_MS) {
   // Older versions persisted transport failures as credential errors. Retry
   // those at the ordinary monitor cadence; actual grant rejection stays parked.
   const errors = [vm?.refresh_error, vm?.claude?.refresh_error].filter(Boolean)
-  if (errors.some((code) => classifyCredentialRefresh({ error: { code } }) !== 'retryable')) return false
-  return needsRefresh(vm?.expires_at || vm?.claude?.expires_at, now, skewMs)
+  const legacyPark = needsGrantVerification(vm)
+  for (const code of errors) {
+    if (legacyPark && code === 'oauth_revoked') continue
+    if (classifyCredentialRefresh({ error: { code } }) !== 'retryable') return false
+  }
+  return legacyPark || needsRefresh(vm?.expires_at || vm?.claude?.expires_at, now, skewMs)
 }
 
 /** Parked because the node's worker could not guard refresh retries; only a worker upgrade ends that. */

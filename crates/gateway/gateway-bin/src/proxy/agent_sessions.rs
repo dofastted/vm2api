@@ -67,7 +67,7 @@ async fn handle_agent_sessions_http_inner(
     let raw_bytes = match axum::body::to_bytes(body, body_limit).await {
         Ok(b) => b,
         Err(e) => {
-            return body_read_error_response(proto, e);
+            return body_read_error_response(proto, e, body_limit);
         }
     };
     let plain_bytes =
@@ -395,6 +395,7 @@ async fn handle_agent_sessions_http_inner(
             protocol: CompactString::const_new("anthropic.agent_sessions"),
             machine_id: extract_device_id(&parts.headers, None),
             session_id: CompactString::from(kernel_session_id.as_str()),
+            raw_session_id: None,
             legacy_session_id: None,
             session_id_source: Some(CompactString::const_new("agent_sessions")),
             parent_session_id: parent_session_id.clone(),

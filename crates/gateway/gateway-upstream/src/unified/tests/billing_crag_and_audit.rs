@@ -2727,6 +2727,17 @@ pub(super) async fn stage3_unified_crag_caller_cwd_and_delegated_count_tokens() 
     vm_none.kernel_capabilities.push(CompactString::const_new(
         gateway_store::CAP_REQUEST_CACHE_TTL_NONE,
     ));
+    // The previous live report advertises count_tokens only. An installed capability
+    // is a fallback only before a runtime report arrives (#4718).
+    assert!(!vm_supports_request_cache_ttl_none(&engine, &vm_none));
+    engine
+        .config_snapshot()
+        .get_node_rt(vm.node_key.as_str())
+        .unwrap()
+        .inner
+        .lock()
+        .runtime_capabilities
+        .clear();
     assert!(vm_supports_request_cache_ttl_none(&engine, &vm_none));
     let mut vm_none_shm = vm_none.clone();
     vm_none_shm.dataplane = CompactString::const_new("shm");

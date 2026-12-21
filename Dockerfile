@@ -32,7 +32,7 @@ COPY Cargo.toml Cargo.lock rust-toolchain.toml mise.toml ./
 COPY crates/ ./crates/
 COPY config/claude-code-spec.json ./config/claude-code-spec.json
 COPY migrations/ ./migrations/
-COPY legacy/node/src/lib/admin/codex-kernel-updates.json ./legacy/node/src/lib/admin/codex-kernel-updates.json
+COPY config/codex-kernel-updates.json ./config/codex-kernel-updates.json
 RUN RUSTUP_TOOLCHAIN="${RUST_VERSION}" cargo build --release --locked --bin kin-scheduler --bin kin-gateway \
   && CC_x86_64_unknown_linux_musl=musl-gcc \
      RUSTFLAGS="-C target-feature=+crt-static" \
@@ -64,6 +64,7 @@ COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
 COPY legacy/node/src ./legacy/node/src
 COPY legacy/scripts ./legacy/scripts
+COPY crates/control-plane/vm2-slot/data/slotdrv/*-seccomp.json ./crates/control-plane/vm2-slot/data/slotdrv/
 COPY config/ /opt/vm2api/config/
 COPY migrations/ /opt/vm2api/migrations/
 COPY scripts ./scripts

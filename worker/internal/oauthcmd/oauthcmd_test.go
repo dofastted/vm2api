@@ -103,6 +103,23 @@ func TestRefreshOpRotatesAndPersistsCredential(t *testing.T) {
 	}
 }
 
+func TestRefreshReportsGrantRejectionWithoutUpstreamText(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":"invalid_grant","error_description":"private detail"}`))
+	}))
+	defer server.Close()
+	configPath, credPath := testConfig(t, server.URL, server.URL+"/oauth/token", nil)
+	saveCredential(t, credPath, credential.Credential{AccessToken: "old", RefreshToken: "rt"})
+	var output bytes.Buffer
+	Run([]string{"refresh", "--config", configPath, "--force"}, nil, &output)
+	var envelope responseEnvelope
+	decodeOutput(t, &output, &envelope)
+	if envelope.OK || envelope.Body.(map[string]any)["grant_rejected"] != true || strings.Contains(output.String(), "private detail") {
+		t.Fatalf("unexpected refresh verdict: %s", output.String())
+	}
+}
+
 func TestRefreshOutputNeverContainsTokens(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		writer.Header().Set("Content-Type", "application/json")

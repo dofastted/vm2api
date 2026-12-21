@@ -36,6 +36,15 @@ export const DAILY_SESSION_TIER_META: readonly {
   { key: 'enterprise', label: 'Enterprise', hint: 'Claude Enterprise 账号' },
 ]
 
+export const HOURLY_SESSION_STEPS: [number, string][] = [
+  [0, '不限'],
+  [2, '2'],
+  [5, '5'],
+  [10, '10'],
+  [20, '20'],
+  [50, '50'],
+]
+
 export const DAILY_SESSION_STEPS: [number, string][] = [
   [0, '不限'],
   [10, '10'],
@@ -50,6 +59,7 @@ const DAILY_SESSION_GATE_KEYS = new Set([
   'enabled',
   'reset_timezone',
   'tier_limits',
+  'hourly_tier_limits',
 ])
 const DAILY_SESSION_TIER_LABELS: Record<DailySessionTierKey, string> =
   Object.fromEntries(
@@ -95,22 +105,25 @@ export function normalizeDailySessionGate(
   raw: unknown
 ): DailySessionGateConfig {
   const gate = recordOf(raw)
-  const rawLimits = recordOf(gate.tier_limits)
-  const tier_limits = Object.fromEntries(
-    DAILY_SESSION_TIERS.map((key) => {
-      const value = rawLimits[key]
-      const n =
-        typeof value === 'number' && Number.isFinite(value)
-          ? Math.min(DAILY_SESSION_LIMIT_MAX, Math.max(0, Math.round(value)))
-          : 0
-      return [key, n]
-    })
-  ) as Record<DailySessionTierKey, number>
+  const tierMap = (source: unknown) => {
+    const rawLimits = recordOf(source)
+    return Object.fromEntries(
+      DAILY_SESSION_TIERS.map((key) => {
+        const value = rawLimits[key]
+        const n =
+          typeof value === 'number' && Number.isFinite(value)
+            ? Math.min(DAILY_SESSION_LIMIT_MAX, Math.max(0, Math.round(value)))
+            : 0
+        return [key, n]
+      })
+    ) as Record<DailySessionTierKey, number>
+  }
   return {
     enabled: gate.enabled === true,
     reset_timezone:
       validTimezone(gate.reset_timezone) || DAILY_SESSION_DEFAULT_TIMEZONE,
-    tier_limits,
+    tier_limits: tierMap(gate.tier_limits),
+    hourly_tier_limits: tierMap(gate.hourly_tier_limits),
   }
 }
 
@@ -145,14 +158,18 @@ export function dailySessionGateError(quota: Obj): string | null {
       return '重置时区无效，请填写合法的 IANA 时区名称（例如 UTC、Asia/Shanghai）'
     }
   }
-  if (Object.prototype.hasOwnProperty.call(gate, 'tier_limits')) {
-    const rawLimits = gate.tier_limits
+  for (const [field, unit] of [
+    ['tier_limits', '每日'],
+    ['hourly_tier_limits', '每小时'],
+  ] as const) {
+    if (!Object.prototype.hasOwnProperty.call(gate, field)) continue
+    const rawLimits = gate[field]
     if (
       !rawLimits ||
       typeof rawLimits !== 'object' ||
       Array.isArray(rawLimits)
     ) {
-      return '每日新会话闸门的分档上限必须是对象'
+      return `每日新会话闸门的${unit}分档上限必须是对象`
     }
     for (const [key, value] of Object.entries(rawLimits as Obj)) {
       if (!DAILY_SESSION_TIER_SET.has(key)) {
@@ -166,7 +183,7 @@ export function dailySessionGateError(quota: Obj): string | null {
       ) {
         const label =
           DAILY_SESSION_TIER_LABELS[key as DailySessionTierKey] || key
-        return `${label} 每日新会话上限须为 0–${DAILY_SESSION_LIMIT_MAX} 的整数（0 表示不限）`
+        return `${label} ${unit}新会话上限须为 0–${DAILY_SESSION_LIMIT_MAX} 的整数（0 表示不限）`
       }
     }
   }
@@ -177,8 +194,17 @@ export function formatDailySessionGateSummary(raw: unknown): string {
   const gate = normalizeDailySessionGate(raw)
   if (!gate.enabled) return '已关闭'
   const configured = DAILY_SESSION_TIER_META.filter(
-    ({ key }) => gate.tier_limits[key] > 0
-  ).map(({ key, label }) => `${label} ${gate.tier_limits[key]}`)
+    ({ key }) => gate.tier_limits[key] > 0 || gate.hourly_tier_limits[key] > 0
+  ).map(({ key, label }) => {
+    const day = gate.tier_limits[key]
+    const hour = gate.hourly_tier_limits[key]
+    // Daily-only keeps the historical "Pro 20" wording.
+    const parts =
+      hour > 0
+        ? [day > 0 ? `${day}/日` : '', `${hour}/时`].filter(Boolean)
+        : [`${day}`]
+    return `${label} ${parts.join(' ')}`
+  })
   if (!configured.length) return `已开启 · 全部不限 · ${gate.reset_timezone}`
   return `${configured.join(' · ')} · ${gate.reset_timezone}`
 }

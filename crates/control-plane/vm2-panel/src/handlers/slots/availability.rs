@@ -1071,6 +1071,7 @@ static RESTRICTED_NEW_SESSION: LazyLock<Vec<(Regex, &'static str, bool)>> = Lazy
         (re(r"^seats_full$"), "席位满", false),
         (re(r"^sessions_full$"), "对话窗口满", false),
         (re(r"^daily_session_limit$"), "今日新会话上限", false),
+        (re(r"^hourly_session_limit$"), "近 1 小时新会话上限", false),
     ]
 });
 
@@ -1477,6 +1478,15 @@ pub fn resolve_slot_state(i: &SlotStateIn) -> Value {
             false,
         );
     }
+    if at(ds, "hourly_blocked") == Some(&Value::Bool(true)) {
+        let release = at(ds, "hourly_release_at_ms").filter(|v| truthy(Some(v)));
+        return restricted(
+            &json!("hourly_session_limit"),
+            release,
+            "new_session",
+            false,
+        );
+    }
     let mut o = base();
     o.set("schedule_state", "on");
     o.build()
@@ -1604,5 +1614,48 @@ pub fn restriction_text_for(code: &str) -> String {
     match state_of_reason(Some(&Value::String(code.to_owned()))) {
         Some((_, _, _, t)) if !t.is_empty() => t,
         _ => code.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod session_gate_state_tests {
+    use super::*;
+
+    fn state_for(daily_sessions: &Value) -> Value {
+        let vm = json!({ "id": "vm-1", "status": "running" });
+        let availability = json!({ "key": "ok" });
+        resolve_slot_state(&SlotStateIn {
+            vm: &vm,
+            availability: &availability,
+            restriction_reason: None,
+            kernel_faulted: false,
+            restriction_until: None,
+            circuit: None,
+            seats: None,
+            sessions: None,
+            daily_sessions: Some(daily_sessions),
+            now: 1_000.0,
+        })
+    }
+
+    #[test]
+    fn hourly_block_reports_its_own_reason_and_release_time() {
+        let st = state_for(&json!({
+            "limit": 50, "used": 3, "pending": 0, "blocked": false,
+            "hourly_blocked": true, "hourly_release_at_ms": 600_000,
+        }));
+        assert_eq!(st["restriction_reason"], json!("hourly_session_limit"));
+        assert_eq!(st["restriction_text"], json!("近 1 小时新会话上限"));
+        assert_eq!(st["restriction_scope"], json!("new_session"));
+        assert_eq!(st["restriction_until"], json!(600_000));
+    }
+
+    #[test]
+    fn daily_block_wins_over_hourly() {
+        let st = state_for(&json!({
+            "limit": 3, "used": 3, "pending": 0, "blocked": true, "reset_at_ms": 86_400_000,
+            "hourly_blocked": true, "hourly_release_at_ms": 600_000,
+        }));
+        assert_eq!(st["restriction_reason"], json!("daily_session_limit"));
     }
 }

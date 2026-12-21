@@ -1,0 +1,380 @@
+use super::dataplane_and_waves::bootstrap_gates;
+use super::fixtures::{
+    TempDir,
+    http::gated_sse_body,
+    pg::{TestPg, seed_e2e_pg},
+};
+use axum::{
+    Router,
+    http::{StatusCode, header},
+    routing::post,
+};
+use gateway_bin::{
+    DataplaneMode, GatewayConfig, GatewayHttpState, GatewayRole, HandoverCoordinator,
+    WiredGatewayRuntime, build_gateway_router,
+};
+use gateway_store::DbBackend;
+use scheduler_core::{EngineOptions, SchedulerEngine};
+use scheduler_proto::NodeType;
+use std::{
+    env, fs,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    net::TcpListener,
+    process::{Child, Command},
+    time::{sleep, timeout},
+};
+
+const TEST: &str = "e2e_gateway::request_quota::two_process_stream_quota";
+const KEY: &str = "sk-stream-quota-e2e";
+
+#[path = "dispatch.rs"]
+mod dispatch;
+
+// Run the same wired gateway as the dataplane E2E, once per OS process. Only the
+// upstream is mocked. Each process owns its engine, pools, local cache and tasks.
+async fn serve(dir: std::path::PathBuf) {
+    let (app, _wired, _engine) = wired_app(
+        &dir,
+        env::var("E2E_QUOTA_PG").unwrap(),
+        env::var("E2E_QUOTA_PREFIX").unwrap(),
+    )
+    .await;
+    let app = if env::var_os("E2E_EXECUTION_CAP").is_some() {
+        dispatch::dual::instrument(app, _engine)
+    } else {
+        app
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    fs::write(
+        dir.join("addr.tmp"),
+        listener.local_addr().unwrap().to_string(),
+    )
+    .unwrap();
+    fs::rename(dir.join("addr.tmp"), dir.join("addr")).unwrap();
+    axum::serve(listener, app).await.unwrap();
+}
+
+async fn wired_app(
+    dir: &std::path::Path,
+    url: String,
+    prefix: String,
+) -> (Router, WiredGatewayRuntime, Arc<SchedulerEngine>) {
+    fs::create_dir_all(dir.join("data")).unwrap();
+    let routing_file = dir.join("routing.json");
+    fs::write(&routing_file, r#"{"claude_code_only":false}"#).unwrap();
+    let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm, NodeType::ApiEndpoint]);
+    let cfg = GatewayConfig {
+        project_root: dir.to_owned(),
+        data_dir: dir.join("data"),
+        routing_file,
+        db_driver: DbBackend::Postgres,
+        database_url: Some(url),
+        redis_url: env::var("VM2API_TEST_REDIS_URL").ok(),
+        redis_state_url: env::var("VM2API_TEST_REDIS_STATE_URL").ok(),
+        redis_key_prefix: prefix,
+        pg_pool_max: 4,
+        dataplane_mode: DataplaneMode::Anthropic,
+        manage_node: false,
+        ..Default::default()
+    };
+    let wired = WiredGatewayRuntime::open(&cfg, engine.clone())
+        .await
+        .unwrap();
+    wired
+        .store
+        .runtime_view
+        .refresh_api_endpoints_from_db()
+        .await
+        .unwrap();
+    wired.store.risk.refresh_all().await.unwrap();
+    if let Ok(cap) = env::var("E2E_EXECUTION_CAP") {
+        super::dataplane_and_waves::bootstrap_capacity(&engine, Some(cap.parse().unwrap()));
+    } else {
+        bootstrap_gates(&engine);
+    }
+    let app = build_gateway_router(GatewayHttpState::new(
+        Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
+        DataplaneMode::Anthropic,
+        "127.0.0.1:1",
+        Some(wired.dataplane.clone()),
+    ));
+    (app, wired, engine)
+}
+
+async fn launch(pg: &TestPg, dir: &TempDir) -> (Child, String) {
+    launch_with(pg, dir, None).await
+}
+async fn launch_with(pg: &TestPg, dir: &TempDir, mode: Option<&str>) -> (Child, String) {
+    let mut cmd = Command::new(env::current_exe().unwrap());
+    if let Some(mode) = mode {
+        cmd.env("E2E_EXECUTION_CAP", if mode == "split" { "1" } else { "2" })
+            .env(
+                "KIN_EXECUTION_BOARD",
+                if mode == "shared" { "redis" } else { "local" },
+            );
+    }
+    let mut child = cmd
+        .args(["--exact", TEST, "--nocapture"])
+        .env("E2E_QUOTA_CHILD", &dir.path)
+        .env("E2E_QUOTA_PG", &pg.url)
+        .env("E2E_QUOTA_PREFIX", &pg.schema)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let addr = timeout(Duration::from_secs(15), async {
+        loop {
+            if let Ok(s) = fs::read_to_string(dir.path.join("addr")) {
+                break s;
+            }
+            assert_eq!(child.try_wait().unwrap(), None, "gateway child exited");
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("gateway readiness");
+    (child, format!("http://{addr}/v1/messages"))
+}
+
+fn request(client: &reqwest::Client, url: &str, id: &str) -> reqwest::RequestBuilder {
+    client
+        .post(url)
+        .header("x-api-key", KEY)
+        .header("x-request-id", id)
+        .timeout(Duration::from_secs(12))
+        .json(&serde_json::json!({
+            "model":"claude-sonnet-4-6", "max_tokens":16, "stream":true,
+            "messages":[{"role":"user","content":id}]
+        }))
+}
+
+#[tokio::test]
+async fn failed_admission_never_dispatches_and_unbilled_failure_releases() {
+    let Some(pg) = TestPg::open("stream_refund").await else {
+        return;
+    };
+    let hits = Arc::new(AtomicUsize::new(0));
+    let count = hits.clone();
+    let upstream = Router::new().route(
+        "/v1/messages",
+        post(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            async {
+                (StatusCode::BAD_REQUEST, axum::Json(serde_json::json!({
+                    "type":"error", "error":{"type":"invalid_request_error","message":"bad input"}
+                })))
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    seed_e2e_pg(
+        &pg.pool,
+        KEY,
+        &format!("http://{}", listener.local_addr().unwrap()),
+    )
+    .await;
+    let up = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let db = pg.pool.get().await.unwrap();
+    db.batch_execute(
+        "UPDATE api_keys SET quota_requests=1 WHERE id='ak_e2e_1';
+         ALTER TABLE request_quota_holds RENAME TO unavailable",
+    )
+    .await
+    .unwrap();
+    let dir = TempDir::new("refund");
+    let (mut child, url) = launch(&pg, &dir).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let denied = request(&client, &url, "unavailable").send().await.unwrap();
+    assert_eq!(denied.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    db.batch_execute("ALTER TABLE unavailable RENAME TO request_quota_holds")
+        .await
+        .unwrap();
+    // Vary the body as well as the correlation ID to avoid the rejection cache.
+    for id in ["reject", "retry"] {
+        let failed = request(&client, &url, id).send().await.unwrap();
+        assert_eq!(failed.status(), StatusCode::BAD_REQUEST);
+        timeout(Duration::from_secs(3), async {
+            loop {
+                let row = db
+                    .query_one(
+                        "SELECT quota_requests_used, (SELECT count(*) FROM request_quota_holds)
+                     FROM api_keys WHERE id='ak_e2e_1'",
+                        &[],
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(row.get::<_, i64>(0), 0);
+                if row.get::<_, i64>(1) == 0 {
+                    break;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("unbilled failure must release");
+    }
+    child.kill().await.unwrap();
+    up.abort();
+    drop(db);
+    pg.cleanup().await;
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn two_process_stream_quota() {
+    if let Some(dir) = env::var_os("E2E_QUOTA_CHILD") {
+        return serve(dir.into()).await;
+    }
+    stream_quota_scenario(false).await;
+}
+
+#[tokio::test]
+async fn killed_stream_owner_blocks_ambiguous_retry() {
+    stream_quota_scenario(true).await;
+}
+
+async fn stream_quota_scenario(crash: bool) {
+    let Some(pg) = TestPg::open("stream_quota").await else {
+        return;
+    };
+    let (release, rx) = tokio::sync::watch::channel(false);
+    let hits = Arc::new(AtomicUsize::new(0));
+    let count = hits.clone();
+    let upstream = Router::new().route(
+        "/v1/messages",
+        post(move || {
+            let gate = rx.clone();
+            count.fetch_add(1, Ordering::SeqCst);
+            async move {
+                (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    gated_sse_body(gate),
+                )
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    seed_e2e_pg(
+        &pg.pool,
+        KEY,
+        &format!("http://{}", listener.local_addr().unwrap()),
+    )
+    .await;
+    let up = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let db = pg.pool.get().await.unwrap();
+    db.batch_execute(
+        "UPDATE api_keys SET quota_requests=1, quota_requests_used=0 WHERE id='ak_e2e_1';
+         CREATE TABLE IF NOT EXISTS billing_applied_ops (
+            op_id TEXT PRIMARY KEY, api_key_id TEXT NOT NULL, applied_at TEXT NOT NULL
+         )",
+    )
+    .await
+    .unwrap();
+    let dirs = [TempDir::new("quota-a"), TempDir::new("quota-b")];
+    let (mut a, url_a) = launch(&pg, &dirs[0]).await;
+    let pid = a.id();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let mut first = request(&client, &url_a, "stream-a").send().await.unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+    if crash {
+        let mut received = Vec::new();
+        while !String::from_utf8_lossy(&received).contains("text_delta") {
+            received.extend_from_slice(
+                &first
+                    .chunk()
+                    .await
+                    .unwrap()
+                    .expect("first text before kill"),
+            );
+        }
+        a.kill().await.unwrap();
+    }
+    let (mut b, url_b) = launch(&pg, &dirs[1]).await;
+    assert_ne!(pid, b.id());
+    // Hold the first SSE open until B has made its admission decision.
+    let second = request(&client, &url_b, "stream-b").send().await.unwrap();
+    let pending = db
+        .query_one(
+            "SELECT quota_requests_used, (SELECT count(*) FROM request_quota_holds)
+         FROM api_keys WHERE id='ak_e2e_1'",
+            &[],
+        )
+        .await
+        .unwrap();
+    release.send_replace(true);
+    if crash {
+        assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(
+            second
+                .text()
+                .await
+                .unwrap()
+                .contains("api_key_quota_exhausted")
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!((pending.get::<_, i64>(0), pending.get::<_, i64>(1)), (0, 1));
+        let ops: i64 = db
+            .query_one("SELECT count(*) FROM billing_applied_ops", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(ops, 0);
+        eprintln!(
+            "killed SSE owner {pid:?}, restarted {:?}, upstream=1 holds=1 ops=0 retry=429",
+            b.id()
+        );
+        b.kill().await.unwrap();
+        up.abort();
+        drop(db);
+        pg.cleanup().await;
+        return;
+    }
+    let statuses = (first.status(), second.status());
+    let (one, two) = tokio::join!(first.text(), second.text());
+    let count = hits.load(Ordering::SeqCst);
+    let mut totals = (0, 0, 0);
+    for _ in 0..100 {
+        let r = db
+            .query_one(
+                "SELECT requests, quota_requests_used, (SELECT count(*) FROM billing_applied_ops)
+             FROM api_keys WHERE id='ak_e2e_1'",
+                &[],
+            )
+            .await
+            .unwrap();
+        totals = (r.get::<_, i64>(0), r.get::<_, i64>(1), r.get::<_, i64>(2));
+        if totals.0 >= count as i64 {
+            break;
+        }
+        sleep(Duration::from_millis(30)).await;
+    }
+    eprintln!(
+        "gateway PIDs {:?}/{:?}, statuses {statuses:?}, upstream={count}, PG (requests,used,ops)={totals:?}",
+        pid,
+        b.id()
+    );
+    a.kill().await.unwrap();
+    b.kill().await.unwrap();
+    up.abort();
+    let unresolved = db
+        .query_one("SELECT count(*) FROM request_quota_holds", &[])
+        .await
+        .unwrap();
+    drop(db);
+    pg.cleanup().await;
+    assert!(one.unwrap().contains("message_stop"));
+    assert_eq!(statuses.1, StatusCode::TOO_MANY_REQUESTS);
+    let error = two.unwrap();
+    assert!(error.contains("api_key_quota_exhausted"), "{error}");
+    assert_eq!((pending.get::<_, i64>(0), pending.get::<_, i64>(1)), (0, 1));
+    assert_eq!(unresolved.get::<_, i64>(0), 0);
+    assert_eq!(count, 1);
+    assert_eq!(totals, (1, 1, 1));
+}

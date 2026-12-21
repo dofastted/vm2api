@@ -466,7 +466,21 @@ export function LogsPage() {
           }}
         />
         {stats.isError && !stats.data ? (
-          <p className='text-sm text-destructive'>错误统计加载失败</p>
+          <div
+            role='alert'
+            data-slot='log-stats-error'
+            className='flex flex-wrap items-center gap-2 text-sm text-destructive'
+          >
+            <span>错误统计加载失败</span>
+            <Button
+              type='button'
+              size='sm'
+              variant='outline'
+              onClick={() => void stats.refetch()}
+            >
+              重试
+            </Button>
+          </div>
         ) : errorCollection ? (
           <ErrorCollectionPanel
             collection={errorCollection}

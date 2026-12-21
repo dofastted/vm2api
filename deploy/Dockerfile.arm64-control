@@ -36,7 +36,7 @@ COPY Cargo.toml Cargo.lock rust-toolchain.toml mise.toml ./
 COPY crates/ ./crates/
 COPY config/claude-code-spec.json ./config/claude-code-spec.json
 COPY migrations/ ./migrations/
-COPY legacy/node/src/lib/admin/codex-kernel-updates.json ./legacy/node/src/lib/admin/codex-kernel-updates.json
+COPY config/codex-kernel-updates.json ./config/codex-kernel-updates.json
 # Note: Debian bookworm on arm64 does not ship x86_64-linux-musl-gcc for cross-compiling `ring`;
 # cluster-bin-amd64 keeps static Go kin-egress as fallback unless the kin-proxy-linux-amd64
 # release asset is staged at /opt/vm2api/cluster-bin-amd64/kin-proxy.
@@ -100,6 +100,7 @@ COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --no-audit --no-fund
 COPY legacy/node/src ./legacy/node/src
 COPY legacy/scripts ./legacy/scripts
+COPY crates/control-plane/vm2-slot/data/slotdrv/*-seccomp.json ./crates/control-plane/vm2-slot/data/slotdrv/
 COPY config/ /opt/vm2api/config/
 COPY migrations/ /opt/vm2api/migrations/
 COPY scripts ./scripts

@@ -128,9 +128,24 @@ pub(super) fn resolve_unified_scheduler_identity(
     let session_id_source = resolved
         .session_id_source
         .or_else(|| Some(CompactString::const_new("generated_random")));
-    let parent_session_id = resolved
-        .parent_session_id
-        .or_else(|| inbound_parent_session_id.cloned());
+    let parent_session_id = match ctx.endpoint_kind.wire_protocol() {
+        WireProtocol::Anthropic if facts.client_origin.is_verified_official_cc() => {
+            resolved.parent_session_id
+        }
+        // Require the CLI version fingerprint. Originator or installation ID alone
+        // also classify as OfficialCodex, but do not identify a CLI request.
+        WireProtocol::OpenAiResponses
+            if matches!(
+                facts.client_origin,
+                ClientOrigin::OfficialCodex { version: Some(_) }
+            ) =>
+        {
+            resolved
+                .parent_session_id
+                .filter(|id| Some(id) == inbound_parent_session_id)
+        }
+        _ => None,
+    };
     UnifiedSchedulerIdentityResolution {
         effective_pre_session_id,
         legacy_session_id,
@@ -1386,38 +1401,70 @@ pub fn is_panel_diagnostics_request(api_key: &ApiKeyAuthRecord, headers: &Header
     extract_pinned_vm_id(headers).is_some()
 }
 
-/// Extract optional subagent `parent_session_id` from inbound headers or JSON metadata/body
-/// so `AcquireRequest.parent_session_id` preserves subagent-to-parent slot affinity and
-/// `max_subagents_per_session` accounting in `scheduler-core`.
+/// Only protocol-specific parent fields can affect admission. Validate each candidate
+/// before applying precedence so malformed and self-referential values cannot shadow it.
 pub(super) fn extract_inbound_parent_session_id(
     headers: &HeaderMap,
-    inbound_body_json: &Value,
+    body: &Value,
+    protocol: WireProtocol,
+    metadata_session: &str,
 ) -> Option<CompactString> {
-    for hdr in [
-        "x-claude-code-parent-session-id",
-        "x-parent-session-id",
-        "x-claude-code-root-session-id",
-    ] {
-        if let Some(val) = headers
-            .get(hdr)
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+    use gateway_proto::session_identity::{
+        extract_direct_caller_session, sanitize_explicit_session_id, unwrap_ws_response_envelope,
+    };
+    let (inner, outer) = unwrap_ws_response_envelope(body);
+    let own = extract_direct_caller_session(metadata_session, headers, inner, outer);
+    let valid = |raw: &str| {
+        let id = sanitize_explicit_session_id(raw)?;
+        if own.as_deref() == Some(id)
+            || (protocol == WireProtocol::Anthropic
+                && !gateway_proto::inbound::is_non_zero_uuid(id))
         {
-            return Some(CompactString::from(val));
+            return None;
+        }
+        Some(CompactString::from(id))
+    };
+    let (header_names, fields): (&[&str], &[&str]) = match protocol {
+        WireProtocol::Anthropic => (
+            &[
+                "x-claude-code-root-session-id",
+                "x-claude-code-parent-session-id",
+            ],
+            &["root_session_id", "parent_session_id"],
+        ),
+        WireProtocol::OpenAiResponses => (
+            &["x-codex-parent-thread-id"],
+            &["parent_thread_id", "x-codex-parent-thread-id"],
+        ),
+        _ => return None,
+    };
+    if let Some(id) = header_names
+        .iter()
+        .find_map(|name| headers.get(*name)?.to_str().ok().and_then(valid))
+    {
+        return Some(id);
+    }
+    for source in [Some(inner), outer].into_iter().flatten() {
+        let meta = &source["metadata"];
+        let uid = &meta["user_id"];
+        let parsed = uid
+            .as_str()
+            .filter(|s| s.trim_start().starts_with('{'))
+            .and_then(|s| serde_json::from_str::<Value>(s).ok());
+        let sources = match protocol {
+            WireProtocol::Anthropic => [parsed.as_ref().unwrap_or(uid), meta],
+            _ => [source, &source["client_metadata"]],
+        };
+        for field in fields {
+            if let Some(id) = sources
+                .iter()
+                .find_map(|obj| obj.get(*field)?.as_str().and_then(valid))
+            {
+                return Some(id);
+            }
         }
     }
-    let from_body = inbound_body_json
-        .get("parent_session_id")
-        .or_else(|| {
-            inbound_body_json
-                .get("metadata")
-                .and_then(|m| m.get("parent_session_id"))
-        })
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    from_body.map(CompactString::from)
+    None
 }
 
 pub(super) fn normalize_cc_slot_preset(raw: Option<&str>) -> Option<&'static str> {
@@ -2642,8 +2689,7 @@ pub(crate) fn vm_accepts_caller_cwd(
     }
 }
 
-/// True when this slot is a CRAG kernel advertising `request_cache_ttl_none` in record or live
-/// scheduler runtime capabilities (safe to dispatch `cache_ttl: "none"`; #4129).
+/// Gate `cache_ttl: "none"` on the running worker, falling back to the record before telemetry.
 pub(crate) fn vm_supports_request_cache_ttl_none(
     engine: &SchedulerEngine,
     vm: &gateway_store::VmRuntimeRecord,
@@ -2679,8 +2725,7 @@ pub(crate) fn vm_supports_count_tokens_prompt_spec(
     }
 }
 
-/// True when this slot is a CRAG kernel advertising `caller_cwd_memory_align_v1` in record or
-/// live scheduler runtime capabilities.
+/// Skip legacy memory aliases only when the running worker supports caller CWD alignment.
 pub(crate) fn vm_supports_caller_cwd_memory_align(
     engine: &SchedulerEngine,
     vm: &gateway_store::VmRuntimeRecord,

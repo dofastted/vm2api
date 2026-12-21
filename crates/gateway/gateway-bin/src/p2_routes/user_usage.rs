@@ -740,6 +740,7 @@ pub async fn handle_user_usage(
             protocol: CompactString::from(protocol),
             machine_id: None,
             session_id,
+            raw_session_id: None,
             legacy_session_id: None,
             session_id_source: None,
             parent_session_id: None,

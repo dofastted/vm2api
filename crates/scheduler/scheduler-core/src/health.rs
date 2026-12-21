@@ -2137,6 +2137,8 @@ mod tests {
     fn kernel_busy_records_repeated_failures_without_node_penalty() {
         let node_key = CompactString::const_new("claude_vm:n1");
         let lease = ActiveLease {
+            lifecycle: Default::default(),
+            unverified_parent: false,
             codex_grant: Default::default(),
             image_scope: None,
             lease_id: CompactString::const_new("lease_1"),
@@ -2155,7 +2157,9 @@ mod tests {
             node_type: NodeType::ClaudeVm,
             node_id: CompactString::const_new("n1"),
             session_key: ScopedSessionKey::new("p1", ModelFamily::Claude, "s1"),
+            raw_session_id: None,
             session_id_source: None,
+            ancestors: None,
             parent_session_key: None,
             machine_id: None,
             daily_account_key: None,
@@ -2264,6 +2268,8 @@ mod tests {
     #[test]
     fn codex_account_model_unsupported_400_cools_only_that_model() {
         let mk_lease = |node_key: &CompactString, node_type: NodeType| ActiveLease {
+            lifecycle: Default::default(),
+            unverified_parent: false,
             codex_grant: Default::default(),
             image_scope: None,
             lease_id: CompactString::const_new("lease_1"),
@@ -2282,7 +2288,9 @@ mod tests {
             node_type,
             node_id: CompactString::const_new("n1"),
             session_key: ScopedSessionKey::new("p1", ModelFamily::Openai, "s1"),
+            raw_session_id: None,
             session_id_source: None,
+            ancestors: None,
             parent_session_key: None,
             machine_id: None,
             daily_account_key: None,
@@ -2490,6 +2498,8 @@ mod tests {
     #[test]
     fn poison_tracker_requires_distinct_exit_id_when_present_and_preserves_none_behavior() {
         let make_lease = |node_id: &str, req_id: &str| ActiveLease {
+            lifecycle: Default::default(),
+            unverified_parent: false,
             codex_grant: Default::default(),
             image_scope: None,
             lease_id: CompactString::from(format!("ls_{node_id}_{req_id}")),
@@ -2508,7 +2518,9 @@ mod tests {
             model_family: ModelFamily::Claude,
             quota_group: None,
             session_key: ScopedSessionKey::new("pool_1", ModelFamily::Claude, "sess_1"),
+            raw_session_id: None,
             session_id_source: None,
+            ancestors: None,
             parent_session_key: None,
             machine_id: None,
             daily_account_key: None,
@@ -2707,6 +2719,8 @@ mod tests {
         );
 
         let make_gemini_lease = |id: &str, nk: &NodeKey| ActiveLease {
+            lifecycle: Default::default(),
+            unverified_parent: false,
             codex_grant: Default::default(),
             image_scope: None,
             lease_id: CompactString::from(format!("l_{id}")),
@@ -2725,7 +2739,9 @@ mod tests {
             node_type: NodeType::GeminiEnv,
             node_id: CompactString::from(id),
             session_key: ScopedSessionKey::new("p1", ModelFamily::Gemini, "s1"),
+            raw_session_id: None,
             session_id_source: None,
+            ancestors: None,
             parent_session_key: None,
             machine_id: None,
             daily_account_key: None,
@@ -2845,6 +2861,8 @@ mod tests {
     fn out_of_range_hydrated_ladder_step_never_panics_and_overloaded_529_honors_scopes() {
         let node_key = CompactString::const_new("gemini_env:g_step");
         let mut lease = ActiveLease {
+            lifecycle: Default::default(),
+            unverified_parent: false,
             codex_grant: Default::default(),
             image_scope: None,
             lease_id: CompactString::const_new("lease_step"),
@@ -2863,7 +2881,9 @@ mod tests {
             node_type: NodeType::GeminiEnv,
             node_id: CompactString::const_new("g_step"),
             session_key: ScopedSessionKey::new("p1", ModelFamily::Gemini, "s1"),
+            raw_session_id: None,
             session_id_source: None,
+            ancestors: None,
             parent_session_key: None,
             machine_id: None,
             daily_account_key: None,
@@ -3013,6 +3033,8 @@ mod tests {
     fn api_endpoint_429_retry_after_cools_down_and_recovers_after_expiry() {
         let node_key = CompactString::const_new("api_endpoint:anth-097");
         let lease = ActiveLease {
+            lifecycle: Default::default(),
+            unverified_parent: false,
             codex_grant: Default::default(),
             image_scope: None,
             lease_id: CompactString::const_new("lease_api_429"),
@@ -3031,7 +3053,9 @@ mod tests {
             node_type: NodeType::ApiEndpoint,
             node_id: CompactString::const_new("anth-097"),
             session_key: ScopedSessionKey::new("pool_anth", ModelFamily::Claude, "s1"),
+            raw_session_id: None,
             session_id_source: None,
+            ancestors: None,
             parent_session_key: None,
             machine_id: None,
             daily_account_key: None,
@@ -3176,6 +3200,7 @@ mod tests {
             protocol: CompactString::const_new("anthropic"),
             machine_id: None,
             session_id: CompactString::const_new("s_check"),
+            raw_session_id: None,
             legacy_session_id: None,
             session_id_source: None,
             parent_session_id: None,

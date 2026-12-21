@@ -312,6 +312,9 @@ pub struct GeminiNativePayload {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GeminiNativeBuilderConfig {
     pub max_acp_prompt_text_bytes: usize,
+    /// Explicit admin `routing.gemini.acp_overrides.max_acp_prompt_text_bytes`; wins over the
+    /// legacy `acp_policy` / `acp_spec` value carried in `extra_fields`.
+    pub admin_max_acp_prompt_text_bytes: Option<usize>,
     pub max_oom_text_bytes: usize,
     pub prompt_overflow_policy: AcpPromptOverflowPolicy,
     /// When `true` on `TargetChannel::GeminiCrag`, automatically appends `{"googleSearch": {}}`
@@ -324,6 +327,7 @@ impl Default for GeminiNativeBuilderConfig {
     fn default() -> Self {
         Self {
             max_acp_prompt_text_bytes: DEFAULT_MAX_ACP_PROMPT_TEXT_BYTES,
+            admin_max_acp_prompt_text_bytes: None,
             max_oom_text_bytes: DEFAULT_MAX_ACP_OOM_TEXT_BYTES,
             prompt_overflow_policy: AcpPromptOverflowPolicy::Truncate,
             default_google_search: false,
@@ -363,11 +367,41 @@ impl GeminiNativeBuilder {
         self
     }
 
+    /// Applies admin `routing.gemini.acp_overrides`: `max_acp_prompt_text_bytes` replaces the
+    /// builder ceiling as configured, and `reject` overrides `truncate`. Without `acp_overrides`
+    /// the builder is left untouched.
+    pub fn with_routing_acp_overrides(mut self, routing: &Value) -> Self {
+        let root = routing
+            .get("routing")
+            .filter(|v| v.is_object())
+            .unwrap_or(routing);
+        let Some(overrides) = root.get("gemini").and_then(|g| g.get("acp_overrides")) else {
+            return self;
+        };
+        if let Some(max) = overrides
+            .get("max_acp_prompt_text_bytes")
+            .and_then(Value::as_u64)
+            .filter(|&v| v > 0)
+        {
+            self.config.max_acp_prompt_text_bytes = max as usize;
+            self.config.admin_max_acp_prompt_text_bytes = Some(max as usize);
+        }
+        if overrides
+            .get("prompt_overflow_policy")
+            .and_then(Value::as_str)
+            == Some("reject")
+        {
+            self.config.prompt_overflow_policy = AcpPromptOverflowPolicy::Reject;
+        }
+        self
+    }
+
     /// Creates a builder with an explicit byte ceiling enforced under [`AcpPromptOverflowPolicy::Reject`].
     pub fn with_max_acp_prompt_text_bytes(max_bytes: usize) -> Self {
         Self {
             config: GeminiNativeBuilderConfig {
                 max_acp_prompt_text_bytes: max_bytes,
+                admin_max_acp_prompt_text_bytes: None,
                 max_oom_text_bytes: DEFAULT_MAX_ACP_OOM_TEXT_BYTES.max(max_bytes),
                 prompt_overflow_policy: AcpPromptOverflowPolicy::Reject,
                 default_google_search: false,
@@ -379,6 +413,7 @@ impl GeminiNativeBuilder {
         Self {
             config: GeminiNativeBuilderConfig {
                 max_acp_prompt_text_bytes: max_bytes,
+                admin_max_acp_prompt_text_bytes: None,
                 max_oom_text_bytes: DEFAULT_MAX_ACP_OOM_TEXT_BYTES.max(max_bytes),
                 prompt_overflow_policy: policy,
                 default_google_search: false,

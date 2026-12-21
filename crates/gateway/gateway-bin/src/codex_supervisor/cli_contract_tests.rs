@@ -236,7 +236,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             with state_lock:
                 # Idle tombstones are not listed (`versioned_list` + `draining(gate)?`).
                 rows = [
-                    {{'ref': k, 'env_generation': v['env_generation'], 'state': 'ready'}}
+                    {{'ref': k, 'env_generation': v['env_generation'], 'state': 'ready',
+                      'max_request_bytes': v.get('max_request_bytes')}}
                     for k, v in accounts.items()
                 ]
                 self.send_json(200, {{
@@ -1013,6 +1014,55 @@ async fn upsert_on_empty_registry_keeps_other_local_codex_slots() {
     refs.sort();
     assert_eq!(refs, vec!["vm-a".to_owned(), "vm-new".to_owned()]);
     supervisor.stop_shared_codex_kernel().await;
+}
+
+#[tokio::test]
+async fn shared_request_limit_reload_updates_only_live_local_codex_accounts() {
+    let _guard = TEST_FORK_LISTENER_GATE.read().await;
+    let root_guard = short_test_root("limit");
+    let root = &root_guard.0;
+    let bin = root.join("bin").join(CODEX_KERNEL_BIN);
+    write_strict_mock_kernel(&bin, &root.join("argv.log"));
+    let mut sup = CodexKernelSupervisor::new(root.clone());
+    sup.mode = CodexKernelMode::Shared;
+    sup.bin_override = Some(bin);
+    let dir = root.join("vms");
+    fs::create_dir_all(&dir).unwrap();
+    let vm = |id: &str| json!({"id": id, "status":"running", "platform":"openai", "codex":{}});
+    let live = vm("vm-a");
+    let mut down = vm("vm-b");
+    down["status"] = json!("stopped");
+    let mut remote = vm("vm-c");
+    remote["node_id"] = json!("remote");
+    for row in [live.clone(), down.clone(), remote, vm("vm-new")] {
+        let id = row["id"].as_str().unwrap();
+        fs::write(dir.join(format!("{id}.json")), row.to_string()).unwrap();
+    }
+    let routing = |mib| json!({"failover":{"max_request_mib":mib}});
+    sup.reload_shared_request_limit(&routing(64)).await;
+    assert!(!sup.shared_paths().sock_path.exists());
+    let initial = [live, down, vm("vm-c"), vm("vm-missing")];
+    assert!(
+        sup.reconcile_shared_codex_accounts_verified(&initial, &routing(32), 2)
+            .await
+            .ok
+    );
+    for mib in [64, 16] {
+        sup.reload_shared_request_limit(&routing(mib)).await;
+        let accounts = sup.list_shared_accounts().await.unwrap();
+        assert_eq!(accounts.len(), 4);
+        for account in &accounts {
+            let id = account["ref"].as_str().unwrap();
+            assert_ne!(id, "vm-new");
+            let expected = if id == "vm-a" { mib } else { 32 };
+            assert_eq!(
+                account["max_request_bytes"],
+                json!(expected * 1024 * 1024),
+                "{id}"
+            );
+        }
+    }
+    sup.stop_shared_codex_kernel().await;
 }
 
 #[test]

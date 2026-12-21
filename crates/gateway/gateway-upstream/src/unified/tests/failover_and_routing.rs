@@ -2614,6 +2614,7 @@ pub(super) async fn pre_ttfb_lease_heartbeat_keeps_short_ttl_lease_alive_past_ex
             protocol: CompactString::const_new("anthropic"),
             machine_id: None,
             session_id: CompactString::const_new("sess_hb_1"),
+            raw_session_id: None,
             legacy_session_id: None,
             session_id_source: Some(CompactString::const_new("header")),
             parent_session_id: None,

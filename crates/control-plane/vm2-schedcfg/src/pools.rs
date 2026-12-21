@@ -143,15 +143,9 @@ pub fn map_db_pool(p: &Value, pool_routing: Js<'_>, vcfg: &VirtualCfg) -> Value 
     };
     let provider_scope = normalize_provider_scope(prop(pv, "provider_scope"));
     let main_pool = main_pool_for_provider_scope(&provider_scope);
-    let idle_first_default_enabled =
-        matches!(main_pool, Some("anthropic") | Some("google")) || provider_scope == "mixed";
     let raw_idle = coalesce(&[
-        prop(pv, "unbound_idle_first_window_seconds"),
-        if idle_first_default_enabled {
-            prop(pool_routing, "unbound_idle_first_window_seconds")
-        } else {
-            None
-        },
+        prop(pv, "unbound_idle_first_window_seconds").filter(|value| value.as_str() != Some("")),
+        prop(pool_routing, "unbound_idle_first_window_seconds"),
     ]);
     let has_idle = !is_nullish(raw_idle)
         && raw_idle.and_then(Value::as_str) != Some("")
@@ -259,10 +253,8 @@ pub fn map_db_pool(p: &Value, pool_routing: Js<'_>, vcfg: &VirtualCfg) -> Value 
         "unbound_idle_first_window_seconds".into(),
         if has_idle {
             n(clamp_int(raw_idle, 0.0, 86_400.0, 300.0))
-        } else if idle_first_default_enabled {
-            n(300.0)
         } else {
-            n(0.0)
+            n(300.0)
         },
     );
     m.insert(
@@ -631,7 +623,10 @@ impl VirtualCfg {
                 &[
                     ("intra_tier_strategy", s(&self.codex_strategy)),
                     ("queue_wait_ms", n(self.codex_queue_wait_ms)),
-                    ("unbound_idle_first_window_seconds", n(0.0)),
+                    (
+                        "unbound_idle_first_window_seconds",
+                        n(self.claude_idle_first),
+                    ),
                     (
                         "session_queue_timeout_ms",
                         n(self.codex_session_queue_timeout_ms as f64),
@@ -670,7 +665,10 @@ impl VirtualCfg {
                 "api",
                 "inherit_global",
                 api,
-                &[("unbound_idle_first_window_seconds", n(0.0))],
+                &[(
+                    "unbound_idle_first_window_seconds",
+                    n(self.claude_idle_first),
+                )],
             ),
             self.make(
                 VIRTUAL_ALL,
@@ -910,6 +908,7 @@ pub fn anthropic_quota_policy(routing: &Value, daily_gate_override: Option<&Valu
                 "enabled": is_true(gate.get("enabled")),
                 "reset_timezone": gate.get("reset_timezone").cloned().unwrap_or(s("UTC")),
                 "tier_limits": gate.get("tier_limits").cloned().unwrap_or(json!({})),
+                "hourly_tier_limits": gate.get("hourly_tier_limits").cloned().unwrap_or(json!({})),
             },
         },
     })
@@ -1014,6 +1013,25 @@ fn codex_daily_session_limit_survives_panel_normalization_and_snapshot_projectio
         let quota = normalize_openai_quota_policy(Some(&json!({"daily_session_limit":input})));
         let snapshot = codex_quota(&json!({"codex":{"quota":quota}}));
         assert_eq!(snapshot.get("daily_session_limit"), expected.as_ref());
+    }
+}
+
+#[test]
+fn openai_and_api_groups_inherit_idle_window_for_all_strategies() {
+    let routing = json!({"unbound_idle_first_window_seconds":120});
+    let cfg = VirtualCfg::from_routing(&json!({"pool":routing}));
+    for scope in ["openai", "api"] {
+        for strategy in ["balanced", "fill", "cache_first"] {
+            for (window, expected) in [(Value::Null, 120), (json!(0), 0), (json!(42), 42)] {
+                let pool = map_db_pool(
+                    &json!({"id":"group", "provider_scope":scope,
+                    "intra_tier_strategy":strategy,"unbound_idle_first_window_seconds":window}),
+                    Some(&routing),
+                    &cfg,
+                );
+                assert_eq!(pool["unbound_idle_first_window_seconds"], expected);
+            }
+        }
     }
 }
 

@@ -450,6 +450,9 @@ pub struct CodexKernelSupervisor {
     mode: CodexKernelMode,
     shared: Mutex<SharedDaemonState>,
     shared_lock: tokio::sync::Mutex<()>,
+    // A registered-only routing refresh must not PUT an account after DELETE.
+    // Independent removals may still run concurrently.
+    limit_refresh: tokio::sync::RwLock<()>,
     per_slot: Mutex<HashMap<String, ManagedChild>>,
     digest_cache: Mutex<HashMap<FileFingerprint, String>>,
     abi2_cap_cache: Mutex<HashMap<FileFingerprint, bool>>,
@@ -473,6 +476,7 @@ impl CodexKernelSupervisor {
             mode: CodexKernelMode::from_env(),
             shared: Mutex::new(SharedDaemonState::default()),
             shared_lock: tokio::sync::Mutex::new(()),
+            limit_refresh: tokio::sync::RwLock::new(()),
             per_slot: Mutex::new(HashMap::new()),
             digest_cache: Mutex::new(HashMap::new()),
             abi2_cap_cache: Mutex::new(HashMap::new()),
@@ -1635,6 +1639,87 @@ impl CodexKernelSupervisor {
         Some((revision, state, gens))
     }
 
+    /// Refresh live ABI 2 registrations on a request-size change. A routing save must
+    /// neither start a kernel nor reconcile (and potentially remove) unrelated slots.
+    pub(crate) async fn reload_shared_request_limit(&self, routing: &Value) {
+        use futures_util::{StreamExt, stream};
+
+        if self.mode != CodexKernelMode::Shared || self.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        let paths = self.shared_paths();
+        if !paths.sock_path.exists() {
+            return;
+        }
+        let refresh = async {
+            let _guard = self.limit_refresh.write().await;
+            let token = read_codex_token_file(&paths.token_path);
+            let Some((_, _, gens)) = self
+                .fetch_shared_registry_snapshot(&paths.sock_path, token.as_deref())
+                .await
+            else {
+                warn!("could not read shared Codex registry for request limit reload");
+                return;
+            };
+            if gens.is_empty() {
+                return;
+            }
+            let records = local_codex_vm_records(&self.project_root, false);
+            let gens = &gens;
+            let paths = &paths;
+            let token = &token;
+            stream::iter(records)
+                .for_each_concurrent(8, |vm| async move {
+                    let Some(id) = vm["id"].as_str() else { return };
+                    let Some(&generation) = gens.get(id) else {
+                        return;
+                    };
+                    if vm["status"] != "running"
+                        || self.slot_owner(id) == Some(CodexKernelMode::PerSlot)
+                    {
+                        return;
+                    }
+                    let Some(next) = generation.checked_add(1) else {
+                        return;
+                    };
+                    let mut spec = self.build_shared_account_spec(&vm, routing);
+                    spec["expected_env_generation"] = json!(generation);
+                    spec["env_generation"] = json!(next);
+                    // Single CAS only: unlike a start, don't retry past a concurrent
+                    // removal, rebind or daemon replacement with a stale VM record.
+                    let reply = codex_uds_json_request(
+                        &paths.sock_path,
+                        Method::PUT,
+                        &format!("/internal/v1/accounts/{}", encode_path_segment(id)),
+                        token.as_deref(),
+                        Some(&spec),
+                        Duration::from_millis(ADMIN_TIMEOUT_MS),
+                    )
+                    .await;
+                    if !reply.ok {
+                        warn!(
+                            vm_id = id,
+                            status = reply.status,
+                            "shared Codex request limit reload failed"
+                        );
+                        return;
+                    }
+                    let mut cache = self.account_generations.lock();
+                    let cached = cache.entry(id.to_owned()).or_insert(generation);
+                    if *cached <= generation {
+                        *cached = next;
+                    }
+                })
+                .await;
+        };
+        if tokio::time::timeout(Duration::from_millis(ADMIN_TIMEOUT_MS), refresh)
+            .await
+            .is_err()
+        {
+            warn!("shared Codex request limit reload timed out");
+        }
+    }
+
     /// Upsert one Codex slot into the shared ABI 2 host daemon (`upsertSharedCodexAccount`).
     ///
     /// * `503 registry_not_ready` (fresh / restarted daemon): reconcile the full local Codex list
@@ -1771,6 +1856,7 @@ impl CodexKernelSupervisor {
     /// the same ref (stop → start, reset, proxy rebind). A ref the daemon no longer lists is
     /// already gone. An unreachable daemon serves no account, so there is nothing left to remove.
     pub async fn remove_shared_codex_account(&self, vm_id: &str) -> Result<(), String> {
+        let _guard = self.limit_refresh.read().await;
         let paths = self.shared_paths();
         let cached_gen = self.account_generations.lock().remove(vm_id);
         if !paths.sock_path.exists() {

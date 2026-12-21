@@ -20,8 +20,6 @@ export type OpenAiDegradedConfig = {
   model: string
   degraded_threshold: number
   max_busy_retries: number
-  auto_promote_enabled: boolean
-  auto_promote_level: number
   auto_switch_proxy: boolean
   passive_detect_enabled: boolean
   restrict_on_degraded: boolean
@@ -70,6 +68,10 @@ export type PluginSummary = {
   last_run_at: string | null
   last_run_summary: PluginLastRunSummary | null
   updated_at: string | null
+  /** 下一轮定时检测的时间；定时探针停用时为 null。 */
+  next_scheduled_run_at?: string | null
+  /** 下一轮定时检测会探测的槽位数（降级、受限、未探测且运行中）。 */
+  scheduled_target_count?: number
   stats: PluginStats
 }
 
@@ -115,6 +117,12 @@ export type PluginSlotState = {
   tried_proxies: string[]
   switches: PluginSwitchRecord[]
   updated_at: string | null
+  /** 下一轮定时检测是否会探测该槽位；normal 槽位只在手动测试时探测。 */
+  scheduled_eligible?: boolean
+  next_scheduled_probe_at?: string | null
+  degraded_threshold?: number
+  /** 受限期间生图专属密钥仍可调用该槽位。 */
+  image_key_available?: boolean
 }
 
 export type PluginRunRecord = {

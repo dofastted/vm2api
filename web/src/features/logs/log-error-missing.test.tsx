@@ -98,6 +98,10 @@ describe('log error collection missing wording', () => {
       </QueryClientProvider>
     )
     expect(failed).toContain('错误统计加载失败')
+    // Review suggestion B: the stats error offers a retry button.
+    expect(failed).toMatch(
+      /data-slot="log-stats-error"[\s\S]*?<button[^>]*>(?:<span[^>]*>)?重试(?:<\/span>)?<\/button>/
+    )
 
     state.isError = false
     state.data = {

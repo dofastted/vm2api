@@ -652,6 +652,50 @@ pub(super) async fn commit_billing_ops_pg(
         .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
     ensure_billing_ops_table_pg(&client, table_ready).await?;
 
+    // A release racing settlement must have one winner. Consume only the exact
+    // (op, key) pairs still held, in the same transaction as the op ledger,
+    // usage counters and money. A replay after release cannot debit the key.
+    let mut reserved_ops = Vec::new();
+    let mut reserved_keys = Vec::new();
+    for (op, delta) in &deduped {
+        if op.starts_with("req:") {
+            if delta.requests != 1 || delta.quota_requests_used != 1 {
+                return Err(StoreError::Database("invalid request hold delta".into()));
+            }
+            reserved_ops.push(op.clone());
+            reserved_keys.push(delta.key_id.clone());
+        }
+    }
+    let mut transaction = if strong_commit || !reserved_ops.is_empty() {
+        let tx = client
+            .transaction()
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        tx.batch_execute("SET LOCAL synchronous_commit = on")
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        Some(tx)
+    } else {
+        None
+    };
+    if !reserved_ops.is_empty()
+        && let Some(tx) = &transaction
+    {
+        let consumed = tx
+            .query(
+                "DELETE FROM request_quota_holds h
+                 USING unnest($1::text[], $2::text[]) AS o(op_id,key_id)
+                 WHERE h.op_id=o.op_id AND h.api_key_id=o.key_id RETURNING h.op_id",
+                &[&reserved_ops, &reserved_keys],
+            )
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?
+            .into_iter()
+            .map(|row| row.get::<_, String>(0))
+            .collect::<std::collections::HashSet<_>>();
+        deduped.retain(|op, _| !op.starts_with("req:") || consumed.contains(op));
+    }
+
     let n = deduped.len();
     let mut op_ids = Vec::with_capacity(n);
     let mut ids = Vec::with_capacity(n);
@@ -681,14 +725,7 @@ pub(super) async fn commit_billing_ops_pg(
         );
     }
 
-    let rows = if strong_commit {
-        let tx = client
-            .transaction()
-            .await
-            .map_err(|e| StoreError::Database(e.to_string()))?;
-        tx.batch_execute("SET LOCAL synchronous_commit = on")
-            .await
-            .map_err(|e| StoreError::Database(e.to_string()))?;
+    let rows = if let Some(tx) = transaction.take() {
         let stmt = tx
             .prepare_cached(APPLY_BILLING_OPS_PG_SQL)
             .await
@@ -717,6 +754,7 @@ pub(super) async fn commit_billing_ops_pg(
             .map_err(|e| StoreError::Database(e.to_string()))?;
         rows
     } else {
+        drop(transaction);
         let stmt = client
             .prepare_cached(APPLY_BILLING_OPS_PG_SQL)
             .await

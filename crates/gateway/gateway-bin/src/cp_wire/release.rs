@@ -184,6 +184,42 @@ struct HostUpgradeDeployment {
     docker_bin: PathBuf,
 }
 
+impl HostUpgradeDeployment {
+    fn helper_args(&self, target: &str, host_arch: &str, upgrade_script: String) -> Vec<String> {
+        let mut run_args: Vec<String> = vec![
+            "run".to_owned(),
+            // The slot runtime may set DOCKER_DEFAULT_PLATFORM=linux/amd64 even
+            // on ARM hosts. Use the same host arch as panel-upgrade.sh.
+            "--platform".to_owned(),
+            format!("linux/{host_arch}"),
+            "--detach".to_owned(),
+            "--name".to_owned(),
+            self.helper.clone(),
+            "--label".to_owned(),
+            format!("vm2api.upgrade.target={target}"),
+            "-v".to_owned(),
+            format!("{}:{}", self.root, self.root),
+            "-v".to_owned(),
+            format!("{DOCKER_SOCK}:{DOCKER_SOCK}"),
+            "-w".to_owned(),
+            self.root.clone(),
+            HELPER_IMAGE.to_owned(),
+            "sh".to_owned(),
+            "-c".to_owned(),
+            upgrade_script,
+            "panel-upgrade".to_owned(),
+            self.root.clone(),
+            self.project.clone(),
+            self.container.clone(),
+            self.id.clone(),
+            target.to_owned(),
+            host_arch.to_owned(),
+        ];
+        run_args.extend(self.files.iter().cloned());
+        run_args
+    }
+}
+
 #[derive(Default)]
 struct ReleaseCache {
     at_ms: u64,
@@ -601,32 +637,7 @@ impl ReleaseSource for GitHubReleaseSource {
                 return UpgradeStart::Failed;
             }
         }
-        let mut run_args: Vec<String> = vec![
-            "run".to_owned(),
-            "--detach".to_owned(),
-            "--name".to_owned(),
-            deployment.helper.clone(),
-            "--label".to_owned(),
-            format!("vm2api.upgrade.target={target}"),
-            "-v".to_owned(),
-            format!("{}:{}", deployment.root, deployment.root),
-            "-v".to_owned(),
-            format!("{DOCKER_SOCK}:{DOCKER_SOCK}"),
-            "-w".to_owned(),
-            deployment.root.clone(),
-            HELPER_IMAGE.to_owned(),
-            "sh".to_owned(),
-            "-c".to_owned(),
-            upgrade_script,
-            "panel-upgrade".to_owned(),
-            deployment.root.clone(),
-            deployment.project.clone(),
-            deployment.container.clone(),
-            deployment.id.clone(),
-            target.to_owned(),
-            self.host_arch.clone(),
-        ];
-        run_args.extend(deployment.files.iter().cloned());
+        let run_args = deployment.helper_args(target, &self.host_arch, upgrade_script);
         if let Err(err) = exec_docker(
             &deployment.docker_bin,
             &run_args,
@@ -681,5 +692,50 @@ impl CacheMetricsProvider for GatewayCacheMetricsProvider {
             }
         }
         Value::Object(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upgrade_helper_uses_host_platform_and_preserves_script_arguments() {
+        let deployment = HostUpgradeDeployment {
+            root: "/app".into(),
+            project: "example".into(),
+            files: vec!["compose.yml".into(), "override.yml".into()],
+            container: "service".into(),
+            id: "previous".into(),
+            helper: "vm2api-upgrade-example".into(),
+            docker_bin: "docker".into(),
+        };
+        for (raw, arch) in [("aarch64", "arm64"), ("x86_64", "amd64")] {
+            let args = deployment.helper_args("v2.0.1", normalize_arch(raw), "echo ok".into());
+            let image = args.iter().position(|arg| arg == HELPER_IMAGE).unwrap();
+            let platforms: Vec<_> = args[..image]
+                .windows(2)
+                .filter(|pair| pair[0] == "--platform")
+                .map(|pair| &pair[1])
+                .collect();
+            assert_eq!(platforms, [&format!("linux/{arch}")]);
+            assert_eq!(
+                &args[image + 1..],
+                [
+                    "sh",
+                    "-c",
+                    "echo ok",
+                    "panel-upgrade",
+                    "/app",
+                    "example",
+                    "service",
+                    "previous",
+                    "v2.0.1",
+                    arch,
+                    "compose.yml",
+                    "override.yml"
+                ]
+            );
+        }
     }
 }

@@ -155,41 +155,90 @@ fn responses_video_tool_outputs_replay_as_user_items() {
 
 #[test]
 fn responses_compaction_survives_stream_and_terminal_replay() {
-    use gateway_proto::wire::openai_responses::OpenAiResponsesStreamEncoder;
+    use gateway_proto::wire::openai_responses::{
+        OpenAiResponsesResponseRenderer, OpenAiResponsesStreamEncoder,
+    };
+    use gateway_proto::wire::{ClientResponseRenderer, ClientStreamEncoder};
 
-    for (done, terminal) in [(true, true), (true, false), (false, true)] {
-        let item = json!({"type":"compaction","encrypted_content":"sealed-test"});
+    let item = json!({"type":"compaction","id":"cmp_test","encrypted_content":"sealed-test"});
+    let response = json!({"id":"resp_c","status":"completed","output":[item]});
+    for mode in ["json", "done_and_terminal", "done_only", "terminal_only"] {
         let mut decoder = ResponsesUpstreamEventDecoder::new();
         let mut events = Vec::new();
-        let mut frames = vec![json!({"type":"response.output_item.added",
-            "output_index":0,"item":{"type":"compaction"}})];
-        if done {
-            frames.push(json!({"type":"response.output_item.done","item":item}));
+        if mode == "json" {
+            decoder.decode_json_events(&response, &mut events).unwrap();
+        } else {
+            let mut frames = vec![json!({"type":"response.output_item.added",
+                "output_index":0,"item":{"type":"compaction"}})];
+            if mode != "terminal_only" {
+                frames.push(json!({"type":"response.output_item.done","item":item}));
+            }
+            let mut terminal = response.clone();
+            if mode == "done_only" {
+                terminal["output"] = json!([]);
+            }
+            frames.push(json!({"type":"response.completed","response":terminal}));
+            for frame in frames {
+                decoder
+                    .decode_chunk(None, &frame.to_string(), &mut events)
+                    .unwrap();
+            }
+            decoder.finish(&mut events).unwrap();
         }
-        let output = if terminal { json!([item]) } else { json!([]) };
-        frames.push(json!({"type":"response.completed",
-            "response":{"id":"resp_c","status":"completed","output":output}}));
-        for frame in frames {
-            decoder
-                .decode_chunk(None, &frame.to_string(), &mut events)
-                .unwrap();
-        }
-        decoder.finish(&mut events).unwrap();
-        let mut encoder = OpenAiResponsesStreamEncoder::new_websocket();
-        let mut result = Vec::new();
+        let mut collector = FlatResultCollector::new();
+        let mut sse = OpenAiResponsesStreamEncoder::new_sse();
+        let mut ws = OpenAiResponsesStreamEncoder::new_websocket();
+        let mut sse_bytes = bytes::BytesMut::new();
+        let mut ws_frames = Vec::<Value>::new();
         for event in events {
-            for frame in encoder.encode_ws_frames(event).unwrap() {
-                result.push(serde_json::from_str::<Value>(&frame).unwrap());
+            collector.push(event.clone());
+            sse.encode(event.clone(), &mut sse_bytes).unwrap();
+            for frame in ws.encode_ws_frames(event).unwrap() {
+                ws_frames.push(serde_json::from_str(&frame).unwrap());
             }
         }
-        let emitted: Vec<_> = result
-            .iter()
-            .filter(|frame| frame["type"] == "response.output_item.done")
+        let rendered = OpenAiResponsesResponseRenderer
+            .render(&collector.finish().unwrap())
+            .unwrap();
+        let aggregate: Value = serde_json::from_slice(&rendered.body).unwrap();
+        assert_eq!(aggregate["output"], response["output"], "{mode}");
+        let sse_frames: Vec<Value> = std::str::from_utf8(&sse_bytes)
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .map(|data| serde_json::from_str(data).unwrap())
             .collect();
-        assert_eq!(emitted.len(), 1);
-        assert_eq!(emitted[0]["item"], item);
-        assert_eq!(result.last().unwrap()["response"]["output"], json!([item]));
+        for frames in [&sse_frames, &ws_frames] {
+            let emitted: Vec<_> = frames
+                .iter()
+                .filter(|frame| frame["type"] == "response.output_item.done")
+                .collect();
+            assert_eq!(emitted.len(), 1, "{mode}");
+            assert_eq!(emitted[0]["item"], item, "{mode}");
+            let terminal = frames.last().unwrap();
+            assert_eq!(terminal["type"], "response.completed", "{mode}");
+            assert_eq!(terminal["response"]["output"], response["output"], "{mode}");
+        }
     }
+}
+
+#[test]
+fn responses_compaction_does_not_invent_a_checkpoint() {
+    let mut events = Vec::new();
+    ResponsesUpstreamEventDecoder::new().decode_json_events(&json!({
+        "id":"resp_c", "status":"completed","output":[
+            {"type":"message","role":"assistant","content":[{"type":"output_text","text":"not a checkpoint"}]},
+            {"type":"compaction_trigger"},
+            {"type":"compaction"},
+            {"type":"compaction","encrypted_content":" "},
+            {"type":"compaction","encrypted_content":42}
+        ]
+    }),&mut events).unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, FlatStreamEvent::SealedThinking { .. }))
+    );
 }
 
 #[test]
@@ -3320,6 +3369,45 @@ fn ir_rebuilt_body_strips_contradictory_responses_lite_header_and_preserves_tool
             .get("x-openai-internal-codex-responses-lite")
             .is_none(),
         "IR-rebuilt payload with instructions/tools must strip responses-lite header"
+    );
+}
+
+#[test]
+fn native_passthrough_reconciles_mcp_snapshots_before_forwarding() {
+    use gateway_proto::wire::InboundParser as _;
+    use gateway_proto::wire::openai_responses::OpenAiResponsesWireParser;
+
+    let catalog = |field: &str| {
+        json!({
+            "type": "additional_tools", "role": "developer",
+            "tools": [{"type": "namespace", "name": "mcp__calendar", "tools": [{
+                "type": "function", "name": "read",
+                "parameters": {"type": "object", "properties": {(field): {"type": "string"}}}
+            }]}]
+        })
+    };
+    let question = json!({"type":"message","role":"user","content":"next"});
+    let body = json!({
+        "model":"gpt-6.3-astra",
+        "input":[catalog("old"),catalog("new"),question]
+    });
+    let request = OpenAiResponsesWireParser
+        .parse_normalized(&serde_json::to_vec(&body).unwrap(), &HeaderMap::new())
+        .unwrap();
+    let out = CodexOAuthBuilder::new()
+        .with_envelope_config(CodexKernelEnvelopeConfig {
+            raw_inbound_body: Some(body),
+            ..CodexKernelEnvelopeConfig::default()
+        })
+        .fill(
+            &AttemptDraft::from_shared(Arc::new(request)),
+            &SlotContext::new(TargetChannel::CodexOAuth, "slot-test"),
+        )
+        .unwrap();
+    assert!(out.payload.is_raw_passthrough());
+    assert_eq!(
+        out.transport_envelope.unwrap()["body"]["input"],
+        json!([catalog("new"), question])
     );
 }
 

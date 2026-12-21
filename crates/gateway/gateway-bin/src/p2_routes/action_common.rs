@@ -104,6 +104,7 @@ pub(crate) async fn read_decompressed_request_parts(
                 return Err(crate::proxy::body_read_error_response(
                     WireProtocol::OpenAiResponses,
                     e,
+                    body_limit,
                 ));
             }
             Err(_) => {
@@ -507,6 +508,7 @@ pub(crate) fn build_action_acquire_request(
             None
         },
         session_id,
+        raw_session_id: None,
         legacy_session_id: None,
         session_id_source: None,
         parent_session_id: None,
