@@ -174,7 +174,6 @@ fn p2_action_acquire_applies_afo_buyer_scope_for_codex_and_gemini_and_fails_clos
         &buyer_key,
         &HeaderMap::new(),
         ActionAcquireSpec {
-            image_route: None,
             request_id: CompactString::const_new("req-img-1"),
             image_route: None,
             codex_body: None,
@@ -204,7 +203,6 @@ fn p2_action_acquire_applies_afo_buyer_scope_for_codex_and_gemini_and_fails_clos
         &buyer_key,
         &HeaderMap::new(),
         ActionAcquireSpec {
-            image_route: None,
             request_id: CompactString::const_new("req-search-1"),
             image_route: None,
             codex_body: None,
@@ -247,7 +245,6 @@ fn p2_action_acquire_applies_afo_buyer_scope_for_codex_and_gemini_and_fails_clos
         &buyer_key,
         &HeaderMap::new(),
         ActionAcquireSpec {
-            image_route: None,
             request_id: CompactString::const_new("req-img-deny"),
             image_route: None,
             codex_body: None,
