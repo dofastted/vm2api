@@ -1252,10 +1252,13 @@ def test_periodic_read_keeps_bound_project_and_plan():
     """A periodic read never re-activates a bound account or rewrites its project and plan."""
     pro = {"id": "g1-pro-tier", "name": "Google AI Pro"}
     activated = {"done": True, "response": {"cloudaicompanionProject": {"id": "proj-new"}}}
-    for first in (
-        {"paidTier": pro},  # incomplete: no project, no currentTier
-        {"paidTier": pro, "currentTier": {"id": "free-tier"}, "cloudaicompanionProject": "proj-other"},
-        {"currentTier": {"id": "free-tier"}},  # no paidTier, no project
+    terms = (403, {"error": {"message": "Terms of service", "details": [{"reason": "GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT"}]}})
+    for first, token_fields in (
+        ({"paidTier": pro}, {}),  # incomplete: no project, no currentTier
+        ({"paidTier": pro, "currentTier": {"id": "free-tier"}, "cloudaicompanionProject": "proj-other"}, {}),
+        ({"currentTier": {"id": "free-tier"}}, {}),  # no paidTier, no project
+        (terms, {}),  # the signal an init fallback went past: the bound account stays usable
+        (terms, {"auth_method": "gcp", "is_gcp_tos": True}),  # GCP keeps the error
     ):
         calls = []
 
@@ -1264,7 +1267,7 @@ def test_periodic_read_keeps_bound_project_and_plan():
                 return 200, {"email": "pro@example.test"}
             calls.append(url.rsplit(":", 1)[-1])
             if url.endswith(":loadCodeAssist"):
-                return 200, first
+                return first if isinstance(first, tuple) else (200, first)
             if url.endswith(":onboardUser"):
                 return 200, activated
             if url.endswith(":fetchAvailableModels"):
@@ -1304,6 +1307,7 @@ def test_periodic_read_keeps_bound_project_and_plan():
                     "auth_method": "consumer",
                     "project_id": "proj-old",
                     "token": {"access_token": ACCESS, "expiry": "2099-01-01T00:00:00Z"},
+                    **token_fields,
                 }))
                 credential.chmod(0o600)
                 with (
@@ -1318,8 +1322,12 @@ def test_periodic_read_keeps_bound_project_and_plan():
             finally:
                 host.close()
         assert "onboardUser" not in calls, calls
-        assert saved["state"] == "ok" and saved["project_id"] == "proj-old", saved
-        assert saved["plan_id"] == "g1-pro-tier" and saved["binding_unconfirmed"] is True
+        assert saved["project_id"] == "proj-old" and saved["plan_id"] == "g1-pro-tier", saved
+        if token_fields:
+            assert saved["state"] == "error" and saved["eligibility"] == "client_unsupported", saved
+            continue
+        assert saved["state"] == "ok" and saved["binding_unconfirmed"] is True, saved
+        assert not {"eligibility", "error_code", "upstream_reason"} & set(saved), saved
 
 
 def test_periodic_model_pull_rechecks_binding_before_token_and_catalog_writes():

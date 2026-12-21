@@ -2596,16 +2596,18 @@ _ONBOARD_RPC_STATUS = {4: 504, 7: 403, 8: 429, 14: 503, 16: 401}
 _EXPLICIT_ACCOUNT_REASONS = _BLOCKING_INELIGIBLE_REASONS | {"ACCOUNT_SUSPENDED"}
 
 
-def _client_terms_fallback(token, stage, data):
-    """Whether a GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT answer may still go on to onboardUser.
+def _client_terms_fallback(token, stage, data, bound_project=None):
+    """Whether a GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT answer may be read past.
 
-    Only the init step of an explicit consumer login (the AGY 1.6 token shape) gets this one
-    try; Google's answer to onboardUser and the smoke turn then decide. Periodic reads, imports,
-    GCP and legacy tokens without auth_method keep the eligibility error, and so does an answer
-    that also carries an explicit account reason (suspension, violation, region, verification).
+    Only an explicit consumer login (the AGY 1.6 token shape) qualifies, and only at the init
+    step (one onboardUser try; Google's answer and the smoke turn then decide) or for an account
+    the host already bound, which a later read never re-activates. Unbound periodic reads,
+    imports, GCP and legacy tokens without auth_method keep the eligibility error, and so does an
+    answer that also carries an explicit account reason (suspension, violation, region,
+    verification).
     """
     if (
-        stage != "init"
+        (stage != "init" and not bound_project)
         or token.get("auth_method") not in ("consumer", "personal_consumer")
         or token.get("is_gcp_tos") is True
         or not isinstance(data, dict)
@@ -2727,9 +2729,10 @@ def probe_oauth_token(
     if assist_status in (400, 403):
         failure = classify_http_error(assist_status, assist_data)
         if failure.get("upstream_reason") == _UNSUPPORTED_GOOGLE_TOS:
-            if not _client_terms_fallback(token, stage, assist_data):
+            if not _client_terms_fallback(token, stage, assist_data, bound_project):
                 return checked("error", **failure)
-            # Init only: continue as if Google had listed no tier, so onboardUser answers.
+            # Continue as if Google had listed no tier: init asks onboardUser, a bound account
+            # keeps its binding below.
             precheck_reasons.append(f"loadCodeAssist HTTP {assist_status} {_UNSUPPORTED_GOOGLE_TOS}")
             assist_status, assist_data = 200, {}
     client_unsupported = (
@@ -2838,7 +2841,7 @@ def probe_oauth_token(
     onboard_tier = None
     if assist_status == 200:
         if consumer and _consumer_tos_rejected(assist_data):
-            if not _client_terms_fallback(token, stage, assist_data):
+            if not _client_terms_fallback(token, stage, assist_data, bound_project):
                 return checked("error", **_GOOGLE_TOS_ERROR)
             precheck_reasons.append(f"loadCodeAssist ineligibleTiers {_UNSUPPORTED_GOOGLE_TOS}")
         onboard_tier = (
@@ -2883,7 +2886,7 @@ def probe_oauth_token(
                 )
                 if recheck_terms and not (
                     consumer
-                    and (onboard_project or _client_terms_fallback(token, stage, recheck_data))
+                    and (onboard_project or _client_terms_fallback(token, stage, recheck_data, bound_project))
                 ):
                     return checked(
                         "error",
