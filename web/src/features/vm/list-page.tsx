@@ -28,6 +28,7 @@ import { SlotIdentity } from '@/components/platform-chip'
 import { QueryGate } from '@/components/query-gate'
 import { SupplierFilterSelect } from '@/features/afo/supplier-filter'
 import {
+  buildSupplierFilterOptions,
   matchesSupplierFilter,
   type SupplierFilterValue,
 } from '@/features/afo/types'
@@ -61,6 +62,11 @@ import {
 } from '@/features/vm/vm-batch-model'
 import { vmPermsFor } from '@/features/vm/vm-perms'
 import { GeminiDeleteDialog } from './gemini-delete-dialog'
+import {
+  readListViewState,
+  trackListViewScroll,
+  type ListViewFilters,
+} from './list-view-state'
 import { resetNotice } from './reset-start-copy'
 import { useVmWrite } from './use-vm-write'
 import { vmConfirmClass } from './vm-confirm-dialog'
@@ -124,14 +130,54 @@ export function VmListPage() {
   const proxies = useQuery({ ...proxiesQueryOptions(), enabled: isAdmin })
   usePoolSeatStream()
   const qc = useQueryClient()
-  const [q, setQ] = useState('')
-  const [filter, setFilter] = useState<VmZoneFilter>('all')
-  const [kind, setKind] = useState<VmKindFilter>('all')
-  const [supplierFilter, setSupplierFilter] =
-    useState<SupplierFilterValue>('all')
-  const [page, setPage] = useState(1)
-  const [sort, setSort] = useState<VmSortKey>('default')
-  const [dir, setDir] = useState<'asc' | 'desc'>('asc')
+  // 视图从上次离开本页时的样子接着来（槽位详情的「虚拟机列表」、浏览器后退），
+  // 不必每次都重新点一遍筛选项、翻回原来那一页。
+  const [savedView] = useState(readListViewState)
+  const [q, setQ] = useState(savedView?.q ?? '')
+  const [filter, setFilter] = useState<VmZoneFilter>(savedView?.filter ?? 'all')
+  const [kind, setKind] = useState<VmKindFilter>(savedView?.kind ?? 'all')
+  const [supplierFilter, setSupplierFilter] = useState<SupplierFilterValue>(
+    savedView?.supplierFilter ?? 'all'
+  )
+  const [page, setPage] = useState(savedView?.page ?? 1)
+  const [sort, setSort] = useState<VmSortKey>(savedView?.sort ?? 'default')
+  const [dir, setDir] = useState<'asc' | 'desc'>(savedView?.dir ?? 'asc')
+  // 卸载时整体写一次，而不是每改一项写一次；滚动位置由 trackListViewScroll 边滚边记。
+  const viewRef = useRef<ListViewFilters>({
+    q,
+    filter,
+    kind,
+    supplierFilter,
+    page,
+    sort,
+    dir,
+  })
+  viewRef.current = {
+    q,
+    filter,
+    kind,
+    supplierFilter,
+    page,
+    sort,
+    dir,
+  }
+  useEffect(() => trackListViewScroll(() => viewRef.current), [])
+  // 回到本页时滚到离开前的位置。等列表拿到数据再滚（页面不够高会被夹掉），并且放到下一帧，
+  // 让过路由器「跳转后回到顶部」的那一次。Gemini 页签的槽来自另一份清单，要一起等。
+  const scrollRestored = useRef(false)
+  const vmsLoaded =
+    vmsQ.data !== undefined &&
+    (kind !== 'gemini' || !isAdmin || gemini.data !== undefined)
+  useEffect(() => {
+    const saved = savedView
+    if (!vmsLoaded || !saved || saved.scrollY <= 0) return
+    const frame = requestAnimationFrame(() => {
+      if (scrollRestored.current) return
+      scrollRestored.current = true
+      window.scrollTo(0, saved.scrollY)
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [vmsLoaded, savedView])
   const [resetTarget, setResetTarget] = useState<Vm | null>(null)
   const [resetMode, setResetMode] = useState<'keep' | 'traits'>('keep')
   const [resetInput, setResetInput] = useState('')
@@ -313,6 +359,16 @@ export function VmListPage() {
     )
     return sortVms(filtered, sort, dir)
   }, [scoped, q, filter, supplierFilter, sort, dir])
+  // 从存储里恢复出来的供应商筛选，对应的供应商可能已经不在了（那批槽都删了）。下拉对
+  // 不认识的值只会显示「全部供应商」，列表却是空的，所以直接退回「全部」。
+  useEffect(() => {
+    if (!vmsLoaded || supplierFilter === 'all' || supplierFilter === 'untagged')
+      return
+    const known = buildSupplierFilterOptions(scoped).options.some(
+      (option) => option.id === supplierFilter
+    )
+    if (!known) setSupplierFilter('all')
+  }, [vmsLoaded, supplierFilter, scoped])
   function changeFilter(next: VmZoneFilter) {
     setFilter(next)
     setPage(1)
