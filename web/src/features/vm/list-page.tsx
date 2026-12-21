@@ -513,7 +513,20 @@ export function VmListPage() {
               </p>
             ) : null}
             <VmOverview vms={scoped} filter={filter} onFilter={changeFilter} />
-            <section className='mt-3 min-w-0 sm:mt-5 @min-[920px]/vms:rounded-xl @min-[920px]/vms:border @min-[920px]/vms:bg-card @min-[920px]/vms:shadow-xs'>
+            <section
+              className='mt-3 min-w-0 [--vm-offset:calc(var(--app-header-height)+var(--vm-toolbar-height,56px)+8px)] sm:mt-5 @min-[920px]/vms:rounded-xl @min-[920px]/vms:border @min-[920px]/vms:bg-card @min-[920px]/vms:shadow-xs @min-[920px]/vms:[--vm-offset:112px] [&_:focus:not(search_*)]:scroll-mt-[var(--vm-offset)]'
+              onFocusCapture={({ currentTarget, target }) => {
+                // React 也会转发 Portal 的焦点事件，弹窗和工具栏自行管理滚动。
+                if (
+                  !currentTarget.contains(target) ||
+                  target.closest(
+                    'search, [role="dialog"], [role="alertdialog"], [data-radix-popper-content-wrapper]'
+                  )
+                )
+                  return
+                target.scrollIntoView({ block: 'nearest' })
+              }}
+            >
               <VmListToolbar
                 kind={activeKind}
                 q={q}

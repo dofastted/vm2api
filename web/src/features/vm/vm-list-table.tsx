@@ -239,15 +239,7 @@ export function VmTable({
         ref={table}
         tabIndex={-1}
         aria-label='槽位列表'
-        className='scroll-mt-[var(--vm-offset)] space-y-2.5 outline-none [--vm-offset:calc(var(--app-header-height)+var(--vm-toolbar-height,56px)+8px)] md:[--vm-offset:calc(72px+var(--vm-toolbar-height,56px))] @min-[920px]/vms:space-y-0 @min-[920px]/vms:[--vm-offset:112px] [&_button]:scroll-mt-[var(--vm-offset)]'
-        onFocusCapture={(event) => {
-          if (
-            event.target !== event.currentTarget &&
-            event.currentTarget.contains(event.target)
-          ) {
-            event.target.scrollIntoView({ block: 'nearest' })
-          }
-        }}
+        className='scroll-mt-[var(--vm-offset)] space-y-2.5 outline-none @min-[920px]/vms:space-y-0'
       >
         <div
           role='row'
