@@ -1,11 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import {
   MAC_FIELDS,
-  parseMacSpecImport,
   specDraftErrors,
   specPayload,
   specPreviewRows,
 } from './custom-spec-model'
+import { parseMacSpecImport } from './mac-spec-import-model'
 
 // 全部为合成数据：机型参数取公开规格的形状，序列号 / UUID / MAC 为明显的占位假值。
 const FORM_SHAPE = {
@@ -166,25 +166,33 @@ describe('规格：导入用户自带的 macOS 特征值（正向）', () => {
     }
   })
 
-  it('表单字段名优先于 kin 别名；类型不对的字段不静默丢弃而是列出', () => {
+  it('表单字段名优先于 kin 别名；白名单外字段与不支持的主题列出', () => {
     const { draft, ignored } = imported({
       model_identifier: 'Mac14,2',
       chip_brand: 'Apple M2',
       macos_version: '15.7.3',
       macos_product_version: '14.8.4',
-      ram_gb: [16],
       cores: { total: 8, perf: 4, eff: 4, extra: 1 },
       theme: 'blue',
     })
     expect(draft.hardware.macos_version).toBe('15.7.3')
     expect(draft.hardware.cores_total).toBe('8')
-    expect('ram_gb' in draft.hardware).toBe(false)
     expect(draft.theme).toBe('')
-    expect(ignored).toEqual([
-      'cores.extra',
-      'ram_gb（值应为文字或数字）',
-      'theme（只支持 light / dark）',
-    ])
+    expect(ignored).toEqual(['cores.extra', 'theme（只支持 light / dark）'])
+  })
+
+  it('类型不对的字段整份拒收并列全，不静默丢弃', () => {
+    const res = parseMacSpecImport(
+      JSON.stringify({
+        model_identifier: 'Mac14,2',
+        chip_brand: 'Apple M2',
+        ram_gb: [16],
+      })
+    )
+    expect(res).toEqual({
+      ok: false,
+      error: '字段类型不对，改正后再导入：ram_gb 应为文字或数字',
+    })
   })
 
   it('本页格式里 hardware 之外的未知字段也列出', () => {
@@ -224,6 +232,45 @@ describe('规格：导入 macOS 特征值（校验失败）', () => {
       expect(res.ok).toBe(false)
       if (!res.ok) expect(res.error).not.toContain('SYNTHETIC-TOKEN')
     }
+  })
+
+  it('显式非法的系统 / 预设 / MAC 前缀拒收，省略或 null 则照常导入', () => {
+    for (const [patch, msg] of [
+      [{ os: false }, 'os 应为字符串 macos'],
+      [{ os: 0 }, 'os 应为字符串 macos'],
+      [{ os: null }, 'os 应为字符串 macos'],
+      [{ preset: 'light' }, 'preset 应为对象'],
+      [{ preset: { locale: false } }, 'preset.locale 应为字符串'],
+      [{ mac_oui: ['3c:22:fb'] }, 'mac_oui 应为字符串'],
+      [{ name: 42 }, 'name 应为字符串'],
+    ] as const) {
+      const res = parseMacSpecImport(
+        JSON.stringify({ ...FORM_SHAPE, ...patch })
+      )
+      expect(res.ok, JSON.stringify(patch)).toBe(false)
+      if (!res.ok) expect(res.error).toContain(msg)
+    }
+    const { os: _os, ...noOs } = FORM_SHAPE
+    for (const doc of [noOs, { ...FORM_SHAPE, preset: null, mac_oui: null }])
+      expect(parseMacSpecImport(JSON.stringify(doc)).ok).toBe(true)
+  })
+
+  it('超长名称原样带入，由表单指出（不截断后静默保存）', () => {
+    const { draft } = imported({ ...FORM_SHAPE, name: 'z'.repeat(65) })
+    expect(draft.name).toBe('z'.repeat(65))
+    expect(specDraftErrors(draft).name).toBe('名称最多 64 个字符')
+  })
+
+  it('64 KiB 上限按 UTF-8 字节计（与选文件的 File.size 同口径）', () => {
+    const pad = (n: number) =>
+      JSON.stringify({ ...FORM_SHAPE, name: '中'.repeat(n) })
+    const base = new TextEncoder().encode(pad(0)).length
+    const fits = Math.floor((64 * 1024 - base) / 3)
+    expect(parseMacSpecImport(pad(fits)).ok).toBe(true)
+    expect(parseMacSpecImport(pad(fits + 1))).toEqual({
+      ok: false,
+      error: '内容超过 64 KiB 上限',
+    })
   })
 
   it('非 macOS 特征值拒收（PC 规格仍走手动填写）', () => {

@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { Suspense, lazy, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type {
   CustomSpec,
@@ -18,17 +18,14 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
-import { Textarea } from '@/components/ui/textarea'
 import { Segmented } from '@/components/choice-tiles'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { VM_LOCALES } from '@/features/vm/create-options'
 import {
-  MAC_SPEC_IMPORT_MAX_CHARS,
   SPEC_OS_OPTIONS,
   draftFromSpec,
   emptySpecDraft,
   fieldsFor,
-  parseMacSpecImport,
   specDraftErrors,
   specPayload,
   specPreviewRows,
@@ -37,6 +34,9 @@ import {
 } from './custom-spec-model'
 import { customSpecsQueryOptions, invalidateSpecData } from './queries'
 import { PencilIcon, PlusIcon, Trash2Icon } from './spec-icons'
+
+/** 导入 macOS 特征值只在编辑 macOS 规格时用到：按需加载，不进规格页首屏。 */
+const LazyMacSpecImport = lazy(() => import('./mac-spec-import'))
 
 export { strippedSummary } from './custom-spec-model'
 
@@ -118,129 +118,6 @@ function errorFieldId(key: string) {
   return undefined
 }
 
-/**
- * 把用户自带的 macOS 特征值（JSON）填进当前草稿。只填表单，不直接保存：
- * 保存仍走同一套字段校验与 `/api/panel/computer-specs` 后端校验。
- */
-function MacSpecImport({
-  currentName,
-  onApply,
-}: {
-  currentName: string
-  onApply: (draft: SpecDraft) => void
-}) {
-  const fileRef = useRef<HTMLInputElement>(null)
-  const [text, setText] = useState('')
-  const [error, setError] = useState('')
-  const [ignored, setIgnored] = useState<string[] | null>(null)
-  const apply = (raw: string) => {
-    const res = parseMacSpecImport(raw, currentName)
-    if (!res.ok) {
-      setError(res.error)
-      setIgnored(null)
-      return
-    }
-    setError('')
-    setIgnored(res.ignored)
-    onApply(res.draft)
-  }
-  return (
-    <fieldset className='space-y-2 rounded-md border border-dashed p-3'>
-      <legend className='px-1 text-xs font-medium text-muted-foreground'>
-        导入 macOS 特征值（可选）
-      </legend>
-      <p className='text-xs text-muted-foreground'>
-        粘贴一台 Mac 的公开规格 JSON（本页保存格式，或 kin-computer --spec-file
-        格式），填入下方表单后照常校验、保存。序列号、UUID、MAC
-        后三字节等个人设备标识不会导入，每槽独立随机派生。
-      </p>
-      <Label htmlFor='custom-spec-import' className='sr-only'>
-        macOS 特征值 JSON
-      </Label>
-      <Textarea
-        id='custom-spec-import'
-        className='h-24 font-mono text-xs'
-        spellCheck={false}
-        maxLength={MAC_SPEC_IMPORT_MAX_CHARS}
-        placeholder='{"model_identifier": "Mac14,2", "chip_brand": "Apple M2", …}'
-        value={text}
-        onChange={(e) => {
-          setText(e.target.value)
-          setError('')
-          setIgnored(null)
-        }}
-        {...(error
-          ? {
-              'aria-invalid': true,
-              'aria-describedby': 'custom-spec-import-error',
-            }
-          : {})}
-      />
-      <div className='flex flex-wrap items-center gap-2'>
-        <input
-          ref={fileRef}
-          type='file'
-          accept='application/json,.json'
-          className='hidden'
-          onChange={(e) => {
-            const file = e.target.files?.[0]
-            e.target.value = ''
-            if (!file) return
-            if (file.size > MAC_SPEC_IMPORT_MAX_CHARS) {
-              setError('内容超过 64 KiB 上限')
-              return
-            }
-            void file.text().then((raw) => {
-              setText(raw)
-              apply(raw)
-            })
-          }}
-        />
-        <Button
-          type='button'
-          size='sm'
-          variant='outline'
-          onClick={() => fileRef.current?.click()}
-        >
-          选择文件
-        </Button>
-        <Button
-          type='button'
-          size='sm'
-          variant='outline'
-          disabled={!text.trim()}
-          onClick={() => apply(text)}
-        >
-          填入表单
-        </Button>
-        {error ? (
-          <span
-            id='custom-spec-import-error'
-            role='alert'
-            className='text-xs text-[color:var(--status-bad)]'
-          >
-            {error}
-          </span>
-        ) : ignored ? (
-          <span role='status' className='text-xs text-muted-foreground'>
-            已填入表单，核对后保存
-          </span>
-        ) : null}
-      </div>
-      {ignored?.length ? (
-        <p
-          role='note'
-          data-testid='custom-spec-import-ignored'
-          className='text-xs break-words text-[color:var(--status-caution)]'
-        >
-          未导入 {ignored.length} 个字段（不在规格白名单或格式不对，含序列号 /
-          UUID 等个人设备标识）：{ignored.join('、')}
-        </p>
-      ) : null}
-    </fieldset>
-  )
-}
-
 function SpecEditor({
   initial,
   editingId,
@@ -254,11 +131,24 @@ function SpecEditor({
   const formRef = useRef<HTMLFormElement>(null)
   const [d, setD] = useState<SpecDraft>(initial)
   const [touched, setTouched] = useState(false)
+  /** 每次编辑 +1；导入只在开始后没有任何编辑时回写（迟到的文件读取不覆盖新草稿）。 */
+  const editSeq = useRef(0)
   const errors = specDraftErrors(d)
   const firstError = Object.values(errors)[0]
   const set = (patch: Partial<SpecDraft>) => {
+    editSeq.current++
     setTouched(true)
     setD((prev) => ({ ...prev, ...patch }))
+  }
+  const beginImport = () => {
+    const seq = ++editSeq.current
+    return (next: SpecDraft) => {
+      if (seq !== editSeq.current) return false
+      editSeq.current++
+      setTouched(true)
+      setD(next)
+      return true
+    }
   }
   const setHw = (key: string, value: string) =>
     set({ hardware: { ...d.hardware, [key]: value } })
@@ -341,13 +231,15 @@ function SpecEditor({
         </div>
 
         {d.os === 'macos' ? (
-          <MacSpecImport
-            currentName={d.name}
-            onApply={(next) => {
-              setTouched(true)
-              setD(next)
-            }}
-          />
+          <Suspense
+            fallback={
+              <p className='text-xs text-muted-foreground'>
+                正在加载 macOS 特征值导入…
+              </p>
+            }
+          >
+            <LazyMacSpecImport currentName={d.name} beginApply={beginImport} />
+          </Suspense>
         ) : null}
 
         <fieldset className='space-y-2'>
