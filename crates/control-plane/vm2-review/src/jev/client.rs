@@ -19,12 +19,12 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 use vm2_jscompat::json::{self, Object, Value};
 use vm2_jscompat::number::number_to_string;
-use vm2_jscompat::regexp::Re;
-use vm2_jscompat::string::{JsString, lossy, trim, utf8, w};
+use vm2_jscompat::string::{JsString, lossy, utf8, w};
 
 use super::alert::FailureWatch;
 use super::builtins::JevBuiltins;
 use super::cache::{CacheConfig, KeyDigest, LaneCaches, Source, Storage, VerdictCache};
+pub use super::config::split_key_line;
 use super::config::{JevConfig, POLICY_NOUL_BAND, decision_url, questions_for, questions_value};
 use super::health::{ErrorClass, JudgeHealth, JudgeTarget};
 use super::usage::{
@@ -209,20 +209,6 @@ impl Target {
             url: lossy(&self.url),
             api_key: lossy(&self.api_key),
         }
-    }
-}
-
-static KEY_LINE: Re = Re::new(r"^(https?:\/\/\S+)\s+(\S+)$", "");
-
-/// `splitKeyLine(line)`: `https://host/... <key>` binds that host; a bare key uses the base.
-pub fn split_key_line(line: &[u16]) -> (JsString, JsString) {
-    let text = trim(line);
-    match KEY_LINE.find(text) {
-        Some(m) => (
-            m.get(text, 1).unwrap_or(&[]).to_vec(),
-            m.get(text, 2).unwrap_or(&[]).to_vec(),
-        ),
-        None => (Vec::new(), text.to_vec()),
     }
 }
 

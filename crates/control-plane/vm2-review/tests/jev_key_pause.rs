@@ -6,11 +6,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 
 use vm2_jscompat::json;
-use vm2_jscompat::string::w;
+use vm2_jscompat::string::{lossy, w};
 use vm2_review::jev::alert::FailureWatch;
 use vm2_review::jev::builtins::JevBuiltins;
 use vm2_review::jev::client::{ClientOptions, JevClient, MsClock};
-use vm2_review::jev::config::JevConfig;
+use vm2_review::jev::config::{JevConfig, PatchOutcome, apply_jev_patch, read_jev_config};
 use vm2_review::jev::health::{ErrorClass, JudgeTarget};
 use vm2_review::jev::http::{JudgeFuture, JudgeReply, JudgeRequest, JudgeTransport};
 use vm2_review::jev::usage::NoUsageSink;
@@ -27,10 +27,12 @@ impl MsClock for ManualClock {
 struct Judge {
     first: u16,
     calls: AtomicUsize,
+    last_target: parking_lot::Mutex<(String, String)>,
 }
 
 impl JudgeTransport for Judge {
     fn send(&self, req: JudgeRequest) -> JudgeFuture<'_> {
+        *self.last_target.lock() = (req.url, req.api_key);
         let n = self.calls.fetch_add(1, Ordering::SeqCst);
         let first = self.first;
         Box::pin(async move {
@@ -61,6 +63,7 @@ fn setup(first: u16) -> (JevClient, Arc<Judge>, Arc<ManualClock>, json::Value) {
     let judge = Arc::new(Judge {
         first,
         calls: AtomicUsize::new(0),
+        last_target: parking_lot::Mutex::default(),
     });
     let clock = Arc::new(ManualClock(AtomicI64::new(1_700_000_000_000)));
     let client = JevClient::new(
@@ -139,9 +142,70 @@ async fn a_401_pause_holds_until_the_panel_resumes_the_key() {
     assert_eq!(reviewed.reason(), Some(w("safe").as_slice()));
 }
 
+fn save(client: &JevClient, current: &json::Value, body: &str) -> json::Value {
+    let PatchOutcome::Applied {
+        stored,
+        public,
+        api_keys_changed,
+    } = apply_jev_patch(
+        client.builtins(),
+        Some(current),
+        &json::parse(body).unwrap(),
+    )
+    else {
+        panic!("expected settings update to apply")
+    };
+    assert!(!lossy(&json::stringify(&public)).contains("sk-judge-test-"));
+    client.configure(&JevConfig::from_normalized(&stored), api_keys_changed);
+    read_jev_config(client.builtins(), Some(&stored))
+}
+
+#[tokio::test]
+async fn saving_timeout_with_unchanged_endpoint_keeps_auth_and_rate_limit_pauses() {
+    for status in [401, 429, 529] {
+        let (client, judge, _, cfg) = setup(status);
+        client
+            .classify_raw(&w("before save"), Some(&cfg), None)
+            .await;
+        let saved = save(
+            &client,
+            &cfg,
+            r#"{"timeout_ms":4500,"base_url":"https://judge.example","endpoints":[{"base_url":"https://judge.example","from_base_url":"https://judge.example"}]}"#,
+        );
+        let config = JevConfig::from_normalized(&saved);
+        assert_eq!(config.timeout_ms, 4500);
+        client
+            .classify_raw(&w("after save"), Some(&saved), None)
+            .await;
+        assert_eq!(judge.calls.load(Ordering::SeqCst), 1, "status {status}");
+        assert_eq!(client.resume(&config, "").len(), 1);
+        client
+            .classify_raw(&w("after resume"), Some(&saved), None)
+            .await;
+        assert_eq!(judge.calls.load(Ordering::SeqCst), 2);
+    }
+}
+
+#[tokio::test]
+async fn a_keyless_secondary_endpoint_receives_its_own_unauthenticated_request() {
+    let (client, judge, _, cfg) = setup(429);
+    let saved = save(
+        &client,
+        &cfg,
+        r#"{"endpoints":[{"base_url":"https://a.example","api_keys":["sk-judge-test-2"]},{"base_url":"https://b.example","api_keys":[]}]}"#,
+    );
+    client
+        .classify_raw(&w("try both"), Some(&saved), None)
+        .await;
+    assert_eq!(judge.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        *judge.last_target.lock(),
+        ("https://b.example/v1/systemone".into(), String::new())
+    );
+}
+
 #[test]
 fn the_settings_page_replaces_a_key_through_endpoints() {
-    use vm2_review::jev::config::{PatchOutcome, apply_jev_patch, read_jev_config};
     let builtins = JevBuiltins::fallback_graceful();
     let raw = json::parse(&format!(
         r#"{{"base_url":"https://judge.example","api_keys":["{KEY}"]}}"#

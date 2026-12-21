@@ -33,6 +33,7 @@ use vm2_panel::p5::{JevModelLister, from_js, to_js};
 use vm2_panel::response::{json as panel_json, ok as panel_ok};
 use vm2_panel::routes::spec::Method;
 use vm2_panel::state::PanelState;
+use vm2_review::jev::client::jev_targets;
 use vm2_review::jev::config::{
     JEV_SETTING, JevConfig, decision_url, parse_policy_models, policy_models_url,
     public_jev_config, questions_for, questions_value, read_jev_config, resolved_policy_model,
@@ -120,45 +121,11 @@ fn mask_jev_key(key: &str) -> String {
     format!("{head}…{tail}")
 }
 
-fn split_key_line(line: &str) -> (String, String) {
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return (String::new(), String::new());
-    }
-    if let Some((first, rest)) = trimmed.split_once(char::is_whitespace) {
-        let lower = first.to_ascii_lowercase();
-        if lower.starts_with("http://") || lower.starts_with("https://") {
-            return (first.trim().to_owned(), rest.trim().to_owned());
-        }
-    }
-    (String::new(), trimmed.to_owned())
-}
-
 fn jev_targets_from_config(cfg: &JevConfig) -> Vec<JudgeTarget> {
-    let primary_base = js_str_to_string(&cfg.base_url);
-    let primary_decision = js_str_to_string(&decision_url(&cfg.base_url));
-    let mut out = Vec::new();
-    for raw_line in &cfg.api_keys {
-        let line = js_str_to_string(raw_line);
-        let (bound_base, key) = split_key_line(&line);
-        let url = if !bound_base.is_empty() {
-            js_str_to_string(&decision_url(&to_js_u16(&bound_base)))
-        } else {
-            primary_decision.clone()
-        };
-        if url.is_empty() {
-            continue;
-        }
-        out.push(JudgeTarget { url, api_key: key });
-    }
-    if out.is_empty() && !primary_decision.is_empty() {
-        let _ = primary_base;
-        out.push(JudgeTarget {
-            url: primary_decision,
-            api_key: String::new(),
-        });
-    }
-    out
+    jev_targets(&cfg.api_keys, &cfg.base_url)
+        .iter()
+        .map(|target| target.health_target())
+        .collect()
 }
 
 /// Real `JevModelLister` adapter for `POST /api/panel/jev-intercept/models`.

@@ -1273,11 +1273,11 @@ fn endpoint_base(v: Option<&Value>) -> JsString {
     slice_head(&TRAILING_SLASHES.replace(trim(&text), &[]), 300).to_vec()
 }
 
-static KEY_LINE: Re = Re::new(r"^(https?:\/\/\S+)\s+(\S+)$", "");
-static LONE_URL: Re = Re::new(r"^https?:\/\/\S+$", "");
+static KEY_LINE: Re = Re::new(r"^(https?:\/\/\S+)\s+(\S+)$", "i");
+static LONE_URL: Re = Re::new(r"^https?:\/\/\S+$", "i");
 
 /// `splitKeyLine(line)`: `(bound base, key)`; a lone URL is keyless.
-fn split_line(line: &[u16]) -> (JsString, JsString) {
+pub fn split_key_line(line: &[u16]) -> (JsString, JsString) {
     let text = trim(line);
     if let Some(m) = KEY_LINE.find(text) {
         let part = |i| m.get(text, i).unwrap_or(&[]).to_vec();
@@ -1300,7 +1300,7 @@ fn flatten_endpoints(current: &Object, endpoints: &[Value]) -> (JsString, Vec<Va
         .into_iter()
         .flatten()
         .filter_map(|line| {
-            let (bound, key) = split_line(line.as_str()?);
+            let (bound, key) = split_key_line(line.as_str()?);
             let base = if bound.is_empty() {
                 current_base.clone()
             } else {
@@ -1349,7 +1349,7 @@ fn flatten_endpoints(current: &Object, endpoints: &[Value]) -> (JsString, Vec<Va
             continue;
         }
         for key in keys {
-            let (bound, key) = split_line(&key);
+            let (bound, key) = split_key_line(&key);
             if key.is_empty() {
                 continue;
             }
@@ -1377,7 +1377,7 @@ pub enum PatchOutcome {
     /// `{ ok: false, problems }`.
     Invalid(Vec<JsString>),
     /// `{ ok: true, config: publicJevConfig(next) }`; `stored` is the value to write to the
-    /// setting; `api_keys_changed` mirrors Node's `rearmJevKeys` condition.
+    /// setting; `api_keys_changed` indicates an explicit key edit.
     Applied {
         stored: Value,
         public: Value,
@@ -1409,13 +1409,17 @@ pub fn apply_jev_patch(
     for (k, v) in patch.iter() {
         merged.set_units(k.clone(), v.clone());
     }
-    let flat = patch
-        .get("endpoints")
-        .and_then(Value::as_array)
-        .map(|list| flatten_endpoints(cur, list));
-    let api_keys = if let Some((base_url, lines)) = &flat {
-        merged.set("base_url", Value::String(base_url.clone()));
-        arr(lines.clone())
+    let endpoints = patch.get("endpoints").and_then(Value::as_array);
+    // The settings page always sends address rows. Omitted keys reuse the saved ones and
+    // must not re-arm paused targets on an unrelated edit (e.g. a timeout change).
+    let api_keys_changed = match endpoints {
+        Some(rows) => rows.iter().any(|row| row.get("api_keys").is_some()),
+        None => patch.has("api_keys") || patch.has("api_key"),
+    };
+    let api_keys = if let Some(rows) = endpoints {
+        let (base_url, lines) = flatten_endpoints(cur, rows);
+        merged.set("base_url", Value::String(base_url));
+        arr(lines)
     } else if patch.has("api_keys") {
         patch.get("api_keys").cloned().unwrap_or(Value::Null)
     } else if patch.has("api_key") {
@@ -1457,7 +1461,7 @@ pub fn apply_jev_patch(
     let next = normalize_jev_config(b, Some(&Value::Object(merged)));
     PatchOutcome::Applied {
         public: public_jev_config(b, Some(&next)),
-        api_keys_changed: flat.is_some() || patch.has("api_keys") || patch.has("api_key"),
+        api_keys_changed,
         stored: next,
     }
 }

@@ -27,7 +27,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use vm2_review::jev::config::{
     JEV_SETTING, JevConfig, PatchOutcome, apply_jev_patch, decision_url, public_jev_config,
-    read_jev_config,
+    read_jev_config, split_key_line,
 };
 use vm2_review::jev::health::{JudgeTarget, TargetSnapshot, TargetState};
 use vm2_risk::policy as rp;
@@ -2292,27 +2292,6 @@ fn jev_endpoint_base(raw: &str) -> String {
     raw.trim().trim_end_matches('/').chars().take(300).collect()
 }
 
-/// `splitKeyLine(line)` (`jev-intercept.mjs:2894`): `https://host/... <key>` binds that host,
-/// a lone URL is keyless, and a bare token uses the configured base URL.
-fn split_jev_key_line(line: &str) -> (String, String) {
-    let text = line.trim();
-    if let Some((first, rest)) = text.split_once(char::is_whitespace) {
-        let key = rest.trim();
-        if (first.starts_with("http://") || first.starts_with("https://"))
-            && !key.is_empty()
-            && !key.contains(char::is_whitespace)
-        {
-            return (first.to_owned(), key.to_owned());
-        }
-    }
-    if (text.starts_with("http://") || text.starts_with("https://"))
-        && !text.contains(char::is_whitespace)
-    {
-        return (text.to_owned(), String::new());
-    }
-    (String::new(), text.to_owned())
-}
-
 /// `maskKey(apiKey)` (`jev-intercept.mjs:2881`): expose at most the first/last 4 characters.
 fn mask_jev_key(api_key: &str) -> String {
     let chars: Vec<char> = api_key.chars().collect();
@@ -2367,8 +2346,8 @@ fn configured_jev_endpoints(
     let _ = touch(&primary_base, &mut groups, &mut index);
     let mut number = 0usize;
     for raw_line in &cfg.api_keys {
-        let line = String::from_utf16_lossy(raw_line);
-        let (bound_base, api_key) = split_jev_key_line(&line);
+        let (bound_base, api_key) = split_key_line(raw_line);
+        let bound_base = String::from_utf16_lossy(&bound_base);
         let source_base = if bound_base.is_empty() {
             primary_base.as_str()
         } else {
@@ -2380,6 +2359,7 @@ fn configured_jev_endpoints(
         if api_key.is_empty() {
             continue;
         }
+        let api_key = String::from_utf16_lossy(&api_key);
         number += 1;
         let target = JudgeTarget {
             url: decision,
