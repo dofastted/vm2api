@@ -45,6 +45,11 @@ async fn serve(dir: std::path::PathBuf) {
         env::var("E2E_QUOTA_PREFIX").unwrap(),
     )
     .await;
+    let app = if env::var_os("E2E_EXECUTION_CAP").is_some() {
+        dispatch::dual::instrument(app, _engine)
+    } else {
+        app
+    };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     fs::write(
         dir.join("addr.tmp"),
@@ -89,7 +94,11 @@ async fn wired_app(
         .await
         .unwrap();
     wired.store.risk.refresh_all().await.unwrap();
-    bootstrap_gates(&engine);
+    if let Ok(cap) = env::var("E2E_EXECUTION_CAP") {
+        super::dataplane_and_waves::bootstrap_capacity(&engine, Some(cap.parse().unwrap()));
+    } else {
+        bootstrap_gates(&engine);
+    }
     let app = build_gateway_router(GatewayHttpState::new(
         Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
         DataplaneMode::Anthropic,
@@ -100,7 +109,18 @@ async fn wired_app(
 }
 
 async fn launch(pg: &TestPg, dir: &TempDir) -> (Child, String) {
-    let mut child = Command::new(env::current_exe().unwrap())
+    launch_with(pg, dir, None).await
+}
+async fn launch_with(pg: &TestPg, dir: &TempDir, mode: Option<&str>) -> (Child, String) {
+    let mut cmd = Command::new(env::current_exe().unwrap());
+    if let Some(mode) = mode {
+        cmd.env("E2E_EXECUTION_CAP", if mode == "split" { "1" } else { "2" })
+            .env(
+                "KIN_EXECUTION_BOARD",
+                if mode == "shared" { "redis" } else { "local" },
+            );
+    }
+    let mut child = cmd
         .args(["--exact", TEST, "--nocapture"])
         .env("E2E_QUOTA_CHILD", &dir.path)
         .env("E2E_QUOTA_PG", &pg.url)

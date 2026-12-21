@@ -44,9 +44,59 @@ ready() {
 }
 ready
 kill -0 "$replay_pid"
+unset DUAL_FAULT_DIR KIN_EXECUTION_BOARD
+if [[ ${1:-} == --dual-faults ]]; then
+  test_path=e2e_gateway::request_quota::dispatch::dual::held_streams
+  DUAL_FAULT_DIR="$out" DISPATCH_MODE=shared timeout 75s "$bin" --exact "$test_path" --ignored --nocapture >"$out/restart.log" 2>&1 &
+  test_pid=$!
+  for stage in state-down state-up pg-down pg-up; do
+    for _ in {1..400}; do
+      if [[ -e $out/$stage ]]; then break; fi
+      kill -0 "$test_pid" || { tail -15 "$out/restart.log"; exit 1; }
+      sleep .05
+    done
+    test -e "$out/$stage"
+    id=$state
+    if [[ $stage == pg-* ]]; then id=$pg; fi
+    start=$(date +%s%3N)
+    if [[ $stage == *-down ]]; then
+      docker kill "$id" >/dev/null
+    else
+      docker start "$id" >/dev/null
+      ready
+    fi
+    echo "$stage $(( $(date +%s%3N) - start )) ms"
+    touch "$out/$stage.done"
+  done
+  wait "$test_pid" || { tail -15 "$out/restart.log"; exit 1; }
+  cat "$out/restart.log"
+  exit 0
+fi
 "$bin" request_quota:: --test-threads=1 --nocapture >"$out/quota.log" 2>&1
 test_path=e2e_gateway::request_quota::dispatch
 export DISPATCH_BURST=6 DISPATCH_COUNT=84
+if [[ ${1:-} == --dual ]]; then
+  KIN_EXECUTION_BOARD=redis "$bin" request_quota:: --test-threads=1 --nocapture >"$out/shared-quota.log" 2>&1
+  for mode in uncoordinated shared; do
+    DISPATCH_MODE="$mode" timeout 60s "$bin" --exact "$test_path::dual::held_streams" --ignored --nocapture >"$out/held-$mode.log" 2>&1
+    grep -E 'before release|third headers|epoch loss' "$out/held-$mode.log"
+  done
+  for ms in 100 40; do
+    runs=()
+    idx=0
+    for mode in split shared shared split shared split split shared; do
+      idx=$((idx+1))
+      file="$out/dual$ms-$idx-$mode.out"
+      if [[ -r /proc/pressure/io ]]; then
+        printf '%s %s %s %s\n' "$file" "$(cat /proc/loadavg)" "$(head -1 /proc/pressure/io)" "$(pgrep -xc rustc || true)" >>"$out/load.log"
+      fi
+      DISPATCH_MODE="$mode" DISPATCH_INTERVAL_MS="$ms" timeout 60s "$bin" --exact "$test_path::dual::two_gateways" --ignored --nocapture >"$file" 2>&1
+      runs+=("$file")
+    done
+    node scripts/bench-20k/dispatch-report.mjs "${runs[@]}" | tee "$out/dual$ms.csv"
+  done
+  exit 0
+fi
 if [[ ${1:-} != --faults-only ]]; then
   for profile in eof100 response40 eof40; do
     export DISPATCH_INTERVAL_MS=${profile//[a-z]/} DISPATCH_RELEASE=${profile//[0-9]/}

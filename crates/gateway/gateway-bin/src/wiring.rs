@@ -2878,6 +2878,17 @@ impl WiredGatewayRuntime {
         rust_control_plane: bool,
     ) -> Result<Self, StoreError> {
         let store = Arc::new(GatewayStore::open(&cfg.to_store_config()).await?);
+        match std::env::var("KIN_EXECUTION_BOARD").as_deref() {
+            Ok("redis") => engine
+                .install_execution_board(crate::execution::connect(cfg).await?)
+                .map_err(|e| StoreError::Config(e.into()))?,
+            Ok("local") | Err(std::env::VarError::NotPresent) => {}
+            _ => {
+                return Err(StoreError::Config(
+                    "KIN_EXECUTION_BOARD must be local or redis".into(),
+                ));
+            }
+        }
         let spec_registry = Arc::new(SpecRegistry::new(cfg.project_root.clone()));
         global_spec_registry().store_loaded((*spec_registry.current()).clone());
 

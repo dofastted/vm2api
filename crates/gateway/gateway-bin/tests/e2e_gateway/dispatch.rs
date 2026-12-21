@@ -15,6 +15,8 @@ use tracing_subscriber::{Layer, layer::Context, prelude::*};
 
 #[path = "dispatch/board.rs"]
 mod board;
+#[path = "dispatch/dual.rs"]
+pub(super) mod dual;
 use board::Board;
 
 #[derive(Default)]
@@ -39,6 +41,7 @@ impl Visit for Fields {
 }
 #[derive(Default)]
 struct Timeline {
+    endpoint: String,
     marks: HashMap<&'static str, Instant>,
     eof: Option<tokio::sync::oneshot::Sender<()>>,
     decide_us: u64,
@@ -87,13 +90,14 @@ async fn upstream(pg: &TestPg, probe: Probe) -> tokio::task::JoinHandle<()> {
         .build()
         .unwrap();
     let router = Router::new().route(
-        "/v1/messages",
-        post(move |body: bytes::Bytes| {
+        "/{*endpoint}",
+        post(move |uri: axum::http::Uri, body: bytes::Bytes| {
             let now = Instant::now();
             let txt = std::str::from_utf8(&body).unwrap();
             let pos = txt.find("bench-").expect("correlation marker");
             let id = txt[pos..pos + 12].to_owned();
             probe.mark(id.clone(), "wire", now, Fields::default());
+            probe.0.lock().get_mut(&id).unwrap().endpoint = uri.path().to_owned();
             let eof = probe.clone();
             let client = http.clone();
             async move {
@@ -265,7 +269,7 @@ async fn one(
     row
 }
 
-async fn reconcile(pg: &TestPg, n: usize, engine: &SchedulerEngine) {
+async fn reconcile(pg: &TestPg, n: usize, engine: Option<&SchedulerEngine>) {
     let db = pg.pool.get().await.unwrap();
     for tick in 0..300 {
         let r = db
@@ -281,13 +285,13 @@ async fn reconcile(pg: &TestPg, n: usize, engine: &SchedulerEngine) {
             .unwrap();
         let totals: Vec<i64> = (0..7).map(|i| r.get(i)).collect();
         let x = n as i64;
-        if totals == [x, x, x, 0, x, x, x] && engine.health().active_leases == 0 {
+        if totals == [x, x, x, 0, x, x, x] && engine.is_none_or(|e| e.health().active_leases == 0) {
             return;
         }
         if tick == 299 {
             panic!(
                 "requests/used/ops/holds/usage/attempts/rows {totals:?} expected {n}, active {}",
-                engine.health().active_leases
+                engine.map_or(0, |e| e.health().active_leases)
             );
         }
         sleep(Duration::from_millis(20)).await;
@@ -308,6 +312,11 @@ async fn dispatch_bench() {
         .init();
     let pg = TestPg::open("dispatch").await.expect("test PG");
     let up = upstream(&pg, probe.clone()).await;
+    prepare(&pg).await;
+    run_bench(pg, probe, up).await;
+}
+
+async fn prepare(pg: &TestPg) {
     // The minimal single-request fixture otherwise aborts auth refresh transactions
     // on missing scheduler_pools and makes evidence writes fail under load.
     pg.pool
@@ -326,6 +335,8 @@ async fn dispatch_bench() {
          CREATE TABLE IF NOT EXISTS billing_applied_ops (
             op_id TEXT PRIMARY KEY, api_key_id TEXT NOT NULL, applied_at TEXT NOT NULL
          )").await.unwrap();
+}
+async fn run_bench(pg: TestPg, probe: Probe, up: tokio::task::JoinHandle<()>) {
     let dir = TempDir::new("dispatch");
     let (app, _wired, engine) = wired_app(&dir.path, pg.url.clone(), pg.schema.clone()).await;
     let number = |key, default| {
@@ -383,7 +394,7 @@ async fn dispatch_bench() {
             .max()
             .unwrap();
         let returned = start + Duration::from_micros(last_body);
-        reconcile(&pg, offset + n, &engine).await;
+        reconcile(&pg, offset + n, Some(&engine)).await;
         if let Some(b) = &board {
             assert!(!worker.as_ref().unwrap().is_finished());
             b.verify(offset + n, &mut rows).await.unwrap();
@@ -391,18 +402,11 @@ async fn dispatch_bench() {
         assert!(probe.0.lock().is_empty());
         if offset > 0 {
             let drain = us(Instant::now(), returned);
-            let billing:String=pg.pool.get().await.unwrap().query_one(
-                "SELECT json_build_object(
-                  'key',(SELECT row_to_json(k) FROM (SELECT id, quota_requests_used, requests, tokens_in, tokens_out, quota_used FROM api_keys WHERE id='ak_e2e_1') k),
-                  'usage',(SELECT row_to_json(a) FROM (SELECT api_key_id,count(*) total_logs,
-                    count(*) FILTER(WHERE status=200) ok_logs,sum(input_tokens) sum_tokens_in,
-                    sum(output_tokens) sum_tokens_out,sum(coalesce(actual_cost,total_cost*coalesce(rate_multiplier,1),0)) sum_cost
-                    FROM usage_logs GROUP BY api_key_id) a))::text",&[]).await.unwrap().get(0);
             println!(
                 "DISPATCH {}",
                 json!({"mode":mode,"burst":burst,"interval_ms":interval,
                 "on_eof":board.as_ref().is_some_and(|b|b.on_eof),
-                "rows":rows,"drain":drain,"billing":serde_json::from_str::<serde_json::Value>(&billing).unwrap()})
+                "rows":rows,"drain":drain,"billing":billing(&pg).await})
             );
         }
     }
@@ -415,4 +419,15 @@ async fn dispatch_bench() {
         b.cleanup().await.unwrap();
     }
     pg.cleanup().await;
+}
+
+async fn billing(pg: &TestPg) -> serde_json::Value {
+    let billing:String=pg.pool.get().await.unwrap().query_one(
+                "SELECT json_build_object(
+                  'key',(SELECT row_to_json(k) FROM (SELECT id, quota_requests_used, requests, tokens_in, tokens_out, quota_used FROM api_keys WHERE id='ak_e2e_1') k),
+                  'usage',(SELECT row_to_json(a) FROM (SELECT api_key_id,count(*) total_logs,
+                    count(*) FILTER(WHERE status=200) ok_logs,sum(input_tokens) sum_tokens_in,
+                    sum(output_tokens) sum_tokens_out,sum(coalesce(actual_cost,total_cost*coalesce(rate_multiplier,1),0)) sum_cost
+                    FROM usage_logs GROUP BY api_key_id) a))::text",&[]).await.unwrap().get(0);
+    serde_json::from_str(&billing).unwrap()
 }

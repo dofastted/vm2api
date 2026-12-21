@@ -820,7 +820,11 @@ pub(crate) async fn anthropic_dataplane_enforces_inbound_gates_quota_and_streami
 
 #[cfg(unix)]
 pub(super) fn bootstrap_gates(engine: &SchedulerEngine) {
-    engine.bootstrap(BootstrapRequest {
+    bootstrap_capacity(engine, None);
+}
+
+pub(super) fn bootstrap_capacity(engine: &SchedulerEngine, per_node: Option<u32>) {
+    let mut setup = BootstrapRequest {
         controller_epoch: CompactString::const_new("ep-gates"),
         role: Role::Leader,
         config_version: Some(1),
@@ -876,7 +880,23 @@ pub(super) fn bootstrap_gates(engine: &SchedulerEngine) {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         ..Default::default()
-    });
+    };
+    if let Some(cap) = per_node {
+        let cfg = &mut setup.config_snapshot;
+        cfg.nodes[0].capacity.max_concurrency = cap;
+        let mut second = cfg.nodes[0].clone();
+        second.node_id = "ep2".into();
+        second.node_key = "api_endpoint:ep2".into();
+        second.weight_tier = 4;
+        cfg.nodes[0].supported_models = vec!["claude-sonnet-4-6".into()];
+        let mut member = cfg.pools[0].members[0].clone();
+        member.node_id = second.node_id.clone();
+        member.node_key = second.node_key.clone();
+        member.member_order = 2;
+        cfg.nodes.push(second);
+        cfg.pools[0].members.push(member);
+    }
+    engine.bootstrap(setup);
 }
 
 #[cfg(unix)]

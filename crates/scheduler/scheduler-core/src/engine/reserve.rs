@@ -13,7 +13,67 @@ use scheduler_proto::{
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+pub(super) enum Authorization {
+    Local,
+    Busy,
+    Shared(Box<dyn crate::execution::ExecutionPermit>),
+}
+
 impl SchedulerEngine {
+    /// Install once during gateway startup, before accepting any requests.
+    pub fn install_execution_board(
+        &self,
+        board: Arc<dyn crate::execution::ExecutionBoard>,
+    ) -> Result<(), &'static str> {
+        if !self.leases.is_empty() {
+            return Err("scheduler already serving");
+        }
+        self.execution
+            .set(board)
+            .map_err(|_| "execution board already installed")
+    }
+
+    pub(super) async fn authorize_candidate(
+        &self,
+        node: &BackendNodeConfig,
+        rt: &NodeRuntimeState,
+        dry_run: bool,
+    ) -> Result<Authorization, crate::execution::ExecutionUnavailable> {
+        let Some(board) = self.execution.get().filter(|_| !dry_run) else {
+            return Ok(Authorization::Local);
+        };
+        let (local, external, effective, _) = rt.fast.load_packed();
+        let cap = node
+            .capacity
+            .max_concurrency
+            .min(u32::from(effective))
+            .saturating_sub(u32::from(external));
+        if u32::from(local) >= cap {
+            return Ok(Authorization::Busy);
+        }
+        Ok(match board.claim(&node.node_key, cap).await? {
+            Some(permit) => Authorization::Shared(permit),
+            None => Authorization::Busy,
+        })
+    }
+
+    pub(super) fn bind_execution(
+        &self,
+        auth: Authorization,
+        slot: Option<ReservedSlot>,
+    ) -> Option<ReservedSlot> {
+        if let Authorization::Shared(permit) = auth {
+            // Recheck live health and session gates after I/O. Never wait for
+            // another slot while holding this grant.
+            if let Some(s) = &slot {
+                self.execution_permits.insert(s.lease_id.clone(), permit);
+            } else {
+                permit.release();
+            }
+        }
+        slot
+    }
+
     pub(super) fn pool_last_probe_ts(&self, pool_id: &PoolId) -> Option<u64> {
         self.pool_last_probe_at_ms
             .get(pool_id)
@@ -73,7 +133,7 @@ impl SchedulerEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn try_reserve_candidate(
+    pub(super) async fn try_reserve_candidate(
         &self,
         budget: &mut SelectionProbeBudget,
         explain: &mut DecisionExplain,
@@ -87,11 +147,11 @@ impl SchedulerEngine {
         allow_lru_evict: bool,
         dry_run: bool,
         now: u64,
-    ) -> Option<ReservedSlot> {
+    ) -> Result<Option<ReservedSlot>, scheduler_proto::ScheduleError> {
         let admitted = budget.admit(&cand.node_key);
         explain.probe_budget_used = budget.used() as u32;
-        if !admitted {
-            return None;
+        if !admitted || budget.blocked.contains(&cand.node_key) {
+            return Ok(None);
         }
         let rt = cand
             .node_rt
@@ -113,7 +173,22 @@ impl SchedulerEngine {
                 prompt_mask_override: None,
                 member_order: cand.member_order,
             });
-        self.try_reserve_slot(
+        let auth = self
+            .authorize_candidate(cand.node_cfg, &rt, dry_run)
+            .await
+            .map_err(|_| {
+                // Loss of authority must never wait on an unrelated busy node.
+                budget.blocked.clear();
+                scheduler_proto::ScheduleError::PoolExhausted {
+                    retry_after_sec: Some(1),
+                    explain: Box::new(explain.clone()),
+                }
+            })?;
+        if matches!(auth, Authorization::Busy) {
+            budget.blocked.push(cand.node_key.clone());
+            return Ok(None);
+        }
+        let slot = self.try_reserve_slot(
             snap,
             pool,
             &member,
@@ -130,8 +205,13 @@ impl SchedulerEngine {
             allow_lru_evict,
             dry_run,
             Some(&mut *explain),
-            now,
-        )
+            if self.execution.get().is_some() {
+                self.now_ms()
+            } else {
+                now
+            },
+        );
+        Ok(self.bind_execution(auth, slot))
     }
 
     /// Atomic CAS fast-path + live cold gate verification + atomic daily session gate reservation.
@@ -712,6 +792,9 @@ impl SchedulerEngine {
             // Defensive: the node slot could not be rolled back without its runtime state, but
             // the account reservation is engine-global and must never be left behind.
             self.account_caps.release(key);
+        }
+        if let Some((_, permit)) = self.execution_permits.remove(&slot.lease_id) {
+            permit.release();
         }
         self.try_handoff_for_node(&slot.node_key);
     }

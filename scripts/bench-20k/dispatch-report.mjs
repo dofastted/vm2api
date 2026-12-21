@@ -20,20 +20,32 @@ function report(label, runs) {
   console.log([label, rows.length, (1e6 * rows.length / span).toFixed(1),
     ...fields.map(f => stats(rows, f)),
     stats(stream, 'wire'), stats(other, 'wire'), stats(stream, 'token'), stats(stream, 'end'), stats(other, 'end'),
-    Math.max(...rows.map(r => r.backlog ?? 0)), stats(runs, 'drain'),
+    runs[0].pids ? '' : Math.max(...rows.map(r => r.backlog ?? 0)), stats(runs, 'drain'),
+    stats(stream, 'handoff'), stats(other, 'handoff'),
+    stats(rows.map(r => ({ work: r.sched - r.queue })), 'work'),
+    ...['holds', 0, 1, 2].map(key => runs[0].pids
+      ? Math.max(...runs.map(r => key === 'holds' ? r.holds : r.missing[key])) : ''),
   ].join(','))
 }
 const fields = ['handoff', 'wire', 'pg', 'sched', 'decide', 'queue', 'receipt', 'wait', 'match', 'release', 'projection', 'offer_delay', 'offered_wire', 'upstream_eof']
-console.log(['run', 'n', 'dispatch_rps', ...fields, 'wire_sse', 'wire_json', 'text_sse', 'end_sse', 'end_json', 'peak_events', 'drain'].join(','))
+console.log(['run', 'n', 'dispatch_rps', ...fields, 'wire_sse', 'wire_json', 'text_sse', 'end_sse', 'end_json', 'peak_events', 'drain',
+  'handoff_sse', 'handoff_json', 'sched_minus_queue', 'tail_holds', 'tail_bills_missing', 'tail_usage_missing', 'tail_attempts_missing'].join(','))
 for (const path of process.argv.slice(2)) {
   const text = fs.readFileSync(path, 'utf8')
   assert.match(text, /test result: ok\. 1 passed/)
   const line = text.split('\n').find(l => l.startsWith('DISPATCH '))
   const run = JSON.parse(line.slice('DISPATCH '.length))
+  if (run.pids) {
+    assert.equal(new Set(run.pids).size, 2)
+    assert.equal(new Set(run.rows.map(r => r.id)).size, 84)
+    assert.equal(run.rows.length, 84)
+    assert.equal(run.rows.filter(r => r.stream).length, 67)
+    assert.equal(Number(run.billing.key.requests), 114)
+  }
   const check = reconcileApiKeyBilling([run.billing.key], [run.billing.usage])
   assert.ok(check.passed && check.totalKeysChecked === 1, JSON.stringify(check.diffs))
   report(path, [run])
-  const group = run.mode
+  const group = run.pids ? [run.balanced ? '1x1' : '3x1', run.interval_ms, run.mode].join('-') : run.mode
   if (!groups.has(group)) groups.set(group, [])
   groups.get(group).push(run)
 }

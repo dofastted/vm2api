@@ -38,6 +38,7 @@ hyper.workspace = true
 hyper-util.workspace = true
 libc.workspace = true
 parking_lot.workspace = true
+redis.workspace = true
 regex.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
@@ -81,5 +82,4 @@ webpki-roots.workspace = true
 zstd.workspace = true
 
 [dev-dependencies]
-redis.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

@@ -903,6 +903,11 @@ impl SchedulerEngine {
         {
             self.clear_held_seat_if_last_turn(&lease.node_key, &lease.session_key, lease.node_type);
         }
+        if expired_at.is_some() {
+            // Losing a heartbeat does not prove that upstream stopped executing.
+            // Drop without explicit release to quarantine the remote owner.
+            self.execution_permits.remove(&lease.lease_id);
+        }
         self.decrement_node_slot(&lease, failed_probe_ts);
         self.try_handoff_for_node(&lease.node_key);
 
@@ -1097,5 +1102,9 @@ impl SchedulerEngine {
         // The last turn (including a child) can make a previously online root
         // evictable for the first time since a capacity reduction.
         self.trim_idle_capacity(&lease.node_key, self.now_ms());
+        // Publish availability only after rolling back live local accounting.
+        if let Some((_, permit)) = self.execution_permits.remove(&lease.lease_id) {
+            permit.release();
+        }
     }
 }

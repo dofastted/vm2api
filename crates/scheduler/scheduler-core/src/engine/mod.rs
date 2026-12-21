@@ -86,6 +86,7 @@ struct WaitablePoolPlan {
 #[derive(Default)]
 struct SelectionProbeBudget {
     probed: SmallVec<[NodeKey; 8]>,
+    blocked: SmallVec<[NodeKey; 8]>,
     exhausted: bool,
 }
 
@@ -258,6 +259,8 @@ pub struct SchedulerEngine {
     reset_watermarks: DashMap<CompactString, StickyResetWatermarkDto>,
     swrr_states: DashMap<TierBucketKey, Mutex<SwrrRound>>,
     leases: DashMap<LeaseId, ActiveLease>,
+    execution: std::sync::OnceLock<Arc<dyn crate::execution::ExecutionBoard>>,
+    execution_permits: DashMap<LeaseId, Box<dyn crate::execution::ExecutionPermit>>,
     idempotency: DashMap<(RequestId, u32), CachedLeaseReply>,
     poison_tracker: DashMap<RequestId, PoisonWindow>,
     provider_last_healthy: DashMap<Provider, AtomicU64>,
@@ -317,6 +320,8 @@ impl SchedulerEngine {
             reset_watermarks: DashMap::new(),
             swrr_states: DashMap::new(),
             leases: DashMap::new(),
+            execution: Default::default(),
+            execution_permits: DashMap::new(),
             idempotency: DashMap::new(),
             poison_tracker: DashMap::new(),
             provider_last_healthy: DashMap::new(),
