@@ -5,8 +5,10 @@
 //! `activePause`, `resumeJevKeys`, `rearmJevKeys`): a target is `url + "\0" + api_key`
 //! (`jevKeyId`); an authoritative-lane 401 pauses a key-bearing target until it is resumed (panel
 //! resume, a passing probe, or a save that touches `api_keys`/`api_key`); 429/529 put it in a
-//! cooldown of 30s / 60s / 120s / 300s by strike count, after which it is tried again. A success
-//! clears the pause. Pauses survive config changes. Network/host errors never pause a key.
+//! cooldown of 30s / 60s / 120s / 300s by strike count, after which it is tried again. A review
+//! success clears a cooldown. A response that arrives late (it was in flight when the 401 came)
+//! never lifts or shortens a 401 pause. Pauses survive config changes. Network/host errors never
+//! pause a key.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -150,6 +152,11 @@ struct Pause {
 }
 
 impl Pause {
+    /// A 401 pause: only a resume, a valid probe or a key change lifts it.
+    fn until_resumed(&self) -> bool {
+        self.until_ms.is_none()
+    }
+
     fn active(&self, now_ms: i64) -> bool {
         self.until_ms.is_none_or(|until| now_ms < until)
     }
@@ -292,12 +299,16 @@ impl JudgeHealth {
     }
 
     /// `pauseJevKey(id, status, now)`: a 401 pauses a key-bearing `target` until resumed; a
-    /// 429/529 starts the next cooldown of [`PAUSE_BACKOFF_MS`]. Other statuses are ignored.
+    /// 429/529 starts the next cooldown of [`PAUSE_BACKOFF_MS`], unless the key is already paused
+    /// by a 401. Other statuses are ignored.
     pub fn mark_retired(&self, target: &JudgeTarget, status: u16, at_ms: i64) {
         if target.api_key.is_empty() || !ErrorClass::Http(status).retires() {
             return;
         }
         let mut pauses = self.pauses.lock();
+        if status != 401 && pauses.get(&target.id()).is_some_and(Pause::until_resumed) {
+            return;
+        }
         let strikes = pauses.get(&target.id()).map_or(0, |p| p.strikes) + 1;
         let until_ms = (status != 401).then(|| {
             let i = (strikes as usize - 1).min(PAUSE_BACKOFF_MS.len() - 1);
@@ -336,7 +347,7 @@ impl JudgeHealth {
             .filter(|p| p.active(now_ms))
     }
 
-    /// Clear the pause on a single target (a successful attempt or probe).
+    /// Clear any pause on a single target, a 401 included (a probe that got valid scores).
     pub fn clear_retired(&self, target: &JudgeTarget) -> bool {
         self.pauses.lock().remove(&target.id()).is_some()
     }
@@ -378,8 +389,14 @@ impl JudgeHealth {
         self.record_success_at(target, latency, now_ms());
     }
 
+    /// A review success ends a 429/529 cooldown; a 401 pause stays until it is resumed.
     pub fn record_success_at(&self, target: &JudgeTarget, latency: Duration, at_ms: i64) {
-        self.clear_retired(target);
+        {
+            let mut pauses = self.pauses.lock();
+            if pauses.get(&target.id()).is_some_and(|p| !p.until_resumed()) {
+                pauses.remove(&target.id());
+            }
+        }
         let Some(e) = self.entry(target) else { return };
         let mut st = e.state.lock();
         st.ring.push(Attempt {

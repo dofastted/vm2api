@@ -1,5 +1,6 @@
 //! vm2api#4791: a 429 cools a judge key down for a while (Node 2.0.205 `pauseJevKey`), it does not
-//! retire it for the life of the process; a 401 pause ends on a panel resume.
+//! retire it for the life of the process; a 401 pause ends on a panel resume, not on a response
+//! that was already in flight.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
@@ -10,7 +11,7 @@ use vm2_review::jev::alert::FailureWatch;
 use vm2_review::jev::builtins::JevBuiltins;
 use vm2_review::jev::client::{ClientOptions, JevClient, MsClock};
 use vm2_review::jev::config::JevConfig;
-use vm2_review::jev::health::JudgeTarget;
+use vm2_review::jev::health::{ErrorClass, JudgeTarget};
 use vm2_review::jev::http::{JudgeFuture, JudgeReply, JudgeRequest, JudgeTransport};
 use vm2_review::jev::usage::NoUsageSink;
 
@@ -105,6 +106,20 @@ async fn a_401_pause_holds_until_the_panel_resumes_the_key() {
     client.classify_raw(&w("hello one"), Some(&cfg), None).await;
     assert_eq!(judge.calls.load(Ordering::SeqCst), 1);
 
+    // Reviews that were in flight when the 401 came answer afterwards: a 200 and a 429 must not
+    // lift the pause or turn it into a timed cooldown.
+    let target = JudgeTarget {
+        url: "https://judge.example/v1/systemone".into(),
+        api_key: KEY.into(),
+    };
+    let now = clock.now_ms();
+    let latency = std::time::Duration::from_millis(5);
+    client.health().record_success_at(&target, latency, now);
+    let late_429 = ErrorClass::Http(429);
+    client
+        .health()
+        .record_failure_at(&target, late_429, latency, false, now);
+
     clock.0.fetch_add(3_600_000, Ordering::SeqCst);
     let paused = client.classify_raw(&w("hello two"), Some(&cfg), None).await;
     assert_eq!(paused.detail(), Some(w("密钥失效").as_slice()));
@@ -122,4 +137,46 @@ async fn a_401_pause_holds_until_the_panel_resumes_the_key() {
         .await;
     assert_eq!(judge.calls.load(Ordering::SeqCst), 2);
     assert_eq!(reviewed.reason(), Some(w("safe").as_slice()));
+}
+
+#[test]
+fn the_settings_page_replaces_a_key_through_endpoints() {
+    use vm2_review::jev::config::{PatchOutcome, apply_jev_patch, read_jev_config};
+    let builtins = JevBuiltins::fallback_graceful();
+    let raw = json::parse(&format!(
+        r#"{{"base_url":"https://judge.example","api_keys":["{KEY}"]}}"#
+    ))
+    .unwrap();
+    let saved = read_jev_config(&builtins, Some(&raw));
+    let keys_after = |body: &str| {
+        let PatchOutcome::Applied {
+            stored,
+            api_keys_changed,
+            ..
+        } = apply_jev_patch(&builtins, Some(&saved), &json::parse(body).unwrap())
+        else {
+            panic!("expected {body} to apply")
+        };
+        (
+            json::stringify(stored.get("api_keys").unwrap()),
+            api_keys_changed,
+        )
+    };
+
+    // `model-settings.tsx` sends one row per address; "clear saved" replaces its keys (and the
+    // save re-arms the configured targets).
+    let (keys, changed) = keys_after(
+        r#"{"base_url":"https://judge.example","endpoints":[{"base_url":"https://judge.example","from_base_url":"https://judge.example","api_keys":["sk-judge-test-2"],"append":false},{"base_url":"https://judge-2.example","api_keys":["sk-judge-test-3"],"append":true}]}"#,
+    );
+    assert!(changed);
+    assert_eq!(
+        keys,
+        w(r#"["sk-judge-test-2","https://judge-2.example/v1/systemone sk-judge-test-3"]"#)
+    );
+
+    // A typed key is added to the saved one unless "clear saved" is ticked.
+    let (keys, _) = keys_after(
+        r#"{"endpoints":[{"base_url":"https://judge.example","from_base_url":"https://judge.example","api_keys":["sk-judge-test-4"],"append":true}]}"#,
+    );
+    assert_eq!(keys, w(&format!(r#"["{KEY}","sk-judge-test-4"]"#)));
 }

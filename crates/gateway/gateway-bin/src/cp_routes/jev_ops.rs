@@ -422,13 +422,7 @@ async fn jev_probe(Extension(cp): Extension<Arc<CpRoutesState>>, body: Body) -> 
                     if !resp.status().is_success() && st != 404 {
                         row["http_status"] = json!(st);
                         row["message"] = json!(status_message(st));
-                        if matches!(st, 401 | 429 | 529) {
-                            cp.jev_client.health().mark_retired(
-                                &target,
-                                st,
-                                CpRoutesState::now_ms(),
-                            );
-                        }
+                        // Only the decision endpoint's own answer pauses the key for reviews.
                         note_probe_event(
                             &cp,
                             cfg.provider,
@@ -603,7 +597,9 @@ async fn jev_probe(Extension(cp): Extension<Arc<CpRoutesState>>, body: Body) -> 
         }
         let unsafe_verdict = eval_sample(unsafe_body.as_ref());
         let available = safe_verdict.is_some() && unsafe_verdict.is_some();
-        cp.jev_client.health().clear_retired(&target);
+        if available {
+            cp.jev_client.health().clear_retired(&target);
+        }
         row["available"] = json!(available);
         row["http_status"] = json!(200);
         row["safe_score"] = safe_verdict.map(|(s, _)| json!(s)).unwrap_or(Value::Null);
@@ -1080,12 +1076,12 @@ mod tests {
         .build();
         let app = vm2_panel::app::panel_app(state);
 
-        let get_jev_usage = |app: &axum::Router| {
+        let get_panel = |app: &axum::Router, uri: &'static str| {
             let app = app.clone();
             async move {
                 let req = Request::builder()
                     .method(HttpMethod::GET)
-                    .uri("/api/panel/jev-usage?limit=50")
+                    .uri(uri)
                     .header("authorization", "Bearer sk-test-admin")
                     .body(Body::empty())
                     .unwrap();
@@ -1096,6 +1092,7 @@ mod tests {
                 (status, json)
             }
         };
+        let get_jev_usage = |app: &axum::Router| get_panel(app, "/api/panel/jev-usage?limit=50");
 
         // 1) Empty config: `data.keys` must exist and be `[]` (otherwise JevUsagePanel crashes with 500).
         let (st_empty, body_empty) = get_jev_usage(&app).await;
@@ -1183,6 +1180,7 @@ mod tests {
         store.jev_usage().record(&ev_402).await.expect("record 402");
 
         let (st_cfg, body_cfg) = get_jev_usage(&app).await;
+        let (_, settings) = get_panel(&app, "/api/panel/jev-intercept").await;
 
         // Clean up test schema before assertions so failed runs don't leak schemas.
         let _ = admin
@@ -1236,5 +1234,13 @@ mod tests {
         assert_eq!(keys[2]["requests"], 0);
         assert_eq!(keys[2]["last_request_at"], Value::Null);
         assert_eq!(keys[2]["last_http_status"], Value::Null);
+
+        // The settings page reads the same keys per address from `GET /api/panel/jev-intercept`.
+        let endpoints = &settings["data"]["endpoints"];
+        assert_eq!(endpoints[0]["base_url"], "https://api.typesafe.ai");
+        assert_eq!(endpoints[0]["keys"][1]["status"], "insufficient_balance");
+        assert_eq!(endpoints[1]["base_url"], "https://judge-2.example");
+        assert_eq!(endpoints[1]["keys"][0]["key_fingerprint"], fp_429);
+        assert_eq!(endpoints[1]["keys"][0]["status"], "cooling");
     }
 }
