@@ -3544,3 +3544,86 @@ fn crag_4806_linux_client_cwd_mapping_follows_resolved_slot_os_only() {
         assert!(!none.caller_cwd_virtualized, "{os}");
     }
 }
+
+/// #4806 memory restore after CRAG stops deriving `# Memory` from its slot work root: without a
+/// forwarded cwd (request without `pwd`, or a slot whose `caller_cwd` is not accepted), CRAG
+/// writes `<default_crag_home>/.claude/projects/-workspace/memory`. The client's memory dir must
+/// still come back; a client dir equal to that path records no alias.
+#[test]
+fn crag_4806_memory_dir_without_forwarded_cwd_restores_from_workspace_slug() {
+    let make_req = |memory_dir: Option<&str>| {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-5-5",
+            true,
+        ));
+        if let Some(memory_dir) = memory_dir {
+            req.directives.push(SystemDirective::custom_leading(format!(
+                "# Memory\n\nYou have a persistent file-based memory at `{memory_dir}`. Write to it directly."
+            )));
+        }
+        req.items
+            .push(FlatItem::user_text(0, "remember this".to_owned()));
+        req.after_parse();
+        AttemptDraft::from_shared(Arc::new(req))
+    };
+    let client_mem = "/home/localuser/.claude/projects/-home-localuser-demo-project/memory";
+    for (os, work_root, crag_mem) in [
+        (
+            "linux",
+            "/home/slotuser/work",
+            "/home/claude/.claude/projects/-workspace/memory",
+        ),
+        (
+            "darwin",
+            concat!("/", "Users", "/slotuser/work"),
+            concat!("/", "Users", "/claude/.claude/projects/-workspace/memory"),
+        ),
+    ] {
+        for memory_align in [false, true] {
+            let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-4806-mem");
+            ctx.slot_os_family = Some(CompactString::const_new(os));
+            ctx.effective_work_root = Some(work_root.to_owned());
+            ctx.slot_guest_home = Some("/home/slotuser".to_owned());
+            ctx.crag_memory_aligns_to_caller_cwd = memory_align;
+            let mut draft = make_req(Some(&format!("{client_mem}/")));
+            AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
+            assert_eq!(draft.outbound_caller_cwd, None, "{os}/{memory_align}");
+            assert_eq!(
+                draft
+                    .id_map
+                    .restore_virtual_paths_in_text(&format!("Saved {crag_mem}/MEMORY.md")),
+                format!("Saved {client_mem}/MEMORY.md"),
+                "{os}/{memory_align}"
+            );
+            assert_eq!(
+                draft.id_map.restore_virtual_paths_in_json(&format!(
+                    r#"{{"file_path":"{crag_mem}/user.md"}}"#
+                )),
+                format!(r#"{{"file_path":"{client_mem}/user.md"}}"#),
+                "{os}/{memory_align}"
+            );
+        }
+    }
+
+    // Negative controls: a client memory dir equal to CRAG's records no alias, and a request
+    // without a memory dir records none.
+    let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-4806-mem");
+    ctx.slot_os_family = Some(CompactString::const_new("linux"));
+    ctx.effective_work_root = Some("/home/slotuser/work".to_owned());
+    let same_mem = "/home/claude/.claude/projects/-workspace/memory";
+    let mut same = make_req(Some(&format!("{same_mem}/")));
+    AnthropicPreSanitizer.sanitize(&mut same, &ctx).unwrap();
+    assert_eq!(
+        same.id_map
+            .restore_virtual_paths_in_text(&format!("{same_mem}/MEMORY.md")),
+        format!("{same_mem}/MEMORY.md")
+    );
+    let mut none = make_req(None);
+    AnthropicPreSanitizer.sanitize(&mut none, &ctx).unwrap();
+    assert_eq!(
+        none.id_map
+            .restore_virtual_paths_in_text(&format!("{same_mem}/MEMORY.md")),
+        format!("{same_mem}/MEMORY.md")
+    );
+}
