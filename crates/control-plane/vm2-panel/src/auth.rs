@@ -49,6 +49,8 @@ pub struct AuthContext {
     pub buyer_owner: Option<String>,
     /// The panel token that authenticated this request (empty for keys).
     pub token: String,
+    /// `req.panelKeyScope`: fixed API key ids visible to a `pool_viewer` session.
+    pub key_scope: Option<Vec<String>>,
 }
 
 impl AuthContext {
@@ -61,6 +63,7 @@ impl AuthContext {
             vm_create_quota: None,
             buyer_owner: None,
             token: String::new(),
+            key_scope: None,
         }
     }
 
@@ -285,6 +288,16 @@ pub fn integration_rejected(body: &Value) -> Response {
     unauthorized_json(body)
 }
 
+/// The Pool-Share API's own 401 (`missing` / `expired` / `revoked` / `invalid` `X-Pool-Share` token).
+pub(crate) fn pool_share_unauthorized(body: &Value) -> Response {
+    let mut res = unauthorized_json(body);
+    res.headers_mut().insert(
+        http::header::CACHE_CONTROL,
+        http::HeaderValue::from_static("no-store"),
+    );
+    res
+}
+
 /// 401 `missing_api_key`.
 pub fn missing_credentials() -> Response {
     unauthorized(
@@ -433,6 +446,16 @@ pub async fn authenticate(
                 }
                 return AuthOutcome::Rejected(invalid_credentials());
             };
+            // Read-only viewer roles (`gemini_viewer` / `pool_viewer`) may only read `/api/panel/*`:
+            // no `/admin/*` or protocol `/v1/*` calls.
+            if crate::security::is_read_only_panel_role(&subject.role)
+                && !req.path.starts_with("/api/panel/")
+            {
+                return AuthOutcome::Rejected(crate::response::json(
+                    StatusCode::FORBIDDEN,
+                    &crate::response::make_error_body("permission_error", "forbidden", "Forbidden"),
+                ));
+            }
             let buyer_owner = if buyer_mode {
                 session_buyer_owner(
                     &session.user,
@@ -451,6 +474,7 @@ pub async fn authenticate(
                 vm_create_quota: Some(subject.vm_create_quota),
                 buyer_owner,
                 token,
+                key_scope: None,
             });
         }
         Ok(None) => {}
@@ -500,6 +524,7 @@ pub async fn authenticate(
             vm_create_quota: None,
             buyer_owner: None,
             token: String::new(),
+            key_scope: None,
         }),
     }
 }

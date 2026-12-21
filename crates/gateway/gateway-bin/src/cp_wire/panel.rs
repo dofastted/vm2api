@@ -1368,6 +1368,7 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
             facts: Arc::new(ClusterFacts {
                 images: i.slots.images.clone(),
                 allow_tcg: i.slots.allow_tcg,
+                host_memory: Some(i.host_memory.clone()),
             }),
             migrations: crate::cp_wire::p6::migrations(
                 &i.slots,
@@ -1605,9 +1606,42 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
     .visible_slots(Arc::new(OwnedSlots {
         vm_store: i.slots.vm_store.clone(),
     }))
+    .gemini_panel_envs(Arc::new(GeminiPanelLoader(i.gemini_panel.clone())))
+    .afo_meta_on_change({
+        let gw_store = i.gateway_store.clone();
+        Arc::new(move || {
+            let s = gw_store.clone();
+            Box::pin(async move {
+                s.runtime_view
+                    .refresh_afo_runtime_from_db()
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| {
+                        tracing::error!(error = %e, "synchronous afo runtime refresh after key meta write failed");
+                        format!("afo_runtime_refresh_failed: {e}")
+                    })
+            })
+        })
+    })
+    .slot_lifecycle(crate::cp_wire::slot_lifecycle::build_slot_lifecycle_bundle(
+        i.slots.clone(),
+        i.host.clone(),
+        i.p6r.clone(),
+        i.store.clone(),
+        i.engine.clone(),
+        i.role.clone(),
+        i.data_dir.clone(),
+        crate::cp_wire::slot_lifecycle::InventorySources::from_env(
+            i.env,
+            &i.project_root,
+            &i.data_dir,
+            Some(i.gemini_host.clone()),
+        ),
+    ))
     .build();
     let _ = scope_slots.state.set(state.clone());
     let _ = i.panel_state_slot.set(state.clone());
+    vm2_panel::pool_share::wire_pool_share_cache_listener(&state);
 
     // Keep Gemini + outer `cp_routes/*` overrides intact (PR #4293 / #4294 / #4288 / Integration v1).
     let mut extra_routes = gemini_axum_routes::handlers();
@@ -1625,6 +1659,35 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
         router,
         backup,
         shop,
+    }
+}
+
+struct GeminiPanelLoader(Arc<vm2_gemini_admin::panel::GeminiPanel>);
+
+#[async_trait::async_trait]
+impl vm2_panel::state::GeminiPanelEnvsLoader for GeminiPanelLoader {
+    async fn load_environments(&self) -> Vec<serde_json::Value> {
+        let mut req = vm2_gemini_admin::request::PanelRequest::new("GET", "/api/panel/gemini");
+        req.identity = vm2_gemini_admin::request::PanelIdentity {
+            role: "admin".to_owned(),
+            user: Some("master".to_owned()),
+            user_id: None,
+        };
+        req.api_key_master = true;
+        let Some(ans) = self.0.handle(&req).await else {
+            return Vec::new();
+        };
+        if ans.status >= 400 {
+            return Vec::new();
+        }
+        let Some(body) = ans.body else {
+            return Vec::new();
+        };
+        body.pointer("/data/environments")
+            .or_else(|| body.get("environments"))
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default()
     }
 }
 

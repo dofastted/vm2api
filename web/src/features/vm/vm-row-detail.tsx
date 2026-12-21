@@ -676,7 +676,9 @@ function GeminiQuickLookSummary({
   const actions = useOptionalVmActions()
   const perms = useVmPerms(actions?.perms)
   const showReauth =
-    typeof actions?.openReauth === 'function' &&
+    actions &&
+    !isReadOnlyActions(actions) &&
+    typeof actions.openReauth === 'function' &&
     perms.credential &&
     env.auth_method !== 'api_key' &&
     env.auth_state !== 'disabled' &&

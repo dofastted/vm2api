@@ -360,6 +360,17 @@ fn to_params(r: &ApiKeyRecord) -> Vec<Param> {
     WRITE_COLUMNS.iter().map(|c| column_param(r, c)).collect()
 }
 
+/// INSERT statement + params for `rec`; image-only keys also write their strict default pool
+/// because the image policy CHECK must hold on the INSERT itself.
+fn insert_statement(rec: &ApiKeyRecord) -> (String, Vec<Param>) {
+    let mut columns = WRITE_COLUMNS.to_vec();
+    if rec.key_mode == "image_only" {
+        columns.extend(["pool_binding_mode", "default_pool_id"]);
+    }
+    let params = columns.iter().map(|col| column_param(rec, col)).collect();
+    (insert_sql(&columns), params)
+}
+
 fn insert_sql(columns: &[&str]) -> String {
     let ph: Vec<String> = (1..=columns.len()).map(|i| format!("${i}")).collect();
     format!(
@@ -809,6 +820,184 @@ impl ApiKeysRepo {
         row.as_ref().map(ApiKeyRecord::from_row).transpose()
     }
 
+    /// Canonical Level-1 pool advisory lock acquisition (`P1-G`): acquires `vm2api:vm_pool_ref`
+    /// advisory locks in sorted deduplicated order BEFORE any `api_keys` row lock so concurrent
+    /// PATCH / CREATE / pool-delete writers can never deadlock via lock inversion.
+    pub async fn acquire_pool_ref_advisory_locks_in_tx(
+        &self,
+        tx: &tokio_postgres::Transaction<'_>,
+        pool_refs: &[String],
+    ) -> Result<()> {
+        let mut sorted: Vec<&str> = pool_refs
+            .iter()
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+            .collect();
+        sorted.sort_unstable();
+        sorted.dedup();
+        for pool_ref in sorted {
+            tx.execute(
+                "SELECT pg_advisory_xact_lock(hashtext('vm2api:vm_pool_ref'), hashtext($1))",
+                &[&pool_ref],
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Return the pool reference ID guarded by `vm2api:vm_pool_ref` advisory lock for `rec`, if any.
+    pub fn advisory_pool_ref_for(rec: &ApiKeyRecord) -> Option<String> {
+        advisory_pool_ref(rec)
+    }
+
+    /// Lock and read an active `api_keys` row `FOR UPDATE` inside a caller-managed PG transaction
+    /// (`P1-F`). Callers that may touch a pool reference MUST acquire Level-1 pool advisory locks
+    /// via [`Self::acquire_pool_ref_advisory_locks_in_tx`] BEFORE calling this!
+    pub async fn lock_by_id_in_tx(
+        &self,
+        tx: &tokio_postgres::Transaction<'_>,
+        id: &str,
+    ) -> Result<Option<ApiKeyRecord>> {
+        let row = tx
+            .query_opt(
+                "SELECT * FROM api_keys WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+                &[&id],
+            )
+            .await?;
+        row.as_ref().map(ApiKeyRecord::from_row).transpose()
+    }
+
+    /// Targeted quota-only reset (`P1-G`): zeroes `quota_requests_used` and `quota_used`, restores
+    /// `status = 'active'` when `status = 'quota_exhausted'`, and updates `updated_at` WITHOUT
+    /// rewriting unrelated metadata columns or taking a `vm2api:vm_pool_ref` advisory lock.
+    pub async fn reset_quota_columns(
+        &self,
+        id: &str,
+        updated_at: &str,
+    ) -> Result<Option<ApiKeyRecord>> {
+        let mut c = self.store.db().write().await?;
+        let tx = c.transaction().await?;
+        self.lock_and_check_image_idle(&tx, id).await?;
+        let row = tx
+            .query_opt(
+                "UPDATE api_keys \
+                 SET quota_requests_used = 0, \
+                     quota_used = 0, \
+                     status = CASE WHEN status = 'quota_exhausted' THEN 'active' ELSE status END, \
+                     updated_at = $2 \
+                 WHERE id = $1 AND deleted_at IS NULL \
+                 RETURNING *",
+                &[&id, &updated_at],
+            )
+            .await?;
+        tx.commit().await?;
+        drop(c);
+        self.structural_change();
+        row.as_ref().map(ApiKeyRecord::from_row).transpose()
+    }
+
+    async fn write_in_tx(
+        &self,
+        tx: &tokio_postgres::Transaction<'_>,
+        rec: &ApiKeyRecord,
+        sql: &str,
+        params: Vec<Param>,
+        update: bool,
+        pool_already_locked: bool,
+    ) -> Result<Option<ApiKeyRecord>> {
+        if rec.key_mode == "image_only" {
+            return Err(StoreError::rejected(
+                "image_key_binding_conflict",
+                "生图密钥须通过专用编辑事务写入",
+            ));
+        }
+        let refs: Vec<&(dyn ToSql + Sync)> = params
+            .iter()
+            .map(|p| p.as_ref() as &(dyn ToSql + Sync))
+            .collect();
+        if let Some(pool_ref) = advisory_pool_ref(rec) {
+            if !pool_already_locked {
+                tx.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext('vm2api:vm_pool_ref'), hashtext($1))",
+                    &[&pool_ref],
+                )
+                .await?;
+            }
+            let ok: bool = if update {
+                tx.query_one(
+                    "SELECT (EXISTS (SELECT 1 FROM vm_pools WHERE id = $1) OR EXISTS (SELECT 1 FROM scheduler_pools WHERE id = $1) \
+                     OR EXISTS (SELECT 1 FROM api_keys WHERE id = $2 AND vm_pool_id = $1 AND deleted_at IS NULL)) AS ok",
+                    &[&pool_ref, &rec.id],
+                )
+                .await?
+                .get(0)
+            } else {
+                tx.query_one(
+                    "SELECT (EXISTS (SELECT 1 FROM vm_pools WHERE id = $1) OR EXISTS (SELECT 1 FROM scheduler_pools WHERE id = $1)) AS ok",
+                    &[&pool_ref],
+                )
+                .await?
+                .get(0)
+            };
+            if !ok {
+                return Err(StoreError::Rejected {
+                    code: "vm_pool_unknown",
+                    message: "账号池不存在".to_string(),
+                });
+            }
+        }
+        let row = tx.query_opt(sql, &refs).await?;
+        row.as_ref().map(ApiKeyRecord::from_row).transpose()
+    }
+
+    /// Insert an API key row inside a caller-managed PG transaction (caller must call
+    /// [`Self::mark_structural_change`] after `tx.commit()`).
+    pub async fn insert_in_tx(
+        &self,
+        tx: &tokio_postgres::Transaction<'_>,
+        rec: &ApiKeyRecord,
+    ) -> Result<Option<ApiKeyRecord>> {
+        let (sql, params) = insert_statement(rec);
+        self.write_in_tx(tx, rec, &sql, params, false, false).await
+    }
+
+    /// Update non-usage metadata columns inside a caller-managed PG transaction (caller must call
+    /// [`Self::mark_structural_change`] after `tx.commit()`).
+    ///
+    /// Pass `pool_already_locked = true` when the caller has already acquired the Level-1
+    /// `vm2api:vm_pool_ref` advisory lock BEFORE locking the `api_keys` row (`P1-G`).
+    pub async fn update_metadata_in_tx(
+        &self,
+        tx: &tokio_postgres::Transaction<'_>,
+        rec: &ApiKeyRecord,
+        reset_quota: bool,
+        pool_already_locked: bool,
+    ) -> Result<Option<ApiKeyRecord>> {
+        let mut params: Vec<Param> = METADATA_UPDATE_COLUMNS
+            .iter()
+            .map(|c| column_param(rec, c))
+            .collect();
+        if reset_quota {
+            params.push(Box::new(0_i64));
+            params.push(Box::new(0.0_f64));
+        }
+        params.push(Box::new(rec.id.clone()));
+        self.write_in_tx(
+            tx,
+            rec,
+            &metadata_update_sql(reset_quota),
+            params,
+            true,
+            pool_already_locked,
+        )
+        .await
+    }
+
+    /// Publish structural cache invalidation after a caller-managed transaction commits.
+    pub fn mark_structural_change(&self) {
+        self.structural_change();
+    }
+
     /// Compare the editor snapshot under the same locks used for the policy and binding write.
     pub async fn write_image_policy(
         &self,
@@ -834,6 +1023,8 @@ impl ApiKeysRepo {
         }
         let mut c = self.store.db().write().await?;
         let tx = c.transaction().await?;
+        self.acquire_pool_ref_advisory_locks_in_tx(&tx, pools)
+            .await?;
         let create = matches!(
             write,
             ImageWrite::Create | ImageWrite::Panel { expected: None, .. }
@@ -877,14 +1068,12 @@ impl ApiKeysRepo {
         validate(rec, &locked)?;
         let now = self.store.now_iso();
         let row = if create {
-            let mut columns = WRITE_COLUMNS.to_vec();
-            columns.extend(["pool_binding_mode", "default_pool_id"]);
-            let params: Vec<_> = columns.iter().map(|col| column_param(rec, col)).collect();
+            let (sql, params) = insert_statement(rec);
             let refs: Vec<_> = params
                 .iter()
                 .map(|p| p.as_ref() as &(dyn ToSql + Sync))
                 .collect();
-            tx.query_one(&insert_sql(&columns), &refs).await?
+            tx.query_one(&sql, &refs).await?
         } else if matches!(write, ImageWrite::Panel { .. }) {
             tx.query_one(
                 "UPDATE api_keys SET name=$2, status=$3, max_concurrency=$4, rpm=$5,
@@ -941,10 +1130,8 @@ impl ApiKeysRepo {
                 "生图密钥须与账号池绑定一起写入",
             ));
         }
-        let columns = WRITE_COLUMNS;
-        let params = columns.iter().map(|col| column_param(rec, col)).collect();
-        self.write_with_pool_check(rec, &insert_sql(columns), params, false)
-            .await
+        let (sql, params) = insert_statement(rec);
+        self.write_with_pool_check(rec, &sql, params, false).await
     }
 
     /// `updateAsync`: full-row update (id immutable).
@@ -1086,10 +1273,12 @@ impl ApiKeysRepo {
         Ok(())
     }
 
-    /// Hard delete.
-    pub async fn remove(&self, id: &str) -> Result<bool> {
-        let mut c = self.store.db().write().await?;
-        let tx = c.transaction().await?;
+    /// Hold the image key lock through reset or deletion, including AFO's archive transaction.
+    pub async fn lock_and_check_image_idle(
+        &self,
+        tx: &deadpool_postgres::Transaction<'_>,
+        id: &str,
+    ) -> Result<()> {
         if tx
             .query_opt(
                 "SELECT 1 FROM api_keys WHERE id=$1 AND key_mode='image_only' FOR UPDATE",
@@ -1098,8 +1287,16 @@ impl ApiKeysRepo {
             .await?
             .is_some()
         {
-            Self::check_image_idle(&tx, id).await?;
+            Self::check_image_idle(tx, id).await?;
         }
+        Ok(())
+    }
+
+    /// Hard delete.
+    pub async fn remove(&self, id: &str) -> Result<bool> {
+        let mut c = self.store.db().write().await?;
+        let tx = c.transaction().await?;
+        self.lock_and_check_image_idle(&tx, id).await?;
         let n = tx
             .execute("DELETE FROM api_keys WHERE id = $1", &[&id])
             .await?;

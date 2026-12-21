@@ -1,8 +1,14 @@
 import crypto from 'node:crypto'
 
-export function localCragArch({ arch = process.arch, platform = process.platform, dockerDefaultPlatform = process.env.DOCKER_DEFAULT_PLATFORM } = {}) {
+export function localCragArch({
+  arch = process.arch,
+  platform = process.platform,
+  dockerDefaultPlatform = process.env.DOCKER_DEFAULT_PLATFORM,
+} = {}) {
   if (platform === 'linux' && ['arm64', 'aarch64'].includes(arch)) return 'arm64'
-  const target = String(dockerDefaultPlatform || '').trim().toLowerCase()
+  const target = String(dockerDefaultPlatform || '')
+    .trim()
+    .toLowerCase()
   if (/^(?:linux\/)?(?:arm64|aarch64)(?:\/|$)/.test(target)) return 'arm64'
   return 'amd64'
 }

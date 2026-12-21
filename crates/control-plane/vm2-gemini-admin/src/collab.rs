@@ -17,6 +17,7 @@ use async_trait::async_trait;
 use futures_util::future::BoxFuture;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// `proxyPool` as the Gemini routes read it.
 pub trait ProxyPoolView: Send + Sync {
@@ -58,6 +59,16 @@ pub trait ProxyPoolView: Send + Sync {
     }
     /// `pool.remove(id)`.
     fn remove(&self, _id: &str) {}
+    /// One point-in-time copy of the pool for a whole inventory request
+    /// (`createInventoryProxyLookup`): read under a single pool lock, answered from memory after
+    /// that. `wait` bounds how long the copy may wait for the pool lock before answering with the
+    /// previous copy. `None` = no copy (each lookup reads the pool).
+    fn snapshot(
+        &self,
+        _wait: std::time::Duration,
+    ) -> BoxFuture<'_, Option<Arc<dyn ProxyPoolView>>> {
+        Box::pin(async { None })
+    }
 }
 
 /// What `environmentView` derives from an environment's model lists (the `collapseEnvModelList`
@@ -101,7 +112,7 @@ pub trait SupplierTags: Send + Sync {
     fn map(&self) -> HashMap<String, Value>;
     /// `set` (`Some`) or `remove` (`None`).
     fn set(&self, env_id: &str, tag: Option<&Value>) -> Option<Value>;
-    /// `applyFromBody('gemini', id, body, { fallbackOwnerId, afoMode: false, defaultSource })`.
+    /// `applyFromBody('gemini', id, body, { fallbackOwnerId, afoMode, defaultSource })`.
     fn apply_from_body(
         &self,
         env_id: &str,
@@ -109,6 +120,18 @@ pub trait SupplierTags: Send + Sync {
         fallback_owner: Option<&str>,
         default_source: &str,
     ) -> Result<Option<Value>, crate::supplier::TagError>;
+    /// Whether `backend_mode === 'afo'` is currently enabled (`AfoBackendModeStore::getConfig().enabled`).
+    fn afo_mode(&self) -> bool {
+        false
+    }
+    /// Whether platform proxy fallback is allowed (`AfoBackendModeStore::getConfig().allow_platform_proxy_fallback`).
+    fn allow_platform_proxy_fallback(&self) -> bool {
+        true
+    }
+    /// Whether external owner IDs (not present in `panelUsers`) are allowed (`AfoBackendModeStore::getConfig().allow_external_owner_ids`).
+    fn allow_external_owner_ids(&self) -> bool {
+        false
+    }
 }
 
 impl SupplierTags for crate::supplier::SupplierTagStore {

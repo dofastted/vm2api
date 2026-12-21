@@ -171,11 +171,13 @@ test('crash-looping kvm runner is replaced and recreated on reload even on the r
 
 test('ensureSlotImage refreshes a cached tag and falls back to it when the registry is unreachable', async () => {
   const calls = []
-  const registry = (pullOk, arch = 'amd64') => (argv) => {
-    calls.push(argv.join(' '))
-    if (argv[1] === 'image') return { ok: true, stdout: JSON.stringify([{ Os: 'linux', Architecture: arch }]) }
-    return { ok: argv[1] === 'pull' && pullOk }
-  }
+  const registry =
+    (pullOk, arch = 'amd64') =>
+    (argv) => {
+      calls.push(argv.join(' '))
+      if (argv[1] === 'image') return { ok: true, stdout: JSON.stringify([{ Os: 'linux', Architecture: arch }]) }
+      return { ok: argv[1] === 'pull' && pullOk }
+    }
   assert.equal((await ensureSlotImage('debian-12', { runtime: 'kvm', run: registry(true) })).action, 'pulled')
   const image = 'ghcr.io/dofastted/kin-kvm-debian:12'
   const refresh = [`docker pull --platform linux/amd64 ${image}`, `docker image inspect ${image}`]

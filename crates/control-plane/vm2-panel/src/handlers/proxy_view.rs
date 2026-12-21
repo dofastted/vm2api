@@ -376,6 +376,10 @@ pub fn public_proxy(
     o.insert("probe_sites".into(), probe_sites(p, facts));
     o.insert("last_probe_at".into(), or_null(p.get("last_probe_at")));
     o.insert("last_error".into(), or_null(p.get("last_error")));
+    let retired_for = vm2_slot::exit::parse_retired_for_js(p.get("retired_for"))
+        .map(|list| Value::Array(list.iter().map(vm2_slot::json_bridge::to_serde).collect()))
+        .unwrap_or(Value::Null);
+    o.insert("retired_for".into(), retired_for);
     o.insert("created_at".into(), js(p.get("created_at")));
     let scheme = if local {
         json!("local")

@@ -356,6 +356,59 @@ pub async fn delete(
         );
     }
     let force = super::list::query_param(&meta.search, "force").as_deref() == Some("1");
+    if let Some(bundle) = state.slot_lifecycle.as_ref() {
+        let out = bundle
+            .retirer
+            .retire_now(
+                &id,
+                crate::slot_retire::RetireOptions {
+                    actor: actor_of(&auth),
+                    source: "delete".into(),
+                    force,
+                    skip_drain: force,
+                    drain_timeout_sec: if force {
+                        0
+                    } else {
+                        crate::slot_retire::DEFAULT_DRAIN_TIMEOUT_SEC
+                    },
+                },
+            )
+            .await;
+        if !out.ok {
+            return match out.code.as_deref() {
+                Some("vm_not_found") => message_fail(404, "vm not found"),
+                Some("active_vm") => {
+                    message_fail(409, "cannot delete active VM, switch active first")
+                }
+                _ => json(
+                    status(out.status),
+                    &json!({
+                        "ok": false,
+                        "error": {
+                            "code": out.code.unwrap_or_else(|| "retire_failed".into()),
+                            "message": out.error.unwrap_or_else(|| "retire failed".into()),
+                        }
+                    }),
+                ),
+            };
+        }
+        let mut data = Map::new();
+        data.insert("deleted".into(), json!(id));
+        if !out.finished {
+            data.insert("retiring".into(), json!(true));
+            if let Some(r) = out.retire {
+                data.insert("retire".into(), r);
+            }
+            return json(
+                StatusCode::ACCEPTED,
+                &json!({ "ok": true, "data": Value::Object(data) }),
+            );
+        }
+        return json(
+            StatusCode::OK,
+            &json!({ "ok": true, "data": Value::Object(data) }),
+        );
+    }
     match lc
         .execute(
             &id,
@@ -384,6 +437,21 @@ pub async fn delete(
             }
             if let Some(t) = done.extra.get("trash_expires_at_ms") {
                 data.insert("trash_expires_at_ms".into(), to_serde(t));
+            }
+            if let Some(err) = done
+                .extra
+                .get("active_pointer_error")
+                .filter(|v| v.truthy())
+            {
+                let raw = err.to_js_string();
+                tracing::warn!(vm_id = %id, error = %raw, "[slot-delete] failed to clear active.json pointer");
+                let sanitized = raw
+                    .split(':')
+                    .next()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("active_pointer_clear_failed");
+                data.insert("active_pointer_error".into(), json!(sanitized));
             }
             json(
                 StatusCode::OK,
@@ -608,5 +676,265 @@ mod routing_summary_tests {
             json!(9)
         );
         assert_eq!(with_routing["quota_policy"]["max_sessions"], json!(9));
+    }
+
+    #[tokio::test]
+    async fn p2_1_fallback_delete_http_handler_surfaces_sanitized_active_pointer_error() {
+        use crate::auth::AuthKind;
+        use crate::config::PanelConfig;
+        use crate::handlers::slots::list::SlotsService;
+        use crate::state::PanelStateBuilder;
+        use crate::store::{MemorySessions, MemorySettings, MemoryUsers};
+        use http_body_util::BodyExt;
+        use vm2_slot::env::SlotEnv;
+        use vm2_slot::exit_control::{BootKind, ControlError, ExitAudit};
+        use vm2_slot::lifecycle::remove::IdentitySource;
+        use vm2_slot::lifecycle::{
+            Boot, BoxFut, CredentialPort, Deps, Destroy, Diagnosis, ExitPort, Halt, LifecycleSink,
+            PanelPort, Reloaded, SchedulerPort, SlotLifecycle, SlotRuntime, StartOpts, StepError,
+            VmPgMirror, WatchdogPort,
+        };
+        use vm2_slot::trash::SlotTrash;
+        use vm2_slot::util::SystemClock;
+        use vm2_slot::vm_file::VmStore;
+
+        struct DestroyOkRt;
+        impl SlotRuntime for DestroyOkRt {
+            fn start_ready<'a>(&'a self, _vm: &'a JsObject, _opts: StartOpts) -> BoxFut<'a, Boot> {
+                Box::pin(async { Boot::default() })
+            }
+            fn stop<'a>(&'a self, _vm: &'a JsObject) -> BoxFut<'a, Halt> {
+                Box::pin(async { Halt::default() })
+            }
+            fn reload<'a>(&'a self, _vm: &'a JsObject) -> BoxFut<'a, Reloaded> {
+                Box::pin(async { Reloaded::default() })
+            }
+            fn destroy<'a>(&'a self, _vm: &'a JsObject, _reclaim: bool) -> BoxFut<'a, Destroy> {
+                Box::pin(async {
+                    Destroy {
+                        ok: true,
+                        action: "removed".into(),
+                        ..Destroy::default()
+                    }
+                })
+            }
+            fn diagnose<'a>(&'a self, _vm: &'a JsObject) -> BoxFut<'a, Diagnosis> {
+                Box::pin(async {
+                    Diagnosis {
+                        ok: true,
+                        checks: Vec::new(),
+                        raw: JsValue::Null,
+                    }
+                })
+            }
+            fn seed_fresh_home<'a>(
+                &'a self,
+                _vm: &'a JsObject,
+            ) -> BoxFut<'a, Result<(), StepError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn check_crag_license(&self, _vm: &JsObject) -> Result<(), StepError> {
+                Ok(())
+            }
+            fn fill_timezone<'a>(&'a self, _vm_id: &'a str) -> BoxFut<'a, ()> {
+                Box::pin(async {})
+            }
+            fn wait_drained<'a>(&'a self, _vm: &'a JsObject) -> BoxFut<'a, Result<(), StepError>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        struct NoopExit;
+        impl ExitPort for NoopExit {
+            fn boot(
+                &self,
+                _vm_id: &str,
+                _kind: BootKind,
+                _owner: Option<&str>,
+            ) -> Result<Option<ExitAudit>, ControlError> {
+                Ok(None)
+            }
+            fn create_exit(
+                &self,
+                _vm_id: &str,
+                _owner: Option<&str>,
+            ) -> Result<Option<ExitAudit>, ControlError> {
+                Ok(None)
+            }
+            fn slot_deleted(&self, _vm_id: &str) {}
+            fn release_create(&self, _vm_id: &str) {}
+        }
+        struct NoopMirror;
+        impl VmPgMirror for NoopMirror {
+            fn upsert<'a>(&'a self, _vm: &'a JsObject) -> BoxFut<'a, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn delete<'a>(&'a self, _vm_id: &'a str) -> BoxFut<'a, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        struct NoopEv;
+        impl LifecycleSink for NoopEv {
+            fn record_event(&self, _event: JsObject) {}
+            fn credential_state_change(&self, _event: JsObject) {}
+            fn credential_ended(&self, _event: JsObject) {}
+        }
+        struct NoopSched;
+        impl SchedulerPort for NoopSched {
+            fn unrest_node(&self, _node_key: &str) {}
+            fn notify_capacity(&self, _key: &str) {}
+            fn delete_sticky(&self, _node_type: &str, _node_id: &str) {}
+            fn mark_slot_inactive(&self, _vm_id: &str, _provider: &str) {}
+            fn reset_session_state(
+                &self,
+                _vm_id: &str,
+                _account_id: Option<&str>,
+                _epoch: Option<f64>,
+            ) {
+            }
+        }
+        struct NoopWd;
+        impl WatchdogPort for NoopWd {
+            fn hold(&self, _vm_id: &str, _tag: &str) {}
+            fn release(&self, _vm_id: &str, _tag: &str) {}
+            fn reset(&self, _vm_id: &str) -> bool {
+                false
+            }
+            fn release_install_hold(&self, _vm_id: &str) {}
+        }
+        struct NoopCred;
+        impl CredentialPort for NoopCred {
+            fn has_schedulable_credential(&self, _vm: &JsObject) -> bool {
+                false
+            }
+            fn invalidate_live_cache(&self) {}
+        }
+        struct NoopPanel;
+        impl PanelPort for NoopPanel {
+            fn supplier_tag_remove(&self, _vm_id: &str) {}
+            fn test_schedule_remove(&self, _vm_id: &str) {}
+            fn active_cleared(&self) {}
+        }
+        struct NoopId;
+        impl IdentitySource for NoopId {
+            fn ensure_codex_identity(
+                &self,
+                _id: &str,
+                _vm: &JsObject,
+                _explicit_geo: Option<&JsValue>,
+                _proxy_geo: Option<&JsValue>,
+                _proxy_ip: Option<&str>,
+            ) -> Result<Option<JsObject>, StepError> {
+                Ok(None)
+            }
+            fn computer_pack(&self, _prev: &JsObject) -> Result<JsObject, StepError> {
+                Ok(JsObject::new())
+            }
+            fn regenerate_machine(&self, _machine: Option<&JsObject>) -> JsObject {
+                JsObject::new()
+            }
+            fn project_profile(&self, _p: &JsObject, fp: &JsObject) -> JsObject {
+                fp.clone()
+            }
+            fn rotate_machine_profile(
+                &self,
+                _prev: &JsObject,
+                _nonce: &str,
+                _tz: &JsValue,
+                _loc: Option<&JsValue>,
+            ) -> JsObject {
+                JsObject::new()
+            }
+            fn nonce_hex(&self) -> String {
+                "0123456789abcdef".into()
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-del-http-p21-{}-{}",
+            std::process::id(),
+            crate::jscompat_local::now_ms()
+        ));
+        let vms = tmp.join("vms");
+        std::fs::create_dir_all(vms.join("vm-del-lockerr")).unwrap();
+        std::fs::write(
+            vms.join("vm-del-lockerr.json"),
+            r#"{"id":"vm-del-lockerr","name":"del-test","status":"stopped"}"#,
+        )
+        .unwrap();
+        std::fs::write(vms.join("active.json"), r#"{"active_vm":"vm-del-lockerr"}"#).unwrap();
+        // Force `.active.json.lock` open failure by replacing it with a directory!
+        std::fs::create_dir_all(vms.join(".active.json.lock")).unwrap();
+
+        let root_str = tmp.to_string_lossy().to_string();
+        let clock = Arc::new(SystemClock);
+        let store = Arc::new(VmStore::new(root_str.clone(), clock.clone()));
+        let trash = Arc::new(SlotTrash::new(root_str.clone(), clock.clone()));
+        let lc = SlotLifecycle::new(Deps {
+            project_root: root_str,
+            store,
+            trash,
+            runtime: Arc::new(DestroyOkRt),
+            exit: Arc::new(NoopExit),
+            mirror: Arc::new(NoopMirror),
+            events: Arc::new(NoopEv),
+            scheduler: Arc::new(NoopSched),
+            watchdog: Arc::new(NoopWd),
+            credentials: Arc::new(NoopCred),
+            panel: Arc::new(NoopPanel),
+            identity: Arc::new(NoopId),
+            clock,
+            env: SlotEnv::empty(),
+            recover_settle_ms: 0,
+            cluster: None,
+        });
+        let mut svc = SlotsService::new(
+            Arc::new(RoutingSlotData { routing: json!({}) }),
+            Arc::new(crate::jscompat_local::now_ms),
+        );
+        svc.lifecycle = Some(lc);
+        let state = PanelStateBuilder::new(
+            PanelConfig::default(),
+            Arc::new(MemorySettings::new()),
+            Arc::new(MemoryUsers::new()),
+            Arc::new(MemorySessions::new()),
+        )
+        .slots(Arc::new(svc))
+        .build();
+
+        let resp = delete(
+            State(state),
+            Extension(RequestMeta {
+                method: "DELETE".into(),
+                raw_url: "/api/panel/vms/vm-del-lockerr".into(),
+                path: "/api/panel/vms/vm-del-lockerr".into(),
+                search: String::new(),
+                headers: Default::default(),
+                remote_addr: None,
+                encrypted: false,
+            }),
+            Extension(AuthContext {
+                kind: AuthKind::Session,
+                user: Some("admin".into()),
+                role: Some("admin".into()),
+                user_id: Some("admin".into()),
+                vm_create_quota: None,
+                buyer_owner: None,
+                token: String::new(),
+                key_scope: None,
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let doc: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            doc["data"]["active_pointer_error"],
+            json!("active_pointer_lock_open_failed"),
+            "P2-1: fallback delete HTTP response must surface sanitized active_pointer_error: {doc}"
+        );
+        // `active.json` was NOT unlinked because lock acquisition failed!
+        assert!(vms.join("active.json").is_file());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

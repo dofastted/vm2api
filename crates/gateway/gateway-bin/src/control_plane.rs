@@ -171,6 +171,7 @@ impl GatewayTopologyTrigger {
 /// the route syncs the scheduler, plus billing slot-binding invalidation on VM/account writes.
 struct GatewayMutationObserver {
     trigger: Arc<GatewayTopologyTrigger>,
+    invalidate_integration_cache: Arc<OnceLock<Arc<dyn Fn() + Send + Sync>>>,
     billing: Option<Arc<vm2_panel::billing_stats::BillingStats>>,
 }
 
@@ -210,6 +211,9 @@ impl MutationObserver for GatewayMutationObserver {
         let inv = Self::invalidation(plan, sync_scheduler);
         if !inv.is_empty() {
             self.trigger.invalidate(inv);
+        }
+        if let Some(f) = self.invalidate_integration_cache.get() {
+            f();
         }
     }
 }
@@ -859,6 +863,8 @@ impl ControlPlaneRuntime {
             desktop: Some(Arc::clone(&host_plane.desktop)),
             handover: Arc::clone(&handover),
             cooldown_revalidator: Arc::clone(&cooldown_revalidator),
+            afo: Arc::clone(&host_plane.afo),
+            supplier_tags: Arc::clone(&host_plane.tags),
             slots_list_cache: Some(Arc::clone(&slots_cache_slot)),
         });
         // `buildProbeOne`'s GPT branch (panel probe, probe-all, usage-probe monitor) runs the
@@ -886,11 +892,14 @@ impl ControlPlaneRuntime {
             Some(Arc::clone(&panel_state_slot)),
         );
         let late_monitors = Arc::new(LateMonitors::default());
+        let integration_cache_invalidator: Arc<OnceLock<Arc<dyn Fn() + Send + Sync>>> =
+            Arc::new(OnceLock::new());
         let late_plugins = Arc::new(LatePlugins::default());
         let gate_rebuild = Arc::new(
             GateRebuild::new(
                 Arc::new(GatewayMutationObserver {
                     trigger: Arc::clone(&trigger),
+                    invalidate_integration_cache: Arc::clone(&integration_cache_invalidator),
                     billing: Some(Arc::clone(&billing)),
                 }),
                 Arc::clone(&wired.store),
@@ -1150,6 +1159,7 @@ impl ControlPlaneRuntime {
             router.clone(),
             public_base_url.clone(),
         );
+        let _ = integration_cache_invalidator.set(integration.read_cache_invalidator());
 
         info!(
             role = ?initial_gw_role,
@@ -1361,7 +1371,7 @@ impl ControlPlaneRuntime {
         self.finish_handover_demote().await;
     }
 
-    pub async fn promote_to_leader(&self) {
+    pub async fn promote_to_leader(&self) -> Result<(), String> {
         self.role.set_overlap(true);
         self.role.set_role(Vm2Role::Leader);
         self.panel_state.lifecycle.set_role(HandoverRole::Leader);
@@ -1381,7 +1391,12 @@ impl ControlPlaneRuntime {
         self.monitors.schedule.reload();
         self.cluster.set_leader(true);
         if let Err(e) = self.cluster.promote_to_leader().await {
-            warn!(error = %e, "cluster relay promotion after SIGUSR2 reported error");
+            warn!(error = %e, "cluster relay promotion after SIGUSR2 failed; rolling back Standby leadership");
+            self.cluster.demote_relays(false);
+            self.role.set_overlap(false);
+            self.role.set_role(Vm2Role::Standby);
+            self.panel_state.lifecycle.set_role(HandoverRole::Standby);
+            return Err(format!("cluster promotion failed: {e}"));
         }
         let local_codex_vms = collect_local_codex_vms(&self.vm_store);
         spawn_startup_shared_reconcile(
@@ -1394,6 +1409,7 @@ impl ControlPlaneRuntime {
         info!(
             "Rust control plane promoted to Leader (relays, stores, monitors, Codex reconcile, activation hooks & Leader jobs active)"
         );
+        Ok(())
     }
 
     pub fn deferred_keys(&self) -> Vec<String> {
@@ -1454,7 +1470,13 @@ impl ControlPlaneRuntime {
             handle.abort();
         }
         let _ = self.jobs.shutdown(Duration::from_secs(3)).await;
-        self.codex_supervisor.stop_all_codex_kernels().await;
+        // P0: An unpromoted Standby instance shares `/opt/vm2api/vms` with the live color and must
+        // NEVER tear down or unlink the active color's shared Codex socket on SIGTERM.
+        if self.handover.role() == GatewayRole::Standby {
+            self.codex_supervisor.mark_shutting_down();
+        } else {
+            self.codex_supervisor.stop_all_codex_kernels().await;
+        }
         let _ = self.quota_flusher.flush().await;
         let _ = self.lifecycle_flusher.flush().await;
         self.host.flush_stores().await;

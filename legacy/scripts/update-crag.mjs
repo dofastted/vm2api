@@ -197,7 +197,8 @@ export async function updateCrag(
       verifyOpts: verifyOptsFor(targetArch),
     })
     const pulled = localHit || (await pull(root, { kernel: 'crag', tag, latest: Boolean(latest) }))
-    if (!pulled.ok) throw new Error(pulled.code === 'crag_v2_asset_missing' ? pulled.error : pulled.code || 'crag_pull_failed')
+    if (!pulled.ok)
+      throw new Error(pulled.code === 'crag_v2_asset_missing' ? pulled.error : pulled.code || 'crag_pull_failed')
     const extraArchs = new Set()
     for (const { vm, action } of inventory) {
       if (action !== 'sync') continue

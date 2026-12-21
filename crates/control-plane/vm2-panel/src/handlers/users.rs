@@ -118,12 +118,15 @@ fn assert_concurrency(v: Option<&Value>) -> Result<i64, UserError> {
 
 fn assert_role(v: Option<&Value>) -> Result<String, UserError> {
     let r = normalize_role(&string_or_empty_falsy(v));
-    if matches!(r.as_str(), "admin" | "super" | "user") {
+    if matches!(
+        r.as_str(),
+        "admin" | "super" | "user" | "gemini_viewer" | "pool_viewer"
+    ) {
         Ok(r)
     } else {
         Err(UserError::new(
             "invalid_role",
-            "角色必须是 admin / super / user",
+            "角色必须是 admin / super / user / gemini_viewer / pool_viewer",
         ))
     }
 }

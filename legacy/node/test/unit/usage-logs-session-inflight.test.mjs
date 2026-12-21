@@ -131,7 +131,10 @@ test('heartbeats preserve long streams across live and historical cursor pages',
           return mget(...keys)
         })
         const resumed = await view.listBatchAsync(filters, { now })
-        assert.deepEqual(resumed.logs.map((row) => [row.requestId, row.inFlight]), [['L1', false]])
+        assert.deepEqual(
+          resumed.logs.map((row) => [row.requestId, row.inFlight]),
+          [['L1', false]],
+        )
         await redis.zrem(client.redisKey('live:recent'), 'L1')
         assert.equal((await view.listBatchAsync(filters, { now })).logs[0].requestId, 'L1')
         const foreign = { ...JSON.parse(await redis.get(recent)), user_id: 'B' }

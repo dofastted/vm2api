@@ -37,6 +37,9 @@ pub const PANEL_VIEWS: &[&str] = &[
     "wrap",
     "billing",
     "crag-subscription",
+    "slots",
+    "gemini-audit",
+    "lifecycles",
 ];
 
 /// Retired views (empty: `api` and `anthropic` are active in [`PANEL_VIEWS`]).
@@ -44,6 +47,7 @@ pub const RETIRED_VIEWS: &[&str] = &[];
 
 const USER_VIEWS: &[&str] = &[
     "vm",
+    "lifecycles",
     "specs",
     "keys",
     "billing",
@@ -57,9 +61,11 @@ const SUPER_VIEWS: &[&str] = &[
     "logs",
     "statistics",
     "vm",
+    "lifecycles",
     "specs",
     "crag-subscription",
 ];
+const VIEWER_VIEWS: &[&str] = &["vm", "logs"];
 
 const USER_CAPS: &[&str] = &[
     "panel.read",
@@ -70,15 +76,18 @@ const USER_CAPS: &[&str] = &[
     "billing.read",
 ];
 const SUPER_CAPS: &[&str] = &["panel.read", "vm.read", "vm.schedule"];
+const VIEWER_CAPS: &[&str] = &["panel.read"];
 const ADMIN_CAPS: &[&str] = &["*"];
 
 /// Normalized panel role (`normalizePanelRole`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum PanelRole {
     Admin,
     Super,
     User,
+    GeminiViewer,
+    PoolViewer,
 }
 
 impl PanelRole {
@@ -87,16 +96,24 @@ impl PanelRole {
             PanelRole::Admin => "admin",
             PanelRole::Super => "super",
             PanelRole::User => "user",
+            PanelRole::GeminiViewer => "gemini_viewer",
+            PanelRole::PoolViewer => "pool_viewer",
         }
+    }
+
+    pub fn is_read_only_viewer(self) -> bool {
+        matches!(self, PanelRole::GeminiViewer | PanelRole::PoolViewer)
     }
 }
 
-/// `normalizePanelRole(role)`: anything that is not admin/super (after trim + lowercase) is `user`.
+/// `normalizePanelRole(role)`: anything that is not admin/super/gemini_viewer/pool_viewer (after trim + lowercase) is `user`.
 pub fn normalize_panel_role(role: Option<&str>) -> PanelRole {
     let lowered = js_trim(role.unwrap_or("")).to_lowercase();
     match lowered.as_str() {
         "admin" => PanelRole::Admin,
         "super" => PanelRole::Super,
+        "gemini_viewer" => PanelRole::GeminiViewer,
+        "pool_viewer" => PanelRole::PoolViewer,
         _ => PanelRole::User,
     }
 }
@@ -107,6 +124,7 @@ pub fn views_for_role(role: PanelRole) -> &'static [&'static str] {
         PanelRole::Admin => PANEL_VIEWS,
         PanelRole::Super => SUPER_VIEWS,
         PanelRole::User => USER_VIEWS,
+        PanelRole::GeminiViewer | PanelRole::PoolViewer => VIEWER_VIEWS,
     }
 }
 
@@ -116,6 +134,7 @@ pub fn capabilities_for_role(role: PanelRole) -> &'static [&'static str] {
         PanelRole::Admin => ADMIN_CAPS,
         PanelRole::Super => SUPER_CAPS,
         PanelRole::User => USER_CAPS,
+        PanelRole::GeminiViewer | PanelRole::PoolViewer => VIEWER_CAPS,
     }
 }
 
@@ -422,12 +441,35 @@ pub fn normalize_method(method: &str) -> String {
 /// `authorizePanelRoute(method, path, role)`.
 pub fn authorize_panel_route(method: &str, path: &str, role: Option<&str>) -> AclDecision {
     let r = normalize_panel_role(role);
-    if r == PanelRole::Admin {
-        return AclDecision::allow(r);
-    }
     let m = normalize_method(method);
     let m = m.as_str();
     let p = path;
+
+    // The Gemini audit routes carry their own allowlist; viewer roles get nothing else.
+    if crate::gemini_viewer::is_gemini_viewer_path(p) {
+        return if crate::gemini_viewer::gemini_viewer_route_allowed(m, p, r) {
+            AclDecision::allow(r)
+        } else {
+            AclDecision::deny(r, MSG_FORBIDDEN_DEFAULT)
+        };
+    }
+    if r == PanelRole::GeminiViewer {
+        return if crate::gemini_viewer::viewer_panel_route_allowed(m, p) {
+            AclDecision::allow(r)
+        } else {
+            AclDecision::deny(r, MSG_FORBIDDEN_DEFAULT)
+        };
+    }
+    if r == PanelRole::PoolViewer {
+        return if crate::pool_viewer::pool_viewer_route_allowed(m, p) {
+            AclDecision::allow(r)
+        } else {
+            AclDecision::deny(r, "只读账号，无法执行此操作")
+        };
+    }
+    if r == PanelRole::Admin {
+        return AclDecision::allow(r);
+    }
 
     let shop_route = crag_shop_route(m, p).or_else(|| gemini_crag_shop_route(m, p));
     if shop_route == Some("apply-renewal") {

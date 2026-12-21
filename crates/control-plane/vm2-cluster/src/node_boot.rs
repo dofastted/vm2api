@@ -712,6 +712,18 @@ pub async fn ensure_remote_egress(
     })
 }
 
+fn vm_slot_generation(vm: &JsValue) -> Option<String> {
+    let g = js_s(vm, "slot_generation");
+    if !g.is_empty() {
+        return Some(g);
+    }
+    let c = js_s(vm, "created_at");
+    if !c.is_empty() {
+        return Some(c);
+    }
+    None
+}
+
 /// `pushSlotBinaries(vm, projectRoot, session)` → binary digest.
 pub async fn push_slot_binaries(
     bs: &BootSession<'_>,
@@ -722,7 +734,10 @@ pub async fn push_slot_binaries(
     let id = js_s(vm, "id");
     let dir = crate::manager::remote_slot_dir(bs.host(), &id);
     let owner = owner_for(bs.host(), vm, env.env());
-    st.prepared.ensure(bs.s(), &dir, &id, owner).await?;
+    let slot_gen = vm_slot_generation(vm);
+    st.prepared
+        .ensure(bs.s(), &dir, &id, owner, slot_gen.as_deref())
+        .await?;
     let remote = format!("{dir}/slot-bin");
     let mut digest = <sha2::Sha256 as sha2::Digest>::new();
     for (name, data) in env.slot_binaries() {
@@ -775,7 +790,10 @@ pub async fn push_slot_files(
     let id = js_s(vm, "id");
     let dir = crate::manager::remote_slot_dir(bs.host(), &id);
     let owner = owner_for(bs.host(), vm, env.env());
-    st.prepared.ensure(bs.s(), &dir, &id, owner).await?;
+    let slot_gen = vm_slot_generation(vm);
+    st.prepared
+        .ensure(bs.s(), &dir, &id, owner, slot_gen.as_deref())
+        .await?;
     let local = env.project_root().join("vms").join(&id);
     let mut pushed = Vec::new();
     for rel in sets.iter().flat_map(|s| slot_file_set(s)) {
@@ -872,7 +890,10 @@ pub async fn reconcile_slot_credentials(
     let id = js_s(vm, "id");
     let dir = crate::manager::remote_slot_dir(bs.host(), &id);
     let owner = owner_for(bs.host(), vm, env.env());
-    st.prepared.ensure(bs.s(), &dir, &id, owner).await?;
+    let slot_gen = vm_slot_generation(vm);
+    st.prepared
+        .ensure(bs.s(), &dir, &id, owner, slot_gen.as_deref())
+        .await?;
     let local = env.project_root().join("vms").join(&id);
     let (pushed, emailed) =
         push_slot_credentials(bs.s(), bs.rng, &local, &dir, owner, is_codex_vm(vm)).await?;
@@ -1821,7 +1842,10 @@ pub async fn push_kernel_selection(
     let id = js_s(vm, "id");
     let dir = crate::manager::remote_slot_dir(bs.host(), &id);
     let owner = owner_for(bs.host(), vm, env.env());
-    st.prepared.ensure(bs.s(), &dir, &id, owner).await?;
+    let slot_gen = vm_slot_generation(vm);
+    st.prepared
+        .ensure(bs.s(), &dir, &id, owner, slot_gen.as_deref())
+        .await?;
     let wrap = push_live_wrap(
         bs.s(),
         bs.rng,
@@ -1919,10 +1943,13 @@ pub async fn refresh_docker_slot_payload(
     // Older images have no CRAG layer: publish the tree onto the slot-bin mount first
     // (`pushCragSlot` prepares the remote dir itself once there is a payload).
     let crag_required = resolve_kernel_dataplane(vm, &routing) == Some("crag");
+    let slot_gen = vm_slot_generation(vm);
     let pushed = async {
         let payload = env.crag_payload_for(vm, crag_required)?;
         if payload.is_some() {
-            st.prepared.ensure(bs.s(), &dir, &id, owner).await?;
+            st.prepared
+                .ensure(bs.s(), &dir, &id, owner, slot_gen.as_deref())
+                .await?;
         }
         push_crag_slot(
             bs.s(),

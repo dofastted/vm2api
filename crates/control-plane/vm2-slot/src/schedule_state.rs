@@ -44,6 +44,7 @@ pub const UNSCHEDULABLE_REASONS: &[(&str, &str)] = &[
     ("vm_dead", "进程已退出"),
     ("vm_error", "槽位错误"),
     ("vm_disabled", "已禁用"),
+    ("quarantined", "已隔离"),
 ];
 
 pub const HOLD_MAINTENANCE: &str = "maintenance";
@@ -52,6 +53,7 @@ const HOLD_REASONS: &[(&str, &str)] = &[(HOLD_MAINTENANCE, "维护中"), (HOLD_P
 
 /// Who may lift 不可调度.
 pub const CLEAR_BY: &[&str] = &[
+    "lifecycle",
     "operator",
     "credential_import",
     "proxy_rebind",
@@ -286,6 +288,56 @@ pub fn derive_schedule_fields(vm: &mut JsObject, preserve_status: bool) {
     }
 }
 
+/// True when the slot is in `lifecycle.state == "retiring"`.
+pub fn is_retiring(vm: &JsObject) -> bool {
+    vm.get("lifecycle")
+        .and_then(|l| l.get("state"))
+        .and_then(JsValue::as_str)
+        == Some("retiring")
+}
+
+/// True when the slot is in `lifecycle.state == "quarantined"`.
+pub fn is_quarantined(vm: &JsObject) -> bool {
+    vm.get("lifecycle")
+        .and_then(|l| l.get("state"))
+        .and_then(JsValue::as_str)
+        == Some("quarantined")
+}
+
+/// A quarantined or retiring slot keeps its `unschedulable` against every path except the
+/// lifecycle judge itself (`by = "lifecycle"`) and an operator credential import
+/// (`by = "credential_import"`).
+pub fn lifecycle_locked(vm: &JsObject, by: Option<&str>) -> bool {
+    match vm
+        .get("lifecycle")
+        .and_then(|l| l.get("state"))
+        .and_then(JsValue::as_str)
+    {
+        Some("retiring") => true,
+        Some("quarantined") => !matches!(by, Some("lifecycle" | "credential_import")),
+        _ => false,
+    }
+}
+
+/// A fresh credential imported by an operator ends a quarantine (`schedule-state.mjs:endQuarantineOnImport`).
+fn end_quarantine_on_import(vm: &mut JsObject, now_ms: i64) -> bool {
+    if !is_quarantined(vm) {
+        return false;
+    }
+    let evidence = vm
+        .get("lifecycle")
+        .and_then(|l| l.get("evidence"))
+        .cloned()
+        .unwrap_or_else(|| JsValue::Array(Vec::new()));
+    let mut lc = JsObject::new();
+    lc.set("state", "active");
+    lc.set("since", iso_from_ms(now_ms));
+    lc.set("reason", "reimported");
+    lc.set("evidence", evidence);
+    vm.set("lifecycle", lc);
+    true
+}
+
 /// `applyScheduleOff(vm, off, { reason, now, preserveStatus })`.
 pub fn apply_schedule_off(
     vm: &mut JsObject,
@@ -307,13 +359,12 @@ pub fn apply_schedule_off(
     } else {
         vm.remove("schedule_off");
         vm.remove("schedule_off_reason");
-        // SAFEFIX M1 (DIFFERENCES D20): switching scheduling on does not wash out the
-        // `exit_released:` marker of a slot that still has no exit (Node drops every
-        // `unschedulable`); only an explicit bind / allocate clears it.
-        if !keeps_exit_released_marker(vm) {
+        // SAFEFIX M1 (DIFFERENCES D20) + lifecycle lock: switching scheduling on does not wash out
+        // `exit_released:` or a quarantined/retiring slot's `unschedulable`.
+        if !keeps_exit_released_marker(vm) && !lifecycle_locked(vm, None) {
             vm.remove("unschedulable");
+            clear_pending_auto_stop(vm);
         }
-        clear_pending_auto_stop(vm);
     }
     stamp(vm, now_ms);
     derive_schedule_fields(vm, preserve_status);
@@ -374,9 +425,20 @@ pub fn apply_clear_unschedulable(
     if !CLEAR_BY.contains(&by) {
         return Err(ScheduleError::ClearNotAllowed(by.into()));
     }
+    if by == "credential_import"
+        && end_quarantine_on_import(vm, now_ms)
+        && vm.get("unschedulable").is_none_or(|u| !u.truthy())
+    {
+        stamp(vm, now_ms);
+        derive_schedule_fields(vm, true);
+        return Ok(());
+    }
     let Some(u) = vm.get("unschedulable").filter(|u| u.truthy()) else {
         return Ok(());
     };
+    if lifecycle_locked(vm, Some(by)) {
+        return Ok(());
+    }
     if by == "credential_present"
         && !NO_TICKET_REASONS.contains(&str_or_empty(u.get("reason")).as_str())
     {

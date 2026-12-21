@@ -770,7 +770,7 @@ pub fn normalize_pool_routing(pool: Js<'_>) -> Value {
     set(&mut next, "fable_requires_max", Value::Bool(frm));
     let kp = is_true(next.get("keep_pin_on_model_gate"));
     set(&mut next, "keep_pin_on_model_gate", Value::Bool(kp));
-    let rp = not_false(next.get("reset_priority"));
+    let rp = is_true(next.get("reset_priority"));
     set(&mut next, "reset_priority", Value::Bool(rp));
     let qm = clamp_number(next.get("queue_max"), 50.0, 1.0, 999.0);
     set(&mut next, "queue_max", number(qm));

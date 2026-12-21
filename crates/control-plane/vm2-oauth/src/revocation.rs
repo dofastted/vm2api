@@ -663,6 +663,11 @@ pub fn normalize_death_reason(provider: &str, reason: &str) -> String {
             }
             _ => raw,
         },
+        "gemini" => match raw.as_str() {
+            "account_suspended" | "gemini_account_suspended" => "account_suspended".into(),
+            "account_tos_disabled" | "tos_violation" => "account_tos_disabled".into(),
+            _ => raw,
+        },
         _ => raw,
     }
 }
@@ -678,6 +683,13 @@ pub fn is_terminal_account_death_reason(provider: &str, reason: &str) -> bool {
         ]
         .contains(&n.as_str()),
         "openai" => ["oauth_revoked", "organization_disabled"].contains(&n.as_str()),
+        "gemini" => [
+            "reauth_required",
+            "account_suspended",
+            "account_tos_disabled",
+            "permanent_ban",
+        ]
+        .contains(&n.as_str()),
         _ => false,
     }
 }

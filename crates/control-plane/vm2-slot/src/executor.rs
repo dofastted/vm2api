@@ -25,6 +25,19 @@ use tokio::sync::{mpsc, oneshot};
 
 type Job = Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
 
+/// Exclusive RAII guard returned by [`SlotExecutor::acquire_exclusive`].
+pub struct SlotExclusiveGuard {
+    release_tx: Option<oneshot::Sender<()>>,
+}
+
+impl Drop for SlotExclusiveGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.release_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ExecError {
     /// An exclusive job owns the slot (HTTP 409 `migration_busy`).
@@ -205,6 +218,46 @@ impl SlotExecutor {
         T: Send + 'static,
     {
         self.submit(slot_id, true, None, f).await
+    }
+
+    /// Acquire an exclusive RAII permit on `slot_id`'s queue (`P1-C` / `P1-H`).
+    ///
+    /// While the returned [`SlotExclusiveGuard`] is held, `exclusive_active(slot_id)` is true
+    /// (refusing non-exclusive ops with `MigrationBusy`) and subsequent exclusive ops wait until
+    /// the guard drops. This allows non-`'static` async flows (retirement, post-trash cleanup,
+    /// B4 remote cleanup) to serialize directly on the shared slot executor.
+    pub async fn acquire_exclusive(&self, slot_id: &str) -> Result<SlotExclusiveGuard, ExecError> {
+        let (tx, pending, excl) = self.queue(slot_id);
+        excl.fetch_add(1, Ordering::SeqCst);
+        pending.fetch_add(1, Ordering::SeqCst);
+        let (entered_tx, entered_rx) = oneshot::channel::<()>();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let pending_job = pending.clone();
+        let excl_job = excl.clone();
+        let job: Job = Box::new(move || {
+            Box::pin(async move {
+                struct Release(Arc<AtomicUsize>, Arc<AtomicUsize>);
+                impl Drop for Release {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::SeqCst);
+                        self.1.fetch_sub(1, Ordering::SeqCst);
+                    }
+                }
+                let _release = Release(pending_job, excl_job);
+                if entered_tx.send(()).is_ok() {
+                    let _ = release_rx.await;
+                }
+            })
+        });
+        if tx.send(job).is_err() {
+            pending.fetch_sub(1, Ordering::SeqCst);
+            excl.fetch_sub(1, Ordering::SeqCst);
+            return Err(ExecError::Closed);
+        }
+        entered_rx.await.map_err(|_| ExecError::Closed)?;
+        Ok(SlotExclusiveGuard {
+            release_tx: Some(release_tx),
+        })
     }
 
     /// Drop an idle slot's queue (after delete). Returns false while jobs are pending.

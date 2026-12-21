@@ -74,7 +74,29 @@ pub fn success_pred() -> String {
     )
 }
 
-/// `ownerPredPg(owner, start)`: `(sql, bound owner)`.
+/// `ownerPredPg(owner, start)`: `(sql, boxed param)` supporting both plain user owner ids and
+/// `keys:<id>,<id>` key-scoped read-only owners (`pool_viewer`).
+pub fn owner_pred_pg_boxed(
+    owner: Option<&str>,
+    idx: usize,
+) -> Option<(String, Box<dyn ToSql + Sync + Send>)> {
+    let id = js_trim(owner.unwrap_or("")).to_owned();
+    if id.is_empty() {
+        return None;
+    }
+    let p = format!("${idx}");
+    if let Some(scoped) = vm2_store::usage_logs_view::owner_key_scope(&id) {
+        return Some((format!("api_key_id = ANY({p}::text[])"), Box::new(scoped)));
+    }
+    Some((
+        format!(
+            "(user_id = {p} OR api_key_id IN (SELECT id FROM api_keys WHERE user_id = {p} AND deleted_at IS NULL) OR vm_owner_user_id = {p})"
+        ),
+        Box::new(id),
+    ))
+}
+
+/// `ownerPredPg(owner, start)` (legacy string-returning wrapper for callers that inspect `owner`).
 pub fn owner_pred_pg(owner: Option<&str>, idx: usize) -> Option<(String, String)> {
     let id = js_trim(owner.unwrap_or("")).to_owned();
     if id.is_empty() {
@@ -398,7 +420,7 @@ pub async fn filter_options_data(d: &UsageDeps, owner: Option<&str>) -> Result<V
         .map(js_trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    let own = owner_pred_pg(owner_id.as_deref(), 1);
+    let own = owner_pred_pg_boxed(owner_id.as_deref(), 1);
     let recent_where = own
         .as_ref()
         .map(|(s, _)| format!("WHERE {s}"))
@@ -464,48 +486,77 @@ pub async fn filter_options_data(d: &UsageDeps, owner: Option<&str>) -> Result<V
     };
     let (users, keys, vm_ids, account_ids);
     if let Some(oid) = &owner_id {
-        let (u, k, g, v, r) = tokio::join!(
-            q("SELECT id, username, email FROM users WHERE id = $1".into(), vec![oid.clone()]),
-            q(
-                "SELECT id, name, user_id FROM api_keys WHERE user_id = $1 AND deleted_at IS NULL ORDER BY name".into(),
-                vec![oid.clone()]
-            ),
-            q(
-                "SELECT env_id FROM gemini_environment_owners WHERE owner_user_id = $1".into(),
-                vec![oid.clone()]
-            ),
-            q("SELECT id FROM vms WHERE owner_user_id = $1".into(), vec![oid.clone()]),
-            q(recent_sql.clone(), vec![oid.clone()]),
-        );
-        collect(&r?, &mut buckets);
-        users = u?;
-        keys = k?;
-        let gem: Vec<Value> = g
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|r| {
-                r.get("env_id")
-                    .filter(|v| vm2_store::jscompat_local::truthy(v))
-            })
-            .map(|v| json!(format!("gemini:{}", to_js_string(v))))
-            .collect();
-        let vrows = v?;
-        let bucket = |k: &str| -> Vec<Value> {
-            buckets
-                .get(k)
-                .map(|v| v.iter().map(|s| json!(s)).collect())
-                .unwrap_or_default()
-        };
-        let mut all: Vec<Value> = vrows
-            .iter()
-            .map(|r| r.get("id").cloned().unwrap_or(Value::Null))
-            .collect();
-        all.extend(gem);
-        all.extend(bucket("vm_id"));
-        vm_ids = uniq_ids(all.iter().map(Some));
-        let mut accs = bucket("final_account_id");
-        accs.extend(bucket("account_id"));
-        account_ids = uniq_ids(accs.iter().map(Some));
+        if let Some((_, boxed_param)) = own {
+            if vm2_store::usage_logs_view::owner_key_scope(oid).is_some() {
+                let c = pool.heavy().await.map_err(|e| e.to_string())?;
+                let rows = c
+                    .query(&recent_sql, &[boxed_param.as_ref()])
+                    .await
+                    .map(|r| rows_json(&r))
+                    .map_err(|e| e.to_string())?;
+                collect(&rows, &mut buckets);
+                users = Vec::new();
+                keys = Vec::new();
+                let bucket = |k: &str| -> Vec<Value> {
+                    buckets
+                        .get(k)
+                        .map(|v| v.iter().map(|s| json!(s)).collect())
+                        .unwrap_or_default()
+                };
+                vm_ids = uniq_ids(bucket("vm_id").iter().map(Some));
+                let mut accs = bucket("final_account_id");
+                accs.extend(bucket("account_id"));
+                account_ids = uniq_ids(accs.iter().map(Some));
+            } else {
+                let (u, k, g, v, r) = tokio::join!(
+                    q("SELECT id, username, email FROM users WHERE id = $1".into(), vec![oid.clone()]),
+                    q(
+                        "SELECT id, name, user_id FROM api_keys WHERE user_id = $1 AND deleted_at IS NULL ORDER BY name".into(),
+                        vec![oid.clone()]
+                    ),
+                    q(
+                        "SELECT env_id FROM gemini_environment_owners WHERE owner_user_id = $1".into(),
+                        vec![oid.clone()]
+                    ),
+                    q("SELECT id FROM vms WHERE owner_user_id = $1".into(), vec![oid.clone()]),
+                    q(recent_sql.clone(), vec![oid.clone()]),
+                );
+                collect(&r?, &mut buckets);
+                users = u?;
+                keys = k?;
+                let gem: Vec<Value> = g
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|r| {
+                        r.get("env_id")
+                            .filter(|v| vm2_store::jscompat_local::truthy(v))
+                    })
+                    .map(|v| json!(format!("gemini:{}", to_js_string(v))))
+                    .collect();
+                let vrows = v?;
+                let bucket = |k: &str| -> Vec<Value> {
+                    buckets
+                        .get(k)
+                        .map(|v| v.iter().map(|s| json!(s)).collect())
+                        .unwrap_or_default()
+                };
+                let mut all: Vec<Value> = vrows
+                    .iter()
+                    .map(|r| r.get("id").cloned().unwrap_or(Value::Null))
+                    .collect();
+                all.extend(gem);
+                all.extend(bucket("vm_id"));
+                vm_ids = uniq_ids(all.iter().map(Some));
+                let mut accs = bucket("final_account_id");
+                accs.extend(bucket("account_id"));
+                account_ids = uniq_ids(accs.iter().map(Some));
+            }
+        } else {
+            users = Vec::new();
+            keys = Vec::new();
+            vm_ids = Vec::new();
+            account_ids = Vec::new();
+        }
     } else {
         let (u, k, s, v, a, r) = tokio::join!(
             q(
@@ -693,9 +744,9 @@ pub async fn session_suggestions_data(
         ];
         params.push(Box::new(prefix.clone()));
         params.push(Box::new(format!("{prefix}\u{ffff}")));
-        if let Some((s, id)) = owner_pred_pg(owner, 3) {
+        if let Some((s, p)) = owner_pred_pg_boxed(owner, 3) {
             wh.push(s);
-            params.push(Box::new(id));
+            params.push(p);
         }
         params.push(Box::new(n));
         format!(
@@ -705,9 +756,9 @@ pub async fn session_suggestions_data(
         )
     } else {
         let mut wh = vec!["outbound_session_id IS NOT NULL".to_owned()];
-        if let Some((s, id)) = owner_pred_pg(owner, 1) {
+        if let Some((s, p)) = owner_pred_pg_boxed(owner, 1) {
             wh.push(s);
-            params.push(Box::new(id));
+            params.push(p);
         }
         params.push(Box::new(n));
         format!(
@@ -748,8 +799,11 @@ async fn session_suggestions(
 
 // ------------------------------------------------------------------------------ active sessions
 
-/// `loadOwnerKeyIdsAsync(db, owner)` (errors → empty).
+/// `loadOwnerKeyIdsAsync(db, owner)` (errors → empty). Supports `keys:<id>,<id>` scoped owner.
 pub async fn owner_key_ids(d: &UsageDeps, owner: &str) -> Vec<String> {
+    if let Some(scoped) = vm2_store::usage_logs_view::owner_key_scope(owner) {
+        return scoped;
+    }
     let Ok(c) = d.store.db().heavy().await else {
         return Vec::new();
     };
@@ -1068,17 +1122,17 @@ pub async fn overview_data(
     let active_start = now - 5 * 60_000;
     let minute_start = now - 60_000;
     let recent_start = today_start.min(active_start);
-    let mut rp: Vec<String> = vec![
-        iso_from_ms(recent_start),
-        iso_from_ms(now + 1),
-        iso_from_ms(today_start),
-        iso_from_ms(active_start),
-        iso_from_ms(minute_start),
+    let mut rp: Params = vec![
+        Box::new(iso_from_ms(recent_start)),
+        Box::new(iso_from_ms(now + 1)),
+        Box::new(iso_from_ms(today_start)),
+        Box::new(iso_from_ms(active_start)),
+        Box::new(iso_from_ms(minute_start)),
     ];
     let mut rw = vec!["created_at >= $1".to_owned(), "created_at < $2".to_owned()];
-    if let Some((s, id)) = owner_pred_pg(owner, rp.len() + 1) {
+    if let Some((s, p)) = owner_pred_pg_boxed(owner, rp.len() + 1) {
         rw.push(s);
-        rp.push(id);
+        rp.push(p);
     }
     let ck = conversation_key_sql();
     let ep = error_pred();
@@ -1105,21 +1159,20 @@ pub async fn overview_data(
         rw.join(" AND ")
     );
     let pool = d.store.db();
-    let run = |sql: String, params: Vec<String>| async move {
+    let run = |sql: String, params: Params| async move {
         let c = pool.heavy().await.map_err(|e| e.to_string())?;
-        let p: Vec<&(dyn ToSql + Sync)> = params.iter().map(|s| s as &(dyn ToSql + Sync)).collect();
-        c.query_one(&sql, &p)
+        c.query_one(&sql, &refs(&params))
             .await
             .map(|r| row_json(&r))
             .map_err(|e| e.to_string())
     };
     let yesterday = async {
         if y_end > y_start {
-            let mut yp = vec![iso_from_ms(y_start), iso_from_ms(y_end)];
+            let mut yp: Params = vec![Box::new(iso_from_ms(y_start)), Box::new(iso_from_ms(y_end))];
             let mut yw = vec!["created_at >= $1".to_owned(), "created_at < $2".to_owned()];
-            if let Some((s, id)) = owner_pred_pg(owner, yp.len() + 1) {
+            if let Some((s, p)) = owner_pred_pg_boxed(owner, yp.len() + 1) {
                 yw.push(s);
-                yp.push(id);
+                yp.push(p);
             }
             run(
                 format!(

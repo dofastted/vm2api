@@ -3936,26 +3936,28 @@ describe('unified VM detail skeleton and quick look', () => {
     client.setQueryData(['panel', 'me'], { role: 'user' })
     const html = renderToStaticMarkup(
       <QueryClientProvider client={client}>
-        <VmRowDetail
-          id='vm-q1'
-          vm={
-            {
-              id: 'vm-q1',
-              name: 'quick-01',
-              state: 'running',
-              schedulable: true,
-              platform: 'anthropic',
-              credential_mode: 'oauth',
-              has_token: true,
-              runtime_type: 'docker',
-              proxy_label: 'us-west-1',
-              today_requests: 42,
-              today_cost_usd: 1.25,
-            } as never
-          }
-          now={Date.now()}
-          onOpenDetail={() => {}}
-        />
+        <VmActionsProvider slots={[]}>
+          <VmRowDetail
+            id='vm-q1'
+            vm={
+              {
+                id: 'vm-q1',
+                name: 'quick-01',
+                state: 'running',
+                schedulable: true,
+                platform: 'anthropic',
+                credential_mode: 'oauth',
+                has_token: true,
+                runtime_type: 'docker',
+                proxy_label: 'us-west-1',
+                today_requests: 42,
+                today_cost_usd: 1.25,
+              } as never
+            }
+            now={Date.now()}
+            onOpenDetail={() => {}}
+          />
+        </VmActionsProvider>
       </QueryClientProvider>
     )
     expect(html).toContain('data-vm-quick-summary=""')

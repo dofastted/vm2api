@@ -272,17 +272,30 @@ pub fn tenant_owner_or_sentinel(auth: &AuthContext) -> String {
     }
 }
 
+/// `scopedLogsOwner(req)`: a tenant sees its own rows; `pool_viewer` sees only the pool's keys
+/// (`keys:<id1>,<id2>`). `None` = unscoped.
+pub fn scoped_logs_owner(auth: &AuthContext) -> Option<String> {
+    match auth.identity().role {
+        PanelRole::User => Some(tenant_owner_or_sentinel(auth)),
+        PanelRole::PoolViewer => {
+            let keys = auth.key_scope.as_deref().unwrap_or(&[]);
+            Some(crate::pool_viewer::pool_viewer_logs_owner(keys))
+        }
+        _ => None,
+    }
+}
+
 /// `logsOwner(req, u)`.
 pub fn logs_owner(auth: &AuthContext, q: &Query) -> Option<String> {
-    if is_tenant(auth) {
-        return Some(tenant_owner_or_sentinel(auth));
+    if let Some(scoped) = scoped_logs_owner(auth) {
+        return Some(scoped);
     }
     q.non_empty("user_id").map(str::to_owned)
 }
 
-/// `tenantId()` in the usage-logs routes: tenant owner or `null`.
+/// `tenantId()` in the usage-logs routes: scoped owner or `null`.
 pub fn tenant_id(auth: &AuthContext) -> Option<String> {
-    is_tenant(auth).then(|| tenant_owner_or_sentinel(auth))
+    scoped_logs_owner(auth)
 }
 
 /// `usageLogFilters(req, u)` (panel-routes.mjs:603-638).
@@ -354,10 +367,9 @@ pub fn usage_log_filters(auth: &AuthContext, q: &Query) -> Map<String, Value> {
     put("q", q.val("q"));
     put(
         "owner_user_id",
-        if tenant {
-            json!(tenant_owner_or_sentinel(auth))
-        } else {
-            Value::Null
+        match scoped_logs_owner(auth) {
+            Some(s) => Value::String(s),
+            None => Value::Null,
         },
     );
     m

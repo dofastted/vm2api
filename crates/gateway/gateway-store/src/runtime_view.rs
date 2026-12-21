@@ -277,6 +277,11 @@ impl RuntimeViewStore {
                     p.starts_with("settings")
                         || p.starts_with("entity:setting")
                         || p.starts_with("afo:")
+                        || p.starts_with("entity:api_key")
+                        || p.starts_with("entity:gemini")
+                        || p.starts_with("entity:vm")
+                        || p.starts_with("entity:account")
+                        || p.starts_with("entity:api_endpoint")
                         || p.starts_with("sched:")
                 });
                 if !hit_ep && !hit_vm && !hit_afo {

@@ -1,8 +1,7 @@
 //! Proxy pool network prober (`vm2-proxyprobe`) wired into `kin-gateway`.
 //!
 //! Ported from `vm2d/src/wire/probe.rs`:
-//! - [`HelperCheck`]: inspects each proxy's host egress helper (`egress.pid` + `/proc/<pid>` +
-//!   `ss -H -ltnp`) and repairs via `HostEgress::repair_probe`;
+//! - [`HelperCheck`]: checks the selected helper runtime and repairs via `HostEgress::repair_probe`;
 //! - [`ClusterProbeNodes`]: live cluster node link health and remote latency probe over SSH;
 //! - [`build`]: constructs `ProbeLoop` with real `egress`, `nodes`, `vm_site`,
 //!   `uses_host_egress`, `on_change`, and `on_cascade`, and attaches it to `SlotPlane.probe_net`,
@@ -18,29 +17,11 @@ use vm2_proxyprobe::nodelat::NodeExec;
 use vm2_proxyprobe::probe::{EgressCheck, EgressHelper, NodePort, ProbeDeps, ProbeLoop};
 use vm2_slot::jscompat_local::json::{JsObject, JsValue};
 
-/// `proxyEgressReadyAsync(proxy, projectRoot)` for the `process` runtime: owned helper
-/// (`egress.pid` + `/proc/<pid>/{exe,cmdline}`) and its LISTEN socket (`ss -H -ltnp`).
+/// A container shares the host network, but its PID is outside the gateway namespace.
 pub struct HelperCheck {
     pub project_root: String,
     pub ipv6: Arc<dyn Fn() -> bool + Send + Sync>,
     pub runner: Arc<HostEgress>,
-}
-
-fn proc_text(pid: u32, file: &str) -> String {
-    std::fs::read_to_string(format!("{}/{pid}/{file}", concat!("/", "proc")))
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default()
-}
-
-fn alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    // SAFETY: kill(pid, 0) only probes for existence; no signal is delivered.
-    if unsafe { libc::kill(pid as i32, 0) } == 0 {
-        return true;
-    }
-    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 #[async_trait]
@@ -57,22 +38,18 @@ impl EgressHelper for HelperCheck {
             .get("id")
             .map(JsValue::to_js_string)
             .unwrap_or_default();
-        let dir = vm2_slot::naming::egress_run_dir(&self.project_root, &id);
-        let pid: u32 = std::fs::read_to_string(format!("{dir}/egress.pid"))
-            .ok()
-            .and_then(|s| s.trim().parse().ok())
-            .unwrap_or(0);
-        let cfg = format!("{dir}/egress.json");
-        let exe = std::fs::read_link(format!("{}/{pid}/exe", concat!("/", "proc")))
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let cmdline = proc_text(pid, "cmdline");
-        let owned = alive(pid)
-            && !exe.ends_with(" (deleted)")
-            && vm2_slot::egress::helper::egress_cmdline_matches(&cmdline, &cfg);
-        if !owned {
-            return EgressCheck::down("not_running");
-        }
+        use vm2_hostports::egress::HelperStatus;
+        let Some(exec) = self.runner.exec.get() else {
+            return EgressCheck::pending("egress_unwired");
+        };
+        let pid = match exec.helper_status(&id).await {
+            HelperStatus::Process(pid) => pid,
+            HelperStatus::Container => 0,
+            HelperStatus::Pending => {
+                return EgressCheck::pending("egress_container_inspect_unavailable");
+            }
+            HelperStatus::Down => return EgressCheck::down("not_running"),
+        };
         let spec = vm2_slot::egress::helper::read_egress_listen_tcp(&self.project_root, &id);
         let Some((host, port)) = spec.rsplit_once(':') else {
             return EgressCheck::down("bad_listen");
@@ -108,10 +85,11 @@ impl EgressHelper for HelperCheck {
                     || local == format!("[::]:{port}");
                 let last = f.last().copied().unwrap_or("");
                 addr_ok
-                    && last.find(&format!("pid={pid}")).is_some_and(|i| {
-                        let rest = &last[i + format!("pid={pid}").len()..];
-                        rest.chars().next().is_none_or(|c| !c.is_ascii_digit())
-                    })
+                    && (pid == 0
+                        || last.find(&format!("pid={pid}")).is_some_and(|i| {
+                            let rest = &last[i + format!("pid={pid}").len()..];
+                            rest.chars().next().is_none_or(|c| !c.is_ascii_digit())
+                        }))
             });
             if hit {
                 return EgressCheck::ok();

@@ -12,6 +12,8 @@ use serde_json::{Map, Value};
 use std::collections::HashMap;
 
 pub const STALE_INVENTORY_TTL_MS: i64 = 60_000;
+/// At most this many owner / supplier filters keep a last-good inventory (oldest dropped first).
+pub const LAST_GOOD_MAX_ENTRIES: usize = 64;
 
 /// `TRANSIENT_HOST_ERRORS`.
 pub const TRANSIENT_HOST_ERRORS: [&str; 3] = [
@@ -58,9 +60,23 @@ impl LastGoodInventory {
         Self::default()
     }
 
-    /// `lastGoodInventory.set(inventoryKeyOf(req), { at: now(), inventory })`.
+    /// `lastGoodInventory.set(inventoryKeyOf(req), { at: now(), inventory })`. Entries that can no
+    /// longer be served (older than [`STALE_INVENTORY_TTL_MS`]) are dropped, and the map keeps at
+    /// most [`LAST_GOOD_MAX_ENTRIES`] filters, so arbitrary owner / supplier queries cannot grow it.
     pub fn remember(&self, key: String, at: i64, inventory: Value) {
-        self.map.lock().insert(key, (at, inventory));
+        let mut map = self.map.lock();
+        map.retain(|_, (t, _)| at - *t < STALE_INVENTORY_TTL_MS);
+        map.insert(key, (at, inventory));
+        while map.len() > LAST_GOOD_MAX_ENTRIES {
+            let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, (t, _))| *t)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            map.remove(&oldest);
+        }
     }
 
     pub fn get(&self, key: &str) -> Option<(i64, Value)> {
@@ -103,5 +119,32 @@ impl LastGoodInventory {
         );
         m.insert("environments".into(), Value::Array(Vec::new()));
         ok(Value::Object(m))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Round 25 P1-3: the last-good map stays bounded under arbitrary filters and drops entries
+    /// that can no longer be served.
+    #[test]
+    fn r25_p1_3_last_good_is_bounded_and_sweeps_expired_filters() {
+        let lg = LastGoodInventory::new();
+        for i in 0..1_000 {
+            lg.remember(format!("owner-{i}"), 1_000 + i, json!({ "i": i }));
+        }
+        assert_eq!(lg.len(), LAST_GOOD_MAX_ENTRIES);
+        assert!(lg.get("owner-999").is_some(), "newest kept");
+        assert!(lg.get("owner-0").is_none(), "oldest evicted");
+        // A minute later every earlier filter is past its TTL and goes on the next insert.
+        lg.remember(
+            "fresh".into(),
+            1_000 + 999 + STALE_INVENTORY_TTL_MS,
+            json!({}),
+        );
+        assert_eq!(lg.len(), 1);
+        assert!(lg.get("fresh").is_some());
     }
 }

@@ -1019,6 +1019,7 @@ const UNSCHEDULABLE: &[(&str, &str)] = &[
     ("vm_dead", "进程已退出"),
     ("vm_error", "槽位错误"),
     ("vm_disabled", "已禁用"),
+    ("quarantined", "已隔离"),
 ];
 
 static RESTRICTED_SLOT: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
@@ -1224,8 +1225,12 @@ pub fn map_unavailable_reason_code(raw: Option<&Value>, schedule_state: Option<&
             | "proxy_not_ready"
             | "license_invalid"
             | "hard_fault_cooldown"
+            | "ban_suspected"
     ) {
         return code;
+    }
+    if code == "node_cooldown:ban_suspected" || code.contains("ban_suspected") {
+        return "ban_suspected".into();
     }
     if UNAV_DISABLED.is_match(&code) {
         return "disabled".into();

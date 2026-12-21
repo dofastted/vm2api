@@ -334,6 +334,9 @@ export function officialCcArchMismatch(projectRoot, vm, options = {}) {
   if (projectRoot && vm.id) {
     slotArch = elfMachineArch(officialCcNativeCli(officialCcHome(projectRoot, vm.id), { projectRoot, vm }))
   }
+  // Before an overlay is staged, a legacy wrap guest can still be x86 on an
+  // ARM host. The target of a future CRAG install cannot identify that guest.
+  if (!slotArch && vm.dataplane === 'wrap') slotArch = normalizeCragArch(vm.runtime?.arch)
   if (!slotArch) {
     slotArch = cragSlotArch(projectRoot, vm, options)
   }

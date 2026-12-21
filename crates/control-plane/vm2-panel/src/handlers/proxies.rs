@@ -219,7 +219,23 @@ pub struct ProxyService {
     pub anthropic: parking_lot::Mutex<HashMap<String, Value>>,
     /// Exit audit sink (lifecycle events); every explicit command lands here.
     pub audit: Arc<dyn Fn(&ExitAudit) + Send + Sync>,
+    /// The newest rows + config a reader copied ([`ProxyService::pool_copy`]).
+    last_copy: parking_lot::Mutex<Arc<PoolRowsCopy>>,
+    /// Revision of the last copy taken; only advanced under `ctl`.
+    copy_revision: std::sync::atomic::AtomicU64,
 }
+
+/// A point-in-time copy of the pool rows + config, taken under one short `ctl` lock. Read-only
+/// views (the `/vms` pool phase, slot diagnose, the Gemini inventory) build from it off the lock.
+pub struct PoolRowsCopy {
+    pub rows: Vec<JsObject>,
+    pub config: JsObject,
+    /// Taken under `ctl`, so a higher revision is always the later pool state.
+    revision: u64,
+}
+
+/// How long a read-only view waits for `ctl` before it answers from the last copy.
+pub const POOL_READ_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 
 impl ProxyService {
     pub fn new(
@@ -230,6 +246,11 @@ impl ProxyService {
         net: Arc<dyn ProxyNet>,
         nodes: Arc<dyn NodeList>,
     ) -> Self {
+        let first = Arc::new(PoolRowsCopy {
+            rows: pool.rows().to_vec(),
+            config: pool.config.clone(),
+            revision: 0,
+        });
         Self {
             ctl: Mutex::new(ExitController::new(pool, slots)),
             persistence,
@@ -238,7 +259,44 @@ impl ProxyService {
             nodes,
             anthropic: parking_lot::Mutex::new(HashMap::new()),
             audit: Arc::new(|_| {}),
+            last_copy: parking_lot::Mutex::new(first),
+            copy_revision: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// The pool rows + config for a read-only view. `ctl` is a FIFO lock that the prober and the
+    /// exit writes hold across their PostgreSQL save, so a reader waits at most `wait` and then
+    /// answers from the last copy instead of queueing behind the save (2.0.233 cutover: the
+    /// `/vms` pool phase took 1.1-17.8 s and a slot diagnose 5.5-6 s waiting here).
+    pub async fn pool_copy(&self, wait: std::time::Duration) -> Arc<PoolRowsCopy> {
+        let Ok(ctl) = tokio::time::timeout(wait, self.ctl.lock()).await else {
+            return self.last_copy.lock().clone();
+        };
+        let copy = self.copy_locked(&ctl);
+        drop(ctl);
+        self.publish_copy(copy.clone());
+        copy
+    }
+
+    /// A copy of the pool under the caller's `ctl` guard, stamped with the next revision.
+    pub fn copy_locked(&self, ctl: &ExitController<SharedSlots>) -> Arc<PoolRowsCopy> {
+        use std::sync::atomic::Ordering;
+        Arc::new(PoolRowsCopy {
+            rows: ctl.pool.rows().to_vec(),
+            config: ctl.pool.config.clone(),
+            revision: self.copy_revision.fetch_add(1, Ordering::AcqRel) + 1,
+        })
+    }
+
+    /// Make `copy` the fallback answer unless a later copy is already published: a reader
+    /// preempted between its copy and this call must not bring back an older pool.
+    pub fn publish_copy(&self, copy: Arc<PoolRowsCopy>) -> bool {
+        let mut last = self.last_copy.lock();
+        if copy.revision <= last.revision {
+            return false;
+        }
+        *last = copy;
+        true
     }
 
     async fn save(&self, ctl: &ExitController<SharedSlots>) -> Result<(), String> {
@@ -441,6 +499,41 @@ async fn outbound_profile(State(state): State<PanelState>) -> Response {
         StatusCode::OK,
         &ok(json!({ "profile": deps.routing.outbound_profile() })),
     )
+}
+
+/// The public view of every proxy by id, for the viewer roles' Gemini sanitization. Read from a
+/// bounded pool copy ([`ProxyService::pool_copy`]) and projected off the lock, so a slow pool
+/// save never queues viewer polls and concurrent projections never serialize on `ctl`. The
+/// viewers keep only the row's own fields (`gemini_viewer::project_proxy`), none of which depend
+/// on the slot records, so no slot listing is read for them.
+pub async fn admin_proxy_map(state: &PanelState) -> HashMap<String, Value> {
+    let mut map = HashMap::new();
+    let Ok(c) = ctx(state) else {
+        return map;
+    };
+    let vms: Vec<Value> = Vec::new();
+    let nodes = c.svc.nodes.nodes();
+    let copy = c.svc.pool_copy(POOL_READ_WAIT).await;
+    let anthropic = |p: &JsObject| anthropic_of(&c.svc, p);
+    let input = SnapshotInput {
+        rows: &copy.rows,
+        config: &copy.config,
+        facts: SlotFacts {
+            vms: &vms,
+            nodes: &nodes,
+        },
+        probing: false,
+        anthropic: &anthropic,
+    };
+    let snap = panel_snapshot(&input, "admin", None);
+    if let Some(arr) = snap.get("proxies").and_then(Value::as_array) {
+        for p in arr {
+            if let Some(id) = p.get("id").and_then(Value::as_str) {
+                map.insert(id.to_owned(), p.clone());
+            }
+        }
+    }
+    map
 }
 
 /// `GET /api/panel/proxies`.

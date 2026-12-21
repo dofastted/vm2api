@@ -265,7 +265,10 @@ pub fn filter_for_role<'a>(
     role: PanelRole,
     user_id: Option<&str>,
 ) -> Vec<&'a Value> {
-    if matches!(role, PanelRole::Admin | PanelRole::Super) {
+    if matches!(
+        role,
+        PanelRole::Admin | PanelRole::Super | PanelRole::GeminiViewer | PanelRole::PoolViewer
+    ) {
         return records.iter().collect();
     }
     let owner = normalize_owner(user_id.map(|s| Value::String(s.to_owned())).as_ref());
@@ -470,11 +473,65 @@ pub async fn list_vms(
         None
     };
     let bypass = query_param(&meta.search, "refresh").as_deref() == Some("1");
+    let include_archived = matches!(role, PanelRole::Admin | PanelRole::Super)
+        && query_param(&meta.search, "include").as_deref() == Some("archived");
     let loaded = load_list(&svc, role, owner_user_id.clone(), bypass).await;
     let (built, status) = match loaded {
         Ok(v) => v,
         Err(_) => return crate::response::internal_error(),
     };
+    if include_archived {
+        let mut payload = match serde_json::from_slice::<Value>(&built.body) {
+            Ok(v) => v,
+            Err(_) => return crate::response::internal_error(),
+        };
+        if let Some(bundle) = state.slot_lifecycle.as_ref() {
+            let root = crate::slot_archive::slot_archive_root(&bundle.data_dir);
+            let cutoff = (svc.clock)() - crate::slot_archive::RECENT_ARCHIVED_WINDOW_MS;
+            let archived: Vec<Value> = crate::slot_archive::list_slot_archive_records(&root, true, 500)
+                .into_iter()
+                .filter(|a| a.at_ms >= cutoff)
+                .map(|a| match &a.record {
+                    Ok(rec) => json!({
+                        "id": a.slot_id,
+                        "name": rec.pointer("/vm/display_name").or_else(|| rec.pointer("/vm/name")).cloned().unwrap_or(Value::Null),
+                        "slot_code": rec.pointer("/vm/slot_code").cloned().unwrap_or(Value::Null),
+                        "email": rec.pointer("/vm/claude/email").or_else(|| rec.pointer("/vm/codex/email")).cloned().unwrap_or(Value::Null),
+                        "status": "archived",
+                        "schedulable": false,
+                        "lifecycle": {
+                            "state": "archived",
+                            "since": rec.get("retired_at").cloned().unwrap_or_else(|| json!(crate::jscompat_local::iso_from_ms(a.at_ms))),
+                            "reason": rec.pointer("/retire/source").cloned().unwrap_or(Value::Null),
+                        }
+                    }),
+                    Err(err) => {
+                        tracing::warn!(
+                            slot_id = %a.slot_id,
+                            code = err.code,
+                            detail = %err.detail,
+                            "[slots-list] invalid archived slot record"
+                        );
+                        json!({
+                            "id": a.slot_id,
+                            "status": "archived",
+                            "invalid": true,
+                            "record_error": err.code,
+                            "schedulable": false,
+                            "lifecycle": {
+                                "state": "archived",
+                                "since": crate::jscompat_local::iso_from_ms(a.at_ms),
+                            }
+                        })
+                    }
+                })
+                .collect();
+            if let Some(data) = payload.get_mut("data").and_then(Value::as_object_mut) {
+                data.insert("archived".into(), Value::Array(archived));
+            }
+        }
+        return json(StatusCode::OK, &payload);
+    }
     if filter_owner.is_none() && filter_supplier.is_none() {
         return send_cached(&meta, built.body.clone(), &built.etag, status);
     }
@@ -564,6 +621,19 @@ async fn load_list(
 /// the build succeeded.
 pub async fn prewarm_admin_list(svc: &Arc<SlotsService>) -> bool {
     load_list(svc, PanelRole::Admin, None, false).await.is_ok()
+}
+
+/// Admin `/vms` items snapshot (`pool-share.mjs` `readInventory`).
+pub async fn load_admin_vms_snapshot(svc: &Arc<SlotsService>) -> Vec<Value> {
+    let Ok((built, _)) = load_list(svc, PanelRole::Admin, None, false).await else {
+        return Vec::new();
+    };
+    built
+        .value
+        .pointer("/data/items")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
 }
 
 fn filter_built(built: &Built, owner: Option<&str>, supplier: Option<&str>) -> Built {

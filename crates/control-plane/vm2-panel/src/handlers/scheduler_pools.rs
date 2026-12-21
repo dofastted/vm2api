@@ -145,25 +145,22 @@ async fn pool_exists(deps: &P7Deps, id: &str) -> Result<bool, StoreError> {
     Ok(deps.store.scheduler_pools().get(id).await?.is_some())
 }
 
-/// The key row fields the binding routes read (`apiKeyStore.getById`).
+/// Minimal pre-tx lookup of the key's existing `default_pool_id` for Level-1 pool advisory
+/// pre-locking (authoritative fields are locked and read inside the PG transaction, `P1-8`).
 struct KeyFacts {
-    group_type: Option<String>,
     default_pool_id: Option<String>,
-    pool_binding_mode: Option<String>,
 }
 
 async fn key_facts(deps: &P7Deps, id: &str) -> Result<Option<KeyFacts>, StoreError> {
     let c = deps.store.db().hot().await?;
     let row = c
         .query_opt(
-            "SELECT group_type, default_pool_id, pool_binding_mode FROM api_keys WHERE id = $1 AND deleted_at IS NULL",
+            "SELECT default_pool_id FROM api_keys WHERE id = $1 AND deleted_at IS NULL",
             &[&id],
         )
         .await?;
     Ok(row.map(|r| KeyFacts {
-        group_type: r.get(0),
-        default_pool_id: r.get(1),
-        pool_binding_mode: r.get(2),
+        default_pool_id: r.get(0),
     }))
 }
 
@@ -240,7 +237,13 @@ async fn pool_delete(
     if let Err(response) = revoke_pool(&deps, &id).await {
         return response;
     }
-    let deleted = match repo.force_remove(&id, migrate.as_deref()).await {
+    // P1-7 (N3): Pass `force` intent directly into the locked PG transaction so a concurrent
+    // `bind` OR direct legacy `vm_pool_id` reference can NEVER be silently deleted by ordinary
+    // `DELETE` without `force=1` or `migrate_to_pool_id`!
+    let deleted = match repo
+        .remove_with_options(&id, force, migrate.as_deref())
+        .await
+    {
         Ok(c) => c.publish(deps.store.cache().as_ref()),
         Err(e) => return pool_failure(&e, "delete_pool_failed"),
     };
@@ -311,70 +314,171 @@ async fn keys_bind(
             &json!({ "ok": false, "error": { "code": "missing_api_key_id", "message": "api_key_id 不能为空" } }),
         );
     }
-    let Some(key) = db!(key_facts(&deps, &api_key_id).await) else {
+    let Some(initial_key) = db!(key_facts(&deps, &api_key_id).await) else {
         return key_not_found();
     };
-    let existing = db!(repo.list_bindings_by_key(&api_key_id).await);
-    let mut next_allowed: Vec<String> = Vec::new();
-    for p in existing
-        .iter()
-        .map(|b| b.pool_id.clone())
-        .chain([id.clone()])
-    {
-        if !next_allowed.contains(&p) {
-            next_allowed.push(p);
-        }
-    }
     let as_default = body.get("is_default") != Some(&Value::Bool(false));
-    let cur_default = existing
-        .iter()
-        .find(|b| b.is_default)
-        .map(|b| b.pool_id.clone())
-        .or_else(|| key.default_pool_id.clone().filter(|s| !s.is_empty()));
-    let next_default = if as_default {
-        id.clone()
-    } else {
-        cur_default.unwrap_or_else(|| id.clone())
+    let requested_mode = match body.get("pool_binding_mode").and_then(Value::as_str) {
+        Some(m @ ("strict_pool" | "legacy_scope")) => Some(m.to_owned()),
+        _ => None,
     };
-    let mode = match body.get("pool_binding_mode").and_then(Value::as_str) {
-        Some(m @ ("strict_pool" | "legacy_scope")) => m.to_owned(),
-        _ => key
-            .pool_binding_mode
-            .clone()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "strict_pool".into()),
-    };
-    let bindings = match repo
-        .set_key_bindings(&api_key_id, &next_allowed, Some(&next_default), Some(&mode))
-        .await
+    // P1-8 (N4): Single PG transaction obeying canonical global lock order:
+    //   Level 1: sorted `vm2api:vm_pool_ref` advisory locks
+    //   Level 2: `api_keys` row (`FOR UPDATE`)
+    //   Level 3: `api_key_pool_bindings` replace + legacy `vm_pool_id` mirror update
+    let mut pre_locked_pools: Vec<String> = vec![id.clone()];
+    if let Some(d) = initial_key
+        .default_pool_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
     {
-        Ok(c) => c.publish(deps.store.cache().as_ref()),
-        Err(e) if e.code() == Some("image_key_binding_conflict") => {
-            return pool_failure(&e, "bind_failed");
-        }
-        Err(_) => return crate::response::internal_error(),
+        pre_locked_pools.push(d.to_owned());
+    }
+    pre_locked_pools.sort();
+    pre_locked_pools.dedup();
+    let Ok(mut conn) = deps.store.db().write().await else {
+        return crate::response::internal_error();
     };
-    if key.group_type.as_deref() != Some("gemini") {
-        let legacy = legacy_pool_id(Some(&next_default));
-        if let Ok(c) = deps.store.db().write().await {
-            let _ = if mode == "strict_pool" {
-                c.execute(
+    let mut attempt = 0u8;
+    loop {
+        attempt += 1;
+        let Ok(tx) = conn.transaction().await else {
+            return crate::response::internal_error();
+        };
+        if deps
+            .store
+            .api_keys()
+            .acquire_pool_ref_advisory_locks_in_tx(&tx, &pre_locked_pools)
+            .await
+            .is_err()
+        {
+            return crate::response::internal_error();
+        }
+        // P1-8: Re-verify pool still exists AFTER acquiring Level-1 pool advisory lock so a
+        // concurrent `DELETE /pools/:id?force=1` returns clean 404 instead of FK violation.
+        match tx
+            .query_opt("SELECT id FROM scheduler_pools WHERE id = $1", &[&id])
+            .await
+        {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                let _ = tx.rollback().await;
+                return pool_not_found();
+            }
+            Err(_) => return crate::response::internal_error(),
+        }
+        let Ok(locked_key_opt) = deps
+            .store
+            .api_keys()
+            .lock_by_id_in_tx(&tx, &api_key_id)
+            .await
+        else {
+            return crate::response::internal_error();
+        };
+        let Some(key) = locked_key_opt else {
+            let _ = tx.rollback().await;
+            return key_not_found();
+        };
+        let Ok(b_rows) = tx
+            .query(
+                "SELECT pool_id, is_default FROM api_key_pool_bindings WHERE api_key_id = $1 ORDER BY is_default DESC, pool_id ASC",
+                &[&api_key_id],
+            )
+            .await
+        else {
+            return crate::response::internal_error();
+        };
+        let existing: Vec<(String, bool)> = b_rows
+            .into_iter()
+            .filter_map(|r| {
+                let pid: String = r.try_get("pool_id").ok()?;
+                let is_def: i32 = r.try_get("is_default").unwrap_or(0);
+                Some((pid, is_def != 0))
+            })
+            .collect();
+        let mut next_allowed: Vec<String> = Vec::new();
+        for p in existing.iter().map(|(p, _)| p.clone()).chain([id.clone()]) {
+            if !next_allowed.contains(&p) {
+                next_allowed.push(p);
+            }
+        }
+        let cur_default = existing
+            .iter()
+            .find(|(_, is_def)| *is_def)
+            .map(|(p, _)| p.clone())
+            .or_else(|| key.default_pool_id.clone().filter(|s| !s.is_empty()));
+        let next_default = if as_default {
+            id.clone()
+        } else {
+            cur_default.unwrap_or_else(|| id.clone())
+        };
+        let missing_pools: Vec<String> = next_allowed
+            .iter()
+            .chain(std::iter::once(&next_default))
+            .filter(|p| !pre_locked_pools.iter().any(|l| l == *p))
+            .cloned()
+            .collect();
+        if !missing_pools.is_empty() {
+            let _ = tx.rollback().await;
+            if attempt >= 5 {
+                return crate::response::internal_error();
+            }
+            pre_locked_pools.extend(missing_pools);
+            pre_locked_pools.sort();
+            pre_locked_pools.dedup();
+            continue;
+        }
+        let mode = requested_mode.clone().unwrap_or_else(|| {
+            key.pool_binding_mode
+                .clone()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "strict_pool".into())
+        });
+        if let Err(e) = repo
+            .set_key_bindings_in_tx(
+                &tx,
+                &api_key_id,
+                &next_allowed,
+                Some(&next_default),
+                Some(&mode),
+            )
+            .await
+        {
+            if e.code() == Some("image_key_binding_conflict") {
+                return pool_failure(&e, "bind_failed");
+            }
+            return crate::response::internal_error();
+        }
+        if key.group_type.as_deref() != Some("gemini") {
+            let legacy = legacy_pool_id(Some(&next_default));
+            let legacy_res = if mode == "strict_pool" {
+                tx.execute(
                     "UPDATE api_keys SET vm_pool_id = $1, group_type = 'all', allowed_vms = '[]' WHERE id = $2",
                     &[&legacy, &api_key_id],
                 )
                 .await
             } else {
-                c.execute(
+                tx.execute(
                     "UPDATE api_keys SET vm_pool_id = $1 WHERE id = $2",
                     &[&legacy, &api_key_id],
                 )
                 .await
             };
+            if legacy_res.is_err() {
+                return crate::response::internal_error();
+            }
         }
+        if tx.commit().await.is_err() {
+            return crate::response::internal_error();
+        }
+        break;
     }
+    drop(conn);
+    deps.store.api_keys().mark_structural_change();
     deps.store
         .cache()
         .on_tables_mutated(&["api_key_pool_bindings", "api_keys", "scheduler_pools"]);
+    let bindings = db!(repo.list_bindings_by_key(&api_key_id).await);
     deps.scheduler.config_changed("panel_pool_bind_key");
     json(
         StatusCode::OK,
@@ -397,52 +501,131 @@ async fn keys_unbind(
     if !db!(pool_exists(&deps, &id).await) {
         return pool_not_found();
     }
-    let Some(key) = db!(key_facts(&deps, &api_key_id).await) else {
+    let Some(initial_key) = db!(key_facts(&deps, &api_key_id).await) else {
         return key_not_found();
     };
-    let remaining: Vec<String> = db!(repo.list_bindings_by_key(&api_key_id).await)
-        .into_iter()
-        .map(|b| b.pool_id)
-        .filter(|p| *p != id)
-        .collect();
-    let next_default = match key.default_pool_id.as_deref().filter(|s| !s.is_empty()) {
-        Some(d) if d != id => Some(d.to_owned()),
-        _ => remaining.first().cloned(),
-    };
-    let next_mode = match key.pool_binding_mode.as_deref() {
-        Some("strict_pool") => "strict_pool".to_owned(),
-        Some(m) if !m.is_empty() => m.to_owned(),
-        _ => "legacy_scope".to_owned(),
-    };
-    let bindings = match repo
-        .set_key_bindings(
-            &api_key_id,
-            &remaining,
-            next_default.as_deref(),
-            Some(&next_mode),
-        )
-        .await
+    // P1-8 (N4): Single PG transaction obeying canonical global lock order:
+    //   Level 1: sorted `vm2api:vm_pool_ref` advisory locks
+    //   Level 2: `api_keys` row (`FOR UPDATE`)
+    //   Level 3: `api_key_pool_bindings` replace + legacy `vm_pool_id` mirror update
+    let mut pre_locked_pools: Vec<String> = vec![id.clone()];
+    if let Some(d) = initial_key
+        .default_pool_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
     {
-        Ok(c) => c.publish(deps.store.cache().as_ref()),
-        Err(e) if e.code() == Some("image_key_binding_conflict") => {
-            return pool_failure(&e, "unbind_failed");
-        }
-        Err(_) => return crate::response::internal_error(),
+        pre_locked_pools.push(d.to_owned());
+    }
+    pre_locked_pools.sort();
+    pre_locked_pools.dedup();
+    let Ok(mut conn) = deps.store.db().write().await else {
+        return crate::response::internal_error();
     };
-    if key.group_type.as_deref() != Some("gemini") {
-        let legacy = legacy_pool_id(next_default.as_deref());
-        if let Ok(c) = deps.store.db().write().await {
-            let _ = c
+    let mut attempt = 0u8;
+    loop {
+        attempt += 1;
+        let Ok(tx) = conn.transaction().await else {
+            return crate::response::internal_error();
+        };
+        if deps
+            .store
+            .api_keys()
+            .acquire_pool_ref_advisory_locks_in_tx(&tx, &pre_locked_pools)
+            .await
+            .is_err()
+        {
+            return crate::response::internal_error();
+        }
+        let Ok(locked_key_opt) = deps
+            .store
+            .api_keys()
+            .lock_by_id_in_tx(&tx, &api_key_id)
+            .await
+        else {
+            return crate::response::internal_error();
+        };
+        let Some(key) = locked_key_opt else {
+            let _ = tx.rollback().await;
+            return key_not_found();
+        };
+        let Ok(b_rows) = tx
+            .query(
+                "SELECT pool_id FROM api_key_pool_bindings WHERE api_key_id = $1 ORDER BY is_default DESC, pool_id ASC",
+                &[&api_key_id],
+            )
+            .await
+        else {
+            return crate::response::internal_error();
+        };
+        let remaining: Vec<String> = b_rows
+            .into_iter()
+            .filter_map(|r| r.try_get::<_, String>("pool_id").ok())
+            .filter(|p| *p != id)
+            .collect();
+        let next_default = match key.default_pool_id.as_deref().filter(|s| !s.is_empty()) {
+            Some(d) if d != id && remaining.iter().any(|p| p == d) => Some(d.to_owned()),
+            _ => remaining.first().cloned(),
+        };
+        let missing_pools: Vec<String> = remaining
+            .iter()
+            .chain(next_default.iter())
+            .filter(|p| !pre_locked_pools.iter().any(|l| l == *p))
+            .cloned()
+            .collect();
+        if !missing_pools.is_empty() {
+            let _ = tx.rollback().await;
+            if attempt >= 5 {
+                return crate::response::internal_error();
+            }
+            pre_locked_pools.extend(missing_pools);
+            pre_locked_pools.sort();
+            pre_locked_pools.dedup();
+            continue;
+        }
+        let next_mode = match key.pool_binding_mode.as_deref() {
+            Some("strict_pool") => "strict_pool".to_owned(),
+            Some(m) if !m.is_empty() => m.to_owned(),
+            _ => "legacy_scope".to_owned(),
+        };
+        if let Err(e) = repo
+            .set_key_bindings_in_tx(
+                &tx,
+                &api_key_id,
+                &remaining,
+                next_default.as_deref(),
+                Some(&next_mode),
+            )
+            .await
+        {
+            if e.code() == Some("image_key_binding_conflict") {
+                return pool_failure(&e, "unbind_failed");
+            }
+            return crate::response::internal_error();
+        }
+        if key.group_type.as_deref() != Some("gemini") {
+            let legacy = legacy_pool_id(next_default.as_deref());
+            if tx
                 .execute(
                     "UPDATE api_keys SET vm_pool_id = $1 WHERE id = $2",
                     &[&legacy, &api_key_id],
                 )
-                .await;
+                .await
+                .is_err()
+            {
+                return crate::response::internal_error();
+            }
         }
+        if tx.commit().await.is_err() {
+            return crate::response::internal_error();
+        }
+        break;
     }
+    drop(conn);
+    deps.store.api_keys().mark_structural_change();
     deps.store
         .cache()
         .on_tables_mutated(&["api_key_pool_bindings", "api_keys", "scheduler_pools"]);
+    let bindings = db!(repo.list_bindings_by_key(&api_key_id).await);
     deps.scheduler.config_changed("panel_pool_unbind_key");
     json(
         StatusCode::OK,

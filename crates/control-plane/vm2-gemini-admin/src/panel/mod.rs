@@ -280,6 +280,8 @@ pub struct GeminiPanel {
     env_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Inventory SWR cache (`inventoryCache`, `inventoryInflight`, `inventoryEpoch`).
     pub(crate) inv: Mutex<envs::InvState>,
+    /// Bound CPU work independently of the host RPCs and the gateway's Tokio workers.
+    inventory_cpu: Arc<tokio::sync::Semaphore>,
     /// `pendingGeminiSeats`: proxy id -> creates/moves in flight holding a seat.
     pub(crate) pending_seats: Mutex<HashMap<String, usize>>,
     /// `reservedAutoProxyIds` / `reservedAutoProxyIps` (automatic picks in flight).
@@ -303,6 +305,7 @@ impl GeminiPanel {
             last_good: LastGoodInventory::new(),
             env_locks: Mutex::new(HashMap::new()),
             inv: Mutex::new(envs::InvState::default()),
+            inventory_cpu: Arc::new(tokio::sync::Semaphore::new(2)),
             usage_probe: Mutex::new(None),
             pending_seats: Mutex::new(HashMap::new()),
             auto_reservations: Mutex::new((Vec::new(), Vec::new())),
@@ -320,6 +323,34 @@ impl GeminiPanel {
 
     pub fn now(&self) -> i64 {
         (self.deps.clock)()
+    }
+
+    pub(crate) fn afo_default_source(&self) -> &'static str {
+        if self
+            .deps
+            .supplier_tags
+            .as_ref()
+            .is_some_and(|s| s.afo_mode())
+        {
+            "afo"
+        } else {
+            "manual"
+        }
+    }
+
+    pub(crate) fn allow_platform_proxy_fallback(&self) -> bool {
+        self.deps
+            .supplier_tags
+            .as_ref()
+            .map(|s| s.allow_platform_proxy_fallback())
+            .unwrap_or(true)
+    }
+
+    pub(crate) fn allow_external_owner_ids(&self) -> bool {
+        self.deps
+            .supplier_tags
+            .as_ref()
+            .is_some_and(|s| s.allow_external_owner_ids())
     }
 
     /// Builds the panel's usage-probe monitor (`createGeminiPanelUsageProbeMonitor`) over this

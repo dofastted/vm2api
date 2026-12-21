@@ -167,6 +167,12 @@ pub async fn schedulable(
                 return json(StatusCode::BAD_REQUEST, &json!({ "ok": false, "error": { "message": "schedulable required" } }));
             };
             let cur = obj_value(&current);
+            if on && crate::slot_archive::is_quarantined(&cur) {
+                return json(
+                    StatusCode::CONFLICT,
+                    &json!({ "ok": false, "error": { "code": "slot_quarantined", "message": "槽位处于隔离状态，请先在生命周期页恢复或重新导入凭证" } }),
+                );
+            }
             let is_codex = super::summary::is_codex_vm_val(&cur);
             let _guard = lock_schedule(rt.as_deref(), &id2, is_codex).await;
             if is_codex && on && (cur["id"].as_str() != Some(id2.as_str())
@@ -635,16 +641,33 @@ pub async fn activate(
     let text = vm2_slot::jscompat_local::json::stringify_pretty(
         &vm2_slot::json_bridge::from_serde(&json!({ "active_vm": id, "updated_at": at })),
     );
-    if vm2_slot::vm_file::write_atomic_text(&active_path(&lc), &text, None).is_err() {
+    let path = active_path(&lc);
+    // P1-6 (N2): Hold shared `active.json` pointer lock across atomic write AND runtime notification
+    // so concurrent D3 stale-pointer cleanup can never race and remove a newly activated live slot.
+    let write_ok = vm2_slot::vm_file::with_active_pointer_lock(&path, |_| {
+        if vm2_slot::vm_file::write_atomic_text(&path, &text, None).is_err() {
+            return false;
+        }
+        if let Some(r) = svc.sched_runtime.as_ref() {
+            r.active_changed(Some(&id));
+        }
+        true
+    });
+    if !matches!(write_ok, Ok(true)) {
         return crate::response::internal_error();
-    }
-    if let Some(r) = svc.sched_runtime.as_ref() {
-        r.active_changed(Some(&id));
     }
     json(
         StatusCode::OK,
         &json!({ "ok": true, "data": { "ok": true, "active_vm": id, "runtime": "docker-container", "kernel": "mixed-os-docker" } }),
     )
+}
+
+fn remove_active_pointer_locked(locked_path: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::remove_file(locked_path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 /// `POST /api/panel/vms/:id/deactivate`.
@@ -660,15 +683,22 @@ pub async fn deactivate(
     if !lc.deps.store.exists(&id) {
         return vm_not_found_make();
     }
-    if active_id(&lc).as_deref() == Some(id.as_str()) {
-        let _ = std::fs::remove_file(active_path(&lc));
-        if let Some(r) = svc.sched_runtime.as_ref() {
-            r.active_changed(None);
+    let path = active_path(&lc);
+    let cur = match vm2_slot::vm_file::with_active_pointer_lock(&path, |locked_path| {
+        if active_id(&lc).as_deref() == Some(id.as_str()) {
+            remove_active_pointer_locked(locked_path)?;
+            if let Some(r) = svc.sched_runtime.as_ref() {
+                r.active_changed(None);
+            }
         }
-    }
+        Ok::<_, std::io::Error>(active_id(&lc))
+    }) {
+        Ok(Ok(v)) => v,
+        Ok(Err(_)) | Err(_) => return crate::response::internal_error(),
+    };
     json(
         StatusCode::OK,
-        &json!({ "ok": true, "data": { "ok": true, "active_vm": active_id(&lc) } }),
+        &json!({ "ok": true, "data": { "ok": true, "active_vm": cur } }),
     )
 }
 
@@ -918,6 +948,37 @@ fn strip_vm_record_cooldown_fields(r: &mut vm2_slot::jscompat_local::json::JsObj
     r.remove("temp_unschedulable_until");
     r.remove("temp_unschedulable_reason");
     r.remove("codex_limited_until");
+}
+
+#[cfg(test)]
+mod p1_5_deactivate_tests {
+    use super::*;
+
+    #[test]
+    fn p1_5_deactivate_propagates_non_not_found_unlink_error() {
+        let tmp = std::env::temp_dir().join(format!(
+            "kin-p1-5-deact-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(tmp.join("active.json/nested")).unwrap();
+        // Unlinking a directory fails (EISDIR / EPERM) — MUST propagate as Err, never Ok!
+        assert!(
+            remove_active_pointer_locked(&tmp.join("active.json")).is_err(),
+            "P1-5: non-NotFound unlink error must propagate"
+        );
+        // Missing file succeeds idempotently.
+        assert!(remove_active_pointer_locked(&tmp.join("missing.json")).is_ok());
+        // Regular file is removed cleanly.
+        let regular = tmp.join("ok.json");
+        std::fs::write(&regular, b"{}").unwrap();
+        assert!(remove_active_pointer_locked(&regular).is_ok());
+        assert!(!regular.exists());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
 
 #[cfg(test)]

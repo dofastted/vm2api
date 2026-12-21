@@ -227,6 +227,7 @@ pub(super) fn auth() -> axum::Extension<AuthContext> {
         user_id: None,
         vm_create_quota: None,
         buyer_owner: None,
+        key_scope: None,
         token: String::new(),
     })
 }
