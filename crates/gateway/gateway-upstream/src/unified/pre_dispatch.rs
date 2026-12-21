@@ -1243,20 +1243,39 @@ impl FailoverRunner {
             .as_ref()
             .map(|s| s.to_string())
             .or_else(|| facts.session_key.clone());
-        let effective_session_id_source = sched_identity.session_id_source;
-        let effective_parent_session_id = sched_identity.parent_session_id;
+        let mut effective_session_id_source = sched_identity.session_id_source;
+        let mut effective_parent_session_id = sched_identity.parent_session_id;
         let mut is_ephemeral_probe = sched_identity.is_ephemeral_probe;
         let mut has_stable_scheduler_session = sched_identity.has_stable_session;
         // Collapse `resp_1 -> resp_2 -> resp_3` `previous_response_id` chains back to the root session.
-        if let Some(root_sid) = previous_metadata
-            .as_ref()
-            .and_then(|meta| meta.root_session_id.as_ref())
+        // A child thread's continuation may drop its markers and present only the root it
+        // belongs to (guardian keeps a `guardian:<root>` cache key but still sends the root
+        // `session-id`); the owner-checked response restores the whole child identity.
+        if let Some(meta) = previous_metadata.as_ref()
+            && let Some(root_sid) = meta.root_session_id.as_ref()
             && (previous_id.is_none()
                 || (effective_session_id_source.as_deref() == Some("explicit")
-                    && previous_id == effective_pre_session_id.as_deref()
-                    && previous_id.is_some_and(is_valid_previous_response_id)))
+                    && ((previous_id == effective_pre_session_id.as_deref()
+                        && previous_id.is_some_and(is_valid_previous_response_id))
+                        || meta.subagent_parent.as_ref().is_some_and(|parent| {
+                            Some(parent) == effective_pre_session_id.as_ref()
+                                || Some(parent.as_str())
+                                    == gateway_proto::session_identity::codex_root_session_id(
+                                        &ctx.headers,
+                                        eff_body,
+                                        outer_body,
+                                    )
+                        }))))
         {
             effective_pre_session_id = Some(root_sid.clone());
+            // The chain keeps the identity it was recorded with, child or not.
+            if let Some(parent) = meta.subagent_parent.as_ref() {
+                effective_session_id_source = Some(CompactString::const_new("subagent"));
+                effective_parent_session_id = Some(parent.clone());
+            } else if effective_session_id_source.as_deref() == Some("subagent") {
+                effective_session_id_source = Some(CompactString::const_new("explicit"));
+                effective_parent_session_id = None;
+            }
         }
         // Resolve Gemini tool-continuation binding BEFORE `AcquireRequest` so tool-result
         // turns reuse the bound sticky `session_id` and stay on the same CRAGGemini account.
