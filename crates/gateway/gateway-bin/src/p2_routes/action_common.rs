@@ -433,6 +433,21 @@ impl<'a> ActionRisk<'a> {
                     self.guard = guard;
                     return Ok(true);
                 }
+                // A dedicated image key is priced and bound to one pool and model: only a downgrade
+                // that keeps both may go on.
+                PreDispatchDecision::Downgrade { pool_id, model, .. }
+                    if self.input.api_key.key_mode == gateway_store::KeyMode::ImageOnly =>
+                {
+                    if pool_id.is_none_or(|p| {
+                        Some(p.as_pool_id()) == self.input.resolved_pool_id.as_ref()
+                    }) && model.is_none_or(|m| m == self.input.model)
+                    {
+                        self.reviewed = Some(platform);
+                        self.guard = guard;
+                        return Ok(true);
+                    }
+                    Some(ImageRouteError::PolicyConflict.into_response())
+                }
                 PreDispatchDecision::Downgrade { pool_id, .. } => {
                     self.guard = guard;
                     let Some(pool_id) = pool_id else {

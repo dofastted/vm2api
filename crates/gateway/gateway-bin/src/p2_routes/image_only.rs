@@ -248,7 +248,7 @@ impl ImageRequest {
             selected.lease_id.clone(),
             selected.selected_node.node_key.clone(),
         ));
-        // A dedicated image key is bound to its pool, so a downgrade has nowhere to go.
+        // A conflicting downgrade is refused inside the review; an image key never reselects.
         let passed = risk.review(dp, &selected, &mut lease, deadline).await?;
         let (true, Some(mut lease)) = (passed, lease) else {
             return Err(ImageRouteError::PolicyConflict.into_response());
