@@ -10,17 +10,8 @@ import {
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { VIEW_TITLES } from '@/config/nav'
-import type { PoolBriefRef } from '@/types/panel-pools'
 import type { Vm, VmProxySnap } from '@/types/panel-vm'
-import {
-  ArrowDownWideNarrow,
-  ArrowUpNarrowWide,
-  CheckSquare,
-  Hash,
-  LayoutGrid,
-  List,
-  Palette,
-} from 'lucide-react'
+import { Plus, Download } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { consumeSubmitEnter } from '@/lib/submit-enter'
@@ -28,19 +19,10 @@ import { cn } from '@/lib/utils'
 import { useNow } from '@/hooks/use-now'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@/components/ui/select'
-import { Separator } from '@/components/ui/separator'
-import { Slider } from '@/components/ui/slider'
+import { Tabs } from '@/components/ui/tabs'
 import { ChoiceTiles } from '@/components/choice-tiles'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { EmptyState } from '@/components/empty-state'
-import { Main } from '@/components/layout/main'
 import { PageHeader } from '@/components/page-header'
 import { SlotIdentity } from '@/components/platform-chip'
 import { QueryGate } from '@/components/query-gate'
@@ -56,11 +38,8 @@ import {
   geminiPayloadIssue,
 } from '@/features/import/gemini-operations'
 import { GeminiStartupStatus } from '@/features/import/gemini-startup-status'
-import { buildNodePoolsIndex } from '@/features/pools/node-pool-badges'
-import { schedulerPoolsQueryOptions } from '@/features/pools/queries'
 import { proxiesQueryOptions } from '@/features/proxies/queries'
 import { GeminiMaintenanceLink } from '@/features/settings/gemini-maintenance-link'
-import { FleetPulse } from '@/features/vm/fleet-pulse'
 import {
   buildProxyMap,
   geminiSlot,
@@ -80,195 +59,28 @@ import {
   type VmBatchAction,
   type VmBatchSelection,
 } from '@/features/vm/vm-batch-model'
-import { useBoolFlag, VmHeatmapMatrix } from '@/features/vm/vm-heatmap-matrix'
-import {
-  readVmPageTheme,
-  VM_PAGE_THEMES,
-  writeVmPageTheme,
-  type VmPageTheme,
-} from '@/features/vm/vm-page-theme'
 import { vmPermsFor } from '@/features/vm/vm-perms'
-import { VmRack } from '@/features/vm/vm-rack'
-import type { RackSize } from '@/features/vm/vm-rack-blade'
-import {
-  buildRacks,
-  ZONES,
-  zoneCounts,
-  type VmZoneFilter,
-} from '@/features/vm/vm-rack-model'
-import {
-  filterVms,
-  KindFilterChips,
-  sortVms,
-  VmOpsSummaryStrip,
-  VmTable,
-  type VmKindFilter,
-  type VmSortKey,
-} from '@/features/vm/vm-table'
 import { GeminiDeleteDialog } from './gemini-delete-dialog'
 import { resetNotice } from './reset-start-copy'
 import { useVmWrite } from './use-vm-write'
 import { vmConfirmClass } from './vm-confirm-dialog'
 import { VmDeleteDialog } from './vm-delete-dialog'
 import { VmDialog } from './vm-dialog'
+import { pageRows, VmTable } from './vm-list-table'
+import { applicableSort, VmListToolbar } from './vm-list-toolbar'
+import { VmOverview, VmVendorTabs } from './vm-overview'
+import {
+  filterVms,
+  sortVms,
+  type VmZoneFilter,
+  type VmKindFilter,
+  type VmSortKey,
+} from './vm-table'
 import { VmWriteGuard } from './vm-write-guard'
 
 const CreateVmDialog = lazy(() =>
   import('./create-vm-dialog').then((m) => ({ default: m.CreateVmDialog }))
 )
-
-const SORT_CHIPS = [
-  ['slot', '编号顺序'],
-  ['status', '状态'],
-  ['name', '邮箱 / 名称'],
-  ['expiry', '订阅到期'],
-  ['remain', '5H 剩余'],
-  ['today', '今日花费 · 北京时间'],
-  ['total', '全周期总消耗'],
-  ['cache', '缓存命中'],
-] as const
-
-const SIZES: [RackSize, string, string][] = [
-  ['s', '小', '小卡：一屏看全队'],
-  ['m', '中', '中卡：日常巡检'],
-  ['l', '大', '大卡：逐台核对'],
-]
-
-const LS_VIEW = 'vm-list-view'
-const LS_SIZE = 'vm-rack-size'
-const LS_ZOOM = 'vm-list-zoom'
-export const SHOW_SLOT_CODE_STORAGE_KEY = 'kin.vm.show-slot-code'
-const ZOOM_MIN = 100
-const ZOOM_MAX = 200
-
-function readZoom(): number {
-  try {
-    const n = Number(localStorage.getItem(LS_ZOOM))
-    if (Number.isInteger(n) && n >= ZOOM_MIN && n <= ZOOM_MAX) return n
-  } catch {
-    // 隐私模式读不到时用 100%。
-  }
-  return ZOOM_MIN
-}
-
-function readPref<T extends string>(
-  key: string,
-  allowed: readonly T[],
-  fallback: T
-): T {
-  try {
-    const v = localStorage.getItem(key)
-    return allowed.includes(v as T) ? (v as T) : fallback
-  } catch {
-    return fallback
-  }
-}
-
-function writePref(key: string, value: string) {
-  try {
-    localStorage.setItem(key, value)
-  } catch {
-    // 隐私模式 / 配额满：本次会话内仍按内存状态生效。
-  }
-}
-
-export function VmThemeSwitch({
-  theme,
-  onChange,
-}: {
-  theme: VmPageTheme
-  onChange: (next: VmPageTheme) => void
-}) {
-  return (
-    <div
-      role='group'
-      aria-label='VM 页面主题风格'
-      data-vm-theme-switch
-      className='inline-flex items-center gap-0.5 rounded-lg border border-border/70 bg-muted/70 p-0.5'
-    >
-      <Palette
-        className='ms-1.5 me-0.5 size-3.5 shrink-0 text-muted-foreground'
-        aria-hidden
-      />
-      {VM_PAGE_THEMES.map((item) => (
-        <button
-          key={item.key}
-          type='button'
-          title={item.title}
-          aria-pressed={theme === item.key}
-          data-vm-theme-option={item.key}
-          onClick={() => onChange(item.key)}
-          className={cn(
-            'h-7 rounded-md px-2 text-xs font-medium transition-colors',
-            theme === item.key
-              ? 'bg-card text-foreground shadow-[0_1px_2px_oklch(0_0_0/12%),0_0_0_1px_var(--border)]'
-              : 'text-muted-foreground hover:text-foreground'
-          )}
-        >
-          {item.label}
-        </button>
-      ))}
-    </div>
-  )
-}
-
-function OpsZoneFilterStrip({
-  vms,
-  filter,
-  onFilter,
-}: {
-  vms: Vm[]
-  filter: VmZoneFilter
-  onFilter: (next: VmZoneFilter) => void
-}) {
-  const counts = useMemo(() => zoneCounts(vms), [vms])
-  const activeZones = ZONES.filter((z) => counts[z.key] > 0)
-  return (
-    <div
-      role='group'
-      aria-label='按状态分区筛选'
-      className='flex flex-wrap items-center gap-1.5 text-xs'
-    >
-      <button
-        type='button'
-        aria-pressed={filter === 'all'}
-        onClick={() => onFilter('all')}
-        className={cn(
-          'inline-flex h-6 items-center gap-1 rounded-[5px] border px-2 font-medium transition-colors',
-          filter === 'all'
-            ? 'border-foreground bg-foreground text-background'
-            : 'border-border bg-card text-muted-foreground hover:bg-muted hover:text-foreground'
-        )}
-      >
-        <span>全部</span>
-        <span className='font-mono tabular-nums'>{vms.length}</span>
-      </button>
-      {activeZones.map((z) => (
-        <button
-          key={z.key}
-          type='button'
-          title={z.hint}
-          aria-pressed={filter === z.key}
-          onClick={() => onFilter(filter === z.key ? 'all' : z.key)}
-          className={cn(
-            'inline-flex h-6 items-center gap-1.5 rounded-[5px] border px-2 font-medium transition-colors',
-            filter === z.key
-              ? 'border-foreground bg-foreground text-background'
-              : 'border-border bg-card text-muted-foreground hover:bg-muted hover:text-foreground'
-          )}
-        >
-          <span
-            aria-hidden
-            className='size-1.5 rounded-full'
-            style={{ backgroundColor: z.color }}
-          />
-          <span>{z.label}</span>
-          <span className='font-mono tabular-nums'>{counts[z.key]}</span>
-        </button>
-      ))}
-    </div>
-  )
-}
 
 export function VmListEmptyState({
   hasSlots,
@@ -305,11 +117,6 @@ export function VmListPage() {
   const isAdmin = me.data?.role === 'admin'
   const gemini = useQuery({ ...geminiInventoryOptions(), enabled: isAdmin })
   const proxies = useQuery({ ...proxiesQueryOptions(), enabled: isAdmin })
-  const schedulerPools = useQuery({
-    ...schedulerPoolsQueryOptions(),
-    enabled: isAdmin,
-    retry: false,
-  })
   usePoolSeatStream()
   const qc = useQueryClient()
   const [q, setQ] = useState('')
@@ -317,49 +124,8 @@ export function VmListPage() {
   const [kind, setKind] = useState<VmKindFilter>('all')
   const [supplierFilter, setSupplierFilter] =
     useState<SupplierFilterValue>('all')
-  const [vmTheme, setVmThemeState] = useState<VmPageTheme>(() =>
-    readVmPageTheme()
-  )
-  useEffect(() => {
-    if (typeof document !== 'undefined') {
-      document.title = `${VIEW_TITLES.vm} · vm2api`
-    }
-  }, [])
-  const setVmTheme = (next: VmPageTheme) => {
-    setVmThemeState(next)
-    writeVmPageTheme(next)
-    // 方案 3（热力卡片矩阵）默认落点为矩阵视图，切入后立即可见微卡热力矩阵，用户可再切回表格。
-    if (next === 'ops') setView('grid')
-  }
-  const [view, setViewState] = useState(() =>
-    readPref(LS_VIEW, ['grid', 'list'] as const, 'grid')
-  )
-  const [size, setSizeState] = useState(() =>
-    readPref(LS_SIZE, ['s', 'm', 'l'] as const, 'l')
-  )
-  const [zoom, setZoomState] = useState(readZoom)
-  const [showSlotCode, setShowSlotCode] = useBoolFlag(
-    SHOW_SLOT_CODE_STORAGE_KEY,
-    true
-  )
-  const setView = (next: 'grid' | 'list') => {
-    setViewState(next)
-    writePref(LS_VIEW, next)
-  }
-  const setSize = (next: RackSize) => {
-    setSizeState(next)
-    writePref(LS_SIZE, next)
-  }
-  const setZoom = (next: number) => {
-    const value = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, Math.round(next)))
-    setZoomState(value)
-    try {
-      localStorage.setItem(LS_ZOOM, String(value))
-    } catch {
-      // 写不进去只影响下次打开。
-    }
-  }
-  const [sort, setSort] = useState<VmSortKey>('slot')
+  const [page, setPage] = useState(1)
+  const [sort, setSort] = useState<VmSortKey>('default')
   const [dir, setDir] = useState<'asc' | 'desc'>('asc')
   const [resetTarget, setResetTarget] = useState<Vm | null>(null)
   const [resetMode, setResetMode] = useState<'keep' | 'traits'>('keep')
@@ -430,10 +196,6 @@ export function VmListPage() {
     () => buildProxyMap(proxies.data?.proxies),
     [proxies.data?.proxies]
   )
-  const poolsByNode = useMemo(
-    () => buildNodePoolsIndex(isAdmin ? schedulerPools.data : undefined),
-    [isAdmin, schedulerPools.data]
-  )
   const geminiHostKey = geminiInventory
     ? `${geminiInventory.available ? 1 : 0}|${geminiInventory.payload_issue ?? ''}|${geminiInventory.payload_state ?? ''}|${geminiInventory.release_activated ?? ''}|${geminiInventory.oauth_runtime_issue ?? ''}`
     : ''
@@ -458,7 +220,7 @@ export function VmListPage() {
       }
     >
   >(new Map())
-  const rawSlots = useMemo(() => {
+  const slots = useMemo(() => {
     if (!geminiInventory?.available) {
       geminiSlotCacheRef.current.clear()
       return vms
@@ -506,33 +268,6 @@ export function VmListPage() {
     geminiSlotCacheRef.current = nextCache
     return [...vms, ...geminiSlots]
   }, [vms, geminiInventory, proxyById, geminiHostKey, geminiClockNow])
-  const slotPoolsCacheRef = useRef<
-    Map<string, { raw: Vm; pools: PoolBriefRef[] | undefined; out: Vm }>
-  >(new Map())
-  const slots = useMemo(() => {
-    if (!poolsByNode.size) {
-      slotPoolsCacheRef.current.clear()
-      return rawSlots
-    }
-    const prevCache = slotPoolsCacheRef.current
-    const nextCache = new Map<
-      string,
-      { raw: Vm; pools: PoolBriefRef[] | undefined; out: Vm }
-    >()
-    const next = rawSlots.map((slot) => {
-      const pools = poolsByNode.get(slot.id)
-      const cached = prevCache.get(slot.id)
-      if (cached && cached.raw === slot && cached.pools === pools) {
-        nextCache.set(slot.id, cached)
-        return cached.out
-      }
-      const out = pools?.length ? { ...slot, pools } : slot
-      nextCache.set(slot.id, { raw: slot, pools, out })
-      return out
-    })
-    slotPoolsCacheRef.current = nextCache
-    return next
-  }, [rawSlots, poolsByNode])
   const poolQueue = vmsQ.data?.pool_queue
   const canCreate =
     me.data?.role === 'admin' ||
@@ -545,18 +280,26 @@ export function VmListPage() {
   const canBatch = canUseVmBatch(me.data?.role)
   const isAfoMode =
     me.data?.backend_mode === 'afo' || me.data?.afo_mode?.enabled === true
-  const supplierScoped = useMemo(
-    () => slots.filter((vm) => matchesSupplierFilter(vm, supplierFilter)),
-    [slots, supplierFilter]
-  )
+  const activeKind = !isAdmin && kind === 'gemini' ? 'all' : kind
   const scoped = useMemo(
-    () => filterVms(supplierScoped, '', 'all', kind),
-    [supplierScoped, kind]
+    () => filterVms(slots, '', 'all', activeKind),
+    [slots, activeKind]
   )
-  const list = useMemo(
-    () => sortVms(filterVms(supplierScoped, q, filter, kind), sort, dir),
-    [supplierScoped, q, filter, kind, sort, dir]
-  )
+  const list = useMemo(() => {
+    const filtered = filterVms(scoped, q, filter).filter((vm) =>
+      matchesSupplierFilter(vm, supplierFilter)
+    )
+    return sortVms(filtered, sort, dir)
+  }, [scoped, q, filter, supplierFilter, sort, dir])
+  function changeFilter(next: VmZoneFilter) {
+    setFilter(next)
+    setPage(1)
+  }
+  function clearFilters() {
+    setQ('')
+    changeFilter('all')
+    setSupplierFilter('all')
+  }
   const slotById = useMemo(
     () => new Map(slots.map((vm) => [vm.id, vm])),
     [slots]
@@ -585,13 +328,10 @@ export function VmListPage() {
     }
     return n
   }, [liveSelectedIds, visibleIdSet])
-  const isOpsTheme = vmTheme === 'ops'
-  const orderedVisibleIds = useMemo(() => {
-    if (view !== 'grid' || isOpsTheme) return list.map((vm) => vm.id)
-    return buildRacks(list, filter).flatMap((rack) =>
-      rack.zones.flatMap((z) => z.vms.map((vm) => vm.id))
-    )
-  }, [list, view, filter, isOpsTheme])
+  const orderedVisibleIds = useMemo(
+    () => pageRows(list, page).rows.map((vm) => vm.id),
+    [list, page]
+  )
   const orderedVisibleIdsRef = useRef(orderedVisibleIds)
   orderedVisibleIdsRef.current = orderedVisibleIds
   const selectAnchorRef = useRef(selectAnchor)
@@ -680,20 +420,20 @@ export function VmListPage() {
           全局排队 {poolQueue.global_queue_depth}/{poolQueue.queue_max}
         </span>
       ) : null}
-      <VmThemeSwitch theme={vmTheme} onChange={setVmTheme} />
+
       {isAdmin ? (
-        <Button asChild size={isOpsTheme ? 'sm' : 'default'} variant='outline'>
+        <Button asChild variant='outline'>
           <Link to='/import' search={{ tab: 'gemini' }}>
-            导入 Gemini
+            <Download /> 导入 Gemini
           </Link>
         </Button>
       ) : null}
-      {isAdmin && kind !== 'gemini' && geminiNeedsMaintenance ? (
+      {isAdmin && activeKind !== 'gemini' && geminiNeedsMaintenance ? (
         <GeminiMaintenanceLink />
       ) : null}
       {canCreate ? (
-        <Button size={isOpsTheme ? 'sm' : 'default'} onClick={openCreate}>
-          创建
+        <Button onClick={openCreate}>
+          <Plus /> 创建槽位
         </Button>
       ) : null}
     </div>
@@ -723,362 +463,171 @@ export function VmListPage() {
     resetInput.trim() === resetTarget.id &&
     resetVm.mutate({ id: resetTarget.id, mode: resetMode })
 
+  const refreshSlots = () => {
+    void vmsQ.refetch()
+    if (isAdmin) void gemini.refetch()
+  }
   const pageBody = (
     <VmWriteGuard>
-      <QueryGate
-        loading={vmsQ.isLoading}
-        error={vmsQ.error}
-        onRetry={() => void vmsQ.refetch()}
-        skeleton={<VmListSkeleton />}
+      <Tabs
+        value={activeKind}
+        className='@container/vms gap-3 sm:gap-5'
+        onValueChange={(next) => {
+          const nextKind = next as VmKindFilter
+          setKind(nextKind)
+          if (!applicableSort(sort, nextKind)) setSort('default')
+          exitBatchMode()
+          clearFilters()
+        }}
       >
-        {isAdmin && kind === 'gemini' && gemini.isError ? (
-          <div className='mb-3 space-y-1'>
-            <p role='alert' className='text-sm text-destructive'>
-              读取 Gemini 环境失败，可前往设置诊断宿主服务。
-            </p>
+        <VmVendorTabs vms={slots} showGoogle={isAdmin}>
+          {activeKind === 'gemini' && gemini.isError && (
             <GeminiMaintenanceLink />
-          </div>
-        ) : kind === 'gemini' && geminiInventory ? (
-          <div className='mb-3'>
-            <GeminiStartupStatus inventory={geminiInventory} />
-          </div>
-        ) : null}
-        {isOpsTheme ? (
-          <div className='mb-3 space-y-2'>
-            <VmOpsSummaryStrip vms={list} showSlotCode={showSlotCode} />
-            <OpsZoneFilterStrip
-              vms={scoped}
-              filter={filter}
-              onFilter={setFilter}
-            />
-          </div>
-        ) : (
-          <FleetPulse
-            className='mb-3'
-            vms={scoped}
-            filter={filter}
-            onFilter={setFilter}
-          />
-        )}
-        <search
-          aria-label='筛选与视图工具栏'
-          className={cn(
-            'flex flex-wrap items-center gap-2',
-            isOpsTheme ? 'mb-2.5' : 'mb-4'
           )}
-        >
-          <KindFilterChips
-            vms={slots}
-            kind={kind}
-            onChange={setKind}
-            showGemini={isAdmin}
-          />
-          <Separator
-            orientation='vertical'
-            className='mx-1 hidden h-5 sm:block'
-          />
-          <Input
-            className='h-8 w-full basis-full sm:w-64 sm:basis-auto'
-            type='search'
-            name='vm-filter'
-            autoComplete='off'
-            data-1p-ignore
-            data-lpignore='true'
-            data-bwignore
-            aria-label='搜索槽位'
-            placeholder='搜索编号 / 邮箱 / 名称 / 供应商 / 代理'
-            value={q}
-            onChange={(e) => setQ(e.target.value)}
-          />
-          <SupplierFilterSelect
-            slots={slots}
-            value={supplierFilter}
-            onChange={setSupplierFilter}
-            forceShow={isAfoMode}
-          />
-          <div className='flex flex-wrap items-center gap-1.5 sm:ms-auto sm:gap-2'>
-            {canBatch ? (
-              <>
-                <Button
-                  type='button'
-                  size='sm'
-                  variant={batchMode ? 'default' : 'outline'}
-                  aria-pressed={batchMode}
-                  className='gap-1.5'
-                  onClick={() => {
-                    if (batchMode) exitBatchMode()
-                    else setBatchMode(true)
-                  }}
-                >
-                  <CheckSquare className='size-3.5' />
-                  批量操作
-                </Button>
-                <Separator
-                  orientation='vertical'
-                  className='mx-0.5 hidden h-5 sm:block'
-                />
-              </>
+          <QueryGate
+            loading={
+              activeKind === 'gemini'
+                ? gemini.isLoading
+                : vmsQ.isLoading ||
+                  (!vmsQ.error &&
+                    isAdmin &&
+                    gemini.isLoading &&
+                    activeKind === 'all' &&
+                    !vms.length)
+            }
+            error={activeKind === 'gemini' ? gemini.error : vmsQ.error}
+            onRetry={refreshSlots}
+            skeleton={<VmListSkeleton />}
+          >
+            {activeKind === 'gemini' &&
+            geminiInventory &&
+            geminiNeedsMaintenance ? (
+              <GeminiStartupStatus inventory={geminiInventory} />
             ) : null}
-            <Button
-              type='button'
-              size='sm'
-              variant={showSlotCode ? 'default' : 'outline'}
-              aria-pressed={showSlotCode}
-              title={
-                showSlotCode
-                  ? '已显示槽位编号（如 vm-a-01 / g-01），点击隐藏'
-                  : '已隐藏槽位编号，点击显示'
-              }
-              className='gap-1.5'
-              onClick={() => setShowSlotCode(!showSlotCode)}
-            >
-              <Hash className='size-3.5' />
-              槽位编号
-            </Button>
-            {!(isOpsTheme && view === 'grid') ? (
-              <>
-                <Separator
-                  orientation='vertical'
-                  className='mx-0.5 hidden h-5 sm:block'
-                />
-                <span className='text-xs text-muted-foreground'>排序</span>
-                <Select
-                  value={sort}
-                  onValueChange={(next) => {
-                    setSort(next as VmSortKey)
-                    setDir(
-                      next === 'slot' ||
-                        next === 'name' ||
-                        next === 'status' ||
-                        next === 'expiry'
-                        ? 'asc'
-                        : 'desc'
-                    )
-                  }}
-                >
-                  <SelectTrigger
-                    size='sm'
-                    className='w-28'
-                    aria-label='排序字段'
-                  >
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent align='end'>
-                    {SORT_CHIPS.map(([key, label]) => (
-                      <SelectItem key={key} value={key}>
-                        {label}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-                <Button
-                  size='sm'
-                  variant='outline'
-                  title={dir === 'asc' ? '升序' : '降序'}
-                  aria-label={
-                    dir === 'asc' ? '当前升序，切到降序' : '当前降序，切到升序'
-                  }
-                  onClick={() => setDir(dir === 'asc' ? 'desc' : 'asc')}
-                >
-                  {dir === 'asc' ? (
-                    <ArrowUpNarrowWide />
-                  ) : (
-                    <ArrowDownWideNarrow />
-                  )}
+            {isAdmin && activeKind === 'all' && gemini.isError ? (
+              <p role='alert' className='mb-2 text-sm text-destructive'>
+                读取 Google 环境失败，当前仅显示其他厂牌。
+                <Button variant='link' onClick={() => void gemini.refetch()}>
+                  重试
                 </Button>
-              </>
+              </p>
             ) : null}
-            <Separator
-              orientation='vertical'
-              className='mx-1 hidden h-5 sm:block'
-            />
-            {view === 'grid' && !isOpsTheme ? (
-              <div
-                role='group'
-                aria-label='卡片大小'
-                className='inline-flex gap-0.5 rounded-lg bg-muted p-0.5'
-              >
-                {SIZES.map(([key, label, title]) => (
-                  <button
-                    key={key}
-                    type='button'
-                    title={title}
-                    aria-pressed={size === key}
-                    onClick={() => setSize(key)}
-                    className={cn(
-                      'h-7 min-w-8 rounded-md px-2 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground',
-                      size === key &&
-                        'bg-card text-foreground shadow-[0_1px_2px_oklch(0_0_0/12%),0_0_0_1px_var(--border)]'
-                    )}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-            ) : null}
-            {view === 'list' ? (
-              <div className='hidden items-center gap-2 md:flex'>
-                <span className='text-xs text-muted-foreground'>放大</span>
-                <Slider
-                  className='w-28'
-                  min={ZOOM_MIN}
-                  max={ZOOM_MAX}
-                  step={10}
-                  value={[zoom]}
-                  aria-label='列表放大'
-                  onValueChange={(next) => setZoom(next[0] ?? ZOOM_MIN)}
-                />
-                <span className='w-10 text-right font-mono text-xs text-muted-foreground tabular-nums'>
-                  {zoom}%
-                </span>
-              </div>
-            ) : null}
-            {isOpsTheme ? (
-              <div
-                role='group'
-                aria-label='热力矩阵视图切换'
-                data-vm-heat-view-switch
-                className='inline-flex overflow-hidden rounded-[5px] border border-border'
-              >
-                <button
-                  type='button'
-                  aria-pressed={view === 'grid'}
-                  onClick={() => setView('grid')}
-                  className={cn(
-                    'inline-flex h-7 items-center gap-1.5 px-2.5 text-xs font-medium transition-colors',
-                    view === 'grid'
-                      ? 'bg-foreground text-background'
-                      : 'bg-transparent text-muted-foreground hover:bg-muted hover:text-foreground'
-                  )}
-                >
-                  <LayoutGrid className='size-3.5' />
-                  矩阵
-                </button>
-                <button
-                  type='button'
-                  aria-pressed={view === 'list'}
-                  onClick={() => setView('list')}
-                  className={cn(
-                    'inline-flex h-7 items-center gap-1.5 border-l border-border px-2.5 text-xs font-medium transition-colors',
-                    view === 'list'
-                      ? 'bg-foreground text-background'
-                      : 'bg-transparent text-muted-foreground hover:bg-muted hover:text-foreground'
-                  )}
-                >
-                  <List className='size-3.5' />
-                  表格
-                </button>
-              </div>
-            ) : (
-              <>
-                <Button
-                  size='sm'
-                  variant={view === 'list' ? 'default' : 'outline'}
-                  aria-pressed={view === 'list'}
-                  aria-label='列表视图'
-                  title='列表'
-                  onClick={() => setView('list')}
-                >
-                  <List />
-                </Button>
-                <Button
-                  size='sm'
-                  variant={view === 'grid' ? 'default' : 'outline'}
-                  aria-pressed={view === 'grid'}
-                  aria-label='网格视图'
-                  title='网格'
-                  onClick={() => setView('grid')}
-                >
-                  <LayoutGrid />
-                </Button>
-              </>
-            )}
-          </div>
-        </search>
-        {canBatch && batchMode ? (
-          <VmBatchBar
-            visibleVms={list}
-            selectedVms={selectedVms}
-            hiddenSelectedCount={hiddenSelectedCount}
-            perms={batchPerms}
-            onSelectIds={(ids, mode) => {
-              if (mode === 'replace') {
-                setSelectedIds(new Set(ids))
-                setSelectAnchor(null)
-                return
-              }
-              const allIn =
-                ids.length > 0 && ids.every((id) => liveSelectedIds.has(id))
-              setSelectedIds((prev) => {
-                const next = new Set(prev)
-                for (const id of ids) {
-                  if (allIn) next.delete(id)
-                  else next.add(id)
-                }
-                return next
-              })
-            }}
-            onClear={() => {
-              setSelectedIds(new Set())
-              setSelectAnchor(null)
-            }}
-            onTrigger={(nextAction, button) => {
-              batchTrigger.current = button
-              setBatchAction(nextAction)
-            }}
-            onExit={exitBatchMode}
-            exitRef={batchExit}
-          />
-        ) : null}
-        <VmActionsProvider
-          slots={slots}
-          onReset={perms.admin ? handleOpenReset : undefined}
-          onDelete={perms.remove ? handleOpenDelete : undefined}
-        >
-          {list.length ? (
-            view === 'grid' ? (
-              isOpsTheme ? (
-                <VmHeatmapMatrix
-                  vms={list}
-                  showSlotCode={showSlotCode}
-                  selection={batchSelection}
-                />
-              ) : (
-                <VmRack
-                  vms={list}
-                  filter={filter}
-                  size={size}
-                  showSlotCode={showSlotCode}
-                  theme={vmTheme}
-                  selection={batchSelection}
-                  onCreate={canCreate ? openCreate : undefined}
-                />
-              )
-            ) : (
-              <VmTable
-                vms={list}
-                zoom={zoom}
-                showSlotCode={showSlotCode}
-                theme={vmTheme}
-                hideSummary={isOpsTheme}
-                selection={batchSelection}
-              />
-            )
-          ) : (
-            <VmListEmptyState
-              hasSlots={slots.length > 0}
-              canCreate={canCreate}
-              onClearFilters={() => {
-                setQ('')
-                setFilter('all')
-                setKind('all')
-                setSupplierFilter('all')
+            <VmOverview vms={scoped} filter={filter} onFilter={changeFilter} />
+            <section
+              className='mt-3 min-w-0 [--vm-offset:calc(var(--app-header-height)+var(--vm-toolbar-height,56px)+8px)] sm:mt-5 @min-[920px]/vms:rounded-xl @min-[920px]/vms:border @min-[920px]/vms:bg-card @min-[920px]/vms:shadow-xs @min-[920px]/vms:[--vm-offset:112px] [&_:focus:not(search_*)]:scroll-mt-[var(--vm-offset)]'
+              onFocusCapture={({ currentTarget, target }) => {
+                // React 也会转发 Portal 的焦点事件，弹窗和工具栏自行管理滚动。
+                if (
+                  !currentTarget.contains(target) ||
+                  target.closest(
+                    'search, [role="dialog"], [role="alertdialog"], [data-radix-popper-content-wrapper]'
+                  )
+                )
+                  return
+                target.scrollIntoView({ block: 'nearest' })
               }}
-              onCreate={openCreate}
-            />
-          )}
-        </VmActionsProvider>
-      </QueryGate>
+            >
+              <VmListToolbar
+                kind={activeKind}
+                q={q}
+                onSearch={(value) => {
+                  setQ(value)
+                  setPage(1)
+                }}
+                filter={filter}
+                onFilter={changeFilter}
+                sort={sort}
+                dir={dir}
+                onSort={(key, direction) => {
+                  setSort(key)
+                  setDir(direction)
+                  setPage(1)
+                }}
+                canBatch={canBatch}
+                batchMode={batchMode}
+                onBatch={() => {
+                  if (batchMode) exitBatchMode()
+                  else setBatchMode(true)
+                }}
+                refreshing={vmsQ.isFetching || (isAdmin && gemini.isFetching)}
+                onRefresh={refreshSlots}
+              >
+                <SupplierFilterSelect
+                  slots={scoped}
+                  value={supplierFilter}
+                  onChange={(value) => {
+                    setSupplierFilter(value)
+                    setPage(1)
+                  }}
+                  forceShow={isAfoMode}
+                />
+              </VmListToolbar>
+              {canBatch && batchMode ? (
+                <VmBatchBar
+                  visibleVms={list}
+                  pageIds={orderedVisibleIds}
+                  selectedVms={selectedVms}
+                  hiddenSelectedCount={hiddenSelectedCount}
+                  perms={batchPerms}
+                  onSelectIds={(ids, mode) => {
+                    if (mode === 'replace') {
+                      setSelectedIds(new Set(ids))
+                      setSelectAnchor(null)
+                      return
+                    }
+                    const allIn =
+                      ids.length > 0 &&
+                      ids.every((id) => liveSelectedIds.has(id))
+                    setSelectedIds((prev) => {
+                      const next = new Set(prev)
+                      for (const id of ids) {
+                        if (allIn) next.delete(id)
+                        else next.add(id)
+                      }
+                      return next
+                    })
+                  }}
+                  onClear={() => {
+                    setSelectedIds(new Set())
+                    setSelectAnchor(null)
+                  }}
+                  onTrigger={(nextAction, button) => {
+                    batchTrigger.current = button
+                    setBatchAction(nextAction)
+                  }}
+                  onExit={exitBatchMode}
+                  exitRef={batchExit}
+                />
+              ) : null}
+              <VmActionsProvider
+                slots={slots}
+                onReset={perms.admin ? handleOpenReset : undefined}
+                onDelete={perms.remove ? handleOpenDelete : undefined}
+              >
+                {list.length ? (
+                  <VmTable
+                    vms={list}
+                    maxTokens={scoped.reduce(
+                      (peak, vm) => Math.max(peak, vm.today_tokens ?? 0),
+                      0
+                    )}
+                    page={page}
+                    onPage={setPage}
+                    selection={batchSelection}
+                  />
+                ) : (
+                  <VmListEmptyState
+                    hasSlots={scoped.length > 0}
+                    canCreate={canCreate}
+                    onClearFilters={clearFilters}
+                    onCreate={openCreate}
+                  />
+                )}
+              </VmActionsProvider>
+            </section>
+          </QueryGate>
+        </VmVendorTabs>
+      </Tabs>
       <ConfirmDialog
         open={!!resetTarget && perms.admin}
         onOpenChange={(open) => {
@@ -1092,10 +641,7 @@ export function VmListPage() {
         desc={
           resetTarget ? (
             <>
-              <SlotTargetHead
-                target={resetTarget}
-                showSlotCode={showSlotCode}
-              />
+              <SlotTargetHead target={resetTarget} />
               <p className='mt-2'>换用当前 kernel、cli-node 与 Go 遥测容器。</p>
             </>
           ) : (
@@ -1136,7 +682,7 @@ export function VmListPage() {
           vm={deletingVm}
           vms={vms}
           returnFocusRef={actionReturnRef}
-          showSlotCode={showSlotCode}
+          showSlotCode
           onClose={() =>
             setDeleteTarget((current) =>
               current === deleteTarget ? null : current
@@ -1209,51 +755,17 @@ export function VmListPage() {
     </VmWriteGuard>
   )
 
-  if (isOpsTheme) {
-    return (
-      <Main
-        fluid
-        data-vm-theme='ops'
-        className='vm-theme-ops bg-background text-foreground'
-      >
-        <header className='mb-2.5 flex min-h-[42px] flex-wrap items-center justify-between gap-2 border-b border-[color:var(--hairline)] pb-2'>
-          <div className='flex min-w-0 items-baseline gap-2.5'>
-            <h1 className='text-[15px] font-semibold tracking-[-0.01em] break-words'>
-              {VIEW_TITLES.vm}
-            </h1>
-            <span className='hidden text-xs text-muted-foreground sm:inline'>
-              热力卡片矩阵
-            </span>
-          </div>
-          {headerExtra}
-        </header>
-        {pageBody}
-      </Main>
-    )
-  }
-
   return (
-    <PageHeader
-      title={VIEW_TITLES.vm}
-      description='槽位和账号用量。按服务器分机架、按状态分区；未探测的额度不会冒充可用。'
-      fluid
-      extra={headerExtra}
-    >
+    <PageHeader title={VIEW_TITLES.vm} fluid extra={headerExtra}>
       {pageBody}
     </PageHeader>
   )
 }
 
-function SlotTargetHead({
-  target,
-  showSlotCode,
-}: {
-  target: Vm
-  showSlotCode: boolean
-}) {
+function SlotTargetHead({ target }: { target: Vm }) {
   return (
     <p className='flex min-w-0 items-center gap-1.5'>
-      <SlotIdentity vm={target} compact showSlotCode={showSlotCode} />
+      <SlotIdentity vm={target} compact showSlotCode />
       <span className='shrink-0 text-muted-foreground'>· {target.id}</span>
     </p>
   )

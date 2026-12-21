@@ -21,7 +21,7 @@ import { VmLifetimeMetric } from '@/features/vm/detail-section-primitives'
 import { VmStatusBoard } from '@/features/vm/detail-status-board'
 import type { VmTodayCounts } from '@/features/vm/detail-today'
 import { VmPersonaEditor } from '@/features/vm/persona-editor'
-import { codexWindowMode } from '@/features/vm/vm-rack-model'
+import { codexWindowMode } from '@/features/vm/vm-windows'
 
 type VmOverviewTabProps = {
   vm: Vm

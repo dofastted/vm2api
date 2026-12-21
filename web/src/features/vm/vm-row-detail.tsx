@@ -28,12 +28,7 @@ import {
   SLOT_LABEL,
 } from '@/lib/vm-health'
 import { platformLabel, slotCodeOf, slotRawEmail } from '@/lib/vm-kind'
-import {
-  claudeTier,
-  credentialStatus,
-  poolStatus,
-  vmSessionOccupancy,
-} from '@/lib/vm-status'
+import { claudeTier, credentialStatus, poolStatus } from '@/lib/vm-status'
 import {
   usageAccountForVm,
   vmCacheHitPct,
@@ -44,21 +39,25 @@ import {
 } from '@/lib/vm-usage'
 import { Button } from '@/components/ui/button'
 import { StatusMark } from '@/components/status-mark'
+import { meQueryOptions } from '@/features/auth/queries'
+import { ProxyChip } from '@/features/proxies/proxy-chip'
 import { AutoStopBadge } from './auto-stop-badge'
 import { CredentialLifecycleStrip } from './credential-lifecycle-panel'
 import { GeminiRowDetailQuota } from './gemini-account-quota'
-import { geminiCapacity } from './gemini-slot'
+import { SchedulableSwitch, vmSchedulableProps } from './schedulable-switch'
 import { riskFg } from './usage-meter'
 import {
   ClaudeQuotaObservations,
   VmQuotaActions,
   WindowBar,
 } from './usage-windows'
+import { batchActionPermissions } from './vm-action-permissions'
 import { useVmActions } from './vm-actions-context'
-import type { VmPageTheme } from './vm-page-theme'
+import { VmRentedMark } from './vm-owner-line'
 import { useVmPerms } from './vm-perms'
-import { summaryWindows, vmWindows } from './vm-rack-model'
 import { vmHealthQueryOptions, type VmHealthRange } from './vm-stats-model'
+import { listOccupancy } from './vm-table'
+import { codexWindowMode, summaryWindows, vmWindows } from './vm-windows'
 import { windowTiming } from './window-timing'
 
 const CARD = 'min-w-0 rounded-lg border bg-card p-3'
@@ -245,15 +244,7 @@ function HealthCard({ vm }: { vm: Vm }) {
   )
 }
 
-function WindowsCard({
-  vm,
-  now,
-  theme = 'default',
-}: {
-  vm: Vm
-  now: number
-  theme?: VmPageTheme
-}) {
+function WindowsCard({ vm, now }: { vm: Vm; now: number }) {
   const hasToken = Boolean(vm.has_token)
   const windows = vmWindows(vm, now)
   const geminiUnprobeable =
@@ -270,7 +261,7 @@ function WindowsCard({
           {vm.gemini?.auth_method === 'api_key'
             ? 'API Key 按量计费'
             : geminiUnprobeable
-              ? '不支持前置额度探测 · 按实际请求判定'
+              ? '额度未知，按实际请求判断'
               : '竖线 = 时间进度 · 节奏 = 用量% ÷ 时间%'}
         </span>
       </div>
@@ -402,9 +393,7 @@ function WindowsCard({
               </div>
             </div>
           ) : null}
-          {vm.gemini ? (
-            <GeminiRowDetailQuota vm={vm} now={now} theme={theme} />
-          ) : null}
+          {vm.gemini ? <GeminiRowDetailQuota vm={vm} now={now} /> : null}
         </div>
       )}
       <div className='mt-3 border-t pt-2.5'>
@@ -435,12 +424,16 @@ function CostCard({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
       tokens: today.tok,
       cost: today.today,
     },
-    {
-      label: '5H',
-      req: Number(acc.window_5h_requests ?? 0) || null,
-      tokens: ledger[0].tokens,
-      cost: ledger[0].cost,
-    },
+    ...(codexWindowMode(vm) === 'weekly_only'
+      ? []
+      : [
+          {
+            label: '5H',
+            req: Number(acc.window_5h_requests ?? 0) || null,
+            tokens: ledger[0].tokens,
+            cost: ledger[0].cost,
+          },
+        ]),
     {
       label: '7 天额度窗口',
       req: week.req || null,
@@ -665,6 +658,45 @@ function RowDetailAccountStatus({ vm }: { vm: Vm }) {
   )
 }
 
+function QuickLookScheduling({ vm }: { vm: Vm }) {
+  const { data: me } = useQuery(meQueryOptions())
+  const { label, used, max, unlimited } = listOccupancy(vm)
+  const level = vm.schedule_level
+  return (
+    <div className='mb-3 flex flex-wrap items-center gap-x-4 gap-y-2 text-xs tabular-nums'>
+      <span>在途 {vm.inflight ?? '—'}</span>
+      <span>排队 {vm.queue_depth ?? '—'}</span>
+      <span>
+        调度等级{' '}
+        {level != null && level >= 1 && level <= 10 ? `P${level}` : '—'}
+      </span>
+      <span>
+        {label} {used ?? '—'} / {unlimited ? '不限' : (max ?? '—')}
+      </span>
+      {batchActionPermissions(me?.role).schedule && (
+        <span className='inline-flex items-center gap-2'>
+          调度
+          <SchedulableSwitch {...vmSchedulableProps(vm)} />
+        </span>
+      )}
+      {me?.role === 'admin' && (
+        <>
+          <VmRentedMark vm={vm} />
+          {!vm.gemini && (
+            <span className='inline-flex min-w-0 items-center gap-1'>
+              出口
+              <ProxyChip
+                vm={vm}
+                className='focus-visible:ring-2 focus-visible:ring-ring'
+              />
+            </span>
+          )}
+        </>
+      )}
+    </div>
+  )
+}
+
 function GeminiQuickLookSummary({
   vm,
   onOpenDetail,
@@ -698,8 +730,6 @@ function GeminiQuickLookSummary({
           ? geminiPlanLabel(env.account) || 'Google OAuth'
           : 'API Key'}
       </span>
-      <span>在途 {geminiCapacity(vm)}</span>
-      <span>排队 {vm.queue_depth ?? '—'}</span>
       <span>
         今日请求{' '}
         {env.usage?.today_requests == null
@@ -748,7 +778,6 @@ function QuickLookSummary({
   }
   const quickWindows = summaryWindows(vm, now)
   const today = vmTodayStats(vm, accounts)
-  const occ = vmSessionOccupancy(vm)
   const tier = claudeTier(vm)
   const statusTone = poolStatus(vm)
 
@@ -814,15 +843,6 @@ function QuickLookSummary({
             {tier.key !== 'none' ? tier.label || tier.text : platformLabel(vm)}
           </dd>
         </div>
-        {occ ? (
-          <div className='flex items-center gap-1.5'>
-            <dt className='text-muted-foreground'>占用</dt>
-            <dd className='font-mono font-medium tabular-nums'>
-              {occ.kind === 'gemini' ? '在途' : occ.label} {occ.used ?? '—'} /{' '}
-              {occ.max ?? '不限'}
-            </dd>
-          </div>
-        ) : null}
         <div className='flex items-center gap-1.5'>
           <dt className='text-muted-foreground'>今日请求</dt>
           <dd className='font-mono font-medium tabular-nums'>
@@ -850,16 +870,13 @@ export function VmRowDetail({
   now,
   onOpenDetail,
   id,
-  theme = 'default',
 }: {
   vm: Vm
   accounts?: UsageAccountRow[]
   now: number
   onOpenDetail: () => void
   id: string
-  theme?: VmPageTheme
 }) {
-  const isOps = theme === 'ops'
   const perms = useVmPerms()
   return (
     <div
@@ -868,14 +885,13 @@ export function VmRowDetail({
       aria-label={`${vm.id} 明细`}
       className={cn(
         'animate-vm-row-detail-in border-b py-3 pr-3 sm:pr-4',
-        isOps
-          ? 'border-border bg-[color:var(--ops-drawer-bg)] pl-3 sm:pl-4'
-          : 'border-border/40 bg-muted/40 pl-3 sm:pl-12'
+        'border-border/40 bg-muted/40 pl-3 sm:pl-12'
       )}
     >
       <div className='mb-2 flex flex-wrap items-center justify-between gap-2'>
         <RowDetailAccountStatus vm={vm} />
       </div>
+      <QuickLookScheduling vm={vm} />
       <QuickLookSummary
         vm={vm}
         accounts={accounts}
@@ -895,7 +911,7 @@ export function VmRowDetail({
       ) : null}
       <div className='grid min-w-0 gap-3 lg:grid-cols-[1.3fr_1fr_1.1fr]'>
         <HealthCard vm={vm} />
-        <WindowsCard vm={vm} now={now} theme={theme} />
+        <WindowsCard vm={vm} now={now} />
         <CostCard vm={vm} accounts={accounts} />
       </div>
     </div>
