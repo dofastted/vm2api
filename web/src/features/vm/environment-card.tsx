@@ -32,11 +32,9 @@ export function VmEnvironmentCard({
 }: VmEnvironmentCardProps) {
   const now = useNow()
   const current = String(vm.timezone || '')
-  const [edit, setEdit] = useState<{ id: string; zone: string } | null>(null)
-  const draft = edit && edit.id === vm.id ? edit.zone : current
-  useEffect(() => {
-    if (edit && (edit.id !== vm.id || edit.zone === current)) setEdit(null)
-  }, [edit, vm.id, current])
+  const [draft, setDraft] = useState(current)
+  // 槽位切换或后端回写新时区后，草稿跟随服务端值重置。
+  useEffect(() => setDraft(current), [current])
 
   const proxyZone = validTimezone(proxy?.geo?.timezone)
   const geoText = [proxy?.geo?.country, proxy?.geo?.city]
@@ -86,7 +84,7 @@ export function VmEnvironmentCard({
           <div className='w-full max-w-[320px] space-y-2'>
             <TimezonePicker
               value={draft}
-              onChange={(zone) => setEdit({ id: vm.id, zone })}
+              onChange={setDraft}
               disabled={saving}
             />
             <div className='flex flex-wrap gap-2'>
@@ -111,10 +109,7 @@ export function VmEnvironmentCard({
                         ? '代理出口时区不可用'
                         : '代理还没有地理位置，先在代理池检测'
                 }
-                onClick={() => {
-                  setEdit(null)
-                  onFollowProxy()
-                }}
+                onClick={onFollowProxy}
               >
                 跟随代理时区
               </Button>

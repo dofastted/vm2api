@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type RefObject } from 'react'
-import { useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQueryClient } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
@@ -24,13 +24,7 @@ import {
   trackedGeminiMutationOptions,
 } from '@/features/import/gemini-operations'
 import { dashboardQueryOptions } from '@/features/overview/queries'
-import {
-  vmQueryOptions,
-  vmsListQueryOptions,
-  useSlotAccount,
-} from '@/features/vm/queries'
-import { vmConfirmClass } from '@/features/vm/vm-confirm-dialog'
-import { useVmWrite } from './use-vm-write'
+import { vmQueryOptions, vmsListQueryOptions } from '@/features/vm/queries'
 import { VmDialog } from './vm-dialog'
 import { VmDialogActions } from './vm-dialog-actions'
 
@@ -41,7 +35,6 @@ const PRESETS: ReadonlyArray<[string, number]> = [
 ]
 
 function ClearManualExpiry({
-  account,
   vm,
   isPending,
   onClear,
@@ -50,7 +43,6 @@ function ClearManualExpiry({
   inputRef,
   returnFocusRef,
 }: {
-  account: string
   vm: Vm
   isPending: boolean
   onClear: () => void
@@ -63,18 +55,13 @@ function ClearManualExpiry({
     vm.subscription_expires_source === 'manual'
       ? vm.subscription_expires_at
       : null
-  const [target, setTarget] = useState<{
-    date: string
-    account: string
-  } | null>(null)
+  const [target, setTarget] = useState<string | null>(null)
   const clearBtnRef = useRef<HTMLButtonElement>(null)
-  const stale =
-    target !== null &&
-    (target.date !== manualDate || target.account !== account)
+  const stale = target !== null && target !== manualDate
   useEffect(() => {
     if (!stale || isPending) return
     setTarget(null)
-    toast.warning('账号或手工日期已变更，清除确认已取消，请重新核对。')
+    toast.warning('手工日期已变更，清除确认已取消，请核对最新日期。')
   }, [stale, isPending])
   return (
     <>
@@ -86,7 +73,7 @@ function ClearManualExpiry({
           disabled={isPending}
           onClick={() => {
             onReset()
-            setTarget({ date: manualDate, account })
+            setTarget(manualDate)
           }}
         >
           清除手工日期
@@ -95,9 +82,8 @@ function ClearManualExpiry({
       <ConfirmDialog
         open={target !== null && (!stale || isPending)}
         onOpenChange={(next) => !next && setTarget(null)}
-        className={vm.gemini ? undefined : vmConfirmClass}
         title='清除手工日期？'
-        desc={`清除 ${vm.name || vm.id} 的手工日期 ${target?.date ?? ''} 并恢复自动读取。`}
+        desc={`清除 ${vm.name || vm.id} 的手工日期 ${target ?? ''} 并恢复自动读取。`}
         confirmText='确认清除'
         destructive
         isLoading={isPending}
@@ -129,13 +115,11 @@ function ClearManualExpiry({
 export function SubscriptionExpiryDialog({
   vm,
   beginWrite,
-  preserveDraft = false,
   open,
   onOpenChange,
   returnFocusRef,
 }: {
   vm: Vm | null
-  preserveDraft?: boolean
   beginWrite?: BeginGeminiWrite
   open: boolean
   onOpenChange: (open: boolean) => void
@@ -143,38 +127,33 @@ export function SubscriptionExpiryDialog({
 }) {
   const qc = useQueryClient()
   const inputRef = useRef<HTMLInputElement>(null)
-  const retain = Boolean(vm?.gemini || preserveDraft)
-  const identity = vm?.id
-  const account = useSlotAccount(vm).key
-  const [draft, setDraft] = useState<{
+  const [dateValue, setDateValue] = useState('')
+  const initializedVmIdRef = useRef<string | null>(null)
+  const vmId = vm?.id ?? null
+  const [geminiDraft, setGeminiDraft] = useState<{
     id: string
-    account: string
     date: string
     manualAtStart: boolean
-    expired?: boolean
   } | null>(null)
-  const accountChanged =
-    !!draft &&
-    draft.id === identity &&
-    (draft.expired || draft.account !== account)
 
   useEffect(() => {
-    if (!retain && !open) setDraft(null)
-    else if (accountChanged && !draft.expired)
-      setDraft({ ...draft, expired: true })
-  }, [open, retain, accountChanged, draft])
+    if (!open || !vm || !vmId || vm.gemini) {
+      initializedVmIdRef.current = null
+      return
+    }
+    if (initializedVmIdRef.current === vmId) return
+    initializedVmIdRef.current = vmId
+    setDateValue(subscriptionDateInputValue(vm))
+  }, [open, vm, vmId])
+
   const submitting = useRef(false)
   const hasManual = vm?.subscription_expires_source === 'manual'
   const removed =
-    retain &&
-    !accountChanged &&
-    draft &&
-    draft.id === identity &&
-    draft.manualAtStart &&
+    vm?.gemini &&
+    geminiDraft?.id === vm.id &&
+    geminiDraft.manualAtStart &&
     !hasManual
-  const { mutate, isPending, error, reset } = useVmWrite(
-    preserveDraft && !vm?.gemini ? vm?.id : undefined,
-    (value: string | null) => (value ? '保存订阅到期日期' : '清除手工到期日期'),
+  const { mutate, isPending, error, reset } = useMutation(
     trackedGeminiMutationOptions(beginWrite, {
       write: (value: string | null) => {
         if (!vm?.gemini) return
@@ -193,14 +172,11 @@ export function SubscriptionExpiryDialog({
           )
           return { kind: 'gemini' as const, updated }
         }
-        const receipt = await api<{ vm?: Vm; vm_id?: string; id?: string }>(
-          `/api/panel/vms/${encodeURIComponent(vm.id)}`,
-          {
-            method: 'PATCH',
-            body: JSON.stringify({ subscription_expires_at: nextValue }),
-          }
-        )
-        return { ...receipt, kind: 'vm' as const }
+        await api(`/api/panel/vms/${encodeURIComponent(vm.id)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ subscription_expires_at: nextValue }),
+        })
+        return { kind: 'vm' as const }
       },
       onSuccess: async (res) => {
         if (!vm) return
@@ -229,12 +205,12 @@ export function SubscriptionExpiryDialog({
 
   function saveExpiry(value: string | null) {
     // 同一事件循环内按钮尚未禁用，保存与清除共用同步锁。
-    if (submitting.current || isPending || (value && accountChanged)) return
+    if (submitting.current || isPending) return
     submitting.current = true
     mutate(value, {
       // 逐次回调只在原弹窗仍挂载时运行，卸载后的反馈由写请求上下文负责。
       onSuccess: () => {
-        setDraft(null)
+        setGeminiDraft(null)
         toast.success(value ? '已保存订阅到期时间' : '已清除手工订阅到期时间')
         onOpenChange(false)
       },
@@ -243,24 +219,21 @@ export function SubscriptionExpiryDialog({
       },
     })
   }
-  const date =
-    draft && draft.id === identity && !accountChanged
-      ? draft.date
+  const date = vm.gemini
+    ? geminiDraft?.id === vm.id
+      ? geminiDraft.date
       : subscriptionDateInputValue(vm)
-  const changeDate = (value: string) =>
-    setDraft(
-      value === subscriptionDateInputValue(vm)
-        ? null
-        : {
-            id: vm.id,
-            account,
-            date: value,
-            manualAtStart:
-              draft?.id === vm.id && !accountChanged
-                ? draft.manualAtStart
-                : hasManual,
-          }
-    )
+    : dateValue
+  const changeDate = (value: string) => {
+    if (vm.gemini)
+      setGeminiDraft({
+        id: vm.id,
+        date: value,
+        manualAtStart:
+          geminiDraft?.id === vm.id ? geminiDraft.manualAtStart : hasManual,
+      })
+    else setDateValue(value)
+  }
   const trimmedDate = date.trim()
   const oauthUntil =
     isCodexVm(vm) && !vm.gemini ? vm.chatgpt_subscription_active_until : null
@@ -280,11 +253,6 @@ export function SubscriptionExpiryDialog({
       onOpenChange={(next) => !submitting.current && onOpenChange(next)}
     >
       <div className='grid gap-3 py-1'>
-        {accountChanged && (
-          <p role='alert' className='text-sm text-destructive'>
-            账号已更换，原草稿已失效。请核对当前账号并重新选择日期。
-          </p>
-        )}
         {removed ? (
           <p role='alert' className='text-sm text-destructive'>
             手工日期已被清除。下方保留本地草稿，保存将重新设置到期日期。
@@ -333,8 +301,7 @@ export function SubscriptionExpiryDialog({
       <VmDialogActions pending={isPending}>
         {open && (
           <ClearManualExpiry
-            key={identity}
-            account={account}
+            key={vmId}
             vm={vm}
             inputRef={inputRef}
             returnFocusRef={returnFocusRef}
@@ -344,13 +311,13 @@ export function SubscriptionExpiryDialog({
             onClear={() => saveExpiry(null)}
           />
         )}
-        {retain && draft?.id === vm.id && (
+        {vm.gemini && geminiDraft?.id === vm.id && (
           <Button
             variant='outline'
             size='sm'
             disabled={isPending}
             onClick={() => {
-              setDraft(null)
+              setGeminiDraft(null)
               onOpenChange(false)
             }}
           >
@@ -359,12 +326,7 @@ export function SubscriptionExpiryDialog({
         )}
         <Button
           size='sm'
-          disabled={
-            accountChanged ||
-            !trimmedDate ||
-            trimmedDate < '2000-01-01' ||
-            trimmedDate > '2100-12-31'
-          }
+          disabled={!trimmedDate}
           loading={isPending}
           onClick={() => saveExpiry(trimmedDate)}
         >

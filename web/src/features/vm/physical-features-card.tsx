@@ -21,6 +21,7 @@ import { isCodexVm, isHostRuntimeVm } from '@/lib/vm-kind'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import {
   classifyGeoSource,
   formatGeminiGeoLocation,
@@ -28,8 +29,6 @@ import {
   shortFingerprintValue,
 } from '@/features/import/gemini-identity-section'
 import { Field } from '@/features/vm/detail-section-primitives'
-import { useBoundConfirm } from './use-vm-write'
-import { VmConfirmDialog } from './vm-confirm-dialog'
 
 function dash(value: unknown, empty = '未采集') {
   if (value == null) return empty
@@ -147,10 +146,7 @@ function CodexPhysicalFeaturesCard({
   resetting?: boolean
   onResetFingerprint?: () => Promise<boolean> | void
 }) {
-  const [resetDialogOpen, setResetDialogOpen] = useBoundConfirm(
-    [vm.id, vm.computer_profile?.fingerprint_rev, vm.computer_profile?.device],
-    resetting
-  )
+  const [resetDialogOpen, setResetDialogOpen] = useState(false)
   const profile = vm.computer_profile ?? null
   const device = profile?.device ?? null
   const egress = profile?.egress ?? null
@@ -224,8 +220,7 @@ function CodexPhysicalFeaturesCard({
               <RotateCcw className='size-3' />
               重置硬件指纹
             </Button>
-            <VmConfirmDialog
-              vm={vm}
+            <ConfirmDialog
               open={resetDialogOpen}
               onOpenChange={setResetDialogOpen}
               title='确认重置硬件指纹？'

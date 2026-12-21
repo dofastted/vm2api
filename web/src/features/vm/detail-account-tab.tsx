@@ -280,8 +280,8 @@ export function VmAccountTab(props: VmAccountTabProps) {
                     onCommitted={onCredentialCommitted}
                   />
                 )}
-                {gpt ? null : <CredentialEditorButton vm={vm} vmId={id} />}
-                <VmPackageButton vm={vm} vmId={id} />
+                {gpt ? null : <CredentialEditorButton vmId={id} />}
+                <VmPackageButton vmId={id} />
                 {perms.credential ? (
                   <Tooltip>
                     <TooltipTrigger asChild>
@@ -410,7 +410,6 @@ export function VmAccountTab(props: VmAccountTabProps) {
       <AllowedModelsCard vm={vm} enabled={active} />
       {perms.admin ? (
         <SubscriptionExpiryDialog
-          preserveDraft
           vm={vm}
           open={subDialogOpen}
           onOpenChange={setSubDialogOpen}

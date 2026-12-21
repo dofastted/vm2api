@@ -1,4 +1,4 @@
-import { useState, lazy, type ReactNode } from 'react'
+import { lazy, type ReactNode } from 'react'
 import { Clock3, Save, LifeBuoy, CircleAlert } from 'lucide-react'
 import { credTypeOf, credTypeLabel } from '@/lib/cred-type'
 import { isCodexVm } from '@/lib/vm-kind'
@@ -29,18 +29,15 @@ export function VmTestSchedule(
 }
 export function ListTestDialog(props: VmDialogProps) {
   const chat = useVmTestChat(props.vm, props.open)
-  const [schedulePending, setSchedulePending] = useState(false)
   return (
     <VmTestDialog
       {...props}
       chat={chat}
-      schedulePending={schedulePending}
       keepAlive
       schedule={
         <VmTestSchedule
           vm={props.vm}
           models={chat.models}
-          onPendingChange={setSchedulePending}
           active={props.open}
         />
       }
@@ -51,12 +48,10 @@ export function ListTestDialog(props: VmDialogProps) {
 export function VmTestDialog({
   chat,
   schedule,
-  schedulePending,
   ...props
 }: VmDialogProps & {
   chat: ReturnType<typeof useVmTestChat>
   schedule: ReactNode
-  schedulePending?: boolean
   keepAlive?: boolean
 }) {
   const { vm } = props
@@ -73,7 +68,6 @@ export function VmTestDialog({
         dataplane={vm.resolved_dataplane}
         cragKernelVersion={vm.resolved_crag_kernel_version}
         schedule={schedule}
-        schedulePending={schedulePending}
       />
     </VmDialog>
   )

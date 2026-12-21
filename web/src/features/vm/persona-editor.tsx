@@ -1,5 +1,5 @@
-import { useRef } from 'react'
-import { useQueryClient } from '@tanstack/react-query'
+import { useState } from 'react'
+import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import type { Vm } from '@/types/panel-vm'
 import { toast } from 'sonner'
@@ -15,7 +15,10 @@ import {
 } from '@/components/ui/select'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { SCHEDULER_POOLS_KEY } from '@/features/pools/queries'
-import { ZeroInjectNotice } from '@/features/system/zero-inject-warning'
+import {
+  ZeroInjectConfirmDialog,
+  ZeroInjectNotice,
+} from '@/features/system/zero-inject-warning'
 import {
   SLOT_PERSONA_OPTIONS,
   SLOT_PROMPT_MASK_OPTIONS,
@@ -30,13 +33,10 @@ import {
 } from '@/features/vm/persona-contract'
 import { vmQueryOptions } from '@/features/vm/queries'
 import { useVmPerms } from '@/features/vm/vm-perms'
-import { useVmWrite, useBoundConfirm } from './use-vm-write'
-import { VmConfirmDialog } from './vm-confirm-dialog'
-import { VmDialogPending } from './vm-dialog-actions'
 
 export function VmPersonaEditor({ id, vm }: { id: string; vm: Vm }) {
   const qc = useQueryClient()
-  const trigger = useRef<HTMLButtonElement>(null)
+  const [zeroConfirmOpen, setZeroConfirmOpen] = useState(false)
   const configured = normalizeSlotPersonaPreset(vm.persona_preset)
   const resolved = normalizeSlotPersonaPreset(
     vm.resolved_persona_preset,
@@ -45,7 +45,7 @@ export function VmPersonaEditor({ id, vm }: { id: string; vm: Vm }) {
   const maskOverride = normalizeSlotPromptMaskOverride(vm.prompt_mask_override)
   const inherits = configured === 'inherit'
   const canEdit = useVmPerms().admin
-  const updatePersona = useVmWrite(id, '更新出站协议', {
+  const updatePersona = useMutation({
     mutationFn: (next: SlotPersonaPreset) =>
       patchVm(id, { persona_preset: slotPersonaPatchValue(next) }),
     onSuccess: async (_data, next) => {
@@ -63,7 +63,7 @@ export function VmPersonaEditor({ id, vm }: { id: string; vm: Vm }) {
     onError: (error: Error) =>
       toast.error(`更新系统提示词版本失败：${error.message}`),
   })
-  const updateMask = useVmWrite(id, '更新遮蔽策略', {
+  const updateMask = useMutation({
     mutationFn: (next: SlotPromptMaskOverride) =>
       patchVm(id, { prompt_mask_override: slotPromptMaskPatchValue(next) }),
     onSuccess: async (_data, next) => {
@@ -78,10 +78,6 @@ export function VmPersonaEditor({ id, vm }: { id: string; vm: Vm }) {
       toast.error(`更新遮蔽策略失败：${error.message}`),
   })
 
-  const [zeroConfirmOpen, setZeroConfirmOpen] = useBoundConfirm(
-    [id, configured, resolved, canEdit],
-    updatePersona.isPending
-  )
   const handlePersonaChange = (val: string) => {
     const next = val as SlotPersonaPreset
     if (next === configured) return
@@ -94,9 +90,6 @@ export function VmPersonaEditor({ id, vm }: { id: string; vm: Vm }) {
 
   return (
     <section className='rounded-lg border bg-card p-4'>
-      <VmDialogPending
-        pending={updatePersona.isPending || updateMask.isPending}
-      />
       <div className='flex flex-wrap items-center justify-between gap-2'>
         <div>
           <h3 className='text-sm font-medium'>出站协议</h3>
@@ -126,7 +119,7 @@ export function VmPersonaEditor({ id, vm }: { id: string; vm: Vm }) {
             disabled={!canEdit || updatePersona.isPending}
             onValueChange={handlePersonaChange}
           >
-            <SelectTrigger ref={trigger} id={`vm-persona-preset-${id}`}>
+            <SelectTrigger id={`vm-persona-preset-${id}`}>
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
@@ -176,21 +169,10 @@ export function VmPersonaEditor({ id, vm }: { id: string; vm: Vm }) {
         /system」；继承全局池或直调时「单账号配置 &gt; 全局 /system」。
       </p>
 
-      <VmConfirmDialog
-        vm={vm}
-        title='高风险警告：确认开启 0 注入？'
-        desc={<ZeroInjectNotice />}
-        isLoading={updatePersona.isPending}
-        error={updatePersona.error}
-        confirmText='已知晓风险，确认开启'
-        returnFocusRef={trigger}
+      <ZeroInjectConfirmDialog
         open={zeroConfirmOpen}
         onOpenChange={setZeroConfirmOpen}
-        handleConfirm={() =>
-          updatePersona.mutate('zero', {
-            onSuccess: () => setZeroConfirmOpen(false),
-          })
-        }
+        onConfirm={() => updatePersona.mutate('zero')}
       />
     </section>
   )

@@ -54,7 +54,6 @@ type VmTestTabProps = TestParameterProps & {
   onRefreshModels: () => void
   canRefreshModels?: boolean
   schedule?: React.ReactNode
-  schedulePending?: boolean
 }
 
 const CODEX_EFFORTS = [
@@ -262,12 +261,10 @@ export function VmTestPanel(props: VmTestTabProps & { className?: string }) {
               </>
             }
           />
-          <VmDialogActions pending={running || props.schedulePending}>
+          <VmDialogActions pending={running}>
             <Button
               onClick={onTest}
-              disabled={
-                running || props.schedulePending || !props.prompt.trim()
-              }
+              disabled={running || !props.prompt.trim()}
               loading={running}
             >
               发送测试

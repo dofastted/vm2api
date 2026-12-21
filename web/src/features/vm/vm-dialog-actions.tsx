@@ -28,8 +28,3 @@ export function VmDialogActions({
   if (!dialog) return children
   return dialog.actions && createPortal(children, dialog.actions)
 }
-
-/** 内联按钮只在本面板写入时接管所属弹窗，空闲面板不能撤掉其他操作的锁。 */
-export function VmDialogPending({ pending }: { pending: boolean }) {
-  return pending ? <VmDialogActions pending>{null}</VmDialogActions> : null
-}

@@ -1,13 +1,9 @@
-import { useCallback, useMemo, useRef, useState } from 'react'
-import { useMutation } from '@tanstack/react-query'
+import { useMemo, useRef, useState } from 'react'
 import type { Vm } from '@/types/panel-vm'
-import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import type { SlashCommand } from '@/components/ws-terminal-lazy'
-import { useVmWrite } from './use-vm-write'
-import { VmDialogPending } from './vm-dialog-actions'
 import type { shellBindings } from './vm-shell-bindings'
 
 const RED = '\x1b[31m'
@@ -135,33 +131,6 @@ export function VmShellCard({
       ''
   )
 
-  // 票据由共享终端发起。只观察本次请求，避免回调变化触发重连。
-  const { mutate: trackTicket, isPending: ticketPending } = useMutation({
-    meta: { vmWrite: id },
-    mutationFn: (ticket: Promise<void>) => ticket,
-  })
-  const beginTicket = useCallback(
-    (action: string) => {
-      let settle!: () => void
-      trackTicket(
-        new Promise<void>((resolve) => {
-          settle = resolve
-        })
-      )
-      return (result: 'success' | 'error', disposed: boolean) => {
-        settle()
-        if (disposed)
-          toast[result](
-            `${id} · ${action}${result === 'success' ? '成功' : '失败'}`
-          )
-      }
-    },
-    [id, trackTicket]
-  )
-  type Command = Extract<SlashCommand, { run: () => Promise<string[]> }>
-  const command = useVmWrite(id, (cmd: Command) => cmd.desc, {
-    mutationFn: (cmd: Command) => cmd.run(),
-  })
   const commands = useMemo<SlashCommand[]>(
     () => [
       {
@@ -228,7 +197,6 @@ export function VmShellCard({
 
   return (
     <Card className='min-w-0 overflow-hidden'>
-      <VmDialogPending pending={ticketPending || command.isPending} />
       <CardHeader className='flex flex-row items-center justify-between space-y-0 pb-2'>
         <CardTitle className='text-sm'>终端</CardTitle>
         {open ? (
@@ -263,13 +231,10 @@ export function VmShellCard({
           >
             <Terminal
               key={id}
-              beginWrite={beginTicket}
               onConnectionChange={setConnected}
               ticketPath={`/api/panel/vms/${encodeURIComponent(id)}/shell-ticket`}
               socketPath={`/api/panel/vms/${encodeURIComponent(id)}/shell`}
-              commands={commands.map((cmd) =>
-                cmd.run ? { ...cmd, run: () => command.mutateAsync(cmd) } : cmd
-              )}
+              commands={commands}
             />
           </div>
         ) : (
