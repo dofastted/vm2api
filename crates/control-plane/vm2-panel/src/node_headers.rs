@@ -70,6 +70,10 @@ impl NodeHeaders {
         }
     }
 
+    pub fn remove(&mut self, name: &str) {
+        self.map.remove(&name.to_ascii_lowercase());
+    }
+
     /// `req.headers[name]` (`undefined` -> `None`).
     pub fn get(&self, name: &str) -> Option<&str> {
         self.map.get(name).map(String::as_str)

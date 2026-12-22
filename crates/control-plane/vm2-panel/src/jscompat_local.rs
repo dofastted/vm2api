@@ -266,3 +266,16 @@ pub fn timing_safe_eq(a: &[u8], b: &[u8]) -> bool {
     use subtle::ConstantTimeEq;
     a.len() == b.len() && bool::from(a.ct_eq(b))
 }
+
+/// Parse an ISO-8601 timestamp string into Unix epoch milliseconds (`Date.parse`).
+pub fn parse_iso_ms(s: &str) -> Option<i64> {
+    let f = crate::handlers::slots::js::date_parse(s)?;
+    f.is_finite().then_some(f as i64)
+}
+
+#[test]
+fn parse_iso_ms_rejects_split_utf8_and_preserves_utc() {
+    assert_eq!(parse_iso_ms("1970-01-01T00:0中"), None);
+    assert_eq!(parse_iso_ms("1970-01-01T00:01"), Some(60_000));
+    assert_eq!(parse_iso_ms("1970-01-01T01:00:00+01:00"), Some(0));
+}
