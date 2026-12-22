@@ -293,6 +293,7 @@ pub(super) fn compaction_subagent_and_advisor_end_to_end_cc_native() {
 }
 
 pub(super) fn cc_native_adds_inline_tools_beta_for_inline_definitions() {
+    use gateway_proto::wire::openai_responses::OpenAiResponsesWireParser;
     use gateway_proto::wire::{InboundParser, anthropic::AnthropicWireParser};
 
     const INLINE_BETA: &str = "inline-tools-2026-09-15";
@@ -416,6 +417,33 @@ pub(super) fn cc_native_adds_inline_tools_beta_for_inline_definitions() {
         .unwrap();
     let betas = out.headers["anthropic-beta"].to_str().unwrap();
     assert_eq!(betas, [structured, advanced, INLINE_BETA].join(","));
+
+    // Responses clients explicitly send the default even when structured output is disabled.
+    let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "vm-responses");
+    for strict in [false, true] {
+        let raw = serde_json::to_vec(&json!({
+            "model": "claude-opus-5-5", "input": "Look up notes",
+            "tools": [{"type": "function", "name": "lookup", "strict": strict,
+                "parameters": {"type": "object", "properties": {}}}]
+        }))
+        .unwrap();
+        let request = OpenAiResponsesWireParser
+            .parse_normalized(&raw, &HeaderMap::new())
+            .unwrap();
+        assert_eq!(request.tools[0].strict, Some(strict));
+        let out = CcNativeBuilder
+            .fill(&AttemptDraft::from_shared(Arc::new(request)), &ctx)
+            .unwrap();
+        let tool = &out.payload.tools.as_ref().unwrap()[0];
+        assert_eq!(tool.get("strict"), strict.then_some(&Value::Bool(true)));
+        assert_eq!(
+            out.headers["anthropic-beta"]
+                .to_str()
+                .unwrap()
+                .contains(structured),
+            strict
+        );
+    }
 }
 
 pub(super) fn cc_native_roundtrips_inline_tool_addition_and_tool_removal_wire_schema() {
