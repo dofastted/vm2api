@@ -449,6 +449,25 @@ impl HandoverCoordinator {
         }
     }
 
+    /// Whether a draining blue/green peer may still run. It keeps its load file until its Codex
+    /// kernels have stopped; one left by a crash counts as long as `LoadReader` would wait for it.
+    pub(crate) fn peer_may_be_draining(&self) -> bool {
+        if !self.bluegreen_enabled {
+            return false;
+        }
+        let raw = match std::fs::read(foreign_load_path(&self.data_dir)) {
+            Ok(raw) => raw,
+            Err(e) => return e.kind() != std::io::ErrorKind::NotFound,
+        };
+        let written_at = serde_json::from_slice::<Value>(&raw)
+            .ok()
+            .and_then(|doc| doc["at"].as_f64());
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0.0, |d| d.as_millis() as f64);
+        written_at.is_none_or(|at| now - at <= ReaderTimings::default().gone.as_millis() as f64)
+    }
+
     /// Start publishing draining load to `<data_dir>/run/handover-load.json` every 1s (5s heartbeat).
     pub fn start_load_writer(&self, engine: Option<&Arc<SchedulerEngine>>) {
         let read: Arc<dyn Fn() -> Value + Send + Sync> = match engine {
