@@ -3076,16 +3076,10 @@ impl SlotSchedRuntime for P6Runtime {
                 .await
             {
                 if st_rec.restricted || st_rec.consecutive_degraded > 0 {
-                    st_rec.restricted = false;
-                    st_rec.restricted_at = None;
-                    st_rec.restricted_reason = None;
-                    st_rec.consecutive_degraded = 0;
-                    if st_rec.status == "degraded" {
-                        st_rec.status = "unknown".to_owned();
-                    }
-                    st_rec.detection_source = Some("manual_recover".to_owned());
-                    st_rec.last_action = Some("MANUAL_RECOVER".to_owned());
-                    st_rec.updated_at = self.store.now_iso();
+                    vm2_monitors::openai_degraded::apply_manual_recovery(
+                        &mut st_rec,
+                        self.store.now_iso(),
+                    );
                     if let Ok(c) = self.store.plugins().upsert_slot_state(&st_rec).await {
                         c.publish(self.store.cache().as_ref());
                         rc += 1;

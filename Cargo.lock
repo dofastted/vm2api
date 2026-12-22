@@ -4222,6 +4222,7 @@ name = "vm2-monitors"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "futures-util",
  "gateway-proto",
  "http",
  "parking_lot",

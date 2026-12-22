@@ -24,9 +24,9 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use base64::Engine as _;
+use futures_util::{StreamExt, stream};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::Semaphore;
 use vm2_slotjobs::world::BoxFut;
 use vm2_store::repos::plugins::{PluginRecord, PluginRunRecord, PluginSlotStateRecord};
 
@@ -449,6 +449,49 @@ struct ProbeRound {
     source: &'static str,
 }
 
+impl ProbeRound {
+    fn can_apply_to(&self, current: Option<&PluginSlotStateRecord>) -> bool {
+        let before = self.before.as_ref();
+        if before == current {
+            return true;
+        }
+        let Some(latest) = current else { return false };
+        latest.detection_source.as_deref() == Some("passive")
+            && latest.last_probe_result.as_deref() == Some("normal")
+            && latest.consecutive_degraded == 0
+            && latest.restricted == before.is_some_and(|s| s.restricted)
+            && latest.status
+                == before
+                    .filter(|s| needs_recovery(s))
+                    .map_or("normal", |s| s.status.as_str())
+            && before.and_then(PluginSlotStateRecord::decision_id) == latest.decision_id()
+    }
+}
+
+/// Both administrator entry points must invalidate older probes, including after a passive OK.
+pub fn apply_manual_recovery(st: &mut PluginSlotStateRecord, now: String) {
+    st.restricted = false;
+    st.restricted_at = None;
+    st.restricted_reason = None;
+    st.consecutive_degraded = 0;
+    if st.status == "degraded" {
+        st.status = "unknown".to_owned();
+    }
+    st.detection_source = Some("manual_recover".to_owned());
+    st.last_action = Some("MANUAL_RECOVER".to_owned());
+    let mut signals = st
+        .last_signals
+        .take()
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    signals.insert(
+        "decision_id".into(),
+        json!(uuid::Uuid::new_v4().to_string()),
+    );
+    st.last_signals = Some(Value::Object(signals));
+    st.updated_at = now;
+}
+
 fn char_prefix(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
 }
@@ -513,8 +556,14 @@ pub fn classify_probe_outcome(res: &Value) -> ProbeOutcome {
                 is_busy: false,
             };
         }
-        if lower_blob.contains("audio")
-            && (lower_blob.contains("unsupported") || lower_blob.contains("not supported"))
+        let rejects_audio = [err_msg, upstream_msg].iter().any(|message| {
+            let message = message.trim();
+            let message = message.strip_suffix(['.', '!', '?']).unwrap_or(message);
+            message.eq_ignore_ascii_case("this model does not support audio input")
+        });
+        if rejects_audio
+            || lower_blob.contains("audio")
+                && (lower_blob.contains("unsupported") || lower_blob.contains("not supported"))
         {
             return ProbeOutcome::Degraded {
                 detail: format!("200/AUDIO_REJECT ({ms}ms)"),
@@ -1048,7 +1097,18 @@ impl OpenAiDegradedMonitor {
 
         let was_restricted = st_rec.restricted;
         st_rec.detection_source = Some("passive".to_owned());
-        st_rec.last_signals = Some(input.signals);
+        // A passive normal resets the streak and replaces the signal payload. Carry forward
+        // the previous decision so a degradation followed by normal still invalidates a probe.
+        let mut signals = input.signals.as_object().cloned().unwrap_or_default();
+        if input.degraded {
+            signals.insert(
+                "decision_id".into(),
+                json!(uuid::Uuid::new_v4().to_string()),
+            );
+        } else if let Some(id) = st_rec.decision_id() {
+            signals.insert("decision_id".into(), json!(id));
+        }
+        st_rec.last_signals = Some(Value::Object(signals));
         st_rec.last_probe_at = Some(ts.clone());
         st_rec.last_model = Some(input.model);
         st_rec.last_error = None;
@@ -1150,16 +1210,7 @@ impl OpenAiDegradedMonitor {
         st_rec.plugin_id = PLUGIN_ID.to_owned();
         st_rec.vm_id = vm_id.to_owned();
         let was_restricted = st_rec.restricted;
-        st_rec.restricted = false;
-        st_rec.restricted_at = None;
-        st_rec.restricted_reason = None;
-        st_rec.consecutive_degraded = 0;
-        if st_rec.status == "degraded" {
-            st_rec.status = "unknown".to_owned();
-        }
-        st_rec.detection_source = Some("manual_recover".to_owned());
-        st_rec.last_action = Some("MANUAL_RECOVER".to_owned());
-        st_rec.updated_at = ts;
+        apply_manual_recovery(&mut st_rec, ts);
 
         self.world
             .save_slot_state(&st_rec)
@@ -1320,65 +1371,52 @@ impl OpenAiDegradedMonitor {
         };
 
         let started_at = self.now_iso();
-        // Probe target slots concurrently up to `cfg.concurrency`.
-        let sem = Semaphore::new(cfg.concurrency.max(1));
-        let mut probe_futs = Vec::with_capacity(targets.len());
-        for slot in &targets {
-            probe_futs.push(async {
-                let _permit = sem.acquire().await;
-                self.probe_round(slot, &cfg).await
-            });
-        }
-        let outcomes = futures_join_all(probe_futs).await;
-
-        // Load healthy non-local proxies once for sequential rotation decisions.
         let mut proxies = self.world.list_healthy_proxies().await;
-        // A configuration save while waiting may have replaced the question or the model.
-        let config_current = self
-            .load_effective_record()
-            .await
-            .map_err(PluginRunError::internal)?
-            .1
-            == cfg;
-        let ts = self.now_iso();
-
         let mut normal_count: i32 = 0;
         let mut degraded_count: i32 = 0;
         let mut error_count: i32 = 0;
         let mut switched: Vec<Value> = Vec::new();
-        let mut slot_results: Vec<Value> = Vec::with_capacity(targets.len());
-
-        for (slot, round) in targets.iter().zip(outcomes) {
-            let _state_guard = self.state_lock.lock().await;
-            // A passive degradation or manual recovery may have happened during either request
-            // or while another slot was still probing. Never apply an older verdict over it.
+        // Commit in completion order, but preserve the target order of the API response.
+        let mut slot_results = vec![Value::Null; targets.len()];
+        let mut rounds = stream::iter(0..targets.len())
+            .map(|index| {
+                let probe = self.probe_round(&targets[index], &cfg);
+                async move { (index, probe.await) }
+            })
+            .buffer_unordered(cfg.concurrency.max(1));
+        while let Some((index, round)) = rounds.next().await {
+            let slot = &targets[index];
+            let state_guard = self.state_lock.lock().await;
+            let config_current = self
+                .load_effective_record()
+                .await
+                .is_ok_and(|(_, latest, _)| latest == cfg);
             let current = self.world.get_slot_state(&slot.id).await;
             let (round, current) = match (round, current) {
                 (Ok(round), Ok(current))
                     if config_current
                         && self.world.binding_matches(slot)
-                        && round.before == current =>
+                        && round.can_apply_to(current.as_ref()) =>
                 {
                     (round, current)
                 }
                 _ => {
                     error_count += 1;
-                    slot_results.push(json!({
+                    slot_results[index] = json!({
                         "vm_id": slot.id,
                         "vm_name": slot.name,
                         "email": slot.email,
                         "result": "error",
                         "detail": "账号、探测配置或槽位状态已变化或无法确认，已丢弃本轮结果",
-                    }));
+                    });
                     continue;
                 }
             };
             let ProbeRound {
-                before,
-                outcome,
-                source,
+                outcome, source, ..
             } = round;
-            let mut st_rec = current.unwrap_or_else(|| PluginSlotStateRecord {
+            let ts = self.now_iso();
+            let mut st_rec = current.clone().unwrap_or_else(|| PluginSlotStateRecord {
                 status: "unknown".to_owned(),
                 ..Default::default()
             });
@@ -1397,6 +1435,7 @@ impl OpenAiDegradedMonitor {
             }
 
             let was_restricted = st_rec.restricted;
+            let mut refresh_quota = false;
             let (result_label, detail_str, action_str) = match outcome {
                 ProbeOutcome::Normal { detail } => {
                     st_rec.status = "normal".to_owned();
@@ -1466,7 +1505,7 @@ impl OpenAiDegradedMonitor {
                                         let drop_n = st_rec.switches.len() - MAX_SWITCH_HISTORY;
                                         st_rec.switches.drain(..drop_n);
                                     }
-                                    let _ = self.world.refresh_openai_quota(&slot.id).await;
+                                    refresh_quota = true;
                                     let tag = nxt_snap
                                         .label
                                         .as_deref()
@@ -1528,6 +1567,7 @@ impl OpenAiDegradedMonitor {
             st_rec.detection_source = Some(source.to_owned());
             st_rec.last_probe_detail = Some(detail_str.clone());
             st_rec.last_signals = Some(json!({
+                "decision_id": uuid::Uuid::new_v4().to_string(),
                 "source": source,
                 "degraded": (result_label != "error").then_some(result_label == "degraded"),
                 "detail": detail_str,
@@ -1539,7 +1579,7 @@ impl OpenAiDegradedMonitor {
 
             if let Err(e) = self
                 .world
-                .save_probe_state(slot, &st_rec, before.as_ref())
+                .save_probe_state(slot, &st_rec, current.as_ref())
                 .await
             {
                 tracing::warn!(
@@ -1548,11 +1588,13 @@ impl OpenAiDegradedMonitor {
                     "[plugin:openai-degraded] failed to persist slot state"
                 );
                 error_count += 1;
-                slot_results.push(
-                    json!({"vm_id": slot.id, "vm_name": slot.name, "email": slot.email,
-                    "result": "error", "detail": "槽位已变更或探测结果保存失败"}),
-                );
+                slot_results[index] = json!({"vm_id": slot.id, "vm_name": slot.name, "email": slot.email,
+                    "result": "error", "detail": "槽位已变更或探测结果保存失败"});
                 continue;
+            }
+            drop(state_guard);
+            if refresh_quota {
+                let _ = self.world.refresh_openai_quota(&slot.id).await;
             }
             match result_label {
                 "normal" => normal_count += 1,
@@ -1560,7 +1602,7 @@ impl OpenAiDegradedMonitor {
                 _ => error_count += 1,
             }
 
-            slot_results.push(json!({
+            slot_results[index] = json!({
                 "vm_id": slot.id,
                 "vm_name": slot.name,
                 "email": slot.email,
@@ -1572,7 +1614,7 @@ impl OpenAiDegradedMonitor {
                 "threshold": cfg.degraded_threshold,
                 "action": action_str,
                 "last_error": st_rec.last_error,
-            }));
+            });
         }
 
         let finished_at = self.now_iso();
@@ -1633,56 +1675,6 @@ impl OpenAiDegradedMonitor {
             results: slot_results,
         })
     }
-}
-
-/// Minimal `join_all` helper without extra crate dependencies.
-async fn futures_join_all<F, T>(futs: Vec<F>) -> Vec<T>
-where
-    F: std::future::Future<Output = T>,
-{
-    struct JoinAll<Fut: std::future::Future> {
-        elems: Vec<Option<std::pin::Pin<Box<Fut>>>>,
-        out: Vec<Option<Fut::Output>>,
-    }
-    impl<Fut: std::future::Future> std::future::Future for JoinAll<Fut> {
-        type Output = Vec<Fut::Output>;
-        fn poll(
-            self: std::pin::Pin<&mut Self>,
-            cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<Self::Output> {
-            // SAFETY: `elems` holds `Pin<Box<Fut>>`, so moving `JoinAll` never moves the futures.
-            let this = unsafe { self.get_unchecked_mut() };
-            let mut all_done = true;
-            for (slot, res_slot) in this.elems.iter_mut().zip(this.out.iter_mut()) {
-                if let Some(fut) = slot.as_mut() {
-                    match fut.as_mut().poll(cx) {
-                        std::task::Poll::Ready(val) => {
-                            *res_slot = Some(val);
-                            *slot = None;
-                        }
-                        std::task::Poll::Pending => {
-                            all_done = false;
-                        }
-                    }
-                }
-            }
-            if all_done {
-                let results = this
-                    .out
-                    .iter_mut()
-                    .map(|o| o.take().expect("completed future output"))
-                    .collect();
-                std::task::Poll::Ready(results)
-            } else {
-                std::task::Poll::Pending
-            }
-        }
-    }
-    let len = futs.len();
-    let elems = futs.into_iter().map(|f| Some(Box::pin(f))).collect();
-    let mut out = Vec::with_capacity(len);
-    out.resize_with(len, || None);
-    JoinAll { elems, out }.await
 }
 
 /// Compact projection of a [`PluginSlotStateRecord`] for VM list / detail API responses.
@@ -2792,6 +2784,55 @@ mod tests {
             assert_eq!(st.seen_sessions.len(), 2);
             st.seen_sessions.clear();
         }
+    }
+
+    #[tokio::test]
+    async fn passive_normal_during_question_allows_same_round_recovery() {
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let world = FakeWorld::new(FakeWorldState {
+            slots: vec![slot("vm", "running")],
+            slot_states: HashMap::from([("vm".into(), state("vm", "degraded", false, 1))]),
+            pause_question: Some(resume.clone()),
+            probe_replies: HashMap::from([(
+                "vm".into(),
+                VecDeque::from([
+                    json!({"ok":true,"status":200}),
+                    json!({"ok":true,"status":200,"text":"21"}),
+                ]),
+            )]),
+            ..Default::default()
+        });
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(1_700_000_000_000));
+        let mon = zero_delay_monitor(world.clone(), &clock);
+        let run = mon.run_now(None);
+        tokio::pin!(run);
+        tokio::select! {
+            biased;
+            _ = &mut run => panic!("probe finished before the answer"),
+            _ = tokio::task::yield_now() => {}
+        }
+        assert_eq!(world.st.lock().questions.len(), 1);
+        clock.fetch_add(1000, Ordering::SeqCst);
+        let observed = mon
+            .record_passive_observation(PassiveDegradationInput {
+                vm_id: "vm".into(),
+                degraded: false,
+                model: DEFAULT_MODEL.into(),
+                detail: "normal".into(),
+                signals: json!({"degraded":false}),
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(observed.status, "degraded");
+        assert_eq!(observed.consecutive_degraded, 0);
+        resume.notify_one();
+        let result = run.await.unwrap();
+        assert_eq!(result.run.normal_count, 1);
+        assert_eq!(result.run.error_count, 0);
+        let st = world.st.lock();
+        assert_eq!(st.slot_states["vm"].status, "normal");
+        assert_eq!(st.seen_sessions.len(), 2);
     }
 
     #[tokio::test]

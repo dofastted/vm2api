@@ -47,6 +47,12 @@ pub struct PluginSlotStateRecord {
     pub updated_at: String,
 }
 
+impl PluginSlotStateRecord {
+    pub fn decision_id(&self) -> Option<&str> {
+        self.last_signals.as_ref()?.get("decision_id")?.as_str()
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct PluginRunRecord {
     pub id: String,
@@ -349,6 +355,12 @@ impl PluginsRepo {
         let last_action = clean_opt_str(rec.last_action.as_deref());
         let detection_source = clean_opt_str(rec.detection_source.as_deref());
         let last_signals_json = rec.last_signals.as_ref().map(|v| v.to_string());
+        // An OK observed on a different gateway must not put back an older decision. The
+        // revision also disambiguates probe conflicts with equal millisecond timestamps.
+        let passive_ok = detection_source.as_deref() == Some("passive")
+            && last_probe_result.as_deref() == Some("normal");
+        let expected_decision = if passive_ok { Some(rec) } else { expected }
+            .and_then(PluginSlotStateRecord::decision_id);
         let restricted = rec.restricted;
         let restricted_at = clean_opt_str(rec.restricted_at.as_deref());
         let restricted_reason = clean_opt_str(rec.restricted_reason.as_deref());
@@ -387,9 +399,12 @@ impl PluginsRepo {
                restricted = EXCLUDED.restricted, \
                restricted_at = EXCLUDED.restricted_at, \
                restricted_reason = EXCLUDED.restricted_reason \
-             WHERE NOT $20 OR (plugin_slot_states.updated_at = $21 \
+             WHERE (NOT $20 OR (plugin_slot_states.updated_at = $21 \
                AND plugin_slot_states.status = $22 AND plugin_slot_states.restricted = $23 \
-               AND plugin_slot_states.consecutive_degraded = $24)",
+               AND plugin_slot_states.consecutive_degraded = $24)) \
+               AND (NOT $25 OR (CASE WHEN plugin_slot_states.last_signals_json IS JSON OBJECT \
+                    THEN plugin_slot_states.last_signals_json::json ->> 'decision_id' END) \
+                    IS NOT DISTINCT FROM $26::text)",
             &[
                 &plugin_id,
                 &vm_id,
@@ -415,6 +430,8 @@ impl PluginsRepo {
                 &expected.map(|r| r.status.as_str()),
                 &expected.map(|r| r.restricted),
                 &expected.map(|r| r.consecutive_degraded),
+                &(check_previous || passive_ok),
+                &expected_decision,
             ],
         )
         .await?;
