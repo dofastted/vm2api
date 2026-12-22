@@ -10,7 +10,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { LS_TOKEN, LS_USER, setSession } from '@/lib/session'
 import { KeysPage } from './index'
-import type { KeyLimitsDraft } from './key-payload'
+import { keyDraftOf, type KeyDraft } from './key-payload'
 import type { RevealedKey } from './key-reveal-dialog'
 import { apiKeysQueryOptions } from './queries'
 
@@ -21,7 +21,7 @@ const harness = vi.hoisted(() => ({
   toastError: vi.fn(),
   createDialogProps: null as null | {
     open: boolean
-    onSubmit: (draft: KeyLimitsDraft) => void
+    onSubmit: (draft: KeyDraft) => void
   },
   revealedValue: null as RevealedKey | null,
   mutations: [] as Array<{
@@ -138,16 +138,10 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
 
 vi.mock('./key-limits-dialog', () => ({
   KeyLimitsDialog: (props: {
-    mode: 'create' | 'edit'
     open: boolean
-    onSubmit: (draft: KeyLimitsDraft) => void
+    onSubmit: (draft: KeyDraft) => void
   }) => {
-    if (props.mode === 'create') {
-      harness.createDialogProps = {
-        open: props.open,
-        onSubmit: props.onSubmit,
-      }
-    }
+    harness.createDialogProps = { open: props.open, onSubmit: props.onSubmit }
     return null
   },
 }))
@@ -172,19 +166,11 @@ function installBrowser() {
   return values
 }
 
-function makeDraft(name = 'Prod Key'): KeyLimitsDraft {
-  return {
-    name,
-    category: 'oauth',
-    group_type: 'anthropic',
-    allowed_vms: ['vm-1'],
-    allowed_models: '',
-    max_concurrency: 0,
-    quota_requests: 0,
-    quota_usd: 0,
-    rpm: 0,
-    expires_in_days: 0,
-  }
+/** KeysPage 的第一个 useState：编辑窗口。 */
+const CREATING = { seq: 1, open: true, item: null, image: false, name: '' }
+
+function makeDraft(name = 'Prod Key'): KeyDraft {
+  return { ...keyDraftOf(), name }
 }
 
 describe('P2①: KeysPage create mutation during cross-tab session changes', () => {
@@ -233,9 +219,12 @@ describe('P2①: KeysPage create mutation during cross-tab session changes', () 
 
     renderPage()
     // Open create dialog (index 0 in KeysPage useState is createOpen)
-    harness.hooks!.values[0] = true
-    renderPage()
-    expect(harness.createDialogProps?.open).toBe(true)
+    harness.hooks!.values[0] = CREATING
+    // 窗口按需加载，等它加载完再断言。
+    await vi.waitFor(() => {
+      renderPage()
+      expect(harness.createDialogProps?.open).toBe(true)
+    })
 
     // Submit create mutation (0th useMutation in KeysPage is `create`)
     const createMutation = harness.mutations[0]
@@ -260,7 +249,7 @@ describe('P2①: KeysPage create mutation during cross-tab session changes', () 
 
     expect(harness.createDialogProps?.open).toBe(false)
     expect(harness.revealedValue).toEqual({
-      title: '已生成',
+      title: '密钥已创建',
       name: 'Prod Key',
       key: 'sk-vm-created-123',
     })
@@ -303,9 +292,12 @@ describe('P2①: KeysPage create mutation during cross-tab session changes', () 
     }
 
     renderPage()
-    harness.hooks!.values[0] = true
-    renderPage()
-    expect(harness.createDialogProps?.open).toBe(true)
+    harness.hooks!.values[0] = CREATING
+    // 窗口按需加载，等它加载完再断言。
+    await vi.waitFor(() => {
+      renderPage()
+      expect(harness.createDialogProps?.open).toBe(true)
+    })
 
     const createMutation = harness.mutations[0]
     const inflight = createMutation.run(makeDraft('Alice Key'))
@@ -328,7 +320,7 @@ describe('P2①: KeysPage create mutation during cross-tab session changes', () 
 
     expect(harness.createDialogProps?.open).toBe(false)
     expect(harness.revealedValue).toEqual({
-      title: '已生成',
+      title: '密钥已创建',
       name: 'Alice Key',
       key: 'sk-vm-alice-secret',
     })
@@ -399,9 +391,12 @@ describe('P2①: KeysPage create mutation during cross-tab session changes', () 
       }
 
       renderPage()
-      harness.hooks!.values[0] = true
-      renderPage()
-      expect(harness.createDialogProps?.open).toBe(true)
+      harness.hooks!.values[0] = CREATING
+      // 窗口按需加载，等它加载完再断言。
+      await vi.waitFor(() => {
+        renderPage()
+        expect(harness.createDialogProps?.open).toBe(true)
+      })
 
       const createMutation = harness.mutations[0]
       const inflight = createMutation.run(makeDraft('Alice Cross-Tab Key'))

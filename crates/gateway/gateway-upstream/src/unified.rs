@@ -1463,6 +1463,12 @@ impl FailoverRunner {
                         materialize_images_cfg,
                         deadline,
                         eff_deadline_ms,
+                        matches!(
+                            target_channel,
+                            TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
+                        ),
+                        &native_redactor,
+                        redaction_enabled,
                     )
                     .await
                 {
@@ -1471,6 +1477,19 @@ impl FailoverRunner {
                         return Ok(UnifiedExecutionOutcome::Immediate(
                             render_wire_error_response(inbound_proto, &e),
                         ));
+                    }
+                    Err(attempt_prep::Step2NormalizeAbort::Translation(err)) => {
+                        if let Some(hb) = lease_heartbeat_guard.as_mut() {
+                            hb.stop();
+                        }
+                        if let Some((guard, _)) = active_lease.take() {
+                            let _ =
+                                guard.release_aborted(Some("prompt_translation_rejected".into()));
+                        }
+                        return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
+                            inbound_proto,
+                            &err,
+                        )));
                     }
                     Err(attempt_prep::Step2NormalizeAbort::PreDeadline(err)) => {
                         if let Some(hb) = lease_heartbeat_guard.as_mut() {

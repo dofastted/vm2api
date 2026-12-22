@@ -8,6 +8,7 @@ import type {
   PluginRunRecord,
   PluginSlotState,
 } from '@/types/panel-plugins'
+import { isClaudeTranslation } from '@/types/panel-plugins'
 import {
   AlertTriangle,
   CheckCircle2,
@@ -61,6 +62,7 @@ import {
   RESTRICTED_CLEARED_TEXT,
   degradationKey,
 } from '@/features/vm/openai-degradation-state'
+import { ClaudeTranslationPanel } from './claude-translation'
 import {
   pluginDetailQueryOptions,
   pluginsListQueryOptions,
@@ -1414,7 +1416,13 @@ export function PluginsPage() {
             </div>
           ) : null}
 
-          {detail.data ? <OpenAiDegradedPanel plugin={detail.data} /> : null}
+          {detail.data ? (
+            isClaudeTranslation(detail.data) ? (
+              <ClaudeTranslationPanel plugin={detail.data} />
+            ) : (
+              <OpenAiDegradedPanel plugin={detail.data} />
+            )
+          ) : null}
         </div>
       </QueryGate>
     </PageHeader>

@@ -9,6 +9,7 @@ WORKDIR /src/web
 COPY web/package.json web/pnpm-lock.yaml ./
 RUN pnpm install --frozen-lockfile
 COPY web/ ./
+COPY config/capacity-defaults.json /src/config/capacity-defaults.json
 RUN pnpm build && node scripts/compress-dist.mjs
 
 FROM --platform=$BUILDPLATFORM golang:1.26-bookworm AS helpers
@@ -30,6 +31,7 @@ RUN apt-get update \
 WORKDIR /src
 COPY Cargo.toml Cargo.lock rust-toolchain.toml mise.toml ./
 COPY crates/ ./crates/
+COPY config/capacity-defaults.json ./config/capacity-defaults.json
 COPY config/claude-code-spec.json ./config/claude-code-spec.json
 COPY migrations/ ./migrations/
 COPY config/codex-kernel-updates.json ./config/codex-kernel-updates.json

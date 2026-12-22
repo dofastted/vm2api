@@ -79,11 +79,6 @@ const VmAssignOwnerDialog = lazy(() =>
     default: m.VmAssignOwnerDialog,
   }))
 )
-const VmDetailCard = lazy(() =>
-  import('@/features/vm/vm-detail-card').then((m) => ({
-    default: m.VmDetailCard,
-  }))
-)
 const VmPackageDialog = lazy(() =>
   import('@/features/vm/vm-package-dialog').then((m) => ({
     default: m.VmPackageDialog,
@@ -138,7 +133,7 @@ const readOnlyActions = (): VmActions =>
   })
 
 /**
- * 持有详情卡与测试 / 统计 / 重新授权 / 恢复服务弹窗的开关，行与卡片只发「打开哪台」。
+ * 持有 Gemini 环境与测试 / 统计 / 重新授权 / 恢复服务弹窗的开关，行与抽屉只发「打开哪台」。
  * 弹窗内的 Vm 始终从列表缓存里按 id 取，轮询刷新后卡面数据同步更新。
  */
 export function VmActionsProvider({
@@ -170,7 +165,6 @@ export function VmActionsProvider({
     enabled: !hasExternalSlots,
     subscribed: !hasExternalSlots,
   })
-  const [detailId, setDetailId] = useState<string | null>(null)
   const [geminiTarget, setGeminiTarget] = useState<{
     vm: Vm
     tab: 'account' | 'proxy' | 'test'
@@ -316,6 +310,7 @@ export function VmActionsProvider({
     isPending: enablePending,
     variables: enableVars,
   } = useMutation({
+    meta: { vmWrite: true },
     mutationFn: (vm: Vm) => enableGeminiEnvironment(vm.id),
     onSuccess: async (data, vm) => {
       const updated = unwrapGeminiEnvironment(data)
@@ -348,6 +343,7 @@ export function VmActionsProvider({
     isPending: activePending,
     variables: activeVars,
   } = useMutation({
+    meta: { vmWrite: true },
     mutationFn: ({ vm, active }: { vm: Vm; active: boolean }) =>
       api(
         `/api/panel/vms/${encodeURIComponent(vm.id)}/${active ? 'activate' : 'deactivate'}`,
@@ -390,10 +386,9 @@ export function VmActionsProvider({
 
   const actions = useMemo<VmActions>(
     () => ({
-      openDetail: (vm) =>
-        vm.gemini
-          ? setGeminiTarget({ vm, tab: 'account' })
-          : setDetailId(vm.id),
+      openDetail: (vm) => {
+        if (vm.gemini) setGeminiTarget({ vm, tab: 'account' })
+      },
       openTest: (vm) =>
         vm.gemini ? setGeminiTarget({ vm, tab: 'test' }) : setTestId(vm.id),
       openProxy: (vm) => {
@@ -565,13 +560,6 @@ export function VmActionsProvider({
           </DialogContent>
         </Dialog>
       ) : null}
-      <OnceOpened open={detailId != null}>
-        <VmDetailCard
-          vm={byId(detailId)}
-          accounts={accounts}
-          onOpenChange={(open) => !open && setDetailId(null)}
-        />
-      </OnceOpened>
       <OnceOpened open={testId != null}>
         <VmTestDialog
           vm={byId(testId)}

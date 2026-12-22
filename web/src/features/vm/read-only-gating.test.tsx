@@ -11,9 +11,11 @@ import {
 import { SchedulableSwitch } from './schedulable-switch'
 import { VmQuotaActions } from './usage-windows'
 import { VmActionsProvider } from './vm-actions-provider'
-import { VmHeatmapMatrix } from './vm-heatmap-matrix'
+import { VmBriefList } from './vm-brief-list'
+import { groupSlots } from './vm-brief-model'
+import { VmDrawerBody, VmDrawerHead } from './vm-drawer'
 import { VmTable } from './vm-list-table'
-import { VmRack } from './vm-rack'
+import { useTableColumns } from './vm-table-columns'
 
 vi.mock('@/lib/api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/api')>()),
@@ -30,6 +32,16 @@ afterEach(() => vi.mocked(api).mockClear())
 const SLOTS: Vm[] = [
   { id: 'vm-01', has_token: true, schedulable: true },
   { id: 'vm-02', has_token: true, schedulable: false },
+  // 这台可写时会出现「解除受限」。
+  {
+    id: 'vm-03',
+    has_token: true,
+    schedulable: true,
+    availability_state: 'available',
+    restricted: true,
+    restrict_reasons: ['rate_limited_429'],
+    schedule_state: 'restricted',
+  },
 ]
 
 function client(role: unknown) {
@@ -56,10 +68,40 @@ function mutatingCalls() {
     .map(([url]) => String(url))
 }
 
+/** 新界面的三处：详细表（可选列全开）、简明列表、抽屉。 */
+function Table({ vms, scope = 'all' }: { vms: Vm[]; scope?: string }) {
+  const columns = useTableColumns(scope)
+  return (
+    <VmTable
+      vms={vms}
+      scope={scope}
+      columns={{ ...columns, hidden: [] }}
+      sort={[]}
+      onSortChange={() => {}}
+      onPageChange={() => {}}
+      onOpen={() => {}}
+    />
+  )
+}
+const Brief = ({ vms }: { vms: Vm[] }) => (
+  <VmBriefList
+    groups={groupSlots(vms, false)}
+    showSlotCode
+    openId={null}
+    onOpen={() => {}}
+  />
+)
+const Drawer = ({ vm }: { vm: Vm }) => (
+  <>
+    <VmDrawerHead vm={vm} now={0} onOpen={() => {}} />
+    <VmDrawerBody vm={vm} now={0} />
+  </>
+)
+
 const LAYOUTS = {
-  list: () => <VmTable vms={SLOTS} />,
-  matrix: () => <VmHeatmapMatrix vms={SLOTS} />,
-  rack: () => <VmRack vms={SLOTS} filter='all' size='l' />,
+  table: () => <Table vms={SLOTS} />,
+  brief: () => <Brief vms={SLOTS} />,
+  drawer: () => <Drawer vm={SLOTS[2]} />,
 } as const
 
 describe('VM page read-only gating follows panel capabilities', () => {
@@ -70,21 +112,46 @@ describe('VM page read-only gating follows panel capabilities', () => {
         const html = page(role, layout())
         expect(html).not.toContain('更多操作')
         expect(html).not.toContain('role="switch"')
-        expect(html).not.toMatch(/打开 [^"]+ 详情页/)
+        expect(html).not.toContain('打开完整管理')
+        expect(html).not.toContain('data-slot-menu')
+        expect(html).not.toContain('data-slot-action')
+        expect(html).not.toContain('解除受限')
+        expect(html).not.toContain('手动解除')
         expect(mutatingCalls()).toEqual([])
       })
     }
   }
 
-  it('admin keeps the row menu, scheduling switch and detail link', () => {
-    const html = page('admin', LAYOUTS.list())
+  it('the read-only table drops the operator-only columns', () => {
+    const columns = (role: string) =>
+      [
+        ...page(role, LAYOUTS.table()).matchAll(
+          /role="columnheader" data-col-id="([^"]+)"/g
+        ),
+      ].map((m) => m[1])
+    const operatorOnly = ['exit', 'expiry', 'supplier']
+    expect(columns('admin')).toEqual(expect.arrayContaining(operatorOnly))
+    for (const id of operatorOnly) expect(columns('guest')).not.toContain(id)
+    expect(columns('guest')).toContain('5h')
+  })
+
+  it('admin keeps the row menu, scheduling switch and full page link', () => {
+    const html = page('admin', LAYOUTS.table())
     expect(html).toContain('更多操作')
     expect(html).toContain('role="switch"')
-    expect(html).toContain('打开 vm-01 详情页')
+    expect(html).toContain('解除受限 vm-03')
+    const brief = page('admin', LAYOUTS.brief())
+    expect(brief).toContain('更多操作')
+    expect(brief).toContain('data-slot-action="recover"')
+    const drawer = page('admin', LAYOUTS.drawer())
+    expect(drawer).toContain('打开完整管理页')
+    expect(drawer).toContain('data-slot-menu')
+    expect(drawer).toContain('data-slot-action="recover"')
   })
 
   it('a tenant keeps the scheduling switch', () => {
-    expect(page('user', LAYOUTS.list())).toContain('role="switch"')
+    expect(page('user', LAYOUTS.table())).toContain('role="switch"')
+    expect(page('user', LAYOUTS.brief())).toContain('role="switch"')
   })
 })
 

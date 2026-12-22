@@ -706,7 +706,7 @@ pub fn normalize_openai_quota_policy(raw: Option<&Value>) -> Value {
     let mut result = json!({
         "limit_5h": num(ratio("limit_5h", 1.0)),
         "limit_7d": num(ratio("limit_7d", 1.0)),
-        "max_concurrency": num(int_clamp("max_concurrency", 1.0, 256.0, 2.0)),
+        "max_concurrency": num(int_clamp("max_concurrency", 1.0, 256.0, vm2_core::routing::capacity::STANDARD["openai_plus"]["max_concurrency"].as_f64().expect("standard concurrency"))),
         "max_rpm": num(int_clamp("max_rpm", 0.0, 1_000_000.0, 0.0)),
         "max_sessions": num(int_clamp("max_sessions", 0.0, 256.0, 0.0)),
     });
@@ -750,8 +750,7 @@ pub fn effective_openai_policy(vm: &Value, global_raw: Option<&Value>) -> Value 
     let max_concurrency = if own_conc != Some(&Value::Bool(false)) {
         match int_ge0(raw_conc) {
             Some(n) if n > 0.0 => n,
-            Some(_) => 2.0,
-            None => g_conc,
+            _ => g_conc,
         }
     } else {
         g_conc
@@ -784,7 +783,7 @@ pub fn effective_openai_policy(vm: &Value, global_raw: Option<&Value>) -> Value 
         || vm.get("max_concurrency_override") == Some(&Value::Bool(true))
         || vm.get("concurrency_override") == Some(&Value::Bool(true))
         || (at(policy, "concurrencyOverride").is_none_or(Value::is_null)
-            && int_ge0(at(policy, "maxConcurrency")).is_some_and(|n| n > 0.0 && n != g_conc));
+            && int_ge0(at(policy, "maxConcurrency")).is_some_and(|n| n > 0.0));
 
     let rpm_override = at(policy, "rpmOverride") == Some(&Value::Bool(true))
         || vm.get("max_rpm_override") == Some(&Value::Bool(true))

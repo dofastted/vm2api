@@ -54,7 +54,11 @@ export type PluginLastRunSummary = {
   }>
 }
 
-export type PluginSummary = {
+/** A built-in plugin as the list shows it; each plugin has its own config and stats shape. */
+export type PluginSummary<
+  Config = OpenAiDegradedConfig,
+  Stats = PluginStats,
+> = {
   id: string
   name: string
   description: string
@@ -63,8 +67,8 @@ export type PluginSummary = {
   builtin: boolean
   enabled: boolean
   running: boolean
-  config: OpenAiDegradedConfig
-  default_config: OpenAiDegradedConfig
+  config: Config
+  default_config: Config
   last_run_at: string | null
   last_run_summary: PluginLastRunSummary | null
   updated_at: string | null
@@ -72,11 +76,73 @@ export type PluginSummary = {
   next_scheduled_run_at?: string | null
   /** 下一轮定时检测会探测的槽位数（降级、受限、未探测且运行中）。 */
   scheduled_target_count?: number
-  stats: PluginStats
+  stats: Stats
+}
+
+export type ClaudeTranslationMode = 'zh-en' | 'en-zh' | 's2t' | 't2s'
+
+/** Counters since the gateway process started. */
+export type ClaudeTranslationStats = {
+  /** Current turns rewritten. */
+  translated: number
+  /** Translation failed and the original text was sent on. */
+  degraded: number
+  /** Translation failed and the request was rejected (`on_failure: 'reject'`). */
+  failed: number
+  retries: number
+  no_input: number
+  tool_result: number
+  english: number
+  unchanged: number
+  input_tokens: number
+  output_tokens: number
+  /** Estimate from `input_price` / `output_price`; `0` while they are unset. */
+  cost: number
+  /** Failures by code. */
+  errors: Record<string, number>
+  average_ms: number
+  p95_ms: number
+}
+
+export type ClaudeTranslationConfig = {
+  enabled: boolean
+  /** `zh-en` and `en-zh` call DeepSeek; `s2t` and `t2s` are converted locally. */
+  mode: ClaudeTranslationMode
+  /** `forward`: send the original text when the translation fails; `reject`: fail the request. */
+  on_failure: 'forward' | 'reject'
+  model: string
+  timeout_ms: number
+  adaptive_prompt: boolean
+  split_prompt: boolean
+  prompt_window_ms: number
+  reply_reserve_ms: number
+  max_retries: number
+  input_price: number
+  output_price: number
+  has_key: boolean
+  key_source: 'environment' | 'database' | 'none'
+  /** A saved key the gateway can no longer decrypt (its database secret changed or is gone). */
+  key_locked?: boolean
+  /** A key can be saved only while the database secret is configured. */
+  can_store?: boolean
+}
+
+export type ClaudeTranslationPlugin = PluginSummary<
+  ClaudeTranslationConfig,
+  ClaudeTranslationStats
+>
+
+export type AnyPluginSummary =
+  PluginSummary<OpenAiDegradedConfig, PluginStats> | ClaudeTranslationPlugin
+
+export function isClaudeTranslation(
+  plugin: AnyPluginSummary | null | undefined
+): plugin is ClaudeTranslationPlugin {
+  return plugin?.id === 'claude-translation'
 }
 
 export type PluginListResponse = {
-  plugins: PluginSummary[]
+  plugins: AnyPluginSummary[]
 }
 
 export type PluginSwitchRecord = {
@@ -140,10 +206,16 @@ export type PluginRunRecord = {
   summary: PluginLastRunSummary
 }
 
-export type PluginDetail = PluginSummary & {
+export type PluginDetail<
+  Config = OpenAiDegradedConfig,
+  Stats = PluginStats,
+> = PluginSummary<Config, Stats> & {
   slots: PluginSlotState[]
   runs: PluginRunRecord[]
 }
+
+/** What `GET /api/panel/plugins/:id` returns: `claude-translation` has no slots and no runs. */
+export type PluginDetailResponse = PluginDetail | ClaudeTranslationPlugin
 
 export type PluginRunSlotResult = {
   vm_id: string

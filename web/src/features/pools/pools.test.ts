@@ -5,6 +5,7 @@ import {
   type UseMutationOptions,
   type useMutation as UseMutationFn,
 } from '@tanstack/react-query'
+import type { ApiKeyItem } from '@/types/panel-keys'
 import type {
   SchedulerExplainResponse,
   SchedulerPool,
@@ -13,6 +14,7 @@ import { readFileSync } from 'node:fs'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import * as apiModule from '@/lib/api'
+import { keyScopePreviewQueryOptions } from '@/features/keys/queries'
 import { StickyPane } from '@/features/settings/sticky-pane'
 import * as poolsApiModule from './api'
 import { PoolKeysTab } from './keys-tab'
@@ -775,7 +777,7 @@ describe('related page regressions (/system, /keys, /settings)', () => {
 
   it('/keys removes inline VmPoolsCard and links to /pools', () => {
     const source = readFileSync(
-      new URL('../keys/index.tsx', import.meta.url),
+      new URL('../keys/key-pool-picker.tsx', import.meta.url),
       'utf8'
     )
     expect(source).not.toContain('VmPoolsCard')
@@ -954,45 +956,55 @@ describe('pool prompt_mask_mode & member prompt_mask_override', () => {
     )
   })
 
-  it('requires ConfirmDialog before unbinding pool API keys (matching single/multi-pool payload & copy) and disables confirm while isLoading', () => {
+  it('lists the affected key and its change before unbinding, and spells out an empty scope', async () => {
+    const calls: string[] = []
     const apiSpy = vi
       .spyOn(apiModule, 'api')
-      .mockResolvedValue({ ok: true } as never)
+      .mockImplementation(async (url, init) => {
+        calls.push(`${init?.method} ${url}`)
+        return { ok: true } as never
+      })
     const qc = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     })
-    const setKeyFixtures = (allowedPools: string[]) => {
-      qc.setQueryData(['panel', 'api-keys'], {
-        keys: [
-          {
-            id: 'key-strict-1',
-            name: 'Strict Client',
-            status: 'active',
-            default_pool_id: 'pool_aaaaaaaa',
-            allowed_pool_ids: allowedPools,
-            pool_binding_mode: 'strict_pool',
-          },
-        ],
-      })
+    const conversion = {
+      access_mode: 'scoped' as const,
+      platforms: [],
+      allowed_pool_ids: ['pool_aaaaaaaa'],
+      default_pool_id: null,
+      requires_selection: false,
+      equivalent: true,
+      reason: null,
+      accounts_added: 0,
+      accounts_removed: 0,
+      channels_added: 0,
+      channels_removed: 0,
     }
-    setKeyFixtures(['pool_aaaaaaaa'])
-    const pool = makePool({
-      bound_keys: [
-        {
-          api_key_id: 'key-strict-1',
-          name: 'Strict Client',
-          key_prefix: 'sk-vm-1234',
-          status: 'active',
-          is_default: true,
-          pool_binding_mode: 'strict_pool',
-          max_concurrency: 0,
-          rpm: 0,
-        },
-      ],
-    })
-    poolsHarness.hooks = { values: [], cursor: 0 }
-
-    const renderKeysTab = () => {
+    const key: ApiKeyItem = {
+      id: 'key-1',
+      name: 'Strict Client',
+      status: 'active',
+      allowed_pool_ids: ['pool_aaaaaaaa'],
+      pool_binding_mode: 'strict_pool',
+      scope_summary: {
+        kind: 'legacy',
+        access_mode: null,
+        platforms: null,
+        owner_id: null,
+        pool_ids: ['pool_aaaaaaaa'],
+        account_count: 2,
+        channel_count: 1,
+        conversion,
+      },
+    }
+    const setKey = (next: ApiKeyItem) => {
+      qc.setQueryData(['panel', 'api-keys'], { keys: [next] })
+      poolsHarness.hooks = { values: [], cursor: 0 }
+      render()
+      poolsHarness.buttonClicks.find((b) => b.label === '解绑')?.onClick?.()
+      return render()
+    }
+    const render = () => {
       poolsHarness.hooks!.cursor = 0
       poolsHarness.confirmDialogs.length = 0
       poolsHarness.buttonClicks.length = 0
@@ -1000,90 +1012,84 @@ describe('pool prompt_mask_mode & member prompt_mask_override', () => {
         createElement(
           QueryClientProvider,
           { client: qc },
-          createElement(PoolKeysTab, { pool })
+          createElement(PoolKeysTab, { pool: makePool({}) })
         )
       )
     }
-
-    const dialogSlice = (html: string) =>
-      html.split('data-slot="alert-dialog-content"')[1] || ''
+    const dialog = () =>
+      poolsHarness.confirmDialogs[poolsHarness.confirmDialogs.length - 1]
+    const confirmButton = (html: string) =>
+      (html.split('data-slot="alert-dialog-content"')[1] || '')
+        .match(/<button\b[^>]*>[\s\S]*?<\/button>/g)
+        ?.find((b) => b.includes('>解绑密钥<'))
 
     try {
-      // 1. Single-pool unbind: clears bindings and switches back to legacy_scope (not 403)
-      renderKeysTab()
-      const unbindTrigger = poolsHarness.buttonClicks.find(
-        (b) => b.label === '解绑'
+      // Until the change is known the key cannot be unbound.
+      const waiting = setKey(key)
+      expect(waiting).toContain('受影响的密钥：Strict Client')
+      expect(confirmButton(waiting)).toContain('disabled=""')
+
+      const preview = keyScopePreviewQueryOptions(
+        {
+          access_mode: 'scoped',
+          platforms: [],
+          allowed_pool_ids: [],
+          default_pool_id: null,
+          owner_id: null,
+        },
+        'key-1'
       )
-      expect(unbindTrigger).toBeDefined()
-      unbindTrigger?.onClick?.()
-      expect(apiSpy).not.toHaveBeenCalled()
+      qc.setQueryData(preview.queryKey, {
+        account_count: 0,
+        channel_count: 0,
+        platforms: {},
+        pools: [],
+        change: {
+          accounts_added: 0,
+          accounts_removed: 2,
+          channels_added: 0,
+          channels_removed: 1,
+        },
+      })
+      const ready = render()
+      expect(ready).toContain('比现在少 2 个账号、1 个 API 渠道')
+      expect(ready).toContain('所有请求都会被拒绝')
+      expect(confirmButton(ready)).not.toContain('disabled=""')
 
-      const singleHtml = renderKeysTab()
-      expect(singleHtml).toContain('aria-label="解绑 Strict Client"')
-      expect(singleHtml).toContain('border-destructive/45')
-      const singleDialog =
-        poolsHarness.confirmDialogs[poolsHarness.confirmDialogs.length - 1]
-      expect(singleDialog?.open).toBe(true)
-      expect(String(singleDialog?.desc)).toContain('最后一个分组池')
-      expect(String(singleDialog?.desc)).toContain('legacy_scope')
-      expect(String(singleDialog?.desc)).not.toContain('403')
-      expect(singleHtml).toContain('解绑密钥「Strict Client」')
-      expect(dialogSlice(singleHtml)).toContain('>解绑密钥<')
+      // Proven-identical legacy keys move to the new rules first, so losing the
+      // last pool can never widen them.
+      dialog().handleConfirm?.()
+      await vi.waitFor(() =>
+        expect(calls).toEqual([
+          'PATCH /api/panel/api-keys/key-1',
+          'DELETE /api/panel/pools/pool_aaaaaaaa/keys/key-1',
+        ])
+      )
 
-      singleDialog?.handleConfirm?.()
-      expect(apiSpy).toHaveBeenCalledWith(
-        '/api/panel/api-keys/key-strict-1',
-        expect.objectContaining({
-          method: 'PATCH',
-          body: JSON.stringify({
-            default_pool_id: null,
-            vm_pool_id: null,
-            allowed_pool_ids: [],
-            pool_binding_mode: 'legacy_scope',
-          }),
+      // Other legacy keys keep the old rules; the consequence is stated.
+      const old = (pool_binding_mode: 'strict_pool' | 'legacy_scope') =>
+        setKey({
+          ...key,
+          pool_binding_mode,
+          scope_summary: {
+            ...key.scope_summary!,
+            conversion: {
+              ...conversion,
+              equivalent: false,
+              reason: 'pool_with_platform',
+            },
+          },
         })
-      )
+      expect(old('strict_pool')).toContain('所有请求都会被拒绝')
+      expect(old('legacy_scope')).toContain('可能比现在更大')
 
-      // 2. Multi-pool unbind: keeps remaining pool & strict_pool (warns 403 for strict_pool)
-      apiSpy.mockClear()
-      setKeyFixtures(['pool_aaaaaaaa', 'pool_bbbbbbbb'])
-      const multiHtml = renderKeysTab()
-      const multiDialog =
-        poolsHarness.confirmDialogs[poolsHarness.confirmDialogs.length - 1]
-      expect(String(multiDialog?.desc)).toContain('其余 1 个已绑定池仍保留')
-      expect(String(multiDialog?.desc)).toContain('strict_pool')
-      expect(String(multiDialog?.desc)).toContain('403')
-      expect(dialogSlice(multiHtml)).toContain('>解绑密钥<')
-
-      multiDialog?.handleConfirm?.()
-      expect(apiSpy).toHaveBeenCalledWith(
-        '/api/panel/api-keys/key-strict-1',
-        expect.objectContaining({
-          method: 'PATCH',
-          body: JSON.stringify({
-            default_pool_id: 'pool_bbbbbbbb',
-            vm_pool_id: 'pool_bbbbbbbb',
-            allowed_pool_ids: ['pool_bbbbbbbb'],
-            pool_binding_mode: 'strict_pool',
-          }),
-        })
-      )
-
-      // 3. During isLoading, confirm button inside the open dialog is disabled
       poolsHarness.pendingPredicate = (opts) =>
         String(opts.onSuccess).includes('已解绑密钥')
-      apiSpy.mockClear()
-      const pendingHtml = renderKeysTab()
-      const pendingDialog =
-        poolsHarness.confirmDialogs[poolsHarness.confirmDialogs.length - 1]
-      expect(pendingDialog?.isLoading).toBe(true)
-      const dialogBtns =
-        dialogSlice(pendingHtml).match(/<button\b[^>]*>[\s\S]*?<\/button>/g) ||
-        []
-      const confirmBtn = dialogBtns.find((b) => b.includes('>解绑密钥<'))
-      expect(confirmBtn).toContain('disabled=""')
-      pendingDialog?.handleConfirm?.()
-      expect(apiSpy).not.toHaveBeenCalled()
+      calls.length = 0
+      expect(confirmButton(render())).toContain('disabled=""')
+      expect(dialog().isLoading).toBe(true)
+      dialog().handleConfirm?.()
+      expect(calls).toEqual([])
     } finally {
       poolsHarness.hooks = null
       poolsHarness.pendingPredicate = null

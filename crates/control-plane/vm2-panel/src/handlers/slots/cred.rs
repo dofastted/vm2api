@@ -81,13 +81,18 @@ pub async fn oauth_credential(
             None => input.insert(k.into(), Value::Null),
         };
     }
-    let conc = match vm.get("max_concurrency") {
-        Some(v) if !v.is_null() => v.clone(),
-        _ => super::js::path(Some(&vm), &["policy", "maxConcurrency"])
-            .cloned()
-            .unwrap_or(Value::Null),
-    };
-    input.insert("max_concurrency".into(), conc);
+    let routing = svc
+        .patch_runtime
+        .as_ref()
+        .map(|rt| rt.routing())
+        .unwrap_or(Value::Null);
+    let limits = vm2_core::routing::capacity::Capacity::resolve(
+        &routing,
+        &vm,
+        None,
+        super::summary::is_codex_vm_val(&vm),
+    );
+    input.insert("max_concurrency".into(), limits.max_concurrency().clone());
     let to_obj = |v: Value| match from_serde(&v) {
         JsValue::Object(o) => o,
         _ => JsObject::new(),

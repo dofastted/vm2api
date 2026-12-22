@@ -8,9 +8,7 @@
     "outbound_session": "rebuild"
   },
   "concurrency": {
-    "default_max_per_account": 2,
     "default_key_concurrency": 2,
-    "fable_max_per_account": 4,
     "default_max_rpm": 0
   },
   "quota": {
@@ -30,7 +28,6 @@
   },
   "tiers": {
     "default": {
-      "max_concurrency": 2,
       "max_rpm": 0,
       "limit_5h": 0.85,
       "limit_7d": 0.8,
@@ -39,7 +36,6 @@
       "warn_ratio": 0.75
     },
     "pro": {
-      "max_concurrency": 2,
       "max_rpm": 0,
       "limit_5h": 0.85,
       "limit_7d": 0.8,
@@ -48,7 +44,6 @@
       "warn_ratio": 0.75
     },
     "max": {
-      "max_concurrency": 4,
       "max_rpm": 0,
       "limit_5h": 0.95,
       "limit_7d": 0.95,
@@ -92,7 +87,6 @@
   "inference": {
     "engine": "rust",
     "fallback_to_go": false,
-    "session_slots": 20,
     "mode_b_builder_profile": "auto"
   },
   "codex": {
@@ -124,7 +118,6 @@
     "quota": {
       "limit_5h": 1,
       "limit_7d": 1,
-      "max_concurrency": 2,
       "max_rpm": 0,
       "max_sessions": 0
     },
@@ -148,8 +141,6 @@
       "strategy": null,
       "accounts_per_daemon": 50,
       "daemon_fault_isolation": true,
-      "max_concurrency_per_account": 10,
-      "max_sessions_per_account": 10,
       "min_warm_slots": 1,
       "session_idle_ttl_secs": 3600,
       "max_queue": 32,

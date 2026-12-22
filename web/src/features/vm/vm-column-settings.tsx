@@ -15,6 +15,7 @@ export function VmColumnSettings({
   hidden,
   onOrderChange,
   onHiddenChange,
+  onReset,
 }: {
   /** 当前可设置的列，已按显示顺序排好。 */
   columns: readonly { id: string; label: string }[]
@@ -22,24 +23,21 @@ export function VmColumnSettings({
   hidden: readonly string[]
   onOrderChange: (next: string[]) => void
   onHiddenChange: (next: string[]) => void
+  /** 列序、显隐或列宽改过时才传。 */
+  onReset?: () => void
 }) {
   return (
     <Popover>
       <PopoverTrigger asChild>
-        <Button
-          type='button'
-          size='sm'
-          variant='outline'
-          className='h-7 gap-1 px-2 text-xs'
-        >
-          <Columns3 className='size-3.5' />
+        <Button type='button' size='sm' variant='outline'>
+          <Columns3 />
           列设置{hidden.length ? `（隐藏 ${hidden.length}）` : ''}
         </Button>
       </PopoverTrigger>
       <PopoverContent
         align='end'
         aria-label='列设置'
-        className='max-h-[min(28rem,var(--radix-popover-content-available-height))] w-72 overflow-y-auto p-2'
+        className='vm-ed max-h-[min(28rem,var(--radix-popover-content-available-height))] w-72 overflow-y-auto p-2'
       >
         <p className='px-1 pb-2 text-xs text-muted-foreground'>
           勾选要显示的列，箭头调整顺序；列宽在表头边缘拖动。
@@ -91,6 +89,17 @@ export function VmColumnSettings({
             </li>
           ))}
         </ul>
+        {onReset ? (
+          <Button
+            type='button'
+            size='sm'
+            variant='ghost'
+            className='mt-1 w-full'
+            onClick={onReset}
+          >
+            恢复默认列
+          </Button>
+        ) : null}
       </PopoverContent>
     </Popover>
   )
