@@ -195,6 +195,15 @@ impl Plugin {
         Ok(())
     }
 
+    /// Stop translating until a successful `load` says otherwise. Called when the stored
+    /// settings cannot be read at a point where the stale ones must not keep running (a
+    /// blue-green promotion): whatever the previous settings were, nothing leaves the box.
+    pub fn disable_stale(&self) {
+        let mut config = self.engine.settings().config.clone();
+        config.enabled = false;
+        self.engine.configure(config, None);
+    }
+
     /// `save(patch)`: apply a panel patch, check it, persist it and make it the settings in force.
     pub async fn update(&self, body: &Value) -> Result<Value, PluginError> {
         let _change = self.changes.lock().await;
@@ -342,6 +351,8 @@ mod tests {
     struct Memory {
         row: parking_lot::Mutex<Option<Stored>>,
         secret: Option<String>,
+        /// When set, `load` fails: a database that cannot be read.
+        fail_load: std::sync::atomic::AtomicBool,
     }
 
     impl Memory {
@@ -349,6 +360,7 @@ mod tests {
             Arc::new(Self {
                 row: parking_lot::Mutex::new(None),
                 secret: secret.map(str::to_owned),
+                fail_load: std::sync::atomic::AtomicBool::new(false),
             })
         }
     }
@@ -356,6 +368,9 @@ mod tests {
     #[async_trait]
     impl World for Memory {
         async fn load(&self) -> Result<Option<Stored>, String> {
+            if self.fail_load.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err("database unreachable".to_owned());
+            }
             Ok(self.row.lock().clone())
         }
 
@@ -583,6 +598,32 @@ mod tests {
                 .code,
             "translation_key_locked"
         );
+    }
+
+    #[tokio::test]
+    async fn a_failed_reload_disables_the_stale_settings() {
+        // Review 3.2: at a promotion, a read that fails must not leave a standby's stale
+        // `enabled=true` running — the plugin is switched off until the next good load.
+        let world = Memory::new(Some("unit-test-only"));
+        let plugin = load(world.clone(), None).await;
+        plugin
+            .update(&json!({"api_key": "fixture-secret", "enabled": true}))
+            .await
+            .unwrap();
+        assert!(plugin.engine.enabled());
+        // The standby promotes and the store has gone unreadable.
+        world
+            .fail_load
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(plugin.load().await.is_err());
+        plugin.disable_stale();
+        assert!(!plugin.engine.enabled());
+        // The next successful load restores the stored settings.
+        world
+            .fail_load
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        plugin.load().await.unwrap();
+        assert!(plugin.engine.enabled());
     }
 
     #[tokio::test]

@@ -52,12 +52,30 @@ fn whole_quoted() -> &'static Regex {
 }
 
 /// Claude Code serialises internal context as envelopes; they are never translated, multi-line
-/// bodies included. `<system-reminder>` also carries CC `2.1.337+` pairing ids on both tags —
-/// a reminder wedged into the middle or tail of user text is kept whole the same way.
+/// bodies included. `<system-reminder>` also carries CC `2.1.337+` pairing ids: the closing
+/// tag repeats the opening tag's id, and a stray closing tag of another id inside the body
+/// must not end the envelope early. A reminder wedged into the middle or tail of user text is
+/// kept whole the same way.
 static ENVELOPE: Re = Re::new(
-    r#"(?:(?:<system-reminder(?:\s+id="[0-9a-f]{16,32}")?>)[\s\S]*?(?:<\/system-reminder(?:\s+id="[0-9a-f]{16,32}")?>)|<(task-notification|ide_selection|ide_opened_file|local-command-stdout|local-command-stderr|command-name|command-message|command-args|user-prompt-submit-hook)>[\s\S]*?<\/\1>)"#,
+    r#"(?:(?:<system-reminder id="([0-9a-f]{16,32})">)[\s\S]*?(?:<\/system-reminder id="\1">)|<(system-reminder|task-notification|ide_selection|ide_opened_file|local-command-stdout|local-command-stderr|command-name|command-message|command-args|user-prompt-submit-hook)>[\s\S]*?<\/\2>)"#,
     "gi",
 );
+
+/// Whether `text` carries a `<system-reminder>` envelope that cannot be kept whole: an
+/// id-paired opening tag whose closing partner never comes, or a stray closing tag. Such a
+/// span is not a well-formed envelope, so masking it whole is not possible — the block it
+/// sits in stays home (review 3.4). Every well-formed envelope `ENVELOPE` matches is
+/// removed first; any reminder tag left in the remainder belongs to a broken half.
+pub fn unpaired_reminder(text: &[u16]) -> bool {
+    let remainder = ENVELOPE.replace_with(text, |_| Vec::new());
+    OPEN_REMINDER.test(&remainder) || CLOSE_REMINDER.test(&remainder)
+}
+
+/// Any `<system-reminder…>` opening tag left over after the well-formed spans were removed.
+static OPEN_REMINDER: Re = Re::new(r#"<system-reminder(?:\s[^>]*)?>"#, "i");
+/// Any `</system-reminder…>` closing tag: when one still stands after the well-formed spans
+/// were removed, its body was never a complete envelope.
+static CLOSE_REMINDER: Re = Re::new(r#"<\/system-reminder(?:\s[^>]*)?>"#, "i");
 /// A slash command (`/review …`) or a bang command (`!echo …`) stays as typed.
 static COMMAND: Re = Re::new(r"^(?:!|/[a-z][\w:-]*(?:\s|$))", "i");
 /// Bullets, task items, numbered items, headings and quote markers at the start of a line.

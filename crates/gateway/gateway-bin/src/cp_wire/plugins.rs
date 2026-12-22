@@ -715,20 +715,44 @@ impl GatewayPlugins {
     }
 
     /// The redaction boundary of the deployment's current routing: `true` means the text may
-    /// not leave. Fail-closed on a routing document that cannot be read (an empty value falls
-    /// back to `build_redactor_from_routing`'s "redaction off" default, which stays `false`).
+    /// not leave. A deployment that has not switched redaction on has no boundary — `false`,
+    /// matching the data plane, where `NativeRedactor::sanitize` is a no-op until
+    /// `redaction_enabled` (review 3.3).
     fn translation_redaction(&self) -> impl Fn(&str) -> bool + '_ {
         move |text: &str| {
             let routing = (self.routing)();
-            let (_, redactor) = gateway_upstream::build_redactor_from_routing(&routing);
-            redactor.would_redact(text)
+            let (enabled, redactor) = gateway_upstream::build_redactor_from_routing(&routing);
+            enabled && redactor.would_redact(text)
         }
     }
 
     /// Read the stored translation settings into the engine; run once the store is reachable.
-    pub async fn load_translation(&self) {
-        if let Err(error) = self.claude_translation.load().await {
-            tracing::warn!(%error, "[plugin:claude-translation] settings not loaded; plugin stays off");
+    /// At boot a failed read only warns: the engine still holds its defaults (the plugin is off)
+    /// or, when the row predates this boot, what the same boot last read. At a promotion the
+    /// failure mode is different (review 3.2): the standby's stale settings must not survive a
+    /// read that fails or times out — the plugin is disabled until the next successful load.
+    pub async fn load_translation(&self, at_promotion: bool) {
+        let load = self.claude_translation.load();
+        let outcome = if at_promotion {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), load).await {
+                Ok(outcome) => outcome,
+                Err(_) => Err("translation settings reload timed out after 5s".to_owned()),
+            }
+        } else {
+            load.await
+        };
+        match outcome {
+            Ok(()) => {}
+            Err(error) if at_promotion => {
+                self.claude_translation.disable_stale();
+                tracing::warn!(
+                    %error,
+                    "[plugin:claude-translation] settings could not be re-read at promotion; plugin disabled until the next successful load"
+                );
+            }
+            Err(error) => {
+                tracing::warn!(%error, "[plugin:claude-translation] settings not loaded; plugin stays as last configured");
+            }
         }
     }
 }

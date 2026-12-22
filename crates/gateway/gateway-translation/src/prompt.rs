@@ -208,6 +208,9 @@ struct TypedAnswer {
     response: bool,
     key: JsString,
     value: JsString,
+    /// The whole `output_text` the answer was extracted from. The redaction boundary
+    /// judges it too: the deployed rules see the full tool result (review 3.1).
+    result_text: String,
 }
 
 enum Slot {
@@ -351,6 +354,7 @@ fn typed_answers(items: &[FlatItem]) -> Vec<TypedAnswer> {
                     response: false,
                     key: question.clone(),
                     value: value.clone(),
+                    result_text: output_text.clone(),
                 });
             }
         }
@@ -363,6 +367,7 @@ fn typed_answers(items: &[FlatItem]) -> Vec<TypedAnswer> {
                     response: true,
                     key: string::w("response"),
                     value: response.clone(),
+                    result_text: output_text.clone(),
                 });
             }
         }
@@ -430,8 +435,26 @@ pub fn prepare(items: &[FlatItem], opts: &Options) -> Result<Current, Translatio
     // The redaction boundary sees each block's pre-mask original: any hit stops the whole
     // turn. Checking the masked, joined text instead would let a protected span that
     // swallowed part of an email or key hide the remainder from the redactor's rules.
-    if let Some(rejects) = opts.redaction
-        && candidates.iter().any(|text| rejects(&string::lossy(text)))
+    // A typed answer is judged on its own text *and* on the whole `output_text` it was
+    // extracted from: the deployed rules see the full tool result (review 3.1), so a rule
+    // like a keyed secret inside `{"answers":{…}}` stops the turn here too.
+    if let Some(rejects) = opts.redaction {
+        let blocked = texts.iter().any(|(_, text)| rejects(&string::lossy(text)))
+            || typed.iter().any(|a| {
+                rejects(&string::lossy(&a.value))
+                    || (!a.result_text.is_empty() && rejects(&a.result_text))
+            });
+        if blocked {
+            return Err(TranslationError::new("translation_redaction_blocked"));
+        }
+    }
+    // A `<system-reminder>` envelope that cannot be kept whole — an opening tag without its
+    // id-paired close, or a stray close — makes the block it sits in untranslatable: masking
+    // it whole is what keeps its inner context off the wire (review 3.4). This is the
+    // plugin's own envelope rule, independent of the deployment's redaction switch.
+    if texts
+        .iter()
+        .any(|(_, text)| protect::unpaired_reminder(text))
     {
         return Err(TranslationError::new("translation_redaction_blocked"));
     }
@@ -950,6 +973,97 @@ mod tests {
         assert!(text.contains("内部上下文"));
         assert!(text.contains("Please continue to optimize"));
         assert!(text.contains("Start now"));
+    }
+
+    #[test]
+    fn a_typed_answer_is_judged_with_its_whole_tool_result() {
+        // Review 3.1: the deployed rules see the full `output_text`, not only the extracted
+        // answer — a custom word rule keyed like `{"answers":{"客户":"星河公司"}}` hits the
+        // whole result while the bare answer does not. Any hit keeps the whole turn home.
+        let call = FlatItem {
+            block: FlatBlock::ToolCall {
+                call_id: "q".to_owned(),
+                name: ANSWER_TOOL.to_owned(),
+                args_json: r#"{"questions":[{"question":"客户","options":[]}]}"#.to_owned(),
+                signature: None,
+            },
+            ..FlatItem::assistant_text(1, "")
+        };
+        let result = |output: &str| FlatItem {
+            block: FlatBlock::ToolResult {
+                call_id: "q".to_owned(),
+                tool_name: Some(ANSWER_TOOL.to_owned()),
+                output_text: output.to_owned(),
+                attachments: Vec::new(),
+                is_error: false,
+                loaded_tools: Vec::new(),
+            },
+            ..FlatItem::user_text(2, "")
+        };
+        // A rule shaped like the review's example: only the *whole* result carries the
+        // keyed secret `客户":"星河公司`; the bare answer value `星河公司` does not.
+        let rejects = |text: &str| text.contains(r#""客户":"星河公司""#);
+        assert!(
+            !rejects("星河公司"),
+            "the fixture must hit only on the whole result"
+        );
+        let secret_in_result = r#"{"answers":{"客户":"星河公司"}}"#;
+        assert!(rejects(secret_in_result));
+        let opts = Options {
+            mode: Mode::ZhEn,
+            answers: true,
+            split: false,
+            redaction: Some(&rejects),
+        };
+        let items = [call, result(secret_in_result)];
+        let err = match prepare(&items, &opts) {
+            Err(err) => err,
+            Ok(_) => panic!("the whole tool result must keep the turn home"),
+        };
+        assert_eq!(err.code, "translation_redaction_blocked");
+    }
+
+    #[test]
+    fn a_half_envelope_keeps_the_whole_block_home() {
+        // Review 3.4: an opening tag whose id-paired close never comes, or a stray close,
+        // cannot be masked whole — the block it sits in is not translated at all.
+        let broken_open = concat!(
+            "继续优化\n",
+            r#"<system-reminder id="abcd0123ef567890">"#,
+            "\n没有闭标签的内容"
+        );
+        let err = run(
+            &conversation(vec![FlatItem::user_text(2, broken_open)]),
+            Mode::ZhEn,
+            no_call,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "translation_redaction_blocked");
+        let stray_close = "继续优化</system-reminder id=\"abcd0123ef567890\">收尾";
+        let err = run(
+            &conversation(vec![FlatItem::user_text(2, stray_close)]),
+            Mode::ZhEn,
+            no_call,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "translation_redaction_blocked");
+        // A well-formed envelope around prose still translates the prose around it.
+        let whole = concat!(
+            "请继续\n",
+            r#"<system-reminder id="abcd0123ef567890">"#,
+            "\n内部\n",
+            r#"</system-reminder id="abcd0123ef567890">"#,
+            "\n马上开始"
+        );
+        let Outcome::Translated { sent, .. } = run(
+            &conversation(vec![FlatItem::user_text(2, whole)]),
+            Mode::ZhEn,
+            |text| text.replace("请继续", "Please").replace("马上开始", "Now"),
+        )
+        .unwrap() else {
+            panic!("the prose must translate");
+        };
+        assert!(!sent.contains("内部"));
     }
 
     #[test]
