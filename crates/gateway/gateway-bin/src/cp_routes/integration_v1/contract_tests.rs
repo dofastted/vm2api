@@ -1026,6 +1026,35 @@ async fn locked_key_and_binding_must_still_match_integration_approval() {
 }
 
 #[tokio::test]
+async fn settlement_between_snapshot_and_edit_preserves_usage_without_conflict() {
+    let Some(url) = test_pg_url() else { return };
+    let (store, pool, cleanup) = dispatch_store(&url, "usage_edit").await;
+    pool.get().await.unwrap().batch_execute("INSERT INTO api_keys(id,name,key,key_hash,status,updated_at) VALUES ('k','before','hmac:fixture','fixture','active','2020-01-01T00:00:00.000Z')").await.unwrap();
+    let original = store.api_keys().get_by_id("k").await.unwrap().unwrap();
+    let edit = store.with_key_edit_snapshot(original.clone(), vec![]);
+    let settled = store
+        .api_keys()
+        .record_usage("k", &Default::default())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(settled.updated_at, original.updated_at);
+    let mut renamed = original.clone();
+    renamed.name = Some("after".into());
+    let saved = edit
+        .api_keys()
+        .update_with_bindings(&renamed, false, None, Some(&original))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.name, renamed.name);
+    assert_eq!(saved.updated_at, settled.updated_at);
+    assert_eq!(saved.requests, settled.requests);
+    assert_eq!(saved.quota_requests_used, settled.quota_requests_used);
+    cleanup.await;
+}
+
+#[tokio::test]
 async fn rename_cannot_undo_disable_or_model_restriction() {
     let Some(url) = test_pg_url() else { return };
     let (store, pool, cleanup) = dispatch_store(&url, "key_metadata").await;

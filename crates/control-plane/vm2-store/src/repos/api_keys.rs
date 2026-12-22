@@ -49,6 +49,8 @@ fn same_metadata(expected: &ApiKeyRecord, locked: &ApiKeyRecord) -> bool {
     };
     METADATA_UPDATE_COLUMNS
         .iter()
+        // Both settlement paths advance this timestamp without changing key configuration.
+        .filter(|&&key| key != "updated_at")
         .all(|&key| expected[key] == locked[key])
 }
 
@@ -434,11 +436,17 @@ fn insert_sql(columns: &[&str]) -> String {
     )
 }
 
-fn update_columns_sql(cols: &[&str]) -> String {
+fn update_columns_sql(cols: &[&str], metadata_only: bool) -> String {
     let sets: Vec<String> = cols
         .iter()
         .enumerate()
-        .map(|(i, c)| format!("{c} = ${}", i + 1))
+        .map(|(i, &c)| {
+            if metadata_only && c == "updated_at" {
+                // A concurrent settlement may have committed after the edit was prepared.
+                return format!("updated_at = GREATEST(updated_at, ${})", i + 1);
+            }
+            format!("{c} = ${}", i + 1)
+        })
         .collect();
     format!(
         "UPDATE api_keys SET {} WHERE id = ${} RETURNING *",
@@ -448,7 +456,7 @@ fn update_columns_sql(cols: &[&str]) -> String {
 }
 
 fn update_sql() -> String {
-    update_columns_sql(&WRITE_COLUMNS[1..])
+    update_columns_sql(&WRITE_COLUMNS[1..], false)
 }
 
 fn metadata_update_sql(reset_quota: bool) -> String {
@@ -457,9 +465,9 @@ fn metadata_update_sql(reset_quota: bool) -> String {
             Vec::with_capacity(METADATA_UPDATE_COLUMNS.len() + RESET_QUOTA_EXTRA_COLUMNS.len());
         cols.extend_from_slice(METADATA_UPDATE_COLUMNS);
         cols.extend_from_slice(RESET_QUOTA_EXTRA_COLUMNS);
-        update_columns_sql(&cols)
+        update_columns_sql(&cols, true)
     } else {
-        update_columns_sql(METADATA_UPDATE_COLUMNS)
+        update_columns_sql(METADATA_UPDATE_COLUMNS, true)
     }
 }
 
@@ -1612,7 +1620,7 @@ mod tests {
             .and_then(|s| s.split(" WHERE ").next())
             .unwrap_or("");
         body.split(',')
-            .filter_map(|assign| assign.split('=').next().map(str::trim))
+            .filter_map(|assign| assign.split_once('=').map(|(column, _)| column.trim()))
             .collect()
     }
 
