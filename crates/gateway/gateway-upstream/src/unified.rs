@@ -1064,11 +1064,7 @@ impl FailoverRunner {
             };
 
             let node = &acquired.selected_node;
-            let turn_snapshot =
-                (node.node_type == NodeType::GeminiEnv).then(|| self.engine().config_snapshot());
-            let turn_binding = turn_snapshot
-                .as_ref()
-                .and_then(|snapshot| snapshot.raw.gemini_turn_bindings.get(&node.node_key));
+            let turn_binding = node.gemini_binding.as_deref();
             // Build `TargetChannel` and `SlotContext` for this attempt before cutover check so
             // `ApiDirect` channels inherit their paired platform switch (`anthropic` / `codex` / `gemini`).
             let vm_rec = self.fleet_store().get_vm(node.node_id.as_str());

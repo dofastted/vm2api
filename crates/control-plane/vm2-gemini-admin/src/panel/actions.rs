@@ -935,6 +935,7 @@ impl GeminiPanel {
             &target,
             (self.deps.run_id_gen)(),
             crate::testchat::ModelTest {
+                credential_generation: raw["credential_generation"].as_str().map(str::to_owned),
                 post,
                 host: self.deps.host.clone(),
                 scheduler: self.deps.scheduler.clone(),

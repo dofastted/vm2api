@@ -667,7 +667,10 @@ impl SchedulerView for DispatchSchedulerView {
                 "model_test"
             }
             .into(),
-            raw_json: Some(serde_json::json!({"model":model})),
+            raw_json: Some(serde_json::json!({
+                "model": model,
+                "credential_generation": result["credential_generation"],
+            })),
             http_status: status,
             error_code: result["error_code"]
                 .as_str()

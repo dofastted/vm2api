@@ -339,13 +339,14 @@ impl Background {
                     .call("token-refresh", Value::Object(payload))
                     .await
                 {
-                    Ok(res) => {
+                    Ok(mut res) => {
                         let ok_refresh = res.get("ok") == Some(&Value::Bool(true));
                         self.refresh_event(id, ok_refresh);
                         if ok_refresh && res.get("refreshed") == Some(&Value::Bool(true)) {
                             token_refreshed += 1;
                             self.run_model_test(id, None, None).await;
                         } else if res["error_code"] == "invalid_grant" {
+                            res["credential_generation"] = env["credential_generation"].clone();
                             self.scheduler().model_result(id, "", &res);
                             token_refresh_errors += 1;
                         } else if !ok_refresh {
@@ -375,11 +376,13 @@ impl Background {
                 payload.insert("egress_options".into(), e);
             }
             match self.host().call("refresh", Value::Object(payload)).await {
-                Ok(refreshed) => {
+                Ok(mut refreshed) => {
                     checked += 1;
                     if refreshed["token_refreshed"] == true {
                         self.run_model_test(id, None, None).await;
                     } else if refreshed["account"]["error_code"] == "invalid_grant" {
+                        refreshed["account"]["credential_generation"] =
+                            env["credential_generation"].clone();
                         self.scheduler().model_result(id, "", &refreshed["account"]);
                     }
                     let ok_r = refreshed

@@ -694,14 +694,14 @@ impl SchedulerEngine {
         // Bind under each node lock before publishing. Old snapshots must pass both
         // the node and snapshot checks during this interval.
         for node in &indexed.raw.nodes {
-            if indexed
-                .raw
-                .gemini_turn_bindings
-                .contains_key(&node.node_key)
-            {
+            if let Some(binding) = indexed.raw.gemini_turn_bindings.get(&node.node_key) {
                 let _guard = self.health_tracker.lock_codex(&node.node_key);
                 self.get_or_ensure_node_state(&node.node_key);
-                let v = self.health_tracker.initialize_gemini(&node.node_key, now);
+                let v = self.health_tracker.initialize_gemini(
+                    &node.node_key,
+                    binding.credential_generation.as_deref(),
+                    now,
+                );
                 self.apply_health_verdict_to_node(&node.node_key, &v);
             }
             if let Some(grant) = indexed.codex_grant(&node.node_key) {

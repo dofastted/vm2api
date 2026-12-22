@@ -606,6 +606,8 @@ impl CredentialHealthPolicy {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct GeminiTurnBinding {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_generation: Option<String>,
     #[serde(default)]
     pub api_key: bool,
     #[serde(default)]
