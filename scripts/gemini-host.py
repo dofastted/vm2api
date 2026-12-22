@@ -11265,8 +11265,8 @@ class Host:
                 if result.get("state") != "running":
                     break
                 if time.monotonic() >= deadline:
-                    run.close()
-                    run = None
+                    # Stop AGY but keep its HOME until finally saves any rotated credentials.
+                    run._kill_proc()
                     err_code = "gemini_inference_timeout"
                     err_msg = f"Gemini usage probe timed out after {timeout_ms}ms."
                     self._record_usage_probe_error(live, env_snapshot, err_code, err_msg)
