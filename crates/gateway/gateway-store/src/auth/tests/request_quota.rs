@@ -107,8 +107,10 @@ async fn changed_limit_counts_cached_unlimited_and_prevents_legacy_overspend() {
     db.execute("UPDATE api_keys SET quota_requests=0 WHERE id='k'", &[])
         .await
         .unwrap();
-    let mut cached = ApiKeyAuthRecord::default();
-    cached.id = "k".into();
+    let cached = ApiKeyAuthRecord {
+        id: "k".into(),
+        ..Default::default()
+    };
     assert!(!cached.needs_request_hold());
     assert!(a.requires_request_reservation(&cached));
     let first = a
