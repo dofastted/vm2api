@@ -51,6 +51,34 @@ def build_activity(cargo, jobs, previous, proc=Path("/proc")):
     return current, dict(compiler_ticks=ticks, unsampled=disappeared, cargo_wait=waits)
 
 
+def occupied_leases(pool, proc=Path("/proc")):
+    # mbx may leave a lease file after its owner exits. Only discount that
+    # file before calling mbx. Never edit it or relax inside()'s lock proof.
+    leases = list(pool.iterdir())
+    if not leases:
+        return 0
+    try:
+        locked = {token for line in (proc / "locks").read_text().splitlines()
+                  for token in line.split() if token.count(":") == 2}
+        stale = []
+        for path in leases:
+            pid, sep, _ = path.name.partition("-")
+            if not sep or not pid.isdecimal() or int(pid) <= 0 or path.is_symlink():
+                continue
+            stat = path.stat()
+            if stat.st_uid != os.getuid() or cache.identity(stat) in locked:
+                continue
+            try:
+                (proc / pid).stat()
+            except FileNotFoundError:
+                stale.append(pid)
+        if stale:
+            log("orphan_lease_files", pids=stale)
+        return len(leases) - len(stale)
+    except OSError:
+        return len(leases)
+
+
 def probe_lock():
     if not REGISTRY.exists():
         return False, []
@@ -124,7 +152,7 @@ def start(*, paired=False, no_wait=False):
         cargo, work = probe()
         previous, activity = build_activity(cargo, work, previous)
         observed.update(cache.observe(cargo))
-        leases = len(list(pool.iterdir()))
+        leases = occupied_leases(pool)
         waiters = len(list((POOL / "waiters").glob("*")))
         mem = int(next(x.split()[1] for x in Path("/proc/meminfo").read_text().splitlines()
                        if x.startswith("MemAvailable:"))) // 1024

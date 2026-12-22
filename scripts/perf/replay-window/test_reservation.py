@@ -4,14 +4,14 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 from verify_reservation import check_reservation
-from reserve_window import build_activity, start
+from reserve_window import build_activity, occupied_leases, start
 
 
 class SingleAttemptTest(unittest.TestCase):
     def attempt(self, memory, *, busy=False, rc=75, acquired=False):
         park = Mock()
         park.probe.return_value = ([], [])
-        park.pool.iterdir.return_value = ["active"] if busy else []
+        park.pool.iterdir.return_value = [Path("active")] if busy else []
         with (
             patch.dict("sys.modules", park=park),
             patch("reserve_window.os.sched_getaffinity", create=True, return_value=range(12)),
@@ -42,6 +42,30 @@ class SingleAttemptTest(unittest.TestCase):
 
 
 class ActivityTest(unittest.TestCase):
+    def test_only_unlocked_absent_owner_is_discounted(self):
+        pool = Mock()
+        pool.iterdir.return_value = [Path("812-demo-0")]
+        import os
+        def metadata(p):
+            if p == Path("/proc/812"):
+                raise FileNotFoundError()
+            return Mock(st_uid=os.getuid())
+        with (
+            patch.object(Path, "is_symlink", return_value=False),
+            patch.object(Path, "stat", metadata),
+            patch("reserve_window.cache.identity", return_value="08:30:111"),
+            patch.object(Path, "read_text", return_value="") as locks,
+            patch("reserve_window.log"),
+        ):
+            self.assertEqual(occupied_leases(pool), 0)
+            locks.return_value = "1: FLOCK ADVISORY WRITE 999 08:30:111 0 EOF"
+            self.assertEqual(occupied_leases(pool), 1)
+            locks.return_value = ""
+            pool.iterdir.return_value = [Path("814-demo-0")]
+            self.assertEqual(occupied_leases(pool), 1)
+            locks.side_effect = PermissionError()
+            self.assertEqual(occupied_leases(pool), 1)
+
     def test_cargo_with_test_child_is_not_compiler_activity(self):
         cargo = [dict(pid=11, wait="do_wait", children=[("gateway_bin", "S")])]
         _, record = build_activity(cargo, [], {})

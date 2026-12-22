@@ -34,3 +34,21 @@ SELECT count(*) FILTER (WHERE prepare_until IS NOT NULL) AS preparing,
 FROM request_quota_holds;
 SELECT count(*) AS pending_release, min(retry_at) AS next_retry FROM execution_release_retries;
 ```
+
+## 隔离 PG 和 Redis 验证
+
+WSL 使用已安装的 Rust 1.98、PG 18.7 和 Redis 8。仅使用原合成实验的回环网络，PG 开启 fsync 和同步提交，状态 Redis 开启 AOF always 与 noeviction。原始记录目录 `p0-recovery-1797969174030`，WSL 子目录 `rc1797969486436`。所有 Cargo 命令带 `--locked --offline -j 1`，测试程序在没有外网路由的容器中执行，沿用保留测试 schema 的隔离副本。
+
+1. `store-tests.log` 中 11 项 PG 与计费测试、4 项真实 Redis 准入测试通过。覆盖并发争最后一份额度、取消、旧操作回放、事务失败、过期准备记录与旧版记录区分、无限转限次、旧写入越额、跨实例接管、Redis 失效提示、单范围与双范围、跨分钟退款和续租。
+2. `process-final.log` 使用额外的 Rust 子进程和独立 PG 连接。人为阻止扣次事务提交，确认终态已独立持久化，子进程以 42 退出，跳过析构。父进程解除测试约束，推进重试时间，接管一次后再接管为 0。PG 只记 73 输入 token、1 次请求，另一条无终态预留仍在并阻止再次准入。测试直接调用接管逻辑，未测后台定时器的真实恢复时长。
+3. `migration063.log` 验证原始 059 合成空库升级。`mixed.log` 验证相同空库按顺序应用本地 `f4212fb8b` 的 060、061、062，随后应用本轮 063。两个触发器同时存在。仅在独立数据库内执行 SQL，未测试线上数据或真实混合版本切换。先前测试使用 062 草稿的独立库，脚本正文的 SHA-256 与最终 063 相同，为 `328fc6d97780591125ec6bcb6aa39f24a7e308a5486c03b3b237278e655b02be`。
+4. 首次网关测试编译因副本缺少 `integration-guard-golden.json` 退出。补入 SHA-256 与工作树一致的既有夹具。新增的两个隔离测试首次因测试地址断言中的主机字符串错误被拦截，修正为严格的本地回环地址。首轮错误与修正日志均保留。
+
+主要构建命令如下。测试运行需要专用 PG 数据库、带 063 表结构的执行位测试库和空白 Redis 命名空间。未配置连接时部分普通测试会提前返回，本轮已核对真实创建的测试 schema 和 Redis 服务。
+
+```sh
+export CARGO_NET_OFFLINE=true RUSTUP_AUTO_INSTALL=0 CARGO_INCREMENTAL=0
+cargo test --locked --offline -j 1 -p gateway-store --lib --no-run
+cargo test --locked --offline -j 1 -p gateway-bin --lib --no-run
+cargo build --locked --offline -j 1 -p gateway-bin --bin kin-gateway
+```
