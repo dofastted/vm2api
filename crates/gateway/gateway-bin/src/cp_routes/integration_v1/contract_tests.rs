@@ -1200,3 +1200,75 @@ async fn delegated_image_quota_disable_and_replay_require_version_and_editor() {
     drop(conn);
     cleanup.await;
 }
+
+#[tokio::test]
+async fn api_key_extension_fields_and_routes_only_when_installed() {
+    struct Probe;
+    impl IntegrationExt for Probe {
+        fn extra_allowed(&self, kind: &BodySanitizer) -> &'static [&'static str] {
+            match kind {
+                BodySanitizer::ApiKeyCreate | BodySanitizer::ApiKeyPatch(_) => &["sample_role"],
+                _ => &[],
+            }
+        }
+        fn sanitize_key_write(
+            &self,
+            _: &Value,
+            out: &mut Map<String, Value>,
+            _: bool,
+        ) -> Result<(), SanitizeError> {
+            if out.contains_key("sample_role") {
+                return Err(key_write_error(
+                    StatusCode::FORBIDDEN,
+                    "sample_mode_required",
+                    "extension disabled",
+                ));
+            }
+            Ok(())
+        }
+        fn match_route(
+            &self,
+            method: &HttpMethod,
+            segs: &[&str],
+        ) -> Option<vm2_panel::ext::IntegrationRoute> {
+            (*method == HttpMethod::GET && segs == ["sample"]).then(|| {
+                vm2_panel::ext::IntegrationRoute {
+                    scopes: &["overview:read"],
+                    panel_path: "/api/panel/sample".into(),
+                    sanitizer: None,
+                }
+            })
+        }
+    }
+    let Some(url) = test_pg_url() else { return };
+    let (store, _pool, cleanup) = dispatch_store(&url, "ext").await;
+    let panel = Router::new().fallback(|req: Request<Body>| async move {
+        let path = req.uri().path().to_owned();
+        let bytes = req.into_body().collect().await.unwrap().to_bytes();
+        let item: Value = serde_json::from_slice(&bytes).unwrap_or(json!(path));
+        axum::Json(json!({"ok":true,"data":item}))
+    });
+    let mut rt = runtime(store, panel);
+    crate::extensions::ExtBuilder::default().attach_integration(&mut rt);
+    let input = json!({"owner_id":"o","sample_role":"probe"});
+    let (status, out) = send(&rt, "POST", "api-keys", input.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(out["data"].get("sample_role").is_none());
+    assert_eq!(
+        send(&rt, "GET", "sample", Value::Null).await.0,
+        StatusCode::NOT_FOUND
+    );
+    let mut builder = crate::extensions::ExtBuilder {
+        integration: Some(Arc::new(Probe)),
+        ..Default::default()
+    };
+    builder.attach_integration(&mut rt);
+    let (status, out) = send(&rt, "POST", "api-keys", input).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(out["error"]["code"], "sample_mode_required");
+    assert_eq!(
+        send(&rt, "GET", "sample", Value::Null).await.1["data"],
+        "/api/panel/sample"
+    );
+    cleanup.await;
+}

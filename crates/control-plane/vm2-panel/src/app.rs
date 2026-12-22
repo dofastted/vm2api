@@ -9,7 +9,7 @@
 //! After: CORS + `x-kin-rewrite` + JSON compression (`json()`, respond.mjs:425-508) and the
 //! post-write hooks (`handlePanel`, panel-routes.mjs:12209-12226).
 
-use crate::acl::{PanelRole, authorize_panel_route};
+use crate::acl::PanelRole;
 use crate::auth::{AuthContext, AuthMode, AuthOutcome, AuthRequest, authenticate};
 use crate::handlers::RequestMeta;
 use crate::lifecycle::Gate;
@@ -343,10 +343,7 @@ async fn admit(state: &PanelState, meta: &RequestMeta, delegated: bool, upgrade:
             AuthOutcome::Authenticated(ctx) => {
                 // `plans` never reaches the RBAC check in Node; every other shop route does.
                 let role = ctx.identity().role;
-                if !optional
-                    && route.is_some()
-                    && !authorize_panel_route(m, p, Some(role.as_str())).ok
-                {
+                if !optional && route.is_some() && !state.authorize(m, p, role).ok {
                     return Pre::Respond(json(
                         StatusCode::FORBIDDEN,
                         &crate::response::fail_body("forbidden", "Forbidden"),
@@ -378,6 +375,12 @@ async fn admit(state: &PanelState, meta: &RequestMeta, delegated: bool, upgrade:
     if m == "GET" && p == "/api/panel/me" {
         return Pre::Continue(Some(ctx));
     }
+    if p.starts_with("/api/panel/2fa")
+        && matches!(ctx.identity().role, PanelRole::Extension(_))
+        && !state.authorize(m, p, ctx.identity().role).ok
+    {
+        return Pre::Respond(admin_forbidden());
+    }
     // Two-factor management runs before RBAC: every role manages its own second factor.
     if p == "/api/panel/2fa" || p.starts_with("/api/panel/2fa/") {
         let known = matches!(
@@ -401,7 +404,7 @@ async fn admit(state: &PanelState, meta: &RequestMeta, delegated: bool, upgrade:
     }
 
     let identity = ctx.identity();
-    let decision = authorize_panel_route(m, p, Some(identity.role.as_str()));
+    let decision = state.authorize(m, p, identity.role);
     if !decision.ok {
         return Pre::Respond(json(
             StatusCode::FORBIDDEN,
@@ -503,7 +506,7 @@ pub async fn gate(State(state): State<PanelState>, mut req: Request, next: Next)
         return finish(post_json(&state, &headers, &method, res).await, false);
     }
 
-    let meta = RequestMeta {
+    let mut meta = RequestMeta {
         method: method.clone(),
         raw_url: raw_url.clone(),
         path: path.clone(),
@@ -513,10 +516,41 @@ pub async fn gate(State(state): State<PanelState>, mut req: Request, next: Next)
         encrypted: transport.encrypted,
     };
 
-    let auth = match admit(&state, &meta, delegated, upgrade).await {
+    if let Some(ext) = &state.extension
+        && ext.owns_path(&path)
+        && let Some(res) = ext.pre_admit(&state, &meta, &mut req).await
+    {
+        return finish(post_json(&state, &headers, &method, res).await, false);
+    }
+    let mut auth = match admit(&state, &meta, delegated, upgrade).await {
         Pre::Respond(res) => return finish(post_json(&state, &headers, &method, res).await, false),
         Pre::Continue(ctx) => ctx,
     };
+
+    if let (Some(ext), Some(ctx)) = (&state.extension, auth.as_mut())
+        && let Some(res) = ext.pre_handle(&state, ctx, &meta).await
+    {
+        return finish(post_json(&state, &headers, &method, res).await, false);
+    }
+    let key_view = if method == "GET" && path == "/api/panel/api-keys" {
+        state
+            .extension
+            .as_ref()
+            .zip(auth.as_ref())
+            .and_then(|(ext, ctx)| ext.key_view(ctx, &meta))
+    } else {
+        None
+    };
+    let rewrite = state
+        .extension
+        .as_ref()
+        .zip(auth.as_ref())
+        .filter(|(ext, ctx)| ext.rewrite_json_for(ctx, &path))
+        .map(|(ext, ctx)| (ext, ctx.clone()));
+    if rewrite.is_some() || key_view.is_some() {
+        req.headers_mut().remove(header::IF_NONE_MATCH);
+        meta.headers.remove("if-none-match");
+    }
 
     // Node only dispatches the five methods it implements; anything else falls to the 404s.
     if !matches!(method.as_str(), "GET" | "POST" | "PUT" | "PATCH" | "DELETE") {
@@ -571,6 +605,45 @@ pub async fn gate(State(state): State<PanelState>, mut req: Request, next: Next)
             }
         }
         invalidate_mutation(&state, &method, &path);
+    }
+    if (rewrite.is_some() || key_view.is_some())
+        && res.status().is_success()
+        && res.status() != StatusCode::NO_CONTENT
+        && res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|s| s.starts_with("application/json"))
+    {
+        let (mut parts, body) = res.into_parts();
+        let Ok(bytes) = axum::body::to_bytes(body, 64 << 20).await else {
+            return finish(crate::response::internal_error(), false);
+        };
+        let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            return finish(crate::response::internal_error(), false);
+        };
+        if let Some(view) = key_view {
+            let Some(keys) = value["keys"].as_array_mut() else {
+                return finish(crate::response::internal_error(), false);
+            };
+            keys.retain_mut(view);
+            let total = keys.len();
+            let active = keys.iter().filter(|key| key["status"] == "active").count();
+            value["total"] = json!(total);
+            value["active"] = json!(active);
+        }
+        if let Some((ext, ctx)) = rewrite
+            && let Err(rejected) = ext.rewrite_json(&ctx, &path, &mut value).await
+        {
+            return finish(rejected, false);
+        }
+        parts.headers.remove(header::CONTENT_LENGTH);
+        parts.headers.remove(header::ETAG);
+        parts.headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-store"),
+        );
+        res = Response::from_parts(parts, Body::from(value.to_string()));
     }
     let res = post_json(&state, &headers, &method, res).await;
     finish(res, false)

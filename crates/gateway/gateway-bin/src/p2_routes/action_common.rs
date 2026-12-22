@@ -563,7 +563,7 @@ pub(crate) fn build_action_acquire_request(
         max_wait_ms,
     } = spec;
     let mut min_config_version = dp.failover.config().min_config_version;
-    let (origin_pool_id, api_key_scope) = match (api_key.key_mode, image_route) {
+    let (mut origin_pool_id, mut api_key_scope) = match (api_key.key_mode, image_route) {
         (gateway_store::KeyMode::Standard, None) => {
             standard_action_scope(dp, api_key, headers, default_pool, model_family)
         }
@@ -596,6 +596,19 @@ pub(crate) fn build_action_acquire_request(
         }
         _ => return Err(ImageRouteError::PolicyConflict),
     };
+    if let Some(overlay) = dp
+        .fleet_store
+        .scope_overlay()
+        .and_then(|ext| ext.resolve(api_key, &dp.engine.config_snapshot().raw))
+    {
+        overlay.narrow(&mut api_key_scope);
+        if api_key.has_resource_scope() {
+            (origin_pool_id, api_key_scope) = api_key.resource_scheduler_scope(
+                std::mem::take(&mut api_key_scope.resource_routes),
+                api_key_scope,
+            );
+        }
+    }
     let no_queue = force_no_queue
         || header_trimmed(headers, "x-no-queue")
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))

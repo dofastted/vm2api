@@ -229,6 +229,10 @@ async fn handle_agent_sessions_http_inner(
         .map(str::to_owned);
 
     // Filter eligible CRAG v2 slots (respecting api_key.allowed_vms when set).
+    let overlay = dp
+        .fleet_store
+        .scope_overlay()
+        .and_then(|ext| ext.resolve(&api_key, &dp.engine.config_snapshot().raw));
     let eligible_crag_nodes: Vec<NodeKey> = dp
         .fleet_store
         .list_vms()
@@ -237,7 +241,11 @@ async fn handle_agent_sessions_http_inner(
             let is_crag = vm.dataplane.eq_ignore_ascii_case("crag")
                 || vm.crag_kernel_version.is_some()
                 || vm.kernel_socket.is_some();
-            if !is_crag {
+            if !is_crag
+                || overlay
+                    .as_ref()
+                    .is_some_and(|o| !o.nodes.contains(&vm.node_key))
+            {
                 return false;
             }
             if api_key.has_pool_binding() {

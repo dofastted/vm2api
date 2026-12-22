@@ -732,6 +732,27 @@ impl ControlPlaneRuntime {
             gpt_policy: Arc::clone(&gpt_policy),
             crs_mock,
         });
+        let mut extensions = crate::extensions::ExtBuilder::default();
+        let ports = Arc::new(crate::extensions::HostPorts {
+            slots: slot_plane.clone(),
+            host: host_plane.clone(),
+            runtime: p6_runtime.clone(),
+            store: vm2_store.clone(),
+            engine: engine.clone(),
+            role: role.clone(),
+            data_dir: cfg.data_dir.clone(),
+            gemini: Default::default(),
+        });
+        crate::extensions::install(&mut extensions, ports.clone());
+        if let Some(scope) = extensions.scope.take() {
+            wired.store.runtime_view.overlay.get_or_init(|| scope);
+        }
+        if let Some(policy) = extensions.lifecycle.take() {
+            slot_plane.lifecycle.policy.get_or_init(|| policy);
+        }
+        if let Some(policy) = extensions.eligibility.take() {
+            slot_plane.proxies.ctl.lock().await.pool.pool.eligibility = Some(policy);
+        }
         let usage_plane = p6_runtime.usage_plane();
         p6_runtime.attach_official_cc_hooks();
 
@@ -814,6 +835,7 @@ impl ControlPlaneRuntime {
         let shop_auth = build_shop_auth(&env_map, &vm2_store);
         let gemini_plane = Arc::new(
             crate::cp_wire::gemini::build(GeminiInputs {
+                supplier_tags: extensions.gemini_tags.take(),
                 env: &env_map,
                 project_root: cfg.project_root.clone(),
                 data_dir: cfg.data_dir.clone(),
@@ -836,6 +858,9 @@ impl ControlPlaneRuntime {
             })
             .await,
         );
+        ports
+            .gemini
+            .get_or_init(|| Arc::downgrade(&gemini_plane.host));
         let gemini_terminal = Arc::clone(&gemini_plane.terminal);
 
         let jev_builtins =
@@ -920,6 +945,7 @@ impl ControlPlaneRuntime {
         let pg_notify_active = !database_url.is_empty();
 
         let panel_parts = crate::cp_wire::panel::build(PanelInputs {
+            extension: extensions.panel.take(),
             // A process can verify local route ownership, but only the operator can
             // attest that legacy ingress has been drained across the entire fleet.
             image_keys: (env_map.get("KIN_IMAGE_KEY_FLEET_VERSION") == Some("1")
@@ -1084,6 +1110,7 @@ impl ControlPlaneRuntime {
         //     codex-cooldown-revalidation (PR #4294). Scheduler drain/topology/upkeep remain
         //     exclusively owned by `wiring.rs` & `scheduler-daemon`.
         let jobs = JobRunner::new(tokio_handle, role.subscribe(), Duration::from_secs(2));
+        crate::extensions::ExtBuilder::register_jobs(panel_state.extension.as_deref(), &jobs);
         let s9_registered = crate::cp_wire::jobs::register(
             &jobs,
             JobRegisterInputs {
@@ -1171,12 +1198,13 @@ impl ControlPlaneRuntime {
             );
         }
 
-        let integration = IntegrationRuntime::new(
+        let mut integration = IntegrationRuntime::new(
             vm2_store.clone(),
             Arc::clone(&afo_store),
             router.clone(),
             public_base_url.clone(),
         );
+        extensions.attach_integration(&mut integration);
         let clear_lists = integration.read_cache_invalidator();
         gemini_plane
             .panel
@@ -1327,9 +1355,16 @@ impl ControlPlaneRuntime {
         self.web_dist.try_serve(method, path, headers).await
     }
 
+    pub fn owns_extension_path(&self, path: &str) -> bool {
+        self.panel_state
+            .extension
+            .as_ref()
+            .is_some_and(|e| e.owns_path(path))
+    }
+
     pub async fn dispatch_http(&self, req: Request) -> Response {
         let path = req.uri().path().to_owned();
-        if vm2_panel::is_panel_path(&path) {
+        if vm2_panel::is_panel_path(&path) || self.owns_extension_path(&path) {
             return match self.router.clone().oneshot(req).await {
                 Ok(resp) => resp,
                 Err(infallible) => match infallible {},

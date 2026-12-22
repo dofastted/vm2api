@@ -37,6 +37,7 @@ use vm2_crag::artifacts::sha256_hex;
 use vm2_hostports::stores::AfoBackendModeStore;
 use vm2_panel::Env as PanelEnv;
 use vm2_panel::app::{IntegrationDelegated, IntegrationPermissions, IntegrationTokenId};
+use vm2_panel::ext::{BodySanitizer, IntegrationExt, SanitizeError};
 use vm2_panel::handlers::integration::{
     DEFAULT_SCOPES, INTEGRATION_CONFIG_KEY, INTEGRATION_SCOPES, INTEGRATION_TOKEN_PREFIX,
     INTEGRATION_TOKENS_KEY, hash_secret, hmac_hex, is_ip, is_loopback, normalize_remote_ip,
@@ -482,10 +483,10 @@ fn json_response(
 // ---------------------------------------------------------------------------
 // Sanitization & Projection Helpers (1:1 port of integration-routes.mjs & afo/integration-ext.mjs)
 
-fn pick_allowed(body: &Value, allowed: &[&str]) -> Value {
+fn pick_allowed(body: &Value, allowed: &[&str], extra: &[&str]) -> Value {
     let mut out = Map::new();
     if let Some(obj) = body.as_object() {
-        for &key in allowed {
+        for &key in allowed.iter().chain(extra) {
             if let Some(val) = obj.get(key) {
                 out.insert(key.to_owned(), val.clone());
             }
@@ -840,13 +841,6 @@ fn parse_allowed_ids(v: Option<&Value>) -> Vec<String> {
     parse_allowed_vms(v)
 }
 
-#[derive(Debug)]
-struct SanitizeError {
-    status: StatusCode,
-    code: &'static str,
-    message: &'static str,
-}
-
 fn key_write_error(status: StatusCode, code: &'static str, message: &'static str) -> SanitizeError {
     SanitizeError {
         status,
@@ -861,7 +855,11 @@ fn key_has_pool_pin(rec: &Value) -> bool {
 }
 
 fn validate_owner(record: &Value) -> Result<(), SanitizeError> {
-    if normalize_owner_id(record.get("owner_id"))
+    validate_owner_id(record.get("owner_id"))
+}
+
+fn validate_owner_id(owner: Option<&Value>) -> Result<(), SanitizeError> {
+    if normalize_owner_id(owner)
         .as_deref()
         .is_some_and(gateway_store::is_reserved_key_owner)
     {
@@ -1115,11 +1113,23 @@ fn parse_write_body(raw: &[u8]) -> Result<Value, String> {
     }
 }
 
+#[cfg(test)]
 fn sanitize_api_key_write_body(
     body: &Value,
     is_create: bool,
     allow_global: bool,
     existing: Option<&Value>,
+) -> Result<Value, SanitizeError> {
+    sanitize_key(body, is_create, allow_global, existing, None, &[])
+}
+
+fn sanitize_key(
+    body: &Value,
+    is_create: bool,
+    allow_global: bool,
+    existing: Option<&Value>,
+    ext: Option<&dyn IntegrationExt>,
+    extra: &[&str],
 ) -> Result<Value, SanitizeError> {
     validate_owner(body)?;
     if body.get("note").is_some() {
@@ -1136,10 +1146,21 @@ fn sanitize_api_key_write_body(
             "Integration keys must use generated credentials",
         ));
     }
-    let mut out = match pick_allowed(body, API_KEY_WRITE_ALLOWED) {
+    let mut out = match pick_allowed(body, API_KEY_WRITE_ALLOWED, extra) {
         Value::Object(m) => m,
         _ => Map::new(),
     };
+    if let Some(ext) = ext {
+        ext.sanitize_key_write(body, &mut out, is_create)?;
+        validate_owner_id(out.get("owner_id"))?;
+        if out.contains_key("key") || out.contains_key("custom_key") {
+            return Err(key_write_error(
+                StatusCode::BAD_REQUEST,
+                "custom_key_forbidden",
+                "Integration keys must use generated credentials",
+            ));
+        }
+    }
     if let Some(owner) = out.get_mut("owner_id") {
         *owner = json!(normalize_key_owner_id(Some(owner)));
     }
@@ -1285,18 +1306,6 @@ fn sanitize_api_key_write_body(
 
 // ---------------------------------------------------------------------------
 // Strict Route Allowlist (`matchIntegrationRoute` + `matchAfoIntegrationRoute`)
-
-#[derive(Clone)]
-enum BodySanitizer {
-    VmCreate,
-    VmPatch,
-    SupplierPatch,
-    GeminiPatch,
-    ApiEndpointWrite,
-    ApiKeyCreate,
-    /// The raw `:id` path segment of the key being patched.
-    ApiKeyPatch(String),
-}
 
 #[derive(Clone, Copy)]
 enum ResponseProjector {
@@ -2884,6 +2893,7 @@ async fn run_delegated_on(
 /// Self-contained native Rust `/api/integration/v1/*` dispatcher mounted inside
 /// `ControlPlaneRuntime`.
 pub struct IntegrationRuntime {
+    pub(crate) extension: Option<Arc<dyn IntegrationExt>>,
     store: Vm2Store,
     afo: Arc<AfoBackendModeStore>,
     panel_router: Router,
@@ -2906,6 +2916,7 @@ impl IntegrationRuntime {
             .map(str::trim)
             .is_none_or(|v| v != "0");
         Self {
+            extension: None,
             store,
             afo,
             panel_router,
@@ -3247,6 +3258,7 @@ impl IntegrationRuntime {
         body: &Value,
         host: Option<&str>,
         if_match: Option<&HeaderValue>,
+        extra: &[&str],
     ) -> Option<(StatusCode, Value)> {
         let id = body.get("id")?.as_str()?;
         let (collection, raw_id) = path.rsplit_once('/')?;
@@ -3312,7 +3324,10 @@ impl IntegrationRuntime {
             ));
         };
         if body.get("key") != row.get("key")
-            || writable.iter().any(|k| body.get(*k) != row.get(*k))
+            || writable
+                .iter()
+                .chain(extra)
+                .any(|k| body.get(*k) != row.get(*k))
             || (collection == "/api/panel/gemini/environments"
                 && body.get("computer_profile") != row.get("computer_profile"))
             || (collection == "/api/panel/api-keys" && body.get("note") != row.get("note"))
@@ -3348,7 +3363,22 @@ impl IntegrationRuntime {
     /// Dispatch an `/api/integration/*` request end-to-end.
     pub async fn dispatch(&self, req: Request<Body>) -> Response {
         let budget = ListBudget::new(&WIRE_POOL);
-        let route = match_integration_route(req.method(), req.uri().path());
+        let route = match_integration_route(req.method(), req.uri().path()).or_else(|| {
+            let rest = req.uri().path().strip_prefix("/api/integration/v1/")?;
+            let segs = rest.split('/').collect::<Vec<_>>();
+            let route = self.extension.as_ref()?.match_route(req.method(), &segs)?;
+            if !route.panel_path.starts_with("/api/panel/") || route.scopes.is_empty() {
+                return None;
+            }
+            Some(MatchedRoute::Delegate {
+                scopes: route.scopes,
+                panel_path: route.panel_path,
+                require_proxy_write_when_inline: false,
+                unwrap_item: false,
+                sanitizer: route.sanitizer,
+                projector: None,
+            })
+        });
         if req.method() == HttpMethod::GET
             && matches!(&route, Some(MatchedRoute::Delegate {panel_path, ..}) if CACHED_LIST_PATHS.contains(&panel_path.as_str()))
         {
@@ -3561,6 +3591,11 @@ impl IntegrationRuntime {
                             self.public_base_url.as_deref(),
                         );
                     }
+                    let extra = self
+                        .extension
+                        .as_ref()
+                        .zip(sanitizer.as_ref())
+                        .map_or(&[][..], |(e, kind)| e.extra_allowed(kind));
                     if method == HttpMethod::PATCH
                         && let Some((status, unchanged)) = self
                             .unchanged_row(
@@ -3569,6 +3604,7 @@ impl IntegrationRuntime {
                                 &parsed,
                                 host_header.as_deref(),
                                 req_headers.get(header::IF_MATCH),
+                                extra,
                             )
                             .await
                     {
@@ -3581,10 +3617,14 @@ impl IntegrationRuntime {
                     }
                     let next_val = match sanitizer {
                         None => parsed,
-                        Some(BodySanitizer::VmCreate) => pick_allowed(&parsed, VM_CREATE_ALLOWED),
-                        Some(BodySanitizer::VmPatch) => pick_allowed(&parsed, VM_PATCH_ALLOWED),
+                        Some(BodySanitizer::VmCreate) => {
+                            pick_allowed(&parsed, VM_CREATE_ALLOWED, extra)
+                        }
+                        Some(BodySanitizer::VmPatch) => {
+                            pick_allowed(&parsed, VM_PATCH_ALLOWED, extra)
+                        }
                         Some(BodySanitizer::SupplierPatch) => {
-                            pick_allowed(&parsed, SUPPLIER_PATCH_ALLOWED)
+                            pick_allowed(&parsed, SUPPLIER_PATCH_ALLOWED, extra)
                         }
                         Some(BodySanitizer::GeminiPatch) => {
                             if parsed.get("computer_profile").is_some() {
@@ -3597,16 +3637,18 @@ impl IntegrationRuntime {
                                     self.public_base_url.as_deref(),
                                 );
                             }
-                            pick_allowed(&parsed, GEMINI_PATCH_ALLOWED)
+                            pick_allowed(&parsed, GEMINI_PATCH_ALLOWED, extra)
                         }
                         Some(BodySanitizer::ApiEndpointWrite) => {
-                            pick_allowed(&parsed, API_ENDPOINT_WRITE_ALLOWED)
+                            pick_allowed(&parsed, API_ENDPOINT_WRITE_ALLOWED, extra)
                         }
-                        Some(BodySanitizer::ApiKeyCreate) => match sanitize_api_key_write_body(
+                        Some(BodySanitizer::ApiKeyCreate) => match sanitize_key(
                             &parsed,
                             true,
                             token.has_scope("keys:global"),
                             None,
+                            self.extension.as_deref(),
+                            extra,
                         ) {
                             Ok(v) => {
                                 if !permissions.manage_all_keys {
@@ -3654,11 +3696,13 @@ impl IntegrationRuntime {
                                     }
                                 }
                             };
-                            match sanitize_api_key_write_body(
+                            match sanitize_key(
                                 &parsed,
                                 false,
                                 allow_global,
                                 existing.as_ref(),
+                                self.extension.as_deref(),
+                                extra,
                             ) {
                                 Ok(v) => {
                                     if !allow_global {
