@@ -241,7 +241,10 @@ impl FailoverRunner {
         // `x-vm2api-gemini-transport: google_ai_plan`) validates authz, model & client upfront and
         // NEVER falls back to Node `.mjs` or CRAGGemini.
         if gemini_transport_override == Some(GeminiTransportOverride::GoogleAiPlanOnly) {
-            if !panel_diagnostics && !ctx.api_key.is_master_session() {
+            if !ctx.api_key.has_resource_scope()
+                && !panel_diagnostics
+                && !ctx.api_key.is_master_session()
+            {
                 if key_cat == "api" {
                     let err = CanonicalStreamError {
                         code: CompactString::const_new("gemini_key_required"),
@@ -358,7 +361,7 @@ impl FailoverRunner {
             }
         }
 
-        let origin_pool_id: PoolId = explicit_pool.clone().unwrap_or_else(|| {
+        let mut origin_pool_id: PoolId = explicit_pool.clone().unwrap_or_else(|| {
             if gemini_transport_override == Some(GeminiTransportOverride::GoogleAiPlanOnly) {
                 CompactString::const_new("__virtual_gemini__")
             } else if prefer_virtual_api_pool {
@@ -367,6 +370,28 @@ impl FailoverRunner {
                 CompactString::from(default_virtual_pool)
             }
         });
+
+        if ctx.api_key.has_resource_scope() {
+            let routes = ctx.api_key.resource_routes(
+                &self.engine().config_snapshot().raw,
+                requested_pool_hdr,
+                Some(model_family),
+                gemini_transport_override == Some(GeminiTransportOverride::GoogleAiPlanOnly),
+            );
+            let Some(first) = routes.first() else {
+                let err = CanonicalStreamError {
+                    code: "pool_forbidden".into(),
+                    message: "No authorized resources for this request".into(),
+                    status: 403,
+                    retryable: false,
+                    is_context_length_exceeded: false,
+                };
+                return Ok(PreDispatchIngressOutcome::ShortCircuit(
+                    UnifiedExecutionOutcome::Immediate(write_error_as(inbound_proto, &err)),
+                ));
+            };
+            origin_pool_id = first.pool_id.clone();
+        }
 
         // Step 1c: Platform cutover gate — smoothly fall back to hosted Node `:8788` if target
         // platform is not enabled in `KIN_RUST_DATAPLANE_PLATFORMS` (evaluated BEFORE inbound
@@ -423,7 +448,10 @@ impl FailoverRunner {
         // `src/lib/gemini/routes.mjs:6881`), and pool-bound (`strict_pool` / explicit pool)
         // provider-family validation so mismatched requests fail fast with 403 instead of
         // entering the scheduler and returning a misleading `503 pool_exhausted`.
-        if !panel_diagnostics && !ctx.api_key.is_master_session() {
+        if !ctx.api_key.has_resource_scope()
+            && !panel_diagnostics
+            && !ctx.api_key.is_master_session()
+        {
             let effective_family = effective_target_model_family(model_family, Some(inbound_proto))
                 .unwrap_or(model_family);
             let is_native_gemini_endpoint = gemini_transport_override

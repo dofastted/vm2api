@@ -748,6 +748,9 @@ pub(super) fn resolve_pool_for_models_or_usage<'a>(
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    if api_key.has_resource_scope() {
+        return Ok((true, None));
+    }
     let (binding_mode, default_pool, allowed_pools) =
         api_key.resolve_scheduler_pool_scope(&CompactString::const_new("__virtual_claude__"));
     let strict = matches!(binding_mode, PoolBindingMode::StrictPool);
@@ -1106,6 +1109,26 @@ pub async fn handle_models_route(
             }
         };
 
+    let routes = api_key.resource_routes(
+        &snap.raw,
+        headers.get("x-vm2api-pool").and_then(|v| v.to_str().ok()),
+        None,
+        is_gemini_sessions,
+    );
+    let has_kind = |kind| {
+        routes
+            .iter()
+            .flat_map(|r| &r.node_keys)
+            .any(|k| snap.get_node(k).is_some_and(|node| node.node_type == kind))
+    };
+    if api_key.has_resource_scope() && is_gemini_sessions && !has_kind(NodeType::GeminiEnv) {
+        return localized_error_response(
+            err_proto,
+            403,
+            "gemini_key_required",
+            "No authorized Gemini accounts",
+        );
+    }
     // `GET /v1/gemini/sessions` requires a Gemini or all-access key (or a bound pool with Gemini envs),
     // matching `src/lib/gemini/routes.mjs:8469-8496`.
     if is_gemini_sessions {
@@ -1205,13 +1228,27 @@ pub async fn handle_models_route(
         }
     };
 
-    let pool_has_api_endpoints = pool_bound
-        && bound_pool.is_some_and(|p| {
-            p.members
-                .iter()
-                .any(|m| m.enabled && m.node_type == NodeType::ApiEndpoint)
-        });
-    let pool_grants_gemini = pool_bound
+    let scoped_endpoints = api_key.has_resource_scope().then(|| {
+        routes
+            .iter()
+            .flat_map(|route| &route.node_keys)
+            .filter_map(|key| snap.get_node(key))
+            .filter(|node| node.node_type == NodeType::ApiEndpoint)
+            .map(|node| node.node_id.clone())
+            .collect::<Vec<_>>()
+    });
+    let pool_has_api_endpoints = has_kind(NodeType::ApiEndpoint)
+        || pool_bound
+            && bound_pool.is_some_and(|p| {
+                p.members
+                    .iter()
+                    .any(|m| m.enabled && m.node_type == NodeType::ApiEndpoint)
+            });
+    let pool_grants_gemini = routes.iter().flat_map(|route| &route.node_keys).any(|key| {
+        snap.get_node(key).is_some_and(|node| {
+            node.resolved_main_pool() == Some(scheduler_proto::MainPoolKind::Google)
+        })
+    }) || pool_bound
         && bound_pool.is_some_and(|p| {
             p.members.iter().any(|m| {
                 m.enabled
@@ -1268,7 +1305,7 @@ pub async fn handle_models_route(
                     &dp.fleet_store.list_api_endpoints(),
                     "gemini",
                     if pool_bound {
-                        None
+                        scoped_endpoints.as_deref()
                     } else {
                         endpoint_pins.as_deref()
                     },
@@ -1302,7 +1339,7 @@ pub async fn handle_models_route(
             let api_items = build_api_endpoints_catalog(
                 &dp.fleet_store.list_api_endpoints(),
                 "all",
-                None,
+                scoped_endpoints.as_deref(),
                 &claude_models,
                 &gpt_public_models,
                 &gemini_models,
@@ -1431,7 +1468,25 @@ pub async fn handle_models_route(
     }
 
     // 2. Pool-bound member model filtering (`filterModelsForPoolAccess`)
-    if pool_bound {
+    if api_key.has_resource_scope() {
+        catalog.retain(|item| {
+            item["id"].as_str().is_some_and(|id| {
+                routes.iter().any(|route| {
+                    snap.get_pool(&route.pool_id).is_some_and(|pool| {
+                        pool.allowed_models.is_empty()
+                            || scheduler_core::admission::model_matches_pool_allowlist(
+                                &pool.allowed_models,
+                                id,
+                            )
+                    }) && route
+                        .node_keys
+                        .iter()
+                        .filter_map(|key| snap.get_node(key))
+                        .any(|node| node_serves_model(node, id))
+                })
+            })
+        });
+    } else if pool_bound {
         if let Some(pool) = bound_pool {
             let member_nodes: Vec<&scheduler_proto::BackendNodeConfig> = pool
                 .members

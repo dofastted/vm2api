@@ -74,7 +74,9 @@ const DEFAULT_API_KEY_L2_TTL_MS: u64 = 300_000;
 const DEFAULT_API_KEY_NEG_TTL_MS: u64 = 30_000;
 const DEFAULT_SLOT_TTL_SEC: u64 = 300;
 const DEFAULT_INFLIGHT_LEASE_MS: u64 = 30_000;
-const CACHE_SCHEMA_VERSION: u32 = 2;
+// Keep the shared invalidation namespace. Old gateways reject v3, and a v2
+// entry written during rollback lacks the policy even for an unbound all key.
+const CACHE_SCHEMA_VERSION: u32 = 3;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct VersionedCacheEnvelope<T> {
@@ -478,7 +480,7 @@ impl GatewayAuthStore {
         }
     }
 
-    async fn load_key_by_id_from_db(
+    pub async fn load_key_by_id_from_db(
         &self,
         key_id: &str,
     ) -> Result<Option<ApiKeyAuthRecord>, StoreError> {
@@ -960,17 +962,18 @@ fn decode_cached_api_key_value(val: &serde_json::Value) -> Option<ApiKeyAuthReco
 }
 
 #[test]
-fn auth_cache_requires_v2_and_explicit_consistent_mode() {
+fn auth_cache_requires_v3_and_explicit_consistent_mode() {
     use serde_json::json;
     let mut data = json!(ApiKeyAuthRecord::default());
-    assert!(decode_cached_api_key_value(&json!({"v":2,"data":data})).is_some());
+    assert!(decode_cached_api_key_value(&json!({"v":3,"data":data})).is_some());
+    assert!(decode_cached_api_key_value(&json!({"v":2,"data":data})).is_none());
     assert!(decode_cached_api_key_value(&json!({"v":1,"data":data})).is_none());
     assert!(decode_cached_api_key_value(&data).is_none());
     data.as_object_mut().unwrap().remove("key_mode");
-    assert!(decode_cached_api_key_value(&json!({"v":2,"data":data})).is_none());
+    assert!(decode_cached_api_key_value(&json!({"v":3,"data":data})).is_none());
     for mode in ["unknown", "image_only"] {
         data["key_mode"] = json!(mode);
-        assert!(decode_cached_api_key_value(&json!({"v":2,"data":data})).is_none());
+        assert!(decode_cached_api_key_value(&json!({"v":3,"data":data})).is_none());
     }
 }
 

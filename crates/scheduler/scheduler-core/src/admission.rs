@@ -1964,6 +1964,7 @@ pub(crate) fn openai_degraded_request_exempt(
         return true;
     }
     if req.protocol == "openai.images"
+        && req.api_key_scope.resource_routes.is_empty()
         && !req.api_key_scope.allowed_node_keys.is_empty()
         && req
             .api_key_scope
@@ -2312,9 +2313,7 @@ pub fn filter_members_detailed_with_recovery_window<'a>(
         }
 
         // Legacy per-node allowlist intersection
-        if !req.api_key_scope.allowed_node_keys.is_empty()
-            && !req.api_key_scope.allowed_node_keys.contains(&node.node_key)
-        {
+        if !key_allows_node(pool, node, req) {
             if collect_explain {
                 excluded.push(ExcludedEntry {
                     pool_id: pool.id.clone(),
@@ -2622,6 +2621,19 @@ pub fn filter_members_detailed_with_recovery_window<'a>(
     (admitted, excluded, earliest_until_ms)
 }
 
+fn key_allows_node(pool: &PoolConfig, node: &BackendNodeConfig, req: &AcquireRequest) -> bool {
+    let scope = &req.api_key_scope;
+    if !scope.resource_routes.is_empty() && req.jev_downgrade_pool_id.as_ref() == Some(&pool.id) {
+        // The engine has verified the downgrade target. Trust extends to accounts only.
+        return node.node_type != NodeType::ApiEndpoint
+            || scope
+                .resource_routes
+                .iter()
+                .any(|r| r.node_keys.contains(&node.node_key));
+    }
+    scope.allowed_node_keys.is_empty() || scope.allowed_node_keys.contains(&node.node_key)
+}
+
 /// Request-level static compatibility check (for `PoolAdmissionQueue` handoff filtering before taking node lock).
 pub fn request_matches_static_node(
     pool: &PoolConfig,
@@ -2637,9 +2649,7 @@ pub fn request_matches_static_node(
     {
         return false;
     }
-    if !req.api_key_scope.allowed_node_keys.is_empty()
-        && !req.api_key_scope.allowed_node_keys.contains(&node.node_key)
-    {
+    if !key_allows_node(pool, node, req) {
         return false;
     }
     if tenant_owner_mismatch(
@@ -3514,6 +3524,7 @@ mod overload_reason_split_tests {
             owner_id: node.owner_id.clone(),
             strict_tenant_only: true,
             allowed_models: vec![req.model.clone()],
+            resource_routes: Vec::new(),
             image_model_ids: Some(vec![req.model.to_string(), snapshot.into()]),
         };
         let engine = crate::SchedulerEngine::new(Default::default());
@@ -4217,6 +4228,14 @@ mod api_endpoint_protocol_tests {
             adm_reg_img.is_empty(),
             "unpinned regular API key must not bypass openai_degraded even on image protocol"
         );
+        regular_img_req.api_key_scope.allowed_node_keys = vec![node.node_key.clone()];
+        assert!(openai_degraded_request_exempt(&regular_img_req, &node));
+        regular_img_req.api_key_scope.resource_routes = vec![scheduler_proto::ResourceRoute {
+            pool_id: pool.id.clone(),
+            node_keys: vec![node.node_key.clone()],
+            preferred: false,
+        }];
+        assert!(!openai_degraded_request_exempt(&regular_img_req, &node));
 
         // 3. Admin diagnostic / test-chat request is exempt.
         let mut diag_req = regular_req.clone();
@@ -4333,6 +4352,7 @@ mod api_endpoint_protocol_tests {
             default_pool_id: Some(pool.id.clone()),
             allowed_pool_ids: vec![pool.id.clone()],
             allowed_models: vec!["gpt-image-2".into()],
+            resource_routes: Vec::new(),
             image_model_ids: Some(vec!["gpt-image-2".into()]),
             owner_id: Some(CompactString::const_new(PLATFORM_OWNER_SENTINEL)),
             strict_tenant_only: true,
