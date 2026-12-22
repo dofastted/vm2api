@@ -201,12 +201,16 @@ export const DEFAULT_SIZE: SizeDraft = {
   memoryGb: '',
 }
 
-export function draftOf(size: Size): SizeDraft {
-  const known = SIZES.some((s) => sizeKey(s) === sizeKey(size))
+/** 按现在的上限填；没设上限的不替用户选档位，免得一点就缩小。 */
+export function draftOf(m: Pick<Machine, 'cpus' | 'memory'>): SizeDraft {
+  const memoryMb = m.memory && Math.round(m.memory / MiB)
+  const preset = SIZES.find(
+    (s) => s.cpus === m.cpus && s.memory_mb === memoryMb
+  )
   return {
-    preset: known ? sizeKey(size) : 'custom',
-    cpus: String(size.cpus),
-    memoryGb: String(size.memory_mb / 1024),
+    preset: preset ? sizeKey(preset) : m.cpus || m.memory ? 'custom' : '',
+    cpus: m.cpus ? String(m.cpus) : '',
+    memoryGb: memoryMb ? String(memoryMb / 1024) : '',
   }
 }
 
