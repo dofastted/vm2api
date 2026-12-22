@@ -34,11 +34,10 @@ import threading
 import time
 import zlib
 from datetime import datetime, timezone
-from urllib.parse import parse_qs, urlsplit, urlunsplit
+from urllib.parse import urlsplit, urlunsplit
 
-_SCRIPT_DIR = Path(__file__).resolve().parent
-if str(_SCRIPT_DIR) not in sys.path:
-    sys.path.insert(0, str(_SCRIPT_DIR))
+if (script_dir := str(Path(__file__).resolve().parent)) not in sys.path:
+    sys.path.insert(0, script_dir)
 
 from gemini_agy_patch import (
     AGY_DEFAULT_VERSION,
@@ -47,7 +46,16 @@ from gemini_agy_patch import (
     file_sha256 as agy_file_sha256,
     inspect_agy_patch,
 )
-from gemini_host_account import _email_from_id_token, project_id_of
+from gemini_host_account import (
+    TOKEN_NAME,
+    TOKEN_NAME_UNIFIED,
+    TOKEN_NAMES,
+    TOKEN_SESSION,
+    _email_from_id_token,
+    project_id_of,
+    read_profile_token,
+    token_directory,
+)
 from gemini_host_apparmor import (
     GEMINI_BWRAP_ENTRY,
     active_host_root,
@@ -140,14 +148,6 @@ TERMINAL_TTL = 300
 TERMINAL_READ = 16384
 TERMINAL_INPUT = 1024
 ATTEMPT = re.compile(r"[a-f0-9]{32}\Z")
-TOKEN_NAME = "antigravity-oauth-token"
-# AGY >= 1.5.2x writes unified consumer OAuth to `antigravity-oauth-token-unified`
-# while older builds (and our own imports) use the legacy name. Terminal login must
-# discover either, so a panel image never goes blind against a host that writes the
-# other name. Legacy stays first: hosts that still only read TOKEN_NAME keep working.
-TOKEN_NAME_UNIFIED = f"{TOKEN_NAME}-unified"
-TOKEN_NAMES = (TOKEN_NAME, TOKEN_NAME_UNIFIED)
-ACCESS_TOKEN = re.compile(r"[A-Za-z0-9._~+/-]{1,4096}={0,2}\Z")
 CLI_SETTINGS = {
     "toolPermission": "strict",
     "useG1Credits": False,
@@ -1530,7 +1530,9 @@ def _open_or_create_dir_fd(target_dir, *, mode=0o755, uid=None, gid=None, anchor
         raise
 
 
-def _atomic_write_bytes_in_dir_fd(dir_fd, name, data, *, mode=0o644, uid=None, gid=None):
+def _atomic_write_bytes_in_dir_fd(
+    dir_fd, name, data, *, mode=0o644, uid=None, gid=None, require_existing=False
+):
     """Atomically write data to name inside a verified dir_fd without following symlinks.
 
     When the target already exists as a regular file with byte-identical content, preserve its
@@ -1541,6 +1543,8 @@ def _atomic_write_bytes_in_dir_fd(dir_fd, name, data, *, mode=0o644, uid=None, g
     try:
         existing = os.lstat(name, dir_fd=dir_fd)
     except FileNotFoundError:
+        if require_existing:
+            raise
         existing = None
     if existing is not None:
         if stat.S_ISLNK(existing.st_mode):
@@ -1609,7 +1613,11 @@ def _atomic_write_bytes_in_dir_fd(dir_fd, name, data, *, mode=0o644, uid=None, g
         try:
             existing_after = os.lstat(name, dir_fd=dir_fd)
         except FileNotFoundError:
+            if require_existing:
+                raise
             existing_after = None
+        if require_existing and not os.path.samestat(existing, existing_after):
+            raise OSError(errno.ESTALE, "credential changed during write-back")
         if existing_after is not None:
             if stat.S_ISLNK(existing_after.st_mode):
                 raise OSError(errno.ELOOP, f"Refusing symlink file target: {name}")
@@ -3845,37 +3853,43 @@ def _host_resolv_conf():
     return fallback
 
 
-def _read_token_doc_in_dir_fd(dir_fd, name, uid):
-    """Read one token file by name under an already-validated directory fd."""
-    token_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
-    with os.fdopen(token_fd, "rb") as stream:
-        info = os.fstat(stream.fileno())
-        if (
-            not stat.S_ISREG(info.st_mode)
-            or info.st_uid != uid
-            or info.st_mode & 0o077
-            or info.st_nlink != 1
-            or not 0 < info.st_size <= 16384
-        ):
-            return None
-        raw = stream.read(16385)
-    value = json.loads(raw) if len(raw) <= 16384 else None
-    credential = value.get("token") if isinstance(value, dict) else None
-    if not isinstance(credential, dict):
-        return None
-    access = credential.get("access_token")
-    if not isinstance(access, str) or not ACCESS_TOKEN.fullmatch(access):
-        return None
-    secrets = tuple(
-        item
-        for item in (
-            access,
-            credential.get("refresh_token"),
-            credential.get("id_token"),
-        )
-        if isinstance(item, str) and 1 <= len(item) <= 16384 and item.isascii()
-    )
-    return secrets, raw
+class _ProfileToken(bytes):
+    """Carry the selected layout through existing (secrets, raw_bytes) callers."""
+
+    def __new__(cls, raw, name, marker):
+        token = super().__new__(cls, raw)
+        token.name = name
+        token.marker = marker
+        return token
+
+
+def _token_layout(raw):
+    return getattr(raw, "name", TOKEN_NAME), getattr(raw, "marker", None)
+
+
+def _runtime_token_layout(raw):
+    # AGY and CRAGGemini select solely by marker presence, including for old
+    # profiles whose only readable file has the unified name but no marker.
+    if getattr(raw, "marker", None) is not None:
+        return TOKEN_NAME_UNIFIED, b""
+    return TOKEN_NAME, None
+
+
+def _write_runtime_token(cli_fd, raw, uid):
+    """Only for isolated runtime copies, which may be reused across logins."""
+    name, marker = _runtime_token_layout(raw)
+    _atomic_write_bytes_in_dir_fd(cli_fd, name, raw, mode=0o600, uid=uid)
+    stale = []
+    if marker is None:
+        stale.append(TOKEN_SESSION)
+    else:
+        _atomic_write_bytes_in_dir_fd(cli_fd, TOKEN_SESSION, marker, mode=0o600, uid=uid)
+    stale.append(TOKEN_NAME if name == TOKEN_NAME_UNIFIED else TOKEN_NAME_UNIFIED)
+    for leaf in stale:
+        try:
+            os.unlink(leaf, dir_fd=cli_fd)
+        except FileNotFoundError:
+            pass
 
 
 def profile_token_name(profile, uid, *, names=TOKEN_NAMES, default=TOKEN_NAME):
@@ -3884,49 +3898,34 @@ def profile_token_name(profile, uid, *, names=TOKEN_NAMES, default=TOKEN_NAME):
     Writing refreshed bytes back under the name we read avoids leaving a second,
     stale token file that AGY might pick instead (#4392).
     """
-    for name in names:
-        if profile_secrets(profile, uid, names=(name,)) is not None:
-            return name
-    return default
+    try:
+        with token_directory(profile, host_uid=uid) as fd:
+            _, name, _, _ = read_profile_token(fd, uid, names=names)
+            return name or default
+    except (OSError, ValueError):
+        return None
 
 
 def profile_secrets(profile, uid, *, include_raw=False, names=TOKEN_NAMES):
-    """Open only beneath a root-owned profile, without traversing symlinks.
-
-    Accepts either the legacy token file or AGY's unified consumer file (#4392);
-    the first readable, well-formed name in `names` wins.
-    """
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    fd = None
+    """Read credentials and session marker from the same validated profile directory."""
     try:
-        fd = os.open(profile, flags)
-        info = os.fstat(fd)
-        if info.st_uid != 0 or info.st_mode & 0o022:
-            return None
-        for part in ("home", ".gemini", "antigravity-cli"):
-            child = os.open(part, flags, dir_fd=fd)
-            os.close(fd)
-            fd = child
-            info = os.fstat(fd)
-            if info.st_uid != uid or info.st_mode & 0o077:
-                return None
-        found = None
-        for name in names:
-            try:
-                found = _read_token_doc_in_dir_fd(fd, name, uid)
-            except FileNotFoundError:
-                continue
-            if found is not None:
-                break
-        if found is None:
-            return None
-        secrets, raw = found
-        return (secrets, raw) if include_raw else secrets
-    except (OSError, ValueError, RecursionError):
+        with token_directory(profile, host_uid=uid) as fd:
+            data, name, raw, marker = read_profile_token(fd, uid, names=names)
+    except (OSError, ValueError):
         return None
-    finally:
-        if fd is not None:
-            os.close(fd)
+    if data is None:
+        return None
+    credential = data["token"]
+    secrets = tuple(
+        item
+        for item in (
+            credential["access_token"],
+            credential.get("refresh_token"),
+            credential.get("id_token"),
+        )
+        if isinstance(item, str) and 1 <= len(item) <= 16384 and item.isascii()
+    )
+    return (secrets, _ProfileToken(raw, name, marker)) if include_raw else secrets
 
 
 EGRESS_EXEC = """\
@@ -4947,15 +4946,11 @@ class Headless(Agy):
             _write_agy_installation_ids(
                 home, self.uid, install_id, anchor_dir=home_anchor
             )
-        token = settings / TOKEN_NAME
-        _atomic_write_bytes(
-            token,
-            bytes(self.token_bytes),
-            mode=0o600,
-            uid=self.uid,
-            anchor_dir=file_anchor,
-            dir_mode=0o700,
-        )
+        cli_fd = _open_or_create_dir_fd(settings, mode=0o700, uid=self.uid, anchor_dir=file_anchor)
+        try:
+            _write_runtime_token(cli_fd, self.token_bytes, self.uid)
+        finally:
+            os.close(cli_fd)
         self.token_bytes = None
 
     def launch_cli(self, argv, size):
@@ -6464,9 +6459,7 @@ class CragDaemonShard:
                         os.close(cache_fd)
             token_bytes = auth[1] if isinstance(auth, tuple) and len(auth) > 1 else None
             if isinstance(token_bytes, (bytes, bytearray)) and token_bytes:
-                _atomic_write_bytes_in_dir_fd(
-                    cli_fd, TOKEN_NAME, bytes(token_bytes), mode=0o600, uid=self.uid
-                )
+                _write_runtime_token(cli_fd, token_bytes, self.uid)
         finally:
             for fd in (cli_fd, gemini_fd, home_fd, work_fd, acc_fd, accounts_fd):
                 if fd is not None:
@@ -6582,9 +6575,7 @@ class CragDaemonShard:
                 cli_fd = _open_or_create_child_dir_fd(
                     gemini_fd, "antigravity-cli", mode=0o700, uid=self.uid
                 )
-                _atomic_write_bytes_in_dir_fd(
-                    cli_fd, TOKEN_NAME, bytes(token_bytes), mode=0o600, uid=self.uid
-                )
+                _write_runtime_token(cli_fd, token_bytes, self.uid)
                 return True
             finally:
                 for fd in (cli_fd, gemini_fd, home_fd, acc_fd, accounts_fd):
@@ -8054,7 +8045,8 @@ class Host:
             current = self.environments.get(identifier)
             if current is not None:
                 env = current
-                profile_name = env.get("profile") or profile_name
+                if env.get("profile") != profile_name or env.get("oauth_imported"):
+                    return False
             shard_id = getattr(self, "_account_shard_map", {}).get(identifier)
             shard = getattr(self, "daemon_shards", {}).get(shard_id) if shard_id else None
             session = getattr(self, "native_sessions", {}).get(identifier)
@@ -8062,19 +8054,10 @@ class Host:
         if shard is None and session is None:
             return False
         profile_dir = self.directory / identifier / profile_name
-        token_bytes = None
-        for name in TOKEN_NAMES:
-            token_bytes = _read_guest_profile_file(
-                profile_dir,
-                (name,),
-                src_uid,
-                max_bytes=16384,
-            )
-            if isinstance(token_bytes, (bytes, bytearray)) and token_bytes:
-                break
-        if not isinstance(token_bytes, (bytes, bytearray)) or not token_bytes:
+        auth = profile_secrets(profile_dir, src_uid, include_raw=True)
+        if not auth:
             return False
-        token_bytes = bytes(token_bytes)
+        _, token_bytes = auth
         synced = False
         if shard is not None:
             try:
@@ -8083,11 +8066,17 @@ class Host:
             except (OSError, ValueError):
                 pass
         if session is not None:
+            # NativeAgy binds the profile directly. Its scratch directory is not a HOME.
+            mounted = getattr(session, "profile", None)
+            if mounted is not None:
+                return synced or mounted == profile_dir
             session_dir = getattr(session, "directory", None)
             session_home = getattr(session, "home", None) or (
                 session_dir / "home" if session_dir is not None else None
             )
             if session_home is not None:
+                if session_home == profile_dir / "home":
+                    return True
                 try:
                     anchor_dir = (
                         session_dir
@@ -8095,14 +8084,15 @@ class Host:
                         and Path(session_home).is_relative_to(session_dir)
                         else session_home
                     )
-                    _atomic_write_bytes(
-                        session_home / ".gemini" / "antigravity-cli" / TOKEN_NAME,
-                        token_bytes,
-                        mode=0o600,
-                        uid=getattr(session, "uid", None),
-                        anchor_dir=anchor_dir,
-                        dir_mode=0o700,
+                    uid = getattr(session, "uid", None)
+                    cli_fd = _open_or_create_dir_fd(
+                        session_home / ".gemini" / "antigravity-cli",
+                        mode=0o700, uid=uid, anchor_dir=anchor_dir,
                     )
+                    try:
+                        _write_runtime_token(cli_fd, token_bytes, uid)
+                    finally:
+                        os.close(cli_fd)
                     synced = True
                 except OSError:
                     pass
@@ -10026,10 +10016,10 @@ class Host:
         )
         best_validation = None
         best_appeal = None
-        for pat, grp in ((json_pat, 1), (bare_pat, 0)):
+        for pat, group_index in ((json_pat, 1), (bare_pat, 0)):
             for match in pat.finditer(raw):
                 candidate = (
-                    match.group(grp)
+                    match.group(group_index)
                     .replace(r"\u0026", "&")
                     .replace(r"\u003d", "=")
                     .replace(r"\/", "/")
@@ -10858,82 +10848,36 @@ class Host:
         _, new_bytes = updated
         if initial_bytes is not None and new_bytes == initial_bytes:
             return False
+        source_layout = _token_layout(new_bytes)
+        if isinstance(initial_bytes, _ProfileToken):
+            if source_layout != _runtime_token_layout(initial_bytes):
+                return False
+            source_layout = _token_layout(initial_bytes)
         profile_dir = self.directory / env["id"] / profile_name
-        token_dir = profile_dir / "home" / ".gemini" / "antigravity-cli"
-        lock_fd = None
-        dir_fd = None
+        flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
         try:
-            dir_flags = (
-                os.O_RDONLY
-                | getattr(os, "O_DIRECTORY", 0)
-                | getattr(os, "O_NOFOLLOW", 0)
-                | getattr(os, "O_CLOEXEC", 0)
-            )
-            file_flags = (
-                os.O_RDWR
-                | os.O_CREAT
-                | getattr(os, "O_NOFOLLOW", 0)
-                | getattr(os, "O_CLOEXEC", 0)
-            )
-            try:
-                dir_fd = os.open(os.fspath(token_dir), dir_flags)
-                lock_fd = os.open(".oauth-refresh.lock", file_flags, 0o600, dir_fd=dir_fd)
-                try:
-                    os.fchown(lock_fd, uid, uid)
-                except OSError:
-                    pass
-                fcntl.flock(lock_fd, fcntl.LOCK_EX)
-            except OSError:
-                if lock_fd is not None:
-                    try:
-                        os.close(lock_fd)
-                    except OSError:
-                        pass
-                    lock_fd = None
-            finally:
-                if dir_fd is not None:
-                    try:
-                        os.close(dir_fd)
-                    except OSError:
-                        pass
-                    dir_fd = None
-
-            current = profile_secrets(profile_dir, uid, include_raw=True)
-            if current and current[1] == new_bytes:
-                return False
-            if initial_bytes is not None and current and current[1] != initial_bytes:
-                new_exp = self._token_expiry_ts(new_bytes)
-                cur_exp = self._token_expiry_ts(current[1])
-                if new_exp is None or (cur_exp is not None and new_exp <= cur_exp):
+            with token_directory(profile_dir, host_uid=uid) as dir_fd, os.fdopen(
+                os.open(".oauth-refresh.lock", flags, 0o600, dir_fd=dir_fd), "r+b"
+            ) as lock:
+                info = os.fstat(lock.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                     return False
-            token_name = profile_token_name(profile_dir, uid)
-            target = token_dir / token_name
-            staging = token_dir / f".{token_name}.{secrets.token_hex(8)}"
-            try:
-                with os.fdopen(
-                    os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb"
-                ) as out:
-                    out.write(new_bytes)
-                    out.flush()
-                    os.fsync(out.fileno())
-                os.chown(staging, uid, uid)
-                os.chmod(staging, 0o600)
-                staging.replace(target)
+                os.fchown(lock.fileno(), uid, uid)
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+                _, name, current, marker = read_profile_token(dir_fd, uid)
+                if (name, marker) != source_layout or current == new_bytes:
+                    return False
+                if initial_bytes is not None and current != initial_bytes:
+                    new_exp = self._token_expiry_ts(new_bytes)
+                    cur_exp = self._token_expiry_ts(current)
+                    if new_exp is None or (cur_exp is not None and new_exp <= cur_exp):
+                        return False
+                _atomic_write_bytes_in_dir_fd(
+                    dir_fd, name, new_bytes, mode=0o600, uid=uid, require_existing=True
+                )
                 return True
-            except OSError:
-                return False
-            finally:
-                staging.unlink(missing_ok=True)
-        finally:
-            if lock_fd is not None:
-                try:
-                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
-                except OSError:
-                    pass
-                try:
-                    os.close(lock_fd)
-                except OSError:
-                    pass
+        except (OSError, ValueError):
+            return False
 
     def _profile_credential_health(self, env, *, skew_seconds=TOKEN_REFRESH_SKEW_SECONDS):
         profile_name = env.get("profile")

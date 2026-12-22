@@ -3027,6 +3027,7 @@ impl WiredGatewayRuntime {
                 store.runtime_view.clone(),
                 Arc::clone(&api_direct_client),
             )
+            .with_shared_run_dir(rust_control_plane.then(|| cfg.codex_run_dir()).flatten())
             .with_shared_takeover_check({
                 let coordinator = handover.as_ref().map(Arc::downgrade);
                 move || {

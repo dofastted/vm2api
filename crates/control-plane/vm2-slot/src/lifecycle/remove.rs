@@ -879,11 +879,7 @@ impl SlotLifecycle {
         // Record + vms/<id>/ into the bin (24 h), all or nothing. A failure here (after a
         // confirmed teardown) leaves the slot a stopped slot with its exit, record and PG row;
         // deleting it again finishes the job.
-        let entry = self
-            .deps
-            .trash
-            .commit(prepared)
-            .map_err(|e| trash_failed(&e))?;
+        let entry = self.commit_after_teardown(prepared, &vm, !force).await?;
         self.forget_after_trash(id, &vm, entry, gone, node_state)
             .await
     }
@@ -977,6 +973,26 @@ impl SlotLifecycle {
             .any(|f| f.trim_end_matches(".json") != id)
     }
 
+    async fn commit_after_teardown(
+        &self,
+        prepared: crate::trash::Prepared,
+        prev: &JsObject,
+        destroyed: bool,
+    ) -> Result<crate::trash::TrashEntry, StepError> {
+        match self.deps.trash.commit(prepared) {
+            Ok(entry) => Ok(entry),
+            Err(e) => {
+                let err = trash_failed(&e);
+                // A failed bin move leaves the live record in place after remote teardown.
+                // Reuse reset recovery so the new generation also reaches the PG mirror.
+                if destroyed && prev.get("node_id").is_some_and(JsValue::truthy) {
+                    return Err(self.roll_back_reset(prev, None, err).await);
+                }
+                Err(err)
+            }
+        }
+    }
+
     /// `recreateVmFiles(projectRoot, prev, { mode })` with the recycle bin. `prepared` is the
     /// bin entry [`Self::reset_route`] made before the teardown (`None`: no `vms/<id>/`).
     /// Returns the rebuilt record and the bin entry holding the old tree: the caller keeps it
@@ -990,7 +1006,7 @@ impl SlotLifecycle {
         let id = str_or_empty(prev.get("id"));
         let slot_dir = Path::new(&self.deps.project_root).join("vms").join(&id);
         let entry = match prepared {
-            Some(p) => Some(self.deps.trash.commit(p).map_err(|e| trash_failed(&e))?),
+            Some(p) => Some(self.commit_after_teardown(p, prev, true).await?),
             None => None,
         };
         match self
@@ -1027,8 +1043,13 @@ impl SlotLifecycle {
                 );
             }
         }
-        if self.read(&id).as_ref() != Some(prev) {
-            if let Err(w) = self.write(&id, prev).await {
+        let mut restored = prev.clone();
+        if prev.get("node_id").is_some_and(JsValue::truthy) {
+            // Remote teardown retired this directory generation even when rebuilding failed.
+            restored.set("slot_generation", fresh_slot_generation());
+        }
+        if self.read(&id).as_ref() != Some(&restored) {
+            if let Err(w) = self.write(&id, &restored).await {
                 let kept = entry.map_or(String::new(), |e| {
                     format!("，回收站条目 {} 已保留", e.entry)
                 });
@@ -1790,6 +1811,41 @@ mod tests {
             .unwrap_err();
         assert_eq!((err.status, err.code.as_str()), (500, "seed_failed"));
         assert_failed_reset_state("seed failed");
+
+        // Force the move to fail after prepare, as if remote teardown already retired G1.
+        let mut remote = running_slot_record(id);
+        remote.set("node_id", "node");
+        remote.set("slot_generation", "G1");
+        store.write(id, &remote).unwrap();
+        let prepared = lc
+            .deps
+            .trash
+            .prepare(id, crate::trash::TrashReason::Reset, "test")
+            .unwrap();
+        let entry = lc.deps.trash.entry_path(&prepared.entry().entry).unwrap();
+        std::fs::remove_dir_all(entry).unwrap();
+        assert!(
+            lc.recreate_files(&remote, false, Some(prepared))
+                .await
+                .is_err()
+        );
+        let restored = store.read(id).unwrap().unwrap();
+        let generation = restored
+            .get("slot_generation")
+            .and_then(JsValue::as_str)
+            .unwrap();
+        assert!(!generation.is_empty() && generation != "G1");
+        assert_eq!(
+            mirror
+                .upserts
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .get("slot_generation"),
+            restored.get("slot_generation")
+        );
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "old tree");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
