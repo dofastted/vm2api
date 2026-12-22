@@ -481,5 +481,8 @@ fi
 # Legacy pure Node: no gateway owns the scheduler topology, so an inherited
 # KIN_SCHEDULER_TOPOLOGY_OWNER=rust must not make Node back off.
 unset KIN_SCHEDULER_TOPOLOGY_OWNER
-echo "vm2api: legacy pure-Node control plane (KIN_LEGACY_NODE=1 or KIN_GATEWAY_ENABLED=0)." >&2
+echo "vm2api: legacy pure-Node control plane (KIN_LEGACY_NODE=1 or KIN_GATEWAY_ENABLED=0). \
+Panel endpoints for plugins, aggregated risk logs, live usage logs, computer specs and computer databases return 404. \
+To restore full Rust, remove KIN_LEGACY_NODE, KIN_GATEWAY_ENABLED=0, KIN_CONTROL_PLANE=node and all KIN_ROUTE_OWNER_*=node settings, \
+unset KIN_RUST_DATAPLANE_MODE and KIN_RUST_DATAPLANE_PLATFORMS, then recreate the container to reload .env." >&2
 exec node legacy/node/src/server.mjs

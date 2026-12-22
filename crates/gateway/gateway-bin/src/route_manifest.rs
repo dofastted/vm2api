@@ -446,8 +446,9 @@ impl OwnerConfig {
         warn!(
             "Node owns all control-plane groups and `other` because of {}.{overrides} \
              Panel endpoints for plugins, aggregated risk logs, live usage logs, computer specs and computer databases return 404.{quota} \
-             To restore full Rust, remove KIN_CONTROL_PLANE=node and all KIN_ROUTE_OWNER_*=node settings, \
-             unset KIN_RUST_DATAPLANE_MODE and KIN_RUST_DATAPLANE_PLATFORMS, then restart the gateway.",
+             To restore full Rust, remove KIN_CONTROL_PLANE=node and all KIN_ROUTE_OWNER_*=node settings \
+             and unset KIN_RUST_DATAPLANE_MODE and KIN_RUST_DATAPLANE_PLATFORMS. \
+             On Docker, recreate the container because a restart does not reload .env. Otherwise, restart the gateway.",
             triggers.join(", ")
         );
         Ok(Self {
