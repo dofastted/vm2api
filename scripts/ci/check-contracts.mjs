@@ -13,15 +13,75 @@ const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..
 
 // [source of truth, vendored copy].
 export const COPY_PAIRS = [['contracts/routes.json', 'crates/gateway/gateway-bin/assets/routes.json']]
+const SOURCE = 'contracts/extensions'
+const ASSETS = 'crates/gateway/gateway-bin/assets/extensions'
+// Keep in sync with CONTROL_PLANE_GROUPS and Compiled in route_manifest.rs.
+const CONTROL_PLANE_GROUPS = new Set(['panel', 'oauth', 'vm_cluster', 'gemini_host', 'billing_shop', 'integration'])
+
+function routeKey(method, pattern) {
+  const parts = pattern.split('/').filter(Boolean)
+  if (parts.includes('.') || parts.includes('..')) throw new Error(`invalid dot segment in ${method} ${pattern}`)
+  if (pattern === '*') return `${method.toUpperCase()} *`
+  const normalized = []
+  for (const part of parts) {
+    if (part.startsWith(':')) normalized.push('{}')
+    else normalized.push(part.replace(/\{[^}]*\}/, '{}'))
+    if (part === '**') break
+  }
+  return `${method.toUpperCase()} /${normalized.join('/')}`
+}
+
+function validateRoutes(routes, baseLength) {
+  const seen = new Set()
+  for (const [index, route] of routes.entries()) {
+    const extension = index >= baseLength
+    if (extension && !CONTROL_PLANE_GROUPS.has(route.group)) {
+      throw new Error(`unsupported extension group ${route.group} for ${route.path}`)
+    }
+    for (const pattern of [route.path, ...(route.aliases ?? [])]) {
+      const key = routeKey(route.method, pattern)
+      if (extension && seen.has(key)) throw new Error(`duplicate extension route ${route.method} ${pattern}`)
+      seen.add(key)
+    }
+  }
+}
+
+function extensionFiles(root, dir, surfaces = false) {
+  const folder = path.join(root, dir)
+  if (!fs.existsSync(folder)) return []
+  return fs
+    .readdirSync(folder)
+    .filter((name) => name.endsWith('.json') && (dir === ASSETS || name.endsWith('.surfaces.json') === surfaces))
+    .sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)))
+}
+
+export function readContract(root, kind) {
+  const doc = JSON.parse(fs.readFileSync(path.join(root, 'contracts', `${kind}.json`), 'utf8'))
+  const baseLength = doc[kind]?.length
+  for (const name of extensionFiles(root, SOURCE, kind === 'surfaces')) {
+    const file = path.join(root, SOURCE, name)
+    const ext = JSON.parse(fs.readFileSync(file, 'utf8'))
+    if (ext.schema !== 1 || !Array.isArray(ext[kind])) throw new Error(`${file}: expected schema 1 and ${kind} array`)
+    doc[kind].push(...ext[kind])
+  }
+  if (kind === 'routes') validateRoutes(doc.routes, baseLength)
+  return doc
+}
+
+function copyPairs(root) {
+  const names = new Set([...extensionFiles(root, SOURCE), ...extensionFiles(root, ASSETS)])
+  return [...COPY_PAIRS, ...Array.from(names, (name) => [`${SOURCE}/${name}`, `${ASSETS}/${name}`])]
+}
 
 export const SCHEDULER_DOCKERFILES = ['Dockerfile', 'deploy/Dockerfile.arm64-control']
 
-export function findDrift(root = REPO_ROOT, pairs = COPY_PAIRS) {
+export function findDrift(root = REPO_ROOT, pairs = copyPairs(root)) {
   const drift = []
   for (const [source, copy] of pairs) {
-    const a = fs.readFileSync(path.join(root, source))
-    const b = fs.readFileSync(path.join(root, copy))
-    if (!a.equals(b)) drift.push({ source, copy, sourceBytes: a.length, copyBytes: b.length })
+    const read = (file) => (fs.existsSync(file) ? fs.readFileSync(file) : null)
+    const a = read(path.join(root, source))
+    const b = read(path.join(root, copy))
+    if (!a || !b || !a.equals(b)) drift.push({ source, copy, sourceBytes: a?.length, copyBytes: b?.length })
   }
   return drift
 }
@@ -391,9 +451,13 @@ export function findUncoveredRustIncludes(
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const drift = findDrift()
+  readContract(REPO_ROOT, 'routes')
+  const pairs = copyPairs(REPO_ROOT)
+  const drift = findDrift(REPO_ROOT, pairs)
   for (const d of drift) {
-    console.error(`[check-contracts] DRIFT ${d.source} (${d.sourceBytes} B) != ${d.copy} (${d.copyBytes} B)`)
+    console.error(
+      `[check-contracts] DRIFT ${d.source} (${d.sourceBytes ?? 'missing'}) != ${d.copy} (${d.copyBytes ?? 'missing'})`,
+    )
   }
   const includes = findCrossDirRustIncludes()
   const legacyIncludes = includes.filter((inc) => inc.repoRel.startsWith('legacy/'))
@@ -408,6 +472,6 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   }
   if (drift.length || missingIncludes.length || legacyIncludes.length) process.exit(1)
   console.log(
-    `[check-contracts] OK ${COPY_PAIRS.length} vendored copies byte-identical; ${SCHEDULER_DOCKERFILES.length} Dockerfiles cover all cross-dir Rust includes`,
+    `[check-contracts] OK ${pairs.length} vendored copies byte-identical; ${SCHEDULER_DOCKERFILES.length} Dockerfiles cover all cross-dir Rust includes`,
   )
 }

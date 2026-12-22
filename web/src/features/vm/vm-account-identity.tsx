@@ -3,7 +3,7 @@ import ClaudeColor from '@lobehub/icons/es/Claude/components/Color'
 import GeminiColor from '@lobehub/icons/es/Gemini/components/Color'
 import OpenAI from '@lobehub/icons/es/OpenAI/components/Mono'
 import { credentialRegistrationOf } from '@/lib/cred-type'
-import { geminiPlanLabel } from '@/lib/gemini-plan'
+import { slotGeminiPlanLabel } from '@/lib/gemini-plan'
 import { tierVisual } from '@/lib/tier-visual'
 import { cn } from '@/lib/utils'
 import {
@@ -14,7 +14,8 @@ import {
   slotRawEmail,
   slotUnboundLabel,
 } from '@/lib/vm-kind'
-import { claudeTier } from '@/lib/vm-status'
+import { claudeTier, slotNodeLabel } from '@/lib/vm-status'
+import { usePanelCapabilities } from '@/features/auth/capabilities'
 import { NodePoolBadges } from '@/features/pools/node-pool-badges'
 import { ActiveVmBadge } from '@/features/vm/active-vm-badge'
 import { GeminiCreditsBadge } from '@/features/vm/gemini-account-quota-lazy'
@@ -77,7 +78,8 @@ export function VmAccountIdentity({
   const crag =
     (vm.resolved_dataplane ?? vm.dataplane) === 'crag' ||
     vm.gemini?.auth_method === 'oauth'
-  const node = vm.node_name || vm.node_id || 'local'
+  const { revealNode } = usePanelCapabilities()
+  const node = slotNodeLabel(vm, revealNode)
   const nonAutoId = !code && vm.id && !isAutoSlotName(vm.id) ? vm.id : ''
   const primary = email || customName || nonAutoId || slotUnboundLabel(vm)
   const isUnbound = !email && !customName && !nonAutoId
@@ -113,7 +115,7 @@ export function VmAccountIdentity({
           className={cn('rounded px-1 font-semibold', tierVisual(vm).badge)}
         >
           {vm.gemini
-            ? geminiPlanLabel(vm.gemini.account) || 'Gemini'
+            ? slotGeminiPlanLabel(vm) || 'Gemini'
             : claudeTier(vm).label}
         </span>
         <span aria-hidden='true'>|</span>

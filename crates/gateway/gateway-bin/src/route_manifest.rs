@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::warn;
 
 const EMBEDDED_MANIFEST: &str = include_str!("../assets/routes.json");
+const EXTENSIONS: &str = include_str!(concat!(env!("OUT_DIR"), "/extensions.json"));
 /// Groups that make up the control plane (everything except inference and the health/static extras).
 pub const CONTROL_PLANE_GROUPS: &[&str] = &[
     "panel",
@@ -137,10 +138,17 @@ impl Compiled {
             }
             segs.push(if raw.starts_with(':') {
                 Seg::Param
-            } else if let (Some(open), Some(close)) = (raw.find('{'), raw.find('}')) {
-                Seg::Template {
-                    prefix: raw[..open].to_owned(),
-                    suffix: raw[close + 1..].to_owned(),
+            } else if let Some((prefix, tail)) = raw.split_once('{')
+                && let Some((_, suffix)) = tail.split_once('}')
+            {
+                // Only a literal prefix or suffix makes a template more specific than `:id`.
+                if prefix.is_empty() && suffix.is_empty() {
+                    Seg::Param
+                } else {
+                    Seg::Template {
+                        prefix: prefix.to_owned(),
+                        suffix: suffix.to_owned(),
+                    }
                 }
             } else {
                 Seg::Literal(raw.to_owned())
@@ -212,18 +220,54 @@ pub struct RouteManifest {
 
 impl RouteManifest {
     pub fn parse(json_text: &str) -> Result<Self, String> {
-        let raw: RawManifest =
+        Self::parse_with_extensions(json_text, "[]")
+    }
+
+    fn parse_with_extensions(json_text: &str, extensions: &str) -> Result<Self, String> {
+        let mut raw: RawManifest =
             serde_json::from_str(json_text).map_err(|e| format!("route manifest: {e}"))?;
         if raw.schema != 1 {
             return Err(format!("route manifest: unsupported schema {}", raw.schema));
         }
+        let extra: Vec<RawManifest> = serde_json::from_str(extensions)
+            .map_err(|e| format!("route manifest extensions: {e}"))?;
+        let base_len = raw.routes.len();
+        for extension in extra {
+            if extension.schema != raw.schema {
+                return Err(format!("unsupported extension schema {}", extension.schema));
+            }
+            raw.routes.extend(extension.routes);
+        }
         let mut by_method: HashMap<String, Vec<Compiled>> = HashMap::new();
         for (idx, entry) in raw.routes.iter().enumerate() {
+            let extension = idx >= base_len;
+            if extension && !CONTROL_PLANE_GROUPS.contains(&entry.group.as_str()) {
+                return Err(format!(
+                    "unsupported extension group {} for {}",
+                    entry.group, entry.path
+                ));
+            }
             for pattern in std::iter::once(&entry.path).chain(entry.aliases.iter()) {
-                by_method
+                if pattern.split('/').any(|part| matches!(part, "." | "..")) {
+                    return Err(format!("invalid dot segment in {} {pattern}", entry.method));
+                }
+                let list = by_method
                     .entry(entry.method.to_ascii_uppercase())
-                    .or_default()
-                    .push(Compiled::new(idx, pattern));
+                    .or_default();
+                let route = Compiled::new(idx, pattern);
+                if extension
+                    && list.iter().any(|prior| {
+                        prior.segs == route.segs
+                            && prior.rest == route.rest
+                            && prior.any_path == route.any_path
+                    })
+                {
+                    return Err(format!(
+                        "duplicate extension route {} {pattern}",
+                        entry.method
+                    ));
+                }
+                list.push(route);
             }
         }
         for list in by_method.values_mut() {
@@ -236,7 +280,8 @@ impl RouteManifest {
     }
 
     pub fn embedded() -> Self {
-        Self::parse(EMBEDDED_MANIFEST).expect("embedded routes.json must parse")
+        Self::parse_with_extensions(EMBEDDED_MANIFEST, EXTENSIONS)
+            .expect("embedded route manifests must parse")
     }
 
     pub fn entries(&self) -> &[RouteEntry] {
@@ -708,6 +753,78 @@ mod tests {
             m.classify("POST", "/assets/index-abc.js"),
             RouteClass::Unregistered
         );
+    }
+
+    #[test]
+    fn extensions_participate_in_matching_and_owner_resolution() {
+        let base = r#"{"schema":1,"routes":[{"method":"GET","path":"/x/:id","group":"panel","status":"ported"}]}"#;
+        let extra = r#"[{"schema":1,"routes":[{"method":"GET","path":"/x/info","aliases":["/info"],"group":"integration","status":"ported"}]}]"#;
+        let empty = RouteManifest::parse_with_extensions(base, "[]").unwrap();
+        assert_eq!(empty.classify("GET", "/x/info"), RouteClass::Registered(0));
+        let m = RouteManifest::parse_with_extensions(base, extra).unwrap();
+        assert_eq!(m.classify("GET", "/x/info"), RouteClass::Registered(1));
+        assert_eq!(m.classify("GET", "/info"), RouteClass::Registered(1));
+        let owners =
+            OwnerConfig::from_vars(&m, vars(&[("KIN_ROUTE_OWNER_INTEGRATION", "node")])).unwrap();
+        let ownership = RouteOwnership::new(m, owners);
+        assert!(!ownership.should_serve_control_plane_http_in_rust("GET", "/info"));
+        assert!(ownership.should_serve_control_plane_http_in_rust("GET", "/x/123"));
+        assert!(
+            RouteManifest::parse_with_extensions(base, r#"[{"schema":2,"routes":[]}]"#).is_err()
+        );
+    }
+
+    fn extension(path: &str, aliases: &[&str], group: &str) -> Value {
+        json!({"schema": 1, "routes": [{
+            "method": "GET", "path": path, "aliases": aliases, "group": group, "status": "ported"
+        }]})
+    }
+
+    #[test]
+    fn extensions_reject_equivalent_parameters_in_paths_and_aliases() {
+        let vm = "/api/panel/vms/{model}";
+        let first = extension("/extension/:id", &["/alias/{name}"], "panel");
+        for extra in [
+            json!([extension(vm, &[], "panel")]),
+            json!([extension("/extension", &["/ok", vm], "panel")]),
+            json!([first, extension("/extension/{name}", &[], "integration")]),
+            json!([first, extension("/other", &["/alias/:key"], "integration")]),
+        ] {
+            assert!(
+                matches!(
+                    RouteManifest::parse_with_extensions(EMBEDDED_MANIFEST, &extra.to_string()),
+                    Err(e) if e.contains("duplicate extension route")
+                ),
+                "{extra}"
+            );
+        }
+    }
+
+    #[test]
+    fn extensions_require_a_dispatched_control_plane_group() {
+        for group in ["extra", "inference", "other"] {
+            let extra = json!([extension("/extension", &[], group)]);
+            assert!(
+                RouteManifest::parse_with_extensions(EMBEDDED_MANIFEST, &extra.to_string())
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn extensions_reject_dot_segments_in_paths_and_aliases() {
+        for path in ["/x/./info", "/x/../info", "/x/**/.."] {
+            for row in [
+                extension(path, &[], "panel"),
+                extension("/extension", &[path], "panel"),
+            ] {
+                let extra = json!([row]);
+                assert!(
+                    RouteManifest::parse_with_extensions(EMBEDDED_MANIFEST, &extra.to_string())
+                        .is_err()
+                );
+            }
+        }
     }
 
     #[test]

@@ -17,6 +17,7 @@ import {
   SectionSkeleton,
 } from '@/components/page-skeletons'
 import { AuthenticatedError } from '@/features/auth/authenticated-route-shell'
+import { PanelCapabilitiesProvider } from '@/features/auth/capabilities'
 import { meQueryOptions } from '@/features/auth/queries'
 import { guardPanelRoute } from '@/features/auth/route-guard'
 import { FleetActions } from '@/features/fleet/fleet-actions'
@@ -94,22 +95,24 @@ function Authenticated() {
     return null
   }
   return (
-    <AuthenticatedLayout
-      headerActions={
-        onKernelPage ? null : (
-          <FleetActions
-            onRefresh={
-              onOverviewPage && isAdmin
-                ? async (qc) => {
-                    const { refreshOverviewGemini } =
-                      await import('@/features/overview/refresh')
-                    await refreshOverviewGemini(qc, true)
-                  }
-                : undefined
-            }
-          />
-        )
-      }
-    />
+    <PanelCapabilitiesProvider>
+      <AuthenticatedLayout
+        headerActions={
+          onKernelPage ? null : (
+            <FleetActions
+              onRefresh={
+                onOverviewPage && isAdmin
+                  ? async (qc) => {
+                      const { refreshOverviewGemini } =
+                        await import('@/features/overview/refresh')
+                      await refreshOverviewGemini(qc, true)
+                    }
+                  : undefined
+              }
+            />
+          )
+        }
+      />
+    </PanelCapabilitiesProvider>
   )
 }

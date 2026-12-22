@@ -1653,6 +1653,110 @@ describe('VirtualizedLogsTable column resize, appearance, and progressive cache-
     expect(geminiHtml).toContain('logs-theme-gemini')
   })
 
+  it('always renders the 「端点」 column header and cells, even when every hideable column is hidden', () => {
+    mockState.infiniteResult = {
+      data: {
+        pages: [
+          {
+            logs: [
+              makeLogRow({ id: 'log_ep_1', requestId: 'req_ep_1' }),
+              makeLogRow({
+                id: 'log_ep_2',
+                requestId: 'req_ep_2',
+                endpoint: null,
+                method: null,
+                via: null,
+              }),
+            ],
+            nextCursor: null,
+            hasMore: false,
+          },
+        ],
+      },
+      error: null,
+      isLoading: false,
+      hasNextPage: false,
+      isFetchingNextPage: false,
+      fetchNextPage: () => {},
+    }
+
+    const html = renderToStaticMarkup(
+      <VirtualizedLogsTable
+        filters={{}}
+        autoRefreshEnabled={false}
+        hiddenColumns={[
+          'user',
+          'key',
+          'sessionId',
+          'ip',
+          'provider',
+          'reasoningEffort',
+          'tokens',
+          'cache',
+          'performance',
+          'cost',
+        ]}
+        columnWidths={{ endpoint: 320 }}
+        onOpenDetail={() => {}}
+      />
+    )
+
+    expect(html).toContain('aria-label="调整端点列宽"')
+    expect(html).toContain('title="端点就是这条请求发到号池的地址')
+    // Header + 2 rows share the custom width.
+    expect(
+      html.match(
+        /data-col="endpoint" style="width:320px;min-width:320px;flex:0 0 320px"/g
+      )
+    ).toHaveLength(3)
+    expect(html).toContain('>POST</span>')
+    expect(html).toContain('>/v1/messages</span>')
+    expect(html).toContain(
+      '内部通道 <span class="font-mono">go-worker-pool</span>'
+    )
+    expect(html).toContain(
+      '<span class="logs-text-mono font-mono text-muted-foreground">-</span>'
+    )
+    // Header order: 计费模型 → 端点 → 状态.
+    const model = html.indexOf('aria-label="调整计费模型列宽"')
+    const endpoint = html.indexOf('aria-label="调整端点列宽"')
+    const status = html.indexOf('aria-label="调整状态列宽"')
+    expect(model).toBeLessThan(endpoint)
+    expect(endpoint).toBeLessThan(status)
+  })
+
+  it('clips the 性能 cell so long TTFT / rate text cannot spill into 状态', () => {
+    mockState.infiniteResult = {
+      data: {
+        pages: [
+          {
+            logs: [makeLogRow({ id: 'log_perf_1', requestId: 'req_perf_1' })],
+            nextCursor: null,
+            hasMore: false,
+          },
+        ],
+      },
+      error: null,
+      isLoading: false,
+      hasNextPage: false,
+      isFetchingNextPage: false,
+      fetchNextPage: () => {},
+    }
+    const html = renderToStaticMarkup(
+      <VirtualizedLogsTable
+        filters={{}}
+        autoRefreshEnabled={false}
+        onOpenDetail={() => {}}
+      />
+    )
+    expect(html).toContain(
+      'class="logs-text-mono min-w-0 overflow-hidden px-1.5 text-right font-mono"'
+    )
+    expect(html).toMatch(
+      /class="logs-text-meta truncate text-muted-foreground" style="max-width:100%">TTFT /
+    )
+  })
+
   it('renders progressive data-cache-read-tier attributes and Tailwind color classes on desktop and mobile cache-read spans', () => {
     const tierCases = [
       { id: 'cr_0', tokens: 0, tier: 'none' },

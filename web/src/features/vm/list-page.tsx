@@ -10,6 +10,7 @@ import {
 import { useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { VIEW_TITLES } from '@/config/nav'
+import { extensionForRole } from '@/extensions/registry'
 import type { PoolBriefRef } from '@/types/panel-pools'
 import type { Vm, VmProxySnap } from '@/types/panel-vm'
 import {
@@ -53,6 +54,7 @@ import {
   matchesSupplierFilter,
   type SupplierFilterValue,
 } from '@/features/afo/types'
+import { capabilitiesFor } from '@/features/auth/capabilities'
 import { meQueryOptions } from '@/features/auth/queries'
 import type { GeminiEnvironment } from '@/features/import/gemini-environments'
 import {
@@ -368,6 +370,9 @@ export function VmListPage({
   const me = useQuery(meQueryOptions())
   const vmsQ = useQuery(vmsListQueryOptions(scope ? undefined : 5000))
   const isAdmin = me.data?.role === 'admin'
+  // 与布局的 PanelCapabilitiesProvider 同源（同一份 `/me`）。
+  const readOnly = me.data != null && capabilitiesFor(me.data).readOnly
+  const VmSummary = extensionForRole(me.data?.role)?.slots?.vmSummary
   const gemini = useQuery({
     ...geminiInventoryOptions(),
     enabled: isAdmin,
@@ -621,7 +626,7 @@ export function VmListPage({
     () => (scope ? allSlots.filter((vm) => matchesKind(vm, scope)) : allSlots),
     [allSlots, scope]
   )
-  const poolQueue = vmsQ.data?.pool_queue
+  const poolQueue = readOnly ? undefined : vmsQ.data?.pool_queue
   const canCreate =
     me.data?.role === 'admin' ||
     (me.data?.role === 'user' && (me.data.vm_create_quota || 0) > 0)
@@ -649,8 +654,11 @@ export function VmListPage({
     if (!known) setSupplierFilter('all')
   }, [vmsLoaded, gemini.isError, supplierFilter, slots])
   const supplierScoped = useMemo(
-    () => slots.filter((vm) => matchesSupplierFilter(vm, supplierFilter)),
-    [slots, supplierFilter]
+    () =>
+      readOnly
+        ? slots
+        : slots.filter((vm) => matchesSupplierFilter(vm, supplierFilter)),
+    [readOnly, slots, supplierFilter]
   )
   const scoped = useMemo(
     () => filterVms(supplierScoped, '', 'all', kind),
@@ -810,7 +818,7 @@ export function VmListPage({
   const closeCreate = useCloseGuard(setCreateOpen)
   const pageBody = (
     <>
-      {scope ? null : <VmWriteGuard />}
+      {scope || readOnly ? null : <VmWriteGuard />}
       <QueryGate
         loading={vmsQ.isLoading}
         error={vmsQ.error}
@@ -833,13 +841,28 @@ export function VmListPage({
         ) : null}
         {!scope ? (
           <div className='@container/vms mb-4 space-y-3'>
-            <VmOverview vms={scoped} filter={filter} onFilter={changeFilter} />
+            <VmOverview
+              vms={scoped}
+              filter={filter}
+              onFilter={changeFilter}
+              summary={
+                VmSummary ? (
+                  <VmSummary vms={scoped} list={vmsQ.data} />
+                ) : undefined
+              }
+            />
             <VmPlatformSections
               vms={slots}
               showGoogle={isAdmin}
               onOpen={(platform) => onOpenPlatform?.(platform)}
             />
           </div>
+        ) : readOnly ? (
+          <OpsZoneFilterStrip
+            vms={scoped}
+            filter={filter}
+            onFilter={changeFilter}
+          />
         ) : isOpsTheme ? (
           <div className='mb-3 space-y-2'>
             <Suspense fallback={null}>
@@ -891,19 +914,25 @@ export function VmListPage({
             data-lpignore='true'
             data-bwignore
             aria-label='搜索槽位'
-            placeholder='搜索编号 / 邮箱 / 名称 / 供应商 / 代理'
+            placeholder={
+              readOnly
+                ? '搜索编号 / 邮箱 / 名称'
+                : '搜索编号 / 邮箱 / 名称 / 供应商 / 代理'
+            }
             value={q}
             onChange={(e) => {
               setQ(e.target.value)
               setPage(1)
             }}
           />
-          <SupplierFilterSelect
-            slots={slots}
-            value={supplierFilter}
-            onChange={(next) => changeRange(() => setSupplierFilter(next))}
-            forceShow={isAfoMode}
-          />
+          {!readOnly && (
+            <SupplierFilterSelect
+              slots={slots}
+              value={supplierFilter}
+              onChange={(next) => changeRange(() => setSupplierFilter(next))}
+              forceShow={isAfoMode}
+            />
+          )}
           <div className='flex flex-wrap items-center gap-1.5 sm:ms-auto sm:gap-2'>
             {canBatch ? (
               <>
@@ -1174,7 +1203,7 @@ export function VmListPage({
                   zoom={zoom}
                   showSlotCode={showSlotCode}
                   theme={vmTheme}
-                  hideSummary={isOpsTheme && !!scope}
+                  hideSummary={readOnly || (isOpsTheme && !!scope)}
                   selection={batchSelection}
                 />
               )
@@ -1196,77 +1225,81 @@ export function VmListPage({
           </Suspense>
         </VmActionsProvider>
       </QueryGate>
-      <OnceOpened open={!!resetTarget}>
-        <VmResetDialog
-          target={resetTarget}
-          showSlotCode={showSlotCode}
-          returnFocusRef={actionReturnRef}
-          onClose={() => setResetTarget(null)}
-        />
-      </OnceOpened>
-      <OnceOpened open={!!deleteTarget}>
-        <VmDeleteDialog
-          target={deleteTarget}
-          vms={vms}
-          showSlotCode={showSlotCode}
-          returnFocusRef={actionReturnRef}
-          onClose={() => setDeleteTarget(null)}
-        />
-      </OnceOpened>
-      {batchAction ? (
-        <Suspense fallback={null}>
-          <VmBatchDialog
-            action={batchAction}
-            selectedVms={selectedVms}
-            allNormalVms={vms}
-            onOpenChange={(open) => {
-              if (!open) setBatchAction(null)
-            }}
-            onFinished={(succeededIds) => {
-              if (!succeededIds.length) return
-              const done = new Set(succeededIds)
-              setSelectedIds((prev) => {
-                const next = new Set<string>()
-                for (const id of prev) {
-                  if (!done.has(id)) next.add(id)
-                }
-                return next
-              })
-            }}
-          />
-        </Suspense>
-      ) : null}
-      <Dialog open={createOpen} onOpenChange={closeCreate}>
-        <DialogContent
-          className='max-h-[90vh] overflow-y-auto sm:max-w-2xl'
-          onCloseAutoFocus={(e) => {
-            if (!createTriggerRef.current) return
-            e.preventDefault()
-            createTriggerRef.current.focus()
-          }}
-        >
-          <DialogHeader>
-            <DialogTitle>创建槽位</DialogTitle>
-            <DialogDescription>
-              只建槽。完整导入请用「导入」页。
-            </DialogDescription>
-          </DialogHeader>
-          {createOpen ? (
-            <Suspense
-              fallback={
-                <p
-                  role='status'
-                  className='py-6 text-center text-sm text-muted-foreground'
-                >
-                  加载中…
-                </p>
-              }
-            >
-              <LazyCreateVmBody onDone={() => setCreateOpen(false)} />
+      {!readOnly && (
+        <>
+          <OnceOpened open={!!resetTarget}>
+            <VmResetDialog
+              target={resetTarget}
+              showSlotCode={showSlotCode}
+              returnFocusRef={actionReturnRef}
+              onClose={() => setResetTarget(null)}
+            />
+          </OnceOpened>
+          <OnceOpened open={!!deleteTarget}>
+            <VmDeleteDialog
+              target={deleteTarget}
+              vms={vms}
+              showSlotCode={showSlotCode}
+              returnFocusRef={actionReturnRef}
+              onClose={() => setDeleteTarget(null)}
+            />
+          </OnceOpened>
+          {batchAction ? (
+            <Suspense fallback={null}>
+              <VmBatchDialog
+                action={batchAction}
+                selectedVms={selectedVms}
+                allNormalVms={vms}
+                onOpenChange={(open) => {
+                  if (!open) setBatchAction(null)
+                }}
+                onFinished={(succeededIds) => {
+                  if (!succeededIds.length) return
+                  const done = new Set(succeededIds)
+                  setSelectedIds((prev) => {
+                    const next = new Set<string>()
+                    for (const id of prev) {
+                      if (!done.has(id)) next.add(id)
+                    }
+                    return next
+                  })
+                }}
+              />
             </Suspense>
           ) : null}
-        </DialogContent>
-      </Dialog>
+          <Dialog open={createOpen} onOpenChange={closeCreate}>
+            <DialogContent
+              className='max-h-[90vh] overflow-y-auto sm:max-w-2xl'
+              onCloseAutoFocus={(e) => {
+                if (!createTriggerRef.current) return
+                e.preventDefault()
+                createTriggerRef.current.focus()
+              }}
+            >
+              <DialogHeader>
+                <DialogTitle>创建槽位</DialogTitle>
+                <DialogDescription>
+                  只建槽。完整导入请用「导入」页。
+                </DialogDescription>
+              </DialogHeader>
+              {createOpen ? (
+                <Suspense
+                  fallback={
+                    <p
+                      role='status'
+                      className='py-6 text-center text-sm text-muted-foreground'
+                    >
+                      加载中…
+                    </p>
+                  }
+                >
+                  <LazyCreateVmBody onDone={() => setCreateOpen(false)} />
+                </Suspense>
+              ) : null}
+            </DialogContent>
+          </Dialog>
+        </>
+      )}
     </>
   )
 
