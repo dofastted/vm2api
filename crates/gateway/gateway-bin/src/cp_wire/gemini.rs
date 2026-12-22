@@ -630,10 +630,6 @@ impl SchedulerView for DispatchSchedulerView {
             });
     }
 
-    fn test_started(&self, id: &str) {
-        self.engine.start_gemini_test(&format!("gemini_env:{id}"));
-    }
-
     fn recheck_model(&self, id: &str) -> Option<String> {
         self.engine
             .gemini_recheck_model(&format!("gemini_env:{id}"))
@@ -653,10 +649,12 @@ impl SchedulerView for DispatchSchedulerView {
         } else {
             result["group"].as_str().map(str::to_owned)
         };
-        let retry = result["retry_after_sec"].as_u64().map(|sec| {
-            self.engine
-                .now_ms()
-                .saturating_add(sec.saturating_mul(1000))
+        let retry = result["retry_at_ms"].as_u64().or_else(|| {
+            result["retry_after_sec"].as_u64().map(|sec| {
+                self.engine
+                    .now_ms()
+                    .saturating_add(sec.saturating_mul(1000))
+            })
         });
         let url = result.get("action_url");
         self.engine.observe_health(HealthObserveRequest {

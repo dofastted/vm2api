@@ -264,7 +264,6 @@ pub trait SchedulerView: Send + Sync {
     /// `geminiScheduler?.invalidateCatalogCache?.()`.
     fn invalidate_catalog_cache(&self) {}
     async fn credential_replaced(&self, _env_id: &str) {}
-    fn test_started(&self, _id: &str) {}
     fn model_result(&self, _id: &str, _model: &str, _result: &Value) {}
     fn recheck_model(&self, _id: &str) -> Option<String> {
         None

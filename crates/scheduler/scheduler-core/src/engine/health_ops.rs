@@ -127,15 +127,9 @@ impl SchedulerEngine {
         hydrated
     }
 
-    /// One pending diagnostic per host. A test takes the request when it starts.
+    /// Keep one pending diagnostic until an accepted result covers the in-flight requests.
     pub fn gemini_recheck_model(&self, key: &str) -> Option<CompactString> {
         self.nodes.get(key)?.inner.lock().gemini_recheck.clone()
-    }
-
-    pub fn start_gemini_test(&self, key: &str) {
-        if let Some(rt) = self.nodes.get(key) {
-            rt.inner.lock().gemini_recheck = None;
-        }
     }
 
     pub fn observe_health(&self, req: HealthObserveRequest) -> HealthObserveResponse {
@@ -159,6 +153,12 @@ impl SchedulerEngine {
             && resp.accepted > 0
         {
             if let Some(v) = self.health_tracker.verdict_for(req.node_key.as_str(), now) {
+                if v.gemini.is_some()
+                    && req.source == "model_test"
+                    && let Some(rt) = self.nodes.get(&req.node_key)
+                {
+                    rt.inner.lock().gemini_recheck = None;
+                }
                 if v.gemini.is_some() || !resp.breaker_tripped {
                     self.apply_health_verdict_to_node(req.node_key.as_str(), &v);
                 }
