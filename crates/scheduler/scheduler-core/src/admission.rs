@@ -2258,10 +2258,9 @@ pub fn filter_members_detailed_with_recovery_window<'a>(
         }
     };
 
-    let compiled_opt = snap.get_pool_compiled(&pool.id);
     let continuation_home = bound_continuation_home(req, continuing_node);
 
-    for (member_idx, member) in pool.members.iter().enumerate() {
+    for member in &pool.members {
         if continuation_home.is_some_and(|home| *home != member.node_key) {
             continue;
         }
@@ -2450,14 +2449,10 @@ pub fn filter_members_detailed_with_recovery_window<'a>(
             continue;
         }
 
-        let node_rt = compiled_opt
-            .and_then(|ci| {
-                ci.members
-                    .iter()
-                    .find(|cm| cm.member_idx == member_idx)
-                    .and_then(|cm| cm.node_rt.clone())
-            })
-            .or_else(|| snap.get_node_rt(&node.node_key).cloned())
+        // A resource route can retain only a subset of the compiled pool's members.
+        let node_rt = snap
+            .get_node_rt(&node.node_key)
+            .cloned()
             .or_else(|| nodes.get(&node.node_key).map(|r| Arc::clone(&r)));
 
         // A capability mismatch must never enter the all-cooled probeOne path.
