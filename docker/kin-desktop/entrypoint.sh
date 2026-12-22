@@ -49,7 +49,14 @@ supervise fluxbox fluxbox &
 supervise chromium chromium --no-sandbox --disable-dev-shm-usage --disable-gpu \
   --no-first-run --no-default-browser-check --start-maximized --password-store=basic \
   --user-data-dir="$PROFILE" &
-supervise x11vnc x11vnc -display "$DISPLAY_NUM" -rfbport 0 -unixsock "$SOCKET" \
-  -forever -shared -nopw -noxdamage -quiet &
+# X11VNC_AVOID_WINDOWS=never: since 0.9.9 x11vnc defers creating its own
+# windows until 8 seconds after the last viewer has gone away (and never
+# before the first viewer connects), so as not to be killed by display
+# managers that drop startup clients (GDM's KillInitClients). One of those
+# windows is the one it holds the X selections with: until it exists, text the
+# panel sends is stored but nobody owns the selection, so Ctrl+V pastes
+# nothing. There is no display manager here, so the windows are created at once.
+X11VNC_AVOID_WINDOWS=never supervise x11vnc x11vnc -display "$DISPLAY_NUM" -rfbport 0 \
+  -unixsock "$SOCKET" -forever -shared -nopw -noxdamage -quiet &
 
 wait
