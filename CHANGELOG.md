@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.0.244 — 2026-12-22
+
+## 一句话概览
+
+修复 Claude Opus 5.6 / Sonnet 5.6 在 `/v1/models` 中缺少 `image_input` 等多模态能力声明导致客户端无法传图的问题。
+
+## 问题修复
+
+- **Claude `/v1/models` 图片与多模态能力声明**　在 Rust（`build_parity_entry`、`default_claude_seed_models`）和 Node（`buildAnthropicParityModelEntry`）同步为 Anthropic 模型补齐官方标准字段 `image_input`、`pdf_input`、`structured_outputs` 与 `context_management`（保留策略中显式覆写，不影响非 Anthropic 模型），并让 `models_from_policy_setting` 对所有 `model-policy` Claude 模型统一输出完整能力结构，修复客户端在 Opus 5.6 / Sonnet 5.6 上误判不支持图片输入的问题。尚未在真实线上环境实测，本次补丁按指示绕过远端 CI 直接合入。（#4863）
+
+## 升级说明
+
+- 本版无数据库迁移，支持正常升级或热更新；存量数据库中的 `model_policy` 无需手动修改，升级后 `/v1/models` 与 `/v1/models/:id` 即刻生效。
+
 ## 2.0.243 — 2026-12-22
 
 ## 一句话概览
