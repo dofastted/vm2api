@@ -112,7 +112,7 @@ describe('HrEndpointCell', () => {
 describe('「端点」 header', () => {
   it('explains the column and shows a ? badge', () => {
     expect(ENDPOINT_COLUMN_HINT).toBe(
-      '端点就是这条请求发到号池的地址（请求方式 + 路径），和商务站日志里的「出」是同一个地址。内部通道是号池内部转发这条请求用的线路。'
+      '端点就是这条请求发到号池的地址（请求方式 + 路径）。内部通道是号池内部转发这条请求用的线路。'
     )
     const html = renderToStaticMarkup(<EndpointHeadLabel />)
     expect(html).toContain('inline-flex cursor-help items-center gap-1')

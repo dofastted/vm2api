@@ -48,10 +48,6 @@ export function parseModelList(text: string): string[] {
   return out
 }
 
-export function hasAfoScope(key?: ApiKeyItem | null): boolean {
-  return key?.afo_meta != null || key?.afo_key_role != null
-}
-
 export function keyDraftOf(
   initial?: ApiKeyItem | null,
   isAdmin = true
@@ -59,9 +55,7 @@ export function keyDraftOf(
   return {
     name: initial?.name ?? '',
     scope: initial
-      ? hasAfoScope(initial)
-        ? null
-        : keyScopeOf(initial, isAdmin)
+      ? keyScopeOf(initial, isAdmin)
       : {
           access_mode: 'all',
           platforms: [],
@@ -157,9 +151,6 @@ export function keyPayload(
   }
 
   if (!initial && !draft.scope) throw new Error('请选择密钥能用什么')
-  if (draft.scope && hasAfoScope(initial)) {
-    throw new Error('AFO 密钥保留原授权，不能切换资源范围')
-  }
   if (
     draft.scope &&
     (!before || scopeKey(draft.scope) !== scopeKey(before.scope))

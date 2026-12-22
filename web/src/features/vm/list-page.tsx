@@ -58,7 +58,6 @@ import {
 } from '@/features/afo/types'
 import { capabilitiesFor } from '@/features/auth/capabilities'
 import { meQueryOptions } from '@/features/auth/queries'
-import { isViewerRole } from '@/features/auth/read-only'
 import type { GeminiEnvironment } from '@/features/import/gemini-environments'
 import {
   geminiInventoryOptions,
@@ -257,13 +256,11 @@ export function VmListPage({
   const vmsQ = useQuery(vmsListQueryOptions(5000))
   const isAdmin = me.data?.role === 'admin'
   // 与布局的 PanelCapabilitiesProvider 同源（同一份 `/me`）。
-  const viewer = isViewerRole(me.data?.role)
-  const showGoogle = isAdmin || viewer
-  const readOnly = capabilitiesFor(me.data).readOnly
+  const readOnly = me.data != null && capabilitiesFor(me.data).readOnly
   const VmSummary = extensionForRole(me.data?.role)?.slots?.vmSummary
   const gemini = useQuery({
     ...geminiInventoryOptions(),
-    enabled: showGoogle,
+    enabled: isAdmin,
   })
   const proxies = useQuery({ ...proxiesQueryOptions(), enabled: isAdmin })
   const schedulerPools = useQuery({
@@ -271,9 +268,9 @@ export function VmListPage({
     enabled: isAdmin,
     retry: false,
   })
-  usePoolSeatStream(viewer || !readOnly)
+  usePoolSeatStream(true)
   // Google 只对管理员开放：普通账号打开带 gemini 的链接时看全部，并把网址改回来。
-  const googleDenied = platform === 'gemini' && !showGoogle
+  const googleDenied = platform === 'gemini' && !isAdmin
   const kind: VmKindFilter = googleDenied ? 'all' : (platform ?? 'all')
   // 模式是个人偏好，刷新或新开标签页都沿用上次的。
   const [detail, setDetail] = useBoolFlag(DETAIL_MODE_STORAGE_KEY, false)
@@ -318,7 +315,7 @@ export function VmListPage({
   // 让过路由器「跳转后回到顶部」的那一次。Gemini 页签的槽来自另一份清单，要一起等。
   const [restoreY, setRestoreY] = useState(savedView?.scrollY ?? 0)
   const scrollRestored = useRef(false)
-  const vmsLoaded = vmsQ.data !== undefined && (!showGoogle || gemini.isFetched)
+  const vmsLoaded = vmsQ.data !== undefined && (!isAdmin || gemini.isFetched)
   useEffect(() => {
     // 详细表自己滚动，由 VmTable 恢复。
     if (!vmsLoaded || !cards || restoreY <= 0) return
@@ -409,9 +406,7 @@ export function VmListPage({
       }),
     [vmsQ.data?.items]
   )
-  const geminiInventory = showGoogle ? gemini.data : undefined
-  const needsInventory =
-    viewer && (kind === 'gemini' || (kind === 'all' && !vms.length))
+  const geminiInventory = isAdmin ? gemini.data : undefined
   const geminiNeedsMaintenance =
     gemini.isError ||
     (geminiInventory &&
@@ -772,40 +767,25 @@ export function VmListPage({
         ) : null}
       </header>
       <QueryGate
-        loading={
-          vmsQ.isLoading || (!vmsQ.error && needsInventory && gemini.isLoading)
-        }
-        error={vmsQ.error || (needsInventory && !gemini.data && gemini.error)}
-        staleError={needsInventory && gemini.data ? gemini.error : undefined}
-        onRetry={() => {
-          void vmsQ.refetch()
-          if (showGoogle) void gemini.refetch()
-        }}
+        loading={vmsQ.isLoading}
+        error={vmsQ.error}
+        onRetry={() => void vmsQ.refetch()}
         skeleton={<VmListSkeleton />}
       >
         <VmPlatformTabs
           vms={supplierScoped}
           kind={kind}
-          showGoogle={showGoogle}
+          showGoogle={isAdmin}
           onChange={changeKind}
         />
-        {viewer && kind === 'all' && !needsInventory && gemini.isError ? (
-          <p role='alert' className='mt-3 text-sm text-destructive'>
-            {gemini.data
-              ? 'Google 清单刷新失败，显示上次结果。'
-              : '读取 Gemini 槽位失败，下面只列出其余槽位。'}
-            <Button variant='link' onClick={() => void gemini.refetch()}>
-              重试
-            </Button>
-          </p>
-        ) : isAdmin && kind === 'gemini' && gemini.isError ? (
+        {isAdmin && kind === 'gemini' && gemini.isError ? (
           <div className='mt-3 space-y-1'>
             <p role='alert' className='text-sm text-destructive'>
               读取 Gemini 环境失败，可前往设置诊断宿主服务。
             </p>
             <GeminiMaintenanceLink />
           </div>
-        ) : isAdmin && kind === 'gemini' && geminiInventory ? (
+        ) : kind === 'gemini' && geminiInventory ? (
           <div className='mt-3'>
             <Suspense fallback={null}>
               <GeminiStartupStatus inventory={geminiInventory} />
@@ -821,7 +801,7 @@ export function VmListPage({
             vms={scoped}
             kind={kind}
             filter={filter}
-            showGoogle={showGoogle}
+            showGoogle={isAdmin}
             onFilter={changeFilter}
             onPlatform={changeKind}
             summary={summary}

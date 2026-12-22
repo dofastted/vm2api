@@ -5,11 +5,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import { VmDrawerBody } from './vm-drawer'
 
-vi.mock('./vm-actions-context', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('./vm-actions-context')>()),
-  useVmActions: () => ({ readOnly: false }),
-  useOptionalVmActions: () => ({ readOnly: false }),
-}))
+vi.mock('./vm-actions-context', () => ({ useVmActions: () => ({}) }))
 vi.mock('@tanstack/react-router', () => ({
   Link: ({ children }: { children?: ReactNode }) => <a>{children}</a>,
 }))

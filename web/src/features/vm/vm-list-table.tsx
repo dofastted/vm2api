@@ -480,7 +480,7 @@ function SchedCell({ vm, now }: { vm: Vm; now: number }) {
       : base
   const deg = degradationKey(vm.openai_degradation ?? null)
   const google = vm.gemini ? geminiGoogleAccountBadge(vm.gemini) : null
-  const readOnly = actions.readOnly !== false
+  const readOnly = actions.readOnly === true
   const canRecover = !readOnly && (perms.power || perms.admin)
   return (
     <>
@@ -881,7 +881,7 @@ const COLS: Record<string, Col> = {
 /** 手机上的详细运维：同一张卡片往下展开其余字段，不让表格横向滚。 */
 export function SlotExtra({ vm, now }: { vm: Vm; now: number }) {
   const r = rowData(vm, now)
-  const readOnly = useVmActions().readOnly !== false
+  const readOnly = useVmActions().readOnly === true
   const scope = vm.gemini ? 'gemini' : isCodexVm(vm) ? 'gpt' : 'claude'
   const item = (id: string, node: ReactNode = COLS[id].cell(r, now)) => (
     <div key={id}>
@@ -1012,7 +1012,7 @@ const VmTableRow = memo(function VmTableRow({
   const { vm } = r
   const actions = useVmActions()
   const perms = useVmPerms(actions.perms)
-  const readOnly = actions.readOnly !== false
+  const readOnly = actions.readOnly === true
   const recoverable = allowedAction(vm, perms, readOnly).kind === 'recover'
   return (
     <div
@@ -1117,7 +1117,7 @@ export function VmTable({
 }) {
   const now = useNow()
   const { order, hidden, firstWidth, widths, setOrder, setFirstWidth } = columns
-  const readOnly = useVmActions().readOnly !== false
+  const readOnly = useVmActions().readOnly === true
   const shown = useMemo(
     () =>
       order.filter((id) => !hidden.includes(id) && colAllowed(id, readOnly)),

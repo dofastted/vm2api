@@ -69,7 +69,7 @@ function draftOf(data: JevInterceptConfig): Draft {
   return {
     hard_regex_enabled: data.hard_regex_enabled,
     openai_platform_enabled: data.openai_platform_enabled === true,
-    google_platform_enabled: data.google_platform_enabled !== false,
+    google_platform_enabled: data.google_platform_enabled === true,
     expand_base64: data.expand_base64 !== false,
     strip_reminders: data.strip_reminders !== false,
     rules: data.rules || [],
@@ -189,13 +189,13 @@ export function HardRegexSettings({
               ],
               [
                 'OpenAI 平台',
-                '没设账号范围时，开启后 OpenAI / Codex 账号也过全部风控。设了账号范围后只看范围',
+                '没设账号范围时，默认仅对 Anthropic（Claude）账号生效；开启后 OpenAI / Codex 账号也过全部风控。设了账号范围后只看范围',
                 draft.openai_platform_enabled,
                 'openai_platform_enabled',
               ],
               [
                 'Google 平台',
-                '没设账号范围时，Google / Gemini 账号默认过全部风控，关闭后跳过。设了账号范围后只看范围',
+                '没设账号范围时，Google / Gemini 账号默认不检查；开启后也过全部风控。设了账号范围后只看范围',
                 draft.google_platform_enabled,
                 'google_platform_enabled',
               ],

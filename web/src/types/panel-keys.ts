@@ -94,8 +94,6 @@ export type KeyScopePreview = {
 }
 
 export type ApiKeyItem = {
-  afo_key_role?: 'buyer' | 'supplier_self' | null
-  afo_meta?: Record<string, unknown> | null
   key_mode?: 'standard' | 'image_only'
   access_mode?: KeyAccessMode | null
   platforms?: KeyPlatform[] | null

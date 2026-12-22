@@ -64,6 +64,7 @@ export function isGeminiAuxTabModel(model?: string | null): boolean {
 export function isGeminiQuotaUnprobeable(
   environment?: {
     auth_method?: 'oauth' | 'api_key'
+    plan_hidden?: boolean | null
     quota_status?: {
       state?: string | null
       probe_supported?: boolean
@@ -115,9 +116,11 @@ export function isGeminiQuotaUnprobeable(
       q.remaining_fraction <= 1
   )
   if (hasChatQuota) return false
-  const planId = String(account.plan_id ?? '').trim()
+  // 订阅类型被隐藏时不读残留的 plan_id / plan。
+  const planHidden = environment.plan_hidden === true
+  const planId = planHidden ? '' : String(account.plan_id ?? '').trim()
   if (planId && UNPROBEABLE_PLAN_ID_RE.test(planId)) return true
-  const plan = String(account.plan ?? '').trim()
+  const plan = planHidden ? '' : String(account.plan ?? '').trim()
   if (plan && UNPROBEABLE_PLAN_NAME_RE.test(plan)) return true
   if (
     account.usage_source === 'agy_usage' &&

@@ -254,4 +254,36 @@ describe('P2-1 extensions cannot claim core roles or core views', () => {
     expect(viewForPath('/staff', [hijack])).toBeUndefined()
     expect(viewForPath('/audit-trail', [hijack])).toBe('audit-trail')
   })
+
+  it('cannot claim public routes outside the authenticated layout', () => {
+    const publicClaim: WebExtension = {
+      id: 'public-claim',
+      views: ['/login', '/welcome', '/crag-preview', '/CRAG-PURCHASE'].map(
+        (route, i) => ({ id: `p${i}`, route: route as `/${string}` })
+      ),
+    }
+    expect(extensionViews(publicClaim)).toEqual([])
+    expect(viewForPath('/login', [publicClaim])).toBeUndefined()
+  })
+
+  it('drops sidebar links whose view was rejected', () => {
+    const ext: WebExtension = {
+      ...hijack,
+      nav: [
+        {
+          group: '系统',
+          item: { title: '员工', url: '/staff', icon: History },
+        },
+        {
+          group: '系统',
+          item: { title: '审计', url: '/audit-trail', icon: History },
+        },
+      ],
+    }
+    const urls = navGroupsFor(undefined, [ext])
+      .flatMap((g) => g.items)
+      .map((i) => i.url)
+    expect(urls).not.toContain('/staff')
+    expect(urls).toContain('/audit-trail')
+  })
 })

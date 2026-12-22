@@ -109,6 +109,7 @@ function rawSubscriptionExpiryOf(
 function hasLivePaidOpenaiPlan(vm: Vm): boolean {
   if (
     !isCodexVm(vm) ||
+    vm.plan_hidden === true ||
     vm.gemini ||
     vm.has_token === false ||
     Boolean(vm.refresh_error) ||

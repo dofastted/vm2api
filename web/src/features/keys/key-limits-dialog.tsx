@@ -49,7 +49,6 @@ import { ICON, KeyPlatformIcon, RowIcon } from './key-icons'
 import {
   keyDraftOf,
   parseModelList,
-  hasAfoScope,
   scopeKey,
   type KeyDraft,
 } from './key-payload'
@@ -460,9 +459,7 @@ export function KeyLimitsDialog({
               <section className='space-y-2'>
                 <h3 className='text-sm font-semibold'>能用什么</h3>
                 <div className='space-y-2 rounded-lg border border-(--status-caution)/40 bg-(--status-caution-bg) p-3 text-sm'>
-                  {hasAfoScope(initial) ? (
-                    <p>AFO 密钥沿用原授权，可修改配额等其他设置。</p>
-                  ) : locked ? (
+                  {locked ? (
                     <p>这把密钥的范围由管理员设置，你可以改其他设置。</p>
                   ) : view?.kind === 'legacy' ? (
                     <>

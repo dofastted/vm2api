@@ -616,13 +616,13 @@ describe('risk account scope', () => {
       accounts
     ).map((item) => item.id)
 
-  it('defaults to Anthropic and Google and respects platform switches', () => {
+  it('covers only Anthropic accounts, plus switched-on platforms, when empty', () => {
     const empty = { account_platform_plans: [], account_ids: [] }
-    expect(defaultScopeCopy(empty)).toContain('Google')
-    expect(hits({})).toEqual(['vm-max', 'vm-pro', 'gem-1'])
-    const noGoogle = { google_platform_enabled: false }
-    expect(defaultScopeCopy({ ...empty, ...noGoogle })).not.toContain('Google')
-    expect(hits(noGoogle)).toEqual(['vm-max', 'vm-pro'])
+    expect(defaultScopeCopy(empty)).toBe('默认仅对 Anthropic（Claude）账号生效')
+    expect(hits({})).toEqual(['vm-max', 'vm-pro'])
+    const google = { google_platform_enabled: true }
+    expect(defaultScopeCopy({ ...empty, ...google })).toContain('Google')
+    expect(hits(google)).toEqual(['vm-max', 'vm-pro', 'gem-1'])
     expect(hits({ openai_platform_enabled: true })).toContain('cvm-1')
   })
 
