@@ -4,7 +4,7 @@ import type { MeResponse } from '@/types/panel-auth'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError } from '@/lib/api'
 import { LS_TOKEN, LS_USER, setSession } from '@/lib/session'
-import { meQueryOptions } from './queries'
+import { meQueryOptions, normalizeMe } from './queries'
 import { guardPanelRoute } from './route-guard'
 
 const toastError = vi.hoisted(() => vi.fn())
@@ -20,6 +20,9 @@ const SUPER: MeResponse = {
   role: 'super',
   views: ['overview', 'cluster', 'logs', 'statistics', 'vm'],
 }
+// 从 `/api/panel/me` 取回时按角色归一（lifecycles 跟随 vm）；缓存里预置的保持原样。
+const FETCHED_TENANT = normalizeMe(TENANT)
+const FETCHED_SUPER = normalizeMe(SUPER)
 
 let storage: Map<string, string>
 
@@ -121,8 +124,10 @@ describe('panel route guard', () => {
     expect(settled).toBe(false)
 
     answer(meResponse(200, TENANT))
-    await expect(pending).resolves.toEqual(TENANT)
-    await expect(guard(queryClient, '/proxies')).resolves.toEqual(TENANT)
+    await expect(pending).resolves.toEqual(FETCHED_TENANT)
+    await expect(guard(queryClient, '/proxies')).resolves.toEqual(
+      FETCHED_TENANT
+    )
     expect(fetchMock).toHaveBeenCalledTimes(1)
     expect(String(fetchMock.mock.calls[0])).toContain('/api/panel/me')
   })
@@ -164,13 +169,15 @@ describe('panel route guard', () => {
     vi.stubGlobal('fetch', fetchMock)
 
     const queryClient = client()
-    await expect(guard(queryClient, '/vm')).resolves.toEqual(TENANT)
-    await expect(guard(queryClient, '/keys')).resolves.toEqual(TENANT)
+    await expect(guard(queryClient, '/vm')).resolves.toEqual(FETCHED_TENANT)
+    await expect(guard(queryClient, '/keys')).resolves.toEqual(FETCHED_TENANT)
     expect(fetchMock).toHaveBeenCalledTimes(1)
 
     // Login, logout, and 401 expiry clear `['panel', 'me']` directly so staleTime does not linger.
     queryClient.removeQueries({ queryKey: meQueryOptions().queryKey })
-    await expect(guard(queryClient, '/overview')).resolves.toEqual(SUPER)
+    await expect(guard(queryClient, '/overview')).resolves.toEqual(
+      FETCHED_SUPER
+    )
     expect(fetchMock).toHaveBeenCalledTimes(2)
   })
 
@@ -196,7 +203,7 @@ describe('panel route guard', () => {
 
     resolveMe(meResponse(200, TENANT))
 
-    await expect(pending).resolves.toEqual(TENANT)
+    await expect(pending).resolves.toEqual(FETCHED_TENANT)
     expect(fetchMock).toHaveBeenCalledTimes(1)
     expect(storage.get(LS_TOKEN)).toBe('token-b')
   })
@@ -285,7 +292,7 @@ describe('panel route guard', () => {
     storage.set(LS_TOKEN, 'token-b')
     await queryClient.cancelQueries({ queryKey: meQueryOptions().queryKey })
 
-    await expect(pending).resolves.toEqual(TENANT)
+    await expect(pending).resolves.toEqual(FETCHED_TENANT)
     expect(fetchMock).toHaveBeenCalledTimes(2)
   })
 
@@ -347,5 +354,44 @@ describe('panel route guard', () => {
     expect(thrown).not.toBeNull()
     expect(isRedirect(thrown)).toBe(false)
     expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+})
+
+describe('panel route guard fails closed', () => {
+  it('adds lifecycles for roles with vm when /me is fetched', () => {
+    expect(FETCHED_TENANT.views).toContain('lifecycles')
+    expect(normalizeMe({ user: 'a', role: 'admin' })).toEqual({
+      user: 'a',
+      role: 'admin',
+    })
+  })
+
+  it.each([undefined, '', 'guest'])(
+    'sends role %j to the welcome page with an empty view list',
+    async (role) => {
+      const me = {
+        user: 'x',
+        role,
+        views: ['overview', 'users', 'settings'],
+      } as unknown as MeResponse
+      const options = await redirectOf(guard(client(me), '/users'))
+      expect(options).toMatchObject({ to: '/welcome', replace: true })
+      expect(toastError).toHaveBeenCalledTimes(1)
+    }
+  )
+
+  it('lets an unknown role still open pages that need no view', async () => {
+    const me = { user: 'x', role: 'guest' } as unknown as MeResponse
+    await expect(guard(client(me), '/account')).resolves.toBe(me)
+  })
+
+  it('compares case-folded paths so /USERS cannot bypass the table', async () => {
+    const options = await redirectOf(guard(client(TENANT), '/USERS'))
+    expect(options).toMatchObject({ to: '/vm', replace: true })
+  })
+
+  it('does not warn on a case-variant console entry', async () => {
+    await redirectOf(guard(client(TENANT), '/Overview/'))
+    expect(toastError).not.toHaveBeenCalled()
   })
 })

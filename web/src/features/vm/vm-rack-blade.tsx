@@ -110,6 +110,7 @@ export function CardOverlayTrigger({
   selectable?: boolean
   onClick: (shiftKey: boolean) => void
 }) {
+  if (useVmActions().readOnly === true) return null
   return (
     <button
       type='button'
@@ -133,6 +134,7 @@ export function BladeControls({
   vm: Vm
   className?: string
 }) {
+  if (useVmActions().readOnly === true) return null
   return (
     <div
       className={cn(
@@ -142,7 +144,7 @@ export function BladeControls({
       onClick={(e) => e.stopPropagation()}
       onKeyDown={(e) => e.stopPropagation()}
     >
-      <SchedulableSwitch {...vmSchedulableProps(vm)} />
+      <SchedulableSwitch {...vmSchedulableProps(vm)} readOnly={false} />
       <VmActionMenu vm={vm} />
     </div>
   )
@@ -341,6 +343,7 @@ export function BladeCallout({
 }) {
   const actions = useVmActions()
   const perms = useVmPerms(actions.perms)
+  if (actions.readOnly === true) return null
   const canCred = perms.credential
   if (vm.gemini) {
     const env = vm.gemini
@@ -683,17 +686,21 @@ export const VmBlade = memo(function VmBlade({
         ) : null}
         <div className='col-span-2 flex min-w-0 flex-wrap items-center gap-1.5 empty:hidden'>
           <OpenAiDegradationBadge vm={vm} compact />
-          <GeminiMockBadge vm={vm} />
-          <SupplierBadge
-            vm={vm}
-            showUntagged={isAfoMode}
-            className='relative z-[1]'
-            onClick={
-              actions.openSupplierTag
-                ? () => actions.openSupplierTag?.(vm)
-                : undefined
-            }
-          />
+          {!actions.readOnly === true && (
+            <>
+              <GeminiMockBadge vm={vm} />
+              <SupplierBadge
+                vm={vm}
+                showUntagged={isAfoMode}
+                className='relative z-[1]'
+                onClick={
+                  actions.openSupplierTag
+                    ? () => actions.openSupplierTag?.(vm)
+                    : undefined
+                }
+              />
+            </>
+          )}
         </div>
         {vm.gemini ? (
           <div className='col-span-2 min-w-0'>
@@ -711,18 +718,21 @@ export const VmBlade = memo(function VmBlade({
           />
         ) : null}
       </div>
-      <div className='flex min-w-0 flex-wrap items-center gap-1.5'>
-        <ProxyChip
-          vm={vm}
-          className='relative z-[1] min-w-0 justify-self-start'
-        />
-        {vm.gemini?.account?.project_id ? (
-          <GeminiProjectChip
-            projectId={vm.gemini.account.project_id}
-            theme={theme}
+      {!actions.readOnly === true && (
+        <div className='flex min-w-0 flex-wrap items-center gap-1.5'>
+          <ProxyChip
+            vm={vm}
+            perms={actions.perms}
+            className='relative z-[1] min-w-0 justify-self-start'
           />
-        ) : null}
-      </div>
+          {vm.gemini?.account?.project_id ? (
+            <GeminiProjectChip
+              projectId={vm.gemini.account.project_id}
+              theme={theme}
+            />
+          ) : null}
+        </div>
+      )}
       {state === 'live' || (vm.gemini && state === 'unprobed') ? (
         <BladeUsage vm={vm} accounts={accounts} now={now} theme={theme} />
       ) : state === 'unprobed' ? (

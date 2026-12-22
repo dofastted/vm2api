@@ -14,3 +14,35 @@ export function geminiPlanLabel(account: GeminiPlanAccount): string | null {
   const base = plan || 'Google AI Ultra'
   return base.endsWith(` ${suffix}`) ? base : `${base} ${suffix}`
 }
+
+type PlanHiddenSlot =
+  | {
+      plan_hidden?: boolean | null
+      gemini?: { plan_hidden?: boolean | null } | null
+    }
+  | null
+  | undefined
+
+/** 服务端是否隐藏了这个槽位的订阅类型（槽位本身或它的 Gemini 环境任一标记即算）。 */
+export function isPlanHidden(vm: PlanHiddenSlot): boolean {
+  return vm?.plan_hidden === true || vm?.gemini?.plan_hidden === true
+}
+
+/**
+ * Gemini 槽位的档位文案。订阅类型被隐藏时返回 `null`，不再读取账号里残留的
+ * `plan` / `plan_id`；VM 页所有显示 Gemini 档位的地方都走这里。
+ */
+export function slotGeminiPlanLabel(
+  vm:
+    | (NonNullable<PlanHiddenSlot> & {
+        gemini?: {
+          account?: GeminiPlanAccount
+          plan_hidden?: boolean | null
+        } | null
+      })
+    | null
+    | undefined
+): string | null {
+  if (!vm?.gemini || isPlanHidden(vm)) return null
+  return geminiPlanLabel(vm.gemini.account)
+}

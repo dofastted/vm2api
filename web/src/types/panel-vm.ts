@@ -722,6 +722,8 @@ export type CredentialLifecycleAggregate = {
 
 export type Vm = {
   id: string
+  /** 服务端隐藏了订阅类型（受限视图），档位一律不显示。 */
+  plan_hidden?: boolean
   slot_code?: string | null
   slot_seq?: number | null
   gemini?: GeminiEnvironment
@@ -1128,6 +1130,19 @@ export type VmsListResponse = {
   proxy_pool?: Record<string, unknown>
   pool_queue?: PoolQueueSummary
   main_pools?: Partial<Record<MainPoolKind, MainPoolLiveSummary>>
+  /** 受限视图：当前账号自己 Key 的消耗（今日按北京时间，7 天滚动）。 */
+  viewer_usage?: ViewerUsage | null
+}
+
+export type ViewerUsage = {
+  keys: number
+  today_cost: number
+  today_requests: number
+  today_tokens: number
+  week_cost: number
+  week_requests: number
+  week_success: number
+  week_errors: number
 }
 
 /** 单台 VM 的实时会话占位；缺席的 VM 表示空闲（全 0）。 */

@@ -11,6 +11,7 @@ import {
 } from '@/lib/gemini-quota-groups'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { SlotIdentity } from '@/components/platform-chip'
+import { PanelCapabilitiesContext } from '@/features/auth/capabilities'
 import { restrictionTitle } from './clear-restriction'
 import { Field } from './detail-section-primitives'
 import { FleetPulse } from './fleet-pulse'
@@ -78,6 +79,7 @@ vi.mock('@/hooks/use-mobile', () => ({
 }))
 vi.mock('./vm-actions-context', () => ({
   useVmActions: () => ({
+    openDetail: vi.fn(),
     openSupplierTag: vi.fn(),
     openSubscriptionExpiry: vi.fn(),
   }),
@@ -101,6 +103,21 @@ function render(over: Partial<Vm> = {}) {
   return renderToStaticMarkup(
     <QueryClientProvider client={new QueryClient()}>
       <VmTable vms={[{ id: 'vm-01', email: 'account@example.com', ...over }]} />
+    </QueryClientProvider>
+  )
+}
+
+/** 与 `render` 相同，但按管理员能力渲染（能看到节点名）。 */
+function renderWithNodes(over: Partial<Vm> = {}) {
+  return renderToStaticMarkup(
+    <QueryClientProvider client={new QueryClient()}>
+      <PanelCapabilitiesContext.Provider
+        value={{ readOnly: false, revealNode: true, canExport: true }}
+      >
+        <VmTable
+          vms={[{ id: 'vm-01', email: 'account@example.com', ...over }]}
+        />
+      </PanelCapabilitiesContext.Provider>
     </QueryClientProvider>
   )
 }
@@ -930,6 +947,8 @@ describe('VM account column kernel label', () => {
       runtime_type: 'kvm',
       node_name: '测试集群',
     }
+    // 节点名只对能看节点的账号显示（revealNode），这里按管理员渲染。
+    const render = (over: Partial<Vm> = {}) => renderWithNodes(over)
     const html = render(vm)
     expect(html).toContain('aria-label="anthropic"')
     // 默认表行优先显示完整邮箱（不做 5...@5 破坏性截断），槽位编号 badge 可见。
@@ -4285,7 +4304,9 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
       useReducer: (_reducer: unknown, initial: unknown) => [initial, () => {}],
       useSyncExternalStore: (_subscribe: unknown, getSnapshot: () => unknown) =>
         getSnapshot(),
-      useContext: () => null,
+      // 返回 context 的默认值（与没有 Provider 时的真实行为一致）。
+      useContext: (ctx: { _currentValue?: unknown } | null) =>
+        ctx?._currentValue ?? null,
       useLayoutEffect: () => {},
       useEffect: () => {},
     }))
@@ -4652,7 +4673,9 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
       },
       useReducer: (_r: unknown, init: unknown) => [init, () => {}],
       useSyncExternalStore: (_sub: unknown, get: () => unknown) => get(),
-      useContext: () => null,
+      // 返回 context 的默认值（与没有 Provider 时的真实行为一致）。
+      useContext: (ctx: { _currentValue?: unknown } | null) =>
+        ctx?._currentValue ?? null,
       useLayoutEffect: (fn: () => void, deps?: readonly unknown[]) => {
         const idx = cursor.e++
         if (!sameDeps(effectDeps[idx], deps)) {
