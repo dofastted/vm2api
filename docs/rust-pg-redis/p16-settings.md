@@ -19,10 +19,12 @@ Rust 默认拓扑由 `gateway-bin/src/wiring.rs` 的 `RustTopologyController` �
 
 ## 并发和会话
 
-Claude 分档并发通过 tier hooks 同步到未锁定实例，Codex 从 `codex.quota.max_concurrency` 解析实例继承值，Gemini 从 `gemini.pool.max_concurrency_per_account` 读取账号默认并发。实例覆盖与内核容量逻辑保留。`inference.session_slots`、`pool.max_primary_sessions` 和 `pool.max_subagents_per_session` 限制会话，不能替代执行位并发。
+当前 dev 的 `capacity-dialog.tsx` 通过 `capacity_action=save` 独立保存完整的 `capacity_defaults` 套餐表。普通队列设置另行 PUT。保存套餐会预览影响，应用到已有实例使用独立的 `apply` 操作。GET 中的 `inference.session_slots`、`codex.quota.max_concurrency` 和 `gemini.pool.max_concurrency_per_account` 分别回显 anthropic_pro 会话数、openai_plus 并发和 gemini_starter 并发。会话限制与执行位并发各自生效。
 
 现有 Web Settings 没有独立的 API 端点执行位设置。`vm2-schedcfg/src/api.rs` 在端点缺少 `max_concurrency` 时默认 20。压测的每端点 5 位来自 gateway5 测试构建。未更改这两个值。
 
 ## 验证边界
+
+与 dev 同步后的回归用例先保存套餐，再保存队长与等待时间，重载后同时检查套餐表、兼容字段、Gemini 禁排和超时。该用例不执行批量应用。下述 P0-16 结果是当时版本的记录。
 
 Web 侧离线 Vitest 覆盖保存请求、禁排和会话字段隔离，负责该项的 Agent 报告两个文件共 56 项通过。使用相邻工作树已有依赖，package.json 和 pnpm-lock.yaml 已比对一致。WSL Rust 回归以 `settings_capacity` 为过滤词，vm2-panel 写入后重新加载和 vm2-schedcfg 虚拟池反序列化各 1 项通过，日志见 P0-16 归档的 `tests16.log`。未在双网关运行中修改或广播 Web 配置。
