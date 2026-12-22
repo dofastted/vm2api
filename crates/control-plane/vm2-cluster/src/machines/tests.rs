@@ -391,8 +391,9 @@ async fn a_machine_being_created_cannot_be_operated_on() {
     assert_eq!(d.writes(), before);
 }
 
-/// A daemon with one machine, `vm`, that has the limits `host_config`.
-fn sized(host_config: Value) -> Daemon {
+/// A daemon with one machine, `vm`. `limits` = what each read of it finds; the last one stays.
+fn sized(limits: Vec<Value>) -> Daemon {
+    let reads = std::sync::atomic::AtomicUsize::new(0);
     daemon(move |method, path, _| {
         let labels = json!({ LABEL_KIND: "docker", LABEL_ID: "me" });
         Some(match (method, path) {
@@ -402,11 +403,15 @@ fn sized(host_config: Value) -> Daemon {
                 200,
                 json!([{ "Id": "vm", "Names": ["/vm"], "State": "running", "Labels": labels }]),
             ),
-            ("GET", "/containers/vm/json") => (
-                200,
-                json!({ "Id": "vm", "Name": "/vm", "Config": { "Labels": labels },
-                    "HostConfig": host_config }),
-            ),
+            ("GET", "/containers/vm/json") => {
+                let n = reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let now = &limits[n.min(limits.len() - 1)];
+                (
+                    200,
+                    json!({ "Id": "vm", "Name": "/vm", "Config": { "Labels": labels },
+                        "HostConfig": now }),
+                )
+            }
             ("POST", "/containers/vm/update") => {
                 (200, json!({ "Warnings": ["no swap limit support"] }))
             }
@@ -421,7 +426,7 @@ async fn a_resize_from_what_the_list_shows_works_and_tells_dockers_warnings() {
         json!({ "NanoCpus": 700_000_000, "Memory": 4_294_967_296u64 }),
         json!({ "NanoCpus": 0, "Memory": 0 }),
     ] {
-        let d = sized(limits);
+        let d = sized(vec![limits]);
         let shown = d.machines.list(LOCAL).await.unwrap()["machines"][0].clone();
         let size = json!({ "cpus": 1, "memory_mb": 512,
             "current": { "cpus": shown["cpus"], "memory": shown["memory"] } });
@@ -442,7 +447,9 @@ async fn a_resize_from_what_the_list_shows_works_and_tells_dockers_warnings() {
 #[tokio::test]
 async fn a_resize_from_an_outdated_page_changes_nothing() {
     const GIB: u64 = 1 << 30;
-    let d = sized(json!({ "NanoCpus": 1_000_000_000, "Memory": 4 * GIB }));
+    let d = sized(vec![
+        json!({ "NanoCpus": 1_000_000_000, "Memory": 4 * GIB }),
+    ]);
     let changed = (409, "size_changed");
     let missing = (400, "invalid_size");
     for (current, want) in [
@@ -458,6 +465,21 @@ async fn a_resize_from_an_outdated_page_changes_nothing() {
         assert_eq!((e.status, e.code.as_str()), want, "{current}");
     }
     assert_eq!(d.writes(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_resize_is_checked_again_once_nothing_else_can_change_the_machine() {
+    const GIB: u64 = 1 << 30;
+    let limits = |memory: u64| json!({ "NanoCpus": 1_000_000_000, "Memory": memory });
+    // Another resize finished between the first read and this one's turn.
+    let d = sized(vec![limits(GIB), limits(4 * GIB)]);
+    let size = json!({ "cpus": 2, "memory_mb": 1024, "current": { "cpus": 1, "memory": GIB } });
+    d.machines.resize(LOCAL, "vm", &size).await.unwrap();
+    d.idle().await;
+    assert_eq!(d.writes(), Vec::<String>::new());
+    let job = d.machines.jobs.lock()[0].lock().to_json();
+    assert_eq!(job["status"], "failed");
+    assert_eq!(job["error"], "这台机器的大小已经变了，请刷新后再改");
 }
 
 #[test]
