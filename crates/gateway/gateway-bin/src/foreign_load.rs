@@ -9,7 +9,7 @@ use parking_lot::Mutex;
 use scheduler_core::SchedulerEngine;
 use scheduler_proto::NodeType;
 use serde_json::{Map, Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -45,6 +45,7 @@ pub struct LiveLoad {
     pub vms: Vec<(String, u64)>,
     pub quota: Vec<(String, u64)>,
     pub keys: Vec<(String, u64)>,
+    pub gemini_rechecks: BTreeMap<String, String>,
 }
 
 impl LiveLoad {
@@ -53,6 +54,12 @@ impl LiveLoad {
         let snap = engine.live_snapshot();
         let mut out = Self::default();
         for node in &snap.nodes {
+            if engine.uses_gemini_model_test(&node.node_key)
+                && let Some(model) = engine.gemini_recheck_model(&node.node_key)
+            {
+                out.gemini_rechecks
+                    .insert(node.node_key.to_string(), model.to_string());
+            }
             let inflight = u64::from(node.in_flight);
             if inflight == 0 {
                 continue;
@@ -86,14 +93,18 @@ impl LiveLoad {
                 fam.insert(acct.clone(), r);
             }
         }
-        json!({
+        let mut load = json!({
             "accounts": obj(&self.accounts),
             "families": fam,
             "vms": obj(&self.vms),
             "quota": obj(&self.quota),
             "keys": obj(&self.keys),
             "seats": [],
-        })
+        });
+        if !self.gemini_rechecks.is_empty() {
+            load["gemini_rechecks"] = json!(self.gemini_rechecks);
+        }
+        load
     }
 }
 
@@ -124,6 +135,7 @@ impl LoadSink for NoLoadSink {
 pub struct ForeignLoad {
     applied: Mutex<Value>,
     sink: Arc<dyn LoadSink>,
+    scheduler: std::sync::Weak<SchedulerEngine>,
 }
 
 fn section<'a>(v: &'a Value, k: &str) -> Option<&'a Value> {
@@ -150,7 +162,13 @@ impl ForeignLoad {
         Self {
             applied: Mutex::new(empty_load()),
             sink,
+            scheduler: std::sync::Weak::new(),
         }
+    }
+
+    pub(crate) fn with_scheduler(mut self, engine: Option<&Arc<SchedulerEngine>>) -> Self {
+        self.scheduler = engine.map(Arc::downgrade).unwrap_or_default();
+        self
     }
 
     fn diff_into(
@@ -183,6 +201,19 @@ impl ForeignLoad {
             }
         }
         let mut applied = self.applied.lock();
+        // Heartbeats keep advertising the same pending test until the peer exits.
+        // Only the first appearance or a change of model should schedule work.
+        if let Some(requests) = next["gemini_rechecks"].as_object()
+            && let Some(engine) = self.scheduler.upgrade()
+        {
+            for (key, value) in requests {
+                if applied["gemini_rechecks"][key] != *value
+                    && let Some(model) = value.as_str()
+                {
+                    engine.request_gemini_recheck(key, model);
+                }
+            }
+        }
         let mut accounts: Vec<String> = Vec::new();
         let push = |set: &mut Vec<String>, k: String| {
             if !set.contains(&k) {
