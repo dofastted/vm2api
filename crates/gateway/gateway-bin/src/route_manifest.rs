@@ -1001,6 +1001,9 @@ mod tests {
             .with_writer(move || writer.clone())
             .finish();
         let m = RouteManifest::embedded();
+        // Parallel owner tests can hit the same warn! first without a subscriber. Keep both
+        // interests registered so tracing checks the emitting thread instead of caching `never`.
+        let _other_threads = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
         let _guard = tracing::subscriber::set_default(subscriber);
         let warning = |env: &[(&str, &str)]| {
             OwnerConfig::from_vars(&m, vars(env)).unwrap();
