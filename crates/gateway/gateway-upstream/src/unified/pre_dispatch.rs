@@ -1342,23 +1342,25 @@ impl FailoverRunner {
                     .map(str::to_owned)
             });
         let gemini_cont_store = if model_family == ModelFamily::Gemini {
-            // Capture the caller's session before a matching tool batch can restore its sticky ID.
-            // Generated per-request IDs and derived history digests can change across tool turns.
-            let session_scope = match effective_session_id_source.as_deref() {
-                Some("explicit" | "explicit_cache" | "subagent") => {
-                    effective_pre_session_id.as_deref()
-                }
-                _ => facts.session_key.as_deref(),
-            };
+            // A cachedContent pin and previous_response_id are routing hints, not caller IDs.
+            let caller_session = gateway_proto::session_identity::extract_direct_caller_session(
+                "",
+                &ctx.headers,
+                eff_body,
+                outer_body,
+            );
             Arc::new(self.gemini_tool_continuations().scoped(
                 gemini_owner_scope_str.as_deref(),
                 origin_pool_id.as_str(),
                 ctx.api_key.id.as_str(),
-                session_scope.unwrap_or_default(),
+                caller_session.as_deref().unwrap_or_default(),
             ))
         } else {
             Arc::clone(self.gemini_tool_continuations())
         };
+        gemini_cont_store
+            .wait_for_handoff(&continuation_call_ids, trailing_tool_result_count)
+            .await;
         let direct_continuation_binding = gemini_cont_store
             .resolve_trailing_batch(&continuation_call_ids, trailing_tool_result_count);
         if let Some(ref binding) = direct_continuation_binding {

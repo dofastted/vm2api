@@ -366,8 +366,9 @@ impl FailoverRunner {
                     continuation_lease,
                 )
             } else if let Some(ref base_cid) = attempt_base_gemini_conv_id {
+                // A conflicting caller session still occupies a shared cachedContent base.
                 let base_has_unmatched_pending_tools = gemini_cont_store
-                    .resolve_by_conv_id(base_cid)
+                    .lookup_conversation(base_cid)
                     .is_some_and(|b| b.account_id == slot_ctx.account_id);
                 let resolved = self.gemini_conversation_lineage().resolve_conversation_id(
                     slot_ctx.account_id.as_str(),

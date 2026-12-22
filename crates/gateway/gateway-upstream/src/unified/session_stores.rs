@@ -1030,6 +1030,7 @@ pub struct GeminiToolContinuationEntry {
     pub account_id: CompactString,
     pub conversation_id: String,
     pub session_id: Option<CompactString>,
+    caller_session: Option<CompactString>,
     pub parent_request_id: String,
     pub pending_tool_calls: Vec<GeminiObservedToolCall>,
     pub updated_at: Instant,
@@ -1044,11 +1045,33 @@ pub(super) struct StoredContinuation {
 
 #[derive(Default)]
 pub(super) struct GeminiToolContinuationInner {
+    settling: HashMap<u64, SettlingBatch>,
     pub(super) next_seq: u64,
     pub(super) by_call_id: HashMap<String, StoredContinuation>,
     pub(super) by_call_id_order: VecDeque<(String, u64)>,
     pub(super) by_conv_id: HashMap<String, StoredContinuation>,
     pub(super) by_conv_id_order: VecDeque<(String, u64)>,
+}
+
+struct SettlingBatch {
+    scope: String,
+    caller_session: Option<CompactString>,
+    calls: Vec<GeminiObservedToolCall>,
+    done: tokio::sync::watch::Sender<()>,
+}
+
+pub(super) struct GeminiBatchHandoff {
+    inner: Arc<Mutex<GeminiToolContinuationInner>>,
+    seq: u64,
+}
+
+impl Drop for GeminiBatchHandoff {
+    fn drop(&mut self) {
+        if let Ok(mut inner) = self.inner.lock() {
+            // Closing the sender wakes every waiter, including on cancellation.
+            inner.settling.remove(&self.seq);
+        }
+    }
 }
 
 impl GeminiToolContinuationInner {
@@ -1112,6 +1135,7 @@ impl GeminiToolContinuationInner {
 pub struct GeminiToolContinuationStore {
     inner: Arc<Mutex<GeminiToolContinuationInner>>,
     scope: String,
+    caller_session: Option<CompactString>,
 }
 
 impl GeminiToolContinuationStore {
@@ -1129,8 +1153,61 @@ impl GeminiToolContinuationStore {
                 Some(pool),
                 Some(key),
                 "",
-                session,
+                "",
             ),
+            caller_session: (!session.is_empty()).then(|| CompactString::new(session)),
+        }
+    }
+
+    fn accepts_session(&self, recorded: Option<&str>) -> bool {
+        self.caller_session
+            .as_deref()
+            .zip(recorded)
+            .is_none_or(|(incoming, prior)| incoming == prior)
+    }
+
+    pub(super) fn begin_handoff(
+        &self,
+        calls: &[GeminiObservedToolCall],
+    ) -> Option<GeminiBatchHandoff> {
+        if calls.is_empty() {
+            return None;
+        }
+        let mut inner = self.inner.lock().ok()?;
+        let seq = inner.bump_seq();
+        inner.settling.insert(
+            seq,
+            SettlingBatch {
+                scope: self.scope.clone(),
+                caller_session: self.caller_session.clone(),
+                calls: calls.to_vec(),
+                done: tokio::sync::watch::Sender::new(()),
+            },
+        );
+        Some(GeminiBatchHandoff {
+            inner: self.inner.clone(),
+            seq,
+        })
+    }
+
+    pub(super) async fn wait_for_handoff(&self, ids: &[String], result_count: usize) {
+        if ids.is_empty() || ids.len() != result_count {
+            return;
+        }
+        let pending = self.inner.lock().ok().and_then(|inner| {
+            inner
+                .settling
+                .values()
+                .find(|batch| {
+                    self.scope == batch.scope
+                        && self.accepts_session(batch.caller_session.as_deref())
+                        && explicit_batch_matches(&batch.calls, ids)
+                })
+                .map(|batch| batch.done.subscribe())
+        });
+        if let Some(mut pending) = pending {
+            // A terminal frame can precede transport EOF. A stalled stream must not pin ingress.
+            let _ = tokio::time::timeout(Duration::from_millis(500), pending.changed()).await;
         }
     }
 
@@ -1170,10 +1247,17 @@ impl GeminiToolContinuationStore {
             .by_conv_id
             .get(&self.index_key(&binding?.conversation_id))?
             .entry;
-        continuation_binding_matches_inbound(entry, call_ids, call_ids.len()).then(|| entry.clone())
+        (self.accepts_session(entry.caller_session.as_deref())
+            && explicit_batch_matches(&entry.pending_tool_calls, call_ids))
+        .then(|| entry.clone())
     }
 
     pub fn resolve_by_conv_id(&self, conv_id: &str) -> Option<GeminiToolContinuationEntry> {
+        self.lookup_conversation(conv_id)
+            .filter(|entry| self.accepts_session(entry.caller_session.as_deref()))
+    }
+
+    pub(super) fn lookup_conversation(&self, conv_id: &str) -> Option<GeminiToolContinuationEntry> {
         let key = conv_id.trim();
         if !is_valid_gemini_conversation_id(key) {
             return None;
@@ -1231,6 +1315,7 @@ impl GeminiToolContinuationStore {
         let now = Instant::now();
         self.remove_conversation(&mut guard, conv);
         let entry = GeminiToolContinuationEntry {
+            caller_session: self.caller_session.clone(),
             account_id: CompactString::from(acct),
             conversation_id: conv.to_owned(),
             session_id: session_id
@@ -1738,27 +1823,28 @@ pub(super) fn continuation_binding_matches_inbound(
     if continuation_call_ids.is_empty() {
         return trailing_tool_result_count == binding.pending_tool_calls.len();
     }
-    if trailing_tool_result_count != binding.pending_tool_calls.len()
-        || continuation_call_ids.len() != binding.pending_tool_calls.len()
-    {
+    trailing_tool_result_count == continuation_call_ids.len()
+        && explicit_batch_matches(&binding.pending_tool_calls, continuation_call_ids)
+}
+
+fn explicit_batch_matches(
+    calls: &[GeminiObservedToolCall],
+    continuation_call_ids: &[String],
+) -> bool {
+    if continuation_call_ids.len() != calls.len() {
         return false;
     }
-    let mut used = vec![false; binding.pending_tool_calls.len()];
+    let mut used = vec![false; calls.len()];
     for raw_cid in continuation_call_ids {
         let cid = raw_cid.trim();
         if cid.is_empty() {
             return false;
         }
-        let Some(pos) = binding
-            .pending_tool_calls
-            .iter()
-            .enumerate()
-            .position(|(idx, tc)| {
-                !used[idx]
-                    && (tc.call_id.trim() == cid
-                        || tc.raw_call_id.as_deref().map(str::trim) == Some(cid))
-            })
-        else {
+        let Some(pos) = calls.iter().enumerate().position(|(idx, tc)| {
+            !used[idx]
+                && (tc.call_id.trim() == cid
+                    || tc.raw_call_id.as_deref().map(str::trim) == Some(cid))
+        }) else {
             return false;
         };
         used[pos] = true;
