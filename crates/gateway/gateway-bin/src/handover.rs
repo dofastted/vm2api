@@ -325,6 +325,7 @@ pub struct HandoverCoordinator {
     load_sink: Mutex<Arc<dyn LoadSink>>,
     load_writer: Mutex<Option<LoadWriter>>,
     load_reader: Mutex<Option<LoadReader>>,
+    codex_takeover_started: Mutex<Option<tokio::time::Instant>>,
     exclusive_pass: OnceCell<()>,
 }
 
@@ -386,12 +387,21 @@ impl HandoverCoordinator {
             load_sink: Mutex::new(Arc::new(NoLoadSink)),
             load_writer: Mutex::new(None),
             load_reader: Mutex::new(None),
+            codex_takeover_started: Mutex::new(None),
             exclusive_pass: OnceCell::new(),
         }
     }
 
     pub fn data_dir(&self) -> &std::path::Path {
         &self.data_dir
+    }
+
+    // Bound a lost peer-gone/SIGHUP notification as well as each individual dial.
+    pub(crate) fn codex_takeover_pending(&self) -> bool {
+        self.role() == GatewayRole::Leader
+            && self.codex_takeover_started.lock().is_some_and(|start| {
+                start.elapsed() < self.shutdown_drain_timeout() + Duration::from_secs(15)
+            })
     }
 
     pub fn bluegreen_enabled(&self) -> bool {
@@ -964,6 +974,9 @@ impl HandoverCoordinator {
                 warn!("timed out waiting for hosted Node standby-activated after SIGUSR2");
             }
         }
+        if self.bluegreen_enabled {
+            *self.codex_takeover_started.lock() = Some(tokio::time::Instant::now());
+        }
         self.set_role(GatewayRole::Leader);
         if self.bluegreen_enabled && node.is_none() {
             self.start_load_reader(on_peer_gone);
@@ -1033,6 +1046,7 @@ impl HandoverCoordinator {
                 let (synced, wrap_changed) = self.entrypoint_sync().await;
                 let codex_recycled = recycle_codex.await;
                 let done = mark_exclusive.await;
+                *self.codex_takeover_started.lock() = None;
                 if wrap_changed && self.auto_sync_wrap {
                     if let Some((ok, err, failed)) = wrap_sync {
                         let failed: Vec<Value> = failed.into_iter().take(20).collect();
@@ -1087,6 +1101,7 @@ impl HandoverCoordinator {
             )
             .await;
             let codex_recycled = recycle_codex.await;
+            *self.codex_takeover_started.lock() = None;
             self.events.stdout(&events::handover_exclusive(
                 true,
                 false,
@@ -1470,6 +1485,11 @@ mod tests {
         assert!(promoted);
         assert_eq!(standby_coord.role(), GatewayRole::Leader);
         assert_eq!(standby_engine.role(), Role::Leader);
+        assert!(standby_coord.codex_takeover_pending());
+        standby_coord
+            .run_exclusive_pass(vec![], async { Value::Null }, async { vec![] }, None)
+            .await;
+        assert!(!standby_coord.codex_takeover_pending());
 
         let _ = standby_coord.unlock_bootstrap_fd();
         let _ = std::fs::remove_dir_all(&tmp);

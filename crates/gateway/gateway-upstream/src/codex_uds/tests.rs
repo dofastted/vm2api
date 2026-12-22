@@ -2069,3 +2069,65 @@ async fn codex_uds_json_request_rejects_invalid_json_on_200_and_marks_not_listen
     srv.abort();
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn shared_takeover_reconnects_before_sending_and_respects_the_dial_budget() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let root = std::env::temp_dir().join(uuid::Uuid::new_v4().simple().to_string());
+    let run = root.join("vms/run");
+    std::fs::create_dir_all(&run).unwrap();
+    let sock = run.join("codex-shared-kernel.sock");
+    let pending = Arc::new(AtomicBool::new(false));
+    let flag = pending.clone();
+    let client = CodexUdsClient::new(
+        root.clone(),
+        Arc::new(DummyFleet),
+        Arc::new(ApiDirectClient::default()),
+    )
+    .with_shared_takeover_check(move || flag.load(Ordering::Relaxed));
+
+    // The old daemon left a refused socket. Normal requests must still fail fast.
+    drop(UnixListener::bind(&sock).unwrap());
+    assert_eq!(
+        client.connect_local(&sock).await.unwrap_err().kind(),
+        std::io::ErrorKind::ConnectionRefused
+    );
+    pending.store(true, Ordering::Relaxed);
+    assert_eq!(
+        client
+            .connect_local(&run.join("dedicated.sock"))
+            .await
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::NotFound
+    );
+
+    let connect = client.checkout_or_dial(&sock);
+    tokio::pin!(connect);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), &mut connect)
+            .await
+            .is_err()
+    );
+    std::fs::remove_file(&sock).unwrap();
+    let listener = UnixListener::bind(&sock).unwrap();
+    let sender = tokio::time::timeout(Duration::from_secs(2), &mut connect)
+        .await
+        .unwrap()
+        .unwrap();
+    let (accepted, _) = listener.accept().await.unwrap();
+    drop((sender, accepted, listener));
+
+    std::fs::remove_file(&sock).unwrap();
+    // Missing throughout takeover: no unbounded retries, even without a peer-gone signal.
+    let mut timed = CodexUdsClient::new(
+        root.clone(),
+        Arc::new(DummyFleet),
+        Arc::new(ApiDirectClient::default()),
+    )
+    .with_shared_takeover_check(|| true);
+    timed.connect_timeout = Duration::from_millis(30);
+    let err = timed.checkout_or_dial(&sock).await.err().unwrap();
+    assert!(err.to_string().contains("timed out"), "{err}");
+    std::fs::remove_dir_all(root).unwrap();
+}

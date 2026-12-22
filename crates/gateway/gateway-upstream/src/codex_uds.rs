@@ -982,6 +982,7 @@ pub struct CodexUdsClient {
     shared_account_gens: DashMap<(PathBuf, String), (u64, Option<u64>, Instant)>,
     shared_account_gen_inflight: DashMap<PathBuf, Arc<tokio::sync::Notify>>,
     kernel_capabilities: DashMap<String, (HashSet<String>, Instant)>,
+    shared_takeover: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     connect_timeout: Duration,
     idle_ttl: Duration,
     direct_dialer: Option<Arc<ClusterDirectDialer>>,
@@ -1002,9 +1003,41 @@ impl CodexUdsClient {
             shared_account_gens: DashMap::new(),
             shared_account_gen_inflight: DashMap::new(),
             kernel_capabilities: DashMap::new(),
+            shared_takeover: None,
             connect_timeout: Duration::from_secs(10),
             idle_ttl: Duration::from_secs(60),
             direct_dialer: None,
+        }
+    }
+
+    pub fn with_shared_takeover_check(
+        mut self,
+        pending: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.shared_takeover = Some(Arc::new(pending));
+        self
+    }
+
+    // Retry only the local connect syscall. No handshake, request bytes, or
+    // upgrade have been sent. Both HTTP and WS retain one outer connect budget.
+    async fn connect_local(&self, sock_path: &Path) -> std::io::Result<UnixStream> {
+        loop {
+            match UnixStream::connect(sock_path).await {
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+                    ) && self
+                        .shared_takeover
+                        .as_ref()
+                        .is_some_and(|pending| pending())
+                        && !is_codex_per_slot_mode()
+                        && self.resolve_shared_daemon_info().0 == sock_path =>
+                {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                other => return other,
+            }
         }
     }
 
@@ -3043,26 +3076,22 @@ impl CodexUdsClient {
             }
         }
 
-        let stream = match tokio::time::timeout(
-            self.connect_timeout,
-            UnixStream::connect(sock_path),
-        )
-        .await
-        {
-            Ok(Ok(s)) => s,
-            Ok(Err(e)) => {
-                return Err(GatewayError::from(UpstreamStreamError::new(
-                    UpstreamTransportKind::Connect,
-                    format!("connect codex UDS {} failed: {e}", sock_path.display()),
-                )));
-            }
-            Err(_) => {
-                return Err(GatewayError::from(UpstreamStreamError::new(
-                    UpstreamTransportKind::Timeout,
-                    format!("connect codex UDS {} timed out", sock_path.display()),
-                )));
-            }
-        };
+        let stream =
+            match tokio::time::timeout(self.connect_timeout, self.connect_local(sock_path)).await {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => {
+                    return Err(GatewayError::from(UpstreamStreamError::new(
+                        UpstreamTransportKind::Connect,
+                        format!("connect codex UDS {} failed: {e}", sock_path.display()),
+                    )));
+                }
+                Err(_) => {
+                    return Err(GatewayError::from(UpstreamStreamError::new(
+                        UpstreamTransportKind::Timeout,
+                        format!("connect codex UDS {} timed out", sock_path.display()),
+                    )));
+                }
+            };
         let (sender, conn) = http1::Builder::new()
             .handshake(TokioIo::new(stream))
             .await
@@ -3165,7 +3194,7 @@ impl CodexUdsClient {
             }
         }
 
-        let connect_fut = UnixStream::connect(sock_path);
+        let connect_fut = self.connect_local(sock_path);
         let stream = match tokio::time::timeout(self.connect_timeout, connect_fut).await {
             Ok(Ok(s)) => s,
             Ok(Err(e)) => {

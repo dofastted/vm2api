@@ -3024,6 +3024,15 @@ impl WiredGatewayRuntime {
                 store.runtime_view.clone(),
                 Arc::clone(&api_direct_client),
             )
+            .with_shared_takeover_check({
+                let coordinator = handover.as_ref().map(Arc::downgrade);
+                move || {
+                    coordinator
+                        .as_ref()
+                        .and_then(|h| h.upgrade())
+                        .is_some_and(|h| h.codex_takeover_pending())
+                }
+            })
             .with_direct_dialer(Arc::clone(&direct_dialer)),
         );
         let gemini_client = Arc::new(
