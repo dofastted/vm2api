@@ -420,10 +420,7 @@ pub(super) async fn usage_log_row_parity_across_crag_uds_codex_uds_and_craggemin
         },
     )
     .await;
-    assert_eq!(
-        log_sink.take_attempt_rows()[0].cooldown_until,
-        Some(until as i64)
-    );
+    assert_eq!(log_sink.take_attempt_rows()[0].cooldown_until, None);
     log_sink.take_usage_rows();
 
     // Pre-commit switch failure also emits a structured request_attempts row.
@@ -4668,6 +4665,14 @@ pub(super) async fn craggemini_cancel_billing_stream_and_non_stream() {
             },
             ..Default::default()
         });
+        for node in engine.live_snapshot().nodes {
+            engine.observe_health(scheduler_proto::HealthObserveRequest {
+                node_key: node.node_key,
+                source: "model_test".into(),
+                http_status: Some(200),
+                ..Default::default()
+            });
+        }
         let fleet: Arc<dyn FleetSnapshotStore> = Arc::new(GemCancelFleet {
             vm: gateway_store::VmRuntimeRecord {
                 vm_id: CompactString::const_new("genv-cancel"),

@@ -36,6 +36,16 @@ mod request_prep;
 mod response_stream;
 mod session_stores;
 mod stream_tasks;
+// The in-process panel awaits the router in this scope. Keep upstream evidence
+// separate from public error rewriting and from local gateway rejections.
+tokio::task_local! {
+    pub static GEMINI_MODEL_TEST: std::cell::RefCell<Option<serde_json::Value>>;
+}
+
+pub fn gemini_test_group(model: &str) -> Option<String> {
+    quota_group_for_model(model).map(|s| s.to_string())
+}
+
 use codex_overload::{CodexOverload, CodexReceipt};
 #[cfg(test)]
 use gemini_compact::measure_flat_draft_text_bytes;
@@ -3014,6 +3024,36 @@ impl FailoverRunner {
                             self.engine().now_ms(),
                         )
                     };
+                    if target_channel == TargetChannel::GeminiCrag
+                        && panel_diagnostics
+                        && pinned_node_key.as_ref() == Some(&node.node_key)
+                    {
+                        let _ = GEMINI_MODEL_TEST.try_with(|result| {
+                            let raw: serde_json::Value = serde_json::from_str(&err_text).unwrap_or_default();
+                            let err = raw.get("error").filter(|v| v.is_object()).unwrap_or(&raw);
+                            let code = err["code"].as_str().unwrap_or(class.reason.as_str());
+                            let reason = err["upstream_reason"].as_str().or_else(||raw["upstream_reason"].as_str())
+                                .or_else(||err["details"].as_array()?.iter().find_map(|d|d["reason"].as_str()))
+                                .or_else(||err["status"].as_str()).or(class.upstream_reason.as_deref());
+                            let upstream_status = err["upstream_status"].as_u64().or_else(||raw["upstream_status"].as_u64()).filter(|v| (400..=599).contains(v));
+                            let status = upstream_status.unwrap_or(u64::from(up_status.as_u16()));
+                            let local = matches!(class.error_class, ErrorClass::KernelBusy | ErrorClass::Transport | ErrorClass::Timeout) || class.reason == "crag_license_denied" || (code=="oauth_refresh_failed" && status==502);
+                            let group = if status == 429 && (class.error_class == ErrorClass::QuotaExhausted || is_gemini_individual_quota_text(&err_text)) {
+                                gemini_quota_group.as_ref()
+                            } else { None };
+                            result.replace(Some(if local {
+                                serde_json::json!({"error_code":"transport_error","message":class.reason})
+                            } else {
+                                serde_json::json!({
+                                    "http_status":status,"error_code":code,
+                                    "upstream_status_source":if upstream_status.is_some() {"upstream_status"} else {"worker_http"},
+                                    "upstream_reason":reason,"action_url":class.action_url.as_deref().or_else(||err["validation_url"].as_str()).or_else(||err["appeal_url"].as_str()),
+                                    "retry_after_sec":class.retry_after_sec,"group":group,
+                                    "html_or_edge_403":class.html_or_edge_403,
+                                })
+                            }));
+                        });
+                    }
                     if let Some(reason) = codex_refresh_grant_dead_reason {
                         class.error_class = ErrorClass::PermanentBan;
                         class.auth_dead = true;
@@ -4495,6 +4535,25 @@ impl FailoverRunner {
                                             .as_ref(),
                                         parse_retry_after_sec(&up_headers, self.engine().now_ms()),
                                     );
+                            if target_channel == TargetChannel::GeminiCrag
+                                && panel_diagnostics
+                                && pinned_node_key.as_ref() == Some(&node.node_key)
+                                && !matches!(
+                                    pending.error_class,
+                                    ErrorClass::Transport
+                                        | ErrorClass::KernelBusy
+                                        | ErrorClass::Timeout
+                                )
+                            {
+                                let _ = GEMINI_MODEL_TEST.try_with(|result| {
+                                    result.replace(Some(serde_json::json!({
+                                        "http_status":pending.canonical.status,"error_code":pending.canonical.code,
+                                        "upstream_reason":pending.upstream_reason,"action_url":pending.action_url,
+                                        "retry_after_sec":pending.retry_after_sec,"html_or_edge_403":pending.html_or_edge_403,
+                                        "group": if pending.error_class == ErrorClass::QuotaExhausted {gemini_quota_group.as_ref()} else {None},
+                                    })));
+                                });
+                            }
                             push_pre_commit_auth_dead_telemetry(
                                 self.engine(),
                                 &node.node_key,

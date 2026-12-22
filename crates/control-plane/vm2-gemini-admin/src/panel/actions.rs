@@ -15,14 +15,10 @@ use crate::prefs::{
     parse_subscription_expires_at, parse_telemetry_enabled, parse_weight,
     resolve_effective_telemetry, summarize_auto_stop,
 };
-use crate::reconcile::{
-    ReconcileCtx, cancel_pending_auto_stop, gemini_slot_id, reconcile_account_check,
-};
+use crate::reconcile::{ReconcileCtx, cancel_pending_auto_stop, gemini_slot_id};
 use crate::request::PanelRequest;
-use crate::view::{gemini_email_of, is_env_credential_healthy, probe_view};
+use crate::view::{gemini_email_of, probe_view};
 use serde_json::{Map, Value};
-
-const CONFIRMED_BAN: &[&str] = &["account_suspended", "account_tos_disabled", "permanent_ban"];
 
 fn id_payload(id: &str) -> Value {
     obj([("id", Value::from(id))])
@@ -170,20 +166,6 @@ impl GeminiPanel {
             .sync_slot_and_lifecycle(env, &Value::Object(m));
     }
 
-    /// Re-load a missing lifecycle for a healthy environment (schedulable / recover).
-    async fn reload_lifecycle_if_missing(&self, id: &str, source: &str, actor: &str) {
-        if !self.deps.slot_sync.has_lifecycle()
-            || self.deps.slot_sync.lifecycle_summary(id).is_some()
-        {
-            return;
-        }
-        if let Ok(env) = self.deps.host.call("get", id_payload(id)).await
-            && is_env_credential_healthy(&env)
-        {
-            self.sync_slot(&env, true, None, Some(source), Some(actor));
-        }
-    }
-
     /// The `/environments/:id/<action>` routes ported here; `Ok(None)` = not one of them.
     pub(super) async fn env_action(
         self: &std::sync::Arc<Self>,
@@ -255,6 +237,7 @@ impl GeminiPanel {
                     )));
                 };
                 if schedulable {
+                    self.retest(id, None, None).await?;
                     self.cancel_auto_stop(id, &actor, "schedule_reopened", None, None, true);
                 }
                 let mut patch = Map::new();
@@ -264,21 +247,7 @@ impl GeminiPanel {
                     .prefs
                     .patch(id, &patch)
                     .unwrap_or_else(|_| self.deps.prefs.resolved(id));
-                if schedulable {
-                    sched.clear_permanent_ban(id).await;
-                }
-                let healthy = saved.get("schedulable") != Some(&Value::Bool(false))
-                    && !saved.get("unschedulable").is_some_and(truthy);
-                if healthy {
-                    let clear_ban = body
-                        .get("clear_ban")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    sched.unrest_env(id, clear_ban).await;
-                    self.reload_lifecycle_if_missing(id, "schedule_reopened", &actor)
-                        .await;
-                }
-                self.lifecycle_state_change(id, healthy);
+                self.lifecycle_state_change(id, schedulable && self.model_available(id));
                 sched.invalidate_catalog_cache();
                 sched.sync_config_now("gemini_schedulable").await;
                 let mut m = Map::new();
@@ -308,23 +277,10 @@ impl GeminiPanel {
                 if run_id.is_some() || method != "POST" {
                     return Ok(Some(fail_code(404, "not_found")));
                 }
-                let body = req.read_body(4096).unwrap_or(Value::Null);
-                let clear_ban = body
-                    .get("clear_ban")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                self.cancel_auto_stop(id, &actor, "manual_recover", None, None, true);
-                self.deps.prefs.clear_unschedulable(id);
-                sched.clear_restriction(id).await;
-                sched.unrest_env(id, clear_ban).await;
-                self.reload_lifecycle_if_missing(id, "manual_recover", &actor)
-                    .await;
-                sched.invalidate_catalog_cache();
-                sched.sync_config_now("gemini_recover").await;
-                return Ok(Some(ok(obj([
-                    ("id", Value::from(id)),
-                    ("cleared", Value::Bool(true)),
-                ]))));
+                let run = self.retest(id, None, None).await?;
+                return Ok(Some(ok(
+                    serde_json::json!({"id":id,"run_id":run.id,"result":run.result(),"cleared":self.model_available(id)}),
+                )));
             }
             Some("owner") => {
                 if run_id.is_some() || method != "PATCH" {
@@ -535,6 +491,9 @@ impl GeminiPanel {
                     .host
                     .call("models", Value::Object(payload))
                     .await?;
+                if result["token_refreshed"] == true {
+                    self.retest(id, None, None).await?;
+                }
                 if env.get("auth_method").and_then(Value::as_str) == Some("oauth")
                     && let Some(sub) = self.deps.subscription.as_ref()
                     && sub.ensure_environment_seat(id, &result).await
@@ -602,7 +561,8 @@ impl GeminiPanel {
                     ("rawId", Value::from(id)),
                     ("provider", Value::from("gemini")),
                 ]));
-                sched.clear_restriction(id).await;
+                self.test_runs.invalidate(id);
+                sched.credential_replaced(id).await;
                 sched.sync_config_now("gemini_delete").await;
                 let mut m = Map::new();
                 m.insert("deleted".into(), Value::Bool(true));
@@ -623,6 +583,13 @@ impl GeminiPanel {
                     seat_release = sub.release_environment(id, true, false).await.ok();
                 }
                 self.deps.host.call("disable", id_payload(id)).await?;
+                self.deps
+                    .prefs
+                    .patch(
+                        id,
+                        &Map::from_iter([("schedulable".to_owned(), Value::Bool(false))]),
+                    )
+                    .map_err(prefs_error)?;
                 self.cancel_auto_stop(id, &actor, "manual_disable", None, None, true);
                 self.deps.slot_sync.lifecycle_event(obj([
                     ("fn", Value::from("onCredentialEnded")),
@@ -844,7 +811,68 @@ impl GeminiPanel {
             return Ok(fail_code(400, "gemini_invalid_prompt"));
         }
         let prompt = body["prompt"].as_str().unwrap_or("").to_owned();
-        let (raw_effort, thinking_disabled) = crate::testchat::effort_of(&body);
+        let run_id = self.start_model_test(id, &model, &prompt, &body).await?;
+        Ok(ok(obj([("run_id", Value::from(run_id))])))
+    }
+
+    pub(crate) fn model_available(&self, id: &str) -> bool {
+        self.deps.scheduler.environment_restriction(id)["liveNode"]["health_verdict"]["gemini"]["status"]
+            == "available"
+    }
+
+    pub(crate) async fn retest(
+        &self,
+        id: &str,
+        requested: Option<&str>,
+        group: Option<&str>,
+    ) -> Result<crate::testchat::Run, PanelError> {
+        let env = self.deps.host.call("get", id_payload(id)).await?;
+        let models = self.deps.catalog.project_models(&env);
+        let visible = models.call_visible.as_ref().unwrap_or(&models.visible);
+        let model = visible
+            .iter()
+            .filter(|model| {
+                !model.starts_with("tab_")
+                    && ![
+                        "-disabled",
+                        "-tiered",
+                        "-sonar",
+                        "image",
+                        "-tts",
+                        "embedding",
+                    ]
+                    .iter()
+                    .any(|tag| model.contains(tag))
+            })
+            .filter(|model| {
+                group.is_none_or(|g| self.deps.scheduler.quota_group(model).as_deref() == Some(g))
+            })
+            .min_by_key(|model| {
+                (
+                    requested != Some(model.as_str()),
+                    !model.starts_with("gemini-4-neon"),
+                    !model.starts_with("gemini-helium"),
+                    !model.starts_with("gemini-"),
+                    !model.contains("flash"),
+                )
+            })
+            .ok_or_else(|| PanelError::host("gemini_model_unavailable", 409))?;
+        let run_id = self
+            .start_model_test(id, model, "Reply OK", &Value::Null)
+            .await?;
+        let run = self.test_runs.wait(id, &run_id).await?;
+        self.invalidate_inventory_cache(Some(id));
+        Ok(run)
+    }
+
+    async fn start_model_test(
+        &self,
+        id: &str,
+        model: &str,
+        prompt: &str,
+        body: &Value,
+    ) -> Result<String, PanelError> {
+        let (raw_effort, thinking_disabled) = crate::testchat::effort_of(body);
         let models = self.deps.test_chat_models.clone();
         let requested = if thinking_disabled || raw_effort == "auto" {
             None
@@ -864,7 +892,7 @@ impl GeminiPanel {
         };
         let env = crate::envview::environment_view(&raw, &bare)?;
         let owner = self.env_owner_of(id);
-        self.bound_proxy(
+        let mut refresh = self.bound_proxy(
             env["proxy_id"].as_str().unwrap_or(""),
             ProxyForOpts {
                 owner: owner.as_deref(),
@@ -873,7 +901,7 @@ impl GeminiPanel {
         )?;
         let resolved = models
             .as_ref()
-            .and_then(|m| m.resolve(&model, requested.as_deref(), thinking_disabled, &raw, &env));
+            .and_then(|m| m.resolve(model, requested.as_deref(), thinking_disabled, &raw, &env));
         let (Some(target), Some(post)) =
             (self.deps.loopback.clone(), self.deps.loopback_post.clone())
         else {
@@ -887,16 +915,23 @@ impl GeminiPanel {
         let (Some((public_id, effort)), Some(models)) = (resolved, models) else {
             return Err(PanelError::host("gemini_model_unavailable", 409));
         };
-        let payload = models.payload(&public_id, &prompt, effort.as_deref(), thinking_disabled);
-        let run_id = self.test_runs.start(
+        let payload = models.payload(&public_id, prompt, effort.as_deref(), thinking_disabled);
+        refresh.insert("id".into(), Value::from(id));
+        refresh.insert("force".into(), Value::Bool(true));
+        self.test_runs.start(
             id,
             &public_id,
             payload,
             &target,
             post,
             (self.deps.run_id_gen)(),
-        );
-        Ok(ok(obj([("run_id", Value::from(run_id))])))
+            crate::testchat::ModelTest {
+                host: self.deps.host.clone(),
+                scheduler: self.deps.scheduler.clone(),
+                automatic: body.is_null(),
+                refresh: (env["auth_method"] == "oauth").then_some(Value::Object(refresh)),
+            },
+        )
     }
 
     /// `PATCH /environments/:id/prefs` (routes.mjs:5840-5955).
@@ -1032,13 +1067,11 @@ impl GeminiPanel {
         if !patch.is_empty() {
             let reopened = patch.get("schedulable") == Some(&Value::Bool(true));
             if reopened {
+                self.retest(id, None, None).await?;
                 self.cancel_auto_stop(id, actor, "schedule_reopened", None, None, true);
             }
             if let Err(e) = self.deps.prefs.patch(id, &patch) {
                 return Err(prefs_error(e));
-            }
-            if reopened {
-                sched.clear_permanent_ban(id).await;
             }
             if patch.contains_key("display_name") {
                 let name = patch
@@ -1056,8 +1089,8 @@ impl GeminiPanel {
             }
             if patch.contains_key("schedulable") {
                 let now = self.deps.prefs.resolved(id);
-                let healthy = now.get("schedulable") != Some(&Value::Bool(false))
-                    && !now.get("unschedulable").is_some_and(truthy);
+                let healthy =
+                    now.get("schedulable") != Some(&Value::Bool(false)) && self.model_available(id);
                 self.lifecycle_state_change(id, healthy);
             }
         }
@@ -1089,67 +1122,33 @@ impl GeminiPanel {
             Some(owner.clone()),
             true,
         );
-        let prev = self.deps.prefs.get(id)["unschedulable"].clone();
-        let prev = prev.as_object().map(|_| prev.clone());
-        let banned = prev
-            .as_ref()
-            .and_then(|p| p.get("reason"))
-            .filter(|v| truthy(v))
-            .and_then(Value::as_str)
-            .is_some_and(|r| CONFIRMED_BAN.contains(&r));
-        let sched = self.deps.scheduler.clone();
-        if !banned {
-            if prev.is_some() {
-                self.deps.prefs.clear_unschedulable(id);
-            }
-            sched.clear_restriction(id).await;
-        }
-        let authorized =
-            |e: &Value| e.get("auth_state").and_then(Value::as_str) == Some("authorized");
-        if authorized(&env)
-            && !banned
-            && let Some(proxy_id) = env.get("proxy_id").filter(|v| truthy(v)).map(to_js_string)
-        {
-            let attempt = async {
-                let target = self.bound_proxy(
-                    &proxy_id,
-                    ProxyForOpts {
-                        owner: owner.as_deref(),
-                        ..ProxyForOpts::default()
-                    },
-                )?;
-                let mut payload = Map::new();
-                payload.insert("id".into(), Value::from(id));
-                payload.extend(target);
-                self.deps.host.call("refresh", Value::Object(payload)).await
-            };
-            if let Ok(refreshed) = attempt.await
-                && matches!(refreshed, Value::Object(_) | Value::Array(_))
-            {
-                env = refreshed;
-                reconcile_account_check(&self.reconcile_ctx(), id, &env, owner.as_deref(), false);
-            }
-        }
-        if env.get("auth_method").and_then(Value::as_str) == Some("oauth")
-            && authorized(&env)
-            && !banned
-            && let Some(sub) = self.deps.subscription.as_ref()
+        if let Some(sub) = self.deps.subscription.as_ref()
             && sub.ensure_environment_seat(id, &env).await
         {
             env = self.deps.host.call("get", id_payload(id)).await?;
         }
-        if authorized(&env) && !banned {
-            self.sync_slot(
-                &env,
-                is_env_credential_healthy(&env),
-                Some(owner.clone()),
-                Some("manual_enable"),
-                Some(actor),
-            );
-            self.deps.catalog_sync.sync_discovered_models(&env);
-        }
-        sched.invalidate_catalog_cache();
-        sched.sync_config_now("gemini_enable").await;
+        self.deps.catalog_sync.sync_discovered_models(&env);
+        self.deps.scheduler.invalidate_catalog_cache();
+        self.deps.scheduler.sync_config_now("gemini_enable").await;
+        self.retest(id, None, None).await?;
+        self.deps
+            .prefs
+            .patch(
+                id,
+                &Map::from_iter([("schedulable".to_owned(), Value::Bool(true))]),
+            )
+            .map_err(prefs_error)?;
+        self.deps
+            .scheduler
+            .sync_config_now("gemini_schedulable")
+            .await;
+        self.sync_slot(
+            &env,
+            self.model_available(id),
+            Some(owner.clone()),
+            Some("manual_enable"),
+            Some(actor),
+        );
         let view = self.to_env_view(
             &env,
             ToEnvOpts {
@@ -1202,14 +1201,8 @@ impl GeminiPanel {
         {
             refreshed = self.deps.host.call("get", id_payload(id)).await?;
         }
-        reconcile_account_check(
-            &self.reconcile_ctx(),
-            id,
-            &refreshed,
-            owner.as_deref(),
-            true,
-        );
-        let refresh_ok = is_env_credential_healthy(&refreshed);
+        self.retest(id, None, None).await?;
+        let refresh_ok = self.model_available(id);
         self.deps.slot_sync.lifecycle_event(obj([
             ("fn", Value::from("onCredentialRefresh")),
             ("slotId", Value::from(gemini_slot_id(id))),
