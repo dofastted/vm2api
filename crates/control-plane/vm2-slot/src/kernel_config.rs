@@ -973,9 +973,10 @@ pub fn resolve_slot_claude(
                         cc.clone()
                     }
                 }
-                // Docker mounts cli-home at the slot user's home, which can differ from /home/kincli.
+                // Docker (bind) and KVM (9p) mount cli-home at the slot user's home, which can
+                // differ from /home/kincli.
                 None if matches!(dataplane, Some("wrap" | "cc"))
-                    && runtime_kind(vm) == RuntimeKind::Docker =>
+                    && matches!(runtime_kind(vm), RuntimeKind::Docker | RuntimeKind::Kvm) =>
                 {
                     let bin = if wrap { "cli-node" } else { "cc-node" };
                     format!("{}/.kin/{bin}", slot_home(vm, mode, env))
@@ -1128,17 +1129,7 @@ pub fn requested_crag_session_slots(
     routing: Option<&JsValue>,
     fallback: &JsValue,
 ) -> f64 {
-    let override_flag = match get(vm.get("policy"), "sessionSlotsOverride") {
-        None | Some(JsValue::Null) => vm.get("session_slots_override"),
-        some => some,
-    };
-    let follow_global = !matches!(
-        get(get(routing, "inference"), "session_slots"),
-        None | Some(JsValue::Null)
-    ) && is_false(override_flag);
-    let empty = JsValue::Object(JsObject::new());
-    let target = if follow_global { &empty } else { vm };
-    resolve_session_slots(target, routing.unwrap_or(fallback))
+    resolve_session_slots(vm, routing.unwrap_or(fallback))
 }
 
 // ---------------------------------------------------------------------------
@@ -1838,6 +1829,16 @@ fn prepare_run_dir(run_dir: &str, owner: FileOwner, privilege: Privilege) -> std
     crate::runfiles::ensure_run_dir(run_dir, owner, privilege)
 }
 
+/// Whether this host can serve the guest kernel over vhost-vsock. A local custom-erofs
+/// KVM slot written without `listen_vsock_port` is unreachable after its next restart.
+pub fn host_vhost_vsock_usable() -> bool {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(concat!("/dev", "/vhost-vsock"))
+        .is_ok()
+}
+
 /// `writeKernelConfig(projectRoot, vm, opts)` for a local slot.
 pub fn write_kernel_config(
     ctx: &KernelCtx<'_>,
@@ -2054,7 +2055,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn docker_uses_mounted_home_unless_host_supplies_bins() {
+    fn docker_and_kvm_use_mounted_home_unless_host_supplies_bins() {
         let env = SlotEnv::default();
         let mut ctx = KernelCtx {
             project_root: "",
@@ -2098,11 +2099,35 @@ mod tests {
         .unwrap();
         assert_eq!(resolve(&cc_vm, &ctx), "/home/demo_user/.kin/cc-node");
 
+        // KVM guests mount the same cli-home over 9p at `/home/$KIN_SLOT_USER`; a macOS persona's
+        // `/Users/...` never becomes a guest path.
+        let kvm = |dataplane: &str, fingerprint: &str| {
+            jsjson::parse(&format!(
+                r#"{{"runtime_type":"kvm","kernel":"ubuntu-24.04","target_computer_os":"macos","dataplane":"{dataplane}","fingerprint":{fingerprint}}}"#
+            ))
+            .unwrap()
+        };
+        let persona = r#"{"username":"demo_user","kvm_custom_user":true}"#;
+        let kvm_custom = kvm("wrap", persona);
+        assert_eq!(resolve(&kvm_custom, &ctx), "/home/demo_user/.kin/cli-node");
+        assert_eq!(
+            resolve(&kvm("cc", persona), &ctx),
+            "/home/demo_user/.kin/cc-node"
+        );
+        // Guests from before persona users keep `kincli` whatever the fingerprint names.
+        for fingerprint in ["{}", r#"{"username":"demo_user"}"#] {
+            assert_eq!(
+                resolve(&kvm("wrap", fingerprint), &ctx),
+                "/home/kincli/.kin/cli-node"
+            );
+        }
+
         ctx.host.bins = Some((
             "/opt/kin-live/cli-node".into(),
             "/opt/kin-live/cc-node".into(),
         ));
         assert_eq!(resolve(&custom_vm, &ctx), "/opt/kin-live/cli-node");
+        assert_eq!(resolve(&kvm_custom, &ctx), "/opt/kin-live/cli-node");
     }
 
     fn darwin_profile() -> JsObject {

@@ -1,10 +1,10 @@
-import type { ReactElement } from 'react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { BladeCallout } from './vm-rack-blade'
-import { VmRowDetail } from './vm-row-detail'
+import { allowedAction } from './vm-brief-model'
+import { SlotActionButton } from './vm-brief-parts'
+import { VmDrawerHead } from './vm-drawer'
 
 const harness = vi.hoisted(() => ({
   openDetail: vi.fn(),
@@ -116,54 +116,37 @@ afterEach(() => {
   harness.buttons.length = 0
 })
 
-type CalloutActionElement = ReactElement<{
-  children?: unknown
-  onClick?: (event: { currentTarget?: unknown }) => void
-}>
+const PERMS = { credential: true, power: true }
 
-function renderBladeCalloutAction(
-  vm: Vm,
-  state: 'dead' | 'vacant' | 'unprobed'
-) {
-  const client = new QueryClient({
-    defaultOptions: { queries: { retry: false } },
-  })
-  const captured: { actionEl: CalloutActionElement | null } = { actionEl: null }
-  function Probe() {
-    const callout = BladeCallout({ vm, state }) as ReactElement<{
-      action?: CalloutActionElement
-    }>
-    captured.actionEl = callout.props.action ?? null
-    return callout
-  }
-  const html = renderToStaticMarkup(
-    <QueryClientProvider client={client}>
-      <Probe />
-    </QueryClientProvider>
+/** 列表行里那颗主按钮；权限不够时 `allowedAction` 会退回调度开关。 */
+function clickRowAction(vm: Vm): string | undefined {
+  const action = allowedAction(vm, PERMS)
+  if (action.kind === 'switch') throw new Error('没有主按钮')
+  renderToStaticMarkup(
+    <SlotActionButton vm={vm} action={action} onOpen={vi.fn()} />
   )
-  return { html, actionEl: captured.actionEl }
+  const button = harness.buttons[harness.buttons.length - 1]
+  button?.onClick?.({ currentTarget: null })
+  return button?.label
 }
 
 describe('Gemini regular reauth direct entries on VM list views', () => {
-  it('routes BladeCallout 重新授权 directly to openReauth for reauth_required OAuth Gemini slots', () => {
-    const vm = makeGeminiVm({ auth_state: 'reauth_required' })
-    const { html, actionEl } = renderBladeCalloutAction(vm, 'dead')
-    expect(html).toContain('重新授权')
-    expect(actionEl?.props.children).toBe('重新授权')
-
-    actionEl?.props.onClick?.({ currentTarget: null })
+  it('routes the row action 重新授权 directly to openReauth for reauth_required OAuth Gemini slots', () => {
+    const vm = makeGeminiVm({
+      auth_state: 'reauth_required',
+      account_health: { status: 'reauth_required' },
+    })
+    expect(clickRowAction(vm)).toBe('重新授权')
     expect(harness.openReauth).toHaveBeenCalledWith(vm, null)
     expect(harness.openDetail).not.toHaveBeenCalled()
   })
 
-  it('routes BladeCallout 去授权 to openReauth for vacant OAuth Gemini slots and openDetail for API Key slots', () => {
+  it('routes 去授权 to openReauth for vacant OAuth Gemini slots and openDetail for API Key slots', () => {
     const oauthVm = makeGeminiVm({
       auth_state: 'unverified',
       auth_method: 'oauth',
     })
-    const oauthRes = renderBladeCalloutAction(oauthVm, 'vacant')
-    expect(oauthRes.html).toContain('去授权')
-    oauthRes.actionEl?.props.onClick?.({ currentTarget: null })
+    expect(clickRowAction(oauthVm)).toBe('去授权')
     expect(harness.openReauth).toHaveBeenCalledWith(oauthVm, null)
     expect(harness.openDetail).not.toHaveBeenCalled()
 
@@ -172,25 +155,28 @@ describe('Gemini regular reauth direct entries on VM list views', () => {
       auth_state: 'unverified',
       auth_method: 'api_key',
     })
-    const keyRes = renderBladeCalloutAction(apiKeyVm, 'vacant')
-    expect(keyRes.html).toContain('配置密钥')
-    keyRes.actionEl?.props.onClick?.({ currentTarget: null })
+    expect(clickRowAction(apiKeyVm)).toBe('配置密钥')
     expect(harness.openDetail).toHaveBeenCalledWith(apiKeyVm)
     expect(harness.openReauth).not.toHaveBeenCalled()
   })
 
-  it('shows a direct 重新授权 button in VmRowDetail quick summary for reauth_required Gemini slots', () => {
-    const client = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
+  it('没有凭证权限的人看不到重新授权，退回调度开关', () => {
+    expect(
+      allowedAction(makeGeminiVm(), { credential: false, power: true })
+    ).toEqual({ kind: 'switch' })
+  })
+
+  it('shows a direct 重新授权 button at the top of the drawer for reauth_required Gemini slots', () => {
+    const vm = makeGeminiVm({
+      auth_state: 'reauth_required',
+      account_health: { status: 'reauth_required' },
     })
-    const vm = makeGeminiVm({ auth_state: 'reauth_required' })
     const html = renderToStaticMarkup(
-      <QueryClientProvider client={client}>
-        <VmRowDetail
-          id='row-detail-gemini-reauth'
+      <QueryClientProvider client={new QueryClient()}>
+        <VmDrawerHead
           vm={vm}
           now={Date.parse('2026-12-20T12:00:00Z')}
-          onOpenDetail={() => harness.openDetail(vm)}
+          onOpen={vi.fn()}
         />
       </QueryClientProvider>
     )

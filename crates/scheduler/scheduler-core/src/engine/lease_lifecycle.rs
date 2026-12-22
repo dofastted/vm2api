@@ -48,8 +48,18 @@ impl SchedulerEngine {
         event_kind: SchedulerEventKind,
     ) -> AcquireResponse {
         let now = self.now_ms();
+        // A return to a previously used pool is still an account switch. Its local
+        // binding can predate the last turn and would reuse an old outbound epoch.
+        let cross_pool_account = !req.api_key_scope.resource_routes.is_empty()
+            && slot.node_type != NodeType::ApiEndpoint
+            && !explain.is_downgraded;
         let prior_info = self
-            .resolve_prior_session_stick(&slot.session_key, &req.origin_pool_id, now)
+            .resolve_prior_session_stick(
+                &slot.session_key,
+                &req.origin_pool_id,
+                now,
+                cross_pool_account,
+            )
             .or_else(|| {
                 let lid = req
                     .legacy_session_id
@@ -65,7 +75,12 @@ impl SchedulerEngine {
                 if legacy_key == slot.session_key {
                     return None;
                 }
-                self.resolve_prior_session_stick(&legacy_key, &req.origin_pool_id, now)
+                self.resolve_prior_session_stick(
+                    &legacy_key,
+                    &req.origin_pool_id,
+                    now,
+                    cross_pool_account,
+                )
             });
         let prior_node_key = prior_info.as_ref().map(|(nk, _)| nk.clone());
         let prior_generation = prior_info.as_ref().map(|(_, g)| *g).unwrap_or(0);
@@ -205,6 +220,12 @@ impl SchedulerEngine {
             lease_id: lease_id.clone(),
             lease_ttl_ms: self.opts.lease_ttl_ms,
             selected_node: SelectedNodeInfo {
+                gemini_binding: snap
+                    .raw
+                    .gemini_turn_bindings
+                    .get(&slot.node_key)
+                    .cloned()
+                    .map(Box::new),
                 codex_grant: snap.codex_grant(&slot.node_key).unwrap_or_default(),
                 node_key: slot.node_key.clone(),
                 node_type: slot.node_type,
@@ -810,20 +831,11 @@ impl SchedulerEngine {
                     .mode_for_node_type(lease.node_type);
                 let _guard = self.health_tracker.lock_codex(&lease.node_key);
                 if mode != CredentialHealthMode::Off
+                    && lease.node_type != NodeType::GeminiEnv
                     && self
                         .health_tracker
                         .accepts(&lease.node_key, &lease.codex_grant)
                 {
-                    // Never hold the node mutex while updating the health tracker.
-                    let lock_generation = if mode == CredentialHealthMode::Enforce
-                        && lease.node_type == NodeType::GeminiEnv
-                    {
-                        self.nodes
-                            .get(&lease.node_key)
-                            .map(|rt| rt.inner.lock().credential_lock_generation)
-                    } else {
-                        None
-                    };
                     let out = self.health_tracker.observe_inference_success(
                         lease.node_type,
                         &lease.node_key,
@@ -836,12 +848,6 @@ impl SchedulerEngine {
                     {
                         if let Some(rt) = self.nodes.get(&lease.node_key) {
                             let mut st = rt.inner.lock();
-                            if let Some(generation) = lock_generation
-                                && out.accepted > 0
-                            {
-                                st.recover_gemini_inference_lock(generation);
-                                st.sync_fast(&rt.fast);
-                            }
                             if st.node_cooldown_reason.as_deref() == Some("ban_suspected") {
                                 st.node_cooldown_until_ms = 0;
                                 st.node_cooldown_reason = None;

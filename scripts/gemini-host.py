@@ -34,11 +34,10 @@ import threading
 import time
 import zlib
 from datetime import datetime, timezone
-from urllib.parse import parse_qs, urlsplit, urlunsplit
+from urllib.parse import urlsplit, urlunsplit
 
-_SCRIPT_DIR = Path(__file__).resolve().parent
-if str(_SCRIPT_DIR) not in sys.path:
-    sys.path.insert(0, str(_SCRIPT_DIR))
+if (script_dir := str(Path(__file__).resolve().parent)) not in sys.path:
+    sys.path.insert(0, script_dir)
 
 from gemini_agy_patch import (
     AGY_DEFAULT_VERSION,
@@ -46,6 +45,19 @@ from gemini_agy_patch import (
     classify_agy,
     file_sha256 as agy_file_sha256,
     inspect_agy_patch,
+)
+from gemini_host_account import (
+    TOKEN_NAME,
+    TOKEN_NAME_UNIFIED,
+    TOKEN_NAMES,
+    TOKEN_SESSION,
+    _email_from_id_token,
+    _merge_refreshed_token_doc,
+    _nested_token_doc,
+    _token_expiry_ms,
+    project_id_of,
+    read_profile_token,
+    token_directory,
 )
 from gemini_host_apparmor import (
     GEMINI_BWRAP_ENTRY,
@@ -118,9 +130,11 @@ MAX_ENVIRONMENTS = 256
 MAX_CONCURRENCY = 64
 MAX_LIVE_ACP_SESSIONS = 256
 MAX_QUEUE = 64
-DEFAULT_ENV_CONCURRENCY = 10
-DEFAULT_MAX_SESSIONS = 10
-ELIGIBILITY_PROBE_INTERVAL = 180.0
+CAPACITY_DEFAULTS = json.loads(
+    (Path(__file__).resolve().parents[1] / "config/capacity-defaults.json").read_bytes()
+)
+DEFAULT_ENV_CONCURRENCY = CAPACITY_DEFAULTS["gemini_starter"]["max_concurrency"]
+DEFAULT_MAX_SESSIONS = CAPACITY_DEFAULTS["gemini_starter"]["max_sessions"]
 MAX_ACCOUNTS_PER_DAEMON = 256
 DEFAULT_ACCOUNTS_PER_DAEMON = 50
 SHARD_HEALTH_FAIL_THRESHOLD = 3
@@ -136,14 +150,6 @@ TERMINAL_TTL = 300
 TERMINAL_READ = 16384
 TERMINAL_INPUT = 1024
 ATTEMPT = re.compile(r"[a-f0-9]{32}\Z")
-TOKEN_NAME = "antigravity-oauth-token"
-# AGY >= 1.5.2x writes unified consumer OAuth to `antigravity-oauth-token-unified`
-# while older builds (and our own imports) use the legacy name. Terminal login must
-# discover either, so a panel image never goes blind against a host that writes the
-# other name. Legacy stays first: hosts that still only read TOKEN_NAME keep working.
-TOKEN_NAME_UNIFIED = f"{TOKEN_NAME}-unified"
-TOKEN_NAMES = (TOKEN_NAME, TOKEN_NAME_UNIFIED)
-ACCESS_TOKEN = re.compile(r"[A-Za-z0-9._~+/-]{1,4096}={0,2}\Z")
 CLI_SETTINGS = {
     "toolPermission": "strict",
     "useG1Credits": False,
@@ -529,7 +535,6 @@ DEFAULT_RUNTIME_POLICY = {
     "mcp_tool_timeout_ms": 1800000,
     "circuit_failure_threshold": 0,
     "circuit_open_ms": 30000,
-    "eligibility_probe_interval_secs": int(ELIGIBILITY_PROBE_INTERVAL),
     "sticky_enabled": True,
     "sticky_ttl_secs": 1800,
     "require_shm": True,
@@ -610,6 +615,8 @@ def normalize_runtime_policy(raw=None, base=None):
         )
     if not isinstance(raw, dict):
         return merged
+    if "capacity_defaults" in raw:
+        merged["capacity_defaults"] = raw["capacity_defaults"]
     pool = raw.get("pool") if isinstance(raw.get("pool"), dict) else raw
     sticky = raw.get("sticky") if isinstance(raw.get("sticky"), dict) else raw
     shm = raw.get("shm") if isinstance(raw.get("shm"), dict) else raw
@@ -670,15 +677,6 @@ def normalize_runtime_policy(raw=None, base=None):
             and _valid_account_rules_text(raw_rules_text)
         ):
             merged["rules_text"] = raw_rules_text
-    raw_probe_interval = pool.get(
-        "eligibility_probe_interval_secs", raw.get("eligibility_probe_interval_secs")
-    )
-    if raw_probe_interval == 0 and type(raw_probe_interval) is int:
-        merged["eligibility_probe_interval_secs"] = 0
-    elif raw_probe_interval is not None:
-        merged["eligibility_probe_interval_secs"] = _clamp_policy_int(
-            raw_probe_interval, 30, 3600, merged["eligibility_probe_interval_secs"]
-        )
     merged["min_warm_slots"] = min(
         merged["max_concurrency_per_account"],
         _clamp_policy_int(
@@ -1524,7 +1522,9 @@ def _open_or_create_dir_fd(target_dir, *, mode=0o755, uid=None, gid=None, anchor
         raise
 
 
-def _atomic_write_bytes_in_dir_fd(dir_fd, name, data, *, mode=0o644, uid=None, gid=None):
+def _atomic_write_bytes_in_dir_fd(
+    dir_fd, name, data, *, mode=0o644, uid=None, gid=None, require_existing=False, expected_token=None
+):
     """Atomically write data to name inside a verified dir_fd without following symlinks.
 
     When the target already exists as a regular file with byte-identical content, preserve its
@@ -1535,6 +1535,8 @@ def _atomic_write_bytes_in_dir_fd(dir_fd, name, data, *, mode=0o644, uid=None, g
     try:
         existing = os.lstat(name, dir_fd=dir_fd)
     except FileNotFoundError:
+        if require_existing:
+            raise
         existing = None
     if existing is not None:
         if stat.S_ISLNK(existing.st_mode):
@@ -1603,12 +1605,19 @@ def _atomic_write_bytes_in_dir_fd(dir_fd, name, data, *, mode=0o644, uid=None, g
         try:
             existing_after = os.lstat(name, dir_fd=dir_fd)
         except FileNotFoundError:
+            if require_existing:
+                raise
             existing_after = None
+        if require_existing and not os.path.samestat(existing, existing_after):
+            raise OSError(errno.ESTALE, "credential changed during write-back")
         if existing_after is not None:
             if stat.S_ISLNK(existing_after.st_mode):
                 raise OSError(errno.ELOOP, f"Refusing symlink file target: {name}")
             if not stat.S_ISREG(existing_after.st_mode):
                 raise OSError(errno.EPERM, f"Refusing non-regular file target: {name}")
+        if expected_token is not None and read_profile_token(dir_fd, uid)[1:] != expected_token:
+            # Native writers do not take the refresh lock and may update the marker in place.
+            raise OSError(errno.ESTALE, "credential changed during write-back")
         # renameat() replaces the directory entry atomically and never follows a dst symlink.
         os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         replaced = True
@@ -2282,14 +2291,6 @@ def strip_unsupported_kernel_policy(kernel_cfg, version, *, capabilities=None):
                     account, capabilities=caps, allow_upsert_flags=False
                 )
     return kernel_cfg
-BLOCKING_ACCOUNT_ELIGIBILITIES = frozenset(
-    {
-        "verification_required",
-        "ineligible",
-    }
-)
-
-
 ADVISORY_SESSION_DIAGNOSTICS = frozenset({"gemini_client_unsupported"})
 
 
@@ -2330,7 +2331,7 @@ _SAFE_ERROR_REASON_RE = re.compile(r"[A-Z][A-Z0-9_]{1,63}\Z")
 _SAFE_ERROR_SECRET_RE = re.compile(
     r"Bearer\s+\S+|(?:ya29\.|1//|4/0|AIza|eyJ[\w-]+\.)[^\s\"'<>]*|postgres(?:ql)?://[^\s\"'<>]+"
     r"|[a-z][a-z0-9+.-]*://[^\s/\"'<>]*@[^\s\"'<>]*"
-    r'''|(?:code|access[_-]?token|refresh[_-]?token|id[_-]?token|client_secret|password)[\\"']*\s*[:=]\s*.*''',
+    r'''|(?:code|access[_-]?token|refresh[_-]?token|id[_-]?token|client_secret|password|cookie)[\\"']*\s*[:=]\s*.*''',
     re.IGNORECASE,
 )
 _SAFE_URL_SECRET_RE = re.compile(
@@ -2638,8 +2639,6 @@ INFERENCE_ERROR_CODES = frozenset(
 ONBOARDING_STEPS = ("token_exchange", "init", "probe_models", "smoke_chat")
 ONBOARDING_RUNNABLE_STEPS = frozenset(ONBOARDING_STEPS[1:])
 ONBOARDING_STATUSES = frozenset({"pending", "running", "completed", "failed"})
-ONBOARDING_SMOKE_PROMPT = "Reply with OK"
-ONBOARDING_SMOKE_TIMEOUT = 75.0
 ONBOARDING_ERROR_CODES = frozenset(
     {
         *INFERENCE_ERROR_CODES,
@@ -2660,48 +2659,47 @@ ONBOARDING_ERROR_CODES = frozenset(
 )
 # Non-secret summaries kept per step.
 ONBOARDING_SUMMARY_KEYS = {
-    "init": ("email", "plan", "plan_id", "project_id", "seat_bound"),
+    "init": ("email", "plan", "plan_id", "project_id", "seat_bound", "seat_reused", "checks"),
     "probe_models": ("models_count", "models_sample"),
-    "smoke_chat": ("model", "reply_preview", "usage", "latency_ms"),
+    "smoke_chat": ("model", "reply_preview", "usage", "latency_ms", "upstream_status", "upstream_status_source"),
 }
-# Non-text models a smoke turn must not pick.
-_ONBOARDING_NON_TEXT_RE = re.compile(r"(?:image|imagen|tts|embedding|embed|banana|veo|audio|live)")
-# Preference for a light, stable Gemini text model (first match wins).
-_ONBOARDING_MODEL_PREFERENCE = (
-    re.compile(r"gemini-[0-9.]+-flash(?:-preview)?\Z"),
-    re.compile(r"gemini-[0-9.]+-flash-lite(?:-preview)?\Z"),
-    re.compile(r"gemini-.*flash"),
-    re.compile(r"gemini-"),
-)
-
-
-def onboarding_gated(env):
-    """An environment whose onboarding has not passed (no object = legacy = not gated)."""
-    ob = env.get("onboarding") if isinstance(env, dict) else None
-    return isinstance(ob, dict) and ob.get("status") != "completed"
-
-
-def pick_onboarding_chat_model(models, requested=None):
-    """The default text model of a smoke turn: a requested one if it is a listed text model,
-    else the first listed model matching the preference order (stable for a given list)."""
-    candidates = [
-        m
-        for m in models
-        if isinstance(m, str) and MODEL.fullmatch(m) and not _ONBOARDING_NON_TEXT_RE.search(m)
-    ]
-    if isinstance(requested, str) and requested in candidates:
-        return requested
-    for pattern in _ONBOARDING_MODEL_PREFERENCE:
-        matched = sorted(m for m in candidates if pattern.search(m))
-        if matched:
-            return matched[0]
-    return sorted(candidates)[0] if candidates else None
+def _init_checks(value):
+    if not isinstance(value, list):
+        return []
+    checks = []
+    for raw in value[:32]:
+        if not isinstance(raw, dict) or raw.get("step") not in (
+            "loadCodeAssist", "onboardUser", "poll", "reloadCodeAssist"
+        ):
+            continue
+        check = {"step": raw["step"]}
+        for key in ("http_status", "rpc_code"):
+            if type(raw.get(key)) is int:
+                check[key] = raw[key]
+        for key in ("has_project", "has_tier"):
+            if isinstance(raw.get(key), bool):
+                check[key] = raw[key]
+        ts = raw.get("checked_at")
+        if isinstance(ts, str) and re.fullmatch(r"[0-9T:.+Z-]{1,40}", ts):
+            check["checked_at"] = ts
+        reasons = raw.get("reasons")
+        if isinstance(reasons, list):
+            check["reasons"] = [r for v in reasons[:16] if (r := _normalize_error_reason(v))]
+        checks.append(check)
+    return checks
 
 
 def _onboarding_summary_value(key, value):
+    if key == "upstream_status":
+        return value if type(value) is int and 400 <= value <= 599 else None
+    if key == "upstream_status_source":
+        sources = ("upstream_status", "error_code", "status", "grpc_status", "error_type", "message", "worker_http")
+        return value if value in sources else None
     if key in ("models_count", "latency_ms"):
         return value if type(value) is int and value >= 0 else None
-    if key == "seat_bound":
+    if key == "checks":
+        return _init_checks(value)
+    if key in ("seat_bound", "seat_reused"):
         return value if isinstance(value, bool) else None
     if key == "models_sample":
         if not isinstance(value, list):
@@ -2722,64 +2720,9 @@ def _onboarding_summary_value(key, value):
     if key in ("email", "principal_email"):
         return value if isinstance(value, str) and len(value) <= 254 and re.fullmatch(r"[\w.+-]+@[\w.-]+", value) and not _SAFE_ERROR_SECRET_RE.search(value) else None
     if key == "project_id":
+        value = project_id_of(value)
         return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", value) and not _SAFE_ERROR_SECRET_RE.search(value) else None
     return _sanitize_host_error_detail(value, limit=120) if isinstance(value, str) else None
-
-
-# Eligibility / account outcomes that fail the init step (and keep the credential).
-_ONBOARDING_ELIGIBILITY_CODES = {
-    "verification_required": "gemini_account_verification_required",
-    "location_unsupported": "gemini_location_unsupported",
-    "ineligible": "gemini_account_ineligible",
-    "client_unsupported": "gemini_client_unsupported",
-}
-
-
-def _onboarding_account_failure(account):
-    """The init-step failure of an account read (None = usable)."""
-    state = account.get("state")
-    eligibility = account.get("eligibility")
-    reason = _normalize_error_reason(account.get("upstream_reason"))
-    url = account.get("validation_url") or account.get("appeal_url")
-    if state == "reauth_required":
-        return {
-            "ok": False,
-            "error_code": "gemini_oauth_required",
-            "error_message": account.get("error_message"),
-            "upstream_reason": reason,
-        }
-    if eligibility in _ONBOARDING_ELIGIBILITY_CODES:
-        code = _ONBOARDING_ELIGIBILITY_CODES[eligibility]
-        if eligibility == "ineligible" and reason in ("ACCOUNT_SUSPENDED",):
-            code = "gemini_account_suspended"
-        if not reason:
-            if eligibility == "verification_required":
-                reason = "VALIDATION_REQUIRED"
-            elif eligibility == "location_unsupported":
-                reason = "UNSUPPORTED_REGION"
-            elif eligibility == "ineligible" and account.get("tos_accepted") is False:
-                reason = "TOS_VIOLATION"
-        return {
-            "ok": False,
-            "error_code": code,
-            "error_message": account.get("error_message"),
-            "upstream_reason": reason,
-            "validation_url": url,
-            "appeal_url": account.get("appeal_url"),
-        }
-    if state not in ("ok", "partial") or (
-        state == "partial" and not account.get("project_id") and account.get("error_code")
-    ):
-        code = account.get("error_code")
-        return {
-            "ok": False,
-            "error_code": code
-            if isinstance(code, str) and code in ONBOARDING_ERROR_CODES
-            else "gemini_account_read_failed",
-            "error_message": account.get("error_message"),
-            "upstream_reason": reason,
-        }
-    return None
 
 
 _TRUSTED_MODULES = {}
@@ -3093,13 +3036,35 @@ def now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def env_concurrency(env, default=DEFAULT_ENV_CONCURRENCY):
-    value = env.get("max_concurrency") if isinstance(env, dict) else None
-    if type(value) is int and 1 <= value <= MAX_CONCURRENCY:
+def capacity_tier(env):
+    account = env.get("account") or {}
+    plan_id = str(account.get("plan_id") or env.get("plan_id") or "").strip().lower().replace("_", "-")
+    plan = str(account.get("plan") or env.get("plan") or "").lower()
+    if plan_id in ("g1-ultra-tier", "ultra-200"):
+        return "gemini_ultra_200"
+    if plan_id in ("g1-ultra-lite-tier", "ultra-100"):
+        return "gemini_ultra_100"
+    if plan_id in ("g1-pro-tier", "pro"):
+        return "gemini_pro"
+    if "ultra" in plan:
+        return "gemini_ultra_200" if "200" in plan or "20x" in plan else "gemini_ultra_100"
+    if "pro" in re.split(r"[-_ ]", plan):
+        return "gemini_pro"
+    return "gemini_starter"
+
+
+def env_capacity(env, policy, field):
+    # Older host records materialized concurrency without recording its origin.
+    # Keep these values until the operator explicitly opts back into inheritance.
+    marker = "concurrency_override" if field == "max_concurrency" else "max_sessions_override"
+    value = env.get(field)
+    if env.get(marker, value is not None) and type(value) is int and value > 0:
         return value
-    if type(default) is int and 1 <= default <= MAX_CONCURRENCY:
-        return default
-    return DEFAULT_ENV_CONCURRENCY
+    return policy.get("capacity_defaults", CAPACITY_DEFAULTS)[capacity_tier(env)][field]
+
+
+def env_concurrency(env, policy=None):
+    return env_capacity(env, policy or {}, "max_concurrency")
 
 
 def env_hostname(env):
@@ -3386,8 +3351,6 @@ TOKEN_REFRESH_BACKOFF_MAX = 600.0
 TOKEN_REFRESH_429_BACKOFF_MIN = 120.0
 TOKEN_REFRESH_429_BACKOFF_MAX = 900.0
 PERIODIC_CHECK_TRANSIENT_ERROR_THRESHOLD = 2
-REAUTH_CONFIRM_THRESHOLD = 2
-REAUTH_CONFIRM_DELAY_SECS = 0.5
 TRANSIENT_ACCOUNT_CHECK_ERROR_CODES = frozenset(
     {
         "gemini_inference_timeout",
@@ -3479,6 +3442,21 @@ def agy_build(agy_path):
     return version, cl
 
 
+def _interrupted_init(output):
+    # The final line may have been cut off. Recover only evidence, never a success state.
+    for line in reversed((output or b"").splitlines()):
+        try:
+            snapshot = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(snapshot, dict) and isinstance(snapshot.get("checks"), list):
+            return {
+                "email": _onboarding_summary_value("email", snapshot.get("email")),
+                "checks": _init_checks(snapshot["checks"]),
+            }
+    return {}
+
+
 def read_account(
     uid,
     proxy_url,
@@ -3489,8 +3467,6 @@ def read_account(
     *,
     timeout=17,
     agy_path=None,
-    skew_seconds=None,
-    force=False,
     platform=None,
     model=None,
     project_id=None,
@@ -3505,20 +3481,17 @@ def read_account(
         if stage == "init":
             # Only the onboarding init step activates a new login the way AGY does.
             payload["stage"] = stage
+            payload["init_progress"] = True
     if isinstance(platform, str) and platform.strip():
         payload["platform"] = platform.strip().lower()
     if isinstance(model, str) and model.strip():
         payload["model"] = model.strip()
     if isinstance(project_id, str) and project_id.strip():
         payload["project_id"] = project_id.strip()
-    if method in ("oauth_refresh_import", "oauth", "oauth-models", "oauth-token-refresh", "oauth-validation-url"):
+    if method in ("oauth_refresh_import", "oauth-models"):
         oauth_clients = _resolve_host_oauth_clients(agy_path=agy_path)
         if oauth_clients:
             payload["oauth_clients"] = oauth_clients
-    if method == "oauth-token-refresh":
-        if skew_seconds is not None:
-            payload["skew_seconds"] = skew_seconds
-        payload["force"] = bool(force)
     try:
         result = subprocess.run(
             account_command(uid, method, profile),
@@ -3528,17 +3501,20 @@ def read_account(
             capture_output=True,
             env=SYSTEM_ENV,
         )
-        return json.loads(result.stdout)
-    except subprocess.TimeoutExpired:
+        output = result.stdout.rstrip().rpartition(b"\n")[2] if payload.get("init_progress") else result.stdout
+        return json.loads(output)
+    except subprocess.TimeoutExpired as exc:
         return {
+            **(_interrupted_init(exc.stdout) if payload.get("init_progress") else {}),
             "state": "error",
             "checked_at": now(),
             "error_code": "gemini_inference_timeout",
             "error_message": f"账号状态检查超时 ({timeout}s)，代理或 Google 上游响应缓慢",
             "http_status": 504,
         }
-    except (OSError, subprocess.SubprocessError, ValueError):
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
         return {
+            **(_interrupted_init(getattr(exc, "stdout", None)) if payload.get("init_progress") else {}),
             "state": "error",
             "checked_at": now(),
             "error_code": "gemini_host_unavailable",
@@ -3769,37 +3745,50 @@ def _host_resolv_conf():
     return fallback
 
 
-def _read_token_doc_in_dir_fd(dir_fd, name, uid):
-    """Read one token file by name under an already-validated directory fd."""
-    token_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
-    with os.fdopen(token_fd, "rb") as stream:
-        info = os.fstat(stream.fileno())
-        if (
-            not stat.S_ISREG(info.st_mode)
-            or info.st_uid != uid
-            or info.st_mode & 0o077
-            or info.st_nlink != 1
-            or not 0 < info.st_size <= 16384
-        ):
-            return None
-        raw = stream.read(16385)
-    value = json.loads(raw) if len(raw) <= 16384 else None
-    credential = value.get("token") if isinstance(value, dict) else None
-    if not isinstance(credential, dict):
-        return None
-    access = credential.get("access_token")
-    if not isinstance(access, str) or not ACCESS_TOKEN.fullmatch(access):
-        return None
-    secrets = tuple(
-        item
-        for item in (
-            access,
-            credential.get("refresh_token"),
-            credential.get("id_token"),
-        )
-        if isinstance(item, str) and 1 <= len(item) <= 16384 and item.isascii()
-    )
-    return secrets, raw
+class _ProfileToken(bytes):
+    """Carry the selected layout through existing (secrets, raw_bytes) callers."""
+
+    def __new__(cls, raw, name, marker):
+        token = super().__new__(cls, raw)
+        token.name = name
+        token.marker = marker
+        return token
+
+
+def _token_layout(raw):
+    return getattr(raw, "name", TOKEN_NAME), getattr(raw, "marker", None)
+
+
+def _profile_emails(doc):
+    credential = doc.get("token", doc)
+    values = [source.get(key) for source in (doc, credential) for key in ("principal_email", "email", "id_token_email")]
+    values.append(_email_from_id_token(credential.get("id_token")))
+    return {value.strip().casefold() for value in values if isinstance(value, str) and value.strip()}
+
+
+def _runtime_token_layout(raw):
+    # AGY and CRAGGemini select solely by marker presence, including for old
+    # profiles whose only readable file has the unified name but no marker.
+    if getattr(raw, "marker", None) is not None:
+        return TOKEN_NAME_UNIFIED, b""
+    return TOKEN_NAME, None
+
+
+def _write_runtime_token(cli_fd, raw, uid):
+    """Only for isolated runtime copies, which may be reused across logins."""
+    name, marker = _runtime_token_layout(raw)
+    _atomic_write_bytes_in_dir_fd(cli_fd, name, raw, mode=0o600, uid=uid)
+    stale = []
+    if marker is None:
+        stale.append(TOKEN_SESSION)
+    else:
+        _atomic_write_bytes_in_dir_fd(cli_fd, TOKEN_SESSION, marker, mode=0o600, uid=uid)
+    stale.append(TOKEN_NAME if name == TOKEN_NAME_UNIFIED else TOKEN_NAME_UNIFIED)
+    for leaf in stale:
+        try:
+            os.unlink(leaf, dir_fd=cli_fd)
+        except FileNotFoundError:
+            pass
 
 
 def profile_token_name(profile, uid, *, names=TOKEN_NAMES, default=TOKEN_NAME):
@@ -3808,49 +3797,34 @@ def profile_token_name(profile, uid, *, names=TOKEN_NAMES, default=TOKEN_NAME):
     Writing refreshed bytes back under the name we read avoids leaving a second,
     stale token file that AGY might pick instead (#4392).
     """
-    for name in names:
-        if profile_secrets(profile, uid, names=(name,)) is not None:
-            return name
-    return default
+    try:
+        with token_directory(profile, host_uid=uid) as fd:
+            _, name, _, _ = read_profile_token(fd, uid, names=names)
+            return name or default
+    except (OSError, ValueError):
+        return None
 
 
 def profile_secrets(profile, uid, *, include_raw=False, names=TOKEN_NAMES):
-    """Open only beneath a root-owned profile, without traversing symlinks.
-
-    Accepts either the legacy token file or AGY's unified consumer file (#4392);
-    the first readable, well-formed name in `names` wins.
-    """
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    fd = None
+    """Read credentials and session marker from the same validated profile directory."""
     try:
-        fd = os.open(profile, flags)
-        info = os.fstat(fd)
-        if info.st_uid != 0 or info.st_mode & 0o022:
-            return None
-        for part in ("home", ".gemini", "antigravity-cli"):
-            child = os.open(part, flags, dir_fd=fd)
-            os.close(fd)
-            fd = child
-            info = os.fstat(fd)
-            if info.st_uid != uid or info.st_mode & 0o077:
-                return None
-        found = None
-        for name in names:
-            try:
-                found = _read_token_doc_in_dir_fd(fd, name, uid)
-            except FileNotFoundError:
-                continue
-            if found is not None:
-                break
-        if found is None:
-            return None
-        secrets, raw = found
-        return (secrets, raw) if include_raw else secrets
-    except (OSError, ValueError, RecursionError):
+        with token_directory(profile, host_uid=uid) as fd:
+            data, name, raw, marker = read_profile_token(fd, uid, names=names)
+    except (OSError, ValueError):
         return None
-    finally:
-        if fd is not None:
-            os.close(fd)
+    if data is None:
+        return None
+    credential = data["token"]
+    secrets = tuple(
+        item
+        for item in (
+            credential["access_token"],
+            credential.get("refresh_token"),
+            credential.get("id_token"),
+        )
+        if isinstance(item, str) and 1 <= len(item) <= 16384 and item.isascii()
+    )
+    return (secrets, _ProfileToken(raw, name, marker)) if include_raw else secrets
 
 
 EGRESS_EXEC = """\
@@ -4871,15 +4845,11 @@ class Headless(Agy):
             _write_agy_installation_ids(
                 home, self.uid, install_id, anchor_dir=home_anchor
             )
-        token = settings / TOKEN_NAME
-        _atomic_write_bytes(
-            token,
-            bytes(self.token_bytes),
-            mode=0o600,
-            uid=self.uid,
-            anchor_dir=file_anchor,
-            dir_mode=0o700,
-        )
+        cli_fd = _open_or_create_dir_fd(settings, mode=0o700, uid=self.uid, anchor_dir=file_anchor)
+        try:
+            _write_runtime_token(cli_fd, self.token_bytes, self.uid)
+        finally:
+            os.close(cli_fd)
         self.token_bytes = None
 
     def launch_cli(self, argv, size):
@@ -5633,7 +5603,7 @@ class NativeAgy(Agy):
     def __init__(self, host, environment, proxy_url, auth, model, prompt, *, egress_options=None):
         self.credentials, _ = auth
         self.model, self.prompt = model, prompt
-        self.max_concurrency = env_concurrency(environment)
+        self.max_concurrency = env_concurrency(environment, host.runtime_policy)
         # Unify ALL resident NativeSessions (max_concurrency >= 1) onto managed CRAGGemini pool mode:
         # eliminates openvt VT exhaustion, decouples craggemini from single agy crashes, and enables
         # resident min_warm_slots + live /model switching.
@@ -6388,9 +6358,7 @@ class CragDaemonShard:
                         os.close(cache_fd)
             token_bytes = auth[1] if isinstance(auth, tuple) and len(auth) > 1 else None
             if isinstance(token_bytes, (bytes, bytearray)) and token_bytes:
-                _atomic_write_bytes_in_dir_fd(
-                    cli_fd, TOKEN_NAME, bytes(token_bytes), mode=0o600, uid=self.uid
-                )
+                _write_runtime_token(cli_fd, token_bytes, self.uid)
         finally:
             for fd in (cli_fd, gemini_fd, home_fd, work_fd, acc_fd, accounts_fd):
                 if fd is not None:
@@ -6506,9 +6474,7 @@ class CragDaemonShard:
                 cli_fd = _open_or_create_child_dir_fd(
                     gemini_fd, "antigravity-cli", mode=0o700, uid=self.uid
                 )
-                _atomic_write_bytes_in_dir_fd(
-                    cli_fd, TOKEN_NAME, bytes(token_bytes), mode=0o600, uid=self.uid
-                )
+                _write_runtime_token(cli_fd, token_bytes, self.uid)
                 return True
             finally:
                 for fd in (cli_fd, gemini_fd, home_fd, acc_fd, accounts_fd):
@@ -6518,7 +6484,7 @@ class CragDaemonShard:
     def _account_binding_payload(self, env, proxy_url, model, *, capabilities=None):
         env_id = env["id"]
         pol = getattr(self, "policy", None) or DEFAULT_RUNTIME_POLICY
-        conc = max(env_concurrency(env), 1)
+        conc = max(env_concurrency(env, self.policy), 1)
         min_warm = min(conc, pol["min_warm_slots"])
         caps = (
             normalize_capabilities_set(capabilities)
@@ -6616,7 +6582,7 @@ class CragDaemonShard:
                 "proxy_hash": hashlib.sha256(proxy_url.encode()).digest(),
                 "egress_key": egress_key,
                 "egress_options": egress_opts,
-                "max_concurrency": env_concurrency(env),
+                "max_concurrency": env_concurrency(env, self.policy),
                 "model": effective_model,
                 "identity_sig": env_identity_signature(env),
             }
@@ -6979,7 +6945,7 @@ class CragDaemonShard:
             proxy_hash = hashlib.sha256(proxy_url.encode()).digest()
             egress_opts = normalize_egress_options(egress_options)
             egress_key = egress_fingerprint(proxy_url, egress_opts)
-            desired_conc = env_concurrency(env)
+            desired_conc = env_concurrency(env, self.policy)
             effective_model = model or self.host._initial_session_model(env)
             self._stage_account_files(env, auth)
             existing = self.members.get(env_id)
@@ -7512,8 +7478,8 @@ class Terminal(Agy):
                 info = os.fstat(stream.fileno())
                 if not stat.S_ISREG(info.st_mode) or info.st_uid != self.uid:
                     return False
-                return bool(stream.read(256).strip())
-        except OSError:
+                return info.st_size <= 256 and project_id_of(stream.read(256).decode("utf-8")) is not None
+        except (OSError, UnicodeDecodeError):
             return False
 
     def login_ready(self):
@@ -7978,7 +7944,8 @@ class Host:
             current = self.environments.get(identifier)
             if current is not None:
                 env = current
-                profile_name = env.get("profile") or profile_name
+                if env.get("profile") != profile_name or env.get("oauth_imported"):
+                    return False
             shard_id = getattr(self, "_account_shard_map", {}).get(identifier)
             shard = getattr(self, "daemon_shards", {}).get(shard_id) if shard_id else None
             session = getattr(self, "native_sessions", {}).get(identifier)
@@ -7986,19 +7953,10 @@ class Host:
         if shard is None and session is None:
             return False
         profile_dir = self.directory / identifier / profile_name
-        token_bytes = None
-        for name in TOKEN_NAMES:
-            token_bytes = _read_guest_profile_file(
-                profile_dir,
-                (name,),
-                src_uid,
-                max_bytes=16384,
-            )
-            if isinstance(token_bytes, (bytes, bytearray)) and token_bytes:
-                break
-        if not isinstance(token_bytes, (bytes, bytearray)) or not token_bytes:
+        auth = profile_secrets(profile_dir, src_uid, include_raw=True)
+        if not auth:
             return False
-        token_bytes = bytes(token_bytes)
+        _, token_bytes = auth
         synced = False
         if shard is not None:
             try:
@@ -8007,11 +7965,17 @@ class Host:
             except (OSError, ValueError):
                 pass
         if session is not None:
+            # NativeAgy binds the profile directly. Its scratch directory is not a HOME.
+            mounted = getattr(session, "profile", None)
+            if mounted is not None:
+                return synced or mounted == profile_dir
             session_dir = getattr(session, "directory", None)
             session_home = getattr(session, "home", None) or (
                 session_dir / "home" if session_dir is not None else None
             )
             if session_home is not None:
+                if session_home == profile_dir / "home":
+                    return True
                 try:
                     anchor_dir = (
                         session_dir
@@ -8019,14 +7983,15 @@ class Host:
                         and Path(session_home).is_relative_to(session_dir)
                         else session_home
                     )
-                    _atomic_write_bytes(
-                        session_home / ".gemini" / "antigravity-cli" / TOKEN_NAME,
-                        token_bytes,
-                        mode=0o600,
-                        uid=getattr(session, "uid", None),
-                        anchor_dir=anchor_dir,
-                        dir_mode=0o700,
+                    uid = getattr(session, "uid", None)
+                    cli_fd = _open_or_create_dir_fd(
+                        session_home / ".gemini" / "antigravity-cli",
+                        mode=0o700, uid=uid, anchor_dir=anchor_dir,
                     )
+                    try:
+                        _write_runtime_token(cli_fd, token_bytes, uid)
+                    finally:
+                        os.close(cli_fd)
                     synced = True
                 except OSError:
                     pass
@@ -8142,6 +8107,64 @@ class Host:
                 shard.remove_account(identifier)
             except OSError:
                 pass
+
+    def _scale_capacity(self, identifier, desired):
+        shard = self.daemon_shards.get(self._account_shard_map.get(identifier))
+        if shard is not None and shard.is_alive() and identifier in shard.members:
+            worker = shard
+        else:
+            worker = self.native_sessions.get(identifier)
+            if worker is None or not worker.is_alive():
+                return True
+        status, _ = native_module().worker_json_request(
+            worker.socket_path, worker.native_token, "POST",
+            f"/internal/v1/accounts/{identifier}/scale",
+            {
+                "runnable_slots": desired,
+                "max_concurrency": desired,
+                "min_warm_slots": min(desired, self.runtime_policy["min_warm_slots"]),
+                "idle_ttl_secs": self.runtime_policy["session_idle_ttl_secs"],
+            },
+            timeout=5.0,
+        )
+        if status != 200:
+            return False
+        if worker is shard:
+            shard.members[identifier]["max_concurrency"] = desired
+        else:
+            worker.max_concurrency = desired
+        return True
+
+    def _apply_capacity(self, table, apply):
+        if not isinstance(table, dict):
+            raise Failure(400, "gemini_invalid_concurrency")
+        for key in CAPACITY_DEFAULTS:
+            if not key.startswith("gemini_"):
+                continue
+            row = table.get(key)
+            if not isinstance(row, dict) or any(
+                type(row.get(k)) is not int or not 1 <= row[k] <= limit
+                for k, limit in (("max_concurrency", MAX_CONCURRENCY), ("max_sessions", 256))
+            ):
+                raise Failure(400, "gemini_invalid_concurrency")
+        policy = {**self.runtime_policy, "capacity_defaults": table}
+        private_json(self.policy_file, policy)
+        self.runtime_policy = policy
+        updated = skipped = failed = 0
+        for identifier, env in self.environments.items():
+            if env.get("concurrency_override", env.get("max_concurrency") is not None) or env.get(
+                "max_sessions_override", env.get("max_sessions") is not None
+            ):
+                skipped += 1
+                continue
+            try:
+                if apply and not self._scale_capacity(identifier, env_concurrency(env, policy)):
+                    failed += 1
+                else:
+                    updated += 1
+            except (OSError, Failure):
+                failed += 1
+        return {"capacity_updated": updated, "capacity_skipped": skipped, "capacity_failed": failed}
 
     def apply_runtime_policy(self, raw_policy):
         if raw_policy is not None and not isinstance(raw_policy, dict):
@@ -9509,10 +9532,6 @@ class Host:
             return False
         if not env.get("profile"):
             return False
-        if onboarding_gated(env):
-            return False
-        if (env.get("account") or {}).get("eligibility") in BLOCKING_ACCOUNT_ELIGIBILITIES:
-            return False
         identifier = env["id"]
         if identifier in self.terminals:
             return False
@@ -9563,7 +9582,7 @@ class Host:
         existing = self.native_sessions.get(identifier)
         if (
             existing is not None
-            and getattr(existing, "max_concurrency", 1) == env_concurrency(env)
+            and getattr(existing, "max_concurrency", 1) == env_concurrency(env, self.runtime_policy)
             and secrets.compare_digest(_session_egress_key(existing), egress_key)
             and existing.is_alive()
             and not existing.is_severely_unhealthy()
@@ -9606,82 +9625,6 @@ class Host:
         backoff[identifier] = (fails, time.monotonic() + delay)
         return fails, delay
 
-    def _schedule_reauth_check_locked(self, identifier):
-        env = self.environments.get(identifier)
-        if (
-            not env
-            or env.get("auth_method", "oauth") != "oauth"
-            or env.get("oauth_imported")
-            or env.get("auth_state") != "authorized"
-            or not env.get("profile")
-            or onboarding_gated(env)
-        ):
-            return False
-        cached = self._runtime_proxy_entry(identifier)
-        if not cached or cached[0] != env["proxy_id"]:
-            return False
-        proxy_url, egress_opts = cached[1], cached[3]
-        health = self._profile_credential_health(env, skew_seconds=0)
-        if not health or health.get("state") not in (
-            "expired_refreshable",
-            "expired",
-            "missing",
-        ):
-            return False
-        checking = getattr(self, "_reauth_checking", None)
-        if checking is None:
-            checking = set()
-            self._reauth_checking = checking
-        if identifier in checking:
-            return False
-        cooldowns = getattr(self, "_reauth_check_next_at", None)
-        if cooldowns is None:
-            cooldowns = {}
-            self._reauth_check_next_at = cooldowns
-        now_mono = time.monotonic()
-        if now_mono < cooldowns.get(identifier, 0.0):
-            return False
-        checking.add(identifier)
-        cooldowns[identifier] = now_mono + 120.0
-
-        def _worker():
-            try:
-                with self.lock:
-                    cur = self.environments.get(identifier)
-                    if not cur or cur.get("auth_state") != "authorized":
-                        return
-                self.refresh_account(
-                    cur,
-                    proxy_url,
-                    auto_pull_models=False,
-                    periodic=True,
-                    **({"egress_options": egress_opts} if egress_opts else {}),
-                )
-            except Exception as exc:
-                detail = (
-                    f"{exc.status} {exc.code}"
-                    if isinstance(exc, Failure) and exc.code
-                    else str(exc.status)
-                    if isinstance(exc, Failure)
-                    else str(exc)
-                )
-                if proxy_url and proxy_url in detail:
-                    detail = detail.replace(proxy_url, "[redacted]")
-                detail = " ".join(detail.splitlines()).strip()
-                err = f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
-                print(
-                    f"Gemini re-auth check failed env={identifier} error={err}",
-                    file=sys.stderr,
-                )
-            finally:
-                with self.lock:
-                    getattr(self, "_reauth_checking", set()).discard(identifier)
-
-        threading.Thread(
-            target=_worker, name=f"gemini-reauth-{identifier[-8:]}", daemon=True
-        ).start()
-        return True
-
     def _warm_worker(self, identifier, model=None):
         try:
             with self._session_lock(identifier):
@@ -9694,7 +9637,7 @@ class Host:
                         return
                     proxy_id, proxy_url, egress_key, egress_opts = cached
                     existing = self.native_sessions.get(identifier)
-                    desired_concurrency = env_concurrency(env)
+                    desired_concurrency = env_concurrency(env, self.runtime_policy)
                     if (
                         existing is not None
                         and getattr(existing, "max_concurrency", 1) == desired_concurrency
@@ -9731,10 +9674,12 @@ class Host:
                         if (
                             current_env is not None
                             and self._can_keep_resident(current_env)
+                            and current_env.get("business_evidence_generation")
+                            == env_snapshot.get("business_evidence_generation")
                             and current_env["proxy_id"] == proxy_id
                             and current_cached is not None
                             and secrets.compare_digest(current_cached[2], egress_key)
-                            and env_concurrency(current_env) == desired_concurrency
+                            and env_concurrency(current_env, self.runtime_policy) == desired_concurrency
                             and (already is None or not already.is_alive())
                         ):
                             if already is not None:
@@ -9753,6 +9698,8 @@ class Host:
 
     def _schedule_provision_locked(self, identifier, proxy_url, egress_options=None):
         env = self.environments.get(identifier)
+        if (env or {}).get("onboarding"):
+            return False
         if (
             not env
             or env.get("auth_method", "oauth") != "oauth"
@@ -9761,19 +9708,11 @@ class Host:
             or not env.get("profile")
             or self.egress is None
             or self.oauth_runtime_issue() is not None
-            # A gated environment is provisioned by its explicit onboarding steps only.
-            or onboarding_gated(env)
         ):
             return False
         has_models = bool(env.get("call_models"))
         account_obj = env.get("account") if isinstance(env.get("account"), dict) else {}
         has_plan = bool(account_obj.get("plan"))
-        if (
-            account_obj.get("http_status") == 429
-            or account_obj.get("error_code") == "gemini_quota_exhausted"
-            or account_obj.get("eligibility") in BLOCKING_ACCOUNT_ELIGIBILITIES
-        ):
-            return False
         if has_models and (has_plan or account_obj.get("state") == "ok"):
             return False
         provisioning = getattr(self, "_provisioning", None)
@@ -9807,7 +9746,6 @@ class Host:
                 env = self.environments.get(identifier)
                 if (
                     not env
-                    or onboarding_gated(env)
                     or env.get("auth_method", "oauth") != "oauth"
                     or env.get("oauth_imported")
                     or env.get("auth_state") != "authorized"
@@ -9815,12 +9753,6 @@ class Host:
                 ):
                     return
                 account_obj = env.get("account") if isinstance(env.get("account"), dict) else {}
-                if (
-                    account_obj.get("http_status") == 429
-                    or account_obj.get("error_code") == "gemini_quota_exhausted"
-                    or account_obj.get("eligibility") in BLOCKING_ACCOUNT_ELIGIBILITIES
-                ):
-                    return
                 if env.get("call_models") and (
                     account_obj.get("plan") or account_obj.get("state") == "ok"
                 ):
@@ -9836,582 +9768,16 @@ class Host:
             with self.lock:
                 getattr(self, "_provisioning", set()).discard(identifier)
 
-    def _clear_eligibility_on_inference_success_locked(
-        self, identifier, *, force_verify=False, mark_verified=True
-    ):
-        env = self.environments.get(identifier)
-        if not env or onboarding_gated(env):
-            return False
-        account = env.get("account")
-        if not isinstance(account, dict):
-            return False
-        had_blocking = (
-            account.get("eligibility") in BLOCKING_ACCOUNT_ELIGIBILITIES
-            or "validation_url" in account
-            or "appeal_url" in account
-            or "upstream_reason" in account
-            or account.get("http_status") == 403
-            or account.get("error_code")
-            in (
-                "gemini_account_verification_required",
-                "gemini_location_unsupported",
-                "gemini_client_unsupported",
-                "gemini_account_ineligible",
-                "gemini_account_suspended",
-            )
-        )
-        if not had_blocking and not force_verify:
-            return False
-        account.pop("eligibility", None)
-        account.pop("validation_url", None)
-        account.pop("appeal_url", None)
-        account.pop("upstream_reason", None)
-        account.pop("error_code", None)
-        account.pop("error_message", None)
-        account.pop("http_status", None)
-        ts = now()
-        account["checked_at"] = ts
-        if mark_verified:
-            account["eligibility_verified_at"] = ts
-        if account.get("state") not in ("ok", "partial"):
-            account["state"] = "ok"
-        # Persist without invalidating last_inference binding (do not mutate updated_at).
-        private_json(self.state_file, self.environments)
-        self._schedule_warm_locked(identifier, force=True)
-        return True
-
-    @staticmethod
-    def _extract_action_urls_from_raw_log(raw):
-        if not isinstance(raw, str) or not raw:
-            return None
-        json_pat = re.compile(
-            r'(?:\\)?"(?:validation_url|validationUrl|verification_url|verificationUrl|appeal_url|appealUrl)(?:\\)?"\s*:\s*(?:\\)?"([^"\r\n]+?)(?:\\)?"'
-        )
-        bare_pat = re.compile(
-            r"https://(?:accounts\.google\.com|support\.google\.com|forms\.gle)/(?:\\u00[0-9a-fA-F]{2}|\\/|[^\s\"'<>\\])+"
-        )
-        best_validation = None
-        best_appeal = None
-        for pat, grp in ((json_pat, 1), (bare_pat, 0)):
-            for match in pat.finditer(raw):
-                candidate = (
-                    match.group(grp)
-                    .replace(r"\u0026", "&")
-                    .replace(r"\u003d", "=")
-                    .replace(r"\/", "/")
-                    .replace(r"\"", '"')
-                    .rstrip("\\")
-                    .strip()
-                )
-                safe = _safe_error_action_url(candidate)
-                if not safe:
-                    continue
-                if safe.startswith("https://accounts.google.com/"):
-                    best_validation = safe
-                elif best_appeal is None or not safe.startswith("https://accounts.google.com/"):
-                    best_appeal = safe
-        return best_validation or best_appeal
-
-    def _collect_cli_log_dirs(self, env, *, session=None):
-        dirs = []
-        seen = set()
-
-        def add_dir(path):
-            if path is None:
-                return
-            key = str(path)
-            if key in seen:
-                return
-            seen.add(key)
-            dirs.append(Path(path))
-
-        env_id = env.get("id") if isinstance(env, dict) else None
-        profile_name = env.get("profile") if isinstance(env, dict) else None
-        host_dir = getattr(self, "directory", None)
-        if host_dir is not None and isinstance(env_id, str) and env_id:
-            if isinstance(profile_name, str) and profile_name:
-                add_dir(Path(host_dir) / env_id / profile_name / "home" / ".gemini" / "antigravity-cli" / "log")
-            shards_root = Path(host_dir) / "_shards"
-            try:
-                if shards_root.is_dir() and not shards_root.is_symlink():
-                    for shard_dir in shards_root.iterdir():
-                        try:
-                            if shard_dir.is_symlink() or not shard_dir.is_dir():
-                                continue
-                            add_dir(shard_dir / "accounts" / env_id / "home" / ".gemini" / "antigravity-cli" / "log")
-                        except OSError:
-                            continue
-            except OSError:
-                pass
-        shards = getattr(self, "daemon_shards", None)
-        if isinstance(shards, dict) and isinstance(env_id, str) and env_id:
-            for shard in list(shards.values()):
-                acc_root = getattr(shard, "accounts_root", None)
-                if acc_root is not None:
-                    add_dir(Path(acc_root) / env_id / "home" / ".gemini" / "antigravity-cli" / "log")
-        if session is not None:
-            sess_dir = getattr(session, "directory", None)
-            if sess_dir is not None:
-                add_dir(Path(sess_dir) / "home" / ".gemini" / "antigravity-cli" / "log")
-            native_dir = getattr(session, "native_dir", None)
-            if native_dir is not None:
-                add_dir(Path(native_dir))
-                add_dir(Path(native_dir) / "acc")
-        return dirs
-
-    def _extract_validation_url_from_cli_logs(self, env, *, session=None):
-        if not isinstance(env, dict):
-            return None
-        env_id = env.get("id")
-        active_session = session
-        if active_session is None and isinstance(env_id, str) and env_id:
-            native_sessions = getattr(self, "native_sessions", None)
-            if isinstance(native_sessions, dict):
-                active_session = native_sessions.get(env_id)
-        if active_session is not None:
-            diag = getattr(active_session, "native_diagnostic", None)
-            if diag is not None:
-                try:
-                    diag_url = _safe_error_action_url(
-                        native_module().poll_diagnostic_url(diag, final=True)
-                    )
-                    if diag_url:
-                        return diag_url
-                except Exception:
-                    pass
-        candidates = []
-        for log_dir in self._collect_cli_log_dirs(env, session=active_session):
-            try:
-                if log_dir.is_symlink():
-                    continue
-                dir_stat = log_dir.lstat()
-                if not stat.S_ISDIR(dir_stat.st_mode):
-                    continue
-                for entry in log_dir.iterdir():
-                    if not entry.name.endswith(".log"):
-                        continue
-                    try:
-                        info = entry.lstat()
-                    except OSError:
-                        continue
-                    if stat.S_ISREG(info.st_mode):
-                        candidates.append((info.st_mtime_ns, entry))
-            except OSError:
-                continue
-        candidates.sort(key=lambda item: item[0], reverse=True)
-        for _, log_path in candidates[:6]:
-            fd = None
-            try:
-                fd = os.open(log_path, os.O_RDONLY | os.O_NOFOLLOW)
-                info = os.fstat(fd)
-                if not stat.S_ISREG(info.st_mode):
-                    continue
-                size = info.st_size
-                if size <= 0:
-                    continue
-                tail_bytes = min(size, 65536)
-                if size > tail_bytes:
-                    os.lseek(fd, size - tail_bytes, os.SEEK_SET)
-                raw = os.read(fd, tail_bytes).decode("utf-8", "replace")
-            except OSError:
-                continue
-            finally:
-                if fd is not None:
-                    os.close(fd)
-            safe = self._extract_action_urls_from_raw_log(raw)
-            if safe:
-                return safe
-        return None
-
-    def _resolve_verification_action_urls(
-        self,
-        env,
-        *,
-        proxy_url=None,
-        model=None,
-        session=None,
-        error_code=None,
-        timeout=10,
-        allow_network_probe=True,
-    ):
-        if not isinstance(env, dict):
-            return {}
-        fields = {}
-
-        def _merge(val):
-            for k, v in _action_url_fields(val).items():
-                fields.setdefault(k, v)
-
-        _merge(self._extract_validation_url_from_cli_logs(env, session=session))
-        account = env.get("account") if isinstance(env.get("account"), dict) else {}
-        _merge(account.get("validation_url"))
-        _merge(account.get("appeal_url"))
-        eff_error_code = (
-            error_code
-            if isinstance(error_code, str) and error_code
-            else account.get("error_code")
-        )
-        if not eff_error_code:
-            ob = env.get("onboarding")
-            steps = ob.get("steps") if isinstance(ob, dict) else None
-            if isinstance(steps, dict):
-                cur = ob.get("current_step")
-                cur_step = steps.get(cur) if isinstance(cur, str) else None
-                if isinstance(cur_step, dict) and cur_step.get("status") == "failed":
-                    eff_error_code = cur_step.get("error_code")
-        if eff_error_code == "gemini_account_suspended":
-            has_needed_urls = "appeal_url" in fields
-        elif eff_error_code == "gemini_account_ineligible":
-            has_needed_urls = bool(fields)
-        else:
-            has_needed_urls = "validation_url" in fields
-        if has_needed_urls or not allow_network_probe:
-            return fields
-        env_id = env.get("id")
-        profile_name = env.get("profile")
-        if (
-            not isinstance(env_id, str)
-            or not env_id
-            or not isinstance(profile_name, str)
-            or not profile_name
-            or env.get("auth_method", "oauth") != "oauth"
-            or env.get("oauth_imported")
-        ):
-            return fields
-        eff_proxy = proxy_url if isinstance(proxy_url, str) and proxy_url.strip() else None
-        if eff_proxy is None:
-            entry = self._runtime_proxy_entry(env_id)
-            if entry and entry[0] == env.get("proxy_id"):
-                eff_proxy = entry[1]
-        if not eff_proxy:
-            return fields
-        now_mono = time.monotonic()
-        eff_timeout = max(5, min(16, int(timeout)))
-        probe_cache = getattr(self, "_validation_url_probe_at", None)
-        if probe_cache is None:
-            probe_cache = {}
-            self._validation_url_probe_at = probe_cache
-        probe_key = (env_id, eff_error_code or "")
-        last_entry = probe_cache.get(probe_key)
-        if isinstance(last_entry, tuple) and len(last_entry) == 2:
-            last_probe, prev_timeout = last_entry
-        elif isinstance(last_entry, (int, float)):
-            last_probe, prev_timeout = last_entry, 0
-        else:
-            last_probe, prev_timeout = None, 0
-        if (
-            isinstance(last_probe, (int, float))
-            and now_mono - last_probe < 2.0
-            and eff_timeout < prev_timeout + 4
-        ):
-            return fields
-        host_dir = getattr(self, "directory", None)
-        if host_dir is None:
-            return fields
-        self._heal_env_dir_perms(env)
-        profile_dir = Path(host_dir) / env_id / profile_name
-        env_platform = env_computer_platform(env)
-        try:
-            res = read_account(
-                self.env_uid(env),
-                eff_proxy,
-                "oauth-validation-url",
-                profile=profile_dir,
-                timeout=eff_timeout,
-                agy_path=self._agy_path(),
-                platform=env_platform,
-                model=model,
-                project_id=account.get("project_id"),
-            )
-        except (Failure, OSError, subprocess.SubprocessError, ValueError, RuntimeError):
-            probe_cache[probe_key] = (time.monotonic(), eff_timeout)
-            return fields
-        if isinstance(res, dict):
-            _merge(res.get("validation_url"))
-            _merge(res.get("appeal_url"))
-        if fields:
-            probe_cache.pop(probe_key, None)
-        else:
-            probe_cache[probe_key] = (time.monotonic(), eff_timeout)
-        return fields
-
-    def _resolve_verification_action_url(
-        self,
-        env,
-        *,
-        proxy_url=None,
-        model=None,
-        session=None,
-        timeout=10,
-        allow_network_probe=True,
-    ):
-        fields = self._resolve_verification_action_urls(
-            env,
-            proxy_url=proxy_url,
-            model=model,
-            session=session,
-            timeout=timeout,
-            allow_network_probe=allow_network_probe,
-        )
-        return fields.get("validation_url") or fields.get("appeal_url")
-
-    def _clear_eligibility_verified_on_failure_locked(
-        self,
-        identifier,
-        error_code,
-        *,
-        detail=None,
-        upstream_reason=None,
-        validation_url=None,
-    ):
-        if error_code not in (
-            "gemini_account_verification_required",
-            "gemini_location_unsupported",
-            "gemini_client_unsupported",
-            "gemini_account_ineligible",
-            "gemini_account_suspended",
-        ):
-            return
-        env = self.environments.get(identifier)
-        account = env.get("account") if isinstance(env, dict) else None
-        if not isinstance(account, dict):
-            return
-        mapped = {
-            "gemini_account_verification_required": "verification_required",
-            "gemini_location_unsupported": "location_unsupported",
-            "gemini_client_unsupported": "client_unsupported",
-            "gemini_account_ineligible": "ineligible",
-            "gemini_account_suspended": "ineligible",
-        }[error_code]
-        safe_detail = _sanitize_host_error_detail(detail)
-        safe_reason = _normalize_error_reason(upstream_reason)
-        if error_code == "gemini_account_suspended" and not safe_reason:
-            safe_reason = "ACCOUNT_SUSPENDED"
-        safe_url = _safe_error_action_url(validation_url)
-        if safe_url is None and error_code == "gemini_account_verification_required":
-            safe_url = self._extract_validation_url_from_cli_logs(env)
-        account.pop("eligibility_verified_at", None)
-        account["eligibility"] = mapped
-        account["error_code"] = error_code
-        if safe_detail:
-            account["error_message"] = safe_detail
-        if safe_reason:
-            account["upstream_reason"] = safe_reason
-        else:
-            account.pop("upstream_reason", None)
-        if safe_url:
-            if safe_url.startswith("https://accounts.google.com/"):
-                account["validation_url"] = safe_url
-            else:
-                account["appeal_url"] = safe_url
-        account["checked_at"] = now()
-        private_json(self.state_file, self.environments)
-
-    def _probe_eligibility_via_inference(
-        self, env_snapshot, proxy_url, auth, model, *, egress_options=None
-    ):
-        identifier = env_snapshot["id"]
-        request_id = f"elig-{secrets.token_hex(8)}"
-        ctx = {
-            "identifier": identifier,
-            "env": env_snapshot,
-            "proxy_url": proxy_url,
-            "egress_options": normalize_egress_options(egress_options),
-            "auth": auth,
-            "model": model,
-            "request_id": request_id,
-            "native_body": {
-                "model": model,
-                "contents": [{"role": "user", "parts": [{"text": "ping"}]}],
-            },
-        }
-        conn = None
-        try:
-            session = self._acquire_native_session(ctx)
-            conn, response = session.open_stream(
-                request_id, ctx["native_body"], model=model
-            )
-            frames = []
-            pending = bytearray()
-            total = 0
-            while True:
-                chunk = response.read1(16384)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > native_module().MAX_SSE:
-                    return False, "gemini_inference_output_limit"
-                pending.extend(chunk)
-                while True:
-                    b_lf = pending.find(b"\n\n")
-                    b_crlf = pending.find(b"\r\n\r\n")
-                    if b_crlf >= 0 and (b_lf < 0 or b_crlf < b_lf):
-                        boundary, width = b_crlf, 4
-                    elif b_lf >= 0:
-                        boundary, width = b_lf, 2
-                    else:
-                        break
-                    frames.append(bytes(pending[: boundary + width]))
-                    del pending[: boundary + width]
-            native_module().parse_sse(frames)
-            return True, None
-        except native_module().NativeFailure as err:
-            return False, err.code
-        except (Failure, OSError, TimeoutError, ValueError):
-            return False, "gemini_inference_failed"
-        finally:
-            if conn is not None:
-                try:
-                    conn.close()
-                except OSError:
-                    pass
-
-    def _schedule_eligibility_probe_locked(self, identifier):
-        interval = int(
-            self.runtime_policy.get(
-                "eligibility_probe_interval_secs", int(ELIGIBILITY_PROBE_INTERVAL)
-            )
-        )
-        if interval <= 0:
-            return False
-        env = self.environments.get(identifier)
-        if (
-            not env
-            or env.get("auth_method", "oauth") != "oauth"
-            or env.get("oauth_imported")
-            or env.get("auth_state") != "authorized"
-            or not env.get("profile")
-            or onboarding_gated(env)
-        ):
-            return False
-        eligibility = (env.get("account") or {}).get("eligibility")
-        if eligibility not in BLOCKING_ACCOUNT_ELIGIBILITIES:
-            return False
-        cached = self._runtime_proxy_entry(identifier)
-        if not cached or cached[0] != env["proxy_id"]:
-            return False
-        proxy_url, egress_opts = cached[1], cached[3]
-        probing = getattr(self, "_eligibility_probing", None)
-        if probing is None:
-            probing = set()
-            self._eligibility_probing = probing
-        if identifier in probing:
-            return False
-        cooldowns = getattr(self, "_eligibility_probe_next_at", None)
-        if cooldowns is None:
-            cooldowns = {}
-            self._eligibility_probe_next_at = cooldowns
-        now_mono = time.monotonic()
-        if now_mono < cooldowns.get(identifier, 0.0):
-            return False
-        probing.add(identifier)
-        cooldowns[identifier] = now_mono + float(interval)
-
-        def _worker():
-            try:
-                with self.lock:
-                    cur = self.environments.get(identifier)
-                    if (
-                        not cur
-                        or cur.get("auth_state") != "authorized"
-                        or self.running(identifier)
-                        or identifier in self.terminals
-                    ):
-                        return
-                    target_env = cur
-                # First refresh upstream account metadata (loadCodeAssist).
-                self.refresh_account(
-                    target_env,
-                    proxy_url,
-                    auto_pull_models=False,
-                    periodic=True,
-                    **({"egress_options": egress_opts} if egress_opts else {}),
-                )
-                # If still marked blocked (e.g. stale loadCodeAssist VALIDATION_REQUIRED),
-                # run a real inference probe when runtime is ready; if inference succeeds, clear the warning.
-                with self.lock:
-                    cur = self.environments.get(identifier)
-                    if (
-                        not cur
-                        or cur.get("auth_state") != "authorized"
-                        or (cur.get("account") or {}).get("eligibility")
-                        not in BLOCKING_ACCOUNT_ELIGIBILITIES
-                        or not (cur.get("call_models") or (cur.get("account") or {}).get("models"))
-                        or self.running(identifier)
-                        or identifier in self.terminals
-                        or getattr(self, "payload_state", None) != "installed"
-                        or self.oauth_runtime_issue() is not None
-                    ):
-                        return
-                    uid = self.env_uid(cur)
-                    profile = cur.get("profile")
-                    auth = profile and profile_secrets(
-                        self.directory / identifier / profile, uid, include_raw=True
-                    )
-                    if not auth:
-                        return
-                    env_snapshot = dict(cur)
-                    probe_model = self._initial_session_model(env_snapshot)
-                ok, err_code = self._probe_eligibility_via_inference(
-                    env_snapshot,
-                    proxy_url,
-                    auth,
-                    probe_model,
-                    **({"egress_options": egress_opts} if egress_opts else {}),
-                )
-                if ok:
-                    with self.lock:
-                        cur = self.environments.get(identifier)
-                        if cur and cur.get("auth_state") == "authorized":
-                            ts = now()
-                            self.last_inference[identifier] = (
-                                self.inference_binding(cur),
-                                {
-                                    "state": "completed",
-                                    "model": probe_model,
-                                    "started_at": ts,
-                                    "finished_at": ts,
-                                    "error_code": None,
-                                },
-                                hashlib.sha256(proxy_url.encode()).hexdigest(),
-                            )
-                            self._clear_eligibility_on_inference_success_locked(
-                                identifier
-                            )
-                elif err_code in (
-                    "gemini_account_verification_required",
-                    "gemini_location_unsupported",
-                    "gemini_client_unsupported",
-                    "gemini_account_ineligible",
-                ):
-                    with self.lock:
-                        self._clear_eligibility_verified_on_failure_locked(
-                            identifier, err_code
-                        )
-            except BaseException:
-                pass
-            finally:
-                with self.lock:
-                    getattr(self, "_eligibility_probing", set()).discard(identifier)
-
-        threading.Thread(
-            target=_worker, name=f"gemini-elig-{identifier[-8:]}", daemon=True
-        ).start()
-        return True
-
     def warm_environment(self, env, proxy_url, model=None, *, egress_options=None):
         identifier = env["id"]
-        if onboarding_gated(env):
-            return {"warmed": False, "runtime_ready": False, "warming": False}
         opts = normalize_egress_options(egress_options)
         self._remember_runtime_proxy(env, proxy_url, opts)
         self._schedule_provision_locked(identifier, proxy_url, opts)
-        self._schedule_eligibility_probe_locked(identifier)
         egress_key = egress_fingerprint(proxy_url, opts)
         existing = self.native_sessions.get(identifier)
         if existing is not None:
             same_binding = (
-                getattr(existing, "max_concurrency", 1) == env_concurrency(env)
+                getattr(existing, "max_concurrency", 1) == env_concurrency(env, self.runtime_policy)
                 and secrets.compare_digest(_session_egress_key(existing), egress_key)
             )
             if not same_binding and not self.active_infers.get(identifier):
@@ -10571,8 +9937,7 @@ class Host:
             entry["process"].close()
 
     def running(self, identifier):
-        if (self.active_infers.get(identifier) or identifier in self._onboarding_active()
-                or identifier in getattr(self, "_smoke_draining", ())):
+        if self.active_infers.get(identifier) or identifier in self._onboarding_active():
             return True
         entry = self.runs.get(identifier)
         return bool(entry and entry["process"] is not None)
@@ -10611,19 +9976,6 @@ class Host:
                 upstream_reason=err_reason,
                 validation_url=err_url,
             )
-            for env_id, item in getattr(self, "runs", {}).items():
-                if item is entry:
-                    if result["state"] == "completed":
-                        self._clear_eligibility_on_inference_success_locked(env_id)
-                    elif result["state"] == "failed" and err_code:
-                        self._clear_eligibility_verified_on_failure_locked(
-                            env_id,
-                            err_code,
-                            detail=err_detail,
-                            upstream_reason=err_reason,
-                            validation_url=err_url,
-                        )
-                    break
             entry["process"].close()
             entry["process"] = None
             entry["result"] = result
@@ -10652,7 +10004,7 @@ class Host:
         run_active = bool(run_entry and run_entry["process"] is not None)
         active_slots = len(self.active_infers.get(identifier, {}))
         infer_busy = (
-            active_slots >= env_concurrency(env)
+            active_slots >= env_concurrency(env, self.runtime_policy)
             if allow_concurrent_infer
             else active_slots > 0
         )
@@ -10690,28 +10042,8 @@ class Host:
             data = json.loads(raw_bytes)
         except (ValueError, UnicodeDecodeError):
             return None
-        token = (
-            data.get("token")
-            if isinstance(data, dict) and isinstance(data.get("token"), dict)
-            else data
-        )
-        if not isinstance(token, dict):
-            return None
-        expiry = token.get("expiry") or token.get("expires_at") or token.get("expiresAt")
-        if isinstance(expiry, (int, float)) and not isinstance(expiry, bool) and expiry > 0:
-            return expiry / 1000.0 if expiry >= 10_000_000_000 else float(expiry)
-        if isinstance(expiry, str) and expiry.strip():
-            normalized = re.sub(r"\.[0-9]+", "", expiry.strip())
-            if normalized.endswith("Z"):
-                normalized = normalized[:-1] + "+00:00"
-            try:
-                parsed = datetime.fromisoformat(normalized)
-                if parsed.tzinfo is None:
-                    parsed = parsed.replace(tzinfo=timezone.utc)
-                return parsed.timestamp()
-            except ValueError:
-                return None
-        return None
+        expiry = _token_expiry_ms(data)
+        return expiry / 1000 if expiry is not None else None
 
     def _sync_profile_token(self, env, run, *, initial_bytes=None):
         profile_name = env.get("profile")
@@ -10724,82 +10056,55 @@ class Host:
         _, new_bytes = updated
         if initial_bytes is not None and new_bytes == initial_bytes:
             return False
+        source_layout = _token_layout(new_bytes)
+        if isinstance(initial_bytes, _ProfileToken):
+            if source_layout != _runtime_token_layout(initial_bytes):
+                return False
+            source_layout = _token_layout(initial_bytes)
         profile_dir = self.directory / env["id"] / profile_name
-        token_dir = profile_dir / "home" / ".gemini" / "antigravity-cli"
-        lock_fd = None
-        dir_fd = None
+        flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
         try:
-            dir_flags = (
-                os.O_RDONLY
-                | getattr(os, "O_DIRECTORY", 0)
-                | getattr(os, "O_NOFOLLOW", 0)
-                | getattr(os, "O_CLOEXEC", 0)
-            )
-            file_flags = (
-                os.O_RDWR
-                | os.O_CREAT
-                | getattr(os, "O_NOFOLLOW", 0)
-                | getattr(os, "O_CLOEXEC", 0)
-            )
-            try:
-                dir_fd = os.open(os.fspath(token_dir), dir_flags)
-                lock_fd = os.open(".oauth-refresh.lock", file_flags, 0o600, dir_fd=dir_fd)
-                try:
-                    os.fchown(lock_fd, uid, uid)
-                except OSError:
-                    pass
-                fcntl.flock(lock_fd, fcntl.LOCK_EX)
-            except OSError:
-                if lock_fd is not None:
-                    try:
-                        os.close(lock_fd)
-                    except OSError:
-                        pass
-                    lock_fd = None
-            finally:
-                if dir_fd is not None:
-                    try:
-                        os.close(dir_fd)
-                    except OSError:
-                        pass
-                    dir_fd = None
-
-            current = profile_secrets(profile_dir, uid, include_raw=True)
-            if current and current[1] == new_bytes:
-                return False
-            if initial_bytes is not None and current and current[1] != initial_bytes:
-                new_exp = self._token_expiry_ts(new_bytes)
-                cur_exp = self._token_expiry_ts(current[1])
-                if new_exp is None or (cur_exp is not None and new_exp <= cur_exp):
+            with token_directory(profile_dir, host_uid=uid) as dir_fd, os.fdopen(
+                os.open(".oauth-refresh.lock", flags, 0o600, dir_fd=dir_fd), "r+b"
+            ) as lock:
+                info = os.fstat(lock.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                     return False
-            token_name = profile_token_name(profile_dir, uid)
-            target = token_dir / token_name
-            staging = token_dir / f".{token_name}.{secrets.token_hex(8)}"
-            try:
-                with os.fdopen(
-                    os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb"
-                ) as out:
-                    out.write(new_bytes)
-                    out.flush()
-                    os.fsync(out.fileno())
-                os.chown(staging, uid, uid)
-                os.chmod(staging, 0o600)
-                staging.replace(target)
+                os.fchown(lock.fileno(), uid, uid)
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+                doc, name, current, marker = read_profile_token(dir_fd, uid)
+                if doc is None or (name, marker) != source_layout or current == new_bytes:
+                    return False
+                incoming = _nested_token_doc(json.loads(new_bytes))
+                identities = _profile_emails(doc) | _profile_emails(incoming)
+                if initial_bytes is not None and current != initial_bytes:
+                    initial = _nested_token_doc(json.loads(initial_bytes))
+                    identities.update(_profile_emails(initial))
+                    new_exp = self._token_expiry_ts(new_bytes)
+                    cur_exp = self._token_expiry_ts(current)
+                    if new_exp is None or (cur_exp is not None and new_exp <= cur_exp):
+                        return False
+                    # A newer expiry doesn't make unchanged hints from the snapshot newer.
+                    incoming = {key: value for key, value in incoming.items()
+                                if key == "token" or initial.get(key) != value}
+                if len(identities) > 1:
+                    return False
+                # AGY may emit only the credential. Keep the account type and client hints
+                # from the locked document, never from a stale copy of the original HOME.
+                merged = _merge_refreshed_token_doc(doc, incoming)
+                original = json.loads(current)
+                if "token" not in original:
+                    merged.update(merged.pop("token"))
+                encoded = json.dumps(merged).encode()
+                if len(encoded) > 16384 or merged == original:
+                    return False
+                _atomic_write_bytes_in_dir_fd(
+                    dir_fd, name, encoded, mode=0o600, uid=uid, require_existing=True,
+                    expected_token=(name, current, marker),
+                )
                 return True
-            except OSError:
-                return False
-            finally:
-                staging.unlink(missing_ok=True)
-        finally:
-            if lock_fd is not None:
-                try:
-                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
-                except OSError:
-                    pass
-                try:
-                    os.close(lock_fd)
-                except OSError:
-                    pass
+        except (OSError, ValueError):
+            return False
 
     def _profile_credential_health(self, env, *, skew_seconds=TOKEN_REFRESH_SKEW_SECONDS):
         profile_name = env.get("profile")
@@ -10843,21 +10148,8 @@ class Host:
         refresh = token.get("refresh_token") or token.get("refreshToken")
         has_access = isinstance(access, str) and bool(access.strip())
         has_refresh = isinstance(refresh, str) and bool(refresh.strip())
-        expiry = token.get("expiry") or token.get("expires_at") or token.get("expiresAt")
-        expires_at_ts = None
-        if isinstance(expiry, (int, float)) and expiry > 0:
-            expires_at_ts = expiry / 1000.0 if expiry >= 10_000_000_000 else float(expiry)
-        elif isinstance(expiry, str) and expiry.strip():
-            normalized = re.sub(r"\.[0-9]+", "", expiry.strip())
-            if normalized.endswith("Z"):
-                normalized = normalized[:-1] + "+00:00"
-            try:
-                parsed = datetime.fromisoformat(normalized)
-                if parsed.tzinfo is None:
-                    parsed = parsed.replace(tzinfo=timezone.utc)
-                expires_at_ts = parsed.timestamp()
-            except ValueError:
-                expires_at_ts = None
+        expires_at_ms = _token_expiry_ms(data)
+        expires_at_ts = expires_at_ms / 1000 if expires_at_ms is not None else None
         now_ts = time.time()
         if not has_access:
             state = "refreshable" if has_refresh else "missing"
@@ -10877,7 +10169,7 @@ class Host:
             "has_access": has_access,
             "has_refresh": has_refresh,
             "needs_refresh": needs_refresh,
-            "expires_at": int(expires_at_ts * 1000) if expires_at_ts is not None else None,
+            "expires_at": expires_at_ms,
         }
 
     def _profile_token_state(self, env):
@@ -10932,6 +10224,40 @@ class Host:
         status = cls._HEADLESS_ERROR_STATUS.get(err_code, 502)
         raise Failure(status, err_code or "gemini_proxy_error", message=err_msg)
 
+    def _headless_target_locked(self, live, snapshot):
+        if (
+            self.environments.get(snapshot["id"]) is not live
+            or self.business_evidence_identity(live) != self.business_evidence_identity(snapshot)
+            or live.get("business_evidence_generation") != snapshot.get("business_evidence_generation")
+        ):
+            raise Failure(409, "gemini_environment_conflict")
+
+    def _profile_expiry_iso(self, env):
+        # The account view accepts ISO strings, while credential health uses epoch ms.
+        health = self._profile_credential_health(env)
+        expiry = health.get("expires_at") if health else None
+        if expiry is None:
+            return None
+        try:
+            seconds, millis = divmod(expiry, 1000)
+            instant = datetime.fromtimestamp(seconds, timezone.utc).replace(microsecond=millis * 1000)
+        except (ValueError, OSError, OverflowError):
+            return None
+        return instant.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+    def _sync_headless_locked(self, live, snapshot, run, auth):
+        self._headless_target_locked(live, snapshot)
+        initial = auth[1] if isinstance(auth, tuple) and len(auth) >= 2 else None
+        if not self._sync_profile_token(snapshot, run, initial_bytes=initial):
+            return False
+        # Read the actual winner from the profile. A failed command can still renew OAuth.
+        expiry = self._profile_expiry_iso(live)
+        if expiry is not None:
+            live["account"] = {**(live.get("account") or {}), "expires_at": expiry}
+            self.touch_environment(live, invalidate_business=False)
+            self.save()
+        return True
+
     def pull_models(
         self, env, proxy_url, *, allow_reauth_probe=False, egress_options=None, refresh_target=None
     ):
@@ -10943,8 +10269,10 @@ class Host:
             uid, key, auth = self.operation_account(
                 live, allow_concurrent_infer=True, allow_reauth_probe=allow_reauth_probe
             )
+            snapshot = dict(live)
         opts = normalize_egress_options(egress_options)
         fetched_data = None
+        synced_token = False
         if key:
             data = read_account(uid, proxy_url, "api-key-models", api_key=key)
             if data.get("state") not in ("ok", "partial"):
@@ -10954,7 +10282,7 @@ class Host:
             mod = invocation_module()
             run = Headless(
                 self,
-                env,
+                snapshot,
                 proxy_url,
                 auth,
                 mod.MODEL_ARGS,
@@ -10988,27 +10316,19 @@ class Host:
                     "checked_at": now(),
                 }
             finally:
-                synced_token = False
-                sync_env = None
                 try:
                     with self.lock:
-                        live = self._refresh_target_locked(env, refresh_target)
-                        initial_bytes = (
-                            auth[1] if isinstance(auth, tuple) and len(auth) >= 2 else None
-                        )
-                        synced_token = self._sync_profile_token(
-                            live, run, initial_bytes=initial_bytes
-                        )
-                        if synced_token:
-                            sync_env = live
+                        self._refresh_target_locked(env, refresh_target)
+                        synced_token = self._sync_headless_locked(live, snapshot, run, auth)
                 finally:
                     run.close()
-                if synced_token and sync_env is not None:
-                    self._sync_live_runtime_token(sync_env)
+                if synced_token:
+                    self._sync_live_runtime_token(snapshot)
         if not models:
             raise Failure(502, "gemini_models_empty")
         with self.lock:
             env = self._refresh_target_locked(env, refresh_target)
+            self._headless_target_locked(env, snapshot)
             if fetched_data is not None:
                 # Keep the image models the upstream catalog lists for this account.
                 image_models = [
@@ -11041,7 +10361,10 @@ class Host:
                 if env.get("auth_state") == "reauth_required":
                     updated["auth_state"] = "authorized"
             self.save_environment(env, updated)
-            return self.view(env)
+            view = self.view(env)
+            if synced_token:
+                view["token_refreshed"] = True
+            return view
 
     _USAGE_PROBE_ERROR_STATUS = {
         "gemini_oauth_required": 401,
@@ -11064,7 +10387,7 @@ class Host:
             egress_options=egress_options,
         )
 
-    def _record_usage_probe_error(self, identifier, code, message, *, locked=False):
+    def _record_usage_probe_error(self, live, snapshot, code, message):
         err_at = now()
         err_entry = {
             "code": str(code or "gemini_inference_failed")[:80],
@@ -11072,21 +10395,11 @@ class Host:
             "at": err_at,
         }
 
-        def _apply():
-            current = self.environments.get(identifier)
-            if current is None:
-                return
-            updated_account = dict(current.get("account") or {})
-            updated_account["usage_probe_error"] = err_entry
-            current["account"] = updated_account
-            self.touch_environment(current, invalidate_business=False)
+        with self.lock:
+            self._headless_target_locked(live, snapshot)
+            live["account"] = {**(live.get("account") or {}), "usage_probe_error": err_entry}
+            self.touch_environment(live, invalidate_business=False)
             self.save()
-
-        if locked:
-            _apply()
-        else:
-            with self.lock:
-                _apply()
 
     def usage_probe_request(self, body, *, locked=False):
         self._reject_if_maintenance_draining()
@@ -11107,8 +10420,6 @@ class Host:
             env = self.environments.get(identifier)
             if env is None:
                 raise Failure(404, "gemini_environment_not_found")
-            if onboarding_gated(env):
-                raise Failure(409, "gemini_environment_conflict")
             if body.get("proxy_id") is not None and body.get("proxy_id") != env["proxy_id"]:
                 raise Failure(409, "gemini_environment_conflict")
             if env.get("auth_method", "oauth") != "oauth":
@@ -11143,13 +10454,13 @@ class Host:
             _uid, _key, auth = self.operation_account(
                 env, allow_concurrent_infer=True, allow_reauth_probe=True
             )
-            return dict(env), proxy_url, egress_opts, auth
+            return env, dict(env), proxy_url, egress_opts, auth
 
         if locked:
-            env_snapshot, proxy_url, egress_opts, auth = _prepare()
+            live, env_snapshot, proxy_url, egress_opts, auth = _prepare()
         else:
             with self.lock:
-                env_snapshot, proxy_url, egress_opts, auth = _prepare()
+                live, env_snapshot, proxy_url, egress_opts, auth = _prepare()
 
         run = None
         try:
@@ -11166,13 +10477,11 @@ class Host:
                 if result.get("state") != "running":
                     break
                 if time.monotonic() >= deadline:
-                    run.close()
-                    run = None
+                    # Stop AGY but keep its HOME until finally saves any rotated credentials.
+                    run._kill_proc()
                     err_code = "gemini_inference_timeout"
                     err_msg = f"Gemini usage probe timed out after {timeout_ms}ms."
-                    self._record_usage_probe_error(
-                        identifier, err_code, err_msg, locked=locked
-                    )
+                    self._record_usage_probe_error(live, env_snapshot, err_code, err_msg)
                     raise Failure(504, err_code, message=err_msg)
                 time.sleep(0.025)
 
@@ -11181,28 +10490,28 @@ class Host:
                 err_code = err_obj.get("code") or "gemini_inference_failed"
                 err_msg = err_obj.get("message") or err_obj.get("detail") or err_code
                 status = self._USAGE_PROBE_ERROR_STATUS.get(err_code, 502)
-                self._record_usage_probe_error(
-                    identifier, err_code, err_msg, locked=locked
-                )
+                self._record_usage_probe_error(live, env_snapshot, err_code, err_msg)
                 raise Failure(status, err_code, message=err_msg)
 
             parsed = result.get("parsed") if isinstance(result.get("parsed"), dict) else {}
             normalized_groups = _normalize_usage_quota_groups(parsed)
             parsed_groups = parsed.get("groups") if isinstance(parsed.get("groups"), list) else []
-            # Persist refreshed OAuth token back to profile before tearing down temp HOME.
-            initial_bytes = auth[1] if isinstance(auth, tuple) and len(auth) >= 2 else None
-            if self._sync_profile_token(env_snapshot, run, initial_bytes=initial_bytes):
-                self._sync_live_runtime_token(env_snapshot)
         except Failure:
             raise
         except (OSError, subprocess.SubprocessError) as err:
             err_code = "gemini_inference_start_failed"
             err_msg = str(err) or "Gemini usage probe failed to run."
-            self._record_usage_probe_error(identifier, err_code, err_msg, locked=locked)
+            self._record_usage_probe_error(live, env_snapshot, err_code, err_msg)
             raise Failure(502, err_code, message=err_msg) from err
         finally:
             if run is not None:
-                run.close()
+                try:
+                    with self.lock:
+                        synced_token = self._sync_headless_locked(live, env_snapshot, run, auth)
+                finally:
+                    run.close()
+                if synced_token:
+                    self._sync_live_runtime_token(env_snapshot)
 
         probed_at = now()
 
@@ -11210,6 +10519,7 @@ class Host:
             current = self.environments.get(identifier)
             if current is None:
                 raise Failure(404, "gemini_environment_not_found")
+            self._headless_target_locked(live, env_snapshot)
             updated_account = dict(current.get("account") or {})
             updated_account["usage_source"] = "agy_usage"
             updated_account["usage_probed_at"] = probed_at
@@ -11228,6 +10538,7 @@ class Host:
                 "ok": True,
                 "id": identifier,
                 "source": "agy_usage",
+                "token_refreshed": synced_token,
                 "checked_at": updated_account.get("checked_at"),
                 "data_at": probed_at,
                 "usage_probed_at": probed_at,
@@ -11245,7 +10556,7 @@ class Host:
         identifier = env["id"]
         opts = normalize_egress_options(egress_options)
         egress_key = egress_fingerprint(proxy_url, opts)
-        desired_concurrency = env_concurrency(env)
+        desired_concurrency = env_concurrency(env, self.runtime_policy)
         existing = self.native_sessions.get(identifier)
         if (
             existing is not None
@@ -11933,14 +11244,17 @@ class Host:
                     }
                 elif step == "init":
                     outcome = self._onboarding_init(snapshot, proxy_url, egress_opts)
-                    if outcome.get("ok") and isinstance(seat, dict):
-                        outcome["seat_bound"] = seat.get("bound") is True
                 elif step == "probe_models":
                     outcome = self._onboarding_probe_models(snapshot, proxy_url, egress_opts)
                 else:
-                    outcome = self._onboarding_smoke_chat(
-                        snapshot, proxy_url, egress_opts, body.get("model")
-                    )
+                    # The control plane finished a pinned gateway request for this run.
+                    result = body.get("model_test")
+                    if not isinstance(result, dict) or type(result.get("ok")) is not bool:
+                        raise Failure(400, "gemini_invalid_request")
+                    outcome = {key: result[key] for key in (
+                        "ok", "model", "error_code", "upstream_reason", "upstream_status",
+                        "upstream_status_source", "validation_url", "appeal_url",
+                    ) if key in result}
             except Failure as error:
                 outcome = {
                     "ok": False,
@@ -11949,6 +11263,10 @@ class Host:
                 }
             except (OSError, subprocess.SubprocessError, ValueError, RuntimeError):
                 outcome = {"ok": False, "error_code": "gemini_inference_start_failed"}
+            if step == "init" and isinstance(seat, dict):
+                outcome["seat_bound"] = seat.get("bound") is True
+                if outcome["seat_bound"] and isinstance(seat.get("reused"), bool):
+                    outcome["seat_reused"] = seat["reused"]
             return self._onboarding_commit_step(env["id"], step, attempt, binding, outcome)
         finally:
             with self.lock:
@@ -11985,8 +11303,18 @@ class Host:
             ts = now()
             record = ob["steps"][step]
             record["finished_at"] = ts
-            if isinstance(outcome.get("_account"), dict):
-                self._merge_onboarding_account_locked(env, outcome["_account"])
+            if step == "init":
+                account = outcome.get("_account")
+                if isinstance(account, dict):
+                    outcome["checks"] = account.get("checks", [])
+                    self._merge_onboarding_account_locked(env, account)
+                else:
+                    # A seat-only failure must preserve existing eligibility evidence.
+                    email = self._onboarding_profile_email(env)
+                    if email:
+                        env["account"] = {**(env.get("account") or {}), "email": email, "principal_email": email}
+                        self._sync_account_meta_into_computer_profile(env)
+                outcome["email"] = (env.get("account") or {}).get("email")
             for key in ONBOARDING_SUMMARY_KEYS.get(step, ()):
                 if key in outcome:
                     record[key] = _onboarding_summary_value(key, outcome[key])
@@ -12027,22 +11355,23 @@ class Host:
                 ob.update(status="failed", current_step=step)
             ob["updated_at"] = ts
             self.touch_environment(env, invalidate_business=False)
-            evidence = outcome.get("_evidence")
-            if isinstance(evidence, tuple) and len(evidence) == 2:
-                # After touch_environment: the proof binds to the environment as saved now.
-                self.last_inference[identifier] = (
-                    self.inference_binding(env),
-                    evidence[0],
-                    evidence[1],
-                )
-                if outcome.get("ok"):
-                    self._clear_eligibility_on_inference_success_locked(
-                        identifier, force_verify=True
-                    )
             self.save()
             if ob["status"] == "completed":
                 self._schedule_warm_locked(identifier, force=True)
             return {"onboarding": self.onboarding_view(env), "environment": self.view(env)}
+
+    def _onboarding_profile_email(self, env):
+        loaded = profile_secrets(self.directory / env["id"] / env["profile"], self.env_uid(env), include_raw=True)
+        if not loaded:
+            return None
+        doc = json.loads(loaded[1])
+        credential = doc.get("token", {})
+        for source in (doc, credential):
+            for key in ("principal_email", "email", "id_token_email"):
+                email = _onboarding_summary_value("email", source.get(key))
+                if email:
+                    return email
+        return _onboarding_summary_value("email", _email_from_id_token(credential.get("id_token")))
 
     def _onboarding_init(self, env, proxy_url, egress_opts):
         """loadCodeAssist -> onboardUser when needed -> loadCodeAssist again (inside the account
@@ -12062,21 +11391,26 @@ class Host:
         )
         if not isinstance(account, dict):
             return {"ok": False, "error_code": "gemini_account_read_failed"}
-        failure = _onboarding_account_failure(account)
-        if failure is not None:
-            return {**failure, "_account": account}
         project = _onboarding_summary_value("project_id", account.get("project_id"))
         if not isinstance(project, str) or not project.strip():
+            if account.get("error_code"):
+                return {"ok": False, "_account": account, **{key: account.get(key) for key in (
+                    "error_code", "error_message", "upstream_reason", "validation_url", "appeal_url",
+                )}}
             return {
                 "ok": False,
                 "error_code": "gemini_onboarding_project_missing",
                 "error_message": "Google loadCodeAssist 未返回有效的 Code Assist 项目 ID，请在官方 agy 中确认所选方案后重试初始化",
                 "_account": account,
             }
-        self._write_onboarding_caches(env, profile_dir, project.strip())
+        try:
+            self._write_onboarding_caches(env, profile_dir, project.strip())
+        except Failure as error:
+            return {"ok": False, "error_code": error.code, "error_message": error.message, "_account": account}
+        except (OSError, ValueError, RuntimeError):
+            return {"ok": False, "error_code": "gemini_inference_start_failed", "_account": account}
         return {
             "ok": True,
-            "email": account.get("email") or account.get("principal_email"),
             "plan": account.get("plan"),
             "plan_id": account.get("plan_id"),
             "project_id": project.strip(),
@@ -12085,11 +11419,16 @@ class Host:
 
     def _merge_onboarding_account_locked(self, env, account):
         merged = dict(env.get("account") or {})
+        email = (
+            _onboarding_summary_value("email", account.get("email"))
+            or _onboarding_summary_value("principal_email", account.get("principal_email"))
+            or self._onboarding_profile_email(env)
+        )
+        if email:
+            merged.update(email=email, principal_email=email)
         for key in (
             "state",
             "checked_at",
-            "email",
-            "principal_email",
             "project_id",
             "plan",
             "plan_id",
@@ -12097,7 +11436,6 @@ class Host:
             "expires_at",
             "tos_accepted",
             "credits",
-            "eligibility",
             "validation_url",
             "appeal_url",
             "upstream_reason",
@@ -12113,7 +11451,7 @@ class Host:
                     val = _normalize_error_reason(val)
                 elif key in ("validation_url", "appeal_url"):
                     val = _safe_error_action_url(val)
-                elif key in ("email", "principal_email", "project_id"):
+                elif key == "project_id":
                     val = _onboarding_summary_value(key, val)
                 elif isinstance(val, str):
                     val = _sanitize_host_error_detail(val)
@@ -12123,7 +11461,7 @@ class Host:
                     merged[key] = val
                 else:
                     merged.pop(key, None)
-            elif key in ("eligibility", "validation_url", "appeal_url", "upstream_reason", "error_code", "error_message", "http_status"):
+            elif key in ("validation_url", "appeal_url", "upstream_reason", "error_code", "error_message", "http_status"):
                 merged.pop(key, None)
         merged.pop("token_refreshed", None)
         merged.pop("token_refresh_failed", None)
@@ -12171,215 +11509,6 @@ class Host:
             return {"ok": False, "error_code": "gemini_models_empty"}
         return {"ok": True, "models_count": len(models), "models_sample": models[:8]}
 
-    def _onboarding_smoke_chat(self, env, proxy_url, egress_opts, requested):
-        """One real, tool-free turn through the environment's own native session (the bound
-        proxy's egress) with the CLI's own credentials."""
-        deadline = time.monotonic() + ONBOARDING_SMOKE_TIMEOUT
-        handle = {"lock": threading.Lock(), "cancel_event": threading.Event()}
-        finished = threading.Event()
-        result = {}
-        identifier = env["id"]
-
-        # Session creation may block before there is a socket to abort. Keep the environment
-        # busy until that worker drains, and never let a late result commit the attempt.
-        def run():
-            try:
-                result.update(self._smoke_turn(env, proxy_url, egress_opts, requested, deadline, handle))
-            except Exception as error:
-                result["exception"] = error
-            finally:
-                with self.lock:
-                    self._smoke_draining.discard(identifier)
-                finished.set()
-
-        with self.lock:
-            if not hasattr(self, "_smoke_draining"):
-                self._smoke_draining = set()
-            self._smoke_draining.add(identifier)
-            try:
-                threading.Thread(target=run, daemon=True).start()
-            except RuntimeError:
-                self._smoke_draining.discard(identifier)
-                raise
-        if not finished.wait(max(0, deadline - time.monotonic())) or time.monotonic() >= deadline:
-            handle["cancel_event"].set()
-            with handle["lock"]:
-                conn = handle.get("conn")
-            if conn is not None:
-                conn.abort()
-            return {"ok": False, "error_code": "gemini_inference_timeout"}
-        if "exception" in result:
-            raise result["exception"]
-        return result
-
-    def _smoke_turn(self, env, proxy_url, egress_opts, requested, deadline, handle):
-        identifier = env["id"]
-        with self.lock:
-            current = self.environments.get(identifier)
-            if current is None:
-                raise Failure(404, "gemini_environment_not_found")
-            models = list(current.get("call_models") or [])
-            model = pick_onboarding_chat_model(models, requested)
-            if model is None:
-                return {"ok": False, "error_code": "gemini_model_unavailable"}
-            uid, _key, auth = self.operation_account(current, allow_concurrent_infer=True)
-            del uid
-            snapshot = dict(current)
-        request_id = f"onb-{secrets.token_hex(8)}"
-        ctx = {
-            "identifier": identifier,
-            "env": snapshot,
-            "proxy_url": proxy_url,
-            "egress_options": egress_opts,
-            "auth": auth,
-            "model": model,
-        }
-        body = {
-            "model": model,
-            "contents": [{"role": "user", "parts": [{"text": ONBOARDING_SMOKE_PROMPT}]}],
-            "toolConfig": {"functionCallingConfig": {"mode": "NONE"}},
-        }
-        started = time.monotonic()
-        evidence = {
-            "state": "running",
-            "model": model,
-            "started_at": now(),
-            "finished_at": None,
-            "error_code": None,
-        }
-        proxy_digest = hashlib.sha256(proxy_url.encode()).hexdigest()
-        session = None
-        conn = None
-        try:
-            session = self._acquire_native_session(ctx)
-            if time.monotonic() >= deadline:
-                raise TimeoutError
-            conn, response = session.open_stream(
-                request_id, body, model=model, deadline=deadline, turn_handle=handle
-            )
-            with handle["lock"]:
-                handle["conn"] = conn
-            frames = []
-            pending = bytearray()
-            total = 0
-            while True:
-                if time.monotonic() >= deadline:
-                    raise TimeoutError
-                chunk = response.read1(16384)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > native_module().MAX_SSE:
-                    raise native_module().NativeFailure("gemini_inference_output_limit")
-                pending.extend(chunk)
-                while True:
-                    b_lf = pending.find(b"\n\n")
-                    b_crlf = pending.find(b"\r\n\r\n")
-                    if b_crlf >= 0 and (b_lf < 0 or b_crlf < b_lf):
-                        boundary, width = b_crlf, 4
-                    elif b_lf >= 0:
-                        boundary, width = b_lf, 2
-                    else:
-                        break
-                    frames.append(bytes(pending[: boundary + width]))
-                    del pending[: boundary + width]
-            if pending.strip():
-                frames.append(bytes(pending) + b"\n\n")
-            if time.monotonic() >= deadline:
-                raise native_module().NativeFailure("gemini_inference_timeout")
-            parsed = native_module().parse_sse(frames)
-        except native_module().NativeFailure as err:
-            timed_out = time.monotonic() >= deadline
-            code = "gemini_inference_timeout" if timed_out else err.code
-            action_fields = _action_url_fields(err.validation_url)
-            if code in (
-                "gemini_account_verification_required",
-                "gemini_account_ineligible",
-                "gemini_account_suspended",
-            ):
-                resolved_fields = self._resolve_verification_action_urls(
-                    snapshot,
-                    proxy_url=proxy_url,
-                    model=model,
-                    session=session,
-                    error_code=code,
-                    timeout=max(4, min(10, int(max(1.0, deadline - time.monotonic())))),
-                )
-                for k, v in resolved_fields.items():
-                    action_fields.setdefault(k, v)
-            self.finish_inference(
-                evidence,
-                "failed",
-                code,
-                detail=err.message,
-                upstream_reason=err.upstream_reason,
-                validation_url=action_fields.get("validation_url"),
-                appeal_url=action_fields.get("appeal_url"),
-            )
-            return {
-                "ok": False,
-                "error_code": code if code in ONBOARDING_ERROR_CODES else "gemini_inference_failed",
-                "error_message": err.message,
-                "upstream_reason": err.upstream_reason,
-                **action_fields,
-                "model": model,
-                "_evidence": (evidence, proxy_digest),
-            }
-        except (Failure, OSError, TimeoutError, ValueError) as err:
-            code = (
-                "gemini_inference_timeout"
-                if time.monotonic() >= deadline
-                else err.code
-                if isinstance(err, Failure) and err.code in ONBOARDING_ERROR_CODES
-                else "gemini_inference_failed"
-            )
-            action_fields = {}
-            if code in (
-                "gemini_account_verification_required",
-                "gemini_account_ineligible",
-                "gemini_account_suspended",
-            ):
-                action_fields = self._resolve_verification_action_urls(
-                    snapshot,
-                    proxy_url=proxy_url,
-                    model=model,
-                    session=session,
-                    error_code=code,
-                    timeout=max(4, min(10, int(max(1.0, deadline - time.monotonic())))),
-                )
-            self.finish_inference(
-                evidence,
-                "failed",
-                code,
-                validation_url=action_fields.get("validation_url"),
-                appeal_url=action_fields.get("appeal_url"),
-            )
-            return {
-                "ok": False,
-                "error_code": code,
-                **action_fields,
-                "model": model,
-            }
-        finally:
-            if conn is not None:
-                conn.close()
-            if session is not None and (evidence["state"] == "failed" or handle["cancel_event"].is_set()):
-                session.cancel_turn(handle.get("request_id", request_id))
-        text = parsed.get("text") if isinstance(parsed, dict) else None
-        if not isinstance(text, str) or not text.strip():
-            return {"ok": False, "error_code": "gemini_inference_invalid_output", "model": model}
-        latency_ms = int((time.monotonic() - started) * 1000)
-        self.finish_inference(evidence, "completed")
-        usage = parsed.get("usage") if isinstance(parsed.get("usage"), dict) else None
-        return {
-            "ok": True,
-            "model": model,
-            "reply_preview": text.strip(),
-            "usage": usage,
-            "latency_ms": latency_ms,
-            "_evidence": (evidence, proxy_digest),
-        }
-
     def commit_login_terminal(self, identifier, terminal):
         env = self.environments[identifier]
         if not profile_secrets(terminal.directory, self.env_uid(env)):
@@ -12407,8 +11536,6 @@ class Host:
                 raise Failure(503) from err
         env.update(auth_state="authorized", profile=terminal.attempt)
         self.touch_environment(env)
-        getattr(self, "_periodic_check_error_streaks", {}).pop(identifier, None)
-        getattr(self, "_reauth_confirm_streaks", {}).pop(identifier, None)
         getattr(self, "_warm_backoff", {}).pop(identifier, None)
         getattr(self, "_provision_next_at", {}).pop(identifier, None)
         self._clear_token_refresh_backoff_locked(identifier)
@@ -12635,28 +11762,47 @@ class Host:
         with self.lock:
             self._cleanup_locked()
 
-    def _cleanup_locked(self):
-        now_mono = time.monotonic()
-        for shard_id, shard in list(self.daemon_shards.items()):
-            if any(self.active_infers.get(acc_id) for acc_id in shard.members):
+    def _cleanup_locked(self, steps=None, deadline=None):
+        if steps is None:
+            steps = self._cleanup_steps_locked()
+        for _ in steps:
+            if deadline is not None and time.monotonic() >= deadline:
+                return steps
+
+    def _cleanup_steps_locked(self):
+        def timed(stage, fn, *args, **kwargs):
+            started = time.monotonic()
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                log_slow_cleanup(stage, started)
+
+        # Finish a finite round even if early workers become due again. Yield only
+        # between workers, then recheck identity and activity under the same lock.
+        groups = (self.daemon_shards, self.native_sessions)
+        workers = [(group, key, worker) for group in groups for key, worker in group.items()]
+        workers.sort(key=lambda item: getattr(item[2], "_last_health_at", 0.0))
+        for group, identifier, session in workers:
+            yield
+            if group.get(identifier) is not session:
                 continue
-            if not shard.is_alive():
-                self._stop_shard(shard_id)
-                self._record_shard_fault(shard_id)
+            now_mono = time.monotonic()
+            last_probe = getattr(session, "_last_health_at", 0.0)
+            if group is self.daemon_shards:
+                if any(self.active_infers.get(key) for key in session.members):
+                    continue
+                if session.is_alive():
+                    if now_mono - last_probe < NATIVE_HEALTH_POLL_INTERVAL:
+                        continue
+                    status = timed("shard_health", session.health, timeout=0.5)
+                    if (isinstance(status, dict) and status.get("ready") is True
+                            and status.get("needs_recovery") is not True):
+                        self._clear_shard_fault(identifier)
+                    if not session.is_severely_unhealthy():
+                        continue
+                timed("shard_close", self._stop_shard, identifier)
+                self._record_shard_fault(identifier)
                 continue
-            last_probe = getattr(shard, "_last_health_at", 0.0)
-            if now_mono - last_probe >= NATIVE_HEALTH_POLL_INTERVAL:
-                status = shard.health(timeout=0.5)
-                if (
-                    isinstance(status, dict)
-                    and status.get("ready") is True
-                    and status.get("needs_recovery") is not True
-                ):
-                    self._clear_shard_fault(shard_id)
-                if shard.is_severely_unhealthy():
-                    self._stop_shard(shard_id)
-                    self._record_shard_fault(shard_id)
-        for identifier, session in list(self.native_sessions.items()):
             if self.active_infers.get(identifier):
                 continue
             run_entry = self.runs.get(identifier)
@@ -12664,15 +11810,13 @@ class Host:
                 continue
             if not session.is_alive():
                 ever_ready = bool(getattr(session, "_ever_ready", False))
-                self.stop_native_session(identifier)
+                timed("session_close", self.stop_native_session, identifier)
                 if not ever_ready:
                     self._record_warm_failure_locked(identifier)
-                    self._schedule_reauth_check_locked(identifier)
                 self._schedule_warm_locked(identifier)
                 continue
-            last_probe = getattr(session, "_last_health_at", 0.0)
             if now_mono - last_probe >= NATIVE_HEALTH_POLL_INTERVAL:
-                status = session.health(timeout=0.5)
+                status = timed("session_health", session.health, timeout=0.5)
                 if (
                     isinstance(status, dict)
                     and status.get("ready") is True
@@ -12682,31 +11826,42 @@ class Host:
                 if session.is_severely_unhealthy():
                     diag_code = session_diagnostic(session)
                     ever_ready = bool(getattr(session, "_ever_ready", False))
-                    self.stop_native_session(identifier)
+                    timed("session_close", self.stop_native_session, identifier)
                     if not ever_ready or diag_code is not None:
                         self._record_warm_failure_locked(identifier)
-                        self._schedule_reauth_check_locked(identifier)
                     if diag_code is None:
                         self._schedule_warm_locked(identifier)
         for identifier, entry in list(self.runs.items()):
+            yield
+            if self.runs.get(identifier) is not entry:
+                continue
             if entry["process"] is None and time.monotonic() >= entry["deadline"]:
                 self.stop_run(identifier)
             else:
-                self.update_run(entry)
+                timed("run_update", self.update_run, entry)
+        yield
         if self.terminals or self.runs or self.native_sessions:
             try:
                 self.ensure_payload(legacy_install=False)
             except Failure:
                 for identifier in list(self.active_infers):
                     self.cancel_infer(identifier)
-                for identifier in list(self.runs):
-                    self.stop_run(identifier)
-                for identifier in list(self.native_sessions):
-                    self.stop_native_session(identifier)
-                for identifier in list(self.terminals):
-                    self.stop_terminal(identifier)
+                targets = (
+                    (self.runs, self.stop_run),
+                    (self.native_sessions, self.stop_native_session),
+                    (self.terminals, self.stop_terminal),
+                )
+                pending = [(group, key, obj, stop) for group, stop in targets for key, obj in group.items()]
+                for group, key, obj, stop in pending:
+                    yield
+                    if group.get(key) is obj:
+                        timed("payload_close", stop, key)
                 return
         for identifier, terminal in list(self.terminals.items()):
+            yield
+            if self.terminals.get(identifier) is not terminal:
+                continue
+            now_mono = time.monotonic()
             if (
                 terminal.login
                 and not terminal.alive()
@@ -12725,16 +11880,16 @@ class Host:
                 or not terminal.alive()
                 or not terminal.live_profile()
             ):
-                self.stop_terminal(identifier)
+                timed("terminal_close", self.stop_terminal, identifier)
             else:
                 try:
                     terminal.flush_input()
                 except OSError:
-                    self.stop_terminal(identifier)
+                    timed("terminal_close", self.stop_terminal, identifier)
         for identifier in list(self.environments):
-            if identifier not in self.native_sessions:
+            yield
+            if identifier in self.environments and identifier not in self.native_sessions:
                 self._schedule_warm_locked(identifier)
-            self._schedule_eligibility_probe_locked(identifier)
 
     def _post_auth_provision(self, env, proxy_url, *, egress_options=None):
         opts = normalize_egress_options(egress_options)
@@ -13392,16 +12547,17 @@ class Host:
         return {
             "id": env["id"],
             **({"slot": env["slot"]} if isinstance(env.get("slot"), int) else {}),
+            "credential_generation": env.get("business_evidence_generation"),
             "name": env["name"],
             "proxy_id": env["proxy_id"],
             "auth_state": env["auth_state"],
             "auth_method": method,
             **({"oauth_imported": True} if env.get("oauth_imported") else {}),
             "runtime_ready": runtime_ready,
-            "max_concurrency": env_concurrency(env),
-            "max_sessions": int(
-                self.runtime_policy.get("max_sessions_per_account", DEFAULT_MAX_SESSIONS)
-            ),
+            "max_concurrency": env_concurrency(env, self.runtime_policy),
+            "concurrency_override": env.get("concurrency_override", env.get("max_concurrency") is not None),
+            "max_sessions": env_capacity(env, self.runtime_policy, "max_sessions"),
+            "max_sessions_override": env.get("max_sessions_override", env.get("max_sessions") is not None),
             "active_slots": len(self.active_infers.get(env["id"], {})),
             "capabilities": list(FULL_CAPABILITIES if method == "api_key" else NATIVE_CAPABILITIES),
             "kernel_version": self.payload_version,
@@ -13527,7 +12683,6 @@ class Host:
         if (
             self.environments.get(env["id"]) is not live
             or self.business_inference_binding(live) != binding
-            or onboarding_gated(live)
         ):
             raise Failure(409, "gemini_environment_conflict")
         return live
@@ -13539,8 +12694,6 @@ class Host:
             if not isinstance(identifier, str) or identifier not in self.environments:
                 raise Failure(404)
             env = self.environments[identifier]
-            if onboarding_gated(env):
-                raise Failure(409, "gemini_environment_conflict")
             if body.get("proxy_id") != env["proxy_id"]:
                 raise Failure(409)
             proxy_url = body.get("proxy_url")
@@ -13606,8 +12759,6 @@ class Host:
         force_pull_models=False,
         refresh_target=None,
     ):
-        if onboarding_gated(env):
-            raise Failure(409, "gemini_environment_conflict")
         directory = self.directory / env["id"]
         opts = normalize_egress_options(egress_options)
         pull_kwargs = {"egress_options": opts} if opts else {}
@@ -13615,6 +12766,7 @@ class Host:
         if refresh_target is not None:
             pull_kwargs["refresh_target"] = refresh_target
         tier_changed = False
+        agy_rotated = False
         agy_refreshed = False
         if env.get("auth_method") == "api_key":
             api_key = json.loads((directory / "credential.json").read_bytes())[
@@ -13640,27 +12792,10 @@ class Host:
                     and not self.running(env["id"])
                     and env["id"] not in self.terminals
                 )
-            agy_refreshed = False
-            agy_non_auth_error = False
-            oauth_clients_configured = bool(
-                _resolve_host_oauth_clients(agy_path=self._agy_path())
-            )
-            if (
-                has_refresh
-                and is_expired
-                and can_run_agy
-                and not oauth_clients_configured
-            ):
+            if has_refresh and is_expired and can_run_agy:
+                refreshed_view = self.pull_models(env, proxy_url, allow_reauth_probe=True, **pull_kwargs)
                 agy_refreshed = True
-                try:
-                    self.pull_models(
-                        env, proxy_url, allow_reauth_probe=True, **pull_kwargs
-                    )
-                except Failure as error:
-                    if error.code != "gemini_oauth_required":
-                        agy_non_auth_error = True
-                except (OSError, subprocess.SubprocessError, ValueError, RuntimeError):
-                    agy_non_auth_error = True
+                agy_rotated = bool(refreshed_view.get("token_refreshed"))
             account = read_account(
                 self.env_uid(env),
                 proxy_url,
@@ -13670,71 +12805,16 @@ class Host:
                 agy_path=self._agy_path(),
                 **platform_kwargs,
             )
-            if (
-                account.get("state") == "reauth_required"
-                and account.get("error_kind") != "grant_revoked"
-                and has_refresh
-                and not agy_refreshed
-                and can_run_agy
-            ):
-                agy_refreshed = True
-                try:
-                    self.pull_models(
-                        env, proxy_url, allow_reauth_probe=True, **pull_kwargs
-                    )
-                    account = read_account(
-                        self.env_uid(env),
-                        proxy_url,
-                        "oauth",
-                        profile=directory / env["profile"],
-                        timeout=OAUTH_ACCOUNT_READ_TIMEOUT,
-                        agy_path=self._agy_path(),
-                        **platform_kwargs,
-                    )
-                except Failure as error:
-                    if error.code != "gemini_oauth_required":
-                        agy_non_auth_error = True
-                except (OSError, subprocess.SubprocessError, ValueError, RuntimeError):
-                    agy_non_auth_error = True
-            if account.get("state") == "reauth_required" and agy_non_auth_error:
-                account["state"] = "error"
-            if (
-                account.get("state") == "reauth_required"
-                and has_refresh
-                and account.get("error_kind") == "grant_revoked"
-                and not (periodic and env.get("auth_state") == "reauth_required")
-            ):
-                if REAUTH_CONFIRM_DELAY_SECS > 0:
-                    time.sleep(REAUTH_CONFIRM_DELAY_SECS)
-                confirm = read_account(
-                    self.env_uid(env),
-                    proxy_url,
-                    "oauth",
-                    profile=directory / env["profile"],
-                    timeout=OAUTH_ACCOUNT_READ_TIMEOUT,
-                    agy_path=self._agy_path(),
-                    **platform_kwargs,
-                )
-                if confirm.get("state") != "reauth_required":
-                    account = confirm
-                else:
-                    account = {**account, **confirm}
             prev_account_snap = (
                 env.get("account") if isinstance(env.get("account"), dict) else {}
             )
             prev_plan_id = prev_account_snap.get("plan_id")
             prev_plan = prev_account_snap.get("plan")
-            prev_elig_snap = prev_account_snap.get("eligibility")
             next_plan_id = account.get("plan_id") if isinstance(account, dict) else None
             next_plan = account.get("plan") if isinstance(account, dict) else None
             tier_changed = bool(
                 (next_plan_id and next_plan_id != prev_plan_id)
                 or (next_plan and next_plan != prev_plan)
-            )
-            eligibility_recovered = bool(
-                prev_elig_snap in BLOCKING_ACCOUNT_ELIGIBILITIES
-                and isinstance(account, dict)
-                and not account.get("eligibility")
             )
             if (
                 account.get("state") in ("ok", "partial")
@@ -13743,15 +12823,15 @@ class Host:
                     not env.get("call_models")
                     or force_pull_models
                     or tier_changed
-                    or eligibility_recovered
                 )
                 and not agy_refreshed
                 and can_run_agy
             ):
                 try:
-                    self.pull_models(
+                    refreshed_view = self.pull_models(
                         env, proxy_url, allow_reauth_probe=True, **pull_kwargs
                     )
+                    agy_rotated = bool(refreshed_view.get("token_refreshed"))
                     agy_refreshed = True
                 except (
                     Failure,
@@ -13761,99 +12841,18 @@ class Host:
                     RuntimeError,
                 ):
                     pass
-        token_refreshed = False
+        token_refreshed = agy_rotated
         token_refresh_failed = False
         if isinstance(account, dict):
-            token_refreshed = bool(account.pop("token_refreshed", False))
+            token_refreshed = bool(account.pop("token_refreshed", False)) or agy_rotated
             token_refresh_failed = bool(account.pop("token_refresh_failed", False))
         # The probes above may run without host.lock (the background re-auth
         # check keeps network I/O and agy outside it, #1674). Every shared-state
         # change below needs the lock; RLock keeps locked callers unaffected.
         with self.lock:
             env = self._refresh_target_locked(env, refresh_target)
-            if self.environments.get(env["id"]) is not env or onboarding_gated(env):
+            if self.environments.get(env["id"]) is not env:
                 return self.view(env)
-            prev_eligibility = (env.get("account") or {}).get("eligibility")
-            prev_verified_at = (env.get("account") or {}).get("eligibility_verified_at")
-            last_entry = self.last_inference.get(env["id"])
-            inference_proven = bool(
-                (
-                    last_entry
-                    and last_entry[0] == self.inference_binding(env)
-                    and isinstance(last_entry[1], dict)
-                    and last_entry[1].get("state") == "completed"
-                )
-                or prev_verified_at
-            )
-            if inference_proven and (
-                account.get("eligibility") in ("verification_required", "client_unsupported")
-                or (
-                    account.get("eligibility") is None
-                    and "validation_url" in account
-                )
-            ):
-                account.pop("eligibility", None)
-                account.pop("validation_url", None)
-                account.pop("appeal_url", None)
-                account.pop("upstream_reason", None)
-                account.pop("error_code", None)
-                account.pop("error_message", None)
-                account.pop("http_status", None)
-                account["eligibility_verified_at"] = prev_verified_at or now()
-            streaks = getattr(self, "_periodic_check_error_streaks", None)
-            if streaks is None:
-                streaks = {}
-                self._periodic_check_error_streaks = streaks
-            reauth_streaks = getattr(self, "_reauth_confirm_streaks", None)
-            if reauth_streaks is None:
-                reauth_streaks = {}
-                self._reauth_confirm_streaks = reauth_streaks
-            if (
-                periodic
-                and account.get("state") == "reauth_required"
-                and account.get("error_kind") == "grant_revoked"
-                and env.get("auth_state") == "authorized"
-            ):
-                reauth_streak = reauth_streaks.get(env["id"], 0) + 1
-                reauth_streaks[env["id"]] = reauth_streak
-                if reauth_streak < REAUTH_CONFIRM_THRESHOLD:
-                    account = {**account, "state": "error"}
-            elif account.get("state") != "reauth_required":
-                reauth_streaks.pop(env["id"], None)
-            is_transient_error = (
-                account.get("state") == "error"
-                and not account.get("eligibility")
-                and account.get("error_code") != "gemini_oauth_client_mismatch"
-                and (
-                    account.get("http_status") in (0, 502, 503, 504)
-                    or account.get("error_code") in TRANSIENT_ACCOUNT_CHECK_ERROR_CODES
-                )
-            )
-            if (
-                periodic
-                and is_transient_error
-                and isinstance(env.get("account"), dict)
-                and env["account"].get("state") in ("ok", "partial")
-            ):
-                streak = streaks.get(env["id"], 0) + 1
-                streaks[env["id"]] = streak
-                if streak < PERIODIC_CHECK_TRANSIENT_ERROR_THRESHOLD:
-                    previous = env["account"]
-                    if not previous.get("data_at"):
-                        previous["data_at"] = previous.get("checked_at")
-                    previous["checked_at"] = account["checked_at"]
-                    if token_refresh_failed:
-                        self._record_token_refresh_failure_locked(
-                            env["id"], http_status=account.get("http_status")
-                        )
-                    self.touch_environment(env, invalidate_business=False)
-                    self.save()
-                    view = self.view(env)
-                    if token_refresh_failed:
-                        view["token_refresh_failed"] = True
-                    return view
-            elif account.get("state") != "error" or not periodic or not is_transient_error:
-                streaks.pop(env["id"], None)
             if account.get("state") in ("error", "reauth_required") and env.get("account"):
                 previous = env["account"]
                 if previous.get("state") in ("ok", "partial") and not previous.get(
@@ -13866,7 +12865,6 @@ class Host:
                     "error_message",
                     "error_kind",
                     "http_status",
-                    "eligibility",
                     "upstream_reason",
                     "validation_url",
                     "appeal_url",
@@ -13922,16 +12920,13 @@ class Host:
                             account["usage_probed_at"] = prev_account["usage_probed_at"]
                         if prev_account.get("usage_probe_error") is not None:
                             account["usage_probe_error"] = prev_account["usage_probe_error"]
+                # The account read can predate a model pull or a concurrent usage probe.
+                if env.get("profile") and not env.get("oauth_imported"):
+                    expiry = self._profile_expiry_iso(env)
+                    if expiry is not None:
+                        account["expires_at"] = expiry
                 env["account"] = account
-            previous_auth_state = env["auth_state"]
-            if account.get("state") == "reauth_required":
-                self.stop_run(env["id"])
-                self.stop_native_session(env["id"])
-                self._clear_runtime_proxy(env["id"])
-                self.stop_terminal(env["id"])
-                env["auth_state"] = "reauth_required"
-            elif account.get("state") in ("ok", "partial"):
-                env["auth_state"] = "authorized"
+            if account.get("state") in ("ok", "partial"):
                 if (
                     auto_pull_models
                     and env.get("auth_method", "oauth") == "oauth"
@@ -13945,27 +12940,17 @@ class Host:
                     ]
                     if discovered:
                         env["call_models"] = discovered
-            self.touch_environment(
-                env, invalidate_business=env["auth_state"] != previous_auth_state
-            )
+            self.touch_environment(env, invalidate_business=False)
             self._sync_account_meta_into_computer_profile(env)
             self.save()
-            new_eligibility = (env.get("account") or {}).get("eligibility")
             existing_session = self.native_sessions.get(env["id"])
             session_poisoned = (
                 existing_session is not None
                 and session_diagnostic(existing_session) is not None
             )
-            if (
-                (prev_eligibility != new_eligibility or session_poisoned)
-                and not self.running(env["id"])
-            ):
+            if session_poisoned and not self.running(env["id"]):
                 self.stop_native_session(env["id"])
-                if (
-                    new_eligibility not in BLOCKING_ACCOUNT_ELIGIBILITIES
-                    and env.get("auth_state") == "authorized"
-                ):
-                    self._schedule_warm_locked(env["id"], force=True)
+                self._schedule_warm_locked(env["id"], force=True)
             if token_refreshed:
                 self._clear_token_refresh_backoff_locked(env["id"])
             elif token_refresh_failed:
@@ -13980,8 +12965,6 @@ class Host:
                 view["token_refreshed"] = True
             if token_refresh_failed:
                 view["token_refresh_failed"] = True
-        if token_refreshed:
-            self._sync_live_runtime_token(env)
         return view
 
     def _run_license_prewarm_batch(self, envs, *, max_workers=None):
@@ -14201,74 +13184,6 @@ class Host:
             "ttl_ms": 30000,
         }
 
-    def resolve_validation_url_request(self, body):
-        self._reject_if_maintenance_draining()
-        identifier = body.get("id") if isinstance(body, dict) else None
-        if not isinstance(identifier, str) or not ID.fullmatch(identifier):
-            raise Failure(400)
-        with self.lock:
-            env = self.environments.get(identifier)
-            if env is None:
-                raise Failure(404)
-            proxy_url = body.get("proxy_url") if isinstance(body, dict) else None
-            if proxy_url is not None:
-                if body.get("proxy_id") != env["proxy_id"]:
-                    raise Failure(409)
-                proxy_config(proxy_url)
-                verify_proxy_sha256(body, proxy_url)
-                egress_opts = normalize_egress_options(body.get("egress_options"))
-                self._remember_runtime_proxy(env, proxy_url, egress_opts)
-            snapshot = dict(env)
-            binding = self.business_evidence_identity(env)
-            model = body.get("model") if isinstance(body, dict) and isinstance(body.get("model"), str) else None
-        action_fields = self._resolve_verification_action_urls(
-            snapshot,
-            proxy_url=proxy_url,
-            model=model,
-            timeout=15,
-        )
-        with self.lock:
-            current = self.environments.get(identifier)
-            if current is None:
-                raise Failure(404)
-            if action_fields and self.business_evidence_identity(current) == binding:
-                changed = False
-                acc = current.get("account")
-                if not isinstance(acc, dict):
-                    acc = {}
-                    current["account"] = acc
-                for field_key in ("validation_url", "appeal_url"):
-                    val = action_fields.get(field_key)
-                    if val and acc.get(field_key) != val:
-                        acc[field_key] = val
-                        changed = True
-                ob = current.get("onboarding")
-                steps = ob.get("steps") if isinstance(ob, dict) else None
-                if isinstance(steps, dict):
-                    for step in steps.values():
-                        if not isinstance(step, dict) or step.get("status") != "failed":
-                            continue
-                        if step.get("error_code") not in (
-                            "gemini_account_verification_required",
-                            "gemini_account_suspended",
-                            "gemini_account_ineligible",
-                        ):
-                            continue
-                        for field_key in ("validation_url", "appeal_url"):
-                            val = action_fields.get(field_key)
-                            if val and not step.get(field_key):
-                                step[field_key] = val
-                                changed = True
-                if changed:
-                    self.touch_environment(current, invalidate_business=False)
-                    self.save()
-            return {
-                "validation_url": action_fields.get("validation_url"),
-                "appeal_url": action_fields.get("appeal_url"),
-                "onboarding": self.onboarding_view(current),
-                "environment": self.view(current),
-            }
-
     def token_refresh_request(self, body, *, locked=False):
         self._reject_if_maintenance_draining()
         identifier = body.get("id") if isinstance(body, dict) else None
@@ -14280,14 +13195,11 @@ class Host:
         except (TypeError, ValueError):
             skew_seconds = TOKEN_REFRESH_SKEW_SECONDS
         force = bool(body.get("force"))
-        periodic = bool(body.get("periodic"))
 
         def _prepare():
             env = self.environments.get(identifier)
             if env is None:
                 raise Failure(404)
-            if onboarding_gated(env):
-                raise Failure(409, "gemini_environment_conflict")
             if body.get("proxy_id") != env["proxy_id"]:
                 raise Failure(409)
             proxy_url = body.get("proxy_url")
@@ -14377,189 +13289,36 @@ class Host:
                         None,
                     )
             refreshing.add(identifier)
-            return (
-                None,
-                (
-                    env,
-                    self.env_uid(env),
-                    self.directory / env["id"] / env["profile"],
-                    proxy_url,
-                ),
-            )
+            return None, (env, proxy_url, egress_opts, self.business_inference_binding(env))
 
-        if locked:
+        with self.lock:
             early, target = _prepare()
-        else:
-            with self.lock:
-                early, target = _prepare()
         if early is not None:
             return early
-        env, uid, profile_path, proxy_url = target
-
+        env, proxy_url, opts, binding = target
         try:
-            res = read_account(
-                uid,
-                proxy_url,
-                "oauth-token-refresh",
-                profile=profile_path,
-                timeout=20,
-                agy_path=self._agy_path(),
-                skew_seconds=skew_seconds,
-                force=force,
+            # Use the same isolated agy session and profile writeback as `models`.
+            view = self.pull_models(
+                env, proxy_url, allow_reauth_probe=True, egress_options=opts,
+                refresh_target=(env, binding),
             )
-            if (
-                res.get("state") == "reauth_required"
-                and res.get("error_kind") == "grant_revoked"
-            ):
-                if REAUTH_CONFIRM_DELAY_SECS > 0:
-                    time.sleep(REAUTH_CONFIRM_DELAY_SECS)
-                confirm = read_account(
-                    uid,
-                    proxy_url,
-                    "oauth-token-refresh",
-                    profile=profile_path,
-                    timeout=20,
-                    agy_path=self._agy_path(),
-                    skew_seconds=skew_seconds,
-                    force=True,
-                )
-                if confirm.get("state") != "reauth_required":
-                    res = confirm
-                else:
-                    res = {**res, **confirm}
-
-            def _commit():
-                current = self.environments.get(identifier)
-                if current is not env:
-                    raise Failure(404)
-                if onboarding_gated(current):
-                    raise Failure(409, "gemini_environment_conflict")
-                reauth_streaks = getattr(self, "_reauth_confirm_streaks", None)
-                if reauth_streaks is None:
-                    reauth_streaks = {}
-                    self._reauth_confirm_streaks = reauth_streaks
-                state = res.get("state")
-                if state == "ok":
-                    reauth_streaks.pop(identifier, None)
-                    getattr(self, "_periodic_check_error_streaks", {}).pop(identifier, None)
-                    self._clear_token_refresh_backoff_locked(identifier)
-                    changed = False
-                    sync_target = None
-                    if res.get("refreshed"):
-                        if isinstance(current.get("account"), dict) and res.get("expires_at") is not None:
-                            current["account"]["expires_at"] = res["expires_at"]
-                        if current.get("auth_state") == "reauth_required":
-                            current["auth_state"] = "authorized"
-                        changed = True
-                        sync_target = current
-                    if changed:
-                        self.touch_environment(current, invalidate_business=False)
-                        self.save()
-                    return (
-                        {
-                            "ok": True,
-                            "id": identifier,
-                            "state": "ok",
-                            "refreshed": bool(res.get("refreshed")),
-                            "skipped": bool(res.get("skipped")),
-                            **({"reason": res["reason"]} if res.get("reason") else {}),
-                            **({"expires_at": res["expires_at"]} if res.get("expires_at") is not None else {}),
-                            "environment": self.view(current),
-                        },
-                        sync_target,
-                    )
-                if state == "reauth_required":
-                    if (
-                        periodic
-                        and res.get("error_kind") == "grant_revoked"
-                        and current.get("auth_state") == "authorized"
-                    ):
-                        streak = reauth_streaks.get(identifier, 0) + 1
-                        reauth_streaks[identifier] = streak
-                        if streak < REAUTH_CONFIRM_THRESHOLD:
-                            self._record_token_refresh_failure_locked(
-                                identifier, http_status=res.get("http_status")
-                            )
-                            return (
-                                {
-                                    "ok": False,
-                                    "id": identifier,
-                                    "state": "error",
-                                    "refreshed": False,
-                                    "debounced": True,
-                                    "error_code": res.get("error_code") or "gemini_oauth_required",
-                                    "error_message": res.get("error_message"),
-                                    "http_status": res.get("http_status") or 401,
-                                    "environment": self.view(current),
-                                },
-                                None,
-                            )
-                    self._clear_token_refresh_backoff_locked(identifier)
-                    self.stop_run(identifier)
-                    self.stop_native_session(identifier)
-                    self._clear_runtime_proxy(identifier)
-                    self.stop_terminal(identifier)
-                    current["auth_state"] = "reauth_required"
-                    acc = dict(current.get("account") or {})
-                    if acc.get("state") in ("ok", "partial") and not acc.get("data_at"):
-                        acc["data_at"] = acc.get("checked_at")
-                    acc["state"] = "reauth_required"
-                    acc["checked_at"] = res.get("checked_at") or now()
-                    for err_key in ("error_code", "error_message", "error_kind", "http_status"):
-                        if res.get(err_key) is not None:
-                            acc[err_key] = res[err_key]
-                    current["account"] = acc
-                    self.touch_environment(current, invalidate_business=True)
-                    self.save()
-                    return (
-                        {
-                            "ok": False,
-                            "id": identifier,
-                            "state": "reauth_required",
-                            "refreshed": False,
-                            "error_code": res.get("error_code") or "gemini_oauth_required",
-                            "error_message": res.get("error_message"),
-                            "http_status": res.get("http_status") or 401,
-                            "environment": self.view(current),
-                        },
-                        None,
-                    )
-                self._record_token_refresh_failure_locked(
-                    identifier, http_status=res.get("http_status")
-                )
-                return (
-                    {
-                        "ok": False,
-                        "id": identifier,
-                        "state": "error",
-                        "refreshed": False,
-                        "error_code": res.get("error_code") or "gemini_proxy_error",
-                        "error_message": res.get("error_message"),
-                        "http_status": res.get("http_status") or 502,
-                        "environment": self.view(current),
-                    },
-                    None,
-                )
-
-            if locked:
-                payload, sync_target = _commit()
-            else:
-                with self.lock:
-                    payload, sync_target = _commit()
-            if sync_target is not None:
-                self._sync_live_runtime_token(sync_target)
-            return payload
+            with self.lock:
+                self._clear_token_refresh_backoff_locked(identifier)
+            return {
+                "ok": True, "id": identifier, "state": "ok",
+                "refreshed": bool(view.get("token_refreshed")),
+                "environment": view,
+            }
+        except Failure as error:
+            with self.lock:
+                self._record_token_refresh_failure_locked(identifier, http_status=error.status)
+            return {
+                "ok": False, "id": identifier, "state": "error",
+                "refreshed": False, "error_code": error.code, "http_status": error.status,
+            }
         finally:
-            def _finish_refresh():
-                refreshing = getattr(self, "_token_refreshing", None)
-                if isinstance(refreshing, set):
-                    refreshing.discard(identifier)
-
-            if locked:
-                _finish_refresh()
-            else:
-                with self.lock:
-                    _finish_refresh()
+            with self.lock:
+                self._token_refreshing.discard(identifier)
 
     def _read_small_text_in_dir_fd(self, dir_fd, name, *, max_bytes=_MAX_SYSFILE_BYTES):
         try:
@@ -14980,6 +13739,7 @@ class Host:
             installation_id=env_installation_id(env),
         )
         env["profile"] = new_profile_id
+        self._onboarding_token_exchanged_locked(env)
         env.pop("oauth_imported", None)
         env["auth_state"] = "authorized"
         env["account"] = account
@@ -14992,8 +13752,6 @@ class Host:
             env["call_models"] = discovered
         elif proxy_changed:
             env.pop("call_models", None)
-        getattr(self, "_periodic_check_error_streaks", {}).pop(identifier, None)
-        getattr(self, "_reauth_confirm_streaks", {}).pop(identifier, None)
         self._clear_token_refresh_backoff_locked(identifier)
         self._sync_account_meta_into_computer_profile(env)
         self.touch_environment(env, invalidate_business=True)
@@ -15009,8 +13767,7 @@ class Host:
             pass
         self._remember_runtime_proxy(env, proxy_url, egress_options)
         self._schedule_provision_locked(identifier, proxy_url, egress_options)
-        if account.get("eligibility") not in BLOCKING_ACCOUNT_ELIGIBILITIES:
-            self._schedule_warm_locked(identifier, force=True)
+        self._schedule_warm_locked(identifier, force=True)
         return self.view(env)
 
     def enable_environment(self, env):
@@ -15043,8 +13800,6 @@ class Host:
                 and (health.get("has_access") or health.get("has_refresh"))
                 else "reauth_required"
             )
-        getattr(self, "_periodic_check_error_streaks", {}).pop(identifier, None)
-        getattr(self, "_reauth_confirm_streaks", {}).pop(identifier, None)
         env["auth_state"] = target_state
         self.touch_environment(env, invalidate_business=True)
         self.save()
@@ -15065,8 +13820,6 @@ class Host:
             return self.usage_probe_request(body, locked=False)
         if operation == "token-refresh":
             return self.token_refresh_request(body, locked=False)
-        if operation == "resolve-validation-url":
-            return self.resolve_validation_url_request(body)
         if operation == "onboarding-step":
             # Takes the lock only around its own state reads/writes (long network work), and
             # holds the shared maintenance lock like every mutating operation.
@@ -15125,7 +13878,10 @@ class Host:
                 self._check_admission_locked(env)
                 if self.environments.get(identifier) is not env:
                     raise Failure(409, "gemini_environment_conflict")
-            return {"allowed": True}
+                return {
+                    "allowed": True,
+                    "credential_generation": env.get("business_evidence_generation"),
+                }
         finally:
             elapsed_ms = int((time.monotonic() - started) * 1000)
             if elapsed_ms >= 100:
@@ -15323,6 +14079,8 @@ class Host:
         if operation == "daemon-status":
             return self.daemon_status()
         if operation == "apply-policy":
+            if "apply_capacity" in body:
+                return self._apply_capacity(body["policy"]["capacity_defaults"], body["apply_capacity"] is True)
             return self.apply_runtime_policy(body.get("policy", body))
         if operation == "daemon-action":
             return self.daemon_action(body)
@@ -15403,16 +14161,11 @@ class Host:
             ):
                 raise Failure(400)
             raw_concurrency = body.get("max_concurrency")
-            if raw_concurrency is None:
-                max_concurrency = int(
-                    self.runtime_policy.get(
-                        "max_concurrency_per_account", DEFAULT_ENV_CONCURRENCY
-                    )
-                )
-            elif type(raw_concurrency) is int and 1 <= raw_concurrency <= MAX_CONCURRENCY:
-                max_concurrency = raw_concurrency
-            else:
+            if raw_concurrency is not None and (type(raw_concurrency) is not int or not 1 <= raw_concurrency <= MAX_CONCURRENCY):
                 raise Failure(400, "gemini_invalid_concurrency")
+            raw_sessions = body.get("max_sessions")
+            if raw_sessions is not None and (type(raw_sessions) is not int or not 1 <= raw_sessions <= 256):
+                raise Failure(400, "gemini_invalid_sessions")
             imported = body.get("oauth_account")
             credential = None
             refresh_credential = None
@@ -15640,7 +14393,10 @@ class Host:
                 "name": name.strip(),
                 "proxy_id": proxy_id,
                 "slot": slot,
-                "max_concurrency": max_concurrency,
+                "max_concurrency": raw_concurrency,
+                "concurrency_override": raw_concurrency is not None,
+                "max_sessions": raw_sessions,
+                "max_sessions_override": raw_sessions is not None,
                 "auth_method": method,
                 "auth_state": (
                     "authorized"
@@ -15679,6 +14435,7 @@ class Host:
                         installation_id=env_installation_id(env),
                     )
                     env["profile"] = profile_id
+                    self._onboarding_token_exchanged_locked(env)
                 elif credential:
                     private_json(directory / "oauth-import.json", credential)
                 self.environments[identifier] = env
@@ -15687,8 +14444,7 @@ class Host:
                     egress_opts = normalize_egress_options(body.get("egress_options"))
                     self._remember_runtime_proxy(env, proxy_url, egress_opts)
                     self._schedule_provision_locked(identifier, proxy_url, egress_opts)
-                    if account.get("eligibility") not in BLOCKING_ACCOUNT_ELIGIBILITIES:
-                        self._schedule_warm_locked(identifier)
+                    self._schedule_warm_locked(identifier)
             except OSError:
                 self.environments.pop(identifier, None)
                 shutil.rmtree(directory)
@@ -15699,7 +14455,7 @@ class Host:
             raise Failure(404)
         env = self.environments[identifier]
         if operation in ("logout", "delete", "disable", "license-clear", "authorize-rt", "proxy-bind") and (
-            identifier in self._onboarding_active() or identifier in getattr(self, "_smoke_draining", ())
+            identifier in self._onboarding_active()
         ):
             raise Failure(409, "gemini_operation_busy")
         # The account helper may rotate a token directly in the profile. Fence
@@ -15709,8 +14465,6 @@ class Host:
             "fingerprint-reset", "terminal-start", "models",
         ):
             raise Failure(409, "gemini_operation_busy")
-        if operation in ("models", "test-chat") and onboarding_gated(env):
-            raise Failure(409, "gemini_environment_conflict")
         if operation == "get":
             self.inspect_payload()
             return {
@@ -15720,14 +14474,6 @@ class Host:
                 "payload_mode": self.payload_mode,
                 "payload_issue": self.payload_issue,
             }
-        if operation == "clear-eligibility":
-            verified = bool(body.get("verified"))
-            cleared = self._clear_eligibility_on_inference_success_locked(
-                identifier,
-                force_verify=verified,
-                mark_verified=verified,
-            )
-            return {**self.view(env), "cleared": cleared}
         if operation == "license-machine-code":
             return self.run_craggemini_license_cli(env, ["--license-machine-code"])
         if operation == "license-activate":
@@ -15751,8 +14497,19 @@ class Host:
         if operation == "fingerprint-reset":
             return self.reset_fingerprint(env, body)
         if operation == "concurrency-set":
-            raw_concurrency = body.get("max_concurrency")
-            if type(raw_concurrency) is not int or not 1 <= raw_concurrency <= MAX_CONCURRENCY:
+            changes = {}
+            for field, marker, limit in (
+                ("max_concurrency", "concurrency_override", MAX_CONCURRENCY),
+                ("max_sessions", "max_sessions_override", 256),
+            ):
+                if field not in body:
+                    continue
+                value = body[field]
+                if value is not None and (type(value) is not int or not 1 <= value <= limit):
+                    raise Failure(400, "gemini_invalid_concurrency")
+                changes[field] = value
+                changes[marker] = value is not None
+            if not changes:
                 raise Failure(400, "gemini_invalid_concurrency")
             run_entry = self.runs.get(identifier)
             run_active = bool(run_entry and run_entry["process"] is not None)
@@ -15761,58 +14518,17 @@ class Host:
                 or identifier in self.terminals
             ):
                 raise Failure(409, "gemini_operation_busy")
-            if env_concurrency(env) != raw_concurrency:
-                has_active_infer = bool(self.active_infers.get(identifier))
-                scaled_live = False
-                shard_id = self._account_shard_map.get(identifier)
-                shard = self.daemon_shards.get(shard_id) if shard_id else None
-                if shard is not None and shard.is_alive() and identifier in shard.members:
-                    st, _ = native_module().worker_json_request(
-                        shard.socket_path,
-                        shard.native_token,
-                        "POST",
-                        f"/internal/v1/accounts/{identifier}/scale",
-                        {
-                            "runnable_slots": raw_concurrency,
-                            "max_concurrency": raw_concurrency,
-                            "min_warm_slots": min(
-                                raw_concurrency, self.runtime_policy["min_warm_slots"]
-                            ),
-                            "idle_ttl_secs": self.runtime_policy["session_idle_ttl_secs"],
-                        },
-                        timeout=5.0,
-                    )
-                    if st == 200:
-                        shard.members[identifier]["max_concurrency"] = raw_concurrency
-                        scaled_live = True
-                session = self.native_sessions.get(identifier)
-                if not scaled_live and session is not None and session.is_alive():
-                    st, _ = native_module().worker_json_request(
-                        session.socket_path,
-                        session.native_token,
-                        "POST",
-                        f"/internal/v1/accounts/{identifier}/scale",
-                        {
-                            "runnable_slots": raw_concurrency,
-                            "max_concurrency": raw_concurrency,
-                            "min_warm_slots": min(
-                                raw_concurrency, self.runtime_policy["min_warm_slots"]
-                            ),
-                            "idle_ttl_secs": self.runtime_policy["session_idle_ttl_secs"],
-                        },
-                        timeout=5.0,
-                    )
-                    if st == 200:
-                        session.max_concurrency = raw_concurrency
-                        scaled_live = True
-                if not scaled_live and not has_active_infer:
-                    self.stop_native_session(identifier)
-                self.save_environment(
-                    env,
-                    {**env, "max_concurrency": raw_concurrency, "updated_at": now()},
-                )
-                if not scaled_live and not has_active_infer:
-                    self._schedule_warm_locked(identifier, force=True)
+            updated = {**env, **changes, "updated_at": now()}
+            previous = env_concurrency(env, self.runtime_policy)
+            desired = env_concurrency(updated, self.runtime_policy)
+            if previous != desired and not self._scale_capacity(identifier, desired):
+                raise Failure(409, "gemini_operation_busy")
+            try:
+                self.save_environment(env, updated)
+            except OSError:
+                if previous != desired:
+                    self._scale_capacity(identifier, previous)
+                raise
             return self.view(env)
         if operation in ("test-chat-status", "test-chat-cancel"):
             return self.run_request(operation, identifier, body)
@@ -15843,8 +14559,6 @@ class Host:
                     shutil.rmtree(profile)
                 except FileNotFoundError:
                     pass
-            getattr(self, "_periodic_check_error_streaks", {}).pop(identifier, None)
-            getattr(self, "_reauth_confirm_streaks", {}).pop(identifier, None)
             self._clear_token_refresh_backoff_locked(identifier)
             env.pop("account", None)
             env.pop("call_models", None)
@@ -15865,8 +14579,6 @@ class Host:
             self.touch_environment(env)
             self.save()
             if operation == "delete":
-                getattr(self, "_periodic_check_error_streaks", {}).pop(identifier, None)
-                getattr(self, "_reauth_confirm_streaks", {}).pop(identifier, None)
                 self._clear_token_refresh_backoff_locked(identifier)
                 self._invalidate_license_cache(identifier)
                 shutil.rmtree(self.directory / identifier)
@@ -16123,7 +14835,7 @@ class Host:
 
     @staticmethod
     def _check_admission_locked(env):
-        if not env or env.get("auth_state") != "authorized" or onboarding_gated(env):
+        if not env or env.get("auth_state") != "authorized":
             raise Failure(409, "gemini_environment_conflict")
 
     def _begin_infer(self, body):
@@ -16306,16 +15018,6 @@ class Host:
                     upstream_reason=error_meta.get("upstream_reason"),
                     validation_url=error_meta.get("validation_url"),
                 )
-                if final_state == "completed":
-                    self._clear_eligibility_on_inference_success_locked(identifier)
-                elif final_state == "failed":
-                    self._clear_eligibility_verified_on_failure_locked(
-                        identifier,
-                        final_code,
-                        detail=error_meta.get("detail"),
-                        upstream_reason=error_meta.get("upstream_reason"),
-                        validation_url=error_meta.get("validation_url"),
-                    )
 
     @staticmethod
     def _parse_google_duration_ms(raw):
@@ -16528,7 +15230,7 @@ class Host:
         identifier = ctx["identifier"]
         egress_opts = normalize_egress_options(ctx.get("egress_options"))
         egress_key = egress_fingerprint(ctx["proxy_url"], egress_opts)
-        desired_concurrency = env_concurrency(ctx["env"])
+        desired_concurrency = env_concurrency(ctx["env"], self.runtime_policy)
         with self._session_lock(identifier):
             with self.lock:
                 self._remember_runtime_proxy(ctx["env"], ctx["proxy_url"], egress_opts)
@@ -16809,13 +15511,8 @@ class Host:
                 )
                 and getattr(error, "status", None) not in (400, 413, 422, 499)
             )
-            diagnostic = (
-                session.native_diagnostic.poll(final=True)
-                if session.native_diagnostic is not None
-                else None
-            )
-            code = diagnostic or error.code
-            raw_msg = None if diagnostic is not None else error.message
+            code = error.code
+            raw_msg = error.message
             if isinstance(raw_msg, str) and raw_msg:
                 redacted_msg = self._redact_bytes(raw_msg.encode("utf-8", "replace"), creds).decode(
                     "utf-8", "replace"
@@ -16823,36 +15520,12 @@ class Host:
                 safe_msg = _sanitize_host_error_detail(redacted_msg)
             else:
                 safe_msg = None
-            upstream_reason = None if diagnostic is not None else getattr(error, "upstream_reason", None)
+            upstream_reason = getattr(error, "upstream_reason", None)
             action_fields = _action_url_fields(getattr(error, "validation_url", None))
-            if code in (
-                "gemini_account_verification_required",
-                "gemini_account_ineligible",
-                "gemini_account_suspended",
-            ):
-                resolved_fields = self._resolve_verification_action_urls(
-                    ctx.get("env") or {},
-                    proxy_url=ctx.get("proxy_url"),
-                    model=ctx.get("model"),
-                    session=session,
-                    error_code=code,
-                )
-                for k, v in resolved_fields.items():
-                    action_fields.setdefault(k, v)
-            limit = None if diagnostic is not None else getattr(error, "limit", None)
-            actual = None if diagnostic is not None else getattr(error, "actual", None)
-            if code in (
-                "gemini_location_unsupported",
-                "gemini_account_verification_required",
-                "gemini_client_unsupported",
-                "gemini_account_ineligible",
-                "gemini_account_suspended",
-            ):
-                status = 403
-                message = safe_msg
-            else:
-                status = error.status or 502
-                message = safe_msg or error.message
+            limit = getattr(error, "limit", None)
+            actual = getattr(error, "actual", None)
+            status = getattr(error, "upstream_status", None) or error.status or 502
+            message = safe_msg
             ctx["error_meta"] = {
                 "detail": safe_msg,
                 "upstream_reason": upstream_reason,
@@ -17036,7 +15709,6 @@ class ControlHandler(BaseHTTPRequestHandler):
                 "create",
                 "authorize-rt",
                 "refresh",
-                "clear-eligibility",
                 "token-refresh",
                 "disable",
                 "enable",
@@ -17077,7 +15749,6 @@ class ControlHandler(BaseHTTPRequestHandler):
                 "onboarding-get",
                 "onboarding-reset",
                 "onboarding-step",
-                "resolve-validation-url",
             }:
                 raise Failure(404)
             if operation == "onboarding-step":
@@ -17201,6 +15872,12 @@ def remove_stale_socket(path):
     raise RuntimeError("Gemini socket already has a listener")
 
 
+def log_slow_cleanup(stage, started):
+    elapsed = time.monotonic() - started
+    if elapsed >= 0.25:
+        print(f"Gemini host cleanup stage={stage} elapsed_ms={int(elapsed * 1000)}", file=sys.stderr)
+
+
 def main():
     parser = argparse.ArgumentParser()
     for name in ("state", "payload", "public-key", "egress", "socket"):
@@ -17300,13 +15977,22 @@ def main():
                 )
                 with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notify:
                     notify.sendto(b"READY=1", address)
+            cleanup_steps = None
             last_cleanup = time.monotonic()
             while not stop:
                 server.handle_request()
                 now_mono = time.monotonic()
                 if now_mono - last_cleanup >= 0.25:
-                    last_cleanup = now_mono
-                    host.cleanup()
+                    acquired = host.lock.acquire(timeout=0.25)
+                    try:
+                        log_slow_cleanup("lock_wait", now_mono)
+                        if acquired:
+                            cleanup_steps = host._cleanup_locked(cleanup_steps, now_mono + 0.25)
+                    finally:
+                        if acquired:
+                            host.lock.release()
+                        log_slow_cleanup("slice", now_mono)
+                        last_cleanup = time.monotonic()
     finally:
         try:
             host.close()

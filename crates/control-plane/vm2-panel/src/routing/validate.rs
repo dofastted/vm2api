@@ -487,12 +487,6 @@ pub fn gemini(body: &Value) -> VResult {
                 "gemini.pool.session_idle_ttl_secs 必须是 0 或 10 到 86400 之间的整数",
             ),
             (
-                "eligibility_probe_interval_secs",
-                30.0,
-                3_600.0,
-                "gemini.pool.eligibility_probe_interval_secs 必须是 0 或 30 到 3600 之间的整数",
-            ),
-            (
                 "account_check_interval_secs",
                 60.0,
                 3_600.0,
@@ -589,7 +583,6 @@ pub fn gemini(body: &Value) -> VResult {
             "gemini.failover",
             code,
         )?;
-        v_bool(fo, "unschedulable_on_502", "gemini.failover", code)?;
     }
     if let Some(s) = gem.get("shm") {
         let code = "invalid_gemini_shm";
@@ -1345,6 +1338,8 @@ pub fn redaction_strict(value: Js<'_>) -> Result<Value, Bad> {
                 "redaction.rules[{i}].regex exceeds 300 bytes"
             )));
         }
+        gateway_sanitize::redactor::compile_panel_rule(&prefix, &regex)
+            .map_err(|reason| fail(format!("redaction.rules[{i}].regex: {reason}")))?;
     }
     // The remaining checks (kinds, allow, enabled-requires) and the normalized value are the
     // lenient normalizer's (identical once the strict rule checks passed).

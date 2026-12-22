@@ -488,6 +488,29 @@ async fn checkout_or_dial_drops_dashmap_guard_before_awaiting_sender_ready() {
 }
 
 #[tokio::test]
+async fn bluegreen_shared_target_ignores_old_color_socket_in_vm_record() {
+    let root = PathBuf::from("/tmp").join(format!("bg-{}", uuid::Uuid::new_v4().simple()));
+    let dir = root.join("vms/run/bg-8789");
+    std::fs::create_dir_all(&dir).unwrap();
+    let old = root.join("vms/run/codex-shared-kernel.sock");
+    let _listener = UnixListener::bind(&old).unwrap();
+    let client = CodexUdsClient::new(
+        root.clone(),
+        Arc::new(DummyFleet),
+        Arc::new(ApiDirectClient::default()),
+    )
+    .with_shared_run_dir(Some(dir.clone()));
+    let vm = VmRuntimeRecord {
+        kernel_socket: Some(old),
+        ..Default::default()
+    };
+    let target = client.resolve_codex_target(&vm);
+    assert!(target.is_shared);
+    assert_eq!(target.socket_path, dir.join("codex-shared-kernel.sock"));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn codex_uds_discovers_shared_abi2_daemon_and_injects_account_generation() {
     let short_id = &uuid::Uuid::new_v4().simple().to_string()[..10];
     let project_root = PathBuf::from("/tmp").join(format!("cxsh-{short_id}"));
@@ -2506,5 +2529,67 @@ async fn codex_uds_files_stay_local_when_the_slot_moves_to_another_node_mid_requ
             .is_err()
     );
     kernel.abort();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn shared_takeover_reconnects_before_sending_and_respects_the_dial_budget() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let root = std::env::temp_dir().join(uuid::Uuid::new_v4().simple().to_string());
+    let run = root.join("vms/run");
+    std::fs::create_dir_all(&run).unwrap();
+    let sock = run.join("codex-shared-kernel.sock");
+    let pending = Arc::new(AtomicBool::new(false));
+    let flag = pending.clone();
+    let client = CodexUdsClient::new(
+        root.clone(),
+        Arc::new(DummyFleet),
+        Arc::new(ApiDirectClient::default()),
+    )
+    .with_shared_takeover_check(move || flag.load(Ordering::Relaxed));
+
+    // The old daemon left a refused socket. Normal requests must still fail fast.
+    drop(UnixListener::bind(&sock).unwrap());
+    assert_eq!(
+        client.connect_local(&sock).await.unwrap_err().kind(),
+        std::io::ErrorKind::ConnectionRefused
+    );
+    pending.store(true, Ordering::Relaxed);
+    assert_eq!(
+        client
+            .connect_local(&run.join("dedicated.sock"))
+            .await
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::NotFound
+    );
+
+    let connect = client.checkout_or_dial(&sock);
+    tokio::pin!(connect);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), &mut connect)
+            .await
+            .is_err()
+    );
+    std::fs::remove_file(&sock).unwrap();
+    let listener = UnixListener::bind(&sock).unwrap();
+    let sender = tokio::time::timeout(Duration::from_secs(2), &mut connect)
+        .await
+        .unwrap()
+        .unwrap();
+    let (accepted, _) = listener.accept().await.unwrap();
+    drop((sender, accepted, listener));
+
+    std::fs::remove_file(&sock).unwrap();
+    // Missing throughout takeover: no unbounded retries, even without a peer-gone signal.
+    let mut timed = CodexUdsClient::new(
+        root.clone(),
+        Arc::new(DummyFleet),
+        Arc::new(ApiDirectClient::default()),
+    )
+    .with_shared_takeover_check(|| true);
+    timed.connect_timeout = Duration::from_millis(30);
+    let err = timed.checkout_or_dial(&sock).await.err().unwrap();
+    assert!(err.to_string().contains("timed out"), "{err}");
     std::fs::remove_dir_all(root).unwrap();
 }

@@ -1,6 +1,6 @@
 {
  "schema": 1,
- "doc": "Route ownership manifest. owner_default = who answers with kin-gateway on and no ownership environment at all (the default: every dataplane platform and every control-plane group on Rust, no hosted Node child; a request no Rust handler answers gets a JSON 404); owner_all = who answers with KIN_RUST_DATAPLANE_MODE=all. KIN_CONTROL_PLANE=node / KIN_ROUTE_OWNER_<GROUP>=node / a narrowed dataplane hand groups back to the hosted Node child (the escape hatch scripts/ci/route-ownership probes in its node mode). Values: rust|node|mixed. status: ported (rust in both) | gated (rust only when the dataplane enables it; enabled by default, KIN_RUST_DATAPLANE_MODE=off hands it back to node) | partial (alias paths differ) | todo (node). owner_target is the D8 goal (control plane optional, default rust). \"rust\" means Rust answered the probe, not that it answers equivalently: equivalence is the job of the differential test. The `GET /**` row is the static-file fallback: any GET no other row matches is looked up in web/dist by Node (Rust in zero-Node mode); the gateway counts those as catch_all, not unregistered.",
+ "doc": "Route ownership manifest. owner_default = who answers with kin-gateway on and no ownership environment at all (the default: every dataplane platform and every control-plane group on Rust, no hosted Node child; a request no Rust handler answers gets a JSON 404); owner_all = who answers with KIN_RUST_DATAPLANE_MODE=all. KIN_CONTROL_PLANE=node / KIN_ROUTE_OWNER_<GROUP>=node / a narrowed dataplane give every control-plane group and other to the hosted Node child while inference still follows the dataplane platforms (the escape hatch scripts/ci/route-ownership probes in its node mode). Values: rust|node|mixed. status: ported (rust in both) | gated (rust only when the dataplane enables it; enabled by default, KIN_RUST_DATAPLANE_MODE=off hands it back to node) | partial (alias paths differ) | todo (node). owner_target is the D8 goal (control plane optional, default rust). \"rust\" means Rust answered the probe, not that it answers equivalently: equivalence is the job of the differential test. The `GET /**` row is the static-file fallback: any GET no other row matches is looked up in web/dist by Node (Rust in zero-Node mode); the gateway counts those as catch_all, not unregistered.",
  "generated_from": "origin/dev c02719ebc (v2.0.151+); owners measured with scripts/ci/route-ownership against a node stub",
  "routes": [
   {
@@ -779,6 +779,16 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "lib/admin/panel-routes.mjs:4038",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "POST",
+   "path": "/api/panel/api-keys/scope-preview",
+   "aliases": [],
+   "group": "panel",
    "owner_default": "rust",
    "owner_all": "rust",
    "status": "ported",
@@ -5205,6 +5215,126 @@
   },
   {
    "method": "GET",
+   "path": "/api/integration/v1/pools",
+   "aliases": [],
+   "group": "integration",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "POST",
+   "path": "/api/integration/v1/pools",
+   "aliases": [],
+   "group": "integration",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "POST",
+   "path": "/api/integration/v1/pools/presets/reset",
+   "aliases": [],
+   "group": "integration",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "GET",
+   "path": "/api/integration/v1/pools/:id",
+   "aliases": [],
+   "group": "integration",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "PATCH",
+   "path": "/api/integration/v1/pools/:id",
+   "aliases": [],
+   "group": "integration",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "DELETE",
+   "path": "/api/integration/v1/pools/:id",
+   "aliases": [],
+   "group": "integration",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "PUT",
+   "path": "/api/integration/v1/pools/:id/members",
+   "aliases": [],
+   "group": "integration",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "POST",
+   "path": "/api/integration/v1/pools/:id/reset-machine-sticky",
+   "aliases": [],
+   "group": "integration",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "GET",
+   "path": "/api/integration/v1/pools/:id/keys",
+   "aliases": [],
+   "group": "integration",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "POST",
+   "path": "/api/integration/v1/pools/:id/keys",
+   "aliases": [],
+   "group": "integration",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "DELETE",
+   "path": "/api/integration/v1/pools/:id/keys/:keyId",
+   "aliases": [],
+   "group": "integration",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "GET",
+   "path": "/api/integration/v1/cluster/nodes",
+   "aliases": [],
+   "group": "integration",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "GET",
    "path": "/api/integration/v1/vms",
    "aliases": [],
    "group": "integration",
@@ -6366,6 +6496,116 @@
    "aliases": [],
    "group": "panel",
    "node_impl": "rust-only (crates/control-plane/vm2-panel/src/handlers/plugins.rs)",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "GET",
+   "path": "/api/panel/machines/:host",
+   "aliases": [],
+   "group": "vm_cluster",
+   "node_impl": "rust-only (crates/control-plane/vm2-panel/src/handlers/machines.rs)",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "POST",
+   "path": "/api/panel/machines/:host",
+   "aliases": [],
+   "group": "vm_cluster",
+   "node_impl": "rust-only (crates/control-plane/vm2-panel/src/handlers/machines.rs)",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "GET",
+   "path": "/api/panel/machines/:host/usage",
+   "aliases": [],
+   "group": "vm_cluster",
+   "node_impl": "rust-only (crates/control-plane/vm2-panel/src/handlers/machines.rs)",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "DELETE",
+   "path": "/api/panel/machines/:host/jobs/:job",
+   "aliases": [],
+   "group": "vm_cluster",
+   "node_impl": "rust-only (crates/control-plane/vm2-panel/src/handlers/machines.rs)",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "GET",
+   "path": "/api/panel/machines/:host/:id/logs",
+   "aliases": [],
+   "group": "vm_cluster",
+   "node_impl": "rust-only (crates/control-plane/vm2-panel/src/handlers/machines.rs)",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "POST",
+   "path": "/api/panel/machines/:host/:id/start",
+   "aliases": [],
+   "group": "vm_cluster",
+   "node_impl": "rust-only (crates/control-plane/vm2-panel/src/handlers/machines.rs)",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "POST",
+   "path": "/api/panel/machines/:host/:id/stop",
+   "aliases": [],
+   "group": "vm_cluster",
+   "node_impl": "rust-only (crates/control-plane/vm2-panel/src/handlers/machines.rs)",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "POST",
+   "path": "/api/panel/machines/:host/:id/restart",
+   "aliases": [],
+   "group": "vm_cluster",
+   "node_impl": "rust-only (crates/control-plane/vm2-panel/src/handlers/machines.rs)",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "POST",
+   "path": "/api/panel/machines/:host/:id/resize",
+   "aliases": [],
+   "group": "vm_cluster",
+   "node_impl": "rust-only (crates/control-plane/vm2-panel/src/handlers/machines.rs)",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "DELETE",
+   "path": "/api/panel/machines/:host/:id",
+   "aliases": [],
+   "group": "vm_cluster",
+   "node_impl": "rust-only (crates/control-plane/vm2-panel/src/handlers/machines.rs)",
    "owner_default": "rust",
    "owner_all": "rust",
    "status": "ported",

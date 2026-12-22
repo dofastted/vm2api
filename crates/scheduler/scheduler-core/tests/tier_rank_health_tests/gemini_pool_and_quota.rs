@@ -540,280 +540,124 @@ pub(super) async fn gemini_health_429_without_delay_cools_only_group() {
     release_ok(&eng, &next.lease_id);
 }
 
-pub(super) async fn gemini_generic_403_durable_ladder_recovers_without_unlock() {
-    let clock = Arc::new(ManualClock::new(1_790_000_000_000));
-    let config = gemini_health_pool(&["a"]).config_snapshot().raw.clone();
-    let boot = |active_penalties| {
-        let eng = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
-        eng.bootstrap(BootstrapRequest {
-            controller_epoch: "generic-403".into(),
-            role: Role::Leader,
-            config_version: Some(1),
-            config_snapshot: config.clone(),
-            active_penalties,
-            ..Default::default()
-        });
-        eng
-    };
-    let mut eng = boot(Vec::new());
-    for (i, duration) in [120_000, 300_000, 600_000, 600_000].into_iter().enumerate() {
-        let lease = eng
-            .acquire(gemini_health_req(&format!("denied-{i}")))
-            .await
-            .unwrap();
-        if i > 0 {
-            eng.commit(CommitRequest {
-                lease_id: lease.lease_id.clone(),
-            });
-        }
-        eng.release(ReleaseRequest {
-            lease_id: lease.lease_id,
-            outcome: ReleaseOutcome::Error,
-            http_status: Some(403),
-            error_class: Some(ErrorClass::AuthError),
-            error_signature: Some("upstream_403".into()),
-            ..Default::default()
-        });
-        eng.observe_health(HealthObserveRequest {
-            node_key: "gemini_env:a".into(),
-            source: "kernel_health".into(),
-            http_status: Some(200),
-            eligibility: Some("eligible".into()),
-            ..Default::default()
-        });
-        let batch = eng.drain_persistence(DrainRequest::default()).unwrap();
-        assert_eq!(batch.penalty_upserts.len(), 1);
-        let penalty = &batch.penalty_upserts[0];
-        assert_eq!(penalty.cooldown_until_ms, eng.now_ms() + duration);
-        assert!(!penalty.permanent);
-        assert!(
-            batch.credential_health_upserts.is_empty(),
-            "generic 403 installed a credential lock"
-        );
-        assert!(eng.live_snapshot().nodes[0].schedulable);
-        if i == 0 {
-            eng = boot(batch.penalty_upserts);
-        }
-        clock.advance_ms(duration - 1);
-        assert_eq!(eng.node_health_snapshot("gemini_env:a").0, eng.now_ms() + 1);
-        clock.advance_ms(2);
+fn gemini_host() -> SchedulerEngine {
+    let mut config = gemini_health_pool(&["a"]).config_snapshot().raw.clone();
+    config
+        .gemini_turn_bindings
+        .insert("gemini_env:a".into(), GeminiTurnBinding::default());
+    let engine = SchedulerEngine::new(EngineOptions::default());
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: "model-test".into(),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: config,
+        ..Default::default()
+    });
+    engine
+}
+
+fn model_result(engine: &SchedulerEngine, status: u16, reason: &str) {
+    engine.observe_health(HealthObserveRequest {
+        node_key: "gemini_env:a".into(),
+        source: "model_test".into(),
+        http_status: Some(status),
+        upstream_reason: Some(reason.into()),
+        raw_json: Some(serde_json::json!({"model":"gemini-2.5-pro"})),
+        ..Default::default()
+    });
+}
+
+pub(super) async fn gemini_business_403_requests_one_recheck_without_penalty() {
+    let eng = gemini_host();
+    model_result(&eng, 200, "");
+    for id in ["first", "second"] {
+        let lease = eng.acquire(gemini_health_req(id)).await.unwrap();
+        release_err(&eng, &lease.lease_id, ErrorClass::AuthError, 403, None);
     }
-    let recovered = eng
-        .acquire(gemini_health_req("after-expiry"))
-        .await
-        .unwrap();
-    release_ok(&eng, &recovered.lease_id);
-    assert_eq!(eng.node_health_snapshot("gemini_env:a").0, 0);
+    assert_eq!(
+        eng.gemini_recheck_model("gemini_env:a").as_deref(),
+        Some("gemini-2.5-pro")
+    );
+    eng.start_gemini_test("gemini_env:a");
+    assert!(eng.gemini_recheck_model("gemini_env:a").is_none());
+    let batch = eng.drain_persistence(DrainRequest::default()).unwrap();
+    assert!(batch.penalty_upserts.is_empty());
+    assert!(eng.live_snapshot().nodes[0].schedulable);
 }
 
 pub(super) async fn gemini_health_explicit_403_survives_drain_and_hydration() {
-    for code in [
-        "gemini_auth_failed",
-        "reauth_required",
-        "license_invalid",
-        "crag_license_denied",
-    ] {
-        let eng = gemini_health_pool(&["a"]);
-        let first = eng.acquire(gemini_health_req("first")).await.unwrap();
-        eng.release(ReleaseRequest {
-            lease_id: first.lease_id,
-            outcome: ReleaseOutcome::Error,
-            http_status: Some(403),
-            error_class: Some(ErrorClass::AuthError),
-            error_signature: Some(code.into()),
-            ..Default::default()
-        });
-        let batch = eng
-            .drain_persistence(DrainRequest {
-                max_items: 32,
-                ..Default::default()
-            })
-            .unwrap();
-        assert_eq!(batch.credential_health_upserts.len(), 1);
-        assert_eq!(batch.credential_health_upserts[0].code, "reauth");
-        assert!(!eng.live_snapshot().nodes[0].schedulable);
-        assert_eq!(batch.penalty_upserts.len(), 1);
-        assert_eq!(batch.penalty_upserts[0].reason, "auth_error");
-        assert!(
-            batch.penalty_upserts[0].cooldown_until_ms
-                >= batch.penalty_upserts[0].updated_at_ms + 120_000
-        );
-        // An operator may explicitly recover the same credential without replacing
-        // it. A restart must not reapply the old inference finding in either case.
-        for credential_replaced in [false, true] {
-            let restored = gemini_health_pool(&["a"]);
-            restored.hydrate_credential_health_states(&batch.credential_health_upserts);
-            assert!(!restored.live_snapshot().nodes[0].schedulable);
-            let probe = HealthObserveRequest {
-                node_key: "gemini_env:a".into(),
-                source: "kernel_health".into(),
-                http_status: Some(200),
-                eligibility: Some("eligible".into()),
-                observed_at_ms: Some(restored.now_ms()),
-                raw_json: Some(serde_json::json!({"runtime_ready": true})),
-                ..Default::default()
-            };
-            restored.observe_health(probe);
-            assert!(!restored.live_snapshot().nodes[0].schedulable);
-            restored.unrest(UnrestRequest {
-                node_key: "gemini_env:a".into(),
-                credential_replaced,
-                ..Default::default()
-            });
-            assert!(restored.live_snapshot().nodes[0].schedulable);
-            assert_eq!(
-                restored
-                    .drain_persistence(DrainRequest::default())
-                    .unwrap()
-                    .credential_health_deletes
-                    .len(),
-                1
-            );
-        }
-    }
+    let eng = gemini_host();
+    model_result(&eng, 403, "PERMISSION_DENIED");
+    let batch = eng.drain_persistence(DrainRequest::default()).unwrap();
+    assert_eq!(batch.credential_health_upserts.len(), 1);
+    assert!(batch.penalty_upserts.is_empty());
+    let restored = gemini_host();
+    restored.hydrate_credential_health_states(&batch.credential_health_upserts);
+    restored.unrest(UnrestRequest {
+        node_key: "gemini_env:a".into(),
+        ..Default::default()
+    });
+    let live = restored.live_snapshot();
+    assert!(!live.nodes[0].schedulable);
+    assert_eq!(
+        live.nodes[0].unschedulable_reason.as_deref(),
+        Some("PERMISSION_DENIED")
+    );
+    let mut request = gemini_health_req("diagnostic");
+    request.is_admin_diagnostic = true;
+    request.pin_node_key = Some("gemini_env:a".into());
+    let lease = restored.acquire(request).await.unwrap();
+    release_ok(&restored, &lease.lease_id);
+    assert!(!restored.live_snapshot().nodes[0].schedulable);
+    model_result(&restored, 200, "");
+    assert!(restored.live_snapshot().nodes[0].schedulable);
 }
 
 pub(super) async fn gemini_unrest_keeps_operator_stop_until_explicit_enable() {
-    for direct in [false, true] {
-        let eng = gemini_health_pool(&["a"]);
-        eng.set_dataplane_owned_node_types(&[NodeType::GeminiEnv]);
-        let set_enabled = |enabled: bool| {
-            eng.update_telemetry_from(
-                TelemetrySource::ControlPlane,
-                TelemetryBatchRequest {
-                    source: TelemetrySource::ControlPlane,
-                    nodes: vec![NodeTelemetryUpdate {
-                        node_key: "gemini_env:a".into(),
-                        schedulable: Some(enabled),
-                        unschedulable_reason: Some((!enabled).then(|| "manual_off".into())),
-                        ..Default::default()
-                    }],
-                },
-            );
-        };
-        eng.observe_health(HealthObserveRequest {
-            node_key: "gemini_env:a".into(),
-            source: "inference".into(),
-            http_status: Some(403),
-            error_code: Some("auth_dead".into()),
-            ..Default::default()
-        });
-        set_enabled(false);
-        if direct {
-            eng.credential_replaced(HealthCredentialReplacedRequest {
-                node_key: "gemini_env:a".into(),
-                ..Default::default()
-            });
-        } else {
-            eng.unrest(UnrestRequest {
-                node_key: "gemini_env:a".into(),
-                credential_replaced: true,
-                ..Default::default()
-            });
-        }
-        let live = eng.live_snapshot();
-        assert!(
-            !live.nodes[0].schedulable,
-            "credential recovery undid manual_off"
-        );
-        assert_eq!(
-            live.nodes[0].unschedulable_reason.as_deref(),
-            Some("manual_off")
-        );
-        assert!(eng.acquire(gemini_health_req("stopped")).await.is_err());
-        set_enabled(true);
-        let next = eng.acquire(gemini_health_req("enabled")).await.unwrap();
-        release_ok(&eng, &next.lease_id);
-    }
-}
-
-// A telemetry-only latch can be recovered by an in-flight success. A durable
-// Reauth finding is tested separately and requires operator action.
-fn gemini_telemetry_latch(eng: &SchedulerEngine) {
-    eng.update_telemetry_from(
-        TelemetrySource::DataPlane,
-        TelemetryBatchRequest {
-            source: TelemetrySource::DataPlane,
-            nodes: vec![NodeTelemetryUpdate {
-                node_key: "gemini_env:a".into(),
-                schedulable: Some(false),
-                unschedulable_reason: Some(Some("auth_dead".into())),
-                ..Default::default()
-            }],
-        },
-    );
-}
-
-pub(super) async fn gemini_review_inflight_success_respects_admin_stop() {
-    for reason in [
-        "manual_off",
-        "manual_disabled",
-        "schedulable_false",
-        "permanent_ban",
-    ] {
-        let eng = gemini_health_pool(&["a"]);
-        eng.set_dataplane_owned_node_types(&[NodeType::GeminiEnv]);
-        let turn = eng.acquire(gemini_health_req("live")).await.unwrap();
-        eng.commit(CommitRequest {
-            lease_id: turn.lease_id.clone(),
-        });
-        gemini_telemetry_latch(&eng);
+    let eng = gemini_host();
+    let set_enabled = |enabled: bool| {
         eng.update_telemetry_from(
             TelemetrySource::ControlPlane,
             TelemetryBatchRequest {
                 source: TelemetrySource::ControlPlane,
                 nodes: vec![NodeTelemetryUpdate {
                     node_key: "gemini_env:a".into(),
-                    schedulable: Some(false),
-                    unschedulable_reason: Some(Some(reason.into())),
+                    schedulable: Some(enabled),
+                    unschedulable_reason: Some((!enabled).then(|| "manual_off".into())),
                     ..Default::default()
                 }],
             },
         );
-        tokio::time::sleep(Duration::from_millis(2)).await;
-        release_ok(&eng, &turn.lease_id);
-        let live = eng.live_snapshot();
-        assert!(!live.nodes[0].schedulable, "{reason}");
-        assert_eq!(live.nodes[0].unschedulable_reason.as_deref(), Some(reason));
-    }
+    };
+    model_result(&eng, 200, "");
+    set_enabled(false);
+    eng.unrest(UnrestRequest {
+        node_key: "gemini_env:a".into(),
+        credential_replaced: true,
+        ..Default::default()
+    });
+    model_result(&eng, 200, "");
+    let live = eng.live_snapshot();
+    assert!(!live.nodes[0].schedulable);
+    assert_eq!(
+        live.nodes[0].unschedulable_reason.as_deref(),
+        Some("manual_off")
+    );
+    set_enabled(true);
+    assert!(eng.live_snapshot().nodes[0].schedulable);
 }
 
 pub(super) async fn gemini_explicit_reauth_outlives_inflight_success() {
-    let eng = gemini_health_pool(&["a"]);
+    let eng = gemini_host();
+    model_result(&eng, 200, "");
     let turn = eng.acquire(gemini_health_req("live")).await.unwrap();
-    eng.commit(CommitRequest {
-        lease_id: turn.lease_id.clone(),
-    });
-    eng.observe_health(HealthObserveRequest {
-        node_key: "gemini_env:a".into(),
-        source: "inference".into(),
-        http_status: Some(403),
-        error_code: Some("license_invalid".into()),
-        ..Default::default()
-    });
     tokio::time::sleep(Duration::from_millis(2)).await;
+    model_result(&eng, 401, "invalid_grant");
     release_ok(&eng, &turn.lease_id);
-    assert!(!eng.live_snapshot().nodes[0].schedulable);
-    let batch = eng.drain_persistence(DrainRequest::default()).unwrap();
-    assert!(
-        batch
-            .credential_health_upserts
-            .iter()
-            .any(|r| r.code == "reauth")
+    assert_eq!(
+        eng.live_snapshot().nodes[0].unschedulable_reason.as_deref(),
+        Some("reauth_required")
     );
-}
-
-pub(super) async fn gemini_health_committed_success_recovers_telemetry_latch() {
-    let eng = gemini_health_pool(&["a"]);
-    let turn = eng.acquire(gemini_health_req("live")).await.unwrap();
-    eng.commit(CommitRequest {
-        lease_id: turn.lease_id.clone(),
-    });
-    gemini_telemetry_latch(&eng);
-    assert!(!eng.live_snapshot().nodes[0].schedulable);
-    tokio::time::sleep(Duration::from_millis(2)).await;
-    release_ok(&eng, &turn.lease_id);
-    assert!(eng.live_snapshot().nodes[0].schedulable);
 }
 
 pub(super) async fn gemini_health_conflict_escapes_sticky_slot() {

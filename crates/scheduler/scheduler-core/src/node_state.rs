@@ -332,11 +332,10 @@ pub struct NodeMutable {
     /// `hard_fault_cooldown`; non-`DataPlane` telemetry cannot flip `schedulable` back to `true`
     /// (only `DataPlane` or `/internal/v1/admin/unrest` may clear it).
     pub dataplane_locked_unschedulable: bool,
-    /// Repeated writes of the same reason must invalidate an in-flight success verdict.
-    pub credential_lock_generation: u64,
-    /// An operator stop can precede or follow a concurrent inference rejection.
-    /// Keep its reason independently while the data plane owns the displayed lock.
-    pub gemini_operator_stop: Option<CompactString>,
+    /// Snapshot of the reducer, published under the admission lock. The operator
+    /// switch remains in schedulable and is independent of a model test.
+    pub gemini_health: Option<std::sync::Arc<credential_health::GeminiHealth>>,
+    pub gemini_recheck: Option<CompactString>,
     pub active_hours_ok: bool,
     pub quota_util_5h_pct: f32,
     pub quota_util_7d_pct: f32,
@@ -401,6 +400,8 @@ pub struct NodeMutable {
     pub external_in_flight: u32,
     pub runtime_capabilities: BTreeMap<String, bool>,
     pub worker_capability_overrides: BTreeMap<String, bool>,
+    /// `worker_capability_overrides` is the running worker's live report only until this time.
+    pub worker_capability_overrides_until_ms: u64,
     pub runtime_max_concurrency: Option<u32>,
     pub dataplane_reported_runtime_max_concurrency: bool,
     pub cached_cfg_max_concurrency: Option<u32>,
@@ -513,8 +514,8 @@ impl Default for NodeMutable {
             schedulable: true,
             unschedulable_reason: None,
             dataplane_locked_unschedulable: false,
-            credential_lock_generation: 0,
-            gemini_operator_stop: None,
+            gemini_health: None,
+            gemini_recheck: None,
             active_hours_ok: true,
             quota_util_5h_pct: 0.0,
             quota_util_7d_pct: 0.0,
@@ -563,6 +564,7 @@ impl Default for NodeMutable {
             external_in_flight: 0,
             runtime_capabilities: BTreeMap::new(),
             worker_capability_overrides: BTreeMap::new(),
+            worker_capability_overrides_until_ms: 0,
             runtime_max_concurrency: None,
             dataplane_reported_runtime_max_concurrency: false,
             cached_cfg_max_concurrency: None,
@@ -618,25 +620,21 @@ impl NodeMutable {
             .is_some_and(|until| *until > now_ms)
     }
 
-    /// Clearing a credential restriction must leave a separate operator stop in force.
     pub(crate) fn clear_credential_lock(&mut self) {
         self.dataplane_locked_unschedulable = false;
-        self.schedulable = self.gemini_operator_stop.is_none();
-        self.unschedulable_reason = self.gemini_operator_stop.clone();
+        if self.gemini_health.is_none() {
+            self.schedulable = true;
+            self.unschedulable_reason = None;
+        }
     }
 
-    /// Only telemetry latches observed before the verdict can recover on success.
-    pub(crate) fn recover_gemini_inference_lock(&mut self, generation: u64) {
-        if self.credential_lock_generation == generation
-            && self.dataplane_locked_unschedulable
-            && !self.permanent_unschedulable
-            && matches!(
-                self.unschedulable_reason.as_deref(),
-                Some("auth_dead" | "auth_error")
-            )
-        {
-            self.clear_credential_lock();
+    pub fn effective_reason(&self) -> Option<CompactString> {
+        if let Some(health) = &self.gemini_health {
+            if let Some(reason) = health.reason.as_deref().or(health.runtime_fault.as_deref()) {
+                return Some(reason.into());
+            }
         }
+        self.unschedulable_reason.clone()
     }
 
     /// Start (or restart) the fixed 30s transient ban; any earlier hold / probe is superseded.
@@ -732,6 +730,9 @@ impl NodeMutable {
 
     #[inline]
     pub fn effective_schedulable(&self) -> bool {
+        if let Some(health) = &self.gemini_health {
+            return self.schedulable && health.available();
+        }
         self.schedulable
             || (self.bypass_crag_license_gate
                 && !self.dataplane_locked_unschedulable
@@ -1006,35 +1007,14 @@ impl NodeMutable {
         let prev_eff_sched = self.effective_schedulable();
         let prev_eff_lic = self.effective_crag_license_ok();
 
-        if source != TelemetrySource::DataPlane && upd.node_key.starts_with("gemini_env:") {
-            if upd.schedulable == Some(true) {
-                self.gemini_operator_stop = None;
-            } else if upd.schedulable == Some(false) {
-                let reason = upd
-                    .unschedulable_reason
-                    .as_ref()
-                    .and_then(|r| r.as_deref())
-                    .unwrap_or("schedulable_false");
-                if matches!(
-                    reason,
-                    "manual_off"
-                        | "manual_disabled"
-                        | "schedulable_false"
-                        | "disabled"
-                        | "account_suspended"
-                        | "account_tos_disabled"
-                ) || reason.contains("ban")
-                {
-                    self.gemini_operator_stop = Some(reason.into());
+        if self.gemini_health.is_some() {
+            if source != TelemetrySource::DataPlane {
+                if let Some(enabled) = upd.schedulable {
+                    self.schedulable = enabled;
+                    self.unschedulable_reason = upd.unschedulable_reason.clone().flatten();
                 }
             }
-        }
-
-        // A telemetry refresh cannot replace an explicit Reauth with a recoverable latch.
-        let reauth_locked = self.dataplane_locked_unschedulable
-            && self.unschedulable_reason.as_deref() == Some("reauth_required")
-            && upd.node_key.starts_with("gemini_env:");
-        if control_plane_only {
+        } else if control_plane_only {
             // Only lock out ControlPlane `schedulable=true` writes when the Rust DataPlane itself
             // set the hard-unschedulable lock. A ControlPlane-written auth reason such as
             // `oauth_revoked` must stay clearable by ControlPlane once credentials are re-imported.
@@ -1054,7 +1034,7 @@ impl NodeMutable {
                     self.unschedulable_reason = reason.clone();
                 }
             }
-        } else if !reauth_locked {
+        } else {
             if let Some(v) = upd.schedulable {
                 if v && !self.schedulable {
                     became_freer = true;
@@ -1072,11 +1052,6 @@ impl NodeMutable {
                 } else if upd.schedulable == Some(true) {
                     self.dataplane_locked_unschedulable = false;
                 }
-            }
-            if self.dataplane_locked_unschedulable
-                && (upd.schedulable == Some(false) || upd.unschedulable_reason.is_some())
-            {
-                self.credential_lock_generation = self.credential_lock_generation.wrapping_add(1);
             }
         }
 
@@ -1369,6 +1344,12 @@ impl NodeMutable {
                 became_freer = true;
             }
             self.runtime_capabilities = caps;
+        }
+        if !upd.worker_capability_overrides.is_empty() {
+            self.worker_capability_overrides_until_ms = now_ms.saturating_add(
+                upd.worker_capability_ttl_ms
+                    .unwrap_or(DEFAULT_KERNEL_HEALTH_WINDOW_MS),
+            );
         }
         for (key, &supported) in &upd.worker_capability_overrides {
             self.worker_capability_overrides
@@ -1739,6 +1720,13 @@ impl NodeMutable {
     #[inline]
     pub fn effective_sink_seq(&self, now_ms: u64) -> u64 {
         effective_sink_seq_at(self.sink_seq, self.sink_expires_at_ms, now_ms)
+    }
+
+    /// The running worker's last probe decisions while that answer is still inside its health
+    /// window: `None` before the first answer and once it expired (no topology input).
+    pub fn fresh_worker_capabilities(&self, now_ms: u64) -> Option<&BTreeMap<String, bool>> {
+        (now_ms < self.worker_capability_overrides_until_ms)
+            .then_some(&self.worker_capability_overrides)
     }
 
     pub(crate) fn kernel_ready_slots_at(&self, now_ms: u64) -> Option<u32> {

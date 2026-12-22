@@ -103,6 +103,21 @@ pub trait NodeRepo: Send + Sync {
         id: &'a str,
         cert: Option<&'a str>,
     ) -> BoxFut<'a, ClusterResult<()>>;
+    fn pin_gate_cert<'a>(
+        &'a self,
+        id: &'a str,
+        expected: &'a GateLink,
+        cert: &'a str,
+        current: &'a (dyn Fn() -> bool + Sync),
+    ) -> BoxFut<'a, ClusterResult<bool>> {
+        Box::pin(async move {
+            if self.direct_link(id).await?.as_ref() != Some(expected) || !current() {
+                return Ok(false);
+            }
+            self.set_direct_link_cert(id, Some(cert)).await?;
+            Ok(true)
+        })
+    }
     fn clear_direct_link<'a>(&'a self, id: &'a str) -> BoxFut<'a, ClusterResult<()>>;
     /// `update(id, spec, expectedUpdatedAt)`: connection fields + credentials, optimistic
     /// (`None` = the row changed meanwhile). A unique-endpoint clash is 409 `node_exists`.

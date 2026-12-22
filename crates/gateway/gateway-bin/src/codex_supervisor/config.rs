@@ -43,7 +43,10 @@ pub struct SharedCodexKernelPaths {
 
 impl SharedCodexKernelPaths {
     pub fn for_project(project_root: &Path) -> Self {
-        let run_dir = project_root.join("vms").join("run");
+        Self::in_dir(project_root.join("vms/run"))
+    }
+
+    pub(super) fn in_dir(run_dir: PathBuf) -> Self {
         Self {
             sock_path: run_dir.join("codex-shared-kernel.sock"),
             cfg_path: run_dir.join("codex-shared-kernel.json"),

@@ -39,6 +39,8 @@ pub struct ListInputs {
     pub concurrency: Option<Value>,
     /// Runtime states by account key (`prefetchRuntimeMapAsync`); `None` = no runtime repo.
     pub runtime_by_id: Option<HashMap<String, Value>>,
+    /// Missing runtime data after a failed read cannot prove that the account is unblocked.
+    pub runtime_unavailable: bool,
     /// `poolScheduler.snapshot(liveSnap)` (`seats`, `pool_queue`, `inflight_family`, `main_pools`, ...).
     pub pool: Value,
     /// `liveSnap.nodes` keyed by `node_key` (scheduler live snapshot).
@@ -782,8 +784,7 @@ fn family_limits(
     let pool = routing.get("pool");
     let default_slots = path(Some(routing), &["inference", "session_slots"]);
     let jv = from_serde(v);
-    // `seatCapOf(vm, fallback)` calls `effectiveSlotCount(vm, undefined, null)`: no routing.
-    let jr = vm2_slot::jscompat_local::json::JsValue::Null;
+    let jr = from_serde(routing);
     let physical =
         resolve_session_slots_with(v, default_slots).min(vm2_slot::capacity::effective_slot_count(
             &jv,
@@ -801,7 +802,13 @@ fn family_limits(
     ]);
     let inherited_primary = session_limit(at(pool, "max_primary_sessions"), 1.0)
         .or_else(|| (!super::summary::is_codex_vm_val(v)).then_some(physical));
-    let inherited_sub = session_limit(at(pool, "max_subagents_per_session"), 0.0);
+    let inherited_sub = if super::summary::is_codex_vm_val(v) {
+        session_limit(at(pool, "max_subagents_per_session"), 0.0)
+    } else {
+        vm2_core::routing::capacity::table(routing)
+            [vm2_core::routing::capacity::claude_key(v, None)]["max_subagents_per_session"]
+            .as_f64()
+    };
     let primary = if truthy(primary_ov) {
         session_limit(
             coalesce(&[
@@ -1515,8 +1522,11 @@ pub fn enrich_vm_with(
     }
     let vid = string(v.get("id"));
     let is_codex = super::summary::is_codex_vm_val(&v);
-    let open_ai_global =
+    let mut open_ai_global =
         super::summary::normalize_openai_quota_policy(path(Some(routing), &["codex", "quota"]));
+    open_ai_global["max_concurrency"] = vm2_core::routing::capacity::table(routing)
+        [vm2_core::routing::capacity::openai_key(&v)]["max_concurrency"]
+        .clone();
     let open_ai_eff = if is_codex {
         Some(super::summary::effective_openai_policy(
             &v,
@@ -1530,6 +1540,8 @@ pub fn enrich_vm_with(
         .account_index
         .get_or_init(|| AccountIndex::new(accs))
         .find(accs, &v);
+    let limits = vm2_core::routing::capacity::Capacity::resolve(routing, raw_v, acc, is_codex);
+    limits.project(&mut v, is_codex);
     let runtime = find_runtime(i, &v, acc, now);
     let rt = runtime.as_ref();
     let live_owned = live_credential(i, &vid, now);
@@ -1662,7 +1674,8 @@ pub fn enrich_vm_with(
         infer_claude_tier(&tier_vm.build(), &q)
     };
     let tiers_src = or(&[routing.get("tiers"), i.tiers.as_ref()]).cloned();
-    let inherited_policy = resolve_tier_policy(tiers_src.as_ref(), tier_key);
+    let mut inherited_policy = resolve_tier_policy(tiers_src.as_ref(), tier_key);
+    inherited_policy["max_concurrency"] = limits.defaults["max_concurrency"].clone();
     let mut policy_m = super::js::clone_obj(Some(&apply_vm_quota_policy(
         &inherited_policy,
         quota_override.as_ref(),
@@ -2280,14 +2293,7 @@ pub fn enrich_vm_with(
         .set("can_import_credential", can_import)
         .set("proxy_cli_enabled", truthy(v.get("proxy_cli_enabled")))
         .set("seed_policy", or_null(&[v.get("seed_policy")]))
-        .opt(
-            "max_concurrency",
-            if let Some(ref eff) = open_ai_eff {
-                eff.get("max_concurrency").cloned()
-            } else {
-                v.get("max_concurrency").cloned()
-            },
-        )
+        .set("max_concurrency", limits.max_concurrency().clone())
         .set(
             "max_rpm",
             if let Some(ref eff) = open_ai_eff {
@@ -2306,14 +2312,7 @@ pub fn enrich_vm_with(
                 Value::Null
             },
         )
-        .set(
-            "concurrency_override",
-            if let Some(ref eff) = open_ai_eff {
-                eff.get("concurrency_override") == Some(&Value::Bool(true))
-            } else {
-                truthy(at(acc, "concurrency_override")) || truthy(v.get("max_concurrency_override"))
-            },
-        )
+        .set("concurrency_override", limits.concurrency.is_some())
         .set(
             "rpm_override",
             if let Some(ref eff) = open_ai_eff {
@@ -2372,7 +2371,7 @@ pub fn enrich_vm_with(
                     "max_concurrency": num(number(coalesce(&[inherited_policy.get("max_concurrency")]).or(Some(&json!(2))))),
                     "max_rpm": num(number(coalesce(&[inherited_policy.get("max_rpm")]).or(Some(&json!(0))))),
                     "max_sessions": null,
-                    "session_slots": num(normalize_session_slots(path(Some(routing), &["inference", "session_slots"]), None)),
+                    "session_slots": limits.defaults["session_slots"],
                     "max_primary_sessions": inh_primary.map(num).unwrap_or(Value::Null),
                     "max_subagents_per_session": inh_sub.map(num).unwrap_or(Value::Null),
                 })

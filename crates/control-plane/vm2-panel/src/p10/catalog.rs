@@ -149,7 +149,10 @@ async fn policy_get(
     let d = deps_or_return!(state);
     let p = platform_of(&query(&meta, "platform").unwrap_or_default());
     let c = need!(d.models, "model_catalog_unavailable");
-    let body = policy_payload(c, p, c.policy(p));
+    let mut body = policy_payload(c, p, c.policy(p));
+    if matches!(p, Platform::Anthropic) && query(&meta, "presets").as_deref() == Some("1") {
+        body.insert("presets".into(), c.claude_presets());
+    }
     json(StatusCode::OK, &ok(Value::Object(body)))
 }
 

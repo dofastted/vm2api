@@ -260,11 +260,18 @@ impl GeminiPanel {
         for (pid, n) in self.pending_seats.lock().iter() {
             add(&mut counts, pid, *n);
         }
-        let picked = self
-            .deps
-            .proxy_pool
-            .as_deref()
-            .and_then(|p| pick_auto_proxy(p, owner, true, &counts, &ips))?;
+        let picked = self.deps.proxy_pool.as_deref().and_then(|p| {
+            pick_auto_proxy(
+                p,
+                owner,
+                self.deps
+                    .supplier_tags
+                    .as_ref()
+                    .is_none_or(|s| s.allow_platform_proxy_fallback()),
+                &counts,
+                &ips,
+            )
+        })?;
         self.auto_reservations.lock().0.push(picked.clone());
         let mut reserved_ip = None;
         if let Some(pool) = self.deps.proxy_pool.as_deref() {
@@ -405,7 +412,7 @@ impl GeminiPanel {
             ));
         }
         let max_conc = match body.get("max_concurrency") {
-            None => None,
+            None | Some(Value::Null) => None,
             Some(v) => match parse_concurrency(Some(v)) {
                 Some(n) => Some(n),
                 None => return Ok(crate::error::host_fail("gemini_invalid_concurrency")),
@@ -510,6 +517,19 @@ impl GeminiPanel {
         if let Some(e) = egress {
             payload.insert("egress_options".into(), e);
         }
+        if let Some(sessions) = body.get("max_sessions").filter(|v| !v.is_null()) {
+            if !sessions
+                .as_f64()
+                .is_some_and(|v| v.fract() == 0. && (1.0..=256.0).contains(&v))
+            {
+                return Ok(fail(
+                    400,
+                    "gemini_invalid_sessions",
+                    "会话位须为 1–256 的整数",
+                ));
+            }
+            payload.insert("max_sessions".into(), sessions.clone());
+        }
         if let Some(mc) = max_conc {
             payload.insert("max_concurrency".into(), Value::from(mc));
         }
@@ -577,6 +597,18 @@ impl GeminiPanel {
                 .apply_from_body(&created_id, body, owner.as_deref(), "manual")
                 .ok()
                 .flatten();
+            if body.get("schedule_level").is_none()
+                && let Some(level) = saved_supplier
+                    .as_ref()
+                    .and_then(|tag| s.default_schedule_level_for(tag))
+            {
+                let mut patch = Map::new();
+                patch.insert("schedule_level".into(), Value::from(level));
+                self.deps
+                    .prefs
+                    .patch(&created_id, &patch)
+                    .map_err(super::patch::prefs_err)?;
+            }
         }
         if method == "oauth"
             && let Some(sub) = self.deps.subscription.as_ref()
@@ -608,6 +640,9 @@ impl GeminiPanel {
             .sync_slot_and_lifecycle(&created, &Value::Object(opts));
         self.deps.scheduler.invalidate_catalog_cache();
         self.deps.scheduler.sync_config_now("gemini_create").await;
+        if created["onboarding"]["status"] == "pending" {
+            self.start_onboarding(&created_id);
+        }
         let view = self.to_env_view(
             &created,
             ToEnvOpts {
@@ -818,7 +853,12 @@ impl GeminiPanel {
             if let Some(e) = &egress {
                 payload.insert("egress_options".into(), e.clone());
             }
-            if parse_concurrency(existing.get("max_concurrency")).is_some() {
+            if existing["max_sessions_override"] == true {
+                payload.insert("max_sessions".into(), existing["max_sessions"].clone());
+            }
+            if existing["concurrency_override"] != false
+                && parse_concurrency(existing.get("max_concurrency")).is_some()
+            {
                 payload.insert(
                     "max_concurrency".into(),
                     existing["max_concurrency"].clone(),
@@ -955,7 +995,7 @@ impl GeminiPanel {
                     if let Some(s) = self.deps.supplier_tags.as_ref() {
                         s.set(&created_id, None);
                     }
-                    self.deps.scheduler.clear_restriction(&created_id).await;
+                    self.deps.scheduler.credential_replaced(&created_id).await;
                 }
                 if release_attempted && let Some(sub) = self.deps.subscription.as_ref() {
                     let _ = sub.ensure_environment_seat(id, &Value::Null).await;
@@ -971,7 +1011,8 @@ impl GeminiPanel {
             if let Some(s) = self.deps.supplier_tags.as_ref() {
                 s.set(id, None);
             }
-            self.deps.scheduler.clear_restriction(id).await;
+            self.test_runs.invalidate(id);
+            self.deps.scheduler.credential_replaced(id).await;
         }
         let _ = self.deps.prefs.patch(&created_id, &carry);
         if method == "oauth"
@@ -995,6 +1036,7 @@ impl GeminiPanel {
                 ),
             ]));
         } else {
+            self.test_runs.invalidate(id);
             self.deps.scheduler.credential_replaced(id).await;
             let mut opts = Map::new();
             opts.insert("loaded".into(), Value::Bool(true));
@@ -1017,6 +1059,9 @@ impl GeminiPanel {
         }
         self.deps.scheduler.invalidate_catalog_cache();
         self.deps.scheduler.sync_config_now("gemini_import").await;
+        if created["onboarding"]["status"] == "pending" {
+            self.start_onboarding(&created_id);
+        }
         let view = self.to_env_view(
             &created,
             ToEnvOpts {

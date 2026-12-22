@@ -29,6 +29,24 @@ impl SchedulerEngine {
     /// 0-based `rank: Some(idx)`), and `main_pools` (`anthropic | openai | google`) summaries.
     pub fn live_snapshot(&self) -> LiveSnapshotResponse {
         let now = self.now_ms();
+        if self
+            .startup_hydration_pending
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return LiveSnapshotResponse {
+                ok: false,
+                ts_ms: now,
+                config_version: 0,
+                active_leases: 0,
+                active_session_gates: 0,
+                global_queue_depth: 0,
+                queue_max: 0,
+                nodes: Vec::new(),
+                pools: Vec::new(),
+                main_pools: BTreeMap::new(),
+                health_breakers: None,
+            };
+        }
         let snap = self.config.load();
         let dummy_pool = PoolConfig::default();
 
@@ -130,9 +148,10 @@ impl SchedulerEngine {
                     member_order: 0,
                 };
                 let health_mode = snap.raw.credential_health.mode_for_node_type(cfg.node_type);
-                let health_verdict = (health_mode != CredentialHealthMode::Off)
-                    .then(|| self.health_tracker.verdict_json_for(&cfg.node_key, now))
-                    .flatten();
+                let health_verdict = (health_mode != CredentialHealthMode::Off
+                    || snap.raw.gemini_turn_bindings.contains_key(&cfg.node_key))
+                .then(|| self.health_tracker.verdict_json_for(&cfg.node_key, now))
+                .flatten();
                 if let Some(rt) = self.nodes.get(&cfg.node_key) {
                     let st = rt.inner.lock();
                     let weight_tier = cfg
@@ -261,8 +280,12 @@ impl SchedulerEngine {
                         node_type: cfg.node_type,
                         node_id: cfg.node_id.clone(),
                         enabled: cfg.enabled,
-                        schedulable: st.schedulable,
-                        unschedulable_reason: st.unschedulable_reason.clone(),
+                        schedulable: if st.gemini_health.is_some() {
+                            st.effective_schedulable()
+                        } else {
+                            st.schedulable
+                        },
+                        unschedulable_reason: st.effective_reason(),
                         in_flight: st.in_flight,
                         external_in_flight: st.external_in_flight,
                         effective_in_flight: st.effective_in_flight(),

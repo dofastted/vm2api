@@ -11,6 +11,7 @@ use crate::unified::CodexResponseOwner;
 use bytes::Bytes;
 use compact_str::CompactString;
 use dashmap::DashMap;
+use gateway_ir::CodexFileScope;
 use gateway_platform::codex_oauth::{
     CODEX_KERNEL_RESPONSES_PACKED_PATH, CODEX_KERNEL_RESPONSES_PATH, CodexKernelAccount,
     CodexKernelEnvelope, CodexOAuthPayload,
@@ -239,66 +240,52 @@ pub fn normalize_codex_file_id(raw: &str) -> Option<&str> {
     Some(id)
 }
 
-/// Keys whose content names files without loading them: schemas, call arguments (`input` on a
-/// tool call) and citations.
-const FILE_MENTION_KEYS: [&str; 6] = [
-    "parameters",
-    "input_schema",
-    "schema",
-    "arguments",
-    "input",
-    "annotations",
-];
-
 /// Collects every `file_id`, `file_ids` and `sediment://` reference below `value`, wherever it
 /// is nested, so a new content shape cannot slip past the ownership check.
-fn collect_file_ids(key: &str, value: &serde_json::Value, skip: &[&str], out: &mut Vec<String>) {
+fn collect_file_ids(
+    key: &str,
+    value: &serde_json::Value,
+    scope: CodexFileScope,
+    out: &mut Vec<String>,
+) {
     match value {
-        serde_json::Value::String(raw) => {
-            let referenced = match key {
-                "file_id" | "file_ids" => !raw.trim().is_empty(),
-                // Plain text may mention such a URI without loading the file.
-                "text" | "content" | "output" | "input" | "prompt" | "instructions"
-                | "description" | "stdout" | "stderr" => false,
-                _ => gateway_ir::is_sediment_uri_str(raw),
-            };
+        serde_json::Value::String(raw) if scope.references_file(key, raw) => {
             // An ID that cannot be normalized is kept: it is unknown, not absent.
             let id = normalize_codex_file_id(raw).unwrap_or(raw.trim());
-            if referenced && !out.iter().any(|seen| seen == id) {
+            if !out.iter().any(|seen| seen == id) {
                 out.push(id.to_owned());
             }
         }
         serde_json::Value::Array(items) => {
             for item in items {
-                collect_file_ids(key, item, skip, out);
+                collect_file_ids(key, item, scope, out);
             }
         }
         serde_json::Value::Object(map) => {
-            // Hits of a past search. Not under `prompt`, where a caller could name its variables
-            // `type` and `results`.
-            let past_search = !skip.is_empty()
-                && map.get("type").and_then(serde_json::Value::as_str) == Some("file_search_call");
-            for (key, value) in map {
-                if !skip.contains(&key.as_str()) && !(past_search && key == "results") {
-                    collect_file_ids(key, value, skip, out);
-                }
-            }
+            collect_object_file_ids(map, scope, out);
         }
         _ => {}
     }
 }
 
-fn body_file_ids(body: &serde_json::Map<String, serde_json::Value>) -> Vec<String> {
-    let mut out = Vec::new();
+fn collect_object_file_ids(
+    body: &serde_json::Map<String, serde_json::Value>,
+    scope: CodexFileScope,
+    out: &mut Vec<String>,
+) {
+    let past_search =
+        body.get("type").and_then(serde_json::Value::as_str) == Some("file_search_call");
     for (key, value) in body {
-        match key.as_str() {
-            // Caller data, never loaded.
-            "metadata" | "client_metadata" => {}
-            // Callers choose the names of prompt variables, so none may be skipped.
-            "prompt" => collect_file_ids(key, value, &[], &mut out),
-            _ => collect_file_ids(key, value, &FILE_MENTION_KEYS, &mut out),
+        let child = scope.field(key, past_search);
+        if child != CodexFileScope::Mention {
+            collect_file_ids(key, value, child, out);
         }
     }
+}
+
+fn body_file_ids(body: &serde_json::Map<String, serde_json::Value>) -> Vec<String> {
+    let mut out = Vec::new();
+    collect_object_file_ids(body, CodexFileScope::Body, &mut out);
     out
 }
 
@@ -314,7 +301,7 @@ pub(crate) fn outbound_file_ids(payload: &CodexOAuthPayload) -> Vec<String> {
     }
     let mut out = Vec::new();
     for value in payload.input.iter().chain(&payload.tools) {
-        collect_file_ids("", value, &FILE_MENTION_KEYS, &mut out);
+        collect_file_ids("", value, CodexFileScope::Content, &mut out);
     }
     out
 }
@@ -1130,6 +1117,7 @@ struct PooledUdsSender {
 }
 
 pub struct CodexUdsClient {
+    shared_run_dir: Option<PathBuf>,
     project_root: PathBuf,
     fleet_store: Arc<dyn FleetSnapshotStore>,
     http_bridge: Arc<ApiDirectClient>,
@@ -1138,6 +1126,7 @@ pub struct CodexUdsClient {
     shared_account_gens: DashMap<(PathBuf, String), (u64, Option<u64>, Instant)>,
     shared_account_gen_inflight: DashMap<PathBuf, Arc<tokio::sync::Notify>>,
     kernel_capabilities: DashMap<String, (HashSet<String>, Instant)>,
+    shared_takeover: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     connect_timeout: Duration,
     idle_ttl: Duration,
     direct_dialer: Option<Arc<ClusterDirectDialer>>,
@@ -1150,6 +1139,7 @@ impl CodexUdsClient {
         http_bridge: Arc<ApiDirectClient>,
     ) -> Self {
         Self {
+            shared_run_dir: None,
             project_root,
             fleet_store,
             http_bridge,
@@ -1158,9 +1148,46 @@ impl CodexUdsClient {
             shared_account_gens: DashMap::new(),
             shared_account_gen_inflight: DashMap::new(),
             kernel_capabilities: DashMap::new(),
+            shared_takeover: None,
             connect_timeout: Duration::from_secs(10),
             idle_ttl: Duration::from_secs(60),
             direct_dialer: None,
+        }
+    }
+
+    pub fn with_shared_run_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.shared_run_dir = dir;
+        self
+    }
+
+    pub fn with_shared_takeover_check(
+        mut self,
+        pending: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.shared_takeover = Some(Arc::new(pending));
+        self
+    }
+
+    // Retry only the local connect syscall. No handshake, request bytes, or
+    // upgrade have been sent. Both HTTP and WS retain one outer connect budget.
+    async fn connect_local(&self, sock_path: &Path) -> std::io::Result<UnixStream> {
+        loop {
+            match UnixStream::connect(sock_path).await {
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+                    ) && self
+                        .shared_takeover
+                        .as_ref()
+                        .is_some_and(|pending| pending())
+                        && !is_codex_per_slot_mode()
+                        && self.resolve_shared_daemon_info().0 == sock_path =>
+                {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                other => return other,
+            }
         }
     }
 
@@ -1205,7 +1232,10 @@ impl CodexUdsClient {
     /// Resolve shared ABI 2 daemon paths (`<project_root>/vms/run/codex-shared-kernel.{json,sock,token}`)
     /// matching `sharedCodexKernelPaths` in `src/lib/transport/codex-kernel-supervisor.mjs`.
     fn resolve_shared_daemon_info(&self) -> (PathBuf, Option<Arc<str>>) {
-        let run_dir = self.project_root.join("vms").join("run");
+        let run_dir = self
+            .shared_run_dir
+            .clone()
+            .unwrap_or_else(|| self.project_root.join("vms/run"));
         let cfg_path = run_dir.join("codex-shared-kernel.json");
         let token_path = run_dir.join("codex-shared-kernel.token");
 
@@ -1220,11 +1250,12 @@ impl CodexUdsClient {
                 .or_else(|| std::fs::read_to_string(&cfg_path).ok().map(Arc::from));
             if let Some(raw) = raw_cfg {
                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-                    if let Some(sp) = val
-                        .get("socket_path")
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
+                    if self.shared_run_dir.is_none()
+                        && let Some(sp) = val
+                            .get("socket_path")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
                     {
                         sock_path = PathBuf::from(sp);
                     }
@@ -1296,7 +1327,13 @@ impl CodexUdsClient {
         };
 
         if let Some(ref explicit_sock) = vm.kernel_socket {
-            if allow_shared && !shared_sock.as_os_str().is_empty() && *explicit_sock == shared_sock
+            // A persisted shared socket can still point at the previous color during drain.
+            if allow_shared
+                && (*explicit_sock == shared_sock
+                    || (self.shared_run_dir.is_some()
+                        && explicit_sock
+                            .file_name()
+                            .is_some_and(|name| name == "codex-shared-kernel.sock")))
             {
                 return ResolvedCodexTarget {
                     socket_path: shared_sock,
@@ -3326,26 +3363,22 @@ impl CodexUdsClient {
             }
         }
 
-        let stream = match tokio::time::timeout(
-            self.connect_timeout,
-            UnixStream::connect(sock_path),
-        )
-        .await
-        {
-            Ok(Ok(s)) => s,
-            Ok(Err(e)) => {
-                return Err(GatewayError::from(UpstreamStreamError::new(
-                    UpstreamTransportKind::Connect,
-                    format!("connect codex UDS {} failed: {e}", sock_path.display()),
-                )));
-            }
-            Err(_) => {
-                return Err(GatewayError::from(UpstreamStreamError::new(
-                    UpstreamTransportKind::Timeout,
-                    format!("connect codex UDS {} timed out", sock_path.display()),
-                )));
-            }
-        };
+        let stream =
+            match tokio::time::timeout(self.connect_timeout, self.connect_local(sock_path)).await {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => {
+                    return Err(GatewayError::from(UpstreamStreamError::new(
+                        UpstreamTransportKind::Connect,
+                        format!("connect codex UDS {} failed: {e}", sock_path.display()),
+                    )));
+                }
+                Err(_) => {
+                    return Err(GatewayError::from(UpstreamStreamError::new(
+                        UpstreamTransportKind::Timeout,
+                        format!("connect codex UDS {} timed out", sock_path.display()),
+                    )));
+                }
+            };
         let (sender, conn) = http1::Builder::new()
             .handshake(TokioIo::new(stream))
             .await
@@ -3465,7 +3498,7 @@ impl CodexUdsClient {
             }
         }
 
-        let connect_fut = UnixStream::connect(sock_path);
+        let connect_fut = self.connect_local(sock_path);
         let stream = match tokio::time::timeout(self.connect_timeout, connect_fut).await {
             Ok(Ok(s)) => s,
             Ok(Err(e)) => {

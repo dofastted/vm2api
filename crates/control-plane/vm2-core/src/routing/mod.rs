@@ -3,6 +3,7 @@
 //! Writes go through [`persist_routing`]: `JSON.stringify(doc, null, 2)` (what Node's `atomicWriteJson`
 //! writes), skipped when the file already holds exactly those bytes, otherwise tmp + rename, mode 0600.
 
+pub mod capacity;
 pub mod normalize;
 mod regex_check;
 pub mod tz;

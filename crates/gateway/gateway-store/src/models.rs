@@ -17,6 +17,18 @@ pub const UNOWNED_DENY_SENTINEL: &str = "__unowned_deny__";
 /// preventing `allowed_node_keys = []` from widening to "allow all nodes in pool".
 pub const NO_ELIGIBLE_NODE_SENTINEL: &str = "__no_eligible_node__";
 
+/// JS trim misses NEXT LINE and Rust trim misses BOM. Historical key owners can contain both.
+pub fn canonical_key_owner(owner: &str) -> &str {
+    owner.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+}
+
+pub fn is_reserved_key_owner(owner: &str) -> bool {
+    matches!(
+        canonical_key_owner(owner),
+        "" | PLATFORM_OWNER_SENTINEL | UNOWNED_DENY_SENTINEL | NO_ELIGIBLE_NODE_SENTINEL
+    )
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct WindowQuotaState {
     pub limit: Option<f64>,
@@ -701,10 +713,15 @@ impl RpmCheckResult {
 pub struct ConcurrencyPermit {
     pub key_id: CompactString,
     pub slot_token: CompactString,
+    pub(crate) quota_hint_clear: bool,
     on_drop: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl ConcurrencyPermit {
+    pub fn quota_hint_clear(&self) -> bool {
+        self.quota_hint_clear
+    }
+
     pub fn new(
         key_id: impl Into<CompactString>,
         slot_token: impl Into<CompactString>,
@@ -713,6 +730,7 @@ impl ConcurrencyPermit {
         Self {
             key_id: key_id.into(),
             slot_token: slot_token.into(),
+            quota_hint_clear: false,
             on_drop,
         }
     }
@@ -836,7 +854,9 @@ pub const CAP_PROMPT_SPEC_V1: &str = "prompt_spec_v1";
 /// CRAG `caller_cwd` capability (legacy `"caller_cwd"` or V6 passthrough `"caller_cwd_env_passthrough_v1"`).
 pub const CAP_CALLER_CWD: &str = "caller_cwd";
 pub const CAP_CALLER_CWD_ENV_PASSTHROUGH_V1: &str = "caller_cwd_env_passthrough_v1";
-pub use vm2_schedcfg::claude::{CAP_CALLER_CWD_MEMORY_ALIGN_V1, CAP_REQUEST_CACHE_TTL_NONE};
+pub use vm2_schedcfg::claude::{
+    CAP_CALLER_CWD_MEMORY_ALIGN_V1, CAP_CALLER_PATHS_VERBATIM_V1, CAP_REQUEST_CACHE_TTL_NONE,
+};
 /// CRAG `/internal/v1/messages/count_tokens` `prompt_spec` + `builtin_task_kind` system-assembly capability.
 pub const CAP_CRAG_COUNT_TOKENS_PROMPT_SPEC_V1: &str = "crag_count_tokens_prompt_spec_v1";
 
@@ -947,6 +967,19 @@ impl VmRuntimeRecord {
         runtime: &BTreeMap<String, bool>,
     ) -> bool {
         self.crag_worker_supports(runtime, CAP_CALLER_CWD_MEMORY_ALIGN_V1)
+    }
+
+    /// True only when the running CRAG worker itself reported `caller_paths_verbatim_v1` in its
+    /// live health (vm2api#4806). Unlike [`Self::crag_worker_supports`] there is no fallback to the
+    /// installed `kernel_capabilities`: an install can be ahead of the worker (#4718), and an old
+    /// worker still re-roots a cross-OS cwd itself, so an unknown worker is treated as old.
+    /// `runtime` must be the worker's fresh report (`NodeMutable::fresh_worker_capabilities`).
+    pub fn supports_caller_paths_verbatim_with_runtime(
+        &self,
+        runtime: &BTreeMap<String, bool>,
+    ) -> bool {
+        self.dataplane.eq_ignore_ascii_case("crag")
+            && runtime.get(CAP_CALLER_PATHS_VERBATIM_V1) == Some(&true)
     }
     /// Returns true when `model` is currently denied by `model_denied_until` or cooling/denied
     /// in `model_states` at `now_ms`.
@@ -1317,6 +1350,9 @@ pub struct DrainStats {
     pub attempts_flushed: usize,
     pub debug_flushed: usize,
     pub errors: usize,
+    /// Queued and in-flight log entries (including merges) still unconfirmed at timeout.
+    #[serde(default)]
+    pub unconfirmed: usize,
     pub timed_out: bool,
 }
 

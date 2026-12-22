@@ -20,7 +20,10 @@
 //!     `panelwb::boot`, and triggers an immediate topology resync.
 
 use crate::codex_cooldown_revalidation::CodexCooldownRevalidator;
-use crate::codex_supervisor::{CodexKernelSupervisor, spawn_startup_shared_reconcile};
+use crate::codex_supervisor::{
+    CodexKernelSupervisor, recycle_and_recover_codex_kernels, spawn_startup_shared_reconcile,
+    startup_per_slot_recovery,
+};
 use crate::config::{DataplanePlatforms, GatewayConfig};
 use crate::cp_routes::CpRoutesState;
 use crate::cp_routes::codex_cred_runtime::{GatewaySlotCredRuntime, GptPolicyCache};
@@ -46,6 +49,7 @@ use crate::cp_wire::plugins::{GatewayOpenAiDegradedWorld, GatewayPlugins, LatePl
 use crate::cp_wire::retention::{Retention, RetentionConfig};
 use crate::cp_wire::slots::{ResyncCallback, SlotAssembleInputs, SlotPlane, slot_env};
 use crate::cp_wire::telemetry::{LiveSources, WorkerHealthCache};
+use crate::foreign_load::ReaderTimings;
 use crate::handover::{GatewayRole, HandoverCoordinator};
 use crate::proxy::{GatewayHttpState, GatewayRuntimeMeta, build_gateway_router};
 use crate::route_manifest::RouteOwnership;
@@ -170,6 +174,7 @@ impl GatewayTopologyTrigger {
 /// the route syncs the scheduler, plus billing slot-binding invalidation on VM/account writes.
 struct GatewayMutationObserver {
     trigger: Arc<GatewayTopologyTrigger>,
+    invalidate_integration_cache: Arc<OnceLock<Arc<dyn Fn() + Send + Sync>>>,
     billing: Option<Arc<vm2_panel::billing_stats::BillingStats>>,
 }
 
@@ -209,6 +214,9 @@ impl MutationObserver for GatewayMutationObserver {
         let inv = Self::invalidation(plan, sync_scheduler);
         if !inv.is_empty() {
             self.trigger.invalidate(inv);
+        }
+        if let Some(f) = self.invalidate_integration_cache.get() {
+            f();
         }
     }
 }
@@ -372,6 +380,10 @@ pub struct ControlPlaneRuntime {
     event_bridge: parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>,
     _usage_log_bridge: crate::cp_wire::usage_log_bridge::UsageLogBridgeHandle,
     activation_tasks: parking_lot::Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    /// Panel plugins (built-in). The settings of `claude-translation` are re-read from the
+    /// store on `promote_to_leader`: a standby must not keep serving the settings it had at
+    /// its own boot after a blue-green handover.
+    plugins: Arc<GatewayPlugins>,
 }
 
 impl ControlPlaneRuntime {
@@ -452,7 +464,7 @@ impl ControlPlaneRuntime {
         ));
         let gpt_policy =
             GptPolicyCache::load(vm2_store.clone(), tokio::runtime::Handle::current()).await;
-        let codex_supervisor = Arc::new(CodexKernelSupervisor::new(cfg.project_root.clone()));
+        let codex_supervisor = Arc::new(CodexKernelSupervisor::for_gateway(cfg));
 
         // 3. Shared `UsageDeps` with `GatewayPriceEngine`, PR #4294 `codex_metrics`, and live
         //    `mode_sink` syncing `GatewayStore::runtime_view`.
@@ -721,6 +733,27 @@ impl ControlPlaneRuntime {
             gpt_policy: Arc::clone(&gpt_policy),
             crs_mock,
         });
+        let mut extensions = crate::extensions::ExtBuilder::default();
+        let ports = Arc::new(crate::extensions::HostPorts {
+            slots: slot_plane.clone(),
+            host: host_plane.clone(),
+            runtime: p6_runtime.clone(),
+            store: vm2_store.clone(),
+            engine: engine.clone(),
+            role: role.clone(),
+            data_dir: cfg.data_dir.clone(),
+            gemini: Default::default(),
+        });
+        crate::extensions::install(&mut extensions, ports.clone());
+        if let Some(scope) = extensions.scope.take() {
+            wired.store.runtime_view.overlay.get_or_init(|| scope);
+        }
+        if let Some(policy) = extensions.lifecycle.take() {
+            slot_plane.lifecycle.policy.get_or_init(|| policy);
+        }
+        if let Some(policy) = extensions.eligibility.take() {
+            slot_plane.proxies.ctl.lock().await.pool.pool.eligibility = Some(policy);
+        }
         let usage_plane = p6_runtime.usage_plane();
         p6_runtime.attach_official_cc_hooks();
 
@@ -803,6 +836,7 @@ impl ControlPlaneRuntime {
         let shop_auth = build_shop_auth(&env_map, &vm2_store);
         let gemini_plane = Arc::new(
             crate::cp_wire::gemini::build(GeminiInputs {
+                supplier_tags: extensions.gemini_tags.take(),
                 env: &env_map,
                 project_root: cfg.project_root.clone(),
                 data_dir: cfg.data_dir.clone(),
@@ -815,7 +849,7 @@ impl ControlPlaneRuntime {
                 slots: Arc::clone(&slot_plane),
                 host: Arc::clone(&host_plane),
                 engine: Arc::clone(&engine),
-                on_resync: Arc::clone(&on_resync),
+                on_resync: wired.gemini_resync_callback(Arc::clone(&on_resync)),
                 routing: Arc::clone(&live_routing),
                 policy_store: Arc::clone(&policy_store),
                 loopback_router: loopback_router.clone(),
@@ -825,6 +859,9 @@ impl ControlPlaneRuntime {
             })
             .await,
         );
+        ports
+            .gemini
+            .get_or_init(|| Arc::downgrade(&gemini_plane.host));
         let gemini_terminal = Arc::clone(&gemini_plane.terminal);
 
         let jev_builtins =
@@ -858,6 +895,7 @@ impl ControlPlaneRuntime {
             desktop: Some(Arc::clone(&host_plane.desktop)),
             handover: Arc::clone(&handover),
             cooldown_revalidator: Arc::clone(&cooldown_revalidator),
+            supplier_tags: Arc::clone(&host_plane.tags),
             slots_list_cache: Some(Arc::clone(&slots_cache_slot)),
         });
         // `buildProbeOne`'s GPT branch (panel probe, probe-all, usage-probe monitor) runs the
@@ -885,11 +923,14 @@ impl ControlPlaneRuntime {
             Some(Arc::clone(&panel_state_slot)),
         );
         let late_monitors = Arc::new(LateMonitors::default());
+        let integration_cache_invalidator: Arc<OnceLock<Arc<dyn Fn() + Send + Sync>>> =
+            Arc::new(OnceLock::new());
         let late_plugins = Arc::new(LatePlugins::default());
         let gate_rebuild = Arc::new(
             GateRebuild::new(
                 Arc::new(GatewayMutationObserver {
                     trigger: Arc::clone(&trigger),
+                    invalidate_integration_cache: Arc::clone(&integration_cache_invalidator),
                     billing: Some(Arc::clone(&billing)),
                 }),
                 Arc::clone(&wired.store),
@@ -905,6 +946,7 @@ impl ControlPlaneRuntime {
         let pg_notify_active = !database_url.is_empty();
 
         let panel_parts = crate::cp_wire::panel::build(PanelInputs {
+            extension: extensions.panel.take(),
             // A process can verify local route ownership, but only the operator can
             // attest that legacy ingress has been drained across the entire fleet.
             image_keys: (env_map.get("KIN_IMAGE_KEY_FLEET_VERSION") == Some("1")
@@ -1041,7 +1083,15 @@ impl ControlPlaneRuntime {
                 .as_ref()
                 .map(|s| Arc::clone(&s.list_cache)),
         });
-        let gateway_plugins = Arc::new(GatewayPlugins::new(plugin_world));
+        let gateway_plugins = Arc::new(GatewayPlugins::new(
+            plugin_world,
+            Arc::new(crate::cp_wire::plugins::GatewayTranslationWorld {
+                store: vm2_store.clone(),
+            }),
+            Arc::clone(&wired.translation),
+            Arc::clone(&live_routing),
+        ));
+        gateway_plugins.load_translation(false).await;
         late_plugins.attach(Arc::clone(&gateway_plugins));
         wired.attach_codex_degraded_monitor(Arc::clone(&gateway_plugins.openai_degraded));
 
@@ -1061,6 +1111,7 @@ impl ControlPlaneRuntime {
         //     codex-cooldown-revalidation (PR #4294). Scheduler drain/topology/upkeep remain
         //     exclusively owned by `wiring.rs` & `scheduler-daemon`.
         let jobs = JobRunner::new(tokio_handle, role.subscribe(), Duration::from_secs(2));
+        crate::extensions::ExtBuilder::register_jobs(panel_state.extension.as_deref(), &jobs);
         let s9_registered = crate::cp_wire::jobs::register(
             &jobs,
             JobRegisterInputs {
@@ -1141,14 +1192,33 @@ impl ControlPlaneRuntime {
                 local_codex_vms,
                 (*routing.current()).clone(),
             );
+            tokio::spawn(startup_per_slot_recovery(
+                Arc::clone(&codex_supervisor),
+                Arc::clone(&slot_plane.lifecycle),
+                Arc::clone(&handover),
+                ReaderTimings::default(),
+            ));
         }
 
-        let integration = IntegrationRuntime::new(
+        let mut integration = IntegrationRuntime::new(
             vm2_store.clone(),
             Arc::clone(&afo_store),
             router.clone(),
             public_base_url.clone(),
         );
+        extensions.attach_integration(&mut integration);
+        let clear_lists = integration.read_cache_invalidator();
+        gemini_plane
+            .panel
+            .on_inventory_invalidated(clear_lists.clone());
+        let inventory = Arc::downgrade(&gemini_plane.panel);
+        let _ = integration_cache_invalidator.set(Arc::new(move || {
+            if let Some(panel) = inventory.upgrade() {
+                panel.invalidate_inventory_cache(None);
+            } else {
+                clear_lists();
+            }
+        }));
 
         info!(
             role = ?initial_gw_role,
@@ -1190,6 +1260,7 @@ impl ControlPlaneRuntime {
             event_bridge: parking_lot::Mutex::new(Some(event_bridge)),
             _usage_log_bridge: usage_log_bridge,
             activation_tasks: parking_lot::Mutex::new(Vec::new()),
+            plugins: gateway_plugins,
         });
 
         // 11. Leader cold-start activation hooks (`panelwb::boot`, `local-egress`, `cluster` +
@@ -1286,9 +1357,16 @@ impl ControlPlaneRuntime {
         self.web_dist.try_serve(method, path, headers).await
     }
 
+    pub fn owns_extension_path(&self, path: &str) -> bool {
+        self.panel_state
+            .extension
+            .as_ref()
+            .is_some_and(|e| e.owns_path(path))
+    }
+
     pub async fn dispatch_http(&self, req: Request) -> Response {
         let path = req.uri().path().to_owned();
-        if vm2_panel::is_panel_path(&path) {
+        if vm2_panel::is_panel_path(&path) || self.owns_extension_path(&path) {
             return match self.router.clone().oneshot(req).await {
                 Ok(resp) => resp,
                 Err(infallible) => match infallible {},
@@ -1317,6 +1395,7 @@ impl ControlPlaneRuntime {
     }
 
     pub fn stop_leader_jobs_for_handover(&self) -> Vec<&'static str> {
+        self.cluster.set_leader(false);
         self.panel_state.lifecycle.set_role(HandoverRole::Draining);
         self.role.stop_leader_jobs();
         for h in self.activation_tasks.lock().drain(..) {
@@ -1341,12 +1420,11 @@ impl ControlPlaneRuntime {
 
     pub async fn finish_handover_demote(&self) {
         self.role.set_role(Vm2Role::Draining);
+        self.cluster.demote(false).await;
         let _ = self.quota_flusher.flush().await;
         let _ = self.lifecycle_flusher.flush().await;
         self.host.flush_stores().await;
         self.gemini_plane.flush_stores().await;
-        self.cluster.set_leader(false);
-        self.cluster.demote_relays(false);
         self.panel_state.streams.close_all();
         self.gemini_terminal.close();
         info!(
@@ -1360,11 +1438,16 @@ impl ControlPlaneRuntime {
         self.finish_handover_demote().await;
     }
 
-    pub async fn promote_to_leader(&self) {
+    pub async fn promote_to_leader(&self) -> Result<(), String> {
         self.role.set_overlap(true);
         self.role.set_role(Vm2Role::Leader);
         self.panel_state.lifecycle.set_role(HandoverRole::Leader);
         self.host.reload_stores().await;
+        // The panel's settings may have changed (in PG) since this standby booted: plugins
+        // re-read their rows before they start serving traffic as the Leader. A read that
+        // fails or times out disables the plugin rather than letting the standby's stale
+        // settings keep translating (review 3.2).
+        self.plugins.load_translation(true).await;
         self.gemini_plane.reload_stores(&self.vm2_store).await;
         // The old leader flushed its account rows during demote: pick them up so the first
         // passive snapshot does not queue this standby's boot-time copy back over PG (#4016).
@@ -1378,21 +1461,55 @@ impl ControlPlaneRuntime {
         )
         .await;
         self.monitors.schedule.reload();
-        self.cluster.set_leader(true);
-        if let Err(e) = self.cluster.promote_to_leader().await {
-            warn!(error = %e, "cluster relay promotion after SIGUSR2 reported error");
-        }
         let local_codex_vms = collect_local_codex_vms(&self.vm_store);
-        spawn_startup_shared_reconcile(
-            Arc::clone(&self.codex_supervisor),
-            local_codex_vms,
-            (*self.routing.current()).clone(),
-        );
+        let routing = (*self.routing.current()).clone();
+        let activation = async {
+            if self.handover.bluegreen_enabled()
+                && self.codex_supervisor.mode() == crate::codex_supervisor::CodexKernelMode::Shared
+                && !local_codex_vms.is_empty()
+                && std::env::var("KIN_CRS_MOCK").as_deref() != Ok("1")
+            {
+                let result = self
+                    .codex_supervisor
+                    .reconcile_shared_codex_accounts_verified(&local_codex_vms, &routing, 3)
+                    .await;
+                if !result.ok {
+                    return Err(format!(
+                        "shared Codex activation failed: {} missing",
+                        result.missing.len()
+                    ));
+                }
+            }
+            self.cluster
+                .promote_to_leader()
+                .await
+                .map_err(|e| format!("cluster promotion failed: {e}"))
+        }
+        .await;
+        if let Err(e) = activation {
+            warn!(error = %e, "promotion after SIGUSR2 failed; rolling back Standby leadership");
+            self.cluster.demote(false).await;
+            if self.handover.bluegreen_enabled() {
+                self.codex_supervisor.stop_shared_codex_kernel().await;
+            }
+            self.role.set_overlap(false);
+            self.role.set_role(Vm2Role::Standby);
+            self.panel_state.lifecycle.set_role(HandoverRole::Standby);
+            return Err(e);
+        }
+        if !self.handover.bluegreen_enabled() {
+            spawn_startup_shared_reconcile(
+                Arc::clone(&self.codex_supervisor),
+                local_codex_vms,
+                routing,
+            );
+        }
         self.host_memory.refresh();
         self.spawn_leader_activation_tasks(false);
         info!(
             "Rust control plane promoted to Leader (relays, stores, monitors, Codex reconcile, activation hooks & Leader jobs active)"
         );
+        Ok(())
     }
 
     pub fn deferred_keys(&self) -> Vec<String> {
@@ -1427,10 +1544,15 @@ impl ControlPlaneRuntime {
         let inflight = self.handover.in_flight_count() as u64;
         let local_codex_vms = collect_local_codex_vms(&self.vm_store);
         let routing_cur = (*self.routing.current()).clone();
-        let outcome = self
-            .codex_supervisor
-            .recycle_stale_codex_kernels(exclusive, inflight, &local_codex_vms, &routing_cur)
-            .await;
+        let outcome = recycle_and_recover_codex_kernels(
+            &self.codex_supervisor,
+            &self.slots.lifecycle,
+            exclusive,
+            inflight,
+            &local_codex_vms,
+            &routing_cur,
+        )
+        .await;
         if outcome.recycled_shared || !outcome.recycled_per_slot.is_empty() {
             info!(
                 recycled_shared = outcome.recycled_shared,
@@ -1453,7 +1575,13 @@ impl ControlPlaneRuntime {
             handle.abort();
         }
         let _ = self.jobs.shutdown(Duration::from_secs(3)).await;
-        self.codex_supervisor.stop_all_codex_kernels().await;
+        match self.handover.role() {
+            GatewayRole::Standby => self.codex_supervisor.mark_shutting_down(),
+            GatewayRole::Draining if self.handover.bluegreen_enabled() => {
+                self.codex_supervisor.shutdown_after_handover().await;
+            }
+            _ => self.codex_supervisor.stop_all_codex_kernels().await,
+        }
         let _ = self.quota_flusher.flush().await;
         let _ = self.lifecycle_flusher.flush().await;
         self.host.flush_stores().await;

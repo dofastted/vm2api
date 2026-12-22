@@ -28,6 +28,33 @@ fn telemetry_mode(v: Option<bool>) -> &'static str {
     }
 }
 
+pub(super) fn capacity_patch(id: &str, body: &Value) -> Result<Option<Value>, PanelAnswer> {
+    let mut payload = obj([("id", Value::from(id))]);
+    let mut changed = false;
+    for key in ["max_concurrency", "max_sessions"] {
+        let Some(value) = body.get(key) else { continue };
+        if !value.is_null() {
+            let valid = if key == "max_concurrency" {
+                parse_concurrency(Some(value)).is_some()
+            } else {
+                value
+                    .as_f64()
+                    .is_some_and(|n| (1.0..=256.0).contains(&n) && n.fract() == 0.)
+            };
+            if !valid {
+                return Err(fail(
+                    400,
+                    "gemini_invalid_concurrency",
+                    "并发须为 1–64 的整数，会话位须为 1–256 的整数",
+                ));
+            }
+        }
+        changed = true;
+        payload[key] = value.clone();
+    }
+    Ok(changed.then_some(payload))
+}
+
 impl GeminiPanel {
     pub(super) async fn patch_environment(
         self: &Arc<Self>,
@@ -118,13 +145,10 @@ impl GeminiPanel {
                 Err(msg) => return Ok(fail(400, "invalid_subscription_expires_at", msg)),
             }
         }
-        let mut max_conc = None;
-        if b.contains_key("max_concurrency") {
-            max_conc = parse_concurrency(b.get("max_concurrency"));
-            if max_conc.is_none() {
-                return Ok(crate::error::host_fail("gemini_invalid_concurrency"));
-            }
-        }
+        let capacity = match capacity_patch(id, &body) {
+            Ok(v) => v,
+            Err(err) => return Ok(err),
+        };
         let owner_change = match self.body_owner(&body) {
             Ok(o) => o,
             Err(answer) => return Ok(answer),
@@ -303,7 +327,7 @@ impl GeminiPanel {
         let mut host_env = current.clone();
         let (mut proxy_attempted, mut conc_attempted, mut tel_attempted, mut meta_attempted) =
             (false, false, false, false);
-        if proxy_changed || max_conc.is_some() {
+        if proxy_changed || capacity.is_some() {
             let _ = self
                 .deps
                 .prefs
@@ -315,18 +339,12 @@ impl GeminiPanel {
                 host_env = self.deps.host.call("proxy-bind", Value::Object(p)).await?;
                 seat.take();
             }
-            if let Some(mc) = max_conc {
+            if let Some(payload) = &capacity {
                 conc_attempted = true;
                 host_env = self
                     .deps
                     .host
-                    .call(
-                        "concurrency-set",
-                        obj([
-                            ("id", Value::from(id)),
-                            ("max_concurrency", Value::from(mc)),
-                        ]),
-                    )
+                    .call("concurrency-set", payload.clone())
                     .await?;
             }
             if let Some(t) = telemetry {
@@ -349,15 +367,11 @@ impl GeminiPanel {
                 let _ = s.apply_from_body(id, &body, next_owner.as_deref(), "manual");
             }
             let mut merged = previous_prefs.as_object().cloned().unwrap_or_default();
-            merged.insert(
-                "unschedulable".into(),
-                self.deps.prefs.get(id)["unschedulable"].clone(),
-            );
-            if proxy_changed || pref_patch.get("schedulable") == Some(&Value::Bool(true)) {
-                merged.insert("unschedulable".into(), Value::Null);
-            }
             for (k, v) in &pref_patch {
                 merged.insert(k.clone(), v.clone());
+            }
+            if pref_patch.get("schedulable") == Some(&Value::Bool(true)) {
+                self.retest(id, None, None).await?;
             }
             self.deps.prefs.patch(id, &merged).map_err(prefs_err)?;
             if let (Some(o), Some(owners)) = (&owner_change, self.deps.owners.as_ref()) {
@@ -429,22 +443,23 @@ impl GeminiPanel {
                 self.deps.computers.remove_computer_dir(id);
             }
             if conc_attempted {
-                let res = match parse_concurrency(current.get("max_concurrency")) {
-                    None => Err(()),
-                    Some(_) => self
-                        .deps
-                        .host
-                        .call(
-                            "concurrency-set",
-                            obj([
-                                ("id", Value::from(id)),
-                                ("max_concurrency", current["max_concurrency"].clone()),
-                            ]),
-                        )
-                        .await
-                        .map(|_| ())
-                        .map_err(|_| ()),
-                };
+                let mut undo = obj([("id", Value::from(id))]);
+                for (field, marker) in [
+                    ("max_concurrency", "concurrency_override"),
+                    ("max_sessions", "max_sessions_override"),
+                ] {
+                    if capacity.as_ref().is_some_and(|p| p.get(field).is_some()) {
+                        let own = current[marker]
+                            .as_bool()
+                            .unwrap_or(field == "max_concurrency");
+                        undo[field] = if own {
+                            current[field].clone()
+                        } else {
+                            Value::Null
+                        };
+                    }
+                }
+                let res = self.deps.host.call("concurrency-set", undo).await;
                 if res.is_err() {
                     restored = false;
                 }
@@ -478,19 +493,12 @@ impl GeminiPanel {
                 }
             }
             let mut merged = previous_prefs.as_object().cloned().unwrap_or_default();
-            merged.insert(
-                "unschedulable".into(),
-                self.deps.prefs.get(id)["unschedulable"].clone(),
-            );
             if !restored {
                 merged.insert("schedulable".into(), Value::Bool(false));
             }
             let _ = self.deps.prefs.patch(id, &merged);
             self.deps.scheduler.invalidate_catalog_cache();
             return Err(err);
-        }
-        if pref_patch.get("schedulable") == Some(&Value::Bool(true)) {
-            self.deps.scheduler.clear_permanent_ban(id).await;
         }
         if pref_patch.contains_key("display_name") {
             let name = pref_patch
@@ -508,8 +516,8 @@ impl GeminiPanel {
         }
         if pref_patch.contains_key("schedulable") {
             let now = self.deps.prefs.resolved(id);
-            let healthy = now.get("schedulable") != Some(&Value::Bool(false))
-                && !now.get("unschedulable").is_some_and(truthy);
+            let healthy =
+                now.get("schedulable") != Some(&Value::Bool(false)) && self.model_available(id);
             self.deps.slot_sync.lifecycle_event(obj([
                 ("fn", Value::from("onCredentialStateChange")),
                 ("slotId", Value::from(gemini_slot_id(id))),
@@ -541,6 +549,6 @@ fn single(k: &str, v: Value) -> Map<String, Value> {
     m
 }
 
-fn prefs_err(e: crate::prefs::PrefsError) -> PanelError {
+pub(super) fn prefs_err(e: crate::prefs::PrefsError) -> PanelError {
     crate::gemini_host::GeminiError::with_message(e.code, 400, &e.message).into()
 }

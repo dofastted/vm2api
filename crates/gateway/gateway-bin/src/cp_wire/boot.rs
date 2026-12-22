@@ -762,6 +762,7 @@ impl LocalSlots {
         routing: &Value,
         accel: Option<&str>,
         network_mode: Option<String>,
+        vhost_vsock_usable: bool,
     ) -> Result<Value, Value> {
         let root = self.root();
         let models = self
@@ -779,7 +780,7 @@ impl LocalSlots {
             model_policy_models: models.as_ref(),
             process_arch: self.host.process_arch(),
             dev_kvm: self.host.dev_kvm(),
-            vhost_vsock_usable: false,
+            vhost_vsock_usable: !truthy(vm.get("node_id")) && vhost_vsock_usable,
             crag_claude_version: vm2_hostports::slothost::DEFAULT_CRAG_CLAUDE_VERSION,
             host: vm2_slot::kernel_config::HostShape::default(),
             privilege: self.host.privilege(),
@@ -1361,7 +1362,13 @@ impl LocalSlots {
             }
         }
         // :2093 worker files.
-        let worker = match self.worker_files(vm, &routing, kvm.then_some(accel.as_str()), None) {
+        let worker = match self.worker_files(
+            vm,
+            &routing,
+            kvm.then_some(accel.as_str()),
+            None,
+            host.vhost_vsock_usable,
+        ) {
             Ok(w) => w,
             Err(r) => return r,
         };
@@ -1734,11 +1741,16 @@ impl LocalSlots {
         if eg.get("ok") != Some(&Value::Bool(true)) {
             return eg;
         }
-        let worker =
-            match self.worker_files(vm, &routing, None, ex.inspected.info.network_mode.clone()) {
-                Ok(w) => w,
-                Err(r) => return r,
-            };
+        let worker = match self.worker_files(
+            vm,
+            &routing,
+            None,
+            ex.inspected.info.network_mode.clone(),
+            host.vhost_vsock_usable,
+        ) {
+            Ok(w) => w,
+            Err(r) => return r,
+        };
         let mem = vm2_slot::capacity::slot_memory(&js, &rjs);
         self.runtime_patch(vm, Some(&ex.inspected.info), &mem, worker);
         json!({ "ok": true, "action": "reloaded", "runtime": vm["runtime"], "restart_kernel": true })
@@ -1843,6 +1855,7 @@ mod tests {
     struct TestBootHost {
         root: PathBuf,
         env: SlotEnv,
+        dev_kvm: std::sync::atomic::AtomicBool,
         layout_calls: AtomicUsize,
         sync_calls: StdMutex<Vec<SyncCall>>,
         fail_sync_for: StdMutex<Vec<PathBuf>>,
@@ -1855,6 +1868,7 @@ mod tests {
             Self {
                 root,
                 env,
+                dev_kvm: std::sync::atomic::AtomicBool::new(false),
                 layout_calls: AtomicUsize::new(0),
                 sync_calls: StdMutex::new(Vec::new()),
                 fail_sync_for: StdMutex::new(Vec::new()),
@@ -1997,7 +2011,7 @@ mod tests {
             crate::cp_wire::slotexec::host_facts(&self.root, &self.env)
         }
         fn dev_kvm(&self) -> bool {
-            false
+            self.dev_kvm.load(Ordering::SeqCst)
         }
         fn model_policy_models(&self) -> Option<Value> {
             None
@@ -3506,6 +3520,25 @@ mod tests {
             extract_docker_container_id_from_mountinfo("1 2 0:1 / / rw - tmpfs tmpfs rw\n"),
             None
         );
+    }
+
+    #[test]
+    fn worker_files_keep_vsock_port_for_local_kvm_start_and_reload() {
+        let root = uniq_temp_dir("worker-vsock");
+        let (slots, host) = build_local_slots(&root, SlotEnv::empty(), &root.join("d.sock"));
+        host.dev_kvm.store(true, Ordering::SeqCst);
+        let mut vm = crag_debian13_docker_vm("slot-vsock");
+        vm["runtime_type"] = json!("kvm");
+        vm["runtime"] = json!({ "type": "kvm", "accel": "kvm" });
+        let config = root.join("vms/slot-vsock/run/kernel.json");
+        for accel in [Some("kvm"), None] {
+            slots
+                .worker_files(&vm, &host.routing(), accel, None, true)
+                .unwrap();
+            let kernel: Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+            assert_eq!(kernel["listen_vsock_port"], 7070);
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

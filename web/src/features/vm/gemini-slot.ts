@@ -2,9 +2,7 @@ import type { ScheduleState, Vm, VmProxySnap } from '@/types/panel-vm'
 import {
   geminiAccountErrorText,
   geminiAccountStatus,
-  geminiGoogleAccountBadge,
   geminiHostBlocker,
-  geminiUnschedulableLabel,
   isGeminiAuxTabModel,
   isGeminiQuotaUnprobeable,
 } from '@/lib/gemini-account-status'
@@ -244,95 +242,18 @@ export function geminiSlot(
     geminiPayloadIssue(inventory)
   )
   const status = geminiAccountStatus(environment, hostBlocker)
-  const schedulable = auth !== 'disabled' && environment.schedulable !== false
-  const restriction =
-    environment.restriction &&
-    (!environment.restriction.until || environment.restriction.until > now)
-      ? environment.restriction
-      : null
-  const circuit =
-    environment.circuit && environment.circuit.state !== 'closed'
-      ? environment.circuit
-      : null
-  const persistedUnsched = environment.unschedulable ?? null
-  const googleBadge = geminiGoogleAccountBadge(environment)
-  const onboardingGated = Boolean(
-    environment.onboarding && environment.onboarding.status !== 'completed'
-  )
-  const onboardingGateReason = onboardingGated
-    ? environment.onboarding?.status === 'failed'
-      ? 'onboarding_failed'
-      : 'onboarding_in_progress'
-    : null
+  const schedulable = environment.schedulable === true
+  const restriction = environment.restriction
+  const circuit = environment.circuit
+  const persistedUnsched = environment.unschedulable
   const accountError = geminiAccountErrorText(account)
-  // Transitional schedule_state aligned with Frozen Contract §5:
-  // 'on' whenever availability_state === 'available' (restricted lives inside available);
-  // 'off' | 'unschedulable' when unavailable.
   const scheduleState: ScheduleState =
-    auth === 'authorized' &&
-    (persistedUnsched?.reason || googleBadge || onboardingGated)
-      ? 'unschedulable'
-      : auth === 'disabled' || environment.schedulable === false
-        ? 'off'
-        : auth === 'reauth_required' ||
-            Boolean(persistedUnsched) ||
-            Boolean(status.blocker)
-          ? 'unschedulable'
-          : status.availability === 'unavailable'
-            ? 'off'
-            : 'on'
-  const restrictReasons = environment.restrict_reasons?.length
-    ? environment.restrict_reasons
-    : status.restricted
-      ? [
-          ...(environment.quota_status?.state === 'exhausted'
-            ? ['quota_gate_reached']
-            : []),
-          ...(circuit || restriction ? ['rate_limited_429'] : []),
-        ]
-      : []
-  const unavailableReasons = environment.unavailable_reasons?.length
-    ? environment.unavailable_reasons
-    : status.availability === 'unavailable'
-      ? [
-          ...(googleBadge?.kind === 'banned'
-            ? ['permanent_ban']
-            : googleBadge?.kind === 'verification_required'
-              ? ['auth_dead']
-              : auth === 'disabled' || environment.schedulable === false
-                ? ['disabled']
-                : auth === 'reauth_required'
-                  ? ['auth_dead']
-                  : persistedUnsched?.reason
-                    ? ['permanent_ban']
-                    : environment.proxy_ready === false
-                      ? ['proxy_not_ready']
-                      : ['disabled']),
-        ]
-      : []
-  const unschedulableReason =
-    persistedUnsched?.reason ??
-    onboardingGateReason ??
-    (googleBadge?.kind === 'verification_required'
-      ? 'verification_required'
-      : googleBadge?.kind === 'banned'
-        ? 'account_tos_disabled'
-        : auth === 'reauth_required'
-          ? 'reauth_required'
-          : (account?.eligibility ?? account?.error_code ?? null))
-  const unschedulableText = persistedUnsched
-    ? geminiUnschedulableLabel(persistedUnsched.reason, persistedUnsched.detail)
-    : (status.blocker ??
-      (auth === 'reauth_required' || account?.state === 'error'
-        ? accountError
-        : null) ??
-      hostBlocker)
-  const unschedulableDetail =
-    persistedUnsched?.detail ??
-    (account?.state === 'error' || account?.state === 'reauth_required'
-      ? accountError
-      : null) ??
-    undefined
+    environment.schedule_state ?? 'unschedulable'
+  const restrictReasons = environment.restrict_reasons ?? []
+  const unavailableReasons = environment.unavailable_reasons ?? []
+  const unschedulableReason = environment.unschedulable_reason
+  const unschedulableText = status.blocker
+  const unschedulableDetail = environment.unschedulable_detail
   const configuredMax =
     typeof environment.max_concurrency === 'number' &&
     Number.isFinite(environment.max_concurrency) &&
@@ -361,6 +282,8 @@ export function geminiSlot(
     slot_seq: environment.slot_seq ?? null,
     name: environment.name,
     gemini: environment,
+    runtime_type: 'host',
+    status: environment.runtime_ready ? 'running' : 'stopped',
     owner_user_id: environment.owner_user_id ?? null,
     supplier: environment.supplier ?? null,
     supplier_id:
@@ -443,9 +366,11 @@ export function geminiSlot(
     // Same pool row a normal slot carries, so ProxyChip renders one way for both.
     proxy: (Array.isArray(proxies)
       ? proxies.find((p) => p.id === environment.proxy_id)
-      : proxies?.get(environment.proxy_id)) ?? {
-      id: environment.proxy_id,
-    },
+      : proxies?.get(environment.proxy_id)) ??
+      environment.proxy_view ?? {
+        id: environment.proxy_id,
+      },
+    ...(environment.plan_hidden === true ? { plan_hidden: true } : {}),
     proxy_id: environment.proxy_id,
     proxy_configured: true,
     credential_mode: environment.auth_method === 'oauth' ? 'oauth' : 'apikey',

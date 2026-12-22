@@ -1365,7 +1365,7 @@ PY
   fi
   bundle="$(mktemp -d "${root}/bundles/bundle-${tag}.XXXXXX")" || return 1
   local -a files=(scripts/gemini-maintenance.py scripts/gemini_host_apparmor.py scripts/gemini_agy_patch.py deploy/gemini-maintenance.service.example
-    scripts/gemini-host.py scripts/gemini_host_account.py scripts/gemini_host_inference.py
+    config/capacity-defaults.json scripts/gemini-host.py scripts/gemini_host_account.py scripts/gemini_host_inference.py
     scripts/gemini_host_native.py scripts/gemini-host-egress.sh "${GEMINI_DEFAULT_FETCH_FILES[@]}"
     legacy/scripts/install-gemini-payload.mjs legacy/node/src/lib/gemini/payload.mjs deploy/payload.json deploy/gemini-host.service.example)
   for file in "${files[@]}"; do
@@ -1672,7 +1672,7 @@ prepare_gemini_host() (
     use_apparmor=1
   fi
 
-  local -a files=(deploy/gemini-host.service.example scripts/gemini-host.py scripts/gemini_host_apparmor.py scripts/gemini_agy_patch.py
+  local -a files=(deploy/gemini-host.service.example config/capacity-defaults.json scripts/gemini-host.py scripts/gemini_host_apparmor.py scripts/gemini_agy_patch.py
     scripts/fetch-default-gemini.py scripts/gemini_host_account.py scripts/gemini_host_inference.py scripts/gemini_host_native.py
     scripts/gemini-host-egress.sh legacy/scripts/install-gemini-payload.mjs legacy/node/src/lib/gemini/payload.mjs)
   for file in "${files[@]}"; do

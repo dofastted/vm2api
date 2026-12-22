@@ -315,7 +315,15 @@ impl ImageRequest {
             );
             dp.failover
                 .gemini_client()
-                .dispatch_images(vm.as_deref(), self.kind, &self.body, &headers, first, idle)
+                .dispatch_images(
+                    vm.as_deref(),
+                    self.kind,
+                    &self.body,
+                    &headers,
+                    first,
+                    idle,
+                    node.gemini_binding.as_deref(),
+                )
                 .await
                 .map(|r| (r.status, r.headers, r.body))
         } else {

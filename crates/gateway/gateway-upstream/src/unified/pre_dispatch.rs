@@ -25,13 +25,13 @@ use super::{
     flatten_headers_lowercase, format_warmup_sse, has_compact_header, is_count_tokens_enabled,
     is_gemini_scope_model, is_google_ai_plan_model, is_panel_diagnostics_request,
     is_valid_previous_response_id, json, keep_pin_on_model_gate_enabled,
-    keepalive_pre_commit_deadline_ms, pool_chain_supports_model_family, quota_group_for_model,
-    quota_reads, render_anthropic_count_tokens, render_gemini_count_tokens,
-    render_openai_chat_count_tokens, render_responses_input_tokens, render_wire_error_response,
-    request_prep::AnthropicPromptRisk, resolve_codex_inbound_model_mapping,
-    resolve_gemini_model_group, resolve_gemini_transport_override, resolve_google_ai_plan_model,
-    resolve_pinned_node_key, resolve_request_log, resolve_unified_scheduler_identity,
-    session_affinity_first_enabled, warmup_mock_message, with_no_retry_header, write_error_as,
+    pool_chain_supports_model_family, quota_group_for_model, quota_reads,
+    render_anthropic_count_tokens, render_gemini_count_tokens, render_openai_chat_count_tokens,
+    render_responses_input_tokens, render_wire_error_response, request_prep::AnthropicPromptRisk,
+    resolve_codex_inbound_model_mapping, resolve_gemini_model_group,
+    resolve_gemini_transport_override, resolve_google_ai_plan_model, resolve_pinned_node_key,
+    resolve_request_log, resolve_unified_scheduler_identity, session_affinity_first_enabled,
+    warmup_mock_message, with_no_retry_header, write_error_as,
 };
 
 pub(super) struct PreDispatchIngressState {
@@ -80,6 +80,7 @@ impl FailoverRunner {
         &self,
         ctx: &UnifiedRequestContext,
         inbound_proto: WireProtocol,
+        parsed: Result<Arc<ParsedInbound>, super::WireError>,
         started_at: Instant,
         cancel_state: &mut ClientCancelDropState,
         ws_replay: Option<super::ResponseMetadata>,
@@ -87,12 +88,8 @@ impl FailoverRunner {
         // Step 1a: Lightweight zero-full-history `RoutingFacts` extraction. The `ParsedInbound`
         // envelope also owns the per-request JSON DOM / normalized-IR caches so every later
         // consumer (gates, logging, refusal memory, billing) shares a single parse.
-        let parsed_inbound = match ParsedInbound::from_raw(
-            ctx.endpoint_kind.clone(),
-            ctx.raw_body.clone(),
-            &ctx.headers,
-        ) {
-            Ok(p) => Arc::new(p),
+        let parsed_inbound = match parsed {
+            Ok(p) => p,
             Err(e) => {
                 return Ok(PreDispatchIngressOutcome::ShortCircuit(
                     UnifiedExecutionOutcome::Immediate(render_wire_error_response(
@@ -241,7 +238,10 @@ impl FailoverRunner {
         // `x-vm2api-gemini-transport: google_ai_plan`) validates authz, model & client upfront and
         // NEVER falls back to Node `.mjs` or CRAGGemini.
         if gemini_transport_override == Some(GeminiTransportOverride::GoogleAiPlanOnly) {
-            if !panel_diagnostics && !ctx.api_key.is_master_session() {
+            if !ctx.api_key.has_resource_scope()
+                && !panel_diagnostics
+                && !ctx.api_key.is_master_session()
+            {
                 if key_cat == "api" {
                     let err = CanonicalStreamError {
                         code: CompactString::const_new("gemini_key_required"),
@@ -358,7 +358,7 @@ impl FailoverRunner {
             }
         }
 
-        let origin_pool_id: PoolId = explicit_pool.clone().unwrap_or_else(|| {
+        let mut origin_pool_id: PoolId = explicit_pool.clone().unwrap_or_else(|| {
             if gemini_transport_override == Some(GeminiTransportOverride::GoogleAiPlanOnly) {
                 CompactString::const_new("__virtual_gemini__")
             } else if prefer_virtual_api_pool {
@@ -367,6 +367,42 @@ impl FailoverRunner {
                 CompactString::from(default_virtual_pool)
             }
         });
+
+        if gemini_transport_override != Some(GeminiTransportOverride::GoogleAiPlanOnly)
+            && self
+                .fleet_store()
+                .scope_overlay()
+                .is_some_and(|overlay| overlay.delegate_to_node(model_family))
+        {
+            return Ok(PreDispatchIngressOutcome::ShortCircuit(
+                UnifiedExecutionOutcome::FallbackToNode,
+            ));
+        }
+        if ctx.api_key.has_resource_scope() {
+            let snapshot = self.engine().config_snapshot();
+            let mut routes = ctx.api_key.resource_routes(
+                &snapshot.raw,
+                requested_pool_hdr,
+                Some(model_family),
+                gemini_transport_override == Some(GeminiTransportOverride::GoogleAiPlanOnly),
+            );
+            if let Some(overlay) = self.fleet_store().key_scope(&ctx.api_key, &snapshot.raw) {
+                overlay.restrict_routes(&mut routes);
+            }
+            let Some(first) = routes.first() else {
+                let err = CanonicalStreamError {
+                    code: "pool_forbidden".into(),
+                    message: "No authorized resources for this request".into(),
+                    status: 403,
+                    retryable: false,
+                    is_context_length_exceeded: false,
+                };
+                return Ok(PreDispatchIngressOutcome::ShortCircuit(
+                    UnifiedExecutionOutcome::Immediate(write_error_as(inbound_proto, &err)),
+                ));
+            };
+            origin_pool_id = first.pool_id.clone();
+        }
 
         // Step 1c: Platform cutover gate — smoothly fall back to hosted Node `:8788` if target
         // platform is not enabled in `KIN_RUST_DATAPLANE_PLATFORMS` (evaluated BEFORE inbound
@@ -423,7 +459,10 @@ impl FailoverRunner {
         // `src/lib/gemini/routes.mjs:6881`), and pool-bound (`strict_pool` / explicit pool)
         // provider-family validation so mismatched requests fail fast with 403 instead of
         // entering the scheduler and returning a misleading `503 pool_exhausted`.
-        if !panel_diagnostics && !ctx.api_key.is_master_session() {
+        if !ctx.api_key.has_resource_scope()
+            && !panel_diagnostics
+            && !ctx.api_key.is_master_session()
+        {
             let effective_family = effective_target_model_family(model_family, Some(inbound_proto))
                 .unwrap_or(model_family);
             let is_native_gemini_endpoint = gemini_transport_override
@@ -1536,11 +1575,16 @@ impl FailoverRunner {
             eff_cfg.max_account_switches
         };
         let eff_deadline_ms = if pre_commit_keepalive && facts.stream && !panel_diagnostics {
-            keepalive_pre_commit_deadline_ms(
+            super::lifecycle::keepalive_deadline(
                 &eff_cfg,
                 &routing_snap.raw,
                 model_family == ModelFamily::Gemini,
-                &ctx.raw_body,
+                || {
+                    if !crate::gemini_timeout_scope::needs_token_estimate(ctx.raw_body.len()) {
+                        return 0;
+                    }
+                    crate::gemini_timeout_scope::estimate_input_tokens(inbound_body_json)
+                },
             )
         } else {
             effective_pre_commit_deadline_ms(eff_cfg.total_retry_deadline_ms, panel_diagnostics)

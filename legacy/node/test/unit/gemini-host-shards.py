@@ -219,165 +219,33 @@ with tempfile.TemporaryDirectory(prefix="gemini-shards-") as temporary:
         assert single["policy"]["accounts_per_daemon"] == 1
         assert host._use_sharded_daemon() is False
 
-        # Default concurrency and max_sessions are both 10.
-        assert host.runtime_policy["max_concurrency_per_account"] == 10
-        assert host.runtime_policy["max_sessions_per_account"] == 10
-        assert impl.env_concurrency({}) == 10
+        # New accounts inherit Starter capacity until a plan is known.
+        assert host.runtime_policy["max_concurrency_per_account"] == 2
+        assert host.runtime_policy["max_sessions_per_account"] == 2
+        assert impl.env_concurrency({}) == 2
         env0 = host.environments[ids[0]]
         view0 = host.view(env0)
-        assert view0["max_concurrency"] == 10
-        assert view0["max_sessions"] == 10
+        assert view0["max_concurrency"] == 2
+        assert view0["max_sessions"] == 2
+        host._request("concurrency-set", {"id": ids[0], "max_concurrency": 2, "max_sessions": 8})
+        table = {**impl.CAPACITY_DEFAULTS, "gemini_starter": {"max_concurrency": 4, "max_sessions": 4}}
+        stats = host._request("apply-policy", {"policy": {"capacity_defaults": table}, "apply_capacity": True})
+        assert stats["capacity_skipped"] == 1
+        assert host.view(env0)["max_concurrency"] == 2 and host.view(env0)["max_sessions"] == 8
+        host._request("concurrency-set", {"id": ids[0], "max_concurrency": None, "max_sessions": None})
+        assert host.view(env0)["max_concurrency"] == 4 and host.view(env0)["max_sessions"] == 4
+        host._request("apply-policy", {"policy": {"capacity_defaults": impl.CAPACITY_DEFAULTS}, "apply_capacity": False})
 
-        # Active API inference below max_concurrency=20 must NOT block operation_account(allow_concurrent_infer=True).
+        # An active request below the concurrency cap leaves room for another request.
         host.active_infers[ids[0]] = {"req-live-1": {"cancel_event": Mock()}}
         with patch.object(impl, "profile_secrets", return_value=(("tok",), b"{}")):
             uid, key, auth = host.operation_account(env0, allow_concurrent_infer=True)
             assert key is None and auth is not None
         host.active_infers.pop(ids[0], None)
 
-        # Successful inference clears stale VALIDATION_REQUIRED eligibility & validation_url
-        # and prevents refresh_account from re-poisoning the verified account.
-        env0["account"] = {
-            "state": "ok",
-            "eligibility": "verification_required",
-            "validation_url": "https://accounts.google.com/v3/signin/continue?plt=1",
-            "checked_at": "2030-01-01T00:00:00+00:00",
-        }
-        cleared = host._clear_eligibility_on_inference_success_locked(ids[0])
-        assert cleared is True
-        assert "eligibility" not in env0["account"]
-        assert "validation_url" not in env0["account"]
-        assert "eligibility_verified_at" in env0["account"]
-
-        # Refreshing a verified paid-tier account must not resurrect an advisory
-        # validation_url from alternative tiers, while preserving non-verification blocks.
-        with (
-            patch.object(host, "_profile_token_state", return_value=(False, False)),
-            patch.object(
-                impl,
-                "read_account",
-                return_value={
-                    "state": "ok",
-                    "validation_url": "https://accounts.google.com/v3/signin/continue?plt=paid",
-                    "checked_at": "2030-01-01T00:05:00+00:00",
-                },
-            ),
-        ):
-            host.refresh_account(env0, PROXY, auto_pull_models=False)
-        assert "validation_url" not in env0["account"]
-        assert "eligibility_verified_at" in env0["account"]
-
-        with (
-            patch.object(host, "_profile_token_state", return_value=(False, False)),
-            patch.object(
-                impl,
-                "read_account",
-                return_value={
-                    "state": "ok",
-                    "eligibility": "location_unsupported",
-                    "validation_url": "https://accounts.google.com/v3/signin/continue?plt=loc",
-                    "checked_at": "2030-01-01T00:06:00+00:00",
-                },
-            ),
-        ):
-            host.refresh_account(env0, PROXY, auto_pull_models=False)
-        assert env0["account"].get("eligibility") == "location_unsupported"
-
-        # Periodic eligibility probe clears stale VALIDATION_REQUIRED when inference probe succeeds.
-        env1 = host.environments[ids[1]]
-        env1["account"] = {
-            "state": "ok",
-            "eligibility": "verification_required",
-            "validation_url": "https://accounts.google.com/v3/signin/continue?plt=2",
-            "checked_at": "2030-01-01T00:00:00+00:00",
-        }
-        host._remember_runtime_proxy(env1, PROXY)
-        with (
-            patch.object(impl, "profile_secrets", return_value=(("tok",), b"{}")),
-            patch.object(host, "refresh_account"),
-            patch.object(
-                host, "_probe_eligibility_via_inference", return_value=(True, None)
-            ) as probe_mock,
-        ):
-            scheduled = host._schedule_eligibility_probe_locked(ids[1])
-            assert scheduled is True
-            # Wait briefly for daemon probe thread to finish.
-            import time as _t
-
-            deadline = _t.monotonic() + 3.0
-            while ids[1] in getattr(host, "_eligibility_probing", set()) and _t.monotonic() < deadline:
-                _t.sleep(0.02)
-            probe_mock.assert_called_once()
-        assert "eligibility" not in env1["account"]
-        assert "validation_url" not in env1["account"]
-        assert host.last_inference[ids[1]][1]["state"] == "completed"
-
-        # The probe also runs when only account.models knows the models (call_models not pulled yet).
-        host._eligibility_probe_next_at.pop(ids[1], None)
-        env1["call_models"] = []
-        env1["account"] = {
-            "state": "ok",
-            "eligibility": "verification_required",
-            "validation_url": "https://accounts.google.com/v3/signin/continue?plt=3",
-            "models": [{"id": "gemini-4-neon"}],
-            "checked_at": "2030-01-01T00:00:00+00:00",
-        }
-        with (
-            patch.object(impl, "profile_secrets", return_value=(("tok",), b"{}")),
-            patch.object(host, "refresh_account"),
-            patch.object(
-                host, "_probe_eligibility_via_inference", return_value=(True, None)
-            ) as models_only_probe,
-        ):
-            assert host._schedule_eligibility_probe_locked(ids[1]) is True
-            deadline = _t.monotonic() + 3.0
-            while ids[1] in getattr(host, "_eligibility_probing", set()) and _t.monotonic() < deadline:
-                _t.sleep(0.02)
-            models_only_probe.assert_called_once()
-        assert "eligibility" not in env1["account"]
-
-        # `clear-eligibility`: the panel's recover (verified=false) and a successful test-chat (verified=true).
-        blocked = {
-            "state": "ok",
-            "eligibility": "verification_required",
-            "error_code": "gemini_account_verification_required",
-            "error_message": "Verify your account to continue.",
-            "http_status": 403,
-            "validation_url": "https://accounts.google.com/v3/signin/continue?plt=4",
-            "upstream_reason": "VALIDATION_REQUIRED",
-            "models": [{"id": "gemini-4-neon"}],
-        }
-        env1["account"] = dict(blocked)
-        recovered = host._request("clear-eligibility", {"id": ids[1], "verified": False})
-        assert recovered["cleared"] is True
-        for key in ("eligibility", "error_code", "error_message", "http_status", "validation_url", "upstream_reason"):
-            assert key not in env1["account"], key
-        assert env1["account"]["models"] == [{"id": "gemini-4-neon"}]
-        # recover does not claim the account was verified, and on a clean account it does nothing
-        assert "eligibility_verified_at" not in env1["account"]
-        assert host._request("clear-eligibility", {"id": ids[1], "verified": False})["cleared"] is False
-        env1["account"] = dict(blocked)
-        assert host._request("clear-eligibility", {"id": ids[1], "verified": True})["cleared"] is True
-        assert "eligibility_verified_at" in env1["account"]
-        # A successful test-chat vouches for the account even when nothing was marked blocked.
-        env1["account"] = {"state": "ok", "models": [{"id": "gemini-4-neon"}]}
-        assert host._request("clear-eligibility", {"id": ids[1], "verified": True})["cleared"] is True
-        assert "eligibility_verified_at" in env1["account"]
-        # An unknown environment is a 404, not a silent success.
-        try:
-            host._request("clear-eligibility", {"id": "gemini-" + "f" * 24, "verified": True})
-            raise AssertionError("expected Failure(404)")
-        except impl.Failure as failure:
-            assert 404 in failure.args or getattr(failure, "status", None) == 404, failure.args
-        # Inference success also clears a residue that is only a 403 status (no eligibility, no known code).
-        env1["account"] = {"state": "ok", "http_status": 403, "models": [{"id": "gemini-4-neon"}]}
-        assert host._clear_eligibility_on_inference_success_locked(ids[1]) is True
-        assert "http_status" not in env1["account"]
-        # The HTTP control surface accepts the operation.
-        host_source = (ROOT / "scripts/gemini-host.py").read_text()
-        allow_list = host_source[host_source.index('if operation not in {\n                "list",\n                "redeem",') :][:1500]
-        assert '"clear-eligibility"' in allow_list
-
+        # A stale metadata refusal must not prevent a pinned test.
+        env0["account"] = {"eligibility":"verification_required"}
+        assert host.request("infer-admit", {"id":ids[0]})["allowed"]
 
 # 2. The kernel policy keys #1704 added are withheld from a payload read as older
 # than 0.4.5, which is the combination that broke v1.4.193+ against the pinned

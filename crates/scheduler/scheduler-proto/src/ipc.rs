@@ -245,6 +245,9 @@ pub struct NodeTelemetryUpdate {
     /// In-process health probe decisions that take precedence over topology snapshots.
     #[serde(skip)]
     pub worker_capability_overrides: BTreeMap<String, bool>,
+    /// How long `worker_capability_overrides` stays the worker's live report (in-process only).
+    #[serde(skip)]
+    pub worker_capability_ttl_ms: Option<u64>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -642,6 +645,9 @@ impl CodexGrant {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SelectedNodeInfo {
+    /// The exact binding at admission. A later snapshot may already name a new credential.
+    #[serde(skip)]
+    pub gemini_binding: Option<Box<GeminiTurnBinding>>,
     #[serde(skip)]
     pub codex_grant: CodexGrant,
     pub node_key: NodeKey,

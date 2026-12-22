@@ -177,6 +177,7 @@
     "gateway-platform",
     "gateway-risk",
     "gateway-upstream",
+    "gateway-translation",
     "gateway-bin",
     "vm2-admission",
     "vm2-review",
@@ -605,6 +606,7 @@
     "vm",
     "fleet",
     "cluster",
+    "machines",
     "afo"
    ]
   }

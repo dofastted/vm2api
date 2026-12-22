@@ -78,7 +78,7 @@ impl GeminiPanel {
 
     /// The common tail of a successful (re)authorization.
     async fn finish_authorization(
-        &self,
+        self: &Arc<Self>,
         req: &PanelRequest,
         id: &str,
         mut completed: Value,
@@ -110,7 +110,6 @@ impl GeminiPanel {
             owner.clone(),
             true,
         );
-        self.deps.prefs.clear_unschedulable(id);
         let mut opts = Map::new();
         opts.insert("loaded".into(), Value::Bool(true));
         opts.insert(
@@ -126,12 +125,16 @@ impl GeminiPanel {
             .slot_sync
             .sync_slot_and_lifecycle(&completed, &Value::Object(opts));
         self.deps.catalog_sync.sync_discovered_models(&completed);
+        self.test_runs.invalidate(id);
         self.deps.scheduler.credential_replaced(id).await;
         self.deps.scheduler.invalidate_catalog_cache();
         self.deps
             .scheduler
             .sync_config_now("gemini_reauthorize")
             .await;
+        if completed["onboarding"]["status"] == "pending" {
+            self.start_onboarding(id);
+        }
         let view = if import.is_some() {
             self.to_env_view(
                 &completed,

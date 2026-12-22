@@ -18,7 +18,7 @@ use crate::text_prepare::{
 };
 use crate::traffic_guard::{HardRulesPolicy, PreflightConcurrencyGuard, TrafficGuard};
 use crate::vm2_engine::{
-    ClaudeAdmissionCheck, ClaudeAdmissionOutcome, PreDispatchBodyContext,
+    ClaudeAdmissionCheck, ClaudeAdmissionOutcome, PreDispatchBodyContext, PreparedReview,
     UpstreamRefusalRememberInput, Vm2RiskEngine,
 };
 use async_trait::async_trait;
@@ -29,6 +29,7 @@ use scheduler_proto::PoolId;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
+pub use vm2_risk::upstream::beta_rejection_text;
 
 mod gemini_fingerprint;
 
@@ -162,6 +163,22 @@ pub struct Upstream400Verdict {
     pub block_session: bool,
 }
 
+fn is_tool_reference_missing_msg(lower: &str) -> bool {
+    const PREFIX: &str = "tool reference '";
+    const SUFFIX: &str = "' not found in available tools";
+    let mut rest = lower;
+    while let Some(idx) = rest.find(PREFIX) {
+        let after_prefix = &rest[idx + PREFIX.len()..];
+        if let Some(quote_idx) = after_prefix.find('\'')
+            && after_prefix[quote_idx..].starts_with(SUFFIX)
+        {
+            return true;
+        }
+        rest = after_prefix;
+    }
+    false
+}
+
 pub fn classify_upstream_400_with_stop_details(
     http_status: u16,
     error_code: Option<&str>,
@@ -191,8 +208,8 @@ pub fn classify_upstream_400_with_stop_details(
 /// Classify an upstream HTTP 400/403/422 error or `stop_reason == "refusal"` into a Risk DB
 /// write-back action. Non-poisoning categories (`account_disabled`, `auth_credential`,
 /// `billing_credit`, `model_unavailable`, `upstream_overloaded`, `state_reference_invalid`,
-/// `gateway_local`, `context_too_long`) return `block_session: false` so caller sessions are
-/// never falsely poisoned.
+/// `gateway_local`, `context_too_long`, `tool_reference_missing`) return `block_session: false`
+/// so caller sessions are never falsely poisoned.
 pub fn classify_upstream_400_error(
     http_status: u16,
     error_code: Option<&str>,
@@ -509,10 +526,29 @@ pub fn classify_upstream_400_error(
         });
     }
 
+    // A stale tool reference can be repaired by resending the available tools.
+    if is_tool_reference_missing_msg(&combined) {
+        return Some(Upstream400Verdict {
+            category: "tool_reference_missing",
+            reason: format!("{UPSTREAM_400_SESSION_REASON}:tool_reference_missing"),
+            is_policy_refusal: false,
+            block_session: false,
+        });
+    }
+
     if vm2_risk::upstream::is_capability_400(error_message) {
         return Some(Upstream400Verdict {
             category: "capability_unsupported",
             reason: format!("{UPSTREAM_400_SESSION_REASON}:capability_unsupported"),
+            is_policy_refusal: false,
+            block_session: false,
+        });
+    }
+
+    if !is_third_party_client && beta_rejection_text(error_message).is_none() {
+        return Some(Upstream400Verdict {
+            category: "required_beta_missing",
+            reason: format!("{UPSTREAM_400_SESSION_REASON}:required_beta_missing"),
             is_policy_refusal: false,
             block_session: false,
         });
@@ -1733,6 +1769,7 @@ pub fn upstream_400_category_label(category: &str) -> &'static str {
         "message_structure_invalid" => "消息角色或空内容结构损坏",
         "tool_schema_invalid" => "工具 Schema 或参数校验失败",
         "state_reference_invalid" => "会话/响应引用 ID 已失效",
+        "required_beta_missing" => "缺少必需的 Beta 请求头",
         "beta_or_header_invalid" => "Beta 请求头或采样参数非法",
         "unknown" => "其他上游 400 请求错误",
         _ => "",
@@ -3142,26 +3179,29 @@ impl UnifiedPreDispatchGate {
         }
 
         tracing::debug!(target: "gateway_dispatch::risk_refusal", request_id = %input.request_id);
-        // Tier 1.2: Vm2RiskEngine RiskIndex cooldowns & stored refusal guards (exact + MinHash)
-        if let Some(ref vm2) = self.vm2_engine {
-            {
-                let device_trusted = input.api_key.trusts_inbound_device_id();
-                if let Some((http_status, code, message)) = vm2.check_tier1_refusal_guard(
-                    input.request_id.as_str(),
-                    input.protocol.as_str(),
-                    input.model.as_str(),
-                    &input.headers,
-                    device_trusted,
-                    &input.messages_tail_text,
-                    input.is_auto_mode_classifier,
-                    body_ctx,
-                ) {
-                    return Ok(PreDispatchDecision::Block {
-                        http_status,
-                        code,
-                        message,
-                    });
-                }
+        let prepared_review = self.vm2_engine.as_ref().map(|vm2| {
+            let review = PreparedReview::new(
+                &input.protocol,
+                &input.model,
+                &input.headers,
+                input.api_key.trusts_inbound_device_id(),
+                &input.messages_tail_text,
+                body_ctx,
+            );
+            (vm2, review)
+        });
+        if let Some((vm2, review)) = &prepared_review {
+            if let Some(decision) = vm2.check_prepared_refusal(
+                input.request_id.as_str(),
+                input.is_auto_mode_classifier,
+                review,
+            ) {
+                let (http_status, code, message) = Vm2RiskEngine::extract_block_parts(&decision);
+                return Ok(PreDispatchDecision::Block {
+                    http_status,
+                    code,
+                    message,
+                });
             }
         }
 
@@ -3458,16 +3498,11 @@ impl UnifiedPreDispatchGate {
         // =========================================================================
         // Tier 3: JEV Routing (fused `vm2-gate` or standalone `JevClassifier`)
         // =========================================================================
-        if let Some(ref vm2) = self.vm2_engine {
-            let device_trusted = input.api_key.trusts_inbound_device_id();
+        if let Some((vm2, review)) = prepared_review {
             let outcome = vm2
                 .run_gate(
                     input.request_id.as_str(),
-                    input.protocol.as_str(),
-                    input.model.as_str(),
-                    &input.headers,
-                    device_trusted,
-                    &input.messages_tail_text,
+                    review,
                     input.is_auto_mode_classifier,
                     input.account.as_deref(),
                     body_ctx,

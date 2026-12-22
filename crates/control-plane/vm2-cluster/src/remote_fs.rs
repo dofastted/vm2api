@@ -80,7 +80,7 @@ pub async fn write_remote_file(
     owner: Option<Owner>,
     timeout: Option<Duration>,
 ) -> ClusterResult<()> {
-    let work = write_body(sftp, rng, file, data, mode, owner);
+    let work = write_body(sftp, rng, file, data, mode, owner, &|| true);
     match timeout {
         None => work.await,
         Some(t) => match tokio::time::timeout(t, work).await {
@@ -94,13 +94,14 @@ pub async fn write_remote_file(
     }
 }
 
-async fn write_body(
+pub(crate) async fn write_body(
     sftp: &dyn Sftp,
     rng: &dyn NameRng,
     file: &str,
     data: &[u8],
     mode: u32,
     owner: Option<Owner>,
+    can_publish: &(dyn Fn() -> bool + Sync),
 ) -> ClusterResult<()> {
     let dir = posix_dirname(file);
     let tmp = format!(
@@ -134,6 +135,12 @@ async fn write_body(
         }
         sftp.close(&h).await?;
         handle = None;
+        if !can_publish() {
+            return Err(SftpError::new(
+                crate::ssh::sftp::FX_FAILURE,
+                "主控让权，取消文件发布",
+            ));
+        }
         sftp.rename(&tmp, file).await?;
         Ok(())
     }

@@ -606,6 +606,8 @@ impl CredentialHealthPolicy {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct GeminiTurnBinding {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_generation: Option<String>,
     #[serde(default)]
     pub api_key: bool,
     #[serde(default)]
@@ -979,8 +981,20 @@ impl BackendNodeConfig {
     }
 }
 
+/// A pass over an authorized pool. Mixed pools have separate account and channel passes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceRoute {
+    pub pool_id: PoolId,
+    pub node_keys: Vec<NodeKey>,
+    /// An administrator's preferred pool takes precedence over cross-pool affinity.
+    #[serde(default)]
+    pub preferred: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApiKeyScope {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resource_routes: Vec<ResourceRoute>,
     #[serde(default)]
     pub api_key_id: CompactString,
     #[serde(default)]

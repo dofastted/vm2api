@@ -81,6 +81,12 @@ pub fn owner_pred_pg(owner: Option<&str>, idx: usize) -> Option<(String, String)
         return None;
     }
     let p = format!("${idx}");
+    if let Some(ids) = vm2_store::usage_logs_view::owner_key_scope(&id) {
+        return Some((
+            format!("api_key_id = ANY(string_to_array({p}, ','))"),
+            ids.join(","),
+        ));
+    }
     Some((
         format!(
             "(user_id = {p} OR api_key_id IN (SELECT id FROM api_keys WHERE user_id = {p} AND deleted_at IS NULL) OR vm_owner_user_id = {p})"
@@ -463,7 +469,25 @@ pub async fn filter_options_data(d: &UsageDeps, owner: Option<&str>) -> Result<V
         }
     };
     let (users, keys, vm_ids, account_ids);
-    if let Some(oid) = &owner_id {
+    if let Some(ids) = owner_id
+        .as_deref()
+        .and_then(vm2_store::usage_logs_view::owner_key_scope)
+    {
+        collect(
+            &q(recent_sql.clone(), vec![ids.join(",")]).await?,
+            &mut buckets,
+        );
+        users = Vec::new();
+        keys = Vec::new();
+        vm_ids = buckets.get("vm_id").cloned().unwrap_or_default();
+        let accounts = ["final_account_id", "account_id"]
+            .into_iter()
+            .filter_map(|name| buckets.get(name))
+            .flatten()
+            .map(|id| json!(id))
+            .collect::<Vec<_>>();
+        account_ids = uniq_ids(accounts.iter().map(Some));
+    } else if let Some(oid) = &owner_id {
         let (u, k, g, v, r) = tokio::join!(
             q("SELECT id, username, email FROM users WHERE id = $1".into(), vec![oid.clone()]),
             q(
@@ -750,6 +774,9 @@ async fn session_suggestions(
 
 /// `loadOwnerKeyIdsAsync(db, owner)` (errors → empty).
 pub async fn owner_key_ids(d: &UsageDeps, owner: &str) -> Vec<String> {
+    if let Some(ids) = vm2_store::usage_logs_view::owner_key_scope(owner) {
+        return ids;
+    }
     let Ok(c) = d.store.db().heavy().await else {
         return Vec::new();
     };
@@ -768,9 +795,16 @@ pub async fn owner_key_ids(d: &UsageDeps, owner: &str) -> Vec<String> {
     }
 }
 
-fn active_sessions_sql(owner: bool, keys: bool) -> String {
+fn active_sessions_sql(owner: bool, keys: bool, key_scope: bool) -> String {
     let cols = "id, session_id, scheduler_session_id, outbound_session_id, created_at, has_tools, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, total_cost, user_id, api_key_id, vm_id, model, status, duration_ms, final_account_id, account_id";
-    let (scoped, limit_ph) = if owner {
+    let (scoped, limit_ph) = if key_scope {
+        (
+            format!(
+                "SELECT {cols} FROM usage_logs WHERE api_key_id = ANY($2::text[]) AND created_at >= $1 AND outbound_session_id IS NOT NULL"
+            ),
+            "$3",
+        )
+    } else if owner {
         let mut branches = vec![
             format!(
                 "SELECT {cols} FROM usage_logs WHERE user_id = $2 AND created_at >= $1 AND outbound_session_id IS NOT NULL"
@@ -794,7 +828,9 @@ fn active_sessions_sql(owner: bool, keys: bool) -> String {
             "$2",
         )
     };
-    let owner_sql = if owner {
+    let owner_sql = if key_scope {
+        " AND p.api_key_id = ANY($2::text[])".to_owned()
+    } else if owner {
         format!(
             " AND (p.user_id = $2 OR p.vm_owner_user_id = $2{})",
             if keys {
@@ -939,9 +975,14 @@ pub async fn active_sessions_base(
         Some(o) => owner_key_ids(d, o).await,
         None => Vec::new(),
     };
-    let sql = active_sessions_sql(owner_id.is_some(), !keys.is_empty());
+    let key_scope = owner_id
+        .as_deref()
+        .is_some_and(|id| id.starts_with(vm2_store::usage_logs_view::KEY_SCOPE_PREFIX));
+    let sql = active_sessions_sql(owner_id.is_some(), !keys.is_empty(), key_scope);
     let mut params: Params = vec![Box::new(since)];
-    if let Some(o) = &owner_id {
+    if key_scope {
+        params.push(Box::new(keys));
+    } else if let Some(o) = &owner_id {
         params.push(Box::new(o.clone()));
         if !keys.is_empty() {
             params.push(Box::new(keys));

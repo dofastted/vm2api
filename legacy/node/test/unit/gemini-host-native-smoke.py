@@ -1,3 +1,4 @@
+import io as _io
 import json
 import os
 import socketserver
@@ -399,8 +400,8 @@ try:
         },
         fake_handler,
     )
-    assert (state, code) == ("failed", "gemini_account_verification_required"), (state, code)
-    assert fake_handler.sent == (403, "gemini_account_verification_required", None), fake_handler.sent
+    assert (state, code) == ("failed", "gemini_inference_failed"), (state, code)
+    assert fake_handler.sent == (502, "gemini_inference_failed", "native turn failed"), fake_handler.sent
 finally:
     host_mod.check_root_owned = orig_check
 
@@ -414,6 +415,7 @@ for _ctx_status, _ctx_payload, _expect_substr in (
 ):
     _ctx_err = native._map_worker_error(_ctx_status, _ctx_payload)
     assert _ctx_err.code == "gemini_invalid_request", _ctx_err.code
+    assert _ctx_err.observed_status == _ctx_status
     assert _ctx_err.status == 400 and _ctx_err.upstream_status == 400, (_ctx_err.status, _ctx_err.upstream_status)
     assert _ctx_err.retryable is False and _ctx_err.failoverable is False
     assert _expect_substr in _ctx_err.message
@@ -422,7 +424,23 @@ for _ctx_status, _ctx_payload, _expect_substr in (
 
 # Error mapping checks for all CRAG upstream_status codes
 assert native._map_worker_error(502, {"code": "upstream_http", "upstream_status": 429}).code == "gemini_quota_exhausted"
-assert native._map_worker_error(502, {"code": "upstream_http", "upstream_status": 403}).code == "gemini_location_unsupported"
+for status, payload, source in (
+    (403, {"code": "permission_denied"}, "worker_http"),
+    (502, {"code": "upstream_http", "upstream_status": 403}, "upstream_status"),
+    (None, {"status": "PERMISSION_DENIED"}, "grpc_status"),
+):
+    denied = native._map_worker_error(status, {**payload, "message": "permission denied"})
+    assert (denied.code, denied.status, denied.upstream_status) == ("gemini_inference_failed", 403, 403)
+    assert denied.upstream_status_source == source and denied.upstream_reason == "PERMISSION_DENIED"
+    assert denied.worker_code == payload.get("code") and denied.message == "permission denied"
+for message, status in (("refresh failed", 502), ("refresh failed HTTP 503", 503)):
+    transient = native._map_worker_error(502, {"code": "oauth_refresh_failed", "message": message})
+    assert transient.status == status and transient.retryable and transient.failoverable
+    assert transient.upstream_status_source == ("message" if status == 503 else "worker_http")
+for code in ("oauth_reauth_required", "credential_unavailable", "oauth_refresh_failed"):
+    auth_error = native._map_worker_error(401, {"code": code})
+    assert (auth_error.code, auth_error.status) == ("gemini_oauth_required", 401)
+assert native._map_worker_error(403, {"message": "proxy forbidden"}).code == "gemini_proxy_error"
 assert (
     native._map_worker_error(
         502,
@@ -482,6 +500,7 @@ tos_with_appeal = native._map_worker_error(
     {
         "error": {
             "code": "gemini_account_verification_required",
+            "upstream_reason": "TOS_VIOLATION",
             "message": "This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.",
             "upstream_status": 403,
             "validation_url": "https://forms.gle/hGzM9MEUv2azZsrb9",
@@ -496,7 +515,7 @@ assert native._safe_google_action_url("https://evil.example/phish") is None
 assert native._safe_google_action_url("https://forms.gle/hGzM9MEUv2azZsrb9?x=1") is None
 assert native._safe_google_action_url("https://forms.gle/hGzM9MEUv2azZsrb9#frag") is None
 
-import gemini_host_account as account_mod
+import gemini_host_account as account_mod  # noqa: E402 - gemini-host adds scripts to the import path
 acct_tos = account_mod.classify_http_error(
     403,
     {
@@ -1067,8 +1086,6 @@ for bad_bounds_payload in (
     assert (bad_mapped.limit, bad_mapped.actual) == (None, None), bad_bounds_payload
 
 # Verify real scripts/gemini-host.py Host._emit_json_error + ControlHandler.send_json_error JSON bytes.
-import io as _io
-
 host_spec = spec_from_file_location("gemini_host_mod_2436", ROOT / "scripts/gemini-host.py")
 host_mod = module_from_spec(host_spec)
 host_spec.loader.exec_module(host_mod)

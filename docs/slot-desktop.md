@@ -1,6 +1,6 @@
 # 槽位伴生浏览器桌面
 
-给 Docker 槽配一个可选的浏览器桌面：独立容器跑 Xvfb + fluxbox + Chromium + x11vnc，
+给 Docker 槽配一个可选的浏览器桌面：独立容器跑 Xvfb + fluxbox + Chromium + Firefox + x11vnc，
 与槽容器**共享网络命名空间**，浏览器流量走槽位出口（同一出口 IP、同一 DNS-over-TCP 重定向，
 UDP/QUIC 被槽位出口规则丢弃，不会旁路泄露）。面板槽位详情的「桌面」页签直接在网页里操作这个浏览器，
 不需要 SSH 隧道或额外的远程桌面服务。
@@ -36,4 +36,6 @@ UDP/QUIC 被槽位出口规则丢弃，不会旁路泄露）。面板槽位详�
 
 - Chromium 在 `cap-drop ALL` 下无法启用自身沙箱，以 `--no-sandbox` 运行，隔离边界是容器本身。
 - 槽位因空闲退出等原因被 Docker 自动重启后，伴生容器会暂时失去网络，下次打开桌面时自动恢复。
-- 桌面里的浏览器指纹是 Debian Chromium 的真实指纹，不做伪装；时区取槽位 `timezone`。
+- 桌面里的浏览器指纹是 Debian Chromium / Firefox ESR 的真实指纹，不做伪装；时区取槽位 `timezone`。
+- 桌面带两个浏览器：打开时 Chromium 在前，Firefox 在任务栏点一下切换。两者共用出口与时区，
+  浏览器资料（登录态）互相独立；同一环境下被其中一家拒绝登录（人机验证 / 风控）时可换另一家再试。

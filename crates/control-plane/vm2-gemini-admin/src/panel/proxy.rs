@@ -297,8 +297,8 @@ impl GeminiPanel {
             ]);
             let _ = i.sync_network(id, &args);
         }
-        self.deps.prefs.clear_unschedulable(id);
-        self.deps.scheduler.clear_restriction(id).await;
+        self.test_runs.invalidate(id);
+        self.deps.scheduler.credential_replaced(id).await;
         self.deps.scheduler.invalidate_catalog_cache();
         self.deps.scheduler.sync_config_now("gemini_proxy").await;
         let view = self.to_env_view(

@@ -1,0 +1,1454 @@
+//! The request state machine, the statistics and the failure policy. Ported from upstream PR #4058
+//! `translate.mjs` (`createTranslation`, `translate`, `convert`, `preview`, `publicConfig`).
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+use gateway_ir::FlatItem;
+use parking_lot::{Mutex, RwLock};
+use serde_json::{Value, json};
+use vm2_jscompat::string::{self, JsString};
+
+use crate::budget::{Budget, BudgetPolicy, Piece, plan_pieces, prompt_budget};
+use crate::cancel::{Cancel, now_ms};
+use crate::config::{Mode, OnFailure, StoredConfig, TranslationConfig, apply_patch};
+use crate::error::TranslationError;
+use crate::prompt::{Current, Numbers, Options, Prepared, Restored, Skip, Validator, prepare};
+use crate::provider::{self, Call, Transport};
+use crate::script::{self, Script};
+
+/// The provider key of the deployment, if any.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Secret {
+    /// `DEEPSEEK_API_KEY`.
+    Environment(String),
+    /// Saved from the panel and decrypted at load.
+    Database(String),
+    /// Saved from the panel but impossible to decrypt: the database secret is missing or was
+    /// changed. An operator fault, never silently replaced by another key.
+    Locked,
+}
+
+/// What one translation consumed and concluded. Kept with the request log and added to the panel
+/// statistics. The counters are atomic: the pieces of a split prompt are requested in parallel.
+#[derive(Debug)]
+pub struct Meta {
+    pub mode: Mode,
+    /// `"opencc"` for a script conversion, `"deepseek"` otherwise.
+    pub provider: &'static str,
+    pub model: Option<String>,
+    pub validator: Validator,
+    /// `pending`, the name of a [`Skip`], `translated`, `degraded` or `failed`.
+    pub status: &'static str,
+    pub code: Option<&'static str>,
+    pub reason: Option<&'static str>,
+    /// Requests the prompt was split into.
+    pub parts: AtomicU32,
+    pub tier: Option<&'static str>,
+    pub budget_ms: Option<u64>,
+    /// Written once, when the translation ends.
+    pub duration_ms: AtomicU64,
+    pub numbers: Option<Numbers>,
+    pub attempts: AtomicU32,
+    pub retry_count: AtomicU32,
+    pub input_tokens: AtomicU64,
+    pub output_tokens: AtomicU64,
+}
+
+impl Meta {
+    pub(crate) fn new(config: &TranslationConfig, mode: Mode, validator: Validator) -> Self {
+        let local = mode.is_local();
+        Self {
+            mode,
+            provider: if local { "opencc" } else { "deepseek" },
+            model: (!local).then(|| config.model.clone()),
+            validator,
+            status: "pending",
+            code: None,
+            reason: None,
+            parts: AtomicU32::new(0),
+            tier: None,
+            budget_ms: None,
+            duration_ms: AtomicU64::new(0),
+            numbers: None,
+            attempts: AtomicU32::new(0),
+            retry_count: AtomicU32::new(0),
+            input_tokens: AtomicU64::new(0),
+            output_tokens: AtomicU64::new(0),
+        }
+    }
+
+    /// The fields the request log keeps.
+    pub fn to_json(&self) -> Value {
+        let mut out = json!({
+            "mode": self.mode.as_str(),
+            "provider": self.provider,
+            "model": self.model,
+            "validator": self.validator.as_str(),
+            "status": self.status,
+            "code": self.code,
+            "reason": self.reason,
+            "parts": self.parts.load(Ordering::Relaxed),
+            "tier": self.tier,
+            "budget_ms": self.budget_ms,
+            "duration_ms": self.duration_ms.load(Ordering::Relaxed),
+            "attempts": self.attempts.load(Ordering::Relaxed),
+            "retry_count": self.retry_count.load(Ordering::Relaxed),
+            "input_tokens": self.input_tokens.load(Ordering::Relaxed),
+            "output_tokens": self.output_tokens.load(Ordering::Relaxed),
+        });
+        if let Some(numbers) = &self.numbers {
+            out["numbers"] = json!({
+                "count": numbers.count,
+                "legacy": numbers.legacy,
+                "candidate": numbers.candidate,
+                "reason": numbers.reason,
+                "block": numbers.block,
+                "span": numbers.span,
+                "index": numbers.index,
+                "legacy_block": numbers.legacy_block,
+            });
+        }
+        out
+    }
+}
+
+/// The configuration in force and the key it runs with. Replaced whole on every change, so a
+/// request reads one consistent pair.
+#[derive(Clone, Default)]
+pub struct Settings {
+    pub config: TranslationConfig,
+    pub secret: Option<Secret>,
+    /// The stored settings could not be re-read when they had to be (a promotion whose
+    /// database read failed). Not the administrator's switch: a stale deployment still
+    /// honours its last-known `on_failure` — `forward` sends the original text to Claude,
+    /// `reject` answers 503 — but nothing goes to the translation provider until a reload
+    /// succeeds. Cleared by the next `configure` (review 4.1).
+    pub stale: bool,
+}
+
+impl std::fmt::Debug for Settings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Settings")
+            .field("config", &self.config)
+            .field("secret", &self.secret.is_some())
+            .finish()
+    }
+}
+
+impl Settings {
+    /// `getKey(c)`: the stored key, else the environment's. A stored key that cannot be opened is
+    /// an operator fault, whoever asks: a request or a test from the panel.
+    fn get_key(&self) -> Result<Option<String>, TranslationError> {
+        match &self.secret {
+            Some(Secret::Environment(key)) | Some(Secret::Database(key)) => Ok(Some(key.clone())),
+            Some(Secret::Locked) => Err(TranslationError::new("translation_key_locked")),
+            None => Ok(None),
+        }
+    }
+
+    fn key_source(&self) -> &'static str {
+        match &self.secret {
+            Some(Secret::Environment(_)) => "environment",
+            Some(Secret::Database(_)) | Some(Secret::Locked) => "database",
+            None => "none",
+        }
+    }
+}
+
+/// Counters since the process started.
+#[derive(Debug, Default)]
+struct Stats {
+    translated: AtomicU64,
+    no_input: AtomicU64,
+    tool_result: AtomicU64,
+    english: AtomicU64,
+    unchanged: AtomicU64,
+    failed: AtomicU64,
+    degraded: AtomicU64,
+    retries: AtomicU64,
+    input_tokens: AtomicU64,
+    output_tokens: AtomicU64,
+    /// `f64` bits.
+    cost: AtomicU64,
+    errors: Mutex<BTreeMap<&'static str, u64>>,
+    /// The last 1000 durations in milliseconds.
+    latencies: Mutex<VecDeque<u64>>,
+}
+
+impl Stats {
+    fn count_skip(&self, skip: Skip) {
+        match skip {
+            Skip::NoInput => self.no_input.fetch_add(1, Ordering::Relaxed),
+            Skip::ToolResult => self.tool_result.fetch_add(1, Ordering::Relaxed),
+            Skip::English => self.english.fetch_add(1, Ordering::Relaxed),
+            Skip::Unchanged => self.unchanged.fetch_add(1, Ordering::Relaxed),
+        };
+    }
+
+    fn add_f64(&self, cell: &AtomicU64, addend: f64) {
+        cell.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |bits| {
+            Some((f64::from_bits(bits) + addend).to_bits())
+        })
+        .ok();
+    }
+
+    /// `average_ms` and `p95_ms` over the kept latencies.
+    fn latency_percentiles(&self) -> (u64, u64) {
+        let mut sorted: Vec<u64> = self.latencies.lock().iter().copied().collect();
+        sorted.sort_unstable();
+        let count = sorted.len();
+        let sum: f64 = sorted.iter().map(|&ms| ms as f64).sum();
+        let average = (sum / count.max(1) as f64).round() as u64;
+        let p95 = count.saturating_mul(95).div_ceil(100).saturating_sub(1);
+        (average, sorted.get(p95).copied().unwrap_or(0))
+    }
+
+    fn to_json(&self) -> Value {
+        let (average_ms, p95_ms) = self.latency_percentiles();
+        let errors: serde_json::Map<String, Value> = self
+            .errors
+            .lock()
+            .iter()
+            .map(|(code, count)| ((*code).to_owned(), json!(count)))
+            .collect();
+        json!({
+            "translated": self.translated.load(Ordering::Relaxed),
+            "no_input": self.no_input.load(Ordering::Relaxed),
+            "tool_result": self.tool_result.load(Ordering::Relaxed),
+            "english": self.english.load(Ordering::Relaxed),
+            "unchanged": self.unchanged.load(Ordering::Relaxed),
+            "failed": self.failed.load(Ordering::Relaxed),
+            "degraded": self.degraded.load(Ordering::Relaxed),
+            "retries": self.retries.load(Ordering::Relaxed),
+            "input_tokens": self.input_tokens.load(Ordering::Relaxed),
+            "output_tokens": self.output_tokens.load(Ordering::Relaxed),
+            "cost": f64::from_bits(self.cost.load(Ordering::Relaxed)),
+            "errors": errors,
+            "average_ms": average_ms,
+            "p95_ms": p95_ms,
+        })
+    }
+}
+
+/// What the gateway knows about the request being translated.
+#[derive(Default)]
+pub struct Request<'a> {
+    /// Cancelled when the client goes away or the gateway's own deadline passes.
+    pub cancel: Option<&'a Cancel>,
+    /// Absolute end of the gateway's time for this request, on the clock of [`now_ms`].
+    pub deadline_ms: Option<f64>,
+    /// When the gateway received the request, on the same clock.
+    pub received_at_ms: Option<f64>,
+    /// Only the Anthropic protocol carries typed `AskUserQuestion` answers.
+    pub answers: bool,
+    /// The slot's data boundary, set when its native redaction is on: answers `true` when
+    /// `text` carries content the deployment's redactor would mask. What it rejects is not
+    /// sent to the provider — the failure policy then decides between forwarding the
+    /// original prompt and rejecting the request. Borrowed for the duration of the call,
+    /// like `cancel`.
+    pub outbound_filter: Option<OutboundFilter<'a>>,
+}
+
+/// The redaction boundary a cloud provider request is shown to before it leaves.
+pub type OutboundFilter<'a> = &'a (dyn Fn(&str) -> bool + Send + Sync);
+
+/// A request after the plugin looked at it.
+#[derive(Debug)]
+pub struct Outcome {
+    /// `None` when the plugin is disabled.
+    pub meta: Option<Meta>,
+    /// Whether the request was rewritten: false when the turn needed no translation or the
+    /// translation degraded into forwarding the original.
+    pub changed: bool,
+}
+
+/// A translation that failed closed under the `reject` policy: the gateway answers 503.
+#[derive(Debug)]
+pub struct Failure {
+    pub error: TranslationError,
+    pub meta: Box<Meta>,
+}
+
+/// The answer of a panel preview.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Preview {
+    pub text: String,
+    /// The text needs no translation in that direction.
+    pub skipped: bool,
+}
+
+/// The options object of #4058's `convert(prompt, c, mode, meta, { … })`.
+struct Convert {
+    /// A key that overrides the configured one (a panel preview).
+    key: Option<String>,
+    /// Adaptive mode: the clock every attempt and retry is charged to.
+    budget: Option<Mutex<Budget>>,
+    /// Split a long prompt into sentences.
+    split: bool,
+    /// Target script of the extra conversion after an `en-zh` translation.
+    script: Script,
+}
+
+fn cancelled() -> TranslationError {
+    TranslationError::new("translation_cancelled")
+}
+
+/// One translation service per gateway. Shared by the data plane and the panel; the panel swaps
+/// [`Settings`] and the data plane reads them.
+pub struct Engine {
+    transport: Arc<dyn Transport>,
+    settings: RwLock<Arc<Settings>>,
+    /// How strictly every translation checks numbers (`VM2API_TRANSLATION_VALIDATOR`).
+    validator: Validator,
+    stats: Stats,
+}
+
+impl Engine {
+    pub fn new(transport: Arc<dyn Transport>, validator: Validator) -> Self {
+        Self {
+            transport,
+            settings: RwLock::new(Arc::new(Settings::default())),
+            validator,
+            stats: Stats::default(),
+        }
+    }
+
+    /// Load or change the configuration; takes effect for the next request. Clears any
+    /// stale mark: this is a settings state the deployment vouches for.
+    pub fn configure(&self, config: TranslationConfig, secret: Option<Secret>) {
+        *self.settings.write() = Arc::new(Settings {
+            config,
+            secret,
+            stale: false,
+        });
+    }
+
+    /// The stored settings could not be re-read when they had to be (a promotion). The
+    /// last-known settings stay — `on_failure` included — but nothing goes to the provider
+    /// until a reload succeeds (review 4.1). Distinct from `enabled: false`: a stale
+    /// deployment has not been switched off by its administrator.
+    pub fn mark_stale(&self) {
+        let mut settings = self.settings.write();
+        if !settings.stale {
+            *settings = Arc::new(Settings {
+                stale: true,
+                ..(**settings).clone()
+            });
+        }
+    }
+
+    /// Whether requests are translated at all. The data plane asks this before it touches a request.
+    pub fn enabled(&self) -> bool {
+        self.settings.read().config.enabled
+    }
+
+    pub fn settings(&self) -> Arc<Settings> {
+        self.settings.read().clone()
+    }
+
+    /// `publicConfig()`: the settings with the key reduced to where it comes from.
+    pub fn public_config(&self) -> Value {
+        let settings = self.settings();
+        let mut out = serde_json::to_value(&settings.config).unwrap_or_else(|_| json!({}));
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("has_key".into(), json!(settings.secret.is_some()));
+            obj.insert("key_source".into(), json!(settings.key_source()));
+            // A stored key the deployment can no longer open. Every cloud request then fails closed,
+            // so the panel has to say it here.
+            obj.insert(
+                "key_locked".into(),
+                json!(matches!(settings.secret, Some(Secret::Locked))),
+            );
+        }
+        out
+    }
+
+    /// The counters since the process started, as the panel lists them.
+    pub fn stats(&self) -> Value {
+        self.stats.to_json()
+    }
+
+    /// `translate(body, { … })`: rewrite the current user turn of `items`.
+    pub async fn translate(
+        &self,
+        items: &mut [FlatItem],
+        req: Request<'_>,
+    ) -> Result<Outcome, Failure> {
+        let settings = self.settings();
+        let config = settings.config.clone();
+        if !config.enabled {
+            return Ok(Outcome {
+                meta: None,
+                changed: false,
+            });
+        }
+        // Stale settings (a promotion whose re-read failed): the provider is off-limits, but
+        // the last-known failure policy still governs the request — `forward` lets the
+        // original text through to Claude, `reject` answers 503 (review 4.1). A turn that
+        // needs no translation in the first place passes untouched either way (review 5.3).
+        if settings.stale {
+            if config.on_failure == OnFailure::Forward
+                || matches!(
+                    prepare(
+                        items,
+                        &Options {
+                            mode: config.mode,
+                            answers: req.answers,
+                            split: false,
+                            redaction: None,
+                        },
+                    ),
+                    Ok(Current::Skip(_))
+                )
+            {
+                return Ok(Outcome {
+                    meta: None,
+                    changed: false,
+                });
+            }
+            return Err(Failure {
+                error: TranslationError::new("translation_stale"),
+                meta: Box::new(Meta::new(
+                    &config,
+                    config.mode,
+                    self.validator_for(config.mode),
+                )),
+            });
+        }
+        let cancel = req.cancel.cloned().unwrap_or_default();
+        let began = now_ms();
+        let adaptive = config.mode == Mode::ZhEn && config.adaptive_prompt;
+        let split = adaptive && config.split_prompt;
+        let mut meta = Meta::new(&config, config.mode, self.validator_for(config.mode));
+        let run = async {
+            if cancel.is_cancelled() {
+                return Err(cancelled());
+            }
+            let prepared = match prepare(
+                items,
+                &Options {
+                    mode: config.mode,
+                    answers: req.answers,
+                    split,
+                    // The slot's redaction boundary: `prepare` checks each candidate block's
+                    // pre-mask original; a hit stops the turn (`on_failure` then decides
+                    // between forwarding the original and rejecting the request).
+                    redaction: (!config.mode.is_local())
+                        .then_some(req.outbound_filter)
+                        .flatten(),
+                },
+            )? {
+                Current::Skip(skip) => {
+                    meta.status = skip.as_str();
+                    self.stats.count_skip(skip);
+                    return Ok(false);
+                }
+                Current::Prompt(prepared) => prepared,
+            };
+            // `getKey(c)` raises `translation_key_locked` for a stored key that cannot be opened.
+            if adaptive && settings.get_key()?.is_none() {
+                return Err(TranslationError::new("translation_key_missing"));
+            }
+            let deadline = match (adaptive && config.prompt_window_ms > 0, req.received_at_ms) {
+                (true, Some(received)) => Some(
+                    req.deadline_ms
+                        .unwrap_or(f64::INFINITY)
+                        .min(received + config.prompt_window_ms as f64),
+                ),
+                _ => req.deadline_ms,
+            };
+            let budget = adaptive.then(|| {
+                Mutex::new(prompt_budget(
+                    prepared.text.len(),
+                    began,
+                    &BudgetPolicy {
+                        prompt_window_ms: config.prompt_window_ms,
+                        reply_reserve_ms: config.reply_reserve_ms,
+                        max_retries: config.max_retries,
+                    },
+                    deadline,
+                ))
+            });
+            if let Some(budget) = &budget {
+                let budget = budget.lock();
+                meta.tier = Some(budget.tier);
+                meta.budget_ms = Some((budget.until_ms - began).max(0.0).floor() as u64);
+            }
+            let convert = self.convert(
+                prepared,
+                &settings,
+                config.mode,
+                &meta,
+                Convert {
+                    key: None,
+                    budget,
+                    split,
+                    script: Script::Hans,
+                },
+                &cancel,
+            );
+            // The gateway's deadline ends the translation whatever the mode. The adaptive budget
+            // stops before it; a fixed attempt only watches `timeout_ms` and could run past it.
+            let (restored, numbers) = match deadline {
+                Some(deadline) => {
+                    let left = ((deadline - now_ms()) / 1000.0).max(0.0);
+                    tokio::time::timeout(std::time::Duration::from_secs_f64(left), convert)
+                        .await
+                        .map_err(|_| TranslationError::new("translation_timeout"))?
+                }
+                None => convert.await,
+            }?;
+            if cancel.is_cancelled() {
+                return Err(cancelled());
+            }
+            meta.status = "translated";
+            self.stats.translated.fetch_add(1, Ordering::Relaxed);
+            if matches!(meta.validator, Validator::Shadow | Validator::V2) {
+                meta.numbers = Some(numbers);
+            }
+            restored.apply(items);
+            Ok(true)
+        };
+        let start = now_ms();
+        match run.await {
+            Ok(changed) => {
+                if changed {
+                    self.account(&config, &meta, start);
+                } else {
+                    meta.duration_ms
+                        .store((now_ms() - start).max(0.0) as u64, Ordering::Relaxed);
+                }
+                Ok(Outcome {
+                    meta: Some(meta),
+                    changed,
+                })
+            }
+            Err(error) => {
+                let error = if cancel.is_cancelled() {
+                    cancelled()
+                } else {
+                    error
+                };
+                meta.code = Some(error.code);
+                meta.reason = Some(error.reason);
+                *self.stats.errors.lock().entry(error.code).or_default() += 1;
+                if config.on_failure == OnFailure::Forward && !error.is_closed() {
+                    // Claude reads the original language, so the prompt goes out as typed.
+                    meta.status = "degraded";
+                    self.stats.degraded.fetch_add(1, Ordering::Relaxed);
+                    self.account(&config, &meta, start);
+                    return Ok(Outcome {
+                        meta: Some(meta),
+                        changed: false,
+                    });
+                }
+                meta.status = "failed";
+                self.stats.failed.fetch_add(1, Ordering::Relaxed);
+                self.account(&config, &meta, start);
+                Err(Failure {
+                    error,
+                    meta: Box::new(meta),
+                })
+            }
+        }
+    }
+
+    /// `validator === 'legacy' || local(mode) ? 'legacy' : selected && mode === 'zh-en' ? 'v2' : 'shadow'`
+    fn validator_for(&self, mode: Mode) -> Validator {
+        if self.validator == Validator::Legacy || mode.is_local() {
+            Validator::Legacy
+        } else if self.validator == Validator::V2 && mode == Mode::ZhEn {
+            Validator::V2
+        } else {
+            Validator::Shadow
+        }
+    }
+
+    /// `convert`: one prompt through the provider (or the script converter) and back through
+    /// `restore`, which checks the answer before anything is written.
+    async fn convert(
+        &self,
+        prepared: Prepared,
+        settings: &Settings,
+        mode: Mode,
+        meta: &Meta,
+        how: Convert,
+        cancel: &Cancel,
+    ) -> Result<(Restored, Numbers), TranslationError> {
+        let output = match &how.budget {
+            Some(budget) => {
+                let parts = if how.split {
+                    plan_pieces(&prepared.text)?
+                } else {
+                    vec![Piece {
+                        text: prepared.text.clone(),
+                        space: JsString::new(),
+                    }]
+                };
+                meta.parts.store(parts.len() as u32, Ordering::Relaxed);
+                let key = settings.get_key()?;
+                let transport = &*self.transport;
+                let config = &settings.config;
+                provider::translate_pieces(&parts, budget, cancel, |text, stop| {
+                    // Owned by the piece: at most three pieces, so a short key copy is nothing.
+                    let key = key.clone();
+                    async move {
+                        let key = key.as_deref().unwrap_or_default();
+                        provider::request(
+                            transport,
+                            Call {
+                                mode,
+                                text: &text,
+                                key,
+                            },
+                            config,
+                            meta,
+                            Some(budget),
+                            &stop,
+                        )
+                        .await
+                    }
+                })
+                .await?
+            }
+            None if mode.is_local() => string::w(&script::convert_script(
+                &string::lossy(&prepared.text),
+                if mode == Mode::S2t {
+                    Script::Hant
+                } else {
+                    Script::Hans
+                },
+            )),
+            None => {
+                let key = match how.key {
+                    Some(key) => key,
+                    None => settings.get_key()?.unwrap_or_default(),
+                };
+                let output = provider::request(
+                    &*self.transport,
+                    Call {
+                        mode,
+                        text: &prepared.text,
+                        key: &key,
+                    },
+                    &settings.config,
+                    meta,
+                    None,
+                    cancel,
+                )
+                .await?;
+                if mode == Mode::EnZh {
+                    string::w(&script::convert_script(&string::lossy(&output), how.script))
+                } else {
+                    output
+                }
+            }
+        };
+        let (restored, numbers) = prepared.restore(&output, meta.validator)?;
+        if let Some(budget) = &how.budget {
+            provider::remaining(budget)?;
+        }
+        Ok((restored, numbers))
+    }
+
+    /// `preview(patch)`: translate one text with the settings of `patch` applied, storing nothing.
+    pub async fn preview(
+        &self,
+        patch: &Value,
+        redaction: OutboundFilter<'_>,
+    ) -> Result<Preview, TranslationError> {
+        let settings = self.settings();
+        let previous = StoredConfig {
+            public: settings.config.clone(),
+            secret: None,
+        };
+        let patched = apply_patch(&previous, patch)?;
+        let connect = patch.get("action").and_then(Value::as_str) == Some("connect");
+        let mode = if connect {
+            Mode::ZhEn
+        } else {
+            patched.stored.public.mode
+        };
+        let text = match connect {
+            true => Some("继续"),
+            false => patch.get("text").and_then(Value::as_str),
+        };
+        let Some(text) = text.filter(|text| {
+            !string::is_blank(&string::w(text)) && text.encode_utf16().count() <= 4000
+        }) else {
+            return Err(TranslationError::new("translation_bad_input"));
+        };
+        let items = [FlatItem::user_text(0, text)];
+        let prepared = match prepare(
+            &items,
+            &Options {
+                mode,
+                answers: false,
+                split: false,
+                // A panel test text is the admin's own, but it leaves for the same provider
+                // a real request would: the deployment's redaction boundary applies here too
+                // (review 2.5). A hit fails the preview with `translation_redaction_blocked`.
+                redaction: Some(redaction),
+            },
+        )? {
+            Current::Skip(_) => {
+                return Ok(Preview {
+                    text: text.to_owned(),
+                    skipped: true,
+                });
+            }
+            Current::Prompt(prepared) => prepared,
+        };
+        let config = patched.stored.public;
+        // The preview keeps the stored key and checks numbers like the gateway did before the
+        // quantity comparison existed.
+        let settings = Arc::new(Settings {
+            config: config.clone(),
+            secret: settings.secret.clone(),
+            // A preview runs on the panel's own text against the stored settings; stale
+            // never applies here (the reload loop is the data plane's concern).
+            stale: false,
+        });
+        let meta = Meta::new(&config, mode, Validator::Legacy);
+        let (restored, _) = self
+            .convert(
+                prepared,
+                &settings,
+                mode,
+                &meta,
+                Convert {
+                    key: patched.api_key,
+                    budget: None,
+                    split: false,
+                    script: Script::Hans,
+                },
+                &Cancel::new(),
+            )
+            .await?;
+        match restored.texts.into_iter().next() {
+            Some((_, text)) => Ok(Preview {
+                text: string::lossy(&text),
+                skipped: false,
+            }),
+            None => Err(TranslationError::default()),
+        }
+    }
+
+    /// `account(c, meta, start)`: charge one finished translation to the statistics. Returns the
+    /// duration it recorded.
+    fn account(&self, config: &TranslationConfig, meta: &Meta, start_ms: f64) -> u64 {
+        let duration_ms = (now_ms() - start_ms).max(0.0) as u64;
+        meta.duration_ms.store(duration_ms, Ordering::Relaxed);
+        {
+            let mut latencies = self.stats.latencies.lock();
+            latencies.push_back(duration_ms);
+            if latencies.len() > 1000 {
+                latencies.pop_front();
+            }
+        }
+        let input = meta.input_tokens.load(Ordering::Relaxed);
+        let output = meta.output_tokens.load(Ordering::Relaxed);
+        self.stats.retries.fetch_add(
+            u64::from(meta.retry_count.load(Ordering::Relaxed)),
+            Ordering::Relaxed,
+        );
+        self.stats.input_tokens.fetch_add(input, Ordering::Relaxed);
+        self.stats
+            .output_tokens
+            .fetch_add(output, Ordering::Relaxed);
+        self.stats.add_f64(
+            &self.stats.cost,
+            (input as f64 * config.input_price + output as f64 * config.output_price) / 1e6,
+        );
+        duration_ms
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::mock::{Mock, Step};
+
+    fn enabled() -> TranslationConfig {
+        TranslationConfig {
+            enabled: true,
+            ..TranslationConfig::default()
+        }
+    }
+
+    fn msg(text: &str) -> Vec<FlatItem> {
+        vec![FlatItem::user_text(0, text)]
+    }
+
+    fn last_text(items: &[FlatItem]) -> &str {
+        match &items.last().expect("an item").block {
+            gateway_ir::FlatBlock::Text { text, .. } => text,
+            _ => panic!("a text block"),
+        }
+    }
+
+    struct Service {
+        engine: Arc<Engine>,
+        mock: Arc<Mock>,
+    }
+
+    /// `createTranslation(repo, { envKey, fetchImpl })` over a scripted transport.
+    fn service(config: TranslationConfig, key: Option<&str>, steps: Vec<Step>) -> Service {
+        let mock = Mock::scripted(steps);
+        let engine = Arc::new(Engine::new(mock.clone(), Validator::Shadow));
+        engine.configure(config, key.map(|k| Secret::Environment(k.to_owned())));
+        Service { engine, mock }
+    }
+
+    fn service_with(
+        config: TranslationConfig,
+        key: Option<&str>,
+        validator: Validator,
+        handler: impl FnMut(usize, &crate::provider::Body) -> Step + Send + 'static,
+    ) -> Service {
+        let mock = Mock::new(handler);
+        let engine = Arc::new(Engine::new(mock.clone(), validator));
+        engine.configure(config, key.map(|k| Secret::Environment(k.to_owned())));
+        Service { engine, mock }
+    }
+
+    async fn run(engine: &Engine, items: &mut [FlatItem]) -> Result<Outcome, Failure> {
+        engine.translate(items, Request::default()).await
+    }
+
+    /// Translate one message and return `(status, last text)`.
+    async fn translate(engine: &Engine, text: &str) -> (Result<Outcome, Failure>, String) {
+        let mut items = msg(text);
+        let out = run(engine, &mut items).await;
+        (out, last_text(&items).to_owned())
+    }
+
+    fn status(out: &Result<Outcome, Failure>) -> &'static str {
+        match out {
+            Ok(outcome) => outcome.meta.as_ref().expect("enabled").status,
+            Err(failure) => failure.meta.status,
+        }
+    }
+
+    fn stat(engine: &Engine, field: &str) -> u64 {
+        engine.stats()[field]
+            .as_u64()
+            .unwrap_or_else(|| panic!("stat {field}"))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_transient_failures_are_retried_and_diagnostics_never_carry_the_key() {
+        // #4058 "retry only transient failures; never forward credentials in diagnostics".
+        let s = service(
+            enabled(),
+            Some("test-only"),
+            vec![Step::Status(429), Step::Ok("Done.")],
+        );
+        let (out, text) = translate(&s.engine, "完成。").await;
+        assert_eq!(status(&out), "translated");
+        assert_eq!(text, "Done.");
+        let meta = out.unwrap().meta.unwrap();
+        assert_eq!(meta.retry_count.load(Ordering::Relaxed), 1);
+        assert_eq!(s.mock.sent(), ["完成。", "完成。"]);
+        // Only a successful response reports usage.
+        assert_eq!(
+            (
+                meta.input_tokens.load(Ordering::Relaxed),
+                meta.output_tokens.load(Ordering::Relaxed)
+            ),
+            (6, 2)
+        );
+
+        // A long retry-after cannot consume the response margin of a budget.
+        let config = TranslationConfig {
+            adaptive_prompt: true,
+            split_prompt: true,
+            ..enabled()
+        };
+        let s = service(config, Some("offline"), vec![Step::Limited("3600")]);
+        let (out, _) = translate(&s.engine, "你好").await;
+        assert_eq!(status(&out), "degraded");
+        assert_eq!(
+            out.unwrap().meta.unwrap().code,
+            Some("translation_rate_limit")
+        );
+        assert_eq!(s.mock.calls().len(), 1);
+
+        let s = service(enabled(), Some("offline"), vec![Step::Status(401)]);
+        let (out, _) = translate(&s.engine, "继续").await;
+        assert_eq!(out.unwrap_err().error.code, "translation_auth");
+        assert_eq!(s.mock.calls().len(), 1);
+
+        let s = service(enabled(), Some("private"), vec![Step::Status(401)]);
+        translate(&s.engine, "继续").await.0.unwrap_err();
+        let public = serde_json::to_string(&s.engine.public_config()).unwrap();
+        for hidden in ["private", "test-only", "继续"] {
+            assert!(!public.contains(hidden), "{hidden} leaked into {public}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_forward_policy_sends_the_original_and_operator_faults_stay_closed() {
+        // #4058 "forward policy sends the original prompt on degradation; operator faults stay
+        // closed".
+        let stalling = TranslationConfig {
+            timeout_ms: 500,
+            max_retries: 0,
+            ..enabled()
+        };
+        let cases: Vec<(TranslationConfig, Step, &str)> = vec![
+            (stalling, Step::Stall, "translation_timeout"),
+            (enabled(), Step::Status(503), "translation_unavailable"),
+            (enabled(), Step::Ok("继续"), "translation_invalid"),
+        ];
+        for (config, step, code) in cases {
+            let s = service(config, Some("mock"), vec![step.clone(), step]);
+            let mut items = msg("继续");
+            let before = items.clone();
+            let out = run(&s.engine, &mut items).await;
+            let meta = out.as_ref().unwrap().meta.as_ref().unwrap();
+            assert_eq!(meta.status, "degraded", "{code}");
+            assert_eq!(meta.code, Some(code));
+            assert_eq!(items, before, "{code}");
+            assert!(!out.unwrap().changed);
+            assert_eq!(stat(&s.engine, "degraded"), 1, "{code}");
+            assert_eq!(stat(&s.engine, "failed"), 0, "{code}");
+        }
+        let s = service(enabled(), Some("mock"), vec![Step::Status(401)]);
+        assert_eq!(
+            translate(&s.engine, "继续").await.0.unwrap_err().error.code,
+            "translation_auth"
+        );
+        // Credentials alone never opt in; a key that is missing or locked is an operator fault.
+        let s = service(enabled(), None, vec![]);
+        assert_eq!(
+            translate(&s.engine, "继续").await.0.unwrap_err().error.code,
+            "translation_key_missing"
+        );
+        assert!(s.mock.calls().is_empty());
+        let s = service(enabled(), Some("mock"), vec![]);
+        let cancel = Cancel::new();
+        cancel.cancel();
+        let mut items = msg("继续");
+        let out = s
+            .engine
+            .translate(
+                &mut items,
+                Request {
+                    cancel: Some(&cancel),
+                    ..Request::default()
+                },
+            )
+            .await;
+        assert_eq!(out.unwrap_err().error.code, "translation_cancelled");
+        assert!(s.mock.calls().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_reject_policy_closes_the_request_and_cancellation_aborts_a_pending_translation() {
+        // #4058 "5xx remains closed after configured retries and cancellation aborts a pending
+        // translation".
+        let strict = TranslationConfig {
+            on_failure: OnFailure::Reject,
+            ..enabled()
+        };
+        let s = service(strict.clone(), Some("mock"), vec![Step::Status(503)]);
+        let (out, _) = translate(&s.engine, "继续").await;
+        assert_eq!(out.unwrap_err().error.code, "translation_unavailable");
+        assert_eq!(s.mock.calls().len(), 2);
+
+        let s = service(strict, Some("fixture"), vec![Step::Stall]);
+        let cancel = Cancel::new();
+        let engine = s.engine.clone();
+        let signal = cancel.clone();
+        let pending = tokio::spawn(async move {
+            let mut items = msg("继续");
+            engine
+                .translate(
+                    &mut items,
+                    Request {
+                        cancel: Some(&signal),
+                        ..Request::default()
+                    },
+                )
+                .await
+        });
+        tokio::task::yield_now().await;
+        cancel.cancel();
+        assert_eq!(
+            pending.await.unwrap().unwrap_err().error.code,
+            "translation_cancelled"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stall_is_retried_once_with_a_fresh_deadline() {
+        // #4058 "cancelled requests stop before calling DeepSeek; a stalled attempt is retried once
+        // before timing out" and "a stall on the first attempt recovers on the retry with a fresh
+        // deadline".
+        let config = TranslationConfig {
+            timeout_ms: 500,
+            ..enabled()
+        };
+        let s = service(
+            config,
+            Some("mock"),
+            vec![Step::Stall, Step::Ok("Continue")],
+        );
+        let (out, text) = translate(&s.engine, "继续").await;
+        let meta = out.unwrap().meta.unwrap();
+        assert_eq!((meta.status, text.as_str()), ("translated", "Continue"));
+        assert_eq!(meta.retry_count.load(Ordering::Relaxed), 1);
+        assert_eq!(meta.attempts.load(Ordering::Relaxed), 2);
+
+        let strict = TranslationConfig {
+            timeout_ms: 10,
+            on_failure: OnFailure::Reject,
+            ..enabled()
+        };
+        let s = service(strict, Some("mock"), vec![Step::Stall, Step::Stall]);
+        let (out, _) = translate(&s.engine, "继续").await;
+        assert_eq!(out.unwrap_err().error.code, "translation_timeout");
+        assert_eq!(s.mock.calls().len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_redaction_boundary_keeps_sensitive_text_off_the_wire() {
+        // Review point 1: text the deployment's redactor would mask is never sent to the
+        // provider; the failure policy then decides between forwarding and rejecting.
+        let blocked = |_: &str| true;
+        let config = enabled();
+        let mock = Mock::new(|_, _| Step::Ok("Continue"));
+        let engine = Arc::new(Engine::new(mock.clone(), Validator::default()));
+        engine.configure(config, Some(Secret::Environment("mock".to_owned())));
+        let mut items = msg("继续 13800138000");
+        let out = engine
+            .translate(
+                &mut items,
+                Request {
+                    outbound_filter: Some(&blocked),
+                    ..Request::default()
+                },
+            )
+            .await
+            .unwrap();
+        // `on_failure = forward`: nothing left, the original text goes to Claude unchanged.
+        assert_eq!(
+            (out.changed, last_text(&items)),
+            (false, "继续 13800138000")
+        );
+        assert_eq!(mock.calls().len(), 0);
+
+        // `on_failure = reject`: the request is answered, not forwarded.
+        let strict = TranslationConfig {
+            on_failure: OnFailure::Reject,
+            ..enabled()
+        };
+        engine.configure(strict, Some(Secret::Environment("mock".to_owned())));
+        let mut items = msg("继续 13800138000");
+        let failure = engine
+            .translate(
+                &mut items,
+                Request {
+                    outbound_filter: Some(&blocked),
+                    ..Request::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(failure.error.code, "translation_redaction_blocked");
+        assert_eq!(mock.calls().len(), 0);
+        assert_eq!(last_text(&items), "继续 13800138000");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_redaction_boundary_sees_each_blocks_original_not_the_masked_join() {
+        // Review 2.1: a protected span can swallow part of an email or key during masking; the
+        // boundary therefore checks the pre-mask original of each candidate block, never the
+        // assembled `prepared.text`. Here the filter models the deployed redactor noticing the
+        // email — the masked join would not.
+        let saw = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = std::sync::Arc::clone(&saw);
+        let filter = move |text: &str| {
+            seen.lock().unwrap().push(text.to_owned());
+            text.contains("zhangsan@")
+        };
+        let mock = Mock::new(|_, _| Step::Ok("Continue"));
+        let engine = Arc::new(Engine::new(mock.clone(), Validator::default()));
+        engine.configure(
+            TranslationConfig {
+                on_failure: OnFailure::Reject,
+                ..enabled()
+            },
+            Some(Secret::Environment("mock".to_owned())),
+        );
+        let mut items = [FlatItem::user_text(0, "继续 zhangsan@公司域名 改一下")];
+        let failure = engine
+            .translate(
+                &mut items,
+                Request {
+                    outbound_filter: Some(&filter),
+                    ..Request::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(failure.error.code, "translation_redaction_blocked");
+        assert_eq!(mock.calls().len(), 0);
+        // The boundary judged the block's original text, before any masking.
+        assert_eq!(
+            *saw.lock().unwrap(),
+            vec!["继续 zhangsan@公司域名 改一下".to_owned()]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_gateway_deadline_ends_a_stalled_attempt_in_the_fixed_mode() {
+        // Not in #4058, whose caller owned the clock: here the request brings its deadline, and
+        // the fixed mode has to honour it as the adaptive one does.
+        let config = TranslationConfig {
+            timeout_ms: 30_000,
+            ..enabled()
+        };
+        let s = service(
+            config,
+            Some("mock"),
+            vec![Step::Stall, Step::Ok("Continue")],
+        );
+        let mut items = msg("继续");
+        let began = now_ms();
+        let out = s
+            .engine
+            .translate(
+                &mut items,
+                Request {
+                    deadline_ms: Some(began + 300.0),
+                    received_at_ms: Some(began - 700.0),
+                    ..Request::default()
+                },
+            )
+            .await
+            .unwrap();
+        // Only the deadline can have ended the attempt, 30 s before its own timeout.
+        let meta = out.meta.as_ref().unwrap();
+        assert_eq!(
+            (meta.status, meta.code, last_text(&items)),
+            ("degraded", Some("translation_timeout"), "继续")
+        );
+        assert_eq!(meta.attempts.load(Ordering::Relaxed), 1);
+        assert_eq!(s.mock.calls().len(), 1);
+        assert_eq!(stat(&s.engine, "degraded"), 1);
+
+        let strict = TranslationConfig {
+            timeout_ms: 30_000,
+            on_failure: OnFailure::Reject,
+            ..enabled()
+        };
+        let s = service(strict, Some("mock"), vec![Step::Stall]);
+        let mut items = msg("继续");
+        let began = now_ms();
+        let out = s
+            .engine
+            .translate(
+                &mut items,
+                Request {
+                    deadline_ms: Some(began + 300.0),
+                    ..Request::default()
+                },
+            )
+            .await;
+        assert_eq!(out.unwrap_err().error.code, "translation_timeout");
+        assert_eq!(last_text(&items), "继续");
+        // A deadline that already passed lets a ready answer through and stops a stalled one.
+        let s = service(
+            TranslationConfig {
+                timeout_ms: 30_000,
+                ..enabled()
+            },
+            Some("mock"),
+            vec![Step::Ok("Continue"), Step::Stall],
+        );
+        let expired = || Request {
+            deadline_ms: Some(now_ms() - 1_000.0),
+            ..Request::default()
+        };
+        let mut items = msg("继续");
+        s.engine.translate(&mut items, expired()).await.unwrap();
+        assert_eq!(last_text(&items), "Continue");
+        let mut items = msg("继续");
+        let out = s.engine.translate(&mut items, expired()).await.unwrap();
+        assert_eq!(
+            (out.meta.as_ref().unwrap().status, last_text(&items)),
+            ("degraded", "继续")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn credentials_alone_do_not_opt_in_and_disabling_restores_passthrough() {
+        // #4058 "fresh install, upgrade and configured key do not opt in; disabling restores
+        // exact passthrough".
+        for stored in [
+            None,
+            Some(json!({})),
+            Some(json!({"enabled": false})),
+            Some(json!({"enabled": "false"})),
+            Some(json!({"enabled": 1})),
+        ] {
+            let s = service(
+                TranslationConfig::default(),
+                Some("test-fixture"),
+                vec![Step::Ok("Continue")],
+            );
+            s.engine.configure(
+                TranslationConfig::from_stored(stored.as_ref()),
+                Some(Secret::Environment("test-fixture".to_owned())),
+            );
+            let (out, text) = translate(&s.engine, "继续").await;
+            assert!(out.unwrap().meta.is_none(), "{stored:?}");
+            assert_eq!(text, "继续");
+            s.engine.configure(
+                TranslationConfig {
+                    enabled: true,
+                    ..TranslationConfig::default()
+                },
+                Some(Secret::Environment("test-fixture".to_owned())),
+            );
+            assert_eq!(translate(&s.engine, "继续").await.1, "Continue");
+            s.engine.configure(TranslationConfig::default(), None);
+            assert_eq!(translate(&s.engine, "继续").await.1, "继续");
+            assert_eq!(s.mock.calls().len(), 1, "{stored:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn script_conversion_needs_no_key_and_no_network() {
+        // #4058 "script conversion uses the pinned IT vocabulary in both directions, without
+        // credentials or network".
+        let config = TranslationConfig {
+            mode: Mode::S2t,
+            ..enabled()
+        };
+        let s = service(config, None, vec![]);
+        let protected = " 『软件』 ‘信息’ “内存” 「运行时」 `实例` https://example.org/软件 [x](软件)\n~~~\n软件\n~~~";
+        let mut items = msg(&format!("软件信息内存运行时抽象类实例{protected}"));
+        let out = run(&s.engine, &mut items).await.unwrap();
+        let meta = out.meta.unwrap();
+        assert_eq!(
+            last_text(&items),
+            format!("軟體資訊記憶體執行階段抽象類別實例{protected}")
+        );
+        assert_eq!((meta.status, meta.provider), ("translated", "opencc"));
+        assert!(meta.model.is_none());
+
+        let preview = s
+            .engine
+            .preview(&json!({"text": "运行时错误"}), &|_: &str| false)
+            .await
+            .unwrap();
+        assert_eq!(
+            preview,
+            Preview {
+                text: "執行階段錯誤".to_owned(),
+                skipped: false
+            }
+        );
+        s.engine.configure(
+            TranslationConfig {
+                mode: Mode::T2s,
+                ..s.engine.settings().config.clone()
+            },
+            None,
+        );
+        assert_eq!(
+            s.engine
+                .preview(&json!({"text": "工作階段與協定"}), &|_: &str| false)
+                .await
+                .unwrap()
+                .text,
+            "会话与协议"
+        );
+        assert_eq!(stat(&s.engine, "input_tokens"), 0);
+        assert!(s.mock.calls().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_exhausted_budget_forwards_the_original() {
+        // #4058 "exhausted budget uses the original, caller cancellation never forwards".
+        let config = TranslationConfig {
+            adaptive_prompt: true,
+            split_prompt: true,
+            ..enabled()
+        };
+        let s = service_with(
+            config,
+            Some("offline"),
+            Validator::Shadow,
+            move |call, _| match call {
+                0 => Step::Delayed {
+                    ms: 200,
+                    content: string::w("Hello"),
+                    finish: Some("stop"),
+                },
+                _ => Step::Stall,
+            },
+        );
+        let mut items = msg("你好");
+        let began = now_ms();
+        let out = s
+            .engine
+            .translate(
+                &mut items,
+                Request {
+                    deadline_ms: Some(began + 15_020.0),
+                    ..Request::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.meta.as_ref().unwrap().status, "degraded");
+        assert_eq!(last_text(&items), "你好");
+        assert!(s.mock.calls().len() <= 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pieces_are_atomic_keep_their_spacing_and_never_leak_a_partial_result() {
+        // #4058 "out-of-order chunks are atomic, preserve literal spacing and never leak a partial
+        // result".
+        let input = format!("{} 不要删除 37。", "检查。".repeat(1600));
+        let expected = format!("{}Do not delete 37.", "Check. ".repeat(1600));
+        for fail in [false, true] {
+            let config = TranslationConfig {
+                adaptive_prompt: true,
+                split_prompt: true,
+                ..enabled()
+            };
+            let s = service_with(
+                config,
+                Some("offline"),
+                Validator::Shadow,
+                move |call, body| Step::Delayed {
+                    ms: if call == 0 { 20 } else { 0 },
+                    content: string::w(
+                        &string::lossy(&body.text)
+                            .replace("检查。", "Check. ")
+                            .replace(" 不要删除 37。", "Do not delete 37."),
+                    ),
+                    finish: Some(if fail && call == 1 { "length" } else { "stop" }),
+                },
+            );
+            let mut items = msg(&input);
+            let out = run(&s.engine, &mut items).await.unwrap();
+            let meta = out.meta.unwrap();
+            assert_eq!(s.mock.calls().len(), 2);
+            assert_eq!(meta.parts.load(Ordering::Relaxed), 2);
+            assert_eq!(meta.status, if fail { "degraded" } else { "translated" });
+            assert_eq!(
+                last_text(&items),
+                if fail {
+                    input.as_str()
+                } else {
+                    expected.as_str()
+                }
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unsplittable_text_and_the_hard_limit_never_reach_the_provider() {
+        // #4058 "unsplittable text and hard limit never reach translator".
+        let config = TranslationConfig {
+            adaptive_prompt: true,
+            split_prompt: true,
+            ..enabled()
+        };
+        let s = service_with(config, Some("offline"), Validator::Shadow, |_, _| {
+            Step::Ok("Incomplete")
+        });
+        for n in [64_001, 256_001] {
+            let text = "查".repeat(n);
+            let mut items = msg(&text);
+            let out = run(&s.engine, &mut items).await.unwrap();
+            let meta = out.meta.unwrap();
+            assert_eq!(meta.status, "degraded", "{n}");
+            assert_eq!(meta.reason, Some("translation_input_too_large"), "{n}");
+            assert_eq!(last_text(&items), text);
+        }
+        assert!(s.mock.calls().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_preview_uses_the_patched_settings_and_the_key_of_the_patch() {
+        let s = service(
+            TranslationConfig::default(),
+            None,
+            vec![Step::Ok("Continue")],
+        );
+        // "connect" checks the key against DeepSeek without changing any setting.
+        assert_eq!(
+            s.engine
+                .preview(
+                    &json!({"action": "connect", "api_key": "fixture-secret"}),
+                    &|_: &str| false
+                )
+                .await
+                .unwrap(),
+            Preview {
+                text: "Continue".to_owned(),
+                skipped: false
+            }
+        );
+        assert_eq!(s.mock.calls()[0].key, "fixture-secret");
+        assert!(!s.engine.settings().config.enabled);
+        assert_eq!(
+            s.engine
+                .preview(
+                    &json!({"action": "preview", "text": "Continue"}),
+                    &|_: &str| false
+                )
+                .await
+                .unwrap(),
+            Preview {
+                text: "Continue".to_owned(),
+                skipped: true
+            }
+        );
+        assert_eq!(
+            s.engine
+                .preview(&json!({"action": "preview", "text": " "}), &|_: &str| false)
+                .await
+                .unwrap_err()
+                .code,
+            "translation_bad_input"
+        );
+        assert_eq!(
+            s.engine
+                .preview(
+                    &json!({"action": "preview", "text": "继续", "model": "gpt-4"}),
+                    &|_: &str| false
+                )
+                .await
+                .unwrap_err()
+                .code,
+            "translation_bad_config"
+        );
+        assert_eq!(s.mock.calls().len(), 1);
+        // The panel sees where the key comes from, never the key.
+        let public = s.engine.public_config();
+        assert_eq!(
+            (public["has_key"].clone(), public["key_source"].clone()),
+            (json!(false), json!("none"))
+        );
+    }
+
+    #[test]
+    fn the_number_validator_follows_the_mode_and_the_environment_setting() {
+        let engine = Engine::new(Mock::scripted([]), Validator::V2);
+        assert_eq!(engine.validator_for(Mode::ZhEn), Validator::V2);
+        assert_eq!(engine.validator_for(Mode::EnZh), Validator::Shadow);
+        assert_eq!(engine.validator_for(Mode::S2t), Validator::Legacy);
+        let engine = Engine::new(Mock::scripted([]), Validator::Legacy);
+        assert_eq!(engine.validator_for(Mode::ZhEn), Validator::Legacy);
+    }
+}

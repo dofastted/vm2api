@@ -258,6 +258,12 @@ pub struct SlotContext {
     /// zero-JSON-parse SSE fast path.
     #[serde(default)]
     pub crag_memory_aligns_to_caller_cwd: bool,
+    /// True only when the running CRAG worker reported `caller_paths_verbatim_v1` in its live
+    /// health (vm2api#4806): it shows the forwarded caller cwd verbatim on every OS pairing and
+    /// takes `# Memory` from a forwarded client memory dir, so the gateway forwards the client cwd
+    /// unmapped and records no slot-path reverse aliases. False = old (or unknown) kernel.
+    #[serde(default)]
+    pub crag_caller_paths_verbatim: bool,
     /// Optional persona preset (`official` | `official_full` | `zero` | `custom`).
     pub persona_preset: Option<CompactString>,
     /// Optional target model override (e.g. from `Downgrade` gate or `endpoint.model_map`).
@@ -290,6 +296,7 @@ impl Default for SlotContext {
             effective_work_root: None,
             slot_guest_home: None,
             crag_memory_aligns_to_caller_cwd: false,
+            crag_caller_paths_verbatim: false,
             persona_preset: None,
             model_override: None,
             previous_message_id: None,

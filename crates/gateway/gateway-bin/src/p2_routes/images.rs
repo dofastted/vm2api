@@ -486,6 +486,36 @@ async fn execute_images_authorized(
     let resolved_explicit_pool = api_key.resolve_requested_pool_id(requested_pool_hdr.as_deref());
     let has_pool_binding = resolved_explicit_pool.is_some() || api_key.has_pool_binding();
     let snap = dp.engine.config_snapshot();
+    let overlay = dp.fleet_store.key_scope(&api_key, &snap.raw);
+    let image_routes = |family| {
+        let mut routes =
+            api_key.resource_routes(&snap.raw, requested_pool_hdr.as_deref(), Some(family), true);
+        if let Some(overlay) = &overlay {
+            overlay.restrict_routes(&mut routes);
+        }
+        routes
+    };
+    let (resolved_explicit_pool, scoped_members) = if api_key.has_resource_scope() {
+        let mut routes = image_routes(if is_gemini_image_model {
+            ModelFamily::Gemini
+        } else {
+            ModelFamily::Openai
+        });
+        if routes.is_empty() && raw_model.is_empty() {
+            routes = image_routes(ModelFamily::Gemini);
+        }
+        let Some(first) = routes.first() else {
+            return ImagesAuthorizedOutcome::DirectResponse(localized_error_response(
+                error_proto,
+                403,
+                "pool_forbidden",
+                "No authorized image accounts",
+            ));
+        };
+        (Some(first.pool_id.clone()), Some(routes))
+    } else {
+        (resolved_explicit_pool, None)
+    };
     let bound_pool_gemini_only = resolved_explicit_pool.as_deref().is_some_and(|pid| {
         snap.get_pool(pid).is_some_and(|p| {
             let has_gem = p
@@ -849,6 +879,7 @@ async fn execute_images_authorized(
                 &fwd_hdrs,
                 fb_timeout.min(hop_rem),
                 idle_timeout.min(hop_rem),
+                node.gemini_binding.as_deref(),
             );
             let dispatch_res = match tokio::time::timeout_at(action_deadline, dispatch_fut).await {
                 Ok(res) => res,
@@ -1248,7 +1279,9 @@ async fn execute_images_authorized(
         .unwrap_or_else(|| CompactString::const_new("__virtual_codex__"));
     let pool_cfg = snap.raw.pools.iter().find(|p| p.id == effective_pool_id);
     let has_fallback_pool = pool_cfg.is_some_and(|p| p.fallback_pool_id.is_some());
-    let managed_pool_members: Option<Vec<&NodeKey>> = if has_pool_binding {
+    let managed_pool_members: Option<Vec<&NodeKey>> = if let Some(routes) = &scoped_members {
+        Some(routes.iter().flat_map(|r| &r.node_keys).collect())
+    } else if has_pool_binding {
         pool_cfg.map(|p| {
             p.members
                 .iter()
@@ -1266,6 +1299,12 @@ async fn execute_images_authorized(
         .iter()
         .filter(|n| n.enabled && n.node_type == NodeType::CodexVm)
     {
+        if overlay
+            .as_ref()
+            .is_some_and(|o| !o.nodes.contains(&node.node_key))
+        {
+            continue;
+        }
         if managed_pool_members.is_none() {
             if let Some(ref owner) = owner_id_opt {
                 let mismatch = match node.owner_id.as_deref().filter(|s| !s.is_empty()) {

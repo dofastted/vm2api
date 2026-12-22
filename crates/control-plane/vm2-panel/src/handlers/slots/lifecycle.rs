@@ -385,6 +385,21 @@ pub async fn delete(
             if let Some(t) = done.extra.get("trash_expires_at_ms") {
                 data.insert("trash_expires_at_ms".into(), to_serde(t));
             }
+            if let Some(err) = done
+                .extra
+                .get("active_pointer_error")
+                .filter(|v| v.truthy())
+            {
+                let raw = err.to_js_string();
+                tracing::warn!(vm_id = %id, error = %raw, "[slot-delete] failed to clear active.json pointer");
+                let sanitized = raw
+                    .split(':')
+                    .next()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("active_pointer_clear_failed");
+                data.insert("active_pointer_error".into(), json!(sanitized));
+            }
             json(
                 StatusCode::OK,
                 &json!({ "ok": true, "data": Value::Object(data) }),

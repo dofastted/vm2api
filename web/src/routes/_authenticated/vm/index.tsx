@@ -13,12 +13,12 @@ function VmListRoute() {
   const navigate = vmRoute.useNavigate()
   return (
     <VmListPage
-      openPlatform={platform}
-      onOpenPlatform={(next) =>
+      platform={platform}
+      onPlatformChange={(next, options) =>
         void navigate({
           search: { platform: next },
-          // 打开记一条历史，后退即关闭；关闭时替换掉它，不留重复的一步。
-          replace: !next,
+          // 每次切换记一条历史，后退、前进能逐步还原；只有纠正网址时才替换。
+          replace: options?.replace,
           resetScroll: false,
         })
       }

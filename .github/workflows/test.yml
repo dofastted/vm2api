@@ -31,6 +31,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       backend: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.backend == 'true' }}
+      local_video: ${{ inputs.full || steps.filter.outputs.local_video == 'true' }}
       rust_scheduler: ${{ inputs.full || steps.filter.outputs.rust_scheduler == 'true' }}
       go_worker: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.go_worker == 'true' }}
       go_legacy: ${{ steps.filter.outputs.go_legacy == 'true' }}
@@ -51,6 +52,9 @@ jobs:
         with:
           list-files: json
           filters: |
+            local_video:
+              - 'scripts/codex-video-mcp.py'
+              - 'test/test_codex_video_mcp.py'
             backend:
               - 'legacy/node/src/**'
               - 'config/**'
@@ -157,7 +161,7 @@ jobs:
 
   backend:
     needs: changes
-    if: ${{ !cancelled() && (needs.changes.outputs.backend == 'true' || needs.changes.outputs.packaging == 'true' || needs.changes.outputs.oauth == 'true' || inputs.full) }}
+    if: ${{ !cancelled() && (needs.changes.outputs.backend == 'true' || needs.changes.outputs.local_video == 'true' || needs.changes.outputs.packaging == 'true' || needs.changes.outputs.oauth == 'true' || inputs.full) }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     services:
@@ -224,6 +228,9 @@ jobs:
         run: |
           python3 -m unittest discover -s test/deploy -p test_native_cli.py -v
           python3 -m unittest discover -s test/deploy -p test_install_pg.py -v
+      - name: Codex local video MCP
+        if: needs.changes.outputs.local_video == 'true'
+        run: pipx run uv run --no-project --python 3.13 --with-requirements scripts/codex-video-mcp.py python -m unittest discover -s test -p test_codex_video_mcp.py -v
       - name: backend syntax
         if: needs.changes.outputs.backend == 'true'
         run: find legacy/node/src scripts legacy/scripts -name '*.mjs' -print0 | xargs -0 -P4 -n1 node --check
@@ -309,15 +316,11 @@ jobs:
       - name: Rust workspace checks & build
         env:
           RUSTUP_TOOLCHAIN: '1.98.0'
-          FULL: ${{ inputs.full }}
         run: |
           cargo fmt --check
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace --locked
           cargo build --locked --bin kin-gateway
-          if [ "$FULL" = true ]; then
-            cargo build --release --locked --bin kin-scheduler --bin kin-gateway --bin kin-proxy
-          fi
       - uses: actions/setup-node@v7
         with:
           node-version: '24'
@@ -332,6 +335,22 @@ jobs:
           node scripts/ci/check-data-ownership.mjs
           node scripts/ci/check-surfaces.mjs
           bash scripts/ci/route-ownership/ci.sh
+
+  # Thin LTO and the debug test suite have independent build graphs. A cold
+  # full run can exceed the job budget when the two run sequentially.
+  rust-release:
+    if: inputs.full
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: '1.98.0'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+      - run: cargo build --release --locked --bin kin-scheduler --bin kin-gateway --bin kin-proxy
 
   go:
     needs: changes
@@ -482,7 +501,7 @@ jobs:
         run: VM2API_TEST_CONCURRENCY=1 npm run test:db
 
   ci:
-    needs: [changes, backend, rust, go, web, pg-redis-integration]
+    needs: [changes, backend, rust, rust-release, go, web, pg-redis-integration]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -492,12 +511,13 @@ jobs:
           CHANGES_RESULT: ${{ needs.changes.result }}
           BACKEND_RESULT: ${{ needs.backend.result }}
           RUST_RESULT: ${{ needs.rust.result }}
+          RUST_RELEASE_RESULT: ${{ needs.rust-release.result }}
           GO_RESULT: ${{ needs.go.result }}
           WEB_RESULT: ${{ needs.web.result }}
           PG_REDIS_RESULT: ${{ needs.pg-redis-integration.result }}
         run: |
           test "$CHANGES_RESULT" = success
-          for r in "$BACKEND_RESULT" "$RUST_RESULT" "$GO_RESULT" "$WEB_RESULT" "$PG_REDIS_RESULT"; do
+          for r in "$BACKEND_RESULT" "$RUST_RESULT" "$RUST_RELEASE_RESULT" "$GO_RESULT" "$WEB_RESULT" "$PG_REDIS_RESULT"; do
             test "$r" = success -o "$r" = skipped
           done
 
