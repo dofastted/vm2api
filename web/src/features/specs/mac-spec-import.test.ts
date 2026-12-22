@@ -5,7 +5,7 @@ import {
   specPayload,
   specPreviewRows,
 } from './custom-spec-model'
-import { parseMacSpecImport } from './mac-spec-import-model'
+import { parseSpecImport, readFeatures } from './mac-spec-import-model'
 
 // 全部为合成数据：机型参数取公开规格的形状，序列号 / UUID / MAC 为明显的占位假值。
 const FORM_SHAPE = {
@@ -57,8 +57,8 @@ const KIN_SHAPE = {
   provisioning_udid: 'SYNTHETIC-UDID',
 }
 
-function imported(doc: unknown, name = '') {
-  const res = parseMacSpecImport(JSON.stringify(doc), name)
+function imported(doc: unknown) {
+  const res = parseSpecImport(JSON.stringify(doc))
   if (!res.ok) throw new Error(res.error)
   return res
 }
@@ -105,8 +105,9 @@ describe('规格：导入用户自带的 macOS 特征值（正向）', () => {
   })
 
   it('kin-computer --spec-file 格式 → 按后端同口径映射 cores / 版本字段', () => {
-    const { draft, ignored } = imported(KIN_SHAPE, '合成 Pro M3')
-    expect(draft.name).toBe('合成 Pro M3')
+    const { draft, ignored } = imported(KIN_SHAPE)
+    // 内容没带名称：用机型名。
+    expect(draft.name).toBe('MacBook Pro (14-inch, M3, Nov 2023)')
     expect(draft.hardware).toMatchObject({
       model_identifier: 'Mac15,3',
       cores_total: '8',
@@ -182,7 +183,7 @@ describe('规格：导入用户自带的 macOS 特征值（正向）', () => {
   })
 
   it('类型不对的字段整份拒收并列全，不静默丢弃', () => {
-    const res = parseMacSpecImport(
+    const res = parseSpecImport(
       JSON.stringify({
         model_identifier: 'Mac14,2',
         chip_brand: 'Apple M2',
@@ -216,7 +217,7 @@ describe('规格：导入用户自带的 macOS 特征值（正向）', () => {
   })
 
   it('接受 darwin 别名与 UTF-8 BOM', () => {
-    const res = parseMacSpecImport(
+    const res = parseSpecImport(
       '\uFEFF' + JSON.stringify({ ...FORM_SHAPE, os: 'darwin' })
     )
     expect(res.ok).toBe(true)
@@ -226,9 +227,15 @@ describe('规格：导入用户自带的 macOS 特征值（正向）', () => {
 describe('规格：导入 macOS 特征值（校验失败）', () => {
   it('空内容 / 非 JSON / 非对象 / 超长直接拒收，不回显原文', () => {
     const secretish = '{"model_identifier": "Mac14,2", oops SYNTHETIC-TOKEN'
-    const cases = ['', secretish, '[1,2]', '"text"', 'x'.repeat(64 * 1024 + 1)]
+    const cases = [
+      '',
+      secretish,
+      '[1,2]',
+      '"text"',
+      'x'.repeat(2 * 1024 * 1024 + 1),
+    ]
     for (const c of cases) {
-      const res = parseMacSpecImport(c)
+      const res = parseSpecImport(c)
       expect(res.ok).toBe(false)
       if (!res.ok) expect(res.error).not.toContain('SYNTHETIC-TOKEN')
     }
@@ -236,23 +243,22 @@ describe('规格：导入 macOS 特征值（校验失败）', () => {
 
   it('显式非法的系统 / 预设 / MAC 前缀拒收，省略或 null 则照常导入', () => {
     for (const [patch, msg] of [
-      [{ os: false }, 'os 应为字符串 macos'],
-      [{ os: 0 }, 'os 应为字符串 macos'],
-      [{ os: null }, 'os 应为字符串 macos'],
+      [{ os: false }, 'os 应为 macos、linux 或 windows'],
+      [{ os: 0 }, 'os 应为 macos、linux 或 windows'],
+      [{ os: null }, 'os 应为 macos、linux 或 windows'],
+      [{ os: 'freebsd' }, 'os 应为 macos、linux 或 windows'],
       [{ preset: 'light' }, 'preset 应为对象'],
       [{ preset: { locale: false } }, 'preset.locale 应为字符串'],
       [{ mac_oui: ['3c:22:fb'] }, 'mac_oui 应为字符串'],
       [{ name: 42 }, 'name 应为字符串'],
     ] as const) {
-      const res = parseMacSpecImport(
-        JSON.stringify({ ...FORM_SHAPE, ...patch })
-      )
+      const res = parseSpecImport(JSON.stringify({ ...FORM_SHAPE, ...patch }))
       expect(res.ok, JSON.stringify(patch)).toBe(false)
       if (!res.ok) expect(res.error).toContain(msg)
     }
     const { os: _os, ...noOs } = FORM_SHAPE
     for (const doc of [noOs, { ...FORM_SHAPE, preset: null, mac_oui: null }])
-      expect(parseMacSpecImport(JSON.stringify(doc)).ok).toBe(true)
+      expect(parseSpecImport(JSON.stringify(doc)).ok).toBe(true)
   })
 
   it('超长名称原样带入，由表单指出（不截断后静默保存）', () => {
@@ -261,32 +267,22 @@ describe('规格：导入 macOS 特征值（校验失败）', () => {
     expect(specDraftErrors(draft).name).toBe('名称最多 64 个字符')
   })
 
-  it('64 KiB 上限按 UTF-8 字节计（与选文件的 File.size 同口径）', () => {
+  it('2 MiB 上限按 UTF-8 字节计（与选文件的 File.size 同口径）', () => {
     const pad = (n: number) =>
       JSON.stringify({ ...FORM_SHAPE, name: '中'.repeat(n) })
     const base = new TextEncoder().encode(pad(0)).length
-    const fits = Math.floor((64 * 1024 - base) / 3)
-    expect(parseMacSpecImport(pad(fits)).ok).toBe(true)
-    expect(parseMacSpecImport(pad(fits + 1))).toEqual({
+    const fits = Math.floor((2 * 1024 * 1024 - base) / 3)
+    expect(parseSpecImport(pad(fits)).ok).toBe(true)
+    expect(parseSpecImport(pad(fits + 1))).toEqual({
       ok: false,
-      error: '内容超过 64 KiB 上限',
+      error: '内容超过 2 MiB 上限',
     })
   })
 
-  it('非 macOS 特征值拒收（PC 规格仍走手动填写）', () => {
-    const res = parseMacSpecImport(
-      JSON.stringify({
-        os: 'linux',
-        hardware: { manufacturer: 'Synthetic Inc.' },
-      })
+  it('没有任何可识别的硬件字段时拒收', () => {
+    expect(parseSpecImport(JSON.stringify({ name: 'x', ram_gb: 8 })).ok).toBe(
+      false
     )
-    expect(res.ok).toBe(false)
-  })
-
-  it('没有任何 macOS 硬件字段时拒收', () => {
-    expect(
-      parseMacSpecImport(JSON.stringify({ name: 'x', ram_gb: 8 })).ok
-    ).toBe(false)
   })
 
   it('格式可读但数值不合规：导入成功，由原有表单校验拦下（与后端同口径）', () => {
@@ -325,5 +321,203 @@ describe('规格：导入 macOS 特征值（校验失败）', () => {
     )
     expect(presetBad['preset.locale']).toBe('不支持的语言')
     expect(presetBad['preset.timezone']).toMatch(/IANA/)
+  })
+})
+
+// 库模板形状（后端样例的字段；值为公开规格，标识为占位假值）。
+const PC_TEMPLATE = {
+  profile_id: 'Desktop/Dell/OptiPlex',
+  category: 'Desktop',
+  bios: {
+    Vendor: 'Dell Inc.',
+    Version: '1.11.0',
+    'Release Date': '11/02/2023',
+  },
+  system: {
+    Manufacturer: 'Dell Inc.',
+    'Product Name': 'OptiPlex SFF 7010',
+    Version: 'A01',
+    'SKU Number': '0BDF',
+    Family: 'OptiPlex',
+    'Serial Number': 'SYNTHETIC-SERIAL',
+  },
+  baseboard: { Manufacturer: 'Dell Inc.', 'Product Name': '0P03K2' },
+  chassis: { Type: 'Low Profile Desktop' },
+  processor: {
+    Version: '13th Gen Intel(R) Core(TM) i5-13500',
+    core_count_num: 14,
+    thread_count_num: 20,
+    cpuid_vendor: 'GenuineIntel',
+  },
+  mem_devices: [{ Size: '16 GB' }, { Size: '16 GB' }],
+  disk_hint: { bus: 'nvme', model: 'PC801 NVMe SK hynix 512GB' },
+}
+const PC_HARDWARE = {
+  manufacturer: 'Dell Inc.',
+  product_name: 'OptiPlex SFF 7010',
+  version: 'A01',
+  sku: '0BDF',
+  family: 'OptiPlex',
+  bios_vendor: 'Dell Inc.',
+  bios_version: '1.11.0',
+  bios_date: '11/02/2023',
+  board_manufacturer: 'Dell Inc.',
+  board_product: '0P03K2',
+  chassis_type: 'Low Profile Desktop',
+  cpu_model: '13th Gen Intel(R) Core(TM) i5-13500',
+  cpuid_vendor: 'GenuineIntel',
+  cores: '14',
+  threads: '20',
+  ram_gb: '32',
+  disk_model: 'PC801 NVMe SK hynix 512GB',
+}
+
+describe('规格：一键导入单台 PC', () => {
+  it('库模板 → 17 个字段全部对上，内存按各条相加', () => {
+    const { draft, ignored } = imported(PC_TEMPLATE)
+    expect(draft.hardware).toEqual(PC_HARDWARE)
+    expect(specDraftErrors(draft)).toEqual({})
+    expect(ignored).toContain('system.Serial Number')
+    expect(JSON.stringify(specPayload(draft))).not.toContain('SYNTHETIC-SERIAL')
+  })
+
+  it('没写系统时先按 Windows 并标明是推断；写了或带 os_release 时照内容', () => {
+    const plain = imported(PC_TEMPLATE)
+    expect([plain.draft.os, plain.osGuessed]).toEqual(['windows', true])
+    const linux = imported({ ...PC_TEMPLATE, os_release: { id: 'ubuntu' } })
+    expect([linux.draft.os, linux.osGuessed]).toEqual(['linux', false])
+    const said = imported({ ...PC_TEMPLATE, os: 'linux' })
+    expect([said.draft.os, said.osGuessed]).toEqual(['linux', false])
+  })
+
+  it('kin-computer 分节格式（cores / threads / ram_gb）与本页保存格式都能读', () => {
+    const { mem_devices: _mem, ...rest } = PC_TEMPLATE
+    const kin = imported({
+      ...rest,
+      processor: {
+        Version: PC_HARDWARE.cpu_model,
+        cpuid_vendor: 'GenuineIntel',
+        cores: 14,
+        threads: 20,
+      },
+      ram_gb: 32,
+    })
+    expect(kin.draft.hardware).toEqual(PC_HARDWARE)
+    const saved = imported({
+      name: '前台',
+      os: 'linux',
+      hardware: PC_HARDWARE,
+      preset: { timezone: 'America/New_York' },
+    })
+    expect(saved.draft).toMatchObject({
+      name: '前台',
+      os: 'linux',
+      hardware: PC_HARDWARE,
+      timezone: 'America/New_York',
+    })
+  })
+
+  it('分节类型不对时整份拒收', () => {
+    const res = parseSpecImport(
+      JSON.stringify({ ...PC_TEMPLATE, processor: 'i5' })
+    )
+    expect(res).toEqual({
+      ok: false,
+      error: '字段类型不对，改正后再导入：processor 应为对象',
+    })
+  })
+})
+
+const MAC_TEMPLATE = {
+  model_identifier: 'Mac14,2',
+  arch: 'arm64',
+  model_name: 'MacBook Air',
+  marketing_name: 'MacBook Air (M2, 2022)',
+  chip_brand: 'Apple M2',
+  cores: { total: 8, perf: 4, eff: 4 },
+  threads: 8,
+  ram_options_gb: [8, 16, 24],
+  ssd_models: ['APPLE SSD AP0256Z', 'APPLE SSD AP0512Z'],
+}
+
+describe('规格：一键导入的取值、名称与预检内容', () => {
+  it('内存、磁盘有几种可选时取第一个，并写明', () => {
+    const { draft, notes } = imported(MAC_TEMPLATE)
+    expect(draft.hardware.ram_gb).toBe('8')
+    expect(draft.hardware.ssd_model).toBe('APPLE SSD AP0256Z')
+    expect(notes).toEqual([
+      '内存有 8 / 16 / 24 GB 几种，已取 8 GB',
+      '磁盘有 2 种，已取 APPLE SSD AP0256Z',
+    ])
+    expect(specDraftErrors(draft)).toEqual({})
+  })
+
+  it('没带名称时用机型名，不出现「未命名」，最长 64 字', () => {
+    const name = (doc: unknown) => imported(doc).draft.name
+    const { marketing_name: _m, ...noMarketing } = MAC_TEMPLATE
+    expect(name(MAC_TEMPLATE)).toBe('MacBook Air (M2, 2022)')
+    expect(name(noMarketing)).toBe('MacBook Air')
+    expect(name({ model_identifier: 'Mac14,2' })).toBe('Mac14,2')
+    expect(name({ chip_brand: 'Apple M2' })).toBe('Apple M2')
+    expect(name(PC_TEMPLATE)).toBe('Dell Inc. OptiPlex SFF 7010')
+    expect(name({ processor: { Version: 'i5-13500' } })).toBe('i5-13500')
+    expect(name({ bios: { Vendor: 'Dell Inc.' } })).toBe('Dell Inc.')
+    expect(
+      name({ ...MAC_TEMPLATE, marketing_name: 'z'.repeat(90) })
+    ).toHaveLength(64)
+  })
+
+  it('一台走单台，多台走特征库；一条的数组、profiles、JSONL 也算一台', () => {
+    const kind = (text: string) => readFeatures(text).kind
+    const one = JSON.stringify(MAC_TEMPLATE)
+    const pc = JSON.stringify(PC_TEMPLATE)
+    expect(kind('  ')).toBe('empty')
+    expect(kind(one)).toBe('spec')
+    expect(kind(`[${pc}]`)).toBe('spec')
+    expect(kind(`{"schema_version":2,"profiles":[${one}]}`)).toBe('spec')
+    expect(readFeatures(`[${one},${pc}]`)).toMatchObject({
+      kind: 'batch',
+      count: 2,
+    })
+    expect(readFeatures(`${one}\n${pc}\n`)).toMatchObject({
+      kind: 'batch',
+      count: 2,
+    })
+    expect(kind('{"type":"vm2api-vm-package","vm":{}}')).toBe('package')
+    expect(kind('[]')).toBe('error')
+    expect(kind('{"model_identifier":')).toBe('error')
+  })
+
+  it('送检内容补成库模板形状，原有字段一个不少（密钥要让后端看到）', () => {
+    const doc = {
+      ...FORM_SHAPE,
+      hardware: { ...FORM_SHAPE.hardware, api_key: 'FAKE-DEMO-ONLY' },
+      notes: { token: 'FAKE-DEMO-ONLY-2' },
+    }
+    const sent = JSON.parse(imported(doc).validateContent)
+    // 原对象整份保留，后端报的位置和用户贴的内容一致。
+    expect(sent.hardware).toEqual(doc.hardware)
+    expect(sent.notes).toEqual(doc.notes)
+    expect(sent).toMatchObject({
+      model_identifier: 'Mac14,2',
+      cores: { total: 8, perf: 4, eff: 4 },
+      ram_options_gb: [16],
+      ssd_models: ['APPLE SSD AP0512Z'],
+      marketing_name: 'MacBook Air',
+      // 提到顶层，后端才会计入「已剥离」。
+      serial_number: 'SYNTHETIC-SERIAL',
+    })
+    const pc = JSON.parse(
+      imported({
+        os: 'windows',
+        hardware: { ...PC_HARDWARE, bios_vendor: undefined, password: 'FAKE' },
+      }).validateContent
+    )
+    expect(pc.hardware.password).toBe('FAKE')
+    expect(pc).toMatchObject({
+      system: { Manufacturer: 'Dell Inc.' },
+      bios: { Vendor: 'Dell Inc.' },
+      mem_devices: [{ Size: '32 GB' }],
+    })
   })
 })
