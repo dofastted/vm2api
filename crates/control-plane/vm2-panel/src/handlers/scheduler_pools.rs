@@ -218,9 +218,6 @@ async fn pool_delete(
             "delete_pool_failed",
         );
     }
-    if let Err(response) = revoke_pool(&deps, &id).await {
-        return response;
-    }
     let deleted = match repo
         .remove_with_options(&id, force, migrate.as_deref())
         .await
@@ -229,6 +226,9 @@ async fn pool_delete(
         Err(e) => return pool_failure(&e, "delete_pool_failed"),
     };
     deps.scheduler.config_changed("panel_pool_delete");
+    if deleted && let Err(response) = revoke_pool(&deps, &id).await {
+        return response;
+    }
     json(
         StatusCode::OK,
         &json!({ "ok": true, "deleted": deleted, "id": id }),
@@ -532,18 +532,7 @@ async fn sticky_delete(
 }
 
 pub(super) async fn revoke_pool(deps: &P7Deps, id: &str) -> Result<usize, Response> {
-    // Check protected bindings before touching live seats. Both delete transactions
-    // recheck under lock. Release the shared PG connection before the P7 flush.
-    let check = async {
-        let mut conn = deps.store.db().write().await?;
-        let tx = conn.transaction().await?;
-        vm2_store::repos::scheduler_pools::check_image_pool_delete(&tx, id).await?;
-        tx.commit().await?;
-        Ok::<_, StoreError>(())
-    };
-    check
-        .await
-        .map_err(|e| pool_failure(&e, "delete_pool_failed"))?;
+    // Both callers have committed their protected-binding checks and released the PG connection.
     revoke(
         deps,
         StickyQuery {

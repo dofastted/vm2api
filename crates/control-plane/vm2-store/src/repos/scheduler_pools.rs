@@ -1554,6 +1554,9 @@ impl SchedulerPoolsRepo {
                 .acquire_pool_ref_advisory_locks_in_tx(&tx, &pre_locked_pools)
                 .await?;
 
+            // VM pool PATCH locks its legacy row before updating the scheduler mirror.
+            tx.query_opt("SELECT id FROM vm_pools WHERE id=$1 FOR UPDATE", &[&id])
+                .await?;
             let locked = tx
                 .query(
                     "SELECT id FROM scheduler_pools WHERE id=$1 OR id=$2 ORDER BY id FOR UPDATE",
