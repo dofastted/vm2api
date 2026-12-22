@@ -258,7 +258,8 @@ fn collect_file_ids(key: &str, value: &serde_json::Value, skip: &[&str], out: &m
             let referenced = match key {
                 "file_id" | "file_ids" => !raw.trim().is_empty(),
                 // Plain text may mention such a URI without loading the file.
-                "text" | "content" | "output" | "input" | "prompt" | "instructions" => false,
+                "text" | "content" | "output" | "input" | "prompt" | "instructions"
+                | "description" | "stdout" | "stderr" => false,
                 _ => gateway_ir::is_sediment_uri_str(raw),
             };
             // An ID that cannot be normalized is kept: it is unknown, not absent.
@@ -273,8 +274,12 @@ fn collect_file_ids(key: &str, value: &serde_json::Value, skip: &[&str], out: &m
             }
         }
         serde_json::Value::Object(map) => {
+            // Hits of a past search. Not under `prompt`, where a caller could name its variables
+            // `type` and `results`.
+            let past_search = !skip.is_empty()
+                && map.get("type").and_then(serde_json::Value::as_str) == Some("file_search_call");
             for (key, value) in map {
-                if !skip.contains(&key.as_str()) {
+                if !skip.contains(&key.as_str()) && !(past_search && key == "results") {
                     collect_file_ids(key, value, skip, out);
                 }
             }

@@ -1691,7 +1691,10 @@ async fn codex_file_and_realtime_registries_enforce_tenant_isolation_ttl_and_seq
                 {"type": "input_text", "text": "sediment://mentioned"}
             ]},
             {"type": "function_call", "arguments": "{\"file_id\":\"mentioned\"}"},
-            {"type": "custom_tool_call", "input": "sediment://mentioned"}
+            {"type": "custom_tool_call", "input": "sediment://mentioned"},
+            {"type": "file_search_call", "results": [{"file_id": "mentioned", "text": "hit"}]},
+            {"type": "shell_call_output", "output": [
+                {"stdout": "sediment://mentioned", "stderr": "sediment://mentioned"}]}
         ],
         "messages": [{"role": "user", "content": [
             {"type": "document", "source": {"type": "file", "file_id": "f3"}},
@@ -1700,17 +1703,22 @@ async fn codex_file_and_realtime_registries_enforce_tenant_isolation_ttl_and_seq
                 {"type": "image", "source": {"type": "file", "file_id": "f4"}}
             ]}
         ]}],
-        "prompt": {"id": "p", "variables": {"input": {"type": "input_file", "file_id": "f5"}}},
+        // Variable names are the caller's, so they must not pass for a past search.
+        "prompt": {"id": "p", "variables": {
+            "input": {"type": "input_file", "file_id": "f5"},
+            "type": "file_search_call",
+            "results": {"type": "input_file", "file_id": "f8"}}},
         "tools": [
             {"type": "code_interpreter", "container": {"type": "auto", "file_ids": ["f6", "f1"]}},
-            {"type": "function", "parameters": {"properties": {"file_id": {"type": "string"}}}}
+            {"type": "function", "description": "sediment://mentioned",
+                "parameters": {"properties": {"file_id": {"type": "string"}}}}
         ],
         "mask": {"file_id": "f7"},
         "metadata": {"file_id": "mentioned"}
     }));
     let mut nested = nested;
     nested.sort();
-    assert_eq!(nested, ["f1", "f2", "f3", "f4", "f5", "f6", "f7"]);
+    assert_eq!(nested, ["f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8"]);
 
     let ids = |list: &[&str]| list.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
     let code = |result: Result<Option<CodexFileOwnership>, GatewayError>| match result {
