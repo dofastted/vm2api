@@ -52,6 +52,9 @@ from gemini_host_account import (
     TOKEN_NAMES,
     TOKEN_SESSION,
     _email_from_id_token,
+    _merge_refreshed_token_doc,
+    _nested_token_doc,
+    _token_expiry_ms,
     project_id_of,
     read_profile_token,
     token_directory,
@@ -1531,7 +1534,7 @@ def _open_or_create_dir_fd(target_dir, *, mode=0o755, uid=None, gid=None, anchor
 
 
 def _atomic_write_bytes_in_dir_fd(
-    dir_fd, name, data, *, mode=0o644, uid=None, gid=None, require_existing=False
+    dir_fd, name, data, *, mode=0o644, uid=None, gid=None, require_existing=False, expected_token=None
 ):
     """Atomically write data to name inside a verified dir_fd without following symlinks.
 
@@ -1623,6 +1626,9 @@ def _atomic_write_bytes_in_dir_fd(
                 raise OSError(errno.ELOOP, f"Refusing symlink file target: {name}")
             if not stat.S_ISREG(existing_after.st_mode):
                 raise OSError(errno.EPERM, f"Refusing non-regular file target: {name}")
+        if expected_token is not None and read_profile_token(dir_fd, uid)[1:] != expected_token:
+            # Native writers do not take the refresh lock and may update the marker in place.
+            raise OSError(errno.ESTALE, "credential changed during write-back")
         # renameat() replaces the directory entry atomically and never follows a dst symlink.
         os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         replaced = True
@@ -2676,7 +2682,7 @@ ONBOARDING_ERROR_CODES = frozenset(
 ONBOARDING_SUMMARY_KEYS = {
     "init": ("email", "plan", "plan_id", "project_id", "seat_bound", "seat_reused", "checks"),
     "probe_models": ("models_count", "models_sample"),
-    "smoke_chat": ("model", "reply_preview", "usage", "latency_ms"),
+    "smoke_chat": ("model", "reply_preview", "usage", "latency_ms", "upstream_status", "upstream_status_source"),
 }
 # Non-text models a smoke turn must not pick.
 _ONBOARDING_NON_TEXT_RE = re.compile(r"(?:image|imagen|tts|embedding|embed|banana|veo|audio|live)")
@@ -2739,6 +2745,11 @@ def _init_checks(value):
 
 
 def _onboarding_summary_value(key, value):
+    if key == "upstream_status":
+        return value if type(value) is int and 400 <= value <= 599 else None
+    if key == "upstream_status_source":
+        sources = ("upstream_status", "error_code", "status", "grpc_status", "error_type", "message", "worker_http")
+        return value if value in sources else None
     if key in ("models_count", "latency_ms"):
         return value if type(value) is int and value >= 0 else None
     if key == "checks":
@@ -3865,6 +3876,13 @@ class _ProfileToken(bytes):
 
 def _token_layout(raw):
     return getattr(raw, "name", TOKEN_NAME), getattr(raw, "marker", None)
+
+
+def _profile_emails(doc):
+    credential = doc.get("token", doc)
+    values = [source.get(key) for source in (doc, credential) for key in ("principal_email", "email", "id_token_email")]
+    values.append(_email_from_id_token(credential.get("id_token")))
+    return {value.strip().casefold() for value in values if isinstance(value, str) and value.strip()}
 
 
 def _runtime_token_layout(raw):
@@ -10814,28 +10832,8 @@ class Host:
             data = json.loads(raw_bytes)
         except (ValueError, UnicodeDecodeError):
             return None
-        token = (
-            data.get("token")
-            if isinstance(data, dict) and isinstance(data.get("token"), dict)
-            else data
-        )
-        if not isinstance(token, dict):
-            return None
-        expiry = token.get("expiry") or token.get("expires_at") or token.get("expiresAt")
-        if isinstance(expiry, (int, float)) and not isinstance(expiry, bool) and expiry > 0:
-            return expiry / 1000.0 if expiry >= 10_000_000_000 else float(expiry)
-        if isinstance(expiry, str) and expiry.strip():
-            normalized = re.sub(r"\.[0-9]+", "", expiry.strip())
-            if normalized.endswith("Z"):
-                normalized = normalized[:-1] + "+00:00"
-            try:
-                parsed = datetime.fromisoformat(normalized)
-                if parsed.tzinfo is None:
-                    parsed = parsed.replace(tzinfo=timezone.utc)
-                return parsed.timestamp()
-            except ValueError:
-                return None
-        return None
+        expiry = _token_expiry_ms(data)
+        return expiry / 1000 if expiry is not None else None
 
     def _sync_profile_token(self, env, run, *, initial_bytes=None):
         profile_name = env.get("profile")
@@ -10864,16 +10862,35 @@ class Host:
                     return False
                 os.fchown(lock.fileno(), uid, uid)
                 fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-                _, name, current, marker = read_profile_token(dir_fd, uid)
-                if (name, marker) != source_layout or current == new_bytes:
+                doc, name, current, marker = read_profile_token(dir_fd, uid)
+                if doc is None or (name, marker) != source_layout or current == new_bytes:
                     return False
+                incoming = _nested_token_doc(json.loads(new_bytes))
+                identities = _profile_emails(doc) | _profile_emails(incoming)
                 if initial_bytes is not None and current != initial_bytes:
+                    initial = _nested_token_doc(json.loads(initial_bytes))
+                    identities.update(_profile_emails(initial))
                     new_exp = self._token_expiry_ts(new_bytes)
                     cur_exp = self._token_expiry_ts(current)
                     if new_exp is None or (cur_exp is not None and new_exp <= cur_exp):
                         return False
+                    # A newer expiry doesn't make unchanged hints from the snapshot newer.
+                    incoming = {key: value for key, value in incoming.items()
+                                if key == "token" or initial.get(key) != value}
+                if len(identities) > 1:
+                    return False
+                # AGY may emit only the credential. Keep the account type and client hints
+                # from the locked document, never from a stale copy of the original HOME.
+                merged = _merge_refreshed_token_doc(doc, incoming)
+                original = json.loads(current)
+                if "token" not in original:
+                    merged.update(merged.pop("token"))
+                encoded = json.dumps(merged).encode()
+                if len(encoded) > 16384 or merged == original:
+                    return False
                 _atomic_write_bytes_in_dir_fd(
-                    dir_fd, name, new_bytes, mode=0o600, uid=uid, require_existing=True
+                    dir_fd, name, encoded, mode=0o600, uid=uid, require_existing=True,
+                    expected_token=(name, current, marker),
                 )
                 return True
         except (OSError, ValueError):
@@ -10921,21 +10938,8 @@ class Host:
         refresh = token.get("refresh_token") or token.get("refreshToken")
         has_access = isinstance(access, str) and bool(access.strip())
         has_refresh = isinstance(refresh, str) and bool(refresh.strip())
-        expiry = token.get("expiry") or token.get("expires_at") or token.get("expiresAt")
-        expires_at_ts = None
-        if isinstance(expiry, (int, float)) and expiry > 0:
-            expires_at_ts = expiry / 1000.0 if expiry >= 10_000_000_000 else float(expiry)
-        elif isinstance(expiry, str) and expiry.strip():
-            normalized = re.sub(r"\.[0-9]+", "", expiry.strip())
-            if normalized.endswith("Z"):
-                normalized = normalized[:-1] + "+00:00"
-            try:
-                parsed = datetime.fromisoformat(normalized)
-                if parsed.tzinfo is None:
-                    parsed = parsed.replace(tzinfo=timezone.utc)
-                expires_at_ts = parsed.timestamp()
-            except ValueError:
-                expires_at_ts = None
+        expires_at_ms = _token_expiry_ms(data)
+        expires_at_ts = expires_at_ms / 1000 if expires_at_ms is not None else None
         now_ts = time.time()
         if not has_access:
             state = "refreshable" if has_refresh else "missing"
@@ -10955,7 +10959,7 @@ class Host:
             "has_access": has_access,
             "has_refresh": has_refresh,
             "needs_refresh": needs_refresh,
-            "expires_at": int(expires_at_ts * 1000) if expires_at_ts is not None else None,
+            "expires_at": expires_at_ms,
         }
 
     def _profile_token_state(self, env):
@@ -11010,6 +11014,40 @@ class Host:
         status = cls._HEADLESS_ERROR_STATUS.get(err_code, 502)
         raise Failure(status, err_code or "gemini_proxy_error", message=err_msg)
 
+    def _headless_target_locked(self, live, snapshot):
+        if (
+            self.environments.get(snapshot["id"]) is not live
+            or self.business_evidence_identity(live) != self.business_evidence_identity(snapshot)
+            or live.get("business_evidence_generation") != snapshot.get("business_evidence_generation")
+        ):
+            raise Failure(409, "gemini_environment_conflict")
+
+    def _profile_expiry_iso(self, env):
+        # The account view accepts ISO strings, while credential health uses epoch ms.
+        health = self._profile_credential_health(env)
+        expiry = health.get("expires_at") if health else None
+        if expiry is None:
+            return None
+        try:
+            seconds, millis = divmod(expiry, 1000)
+            instant = datetime.fromtimestamp(seconds, timezone.utc).replace(microsecond=millis * 1000)
+        except (ValueError, OSError, OverflowError):
+            return None
+        return instant.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+    def _sync_headless_locked(self, live, snapshot, run, auth):
+        self._headless_target_locked(live, snapshot)
+        initial = auth[1] if isinstance(auth, tuple) and len(auth) >= 2 else None
+        if not self._sync_profile_token(snapshot, run, initial_bytes=initial):
+            return False
+        # Read the actual winner from the profile. A failed command can still renew OAuth.
+        expiry = self._profile_expiry_iso(live)
+        if expiry is not None:
+            live["account"] = {**(live.get("account") or {}), "expires_at": expiry}
+            self.touch_environment(live, invalidate_business=False)
+            self.save()
+        return True
+
     def pull_models(
         self, env, proxy_url, *, allow_reauth_probe=False, egress_options=None, refresh_target=None
     ):
@@ -11021,6 +11059,7 @@ class Host:
             uid, key, auth = self.operation_account(
                 live, allow_concurrent_infer=True, allow_reauth_probe=allow_reauth_probe
             )
+            snapshot = dict(live)
         opts = normalize_egress_options(egress_options)
         fetched_data = None
         if key:
@@ -11032,7 +11071,7 @@ class Host:
             mod = invocation_module()
             run = Headless(
                 self,
-                env,
+                snapshot,
                 proxy_url,
                 auth,
                 mod.MODEL_ARGS,
@@ -11066,27 +11105,19 @@ class Host:
                     "checked_at": now(),
                 }
             finally:
-                synced_token = False
-                sync_env = None
                 try:
                     with self.lock:
-                        live = self._refresh_target_locked(env, refresh_target)
-                        initial_bytes = (
-                            auth[1] if isinstance(auth, tuple) and len(auth) >= 2 else None
-                        )
-                        synced_token = self._sync_profile_token(
-                            live, run, initial_bytes=initial_bytes
-                        )
-                        if synced_token:
-                            sync_env = live
+                        self._refresh_target_locked(env, refresh_target)
+                        synced_token = self._sync_headless_locked(live, snapshot, run, auth)
                 finally:
                     run.close()
-                if synced_token and sync_env is not None:
-                    self._sync_live_runtime_token(sync_env)
+                if synced_token:
+                    self._sync_live_runtime_token(snapshot)
         if not models:
             raise Failure(502, "gemini_models_empty")
         with self.lock:
             env = self._refresh_target_locked(env, refresh_target)
+            self._headless_target_locked(env, snapshot)
             if fetched_data is not None:
                 # Keep the image models the upstream catalog lists for this account.
                 image_models = [
@@ -11142,7 +11173,7 @@ class Host:
             egress_options=egress_options,
         )
 
-    def _record_usage_probe_error(self, identifier, code, message, *, locked=False):
+    def _record_usage_probe_error(self, live, snapshot, code, message):
         err_at = now()
         err_entry = {
             "code": str(code or "gemini_inference_failed")[:80],
@@ -11150,21 +11181,11 @@ class Host:
             "at": err_at,
         }
 
-        def _apply():
-            current = self.environments.get(identifier)
-            if current is None:
-                return
-            updated_account = dict(current.get("account") or {})
-            updated_account["usage_probe_error"] = err_entry
-            current["account"] = updated_account
-            self.touch_environment(current, invalidate_business=False)
+        with self.lock:
+            self._headless_target_locked(live, snapshot)
+            live["account"] = {**(live.get("account") or {}), "usage_probe_error": err_entry}
+            self.touch_environment(live, invalidate_business=False)
             self.save()
-
-        if locked:
-            _apply()
-        else:
-            with self.lock:
-                _apply()
 
     def usage_probe_request(self, body, *, locked=False):
         self._reject_if_maintenance_draining()
@@ -11221,13 +11242,13 @@ class Host:
             _uid, _key, auth = self.operation_account(
                 env, allow_concurrent_infer=True, allow_reauth_probe=True
             )
-            return dict(env), proxy_url, egress_opts, auth
+            return env, dict(env), proxy_url, egress_opts, auth
 
         if locked:
-            env_snapshot, proxy_url, egress_opts, auth = _prepare()
+            live, env_snapshot, proxy_url, egress_opts, auth = _prepare()
         else:
             with self.lock:
-                env_snapshot, proxy_url, egress_opts, auth = _prepare()
+                live, env_snapshot, proxy_url, egress_opts, auth = _prepare()
 
         run = None
         try:
@@ -11248,9 +11269,7 @@ class Host:
                     run = None
                     err_code = "gemini_inference_timeout"
                     err_msg = f"Gemini usage probe timed out after {timeout_ms}ms."
-                    self._record_usage_probe_error(
-                        identifier, err_code, err_msg, locked=locked
-                    )
+                    self._record_usage_probe_error(live, env_snapshot, err_code, err_msg)
                     raise Failure(504, err_code, message=err_msg)
                 time.sleep(0.025)
 
@@ -11259,28 +11278,28 @@ class Host:
                 err_code = err_obj.get("code") or "gemini_inference_failed"
                 err_msg = err_obj.get("message") or err_obj.get("detail") or err_code
                 status = self._USAGE_PROBE_ERROR_STATUS.get(err_code, 502)
-                self._record_usage_probe_error(
-                    identifier, err_code, err_msg, locked=locked
-                )
+                self._record_usage_probe_error(live, env_snapshot, err_code, err_msg)
                 raise Failure(status, err_code, message=err_msg)
 
             parsed = result.get("parsed") if isinstance(result.get("parsed"), dict) else {}
             normalized_groups = _normalize_usage_quota_groups(parsed)
             parsed_groups = parsed.get("groups") if isinstance(parsed.get("groups"), list) else []
-            # Persist refreshed OAuth token back to profile before tearing down temp HOME.
-            initial_bytes = auth[1] if isinstance(auth, tuple) and len(auth) >= 2 else None
-            if self._sync_profile_token(env_snapshot, run, initial_bytes=initial_bytes):
-                self._sync_live_runtime_token(env_snapshot)
         except Failure:
             raise
         except (OSError, subprocess.SubprocessError) as err:
             err_code = "gemini_inference_start_failed"
             err_msg = str(err) or "Gemini usage probe failed to run."
-            self._record_usage_probe_error(identifier, err_code, err_msg, locked=locked)
+            self._record_usage_probe_error(live, env_snapshot, err_code, err_msg)
             raise Failure(502, err_code, message=err_msg) from err
         finally:
             if run is not None:
-                run.close()
+                try:
+                    with self.lock:
+                        synced_token = self._sync_headless_locked(live, env_snapshot, run, auth)
+                finally:
+                    run.close()
+                if synced_token:
+                    self._sync_live_runtime_token(env_snapshot)
 
         probed_at = now()
 
@@ -11288,6 +11307,7 @@ class Host:
             current = self.environments.get(identifier)
             if current is None:
                 raise Failure(404, "gemini_environment_not_found")
+            self._headless_target_locked(live, env_snapshot)
             updated_account = dict(current.get("account") or {})
             updated_account["usage_source"] = "agy_usage"
             updated_account["usage_probed_at"] = probed_at
@@ -12428,8 +12448,18 @@ class Host:
                 validation_url=action_fields.get("validation_url"),
                 appeal_url=action_fields.get("appeal_url"),
             )
+            # err.status is the local mapping, which can differ from the worker response.
+            upstream = {}
+            status = getattr(err, "observed_status", getattr(err, "upstream_status", None))
+            if _onboarding_summary_value("upstream_status", status):
+                upstream["upstream_status"] = status
+                source = getattr(err, "upstream_status_source", None)
+                if _onboarding_summary_value("upstream_status_source", source):
+                    upstream["upstream_status_source"] = source
+                evidence.update(upstream)
             return {
                 "ok": False,
+                **upstream,
                 "error_code": code if code in ONBOARDING_ERROR_CODES else "gemini_inference_failed",
                 "error_message": err.message,
                 "upstream_reason": err.upstream_reason,
@@ -14034,6 +14064,11 @@ class Host:
                             account["usage_probed_at"] = prev_account["usage_probed_at"]
                         if prev_account.get("usage_probe_error") is not None:
                             account["usage_probe_error"] = prev_account["usage_probe_error"]
+                # The account read can predate a model pull or a concurrent usage probe.
+                if env.get("profile") and not env.get("oauth_imported"):
+                    expiry = self._profile_expiry_iso(env)
+                    if expiry is not None:
+                        account["expires_at"] = expiry
                 env["account"] = account
             previous_auth_state = env["auth_state"]
             if account.get("state") == "reauth_required":
