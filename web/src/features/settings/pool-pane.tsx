@@ -15,13 +15,11 @@ import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
-import { SEAT_CAP_MAX, SeatCells } from '@/components/scheduler-viz'
-import { SEAT_CAP_STEPS, withCurrent } from '@/features/vm/scheduling-steps'
+import { SeatCells } from '@/components/scheduler-viz'
 import { PoolLivePanel } from './pool-live-panel'
 import {
   FAILOVER_DEFAULTS,
   POOL_DEFAULTS,
-  effectiveSeatCap,
   normalizeModeBBuilderProfile,
   normalizeModeBMaxBuilders,
   normalizePoolStrategy,
@@ -331,11 +329,6 @@ export function PoolPane({
 }: PoolPaneProps) {
   const strategy = normalizePoolStrategy(pool.strategy)
   const resetPriority = pool.reset_priority !== false
-  const physicalSlots = Math.min(
-    SEAT_CAP_MAX,
-    Math.max(1, numOf(inference, 'session_slots', SEAT_CAP_MAX))
-  )
-  const seatCap = effectiveSeatCap(pool, inference)
   const queueMax = numOf(pool, 'queue_max', POOL_DEFAULTS.queue_max)
   const fallbackWait = numOf(
     pool,
@@ -418,7 +411,6 @@ export function PoolPane({
       })
     } else if (dialog === 'seats') {
       onInferenceChange({
-        session_slots: inferenceDraft.session_slots,
         prewarm_enabled: inferenceDraft.prewarm_enabled === true,
         mode_b_builder_profile: normalizeModeBBuilderProfile(
           inferenceDraft.mode_b_builder_profile
@@ -504,7 +496,7 @@ export function PoolPane({
         <SummaryButton
           icon={Armchair}
           title='会话占位容量'
-          value={`${seatCap} 个 / 实例`}
+          value='按套餐或单账号配置'
           desc='按活跃会话占用，请求结束后即释放'
           pending={pendingCards ? !!pendingCards.seats : pending}
           disabled={saving}
@@ -614,39 +606,6 @@ export function PoolPane({
         ) : null}
         {dialog === 'seats' ? (
           <>
-            <div className='space-y-2'>
-              <Label>每台实例会话占位上限</Label>
-              <ChipGroup
-                label='每台实例会话占位上限'
-                value={Math.min(
-                  SEAT_CAP_MAX,
-                  Math.max(
-                    1,
-                    numOf(inferenceDraft, 'session_slots', SEAT_CAP_MAX)
-                  )
-                )}
-                options={withCurrent(
-                  SEAT_CAP_STEPS.map((value): [number, string] => [
-                    value,
-                    String(value),
-                  ]),
-                  physicalSlots
-                )}
-                onChange={(value) =>
-                  updateDraft('inference', { session_slots: value })
-                }
-              />
-              <SeatCells
-                used={0}
-                max={Math.min(
-                  SEAT_CAP_MAX,
-                  Math.max(
-                    1,
-                    numOf(inferenceDraft, 'session_slots', SEAT_CAP_MAX)
-                  )
-                )}
-              />
-            </div>
             <div className='flex items-center justify-between gap-4 rounded-md border px-3 py-2.5'>
               <Label htmlFor='pool-max-primary-sessions'>主会话上限</Label>
               <FamilyLimitSelect
@@ -665,7 +624,9 @@ export function PoolPane({
               />
             </div>
             <div className='flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2.5'>
-              <Label htmlFor='pool-max-subagents'>每会话子代理上限</Label>
+              <Label htmlFor='pool-max-subagents'>
+                OpenAI / Gemini 每会话子代理上限
+              </Label>
               <FamilyLimitSelect
                 id='pool-max-subagents'
                 label='每会话子代理上限'

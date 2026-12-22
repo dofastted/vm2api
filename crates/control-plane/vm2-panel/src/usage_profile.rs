@@ -3,15 +3,16 @@
 //! the shipped quota and risk defaults back. Only the fields named here change.
 
 use serde_json::{Map, Value, json};
+use vm2_core::routing::capacity::STANDARD;
 
 /// `USAGE_PROFILES`.
 pub const USAGE_PROFILES: [&str; 2] = ["personal", "relay"];
 
 /// quota-tiers.mjs `DEFAULT_TIER_POLICIES` (the four fields the profile copies), in key order.
-const DEFAULT_TIERS: [(&str, f64, f64, f64, f64); 3] = [
-    ("default", 2.0, 0.0, 0.85, 0.8),
-    ("pro", 2.0, 0.0, 0.85, 0.8),
-    ("max", 4.0, 0.0, 0.95, 0.95),
+const DEFAULT_TIERS: [(&str, &str, f64, f64, f64); 3] = [
+    ("default", "anthropic_pro", 0.0, 0.85, 0.8),
+    ("pro", "anthropic_pro", 0.0, 0.85, 0.8),
+    ("max", "anthropic_max", 0.0, 0.95, 0.95),
 ];
 
 /// `normalizeUsageProfile(value)`.
@@ -30,11 +31,11 @@ fn n(x: f64) -> Value {
 /// `tierPatch(source)`.
 fn tier_patch(personal: bool) -> Value {
     let mut out = Map::new();
-    for (key, conc, rpm, l5, l7) in DEFAULT_TIERS {
+    for (key, plan, rpm, l5, l7) in DEFAULT_TIERS {
         let row = if personal {
             json!({ "max_concurrency": 256, "max_rpm": 0, "limit_5h": 1, "limit_7d": 1 })
         } else {
-            json!({ "max_concurrency": n(conc), "max_rpm": n(rpm), "limit_5h": n(l5), "limit_7d": n(l7) })
+            json!({ "max_concurrency": STANDARD[plan]["max_concurrency"], "max_rpm": n(rpm), "limit_5h": n(l5), "limit_7d": n(l7) })
         };
         out.insert(key.into(), row);
     }
@@ -52,14 +53,14 @@ pub fn routing_patch_for_profile(mode: &str) -> Option<Value> {
     let codex = json!({
         "limit_5h": 1,
         "limit_7d": 1,
-        "max_concurrency": if personal { 256 } else { 2 },
+        "max_concurrency": if personal { json!(256) } else { STANDARD["openai_plus"]["max_concurrency"].clone() },
         "max_rpm": 0,
         "max_sessions": 0,
     });
     let concurrency = if personal {
         json!({ "default_max_per_account": 256, "fable_max_per_account": 256, "default_max_rpm": 0 })
     } else {
-        json!({ "default_max_per_account": 2, "fable_max_per_account": 4, "default_max_rpm": 0 })
+        json!({ "default_max_per_account": STANDARD["anthropic_pro"]["max_concurrency"], "fable_max_per_account": STANDARD["anthropic_max"]["max_concurrency"], "default_max_rpm": 0 })
     };
     Some(json!({
         "quota": { "block_on_5h": !personal, "block_on_7d": !personal },

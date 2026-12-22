@@ -94,6 +94,7 @@ RUNTIME_FILES = (
     "bin/kin-egress",
     "scripts/gemini_host_apparmor.py",
     "scripts/gemini_agy_patch.py",
+    "config/capacity-defaults.json",
 )
 VERIFIER_FILES = RUNTIME_FILES[5:7]
 MEMBERS = ("manifest.json", "manifest.sig", "agy", "craggemini", "libagy_bridge.so")

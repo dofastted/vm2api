@@ -425,11 +425,16 @@ pub fn normalize_slot_capacity_config(
         _ => None,
     };
     let plan = |k: &str, d: f64| int_in(get(plans_src, k), 1.0, KERNEL_NATIVE_SLOT_COUNT, d);
+    let standard = |key: &str| {
+        vm2_core::routing::capacity::STANDARD[key]["session_slots"]
+            .as_f64()
+            .expect("standard sessions")
+    };
     let plans = [
-        plan("pro", 5.0),
-        plan("max_5x", 12.0),
-        plan("max_20x", 20.0),
-        plan("default", 5.0),
+        plan("pro", standard("anthropic_pro")),
+        plan("max_5x", standard("anthropic_max")),
+        plan("max_20x", standard("anthropic_ultra")),
+        plan("default", standard("anthropic_pro")),
     ];
     let enabled = match get(src, "enabled") {
         Some(JsValue::Bool(b)) => *b,
@@ -475,21 +480,16 @@ pub fn slot_capacity_config(
 
 /// `planSlots(vm, routing)`.
 pub fn plan_slots(vm: &JsValue, routing: &JsValue, env: &SlotEnv) -> f64 {
-    let cfg = slot_capacity_config(routing, None, &CragOpts::none(), env);
-    let plan = cfg.plan(slot_plan_of(vm));
-    let policy_override = get(vm.get("policy"), "sessionSlotsOverride");
-    let ov = match policy_override {
-        None | Some(JsValue::Null) => vm.get("session_slots_override"),
-        some => some,
-    };
-    let is_override = ov == Some(&JsValue::Bool(true));
-    let empty = JsValue::object();
-    let configured = resolve_session_slots(if is_override { vm } else { &empty }, routing);
-    if is_override {
-        configured
-    } else {
-        plan.min(configured)
+    // Older installations may have an explicit per-plan physical allocation.
+    let plan = slot_plan_of(vm);
+    if routing.get("capacity_defaults").is_none()
+        && get(get(routing.get("slot_capacity"), "plans"), plan).is_some()
+        && get(vm.get("policy"), "sessionSlotsOverride") != Some(&JsValue::Bool(true))
+        && vm.get("session_slots_override") != Some(&JsValue::Bool(true))
+    {
+        return slot_capacity_config(routing, None, &CragOpts::none(), env).plan(plan);
     }
+    resolve_session_slots(vm, routing)
 }
 
 /// `resourcesForSlots(slots, routing, options)` → (memory step, pids).

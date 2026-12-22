@@ -1,0 +1,13 @@
+{
+  "anthropic_pro": {"max_concurrency": 2, "session_slots": 2, "max_subagents_per_session": 2},
+  "anthropic_max": {"max_concurrency": 6, "session_slots": 6, "max_subagents_per_session": 6},
+  "anthropic_ultra": {"max_concurrency": 12, "session_slots": 12, "max_subagents_per_session": 12},
+  "openai_plus": {"max_concurrency": 3},
+  "openai_pro_lite": {"max_concurrency": 15},
+  "openai_pro": {"max_concurrency": 30},
+  "openai_pro_ultra": {"max_concurrency": 60},
+  "gemini_starter": {"max_concurrency": 2, "max_sessions": 2},
+  "gemini_pro": {"max_concurrency": 3, "max_sessions": 3},
+  "gemini_ultra_100": {"max_concurrency": 10, "max_sessions": 10},
+  "gemini_ultra_200": {"max_concurrency": 20, "max_sessions": 20}
+}

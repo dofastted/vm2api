@@ -30,6 +30,7 @@ import {
   GEMINI_INVENTORY_KEY,
   geminiInventoryOptions,
 } from '@/features/import/gemini-operations'
+import capacityDefaults from '../../../../config/capacity-defaults.json'
 import { GoogleAiPlanConfigSection } from './google-ai-plan-section'
 import { typingInt } from './int-input'
 import {
@@ -159,8 +160,8 @@ export const GEMINI_DEFAULTS = {
     strategy: null as Strategy | null,
     accounts_per_daemon: 50,
     daemon_fault_isolation: true,
-    max_concurrency_per_account: 10,
-    max_sessions_per_account: 10,
+    max_concurrency_per_account:
+      capacityDefaults.gemini_starter.max_concurrency,
     min_warm_slots: 1,
     session_idle_ttl_secs: 1800,
     max_queue: 32,
@@ -569,11 +570,6 @@ export function GeminiConfigPane({
     'max_concurrency_per_account',
     GEMINI_DEFAULTS.pool.max_concurrency_per_account
   )
-  const maxSessions = numOf(
-    pool,
-    'max_sessions_per_account',
-    GEMINI_DEFAULTS.pool.max_sessions_per_account
-  )
   const minWarm = Math.min(
     maxConc,
     numOf(pool, 'min_warm_slots', GEMINI_DEFAULTS.pool.min_warm_slots)
@@ -972,7 +968,7 @@ export function GeminiConfigPane({
       <PaneSection
         icon={Layers}
         title='单 CRAGGemini 多账号接管与并发'
-        desc='每个 CRAGGemini 分片进程通过独立代理出口与隔离目录管理多个 Google 账号生命周期；按分片上限自动隔离故障域。'
+        desc='每个 CRAGGemini 分片进程管理多个 Google 账号。单账号默认会话上限和并发请在「套餐默认值」中设置。'
       >
         <div className='space-y-4'>
           <div className='space-y-2'>
@@ -1021,32 +1017,6 @@ export function GeminiConfigPane({
           </SettingRow>
 
           <div className='grid gap-4 border-t pt-4 sm:grid-cols-3'>
-            <StepperSetting
-              id='gemini-max-concurrency'
-              label='单账号默认同时请求数上限'
-              desc='适用于 OAuth / Antigravity 和 Google API Key，默认 10。环境单独设置的上限优先。OAuth 不同会话可并发，同一会话串行。'
-              value={maxConc}
-              min={1}
-              max={64}
-              unit='并发'
-              fallback={GEMINI_DEFAULTS.pool.max_concurrency_per_account}
-              onChange={(max_concurrency_per_account) =>
-                updatePool({ max_concurrency_per_account })
-              }
-            />
-            <StepperSetting
-              id='gemini-max-sessions'
-              label='单账号默认会话上限'
-              desc='单账号可同时保持粘性绑定的活跃会话上限（默认 10，最高 256，与并发槽位解耦以容纳长会话与工具挂起）。'
-              value={maxSessions}
-              min={1}
-              max={256}
-              unit='会话'
-              fallback={GEMINI_DEFAULTS.pool.max_sessions_per_account}
-              onChange={(max_sessions_per_account) =>
-                updatePool({ max_sessions_per_account })
-              }
-            />
             <StepperSetting
               id='gemini-min-warm-slots'
               label='每账号最小常驻热槽'

@@ -119,8 +119,11 @@ MAX_ENVIRONMENTS = 256
 MAX_CONCURRENCY = 64
 MAX_LIVE_ACP_SESSIONS = 256
 MAX_QUEUE = 64
-DEFAULT_ENV_CONCURRENCY = 10
-DEFAULT_MAX_SESSIONS = 10
+CAPACITY_DEFAULTS = json.loads(
+    (Path(__file__).resolve().parents[1] / "config/capacity-defaults.json").read_bytes()
+)
+DEFAULT_ENV_CONCURRENCY = CAPACITY_DEFAULTS["gemini_starter"]["max_concurrency"]
+DEFAULT_MAX_SESSIONS = CAPACITY_DEFAULTS["gemini_starter"]["max_sessions"]
 ELIGIBILITY_PROBE_INTERVAL = 180.0
 MAX_ACCOUNTS_PER_DAEMON = 256
 DEFAULT_ACCOUNTS_PER_DAEMON = 50
@@ -611,6 +614,8 @@ def normalize_runtime_policy(raw=None, base=None):
         )
     if not isinstance(raw, dict):
         return merged
+    if "capacity_defaults" in raw:
+        merged["capacity_defaults"] = raw["capacity_defaults"]
     pool = raw.get("pool") if isinstance(raw.get("pool"), dict) else raw
     sticky = raw.get("sticky") if isinstance(raw.get("sticky"), dict) else raw
     shm = raw.get("shm") if isinstance(raw.get("shm"), dict) else raw
@@ -3123,13 +3128,35 @@ def now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def env_concurrency(env, default=DEFAULT_ENV_CONCURRENCY):
-    value = env.get("max_concurrency") if isinstance(env, dict) else None
-    if type(value) is int and 1 <= value <= MAX_CONCURRENCY:
+def capacity_tier(env):
+    account = env.get("account") or {}
+    plan_id = str(account.get("plan_id") or env.get("plan_id") or "").strip().lower().replace("_", "-")
+    plan = str(account.get("plan") or env.get("plan") or "").lower()
+    if plan_id in ("g1-ultra-tier", "ultra-200"):
+        return "gemini_ultra_200"
+    if plan_id in ("g1-ultra-lite-tier", "ultra-100"):
+        return "gemini_ultra_100"
+    if plan_id in ("g1-pro-tier", "pro"):
+        return "gemini_pro"
+    if "ultra" in plan:
+        return "gemini_ultra_200" if "200" in plan or "20x" in plan else "gemini_ultra_100"
+    if "pro" in re.split(r"[-_ ]", plan):
+        return "gemini_pro"
+    return "gemini_starter"
+
+
+def env_capacity(env, policy, field):
+    # Older host records materialized concurrency without recording its origin.
+    # Keep these values until the operator explicitly opts back into inheritance.
+    marker = "concurrency_override" if field == "max_concurrency" else "max_sessions_override"
+    value = env.get(field)
+    if env.get(marker, value is not None) and type(value) is int and value > 0:
         return value
-    if type(default) is int and 1 <= default <= MAX_CONCURRENCY:
-        return default
-    return DEFAULT_ENV_CONCURRENCY
+    return policy.get("capacity_defaults", CAPACITY_DEFAULTS)[capacity_tier(env)][field]
+
+
+def env_concurrency(env, policy=None):
+    return env_capacity(env, policy or {}, "max_concurrency")
 
 
 def env_hostname(env):
@@ -5682,7 +5709,7 @@ class NativeAgy(Agy):
     def __init__(self, host, environment, proxy_url, auth, model, prompt, *, egress_options=None):
         self.credentials, _ = auth
         self.model, self.prompt = model, prompt
-        self.max_concurrency = env_concurrency(environment)
+        self.max_concurrency = env_concurrency(environment, host.runtime_policy)
         # Unify ALL resident NativeSessions (max_concurrency >= 1) onto managed CRAGGemini pool mode:
         # eliminates openvt VT exhaustion, decouples craggemini from single agy crashes, and enables
         # resident min_warm_slots + live /model switching.
@@ -6567,7 +6594,7 @@ class CragDaemonShard:
     def _account_binding_payload(self, env, proxy_url, model, *, capabilities=None):
         env_id = env["id"]
         pol = getattr(self, "policy", None) or DEFAULT_RUNTIME_POLICY
-        conc = max(env_concurrency(env), 1)
+        conc = max(env_concurrency(env, self.policy), 1)
         min_warm = min(conc, pol["min_warm_slots"])
         caps = (
             normalize_capabilities_set(capabilities)
@@ -6665,7 +6692,7 @@ class CragDaemonShard:
                 "proxy_hash": hashlib.sha256(proxy_url.encode()).digest(),
                 "egress_key": egress_key,
                 "egress_options": egress_opts,
-                "max_concurrency": env_concurrency(env),
+                "max_concurrency": env_concurrency(env, self.policy),
                 "model": effective_model,
                 "identity_sig": env_identity_signature(env),
             }
@@ -7028,7 +7055,7 @@ class CragDaemonShard:
             proxy_hash = hashlib.sha256(proxy_url.encode()).digest()
             egress_opts = normalize_egress_options(egress_options)
             egress_key = egress_fingerprint(proxy_url, egress_opts)
-            desired_conc = env_concurrency(env)
+            desired_conc = env_concurrency(env, self.policy)
             effective_model = model or self.host._initial_session_model(env)
             self._stage_account_files(env, auth)
             existing = self.members.get(env_id)
@@ -8191,6 +8218,64 @@ class Host:
                 shard.remove_account(identifier)
             except OSError:
                 pass
+
+    def _scale_capacity(self, identifier, desired):
+        shard = self.daemon_shards.get(self._account_shard_map.get(identifier))
+        if shard is not None and shard.is_alive() and identifier in shard.members:
+            worker = shard
+        else:
+            worker = self.native_sessions.get(identifier)
+            if worker is None or not worker.is_alive():
+                return True
+        status, _ = native_module().worker_json_request(
+            worker.socket_path, worker.native_token, "POST",
+            f"/internal/v1/accounts/{identifier}/scale",
+            {
+                "runnable_slots": desired,
+                "max_concurrency": desired,
+                "min_warm_slots": min(desired, self.runtime_policy["min_warm_slots"]),
+                "idle_ttl_secs": self.runtime_policy["session_idle_ttl_secs"],
+            },
+            timeout=5.0,
+        )
+        if status != 200:
+            return False
+        if worker is shard:
+            shard.members[identifier]["max_concurrency"] = desired
+        else:
+            worker.max_concurrency = desired
+        return True
+
+    def _apply_capacity(self, table, apply):
+        if not isinstance(table, dict):
+            raise Failure(400, "gemini_invalid_concurrency")
+        for key in CAPACITY_DEFAULTS:
+            if not key.startswith("gemini_"):
+                continue
+            row = table.get(key)
+            if not isinstance(row, dict) or any(
+                type(row.get(k)) is not int or not 1 <= row[k] <= limit
+                for k, limit in (("max_concurrency", MAX_CONCURRENCY), ("max_sessions", 256))
+            ):
+                raise Failure(400, "gemini_invalid_concurrency")
+        policy = {**self.runtime_policy, "capacity_defaults": table}
+        private_json(self.policy_file, policy)
+        self.runtime_policy = policy
+        updated = skipped = failed = 0
+        for identifier, env in self.environments.items():
+            if env.get("concurrency_override", env.get("max_concurrency") is not None) or env.get(
+                "max_sessions_override", env.get("max_sessions") is not None
+            ):
+                skipped += 1
+                continue
+            try:
+                if apply and not self._scale_capacity(identifier, env_concurrency(env, policy)):
+                    failed += 1
+                else:
+                    updated += 1
+            except (OSError, Failure):
+                failed += 1
+        return {"capacity_updated": updated, "capacity_skipped": skipped, "capacity_failed": failed}
 
     def apply_runtime_policy(self, raw_policy):
         if raw_policy is not None and not isinstance(raw_policy, dict):
@@ -9612,7 +9697,7 @@ class Host:
         existing = self.native_sessions.get(identifier)
         if (
             existing is not None
-            and getattr(existing, "max_concurrency", 1) == env_concurrency(env)
+            and getattr(existing, "max_concurrency", 1) == env_concurrency(env, self.runtime_policy)
             and secrets.compare_digest(_session_egress_key(existing), egress_key)
             and existing.is_alive()
             and not existing.is_severely_unhealthy()
@@ -9743,7 +9828,7 @@ class Host:
                         return
                     proxy_id, proxy_url, egress_key, egress_opts = cached
                     existing = self.native_sessions.get(identifier)
-                    desired_concurrency = env_concurrency(env)
+                    desired_concurrency = env_concurrency(env, self.runtime_policy)
                     if (
                         existing is not None
                         and getattr(existing, "max_concurrency", 1) == desired_concurrency
@@ -9783,7 +9868,7 @@ class Host:
                             and current_env["proxy_id"] == proxy_id
                             and current_cached is not None
                             and secrets.compare_digest(current_cached[2], egress_key)
-                            and env_concurrency(current_env) == desired_concurrency
+                            and env_concurrency(current_env, self.runtime_policy) == desired_concurrency
                             and (already is None or not already.is_alive())
                         ):
                             if already is not None:
@@ -10460,7 +10545,7 @@ class Host:
         existing = self.native_sessions.get(identifier)
         if existing is not None:
             same_binding = (
-                getattr(existing, "max_concurrency", 1) == env_concurrency(env)
+                getattr(existing, "max_concurrency", 1) == env_concurrency(env, self.runtime_policy)
                 and secrets.compare_digest(_session_egress_key(existing), egress_key)
             )
             if not same_binding and not self.active_infers.get(identifier):
@@ -10701,7 +10786,7 @@ class Host:
         run_active = bool(run_entry and run_entry["process"] is not None)
         active_slots = len(self.active_infers.get(identifier, {}))
         infer_busy = (
-            active_slots >= env_concurrency(env)
+            active_slots >= env_concurrency(env, self.runtime_policy)
             if allow_concurrent_infer
             else active_slots > 0
         )
@@ -11294,7 +11379,7 @@ class Host:
         identifier = env["id"]
         opts = normalize_egress_options(egress_options)
         egress_key = egress_fingerprint(proxy_url, opts)
-        desired_concurrency = env_concurrency(env)
+        desired_concurrency = env_concurrency(env, self.runtime_policy)
         existing = self.native_sessions.get(identifier)
         if (
             existing is not None
@@ -13481,10 +13566,10 @@ class Host:
             "auth_method": method,
             **({"oauth_imported": True} if env.get("oauth_imported") else {}),
             "runtime_ready": runtime_ready,
-            "max_concurrency": env_concurrency(env),
-            "max_sessions": int(
-                self.runtime_policy.get("max_sessions_per_account", DEFAULT_MAX_SESSIONS)
-            ),
+            "max_concurrency": env_concurrency(env, self.runtime_policy),
+            "concurrency_override": env.get("concurrency_override", env.get("max_concurrency") is not None),
+            "max_sessions": env_capacity(env, self.runtime_policy, "max_sessions"),
+            "max_sessions_override": env.get("max_sessions_override", env.get("max_sessions") is not None),
             "active_slots": len(self.active_infers.get(env["id"], {})),
             "capabilities": list(FULL_CAPABILITIES if method == "api_key" else NATIVE_CAPABILITIES),
             "kernel_version": self.payload_version,
@@ -15406,6 +15491,8 @@ class Host:
         if operation == "daemon-status":
             return self.daemon_status()
         if operation == "apply-policy":
+            if "apply_capacity" in body:
+                return self._apply_capacity(body["policy"]["capacity_defaults"], body["apply_capacity"] is True)
             return self.apply_runtime_policy(body.get("policy", body))
         if operation == "daemon-action":
             return self.daemon_action(body)
@@ -15486,16 +15573,11 @@ class Host:
             ):
                 raise Failure(400)
             raw_concurrency = body.get("max_concurrency")
-            if raw_concurrency is None:
-                max_concurrency = int(
-                    self.runtime_policy.get(
-                        "max_concurrency_per_account", DEFAULT_ENV_CONCURRENCY
-                    )
-                )
-            elif type(raw_concurrency) is int and 1 <= raw_concurrency <= MAX_CONCURRENCY:
-                max_concurrency = raw_concurrency
-            else:
+            if raw_concurrency is not None and (type(raw_concurrency) is not int or not 1 <= raw_concurrency <= MAX_CONCURRENCY):
                 raise Failure(400, "gemini_invalid_concurrency")
+            raw_sessions = body.get("max_sessions")
+            if raw_sessions is not None and (type(raw_sessions) is not int or not 1 <= raw_sessions <= 256):
+                raise Failure(400, "gemini_invalid_sessions")
             imported = body.get("oauth_account")
             credential = None
             refresh_credential = None
@@ -15723,7 +15805,10 @@ class Host:
                 "name": name.strip(),
                 "proxy_id": proxy_id,
                 "slot": slot,
-                "max_concurrency": max_concurrency,
+                "max_concurrency": raw_concurrency,
+                "concurrency_override": raw_concurrency is not None,
+                "max_sessions": raw_sessions,
+                "max_sessions_override": raw_sessions is not None,
                 "auth_method": method,
                 "auth_state": (
                     "authorized"
@@ -15834,8 +15919,19 @@ class Host:
         if operation == "fingerprint-reset":
             return self.reset_fingerprint(env, body)
         if operation == "concurrency-set":
-            raw_concurrency = body.get("max_concurrency")
-            if type(raw_concurrency) is not int or not 1 <= raw_concurrency <= MAX_CONCURRENCY:
+            changes = {}
+            for field, marker, limit in (
+                ("max_concurrency", "concurrency_override", MAX_CONCURRENCY),
+                ("max_sessions", "max_sessions_override", 256),
+            ):
+                if field not in body:
+                    continue
+                value = body[field]
+                if value is not None and (type(value) is not int or not 1 <= value <= limit):
+                    raise Failure(400, "gemini_invalid_concurrency")
+                changes[field] = value
+                changes[marker] = value is not None
+            if not changes:
                 raise Failure(400, "gemini_invalid_concurrency")
             run_entry = self.runs.get(identifier)
             run_active = bool(run_entry and run_entry["process"] is not None)
@@ -15844,58 +15940,17 @@ class Host:
                 or identifier in self.terminals
             ):
                 raise Failure(409, "gemini_operation_busy")
-            if env_concurrency(env) != raw_concurrency:
-                has_active_infer = bool(self.active_infers.get(identifier))
-                scaled_live = False
-                shard_id = self._account_shard_map.get(identifier)
-                shard = self.daemon_shards.get(shard_id) if shard_id else None
-                if shard is not None and shard.is_alive() and identifier in shard.members:
-                    st, _ = native_module().worker_json_request(
-                        shard.socket_path,
-                        shard.native_token,
-                        "POST",
-                        f"/internal/v1/accounts/{identifier}/scale",
-                        {
-                            "runnable_slots": raw_concurrency,
-                            "max_concurrency": raw_concurrency,
-                            "min_warm_slots": min(
-                                raw_concurrency, self.runtime_policy["min_warm_slots"]
-                            ),
-                            "idle_ttl_secs": self.runtime_policy["session_idle_ttl_secs"],
-                        },
-                        timeout=5.0,
-                    )
-                    if st == 200:
-                        shard.members[identifier]["max_concurrency"] = raw_concurrency
-                        scaled_live = True
-                session = self.native_sessions.get(identifier)
-                if not scaled_live and session is not None and session.is_alive():
-                    st, _ = native_module().worker_json_request(
-                        session.socket_path,
-                        session.native_token,
-                        "POST",
-                        f"/internal/v1/accounts/{identifier}/scale",
-                        {
-                            "runnable_slots": raw_concurrency,
-                            "max_concurrency": raw_concurrency,
-                            "min_warm_slots": min(
-                                raw_concurrency, self.runtime_policy["min_warm_slots"]
-                            ),
-                            "idle_ttl_secs": self.runtime_policy["session_idle_ttl_secs"],
-                        },
-                        timeout=5.0,
-                    )
-                    if st == 200:
-                        session.max_concurrency = raw_concurrency
-                        scaled_live = True
-                if not scaled_live and not has_active_infer:
-                    self.stop_native_session(identifier)
-                self.save_environment(
-                    env,
-                    {**env, "max_concurrency": raw_concurrency, "updated_at": now()},
-                )
-                if not scaled_live and not has_active_infer:
-                    self._schedule_warm_locked(identifier, force=True)
+            updated = {**env, **changes, "updated_at": now()}
+            previous = env_concurrency(env, self.runtime_policy)
+            desired = env_concurrency(updated, self.runtime_policy)
+            if previous != desired and not self._scale_capacity(identifier, desired):
+                raise Failure(409, "gemini_operation_busy")
+            try:
+                self.save_environment(env, updated)
+            except OSError:
+                if previous != desired:
+                    self._scale_capacity(identifier, previous)
+                raise
             return self.view(env)
         if operation in ("test-chat-status", "test-chat-cancel"):
             return self.run_request(operation, identifier, body)
@@ -16611,7 +16666,7 @@ class Host:
         identifier = ctx["identifier"]
         egress_opts = normalize_egress_options(ctx.get("egress_options"))
         egress_key = egress_fingerprint(ctx["proxy_url"], egress_opts)
-        desired_concurrency = env_concurrency(ctx["env"])
+        desired_concurrency = env_concurrency(ctx["env"], self.runtime_policy)
         with self._session_lock(identifier):
             with self.lock:
                 self._remember_runtime_proxy(ctx["env"], ctx["proxy_url"], egress_opts)
