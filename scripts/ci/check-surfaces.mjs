@@ -190,7 +190,16 @@ export function collectRegistryIssues(root = REPO_ROOT) {
 
   const actualGroups = new Set(routes.routes.map((r) => r.group))
   const actualTables = new Set(Object.keys(ownership.tables || {}))
-  const actualWebFeatures = new Set(listDirs(path.join(root, 'web', 'src', 'features')))
+  const webFeatureDirs = ['web/src/features']
+  for (const id of listDirs(path.join(root, 'web', 'src', 'extensions'))) {
+    if (fs.existsSync(path.join(root, 'contracts', 'extensions', `${id}.surfaces.json`))) {
+      webFeatureDirs.push(`web/src/extensions/${id}`)
+    }
+  }
+  const actualWebFeatures = new Map()
+  for (const dir of webFeatureDirs) {
+    for (const feature of listDirs(path.join(root, dir))) actualWebFeatures.set(feature, `${dir}/${feature}`)
+  }
   const actualRustCrates = discoverRustCrates(root, errors)
 
   const registerRule = (rule, ownerLabel, requireExists = true) => {
@@ -283,9 +292,9 @@ export function collectRegistryIssues(root = REPO_ROOT) {
   }
 
   // 2. Web features completeness
-  for (const wf of [...actualWebFeatures].sort()) {
+  for (const [wf, dir] of actualWebFeatures) {
     if (!declaredWebFeatures.has(wf)) {
-      errors.push(`web feature "web/src/features/${wf}" is not assigned to any surface`)
+      errors.push(`web feature "${dir}" is not assigned to any surface`)
     }
   }
 
