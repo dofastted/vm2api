@@ -1,6 +1,17 @@
 import type { ClusterApiNode } from '@/types/panel-cluster'
 import { describe, expect, it } from 'vitest'
-import { left, nodeHost, splitCommand, tooBig, usageOf } from './model'
+import {
+  DEFAULT_SIZE,
+  left,
+  machineTone,
+  nodeHost,
+  sizeOf,
+  sizeProblem,
+  splitCommand,
+  sshCommand,
+  usageOf,
+} from './model'
+import type { Machine } from './queries'
 
 describe('用量如实显示', () => {
   const data = { ok: { cpu: 0.5, memory: 100 }, bad: null }
@@ -50,6 +61,48 @@ it('启动命令按引号拆开，大小按宿主机总量挡住', () => {
     '',
   ])
   const host = { cpu: { total: 2, used: 0 }, memory: null } as never
-  expect(tooBig({ cpus: 4, memory_mb: 512 }, host)).toContain('只有 2 核')
-  expect(tooBig({ cpus: 2, memory_mb: 512 }, host)).toBeNull()
+  expect(sizeProblem({ cpus: 4, memory_mb: 512 }, host)).toContain('只有 2 核')
+  expect(sizeProblem({ cpus: 2, memory_mb: 512 }, host)).toBeNull()
+})
+
+it('SSH 有响应之前不给登录命令，也不说可以登录', () => {
+  const now = Date.parse('2026-01-01T00:10:00Z')
+  const vm = {
+    kind: 'kvm',
+    os: 'debian-12',
+    state: 'running',
+    ssh_port: 12200,
+    started_at: '2026-01-01T00:09:00Z',
+  } as Machine
+  const usage = (ssh: boolean | null) => ({ cpu: 0, memory: 1, ssh })
+  const seen = (ssh: boolean | null, m = vm) => [
+    machineTone(m, usage(ssh), now).text,
+    sshCommand(m, usage(ssh), '192.0.2.1'),
+  ]
+  expect(seen(true)).toEqual(['可登录', 'ssh -p 12200 debian@192.0.2.1'])
+  expect(seen(false)).toEqual(['启动中', null])
+  expect(seen(null)).toEqual(['运行中', null])
+  const old = { ...vm, started_at: '2026-01-01T00:00:00Z' }
+  expect(seen(false, old)).toEqual(['SSH 没响应', null])
+  expect(seen(true, { ...vm, state: 'exited', exit_code: 0 })).toEqual([
+    '已关机',
+    null,
+  ])
+})
+
+it('KVM 的大小要连 QEMU 自己的内存一起放得下', () => {
+  const GiB = 1024 ** 3
+  const host = {
+    cpu: { total: 4, used: 0 },
+    memory: { total: 2 * GiB, used: 0 },
+    disk: { total: 50 * GiB, used: 0 },
+  } as never
+  const vm = { cpus: 1, memory_mb: 1024, disk_gb: 20 }
+  expect(sizeProblem(vm, host)).toBeNull()
+  expect(sizeProblem({ ...vm, memory_mb: 2048 }, host)).toContain('内存')
+  expect(sizeProblem({ cpus: 1, memory_mb: 2048 }, host)).toBeNull()
+  expect(sizeProblem({ ...vm, cpus: 1.5 }, host)).toContain('整数')
+  expect(sizeProblem({ ...vm, disk_gb: 60 }, host)).toContain('磁盘')
+  expect(sizeOf(DEFAULT_SIZE, 'docker')).not.toHaveProperty('disk_gb')
+  expect(sizeOf({ ...DEFAULT_SIZE, diskGb: '' }, 'kvm')).toBeNull()
 })

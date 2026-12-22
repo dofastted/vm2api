@@ -6415,6 +6415,17 @@
    "owner_target": "rust"
   },
   {
+   "method": "GET",
+   "path": "/api/panel/machines/:host/kvm",
+   "aliases": [],
+   "group": "vm_cluster",
+   "node_impl": "rust-only (crates/control-plane/vm2-panel/src/handlers/machines.rs)",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
    "method": "DELETE",
    "path": "/api/panel/machines/:host/jobs/:job",
    "aliases": [],

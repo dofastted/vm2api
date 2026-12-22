@@ -1,0 +1,170 @@
+#!/bin/bash
+# prepare  download and verify the system image, then make this machine's disk and cloud-init seed
+# grow     enlarge the disk of a stopped machine
+# run      boot the machine (the container's main process)
+# status   whether SSH answers, and the guest's own memory figures
+set -uo pipefail
+
+step() { printf '@step %s\n' "$1"; }
+fail() { printf '@fail %s\n' "$1"; exit 1; }
+
+prepare() {
+  local name=${IMAGE_URL##*/} sums want base part got pid total have err
+  local headers=/tmp/headers errors=/tmp/errors
+
+  # One download per host at a time, also across panel restarts.
+  exec 9>"/images/$OS.lock"
+  flock -n 9 || { step "等另一台机器把系统镜像准备好"; flock 9; }
+
+  step "读取官方校验文件"
+  sums=$(curl -fsSL --retry 3 --connect-timeout 20 --max-time 90 "$SUMS_URL" 2>"$errors") \
+    || fail "下载不到官方校验文件：$(tail -n1 "$errors")"
+  want=$(awk -v f="$name" '$2 == f || $2 == "*" f { print $1; exit }' <<<"$sums")
+  [[ $want =~ ^[0-9a-f]{64,128}$ ]] || fail "官方校验文件里没有 $name"
+  base=/images/$OS-$want.qcow2 part=/images/$OS.part
+
+  if [[ -f $base ]]; then
+    step "核对已下载的系统镜像"
+    got=$("$SUMS_TOOL" "$base" | cut -d' ' -f1)
+    [[ $got == "$want" ]] || rm -f "$base"
+  fi
+  if [[ ! -f $base ]]; then
+    rm -f "$part" "$headers"
+    step "下载系统镜像"
+    curl -fsSL --retry 3 -C - --connect-timeout 20 --speed-limit 1024 --speed-time 60 \
+      -D "$headers" -o "$part" "$IMAGE_URL" 2>"$errors" &
+    pid=$!
+    while kill -0 "$pid" 2>/dev/null; do
+      sleep 1
+      total=$(tr -d '\r' <"$headers" 2>/dev/null | awk 'tolower($1) == "content-length:" { n = $2 } END { print n + 0 }')
+      have=$(stat -c %s "$part" 2>/dev/null || echo 0)
+      ((total > 1048576 && have <= total)) \
+        && step "下载系统镜像 $((have * 100 / total))%（共 $((total / 1048576)) MB）"
+    done
+    if ! wait "$pid"; then
+      err=$(tail -n1 "$errors")
+      rm -f "$part"
+      fail "系统镜像下载中断，已删掉没下完的文件：$err"
+    fi
+    step "核对下载的系统镜像"
+    got=$("$SUMS_TOOL" "$part" | cut -d' ' -f1)
+    if [[ $got != "$want" ]]; then
+      rm -f "$part"
+      fail "下载的系统镜像和官方校验值不一致，已删除，没有用它建机"
+    fi
+    mv "$part" "$base" || fail "保存系统镜像失败"
+    # Machines own full copies of their disk: an older release is no longer needed by anyone.
+    find /images -maxdepth 1 -name "$OS-*.qcow2" ! -path "$base" -delete
+  fi
+
+  step "准备虚拟机磁盘"
+  err=$({ cp --reflink=auto "$base" /vm/disk.part \
+    && qemu-img resize -q -f qcow2 /vm/disk.part "${DISK_GB}G" \
+    && mv /vm/disk.part /vm/disk.qcow2 \
+    && printf '%s' "$DISK_GB" >/vm/disk-gb; } 2>&1) || fail "准备虚拟机磁盘失败：$err"
+
+  local seed
+  seed=$(mktemp -d)
+  printf '%s' "$USER_DATA" >"$seed/user-data"
+  printf '%s' "$META_DATA" >"$seed/meta-data"
+  err=$(xorriso -as genisoimage -quiet -output /vm/seed.iso -volid cidata -joliet -rock \
+    "$seed/user-data" "$seed/meta-data" 2>&1) || fail "生成初始化配置失败：$err"
+  sync
+}
+
+grow() {
+  local err
+  err=$({ qemu-img resize -q -f qcow2 /vm/disk.qcow2 "${DISK_GB}G" \
+    && printf '%s' "$DISK_GB" >/vm/disk-gb; } 2>&1) || fail "扩大磁盘失败：$err"
+}
+
+# qmp <socket> <command>...: sends the commands, prints QEMU's answers.
+qmp() {
+  local socket=/run/vm/$1.sock
+  shift
+  { printf '%s\n' '{"execute":"qmp_capabilities"}' "$@"; sleep 0.3; } \
+    | timeout 3 socat -t 0.3 - "UNIX-CONNECT:$socket" 2>/dev/null
+}
+
+# The container's own limits are the machine's size: a resize changes them, the next boot reads
+# them. The memory limit is the guest's memory plus OVERHEAD_MB for QEMU itself.
+size() {
+  local quota period limit
+  if [[ -f /sys/fs/cgroup/cpu.max ]]; then
+    read -r quota period </sys/fs/cgroup/cpu.max
+    limit=$(</sys/fs/cgroup/memory.max)
+  else
+    quota=$(</sys/fs/cgroup/cpu/cpu.cfs_quota_us) period=$(</sys/fs/cgroup/cpu/cpu.cfs_period_us)
+    limit=$(</sys/fs/cgroup/memory/memory.limit_in_bytes)
+  fi
+  [[ $quota =~ ^[0-9]+$ && $limit =~ ^[0-9]+$ ]] || fail "读不到这台机器的大小"
+  cpus=$((quota / period)) memory=$((limit / 1048576 - OVERHEAD_MB))
+  ((cpus >= 1 && memory >= 1)) || fail "这台机器的大小不对"
+}
+
+run() {
+  if [[ $(id -u) == 0 ]]; then
+    # Root only opens the device, whatever its mode or group is on this host. QEMU gets the open
+    # descriptor and runs as `vm`; the device node itself is never changed.
+    exec 3<>/dev/kvm || fail "打不开 /dev/kvm"
+    exec setpriv --reuid=vm --regid=vm --clear-groups "$0" run
+  fi
+
+  local cpus memory forwards='' f qemu code=1 i
+  size
+  for f in $FORWARDS; do forwards+=",hostfwd=${f%:*}::${f#*:}-:${f#*:}"; done
+  rm -f /run/vm/*.sock
+  # No fallback accelerator, and no SMBIOS, UUID or MAC options: the machine is what QEMU makes it.
+  qemu-system-x86_64 -nodefaults -no-user-config -machine q35 \
+    -add-fd fd=3,set=1 -accel kvm,device=/dev/fdset/1 -cpu host -smp "$cpus" -m "$memory" \
+    -drive file=/vm/disk.qcow2,format=qcow2,if=virtio,discard=unmap \
+    -drive file=/vm/seed.iso,format=raw,if=virtio,readonly=on \
+    -netdev "user,id=net0$forwards" -device virtio-net-pci,netdev=net0,romfile= \
+    -device virtio-balloon-pci,id=balloon0 -device virtio-rng-pci \
+    -display none -chardev stdio,id=console,signal=off -serial chardev:console \
+    -qmp unix:/run/vm/stop.sock,server=on,wait=off -qmp unix:/run/vm/stats.sock,server=on,wait=off \
+    -sandbox on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny \
+    </dev/null &
+  qemu=$!
+
+  # Ask the guest to shut down, again every few seconds: one that is still booting misses it.
+  # `quit` right before Docker's own deadline still flushes the disk.
+  shut_down() {
+    local end=$((SECONDS + STOP_SECONDS - 10))
+    trap '' TERM INT
+    while ((SECONDS < end)); do
+      qmp stop '{"execute":"system_powerdown"}' >/dev/null
+      for i in 1 2 3 4 5; do
+        kill -0 "$qemu" 2>/dev/null || return
+        sleep 1
+      done
+    done
+    qmp stop '{"execute":"quit"}' >/dev/null
+  }
+  trap shut_down TERM INT
+  while kill -0 "$qemu" 2>/dev/null; do
+    wait "$qemu"
+    code=$?
+  done
+  wait "$qemu" 2>/dev/null && code=0
+  exit "$code"
+}
+
+status() {
+  local banner='' ssh=false
+  if { exec 4<>/dev/tcp/127.0.0.1/22; } 2>/dev/null; then
+    IFS= read -r -t 1 -N 4 banner <&4
+    [[ $banner == SSH- ]] && ssh=true
+  fi
+  printf '{"ssh":%s,"now":%s}\n' "$ssh" "$(date +%s)"
+  exec 8>/run/vm/stats.lock
+  flock -w 2 8 && qmp stats \
+    '{"execute":"qom-set","arguments":{"path":"/machine/peripheral/balloon0","property":"guest-stats-polling-interval","value":5}}' \
+    '{"execute":"qom-get","arguments":{"path":"/machine/peripheral/balloon0","property":"guest-stats"}}'
+  return 0
+}
+
+case ${1:-} in
+  prepare | grow | run | status) "$1" ;;
+  *) fail "不认识的命令：${1:-}" ;;
+esac

@@ -1,9 +1,19 @@
 import { Loader2, Play, Power, X } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
+import { CopyChip } from '@/components/copy-chip'
 import { StatusMark } from '@/components/status-mark'
 import { LeftBar } from './meter'
-import { bytes, cores, machineTone, uptime, type Host } from './model'
+import {
+  bytes,
+  cores,
+  isBroken,
+  machineTone,
+  sourceOf,
+  sshCommand,
+  uptime,
+  type Host,
+} from './model'
 import type { Machine, MachineJob, MachineKind, MachineUsage } from './queries'
 
 export type Row = {
@@ -11,11 +21,13 @@ export type Row = {
   machine: Machine
   job: MachineJob | undefined
   usage: MachineUsage | null | undefined
+  /** 从外面访问这台宿主机的地址。 */
+  address: string
 }
 
 // 多出来的宽度按比例分给每一列，不堆在某一列上。
 const COLS =
-  '@4xl/list:grid-cols-[minmax(0,2.4fr)_minmax(0,1.3fr)_minmax(0,1.5fr)_minmax(0,1.5fr)_minmax(0,1.6fr)_auto]'
+  '@4xl/list:grid-cols-[minmax(0,2.4fr)_minmax(0,1.3fr)_minmax(0,1.5fr)_minmax(0,1.5fr)_minmax(0,2.2fr)_auto]'
 
 export function KindTag({ kind }: { kind: MachineKind }) {
   return (
@@ -26,7 +38,7 @@ export function KindTag({ kind }: { kind: MachineKind }) {
         color: `var(--m-${kind}-fg)`,
       }}
     >
-      Docker
+      {kind === 'kvm' ? 'KVM' : 'Docker'}
     </span>
   )
 }
@@ -39,6 +51,7 @@ export function UsageCell({
   running,
   color,
   format,
+  onHost,
 }: {
   label: string
   limit: number | null
@@ -47,6 +60,8 @@ export function UsageCell({
   running: boolean
   color: string
   format: (n: number, round?: (n: number) => number) => string
+  /** `used` 读不到时改显示占用宿主机多少，不拿它算剩余。 */
+  onHost?: number | null
 }) {
   const known = running && used != null
   let main = limit ? format(limit) : '未设上限'
@@ -55,7 +70,12 @@ export function UsageCell({
       ? `剩 ${format(Math.max(0, limit - used), Math.floor)}`
       : `已用 ${format(used)}`
   } else if (running) {
-    main = used === null ? '读不到' : '…'
+    main =
+      used === undefined
+        ? '…'
+        : onHost != null
+          ? `占用宿主机 ${format(onHost)}`
+          : '读不到'
   }
   const sub = !running
     ? '没在运行'
@@ -84,6 +104,32 @@ export function UsageCell({
         {sub}
       </p>
     </div>
+  )
+}
+
+/** 一台机器的内存。KVM 的剩余只认虚拟机自己报的数。 */
+export function MemoryCell({ row }: { row: Row }) {
+  const { machine: m, usage } = row
+  const kvm = m.kind === 'kvm'
+  const free = usage?.free
+  return (
+    <UsageCell
+      label='内存'
+      limit={m.memory}
+      used={
+        usage === undefined
+          ? undefined
+          : !kvm
+            ? (usage?.memory ?? null)
+            : free != null && m.memory
+              ? m.memory - free
+              : null
+      }
+      onHost={kvm ? usage?.memory : null}
+      running={m.state === 'running'}
+      color='var(--m-mem)'
+      format={bytes}
+    />
   )
 }
 
@@ -132,12 +178,11 @@ function MachineRow({
   onStop: () => void
 }) {
   const { machine: m, job, usage, host } = row
+  const ssh = sshCommand(m, usage, row.address)
   const name = m.name || m.id.slice(0, 12)
   // 反复重启的机器也要能关掉。
   const up = m.state === 'running' || m.state === 'restarting'
   const busy = job?.status === 'running'
-  const used = (key: 'cpu' | 'memory') =>
-    usage === undefined ? undefined : (usage?.[key] ?? null)
   return (
     <li
       className={cn(
@@ -158,9 +203,10 @@ function MachineRow({
         </div>
         <p
           className='mt-0.5 truncate text-xs text-muted-foreground'
-          title={m.image}
+          title={sourceOf(m)}
         >
-          {m.image}
+          {sourceOf(m)}
+          {m.disk_gb ? ` · ${m.disk_gb} GB 磁盘` : ''}
           {showHost ? ` · ${host.name}` : ''}
         </p>
       </div>
@@ -175,7 +221,7 @@ function MachineRow({
             <span className='truncate'>{job.step}</span>
           </p>
         ) : (
-          <StatusMark tone={machineTone(m)} className='text-sm' />
+          <StatusMark tone={machineTone(m, usage)} className='text-sm' />
         )}
         {job?.status === 'failed' ? (
           <p
@@ -194,23 +240,19 @@ function MachineRow({
       <UsageCell
         label='CPU'
         limit={m.cpus}
-        used={used('cpu')}
+        used={usage === undefined ? undefined : (usage?.cpu ?? null)}
         running={m.state === 'running'}
         color='var(--m-cpu)'
         format={cores}
       />
-      <UsageCell
-        label='内存'
-        limit={m.memory}
-        used={used('memory')}
-        running={m.state === 'running'}
-        color='var(--m-mem)'
-        format={bytes}
-      />
+      <MemoryCell row={row} />
 
-      <div className='col-span-2 min-w-0 @4xl/list:col-span-1'>
-        <p className='text-xs text-muted-foreground @4xl/list:sr-only'>端口</p>
-        <Ports ports={m.ports} />
+      <div className='col-span-2 min-w-0 space-y-1 @4xl/list:col-span-1'>
+        <p className='text-xs text-muted-foreground @4xl/list:sr-only'>
+          登录和端口
+        </p>
+        {ssh ? <CopyChip text={ssh} className='z-10' /> : null}
+        {ssh && !m.ports?.length ? null : <Ports ports={m.ports} />}
       </div>
 
       <div className='absolute top-3 right-3 z-10 @4xl/list:static'>
@@ -225,7 +267,7 @@ function MachineRow({
             <Power aria-hidden='true' />
             关机
           </Button>
-        ) : (
+        ) : isBroken(m) ? null : (
           <Button
             size='sm'
             variant='outline'
@@ -315,7 +357,7 @@ export function MachineList({
         <span>状态</span>
         <span>CPU</span>
         <span>内存</span>
-        <span>端口</span>
+        <span>登录和端口</span>
         <span className='invisible h-0 overflow-hidden'>
           {/* 占住操作列的宽度，表头才和内容对齐。 */}
           <Button size='sm' variant='outline' tabIndex={-1}>

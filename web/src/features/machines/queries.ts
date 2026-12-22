@@ -5,7 +5,7 @@ import { api } from '@/lib/api'
 /** 控制面所在主机；其余宿主机用节点 id。 */
 export const LOCAL_HOST = 'local'
 
-export type MachineKind = 'docker'
+export type MachineKind = 'docker' | 'kvm'
 
 export type Machine = {
   id: string
@@ -24,6 +24,10 @@ export type Machine = {
   ports: string[] | null
   restart: string | null
   command: string[] | null
+  /** 以下只有 KVM 有。 */
+  os: string | null
+  disk_gb: number | null
+  ssh_port: number | null
 }
 
 /** 后台任务。成功的会直接消失，结果看列表。 */
@@ -47,14 +51,26 @@ export type HostMachines = {
   jobs: MachineJob[]
 }
 
-/** 正在用的核数和字节；读不到为 null。 */
-export type MachineUsage = { cpu: number | null; memory: number | null }
+/** 正在用的核数和占用宿主机的字节；读不到为 null。 */
+export type MachineUsage = {
+  cpu: number | null
+  memory: number | null
+  /** 只有 KVM 有：虚拟机内部还剩多少内存，SSH 有没有响应。 */
+  free?: number | null
+  ssh?: boolean | null
+}
+
+/** 这台宿主机能不能建 KVM 虚拟机。 */
+export type KvmStatus = { ok: boolean; reason: string | null }
 
 export type MachineInput = {
   kind: MachineKind
   image?: string
+  os?: string
+  ssh_key?: string
   cpus?: number
   memory_mb?: number
+  disk_gb?: number
   name?: string
   ports?: string[]
   env?: string[]
@@ -96,6 +112,16 @@ export function machineUsageQueryOptions(host: string, enabled: boolean) {
   })
 }
 
+export function kvmQueryOptions(host: string, enabled: boolean) {
+  return queryOptions({
+    queryKey: [...machinesKey(host), 'kvm'] as const,
+    queryFn: ({ signal }) => api<KvmStatus>(`${base(host)}/kvm`, { signal }),
+    enabled,
+    staleTime: 60_000,
+    retry: false,
+  })
+}
+
 export function machineLogsQueryOptions(host: string, id: string) {
   return queryOptions({
     queryKey: [...machinesKey(host), 'logs', id] as const,
@@ -125,7 +151,7 @@ export const powerMachine = (
 export const resizeMachine = (
   host: string,
   id: string,
-  size: { cpus: number; memory_mb: number }
+  size: { cpus: number; memory_mb: number; disk_gb?: number }
 ) => send(`${base(host)}/${id}/resize`, 'POST', size)
 
 export const deleteMachine = (host: string, id: string) =>

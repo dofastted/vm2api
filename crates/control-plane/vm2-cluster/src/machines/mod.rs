@@ -1,5 +1,6 @@
-//! Plain machines (`/api/panel/machines/*`): ordinary Docker containers the operator creates and
-//! manages from the 机器 page, on the control plane's own daemon (`local`) or on a cluster node.
+//! Plain machines (`/api/panel/machines/*`): ordinary Docker containers and KVM virtual machines
+//! ([`kvm`]) the operator creates and manages from the 机器 page, on the control plane's own daemon
+//! (`local`) or on a cluster node.
 //!
 //! They have nothing to do with slots: no identity, no egress binding, no scheduling, never listed
 //! as a VM. A machine is a container carrying [`LABEL_KIND`]; every operation on one container
@@ -9,9 +10,10 @@
 //! Slow work (create, power, resize, delete) runs as a background job the list reports: a reverse
 //! proxy timeout or a closed tab must not cut a "stop, change, start" sequence in half.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
@@ -33,11 +35,13 @@ use crate::node_images::ensure_image;
 use crate::ssh::session::BoxIo;
 use crate::ssh::text::js_trim;
 
+mod kvm;
+
 /// The host id of the control plane's own daemon.
 pub const LOCAL: &str = "local";
-/// `docker`: what makes a container a machine.
+/// `docker` / `kvm`: what makes a container a machine.
 pub const LABEL_KIND: &str = "vm2api.machine";
-/// Ties everything one create made together (the container, and what cleanup has to remove).
+/// Ties everything one create made together (containers and the disk), for cleanup and delete.
 pub const LABEL_ID: &str = "vm2api.machine.id";
 
 const MIB: f64 = 1024.0 * 1024.0;
@@ -61,6 +65,7 @@ fn bad(code: &str, message: impl Into<String>) -> ClusterError {
 // ---- hosts --------------------------------------------------------------------------------------
 
 /// The daemon of one host: this machine's socket or a node's, over its SSH link.
+#[derive(Clone)]
 pub enum HostConnector {
     Local(UnixConnector),
     Node(SshDockerConnector),
@@ -114,12 +119,19 @@ fn bounded(
     let n = raw
         .as_f64()
         .filter(|n| n.is_finite() && *n > 0.0 && !(whole && n.fract() != 0.0))
-        .ok_or_else(|| err(format!("{what}必须是大于 0 的数")))?;
+        .ok_or_else(|| {
+            let kind = if whole {
+                "正整数"
+            } else {
+                "大于 0 的数"
+            };
+            err(format!("{what}必须是{kind}"))
+        })?;
     if n < min {
         return Err(err(format!("{what}太小，最少 {min}")));
     }
     if n > max {
-        return Err(err(format!("{what}超过宿主机总量（{max}）")));
+        return Err(err(format!("{what}超过这台宿主机能给的上限（{max}）")));
     }
     Ok(Some(n))
 }
@@ -236,8 +248,8 @@ fn port_list(inspect: &Value) -> Vec<String> {
 }
 
 /// One list row. `inspect` is `None` when that machine could not be inspected: the row stays, with
-/// the fields only inspect knows left `null`.
-fn machine_view(row: &Value, inspect: Option<&Value>) -> Value {
+/// the fields only inspect knows left `null`. `disk` = GB, KVM machines only.
+fn machine_view(row: &Value, inspect: Option<&Value>, disk: Option<f64>) -> Value {
     let text = |k: &str| row.get(k).cloned().unwrap_or(Value::Null);
     let name = row
         .pointer("/Names/0")
@@ -250,6 +262,13 @@ fn machine_view(row: &Value, inspect: Option<&Value>) -> Value {
     let at = |p: &str| inspect.and_then(|d| d.pointer(p));
     let limit = |p: &str| at(p).and_then(Value::as_f64).filter(|n| *n > 0.0);
     let running = row.get("State").and_then(Value::as_str) == Some("running");
+    let kvm = label(row, LABEL_KIND) == Some("kvm");
+    let memory = limit("/HostConfig/Memory");
+    let mut ports = inspect.map(port_list);
+    if let Some(p) = ports.as_mut().filter(|_| kvm) {
+        // The SSH port has its own field.
+        p.retain(|p| !p.ends_with(":22/tcp"));
+    }
     json!({
         "id": text("Id"),
         "machine_id": label(row, LABEL_ID),
@@ -261,10 +280,13 @@ fn machine_view(row: &Value, inspect: Option<&Value>) -> Value {
         "created_at": created,
         "started_at": if running { at("/State/StartedAt") } else { None },
         "cpus": limit("/HostConfig/NanoCpus").map(|n| n / 1e9),
-        "memory": limit("/HostConfig/Memory"),
-        "ports": inspect.map(port_list),
+        "memory": if kvm { memory.map(kvm::guest_memory) } else { memory },
+        "ports": ports,
         "restart": at("/HostConfig/RestartPolicy/Name"),
-        "command": at("/Config/Cmd"),
+        "command": if kvm { None } else { at("/Config/Cmd") },
+        "os": label(row, kvm::LABEL_OS),
+        "disk_gb": disk,
+        "ssh_port": inspect.filter(|_| kvm).and_then(kvm::ssh_port),
     })
 }
 
@@ -328,6 +350,9 @@ pub struct Machines {
     /// it was opened with).
     pub public_host: Option<String>,
     jobs: Mutex<Vec<SharedJob>>,
+    build: kvm::BuildLock,
+    /// Hosts that can run KVM machines, and when that was last checked.
+    kvm_hosts: Mutex<HashMap<String, (Instant, kvm::KvmHost)>>,
 }
 
 impl Machines {
@@ -341,6 +366,8 @@ impl Machines {
             mgr,
             public_host,
             jobs: Mutex::new(Vec::new()),
+            build: kvm::BuildLock::default(),
+            kvm_hosts: Mutex::default(),
         })
     }
 
@@ -368,9 +395,9 @@ impl Machines {
             .inspect_container(reference)
             .await
             .map_err(engine_err)?
-            .ok_or_else(|| ClusterError::new(404, "machine_not_found", "机器不存在或已被删除"))?;
+            .ok_or_else(not_found)?;
         let doc = to_serde(&doc);
-        if !matches!(label(&doc, LABEL_KIND), Some("docker")) {
+        if !matches!(label(&doc, LABEL_KIND), Some("docker" | "kvm")) {
             return Err(ClusterError::new(
                 403,
                 "not_a_machine",
@@ -395,23 +422,37 @@ impl Machines {
             .filter(|j| j.running && j.action == "create")
             .map(|j| j.id)
             .collect();
-        let rows: Vec<Value> = rows
+        let known: Vec<&str> = rows.iter().filter_map(|r| label(r, LABEL_ID)).collect();
+        let known: Vec<&str> = known
             .into_iter()
-            .filter(|r| !label(r, LABEL_ID).is_some_and(|id| creating.iter().any(|c| c == id)))
+            .chain(creating.iter().map(String::as_str))
             .collect();
-        let machines = each(&rows, INSPECT_TIMEOUT, |row| {
+        let strays = kvm::stray_disks(&docker, &known).await;
+        let rows: Vec<Value> = rows
+            .iter()
+            .filter(|r| !label(r, LABEL_ID).is_some_and(|id| creating.iter().any(|c| c == id)))
+            .cloned()
+            .collect();
+        let read = each(&rows, INSPECT_TIMEOUT, |row| {
             let docker = &docker;
             async move {
-                let id = row.get("Id").and_then(Value::as_str)?;
-                let doc = docker.inspect_container(id).await.ok()??;
-                Some(to_serde(&doc))
+                let doc = inspect_row(docker, row).await?;
+                let disk = match label(row, LABEL_KIND) {
+                    Some("kvm") => kvm::disk_gb(docker, full_id(&doc).ok()?).await,
+                    _ => None,
+                };
+                Some((doc, disk))
             }
         })
         .await;
         let machines: Vec<Value> = rows
             .iter()
-            .zip(&machines)
-            .map(|(row, inspect)| machine_view(row, inspect.as_ref()))
+            .zip(&read)
+            .map(|(row, read)| match read {
+                Some((doc, disk)) => machine_view(row, Some(doc), *disk),
+                None => machine_view(row, None, None),
+            })
+            .chain(strays.iter().map(|row| machine_view(row, None, None)))
             .collect();
         let jobs: Vec<Value> = self
             .jobs
@@ -424,8 +465,9 @@ impl Machines {
         Ok(json!({ "address": self.address(host).await, "machines": machines, "jobs": jobs }))
     }
 
-    /// `{ <container id>: { cpu, memory } | null }` of the host's running machines. A machine whose
-    /// read fails or hangs is `null`; the others are not affected.
+    /// `{ <container id>: { cpu, memory } | null }` of the host's running machines (KVM ones also
+    /// have `free` and `ssh`). A machine whose read fails or hangs is `null`; the others are not
+    /// affected.
     pub async fn usage(&self, host: &str) -> ClusterResult<Value> {
         let docker = self.engine(host).await?;
         let rows: Vec<Value> = machine_rows(&docker)
@@ -453,12 +495,12 @@ impl Machines {
     pub async fn create(self: &Arc<Self>, host: &str, body: &Value) -> ClusterResult<Value> {
         match body.get("kind").and_then(Value::as_str) {
             Some("docker") => {}
+            Some("kvm") => return self.create_kvm(host, body).await,
             _ => return Err(bad("invalid_kind", "机器类型不支持")),
         }
         let docker = self.engine(host).await?;
         let size = docker_size(body, &host_totals(&docker).await?)?;
-        let id =
-            random_hex(6).map_err(|e| ClusterError::new(500, "random_failed", e.to_string()))?;
+        let id = new_id()?;
         let spec = docker_spec(&id, body, &size)?;
         let name = spec.name.clone().unwrap_or_default();
         let (me, h, jid) = (self.clone(), host.to_string(), id.clone());
@@ -472,7 +514,7 @@ impl Machines {
             move |step| async move {
                 let made = create_docker(&docker, &spec, &step).await;
                 if let Err(e) = made {
-                    return Err(me.undo(&h, &jid, e).await);
+                    return Err(me.undo(&h, "docker", &jid, e).await);
                 }
                 Ok(())
             },
@@ -480,8 +522,15 @@ impl Machines {
     }
 
     /// Removes everything a failed create made and returns the error to show.
-    async fn undo(&self, host: &str, id: &str, e: ClusterError) -> ClusterError {
-        let swept = async { sweep(&self.engine(host).await?, id).await };
+    async fn undo(&self, host: &str, kind: &str, id: &str, e: ClusterError) -> ClusterError {
+        let swept = async {
+            let docker = self.engine(host).await?;
+            sweep(&docker, id).await?;
+            if kind == "kvm" {
+                kvm::remove_disk(&docker, &format!("{}{id}", kvm::VOLUME_PREFIX), id).await?;
+            }
+            Ok::<_, ClusterError>(())
+        };
         match swept.await {
             Ok(()) => e,
             Err(left) => ClusterError::new(
@@ -504,12 +553,24 @@ impl Machines {
     ) -> ClusterResult<Value> {
         let docker = self.engine(host).await?;
         let doc = self.machine(&docker, id).await?;
+        let is_kvm = label(&doc, LABEL_KIND) == Some("kvm");
+        if is_kvm {
+            kvm::complete(&doc)?;
+        }
         self.machine_job(host, &doc, action, move |cid, step| async move {
             step.set(match action {
                 "start" => "正在开机",
                 "stop" => "正在关机",
                 _ => "正在重启",
             });
+            if is_kvm && action != "start" {
+                // Docker's own restart has no way to give the guest the time it needs.
+                kvm::stop(&docker, &cid).await?;
+                return match action {
+                    "stop" => Ok(()),
+                    _ => kvm::start(&docker, &cid).await,
+                };
+            }
             docker
                 .container_action(&cid, action, None)
                 .await
@@ -526,6 +587,9 @@ impl Machines {
     ) -> ClusterResult<Value> {
         let docker = self.engine(host).await?;
         let doc = self.machine(&docker, id).await?;
+        if label(&doc, LABEL_KIND) == Some("kvm") {
+            return self.resize_kvm(host, docker, &doc, body).await;
+        }
         let size = docker_size(body, &host_totals(&docker).await?)?;
         if size.cpus.is_none() || size.memory_mb.is_none() {
             // Docker's update cannot lift a limit once set.
@@ -533,21 +597,19 @@ impl Machines {
         }
         self.machine_job(host, &doc, "resize", move |cid, step| async move {
             step.set("正在改大小");
-            docker
-                .update_container(
-                    &cid,
-                    &to_js(&Value::Object(limits(&size))),
-                    Duration::from_secs(30),
-                )
-                .await
-                .map(|_| ())
-                .map_err(engine_err)
+            update_limits(&docker, &cid, limits(&size)).await
         })
     }
 
     pub async fn remove(self: &Arc<Self>, host: &str, id: &str) -> ClusterResult<Value> {
         let docker = self.engine(host).await?;
+        if id.starts_with(kvm::VOLUME_PREFIX) {
+            return self.remove_stray(host, docker, id).await;
+        }
         let doc = self.machine(&docker, id).await?;
+        if label(&doc, LABEL_KIND) == Some("kvm") {
+            return self.remove_kvm(host, docker, &doc).await;
+        }
         self.machine_job(host, &doc, "delete", move |cid, step| async move {
             step.set("正在删除");
             docker
@@ -586,8 +648,7 @@ impl Machines {
     {
         let cid = full_id(doc)?.to_string();
         let name = doc.get("Name").and_then(Value::as_str).unwrap_or("");
-        let id =
-            random_hex(6).map_err(|e| ClusterError::new(500, "random_failed", e.to_string()))?;
+        let id = new_id()?;
         let kind = label(doc, LABEL_KIND).unwrap_or("").to_string();
         let target = cid.clone();
         self.start_job(
@@ -679,6 +740,14 @@ impl Machines {
 
 // ---- docker calls -------------------------------------------------------------------------------
 
+fn new_id() -> ClusterResult<String> {
+    random_hex(6).map_err(|e| ClusterError::new(500, "random_failed", e.to_string()))
+}
+
+fn not_found() -> ClusterError {
+    ClusterError::new(404, "machine_not_found", "机器不存在或已被删除")
+}
+
 fn full_id(doc: &Value) -> ClusterResult<&str> {
     doc.get("Id")
         .and_then(Value::as_str)
@@ -699,6 +768,23 @@ async fn containers_with(docker: &HostEngine, filter: &str) -> ClusterResult<Vec
         .map(to_serde)
         .and_then(|v| v.as_array().cloned())
         .unwrap_or_default())
+}
+
+async fn inspect_row(docker: &HostEngine, row: &Value) -> Option<Value> {
+    let doc = docker.inspect_container(row.get("Id")?.as_str()?).await;
+    doc.ok()?.as_ref().map(to_serde)
+}
+
+async fn update_limits(
+    docker: &HostEngine,
+    id: &str,
+    limits: Map<String, Value>,
+) -> ClusterResult<()> {
+    docker
+        .update_container(id, &to_js(&Value::Object(limits)), Duration::from_secs(30))
+        .await
+        .map(|_| ())
+        .map_err(engine_err)
 }
 
 async fn machine_rows(docker: &HostEngine) -> ClusterResult<Vec<Value>> {
@@ -724,7 +810,10 @@ where
 }
 
 async fn host_totals(docker: &HostEngine) -> ClusterResult<HostTotals> {
-    let info = docker_info(docker).await?;
+    totals_of(&docker_info(docker).await?)
+}
+
+fn totals_of(info: &Value) -> ClusterResult<HostTotals> {
     let n = |k: &str| info.get(k).and_then(Value::as_f64).filter(|n| *n > 0.0);
     match (n("cpus"), n("mem_bytes")) {
         (Some(cpus), Some(mem_bytes)) => Ok(HostTotals { cpus, mem_bytes }),
@@ -739,12 +828,26 @@ async fn host_totals(docker: &HostEngine) -> ClusterResult<HostTotals> {
 /// `None` = this machine's figures could not be read.
 async fn usage_of(docker: &HostEngine, row: &Value) -> Option<Value> {
     // Without `one-shot`, Docker fills `precpu_stats`: CPU use is the difference of two samples.
+    let id = row.get("Id")?.as_str()?;
     let path = format!(
         "/containers/{}/stats?stream=false",
-        encode_uri_component(row.get("Id")?.as_str()?)
+        encode_uri_component(id)
     );
-    let stats = to_serde(&docker_json(docker, &path, USAGE_TIMEOUT).await.ok()??);
-    Some(json!({ "cpu": cpu_cores(&stats), "memory": container_memory_used(&stats) }))
+    let kvm = label(row, LABEL_KIND) == Some("kvm");
+    // Side by side: each takes seconds, and one after the other would not fit the time a machine has.
+    let (stats, guest) = tokio::join!(docker_json(docker, &path, USAGE_TIMEOUT), async {
+        match kvm {
+            true => kvm::guest(docker, id).await,
+            false => (None, None),
+        }
+    });
+    let stats = to_serde(&stats.ok()??);
+    let mut usage = json!({ "cpu": cpu_cores(&stats), "memory": container_memory_used(&stats) });
+    if kvm {
+        usage["ssh"] = json!(guest.0);
+        usage["free"] = json!(guest.1);
+    }
+    Some(usage)
 }
 
 fn start_error(e: EngineError) -> ClusterError {
@@ -774,8 +877,15 @@ async fn create_docker(docker: &HostEngine, spec: &CreateSpec, step: &Step) -> C
         .await
         .map_err(|e| image_error(&spec.image, e))?;
     step.set("创建机器");
+    let id = create_named(docker, spec).await?;
+    step.set("启动机器");
+    kvm::start(docker, &id).await?;
+    stays_up(docker, &id).await
+}
+
+async fn create_named(docker: &HostEngine, spec: &CreateSpec) -> ClusterResult<String> {
     let name = spec.name.as_deref().unwrap_or("");
-    let id = docker
+    docker
         .create_container(name, &to_js(&spec.body))
         .await
         .map_err(|e| match e.status {
@@ -785,13 +895,7 @@ async fn create_docker(docker: &HostEngine, spec: &CreateSpec, step: &Step) -> C
                 format!("名称「{name}」已被这台宿主机上的其他容器使用"),
             ),
             _ => engine_err(e),
-        })?;
-    step.set("启动机器");
-    docker
-        .container_action(&id, "start", None)
-        .await
-        .map_err(start_error)?;
-    stays_up(docker, &id).await
+        })
 }
 
 fn image_error(image: &str, e: ClusterError) -> ClusterError {
@@ -826,22 +930,7 @@ async fn stays_up(docker: &HostEngine, id: &str) -> ClusterResult<()> {
     if up {
         return Ok(());
     }
-    let logs = container_logs(docker, id, 5, None)
-        .await
-        .unwrap_or_default();
-    let text: String = logs
-        .get("lines")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|l| l.get("text").and_then(Value::as_str))
-        .collect();
-    // Every line starts with its timestamp.
-    let last: Vec<&str> = text
-        .lines()
-        .filter_map(|l| l.split_once(' ').map(|(_, t)| js_trim(t)))
-        .filter(|t| !t.is_empty())
-        .collect();
+    let last = last_lines(docker, id, 5).await;
     let code = doc.pointer("/State/ExitCode").and_then(Value::as_i64);
     Err(ClusterError::new(
         502,
@@ -853,10 +942,28 @@ async fn stays_up(docker: &HostEngine, id: &str) -> ClusterResult<()> {
                 "机器启动后马上退出了（退出码 {}）{}{}",
                 code.map_or("未知".to_string(), |c| c.to_string()),
                 if last.is_empty() { "" } else { "：" },
-                last.join(" ")
+                last.join(" ").trim_start_matches("@fail ")
             ),
         },
     ))
+}
+
+/// A container's last log lines without their timestamps (empty when they cannot be read).
+async fn last_lines(docker: &HostEngine, id: &str, tail: i64) -> Vec<String> {
+    let logs = container_logs(docker, id, tail, Some(false))
+        .await
+        .unwrap_or_default();
+    let text: String = logs
+        .get("lines")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|l| l.get("text").and_then(Value::as_str))
+        .collect();
+    text.lines()
+        .filter_map(|l| l.split_once(' ').map(|(_, t)| js_trim(t).to_string()))
+        .filter(|t| !t.is_empty())
+        .collect()
 }
 
 /// Removes every container a create labelled with `id`.

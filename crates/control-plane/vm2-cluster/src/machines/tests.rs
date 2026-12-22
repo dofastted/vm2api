@@ -1,6 +1,7 @@
 //! Machines against a fake daemon on a Unix socket: what is refused, what a failure leaves behind,
 //! and that one stuck machine does not take the others with it.
 
+use super::kvm::*;
 use super::*;
 use crate::manager::{ManagerConfig, ManagerHooks};
 use crate::repo::MemoryRepo;
@@ -305,4 +306,203 @@ fn a_docker_machine_is_a_plain_container_with_limits() {
     );
     let nginx = docker_spec("abcdef", &json!({ "image": "ubuntu/nginx" }), &size).unwrap();
     assert_eq!(nginx.body.get("Cmd"), None);
+}
+
+// ---- KVM ----------------------------------------------------------------------------------------
+
+const KVM_HOST: KvmHost = KvmHost {
+    totals: HOST,
+    disk_bytes: 100.0 * 1024.0 * MIB,
+};
+
+/// A syntactically valid public key of `kind`.
+fn public_key(kind: &str) -> String {
+    use base64::Engine as _;
+    let mut raw = (kind.len() as u32).to_be_bytes().to_vec();
+    raw.extend_from_slice(kind.as_bytes());
+    raw.extend_from_slice(&[0, 0, 0, 32]);
+    raw.extend_from_slice(&[7; 32]);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(raw);
+    format!("ssh-ed25519 {b64} me@laptop")
+}
+
+#[test]
+fn kvm_sizes_are_whole_fit_the_host_and_never_shrink_the_disk() {
+    let size = |cpus: Value, mem: Value, disk: Value| json!({ "cpus": cpus, "memory_mb": mem, "disk_gb": disk });
+    let ok = kvm_size(
+        &size(json!(2), json!(2048), json!(20)),
+        &KVM_HOST,
+        Some(20.0),
+    )
+    .unwrap();
+    assert_eq!((ok.cpus, ok.memory_mb, ok.disk_gb), (2.0, 2048.0, 20.0));
+    // Each case breaks exactly one rule.
+    for (body, disk_now) in [
+        (size(json!(1.5), json!(2048), json!(20)), None),
+        (size(json!(5), json!(2048), json!(20)), None),
+        (size(json!(2), json!(256), json!(20)), None),
+        // Fits the host, but not together with QEMU itself.
+        (size(json!(2), json!(8192), json!(20)), None),
+        (size(json!(2), json!(2048), json!(2)), None),
+        (size(json!(2), json!(2048), json!(101)), None),
+        (size(json!(2), json!(2048), Value::Null), None),
+        (size(json!(2), json!(2048), json!(19)), Some(20.0)),
+    ] {
+        let e = kvm_size(&body, &KVM_HOST, disk_now).expect_err(&body.to_string());
+        assert_eq!((e.status, e.code.as_str()), (400, "invalid_size"), "{body}");
+    }
+}
+
+#[tokio::test]
+async fn kvm_is_refused_unless_a_container_can_open_the_device() {
+    // (architecture, answer to the probe's start, its exit code)
+    let missing = json!({ "message": "error gathering device information while adding custom device \"/dev/kvm\": no such file or directory" });
+    let cases = [
+        ("aarch64", 204, Value::Null, 0),
+        ("x86_64", 500, missing, 0),
+        ("x86_64", 204, Value::Null, 1),
+    ];
+    for (arch, started, answer, exit) in cases {
+        let d = daemon(move |method, path, body| {
+            // Only the probe may be created: nothing that carries the machine label.
+            assert_eq!(body.pointer("/Labels/vm2api.machine"), None, "{path}");
+            Some(match (method, path) {
+                ("GET", "/version") => (200, json!({})),
+                ("GET", "/info") => (
+                    200,
+                    json!({ "NCPU": 4, "MemTotal": 8_589_934_592u64, "Architecture": arch }),
+                ),
+                ("GET", p) if p.starts_with("/images/") => (200, json!({})),
+                ("POST", p) if p.starts_with("/containers/create") => {
+                    (201, json!({ "Id": "probe" }))
+                }
+                ("POST", "/containers/probe/start") => (started, answer.clone()),
+                ("GET", "/containers/probe/json") => (
+                    200,
+                    json!({ "Id": "probe", "State": { "Running": false, "ExitCode": exit } }),
+                ),
+                ("GET", p) if p.starts_with("/containers/probe/logs") => (200, Value::Null),
+                ("DELETE", _) => (204, Value::Null),
+                _ => (404, json!({ "message": "?" })),
+            })
+        });
+        let body = json!({ "kind": "kvm", "os": "debian-12", "cpus": 1, "memory_mb": 1024, "disk_gb": 20,
+            "ssh_key": public_key("ssh-ed25519") });
+        let e = d.machines.create(LOCAL, &body).await.unwrap_err();
+        assert_eq!((e.status, e.code.as_str()), (409, "kvm_unavailable"));
+        assert!(d.machines.jobs.lock().is_empty());
+        let writes = d.writes();
+        let count = |m: &str| writes.iter().filter(|c| c.starts_with(m)).count();
+        assert_eq!(
+            count("POST /containers/create"),
+            count("DELETE /containers/probe")
+        );
+        assert_eq!(
+            count("POST /containers/create"),
+            usize::from(arch == "x86_64")
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_volume_that_is_not_this_machines_is_never_deleted() {
+    // No label at all, and another machine's label.
+    for labels in [
+        Value::Null,
+        json!({ LABEL_KIND: "kvm", LABEL_ID: "someone-else" }),
+    ] {
+        let d = daemon(move |method, path, _| {
+            assert_eq!(method, "GET", "nothing may be written: {method} {path}");
+            Some(match path {
+                "/containers/vm/json" => (
+                    200,
+                    json!({ "Id": "vm", "Name": "/vm", "State": { "Status": "running" },
+                        "Config": { "Labels": { LABEL_KIND: "kvm", LABEL_ID: "me" } },
+                        "Mounts": [{ "Type": "volume", "Name": "db-data", "Destination": "/vm" }] }),
+                ),
+                // The mounted volume, and a disk named directly in the request.
+                "/volumes/db-data" | "/volumes/vm2api-machine-db" => {
+                    (200, json!({ "Name": "x", "Labels": labels }))
+                }
+                _ => (404, json!({ "message": "no such volume" })),
+            })
+        });
+        for reference in ["vm", "vm2api-machine-db"] {
+            let e = d.machines.remove(LOCAL, reference).await.unwrap_err();
+            assert_eq!((e.status, e.code.as_str()), (403, "not_a_machine"));
+        }
+        assert_eq!(d.writes(), Vec::<String>::new());
+    }
+}
+
+#[test]
+fn a_kvm_machine_has_no_identity_and_no_privilege() {
+    let body = json!({ "os": "debian-12", "name": "Web_1", "ports": ["8080:80", "53:53/udp"] });
+    let size = KvmSize {
+        cpus: 2.0,
+        memory_mb: 1024.0,
+        disk_gb: 20.0,
+    };
+    let spec = kvm_spec("abcdef012345", &body, &SYSTEMS[0], &size, 12_201).unwrap();
+    let labels = json!({ LABEL_KIND: "kvm", LABEL_ID: "abcdef012345", LABEL_OS: "debian-12", LABEL_NAME: "Web_1" });
+    let port = |p: u32| json!([{ "HostIp": "", "HostPort": p.to_string() }]);
+    assert_eq!(
+        spec.body,
+        json!({
+            "Image": spec.image, "Cmd": ["run"], "Labels": labels, "StopTimeout": 90,
+            "Env": ["FORWARDS=tcp:22 udp:53 tcp:80", "OVERHEAD_MB=256", "STOP_SECONDS=90"],
+            "ExposedPorts": { "22/tcp": {}, "53/udp": {}, "80/tcp": {} },
+            "HostConfig": {
+                "PortBindings": { "22/tcp": port(12_201), "53/udp": port(53), "80/tcp": port(8080) },
+                "RestartPolicy": { "Name": "unless-stopped" },
+                "Devices": [{ "PathOnHost": "/dev/kvm", "PathInContainer": "/dev/kvm", "CgroupPermissions": "rw" }],
+                "CapDrop": ["ALL"], "CapAdd": ["SETUID", "SETGID"], "SecurityOpt": ["no-new-privileges"],
+                "CgroupnsMode": "private",
+                "LogConfig": { "Type": "json-file", "Config": { "max-size": "10m", "max-file": "2" } },
+                "Mounts": [{ "Type": "volume", "Source": "vm2api-machine-abcdef012345", "Target": "/vm",
+                    "VolumeOptions": { "Labels": labels } }],
+                "NanoCpus": 2_000_000_000i64, "Memory": 1_342_177_280i64, "MemorySwap": 1_342_177_280i64,
+            },
+        })
+    );
+    for flag in ["-smbios", "-uuid", "tcg", "mac=", "/usr/sbin/sshd"] {
+        assert!(!SCRIPT.contains(flag), "{flag}");
+    }
+}
+
+#[test]
+fn only_one_public_key_is_accepted() {
+    let good = public_key("ssh-ed25519");
+    assert_eq!(
+        ssh_key(&json!({ "ssh_key": format!(" {good}\n") })).unwrap(),
+        good
+    );
+    for bad in [
+        String::new(),
+        "-----BEGIN OPENSSH PRIVATE KEY-----".into(),
+        "ssh-ed25519 not-base64!".into(),
+        // The key inside is of another kind than the line says.
+        public_key("ssh-rsa"),
+        format!("command=\"id\" {good}"),
+        format!("{good}\n{good}"),
+    ] {
+        let e = ssh_key(&json!({ "ssh_key": bad })).expect_err(&bad);
+        assert_eq!((e.status, e.code.as_str()), (400, "invalid_ssh_key"));
+    }
+}
+
+#[test]
+fn guest_memory_is_unknown_until_the_guest_reports_it() {
+    let read = |updated: u64, available: u64| {
+        let stats = json!({ "return": { "last-update": updated, "stats": { "stat-available-memory": available } } });
+        guest_status(&format!(
+            "{{\"ssh\":true,\"now\":1000}}\n{{\"QMP\":{{}}}}\n{{\"return\":{{}}}}\n{stats}\n"
+        ))
+    };
+    assert_eq!(read(995, 500), (Some(true), Some(500.0)));
+    // No balloon driver yet, a figure the guest does not have, and a guest that stopped answering.
+    assert_eq!(read(0, 500), (Some(true), None));
+    assert_eq!(read(995, u64::MAX), (Some(true), None));
+    assert_eq!(read(900, 500), (Some(true), None));
+    assert_eq!(guest_status(""), (None, None));
 }

@@ -11,15 +11,18 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { CopyChip } from '@/components/copy-chip'
 import { StatusMark } from '@/components/status-mark'
-import { KindTag, UsageCell, type Row } from './machine-list'
+import { KindTag, MemoryCell, UsageCell, type Row } from './machine-list'
 import {
-  bytes,
   cores,
   draftOf,
+  isBroken,
   machineTone,
   sizeOf,
-  tooBig,
+  sizeProblem,
+  sourceOf,
+  sshCommand,
   uptime,
   type Size,
 } from './model'
@@ -65,19 +68,34 @@ function Resize({
     draftOf({
       cpus: m.cpus ?? 1,
       memory_mb: m.memory ? Math.round(m.memory / 1024 ** 2) : 1024,
+      disk_gb: m.disk_gb ?? undefined,
     })
   )
-  const size = sizeOf(draft)
+  const kvm = m.kind === 'kvm'
+  const size = sizeOf(draft, m.kind)
   const same =
-    size?.cpus === m.cpus && size?.memory_mb === (m.memory ?? 0) / 1024 ** 2
+    size?.cpus === m.cpus &&
+    size?.memory_mb === (m.memory ?? 0) / 1024 ** 2 &&
+    (!kvm || size?.disk_gb === m.disk_gb)
+  const shrunk = (size?.disk_gb ?? 0) < (m.disk_gb ?? 0)
   return (
     <div className='space-y-4'>
-      <SizePicker draft={draft} onChange={setDraft} host={row.host} />
+      <SizePicker
+        draft={draft}
+        onChange={setDraft}
+        host={row.host}
+        kind={m.kind}
+        diskMin={m.disk_gb ?? undefined}
+      />
       <p className='text-sm text-muted-foreground'>
-        改完立即生效，不用重启。内存改到比正在用的还小时，里面的程序可能会被系统结束。
+        {kvm
+          ? '重启后生效：运行中的虚拟机会先关机，改完自动开机。磁盘只能扩大，不能缩小。'
+          : '改完立即生效，不用重启。内存改到比正在用的还小时，里面的程序可能会被系统结束。'}
       </p>
       <Button
-        disabled={busy || !size || same || !!tooBig(size, row.host)}
+        disabled={
+          busy || !size || same || shrunk || !!sizeProblem(size, row.host)
+        }
         onClick={() => size && onResize(size)}
       >
         改成这个大小
@@ -104,16 +122,28 @@ export function DetailDialog({
   const running = m.state === 'running'
   const up = running || m.state === 'restarting'
   const busy = job?.status === 'running'
-  const used = (key: 'cpu' | 'memory') =>
-    usage === undefined ? undefined : (usage?.[key] ?? null)
+  const kvm = m.kind === 'kvm'
+  const broken = isBroken(m)
+  const ssh = sshCommand(m, usage, row.address)
   const facts: [string, string][] = [
-    ['镜像', m.image],
+    [kvm ? '系统' : '镜像', sourceOf(m)],
+    ...(kvm
+      ? ([['磁盘', m.disk_gb ? `${m.disk_gb} GB` : '读不到']] as [
+          string,
+          string,
+        ][])
+      : []),
     ['宿主机', `${host.name}（${host.address}）`],
     ['开机时长', running ? uptime(m.started_at) : '没在运行'],
     ['创建时间', m.created_at ? new Date(m.created_at).toLocaleString() : '—'],
     ['端口', m.ports?.length ? m.ports.join('、') : '没开端口'],
     ['重启策略', RESTART_TEXT[m.restart ?? ''] ?? '—'],
-    ['启动命令', m.command?.join(' ') || '镜像自带的'],
+    ...(kvm
+      ? []
+      : ([['启动命令', m.command?.join(' ') || '镜像自带的']] as [
+          string,
+          string,
+        ][])),
     ['容器 ID', m.id.slice(0, 12)],
   ]
   return (
@@ -137,7 +167,7 @@ export function DetailDialog({
                   {job.step}
                 </span>
               ) : (
-                <StatusMark tone={machineTone(m)} className='text-sm' />
+                <StatusMark tone={machineTone(m, usage)} className='text-sm' />
               )}
             </div>
           </DialogDescription>
@@ -148,6 +178,15 @@ export function DetailDialog({
             <AlertTitle>上次操作失败</AlertTitle>
             <AlertDescription className='break-words'>
               {job.error}
+            </AlertDescription>
+          </Alert>
+        ) : null}
+
+        {broken ? (
+          <Alert>
+            <AlertTitle>这台虚拟机没建完</AlertTitle>
+            <AlertDescription>
+              创建时被中断了，不能开机。删掉后重新建一台。
             </AlertDescription>
           </Alert>
         ) : null}
@@ -174,7 +213,7 @@ export function DetailDialog({
                 关机
               </Button>
             </>
-          ) : (
+          ) : broken ? null : (
             <Button
               size='sm'
               variant='outline'
@@ -200,27 +239,36 @@ export function DetailDialog({
         <Tabs defaultValue='info' className='min-w-0'>
           <TabsList>
             <TabsTrigger value='info'>信息</TabsTrigger>
-            <TabsTrigger value='logs'>日志</TabsTrigger>
-            <TabsTrigger value='size'>改大小</TabsTrigger>
+            {broken ? null : (
+              <>
+                <TabsTrigger value='logs'>日志</TabsTrigger>
+                <TabsTrigger value='size'>改大小</TabsTrigger>
+              </>
+            )}
           </TabsList>
           <TabsContent value='info' className='space-y-4 pt-2'>
+            {kvm && running ? (
+              <div className='space-y-1.5'>
+                <p className='text-xs text-muted-foreground'>SSH 登录</p>
+                {ssh ? (
+                  <CopyChip text={ssh} className='text-sm' />
+                ) : (
+                  <p className='text-sm text-muted-foreground'>
+                    SSH 有响应后，这里会给出登录命令。
+                  </p>
+                )}
+              </div>
+            ) : null}
             <div className='grid grid-cols-2 gap-4 rounded-lg border border-[var(--m-line)] bg-[var(--m-host)] p-4'>
               <UsageCell
                 label='CPU'
                 limit={m.cpus}
-                used={used('cpu')}
+                used={usage === undefined ? undefined : (usage?.cpu ?? null)}
                 running={running}
                 color='var(--m-cpu)'
                 format={cores}
               />
-              <UsageCell
-                label='内存'
-                limit={m.memory}
-                used={used('memory')}
-                running={running}
-                color='var(--m-mem)'
-                format={bytes}
-              />
+              <MemoryCell row={row} />
             </div>
             <dl className='grid gap-x-6 gap-y-3 sm:grid-cols-2'>
               {facts.map(([k, v]) => (
@@ -238,7 +286,7 @@ export function DetailDialog({
           </TabsContent>
           <TabsContent value='size' className='pt-2'>
             <Resize
-              key={`${m.cpus}-${m.memory}`}
+              key={`${m.cpus}-${m.memory}-${m.disk_gb}`}
               row={row}
               busy={busy}
               onResize={onResize}
