@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/extensions/*",
     "crates/scheduler/credential-health",
     "crates/scheduler/scheduler-proto",
     "crates/scheduler/scheduler-core",

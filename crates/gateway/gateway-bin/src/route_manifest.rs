@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::warn;
 
 const EMBEDDED_MANIFEST: &str = include_str!("../assets/routes.json");
+const EXTENSIONS: &str = include_str!(concat!(env!("OUT_DIR"), "/extensions.json"));
 /// Groups that make up the control plane (everything except inference and the health/static extras).
 pub const CONTROL_PLANE_GROUPS: &[&str] = &[
     "panel",
@@ -212,18 +213,44 @@ pub struct RouteManifest {
 
 impl RouteManifest {
     pub fn parse(json_text: &str) -> Result<Self, String> {
-        let raw: RawManifest =
+        Self::parse_with_extensions(json_text, "[]")
+    }
+
+    fn parse_with_extensions(json_text: &str, extensions: &str) -> Result<Self, String> {
+        let mut raw: RawManifest =
             serde_json::from_str(json_text).map_err(|e| format!("route manifest: {e}"))?;
         if raw.schema != 1 {
             return Err(format!("route manifest: unsupported schema {}", raw.schema));
         }
+        let extra: Vec<RawManifest> = serde_json::from_str(extensions)
+            .map_err(|e| format!("route manifest extensions: {e}"))?;
+        let base_len = raw.routes.len();
+        for extension in extra {
+            if extension.schema != raw.schema {
+                return Err(format!("unsupported extension schema {}", extension.schema));
+            }
+            raw.routes.extend(extension.routes);
+        }
         let mut by_method: HashMap<String, Vec<Compiled>> = HashMap::new();
         for (idx, entry) in raw.routes.iter().enumerate() {
             for pattern in std::iter::once(&entry.path).chain(entry.aliases.iter()) {
-                by_method
+                let list = by_method
                     .entry(entry.method.to_ascii_uppercase())
-                    .or_default()
-                    .push(Compiled::new(idx, pattern));
+                    .or_default();
+                let route = Compiled::new(idx, pattern);
+                if idx >= base_len
+                    && list.iter().any(|prior| {
+                        prior.segs == route.segs
+                            && prior.rest == route.rest
+                            && prior.any_path == route.any_path
+                    })
+                {
+                    return Err(format!(
+                        "duplicate extension route {} {pattern}",
+                        entry.method
+                    ));
+                }
+                list.push(route);
             }
         }
         for list in by_method.values_mut() {
@@ -236,7 +263,8 @@ impl RouteManifest {
     }
 
     pub fn embedded() -> Self {
-        Self::parse(EMBEDDED_MANIFEST).expect("embedded routes.json must parse")
+        Self::parse_with_extensions(EMBEDDED_MANIFEST, EXTENSIONS)
+            .expect("embedded route manifests must parse")
     }
 
     pub fn entries(&self) -> &[RouteEntry] {
@@ -707,6 +735,27 @@ mod tests {
         assert_eq!(
             m.classify("POST", "/assets/index-abc.js"),
             RouteClass::Unregistered
+        );
+    }
+
+    #[test]
+    fn extensions_participate_in_matching_and_owner_resolution() {
+        let base = r#"{"schema":1,"routes":[{"method":"GET","path":"/x/:id","group":"panel","status":"ported"}]}"#;
+        let extra = r#"[{"schema":1,"routes":[{"method":"GET","path":"/x/info","aliases":["/info"],"group":"extra","status":"ported"}]}]"#;
+        let empty = RouteManifest::parse_with_extensions(base, "[]").unwrap();
+        assert_eq!(empty.classify("GET", "/x/info"), RouteClass::Registered(0));
+        let m = RouteManifest::parse_with_extensions(base, extra).unwrap();
+        assert_eq!(m.classify("GET", "/x/info"), RouteClass::Registered(1));
+        assert_eq!(m.classify("GET", "/info"), RouteClass::Registered(1));
+        let owners =
+            OwnerConfig::from_vars(&m, vars(&[("KIN_ROUTE_OWNER_EXTRA", "node")])).unwrap();
+        assert_eq!(owners.owner_of("extra"), Owner::Node);
+        assert!(
+            RouteManifest::parse_with_extensions(base, &extra.replace("/info\"],", "/x/:name\"],"))
+                .is_err()
+        );
+        assert!(
+            RouteManifest::parse_with_extensions(base, r#"[{"schema":2,"routes":[]}]"#).is_err()
         );
     }
 
