@@ -49,10 +49,8 @@ const USAGE_TIMEOUT: Duration = Duration::from_secs(6);
 const PARALLEL: usize = 4;
 /// Finished jobs (failed, or with something to tell) kept until the operator dismisses them.
 const JOBS_KEPT: usize = 50;
-/// How long after its start a new machine is looked at, and how often again when that look does not
-/// settle it.
+/// How long after its start a new machine is looked at, to tell the operator when it did not stay up.
 const SETTLE: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 2000 });
-const SETTLE_CHECKS: usize = 6;
 
 fn engine_err(e: EngineError) -> ClusterError {
     ClusterError::new(e.status, e.code, e.message)
@@ -141,6 +139,39 @@ pub fn docker_size(body: &Value, host: &HostTotals) -> ClusterResult<Size> {
             true,
         )?,
     })
+}
+
+/// A limit an inspected container has (`None` = not limited).
+fn limit_of(doc: &Value, key: &str) -> Option<f64> {
+    let n = doc.get("HostConfig")?.get(key)?.as_f64();
+    n.filter(|n| *n > 0.0)
+}
+
+/// Refuses a resize that was filled in on an outdated page, which would quietly undo a change made
+/// since. `current` = the size the page showed, as the list gives it (`null` = not limited).
+fn check_current(body: &Value, doc: &Value) -> ClusterResult<()> {
+    // `None` = missing or not a number.
+    let shown = |key: &str, unit: f64| -> Option<Option<i64>> {
+        match body.get("current")?.get(key)? {
+            Value::Null => Some(None),
+            v => v.as_f64().map(|n| Some((n * unit).round() as i64)),
+        }
+    };
+    let (Some(cpus), Some(memory)) = (shown("cpus", 1e9), shown("memory", 1.0)) else {
+        return Err(bad(
+            "invalid_size",
+            "缺少 current：改之前看到的 CPU 和内存，没设上限填 null",
+        ));
+    };
+    let now = |key: &str| limit_of(doc, key).map(|n| n as i64);
+    if (cpus, memory) != (now("NanoCpus"), now("Memory")) {
+        return Err(ClusterError::new(
+            409,
+            "size_changed",
+            "这台机器的大小已经变了，请刷新后再改",
+        ));
+    }
+    Ok(())
 }
 
 /// The `HostConfig` limits of a size. Memory and swap go together: `MemorySwap` is their sum, so
@@ -252,7 +283,7 @@ fn machine_view(row: &Value, inspect: Option<&Value>) -> Value {
         .and_then(Value::as_f64)
         .map(|s| iso_from_ms((s * 1000.0) as i64));
     let at = |p: &str| inspect.and_then(|d| d.pointer(p));
-    let limit = |p: &str| at(p).and_then(Value::as_f64).filter(|n| *n > 0.0);
+    let limit = |key: &str| inspect.and_then(|d| limit_of(d, key));
     let running = row.get("State").and_then(Value::as_str) == Some("running");
     json!({
         "id": text("Id"),
@@ -266,8 +297,8 @@ fn machine_view(row: &Value, inspect: Option<&Value>) -> Value {
         "exit_code": if running { None } else { at("/State/ExitCode") },
         "created_at": created,
         "started_at": if running { at("/State/StartedAt") } else { None },
-        "cpus": limit("/HostConfig/NanoCpus").map(|n| n / 1e9),
-        "memory": limit("/HostConfig/Memory"),
+        "cpus": limit("NanoCpus").map(|n| n / 1e9),
+        "memory": limit("Memory"),
         "ports": inspect.map(port_list),
         "restart": at("/HostConfig/RestartPolicy/Name"),
         "command": at("/Config/Cmd"),
@@ -556,6 +587,7 @@ impl Machines {
             // Docker's update cannot lift a limit once set.
             return Err(bad("invalid_size", "改大小时 CPU 和内存都要填"));
         }
+        check_current(body, &doc)?;
         self.machine_job(host, &doc, "resize", move |cid, step| async move {
             step.set("正在改大小");
             let warnings = docker
@@ -823,18 +855,18 @@ async fn create_docker(docker: &HostEngine, spec: &CreateSpec, step: &Step) -> C
         })?;
     step.made(&id);
     step.set("启动机器");
-    let unanswered = match docker.container_action(&id, "start", None).await {
-        Ok(()) => None,
-        // No answer is not a no: the machine may be running. Its state decides.
-        Err(e) if e.is_unreachable() => Some(e),
+    // From a start that Docker did not refuse on, the machine stays, whatever it does next.
+    let notice = match docker.container_action(&id, "start", None).await {
+        Ok(()) => {
+            step.set("确认机器在运行");
+            after_start(docker, &id).await
+        }
+        // No answer is not a no: it may be running.
+        Err(e) if e.is_unreachable() => Some(UNSURE.to_string()),
         Err(e) => return Err(start_error(e)),
     };
-    step.set("确认机器在运行");
-    let unsure = settled(docker, &id)
-        .await
-        .map_err(|e| unanswered.map_or(e, engine_err))?;
-    if let Some(unsure) = unsure {
-        step.notice(unsure);
+    if let Some(notice) = notice {
+        step.notice(notice);
     }
     Ok(())
 }
@@ -856,56 +888,31 @@ fn image_error(image: &str, e: ClusterError) -> ClusterError {
     e
 }
 
-/// Whether a machine that was just started runs. `Err` = its program surely ended or keeps
-/// restarting: that is a failed create. `Ok(Some(…))` = it could not be told; the machine may well
-/// be fine, so it stays and the operator is asked to look.
-async fn settled(docker: &HostEngine, id: &str) -> ClusterResult<Option<String>> {
-    let mut restarts = 0;
-    // How many looks found it restarting, and the last look when that was one of them.
-    let mut troubled = 0;
-    let mut last = None;
-    for _ in 0..SETTLE_CHECKS {
-        tokio::time::sleep(SETTLE).await;
-        last = None;
-        let Ok(doc) = docker.inspect_container(id).await else {
-            continue;
-        };
-        let Some(doc) = doc.as_ref().map(to_serde) else {
-            return Err(ClusterError::new(
-                502,
-                "machine_exited",
-                "机器启动后被删掉了",
-            ));
-        };
-        if doc.pointer("/State/Status").and_then(Value::as_str) == Some("created") {
-            // The start was not answered and has not happened yet: it still may.
-            continue;
-        }
-        let is = |p: &str| doc.pointer(p).and_then(Value::as_bool) == Some(true);
-        let count = doc.get("RestartCount").and_then(Value::as_i64).unwrap_or(0);
-        // `Running` is also true while Docker waits to restart it.
-        let restarting = is("/State/Restarting");
-        if !restarting && !is("/State/Running") {
-            return Err(exited(docker, id, &doc).await);
-        }
-        if !restarting && count == restarts {
-            // Never restarted, or restarted and up ever since the look before.
-            return Ok(None);
-        }
-        restarts = count;
-        troubled += 1;
-        last = Some(doc);
-    }
-    match last {
-        Some(doc) if troubled > 1 => Err(exited(docker, id, &doc).await),
-        _ => Ok(Some(
-            "机器建好了，但没能确认它在正常运行。机器保留着，请看一下它的状态和日志。".to_string(),
-        )),
-    }
-}
+const UNSURE: &str = "机器建好了，但没能确认它在正常运行。请看一下它的状态和日志。";
 
-/// Why a program that ended is not a machine, with its last words.
-async fn exited(docker: &HostEngine, id: &str, doc: &Value) -> ClusterError {
+/// What the operator should know about a machine that was just started (`None` = it runs). One look,
+/// only for the words: it never decides whether the machine stays.
+async fn after_start(docker: &HostEngine, id: &str) -> Option<String> {
+    tokio::time::sleep(SETTLE).await;
+    let doc = docker.inspect_container(id).await.ok().flatten();
+    let state = doc
+        .as_ref()
+        .and_then(|d| to_serde(d).get("State").cloned())
+        .unwrap_or_default();
+    let is = |k: &str| state.get(k).and_then(Value::as_bool);
+    // `Running` is also true while Docker waits to restart it.
+    match (is("Running"), is("Restarting")) {
+        (None, _) => return Some(UNSURE.to_string()),
+        (Some(true), None | Some(false)) => return None,
+        _ => {}
+    }
+    let code = state.get("ExitCode").and_then(Value::as_i64);
+    if code == Some(0) {
+        return Some(
+            "机器建好了，但启动后退出了：这个镜像没有常驻程序。可以删掉重建，在「更多设置」里填启动命令。"
+                .to_string(),
+        );
+    }
     let logs = container_logs(docker, id, 5, None)
         .await
         .unwrap_or_default();
@@ -922,21 +929,12 @@ async fn exited(docker: &HostEngine, id: &str, doc: &Value) -> ClusterError {
         .filter_map(|l| l.split_once(' ').map(|(_, t)| js_trim(t)))
         .filter(|t| !t.is_empty())
         .collect();
-    let code = doc.pointer("/State/ExitCode").and_then(Value::as_i64);
-    ClusterError::new(
-        502,
-        "machine_exited",
-        match code {
-            Some(0) => "机器启动后马上结束了：这个镜像没有常驻程序，可以在「更多设置」里填启动命令"
-                .to_string(),
-            _ => format!(
-                "机器启动后马上退出了（退出码 {}）{}{}",
-                code.map_or("未知".to_string(), |c| c.to_string()),
-                if last.is_empty() { "" } else { "：" },
-                last.join(" ")
-            ),
-        },
-    )
+    Some(format!(
+        "机器建好了，但启动后退出了（退出码 {}）{}{}",
+        code.map_or("未知".to_string(), |c| c.to_string()),
+        if last.is_empty() { "" } else { "：" },
+        last.join(" ")
+    ))
 }
 
 /// Removes every container the create `id` made. One that does not carry both of a machine's labels

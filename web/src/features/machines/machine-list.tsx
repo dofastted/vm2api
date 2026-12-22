@@ -11,6 +11,8 @@ export type Row = {
   machine: Machine
   job: MachineJob | undefined
   usage: MachineUsage | null | undefined
+  /** 列表没能刷新、显示的是旧数据时的原因。 */
+  outdated: string | null
 }
 
 // 多出来的宽度按比例分给每一列，不堆在某一列上。

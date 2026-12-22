@@ -1,10 +1,14 @@
 import { createElement } from 'react'
 import type { ClusterApiNode } from '@/types/panel-cluster'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import { api } from '@/lib/api'
 import { Resize } from './detail-dialog'
 import { MachineList, type Row } from './machine-list'
 import { left, nodeHost, splitCommand, tooBig, usageOf } from './model'
+import { resizeMachine } from './queries'
+
+vi.mock('@/lib/api', () => ({ api: vi.fn() }))
 
 describe('用量如实显示', () => {
   const data = { ok: { cpu: 0.5, memory: 100 }, bad: null }
@@ -59,8 +63,9 @@ it('启动命令按引号拆开，大小按宿主机总量挡住', () => {
 })
 
 describe('分得清「没读到」和「没设上限」', () => {
-  const row = (machine: object) =>
+  const row = (machine: object, outdated: string | null = null) =>
     ({
+      outdated,
       host: { id: 'local', name: '本机', address: '', cpu: null, memory: null },
       machine: {
         id: 'm1',
@@ -117,5 +122,30 @@ describe('分得清「没读到」和「没设上限」', () => {
     // 设过上限的照常选中现在的大小。
     const set = resize(row({ inspected: true, cpus: 1, memory: 1024 ** 3 }))
     expect(set).toContain('aria-checked="true"')
+  })
+
+  it('显示的是旧数据时不能改大小，并说明原因', () => {
+    // 不是整 MB：预填的大小和现在不同，按钮本来是可以点的。
+    const limits = { inspected: true, cpus: 1, memory: 1024 ** 3 + 4096 }
+    const button = /<button[^>]* disabled=""[^>]*>(<span[^>]*>)?改成这个大小/
+    const html = resize(row(limits, '列表刷新失败：超时'))
+    expect(html).toContain('列表刷新失败：超时')
+    expect(html).toMatch(button)
+    expect(resize(row(limits))).not.toMatch(button)
+  })
+
+  it('改大小时带上页面看到的大小', async () => {
+    await resizeMachine(
+      'local',
+      { id: 'm1', cpus: 1, memory: null },
+      { cpus: 2, memory_mb: 2048 }
+    )
+    const [path, init] = vi.mocked(api).mock.lastCall!
+    expect(path).toBe('/api/panel/machines/local/m1/resize')
+    expect(JSON.parse(init!.body as string)).toEqual({
+      cpus: 2,
+      memory_mb: 2048,
+      current: { cpus: 1, memory: null },
+    })
   })
 })

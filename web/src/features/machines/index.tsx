@@ -76,6 +76,9 @@ export function MachinesPage() {
       machine,
       job: jobOf(lists[i].data?.jobs ?? [], machine),
       usage: usageOf(usages[i].data, !!usages[i].error, machine.id),
+      outdated:
+        host.blocked ??
+        (lists[i].error ? `列表刷新失败：${lists[i].error.message}` : null),
     }))
   )
   const createJobs = hosts.flatMap((host, i) =>
@@ -196,7 +199,7 @@ export function MachinesPage() {
           onResize={(size) =>
             void run(
               open.host.id,
-              resizeMachine(open.host.id, open.machine.id, size)
+              resizeMachine(open.host.id, open.machine, size)
             )
           }
           onDelete={() => setConfirm({ action: 'delete', row: open })}

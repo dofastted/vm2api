@@ -126,11 +126,16 @@ export const powerMachine = (
   action: 'start' | 'stop' | 'restart'
 ) => send(`${base(host)}/${id}/${action}`, 'POST')
 
+/** 带上页面看到的大小：和机器现在的不一致时后端拒绝，免得把别处改过的写回去。 */
 export const resizeMachine = (
   host: string,
-  id: string,
+  { id, cpus, memory }: Pick<Machine, 'id' | 'cpus' | 'memory'>,
   size: { cpus: number; memory_mb: number }
-) => send(`${base(host)}/${id}/resize`, 'POST', size)
+) =>
+  send(`${base(host)}/${id}/resize`, 'POST', {
+    ...size,
+    current: { cpus, memory },
+  })
 
 export const deleteMachine = (host: string, id: string) =>
   send(`${base(host)}/${id}`, 'DELETE')

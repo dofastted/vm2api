@@ -85,8 +85,15 @@ export function Resize({
       <p className='text-sm text-muted-foreground'>
         改完立即生效，不用重启。内存改到比正在用的还小时，里面的程序可能会被系统结束。
       </p>
+      {row.outdated ? (
+        <p role='alert' className='text-sm text-destructive'>
+          现在显示的是旧数据，不能改大小。{row.outdated}
+        </p>
+      ) : null}
       <Button
-        disabled={busy || !size || same || !!tooBig(size, row.host)}
+        disabled={
+          busy || !!row.outdated || !size || same || !!tooBig(size, row.host)
+        }
         onClick={() => size && onResize(size)}
       >
         改成这个大小
