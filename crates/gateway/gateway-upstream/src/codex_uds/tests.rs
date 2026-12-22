@@ -2314,3 +2314,197 @@ async fn codex_uds_files_never_reach_kernels_without_login_bindings() {
     assert!(tokio::time::timeout(quiet, gate.accept()).await.is_err());
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// The slot is on the shared kernel when the request starts and on another node once the kernel
+/// has answered the account lookup. Nothing carrying a file may be sent to either after that.
+#[tokio::test]
+async fn codex_uds_files_stay_local_when_the_slot_moves_to_another_node_mid_request() {
+    let root = PathBuf::from("/tmp").join(format!(
+        "cxmv-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..10]
+    ));
+    let run_dir = root.join("vms/run");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let listener = UnixListener::bind(run_dir.join("codex-shared-kernel.sock")).unwrap();
+    let gate = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (_, _, pin) = make_mock_gate_tls_identity(8001);
+    let dialer = Arc::new(ClusterDirectDialer::new());
+    dialer.upsert_link(ClusterDirectLinkConfig {
+        node_id: "node-1".into(),
+        address: "127.0.0.1".into(),
+        port: gate.local_addr().unwrap().port(),
+        token: "c".repeat(64),
+        cert_sha256: pin,
+    });
+
+    let lookups = Arc::new(AtomicUsize::new(0));
+    let sent = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (srv_dialer, srv_lookups, srv_sent) =
+        (Arc::clone(&dialer), Arc::clone(&lookups), Arc::clone(&sent));
+    let kernel = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let (dialer, lookups, sent) = (
+                Arc::clone(&srv_dialer),
+                Arc::clone(&srv_lookups),
+                Arc::clone(&srv_sent),
+            );
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let body = match req.uri().path() {
+                        "/internal/v1/describe" => serde_json::json!({
+                            "capabilities": [CODEX_CAP_FILES_UPLOAD, "video_files_v1"]}),
+                        "/internal/v1/accounts" => {
+                            lookups.fetch_add(1, Ordering::SeqCst);
+                            dialer.register_vm_node("vm-a", "node-1");
+                            serde_json::json!({"accounts": [
+                                {"ref": "vm-a", "env_generation": 1, "binding_generation": 7}]})
+                        }
+                        path => {
+                            sent.lock().unwrap().push(path.to_owned());
+                            serde_json::json!({})
+                        }
+                    };
+                    async move {
+                        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(body.to_string()))))
+                    }
+                });
+                let _ = srv_http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    struct OneSlot(Arc<VmRuntimeRecord>);
+    impl FleetSnapshotStore for OneSlot {
+        fn routing(&self) -> Arc<RoutingSnapshot> {
+            Arc::new(RoutingSnapshot::default())
+        }
+        fn get_vm(&self, _: &str) -> Option<Arc<VmRuntimeRecord>> {
+            Some(Arc::clone(&self.0))
+        }
+        fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>> {
+            vec![Arc::clone(&self.0)]
+        }
+        fn get_api_endpoint(&self, _: &str) -> Option<Arc<ApiEndpointRecord>> {
+            None
+        }
+        fn read_token_cached(&self, path: &Path) -> Result<Arc<str>, StoreError> {
+            Err(StoreError::NotFound(path.display().to_string()))
+        }
+    }
+    let vm = Arc::new(VmRuntimeRecord {
+        vm_id: "vm-a".into(),
+        node_key: "codex_vm:vm-a".into(),
+        account_id: Some("W1".into()),
+        ..Default::default()
+    });
+    let file = CodexFileOwnership {
+        account_id: Some("W1".into()),
+        binding_generation: Some(7),
+        video: None,
+        ..video_ownership()
+    };
+    let timeout = Duration::from_secs(2);
+    // Every request starts on the shared kernel, with nothing cached.
+    let fresh = || {
+        dialer.unregister_vm_node("vm-a");
+        let client = CodexUdsClient::new(
+            root.clone(),
+            Arc::new(OneSlot(Arc::clone(&vm))),
+            Arc::new(ApiDirectClient::default()),
+        )
+        .with_direct_dialer(Arc::clone(&dialer));
+        assert!(client.is_shared_target(&vm));
+        client
+    };
+
+    let mut envelope = sample_codex_envelope();
+    envelope.account = None;
+    let turn = fresh()
+        .dispatch_responses_in_place(
+            &vm,
+            &mut envelope,
+            None,
+            Some(&file),
+            false,
+            timeout,
+            timeout,
+            None,
+        )
+        .await;
+    let edit = fresh()
+        .dispatch_account_op(
+            &vm,
+            "vm-a",
+            "images_edit",
+            0,
+            None,
+            Some(&serde_json::json!({"images": [{"file_id": "file_1"}]})),
+            Some(&file),
+            &BTreeMap::new(),
+            timeout,
+            timeout,
+        )
+        .await;
+    for (name, result) in [("turn", turn), ("edit", edit)] {
+        assert!(
+            matches!(&result, Err(GatewayError::Blocked { http_status: 404, code, .. }) if code == "file_unavailable"),
+            "{name}"
+        );
+    }
+    let upload = fresh()
+        .dispatch_file_upload(
+            &vm,
+            CodexFileUploadRequest {
+                account_ref: "vm-a".to_owned(),
+                env_generation: None,
+                binding_generation: None,
+                request_id: None,
+                payload: CodexFileUploadPayload::Raw {
+                    bytes: Bytes::from_static(b"data"),
+                    content_type: None,
+                    file_name: "a.wav".to_owned(),
+                    use_case: None,
+                },
+            },
+            timeout,
+            timeout,
+        )
+        .await
+        .map(|_| ());
+    let video = fresh()
+        .dispatch_video_op(
+            &vm,
+            "vm-a",
+            "video_create",
+            "video_files_v1",
+            1,
+            None,
+            "req-1",
+            &serde_json::json!({}),
+            timeout,
+            timeout,
+        )
+        .await
+        .map(|_| ());
+    for (name, result) in [("upload", upload), ("video", video)] {
+        assert!(
+            matches!(
+                result,
+                Err(CodexKernelFeatureError::UnsupportedCapability { .. })
+            ),
+            "{name}: {result:?}"
+        );
+    }
+
+    assert_eq!(lookups.load(Ordering::SeqCst), 4, "each request must wait");
+    assert_eq!(*sent.lock().unwrap(), Vec::<String>::new());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), gate.accept())
+            .await
+            .is_err()
+    );
+    kernel.abort();
+    std::fs::remove_dir_all(root).unwrap();
+}

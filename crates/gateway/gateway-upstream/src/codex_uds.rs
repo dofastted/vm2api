@@ -1100,6 +1100,17 @@ fn stale_file_owner() -> GatewayError {
     }
 }
 
+/// Reports a slot that moved to another node mid-request like one that never was shared.
+fn slot_left_shared_kernel(capability: &'static str, err: GatewayError) -> CodexKernelFeatureError {
+    if !err.is_blocked() {
+        return err.into();
+    }
+    CodexKernelFeatureError::UnsupportedCapability {
+        capability,
+        detail: "the slot is no longer on the shared kernel".to_owned(),
+    }
+}
+
 fn shared_account_unregistered(account_ref: &str) -> GatewayError {
     GatewayError::from(UpstreamStreamError::new(
         UpstreamTransportKind::Connect,
@@ -1684,7 +1695,7 @@ impl CodexUdsClient {
             .ok_or_else(stale_file_owner)?;
         if active.node_key != file.node_key
             || active.account_id != file.account_id
-            || binding.is_none()
+            || binding.is_none_or(|b| b == 0)
             || binding != file.binding_generation
         {
             return Err(stale_file_owner());
@@ -1865,9 +1876,12 @@ impl CodexUdsClient {
             let remote_workspace = dedicated
                 .filter(|_| credential.is_none())
                 .and_then(|owner| owner.account_id.as_deref());
-            let connection = self
-                .checkout_or_dial_vm(vm, &target.socket_path, remote_workspace)
-                .await?;
+            let connection = if file.is_some() {
+                self.checkout_shared_kernel(vm, &target).await?
+            } else {
+                self.checkout_or_dial_vm(vm, &target.socket_path, remote_workspace)
+                    .await?
+            };
             if dedicated.is_some() && self.dedicated_credential_workspace(vm).await? != credential {
                 return Err(stale_response_owner());
             }
@@ -2128,16 +2142,26 @@ impl CodexUdsClient {
             });
         }
 
-        let mut resp = self
-            .send_uds_post_bytes_resolved(
-                vm,
+        let send = async |payload: Bytes| {
+            let connection = if binding_generation.is_some() {
+                self.checkout_shared_kernel(vm, &target).await?
+            } else {
+                self.checkout_or_dial_vm(vm, &target.socket_path, None)
+                    .await?
+            };
+            self.send_uds_request_on_connection(
+                connection,
                 &target,
+                Method::POST,
                 &path,
-                envelope_bytes,
+                json_headers(),
+                payload,
                 first_byte_timeout,
                 stream_idle_timeout,
             )
-            .await?;
+            .await
+        };
+        let mut resp = send(envelope_bytes).await?;
 
         // Parity with `dispatch_responses`: strictly retry once when shared ABI2 returns
         // 409 `account_generation_mismatch` with `x-kin-upstream-sent: 0`.
@@ -2174,16 +2198,7 @@ impl CodexUdsClient {
                                 },
                             )?,
                         );
-                        return self
-                            .send_uds_post_bytes_resolved(
-                                vm,
-                                &target,
-                                &path,
-                                retry_bytes,
-                                first_byte_timeout,
-                                stream_idle_timeout,
-                            )
-                            .await;
+                        return send(retry_bytes).await;
                     }
                 }
             }
@@ -2234,16 +2249,7 @@ impl CodexUdsClient {
                                 },
                             )?,
                         );
-                        let mut retry_resp = self
-                            .send_uds_post_bytes_resolved(
-                                vm,
-                                &target,
-                                &path,
-                                retry_bytes,
-                                first_byte_timeout,
-                                stream_idle_timeout,
-                            )
-                            .await?;
+                        let mut retry_resp = send(retry_bytes).await?;
                         if retry_resp.status == StatusCode::NOT_FOUND
                             && header_upstream_sent_is_zero(&retry_resp.headers)
                         {
@@ -2435,7 +2441,7 @@ impl CodexUdsClient {
                     true,
                 )
                 .await
-                .and_then(|(_, binding)| binding)
+                .and_then(|(_, binding)| binding.filter(|&b| b >= 1))
                 .ok_or_else(|| CodexKernelFeatureError::KernelUnavailable {
                     detail: "the kernel did not report the account binding".to_owned(),
                 })?,
@@ -2453,7 +2459,8 @@ impl CodexUdsClient {
                 first_byte_timeout,
                 stream_idle_timeout,
             )
-            .await?;
+            .await
+            .map_err(|e| slot_left_shared_kernel(capability, e))?;
         Ok((resp, binding))
     }
 
@@ -2495,6 +2502,7 @@ impl CodexUdsClient {
         let binding_gen = req
             .binding_generation
             .or_else(|| fetched.and_then(|(_, binding)| binding))
+            .filter(|&b| b >= 1)
             .ok_or_else(|| CodexKernelFeatureError::KernelUnavailable {
                 detail: "the kernel did not report the account binding".to_owned(),
             })?;
@@ -2611,19 +2619,26 @@ impl CodexUdsClient {
             }
         };
 
-        let (hdrs, body_bytes) = build_req(env_gen)?;
-        let mut resp = self
-            .send_uds_request_resolved(
-                vm,
+        let send = async |hdrs: HeaderMap, payload: Bytes| {
+            let connection = self
+                .checkout_shared_kernel(vm, &target)
+                .await
+                .map_err(|e| slot_left_shared_kernel(CODEX_CAP_FILES_UPLOAD, e))?;
+            self.send_uds_request_on_connection(
+                connection,
                 &target,
                 Method::POST,
                 &path,
                 hdrs,
-                body_bytes,
+                payload,
                 first_byte_timeout,
                 stream_idle_timeout,
             )
-            .await?;
+            .await
+            .map_err(CodexKernelFeatureError::from)
+        };
+        let (hdrs, body_bytes) = build_req(env_gen)?;
+        let mut resp = send(hdrs, body_bytes).await?;
 
         if resp.status == StatusCode::CONFLICT && header_upstream_sent_is_zero(&resp.headers) {
             let err_bytes = resp
@@ -2644,18 +2659,7 @@ impl CodexUdsClient {
                     if next_gen >= 1 && next_gen != env_gen {
                         env_gen = next_gen;
                         let (retry_hdrs, retry_bytes) = build_req(env_gen)?;
-                        let retry_resp = self
-                            .send_uds_request_resolved(
-                                vm,
-                                &target,
-                                Method::POST,
-                                &path,
-                                retry_hdrs,
-                                retry_bytes,
-                                first_byte_timeout,
-                                stream_idle_timeout,
-                            )
-                            .await?;
+                        let retry_resp = send(retry_hdrs, retry_bytes).await?;
                         return Ok(CodexFileUploadOutcome {
                             response: retry_resp,
                             env_generation: env_gen,
@@ -3425,6 +3429,23 @@ impl CodexUdsClient {
             }
         }
         self.checkout_or_dial(sock_path).await.map(|s| (s, false))
+    }
+
+    /// Connection for a request carrying a file, which must stay on this machine's shared kernel.
+    /// The slot can move to another node while the request waits, so it is checked again last:
+    /// callers must not await anything between this and sending.
+    async fn checkout_shared_kernel(
+        &self,
+        vm: &VmRuntimeRecord,
+        target: &ResolvedCodexTarget,
+    ) -> Result<(http1::SendRequest<Full<Bytes>>, bool), GatewayError> {
+        if target.is_shared {
+            let sender = self.checkout_or_dial(&target.socket_path).await?;
+            if self.is_shared_target(vm) {
+                return Ok((sender, false));
+            }
+        }
+        Err(stale_file_owner())
     }
 
     async fn checkout_or_dial(
