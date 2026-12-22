@@ -102,11 +102,16 @@ macOS / Linux 安装 [uv](https://docs.astral.sh/uv/getting-started/installation
 command = "uv"
 args = ["run", "--no-project", "--script", "/绝对路径/codex-video-mcp.py", "/绝对路径/视频目录"]
 env_vars = ["VM2API_KEY", "CODEX_HOME"]
+omit_tools_from = ["deferred", "code_mode"]
 startup_timeout_sec = 120
 tool_timeout_sec = 320
 ```
 
 3. 拖入 MP4 / WebM 或粘贴它的绝对路径，输入「分析第 4 到 6 秒的画面和声音」，核对授权提示中的路径。追问「第 8 秒呢」会沿用 `source_ref`。移除时执行 `codex mcp remove vm2api_video`，重启 Codex 并删除自行下载的脚本。
+
+已安装的用户在原 `[mcp_servers.vm2api_video]` 下补上 `omit_tools_from` 这一行并重启即可，避免重复注册。它仅对这个服务关闭延迟发现和 Code Mode 入口，让 Codex 在普通首轮、续聊、工具回传和视频追问的每次对话请求中直接携带 `get_metadata` 和 `video_view` 的说明及参数。普通聊天只声明工具，上传仍需选定文件并获得授权。
+
+此设置适用于能在本机运行该 stdio 服务且支持直接声明的 Codex。CLI 0.179.0 和内置同版 CLI 的桌面端将两个函数放在 Responses 的 `input` 中，位于 `additional_tools` 下的 `mcp__vm2api_video` 命名空间。宿主会规范化 JSON Schema，MCP 仍校验完整约束。旧版、仅支持 Code Mode、禁用本地工具的宿主及桌面端独立后台请求可能省略这些声明。
 
 目录授权要求宿主支持 MCP 表单确认，每个新文件单独确认。也可把末项换成一个已选定视频的绝对路径，预授权该文件。请使用真实路径，避开符号链接、硬链接。仅接受可解码、有视频轨且不超过 512 MiB 的普通文件。宿主只显示文件名时，请粘贴绝对路径。非交互 `codex exec` 可能拒绝工具审批，请在交互式 Codex 中确认。
 
