@@ -8,6 +8,169 @@ use super::support::{
 use gateway_proto::convert::parse_inbound_normalized;
 
 #[test]
+fn claude_progress_labels_fork_only_the_current_verified_agent_instruction() {
+    const SID: &str = "11111111-2222-4333-8444-555555555555";
+    let resolve = |body: &Value, official: bool, agent: &str, count: bool| {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "user-agent",
+            HeaderValue::from_static("claude-cli/2.1.337 (external, cli)"),
+        );
+        headers.insert("x-claude-code-agent-id", agent.parse().unwrap());
+        for (key, value) in [
+            ("x-app", "cli"),
+            ("anthropic-version", "2023-06-01"),
+            ("x-stainless-lang", "js"),
+            ("x-stainless-runtime", "node"),
+            ("x-stainless-package-version", "0.128.0"),
+            ("x-claude-code-session-id", SID),
+        ] {
+            headers.insert(key, HeaderValue::from_static(value));
+        }
+        let ctx = UnifiedRequestContext {
+            request_id: "progress-test".into(),
+            endpoint_kind: if count {
+                InboundEndpointKind::AnthropicCountTokens
+            } else {
+                InboundEndpointKind::AnthropicMessages
+            },
+            method: "POST".into(),
+            path: "/v1/messages".into(),
+            headers,
+            raw_body: Bytes::from(serde_json::to_vec(body).unwrap()),
+            api_key: ApiKeyAuthRecord::default(),
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        };
+        let mut facts = parse_inbound_normalized(&ctx.endpoint_kind, &ctx.raw_body, &ctx.headers)
+            .unwrap()
+            .facts;
+        if official {
+            facts.client_origin = ClientOrigin::OfficialClaudeCode {
+                tier: OfficialCcOriginTier::OfficialDirect,
+                version: None,
+            };
+        }
+        resolve_unified_scheduler_identity(
+            &ctx,
+            &facts,
+            &PoolId::const_new("claude"),
+            None,
+            body,
+            Some(&SID.into()),
+            count,
+        )
+    };
+    let label = json!({
+        "model":"claude-haiku-4-5",
+        "max_tokens":48,
+        "metadata":{"user_id":format!("user_{}_account_aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee_session_{SID}", "a".repeat(64))},
+        "system": [
+            {"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.337.abc; cc_entrypoint=cli;"},
+            {"type":"text","text":"You are Claude Code, Anthropic's official CLI for Claude."},
+            {"type":"text","text":"You write a 3-5 word progress label for a background agent."}
+        ],
+        "messages":[{"role":"user","content":"<task>\nCheck the build</task>"}]
+    });
+    let prompt = r#"Describe your most recent action in 3-5 words using present tense (-ing). Name the file or function, not the branch. Do not use tools.
+
+Good: "Reading runAgent.ts"
+Good: "Fixing null check in validate.ts"
+Good: "Running auth module tests"
+Good: "Adding retry logic to fetchUser"
+
+Bad (past tense): "Analyzed the branch diff"
+Bad (too vague): "Investigating the issue"
+Bad (too long): "Reviewing full branch diff and AgentTool.tsx integration"
+Bad (branch name): "Analyzed adam/background-summary branch diff""#;
+    let mut transcript = json!({
+        "model":"claude-haiku-4-5",
+        "max_tokens":48,
+        "metadata":label["metadata"],
+        "tools":[{"name":"Bash","input_schema":{"type":"object"}}],
+        "messages":[{"role":"user","content":"Check the build"},{"role":"assistant","content":"Checking."},
+            {"role":"user","content":prompt}]
+    });
+    let mut reminder = transcript.clone();
+    let previous = prompt.replacen(
+        "\n\n",
+        "\nPrevious: Reading tests — say something NEW.\n",
+        1,
+    );
+    reminder["messages"][2]["content"] = json!([{"type":"text","text":previous}]);
+    reminder["messages"].as_array_mut().unwrap().push(json!({
+        "role":"system",
+        "content":[{"type":"text","text":"<total_tokens>12 tokens left</total_tokens>"}]
+    }));
+    // With client restrictions off the legacy verifier can miss a beta-less
+    // label. Use the parsed origin as-is, without injecting an admission tier.
+    assert_eq!(
+        resolve(&label, false, "agent1", false)
+            .session_id_source
+            .as_deref(),
+        Some("summary_fork")
+    );
+    for body in [&label, &transcript, &reminder] {
+        let fork = resolve(body, true, "agent1", false);
+        assert_eq!(fork.session_id_source.as_deref(), Some("summary_fork"));
+        assert!(
+            fork.is_ephemeral_probe && fork.is_auxiliary_or_side_call && !fork.has_stable_session
+        );
+        assert!(fork.parent_session_id.is_none() && fork.legacy_session_id.is_none());
+        assert_eq!(fork.audit_session_id.as_deref(), Some(SID));
+        assert_ne!(
+            fork.effective_pre_session_id,
+            resolve(body, true, "agent1", false).effective_pre_session_id
+        );
+        let mut invalid = body.clone();
+        invalid["metadata"] = Value::Null;
+        for other in [
+            resolve(&invalid, false, "agent1", false),
+            resolve(body, true, " ", false),
+            resolve(body, true, "agent1", true),
+        ] {
+            assert_ne!(other.session_id_source.as_deref(), Some("summary_fork"));
+        }
+    }
+    let mut extra = label.clone();
+    extra["messages"][0]["content"] = json!([
+        {"type":"text","text":"<task>\nCheck the build</task>"},
+        {"type":"text","text":"Continue editing the file."}
+    ]);
+    assert_ne!(
+        resolve(&extra, true, "agent1", false)
+            .session_id_source
+            .as_deref(),
+        Some("summary_fork")
+    );
+    let mut with_tools = label;
+    with_tools["tools"] = transcript["tools"].clone();
+    let ordinary = |body: &Value| {
+        let main = resolve(body, true, "agent1", false);
+        assert!(main.has_stable_session && !main.is_ephemeral_probe);
+        assert_eq!(main.session_id_source.as_deref(), Some("subagent"));
+    };
+    ordinary(&with_tools);
+    reminder["messages"][3]["content"] = json!("unrelated reminder");
+    ordinary(&reminder);
+    for content in [
+        json!("Run the build"),
+        json!([{"type":"tool_result","content":prompt}]),
+        json!([{"type":"text","text":prompt},{"type":"text","text":"Continue."}]),
+        json!(prompt.replacen(
+            "\n\n",
+            "\nPrevious: first\nsecond — say something NEW.\n",
+            1
+        )),
+        json!(prompt.replace("Good:", "Bad:")),
+    ] {
+        transcript["messages"][2]["content"] = content;
+        ordinary(&transcript);
+    }
+}
+
+#[test]
 fn responses_parent_requires_codex_cli_identity() {
     for (ua, expected) in [
         ("example/1", None),

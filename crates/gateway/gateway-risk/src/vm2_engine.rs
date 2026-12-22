@@ -114,6 +114,22 @@ pub struct ClaudeAdmissionCheck<'a> {
     pub request_id: &'a str,
 }
 
+/// Reuse admission's billing/UA, persona, tool and task checks for scheduler routing.
+pub fn is_agent_progress_label_query(
+    headers: &HeaderMap,
+    body: &JsonValue,
+    verified: bool,
+) -> bool {
+    use vm2_admission::classify::{classify_allowed_claude_client, official_side_query};
+    let headers = NodeHeaders::from_header_map(headers);
+    // With client policy off, admission short-circuits and the legacy verifier
+    // may miss a beta-less label. Recheck locally; never promote client origin.
+    official_side_query(&headers, body) == "agent_progress_label"
+        && (verified
+            || classify_allowed_claude_client(&headers, body, false)
+                == Some(ClientClass::ClaudeCode))
+}
+
 /// Outcome of inbound Claude client admission (`vm2-admission`).
 #[derive(Clone, Debug)]
 pub enum ClaudeAdmissionOutcome {

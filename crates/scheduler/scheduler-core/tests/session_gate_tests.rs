@@ -916,6 +916,17 @@ async fn engine_no_queue_serializes_same_session_and_skips_capacity_waits() {
         t0.elapsed()
     );
 
+    // A progress label skips the caller's FIFO, never the node's concurrency cap.
+    let mut fork = make_req("req_summary", "pool_1", ModelFamily::Claude, sid_b);
+    fork.session_id_source = Some("summary_fork".into());
+    fork.is_ephemeral_probe = true;
+    fork.skip_session_gate = true;
+    fork.no_queue = true;
+    assert_eq!(
+        engine.acquire(fork).await.unwrap_err().code(),
+        ErrorCode::PoolExhausted
+    );
+
     // 3. Same-session turn 2 with no_queue=true MUST serialize via SessionGate FIFO (not 429 session_in_flight).
     let mut r2_req = make_req("req_nq_2", "pool_1", ModelFamily::Claude, sid_a);
     r2_req.no_queue = true;
@@ -1219,6 +1230,24 @@ async fn daily_session_gate_survives_cross_day_restart_hydration_and_drains_delt
         .await
         .expect("cross-day hydrated continuation must bypass daily_session_limit");
     assert_eq!(a_cont.selected_node.node_key.as_str(), "claude_vm:vm1");
+
+    // With the main turn still running and the daily budget full, the label
+    // consumes a lease but does not create another active conversation.
+    let mut label = make_req("r_label", "pool_daily", ModelFamily::Claude, "fork-id");
+    label.session_id_source = Some("summary_fork".into());
+    label.is_ephemeral_probe = true;
+    label.skip_session_gate = true;
+    label.no_queue = true;
+    let fork = eng2.acquire(label).await.unwrap();
+    assert_eq!(fork.selected_node.node_key, a_cont.selected_node.node_key);
+    assert_ne!(fork.lease_id, a_cont.lease_id);
+    assert_eq!(eng2.node_active_sessions("claude_vm:vm1"), 1);
+    eng2.release(ReleaseRequest {
+        lease_id: fork.lease_id,
+        outcome: ReleaseOutcome::Ok,
+        ..Default::default()
+    });
+    assert_eq!(eng2.node_active_sessions("claude_vm:vm1"), 1);
 }
 
 #[tokio::test]
