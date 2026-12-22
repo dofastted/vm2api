@@ -588,8 +588,11 @@ impl Machines {
             return Err(bad("invalid_size", "改大小时 CPU 和内存都要填"));
         }
         check_current(body, &doc)?;
+        let (me, seen) = (self.clone(), body.clone());
         self.machine_job(host, &doc, "resize", move |cid, step| async move {
             step.set("正在改大小");
+            // Another resize may have finished since the read above. From here on none can start.
+            check_current(&seen, &me.machine(&docker, &cid).await?)?;
             let warnings = docker
                 .update_container(
                     &cid,

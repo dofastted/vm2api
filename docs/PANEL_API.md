@@ -828,7 +828,7 @@ sessionKey / 授权码导入必须走该槽 SOCKS5。
 | POST | `/machines/:host` | 创建 `{ kind: "docker", image, cpus?, memory_mb?, name?, ports?, env?, restart?, cmd? }`，返回 202 和后台任务 |
 | GET | `/machines/:host/usage` | `{ <容器 ID>: { cpu, memory } }`，只含运行中的机器。`cpu` 是正在使用的核数，`memory` 是字节。读不到的那一台为 `null`，不影响其他机器 |
 | POST | `/machines/:host/:id/{start,stop,restart}` | 开机、关机、重启，返回 202 |
-| POST | `/machines/:host/:id/resize` | `{ cpus, memory_mb, current: { cpus, memory } }`，返回 202。`current` 必填，是改之前在列表里看到的值，没设上限填 `null`；和机器现在的大小不一致时返回 `409 size_changed`，不做修改 |
+| POST | `/machines/:host/:id/resize` | `{ cpus, memory_mb, current: { cpus, memory } }`，返回 202。`current` 必填，是改之前在列表里看到的值，没设上限填 `null`；和机器现在的大小不一致时返回 `409 size_changed`，不做修改。任务开始后会再核对一次，这时才发现不一致的，任务以同样的提示失败，也不做修改 |
 | GET | `/machines/:host/:id/logs?tail=` | `{ tty, lines: [{ stream, text }] }`，tail 1–5000 |
 | DELETE | `/machines/:host/:id` | 删除机器和其中的数据，返回 202 |
 | DELETE | `/machines/:host/jobs/:job` | 清掉一条已结束的记录 |
