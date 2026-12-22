@@ -15,8 +15,8 @@
 
 use crate::{PlatformPreSanitizer, SanitizeError};
 use gateway_ir::{
-    AttemptDraft, AttemptIdMap, FenceProtectionMode, FlatStreamEvent, FlatTextVisitor, SlotContext,
-    TextSlotKind, TextVisitorScope,
+    AttemptDraft, AttemptIdMap, CodexFileScope, FenceProtectionMode, FlatStreamEvent,
+    FlatTextVisitor, SlotContext, TextSlotKind, TextVisitorScope,
 };
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
@@ -70,10 +70,45 @@ pub struct PanelRedactionRule {
     pub regex: String,
 }
 
+/// Translate only RE2 escapes. Consuming escaped pairs keeps `\\w` literal;
+/// nested bracket classes work both standalone and inside e.g. `[\w-]`.
+fn panel_regex(pattern: &str) -> String {
+    let mut expression = String::with_capacity(pattern.len());
+    let mut chars = pattern.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            expression.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('b') => expression.push_str(r"(?-u:\b)"),
+            Some('B') => expression.push_str(r"(?-u:\B)"),
+            Some('w') => expression.push_str("[A-Za-z0-9_]"),
+            Some('W') => expression.push_str("[^A-Za-z0-9_]"),
+            Some('d') => expression.push_str("[0-9]"),
+            Some('D') => expression.push_str("[^0-9]"),
+            Some('s') => expression.push_str(r"[\t\n\f\r ]"),
+            Some('S') => expression.push_str(r"[^\t\n\f\r ]"),
+            Some('Q') => {
+                let rest = chars.as_str();
+                let (literal, tail) = rest.split_once(r"\E").unwrap_or((rest, ""));
+                expression.push_str(&regex::escape(literal));
+                chars = tail.chars();
+            }
+            Some(other) => {
+                expression.push('\\');
+                expression.push(other);
+            }
+            None => expression.push('\\'),
+        }
+    }
+    expression
+}
+
 pub fn compile_panel_rule(prefix: &str, pattern: &str) -> Result<Regex, &'static str> {
     let expression = match (prefix.is_empty(), pattern.is_empty()) {
         (false, true) => format!(r"{}[A-Za-z0-9_-]{{8,}}", regex::escape(prefix)),
-        (true, false) => pattern.to_owned(),
+        (true, false) => panel_regex(pattern),
         _ => return Err("expected exactly one prefix or regex"),
     };
     let re = Regex::new(&expression).map_err(|_| "invalid or unsupported regular expression")?;
@@ -499,17 +534,19 @@ impl NativeRedactor {
 
         let mut accepted: Vec<CandidateMatch> = Vec::with_capacity(candidates.len());
         let mut cursor = 0usize;
+        let mut allowed_end = 0usize;
         for cand in candidates {
-            if cand.start >= cursor {
-                cursor = cand.end;
-                // An allowed value also protects shorter matches inside it.
-                let value = &slice[cand.start..cand.end];
-                if !self.panel_allow.is_empty() && self.panel_allow.contains(&value.to_lowercase())
-                {
-                    continue;
-                }
-                accepted.push(cand);
+            // Sorted starts mean only fully contained matches may inherit an exemption.
+            if cand.start < cursor || cand.end <= allowed_end {
+                continue;
             }
+            let value = &slice[cand.start..cand.end];
+            if !self.panel_allow.is_empty() && self.panel_allow.contains(&value.to_lowercase()) {
+                allowed_end = cand.end;
+                continue;
+            }
+            cursor = cand.end;
+            accepted.push(cand);
         }
 
         let mut out = String::with_capacity(slice.len() + accepted.len() * 16);
@@ -538,7 +575,7 @@ impl NativeRedactor {
         counter: &mut usize,
     ) -> Cow<'a, str> {
         if let Ok(mut parsed) = serde_json::from_str::<Value>(args_json) {
-            if self.mask_json_value(&mut parsed, id_map, counter) {
+            if self.mask_json_value(&mut parsed, id_map, counter, "", CodexFileScope::Mention) {
                 if let Ok(serialized) = serde_json::to_string(&parsed) {
                     return Cow::Owned(serialized);
                 }
@@ -572,7 +609,7 @@ impl NativeRedactor {
             return Ok(());
         }
         let mut counter = 1usize;
-        self.mask_json_value(val, id_map, &mut counter);
+        self.mask_json_value(val, id_map, &mut counter, "", CodexFileScope::Body);
         Ok(())
     }
 
@@ -606,9 +643,16 @@ impl NativeRedactor {
         val: &mut Value,
         id_map: &mut AttemptIdMap,
         counter: &mut usize,
+        key: &str,
+        scope: CodexFileScope,
     ) -> bool {
         match val {
             Value::String(s) => {
+                if scope.references_file(key, s)
+                    || (scope != CodexFileScope::Mention && BASE64_DATA_URI.is_match(s))
+                {
+                    return false;
+                }
                 if let Cow::Owned(masked) = self.mask_plain_slice(s, id_map, counter) {
                     *s = masked;
                     true
@@ -619,7 +663,7 @@ impl NativeRedactor {
             Value::Array(arr) => {
                 let mut changed = false;
                 for elem in arr {
-                    if self.mask_json_value(elem, id_map, counter) {
+                    if self.mask_json_value(elem, id_map, counter, key, scope) {
                         changed = true;
                     }
                 }
@@ -627,8 +671,11 @@ impl NativeRedactor {
             }
             Value::Object(map) => {
                 let mut changed = false;
-                for (_k, v) in map.iter_mut() {
-                    if self.mask_json_value(v, id_map, counter) {
+                let past_search =
+                    map.get("type").and_then(Value::as_str) == Some("file_search_call");
+                for (key, v) in map.iter_mut() {
+                    let child = scope.field(key, past_search);
+                    if self.mask_json_value(v, id_map, counter, key, child) {
                         changed = true;
                     }
                 }
@@ -758,6 +805,15 @@ struct CandidateMatch {
     end: usize,
     label: String,
 }
+
+// Multipart edits materialize image and mask bytes as complete data URIs before redaction.
+static BASE64_DATA_URI: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"\A(?i-u:data:[a-z0-9.+_-]+/[a-z0-9.+_-]+(?:;[a-z0-9.+_-]+=[a-z0-9.+_-]+)*;base64,)",
+        r"(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{4}|[A-Za-z0-9+/]{3}=?|[A-Za-z0-9+/]{2}(?:==)?)\z"
+    ))
+    .unwrap()
+});
 
 static RE_EXISTING_PLACEHOLDER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\[\[KIN_REDACT_[0-9]{1,8}\]\]|\[REDACTED_[A-Z0-9_]+_[0-9]{1,8}\]").unwrap()

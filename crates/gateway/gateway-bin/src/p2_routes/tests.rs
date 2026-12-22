@@ -34,6 +34,53 @@ fn panel_redaction_rules_words_and_allow_reach_gateway() {
     let mut text = json!("NIGHTJAR Nightjar");
     prepare_redacted_action_body(&routing, &mut text).unwrap();
     assert_eq!(text, "NIGHTJAR [REDACTED_WORD_1]");
+
+    config["words"] = json!(["ref=oc_", "ref"]);
+    config["allow"] = json!(["ref=oc_"]);
+    let routing = json!({"redaction": normalize_redaction(Some(&config)).unwrap()});
+    let mut text = json!("ref=oc_abcdefgh ref=oc_");
+    prepare_redacted_action_body(&routing, &mut text).unwrap();
+    assert_eq!(text, "ref=[REDACTED_DEMO_KEY_1] ref=oc_");
+}
+
+#[test]
+fn panel_redaction_re2_ascii_classes_and_quoted_literals() {
+    let config = json!({
+        "enabled": true, "secrets": false, "personal": false,
+        "rules": [
+            {"regex": r"\bABCD\b"}, {"regex": r"tag=[\w-]+"}, {"regex": r"\Q.a+b\E"},
+            {"regex": r"\B[\W]\D\S\s\d"}
+        ]
+    });
+    let saved = vm2_panel::routing::validate::redaction_strict(Some(&config)).unwrap();
+    let mut text = json!("中文ABCD tag=a-b中文 .a+b 中１\u{3000} 3");
+    prepare_redacted_action_body(&json!({"redaction": saved}), &mut text).unwrap();
+    assert_eq!(
+        text,
+        "中文[REDACTED_CUSTOM_1] [REDACTED_CUSTOM_2]中文 [REDACTED_CUSTOM_3] [REDACTED_CUSTOM_4]"
+    );
+}
+
+#[test]
+fn panel_redaction_preserves_action_references_and_image_data_only() {
+    let routing = json!({"redaction": {
+        "enabled": true, "secrets": false, "personal": false,
+        "rules": [{"prefix": "file_"}, {"regex": "iVBORw0K"}]
+    }});
+    let mut body = json!({
+        "file_id": "file_abcdefgh", "file_ids": ["file_abcdefgh"],
+        "images": [{"image_url": "sediment://file_abcdefgh"}, {"image_url": "data:image/png;base64,iVBORw0K"}],
+        "prompt": "sediment://file_abcdefgh", "metadata": {"file_id": "file_abcdefgh"},
+        "tools": [{"arguments": {"file_id": "file_abcdefgh"}}], "name": "data: iVBORw0K"
+    });
+    let original = body.clone();
+    prepare_redacted_action_body(&routing, &mut body).unwrap();
+    for key in ["file_id", "file_ids", "images"] {
+        assert_eq!(body[key], original[key]);
+    }
+    for key in ["prompt", "metadata", "tools", "name"] {
+        assert!(body[key].to_string().contains("[REDACTED_"));
+    }
 }
 
 #[test]
