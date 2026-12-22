@@ -662,7 +662,10 @@ fn store_err(e: vm2_store::StoreError) -> KeyError {
     }
     match e {
         vm2_store::StoreError::Rejected {
-            code: code @ ("image_billing_inflight" | "image_key_binding_conflict"),
+            code:
+                code @ ("image_billing_inflight"
+                | "image_key_binding_conflict"
+                | "image_config_conflict"),
             message,
         } => KeyError::new(code, message).with_status(409),
         vm2_store::StoreError::Rejected { code, message } => KeyError::new(code, message),
@@ -996,7 +999,7 @@ where
     let ident = auth.identity();
     let admin = ident.role.as_str() == "admin";
     let filter_owner = if admin {
-        normalize_owner_id(
+        ks::normalize_key_owner_id(
             search_param(&meta.search, "owner_id")
                 .map(Value::String)
                 .as_ref(),
@@ -1063,7 +1066,7 @@ async fn build_key_list(
             image::add_policy(&mut view, r, pools);
         }
         if let Some(f) = filter_owner {
-            if normalize_owner_id(view.get("owner_id")).as_deref() != Some(f) {
+            if ks::normalize_key_owner_id(view.get("owner_id")).as_deref() != Some(f) {
                 continue;
             }
         }
@@ -1248,20 +1251,69 @@ async fn reset_quota(
     }
 }
 
+fn prepare_key_write(
+    state: &PanelState,
+    data: &PanelData,
+    auth: &AuthContext,
+    existing: Option<&Value>,
+    body: &mut Value,
+    deleting: bool,
+) -> Result<PanelData, KeyError> {
+    let mut prepared = data.clone();
+    if let Some(ext) = &state.extension
+        && let Some(hook) = ext.prepare_key(
+            crate::ext::KeyWriteContext {
+                auth,
+                existing,
+                deleting,
+            },
+            body,
+        )?
+    {
+        prepared.store = data.store.with_key_hook(hook);
+    }
+    Ok(prepared)
+}
+
 /// `DELETE /api/panel/api-keys/:id`.
 async fn delete_key(
     State(state): State<PanelState>,
     Extension(auth): Extension<AuthContext>,
+    Extension(meta): Extension<RequestMeta>,
     Path(id): Path<String>,
 ) -> Response {
     let data = match data_of(&state) {
         Ok(d) => d,
         Err(e) => return e.into_response(),
     };
-    if let Err(r) = owned(data, &auth, &id).await {
-        return *r;
-    }
-    match data.store.api_keys().remove(&id).await {
+    let current = match owned(data, &auth, &id).await {
+        Ok(r) => r,
+        Err(r) => return *r,
+    };
+    let data = match prepare_key_write(&state, data, &auth, Some(&current), &mut Value::Null, true)
+    {
+        Ok(d) => d,
+        Err(e) => return key_failure(e, None),
+    };
+    let repo = data.store.api_keys();
+    let deleted = if is_delegated(&auth) && current["key_mode"] == "image_only" {
+        let (key, pools) = match repo.panel_keys(Some(&id)).await {
+            Ok(mut keys) => match keys.pop() {
+                Some(row) => row,
+                None => return not_found(),
+            },
+            Err(_) => return key_failure(image::unavailable(), None),
+        };
+        let version = key.image_config_version(&pools);
+        if let Err(e) = image::check_version(&state, &auth, &version, meta.headers.get("if-match"))
+        {
+            return key_failure(e, None);
+        }
+        repo.remove_with_version(&id, Some(&version)).await
+    } else {
+        repo.remove(&id).await
+    };
+    match deleted {
         Ok(true) => {}
         Ok(false) => return not_found(),
         Err(e @ vm2_store::StoreError::Rejected { .. }) => return key_failure(store_err(e), None),
@@ -1461,16 +1513,24 @@ fn coerce_record(v: &Value) -> Result<ApiKeyRecord, KeyError> {
 async fn create_key(
     State(state): State<PanelState>,
     Extension(auth): Extension<AuthContext>,
+    permissions: Option<Extension<crate::app::IntegrationPermissions>>,
     body: Body,
 ) -> Response {
     let data = match data_of(&state) {
         Ok(d) => d,
         Err(e) => return e.into_response(),
     };
-    let body = match image::read_body(body).await {
+    let scoped = scoped_data(data, permissions);
+    let data = scoped.as_ref().unwrap_or(data);
+    let mut body = match image::read_body(body).await {
         Ok(body) => body,
         Err(e) => return key_failure(e, None),
     };
+    let prepared = match prepare_key_write(&state, data, &auth, None, &mut body, false) {
+        Ok(d) => d,
+        Err(e) => return key_failure(e, None),
+    };
+    let data = &prepared;
     if body["key_mode"] == "image_only" {
         return image::save(&state, data, &auth, body, None)
             .await
@@ -1960,11 +2020,23 @@ async fn apply_update(
     Ok(updated.as_ref().map(rec_json))
 }
 
+fn scoped_data(
+    data: &PanelData,
+    permissions: Option<Extension<crate::app::IntegrationPermissions>>,
+) -> Option<PanelData> {
+    let guard = permissions?.0.key_scope_guard?;
+    Some(PanelData {
+        store: data.store.with_key_scope_guard(guard),
+        ..data.clone()
+    })
+}
+
 /// `PATCH /api/panel/api-keys/:id`.
 async fn update_key(
     State(state): State<PanelState>,
     Extension(auth): Extension<AuthContext>,
     Extension(meta): Extension<RequestMeta>,
+    permissions: Option<Extension<crate::app::IntegrationPermissions>>,
     Path(id): Path<String>,
     body: Body,
 ) -> Response {
@@ -1972,14 +2044,42 @@ async fn update_key(
         Ok(d) => d,
         Err(e) => return e.into_response(),
     };
-    let current = match owned(data, &auth, &id).await {
-        Ok(r) => r,
-        Err(r) => return *r,
+    let scoped = scoped_data(data, permissions);
+    let data = scoped.as_ref().unwrap_or(data);
+    // Derive the PATCH exclusively from one row + bindings snapshot. Bind both this read and
+    // the dispatcher's earlier approval to the locked preimage, including for global editors.
+    let mut snapshot_data;
+    let (data, current, bound) = if is_delegated(&auth) {
+        let (key, ids) = match data.store.api_keys().panel_keys(Some(&id)).await {
+            Ok(mut rows) => match rows.pop() {
+                Some(row) => row,
+                None => return not_found(),
+            },
+            Err(_) => return crate::response::internal_error(),
+        };
+        let current = rec_json(&key);
+        if !panel_owns_key(&auth, &current) {
+            return not_found();
+        }
+        snapshot_data = data.clone();
+        snapshot_data.store = data.store.with_key_edit_snapshot(key, ids.clone());
+        (&snapshot_data, current, Some(ids))
+    } else {
+        let current = match owned(data, &auth, &id).await {
+            Ok(r) => r,
+            Err(r) => return *r,
+        };
+        (data, current, None)
     };
-    let body = match image::read_body(body).await {
+    let mut body = match image::read_body(body).await {
         Ok(body) => body,
         Err(e) => return key_failure(e, None),
     };
+    let prepared = match prepare_key_write(&state, data, &auth, Some(&current), &mut body, false) {
+        Ok(d) => d,
+        Err(e) => return key_failure(e, None),
+    };
+    let data = &prepared;
     if body
         .get("key_mode")
         .is_some_and(|mode| mode != &current["key_mode"])
@@ -1992,7 +2092,8 @@ async fn update_key(
     }
     if current["key_mode"] == "image_only" {
         // PR3's legacy quota-only PATCH uses USD here. It cannot alter the model or price policy.
-        if body.as_object().is_some_and(|map| map.len() == 1)
+        if !is_delegated(&auth)
+            && body.as_object().is_some_and(|map| map.len() == 1)
             && body["quota"].as_f64().is_some_and(|v| v >= 0.)
             && meta.headers.get("if-match").is_none()
         {
@@ -2051,7 +2152,7 @@ async fn update_key(
     if !admin && (cat == "api" || cat == "all") {
         return forbidden("key_category_forbidden", "只有管理员可以创建 API 直连密钥");
     }
-    match update_inner(data, &auth, admin, &id, &current, &body).await {
+    match update_inner(data, &auth, admin, &id, &current, &body, bound.as_deref()).await {
         Ok(r) => r,
         Err(e) => key_failure(e, None),
     }
@@ -2064,6 +2165,7 @@ async fn update_inner(
     id: &str,
     current: &Value,
     body: &Value,
+    bound: Option<&[String]>,
 ) -> Result<Response, KeyError> {
     let (sched_ids, legacy_ids) = pool_exists_maps(data).await?;
     let sched_exists = |pid: &str| sched_ids.iter().any(|p| p == pid);
@@ -2091,16 +2193,24 @@ async fn update_inner(
         ]
         .iter()
         .any(|key| has_own(body, key));
-    let body = if resource_edit && touches_scope {
-        let ids: Vec<_> = pools
+    let read_bindings;
+    let ids: &[String] = if let Some(bound) = bound {
+        bound
+    } else if (resource_edit && touches_scope) || (admin && touches_binding) {
+        read_bindings = pools
             .list_bindings_by_key(id)
             .await
             .map_err(store_err)?
             .into_iter()
             .map(|b| b.pool_id)
-            .collect();
+            .collect::<Vec<_>>();
+        &read_bindings
+    } else {
+        &[]
+    };
+    let body = if resource_edit && touches_scope {
         prepared = body.clone();
-        resources::normalize(&mut prepared, admin, current, &ids, &sched_ids, false)?;
+        resources::normalize(&mut prepared, admin, current, ids, &sched_ids, false)?;
         &prepared
     } else {
         body
@@ -2110,20 +2220,7 @@ async fn update_inner(
             .then(|| resources::binding(body))
             .transpose()?
     } else if admin && touches_binding {
-        let cur_bindings: Vec<String> = pools
-            .list_bindings_by_key(id)
-            .await
-            .map_err(store_err)?
-            .into_iter()
-            .map(|b| b.pool_id)
-            .collect();
-        ks::normalize_key_pool_binding_input(
-            body,
-            Some(current),
-            &cur_bindings,
-            true,
-            &sched_exists,
-        )?
+        ks::normalize_key_pool_binding_input(body, Some(current), ids, true, &sched_exists)?
     } else {
         None
     };
@@ -2518,6 +2615,7 @@ mod p0_keys_cache_tests {
 
     fn session_auth(user: &str, role: &str, user_id: &str) -> AuthContext {
         AuthContext {
+            scope: None,
             kind: AuthKind::Session,
             user: Some(user.to_owned()),
             role: Some(role.to_owned()),
@@ -3251,6 +3349,7 @@ mod p0_keys_cache_tests {
                 State(state.clone()),
                 Extension(session_auth("alice", "user", "u-a")),
                 Extension(meta_with("", None)),
+                None,
                 Path(id.to_owned()),
                 Body::from(patch.to_string()),
             )
@@ -3508,6 +3607,169 @@ mod p0_keys_cache_tests {
                 .name
                 .as_deref(),
             Some("renamed")
+        );
+
+        // The same panel handler with a request-scoped extension. The hook sees the
+        // updated row through its transaction; a rejection rolls back both changes.
+        use vm2_store::repos::api_keys::{KeyMutation, KeyWriteHook};
+        struct Hook {
+            reject: bool,
+            committed: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl KeyWriteHook for Hook {
+            fn before_in_tx<'a>(
+                &'a self,
+                tx: &'a tokio_postgres::Transaction<'_>,
+                op: KeyMutation,
+                key: &'a ApiKeyRecord,
+            ) -> vm2_store::repos::api_keys::KeyHookFuture<'a> {
+                Box::pin(async move {
+                    if op == KeyMutation::Update && self.reject {
+                        let old = tx
+                            .query_one("SELECT name FROM api_keys WHERE id=$1", &[&key.id])
+                            .await?
+                            .get::<_, String>(0);
+                        assert_eq!(old, "prepared");
+                    }
+                    Ok(())
+                })
+            }
+            fn in_tx<'a>(
+                &'a self,
+                tx: &'a tokio_postgres::Transaction<'_>,
+                op: KeyMutation,
+                key: &'a ApiKeyRecord,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = vm2_store::error::Result<()>> + Send + 'a>,
+            > {
+                Box::pin(async move {
+                    let n = tx
+                        .execute(
+                            "INSERT INTO ext_key_events SELECT id, name FROM api_keys WHERE id=$1",
+                            &[&key.id],
+                        )
+                        .await?;
+                    assert_eq!(n, 1);
+                    if self.reject {
+                        return Err(vm2_store::StoreError::rejected(
+                            "policy_rejected",
+                            "rejected",
+                        ));
+                    }
+                    assert!(matches!(
+                        op,
+                        KeyMutation::Create | KeyMutation::Update | KeyMutation::Delete
+                    ));
+                    Ok(())
+                })
+            }
+            fn after_commit(&self, _: &str, _: KeyMutation) {
+                self.committed
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        struct ExtensionProbe(Arc<std::sync::atomic::AtomicUsize>);
+        impl crate::ext::PanelExtension for ExtensionProbe {
+            fn key_view(&self, _: &AuthContext, meta: &RequestMeta) -> Option<crate::ext::KeyView> {
+                if meta.search != "?probe" {
+                    return None;
+                }
+                Some(Box::new(|row| {
+                    row["decorated"] = json!(true);
+                    row["name"] == "prepared"
+                }))
+            }
+            fn prepare_key(
+                &self,
+                _: crate::ext::KeyWriteContext<'_>,
+                body: &mut Value,
+            ) -> Result<Option<Arc<dyn KeyWriteHook>>, KeyError> {
+                let reject = body["name"] == "rollback";
+                if body["name"] == "prepare" {
+                    body["name"] = json!("prepared");
+                }
+                Ok(Some(Arc::new(Hook {
+                    reject,
+                    committed: self.0.clone(),
+                })))
+            }
+        }
+        db.batch_execute("CREATE TABLE ext_key_events(id text, name text)")
+            .await
+            .unwrap();
+        let commits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let state = PanelStateBuilder::new(
+            PanelConfig::from_env(Env::from_pairs([("KIN_API_KEY", "sk-p0-keys-master")])),
+            Arc::new(MemorySettings::new()),
+            Arc::new(MemoryUsers::new()),
+            Arc::new(MemorySessions::new()),
+        )
+        .extension(Arc::new(ExtensionProbe(commits.clone())))
+        .data(PanelData::new(store.clone(), Arc::new(OneOpenAiSlot)))
+        .build();
+        let hooked = crate::app::panel_app(state);
+        let change = |method: &str, path: &str, body: Value| {
+            let req = Request::builder()
+                .method(method)
+                .uri(path)
+                .header("authorization", "Bearer sk-p0-keys-master")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let router = hooked.clone();
+            async move { read_res(router.oneshot(req).await.unwrap()).await }
+        };
+        let (status, _, _, created) = change(
+            "POST",
+            path,
+            json!({"name":"prepare","access_mode":"scoped","platforms":["openai"]}),
+        )
+        .await;
+        assert!(status.is_success(), "{}", created["error"]);
+        let hook_id = created["item"]["id"].as_str().unwrap();
+        let hook_path = format!("{path}/{hook_id}");
+        let (_, _, _, filtered) = change("GET", &format!("{path}?probe"), json!({})).await;
+        assert_eq!(filtered["total"], 1);
+        assert_eq!(filtered["keys"][0]["decorated"], true);
+        let (_, _, _, normal) = change("GET", path, json!({})).await;
+        assert!(
+            normal["keys"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|key| key.get("decorated").is_none())
+        );
+        assert!(
+            !change("PATCH", &hook_path, json!({"name":"rollback"}))
+                .await
+                .0
+                .is_success()
+        );
+        assert_eq!(
+            store
+                .api_keys()
+                .get_by_id(hook_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .name
+                .as_deref(),
+            Some("prepared")
+        );
+        assert!(
+            change("PATCH", &hook_path, json!({"name":"updated"}))
+                .await
+                .0
+                .is_success()
+        );
+        assert!(change("DELETE", &hook_path, json!({})).await.0.is_success());
+        assert_eq!(commits.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(
+            db.query_one("SELECT count(*) FROM ext_key_events", &[])
+                .await
+                .unwrap()
+                .get::<_, i64>(0),
+            3
         );
 
         if let Ok(c) = admin.get().await {

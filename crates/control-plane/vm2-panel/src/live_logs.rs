@@ -868,6 +868,11 @@ pub fn entry_belongs_to_owner(e: &Value, owner: Option<&str>, keys: &HashSet<Str
     let Some(owner) = owner.map(js_trim).filter(|o| !o.is_empty()) else {
         return true;
     };
+    if let Some(ids) = vm2_store::usage_logs_view::owner_key_scope(owner) {
+        return e["api_key_id"]
+            .as_str()
+            .is_some_and(|k| ids.iter().any(|id| id == k));
+    }
     let is = |k: &str| {
         e.get(k)
             .filter(|v| !v.is_null())

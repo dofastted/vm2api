@@ -26,7 +26,6 @@ class GenerationConfigTest(unittest.TestCase):
         self.instance.last_inference = {}
         self.instance.payload_version = "test-fixture"
         self.instance.operation_account = lambda *_args, **_kwargs: (10000, None, ((), b""))
-        self.instance._clear_eligibility_on_inference_success_locked = lambda _identifier: None
         self.forwarded = []
 
         # Stub only the worker execution boundary; stream_infer, _begin_infer and

@@ -429,6 +429,7 @@ async fn image_key_pool_writes_require_an_atomic_editor_transaction() {
         proxies: None,
         cluster: None,
         cluster_cache: Default::default(),
+        machines: None,
     }))
     .data(vm2_panel::services::PanelData::new(
         store.clone(),

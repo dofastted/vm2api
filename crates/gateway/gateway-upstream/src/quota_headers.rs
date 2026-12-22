@@ -2638,7 +2638,9 @@ pub(crate) fn apply_response_at(
             .auth_dead_reason
             .unwrap_or_else(|| CompactString::const_new("auth_dead"))
     });
-    if status == StatusCode::FORBIDDEN && node_key.starts_with("gemini_env:") {
+    if suppress_wording_ban_lock || engine.uses_gemini_model_test(&node_key) {
+        auth_dead_reason = None;
+    } else if status == StatusCode::FORBIDDEN && node_key.starts_with("gemini_env:") {
         // Passive telemetry precedes the release report. Use the same specific
         // evidence here so that the first observation cannot install a reauth lock.
         let class = classify_gemini_upstream_response(status, headers, body_snippet, now_ms);
@@ -2654,9 +2656,6 @@ pub(crate) fn apply_response_at(
             "gemini_client_unsupported" => Some(CompactString::const_new("client_unsupported")),
             _ => auth_dead_reason,
         };
-    }
-    if suppress_wording_ban_lock {
-        auth_dead_reason = None;
     }
 
     let has_any = util_5h.is_some()

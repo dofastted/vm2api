@@ -1134,7 +1134,7 @@ pub async fn live_credentials(
         Box::pin(async move {
             let id = vm.get("id").map(to_js_string).unwrap_or_default();
             let home = root.join("vms").join(&id).join("cli-home");
-            let file = tokio::task::spawn_blocking(move || {
+            let file = vm2_panel::swr::spawn_blocking_load(move || {
                 vm2_oauth::credfile::read_slot_credential_identity(&home)
             })
             .await
@@ -1300,15 +1300,19 @@ impl LiveListInputs {
             if !want_runtime {
                 return (None, timed(t));
             }
-            let m = self.store.account_runtime().list().await.ok().map(|rows| {
-                let mut m = HashMap::new();
-                for r in rows {
-                    if let (Some(id), Ok(v)) = (r.account_id.clone(), serde_json::to_value(&r)) {
-                        m.insert(id, v);
-                    }
+            let m = match self.store.account_runtime().list().await {
+                Ok(rows) => rows
+                    .into_iter()
+                    .map(|row| {
+                        let id = row.account_id.clone()?;
+                        Some((id, serde_json::to_value(row).ok()?))
+                    })
+                    .collect::<Option<HashMap<_, _>>>(),
+                Err(_) => {
+                    tracing::warn!("[panel] account_runtime list failed, snapshot is incomplete");
+                    None
                 }
-                m
-            });
+            };
             (m, timed(t))
         };
         let want_identities = i.slot_identities.is_none();
@@ -1421,7 +1425,8 @@ impl LiveListInputs {
             ));
         }
         i.phase_ms.push(("sched", sched_ms));
-        if runtime.is_some() {
+        if want_runtime {
+            i.runtime_unavailable = runtime.is_none();
             i.runtime_by_id = runtime;
         }
         i.phase_ms.push(("runtime", runtime_ms));
@@ -1466,7 +1471,7 @@ impl ProcessDashboardFacts {
     pub(crate) async fn pool_snapshot_async(&self) -> Option<Value> {
         let (vms, pool) = tokio::join!(self.slots.list_views(), self.pool_rows());
         let nodes = self.cluster_nodes.nodes();
-        tokio::task::spawn_blocking(move || {
+        vm2_panel::swr::spawn_blocking_load(move || {
             let anthropic =
                 |_p: &vm2_slot::jscompat_local::json::JsObject| -> Option<Value> { None };
             let input = vm2_panel::handlers::proxy_view::SnapshotInput {
@@ -1488,7 +1493,7 @@ impl ProcessDashboardFacts {
     async fn proxy_snapshot_async(&self) -> Option<Value> {
         let (vms, pool) = tokio::join!(self.slots.list_views(), self.pool_rows());
         let nodes = self.cluster_nodes.nodes();
-        tokio::task::spawn_blocking(move || {
+        vm2_panel::swr::spawn_blocking_load(move || {
             let anthropic =
                 |_p: &vm2_slot::jscompat_local::json::JsObject| -> Option<Value> { None };
             let input = vm2_panel::handlers::proxy_view::SnapshotInput {
@@ -1622,14 +1627,29 @@ impl vm2_panel::p10::dashboard::DashboardFacts for ProcessDashboardFacts {
         _active: Option<&str>,
         bypass: bool,
     ) -> Vec<Value> {
-        let records = self.slot_data.records().await;
+        self.vm_snapshot(listed, _active, bypass).await.0
+    }
+
+    async fn vm_snapshot(
+        &self,
+        listed: Vec<Value>,
+        _active: Option<&str>,
+        bypass: bool,
+    ) -> (Vec<Value>, bool) {
+        let (records, complete) = self.slot_data.records_snapshot().await;
         let inputs = self.slot_data.inputs(&records, bypass).await;
         let now = now_ms();
         let by_id: HashMap<String, &Value> = records
             .iter()
             .filter_map(|r| r.get("id").map(|id| (to_js_string(id), r)))
             .collect();
-        listed
+        let complete = complete
+            && !inputs.runtime_unavailable
+            && by_id.len() == listed.len()
+            && listed
+                .iter()
+                .all(|s| s["id"].as_str().is_some_and(|id| by_id.contains_key(id)));
+        let views = listed
             .into_iter()
             .map(|s| {
                 let id = s.get("id").map(to_js_string).unwrap_or_default();
@@ -1643,7 +1663,8 @@ impl vm2_panel::p10::dashboard::DashboardFacts for ProcessDashboardFacts {
                 };
                 vm2_panel::handlers::slots::view::enrich_vm(&summary, &inputs, "admin", now)
             })
-            .collect()
+            .collect();
+        (views, complete)
     }
 
     fn host_stats(&self) -> Value {

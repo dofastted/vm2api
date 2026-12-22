@@ -400,8 +400,8 @@ try:
         },
         fake_handler,
     )
-    assert (state, code) == ("failed", "gemini_account_verification_required"), (state, code)
-    assert fake_handler.sent == (403, "gemini_account_verification_required", None), fake_handler.sent
+    assert (state, code) == ("failed", "gemini_inference_failed"), (state, code)
+    assert fake_handler.sent == (502, "gemini_inference_failed", "native turn failed"), fake_handler.sent
 finally:
     host_mod.check_root_owned = orig_check
 
@@ -500,6 +500,7 @@ tos_with_appeal = native._map_worker_error(
     {
         "error": {
             "code": "gemini_account_verification_required",
+            "upstream_reason": "TOS_VIOLATION",
             "message": "This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.",
             "upstream_status": 403,
             "validation_url": "https://forms.gle/hGzM9MEUv2azZsrb9",

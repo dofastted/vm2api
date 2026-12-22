@@ -367,15 +367,11 @@ impl GeminiPanel {
                 let _ = s.apply_from_body(id, &body, next_owner.as_deref(), "manual");
             }
             let mut merged = previous_prefs.as_object().cloned().unwrap_or_default();
-            merged.insert(
-                "unschedulable".into(),
-                self.deps.prefs.get(id)["unschedulable"].clone(),
-            );
-            if proxy_changed || pref_patch.get("schedulable") == Some(&Value::Bool(true)) {
-                merged.insert("unschedulable".into(), Value::Null);
-            }
             for (k, v) in &pref_patch {
                 merged.insert(k.clone(), v.clone());
+            }
+            if pref_patch.get("schedulable") == Some(&Value::Bool(true)) {
+                self.retest(id, None, None).await?;
             }
             self.deps.prefs.patch(id, &merged).map_err(prefs_err)?;
             if let (Some(o), Some(owners)) = (&owner_change, self.deps.owners.as_ref()) {
@@ -497,19 +493,12 @@ impl GeminiPanel {
                 }
             }
             let mut merged = previous_prefs.as_object().cloned().unwrap_or_default();
-            merged.insert(
-                "unschedulable".into(),
-                self.deps.prefs.get(id)["unschedulable"].clone(),
-            );
             if !restored {
                 merged.insert("schedulable".into(), Value::Bool(false));
             }
             let _ = self.deps.prefs.patch(id, &merged);
             self.deps.scheduler.invalidate_catalog_cache();
             return Err(err);
-        }
-        if pref_patch.get("schedulable") == Some(&Value::Bool(true)) {
-            self.deps.scheduler.clear_permanent_ban(id).await;
         }
         if pref_patch.contains_key("display_name") {
             let name = pref_patch
@@ -527,8 +516,8 @@ impl GeminiPanel {
         }
         if pref_patch.contains_key("schedulable") {
             let now = self.deps.prefs.resolved(id);
-            let healthy = now.get("schedulable") != Some(&Value::Bool(false))
-                && !now.get("unschedulable").is_some_and(truthy);
+            let healthy =
+                now.get("schedulable") != Some(&Value::Bool(false)) && self.model_available(id);
             self.deps.slot_sync.lifecycle_event(obj([
                 ("fn", Value::from("onCredentialStateChange")),
                 ("slotId", Value::from(gemini_slot_id(id))),
@@ -560,6 +549,6 @@ fn single(k: &str, v: Value) -> Map<String, Value> {
     m
 }
 
-fn prefs_err(e: crate::prefs::PrefsError) -> PanelError {
+pub(super) fn prefs_err(e: crate::prefs::PrefsError) -> PanelError {
     crate::gemini_host::GeminiError::with_message(e.code, 400, &e.message).into()
 }

@@ -332,6 +332,10 @@ pub struct NodeMutable {
     /// `hard_fault_cooldown`; non-`DataPlane` telemetry cannot flip `schedulable` back to `true`
     /// (only `DataPlane` or `/internal/v1/admin/unrest` may clear it).
     pub dataplane_locked_unschedulable: bool,
+    /// Snapshot of the reducer, published under the admission lock. The operator
+    /// switch remains in schedulable and is independent of a model test.
+    pub gemini_health: Option<std::sync::Arc<credential_health::GeminiHealth>>,
+    pub gemini_recheck: Option<CompactString>,
     /// Repeated writes of the same reason must invalidate an in-flight success verdict.
     pub credential_lock_generation: u64,
     /// An operator stop can precede or follow a concurrent inference rejection.
@@ -515,6 +519,8 @@ impl Default for NodeMutable {
             schedulable: true,
             unschedulable_reason: None,
             dataplane_locked_unschedulable: false,
+            gemini_health: None,
+            gemini_recheck: None,
             credential_lock_generation: 0,
             gemini_operator_stop: None,
             active_hours_ok: true,
@@ -621,11 +627,12 @@ impl NodeMutable {
             .is_some_and(|until| *until > now_ms)
     }
 
-    /// Clearing a credential restriction must leave a separate operator stop in force.
     pub(crate) fn clear_credential_lock(&mut self) {
         self.dataplane_locked_unschedulable = false;
-        self.schedulable = self.gemini_operator_stop.is_none();
-        self.unschedulable_reason = self.gemini_operator_stop.clone();
+        if self.gemini_health.is_none() {
+            self.schedulable = self.gemini_operator_stop.is_none();
+            self.unschedulable_reason = self.gemini_operator_stop.clone();
+        }
     }
 
     /// Only telemetry latches observed before the verdict can recover on success.
@@ -640,6 +647,15 @@ impl NodeMutable {
         {
             self.clear_credential_lock();
         }
+    }
+
+    pub fn effective_reason(&self) -> Option<CompactString> {
+        if let Some(health) = &self.gemini_health {
+            if let Some(reason) = health.reason.as_deref().or(health.runtime_fault.as_deref()) {
+                return Some(reason.into());
+            }
+        }
+        self.unschedulable_reason.clone()
     }
 
     /// Start (or restart) the fixed 30s transient ban; any earlier hold / probe is superseded.
@@ -735,6 +751,9 @@ impl NodeMutable {
 
     #[inline]
     pub fn effective_schedulable(&self) -> bool {
+        if let Some(health) = &self.gemini_health {
+            return self.schedulable && health.available();
+        }
         self.schedulable
             || (self.bypass_crag_license_gate
                 && !self.dataplane_locked_unschedulable
@@ -1009,7 +1028,10 @@ impl NodeMutable {
         let prev_eff_sched = self.effective_schedulable();
         let prev_eff_lic = self.effective_crag_license_ok();
 
-        if source != TelemetrySource::DataPlane && upd.node_key.starts_with("gemini_env:") {
+        if self.gemini_health.is_none()
+            && source != TelemetrySource::DataPlane
+            && upd.node_key.starts_with("gemini_env:")
+        {
             if upd.schedulable == Some(true) {
                 self.gemini_operator_stop = None;
             } else if upd.schedulable == Some(false) {
@@ -1037,7 +1059,14 @@ impl NodeMutable {
         let reauth_locked = self.dataplane_locked_unschedulable
             && self.unschedulable_reason.as_deref() == Some("reauth_required")
             && upd.node_key.starts_with("gemini_env:");
-        if control_plane_only {
+        if self.gemini_health.is_some() {
+            if source != TelemetrySource::DataPlane {
+                if let Some(enabled) = upd.schedulable {
+                    self.schedulable = enabled;
+                    self.unschedulable_reason = upd.unschedulable_reason.clone().flatten();
+                }
+            }
+        } else if control_plane_only {
             // Only lock out ControlPlane `schedulable=true` writes when the Rust DataPlane itself
             // set the hard-unschedulable lock. A ControlPlane-written auth reason such as
             // `oauth_revoked` must stay clearable by ControlPlane once credentials are re-imported.

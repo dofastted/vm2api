@@ -694,6 +694,25 @@ impl SchedulerEngine {
         // Bind under each node lock before publishing. Old snapshots must pass both
         // the node and snapshot checks during this interval.
         for node in &indexed.raw.nodes {
+            if node.node_type == NodeType::GeminiEnv {
+                let _guard = self.health_tracker.lock_codex(&node.node_key);
+                let rt = self.get_or_ensure_node_state(&node.node_key);
+                let binding = indexed.raw.gemini_turn_bindings.get(&node.node_key);
+                let verdict = self
+                    .health_tracker
+                    .bind_gemini(&node.node_key, binding, now);
+                let mut st = rt.inner.lock();
+                if st.gemini_health.is_some() != verdict.is_some() {
+                    st.gemini_recheck = None;
+                    if st.dataplane_locked_unschedulable {
+                        st.dataplane_locked_unschedulable = false;
+                        st.unschedulable_reason = None;
+                        st.schedulable = true;
+                    }
+                }
+                st.gemini_health = verdict.and_then(|v| v.gemini).map(Arc::new);
+                st.sync_fast(&rt.fast);
+            }
             if let Some(grant) = indexed.codex_grant(&node.node_key) {
                 let _guard = self.health_tracker.lock_codex(&node.node_key);
                 // Re-reading an unmirrored file must not undo a PG binding.
@@ -774,6 +793,9 @@ impl SchedulerEngine {
     fn hydrate_penalties(&self, active_penalties: &[NodePenaltyDto], now: u64) -> usize {
         let mut penalties_loaded = 0usize;
         for p in active_penalties {
+            if self.health_tracker.uses_gemini_model_test(&p.node_key) {
+                continue;
+            }
             if !p.permanent && p.cooldown_until_ms <= now {
                 continue;
             }
@@ -1122,14 +1144,9 @@ impl SchedulerEngine {
             let health_mode = node_type
                 .map(|nt| snap.raw.credential_health.mode_for_node_type(nt))
                 .unwrap_or(CredentialHealthMode::Off);
-            // The standalone Node client sends unscoped batches (Full). A clean
-            // account snapshot is not proof that a quarantined Gemini worker
-            // is ready. Keep explicit DataPlane updates and other providers as-is.
-            let gemini_full = source == TelemetrySource::Full
-                && node_type == Some(NodeType::GeminiEnv)
-                && health_mode == CredentialHealthMode::Enforce;
             let allow_enable = if health_mode != CredentialHealthMode::Off
-                && (source == TelemetrySource::ControlPlane || gemini_full)
+                && !self.health_tracker.uses_gemini_model_test(&upd.node_key)
+                && source == TelemetrySource::ControlPlane
                 && upd.schedulable == Some(true)
             {
                 self.health_tracker
@@ -1191,7 +1208,7 @@ impl SchedulerEngine {
                 continue;
             };
             if health_mode == CredentialHealthMode::Enforce
-                && (source == TelemetrySource::ControlPlane || gemini_full)
+                && source == TelemetrySource::ControlPlane
             {
                 let _guard = self.health_tracker.lock_codex(&upd.node_key);
                 if let Some(v) = self.health_tracker.verdict_for(&upd.node_key, now) {

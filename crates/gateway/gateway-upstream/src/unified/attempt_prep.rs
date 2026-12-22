@@ -1128,7 +1128,12 @@ impl FailoverRunner {
             session_id_source: acq.effective_session_id_source.cloned(),
             raw_session_id: acq.raw_session_id.map(Into::into),
             parent_session_id: acq.effective_parent_session_id.cloned(),
-            is_ephemeral_probe: acq.is_ephemeral_probe,
+            is_ephemeral_probe: acq.is_ephemeral_probe
+                || acq.panel_diagnostics
+                    && acq
+                        .pinned_node_key
+                        .as_ref()
+                        .is_some_and(|key| self.engine().uses_gemini_model_test(key)),
             no_queue: disable_queue,
             is_admin_diagnostic: acq.panel_diagnostics,
             pin_node_key: acq.pinned_node_key.cloned(),
@@ -1158,6 +1163,13 @@ impl FailoverRunner {
                     .min(u64::MAX as u128) as u64,
             ),
         };
+        let overlay = self
+            .fleet_store()
+            .scope_overlay()
+            .and_then(|ext| ext.resolve(&acq.ctx.api_key, &self.engine().config_snapshot().raw));
+        if let Some(overlay) = overlay {
+            overlay.narrow(&mut req.api_key_scope);
+        }
         if acq.ctx.api_key.has_resource_scope() {
             let snapshot = self.engine().config_snapshot();
             // A trusted account pool cannot move an existing file or Response to another slot.

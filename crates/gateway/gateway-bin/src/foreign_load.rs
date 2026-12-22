@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use vm2_core::jscompat_local::json::{js_keys, parse, stringify};
 use vm2_core::jscompat_local::time::now_millis;
 use vm2_core::jscompat_local::value::to_number;
@@ -330,15 +330,22 @@ impl LoadReader {
     ) -> Self {
         let fl = foreign.clone();
         let task = tokio::spawn(async move {
-            let started = now_millis();
             let (mut seen, mut stale, mut last_fresh) = (false, false, 0f64);
+            // A live peer rewrites the file at least every heartbeat. Judge "gone" by that, on the
+            // monotonic clock: `at` may be unreadable, or in the future after a clock change.
+            let (mut last_body, mut last_change) = (Vec::new(), Instant::now());
             let mut on_gone = on_gone;
             let stale_ms = timings.stale.as_millis() as f64;
-            let gone_ms = timings.gone.as_millis() as f64;
             loop {
                 let now = now_millis();
                 let (doc, missing) = match std::fs::read(&file) {
-                    Ok(bytes) => (parse(&String::from_utf8_lossy(&bytes)).ok(), false),
+                    Ok(bytes) => {
+                        let doc = parse(&String::from_utf8_lossy(&bytes)).ok();
+                        if bytes != last_body {
+                            (last_body, last_change) = (bytes, Instant::now());
+                        }
+                        (doc, false)
+                    }
                     Err(e) => (None, e.kind() == std::io::ErrorKind::NotFound),
                 };
                 let at = doc.as_ref().map(|d| to_number(d.get("at")));
@@ -371,12 +378,12 @@ impl LoadReader {
                     sink.stdout(&events::handover_load("handover-load-stale", extra));
                 }
                 if on_gone.is_some() {
-                    let gone = if seen {
-                        missing || now - last_fresh > gone_ms
+                    let limit = if seen {
+                        timings.stale + timings.gone
                     } else {
-                        now - started > gone_ms
+                        timings.gone
                     };
-                    if gone {
+                    if (missing && !last_body.is_empty()) || last_change.elapsed() > limit {
                         if let Some(cb) = on_gone.take() {
                             cb();
                         }

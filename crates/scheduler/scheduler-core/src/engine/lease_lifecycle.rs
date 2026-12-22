@@ -220,6 +220,12 @@ impl SchedulerEngine {
             lease_id: lease_id.clone(),
             lease_ttl_ms: self.opts.lease_ttl_ms,
             selected_node: SelectedNodeInfo {
+                gemini_binding: snap
+                    .raw
+                    .gemini_turn_bindings
+                    .get(&slot.node_key)
+                    .cloned()
+                    .map(Box::new),
                 codex_grant: snap.codex_grant(&slot.node_key).unwrap_or_default(),
                 node_key: slot.node_key.clone(),
                 node_type: slot.node_type,
@@ -825,6 +831,7 @@ impl SchedulerEngine {
                     .mode_for_node_type(lease.node_type);
                 let _guard = self.health_tracker.lock_codex(&lease.node_key);
                 if mode != CredentialHealthMode::Off
+                    && !self.uses_gemini_model_test(&lease.node_key)
                     && self
                         .health_tracker
                         .accepts(&lease.node_key, &lease.codex_grant)

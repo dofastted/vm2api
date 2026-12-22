@@ -518,7 +518,7 @@ pub(super) fn push_pre_commit_auth_dead_telemetry(
     node_key: &NodeKey,
     pending: &PendingAttemptFailure,
 ) {
-    if !pending.auth_dead {
+    if !pending.auth_dead || engine.uses_gemini_model_test(node_key) {
         return;
     }
     let reason = pending

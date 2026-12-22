@@ -1444,27 +1444,24 @@ async fn per_slot_start_normalizes_socks5_proxy_url_in_codex_kernel_json() {
         .unwrap();
 }
 
-/// End-to-end pure Rust control plane Codex closure:
-/// create Codex host slot (`SlotLifecycle::create` + `BodyFactory`) -> panel projection
-/// (`summarize_vm_with_routing`) -> shared `CodexKernelSupervisor` registration + `CredentialPut`
-/// + `account_health` + `ops/refresh` -> `stop` + `delete` (no `CodexUnsupported` / `invalid_runtime_type`).
-#[tokio::test]
-async fn codex_pure_rust_create_project_register_refresh_delete_closure() {
+/// A real `SlotLifecycle` over `root` whose runtime drives `sup`.
+mod codex_lifecycle {
+    use super::*;
     use vm2_slot::jscompat_local::json::{JsObject, JsValue};
     use vm2_slot::json_bridge::to_serde;
-    use vm2_slot::lifecycle::create::{BodyFactory, Caller, CreateDefaults, CreateEnv, CreateSpec};
+    use vm2_slot::lifecycle::create::CreateEnv;
     use vm2_slot::lifecycle::remove::IdentitySource;
     use vm2_slot::lifecycle::{
         Boot, BoxFut, CredentialPort, Deps, Destroy, Diagnosis, ExitPort, Halt, LifecycleSink,
-        PanelPort, Reloaded, SchedulerPort, SlotCmd, SlotLifecycle, SlotRuntime, StepError,
-        VmPgMirror, WatchdogPort,
+        PanelPort, Reloaded, SchedulerPort, SlotLifecycle, SlotRuntime, StepError, VmPgMirror,
+        WatchdogPort,
     };
     use vm2_slot::machine_spec::{MachineRandom, SystemRandom};
     use vm2_slot::trash::SlotTrash;
     use vm2_slot::util::SystemClock;
     use vm2_slot::vm_file::VmStore;
 
-    struct E2eEnv;
+    pub(super) struct E2eEnv;
     impl CreateEnv for E2eEnv {
         fn probe_kvm<'a>(&'a self) -> BoxFut<'a, Result<(), String>> {
             Box::pin(async { Ok(()) })
@@ -1519,9 +1516,13 @@ async fn codex_pure_rust_create_project_register_refresh_delete_closure() {
         }
     }
 
+    /// Runs with the slot id inside `power_on`, right before the runtime start.
+    pub(super) type BeforeStart = Box<dyn Fn(&str) + Send + Sync>;
+
     struct SupRuntime {
         sup: Arc<CodexKernelSupervisor>,
         routing: Value,
+        before_start: Option<BeforeStart>,
     }
     impl SlotRuntime for SupRuntime {
         fn start_ready<'a>(
@@ -1634,7 +1635,10 @@ async fn codex_pure_rust_create_project_register_refresh_delete_closure() {
         fn check_crag_license(&self, _vm: &JsObject) -> Result<(), StepError> {
             Ok(())
         }
-        fn fill_timezone<'a>(&'a self, _vm_id: &'a str) -> BoxFut<'a, ()> {
+        fn fill_timezone<'a>(&'a self, vm_id: &'a str) -> BoxFut<'a, ()> {
+            if let Some(hook) = &self.before_start {
+                hook(vm_id);
+            }
             Box::pin(async {})
         }
         fn wait_drained<'a>(&'a self, _vm: &'a JsObject) -> BoxFut<'a, Result<(), StepError>> {
@@ -1751,6 +1755,59 @@ async fn codex_pure_rust_create_project_register_refresh_delete_closure() {
         }
     }
 
+    pub(super) fn build(root: &Path, sup: Arc<CodexKernelSupervisor>) -> Arc<SlotLifecycle> {
+        build_with(root, sup, None)
+    }
+
+    pub(super) fn build_with(
+        root: &Path,
+        sup: Arc<CodexKernelSupervisor>,
+        before_start: Option<BeforeStart>,
+    ) -> Arc<SlotLifecycle> {
+        let clock = Arc::new(SystemClock);
+        let root_str = root.to_string_lossy().to_string();
+        let store = Arc::new(VmStore::new(root_str.clone(), clock.clone()));
+        let noop = Arc::new(Noop);
+        SlotLifecycle::new(Deps {
+            project_root: root_str,
+            store: store.clone(),
+            trash: Arc::new(SlotTrash::new(
+                root.to_string_lossy().to_string(),
+                clock.clone(),
+            )),
+            runtime: Arc::new(SupRuntime {
+                sup,
+                routing: json!({}),
+                before_start,
+            }),
+            exit: Arc::new(E2eExit(store.clone())),
+            mirror: noop.clone(),
+            events: noop.clone(),
+            scheduler: noop.clone(),
+            watchdog: noop.clone(),
+            credentials: noop.clone(),
+            panel: noop.clone(),
+            identity: noop,
+            clock,
+            env: vm2_slot::env::SlotEnv::empty(),
+            recover_settle_ms: 0,
+            cluster: None,
+        })
+    }
+}
+
+/// End-to-end pure Rust control plane Codex closure:
+/// create Codex host slot (`SlotLifecycle::create` + `BodyFactory`) -> panel projection
+/// (`summarize_vm_with_routing`) -> shared `CodexKernelSupervisor` registration + `CredentialPut`
+/// + `account_health` + `ops/refresh` -> `stop` + `delete` (no `CodexUnsupported` / `invalid_runtime_type`).
+#[tokio::test]
+async fn codex_pure_rust_create_project_register_refresh_delete_closure() {
+    use codex_lifecycle::E2eEnv;
+    use vm2_slot::jscompat_local::json::{JsObject, JsValue};
+    use vm2_slot::json_bridge::to_serde;
+    use vm2_slot::lifecycle::SlotCmd;
+    use vm2_slot::lifecycle::create::{BodyFactory, Caller, CreateDefaults, CreateSpec};
+
     let _spawn_guard = TEST_FORK_LISTENER_GATE.read().await;
     let root_guard = short_test_root("cp-e2e");
     let root = root_guard.0.clone();
@@ -1764,34 +1821,8 @@ async fn codex_pure_rust_create_project_register_refresh_delete_closure() {
     sup_inner.bin_override = Some(bin);
     let sup = Arc::new(sup_inner);
 
-    let clock = Arc::new(SystemClock);
-    let root_str = root.to_string_lossy().to_string();
-    let store = Arc::new(VmStore::new(root_str.clone(), clock.clone()));
-    let noop = Arc::new(Noop);
-    let lc = SlotLifecycle::new(Deps {
-        project_root: root_str,
-        store: store.clone(),
-        trash: Arc::new(SlotTrash::new(
-            root.to_string_lossy().to_string(),
-            clock.clone(),
-        )),
-        runtime: Arc::new(SupRuntime {
-            sup: Arc::clone(&sup),
-            routing: json!({}),
-        }),
-        exit: Arc::new(E2eExit(store.clone())),
-        mirror: noop.clone(),
-        events: noop.clone(),
-        scheduler: noop.clone(),
-        watchdog: noop.clone(),
-        credentials: noop.clone(),
-        panel: noop.clone(),
-        identity: noop,
-        clock,
-        env: vm2_slot::env::SlotEnv::empty(),
-        recover_settle_ms: 0,
-        cluster: None,
-    });
+    let lc = codex_lifecycle::build(&root, Arc::clone(&sup));
+    let store = Arc::clone(&lc.deps.store);
 
     // 1. Create Codex slot via pure-Rust BodyFactory + SlotLifecycle::create.
     let mut body = JsObject::new();
@@ -2423,4 +2454,268 @@ async fn p2_2_real_kin_codex_kernel_overlap_retry_recovers_while_old_exits_mid_r
     }
 
     sup_b.stop_all_codex_kernels().await;
+}
+
+/// Kills the per-slot kernels of a supervisor, so a failed assertion leaves no mock process behind.
+struct KillPerSlot(Arc<CodexKernelSupervisor>);
+
+impl Drop for KillPerSlot {
+    fn drop(&mut self) {
+        for managed in self.0.per_slot.lock().values_mut() {
+            if let Some(child) = managed.child.as_mut() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+}
+
+fn per_slot_supervisor(root: &Path, bin: &Path) -> Arc<CodexKernelSupervisor> {
+    let mut sup = CodexKernelSupervisor::new(root.to_path_buf());
+    sup.mode = CodexKernelMode::PerSlot;
+    sup.bin_override = Some(bin.to_path_buf());
+    Arc::new(sup)
+}
+
+fn write_slot(root: &Path, record: Value) {
+    let id = record["id"].as_str().unwrap();
+    fs::create_dir_all(root.join("vms").join(id)).unwrap();
+    fs::write(
+        root.join("vms").join(format!("{id}.json")),
+        record.to_string(),
+    )
+    .unwrap();
+}
+
+/// #4891: after a restart only the running local host slots get their kernel back.
+#[tokio::test]
+async fn startup_recovery_starts_only_running_host_slots_and_isolates_failures() {
+    let _spawn_guard = TEST_FORK_LISTENER_GATE.read().await;
+    let root_guard = short_test_root("recover");
+    let root = root_guard.0.clone();
+    let argv_log = root.join("argv.log");
+    let bin = root.join("bin").join(CODEX_KERNEL_BIN);
+    write_strict_mock_kernel(&bin, &argv_log);
+
+    let slot = |id: &str, status: &str, runtime: &str| json!({"id": id, "platform": "openai", "status": status, "runtime": {"type": runtime}});
+    write_slot(&root, slot("vm-bad", "running", "host"));
+    write_slot(&root, slot("vm-docker", "running", "docker"));
+    write_slot(&root, slot("vm-down", "running", "host"));
+    write_slot(&root, slot("vm-live", "running", "host"));
+    write_slot(&root, slot("vm-stopped", "stopped", "host"));
+    let mut remote = slot("vm-remote", "running", "host");
+    remote["node_id"] = json!("node-1");
+    write_slot(&root, remote);
+    // `vm-bad` cannot create its run directory.
+    fs::write(root.join("vms/vm-bad/run"), "").unwrap();
+
+    let sup = per_slot_supervisor(&root, &bin);
+    let _kill = KillPerSlot(Arc::clone(&sup));
+    // The previous process left a dead socket behind.
+    let down = sup.per_slot_paths("vm-down");
+    fs::create_dir_all(&down.run_dir).unwrap();
+    drop(std::os::unix::net::UnixListener::bind(&down.sock_path).unwrap());
+    // Another process already serves `vm-live`.
+    let other = per_slot_supervisor(&root, &bin);
+    let _kill_other = KillPerSlot(Arc::clone(&other));
+    let live = other
+        .ensure_per_slot_codex_kernel(&json!({"id": "vm-live"}), &json!({}))
+        .await
+        .unwrap();
+    let live_key = socket_stat_key(&live.socket_path);
+
+    let lc = codex_lifecycle::build(&root, Arc::clone(&sup));
+    let out = recover_per_slot_codex_kernels(&sup, &lc).await;
+
+    assert_eq!(out.started, ["vm-down"], "{out:?}");
+    assert_eq!(out.deferred, ["vm-live"], "{out:?}");
+    assert_eq!(out.failed, ["vm-bad"], "{out:?}");
+    assert!(sup.diagnose_kernel("vm-down").await.healthy);
+    assert_eq!(socket_stat_key(&live.socket_path), live_key);
+    let cfg = |id: &str| vec![sup.per_slot_paths(id).cfg_path.display().to_string()];
+    assert_eq!(
+        read_recorded_argvs(&argv_log),
+        [cfg("vm-live"), cfg("vm-down")]
+    );
+}
+
+/// #4891 blue/green: a notification that arrives while the draining peer still serves the slot
+/// must neither start a second kernel nor finish the exclusive pass.
+#[tokio::test]
+async fn exclusive_pass_recovers_per_slot_kernel_once_after_the_peer_exits() {
+    use crate::handover::{GatewayRole, HandoverCoordinator};
+
+    let _spawn_guard = TEST_FORK_LISTENER_GATE.read().await;
+    let root_guard = short_test_root("bg-slot");
+    let root = root_guard.0.clone();
+    let argv_log = root.join("argv.log");
+    let bin = root.join("bin").join(CODEX_KERNEL_BIN);
+    write_strict_mock_kernel(&bin, &argv_log);
+    write_slot(
+        &root,
+        json!({"id": "vm-bg", "platform": "openai", "status": "running", "runtime": {"type": "host"}}),
+    );
+
+    let old = per_slot_supervisor(&root, &bin);
+    let _kill_old = KillPerSlot(Arc::clone(&old));
+    let served = old
+        .ensure_per_slot_codex_kernel(&json!({"id": "vm-bg"}), &json!({}))
+        .await
+        .unwrap();
+    let old_key = socket_stat_key(&served.socket_path);
+
+    let new = per_slot_supervisor(&root, &bin);
+    let _kill_new = KillPerSlot(Arc::clone(&new));
+    let lc = codex_lifecycle::build(&root, Arc::clone(&new));
+    let coord =
+        HandoverCoordinator::with_options(GatewayRole::Leader, None, root.join("data"), true, 100);
+    let outcomes = Mutex::new(Vec::new());
+    let notify = || {
+        coord.run_exclusive_pass(
+            Vec::new(),
+            async {
+                let out =
+                    recycle_and_recover_codex_kernels(&new, &lc, true, 0, &[], &json!({})).await;
+                let value = out.to_handover_value();
+                outcomes.lock().push(value.clone());
+                value
+            },
+            async { Vec::new() },
+            None,
+        )
+    };
+
+    // The peer drains (it publishes its load) and its kernel is healthy.
+    assert!(!coord.peer_may_be_draining());
+    coord.start_load_writer(None);
+    assert!(coord.peer_may_be_draining());
+    notify().await;
+    assert_eq!(outcomes.lock()[0]["deferred"], json!(["vm-bg"]));
+    assert_eq!(socket_stat_key(&served.socket_path), old_key);
+    assert_eq!(read_recorded_argvs(&argv_log).len(), 1);
+
+    old.shutdown_after_handover().await;
+    coord.stop_load_writer(true);
+    assert!(!coord.peer_may_be_draining());
+    notify().await;
+    assert_eq!(outcomes.lock()[1]["verified"], true);
+    assert!(new.diagnose_kernel("vm-bg").await.healthy);
+
+    // A late duplicate notification finds the pass complete.
+    notify().await;
+    assert_eq!(outcomes.lock().len(), 2);
+    assert_eq!(read_recorded_argvs(&argv_log).len(), 2);
+}
+
+/// #4891: a process that binds the slot's socket between the recovery's check and the start keeps
+/// it, even when it does not answer; a dead socket left in the same window is replaced.
+#[tokio::test]
+async fn recovery_leaves_a_socket_bound_right_before_the_start_alone() {
+    let _spawn_guard = TEST_FORK_LISTENER_GATE.read().await;
+    let root_guard = short_test_root("late-bind");
+    let root = root_guard.0.clone();
+    let argv_log = root.join("argv.log");
+    let bin = root.join("bin").join(CODEX_KERNEL_BIN);
+    write_strict_mock_kernel(&bin, &argv_log);
+    let sup = per_slot_supervisor(&root, &bin);
+    let _kill = KillPerSlot(Arc::clone(&sup));
+    for id in ["vm-dead", "vm-late"] {
+        write_slot(
+            &root,
+            json!({"id": id, "platform": "openai", "status": "running", "runtime": {"type": "host"}}),
+        );
+        fs::create_dir_all(sup.per_slot_paths(id).run_dir).unwrap();
+    }
+
+    let late = Arc::new(Mutex::new(None));
+    let (paths_of, held) = (Arc::clone(&sup), Arc::clone(&late));
+    let bind = move |id: &str| {
+        let sock = paths_of.per_slot_paths(id).sock_path;
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        if id == "vm-late" {
+            *held.lock() = Some((listener, socket_stat_key(&sock)));
+        }
+    };
+    let lc = codex_lifecycle::build_with(&root, Arc::clone(&sup), Some(Box::new(bind)));
+    let out = recover_per_slot_codex_kernels(&sup, &lc).await;
+
+    assert_eq!(out.deferred, ["vm-late"], "{out:?}");
+    assert_eq!(out.started, ["vm-dead"], "{out:?}");
+    let late_key = late.lock().as_ref().unwrap().1;
+    assert!(late_key.is_some());
+    assert_eq!(
+        socket_stat_key(&sup.per_slot_paths("vm-late").sock_path),
+        late_key
+    );
+    assert_eq!(
+        read_recorded_argvs(&argv_log),
+        [vec![
+            sup.per_slot_paths("vm-dead").cfg_path.display().to_string()
+        ]]
+    );
+}
+
+/// #4891: a leader that boots next to a peer's load file starts nothing while the file keeps
+/// changing, and recovers without any notification once it stops, whatever the file says.
+#[tokio::test]
+async fn startup_recovery_resumes_once_the_peer_load_file_stops_changing() {
+    use crate::foreign_load::{ReaderTimings, foreign_load_path};
+    use crate::handover::{GatewayRole, HandoverCoordinator};
+
+    let _spawn_guard = TEST_FORK_LISTENER_GATE.read().await;
+    let timings = ReaderTimings {
+        interval: Duration::from_millis(20),
+        stale: Duration::from_secs(1),
+        gone: Duration::from_secs(1),
+    };
+    let future = |n: u64| json!({"at": now_ms() + 86_400_000 + n, "load": {}}).to_string();
+    for (tag, body, refreshes, role, recovers) in [
+        ("future", future(0), 30, GatewayRole::Leader, true),
+        ("corrupt", "{".to_owned(), 0, GatewayRole::Leader, true),
+        ("demoted", "{".to_owned(), 0, GatewayRole::Draining, false),
+    ] {
+        let root_guard = short_test_root(tag);
+        let root = root_guard.0.clone();
+        let argv_log = root.join("argv.log");
+        let bin = root.join("bin").join(CODEX_KERNEL_BIN);
+        write_strict_mock_kernel(&bin, &argv_log);
+        write_slot(
+            &root,
+            json!({"id": "vm-1", "platform": "openai", "status": "running", "runtime": {"type": "host"}}),
+        );
+        let data = root.join("data");
+        let load_file = foreign_load_path(&data);
+        fs::create_dir_all(load_file.parent().unwrap()).unwrap();
+        fs::write(&load_file, body).unwrap();
+
+        let sup = per_slot_supervisor(&root, &bin);
+        let _kill = KillPerSlot(Arc::clone(&sup));
+        let lc = codex_lifecycle::build(&root, Arc::clone(&sup));
+        let coord = Arc::new(HandoverCoordinator::with_options(
+            GatewayRole::Leader,
+            None,
+            data,
+            true,
+            100,
+        ));
+        let recovery = tokio::spawn(startup_per_slot_recovery(
+            Arc::clone(&sup),
+            lc,
+            Arc::clone(&coord),
+            timings,
+        ));
+        // Longer than `stale + gone`.
+        for n in 1..=refreshes {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            fs::write(&load_file, future(n)).unwrap();
+        }
+        assert!(!argv_log.exists(), "{tag}: started next to a live peer");
+        coord.set_role(role);
+        tokio::time::timeout(Duration::from_secs(30), recovery)
+            .await
+            .unwrap_or_else(|_| panic!("{tag}: still waiting"))
+            .unwrap();
+        assert_eq!(sup.diagnose_kernel("vm-1").await.healthy, recovers, "{tag}");
+        assert_eq!(argv_log.exists(), recovers, "{tag}");
+    }
 }

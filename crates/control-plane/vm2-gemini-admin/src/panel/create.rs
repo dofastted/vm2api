@@ -260,11 +260,18 @@ impl GeminiPanel {
         for (pid, n) in self.pending_seats.lock().iter() {
             add(&mut counts, pid, *n);
         }
-        let picked = self
-            .deps
-            .proxy_pool
-            .as_deref()
-            .and_then(|p| pick_auto_proxy(p, owner, true, &counts, &ips))?;
+        let picked = self.deps.proxy_pool.as_deref().and_then(|p| {
+            pick_auto_proxy(
+                p,
+                owner,
+                self.deps
+                    .supplier_tags
+                    .as_ref()
+                    .is_none_or(|s| s.allow_platform_proxy_fallback()),
+                &counts,
+                &ips,
+            )
+        })?;
         self.auto_reservations.lock().0.push(picked.clone());
         let mut reserved_ip = None;
         if let Some(pool) = self.deps.proxy_pool.as_deref() {
@@ -590,6 +597,18 @@ impl GeminiPanel {
                 .apply_from_body(&created_id, body, owner.as_deref(), "manual")
                 .ok()
                 .flatten();
+            if body.get("schedule_level").is_none()
+                && let Some(level) = saved_supplier
+                    .as_ref()
+                    .and_then(|tag| s.default_schedule_level_for(tag))
+            {
+                let mut patch = Map::new();
+                patch.insert("schedule_level".into(), Value::from(level));
+                self.deps
+                    .prefs
+                    .patch(&created_id, &patch)
+                    .map_err(super::patch::prefs_err)?;
+            }
         }
         if method == "oauth"
             && let Some(sub) = self.deps.subscription.as_ref()
@@ -621,6 +640,9 @@ impl GeminiPanel {
             .sync_slot_and_lifecycle(&created, &Value::Object(opts));
         self.deps.scheduler.invalidate_catalog_cache();
         self.deps.scheduler.sync_config_now("gemini_create").await;
+        if created["onboarding"]["status"] == "pending" {
+            self.start_onboarding(&created_id);
+        }
         let view = self.to_env_view(
             &created,
             ToEnvOpts {
@@ -973,7 +995,7 @@ impl GeminiPanel {
                     if let Some(s) = self.deps.supplier_tags.as_ref() {
                         s.set(&created_id, None);
                     }
-                    self.deps.scheduler.clear_restriction(&created_id).await;
+                    self.deps.scheduler.credential_replaced(&created_id).await;
                 }
                 if release_attempted && let Some(sub) = self.deps.subscription.as_ref() {
                     let _ = sub.ensure_environment_seat(id, &Value::Null).await;
@@ -989,7 +1011,8 @@ impl GeminiPanel {
             if let Some(s) = self.deps.supplier_tags.as_ref() {
                 s.set(id, None);
             }
-            self.deps.scheduler.clear_restriction(id).await;
+            self.test_runs.invalidate(id);
+            self.deps.scheduler.credential_replaced(id).await;
         }
         let _ = self.deps.prefs.patch(&created_id, &carry);
         if method == "oauth"
@@ -1013,6 +1036,7 @@ impl GeminiPanel {
                 ),
             ]));
         } else {
+            self.test_runs.invalidate(id);
             self.deps.scheduler.credential_replaced(id).await;
             let mut opts = Map::new();
             opts.insert("loaded".into(), Value::Bool(true));
@@ -1035,6 +1059,9 @@ impl GeminiPanel {
         }
         self.deps.scheduler.invalidate_catalog_cache();
         self.deps.scheduler.sync_config_now("gemini_import").await;
+        if created["onboarding"]["status"] == "pending" {
+            self.start_onboarding(&created_id);
+        }
         let view = self.to_env_view(
             &created,
             ToEnvOpts {

@@ -36,6 +36,7 @@ pub enum AuthKind {
 /// Request extension carrying the authenticated caller.
 #[derive(Clone, Debug)]
 pub struct AuthContext {
+    pub scope: Option<std::sync::Arc<crate::ext::RequestScope>>,
     pub kind: AuthKind,
     /// `req.panelUser`.
     pub user: Option<String>,
@@ -54,6 +55,7 @@ pub struct AuthContext {
 impl AuthContext {
     pub fn master() -> Self {
         Self {
+            scope: None,
             kind: AuthKind::Master,
             user: Some("master".to_owned()),
             role: Some("admin".to_owned()),
@@ -94,12 +96,12 @@ impl AuthContext {
         }
         PanelIdentity {
             user: self.user.clone(),
-            role: normalize_panel_role(Some(
-                self.role
-                    .as_deref()
-                    .filter(|r| !r.is_empty())
-                    .unwrap_or("user"),
-            )),
+            role: self
+                .scope
+                .as_ref()
+                .and_then(|s| s.role)
+                .map(PanelRole::Extension)
+                .unwrap_or_else(|| normalize_panel_role(self.role.as_deref())),
             source: "session",
         }
     }
@@ -189,11 +191,7 @@ pub fn resolve_active_subject(
                 return None;
             }
         }
-        let role = if !rec.role.is_empty() {
-            rec.role.clone()
-        } else {
-            session_role.unwrap_or("user").to_owned()
-        };
+        let role = rec.role.clone();
         return Some(Subject {
             user: session_user.to_owned(),
             role,
@@ -443,7 +441,16 @@ pub async fn authenticate(
             } else {
                 None
             };
+            let scope = match state.resolve_role(&subject.role) {
+                PanelRole::Unknown => return AuthOutcome::Rejected(invalid_credentials()),
+                PanelRole::Extension(role) => Some(std::sync::Arc::new(crate::ext::RequestScope {
+                    role: Some(role),
+                    ..Default::default()
+                })),
+                _ => None,
+            };
             return AuthOutcome::Authenticated(AuthContext {
+                scope,
                 kind: AuthKind::Session,
                 user: Some(subject.user),
                 role: Some(subject.role),
@@ -493,6 +500,7 @@ pub async fn authenticate(
             AuthOutcome::Rejected(res)
         }
         ManagedKeyOutcome::Valid => AuthOutcome::Authenticated(AuthContext {
+            scope: None,
             kind: AuthKind::Managed,
             user: None,
             role: None,
@@ -558,11 +566,7 @@ pub async fn verify_panel_login(
             {
                 if touched.enabled {
                     return Ok(Some(LoginIdentity {
-                        role: if touched.role.is_empty() {
-                            "user".to_owned()
-                        } else {
-                            touched.role.clone()
-                        },
+                        role: touched.role.clone(),
                         username: touched.username,
                         id: Some(touched.id),
                         from_env: false,
@@ -571,9 +575,7 @@ pub async fn verify_panel_login(
             }
         }
         // An existing DB user (even disabled) never falls through to the env password.
-        if !rec.role.is_empty() {
-            return Ok(None);
-        }
+        return Ok(None);
     }
     let admin = &state.config.admin;
     if admin.password.is_empty() {

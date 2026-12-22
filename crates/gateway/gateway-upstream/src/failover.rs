@@ -1286,6 +1286,7 @@ mod keep_session_home_tests {
             lease_id: CompactString::const_new("lease-stub"),
             lease_ttl_ms: 120_000,
             selected_node: SelectedNodeInfo {
+                gemini_binding: None,
                 codex_grant: Default::default(),
                 node_key: NodeKey::from("claude_vm:vm1"),
                 node_type: NodeType::ClaudeVm,
