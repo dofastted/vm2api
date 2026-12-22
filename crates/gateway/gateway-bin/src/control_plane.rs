@@ -144,7 +144,7 @@ struct GatewayTopologyTrigger {
 
 impl GatewayTopologyTrigger {
     /// Topology resync after writes to `tables` (`vm2_store::cache::topology_prefixes`).
-    fn trigger(&self, tables: &[&str], reason: &str) {
+    fn trigger(&self, tables: &[&str]) {
         if tables
             .iter()
             .any(|t| *t == "codex_slot_runtime" || *t == "vms")
@@ -153,24 +153,13 @@ impl GatewayTopologyTrigger {
                 cache.invalidate();
             }
         }
-        let inv =
-            vm2_store::cache::Invalidation::prefixes(vm2_store::cache::topology_prefixes(tables));
-        self.invalidate(inv, tables, reason);
+        self.invalidate(vm2_store::cache::Invalidation::prefixes(
+            vm2_store::cache::topology_prefixes(tables),
+        ));
     }
 
-    fn invalidate(&self, inv: vm2_store::cache::Invalidation, tables: &[&str], reason: &str) {
+    fn invalidate(&self, inv: vm2_store::cache::Invalidation) {
         if let Some(ref wake) = self.resync_wake {
-            // Log internal event names only. Paths and cache keys can contain user data.
-            let reason = if reason.len() <= 80
-                && reason
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-            {
-                reason
-            } else {
-                "other"
-            };
-            tracing::info!(source = "control_plane", ?tables, reason, "resync_wake");
             wake.notify_one();
         }
         self.cache.invalidate(inv);
@@ -219,8 +208,7 @@ impl MutationObserver for GatewayMutationObserver {
         }
         let inv = Self::invalidation(plan, sync_scheduler);
         if !inv.is_empty() {
-            let tables = plan.map_or(&[][..], |plan| plan.tables.as_slice());
-            self.trigger.invalidate(inv, tables, "panel_mutation");
+            self.trigger.invalidate(inv);
         }
     }
 }
@@ -444,7 +432,7 @@ impl ControlPlaneRuntime {
         {
             let trigger_for_codex_runtime = Arc::clone(&trigger);
             wired.attach_codex_runtime_topology_trigger(Arc::new(move |tables: &[&str]| {
-                trigger_for_codex_runtime.trigger(tables, "codex_runtime_write_behind");
+                trigger_for_codex_runtime.trigger(tables);
             }));
             let slots_cache_for_codex_runtime = Arc::clone(&slots_cache_slot);
             wired.attach_codex_runtime_list_cache_invalidator(Arc::new(move || {
@@ -456,8 +444,8 @@ impl ControlPlaneRuntime {
         let trigger_for_slots = Arc::clone(&trigger);
         // Slot / routing / tier events: only the scheduler revision moves (slot-record writes
         // already route `vms` through the PG mirror's write hook).
-        let on_resync: ResyncCallback = Arc::new(move |reason: &str| {
-            trigger_for_slots.trigger(&[], reason);
+        let on_resync: ResyncCallback = Arc::new(move |_reason: &str| {
+            trigger_for_slots.trigger(&[]);
         });
 
         // 2. Shared model policy store (`PgPolicySettings`) + persistent GPT policy cache (PR #4294).
@@ -641,7 +629,7 @@ impl ControlPlaneRuntime {
                     if let Some(cache) = slots_cache_for_tags.get() {
                         cache.invalidate();
                     }
-                    trigger_for_tags.trigger(&[], "tags_changed");
+                    trigger_for_tags.trigger(&[]);
                 })),
             })
             .await,
@@ -699,8 +687,8 @@ impl ControlPlaneRuntime {
         let panel_state_slot: Arc<OnceLock<PanelState>> = Arc::new(OnceLock::new());
         let trigger_for_probe = Arc::clone(&trigger);
         let panel_state_for_probe = Arc::clone(&panel_state_slot);
-        let probe_on_change: ResyncCallback = Arc::new(move |reason: &str| {
-            trigger_for_probe.trigger(&["proxies"], reason);
+        let probe_on_change: ResyncCallback = Arc::new(move |_reason: &str| {
+            trigger_for_probe.trigger(&["proxies"]);
             if let Some(ps) = panel_state_for_probe.get() {
                 ps.pool_stream.notify_proxy_change();
             }
@@ -832,7 +820,6 @@ impl ControlPlaneRuntime {
                 host: Arc::clone(&host_plane),
                 engine: Arc::clone(&engine),
                 on_resync: wired.gemini_resync_callback(Arc::clone(&on_resync)),
-                host_count: wired.gemini_host_count_callback(),
                 routing: Arc::clone(&live_routing),
                 policy_store: Arc::clone(&policy_store),
                 loopback_router: loopback_router.clone(),
@@ -1899,7 +1886,7 @@ mod tests {
                 disabled: true,
                 ..vm2_store::config::CacheConfig::from_env()
             }),
-            resync_wake: Some(Arc::new(Notify::new())),
+            resync_wake: None,
             slots_list_cache: Arc::clone(&slot),
         };
 
@@ -1910,21 +1897,7 @@ mod tests {
         assert_eq!(status1, "miss");
 
         // Unrelated table should not invalidate slots.list_cache.
-        let log = std::env::temp_dir().join(format!("resync-{}.log", uuid::Uuid::new_v4()));
-        let subscriber = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_writer(std::fs::File::create(&log).unwrap())
-            .finish();
-        tracing::subscriber::with_default(subscriber, || {
-            trigger.trigger(&["proxies"], "proxy_probe_changed");
-            trigger.trigger(&[], "routing_tiers");
-        });
-        let events = std::fs::read_to_string(&log).unwrap();
-        std::fs::remove_file(log).unwrap();
-        assert!(events.lines().any(|line| line.contains("resync_wake")
-            && line.contains("proxies")
-            && line.contains("proxy_probe_changed")));
-        assert!(events.contains("routing_tiers"));
+        trigger.trigger(&["proxies"]);
         let (b2, status2) = cache
             .get_or_load("k", false, || Box::pin(async { Ok(json!({ "v": 2 })) }))
             .await
@@ -1933,7 +1906,7 @@ mod tests {
         assert_eq!(*b2.value, json!({ "v": 1 }));
 
         // codex_slot_runtime must invalidate slots.list_cache immediately.
-        trigger.trigger(&["codex_slot_runtime"], "codex_runtime_write_behind");
+        trigger.trigger(&["codex_slot_runtime"]);
         let (b3, status3) = cache
             .get_or_load("k", false, || Box::pin(async { Ok(json!({ "v": 3 })) }))
             .await
@@ -1942,7 +1915,7 @@ mod tests {
         assert_eq!(*b3.value, json!({ "v": 3 }));
 
         // vms must also invalidate slots.list_cache immediately.
-        trigger.trigger(&["vms"], "slot_patch");
+        trigger.trigger(&["vms"]);
         let (b4, status4) = cache
             .get_or_load("k", false, || Box::pin(async { Ok(json!({ "v": 4 })) }))
             .await

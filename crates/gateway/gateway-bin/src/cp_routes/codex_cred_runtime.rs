@@ -1160,7 +1160,6 @@ impl GatewaySlotCredRuntime {
 
     fn trigger_resync(&self, reason: &str) {
         if let Some(ref wake) = self.resync_wake {
-            tracing::info!(source = "codex_credential", reason, "resync_wake");
             wake.notify_one();
         }
         let store = Arc::clone(&self.gateway_store);
@@ -2907,7 +2906,6 @@ pub struct GatewaySlotPatchRuntime {
 impl GatewaySlotPatchRuntime {
     fn trigger_resync(&self, reason: &str) {
         if let Some(ref wake) = self.resync_wake {
-            tracing::info!(source = "slot_patch", reason, "resync_wake");
             wake.notify_one();
         }
         let store = Arc::clone(&self.gateway_store);
