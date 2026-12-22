@@ -703,7 +703,7 @@ impl GeminiPanel {
     /// After a successful `create`: prefs, owner, supplier tag, seat, slot sync, answer 201.
     #[allow(clippy::too_many_arguments)]
     async fn finish_package_import(
-        &self,
+        self: &Arc<Self>,
         req: &PanelRequest,
         options: &Value,
         spec: &pkg::GeminiPackageSpec,
@@ -847,6 +847,9 @@ impl GeminiPanel {
             .scheduler
             .sync_config_now("gemini_package_import")
             .await;
+        if created["onboarding"]["status"] == "pending" {
+            self.start_onboarding(&created_id);
+        }
         let view = self.to_env_view(
             &created,
             ToEnvOpts {

@@ -271,6 +271,11 @@ impl Background {
             return report(0, 0, 0, 0, 0, 0);
         }
         let ts = self.panel.now() as f64;
+        let ids: Vec<_> = envs
+            .iter()
+            .filter_map(|e| e["id"].as_str().map(str::to_owned))
+            .collect();
+        let runtime = self.scheduler().environment_restrictions(&ids);
         let mut token_attempted = 0;
         for env in &envs {
             let id = env
@@ -278,7 +283,16 @@ impl Background {
                 .and_then(Value::as_str)
                 .filter(|i| valid_id(i));
             let auth = env.get("auth_state").and_then(Value::as_str);
-            let Some(id) = id.filter(|_| auth == Some("authorized")) else {
+            let refresh_only = env["credential_state"]["state"] == "refreshable"
+                && env["credential_state"]["has_access"] == false
+                && env["credential_state"]["has_refresh"] == true
+                && env["onboarding"]["current_step"] != "token_exchange";
+            let Some(id) = id.filter(|id| {
+                (auth == Some("authorized") || (auth == Some("reauth_required") && refresh_only))
+                    && !runtime.get(*id).is_some_and(|v| {
+                        v["liveNode"]["health_verdict"]["gemini"]["status"] == "reauth_required"
+                    })
+            }) else {
                 skipped += 1;
                 continue;
             };
@@ -290,7 +304,7 @@ impl Background {
                 .and_then(jsv::date_parse);
             let needs_full = checked_at.is_none_or(|c| ts - c >= interval_ms);
             let owner = self.owner_of(id);
-            if !needs_full {
+            if !needs_full || refresh_only {
                 let cred = env
                     .get("credential_state")
                     .filter(|c| matches!(c, Value::Object(_) | Value::Array(_)));
@@ -303,7 +317,6 @@ impl Background {
                 let cf = |k: &str| cred.and_then(|c| c.get(k));
                 let expires = jsv::finite(cf("expires_at"));
                 let needs_refresh = !blocked
-                    && auth == Some("authorized")
                     && method == "oauth"
                     && env.get("oauth_imported") != Some(&Value::Bool(true))
                     && cf("has_refresh") == Some(&Value::Bool(true))
@@ -344,13 +357,23 @@ impl Background {
                         self.refresh_event(id, ok_refresh);
                         if ok_refresh && res.get("refreshed") == Some(&Value::Bool(true)) {
                             token_refreshed += 1;
-                            self.run_model_test(id, None, None).await;
+                            if refresh_only {
+                                self.scheduler()
+                                    .sync_config_now("gemini_token_recovered")
+                                    .await;
+                            }
+                            if !crate::onboarding::resumable(&res["environment"]["onboarding"]) {
+                                self.run_model_test(id, None, None).await;
+                            }
                         } else if res["error_code"] == "invalid_grant" {
                             res["credential_generation"] = env["credential_generation"].clone();
                             self.scheduler().model_result(id, "", &res);
                             token_refresh_errors += 1;
                         } else if !ok_refresh {
                             token_refresh_errors += 1;
+                            if res["error_code"] == "gemini_account_ineligible" {
+                                self.run_model_test(id, None, None).await;
+                            }
                         }
                     }
                     Err(_) => {
@@ -378,18 +401,23 @@ impl Background {
             match self.host().call("refresh", Value::Object(payload)).await {
                 Ok(mut refreshed) => {
                     checked += 1;
-                    if refreshed["token_refreshed"] == true {
+                    if refreshed["token_refreshed"] == true
+                        || refreshed["error_code"] == "gemini_account_ineligible"
+                    {
                         self.run_model_test(id, None, None).await;
-                    } else if refreshed["account"]["error_code"] == "invalid_grant" {
-                        refreshed["account"]["credential_generation"] =
-                            env["credential_generation"].clone();
-                        self.scheduler().model_result(id, "", &refreshed["account"]);
+                    } else if refreshed["error_code"] == "invalid_grant"
+                        || refreshed["account"]["error_code"] == "invalid_grant"
+                    {
+                        refreshed["credential_generation"] = env["credential_generation"].clone();
+                        refreshed["error_code"] = Value::from("invalid_grant");
+                        self.scheduler().model_result(id, "", &refreshed);
                     }
                     let ok_r = refreshed
                         .get("account")
                         .and_then(|a| a.get("state"))
                         .and_then(Value::as_str)
                         == Some("ok")
+                        && refreshed["token_refresh_failed"] != true
                         && refreshed.get("auth_state").and_then(Value::as_str)
                             == Some("authorized");
                     self.refresh_event(id, ok_r);
@@ -427,6 +455,13 @@ impl Background {
 
     async fn check_models(&self) -> Result<(), PanelError> {
         use futures_util::{StreamExt, stream};
+        enum Job {
+            Resume,
+            Test {
+                model: Option<String>,
+                group: Option<String>,
+            },
+        }
         let view = self.host().call("list", empty()).await?;
         let Some(envs) = view["environments"].as_array() else {
             return Ok(());
@@ -434,39 +469,44 @@ impl Background {
         let prefs = self.prefs().snapshot();
         let ids: Vec<_> = envs
             .iter()
-            .filter(|e| {
-                e["auth_state"] == "authorized"
-                    && e["oauth_imported"] != true
-                    && e["models_discovered"] == true
-                    && !matches!(
-                        e["onboarding"]["status"].as_str(),
-                        Some("pending" | "running")
-                    )
-            })
-            .filter_map(|e| e["id"].as_str())
-            .filter(|id| {
-                valid_id(id)
-                    && !self.panel.onboarding.is_running(id)
-                    && prefs.resolved(id)["schedulable"] != false
-            })
-            .map(str::to_owned)
+            .filter_map(|e| e["id"].as_str().map(str::to_owned))
             .collect();
         let runtime = self.scheduler().environment_restrictions(&ids);
         let now = self.panel.now();
         let mut jobs = Vec::new();
-        for id in ids {
-            let Some(node) = runtime
-                .get(&id)
-                .map(|v| &v["liveNode"])
-                .filter(|v| v.is_object())
-            else {
+        for env in envs {
+            let Some(id) = env["id"].as_str().filter(|id| valid_id(id)) else {
                 continue;
             };
-            let health = &node["health_verdict"]["gemini"];
+            if env["auth_state"] != "authorized"
+                || env["oauth_imported"] == true
+                || self.panel.onboarding.is_running(id)
+                || prefs.resolved(id)["schedulable"] == false
+            {
+                continue;
+            }
+            let health = runtime
+                .get(id)
+                .map_or(&Value::Null, |v| &v["liveNode"]["health_verdict"]["gemini"]);
             if health["status"] == "reauth_required" {
                 continue;
             }
-            let requested = self.scheduler().recheck_model(&id);
+            let ob = &env["onboarding"];
+            if crate::onboarding::resumable(ob) {
+                let since = ob["updated_at"]
+                    .as_str()
+                    .and_then(jsv::date_parse)
+                    .map_or(now, |t| t as i64);
+                jobs.push((since, id.to_owned(), Job::Resume));
+                continue;
+            }
+            if !health.is_object()
+                || env["models_discovered"] != true
+                || matches!(ob["status"].as_str(), Some("pending" | "running"))
+            {
+                continue;
+            }
+            let requested = self.scheduler().recheck_model(id);
             let due = health["next_probe_at_ms"]
                 .as_i64()
                 .is_some_and(|at| at <= now);
@@ -487,12 +527,25 @@ impl Background {
                 })
                 .and_then(|g| g["scope"]["id"].as_str())
                 .map(str::to_owned);
-            jobs.push((id, requested, group));
+            jobs.push((
+                health["next_probe_at_ms"].as_i64().unwrap_or(now).min(now),
+                id.to_owned(),
+                Job::Test {
+                    model: requested,
+                    group,
+                },
+            ));
         }
+        jobs.sort_by_key(|(due, _, _)| *due);
         stream::iter(jobs)
-            .for_each_concurrent(4, |(id, model, group)| async move {
-                self.run_model_test(&id, model.as_deref(), group.as_deref())
-                    .await;
+            .for_each_concurrent(4, |(_, id, job)| async move {
+                match job {
+                    Job::Resume => self.panel.resume_onboarding(&id).await,
+                    Job::Test { model, group } => {
+                        self.run_model_test(&id, model.as_deref(), group.as_deref())
+                            .await
+                    }
+                }
             })
             .await;
         Ok(())
@@ -688,9 +741,9 @@ pub fn register(
     {
         let bg = bg.clone();
         runner.register(
+            // Each request has a deadline. A sweep-wide timeout repeatedly drops the tail.
             JobSpec::leader("gemini_model_test", Duration::from_secs(10))
-                .initial_delay(Duration::ZERO)
-                .timeout(Duration::from_secs(600)),
+                .initial_delay(Duration::ZERO),
             move |_ctx: JobCtx| -> JobFuture {
                 let bg = bg.clone();
                 Box::pin(async move {

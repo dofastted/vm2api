@@ -247,6 +247,17 @@ fn id_payload(id: &str) -> Value {
     obj([("id", Value::from(id))])
 }
 
+pub(crate) fn resumable(ob: &Value) -> bool {
+    let Some(step) = ob["current_step"].as_str().filter(|s| RUNNABLE.contains(s)) else {
+        return false;
+    };
+    ob["single_step"] != true
+        && ob["steps"]["token_exchange"]["status"] == "completed"
+        && (ob["status"] == "pending"
+            || (ob["status"] == "failed"
+                && ob["steps"][step]["error_code"] == "gemini_onboarding_interrupted"))
+}
+
 /// Per-environment single runner (no re-entry).
 #[derive(Default)]
 pub struct OnboardingRuns {
@@ -352,6 +363,20 @@ impl GeminiPanel {
             .host
             .call("onboarding-get", id_payload(id))
             .await?;
+        let ob = &last["onboarding"];
+        if !single_step && ob["single_step"] == true {
+            return Ok(last);
+        }
+        if !single_step && ob["status"] == "failed" && resumable(ob) {
+            let mut target = self.onboarding_target(&last["environment"], id)?;
+            target.insert("run_id".into(), ob["run_id"].clone());
+            target.insert("from_failed".into(), Value::Bool(true));
+            last = self
+                .deps
+                .host
+                .call("onboarding-reset", Value::Object(target))
+                .await?;
+        }
         let limit = if single_step { 1 } else { RUNNABLE.len() };
         for _ in 0..limit {
             let ob = last.get("onboarding").cloned().unwrap_or(Value::Null);
@@ -446,6 +471,13 @@ impl GeminiPanel {
                     }
                 }
                 Some("failed") => {
+                    if step != "smoke_chat" && after["steps"][step]["error_code"] == "invalid_grant"
+                    {
+                        self.deps.scheduler.model_result(id, "", &serde_json::json!({
+                            "error_code": "invalid_grant",
+                            "credential_generation": last["environment"]["credential_generation"],
+                        }));
+                    }
                     break;
                 }
                 _ => break,
@@ -498,16 +530,27 @@ impl GeminiPanel {
     fn spawn_onboarding(self: &Arc<Self>, claim: Claim, single_step: bool) {
         let me = Arc::clone(self);
         tokio::spawn(async move {
-            let id = claim.id.clone();
-            if let Err(e) = me.drive_onboarding(&id, single_step).await {
-                tracing::warn!(env = %id, code = %redact(e.code()), "[gemini] onboarding stopped");
-            }
-            me.invalidate_inventory_cache(Some(&id));
-            let sched = me.deps.scheduler.clone();
-            sched.invalidate_catalog_cache();
-            sched.sync_config_now("gemini_onboarding").await;
-            drop(claim);
+            me.run_onboarding(claim, single_step).await;
         });
+    }
+
+    pub(crate) async fn resume_onboarding(&self, id: &str) {
+        if let Some(claim) = self.onboarding.claim(id) {
+            self.run_onboarding(claim, false).await;
+        }
+    }
+
+    async fn run_onboarding(&self, claim: Claim, single_step: bool) {
+        let id = &claim.id;
+        if let Err(e) = self.drive_onboarding(id, single_step).await {
+            tracing::warn!(env = %id, code = %redact(e.code()), "[gemini] onboarding stopped");
+        }
+        self.invalidate_inventory_cache(Some(id));
+        self.deps.scheduler.invalidate_catalog_cache();
+        self.deps
+            .scheduler
+            .sync_config_now("gemini_onboarding")
+            .await;
     }
 
     async fn sync_onboarding(&self, id: &str) {
@@ -572,6 +615,7 @@ impl GeminiPanel {
         let raw = self.deps.host.call("get", id_payload(id)).await?;
         let mut payload = self.onboarding_target(&raw, id)?;
         payload.insert("from_failed".into(), Value::Bool(from_failed));
+        payload.insert("single_step".into(), Value::Bool(single_step));
         let reset = self
             .deps
             .host

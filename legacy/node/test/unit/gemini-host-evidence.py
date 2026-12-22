@@ -1109,6 +1109,13 @@ with tempfile.TemporaryDirectory(prefix="gemini-business-evidence-") as temporar
             assert host._sync_profile_token(env_obj, fake_run, initial_bytes=old_bytes) is True
             assert (token_dir / impl.TOKEN_NAME).read_bytes() == newest_bytes
 
+            # A markerless profile can recover with just its refresh token.
+            refresh_only = json.dumps({"token": {"refresh_token": "1//valid-refresh-token"}}).encode()
+            (token_dir / impl.TOKEN_NAME).write_bytes(refresh_only)
+            assert host._profile_token_state(env_obj) == (True, True) and host._sync_profile_token(
+                env_obj, fake_run, initial_bytes=refresh_only
+            )
+
         # 6. refresh_account preserves agy_usage usage_groups on same tier and does NOT spawn
         #    pull_models (kin-egress) when OAuth refresh fails with grant_revoked.
         ws_groups = [
