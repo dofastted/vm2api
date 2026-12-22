@@ -3,6 +3,7 @@ mod codex_cancel_billing;
 mod crag_uds_and_direct;
 mod dataplane_telemetry;
 mod failover_lifecycle;
+mod gemini_sticky;
 mod gemini_tool_continuation;
 mod google_and_gemini_failover;
 mod inbound_gates_and_count_tokens;
