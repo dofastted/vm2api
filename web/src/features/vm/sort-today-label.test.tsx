@@ -404,6 +404,7 @@ describe('VM today sort wording and query convergence', () => {
       ...([9, 26].includes(i) ? { supplier_id: 'vendor-b' } : {}),
     }))
     const blank = {
+      mode: 'brief',
       q: '',
       filter: 'all',
       kind: 'all',
@@ -427,8 +428,8 @@ describe('VM today sort wording and query convergence', () => {
         getItem: (k: string) =>
           k === 'kin_console_user'
             ? 'alice'
-            : k === 'vm-list-view'
-              ? 'list'
+            : k === 'kin.vm.detail-mode' && saved?.mode === 'detail'
+              ? '1'
               : null,
       })
       detailHarness.inputs.length = 0
@@ -447,7 +448,7 @@ describe('VM today sort wording and query convergence', () => {
       const html = await new Response(stream).text()
       return {
         html,
-        rows: [...html.matchAll(/展开 (vm-\d+) 明细/g)].map((m) => m[1]),
+        rows: [...html.matchAll(/data-vm-row="(vm-\d+)"/g)].map((m) => m[1]),
         search: detailHarness.inputs.find(
           (input) => input.ariaLabel === '搜索槽位'
         )?.value,
@@ -458,8 +459,9 @@ describe('VM today sort wording and query convergence', () => {
     it('starts from a blank view when nothing was saved', async () => {
       const view = await renderSaved(null)
       expect(view.search).toBe('')
-      // 虚拟表格只预渲染首批行，编号升序下 Claude 在前。
-      expect(view.rows.slice(0, 3)).toEqual(ids(26, 28))
+      // 默认是简明巡检，需关注置顶；正常组里编号升序，Claude 在前。
+      expect(view.html).toContain('data-vm-mode="brief"')
+      expect(view.rows.slice(0, 4)).toEqual(['vm-03', ...ids(26, 28)])
     })
 
     it('restores the view the user left with', async () => {
@@ -476,22 +478,47 @@ describe('VM today sort wording and query convergence', () => {
       // 平台只看网址：存下的是 GPT，打开不带平台的网址仍是全部。
       const gpt = savedWith({ kind: 'gpt' })
       expect((await renderSaved(gpt, 'gpt')).rows).toEqual([
+        'vm-03',
         'vm-01',
         'vm-02',
         ...ids(4, 25),
-        'vm-03',
       ])
-      expect((await renderSaved(gpt)).rows.slice(0, 3)).toEqual(ids(26, 28))
+      expect((await renderSaved(gpt)).rows.slice(1, 4)).toEqual(ids(26, 28))
       expect(
         (await renderSaved(savedWith({ supplierFilter: 'vendor-b' }))).rows
       ).toEqual(['vm-27', 'vm-10'])
-      // 旧列表连续展示所有结果，先前的分页值不能截断列表。
+      // 简明巡检不分页，存下的页码不能截断列表。
       expect((await renderSaved(savedWith({ page: 3 }))).rows).toEqual(
         (await renderSaved(null)).rows
       )
       const newest = await renderSaved(savedWith({ sort: 'slot', dir: 'desc' }))
-      expect(newest.rows.slice(0, 3)).toEqual(['vm-25', 'vm-24', 'vm-23'])
+      expect(newest.rows.slice(0, 4)).toEqual([
+        'vm-03',
+        'vm-25',
+        'vm-24',
+        'vm-23',
+      ])
       expect(newest.html).toContain('当前降序，切到升序')
+    })
+
+    it('详细运维按上次的模式、筛选和排序恢复', async () => {
+      const view = await renderSaved(
+        {
+          ...blank,
+          mode: 'detail',
+          kind: 'gpt',
+          q: 'vm-1',
+          tableSort: [{ key: 'name', dir: -1 }],
+        },
+        'gpt'
+      )
+      expect(view.html).toContain('data-vm-mode="detail"')
+      expect(view.html).toContain('data-vm-table')
+      expect(view.search).toBe('vm-1')
+      expect(view.rows).toEqual(ids(10, 19).reverse())
+      expect(view.html).toContain('账号降序')
+      // 组内排序只属于简明巡检，表格用自己的表头排序。
+      expect(view.html).not.toContain('当前升序，切到降序')
     })
 
     it('keeps the page usable when what was saved is no longer valid', async () => {
@@ -1671,13 +1698,13 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
         items: [{ id: 'vm-cache', name: 'from-cache' }],
       })
       const { VmActionsProvider } = await import('./vm-actions-provider')
-      const findDetailCard = (
+      const findDialog = (
         node: ReactNode
       ): ReactElement<{ vm: { id: string; name?: string } | null }> | null => {
         if (!node || typeof node !== 'object') return null
         if (Array.isArray(node)) {
           for (const c of node) {
-            const hit = findDetailCard(c)
+            const hit = findDialog(c)
             if (hit) return hit
           }
           return null
@@ -1686,17 +1713,16 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
           children?: ReactNode
           vm?: { id: string; name?: string } | null
         }>
-        // 详情卡按需加载，按它独有的 props 识别：带 vm 且带 accounts。
-        if (el.props && 'vm' in el.props && 'accounts' in el.props)
-          return el as never
-        return findDetailCard(el.props?.children)
+        // 弹窗按需加载，按 props 识别：打开着，也就是 vm 有值。
+        if (el.props?.vm) return el as never
+        return findDialog(el.props?.children)
       }
       try {
         let tree = h.render(VmActionsProvider, { slots, children: null })
         const ctxEl = tree as ReactElement<{
-          value: { openDetail: (vm: { id: string }) => void }
+          value: { openTest: (vm: { id: string }) => void }
         }>
-        ctxEl.props.value.openDetail({ id: 'vm-external' })
+        ctxEl.props.value.openTest({ id: 'vm-external' })
         tree = h.render(VmActionsProvider, { slots, children: null })
         const observers =
           h.client
@@ -1705,7 +1731,7 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
             ?.getObserversCount() ?? 0
         return {
           observers,
-          detailVm: findDetailCard(tree)?.props.vm ?? null,
+          dialogVm: findDialog(tree)?.props.vm ?? null,
         }
       } finally {
         h.unmount()
@@ -1716,7 +1742,7 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
       { id: 'vm-external', name: 'from-prop' },
     ])
     expect(withExternal.observers).toBe(0)
-    expect(withExternal.detailVm).toEqual({
+    expect(withExternal.dialogVm).toEqual({
       id: 'vm-external',
       name: 'from-prop',
     })
@@ -1866,6 +1892,329 @@ function findByText(
   if (!hit) throw new Error(`没有找到按钮：${label}`)
   return hit
 }
+
+/** 渲染器没有 DOM：给列表页够用的 window / document，并收下它登记的键盘监听。 */
+function stubBrowser(options: { mobile?: boolean } = {}) {
+  const keydown = new Set<(event: unknown) => void>()
+  const local = new Map<string, string>()
+  const session = new Map<string, string>()
+  const store = (map: Map<string, string>) => ({
+    getItem: (key: string) => map.get(key) ?? null,
+    setItem: (key: string, value: string) => void map.set(key, value),
+    removeItem: (key: string) => void map.delete(key),
+  })
+  const overlay = { open: false }
+  const scrollTo = vi.fn()
+  vi.stubGlobal('localStorage', store(local))
+  vi.stubGlobal('window', {
+    scrollY: 0,
+    scrollTo,
+    sessionStorage: store(session),
+    addEventListener: () => undefined,
+    removeEventListener: () => undefined,
+    matchMedia: () => ({
+      matches: options.mobile ?? false,
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+    }),
+  })
+  vi.stubGlobal('document', {
+    title: '',
+    activeElement: null,
+    querySelector: () => (overlay.open ? {} : null),
+    addEventListener: (type: string, fn: (event: unknown) => void) => {
+      if (type === 'keydown') keydown.add(fn)
+    },
+    removeEventListener: (_: string, fn: (event: unknown) => void) =>
+      void keydown.delete(fn),
+  })
+  return {
+    local,
+    session,
+    overlay,
+    scrollTo,
+    /** 返回这次按键有没有被页面接住。 */
+    press: (key: string, target: unknown = null) => {
+      const preventDefault = vi.fn()
+      for (const fn of keydown) fn({ key, target, preventDefault })
+      return preventDefault.mock.calls.length > 0
+    },
+  }
+}
+
+describe('列表页的两种模式、平台和抽屉', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    vi.resetModules()
+    vi.doUnmock('react')
+    vi.doUnmock('@tanstack/react-query')
+    vi.doUnmock('sonner')
+    vi.doUnmock('@/lib/api')
+  })
+
+  type Slot = import('@/types/panel-vm').Vm
+  type Props = Record<string, unknown>
+  const items: Slot[] = [
+    { id: 'c-1', name: 'alpha', platform: 'anthropic' },
+    { id: 'g-1', name: 'alpha-gpt', platform: 'openai' },
+    { id: 'g-2', name: 'beta-gpt', platform: 'openai' },
+    { id: 'g-3', name: 'alpha-off', platform: 'openai' },
+  ].map((vm) => ({
+    ...vm,
+    has_token: true,
+    supplier_id: 'vendor-a',
+    availability_state: vm.id === 'g-3' ? 'unavailable' : 'available',
+  }))
+
+  async function mountList(options: {
+    role?: 'admin' | 'user'
+    platform?: 'claude' | 'gpt' | 'gemini'
+    mobile?: boolean
+  }) {
+    const browser = stubBrowser(options)
+    const h = await setupStatefulQueryHarness()
+    h.apiMock.mockResolvedValue({})
+    h.client.setQueryData(['panel', 'me'], { role: options.role ?? 'admin' })
+    h.client.setQueryData(['panel', 'vms'], { items })
+    h.client.setQueryData(['panel', 'proxies'], { proxies: [] })
+    const { VmListPage } = await import('./list-page')
+    const onPlatformChange = vi.fn()
+    let platform = options.platform
+    let tree: ReactNode = null
+    const draw = () => {
+      let guard = 0
+      do tree = h.render(VmListPage, { platform, onPlatformChange })
+      while (h.isRerenderRequested() && guard++ < 10)
+    }
+    const find = (match: (props: Props) => boolean): Props | null => {
+      const walk = (node: ReactNode): Props | null => {
+        if (!node || typeof node !== 'object') return null
+        if (Array.isArray(node)) {
+          for (const child of node) {
+            const hit = walk(child)
+            if (hit) return hit
+          }
+          return null
+        }
+        const { props } = node as ReactElement<Props>
+        if (!props) return null
+        return match(props) ? props : walk(props.children as ReactNode)
+      }
+      return walk(tree)
+    }
+    const get = (match: (props: Props) => boolean): Props => {
+      const hit = find(match)
+      if (!hit) throw new Error('页面里没有这个组件')
+      return hit
+    }
+    const list = () => get((p) => 'groups' in p && 'onOpen' in p)
+    const table = () => find((p) => 'onSortChange' in p)
+    const act = (run: () => void) => {
+      run()
+      draw()
+    }
+    draw()
+    return {
+      browser,
+      onPlatformChange,
+      act,
+      find,
+      get,
+      table,
+      list,
+      search: () => get((p) => p['aria-label'] === '搜索槽位'),
+      mode: () => get((p) => 'data-vm-mode' in p)['data-vm-mode'],
+      tabs: () => get((p) => 'showGoogle' in p && 'onChange' in p),
+      drawer: () => find((p) => 'order' in p && 'onClose' in p),
+      ids: () =>
+        table()
+          ? (table()!.vms as Slot[]).map((vm) => vm.id)
+          : (list().groups as { vms: Slot[] }[]).flatMap((group) =>
+              group.vms.map((vm) => vm.id)
+            ),
+      open: (next: typeof platform) => {
+        platform = next
+        draw()
+      },
+      unmount: h.unmount,
+    }
+  }
+
+  type Selection = {
+    selectedIds: Set<string>
+    onToggle: (id: string) => void
+  }
+  const call = (fn: unknown, ...args: unknown[]) =>
+    (fn as (...args: unknown[]) => void)(...args)
+
+  it('按 V 换模式：搜索、状态、供应商和已勾选的都还在，从顶部看起', async () => {
+    const page = await mountList({ platform: 'gpt' })
+    try {
+      expect(page.mode()).toBe('brief')
+      page.act(() =>
+        call(page.search().onChange, { target: { value: 'alpha' } })
+      )
+      page.act(() =>
+        call(page.get((p) => 'onPlatform' in p).onFilter, 'unavailable')
+      )
+      page.act(() =>
+        call(page.get((p) => 'forceShow' in p).onChange, 'vendor-a')
+      )
+      page.act(() =>
+        call(
+          page.get(
+            (p) => Array.isArray(p.children) && p.children.includes('批量操作')
+          ).onClick
+        )
+      )
+      page.act(() => (page.list().selection as Selection).onToggle('g-3'))
+      expect(page.ids()).toEqual(['g-3'])
+
+      page.act(() => expect(page.browser.press('v')).toBe(true))
+      expect(page.mode()).toBe('detail')
+      expect(page.table()).not.toBeNull()
+      expect(page.ids()).toEqual(['g-3'])
+      expect(page.search().value).toBe('alpha')
+      expect(page.get((p) => 'forceShow' in p).value).toBe('vendor-a')
+      const kpi = page.get((p) => 'onFilter' in p)
+      expect(kpi.filter).toBe('unavailable')
+      expect([...(page.table()!.selection as Selection).selectedIds]).toEqual([
+        'g-3',
+      ])
+      expect(page.browser.scrollTo).toHaveBeenLastCalledWith(0, 0)
+      // 模式是个人偏好，刷新后沿用。
+      expect(page.browser.local.get('kin.vm.detail-mode')).toBe('1')
+
+      page.act(() => page.browser.press('V'))
+      expect(page.mode()).toBe('brief')
+      expect([...(page.list().selection as Selection).selectedIds]).toEqual([
+        'g-3',
+      ])
+    } finally {
+      page.unmount()
+    }
+  })
+
+  it('平台原地切换：点分段改网址，网址变了才换列表，并清空已选', async () => {
+    const page = await mountList({})
+    try {
+      expect(page.ids()).toHaveLength(4)
+      page.act(() =>
+        call(page.search().onChange, { target: { value: 'alpha' } })
+      )
+      page.act(() =>
+        call(
+          page.get(
+            (p) => Array.isArray(p.children) && p.children.includes('批量操作')
+          ).onClick
+        )
+      )
+      page.act(() => (page.list().selection as Selection).onToggle('c-1'))
+
+      page.act(() => call(page.tabs().onChange, 'gpt'))
+      expect(page.onPlatformChange).toHaveBeenLastCalledWith('gpt')
+      expect(page.tabs().kind).toBe('all')
+
+      page.open('gpt')
+      expect(page.tabs().kind).toBe('gpt')
+      expect(page.ids().sort()).toEqual(['g-1', 'g-3'])
+      expect(page.search().value).toBe('alpha')
+      expect((page.list().selection as Selection).selectedIds.size).toBe(0)
+
+      // 浏览器后退：网址回到不带平台，列表跟着还原。
+      page.open(undefined)
+      expect(page.tabs().kind).toBe('all')
+      expect(page.ids().sort()).toEqual(['c-1', 'g-1', 'g-3'])
+      page.act(() => call(page.tabs().onChange, 'all'))
+      expect(page.onPlatformChange).toHaveBeenLastCalledWith(undefined)
+    } finally {
+      page.unmount()
+    }
+  })
+
+  it('普通账号打开 Google 的链接时看全部，并把网址改回来', async () => {
+    const page = await mountList({ role: 'user', platform: 'gemini' })
+    try {
+      expect(page.tabs()).toMatchObject({ kind: 'all', showGoogle: false })
+      expect(page.ids()).toHaveLength(4)
+      expect(page.onPlatformChange).toHaveBeenCalledWith(undefined, {
+        replace: true,
+      })
+    } finally {
+      page.unmount()
+    }
+  })
+
+  it('两种模式打开的是同一个抽屉，可以指定停在占位那一段', async () => {
+    const page = await mountList({ platform: 'gpt' })
+    try {
+      expect(page.drawer()?.vm).toBeNull()
+      page.act(() => call(page.list().onOpen, items[1], 'load'))
+      expect(page.drawer()).toMatchObject({
+        vm: { id: 'g-1' },
+        section: 'load',
+        order: ['g-3', 'g-1', 'g-2'],
+      })
+      expect(page.list().openId).toBe('g-1')
+      page.act(() => call(page.drawer()!.onClose))
+      expect(page.drawer()?.vm).toBeNull()
+
+      page.act(() => page.browser.press('v'))
+      page.act(() => call(page.table()!.onPageIds, ['g-2', 'g-1']))
+      page.act(() => call(page.table()!.onOpen, items[2]))
+      expect(page.drawer()).toMatchObject({
+        vm: { id: 'g-2' },
+        order: ['g-2', 'g-1'],
+      })
+      // 抽屉开着时 V 不换模式。
+      page.browser.overlay.open = true
+      page.act(() => expect(page.browser.press('v')).toBe(false))
+      expect(page.mode()).toBe('detail')
+    } finally {
+      page.unmount()
+    }
+  })
+
+  it('按 / 聚焦搜索框，在框里按 Esc 清空并离开', async () => {
+    const page = await mountList({})
+    try {
+      const input = { focus: vi.fn(), select: vi.fn(), blur: vi.fn() }
+      ;(page.search().ref as { current: unknown }).current = input
+      page.act(() => expect(page.browser.press('/')).toBe(true))
+      expect(input.focus).toHaveBeenCalledTimes(1)
+      page.act(() =>
+        call(page.search().onChange, { target: { value: 'beta' } })
+      )
+      expect(page.ids()).toEqual(['g-2'])
+      page.act(() =>
+        call(page.search().onKeyDown, {
+          key: 'Escape',
+          nativeEvent: {},
+          preventDefault: vi.fn(),
+          currentTarget: input,
+        })
+      )
+      expect(page.search().value).toBe('')
+      expect(input.blur).toHaveBeenCalledTimes(1)
+      expect(page.ids()).toHaveLength(4)
+    } finally {
+      page.unmount()
+    }
+  })
+
+  it('手机上的详细运维仍是卡片，每张往下多画其余字段', async () => {
+    const page = await mountList({ mobile: true })
+    try {
+      expect(page.list().extra).toBeUndefined()
+      page.act(() => page.browser.press('v'))
+      expect(page.mode()).toBe('detail')
+      expect(page.table()).toBeNull()
+      expect(page.list().extra).toBeTypeOf('function')
+    } finally {
+      page.unmount()
+    }
+  })
+})
 
 describe('VM destructive action confirmations', () => {
   afterEach(() => {
@@ -2201,6 +2550,7 @@ describe('VM destructive action confirmations', () => {
       ).not.toBe(row2Trigger)
       ;(recoverDialog.props.onOpenChange as (open: boolean) => void)(false)
 
+      stubBrowser()
       const hList = await setupStatefulQueryHarness()
       hList.apiMock.mockResolvedValue({})
       hList.client.setQueryData(['panel', 'me'], { role: 'admin' })

@@ -97,18 +97,3 @@ export function fmtHealthPct(pct: number | null): string {
   if (pct == null) return '—'
   return pct >= 99.95 ? '100%' : `${pct.toFixed(1)}%`
 }
-
-export const SLOT_BG: Record<SlotState, string> = {
-  ok: 'var(--status-ok-solid)',
-  slow: 'var(--status-caution-solid)',
-  down: 'var(--status-bad-solid)',
-  none: 'var(--muted)',
-}
-
-export const HEALTH_FG: Record<HealthTone, string> = {
-  ok: 'text-[color:var(--status-ok)]',
-  caution: 'text-[color:var(--status-caution)]',
-  warn: 'text-[color:var(--status-warn)]',
-  bad: 'text-[color:var(--status-bad)]',
-  none: 'text-[color:var(--text-tertiary)]',
-}

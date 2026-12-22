@@ -1,12 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  listShortcut,
   parseListViewState,
   readListViewState,
   trackListViewScroll,
   type ListViewFilters,
   type ListViewState,
 } from './list-view-state'
-import { ZONES } from './vm-rack-model'
 import { VM_SORTS } from './vm-sort-options'
 
 const KEY = 'kin.vm.list-view-state'
@@ -95,7 +95,8 @@ describe('parseListViewState', () => {
       'focus',
       'normal',
       'restricted',
-      ...ZONES.map((zone) => zone.key),
+      'available',
+      'unavailable',
     ]) {
       expect(parseOf({ filter })).toEqual({ ...DEFAULTS, filter })
     }
@@ -167,15 +168,15 @@ describe('readListViewState / trackListViewScroll', () => {
     win.scrolled()
     leave()
     expect([...session.map.keys()]).toEqual([`${KEY}:alice`])
-    expect(readListViewState('gpt')).toEqual(FULL)
+    expect(readListViewState('gpt', 'detail')).toEqual(FULL)
 
     signIn('bob')
-    expect(readListViewState('gpt')).toBeNull()
+    expect(readListViewState('gpt', 'detail')).toBeNull()
     trackListViewScroll(() => ({ ...FILTERS, q: 'bob-view' }))()
-    expect(readListViewState('gpt')?.q).toBe('bob-view')
+    expect(readListViewState('gpt', 'detail')?.q).toBe('bob-view')
 
     signIn('alice')
-    expect(readListViewState('gpt')).toEqual(FULL)
+    expect(readListViewState('gpt', 'detail')).toEqual(FULL)
   })
 
   it('keeps the position the user scrolled to even if the page has shrunk by unmount', () => {
@@ -188,7 +189,7 @@ describe('readListViewState / trackListViewScroll', () => {
     win.scrolled()
     win.scrollTo(111)
     leave()
-    expect(readListViewState('gpt')?.scrollY).toBe(FULL.scrollY)
+    expect(readListViewState('gpt', 'detail')?.scrollY).toBe(FULL.scrollY)
   })
 
   it('stops listening once the page is gone', () => {
@@ -209,10 +210,10 @@ describe('readListViewState / trackListViewScroll', () => {
         throw new Error('QuotaExceededError')
       },
     })
-    expect(readListViewState('gpt')).toBeNull()
+    expect(readListViewState('gpt', 'detail')).toBeNull()
     expect(() => trackListViewScroll(() => FILTERS)()).not.toThrow()
     vi.stubGlobal('window', undefined)
-    expect(readListViewState('gpt')).toBeNull()
+    expect(readListViewState('gpt', 'detail')).toBeNull()
     expect(() => trackListViewScroll(() => FILTERS)()).not.toThrow()
   })
 })
@@ -227,14 +228,70 @@ describe('换平台后的视图状态', () => {
     win.scrollTo(260)
     win.scrolled()
     leave()
-    expect(readListViewState('gpt')).toEqual({ ...FILTERS, scrollY: 260 })
+    expect(readListViewState('gpt', 'detail')).toEqual({
+      ...FILTERS,
+      scrollY: 260,
+    })
     for (const kind of ['all', 'claude'] as const) {
-      expect(readListViewState(kind)).toEqual({
+      expect(readListViewState(kind, 'detail')).toEqual({
         ...FILTERS,
         kind,
         page: 1,
         scrollY: 0,
       })
     }
+  })
+
+  it('换了模式也从第一页顶部看起，筛选和搜索照旧', () => {
+    const win = mountWindow(sessionStorage())
+    signIn('alice')
+    const leave = trackListViewScroll(() => FILTERS)
+    win.scrollTo(260)
+    win.scrolled()
+    leave()
+    expect(readListViewState('gpt', 'brief')).toEqual({
+      ...FILTERS,
+      mode: 'brief',
+      page: 1,
+      scrollY: 0,
+    })
+  })
+})
+
+describe('列表页快捷键', () => {
+  const page = (overlay = false) =>
+    ({ querySelector: () => (overlay ? {} : null) }) as unknown as Document
+  const press = (key: string, over: Record<string, unknown> = {}) => ({
+    key,
+    altKey: false,
+    ctrlKey: false,
+    metaKey: false,
+    repeat: false,
+    isComposing: false,
+    defaultPrevented: false,
+    target: null,
+    ...over,
+  })
+
+  it('/ 搜索，V 换模式，其余按键不管', () => {
+    expect(listShortcut(press('/'), page())).toBe('search')
+    expect(listShortcut(press('v'), page())).toBe('mode')
+    expect(listShortcut(press('V'), page())).toBe('mode')
+    expect(listShortcut(press('x'), page())).toBeNull()
+  })
+
+  it('组合键、长按、输入法、正在输入或有弹层时不响应', () => {
+    for (const over of [
+      { ctrlKey: true },
+      { metaKey: true },
+      { altKey: true },
+      { repeat: true },
+      { isComposing: true },
+      { defaultPrevented: true },
+      { target: { closest: () => ({}) } },
+    ]) {
+      expect(listShortcut(press('v', over), page())).toBeNull()
+    }
+    expect(listShortcut(press('/'), page(true))).toBeNull()
   })
 })

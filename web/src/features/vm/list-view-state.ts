@@ -1,7 +1,7 @@
 import { storedUser } from '@/lib/session'
 import type { SupplierFilterValue } from '@/features/afo/types'
 import { VM_PLATFORMS } from './vm-platform'
-import { VM_STATES, ZONES, type VmZoneFilter } from './vm-rack-model'
+import { VM_STATES, type VmZoneFilter } from './vm-rack-model'
 import { VM_SORTS } from './vm-sort-options'
 import type { VmKindFilter, VmSortKey } from './vm-table'
 
@@ -34,7 +34,7 @@ export type ListViewFilters = {
 }
 
 export type ListViewState = ListViewFilters & {
-  /** 离开页面那一刻的窗口滚动位置。 */
+  /** 离开页面那一刻的滚动位置：简明巡检是整页的，详细运维是表格里的。 */
   scrollY: number
 }
 
@@ -48,7 +48,8 @@ function viewKey(): string {
 const ZONE_FILTERS: readonly string[] = [
   'all',
   'focus',
-  ...ZONES.map((zone) => zone.key),
+  'available',
+  'unavailable',
   ...Object.keys(VM_STATES),
 ]
 const KINDS: readonly string[] = ['all', ...VM_PLATFORMS]
@@ -105,14 +106,17 @@ export function parseListViewState(raw: string | null): ListViewState | null {
 
 /**
  * 读上次离开本页时留下的视图状态；没有、读不懂或浏览器不让读，都返回 null。
- * 这次打开的平台和离开时不同，列表就不是同一份，从第一页顶部看起，其余筛选照旧。
+ * 这次打开的平台或模式和离开时不同，列表就不是同一份，从第一页顶部看起，其余筛选照旧。
  */
-export function readListViewState(kind: VmKindFilter): ListViewState | null {
+export function readListViewState(
+  kind: VmKindFilter,
+  mode: VmListMode
+): ListViewState | null {
   try {
     const saved = parseListViewState(window.sessionStorage.getItem(viewKey()))
-    return !saved || saved.kind === kind
+    return !saved || (saved.kind === kind && saved.mode === mode)
       ? saved
-      : { ...saved, kind, page: 1, scrollY: 0 }
+      : { ...saved, kind, mode, page: 1, scrollY: 0 }
   } catch {
     // 隐私模式 / 禁用了存储：这次不恢复，页面照常可用
     return null
@@ -128,22 +132,75 @@ function writeListViewState(view: ListViewState) {
 }
 
 /**
- * 记住窗口的滚动位置，页面卸载时连同筛选一起留下。给 `useEffect` 当副作用用：
+ * 记住列表滚到了哪里，页面卸载时连同筛选一起留下。给 `useEffect` 当副作用用：
  *
  *     useEffect(() => trackListViewScroll(() => viewRef.current), [])
  *
  * 滚动位置要边滚边记。卸载的时候本页内容已经从文档里拿掉、新页面还没撑开，那时再去读
  * `window.scrollY`，读到的是被夹小之后的位置。
+ *
+ * 简明巡检是整页滚动，详细运维是表格自己滚动。元素的滚动事件不冒泡，所以在捕获阶段听；
+ * 换过模式之后还没滚动的，按顶部算。
  */
 export function trackListViewScroll(view: () => ListViewFilters): () => void {
   if (typeof window === 'undefined') return () => {}
-  let scrollY = window.scrollY
-  const remember = () => {
-    scrollY = window.scrollY
+  let last = { mode: view().mode, y: window.scrollY }
+  const remember = (event?: Event) => {
+    const el = event?.target as Partial<HTMLElement> | null | undefined
+    // 整页滚动的事件来自 document，它没有 hasAttribute；抽屉和菜单里的滚动不算。
+    const inside = typeof el?.hasAttribute === 'function'
+    if (inside && !el?.hasAttribute?.('data-vm-table')) return
+    const y = inside ? el?.scrollTop : window.scrollY
+    last = { mode: view().mode, y: y ?? 0 }
   }
-  window.addEventListener('scroll', remember, { passive: true })
+  const options = { passive: true, capture: true }
+  window.addEventListener('scroll', remember, options)
   return () => {
-    window.removeEventListener('scroll', remember)
-    writeListViewState({ ...view(), scrollY })
+    window.removeEventListener('scroll', remember, options)
+    const now = view()
+    writeListViewState({ ...now, scrollY: last.mode === now.mode ? last.y : 0 })
   }
+}
+
+type ShortcutEvent = Pick<
+  KeyboardEvent,
+  | 'key'
+  | 'altKey'
+  | 'ctrlKey'
+  | 'metaKey'
+  | 'repeat'
+  | 'isComposing'
+  | 'defaultPrevented'
+> & { target: unknown }
+
+// 下拉框获得焦点后按字母是在选选项，也算正在输入。
+const TYPING =
+  '[role="combobox"], input, textarea, select, [contenteditable]:not([contenteditable="false"])'
+const OVERLAY =
+  '[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]'
+
+/** 列表页的单键快捷键：`/` 搜索，`V` 换模式。正在输入，或有弹窗、菜单、抽屉开着时不响应。 */
+export function listShortcut(
+  event: ShortcutEvent,
+  root: Pick<Document, 'querySelector'>
+): 'search' | 'mode' | null {
+  if (
+    event.altKey ||
+    event.ctrlKey ||
+    event.metaKey ||
+    event.repeat ||
+    event.isComposing ||
+    event.defaultPrevented
+  )
+    return null
+  const action =
+    event.key === '/'
+      ? 'search'
+      : event.key.toLowerCase() === 'v'
+        ? 'mode'
+        : null
+  if (!action) return null
+  const target = event.target as Partial<Element> | null
+  if (target?.closest?.(TYPING) || root.querySelector(OVERLAY)) return null
+  return action
 }

@@ -68,6 +68,14 @@ export default defineConfig({
               test: /[\\/]node_modules[\\/]lucide-react[\\/]/,
               priority: 11,
             },
+            // 这几个图标多数页面都用，分法固定：VM 页换了图标，不影响别的页面
+            // 下载什么。
+            {
+              name: 'icons-common',
+              test: /[\\/]lucide-react[\\/]dist[\\/]esm[\\/]icons[\\/](?:arrow-down|arrow-up|circle|circle-alert|circle-x|clock|globe|life-buoy|power|power-off|triangle-alert|zap)\.js$/,
+              includeDependenciesRecursively: false,
+              priority: 10.5,
+            },
             {
               name: 'vendor-lucide',
               test: /[\\/]node_modules[\\/]lucide-react[\\/]/,
@@ -94,7 +102,7 @@ export default defineConfig({
             // VM 列表和日志页首屏都要的几个小文件，合成一次请求。
             {
               name: 'list-ui',
-              test: /[\\/](?:src[\\/]hooks[\\/]virtual-layout\.ts|lucide-react[\\/]dist[\\/]esm[\\/]icons[\\/](?:palette|columns-3)\.js)$/,
+              test: /[\\/](?:src[\\/]hooks[\\/]virtual-layout\.ts|lucide-react[\\/]dist[\\/]esm[\\/]icons[\\/]columns-3\.js)$/,
               includeDependenciesRecursively: false,
               priority: 12,
             },
@@ -104,11 +112,18 @@ export default defineConfig({
               includeDependenciesRecursively: false,
               priority: 5,
             },
-            // 旧机架由几十个小文件组成。只合并 VM 页独有的模块：列表与单槽页
-            // 共用的一块、列表独用的一块，别的页面不会因此多下载。
+            // VM 页由几十个小文件组成，只合并它独有的模块，别的页面不会因此多
+            // 下载。首屏的简明巡检要这一块，单槽页也共用其中几个。
             {
               name: 'vm-slot-ui',
-              test: /[\\/]src[\\/]features[\\/](?:afo[\\/](?:types|supplier-badge)|vm[\\/](?:clear-restriction|schedulable-switch|vm-recovery-types|usage-meter|vm-rack-model|active-usage-model|active-usage-action|claude-reset-cards|claude-reset-compact|usage-windows|openai-degradation-tooltip|openai-degradation-badge|openai-credits|openai-quota-actions))\.tsx?$/,
+              test: /[\\/]src[\\/]features[\\/](?:afo[\\/](?:types|supplier-badge)|vm[\\/](?:clear-restriction|schedulable-switch|vm-recovery-types|usage-meter|vm-rack-model|openai-degradation-tooltip|openai-degradation-badge))\.tsx?$/,
+              includeDependenciesRecursively: false,
+              priority: 5,
+            },
+            // 额度查询与重置：抽屉、统计弹窗和单槽页打开时才要。
+            {
+              name: 'vm-quota-ui',
+              test: /[\\/]src[\\/]features[\\/]vm[\\/](?:active-usage-model|active-usage-action|claude-reset-cards|claude-reset-compact|claude-reset-actions|usage-windows|openai-credits|openai-quota-actions)\.tsx?$/,
               includeDependenciesRecursively: false,
               priority: 5,
             },
@@ -125,15 +140,16 @@ export default defineConfig({
               priority: 5,
             },
             {
-              // 单槽页和列表详情弹窗共用的小块。
+              // 单槽页、详细表和抽屉共用的小块。
               name: 'vm-detail-ui',
               test: /[\\/]src[\\/]features[\\/]vm[\\/](?:probe-status|detail-cost-by-model|dataplane-contract|openai-plan-badge|scheduling-steps|vm-scheduling|vm-scheduling-model|vm-memory-block|delete-active-hint|use-vm-test-chat|health-status-badges)\.tsx?$/,
               includeDependenciesRecursively: false,
               priority: 5,
             },
+            // 两种模式和抽屉共用的行内小件。
             {
-              name: 'vm-rack-ui',
-              test: /[\\/]src[\\/](?:hooks[\\/]use-bool-flag|lib[\\/]gemini-quota-groups|features[\\/]proxies[\\/]proxy-chip|features[\\/]vm[\\/](?:vm-actions-context|vm-seats|vm-rack-blade|vm-rack-unit|vm-rack|gemini-account-quota-lazy|subscription-expiry-badge|vm-owner-line|vm-account-identity|vm-action-menu))\.tsx?$/,
+              name: 'vm-list-ui',
+              test: /[\\/]src[\\/](?:lib[\\/](?:gemini-quota-groups|vm-health)|features[\\/]vm[\\/](?:vm-actions-context|subscription-expiry-badge|vm-owner-line|vm-account-identity|vm-action-menu|vm-table-columns|vm-brief-model|vm-brief-parts))\.tsx?$/,
               includeDependenciesRecursively: false,
               priority: 5,
             },

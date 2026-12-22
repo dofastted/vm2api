@@ -1,12 +1,22 @@
 import type { Vm } from '@/types/panel-vm'
 import { describe, expect, it } from 'vitest'
 import {
-  bladeState,
-  buildRacks,
+  degradationSaysItAll,
+  fleetSummary,
+  groupSlots,
+  quotaLevel,
+  shortWait,
+  slotAction,
+  slotQuota,
+  slotReason,
+} from './vm-brief-model'
+import {
   codexWindowMode,
-  rackTotals,
+  matchesZone,
+  needsAttention,
+  vmListState,
   vmWindows,
-  zoneCounts,
+  zoneOf,
 } from './vm-rack-model'
 import { windowTiming } from './window-timing'
 
@@ -64,152 +74,88 @@ const off = (over: Partial<Vm> = {}) =>
     ...over,
   })
 
-describe('zones', () => {
-  it('collapses all statuses into two top-level states (available / unavailable) while keeping restricted in available', () => {
-    const restricted = vm({
-      id: 'res',
-      availability_state: 'available',
-      restricted: true,
-      restrict_reasons: ['rate_limited_429'],
-      restriction_text: '429 冷却中',
-    })
-    expect(
-      zoneCounts([
-        vm(),
-        restricted,
-        bad({ id: 'b' }),
-        revoked({ id: 'r' }),
-        off({ id: 'o' }),
-      ])
-    ).toEqual({
-      available: 2,
-      unavailable: 3,
-    })
+describe('状态口径', () => {
+  const restricted = vm({
+    id: 'res',
+    availability_state: 'available',
+    restricted: true,
+    restrict_reasons: ['rate_limited_429'],
+    restriction_text: '429 冷却中',
   })
-})
-
-describe('buildRacks', () => {
-  const rows = [
-    vm({ id: 'a', node_id: 'n-2', node_name: 'netcup-02' }),
-    vm({ id: 'b' }),
-    bad({ id: 'c', node_id: 'n-2', node_name: 'netcup-02' }),
-    vm({ id: 'd', node_id: 'n-1' }),
-    off({ id: 'e' }),
+  const slots = [
+    vm(),
+    restricted,
+    bad({ id: 'b' }),
+    revoked({ id: 'r' }),
+    off({ id: 'o' }),
   ]
 
-  it('puts the control plane first, then nodes by label, falling back to node_id', () => {
-    expect(buildRacks(rows).map((r) => [r.nodeId, r.label])).toEqual([
-      [null, '本机'],
-      ['n-1', 'n-1'],
-      ['n-2', 'netcup-02'],
+  it('受限仍算可用，只在可用里再分一档', () => {
+    expect(slots.map(zoneOf)).toEqual([
+      'available',
+      'available',
+      'unavailable',
+      'unavailable',
+      'unavailable',
+    ])
+    expect(slots.map(vmListState)).toEqual([
+      'normal',
+      'restricted',
+      'unavailable',
+      'unavailable',
+      'unavailable',
     ])
   })
 
-  it('segments each rack into available (with restricted sunk to bottom) and unavailable', () => {
-    const restricted = vm({
-      id: 'b-restricted',
-      restricted: true,
-      restrict_reasons: ['quota_gate_reached'],
+  it('手动关闭的不算要人处理', () => {
+    expect(slots.map(needsAttention)).toEqual([false, true, true, true, false])
+    expect(fleetSummary(slots)).toMatchObject({
+      total: 5,
+      counts: { normal: 1, restricted: 1, unavailable: 3 },
+      broken: 2,
     })
-    const local = buildRacks([
-      off({ id: 'e' }),
-      restricted,
-      vm({ id: 'b2' }),
-      vm({ id: 'b1' }),
-    ])[0]
-    expect(
-      local.zones.map((z) => [z.zone.key, z.vms.map((v) => v.id)])
-    ).toEqual([
-      ['available', ['b2', 'b1', 'b-restricted']],
-      ['unavailable', ['e']],
-    ])
-  })
-
-  it('drops racks with nothing left after a zone filter', () => {
-    const unavailable = buildRacks(rows, 'unavailable')
-    expect(unavailable.map((r) => r.nodeId)).toEqual([null, 'n-2'])
-    expect(unavailable[0].vms.map((v) => v.id)).toEqual(['e'])
-    expect(unavailable[1].vms.map((v) => v.id)).toEqual(['c'])
   })
 })
 
-describe('rackTotals', () => {
-  it('combines execution seats with GPT concurrency, not retained sessions', () => {
-    const t = rackTotals([
-      vm({
-        id: 'a',
-        seats_used: 2,
-        seats_max: 4,
-        window_5h_cost: 1.5,
-        window_5h_tokens: 100,
-        window_7d_cost: 10,
-        window_7d_tokens: 900,
-        total_cost: 40,
-        total_tokens: 5000,
-      }),
-      vm({
-        id: 'b',
-        platform: 'openai',
-        seats_max: null,
-        seats_used: null,
-        session_active: 5,
-        session_max: 9,
-        inflight: 1,
-        max_concurrency: 2,
-        window_7d_cost: 2,
-        total_cost: 3,
-      }),
-    ])
-    expect(t).toMatchObject({ seatsUsed: 3, seatsMax: 6, seatsUnknown: 0 })
-    expect(t.ledger.map((r) => [r.key, r.cost, r.tokens])).toEqual([
-      ['5h', 1.5, 100],
-      ['7d', 12, 900],
-      ['total', 43, 5000],
-    ])
-    expect(t.groups.available).toBe(2)
-    expect(t.groups.unavailable).toBe(0)
+describe('整队汇总', () => {
+  it('占位合计用各自的口径，没有上报的标成未知而不是 0', () => {
+    const claude = vm({ id: 'a', seats_used: 2, seats_max: 4 })
+    const gpt = vm({
+      id: 'b',
+      platform: 'openai',
+      session_active: 5,
+      session_max: 9,
+      inflight: 1,
+      max_concurrency: 2,
+    })
+    expect(fleetSummary([claude, gpt])).toMatchObject({
+      seats: { used: 7, max: 13, unlimited: false, unknown: false },
+      requesting: 1,
+    })
+    const environment = {
+      id: 'g',
+      seats_max: 6,
+      seats_used: null,
+      gemini: { auth_method: 'oauth', auth_state: 'authorized', models: [] },
+    } as unknown as Vm
+    expect(fleetSummary([claude, environment]).seats).toMatchObject({
+      used: 2,
+      max: 10,
+      unknown: true,
+    })
   })
 
-  it('counts missing GPT readings as unknown and skips slots without a cap', () => {
-    const t = rackTotals([
-      vm({ id: 'a', platform: 'openai', max_concurrency: 4 }),
-      vm({ id: 'b', platform: 'openai', inflight: 2 }),
+  it('一台都没有数据时请求和费用是空，不画成 0', () => {
+    expect(fleetSummary([vm()])).toMatchObject({ health: null, cost: null })
+    const measured = fleetSummary([
+      vm({ id: 'a', today_cost: 1.5, health_24h: [[3, 1]] }),
+      vm({ id: 'b', today_cost: 0, health_24h: [[2, 0]] }),
+      vm({ id: 'c' }),
     ])
-    expect(t).toMatchObject({ seatsUsed: 0, seatsMax: 4, seatsUnknown: 1 })
-  })
-
-  it('prefers the usage account row over the slot snapshot', () => {
-    const row = vm({ id: 'a', account_uuid: 'u-1', window_5h_tokens: 5 })
-    const t = rackTotals(
-      [row],
-      [{ account_id: 'u-1', vm_id: 'a', window_5h_tokens: 70 }]
+    expect(measured.cost).toBe(1.5)
+    expect(measured.health?.reduce((sum, [ok, err]) => sum + ok + err, 0)).toBe(
+      6
     )
-    expect(t.ledger[0].tokens).toBe(70)
-  })
-
-  it('keeps the mixed total label and amount stable across row order', () => {
-    const archived = vm({
-      id: 'archived',
-      account_uuid: 'acct-1',
-      lifetime_usage: { cost: 30, tokens: 300 },
-      total_cost: 8,
-      total_tokens: 80,
-    })
-    const retained = vm({
-      id: 'retained',
-      account_uuid: 'acct-2',
-      total_cost: 12,
-      total_tokens: 120,
-    })
-    const forward = rackTotals([archived, retained])
-    const reverse = rackTotals([retained, archived])
-    expect(forward.ledger[2]).toMatchObject({
-      key: 'total',
-      label: '总费用',
-      cost: 42,
-      tokens: 420,
-    })
-    expect(reverse.ledger[2]).toEqual(forward.ledger[2])
   })
 })
 
@@ -275,20 +221,6 @@ describe('vmWindows', () => {
   })
 })
 
-describe('bladeState', () => {
-  it('separates dead, vacant, unprobed and live slots', () => {
-    expect(bladeState(bad())).toBe('dead')
-    expect(bladeState(revoked())).toBe('dead')
-    expect(bladeState(vm({ has_token: false, availability: undefined }))).toBe(
-      'vacant'
-    )
-    expect(
-      bladeState(vm({ utilization_5h: undefined, utilization_7d: undefined }))
-    ).toBe('unprobed')
-    expect(bladeState(vm({ utilization_5h: undefined }))).toBe('live')
-  })
-})
-
 describe('Codex custom 24h window (#1744)', () => {
   it('renders 24H window as live with 24h timing instead of 5H/7D', () => {
     const now = Date.parse('2026-11-24T12:00:00Z')
@@ -321,7 +253,6 @@ describe('Codex custom 24h window (#1744)', () => {
         windowMinutes: 1440,
       },
     ])
-    expect(bladeState(slot)).toBe('live')
     const timing = windowTiming(rows[0], now)
     expect(timing.elapsedPct).toBeCloseTo(50, 5)
     expect(codexWindowMode(slot)).toBe('custom')
@@ -368,7 +299,6 @@ describe('codexWindowMode & weekly-only Codex accounts', () => {
     expect(vmWindows(clean, now).map((w) => [w.key, w.label])).toEqual([
       ['7d', '7D'],
     ])
-    expect(bladeState(clean)).toBe('live')
 
     // Legacy / polluted backend payload with empty 5h placeholder (including phantom 300m).
     const legacy = vm({
@@ -489,7 +419,7 @@ describe('codexWindowMode & weekly-only Codex accounts', () => {
       ['7d', null],
     ])
     expect(vmWindows(unprobed, now).map((w) => w.key)).toEqual(['5h', '7d'])
-    expect(bladeState(unprobed)).toBe('unprobed')
+    expect(slotReason(unprobed, now)).toBe('等待首次额度探测')
   })
 
   it('keeps custom 24h windows on actual window rows', () => {
@@ -513,6 +443,262 @@ describe('codexWindowMode & weekly-only Codex accounts', () => {
     expect(codexWindowMode(custom)).toBe('custom')
     expect(vmWindows(custom, now).map((w) => [w.key, w.pct])).toEqual([
       ['24h', 15],
+    ])
+  })
+})
+
+describe('简明巡检的额度、原因与主按钮', () => {
+  const now = Date.parse('2026-12-20T12:00:00Z')
+  const restricted = (reasons: string[], over: Partial<Vm> = {}) =>
+    vm({
+      availability_state: 'available',
+      restricted: true,
+      restrict_reasons: reasons,
+      schedule_state: 'restricted',
+      ...over,
+    })
+  const gemini = (over: Partial<NonNullable<Vm['gemini']>> = {}): Vm =>
+    vm({
+      id: 'gemini:g-1',
+      gemini: {
+        id: 'g-1',
+        name: 'g-1',
+        proxy_id: 'px-1',
+        proxy_ready: true,
+        auth_state: 'authorized',
+        auth_method: 'oauth',
+        runtime_ready: true,
+        billing_ready: true,
+        models_discovered: true,
+        models: ['gemini-3-pro'],
+        kernel_version: '1',
+        created_at: '2026-12-01T00:00:00Z',
+        updated_at: '2026-12-20T00:00:00Z',
+        account: null,
+        ...over,
+      },
+    })
+  const readings = (slot: Vm) => {
+    const quota = slotQuota(slot, now)
+    return quota.kind === 'readings' ? quota.items : quota.reason
+  }
+
+  it('把已用换算成剩余，没有读数时只给文案', () => {
+    expect(readings(vm())).toMatchObject([
+      { key: '5h', left: 80, note: null },
+      { key: '7d', left: 60, note: null },
+      { key: 'fable', left: null, note: '未探测' },
+    ])
+    expect(
+      readings(vm({ utilization_5h: undefined, utilization_7d: undefined }))
+    ).toMatchObject([
+      { key: '5h', left: null, note: '未探测' },
+      { key: '7d', left: null, note: '未探测' },
+      { key: 'fable', left: null },
+    ])
+    expect(
+      readings(vm({ reset_5h: new Date(now - 60_000).toISOString() }))
+    ).toMatchObject([
+      { key: '5h', left: null, note: '待刷新' },
+      { key: '7d', left: 60 },
+      { key: 'fable', left: null },
+    ])
+    expect([50, 20, 5].map(quotaLevel)).toEqual([undefined, 'low', 'out'])
+  })
+
+  it('凭证失效、无凭证、按量计费和额度未知都不给百分比', () => {
+    expect(readings(bad())).toBe('dead')
+    expect(readings(vm({ has_token: false }))).toBe('vacant')
+    expect(readings(vm({ credential_mode: 'apikey' }))).toBe('metered')
+    expect(readings(gemini({ auth_method: 'api_key' }))).toBe('metered')
+    expect(readings(gemini({ auth_state: 'reauth_required' }))).toBe('dead')
+    const stale = gemini({
+      quota_status: {
+        state: 'available',
+        snapshot_state: 'stale',
+        exhausted_models: [],
+        model_count: 1,
+      } as unknown as NonNullable<Vm['gemini']>['quota_status'],
+    })
+    expect(slotQuota(stale, now)).toMatchObject({
+      reason: 'unknown',
+      title: '额度未知 · 以实际请求为准',
+      detail: '暂无成功的业务请求',
+    })
+  })
+
+  it('只有周额度的 OpenAI 账号不出现 5H', () => {
+    const weekly = vm({
+      platform: 'openai',
+      utilization_5h: undefined,
+      utilization_7d: undefined,
+      codex_usage: { windows: [{ id: '7d', used_percent: 30 }] },
+    } as Partial<Vm>)
+    expect(slotQuota(weekly, now)).toMatchObject({
+      kind: 'readings',
+      weeklyOnly: true,
+      items: [{ key: '7d', left: 70 }],
+    })
+  })
+
+  it('只有清冷却有用的受限才给「解除受限」', () => {
+    const cooling = restricted(['rate_limited_429'], {
+      restriction_until: now + 6 * 60_000,
+    })
+    expect(slotAction(cooling)).toEqual({ kind: 'recover', label: '解除受限' })
+    expect(slotReason(cooling, now)).toMatch(/^429 限流 · .+后恢复$/)
+    const full = restricted(['seats_full'], {
+      seats_used: 4,
+      seats_max: 4,
+      queue_depth: 3,
+    })
+    expect(slotAction(full).kind).toBe('occupancy')
+    expect(slotReason(full, now)).toBe('会话占位已满 4/4 · 排队 3')
+    expect(slotAction(restricted(['concurrency_full'])).kind).toBe('occupancy')
+    expect(slotAction(restricted(['active_hours_rest'])).kind).toBe('switch')
+    expect(
+      slotAction(
+        restricted([], {
+          restriction_reason: 'kernel_faulted',
+          restriction_text: '内核故障',
+        })
+      ).kind
+    ).toBe('recover')
+  })
+
+  it('预热进度在受限和不可用时也写出来', () => {
+    const warmup = {
+      phase: 'paused' as const,
+      started_at: '2026-12-19T00:00:00Z',
+      accumulated_minutes: 10,
+      target_rpm: 12,
+      last_fatal_at: null,
+    }
+    expect(slotReason(vm({ warmup }), now)).toBe('预热暂停')
+    expect(
+      slotReason(
+        restricted(['rate_limited_429'], {
+          restriction_until: now + 6 * 60_000,
+          warmup,
+        }),
+        now
+      )
+    ).toMatch(/^429 限流 · .+后恢复 · 预热暂停$/)
+    expect(slotReason(off({ warmup }), now)).toBe('已手动暂停调度 · 预热暂停')
+  })
+
+  it('Google 环境还能接单时，资格提示和最近推理失败也要写出来', () => {
+    const failed = {
+      state: 'failed',
+      model: 'gemini-3-pro',
+      started_at: '2026-12-01T00:00:00Z',
+      finished_at: '2026-12-01T00:01:00Z',
+      error_code: 'gemini_proxy_error',
+    } as NonNullable<Vm['gemini']>['last_inference']
+    const account = (eligibility: string | null, validation_url?: string) =>
+      ({
+        state: 'ok',
+        checked_at: '2026-12-01T00:00:00Z',
+        quotas: [],
+        eligibility,
+        validation_url,
+      }) as unknown as NonNullable<Vm['gemini']>['account']
+    const reason = (over: Partial<NonNullable<Vm['gemini']>>) => {
+      const vm = gemini(over)
+      expect(vmListState(vm)).toBe('normal')
+      return slotReason(vm, now)
+    }
+    expect(reason({ last_inference: failed })).toBe('代理连接错误')
+    expect(
+      reason({
+        last_inference: failed,
+        account: account('client_unsupported'),
+      })
+    ).toContain('UNSUPPORTED_CLIENT')
+    // 只有核验链接的提示不代表账号有问题。
+    expect(
+      reason({
+        account: account(null, 'https://accounts.google.com/v3/signin/x'),
+      })
+    ).not.toContain('核验')
+  })
+
+  it('状态只由模型降级造成时，不重复写原因', () => {
+    const degraded = {
+      status: 'degraded',
+      restricted: true,
+    } as unknown as Vm['openai_degradation']
+    const slot = restricted(['openai_degraded'], {
+      platform: 'openai',
+      openai_degradation: degraded,
+    })
+    expect(degradationSaysItAll(slot)).toBe(true)
+    expect(
+      degradationSaysItAll({
+        ...slot,
+        restrict_reasons: ['openai_degraded', 'rate_limited_429'],
+      })
+    ).toBe(false)
+    expect(degradationSaysItAll(vm())).toBe(false)
+  })
+
+  it('等待时间满一天就不写分钟', () => {
+    const wait = (minutes: number) => shortWait(now + minutes * 60_000, now)
+    expect(wait(90)).toBe('1h30m')
+    expect(wait(26 * 60 + 5)).toBe('1d2h')
+    expect(shortWait(null, now)).toBeNull()
+  })
+
+  it('不可用时按原因给对应的修复入口', () => {
+    expect(slotAction(vm())).toEqual({ kind: 'switch' })
+    expect(slotAction(off())).toEqual({ kind: 'switch' })
+    expect(slotReason(off(), now)).toBe('已手动暂停调度')
+    expect(slotAction(revoked()).kind).toBe('reauth')
+    expect(
+      slotAction(vm({ has_token: false, availability_state: 'unavailable' }))
+    ).toEqual({ kind: 'reauth', label: '绑定凭证' })
+    const broken = (reason: string) =>
+      slotAction(
+        vm({
+          availability_state: 'unavailable',
+          unavailable_reasons: [reason],
+        })
+      ).kind
+    expect(broken('license_invalid')).toBe('service')
+    expect(broken('proxy_not_ready')).toBe('service')
+    expect(broken('auth_dead')).toBe('reauth')
+    expect(slotAction(gemini({ auth_state: 'reauth_required' })).kind).toBe(
+      'reauth'
+    )
+    expect(
+      slotAction(
+        gemini({ auth_state: 'reauth_required', auth_method: 'api_key' })
+      ).kind
+    ).toBe('detail')
+    expect(slotAction(gemini({ auth_state: 'disabled' })).kind).toBe('enable')
+  })
+
+  it('需关注不含手动关闭；置顶时受限和不可用排到正常前面', () => {
+    const slots = [
+      vm({ id: 'ok' }),
+      off({ id: 'off' }),
+      restricted(['rate_limited_429'], { id: 'cool' }),
+      bad({ id: 'dead' }),
+    ]
+    expect(
+      slots.filter((slot) => matchesZone(slot, 'focus')).map((s) => s.id)
+    ).toEqual(['cool', 'dead'])
+    const order = (pin: boolean) =>
+      groupSlots(slots, pin).map((g) => [g.state, g.vms.map((s) => s.id)])
+    expect(order(false)).toEqual([
+      ['normal', ['ok']],
+      ['restricted', ['cool']],
+      ['unavailable', ['dead', 'off']],
+    ])
+    expect(order(true).map(([state]) => state)).toEqual([
+      'restricted',
+      'unavailable',
+      'normal',
     ])
   })
 })

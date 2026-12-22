@@ -14,3 +14,10 @@ export function geminiPlanLabel(account: GeminiPlanAccount): string | null {
   const base = plan || 'Google AI Ultra'
   return base.endsWith(` ${suffix}`) ? base : `${base} ${suffix}`
 }
+
+/** 徽章里用的短名：去掉「Google AI」前缀。 */
+export function compactGeminiPlanBadge(plan: string | null): string | null {
+  const trimmed = String(plan || '').trim()
+  if (!trimmed || trimmed === '—') return null
+  return trimmed.replace(/^Google AI\s+/i, '').trim() || trimmed
+}
