@@ -33,6 +33,9 @@ jobs:
       backend: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.backend == 'true' }}
       local_video: ${{ inputs.full || steps.filter.outputs.local_video == 'true' }}
       rust_scheduler: ${{ inputs.full || steps.filter.outputs.rust_scheduler == 'true' }}
+      # PR caches are scoped to one merge ref. Only seed them for workflow changes
+      # so a rerun can measure warm caches without writing three copies per PR.
+      rust_cache_write: ${{ github.ref == 'refs/heads/dev' || contains(fromJSON(steps.filter.outputs.rust_scheduler_files || '[]'), '.github/workflows/test.yml') }}
       go_worker: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.go_worker == 'true' }}
       go_legacy: ${{ steps.filter.outputs.go_legacy == 'true' }}
       web: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.web == 'true' }}
@@ -289,16 +292,18 @@ jobs:
         if: inputs.full
         run: npx biome format
 
-  rust:
+  rust-lint:
     needs: changes
-    if: ${{ !cancelled() && (needs.changes.outputs.rust_scheduler == 'true' || inputs.full) }}
+    if: &rust-required ${{ !cancelled() && (needs.changes.outputs.rust_scheduler == 'true' || inputs.full) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - &rust-checkout
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - name: merge current base
+      - &rust-merge
+        name: merge current base
         if: github.event_name == 'pull_request'
         env:
           BASE_REF: ${{ github.base_ref }}
@@ -308,19 +313,44 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.98.0
         with:
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-        env:
+      # rust-cache includes the job ID in its key by default.
+      - &rust-cache
+        uses: Swatinem/rust-cache@v2
+        env: &rust-env
           RUSTUP_TOOLCHAIN: '1.98.0'
         with:
           workspaces: .
-      - name: Rust workspace checks & build
-        env:
-          RUSTUP_TOOLCHAIN: '1.98.0'
-        run: |
-          cargo fmt --check
-          cargo clippy --workspace --all-targets -- -D warnings
-          cargo test --workspace --locked
-          cargo build --locked --bin kin-gateway
+          save-if: ${{ needs.changes.outputs.rust_cache_write }}
+      - run: cargo fmt --check
+        env: *rust-env
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+        env: *rust-env
+
+  rust-test:
+    needs: changes
+    if: *rust-required
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - *rust-checkout
+      - *rust-merge
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - *rust-cache
+      - run: cargo test --workspace --locked
+        env: *rust-env
+
+  rust-gateway:
+    needs: changes
+    if: *rust-required
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - *rust-checkout
+      - *rust-merge
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - *rust-cache
+      - run: cargo build --locked --bin kin-gateway
+        env: *rust-env
       - uses: actions/setup-node@v7
         with:
           node-version: '24'
@@ -501,8 +531,8 @@ jobs:
         run: VM2API_TEST_CONCURRENCY=1 npm run test:db
 
   ci:
-    needs: [changes, backend, rust, rust-release, go, web, pg-redis-integration]
-    if: ${{ !cancelled() }}
+    needs: [changes, backend, rust-lint, rust-test, rust-gateway, rust-release, go, web, pg-redis-integration]
+    if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -510,14 +540,25 @@ jobs:
         env:
           CHANGES_RESULT: ${{ needs.changes.result }}
           BACKEND_RESULT: ${{ needs.backend.result }}
-          RUST_RESULT: ${{ needs.rust.result }}
+          RUST_REQUIRED: ${{ needs.changes.outputs.rust_scheduler }}
+          RUST_LINT_RESULT: ${{ needs.rust-lint.result }}
+          RUST_TEST_RESULT: ${{ needs.rust-test.result }}
+          RUST_GATEWAY_RESULT: ${{ needs.rust-gateway.result }}
           RUST_RELEASE_RESULT: ${{ needs.rust-release.result }}
           GO_RESULT: ${{ needs.go.result }}
           WEB_RESULT: ${{ needs.web.result }}
           PG_REDIS_RESULT: ${{ needs.pg-redis-integration.result }}
         run: |
           test "$CHANGES_RESULT" = success
-          for r in "$BACKEND_RESULT" "$RUST_RESULT" "$RUST_RELEASE_RESULT" "$GO_RESULT" "$WEB_RESULT" "$PG_REDIS_RESULT"; do
+          case "$RUST_REQUIRED" in
+            true) expected=success ;;
+            false) expected=skipped ;;
+            *) echo "Invalid rust_scheduler output: $RUST_REQUIRED"; exit 1 ;;
+          esac
+          for r in "$RUST_LINT_RESULT" "$RUST_TEST_RESULT" "$RUST_GATEWAY_RESULT"; do
+            test "$r" = "$expected"
+          done
+          for r in "$BACKEND_RESULT" "$RUST_RELEASE_RESULT" "$GO_RESULT" "$WEB_RESULT" "$PG_REDIS_RESULT"; do
             test "$r" = success -o "$r" = skipped
           done
 
