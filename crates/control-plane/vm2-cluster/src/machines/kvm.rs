@@ -714,20 +714,17 @@ impl Machines {
     ) -> ClusterResult<Value> {
         complete(doc)?;
         let room = self.kvm_host(host, &docker).await?;
-        // Read again: asking the host can take a while, and what follows compares with the present.
-        let doc = &self.machine(&docker, full_id(doc)?).await?;
-        let id = label(doc, LABEL_ID).unwrap_or("").to_string();
-        let now = disk_gb(&docker, full_id(doc)?).await.ok_or_else(|| {
-            ClusterError::new(502, "docker_api_error", "读不到这台机器现在的磁盘大小")
-        })?;
-        let (cpus, memory) = size_of(doc, true);
-        check_current(
-            body,
-            &[("cpus", cpus), ("memory", memory), ("disk_gb", Some(now))],
-        )?;
+        let now = check_kvm_current(&docker, doc, body).await?;
         let size = kvm_size(body, &room, Some(now))?;
-        let was_up = doc.pointer("/State/Running").and_then(Value::as_bool) == Some(true);
+        let id = label(doc, LABEL_ID).unwrap_or("").to_string();
+        let (me, seen) = (self.clone(), body.clone());
         self.machine_job(host, doc, "resize", move |cid, step| async move {
+            step.set("正在核对大小");
+            // Another job may have changed the machine since the reads above. From here on none can
+            // start: what this one goes by is read now, before the guest is shut down.
+            let doc = me.machine(&docker, &cid).await?;
+            check_kvm_current(&docker, &doc, &seen).await?;
+            let was_up = doc.pointer("/State/Running").and_then(Value::as_bool) == Some(true);
             if was_up {
                 step.set("正在关机");
                 stop(&docker, &cid).await?;
@@ -803,6 +800,19 @@ impl Machines {
             remove_disk(&docker, &name, &id).await
         })
     }
+}
+
+/// [`check_current`] for a KVM machine → its disk in GB.
+async fn check_kvm_current(docker: &HostEngine, doc: &Value, body: &Value) -> ClusterResult<f64> {
+    let disk = disk_gb(docker, full_id(doc)?).await.ok_or_else(|| {
+        ClusterError::new(502, "docker_api_error", "读不到这台机器现在的磁盘大小")
+    })?;
+    let (cpus, memory) = size_of(doc, true);
+    check_current(
+        body,
+        &[("cpus", cpus), ("memory", memory), ("disk_gb", Some(disk))],
+    )?;
+    Ok(disk)
 }
 
 /// A machine whose create was cut short has no usable disk.

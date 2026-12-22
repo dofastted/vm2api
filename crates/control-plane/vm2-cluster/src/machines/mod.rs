@@ -672,10 +672,17 @@ impl Machines {
             // Docker's update cannot lift a limit once set.
             return Err(bad("invalid_size", "改大小时 CPU 和内存都要填"));
         }
-        let (cpus, memory) = size_of(&doc, false);
-        check_current(body, &[("cpus", cpus), ("memory", memory)])?;
+        let seen = body.clone();
+        let check = move |doc: &Value| {
+            let (cpus, memory) = size_of(doc, false);
+            check_current(&seen, &[("cpus", cpus), ("memory", memory)])
+        };
+        check(&doc)?;
+        let me = self.clone();
         self.machine_job(host, &doc, "resize", move |cid, step| async move {
             step.set("正在改大小");
+            // Another resize may have finished since the read above. From here on none can start.
+            check(&me.machine(&docker, &cid).await?)?;
             update_limits(&docker, &cid, limits(&size), &step).await
         })
     }

@@ -394,8 +394,9 @@ async fn a_machine_being_created_cannot_be_operated_on() {
     assert_eq!(d.writes(), before);
 }
 
-/// A daemon with one machine, `vm`, that has the limits `host_config`.
-fn sized(host_config: Value) -> Daemon {
+/// A daemon with one machine, `vm`. `limits` = what each read of it finds; the last one stays.
+fn sized(limits: Vec<Value>) -> Daemon {
+    let reads = std::sync::atomic::AtomicUsize::new(0);
     daemon(move |method, path, _| {
         let labels = json!({ LABEL_KIND: "docker", LABEL_ID: "me" });
         Some(match (method, path) {
@@ -405,11 +406,15 @@ fn sized(host_config: Value) -> Daemon {
                 200,
                 json!([{ "Id": "vm", "Names": ["/vm"], "State": "running", "Labels": labels }]),
             ),
-            ("GET", "/containers/vm/json") => (
-                200,
-                json!({ "Id": "vm", "Name": "/vm", "Config": { "Labels": labels },
-                    "HostConfig": host_config }),
-            ),
+            ("GET", "/containers/vm/json") => {
+                let n = reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let now = &limits[n.min(limits.len() - 1)];
+                (
+                    200,
+                    json!({ "Id": "vm", "Name": "/vm", "Config": { "Labels": labels },
+                        "HostConfig": now }),
+                )
+            }
             ("POST", "/containers/vm/update") => {
                 (200, json!({ "Warnings": ["no swap limit support"] }))
             }
@@ -424,7 +429,7 @@ async fn a_resize_from_what_the_list_shows_works_and_tells_dockers_warnings() {
         json!({ "NanoCpus": 700_000_000, "Memory": 4_294_967_296u64 }),
         json!({ "NanoCpus": 0, "Memory": 0 }),
     ] {
-        let d = sized(limits);
+        let d = sized(vec![limits]);
         let shown = d.machines.list(LOCAL).await.unwrap()["machines"][0].clone();
         let size = json!({ "cpus": 1, "memory_mb": 512,
             "current": { "cpus": shown["cpus"], "memory": shown["memory"] } });
@@ -445,7 +450,9 @@ async fn a_resize_from_what_the_list_shows_works_and_tells_dockers_warnings() {
 #[tokio::test]
 async fn a_resize_from_an_outdated_page_changes_nothing() {
     const GIB: u64 = 1 << 30;
-    let d = sized(json!({ "NanoCpus": 1_000_000_000, "Memory": 4 * GIB }));
+    let d = sized(vec![
+        json!({ "NanoCpus": 1_000_000_000, "Memory": 4 * GIB }),
+    ]);
     let changed = (409, "size_changed");
     let missing = (400, "invalid_size");
     for (current, want) in [
@@ -461,6 +468,21 @@ async fn a_resize_from_an_outdated_page_changes_nothing() {
         assert_eq!((e.status, e.code.as_str()), want, "{current}");
     }
     assert_eq!(d.writes(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_resize_is_checked_again_once_nothing_else_can_change_the_machine() {
+    const GIB: u64 = 1 << 30;
+    let limits = |memory: u64| json!({ "NanoCpus": 1_000_000_000, "Memory": memory });
+    // Another resize finished between the first read and this one's turn.
+    let d = sized(vec![limits(GIB), limits(4 * GIB)]);
+    let size = json!({ "cpus": 2, "memory_mb": 1024, "current": { "cpus": 1, "memory": GIB } });
+    d.machines.resize(LOCAL, "vm", &size).await.unwrap();
+    d.idle().await;
+    assert_eq!(d.writes(), Vec::<String>::new());
+    let job = d.machines.jobs.lock()[0].lock().to_json();
+    assert_eq!(job["status"], "failed");
+    assert_eq!(job["error"], "这台机器的大小已经变了，请刷新后再改");
 }
 
 #[test]
@@ -633,22 +655,28 @@ async fn a_kvm_machine_docker_started_is_never_deleted() {
     );
 }
 
-#[tokio::test]
-async fn a_kvm_resize_starts_from_the_size_the_machine_has() {
-    let d = daemon(|method, path, _| {
+/// A daemon with one KVM machine, `vm`: 1 core, 20 GB. `memory` = the container's limit each read
+/// of it finds; the last one stays.
+fn kvm_sized(state: &'static str, memory: Vec<u64>) -> Daemon {
+    let reads = std::sync::atomic::AtomicUsize::new(0);
+    let d = daemon(move |method, path, _| {
         let labels = json!({ LABEL_KIND: "kvm", LABEL_ID: "me" });
         Some(match (method, path) {
             ("GET", "/version") => (200, json!({})),
             ("GET", p) if p.starts_with("/containers/json") => (
                 200,
-                json!([{ "Id": "vm", "Names": ["/vm"], "State": "exited", "Labels": labels }]),
+                json!([{ "Id": "vm", "Names": ["/vm"], "State": state, "Labels": labels }]),
             ),
-            ("GET", "/containers/vm/json") => (
-                200,
-                json!({ "Id": "vm", "Name": "/vm", "Config": { "Labels": labels },
-                    "State": { "Status": "exited", "Running": false },
-                    "HostConfig": { "NanoCpus": 1_000_000_000, "Memory": 1_342_177_280 } }),
-            ),
+            ("GET", "/containers/vm/json") => {
+                let n = reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let now = memory[n.min(memory.len() - 1)];
+                (
+                    200,
+                    json!({ "Id": "vm", "Name": "/vm", "Config": { "Labels": labels },
+                        "State": { "Status": state, "Running": state == "running" },
+                        "HostConfig": { "NanoCpus": 1_000_000_000, "Memory": now } }),
+                )
+            }
             // The note with the disk's size comes after a tar header of 512 bytes.
             ("GET", p) if p.starts_with("/containers/vm/archive") => {
                 (200, json!(format!("{}20", "-".repeat(511))))
@@ -658,6 +686,27 @@ async fn a_kvm_resize_starts_from_the_size_the_machine_has() {
         })
     });
     can_run_kvm(&d);
+    d
+}
+
+/// A guest with 1 GB: what its container has with QEMU's own share.
+const ONE_GB: u64 = 1_342_177_280;
+
+#[tokio::test]
+async fn a_kvm_resize_is_checked_again_before_the_guest_is_shut_down() {
+    let d = kvm_sized("running", vec![ONE_GB, 4 * ONE_GB]);
+    let size = json!({ "cpus": 2, "memory_mb": 1024, "disk_gb": 20,
+        "current": { "cpus": 1, "memory": 1_u64 << 30, "disk_gb": 20 } });
+    d.machines.resize(LOCAL, "vm", &size).await.unwrap();
+    d.idle().await;
+    assert_eq!(d.writes(), Vec::<String>::new());
+    let job = d.machines.jobs.lock()[0].lock().to_json();
+    assert_eq!(job["error"], "这台机器的大小已经变了，请刷新后再改");
+}
+
+#[tokio::test]
+async fn a_kvm_resize_starts_from_the_size_the_machine_has() {
+    let d = kvm_sized("exited", vec![ONE_GB]);
     let shown = d.machines.list(LOCAL).await.unwrap()["machines"][0].clone();
     let current =
         |disk: Value| json!({ "cpus": shown["cpus"], "memory": shown["memory"], "disk_gb": disk });
