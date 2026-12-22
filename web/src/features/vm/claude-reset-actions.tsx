@@ -1,13 +1,12 @@
-import { useEffect, useRef, useState } from 'react'
-import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { useNavigate } from '@tanstack/react-router'
+import { useRef, useState } from 'react'
+import { useMutation } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
 import { RefreshCw, RotateCcw } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { randomUUID } from '@/lib/random-uuid'
 import { Button } from '@/components/ui/button'
-import { dashboardQueryOptions } from '@/features/overview/queries'
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import {
   claudeResetCount,
   claudeResetWarnings,
@@ -26,101 +25,12 @@ import {
   type ResetSnapshot,
   type ResetUsage,
 } from '@/features/vm/claude-reset-cards'
-import { ResetAt } from '@/features/vm/detail-section-primitives'
 import {
-  useSlotAccount,
-  vmQueryOptions,
-  vmsListQueryOptions,
-} from '@/features/vm/queries'
+  CompactResetActions,
+  useResetMutations,
+} from '@/features/vm/claude-reset-compact'
+import { ResetAt } from '@/features/vm/detail-section-primitives'
 import { useVmPerms } from '@/features/vm/vm-perms'
-import { VmConfirmDialog } from './vm-confirm-dialog'
-import { VmDialogPending } from './vm-dialog-actions'
-
-function useResetMutations(vm: Vm) {
-  const qc = useQueryClient()
-  const refreshAll = async () => {
-    await Promise.all([
-      qc.invalidateQueries({ queryKey: vmQueryOptions(vm.id).queryKey }),
-      qc.invalidateQueries({ queryKey: vmsListQueryOptions().queryKey }),
-      qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey }),
-    ])
-  }
-  const lock = useRef(false)
-  const query = useMutation({
-    meta: { vmWrite: vm.id },
-    onSettled: () => {
-      lock.current = false
-    },
-    mutationFn: () =>
-      api<ResetPayload>(
-        `/api/panel/vms/${encodeURIComponent(vm.id)}/claude-reset/query`,
-        { method: 'POST' }
-      ),
-    onSuccess: async (data) => {
-      await refreshAll()
-      const count = claudeResetCount(data?.claude_reset_credits)
-      toast.success(
-        data?.claude_reset_credits
-          ? `已查询，重置卡 ${count} 张`
-          : '已查询限额重置'
-      )
-    },
-    onError: (error: Error) => toast.error(error.message),
-  })
-  return {
-    queryCredits: {
-      ...query,
-      mutate: () => {
-        if (lock.current || query.isPending) return
-        lock.current = true
-        query.mutate()
-      },
-    },
-    refreshAll,
-  }
-}
-
-/** 列表 / 卡片 / 统计弹窗：只显示总张数，点「限额重置」去详情页选卡。 */
-function CompactResetActions({ vm }: { vm: Vm }) {
-  const navigate = useNavigate()
-  const { queryCredits } = useResetMutations(vm)
-  const credits = vm.claude_reset_credits
-  const count = claudeResetCount(credits)
-  return (
-    <div
-      className='flex flex-wrap items-center gap-1'
-      data-row-actions
-      onClick={(event) => event.stopPropagation()}
-      onKeyDown={(event) => event.stopPropagation()}
-    >
-      <VmDialogPending pending={queryCredits.isPending} />
-      <Button
-        size='sm'
-        variant='ghost'
-        loading={queryCredits.isPending}
-        title='查询 Claude 原生限额重置卡（只读，不消耗）'
-        className='h-6 gap-1 px-1.5 text-[11px] text-muted-foreground'
-        onClick={() => queryCredits.mutate()}
-      >
-        <RefreshCw className='size-3' aria-hidden='true' />
-        {`限额查询${credits ? ` ${count}` : ''}`}
-      </Button>
-      <Button
-        size='sm'
-        variant='ghost'
-        disabled={queryCredits.isPending || count < 1}
-        title={
-          count < 1 ? '先查询 Claude 限额重置卡' : '到详情页选择要用的重置卡'
-        }
-        className='h-6 gap-1 px-1.5 text-[11px] text-muted-foreground disabled:text-muted-foreground/50'
-        onClick={() => navigate({ to: '/vm/$id', params: { id: vm.id } })}
-      >
-        <RotateCcw className='size-3' />
-        限额重置
-      </Button>
-    </div>
-  )
-}
 
 /** 详情页：一张卡一行，各自「使用」，确认框只问这一张。 */
 function FullResetActions({
@@ -140,12 +50,8 @@ function FullResetActions({
   const legacy = isLegacy(snapshot)
   const count = claudeResetCount(snapshot)
 
-  const submitting = useRef(false)
   const redeem = useMutation({
-    meta: { vmWrite: vm.id },
-    onSettled: () => {
-      submitting.current = false
-    },
+    meta: { vmWrite: true },
     mutationFn: (card: ResetCredit) =>
       api<ResetPayload>(
         `/api/panel/vms/${encodeURIComponent(vm.id)}/claude-reset/redeem`,
@@ -162,33 +68,16 @@ function FullResetActions({
       await refreshAll()
       const name = kindName(data?.kind || card.kind)
       if (data?.outcome === 'reset') {
-        toast.success(`${vm.id} 已用掉 1 张${spaced(name)}`)
+        toast.success(`已用掉 1 张${spaced(name)}`)
         return
       }
-      const text =
-        vm.id + ' · ' + (OUTCOME_TEXT[data?.outcome || ''] || '限额重置已返回')
+      const text = OUTCOME_TEXT[data?.outcome || ''] || '限额重置已返回'
       if (data?.outcome === 'unknown') toast.error(text)
       else toast.warning(text)
     },
-    onError: (error: Error) =>
-      toast.error(`${vm.id} 使用重置卡失败：${error.message}`),
+    onError: (error: Error) => toast.error(error.message),
   })
 
-  const account = useSlotAccount(vm).key
-  const pickedAccount = useRef<string | null | undefined>(null)
-  const current = cards.find((card) => card.ref === picked?.ref)
-  const stale =
-    !!picked &&
-    (account !== pickedAccount.current ||
-      !current ||
-      JSON.stringify(current) !== JSON.stringify(picked) ||
-      liveState(current, snapshot ?? {}, now) !== 'ready')
-  useEffect(() => {
-    if (stale && !redeem.isPending) {
-      setPicked(null)
-      toast.warning('重置卡已变化，请重新选择。')
-    }
-  }, [stale, redeem.isPending])
   const busy = queryCredits.isPending || redeem.isPending
   const openConfirm = (card: ResetCredit) => {
     if (keyRef.current?.card !== card.ref) {
@@ -197,7 +86,6 @@ function FullResetActions({
         key: `claude-reset-${vm.id}-${randomUUID()}`,
       }
     }
-    pickedAccount.current = account
     setPicked(card)
   }
   const fetchedAt = Date.parse(snapshot?.fetched_at || '')
@@ -215,7 +103,6 @@ function FullResetActions({
       onClick={(event) => event.stopPropagation()}
       onKeyDown={(event) => event.stopPropagation()}
     >
-      <VmDialogPending pending={busy} />
       <div className='flex flex-wrap items-center justify-between gap-2'>
         <span className='text-xs text-muted-foreground'>
           重置卡{' '}
@@ -277,10 +164,7 @@ function FullResetActions({
                     redeem.isPending && redeem.variables?.ref === card.ref
                   }
                   title={`使用${spaced(kindName(card.kind))}`}
-                  onClick={() => {
-                    redeem.reset()
-                    openConfirm(card)
-                  }}
+                  onClick={() => openConfirm(card)}
                 >
                   <RotateCcw className='size-3' aria-hidden='true' />
                   使用{kindName(card.kind)}
@@ -309,11 +193,7 @@ function FullResetActions({
           })}
         </div>
       ) : null}
-      <VmConfirmDialog
-        vm={vm}
-        error={redeem.error}
-
-        disabled={stale}
+      <ConfirmDialog
         open={picked != null}
         onOpenChange={(open) => {
           if (!open && !redeem.isPending) setPicked(null)
@@ -371,11 +251,7 @@ function FullResetActions({
         cancelBtnText='取消'
         destructive
         isLoading={redeem.isPending}
-        handleConfirm={() => {
-          if (!picked || stale || submitting.current || busy) return
-          submitting.current = true
-          redeem.mutate(picked)
-        }}
+        handleConfirm={() => picked && redeem.mutate(picked)}
       />
     </div>
   )

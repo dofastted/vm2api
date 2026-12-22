@@ -1,19 +1,19 @@
 {
   "schema_version": 1,
-  "spec_revision": "2026-12-19.2",
-  "claude_version": "2.1.348",
+  "spec_revision": "2026-12-22.1",
+  "claude_version": "2.1.354",
   "version_policy": {
     "min_supported_version": "2.1.296",
-    "max_supported_version": "2.1.348",
+    "max_supported_version": "2.1.354",
     "clamp_above_ceiling": true
   },
   "source": {
-    "elf_sha256": "4b9d91c439fe61367d06c797a894a59838b82b8b381425660361cf04cfcc5257",
-    "build_date": "2026-12-15T04:08:40Z",
-    "commit": "e8a32e25ef370755723875a64d0e9df27b102102",
+    "elf_sha256": "90de4f327e39b750d9592f5c5254b398f43b5dbc6faa91dc688b7006966ed7e5",
+    "build_date": "2026-12-21T03:19:29Z",
+    "commit": "953b9dcc1f3e9f855ae1ace54305cac95e733823",
     "platform": "linux-x64",
-    "bunfs_modules": 162,
-    "skills_count": 19
+    "bunfs_modules": 164,
+    "skills_count": 12
   },
   "wire_defaults": {
     "anthropic_version": "2023-06-01",
@@ -178,9 +178,11 @@
       "dangerous-tool-use-2026-09-03",
       "dangerous-tool-use-2026-10-15",
       "dangerous-tool-use-classifier-tool-calls-2026-11-23",
+      "eager-harp-2026-12-17",
       "effort-2025-11-24",
       "environments-2025-11-01",
       "evaluate-safeguards-2026-11-21",
+      "evaluate-safeguards-tool-host-2026-12-17",
       "extended-cache-ttl-2025-04-11",
       "fallback-credit-2026-06-01",
       "fast-mode-2026-02-01",
@@ -222,23 +224,23 @@
         "max_tokens": 128000,
         "effort": "medium",
         "beta_count": 15,
-        "cc_version": "2.1.348.b98",
+        "cc_version": "2.1.354.7b7",
         "cch": "64b7d"
       },
       "opus": {
-        "model": "claude-opus-5-5",
+        "model": "claude-opus-5-6",
         "max_tokens": 128000,
         "effort": "medium",
         "beta_count": 15,
-        "cc_version": "2.1.348.b98",
+        "cc_version": "2.1.354.7b7",
         "cch": "d68b8"
       },
       "sonnet": {
-        "model": "claude-sonnet-5-5",
+        "model": "claude-sonnet-5-6",
         "max_tokens": 128000,
         "effort": "medium",
         "beta_count": 15,
-        "cc_version": "2.1.348.b98",
+        "cc_version": "2.1.354.7b7",
         "cch": "08053"
       },
       "haiku": {
@@ -246,7 +248,7 @@
         "max_tokens": 128000,
         "effort": "medium",
         "beta_count": 15,
-        "cc_version": "2.1.348.b98",
+        "cc_version": "2.1.354.7b7",
         "cch": "37107"
       },
       "auto": {
@@ -254,7 +256,7 @@
         "max_tokens": 32000,
         "effort": "high",
         "beta_count": 14,
-        "cc_version": "2.1.348.b98",
+        "cc_version": "2.1.354.7b7",
         "cch": "85042"
       }
     }
@@ -675,8 +677,8 @@
     "feature_beta_atomic_pairing": true
   },
   "per_family": {
-    "opus": "claude-opus-5-5",
-    "sonnet": "claude-sonnet-5-5",
+    "opus": "claude-opus-5-6",
+    "sonnet": "claude-sonnet-5-6",
     "haiku": "claude-haiku-5-5",
     "fable": "claude-fable-5-2"
   },
@@ -684,7 +686,9 @@
     "per_turn_models": [
       "claude-haiku-5-5",
       "claude-sonnet-5-5",
+      "claude-sonnet-5-6",
       "claude-opus-5-5",
+      "claude-opus-5-6",
       "claude-fable-5-1",
       "claude-fable-5-2",
       "claude-mythos-5-2"
@@ -692,9 +696,11 @@
     "mid_tool_change_models": [
       "claude-haiku-5-5",
       "claude-sonnet-5-5",
+      "claude-sonnet-5-6",
       "claude-opus-4-8",
       "claude-opus-5",
       "claude-opus-5-5",
+      "claude-opus-5-6",
       "claude-fable-5",
       "claude-fable-5-1",
       "claude-fable-5-2",
@@ -704,7 +710,9 @@
     "mid_output_config_models": [
       "claude-haiku-5-5",
       "claude-sonnet-5-5",
+      "claude-sonnet-5-6",
       "claude-opus-5-5",
+      "claude-opus-5-6",
       "claude-fable-5-1",
       "claude-fable-5-2",
       "claude-mythos-5-2",
@@ -920,6 +928,34 @@
       ]
     },
     {
+      "id": "claude-sonnet-5-6",
+      "display_name": "Sonnet 5.6",
+      "knowledge_cutoff": "October 2026",
+      "pricing": "tier_2_10_cache_read_0_10",
+      "default_effort": "medium",
+      "max_output_tokens": {
+        "default": 128000,
+        "upper": 128000
+      },
+      "fallback_3p": "claude-sonnet-5-5",
+      "capabilities": [
+        "effort",
+        "max_effort",
+        "xhigh_effort",
+        "adaptive_thinking",
+        "mid_conv_tool_change",
+        "context_management",
+        "rejects_disabled_thinking",
+        "per_turn_effort",
+        "per_turn_timing",
+        "lean_prompt",
+        "refusal_fallback",
+        "silent_turn_reminder",
+        "org_locked_thinking",
+        "tool_loaded_text"
+      ]
+    },
+    {
       "id": "claude-opus-4-0",
       "display_name": "Opus 4",
       "knowledge_cutoff": "January 2025",
@@ -1089,6 +1125,35 @@
         "lean_prompt",
         "refusal_fallback",
         "opus_5_5_prompt_bundle",
+        "tool_loaded_text",
+        "artifact_design_cards"
+      ]
+    },
+    {
+      "id": "claude-opus-5-6",
+      "display_name": "Opus 5.6",
+      "knowledge_cutoff": "October 2026",
+      "pricing": "tier_4_20_cache_read_0_20",
+      "default_effort": "medium",
+      "max_output_tokens": {
+        "default": 128000,
+        "upper": 128000
+      },
+      "fallback_3p": "claude-opus-5-5",
+      "capabilities": [
+        "effort",
+        "max_effort",
+        "xhigh_effort",
+        "adaptive_thinking",
+        "rejects_disabled_thinking",
+        "mid_conv_tool_change",
+        "per_turn_effort",
+        "per_turn_timing",
+        "context_management",
+        "lean_prompt",
+        "refusal_fallback",
+        "org_locked_thinking",
+        "opus_5_6_prompt_bundle",
         "tool_loaded_text",
         "artifact_design_cards"
       ]

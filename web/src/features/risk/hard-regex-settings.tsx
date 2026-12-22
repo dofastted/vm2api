@@ -69,7 +69,7 @@ function draftOf(data: JevInterceptConfig): Draft {
   return {
     hard_regex_enabled: data.hard_regex_enabled,
     openai_platform_enabled: data.openai_platform_enabled === true,
-    google_platform_enabled: data.google_platform_enabled === true,
+    google_platform_enabled: data.google_platform_enabled !== false,
     expand_base64: data.expand_base64 !== false,
     strip_reminders: data.strip_reminders !== false,
     rules: data.rules || [],
@@ -189,13 +189,13 @@ export function HardRegexSettings({
               ],
               [
                 'OpenAI 平台',
-                '默认仅 Anthropic Claude 进关卡；没设账号范围时，GPT 与 Google Gemini 默认不过关卡。设了范围后，只有命中的平台和套餐进关卡',
+                '没设账号范围时，开启后 OpenAI / Codex 账号也过全部风控。设了账号范围后只看范围',
                 draft.openai_platform_enabled,
                 'openai_platform_enabled',
               ],
               [
                 'Google 平台',
-                '没设账号范围时，Google / Gemini 默认不过拦截关卡；开启后或账号范围命中 google:* 时才进入硬正则、蒸馏与 JEV 关卡',
+                '没设账号范围时，Google / Gemini 账号默认过全部风控，关闭后跳过。设了账号范围后只看范围',
                 draft.google_platform_enabled,
                 'google_platform_enabled',
               ],

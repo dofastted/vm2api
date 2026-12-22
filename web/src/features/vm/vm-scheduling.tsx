@@ -168,7 +168,9 @@ export function VmSchedulingBlock({
   const rpmMax = rpm?.max ?? Number(vm.max_rpm ?? 0)
   const rpmNow = rpm?.n ?? (Number(vm.rpm) || 0)
   const occ = vmSessionOccupancy(vm)
-  const seatsMax = codex ? (occ?.max ?? '不限') : (vm.seats_max ?? vm.session_slots ?? '—')
+  const seatsMax = codex
+    ? (occ?.max ?? '不限')
+    : (vm.seats_max ?? vm.session_slots ?? '—')
   const queued = Number(vm.queue_depth) || 0
   const custom = overrideCount(vm)
   const policy = codex
@@ -534,6 +536,7 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
   const quotaBase = quotaBaseOf(vm)
 
   const save = useMutation({
+    meta: { vmWrite: true },
     mutationFn: (body: VmPatch) => patchVm(vm.id, body),
     onSuccess: async () => {
       toast.success('调度配置已热更新')

@@ -3,11 +3,14 @@
 set -euo pipefail
 out=$(mktemp -d "${TMPDIR:-/tmp}/dispatch.XXXXXXXX")
 echo "Results in $out"
-bin=$(cargo test --locked -p gateway-bin --test e2e_gateway_integration --no-run --message-format=json |
-  python3 -c 'import json,sys
+bin=${DISPATCH_BIN:-}
+if [[ -z $bin ]]; then
+  bin=$(cargo test --locked -p gateway-bin --test e2e_gateway_integration --no-run --message-format=json |
+    python3 -c 'import json,sys
 for obj in map(json.loads, sys.stdin):
     if obj.get("target",{}).get("name")=="e2e_gateway_integration" and obj.get("executable"):
         print(obj["executable"])')
+fi
 test -x "$bin"
 cleanup() {
   if [[ -n ${replay_pid:-} ]]; then kill "$replay_pid" 2>/dev/null || true; fi
@@ -75,22 +78,42 @@ fi
 "$bin" request_quota:: --test-threads=1 --nocapture >"$out/quota.log" 2>&1
 test_path=e2e_gateway::request_quota::dispatch
 export DISPATCH_BURST=6 DISPATCH_COUNT=84
-if [[ ${1:-} == --dual ]]; then
+if [[ ${1:-} == --dual || ${1:-} == --dual-compare ]]; then
+  arms=(split shared shared split shared split split shared)
+  if [[ $1 == --dual-compare ]]; then
+    test -x "${DISPATCH_BASELINE_BIN:?set the previous e2e_gateway_integration executable}"
+    arms=(split previous shared shared previous split previous shared split split shared previous)
+  fi
   KIN_EXECUTION_BOARD=redis "$bin" request_quota:: --test-threads=1 --nocapture >"$out/shared-quota.log" 2>&1
+  timeout 60s "$bin" --exact "$test_path::dual::repeated_caller_id" --ignored --nocapture >"$out/repeat.log" 2>&1
+  grep -q 'test result: ok. 1 passed' "$out/repeat.log"
   for mode in uncoordinated shared; do
     DISPATCH_MODE="$mode" timeout 60s "$bin" --exact "$test_path::dual::held_streams" --ignored --nocapture >"$out/held-$mode.log" 2>&1
     grep -E 'before release|third headers|epoch loss' "$out/held-$mode.log"
   done
-  for ms in 100 40; do
+  intervals=(100 40)
+  case ${DISPATCH_PROFILE:-both} in
+    both) ;;
+    pressure) intervals=(40) ;;
+    light) intervals=(100) ;;
+    *) echo 'DISPATCH_PROFILE must be both, pressure or light' >&2; exit 2 ;;
+  esac
+  for ms in "${intervals[@]}"; do
     runs=()
     idx=0
-    for mode in split shared shared split shared split split shared; do
+    for arm in "${arms[@]}"; do
       idx=$((idx+1))
-      file="$out/dual$ms-$idx-$mode.out"
+      file="$out/dual$ms-$idx-$arm.out"
+      mode=$arm
+      exe=$bin
+      if [[ $arm == previous ]]; then
+        exe=$DISPATCH_BASELINE_BIN
+        mode=shared
+      fi
       if [[ -r /proc/pressure/io ]]; then
         printf '%s %s %s %s\n' "$file" "$(cat /proc/loadavg)" "$(head -1 /proc/pressure/io)" "$(pgrep -xc rustc || true)" >>"$out/load.log"
       fi
-      DISPATCH_MODE="$mode" DISPATCH_INTERVAL_MS="$ms" timeout 60s "$bin" --exact "$test_path::dual::two_gateways" --ignored --nocapture >"$file" 2>&1
+      DISPATCH_MODE="$mode" DISPATCH_INTERVAL_MS="$ms" timeout 60s "$exe" --exact "$test_path::dual::two_gateways" --ignored --nocapture >"$file" 2>&1
       runs+=("$file")
     done
     node scripts/bench-20k/dispatch-report.mjs "${runs[@]}" | tee "$out/dual$ms.csv"

@@ -75,7 +75,6 @@ pub fn gemini_gate_request(i: GeminiPreDispatchInput) -> GateRequest {
     req.classifier = ClassifierPurpose::None;
     req.zero_inject = i.zero_inject;
     req.account = None;
-    req.scope_matched = false;
     // `trustedPool` is not passed by runUnifiedPreDispatch (fork 1.5.106.2 wired it for the
     // Claude route only), so a bypass_trusted pool is still reviewed here.
     req.trusted_pool = false;

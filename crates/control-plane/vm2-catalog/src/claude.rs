@@ -11,7 +11,9 @@
 //! persistence is the caller's ([`crate::store`]).
 
 use serde_json::{Map, Value, json};
-use vm2_sched_helpers::dataplane::catalog::is_catalog_model_id;
+use vm2_sched_helpers::dataplane::catalog::{
+    CLAUDE_56_IDS, DOTTED_IDS, canonical_worker_id, is_catalog_model_id,
+};
 use vm2_sched_helpers::dataplane::model_policy::{
     heuristic_capabilities, match_context_1m_pattern,
 };
@@ -244,6 +246,19 @@ fn uniq(vals: Vec<Value>) -> Vec<Value> {
     out
 }
 
+/// `/v1/models` reads raw settings, including custom catalogs that omit older defaults.
+pub fn include_claude_56_models(setting: &mut Value) {
+    let Some(models) = setting.get_mut("models").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let defaults = seed("");
+    for (id, dotted) in CLAUDE_56_IDS {
+        let base = deep_merge_entry(&defaults["models"][id], models.remove(dotted).as_ref());
+        let merged = deep_merge_entry(&base, models.get(id));
+        models.insert(id.into(), merged);
+    }
+}
+
 /// `normalizePolicy(raw)` stamped `now_iso` where Node calls `new Date()`.
 pub fn normalize(raw: &Value, now_iso: &str) -> Value {
     let seed = seed(now_iso);
@@ -254,12 +269,12 @@ pub fn normalize(raw: &Value, now_iso: &str) -> Value {
     let raw_models = raw.get("models").filter(|m| is_obj(m));
     if let Some(rm) = raw_models {
         let rmo = obj(Some(rm));
-        let m51 = deep_merge_entry(&models[FABLE_51_ID], rmo.get(FABLE_51_LEGACY_ID));
-        models.insert(FABLE_51_ID.into(), m51);
-        let m55 = deep_merge_entry(&models[OPUS_55_ID], rmo.get(OPUS_55_LEGACY_ID));
-        models.insert(OPUS_55_ID.into(), m55);
+        for (id, dotted) in DOTTED_IDS {
+            let merged = deep_merge_entry(&models[id], rmo.get(dotted));
+            models.insert(id.into(), merged);
+        }
         for (id, cfg) in crate::js::entries(&rmo) {
-            if id.is_empty() || id == FABLE_51_LEGACY_ID || id == OPUS_55_LEGACY_ID {
+            if id.is_empty() || canonical_worker_id(&id) != id {
                 continue;
             }
             let base = match models.get(id.as_str()) {
@@ -290,10 +305,7 @@ pub fn normalize(raw: &Value, now_iso: &str) -> Value {
             .and_then(|m| m.get(id))
             .and_then(|e| e.get("aliases"))
     };
-    for (id, legacy) in [
-        (FABLE_51_ID, FABLE_51_LEGACY_ID),
-        (OPUS_55_ID, OPUS_55_LEGACY_ID),
-    ] {
+    for (id, legacy) in DOTTED_IDS {
         let mut all = vec![json!(legacy)];
         all.extend(alias_list(raw_alias(legacy)));
         all.extend(alias_list(raw_alias(id)));
@@ -313,6 +325,7 @@ pub fn normalize(raw: &Value, now_iso: &str) -> Value {
         if cfg.get("params").and_then(|p| p.get("on_enabled"))
             == Some(&json!("convert_to_adaptive"))
             && id != OPUS_55_ID
+            && !CLAUDE_56_IDS.iter().any(|(model, _)| *model == id)
         {
             let mut p = obj(cfg.get("params"));
             p.insert("on_enabled".into(), json!("passthrough"));
@@ -350,11 +363,9 @@ pub fn normalize(raw: &Value, now_iso: &str) -> Value {
     for k in keys {
         let t = vm2_core::jscompat_local::value::to_js_string(aliases.get(&k));
         let n = vm2_core::jscompat_local::string::js_trim(&t).to_lowercase();
-        if n == FABLE_51_LEGACY_ID {
-            aliases.insert(k.clone(), json!(FABLE_51_ID));
-        }
-        if n == OPUS_55_LEGACY_ID {
-            aliases.insert(k, json!(OPUS_55_ID));
+        let target = canonical_worker_id(&n);
+        if target != n {
+            aliases.insert(k, json!(target));
         }
     }
     aliases.insert(FABLE_51_LEGACY_ID.into(), json!(FABLE_51_ID));
@@ -550,11 +561,7 @@ pub fn sync_worker_ids(
     let enabled = p.get("catalog_mode") == Some(&json!("worker_only"));
     let mut added: Vec<String> = Vec::new();
     for wid in worker_ids {
-        let id = match wid.as_str() {
-            FABLE_51_LEGACY_ID => FABLE_51_ID.to_owned(),
-            OPUS_55_LEGACY_ID => OPUS_55_ID.to_owned(),
-            other => other.to_owned(),
-        };
+        let id = canonical_worker_id(wid).to_owned();
         if id.is_empty() || !is_catalog_model_id(&id) {
             continue;
         }
@@ -593,4 +600,43 @@ pub fn sync_worker_ids(
         p["source"] = json!("worker_merge");
     }
     (p, added)
+}
+
+#[test]
+fn claude_56_defaults_merge_manual_policy_without_duplicates() {
+    let defaults = seed("");
+    let dataplane = vm2_sched_helpers::dataplane::model_policy::ModelPolicy::seed_default("");
+    assert_eq!(dataplane.doc(), &defaults);
+    assert_eq!(defaults["aliases"]["opus"], "claude-opus-5");
+    assert_eq!(defaults["aliases"]["sonnet"], "claude-sonnet-5-5");
+    for (id, dotted) in CLAUDE_56_IDS {
+        let model = &defaults["models"][id];
+        assert_eq!(model["enabled"], true);
+        assert_eq!(model["capabilities"]["context_window"], 1_000_000);
+        assert_eq!(model["capabilities"]["requires_adaptive"], true);
+        assert_ne!(model["capabilities"]["supports_between_tools"], true);
+        assert_eq!(model["params"]["max_tokens_cap"], 128_000);
+        assert_eq!(model["params"]["default_effort"], "medium");
+        assert_eq!(dataplane.resolve_id(dotted).as_deref(), Some(id));
+
+        let mut stored = json!({"models": {
+            (dotted): {"id": dotted, "aliases": ["custom"], "params": {"max_tokens_default": 8192}},
+            (id): {"enabled": false, "display_name": "Manual", "params": {"default_effort": "low"}}
+        }});
+        let (policy, _) = load(Some(&stored), "now");
+        assert_eq!(policy["models"][id]["aliases"], json!([dotted, "custom"]));
+        assert_eq!(normalize(&policy, "now"), policy);
+        include_claude_56_models(&mut stored);
+        for doc in [&policy, &stored] {
+            assert!(doc["models"].get(dotted).is_none());
+            let manual = &doc["models"][id];
+            assert_eq!(manual["display_name"], "Manual");
+            assert_eq!(manual["enabled"], false);
+            assert_eq!(manual["params"]["default_effort"], "low");
+            assert_eq!(manual["params"]["max_tokens_default"], 8192);
+            for (other, _) in CLAUDE_56_IDS {
+                assert!(doc["models"].get(other).is_some());
+            }
+        }
+    }
 }

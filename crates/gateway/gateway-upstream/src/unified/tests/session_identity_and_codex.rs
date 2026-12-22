@@ -53,6 +53,193 @@ fn responses_parent_requires_codex_cli_identity() {
     }
 }
 
+/// Runs the production identity path for one Codex Responses turn.
+fn codex_turn_identity(
+    kind: InboundEndpointKind,
+    hdrs: &[(&'static str, &'static str)],
+    body: Value,
+) -> request_prep::UnifiedSchedulerIdentityResolution {
+    let mut headers = HeaderMap::new();
+    for (k, v) in hdrs {
+        headers.insert(*k, HeaderValue::from_static(v));
+    }
+    let ctx = UnifiedRequestContext {
+        request_id: "codex-thread-turn".into(),
+        endpoint_kind: kind,
+        method: "POST".into(),
+        path: "/v1/responses".into(),
+        headers,
+        raw_body: Bytes::from(serde_json::to_vec(&body).unwrap()),
+        api_key: ApiKeyAuthRecord::default(),
+        client_ip: None,
+        device_id: None,
+        enabled_platforms: EnabledTargetPlatforms::all(),
+    };
+    let facts = parse_inbound_normalized(&ctx.endpoint_kind, &ctx.raw_body, &ctx.headers)
+        .unwrap()
+        .facts;
+    let parent = extract_inbound_parent_session_id(
+        &ctx.headers,
+        &body,
+        ctx.endpoint_kind.wire_protocol(),
+        facts.session_key.as_deref().unwrap_or_default(),
+    );
+    resolve_unified_scheduler_identity(
+        &ctx,
+        &facts,
+        &"p".into(),
+        None,
+        &body,
+        parent.as_ref(),
+        false,
+    )
+}
+
+const CODEX_ROOT: &str = "01a296cb-4931-7d92-be8a-e75a05f0daad";
+const CODEX_TASK: &str = "Audit the scheduler crate for lock ordering problems and report each finding with its file, line and a minimal reproduction.";
+
+/// #4716: Codex 0.179 `spawn_agent` / guardian children reuse the root `session-id`
+/// (and, for `spawn_agent`, its `prompt_cache_key`), so they used to share the root's
+/// SessionGate FIFO. Each thread now gets its own key and every child is charged to the
+/// root, including app-server hosts (T3 Code) whose UA carries no `codex_*` version.
+#[test]
+fn codex_child_threads_queue_independently_under_the_root() {
+    let turn = |ua: &'static str, thread: &'static str, subagent: Option<&'static str>| {
+        let mut hdrs = vec![
+            ("user-agent", ua),
+            ("originator", "codex_exec"),
+            ("session-id", CODEX_ROOT),
+            ("thread-id", thread),
+        ];
+        if let Some(kind) = subagent {
+            hdrs.push(("x-codex-parent-thread-id", CODEX_ROOT));
+            hdrs.push(("x-openai-subagent", kind));
+        }
+        // Guardian children prefix the cache key but keep the root `session-id`.
+        let pck = match subagent {
+            Some("guardian") => format!("guardian:{CODEX_ROOT}"),
+            _ => CODEX_ROOT.to_owned(),
+        };
+        codex_turn_identity(
+            InboundEndpointKind::OpenAiResponsesHttp,
+            &hdrs,
+            json!({"model":"gpt-5.5","prompt_cache_key":pck,"store":false,
+                "input":[{"type":"message","role":"user","content":CODEX_TASK}]}),
+        )
+    };
+    let exec = "codex_exec/0.179.0 (Mac OS 27.3.0; arm64) unknown (codex_exec; 0.179.0)";
+    let host = "t3code/0.179.0 (Mac OS 27.3.0; arm64) unknown (t3code; 0.0.1)";
+    let main = turn(exec, CODEX_ROOT, None);
+    assert_eq!(main.effective_pre_session_id.as_deref(), Some(CODEX_ROOT));
+    assert_eq!(main.parent_session_id, None);
+    let children = [
+        turn(
+            exec,
+            "01a296cb-49d9-7f22-9964-d6afd93c7d7d",
+            Some("collab_spawn"),
+        ),
+        turn(
+            host,
+            "01a296cb-49e0-7163-b23c-793a91490fe8",
+            Some("collab_spawn"),
+        ),
+        turn(
+            exec,
+            "01a2970c-b704-7273-baa8-3060fb9ff33e",
+            Some("guardian"),
+        ),
+    ];
+    let mut keys = std::collections::HashSet::from([main.effective_pre_session_id.clone()]);
+    for child in &children {
+        assert_eq!(child.session_id_source.as_deref(), Some("subagent"));
+        assert_eq!(child.parent_session_id.as_deref(), Some(CODEX_ROOT));
+        assert!(keys.insert(child.effective_pre_session_id.clone()));
+    }
+    assert_eq!(keys.len(), 4);
+}
+
+/// WS turns lose the upgrade-scoped headers (`x-codex-parent-thread-id`, turn metadata),
+/// so a child must be recognised from `client_metadata` alone.
+#[test]
+fn codex_ws_child_thread_is_recognised_from_client_metadata() {
+    let child = "01a296cd-97f3-7270-a61a-3bfb52179be0";
+    let ws = codex_turn_identity(
+        InboundEndpointKind::OpenAiResponsesWs,
+        &[("user-agent", "t3code/0.179.0"), ("originator", "t3code")],
+        json!({"type":"response.create","model":"gpt-5.5","prompt_cache_key":CODEX_ROOT,
+            "input":[{"type":"message","role":"user","content":CODEX_TASK}],
+            "client_metadata":{"session_id":CODEX_ROOT,"thread_id":child,
+                "x-codex-parent-thread-id":CODEX_ROOT,"x-openai-subagent":"guardian"}}),
+    );
+    let http = codex_turn_identity(
+        InboundEndpointKind::OpenAiResponsesHttp,
+        &[
+            ("user-agent", "codex_exec/0.179.0"),
+            ("session-id", CODEX_ROOT),
+            ("thread-id", child),
+            ("x-codex-parent-thread-id", CODEX_ROOT),
+        ],
+        json!({"model":"gpt-5.5","prompt_cache_key":CODEX_ROOT,
+            "input":[{"type":"message","role":"user","content":CODEX_TASK}]}),
+    );
+    assert_eq!(ws.session_id_source.as_deref(), Some("subagent"));
+    assert_eq!(ws.parent_session_id.as_deref(), Some(CODEX_ROOT));
+    assert_eq!(ws.effective_pre_session_id, http.effective_pre_session_id);
+    assert_ne!(ws.effective_pre_session_id.as_deref(), Some(CODEX_ROOT));
+    // The same thread fields on other protocols never derive a Codex child key.
+    for (kind, body) in [
+        (
+            InboundEndpointKind::AnthropicMessages,
+            json!({"model":"claude-sonnet-4-6","max_tokens":64,
+                "messages":[{"role":"user","content":CODEX_TASK}]}),
+        ),
+        (
+            InboundEndpointKind::OpenAiChatCompletions,
+            json!({"model":"gpt-5.5","messages":[{"role":"user","content":CODEX_TASK}]}),
+        ),
+    ] {
+        let mut body = body;
+        body["client_metadata"] =
+            json!({"session_id":CODEX_ROOT,"thread_id":child,"parent_thread_id":CODEX_ROOT});
+        let other = codex_turn_identity(kind, &[("session-id", CODEX_ROOT)], body);
+        assert_eq!(other.session_id_source.as_deref(), Some("explicit"));
+        assert_eq!(other.effective_pre_session_id.as_deref(), Some(CODEX_ROOT));
+    }
+}
+
+/// A child's own `previous_response_id` chain stays on one key, so it remains ordered.
+#[test]
+fn codex_child_continuation_keeps_the_child_key() {
+    let child = "01a296db-eb72-7c32-8437-cdbbcb6f6c5d";
+    let turn = |body: Value| {
+        codex_turn_identity(
+            InboundEndpointKind::OpenAiResponsesWs,
+            &[
+                ("user-agent", "codex_exec/0.179.0"),
+                ("session-id", CODEX_ROOT),
+            ],
+            body,
+        )
+    };
+    let meta =
+        json!({"session_id":CODEX_ROOT,"thread_id":child,"x-codex-parent-thread-id":CODEX_ROOT});
+    let first = turn(
+        json!({"model":"gpt-5.5","prompt_cache_key":CODEX_ROOT,"client_metadata":meta,
+        "input":[{"type":"message","role":"user","content":CODEX_TASK}]}),
+    );
+    let next = turn(
+        json!({"model":"gpt-5.5","prompt_cache_key":CODEX_ROOT,"client_metadata":meta,
+        "previous_response_id":"resp_child_turn_1",
+        "input":[{"type":"function_call_output","call_id":"call_1","output":"ok"}]}),
+    );
+    assert_eq!(first.session_id_source.as_deref(), Some("subagent"));
+    assert_eq!(
+        next.effective_pre_session_id,
+        first.effective_pre_session_id
+    );
+    assert_eq!(next.parent_session_id.as_deref(), Some(CODEX_ROOT));
+}
+
 pub(super) fn unified_scheduler_identity_sets_non_ephemeral_sticky_and_gate_for_stateless_anthropic_and_gemini()
  {
     let api_key = ApiKeyAuthRecord {
@@ -2151,6 +2338,132 @@ fn codex_audio_request(
     }
 }
 
+/// #4716: a child thread's HTTP continuation that drops `client_metadata` but keeps the
+/// root `prompt_cache_key` must stay on the child's key, with its `subagent` source and root
+/// parent restored from the owner-checked response, instead of joining the root FIFO.
+#[tokio::test]
+async fn codex_child_continuation_without_markers_restores_the_child_identity() {
+    use http_body_util::{BodyExt, Full};
+    let turns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (url, server) = spawn_qa_mock_server(move |req| {
+        let n = turns.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        async move {
+            let _ = req.into_body().collect().await;
+            let event = json!({"type":"response.completed",
+                "response":{"id":format!("resp_child_review_{n}"),"status":"completed"}});
+            http::Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(Full::new(Bytes::from(format!(
+                    "event: response.completed\ndata: {event}\n\n"
+                ))))
+                .unwrap()
+        }
+    })
+    .await;
+    let (runner, key, _) = codex_two_slot_runner(
+        url.clone(),
+        url,
+        Arc::new(scheduler_core::SystemClock),
+        true,
+    );
+    let child = "01a296db-eb72-7c32-8437-cdbbcb6f6c5d";
+    let turn = |id: &str, kind: InboundEndpointKind, body: Value| {
+        let mut headers = HeaderMap::new();
+        headers.insert("session-id", HeaderValue::from_static(CODEX_ROOT));
+        headers.insert(
+            "user-agent",
+            HeaderValue::from_static("codex_exec/0.179.0 (Mac OS 27.3.0; arm64)"),
+        );
+        UnifiedRequestContext {
+            request_id: id.into(),
+            endpoint_kind: kind,
+            method: "POST".into(),
+            path: "/v1/responses".into(),
+            headers,
+            raw_body: Bytes::from(body.to_string()),
+            api_key: key.clone(),
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        }
+    };
+    let run = |ctx| async {
+        match runner.execute_unified(ctx).await.unwrap() {
+            UnifiedExecutionOutcome::Stream(mut response) => {
+                assert_eq!(response.status, StatusCode::OK);
+                while response.body_rx.recv().await.is_some() {}
+                response.response_metadata
+            }
+            other => panic!("{other:?}"),
+        }
+    };
+    let first = run(turn(
+        "child-first",
+        InboundEndpointKind::OpenAiResponsesHttp,
+        json!({"model":"gpt-5.4","stream":true,"prompt_cache_key":CODEX_ROOT,
+            "input":[{"type":"message","role":"user","content":CODEX_TASK}],
+            "client_metadata":{"session_id":CODEX_ROOT,"thread_id":child,
+                "x-codex-parent-thread-id":CODEX_ROOT,"x-openai-subagent":"collab_spawn"}}),
+    ))
+    .await;
+    let child_key = first.root_session_id.clone().unwrap();
+    assert_ne!(child_key, CODEX_ROOT);
+    assert_eq!(first.subagent_parent.as_deref(), Some(CODEX_ROOT));
+    let next = run(turn(
+        "child-next",
+        InboundEndpointKind::OpenAiResponsesHttp,
+        json!({"model":"gpt-5.4","stream":true,"prompt_cache_key":CODEX_ROOT,
+            "previous_response_id":"resp_child_review_1",
+            "input":[{"type":"message","role":"user","content":"continue"}]}),
+    ))
+    .await;
+    assert_eq!(next.root_session_id.as_deref(), Some(child_key.as_str()));
+    assert_eq!(next.subagent_parent.as_deref(), Some(CODEX_ROOT));
+    // A guardian child keeps its `guardian:<root>` cache key on every turn. Its unmarked
+    // continuations over HTTP and the WS global fallback must still restore the child.
+    let guardian = "01a2970c-b704-7273-baa8-3060fb9ff33e";
+    let guardian_key = format!("guardian:{CODEX_ROOT}");
+    let first = run(turn(
+        "guardian-first",
+        InboundEndpointKind::OpenAiResponsesHttp,
+        json!({"model":"gpt-5.4","stream":true,"prompt_cache_key":guardian_key,
+            "input":[{"type":"message","role":"user","content":CODEX_TASK}],
+            "client_metadata":{"session_id":CODEX_ROOT,"thread_id":guardian,
+                "x-codex-parent-thread-id":CODEX_ROOT,"x-openai-subagent":"guardian"}}),
+    ))
+    .await;
+    let guardian_child = first.root_session_id.clone().unwrap();
+    assert_ne!(guardian_child, child_key);
+    assert_eq!(first.subagent_parent.as_deref(), Some(CODEX_ROOT));
+    for (id, kind, previous) in [
+        (
+            "guardian-http",
+            InboundEndpointKind::OpenAiResponsesHttp,
+            "resp_child_review_3",
+        ),
+        (
+            "guardian-ws",
+            InboundEndpointKind::OpenAiResponsesWs,
+            "resp_child_review_4",
+        ),
+    ] {
+        let mut body = json!({"model":"gpt-5.4","stream":true,
+            "prompt_cache_key":guardian_key,"previous_response_id":previous,
+            "input":[{"type":"message","role":"user","content":"continue"}]});
+        if matches!(kind, InboundEndpointKind::OpenAiResponsesWs) {
+            body["type"] = json!("response.create");
+        }
+        let next = run(turn(id, kind, body)).await;
+        assert_eq!(
+            next.root_session_id.as_deref(),
+            Some(guardian_child.as_str()),
+            "{id}"
+        );
+        assert_eq!(next.subagent_parent.as_deref(), Some(CODEX_ROOT), "{id}");
+    }
+    server.abort();
+}
+
 #[tokio::test]
 async fn codex_oversized_history_resumes_only_on_its_owner() {
     use http_body_util::{BodyExt, Full};
@@ -4172,23 +4485,48 @@ pub(super) fn resolve_continuing_node_keys_includes_openai_scoped_session_digest
         engine.now_ms(),
     );
 
-    let keys = resolve_continuing_node_keys_for_family(
-        &engine,
-        true,
-        ModelFamily::Openai,
-        "key-alpha",
-        "sess-cross-day-1",
-    );
+    let lookup = |key: &str, sid: &str, parent: Option<&str>| {
+        let mut req = scheduler_proto::AcquireRequest {
+            model_family: ModelFamily::Openai,
+            session_id: sid.into(),
+            session_id_source: parent.map(|_| "subagent".into()),
+            parent_session_id: parent.map(Into::into),
+            ..Default::default()
+        };
+        req.api_key_scope.api_key_id = key.into();
+        resolve_continuing_node_keys_for_family(&engine, true, &req)
+    };
+    let keys = lookup("key-alpha", "sess-cross-day-1", None);
     assert_eq!(keys, vec![CompactString::const_new("codex_vm:cx-1")]);
+    // #4716: after a cold restore only the root's daily entry exists; a Codex child thread
+    // looks it up with the scheduler's key and keeps the Continuing priority.
+    assert_eq!(
+        lookup("key-alpha", "child-thread-key", Some("sess-cross-day-1")),
+        keys
+    );
+    // A child counted alone (its root unknown then) finds its own entry instead.
+    engine.hydrate_daily_session_creations(
+        &[DailySessionCreationDto {
+            platform: CompactString::const_new("openai"),
+            account_key: CompactString::const_new("openai:acct-hash-1"),
+            day_key: CompactString::const_new("2025-10-08"),
+            session_id: DailySessionLedger::session_key(
+                NodeType::CodexVm,
+                "key-alpha",
+                &CompactString::const_new("unlinked-child"),
+            ),
+            vm_id: CompactString::const_new("cx-1"),
+            created_at_ms: engine.now_ms().saturating_sub(3_600_000),
+        }],
+        engine.now_ms(),
+    );
+    assert_eq!(
+        lookup("key-alpha", "unlinked-child", Some("unknown-root")),
+        keys
+    );
 
     // Different API key scope must not match another key's Codex session continuation.
-    let other_key = resolve_continuing_node_keys_for_family(
-        &engine,
-        true,
-        ModelFamily::Openai,
-        "key-beta",
-        "sess-cross-day-1",
-    );
+    let other_key = lookup("key-beta", "sess-cross-day-1", None);
     assert!(other_key.is_empty());
 }
 
@@ -4269,4 +4607,125 @@ pub(super) fn codex_model_mappings_rewrites_aliases_and_protects_catalog_models(
     let err = resolve_codex_inbound_model_mapping("bad-alias", &invalid).unwrap_err();
     assert_eq!(err.status, 400);
     assert_eq!(err.code.as_str(), "codex_model_mapping_invalid");
+}
+
+/// Files uploaded to an API provider are unknown to the gateway. Only Codex accounts refuse
+/// them, so a request that ends up on an API endpoint must keep its reference untouched.
+#[tokio::test]
+async fn unknown_file_ids_still_reach_api_endpoints() {
+    use scheduler_core::{EngineOptions, SchedulerEngine};
+    use scheduler_proto::{BootstrapRequest, ConfigSnapshot, Role};
+    struct AllowLicense;
+    impl gateway_risk::CragLicenseVerifier for AllowLicense {
+        fn check_slot(
+            &self,
+            _: &std::path::Path,
+            _: &gateway_store::VmRuntimeRecord,
+            _: i64,
+        ) -> gateway_risk::CragLicenseVerdict {
+            gateway_risk::CragLicenseVerdict::Allowed
+        }
+    }
+
+    let seen: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let server_seen = Arc::clone(&seen);
+    let (base_url, server) = spawn_qa_mock_server(move |req| {
+        let seen = Arc::clone(&server_seen);
+        async move {
+            use http_body_util::BodyExt;
+            let raw = req.into_body().collect().await.unwrap().to_bytes();
+            seen.lock()
+                .unwrap()
+                .push(serde_json::from_slice(&raw).unwrap());
+            http::Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(http_body_util::Full::new(Bytes::from_static(
+                    br#"{"id":"c1","object":"chat.completion","model":"gpt-5.4","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}"#,
+                )))
+                .unwrap()
+        }
+    })
+    .await;
+    let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    engine.set_dataplane_owned_node_types(&[NodeType::ApiEndpoint]);
+    let snapshot: ConfigSnapshot = serde_json::from_value(json!({
+        "config_version": 1,
+        "nodes": [{
+            "node_key": "api_endpoint:oai", "node_type": "api_endpoint", "node_id": "oai",
+            "provider": "openai", "protocol": "openai", "weight_tier_mode": "manual",
+            "weight_tier": 1, "sub_weight": 10, "capacity": {"max_concurrency": 4}, "enabled": true
+        }],
+        "pools": [{
+            "id": "__virtual_api__",
+            "members": [{
+                "node_key": "api_endpoint:oai", "node_type": "api_endpoint", "node_id": "oai",
+                "enabled": true, "member_role": "active", "member_order": 1
+            }]
+        }]
+    }))
+    .unwrap();
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: "ep-file-api".into(),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: snapshot,
+        ..Default::default()
+    });
+    let fleet = Arc::new(QaTestFleetStore {
+        routing: json!({}),
+        endpoints: vec![make_qa_endpoint("oai", &base_url, "openai", true)],
+    });
+    let runner = FailoverRunner::new(
+        engine,
+        Arc::new(QaTestAuthStore),
+        fleet.clone(),
+        Arc::new(QaTestLogSink),
+        Arc::new(QaAllowAllGate),
+        Arc::new(crate::crag_uds::CragUdsClient::new(
+            std::path::PathBuf::from("/virtual"),
+            fleet,
+            Arc::new(AllowLicense),
+        )),
+        Arc::new(crate::api_direct::ApiDirectClient::new(
+            Duration::from_secs(5),
+        )),
+    );
+    let body = json!({"model": "gpt-5.4", "stream": false, "messages": [{"role": "user", "content": [
+        {"type": "text", "text": "Summarize the attached report."},
+        {"type": "file", "file": {"file_id": "file-provider-1"}}
+    ]}]});
+    let outcome = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: "file-api".into(),
+            endpoint_kind: InboundEndpointKind::OpenAiChatCompletions,
+            method: "POST".into(),
+            path: "/v1/chat/completions".into(),
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from(body.to_string()),
+            api_key: ApiKeyAuthRecord {
+                id: "ak-file-api".into(),
+                status: "active".into(),
+                tier_policy: Some(json!({"category": "api"})),
+                allowed_pool_ids: vec!["__virtual_api__".into()],
+                ..Default::default()
+            },
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        })
+        .await
+        .unwrap();
+    server.abort();
+    let UnifiedExecutionOutcome::Immediate(reply) = outcome else {
+        panic!("expected a non-stream reply");
+    };
+    assert_eq!(reply.status.as_u16(), 200, "{:?}", reply.body);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert!(
+        seen[0].to_string().contains("file-provider-1"),
+        "{}",
+        seen[0]
+    );
 }

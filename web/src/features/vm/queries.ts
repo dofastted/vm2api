@@ -1,10 +1,8 @@
-import { useEffect, useRef } from 'react'
-import { queryOptions } from '@tanstack/react-query'
+import { keepPreviousData, queryOptions } from '@tanstack/react-query'
 import type {
   OfficialCcBootstrapPayload,
   TestModelsPayload,
   VmCreateOptions,
-  Vm,
   VmCredentialResponse,
   VmDetailPayload,
   VmSeedSettings,
@@ -342,76 +340,9 @@ export function vmSeedUploadLogQueryOptions(id: string) {
   })
 }
 
-export type SlotAccount = {
-  id: string
-  uuid?: string
-  credential?: string
-  key: string
-}
-
-// 轮询可暂缺账号字段。保留同槽最后一次看到的稳定标识，避免缺值丢稿或掩盖换号。
-export function slotAccount(vm: Vm, previous?: SlotAccount): SlotAccount {
-  const id = vm.id
-  const uuid = vm.account_uuid || undefined
-  const credential = vm.credential_lifecycle?.credential_key || undefined
-  const newAccount = () => ({
-    id,
-    uuid,
-    credential,
-    key: JSON.stringify([id, uuid, credential]),
-  })
-  if (!previous || previous.id !== id) return newAccount()
-  if (uuid && previous.uuid && uuid !== previous.uuid) return newAccount()
-  if (credential && previous.credential && credential !== previous.credential)
-    return newAccount()
-  // Gemini 库存可在首次加载后才补齐凭据键。同一环境的首次补齐不代表换号。
-  if (
-    !vm.gemini &&
-    !previous.uuid &&
-    !previous.credential &&
-    (uuid || credential)
-  )
-    return newAccount()
-  if ((!uuid || previous.uuid) && (!credential || previous.credential))
-    return previous
-  return {
-    ...previous,
-    uuid: uuid ?? previous.uuid,
-    credential: credential ?? previous.credential,
-  }
-}
-
-export function useSlotAccount(vm: Vm | null, initial?: SlotAccount) {
-  const previous = useRef(initial)
-  const account = slotAccount(vm ?? { id: '' }, previous.current)
-  useEffect(() => {
-    previous.current = account
-  }, [account])
-  return account
-}
-
-export function receiptId(result: unknown, fallback: string) {
-  const receipt = result as {
-    vm_id?: string
-    vm?: { id?: string }
-    id?: string
-  }
-  return receipt?.vm_id || receipt?.vm?.id || receipt?.id || fallback
-}
-
-export function vmCredentialQueryOptions(
-  id: string,
-  enabled = true,
-  account?: string
-) {
+export function vmCredentialQueryOptions(id: string, enabled = true) {
   return queryOptions({
-    queryKey: [
-      'panel',
-      'vm',
-      id,
-      'credential',
-      ...(account ? [account] : []),
-    ] as const,
+    queryKey: ['panel', 'vm', id, 'credential'] as const,
     queryFn: () =>
       api<VmCredentialResponse>(
         `/api/panel/vms/${encodeURIComponent(id)}/oauth/credential`
@@ -444,5 +375,57 @@ export function officialCcBootstrapQueryOptions(id: string, enabled = true) {
     enabled,
     refetchInterval: (query) =>
       query.state.data?.status?.status === 'running' ? 2500 : false,
+  })
+}
+
+export type VmHealthRange = '24h' | '7d'
+
+export type VmHealthPayload = {
+  range: VmHealthRange
+  slot_min: number
+  start: string
+  buckets: Array<[number, number]> | null
+  top_errors: Array<{
+    code: string
+    status: number | null
+    count: number
+    last_at: string
+  }>
+}
+
+/** 展开明细的请求健康：按需取，30 秒内复用。 */
+export function vmHealthQueryOptions(
+  id: string,
+  range: VmHealthRange,
+  isGemini = false
+) {
+  return queryOptions({
+    queryKey: [
+      'panel',
+      isGemini ? 'gemini' : 'vm',
+      id,
+      'health',
+      range,
+    ] as const,
+    queryFn: () =>
+      api<VmHealthPayload>(
+        isGemini
+          ? `/api/panel/gemini/environments/${encodeURIComponent(id)}/health?range=${range}`
+          : `/api/panel/vms/${encodeURIComponent(id)}/health?range=${range}`
+      ),
+    placeholderData: keepPreviousData,
+    staleTime: 30_000,
+  })
+}
+
+export function vmStatsDetailQueryOptions(id: string, isGemini = false) {
+  return queryOptions({
+    queryKey: ['panel', isGemini ? 'gemini-stats' : 'vm', id] as const,
+    queryFn: () =>
+      api<VmDetailPayload>(
+        isGemini
+          ? `/api/panel/gemini/environments/${encodeURIComponent(id)}/stats`
+          : `/api/panel/vms/${encodeURIComponent(id)}`
+      ),
   })
 }

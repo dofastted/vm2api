@@ -573,7 +573,7 @@ docker() {
 fetch_file() {
   local tag="$1" rel="$2" dest="$3"
   if [ "$rel" = "config/claude-code-spec.json" ]; then
-    printf '{"schema_version":1,"claude_version":"2.1.348","spec_revision":"2026-12-19.2"}\n' > "$dest"
+    printf '{"schema_version":1,"claude_version":"2.1.354","spec_revision":"2026-12-22.1"}\n' > "$dest"
   else
     printf 'upstream %s %s\n' "$tag" "$rel" > "$dest"
   fi
@@ -587,23 +587,23 @@ fetch_file() {
             self.assertEqual(res_fetch.returncode, 0, res_fetch.stderr)
             self.assertTrue((root / "config" / "claude-code-spec.json").is_file())
 
-            # 1. Fresh install writes Tier-2 protocol-spec.json at 2.1.348.
+            # 1. Fresh install writes Tier-2 protocol-spec.json at 2.1.354.
             res_fresh = run_installer(
                 'INSTALL_DIR="$TEST_ROOT"; sync_crag_protocol_spec',
                 extra_env={"TEST_ROOT": str(root)},
             )
             self.assertEqual(res_fresh.returncode, 0, res_fresh.stderr)
             proto_spec = root / "share" / "crag" / "kernels" / "v2" / "protocol-spec.json"
-            self.assertIn('"2.1.348"', proto_spec.read_text())
+            self.assertIn('"2.1.354"', proto_spec.read_text())
 
-            # 2. Upgrade overwrites a stale 2.1.337 Tier-2 protocol-spec.json with 2.1.348.
-            proto_spec.write_text('{"schema_version":1,"claude_version":"2.1.337"}\n')
+            # 2. Upgrade overwrites a stale 2.1.348 Tier-2 protocol-spec.json with 2.1.354.
+            proto_spec.write_text('{"schema_version":1,"claude_version":"2.1.348"}\n')
             res_upgrade = run_installer(
                 'INSTALL_DIR="$TEST_ROOT"; sync_crag_protocol_spec',
                 extra_env={"TEST_ROOT": str(root)},
             )
             self.assertEqual(res_upgrade.returncode, 0, res_upgrade.stderr)
-            self.assertIn('"2.1.348"', proto_spec.read_text())
+            self.assertIn('"2.1.354"', proto_spec.read_text())
 
             # 3. Monotonic guard: a strictly newer cloud spec (2.1.360) is never downgraded.
             proto_spec.write_text('{"schema_version":1,"claude_version":"2.1.360"}\n')

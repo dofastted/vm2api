@@ -18,10 +18,14 @@ const ERROR_TOKEN_MAX: usize = 128;
 /// `src/lib/protocol/thinking.mjs:325-340` (longer IDs first).
 const ANTHROPIC_CATALOG_EFFORT: &[(&str, &str)] = &[
     ("haiku-5", "medium"),
+    ("sonnet-5-6", "medium"),
+    ("sonnet-5.6", "medium"),
     ("sonnet-5-5", "medium"),
     ("sonnet-5", "high"),
     ("sonnet-4-6", "high"),
     ("opus-5-5", "medium"),
+    ("opus-5-6", "medium"),
+    ("opus-5.6", "medium"),
     ("opus-5", "high"),
     ("opus-4-8", "high"),
     ("opus-4-7", "xhigh"),

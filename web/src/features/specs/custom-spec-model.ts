@@ -116,6 +116,12 @@ export const MAC_FIELDS: SpecField[] = [
     kind: 'text',
     placeholder: '24G419',
   },
+  {
+    key: 'min_macos',
+    label: '最低 macOS',
+    kind: 'text',
+    placeholder: '12.4',
+  },
   { key: 'board_id', label: 'Board ID', kind: 'text', placeholder: 'J413AP' },
   { key: 'boot_rom_version', label: 'Boot ROM', kind: 'text' },
 ]
@@ -217,6 +223,8 @@ const MODEL_ID_RE = /^[A-Za-z]+[0-9]+,[0-9]+$/
 const OUI_RE = /^[0-9a-f]{2}([:-]?)[0-9a-f]{2}\1[0-9a-f]{2}$/i
 const MACOS_VERSION_RE = /^[0-9]{2}\.[0-9]{1,2}(\.[0-9]{1,2})?$/
 const MACOS_BUILD_RE = /^[0-9]{2}[A-Z][0-9]{1,4}[a-z]?$/
+/** 后端 `MIN_MACOS`：最低 macOS 版本形如 12 / 12.4 / 12.4.1。 */
+const MIN_MACOS_RE = /^[0-9]{2}(?:\.[0-9]{1,2}){0,2}$/
 const MAC_SSD_RE = /AP(0256|0512|1024|2048|4096)/
 /** kin-computer `_X64_PART_RE`：Intel Core iN-xxxx 或 Xeon W-xxxx 型号。 */
 const X64_PART_RE = /(?:i\d|W)-\w+/
@@ -308,6 +316,9 @@ export function specDraftErrors(d: SpecDraft): Record<string, string> {
     const ver = (hw.macos_version ?? '').trim()
     if (ver && !MACOS_VERSION_RE.test(ver))
       e['hardware.macos_version'] = 'macOS 版本应形如 15.7.3'
+    const minMacos = (hw.min_macos ?? '').trim()
+    if (minMacos && !MIN_MACOS_RE.test(minMacos))
+      e['hardware.min_macos'] = '最低 macOS 版本应形如 12.4'
     const build = (hw.macos_build ?? '').trim()
     if (build && !ver)
       e['hardware.macos_build'] = '填写 Build 时也要填 macOS 版本'

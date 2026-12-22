@@ -3,7 +3,7 @@ mod delivery;
 mod settlement;
 
 use super::{
-    ImageBridgeRendered, ImageRouteError, MAX_ACTION_RESPONSE_BYTES,
+    ActionRisk, ImageBridgeRendered, ImageRouteError, MAX_ACTION_RESPONSE_BYTES,
     acquire_action_conc_and_recheck_quota, action_failure_report, action_timeouts_for_codex,
     build_sanitized_codex_op_headers, codex_account_ref,
     image_routes::{ImageSnapshot, eligible_image_routes},
@@ -209,6 +209,17 @@ impl ImageRequest {
             deadline,
         )
         .await?;
+        let mut risk = ActionRisk::admit(
+            dp,
+            &key,
+            &parts.headers,
+            &acquire.request_id,
+            "openai.images",
+            &acquire.model,
+            &acquire.origin_pool_id,
+            acquire.model_family,
+            &self.body,
+        )?;
         let connection = parts
             .extensions
             .get::<ConnectInfo<GatewayConnection>>()
@@ -232,9 +243,17 @@ impl ImageRequest {
             .acquire_with_deadline(acquire, Some(deadline))
             .await
             .map_err(schedule_error_to_response)?;
+        let mut lease = Some(LeaseGuard::with_node(
+            dp.engine.clone(),
+            selected.lease_id.clone(),
+            selected.selected_node.node_key.clone(),
+        ));
+        // A conflicting downgrade is refused inside the review; an image key never reselects.
+        let passed = risk.review(dp, &selected, &mut lease, deadline).await?;
+        let (true, Some(mut lease)) = (passed, lease) else {
+            return Err(ImageRouteError::PolicyConflict.into_response());
+        };
         let node = selected.selected_node;
-        let mut lease =
-            LeaseGuard::with_node(dp.engine.clone(), selected.lease_id, node.node_key.clone());
         let snapshot = ImageSnapshot::load(dp, &key, &parts.headers)
             .await
             .map_err(IntoResponse::into_response)?;
@@ -271,7 +290,16 @@ impl ImageRequest {
                 .to_owned(),
         };
         let mut bill = Settlement::reserve(
-            dp, &key, &self, &parts, &target, id, quote, permit, inflight, deadline,
+            dp,
+            &key,
+            &self,
+            &parts,
+            &target,
+            id,
+            quote,
+            permit,
+            (inflight, risk.guard.take()),
+            deadline,
         )
         .await?;
         let (first, idle, _) = action_timeouts_for_codex(dp);
@@ -289,7 +317,7 @@ impl ImageRequest {
                 .gemini_client()
                 .dispatch_images(vm.as_deref(), self.kind, &self.body, &headers, first, idle)
                 .await
-                .map(|r| (r.status, r.body))
+                .map(|r| (r.status, r.headers, r.body))
         } else {
             let op = if self.kind == "edits" {
                 "images_edit"
@@ -310,14 +338,16 @@ impl ImageRequest {
                     generation,
                     Some(id),
                     Some(&self.body),
+                    // `validate_references` only lets inline images through.
+                    None,
                     &headers,
                     first,
                     idle,
                 )
                 .await
-                .map(|r| (r.status, r.body))
+                .map(|r| (r.status, r.headers, r.body))
         };
-        let (status, body) = upstream.map_err(|err| {
+        let (status, headers, body) = upstream.map_err(|err| {
             bill.row.upstream_status = Some(i32::from(err.http_status()));
             error(err.http_status(), "image_upstream_failed")
         })?;
@@ -337,22 +367,18 @@ impl ImageRequest {
                 "image_upstream_failed",
             ));
         }
-        if self.stream && !self.bridge && bill.quote.rates.is_none() {
-            return delivery::stream_fixed(body, bill, connection, deadline, lease).await;
-        }
         let (data, boundaries) = if self.stream && !self.bridge {
+            let reader = delivery::EventReader::new(body, &headers);
+            if bill.quote.rates.is_none() {
+                return delivery::stream_fixed(reader, bill, connection, deadline, lease).await;
+            }
             bill.outcome = "cancelled";
-            let result = delivery::read_sse(body, &mut bill).await;
+            let result = delivery::read_sse(reader, &mut bill).await;
             bill.outcome = "failed";
             result?
         } else {
-            let mut payload = self.read_json(body).await.map_err(|reason| {
-                tracing::warn!(
-                    request_id = id,
-                    model = self.model.id,
-                    reason,
-                    "rejected upstream image JSON"
-                );
+            let mut payload = self.read_json(body).await.map_err(|rejection| {
+                rejection.warn(&bill, "JSON", None);
                 broken()
             })?;
             if redacted {
@@ -381,7 +407,7 @@ impl ImageRequest {
         Ok(response)
     }
 
-    async fn read_json(&self, mut body: CodexBodyStream) -> Result<Value, &'static str> {
+    async fn read_json(&self, mut body: CodexBodyStream) -> Result<Value, delivery::Rejection> {
         let bytes = body
             .collect_bounded(MAX_ACTION_RESPONSE_BYTES)
             .await

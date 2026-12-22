@@ -2467,6 +2467,22 @@ fn anthropic_api_direct_normalizes_dotted_claude_alias_and_strips_incompatible_c
         Some(json!({ "edits": [{ "type": "compact_20260112" }] }))
     );
 
+    for model in ["claude-sonnet-5.6", "claude-opus-5-6"] {
+        let raw = serde_json::to_vec(&json!({
+            "model": model,
+            "thinking": { "type": "between_tools" },
+            "messages": [{ "role": "user", "content": "hello" }]
+        }))
+        .unwrap();
+        let parsed = AnthropicWireParser
+            .parse_normalized(&raw, &headers)
+            .unwrap();
+        let out = AnthropicApiDirectBuilder::new()
+            .fill(&AttemptDraft::from_shared(Arc::new(parsed)), &ctx)
+            .unwrap();
+        assert_eq!(out.payload.thinking, Some(json!({"type": "adaptive"})));
+    }
+
     // 2. Disabled thinking with only `clear_thinking_20251015` drops `context_management` entirely.
     let raw_dis = serde_json::to_vec(&json!({
         "model": "claude-sonnet-5.5",

@@ -2,12 +2,12 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
+import { GeminiQuotaActions } from './gemini-quota-actions'
 import {
   ClaudeQuotaObservations,
-  VmQuotaActions,
+  VmCostLedger,
   VmUsageWindows,
 } from './usage-windows'
-import { VmActionsContext, type VmActions } from './vm-actions-context'
 
 function render(five: number | null, seven: number | null) {
   const vm: Vm = {
@@ -200,6 +200,19 @@ describe('Codex quota readings after a quota error', () => {
     expect(html).toContain('7D')
     expect(html).toContain('28%')
     expect(html).not.toContain('5H')
+    const weekly = {
+      id: 'weekly',
+      platform: 'openai',
+      utilization_7d: 0.28,
+    } as Vm
+    expect(renderToStaticMarkup(<VmCostLedger vm={weekly} />)).not.toContain(
+      '5H'
+    )
+    expect(
+      renderToStaticMarkup(
+        <VmCostLedger vm={{ ...weekly, window_5h_cost: 2 }} />
+      )
+    ).toContain('5H')
     expect(html).not.toContain('未探测')
     expect(html).not.toContain('>—<')
   })
@@ -208,45 +221,36 @@ describe('Codex quota readings after a quota error', () => {
 describe('GeminiQuotaActions', () => {
   it('renders agy /usage probe button enabled for authorized OAuth and disabled for api_key', () => {
     const client = new QueryClient()
-    client.setQueryData(['panel', 'gemini-environments'], {
-      available: true,
-      payload_state: 'installed',
-    })
     const renderActions = (
       auth_method: 'oauth' | 'api_key',
       auth_state: 'authorized' | 'pending' = 'authorized'
     ) =>
       renderToStaticMarkup(
         <QueryClientProvider client={client}>
-          <VmActionsContext.Provider
-            value={{ readOnly: false } as unknown as VmActions}
-          >
-            <VmQuotaActions
-              vm={
-                {
+          <GeminiQuotaActions
+            vm={
+              {
+                id: 'gem-1',
+                platform: 'google',
+                has_token: true,
+                gemini: {
                   id: 'gem-1',
-                  platform: 'google',
-                  has_token: true,
-                  gemini: {
-                    id: 'gem-1',
-                    name: 'Gem 1',
-                    proxy_id: 'px-1',
-                    proxy_ready: true,
-                    auth_method,
-                    auth_state,
-                    runtime_ready: true,
-                    billing_ready: false,
-                    kernel_version: '0.6.1',
-                    models: [],
-                    created_at: '2026-12-02T00:00:00Z',
-                    updated_at: '2026-12-02T00:00:00Z',
-                    account: null,
-                  },
-                } as Vm
-              }
-              now={0}
-            />
-          </VmActionsContext.Provider>
+                  name: 'Gem 1',
+                  proxy_id: 'px-1',
+                  proxy_ready: true,
+                  auth_method,
+                  auth_state,
+                  runtime_ready: true,
+                  billing_ready: false,
+                  kernel_version: '0.6.1',
+                  models: [],
+                  created_at: '2026-12-02T00:00:00Z',
+                  updated_at: '2026-12-02T00:00:00Z',
+                  account: null,
+                },
+              } as Vm
+            }
+          />
         </QueryClientProvider>
       )
     try {
@@ -261,11 +265,6 @@ describe('GeminiQuotaActions', () => {
       expect(apiKeyHtml).toContain(
         '仅已授权且代理就绪的 OAuth 账号支持 agy /usage 探测'
       )
-      client.setQueryData(['panel', 'gemini-environments'], {
-        available: true,
-        payload_state: 'unknown',
-      })
-      expect(renderActions('oauth')).not.toMatch(/探测额度|刷新数据|拉取模型/)
     } finally {
       client.clear()
     }

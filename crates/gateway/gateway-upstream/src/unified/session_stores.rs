@@ -66,6 +66,9 @@ pub struct CodexResponseOwner {
 pub struct ResponseMetadata {
     pub api_key_id: CompactString,
     pub root_session_id: Option<CompactString>,
+    /// Root session of a child thread whose own key is `root_session_id`. Continuations that
+    /// drop the child markers restore the child key, `subagent` source and this parent.
+    pub subagent_parent: Option<CompactString>,
     pub codex_owner: Option<CodexResponseOwner>,
     pub input_audio: bool,
 }

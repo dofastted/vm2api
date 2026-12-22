@@ -1,9 +1,4 @@
 import type { Vm } from '@/types/panel-vm'
-import {
-  type CredEndpoint,
-  credEndpointLabel,
-  credEndpointOf,
-} from '@/lib/cred-type'
 import { cn } from '@/lib/utils'
 import {
   isAutoSlotName,
@@ -126,44 +121,6 @@ export function SlotIdentity({
       >
         {shown}
       </span>
-    </span>
-  )
-}
-
-/** Console = Anthropic 陶土橙实心；OAuth = 蓝；API = 白。色值见 theme.css 的 --lane-*。 */
-const LANE_CLASS: Record<CredEndpoint, string> = {
-  console:
-    'border-[color:var(--lane-console-bg)] bg-[color:var(--lane-console-bg)] text-[color:var(--lane-console-fg)]',
-  oauth:
-    'border-[color:var(--tier-pro-border)] bg-[color:var(--tier-pro-badge-bg)] text-[color:var(--tier-pro-fg)]',
-  api: 'border-[color:var(--lane-api-border)] bg-[color:var(--lane-api-bg)] text-[color:var(--lane-api-fg)]',
-  none: 'border-border/70 text-muted-foreground',
-}
-
-/**
- * 集群卡片 / 列表 / 用量队列：Console / OAuth / API 三类。
- * 传 `vm` 按实际认证方案归类；只有 `endpoint` 时（用量行没有槽位）直接用它。
- */
-export function CredLaneChip({
-  vm,
-  endpoint,
-  className,
-}: {
-  vm?: Vm
-  endpoint?: CredEndpoint
-  className?: string
-}) {
-  const lane = endpoint ?? credEndpointOf(vm)
-  if (lane === 'none') return null
-  return (
-    <span
-      className={cn(
-        'inline-flex shrink-0 items-center rounded-[5px] border px-1.5 py-0.5 text-[10px] leading-none font-semibold tracking-[0.03em]',
-        LANE_CLASS[lane],
-        className
-      )}
-    >
-      {credEndpointLabel(lane)}
     </span>
   )
 }

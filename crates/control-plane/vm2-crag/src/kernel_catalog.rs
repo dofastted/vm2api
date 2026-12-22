@@ -27,9 +27,27 @@ pub struct PinnedRelease {
 /// `CRAG_PINNED_RELEASES` (admin/kernel-catalog.mjs:72-446), generated from the Node array.
 pub const CRAG_PINNED_RELEASES: &[PinnedRelease] = &[
     PinnedRelease {
+        tag: "payload-2026.12.22-crag-6.0.42",
+        label: Some(
+            "6.0.42（推荐）对齐官方 Claude Code 2.1.354 线协议并新增 Opus 5.6 / Sonnet 5.6 模型支持（密钥零轮换）",
+        ),
+        size: 174818367,
+        manifest_sha256: "84235e4314f0ff6b852a5c2208c0cd2fd06f4538d3b6a66866fdfbe24de2b78f",
+        sha256: "739531228cad5979baf1eef464530c102a79aebb7f234febff0ae21f98422323",
+    },
+    PinnedRelease {
+        tag: "payload-2026.12.21-crag-6.0.41",
+        label: Some(
+            "6.0.41 压缩分叉沿用父会话系统提示词和 1 小时缓存时长（绑定 CC 2.1.348，密钥零轮换）",
+        ),
+        size: 169108223,
+        manifest_sha256: "fb4c0da4ae23d5d41140a7e389b3a8b25a2236bf540802736f16345ac08dd0ef",
+        sha256: "e800c2cf29e0be0913382daa8a5a4de818f721dd48c94f1df700b05ce39d8e98",
+    },
+    PinnedRelease {
         tag: "payload-2026.12.20-crag-6.0.40",
         label: Some(
-            "6.0.40（推荐）修复 SHM 零注入完整剥离原生 CC 提示词/环境并原样透传入站 system，恢复最简 official 与完整 official_full 三档兼容（绑定 CC 2.1.348，密钥零轮换）",
+            "6.0.40 修复 SHM 零注入完整剥离原生 CC 提示词/环境并原样透传入站 system，恢复最简 official 与完整 official_full 三档兼容（绑定 CC 2.1.348，密钥零轮换）",
         ),
         size: 169132150,
         manifest_sha256: "e25f91c1e9780b2a7fe9891798bcd5bf53eb9f15e47fe447fc54b675db3e19a3",

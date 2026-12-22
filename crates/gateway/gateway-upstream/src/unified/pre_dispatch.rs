@@ -11,8 +11,8 @@ use super::{
     GeminiTransportOverride, GeminiWafConfig, GoogleAiPlanConfig, HealthProbeConfig,
     InboundEndpointKind, InboundGateOutcome, Instant, ModelFamily, NativeRedactor, NodeKey,
     NodeType, OfficialCcOriginTier, OfficialCcTier, ParsedInbound, PoolBindingMode, PoolId,
-    PreDispatchBodyContext, PreDispatchDecision, PreDispatchInput, PreDispatchSelectionOutcome,
-    ProviderScope, RenderedClientResponse, ResolvedRequestLog, StatusCode, UnifiedExecutionOutcome,
+    PreDispatchBodyContext, PreDispatchDecision, PreDispatchInput, ProviderScope,
+    RenderedClientResponse, ResolvedRequestLog, StatusCode, UnifiedExecutionOutcome,
     UnifiedRequestContext, UsageLogRow, Value, WireProtocol, blocked_client_for,
     build_health_probe_target, build_redactor_from_routing, classify_model_family_and_virtual_pool,
     classify_model_family_for_request, claude_code_only_from_routing,
@@ -50,6 +50,7 @@ pub(super) struct PreDispatchIngressState {
     pub(super) machine_id: Option<CompactString>,
     pub(super) inbound_body_json_arc: Option<Arc<Value>>,
     pub(super) caller_identity: Option<Arc<CcIdentity>>,
+    pub(super) is_auxiliary_or_side_call: bool,
     pub(super) previous_metadata: Option<super::ResponseMetadata>,
     pub(super) has_raw_previous_id: bool,
     pub(super) effective_pre_session_id: Option<CompactString>,
@@ -1286,20 +1287,39 @@ impl FailoverRunner {
             .as_ref()
             .map(|s| s.to_string())
             .or_else(|| facts.session_key.clone());
-        let effective_session_id_source = sched_identity.session_id_source;
-        let effective_parent_session_id = sched_identity.parent_session_id;
+        let mut effective_session_id_source = sched_identity.session_id_source;
+        let mut effective_parent_session_id = sched_identity.parent_session_id;
         let mut is_ephemeral_probe = sched_identity.is_ephemeral_probe;
         let mut has_stable_scheduler_session = sched_identity.has_stable_session;
         // Collapse `resp_1 -> resp_2 -> resp_3` `previous_response_id` chains back to the root session.
-        if let Some(root_sid) = previous_metadata
-            .as_ref()
-            .and_then(|meta| meta.root_session_id.as_ref())
+        // A child thread's continuation may drop its markers and present only the root it
+        // belongs to (guardian keeps a `guardian:<root>` cache key but still sends the root
+        // `session-id`); the owner-checked response restores the whole child identity.
+        if let Some(meta) = previous_metadata.as_ref()
+            && let Some(root_sid) = meta.root_session_id.as_ref()
             && (previous_id.is_none()
                 || (effective_session_id_source.as_deref() == Some("explicit")
-                    && previous_id == effective_pre_session_id.as_deref()
-                    && previous_id.is_some_and(is_valid_previous_response_id)))
+                    && ((previous_id == effective_pre_session_id.as_deref()
+                        && previous_id.is_some_and(is_valid_previous_response_id))
+                        || meta.subagent_parent.as_ref().is_some_and(|parent| {
+                            Some(parent) == effective_pre_session_id.as_ref()
+                                || Some(parent.as_str())
+                                    == gateway_proto::session_identity::codex_root_session_id(
+                                        &ctx.headers,
+                                        eff_body,
+                                        outer_body,
+                                    )
+                        }))))
         {
             effective_pre_session_id = Some(root_sid.clone());
+            // The chain keeps the identity it was recorded with, child or not.
+            if let Some(parent) = meta.subagent_parent.as_ref() {
+                effective_session_id_source = Some(CompactString::const_new("subagent"));
+                effective_parent_session_id = Some(parent.clone());
+            } else if effective_session_id_source.as_deref() == Some("subagent") {
+                effective_session_id_source = Some(CompactString::const_new("explicit"));
+                effective_parent_session_id = None;
+            }
         }
         // Resolve Gemini tool-continuation binding BEFORE `AcquireRequest` so tool-result
         // turns reuse the bound sticky `session_id` and stay on the same CRAGGemini account.
@@ -1400,6 +1420,7 @@ impl FailoverRunner {
                 machine_id,
                 inbound_body_json_arc,
                 caller_identity,
+                is_auxiliary_or_side_call: sched_identity.is_auxiliary_or_side_call,
                 previous_metadata,
                 has_raw_previous_id,
                 effective_pre_session_id,
@@ -1452,70 +1473,53 @@ impl FailoverRunner {
         Ok(UnifiedExecutionOutcome::Immediate(rendered))
     }
 
-    pub(super) fn resolve_codex_file_pin(
+    /// Slot holding the Codex files this request references. Unknown IDs pass here because the
+    /// request may still go to an API endpoint; sending them to a Codex account is refused later.
+    pub(super) async fn resolve_codex_file_pin(
         &self,
         ctx: &UnifiedRequestContext,
         inbound_body_json: &Value,
         inbound_proto: WireProtocol,
         model_family: ModelFamily,
     ) -> Result<Option<NodeKey>, UnifiedExecutionOutcome> {
-        let mut file_pinned_node_key: Option<NodeKey> = None;
-        for fid in crate::codex_uds::extract_referenced_file_ids(inbound_body_json) {
-            match self
-                .codex_file_registry()
-                .lookup_checked(&fid, ctx.api_key.id.as_str())
-            {
-                crate::codex_uds::CodexFileLookupResult::NotTracked => {}
-                crate::codex_uds::CodexFileLookupResult::ForbiddenOwner => {
-                    let err = CanonicalStreamError {
-                        code: CompactString::const_new("file_access_denied"),
-                        message: format!(
-                            "Referenced file_id '{fid}' does not belong to this API key"
-                        ),
-                        status: 403,
-                        retryable: false,
+        if model_family != ModelFamily::Openai {
+            return Ok(None);
+        }
+        let (body, _) =
+            gateway_proto::session_identity::unwrap_ws_response_envelope(inbound_body_json);
+        let file_ids = crate::codex_uds::extract_referenced_file_ids(body);
+        match self
+            .codex_file_registry()
+            .resolve_owner(&file_ids, ctx.api_key.id.as_str(), true)
+            .await
+        {
+            Ok(owner) => Ok(owner.map(|owner| owner.node_key)),
+            Err(err) => {
+                let status = err.http_status();
+                let (code, message) = match err {
+                    GatewayError::Blocked { code, message, .. } => (code, message),
+                    other => (CompactString::const_new("api_error"), other.to_string()),
+                };
+                Err(UnifiedExecutionOutcome::Immediate(write_error_as(
+                    inbound_proto,
+                    &CanonicalStreamError {
+                        code,
+                        message,
+                        status,
+                        retryable: status == 503,
                         is_context_length_exceeded: false,
-                    };
-                    return Err(UnifiedExecutionOutcome::Immediate(write_error_as(
-                        inbound_proto,
-                        &err,
-                    )));
-                }
-                crate::codex_uds::CodexFileLookupResult::Owned(rec) => {
-                    if let Some(ref existing) = file_pinned_node_key {
-                        if *existing != rec.node_key {
-                            let err = CanonicalStreamError {
-                                code: CompactString::const_new("conflicting_file_accounts"),
-                                message: "Referenced file_ids belong to different Codex accounts and cannot be combined in one request".to_owned(),
-                                status: 400,
-                                retryable: false,
-                                is_context_length_exceeded: false,
-                            };
-                            return Err(UnifiedExecutionOutcome::Immediate(write_error_as(
-                                inbound_proto,
-                                &err,
-                            )));
-                        }
-                    } else {
-                        file_pinned_node_key = Some(rec.node_key);
-                    }
-                }
+                    },
+                )))
             }
         }
-        Ok(if model_family == ModelFamily::Openai {
-            file_pinned_node_key
-        } else {
-            None
-        })
     }
 
-    pub(super) async fn evaluate_unified_pre_dispatch_gate(
+    pub(super) fn evaluate_unified_admission<'a>(
         &self,
-        input: PreDispatchGateInput<'_>,
-    ) -> Result<PreDispatchGateOutcome, GatewayError> {
+        input: PreDispatchGateInput<'a>,
+    ) -> PreDispatchGateOutcome<'a> {
         let PreDispatchGateInput {
             ctx,
-            parsed_inbound,
             facts,
             routing_snap,
             inbound_proto,
@@ -1534,11 +1538,6 @@ impl FailoverRunner {
         } = input;
 
         let flat_hdrs = flatten_headers_lowercase(&ctx.headers);
-        let pool_jev_profile = self
-            .engine()
-            .config_snapshot()
-            .get_pool(origin_pool_id.as_str())
-            .map(|p| p.jev_profile);
         let is_auto_mode_classifier = gateway_proto::inbound::is_verified_auto_mode_classifier(
             inbound_body_json,
             facts.client_origin.is_verified_official_cc(),
@@ -1549,7 +1548,7 @@ impl FailoverRunner {
             model: CompactString::from(facts.requested_model.as_str()),
             api_key: &ctx.api_key,
             resolved_pool_id: Some(origin_pool_id.clone()),
-            pool_jev_profile,
+            pool_jev_profile: None,
             session_id: if model_family == ModelFamily::Gemini {
                 gemini_ban_session_id.cloned()
             } else {
@@ -1561,6 +1560,7 @@ impl FailoverRunner {
             messages_tail_text: facts.tail_text_8kb.clone(),
             refusal_text: gateway_risk::refusal_user_text(inbound_body_json),
             is_auto_mode_classifier,
+            account: None,
         };
         let zero_inject = routing_snap
             .raw
@@ -1572,27 +1572,6 @@ impl FailoverRunner {
                 .pointer("/crag_gemini/prompt_policy/preset")
                 .and_then(Value::as_str)
                 .is_some_and(|p| p.eq_ignore_ascii_case("zero"));
-        let openai_flat_ir = if self.pre_dispatch().has_vm2_engine()
-            && matches!(
-                inbound_proto,
-                WireProtocol::OpenAiChat | WireProtocol::OpenAiResponses
-            ) {
-            parsed_inbound.normalized(&ctx.headers).ok()
-        } else {
-            None
-        };
-        let pre_body_ctx = PreDispatchBodyContext {
-            inbound_json: Some(inbound_body_json),
-            raw_body: Some(ctx.raw_body.as_ref()),
-            method: ctx.method.as_str(),
-            path: ctx.path.as_str(),
-            official_client: facts.client_origin.is_verified_official_cc(),
-            zero_inject,
-            panel_diagnostics,
-            routing_raw: Some(&routing_snap.raw),
-            normalized_flat: openai_flat_ir.as_deref(),
-        };
-
         let eff_cfg = self.config().resolve_with_routing(&routing_snap.raw);
         let account_cap = eff_cfg.effective_account_cap();
         let max_switches = if model_family == ModelFamily::Gemini {
@@ -1616,122 +1595,146 @@ impl FailoverRunner {
             Some(d) => d.min(local_deadline),
             None => local_deadline,
         };
-        let pre_dispatch_res = if Instant::now() >= deadline {
-            None
-        } else {
-            tokio::time::timeout_at(
-                tokio::time::Instant::from_std(deadline),
-                self.pre_dispatch()
-                    .evaluate_for_selection_with_guard(&pre_input, &pre_body_ctx),
-            )
-            .await
-            .ok()
-        };
-        let Some(pre_dispatch_outcome) = pre_dispatch_res else {
-            let err = CanonicalStreamError {
-                code: CompactString::const_new("gateway_timeout"),
-                message: format!("upstream pre-commit deadline ({eff_deadline_ms}ms) exceeded"),
-                status: 504,
-                retryable: true,
-                is_context_length_exceeded: false,
-            };
-            return Ok(PreDispatchGateOutcome::ShortCircuit(
-                UnifiedExecutionOutcome::Immediate(write_error_as(inbound_proto, &err)),
+        if let Some(PreDispatchDecision::Block {
+            http_status,
+            code,
+            message,
+        }) = self.pre_dispatch().evaluate_admission(&pre_input)
+        {
+            let rendered = render_risk_block(inbound_proto, http_status, &code, &message);
+            self.record_pre_dispatch_block_log(
+                ctx,
+                facts,
+                log_cfg,
+                effective_pre_session_id.map(CompactString::as_str),
+                effective_device_id.map(CompactString::as_str),
+                gemini_ban_session_id.map(CompactString::as_str),
+                started_at,
+                inbound_body_json,
+                &code,
+                &message,
+                &rendered,
+                None,
+                None,
+            );
+            return PreDispatchGateOutcome::ShortCircuit(UnifiedExecutionOutcome::Immediate(
+                rendered,
             ));
-        };
+        }
 
-        let (
-            PreDispatchSelectionOutcome {
-                decision,
-                account_review,
-                intercept: pre_dispatch_intercept,
+        PreDispatchGateOutcome::Continue(Box::new(PreDispatchGateReady {
+            pre_input,
+            zero_inject,
+            is_auto_mode_classifier,
+            eff_cfg,
+            account_cap,
+            max_switches,
+            eff_deadline_ms,
+            local_deadline,
+            deadline,
+        }))
+    }
+
+    /// The scope view of the selected account: what the last topology sync published, else what
+    /// the runtime record knows. The node decides the platform.
+    pub(super) fn selected_scope_account(
+        &self,
+        node: &scheduler_proto::SelectedNodeInfo,
+        vm: Option<&gateway_store::VmRuntimeRecord>,
+    ) -> Arc<Value> {
+        selected_scope_account(self.fleet_store().as_ref(), node, vm)
+    }
+
+    /// Run every risk tier for the selected account.
+    pub(super) async fn review_selected_account(
+        &self,
+        input: SelectedAccountReview<'_>,
+    ) -> Result<SelectedAccountVerdict, GatewayError> {
+        let SelectedAccountReview {
+            pre_input,
+            zero_inject,
+            ctx,
+            parsed_inbound,
+            facts,
+            routing_snap,
+            inbound_proto,
+            inbound_body_json,
+            panel_diagnostics,
+            deadline,
+        } = input;
+        let openai_flat_ir = if self.pre_dispatch().has_vm2_engine()
+            && matches!(
+                inbound_proto,
+                WireProtocol::OpenAiChat | WireProtocol::OpenAiResponses
+            ) {
+            parsed_inbound.normalized(&ctx.headers).ok()
+        } else {
+            None
+        };
+        let body_ctx = PreDispatchBodyContext {
+            inbound_json: Some(inbound_body_json),
+            raw_body: Some(ctx.raw_body.as_ref()),
+            method: ctx.method.as_str(),
+            path: ctx.path.as_str(),
+            official_client: facts.client_origin.is_verified_official_cc(),
+            zero_inject,
+            panel_diagnostics,
+            routing_raw: Some(&routing_snap.raw),
+            normalized_flat: openai_flat_ir.as_deref(),
+        };
+        let Ok(outcome) = tokio::time::timeout_at(
+            deadline.into(),
+            self.pre_dispatch()
+                .evaluate_for_selection_with_guard(pre_input, &body_ctx),
+        )
+        .await
+        else {
+            return Ok(SelectedAccountVerdict::TimedOut);
+        };
+        let (outcome, guard) = outcome?;
+        Ok(match outcome.decision {
+            PreDispatchDecision::Allow => SelectedAccountVerdict::Allow {
+                intercept: outcome.intercept,
+                guard,
             },
-            concurrency_guard,
-        ) = pre_dispatch_outcome?;
-        let (jev_downgrade_pool_id, jev_downgrade_model, jev_state) = match decision {
-            PreDispatchDecision::Allow => (None, None, None),
             PreDispatchDecision::Downgrade {
                 pool_id,
                 model,
                 reason,
             } => {
-                let allowed_pool = pool_id.map(|p| p.as_pool_id().clone());
-                let allowed_model = model.filter(|m| ctx.api_key.allows_model(m.as_str()));
-                let state = match (&allowed_pool, &allowed_model) {
+                let pool_id = pool_id.map(|p| p.as_pool_id().clone());
+                let model = model.filter(|m| ctx.api_key.allows_model(m.as_str()));
+                let state = match (&pool_id, &model) {
                     (Some(p), Some(m)) => format!("{reason}:pool={p}:model={m}"),
                     (None, Some(m)) => format!("{reason}:model={m}"),
                     _ => reason.to_string(),
                 };
-                (allowed_pool, allowed_model, Some(state))
+                SelectedAccountVerdict::Downgrade {
+                    target: JevDowngrade {
+                        pool_id,
+                        model,
+                        state,
+                        request_id: CompactString::new(uuid::Uuid::new_v4().to_string()),
+                    },
+                    intercept: outcome.intercept,
+                    guard,
+                }
             }
             PreDispatchDecision::Block {
                 http_status,
                 code,
                 message,
-            } => {
-                drop(concurrency_guard);
-                let is_no_retry = matches!(
-                    code.as_str(),
-                    "refusal_guard" | "duplicate_request_blocked" | "upstream_400_replay"
-                );
-                let err = CanonicalStreamError {
-                    code: code.clone(),
-                    message: message.clone(),
-                    status: http_status,
-                    retryable: false,
-                    is_context_length_exceeded: false,
-                };
-                let mut rendered = write_error_as(inbound_proto, &err);
-                if is_no_retry {
-                    rendered = with_no_retry_header(rendered);
-                }
-                if http_status == 429 {
-                    let retry_after = extract_429_retry_after_secs(&code, &message);
-                    if let Ok(hv) = http::HeaderValue::from_str(&retry_after.to_string()) {
-                        rendered.headers.insert(http::header::RETRY_AFTER, hv);
-                    }
-                }
-                self.record_pre_dispatch_block_log(
-                    ctx,
-                    facts,
-                    log_cfg,
-                    effective_pre_session_id.map(CompactString::as_str),
-                    effective_device_id.map(CompactString::as_str),
-                    gemini_ban_session_id.map(CompactString::as_str),
-                    started_at,
-                    inbound_body_json,
-                    &code,
-                    &message,
-                    &rendered,
-                    pre_dispatch_intercept.as_deref(),
-                    None,
-                );
-                return Ok(PreDispatchGateOutcome::ShortCircuit(
-                    UnifiedExecutionOutcome::Immediate(rendered),
-                ));
-            }
-        };
-
-        Ok(PreDispatchGateOutcome::Continue(Box::new(
-            PreDispatchGateReady {
-                is_auto_mode_classifier,
-                eff_cfg,
-                account_cap,
-                max_switches,
-                eff_deadline_ms,
-                local_deadline,
-                deadline,
-                jev_downgrade_pool_id,
-                jev_downgrade_model,
-                jev_state,
-                concurrency_guard,
-                account_review,
-                pre_dispatch_intercept,
+            } => SelectedAccountVerdict::Block {
+                rendered: render_risk_block(inbound_proto, http_status, &code, &message),
+                code,
+                message,
+                intercept: outcome.intercept,
+                labels: outcome.block_labels,
             },
-        )))
+        })
     }
 
-    pub(super) fn prepare_unified_loop_policy<'a>(
+    pub(super) async fn prepare_unified_loop_policy<'a>(
         &self,
         input: UnifiedLoopPolicyInput<'a>,
     ) -> Result<UnifiedLoopPolicy<'a>, UnifiedExecutionOutcome> {
@@ -1792,8 +1795,9 @@ impl FailoverRunner {
             .cloned()
             .unwrap_or_else(|| CompactString::from(uuid::Uuid::new_v4().to_string()));
 
-        let active_file_pin =
-            self.resolve_codex_file_pin(ctx, inbound_body_json, inbound_proto, model_family)?;
+        let codex_file_pin = self
+            .resolve_codex_file_pin(ctx, inbound_body_json, inbound_proto, model_family)
+            .await?;
 
         let pinned_node_key = if panel_diagnostics {
             resolve_pinned_node_key(&ctx.headers, model_family, self.fleet_store().as_ref())
@@ -1803,9 +1807,9 @@ impl FailoverRunner {
         let codex_response_owner = previous_metadata.and_then(|meta| meta.codex_owner.as_ref());
         if let Some(owner) = codex_response_owner {
             if model_family != ModelFamily::Openai
-                || active_file_pin
+                || codex_file_pin
                     .as_ref()
-                    .is_some_and(|key| key != owner.node_key)
+                    .is_some_and(|key| *key != owner.node_key)
                 || pinned_node_key
                     .as_ref()
                     .is_some_and(|key| key != owner.node_key)
@@ -1814,7 +1818,7 @@ impl FailoverRunner {
             }
         }
         let codex_slot_pin =
-            active_file_pin.or_else(|| codex_response_owner.map(|owner| owner.node_key.clone()));
+            codex_file_pin.or_else(|| codex_response_owner.map(|owner| owner.node_key.clone()));
         let effective_node_cap = if pinned_node_key.is_some() || codex_slot_pin.is_some() {
             1
         } else {
@@ -1999,7 +2003,6 @@ impl FailoverRunner {
 
 pub(super) struct PreDispatchGateInput<'a> {
     pub(super) ctx: &'a UnifiedRequestContext,
-    pub(super) parsed_inbound: &'a ParsedInbound,
     pub(super) facts: &'a gateway_ir::RoutingFacts,
     pub(super) routing_snap: &'a gateway_store::RoutingSnapshot,
     pub(super) inbound_proto: WireProtocol,
@@ -2017,7 +2020,119 @@ pub(super) struct PreDispatchGateInput<'a> {
     pub(super) pre_commit_keepalive: bool,
 }
 
-pub(super) struct PreDispatchGateReady {
+/// A JEV verdict that sends the request elsewhere instead of blocking it.
+pub(super) struct JevDowngrade {
+    pub(super) pool_id: Option<PoolId>,
+    pub(super) model: Option<CompactString>,
+    pub(super) state: String,
+    /// The scheduler keys leases by `(request_id, attempt_no)`, so the reselection needs its own.
+    pub(super) request_id: CompactString,
+}
+
+pub(super) enum SelectedAccountVerdict {
+    Allow {
+        intercept: Option<String>,
+        guard: Option<gateway_risk::PreflightConcurrencyGuard>,
+    },
+    Downgrade {
+        target: JevDowngrade,
+        intercept: Option<String>,
+        guard: Option<gateway_risk::PreflightConcurrencyGuard>,
+    },
+    Block {
+        rendered: RenderedClientResponse,
+        code: CompactString,
+        message: String,
+        intercept: Option<String>,
+        /// `via` / `final_state` of the usage row when the gate names them.
+        labels: Option<gateway_risk::BlockLabels>,
+    },
+    TimedOut,
+}
+
+pub(super) struct SelectedAccountReview<'a> {
+    pub(super) pre_input: &'a PreDispatchInput<'a>,
+    pub(super) zero_inject: bool,
+    pub(super) ctx: &'a UnifiedRequestContext,
+    pub(super) parsed_inbound: &'a ParsedInbound,
+    pub(super) facts: &'a gateway_ir::RoutingFacts,
+    pub(super) routing_snap: &'a gateway_store::RoutingSnapshot,
+    pub(super) inbound_proto: WireProtocol,
+    pub(super) inbound_body_json: &'a Value,
+    pub(super) panel_diagnostics: bool,
+    pub(super) deadline: Instant,
+}
+
+/// See [`UnifiedUpstreamRunner::selected_scope_account`].
+pub fn selected_scope_account(
+    fleet: &dyn gateway_store::FleetSnapshotStore,
+    node: &scheduler_proto::SelectedNodeInfo,
+    vm: Option<&gateway_store::VmRuntimeRecord>,
+) -> Arc<Value> {
+    let platform = match node.node_type {
+        NodeType::ClaudeVm => "anthropic",
+        NodeType::CodexVm => "openai",
+        NodeType::GeminiEnv => "google",
+        NodeType::ApiEndpoint => match node.provider {
+            scheduler_proto::Provider::Anthropic => "anthropic",
+            scheduler_proto::Provider::Openai => "openai",
+            scheduler_proto::Provider::Google => "google",
+            scheduler_proto::Provider::ApiCustom => "api",
+        },
+    };
+    if let Some(account) = fleet.scope_account(node.node_key.as_str()) {
+        if account.get("platform").and_then(Value::as_str) == Some(platform) {
+            return account;
+        }
+        let mut account = (*account).clone();
+        account["platform"] = Value::from(platform);
+        return Arc::new(account);
+    }
+    let plan = vm.and_then(|v| v.plan_tier.as_deref());
+    Arc::new(serde_json::json!({
+        "id": node.node_id.as_str(),
+        "account_id": vm.and_then(|v| v.account_id.as_deref()),
+        "platform": platform,
+        "account_tier": plan,
+        "plan_type": plan,
+    }))
+}
+
+fn render_risk_block(
+    proto: WireProtocol,
+    http_status: u16,
+    code: &CompactString,
+    message: &str,
+) -> RenderedClientResponse {
+    let mut rendered = write_error_as(
+        proto,
+        &CanonicalStreamError {
+            code: code.clone(),
+            message: message.to_owned(),
+            status: http_status,
+            retryable: false,
+            is_context_length_exceeded: false,
+        },
+    );
+    if matches!(
+        code.as_str(),
+        "refusal_guard" | "duplicate_request_blocked" | "upstream_400_replay"
+    ) {
+        rendered = with_no_retry_header(rendered);
+    }
+    if http_status == 429 {
+        let retry_after = extract_429_retry_after_secs(code, message);
+        if let Ok(hv) = http::HeaderValue::from_str(&retry_after.to_string()) {
+            rendered.headers.insert(http::header::RETRY_AFTER, hv);
+        }
+    }
+    rendered
+}
+
+pub(super) struct PreDispatchGateReady<'a> {
+    /// Gate input without an account; the attempt loop fills in what the scheduler selected.
+    pub(super) pre_input: PreDispatchInput<'a>,
+    pub(super) zero_inject: bool,
     pub(super) is_auto_mode_classifier: bool,
     pub(super) eff_cfg: FailoverConfig,
     pub(super) account_cap: usize,
@@ -2025,12 +2140,6 @@ pub(super) struct PreDispatchGateReady {
     pub(super) eff_deadline_ms: u64,
     pub(super) local_deadline: Instant,
     pub(super) deadline: Instant,
-    pub(super) jev_downgrade_pool_id: Option<PoolId>,
-    pub(super) jev_downgrade_model: Option<CompactString>,
-    pub(super) jev_state: Option<String>,
-    pub(super) concurrency_guard: Option<gateway_risk::PreflightConcurrencyGuard>,
-    pub(super) account_review: Option<gateway_risk::AccountReview>,
-    pub(super) pre_dispatch_intercept: Option<String>,
 }
 
 fn extract_429_retry_after_secs(code: &str, message: &str) -> u64 {
@@ -2049,9 +2158,9 @@ fn extract_429_retry_after_secs(code: &str, message: &str) -> u64 {
     60
 }
 
-pub(super) enum PreDispatchGateOutcome {
+pub(super) enum PreDispatchGateOutcome<'a> {
     ShortCircuit(UnifiedExecutionOutcome),
-    Continue(Box<PreDispatchGateReady>),
+    Continue(Box<PreDispatchGateReady<'a>>),
 }
 
 pub(super) struct UnifiedLoopPolicyInput<'a> {

@@ -404,15 +404,21 @@ return 1
 "#;
 
 const CHECK_AND_INCR_RPM_LUA: &str = r#"
+-- The gateway proposes a key, but only Redis decides which minute may be charged.
+-- On a boundary or clock skew return before touching the proposed key.
+local now = tonumber(redis.call('TIME')[1])
+if math.floor(now / tonumber(ARGV[4])) ~= tonumber(ARGV[3]) then
+  return {-1, 0, now}
+end
 local cur = tonumber(redis.call('GET', KEYS[1]) or '0') or 0
 local limit = tonumber(ARGV[1])
 local ttl = tonumber(ARGV[2])
 if cur >= limit then
-  return {0, cur}
+  return {0, cur, now}
 end
 local next = redis.call('INCR', KEYS[1])
 redis.call('EXPIRE', KEYS[1], ttl)
-return {1, next}
+return {1, next, now}
 "#;
 
 pub(super) fn accumulate_key_usage_script() -> &'static Script {

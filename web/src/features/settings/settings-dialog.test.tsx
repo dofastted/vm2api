@@ -102,6 +102,27 @@ function renderDialog(kind: string, pane: ReactNode) {
 }
 
 describe('settings dialogs', () => {
+  it('exposes Claude history protection in pool auxiliary settings', () => {
+    const { html, footer } = renderDialog(
+      'foreign',
+      <PoolPane
+        pool={{ reject_foreign_session: 'observe' }}
+        failover={{}}
+        inference={{}}
+        onPoolChange={vi.fn()}
+        onFailoverChange={vi.fn()}
+        onInferenceChange={vi.fn()}
+      />
+    )
+    expect(html).toContain('辅助设置')
+    expect(html).toContain('拒绝外来会话 · 观察模式')
+    expect(html).toContain('外来会话处理方式')
+    expect(html).toContain('强制执行')
+    expect(html).toContain('可信会话记录保留期限')
+    expect(html).toContain('永久')
+    expect(footer).toContain('应用到草稿')
+  })
+
   it('keeps account limits first and scrolls the body independently of the footer', () => {
     const { html, footer } = renderDialog(
       'retry',

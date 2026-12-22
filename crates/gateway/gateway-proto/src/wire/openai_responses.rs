@@ -511,12 +511,56 @@ fn unwrap_responses_envelope(root: Value) -> Result<UnwrappedResponsesEnvelope, 
     })
 }
 
-/// Codex replays old MCP catalog snapshots when resuming a long conversation.
+// Codex embeds the current role catalog in this one string. Keep every other
+// field (including strict, required, enums and other descriptions) significant.
+fn spawn_agent_contract(tool: &Value) -> Option<Value> {
+    let mut contract = tool.clone();
+    let description = contract.pointer_mut("/parameters/properties/agent_type/description")?;
+    if !description.is_string() {
+        return None;
+    }
+    *description = Value::Null;
+    Some(contract)
+}
+
+// Count all spellings the parser maps to the same name, including flat
+// declarations. Only the canonical namespace children can be refreshed.
+fn spawn_agent_count(tool: &Value) -> usize {
+    let matches = |namespace: Option<&str>, function: &Value| {
+        function["name"].as_str().is_some_and(|name| {
+            name.trim().ends_with("spawn_agent")
+                && qualify_namespaced_tool(namespace, name) == "collaboration__spawn_agent"
+        })
+    };
+    if tool["type"].as_str().map(str::trim) == Some("namespace") {
+        return tool["tools"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|child| matches(tool["name"].as_str(), child))
+            .count();
+    }
+    let function = tool
+        .get("function")
+        .filter(|f| f.is_object())
+        .unwrap_or(tool);
+    usize::from(matches(tool["namespace"].as_str(), function))
+}
+
+fn additional_tools(item: &Value) -> &[Value] {
+    item["tools"]
+        .as_array()
+        .map(Vec::as_slice)
+        .or_else(|| item.get("tool").map(std::slice::from_ref))
+        .unwrap_or_default()
+}
+
+/// Codex replays old MCP catalogs and collaboration role descriptions on resume.
 /// Only roll forward function schemas across *distinct* additional_tools items.
 /// Do this before IR parsing and on the separate native Responses passthrough copy.
 /// Never touch top-level tools, function calls, results, or sealed compactions.
 pub fn reconcile_mcp_snapshots(body: &mut Map<String, Value>) {
-    let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) else {
+    let Some(items) = body.get("input").and_then(Value::as_array) else {
         return;
     };
     if items
@@ -539,19 +583,14 @@ pub fn reconcile_mcp_snapshots(body: &mut Map<String, Value>) {
             if item["type"] != "additional_tools" {
                 continue;
             }
-            let tools = item["tools"]
-                .as_array()
-                .map(Vec::as_slice)
-                .or_else(|| item.get("tool").map(std::slice::from_ref))
-                .unwrap_or_default();
-            for (j, t) in tools.iter().enumerate() {
-                let Some(name) = t["name"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|n| n.starts_with("mcp__") && n.len() > 5)
-                else {
+            for (j, t) in additional_tools(item).iter().enumerate() {
+                let Some(name) = t["name"].as_str().map(str::trim) else {
                     continue;
                 };
+                let mcp = name.starts_with("mcp__") && name.len() > 5;
+                if !mcp && name != "collaboration" {
+                    continue;
+                }
                 if t["type"] == "namespace" {
                     if let Some(children) = t["tools"].as_array() {
                         for (k, child) in children.iter().enumerate() {
@@ -562,15 +601,19 @@ pub fn reconcile_mcp_snapshots(body: &mut Map<String, Value>) {
                             else {
                                 continue;
                             };
-                            if child["type"] == "function" && child["parameters"].is_object() {
+                            if (mcp || n == "spawn_agent")
+                                && child["type"] == "function"
+                                && child["parameters"].is_object()
+                            {
                                 catalogs
                                     .entry((name, n))
                                     .or_default()
-                                    .push(((i, j, Some(k)), &child["parameters"]));
+                                    .push(((i, j, Some(k)), child));
                             }
                         }
                     }
-                } else if t["type"] == "function"
+                } else if mcp
+                    && t["type"] == "function"
                     && t["parameters"].is_object()
                     && t.get("namespace").is_none()
                     && t.get("function").is_none()
@@ -579,15 +622,18 @@ pub fn reconcile_mcp_snapshots(body: &mut Map<String, Value>) {
                     catalogs
                         .entry(("", name))
                         .or_default()
-                        .push(((i, j, None), &t["parameters"]));
+                        .push(((i, j, None), t));
                 }
             }
         }
-        for entries in catalogs.values() {
+        for ((namespace, _), entries) in catalogs {
             let Some(((_, latest), prior)) = entries.split_last() else {
                 continue;
             };
-            if prior.is_empty() || prior.iter().all(|(_, v)| v == latest) {
+            if prior
+                .iter()
+                .all(|(_, tool)| tool["parameters"] == latest["parameters"])
+            {
                 continue;
             }
             if entries
@@ -596,12 +642,42 @@ pub fn reconcile_mcp_snapshots(body: &mut Map<String, Value>) {
             {
                 continue;
             }
+            if namespace == "collaboration" {
+                let declarations = body
+                    .get("tools")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .chain(
+                        items
+                            .iter()
+                            .filter(|v| v["type"] == "additional_tools")
+                            .flat_map(additional_tools),
+                    )
+                    .map(spawn_agent_count)
+                    .sum::<usize>();
+                if declarations != entries.len() {
+                    continue;
+                }
+                let Some(contract) = spawn_agent_contract(latest) else {
+                    continue;
+                };
+                if !prior
+                    .iter()
+                    .all(|(_, tool)| spawn_agent_contract(tool).as_ref() == Some(&contract))
+                {
+                    continue;
+                }
+            }
             stale.extend(prior.iter().map(|(pos, _)| *pos));
         }
     }
     if stale.is_empty() {
         return;
     }
+    let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) else {
+        return;
+    };
 
     fn keep(tool: &mut Value, i: usize, j: usize, stale: &HashSet<Position>) -> bool {
         if stale.contains(&(i, j, None)) {

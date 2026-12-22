@@ -236,6 +236,8 @@ pub fn min_cacheable_tokens(model: &str) -> usize {
         || id.contains("mythos-5")
         || id.contains("sonnet-5-5")
         || id.contains("sonnet-5.5")
+        || id.contains("sonnet-5-6")
+        || id.contains("sonnet-5.6")
         || id.contains("haiku-5-5")
         || id.contains("haiku-5.5")
     {
@@ -244,6 +246,23 @@ pub fn min_cacheable_tokens(model: &str) -> usize {
         1024
     }
 }
+
+/// Match lower-case Opus/Sonnet 5.6 ids, including dotted and dated aliases.
+pub fn is_claude_56_model_id(model: &str) -> bool {
+    [
+        "claude-opus-5-6",
+        "claude-opus-5.6",
+        "claude-sonnet-5-6",
+        "claude-sonnet-5.6",
+    ]
+    .iter()
+    .any(|id| {
+        model
+            .strip_prefix(id)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('-') || rest == "[1m]")
+    })
+}
+
 // --- Bidirectional tool name rewrite (`mcp__*`, `anthropic-policy.mjs`) ---
 
 /// Strict Anthropic custom tool name pattern (`^[A-Za-z0-9_-]{1,64}$`).

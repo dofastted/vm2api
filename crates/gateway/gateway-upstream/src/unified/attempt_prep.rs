@@ -735,6 +735,9 @@ impl FailoverRunner {
         let crag_memory_aligns_to_caller_cwd = vm_rec.as_ref().is_some_and(|v| {
             super::request_prep::vm_supports_caller_cwd_memory_align(self.engine(), v)
         });
+        let crag_caller_paths_verbatim = vm_rec.as_ref().is_some_and(|v| {
+            super::request_prep::vm_supports_caller_paths_verbatim(self.engine(), v)
+        });
         let api_model_override = if matches!(target_channel, TargetChannel::ApiDirect(_)) {
             ep_rec.as_ref().map(|ep| {
                 let selected = self
@@ -785,6 +788,7 @@ impl FailoverRunner {
             effective_work_root,
             slot_guest_home,
             crag_memory_aligns_to_caller_cwd,
+            crag_caller_paths_verbatim,
             persona_preset: resolved_persona_preset,
             model_override: api_model_override.map(|s| s.to_string()).or_else(|| {
                 (target_channel == TargetChannel::CodexOAuth)
@@ -1065,18 +1069,11 @@ impl FailoverRunner {
             || acq.codex_skip_session_gate
             || acq.derived_skip_session_gate
             || is_codex_compaction;
-        let continuing_node_keys = resolve_continuing_node_keys_for_family(
-            self.engine(),
-            acq.has_stable_scheduler_session,
-            acq.model_family,
-            &acq.ctx.api_key.id,
-            acq.session_id.as_str(),
-        );
         let (anthropic_is_large_cold, anthropic_uncached_tokens) = acq
             .anthropic_prompt_risk
             .map(|risk| risk.for_attempt(attempt_no))
             .unwrap_or((false, None));
-        AcquireRequest {
+        let mut req = AcquireRequest {
             request_id: acq.scheduler_request_id.clone(),
             attempt_no,
             controller_epoch: self.config().controller_epoch.clone(),
@@ -1120,7 +1117,7 @@ impl FailoverRunner {
             model_gated_node_keys,
             skip_session_gate,
             session_affinity_first: acq.session_affinity_first,
-            continuing_node_keys,
+            continuing_node_keys: Vec::new(),
             quota_group: acq.gemini_quota_group.cloned(),
             is_large_cold: anthropic_is_large_cold,
             estimated_uncached_tokens: anthropic_uncached_tokens,
@@ -1139,7 +1136,13 @@ impl FailoverRunner {
                     .as_millis()
                     .min(u64::MAX as u128) as u64,
             ),
-        }
+        };
+        req.continuing_node_keys = resolve_continuing_node_keys_for_family(
+            self.engine(),
+            acq.has_stable_scheduler_session,
+            &req,
+        );
+        req
     }
 }
 

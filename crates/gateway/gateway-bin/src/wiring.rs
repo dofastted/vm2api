@@ -1050,6 +1050,7 @@ impl PgTopologyReads {
 #[async_trait::async_trait]
 trait TopologyDataPort: Send + Sync {
     fn routing_snapshot(&self) -> Arc<gateway_store::RoutingSnapshot>;
+    fn set_scope_accounts(&self, accounts: HashMap<String, Arc<Value>>);
     async fn load_pg(&self, day_key: &str) -> PgTopologyReads;
     async fn fetch_gemini(&self, timeout: Duration) -> GeminiHostListFetch;
 }
@@ -1060,6 +1061,10 @@ struct StoreTopologyDataPort {
 
 #[async_trait::async_trait]
 impl TopologyDataPort for StoreTopologyDataPort {
+    fn set_scope_accounts(&self, accounts: HashMap<String, Arc<Value>>) {
+        self.store.runtime_view.set_scope_accounts(accounts);
+    }
+
     fn routing_snapshot(&self) -> Arc<gateway_store::RoutingSnapshot> {
         self.store.runtime_view.routing()
     }
@@ -1880,7 +1885,40 @@ impl RustTopologyController {
         }
     }
 
+    /// Hand every slot account to the data plane as the risk scope sees it. Runs on each tick,
+    /// because a plan can change without a config sync.
+    fn publish_scope_accounts(&self, gathered: &GatheredTopology) {
+        use vm2_panel::p5::{from_js, to_js};
+        use vm2_review::jev::scope::{scope_account_from_gemini_env, scope_account_from_vm};
+        // AFO gather returns Err on a failed PG read, preserving the previous account view.
+        let now = gathered.input.now_ms;
+        let slots = gathered.raw_by_id.iter().filter_map(|(id, raw)| {
+            let uuid = gathered.slot_account_uuids.get(id).map(String::as_str);
+            let (account, _) = resolve_gate_entry(id, raw, uuid, &gathered.by_account);
+            let unified = account.and_then(Value::as_object).map(|a| {
+                crate::cp_wire::p10live::format_account(a, None, 0.0, now)["unified"].clone()
+            });
+            let slot = crate::cp_wire::panelwb::scope_slot(raw, unified.as_ref(), now);
+            let kind = match slot["platform"].as_str() {
+                Some("openai") => "codex_vm",
+                Some("google") => "gemini_env",
+                _ => "claude_vm",
+            };
+            let view = scope_account_from_vm(Some(&to_js(&slot)), None)?;
+            Some((format!("{kind}:{id}"), Arc::new(from_js(&view))))
+        });
+        let envs = gathered.input.gemini_envs.iter().filter_map(|env| {
+            let id = env.get("id")?.as_str()?;
+            let view = scope_account_from_gemini_env(&to_js(env))?;
+            Some((format!("gemini_env:{id}"), Arc::new(from_js(&view))))
+        });
+        self.inner
+            .data_port
+            .set_scope_accounts(slots.chain(envs).collect());
+    }
+
     fn push_telemetry(&self, gathered: &GatheredTopology, diff: bool) -> usize {
+        self.publish_scope_accounts(gathered);
         let now_u64 = gathered.input.now_ms as u64;
         if diff && self.inner.dataplane_platforms.codex {
             let current = self.inner.engine.config_snapshot();
@@ -3562,6 +3600,7 @@ impl WiredGatewayRuntime {
             api_direct_client,
         )
         .with_codex_client(codex_client)
+        .with_codex_file_cache(Arc::clone(&store.cache))
         .with_gemini_client(gemini_client)
         .with_spec_registry(Arc::clone(&spec_registry))
         .with_price_catalog(Arc::clone(&price_catalog))
@@ -5768,6 +5807,7 @@ mod tests {
         gemini_delay: Duration,
         gemini_fetch_count: usize,
         last_gemini_timeout: Option<Duration>,
+        scope_accounts: HashMap<String, Arc<Value>>,
     }
 
     impl MockTopologyState {
@@ -5797,6 +5837,7 @@ mod tests {
                 gemini_delay: Duration::ZERO,
                 gemini_fetch_count: 0,
                 last_gemini_timeout: None,
+                scope_accounts: HashMap::new(),
             }
         }
     }
@@ -5807,6 +5848,10 @@ mod tests {
 
     #[async_trait::async_trait]
     impl TopologyDataPort for MockTopologyPort {
+        fn set_scope_accounts(&self, accounts: HashMap<String, Arc<Value>>) {
+            self.state.lock().scope_accounts = accounts;
+        }
+
         fn routing_snapshot(&self) -> Arc<gateway_store::RoutingSnapshot> {
             let raw = self.state.lock().routing_raw.clone();
             Arc::new(gateway_store::RoutingSnapshot {
@@ -5918,6 +5963,8 @@ mod tests {
 
         // Initial healthy sync establishes tenant-a ownership and schedulable=false on g-disabled.
         assert!(ctrl.sync_topology("startup").await);
+        let account = port.state.lock().scope_accounts["gemini_env:g-tenant"].clone();
+        assert_eq!(account["id"], "g-tenant");
         let snap1 = engine.config_snapshot();
         let ver1 = snap1.config_version();
         let owner_of_node = |snap: &scheduler_core::snapshot::IndexedSnapshot, key: &str| {
@@ -5950,6 +5997,10 @@ mod tests {
         assert!(!ctrl.sync_topology("resync_wake").await);
         assert!(ctrl.inner.config_retry.lock().dirty);
         let snap_after_owner_err = engine.config_snapshot();
+        assert!(Arc::ptr_eq(
+            &account,
+            &port.state.lock().scope_accounts["gemini_env:g-tenant"]
+        ));
         assert_eq!(snap_after_owner_err.config_version(), ver1);
         assert_eq!(
             owner_of_node(&snap_after_owner_err, "gemini_env:g-tenant").as_deref(),

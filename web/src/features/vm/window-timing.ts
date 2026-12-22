@@ -1,5 +1,5 @@
 import { expiresAtToMs } from '@/lib/fable-status'
-import type { WindowReadout } from '@/features/vm/vm-windows'
+import type { WindowReadout } from '@/features/vm/vm-rack-model'
 
 const WINDOW_SPAN_MS: Record<string, number> = {
   '5h': 5 * 3600_000,

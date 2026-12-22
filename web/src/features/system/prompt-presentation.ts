@@ -14,6 +14,8 @@ export const PREVIEW_MODEL_OPTIONS: readonly {
   shape: 'lean' | 'full'
   tag: string
 }[] = [
+  { id: 'claude-sonnet-5-6', shape: 'lean', tag: '5.6 Lean' },
+  { id: 'claude-opus-5-6', shape: 'lean', tag: '5.6 Lean' },
   { id: 'claude-sonnet-5-5', shape: 'lean', tag: '5.5 Lean' },
   { id: 'claude-opus-5-5', shape: 'lean', tag: '5.5 Lean' },
   { id: 'claude-haiku-5-5', shape: 'lean', tag: '5.5 Lean' },

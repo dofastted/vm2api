@@ -614,7 +614,13 @@ pub(super) async fn ensure_billing_ops_table_pg(
                  applied_at TEXT NOT NULL
                );
              EXCEPTION
-               WHEN duplicate_table OR unique_violation THEN NULL;
+               -- Concurrent cold starts can collide on the table's implicit
+               -- row type before PostgreSQL detects the duplicate relation.
+               WHEN duplicate_table OR duplicate_object OR unique_violation THEN
+                 IF to_regclass('billing_applied_ops') IS NULL THEN
+                   RAISE;
+                 END IF;
+                 PERFORM op_id, api_key_id, applied_at FROM billing_applied_ops LIMIT 0;
              END $$;",
         )
         .await

@@ -74,7 +74,8 @@ pub(super) struct RawSseStreamTaskArgs {
     pub(super) quota_hdrs: Option<QuotaHeaders>,
     pub(super) pending_read: Option<quota_reads::PendingRead>,
     pub(super) raw_persona_hide: Option<PersonaHideConfig>,
-    pub(super) is_auto_mode_classifier: bool,
+    /// Platform of the serving account when a refusal may be written back, else `None`.
+    pub(super) risk_platform: Option<&'static str>,
     pub(super) pre_dispatch: Arc<dyn gateway_risk::PreDispatchGate>,
     pub(super) risk_principal: RiskPrincipal,
     pub(super) inbound_clone: Arc<ParsedInbound>,
@@ -139,7 +140,7 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
         quota_hdrs,
         pending_read,
         raw_persona_hide,
-        is_auto_mode_classifier,
+        risk_platform,
         pre_dispatch,
         risk_principal,
         inbound_clone,
@@ -423,7 +424,7 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
         apply_persona_hide_to_flat_usage(&mut usage, hide_cfg);
     }
 
-    if saw_refusal && !is_auto_mode_classifier {
+    if let Some(risk_platform) = risk_platform.filter(|_| saw_refusal) {
         let refusal_marker = if raw_stop_details_category
             .as_deref()
             .is_some_and(|c| c.eq_ignore_ascii_case("reasoning_extraction"))
@@ -460,7 +461,8 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
                     stop_reason: Some(refusal_marker),
                     device_trusted: ctx_clone.api_key.trusts_inbound_device_id()
                         && allow_device_ban,
-                    is_auto_mode_classifier,
+                    is_auto_mode_classifier: false,
+                    platform: risk_platform,
                 })
                 .await;
         }
@@ -687,7 +689,8 @@ pub(super) struct DecodedStreamTaskArgs {
     pub(super) history_complete: bool,
     pub(super) base_dirs: Vec<SystemDirective>,
     pub(super) base_tools: Vec<FlatToolDef>,
-    pub(super) is_auto_mode_classifier: bool,
+    /// Platform of the serving account when a refusal may be written back, else `None`.
+    pub(super) risk_platform: Option<&'static str>,
     pub(super) pre_dispatch: Arc<dyn gateway_risk::PreDispatchGate>,
     pub(super) risk_principal: RiskPrincipal,
     pub(super) inbound_clone: Arc<ParsedInbound>,
@@ -1065,7 +1068,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         history_complete,
         base_dirs,
         base_tools,
-        is_auto_mode_classifier,
+        risk_platform,
         pre_dispatch,
         risk_principal,
         inbound_clone,
@@ -1776,7 +1779,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
     }
     drop(stream_gemini_lineage_lease);
 
-    if saw_refusal && !is_auto_mode_classifier {
+    if let Some(risk_platform) = risk_platform.filter(|_| saw_refusal) {
         let refusal_marker = if decoder
             .stop_details_category()
             .as_deref()
@@ -1818,7 +1821,8 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                     stop_reason: Some(refusal_marker),
                     device_trusted: ctx_clone.api_key.trusts_inbound_device_id()
                         && allow_device_ban,
-                    is_auto_mode_classifier,
+                    is_auto_mode_classifier: false,
+                    platform: risk_platform,
                 })
                 .await;
         }

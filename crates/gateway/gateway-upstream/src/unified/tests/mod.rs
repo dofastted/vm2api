@@ -1,6 +1,7 @@
 //! Scenario-organized test suite for `unified`, preserving original `unified::tests::*` discovery names.
 
 mod billing_crag_and_audit;
+mod caller_paths_4806;
 mod failover_and_routing;
 mod gemini_policy_and_tools;
 mod session_identity_and_codex;
@@ -345,6 +346,11 @@ fn invalid_thinking_signature_400_detector_matches_anthropic_error() {
     billing_crag_and_audit::invalid_thinking_signature_400_detector_matches_anthropic_error();
 }
 
+#[tokio::test]
+async fn gemini_client_terms_rejections_stop_the_account_without_a_ban() {
+    gemini_policy_and_tools::gemini_client_terms_rejections_stop_the_account_without_a_ban().await;
+}
+
 #[test]
 fn http_200_sse_gemini_verification_required_sets_auth_dead_and_locks_node() {
     gemini_policy_and_tools::http_200_sse_gemini_verification_required_sets_auth_dead_and_locks_node();
@@ -519,4 +525,20 @@ async fn upstream_400_copy_distinguishes_unblocked_from_timed_out_risk_store() {
 async fn codex_billing_canonicalizes_openai_usage_account_and_fast_alias_priority() {
     billing_crag_and_audit::codex_billing_canonicalizes_openai_usage_account_and_fast_alias_priority()
         .await;
+}
+
+#[test]
+fn bare_cwd_key_in_environment_is_the_caller_working_directory() {
+    caller_paths_4806::bare_cwd_key_in_environment_is_the_caller_working_directory();
+}
+
+#[test]
+fn caller_path_facts_reach_crag_in_every_prompt_mode_and_are_never_synthesized() {
+    caller_paths_4806::caller_path_facts_reach_crag_in_every_prompt_mode_and_are_never_synthesized(
+    );
+}
+
+#[test]
+fn bare_cwd_in_code_fences_or_unclosed_env_is_not_a_working_directory() {
+    caller_paths_4806::bare_cwd_in_code_fences_or_unclosed_env_is_not_a_working_directory();
 }

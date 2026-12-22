@@ -47,7 +47,8 @@ const GPT_PLAN_BUCKETS: [(&str, &str, &[&str]); 9] = [
 ];
 
 /// `SCOPE_PLAN_RANK`.
-const SCOPE_PLAN_RANK: [&str; 11] = [
+const SCOPE_PLAN_RANK: [&str; 12] = [
+    "all",
     "max",
     "pro",
     "plus",
@@ -115,7 +116,7 @@ pub fn scope_list(raw: Option<&Value>) -> Vec<JsString> {
     out
 }
 
-static SCOPE_PAIR: Re = Re::new("^(claude|gpt):[a-z0-9_-]{1,64}$", "");
+static SCOPE_PAIR: Re = Re::new("^(claude|gpt|google):[a-z0-9_-]{1,64}$", "");
 
 /// `isScopePair(value)`.
 pub fn is_scope_pair(value: &[u16]) -> bool {
@@ -175,12 +176,69 @@ pub fn pairs_from_legacy_plans(plan_types: &[JsString]) -> Vec<JsString> {
     scope_pairs(Some(&Value::Array(out)))
 }
 
-/// `scopePlatformOf(account)`: `"claude"` or `"gpt"`.
+/// `GOOGLE_PLAN_LABELS`.
+const GOOGLE_PLAN_LABELS: [(&str, &str); 5] = [
+    ("ultra", "Ultra"),
+    ("pro", "Pro"),
+    ("starter", "Starter"),
+    ("free", "Free"),
+    ("api_key", "API Key"),
+];
+
+/// `googlePlanBucket(rawPlan, planId, authMethod)`.
+fn google_plan_bucket(
+    raw: Option<&Value>,
+    plan_id: Option<&Value>,
+    auth_method: Option<&Value>,
+) -> JsString {
+    let method = scope_text(auth_method);
+    let raw = scope_text(raw);
+    let pid = scope_text(plan_id);
+    let has = |needle: &str| vm2_jscompat::string::contains(&raw, &w(needle));
+    let id_is = |ids: &[&str]| ids.iter().any(|id| eq_str(&pid, id) || eq_str(&raw, id));
+    if eq_str(&method, "api_key") || has("api_key") || has("api key") {
+        return w("api_key");
+    }
+    if has("ultra") || id_is(&["g1-ultra-tier", "g1-ultra-lite-tier"]) {
+        return w("ultra");
+    }
+    if has("pro") || id_is(&["g1-pro-tier"]) {
+        return w("pro");
+    }
+    if has("starter") || id_is(&["standard-tier"]) {
+        return w("starter");
+    }
+    if has("free") || id_is(&["free-tier", "legacy-tier"]) {
+        return w("free");
+    }
+    let fallback = if raw.is_empty() { pid } else { raw };
+    let cleaned = NOT_PLAN_CHAR.replace(&fallback, &[]);
+    let cleaned = slice_head(&cleaned, 64).to_vec();
+    if cleaned.is_empty() {
+        w(PLAN_TYPE_NONE)
+    } else {
+        cleaned
+    }
+}
+
+/// Platform of an account: `"claude"`, `"google"`, `"gpt"`, or `"api"` for a third-party endpoint
+/// that speaks for none of the three. `api` has no scope pair, so only a named account selects it.
 pub fn scope_platform_of(account: Option<&Value>) -> &'static str {
     let platform = scope_text(get(account, "platform"));
     let family = scope_text(get(account, "family"));
     let tier = scope_text(get(account, "account_tier"));
-    if is_true(get(account, "codex_kernel"))
+    let is_google = |v: &[u16]| {
+        ["google", "gemini", "antigravity"]
+            .iter()
+            .any(|p| eq_str(v, p))
+    };
+    if is_true(get(account, "gemini"))
+        || eq_str(&tier, "gemini")
+        || is_google(&platform)
+        || is_google(&family)
+    {
+        "google"
+    } else if is_true(get(account, "codex_kernel"))
         || eq_str(&tier, "codex")
         || ["openai", "gpt", "codex"]
             .iter()
@@ -188,6 +246,8 @@ pub fn scope_platform_of(account: Option<&Value>) -> &'static str {
         || eq_str(&family, "codex")
     {
         "gpt"
+    } else if ["api", "api_custom"].iter().any(|p| eq_str(&platform, p)) {
+        "api"
     } else {
         "claude"
     }
@@ -361,8 +421,21 @@ fn infer_claude_tier(vm: Option<&Value>, has_token: bool, quota: Option<&Value>)
 
 /// `scopePlanOf(account)`.
 pub fn scope_plan_of(account: Option<&Value>) -> JsString {
-    if scope_platform_of(account) == "gpt" {
-        return gpt_plan_bucket(get(account, "plan_type"));
+    match scope_platform_of(account) {
+        "google" => {
+            let nested = get(account, "account");
+            return google_plan_bucket(
+                nullish(
+                    nullish(get(account, "plan_type"), get(account, "plan")),
+                    get(nested, "plan"),
+                ),
+                nullish(get(account, "plan_id"), get(nested, "plan_id")),
+                get(account, "auth_method"),
+            );
+        }
+        "gpt" => return gpt_plan_bucket(get(account, "plan_type")),
+        "api" => return w(PLAN_TYPE_NONE),
+        _ => {}
     }
     if let Some(plan) = claude_subscription_plan(account) {
         return w(plan);
@@ -407,9 +480,14 @@ pub fn scope_key_label(key: Option<&Value>) -> JsString {
     };
     let platform_label = if eq_str(platform, "gpt") {
         "GPT"
+    } else if eq_str(platform, "google") {
+        "Google"
     } else {
         "Claude"
     };
+    if eq_str(plan, "all") {
+        return w(&format!("{platform_label} · 全部"));
+    }
     if plan.is_empty() || eq_str(plan, PLAN_TYPE_NONE) {
         return w(&format!("{platform_label} · 未标注"));
     }
@@ -422,6 +500,14 @@ pub fn scope_key_label(key: Option<&Value>) -> JsString {
         }
         let mut out = w("Claude · ");
         out.extend_from_slice(plan);
+        return out;
+    }
+    if eq_str(platform, "google") {
+        let mut out = w("Google · ");
+        match GOOGLE_PLAN_LABELS.iter().find(|(id, _)| eq_str(plan, id)) {
+            Some((_, label)) => out.extend(w(label)),
+            None => out.extend_from_slice(plan),
+        }
         return out;
     }
     let mut out = w("GPT · ");
@@ -462,8 +548,14 @@ fn split2(key: &[u16]) -> (&[u16], Option<&[u16]>) {
 fn compare_scope_keys(left: &[u16], right: &[u16]) -> Ordering {
     let (lp, lplan) = split2(left);
     let (rp, rplan) = split2(right);
-    let gpt = |p: &[u16]| i32::from(eq_str(p, "gpt"));
-    let platform = gpt(lp) - gpt(rp);
+    let platform_rank = |p: &[u16]| {
+        if eq_str(p, "gpt") {
+            2
+        } else {
+            i32::from(eq_str(p, "google"))
+        }
+    };
+    let platform = platform_rank(lp) - platform_rank(rp);
     if platform != 0 {
         return platform.cmp(&0);
     }
@@ -628,10 +720,11 @@ pub fn scope_account_from_vm(vm: Option<&Value>, quota: Option<&Value>) -> Optio
     };
     let email = or_null(or(
         or(get(vm, "email"), get(get(vm, "codex"), "email")),
-        get(claude, "email"),
+        or(get(claude, "email"), get(get(vm, "gemini"), "email")),
     ));
     let mut out = Object::new();
     out.set("id", or_null(get(vm, "id")));
+    out.set("account_id", or_null(get(vm, "account_id")));
     out.set("email", email);
     out.set("name", or_null(get(vm, "name")));
     out.set("platform", Value::str(platform));
@@ -639,6 +732,12 @@ pub fn scope_account_from_vm(vm: Option<&Value>, quota: Option<&Value>) -> Optio
         "plan_type",
         if platform == "gpt" {
             or_null(or(get(vm, "plan_type"), get(get(vm, "codex"), "plan_type")))
+        } else if platform == "google" {
+            Value::String(google_plan_bucket(
+                nullish(get(vm, "plan_type"), get(vm, "plan")),
+                get(vm, "plan_id"),
+                get(vm, "auth_method"),
+            ))
         } else {
             Value::Null
         },
@@ -663,17 +762,87 @@ pub fn scope_account_from_vm(vm: Option<&Value>, quota: Option<&Value>) -> Optio
     Some(Value::Object(out))
 }
 
-/// `buildScopeInventory(vms, selectedKeys)`.
-pub fn build_scope_inventory(vms: &[Value], selected_keys: &[Value]) -> Value {
+/// `scopeAccountFromGeminiEnv(env)`: a Gemini environment as the same account view.
+pub fn scope_account_from_gemini_env(env: &Value) -> Option<Value> {
+    let env = Some(env);
+    if !truthy(get(env, "id")) {
+        return None;
+    }
+    let account = get(env, "account");
+    let email = or(
+        or(get(env, "email"), get(account, "email")),
+        or(
+            get(account, "principal_email"),
+            get(
+                get(get(env, "computer_profile"), "account"),
+                "principal_email",
+            ),
+        ),
+    );
+    let plan_id = nullish(get(env, "plan_id"), get(account, "plan_id"));
+    let plan = nullish(
+        nullish(get(env, "plan"), get(env, "plan_type")),
+        get(account, "plan"),
+    );
+    let mut out = Object::new();
+    out.set(
+        "id",
+        Value::String(to_js_string(get(env, "id").unwrap_or(&Value::Null))),
+    );
+    out.set("account_id", or_null(get(env, "account_id")));
+    out.set("email", or_null(email));
+    out.set(
+        "name",
+        or_null(or(get(env, "display_name"), get(env, "name"))),
+    );
+    out.set("platform", Value::str("google"));
+    out.set(
+        "plan_type",
+        Value::String(google_plan_bucket(plan, plan_id, get(env, "auth_method"))),
+    );
+    out.set("account_tier", Value::Null);
+    out.set(
+        "schedulable",
+        Value::Bool(
+            !matches!(get(env, "schedulable"), Some(Value::Bool(false)))
+                && !matches!(get(env, "enabled"), Some(Value::Bool(false))),
+        ),
+    );
+    Some(Value::Object(out))
+}
+
+/// `buildScopeInventory(vms, selectedKeys, geminiEnvs)`.
+pub fn build_scope_inventory(
+    vms: &[Value],
+    selected_keys: &[Value],
+    gemini_envs: &[Value],
+) -> Value {
     let mut counts: Vec<(JsString, usize)> = Vec::new();
     let mut accounts: Vec<Value> = Vec::new();
-    for vm in vms {
-        let Some(account) = scope_account_from_vm(Some(vm), None) else {
-            continue;
-        };
+    let mut seen: Vec<JsString> = Vec::new();
+    let mut google_count = 0;
+    let vm_accounts = vms.iter().filter_map(|vm| {
+        let account = scope_account_from_vm(Some(vm), None)?;
+        let schedulable = !matches!(vm.get("schedulable"), Some(Value::Bool(false)));
+        Some((account, schedulable))
+    });
+    let gemini_accounts = gemini_envs.iter().filter_map(|env| {
+        let account = scope_account_from_gemini_env(env)?;
+        let schedulable = is_true(account.get("schedulable"));
+        Some((account, schedulable))
+    });
+    for (account, schedulable) in vm_accounts.chain(gemini_accounts) {
         let a = Some(&account);
         if !truthy(get(a, "id")) {
             continue;
+        }
+        let id = to_js_string(get(a, "id").unwrap_or(&Value::Null));
+        if seen.contains(&id) {
+            continue;
+        }
+        seen.push(id.clone());
+        if scope_platform_of(a) == "google" {
+            google_count += 1;
         }
         let key = scope_key_of(a);
         match counts.iter_mut().find(|(k, _)| *k == key) {
@@ -681,19 +850,27 @@ pub fn build_scope_inventory(vms: &[Value], selected_keys: &[Value]) -> Value {
             None => counts.push((key.clone(), 1)),
         }
         let mut row = Object::new();
-        row.set(
-            "id",
-            Value::String(to_js_string(get(a, "id").unwrap_or(&Value::Null))),
-        );
-        for k in ["email", "name", "platform", "plan_type", "account_tier"] {
+        row.set("id", Value::String(id));
+        for k in [
+            "account_id",
+            "email",
+            "name",
+            "platform",
+            "plan_type",
+            "account_tier",
+        ] {
             row.set(k, get(a, k).cloned().unwrap_or(Value::Null));
         }
         row.set("scope_key", Value::String(key));
-        row.set(
-            "schedulable",
-            Value::Bool(!matches!(vm.get("schedulable"), Some(Value::Bool(false)))),
-        );
+        row.set("schedulable", Value::Bool(schedulable));
         accounts.push(Value::Object(row));
+    }
+    if google_count > 0
+        || selected_keys
+            .iter()
+            .any(|k| eq_str(&scope_text(Some(k)), "google:all"))
+    {
+        counts.push((w("google:all"), google_count));
     }
     let mut ids: Vec<JsString> = counts.iter().map(|(k, _)| k.clone()).collect();
     for key in selected_keys {
@@ -727,45 +904,174 @@ pub fn jev_scope_configured(jev: Option<&JevConfig>) -> bool {
     jev.is_some_and(|j| !j.account_platform_plans.is_empty() || !j.account_ids.is_empty())
 }
 
-/// `jevScopeWaits(jev, platform)`.
+/// Whether any account of `platform` (`claude`, `gpt`, `google`, `api`) can be in scope.
 pub fn jev_scope_waits(jev: Option<&JevConfig>, platform: &str) -> bool {
-    let Some(j) = jev.filter(|j| jev_scope_configured(Some(j))) else {
-        return false;
+    let Some(j) = jev else {
+        return matches!(platform, "claude" | "google");
     };
+    if !jev_scope_configured(jev) {
+        return match platform {
+            "claude" => true,
+            "gpt" => j.openai_platform_enabled,
+            "google" => j.google_platform_enabled,
+            _ => false,
+        };
+    }
     if !j.account_ids.is_empty() {
         return true;
     }
-    let prefix = if platform == "gpt" || platform == "openai" {
-        w("gpt:")
-    } else {
-        w("claude:")
-    };
+    let prefix = w(&format!("{platform}:"));
     j.account_platform_plans
         .iter()
         .any(|k| vm2_jscompat::string::starts_with(k, &prefix))
 }
 
-/// `jevAccountInScope(jev, account)`.
+/// The one account-scope decision: the gate, the upstream write-back and the panel all use it.
+/// AFO defaults to Anthropic and Google accounts;
+/// a configured scope is a strict union of `platform:plan`, `platform:all` and named accounts.
+/// No account context matches nothing.
 pub fn jev_account_in_scope(jev: Option<&JevConfig>, account: Option<&Value>) -> bool {
-    if !jev_scope_configured(jev) {
-        return true;
-    }
-    let Some(j) = jev else { return true };
     let Some(account) = account.filter(|a| a.truthy()) else {
         return false;
     };
     let a = Some(account);
-    let id = scope_text(get(a, "id"));
-    let email = scope_text(get(a, "email"));
-    let name = scope_text(get(a, "name"));
-    for want in &j.account_ids {
-        if !want.is_empty() && (*want == id || *want == email || *want == name) {
-            return true;
+    let platform = scope_platform_of(a);
+    let Some(j) = jev.filter(|_| jev_scope_configured(jev)) else {
+        return jev_scope_waits(jev, platform);
+    };
+    let named = ["id", "account_id", "email", "name"].map(|k| scope_text(get(a, k)));
+    if j.account_ids
+        .iter()
+        .any(|want| !want.is_empty() && named.contains(want))
+    {
+        return true;
+    }
+    let all = w(&format!("{platform}:all"));
+    j.account_platform_plans.contains(&all) || j.account_platform_plans.contains(&scope_key_of(a))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::jev::builtins::JevBuiltins;
+    use crate::jev::config::normalize_jev_config;
+
+    fn js(v: serde_json::Value) -> Value {
+        vm2_jscompat::json::parse(&v.to_string()).unwrap()
+    }
+
+    fn cfg(raw: serde_json::Value) -> JevConfig {
+        let b = JevBuiltins::fallback_graceful();
+        JevConfig::from_normalized(&normalize_jev_config(&b, Some(&js(raw))))
+    }
+
+    fn hits(c: &JevConfig, account: serde_json::Value) -> bool {
+        jev_account_in_scope(Some(c), Some(&js(account)))
+    }
+
+    #[test]
+    fn empty_scope_defaults_to_anthropic_and_google_and_respects_switches() {
+        let claude = json!({"id": "vm-1", "platform": "anthropic"});
+        let gpt = json!({"id": "vm-2", "platform": "openai", "plan_type": "plus"});
+        let google = json!({"id": "gem-1", "platform": "google"});
+        let api = json!({"id": "ep-1", "platform": "api"});
+        let c = cfg(json!({"enabled": true}));
+        assert!(hits(&c, claude.clone()));
+        assert!(hits(&c, google.clone()));
+        assert!(jev_account_in_scope(None, Some(&js(google.clone()))));
+        for other in [&gpt, &api] {
+            assert!(!hits(&c, other.clone()), "{other}");
         }
+        assert!(!jev_account_in_scope(Some(&c), None));
+
+        let c = cfg(json!({"google_platform_enabled": false}));
+        assert!(!hits(&c, google.clone()) && hits(&c, claude.clone()));
+        assert!(!hits(&c, gpt.clone()) && !hits(&c, api.clone()));
+        let c = cfg(json!({"openai_platform_enabled": true}));
+        assert!(hits(&c, gpt) && hits(&c, google) && !hits(&c, api));
     }
-    if j.account_platform_plans.is_empty() {
-        return false;
+
+    #[test]
+    fn configured_scope_is_a_strict_union_of_plans_and_named_accounts() {
+        let max = json!({"id": "vm-1", "platform": "claude", "subscription_type": "max"});
+        let pro = json!({"id": "vm-2", "platform": "claude", "subscription_type": "pro"});
+        let gpt = json!({"id": "vm-3", "platform": "gpt", "plan_type": "team"});
+        let google = json!({"id": "gem-1", "platform": "google", "plan_type": "ultra"});
+
+        // The platform switches do not widen a configured scope.
+        let c = cfg(json!({
+            "account_platform_plans": ["claude:max"],
+            "openai_platform_enabled": true,
+            "google_platform_enabled": true,
+        }));
+        assert!(hits(&c, max.clone()));
+        for other in [&pro, &gpt, &google] {
+            assert!(!hits(&c, other.clone()), "{other}");
+        }
+
+        // `google:all` survives normalization.
+        let c = cfg(json!({"account_platform_plans": ["Google:All"]}));
+        assert_eq!(c.account_platform_plans, vec![w("google:all")]);
+        assert!(hits(&c, google.clone()) && !hits(&c, max.clone()) && !hits(&c, gpt.clone()));
+        let c = cfg(json!({"account_platform_plans": ["google:ultra"]}));
+        assert!(hits(&c, google.clone()));
+        assert!(!hits(
+            &c,
+            json!({"id": "gem-2", "platform": "google", "plan_type": "free"})
+        ));
+
+        let account = json!({
+            "id": "VM-9", "account_id": "Acct-9", "email": "Nine@Example.com",
+            "name": "Slot Nine", "platform": "gpt", "plan_type": "plus",
+        });
+        for want in ["vm-9", "ACCT-9", "nine@example.com", "slot nine"] {
+            let c = cfg(json!({"account_ids": [want]}));
+            assert!(hits(&c, account.clone()), "{want}");
+            assert!(
+                !hits(&c, max.clone()) && !hits(&c, google.clone()),
+                "{want}"
+            );
+        }
+        let c = cfg(json!({"account_ids": ["vm-9"], "account_platform_plans": ["claude:all"]}));
+        assert!(hits(&c, account) && hits(&c, max) && hits(&c, pro) && !hits(&c, gpt));
     }
-    let key = scope_key_of(a);
-    j.account_platform_plans.contains(&key)
+
+    #[test]
+    fn inventory_counts_gemini_environments() {
+        let vms = [js(
+            json!({"id": "vm-1", "platform": "openai", "plan_type": "plus"}),
+        )];
+        let envs = [
+            js(json!({"id": "gem-1", "account": {"email": "g@example.com", "plan": "ultra"}})),
+            js(json!({"id": "gem-2", "auth_method": "api_key", "enabled": false})),
+        ];
+        let inv = build_scope_inventory(&vms, &[Value::str("google:free")], &envs);
+        let options: Vec<(String, f64)> = inv
+            .get_array("account_platform_plan_options")
+            .unwrap()
+            .iter()
+            .map(|o| {
+                let id = String::from_utf16_lossy(&to_js_string(o.get("id").unwrap()));
+                (id, number(o.get("count")))
+            })
+            .collect();
+        assert_eq!(
+            options,
+            [
+                ("google:all", 2.0),
+                ("google:free", 0.0),
+                ("google:api_key", 1.0),
+                ("google:ultra", 1.0),
+                ("gpt:plus", 1.0),
+            ]
+            .map(|(id, n)| (id.to_owned(), n))
+        );
+        assert_eq!(number(inv.get("accounts_total")), 3.0);
+        assert_eq!(
+            scope_key_label(Some(&Value::str("google:all"))),
+            w("Google · 全部")
+        );
+    }
 }

@@ -1,18 +1,24 @@
+import { useState } from 'react'
+import { useMutation, useQueryClient } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
+import { toast } from 'sonner'
+import { api } from '@/lib/api'
 import { fmtUsd } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { formatWindowSpend } from '@/lib/vm-usage'
 import { Button } from '@/components/ui/button'
+import { ConfirmDialog } from '@/components/confirm-dialog'
+import { dashboardQueryOptions } from '@/features/overview/queries'
 import { Meter, ResetAt } from '@/features/vm/detail-section-primitives'
 import {
   describeCodexCredits,
+  formatOpenaiQuotaRefreshToast,
   type CodexCreditsStatusKey,
+  type OpenaiQuotaPayload,
 } from '@/features/vm/openai-credits'
+import { vmQueryOptions, vmsListQueryOptions } from '@/features/vm/queries'
 import { useVmPerms } from '@/features/vm/vm-perms'
-import { codexWindowMeterLabel, vmWindows } from '@/features/vm/vm-windows'
-import { useOpenaiQuotaActions } from './openai-quota-actions'
-import { VmConfirmDialog } from './vm-confirm-dialog'
-import { VmDialogPending } from './vm-dialog-actions'
+import { vmWindows } from '@/features/vm/vm-rack-model'
 
 function creditStatusTone(statusKey: CodexCreditsStatusKey): string {
   switch (statusKey) {
@@ -30,29 +36,65 @@ function creditStatusTone(statusKey: CodexCreditsStatusKey): string {
 export function OpenaiQuotaPanel({
   vm,
   now,
-  cost5 = Number.NaN,
-  cost7 = Number.NaN,
+  cost5 = 0,
+  cost7 = 0,
 }: {
   vm: Vm
   now: number
   cost5?: number
   cost7?: number
 }) {
-  const {
-    confirm,
-    setConfirm,
-    busy,
-    resetCredits,
-    available,
-    expiry,
-    queryQuota,
-    resetQuota,
-  } = useOpenaiQuotaActions(vm)
+  const qc = useQueryClient()
+  const [confirm, setConfirm] = useState(false)
   const canUse = useVmPerms().credential
+  const resetCredits = vm.reset_credits
+  const available = Math.max(0, Number(resetCredits?.available_count) || 0)
+  const expiry = resetCredits?.credits?.[0]?.expires_at
   const creditView = describeCodexCredits(vm, now)
+
+  const refreshAll = async () => {
+    await Promise.all([
+      qc.invalidateQueries({ queryKey: vmQueryOptions(vm.id).queryKey }),
+      qc.invalidateQueries({ queryKey: vmsListQueryOptions().queryKey }),
+      qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey }),
+    ])
+  }
+
+  const queryQuota = useMutation({
+    mutationFn: () =>
+      api<OpenaiQuotaPayload>(
+        `/api/panel/vms/${encodeURIComponent(vm.id)}/openai-quota/refresh`,
+        { method: 'POST' }
+      ),
+    onSuccess: async (data) => {
+      await refreshAll()
+      toast.success(formatOpenaiQuotaRefreshToast(data))
+    },
+    onError: (error: Error) => toast.error(error.message),
+  })
+
+  const resetQuota = useMutation({
+    meta: { vmWrite: true },
+    mutationFn: () =>
+      api<OpenaiQuotaPayload>(
+        `/api/panel/vms/${encodeURIComponent(vm.id)}/openai-quota/reset`,
+        { method: 'POST', signal: AbortSignal.timeout(90_000) }
+      ),
+    onSuccess: async (data) => {
+      setConfirm(false)
+      await refreshAll()
+      if (data?.warning === 'reset_credit_cache_refresh_failed') {
+        toast.warning('重置券已消费，但回读额度失败，请再点刷新')
+        return
+      }
+      toast.success('已使用一张重置券')
+    },
+    onError: (error: Error) => toast.error(error.message),
+  })
+
+  const busy = queryQuota.isPending || resetQuota.isPending
   return (
     <div className='grid gap-3'>
-      <VmDialogPending pending={busy} />
       <p className='m-0 text-xs text-muted-foreground'>Codex 额度</p>
       {vmWindows(vm, now).map((w) => {
         const hint =
@@ -110,9 +152,7 @@ export function OpenaiQuotaPanel({
         <div className='flex flex-wrap items-baseline justify-between gap-2 border-t pt-1.5 text-[11px]'>
           <span className='text-muted-foreground'>重置券</span>
           <span className='font-mono tabular-nums'>
-            {resetCredits?.available_count != null
-              ? `${available} 张`
-              : '未查询'}
+            {resetCredits ? `${available} 张` : '未查询'}
           </span>
         </div>
         {expiry ? (
@@ -134,34 +174,47 @@ export function OpenaiQuotaPanel({
           </Button>
           <Button
             size='sm'
-            variant='destructive-outline'
+            variant='destructive'
             disabled={busy || available < 1}
-            onClick={() => {
-              resetQuota.reset()
-              setConfirm(true)
-            }}
+            onClick={() => setConfirm(true)}
           >
             {resetQuota.isPending ? '使用中…' : '使用重置券'}
           </Button>
         </div>
       ) : null}
-      <VmConfirmDialog
-        vm={vm}
-        open={confirm && canUse}
-        error={resetQuota.error}
+      <ConfirmDialog
+        open={confirm}
         onOpenChange={setConfirm}
         title='使用一张重置券'
         desc={`将消费 1 / ${available} 张上游重置券，不可退回。`}
         confirmText='确认使用'
         destructive
         isLoading={resetQuota.isPending}
-        disabled={!available || !canUse}
-        handleConfirm={() => {
-          if (confirm && available && canUse) resetQuota.mutate()
-        }}
+        handleConfirm={() => resetQuota.mutate()}
       />
     </div>
   )
+}
+
+function codexWindowMeterLabel(
+  id: string,
+  windowMinutes?: number | null
+): string {
+  const m = id.match(/^(\d+)([mhd])$/)
+  if (m) {
+    const unit = m[2] === 'd' ? '天' : m[2] === 'h' ? '小时' : '分钟'
+    return `${m[1]} ${unit}已用`
+  }
+  if (windowMinutes != null && windowMinutes > 0) {
+    if (windowMinutes > 1440 && windowMinutes % 1440 === 0) {
+      return `${windowMinutes / 1440} 天已用`
+    }
+    if (windowMinutes % 60 === 0) {
+      return `${windowMinutes / 60} 小时已用`
+    }
+    return `${windowMinutes} 分钟已用`
+  }
+  return `${id} 已用`
 }
 
 function quotaHint(
@@ -172,7 +225,6 @@ function quotaHint(
   const bits: string[] = []
   const text = String(status || '').trim()
   if (text) bits.push(text)
-  if (!Number.isFinite(cost)) return [...bits, '费用未提供'].join(' · ')
   const spend = formatWindowSpend(cost, est)
   if (spend.costText) bits.push(spend.costText)
   if (spend.remainText) bits.push(spend.remainText)

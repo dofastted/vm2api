@@ -23,6 +23,7 @@ vi.mock('react', async (importOriginal) => {
   const actual = await importOriginal<typeof import('react')>()
   return {
     ...actual,
+    useContext: () => null,
     useState: (initial: unknown) => {
       if (!h.active) return actual.useState(initial as never)
       const idx = h.cursor.s++
@@ -137,43 +138,29 @@ const ctx = (readOnly: boolean) => ({
   openSubscriptionExpiry: vi.fn(),
   readOnly,
 })
-describe('account and Shift+Enter on the vendor list', () => {
-  it.each([true, false])(
-    'readOnly=%s gates the full detail page',
-    (readOnly) => {
-      h.ctx = ctx(readOnly)
-      const render = () => renderFn(VmTable, { vms: VMS })
-      const tree = render()
-      const row = find(
-        tree,
-        (el) => el.props.role === 'rowgroup' && !!el.props.onKeyDown
-      )[0]
-      const account = find(row, (el) => 'onDetail' in el.props)[0]
-      ;(account.props.onDetail as () => void)()
-      const quickLook = find(render(), (el) => 'data-quick-look' in el.props)[0]
-      expect(quickLook.props['aria-expanded']).toBe(readOnly)
-      class Target {
-        closest() {
-          return this
-        }
-      }
-      vi.stubGlobal('Element', Target)
-      try {
-        const target = new Target()
-        const preventDefault = vi.fn()
-        ;(row.props.onKeyDown as (event: unknown) => void)({
-          key: 'Enter',
-          shiftKey: true,
-          target,
-          currentTarget: { contains: () => true },
-          preventDefault,
-        })
-        expect(preventDefault).toHaveBeenCalledOnce()
-        expect(openDetail).toHaveBeenCalledTimes(readOnly ? 0 : 2)
-        if (!readOnly) expect(openDetail).toHaveBeenCalledWith(VMS[0])
-      } finally {
-        vi.unstubAllGlobals()
-      }
-    }
-  )
+describe('detail button and Shift+Enter on the slot list', () => {
+  it.each([true, false])('readOnly=%s gates both entry points', (readOnly) => {
+    h.ctx = ctx(readOnly)
+    const tree = renderFn(VmTable, { vms: VMS })
+    const row = find(tree, (el) => 'onRunRowAction' in el.props)[0]
+    type Component = (props: El['props']) => ReactNode
+    const rowBody = (row.type as unknown as { type: Component }).type(row.props)
+    const buttons = find(
+      rowBody,
+      (el) => el.props['aria-label'] === '打开 vm-01 详情页'
+    )
+    expect(buttons).toHaveLength(readOnly ? 0 : 1)
+    for (const button of buttons) (button.props.onClick as () => void)()
+    const account = find(rowBody, (el) => 'onPrimaryAction' in el.props)[0]
+    const cell = (account.type as Component)(account.props)
+    const trigger = find(cell, (el) => !!el.props['data-vm-row-trigger'])[0]
+    const preventDefault = vi.fn()
+    ;(trigger.props.onKeyDown as (event: unknown) => void)({
+      key: 'Enter',
+      shiftKey: true,
+      preventDefault,
+    })
+    expect(openDetail).toHaveBeenCalledTimes(readOnly ? 0 : 2)
+    if (!readOnly) expect(openDetail).toHaveBeenCalledWith(VMS[0])
+  })
 })

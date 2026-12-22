@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { Suspense, lazy, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type {
   CustomSpec,
@@ -34,6 +34,9 @@ import {
 } from './custom-spec-model'
 import { customSpecsQueryOptions, invalidateSpecData } from './queries'
 import { PencilIcon, PlusIcon, Trash2Icon } from './spec-icons'
+
+/** 导入 macOS 特征值只在编辑 macOS 规格时用到：按需加载，不进规格页首屏。 */
+const LazyMacSpecImport = lazy(() => import('./mac-spec-import'))
 
 export { strippedSummary } from './custom-spec-model'
 
@@ -128,11 +131,24 @@ function SpecEditor({
   const formRef = useRef<HTMLFormElement>(null)
   const [d, setD] = useState<SpecDraft>(initial)
   const [touched, setTouched] = useState(false)
+  /** 每次编辑 +1；导入只在开始后没有任何编辑时回写（迟到的文件读取不覆盖新草稿）。 */
+  const editSeq = useRef(0)
   const errors = specDraftErrors(d)
   const firstError = Object.values(errors)[0]
   const set = (patch: Partial<SpecDraft>) => {
+    editSeq.current++
     setTouched(true)
     setD((prev) => ({ ...prev, ...patch }))
+  }
+  const beginImport = () => {
+    const seq = ++editSeq.current
+    return (next: SpecDraft) => {
+      if (seq !== editSeq.current) return false
+      editSeq.current++
+      setTouched(true)
+      setD(next)
+      return true
+    }
   }
   const setHw = (key: string, value: string) =>
     set({ hardware: { ...d.hardware, [key]: value } })
@@ -213,6 +229,18 @@ function SpecEditor({
             />
           </div>
         </div>
+
+        {d.os === 'macos' ? (
+          <Suspense
+            fallback={
+              <p className='text-xs text-muted-foreground'>
+                正在加载 macOS 特征值导入…
+              </p>
+            }
+          >
+            <LazyMacSpecImport currentName={d.name} beginApply={beginImport} />
+          </Suspense>
+        ) : null}
 
         <fieldset className='space-y-2'>
           <legend className='text-xs font-medium text-muted-foreground'>

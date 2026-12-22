@@ -56,8 +56,8 @@ pub(crate) use node_proxy::{is_agent_sessions_request, proxy_http_streaming};
 use node_proxy::{is_websocket_upgrade, proxy_websocket_upgrade};
 pub use unified_http::resolve_request_id;
 pub(crate) use unified_http::{
-    body_read_error_response, handle_unified_http, localized_error_response, mark_node_proxied,
-    rendered_to_axum_response, stamp_dataplane_response,
+    IngressIdentity, body_read_error_response, handle_unified_http, localized_error_response,
+    mark_node_proxied, rendered_to_axum_response, stamp_dataplane_response,
 };
 use ws_session::handle_responses_websocket;
 
@@ -253,6 +253,12 @@ pub fn build_gateway_router(state: GatewayHttpState) -> Router {
 #[derive(Clone, Copy)]
 struct IngressStart(std::time::Instant, tokio::time::Instant);
 
+#[derive(Clone, Copy, Default)]
+struct CredentialTiming {
+    checked_us: u64,
+    lookup_us: u64,
+}
+
 async fn handle_gateway_request(
     State(state): State<GatewayHttpState>,
     mut req: Request,
@@ -271,16 +277,30 @@ async fn handle_gateway_request(
         tokio::time::Instant::now(),
     ));
     let operation = KeyOperation::classify(&req);
-    let image_key =
-        match image_key::check_credentials(&state, req.headers(), req.uri(), operation).await {
-            Ok(Some(key)) if key.key_mode == gateway_store::KeyMode::ImageOnly => Some(key),
-            Ok(Some(key)) => {
-                req.extensions_mut().insert(key);
-                None
-            }
-            Ok(None) => None,
-            Err(resp) => return resp,
-        };
+    let clock = tracing::enabled!(target: "gateway_dispatch::http", tracing::Level::DEBUG)
+        .then(std::time::Instant::now);
+    let mut timing = CredentialTiming::default();
+    let image_key = match image_key::check_credentials(
+        &state,
+        req.headers(),
+        req.uri(),
+        operation,
+        clock.map(|_| &mut timing),
+    )
+    .await
+    {
+        Ok(Some(key)) if key.key_mode == gateway_store::KeyMode::ImageOnly => Some(key),
+        Ok(Some(key)) => {
+            req.extensions_mut().insert(key);
+            None
+        }
+        Ok(None) => None,
+        Err(resp) => return resp,
+    };
+    if let Some(start) = clock {
+        timing.checked_us = start.elapsed().as_micros() as u64;
+        req.extensions_mut().insert(timing);
+    }
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
 
@@ -666,13 +686,18 @@ async fn handle_gateway_request(
         .await;
     }
 
-    // 5d3. Codex Kernel ABI 2 native `/v1/files` & `/v1/realtime/calls*` (Rust-only).
+    // 5d3. Codex Kernel ABI 2 native `/v1/files`, `/v1/realtime/calls*` and
+    //      `/v1/openai/backend-api/{files,ps/mcp}` video routes (Rust-only).
     if method == Method::POST {
         if crate::cp_routes::inference_extra::is_codex_files_path(&path) {
             return crate::cp_routes::inference_extra::handle_codex_files_upload(
                 &state, req, inflight,
             )
             .await;
+        }
+        if let Some(route) = crate::cp_routes::codex_video::parse_codex_video_path(&path) {
+            return crate::cp_routes::codex_video::handle_codex_video(&state, route, req, inflight)
+                .await;
         }
         if crate::cp_routes::inference_extra::is_codex_realtime_create_path(&path) {
             return crate::cp_routes::inference_extra::handle_codex_realtime_create(

@@ -41,8 +41,7 @@ export type TestChatResult = {
   /** 这三个字段所有分支都有。 */
   ok: boolean
   log: TestChatLogLine[]
-  /** 网络错误没有上游耗时。 */
-  duration_ms?: number
+  duration_ms: number
   /** 以下仅主分支（以及部分早退分支）才有。 */
   vm_id?: string
   vm_name?: string | null

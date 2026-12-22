@@ -96,7 +96,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
-pub const CC_NATIVE_VERSION: &str = "2.1.348";
+pub const CC_NATIVE_VERSION: &str = "2.1.354";
 pub const CC_MESSAGES_ENDPOINT_PATH: &str = "/v1/messages?beta=true";
 pub const CC_COUNT_TOKENS_ENDPOINT_PATH: &str = "/v1/messages/count_tokens?beta=true";
 
@@ -1267,7 +1267,8 @@ impl CcNativeBuilder {
             .speed
             .as_deref()
             .map(|s| Value::String(s.to_owned()))
-            .or_else(|| extra.get("speed").filter(|v| !v.is_null()).cloned());
+            .or_else(|| extra.get("speed").filter(|v| !v.is_null()).cloned())
+            .filter(|_| !gateway_proto::is_claude_56_model_id(&model_lower));
         let service_tier = extra
             .get("service_tier")
             .filter(|v| !v.is_null())

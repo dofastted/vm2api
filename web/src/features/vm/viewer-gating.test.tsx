@@ -1,14 +1,16 @@
 import type { ReactElement, ReactNode } from 'react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
-import { renderToStaticMarkup } from 'react-dom/server'
+import { renderToReadableStream, renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { api } from '@/lib/api'
 import { geminiSlot } from './gemini-slot'
 import { VmQuotaActions } from './usage-windows'
 import { VmActionsContext, type VmActions } from './vm-actions-context'
 import { VmActionsProvider } from './vm-actions-provider'
+import { VmHeatmapMatrix } from './vm-heatmap-matrix'
 import { VmTable } from './vm-list-table'
+import { VmRack } from './vm-rack'
 import { VmRowDetail } from './vm-row-detail'
 
 // 记录所有 useQuery 的选项与 `['panel','me']` 的订阅次数（真实 react-query 照常执行）。
@@ -128,18 +130,24 @@ function mutatingCalls() {
 
 const LAYOUTS = {
   list: () => <VmTable vms={SLOTS} />,
-  google: () => <VmTable kind='gemini' vms={SLOTS} />,
+  google: () => <VmTable colScope='gemini' vms={SLOTS} />,
 } as const
 
 describe('P1-1 viewers never see or fire Gemini quota writes', () => {
   for (const role of VIEWERS) {
-    for (const [name, layout] of Object.entries(LAYOUTS)) {
+    for (const [name, layout] of Object.entries({
+      ...LAYOUTS,
+      matrix: () => <VmHeatmapMatrix vms={SLOTS} />,
+      rack: () => <VmRack vms={SLOTS} filter='all' size='l' />,
+      compact: () => <VmRack vms={SLOTS} filter='all' size='s' />,
+    })) {
       it(`${role} · ${name}: no quota / callout actions, no row menu, no switch`, () => {
         const html = page(role, layout())
         for (const label of [...QUOTA_BUTTONS, ...CALLOUT_BUTTONS]) {
           expect(html, label).not.toContain(`>${label}<`)
         }
         expect(html).not.toContain('更多操作')
+        expect(html).not.toMatch(/打开 [^"]+ 详情页|查看 [^"]+ 详情/)
         expect(html).not.toContain('role="switch"')
         expect(mutatingCalls()).toEqual([])
       })
@@ -171,19 +179,25 @@ describe('P1-1 viewers never see or fire Gemini quota writes', () => {
     })
   }
 
-  it('admin keeps the quota actions, scheduling and full-detail link', () => {
-    expect(page('admin', LAYOUTS.google())).toContain('更多操作')
-    const detail = page(
-      'admin',
-      <VmRowDetail
-        id='d'
-        vm={SLOTS[0]}
-        now={Date.parse('2026-12-20T00:00:00Z')}
-        onOpenDetail={() => {}}
-      />
+  it('admin keeps the quota actions, scheduling and full-detail link', async () => {
+    const list = page('admin', LAYOUTS.google())
+    expect(list).toContain('更多操作')
+    expect(list).toContain('role="switch"')
+    const stream = await renderToReadableStream(
+      <QueryClientProvider client={client('admin')}>
+        <VmActionsProvider slots={SLOTS}>
+          <VmRowDetail
+            id='d'
+            vm={SLOTS[0]}
+            now={Date.parse('2026-12-20T00:00:00Z')}
+            onOpenDetail={() => {}}
+          />
+        </VmActionsProvider>
+      </QueryClientProvider>
     )
+    await stream.allReady
+    const detail = await new Response(stream).text()
     for (const label of QUOTA_BUTTONS) expect(detail).toContain(label)
-    expect(detail).toContain('role="switch"')
     expect(detail).toContain('打开完整详情')
     expect(detail).toContain('请求健康')
   })
