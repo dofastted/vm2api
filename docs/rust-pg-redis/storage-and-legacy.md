@@ -62,7 +62,7 @@ SELECT to_regclass('codex_slot_revision') AS slot_revision,
 
 ## 剩余 Node 依赖和删除顺序
 
-1. **业务回退**。[入口](../../scripts/docker-entrypoint.sh) 与 [路由](../../contracts/routes.json) 默认由 Rust 应答，未知路由不会自动交给 Node。`KIN_CONTROL_PLANE=node`、`KIN_ROUTE_OWNER_<GROUP>=node`、拓扑归属及缩窄数据面可启用托管 Node。`KIN_LEGACY_NODE=1` 或 `KIN_GATEWAY_ENABLED=0` 仍可启动纯 Node。[npm start](../../package.json) 也仍启动旧服务器。先采集各部署实际配置、子进程数和按组请求数，完成差分及上一镜像回滚演练。
+1. **业务回退**。默认由 Rust 应答，未知路由返回 404。`KIN_CONTROL_PLANE=node`、任一 `KIN_ROUTE_OWNER_<GROUP>=node`（含 `INFERENCE`）或缩窄 Rust 数据面都会启用托管 Node，统一接管 `panel`、`oauth`、`vm_cluster`、`gemini_host`、`billing_shop`、`integration` 和 `other`。例如同时设置 `KIN_CONTROL_PLANE=node` 和 `KIN_ROUTE_OWNER_GEMINI_HOST=rust` 时，Gemini 宿主控制面也由 Node 处理。网关在启动时汇总告警被覆盖的显式设置。推理请求仍按平台分派。要恢复 Rust 控制面，移除所有指向 Node 的路由和控制面设置，清空 `KIN_RUST_DATAPLANE_MODE` 和 `KIN_RUST_DATAPLANE_PLATFORMS` 后重建容器。`KIN_LEGACY_NODE=1` 或 `KIN_GATEWAY_ENABLED=0` 仍可启动纯 Node。[npm start](../../package.json) 也仍启动旧服务器。先采集各部署实际配置、子进程数和按组请求数，完成差分及上一镜像回滚演练。[入口](../../scripts/docker-entrypoint.sh) · [路由](../../contracts/routes.json)
 2. **镜像与工具**。[amd64](../../Dockerfile) 和 [arm64](../../deploy/Dockerfile.arm64-control) 最终层仍含 Node、生产依赖和旧代码。即使没有 Node 服务进程，入口还可能调用 `docker/kin-os/build.mjs`，构建工具 [fetch-payload](../../scripts/fetch-payload.mjs) 会动态加载旧模块。先把这些依赖分别迁到构建阶段、Rust 工具或独立运维包，再验证无 Node 运行镜像。Web 构建工具与槽内 CLI 独立计数。
 3. **SQLite 升级**。[安装替换脚本](../../deploy/replace-db-to-pg.sh) 依赖离线迁移器、PG 模块和旧版兼容路径。保持 `084` / 80 次迁移的最低源库门槛、未知表阻断、账实核对和失败恢复。`--keep-sqlite` 固定旧版本。待独立迁移包在离线环境通过后，才从常规镜像剥离工具。
 4. **删旧写入**。逐域撤掉调用和动态入口，在 [合同](../../contracts/data-ownership.json) 同步收窄写者。用同一夹具验证 Rust 响应、写后读、重启恢复与账本一致后移除对应 Node 代码及无主测试。最终运行镜像应能在缺少 Node 解释器和 `legacy/node` 时启动、升级和处理请求。代码图谱零调用只产生候选，不能代替对路由注册、配置、脚本和打包的核对。

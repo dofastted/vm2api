@@ -440,8 +440,8 @@ GATEWAY_ENABLED=0
 # serves the whole inference dataplane (KIN_RUST_DATAPLANE_MODE / KIN_RUST_DATAPLANE_PLATFORMS
 # unset = all), every control-plane route (KIN_CONTROL_PLANE unset = rust) and owns the scheduler
 # topology; an unknown route gets a 404. Rollback is one restart: KIN_CONTROL_PLANE=node (or
-# KIN_ROUTE_OWNER_<GROUP>=node, or a narrowed dataplane) makes kin-gateway host Node again for those
-# routes, and the legacy pure-Node escape hatch wins over every other setting: KIN_LEGACY_NODE=1 or
+# KIN_ROUTE_OWNER_<GROUP>=node, or a narrowed dataplane) gives the whole control plane and other
+# to hosted Node. The legacy pure-Node escape hatch wins over every other setting: KIN_LEGACY_NODE=1 or
 # an explicit KIN_GATEWAY_ENABLED=0.
 LEGACY_NODE=0
 case "${KIN_LEGACY_NODE:-}" in
