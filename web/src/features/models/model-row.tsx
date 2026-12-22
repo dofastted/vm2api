@@ -27,6 +27,7 @@ import {
 import { Textarea } from '@/components/ui/textarea'
 import { ModelVendorIcon } from '@/components/model-vendor-icon'
 import { EditorRow, Fact, Metric, Panel } from './model-parts'
+import { PresetDiff } from './model-preset'
 import {
   OpenaiCapabilityFacts,
   OpenaiCardMetrics,
@@ -62,6 +63,7 @@ import {
 
 type Props = {
   model: ModelEntry
+  preset?: Omit<ModelEntry, 'id'>
   live: boolean
   pol: ModelPolicy
   pricing?: PolicyPrice | null
@@ -76,6 +78,7 @@ type Props = {
 
 export function ModelRow({
   model,
+  preset,
   live,
   pol,
   pricing,
@@ -98,10 +101,7 @@ export function ModelRow({
   const effective = passContext1mEffective(model, pol)
   const inheritHit = mode === 'inherit' && effective
   const drop = (model.betas?.drop || []).join(', ') || '—'
-  const onEnabled =
-    params.on_enabled === 'convert_to_adaptive'
-      ? 'passthrough'
-      : params.on_enabled || 'passthrough'
+  const onEnabled = params.on_enabled || 'passthrough'
   const fallback =
     params.thinking_fallback_budget != null
       ? params.thinking_fallback_budget
@@ -312,6 +312,9 @@ export function ModelRow({
             </div>
           </div>
         </DialogHeader>
+        {claude && preset ? (
+          <PresetDiff model={model} preset={preset} onModel={onModel} />
+        ) : null}
 
         <div className='grid gap-4 lg:grid-cols-[minmax(0,1fr)_18rem]'>
           <section className='space-y-4'>
@@ -504,6 +507,12 @@ export function ModelRow({
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
+                      {onEnabled === 'convert_to_adaptive' ||
+                      preset?.params?.on_enabled === 'convert_to_adaptive' ? (
+                        <SelectItem value='convert_to_adaptive'>
+                          转为 adaptive
+                        </SelectItem>
+                      ) : null}
                       <SelectItem value='passthrough'>透传</SelectItem>
                       <SelectItem value='strip'>剥离 thinking</SelectItem>
                     </SelectContent>

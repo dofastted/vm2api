@@ -142,6 +142,10 @@ impl PoolLive for NoPoolLive {}
 pub trait ModelCatalog: Send + Sync {
     /// `getModelPolicy()` / `getGeminiModelPolicy()`.
     fn policy(&self, platform: Platform) -> Value;
+    /// Built-in entries for comparison only. Never write defaults while reading the editor.
+    fn claude_presets(&self) -> Value {
+        json!({})
+    }
     /// `saveModelPolicy(next)` / `saveGeminiModelPolicy(next)` (normalise, stamp, persist) → saved.
     fn save_policy(&self, platform: Platform, next: &Value) -> Value;
     /// `resetModelPolicy()` / `resetGeminiModelPolicy()` → the seeded policy.
