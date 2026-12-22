@@ -23,6 +23,8 @@ export type Row = {
   usage: MachineUsage | null | undefined
   /** 从外面访问这台宿主机的地址。 */
   address: string
+  /** 列表没能刷新、显示的是旧数据时的原因。 */
+  outdated: string | null
 }
 
 // 多出来的宽度按比例分给每一列，不堆在某一列上。
@@ -43,10 +45,11 @@ export function KindTag({ kind }: { kind: MachineKind }) {
   )
 }
 
-/** 一项用量：设了上限显示还剩多少，没设上限只显示用了多少。 */
+/** 一项用量：设了上限显示还剩多少，没设或读不到上限只显示用了多少。 */
 export function UsageCell({
   label,
   limit,
+  unread,
   used,
   running,
   color,
@@ -55,6 +58,8 @@ export function UsageCell({
 }: {
   label: string
   limit: number | null
+  /** 上限没读到，和「没设上限」不是一回事。 */
+  unread: boolean
   /** `undefined` 还没读到，`null` 读不到。 */
   used: number | null | undefined
   running: boolean
@@ -64,7 +69,8 @@ export function UsageCell({
   onHost?: number | null
 }) {
   const known = running && used != null
-  let main = limit ? format(limit) : '未设上限'
+  const noLimit = unread ? '上限读不到' : '未设上限'
+  let main = limit ? format(limit) : noLimit
   if (known) {
     main = limit
       ? `剩 ${format(Math.max(0, limit - used), Math.floor)}`
@@ -77,11 +83,7 @@ export function UsageCell({
           ? `占用宿主机 ${format(onHost)}`
           : '读不到'
   }
-  const sub = !running
-    ? '没在运行'
-    : limit
-      ? `上限 ${format(limit)}`
-      : '未设上限'
+  const sub = !running ? '没在运行' : limit ? `上限 ${format(limit)}` : noLimit
   return (
     <div className='min-w-0'>
       <p className='text-xs text-muted-foreground @4xl/list:sr-only'>{label}</p>
@@ -116,6 +118,7 @@ export function MemoryCell({ row }: { row: Row }) {
     <UsageCell
       label='内存'
       limit={m.memory}
+      unread={!m.inspected}
       used={
         usage === undefined
           ? undefined
@@ -230,6 +233,13 @@ function MachineRow({
           >
             上次操作失败，点开看原因
           </p>
+        ) : job?.notice && !busy ? (
+          <p
+            className='truncate text-xs text-[color:var(--status-caution)]'
+            title={job.notice}
+          >
+            有一条提醒，点开看
+          </p>
         ) : m.state === 'running' ? (
           <p className='text-xs text-muted-foreground tabular-nums'>
             已开机 {uptime(m.started_at)}
@@ -240,6 +250,7 @@ function MachineRow({
       <UsageCell
         label='CPU'
         limit={m.cpus}
+        unread={!m.inspected}
         used={usage === undefined ? undefined : (usage?.cpu ?? null)}
         running={m.state === 'running'}
         color='var(--m-cpu)'

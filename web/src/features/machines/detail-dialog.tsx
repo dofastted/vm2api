@@ -54,7 +54,7 @@ function Logs({ host, id }: { host: string; id: string }) {
   )
 }
 
-function Resize({
+export function Resize({
   row,
   busy,
   onResize,
@@ -64,22 +64,30 @@ function Resize({
   onResize: (size: Size) => void
 }) {
   const m = row.machine
-  const [draft, setDraft] = useState(() =>
-    draftOf({
-      cpus: m.cpus ?? 1,
-      memory_mb: m.memory ? Math.round(m.memory / 1024 ** 2) : 1024,
-      disk_gb: m.disk_gb ?? undefined,
-    })
-  )
   const kvm = m.kind === 'kvm'
+  const [draft, setDraft] = useState(() => draftOf(m))
   const size = sizeOf(draft, m.kind)
   const same =
     size?.cpus === m.cpus &&
     size?.memory_mb === (m.memory ?? 0) / 1024 ** 2 &&
     (!kvm || size?.disk_gb === m.disk_gb)
   const shrunk = (size?.disk_gb ?? 0) < (m.disk_gb ?? 0)
+  if (!m.inspected || (kvm && m.disk_gb == null)) {
+    return (
+      <p className='text-sm text-muted-foreground'>
+        读不到这台机器现在的大小，暂时不能改。读到后这里会自动恢复。
+      </p>
+    )
+  }
   return (
     <div className='space-y-4'>
+      {m.cpus && m.memory ? null : (
+        <p className='text-sm text-muted-foreground'>
+          {m.cpus || m.memory
+            ? `${m.cpus ? '内存' : 'CPU'}现在没设上限。改大小时两项都要填。`
+            : '现在没设上限。选一个大小就会加上，加上后不能再取消。'}
+        </p>
+      )}
       <SizePicker
         draft={draft}
         onChange={setDraft}
@@ -92,9 +100,19 @@ function Resize({
           ? '重启后生效：运行中的虚拟机会先关机，改完自动开机。磁盘只能扩大，不能缩小。'
           : '改完立即生效，不用重启。内存改到比正在用的还小时，里面的程序可能会被系统结束。'}
       </p>
+      {row.outdated ? (
+        <p role='alert' className='text-sm text-destructive'>
+          现在显示的是旧数据，不能改大小。{row.outdated}
+        </p>
+      ) : null}
       <Button
         disabled={
-          busy || !size || same || shrunk || !!sizeProblem(size, row.host)
+          busy ||
+          !!row.outdated ||
+          !size ||
+          same ||
+          shrunk ||
+          !!sizeProblem(size, row.host)
         }
         onClick={() => size && onResize(size)}
       >
@@ -111,12 +129,14 @@ export function DetailDialog({
   onPower,
   onResize,
   onDelete,
+  onDismiss,
 }: {
   row: Row
   onClose: () => void
   onPower: (action: 'start' | 'stop' | 'restart') => void
   onResize: (size: Size) => void
   onDelete: () => void
+  onDismiss: (jobId: string) => void
 }) {
   const { machine: m, host, job, usage } = row
   const running = m.state === 'running'
@@ -125,6 +145,8 @@ export function DetailDialog({
   const kvm = m.kind === 'kvm'
   const broken = isBroken(m)
   const ssh = sshCommand(m, usage, row.address)
+  // 配置没读到时，空值不能说成「没有」。
+  const read = (text: string) => (m.inspected ? text : '读不到')
   const facts: [string, string][] = [
     [kvm ? '系统' : '镜像', sourceOf(m)],
     ...(kvm
@@ -136,11 +158,11 @@ export function DetailDialog({
     ['宿主机', `${host.name}（${host.address}）`],
     ['开机时长', running ? uptime(m.started_at) : '没在运行'],
     ['创建时间', m.created_at ? new Date(m.created_at).toLocaleString() : '—'],
-    ['端口', m.ports?.length ? m.ports.join('、') : '没开端口'],
-    ['重启策略', RESTART_TEXT[m.restart ?? ''] ?? '—'],
+    ['端口', read(m.ports?.join('、') || '没开端口')],
+    ['重启策略', read(RESTART_TEXT[m.restart ?? ''] ?? '—')],
     ...(kvm
       ? []
-      : ([['启动命令', m.command?.join(' ') || '镜像自带的']] as [
+      : ([['启动命令', read(m.command?.join(' ') || '镜像自带的')]] as [
           string,
           string,
         ][])),
@@ -178,6 +200,21 @@ export function DetailDialog({
             <AlertTitle>上次操作失败</AlertTitle>
             <AlertDescription className='break-words'>
               {job.error}
+            </AlertDescription>
+          </Alert>
+        ) : job?.status === 'done' ? (
+          <Alert>
+            <AlertTitle>提醒</AlertTitle>
+            <AlertDescription className='break-words'>
+              {job.notice}
+              <Button
+                size='sm'
+                variant='outline'
+                className='mt-1'
+                onClick={() => onDismiss(job.id)}
+              >
+                知道了
+              </Button>
             </AlertDescription>
           </Alert>
         ) : null}
@@ -263,6 +300,7 @@ export function DetailDialog({
               <UsageCell
                 label='CPU'
                 limit={m.cpus}
+                unread={!m.inspected}
                 used={usage === undefined ? undefined : (usage?.cpu ?? null)}
                 running={running}
                 color='var(--m-cpu)'

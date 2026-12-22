@@ -255,8 +255,7 @@ pub(super) fn kvm_spec(
 fn helper_body(id: &str, command: &str, env: Vec<String>) -> Value {
     json!({
         "Image": runtime_image(), "Cmd": [command], "User": "vm", "Env": env,
-        // Swept with the machine, but not a machine itself: no kind.
-        "Labels": { LABEL_ID: id },
+        "Labels": { LABEL_KIND: HELPER, LABEL_ID: id },
         "HostConfig": {
             "CapDrop": ["ALL"], "SecurityOpt": ["no-new-privileges"],
             "Mounts": [
@@ -398,7 +397,7 @@ async fn run_helper(
                 .map(to_serde)
                 .ok_or_else(|| ClusterError::new(502, "helper_gone", "准备用的容器被删掉了"))?;
             // Read after the state: a finished container's output is complete.
-            let lines = last_lines(docker, &id, 20).await;
+            let lines = last_lines(docker, &id, 20, Some(false)).await;
             on_lines(&lines);
             if doc.pointer("/State/Running").and_then(Value::as_bool) != Some(true) {
                 let code = doc.pointer("/State/ExitCode").and_then(Value::as_i64);
@@ -489,10 +488,7 @@ async fn free_port(docker: &HostEngine, taken: &[u32]) -> ClusterResult<u32> {
         let public = |p: &Value| -> Option<u32> { p.get("PublicPort")?.as_u64()?.try_into().ok() };
         ports.into_iter().flatten().filter_map(public)
     }));
-    let machines: Vec<Value> = rows
-        .into_iter()
-        .filter(|r| label(r, LABEL_KIND).is_some())
-        .collect();
+    let machines: Vec<Value> = rows.into_iter().filter(is_machine).collect();
     for doc in each(&machines, INSPECT_TIMEOUT, |r| inspect_row(docker, r)).await {
         let doc = doc.ok_or_else(|| {
             ClusterError::new(
@@ -666,8 +662,9 @@ impl Machines {
         let title = name.clone();
         self.start_job(
             host,
-            id,
+            id.clone(),
             None,
+            id,
             "kvm",
             &title,
             "create",
@@ -676,12 +673,11 @@ impl Machines {
                     ensure_runtime(&docker, &me.build, &step).await?;
                     step.set("创建机器");
                     // The container first: from here on a panel restart leaves something the list shows.
-                    let mut cid = create_named(&docker, &spec).await?;
+                    let mut cid = create_named(&docker, &spec, &step).await?;
                     let env = prepare_env(system, &jid, &name, &key, &size);
                     disk_job(&docker, &helper_body(&jid, "prepare", env), &step).await?;
-                    step.set("启动机器");
                     let (mut port, mut taken) = (port, wanted);
-                    while let Err(e) = start(&docker, &cid).await {
+                    while let Err(e) = first_start(&docker, &cid, &step).await {
                         // Something outside Docker holds the port we picked: take the next one.
                         let ours =
                             e.code == "port_in_use" && e.message.contains(&format!(" {port} "));
@@ -694,10 +690,10 @@ impl Machines {
                             .await
                             .map_err(engine_err)?;
                         port = free_port(&docker, &taken).await?;
-                        cid = create_named(&docker, &kvm_spec(&jid, &body, system, &size, port)?)
-                            .await?;
+                        let spec = kvm_spec(&jid, &body, system, &size, port)?;
+                        cid = create_named(&docker, &spec, &step).await?;
                     }
-                    stays_up(&docker, &cid).await
+                    Ok::<_, ClusterError>(())
                 };
                 match made.await {
                     Ok(()) => Ok(()),
@@ -717,11 +713,19 @@ impl Machines {
         body: &Value,
     ) -> ClusterResult<Value> {
         complete(doc)?;
+        let room = self.kvm_host(host, &docker).await?;
+        // Read again: asking the host can take a while, and what follows compares with the present.
+        let doc = &self.machine(&docker, full_id(doc)?).await?;
         let id = label(doc, LABEL_ID).unwrap_or("").to_string();
         let now = disk_gb(&docker, full_id(doc)?).await.ok_or_else(|| {
             ClusterError::new(502, "docker_api_error", "读不到这台机器现在的磁盘大小")
         })?;
-        let size = kvm_size(body, &self.kvm_host(host, &docker).await?, Some(now))?;
+        let (cpus, memory) = size_of(doc, true);
+        check_current(
+            body,
+            &[("cpus", cpus), ("memory", memory), ("disk_gb", Some(now))],
+        )?;
+        let size = kvm_size(body, &room, Some(now))?;
         let was_up = doc.pointer("/State/Running").and_then(Value::as_bool) == Some(true);
         self.machine_job(host, doc, "resize", move |cid, step| async move {
             if was_up {
@@ -735,7 +739,7 @@ impl Machines {
                     disk_job(&docker, &helper_body(&id, "grow", env), &step).await?;
                 }
                 step.set("正在改大小");
-                update_limits(&docker, &cid, kvm_limits(&size)).await
+                update_limits(&docker, &cid, kvm_limits(&size), &step).await
             };
             let changed = change.await;
             if was_up {
