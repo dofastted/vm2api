@@ -56,7 +56,13 @@ supervise chromium chromium --no-sandbox --disable-dev-shm-usage --disable-gpu \
 # windows is the one it holds the X selections with: until it exists, text the
 # panel sends is stored but nobody owns the selection, so Ctrl+V pastes
 # nothing. There is no display manager here, so the windows are created at once.
+# -sb 0: by default (60) x11vnc dozes in 250 ms naps once a minute has passed
+# without a sizeable screen change, and it reads what viewers send only
+# between naps. Text the panel sends is taken in at once, but the Ctrl+V that
+# follows it waits out one more nap: pasting into a desktop that had been idle
+# took 0.3-0.6 s instead of 0.1-0.3 s, long enough to look like nothing was
+# pasted. Disabling the naps costs about 2 % of a core on a still screen.
 X11VNC_AVOID_WINDOWS=never supervise x11vnc x11vnc -display "$DISPLAY_NUM" -rfbport 0 \
-  -unixsock "$SOCKET" -forever -shared -nopw -noxdamage -quiet &
+  -unixsock "$SOCKET" -forever -shared -nopw -noxdamage -sb 0 -quiet &
 
 wait
