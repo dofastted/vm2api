@@ -547,6 +547,7 @@ pub async fn gate(State(state): State<PanelState>, mut req: Request, next: Next)
             }
         }
         if method != "GET"
+            && path != crate::mutation::KEY_SCOPE_PREVIEW
             && (path.starts_with("/api/panel/api-keys") || path.starts_with("/api/panel/keys"))
         {
             if let Some(u) = state.usage.as_ref() {

@@ -3,6 +3,8 @@ use gateway_store::{ApiKeyAuthRecord, PLATFORM_OWNER_SENTINEL};
 use scheduler_proto::{ConfigSnapshot, NodeType};
 use std::collections::BTreeSet;
 
+const PLATFORMS: [&str; 3] = ["anthropic", "openai", "google"];
+
 pub(super) async fn owner_roles(
     data: &PanelData,
     records: &HashMap<String, Value>,
@@ -19,7 +21,7 @@ pub(super) async fn owner_roles(
     }
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 struct Resources {
     accounts: BTreeSet<String>,
     channels: BTreeSet<String>,
@@ -91,14 +93,23 @@ impl Resources {
         }
         result
     }
+
+    /// (accounts, channels) that `self` has and `other` lacks.
+    fn beyond(&self, other: &Self) -> (usize, usize) {
+        (
+            self.accounts.difference(&other.accounts).count(),
+            self.channels.difference(&other.channels).count(),
+        )
+    }
+
+    fn extend(&mut self, other: &Self) {
+        self.accounts.extend(other.accounts.iter().cloned());
+        self.channels.extend(other.channels.iter().cloned());
+    }
 }
 
-pub(super) fn summary(
-    raw: &Value,
-    ids: &[String],
-    role: Option<&str>,
-    snapshot: Option<&ConfigSnapshot>,
-) -> Value {
+/// The stored row as the gateway would authenticate it.
+fn auth_record(raw: &Value, ids: &[String], role: Option<&str>) -> ApiKeyAuthRecord {
     let mut policy = json!({});
     for k in [
         "key_mode",
@@ -129,7 +140,6 @@ pub(super) fn summary(
         tier_policy: Some(policy),
         ..Default::default()
     };
-    let image = raw["key_mode"] == "image_only";
     if !key.has_resource_scope()
         && !key.has_pool_binding()
         && key.effective_group_type() != "gemini"
@@ -137,6 +147,79 @@ pub(super) fn summary(
     {
         key.allowed_pool_ids.push(pool.into());
     }
+    key
+}
+
+/// Why a legacy key's scope is not exactly its suggested conversion; `None` = identical now and
+/// for resources added later. Anything not proven identical gets a reason. Selection order is
+/// not part of the scope.
+fn conversion_reason(
+    key: &ApiKeyAuthRecord,
+    mode: &str,
+    platforms: &BTreeSet<&str>,
+    snapshot: &ConfigSnapshot,
+) -> Option<&'static str> {
+    if key.effective_category() == "api" {
+        return Some("channel_only");
+    }
+    if key.is_resource_tier()
+        || !key.allowed_vms.is_empty()
+        || key.policy_str("api_endpoint_id").is_some()
+        || !key.policy_string_list("allowed_endpoints").is_empty()
+        || !key.policy_string_list("allowed_gemini_envs").is_empty()
+    {
+        return Some("pinned_resources");
+    }
+    if key.has_pool_binding() {
+        let ids: BTreeSet<_> = key
+            .allowed_pool_ids
+            .iter()
+            .cloned()
+            .chain(key.default_bound_pool_id())
+            .collect();
+        if ids.is_empty() {
+            return Some("no_resources");
+        }
+        if ids.len() > 1 {
+            return Some("multiple_pools");
+        }
+        if ids.iter().any(|id| {
+            id.starts_with("__virtual_")
+                || !key.allowed_pool_ids.contains(id)
+                || !snapshot.pools.iter().any(|p| p.id == *id)
+        }) {
+            return Some("pool_missing");
+        }
+        if key.effective_group_type() != "all" {
+            return Some("pool_with_platform");
+        }
+    } else if key.effective_group_type() == "all" && mode != "all" {
+        return Some("google_included");
+    } else if mode != "all" && platforms.is_empty() {
+        return Some("no_resources");
+    }
+    // Legacy keys may use a trusted downgrade pool's channels; resource scopes only its accounts.
+    let downgrade_channel = snapshot
+        .pools
+        .iter()
+        .filter(|p| p.enabled && snapshot.trusted_downgrade_pool_ids.contains(&p.id))
+        .flat_map(|p| p.members.iter().filter(|m| m.enabled))
+        .any(|m| {
+            snapshot.nodes.iter().any(|n| {
+                n.enabled && n.node_key == m.node_key && n.node_type == NodeType::ApiEndpoint
+            })
+        });
+    downgrade_channel.then_some("downgrade_channels")
+}
+
+pub(super) fn summary(
+    raw: &Value,
+    ids: &[String],
+    role: Option<&str>,
+    snapshot: Option<&ConfigSnapshot>,
+) -> Value {
+    let mut key = auth_record(raw, ids, role);
+    let image = raw["key_mode"] == "image_only";
     let kind = if image {
         "image_only"
     } else if key.has_resource_scope() {
@@ -185,19 +268,24 @@ pub(super) fn summary(
                 }
             }
         }
+        let mut reason = conversion_reason(&key, mode, &platforms, snapshot);
         if let Some(policy) = &mut key.tier_policy {
             policy["access_mode"] = json!(mode);
             policy["platforms"] = json!(platforms);
         }
         let after = Resources::collect(&key, snapshot);
+        if reason.is_none() && after != before {
+            reason = Some("scope_differs");
+        }
+        let (accounts_added, channels_added) = after.beyond(&before);
+        let (accounts_removed, channels_removed) = before.beyond(&after);
         result["conversion"] = json!({
             "access_mode":mode, "platforms":platforms, "allowed_pool_ids":key.allowed_pool_ids,
             "default_pool_id":key.policy_str("default_pool_id"),
             "requires_selection":mode == "scoped" && platforms.is_empty() && key.allowed_pool_ids.is_empty(),
-            "accounts_added":after.accounts.difference(&before.accounts).count(),
-            "accounts_removed":before.accounts.difference(&after.accounts).count(),
-            "channels_added":after.channels.difference(&before.channels).count(),
-            "channels_removed":before.channels.difference(&after.channels).count()
+            "equivalent":reason.is_none(), "reason":reason,
+            "accounts_added":accounts_added, "accounts_removed":accounts_removed,
+            "channels_added":channels_added, "channels_removed":channels_removed
         });
     }
     result
@@ -224,6 +312,7 @@ pub(super) fn normalize(
     current: &Value,
     bound: &[String],
     pools: &[String],
+    allow_empty: bool,
 ) -> Result<(), KeyError> {
     let mode = body.get("access_mode").unwrap_or(&current["access_mode"]);
     let mut platforms = match body.get("platforms") {
@@ -231,9 +320,7 @@ pub(super) fn normalize(
         None if mode == "all" || current["platforms"].is_null() => Vec::new(),
         None => list(&current["platforms"])?,
     };
-    if platforms
-        .iter()
-        .any(|p| !matches!(p.as_str(), "anthropic" | "openai" | "google"))
+    if platforms.iter().any(|p| !PLATFORMS.contains(&p.as_str()))
         || (mode == "all" && !platforms.is_empty())
     {
         return Err(invalid());
@@ -261,7 +348,7 @@ pub(super) fn normalize(
             platforms = vec!["anthropic".into(), "openai".into()];
             "scoped"
         }
-        Some("scoped") if !platforms.is_empty() || !ids.is_empty() => "scoped",
+        Some("scoped") if allow_empty || !platforms.is_empty() || !ids.is_empty() => "scoped",
         _ => return Err(invalid()),
     };
     if ids
@@ -344,4 +431,158 @@ pub(super) fn apply(
         record.vm_pool_id = None;
     }
     Ok(())
+}
+
+/// `POST /api/panel/api-keys/scope-preview { key_id?, access_mode, platforms?, allowed_pool_ids?,
+/// default_pool_id?, owner_id? }`: what the selection would grant once saved. Saves nothing.
+///
+/// Permissions follow create / update (the caller's), counts follow the key's owner. An empty
+/// selection answers zero here and is still refused on save.
+pub(super) async fn preview(
+    State(state): State<PanelState>,
+    Extension(auth): Extension<AuthContext>,
+    body: Body,
+) -> Response {
+    let data = match data_of(&state) {
+        Ok(d) => d,
+        Err(e) => return e.into_response(),
+    };
+    let body = match image::read_body(body).await {
+        Ok(body) => body,
+        Err(e) => return key_failure(e, None),
+    };
+    let current = match body["key_id"].as_str() {
+        Some(id) => match owned(data, &auth, id).await {
+            Ok(record) => record,
+            Err(response) => return *response,
+        },
+        None => Value::Null,
+    };
+    match preview_inner(data, &auth, body, current).await {
+        Ok(result) => json(StatusCode::OK, &result),
+        Err(e) => key_failure(e, None),
+    }
+}
+
+async fn preview_inner(
+    data: &PanelData,
+    auth: &AuthContext,
+    mut body: Value,
+    current: Value,
+) -> Result<Value, KeyError> {
+    if current["key_mode"] == "image_only" {
+        return Err(invalid());
+    }
+    let admin = auth.identity().role.as_str() == "admin";
+    let repo = data.store.scheduler_pools();
+    let (pools, _) = pool_exists_maps(data).await?;
+    let bound: Vec<String> = match current["id"].as_str() {
+        Some(id) => repo
+            .list_bindings_by_key(id)
+            .await
+            .map_err(store_err)?
+            .into_iter()
+            .map(|b| b.pool_id)
+            .collect(),
+        None => Vec::new(),
+    };
+    normalize(&mut body, admin, &current, &bound, &pools, true)?;
+    let ids = list(&body["allowed_pool_ids"])?;
+    let mut raw = current.clone();
+    if current.is_null() {
+        raw = json!({"user_id": normalize_panel_api_key_input(&body, auth, admin)["user_id"]});
+    }
+    for field in [
+        "access_mode",
+        "platforms",
+        "permission_tier",
+        "owner_id",
+        "category",
+        "group_type",
+        "default_pool_id",
+        "api_endpoint_id",
+        "vm_pool_id",
+        "allowed_vms",
+        "allowed_endpoints",
+        "allowed_gemini_envs",
+    ] {
+        raw[field] = body[field].clone();
+    }
+    raw["pool_binding_mode"] = json!("strict_pool");
+    let roles = owner_roles(data, &HashMap::from([(String::new(), raw.clone())])).await;
+    let role = raw["user_id"]
+        .as_str()
+        .and_then(|id| roles.get(id))
+        .map(String::as_str);
+    let platforms = &PLATFORMS[..if admin { 3 } else { 2 }];
+    let snapshot = data.key_snapshot.as_ref().map(|read| read());
+    let Some(snapshot) = snapshot.filter(|_| role.is_some() || raw["user_id"].is_null()) else {
+        let unknown: Map<String, Value> = platforms
+            .iter()
+            .map(|p| ((*p).to_owned(), Value::Null))
+            .collect();
+        return Ok(json!({
+            "ok":true, "account_count":null, "channel_count":null,
+            "platforms":unknown, "pools":[], "change":null
+        }));
+    };
+    let reach = |mode: &str, platforms: &[&str], ids: &[String]| {
+        let mut raw = raw.clone();
+        raw["access_mode"] = json!(mode);
+        raw["platforms"] = json!(platforms);
+        Resources::collect(&auth_record(&raw, ids, role), &snapshot)
+    };
+    let selected = Resources::collect(&auth_record(&raw, &ids, role), &snapshot);
+    let by_platform: Map<String, Value> = platforms
+        .iter()
+        .map(|p| {
+            let found = reach("scoped", &[p], &[]);
+            ((*p).to_owned(), json!(found.accounts.len()))
+        })
+        .collect();
+    let mut by_pool = Vec::new();
+    if admin {
+        let own: Vec<_> = pools
+            .iter()
+            .map(|id| (id, reach("scoped", &[], std::slice::from_ref(id))))
+            .collect();
+        let chosen: Vec<&str> = body["platforms"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let base = reach(
+            body["access_mode"].as_str().unwrap_or("scoped"),
+            &chosen,
+            &[],
+        );
+        for (id, found) in &own {
+            let mut rest = Resources::default();
+            rest.extend(&base);
+            for (other, resources) in &own {
+                if other != id && ids.contains(other) {
+                    rest.extend(resources);
+                }
+            }
+            let (accounts_extra, channels_extra) = found.beyond(&rest);
+            by_pool.push(json!({
+                "id":id, "account_count":found.accounts.len(), "channel_count":found.channels.len(),
+                "accounts_extra":accounts_extra, "channels_extra":channels_extra
+            }));
+        }
+    }
+    let change = (!current.is_null()).then(|| {
+        let before = Resources::collect(&auth_record(&current, &bound, role), &snapshot);
+        let (accounts_added, channels_added) = selected.beyond(&before);
+        let (accounts_removed, channels_removed) = before.beyond(&selected);
+        json!({
+            "accounts_added":accounts_added, "accounts_removed":accounts_removed,
+            "channels_added":channels_added, "channels_removed":channels_removed
+        })
+    });
+    Ok(json!({
+        "ok":true, "account_count":selected.accounts.len(), "channel_count":selected.channels.len(),
+        "platforms":by_platform, "pools":by_pool, "change":change
+    }))
 }
