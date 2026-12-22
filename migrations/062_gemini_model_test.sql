@@ -9,4 +9,7 @@ UPDATE settings SET value = (
         THEN pref - 'unschedulable' - 'auto_stop' ELSE pref END), '{}'::jsonb)::text
     FROM jsonb_each(value::jsonb) AS prefs(slot, pref)
 )
-WHERE key = 'gemini_slot_prefs' AND jsonb_typeof(value::jsonb) = 'object';
+WHERE key = 'gemini_slot_prefs'
+  AND CASE WHEN pg_input_is_valid(value, 'jsonb')
+           THEN jsonb_typeof(value::jsonb) = 'object'
+           ELSE false END;

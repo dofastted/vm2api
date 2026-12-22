@@ -302,6 +302,11 @@ impl GeminiPanel {
                     return Ok(Some(fail(400, "invalid_request", "无效的租户用户 ID")));
                 }
                 if let (Some(n), Some(users)) = (&next, self.deps.panel_users.as_ref())
+                    && !self
+                        .deps
+                        .supplier_tags
+                        .as_ref()
+                        .is_some_and(|s| s.allow_external_owner_ids())
                     && !users.exists(n)
                 {
                     return Ok(Some(fail(404, "user_not_found", "user not found")));
@@ -735,6 +740,11 @@ impl GeminiPanel {
             return Err(fail(400, "invalid_request", "无效的租户用户 ID"));
         }
         if let (Some(n), Some(users)) = (&next, self.deps.panel_users.as_ref())
+            && !self
+                .deps
+                .supplier_tags
+                .as_ref()
+                .is_some_and(|s| s.allow_external_owner_ids())
             && !users.exists(n)
         {
             return Err(fail(404, "user_not_found", "user not found"));
@@ -925,6 +935,7 @@ impl GeminiPanel {
             &target,
             (self.deps.run_id_gen)(),
             crate::testchat::ModelTest {
+                credential_generation: raw["credential_generation"].as_str().map(str::to_owned),
                 post,
                 host: self.deps.host.clone(),
                 scheduler: self.deps.scheduler.clone(),

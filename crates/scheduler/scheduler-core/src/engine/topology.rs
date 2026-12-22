@@ -694,15 +694,24 @@ impl SchedulerEngine {
         // Bind under each node lock before publishing. Old snapshots must pass both
         // the node and snapshot checks during this interval.
         for node in &indexed.raw.nodes {
-            if indexed
-                .raw
-                .gemini_turn_bindings
-                .contains_key(&node.node_key)
-            {
+            if node.node_type == NodeType::GeminiEnv {
                 let _guard = self.health_tracker.lock_codex(&node.node_key);
-                self.get_or_ensure_node_state(&node.node_key);
-                let v = self.health_tracker.initialize_gemini(&node.node_key, now);
-                self.apply_health_verdict_to_node(&node.node_key, &v);
+                let rt = self.get_or_ensure_node_state(&node.node_key);
+                let binding = indexed.raw.gemini_turn_bindings.get(&node.node_key);
+                let verdict = self
+                    .health_tracker
+                    .bind_gemini(&node.node_key, binding, now);
+                let mut st = rt.inner.lock();
+                if st.gemini_health.is_some() != verdict.is_some() {
+                    st.gemini_recheck = None;
+                    if st.dataplane_locked_unschedulable {
+                        st.dataplane_locked_unschedulable = false;
+                        st.unschedulable_reason = None;
+                        st.schedulable = true;
+                    }
+                }
+                st.gemini_health = verdict.and_then(|v| v.gemini).map(Arc::new);
+                st.sync_fast(&rt.fast);
             }
             if let Some(grant) = indexed.codex_grant(&node.node_key) {
                 let _guard = self.health_tracker.lock_codex(&node.node_key);
@@ -784,7 +793,7 @@ impl SchedulerEngine {
     fn hydrate_penalties(&self, active_penalties: &[NodePenaltyDto], now: u64) -> usize {
         let mut penalties_loaded = 0usize;
         for p in active_penalties {
-            if p.node_type == NodeType::GeminiEnv {
+            if self.health_tracker.uses_gemini_model_test(&p.node_key) {
                 continue;
             }
             if !p.permanent && p.cooldown_until_ms <= now {
@@ -1136,7 +1145,7 @@ impl SchedulerEngine {
                 .map(|nt| snap.raw.credential_health.mode_for_node_type(nt))
                 .unwrap_or(CredentialHealthMode::Off);
             let allow_enable = if health_mode != CredentialHealthMode::Off
-                && node_type != Some(NodeType::GeminiEnv)
+                && !self.health_tracker.uses_gemini_model_test(&upd.node_key)
                 && source == TelemetrySource::ControlPlane
                 && upd.schedulable == Some(true)
             {

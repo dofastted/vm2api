@@ -4607,6 +4607,7 @@ pub(super) async fn craggemini_cancel_billing_stream_and_non_stream() {
         bindings.insert(
             NodeKey::from("gemini_env:genv-cancel"),
             GeminiTurnBinding {
+                credential_generation: None,
                 api_key: false,
                 resources: vec![crate::gemini_turn::digest("proxy:proxy-1")],
             },

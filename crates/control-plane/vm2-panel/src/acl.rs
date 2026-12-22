@@ -74,12 +74,19 @@ const SUPER_CAPS: &[&str] = &["panel.read", "vm.read", "vm.schedule"];
 const ADMIN_CAPS: &[&str] = &["*"];
 
 /// Normalized panel role (`normalizePanelRole`).
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum PanelRole {
     Admin,
     Super,
     User,
+    Unknown,
+    Extension(&'static crate::ext::RoleSpec),
+}
+
+impl Serialize for PanelRole {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
 }
 
 impl PanelRole {
@@ -88,17 +95,20 @@ impl PanelRole {
             PanelRole::Admin => "admin",
             PanelRole::Super => "super",
             PanelRole::User => "user",
+            Self::Unknown => "unknown",
+            Self::Extension(spec) => spec.name,
         }
     }
 }
 
-/// `normalizePanelRole(role)`: anything that is not admin/super (after trim + lowercase) is `user`.
+/// Only explicit built-in roles have implicit access.
 pub fn normalize_panel_role(role: Option<&str>) -> PanelRole {
     let lowered = js_trim(role.unwrap_or("")).to_lowercase();
     match lowered.as_str() {
         "admin" => PanelRole::Admin,
         "super" => PanelRole::Super,
-        _ => PanelRole::User,
+        "user" => PanelRole::User,
+        _ => PanelRole::Unknown,
     }
 }
 
@@ -108,6 +118,8 @@ pub fn views_for_role(role: PanelRole) -> &'static [&'static str] {
         PanelRole::Admin => PANEL_VIEWS,
         PanelRole::Super => SUPER_VIEWS,
         PanelRole::User => USER_VIEWS,
+        PanelRole::Unknown => &[],
+        PanelRole::Extension(spec) => spec.views,
     }
 }
 
@@ -117,6 +129,8 @@ pub fn capabilities_for_role(role: PanelRole) -> &'static [&'static str] {
         PanelRole::Admin => ADMIN_CAPS,
         PanelRole::Super => SUPER_CAPS,
         PanelRole::User => USER_CAPS,
+        PanelRole::Unknown => &[],
+        PanelRole::Extension(spec) => spec.capabilities,
     }
 }
 
@@ -143,7 +157,7 @@ pub struct AclDecision {
 }
 
 impl AclDecision {
-    fn allow(role: PanelRole) -> Self {
+    pub fn allow(role: PanelRole) -> Self {
         Self {
             ok: true,
             role,
@@ -152,7 +166,7 @@ impl AclDecision {
         }
     }
 
-    fn deny(role: PanelRole, message: &'static str) -> Self {
+    pub fn deny(role: PanelRole, message: &'static str) -> Self {
         Self {
             ok: false,
             role,
@@ -426,6 +440,9 @@ pub fn normalize_method(method: &str) -> String {
 /// `authorizePanelRoute(method, path, role)`.
 pub fn authorize_panel_route(method: &str, path: &str, role: Option<&str>) -> AclDecision {
     let r = normalize_panel_role(role);
+    if r == PanelRole::Unknown {
+        return AclDecision::deny(r, MSG_FORBIDDEN_DEFAULT);
+    }
     if r == PanelRole::Admin {
         return AclDecision::allow(r);
     }

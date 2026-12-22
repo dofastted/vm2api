@@ -39,6 +39,17 @@ async fn pool_stream(
         (identity.role == PanelRole::User).then(|| TenantView::for_user(auth.user_id.as_deref()));
     let ticket = state.streams.register();
     let sub = state.pool_stream.subscribe(tenant);
+    if let Some(ext) = state.extension.clone() {
+        use futures_util::StreamExt;
+        let stream = sub.into_stream().filter_map(move |frame| {
+            std::future::ready(crate::streams::pool::filter_frame(
+                ext.as_ref(),
+                &auth,
+                frame,
+            ))
+        });
+        return sse_raw_response(ticket, stream);
+    }
     sse_raw_response(ticket, sub.into_stream())
 }
 

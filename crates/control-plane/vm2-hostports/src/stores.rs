@@ -706,20 +706,64 @@ impl SupplierTagStore {
 
 /// [`SupplierTagStore`] restricted to Gemini environments, for vm2-gemini-admin's panel
 /// (`SupplierTags`): the same store object, so `afo_supplier_tags` has one writer.
-pub struct GeminiSupplierTags(pub Arc<SupplierTagStore>);
+pub struct GeminiSupplierTags {
+    pub tags: Arc<SupplierTagStore>,
+    pub afo: Option<Arc<AfoBackendModeStore>>,
+}
+
+impl GeminiSupplierTags {
+    pub fn new(tags: Arc<SupplierTagStore>) -> Self {
+        Self { tags, afo: None }
+    }
+
+    pub fn with_afo(tags: Arc<SupplierTagStore>, afo: Arc<AfoBackendModeStore>) -> Self {
+        Self {
+            tags,
+            afo: Some(afo),
+        }
+    }
+}
 
 impl vm2_gemini_admin::collab::SupplierTags for GeminiSupplierTags {
     fn get(&self, env_id: &str) -> Option<Value> {
-        self.0.get("gemini", env_id)
+        self.tags.get("gemini", env_id)
     }
     fn map(&self) -> std::collections::HashMap<String, Value> {
-        self.0.map_for("gemini").into_iter().collect()
+        self.tags.map_for("gemini").into_iter().collect()
     }
     fn set(&self, env_id: &str, tag: Option<&Value>) -> Option<Value> {
         match tag {
-            Some(t) => self.0.set("gemini", env_id, t),
-            None => self.0.remove("gemini", env_id),
+            Some(t) => self.tags.set("gemini", env_id, t),
+            None => self.tags.remove("gemini", env_id),
         }
+    }
+    fn external_mode(&self) -> bool {
+        self.afo
+            .as_ref()
+            .and_then(|a| a.get_config().get("enabled").and_then(Value::as_bool))
+            .unwrap_or(false)
+    }
+    fn allow_platform_proxy_fallback(&self) -> bool {
+        self.afo
+            .as_ref()
+            .filter(|_| self.external_mode())
+            .and_then(|a| {
+                a.get_config()
+                    .get("allow_platform_proxy_fallback")
+                    .and_then(Value::as_bool)
+            })
+            .unwrap_or(true)
+    }
+    fn allow_external_owner_ids(&self) -> bool {
+        self.afo
+            .as_ref()
+            .filter(|_| self.external_mode())
+            .and_then(|a| {
+                a.get_config()
+                    .get("allow_external_owner_ids")
+                    .and_then(Value::as_bool)
+            })
+            .unwrap_or(false)
     }
     fn apply_from_body(
         &self,
@@ -733,15 +777,47 @@ impl vm2_gemini_admin::collab::SupplierTags for GeminiSupplierTags {
             body,
             fallback_owner,
             default_source,
-            (self.0.now)(),
+            (self.tags.now)(),
         )?;
         if present {
             if clear {
-                self.0.remove("gemini", env_id);
+                self.tags.remove("gemini", env_id);
                 return Ok(None);
             }
-            return Ok(tag.and_then(|t| self.0.set_from_body("gemini", env_id, &t, body)));
+            return Ok(tag.and_then(|t| self.tags.set_from_body("gemini", env_id, &t, body)));
         }
-        Ok(self.0.get("gemini", env_id))
+        Ok(self.tags.get("gemini", env_id))
+    }
+}
+
+#[cfg(test)]
+mod extension_tests {
+    use super::*;
+    use vm2_gemini_admin::collab::SupplierTags;
+    #[test]
+    fn gemini_supplier_defaults_and_live_mode_flags() {
+        let tags = Arc::new(SupplierTagStore::new(None, None, Arc::new(|| 1)));
+        let base = GeminiSupplierTags::new(tags.clone());
+        assert!(!base.external_mode() && !base.allow_external_owner_ids());
+        assert!(base.allow_platform_proxy_fallback());
+        assert_eq!(base.default_schedule_level_for(&json!({})), None);
+        let mode = Arc::new(AfoBackendModeStore::new(
+            None,
+            Arc::new(|name| match name {
+                "VM2API_BACKEND_MODE" => Some("afo".into()),
+                "VM2API_AFO_ALLOW_PLATFORM_PROXY_FALLBACK" => Some("false".into()),
+                "VM2API_AFO_ALLOW_EXTERNAL_OWNER_IDS" | "VM2API_AFO_GEMINI_MOCK" => {
+                    Some("true".into())
+                }
+                _ => None,
+            }),
+            Arc::new(|| 1),
+        ));
+        let live = GeminiSupplierTags::with_afo(tags.clone(), mode.clone());
+        assert!(live.external_mode() && live.allow_external_owner_ids());
+        assert!(!live.allow_platform_proxy_fallback());
+        assert_eq!(mode.get_config()["gemini_mock"], true);
+        tags.set("endpoint", "e1", &json!({"supplier_id":"s1"}));
+        assert_eq!(tags.get("endpoint", "e1").unwrap()["supplier_id"], "s1");
     }
 }

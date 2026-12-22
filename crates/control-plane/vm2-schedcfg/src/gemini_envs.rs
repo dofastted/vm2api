@@ -303,6 +303,9 @@ pub fn list_environments(raw_envs: &[Value], ctx: &ProjectCtx<'_>) -> Vec<Value>
         ]);
         let mut m = Map::new();
         m.insert("id".into(), json!(id));
+        if let Some(generation) = env.get("credential_generation") {
+            m.insert("credential_generation".into(), generation.clone());
+        }
         if let Some(p) = env.get("proxy_id") {
             m.insert("proxy_id".into(), p.clone());
         }
@@ -475,8 +478,16 @@ mod gemini_env_tests {
     #[test]
     fn onboarding_and_account_metadata_are_not_admission_verdicts() {
         let mut env = env("g1", Some(json!({"status":"failed"})));
-        env["account"] = json!({"eligibility":"ineligible"});
-        assert_eq!(project(&[env])[0]["schedulable"], true);
+        env["account"] = json!({"state":"reauth_required","eligibility":"ineligible"});
+        let projected = project(&[env]);
+        assert_eq!(projected[0]["schedulable"], true);
+        let telemetry = crate::telemetry::gemini_update(
+            &projected[0],
+            &crate::telemetry::is_transient_gemini_reason,
+            None,
+        )
+        .unwrap();
+        assert_eq!(telemetry["schedulable"], true);
     }
 
     #[test]

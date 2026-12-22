@@ -404,6 +404,24 @@ impl Shared {
     }
 }
 
+/// Each hub chunk is a single complete event or heartbeat. Apply the policy outside hub locks.
+pub(crate) fn filter_frame(
+    ext: &dyn crate::ext::PanelExtension,
+    auth: &crate::auth::AuthContext,
+    frame: Bytes,
+) -> Option<Bytes> {
+    if frame.starts_with(b":") {
+        return Some(frame);
+    }
+    let (name, raw) = std::str::from_utf8(&frame)
+        .ok()?
+        .strip_prefix("event: ")?
+        .split_once("\ndata: ")?;
+    let mut data = serde_json::from_str(raw).ok()?;
+    ext.filter_pool_event(auth, name, &mut data)
+        .then(|| sse_event(name, &data))
+}
+
 fn sse_event(name: &str, data: &Value) -> Bytes {
     Bytes::from(format!("event: {name}\ndata: {data}\n\n"))
 }

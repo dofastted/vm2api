@@ -91,7 +91,7 @@ fn to_row(entry: &SessionEntry) -> SessionRow {
             .role
             .clone()
             .filter(|r| !r.is_empty())
-            .unwrap_or_else(|| "user".to_owned()),
+            .unwrap_or_default(),
         user_id: entry.user_id.clone(),
         buyer_json: entry
             .buyer
@@ -116,6 +116,7 @@ fn from_row(row: SessionRow) -> SessionEntry {
 
 /// Session service used by the auth layer and the login/logout/2FA handlers.
 pub struct SessionService {
+    prefixes: &'static [(&'static str, &'static str)],
     backend: Arc<dyn SessionBackend>,
     users: Arc<dyn UserStore>,
     /// Env admin username (`getPanelAdmin().username`) for role fallback.
@@ -132,6 +133,7 @@ impl SessionService {
         admin_username: impl Into<String>,
     ) -> Self {
         Self {
+            prefixes: &[],
             backend,
             users,
             admin_username: admin_username.into(),
@@ -139,6 +141,26 @@ impl SessionService {
             fallback: Mutex::new(HashMap::new()),
             last_prune: AtomicI64::new(0),
         }
+    }
+
+    pub(crate) fn with_prefixes(
+        mut self,
+        prefixes: &'static [(&'static str, &'static str)],
+    ) -> Self {
+        self.prefixes = prefixes;
+        self
+    }
+
+    pub(crate) fn session_key(&self, token: &str) -> String {
+        for &(prefix, domain) in self.prefixes {
+            if prefix.starts_with(PANEL_TOKEN_PREFIX)
+                && prefix != PANEL_TOKEN_PREFIX
+                && token.starts_with(prefix)
+            {
+                return hash_key(&format!("{domain}{token}"));
+            }
+        }
+        hash_key(token)
     }
 
     async fn lookup_role(&self, username: &str) -> Option<String> {
@@ -190,13 +212,13 @@ impl SessionService {
         now: i64,
     ) {
         let ttl = ttl_ms.filter(|t| *t > 0).unwrap_or(SESSION_TTL_MS);
-        let hash = hash_key(token);
+        let hash = self.session_key(token);
         let role = match extra.role.clone().filter(|r| !r.is_empty()) {
             Some(r) => r,
             None => self
                 .lookup_role(username)
                 .await
-                .unwrap_or_else(|| "admin".to_owned()),
+                .unwrap_or_else(|| self.fallback_role(username)),
         };
         let entry = SessionEntry {
             user: username.to_owned(),
@@ -219,6 +241,13 @@ impl SessionService {
         self.maybe_prune(now).await;
     }
 
+    fn fallback_role(&self, username: &str) -> String {
+        if !self.admin_username.is_empty() && username == self.admin_username {
+            return "admin".into();
+        }
+        String::new()
+    }
+
     async fn resolve_role(&self, entry: &mut SessionEntry, subject: &SessionUserLookup) {
         if entry.role.is_none() {
             entry.role = match subject {
@@ -230,8 +259,7 @@ impl SessionService {
             };
         }
         if entry.role.is_none() {
-            let admin = !self.admin_username.is_empty() && entry.user == self.admin_username;
-            entry.role = Some(if admin { "admin" } else { "user" }.to_owned());
+            entry.role = Some(self.fallback_role(&entry.user));
         }
     }
 
@@ -254,7 +282,7 @@ impl SessionService {
         if !token.starts_with(PANEL_TOKEN_PREFIX) {
             return Ok(None);
         }
-        let hash = hash_key(token);
+        let hash = self.session_key(token);
         {
             let mut neg = self.neg_cache.lock();
             match neg.get(&hash).copied() {
@@ -357,7 +385,7 @@ impl SessionService {
         if !token.starts_with(PANEL_TOKEN_PREFIX) {
             return None;
         }
-        let hash = hash_key(token);
+        let hash = self.session_key(token);
         if self
             .neg_cache
             .lock()
@@ -412,7 +440,7 @@ impl SessionService {
         if token.is_empty() {
             return false;
         }
-        let hash = hash_key(token);
+        let hash = self.session_key(token);
         let existing = self.fallback.lock().remove(&hash).is_some();
         self.neg_cache.lock().remove(&hash);
         let removed = self.revoke_hash(&hash, None).await;
@@ -424,7 +452,9 @@ impl SessionService {
         if username.is_empty() {
             return 0;
         }
-        let except_hash = except_token.filter(|t| !t.is_empty()).map(hash_key);
+        let except_hash = except_token
+            .filter(|t| !t.is_empty())
+            .map(|t| self.session_key(t));
         let mut revoked: Vec<String> = Vec::new();
         {
             let mut fb = self.fallback.lock();

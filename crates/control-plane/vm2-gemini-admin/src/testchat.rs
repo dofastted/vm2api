@@ -455,6 +455,7 @@ type RunHandle = (
 );
 
 pub struct ModelTest {
+    pub credential_generation: Option<String>,
     pub post: Arc<dyn LoopbackPost>,
     pub host: Arc<dyn crate::host_api::HostApi>,
     pub scheduler: Arc<dyn crate::collab::SchedulerView>,
@@ -629,13 +630,16 @@ impl TestRuns {
             }
             let mut result = r.lock();
             if !result.cancelled {
-                let facts = result.evidence.clone().or_else(|| result.sse_error.clone()).unwrap_or_else(|| {
+                let mut facts = result.evidence.clone().or_else(|| result.sse_error.clone()).unwrap_or_else(|| {
                     if result.state == "completed" {
                         serde_json::json!({"http_status":200})
                     } else {
                         serde_json::json!({"error_code":"transport_error", "message":result.error.as_ref().and_then(|e|e.get("code"))})
                     }
                 });
+                if let Some(generation) = test.credential_generation {
+                    facts["credential_generation"] = Value::String(generation);
+                }
                 test.scheduler.model_result(&id, &model, &facts);
                 result.evidence = Some(facts);
                 result.published = true;

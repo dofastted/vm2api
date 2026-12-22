@@ -219,6 +219,11 @@ impl GeminiPanel {
             return Ok(fail(400, "invalid_request", "无效的租户用户 ID"));
         }
         if let (Some(o), Some(users)) = (&owner, self.deps.panel_users.as_ref())
+            && !self
+                .deps
+                .supplier_tags
+                .as_ref()
+                .is_some_and(|s| s.allow_external_owner_ids())
             && !users.exists(o)
         {
             return Ok(fail(404, "user_not_found", "user not found"));

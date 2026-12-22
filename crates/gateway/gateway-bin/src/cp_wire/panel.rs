@@ -1139,6 +1139,7 @@ pub fn resolve_panel_max_body_bytes(env: &vm2_core::EnvMap, cfg_max_body_bytes: 
 
 /// Inputs of [`build`].
 pub struct PanelInputs<'a> {
+    pub extension: Option<Arc<dyn vm2_panel::ext::PanelExtension>>,
     pub image_keys: Option<crate::proxy::GatewayDataPlane>,
     pub env: &'a vm2_core::EnvMap,
     pub project_root: PathBuf,
@@ -1626,7 +1627,11 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
     )))
     .visible_slots(Arc::new(OwnedSlots {
         vm_store: i.slots.vm_store.clone(),
-    }))
+    }));
+    let state = match i.extension {
+        Some(ext) => state.extension(ext),
+        None => state,
+    }
     .build();
     let _ = scope_slots.state.set(state.clone());
     let _ = i.panel_state_slot.set(state.clone());
