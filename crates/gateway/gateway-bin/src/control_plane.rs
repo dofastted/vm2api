@@ -376,6 +376,10 @@ pub struct ControlPlaneRuntime {
     event_bridge: parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>,
     _usage_log_bridge: crate::cp_wire::usage_log_bridge::UsageLogBridgeHandle,
     activation_tasks: parking_lot::Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    /// Panel plugins (built-in). The settings of `claude-translation` are re-read from the
+    /// store on `promote_to_leader`: a standby must not keep serving the settings it had at
+    /// its own boot after a blue-green handover.
+    plugins: Arc<GatewayPlugins>,
 }
 
 impl ControlPlaneRuntime {
@@ -1050,7 +1054,15 @@ impl ControlPlaneRuntime {
                 .as_ref()
                 .map(|s| Arc::clone(&s.list_cache)),
         });
-        let gateway_plugins = Arc::new(GatewayPlugins::new(plugin_world));
+        let gateway_plugins = Arc::new(GatewayPlugins::new(
+            plugin_world,
+            Arc::new(crate::cp_wire::plugins::GatewayTranslationWorld {
+                store: vm2_store.clone(),
+            }),
+            Arc::clone(&wired.translation),
+            Arc::clone(&live_routing),
+        ));
+        gateway_plugins.load_translation(false).await;
         late_plugins.attach(Arc::clone(&gateway_plugins));
         wired.attach_codex_degraded_monitor(Arc::clone(&gateway_plugins.openai_degraded));
 
@@ -1200,6 +1212,7 @@ impl ControlPlaneRuntime {
             event_bridge: parking_lot::Mutex::new(Some(event_bridge)),
             _usage_log_bridge: usage_log_bridge,
             activation_tasks: parking_lot::Mutex::new(Vec::new()),
+            plugins: gateway_plugins,
         });
 
         // 11. Leader cold-start activation hooks (`panelwb::boot`, `local-egress`, `cluster` +
@@ -1375,6 +1388,11 @@ impl ControlPlaneRuntime {
         self.role.set_role(Vm2Role::Leader);
         self.panel_state.lifecycle.set_role(HandoverRole::Leader);
         self.host.reload_stores().await;
+        // The panel's settings may have changed (in PG) since this standby booted: plugins
+        // re-read their rows before they start serving traffic as the Leader. A read that
+        // fails or times out disables the plugin rather than letting the standby's stale
+        // settings keep translating (review 3.2).
+        self.plugins.load_translation(true).await;
         self.gemini_plane.reload_stores(&self.vm2_store).await;
         // The old leader flushed its account rows during demote: pick them up so the first
         // passive snapshot does not queue this standby's boot-time copy back over PG (#4016).

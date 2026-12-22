@@ -40,6 +40,9 @@ fn clamp_int(raw: Js<'_>, min: f64, max: f64, fallback: f64) -> f64 {
 
 /// Loaded-document normalization. `Err` carries the inner message Node would throw.
 pub fn normalize_routing(doc: &mut Value) -> Result<(), String> {
+    if let Some(table) = doc.get("capacity_defaults") {
+        super::capacity::validate(table)?;
+    }
     let root = match doc {
         Value::Object(m) => m,
         Value::Null => return Err("Cannot read properties of null (reading 'failover')".to_owned()),
@@ -212,8 +215,21 @@ pub fn normalize_gemini_routing(raw: Js<'_>) -> Value {
 
     let raw_pool = prop(src, "pool").filter(|v| plain_object(Some(v)).is_some());
     let p = |k: &str| prop(raw_pool, k);
-    let max_conc = clamp_int(p("max_concurrency_per_account"), 1.0, 64.0, 10.0);
-    let max_sessions = clamp_int(p("max_sessions_per_account"), 1.0, 256.0, 10.0);
+    let base = &super::capacity::STANDARD["gemini_starter"];
+    let max_conc = clamp_int(
+        p("max_concurrency_per_account"),
+        1.0,
+        64.0,
+        base["max_concurrency"]
+            .as_f64()
+            .expect("standard concurrency"),
+    );
+    let max_sessions = clamp_int(
+        p("max_sessions_per_account"),
+        1.0,
+        256.0,
+        base["max_sessions"].as_f64().expect("standard sessions"),
+    );
     let min_warm = js_min(max_conc, clamp_int(p("min_warm_slots"), 0.0, 16.0, 1.0));
     let zero_or = |k: &str, min: f64, max: f64, def: f64| {
         if as_num(p(k)) == Some(0.0) {

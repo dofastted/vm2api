@@ -857,7 +857,7 @@ pub fn anthropic_quota_policy(routing: &Value, daily_gate_override: Option<&Valu
         json!({
             "limit_5h": n(to_number(t.and_then(|t| t.get("limit_5h")))),
             "limit_7d": n(to_number(t.and_then(|t| t.get("limit_7d")))),
-            "max_concurrency": n(num_or0("max_concurrency")),
+            "max_concurrency": vm2_core::routing::capacity::table(routing)[if k == "max" { "anthropic_max" } else { "anthropic_pro" }]["max_concurrency"],
             "max_rpm": n(num_or0("max_rpm")),
         })
     };

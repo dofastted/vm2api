@@ -1,4 +1,4 @@
-import { type ReactNode } from 'react'
+import { type ComponentProps, type ReactNode } from 'react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
 import { renderToReadableStream, renderToStaticMarkup } from 'react-dom/server'
@@ -11,64 +11,57 @@ import {
 } from '@/lib/gemini-quota-groups'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { SlotIdentity } from '@/components/platform-chip'
+import { PanelCapabilitiesContext } from '@/features/auth/capabilities'
 import { restrictionTitle } from './clear-restriction'
 import { Field } from './detail-section-primitives'
-import { FleetPulse } from './fleet-pulse'
 import { geminiSlot } from './gemini-slot'
-import { VmThemeSwitch } from './list-page'
 import { OpenAiDegradationBadge } from './openai-degradation-badge'
 import { DEGRADATION_LABEL } from './openai-degradation-state'
 import { degradationTooltip } from './openai-degradation-tooltip'
-import { VmDetailCard } from './vm-detail-card'
-import { VmHeatmapMatrix } from './vm-heatmap-matrix'
+import { VmBriefList } from './vm-brief-list'
+import { groupSlots } from './vm-brief-model'
+import { VmDrawerBody, VmDrawerHead } from './vm-drawer'
 import {
-  buildVmTableGridTemplate,
-  buildVmTableMinWidth,
-  clampDataColWidth,
-  clampFirstColWidth,
-  DATA_COL_DEFAULTS,
-  DATA_COL_KEYS,
-  DATA_COL_MAX_WIDTH,
-  DATA_COL_MIN_WIDTH,
-  DATA_COL_WIDTHS_STORAGE_KEY,
-  FIRST_COL_DEFAULT_MIN,
-  FIRST_COL_MAX_WIDTH,
-  FIRST_COL_MIN_WIDTH,
-  FIRST_COL_MOBILE_WIDTH,
-  FIRST_COL_STORAGE_KEY,
   formatGeminiGeoChip,
-  nextDataColWidthForKey,
-  nextFirstColWidthForKey,
-  readDataColWidths,
-  readFirstColWidth,
-  VmOpsSummaryStrip,
+  nextColSort,
+  SlotExtra,
   VmTable,
-  writeDataColWidths,
-  writeFirstColWidth,
 } from './vm-list-table'
 import { VmNameField } from './vm-name-field'
 import { canReclaimVm } from './vm-owner'
-import {
-  readVmPageTheme,
-  VM_PAGE_THEME_STORAGE_KEY,
-  writeVmPageTheme,
-} from './vm-page-theme'
-import { VmRack } from './vm-rack'
-import { bladeState, vmWindows, zoneCounts } from './vm-rack-model'
-import { VmRowDetail } from './vm-row-detail'
+import { VmKpiBand, VmPlatformTabs, VmPosture } from './vm-posture'
+import { vmListState, vmWindows, zoneOf } from './vm-rack-model'
 import { VmSchedulingBlock, VmSchedulingEditor } from './vm-scheduling'
 import { draftOf, fmtQuota, patchOf } from './vm-scheduling-model'
 import { filterVms, sortVms } from './vm-table'
 import {
+  buildVmTableGridTemplate,
+  clampDataColWidth,
+  clampFirstColWidth,
+  COL_HIDDEN_STORAGE_KEY,
   COL_ORDER_STORAGE_KEY,
+  DATA_COL_MAX_WIDTH,
+  DATA_COL_MIN_WIDTH,
+  DATA_COL_WIDTHS_STORAGE_KEY,
   DEFAULT_COL_ORDER,
+  FIRST_COL_MAX_WIDTH,
+  FIRST_COL_MIN_WIDTH,
+  FIRST_COL_STORAGE_KEY,
   isDefaultColOrder,
   moveCol,
+  nextDataColWidthForKey,
+  nextFirstColWidthForKey,
+  OPTIONAL_COLS,
   readColOrder,
+  readDataColWidths,
+  readFirstColWidth,
   readHiddenCols,
   sanitizeColOrder,
   scopedColStorage,
+  useTableColumns,
   writeColOrder,
+  writeDataColWidths,
+  writeFirstColWidth,
   writeHiddenCols,
 } from './vm-table-columns'
 
@@ -76,12 +69,10 @@ let mockIsMobile = false
 vi.mock('@/hooks/use-mobile', () => ({
   useIsMobile: () => mockIsMobile,
 }))
-vi.mock('./vm-actions-context', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('./vm-actions-context')>()),
+vi.mock('./vm-actions-context', () => ({
   useOptionalVmActions: () => ({ readOnly: false }),
   useVmActions: () => ({
     readOnly: false,
-    openDetail: vi.fn(),
     openSupplierTag: vi.fn(),
     openSubscriptionExpiry: vi.fn(),
   }),
@@ -90,12 +81,8 @@ vi.mock('./vm-action-menu', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./vm-action-menu')>()),
   VmActionMenu: () => null,
 }))
-vi.mock('./vm-owner-line', () => ({ VmRentedMark: () => null }))
 const perms = vi.hoisted(() => ({ admin: false }))
-vi.mock('./vm-perms', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('./vm-perms')>()),
-  useVmPerms: () => perms,
-}))
+vi.mock('./vm-perms', () => ({ useVmPerms: () => perms }))
 vi.mock('@tanstack/react-router', () => ({
   Link: ({ children }: { children?: ReactNode }) => <a>{children}</a>,
 }))
@@ -104,16 +91,74 @@ vi.mock('@/components/ui/dialog', async (importOriginal) => ({
   DialogContent: ({ children }: { children: ReactNode }) => <>{children}</>,
 }))
 
-function render(over: Partial<Vm> = {}) {
+const noop = () => undefined
+
+function html(node: ReactNode): string {
   return renderToStaticMarkup(
-    <QueryClientProvider client={new QueryClient()}>
-      <VmTable vms={[{ id: 'vm-01', email: 'account@example.com', ...over }]} />
-    </QueryClientProvider>
+    <QueryClientProvider client={new QueryClient()}>{node}</QueryClientProvider>
   )
 }
 
-/** 「次要信息常显」开着（列表开关存在 localStorage）时渲染。 */
-const PINNED = { 'kin.vm.list-pin-sec': '1' }
+/** 只留看得见的文字，`title` 之类的属性不算。 */
+const textOf = (markup: string) => markup.replace(/<[^>]*>/g, ' ')
+
+type TableProps = ComponentProps<typeof VmTable>
+
+/** 详细运维的表格；列偏好和页面一样从 localStorage 读。 */
+function Table({ vms, ...rest }: Partial<TableProps> & { vms: Vm[] }) {
+  const columns = useTableColumns(rest.scope ?? 'all')
+  return (
+    <VmTable
+      vms={vms}
+      columns={columns}
+      sort={[]}
+      onSortChange={noop}
+      onPageChange={noop}
+      onOpen={noop}
+      {...rest}
+    />
+  )
+}
+
+/** 简明巡检的列表。 */
+function Brief({
+  vms,
+  ...rest
+}: Partial<ComponentProps<typeof VmBriefList>> & { vms: Vm[] }) {
+  return (
+    <VmBriefList
+      groups={groupSlots(vms, false)}
+      showSlotCode
+      openId={null}
+      onOpen={noop}
+      {...rest}
+    />
+  )
+}
+
+/** 抽屉的头部和正文，不含弹层外壳。 */
+function Drawer({ vm, now = Date.now() }: { vm: Vm; now?: number }) {
+  return (
+    <>
+      <VmDrawerHead vm={vm} now={now} onOpen={noop} />
+      <VmDrawerBody vm={vm} now={now} />
+    </>
+  )
+}
+
+function render(over: Partial<Vm> = {}, props: Partial<TableProps> = {}) {
+  return html(
+    <Table
+      vms={[{ id: 'vm-01', email: 'account@example.com', ...over }]}
+      {...props}
+    />
+  )
+}
+
+/** 默认不显示的列也打开。 */
+const ALL_COLS = {
+  [COL_HIDDEN_STORAGE_KEY]: JSON.stringify(OPTIONAL_COLS.map((id) => `+${id}`)),
+}
 function withStorage<T>(entries: Record<string, string>, run: () => T): T {
   const store = new Map(Object.entries(entries))
   const fake = {
@@ -136,95 +181,137 @@ function withStorage<T>(entries: Record<string, string>, run: () => T): T {
   }
 }
 
-/** 只取第一行的直接单元格；明细未展开，不受内部 span/div 嵌套影响。 */
-function firstRowCells(html: string): string[] {
-  return html
-    .split('data-vm-row="true"')[1]
-    .split(/<div role="cell"[^>]*>/)
-    .slice(1)
+/** 某一行里某一列的内容；`id` 是首列，`ops` 是操作列。 */
+function cellOf(markup: string, col: string, vmId = 'vm-01'): string {
+  const row = markup.split(`data-vm-row="${vmId}"`)[1]
+  if (!row) throw new Error(`没有 ${vmId} 这一行`)
+  const cells = row.split('<div role="cell" ').slice(1)
+  const hit = cells.find(
+    (cell) =>
+      cell.startsWith(`data-col-id="${col}"`) ||
+      cell.startsWith(`class="${col}"`)
+  )
+  if (!hit) throw new Error(`没有 ${col} 这一列`)
+  return hit
 }
 
-describe('fleet today cost wording', () => {
-  it('names the Shanghai-calendar spend as Beijing time', () => {
-    const html = renderToStaticMarkup(
-      <FleetPulse
-        vms={[
-          {
-            id: 'vm-01',
-            account_uuid: 'same',
-            today_cost: 1.25,
-            window_7d_cost: 4.5,
-            lifetime_usage: { cost: 18.75, tokens: 200 },
-          },
-          {
-            id: 'vm-02',
-            account_uuid: 'same',
-            lifetime_usage: { cost: 18.75, tokens: 200 },
-          },
-        ]}
+const headersOf = (markup: string) =>
+  [...markup.matchAll(/role="columnheader" data-col-id="([^"]+)"/g)].map(
+    (m) => m[1]
+  )
+
+describe('顶部态势', () => {
+  it('names the Shanghai-calendar spend as Beijing time and counts a shared account once', () => {
+    const vms: Vm[] = [
+      {
+        id: 'vm-01',
+        account_uuid: 'same',
+        today_cost: 1.25,
+        window_7d_cost: 4.5,
+        lifetime_usage: { cost: 18.75, tokens: 200 },
+      },
+      {
+        id: 'vm-02',
+        account_uuid: 'same',
+        lifetime_usage: { cost: 18.75, tokens: 200 },
+      },
+    ]
+    const posture = html(
+      <VmPosture
+        vms={vms}
+        kind='all'
         filter='all'
-        onFilter={() => undefined}
+        showGoogle
+        onFilter={noop}
+        onPlatform={noop}
       />
     )
-
-    expect(html).toContain('今日消耗 · 北京时间')
-    expect(html).toContain('$1.25')
-    expect(html).not.toContain('>今日消耗<')
-    expect(html).toContain('7 天窗口余量')
-    expect(html).toContain('全周期总消耗 $18.75')
-    expect(html).not.toContain('$4.50')
-    expect(html).toContain('7 天窗口成败')
-    expect(html).not.toContain('7d 余量分布')
-    expect(html).not.toContain('7D 成败')
+    expect(posture).toMatch(
+      /title="北京时间">今日费用<\/span><span [^>]*title="全周期总消耗[^"]*">全周期 \$18\.75<\/span><b>\$1\.25<\/b>/
+    )
+    expect(posture).not.toContain('$37.50')
+    expect(posture).not.toContain('$4.50')
+    expect(
+      html(<VmKpiBand vms={vms} kind='all' filter='all' onFilter={noop} />)
+    ).toContain('$1.25')
   })
 
-  it('renders only two top-level zones (可用 / 不可用) with inline restricted count inside 可用', () => {
-    const html = renderToStaticMarkup(
-      <FleetPulse
-        vms={[
-          {
-            id: 'vm-ok',
-            has_token: true,
-            availability_state: 'available',
-            restricted: false,
-          } as Vm,
-          {
-            id: 'vm-res',
-            has_token: true,
-            availability_state: 'available',
-            restricted: true,
-            restrict_reasons: ['rate_limited_429'],
-          } as Vm,
-          {
-            id: 'vm-off',
-            has_token: true,
-            availability_state: 'unavailable',
-            schedule_state: 'off',
-            schedulable: false,
-          } as Vm,
-        ]}
+  const mixed: Vm[] = [
+    {
+      id: 'vm-ok',
+      has_token: true,
+      availability_state: 'available',
+      restricted: false,
+    },
+    {
+      id: 'vm-res',
+      has_token: true,
+      availability_state: 'available',
+      restricted: true,
+      restrict_reasons: ['rate_limited_429'],
+    },
+    {
+      id: 'vm-off',
+      platform: 'openai',
+      has_token: true,
+      availability_state: 'unavailable',
+      schedule_state: 'off',
+      schedule_manual: true,
+      schedulable: false,
+    },
+  ]
+
+  it('按正常、受限、不可用计数，手动关闭的不算要处理', () => {
+    const posture = html(
+      <VmPosture
+        vms={mixed}
+        kind='all'
         filter='all'
-        onFilter={() => undefined}
+        showGoogle={false}
+        onFilter={noop}
+        onPlatform={noop}
       />
     )
-    expect(html).toContain('可用（含受限 1）')
-    expect(html).toContain('>不可用</span>')
-    expect(html).not.toContain('>受限</span>')
-    expect(html).not.toContain('>额度耗尽</span>')
+    expect(textOf(posture).replace(/\s+/g, '')).toContain(
+      '3台槽位，1台正常，1台受限，1台不可用。'
+    )
+    expect(posture).toContain('1 台等待恢复')
+    expect(posture).not.toContain('需人工处理')
+    expect(posture).not.toContain('Google')
+    const calm = html(
+      <VmPosture
+        vms={[mixed[0], mixed[2]]}
+        kind='all'
+        filter='all'
+        showGoogle
+        onFilter={noop}
+        onPlatform={noop}
+      />
+    )
+    expect(calm).toContain('没有需要处理的槽位')
+    expect(calm).toContain('Google')
   })
 
-  it('uses a compact 2-column grid on mobile while keeping the xl 10-column layout', () => {
-    const html = renderToStaticMarkup(
-      <FleetPulse
-        vms={[{ id: 'vm-01', today_cost: 1.25 } as Vm]}
-        filter='all'
-        onFilter={() => undefined}
-      />
+  it('平台分段带各自的构成，Google 只给管理员', () => {
+    const tabs = (showGoogle: boolean) =>
+      html(
+        <VmPlatformTabs
+          vms={mixed}
+          kind='gpt'
+          showGoogle={showGoogle}
+          onChange={noop}
+        />
+      )
+    const admin = tabs(true)
+    expect(
+      [...admin.matchAll(/data-vm-platform="(\w+)"/g)].map((m) => m[1])
+    ).toEqual(['all', 'claude', 'gpt', 'gemini'])
+    expect(admin).toContain(
+      'aria-label="Anthropic，2 台，1 台正常，1 台受限，0 台不可用"'
     )
-    expect(html).toContain('grid-cols-2')
-    expect(html).toContain('xl:grid-cols-10')
-    expect(html).toContain('p-2.5')
-    expect(html).toContain('sm:p-3.5')
+    expect(admin).toMatch(/data-vm-platform="gpt" aria-pressed="true"/)
+    expect(admin.match(/aria-pressed="true"/g)).toHaveLength(1)
+    expect(tabs(false)).not.toContain('Google')
   })
 })
 
@@ -297,35 +384,20 @@ describe('VM table column layout', () => {
     expect(() => writeColOrder(DEFAULT_COL_ORDER, storage)).not.toThrow()
   })
 
-  it('keeps resized tracks attached to ids when reordered, hides unpinned tracks and preserves minimum totals', () => {
-    const order = moveCol([...DEFAULT_COL_ORDER], 'spend', 'today', 'before')
-    const widths = {
-      account: 111,
-      exit: 112,
-      sched: 201,
-      health: 202,
-      '5h': 105,
-      '7d': 106,
-      fable: 107,
-      spend: 333,
-      today: 222,
-    }
-    expect(buildVmTableGridTemplate(false, null, widths, true, order)).toBe(
-      '34px minmax(240px,max-content) 111px 112px 201px 202px 105px 106px 107px 333px 222px minmax(80px,auto) minmax(40px,auto) minmax(40px,auto) minmax(60px,auto) minmax(62px,auto) 56px'
+  it('keeps resized tracks attached to ids when reordered and drops the tracks of hidden columns', () => {
+    const order = ['exit', 'health', '5h', 'today', 'spend']
+    const widths = { exit: 112, today: 222, spend: 333, account: 111 }
+    expect(buildVmTableGridTemplate(false, null, widths, order)).toBe(
+      'minmax(240px,max-content) 112px minmax(178px,auto) minmax(130px,auto) 222px 333px 76px'
     )
-    const moved = moveCol(order, 'exit', 'spend', 'after')
-    expect(
-      buildVmTableGridTemplate(false, null, widths, true, moved)
-    ).toContain('107px 333px 112px 222px')
-    const hidden = buildVmTableGridTemplate(false, null, widths, false, moved)
-    expect(hidden).not.toContain('111px')
-    expect(hidden).not.toContain('112px')
-    expect(hidden).toContain('107px 333px 222px')
-    for (const pinned of [false, true]) {
-      expect(buildVmTableMinWidth(true, 320, widths, pinned, moved)).toBe(
-        buildVmTableMinWidth(true, 320, widths, pinned)
-      )
-    }
+    const moved = moveCol(order, 'spend', 'exit', 'before')
+    expect(buildVmTableGridTemplate(true, 320, widths, moved)).toBe(
+      '40px 320px 333px 112px minmax(178px,auto) minmax(130px,auto) 222px 76px'
+    )
+    const hidden = moved.filter((id) => id !== 'exit')
+    expect(buildVmTableGridTemplate(false, 320, widths, hidden)).not.toContain(
+      '112px'
+    )
   })
 
   it('reads and writes account, exit and sched widths with the existing clamp and rejects unknown keys', () => {
@@ -368,44 +440,48 @@ describe('VM table column layout', () => {
 
   it('renders reordered header labels and first-row contents in the same order with every visible resizer', () => {
     const order = moveCol([...DEFAULT_COL_ORDER], 'spend', 'today', 'before')
-    const html = withStorage(
-      { ...PINNED, [COL_ORDER_STORAGE_KEY]: JSON.stringify(order) },
+    const markup = withStorage(
+      { ...ALL_COLS, [COL_ORDER_STORAGE_KEY]: JSON.stringify(order) },
       () => render({ total_cost: 987, today_requests: 123 })
     )
-    const headers = [
-      ...html.matchAll(/role="columnheader" data-col-id="([^"]+)"/g),
-    ].map((m) => m[1])
-    const row = html.split('data-vm-row="true"')[1]
-    const cells = [...row.matchAll(/role="cell" data-col-id="([^"]+)"/g)].map(
-      (m) => m[1]
-    )
-    expect(headers).toEqual(order)
-    expect(cells).toEqual(order)
-    expect(html.indexOf('全周期总消耗</button>')).toBeLessThan(
-      html.indexOf('今日请求数</button>')
-    )
-    const contents = firstRowCells(html)
-    expect(contents[2 + order.indexOf('spend')]).toContain('$987.00')
-    expect(contents[2 + order.indexOf('today')]).toBe('123</div>')
-    for (const id of order) {
-      expect(html).toContain(`data-col-resizer="${id}" draggable="false"`)
+    const row = markup.split('data-vm-row="vm-01"')[1]
+    expect(headersOf(markup)).toEqual(order)
+    expect(
+      [...row.matchAll(/role="cell" data-col-id="([^"]+)"/g)].map((m) => m[1])
+    ).toEqual(order)
+    expect(cellOf(markup, 'spend')).toContain('$987.00')
+    expect(cellOf(markup, 'today')).toContain('>123<')
+    for (const id of ['first', ...order]) {
+      expect(markup).toContain(`data-col-resizer="${id}" draggable="false"`)
     }
     expect(
-      html.match(/aria-keyshortcuts="Alt\+ArrowLeft Alt\+ArrowRight"/g)
+      markup.match(/aria-keyshortcuts="Alt\+ArrowLeft Alt\+ArrowRight"/g)
     ).toHaveLength(order.length)
-    expect(html).toContain('还原列布局')
     for (const raw of ['{bad', '{}', 'null', '"total"']) {
-      const fallback = withStorage(
-        { ...PINNED, [COL_ORDER_STORAGE_KEY]: raw },
-        () => render()
-      )
       expect(
-        [
-          ...fallback.matchAll(/role="columnheader" data-col-id="([^"]+)"/g),
-        ].map((m) => m[1])
+        headersOf(
+          withStorage({ ...ALL_COLS, [COL_ORDER_STORAGE_KEY]: raw }, () =>
+            render()
+          )
+        )
       ).toEqual(DEFAULT_COL_ORDER)
-      expect(fallback).not.toContain('还原列布局')
     }
+  })
+
+  it('默认收起四列，平台专属列的表头跟着平台走', () => {
+    expect(headersOf(render())).toEqual(
+      DEFAULT_COL_ORDER.filter((id) => !OPTIONAL_COLS.includes(id))
+    )
+    const label = (scope: string) =>
+      render({}, { scope }).match(
+        /data-col-id="fable"[^>]*><button[^>]*>([^<]+)</
+      )?.[1]
+    expect(['all', 'claude', 'gpt', 'gemini'].map(label)).toEqual([
+      'Fable / 降级 / 模型',
+      'Fable 剩余',
+      '模型降级',
+      '模型系列剩余',
+    ])
   })
 })
 
@@ -496,9 +572,7 @@ describe('VM scheduling priority', () => {
       }
       const list = render(vm)
       expect(list).toContain('>调度 · 优先级<div role="separator"')
-      expect(list).toMatch(
-        /text-blue-800[^"]*shadow-\[inset_0_0_0_1px_currentColor\][^"]*"[^>]*>P8</
-      )
+      expect(cellOf(list, 'sched')).toContain('<b>P8</b> <small>手动</small>')
       expect(list).not.toMatch(/等级|权重/)
 
       const detail = renderToStaticMarkup(
@@ -525,58 +599,50 @@ describe('VM scheduling priority', () => {
 })
 
 describe('VM row interaction and health', () => {
-  it.each(['m', 'l'] as const)(
-    'shows quota notices in the visible %s card body',
-    (size) => {
-      const cases = [
-        {
-          state: 'partial',
-          snapshot_state: 'fresh',
-          label: '部分模型受限（1/2）',
+  it('抽屉里写明 Gemini 的额度状态', () => {
+    const cases = [
+      {
+        state: 'partial',
+        snapshot_state: 'fresh',
+        label: '部分模型受限（1/2）',
+      },
+      { state: 'unknown', snapshot_state: 'fresh', label: '额度状态未知' },
+      {
+        state: 'unknown',
+        snapshot_state: 'stale',
+        label: '额度快照已过期，待刷新',
+      },
+    ] as const
+    for (const { state, snapshot_state, label } of cases) {
+      const vm = geminiSlot({
+        id: 'quota-gemini',
+        name: 'Gemini',
+        proxy_id: 'proxy-01',
+        auth_state: 'authorized',
+        auth_method: 'oauth',
+        runtime_ready: false,
+        billing_ready: false,
+        proxy_ready: true,
+        kernel_version: '0.3.0',
+        created_at: null,
+        updated_at: null,
+        models_discovered: true,
+        models: ['gemini-4-neon-high', 'gemini-4-flash'],
+        account: null,
+        quota_status: {
+          state,
+          snapshot_state,
+          model_count: 2,
+          exhausted_models: state === 'partial' ? ['gemini-4-neon-high'] : [],
+          unknown_count: state === 'unknown' ? 1 : 0,
+          reset_at: null,
+          checked_at: null,
         },
-        { state: 'unknown', snapshot_state: 'fresh', label: '额度状态未知' },
-        {
-          state: 'unknown',
-          snapshot_state: 'stale',
-          label: '额度快照已过期，待刷新',
-        },
-      ] as const
-      for (const { state, snapshot_state, label } of cases) {
-        const vm = geminiSlot({
-          id: 'quota-gemini',
-          name: 'Gemini',
-          proxy_id: 'proxy-01',
-          auth_state: 'authorized',
-          auth_method: 'oauth',
-          runtime_ready: false,
-          billing_ready: false,
-          proxy_ready: true,
-          kernel_version: '0.3.0',
-          created_at: null,
-          updated_at: null,
-          models_discovered: true,
-          models: ['gemini-4-neon-high', 'gemini-4-flash'],
-          account: null,
-          quota_status: {
-            state,
-            snapshot_state,
-            model_count: 2,
-            exhausted_models: state === 'partial' ? ['gemini-4-neon-high'] : [],
-            unknown_count: state === 'unknown' ? 1 : 0,
-            reset_at: null,
-            checked_at: null,
-          },
-        })
-        const markup = renderToStaticMarkup(
-          <QueryClientProvider client={new QueryClient()}>
-            <VmRack vms={[vm]} size={size} filter='all' />
-          </QueryClientProvider>
-        )
-        // Attribute-only title text is not visible or accessible on touch cards.
-        expect(markup.replace(/<[^>]*>/g, '')).toContain(label)
-      }
+      })
+      // 只写在 title 里的，触屏上看不到，也读不出来。
+      expect(textOf(html(<Drawer vm={vm} />))).toContain(label)
     }
-  )
+  })
 
   it('shows family limits and the waiting children on a Claude root seat', () => {
     const vm: Vm = {
@@ -625,28 +691,26 @@ describe('VM row interaction and health', () => {
     expect(editor).toMatch(/<select[^>]*aria-label="每个主会话的子代理上限"/)
     expect(editor).toContain('<option value="20">20</option>')
   })
-  it('opens detail from a left button and exposes a separate expand control', () => {
-    const html = render()
-    expect(html).toContain('aria-label="打开 vm-01 详情页"')
-    expect(html).toContain('aria-expanded="false"')
-    expect(html).toContain('aria-controls="vm-row-detail-vm-01"')
-    expect(html).not.toContain('role="button"')
+  it('names the slot with a real button and keeps the row itself out of the tab order', () => {
+    const row = render().split('data-vm-row="vm-01"')[1]
+    expect(row).toContain('<button type="button" data-vm-open="vm-01"')
+    expect(row).not.toContain('role="button"')
+    expect(row).not.toContain('aria-expanded')
   })
 
   it('shows request success rate and never infers health without requests', () => {
     const buckets = Array.from({ length: 48 }, (_, i): [number, number] =>
       i === 47 ? [99, 1] : [0, 0]
     )
-    const html = render({ health_24h: buckets })
-    expect(html).toContain('>99.0%</b>')
-    expect(html).toContain('>99/100</span>')
+    const health = cellOf(render({ health_24h: buckets }), 'health')
+    expect(health).toContain('title="近 24h 成功 99 / 总数 100">99.0%</b>')
     expect(render({ health_24h: null })).toContain('24h 无请求')
     expect(render({ health_24h: null })).not.toContain('主机内存紧张')
   })
 })
 
 describe('VM account column kernel label', () => {
-  it('shares the VM table and rack with a host Gemini account without VM controls or fake readiness', () => {
+  it('shares the VM table and list with a host Gemini account without VM controls or fake readiness', () => {
     const gemini = geminiSlot({
       id: 'gemini-fixture',
       name: 'Gemini account',
@@ -668,48 +732,28 @@ describe('VM account column kernel label', () => {
     expect(filterVms([gemini], '', 'all', 'claude')).toEqual([])
 
     const openai = { id: 'vm-02', platform: 'openai', has_token: true }
-    const renderSlots = (nodes: ReactNode) =>
-      renderToStaticMarkup(
-        <QueryClientProvider client={new QueryClient()}>
-          {nodes}
-        </QueryClientProvider>
-      )
-    const table = renderSlots(<VmTable vms={[openai, gemini]} />)
+    const table = html(<Table vms={[openai, gemini]} />)
     expect(table).toContain('aria-label="openai"')
     expect(table).toContain('data-vm-table')
-    expect(table).toContain('Fable / 模型')
-    for (const label of [
-      'Gemini account',
-      '已完成官方 Google 授权',
-      '尚未拉取模型，不能调度',
-      'px-011f7746',
-      '待拉取',
-    ]) {
-      expect(table).toContain(label)
+    expect(cellOf(table, 'fable', gemini.id)).toContain('模型待拉取')
+    const list = html(<Brief vms={[gemini]} />)
+    for (const view of [table, list]) {
+      expect(view).toContain('Gemini account')
+      expect(view).toContain('尚未拉取模型，不能调度')
+      expect(view).not.toContain('CRAGAnti')
+      expect(view).not.toContain('运行就绪')
+      expect(view).not.toContain('不适用')
     }
-    expect(table).not.toContain('CRAGAnti')
-    expect(table).not.toContain('宿主机')
-    expect(table).not.toContain('运行就绪')
+    expect(table).toContain('px-011f7746')
+    expect(cellOf(table, 'sched', gemini.id)).toContain('role="switch"')
+    // 眼下该做的是拉模型，不给一个打不开的调度开关。
+    expect(list).toContain('data-slot-action="detail"')
+    expect(list).toContain('去拉取模型')
 
-    const rack = renderSlots(<VmRack vms={[gemini]} filter='all' size='l' />)
-    for (const label of [
-      'Gemini account',
-      'CRAGGemini',
-      '宿主机',
-      '已完成官方 Google 授权',
-      '尚未拉取模型，不能调度',
-      'px-011f7746',
-    ]) {
-      expect(rack).toContain(label)
-    }
-    expect(rack).not.toContain('CRAGAnti')
-    expect(rack).not.toContain('运行就绪')
-    const hostOnly = renderSlots(<VmTable vms={[gemini]} />)
-    expect(hostOnly).toContain('role="switch"')
-    expect(hostOnly).not.toContain('24h 无请求')
-    expect(hostOnly).toContain('>模型<')
-    expect(hostOnly).not.toContain('模型 · 遥测')
-    expect(hostOnly).not.toContain('不适用')
+    const drawer = textOf(html(<Drawer vm={gemini} />))
+    expect(drawer).toContain('已完成官方 Google 授权')
+    expect(drawer).toContain('尚未拉取模型')
+    expect(drawer).toContain('px-011f7746')
   })
 
   it('renders a Gemini slot proxy with the same chip as a normal slot', () => {
@@ -746,12 +790,7 @@ describe('VM account column kernel label', () => {
       proxy: pool[0],
       proxy_id: 'px-011f7746',
     }
-    const chip = (vm: Vm) =>
-      renderToStaticMarkup(
-        <QueryClientProvider client={new QueryClient()}>
-          <VmRack vms={[vm]} filter='all' size='l' />
-        </QueryClientProvider>
-      ).match(/<div[^>]*bg-ok-1[^>]*>.*?<\/div>/)?.[0]
+    const chip = (vm: Vm) => cellOf(html(<Table vms={[vm]} />), 'exit', vm.id)
     const geminiChip = chip(gemini)
     expect(geminiChip).toContain('>1.2.3.4:1080</span>')
     expect(geminiChip).toContain('>88</span>')
@@ -766,7 +805,7 @@ describe('VM account column kernel label', () => {
     expect(namedChip).toContain('title="出口 A · 1.2.3.4:1080 · 88ms"')
   })
 
-  it('keeps Gemini rows and cards compact and hides stale eligibility after a newer verified run', () => {
+  it('hides stale eligibility after a newer verified run', () => {
     const verified = geminiSlot({
       id: 'verified-gemini',
       name: 'Verified Gemini',
@@ -800,28 +839,18 @@ describe('VM account column kernel label', () => {
         credits: [],
       },
     })
-    const html = (node: ReactNode) =>
-      renderToStaticMarkup(
-        <QueryClientProvider client={new QueryClient()}>
-          {node}
-        </QueryClientProvider>
-      )
-    const table = html(<VmTable vms={[verified]} />)
-    expect(table).toContain('data-vm-row')
-    expect(table).toMatch(/data-vm-row[^>]*class="[^"]*h-\[38px\]/)
-    expect(table).not.toContain('min-h-[38px]')
+    const drawer = html(<Drawer vm={verified} />)
+    expect(drawer).toContain('最近连通测试通过')
     for (const view of [
-      table,
-      html(<VmRack vms={[verified]} size='l' filter='all' />),
-      html(<VmRack vms={[verified]} size='s' filter='all' />),
+      drawer,
+      html(<Table vms={[verified]} />),
+      html(<Brief vms={[verified]} />),
     ]) {
-      expect(view).toContain('最近连通测试通过')
       expect(view).not.toContain('VALIDATION_REQUIRED')
-      expect(view).not.toContain('text-[color:var(--status-caution)]')
     }
   })
 
-  it('projects completed Gemini accounts into 可用/在池 while keeping pending, cancelled and failed out of 在池', () => {
+  it('projects Gemini accounts into 可用 and says how the last test went', () => {
     const candidate: NonNullable<Vm['gemini']> = {
       id: 'pending-gemini',
       name: 'Pending Gemini',
@@ -854,79 +883,68 @@ describe('VM account column kernel label', () => {
       })
     )
     const vms = [pending, cancelled, failed, verified]
-    expect(zoneCounts(vms)).toEqual({
-      available: 4,
-      unavailable: 0,
-    })
+    expect(vms.map(zoneOf)).toEqual(vms.map(() => 'available'))
     expect(filterVms(vms, '', 'available', 'gemini')).toEqual(vms)
     expect(filterVms(vms, '', 'unavailable', 'gemini')).toEqual([])
 
-    for (const view of [
-      <VmTable vms={vms} />,
-      <VmRack vms={vms} size='l' filter='all' />,
-      <VmRack vms={vms} size='s' filter='all' />,
-    ]) {
-      const html = renderToStaticMarkup(
-        <QueryClientProvider client={new QueryClient()}>
-          {view}
-        </QueryClientProvider>
-      )
-      expect(html).toContain('已配置 API Key')
-      expect(html).toContain('已发现 1 个模型')
-      expect(html).toContain('候选条件已满足')
-      expect(html).toContain('待验证')
-      expect(html).toContain('尚无测试或推理记录')
-      expect(html).toContain('最近连通测试已取消')
-      expect(html).toContain('最近连通测试通过')
-      expect(html).toContain('最近连通测试失败')
-      expect(html).toContain('Google 403：地区不受支持或账号受限')
-      expect(html).toContain('gemini-2.5-pro')
-      expect(html).not.toContain('无效凭证')
-      expect(html).not.toContain('近期推理完成')
-      expect(html).toContain('role="switch"')
-    }
+    const table = html(<Table vms={vms} />)
+    expect(table.match(/role="switch"/g)).toHaveLength(vms.length)
+    expect(table).toContain('按量计费')
+    expect(table).not.toContain('无效凭证')
 
-    const pulse = renderToStaticMarkup(
-      <FleetPulse vms={vms} filter='available' onFilter={() => undefined} />
+    const drawer = (vm: Vm) => textOf(html(<Drawer vm={vm} />))
+    expect(drawer(pending)).toContain('尚无测试或推理记录')
+    expect(drawer(cancelled)).toContain('最近连通测试已取消')
+    expect(drawer(verified)).toContain('最近连通测试通过')
+    expect(drawer(failed)).toContain('最近连通测试失败')
+    expect(drawer(failed)).toContain('Google 403：地区不受支持或账号受限')
+    for (const vm of vms) {
+      expect(drawer(vm)).toContain('已配置 API Key')
+      expect(drawer(vm)).toContain('已发现 1 个模型')
+    }
+    expect(drawer(verified)).toContain('gemini-2.5-pro')
+
+    const kpi = textOf(
+      html(<VmKpiBand vms={vms} kind='gemini' filter='all' onFilter={noop} />)
     )
-    expect(pulse).toContain('可用')
-    expect(pulse).not.toContain('受限')
+    expect(kpi).toMatch(/正常\s+4/)
+    expect(kpi).toMatch(/受限\s+0/)
   })
 
+  const kernel = (over: Partial<Vm>) =>
+    cellOf(
+      withStorage(ALL_COLS, () => render(over)),
+      'account'
+    )
+
   it.each(['wrap', 'cc'] as const)(
-    'renders %s as a silver standard kernel',
+    'names %s as the default kernel',
     (dataplane) => {
-      const html = render({ resolved_dataplane: dataplane })
-      expect(html).toMatch(/class="[^"]*bg-zinc-200[^"]*"[^>]*>默认<\/span>/)
-      expect(html).not.toContain('>crag</span>')
-      expect(html).toContain('account@example.com')
+      expect(kernel({ resolved_dataplane: dataplane })).toContain('默认内核')
     }
   )
 
-  it.each(['legacy', 'v2'] as const)(
-    'renders CRAG %s as orange crag',
-    (version) => {
-      const html = render({
-        resolved_dataplane: 'crag',
-        resolved_crag_kernel_version: version,
-      })
-      expect(html).toMatch(/class="[^"]*bg-orange-200[^"]*"[^>]*>crag<\/span>/)
-      expect(html).not.toContain('>默认</span>')
-    }
-  )
+  it.each(['legacy', 'v2'] as const)('names CRAG %s as crag', (version) => {
+    const cell = kernel({
+      resolved_dataplane: 'crag',
+      resolved_crag_kernel_version: version,
+    })
+    expect(cell).toContain('crag')
+    expect(cell).not.toContain('默认内核')
+  })
 
   it('uses the resolved route instead of the configured override', () => {
-    expect(render({ dataplane: 'wrap', resolved_dataplane: 'crag' })).toContain(
-      '>crag</span>'
+    expect(kernel({ dataplane: 'wrap', resolved_dataplane: 'crag' })).toContain(
+      'crag'
     )
-    expect(render({ dataplane: 'crag', resolved_dataplane: 'wrap' })).toContain(
-      '>默认</span>'
+    expect(kernel({ dataplane: 'crag', resolved_dataplane: 'wrap' })).toContain(
+      '默认内核'
     )
   })
 
   it('supports older responses without a resolved route', () => {
-    expect(render({ dataplane: 'crag' })).toContain('>crag</span>')
-    expect(render()).toContain('>默认</span>')
+    expect(kernel({ dataplane: 'crag' })).toContain('crag')
+    expect(kernel({})).toContain('默认内核')
   })
 
   it('shows the platform mark, stable VM number, email and enrollment independently of the auth scheme', () => {
@@ -937,57 +955,46 @@ describe('VM account column kernel label', () => {
       runtime_type: 'kvm',
       node_name: '测试集群',
     }
-    const html = render(vm)
-    expect(html).toContain('aria-label="anthropic"')
-    // 默认表行优先显示完整邮箱（不做 5...@5 破坏性截断），槽位编号 badge 可见。
-    expect(html).not.toMatch(/>accou\.\.\.@examp</)
-    expect(html).toContain('>account@example.com</span>')
-    expect(html).toContain('data-slot-code="vm-01"')
-    expect(html).toContain('account@example.com · kvm · oauth · 测试集群')
-    // 常显：完整邮箱和运行方式在单独的「账号」列里。
-    const pinned = withStorage(PINNED, () => render(vm))
-    for (const label of [
-      'vm-01',
-      'account@example.com',
-      'Max',
-      'kvm',
-      'oauth',
-      '测试集群',
-    ]) {
-      expect(pinned).toMatch(new RegExp(`>${label}</(?:span|div)>`))
-    }
-    expect(pinned).toContain('title="account@example.com"')
-    expect(html).not.toContain('订阅 未知')
-    expect(html).not.toContain('01·account')
-    expect(
-      withStorage(PINNED, () =>
-        render({
-          ...vm,
-          credential_mode: 'setup-token',
-          oauth_registration: 'oauth',
-        })
+    // 节点名只对能看节点的账号显示（revealNode），这里按管理员渲染。
+    const markup = withStorage(ALL_COLS, () =>
+      html(
+        <PanelCapabilitiesContext.Provider
+          value={{ readOnly: false, revealNode: true, canExport: true }}
+        >
+          <Table vms={[{ id: 'vm-01', email: 'account@example.com', ...vm }]} />
+        </PanelCapabilitiesContext.Provider>
       )
-    ).toContain('>oauth</span>')
-    expect(
-      withStorage(PINNED, () =>
-        render({
-          ...vm,
-          credential_mode: 'setup-token',
-          oauth_registration: 'console',
-        })
-      )
-    ).toContain('>console</span>')
-    expect(render({ platform: 'openai', has_token: true })).toContain(
-      'aria-label="openai"'
     )
-    expect(
-      withStorage(PINNED, () => render({ platform: 'openai', has_token: true }))
-    ).toContain('>local</span>')
+    const identity = cellOf(markup, 'id')
+    expect(identity).toContain('aria-label="anthropic"')
+    // 完整邮箱优先，不截成 5...@5；槽位编号另有徽章。
+    expect(identity).toContain('>account@example.com</button>')
+    expect(identity).toContain('data-slot-code="vm-01"')
+    expect(identity).toContain('Max')
+    expect(identity).toContain('>OAuth</span>')
+    const instance = cellOf(markup, 'account')
+    expect(instance).toContain('kvm')
+    expect(instance).toContain('测试集群')
+    expect(markup).not.toContain('订阅 未知')
+    expect(markup).not.toContain('01·account')
+
+    const enrollment = (oauth_registration: 'oauth' | 'console') =>
+      cellOf(
+        render({ ...vm, credential_mode: 'setup-token', oauth_registration }),
+        'id'
+      )
+    expect(enrollment('oauth')).toContain('>OAuth</span>')
+    expect(enrollment('console')).toContain('>Console</span>')
+    const openai = withStorage(ALL_COLS, () =>
+      render({ platform: 'openai', has_token: true })
+    )
+    expect(openai).toContain('aria-label="openai"')
+    expect(cellOf(openai, 'account')).toContain('>local</span>')
   })
 })
 
-describe('VM list summary and toggles', () => {
-  it('shows lifetime cost in table and matrix rows, dedupes group and fleet totals', () => {
+describe('VM list summary', () => {
+  it('shows lifetime cost per row and counts a shared account once in the total', () => {
     const shared: Vm = {
       id: 'slot-a',
       name: 'Slot A',
@@ -1016,54 +1023,58 @@ describe('VM list summary and toggles', () => {
       },
     }
     const vms = [shared, { ...shared, id: 'slot-b' }, independent]
-    const html = withStorage(
-      { 'kin.vm.heat-group': '1', 'kin.vm.list-group': '1' },
-      () =>
-        renderToStaticMarkup(
-          <QueryClientProvider client={new QueryClient()}>
-            <VmTable vms={vms} />
-            <VmHeatmapMatrix vms={vms} />
-            <VmOpsSummaryStrip vms={vms} />
-          </QueryClientProvider>
-        )
+    const table = html(<Table vms={vms} />)
+    expect(cellOf(table, 'spend', 'slot-a')).toContain('$21.50')
+    expect(cellOf(table, 'spend', 'slot-a')).toContain(
+      '单凭证全生命周期总消耗（按官方 API 列表价估算）'
     )
-    expect(html).toContain('data-col-id="spend"')
-    expect(html).toContain('data-vm-heat-card="slot-a"')
-    expect(html).toContain('凭证全生命周期统计')
-    expect(html).toContain('单凭证全生命周期总消耗（按官方 API 列表价估算）')
-    expect(html).toContain('$21.50')
-    expect(html).toContain('$4.25')
-    expect(html.match(/\$25\.75/g)?.length).toBeGreaterThanOrEqual(3)
-    expect(html).not.toContain('$7.25')
-    expect(html).toContain('42%')
-    expect(html).toMatch(/最高 .*?\$21\.50/)
+    expect(cellOf(table, 'spend', 'slot-c')).toContain('$4.25')
+    expect(cellOf(table, 'spend', 'slot-c')).toContain('凭证全生命周期统计')
+    expect(cellOf(table, '7d', 'slot-a')).toContain('>58%<')
+    expect(table).not.toContain('$7.25')
+    expect(
+      html(
+        <VmPosture
+          vms={vms}
+          kind='claude'
+          filter='all'
+          showGoogle
+          onFilter={noop}
+          onPlatform={noop}
+        />
+      )
+    ).toContain('$25.75')
   })
 
-  it('renders the fleet summary and both list toggles', () => {
+  it('renders the KPI band and keeps the restricted reason next to a slot that still counts as available', () => {
     const buckets = Array.from({ length: 48 }, (_, i): [number, number] =>
       i === 47 ? [9, 1] : [0, 0]
     )
-    const html = render({ health_24h: buckets, seats_used: 1, seats_max: 4 })
-    expect(html).toContain('aria-label="全局汇总"')
-    expect(html).toContain('>可用</div>')
-    expect(html).toContain('>今日请求数</button>')
-    expect(html).toContain('>近 24h 请求</div>')
-    expect(html).not.toContain('>24h 请求')
-    expect(html).toContain('北京时间今日 0')
-    expect(html).toContain('>全周期总消耗</button>')
-    expect(html).toContain('>全周期总消耗</div>')
-    expect(html).not.toContain('data-col-id="total"')
-    expect(html).not.toContain('7 天窗口花费')
-    expect(html).not.toContain('7D 花费')
-    expect(html).not.toContain('>今日</div>')
-    expect(html).toContain('>90.0%</b>')
-    expect(html).toContain('失败 1')
-    expect(html).toMatch(/aria-pressed="false"[^>]*>.*按状态分组/)
-    expect(html).toMatch(/aria-pressed="false"[^>]*>.*次要信息常显/)
-    expect(html).toContain('data-pin="false"')
+    const kpi = textOf(
+      html(
+        <VmKpiBand
+          vms={[
+            {
+              id: 'vm-01',
+              health_24h: buckets,
+              seats_used: 1,
+              seats_max: 4,
+              inflight: 1,
+              queue_depth: 2,
+            },
+          ]}
+          kind='claude'
+          filter='all'
+          onFilter={noop}
+        />
+      )
+    ).replace(/\s+/g, ' ')
+    expect(kpi).toContain('24h 请求 10 90.0%')
+    expect(kpi).toContain('占位 1 / 4')
+    expect(kpi).toContain('请求中 1')
+    expect(kpi).toContain('槽内排队 2')
+    expect(kpi).toContain('Fable 平均剩余')
 
-    // Regression guard for vm-rack-blade.tsx:660: restricted slot lives in available zone
-    // and must still render its inline restricted reason badge in VmRack, plus weight draft/patch.
     const restrictedSlot: Vm = {
       id: 'vm-res-1',
       name: 'Restricted 1',
@@ -1076,12 +1087,12 @@ describe('VM list summary and toggles', () => {
       utilization_5h: 0.2,
       utilization_7d: 0.3,
     }
-    const rackHtml = renderToStaticMarkup(
-      <QueryClientProvider client={new QueryClient()}>
-        <VmRack vms={[restrictedSlot]} filter='all' size='l' />
-      </QueryClientProvider>
-    )
-    expect(rackHtml).toContain('受限 · 429 限流')
+    for (const view of [
+      html(<Brief vms={[restrictedSlot]} />),
+      html(<Table vms={[restrictedSlot]} />),
+    ]) {
+      expect(view).toMatch(/data-state="restricted"[^>]*>429 限流</)
+    }
 
     const baseDraft = draftOf({ id: 'vm-w', weight: 10 })
     expect(baseDraft.weight).toEqual({ own: false, value: 10 })
@@ -1100,49 +1111,30 @@ describe('VM list summary and toggles', () => {
       )
     ).toEqual({ weight: null })
   })
-})
 
-describe('Codex rack concurrency', () => {
-  function rack(size: 's' | 'm' | 'l', fields: Partial<Vm>) {
-    const vm: Vm = {
-      id: 'vm-c1',
-      platform: 'openai',
-      has_token: true,
-      seats_max: null,
-      seats_used: null,
-      session_active: 3,
-      session_max: 8,
-      ...fields,
-    }
-    return renderToStaticMarkup(
-      <QueryClientProvider client={new QueryClient()}>
-        <VmRack vms={[vm]} filter='all' size={size} />
-      </QueryClientProvider>
+  it('Codex 的请求中取在途请求，不拿保留的会话充数', () => {
+    const cell = (fields: Partial<Vm>) =>
+      cellOf(
+        render({
+          platform: 'openai',
+          has_token: true,
+          session_active: 3,
+          session_max: 8,
+          ...fields,
+        }),
+        'inflight'
+      )
+    expect(cell({ inflight: 1, max_concurrency: 4 })).toMatch(
+      /title="当前执行中请求 1\/4">1</
     )
-  }
-
-  it.each(['s', 'm', 'l'] as const)(
-    'shows in-flight requests rather than retained sessions on %s cards',
-    (size) => {
-      const html = rack(size, { inflight: 1, max_concurrency: 4 })
-      expect(html).toContain('在途请求 1/4')
-      expect(html).toContain('>1</b>/4')
-      expect(html).toContain('width:25%')
-    }
-  )
-
-  it('distinguishes idle from missing readings and caps the bar, not the count', () => {
-    expect(rack('s', { inflight: 0, max_concurrency: 1 })).toContain('>0</b>/1')
-    expect(rack('s', { max_concurrency: 4 })).toContain('—/4')
-    expect(rack('s', { inflight: 2 })).not.toContain('在途请求 2/')
-    const busy = rack('s', { inflight: 3, max_concurrency: 2 })
-    expect(busy).toContain('>3</b>/2')
-    expect(busy).not.toContain('width:150%')
+    expect(cell({ inflight: 0, max_concurrency: 1 })).toContain('请求 0/1')
+    expect(cell({ inflight: 2 })).toContain('请求 2/不限')
+    expect(cell({ inflight: 3, max_concurrency: 2 })).toMatch(/请求 3\/2">3</)
   })
 })
 
 describe('Gemini VM page full UI alignment', () => {
-  it('renders Gemini OAuth quota windows, health, seats, cost ledger, pulse, row detail, and sorting', async () => {
+  it('renders Gemini OAuth quota windows, health, seats, cost ledger, posture, drawer, and sorting', () => {
     const buckets = Array.from({ length: 48 }, (_, i): [number, number] =>
       i === 47 ? [19, 1] : [0, 0]
     )
@@ -1251,7 +1243,6 @@ describe('Gemini VM page full UI alignment', () => {
     })
 
     // Quota & state mapping
-    expect(bladeState(gemini)).toBe('live')
     expect(vmWindows(gemini).map((w) => [w.key, w.pct])).toEqual([
       ['5h', 75],
       ['7d', 40],
@@ -1259,81 +1250,65 @@ describe('Gemini VM page full UI alignment', () => {
     expect(gemini.seats_used).toBe(1)
     expect(gemini.seats_max).toBe(10)
 
-    const renderNode = (node: ReactNode) =>
-      renderToStaticMarkup(
-        <QueryClientProvider client={new QueryClient()}>
-          {node}
-        </QueryClientProvider>
-      )
-
-    // 1. Table aligns every column + summary bar without "普通槽" split copy or Fable "不适用"
-    const table = renderNode(<VmTable vms={[gemini]} />)
-    expect(table).toContain('>95.0%</b>')
-    expect(table).toContain('>75%</span>')
-    expect(table).toContain('>40%</span>')
-    expect(table).toContain('>模型<')
-    expect(table).not.toContain('模型 · 遥测')
-    expect(table).toContain('>可用 1/2 模型</span>')
+    // 1. 表格每一列都有数，不写「不适用」；额度写剩余
+    const table = html(<Table vms={[gemini]} />)
+    const cell = (col: string) => cellOf(table, col, gemini.id)
+    expect(cell('health')).toContain('>95.0%</b>')
+    expect(cell('fable')).toContain('可用 1/2 模型')
+    expect(cell('seats')).toContain('1/10')
+    expect(cell('spend')).toContain('$28.90')
+    expect(cell('id')).toContain('Pro')
+    expect(cell('id')).toContain('>gem@example.com</button>')
     expect(table).not.toContain('不适用')
     expect(table).not.toContain('CRAGAnti')
-    expect(table).toContain('1/1')
-    expect(table).toContain('$28.90')
+    expect(table).not.toContain('普通槽')
     expect(table).not.toContain('$12.34')
-    expect(table).toContain('>Pro</span>')
-    expect(table).toContain('>gem@example.com</span>')
-    expect(table).not.toContain('普通槽 24h')
 
-    // 2. Grid L and S cards render aligned quota bars, cost ledger, seats, and Gemini stripe
-    const rackStream = await renderToReadableStream(
-      <QueryClientProvider client={new QueryClient()}>
-        <VmRack vms={[gemini]} filter='all' size='l' />
-      </QueryClientProvider>
-    )
-    await rackStream.allReady
-    const rackL = await new Response(rackStream).text()
-    expect(rackL).toContain('--tier-gemini-solid')
-    expect(rackL).toContain('75%')
-    expect(rackL).toContain('40%')
-    expect(rackL).toContain('$1.25')
-    expect(rackL).toContain('$12.34')
-    expect(rackL).toContain('$28.90')
-    expect(rackL).toContain('刷新数据')
-    expect(rackL).toContain('拉取模型')
-    expect(rackL).toContain('在途')
+    // 2. 简明巡检的一行：额度、成功率、今日费用、在途
+    const row = html(<Brief vms={[gemini]} />)
+    expect(row).toContain('>95.0%</b>')
+    expect(row).toContain('>$3.45</b>')
+    expect(row).toContain('在途')
+    expect(row).toContain('>1/10</span>')
 
-    const rackS = renderNode(<VmRack vms={[gemini]} filter='all' size='s' />)
-    expect(rackS).toContain('--tier-gemini-solid')
-    expect(rackS).toContain('$29')
-
-    // 3. FleetPulse includes Gemini headroom, today spend, and 7d success rate
-    const pulse = renderNode(
-      <FleetPulse vms={[gemini]} filter='all' onFilter={() => undefined} />
-    )
-    expect(pulse).toContain('60%')
-    expect(pulse).toContain('$3.45')
-    expect(pulse).toContain('95.0%')
-    expect(pulse).toContain('38 成 · 2 败')
-    expect(pulse).not.toContain('普通槽')
-
-    // 4. Expanded VmRowDetail renders all 3 cards + multi-group quota breakdown
-    const detail = renderNode(
-      <VmRowDetail
-        id='row-gem-pro-1'
-        vm={gemini}
-        now={Date.parse('2030-01-01T02:00:00Z')}
-        onOpenDetail={() => undefined}
+    // 3. 顶部汇总把 Gemini 的费用和成功率算进去
+    const posture = html(
+      <VmPosture
+        vms={[gemini]}
+        kind='gemini'
+        filter='all'
+        showGoogle
+        onFilter={noop}
+        onPlatform={noop}
       />
     )
-    expect(detail).toContain('请求健康')
-    expect(detail).toContain('用量窗口')
-    expect(detail).toContain('共享额度分组明细')
-    expect(detail).toContain('Claude / 3P')
-    expect(detail).toContain('Gemini Argon')
-    expect(detail).toContain('成本')
-    expect(detail).toContain('$3.45')
+    expect(posture).toContain('$3.45')
+    expect(posture).toContain('95.0%')
+    expect(posture).toContain('有读数 <b>1</b>')
+    expect(posture).not.toContain('普通槽')
+
+    // 4. 抽屉列出多组共享额度、成本和窗口剩余
+    const now = Date.parse('2030-01-01T02:00:00Z')
+    const drawer = html(<Drawer vm={gemini} now={now} />)
+    for (const label of [
+      '请求健康',
+      '额度窗口',
+      '共享额度分组明细',
+      'Claude / 3P',
+      'Gemini Argon',
+      '成本',
+      '$1.25',
+      '$3.45',
+      '$12.34',
+      '$28.90',
+    ]) {
+      expect(drawer).toContain(label)
+    }
+    expect(textOf(drawer)).toMatch(/5H 剩余\s+25%/)
+    expect(textOf(drawer)).toMatch(/7D 剩余\s+60%/)
 
     // 5. SlotIdentity identifies Gemini instead of Claude; email-first with custom name in tooltip
-    const identity = renderNode(<SlotIdentity vm={gemini} compact />)
+    const identity = html(<SlotIdentity vm={gemini} compact />)
     expect(identity).toContain('>Gemini</span>')
     expect(identity).toContain('>gem@example.com</span>')
     expect(identity).toContain(
@@ -1364,39 +1339,29 @@ describe('Gemini VM page full UI alignment', () => {
       { ...gemini, id: 'gem-e1', slot_code: 'g-01', email: sampleEmail },
     ]
     for (const slot of allSlots) {
-      const tableShown = withStorage(PINNED, () =>
-        renderNode(<VmTable vms={[slot]} showSlotCode />)
-      )
-      expect(tableShown).toContain(`>${sampleEmail}</span>`)
-      expect(tableShown).toContain(`data-slot-code="${slot.slot_code}"`)
-      const tableHidden = withStorage(PINNED, () =>
-        renderNode(<VmTable vms={[slot]} showSlotCode={false} />)
-      )
-      expect(tableHidden).toContain(`>${sampleEmail}</span>`)
-      expect(tableHidden).not.toContain(`data-slot-code="${slot.slot_code}"`)
-
-      const rackLHtml = renderNode(
-        <VmRack vms={[slot]} filter='all' size='l' showSlotCode />
-      )
-      expect(rackLHtml).toContain(`>${sampleEmail}</div>`)
-      expect(rackLHtml).toContain(`data-slot-code="${slot.slot_code}"`)
-      expect(
-        renderNode(
-          <VmRack vms={[slot]} filter='all' size='s' showSlotCode={false} />
-        )
-      ).not.toContain(`data-slot-code="${slot.slot_code}"`)
+      const badge = `data-slot-code="${slot.slot_code}"`
+      const views = (showSlotCode: boolean) => [
+        html(<Table vms={[slot]} showSlotCode={showSlotCode} />),
+        html(<Brief vms={[slot]} showSlotCode={showSlotCode} />),
+      ]
+      for (const view of views(true)) {
+        expect(view).toContain(`>${sampleEmail}</button>`)
+        expect(view).toContain(badge)
+      }
+      for (const view of views(false)) {
+        expect(view).toContain(`>${sampleEmail}</button>`)
+        expect(view).not.toContain(badge)
+      }
       // SlotIdentity 邮箱优先，自定义名和编号放悬停 title
-      const slotIdentityHtml = renderNode(
-        <SlotIdentity vm={slot} compact showSlotCode />
-      )
-      expect(slotIdentityHtml).toContain(`>${sampleEmail}</span>`)
-      expect(slotIdentityHtml).toContain(`>${slot.slot_code}</span>`)
+      const slotIdentity = html(<SlotIdentity vm={slot} compact showSlotCode />)
+      expect(slotIdentity).toContain(`>${sampleEmail}</span>`)
+      expect(slotIdentity).toContain(`>${slot.slot_code}</span>`)
     }
 
-    // 5c. Expanded VmRowDetail shows CredentialLifecycleStrip when credential_lifecycle is attached
-    const detailWithLifecycle = renderNode(
-      <VmRowDetail
-        id='row-gem-lc'
+    // 5c. 有凭证生命周期时，抽屉的成本段接着写凭证累计
+    const lifecycle = html(
+      <Drawer
+        now={now}
         vm={{
           ...gemini,
           credential_lifecycle: {
@@ -1413,14 +1378,12 @@ describe('Gemini VM page full UI alignment', () => {
             total_cost: 28.9,
           },
         }}
-        now={Date.parse('2030-01-01T02:00:00Z')}
-        onOpenDetail={() => undefined}
       />
     )
-    expect(detailWithLifecycle).toContain('data-credential-lifecycle-strip')
-    expect(detailWithLifecycle).toContain('凭证累计')
-    expect(detailWithLifecycle).toContain('50 请求 (98.0%)')
-    expect(detailWithLifecycle).toMatch(/累计消耗.*\$28\.90/)
+    expect(lifecycle).toContain('data-credential-lifecycle-strip')
+    expect(lifecycle).toContain('凭证累计')
+    expect(lifecycle).toContain('50 请求 (98.0%)')
+    expect(lifecycle).toMatch(/累计消耗.*\$28\.90/)
 
     // 6. Probed Gemini participates in remain sort alongside normal slots
     const claudeLow: Vm = {
@@ -1470,15 +1433,16 @@ describe('Gemini VM page full UI alignment', () => {
       account: null,
     })
 
-    expect(bladeState(apiKeySlot)).toBe('live')
     expect(vmWindows(apiKeySlot)).toEqual([])
-    const rack = renderToStaticMarkup(
-      <QueryClientProvider client={new QueryClient()}>
-        <VmRack vms={[apiKeySlot]} filter='all' size='l' />
-      </QueryClientProvider>
-    )
-    expect(rack).toContain('API Key 按量计费')
-    expect(rack).toContain('$2.10')
+    const table = html(<Table vms={[apiKeySlot]} />)
+    expect(cellOf(table, '5h', 'gem-key-1')).toContain('>按量计费<')
+    expect(cellOf(table, 'spend', 'gem-key-1')).toContain('$2.10')
+    const row = html(<Brief vms={[apiKeySlot]} />)
+    expect(row).toContain('<b>按量计费</b>')
+    for (const view of [table, row, html(<Drawer vm={apiKeySlot} />)]) {
+      expect(view).not.toMatch(/剩余 \d+%/)
+      expect(view).not.toContain('class="ve-tr"')
+    }
   })
 
   it('renders Gemini scheduling switch, priority badge, restriction, paused, and owner states', () => {
@@ -1515,27 +1479,27 @@ describe('Gemini VM page full UI alignment', () => {
       owner_user_id: 'u-tenant-1',
     })
     expect(canReclaimVm(manualHigh)).toBe(true)
-    const tableManual = renderToStaticMarkup(
-      <QueryClientProvider client={new QueryClient()}>
-        <VmTable vms={[manualHigh]} />
-      </QueryClientProvider>
+    const sched = cellOf(
+      html(<Table vms={[manualHigh]} />),
+      'sched',
+      manualHigh.id
     )
-    expect(tableManual).toContain('role="switch"')
-    expect(tableManual).toContain('P8')
-    expect(tableManual).toContain('>手</small>')
+    expect(sched).toContain('role="switch"')
+    expect(sched).toContain('<b>P8</b> <small>手动</small>')
 
     const paused = geminiSlot({
       ...base,
       id: 'gem-off',
       schedulable: false,
     })
-    expect(zoneCounts([paused]).unavailable).toBe(1)
-    const tableOff = renderToStaticMarkup(
-      <QueryClientProvider client={new QueryClient()}>
-        <VmTable vms={[paused]} />
-      </QueryClientProvider>
-    )
-    expect(tableOff).toContain('手动关闭')
+    expect(zoneOf(paused)).toBe('unavailable')
+    for (const view of [
+      html(<Table vms={[paused]} />),
+      html(<Brief vms={[paused]} />),
+    ]) {
+      expect(view).toContain('已手动暂停调度')
+      expect(view).toContain('data-manual=""')
+    }
 
     const cooled = geminiSlot({
       ...base,
@@ -1546,7 +1510,8 @@ describe('Gemini VM page full UI alignment', () => {
         until: Date.now() + 120_000,
       },
     })
-    expect(zoneCounts([cooled]).available).toBe(1)
+    expect(zoneOf(cooled)).toBe('available')
+    expect(vmListState(cooled)).toBe('restricted')
     expect(cooled.restricted).toBe(true)
     expect(restrictionTitle(cooled)).toContain('账号冷却中')
 
@@ -1566,38 +1531,26 @@ describe('Gemini VM page full UI alignment', () => {
         open_ms: 60_000,
       },
     })
-    expect(zoneCounts([tripped]).available).toBe(1)
+    expect(zoneOf(tripped)).toBe('available')
     expect(tripped.restricted).toBe(true)
     expect(restrictionTitle(tripped)).toContain('熔断中')
   })
 })
 
 describe('VM table first-column resize and Gemini presentation', () => {
-  const renderTable = (node: ReactNode) =>
-    renderToStaticMarkup(
-      <QueryClientProvider client={new QueryClient()}>
-        {node}
-      </QueryClientProvider>
-    )
-
-  it('defaults first column to auto full display without 16-char clipLabel and exposes resize separator', () => {
+  it('defaults first column to auto full display and exposes a resize separator', () => {
     const longName = 'production-cluster-west-us-slot-0042'
-    const html = renderTable(
-      <VmTable vms={[{ id: 'vm-long', name: longName, has_token: true }]} />
+    const markup = html(
+      <Table vms={[{ id: 'vm-long', name: longName, has_token: true }]} />
     )
-    expect(html).toContain('data-first-col-mode="auto"')
-    expect(html).toContain(
-      'grid-template-columns:34px minmax(240px,max-content)'
-    )
-    expect(html).toContain(`>${longName}</span>`)
-    expect(html).not.toContain('production-clust…')
-    expect(html).toContain('role="separator"')
-    expect(html).toContain('aria-orientation="vertical"')
-    expect(html).toContain(
+    expect(markup).toContain('grid-template-columns:minmax(240px,max-content) ')
+    expect(markup).toContain(`>${longName}</button>`)
+    expect(markup).toContain('role="separator"')
+    expect(markup).toContain('aria-orientation="vertical"')
+    expect(markup).toContain(
       'aria-label="拖拽调整首列宽度，双击或按 Home 键恢复完整显示"'
     )
-    expect(html).toContain('tabindex="0"')
-    expect(html).not.toContain('还原首列宽度')
+    expect(markup).toContain('tabindex="0"')
   })
 
   it('persists custom first-column width, clamps bounds, supports keyboard steps and Home reset, and aligns selection offsets', () => {
@@ -1642,45 +1595,25 @@ describe('VM table first-column resize and Gemini presentation', () => {
     expect(store.has(FIRST_COL_STORAGE_KEY)).toBe(false)
     expect(readFirstColWidth(fakeStorage)).toBeNull()
 
-    expect(buildVmTableGridTemplate(false, 360)).toMatch(/^34px 360px /)
-    expect(buildVmTableGridTemplate(true, 360)).toMatch(/^34px 34px 360px /)
-    expect(buildVmTableMinWidth(false, 360)).toBe(1560)
-    expect(buildVmTableMinWidth(true, 360)).toBe(1594)
-    // 常显时多出「账号」「出口」两列，第 3 参 colWidths 与第 4 参 accountCol 互不冲突。
-    expect(buildVmTableGridTemplate(false, 360, {}, true)).toMatch(
-      /^34px 360px minmax\(96px,auto\) minmax\(96px,auto\) /
+    expect(buildVmTableGridTemplate(false, 360, {}, ['today'])).toBe(
+      '360px minmax(80px,auto) 76px'
     )
-    expect(buildVmTableMinWidth(false, 360, {}, true)).toBe(1752)
-
-    // Verify VmTable reads persisted localStorage width and renders reset button + aligned sticky offsets
-    const prevStorage = globalThis.localStorage
-    Object.defineProperty(globalThis, 'localStorage', {
-      configurable: true,
-      value: fakeStorage,
-    })
-    try {
-      writeFirstColWidth(360, fakeStorage)
-      const customHtml = renderTable(
-        <VmTable
-          vms={[{ id: 'vm-01', name: 'Long-Slot-Name-Alpha-01' }]}
-          selection={{
+    expect(buildVmTableGridTemplate(true, 360, {}, ['today'])).toBe(
+      '40px 360px minmax(80px,auto) 76px'
+    )
+    const custom = withStorage({ [FIRST_COL_STORAGE_KEY]: '360' }, () =>
+      render(
+        {},
+        {
+          selection: {
             selectedIds: new Set(),
-            onToggle: () => undefined,
-            onToggleMany: () => undefined,
-          }}
-        />
+            onToggle: noop,
+            onToggleMany: noop,
+          },
+        }
       )
-      expect(customHtml).toContain('data-first-col-mode="custom"')
-      expect(customHtml).toContain('grid-template-columns:34px 34px 360px')
-      expect(customHtml).toContain('min-width:max(100%, 1594px)')
-      expect(customHtml).toContain('left-[68px]')
-      expect(customHtml).toContain('还原首列宽度')
-    } finally {
-      Object.defineProperty(globalThis, 'localStorage', {
-        configurable: true,
-        value: prevStorage,
-      })
-    }
+    )
+    expect(custom).toContain('grid-template-columns:40px 360px ')
   })
 
   it('declutters Gemini first column, shows full email/geo/proxy/telemetry honestly, and replaces Fable 不适用', () => {
@@ -1781,57 +1714,62 @@ describe('VM table first-column resize and Gemini presentation', () => {
       },
     ])
 
-    // Pure Gemini list
-    const pureHtml = renderTable(<VmTable vms={[richSlot]} />)
-    expect(pureHtml).toContain('>West-US-Ultra-Main</span>')
-    expect(pureHtml).toContain('>alice.ultra.ops@gmail.com</span>')
-    expect(pureHtml).toContain('>Ultra 20x</span>')
-    expect(pureHtml).toContain('>US·CA</span>')
-    expect(pureHtml).toContain('>模型<')
-    expect(pureHtml).not.toContain('模型 · 遥测')
-    expect(pureHtml).not.toContain('遥测开')
-    expect(pureHtml).not.toContain('遥测关')
-    expect(pureHtml).toContain('>4 模型</span>')
-    expect(pureHtml).toContain(
+    const table = html(<Table vms={[richSlot]} />)
+    const identity = cellOf(table, 'id', richSlot.id)
+    expect(identity).toContain('>alice.ultra.ops@gmail.com</button>')
+    expect(identity).toContain('>West-US-Ultra-Main</span>')
+    expect(identity).toContain('Ultra 20x')
+    const exit = cellOf(table, 'exit', richSlot.id)
+    expect(exit).toContain('>US·CA</span>')
+    expect(exit).toContain('198.51.100.22')
+    const models = cellOf(table, 'fable', richSlot.id)
+    expect(models).toContain('>4 模型</span>')
+    expect(models).toContain(
       'gemini-2.5-pro、gemini-2.5-flash、claude-sonnet-4-6、gpt-5'
     )
-    expect(pureHtml).not.toContain('CRAGAnti')
-    expect(pureHtml).not.toContain('宿主机')
-    expect(pureHtml).not.toContain('无凭证')
-    expect(pureHtml).not.toContain('不适用')
+    for (const text of ['遥测', 'CRAGAnti', '无凭证', '不适用']) {
+      expect(table).not.toContain(text)
+    }
 
-    // Deduplicates when name equals email; hides telemetry badges even when explicitly false
-    const sameNameSlot = geminiSlot({
-      ...baseEnv,
-      id: 'gem-dedup',
-      name: 'alice.ultra.ops@gmail.com',
-      telemetry_enabled: false,
-      effective_telemetry_enabled: false,
-    })
-    const dedupHtml = renderTable(<VmTable vms={[sameNameSlot]} />)
-    expect(dedupHtml.match(/>alice\.ultra\.ops@gmail\.com</g)).toHaveLength(1)
-    expect(dedupHtml).not.toContain('遥测关')
-    expect(dedupHtml).not.toContain('遥测开')
+    // 名称和邮箱相同时只写一次
+    const sameName = html(
+      <Table
+        vms={[
+          geminiSlot({
+            ...baseEnv,
+            id: 'gem-dedup',
+            name: 'alice.ultra.ops@gmail.com',
+            telemetry_enabled: false,
+            effective_telemetry_enabled: false,
+          }),
+        ]}
+      />
+    )
+    expect(sameName.match(/>alice\.ultra\.ops@gmail\.com</g)).toHaveLength(1)
+    expect(sameName).not.toContain('遥测')
 
-    // Unknown telemetry must NOT be disguised as 遥测关; API Key shows API Key badge and 按量
-    const unknownTelemetryApiKey = geminiSlot({
-      ...baseEnv,
-      id: 'gem-apikey-unknown',
-      name: 'Gemini Key Unknown',
-      auth_method: 'api_key',
-      telemetry_enabled: null,
-      effective_telemetry_enabled: undefined,
-      account: null,
-      computer_profile: null,
-    })
-    const unknownHtml = renderTable(<VmTable vms={[unknownTelemetryApiKey]} />)
-    expect(unknownHtml).toContain('>API Key</span>')
-    expect(unknownHtml).toContain('>按量</span>')
-    expect(unknownHtml).not.toContain('遥测关')
-    expect(unknownHtml).not.toContain('遥测开')
-    expect(unknownHtml).not.toContain('不适用')
+    const apiKey = html(
+      <Table
+        vms={[
+          geminiSlot({
+            ...baseEnv,
+            id: 'gem-apikey-unknown',
+            name: 'Gemini Key Unknown',
+            auth_method: 'api_key',
+            telemetry_enabled: null,
+            effective_telemetry_enabled: undefined,
+            account: null,
+            computer_profile: null,
+          }),
+        ]}
+      />
+    )
+    expect(apiKey).toContain('API Key')
+    expect(apiKey).toContain('>按量计费<')
+    expect(apiKey).not.toContain('遥测')
+    expect(apiKey).not.toContain('不适用')
 
-    // Mixed list: Claude + Gemini uses "Fable / 模型" header, Claude keeps Fable, Gemini renders models
+    // Claude 和 Gemini 混排时共用一列：Claude 写 Fable 剩余，Gemini 写模型
     const claudeSlot: Vm = {
       id: 'vm-claude-1',
       name: 'Claude Primary',
@@ -1841,10 +1779,10 @@ describe('VM table first-column resize and Gemini presentation', () => {
       utilization_7d_oi: 0.45,
       usage_has_fable: true,
     }
-    const mixedHtml = renderTable(<VmTable vms={[claudeSlot, richSlot]} />)
-    expect(mixedHtml).toContain('Fable / 模型')
-    expect(mixedHtml).toContain('>45%</span>')
-    expect(mixedHtml).toContain('>4 模型</span>')
+    const mixed = html(<Table vms={[claudeSlot, richSlot]} />)
+    expect(mixed).toContain('Fable / 降级 / 模型')
+    expect(cellOf(mixed, 'fable', 'vm-claude-1')).toContain('>55%<')
+    expect(cellOf(mixed, 'fable', richSlot.id)).toContain('>4 模型</span>')
 
     // Partially exhausted Gemini account surfaces available/total models & tooltip details
     const partialExhaustedSlot = geminiSlot({
@@ -1877,13 +1815,13 @@ describe('VM table first-column resize and Gemini presentation', () => {
         reset_at: '2030-01-02T00:00:00Z',
       },
     })
-    const exhaustedHtml = renderTable(<VmTable vms={[partialExhaustedSlot]} />)
-    expect(exhaustedHtml).toContain('>可用 1/2 模型</span>')
-    expect(exhaustedHtml).toContain('gemini-2.5-pro：已耗尽')
-    expect(exhaustedHtml).toContain('gemini-2.5-flash：余 65%')
+    const exhausted = html(<Table vms={[partialExhaustedSlot]} />)
+    expect(exhausted).toContain('>可用 1/2 模型</span>')
+    expect(exhausted).toContain('gemini-2.5-pro：已耗尽')
+    expect(exhausted).toContain('gemini-2.5-flash：余 65%')
   })
 
-  it('renders compact Gemini status in VmRowDetail without sprawling computer profile, telemetry, or reset UI', () => {
+  it('renders compact Gemini status in the drawer without sprawling computer profile, telemetry, or reset UI', () => {
     const richSlot = geminiSlot({
       id: 'gem-detail-1',
       name: 'Detail Gemini',
@@ -1942,19 +1880,12 @@ describe('VM table first-column resize and Gemini presentation', () => {
       },
     })
 
-    const detailHtml = renderTable(
-      <VmRowDetail
-        id='row-gem-detail-1'
-        vm={richSlot}
-        now={Date.parse('2026-11-24T02:00:00Z')}
-        onOpenDetail={() => undefined}
-      />
-    )
-    expect(detailHtml).toContain('ops.ny@gmail.com')
+    const now = Date.parse('2026-11-24T02:00:00Z')
+    const detailHtml = html(<Drawer vm={richSlot} now={now} />)
     expect(detailHtml).toContain('Google AI Pro')
     expect(detailHtml).toContain('已发现 1 个模型')
     expect(detailHtml).toContain('请求健康')
-    expect(detailHtml).toContain('用量窗口')
+    expect(detailHtml).toContain('额度窗口')
     expect(detailHtml).toContain('成本')
     for (const removed of [
       '原生电脑画像与遥测',
@@ -1988,14 +1919,7 @@ describe('VM table first-column resize and Gemini presentation', () => {
       computer_profile: null,
       account: null,
     })
-    const legacyHtml = renderTable(
-      <VmRowDetail
-        id='row-gem-legacy-1'
-        vm={legacySlot}
-        now={Date.parse('2026-11-24T02:00:00Z')}
-        onOpenDetail={() => undefined}
-      />
-    )
+    const legacyHtml = html(<Drawer vm={legacySlot} now={now} />)
     expect(legacyHtml).toContain('尚未拉取模型')
     for (const removed of [
       '原生电脑画像',
@@ -2192,13 +2116,6 @@ describe('VM table first-column resize and Gemini presentation', () => {
 })
 
 describe('VM table tail data-column resize', () => {
-  const renderTable = (node: ReactNode) =>
-    renderToStaticMarkup(
-      <QueryClientProvider client={new QueryClient()}>
-        {node}
-      </QueryClientProvider>
-    )
-
   it('keeps the storage-key contract: widths live under kin.vm.col-widths, keyed by sort keys, and never touch the first-col key', () => {
     const store = new Map<string, string>()
     const fakeStorage = {
@@ -2243,37 +2160,21 @@ describe('VM table tail data-column resize', () => {
     expect(readDataColWidths(fakeStorage)).toEqual({})
   })
 
-  it('applies per-column overrides to the tail tracks and keeps selection alignment independent of the first column', () => {
-    const mid =
-      'minmax(170px,auto) minmax(190px,auto) minmax(104px,auto) minmax(104px,auto) minmax(104px,auto)'
-    // 默认模板：尾部按 DATA_COL_DEFAULTS 展开；中段三根配额列（5H/7D/Fable）
-    // 轨道必须保留，否则 16 个表头单元格会溢出到隐式轨道错位。
-    expect(buildVmTableGridTemplate(false, null)).toBe(
-      `34px minmax(240px,max-content) ${mid} ${DATA_COL_DEFAULTS.join(' ')}`
+  it('applies per-column overrides without shifting the other tracks', () => {
+    const order = ['5h', 'today', 'seats', 'queue']
+    const track = (widths: Record<string, number>, selection = false) =>
+      buildVmTableGridTemplate(selection, null, widths, order)
+    expect(track({})).toBe(
+      'minmax(240px,max-content) minmax(130px,auto) minmax(80px,auto) minmax(80px,auto) minmax(56px,auto) 76px'
     )
-    // 覆盖 today/seats 两列，其余保持默认按内容定宽。
+    expect(track({ today: 96, seats: 120 })).toBe(
+      'minmax(240px,max-content) minmax(130px,auto) 96px 120px minmax(56px,auto) 76px'
+    )
+    expect(track({ today: 96 }, true)).toMatch(/^40px minmax\(240px/)
+    // 每一列都有默认轨道，否则表头会溢出到隐式轨道而错位。
     expect(
-      buildVmTableGridTemplate(false, null, { today: 96, seats: 120 })
-    ).toBe(
-      `34px minmax(240px,max-content) ${mid} 96px 120px minmax(40px,auto) minmax(40px,auto) minmax(80px,auto) minmax(60px,auto) minmax(62px,auto) 56px`
-    )
-    // 勾选形态头部多一根 34px，数据列键位不受影响（对齐契约）。
-    expect(buildVmTableGridTemplate(true, 360, { today: 96 })).toBe(
-      `34px 34px 360px ${mid} 96px minmax(80px,auto) minmax(40px,auto) minmax(40px,auto) minmax(80px,auto) minmax(60px,auto) minmax(62px,auto) 56px`
-    )
-    // 常显账号/出口列与尾部自定义列宽同时启用时，轨道与最小宽度均准确对齐。
-    expect(buildVmTableGridTemplate(true, 360, { today: 96 }, true)).toBe(
-      `34px 34px 360px minmax(96px,auto) minmax(96px,auto) ${mid} 96px minmax(80px,auto) minmax(40px,auto) minmax(40px,auto) minmax(80px,auto) minmax(60px,auto) minmax(62px,auto) 56px`
-    )
-    // 最小宽度随覆盖同步增长。
-    expect(buildVmTableMinWidth(false, null, { today: 96, seats: 120 })).toBe(
-      buildVmTableMinWidth(false, null) + (96 - 76) + (120 - 80)
-    )
-    expect(
-      buildVmTableMinWidth(false, null, { today: 96, seats: 120 }, true)
-    ).toBe(buildVmTableMinWidth(false, null, {}, true) + (96 - 76) + (120 - 80))
-    // 键序与默认轨道一一对应（位置唯一映射表的契约）。
-    expect(DATA_COL_KEYS).toHaveLength(DATA_COL_DEFAULTS.length)
+      buildVmTableGridTemplate(false, null, {}, DEFAULT_COL_ORDER)
+    ).not.toContain('undefined')
   })
 
   it('renders a separator grip per tail data column and honors persisted widths', () => {
@@ -2290,21 +2191,20 @@ describe('VM table tail data-column resize', () => {
       },
     })
     try {
-      const html = renderTable(
-        <VmTable vms={[{ id: 'vm-1', name: '01', has_token: true }]} />
+      const markup = html(
+        <Table vms={[{ id: 'vm-1', name: '01', has_token: true }]} />
       )
       // 所有可见的可移动列各有一个把手，不含操作列与首列。
-      const grips = html.match(/data-col-resizer="(?!first")[^"]+"/g) ?? []
-      expect(grips).toHaveLength(DEFAULT_COL_ORDER.length - 2)
-      expect(html).toContain('data-col-resizer="today"')
-      expect(html).toContain(
+      const grips = markup.match(/data-col-resizer="(?!first")[^"]+"/g) ?? []
+      expect(grips).toHaveLength(
+        DEFAULT_COL_ORDER.length - OPTIONAL_COLS.length
+      )
+      expect(markup).toContain('data-col-resizer="today"')
+      expect(markup).toContain(
         'aria-label="拖拽调整该列宽度，双击或按 Home 键恢复默认"'
       )
       // 持久化宽度渲染为固定轨道。
-      expect(html).toContain(
-        'grid-template-columns:34px minmax(240px,max-content)'
-      )
-      expect(html).toMatch(/96px minmax\(80px,auto\) minmax\(40px,auto\)/)
+      expect(markup).toMatch(/ 96px minmax\(80px,auto\) minmax\(56px,auto\)/)
       // 键盘步进与 Home 重置。
       expect(nextDataColWidthForKey('ArrowRight', 96, 76)).toEqual({
         handled: true,
@@ -2371,57 +2271,33 @@ describe('VM list secondary info columns', () => {
     ],
   }
 
-  it('keeps Claude plan before email and moves all secondary badges into columns or the zero-width overlay', () => {
-    for (const pinned of [false, true]) {
-      const html = withStorage(pinned ? PINNED : {}, () => render(secondary))
-      const cells = firstRowCells(html)
-      const primary = cells[1].split('<span data-unpinned-exit-overlay')[0]
-      expect(primary.indexOf('>Pro</span>')).toBeGreaterThan(-1)
-      expect(primary.indexOf('>Pro</span>')).toBeLessThan(
-        primary.indexOf('>account@example.com</span>')
-      )
-      expect(primary).toContain('>slot-alpha</span>')
-      const secondaryMarkup = pinned
-        ? cells[2]
-        : cells[1].split('data-unpinned-exit-overlay="true"')[1]
-      for (const text of [
-        '当前内核',
-        '>crag</span>',
-        '>预热中</span>',
-        '布局节点池',
-        '供应商布局测试',
-        'data-subscription-expiry',
-      ]) {
-        expect(primary).not.toContain(text)
-        expect(secondaryMarkup).toContain(text)
-      }
-      expect(secondaryMarkup).toContain(
-        'aria-label="供应商 供应商布局测试，点击编辑"'
-      )
-      expect(secondaryMarkup).toMatch(/<button[^>]*data-subscription-expiry/)
-      expect(primary).not.toContain('data-proxy-chip')
-      expect(primary.replace(/<[^>]*>/g, '')).not.toContain('US-East-01')
-      expect(pinned ? cells[3] : secondaryMarkup).toContain('US-East-01')
-      if (pinned) {
-        expect(cells[2]).toContain('>kvm</span>')
-        expect(cells[2]).toContain('>oauth</span>')
-        expect(html).not.toContain('data-unpinned-exit-overlay')
-      } else {
-        expect(secondaryMarkup).not.toContain('absolute')
-        expect(secondaryMarkup).toContain('shrink-0')
-        expect(secondaryMarkup).toContain('overflow-x-auto')
-        for (const state of [
-          'group-hover',
-          'group-focus-within',
-          'group-aria-expanded',
-        ]) {
-          expect(secondaryMarkup).toContain(`${state}:opacity-100`)
-        }
-      }
+  it('次要信息各归各列，首列只留账号、套餐和自定义名', () => {
+    const markup = withStorage(ALL_COLS, () => render(secondary))
+    const cell = (col: string) => cellOf(markup, col)
+    expect(cell('id')).toContain('Pro')
+    expect(cell('id')).toContain('>account@example.com</button>')
+    expect(cell('id')).toContain('>slot-alpha</span>')
+    expect(cell('account')).toContain('crag')
+    expect(cell('account')).toContain('kvm')
+    expect(cell('sched')).toContain('预热中')
+    expect(cell('exit')).toContain('US-East-01')
+    expect(cell('exit')).toContain('42ms')
+    expect(cell('exit')).toContain('US-East-01 · 198.51.100.11:1080 · 42ms')
+    expect(cell('expiry')).toMatch(/<button[^>]*data-subscription-expiry/)
+    expect(cell('supplier')).toContain(
+      'aria-label="供应商 供应商布局测试，点击编辑"'
+    )
+    expect(cell('supplier')).toContain('布局节点池')
+    for (const text of ['US-East-01', '供应商布局测试', '布局节点池']) {
+      expect(cell('id')).not.toContain(text)
     }
+    // 收起这几列时，供应商和预热在简明巡检里仍看得到。
+    const row = html(<Brief vms={[{ id: 'vm-01', ...secondary }]} />)
+    expect(row).toContain('供应商布局测试')
+    expect(row).toContain('预热中')
   })
 
-  it('keeps Gemini plan before email and moves credits, API Key, geo and telemetry to secondary info', () => {
+  it('Gemini 的积分、测试标记、出口地区和到期日也有各自的位置', () => {
     const gemini = geminiSlot({
       id: 'gem-layout',
       name: 'Gemini 布局',
@@ -2453,101 +2329,44 @@ describe('VM list secondary info columns', () => {
         credits: [{ type: 'BONUS', amount: '1200' }],
       },
     })
-    for (const pinned of [false, true]) {
-      const html = withStorage(pinned ? PINNED : {}, () =>
-        render({ ...gemini, ...secondary, email: 'gem-layout@example.com' })
-      )
-      const cells = firstRowCells(html)
-      const primary = cells[1].split('<span data-unpinned-exit-overlay')[0]
-      expect(primary.indexOf('>Pro</span>')).toBeGreaterThan(-1)
-      expect(primary.indexOf('>Pro</span>')).toBeLessThan(
-        primary.indexOf('>gem-layout@example.com</span>')
-      )
-      expect(primary).toContain('title="Google AI Pro"')
-      const account = pinned
-        ? cells[2]
-        : cells[1].split('data-unpinned-exit-overlay="true"')[1]
-      const exit = pinned ? cells[3] : account
-      for (const text of [
-        'data-gemini-credits="1,200"',
-        '>API Key</span>',
-        '>预热中</span>',
-        '布局节点池',
-        '实验性 / Mock',
-        '供应商布局测试',
-        'data-subscription-expiry',
-      ]) {
-        expect(primary).not.toContain(text)
-        expect(account).toContain(text)
-      }
-      expect(primary).not.toContain('>US·CA</span>')
-      expect(exit).toContain('>US·CA</span>')
-      if (pinned) expect(account).not.toContain('>US·CA</span>')
-      expect(html).not.toContain('遥测开')
-      expect(html).not.toContain('遥测关')
-      expect(account).not.toContain('当前内核')
-      if (pinned) {
-        expect(account).not.toContain('gem-layout@example.com')
-        expect(html).not.toContain('data-unpinned-exit-overlay')
-      }
-    }
-  })
-
-  it('unpinned: hides inline email placeholders while keeping a zero-width hover exit chip and exit tooltip', () => {
-    const off = render(vm)
-    expect(off).not.toMatch(/role="columnheader"[^>]*>账号</)
-    expect(off).not.toMatch(/role="columnheader"[^>]*>出口</)
-    expect(off).not.toContain('title="account@example.com"')
-    expect(off).toContain(
-      'vm-01 · account@example.com · slot-alpha\naccount@example.com · kvm'
-    )
-    expect(off).toContain('出口 · US-East-01 · 198.51.100.11:1080 · 42ms')
-    // 不常显时徽章在行尾流式预留空间，避免压盖长邮箱，悬停/聚焦/展开时显现。
-    const overlayMatch = off.match(
-      /<span data-unpinned-exit-overlay="true"[^>]*>[\s\S]*?<\/span><\/div>/
-    )
-    expect(overlayMatch).not.toBeNull()
-    expect(overlayMatch![0]).not.toContain('absolute')
-    expect(overlayMatch![0]).toContain('shrink-0')
-    expect(overlayMatch![0]).toContain('group-hover:opacity-100')
-    expect(overlayMatch![0]).toContain('US-East-01')
-    expect(overlayMatch![0]).toContain('42ms')
-  })
-
-  it('pinned: renders dedicated account and exit columns with actual ProxyChip content and no duplicate overlay', () => {
-    const on = withStorage(PINNED, () => render(vm))
-    expect(on).toMatch(/role="columnheader"[^>]*>账号<div role="separator"/)
-    expect(on).toMatch(/role="columnheader"[^>]*>出口<div role="separator"/)
-    expect(on).toContain('title="account@example.com"')
-    expect(on).toContain('minmax(96px,auto) minmax(96px,auto)')
-    // 常显时不再在槽位格里重复渲染悬浮出口层。
-    expect(on).not.toContain('data-unpinned-exit-overlay')
-    // 出口单元格内真实渲染 ProxyChip 内容，而不只是表头。
-    const exitCellMatch = on.match(
-      /<div role="cell" data-col-id="exit" data-exit-cell="true"[^>]*>([\s\S]*?)<\/div><div role="cell"/
-    )
-    expect(exitCellMatch).not.toBeNull()
-    expect(exitCellMatch![1]).toContain('US-East-01')
-    expect(exitCellMatch![1]).toContain('42ms')
-    expect(exitCellMatch![1]).toContain(
-      'US-East-01 · 198.51.100.11:1080 · 42ms'
-    )
+    const slot = { ...gemini, ...secondary, email: 'gem-layout@example.com' }
+    const markup = withStorage(ALL_COLS, () => html(<Table vms={[slot]} />))
+    const cell = (col: string) => cellOf(markup, col, slot.id)
+    expect(cell('id')).toContain('>gem-layout@example.com</button>')
+    expect(cell('id')).toContain('title="Google AI Pro"')
+    expect(cell('id')).toContain('API Key')
+    expect(cell('id')).toContain('实验性 / Mock')
+    expect(cell('fable')).toContain('data-gemini-credits="1,200"')
+    expect(cell('exit')).toContain('>US·CA</span>')
+    expect(cell('expiry')).toContain('data-subscription-expiry')
+    expect(cell('supplier')).toContain('供应商布局测试')
+    expect(cell('account')).not.toContain('当前内核')
+    expect(markup).not.toContain('遥测')
   })
 
   it('a quota window the slot does not have shows a faint dash instead of 不适用', () => {
-    // 没凭证的槽没有 Fable 窗口。
-    const html = render({ ...vm, has_token: false })
-    expect(html).not.toContain('不适用')
-    expect(html).toContain('title="这个档位没有这项额度"')
+    const row = render({ ...vm, has_token: false })
+    expect(row).not.toContain('不适用')
+    expect(cellOf(row, 'fable')).toContain('>无凭证<')
+    const custom = render({
+      platform: 'openai',
+      has_token: true,
+      codex_usage: { windows: [{ id: '24h', label: '24h', used_percent: 10 }] },
+    })
+    // Codex 的自定义周期借用 5H 那一列，并写明是哪个周期。
+    expect(cellOf(custom, '5h')).toContain('>90%<')
+    expect(cellOf(custom, '5h')).toContain('24H')
+    expect(cellOf(custom, '7d')).toContain('title="这个档位没有这项额度"')
   })
 
   it('renders subscription expiry badge only when known and never shows 订阅 未知', () => {
-    const absent = render({ id: 'vm-no-sub', has_token: true })
+    const expiry = (over: Partial<Vm>) =>
+      withStorage(ALL_COLS, () => render(over))
+    const absent = expiry({ has_token: true })
     expect(absent).not.toContain('订阅 未知')
     expect(absent).not.toContain('data-subscription-expiry')
 
-    const present = render({
-      id: 'vm-with-sub',
+    const present = expiry({
       has_token: true,
       subscription_expires_at: '2099-12-31',
       subscription_expires_source: 'manual',
@@ -2556,14 +2375,11 @@ describe('VM list secondary info columns', () => {
     expect(present).toContain('99-12-31 ·')
   })
 
-  it('handles upgraded slots where vm.name === vm.slot_code or legacy numeric names across table, rack, summary, SlotIdentity, detail card, and name field', () => {
-    const renderView = (node: ReactNode) =>
-      renderToStaticMarkup(
-        <QueryClientProvider client={new QueryClient()}>
-          {node}
-        </QueryClientProvider>
-      )
-    const visibleText = (html: string) => html.replace(/<[^>]*>/g, ' ')
+  it('handles upgraded slots where vm.name === vm.slot_code or legacy numeric names across table, list, drawer, SlotIdentity, and name field', () => {
+    const views = (slot: Vm, showSlotCode: boolean) => [
+      html(<Table vms={[slot]} showSlotCode={showSlotCode} />),
+      html(<Brief vms={[slot]} showSlotCode={showSlotCode} />),
+    ]
 
     // 1. Upgraded bound slot: vm.id = "vm-31", vm.name = "vm-c-01", vm.slot_code = "vm-c-01"
     const boundUpgraded: Vm = {
@@ -2577,58 +2393,34 @@ describe('VM list secondary info columns', () => {
       has_token: true,
       lifetime_usage: { cost: 18.25, tokens: 200 },
     }
-    const tableBoundShow = renderView(
-      <VmTable vms={[boundUpgraded]} showSlotCode />
-    )
-    expect(tableBoundShow).toContain('data-slot-code="vm-c-01"')
-    expect(tableBoundShow).toContain('>codex.user@example.com</span>')
-    // 列表首列只出现 1 次 badge，无重复 vm-c-01 备注
-    expect(tableBoundShow.match(/>vm-c-01</g)).toHaveLength(1)
-    expect(tableBoundShow).toContain('最高 vm-c-01 $18.25')
-
-    const tableBoundHide = renderView(
-      <VmTable vms={[boundUpgraded]} showSlotCode={false} />
-    )
-    expect(tableBoundHide).toContain('>codex.user@example.com</span>')
-    expect(tableBoundHide).not.toContain('data-slot-code="vm-c-01"')
-    expect(visibleText(tableBoundHide)).not.toContain('vm-c-01')
-    expect(tableBoundHide).toContain('最高 codex.user@example.com $18.25')
-    expect(tableBoundHide).toContain('title="vm-c-01 · codex.user@example.com')
-
-    for (const size of ['l', 's'] as const) {
-      const rackShow = renderView(
-        <VmRack vms={[boundUpgraded]} filter='all' size={size} showSlotCode />
-      )
-      expect(rackShow).toContain('data-slot-code="vm-c-01"')
-      expect(rackShow).toContain('>codex.user@example.com</div>')
-      expect(visibleText(rackShow).match(/vm-c-01/g)).toHaveLength(1)
-
-      const rackHide = renderView(
-        <VmRack
-          vms={[boundUpgraded]}
-          filter='all'
-          size={size}
-          showSlotCode={false}
-        />
-      )
-      expect(rackHide).toContain('>codex.user@example.com</div>')
-      expect(rackHide).not.toContain('data-slot-code="vm-c-01"')
-      expect(visibleText(rackHide)).not.toContain('vm-c-01')
-      expect(rackHide).toContain('title="vm-c-01 · codex.user@example.com')
+    for (const view of views(boundUpgraded, true)) {
+      expect(view).toContain('data-slot-code="vm-c-01"')
+      expect(view).toContain('>codex.user@example.com</button>')
+      // 编号只出现一次，不再当成备注名重复
+      expect(textOf(view).match(/vm-c-01/g)).toHaveLength(1)
     }
+    for (const view of views(boundUpgraded, false)) {
+      expect(view).toContain('>codex.user@example.com</button>')
+      expect(view).not.toContain('data-slot-code="vm-c-01"')
+      expect(textOf(view)).not.toContain('vm-c-01')
+    }
+    // 隐藏后，编号在表格的悬停提示里还查得到
+    expect(views(boundUpgraded, false)[0]).toContain(
+      'title="vm-c-01 · codex.user@example.com · vm-31"'
+    )
 
-    const idBoundShow = renderView(
+    const idBoundShow = html(
       <SlotIdentity vm={boundUpgraded} compact showSlotCode />
     )
     expect(idBoundShow).toContain('data-slot-code="vm-c-01"')
     expect(idBoundShow).toContain('>codex.user@example.com</span>')
-    expect(visibleText(idBoundShow).match(/vm-c-01/g)).toHaveLength(1)
+    expect(textOf(idBoundShow).match(/vm-c-01/g)).toHaveLength(1)
 
-    const idBoundHide = renderView(
+    const idBoundHide = html(
       <SlotIdentity vm={boundUpgraded} compact showSlotCode={false} />
     )
     expect(idBoundHide).toContain('>codex.user@example.com</span>')
-    expect(visibleText(idBoundHide)).not.toContain('vm-c-01')
+    expect(textOf(idBoundHide)).not.toContain('vm-c-01')
     expect(idBoundHide).toContain(
       'title="vm-c-01 · codex.user@example.com · vm-31"'
     )
@@ -2653,55 +2445,30 @@ describe('VM list secondary info columns', () => {
       },
     ]
     for (const emptySlot of emptyVariants) {
-      const tShow = renderView(<VmTable vms={[emptySlot]} showSlotCode />)
-      expect(tShow).toContain('data-slot-code="vm-c-01"')
-      expect(visibleText(tShow).match(/vm-c-01/g)).toHaveLength(1)
-      expect(visibleText(tShow)).toContain('空槽')
-
-      const tHide = renderView(
-        <VmTable vms={[emptySlot]} showSlotCode={false} />
-      )
-      expect(tHide).not.toContain('data-slot-code="vm-c-01"')
-      expect(visibleText(tHide)).not.toContain('vm-c-01')
-      expect(visibleText(tHide)).not.toContain('vm-31')
-      expect(visibleText(tHide)).toContain('空槽')
-      expect(tHide).toContain('title="vm-c-01 · vm-31')
-
-      for (const size of ['l', 's'] as const) {
-        const rShow = renderView(
-          <VmRack vms={[emptySlot]} filter='all' size={size} showSlotCode />
-        )
-        expect(rShow).toContain('data-slot-code="vm-c-01"')
-        expect(visibleText(rShow).match(/vm-c-01/g)).toHaveLength(1)
-        expect(visibleText(rShow)).toContain('空槽')
-
-        const rHide = renderView(
-          <VmRack
-            vms={[emptySlot]}
-            filter='all'
-            size={size}
-            showSlotCode={false}
-          />
-        )
-        expect(rHide).not.toContain('data-slot-code="vm-c-01"')
-        expect(visibleText(rHide)).not.toContain('vm-c-01')
-        expect(visibleText(rHide)).toContain('空槽')
-        expect(rHide).toContain('title="vm-c-01 · vm-31"')
+      for (const view of views(emptySlot, true)) {
+        expect(view).toContain('data-slot-code="vm-c-01"')
+        expect(textOf(view).match(/vm-c-01/g)).toHaveLength(1)
+        expect(textOf(view)).toContain('空槽')
       }
+      for (const view of views(emptySlot, false)) {
+        expect(view).not.toContain('data-slot-code="vm-c-01"')
+        expect(textOf(view)).not.toContain('vm-c-01')
+        expect(textOf(view)).not.toContain('vm-31')
+        expect(textOf(view)).toContain('空槽')
+      }
+      expect(views(emptySlot, false)[0]).toContain('title="vm-c-01 · ')
 
-      const idShow = renderView(
-        <SlotIdentity vm={emptySlot} compact showSlotCode />
-      )
+      const idShow = html(<SlotIdentity vm={emptySlot} compact showSlotCode />)
       expect(idShow).toContain('data-slot-code="vm-c-01"')
-      expect(visibleText(idShow).match(/vm-c-01/g)).toHaveLength(1)
-      expect(visibleText(idShow)).toContain('空槽')
+      expect(textOf(idShow).match(/vm-c-01/g)).toHaveLength(1)
+      expect(textOf(idShow)).toContain('空槽')
 
-      const idHide = renderView(
+      const idHide = html(
         <SlotIdentity vm={emptySlot} compact showSlotCode={false} />
       )
       expect(idHide).not.toContain('data-slot-code="vm-c-01"')
-      expect(visibleText(idHide)).not.toContain('vm-c-01')
-      expect(visibleText(idHide)).toContain('空槽')
+      expect(textOf(idHide)).not.toContain('vm-c-01')
+      expect(textOf(idHide)).toContain('空槽')
       expect(idHide).toContain('title="vm-c-01 · vm-31"')
     }
 
@@ -2714,32 +2481,23 @@ describe('VM list secondary info columns', () => {
       platform: 'anthropic',
       has_token: true,
     }
-    const tokenHide = renderView(
-      <VmTable vms={[tokenNoEmail]} showSlotCode={false} />
-    )
-    expect(visibleText(tokenHide)).not.toContain('vm-a-02')
-    expect(visibleText(tokenHide)).toContain('未绑定邮箱')
-    expect(tokenHide).toContain('title="vm-a-02 · vm-02')
+    for (const view of views(tokenNoEmail, false)) {
+      expect(textOf(view)).not.toContain('vm-a-02')
+      expect(textOf(view)).toContain('未绑定邮箱')
+    }
 
     // 3. Genuine user custom name ("主号-Pro") is preserved alongside email-first & showSlotCode toggle
     const customBound: Vm = {
       ...boundUpgraded,
       name: '主号-Pro',
     }
-    const customBoundShow = renderView(
-      <VmTable vms={[customBound]} showSlotCode />
-    )
-    expect(customBoundShow).toContain('data-slot-code="vm-c-01"')
-    expect(customBoundShow).toContain('>codex.user@example.com</span>')
-    expect(customBoundShow).toContain('>主号-Pro</span>')
-
-    const customBoundHide = renderView(
-      <VmTable vms={[customBound]} showSlotCode={false} />
-    )
-    expect(customBoundHide).not.toContain('data-slot-code="vm-c-01"')
-    expect(visibleText(customBoundHide)).not.toContain('vm-c-01')
-    expect(customBoundHide).toContain('>codex.user@example.com</span>')
-    expect(customBoundHide).toContain('>主号-Pro</span>')
+    const [customShow] = views(customBound, true)
+    expect(customShow).toContain('data-slot-code="vm-c-01"')
+    expect(customShow).toContain('>codex.user@example.com</button>')
+    expect(customShow).toContain('>主号-Pro</span>')
+    const [customHide] = views(customBound, false)
+    expect(textOf(customHide)).not.toContain('vm-c-01')
+    expect(customHide).toContain('>主号-Pro</span>')
 
     const customUnbound: Vm = {
       id: 'vm-31',
@@ -2749,21 +2507,18 @@ describe('VM list secondary info columns', () => {
       platform: 'openai',
       family: 'codex',
     }
-    const customUnboundHide = renderView(
-      <VmTable vms={[customUnbound]} showSlotCode={false} />
-    )
-    expect(visibleText(customUnboundHide)).not.toContain('vm-c-01')
-    expect(customUnboundHide).toContain('>主号-Pro</span>')
+    for (const view of views(customUnbound, false)) {
+      expect(textOf(view)).not.toContain('vm-c-01')
+      expect(view).toContain('>主号-Pro</button>')
+    }
 
-    // 4. VmDetailCard & VmNameField do not repeat vm-c-01 as custom name while keeping real custom names
-    const detailCard = renderView(
-      <VmDetailCard vm={boundUpgraded} onOpenChange={() => undefined} />
-    )
-    expect(detailCard).toContain('data-slot-code="vm-c-01"')
-    expect(detailCard).toContain('>—</span>')
-    expect(detailCard).toContain('>vm-31</span>')
+    // 4. 抽屉和名称输入框不把编号当成自定义名
+    const drawer = html(<Drawer vm={boundUpgraded} />)
+    expect(drawer).toContain('data-slot-code="vm-c-01"')
+    expect(drawer).toContain('<dt>名称</dt><dd>—</dd>')
+    expect(drawer).toContain('>vm-31</span>')
 
-    const nameFieldAuto = renderView(
+    const nameFieldAuto = html(
       <VmNameField
         vm={boundUpgraded}
         canEdit
@@ -2775,7 +2530,7 @@ describe('VM list secondary info columns', () => {
     expect(nameFieldAuto).not.toContain('value="vm-c-01"')
     expect(nameFieldAuto).not.toContain('保存编号')
 
-    const nameFieldCustom = renderView(
+    const nameFieldCustom = html(
       <VmNameField
         vm={customBound}
         canEdit
@@ -2787,120 +2542,9 @@ describe('VM list secondary info columns', () => {
   })
 })
 
-describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () => {
-  it('persists VM page theme preference under kin.vm.page-theme and defaults invalid values to default', () => {
-    const store = new Map<string, string>()
-    const mem = {
-      getItem: (k: string) => store.get(k) ?? null,
-      setItem: (k: string, v: string) => {
-        store.set(k, v)
-      },
-    }
-    expect(readVmPageTheme(mem)).toBe('default')
-    writeVmPageTheme('ops', mem)
-    expect(store.get(VM_PAGE_THEME_STORAGE_KEY)).toBe('ops')
-    expect(readVmPageTheme(mem)).toBe('ops')
-    store.set(VM_PAGE_THEME_STORAGE_KEY, 'unknown-style')
-    expect(readVmPageTheme(mem)).toBe('default')
-  })
-
-  it('renders VmThemeSwitch, Style-3 heatmap matrix cards/sortbar/legend, and compact ops heatmap table cleanly', () => {
-    const switchHtml = renderToStaticMarkup(
-      <VmThemeSwitch theme='ops' onChange={() => undefined} />
-    )
-    expect(switchHtml).toContain('data-vm-theme-switch')
-    expect(switchHtml).toContain('data-vm-theme-option="default"')
-    expect(switchHtml).toContain('data-vm-theme-option="ops"')
-    expect(switchHtml).toMatch(
-      /aria-pressed="true"[^>]*data-vm-theme-option="ops"/
-    )
-    expect(switchHtml).toContain('>标准</button>')
-    expect(switchHtml).toContain('>热力矩阵</button>')
-
-    const healthyVm: Vm = {
-      id: 'vm-ops-1',
-      email: 'ops@example.com',
-      has_token: true,
-      utilization_5h: 0.42,
-      utilization_7d: 0.92,
-      seats_used: 2,
-      seats_max: 8,
-      schedulable: true,
-    }
-    const restrictedVm: Vm = {
-      id: 'vm-ops-2',
-      email: 'limit@example.com',
-      has_token: true,
-      utilization_5h: 1,
-      utilization_7d: 0.78,
-      schedulable: true,
-      schedule_state: 'restricted',
-      restriction_text: '5H 额度满',
-    }
-    const disabledVm: Vm = {
-      id: 'vm-ops-3',
-      email: 'off@example.com',
-      has_token: true,
-      schedulable: false,
-      schedule_state: 'off',
-    }
-    const unschedulableVm: Vm = {
-      id: 'vm-ops-4',
-      email: 'dead@example.com',
-      has_token: false,
-      schedule_state: 'unschedulable',
-      unschedulable_text: '凭证吊销',
-    }
-
-    const stripHtml = renderToStaticMarkup(
-      <QueryClientProvider client={new QueryClient()}>
-        <VmOpsSummaryStrip vms={[healthyVm]} />
-      </QueryClientProvider>
-    )
-    expect(stripHtml).toContain('data-ops-summary="true"')
-    expect(stripHtml).toContain('aria-label="全局汇总"')
-    expect(stripHtml.replace(/<[^>]*>/g, '')).toContain('2/8')
-
-    // Style-3 Heatmap Card Matrix view
-    const matrixHtml = renderToStaticMarkup(
-      <QueryClientProvider client={new QueryClient()}>
-        <VmHeatmapMatrix
-          vms={[healthyVm, restrictedVm, disabledVm, unschedulableVm]}
-        />
-      </QueryClientProvider>
-    )
-    expect(matrixHtml).toContain('data-vm-heatmap-matrix')
-    expect(matrixHtml).toContain('data-vm-heat-sortbar')
-    expect(matrixHtml).toContain('vm-heat-legend-bar')
-    expect(matrixHtml).toContain('额度用量 低 → 满')
-    expect(matrixHtml).toContain('data-vm-heat-card="vm-ops-1"')
-    expect(matrixHtml).toContain('data-vm-heat-card="vm-ops-2"')
-    expect(matrixHtml).toContain('data-vm-heat-card="vm-ops-3"')
-    expect(matrixHtml).toContain('data-vm-heat-card="vm-ops-4"')
-    expect(matrixHtml).toContain('vm-heat-card-restricted')
-    expect(matrixHtml).toContain('vm-heat-card-off')
-    expect(matrixHtml).toContain('vm-heat-card-bad')
-    expect(matrixHtml).toContain('data-heat-quota="5h"')
-    expect(matrixHtml).toContain('vm-heat-q-bad')
-    expect(matrixHtml).toContain('vm-heat-q-warn')
-    expect(matrixHtml).toContain('vm-heat-q-un')
-    expect(matrixHtml).toContain('全部展开')
-    expect(matrixHtml).toContain('全部收起')
-
-    // Style-3 compact table view uses heatmap quota tiles and 32px rows
-    const opsTableHtml = renderToStaticMarkup(
-      <QueryClientProvider client={new QueryClient()}>
-        <VmTable vms={[healthyVm]} theme='ops' hideSummary />
-      </QueryClientProvider>
-    )
-    expect(opsTableHtml).toContain('data-vm-theme="ops"')
-    expect(opsTableHtml).toContain('h-[32px]')
-    expect(opsTableHtml).toContain('data-heat-quota="5h"')
-    expect(opsTableHtml).toContain('vm-heat-q')
-    expect(opsTableHtml).not.toContain('aria-label="全局汇总"')
-    expect(opsTableHtml).toContain('全部展开')
-    expect(opsTableHtml).toContain('全部收起')
-    expect(opsTableHtml).toContain('操作提示：')
+describe('状态、额度与占位', () => {
+  afterEach(() => {
+    mockIsMobile = false
   })
 
   it('classifies Google models into Claude / Gemini / Banana / other and summarizes remaining quotas and credits honestly', () => {
@@ -3035,87 +2679,50 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
     expect(unknownFamilies.every((f) => f.remainingPct === null)).toBe(true)
 
     const agVm = geminiSlot(env)
-    const renderNode = (node: ReactNode) =>
-      renderToStaticMarkup(
-        <QueryClientProvider client={new QueryClient()}>
-          {node}
-        </QueryClientProvider>
-      )
-
-    const rackL = renderNode(<VmRack vms={[agVm]} filter='all' size='l' />)
-    expect(rackL).toContain('data-gemini-inline-quota')
-    expect(rackL).toContain('data-ui-style="default"')
-    expect(rackL).toContain('track-recessed')
-    expect(rackL).toContain('data-gemini-family-row="claude"')
-    expect(rackL).toContain('data-gemini-family-row="gemini"')
-    expect(rackL).toContain('data-gemini-family-row="banana"')
-    expect(rackL).toContain('data-gemini-project-id="ag-proj-001"')
-    expect(rackL).toContain('data-gemini-credits="1,000"')
-    expect(rackL).toContain('>85%</span>')
-    expect(rackL).toContain('>35%</span>')
-    expect(rackL).toContain('>15%</span>')
-
-    // Adapts cleanly to Style-2 (ops) UI tokens as well
-    const rackLOps = renderNode(
-      <VmRack vms={[agVm]} filter='all' size='l' theme='ops' />
-    )
-    expect(rackLOps).toContain('data-ui-style="ops"')
-    expect(rackLOps).toContain('--ops-drawer-bg')
-
-    // Style-3 Heatmap Matrix renders Google model-family heatmap tiles + credits + project ID
-    const agHeatMatrix = renderNode(<VmHeatmapMatrix vms={[agVm]} />)
-    expect(agHeatMatrix).toContain('data-gemini-heat-quota')
-    expect(agHeatMatrix).toContain('data-gemini-heat-family="claude"')
-    expect(agHeatMatrix).toContain('data-gemini-heat-family="gemini"')
-    expect(agHeatMatrix).toContain('data-gemini-heat-family="banana"')
-    expect(agHeatMatrix).toContain('data-gemini-credits="1,000"')
-    expect(agHeatMatrix).toContain('ag-proj-001')
-    expect(agHeatMatrix).toContain('>85%</span>')
-    expect(agHeatMatrix).toContain('>35%</span>')
-    expect(agHeatMatrix).toContain('>15%</span>')
-    expect(agHeatMatrix).toContain('vm-heat-q-bad')
-    expect(agHeatMatrix).toContain('vm-heat-q-warn')
-
-    // Unknown quota snapshot renders honest hatched unprobed tile in Style-3 matrix
-    const unknownHeatMatrix = renderNode(
-      <VmHeatmapMatrix vms={[geminiSlot(unknownEnv)]} />
-    )
-    expect(unknownHeatMatrix).toContain('vm-heat-q-un')
-    expect(unknownHeatMatrix).toContain('配额未探测')
-
-    const table = renderNode(<VmTable vms={[agVm]} />)
+    const table = html(<Table vms={[agVm]} />)
     expect(table).toContain('data-gemini-credits="1,000"')
     expect(table).toContain('data-gemini-family-strip')
 
-    const tableOps = renderNode(<VmTable vms={[agVm]} theme='ops' />)
-    expect(tableOps).toContain('data-ui-style="ops"')
-    expect(tableOps).toContain('vm-heat-q')
-
-    const detail = renderNode(
-      <VmRowDetail
-        id='row-gem-ag-1'
-        vm={agVm}
-        now={now}
-        onOpenDetail={() => undefined}
-      />
-    )
+    const detail = html(<Drawer vm={agVm} now={now} />)
     expect(detail).toContain('data-gemini-row-quota')
-    expect(detail).toContain('data-ui-style="default"')
     expect(detail).toContain('模型系列余量（剩余比例）')
     expect(detail).toContain('data-gemini-project-id="ag-proj-001"')
-    expect(detail).toContain('data-gemini-credits="1,000"')
     expect(detail).toContain('gemini-3.1-flash-image')
+    for (const left of ['85%', '35%', '15%']) expect(detail).toContain(left)
 
-    const detailOps = renderNode(
-      <VmRowDetail
-        id='row-gem-ag-1-ops'
-        vm={agVm}
-        now={now}
-        theme='ops'
-        onOpenDetail={() => undefined}
+    // 快照过期时，悬停提示也不留旧余量和旧重置时间。
+    expect(table).toContain('gemini-2.5-pro：余 35%（重置 ')
+    const staleTable = html(
+      <Table
+        vms={[
+          geminiSlot({
+            ...env,
+            quota_status: {
+              state: 'partial',
+              snapshot_state: 'stale',
+              model_count: 4,
+              exhausted_models: ['gemini-3.1-flash-image'],
+              unknown_count: 0,
+              reset_at: null,
+              checked_at: null,
+            },
+          }),
+        ]}
       />
     )
-    expect(detailOps).toContain('data-ui-style="ops"')
+    expect(staleTable).toContain('gemini-3.1-flash-image：已耗尽')
+    expect(staleTable).not.toMatch(/余 \d+%|（重置 /)
+
+    // 快照未知时写原因，不画任何比例。
+    const unknownVm = geminiSlot(unknownEnv)
+    for (const view of [
+      html(<Table vms={[unknownVm]} />),
+      html(<Brief vms={[unknownVm]} />),
+      html(<Drawer vm={unknownVm} now={now} />),
+    ]) {
+      expect(view).not.toContain('data-gemini-family-strip')
+      expect(textOf(view)).not.toMatch(/(?:85|35|15)%/)
+    }
 
     // API key Gemini slot must never render fake Antigravity model-family quota panel
     const apiKeyVm = geminiSlot({
@@ -3124,24 +2731,53 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
       auth_method: 'api_key',
       account: null,
     })
-    const apiKeyRack = renderNode(
-      <VmRack vms={[apiKeyVm]} filter='all' size='l' />
-    )
-    expect(apiKeyRack).not.toContain('data-gemini-inline-quota')
-    const apiKeyHeat = renderNode(<VmHeatmapMatrix vms={[apiKeyVm]} />)
-    expect(apiKeyHeat).toContain('API Key · 按量计费')
-    expect(apiKeyHeat).not.toContain('data-gemini-heat-family')
+    for (const view of [
+      html(<Table vms={[apiKeyVm]} />),
+      html(<Brief vms={[apiKeyVm]} />),
+      html(<Drawer vm={apiKeyVm} now={now} />),
+    ]) {
+      expect(view).toContain('按量计费')
+      expect(view).not.toContain('data-gemini-family-strip')
+      expect(view).not.toContain('data-gemini-row-quota')
+    }
   })
 
-  it('places detailed account status in secondary hover info and row detail for all slot types', () => {
-    const now = Date.parse('2030-01-01T00:00:00Z')
-    const renderNode = (node: ReactNode) =>
-      renderToStaticMarkup(
-        <QueryClientProvider client={new QueryClient()}>
-          {node}
-        </QueryClientProvider>
-      )
+  it('超额用量按用完显示，不出现负的剩余和负宽度', () => {
+    const over: Vm = {
+      id: 'vm-over',
+      email: 'over@example.com',
+      has_token: true,
+      subscription_type: 'max',
+      utilization_5h: 1.04,
+      utilization_7d: 1.04,
+      utilization_7d_oi: 1.04,
+    }
+    for (const view of [
+      html(<Table vms={[over]} />),
+      html(<Brief vms={[over]} />),
+      html(<Drawer vm={over} />),
+      html(
+        <VmPosture
+          vms={[over]}
+          kind='claude'
+          filter='all'
+          showGoogle
+          onFilter={noop}
+          onPlatform={noop}
+        />
+      ),
+      html(
+        <VmKpiBand vms={[over]} kind='claude' filter='all' onFilter={noop} />
+      ),
+    ]) {
+      expect(textOf(view)).toMatch(/(?<![\d.])0%/)
+      expect(textOf(view)).not.toMatch(/-\d+(?:\.\d+)?%/)
+      expect(view).not.toMatch(/width:\s*-/)
+    }
+  })
 
+  it('shows the concrete account status in the table, the list and the drawer for all slot types', () => {
+    const now = Date.parse('2030-01-01T00:00:00Z')
     const restrictedClaude: Vm = {
       id: 'vm-claude-sec',
       slot_code: 'c-01',
@@ -3197,44 +2833,23 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
       },
     })
 
-    const tableHtml = renderNode(
-      <VmTable vms={[restrictedClaude, proxyFailedGemini]} />
+    const both = [restrictedClaude, proxyFailedGemini]
+    for (const view of [
+      html(<Table vms={both} />),
+      html(<Brief vms={both} />),
+      html(<Drawer vm={restrictedClaude} now={now} />),
+    ]) {
+      expect(textOf(view)).toContain('上游限流冷却中')
+    }
+    expect(
+      cellOf(html(<Table vms={both} />), 'sched', proxyFailedGemini.id)
+    ).toMatch(/data-secondary-status=""[^>]*>代理连接错误<\/span>/)
+    expect(textOf(html(<Drawer vm={proxyFailedGemini} now={now} />))).toMatch(
+      /最近推理：\s*代理连接错误/
     )
-    // Primary status stays visible; detailed status text uses secondary SEC classes (opacity-0 until hover/pin).
-    expect(tableHtml).toMatch(
-      /data-secondary-status=""[^>]*class="[^"]*group-data-\[pin=true\]\/tbl:opacity-100[^"]*opacity-0[^"]*"[^>]*>(?:受限 · )?上游限流冷却中<\/span>/
-    )
-    expect(tableHtml).toMatch(
-      /data-secondary-status=""[^>]*class="[^"]*group-data-\[pin=true\]\/tbl:opacity-100[^"]*opacity-0[^"]*"[^>]*>代理连接错误<\/span>/
-    )
-
-    // Row detail shows unified account status strip for both regular and Gemini slots.
-    const claudeDetail = renderNode(
-      <VmRowDetail
-        id='row-claude-sec'
-        vm={restrictedClaude}
-        now={now}
-        onOpenDetail={() => undefined}
-      />
-    )
-    expect(claudeDetail).toContain('data-row-detail-account-status=""')
-    expect(claudeDetail).toContain('claude@example.com')
-    expect(claudeDetail).toContain('上游限流冷却中')
-
-    const geminiDetail = renderNode(
-      <VmRowDetail
-        id='row-gem-sec'
-        vm={proxyFailedGemini}
-        now={now}
-        onOpenDetail={() => undefined}
-      />
-    )
-    expect(geminiDetail).toContain('data-row-detail-account-status=""')
-    expect(geminiDetail).toContain('可用')
-    expect(geminiDetail).toContain('最近推理：代理连接错误')
   })
 
-  it('renders pending auto-stop countdown and completed badge in VM table and row detail', () => {
+  it('renders pending auto-stop countdown and completed badge in the table and the drawer', () => {
     const dueAt = new Date(Date.now() + 58 * 60_000).toISOString()
     const pendingHtml = render({
       schedule_state: 'unschedulable',
@@ -3285,74 +2900,101 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
       },
     })
     expect(cancelledHtml).not.toContain('data-auto-stop-state')
+
+    // 抽屉里同样看得到倒计时。
+    const drawer = html(
+      <Drawer
+        vm={{
+          id: 'vm-01',
+          auto_stop: {
+            state: 'pending',
+            reason: 'organization_disabled',
+            detected_at: new Date(Date.now() - 2 * 60_000).toISOString(),
+            due_at: dueAt,
+            remaining_sec: 58 * 60,
+            stopped_at: null,
+            cancelled_at: null,
+            attempts: 0,
+            last_error: null,
+          },
+        }}
+      />
+    )
+    expect(drawer).toContain('data-auto-stop-state="pending"')
   })
 
-  it('keeps mobile-safe grid, sticky, touch visibility, and detail field rules', () => {
+  it('账号有上游证据时，表格和抽屉都能打开诊断', () => {
     const vm: Vm = {
-      id: 'vm-mob-1',
-      email: 'mobile@example.com',
+      id: 'vm-01',
       has_token: true,
-      schedule_state: 'on',
+      health_verdict: { credential: { kind: 'suspected_ban' }, findings: [] },
+    } as unknown as Vm
+    expect(html(<Table vms={[vm]} />)).toContain('data-health-evidence-trigger')
+    expect(html(<Drawer vm={vm} />)).toContain('data-health-evidence-trigger')
+    expect(
+      html(<Drawer vm={{ id: 'vm-01', has_token: true }} />)
+    ).not.toContain('data-health-evidence-trigger')
+  })
+
+  it('只有周额度的 OpenAI 账号标「仅周额度」，不留空的 5H', () => {
+    const weekly: Vm = {
+      id: 'vm-01',
+      platform: 'openai',
+      has_token: true,
+      codex_usage: { windows: [{ id: '7d', label: '7d', used_percent: 30 }] },
     }
-    const matrixHtml = renderToStaticMarkup(
-      <QueryClientProvider client={new QueryClient()}>
-        <VmHeatmapMatrix vms={[vm]} />
-      </QueryClientProvider>
-    )
-    expect(matrixHtml).toContain('minmax(min(100%,340px),1fr)')
-    expect(matrixHtml).not.toContain('minmax(340px,1fr)')
-    expect(matrixHtml).toContain(
-      'md:sticky md:top-[var(--app-header-height,4rem)] md:z-[6]'
-    )
-    expect(matrixHtml).not.toContain('sticky top-0 z-[6]')
+    const table = html(<Table vms={[weekly]} />)
+    expect(cellOf(table, '5h')).toContain('>仅周额度</span>')
+    expect(cellOf(table, '7d')).toContain('>70%<')
+    for (const view of [
+      html(<Brief vms={[weekly]} />),
+      html(<Drawer vm={weekly} />),
+    ]) {
+      expect(textOf(view)).toContain('70%')
+      expect(textOf(view)).toContain('仅周额度')
+      // 5H 只出现在「没有 5H 窗口」这句说明里，不再画一格空读数。
+      expect(textOf(view).match(/5H/gi)).toHaveLength(1)
+      expect(textOf(view)).toMatch(/没有 5H 窗口/)
+    }
+  })
 
-    const tableHtml = render({ has_token: true, schedule_state: 'on' })
-    expect(tableHtml).toContain('overscroll-y-auto')
-    expect(tableHtml).toContain('sticky z-[2]')
-    expect(tableHtml).toContain('left-0')
-    expect(tableHtml).toContain('pointer-coarse:opacity-100')
-    expect(tableHtml).toContain('grid-cols-2')
-
-    const detailHtml = renderToStaticMarkup(
-      <QueryClientProvider client={new QueryClient()}>
-        <VmRowDetail
-          id='row-mob-1'
-          vm={vm}
-          now={Date.now()}
-          onOpenDetail={() => undefined}
-        />
-      </QueryClientProvider>
+  it('「出租中」只给管理员看', () => {
+    const vm: Vm = { id: 'vm-01', has_token: true, owner_user_id: 'u-1' }
+    const view = (role: string, node: ReactNode) => {
+      const client = new QueryClient()
+      client.setQueryData(['panel', 'me'], { role })
+      return renderToStaticMarkup(
+        <QueryClientProvider client={client}>{node}</QueryClientProvider>
+      )
+    }
+    for (const node of [<Table vms={[vm]} />, <Brief vms={[vm]} />]) {
+      expect(view('admin', node)).toContain('出租中')
+      expect(view('user', node)).not.toContain('出租中')
+    }
+    expect(view('admin', <Table vms={[{ id: 'vm-01' }]} />)).not.toContain(
+      '出租中'
     )
-    expect(detailHtml).toContain('pl-3 sm:pl-12')
+  })
 
-    const rackHtml = renderToStaticMarkup(
-      <QueryClientProvider client={new QueryClient()}>
-        <VmRack vms={[vm]} filter='all' size='l' />
-      </QueryClientProvider>
+  it('手机卡片补上详细运维的其余字段，字段标签窄屏时独占一行', () => {
+    const more = html(
+      <SlotExtra
+        vm={{ id: 'vm-01', platform: 'openai', has_token: true, inflight: 2 }}
+        now={Date.now()}
+      />
     )
-    expect(rackHtml).toMatch(/<dl class="[^"]*flex-wrap[^"]*">/)
-
-    const fieldHtml = renderToStaticMarkup(
+    for (const label of ['请求中 / 排队', '降级', '供应商']) {
+      expect(more).toContain(label)
+    }
+    const field = renderToStaticMarkup(
       <Field label='邮箱'>mobile@example.com</Field>
     )
-    expect(fieldHtml).toContain('grid-cols-1')
-    expect(fieldHtml).toContain('sm:grid-cols-[6.5rem_1fr]')
-    expect(fieldHtml).toContain('break-words')
+    expect(field).toContain('grid-cols-1')
+    expect(field).toContain('sm:grid-cols-[6.5rem_1fr]')
+    expect(field).toContain('break-words')
   })
 
   it('keeps Button icon touch hitboxes centered without after:-inset-* offset collisions', async () => {
-    const tableHtml = render({ has_token: true, schedule_state: 'on' })
-    expect(tableHtml).not.toContain('pointer-coarse:after:-inset-')
-    expect(tableHtml).toMatch(
-      /class="[^"]*pointer-coarse:after:top-1\/2[^"]*pointer-coarse:after:left-1\/2[^"]*pointer-coarse:after:-translate-x-1\/2[^"]*pointer-coarse:after:-translate-y-1\/2[^"]*pointer-coarse:after:min-h-11[^"]*pointer-coarse:after:min-w-11[^"]*"[^>]*aria-label="打开 vm-01 详情页"/
-    )
-    expect(tableHtml).toMatch(
-      /class="[^"]*pointer-coarse:after:right-0[^"]*pointer-coarse:after:left-auto[^"]*pointer-coarse:after:min-h-11[^"]*pointer-coarse:after:min-w-11[^"]*pointer-coarse:after:translate-x-0[^"]*"[^>]*aria-label="展开 vm-01 明细"/
-    )
-    expect(tableHtml).toMatch(
-      /data-vm-row-trigger="true"[^>]*class="[^"]*min-h-6[^"]*pointer-coarse:min-h-11[^"]*"/
-    )
-
     const { VmActionMenu: RealVmActionMenu } =
       await vi.importActual<typeof import('./vm-action-menu')>(
         './vm-action-menu'
@@ -3459,123 +3101,38 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
       },
     })
 
-    const html = renderToStaticMarkup(
-      <QueryClientProvider client={new QueryClient()}>
-        <VmTable vms={[verifyVm, banVm]} />
-      </QueryClientProvider>
+    const table = html(<Table vms={[verifyVm, banVm]} />)
+    const verify = cellOf(table, 'sched', verifyVm.id)
+    expect(verify).toContain(
+      'data-google-account-badge="verification_required"'
     )
-    expect(html).toContain('data-google-account-badge="verification_required"')
-    expect(html).toContain('需验证')
-    expect(html).toContain(
+    expect(verify).toContain('需验证')
+    expect(verify).toContain(
       'href="https://accounts.google.com/v3/signin/challenge?id=ui1"'
     )
-    expect(html).toContain('去验证')
+    expect(verify).toContain('去验证')
 
-    expect(html).toContain('data-google-account-badge="banned"')
-    expect(html).toContain('已封禁')
-    expect(html).toContain('href="https://forms.gle/hGzM9MEUv2azZsrb9"')
-    expect(html).toContain('申诉')
+    const ban = cellOf(table, 'sched', banVm.id)
+    expect(ban).toContain('data-google-account-badge="banned"')
+    expect(ban).toContain('已封禁')
+    expect(ban).toContain('href="https://forms.gle/hGzM9MEUv2azZsrb9"')
+    expect(ban).toContain('申诉')
 
-    const verifyDetail = renderToStaticMarkup(
-      <QueryClientProvider client={new QueryClient()}>
-        <VmRowDetail
-          id='row-gem-verify'
-          vm={verifyVm}
-          now={Date.now()}
-          onOpenDetail={() => undefined}
-        />
-      </QueryClientProvider>
-    )
-    expect(verifyDetail).toContain('需验证')
-    expect(verifyDetail).toContain(
+    const verifyDrawer = html(<Drawer vm={verifyVm} />)
+    expect(verifyDrawer).toContain('需验证')
+    expect(verifyDrawer).toContain(
       'href="https://accounts.google.com/v3/signin/challenge?id=ui1"'
     )
+    const banDrawer = html(<Drawer vm={banVm} />)
+    expect(banDrawer).toContain('已封禁')
+    expect(banDrawer).toContain('href="https://forms.gle/hGzM9MEUv2azZsrb9"')
+    // 简明巡检里也写明原因，不只标一个「不可用」。
+    const brief = textOf(html(<Brief vms={[verifyVm, banVm]} />))
+    expect(brief).toContain('需验证')
+    expect(brief).toContain('已封禁')
   })
 
-  it('caps the first column to a compact truncating track on mobile without changing desktop layout', () => {
-    expect(
-      buildVmTableGridTemplate(false, null, {}, false, DEFAULT_COL_ORDER, true)
-    ).toMatch(new RegExp(`^34px ${FIRST_COL_MOBILE_WIDTH}px `))
-    expect(
-      buildVmTableGridTemplate(true, 420, {}, false, DEFAULT_COL_ORDER, true)
-    ).toMatch(new RegExp(`^34px 34px ${FIRST_COL_MOBILE_WIDTH}px `))
-    expect(
-      buildVmTableMinWidth(false, null, {}, false, DEFAULT_COL_ORDER, true)
-    ).toBe(
-      buildVmTableMinWidth(false, null) -
-        (FIRST_COL_DEFAULT_MIN - FIRST_COL_MOBILE_WIDTH)
-    )
-    expect(
-      buildVmTableGridTemplate(false, null, {}, false, DEFAULT_COL_ORDER, false)
-    ).toMatch(/^34px minmax\(240px,max-content\) /)
-
-    const sampleVm: Partial<Vm> = {
-      id: 'vm-01',
-      name: 'us-east-claude-max-01',
-      email: 'alpha.very-long-account-name@example.com',
-      has_token: true,
-      subscription_type: 'max',
-      proxy: {
-        id: 'px-1',
-        host: '198.51.100.10',
-        port: 1080,
-        label: 'us-east-resi-01',
-        status: 'ok',
-        latency_ms: 42,
-      },
-    }
-
-    const desktopHtml = render(sampleVm)
-    expect(desktopHtml).toContain('data-first-col-mode="auto"')
-    expect(desktopHtml).toContain(
-      'grid-template-columns:34px minmax(240px,max-content)'
-    )
-    expect(desktopHtml).toContain('data-unpinned-exit-overlay="true"')
-    expect(desktopHtml).toContain('data-col-resizer="first"')
-
-    mockIsMobile = true
-    try {
-      const mobileHtml = withStorage({ [FIRST_COL_STORAGE_KEY]: '420' }, () =>
-        render(sampleVm)
-      )
-      expect(mobileHtml).toContain('data-first-col-mode="mobile"')
-      expect(mobileHtml).toContain(
-        `grid-template-columns:34px ${FIRST_COL_MOBILE_WIDTH}px `
-      )
-      expect(mobileHtml).not.toContain('minmax(240px,max-content)')
-      expect(mobileHtml).toContain('data-slot-code="vm-01"')
-      expect(mobileHtml).toMatch(
-        /class="font-semibold min-w-0 truncate flex-1"[^>]*>alpha\.very-long-account-name@example\.com<\/span>/
-      )
-      expect(mobileHtml).not.toContain('data-unpinned-exit-overlay')
-      expect(mobileHtml).not.toContain('data-col-resizer="first"')
-      expect(mobileHtml).not.toContain('还原首列宽度')
-
-      const mobileOpsSelectionHtml = renderToStaticMarkup(
-        <QueryClientProvider client={new QueryClient()}>
-          <VmTable
-            vms={[{ id: 'vm-01', name: 'only-custom-name' }]}
-            theme='ops'
-            selection={{
-              selectedIds: new Set(),
-              onToggle: () => undefined,
-              onToggleMany: () => undefined,
-            }}
-          />
-        </QueryClientProvider>
-      )
-      expect(mobileOpsSelectionHtml).toContain(
-        `grid-template-columns:34px 34px ${FIRST_COL_MOBILE_WIDTH}px `
-      )
-      expect(mobileOpsSelectionHtml).toMatch(
-        /class="font-semibold min-w-0 truncate flex-1"[^>]*>only-custom-name<\/span>/
-      )
-    } finally {
-      mockIsMobile = false
-    }
-  })
-
-  it('always displays concrete unavailable reasons visibly (without opacity-0 SEC) in the priority/weight column', () => {
+  it('always displays concrete unavailable reasons visibly in the scheduling column', () => {
     const unavailableClaude: Partial<Vm> = {
       id: 'vm-dead-01',
       name: 'claude-dead',
@@ -3648,21 +3205,17 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
       },
     }
 
-    const claudeHtml = render(unavailableClaude)
-    const claudeMatch = claudeHtml.match(
-      /<span data-secondary-status="" class="([^"]*)"[^>]*>([^<]*)<\/span>/
-    )
-    expect(claudeMatch).not.toBeNull()
-    expect(claudeMatch?.[1]).not.toContain('opacity-0')
-    expect(claudeMatch?.[2]).toContain('token has been revoked')
+    const reasonOf = (vm: Partial<Vm>) =>
+      render(vm).match(
+        /<span data-secondary-status="" [^>]*class="([^"]*)"[^>]*>([^<]*)<\/span>/
+      )
+    const claude = reasonOf(unavailableClaude)
+    expect(claude?.[1]).not.toContain('opacity-0')
+    expect(claude?.[2]).toContain('token has been revoked')
 
-    const gemHtml = render(unavailableGemini)
-    const gemMatch = gemHtml.match(
-      /<span data-secondary-status="" class="([^"]*)"[^>]*>([^<]*)<\/span>/
-    )
-    expect(gemMatch).not.toBeNull()
-    expect(gemMatch?.[1]).not.toContain('opacity-0')
-    expect(gemMatch?.[2]).toContain('TOS_VIOLATION')
+    const google = reasonOf(unavailableGemini)
+    expect(google?.[1]).not.toContain('opacity-0')
+    expect(google?.[2]).toContain('TOS_VIOLATION')
   })
 
   it('renders one prioritized Chinese degradation badge on Codex slots only (review items 1/2/5/6/7/11)', () => {
@@ -3672,9 +3225,9 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
           <OpenAiDegradationBadge vm={vm} compact={compact} />
         </TooltipProvider>
       )
-    const mainLabel = (html: string) =>
-      html.match(/data-openai-degradation="[^"]*"[^>]*>([^<]*)/)?.[1]
-    const text = (html: string) => html.replace(/<[^>]+>/g, '')
+    const mainLabel = (markup: string) =>
+      markup.match(/data-openai-degradation="[^"]*"[^>]*>([^<]*)/)?.[1]
+    const text = (markup: string) => markup.replace(/<[^>]+>/g, '')
 
     const degradedCodex: Vm = {
       id: 'vm-cx-deg',
@@ -3804,9 +3357,9 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
 
     // Item 7: unprobed Codex slots show a gray 「模型未探测」 (distinct from quota 「额度未探测」).
     for (const vm of [unprobedCodex, unknownCodex]) {
-      const html = renderBadge(vm)
-      expect(html).toContain('data-openai-degradation="unknown"')
-      expect(mainLabel(html)).toBe('模型未探测')
+      const badge = renderBadge(vm)
+      expect(badge).toContain('data-openai-degradation="unknown"')
+      expect(mainLabel(badge)).toBe('模型未探测')
     }
     // Round 3 item 2: the shared label is 「模型未探测」 and the tooltip doesn't double the prefix.
     expect(DEGRADATION_LABEL.unknown).toBe('模型未探测')
@@ -3822,21 +3375,19 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
     expect(renderBadge(claudeVm)).toBe('')
     expect(renderBadge(geminiVm)).toBe('')
 
-    // Heatmap cards: every Codex slot (incl. unprobed) gets a badge, Claude none.
-    const heatHtml = renderToStaticMarkup(
-      <QueryClientProvider client={new QueryClient()}>
-        <TooltipProvider>
-          <VmHeatmapMatrix
-            vms={[degradedCodex, normalCodex, unprobedCodex, claudeVm]}
-          />
-        </TooltipProvider>
-      </QueryClientProvider>
+    // 详细表的平台列：降级的写信号数，正常和没测过的写徽章，Claude 没有。
+    const table = html(
+      <Table vms={[degradedCodex, normalCodex, unprobedCodex, claudeVm]} />
     )
-    expect(heatHtml).toContain('data-vm-heat-card="vm-cx-deg"')
-    expect(heatHtml).toContain('data-openai-degradation="degraded"')
-    expect(heatHtml).toContain('data-openai-degradation="normal"')
-    expect(heatHtml).toContain('data-openai-degradation="unknown"')
-    expect(heatHtml.match(/data-openai-degradation=/g)?.length).toBe(3)
+    const platformCell = (id: string) => cellOf(table, 'fable', id)
+    expect(textOf(platformCell('vm-cx-deg'))).toMatch(/降智信号\s*2\/3/)
+    expect(platformCell('vm-cx-ok')).toContain(
+      'data-openai-degradation="normal"'
+    )
+    expect(platformCell('vm-cx-new')).toContain(
+      'data-openai-degradation="unknown"'
+    )
+    expect(platformCell('vm-cl-1')).not.toContain('data-openai-degradation')
 
     // Tooltip: restricted first line, signal x/threshold, image key only when true, next scheduled check.
     const now = Date.parse('2026-12-21T00:00:00.000Z')
@@ -3894,7 +3445,7 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
     expect(normalTip).not.toContain('生图')
   })
 
-  it('shows the degradation badge first in the scheduling column so it is visible without horizontal scroll (review item 8)', () => {
+  it('降级徽章在调度列里，不用横向滚动就能看到，手动关掉的也不变淡', () => {
     const vm: Vm = {
       id: 'vm-cx-sched',
       platform: 'openai',
@@ -3907,44 +3458,15 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
         degraded_threshold: 3,
       },
     }
-    const html = renderToStaticMarkup(
-      <QueryClientProvider client={new QueryClient()}>
-        <TooltipProvider>
-          <VmTable vms={[vm]} />
-        </TooltipProvider>
-      </QueryClientProvider>
+    const cell = cellOf(html(<Table vms={[vm]} />), 'sched', vm.id)
+    expect(cell).toContain('role="switch"')
+    expect(cell).toContain('data-openai-degradation="degraded"')
+    expect(html(<Brief vms={[vm]} />)).toContain(
+      'data-openai-degradation="degraded"'
     )
-    const cell = html.match(
-      /role="cell" data-col-id="sched"[^>]*>([\s\S]*?)<div role="cell"/
-    )?.[1]
-    expect(cell).toBeDefined()
-    const badgeAt = cell!.indexOf('data-openai-degradation="degraded"')
-    const switchAt = cell!.indexOf('role="switch"')
-    expect(badgeAt).toBeGreaterThanOrEqual(0)
-    expect(switchAt).toBeGreaterThan(badgeAt)
-    // Phone and desktop: shown in the sched column; tablet (md–lg, sidebar open): shown in the first column instead.
-    expect(cell).toMatch(
-      /data-degradation-in="sched" class="contents md:max-lg:hidden max-sm:\[&amp;_\[data-count-prefix\]\]:hidden"><button[^>]*data-openai-degradation="degraded"/
-    )
-    expect(html).toMatch(
-      /data-degradation-in="first" class="hidden shrink-0 items-center gap-1 md:max-lg:inline-flex"><button[^>]*data-openai-degradation="degraded"/
-    )
-    // Non-Codex rows get no first-column slot.
-    const claudeHtml = renderToStaticMarkup(
-      <QueryClientProvider client={new QueryClient()}>
-        <TooltipProvider>
-          <VmTable vms={[{ id: 'vm-cl', platform: 'anthropic' }]} />
-        </TooltipProvider>
-      </QueryClientProvider>
-    )
-    expect(claudeHtml).not.toContain('data-degradation-in="first"')
-  })
 
-  it('keeps the tablet first-column degradation badge undimmed on manually-off rows (round 3 item 1)', () => {
-    const offRestricted: Vm = {
-      id: 'vm-cx-off',
-      platform: 'openai',
-      has_token: true,
+    const off: Vm = {
+      ...vm,
       schedulable: false,
       schedule_state: 'off',
       availability_state: 'unavailable',
@@ -3956,28 +3478,29 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
         image_key_available: true,
       },
     }
-    const html = renderToStaticMarkup(
-      <QueryClientProvider client={new QueryClient()}>
-        <TooltipProvider>
-          <VmTable vms={[offRestricted]} />
-        </TooltipProvider>
-      </QueryClientProvider>
-    )
-    const firstCell = html.match(
-      /<div role="cell" class="([^"]*)"><span[^>]*aria-label="openai"/
-    )
-    expect(firstCell).not.toBeNull()
-    // Dims every other child, not the whole cell (which would also dim the badge and its focus ring).
-    expect(firstCell![1]).toContain(
-      '[&amp;&gt;*:not([data-degradation-in])]:opacity-50'
-    )
-    expect(firstCell![1]).not.toMatch(/(^| )opacity-50( |$)/)
-    expect(html).toMatch(
-      /data-degradation-in="first"[^>]*><button[^>]*data-openai-degradation="restricted"/
-    )
+    for (const view of [
+      cellOf(html(<Table vms={[off]} />), 'sched', off.id),
+      html(<Brief vms={[off]} />),
+    ]) {
+      expect(view).toContain('data-openai-degradation="restricted"')
+      expect(view).toContain('生图可用')
+      expect(view).not.toMatch(/class="[^"]*(?:^| )opacity-50/)
+    }
+    // 抽屉里写全信号数和生图密钥。
+    const drawer = textOf(html(<Drawer vm={off} />))
+    expect(drawer).toContain('3/3')
+    expect(drawer).toContain('生图')
+
+    expect(
+      cellOf(
+        html(<Table vms={[{ id: 'vm-cl', platform: 'anthropic' }]} />),
+        'sched',
+        'vm-cl'
+      )
+    ).not.toContain('data-openai-degradation')
   })
 
-  it('displays OpenAI session occupancy separately from live inflight request count across table, heatmap, and scheduling panel', () => {
+  it('displays OpenAI session occupancy separately from live inflight request count across the table, the list, the drawer and the scheduling panel', () => {
     const cappedCodex: Vm = {
       id: 'vm-cx-occ-1',
       name: 'codex-1',
@@ -4034,34 +3557,17 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
       sessions: { active: 2, max: 0 },
     }
 
-    const tableHtml = renderToStaticMarkup(
-      <QueryClientProvider client={new QueryClient()}>
-        <TooltipProvider>
-          <VmTable vms={[cappedCodex, uncappedCodex]} />
-        </TooltipProvider>
-      </QueryClientProvider>
+    const both = [cappedCodex, uncappedCodex]
+    const table = html(<Table vms={both} />)
+    const seats = (id: string) => cellOf(table, 'seats', id)
+    expect(seats('vm-cx-occ-1')).toContain('>2/6<')
+    expect(seats('vm-cx-occ-1')).toContain('会话占用 2/6 · 请求中 1/4')
+    expect(seats('vm-cx-occ-2')).toContain('>2/不限<')
+    expect(cellOf(table, 'inflight', 'vm-cx-occ-2')).toContain(
+      '当前执行中请求 3/4'
     )
-    expect(tableHtml).toContain('2/6')
-    expect(tableHtml).toContain('2/不限')
-    expect(tableHtml).toContain('会话占用 2/6 · 请求中 1/4')
-    expect(tableHtml).toContain('当前执行中请求 3/4')
 
-    const heatHtml = renderToStaticMarkup(
-      <QueryClientProvider client={new QueryClient()}>
-        <TooltipProvider>
-          <VmHeatmapMatrix vms={[cappedCodex, uncappedCodex]} />
-        </TooltipProvider>
-      </QueryClientProvider>
-    )
-    expect(heatHtml).toContain('<span>席</span>')
-    expect(heatHtml).toContain('>2/6</b>')
-    expect(heatHtml).toContain('>2/∞</b>')
-
-    const schedHtml = renderToStaticMarkup(
-      <QueryClientProvider client={new QueryClient()}>
-        <VmSchedulingBlock vm={cappedCodex} />
-      </QueryClientProvider>
-    )
+    const schedHtml = html(<VmSchedulingBlock vm={cappedCodex} />)
     expect(schedHtml).toContain('会话占用')
     expect(schedHtml).toContain('2/6')
     expect(schedHtml).toContain('sess-cod…0001')
@@ -4070,43 +3576,17 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
     expect(schedHtml).toContain('主会话上限')
     expect(schedHtml).toContain('每个主会话的子代理上限')
 
-    const rackHtml = renderToStaticMarkup(
-      <QueryClientProvider client={new QueryClient()}>
-        <TooltipProvider>
-          <VmRack vms={[cappedCodex, uncappedCodex]} filter='all' size='m' />
-        </TooltipProvider>
-      </QueryClientProvider>
-    )
-    expect(rackHtml).toContain('在途')
-    expect(rackHtml).toContain('会话 2/6')
-    expect(rackHtml).toContain('会话 2/不限')
-    expect(rackHtml).toContain('排队 1')
+    const list = textOf(html(<Brief vms={both} />))
+    expect(list).toMatch(/会话占用\s+2\/6/)
+    expect(list).toMatch(/会话占用\s+2\/不限/)
+    expect(list).toMatch(/排队\s+1/)
 
-    const cardHtml = renderToStaticMarkup(
-      <QueryClientProvider client={new QueryClient()}>
-        <TooltipProvider>
-          <VmDetailCard vm={cappedCodex} onOpenChange={() => {}} />
-        </TooltipProvider>
-      </QueryClientProvider>
+    expect(html(<Drawer vm={cappedCodex} />)).toContain(
+      '会话占用 2/6 · 请求中 1 · 排队 1'
     )
-    expect(cardHtml).toContain('请求中 1')
-    expect(cardHtml).toContain('会话占用 2/6')
-    expect(cardHtml).toContain('排队 1')
-
-    // Compact rack unit (`size="s"`) renders crisp `会话 X/∞` inside overflow-guarded VmSeats.
-    const compactRackHtml = renderToStaticMarkup(
-      <QueryClientProvider client={new QueryClient()}>
-        <TooltipProvider>
-          <VmRack vms={[cappedCodex, uncappedCodex]} filter='all' size='s' />
-        </TooltipProvider>
-      </QueryClientProvider>
-    )
-    expect(compactRackHtml).toContain('会话 2/6')
-    expect(compactRackHtml).toContain('会话 2/∞')
-    expect(compactRackHtml).toContain('overflow-hidden')
   })
 
-  it('aggregates unlimited OpenAI max_sessions without rendering used/0 in table and group summaries', () => {
+  it('aggregates unlimited OpenAI max_sessions without rendering used/0 in the KPI band', () => {
     const unlimitedA: Vm = {
       id: 'vm-cx-unl-1',
       name: 'codex-unl-1',
@@ -4135,61 +3615,18 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
       max_concurrency: 6,
     }
 
-    // Pure unlimited OpenAI rows must show `3/不限` (never `3/0`) in SummaryBar and group header.
-    const pureUnlimitedHtml = renderToStaticMarkup(
-      <QueryClientProvider client={new QueryClient()}>
-        <TooltipProvider>
-          <VmTable vms={[unlimitedA]} />
-        </TooltipProvider>
-      </QueryClientProvider>
-    )
-    expect(pureUnlimitedHtml).toContain(
-      '>3<span class="text-muted-foreground">/不限</span>'
-    )
-    expect(pureUnlimitedHtml).toContain('1 台不限')
-    expect(pureUnlimitedHtml).not.toContain('/0<')
-    expect(pureUnlimitedHtml).not.toContain('3/0')
+    const seatsOf = (vms: Vm[]) =>
+      textOf(
+        html(<VmKpiBand vms={vms} kind='all' filter='all' onFilter={noop} />)
+      )
+        .replace(/\s+/g, ' ')
+        .match(/占位 (.*?) 请求中/)?.[1]
+        .trim()
+    // 只要有一台不限，整队就不能写成「已用 / 上限」。
+    expect(seatsOf([unlimitedA])).toBe('3 / 不限')
+    expect(seatsOf([unlimitedA, cappedB])).toBe('5 / 不限')
 
-    // Mixed capped + unlimited rows show `5/不限` with capped subtext `限额 2/6 · 1 台不限`
-    // and never divide total used by partial cap.
-    const mixedHtml = renderToStaticMarkup(
-      <QueryClientProvider client={new QueryClient()}>
-        <TooltipProvider>
-          <VmTable vms={[unlimitedA, cappedB]} />
-        </TooltipProvider>
-      </QueryClientProvider>
-    )
-    expect(mixedHtml).toContain(
-      '>5<span class="text-muted-foreground">/不限</span>'
-    )
-    expect(mixedHtml).toContain('限额 2/6 · 1 台不限')
-    expect(mixedHtml).not.toContain('83%')
-
-    // Group headers (grouped by status/zone when mixed or explicitly grouped) also avoid `used/0`.
-    const groupedHtml = renderToStaticMarkup(
-      <QueryClientProvider client={new QueryClient()}>
-        <TooltipProvider>
-          <VmTable
-            vms={[
-              unlimitedA,
-              {
-                ...unlimitedA,
-                id: 'vm-cx-unl-2',
-                schedulable: false,
-                session_active: 1,
-                sessions: { active: 1, max: 0 },
-              },
-            ]}
-          />
-        </TooltipProvider>
-      </QueryClientProvider>
-    )
-    expect(groupedHtml).toContain('3/不限')
-    expect(groupedHtml).toContain('1/不限')
-    expect(groupedHtml).not.toContain('3/0')
-    expect(groupedHtml).not.toContain('1/0')
-
-    // Non-seat Claude rows (`seats_max: null`) must NOT trigger `unknownSeats` / `台未上报`.
+    // 没有占位概念的 Claude（`seats_max: null`）不影响合计，也不算「未上报」。
     const noSeatClaude: Vm = {
       id: 'vm-cl-stopped',
       name: 'claude-stopped',
@@ -4201,610 +3638,180 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
       seat_sessions: null,
       inflight: 0,
     }
-    const mixedWithNoSeatHtml = renderToStaticMarkup(
-      <QueryClientProvider client={new QueryClient()}>
-        <TooltipProvider>
-          <VmTable vms={[cappedB, noSeatClaude]} />
-        </TooltipProvider>
-      </QueryClientProvider>
-    )
-    expect(mixedWithNoSeatHtml).toContain(
-      '>2<span class="text-muted-foreground">/6</span>'
-    )
-    expect(mixedWithNoSeatHtml).toContain('33%')
-    expect(mixedWithNoSeatHtml).not.toContain('台未上报')
+    expect(seatsOf([cappedB, noSeatClaude])).toBe('2 / 6')
   })
 
-  it('directly toggles expand/selection from named row primary buttons, supports Arrow/Esc/Shift+Enter, and leaves siblings uncovered', async () => {
-    const tableHtml = render({
-      id: 'vm-01',
-      email: 'alpha@example.com',
-      name: 'slot-alpha',
-    })
-    expect(tableHtml).not.toContain(
-      'aria-hidden="true" class="absolute inset-0'
-    )
-    expect(tableHtml).toContain('data-vm-row-trigger="true"')
-
-    mockIsMobile = true
-    try {
-      const mobileHtml = render({
-        id: 'vm-01',
-        email: 'alpha@example.com',
-        name: 'slot-alpha',
-      })
-      expect(mobileHtml).toContain('slot-alpha')
-      expect(mobileHtml).toContain('sticky z-[2]')
-    } finally {
-      mockIsMobile = false
+  it('打开、勾选和方向键各走各的，点行里的按钮不会误开抽屉', () => {
+    type El = {
+      type: unknown
+      props: Record<string, unknown> & { children?: ReactNode }
     }
-
-    vi.resetModules()
-    const states: unknown[] = []
-    const refs: Array<{ current: unknown }> = []
-    const memos: Array<{ value: unknown; deps?: readonly unknown[] }> = []
-    let cursor = { s: 0, r: 0, m: 0 }
-    const sameDeps = (prev?: readonly unknown[], next?: readonly unknown[]) =>
-      !!prev &&
-      !!next &&
-      prev.length === next.length &&
-      prev.every((v, i) => Object.is(v, next[i]))
-    const actualReact = await vi.importActual<typeof import('react')>('react')
-    vi.doMock('react', () => ({
-      ...actualReact,
-      useState: (initial: unknown) => {
-        const idx = cursor.s++
-        if (idx >= states.length) {
-          states[idx] =
-            typeof initial === 'function'
-              ? (initial as () => unknown)()
-              : initial
-        }
-        const setter = (next: unknown) => {
-          const prev = states[idx]
-          states[idx] =
-            typeof next === 'function'
-              ? (next as (p: unknown) => unknown)(prev)
-              : next
-        }
-        return [states[idx], setter] as const
-      },
-      useRef: <T,>(initial: T) => {
-        const idx = cursor.r++
-        if (idx >= refs.length) refs[idx] = { current: initial }
-        return refs[idx] as { current: T }
-      },
-      useMemo: (fn: () => unknown, deps?: readonly unknown[]) => {
-        const idx = cursor.m++
-        const prev = memos[idx]
-        if (prev && sameDeps(prev.deps, deps)) return prev.value
-        const value = fn()
-        memos[idx] = { value, deps }
-        return value
-      },
-      useCallback: (fn: unknown, deps?: readonly unknown[]) => {
-        const idx = cursor.m++
-        const prev = memos[idx]
-        if (prev && sameDeps(prev.deps, deps)) return prev.value
-        memos[idx] = { value: fn, deps }
-        return fn
-      },
-      useReducer: (_reducer: unknown, initial: unknown) => [initial, () => {}],
-      useSyncExternalStore: (_subscribe: unknown, getSnapshot: () => unknown) =>
-        getSnapshot(),
-      useContext: () => null,
-      useLayoutEffect: () => {},
-      useEffect: () => {},
-    }))
-
-    const actualRQ = await vi.importActual<
-      typeof import('@tanstack/react-query')
-    >('@tanstack/react-query')
-    vi.doMock('@tanstack/react-query', () => ({
-      ...actualRQ,
-      useQueryClient: () => ({}),
-      useQuery: () => ({ data: undefined }),
-      useMutation: () => ({ mutate: vi.fn(), isPending: false }),
-    }))
-    const openDetail = vi.fn()
-    vi.doMock('./vm-actions-context', async (importOriginal) => ({
-      ...(await importOriginal<typeof import('./vm-actions-context')>()),
-      useVmActions: () => ({
-        readOnly: false,
-        openDetail,
-        openSupplierTag: vi.fn(),
-        openSubscriptionExpiry: vi.fn(),
-      }),
-    }))
-
-    try {
-      const { VmTable: InteractiveVmTable } = await import('./vm-list-table')
-      const { Button } = await import('@/components/ui/button')
-
-      type El = {
-        type: unknown
-        props: Record<string, unknown> & { children?: ReactNode }
+    const walk = (node: unknown, visit: (el: El) => void): void => {
+      if (!node || typeof node !== 'object') return
+      if (Array.isArray(node)) {
+        node.forEach((child) => walk(child, visit))
+        return
       }
-      const expandFn = (node: ReactNode): unknown => {
-        if (!node || typeof node !== 'object') return node
-        if (Array.isArray(node)) return node.map(expandFn)
-        const el = node as El
-        const fnType =
-          typeof el.type === 'function'
-            ? (el.type as ((p: Record<string, unknown>) => ReactNode) & {
-                name?: string
-              })
-            : el.type &&
-                typeof el.type === 'object' &&
-                'type' in (el.type as Record<string, unknown>) &&
-                typeof (el.type as { type?: unknown }).type === 'function'
-              ? ((el.type as { type: unknown }).type as ((
-                  p: Record<string, unknown>
-                ) => ReactNode) & { name?: string })
-              : null
-        if (
-          fnType &&
-          (fnType.name === 'ProdCell' || fnType.name === 'VmTableRow')
-        ) {
-          const out = fnType(el.props)
-          return expandFn(out)
-        }
-        if (el.props?.children) {
-          return {
-            ...el,
-            props: { ...el.props, children: expandFn(el.props.children) },
-          }
-        }
-        return el
+      const el = node as El
+      if (!el.props) return
+      visit(el)
+      // 只展开表格自己的行和首列，其余组件不动。
+      const inner = (el.type as { type?: unknown } | null)?.type ?? el.type
+      const name = typeof inner === 'function' ? inner.name : ''
+      if (name === 'VmTableRow' || name === 'IdentityCell') {
+        walk((inner as (props: unknown) => ReactNode)(el.props), visit)
       }
-      const findEls = (node: unknown, pred: (el: El) => boolean): El[] => {
-        const out: El[] = []
-        const walk = (n: unknown) => {
-          if (!n || typeof n !== 'object') return
-          if (Array.isArray(n)) {
-            n.forEach(walk)
-            return
-          }
-          const el = n as El
-          if (pred(el)) out.push(el)
-          if (el.props?.children) walk(el.props.children)
-        }
-        walk(node)
-        return out
-      }
-
-      const vms = [
-        { id: 'vm-01', email: 'a@example.com' } as Vm,
-        { id: 'vm-02', email: 'b@example.com' } as Vm,
-      ]
-      const renderTree = (sel?: {
-        selectedIds: Set<string>
-        onToggle: (id: string, shift?: boolean) => void
-      }) => {
-        cursor = { s: 0, r: 0, m: 0 }
-        return expandFn(
-          InteractiveVmTable({
-            vms,
-            selection: sel,
-          })
-        )
-      }
-
-      // 1) Normal mode: clicking named primary button expands directly (no closest() block)
-      let tree = renderTree()
-      let rows = findEls(tree, (el) => 'data-vm-row' in el.props)
-      let triggers = findEls(tree, (el) => 'data-vm-row-trigger' in el.props)
-      expect(rows[0].props['aria-expanded']).toBe(false)
-      expect(triggers[0].props['aria-expanded']).toBe(false)
-      const closestSpy = vi.fn(() => triggers[0])
-      ;(triggers[0].props.onClick as (e: unknown) => void)({
-        target: { closest: closestSpy },
-        currentTarget: { closest: closestSpy },
-        shiftKey: false,
-      })
-      tree = renderTree()
-      rows = findEls(tree, (el) => 'data-vm-row' in el.props)
-      triggers = findEls(tree, (el) => 'data-vm-row-trigger' in el.props)
-      expect(rows[0].props['aria-expanded']).toBe(true)
-      expect(triggers[0].props['aria-expanded']).toBe(true)
-
-      // 2) ArrowDown/ArrowUp moves focus between row triggers; Esc collapses & focuses trigger; Shift+Enter opens detail
-      const f1 = vi.fn()
-      const f2 = vi.fn()
-      const triggerStub1 = {
-        focus: f1,
-        hasAttribute: (k: string) => k === 'data-vm-row-trigger',
-        closest: () => null,
-      }
-      const triggerStub2 = {
-        focus: f2,
-        hasAttribute: (k: string) => k === 'data-vm-row-trigger',
-        closest: () => null,
-      }
-      const tableStub = {
-        querySelectorAll: () => [triggerStub1, triggerStub2],
-      }
-      const rowCurrent = {
-        closest: () => tableStub,
-        querySelector: () => triggerStub1,
-      }
-      ;(rows[0].props.onKeyDown as (e: unknown) => void)({
-        key: 'ArrowDown',
-        target: triggerStub1,
-        currentTarget: rowCurrent,
-        preventDefault: vi.fn(),
-      })
-      expect(f2).toHaveBeenCalledTimes(1)
-      ;(rows[1].props.onKeyDown as (e: unknown) => void)({
-        key: 'ArrowUp',
-        target: triggerStub2,
-        currentTarget: rowCurrent,
-        preventDefault: vi.fn(),
-      })
-      expect(f1).toHaveBeenCalledTimes(1)
-
-      ;(rows[0].props.onKeyDown as (e: unknown) => void)({
-        key: 'Escape',
-        target: triggerStub1,
-        currentTarget: rowCurrent,
-        preventDefault: vi.fn(),
-      })
-      tree = renderTree()
-      rows = findEls(tree, (el) => 'data-vm-row' in el.props)
-      expect(rows[0].props['aria-expanded']).toBe(false)
-      expect(f1).toHaveBeenCalledTimes(2)
-      ;(triggers[0].props.onKeyDown as (e: unknown) => void)({
-        key: 'Enter',
-        shiftKey: true,
-        preventDefault: vi.fn(),
-      })
-      expect(openDetail).toHaveBeenCalledWith(vms[0])
-
-      // 3) Independent sibling controls ('展开明细', '打开详情页') still work without overlay interference
-      const detailBtn = findEls(
-        tree,
-        (el) =>
-          el.type === Button && el.props['aria-label'] === '打开 vm-01 详情页'
-      )[0]
-      ;(detailBtn.props.onClick as () => void)()
-      expect(openDetail).toHaveBeenCalledTimes(2)
-
-      // 4) Selection mode: primary button directly calls onToggle (with shiftKey range)
-      const onToggle = vi.fn()
-      const selTree = renderTree({ selectedIds: new Set(), onToggle })
-      const selTrigger = findEls(
-        selTree,
-        (el) => 'data-vm-row-trigger' in el.props
-      )[0]
-      ;(selTrigger.props.onClick as (e: unknown) => void)({ shiftKey: true })
-      expect(onToggle).toHaveBeenCalledWith('vm-01', true)
-    } finally {
-      vi.resetModules()
-      vi.doUnmock('react')
-      vi.doUnmock('@tanstack/react-query')
-      vi.doUnmock('./vm-actions-context')
+      walk(el.props.children, visit)
     }
-  })
-
-  it('virtualizes VmTable, VmRack, and VmHeatmapMatrix above 40 slots while keeping small lists unvirtualized', () => {
-    const makeSlots = (count: number): Vm[] =>
-      Array.from({ length: count }, (_, idx) => ({
-        id: `vm-${String(idx + 1).padStart(3, '0')}`,
-        name: `slot-${idx + 1}`,
-        email: `acct${idx + 1}@example.com`,
-        has_token: true,
-        schedulable: true,
-        availability_state: 'available',
-        schedule_level: 5,
-        schedule_level_mode: 'auto',
-      }))
-
-    const small = makeSlots(10)
-    const large = makeSlots(80)
-    const qc = new QueryClient()
-    const selection = {
-      selectedIds: new Set<string>(['vm-001']),
-      onToggle: vi.fn(),
-      onToggleMany: vi.fn(),
-    }
-
-    // Small list (10 <= 40): no virtualization, all 10 rows rendered
-    const smallTableHtml = renderToStaticMarkup(
-      <QueryClientProvider client={qc}>
-        <TooltipProvider>
-          <VmTable vms={small} selection={selection} />
-        </TooltipProvider>
-      </QueryClientProvider>
-    )
-    expect(smallTableHtml).not.toContain('data-virtualized="true"')
-    expect(smallTableHtml.match(/data-vm-row="true"/g)?.length).toBe(10)
-
-    // Large list (80 > 40): VmTable virtualizes and bounds rendered DOM rows
-    const largeTableHtml = renderToStaticMarkup(
-      <QueryClientProvider client={qc}>
-        <TooltipProvider>
-          <VmTable vms={large} selection={selection} />
-        </TooltipProvider>
-      </QueryClientProvider>
-    )
-    const tableRowCount =
-      largeTableHtml.match(/data-vm-row="true"/g)?.length ?? 0
-    expect(largeTableHtml).toContain('data-virtualized="true"')
-    expect(largeTableHtml).toContain('data-virtual-spacer="bottom"')
-    expect(tableRowCount).toBeGreaterThan(0)
-    expect(tableRowCount).toBeLessThan(45)
-    expect(largeTableHtml).toContain('aria-label="选择 slot-1"')
-
-    // Large list (80 > 40): VmRack (l & s) virtualizes into measured per-row grids with locked column counts
-    const largeRackLargeHtml = renderToStaticMarkup(
-      <QueryClientProvider client={qc}>
-        <TooltipProvider>
-          <VmRack vms={large} filter='all' size='l' selection={selection} />
-        </TooltipProvider>
-      </QueryClientProvider>
-    )
-    const rackLargeCards = largeRackLargeHtml.match(/<article\b/g)?.length ?? 0
-    expect(largeRackLargeHtml).toContain('data-virtualized="true"')
-    expect(largeRackLargeHtml).toContain('data-virtual-row="0"')
-    expect(largeRackLargeHtml).toContain('data-index="0"')
-    expect(largeRackLargeHtml).toContain(
-      'grid-template-columns:repeat(3, minmax(0, 1fr))'
-    )
-    expect(rackLargeCards).toBeGreaterThan(0)
-    expect(rackLargeCards).toBeLessThan(40)
-
-    const largeRackSmallHtml = renderToStaticMarkup(
-      <QueryClientProvider client={qc}>
-        <TooltipProvider>
-          <VmRack vms={large} filter='all' size='s' selection={selection} />
-        </TooltipProvider>
-      </QueryClientProvider>
-    )
-    const rackSmallCards = largeRackSmallHtml.match(/<article\b/g)?.length ?? 0
-    expect(largeRackSmallHtml).toContain('data-virtualized="true"')
-    expect(largeRackSmallHtml).toContain('data-virtual-row="0"')
-    expect(rackSmallCards).toBeGreaterThan(0)
-    expect(rackSmallCards).toBeLessThan(65)
-
-    // Large list (80 > 40): VmHeatmapMatrix virtualizes into measured rows without grid-flow-row-dense
-    const largeHeatHtml = renderToStaticMarkup(
-      <QueryClientProvider client={qc}>
-        <TooltipProvider>
-          <VmHeatmapMatrix vms={large} selection={selection} />
-        </TooltipProvider>
-      </QueryClientProvider>
-    )
-    const heatCardCount =
-      largeHeatHtml.match(/data-vm-heat-card="vm-/g)?.length ?? 0
-    expect(largeHeatHtml).toContain('data-virtualized="true"')
-    expect(largeHeatHtml).toContain('data-virtual-row="0"')
-    expect(largeHeatHtml).toContain('data-index="0"')
-    expect(largeHeatHtml).toContain(
-      'grid-template-columns:repeat(3, minmax(0, 1fr))'
-    )
-    expect(largeHeatHtml).not.toContain('grid-flow-row-dense')
-    expect(heatCardCount).toBeGreaterThan(0)
-    expect(heatCardCount).toBeLessThan(45)
-
-    // Zoomed VmTable (zoom=150): spacer height divides out zoomScale so CSS zoom does not double-scale
-    const zoomedTableHtml = renderToStaticMarkup(
-      <QueryClientProvider client={qc}>
-        <TooltipProvider>
-          <VmTable vms={large} zoom={150} selection={selection} />
-        </TooltipProvider>
-      </QueryClientProvider>
-    )
-    const zoomedRows = zoomedTableHtml.match(/data-vm-row="true"/g)?.length ?? 0
-    const bottomSpacerMatch = zoomedTableHtml.match(
-      /data-virtual-spacer="bottom"[^>]*style="height:([0-9.]+)px"/
-    )
-    expect(bottomSpacerMatch).not.toBeNull()
-    const bottomSpacerHeight = Number(bottomSpacerMatch![1])
-    // Exact unscaled height of remaining rows is (80 - zoomedRows) * 38; double-scaling would be 1.5x larger
-    const expectedUnscaledRemaining = (80 - zoomedRows) * 38
-    expect(bottomSpacerHeight).toBeCloseTo(expectedUnscaledRemaining, 1)
-  })
-
-  it('toggles virtualizer enabled state and triggers re-measurement across >40 -> <=40 -> >40 filter transitions, and subtracts horizontal padding in column calculation', async () => {
-    vi.resetModules()
-    const states: unknown[] = []
-    const refs: Array<{ current: unknown }> = []
-    const memos: Array<{ value: unknown; deps?: readonly unknown[] }> = []
-    const effectDeps: Array<readonly unknown[] | undefined> = []
-    const effects: Array<() => void> = []
-    let cursor = { s: 0, r: 0, m: 0, e: 0 }
-    const sameDeps = (prev?: readonly unknown[], next?: readonly unknown[]) =>
-      !!prev &&
-      !!next &&
-      prev.length === next.length &&
-      prev.every((v, i) => Object.is(v, next[i]))
-    const actualReact = await vi.importActual<typeof import('react')>('react')
-    vi.doMock('react', () => ({
-      ...actualReact,
-      useState: (initial: unknown) => {
-        const idx = cursor.s++
-        if (idx >= states.length) {
-          states[idx] =
-            typeof initial === 'function'
-              ? (initial as () => unknown)()
-              : initial
-        }
-        return [
-          states[idx],
-          (next: unknown) => {
-            states[idx] =
-              typeof next === 'function'
-                ? (next as (p: unknown) => unknown)(states[idx])
-                : next
-          },
-        ] as const
-      },
-      useRef: <T,>(initial: T) => {
-        const idx = cursor.r++
-        if (idx >= refs.length) refs[idx] = { current: initial }
-        return refs[idx] as { current: T }
-      },
-      useMemo: (fn: () => unknown, deps?: readonly unknown[]) => {
-        const idx = cursor.m++
-        const prev = memos[idx]
-        if (prev && sameDeps(prev.deps, deps)) return prev.value
-        const value = fn()
-        memos[idx] = { value, deps }
-        return value
-      },
-      useCallback: (fn: unknown, deps?: readonly unknown[]) => {
-        const idx = cursor.m++
-        const prev = memos[idx]
-        if (prev && sameDeps(prev.deps, deps)) return prev.value
-        memos[idx] = { value: fn, deps }
-        return fn
-      },
-      useReducer: (_r: unknown, init: unknown) => [init, () => {}],
-      useSyncExternalStore: (_sub: unknown, get: () => unknown) => get(),
-      useContext: () => null,
-      useLayoutEffect: (fn: () => void, deps?: readonly unknown[]) => {
-        const idx = cursor.e++
-        if (!sameDeps(effectDeps[idx], deps)) {
-          effectDeps[idx] = deps
-          effects.push(fn)
-        }
-      },
-      useEffect: (fn: () => void, deps?: readonly unknown[]) => {
-        const idx = cursor.e++
-        if (!sameDeps(effectDeps[idx], deps)) {
-          effectDeps[idx] = deps
-          effects.push(fn)
-        }
-      },
-    }))
-
-    const actualVirt = await vi.importActual<
-      typeof import('@/hooks/use-virtualizer')
-    >('@/hooks/use-virtualizer')
-    const virtualizerCalls: Array<{
-      enabled?: boolean
-      count: number
-      measureElement?: (el: Element) => number
-    }> = []
-    const measureSpy = vi.fn()
-    vi.doMock('@/hooks/use-virtualizer', () => ({
-      ...actualVirt,
-      useWindowVirtualizer: (opts: {
-        enabled?: boolean
-        count: number
-        measureElement?: (el: Element) => number
-      }) => {
-        virtualizerCalls.push({
-          enabled: opts.enabled,
-          count: opts.count,
-          measureElement: opts.measureElement,
+    const vms: Vm[] = [
+      { id: 'vm-01', email: 'a@example.com' },
+      { id: 'vm-02', email: 'b@example.com' },
+    ]
+    /** 在一次真实渲染里取出元素树，再直接触发上面的回调。 */
+    const pick = (props: Partial<TableProps>) => {
+      const found: El[] = []
+      function Probe() {
+        const columns = useTableColumns('all')
+        const tree = VmTable({
+          vms,
+          columns,
+          sort: [],
+          onSortChange: noop,
+          onPageChange: noop,
+          onOpen: noop,
+          ...props,
         })
-        return {
-          getVirtualItems: () =>
-            opts.count > 0 ? [{ index: 0, start: 0, end: 38, key: 'k0' }] : [],
-          getTotalSize: () => opts.count * 38,
-          measureElement: vi.fn(),
-          measure: measureSpy,
-        }
-      },
-    }))
-
-    const actualRQ = await vi.importActual<
-      typeof import('@tanstack/react-query')
-    >('@tanstack/react-query')
-    vi.doMock('@tanstack/react-query', () => ({
-      ...actualRQ,
-      useQueryClient: () => ({}),
-      useQuery: () => ({ data: undefined }),
-      useMutation: () => ({ mutate: vi.fn(), isPending: false }),
-    }))
-    vi.doMock('./vm-actions-context', async (importOriginal) => ({
-      ...(await importOriginal<typeof import('./vm-actions-context')>()),
-      useVmActions: () => ({
-        readOnly: false,
-        openDetail: vi.fn(),
-        openSupplierTag: vi.fn(),
-        openSubscriptionExpiry: vi.fn(),
-      }),
-    }))
-
-    const origWin = globalThis.window
-    const origDoc = globalThis.document
-    ;(globalThis as unknown as { document?: unknown }).document = {}
-    ;(globalThis as unknown as { window?: unknown }).window = {
-      scrollY: 0,
-      matchMedia: undefined,
-      getComputedStyle: () => ({ paddingLeft: '12px', paddingRight: '12px' }),
-    }
-    try {
-      const { VmTable: StatefulVmTable } = await import('./vm-list-table')
-      const makeVms = (n: number): Vm[] =>
-        Array.from({ length: n }, (_, i) => ({ id: `vm-${i + 1}` }))
-
-      // 1) >40 slots -> enabled: true, custom zoom-aware measureElement uses getBoundingClientRect().height
-      cursor = { s: 0, r: 0, m: 0, e: 0 }
-      effects.length = 0
-      StatefulVmTable({ vms: makeVms(60), zoom: 150 })
-      for (const ef of effects) ef()
-      expect(virtualizerCalls[0].enabled).toBe(true)
-      expect(virtualizerCalls[0].count).toBe(60)
-      expect(
-        virtualizerCalls[0].measureElement?.({
-          getBoundingClientRect: () => ({ height: 57.4 }),
-          offsetHeight: 38,
-        } as unknown as Element)
-      ).toBe(57)
-      expect(measureSpy).toHaveBeenCalledTimes(1)
-
-      // 2) Filter down to <=40 slots -> enabled: false
-      cursor = { s: 0, r: 0, m: 0, e: 0 }
-      effects.length = 0
-      StatefulVmTable({ vms: makeVms(10), zoom: 150 })
-      for (const ef of effects) ef()
-      expect(virtualizerCalls[1].enabled).toBe(false)
-      expect(virtualizerCalls[1].count).toBe(0)
-      expect(measureSpy).toHaveBeenCalledTimes(1)
-
-      // 3) Clear filter back to >40 slots -> enabled: true + measure() clears stale cache
-      cursor = { s: 0, r: 0, m: 0, e: 0 }
-      effects.length = 0
-      StatefulVmTable({ vms: makeVms(60), zoom: 150 })
-      for (const ef of effects) ef()
-      expect(virtualizerCalls[2].enabled).toBe(true)
-      expect(measureSpy).toHaveBeenCalledTimes(2)
-
-      // 4) Zoom change while virtualized -> measure() clears stale measurements
-      cursor = { s: 0, r: 0, m: 0, e: 0 }
-      effects.length = 0
-      StatefulVmTable({ vms: makeVms(60), zoom: 120 })
-      for (const ef of effects) ef()
-      expect(measureSpy).toHaveBeenCalledTimes(3)
-
-      // 5) useResponsiveGridColumns subtracts horizontal paddingLeft + paddingRight
-      cursor = { s: 0, r: 0, m: 0, e: 0 }
-      states.length = 0
-      refs.length = 0
-      effectDeps.length = 0
-      effects.length = 0
-      const elRef = {
-        current: {
-          clientWidth: 1160,
-          getBoundingClientRect: () => ({ width: 1160 }),
-        } as unknown as HTMLElement,
+        walk(tree, (el) => found.push(el))
+        return null
       }
-      // Without deducting 24px padding: floor((1160+8)/388) = 3; with 24px padding deducted: floor((1136+8)/388) = 2
-      actualVirt.useResponsiveGridColumns(elRef, 380, 8, true, 1200)
-      for (const ef of effects) ef()
-      expect(states[0]).toBe(2)
-    } finally {
-      ;(globalThis as unknown as { window?: unknown }).window = origWin
-      ;(globalThis as unknown as { document?: unknown }).document = origDoc
-      vi.resetModules()
-      vi.doUnmock('react')
-      vi.doUnmock('@/hooks/use-virtualizer')
-      vi.doUnmock('@tanstack/react-query')
-      vi.doUnmock('./vm-actions-context')
+      html(<Probe />)
+      return (key: string, value?: unknown) =>
+        found.filter((el) =>
+          value === undefined ? key in el.props : el.props[key] === value
+        )
     }
+    const call = (el: El, name: string, event: unknown) =>
+      (el.props[name] as (e: unknown) => void)(event)
+    const inside = { contains: () => true }
+
+    const onOpen = vi.fn()
+    const normal = pick({ onOpen })
+    call(normal('data-vm-open', 'vm-01')[0], 'onClick', {})
+    expect(onOpen).toHaveBeenLastCalledWith(vms[0])
+    // 点行里空白处也能打开；点到按钮、链接时由它们自己处理。
+    const row = normal('data-vm-row', 'vm-02')[0]
+    call(row, 'onClick', {
+      target: { closest: () => null },
+      currentTarget: inside,
+    })
+    expect(onOpen).toHaveBeenLastCalledWith(vms[1])
+    call(row, 'onClick', {
+      target: { closest: () => ({}) },
+      currentTarget: inside,
+    })
+    // 菜单挂在 body 上，冒泡过来的点击不算点这一行。
+    call(row, 'onClick', {
+      target: { closest: () => null },
+      currentTarget: { contains: () => false },
+    })
+    expect(onOpen).toHaveBeenCalledTimes(2)
+
+    // ↑ / ↓ 在各行之间移动，到头就停。
+    const buttons = [0, 1].map(() => ({
+      focus: vi.fn(),
+      hasAttribute: (name: string) => name === 'data-vm-open',
+    }))
+    const press = (key: string, target: unknown) => {
+      const preventDefault = vi.fn()
+      call(normal('role', 'table')[0], 'onKeyDown', {
+        key,
+        target,
+        currentTarget: { querySelectorAll: () => buttons },
+        preventDefault,
+      })
+      return preventDefault
+    }
+    press('ArrowDown', buttons[0])
+    expect(buttons[1].focus).toHaveBeenCalledTimes(1)
+    press('ArrowUp', buttons[1])
+    expect(buttons[0].focus).toHaveBeenCalledTimes(1)
+    expect(press('ArrowDown', buttons[1])).not.toHaveBeenCalled()
+
+    // 勾选时点整行是勾选，按住 Shift 连选；点名称仍是打开。
+    onOpen.mockClear()
+    const onToggle = vi.fn()
+    const picking = pick({
+      onOpen,
+      selection: { selectedIds: new Set(), onToggle, onToggleMany: noop },
+    })
+    call(picking('data-vm-row', 'vm-01')[0], 'onClick', {
+      target: { closest: () => null },
+      currentTarget: inside,
+      shiftKey: true,
+    })
+    expect(onToggle).toHaveBeenCalledWith('vm-01', true)
+    expect(onOpen).not.toHaveBeenCalled()
+    call(picking('data-vm-open', 'vm-01')[0], 'onClick', {})
+    expect(onOpen).toHaveBeenCalledWith(vms[0])
+  })
+})
+
+describe('大列表虚拟化', () => {
+  const makeSlots = (count: number): Vm[] =>
+    Array.from({ length: count }, (_, idx) => ({
+      id: `vm-${String(idx + 1).padStart(3, '0')}`,
+      name: `slot-${idx + 1}`,
+      email: `acct${idx + 1}@example.com`,
+      has_token: true,
+      schedulable: true,
+      availability_state: 'available',
+    }))
+  const selection = {
+    selectedIds: new Set<string>(['vm-001']),
+    onToggle: noop,
+    onToggleMany: noop,
+  }
+  const rowsIn = (markup: string) =>
+    markup.match(/data-vm-row="vm-/g)?.length ?? 0
+
+  it('详细表一页超过 40 行才虚拟化，没画的行用占位高度撑开', () => {
+    const at = (count: number) =>
+      html(<Table vms={makeSlots(count)} selection={selection} />)
+    for (const count of [10, 40]) {
+      expect(at(count)).not.toContain('data-virtualized')
+      expect(rowsIn(at(count))).toBe(count)
+    }
+    // 80 台分两页，一页 50 行。
+    for (const count of [41, 80]) {
+      const markup = at(count)
+      const drawn = rowsIn(markup)
+      expect(markup).toContain('data-virtualized="true"')
+      expect(drawn).toBeGreaterThan(0)
+      expect(drawn).toBeLessThan(40)
+      expect(markup).toContain('aria-label="选择 acct1@example.com"')
+      expect(markup).toContain(
+        `data-virtual-spacer="bottom" style="height:${(Math.min(count, 50) - drawn) * 47}px"`
+      )
+    }
+  })
+
+  it('简明巡检超过 40 台时同样只画看得见的行，组头仍写总数', async () => {
+    const at = async (count: number) => {
+      const stream = await renderToReadableStream(
+        <QueryClientProvider client={new QueryClient()}>
+          <Brief vms={makeSlots(count)} />
+        </QueryClientProvider>
+      )
+      await stream.allReady
+      return new Response(stream).text()
+    }
+    const small = await at(10)
+    expect(rowsIn(small)).toBe(10)
+    const large = await at(80)
+    expect(rowsIn(large)).toBeGreaterThan(0)
+    expect(rowsIn(large)).toBeLessThan(60)
+    expect(textOf(large)).toMatch(/正常\s+80/)
+    expect(large).toContain('aria-setsize="80"')
   })
 })
 
@@ -4826,30 +3833,84 @@ describe('按平台保存的列偏好与分页', () => {
     expect(readColOrder(gpt)[0]).toBe('queue')
     writeHiddenCols(['queue'], claude)
     expect(readHiddenCols(claude)).toEqual(['queue'])
-    expect(readHiddenCols(gpt)).toEqual([])
+    expect(readHiddenCols(gpt)).toEqual(OPTIONAL_COLS)
     claude.setItem('kin.vm.col-hidden', '{"broken":1}')
-    expect(readHiddenCols(claude)).toEqual([])
+    expect(readHiddenCols(claude)).toEqual(OPTIONAL_COLS)
   })
 
-  it('超过一页才出现翻页条，页码越界时停在最后一页', () => {
+  it('超过一页才出现页码，页码越界时停在最后一页', () => {
     const vms = Array.from({ length: 70 }, (_, i) => ({ id: `vm-${i + 1}` }))
-    const render = (page: number, count: number) =>
-      renderToStaticMarkup(
-        <QueryClientProvider client={new QueryClient()}>
-          <VmTable
-            vms={vms.slice(0, count)}
-            page={page}
-            onPageChange={() => {}}
-            selection={{
-              selectedIds: new Set(),
-              onToggle: () => {},
-              onToggleMany: () => {},
-            }}
-          />
-        </QueryClientProvider>
+    const at = (page: number, count: number) =>
+      html(
+        <Table
+          vms={vms.slice(0, count)}
+          page={page}
+          selection={{
+            selectedIds: new Set(),
+            onToggle: noop,
+            onToggleMany: noop,
+          }}
+        />
       )
-    expect(render(1, 50)).not.toContain('槽位分页')
-    expect(render(9, 70)).toContain('共 70 个 · 2 / 2 页')
-    expect(render(1, 70)).toContain('aria-label="全选本页槽位"')
+    const count = (markup: string) => textOf(markup).replace(/\s+/g, '')
+    expect(at(1, 50)).not.toContain('aria-label="第 1 页"')
+    expect(count(at(1, 50))).toContain('1–50，共50台')
+    expect(at(1, 50)).toContain('aria-label="全选当前列表槽位"')
+    expect(count(at(9, 70))).toContain('51–70，共70台')
+    expect(at(9, 70)).toMatch(/aria-label="第 2 页" aria-current="page"/)
+    expect(at(1, 70)).toContain('aria-label="全选本页槽位"')
+  })
+})
+
+describe('多列排序', () => {
+  it('点击只按一列排，按住 Shift 叠加，第三次点击取消', () => {
+    const one = nextColSort([], 'today', false)
+    expect(one).toEqual([{ key: 'today', dir: -1 }])
+    const two = nextColSort(one, 'health', true)
+    expect(two).toEqual([
+      { key: 'today', dir: -1 },
+      { key: 'health', dir: 1 },
+    ])
+    const flipped = nextColSort(two, 'today', true)
+    expect(flipped).toEqual([
+      { key: 'today', dir: 1 },
+      { key: 'health', dir: 1 },
+    ])
+    expect(nextColSort(flipped, 'today', true)).toEqual([
+      { key: 'health', dir: 1 },
+    ])
+    expect(nextColSort(two, 'health', false)).toEqual([
+      { key: 'health', dir: 1 },
+    ])
+  })
+
+  it('前一列相同再比后一列，没有读数的行排在最后', () => {
+    const slot = (id: string, today_requests: number, inflight?: number) =>
+      ({
+        id,
+        name: id,
+        platform: 'anthropic',
+        has_token: true,
+        availability_state: 'available',
+        today_requests,
+        inflight,
+        utilization_5h: inflight == null ? undefined : inflight / 10,
+      }) as Vm
+    // 5H 列写的是剩余额度，升序就是先看快用完的：d 剩 60%，b 剩 80%。
+    const markup = html(
+      <Table
+        vms={[slot('a', 5), slot('b', 5, 2), slot('c', 9, 1), slot('d', 5, 4)]}
+        sort={[
+          { key: 'today', dir: -1 },
+          { key: '5h', dir: 1 },
+          { key: 'gone', dir: 1 },
+        ]}
+      />
+    )
+    expect(
+      [...markup.matchAll(/data-vm-row="([a-d])"/g)].map((m) => m[1])
+    ).toEqual(['c', 'd', 'b', 'a'])
+    // 读屏一次只认一列。
+    expect(markup.match(/aria-sort=/g)).toHaveLength(1)
   })
 })

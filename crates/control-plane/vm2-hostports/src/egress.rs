@@ -260,10 +260,19 @@ impl EgressDocker for EngineEgressDocker {
         }
     }
     async fn network_remove(&self, name: &str) -> Result<(), DockerError> {
-        self.0
-            .remove_network(name)
+        use vm2_slot::docker_engine::NetworkDeleteOutcome;
+        match self
+            .0
+            .remove_network_strict(name)
             .await
-            .map_err(|e| docker_err(e, Missing::Network))
+            .map_err(|e| docker_err(e, Missing::Network))?
+        {
+            NetworkDeleteOutcome::Removed | NetworkDeleteOutcome::NotFound => Ok(()),
+            NetworkDeleteOutcome::InUseOrForbidden(status) => Err(DockerError::Api {
+                status,
+                message: "network deletion refused".into(),
+            }),
+        }
     }
     async fn network_connect(&self, network: &str, container: &str) -> Result<(), DockerError> {
         self.0
@@ -1240,26 +1249,30 @@ impl<D: EgressDocker, H: HostNet, P: HostProcs> VmEgress for EgressExec<D, H, P>
                 match entry.kind {
                     "container" => {
                         let cname = step.last().map(String::as_str).unwrap_or(name);
-                        if let Err(e) = self.docker.remove(cname, true).await {
-                            errors.push(format!("docker rm {cname}: {e}"));
+                        if self.docker.remove(cname, true).await.is_err() {
+                            errors.push("docker_container_remove_failed");
                         }
                     }
                     "network" => {
                         let nname = step.last().map(String::as_str).unwrap_or(name);
                         if let Err(e) = self.docker.network_remove(nname).await {
-                            errors.push(format!("docker network rm {nname}: {e}"));
+                            errors.push(match e {
+                                DockerError::Api { status: 403, .. } => "docker_network_forbidden",
+                                DockerError::Api { status: 409, .. } => "docker_network_in_use",
+                                _ => "docker_network_remove_failed",
+                            });
                         }
                     }
                     "iptables" => {
                         let res = self.host.iptables(step).await;
                         if !res.ok {
-                            errors.push(format!("iptables {}: {}", step.join(" "), res.stderr));
+                            errors.push("iptables_cleanup_failed");
                         }
                     }
                     "bridge" => {
                         let res = self.host.ip(step).await;
                         if !res.ok {
-                            errors.push(format!("ip {}: {}", step.join(" "), res.stderr));
+                            errors.push("bridge_cleanup_failed");
                         }
                     }
                     "rundir" => {
@@ -1277,12 +1290,10 @@ impl<D: EgressDocker, H: HostNet, P: HostProcs> VmEgress for EgressExec<D, H, P>
                                 if let Err(e) = std::fs::remove_dir_all(p)
                                     && e.kind() != std::io::ErrorKind::NotFound
                                 {
-                                    errors.push(format!("rm -rf {dir}: {e}"));
+                                    errors.push("egress_rundir_remove_failed");
                                 }
                             } else {
-                                errors.push(format!(
-                                    "refusing rundir outside data/run/egress: {dir}"
-                                ));
+                                errors.push("egress_rundir_outside_root");
                             }
                         }
                     }
@@ -1304,6 +1315,33 @@ mod p1_2_egress_scan_tests {
     use tokio::net::UnixListener;
     use vm2_slot::egress::HostNet;
     use vm2_slot::egress::residue::{LiveSet, cleanup_plan};
+
+    #[tokio::test]
+    async fn residue_network_removal_rejects_forbidden_and_in_use() {
+        let socket =
+            std::env::temp_dir().join(format!("egress-remove-{}.sock", std::process::id()));
+        let listener = UnixListener::bind(&socket).unwrap();
+        let docker = EngineEgressDocker(Arc::new(Engine::unix(&socket, "")));
+        for code in [204, 404, 403, 409] {
+            let respond = async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 1024];
+                let n = stream.read(&mut buf).await.unwrap();
+                assert!(buf[..n].starts_with(b"DELETE /networks/"));
+                let reply = format!(
+                    "HTTP/1.1 {code} Response\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            };
+            let (result, ()) = tokio::join!(docker.network_remove("orphan"), respond);
+            if matches!(code, 403 | 409) {
+                assert!(matches!(result, Err(DockerError::Api { status, .. }) if status == code));
+            } else {
+                result.unwrap();
+            }
+        }
+        std::fs::remove_file(socket).unwrap();
+    }
 
     struct FakeHostNet;
     impl HostNet for FakeHostNet {

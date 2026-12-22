@@ -38,6 +38,7 @@ export type ModelCaps = {
   supports_effort?: boolean
   supports_thinking?: boolean
   thinking_mode?: string
+  requires_adaptive?: boolean
   supported_efforts?: string[]
   min_effort?: string
   thinking?: ThinkingCapabilities
@@ -129,6 +130,7 @@ export type ModelPolicy = {
 
 export type PolicyPayload = {
   policy?: ModelPolicy
+  presets?: ModelPolicy['models']
   models?: ModelEntry[]
   effective?: { id: string }[]
   image_tools?: ImageToolModel[]
@@ -164,9 +166,6 @@ export function hydratePolicy(raw: unknown): ModelPolicy {
   for (const rec of Object.values(pol.models)) {
     if (!rec || typeof rec !== 'object') continue
     rec.params = rec.params || {}
-    if (rec.params.on_enabled === 'convert_to_adaptive') {
-      rec.params.on_enabled = 'passthrough'
-    }
     rec.betas = rec.betas || {}
     // 不把未设置的 pass_context_1m 坍缩成 boolean。
   }

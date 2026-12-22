@@ -1,4 +1,3 @@
-import type { Dashboard } from '@/types/panel-overview'
 import type { StatusTone } from '@/types/status'
 import { fmtCountdown, pct } from '@/lib/format'
 import { fablePlanDenied, windowLimited } from '@/lib/vm-status'
@@ -9,12 +8,8 @@ import { fablePlanDenied, windowLimited } from '@/lib/vm-status'
  * `fableCard` / `concChip` / `rpmChip` / `sessionCapOf` / `vmCost` /
  * `extraUsageText` / `fmtReset` / `defaultConc` 等函数。
  *
- * Fable 字段（`fable` / `fable_max` / `fable_inflight` / `fable_cooldown_*` /
- * `utilization_7d_oi` / `reset_7d_oi` / `status_7d_oi`）在网关里既出现在
- * `/vms/:id` 的完整 Vm 对象上，也出现在 `/usage` 的账号行上（但用量行没有
- * `fable_max` / `fable_inflight` / `fable_cooldown_*` —— 那几个字段只在
- * `enrichVm()` 里算）。两种来源结构不同但字段名一致，所以这里用一个宽松的
- * `FableSubject`（`Record<string, unknown>`）承接，而不是强绑定 `Vm` 类型。
+ * `/vms/:id` 和 `/usage` 都提供 Fable 周用量、状态和重置时间，
+ * 只有 VM 详情提供 `fable_cooldown_*`。两种来源共用 `FableSubject`。
  */
 export type FableSubject = Record<string, unknown>
 
@@ -226,20 +221,6 @@ export function fableUtil(subject: FableSubject): number {
   return pct(fableUsedOf(subject))
 }
 
-/** 每账号 Fable 并发上限的兜底值。对齐 `fableCap`。 */
-export function fableCap(dashboard: Dashboard | undefined): number {
-  const routing = dashboard?.routing as
-    { concurrency?: { fable_max_per_account?: number } } | undefined
-  const n = Number(
-    routing?.concurrency?.fable_max_per_account ??
-      (dashboard?.routing as Record<string, unknown> | undefined)
-        ?.fable_max_per_account ??
-      (dashboard?.summary as Record<string, unknown> | undefined)
-        ?.fable_max_per_account
-  )
-  return Number.isFinite(n) && n > 0 ? n : 4
-}
-
 export type SessionCapacity = {
   active: number
   max: number
@@ -248,10 +229,7 @@ export type SessionCapacity = {
 export type ConcurrencyInfo = {
   max: number
   inf: number
-  fmax: number
-  fin: number
   cooling: boolean
-  hot: boolean
   title: string
 }
 
@@ -289,26 +267,22 @@ export function sessionCapOf(subject: FableSubject): SessionCapacity | null {
   return { active, max }
 }
 
-/** 账号 + Fable 并发信息，供并发徽标渲染。对齐 `concChip`。 */
+/** Fable 共用账号的同时请求数，保留独立的冷却提示。 */
 export function concInfo(
   subject: FableSubject,
-  tiers: Record<string, { max_concurrency?: number }> | undefined,
-  fableCapValue: number
+  tiers?: Record<string, { max_concurrency?: number }>
 ): ConcurrencyInfo {
   const max =
     num(subject.max_concurrency) ||
     defaultConc(tiers, String(subject.account_tier || ''))
   const inf = num(subject.inflight)
-  const fmax = num(subject.fable_max) || fableCapValue
-  const fin = num(subject.fable_inflight)
   const coolUntil = num(subject.fable_cooldown_until)
   const cooling = Boolean(coolUntil) && coolUntil > Date.now()
-  const hot = !cooling && fmax > 0 && fin >= fmax
   const sess = sessionCapOf(subject)
   const title = cooling
     ? `Fable 冷却${subject.fable_cooldown_reason ? ' · ' + String(subject.fable_cooldown_reason) : ''}`
-    : `账号 ${inf}/${max} · Fable ${fin}/${fmax}${sess ? ` · 会话 ${sess.active}/${sess.max}` : ''}`
-  return { max, inf, fmax, fin, cooling, hot, title }
+    : `账号 ${inf}/${max}${sess ? ` · 会话 ${sess.active}/${sess.max}` : ''}`
+  return { max, inf, cooling, title }
 }
 
 /** RPM 徽标信息。对齐 `rpmChip`。 */
@@ -359,10 +333,7 @@ export function extraUsageText(ex: unknown): string {
  * `usedPct` 非空 → 画环形卡（剩余 % + 提示 bits）；
  * 为空 → 画徽标卡（`badgeText` + `badgeCls` + `bits`）。
  */
-export function fableCardInfo(
-  subject: FableSubject,
-  fableCapValue: number
-): {
+export function fableCardInfo(subject: FableSubject): {
   usedPct: number | null
   reset: string
   bits: string[]
@@ -372,9 +343,7 @@ export function fableCardInfo(
   const fb = subject.fable as Record<string, unknown> | undefined
   const used = fableUsedOf(subject)
   const reset = String(subject.reset_7d_oi || fb?.reset || '')
-  const bits: string[] = [
-    `并发 ${num(subject.fable_inflight)}/${num(subject.fable_max) || fableCapValue}`,
-  ]
+  const bits: string[] = []
   const coolUntil = num(subject.fable_cooldown_until)
   if (coolUntil && coolUntil > Date.now()) bits.push('冷却中')
   if (fb?.banned) bits.unshift('账号拒')

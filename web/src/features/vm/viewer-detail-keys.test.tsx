@@ -2,6 +2,7 @@ import type { ReactElement, ReactNode } from 'react'
 import type { Vm } from '@/types/panel-vm'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { VmTable } from './vm-list-table'
+import { useTableColumns } from './vm-table-columns'
 
 // Round 2 P2-3：Shift+Enter 与详情按钮是交互路径，SSR 看不到；这里用轻量 hooks 驱动
 // 直接调用组件函数，拿到行的回调后手动触发。
@@ -111,11 +112,11 @@ function find(node: unknown, pred: (el: El) => boolean, out: El[] = []) {
   find(el.props?.children, pred, out)
   return out
 }
-function renderFn<P>(C: (p: P) => ReactNode, props: P) {
+function renderFn<P, R>(C: (p: P) => R, props: P) {
   h.active = true
   h.cursor = { s: 0, r: 0, m: 0 }
   try {
-    return C(props) as ReactNode
+    return C(props)
   } finally {
     h.active = false
   }
@@ -138,29 +139,40 @@ const ctx = (readOnly: boolean) => ({
   openSubscriptionExpiry: vi.fn(),
   readOnly,
 })
-describe('detail button and Shift+Enter on the slot list', () => {
-  it.each([true, false])('readOnly=%s gates both entry points', (readOnly) => {
-    h.ctx = ctx(readOnly)
-    const tree = renderFn(VmTable, { vms: VMS })
-    const row = find(tree, (el) => 'onRunRowAction' in el.props)[0]
-    type Component = (props: El['props']) => ReactNode
-    const rowBody = (row.type as unknown as { type: Component }).type(row.props)
-    const buttons = find(
-      rowBody,
-      (el) => el.props['aria-label'] === '打开 vm-01 详情页'
-    )
-    expect(buttons).toHaveLength(readOnly ? 0 : 1)
-    for (const button of buttons) (button.props.onClick as () => void)()
-    const account = find(rowBody, (el) => 'onPrimaryAction' in el.props)[0]
-    const cell = (account.type as Component)(account.props)
-    const trigger = find(cell, (el) => !!el.props['data-vm-row-trigger'])[0]
-    const preventDefault = vi.fn()
-    ;(trigger.props.onKeyDown as (event: unknown) => void)({
-      key: 'Enter',
-      shiftKey: true,
-      preventDefault,
-    })
-    expect(openDetail).toHaveBeenCalledTimes(readOnly ? 0 : 2)
-    if (!readOnly) expect(openDetail).toHaveBeenCalledWith(VMS[0])
-  })
+describe('slot list opens the drawer instead of the privileged detail page', () => {
+  it.each([true, false])(
+    'readOnly=%s keeps quick look and blocks direct navigation',
+    (readOnly) => {
+      h.ctx = ctx(readOnly)
+      const onOpen = vi.fn()
+      const tree = renderFn(VmTable, {
+        vms: VMS,
+        columns: renderFn(() => useTableColumns('all'), {}),
+        sort: [],
+        onSortChange: vi.fn(),
+        onPageChange: vi.fn(),
+        onOpen,
+      })
+      const row = find(tree, (el) => 'r' in el.props && 'onOpen' in el.props)[0]
+      type Component = (props: El['props']) => ReactNode
+      const rowBody = renderFn(
+        (row.type as unknown as { type: Component }).type,
+        row.props
+      )
+      const account = find(
+        rowBody,
+        (el) => 'onOpen' in el.props && 'showSlotCode' in el.props
+      )[0]
+      expect(account.props.readOnly).toBe(readOnly)
+      const cell = renderFn(account.type as Component, account.props)
+      const trigger = find(
+        cell,
+        (el) => el.props['data-vm-open'] === VMS[0].id
+      )[0]
+      ;(trigger.props.onClick as () => void)()
+      expect(onOpen).toHaveBeenCalledWith(VMS[0])
+      expect(trigger.props.onKeyDown).toBeUndefined()
+      expect(openDetail).not.toHaveBeenCalled()
+    }
+  )
 })

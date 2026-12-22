@@ -575,3 +575,42 @@ describe('/me views with leading slashes', () => {
     ])
   })
 })
+
+describe('normalizeMeViews', () => {
+  it('keeps a server without role tables unrestricted for core roles', () => {
+    for (const role of ['admin', 'super', 'user']) {
+      expect(normalizeMeViews(role, undefined)).toBeUndefined()
+      expect(normalizeMeViews(role, null)).toBeUndefined()
+    }
+  })
+
+  it('fails closed for missing or unknown roles whatever views arrive', () => {
+    for (const role of [undefined, null, '', 'guest', 'ADMIN', 7]) {
+      expect(normalizeMeViews(role, ['overview', 'users'])).toEqual([])
+      expect(normalizeMeViews(role, undefined)).toEqual([])
+    }
+  })
+
+  it('treats a malformed views field as an empty list, not as unrestricted', () => {
+    expect(normalizeMeViews('admin', 'users')).toEqual([])
+    expect(normalizeMeViews('admin', [1, '', null])).toEqual([])
+  })
+
+  it('canonicalises, dedupes, and lets lifecycles follow vm', () => {
+    expect(normalizeMeViews('user', ['/vm', 'vm', 'keys'])).toEqual([
+      'vm',
+      'keys',
+      'lifecycles',
+    ])
+    expect(normalizeMeViews('super', ['logs'])).toEqual(['logs'])
+    expect(normalizeMeViews('admin', ['vm', 'lifecycles'])).toEqual([
+      'vm',
+      'lifecycles',
+    ])
+  })
+
+  it('is idempotent', () => {
+    const once = normalizeMeViews('user', ['/vm', 'keys'])
+    expect(normalizeMeViews('user', once)).toEqual(once)
+  })
+})

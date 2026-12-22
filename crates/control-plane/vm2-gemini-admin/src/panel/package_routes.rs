@@ -634,6 +634,9 @@ impl GeminiPanel {
         if let Some(e) = egress {
             payload.insert("egress_options".into(), e);
         }
+        if let Some(sessions) = spec.vm.get("max_sessions") {
+            payload.insert("max_sessions".into(), sessions.clone());
+        }
         if let Some(mc) = max_conc {
             payload.insert("max_concurrency".into(), Value::from(mc));
         }

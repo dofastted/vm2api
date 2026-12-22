@@ -294,6 +294,40 @@ async fn handle_agent_sessions_http_inner(
     };
     let lower_sched_model = sched_model.to_ascii_lowercase();
     let allowed_models = api_key.effective_scheduler_allowed_models(sched_model.as_str());
+    let scope = ApiKeyScope {
+        api_key_id: api_key.id.clone(),
+        pool_binding_mode,
+        default_pool_id,
+        allowed_pool_ids,
+        allowed_models,
+        owner_id: sched_owner_id,
+        strict_tenant_only,
+        allowed_node_keys: eligible_crag_nodes,
+        ..Default::default()
+    };
+    let (origin_pool_id, scope) = if api_key.has_resource_scope() {
+        let routes = api_key.resource_routes(
+            &dp.engine.config_snapshot().raw,
+            parts
+                .headers
+                .get("x-vm2api-pool")
+                .and_then(|v| v.to_str().ok()),
+            Some(ModelFamily::Claude),
+            true,
+        );
+        let (origin, scope) = api_key.resource_scheduler_scope(routes, scope);
+        if origin.is_empty() {
+            return localized_error_response(
+                proto,
+                403,
+                "agent_sessions_forbidden",
+                "No authorized Claude account",
+            );
+        }
+        (origin, scope)
+    } else {
+        (origin_pool_id, scope)
+    };
     let parent_session_id = body_json
         .get("parent_session_id")
         .and_then(|v| v.as_str())
@@ -401,17 +435,7 @@ async fn handle_agent_sessions_http_inner(
             min_config_version: 0,
             origin_pool_id: origin_pool_id.clone(),
             jev_downgrade_pool_id: None,
-            api_key_scope: ApiKeyScope {
-                image_model_ids: None,
-                api_key_id: api_key.id.clone(),
-                pool_binding_mode,
-                default_pool_id: default_pool_id.clone(),
-                allowed_pool_ids: allowed_pool_ids.clone(),
-                allowed_models: allowed_models.clone(),
-                owner_id: sched_owner_id.clone(),
-                strict_tenant_only,
-                allowed_node_keys: eligible_crag_nodes.clone(),
-            },
+            api_key_scope: scope.clone(),
             model: sched_model.clone(),
             model_family: ModelFamily::Claude,
             protocol: CompactString::const_new("anthropic.agent_sessions"),

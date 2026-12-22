@@ -51,7 +51,7 @@ describe('VM stats window wording', () => {
             now={0}
             cost={vmCost(weekly)}
             split={null}
-            conc={concInfo(weekly, undefined, 0)}
+            conc={concInfo(weekly)}
             rpm={null}
             today={{ requests: 0, input: 0, output: 0 }}
           />

@@ -589,10 +589,7 @@ pub struct GateLive {
 pub struct PoolCfg {
     /// `config.worker_health_ttl_ms` (`{ ...DEFAULT_CONFIG, ...routing.pool }`, default 5000).
     pub worker_health_ttl_ms: Value,
-    /// `config.default_max_per_account` (`Number(routing.concurrency?.default_max_per_account ?? 2)`).
-    pub default_max_per_account: f64,
-    /// AccountQuota `tiers` source (routing.tiers).
-    pub tiers: Option<Value>,
+    pub capacity: Value,
 }
 
 impl PoolCfg {
@@ -601,15 +598,12 @@ impl PoolCfg {
     pub fn from_routing(routing: &Value) -> Self {
         let r = Some(routing);
         let pool = prop(r, "pool");
-        let conc = prop(r, "concurrency");
-        let dm = prop(conc, "default_max_per_account").filter(|v| !v.is_null());
         Self {
             worker_health_ttl_ms: prop(pool, "worker_health_ttl_ms")
                 .filter(|v| !v.is_null())
                 .cloned()
                 .unwrap_or(Value::from(5000)),
-            default_max_per_account: dm.map_or(2.0, |v| to_number(Some(v))),
-            tiers: prop(r, "tiers").cloned(),
+            capacity: serde_json::json!({"capacity_defaults":vm2_core::routing::capacity::table(routing)}),
         }
     }
 
@@ -621,88 +615,11 @@ impl PoolCfg {
     }
 }
 
-/// `parseConcurrency(value, fallback)` (pool-scheduler.mjs:280).
-fn parse_concurrency(v: Js<'_>, fallback: f64) -> f64 {
-    match v {
-        None | Some(Value::Null) => fallback,
-        Some(Value::String(s)) if s.is_empty() => fallback,
-        _ => {
-            let n = num(v);
-            if n.is_finite() { n.max(0.0) } else { fallback }
-        }
-    }
-}
-
-/// `vmTierOf(vm)` (pool-scheduler.mjs:319).
-fn vm_tier_of(vm: &Value) -> Option<String> {
-    let v = Some(vm);
-    let t = or(
-        path(v, &["claude", "account_tier"]),
-        prop(v, "account_tier"),
-    );
-    if truthy(t) {
-        return Some(to_js_string(or(
-            path(v, &["claude", "account_tier"]),
-            prop(v, "account_tier"),
-        )));
-    }
-    if truthy(path(v, &["claude", "has_access"])) || truthy(prop(v, "has_token")) {
-        return Some("pro".into());
-    }
-    None
-}
-
-/// `accountQuota.limitFor(account, accountQuota.policyFor(account, { tier }))` (account-quota.mjs
-/// :2649 / :1752); only `max_concurrency` of the policy matters here.
-fn account_limit_for(acc: Option<&Value>, tier: Option<&str>, cfg: &PoolCfg) -> f64 {
-    let a = acc;
-    if truthy(prop(a, "concurrency_override")) {
-        let n = num(prop(a, "max_concurrency"));
-        if n.is_finite() && n >= 0.0 {
-            return n;
-        }
-    }
-    // policyFor: resolveTierPolicy({ tiers, quota, concurrency }, unified.account_tier || account_tier || tier)
-    let tier_raw = [
-        path(a, &["unified", "account_tier"]),
-        prop(a, "account_tier"),
-    ]
-    .into_iter()
-    .find(|v| truthy(*v))
-    .flatten()
-    .map(|v| to_js_string(Some(v)))
-    .or_else(|| tier.map(str::to_owned))
-    .unwrap_or_default();
-    let mut policy =
-        vm2_sched_helpers::panel::slots::quota::resolve_tier_policy(cfg.tiers.as_ref(), &tier_raw);
-    // `applyVmQuotaPolicy` (the slot's quota override) never touches `max_concurrency`, and the
-    // normalized tier policy always carries a finite one (`clampConcurrency`), so `limitFor` ends
-    // here; its `acc.max_concurrency` / `defaultMax()` fallbacks are unreachable.
-    policy = vm2_sched_helpers::panel::slots::quota::apply_vm_quota_policy(&policy, None);
-    let from_policy = num(policy.get("max_concurrency"));
-    if from_policy.is_finite() && from_policy >= 0.0 {
-        return from_policy;
-    }
-    let n = num(prop(a, "max_concurrency"));
-    if n.is_finite() && n >= 0.0 { n } else { 2.0 }
-}
-
-/// `poolScheduler.effectiveMaxConcurrency(vm, account, fallback)` (pool-scheduler.mjs:1480).
 pub fn effective_max_concurrency(vm: &Value, account: Option<&Value>, cfg: &PoolCfg) -> f64 {
-    let fallback = if cfg.default_max_per_account.is_finite() {
-        cfg.default_max_per_account
-    } else {
-        2.0
-    };
-    let v = Some(vm);
-    if truthy(path(v, &["policy", "concurrencyOverride"])) {
-        return parse_concurrency(path(v, &["policy", "maxConcurrency"]), fallback);
-    }
-    let from_quota = account_limit_for(account, vm_tier_of(vm).as_deref(), cfg);
-    if from_quota.is_finite() {
-        return from_quota.max(0.0);
-    }
-    parse_concurrency(path(v, &["policy", "maxConcurrency"]), fallback)
+    vm2_core::routing::capacity::Capacity::resolve(&cfg.capacity, vm, account, false)
+        .max_concurrency()
+        .as_f64()
+        .expect("validated concurrency")
 }
 
 /// Health samples remain usable across six probe intervals, including short misses.

@@ -1,4 +1,6 @@
 import { canOpenPath, normalizeMeViews } from '@/config/nav'
+import { extensions } from '@/extensions/registry'
+import type { WebExtension } from '@/extensions/types'
 import {
   Boxes,
   Cable,
@@ -8,7 +10,6 @@ import {
   Database,
   Download,
   History,
-  ShieldHalf,
   KeyRound,
   Layers,
   LayoutDashboard,
@@ -21,6 +22,7 @@ import {
   Settings,
   ShieldAlert,
   ShieldCheck,
+  ShieldHalf,
   Sparkles,
 } from 'lucide-react'
 import type { NavGroup, SidebarData } from '../types'
@@ -72,20 +74,43 @@ const ALL_GROUPS: NavGroup[] = [
   },
 ]
 
-export function navGroupsFor(views?: readonly string[] | null): NavGroup[] {
-  if (views == null) return ALL_GROUPS
-  return ALL_GROUPS.map((group) => ({
+/** 主干分组加上扩展的侧栏条目：同名分组追加到末尾，没有时新建分组。 */
+export function allNavGroups(
+  exts: readonly WebExtension[] = extensions
+): NavGroup[] {
+  const extra = exts.flatMap((ext) => ext.nav ?? [])
+  if (!extra.length) return ALL_GROUPS
+  const groups = ALL_GROUPS.map((group) => ({
     ...group,
-    items: group.items.filter(
-      (item) => item.url != null && canOpenPath(views, String(item.url))
-    ),
-  })).filter((group) => group.items.length > 0)
+    items: [...group.items],
+  }))
+  for (const { group, item } of extra) {
+    const target = groups.find((g) => g.title === group)
+    if (target) target.items.push(item)
+    else groups.push({ title: group, items: [item] })
+  }
+  return groups
+}
+
+export function navGroupsFor(
+  views?: readonly string[] | null,
+  exts: readonly WebExtension[] = extensions
+): NavGroup[] {
+  const groups = allNavGroups(exts)
+  if (views == null) return groups
+  return groups
+    .map((group) => ({
+      ...group,
+      items: group.items.filter(
+        (item) => item.url != null && canOpenPath(views, String(item.url), exts)
+      ),
+    }))
+    .filter((group) => group.items.length > 0)
 }
 
 /**
- * Sidebar / command menu for the signed-in account. `me === null` means
- * `/api/panel/me` is still pending: show nothing rather than every group, so a
- * read-only viewer never sees admin links flash before its role arrives.
+ * 当前账号的侧栏 / 命令菜单。`me` 为空表示 `/api/panel/me` 还没返回：什么都不显示，
+ * 而不是先闪出全部分组；角色不明时同样是空表（见 `normalizeMeViews`）。
  */
 export function visibleNavGroups(
   me:
@@ -94,7 +119,6 @@ export function visibleNavGroups(
     | undefined
 ): NavGroup[] {
   if (!me) return []
-  // 角色缺失或不认识又没有 views 时归一成空表，不退回「全部分组」。
   return navGroupsFor(normalizeMeViews(me.role, me.views))
 }
 

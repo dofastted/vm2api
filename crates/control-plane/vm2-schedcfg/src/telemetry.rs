@@ -550,7 +550,6 @@ pub fn build_telemetry_batch(input: &crate::TopologyInput, live: &BatchLive<'_>)
         health: input.kernel_health.as_ref(),
         now,
         reset_priority: true,
-        default_vm_conc: 4.0,
         default_vm_rpm: None,
         default_primary_sessions: None,
         default_subagents: None,

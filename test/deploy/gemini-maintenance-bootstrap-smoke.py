@@ -19,6 +19,7 @@ FILES = (
     "scripts/gemini_agy_patch.py",
     "deploy/gemini-maintenance.service.example",
     "scripts/gemini-host.py",
+    "config/capacity-defaults.json",
     "scripts/gemini_host_account.py",
     "scripts/gemini_host_inference.py",
     "scripts/gemini_host_native.py",

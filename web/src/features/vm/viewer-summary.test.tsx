@@ -2,7 +2,8 @@ import type { ReactNode } from 'react'
 import type { ViewerUsage, Vm } from '@/types/panel-vm'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
-import { VmOverview } from './vm-overview'
+import { ViewerSummary } from './viewer-summary'
+import { VmKpiBand } from './vm-posture'
 
 vi.mock('@tanstack/react-router', () => ({
   Link: ({ children }: { children?: ReactNode }) => <a>{children}</a>,
@@ -36,12 +37,7 @@ describe('viewer summary labels and sources', () => {
   it('7-day Key cost and Key success/error, no lifetime label', () => {
     const html = text(
       renderToStaticMarkup(
-        <VmOverview
-          vms={SLOTS}
-          filter='all'
-          onFilter={() => {}}
-          viewerUsage={USAGE}
-        />
+        <ViewerSummary vms={SLOTS} list={{ viewer_usage: USAGE }} />
       )
     )
     expect(html).toContain('我的 Key 今日消耗')
@@ -57,12 +53,7 @@ describe('viewer summary labels and sources', () => {
   it('unknown Key usage shows unknown, not zero success', () => {
     const html = text(
       renderToStaticMarkup(
-        <VmOverview
-          vms={SLOTS}
-          filter='all'
-          onFilter={() => {}}
-          viewerUsage={null}
-        />
+        <ViewerSummary vms={SLOTS} list={{ viewer_usage: null }} />
       )
     )
     expect(html).toContain('近 7 天消耗 —')
@@ -84,12 +75,7 @@ describe('viewer summary labels and sources', () => {
   const pulse = (u: ViewerUsage | null) =>
     text(
       renderToStaticMarkup(
-        <VmOverview
-          vms={SLOTS}
-          filter='all'
-          onFilter={() => {}}
-          viewerUsage={u}
-        />
+        <ViewerSummary vms={SLOTS} list={{ viewer_usage: u }} />
       )
     )
   it('null usage reads as unreported, never $0 / 0 req', () => {
@@ -113,12 +99,12 @@ describe('viewer summary labels and sources', () => {
   it('operators see slot costs and 24-hour requests', () => {
     const html = text(
       renderToStaticMarkup(
-        <VmOverview vms={SLOTS} filter='all' onFilter={() => {}} />
+        <VmKpiBand kind='all' vms={SLOTS} filter='all' onFilter={() => {}} />
       )
     )
     expect(html).toContain('今日费用')
     expect(html).toContain('$999')
-    expect(html).toContain('近 24 小时请求')
+    expect(html).toContain('24h 请求')
     expect(html).not.toContain('我的 Key')
   })
 })

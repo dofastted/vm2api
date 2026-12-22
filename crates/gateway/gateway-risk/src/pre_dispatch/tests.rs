@@ -1097,7 +1097,7 @@ async fn upstream_400_refusal_and_session_ban_writeback() {
         ),
         (
             "invalid_request_error",
-            "messages.4.content.0: tool reference 'mcp__search' not found in available tools",
+            "messages.4.content.0: Tool reference 'mcp__search' not found in available tools",
             "tool_reference_missing",
         ),
         ("invalid_kernel_request", "bad envelope", "gateway_local"),

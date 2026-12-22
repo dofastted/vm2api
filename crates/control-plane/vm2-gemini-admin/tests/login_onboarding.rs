@@ -859,6 +859,107 @@ async fn completed_onboarding_empty_retry_keeps_existing_restrictions() {
 }
 
 #[tokio::test]
+async fn single_step_retry_pauses_until_the_next_explicit_retry() {
+    let host = FakeHost::new(base_env("authorized"));
+    host.begin_onboarding();
+    let sched = Arc::new(Sched::default());
+    let p = panel(host.clone(), sched.clone());
+    let steps = ["init", "probe_models", "smoke_chat"];
+    for (index, step) in steps.iter().enumerate() {
+        let retry = PanelRequest::new("POST", &onboarding_path("/retry"))
+            .with_body(r#"{"single_step":true}"#);
+        assert_eq!(p.handle(&retry).await.unwrap().status, 200);
+        wait_until(|| {
+            sched
+                .syncs
+                .lock()
+                .iter()
+                .filter(|s| *s == "gemini_onboarding")
+                .count()
+                == index + 1
+        })
+        .await;
+        let calls = host.payload_of("onboarding-step");
+        assert_eq!(calls.len(), index + 1);
+        assert_eq!(calls[index]["step"], *step);
+        let data = get_onboarding(&p).await;
+        let ob = &data["onboarding"];
+        assert_eq!(ob["steps"][*step]["status"], "completed");
+        if let Some(next) = steps.get(index + 1) {
+            assert_eq!(ob["status"], "pending");
+            assert_eq!(ob["current_step"], *next);
+            for pending in &steps[index + 1..] {
+                assert_eq!(ob["steps"][*pending]["status"], "pending");
+            }
+            assert_eq!(data["environment"]["schedulable"], false);
+            assert!(sched.cleared.lock().is_empty());
+        } else {
+            assert_eq!(ob["status"], "completed");
+            assert_eq!(*sched.cleared.lock(), [ENV]);
+        }
+        assert_no_secret(&data);
+    }
+}
+
+#[tokio::test]
+async fn single_step_rejects_non_boolean_before_reset() {
+    let host = FakeHost::new(base_env("authorized"));
+    let p = panel(host.clone(), Arc::new(Sched::default()));
+    let retry = PanelRequest::new("POST", &onboarding_path("/retry"))
+        .with_body(r#"{"single_step":"true"}"#);
+    assert_eq!(p.handle(&retry).await.unwrap().status, 400);
+    assert!(host.payload_of("onboarding-reset").is_empty());
+}
+
+#[tokio::test]
+async fn failed_init_syncs_email_and_only_exposes_safe_checks() {
+    #[derive(Default)]
+    struct Slots(Mutex<Vec<Value>>);
+    impl vm2_gemini_admin::collab::SlotSync for Slots {
+        fn sync_slot_and_lifecycle(&self, env: &Value, opts: &Value) {
+            assert_ne!(opts["loaded"], true);
+            self.0.lock().push(env["account"]["email"].clone());
+        }
+    }
+    for step in ["loadCodeAssist", "onboardUser", "poll", "reloadCodeAssist"] {
+        let mut env = base_env("authorized");
+        env["account"]["email"] = json!("a@example.test");
+        let host = FakeHost::new(env);
+        host.outcomes.lock().push_back((
+            "init".into(),
+            Err((
+                "gemini_client_unsupported".into(),
+                json!({"seat_reused":true, "checks":[{
+                    "step":step,"http_status":200,"rpc_code":7,"has_project":false,
+                    "has_tier":true,"reasons":["UNSUPPORTED_CLIENT",PROXY_URL],
+                    "checked_at":"2030-01-01T00:00:00+00:00","raw":PROXY_URL
+                },{"step":PROXY_URL}]}),
+            )),
+        ));
+        let slots = Arc::new(Slots::default());
+        let sched = Arc::new(Sched::default());
+        let mut deps = GeminiPanelDeps::new(host.clone(), Arc::new(NoMaint));
+        deps.proxy_pool = Some(Arc::new(Pool));
+        deps.slot_sync = slots.clone();
+        deps.scheduler = sched.clone();
+        let p = Arc::new(GeminiPanel::new(deps));
+        login_completes(&p, &host).await;
+        wait_until(|| sched.syncs.lock().iter().any(|s| s == "gemini_onboarding")).await;
+        assert_eq!(*slots.0.lock(), [json!("a@example.test")]);
+        assert!(sched.cleared.lock().is_empty());
+        let data = get_onboarding(&p).await;
+        let init = &data["onboarding"]["steps"]["init"];
+        assert_eq!(init["seat_reused"], true);
+        assert_eq!(init["checks"].as_array().unwrap().len(), 1);
+        let check = &init["checks"][0];
+        assert_eq!(check["step"], step);
+        assert_eq!(check["rpc_code"], 7);
+        assert_eq!(check["reasons"], json!(["UNSUPPORTED_CLIENT"]));
+        assert_no_secret(&data);
+    }
+}
+
+#[tokio::test]
 async fn retry_from_init_reruns_everything_and_needs_credential() {
     let host = FakeHost::new(base_env("authorized"));
     host.begin_onboarding();

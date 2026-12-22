@@ -55,6 +55,9 @@ pub struct TelemetryChange {
 /// "nothing to do" values.
 #[async_trait]
 pub trait RoutingHooks: Send + Sync {
+    async fn capacity_slots(&self, _routing: &Value, _apply: bool) -> Value {
+        json!({"updated":0,"skipped":0,"failed":0})
+    }
     /// `getHealth()?.setConfig(health_probe)` when the body had `health_probe`.
     fn health_probe(&self, _cfg: &Value) {}
     /// `getUsage()?.setConfig(usage_probe)`.
@@ -72,10 +75,6 @@ pub trait RoutingHooks: Send + Sync {
     /// `stickyRouter.reloadConfig` + `accountQuota.reloadConfig` + `dailySessionGate.reloadConfig`
     /// + `poolScheduler.reloadConfig(poolSchedulerConfig())` (always, in that order).
     fn scheduler_reload(&self, _routing: &Value, _pool_scheduler_config: &Value) {}
-    /// `applyRoutingSessionSlots(n)` when `inference.session_slots` was in the body.
-    fn session_slots(&self, _n: f64) -> Value {
-        json!({ "updated": 0, "skipped": 0 })
-    }
     /// `syncKernelPanelConfig(routing)` → `{ updated, skipped }`.
     fn kernel_persona(&self, _routing: &Value) -> Value {
         json!({ "updated": 0, "skipped": 0 })
@@ -105,10 +104,6 @@ pub trait RoutingHooks: Send + Sync {
     /// to online Gemini slots (`PUT /internal/v1/policy` via `gemini-host` `apply-policy`)
     /// when `compatibility.craggemini_persona_preset` changes.
     fn gemini_default_prompt_mode_changed(&self, _mode: &str, _gemini_policy: &Value) {}
-    /// `applyRoutingTierConcurrency(tiers)`.
-    fn tier_concurrency(&self, _tiers: &Value) -> Value {
-        json!({ "default": 0, "pro": 0, "max": 0, "skipped": 0 })
-    }
     /// `applyRoutingTierRpm(tiers)`.
     fn tier_rpm(&self, _tiers: &Value) -> Value {
         json!({ "default": 0, "pro": 0, "max": 0, "skipped": 0 })
@@ -329,6 +324,26 @@ impl RoutingRuntime {
                 num((max / (1024.0 * 1024.0)).floor()),
             );
         }
+        let table = vm2_core::routing::capacity::table(&r);
+        data["capacity_defaults"] = table.clone();
+        data["concurrency"]["default_max_per_account"] =
+            table["anthropic_pro"]["max_concurrency"].clone();
+        data["concurrency"]["fable_max_per_account"] =
+            table["anthropic_max"]["max_concurrency"].clone();
+        // Legacy readers still expose a single base plan per provider.
+        for (key, plan) in [
+            ("default", "anthropic_pro"),
+            ("pro", "anthropic_pro"),
+            ("max", "anthropic_max"),
+        ] {
+            data["tiers"][key]["max_concurrency"] = table[plan]["max_concurrency"].clone();
+        }
+        data["codex"]["quota"]["max_concurrency"] = table["openai_plus"]["max_concurrency"].clone();
+        data["gemini"]["pool"]["max_concurrency_per_account"] =
+            table["gemini_starter"]["max_concurrency"].clone();
+        data["gemini"]["pool"]["max_sessions_per_account"] =
+            table["gemini_starter"]["max_sessions"].clone();
+        data["inference"]["session_slots"] = table["anthropic_pro"]["session_slots"].clone();
         json!({ "ok": true, "data": data })
     }
 
@@ -344,7 +359,49 @@ impl RoutingRuntime {
         self.persist_locked(body, self.current()).await
     }
 
-    /// `applyValidatedRoutingPatch(body)` → the 200 data or the rejection.
+    /// The save response previews the affected slots. Apply rechecks the table under `queue`.
+    async fn capacity_action(&self, cur: &Value, body: &Value) -> Result<Value, Rejected> {
+        use vm2_core::routing::capacity::{STANDARD, table, validate};
+        let reject = |status, code: &str, message: &str| Rejected {
+            status,
+            body: json!({"ok":false,"error":{"code":code,"message":message}}),
+        };
+        let action = body["capacity_action"].as_str();
+        let next = match action {
+            Some("reset") => &*STANDARD,
+            Some("save") => &body["capacity_defaults"],
+            Some("apply") => table(cur),
+            _ => return Err(reject(400, "invalid_capacity_action", "无效的套餐操作")),
+        };
+        if body
+            .get("expected_defaults")
+            .is_some_and(|v| v != table(cur))
+        {
+            return Err(reject(
+                409,
+                "capacity_changed",
+                "套餐默认值已被修改，请刷新后重试",
+            ));
+        }
+        validate(next).map_err(|msg| reject(400, "invalid_capacity_defaults", &msg))?;
+        let apply = action == Some("apply");
+        if !apply {
+            let mut doc = cur.clone();
+            doc["capacity_defaults"] = next.clone();
+            vm2_core::routing::persist_routing(&self.path, &doc).map_err(|err| {
+                tracing::warn!(error = %err, "capacity defaults write failed");
+                reject(503, "routing_persist_failed", "套餐默认值保存失败")
+            })?;
+            *self.doc.write() = Arc::new(doc);
+        }
+        let doc = self.current();
+        self.hooks
+            .scheduler_reload(&doc, &pool_scheduler_config(&doc));
+        let stats = self.hooks.capacity_slots(&doc, apply).await;
+        self.hooks.scheduler_telemetry();
+        Ok(json!({"capacity_defaults":next,"capacity_stats":stats}))
+    }
+
     pub async fn put(&self, mut body: Value) -> Result<Value, Rejected> {
         if let Some(c) = prop(Some(&body), "compatibility")
             .filter(|v| truthy(Some(v)))
@@ -359,6 +416,9 @@ impl RoutingRuntime {
         }
         let _turn = self.queue.lock().await;
         let cur = self.current();
+        if body.get("capacity_action").is_some() {
+            return self.capacity_action(&cur, &body).await;
+        }
         let reject400 = |b: Bad| Rejected {
             status: 400,
             body: json!({ "ok": false, "error": { "type": "invalid_request_error", "code": b.code, "message": b.message } }),
@@ -612,8 +672,6 @@ impl RoutingRuntime {
                 config::normalize_inference(Some(&Value::Object(m))),
             );
         }
-        let next_session_slots =
-            config::normalize_session_slots(prop(draft.get("inference"), "session_slots"));
         if let Some(cp) = prop(b, "compatibility").filter(|v| truthy(Some(v))) {
             let cpm = plain_object(Some(cp)).cloned().unwrap_or_default();
             let prev_c = draft
@@ -899,7 +957,6 @@ impl RoutingRuntime {
                 prev_craggemini_preset,
                 &prev_craggemini_agent,
                 prev_gemini_strategy,
-                next_session_slots,
             )
             .await)
     }
@@ -918,7 +975,6 @@ impl RoutingRuntime {
         prev_craggemini_preset: &str,
         prev_craggemini_agent: &str,
         prev_gemini_strategy: &str,
-        next_session_slots: f64,
     ) -> Applied {
         let b = Some(body);
         let rv = Some(r);
@@ -968,18 +1024,7 @@ impl RoutingRuntime {
         let pool_cfg = pool_scheduler_config(r);
         h.scheduler_reload(r, &pool_cfg);
         self.record("scheduler_reload", pool_cfg);
-        let session_slots = if plain_object(prop(b, "inference"))
-            .is_some_and(|m| m.contains_key("session_slots"))
-        {
-            let v = h.session_slots(next_session_slots);
-            self.record(
-                "session_slots",
-                json!({ "n": num(next_session_slots), "result": v }),
-            );
-            v
-        } else {
-            json!({ "updated": 0, "skipped": 0 })
-        };
+        let session_slots = json!({"updated":0,"skipped":0});
         let idle_changed =
             vm2_core::config::stream_idle_timeout_ms(rv, self.stream_idle_fallback_ms) != prev_idle;
         let bytes_changed =
@@ -1112,8 +1157,8 @@ impl RoutingRuntime {
             }
             Value::Null
         };
-        let concurrency = h.tier_concurrency(&r["tiers"]);
-        self.record("tier_concurrency", r["tiers"].clone());
+        // Materializing inherited capacity is an explicit, separately confirmed action.
+        let concurrency = json!({"updated":0,"skipped":0});
         let rpm = h.tier_rpm(&r["tiers"]);
         self.record("tier_rpm", r["tiers"].clone());
         Applied {
@@ -1179,30 +1224,21 @@ pub fn normalize_craggemini_custom_agent_profile(v: Js<'_>) -> String {
 pub fn pool_scheduler_config(r: &Value) -> Value {
     let rv = Some(r);
     let mut out = spread(prop(rv, "pool").filter(|v| truthy(Some(v))));
-    let n = |v: Js<'_>, fb: f64| if is_nullish(v) { fb } else { to_number(v) };
+    let table = vm2_core::routing::capacity::table(r);
     set(
         &mut out,
         "fable_max_per_account",
-        num(n(
-            prop(prop(rv, "concurrency"), "fable_max_per_account"),
-            4.0,
-        )),
+        table["anthropic_max"]["max_concurrency"].clone(),
     );
     set(
         &mut out,
         "default_session_slots",
-        num(config::normalize_session_slots(prop(
-            prop(rv, "inference"),
-            "session_slots",
-        ))),
+        table["anthropic_pro"]["session_slots"].clone(),
     );
     set(
         &mut out,
         "default_max_per_account",
-        num(n(
-            prop(prop(rv, "concurrency"), "default_max_per_account"),
-            2.0,
-        )),
+        table["anthropic_pro"]["max_concurrency"].clone(),
     );
     Value::Object(out)
 }
@@ -1277,6 +1313,41 @@ fn present_inference(inf: Js<'_>) -> Value {
 mod tests {
     use super::*;
     use std::sync::Mutex as StdMutex;
+
+    #[tokio::test]
+    async fn capacity_defaults_survive_reload_and_reject_stale_apply() {
+        let path = std::env::temp_dir().join(format!("vm2-capacity-{}.json", std::process::id()));
+        let rt = RoutingRuntime::new(path.clone(), json!({}), Arc::new(NoRoutingHooks));
+        let initial = rt.view().await["data"]["capacity_defaults"].clone();
+        let mut custom = initial.clone();
+        custom["openai_pro"]["max_concurrency"] = json!(37);
+        rt.put(json!({"capacity_action":"save", "capacity_defaults":custom}))
+            .await
+            .unwrap();
+        let rt = RoutingRuntime::load(path.clone(), Arc::new(NoRoutingHooks)).unwrap();
+        assert_eq!(rt.view().await["data"]["capacity_defaults"], custom);
+        let stale = rt
+            .put(json!({"capacity_action":"apply", "expected_defaults":initial}))
+            .await
+            .unwrap_err();
+        assert_eq!(stale.status, 409);
+        rt.put(json!({"capacity_action":"apply", "expected_defaults":custom}))
+            .await
+            .unwrap();
+        custom["gemini_pro"]["max_concurrency"] = json!(65);
+        assert_eq!(
+            rt.put(json!({"capacity_action":"save", "capacity_defaults":custom}))
+                .await
+                .unwrap_err()
+                .status,
+            400
+        );
+        assert_eq!(
+            rt.put(json!({"capacity_action":"reset"})).await.unwrap()["capacity_defaults"],
+            initial
+        );
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[tokio::test]
     async fn rejected_put_never_refreshes_logging_or_reverts_a_queued_commit() {

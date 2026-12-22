@@ -1,4 +1,4 @@
-import { useRef } from 'react'
+import { Fragment, useRef } from 'react'
 import type { Vm } from '@/types/panel-vm'
 import {
   Ban,
@@ -19,6 +19,7 @@ import {
   Trash2,
   Undo2,
   UserRoundPlus,
+  type LucideIcon,
 } from 'lucide-react'
 import { canRefreshCredential, credTypeOf } from '@/lib/cred-type'
 import { cn } from '@/lib/utils'
@@ -37,12 +38,9 @@ import {
 } from '@/components/ui/tooltip'
 import { isActiveVmPointer } from '@/features/vm/active-vm'
 import { restrictionTitle } from '@/features/vm/clear-restriction'
-import {
-  isReadOnlyActions,
-  useVmActions,
-} from '@/features/vm/vm-actions-context'
+import { useVmActions, type VmActions } from '@/features/vm/vm-actions-context'
 import { canReclaimVm } from '@/features/vm/vm-owner'
-import { useVmPerms } from '@/features/vm/vm-perms'
+import { useVmPerms, type VmPerms } from '@/features/vm/vm-perms'
 
 /** 无法刷新时给出原因，与详情页 refreshBlocked 文案一致。 */
 export function refreshBlockedReason(vm: Vm): string {
@@ -52,47 +50,292 @@ export function refreshBlockedReason(vm: Vm): string {
     : '没有 refresh 令牌，无法刷新'
 }
 
-function AdminOwnerMenuItems({
-  admin,
-  vm,
-  actions,
-}: {
+export type SlotMenuItem = {
+  key: string
+  label: string
+  icon: LucideIcon
+  iconClass?: string
+  /** `trigger` 是关闭确认框后要还焦点的按钮。 */
+  run: (trigger: HTMLElement | null) => void
+  disabled?: boolean
+  title?: string
+  destructive?: boolean
+}
+
+function ownerItems(
+  vm: Vm,
+  actions: VmActions,
   admin: boolean
-  vm: Vm
-  actions: ReturnType<typeof useVmActions>
-}) {
-  if (!admin) return null
-  return (
-    <>
-      {actions.openAssignOwner ? (
-        <DropdownMenuItem
-          disabled={actions.ownerBusyId === vm.id}
-          onSelect={() => actions.openAssignOwner?.(vm)}
-        >
-          <UserRoundPlus />
-          分配给租户
-        </DropdownMenuItem>
-      ) : null}
-      {actions.openSupplierTag ? (
-        <DropdownMenuItem onSelect={() => actions.openSupplierTag?.(vm)}>
-          <Tag />
-          标记供应商
-        </DropdownMenuItem>
-      ) : null}
-      {actions.openSubscriptionExpiry ? (
-        <DropdownMenuItem onSelect={() => actions.openSubscriptionExpiry?.(vm)}>
-          <CalendarClock />
-          设置订阅到期
-        </DropdownMenuItem>
-      ) : null}
-    </>
-  )
+): (SlotMenuItem | null)[] {
+  if (!admin) return []
+  const { openAssignOwner, openSupplierTag, openSubscriptionExpiry } = actions
+  return [
+    openAssignOwner
+      ? {
+          key: 'assign',
+          label: '分配给租户',
+          icon: UserRoundPlus,
+          disabled: actions.ownerBusyId === vm.id,
+          run: () => openAssignOwner(vm),
+        }
+      : null,
+    openSupplierTag
+      ? {
+          key: 'supplier',
+          label: '标记供应商',
+          icon: Tag,
+          run: () => openSupplierTag(vm),
+        }
+      : null,
+    openSubscriptionExpiry
+      ? {
+          key: 'expiry',
+          label: '设置订阅到期',
+          icon: CalendarClock,
+          run: () => openSubscriptionExpiry(vm),
+        }
+      : null,
+    actions.reclaimOwner && canReclaimVm(vm)
+      ? {
+          key: 'reclaim',
+          label: '收回',
+          icon: Undo2,
+          disabled: actions.ownerBusyId === vm.id,
+          run: () => actions.reclaimOwner?.(vm),
+        }
+      : null,
+  ]
 }
 
 /**
- * 行尾扩展菜单：测试链接 / 查看统计 / 重新授权 / 刷新令牌 / 恢复状态 / 恢复服务，
- * 破坏性操作（重置、删除）收在分隔线之后。
+ * 一台槽的全部操作，按分隔线分组，破坏性操作在最后一组。
+ * 行尾菜单和运维抽屉共用，每项什么时候能点只写在这里。
  */
+export function slotMenuGroups(
+  vm: Vm,
+  actions: VmActions,
+  perms: VmPerms
+): SlotMenuItem[][] {
+  const admin = actions.isAdmin ?? perms.admin
+  const restricted = restrictionTitle(vm)
+  const test: SlotMenuItem = {
+    key: 'test',
+    label: '连通性测试',
+    icon: Play,
+    iconClass: 'text-[color:var(--status-ok)]',
+    run: () => actions.openTest(vm),
+  }
+  const stats: SlotMenuItem = {
+    key: 'stats',
+    label: '查看统计',
+    icon: BarChart3,
+    iconClass: 'text-[color:var(--tier-pro-solid)]',
+    run: () => actions.openStats(vm),
+  }
+  const reauth: SlotMenuItem = {
+    key: 'reauth',
+    label: '重新授权',
+    icon: Link2,
+    run: () => actions.openReauth(vm),
+  }
+  const pack: SlotMenuItem | null =
+    admin && actions.openPackage
+      ? {
+          key: 'package',
+          label: '打包 JSON',
+          icon: Download,
+          run: () => actions.openPackage?.(vm),
+        }
+      : null
+  const recover: SlotMenuItem = {
+    key: 'recover',
+    label: '恢复状态',
+    icon: RotateCcw,
+    destructive: true,
+    disabled: !restricted || actions.recoveringId === vm.id,
+    title:
+      restricted ||
+      vm.restriction_text?.trim() ||
+      (vm.restriction_reason === 'kernel_faulted'
+        ? '内核故障：自动恢复预算已耗尽'
+        : '当前没有冷却或熔断'),
+    run: (trigger) => actions.recover(vm, trigger),
+  }
+  const remove: SlotMenuItem | null = actions.remove
+    ? {
+        key: 'remove',
+        label: '删除',
+        icon: Trash2,
+        destructive: true,
+        run: (trigger) => actions.remove?.(vm, trigger),
+      }
+    : null
+
+  let groups: (SlotMenuItem | null)[][]
+  if (vm.gemini) {
+    const env = vm.gemini
+    const oauth = env.auth_method !== 'api_key'
+    const proxyReady = env.proxy_ready !== false
+    const authorized = env.auth_state === 'authorized'
+    groups = [
+      [
+        test,
+        stats,
+        {
+          key: 'detail',
+          label: '管理详情',
+          icon: SlidersHorizontal,
+          run: () => actions.openDetail(vm),
+        },
+        actions.openProxy
+          ? {
+              key: 'proxy',
+              label: '代理配置',
+              icon: Globe,
+              run: () => actions.openProxy?.(vm),
+            }
+          : null,
+      ],
+      [
+        oauth ? reauth : null,
+        admin && oauth && actions.downloadGeminiJson
+          ? {
+              key: 'json',
+              label: '下载原始 JSON',
+              icon: Download,
+              disabled: actions.downloadingJsonId === vm.id,
+              run: () => actions.downloadGeminiJson?.(vm),
+            }
+          : null,
+        pack,
+        actions.probeGeminiUsage
+          ? {
+              key: 'usage',
+              label: '探测额度 (agy /usage)',
+              icon: Gauge,
+              disabled:
+                env.auth_method !== 'oauth' ||
+                !authorized ||
+                !proxyReady ||
+                actions.probingUsageId === vm.id,
+              run: () => actions.probeGeminiUsage?.(vm),
+            }
+          : null,
+        {
+          key: 'refresh',
+          label: '刷新数据',
+          icon: RefreshCw,
+          disabled:
+            !(authorized || env.auth_state === 'reauth_required') ||
+            !proxyReady ||
+            actions.refreshingId === vm.id,
+          run: () => actions.refreshToken(vm),
+        },
+        actions.pullModels
+          ? {
+              key: 'models',
+              label: '拉取模型',
+              icon: Download,
+              disabled:
+                !authorized || !proxyReady || actions.pullingModelsId === vm.id,
+              run: () => actions.pullModels?.(vm),
+            }
+          : null,
+        ...ownerItems(vm, actions, admin),
+      ],
+      [
+        actions.enableGemini && env.auth_state === 'disabled'
+          ? {
+              key: 'enable',
+              label: '启用',
+              icon: Play,
+              iconClass: 'text-[color:var(--status-ok)]',
+              disabled: actions.enablingId === vm.id,
+              run: () => actions.enableGemini?.(vm),
+            }
+          : null,
+        recover,
+        actions.disableGemini
+          ? {
+              key: 'disable',
+              label: '停用',
+              icon: Ban,
+              destructive: true,
+              disabled:
+                env.auth_state === 'disabled' || actions.disablingId === vm.id,
+              run: (trigger) => actions.disableGemini?.(vm, trigger),
+            }
+          : null,
+        remove,
+      ],
+    ]
+  } else {
+    const blocked = refreshBlockedReason(vm)
+    const active = isActiveVmPointer(vm)
+    groups = [
+      [
+        perms.test ? test : null,
+        stats,
+        perms.credential ? reauth : null,
+        perms.credential
+          ? {
+              key: 'refresh',
+              label: '刷新令牌',
+              icon: RefreshCw,
+              disabled: Boolean(blocked) || actions.refreshingId === vm.id,
+              title: blocked || undefined,
+              run: () => actions.refreshToken(vm),
+            }
+          : null,
+        pack,
+        ...ownerItems(vm, actions, admin),
+        actions.activate
+          ? {
+              key: 'active',
+              label: active ? '取消活跃' : '设为活跃',
+              icon: Star,
+              disabled:
+                actions.activatingId === vm.id ||
+                (active && !actions.deactivate),
+              title: active
+                ? '清空面板默认实例，不影响调度'
+                : '写入 vms/active.json，面板默认接口指向当前实例',
+              run: () =>
+                active ? actions.deactivate?.(vm) : actions.activate?.(vm),
+            }
+          : null,
+      ],
+      [
+        perms.power
+          ? {
+              key: 'service',
+              label: '恢复服务',
+              icon: LifeBuoy,
+              run: () => actions.openRecovery(vm),
+            }
+          : null,
+      ],
+      [
+        recover,
+        actions.reset
+          ? {
+              key: 'reset',
+              label: '重置实例',
+              icon: RotateCcw,
+              destructive: true,
+              run: (trigger) => actions.reset?.(vm, trigger),
+            }
+          : null,
+        remove,
+      ],
+    ]
+  }
+  return groups
+    .map((items) => items.filter((item) => item != null))
+    .filter((items) => items.length > 0)
+}
+
+/** 行尾扩展菜单；破坏性操作收在最后一条分隔线之后。 */
 export function VmActionMenu({
   vm,
   className,
@@ -102,298 +345,55 @@ export function VmActionMenu({
 }) {
   const actions = useVmActions()
   const perms = useVmPerms(actions.perms)
-  const admin = actions.isAdmin ?? perms.admin
-  const blocked = refreshBlockedReason(vm)
-  const restricted = restrictionTitle(vm)
-  const restrictedHint =
-    restricted ||
-    vm.restriction_text?.trim() ||
-    (vm.restriction_reason === 'kernel_faulted'
-      ? '内核故障：自动恢复预算已耗尽'
-      : '当前没有冷却或熔断')
   const moreBtnRef = useRef<HTMLButtonElement>(null)
-  const withTrigger = (fn?: (vm: Vm, trigger?: HTMLElement | null) => void) =>
-    fn?.(vm, moreBtnRef.current)
-  const moreTrigger = (
-    <Tooltip>
-      <TooltipTrigger asChild>
-        <DropdownMenuTrigger asChild>
-          <Button
-            ref={moreBtnRef}
-            type='button'
-            size='icon'
-            variant='ghost'
-            className={cn(
-              'relative size-7 text-muted-foreground pointer-coarse:size-9 pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11',
-              className
-            )}
-            aria-label={`更多操作 ${vm.gemini ? vm.name || vm.id : vm.id}`}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <MoreHorizontal className='size-4' />
-          </Button>
-        </DropdownMenuTrigger>
-      </TooltipTrigger>
-      <TooltipContent>更多操作</TooltipContent>
-    </Tooltip>
-  )
-
-  // 只读客户（gemini_viewer / pool_viewer）不出现任何操作入口。
-  if (isReadOnlyActions(actions)) return null
-  if (vm.gemini) {
-    const env = vm.gemini
-    const canUsage =
-      env.auth_method === 'oauth' &&
-      env.auth_state === 'authorized' &&
-      env.proxy_ready !== false
-    const canRefresh =
-      (env.auth_state === 'authorized' ||
-        env.auth_state === 'reauth_required') &&
-      env.proxy_ready !== false
-    const canModels =
-      env.auth_state === 'authorized' && env.proxy_ready !== false
-    return (
-      <>
-        <DropdownMenu>
-          {moreTrigger}
-          <DropdownMenuContent
-            align='end'
-            className='w-44'
-            onClick={(e) => e.stopPropagation()}
-          >
-            <DropdownMenuItem onSelect={() => actions.openTest(vm)}>
-              <Play className='text-[color:var(--status-ok)]' />
-              连通性测试
-            </DropdownMenuItem>
-            <DropdownMenuItem onSelect={() => actions.openStats(vm)}>
-              <BarChart3 className='text-[color:var(--tier-pro-solid)]' />
-              查看统计
-            </DropdownMenuItem>
-            <DropdownMenuItem onSelect={() => actions.openDetail(vm)}>
-              <SlidersHorizontal />
-              管理详情
-            </DropdownMenuItem>
-            {actions.openProxy ? (
-              <DropdownMenuItem onSelect={() => actions.openProxy?.(vm)}>
-                <Globe />
-                代理配置
-              </DropdownMenuItem>
-            ) : null}
-            <DropdownMenuSeparator />
-            {env.auth_method !== 'api_key' ? (
-              <DropdownMenuItem onSelect={() => actions.openReauth(vm)}>
-                <Link2 />
-                重新授权
-              </DropdownMenuItem>
-            ) : null}
-            {admin &&
-            env.auth_method !== 'api_key' &&
-            actions.downloadGeminiJson ? (
-              <DropdownMenuItem
-                disabled={actions.downloadingJsonId === vm.id}
-                onSelect={() => actions.downloadGeminiJson?.(vm)}
-              >
-                <Download />
-                下载原始 JSON
-              </DropdownMenuItem>
-            ) : null}
-            {admin && actions.openPackage ? (
-              <DropdownMenuItem onSelect={() => actions.openPackage?.(vm)}>
-                <Download />
-                打包 JSON
-              </DropdownMenuItem>
-            ) : null}
-            {actions.probeGeminiUsage ? (
-              <DropdownMenuItem
-                disabled={!canUsage || actions.probingUsageId === vm.id}
-                onSelect={() => actions.probeGeminiUsage?.(vm)}
-              >
-                <Gauge />
-                探测额度 (agy /usage)
-              </DropdownMenuItem>
-            ) : null}
-            <DropdownMenuItem
-              disabled={!canRefresh || actions.refreshingId === vm.id}
-              onSelect={() => actions.refreshToken(vm)}
-            >
-              <RefreshCw />
-              刷新数据
-            </DropdownMenuItem>
-            {actions.pullModels ? (
-              <DropdownMenuItem
-                disabled={!canModels || actions.pullingModelsId === vm.id}
-                onSelect={() => actions.pullModels?.(vm)}
-              >
-                <Download />
-                拉取模型
-              </DropdownMenuItem>
-            ) : null}
-            <AdminOwnerMenuItems admin={admin} vm={vm} actions={actions} />
-            {admin && actions.reclaimOwner && canReclaimVm(vm) ? (
-              <DropdownMenuItem
-                disabled={actions.ownerBusyId === vm.id}
-                onSelect={() => actions.reclaimOwner?.(vm)}
-              >
-                <Undo2 />
-                收回
-              </DropdownMenuItem>
-            ) : null}
-            <DropdownMenuSeparator />
-            {actions.enableGemini && env.auth_state === 'disabled' ? (
-              <DropdownMenuItem
-                disabled={actions.enablingId === vm.id}
-                onSelect={() => actions.enableGemini?.(vm)}
-              >
-                <Play className='text-[color:var(--status-ok)]' />
-                启用
-              </DropdownMenuItem>
-            ) : null}
-            <DropdownMenuItem
-              variant='destructive'
-              disabled={!restricted || actions.recoveringId === vm.id}
-              title={restrictedHint}
-              onSelect={() => withTrigger(actions.recover)}
-            >
-              <RotateCcw />
-              恢复状态
-            </DropdownMenuItem>
-            {actions.disableGemini ? (
-              <DropdownMenuItem
-                variant='destructive'
-                disabled={
-                  env.auth_state === 'disabled' || actions.disablingId === vm.id
-                }
-                onSelect={() => withTrigger(actions.disableGemini)}
-              >
-                <Ban />
-                停用
-              </DropdownMenuItem>
-            ) : null}
-            {actions.remove ? (
-              <DropdownMenuItem
-                variant='destructive'
-                onSelect={() => withTrigger(actions.remove)}
-              >
-                <Trash2 />
-                删除
-              </DropdownMenuItem>
-            ) : null}
-          </DropdownMenuContent>
-        </DropdownMenu>
-      </>
-    )
-  }
+  // 只读视图不出现任何操作入口。
+  if (actions.readOnly !== false) return null
   return (
-    <>
-      <DropdownMenu>
-        {moreTrigger}
-        <DropdownMenuContent
-          align='end'
-          className='w-44'
-          onClick={(e) => e.stopPropagation()}
-        >
-          {perms.test ? (
-            <DropdownMenuItem onSelect={() => actions.openTest(vm)}>
-              <Play className='text-[color:var(--status-ok)]' />
-              连通性测试
-            </DropdownMenuItem>
-          ) : null}
-          <DropdownMenuItem onSelect={() => actions.openStats(vm)}>
-            <BarChart3 className='text-[color:var(--tier-pro-solid)]' />
-            查看统计
-          </DropdownMenuItem>
-          {perms.credential ? (
-            <>
-              <DropdownMenuItem onSelect={() => actions.openReauth(vm)}>
-                <Link2 />
-                重新授权
-              </DropdownMenuItem>
+    <DropdownMenu>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <DropdownMenuTrigger asChild>
+            <Button
+              ref={moreBtnRef}
+              type='button'
+              size='icon'
+              variant='ghost'
+              className={cn(
+                'relative size-7 text-muted-foreground pointer-coarse:size-9 pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11',
+                className
+              )}
+              aria-label={`更多操作 ${vm.gemini ? vm.name || vm.id : vm.id}`}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <MoreHorizontal className='size-4' />
+            </Button>
+          </DropdownMenuTrigger>
+        </TooltipTrigger>
+        <TooltipContent>更多操作</TooltipContent>
+      </Tooltip>
+      <DropdownMenuContent
+        align='end'
+        className='w-44'
+        onClick={(e) => e.stopPropagation()}
+      >
+        {slotMenuGroups(vm, actions, perms).map((items, i) => (
+          <Fragment key={items[0].key}>
+            {i ? <DropdownMenuSeparator /> : null}
+            {items.map((item) => (
               <DropdownMenuItem
-                disabled={Boolean(blocked) || actions.refreshingId === vm.id}
-                title={blocked || undefined}
-                onSelect={() => actions.refreshToken(vm)}
+                key={item.key}
+                variant={item.destructive ? 'destructive' : 'default'}
+                disabled={item.disabled}
+                title={item.title}
+                onSelect={() => item.run(moreBtnRef.current)}
               >
-                <RefreshCw />
-                刷新令牌
+                <item.icon className={item.iconClass} />
+                {item.label}
               </DropdownMenuItem>
-            </>
-          ) : null}
-          {admin && actions.openPackage ? (
-            <DropdownMenuItem onSelect={() => actions.openPackage?.(vm)}>
-              <Download />
-              打包 JSON
-            </DropdownMenuItem>
-          ) : null}
-          <AdminOwnerMenuItems admin={admin} vm={vm} actions={actions} />
-          {admin && actions.reclaimOwner && canReclaimVm(vm) ? (
-            <DropdownMenuItem
-              disabled={actions.ownerBusyId === vm.id}
-              onSelect={() => actions.reclaimOwner?.(vm)}
-            >
-              <Undo2 />
-              收回
-            </DropdownMenuItem>
-          ) : null}
-          {actions.activate ? (
-            <DropdownMenuItem
-              disabled={
-                actions.activatingId === vm.id ||
-                (isActiveVmPointer(vm) && !actions.deactivate)
-              }
-              title={
-                isActiveVmPointer(vm)
-                  ? '清空面板默认实例，不影响调度'
-                  : '写入 vms/active.json，面板默认接口指向当前实例'
-              }
-              onSelect={() =>
-                isActiveVmPointer(vm)
-                  ? actions.deactivate?.(vm)
-                  : actions.activate?.(vm)
-              }
-            >
-              <Star />
-              {isActiveVmPointer(vm) ? '取消活跃' : '设为活跃'}
-            </DropdownMenuItem>
-          ) : null}
-          {perms.power ? (
-            <>
-              <DropdownMenuSeparator />
-              <DropdownMenuItem onSelect={() => actions.openRecovery(vm)}>
-                <LifeBuoy />
-                恢复服务
-              </DropdownMenuItem>
-            </>
-          ) : null}
-          <DropdownMenuSeparator />
-          <DropdownMenuItem
-            variant='destructive'
-            disabled={!restricted || actions.recoveringId === vm.id}
-            title={restrictedHint}
-            onSelect={() => withTrigger(actions.recover)}
-          >
-            <RotateCcw />
-            恢复状态
-          </DropdownMenuItem>
-          {actions.reset ? (
-            <DropdownMenuItem
-              variant='destructive'
-              onSelect={() => withTrigger(actions.reset)}
-            >
-              <RotateCcw />
-              重置实例
-            </DropdownMenuItem>
-          ) : null}
-          {actions.remove ? (
-            <DropdownMenuItem
-              variant='destructive'
-              onSelect={() => withTrigger(actions.remove)}
-            >
-              <Trash2 />
-              删除
-            </DropdownMenuItem>
-          ) : null}
-        </DropdownMenuContent>
-      </DropdownMenu>
-    </>
+            ))}
+          </Fragment>
+        ))}
+      </DropdownMenuContent>
+    </DropdownMenu>
   )
 }

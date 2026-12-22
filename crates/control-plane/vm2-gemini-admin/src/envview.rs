@@ -1758,6 +1758,14 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
     if let Some(c) = max_conc {
         put(&mut m, "max_concurrency", c);
     }
+    for key in ["concurrency_override", "max_sessions_override"] {
+        if let Some(flag) = value.get(key).and_then(Value::as_bool) {
+            put(&mut m, key, flag);
+        }
+    }
+    if let Some(n) = safe_int(value.get("max_sessions")).filter(|n| (1..=256).contains(n)) {
+        put(&mut m, "max_sessions", n);
+    }
     if let Some(c) = effective_max_conc {
         put(&mut m, "effective_max_concurrency", c);
     }

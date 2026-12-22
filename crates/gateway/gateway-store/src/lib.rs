@@ -10,6 +10,7 @@ pub mod log_sink;
 pub mod migrations;
 pub mod models;
 pub mod observability;
+pub mod resource_scope;
 pub mod risk_store;
 pub mod runtime_view;
 pub mod scheduler_persistence;

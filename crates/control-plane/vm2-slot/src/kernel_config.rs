@@ -1128,17 +1128,7 @@ pub fn requested_crag_session_slots(
     routing: Option<&JsValue>,
     fallback: &JsValue,
 ) -> f64 {
-    let override_flag = match get(vm.get("policy"), "sessionSlotsOverride") {
-        None | Some(JsValue::Null) => vm.get("session_slots_override"),
-        some => some,
-    };
-    let follow_global = !matches!(
-        get(get(routing, "inference"), "session_slots"),
-        None | Some(JsValue::Null)
-    ) && is_false(override_flag);
-    let empty = JsValue::Object(JsObject::new());
-    let target = if follow_global { &empty } else { vm };
-    resolve_session_slots(target, routing.unwrap_or(fallback))
+    resolve_session_slots(vm, routing.unwrap_or(fallback))
 }
 
 // ---------------------------------------------------------------------------
