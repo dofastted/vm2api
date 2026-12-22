@@ -8,7 +8,7 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       ca-certificates tini procps tzdata socat \
       xvfb x11vnc fluxbox \
-      chromium fonts-liberation fonts-noto-cjk fonts-noto-color-emoji \
+      chromium firefox-esr fonts-liberation fonts-noto-cjk fonts-noto-color-emoji \
  && rm -rf /var/lib/apt/lists/* \
  && groupadd -g 987 kincli \
  && useradd -u 999 -g 987 -d /home/desktop -m -s /bin/bash desktop \
