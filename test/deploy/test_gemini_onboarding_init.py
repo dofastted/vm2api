@@ -71,6 +71,49 @@ class InitTests(unittest.TestCase):
         self.assertTrue(init["checks"][0]["has_project"])
         self.assertTrue(init["checks"][0]["has_tier"])
 
+    def test_init_rejects_stale_project_after_fallback_to_tier_only(self):
+        token = {"token": {"access_token": fixture.ACCESS}, "unified": True, "project_id": "synthetic-old"}
+        responses = {
+            account.GOOGLE_USERINFO: (200, {"email": "synthetic@example.invalid"}),
+            account.CODE_ASSIST_DAILY + "loadCodeAssist": (503, {}),
+            account.CODE_ASSIST_SANDBOX + "loadCodeAssist": (400, {"error": {"status": "INVALID_ARGUMENT"}}),
+        }
+
+        def read(uid, proxy, method, **kwargs):
+            return account.probe_oauth_token(proxy, token, stage=kwargs["stage"])
+
+        for project in (None, "default-cli-project"):
+            prod = {"currentTier": {"id": "free-tier"}}
+            if project is not None:
+                prod["cloudaicompanionProject"] = project
+            responses[account.CODE_ASSIST + "loadCodeAssist"] = (200, prod)
+            with (
+                self.subTest(project=project),
+                tempfile.TemporaryDirectory() as tmp,
+                patch.object(host, "check_root_owned"),
+                patch.object(host, "profile_secrets", side_effect=fixture.fake_profile_secrets),
+                patch.object(host, "read_account", side_effect=read),
+                patch.object(account, "get_json", side_effect=lambda proxy, url, *a, **kw: responses[url]) as google,
+                patch.object(account, "_fetch_available_models_request", return_value=(503, {})),
+                patch.object(account, "_fetch_quota_summary_request", return_value=(503, {})),
+            ):
+                env_id = fixture.ENV_ID
+                h = fixture.make_host(Path(tmp), {env_id: fixture.env_record(env_id, 0)})
+                self.addCleanup(h.close)
+                with h.lock:
+                    h._onboarding_begin_locked(h.environments[env_id], token_exchange="completed")
+                with patch.object(h, "_write_onboarding_caches") as cache:
+                    ob = h.request("onboarding-step", fixture.step_body("init"))["onboarding"]
+                self.assertCountEqual([call.args[1] for call in google.call_args_list], responses)
+                self.assertEqual(ob["steps"]["init"]["status"], "failed")
+                self.assertEqual(ob["current_step"], "init")
+                self.assertEqual(ob["steps"]["probe_models"]["status"], "pending")
+                cache.assert_not_called()
+                # Outside init, ordinary reads and imports still accept a project hint.
+                for imported in (False, True):
+                    result = account.probe_oauth_token(fixture.PROXY, token, imported=imported)
+                    self.assertEqual(result["project_id"], token["project_id"])
+
     def test_timeout_preserves_only_completed_checks_and_email(self):
         def timeout(*args, **kwargs):
             progress = {"email": "slot@example.test", "checks": [
