@@ -26,6 +26,7 @@ use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodRouter, delete, get as get_route, patch, post};
+use gateway_store::AfoRuntimeSnapshot;
 use hmac::{Hmac, Mac};
 use http::{HeaderValue, StatusCode, header};
 use serde_json::{Map, Value, json};
@@ -1093,6 +1094,52 @@ async fn is_afo_mode_enabled(state: &PanelState) -> bool {
         .unwrap_or(false)
 }
 
+/// Live AFO supplier tags, read with the same parser the gateway uses for buyer routing.
+/// `None` outside AFO mode; a failed read is an error so a pin is never accepted unchecked.
+async fn afo_supplier_tags(
+    state: &PanelState,
+    afo_enabled: bool,
+) -> Result<Option<AfoRuntimeSnapshot>, KeyError> {
+    if !afo_enabled {
+        return Ok(None);
+    }
+    let tags = state
+        .settings
+        .get(gateway_store::AFO_SUPPLIER_TAGS_SETTING_KEY)
+        .await
+        .map_err(|e| {
+            KeyError::new("afo_supplier_tags_read_failed", e.to_string()).with_status(500)
+        })?;
+    Ok(Some(AfoRuntimeSnapshot::from_settings_values(
+        None,
+        None,
+        tags.as_ref(),
+        Some("afo"),
+        None,
+    )))
+}
+
+/// Policy handed to the ownership check. An AFO buyer key has a synthetic `afo-buyer:` owner that
+/// never owns an environment, yet the gateway already routes it over every AFO-tagged environment
+/// and intersects that set with `allowed_gemini_envs`. Pinning tagged environments therefore only
+/// narrows the key, so they skip the owner comparison; every other pin is still checked.
+fn ownership_policy(
+    mut policy: ks::TierPolicy,
+    afo_meta: Option<&Value>,
+    tags: Option<&AfoRuntimeSnapshot>,
+) -> ks::TierPolicy {
+    let is_buyer = afo_meta
+        .and_then(|m| get(m, "role"))
+        .and_then(Value::as_str)
+        == Some("buyer");
+    if let Some(tags) = tags.filter(|_| is_buyer) {
+        policy
+            .allowed_gemini_envs
+            .retain(|env| !tags.is_afo_tagged_gemini(env));
+    }
+    policy
+}
+
 fn invalidate_afo_cache(data: &PanelData) {
     data.store
         .cache()
@@ -1852,6 +1899,8 @@ async fn create_inner(
         );
         let (endpoints, owners) =
             tokio::try_join!(api_endpoints_raw(data), gemini_owner_map(data))?;
+        let afo_tags = afo_supplier_tags(state, afo_enabled).await?;
+        let policy = ownership_policy(policy, parsed_afo_meta.meta.as_ref(), afo_tags.as_ref());
         ks::assert_key_resource_ownership(
             &vms,
             &endpoints,
@@ -2339,6 +2388,7 @@ async fn update_inner(
     let sched_exists = |pid: &str| sched_ids.iter().any(|p| p == pid);
     let vms = data.slots.list_views().await;
     let (endpoints, owners) = tokio::try_join!(api_endpoints_raw(data), gemini_owner_map(data))?;
+    let afo_tags = afo_supplier_tags(state, afo_enabled).await?;
     let pools = data.store.scheduler_pools();
 
     // P1-G: Collect candidate Level-1 `vm2api:vm_pool_ref` advisory locks BEFORE locking `api_keys`
@@ -2802,6 +2852,7 @@ async fn update_inner(
                                 .and_then(Value::as_str)
                                 .map(str::to_owned)
                         });
+                    let policy = ownership_policy(policy, effective_meta, afo_tags.as_ref());
                     ks::assert_key_resource_ownership(
                         &vms,
                         &endpoints,
@@ -3588,6 +3639,57 @@ mod p0_keys_cache_tests {
         assert_eq!(body_b2["keys"][0]["id"], "b-v1");
     }
 
+    #[test]
+    fn afo_buyer_pins_skip_owner_check_only_for_tagged_gemini_envs() {
+        let tags = AfoRuntimeSnapshot::from_settings_values(
+            None,
+            None,
+            Some(&json!({
+                "gemini:g-afo": {"supplier_id": "sup-1", "external_source": "afo"},
+                "gemini:g-other": {"supplier_id": "sup-1", "external_source": "manual"},
+            })),
+            Some("afo"),
+            None,
+        );
+        let owners = BTreeMap::from([
+            ("g-afo".to_owned(), "sup-1".to_owned()),
+            ("g-other".to_owned(), "sup-1".to_owned()),
+        ]);
+        let check = |pins: &[&str], meta: Option<Value>, tags: Option<&AfoRuntimeSnapshot>| {
+            let policy = ks::key_tier_policy_from_record(Some(&json!({
+                "permission_tier": "tenant",
+                "owner_id": "afo-buyer:u1",
+                "category": "oauth",
+                "group_type": "gemini",
+                "allowed_gemini_envs": pins,
+            })));
+            let scope = ks::OwnerScope::User("afo-buyer:u1".into());
+            let policy = ownership_policy(policy, meta.as_ref(), tags);
+            ks::assert_key_resource_ownership(&[], &[], &owners, &policy, None, &[], &scope)
+        };
+        let buyer = || Some(json!({"role": "buyer"}));
+        assert!(check(&["g-afo"], buyer(), Some(&tags)).is_ok());
+        for (pins, meta, tags) in [
+            (vec!["g-other"], buyer(), Some(&tags)),
+            (vec!["g-unknown"], buyer(), Some(&tags)),
+            (vec!["g-afo", "g-other"], buyer(), Some(&tags)),
+            (
+                vec!["g-afo"],
+                Some(json!({"role": "supplier_self"})),
+                Some(&tags),
+            ),
+            (vec!["g-afo"], None, Some(&tags)),
+            (vec!["g-afo"], buyer(), None),
+        ] {
+            let err = check(&pins, meta.clone(), tags).expect_err("must stay rejected");
+            assert_eq!(
+                err.code.as_deref(),
+                Some("scope_owner_mismatch"),
+                "{pins:?} {meta:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn p0_admin_patch_scope_clears_pool_binding_and_invalidates_key_list_cache() {
         use crate::config::{Env, PanelConfig};
@@ -3716,9 +3818,18 @@ mod p0_keys_cache_tests {
             ]}))
             .unwrap()
         }));
+        let settings = MemorySettings::new();
+        crate::store::SettingsStore::set(
+            &settings,
+            "afo_supplier_tags",
+            &json!({"gemini:g-afo": {"supplier_id": "sup-1", "external_source": "afo"}}),
+            &now_iso,
+        )
+        .await
+        .expect("seed supplier tags");
         let state = PanelStateBuilder::new(
             config,
-            Arc::new(MemorySettings::new()),
+            Arc::new(settings),
             Arc::new(MemoryUsers::new()),
             Arc::new(MemorySessions::new()),
         )
@@ -3803,6 +3914,30 @@ mod p0_keys_cache_tests {
             async move { read_res(app.oneshot(request).await.unwrap()).await }
         };
         let path = "/api/panel/api-keys";
+
+        // AFO buyer keys may pin AFO-tagged Gemini environments on create and update; others stay 403.
+        let buyer = |envs: Value| {
+            json!({
+                "name": "buyer-pins", "category": "oauth", "group_type": "gemini",
+                "afo_key_role": "buyer", "afo_user_id": "u1", "allowed_gemini_envs": envs,
+            })
+        };
+        let (status, _, _, denied) = send("POST", path, buyer(json!(["g-other"]))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+        let (status, _, _, made) = send("POST", path, buyer(json!(["g-afo"]))).await;
+        assert_eq!(status, StatusCode::CREATED, "{made}");
+        assert_eq!(made["item"]["owner_id"], "afo-buyer:u1");
+        assert_eq!(made["item"]["allowed_gemini_envs"], json!(["g-afo"]));
+        let pinned = format!("{path}/{}", made["item"]["id"].as_str().unwrap());
+        let (status, _, _, renamed) = send("PATCH", &pinned, json!({"name": "renamed"})).await;
+        assert_eq!(status, StatusCode::OK, "{renamed}");
+        assert_eq!(renamed["item"]["allowed_gemini_envs"], json!(["g-afo"]));
+        let widen = json!({"allowed_gemini_envs": ["g-afo", "g-other"]});
+        let (status, _, _, denied) = send("PATCH", &pinned, widen).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+        let (status, _, _, _) = send("DELETE", &pinned, json!({})).await;
+        assert_eq!(status, StatusCode::OK);
+
         let (status, _, _, _) =
             send("POST", path, json!({"access_mode":"scoped","platforms":[]})).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
