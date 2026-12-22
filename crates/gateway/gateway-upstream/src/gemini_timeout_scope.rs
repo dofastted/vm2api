@@ -112,12 +112,16 @@ pub fn estimate_input_tokens(body: &Value) -> u64 {
 /// Token estimate straight from raw request bytes. Bodies too small to exceed the adaptive base
 /// (bytes / 4 <= base) are not parsed at all.
 pub fn estimate_input_tokens_from_raw(raw: &[u8]) -> u64 {
-    if (raw.len() as u64) / BYTES_PER_TOKEN <= ADAPTIVE_FIRST_BYTE_BASE_TOKENS {
+    if !needs_token_estimate(raw.len()) {
         return 0;
     }
     serde_json::from_slice::<Value>(raw)
         .map(|v| estimate_input_tokens(&v))
         .unwrap_or(0)
+}
+
+pub(crate) fn needs_token_estimate(raw_len: usize) -> bool {
+    (raw_len as u64) / BYTES_PER_TOKEN > ADAPTIVE_FIRST_BYTE_BASE_TOKENS
 }
 
 /// `adaptiveFirstByteTimeoutMs(baseMs, estimatedInputTokens)`.

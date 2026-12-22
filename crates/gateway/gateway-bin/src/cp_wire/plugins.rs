@@ -39,6 +39,7 @@ use crate::cp_wire::slots::{ResyncCallback, SlotPlane};
 
 /// Production [`OpenAiDegradedWorld`] over `SlotPlane`, `MonitorShared`, `SlotPatchRuntime`,
 /// `CpRoutesState`, and `vm2_store::Store`.
+#[derive(Clone)]
 pub struct GatewayOpenAiDegradedWorld {
     pub slots: Arc<SlotPlane>,
     pub engine: Arc<scheduler_core::SchedulerEngine>,
@@ -80,6 +81,18 @@ fn schedule_level_of(v: &Value) -> Option<u8> {
         .and_then(Value::as_u64)
         .filter(|&n| (1..=10).contains(&n))
         .map(|n| n as u8)
+}
+
+fn probe_binding(vm: &Value) -> Option<(String, Option<u64>)> {
+    if !vm2_schedcfg::codex::is_codex_vm(vm) {
+        return None;
+    }
+    let version = vm2_schedcfg::codex::grant_version(vm);
+    let identity = vm2_schedcfg::codex::codex_chatgpt_account_session_key(vm)
+        .or_else(|| str_field(&vm["codex"], "email"))
+        .or_else(|| str_field(vm, "email"))
+        .or_else(|| version.map(|_| vm2_schedcfg::codex::resolve_codex_account_session_key(vm)))?;
+    Some((identity, version))
 }
 
 impl OpenAiDegradedWorld for GatewayOpenAiDegradedWorld {
@@ -157,6 +170,7 @@ impl OpenAiDegradedWorld for GatewayOpenAiDegradedWorld {
                     };
                 out.push(OpenAiSlotInfo {
                     id,
+                    binding: probe_binding(&val),
                     name,
                     email,
                     status,
@@ -252,16 +266,24 @@ impl OpenAiDegradedWorld for GatewayOpenAiDegradedWorld {
         })
     }
 
-    fn probe_slot_audio<'a>(
+    fn binding_matches(&self, slot: &OpenAiSlotInfo) -> bool {
+        let Ok(Some(record)) = self.slots.vm_store.read(&slot.id) else {
+            return false;
+        };
+        slot.binding.is_some() && slot.binding == probe_binding(&to_serde(&JsValue::Object(record)))
+    }
+
+    fn probe_slot<'a>(
         &'a self,
         vm_id: &'a str,
         model: &'a str,
         session_id: &'a str,
         timeout_ms: u64,
+        question: Option<&'a str>,
     ) -> BoxFut<'a, Value> {
         Box::pin(async move {
             self.monitors_shared
-                .probe_codex_audio(vm_id, model, session_id, timeout_ms)
+                .probe_codex_degradation(vm_id, model, session_id, timeout_ms, question)
                 .await
         })
     }
@@ -323,7 +345,7 @@ impl OpenAiDegradedWorld for GatewayOpenAiDegradedWorld {
 
     fn switch_proxy<'a>(
         &'a self,
-        vm_id: &'a str,
+        slot: &'a OpenAiSlotInfo,
         _old_proxy_id: Option<&'a str>,
         new_proxy_id: &'a str,
     ) -> BoxFut<'a, Result<(), String>> {
@@ -331,14 +353,18 @@ impl OpenAiDegradedWorld for GatewayOpenAiDegradedWorld {
             let Some(patch_rt) = self.patch_runtime.clone() else {
                 return Err("patch_runtime_unavailable".to_owned());
             };
-            let id = vm_id.to_owned();
+            let world = self.clone();
+            let target = slot.clone();
             let pid = new_proxy_id.to_owned();
             let res = self
                 .slots
                 .lifecycle
                 .exec
-                .run(vm_id, move || async move {
-                    patch_rt.rebind_exit(&id, Some(pid.as_str())).await
+                .run(&slot.id, move || async move {
+                    if !world.binding_matches(&target) {
+                        return Err("probe_account_changed".into());
+                    }
+                    patch_rt.rebind_exit(&target.id, Some(pid.as_str())).await
                 })
                 .await
                 .map_err(|e| e.to_string())?;
@@ -452,6 +478,48 @@ impl OpenAiDegradedWorld for GatewayOpenAiDegradedWorld {
                 .map_err(|e| e.to_string())?;
             committed.publish(self.store.cache().as_ref());
             Ok(())
+        })
+    }
+
+    fn save_probe_state<'a>(
+        &'a self,
+        slot: &'a OpenAiSlotInfo,
+        rec: &'a PluginSlotStateRecord,
+        expected: Option<&'a PluginSlotStateRecord>,
+    ) -> BoxFut<'a, Result<(), String>> {
+        // Serialize only the final account check and write with lifecycle operations.
+        let world = self.clone();
+        let target = slot.clone();
+        let rec = rec.clone();
+        let expected = expected.cloned();
+        Box::pin(async move {
+            self.slots
+                .lifecycle
+                .exec
+                .run(&slot.id, move || async move {
+                    if !world.binding_matches(&target) {
+                        return Err("probe_account_changed".into());
+                    }
+                    let committed = world
+                        .store
+                        .plugins()
+                        .save_probe_state(&rec, expected.as_ref())
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    committed.publish(world.store.cache().as_ref());
+                    if rec.restricted != expected.is_some_and(|r| r.restricted) {
+                        world
+                            .set_degraded_restricted(
+                                &target.id,
+                                rec.restricted,
+                                rec.restricted_reason.as_deref(),
+                            )
+                            .await?;
+                    }
+                    Ok(())
+                })
+                .await
+                .map_err(|e| e.to_string())?
         })
     }
 
@@ -727,27 +795,35 @@ impl GatewayPlugins {
     }
 
     /// Read the stored translation settings into the engine; run once the store is reachable.
-    /// Every read carries a 5 s timeout. At a promotion the failure mode is stale (review
-    /// 4.1): the last-known `on_failure` applies, nothing leaves for the provider, and the
-    /// background loop retries until a reload succeeds. At boot the failure is milder
-    /// (review 5.1): the engine still holds its defaults — the plugin is off, requests pass
-    /// through untranslated, and a deployment that never opted in sees no 503s — while the
-    /// same background loop retries until the row is readable and the stored settings take
-    /// over.
+    /// Every read carries a 5 s timeout. At a promotion the read goes through the plugin's
+    /// `changes` lock, serialized with panel saves (review 6.2): a read cannot land on
+    /// pre-save data, and a failure marks stale under the same lock. The stale failure mode
+    /// is review 4.1's: the last-known `on_failure` applies, nothing leaves for the
+    /// provider, and the background loop retries until a reload succeeds. At boot the
+    /// failure is milder (review 5.1): the engine still holds its defaults — the plugin is
+    /// off, requests pass through untranslated — while the same loop retries.
     pub async fn load_translation(&self, at_promotion: bool) {
-        let outcome = match tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            self.claude_translation.load(),
-        )
-        .await
-        {
+        let plugin = Arc::clone(&self.claude_translation);
+        let load = async move {
+            if at_promotion {
+                plugin.locked_load().await
+            } else {
+                plugin.load().await
+            }
+        };
+        let outcome = match tokio::time::timeout(std::time::Duration::from_secs(5), load).await {
             Ok(outcome) => outcome,
             Err(_) => Err("translation settings load timed out after 5s".to_owned()),
         };
         match outcome {
             Ok(()) => {}
             Err(error) if at_promotion => {
-                self.claude_translation.mark_stale().await;
+                // `locked_load` marks stale itself on a read error; a *timeout* outside it
+                // needs the mark too — straight to the engine, without waiting on the
+                // `changes` lock: a wedged panel save must not hold up the promotion
+                // (review #4905). Worst case a just-saved setting waits one 30 s retry
+                // cycle before taking effect.
+                self.claude_translation.engine().mark_stale();
                 tracing::warn!(
                     %error,
                     "[plugin:claude-translation] settings could not be re-read at promotion; marked stale: last-known on_failure applies, nothing is sent to the provider until a reload succeeds"
@@ -965,6 +1041,20 @@ pub fn register_jobs(runner: &Arc<JobRunner>, plugins: Arc<GatewayPlugins>) {
 #[cfg(test)]
 mod slot_identity_tests {
     use super::*;
+
+    #[test]
+    fn probes_follow_account_and_credential_version() {
+        let vm = |id: &str, version: u64| {
+            json!({
+                "id": "vm-test", "platform": "openai",
+                "codex": {"chatgpt_account_id":id,"_token_version":version}
+            })
+        };
+        let binding = probe_binding(&vm("a", 1));
+        assert!(binding.is_some());
+        assert_ne!(binding, probe_binding(&vm("b", 1)));
+        assert_ne!(binding, probe_binding(&vm("a", 2)));
+    }
 
     /// #4663 review P2-2: after a switch to A the row still holds B's email and plan; the plugin
     /// must not report them for A. The row of the current account is used as before.

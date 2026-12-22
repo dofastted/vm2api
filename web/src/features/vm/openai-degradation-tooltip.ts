@@ -13,6 +13,8 @@ function sourceLabel(source?: string | null): string | null {
       return '被动流量检测'
     case 'audio_probe':
       return '音频探针'
+    case 'audio_question':
+      return '音频与答题'
     case 'manual_recover':
       return '手动恢复'
     default:
@@ -30,11 +32,7 @@ export function degradationTooltip(
   const threshold = deg.degraded_threshold
   const key = degradationKey(deg)
   if (key === 'normal') {
-    lines.push(
-      deg.detection_source === 'passive'
-        ? '正常（normal）：被动流量指纹正常'
-        : '正常（normal）：音频探针通过'
-    )
+    lines.push('正常（normal）')
   } else if (key === 'unknown') {
     lines.push(`${DEGRADATION_LABEL.unknown}（unknown）：尚未完成有效降级探测`)
   } else if (key === 'degraded') {
@@ -52,7 +50,7 @@ export function degradationTooltip(
   }
   if (deg.restricted) {
     if (deg.consecutive_degraded === 0) lines.push(RESTRICTED_CLEARED_TEXT)
-    lines.push('常规密钥不调度；定时检测测到正常后自动解除，也可手动恢复')
+    lines.push('常规密钥暂停调度，同轮通过音频和答题后自动解除，也可手动恢复')
     lines.push(
       deg.image_key_available === true ? '生图专属密钥仍可用' : '生图可用性未知'
     )

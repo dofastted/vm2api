@@ -170,6 +170,33 @@ fn find_pool_by_id<'a>(pools: &'a [Value], id: &str) -> Option<&'a Value> {
         .find(|p| p.get("id").and_then(Value::as_str) == Some(id))
 }
 
+fn enabled_gemini_members(pool: &Value) -> impl Iterator<Item = (&str, &Value)> {
+    pool.get("members")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|m| {
+            pool["enabled"] != false && m["node_type"] == "gemini_env" && m["enabled"] != false
+        })
+        .filter_map(|m| Some((m["node_id"].as_str()?, &m["member_role"])))
+}
+
+// A retry can be the only reader after a PG write. Compare the normalized policies
+// even when the set of enabled members did not change.
+const POOL_ADMISSION_KEYS: &[&str] = &[
+    "enabled",
+    "allowed_models",
+    "image_model_rules_invalid",
+    "required_runtime_capabilities",
+    "provider_scope",
+    "plan_tags",
+    "pool_role",
+    "exclusive_members",
+    "fallback_pool_id",
+    "allow_cross_prompt_fallback",
+    "system_prompt_mode",
+];
+
 /// Detect strategy / pool-routing drift between `last` snapshot and `input.routing`
 /// (covering `pool.reset_priority`, virtual pool strategies/sticky/idle-first settings, and
 /// inherited DB pool strategies).
@@ -201,6 +228,7 @@ pub fn pool_routing_changed(last: &crate::BuildOutput, input: &TopologyInput) ->
         if let Some(prev) = find_pool_by_id(last_pools, vid) {
             if VIRTUAL_POOL_ROUTING_KEYS
                 .iter()
+                .chain(POOL_ADMISSION_KEYS)
                 .any(|k| prev.get(*k) != vp.get(*k))
             {
                 return true;
@@ -208,22 +236,56 @@ pub fn pool_routing_changed(last: &crate::BuildOutput, input: &TopologyInput) ->
         }
     }
 
-    for db in &input.db_pools {
-        let Some(id) = db.get("id").and_then(Value::as_str) else {
+    let mapped_pools: Vec<_> = input
+        .db_pools
+        .iter()
+        .map(|db| crate::pools::map_db_pool(db, pool_routing, &vcfg))
+        .collect();
+    let trusted = crate::pools::trusted_downgrade_ids(
+        &mapped_pools,
+        &input.routing,
+        input.risk_audit_policy.as_ref(),
+    );
+    if last.snapshot["trusted_downgrade_pool_ids"]
+        .as_array()
+        .is_some_and(|prev| {
+            !prev
+                .iter()
+                .filter_map(Value::as_str)
+                .eq(trusted.iter().map(String::as_str))
+        })
+    {
+        return true;
+    }
+    for mapped in &mapped_pools {
+        let Some(id) = mapped.get("id").and_then(Value::as_str) else {
             continue;
         };
         if let Some(prev) = find_pool_by_id(last_pools, id) {
-            let mapped = crate::pools::map_db_pool(db, pool_routing, &vcfg);
-            if prev.get("intra_tier_strategy") != mapped.get("intra_tier_strategy")
+            if !enabled_gemini_members(prev).eq(enabled_gemini_members(mapped))
+                || POOL_ADMISSION_KEYS
+                    .iter()
+                    .any(|k| prev.get(*k) != mapped.get(*k))
+                || prev.get("intra_tier_strategy") != mapped.get("intra_tier_strategy")
                 || prev.get("unbound_idle_first_window_seconds")
                     != mapped.get("unbound_idle_first_window_seconds")
             {
                 return true;
             }
+        } else if enabled_gemini_members(mapped).next().is_some() {
+            return true;
         }
     }
-
-    false
+    // A deleted PG pool has no row in the loop above. Built-ins are synthesized
+    // separately and remain present without a database row.
+    last_pools.iter().any(|pool| {
+        let Some(id) = pool["id"].as_str() else {
+            return false;
+        };
+        !matches!(id, crate::pools::VIRTUAL_GEMINI | crate::pools::VIRTUAL_ALL)
+            && enabled_gemini_members(pool).next().is_some()
+            && find_pool_by_id(&input.db_pools, id).is_none()
+    })
 }
 
 /// Check pool-routing drift and the three periodic drift checks against the last build.

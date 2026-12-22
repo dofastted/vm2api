@@ -137,7 +137,8 @@ pub async fn destroy_remote_slot(mgr: &Arc<ClusterManager>, vm: &JsObject) -> Va
             let net = i.pointer("/HostConfig/NetworkMode").and_then(Value::as_str).unwrap_or("");
             release_remote_egress(&s, net).await?;
         }
-        remove_remote_slot_dir(&s, &id).await?;
+        let generation = crate::node_boot::vm_slot_generation(&JsValue::Object(vm.clone()));
+        remove_remote_slot_dir(&s, &id, generation.as_deref()).await?;
         mgr.drop_slot_relays(&id);
         Ok(json!({"ok": true, "action": if info.is_some() { "removed" } else { "absent" }, "teardownConfirmed": true}))
     }
@@ -211,6 +212,14 @@ pub fn remote_slot_lock_path(dir: &str, vm_id: &str) -> String {
     format!("{parent}/.kin-slot-{vm_id}.lock")
 }
 
+// Keep the retirement fence outside the deleted tree. An SSH command already queued
+// behind cleanup can arrive on a fresh connection, with no Prepared cache entry.
+pub(crate) fn retired_generation_path(lock: &str, generation: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(generation.trim().as_bytes());
+    format!("{lock}.retired-{digest:x}")
+}
+
 /// Build the creator-side remote directory preparation script (`P1-3`):
 /// acquires the shared per-slot `flock`, creates the directory layout, and writes the durable
 /// generation marker (`REMOTE_SLOT_GEN_FILE`) atomically inside the lock.
@@ -218,6 +227,7 @@ pub fn build_prepare_remote_dir_script(dir: &str, lock_path: &str, generation: &
     let d_q = shell_quote(dir);
     let l_q = shell_quote(lock_path);
     let gen_q = shell_quote(generation);
+    let retired = shell_quote(&retired_generation_path(lock_path, generation));
     format!(
         "set -eu; umask 077; \
          LOCK={l_q}; DIR={d_q}; GEN={gen_q}; \
@@ -225,6 +235,7 @@ pub fn build_prepare_remote_dir_script(dir: &str, lock_path: &str, generation: &
          mkdir -p \"$(dirname \"$LOCK\")\"; \
          exec 9>\"$LOCK\"; \
          flock -w 15 9; \
+         if [ -e {retired} ]; then echo MARKER_RETIRED >&2; exit 1; fi; \
          mkdir -p \"$DIR\" \"$DIR/run\" \"$DIR/cli-home\"; \
          chmod 700 \"$DIR\"; \
          if [ -n \"$GEN\" ]; then \
@@ -327,6 +338,7 @@ pub fn build_atomic_b4_dir_cleanup_script(
     let l_q = shell_quote(lock_path);
     let exp_q = shell_quote(exp_gen);
     let dbin_q = shell_quote(docker_bin.unwrap_or("docker"));
+    let retired = shell_quote(&retired_generation_path(lock_path, exp_gen));
     let cname_check = if let Some(cn) = container_name.filter(|s| !s.is_empty()) {
         format!(
             "CNAME={c}; \
@@ -358,7 +370,7 @@ pub fn build_atomic_b4_dir_cleanup_script(
          mkdir -p \"$(dirname \"$LOCK\")\"; \
          exec 9>\"$LOCK\"; \
          flock -n 9 || {{ echo LOCKED; exit 0; }}; \
-         if [ ! -e \"$DIR\" ]; then echo ABSENT; exit 0; fi; \
+         if [ ! -e \"$DIR\" ]; then mkdir -p {retired}; echo ABSENT; exit 0; fi; \
          {cname_check}\
          MARKER=\"$DIR/{REMOTE_SLOT_GEN_FILE}\"; \
          if [ ! -f \"$MARKER\" ] || [ -L \"$MARKER\" ]; then echo MARKER_MISSING; exit 0; fi; \
@@ -368,6 +380,7 @@ pub fn build_atomic_b4_dir_cleanup_script(
          set -e; \
          if [ \"$READ_RC\" -ne 0 ] || [ -z \"$ACT_GEN\" ]; then echo MARKER_UNREADABLE; exit 0; fi; \
          if [ \"$ACT_GEN\" != \"$EXP_GEN\" ]; then echo MARKER_MISMATCH; exit 0; fi; \
+         mkdir -p {retired}; \
          rm -rf \"$DIR\"; \
          echo REMOVED"
     )
@@ -1136,12 +1149,38 @@ pub async fn release_remote_egress_by_id(
     release_remote_egress_by_id_with_engine(&s.docker, vm_id, net).await
 }
 
+fn remove_slot_dir_script(dir: &str, vm_id: &str, generation: Option<&str>) -> String {
+    let lock = remote_slot_lock_path(dir, vm_id);
+    // An unversioned legacy slot may have a remotely minted marker. Retire the
+    // empty generation under the same flock checked by both prepare scripts.
+    let generation = generation.unwrap_or("").trim();
+    let retired = shell_quote(&retired_generation_path(&lock, generation));
+    format!(
+        "set -eu; DIR={}; LOCK={}; GEN={}; MARKER=\"$DIR/{REMOTE_SLOT_GEN_FILE}\"; \
+        mkdir -p \"$(dirname \"$LOCK\")\"; exec 9>\"$LOCK\"; flock -w 15 9; \
+        if [ -n \"$GEN\" ] && [ -e \"$MARKER\" ] && [ \"$(cat \"$MARKER\")\" != \"$GEN\" ]; then echo MARKER_MISMATCH >&2; exit 1; fi; \
+        if [ -d {retired} ]; then \
+          if [ ! -e \"$DIR\" ]; then exit 0; fi; \
+          echo MARKER_RETIRED >&2; exit 1; \
+        fi; \
+        mkdir {retired}; \
+        if ! rm -rf \"$DIR\"; then rmdir {retired}; exit 1; fi",
+        shell_quote(dir),
+        shell_quote(&lock),
+        shell_quote(generation)
+    )
+}
+
 /// `removeRemoteSlotDir(vm, session)`.
-pub async fn remove_remote_slot_dir(s: &NodeSession, vm_id: &str) -> ClusterResult<()> {
+async fn remove_remote_slot_dir(
+    s: &NodeSession,
+    vm_id: &str,
+    generation: Option<&str>,
+) -> ClusterResult<()> {
     let dir = remote_slot_dir(&s.host, vm_id);
     run_remote(
         &*s.conn.session,
-        &format!("rm -rf {}", shell_quote(&dir)),
+        &remove_slot_dir_script(&dir, vm_id, generation),
         Some(Duration::from_millis(60_000)),
         None,
     )
@@ -1221,6 +1260,93 @@ pub async fn prepare_remote_dir(s: &NodeSession, vm_id: &str) -> ClusterResult<S
 #[cfg(test)]
 mod p1_c_tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn legacy_delete_fences_queued_unversioned_prepare_before_g2() {
+        let root = std::env::temp_dir().join(format!("slot-legacy-{}", std::process::id()));
+        let slot = root.join("vm");
+        let dir = slot.to_str().unwrap();
+        let lock = remote_slot_lock_path(dir, "vm");
+        let run = |script: &str| {
+            std::process::Command::new("sh")
+                .args(["-c", script])
+                .output()
+                .unwrap()
+        };
+        let legacy = crate::js::to_js(&json!({"id":"vm", "node_id":"node"}));
+        let generation = crate::node_boot::vm_slot_generation(&legacy);
+        assert!(generation.is_none());
+        let queued = crate::node_files::prepare_remote_dir_script(dir, None, generation.as_deref());
+        let remove = remove_slot_dir_script(dir, "vm", generation.as_deref());
+        assert!(run(&queued).status.success());
+        assert!(run(&remove).status.success());
+        for script in [queued, build_prepare_remote_dir_script(dir, &lock, "")] {
+            let result = run(&script);
+            assert!(!result.status.success());
+            assert!(String::from_utf8_lossy(&result.stderr).contains("MARKER_RETIRED"));
+            assert!(!slot.exists());
+        }
+        assert!(
+            run(&crate::node_files::prepare_remote_dir_script(
+                dir,
+                None,
+                Some("G2")
+            ))
+            .status
+            .success()
+        );
+        assert!(!run(&remove).status.success());
+        assert_eq!(
+            std::fs::read_to_string(slot.join(REMOTE_SLOT_GEN_FILE)).unwrap(),
+            "G2\n"
+        );
+        assert!(
+            run(&remove_slot_dir_script(dir, "vm", Some("G2")))
+                .status
+                .success()
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stale_prepare_cannot_resurrect_retired_generation_in_recreation_gap() {
+        let root = std::env::temp_dir().join(format!("slot-retire-{}", std::process::id()));
+        let slot = root.join("vm");
+        let dir = slot.to_str().unwrap();
+        let lock = remote_slot_lock_path(dir, "vm");
+        let run = |script: &str| {
+            std::process::Command::new("sh")
+                .args(["-c", script])
+                .output()
+                .unwrap()
+        };
+        let prepare =
+            |generation| crate::node_files::prepare_remote_dir_script(dir, None, Some(generation));
+        let stale = prepare("G1");
+        assert!(run(&stale).status.success());
+        assert!(
+            run(&remove_slot_dir_script(dir, "vm", Some("G1")))
+                .status
+                .success()
+        );
+        assert!(!run(&stale).status.success());
+        assert!(!slot.exists());
+        let second = prepare("G2");
+        assert!(run(&second).status.success());
+        assert_eq!(
+            std::fs::read_to_string(slot.join(REMOTE_SLOT_GEN_FILE)).unwrap(),
+            "G2\n"
+        );
+        let cleanup = build_atomic_b4_dir_cleanup_script(dir, &lock, None, Some("G2"), None);
+        assert!(run(&cleanup).status.success());
+        assert!(!run(&stale).status.success());
+        assert!(!run(&second).status.success());
+        assert!(!slot.exists());
+        assert!(run(&prepare("G3")).status.success());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn p1_c_verify_deferred_remote_identity_refuses_reused_or_unverifiable_containers() {

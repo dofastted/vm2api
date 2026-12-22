@@ -907,9 +907,7 @@ with tempfile.TemporaryDirectory(prefix="gemini-business-evidence-") as temporar
             patch.object(
                 host,
                 "_sync_profile_token",
-                side_effect=lambda env, run, *, initial_bytes: synced_tokens.append(
-                    (env["id"], initial_bytes)
-                ) or True,
+                side_effect=lambda env, run, *, initial_bytes: synced_tokens.append((env["id"], initial_bytes)) or True,
             ),
             patch.object(
                 host,
@@ -1076,19 +1074,15 @@ with tempfile.TemporaryDirectory(prefix="gemini-business-evidence-") as temporar
         ).encode()
         (token_dir / impl.TOKEN_NAME).write_bytes(newer_bytes)
         (run_token_dir / impl.TOKEN_NAME).write_bytes(old_bytes)
+        for cli in (token_dir, run_token_dir):
+            (cli / impl.TOKEN_NAME).chmod(0o600)
         fake_run = SimpleNamespace(directory=run_dir)
         env_obj = host.environments[OAUTH]
+        # This unprivileged fixture owns both profiles. Keep the real file and layout checks.
+        token_directory = impl.token_directory
         with (
-            patch.object(
-                impl,
-                "profile_secrets",
-                side_effect=lambda p, uid, include_raw=False: (
-                    (("tok",), (p / "home" / ".gemini" / "antigravity-cli" / impl.TOKEN_NAME).read_bytes())
-                    if include_raw
-                    else ("tok",)
-                ),
-            ),
-            patch.object(impl, "profile_token_name", return_value=impl.TOKEN_NAME),
+            patch.object(host, "env_uid", return_value=impl.os.getuid()),
+            patch.object(impl, "token_directory", side_effect=lambda p, *, host_uid: token_directory(p)),
             patch.object(impl.os, "chown"),
             patch.object(impl.os, "fchown"),
         ):

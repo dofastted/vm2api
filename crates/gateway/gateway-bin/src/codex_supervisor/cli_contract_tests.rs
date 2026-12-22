@@ -193,6 +193,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not self.check_auth():
             return
         path = self.path.split('?', 1)[0]
+        if path == '/test-stream':
+            self.send_response(200)
+            self.send_header('Content-Length', '10')
+            self.end_headers()
+            self.wfile.write(b'first')
+            self.connection.settimeout(10)
+            if self.rfile.read(1) == b'+':
+                self.wfile.write(b'final')
+            return
         if path == '/internal/health':
             if mode == 'shared':
                 with state_lock:
@@ -1984,6 +1993,122 @@ fn shared_and_per_slot_kernel_config_emit_ws_and_ingress_limits() {
     assert_eq!(ing["requests"], 256);
     assert_eq!(ing["body_mib"], 256);
     assert_eq!(ing["images"], 8);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn promoted_stream_finishes_after_old_gateway_and_kernel_exit() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let _spawn_guard = TEST_FORK_LISTENER_GATE.read().await;
+    let root = short_test_root("stream-bg");
+    let bin = root.0.join("bin").join(CODEX_KERNEL_BIN);
+    write_strict_mock_kernel(&bin, &root.0.join("argv.log"));
+    let supervisor = |listen_port| {
+        let mut sup = CodexKernelSupervisor::for_gateway(&crate::config::GatewayConfig {
+            project_root: root.0.clone(),
+            bluegreen_enabled: true,
+            listen_port,
+            ..Default::default()
+        });
+        sup.mode = CodexKernelMode::Shared;
+        sup.bin_override = Some(bin.clone());
+        sup
+    };
+    let old = supervisor(8788);
+    let new = supervisor(8789);
+    let original = old.ensure_shared_codex_kernel().await.unwrap();
+    let slots = [json!({"id":"vm-bg", "enabled":true})];
+    let ready = new
+        .reconcile_shared_codex_accounts_verified(&slots, &json!({}), 1)
+        .await;
+    assert!(ready.ok, "{ready:?}");
+    let active = new.ensure_shared_codex_kernel().await.unwrap();
+    assert_ne!(active.pid, original.pid);
+    let mut stream = tokio::net::UnixStream::connect(&active.socket_path)
+        .await
+        .unwrap();
+    let request = format!(
+        "GET /test-stream HTTP/1.1\r\nHost: local\r\nX-Kin-Internal-Token: {}\r\n\r\n",
+        active.token.unwrap()
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !response.ends_with(b"first") {
+            response.push(stream.read_u8().await.unwrap());
+            assert!(response.len() < 1024);
+        }
+    })
+    .await
+    .unwrap();
+    old.shutdown_after_handover().await;
+    drop(old);
+    assert!(
+        tokio::net::UnixStream::connect(original.socket_path)
+            .await
+            .is_err()
+    );
+    stream.write_all(b"+").await.unwrap();
+    let mut tail = [0; 5];
+    stream.read_exact(&mut tail).await.unwrap();
+    assert_eq!(&tail, b"final");
+    new.stop_all_codex_kernels().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn draining_owner_preserves_adopted_kernel_and_early_hup_allows_later_recovery() {
+    let _spawn_guard = TEST_FORK_LISTENER_GATE.read().await;
+    let root = short_test_root("shared-bg");
+    let bin = root.0.join("bin").join(CODEX_KERNEL_BIN);
+    write_strict_mock_kernel(&bin, &root.0.join("argv.log"));
+    let supervisor = || {
+        let mut sup = CodexKernelSupervisor::new(root.0.clone());
+        sup.mode = CodexKernelMode::Shared;
+        sup.bin_override = Some(bin.clone());
+        sup
+    };
+    let old = supervisor();
+    let new = supervisor();
+    let original = old.ensure_shared_codex_kernel().await.unwrap();
+    let key = socket_stat_key(&original.socket_path).unwrap();
+    let slots = [json!({"id": "vm-bg", "enabled": true})];
+    let routing = json!({});
+    let adopted = new
+        .reconcile_shared_codex_accounts_verified(&slots, &routing, 1)
+        .await;
+    assert!(adopted.ok, "{adopted:?}");
+    assert_eq!(
+        new.ensure_shared_codex_kernel().await.unwrap().pid,
+        original.pid
+    );
+
+    for inflight in [0, 1] {
+        let early = new
+            .recycle_stale_codex_kernels(true, inflight, &slots, &routing)
+            .await;
+        assert_eq!(early.deferred, ["shared"]);
+        assert_eq!(early.to_handover_value()["verified"], false);
+    }
+    old.shutdown_after_handover().await;
+    assert_eq!(socket_stat_key(&original.socket_path), Some(key));
+    assert!(new.account_health("vm-bg").await.ok);
+    assert_eq!(
+        new.ensure_shared_codex_kernel().await.unwrap().pid,
+        original.pid
+    );
+
+    // Simulate the old container finally exiting after the early notification.
+    old.stop_shared_codex_kernel().await;
+    let recovered = new
+        .recycle_stale_codex_kernels(true, 0, &slots, &routing)
+        .await;
+    assert!(
+        recovered.is_verified_complete() && recovered.recycled_shared,
+        "{recovered:?}"
+    );
+    assert!(new.account_health("vm-bg").await.ok);
+    new.stop_all_codex_kernels().await;
 }
 
 #[cfg(unix)]

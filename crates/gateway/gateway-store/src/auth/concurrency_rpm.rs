@@ -436,6 +436,15 @@ impl GatewayAuthStore {
             }
         }
 
+        Ok(self.check_and_incr_local_rpm(key_id, limit, now_ms))
+    }
+
+    pub(super) fn check_and_incr_local_rpm(
+        &self,
+        key_id: &str,
+        limit: u32,
+        now_ms: u64,
+    ) -> RpmCheckResult {
         // Local fixed-window bucket fallback matching `ConcurrencyCache.checkAndIncrRpm`.
         let now_sec = now_ms / 1_000;
         let bucket = now_sec / WIN_SEC;
@@ -452,17 +461,17 @@ impl GatewayAuthStore {
             *entry = (0, expires_at_ms);
         }
         if entry.0 >= limit {
-            return Ok(RpmCheckResult {
+            return RpmCheckResult {
                 allowed: false,
                 current: entry.0,
                 limit,
                 retry_after_sec,
                 reset_at_ms: reset_sec * 1_000,
                 reservation: None,
-            });
+            };
         }
         entry.0 += 1;
-        Ok(RpmCheckResult {
+        RpmCheckResult {
             allowed: true,
             current: entry.0,
             limit,
@@ -473,7 +482,7 @@ impl GatewayAuthStore {
                 bucket,
                 reset_at_ms: reset_sec * 1_000,
             }),
-        })
+        }
     }
 
     pub(super) async fn peek_rpm_count_impl(&self, key_id: &str, now_ms: u64) -> u32 {

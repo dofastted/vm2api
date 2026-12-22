@@ -109,10 +109,12 @@ pub fn prepare_remote_dir_script(
     );
     let marker_tmp = format!("{marker_file}.tmp");
     let gen_q = shell_quote(generation.map(str::trim).unwrap_or(""));
+    let retired = crate::remote_slot::retired_generation_path(&lock_path, generation.unwrap_or(""));
     format!(
         "set -eu; umask 077; \
          LOCK={lock}; GEN={gen_q}; MF={mf}; MT={mt}; command -v flock >/dev/null 2>&1 || {{ echo LOCK_UNAVAILABLE >&2; exit 1; }}; \
          mkdir -p \"$(dirname \"$LOCK\")\"; exec 9>\"$LOCK\"; flock -w 15 9; \
+         if [ -e {retired} ]; then echo MARKER_RETIRED >&2; exit 1; fi; \
          if [ -L \"$MF\" ]; then echo MARKER_NOT_FILE >&2; exit 1; fi; \
          if [ -e \"$MF\" ]; then \
            if [ ! -f \"$MF\" ]; then echo MARKER_NOT_FILE >&2; exit 1; fi; \
@@ -149,6 +151,7 @@ pub fn prepare_remote_dir_script(
          fi; \
          printf 'BOUND_GEN:%s\\n' \"$BOUND_GEN\"",
         lock = shell_quote(&lock_path),
+        retired = shell_quote(&retired),
         d = shell_quote(dir),
         mf = shell_quote(&marker_file),
         mt = shell_quote(&marker_tmp),

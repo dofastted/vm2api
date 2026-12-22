@@ -47,6 +47,12 @@ pub struct PluginSlotStateRecord {
     pub updated_at: String,
 }
 
+impl PluginSlotStateRecord {
+    pub fn decision_id(&self) -> Option<&str> {
+        self.last_signals.as_ref()?.get("decision_id")?.as_str()
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct PluginRunRecord {
     pub id: String,
@@ -312,6 +318,25 @@ impl PluginsRepo {
         &self,
         rec: &PluginSlotStateRecord,
     ) -> Result<Committed<PluginSlotStateRecord>> {
+        self.write_slot_state(rec, false, None).await
+    }
+
+    /// A probe may overlap a manual recovery or an observation on another gateway.
+    /// `None` expects the slot to still have no row.
+    pub async fn save_probe_state(
+        &self,
+        rec: &PluginSlotStateRecord,
+        expected: Option<&PluginSlotStateRecord>,
+    ) -> Result<Committed<PluginSlotStateRecord>> {
+        self.write_slot_state(rec, true, expected).await
+    }
+
+    async fn write_slot_state(
+        &self,
+        rec: &PluginSlotStateRecord,
+        check_previous: bool,
+        expected: Option<&PluginSlotStateRecord>,
+    ) -> Result<Committed<PluginSlotStateRecord>> {
         let plugin_id = rec.plugin_id.trim().to_owned();
         let vm_id = rec.vm_id.trim().to_owned();
         let status = clean_status(&rec.status);
@@ -330,6 +355,12 @@ impl PluginsRepo {
         let last_action = clean_opt_str(rec.last_action.as_deref());
         let detection_source = clean_opt_str(rec.detection_source.as_deref());
         let last_signals_json = rec.last_signals.as_ref().map(|v| v.to_string());
+        // An OK observed on a different gateway must not put back an older decision. The
+        // revision also disambiguates probe conflicts with equal millisecond timestamps.
+        let passive_ok = detection_source.as_deref() == Some("passive")
+            && last_probe_result.as_deref() == Some("normal");
+        let expected_decision = if passive_ok { Some(rec) } else { expected }
+            .and_then(PluginSlotStateRecord::decision_id);
         let restricted = rec.restricted;
         let restricted_at = clean_opt_str(rec.restricted_at.as_deref());
         let restricted_reason = clean_opt_str(rec.restricted_reason.as_deref());
@@ -339,14 +370,16 @@ impl PluginsRepo {
             serde_json::to_string(&rec.switches).unwrap_or_else(|_| "[]".to_owned());
 
         let c = self.store.db().write().await?;
-        c.execute(
+        let written = c.execute(
             "INSERT INTO plugin_slot_states ( \
                plugin_id, vm_id, status, consecutive_degraded, last_probe_at, last_probe_result, \
                last_probe_detail, last_error, last_error_at, last_model, last_action, \
                tried_proxies_json, switches_json, updated_at, \
                detection_source, last_signals_json, restricted, restricted_at, restricted_reason \
-             ) VALUES ( \
+             ) SELECT \
                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19 \
+             WHERE NOT $20 OR $21::text IS NULL OR EXISTS ( \
+               SELECT 1 FROM plugin_slot_states WHERE plugin_id = $1 AND vm_id = $2 \
              ) \
              ON CONFLICT (plugin_id, vm_id) DO UPDATE SET \
                status = EXCLUDED.status, \
@@ -365,7 +398,13 @@ impl PluginsRepo {
                last_signals_json = EXCLUDED.last_signals_json, \
                restricted = EXCLUDED.restricted, \
                restricted_at = EXCLUDED.restricted_at, \
-               restricted_reason = EXCLUDED.restricted_reason",
+               restricted_reason = EXCLUDED.restricted_reason \
+             WHERE (NOT $20 OR (plugin_slot_states.updated_at = $21 \
+               AND plugin_slot_states.status = $22 AND plugin_slot_states.restricted = $23 \
+               AND plugin_slot_states.consecutive_degraded = $24)) \
+               AND (NOT $25 OR (CASE WHEN plugin_slot_states.last_signals_json IS JSON OBJECT \
+                    THEN plugin_slot_states.last_signals_json::json ->> 'decision_id' END) \
+                    IS NOT DISTINCT FROM $26::text)",
             &[
                 &plugin_id,
                 &vm_id,
@@ -386,10 +425,23 @@ impl PluginsRepo {
                 &restricted,
                 &restricted_at,
                 &restricted_reason,
+                &check_previous,
+                &expected.map(|r| r.updated_at.as_str()),
+                &expected.map(|r| r.status.as_str()),
+                &expected.map(|r| r.restricted),
+                &expected.map(|r| r.consecutive_degraded),
+                &(check_previous || passive_ok),
+                &expected_decision,
             ],
         )
         .await?;
 
+        if written == 0 {
+            return Err(crate::error::StoreError::rejected(
+                "stale_plugin_probe",
+                "槽位状态已变化，已丢弃旧探测结果",
+            ));
+        }
         let saved = PluginSlotStateRecord {
             plugin_id,
             vm_id,
