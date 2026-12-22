@@ -746,6 +746,25 @@ fn gemini_only_model_tests_admit_and_deadlines_never_auto_release() {
     let test: Source = Source::ModelTest;
     let initial = HealthState::new(channel);
     assert_eq!(verdict(&initial, 0).schedulability, Schedulability::Blocked);
+    let logged_out = step(
+        initial.clone(),
+        Source::Refresh,
+        1,
+        json!({"error_code":"host_reauth_required"}),
+    );
+    let restored = hydrate_from_persisted(channel, &export_long_lived_slots(&logged_out, 2), 2);
+    assert_eq!(
+        verdict(&restored, 2).gemini.unwrap().status,
+        "reauth_required"
+    );
+    let login = reset_for_new_credential(channel, Source::Refresh, 3, 3).state;
+    assert!(
+        verdict(&login, 3).gemini.unwrap().status == "initializing"
+            && verdict(&step(login, test, 4, json!({"http_status":200})), 4)
+                .gemini
+                .unwrap()
+                .available()
+    );
     let valid = step(initial, test, 1, json!({"http_status":200}));
     assert_eq!(verdict(&valid, 1).schedulability, Schedulability::Eligible);
     for status in [400, 401, 403, 429, 503] {
