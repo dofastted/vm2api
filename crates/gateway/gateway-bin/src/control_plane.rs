@@ -173,6 +173,7 @@ impl GatewayTopologyTrigger {
 /// the route syncs the scheduler, plus billing slot-binding invalidation on VM/account writes.
 struct GatewayMutationObserver {
     trigger: Arc<GatewayTopologyTrigger>,
+    invalidate_integration_cache: Arc<OnceLock<Arc<dyn Fn() + Send + Sync>>>,
     billing: Option<Arc<vm2_panel::billing_stats::BillingStats>>,
 }
 
@@ -212,6 +213,9 @@ impl MutationObserver for GatewayMutationObserver {
         let inv = Self::invalidation(plan, sync_scheduler);
         if !inv.is_empty() {
             self.trigger.invalidate(inv);
+        }
+        if let Some(f) = self.invalidate_integration_cache.get() {
+            f();
         }
     }
 }
@@ -865,6 +869,7 @@ impl ControlPlaneRuntime {
             desktop: Some(Arc::clone(&host_plane.desktop)),
             handover: Arc::clone(&handover),
             cooldown_revalidator: Arc::clone(&cooldown_revalidator),
+            supplier_tags: Arc::clone(&host_plane.tags),
             slots_list_cache: Some(Arc::clone(&slots_cache_slot)),
         });
         // `buildProbeOne`'s GPT branch (panel probe, probe-all, usage-probe monitor) runs the
@@ -892,11 +897,14 @@ impl ControlPlaneRuntime {
             Some(Arc::clone(&panel_state_slot)),
         );
         let late_monitors = Arc::new(LateMonitors::default());
+        let integration_cache_invalidator: Arc<OnceLock<Arc<dyn Fn() + Send + Sync>>> =
+            Arc::new(OnceLock::new());
         let late_plugins = Arc::new(LatePlugins::default());
         let gate_rebuild = Arc::new(
             GateRebuild::new(
                 Arc::new(GatewayMutationObserver {
                     trigger: Arc::clone(&trigger),
+                    invalidate_integration_cache: Arc::clone(&integration_cache_invalidator),
                     billing: Some(Arc::clone(&billing)),
                 }),
                 Arc::clone(&wired.store),
@@ -1169,6 +1177,18 @@ impl ControlPlaneRuntime {
             router.clone(),
             public_base_url.clone(),
         );
+        let clear_lists = integration.read_cache_invalidator();
+        gemini_plane
+            .panel
+            .on_inventory_invalidated(clear_lists.clone());
+        let inventory = Arc::downgrade(&gemini_plane.panel);
+        let _ = integration_cache_invalidator.set(Arc::new(move || {
+            if let Some(panel) = inventory.upgrade() {
+                panel.invalidate_inventory_cache(None);
+            } else {
+                clear_lists();
+            }
+        }));
 
         info!(
             role = ?initial_gw_role,

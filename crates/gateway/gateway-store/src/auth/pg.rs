@@ -252,8 +252,15 @@ pub(super) async fn load_api_key_pg_with_client(
     let rate_multiplier: f64 = row.get(28);
     let key_owner_id: Option<String> = row
         .get::<_, Option<String>>(29)
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .map(|s| crate::canonical_key_owner(&s).to_owned());
+    // An explicit malformed tenant must never become a platform key through trimming.
+    if key_owner_id
+        .as_deref()
+        .is_some_and(crate::is_reserved_key_owner)
+    {
+        return Err(invalid_policy());
+    }
     let raw_permission_tier: String = row.get(30);
     let permission_tier = if key_owner_id.is_some() && raw_permission_tier == "platform" {
         "tenant".to_owned()

@@ -53,12 +53,22 @@ pub fn is_vm_record_file(base: &str) -> bool {
 
 /// `listVmRecordFiles` (directory order as returned by the OS, like `readdirSync`).
 pub fn list_vm_record_files(dir: &str) -> Vec<String> {
+    record_files(dir, &mut Vec::new())
+}
+
+fn record_files(dir: &str, skipped: &mut Vec<SkippedRecord>) -> Vec<String> {
     let Ok(rd) = fs::read_dir(dir) else {
+        skipped.push(SkippedRecord::DirectoryRead);
         return Vec::new();
     };
     let mut out: Vec<String> = rd
-        .filter_map(|e| e.ok())
-        .filter_map(|e| e.file_name().into_string().ok())
+        .filter_map(|entry| {
+            let name = entry.ok().and_then(|e| e.file_name().into_string().ok());
+            if name.is_none() {
+                skipped.push(SkippedRecord::DirectoryRead);
+            }
+            name
+        })
         .filter(|n| is_vm_record_file(n))
         .collect();
     // readdirSync returns names sorted on the filesystems the control plane runs on (ext4 hashes,
@@ -70,6 +80,8 @@ pub fn list_vm_record_files(dir: &str) -> Vec<String> {
 /// Why a json file under `vms/` is not a slot (see [`scan_vm_records`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SkippedRecord {
+    /// The directory or one of its entries could not be enumerated.
+    DirectoryRead,
     /// Unreadable, not JSON, or not a JSON object.
     Unreadable(String),
     /// An object without a usable `id` (Node `if (!raw?.id) return null`).
@@ -89,7 +101,7 @@ pub enum SkippedRecord {
 pub fn scan_vm_records(dir: &str) -> (Vec<(String, JsObject)>, Vec<SkippedRecord>) {
     let mut out = Vec::new();
     let mut skipped = Vec::new();
-    for f in list_vm_record_files(dir) {
+    for f in record_files(dir, &mut skipped) {
         let stem = f[..f.len() - 5].to_string();
         let text = match fs::read_to_string(jspath::join(&[dir, &f])) {
             Ok(t) => t,
