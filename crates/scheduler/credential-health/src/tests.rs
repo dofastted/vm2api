@@ -832,6 +832,10 @@ fn gemini_scoped_limit_and_verification_retain_upstream_facts() {
         verdict(&state, 4).findings[0].action_url.as_deref(),
         Some("https://accounts.google.com/check")
     );
+    assert_eq!(
+        verdict(&state, 457).gemini.unwrap().next_probe_at_ms,
+        Some(3_600_004)
+    );
     let state = test(state, 5, json!({"http_status":200}));
     assert!(matches!(
         verdict(&state, 5).schedulability,

@@ -1041,13 +1041,17 @@ pub fn verdict(state: &HealthState, now_ms: u64) -> Verdict {
         } else {
             ("available", None)
         };
-        let next_probe_at_ms = findings
-            .iter()
-            .filter_map(|f| match f.recovery {
-                Recovery::Probe { next_probe_at_ms } => Some(next_probe_at_ms),
-                _ => None,
-            })
-            .min();
+        let probe_at = |f: &Finding| match f.recovery {
+            Recovery::Probe { next_probe_at_ms } => Some(next_probe_at_ms),
+            _ => None,
+        };
+        // A group cannot be retested until both the account and the path permit it.
+        let next_probe_at_ms = account
+            .into_iter()
+            .chain(path)
+            .filter_map(probe_at)
+            .max()
+            .or_else(|| findings.iter().filter_map(probe_at).min());
         GeminiHealth {
             last_test: state.last_test.clone(),
             status,

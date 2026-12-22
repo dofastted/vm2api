@@ -1,6 +1,7 @@
 //! Redis admission leases follow the lifetime of the response, including quiet streams.
 //! These keys never authorize an outbound execution or reserve PG quota.
 use super::GatewayCache;
+use super::concurrency_rpm::release_redis_slot;
 use redis::aio::ConnectionManager;
 use std::{sync::Arc, time::Duration};
 use tokio::runtime::Handle;
@@ -121,7 +122,7 @@ impl<const N: usize> Drop for SlotLease<N> {
         if let Some(task) = self.heartbeat.take() {
             task.abort();
         }
-        let Some(mut conn) = self.conn.take() else {
+        let Some(conn) = self.conn.take() else {
             return;
         };
         let mut cmd = redis::cmd("EVAL");
@@ -134,12 +135,10 @@ impl<const N: usize> Drop for SlotLease<N> {
         let cache = self.cache.clone();
         // Capture the original runtime since response disposal may occur off-thread.
         self.runtime.spawn(async move {
-            for ms in [0,100,500] {
-                if ms>0 {tokio::time::sleep(Duration::from_millis(ms)).await;}
-                let result: Option<i32> = cache.state_redis_op(cmd.query_async(&mut conn)).await;
-                if result == Some(1) {return;}
-            }
-            tracing::warn!(target:"gateway_dispatch::lease", scopes=N, "release unconfirmed, awaiting slot TTL");
+            release_redis_slot(&cache, || async {
+                cmd.query_async(&mut conn.clone()).await
+            })
+            .await;
         });
     }
 }

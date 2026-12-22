@@ -830,16 +830,15 @@ impl GeminiPanel {
             == "available"
     }
 
-    pub(crate) async fn retest(
+    pub(crate) fn test_model(
         &self,
-        id: &str,
+        env: &Value,
         requested: Option<&str>,
         group: Option<&str>,
-    ) -> Result<crate::testchat::Run, PanelError> {
-        let env = self.deps.host.call("get", id_payload(id)).await?;
-        let models = self.deps.catalog.project_models(&env);
+    ) -> Option<String> {
+        let models = self.deps.catalog.project_models(env);
         let visible = models.call_visible.as_ref().unwrap_or(&models.visible);
-        let model = visible
+        visible
             .iter()
             .filter(|model| {
                 !model.starts_with("tab_")
@@ -866,9 +865,21 @@ impl GeminiPanel {
                     !model.contains("flash"),
                 )
             })
+            .cloned()
+    }
+
+    pub(crate) async fn retest(
+        &self,
+        id: &str,
+        requested: Option<&str>,
+        group: Option<&str>,
+    ) -> Result<crate::testchat::Run, PanelError> {
+        let env = self.deps.host.call("get", id_payload(id)).await?;
+        let model = self
+            .test_model(&env, requested, group)
             .ok_or_else(|| PanelError::host("gemini_model_unavailable", 409))?;
         let run_id = self
-            .start_model_test(id, model, "Reply OK", &Value::Null)
+            .start_model_test(id, &model, "Reply OK", &Value::Null)
             .await?;
         let run = self.test_runs.wait(id, &run_id).await?;
         self.invalidate_inventory_cache(Some(id));

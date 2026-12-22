@@ -2015,6 +2015,70 @@ async fn rpm_test_store(url: &str, prefix: String) -> (Arc<GatewayAuthStore>, Ar
 }
 
 #[tokio::test]
+async fn redis_slot_release_retries_after_disconnect_and_preserves_other_tokens() {
+    let Ok(url) = std::env::var("VM2API_TEST_REDIS_STATE_URL") else {
+        return;
+    };
+    let prefix = format!("release_retry_{}:", uuid::Uuid::new_v4().simple());
+    let (auth, cache) = rpm_test_store(&url, prefix).await;
+    let key = ApiKeyAuthRecord {
+        id: "a".into(),
+        owner_id: Some("u".into()),
+        rpm: 10,
+        max_concurrency: Some(2),
+        owner_max_concurrency: Some(1),
+        ..Default::default()
+    };
+    let (_, pair) = auth
+        .admit_ingress(&key, current_time_ms(), "pair")
+        .await
+        .unwrap();
+    let single = auth
+        .acquire_key_and_user_concurrency("a", 2, None, 0)
+        .await
+        .unwrap();
+    let survivor = single.slot_token.to_string();
+    let mut conn = cache.state_redis_connection().unwrap();
+    let mut observer = redis::Client::open(url)
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    let mut slots = redis::pipe();
+    slots
+        .cmd("ZRANGE")
+        .arg(cache.redis_key("conc:slot:key:a"))
+        .arg(0)
+        .arg(-1)
+        .cmd("ZCARD")
+        .arg(cache.redis_key("conc:slot:user:u"));
+
+    for (permit, remaining) in [(pair.unwrap(), vec![survivor]), (single, vec![])] {
+        // QUIT closes only this manager's socket. The first release discovers the
+        // disconnect and triggers reconnection. Observe from a separate socket.
+        let errors = cache.state_l2_error_count();
+        redis::cmd("QUIT")
+            .query_async::<()>(&mut conn)
+            .await
+            .unwrap();
+        drop(permit);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let (tokens, users): (Vec<String>, usize) =
+                    slots.query_async(&mut observer).await.unwrap();
+                if tokens == remaining && users == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("release after reconnect");
+        assert!(cache.state_l2_error_count() > errors);
+    }
+}
+
+#[tokio::test]
 #[ignore = "requires the isolated CLI Replay state Redis"]
 async fn ingress_timeout_charges_local_rpm_and_releases_both_slots() {
     let url = std::env::var("VM2API_TEST_REDIS_STATE_URL").unwrap();
