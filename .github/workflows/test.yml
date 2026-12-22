@@ -31,6 +31,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       backend: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.backend == 'true' }}
+      local_video: ${{ inputs.full || steps.filter.outputs.local_video == 'true' }}
       rust_scheduler: ${{ inputs.full || steps.filter.outputs.rust_scheduler == 'true' }}
       go_worker: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.go_worker == 'true' }}
       go_legacy: ${{ steps.filter.outputs.go_legacy == 'true' }}
@@ -51,6 +52,9 @@ jobs:
         with:
           list-files: json
           filters: |
+            local_video:
+              - 'scripts/codex-video-mcp.py'
+              - 'test/test_codex_video_mcp.py'
             backend:
               - 'legacy/node/src/**'
               - 'config/**'
@@ -157,7 +161,7 @@ jobs:
 
   backend:
     needs: changes
-    if: ${{ !cancelled() && (needs.changes.outputs.backend == 'true' || needs.changes.outputs.packaging == 'true' || needs.changes.outputs.oauth == 'true' || inputs.full) }}
+    if: ${{ !cancelled() && (needs.changes.outputs.backend == 'true' || needs.changes.outputs.local_video == 'true' || needs.changes.outputs.packaging == 'true' || needs.changes.outputs.oauth == 'true' || inputs.full) }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     services:
@@ -224,6 +228,9 @@ jobs:
         run: |
           python3 -m unittest discover -s test/deploy -p test_native_cli.py -v
           python3 -m unittest discover -s test/deploy -p test_install_pg.py -v
+      - name: Codex local video MCP
+        if: needs.changes.outputs.local_video == 'true'
+        run: pipx run uv run --no-project --python 3.13 --with-requirements scripts/codex-video-mcp.py python -m unittest discover -s test -p test_codex_video_mcp.py -v
       - name: backend syntax
         if: needs.changes.outputs.backend == 'true'
         run: find legacy/node/src scripts legacy/scripts -name '*.mjs' -print0 | xargs -0 -P4 -n1 node --check
