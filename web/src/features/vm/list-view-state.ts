@@ -8,6 +8,8 @@ import type { VmKindFilter, VmSortKey } from './vm-table'
 /**
  * 离开虚拟机列表页时的视图状态。`/vm` 页面只在「回来」时接着用：浏览器后退/前进回到了
  * 离开时的那个历史条目，或者从槽位详情页点「列表」——前提是那个详情页是从列表点进去的。
+ * 后退/前进有两条判据，对上一条就算：离开的那一条的键，或者离开以后浏览器确实后退/前进过
+ * 并且落在列表上（地址栏改 hash 进来的列表没有条目键，只能靠后者）。
  * 这时筛选、搜索、页码、排序和滚动位置都还是离开时的样子。从导航栏、其它页面的链接
  * 重新进来，或者刷新本页，看到的是初始视图：上次的筛选不该让新进的页面找不到刚建的槽。
  * 三个平台弹窗各存一份，和主列表互不影响；弹窗不是路由页面，关了再开照旧接着上次的视图。
@@ -45,7 +47,13 @@ export type ListViewState = ListViewFilters & {
 export type ListHistory = {
   location: { pathname: string; state?: { __TSR_key?: string } | null }
   subscribe: (
-    listener: (event: { location: ListHistory['location'] }) => void
+    listener: (event: {
+      location: ListHistory['location']
+      /** 这次导航是路由器推入/替换的，还是浏览器后退/前进；旧一点的历史实现不带。 */
+      action?:
+        | { type: 'PUSH' | 'REPLACE' | 'FORWARD' | 'BACK' }
+        | { type: 'GO'; index: number }
+    }) => void
   ) => () => void
 }
 
@@ -128,6 +136,47 @@ export function parseListViewState(raw: string | null): ListViewState | null {
 let returnViaLink = false
 // 当前这串详情页（含在里面切换过的节点）是从槽位列表点进来的；每回到详情页重新判断。
 let detailFromList = false
+// 离开列表以后浏览器后退/前进过、并且落在列表上：这次进列表是回到离开的那一条。
+// 为什么不能只认条目键：地址栏改 hash 进来的列表，那一条没有路由器的键——库里每次读都
+// 现编一个，存下的和回来时读到的对不上。
+let returnViaPop = false
+let stopWatching: (() => void) | undefined
+
+/** 存下的视图被用掉了（恢复过一次，或者列表重新挂载）：不再盯着，标记作废。 */
+function stopWatchingForReturn(): void {
+  returnViaPop = false
+  stopWatching?.()
+  stopWatching = undefined
+}
+
+/**
+ * 离开列表后盯着历史，直到存下的视图被用掉或列表重新挂载（见 consumeListViewState）。
+ *
+ * 其间路由器推入一个新页面就不是回来；浏览器后退/前进落在列表上才算。地址栏里改 hash
+ * 也是浏览器发起的导航，库里同样报成后退，区别只在它会新开一条历史（长度加一）——
+ * 这种不算回来。
+ */
+function watchForReturn(listPathname: string, history: ListHistory): void {
+  stopWatchingForReturn()
+  let length = window.history.length
+  stopWatching = history.subscribe(({ location, action }) => {
+    const type = action?.type
+    if (type === 'PUSH' || type === 'REPLACE') {
+      // 路由器的推入/替换到下一个微任务才真正写进历史，长度也要那时再记
+      queueMicrotask(() => {
+        length = window.history.length
+      })
+      // 推入是重新进入；替换后还停在列表上的（比如路由器整理地址）不改变原来的判断
+      if (type === 'PUSH' || location.pathname !== listPathname) {
+        returnViaPop = false
+      }
+      return
+    }
+    // 后退/前进不会让历史变长
+    const opened = window.history.length > length
+    returnViaPop = !opened && location.pathname === listPathname
+  })
+}
 
 /**
  * 判断这串详情页是不是从槽位列表点进来的；是的话，在它里面点「列表」算回来。
@@ -192,8 +241,10 @@ export function readListViewState(platform?: VmPlatform): ListViewState | null {
     if (!state) return null
     // 平台弹窗关了再开照旧接着上次的视图；详情页的「列表」由 markListViewReturnOnNavigate 认过
     if (platform || returnViaLink) return state
-    // 浏览器后退/前进：回到了离开时的那一条才算回来。存下的没有条目键（旧版本存的）对不上。
-    return state.entryKey !== '' && state.entryKey === currentEntryKey()
+    // 浏览器后退/前进：离开以后确实后退/前进过（见 watchForReturn），或者回到了离开时的
+    // 那一条才算回来。存下的没有条目键（旧版本存的）对不上。
+    return returnViaPop ||
+      (state.entryKey !== '' && state.entryKey === currentEntryKey())
       ? state
       : null
   } catch {
@@ -202,9 +253,10 @@ export function readListViewState(platform?: VmPlatform): ListViewState | null {
   }
 }
 
-/** 恢复只算一次：清掉存下的视图和回来标记。之后刷新本页、从导航栏再进都是初始视图。 */
+/** 恢复只算一次：清掉存下的视图和回来标记，不再盯着历史。之后刷新本页、从导航栏再进都是初始视图。 */
 export function consumeListViewState(platform?: VmPlatform): void {
   returnViaLink = false
+  stopWatchingForReturn()
   try {
     window.sessionStorage.removeItem(viewKey(platform))
   } catch {
@@ -231,6 +283,9 @@ function writeListViewState(view: ListViewState, platform?: VmPlatform) {
  * 所在的历史条目同样要在还挂着的时候记，原因相同：路由器先推入新条目、后卸载本页，
  * 卸载那一刻 `history.state` 里已经是去的那一条的键了。本页挂着期间条目也会换
  * （开关平台弹窗：打开推入一条，关闭替换一条），所以要传路由器的历史，换了就跟着记。
+ *
+ * 传了路由器的历史，卸载后还会盯着它，认出浏览器后退/前进回到列表（见 watchForReturn）；
+ * 盯梢跟着存下的视图一起，由页面挂载后调 `consumeListViewState` 收掉。
  */
 export function trackListViewScroll(
   view: () => ListViewFilters,
@@ -264,5 +319,7 @@ export function trackListViewScroll(
     // 去的那一条也记下：详情页开在这一条上，就是从列表点进去的
     const detailKey = platform ? '' : where()
     writeListViewState({ ...view(), scrollY, entryKey, detailKey }, platform)
+    // 离开以后盯着历史：浏览器后退/前进回来时，那一条可能没有键可对（见 readListViewState）
+    if (!platform && history && pathname) watchForReturn(pathname, history)
   }
 }

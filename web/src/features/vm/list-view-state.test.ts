@@ -127,7 +127,10 @@ function mountWindow(session: Session | null = null, entry = 'entry-list') {
   const win = {
     innerHeight: 900,
     sessionStorage: session,
-    history: { state: { __TSR_key: entry } as object | undefined },
+    history: {
+      state: { __TSR_key: entry } as object | undefined,
+      length: 4,
+    },
     scrollY: 0,
     scrollTo: (y: number) => {
       win.scrollY = y
@@ -143,16 +146,17 @@ function mountWindow(session: Session | null = null, entry = 'entry-list') {
     },
     listenerCount: () =>
       [...listeners.values()].reduce((count, set) => count + set.size, 0),
-    /** 浏览器后退/前进到了另一条：没人会通知路由器的订阅者，只有 history.state 变了。 */
+    /** 浏览器后退/前进到了另一条：没人会通知路由器的订阅者，只有 history.state 变了。键为空=那一条没有状态。 */
     atEntry: (key: string) => {
-      win.history.state = { __TSR_key: key }
+      win.history.state = key ? { __TSR_key: key } : undefined
     },
   }
   vi.stubGlobal('window', win)
   return win
 }
 
-type Where = { pathname: string; key: string }
+/** `keyless`：地址栏改 hash 进来的条目，浏览器里没有状态，路由器库里每次读都现编一个键。 */
+type Where = { pathname: string; key: string; keyless?: boolean }
 type HistoryEvent = Parameters<Parameters<ListHistory['subscribe']>[0]>[0]
 
 /**
@@ -164,21 +168,36 @@ function mountHistory(
   start: Where = { pathname: '/vm', key: 'entry-list' }
 ) {
   const listeners = new Set<(event: HistoryEvent) => void>()
+  let madeUp = 0
+  const arrive = (to: Where, action?: HistoryEvent['action']) => {
+    const key = to.keyless ? `made-up-${++madeUp}` : to.key
+    history.location = { pathname: to.pathname, state: { __TSR_key: key } }
+    win.atEntry(to.keyless ? '' : to.key)
+    for (const listener of listeners)
+      listener({ location: history.location, action })
+  }
   const history: ListHistory & {
+    /** 路由器推入一条。 */
     go: (to: Where) => void
+    /** 路由器替换当前这一条。 */
+    replace: (to: Where) => void
+    /** 浏览器后退/前进（或 history.go）到了另一条。 */
+    pop: (to: Where, type?: 'BACK' | 'FORWARD' | 'GO') => void
     listenerCount: () => number
   } = {
-    location: { pathname: start.pathname, state: { __TSR_key: start.key } },
+    location: {
+      pathname: start.pathname,
+      state: { __TSR_key: start.keyless ? 'made-up-0' : start.key },
+    },
     subscribe: (listener) => {
       listeners.add(listener)
       return () => void listeners.delete(listener)
     },
     listenerCount: () => listeners.size,
-    go: (to) => {
-      history.location = { pathname: to.pathname, state: { __TSR_key: to.key } }
-      win.atEntry(to.key)
-      for (const listener of listeners) listener({ location: history.location })
-    },
+    go: (to) => arrive(to, { type: 'PUSH' }),
+    replace: (to) => arrive(to, { type: 'REPLACE' }),
+    pop: (to, type = 'BACK') =>
+      arrive(to, type === 'GO' ? { type: 'GO', index: -1 } : { type }),
   }
   return history
 }
@@ -244,6 +263,28 @@ describe('readListViewState / trackListViewScroll', () => {
     expect(history.listenerCount()).toBe(1)
     leave()
     expect(win.listenerCount()).toBe(0)
+    // 历史上留着一个：离开以后盯着浏览器后退/前进。视图用掉（或列表再挂载）才撤
+    expect(history.listenerCount()).toBe(1)
+    consumeListViewState()
+    expect(history.listenerCount()).toBe(0)
+
+    const again = trackListViewScroll(
+      () => FILTERS,
+      undefined,
+      undefined,
+      history
+    )
+    expect(history.listenerCount()).toBe(1)
+    again()
+    expect(history.listenerCount()).toBe(1)
+  })
+
+  it('does not watch for the platform dialog, which is not a route page', () => {
+    const win = mountWindow()
+    const history = mountHistory(win)
+    const stop = trackListViewScroll(() => FILTERS, 'gpt', undefined, history)
+    expect(history.listenerCount()).toBe(0)
+    stop()
     expect(history.listenerCount()).toBe(0)
   })
 
@@ -340,7 +381,7 @@ describe('the list view comes back only on a return', () => {
   /** 列表页挂在 `from` 那一条、带着 FILTERS，然后去了 `to` 那一条。 */
   function leaveList(from: Where = LIST, to: Where = DETAIL) {
     const session = sessionStorage()
-    const win = mountWindow(session, from.key)
+    const win = mountWindow(session, from.keyless ? '' : from.key)
     const history = mountHistory(win, from)
     signIn('alice')
     const leave = trackListViewScroll(
@@ -389,6 +430,84 @@ describe('the list view comes back only on a return', () => {
       win.atEntry(key)
       expect(readListViewState()).toBeNull()
     }
+  })
+
+  it('comes back on browser back when the router reports it, even for a list opened from the address bar', () => {
+    // 地址栏改 hash 进来的列表：那一条没有路由器的键，库里每次读都现编一个，键对不上
+    const { history } = leaveList({ ...LIST, keyless: true })
+    history.pop({ ...LIST, keyless: true })
+    expect(readListViewState()).toEqual({
+      ...SAVED,
+      entryKey: 'made-up-0',
+    })
+  })
+
+  it('does not come back when the router pushes the list as a new page, as the navbar does', () => {
+    const { history } = leaveList({ ...LIST, keyless: true })
+    history.pop({ ...LIST, keyless: true })
+    history.go({ ...LIST, key: 'entry-from-navbar' })
+    expect(readListViewState()).toBeNull()
+  })
+
+  it('counts only a back or forward that lands on the list', () => {
+    const { history } = leaveList({ ...LIST, keyless: true })
+    history.pop({ pathname: '/import', key: 'entry-import' })
+    expect(readListViewState()).toBeNull()
+    history.pop({ ...LIST, keyless: true }, 'FORWARD')
+    expect(readListViewState()).toEqual({
+      ...SAVED,
+      entryKey: 'made-up-0',
+    })
+  })
+
+  it('does not take an address-bar navigation for a back, though the history reports it as one', () => {
+    // 在地址栏里把 hash 改回列表也是浏览器发起的导航，库里一样报成后退；
+    // 区别只在它新开了一条历史（长度加一）
+    const { win, history } = leaveList({ ...LIST, keyless: true })
+    win.history.length = 5
+    history.pop({ ...LIST, keyless: true })
+    expect(readListViewState()).toBeNull()
+  })
+
+  it('lets a replace that stays on the list keep the return, and ends it when the replace goes elsewhere', () => {
+    const { history } = leaveList({ ...LIST, keyless: true })
+    history.pop({ ...LIST, keyless: true })
+    history.replace({ ...LIST, key: 'entry-tidied' })
+    expect(readListViewState()).toEqual({
+      ...SAVED,
+      entryKey: 'made-up-0',
+    })
+
+    history.pop({ pathname: '/vm/vm-15', key: 'entry-detail-2' })
+    history.replace({ pathname: '/import', key: 'entry-import' })
+    history.pop({ ...LIST, keyless: true })
+    history.replace({ pathname: '/import', key: 'entry-import' })
+    expect(readListViewState()).toBeNull()
+  })
+
+  it('keeps recognising a real back after the router pushed another page in between', async () => {
+    // 路由器推入时先通知订阅者、下一个微任务才写进历史：长度得等它写完再记，
+    // 不然紧跟其后的浏览器后退会被当成「历史变长了」
+    const { win, history } = leaveList({ ...LIST, keyless: true })
+    history.go({ pathname: '/import', key: 'entry-import' })
+    win.history.length = 5
+    await Promise.resolve()
+    history.pop({ ...LIST, keyless: true })
+    expect(readListViewState()).toEqual({
+      ...SAVED,
+      entryKey: 'made-up-0',
+    })
+  })
+
+  it('clears the mark of a back once the view is used up', () => {
+    const { win, history, session } = leaveList({ ...LIST, keyless: true })
+    history.pop({ ...LIST, keyless: true })
+    consumeListViewState()
+    // 标记和盯梢都没了：之后存一份新的进来，也只认条目键
+    expect(history.listenerCount()).toBe(0)
+    session.map.set(`${KEY}:alice`, JSON.stringify(SAVED))
+    win.atEntry('entry-list-again')
+    expect(readListViewState()).toBeNull()
   })
 
   it('comes back through the detail page’s list link, which pushes a new entry', () => {

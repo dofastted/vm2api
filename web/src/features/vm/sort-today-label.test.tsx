@@ -3008,6 +3008,50 @@ describe('VM destructive action confirmations', () => {
       }
     })
 
+    it('keeps watching for browser back once the page is left, for a list whose entry has no key', async () => {
+      // 地址栏改 hash 进来的列表，那一条没有路由器的键：浏览器后退回来只能靠「确实后退过」认。
+      // 夹具每建一次都会重置模块，所以只在同一份夹具里验：页面卸载后盯梢还在、认得出后退。
+      const listeners = new Set<
+        (event: {
+          location: FakeHistory['location']
+          action?: { type: 'BACK' }
+        }) => void
+      >()
+      const history: FakeHistory = {
+        location: { pathname: '/vm', state: { __TSR_key: 'made-up-0' } },
+        subscribe: (listener) => {
+          listeners.add(listener)
+          return () => void listeners.delete(listener)
+        },
+      }
+      detailHarness.history = history
+      const view = stubWindow(null, 'entry-list')
+      ;(view.win.history as { state: unknown }).state = undefined
+      const h = await mountList()
+      try {
+        expect(listeners.size).toBe(1)
+        h.unmount()
+        // 页面走了，历史上还留着一个：盯着浏览器后退/前进
+        expect(listeners.size).toBe(1)
+        expect(JSON.parse(view.store.get(KEY) ?? 'null')).toMatchObject({
+          entryKey: 'made-up-0',
+        })
+        const { readListViewState } = await import('./list-view-state')
+        // 那一条没有键：单靠键认不出来
+        expect(readListViewState()).toBeNull()
+        // 浏览器后退回到那条没有键的条目（库里又现编了一个键）
+        history.location = {
+          pathname: '/vm',
+          state: { __TSR_key: 'made-up-1' },
+        }
+        for (const listener of listeners)
+          listener({ location: history.location, action: { type: 'BACK' } })
+        expect(readListViewState()).toMatchObject({ entryKey: 'made-up-0' })
+      } finally {
+        h.unmount()
+      }
+    })
+
     /** 新开一份夹具渲染详情页，等于（重新）进到详情页。 */
     async function mountDetail() {
       const h = await setupStatefulQueryHarness()
