@@ -1047,25 +1047,74 @@ class ProbeRegressionTests(unittest.TestCase):
                     fn(None, "fixture", project_id=placeholder)
                     self.assertEqual(fetch.call_args.kwargs["project_id"], expected)
 
-    def test_fallback_400_stops_before_another_endpoint_or_onboarding(self):
+    def fallback_init(self, reason, prod_status=None):
         calls = []
-        reason = "GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT"
+        token = dict(unified_doc(), project_id="synthetic-stale")
 
         def google(proxy, url, *args, **kwargs):
             if url == account.GOOGLE_USERINFO:
-                return 200, {}
+                return 200, {"email": "synthetic@example.invalid"}
+            if url.endswith(":fetchAvailableModels"):
+                return 200, {"models": {"gemini-3-pro": {}}}
+            if url.endswith(":retrieveUserQuotaSummary"):
+                return 200, {"groups": []}
+            self.assertTrue(url.endswith(":loadCodeAssist"), url)
             calls.append(url)
-            if len(calls) == 1:
+            if url == account.CODE_ASSIST_DAILY + "loadCodeAssist":
                 return 503, {}
-            return 400, {"error": {"details": [{"reason": reason}]}}
+            if url == account.CODE_ASSIST_SANDBOX + "loadCodeAssist":
+                return 400, {"error": {"details": [{"reason": reason}]}}
+            self.assertIsNotNone(prod_status, "unexpected third endpoint after refusal")
+            if prod_status == 200:
+                return 200, {
+                    "currentTier": {"id": "free-tier"},
+                    "cloudaicompanionProject": "synthetic-confirmed",
+                }
+            return prod_status, {}
 
         with patch.object(account, "get_json", side_effect=google):
-            result = account.probe_oauth_token(None, unified_doc(), stage="init")
-        self.assertEqual(calls, [account.CODE_ASSIST_DAILY + "loadCodeAssist",
-                                 account.CODE_ASSIST_SANDBOX + "loadCodeAssist"])
-        self.assertEqual(result["state"], "error")
-        self.assertEqual(result["upstream_reason"], reason)
-        self.assertEqual(result["http_status"], 400)
+            result = account.probe_oauth_token(None, token, stage="init")
+        endpoints = [account.CODE_ASSIST_DAILY, account.CODE_ASSIST_SANDBOX]
+        if prod_status is not None:
+            endpoints.append(account.CODE_ASSIST)
+        self.assertEqual(calls, [base + "loadCodeAssist" for base in endpoints])
+        h = host.Host.__new__(host.Host)
+        h.directory, h.uid_base = Path("fixture"), 0
+        env = {"id": "slot", "profile": "profile", "slot": 0}
+        with (
+            patch.object(host, "read_account", return_value=result),
+            patch.object(h, "_write_onboarding_caches") as cache,
+        ):
+            init = h._onboarding_init(env, None, None)
+        if prod_status == 200:
+            self.assertTrue(init["ok"])
+            cache.assert_called_once_with(env, h.directory / "slot/profile", "synthetic-confirmed")
+        else:
+            self.assertFalse(init["ok"])
+            cache.assert_not_called()
+            self.assertEqual(result["state"], "error")
+            self.assertNotIn("project_id", result)
+        return result
+
+    def test_fallback_400_stops_before_another_endpoint_or_onboarding(self):
+        for reason, code in (
+            ("GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT", "gemini_client_unsupported"),
+            ("ACCOUNT_SUSPENDED", "gemini_account_suspended"),
+            ("TOS_VIOLATION", "gemini_account_ineligible"),
+            ("VALIDATION_REQUIRED", "gemini_account_verification_required"),
+            ("UNSUPPORTED_REGION", "gemini_location_unsupported"),
+            ("UNSUPPORTED_CLIENT", "gemini_client_unsupported"),
+        ):
+            with self.subTest(reason=reason):
+                result = self.fallback_init(reason)
+                self.assertEqual(result["upstream_reason"], reason)
+                self.assertEqual(result["error_code"], code)
+                self.assertEqual(result["http_status"], 400)
+
+    def test_generic_400_continues_and_init_requires_confirmed_project(self):
+        for status in (200, 503):
+            with self.subTest(prod=status):
+                self.fallback_init("INVALID_ARGUMENT", status)
 
     def test_cloud_refresh_keeps_untyped_unified_consumer_track(self):
         original = unified_doc()

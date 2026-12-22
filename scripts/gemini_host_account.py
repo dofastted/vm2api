@@ -528,7 +528,7 @@ def _sanitize_error_message(raw, limit=220):
     return cleaned[:limit]
 
 
-def classify_http_error(status, payload, *, default_code="gemini_inference_failed"):
+def classify_http_error(status, payload, *, default_code="gemini_inference_failed", eligibility_reason=None):
     err_obj = payload.get("error") if isinstance(payload, dict) and isinstance(payload.get("error"), dict) else {}
     raw_msg = (
         err_obj.get("message")
@@ -592,9 +592,13 @@ def classify_http_error(status, payload, *, default_code="gemini_inference_faile
             "error_message": msg or "Google OAuth 凭证已失效或被吊销 (401)",
             "http_status": 401,
         }
-    if _UNSUPPORTED_GOOGLE_TOS in (reason, err_obj.get("reason"), err_obj.get("reasonCode"), msg):
+    reason = eligibility_reason or reason
+    if reason == _UNSUPPORTED_GOOGLE_TOS or (
+        not eligibility_reason
+        and _UNSUPPORTED_GOOGLE_TOS in (err_obj.get("reason"), err_obj.get("reasonCode"), msg)
+    ):
         return {**_GOOGLE_TOS_ERROR, "http_status": status}
-    if status == 403:
+    if status == 403 or eligibility_reason:
         is_tos = reason == "TOS_VIOLATION" or (
             isinstance(msg, str) and bool(_TOS_DISABLED_TEXT_RE.search(msg))
         )
@@ -655,7 +659,7 @@ def classify_http_error(status, payload, *, default_code="gemini_inference_faile
         out = {
             "error_code": code,
             "error_message": msg or fallback_msg,
-            "http_status": 403,
+            "http_status": status,
             "eligibility": eligibility,
         }
         if upstream_reason:
@@ -2830,14 +2834,18 @@ def _onboard_user(proxy_url, base, headers, body, *, init=None):
 def _load_assist_refusal(status, data, client, email):
     if status not in (400, 403):
         return None
-    failure = classify_http_error(status, data)
-    if (
-        failure.get("upstream_reason") == _UNSUPPORTED_GOOGLE_TOS
-        or _UNSUPPORTED_GOOGLE_TOS in _eligibility_reasons(data)
-    ):
-        # Keep an explicit account reason Google listed first (e.g. ACCOUNT_SUSPENDED).
-        return _eligibility_failure("首查 loadCodeAssist", status, data, client, email, failure)
-    return None
+    # Google can send the same eligibility refusal as 400 or 403. Preserve the
+    # first explicit reason and the actual HTTP status when several are listed.
+    blocking = _BLOCKING_INELIGIBLE_REASONS | {"ACCOUNT_SUSPENDED", _UNSUPPORTED_GOOGLE_TOS}
+    reason = next((r for r in _eligibility_reasons(data) if r in blocking), None)
+    if not reason and isinstance(data.get("error"), dict):
+        message = data["error"].get("message")
+        if isinstance(message, str) and message in blocking:
+            reason = message
+    failure = classify_http_error(status, data, eligibility_reason=reason)
+    if not reason and failure.get("upstream_reason") != _UNSUPPORTED_GOOGLE_TOS:
+        return None
+    return _eligibility_failure("首查 loadCodeAssist", status, data, client, email, failure)
 
 
 def probe_oauth_token(
@@ -2947,6 +2955,9 @@ def probe_oauth_token(
             )
             if init:
                 init.record("loadCodeAssist", fb_status, fb_data)
+            refusal = _load_assist_refusal(fb_status, fb_data, client, user_email)
+            if refusal:
+                return refusal
             if (
                 fb_status == 200
                 and isinstance(fb_data, dict)
@@ -2986,12 +2997,20 @@ def probe_oauth_token(
                 break
             if _is_proxy_edge_response(fb_status, fb_data):
                 continue
-            if fb_status in (400, 401, 403, 429):
+            refusal = _load_assist_refusal(fb_status, fb_data, client, user_email)
+            if refusal:
+                return refusal
+            if fb_status in (401, 403, 429):
                 assist_status, assist_data = fb_status, fb_data
                 break
-        refusal = _load_assist_refusal(assist_status, assist_data, client, user_email)
-        if refusal:
-            return refusal
+    # A cached project cannot establish eligibility when every load failed.
+    if stage == "init" and assist_status != 200 and 401 not in (user_status, assist_status):
+        return checked(
+            "error",
+            **classify_http_error(assist_status, assist_data),
+            **({"email": user_email} if user_email else {}),
+            **({"error_kind": "rate_limited"} if assist_status == 429 else {}),
+        )
     if imported:
         email = user_data.get("email")
         if user_status in (401, 403) or assist_status in (401, 403):
