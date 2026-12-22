@@ -1687,13 +1687,15 @@ pub fn classify_node_with_state(
                 }
                 cls.restricted_band = cls.restricted_band.max(2);
                 cls.dispatchable_now = false;
+                let hit5 = block5 && metrics.quota_util_5h_pct >= lim5;
+                let hit7 = block7 && metrics.quota_util_7d_pct >= lim7;
                 if let Some(st) = st_opt {
-                    if block5 && metrics.quota_util_5h_pct >= lim5 {
+                    if hit5 {
                         if let Some(r5) = st.effective_quota_5h_reset_at_ms() {
                             cls.note_until(r5, now_ms);
                         }
                     }
-                    if block7 && metrics.quota_util_7d_pct >= lim7 {
+                    if hit7 {
                         if let Some(r7) = st.effective_quota_7d_reset_at_ms() {
                             cls.note_until(r7, now_ms);
                         }
@@ -1701,15 +1703,20 @@ pub fn classify_node_with_state(
                 }
                 if cls.exclude_reason.is_none() {
                     cls.exclude_reason = Some(ExcludeReason::QuotaExhausted);
-                    cls.exclude_detail = Some(format!(
-                        "quota_5h={:.1}%>={:.1}%(block={}),quota_7d={:.1}%>={:.1}%(block={})",
-                        metrics.quota_util_5h_pct,
-                        lim5,
-                        block5,
-                        metrics.quota_util_7d_pct,
-                        lim7,
-                        block7
-                    ));
+                    let mut reasons = Vec::new();
+                    if hit5 {
+                        reasons.push(format!(
+                            "quota_5h={:.1}%>={lim5:.1}%(block=true)",
+                            metrics.quota_util_5h_pct
+                        ));
+                    }
+                    if hit7 {
+                        reasons.push(format!(
+                            "quota_7d={:.1}%>={lim7:.1}%(block=true)",
+                            metrics.quota_util_7d_pct
+                        ));
+                    }
+                    cls.exclude_detail = Some(reasons.join(","));
                 }
             } else if node.node_type == NodeType::CodexVm
                 && codex_new_sessions_blocked(node, st_opt, &metrics, &snap.raw.codex_quota, now_ms)
