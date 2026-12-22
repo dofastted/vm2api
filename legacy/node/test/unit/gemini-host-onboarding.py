@@ -19,7 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[4]
 spec = spec_from_file_location("gemini_host_onboarding", ROOT / "scripts/gemini-host.py")
@@ -1022,6 +1022,43 @@ def test_admission_during_environment_save():
         assert host.request("infer-admit", body)["allowed"]
 
 
+def test_cleanup_resumes_oldest_first_and_rechecks_sessions():
+    with tempfile.TemporaryDirectory() as tmp, patch.object(host_mod, "check_root_owned"):
+        host = make_host(Path(tmp), {})
+        clock = 100.0
+        probes = []
+
+        def worker(name, last_probe):
+            session = Mock(_last_health_at=last_probe)
+            session.is_severely_unhealthy.return_value = False
+
+            def probe(timeout):
+                nonlocal clock
+                probes.append(name)
+                clock += 0.3
+                session._last_health_at = clock
+                return {"ready": True}
+
+            session.health.side_effect = probe
+            return session
+
+        host.native_sessions.update(
+            newest=worker("newest", 4),
+            replaced=worker("old", 2),
+            busy=worker("busy", 3),
+            oldest=worker("oldest", 1),
+        )
+        with host.lock, patch.object(host_mod.time, "monotonic", side_effect=lambda: clock):
+            steps = host._cleanup_locked(deadline=clock + 0.25)
+            assert probes == ["oldest"]
+            host.native_sessions["replaced"] = worker("replacement", 0)
+            host.active_infers["busy"] = {"request": {}}
+            clock += 60  # The first worker is due again. Finish this round first.
+            steps = host._cleanup_locked(steps, clock + 0.25)
+            assert probes == ["oldest", "newest"]
+            assert host._cleanup_locked(steps, clock + 0.25) is None
+
+
 def test_admission_during_slow_cleanup():
     with tempfile.TemporaryDirectory() as tmp, patch.object(host_mod, "check_root_owned"):
         host = make_host(Path(tmp), {ENV_ID: env_record(ENV_ID, 0)})
@@ -1333,6 +1370,7 @@ if __name__ == "__main__":
     test_periodic_refresh_keeps_inventory_live_and_discards_stale_results()
     test_periodic_model_pull_rechecks_binding_before_token_and_catalog_writes()
     test_admission_during_environment_save()
+    test_cleanup_resumes_oldest_first_and_rechecks_sessions()
     test_admission_during_slow_cleanup()
     test_live_gate_contract_and_attempt_exclusion()
     test_secret_vectors_at_rest_and_on_wire()

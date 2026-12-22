@@ -11760,28 +11760,47 @@ class Host:
         with self.lock:
             self._cleanup_locked()
 
-    def _cleanup_locked(self):
-        now_mono = time.monotonic()
-        for shard_id, shard in list(self.daemon_shards.items()):
-            if any(self.active_infers.get(acc_id) for acc_id in shard.members):
+    def _cleanup_locked(self, steps=None, deadline=None):
+        if steps is None:
+            steps = self._cleanup_steps_locked()
+        for _ in steps:
+            if deadline is not None and time.monotonic() >= deadline:
+                return steps
+
+    def _cleanup_steps_locked(self):
+        def timed(stage, fn, *args, **kwargs):
+            started = time.monotonic()
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                log_slow_cleanup(stage, started)
+
+        # Finish a finite round even if early workers become due again. Yield only
+        # between workers, then recheck identity and activity under the same lock.
+        groups = (self.daemon_shards, self.native_sessions)
+        workers = [(group, key, worker) for group in groups for key, worker in group.items()]
+        workers.sort(key=lambda item: getattr(item[2], "_last_health_at", 0.0))
+        for group, identifier, session in workers:
+            yield
+            if group.get(identifier) is not session:
                 continue
-            if not shard.is_alive():
-                self._stop_shard(shard_id)
-                self._record_shard_fault(shard_id)
+            now_mono = time.monotonic()
+            last_probe = getattr(session, "_last_health_at", 0.0)
+            if group is self.daemon_shards:
+                if any(self.active_infers.get(key) for key in session.members):
+                    continue
+                if session.is_alive():
+                    if now_mono - last_probe < NATIVE_HEALTH_POLL_INTERVAL:
+                        continue
+                    status = timed("shard_health", session.health, timeout=0.5)
+                    if (isinstance(status, dict) and status.get("ready") is True
+                            and status.get("needs_recovery") is not True):
+                        self._clear_shard_fault(identifier)
+                    if not session.is_severely_unhealthy():
+                        continue
+                timed("shard_close", self._stop_shard, identifier)
+                self._record_shard_fault(identifier)
                 continue
-            last_probe = getattr(shard, "_last_health_at", 0.0)
-            if now_mono - last_probe >= NATIVE_HEALTH_POLL_INTERVAL:
-                status = shard.health(timeout=0.5)
-                if (
-                    isinstance(status, dict)
-                    and status.get("ready") is True
-                    and status.get("needs_recovery") is not True
-                ):
-                    self._clear_shard_fault(shard_id)
-                if shard.is_severely_unhealthy():
-                    self._stop_shard(shard_id)
-                    self._record_shard_fault(shard_id)
-        for identifier, session in list(self.native_sessions.items()):
             if self.active_infers.get(identifier):
                 continue
             run_entry = self.runs.get(identifier)
@@ -11789,14 +11808,13 @@ class Host:
                 continue
             if not session.is_alive():
                 ever_ready = bool(getattr(session, "_ever_ready", False))
-                self.stop_native_session(identifier)
+                timed("session_close", self.stop_native_session, identifier)
                 if not ever_ready:
                     self._record_warm_failure_locked(identifier)
                 self._schedule_warm_locked(identifier)
                 continue
-            last_probe = getattr(session, "_last_health_at", 0.0)
             if now_mono - last_probe >= NATIVE_HEALTH_POLL_INTERVAL:
-                status = session.health(timeout=0.5)
+                status = timed("session_health", session.health, timeout=0.5)
                 if (
                     isinstance(status, dict)
                     and status.get("ready") is True
@@ -11806,30 +11824,42 @@ class Host:
                 if session.is_severely_unhealthy():
                     diag_code = session_diagnostic(session)
                     ever_ready = bool(getattr(session, "_ever_ready", False))
-                    self.stop_native_session(identifier)
+                    timed("session_close", self.stop_native_session, identifier)
                     if not ever_ready or diag_code is not None:
                         self._record_warm_failure_locked(identifier)
                     if diag_code is None:
                         self._schedule_warm_locked(identifier)
         for identifier, entry in list(self.runs.items()):
+            yield
+            if self.runs.get(identifier) is not entry:
+                continue
             if entry["process"] is None and time.monotonic() >= entry["deadline"]:
                 self.stop_run(identifier)
             else:
-                self.update_run(entry)
+                timed("run_update", self.update_run, entry)
+        yield
         if self.terminals or self.runs or self.native_sessions:
             try:
                 self.ensure_payload(legacy_install=False)
             except Failure:
                 for identifier in list(self.active_infers):
                     self.cancel_infer(identifier)
-                for identifier in list(self.runs):
-                    self.stop_run(identifier)
-                for identifier in list(self.native_sessions):
-                    self.stop_native_session(identifier)
-                for identifier in list(self.terminals):
-                    self.stop_terminal(identifier)
+                targets = (
+                    (self.runs, self.stop_run),
+                    (self.native_sessions, self.stop_native_session),
+                    (self.terminals, self.stop_terminal),
+                )
+                pending = [(group, key, obj, stop) for group, stop in targets for key, obj in group.items()]
+                for group, key, obj, stop in pending:
+                    yield
+                    if group.get(key) is obj:
+                        timed("payload_close", stop, key)
                 return
         for identifier, terminal in list(self.terminals.items()):
+            yield
+            if self.terminals.get(identifier) is not terminal:
+                continue
+            now_mono = time.monotonic()
             if (
                 terminal.login
                 and not terminal.alive()
@@ -11848,14 +11878,15 @@ class Host:
                 or not terminal.alive()
                 or not terminal.live_profile()
             ):
-                self.stop_terminal(identifier)
+                timed("terminal_close", self.stop_terminal, identifier)
             else:
                 try:
                     terminal.flush_input()
                 except OSError:
-                    self.stop_terminal(identifier)
+                    timed("terminal_close", self.stop_terminal, identifier)
         for identifier in list(self.environments):
-            if identifier not in self.native_sessions:
+            yield
+            if identifier in self.environments and identifier not in self.native_sessions:
                 self._schedule_warm_locked(identifier)
 
     def _post_auth_provision(self, env, proxy_url, *, egress_options=None):
@@ -15835,6 +15866,12 @@ def remove_stale_socket(path):
     raise RuntimeError("Gemini socket already has a listener")
 
 
+def log_slow_cleanup(stage, started):
+    elapsed = time.monotonic() - started
+    if elapsed >= 0.25:
+        print(f"Gemini host cleanup stage={stage} elapsed_ms={int(elapsed * 1000)}", file=sys.stderr)
+
+
 def main():
     parser = argparse.ArgumentParser()
     for name in ("state", "payload", "public-key", "egress", "socket"):
@@ -15934,13 +15971,22 @@ def main():
                 )
                 with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notify:
                     notify.sendto(b"READY=1", address)
+            cleanup_steps = None
             last_cleanup = time.monotonic()
             while not stop:
                 server.handle_request()
                 now_mono = time.monotonic()
                 if now_mono - last_cleanup >= 0.25:
-                    last_cleanup = now_mono
-                    host.cleanup()
+                    acquired = host.lock.acquire(timeout=0.25)
+                    try:
+                        log_slow_cleanup("lock_wait", now_mono)
+                        if acquired:
+                            cleanup_steps = host._cleanup_locked(cleanup_steps, now_mono + 0.25)
+                    finally:
+                        if acquired:
+                            host.lock.release()
+                        log_slow_cleanup("slice", now_mono)
+                        last_cleanup = time.monotonic()
     finally:
         try:
             host.close()
