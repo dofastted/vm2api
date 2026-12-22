@@ -7,6 +7,8 @@
 //! Directly reuses `gateway_upstream::codex_uds::{codex_uds_json_request, is_codex_per_slot_mode, read_codex_token_file}`
 //! for every UDS HTTP/1.1 call against `kin-codex-kernel` (ABI 2 shared host daemon and ABI 1 per-slot).
 
+use crate::foreign_load::ReaderTimings;
+use crate::handover::{GatewayRole, HandoverCoordinator};
 use gateway_upstream::codex_uds::{
     CodexUdsJsonResponse, codex_uds_json_request, read_codex_token_file,
 };
@@ -539,6 +541,8 @@ pub struct CodexKernelSupervisor {
     // Independent removals may still run concurrently.
     limit_refresh: tokio::sync::RwLock<()>,
     per_slot: Mutex<HashMap<String, ManagedChild>>,
+    /// Slots inside the recovery's start; `true` once that start met a socket it must not replace.
+    recovering: Mutex<HashMap<String, bool>>,
     digest_cache: Mutex<HashMap<FileFingerprint, String>>,
     abi2_cap_cache: Mutex<HashMap<FileFingerprint, bool>>,
     account_generations: Mutex<HashMap<String, u64>>,
@@ -573,6 +577,7 @@ impl CodexKernelSupervisor {
             shared_lock: tokio::sync::Mutex::new(()),
             limit_refresh: tokio::sync::RwLock::new(()),
             per_slot: Mutex::new(HashMap::new()),
+            recovering: Mutex::new(HashMap::new()),
             digest_cache: Mutex::new(HashMap::new()),
             abi2_cap_cache: Mutex::new(HashMap::new()),
             account_generations: Mutex::new(HashMap::new()),
@@ -2430,7 +2435,16 @@ impl CodexKernelSupervisor {
         let token = ensure_random_token_file(&paths.token_path)
             .map_err(|e| format!("create per-slot token failed: {e}"))?;
 
-        if paths.sock_path.exists() {
+        if self.recovering.lock().contains_key(&vm_id) {
+            // Another process may have bound the socket since the recovery looked. Only a socket
+            // that refuses connections is removed; one left afterwards belongs to somebody else.
+            if self.has_residual_per_slot_kernel(&vm_id).await
+                || socket_stat_key(&paths.sock_path).is_some()
+            {
+                self.recovering.lock().insert(vm_id.clone(), true);
+                return Err(format!("another process bound the codex socket of {vm_id}"));
+            }
+        } else if paths.sock_path.exists() {
             let health = self
                 .health_socket(&paths.sock_path, Some(&token), HEALTH_TIMEOUT_MS)
                 .await;
@@ -3381,8 +3395,6 @@ async fn recover_per_slot_codex_kernel(
     if supervisor.shutting_down.load(Ordering::Acquire) {
         return SlotRecovery::Deferred("this process is shutting down".to_owned());
     }
-    // The start below replaces a socket that fails its health check, so it must never see one
-    // that somebody still listens on.
     if supervisor.has_residual_per_slot_kernel(vm_id).await {
         let health = supervisor.per_slot_health(vm_id).await;
         return SlotRecovery::Deferred(if is_healthy_per_slot_response(&health, vm_id) {
@@ -3401,7 +3413,11 @@ async fn recover_per_slot_codex_kernel(
         bind_subscription: false,
         actor: "system".into(),
     };
-    match lifecycle.run(vm_id, start).await {
+    supervisor.recovering.lock().insert(vm_id.to_owned(), false);
+    let started = lifecycle.run(vm_id, start).await;
+    let socket_taken = supervisor.recovering.lock().remove(vm_id) == Some(true);
+    match started {
+        Err(e) if socket_taken => SlotRecovery::Deferred(e.message),
         Ok(_) if supervisor.slot_owner(vm_id) == Some(CodexKernelMode::PerSlot) => {
             SlotRecovery::Started
         }
@@ -3454,29 +3470,32 @@ pub async fn recover_per_slot_codex_kernels(
     out
 }
 
-/// Startup half of the per-slot recovery, in the background. With `peer_may_be_draining` nothing is
-/// started: the exclusive pass recovers the slots after the peer has exited.
-pub fn spawn_startup_per_slot_recovery(
+/// Startup half of the per-slot recovery. Next to a peer that may still be draining it waits until
+/// the peer is gone: a leader that boots directly may never get a peer-gone or `SIGHUP`.
+pub async fn startup_per_slot_recovery(
     supervisor: Arc<CodexKernelSupervisor>,
     lifecycle: Arc<SlotLifecycle>,
-    peer_may_be_draining: bool,
+    handover: Arc<HandoverCoordinator>,
+    timings: ReaderTimings,
 ) {
     if std::env::var("KIN_CRS_MOCK").ok().as_deref() == Some("1") {
         return;
     }
-    if peer_may_be_draining {
-        for vm_id in per_slot_recovery_targets(&supervisor) {
+    let targets = per_slot_recovery_targets(&supervisor);
+    if !targets.is_empty() && handover.peer_may_be_draining() {
+        for vm_id in targets {
             warn!(
                 vm_id = %vm_id,
                 reason = "a draining blue/green peer may still run",
                 "per-slot codex kernel recovery deferred"
             );
         }
-        return;
+        handover.wait_peer_gone(timings).await;
+        if handover.role() != GatewayRole::Leader || handover.is_shutting_down() {
+            return;
+        }
     }
-    tokio::spawn(async move {
-        recover_per_slot_codex_kernels(&supervisor, &lifecycle).await;
-    });
+    recover_per_slot_codex_kernels(&supervisor, &lifecycle).await;
 }
 
 /// The Codex half of the blue/green exclusive pass: stale-kernel recycle, then per-slot recovery.
