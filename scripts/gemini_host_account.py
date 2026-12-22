@@ -12,6 +12,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from typing import NamedTuple, Optional
 from urllib.parse import urlencode, urlsplit
 
 DEFAULT_TOKEN_REFRESH_SKEW_SECONDS = 60
@@ -252,15 +253,30 @@ def read_profile_token(dir_fd, uid, *, names=TOKEN_NAMES, allow_refresh_only=Fal
     return refresh_only or (None, None, None, None)
 
 
-def read_token(profile, *, with_name=False):
+class _TokenSnapshot(NamedTuple):
+    name: str
+    raw: bytes
+    marker: Optional[bytes]
+
+
+def _read_token_snapshot(profile):
     try:
         with token_directory(profile) as fd:
-            data, name, _, _ = read_profile_token(fd, os.getuid(), allow_refresh_only=True)
+            data, name, raw, marker = read_profile_token(fd, os.getuid(), allow_refresh_only=True)
     except (OSError, ValueError):
-        return (None, None) if with_name else None
+        return None, None
+    if data is None:
+        return None, None
     if name == TOKEN_NAME_UNIFIED:
         data.setdefault("unified", True)
-    return (data, name) if with_name else data
+    return data, _TokenSnapshot(name, raw, marker)
+
+
+def read_token(profile, *, with_name=False):
+    data, snapshot = _read_token_snapshot(profile)
+    if with_name:
+        return data, snapshot.name if snapshot else None
+    return data
 
 
 def profile_token_name(profile, *, default=TOKEN_NAME):
@@ -277,13 +293,20 @@ def profile_token_name(profile, *, default=TOKEN_NAME):
         return None
 
 
-def _write_token(profile, token_doc, *, name=None):
+class _RefreshConflict(Exception):
+    """A native writer rotated the profile or the proposed refresh is not newer."""
+
+
+def _write_token(profile, token_doc, *, name=None, expected=None):
     try:
         with token_directory(profile) as parent:
-            _, current, _, _ = read_profile_token(parent, os.getuid(), allow_refresh_only=True)
-            if name is not None and current != name:
-                return False
-            token_name = current or TOKEN_NAME
+            if expected is None:
+                _, current, _, _ = read_profile_token(parent, os.getuid(), allow_refresh_only=True)
+                if name is not None and current != name:
+                    return False
+                token_name = current or TOKEN_NAME
+            else:
+                token_name = expected.name
             staging = f".{token_name}.{secrets.token_hex(8)}"
             fd = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent)
             try:
@@ -292,6 +315,18 @@ def _write_token(profile, token_doc, *, name=None):
                     stream.flush()
                     os.fchmod(fd, 0o600)
                     os.fsync(fd)
+                if expected is not None:
+                    # The native runtime does not share our flock. Check the exact
+                    # pre-request file again after staging, just before replacement.
+                    latest, current, raw, marker = read_profile_token(
+                        parent, os.getuid(), allow_refresh_only=True
+                    )
+                    if (current, raw, marker) != expected:
+                        raise _RefreshConflict
+                    disk_expiry = _token_expiry_ms(latest)
+                    new_expiry = _token_expiry_ms(token_doc)
+                    if disk_expiry is not None and (new_expiry is None or disk_expiry >= new_expiry):
+                        raise _RefreshConflict
                 os.replace(staging, token_name, src_dir_fd=parent, dst_dir_fd=parent)
                 return True
             except BaseException:
@@ -1885,7 +1920,7 @@ def _profile_refresh_lock(profile):
                     pass
 
 
-def _refresh_profile_token(proxy_url, profile, token, *, oauth_clients=None, token_name=None):
+def _refresh_profile_token(proxy_url, profile, token, *, oauth_clients=None, snapshot):
     credential = token.get("token") if isinstance(token, dict) else None
     if not isinstance(credential, dict):
         return None, None
@@ -1904,7 +1939,7 @@ def _refresh_profile_token(proxy_url, profile, token, *, oauth_clients=None, tok
     )
     if refreshed.get("state") == "ok" and isinstance(refreshed.get("token_doc"), dict):
         merged = _merge_refreshed_token_doc(token, refreshed["token_doc"])
-        if not _write_token(profile, merged, name=token_name):
+        if not _write_token(profile, merged, expected=snapshot):
             return None, {
                 "state": "error",
                 "error": "token_write_failed",
@@ -1934,7 +1969,7 @@ def _refresh_profile_token_locked(
             }, False
         # Re-read under the lock, remembering which file won: a concurrent refresh may
         # have rotated the token already, and the write-back must stay on that name (#4392).
-        current, latest_name = read_token(profile, with_name=True)
+        current, snapshot = _read_token_snapshot(profile)
         if not isinstance(current, dict):
             return None, {"state": "reauth_required", "error_message": "本地 OAuth 凭证已不可用"}, False
         if not force:
@@ -1944,13 +1979,24 @@ def _refresh_profile_token_locked(
                     return current, None, False
             elif not _token_needs_refresh(current, skew_seconds=skew_seconds):
                 return current, None, False
-        merged, refresh_res = _refresh_profile_token(
-            proxy_url,
-            profile,
-            current,
-            oauth_clients=oauth_clients,
-            token_name=latest_name,
-        )
+        try:
+            merged, refresh_res = _refresh_profile_token(
+                proxy_url, profile, current, oauth_clients=oauth_clients, snapshot=snapshot
+            )
+        except _RefreshConflict:
+            latest, winner = _read_token_snapshot(profile)
+            if (
+                winner is not None
+                and winner.name == snapshot.name
+                and winner.marker == snapshot.marker
+                and _token_access_value(latest) != _token_access_value(current)
+                and not _token_needs_refresh(latest, skew_seconds=0)
+            ):
+                return latest, None, False
+            return None, {
+                "state": "error", "error_kind": "transient", "error": "token_refresh_conflict",
+                "error_message": "本地 OAuth 凭证已变化或刷新结果未延长有效期", "http_status": 409,
+            }, False
         if merged is not None:
             return merged, refresh_res, True
         return None, refresh_res, False

@@ -549,6 +549,50 @@ class AccountEndpointTests(unittest.TestCase):
         self.assertEqual(token["token"]["access_token"], "ya29.synthetic-written-by-the-winner")
         self.assertEqual(remote.refresh_calls, [])
 
+    def test_refresh_rechecks_disk_after_network_call(self):
+        name = account.TOKEN_NAME_UNIFIED
+        marker = self.fx.token_dir / MARKER
+        for change in ("newer", "newer-unmarked", "content-only", "marker-only", "name", "equal", "older"):
+            with self.subTest(change=change):
+                (self.fx.token_dir / account.TOKEN_NAME).unlink(missing_ok=True)
+                marker.touch(mode=0o600)
+                path = self.fx.write(name, unified_doc())
+                before_write = path.read_bytes()
+                late = unified_doc()
+                late["token"]["access_token"] = "synthetic-late"
+                if change != "equal":
+                    year = 2098 if change == "older" else 2100
+                    late["token"]["expiry"] = f"{year}-01-01T00:00:00Z"
+
+                def refresh(*args, **kwargs):
+                    nonlocal before_write
+                    if change in ("newer", "newer-unmarked", "content-only"):
+                        winner = unified_doc()
+                        winner["token"]["refresh_token"] = "1//synthetic-winner"
+                        if change != "content-only":
+                            winner["token"]["access_token"] = "synthetic-winner"
+                            winner["token"]["expiry"] = "2101-01-01T00:00:00Z"
+                        self.fx.write(name, winner)
+                        before_write = path.read_bytes()
+                    if change in ("newer-unmarked", "marker-only", "name"):
+                        marker.unlink()
+                    if change == "name":
+                        self.fx.write(account.TOKEN_NAME, legacy_doc("synthetic-new-source"))
+                    return {"state": "ok", "token_doc": late}
+
+                with patch.object(account, "refresh_oauth_token", side_effect=refresh) as request:
+                    result = account.refresh_profile_oauth_token(None, self.fx.dir, force=True)
+                request.assert_called_once()
+                self.assertEqual(path.read_bytes(), before_write)
+                self.assertFalse(result["refreshed"])
+                if change == "newer":
+                    self.assertEqual(result["state"], "ok")
+                    self.assertEqual(result["expires_at"], account._token_expiry_ms(json.loads(before_write)))
+                else:
+                    self.assertEqual(result["http_status"], 409)
+                self.assertEqual(marker.exists(), change not in ("newer-unmarked", "marker-only", "name"))
+                self.assertFalse(any(self.fx.token_dir.glob(".antigravity-oauth-token*")))
+
     def test_gcp_wif_profile_keeps_its_fields_through_a_refresh(self):
         wif = "projects/1/locations/global/workloadIdentityPools/p/providers/v"
         doc = {
@@ -1120,6 +1164,7 @@ class ProbeRegressionTests(unittest.TestCase):
         original = unified_doc()
         del original["auth_method"]
         refreshed = dict(legacy_doc("synthetic-refreshed"), auth_method="gcp", oauth_client_key="cloud")
+        refreshed["token"]["expiry"] = "2100-01-01T00:00:00Z"
         calls = []
 
         def google(proxy, url, headers, *args, **kwargs):
