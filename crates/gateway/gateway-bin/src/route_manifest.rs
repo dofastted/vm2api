@@ -385,7 +385,8 @@ impl OwnerConfig {
         } else {
             Owner::Node
         };
-        let inference = groups.remove("inference").unwrap_or(platform_owner);
+        let requested_inference = groups.remove("inference");
+        let inference = requested_inference.unwrap_or(platform_owner);
         let needs_node = platform_owner == Owner::Node
             || inference == Owner::Node
             || control_plane == Some(Owner::Node)
@@ -394,25 +395,61 @@ impl OwnerConfig {
             return Ok(Self::default());
         }
 
+        let mut triggers = Vec::new();
         let mut overridden = Vec::new();
-        if control_plane == Some(Owner::Rust) {
-            overridden.push("KIN_CONTROL_PLANE=rust".to_owned());
+        match control_plane {
+            Some(Owner::Node) => triggers.push("KIN_CONTROL_PLANE=node".to_owned()),
+            Some(Owner::Rust) => overridden.push("KIN_CONTROL_PLANE=rust".to_owned()),
+            None => {}
+        }
+        if requested_inference == Some(Owner::Node) {
+            triggers.push("KIN_ROUTE_OWNER_INFERENCE=node".to_owned());
         }
         for (group, owner) in groups {
-            if owner == Owner::Rust {
-                overridden.push(format!(
-                    "KIN_ROUTE_OWNER_{}=rust",
-                    group.to_ascii_uppercase()
+            let setting = format!(
+                "KIN_ROUTE_OWNER_{}={}",
+                group.to_ascii_uppercase(),
+                owner.as_str()
+            );
+            match owner {
+                Owner::Node => triggers.push(setting),
+                Owner::Rust => overridden.push(setting),
+            }
+        }
+        if !platforms.all_enabled() {
+            let explicit = dataplane_platforms
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(value) = explicit {
+                triggers.push(format!(
+                    "KIN_RUST_DATAPLANE_PLATFORMS={}",
+                    value.escape_debug()
+                ));
+            } else if let Some(value) = dataplane_mode {
+                triggers.push(format!(
+                    "KIN_RUST_DATAPLANE_MODE={}",
+                    value.trim().escape_debug()
                 ));
             }
         }
-        if !overridden.is_empty() {
-            warn!(
-                "Hosted Node requires KIN_CONTROL_PLANE=node for all control-plane groups and other. \
-                 Overriding {}. To use Rust, remove Node owner settings and enable all Rust dataplane platforms.",
-                overridden.join(", ")
-            );
-        }
+        let overrides = if overridden.is_empty() {
+            String::new()
+        } else {
+            format!(" Overriding {}.", overridden.join(", "))
+        };
+        let quota = if platforms.anthropic {
+            " Rust handles Claude inference, so Claude panel quotas update only on probes. Enable scheduled quota probes."
+        } else {
+            ""
+        };
+        warn!(
+            "Node owns all control-plane groups and `other` because of {}.{overrides} \
+             Panel endpoints for plugins, aggregated risk logs, live usage logs, computer specs and computer databases return 404.{quota} \
+             To restore full Rust, remove KIN_CONTROL_PLANE=node and all KIN_ROUTE_OWNER_*=node settings, \
+             unset KIN_RUST_DATAPLANE_MODE and KIN_RUST_DATAPLANE_PLATFORMS, then restart the gateway.",
+            triggers.join(", ")
+        );
         Ok(Self {
             control_plane: Owner::Node,
             inference,
@@ -943,7 +980,7 @@ mod tests {
     }
 
     #[test]
-    fn conflicting_explicit_owners_produce_one_actionable_warning() {
+    fn node_control_plane_warns_once_with_effective_platforms_and_recovery() {
         #[derive(Clone, Default)]
         struct Log(std::sync::Arc<Mutex<Vec<u8>>>);
         impl std::io::Write for Log {
@@ -963,25 +1000,52 @@ mod tests {
             .with_writer(move || writer.clone())
             .finish();
         let m = RouteManifest::embedded();
-        tracing::subscriber::with_default(subscriber, || {
-            OwnerConfig::from_vars(&m, vars(&[])).unwrap();
-            OwnerConfig::from_vars(&m, vars(&[("KIN_CONTROL_PLANE", "node")])).unwrap();
-            OwnerConfig::from_vars(
-                &m,
-                vars(&[
-                    ("KIN_CONTROL_PLANE", "node"),
-                    ("KIN_ROUTE_OWNER_GEMINI_HOST", "rust"),
-                    ("KIN_ROUTE_OWNER_OTHER", "rust"),
-                ]),
-            )
-            .unwrap();
-        });
-        let output = String::from_utf8(log.0.lock().clone()).unwrap();
-        assert_eq!(output.lines().count(), 1, "{output}");
-        assert!(output.contains("KIN_ROUTE_OWNER_GEMINI_HOST=rust"));
-        assert!(output.contains("KIN_ROUTE_OWNER_OTHER=rust"));
-        assert!(output.contains("KIN_CONTROL_PLANE=node"));
-        assert!(output.contains("remove"));
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let warning = |env: &[(&str, &str)]| {
+            OwnerConfig::from_vars(&m, vars(env)).unwrap();
+            String::from_utf8(std::mem::take(&mut *log.0.lock())).unwrap()
+        };
+        assert!(warning(&[]).is_empty());
+        let narrowed = warning(&[("KIN_RUST_DATAPLANE_PLATFORMS", "codex")]);
+        assert!(narrowed.contains("KIN_RUST_DATAPLANE_PLATFORMS=codex"));
+        assert!(!narrowed.contains("quota"));
+        let node = warning(&[("KIN_CONTROL_PLANE", "node")]);
+        assert!(node.contains("because of KIN_CONTROL_PLANE=node."));
+        assert!(!node.contains("Overriding"));
+        assert!(node.contains("scheduled quota probes"));
+        let mixed = warning(&[
+            ("KIN_CONTROL_PLANE", "node"),
+            ("KIN_ROUTE_OWNER_GEMINI_HOST", "rust"),
+            ("KIN_ROUTE_OWNER_OTHER", "rust"),
+        ]);
+        assert!(mixed.contains("Overriding KIN_ROUTE_OWNER_GEMINI_HOST=rust"));
+        assert!(mixed.contains("KIN_ROUTE_OWNER_OTHER=rust"));
+        let inference = warning(&[("KIN_ROUTE_OWNER_INFERENCE", "node")]);
+        assert!(inference.contains("KIN_ROUTE_OWNER_INFERENCE=node"));
+        assert!(inference.contains("scheduled quota probes"));
+        let off = warning(&[
+            ("KIN_RUST_DATAPLANE_MODE", "off"),
+            ("KIN_ROUTE_OWNER_INFERENCE", "rust"),
+        ]);
+        assert!(off.contains("KIN_RUST_DATAPLANE_MODE=off"));
+        assert!(!off.contains("KIN_ROUTE_OWNER_INFERENCE=rust"));
+        assert!(!off.contains("quota"));
+        let explicit = warning(&[
+            ("KIN_CONTROL_PLANE", "rust"),
+            ("KIN_ROUTE_OWNER_PANEL", "node"),
+            ("KIN_RUST_DATAPLANE_MODE", "off"),
+            ("KIN_RUST_DATAPLANE_PLATFORMS", "anthropic"),
+        ]);
+        assert!(explicit.contains("KIN_ROUTE_OWNER_PANEL=node"));
+        assert!(explicit.contains("KIN_RUST_DATAPLANE_PLATFORMS=anthropic"));
+        assert!(!explicit.contains("KIN_RUST_DATAPLANE_MODE=off"));
+        assert!(explicit.contains("Overriding KIN_CONTROL_PLANE=rust"));
+        assert!(explicit.contains("scheduled quota probes"));
+        for output in [narrowed, node, mixed, inference, off, explicit] {
+            assert_eq!(output.lines().count(), 1, "{output}");
+            assert!(output.contains("plugins, aggregated risk logs, live usage logs, computer specs and computer databases return 404"));
+            assert!(output.contains("To restore full Rust, remove"));
+        }
     }
 
     #[test]
