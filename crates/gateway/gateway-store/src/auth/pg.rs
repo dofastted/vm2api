@@ -208,8 +208,14 @@ pub(super) async fn load_api_key_pg_with_client(
         .map(|raw| serde_json::from_str::<Vec<String>>(&raw).map_err(|_| invalid_policy()))
         .transpose()?;
     let scoped = access_mode.is_some();
+    let protected = key_hash.starts_with("scope:");
     let key_hash = match (key_hash.strip_prefix("scope:"), scoped, platforms.is_some()) {
         (Some(hash), true, true) if key_mode == KeyMode::Standard => hash.to_owned(),
+        (None, true, true)
+            if key_mode == KeyMode::Standard && access_mode.as_deref() == Some("all") =>
+        {
+            key_hash
+        }
         (None, false, false) => key_hash,
         _ => return Err(invalid_policy()),
     };
@@ -338,6 +344,14 @@ pub(super) async fn load_api_key_pg_with_client(
                 }
             }
         }
+    }
+    if scoped
+        && !protected
+        && (pool_binding_mode != "legacy_scope"
+            || db_default_pool_id.is_some()
+            || !allowed_pool_ids.is_empty())
+    {
+        return Err(invalid_policy());
     }
     if key_mode == KeyMode::ImageOnly
         && ((db_default_pool_id.is_none()

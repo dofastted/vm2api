@@ -103,6 +103,7 @@ impl ApiKeyAuthRecord {
                         ResourceRoute {
                             pool_id: pool.id.clone(),
                             node_keys,
+                            preferred,
                         },
                     ));
                 }

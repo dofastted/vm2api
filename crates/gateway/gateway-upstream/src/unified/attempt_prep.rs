@@ -1124,13 +1124,27 @@ impl FailoverRunner {
             ),
         };
         if acq.ctx.api_key.has_resource_scope() {
+            let snapshot = self.engine().config_snapshot();
+            // A trusted account pool cannot move an existing file or Response to another slot.
+            if let (Some(pin), Some(pool)) = (
+                acq.codex_slot_pin,
+                acq.jev_downgrade_pool_id
+                    .and_then(|id| snapshot.get_pool(id)),
+            ) {
+                req.exclude_nodes.extend(
+                    pool.members
+                        .iter()
+                        .filter(|m| m.node_key != *pin)
+                        .map(|m| m.node_key.clone()),
+                );
+            }
             let requested = acq
                 .ctx
                 .headers
                 .get("x-vm2api-pool")
                 .and_then(|v| v.to_str().ok());
             let routes = acq.ctx.api_key.resource_routes(
-                &self.engine().config_snapshot().raw,
+                &snapshot.raw,
                 requested,
                 Some(acq.model_family),
                 acq.gemini_transport_override == Some(GeminiTransportOverride::GoogleAiPlanOnly),

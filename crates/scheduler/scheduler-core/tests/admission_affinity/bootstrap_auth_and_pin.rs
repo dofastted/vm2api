@@ -318,6 +318,7 @@ pub(crate) async fn jev_downgrade_pool_exempts_strict_pool_whitelist_and_never_p
         Some("mach_1"),
     );
     req.jev_downgrade_pool_id = Some(CompactString::const_new("pool_jev_down"));
+    let mut scoped = req.clone();
     let resp = eng
         .acquire(req)
         .await
@@ -343,6 +344,35 @@ pub(crate) async fn jev_downgrade_pool_exempts_strict_pool_whitelist_and_never_p
         "JEV downgrade must NEVER pollute machine_sticks"
     );
 
+    scoped.request_id = "scoped_jev".into();
+    scoped.api_key_scope.allowed_node_keys = vec!["claude_vm:vm_main".into()];
+    scoped.api_key_scope.resource_routes = vec![ResourceRoute {
+        pool_id: "pool_main".into(),
+        node_keys: scoped.api_key_scope.allowed_node_keys.clone(),
+        preferred: false,
+    }];
+    let downgraded = eng.acquire(scoped.clone()).await.unwrap();
+    assert_eq!(downgraded.selected_node.node_key, "claude_vm:vm_down");
+    assert_eq!(
+        eng.acquire(scoped.clone()).await.unwrap().lease_id,
+        downgraded.lease_id
+    );
+    release_ok(&eng, &downgraded.lease_id);
+    scoped.no_queue = true;
+    scoped.request_id = "scoped_model".into();
+    scoped.api_key_scope.allowed_models = vec!["other".into()];
+    assert_eq!(
+        eng.acquire(scoped.clone()).await.unwrap_err().code(),
+        ErrorCode::PoolExhausted
+    );
+    scoped.api_key_scope.allowed_models.clear();
+    scoped.api_key_scope.owner_id = Some("other".into());
+    scoped.api_key_scope.strict_tenant_only = true;
+    assert_eq!(
+        eng.acquire(scoped).await.unwrap_err().code(),
+        ErrorCode::PoolExhausted
+    );
+
     // Verify untrusted downgrade pool is strictly rejected with 403 PoolForbidden!
     let mut bad = base_req(
         "r_bad_jev",
@@ -356,6 +386,108 @@ pub(crate) async fn jev_downgrade_pool_exempts_strict_pool_whitelist_and_never_p
     assert_eq!(
         eng.acquire(bad).await.err().unwrap().code(),
         ErrorCode::PoolForbidden
+    );
+}
+
+#[tokio::test]
+async fn resource_session_returns_to_later_account_but_not_channel() {
+    let eng = SchedulerEngine::new(EngineOptions::default());
+    let mut snap = ConfigSnapshot {
+        config_version: 1,
+        trusted_downgrade_pool_ids: vec!["c".into()],
+        ..Default::default()
+    };
+    let mut req = base_req(
+        "first",
+        "a",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "session",
+        None,
+    );
+    req.api_key_scope.allowed_pool_ids.clear();
+    for (id, ty, key) in [
+        ("a", NodeType::ClaudeVm, "claude_vm:a"),
+        ("b", NodeType::ClaudeVm, "claude_vm:b"),
+        ("c", NodeType::ApiEndpoint, "api_endpoint:c"),
+    ] {
+        snap.pools.push(PoolConfig {
+            id: id.into(),
+            members: vec![member_cfg(key, ty, id, 1)],
+            ..Default::default()
+        });
+        snap.nodes
+            .push(node_cfg(key, ty, id, Provider::Anthropic, 4, 4, 4));
+        req.api_key_scope.allowed_pool_ids.push(id.into());
+        req.api_key_scope.allowed_node_keys.push(key.into());
+        req.api_key_scope.resource_routes.push(ResourceRoute {
+            pool_id: id.into(),
+            node_keys: vec![key.into()],
+            preferred: false,
+        });
+    }
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: "ep1".into(),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: snap,
+        ..Default::default()
+    });
+    for (id, session, skipped, expected) in [
+        ("first", "account", 1, "b"),
+        ("second", "account", 0, "b"),
+        ("third", "channel", 2, "c"),
+        ("fourth", "channel", 0, "a"),
+    ] {
+        req.request_id = id.into();
+        req.session_id = session.into();
+        req.exclude_nodes = req.api_key_scope.allowed_node_keys[..skipped].to_vec();
+        let resp = eng.acquire(req.clone()).await.unwrap();
+        assert_eq!(resp.resolved_pool_id, expected, "{id}");
+        eng.commit(CommitRequest {
+            lease_id: resp.lease_id.clone(),
+        });
+        release_ok(&eng, &resp.lease_id);
+    }
+    req.request_id = "priority".into();
+    req.session_id = "account".into();
+    req.api_key_scope.resource_routes[0].preferred = true;
+    let resp = eng.acquire(req.clone()).await.unwrap();
+    assert_eq!(resp.resolved_pool_id, "a");
+    release_ok(&eng, &resp.lease_id);
+
+    req.request_id = "channel_downgrade".into();
+    req.jev_downgrade_pool_id = Some("c".into());
+    req.no_queue = true;
+    let resp = eng.acquire(req.clone()).await.unwrap();
+    assert_eq!(resp.selected_node.node_key, "api_endpoint:c");
+    req.api_key_scope.allowed_pool_ids.pop();
+    req.api_key_scope.allowed_node_keys.pop();
+    req.api_key_scope.resource_routes.pop();
+    assert_eq!(
+        eng.acquire(req.clone())
+            .await
+            .unwrap_err()
+            .http_status_code(),
+        403
+    );
+    release_ok(&eng, &resp.lease_id);
+    req.request_id = "unauthorized_channel".into();
+    assert_eq!(
+        eng.acquire(req.clone()).await.unwrap_err().code(),
+        ErrorCode::PoolExhausted
+    );
+    req.request_id = "legacy_rollback".into();
+    req.api_key_scope = ApiKeyScope {
+        api_key_id: "legacy".into(),
+        pool_binding_mode: PoolBindingMode::LegacyScope,
+        owner_id: Some("__platform__".into()),
+        strict_tenant_only: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        eng.acquire(req).await.unwrap().selected_node.node_key,
+        "api_endpoint:c"
     );
 }
 

@@ -984,6 +984,9 @@ impl BackendNodeConfig {
 pub struct ResourceRoute {
     pub pool_id: PoolId,
     pub node_keys: Vec<NodeKey>,
+    /// An administrator's preferred pool takes precedence over cross-pool affinity.
+    #[serde(default)]
+    pub preferred: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

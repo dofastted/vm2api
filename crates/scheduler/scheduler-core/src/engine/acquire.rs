@@ -14,8 +14,8 @@ use crate::tier_rank;
 use compact_str::CompactString;
 use scheduler_proto::{
     AcquireRequest, AcquireResponse, AffinityWhy, DecisionExplain, ExcludeReason, ExcludedEntry,
-    ExplainResponse, IntraTierStrategy, LeaseId, MemberRole, ModelFamily, NodeKey, PoolConfig,
-    PoolId, PoolMemberConfig, QueueKind, RequestId, ScheduleError, SchedulerEventKind,
+    ExplainResponse, IntraTierStrategy, LeaseId, MemberRole, ModelFamily, NodeKey, NodeType,
+    PoolConfig, PoolId, PoolMemberConfig, QueueKind, RequestId, ScheduleError, SchedulerEventKind,
     ScopedMachineKey, ScopedSessionKey, SessionOverflowPolicy, SlotSwitchCause, SlotSwitchExplain,
     StickyEscapeExplain, StickyEscapeReason, SwitchRequest,
 };
@@ -31,6 +31,48 @@ impl Drop for SharedDepth {
 }
 
 impl SchedulerEngine {
+    fn prioritize_session_account(
+        &self,
+        snap: &IndexedSnapshot,
+        passes: &mut [PoolConfig],
+        req: &AcquireRequest,
+        now: u64,
+    ) {
+        let latest = passes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, pool)| {
+                if !pool.session_sticky_enabled {
+                    return None;
+                }
+                let (stick, _) = affinity::get_live_session_stick_with_legacy(
+                    &self.session_sticks,
+                    &pool.id,
+                    req.model_family,
+                    &req.api_key_scope.api_key_id,
+                    &req.session_id,
+                    req.legacy_session_id.as_ref(),
+                    now,
+                )?;
+                if stick.node_type == NodeType::ApiEndpoint
+                    || affinity::is_pool_node_hard_unavailable(
+                        snap,
+                        pool,
+                        &stick.pinned_node,
+                        &self.nodes,
+                        now,
+                    )
+                {
+                    return None;
+                }
+                Some((stick.generation, stick.last_seen_ms, index))
+            })
+            .max();
+        if let Some((_, _, index)) = latest {
+            passes[..=index].rotate_right(1);
+        }
+    }
+
     fn check_image_attempt(
         &self,
         req: &AcquireRequest,
@@ -128,15 +170,31 @@ impl SchedulerEngine {
         }
         self.check_image_attempt(req, &hit.response.lease_id)?;
         let routes = &req.api_key_scope.resource_routes;
-        if !routes.is_empty()
-            && !routes.iter().any(|route| {
-                route.pool_id == hit.response.resolved_pool_id
-                    && route
-                        .node_keys
-                        .contains(&hit.response.selected_node.node_key)
-            })
-        {
-            return Err(ScheduleError::Forbidden("resource_scope_conflict".into()));
+        if !routes.is_empty() {
+            let id = &hit.response.resolved_pool_id;
+            let key = &hit.response.selected_node.node_key;
+            let allowed = if let Some(target) =
+                req.jev_downgrade_pool_id.as_ref().filter(|p| !p.is_empty())
+            {
+                let snap = self.config_snapshot();
+                let pool = snap.resolve_trusted_downgrade_pool(target, &req.api_key_scope)?;
+                id == target
+                    && hit.response.explain.is_downgraded
+                    && snap.get_node(key).is_some_and(|node| {
+                        pool.members.iter().any(|member| {
+                            member.node_key == *key
+                                && admission::request_matches_static_node(pool, member, node, req)
+                        })
+                    })
+            } else {
+                !hit.response.explain.is_downgraded
+                    && routes
+                        .iter()
+                        .any(|route| route.pool_id == *id && route.node_keys.contains(key))
+            };
+            if !allowed {
+                return Err(ScheduleError::Forbidden("resource_scope_conflict".into()));
+            }
         }
         if req.api_key_scope.image_model_ids.is_some()
             && hit.response.explain.config_version != self.config_snapshot().config_version()
@@ -1321,18 +1379,37 @@ impl SchedulerEngine {
         // Never follow a configured fallback outside this key's explicit union.
         let routes = &req.api_key_scope.resource_routes;
         let mut passes = Vec::with_capacity(routes.len());
-        for route in routes {
-            if is_downgraded && route.pool_id != start_pool.id {
-                continue;
+        if is_downgraded && !routes.is_empty() {
+            // Only the independently verified JEV pool participates. Admission checks
+            // channel grants, owner and model for both initial selection and queue wakes.
+            for channel in [false, true] {
+                let mut pass = start_pool.clone();
+                pass.members
+                    .retain(|m| m.enabled && (m.node_type == NodeType::ApiEndpoint) == channel);
+                if !pass.members.is_empty() {
+                    passes.push(pass);
+                }
             }
-            let Ok(pool) = snap.resolve_authorized_pool(&route.pool_id, &req.api_key_scope) else {
-                continue;
-            };
-            let mut pass = pool.clone();
-            pass.members
-                .retain(|member| member.enabled && route.node_keys.contains(&member.node_key));
-            if !pass.members.is_empty() {
-                passes.push(pass);
+        } else {
+            let mut preferred = 0;
+            for route in routes {
+                let Ok(pool) = snap.resolve_authorized_pool(&route.pool_id, &req.api_key_scope)
+                else {
+                    continue;
+                };
+                let mut pass = pool.clone();
+                pass.members
+                    .retain(|member| member.enabled && route.node_keys.contains(&member.node_key));
+                if !pass.members.is_empty() {
+                    preferred += usize::from(route.preferred);
+                    passes.push(pass);
+                }
+            }
+            if !req.is_ephemeral_probe
+                && continuation_home.is_none()
+                && passes.len() > preferred + 1
+            {
+                self.prioritize_session_account(snap, &mut passes[preferred..], req, now);
             }
         }
         let mut passes = passes.iter();

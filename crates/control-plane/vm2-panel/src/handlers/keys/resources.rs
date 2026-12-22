@@ -242,7 +242,14 @@ pub(super) fn normalize(
         Some(value) => list(value)?,
         None => bound.to_vec(),
     };
-    if !admin && (!ids.is_empty() || !bound.is_empty() || platforms.iter().any(|p| p == "google")) {
+    if !admin
+        && (!ids.is_empty()
+            || !bound.is_empty()
+            || platforms.iter().any(|p| p == "google")
+            || current["platforms"]
+                .as_array()
+                .is_some_and(|ps| ps.iter().any(|p| p == "google")))
+    {
         return Err(
             KeyError::new("key_scope_forbidden", "只有管理员可以设置 Google 和分组池")
                 .with_status(403),
@@ -331,7 +338,6 @@ pub(super) fn apply(
                 .filter(|h| !h.is_empty())
                 .ok_or_else(invalid)?;
             record.key = format!("{HASH_MARKER}{hash}");
-            record.key_hash = Some(format!("scope:{hash}"));
         }
         record.access_mode = Some(mode.into());
         record.platforms = Some(input["platforms"].clone());

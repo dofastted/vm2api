@@ -1287,6 +1287,7 @@ impl ApiKeysRepo {
                 continue;
             };
             if quota_or_window_cap_reached(r) {
+                let hash = hash.strip_prefix("scope:").unwrap_or(hash);
                 dropped.push(format!("{}{hash}", crate::cache::APIKEY_AUTH_PREFIX));
             } else {
                 caches.api_key_auth.put(hash, r);

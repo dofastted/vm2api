@@ -736,6 +736,7 @@ pub(crate) async fn p2_public_models_usage_self_quota_and_me_usage_e2e() {
         let client = pg.pool.get().await.unwrap();
         client
             .batch_execute(concat!(
+                "CREATE TABLE IF NOT EXISTS scheduler_pool_members (pool_id TEXT, node_type TEXT, enabled INTEGER);",
                 include_str!("../../../../../migrations/042_api_keys_image_policy.sql"),
                 include_str!("../../../../../migrations/061_key_resource_scope.sql")
             ))

@@ -1192,12 +1192,7 @@ async fn rotate_key(
     let mut next = rec.clone();
     let o = next.as_object_mut().expect("record object");
     o.insert("key".into(), json!(format!("{HASH_MARKER}{key_hash}")));
-    let lookup = if rec["access_mode"].is_string() {
-        format!("scope:{key_hash}")
-    } else {
-        key_hash
-    };
-    o.insert("key_hash".into(), json!(lookup));
+    o.insert("key_hash".into(), json!(key_hash));
     o.insert("key_prefix".into(), json!(slice_start(&key, 10)));
     o.insert("key_suffix".into(), json!(slice_end(&key, 4)));
     o.insert(
@@ -2075,7 +2070,23 @@ async fn update_inner(
     let resource_edit = !body["access_mode"].is_null()
         || !body["platforms"].is_null()
         || current["access_mode"].is_string();
-    let body = if resource_edit {
+    let touches_scope = touches_binding
+        || [
+            "access_mode",
+            "platforms",
+            "group_type",
+            "allowed_vms",
+            "vm_pool_id",
+            "category",
+            "api_endpoint_id",
+            "owner_id",
+            "permission_tier",
+            "allowed_endpoints",
+            "allowed_gemini_envs",
+        ]
+        .iter()
+        .any(|key| has_own(body, key));
+    let body = if resource_edit && touches_scope {
         let ids: Vec<_> = pools
             .list_bindings_by_key(id)
             .await
@@ -2916,7 +2927,7 @@ mod p0_keys_cache_tests {
         )
         .data(panel)
         .build();
-        let app = crate::app::panel_app(state);
+        let app = crate::app::panel_app(state.clone());
 
         // 1. Cold GET primes key_list_cache with strict_pool binding.
         let get_req = || {
@@ -3030,7 +3041,20 @@ mod p0_keys_cache_tests {
         use gateway_store::{
             AuthStore, AuthStoreConfig, GatewayAuthStore, GatewayCache, StoreDatabase,
         };
-        let cache = Arc::new(GatewayCache::new(Default::default()));
+        let redis_url = std::env::var("VM2API_TEST_REDIS_URL")
+            .ok()
+            .filter(|s| !s.is_empty());
+        let cache = Arc::new(
+            GatewayCache::connect(gateway_store::GatewayCacheConfig {
+                key_prefix: format!("{schema}:"),
+                redis_url: redis_url.clone(),
+                ..Default::default()
+            })
+            .await,
+        );
+        store
+            .cache()
+            .bridge_gateway(cache.clone(), StoreDatabase::Postgres(pool.clone()));
         let auth = GatewayAuthStore::new(
             StoreDatabase::Postgres(pool.clone()),
             cache.clone(),
@@ -3042,11 +3066,139 @@ mod p0_keys_cache_tests {
         let loaded = auth.authenticate_api_key(token).await.unwrap().unwrap();
         assert_eq!(loaded.policy_str("access_mode"), Some("scoped"));
         assert_eq!(loaded.allowed_pool_ids, ["pool-strict-1"]);
-        assert!(
-            cache
-                .get_l1_raw(&format!("apikey:auth:v2:{digest}"))
-                .is_none()
+        let cache_key = format!("apikey:auth:v2:{digest}");
+        let cached = cache.get_l1_raw(&cache_key).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&cached).unwrap()["v"], 3);
+        assert_eq!(
+            auth.authenticate_api_key(token)
+                .await
+                .unwrap()
+                .unwrap()
+                .allowed_pool_ids,
+            loaded.allowed_pool_ids
         );
+        assert!(Arc::ptr_eq(&cached, &cache.get_l1_raw(&cache_key).unwrap()));
+        if redis_url.is_some() {
+            assert!(cache.delete_l1(&cache_key));
+            let before = cache.l2_hit_count();
+            let hit = auth.authenticate_api_key(token).await.unwrap().unwrap();
+            assert_eq!(hit.allowed_pool_ids, loaded.allowed_pool_ids);
+            assert_eq!(cache.l2_hit_count(), before + 1);
+        }
+        let (_, _, _, default_created) = send("POST", path, json!({"access_mode":"all"})).await;
+        let default_id = default_created["item"]["id"].as_str().unwrap();
+        let default_token = default_created["item"]["key"].as_str().unwrap();
+        let default_url = format!("{path}/{default_id}");
+        let legacy_lookup = async |plain: &str| {
+            let digest = hash_key("sk-p0-keys-master", plain);
+            let row = db.query_opt("SELECT pool_binding_mode,category,group_type,default_pool_id FROM api_keys WHERE key_hash=$1 AND deleted_at IS NULL LIMIT 1", &[&digest]).await.unwrap()?;
+            assert_eq!(row.get::<_, String>(0), "legacy_scope");
+            assert_eq!(row.get::<_, String>(1), "oauth");
+            assert_eq!(row.get::<_, String>(2), "all");
+            assert!(row.get::<_, Option<String>>(3).is_none());
+            Some(())
+        };
+        assert!(legacy_lookup(default_token).await.is_some());
+        // Legacy JEV grants every member of a trusted downgrade pool, including channels.
+        db.batch_execute(r#"INSERT INTO settings(key,value) VALUES ('risk_audit_policy','{"downgrade_pool":"pool-strict-1"}')
+              ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value"#).await.unwrap();
+        assert!(legacy_lookup(default_token).await.is_some());
+        db.batch_execute(
+            "INSERT INTO scheduler_pool_members(pool_id,node_type,node_id,created_at,updated_at)
+            VALUES ('pool-strict-1','api_endpoint','paid','now','now')",
+        )
+        .await
+        .unwrap();
+        assert!(legacy_lookup(default_token).await.is_none());
+        assert_eq!(
+            auth.authenticate_api_key(default_token)
+                .await
+                .unwrap()
+                .unwrap()
+                .policy_str("access_mode"),
+            Some("all")
+        );
+        db.batch_execute("DELETE FROM settings WHERE key='risk_audit_policy'")
+            .await
+            .unwrap();
+        assert!(legacy_lookup(default_token).await.is_some());
+        let user_patch = |id: &str, patch: Value| {
+            update_key(
+                State(state.clone()),
+                Extension(session_auth("alice", "user", "u-a")),
+                Extension(meta_with("", None)),
+                Path(id.to_owned()),
+                Body::from(patch.to_string()),
+            )
+        };
+        db.execute(
+            "UPDATE api_keys SET user_id='u-a' WHERE id IN ($1,$2)",
+            &[&id, &default_id],
+        )
+        .await
+        .unwrap();
+        let renamed = user_patch(id, json!({"name":"alice"})).await;
+        let (_, _, _, all) = read_res(user_patch(default_id, json!({"name":"all"})).await).await;
+        assert_eq!(renamed.status(), StatusCode::OK);
+        assert_eq!(all["item"]["access_mode"], "all");
+        assert_eq!(all["item"]["platforms"], json!([]));
+        let (_, _, _, renamed) = read_res(renamed).await;
+        assert_eq!(renamed["item"]["platforms"], key["platforms"]);
+        assert_eq!(renamed["item"]["allowed_pool_ids"], key["allowed_pool_ids"]);
+        assert_eq!(
+            user_patch(id, json!({"platforms":["openai"]}))
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        db.execute(
+            "UPDATE api_keys SET user_id=NULL WHERE id IN ($1,$2)",
+            &[&id, &default_id],
+        )
+        .await
+        .unwrap();
+        let default_auth = async || {
+            auth.authenticate_api_key(default_token)
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(default_auth().await.policy_str("access_mode"), Some("all"));
+        for (patch, rollback) in [
+            (
+                json!({"access_mode":"scoped","platforms":["openai"]}),
+                false,
+            ),
+            (json!({"access_mode":"all"}), true),
+            (json!({"allowed_pool_ids":["pool-strict-1"]}), false),
+            (json!({"allowed_pool_ids":[]}), true),
+        ] {
+            let (status, _, _, saved) = send("PATCH", &default_url, patch).await;
+            assert_eq!(status, StatusCode::OK, "{saved}");
+            assert_eq!(legacy_lookup(default_token).await.is_some(), rollback);
+            let fresh = default_auth().await;
+            assert_eq!(
+                json!(fresh.policy_str("access_mode")),
+                saved["item"]["access_mode"]
+            );
+            assert_eq!(
+                json!(fresh.allowed_pool_ids),
+                saved["item"]["allowed_pool_ids"]
+            );
+        }
+        for bind in [true, false, true] {
+            store
+                .scheduler_pools()
+                .change_resource_binding(default_id, "pool-strict-1", bind, true)
+                .await
+                .unwrap()
+                .publish(store.cache().as_ref());
+            assert_eq!(legacy_lookup(default_token).await.is_some(), !bind);
+            assert_eq!(
+                default_auth().await.allowed_pool_ids.len(),
+                usize::from(bind)
+            );
+        }
         let url = format!("{path}/{id}");
         let (status, _, _, saved) = send(
             "PATCH",
@@ -3063,6 +3215,9 @@ mod p0_keys_cache_tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
         let (status, _, _, _) = send("PATCH", &url, json!({"platforms":[]})).await;
         assert_eq!(status, StatusCode::OK);
+        let pool_only = auth.authenticate_api_key(token).await.unwrap().unwrap();
+        assert_eq!(pool_only.allowed_pool_ids, ["pool-strict-1"]);
+        assert!(pool_only.policy_string_list("platforms").is_empty());
         store
             .scheduler_pools()
             .change_resource_binding(id, "pool-strict-1", false, false)
@@ -3089,6 +3244,23 @@ mod p0_keys_cache_tests {
         let after_delete = auth.authenticate_api_key(token).await.unwrap().unwrap();
         assert!(after_delete.allowed_pool_ids.is_empty());
         assert!(after_delete.default_bound_pool_id().is_none());
+        assert!(legacy_lookup(token).await.is_none());
+        assert!(legacy_lookup(default_token).await.is_some());
+        assert!(default_auth().await.allowed_pool_ids.is_empty());
+        let (status, _, _, rotated) =
+            send("POST", &format!("{default_url}/rotate"), json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{rotated}");
+        assert!(
+            legacy_lookup(rotated["item"]["key"].as_str().unwrap())
+                .await
+                .is_some()
+        );
+        assert!(
+            auth.authenticate_api_key(default_token)
+                .await
+                .unwrap()
+                .is_none()
+        );
         let (status, _, _, converted) = send(
             "PATCH",
             "/api/panel/api-keys/k-strict-1",
