@@ -898,7 +898,10 @@ async fn find_saved_endpoint_key(cp: &CpRoutesState, key_id: &str) -> Option<Sav
 // ---------------------------------------------------------------------------
 // 9 API-endpoint route handlers
 
-fn endpoint_supplier(body: &Value, owner: Option<&str>) -> Result<Option<Option<Value>>, Response> {
+pub(super) fn endpoint_supplier(
+    body: &Value,
+    owner: Option<&str>,
+) -> Result<Option<Option<Value>>, Response> {
     vm2_hostports::stores::parse_supplier_tag_input(body, owner, "manual", CpRoutesState::now_ms())
         .map(|(present, clear, tag)| present.then_some(if clear { None } else { tag }))
         .map_err(|e| {
@@ -909,15 +912,16 @@ fn endpoint_supplier(body: &Value, owner: Option<&str>) -> Result<Option<Option<
         })
 }
 
-fn save_endpoint_supplier(
-    cp: &CpRoutesState,
+pub(super) fn save_endpoint_supplier(
+    tags: &vm2_hostports::stores::SupplierTagStore,
     id: &str,
     change: Option<Option<Value>>,
+    body: &Value,
 ) -> Option<Value> {
     match change {
-        Some(Some(tag)) => cp.supplier_tags.set("endpoint", id, &tag),
-        Some(None) => cp.supplier_tags.remove("endpoint", id),
-        None => cp.supplier_tags.get("endpoint", id),
+        Some(Some(tag)) => tags.set_from_body("endpoint", id, &tag, body),
+        Some(None) => tags.remove("endpoint", id),
+        None => tags.get("endpoint", id),
     }
 }
 
@@ -1268,7 +1272,7 @@ async fn create_endpoint(
         .ok()
         .flatten()
         .unwrap_or(rec);
-    let saved_tag = save_endpoint_supplier(&cp, &ep_id, supplier);
+    let saved_tag = save_endpoint_supplier(&cp.supplier_tags, &ep_id, supplier, &body);
     cp.notify_topology_resync(
         "api_endpoints_create",
         &["api_endpoints", "api_endpoint_keys", "api_endpoint_models"],
@@ -1464,7 +1468,7 @@ async fn update_endpoint(
     }
 
     let saved = repo.get_hydrated(&id).await.ok().flatten().unwrap_or(rec);
-    let saved_tag = save_endpoint_supplier(&cp, &id, supplier);
+    let saved_tag = save_endpoint_supplier(&cp.supplier_tags, &id, supplier, &body);
     cp.notify_topology_resync(
         "api_endpoints_update",
         &["api_endpoints", "api_endpoint_keys", "api_endpoint_models"],

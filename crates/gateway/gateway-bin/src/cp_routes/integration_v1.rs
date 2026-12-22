@@ -494,28 +494,22 @@ fn pick_allowed(body: &Value, allowed: &[&str]) -> Value {
     Value::Object(out)
 }
 
-fn strip_package_response_secrets(value: &Value, depth: usize) -> Value {
-    if depth > 8 {
-        return value.clone();
-    }
+fn strip_package_response_secrets(value: &mut Value) {
     match value {
-        Value::Array(items) => Value::Array(
-            items
-                .iter()
-                .map(|item| strip_package_response_secrets(item, depth + 1))
-                .collect(),
-        ),
+        Value::Array(items) => items.iter_mut().for_each(strip_package_response_secrets),
         Value::Object(map) => {
-            let mut out = Map::new();
-            for (k, v) in map {
-                if PACKAGE_SECRET_KEYS.contains(&k.as_str()) {
-                    continue;
+            map.retain(|k, v| {
+                if PACKAGE_SECRET_KEYS
+                    .iter()
+                    .any(|secret| k.eq_ignore_ascii_case(secret))
+                {
+                    return false;
                 }
-                out.insert(k.clone(), strip_package_response_secrets(v, depth + 1));
-            }
-            Value::Object(out)
+                strip_package_response_secrets(v);
+                true
+            });
         }
-        _ => value.clone(),
+        _ => {}
     }
 }
 
@@ -573,22 +567,35 @@ fn redact_integration(value: &mut Value, read_keys: bool, proxy: bool, supplier:
         }
         Value::Object(map) => {
             map.retain(|key, val| {
-                let k = key.as_str();
+                let lower;
+                let k = if key.bytes().any(|b| b.is_ascii_uppercase()) {
+                    lower = key.to_ascii_lowercase();
+                    lower.as_str()
+                } else {
+                    key.as_str()
+                };
                 if matches!(
                     k,
                     "api_key"
+                        | "apikey"
+                        | "key_suffix"
+                        | "keysuffix"
                         | "headers"
                         | "custom_headers"
-                        | "customHeaders"
+                        | "customheaders"
                         | "proxy_url"
-                        | "proxyUrl"
+                        | "proxyurl"
                         | "proxy_user"
                         | "proxy_username"
+                        | "proxyusername"
+                        | "proxyuser"
                         | "proxy_pass"
                         | "proxy_password"
+                        | "proxypassword"
+                        | "proxypass"
                         | "supplier_email"
-                        | "supplierEmail"
-                ) || (!read_keys && k == "bound_keys")
+                        | "supplieremail"
+                ) || (!read_keys && matches!(k, "bound_keys" | "boundkeys"))
                     || (supplier && k == "email")
                     || (proxy
                         && matches!(
@@ -609,7 +616,7 @@ fn redact_integration(value: &mut Value, read_keys: bool, proxy: bool, supplier:
                 redact_integration(
                     val,
                     read_keys,
-                    proxy || matches!(k, "proxy" | "proxies" | "proxy_pool"),
+                    proxy || matches!(k, "proxy" | "proxies" | "proxy_pool" | "proxypool"),
                     supplier || matches!(k, "supplier" | "suppliers"),
                 );
                 true
@@ -1839,7 +1846,11 @@ fn apply_projection(
     match projector {
         None => data,
         Some(ResponseProjector::Overview) => project_overview(&data, &afo.get_view()),
-        Some(ResponseProjector::PackageSecrets) => strip_package_response_secrets(&data, 0),
+        Some(ResponseProjector::PackageSecrets) => {
+            let mut data = data;
+            strip_package_response_secrets(&mut data);
+            data
+        }
         Some(ResponseProjector::EndpointList) => {
             json!({"items":data["items"].as_array().cloned().unwrap_or_default()})
         }
@@ -1866,16 +1877,19 @@ fn normalize_envelope(
     unwrap_item: bool,
     afo: &AfoBackendModeStore,
 ) -> (StatusCode, Value) {
-    if payload.get("ok") == Some(&Value::Bool(false)) {
-        return (status, payload);
-    }
-    if status.as_u16() >= 400 {
-        if let Some(err) = payload.get("error") {
-            return (status, json!({ "ok": false, "error": err }));
-        }
+    // Proxy and upstream diagnostics can echo full URLs and headers. Keep only machine codes.
+    if status.as_u16() >= 400 || payload["ok"] == false {
+        let code = payload["error"]["code"]
+            .as_str()
+            .filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 80
+                    && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            })
+            .unwrap_or("request_failed");
         return (
             status,
-            json!({ "ok": false, "error": { "code": "request_failed", "message": "Request failed" } }),
+            json!({"ok":false,"error":{"code":code,"message":"Request failed"}}),
         );
     }
     // A Gemini list is several MiB. Move its values across the delegated response boundary.

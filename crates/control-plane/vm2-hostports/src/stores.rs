@@ -561,6 +561,16 @@ impl SupplierTagStore {
 
     /// `set(kind, id, tag)`.
     pub fn set(&self, kind: &str, id: &str, tag: &Value) -> Option<Value> {
+        self.set_from_body(kind, id, tag, tag)
+    }
+
+    /// Parsed tags use null for both absent and explicitly cleared email. Consult the original
+    /// body and merge against the latest tag under the same lock as publication.
+    pub fn set_from_body(&self, kind: &str, id: &str, tag: &Value, body: &Value) -> Option<Value> {
+        let has_email = body.get("supplier_email").is_some()
+            || body["supplier"].get("supplier_email").is_some()
+            || body["supplier"].get("email").is_some()
+            || body.get("email").is_some();
         let key = resource_tag_key(kind, id)?;
         let mut merged = Map::new();
         if let Value::Object(t) = tag {
@@ -569,10 +579,17 @@ impl SupplierTagStore {
             }
         }
         merged.insert("updated_at".into(), Value::from(now_iso(&self.now)));
-        let Some(normalized) = sanitize_stored_tag(Some(&Value::Object(merged)), self.now()) else {
+        let Some(mut normalized) = sanitize_stored_tag(Some(&Value::Object(merged)), self.now())
+        else {
             return self.remove(kind, id);
         };
         self.update(|store| {
+            if !has_email
+                && let Some(previous) = store.get(&key)
+                && previous["supplier_id"] == normalized["supplier_id"]
+            {
+                normalized["supplier_email"] = previous["supplier_email"].clone();
+            }
             store.insert(key, normalized.clone());
             Some(normalized)
         })
@@ -637,7 +654,7 @@ impl SupplierTagStore {
             if clear {
                 return Ok(self.remove(kind, id));
             }
-            return Ok(tag.and_then(|t| self.set(kind, id, &t)));
+            return Ok(tag.and_then(|t| self.set_from_body(kind, id, &t, body)));
         }
         if let Some(existing) = self.get(kind, id) {
             return Ok(Some(existing));
@@ -700,7 +717,7 @@ impl vm2_gemini_admin::collab::SupplierTags for GeminiSupplierTags {
                 self.0.remove("gemini", env_id);
                 return Ok(None);
             }
-            return Ok(tag.and_then(|t| self.0.set("gemini", env_id, &t)));
+            return Ok(tag.and_then(|t| self.0.set_from_body("gemini", env_id, &t, body)));
         }
         Ok(self.0.get("gemini", env_id))
     }

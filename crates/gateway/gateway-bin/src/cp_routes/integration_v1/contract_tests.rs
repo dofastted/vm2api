@@ -391,7 +391,7 @@ async fn vm_gemini_and_endpoint_get_then_patch_roundtrip_is_noop() {
         let data=match req.uri().path() {
             "/api/panel/vms"=>json!({"vms":[{"id":"a","machine":{"memory":2048},"owner_user_id":"u","status":"running","proxy":{"username":"secret","password":"secret"},"supplier":{"email":"secret"}}]}),
             "/api/panel/gemini"=>json!({"environments":[{"id":"a","weight":10,"computer_profile":{},"supplier_id":"s","supplier_email":"secret"}]}),
-            "/api/panel/api-endpoints"=>json!({"items":[{"id":"a","models":["m"],"headers":{"X-Private":"secret"},"supplier":{"supplier_email":"secret"},"api_key_entries":[{"id":"k","api_key":"secret","proxy_url":"socks5://secret:secret@host"}]}]}),
+            "/api/panel/api-endpoints"=>json!({"items":[{"id":"a","models":["m"],"HeAdErs":{"X-Private":"secret"},"Supplier":{"SuPPlier_Email":"secret","Email":"secret"},"PROXY":{"User":"secret","PASSWORD":"secret"},"api_key_entries":[{"id":"k","Api_Key":"secret","KEY_SUFFIX":"abcd","ProxyURL":"socks5://secret:secret@host"}]}]}),
             _=>Value::Null,
         };
         async move {axum::Json(json!({"ok":true,"data":data}))}
@@ -404,6 +404,7 @@ async fn vm_gemini_and_endpoint_get_then_patch_roundtrip_is_noop() {
     ] {
         let (_, list) = send(&rt, "GET", path, Value::Null).await;
         assert!(!list.to_string().contains("secret"), "{path}");
+        assert!(!list.to_string().contains("abcd"));
         let item = list["data"][field][0].clone();
         assert_eq!(item["id"], "a");
         let (status, reply) = send(&rt, "PATCH", &format!("{path}/a"), item.clone()).await;
@@ -422,6 +423,65 @@ async fn vm_gemini_and_endpoint_get_then_patch_roundtrip_is_noop() {
     }
     send(&rt, "PATCH", "vms/a", json!({"id":"a","name":"changed"})).await;
     assert_eq!(writes.load(Ordering::Relaxed), 1);
+    cleanup.await;
+}
+
+#[tokio::test]
+async fn endpoint_rename_preserves_omitted_email_and_masks_errors() {
+    use crate::cp_routes::api_endpoints::{endpoint_supplier, save_endpoint_supplier};
+    use vm2_hostports::stores::SupplierTagStore;
+    let Some(url) = test_pg_url() else { return };
+    let (store, _pool, cleanup) = dispatch_store(&url, "endpoint_rename").await;
+    let tags = Arc::new(SupplierTagStore::new(None, None, Arc::new(now_ms)));
+    tags.set(
+        "endpoint",
+        "e",
+        &json!({"supplier_id":"same","supplier_email":"hidden@test"}),
+    )
+    .unwrap();
+    let saved = tags.clone();
+    let panel = Router::new().fallback(move |req: Request<Body>| {
+        let tags = saved.clone();
+        async move {
+            if req.method() == HttpMethod::GET {
+                let item = json!({"id":"e","name":"old","supplier":tags.get("endpoint","e"),"supplier_id":"same"});
+                return (StatusCode::OK, axum::Json(json!({"ok":true,"items":[item]})));
+            }
+            let bytes = axum::body::to_bytes(req.into_body(),MAX_JSON_BODY).await.unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            if body["name"] == "error" {
+                let error = json!({"message":"socks5://secret:secret@host X-Private: secret",
+                    "details":"secret","code":"proxy_unavailable"});
+                return (StatusCode::BAD_REQUEST, axum::Json(json!({"ok":false,"error":error})));
+            }
+            let change = endpoint_supplier(&body,None).unwrap();
+            let tag = save_endpoint_supplier(&tags,"e",change,&body);
+            let item = json!({"name":body["name"],"supplier":tag});
+            (StatusCode::OK, axum::Json(json!({"ok":true,"item":item})))
+        }
+    });
+    let rt = runtime(store, panel);
+    let (_, mut list) = send(&rt, "GET", "api-endpoints", Value::Null).await;
+    let row = &mut list["data"]["items"][0];
+    assert!(row["supplier"].get("supplier_email").is_none());
+    row["name"] = json!("rename");
+    let (status, result) = send(&rt, "PATCH", "api-endpoints/e", row.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(result["data"]["name"], "rename");
+    assert_eq!(
+        tags.get("endpoint", "e").unwrap()["supplier_email"],
+        "hidden@test"
+    );
+    assert!(!result.to_string().contains("hidden@test"));
+    let (_, error) = send(&rt, "PATCH", "api-endpoints/e", json!({"name":"error"})).await;
+    assert_eq!(error["error"]["code"], "proxy_unavailable");
+    assert!(!error.to_string().contains("secret"));
+    row["supplier"]["supplier_email"] = Value::Null;
+    assert_eq!(
+        send(&rt, "PATCH", "api-endpoints/e", row.clone()).await.0,
+        StatusCode::OK
+    );
+    assert!(tags.get("endpoint", "e").unwrap()["supplier_email"].is_null());
     cleanup.await;
 }
 
