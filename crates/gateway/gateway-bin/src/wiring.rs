@@ -634,23 +634,31 @@ pub async fn refresh_topology_from_db(
     fleet: &dyn FleetSnapshotStore,
     engine: &SchedulerEngine,
 ) -> bool {
-    if engine.is_control_plane_bootstrapped() {
-        return false;
-    }
-    match store.load_topology_snapshot(fleet).await {
-        Ok(Some(snapshot)) => {
-            let applied = engine.hydrate_topology_from_db(snapshot);
-            if applied {
-                debug!("hydrated scheduler topology snapshot directly from PG18");
-            }
-            applied
-        }
-        Ok(None) => false,
+    match try_refresh_topology_from_db(store, fleet, engine).await {
+        Ok(applied) => applied,
         Err(e) => {
             debug!(error = %e, "refresh_topology_from_db failed");
             false
         }
     }
+}
+
+async fn try_refresh_topology_from_db(
+    store: &SchedulerPersistenceStore,
+    fleet: &dyn FleetSnapshotStore,
+    engine: &SchedulerEngine,
+) -> Result<bool, StoreError> {
+    if engine.is_control_plane_bootstrapped() {
+        return Ok(false);
+    }
+    let Some(snapshot) = store.load_topology_snapshot(fleet).await? else {
+        return Ok(false);
+    };
+    let applied = engine.hydrate_topology_from_db(snapshot);
+    if applied {
+        debug!("hydrated scheduler topology snapshot directly from PG18");
+    }
+    Ok(applied)
 }
 
 pub(crate) fn should_wake_metadata_sync(prefixes: &[String]) -> bool {
@@ -818,7 +826,7 @@ enum GeminiFetchPolicy {
     /// Drift rebuild or config retry: reuse cached view if freshly loaded within
     /// `GEMINI_HOST_LIST_FRESH_TTL`, and NEVER violate active failure backoff.
     ReuseIfFresh,
-    /// A scheduled retry or an explicit mutation must consult the host even during backoff.
+    /// Scheduled host retry, after its backoff expired.
     ForceRetryProbe,
     /// Standby promotion (`SIGUSR2`): reuse cached view if freshly loaded within
     /// `GEMINI_HOST_LIST_FRESH_TTL`, respect active failure backoff, and cap any fresh probe
@@ -859,6 +867,14 @@ impl ConfigRetryState {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum GeminiRefresh {
+    #[default]
+    Current,
+    Requested,
+    AwaitingInventory,
+}
+
 /// Retains the last authoritative Gemini host `/list` snapshot across transient `control.sock`
 /// failures (timeout, refused, IO/HTTP/JSON error) with bounded exponential backoff, matching
 /// legacy Node `GeminiScheduler.listEnvironments()` so high-density Gemini nodes are never
@@ -868,6 +884,7 @@ impl ConfigRetryState {
 /// failures never extend the upstream inventory's maximum age.
 #[derive(Clone, Debug, Default)]
 struct GeminiHostCache {
+    refresh: GeminiRefresh,
     inventory: GeminiHostInventory,
     last_loaded_at: Option<tokio::time::Instant>,
     next_retry_at_ms: u64,
@@ -1600,6 +1617,7 @@ impl RustTopologyController {
         let slot_env = SlotEnv::from_process();
         let run_root = slot_env.trimmed("KIN_SLOT_RUN_ROOT");
         let initial_ver = engine.config_snapshot().config_version();
+        engine.begin_startup_hydration();
         Self {
             inner: Arc::new(RustTopologyInner {
                 project_root,
@@ -1664,11 +1682,18 @@ impl RustTopologyController {
             .to_owned();
         let day_key = resolve_day_key_in_tz(now_u64, &reset_tz);
 
-        let should_fetch_gemini =
-            self.inner
-                .gemini_host
-                .lock()
-                .should_fetch(now_u64, now_instant, gemini_policy);
+        let should_fetch_gemini = {
+            let mut cache = self.inner.gemini_host.lock();
+            if cache.refresh == GeminiRefresh::Requested {
+                // Consume the one-shot bypass before awaiting I/O. A second mutation
+                // during the fetch must invalidate even a successful older response.
+                cache.refresh = GeminiRefresh::AwaitingInventory;
+                cache.last_loaded_at = None;
+                true
+            } else {
+                cache.should_fetch(now_u64, now_instant, gemini_policy)
+            }
+        };
         let gemini_timeout = {
             let base = resolve_gemini_host_list_timeout();
             if gemini_policy == GeminiFetchPolicy::Promotion {
@@ -1704,10 +1729,15 @@ impl RustTopologyController {
         // error) updates cache freshness and backoff even when PG metadata fails in the same cycle.
         let (gemini_host_opt, gemini_retry) = {
             let mut cache = self.inner.gemini_host.lock();
-            match gemini_fetch_opt {
+            let resolved = match gemini_fetch_opt {
                 Some(fetch) => {
                     let (view, transient_stage, retry_sched) =
                         cache.apply_fetch(fetch, current_epoch_ms(), tokio::time::Instant::now());
+                    if transient_stage.is_none()
+                        && cache.refresh == GeminiRefresh::AwaitingInventory
+                    {
+                        cache.refresh = GeminiRefresh::Current;
+                    }
                     if let Some(stage) = transient_stage {
                         let retained_envs = view.as_ref().map_or(0, |v| v.environments.len());
                         warn!(
@@ -1716,13 +1746,23 @@ impl RustTopologyController {
                             retained_envs,
                             consecutive_errors = cache.consecutive_errors,
                             retry_in_ms = retry_sched.map_or(0, |(_, d)| d),
-                            "rust topology: gemini control.sock /list transient error; retaining cached environments"
+                            "rust topology: gemini control.sock /list transient error"
                         );
                     }
                     (view, retry_sched)
                 }
                 None => (cache.cached_view(), cache.pending_retry()),
+            };
+            if cache.refresh != GeminiRefresh::Current {
+                // No topology, scope accounts or telemetry may mix a pre-mutation
+                // inventory with new owners/preferences, even on a later config retry.
+                return Err(PgGatherError {
+                    failed_query: "gemini_host_list",
+                    error: "waiting for post-mutation inventory".into(),
+                    now_u64,
+                });
             }
+            resolved
         };
 
         // Fail closed on ANY PG topology query error (including `daily_sessions_used` and
@@ -2084,12 +2124,11 @@ impl RustTopologyController {
     }
 
     async fn sync_topology(&self, reason: &str) -> bool {
-        let policy = if reason == "resync_wake" {
-            GeminiFetchPolicy::ForceRetryProbe
-        } else {
-            GeminiFetchPolicy::Normal
-        };
-        self.sync_topology_with_policy(reason, policy).await
+        if reason == "resync_wake" {
+            self.inner.gemini_host.lock().refresh = GeminiRefresh::Requested;
+        }
+        self.sync_topology_with_policy(reason, GeminiFetchPolicy::Normal)
+            .await
     }
 
     async fn sync_topology_with_policy(
@@ -2117,7 +2156,7 @@ impl RustTopologyController {
                     reason,
                     failed_query = err.failed_query,
                     error = %err.error,
-                    "rust topology: PG metadata query failed; aborting snapshot rebuild fail-closed and scheduling config retry"
+                    "rust topology: input unavailable; preserving snapshot and scheduling config retry"
                 );
                 self.mark_config_dirty(err.now_u64);
                 return false;
@@ -2205,6 +2244,9 @@ impl RustTopologyController {
                 gs.sync_standalone_envs_to_scheduler(&self.inner.engine);
             }
             let updated = self.push_telemetry(&gathered, false);
+            if first {
+                self.inner.engine.finish_startup_hydration();
+            }
             info!(
                 reason,
                 config_version = res.config_version,
@@ -2262,7 +2304,7 @@ impl RustTopologyController {
                 warn!(
                     failed_query = err.failed_query,
                     error = %err.error,
-                    "rust topology: PG metadata query failed during tick; preserving live snapshot and scheduling config retry"
+                    "rust topology: input unavailable during tick; preserving snapshot and scheduling config retry"
                 );
                 self.mark_config_dirty(err.now_u64);
                 return;
@@ -3486,7 +3528,7 @@ impl WiredGatewayRuntime {
             }
         };
 
-        // Best-effort startup hydration: always establish authoritative topology & `self.nodes`
+        // Establish authoritative topology & `self.nodes` behind the admission barrier
         // BEFORE hydrating the 5 persisted scheduler tables (including `credential_health_states`)
         // so credential locks, routing hints, and daily reset timezones apply immediately on restart.
         let _ = refresh_price_catalog_from_db(&store.scheduler_store, &price_catalog).await;
@@ -3501,32 +3543,24 @@ impl WiredGatewayRuntime {
                 (!rust_control_plane).then(|| Arc::clone(&direct_dialer)),
                 google_ai_plan_store.clone(),
             );
-            if !controller.sync_topology("startup").await {
-                if let Some(ref gs) = google_ai_plan_store {
-                    gs.sync_standalone_envs_to_scheduler(&engine);
-                }
-            }
+            controller.sync_topology("startup").await;
             Some(controller)
         } else {
-            let _ = refresh_topology_from_db(
+            engine.begin_startup_hydration();
+            try_refresh_topology_from_db(
                 &store.scheduler_store,
                 store.runtime_view.as_ref(),
                 &engine,
             )
-            .await;
+            .await?;
             if let Some(ref gs) = google_ai_plan_store {
                 gs.sync_standalone_envs_to_scheduler(&engine);
             }
+            hydrate_scheduler_state_from_store(&engine, &store.scheduler_store, "startup").await?;
+            let _ = sync_runtime_vm_telemetry(store.runtime_view.as_ref(), &engine);
+            engine.finish_startup_hydration();
             None
         };
-        if !rust_topology_owner {
-            if let Err(e) =
-                hydrate_scheduler_state_from_store(&engine, &store.scheduler_store, "startup").await
-            {
-                warn!(error = %e, "best-effort startup scheduler state hydration failed");
-            }
-            let _ = sync_runtime_vm_telemetry(store.runtime_view.as_ref(), &engine);
-        }
 
         let cache_sink: Arc<dyn CacheInvalidationSink> =
             Arc::new(StoreCacheInvalidationSink::new(store.cache.clone()));
@@ -3698,7 +3732,7 @@ impl WiredGatewayRuntime {
                                 if *rx.borrow() {
                                     break;
                                 }
-                                let _ = controller.sync_topology("resync_wake").await;
+                                let _ = controller.sync_topology("metadata_wake").await;
                             }
                             _ = ticker.tick() => {
                                 if *rx.borrow() {
@@ -3979,8 +4013,18 @@ impl WiredGatewayRuntime {
             {
                 let wake = Arc::clone(&metadata_wake);
                 let topo_wake = topology_resync_wake.clone();
+                let topology = rust_topology_controller
+                    .as_ref()
+                    .map(|c| Arc::downgrade(&c.inner));
                 store.cache.register_listener(move |prefixes, _reason| {
                     if should_wake_metadata_sync(prefixes) {
+                        if let Some(inner) = topology.as_ref().and_then(std::sync::Weak::upgrade)
+                            && prefixes
+                                .iter()
+                                .any(|p| p.starts_with("entity:gemini") || p.starts_with("gemini"))
+                        {
+                            inner.gemini_host.lock().refresh = GeminiRefresh::Requested;
+                        }
                         wake.notify_one();
                         if let Some(ref tw) = topo_wake {
                             tw.notify_one();
@@ -4182,15 +4226,31 @@ impl WiredGatewayRuntime {
             {
                 return Err("standby topology sync failed before scheduler hydration");
             }
-        } else if !self.engine.is_control_plane_bootstrapped() {
-            let _ = refresh_topology_from_db(
+        } else if !self.engine.is_control_plane_bootstrapped()
+            && !refresh_topology_from_db(
                 &self.store.scheduler_store,
                 self.store.runtime_view.as_ref(),
                 &self.engine,
             )
-            .await;
+            .await
+            && !self.engine.is_control_plane_bootstrapped()
+        {
+            return Err("standby Node topology unavailable before scheduler hydration");
         }
         Ok(())
+    }
+
+    pub(crate) fn gemini_resync_callback(
+        &self,
+        wake: crate::cp_wire::slots::ResyncCallback,
+    ) -> crate::cp_wire::slots::ResyncCallback {
+        let controller = self.rust_topology_controller.clone();
+        Arc::new(move |reason| {
+            if let Some(controller) = &controller {
+                controller.inner.gemini_host.lock().refresh = GeminiRefresh::Requested;
+            }
+            wake(reason);
+        })
     }
 
     /// Trigger an immediate `vm2-schedcfg` topology + full telemetry resync (no-op in `node` mode).
@@ -5832,6 +5892,7 @@ mod tests {
     }
 
     struct MockTopologyState {
+        hydration_error: Option<&'static str>,
         hydrated_versions: Vec<u64>,
         routing_raw: Value,
         owners_res: Result<Vec<(String, String)>, String>,
@@ -5854,6 +5915,7 @@ mod tests {
             prefs: Option<Value>,
         ) -> Self {
             Self {
+                hydration_error: None,
                 hydrated_versions: Vec::new(),
                 routing_raw: Value::Object(Map::new()),
                 owners_res: Ok(owners),
@@ -5887,10 +5949,15 @@ mod tests {
     #[async_trait::async_trait]
     impl TopologyDataPort for MockTopologyPort {
         async fn hydrate_startup(&self, engine: &SchedulerEngine) -> Result<(), String> {
-            self.state
-                .lock()
+            assert!(!engine.health().bootstrapped);
+            assert!(engine.live_snapshot().nodes.is_empty());
+            let mut state = self.state.lock();
+            state
                 .hydrated_versions
                 .push(engine.config_snapshot().config_version());
+            if let Some(error) = state.hydration_error {
+                return Err(error.into());
+            }
             Ok(())
         }
 
@@ -6043,7 +6110,7 @@ mod tests {
             st.gemini_fetch = GeminiHostListFetch::TransientError("timeout");
             st.owners_res = Err("pg owners timeout".into());
         }
-        assert!(!ctrl.sync_topology("resync_wake").await);
+        assert!(!ctrl.sync_topology("metadata_wake").await);
         assert!(ctrl.inner.config_retry.lock().dirty);
         let snap_after_owner_err = engine.config_snapshot();
         assert!(Arc::ptr_eq(
@@ -6138,6 +6205,130 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_startup_hydration_blocks_acquire_until_penalties_and_locks_load() {
+        use scheduler_proto::{AcquireRequest, ApiKeyScope, ModelFamily, ScheduleError};
+        let tmp = std::env::temp_dir().join(format!("topology-hydrate-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(tmp.join("vms")).unwrap();
+        let port = Arc::new(MockTopologyPort {
+            state: Mutex::new(MockTopologyState::healthy_with(
+                vec![make_test_gemini_env("first")],
+                vec![],
+                None,
+            )),
+        });
+        let (ctrl, engine) = make_test_controller(&tmp, port.clone(), 20);
+        let request = AcquireRequest {
+            request_id: "hydrate-first".into(),
+            attempt_no: 1,
+            controller_epoch: "ep".into(),
+            origin_pool_id: "__virtual_gemini__".into(),
+            api_key_scope: ApiKeyScope {
+                api_key_id: "test".into(),
+                owner_id: Some("__platform__".into()),
+                allowed_pool_ids: vec!["__virtual_gemini__".into()],
+                ..Default::default()
+            },
+            model: "gemini-2.5-pro".into(),
+            model_family: ModelFamily::Gemini,
+            protocol: "google".into(),
+            session_id: "first".into(),
+            no_queue: true,
+            ..Default::default()
+        };
+        for table in ["scheduler_node_penalties", "credential_health_states"] {
+            port.state.lock().hydration_error = Some(table);
+            assert!(!ctrl.sync_topology("startup").await);
+            assert!(ctrl.inner.config_retry.lock().dirty);
+            assert!(!engine.health().bootstrapped);
+            assert!(engine.live_snapshot().nodes.is_empty());
+            assert!(matches!(
+                engine.acquire(request.clone()).await,
+                Err(ScheduleError::NotBootstrapped)
+            ));
+        }
+        port.state.lock().hydration_error = None;
+        ctrl.inner.config_retry.lock().retry_at_ms = 0;
+        ctrl.tick().await;
+        assert!(engine.health().bootstrapped);
+        assert!(engine.acquire(request).await.is_ok());
+        assert_eq!(port.state.lock().hydrated_versions.len(), 3);
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn forced_list_timeout_preserves_owner_and_disabled_snapshot_until_host_recovers() {
+        let tmp = std::env::temp_dir().join(format!("topology-timeout-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(tmp.join("vms")).unwrap();
+        let port = Arc::new(MockTopologyPort {
+            state: Mutex::new(MockTopologyState::healthy_with(
+                vec![
+                    make_test_gemini_env("gone"),
+                    make_test_gemini_env("disabled"),
+                ],
+                vec![("gone".into(), "tenant".into())],
+                Some(serde_json::json!({"disabled":{"schedulable":false}})),
+            )),
+        });
+        let (ctrl, engine) = make_test_controller(&tmp, port.clone(), 20);
+        assert!(ctrl.sync_topology("startup").await);
+        let published = engine.config_snapshot();
+        let accounts = port.state.lock().scope_accounts.clone();
+        {
+            let mut state = port.state.lock();
+            state.owners_res = Ok(vec![]);
+            state.prefs_res = Ok(None);
+            state.gemini_fetch = GeminiHostListFetch::TransientError("timeout");
+        }
+        assert!(!ctrl.sync_topology("resync_wake").await);
+        assert!(!ctrl.sync_topology("metadata_wake").await);
+        ctrl.inner.config_retry.lock().retry_at_ms = 0;
+        ctrl.tick().await;
+        assert_eq!(port.state.lock().gemini_fetch_count, 2);
+        assert!(Arc::ptr_eq(&published, &engine.config_snapshot()));
+        assert_eq!(port.state.lock().scope_accounts, accounts);
+        let gone = published
+            .raw
+            .nodes
+            .iter()
+            .find(|n| n.node_id == "gone")
+            .unwrap();
+        assert_eq!(gone.owner_id.as_deref(), Some("tenant"));
+        assert!(
+            engine
+                .live_snapshot()
+                .nodes
+                .iter()
+                .any(|n| n.node_key == "gemini_env:disabled" && !n.schedulable)
+        );
+        let mut disabled = make_test_gemini_env("disabled");
+        disabled["enabled"] = Value::Bool(false);
+        port.state.lock().gemini_fetch = GeminiHostListFetch::Loaded(GeminiHostListView {
+            environments: vec![disabled],
+            payload_mode_subscription: false,
+            oauth_runtime_issue: false,
+        });
+        ctrl.inner.gemini_host.lock().next_retry_at_ms = 1;
+        ctrl.tick().await;
+        assert!(!ctrl.inner.config_retry.lock().dirty);
+        assert!(
+            !port
+                .state
+                .lock()
+                .scope_accounts
+                .contains_key("gemini_env:gone")
+        );
+        assert!(
+            !engine
+                .config_snapshot()
+                .raw
+                .nodes
+                .iter()
+                .any(|n| n.node_id == "gone" || (n.node_id == "disabled" && n.enabled))
+        );
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[tokio::test]
     async fn explicit_resync_reloads_deleted_environment_during_host_backoff() {
         let tmp = std::env::temp_dir().join(format!("topology-wake-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(tmp.join("vms")).unwrap();
@@ -6218,7 +6409,7 @@ mod tests {
             st.pools_res = Err("pg blip".into());
             st.gemini_fetch = GeminiHostListFetch::TransientError("connect");
         }
-        assert!(!ctrl.sync_topology("resync_wake").await);
+        assert!(!ctrl.sync_topology("metadata_wake").await);
         assert_eq!(port.state.lock().gemini_fetch_count, 2);
         assert!(ctrl.inner.config_retry.lock().dirty);
         assert!(ctrl.inner.gemini_host.lock().pending_retry().is_some());
