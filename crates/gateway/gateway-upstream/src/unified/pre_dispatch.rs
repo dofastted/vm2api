@@ -1429,61 +1429,45 @@ impl FailoverRunner {
         Ok(UnifiedExecutionOutcome::Immediate(rendered))
     }
 
-    pub(super) fn resolve_codex_file_pin(
+    /// Slot holding the Codex files this request references. Unknown IDs pass here because the
+    /// request may still go to an API endpoint; sending them to a Codex account is refused later.
+    pub(super) async fn resolve_codex_file_pin(
         &self,
         ctx: &UnifiedRequestContext,
         inbound_body_json: &Value,
         inbound_proto: WireProtocol,
         model_family: ModelFamily,
     ) -> Result<Option<NodeKey>, UnifiedExecutionOutcome> {
-        let mut file_pinned_node_key: Option<NodeKey> = None;
-        for fid in crate::codex_uds::extract_referenced_file_ids(inbound_body_json) {
-            match self
-                .codex_file_registry()
-                .lookup_checked(&fid, ctx.api_key.id.as_str())
-            {
-                crate::codex_uds::CodexFileLookupResult::NotTracked => {}
-                crate::codex_uds::CodexFileLookupResult::ForbiddenOwner => {
-                    let err = CanonicalStreamError {
-                        code: CompactString::const_new("file_access_denied"),
-                        message: format!(
-                            "Referenced file_id '{fid}' does not belong to this API key"
-                        ),
-                        status: 403,
-                        retryable: false,
+        if model_family != ModelFamily::Openai {
+            return Ok(None);
+        }
+        let (body, _) =
+            gateway_proto::session_identity::unwrap_ws_response_envelope(inbound_body_json);
+        let file_ids = crate::codex_uds::extract_referenced_file_ids(body);
+        match self
+            .codex_file_registry()
+            .resolve_owner(&file_ids, ctx.api_key.id.as_str(), true)
+            .await
+        {
+            Ok(owner) => Ok(owner.map(|owner| owner.node_key)),
+            Err(err) => {
+                let status = err.http_status();
+                let (code, message) = match err {
+                    GatewayError::Blocked { code, message, .. } => (code, message),
+                    other => (CompactString::const_new("api_error"), other.to_string()),
+                };
+                Err(UnifiedExecutionOutcome::Immediate(write_error_as(
+                    inbound_proto,
+                    &CanonicalStreamError {
+                        code,
+                        message,
+                        status,
+                        retryable: status == 503,
                         is_context_length_exceeded: false,
-                    };
-                    return Err(UnifiedExecutionOutcome::Immediate(write_error_as(
-                        inbound_proto,
-                        &err,
-                    )));
-                }
-                crate::codex_uds::CodexFileLookupResult::Owned(rec) => {
-                    if let Some(ref existing) = file_pinned_node_key {
-                        if *existing != rec.node_key {
-                            let err = CanonicalStreamError {
-                                code: CompactString::const_new("conflicting_file_accounts"),
-                                message: "Referenced file_ids belong to different Codex accounts and cannot be combined in one request".to_owned(),
-                                status: 400,
-                                retryable: false,
-                                is_context_length_exceeded: false,
-                            };
-                            return Err(UnifiedExecutionOutcome::Immediate(write_error_as(
-                                inbound_proto,
-                                &err,
-                            )));
-                        }
-                    } else {
-                        file_pinned_node_key = Some(rec.node_key);
-                    }
-                }
+                    },
+                )))
             }
         }
-        Ok(if model_family == ModelFamily::Openai {
-            file_pinned_node_key
-        } else {
-            None
-        })
     }
 
     pub(super) fn evaluate_unified_admission<'a>(
@@ -1706,7 +1690,7 @@ impl FailoverRunner {
         })
     }
 
-    pub(super) fn prepare_unified_loop_policy<'a>(
+    pub(super) async fn prepare_unified_loop_policy<'a>(
         &self,
         input: UnifiedLoopPolicyInput<'a>,
     ) -> Result<UnifiedLoopPolicy<'a>, UnifiedExecutionOutcome> {
@@ -1767,8 +1751,9 @@ impl FailoverRunner {
             .cloned()
             .unwrap_or_else(|| CompactString::from(uuid::Uuid::new_v4().to_string()));
 
-        let active_file_pin =
-            self.resolve_codex_file_pin(ctx, inbound_body_json, inbound_proto, model_family)?;
+        let codex_file_pin = self
+            .resolve_codex_file_pin(ctx, inbound_body_json, inbound_proto, model_family)
+            .await?;
 
         let pinned_node_key = if panel_diagnostics {
             resolve_pinned_node_key(&ctx.headers, model_family, self.fleet_store().as_ref())
@@ -1778,9 +1763,9 @@ impl FailoverRunner {
         let codex_response_owner = previous_metadata.and_then(|meta| meta.codex_owner.as_ref());
         if let Some(owner) = codex_response_owner {
             if model_family != ModelFamily::Openai
-                || active_file_pin
+                || codex_file_pin
                     .as_ref()
-                    .is_some_and(|key| key != owner.node_key)
+                    .is_some_and(|key| *key != owner.node_key)
                 || pinned_node_key
                     .as_ref()
                     .is_some_and(|key| key != owner.node_key)
@@ -1789,7 +1774,7 @@ impl FailoverRunner {
             }
         }
         let codex_slot_pin =
-            active_file_pin.or_else(|| codex_response_owner.map(|owner| owner.node_key.clone()));
+            codex_file_pin.or_else(|| codex_response_owner.map(|owner| owner.node_key.clone()));
         let effective_node_cap = if pinned_node_key.is_some() || codex_slot_pin.is_some() {
             1
         } else {

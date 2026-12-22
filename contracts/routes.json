@@ -187,6 +187,39 @@
   },
   {
    "method": "POST",
+   "path": "/v1/openai/backend-api/files",
+   "aliases": [],
+   "group": "inference",
+   "node_impl": "rust-only (crates/gateway/gateway-bin/src/cp_routes/codex_video.rs)",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "POST",
+   "path": "/v1/openai/backend-api/files/:file_id/uploaded",
+   "aliases": [],
+   "group": "inference",
+   "node_impl": "rust-only (crates/gateway/gateway-bin/src/cp_routes/codex_video.rs)",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "POST",
+   "path": "/v1/openai/backend-api/ps/mcp",
+   "aliases": [],
+   "group": "inference",
+   "node_impl": "rust-only (crates/gateway/gateway-bin/src/cp_routes/codex_video.rs)",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "POST",
    "path": "/v1/realtime/calls",
    "aliases": [
     "/realtime/calls"
