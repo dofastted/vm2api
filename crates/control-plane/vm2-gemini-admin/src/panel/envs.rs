@@ -771,7 +771,7 @@ impl GeminiPanel {
         .map_err(|_| PanelError::host("gemini_host_timeout", 504))?
         .map_err(|_| PanelError::host("gemini_host_unavailable", 503))?;
         let panel = self.clone();
-        tokio::task::spawn_blocking(move || {
+        vm2_panel::swr::spawn_blocking_load(move || {
             let _permit = permit;
             work(&panel)
         })
@@ -946,7 +946,7 @@ impl GeminiPanel {
     fn register_load(self: &Arc<Self>, st: &mut InvState, forced: bool) -> SharedLoad {
         let (epoch, seq) = st.next_ticket();
         let me = self.clone();
-        let task = tokio::spawn(async move {
+        let task = vm2_panel::swr::spawn_load(async move {
             let _guard = InflightGuard {
                 panel: me.clone(),
                 seq,

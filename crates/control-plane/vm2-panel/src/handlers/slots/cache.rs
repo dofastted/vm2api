@@ -380,7 +380,7 @@ impl ListCache {
                     let load = loader();
                     let this = self.clone();
                     let k = key.to_owned();
-                    tokio::spawn(async move {
+                    crate::swr::spawn_load(async move {
                         let mut guard = FlightCleanup {
                             cache: this.clone(),
                             key: k.clone(),
@@ -389,7 +389,7 @@ impl ListCache {
                             armed: true,
                         };
                         let res = match load.await {
-                            Ok(value) => tokio::task::spawn_blocking(move || Built::new(value))
+                            Ok(value) => crate::swr::spawn_blocking_load(move || Built::new(value))
                                 .await
                                 .map_err(|e| e.to_string()),
                             Err(e) => Err(e),
@@ -411,7 +411,7 @@ impl ListCache {
                 let load = loader();
                 let this = self.clone();
                 let k = key.to_owned();
-                tokio::spawn(async move {
+                crate::swr::spawn_load(async move {
                     let mut guard = FlightCleanup {
                         cache: this.clone(),
                         key: k.clone(),
@@ -420,7 +420,7 @@ impl ListCache {
                         armed: true,
                     };
                     let res = match load.await {
-                        Ok(value) => tokio::task::spawn_blocking(move || Built::new(value))
+                        Ok(value) => crate::swr::spawn_blocking_load(move || Built::new(value))
                             .await
                             .map_err(|e| e.to_string()),
                         Err(e) => Err(e),

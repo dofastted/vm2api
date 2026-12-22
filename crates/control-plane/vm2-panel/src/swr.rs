@@ -20,6 +20,38 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use vm2_store::jscompat_local::number_to_string;
 
+tokio::task_local! {
+    static BUILD_PERMIT: Arc<tokio::sync::OwnedSemaphorePermit>;
+}
+
+/// Detached panel loaders must retain admission even when their HTTP waiter disconnects.
+pub fn admitted_build<T>(
+    permit: tokio::sync::OwnedSemaphorePermit,
+    build: impl Future<Output = T>,
+) -> impl Future<Output = T> {
+    BUILD_PERMIT.scope(Arc::new(permit), build)
+}
+
+pub fn spawn_load<T: Send + 'static>(
+    load: impl Future<Output = T> + Send + 'static,
+) -> tokio::task::JoinHandle<T> {
+    match BUILD_PERMIT.try_with(Arc::clone) {
+        Ok(permit) => tokio::spawn(BUILD_PERMIT.scope(permit, load)),
+        Err(_) => tokio::spawn(load),
+    }
+}
+
+/// A submitted blocking job may outlive even the loader's own timeout.
+pub fn spawn_blocking_load<T: Send + 'static>(
+    load: impl FnOnce() -> T + Send + 'static,
+) -> tokio::task::JoinHandle<T> {
+    let permit = BUILD_PERMIT.try_with(Arc::clone).ok();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        load()
+    })
+}
+
 /// Optional external cache metrics provider (e.g. `gateway-store`'s live L1 + dual-Redis L2 cache)
 /// injected by the host runtime so `GET /api/panel/database/metrics` reports real Redis L2 state
 /// (`mode`, `l2_redis`, optional `l2_redis_state`, `dual_redis`, and ping latency).
@@ -423,7 +455,7 @@ impl PanelCache {
             let me = self.clone();
             let key = key.to_owned();
             let loader = loader.clone();
-            tokio::spawn(async move {
+            spawn_load(async move {
                 if let Ok(v) = loader().await {
                     let v = Arc::new(v);
                     let etag = compute_etag(&v);

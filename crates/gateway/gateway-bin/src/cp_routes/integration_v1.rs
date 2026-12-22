@@ -2045,6 +2045,7 @@ struct ListVariant {
     etag: String,
     br: WireCell<Option<Bytes>>,
     gzip: WireCell<Option<Bytes>>,
+    registration: Option<VariantRegistration>,
     #[cfg(test)]
     compressions: Arc<AtomicUsize>,
 }
@@ -2052,8 +2053,11 @@ struct ListVariant {
 impl ListVariant {
     fn build(body: &Value, fields: &[String]) -> Self {
         let projected = (!fields.is_empty()).then(|| project_list_fields(body, fields));
-        let raw =
-            Bytes::from(serde_json::to_vec(projected.as_ref().unwrap_or(body)).unwrap_or_default());
+        let raw = Bytes::from(
+            serde_json::to_vec(projected.as_ref().unwrap_or(body))
+                .unwrap_or_default()
+                .into_boxed_slice(),
+        );
         let hash = sha256_hex(&raw);
         let etag = format!("W/\"{}\"", &hash[..22.min(hash.len())]);
         Self {
@@ -2061,6 +2065,7 @@ impl ListVariant {
             etag,
             br: WireCell::default(),
             gzip: WireCell::default(),
+            registration: None,
             #[cfg(test)]
             compressions: Arc::default(),
         }
@@ -2094,12 +2099,17 @@ impl ListVariant {
             _ => return Ok(None),
         };
         let raw = self.raw.clone();
+        let registration = self.registration.clone();
         #[cfg(test)]
         let compressions = self.compressions.clone();
         cell.get_or_build(budget, move || {
             #[cfg(test)]
             compressions.fetch_add(1, Ordering::SeqCst);
-            compress_body(&raw, enc)
+            let payload = compress_body(&raw, enc)?;
+            if let Some(registration) = registration {
+                registration.charge(payload.len());
+            }
+            Some(payload)
         })
         .await
     }
@@ -2122,7 +2132,7 @@ fn compress_body(payload: &[u8], enc: &str) -> Option<Bytes> {
         }
         _ => return None,
     };
-    (!out.is_empty()).then(|| Bytes::from(out))
+    (!out.is_empty()).then(|| Bytes::from(out.into_boxed_slice()))
 }
 
 /// The item keys of a list body (`None` = no list array, so `?fields=` leaves it whole).
@@ -2161,9 +2171,25 @@ fn canonical_fields(requested: &[String], known: Option<&BTreeSet<String>>) -> V
 
 type VariantSlot = Arc<WireCell<Arc<ListVariant>>>;
 
+/// Weak identities keep a late compression from charging a replacement with the same fields.
+#[derive(Clone)]
+struct VariantRegistration {
+    table: std::sync::Weak<VariantTable>,
+    slot: std::sync::Weak<WireCell<Arc<ListVariant>>>,
+    key: Arc<str>,
+}
+
+impl VariantRegistration {
+    fn charge(&self, bytes: usize) {
+        if let (Some(table), Some(slot)) = (self.table.upgrade(), self.slot.upgrade()) {
+            table.charge(&self.key, &slot, bytes);
+        }
+    }
+}
+
 struct VariantRec {
     slot: VariantSlot,
-    /// Bytes charged once built (raw plus worst-case `br` and `gzip` copies).
+    /// Actual serialized bytes, plus each encoding as its single-flight job finishes.
     charged: usize,
     used: u64,
 }
@@ -2244,26 +2270,29 @@ impl VariantTable {
         else {
             return false;
         };
-        if let Some(rec) = set.recs.remove(&victim) {
-            set.bytes -= rec.charged;
-            self.total.fetch_sub(rec.charged, Ordering::Relaxed);
-        }
+        self.remove(set, &victim);
         true
     }
 
-    /// Charge a freshly built variant once. Older variants make room first; one that still does
-    /// not fit the whole-cache budget is answered but not kept.
+    fn remove(&self, set: &mut VariantSet, key: &str) {
+        if let Some(rec) = set.recs.remove(key) {
+            set.bytes -= rec.charged;
+            self.total.fetch_sub(rec.charged, Ordering::Relaxed);
+        }
+    }
+
+    /// Each wire job charges its output exactly once. Reject the entire variant on overflow.
     fn charge(&self, key: &str, slot: &VariantSlot, bytes: usize) {
         let mut set = self.set.lock();
         if !set
             .recs
             .get(key)
-            .is_some_and(|r| Arc::ptr_eq(&r.slot, slot) && r.charged == 0)
+            .is_some_and(|r| Arc::ptr_eq(&r.slot, slot))
         {
             return;
         }
         if bytes > READ_CACHE_MAX_ENTRY_BYTES {
-            set.recs.remove(key);
+            self.remove(&mut set, key);
             return;
         }
         while (set.bytes + bytes > READ_CACHE_MAX_ENTRY_BYTES
@@ -2271,7 +2300,7 @@ impl VariantTable {
             && self.evict_lru(&mut set, key)
         {}
         if set.bytes + bytes > READ_CACHE_MAX_ENTRY_BYTES {
-            set.recs.remove(key);
+            self.remove(&mut set, key);
             return;
         }
         let fits = self
@@ -2281,12 +2310,12 @@ impl VariantTable {
             })
             .is_ok();
         if !fits {
-            set.recs.remove(key);
+            self.remove(&mut set, key);
             return;
         }
         set.bytes += bytes;
         if let Some(rec) = set.recs.get_mut(key) {
-            rec.charged = bytes;
+            rec.charged += bytes;
         }
     }
 }
@@ -2319,10 +2348,20 @@ impl CachedListEntry {
         slot.get_or_build(budget, move || {
             #[cfg(test)]
             table.builds.fetch_add(1, Ordering::SeqCst);
-            let variant = Arc::new(ListVariant::build(&body, &fields));
-            // Account for retained bytes even if every caller has disconnected.
-            table.charge(&key, &registered, variant.raw.len().saturating_mul(3));
-            variant
+            let mut variant = ListVariant::build(&body, &fields);
+            let registration = VariantRegistration {
+                table: Arc::downgrade(&table),
+                slot: Arc::downgrade(&registered),
+                key: Arc::from(key),
+            };
+            let overhead = size_of::<ListVariant>()
+                + size_of::<VariantRec>()
+                + size_of::<String>()
+                + registration.key.len() * 2
+                + variant.etag.capacity();
+            registration.charge(variant.raw.len() + overhead);
+            variant.registration = Some(registration);
+            Arc::new(variant)
         })
         .await
     }
@@ -2561,7 +2600,7 @@ fn schedule_list(
         };
         let deadline =
             tokio::time::Instant::now() + std::time::Duration::from_millis(READ_CACHE_BUILD_MS);
-        let _permit = match admission {
+        let permit = match admission {
             Admission::Active(permit) => permit,
             Admission::Queued(queued) => {
                 let wait = std::time::Duration::from_millis(READ_CACHE_WAIT_MS);
@@ -2573,26 +2612,29 @@ fn schedule_list(
                 permit
             }
         };
-        match tokio::time::timeout_at(deadline, fut).await {
-            Ok((status, body)) => {
-                let bytes = size_of::<CachedListEntry>()
-                    + size_of::<Value>()
-                    + k.len()
-                    + retained_json_bytes(&body);
-                let body = Arc::new(body);
-                c.lock().commit(
-                    &k,
-                    seq,
-                    generation,
-                    now_ms(),
-                    status,
-                    Arc::clone(&body),
-                    bytes,
-                );
-                (status, body)
+        vm2_panel::swr::admitted_build(permit, async move {
+            match tokio::time::timeout_at(deadline, fut).await {
+                Ok((status, body)) => {
+                    let bytes = size_of::<CachedListEntry>()
+                        + size_of::<Value>()
+                        + k.len()
+                        + retained_json_bytes(&body);
+                    let body = Arc::new(body);
+                    c.lock().commit(
+                        &k,
+                        seq,
+                        generation,
+                        now_ms(),
+                        status,
+                        Arc::clone(&body),
+                        bytes,
+                    );
+                    (status, body)
+                }
+                Err(_) => (StatusCode::GATEWAY_TIMEOUT, Arc::new(list_timeout_body())),
             }
-            Err(_) => (StatusCode::GATEWAY_TIMEOUT, Arc::new(list_timeout_body())),
-        }
+        })
+        .await
     });
     let shared = async move {
         task.await.unwrap_or_else(|_| {
@@ -3160,7 +3202,7 @@ impl IntegrationRuntime {
         }
         // Owner-specific lists and replay reads bypass retention, never build admission.
         let permits = self.read_cache.lock().permits.clone();
-        let Ok(_permit) = permits.try_acquire_owned() else {
+        let Ok(permit) = permits.try_acquire_owned() else {
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
                 json!({"ok":false,"error":{"code":"list_busy","message":"List builder is busy"}}),
@@ -3168,7 +3210,7 @@ impl IntegrationRuntime {
         };
         tokio::time::timeout(
             std::time::Duration::from_millis(READ_CACHE_BUILD_MS),
-            delegated,
+            vm2_panel::swr::admitted_build(permit, delegated),
         )
         .await
         .unwrap_or_else(|_| (StatusCode::GATEWAY_TIMEOUT, list_timeout_body()))
@@ -4982,12 +5024,12 @@ mod tests {
     /// R25 P1-3: a variant larger than one list's byte budget is answered but not kept.
     #[tokio::test]
     async fn r25_p1_3_oversized_variant_is_served_but_not_retained() {
-        let entry = test_entry(big_env_list(15_000));
+        let entry = test_entry(Value::String("x".repeat(READ_CACHE_MAX_ENTRY_BYTES)));
         let v = entry
             .variant(&[], ListBudget::new(&WIRE_POOL))
             .await
             .unwrap();
-        assert!(v.raw.len() * 3 > READ_CACHE_MAX_ENTRY_BYTES);
+        assert!(v.raw.len() > READ_CACHE_MAX_ENTRY_BYTES);
         let set = entry.variants.set.lock();
         assert!(set.recs.is_empty());
         assert_eq!(set.bytes, 0);

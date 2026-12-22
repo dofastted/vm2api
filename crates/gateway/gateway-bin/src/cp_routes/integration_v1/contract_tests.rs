@@ -535,6 +535,120 @@ async fn source_bytes_are_charged_evicted_and_released_with_variants() {
 }
 
 #[tokio::test]
+async fn mixed_wire_budget_counts_raw_and_each_actual_encoding_once() {
+    let cache = Arc::new(Mutex::new(IntegrationReadCache::new(true)));
+    let total = cache.lock().retained_bytes.clone();
+    let key = "/api/panel/vms";
+    rebuild_list(&cache, key, false, || {
+        Box::pin(async {
+            (
+                StatusCode::OK,
+                json!({"data":{"items":[{"id":"a","name":"x".repeat(8192)}]}}),
+            )
+        })
+    })
+    .unwrap()
+    .await;
+    let entry = cache.lock().lookup(key, now_ms()).unwrap();
+    let source = total.load(Ordering::Relaxed);
+    let budget = ListBudget::new(&WIRE_POOL);
+    let variant = entry.variant(&[], budget).await.unwrap();
+    let overhead = size_of::<ListVariant>()
+        + size_of::<VariantRec>()
+        + size_of::<String>()
+        + variant.etag.capacity();
+    let mut bytes = source + variant.raw.len() + overhead;
+    assert_eq!(total.load(Ordering::Relaxed), bytes);
+    for enc in ["gzip", "br"] {
+        let encoded = variant.encoded(enc, budget).await.unwrap().unwrap();
+        bytes += encoded.len();
+        variant.encoded(enc, budget).await.unwrap();
+        assert_eq!(entry.variants.set.lock().bytes, bytes);
+        assert_eq!(total.load(Ordering::Relaxed), bytes);
+    }
+    cache.lock().clear();
+    drop(entry);
+    assert_eq!(total.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn timed_out_force_refresh_keeps_permit_until_real_vm_loader_exits() {
+    use vm2_panel::handlers::slots::cache::ListCache;
+    let cache = Arc::new(Mutex::new(IntegrationReadCache::new(true)));
+    let permits = cache.lock().permits.clone();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let release = gate.clone();
+    let inner = Arc::new(ListCache::new(Arc::new(now_ms)));
+    let waiter = inner.clone();
+    let load = rebuild_list(&cache, "vm", true, move || {
+        Box::pin(async move {
+            let _ = inner
+                .get_or_load("vm", true, move || {
+                    Box::pin(async move {
+                        gate.notified().await;
+                        Ok(json!({"data":{"items":[]}}))
+                    })
+                })
+                .await;
+            (StatusCode::OK, Value::Null)
+        })
+    })
+    .unwrap();
+    assert_eq!(load.await.0, StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(permits.available_permits(), READ_CACHE_MAX_INFLIGHT - 1);
+    release.notify_one();
+    waiter
+        .get_or_load("vm", false, || panic!("must join existing VM load"))
+        .await
+        .unwrap();
+    assert_eq!(permits.available_permits(), READ_CACHE_MAX_INFLIGHT);
+}
+
+#[tokio::test]
+async fn cancelled_owner_request_keeps_admission_until_force_refresh_finishes() {
+    use vm2_panel::handlers::slots::cache::ListCache;
+    let Some(url) = test_pg_url() else { return };
+    let (store, _pool, cleanup) = dispatch_store(&url, "cancelled_loader").await;
+    let cache = Arc::new(ListCache::new(Arc::new(now_ms)));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (inner, begin, end) = (cache.clone(), started.clone(), release.clone());
+    let panel = Router::new().fallback(move || {
+        let (inner, begin, end) = (inner.clone(), begin.clone(), end.clone());
+        async move {
+            let _ = inner
+                .get_or_load("vm", true, move || {
+                    Box::pin(async move {
+                        begin.notify_one();
+                        end.notified().await;
+                        Ok(json!({"data":{"items":[]}}))
+                    })
+                })
+                .await;
+            axum::Json(json!({"ok":true}))
+        }
+    });
+    let rt = runtime(store, panel);
+    let permits = rt.read_cache.lock().permits.clone();
+    let request = tokio::spawn(async move {
+        send(&rt, "GET", "vms?owner_user_id=o&refresh=1", Value::Null).await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
+    assert_eq!(permits.available_permits(), READ_CACHE_MAX_INFLIGHT - 1);
+    release.notify_one();
+    cache
+        .get_or_load("vm", false, || panic!("expected the outstanding refresh"))
+        .await
+        .unwrap();
+    assert_eq!(permits.available_permits(), READ_CACHE_MAX_INFLIGHT);
+    cleanup.await;
+}
+
+#[tokio::test]
 async fn owner_bypass_and_replay_share_build_permits_and_reject_stale_inventory() {
     let Some(url) = test_pg_url() else { return };
     let (store, _pool, cleanup) = dispatch_store(&url, "stale").await;
