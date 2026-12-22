@@ -193,6 +193,20 @@ async fn run_gateway(
 
     let restoring_flag = Arc::new(AtomicBool::new(false));
 
+    // Subscribe before serving connections or relaying Node's standby-warm event
+    // so Tokio retains early signals until the loop polls them.
+    #[cfg(unix)]
+    let (mut sigusr1, mut sigusr2, mut sighup, mut sigterm, mut sigint) = {
+        use tokio::signal::unix::{SignalKind, signal};
+        (
+            signal(SignalKind::user_defined1())?,
+            signal(SignalKind::user_defined2())?,
+            signal(SignalKind::hangup())?,
+            signal(SignalKind::terminate())?,
+            signal(SignalKind::interrupt())?,
+        )
+    };
+
     // 2. Start in-process `scheduler-daemon` UDS server before spawning hosted Node child.
     #[cfg(unix)]
     let scheduler_host = start_embedded_scheduler_uds_with_all_services(
@@ -373,13 +387,6 @@ async fn run_gateway(
     // 5. PID 1 Blue-Green signal loop (`SIGUSR1`, `SIGUSR2`, `SIGHUP`, `SIGTERM`, `SIGINT`).
     #[cfg(unix)]
     {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut sigusr1 = signal(SignalKind::user_defined1())?;
-        let mut sigusr2 = signal(SignalKind::user_defined2())?;
-        let mut sighup = signal(SignalKind::hangup())?;
-        let mut sigterm = signal(SignalKind::terminate())?;
-        let mut sigint = signal(SignalKind::interrupt())?;
-
         loop {
             tokio::select! {
                 _ = sigusr1.recv() => {
