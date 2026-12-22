@@ -65,7 +65,7 @@ pub fn parse_models_route(path: &str) -> Option<(ModelsEndpointRoute, Option<Str
     }
 }
 
-fn default_claude_seed_models() -> Vec<Value> {
+pub(super) fn default_claude_seed_models() -> Vec<Value> {
     type ClaudeSeedEntry<'a> = (
         &'a str,
         &'a str,
@@ -276,6 +276,8 @@ fn default_claude_seed_models() -> Vec<Value> {
                 let has_effort = *effort && !efforts.is_empty();
                 let has = |k: &str| has_effort && efforts.contains(&k);
                 let xhigh = has("xhigh") || has("max");
+                let supports_ctx_mgmt =
+                    !matches!(*id, "claude-haiku-4-5-20251001" | "claude-haiku-4-5");
                 json!({
                     "id": id,
                     "object": "model",
@@ -290,6 +292,10 @@ fn default_claude_seed_models() -> Vec<Value> {
                     "capabilities": {
                         "context_window": max_in,
                         "supports_1m": *max_in >= 1_000_000,
+                        "image_input": { "supported": true },
+                        "pdf_input": { "supported": true },
+                        "structured_outputs": { "supported": true },
+                        "context_management": { "supported": supports_ctx_mgmt },
                         "thinking": {
                             "supported": thinking,
                             "types": {
@@ -518,7 +524,7 @@ fn models_from_policy_setting(
                 .unwrap()
                 .insert("capabilities".to_owned(), caps.clone());
         }
-        if source_name == "model-policy" && is_claude_56_model_id(eff_id) {
+        if source_name == "model-policy" {
             let mut meta = cfg_obj.clone();
             meta.extend(item.as_object().unwrap().clone());
             item = build_parity_entry(&meta);

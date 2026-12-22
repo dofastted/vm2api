@@ -338,6 +338,8 @@ impl ImageRequest {
                     generation,
                     Some(id),
                     Some(&self.body),
+                    // `validate_references` only lets inline images through.
+                    None,
                     &headers,
                     first,
                     idle,

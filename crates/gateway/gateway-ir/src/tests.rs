@@ -1372,3 +1372,68 @@ fn restore_virtual_paths_enforces_token_boundaries_without_corrupting_sibling_pr
         r"updated C:\Users\bob\win-repo. Also C:\Users\bob\win-repo-2\src\lib.rs"
     );
 }
+
+#[test]
+fn bare_cwd_key_counts_only_inside_an_environment_section() {
+    let cwd = "/home/localuser/demo-project";
+    let env = |eol: &str| format!("# Environment{eol} - cwd: {cwd}{eol} - Platform: darwin");
+    for text in [
+        env("\n"),
+        env("\r\n"),
+        format!("# Environment\n * CWD:   {cwd}  "),
+        format!("<env>\ncwd: {cwd}\n</env>"),
+    ] {
+        assert_eq!(
+            extract_caller_cwd_from_texts(&[&text]).as_deref(),
+            Some(cwd),
+            "{text:?}"
+        );
+    }
+    // Every labelled tier still wins over a bare `cwd:` line.
+    let labelled = format!("{}\n - Working directory: /home/localuser/other", env("\n"));
+    assert_eq!(
+        extract_caller_cwd_from_texts(&[&labelled]).as_deref(),
+        Some("/home/localuser/other")
+    );
+    for prose in [
+        format!("cwd: {cwd}"),
+        format!("Deploy notes\n - cwd: {cwd}"),
+        format!("# Environment Variables\n - cwd: {cwd}"),
+        format!("# Environment\n - Platform: darwin\n# Project\n - cwd: {cwd}"),
+        format!("<env>\n</env>\ncwd: {cwd}"),
+        "# Environment\n - cwd: relative/dir".to_owned(),
+        "# Environment\n - cwd: /run/kin/work/probe".to_owned(),
+    ] {
+        assert_eq!(extract_caller_cwd_from_texts(&[&prose]), None, "{prose:?}");
+    }
+}
+
+#[test]
+fn bare_cwd_key_ignores_code_fences_and_unclosed_env_tags() {
+    let p = "/Users/example/repo";
+    for text in [
+        format!("Explain this config:\n```yaml\n# Environment\ncwd: {p}\nrun: make\n```"),
+        format!("Explain this config:\n~~~yaml\n# Environment\ncwd: {p}\nrun: make\n~~~"),
+        format!("# Environment\n - Platform: linux\n```yaml\ncwd: {p}\n```"),
+        format!("Notes\n<env>\ncwd: {p}\nrun: make"),
+        format!("Intro\n<env>\n# Project\n - cwd: {p}"),
+        // A shorter or different closer does not end the fence; an unclosed fence runs to the end.
+        format!("````\n```\n# Environment\ncwd: {p}\n````"),
+        format!("```\n# Environment\ncwd: {p}\n~~~"),
+        format!("<env>\n```\n</env>\n```\ncwd: {p}"),
+    ] {
+        assert_eq!(extract_caller_cwd_from_texts(&[&text]), None, "{text:?}");
+    }
+    // Real sections around a closed fence still count.
+    for text in [
+        format!("```sh\nmake\n```\n# Environment\n - cwd: {p}"),
+        format!("<ENV>\nPlatform: linux\ncwd: {p}\n</ENV>"),
+        format!("~~~\nx\n~~~\n<env>\ncwd: {p}\n</env>"),
+    ] {
+        assert_eq!(
+            extract_caller_cwd_from_texts(&[&text]).as_deref(),
+            Some(p),
+            "{text:?}"
+        );
+    }
+}
