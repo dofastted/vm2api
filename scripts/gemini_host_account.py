@@ -12,7 +12,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from urllib.parse import parse_qsl, urlencode, urlsplit
+from urllib.parse import urlencode, urlsplit
 
 DEFAULT_TOKEN_REFRESH_SKEW_SECONDS = 60
 _PROFILE_REFRESH_LOCKS_GUARD = threading.Lock()
@@ -2620,8 +2620,10 @@ def probe_oauth_validation_url(
     return {"ok": False}
 
 
-def _code_assist_headers(auth_header, user_agent):
+def _code_assist_headers(auth_header, user_agent, *, consumer_track=False):
     headers = [auth_header, f"User-Agent: {user_agent}"]
+    if consumer_track:
+        headers.append("X-Aicode-Account-Track: consumer")
     if "google-api-nodejs-client/" in user_agent:
         headers.append(f"X-Goog-Api-Client: {ANTIGRAVITY_API_CLIENT}")
     return headers
@@ -2828,7 +2830,7 @@ def probe_oauth_token(
         client += "（未读到宿主 agy 版本或 cl，用默认值）"
     # Align with Antigravity-Manager: Daily primary -> Prod -> Sandbox.
     assist_base = CODE_ASSIST_DAILY
-    code_assist_headers = _code_assist_headers(auth_header, primary_ua)
+    code_assist_headers = _code_assist_headers(auth_header, primary_ua, consumer_track=unified_file)
     with ThreadPoolExecutor(max_workers=2) as executor:
         user = executor.submit(get_json, proxy_url, GOOGLE_USERINFO, auth_header)
         assist = executor.submit(
@@ -2994,8 +2996,12 @@ def probe_oauth_token(
             ) or project_id_of(token.get("project_id"))
             if existing_project and not unified_consumer:
                 onboard_body["cloudaicompanionProject"] = existing_project
+            # The consumer track applies to reads only. Keep the selected Hub fallback for other accounts.
+            onboard_headers = (
+                _code_assist_headers(auth_header, primary_ua) if unified_file else code_assist_headers
+            )
             onboard_status, onboard_data = _onboard_user(
-                proxy_url, assist_base, code_assist_headers, onboard_body, init=init
+                proxy_url, assist_base, onboard_headers, onboard_body, init=init
             )
             if onboard_status == 200:
                 response_obj = onboard_data.get("response")
@@ -3170,6 +3176,7 @@ def probe_oauth_token(
             AGY_CONSUMER_USER_AGENT.format(os_type=os_type)
             if unified_file
             else build_hub_user_agent(os_type),
+            consumer_track=unified_file,
         )
     if assist_status == 200 and onboard_rate_limited is None:
         project_body = {"project": project} if project else {}
