@@ -440,6 +440,37 @@ impl NativeRedactor {
         }
     }
 
+    /// Whether `text` carries anything this redactor would mask. The data boundary a third-party
+    /// consumer (e.g. the `claude-translation` plugin) must respect before sending text off-box:
+    /// a `true` answer means the text may not leave. Applies the same rules, allowlist and
+    /// existing-placeholder handling as [`NativeRedactor::sanitize`], but records nothing.
+    /// Fail-closed like `sanitize`: uninitialized, misconfigured, or oversized inputs are all
+    /// `true` — the text stays on the box.
+    pub fn would_redact(&self, text: &str) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        if !self.initialized || self.init_error.is_some() {
+            return true;
+        }
+        if text.len() > self.config.max_slice_bytes {
+            return true;
+        }
+        let has_any_detector = self.config.secrets
+            || self.config.personal
+            || !self.config.literal_rules.is_empty()
+            || !self.compiled_custom.is_empty();
+        if !has_any_detector {
+            return false;
+        }
+        let mut id_map = AttemptIdMap::default();
+        let mut counter = 1usize;
+        matches!(
+            self.mask_plain_slice(text, &mut id_map, &mut counter),
+            Cow::Owned(_)
+        )
+    }
+
     fn mask_plain_slice<'a>(
         &self,
         slice: &'a str,
@@ -2245,5 +2276,57 @@ mod tests {
             }
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    #[test]
+    fn would_redact_fails_closed_like_sanitize() {
+        // Review 2.2: uninitialized, misconfigured, or oversized — all `true`, the text stays.
+        let unconfigured = NativeRedactor::unconfigured();
+        assert!(unconfigured.would_redact("普通中文"));
+        let broken = NativeRedactor::new(RedactorConfig {
+            custom_rules: vec![CustomRedactionRule {
+                label: "BAD".to_owned(),
+                mode: CustomRedactionMode::Regex,
+                pattern: "[unclosed(".to_owned(),
+                case_insensitive: false,
+            }],
+            ..RedactorConfig::default()
+        });
+        assert!(broken.would_redact("普通中文"));
+        let small = NativeRedactor::new(RedactorConfig {
+            max_slice_bytes: 8,
+            ..RedactorConfig::default()
+        });
+        assert!(small.would_redact("超过八个字节的普通中文文本"));
+        // 8 bytes: exactly at the limit, and nothing to mask in it.
+        assert!(!small.would_redact("12345678"));
+        // A configured redactor with no detectors at all masks nothing.
+        let empty = NativeRedactor::new(RedactorConfig {
+            secrets: false,
+            personal: false,
+            ..RedactorConfig::default()
+        });
+        assert!(!empty.would_redact("普通中文"));
+    }
+
+    #[test]
+    fn would_redact_mirrors_sanitize_hits_and_ignores_allowlist_and_placeholders() {
+        let redactor = NativeRedactor::new(RedactorConfig {
+            allowlist: vec!["AKIAIOSFODNN7EXAMPLE".to_owned()],
+            ..RedactorConfig::default()
+        });
+        // Built-in secret detector (same shapes `sanitize` masks).
+        assert!(redactor.would_redact("混合中文 Key: sk-proj-AbCdEfGhIjKlMnOpQrStUvWx12 请翻译"));
+        assert!(redactor.would_redact("Email: alice.dev@corp.io, Phone: +86-13800138000"));
+        // Allowlisted text is not sensitive here, exactly as in `sanitize`; the same shape
+        // without the allowlist entry is.
+        assert!(!redactor.would_redact("AKIAIOSFODNN7EXAMPLE is allowed"));
+        let strict = NativeRedactor::default_configured();
+        assert!(strict.would_redact("AKIAIOSFODNN7EXAMPLE is not allowed"));
+        // Existing placeholders are not re-flagged.
+        assert!(!redactor.would_redact("已脱敏 [[KIN_REDACT_0001]] 之后"));
+        // Plain text: nothing to mask.
+        assert!(!redactor.would_redact("普通中文文本 nothing special"));
+        assert!(!redactor.would_redact(""));
     }
 }

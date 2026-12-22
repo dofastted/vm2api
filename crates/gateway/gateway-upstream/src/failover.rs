@@ -357,6 +357,7 @@ pub struct FailoverRunner {
     anthropic_quota_persist_hook: Option<AnthropicQuotaPersistHook>,
     codex_per_slot_refresh_hook: Option<CodexPerSlotRefreshHook>,
     codex_degraded_passive_hook: Option<crate::codex_degraded::CodexDegradedPassiveHook>,
+    prompt_translator: Option<Arc<dyn crate::prompt_translation::PromptTranslator>>,
     config: FailoverConfig,
 }
 
@@ -444,6 +445,7 @@ impl FailoverRunner {
             anthropic_quota_persist_hook: None,
             codex_per_slot_refresh_hook: None,
             codex_degraded_passive_hook: None,
+            prompt_translator: None,
             config,
         }
     }
@@ -525,6 +527,22 @@ impl FailoverRunner {
     ) -> Self {
         self.codex_degraded_passive_hook = Some(hook);
         self
+    }
+
+    /// Attach the `claude-translation` plugin: Step 2 lets it rewrite the current user turn of
+    /// requests bound for Claude Code slots.
+    pub fn with_prompt_translator(
+        mut self,
+        translator: Arc<dyn crate::prompt_translation::PromptTranslator>,
+    ) -> Self {
+        self.prompt_translator = Some(translator);
+        self
+    }
+
+    pub fn prompt_translator(
+        &self,
+    ) -> Option<&Arc<dyn crate::prompt_translation::PromptTranslator>> {
+        self.prompt_translator.as_ref()
     }
 
     pub fn codex_degraded_passive_hook(

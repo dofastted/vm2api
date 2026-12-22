@@ -68,13 +68,27 @@ export default defineConfig({
               test: /[\\/]node_modules[\\/]lucide-react[\\/]/,
               priority: 11,
             },
-            // 这几个图标多数页面都用，分法固定：VM 页换了图标，不影响别的页面
-            // 下载什么。
+            // 常用图标的分法固定：某一页增减图标或按需加载的窗口，不影响别的页面
+            // 下载什么。没列出的图标仍由下面的 vendor-lucide 自动分。
             {
-              name: 'icons-common',
-              test: /[\\/]lucide-react[\\/]dist[\\/]esm[\\/]icons[\\/](?:arrow-down|arrow-up|circle|circle-alert|circle-x|clock|globe|life-buoy|power|power-off|triangle-alert|zap)\.js$/,
-              includeDependenciesRecursively: false,
-              priority: 10.5,
+              name: 'lucide-1',
+              test: /[\\/]lucide-react[\\/]dist[\\/]esm[\\/]icons[\\/](?:chevron-down|chevron-up|coins|copy|refresh-cw|shield-check)\.js$/,
+              priority: 11,
+            },
+            {
+              name: 'lucide-2',
+              test: /[\\/]lucide-react[\\/]dist[\\/]esm[\\/]icons[\\/](?:activity|chevron-left|eye|eye-off|fingerprint|globe|image|link-2|lock|pencil|shield-off|sliders-horizontal|tag|triangle-alert|undo-2|user-round-plus)\.js$/,
+              priority: 11,
+            },
+            {
+              name: 'lucide-3',
+              test: /[\\/]lucide-react[\\/]dist[\\/]esm[\\/]icons[\\/](?:arrow-down|arrow-up|circle|circle-alert|circle-x|clock|life-buoy|power|power-off|zap)\.js$/,
+              priority: 11,
+            },
+            {
+              name: 'lucide-4',
+              test: /[\\/]lucide-react[\\/]dist[\\/]esm[\\/]icons[\\/](?:archive|ban|bell-ring|bot|calendar-clock|clock-3|ellipsis|gauge|hard-drive|magnet|minus|package-check|play|plus|radio|radio-tower|save|signature|trash-2|upload|wrench)\.js$/,
+              priority: 11,
             },
             {
               name: 'vendor-lucide',
