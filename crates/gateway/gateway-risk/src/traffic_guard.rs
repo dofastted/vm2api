@@ -785,7 +785,7 @@ fn hash_normalized_text_streaming(hasher: &mut Sha256, input: &str) -> bool {
         // whitespace and escape state across ASCII and Unicode runs.
         if ch.is_ascii() {
             if len == buf.len() {
-                hasher.update(&buf);
+                hasher.update(buf.as_slice());
                 len = 0;
             }
             buf[len] = ch.to_ascii_lowercase() as u8;
