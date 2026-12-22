@@ -84,7 +84,7 @@ impl SchedulerEngine {
         policy: &CredentialHealthPolicy,
         now_ms: u64,
     ) -> Option<&'static str> {
-        if node_type != NodeType::GeminiEnv
+        if !self.health_tracker.uses_gemini_model_test(node_key)
             && policy.mode_for_node_type(node_type) != CredentialHealthMode::Enforce
         {
             return None;
@@ -107,7 +107,7 @@ impl SchedulerEngine {
                 if !seen.insert(dto.node_key.as_str()) {
                     continue;
                 }
-                if dto.node_type != NodeType::GeminiEnv
+                if !self.health_tracker.uses_gemini_model_test(&dto.node_key)
                     && snap.raw.credential_health.mode_for_node_type(dto.node_type)
                         != CredentialHealthMode::Enforce
                 {
@@ -149,7 +149,8 @@ impl SchedulerEngine {
         let resp = self
             .health_tracker
             .observe_request(&req, &snap.raw, &self.delta_ring, now);
-        if (resp.mode == CredentialHealthMode::Enforce || req.node_key.starts_with("gemini_env:"))
+        if (resp.mode == CredentialHealthMode::Enforce
+            || self.health_tracker.uses_gemini_model_test(&req.node_key))
             && resp.accepted > 0
         {
             if let Some(v) = self.health_tracker.verdict_for(req.node_key.as_str(), now) {
@@ -170,7 +171,7 @@ impl SchedulerEngine {
         let resp = self
             .health_tracker
             .credential_replaced_request(&req, &self.delta_ring, now);
-        if req.node_key.starts_with("gemini_env:") {
+        if self.health_tracker.uses_gemini_model_test(&req.node_key) {
             if let Some(v) = self.health_tracker.verdict_for(&req.node_key, now) {
                 self.apply_health_verdict_to_node(&req.node_key, &v);
             }
@@ -224,9 +225,7 @@ impl SchedulerEngine {
         snap: &IndexedSnapshot,
         now: u64,
     ) -> FailureVerdict {
-        if lease.node_type == NodeType::GeminiEnv
-            && snap.raw.gemini_turn_bindings.contains_key(&lease.node_key)
-        {
+        if self.health_tracker.uses_gemini_model_test(&lease.node_key) {
             if failure.http_status != 400 && !lease.is_ephemeral_probe {
                 if let Some(rt) = self.nodes.get(&lease.node_key) {
                     let mut st = rt.inner.lock();
@@ -488,7 +487,12 @@ impl SchedulerEngine {
                             Some(lease.request_id.clone()),
                             Some("needs_user_action".to_owned()),
                         );
-                        return FailureVerdict::Recorded;
+                        // Standalone plans also retain the durable auth cooldown.
+                        if lease.node_type != NodeType::GeminiEnv
+                            || action != credential_health::UserAction::Reauth
+                        {
+                            return FailureVerdict::Recorded;
+                        }
                     }
                     _ => {}
                 }
@@ -757,12 +761,12 @@ impl SchedulerEngine {
                 &self.delta_ring,
                 now,
             );
-            if req.node_key.starts_with("gemini_env:")
+            if self.health_tracker.uses_gemini_model_test(&req.node_key)
                 && let Some(v) = self.health_tracker.verdict_for(&req.node_key, now)
             {
                 self.apply_health_verdict_to_node(&req.node_key, &v);
             }
-        } else if !req.node_key.starts_with("gemini_env:") {
+        } else if !self.health_tracker.uses_gemini_model_test(&req.node_key) {
             let _ = self.health_tracker.clear_recoverable_node(
                 &req.node_key,
                 req.clear_ban || req.permanent_only,
