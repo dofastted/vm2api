@@ -390,6 +390,74 @@ pub(crate) async fn jev_downgrade_pool_exempts_strict_pool_whitelist_and_never_p
 }
 
 #[tokio::test]
+async fn mixed_pool_resource_routes_use_runtime_by_node_key() {
+    const ACCOUNT: &str = "claude_vm:a";
+    const CHANNEL: &str = "api_endpoint:c";
+    for channel_first in [false, true] {
+        let mut members = vec![
+            member_cfg(ACCOUNT, NodeType::ClaudeVm, "a", 1),
+            member_cfg(CHANNEL, NodeType::ApiEndpoint, "c", 2),
+        ];
+        if channel_first {
+            members.reverse();
+        }
+        let provider = Provider::Anthropic;
+        let eng = boot_escape_engine(
+            vec![PoolConfig {
+                id: "mixed".into(),
+                members,
+                ..Default::default()
+            }],
+            vec![
+                node_cfg(ACCOUNT, NodeType::ClaudeVm, "a", provider, 4, 1, 4),
+                node_cfg(CHANNEL, NodeType::ApiEndpoint, "c", provider, 4, 1, 4),
+            ],
+        );
+        for (id, ready, expected) in [("offline", false, CHANNEL), ("online", true, ACCOUNT)] {
+            eng.update_telemetry(TelemetryBatchRequest {
+                source: TelemetrySource::Full,
+                nodes: vec![NodeTelemetryUpdate {
+                    node_key: ACCOUNT.into(),
+                    proxy_ready: Some(ready),
+                    ..Default::default()
+                }],
+            });
+            let mut req = base_req(
+                id,
+                "mixed",
+                "claude-sonnet-4",
+                ModelFamily::Claude,
+                id,
+                None,
+            );
+            req.no_queue = true;
+            req.api_key_scope.allowed_node_keys = vec![ACCOUNT.into(), CHANNEL.into()];
+            for key in [ACCOUNT, CHANNEL] {
+                req.api_key_scope.resource_routes.push(ResourceRoute {
+                    pool_id: "mixed".into(),
+                    node_keys: vec![key.into()],
+                    preferred: false,
+                });
+            }
+            let resp = eng.acquire(req).await.unwrap();
+            assert_eq!(
+                resp.selected_node.node_key, expected,
+                "channel_first={channel_first} {id}"
+            );
+            let live = eng.live_snapshot();
+            assert_eq!(live.nodes.len(), 2);
+            for node in live.nodes {
+                assert_eq!(node.in_flight, u32::from(node.node_key == expected));
+            }
+            release_ok(&eng, &resp.lease_id);
+            for node in eng.live_snapshot().nodes {
+                assert_eq!(node.in_flight, 0, "{} after {id}", node.node_key);
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn resource_session_returns_to_later_account_but_not_channel() {
     let eng = SchedulerEngine::new(EngineOptions::default());
     let mut snap = ConfigSnapshot {
