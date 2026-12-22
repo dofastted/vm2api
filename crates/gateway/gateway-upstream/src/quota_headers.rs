@@ -2638,8 +2638,24 @@ pub(crate) fn apply_response_at(
             .auth_dead_reason
             .unwrap_or_else(|| CompactString::const_new("auth_dead"))
     });
-    if suppress_wording_ban_lock || node_key.starts_with("gemini_env:") {
+    if suppress_wording_ban_lock || engine.uses_gemini_model_test(&node_key) {
         auth_dead_reason = None;
+    } else if status == StatusCode::FORBIDDEN && node_key.starts_with("gemini_env:") {
+        // Passive telemetry precedes the release report. Use the same specific
+        // evidence here so that the first observation cannot install a reauth lock.
+        let class = classify_gemini_upstream_response(status, headers, body_snippet, now_ms);
+        auth_dead_reason = match class.reason.as_str() {
+            _ if !class.auth_dead => None,
+            "gemini_auth_failed" | "crag_license_denied" => {
+                Some(CompactString::const_new("auth_dead"))
+            }
+            "gemini_account_verification_required" => {
+                Some(CompactString::const_new("verification_required"))
+            }
+            "gemini_location_unsupported" => Some(CompactString::const_new("location_unsupported")),
+            "gemini_client_unsupported" => Some(CompactString::const_new("client_unsupported")),
+            _ => auth_dead_reason,
+        };
     }
 
     let has_any = util_5h.is_some()
