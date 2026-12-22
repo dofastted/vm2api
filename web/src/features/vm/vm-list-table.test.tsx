@@ -37,6 +37,7 @@ import {
   FIRST_COL_MOBILE_WIDTH,
   FIRST_COL_STORAGE_KEY,
   formatGeminiGeoChip,
+  nextColSort,
   nextDataColWidthForKey,
   nextFirstColWidthForKey,
   readDataColWidths,
@@ -4840,5 +4841,66 @@ describe('按平台保存的列偏好与分页', () => {
     expect(render(1, 50)).not.toContain('槽位分页')
     expect(render(9, 70)).toContain('共 70 个 · 2 / 2 页')
     expect(render(1, 70)).toContain('aria-label="全选本页槽位"')
+  })
+})
+
+describe('多列排序', () => {
+  it('点击只按一列排，按住 Shift 叠加，第三次点击取消', () => {
+    const one = nextColSort([], 'today', false)
+    expect(one).toEqual([{ key: 'today', dir: -1 }])
+    const two = nextColSort(one, 'health', true)
+    expect(two).toEqual([
+      { key: 'today', dir: -1 },
+      { key: 'health', dir: 1 },
+    ])
+    const flipped = nextColSort(two, 'today', true)
+    expect(flipped).toEqual([
+      { key: 'today', dir: 1 },
+      { key: 'health', dir: 1 },
+    ])
+    expect(nextColSort(flipped, 'today', true)).toEqual([
+      { key: 'health', dir: 1 },
+    ])
+    expect(nextColSort(two, 'health', false)).toEqual([
+      { key: 'health', dir: 1 },
+    ])
+  })
+
+  it('前一列相同再比后一列，没有读数的行排在最后', () => {
+    const slot = (id: string, today_requests: number, inflight?: number) =>
+      ({
+        id,
+        name: id,
+        platform: 'anthropic',
+        has_token: true,
+        availability_state: 'available',
+        today_requests,
+        inflight,
+        utilization_5h: inflight == null ? undefined : inflight / 10,
+      }) as Vm
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <VmTable
+          vms={[
+            slot('a', 5),
+            slot('b', 5, 2),
+            slot('c', 9, 1),
+            slot('d', 5, 4),
+          ]}
+          initialSort={[
+            { key: 'today', dir: -1 },
+            { key: '5h', dir: 1 },
+            { key: 'gone', dir: 1 },
+          ]}
+        />
+      </QueryClientProvider>
+    )
+    expect([...html.matchAll(/展开 ([a-d]) 明细/g)].map((m) => m[1])).toEqual([
+      'c',
+      'b',
+      'd',
+      'a',
+    ])
+    expect(html.match(/aria-sort=/g)).toHaveLength(1)
   })
 })

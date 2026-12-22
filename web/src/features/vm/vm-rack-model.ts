@@ -10,6 +10,7 @@ import {
   fleetGroup,
   isRestrictedSchedule,
   vmCredDead,
+  vmManuallyOff,
   type FleetGroup,
 } from '@/lib/vm-status'
 import {
@@ -32,7 +33,8 @@ export const VM_STATES = {
   unavailable: { label: '不可用', tone: 'bad' },
 } as const
 export type VmListState = keyof typeof VM_STATES
-export type VmZoneFilter = VmZone | VmListState | 'all'
+/** `focus` = 需关注，跨「受限」和「不可用」两档，见 `needsAttention`。 */
+export type VmZoneFilter = VmZone | VmListState | 'all' | 'focus'
 
 type ZoneDef = {
   key: VmZone
@@ -69,8 +71,18 @@ export function vmListState(vm: Vm): VmListState {
   return isRestrictedSchedule(vm) ? 'restricted' : 'normal'
 }
 
+/** 需关注：受限，或者不可用且要人处理。运维自己关掉的不算。 */
+export function needsAttention(vm: Vm): boolean {
+  const state = vmListState(vm)
+  return (
+    state === 'restricted' || (state === 'unavailable' && !vmManuallyOff(vm))
+  )
+}
+
 export function matchesZone(vm: Vm, filter: VmZoneFilter): boolean {
-  return filter === 'all' || zoneOf(vm) === filter || vmListState(vm) === filter
+  if (filter === 'all') return true
+  if (filter === 'focus') return needsAttention(vm)
+  return zoneOf(vm) === filter || vmListState(vm) === filter
 }
 
 export function emptyZoneCounts(): Record<VmZone, number> {

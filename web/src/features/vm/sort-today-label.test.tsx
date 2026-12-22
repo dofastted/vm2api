@@ -412,7 +412,10 @@ describe('VM today sort wording and query convergence', () => {
       sort: 'slot',
       dir: 'asc',
     }
-    async function renderSaved(saved: Record<string, unknown> | null) {
+    async function renderSaved(
+      saved: Record<string, unknown> | null,
+      platform?: 'claude' | 'gpt'
+    ) {
       const store = new Map<string, string>()
       if (saved) {
         store.set('kin.vm.list-view-state:alice', JSON.stringify(saved))
@@ -437,7 +440,7 @@ describe('VM today sort wording and query convergence', () => {
       // 列表视图按需加载，等流渲染完整后再取 HTML。
       const stream = await renderToReadableStream(
         <QueryClientProvider client={client}>
-          <VmListPage />
+          <VmListPage platform={platform} />
         </QueryClientProvider>
       )
       await stream.allReady
@@ -470,12 +473,15 @@ describe('VM today sort wording and query convergence', () => {
       expect(
         (await renderSaved(savedWith({ filter: 'unavailable' }))).rows
       ).toEqual(['vm-03'])
-      expect((await renderSaved(savedWith({ kind: 'gpt' }))).rows).toEqual([
+      // 平台只看网址：存下的是 GPT，打开不带平台的网址仍是全部。
+      const gpt = savedWith({ kind: 'gpt' })
+      expect((await renderSaved(gpt, 'gpt')).rows).toEqual([
         'vm-01',
         'vm-02',
         ...ids(4, 25),
         'vm-03',
       ])
+      expect((await renderSaved(gpt)).rows.slice(0, 3)).toEqual(ids(26, 28))
       expect(
         (await renderSaved(savedWith({ supplierFilter: 'vendor-b' }))).rows
       ).toEqual(['vm-27', 'vm-10'])

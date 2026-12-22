@@ -143,6 +143,7 @@ import {
 import { VmRowDetail } from '@/features/vm/vm-row-detail'
 import { schedulingPriorityTextClass } from '@/features/vm/vm-type-visual'
 import { windowTiming } from '@/features/vm/window-timing'
+import type { VmTableSort } from './list-view-state'
 import { VmColumnSettings } from './vm-column-settings'
 import {
   DEFAULT_COL_ORDER,
@@ -1021,6 +1022,29 @@ const SORT_VALUE: Record<SortKey, (r: RowData) => number | null> = {
 
 /** 健康默认升序（差的在前），其余默认降序。 */
 const ASC_FIRST: ReadonlySet<SortKey> = new Set(['health'])
+
+type ColSort = VmTableSort & { key: SortKey }
+
+/**
+ * 点一次表头后的排序列：默认方向 → 反向 → 取消。
+ * 普通点击只按这一列排；`additive`（按住 Shift）保留其他列，新列接在最后。
+ */
+export function nextColSort(
+  sort: readonly ColSort[],
+  key: SortKey,
+  additive: boolean
+): ColSort[] {
+  const first = ASC_FIRST.has(key) ? 1 : -1
+  const current = sort.find((s) => s.key === key)
+  if (!current) {
+    return [...(additive ? sort : []), { key, dir: first }]
+  }
+  if (!additive && sort.length > 1) return [{ key, dir: current.dir }]
+  if (current.dir !== first) return sort.filter((s) => s.key !== key)
+  return sort.map((s) =>
+    s.key === key ? { key, dir: first === 1 ? -1 : 1 } : s
+  )
+}
 
 function GeminiModelsCell({
   vm,
@@ -2273,8 +2297,9 @@ export function VmTable({
   onPageChange?: (page: number) => void
   /** 本页实际行序（含表头排序），供批量勾选使用。 */
   onPageIds?: (ids: string[]) => void
-  initialSort?: { key: string; dir: 1 | -1 }
-  onSortChange?: (sort: { key: SortKey; dir: 1 | -1 } | undefined) => void
+  /** 排序列，靠前的优先；不认识的列忽略。 */
+  initialSort?: readonly VmTableSort[]
+  onSortChange?: (sort: VmTableSort[]) => void
   accounts?: UsageAccountRow[]
   /** 列表放大，100–200。100 为原尺寸。 */
   zoom?: number
@@ -2288,11 +2313,10 @@ export function VmTable({
   const isMobile = useIsMobile()
   const actions = useVmActions()
   const now = useNow()
-  const [sort, setSort] = useState(() =>
-    initialSort &&
-    Object.prototype.hasOwnProperty.call(SORT_VALUE, initialSort.key)
-      ? { key: initialSort.key as SortKey, dir: initialSort.dir }
-      : undefined
+  const [sort, setSort] = useState<ColSort[]>(() =>
+    (initialSort ?? []).filter((s): s is ColSort =>
+      Object.prototype.hasOwnProperty.call(SORT_VALUE, s.key)
+    )
   )
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set())
   const [grouped, setGrouped] = useBoolFlag('kin.vm.list-group', false)
@@ -2334,17 +2358,18 @@ export function VmTable({
 
   const rows = useMemo(() => {
     const list = vms.map((vm) => rowData(vm, accounts, now))
-    if (!sort) return list
-    const f =
-      sort.key === 'fable' && pureGemini
+    if (!sort.length) return list
+    const read = sort.map(({ key }) =>
+      key === 'fable' && pureGemini
         ? (r: RowData) =>
             r.vm.gemini?.models_discovered
               ? geminiModelAvailability(r.vm.gemini).availableCount
               : null
-        : SORT_VALUE[sort.key]
+        : SORT_VALUE[key]
+    )
     // 维持二态强序：可用在前、受限自动沉底，不可用在后；无数据排在同子组末尾。
     return list
-      .map((r, i) => ({ r, i, v: f(r) }))
+      .map((r, i) => ({ r, i, v: read.map((f) => f(r)) }))
       .sort((a, b) => {
         const ua = availabilityStateOf(a.r.vm) === 'unavailable'
         const ub = availabilityStateOf(b.r.vm) === 'unavailable'
@@ -2358,9 +2383,14 @@ export function VmTable({
           const db = vmCredDead(b.r.vm)
           if (da !== db) return da ? 1 : -1
         }
-        if (a.v == null || b.v == null)
-          return a.v == null && b.v == null ? a.i - b.i : a.v == null ? 1 : -1
-        return sort.dir * (a.v - b.v) || a.i - b.i
+        for (const [n, { dir }] of sort.entries()) {
+          const va = a.v[n]
+          const vb = b.v[n]
+          if (va == null && vb == null) continue
+          if (va == null || vb == null) return va == null ? 1 : -1
+          if (va !== vb) return dir * (va - vb)
+        }
+        return a.i - b.i
       })
       .map((x) => x.r)
   }, [vms, accounts, sort, pureGemini, now])
@@ -2412,14 +2442,8 @@ export function VmTable({
     onPageIds?.(pageKey ? pageKey.split('\n') : [])
   }, [onPageIds, pageKey])
 
-  const onSort = (key: SortKey) => {
-    const first = ASC_FIRST.has(key) ? 1 : -1
-    const next: typeof sort =
-      sort?.key !== key
-        ? { key, dir: first }
-        : sort.dir === first
-          ? { key, dir: first === 1 ? -1 : 1 }
-          : undefined
+  const onSort = (key: SortKey, additive: boolean) => {
+    const next = nextColSort(sort, key, additive)
     setSort(next)
     onSortChange?.(next)
   }
@@ -2893,7 +2917,8 @@ export function VmTable({
               ) : null}
             </div>
             {visibleCols.map((c) => {
-              const active = sort && c.sort === sort.key
+              const sortIndex = sort.findIndex((s) => s.key === c.sort)
+              const active = sort[sortIndex]
               const headerLabel =
                 c.id === 'sched' && total.gemini > 0
                   ? colCtx.pureGemini
@@ -2972,8 +2997,9 @@ export function VmTable({
                       )
                   }}
                   aria-sort={
-                    active
-                      ? sort.dir > 0
+                    // 读屏一次只认一列，报优先级最高的那列。
+                    active && sortIndex === 0
+                      ? active.dir > 0
                         ? 'ascending'
                         : 'descending'
                       : undefined
@@ -2988,18 +3014,24 @@ export function VmTable({
                     <button
                       type='button'
                       className='inline-flex items-center gap-0.5 rounded-sm hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring'
-                      title='点击排序'
-                      onClick={() => {
-                        if (!draggingCol) onSort(c.sort!)
+                      title='点击排序；按住 Shift 点击可叠加多列'
+                      onClick={(e) => {
+                        if (!draggingCol) onSort(c.sort!, e.shiftKey)
                       }}
                     >
                       {headerLabel}
                       {active ? (
-                        sort.dir > 0 ? (
+                        active.dir > 0 ? (
                           <ArrowUp className='size-3' />
                         ) : (
                           <ArrowDown className='size-3' />
                         )
+                      ) : null}
+                      {active && sort.length > 1 ? (
+                        <span className='font-mono text-[10px]'>
+                          <span className='sr-only'>排序优先级</span>
+                          {sortIndex + 1}
+                        </span>
                       ) : null}
                     </button>
                   ) : (

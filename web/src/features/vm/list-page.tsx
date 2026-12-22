@@ -24,7 +24,6 @@ import {
 import { cn } from '@/lib/utils'
 import { useBoolFlag } from '@/hooks/use-bool-flag'
 import { useNow } from '@/hooks/use-now'
-import { VirtualScrollerContext } from '@/hooks/virtual-layout'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -92,14 +91,10 @@ import {
 } from '@/features/vm/vm-page-theme'
 import { vmPermsFor } from '@/features/vm/vm-perms'
 import {
-  PLATFORM_LABELS,
   rememberListPlatform,
   type VmPlatform,
 } from '@/features/vm/vm-platform'
-import {
-  platformEntryId,
-  VmPlatformSections,
-} from '@/features/vm/vm-platform-sections'
+import { VmPlatformSections } from '@/features/vm/vm-platform-sections'
 import type { RackSize } from '@/features/vm/vm-rack-blade'
 import {
   buildRacks,
@@ -110,7 +105,6 @@ import {
 import {
   filterVms,
   KindFilterChips,
-  matchesKind,
   sortVms,
   type VmKindFilter,
   type VmSortKey,
@@ -120,6 +114,7 @@ import {
   readListViewState,
   trackListViewScroll,
   type ListViewFilters,
+  type VmListMode,
 } from './list-view-state'
 import { VM_SORTS } from './vm-sort-options'
 
@@ -349,29 +344,23 @@ export function VmListEmptyState({
   )
 }
 
-/**
- * 虚拟机列表。不传 `scope` 是 `/vm` 页面：看板、平台分区和全部槽位。
- * 传 `scope` 是平台大弹窗里的那一份：同一套列表，只剩该平台的槽位；
- * 轮询和实时推送由底下的页面负责，这里只读同一份缓存。
- */
+/** 虚拟机列表。选中哪个平台只看网址（`platform`），页面自己不另存一份。 */
 export function VmListPage({
-  scope,
-  scroller,
-  openPlatform,
-  onOpenPlatform,
+  platform,
+  onPlatformChange,
 }: {
-  scope?: VmPlatform
-  scroller?: HTMLElement
-  openPlatform?: VmPlatform
-  onOpenPlatform?: (platform: VmPlatform | undefined) => void
+  platform?: VmPlatform
+  onPlatformChange?: (
+    platform: VmPlatform | undefined,
+    options?: { replace?: boolean }
+  ) => void
 }) {
   const me = useQuery(meQueryOptions())
-  const vmsQ = useQuery(vmsListQueryOptions(scope ? undefined : 5000))
+  const vmsQ = useQuery(vmsListQueryOptions(5000))
   const isAdmin = me.data?.role === 'admin'
   const gemini = useQuery({
     ...geminiInventoryOptions(),
     enabled: isAdmin,
-    ...(scope ? { refetchInterval: false as const } : {}),
   })
   const proxies = useQuery({ ...proxiesQueryOptions(), enabled: isAdmin })
   const schedulerPools = useQuery({
@@ -379,22 +368,25 @@ export function VmListPage({
     enabled: isAdmin,
     retry: false,
   })
-  usePoolSeatStream(!scope)
-  const [savedView] = useState(() => readListViewState(scope))
+  usePoolSeatStream(true)
+  // Google 只对管理员开放：普通账号打开带 gemini 的链接时看全部，并把网址改回来。
+  const googleDenied = platform === 'gemini' && !isAdmin
+  const kind: VmKindFilter = googleDenied ? 'all' : (platform ?? 'all')
+  const [savedView] = useState(() => readListViewState(platform ?? 'all'))
+  const [mode] = useState<VmListMode>(savedView?.mode ?? 'brief')
   const [q, setQ] = useState(savedView?.q ?? '')
   const [filter, setFilter] = useState<VmZoneFilter>(savedView?.filter ?? 'all')
-  const [kindFilter, setKind] = useState<VmKindFilter>(savedView?.kind ?? 'all')
-  const kind = scope ?? kindFilter
   const [page, setPage] = useState(savedView?.page ?? 1)
   const [pageIds, setPageIds] = useState<string[]>([])
   const [supplierFilter, setSupplierFilter] = useState<SupplierFilterValue>(
     savedView?.supplierFilter ?? 'all'
   )
-  const [tableSort, setTableSort] = useState(savedView?.tableSort)
+  const [tableSort, setTableSort] = useState(savedView?.tableSort ?? [])
   const [sort, setSort] = useState<VmSortKey>(savedView?.sort ?? 'slot')
   const [dir, setDir] = useState<'asc' | 'desc'>(savedView?.dir ?? 'asc')
   // 卸载时整体写一次，而不是每改一项写一次；滚动位置由 trackListViewScroll 边滚边记。
   const currentView: ListViewFilters = {
+    mode,
     q,
     filter,
     kind,
@@ -406,13 +398,14 @@ export function VmListPage({
   }
   const viewRef = useRef(currentView)
   viewRef.current = currentView
-  useEffect(
-    () => trackListViewScroll(() => viewRef.current, scope, scroller),
-    [scope, scroller]
-  )
+  useEffect(() => trackListViewScroll(() => viewRef.current), [])
   useEffect(() => {
-    if (!scope) rememberListPlatform(openPlatform)
-  }, [scope, openPlatform])
+    if (googleDenied) {
+      if (me.data) onPlatformChange?.(undefined, { replace: true })
+      return
+    }
+    rememberListPlatform(platform)
+  }, [googleDenied, me.data, platform, onPlatformChange])
   // 回到本页时滚到离开前的位置。等列表拿到数据再滚（页面不够高会被夹掉），并且放到下一帧，
   // 让过路由器「跳转后回到顶部」的那一次。Gemini 页签的槽来自另一份清单，要一起等。
   const scrollRestored = useRef(false)
@@ -423,10 +416,10 @@ export function VmListPage({
     const frame = requestAnimationFrame(() => {
       if (scrollRestored.current) return
       scrollRestored.current = true
-      ;(scroller ?? window).scrollTo(0, saved.scrollY)
+      window.scrollTo(0, saved.scrollY)
     })
     return () => cancelAnimationFrame(frame)
-  }, [vmsLoaded, savedView, scroller])
+  }, [vmsLoaded, savedView])
   const [vmTheme, setVmThemeState] = useState<VmPageTheme>(() =>
     readVmPageTheme()
   )
@@ -593,7 +586,7 @@ export function VmListPage({
   const slotPoolsCacheRef = useRef<
     Map<string, { raw: Vm; pools: PoolBriefRef[] | undefined; out: Vm }>
   >(new Map())
-  const allSlots = useMemo(() => {
+  const slots = useMemo(() => {
     if (!poolsByNode.size) {
       slotPoolsCacheRef.current.clear()
       return rawSlots
@@ -617,10 +610,6 @@ export function VmListPage({
     slotPoolsCacheRef.current = nextCache
     return next
   }, [rawSlots, poolsByNode])
-  const slots = useMemo(
-    () => (scope ? allSlots.filter((vm) => matchesKind(vm, scope)) : allSlots),
-    [allSlots, scope]
-  )
   const poolQueue = vmsQ.data?.pool_queue
   const canCreate =
     me.data?.role === 'admin' ||
@@ -737,6 +726,16 @@ export function VmListPage({
   }
   const changeFilter = (next: VmZoneFilter) =>
     changeRange(() => setFilter(next))
+  const changeKind = (next: VmKindFilter) =>
+    onPlatformChange?.(next === 'all' ? undefined : next)
+  // 平台跟着网址走，浏览器后退、前进也会换；首次进来不算，免得冲掉恢复出来的页码。
+  const platformRef = useRef(platform)
+  useEffect(() => {
+    if (platformRef.current === platform) return
+    platformRef.current = platform
+    setPage(1)
+    clearSelection()
+  }, [platform, clearSelection])
   const exitBatchMode = useCallback(() => {
     setBatchMode(false)
     clearSelection()
@@ -810,7 +809,7 @@ export function VmListPage({
   const closeCreate = useCloseGuard(setCreateOpen)
   const pageBody = (
     <>
-      {scope ? null : <VmWriteGuard />}
+      <VmWriteGuard />
       <QueryGate
         loading={vmsQ.isLoading}
         error={vmsQ.error}
@@ -831,13 +830,13 @@ export function VmListPage({
             </Suspense>
           </div>
         ) : null}
-        {!scope ? (
+        {kind === 'all' ? (
           <div className='@container/vms mb-4 space-y-3'>
             <VmOverview vms={scoped} filter={filter} onFilter={changeFilter} />
             <VmPlatformSections
               vms={slots}
               showGoogle={isAdmin}
-              onOpen={(platform) => onOpenPlatform?.(platform)}
+              onOpen={changeKind}
             />
           </div>
         ) : isOpsTheme ? (
@@ -868,20 +867,16 @@ export function VmListPage({
             isOpsTheme ? 'mb-2.5' : 'mb-4'
           )}
         >
-          {scope ? null : (
-            <>
-              <KindFilterChips
-                vms={slots}
-                kind={kind}
-                onChange={(next) => changeRange(() => setKind(next))}
-                showGemini={isAdmin}
-              />
-              <Separator
-                orientation='vertical'
-                className='mx-1 hidden h-5 sm:block'
-              />
-            </>
-          )}
+          <KindFilterChips
+            vms={slots}
+            kind={kind}
+            onChange={changeKind}
+            showGemini={isAdmin}
+          />
+          <Separator
+            orientation='vertical'
+            className='mx-1 hidden h-5 sm:block'
+          />
           <Input
             className='h-8 w-full basis-full sm:w-64 sm:basis-auto'
             type='search'
@@ -1174,7 +1169,7 @@ export function VmListPage({
                   zoom={zoom}
                   showSlotCode={showSlotCode}
                   theme={vmTheme}
-                  hideSummary={isOpsTheme && !!scope}
+                  hideSummary={isOpsTheme && kind !== 'all'}
                   selection={batchSelection}
                 />
               )
@@ -1186,8 +1181,8 @@ export function VmListPage({
                   changeRange(() => {
                     setQ('')
                     setFilter('all')
-                    setKind('all')
                     setSupplierFilter('all')
+                    if (platform) changeKind('all')
                   })
                 }
                 onCreate={openCreate}
@@ -1270,20 +1265,6 @@ export function VmListPage({
     </>
   )
 
-  if (scope) return pageBody
-
-  // Google 只对管理员开放；普通账号打开带 gemini 的链接时停在主列表。
-  const platformDialog = (
-    <VmPlatformDialog
-      platform={
-        openPlatform === 'gemini' && !isAdmin ? undefined : openPlatform
-      }
-      vms={slots}
-      theme={vmTheme}
-      onClose={() => onOpenPlatform?.(undefined)}
-    />
-  )
-
   if (isOpsTheme) {
     return (
       <Main
@@ -1303,7 +1284,6 @@ export function VmListPage({
           {headerExtra}
         </header>
         {pageBody}
-        {platformDialog}
       </Main>
     )
   }
@@ -1316,70 +1296,6 @@ export function VmListPage({
       extra={headerExtra}
     >
       {pageBody}
-      {platformDialog}
     </PageHeader>
-  )
-}
-
-/** 单个平台的大弹窗：桌面近全屏，窄屏铺满，自带滚动区。 */
-function VmPlatformDialog({
-  platform,
-  vms,
-  theme,
-  onClose,
-}: {
-  platform: VmPlatform | undefined
-  vms: Vm[]
-  theme: VmPageTheme
-  onClose: () => void
-}) {
-  const [scroller, setScroller] = useState<HTMLDivElement | null>(null)
-  return (
-    <Dialog open={!!platform} onOpenChange={(open) => !open && onClose()}>
-      {platform ? (
-        <DialogContent
-          aria-describedby={undefined}
-          data-vm-theme={theme === 'ops' ? 'ops' : undefined}
-          className={cn(
-            'flex h-dvh max-h-none w-screen max-w-none flex-col gap-0 overflow-hidden rounded-none p-0 sm:h-[94dvh] sm:w-[96vw] sm:max-w-none sm:rounded-lg',
-            theme === 'ops' && 'vm-theme-ops bg-background text-foreground'
-          )}
-          onOpenAutoFocus={(e) => {
-            // 落在弹窗本身，读屏先念标题；默认会跳进第一个筛选框。
-            e.preventDefault()
-            ;(e.currentTarget as HTMLElement).focus()
-          }}
-          onCloseAutoFocus={(e) => {
-            e.preventDefault()
-            document.getElementById(platformEntryId(platform))?.focus()
-          }}
-        >
-          <DialogHeader className='shrink-0 border-b px-4 py-3 pe-12 text-start sm:px-6'>
-            <DialogTitle className='text-base'>
-              {PLATFORM_LABELS[platform]}
-              <span className='ms-2 text-sm font-normal text-muted-foreground tabular-nums'>
-                {vms.filter((vm) => matchesKind(vm, platform)).length} 个槽位
-              </span>
-            </DialogTitle>
-          </DialogHeader>
-          <div
-            ref={setScroller}
-            className='min-h-0 flex-1 overflow-y-auto overscroll-contain'
-          >
-            <div className='p-3 sm:px-6 sm:py-4'>
-              {scroller ? (
-                <VirtualScrollerContext value={scroller}>
-                  <VmListPage
-                    key={platform}
-                    scope={platform}
-                    scroller={scroller}
-                  />
-                </VirtualScrollerContext>
-              ) : null}
-            </div>
-          </div>
-        </DialogContent>
-      ) : null}
-    </Dialog>
   )
 }
