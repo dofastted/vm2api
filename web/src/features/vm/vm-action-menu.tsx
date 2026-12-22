@@ -346,6 +346,8 @@ export function VmActionMenu({
   const actions = useVmActions()
   const perms = useVmPerms(actions.perms)
   const moreBtnRef = useRef<HTMLButtonElement>(null)
+  // 只读视图不出现任何操作入口。
+  if (actions.readOnly === true) return null
   return (
     <DropdownMenu>
       <Tooltip>

@@ -330,11 +330,16 @@ export function slotAction(vm: Vm): SlotAction {
   return { kind: 'switch' }
 }
 
-/** 当前角色做不了的那一步退回调度开关，不给点了没反应的按钮。 */
+/**
+ * 当前角色做不了的那一步退回调度开关，不给点了没反应的按钮。
+ * 只读视图一律退回，开关自己也不会出现。
+ */
 export function allowedAction(
   vm: Vm,
-  perms: Pick<VmPerms, 'credential' | 'power'>
+  perms: Pick<VmPerms, 'credential' | 'power'>,
+  readOnly = false
 ): SlotAction {
+  if (readOnly) return { kind: 'switch' }
   const action = slotAction(vm)
   const denied =
     (action.kind === 'reauth' && !perms.credential) ||

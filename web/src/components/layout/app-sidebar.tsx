@@ -8,7 +8,7 @@ import {
   SidebarRail,
 } from '@/components/ui/sidebar'
 import { AppTitle } from './app-title'
-import { navGroupsFor, sidebarData } from './data/sidebar-data'
+import { sidebarData, visibleNavGroups } from './data/sidebar-data'
 import { NavGroup } from './nav-group'
 import { NavUser } from './nav-user'
 
@@ -16,7 +16,7 @@ export function AppSidebar() {
   const { collapsible, variant } = useLayout()
   const me = useAuthStore((s) => s.me)
   const userName = useAuthStore((s) => s.user) || me?.user || 'admin'
-  const groups = navGroupsFor(me?.views)
+  const groups = visibleNavGroups(me)
   return (
     <Sidebar collapsible={collapsible} variant={variant}>
       <SidebarHeader>
@@ -34,7 +34,7 @@ export function AppSidebar() {
             email: me?.role || sidebarData.user.email,
             avatar: '',
           }}
-          views={me?.views}
+          views={me ? me.views : []}
         />
       </SidebarFooter>
       <SidebarRail />

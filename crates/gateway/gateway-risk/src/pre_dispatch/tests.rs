@@ -1098,6 +1098,11 @@ async fn upstream_400_refusal_and_session_ban_writeback() {
             "previous response not found",
             "state_reference_invalid",
         ),
+        (
+            "invalid_request_error",
+            "messages.4.content.0: Tool reference 'mcp__search' not found in available tools",
+            "tool_reference_missing",
+        ),
         ("invalid_kernel_request", "bad envelope", "gateway_local"),
         (
             "invalid_request_error",

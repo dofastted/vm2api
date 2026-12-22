@@ -94,7 +94,8 @@ const BriefRow = memo(function BriefRow({
   const state = vmListState(vm)
   const code = slotCodeOf(vm)
   const reason = slotReason(vm, now)
-  const action = allowedAction(vm, perms)
+  const readOnly = actions.readOnly === true
+  const action = allowedAction(vm, perms, readOnly)
   const health = healthSummary(vm.health_24h)
   const today = vmTodayStats(vm)
   const occ = vmSessionOccupancy(vm)
@@ -177,27 +178,31 @@ const BriefRow = memo(function BriefRow({
                 vmId={vm.id}
                 isGemini={Boolean(vm.gemini)}
                 autoStop={autoStop}
-                canCancel={perms.power || perms.admin}
+                canCancel={!readOnly && (perms.power || perms.admin)}
                 compact
               />
             </Suspense>
           ) : null}
           <span className='ve-rest'>
-            <GeminiMockBadge vm={vm} compact />
-            {/* 快到期才提醒，平时在抽屉和详细表里看。 */}
-            {expiry && expiry.tone !== 'muted' ? (
-              <SubscriptionExpiryBadge vm={vm} now={now} compact />
-            ) : null}
-            <SupplierBadge
-              vm={vm}
-              compact
-              showUntagged={actions.isAfoMode}
-              onClick={
-                actions.openSupplierTag
-                  ? () => actions.openSupplierTag?.(vm)
-                  : undefined
-              }
-            />
+            {readOnly ? null : (
+              <>
+                <GeminiMockBadge vm={vm} compact />
+                {/* 快到期才提醒，平时在抽屉和详细表里看。 */}
+                {expiry && expiry.tone !== 'muted' ? (
+                  <SubscriptionExpiryBadge vm={vm} now={now} compact />
+                ) : null}
+                <SupplierBadge
+                  vm={vm}
+                  compact
+                  showUntagged={actions.isAfoMode}
+                  onClick={
+                    actions.openSupplierTag
+                      ? () => actions.openSupplierTag?.(vm)
+                      : undefined
+                  }
+                />
+              </>
+            )}
             <VmRentedMark vm={vm} />
           </span>
         </div>
@@ -240,7 +245,10 @@ const BriefRow = memo(function BriefRow({
       <div className='ve-ops'>
         {action.kind === 'switch' ? (
           <span className='flex items-center gap-2 text-xs text-muted-foreground'>
-            <SchedulableSwitch {...vmSchedulableProps(vm)} />
+            <SchedulableSwitch
+              {...vmSchedulableProps(vm)}
+              readOnly={readOnly}
+            />
             {state === 'unavailable' ? '未调度' : '调度中'}
           </span>
         ) : (

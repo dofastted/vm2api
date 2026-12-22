@@ -11,6 +11,7 @@ import {
 } from '@/lib/gemini-quota-groups'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { SlotIdentity } from '@/components/platform-chip'
+import { PanelCapabilitiesContext } from '@/features/auth/capabilities'
 import { restrictionTitle } from './clear-restriction'
 import { Field } from './detail-section-primitives'
 import { geminiSlot } from './gemini-slot'
@@ -951,7 +952,16 @@ describe('VM account column kernel label', () => {
       runtime_type: 'kvm',
       node_name: '测试集群',
     }
-    const markup = withStorage(ALL_COLS, () => render(vm))
+    // 节点名只对能看节点的账号显示（revealNode），这里按管理员渲染。
+    const markup = withStorage(ALL_COLS, () =>
+      html(
+        <PanelCapabilitiesContext.Provider
+          value={{ readOnly: false, revealNode: true, canExport: true }}
+        >
+          <Table vms={[{ id: 'vm-01', email: 'account@example.com', ...vm }]} />
+        </PanelCapabilitiesContext.Provider>
+      )
+    )
     const identity = cellOf(markup, 'id')
     expect(identity).toContain('aria-label="anthropic"')
     // 完整邮箱优先，不截成 5...@5；槽位编号另有徽章。

@@ -627,6 +627,13 @@ pub fn hydrate_row(row: &JsObject) -> JsObject {
         JsValue::Array(ids.iter().map(|s| JsValue::from(s.as_str())).collect()),
     );
     out.set("bound_vm_id", JsValue::from(ids.first().cloned()));
+    out.set(
+        "retired_for",
+        match crate::exit::parse_retired_for_js(row.get("retired_for")) {
+            Some(list) => JsValue::Array(list),
+            None => JsValue::Null,
+        },
+    );
     out
 }
 

@@ -47,6 +47,7 @@ from gemini_agy_patch import (
     file_sha256 as agy_file_sha256,
     inspect_agy_patch,
 )
+from gemini_host_account import _email_from_id_token, project_id_of
 from gemini_host_apparmor import (
     GEMINI_BWRAP_ENTRY,
     active_host_root,
@@ -2330,7 +2331,7 @@ _SAFE_ERROR_REASON_RE = re.compile(r"[A-Z][A-Z0-9_]{1,63}\Z")
 _SAFE_ERROR_SECRET_RE = re.compile(
     r"Bearer\s+\S+|(?:ya29\.|1//|4/0|AIza|eyJ[\w-]+\.)[^\s\"'<>]*|postgres(?:ql)?://[^\s\"'<>]+"
     r"|[a-z][a-z0-9+.-]*://[^\s/\"'<>]*@[^\s\"'<>]*"
-    r'''|(?:code|access[_-]?token|refresh[_-]?token|id[_-]?token|client_secret|password)[\\"']*\s*[:=]\s*.*''',
+    r'''|(?:code|access[_-]?token|refresh[_-]?token|id[_-]?token|client_secret|password|cookie)[\\"']*\s*[:=]\s*.*''',
     re.IGNORECASE,
 )
 _SAFE_URL_SECRET_RE = re.compile(
@@ -2660,7 +2661,7 @@ ONBOARDING_ERROR_CODES = frozenset(
 )
 # Non-secret summaries kept per step.
 ONBOARDING_SUMMARY_KEYS = {
-    "init": ("email", "plan", "plan_id", "project_id", "seat_bound"),
+    "init": ("email", "plan", "plan_id", "project_id", "seat_bound", "seat_reused", "checks"),
     "probe_models": ("models_count", "models_sample"),
     "smoke_chat": ("model", "reply_preview", "usage", "latency_ms"),
 }
@@ -2698,10 +2699,38 @@ def pick_onboarding_chat_model(models, requested=None):
     return sorted(candidates)[0] if candidates else None
 
 
+def _init_checks(value):
+    if not isinstance(value, list):
+        return []
+    checks = []
+    for raw in value[:32]:
+        if not isinstance(raw, dict) or raw.get("step") not in (
+            "loadCodeAssist", "onboardUser", "poll", "reloadCodeAssist"
+        ):
+            continue
+        check = {"step": raw["step"]}
+        for key in ("http_status", "rpc_code"):
+            if type(raw.get(key)) is int:
+                check[key] = raw[key]
+        for key in ("has_project", "has_tier"):
+            if isinstance(raw.get(key), bool):
+                check[key] = raw[key]
+        ts = raw.get("checked_at")
+        if isinstance(ts, str) and re.fullmatch(r"[0-9T:.+Z-]{1,40}", ts):
+            check["checked_at"] = ts
+        reasons = raw.get("reasons")
+        if isinstance(reasons, list):
+            check["reasons"] = [r for v in reasons[:16] if (r := _normalize_error_reason(v))]
+        checks.append(check)
+    return checks
+
+
 def _onboarding_summary_value(key, value):
     if key in ("models_count", "latency_ms"):
         return value if type(value) is int and value >= 0 else None
-    if key == "seat_bound":
+    if key == "checks":
+        return _init_checks(value)
+    if key in ("seat_bound", "seat_reused"):
         return value if isinstance(value, bool) else None
     if key == "models_sample":
         if not isinstance(value, list):
@@ -2722,6 +2751,7 @@ def _onboarding_summary_value(key, value):
     if key in ("email", "principal_email"):
         return value if isinstance(value, str) and len(value) <= 254 and re.fullmatch(r"[\w.+-]+@[\w.-]+", value) and not _SAFE_ERROR_SECRET_RE.search(value) else None
     if key == "project_id":
+        value = project_id_of(value)
         return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", value) and not _SAFE_ERROR_SECRET_RE.search(value) else None
     return _sanitize_host_error_detail(value, limit=120) if isinstance(value, str) else None
 
@@ -3479,6 +3509,21 @@ def agy_build(agy_path):
     return version, cl
 
 
+def _interrupted_init(output):
+    # The final line may have been cut off. Recover only evidence, never a success state.
+    for line in reversed((output or b"").splitlines()):
+        try:
+            snapshot = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(snapshot, dict) and isinstance(snapshot.get("checks"), list):
+            return {
+                "email": _onboarding_summary_value("email", snapshot.get("email")),
+                "checks": _init_checks(snapshot["checks"]),
+            }
+    return {}
+
+
 def read_account(
     uid,
     proxy_url,
@@ -3505,6 +3550,7 @@ def read_account(
         if stage == "init":
             # Only the onboarding init step activates a new login the way AGY does.
             payload["stage"] = stage
+            payload["init_progress"] = True
     if isinstance(platform, str) and platform.strip():
         payload["platform"] = platform.strip().lower()
     if isinstance(model, str) and model.strip():
@@ -3528,17 +3574,20 @@ def read_account(
             capture_output=True,
             env=SYSTEM_ENV,
         )
-        return json.loads(result.stdout)
-    except subprocess.TimeoutExpired:
+        output = result.stdout.rstrip().rpartition(b"\n")[2] if payload.get("init_progress") else result.stdout
+        return json.loads(output)
+    except subprocess.TimeoutExpired as exc:
         return {
+            **(_interrupted_init(exc.stdout) if payload.get("init_progress") else {}),
             "state": "error",
             "checked_at": now(),
             "error_code": "gemini_inference_timeout",
             "error_message": f"账号状态检查超时 ({timeout}s)，代理或 Google 上游响应缓慢",
             "http_status": 504,
         }
-    except (OSError, subprocess.SubprocessError, ValueError):
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
         return {
+            **(_interrupted_init(getattr(exc, "stdout", None)) if payload.get("init_progress") else {}),
             "state": "error",
             "checked_at": now(),
             "error_code": "gemini_host_unavailable",
@@ -7512,8 +7561,8 @@ class Terminal(Agy):
                 info = os.fstat(stream.fileno())
                 if not stat.S_ISREG(info.st_mode) or info.st_uid != self.uid:
                     return False
-                return bool(stream.read(256).strip())
-        except OSError:
+                return info.st_size <= 256 and project_id_of(stream.read(256).decode("utf-8")) is not None
+        except (OSError, UnicodeDecodeError):
             return False
 
     def login_ready(self):
@@ -11933,8 +11982,6 @@ class Host:
                     }
                 elif step == "init":
                     outcome = self._onboarding_init(snapshot, proxy_url, egress_opts)
-                    if outcome.get("ok") and isinstance(seat, dict):
-                        outcome["seat_bound"] = seat.get("bound") is True
                 elif step == "probe_models":
                     outcome = self._onboarding_probe_models(snapshot, proxy_url, egress_opts)
                 else:
@@ -11949,6 +11996,10 @@ class Host:
                 }
             except (OSError, subprocess.SubprocessError, ValueError, RuntimeError):
                 outcome = {"ok": False, "error_code": "gemini_inference_start_failed"}
+            if step == "init" and isinstance(seat, dict):
+                outcome["seat_bound"] = seat.get("bound") is True
+                if outcome["seat_bound"] and isinstance(seat.get("reused"), bool):
+                    outcome["seat_reused"] = seat["reused"]
             return self._onboarding_commit_step(env["id"], step, attempt, binding, outcome)
         finally:
             with self.lock:
@@ -11985,8 +12036,18 @@ class Host:
             ts = now()
             record = ob["steps"][step]
             record["finished_at"] = ts
-            if isinstance(outcome.get("_account"), dict):
-                self._merge_onboarding_account_locked(env, outcome["_account"])
+            if step == "init":
+                account = outcome.get("_account")
+                if isinstance(account, dict):
+                    outcome["checks"] = account.get("checks", [])
+                    self._merge_onboarding_account_locked(env, account)
+                else:
+                    # A seat-only failure must preserve existing eligibility evidence.
+                    email = self._onboarding_profile_email(env)
+                    if email:
+                        env["account"] = {**(env.get("account") or {}), "email": email, "principal_email": email}
+                        self._sync_account_meta_into_computer_profile(env)
+                outcome["email"] = (env.get("account") or {}).get("email")
             for key in ONBOARDING_SUMMARY_KEYS.get(step, ()):
                 if key in outcome:
                     record[key] = _onboarding_summary_value(key, outcome[key])
@@ -12044,6 +12105,19 @@ class Host:
                 self._schedule_warm_locked(identifier, force=True)
             return {"onboarding": self.onboarding_view(env), "environment": self.view(env)}
 
+    def _onboarding_profile_email(self, env):
+        loaded = profile_secrets(self.directory / env["id"] / env["profile"], self.env_uid(env), include_raw=True)
+        if not loaded:
+            return None
+        doc = json.loads(loaded[1])
+        credential = doc.get("token", {})
+        for source in (doc, credential):
+            for key in ("principal_email", "email", "id_token_email"):
+                email = _onboarding_summary_value("email", source.get(key))
+                if email:
+                    return email
+        return _onboarding_summary_value("email", _email_from_id_token(credential.get("id_token")))
+
     def _onboarding_init(self, env, proxy_url, egress_opts):
         """loadCodeAssist -> onboardUser when needed -> loadCodeAssist again (inside the account
         reader, through the bound proxy), then the CLI onboarding caches of the profile."""
@@ -12073,10 +12147,14 @@ class Host:
                 "error_message": "Google loadCodeAssist 未返回有效的 Code Assist 项目 ID，请在官方 agy 中确认所选方案后重试初始化",
                 "_account": account,
             }
-        self._write_onboarding_caches(env, profile_dir, project.strip())
+        try:
+            self._write_onboarding_caches(env, profile_dir, project.strip())
+        except Failure as error:
+            return {"ok": False, "error_code": error.code, "error_message": error.message, "_account": account}
+        except (OSError, ValueError, RuntimeError):
+            return {"ok": False, "error_code": "gemini_inference_start_failed", "_account": account}
         return {
             "ok": True,
-            "email": account.get("email") or account.get("principal_email"),
             "plan": account.get("plan"),
             "plan_id": account.get("plan_id"),
             "project_id": project.strip(),
@@ -12085,11 +12163,16 @@ class Host:
 
     def _merge_onboarding_account_locked(self, env, account):
         merged = dict(env.get("account") or {})
+        email = (
+            _onboarding_summary_value("email", account.get("email"))
+            or _onboarding_summary_value("principal_email", account.get("principal_email"))
+            or self._onboarding_profile_email(env)
+        )
+        if email:
+            merged.update(email=email, principal_email=email)
         for key in (
             "state",
             "checked_at",
-            "email",
-            "principal_email",
             "project_id",
             "plan",
             "plan_id",
@@ -12113,7 +12196,7 @@ class Host:
                     val = _normalize_error_reason(val)
                 elif key in ("validation_url", "appeal_url"):
                     val = _safe_error_action_url(val)
-                elif key in ("email", "principal_email", "project_id"):
+                elif key == "project_id":
                     val = _onboarding_summary_value(key, val)
                 elif isinstance(val, str):
                     val = _sanitize_host_error_detail(val)

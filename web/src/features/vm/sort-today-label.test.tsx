@@ -1967,7 +1967,7 @@ describe('列表页的两种模式、平台和抽屉', () => {
   }))
 
   async function mountList(options: {
-    role?: 'admin' | 'user'
+    role?: string
     platform?: 'claude' | 'gpt' | 'gemini'
     mobile?: boolean
   }) {
@@ -2199,6 +2199,54 @@ describe('列表页的两种模式、平台和抽屉', () => {
       expect(page.ids()).toHaveLength(4)
     } finally {
       page.unmount()
+    }
+  })
+
+  it('只读角色没有供应商筛选、批量和写操作弹窗，扩展可以换掉请求与费用那一块', async () => {
+    const Summary = () => null
+    const registry = await import('@/extensions/registry')
+    vi.doMock('@/extensions/registry', () => ({
+      ...registry,
+      extensionForRole: (role: unknown) =>
+        role === 'auditor'
+          ? { id: 'audit', slots: { vmSummary: Summary } }
+          : undefined,
+    }))
+    try {
+      for (const role of ['guest', 'auditor', 'admin']) {
+        const page = await mountList({ role })
+        const readOnly = role !== 'admin'
+        const has = (match: (props: Props) => boolean) =>
+          page.find(match) !== null
+        const slot = () =>
+          page.get((p) => 'onFilter' in p && 'vms' in p).summary as
+            ReactElement<Props> | null | undefined
+        try {
+          expect(page.ids()).toHaveLength(items.length)
+          expect(has((p) => 'forceShow' in p)).toBe(!readOnly)
+          expect(has((p) => 'returnFocusRef' in p)).toBe(!readOnly)
+          expect(String(page.search().placeholder)).toBe(
+            readOnly ? '搜索编号、邮箱、名称' : '搜索编号、邮箱、供应商、代理'
+          )
+          if (role === 'auditor') {
+            expect(slot()?.type).toBe(Summary)
+            expect(slot()?.props.vms).toHaveLength(items.length)
+          } else expect(slot()).toBeUndefined()
+
+          page.act(() => page.browser.press('v'))
+          const columns = page.get((p) => 'onHiddenChange' in p).columns as {
+            id: string
+          }[]
+          expect(columns.some((col) => col.id === 'supplier')).toBe(!readOnly)
+          // 没有插槽的只读视图不看整队合计。
+          if (role === 'guest') expect(slot()).toBeNull()
+          if (role === 'auditor') expect(slot()?.type).toBe(Summary)
+        } finally {
+          page.unmount()
+        }
+      }
+    } finally {
+      vi.doUnmock('@/extensions/registry')
     }
   })
 

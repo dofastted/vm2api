@@ -33,6 +33,7 @@ import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { readContract } from './check-contracts.mjs'
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
 export const VALID_STATES = new Set(['node', 'porting', 'rust-canary', 'rust', 'retired'])
@@ -171,8 +172,8 @@ function resolveScriptOwner(rawFile, doc) {
 export function collectRegistryIssues(root = REPO_ROOT) {
   const errors = []
   const unclassified = []
-  const doc = readJson(path.join(root, 'contracts', 'surfaces.json'))
-  const routes = readJson(path.join(root, 'contracts', 'routes.json'))
+  const doc = readContract(root, 'surfaces')
+  const routes = readContract(root, 'routes')
   const ownership = readJson(path.join(root, 'contracts', 'data-ownership.json'))
 
   if (!Array.isArray(doc.surfaces) || doc.surfaces.length === 0) {
@@ -412,7 +413,7 @@ function main() {
     }
   }
 
-  const doc = readJson(path.join(REPO_ROOT, 'contracts', 'surfaces.json'))
+  const doc = readContract(REPO_ROOT, 'surfaces')
   let changedFiles = opts.changedFiles
   if (changedFiles === null && opts.diffRange) {
     const out = execFileSync('git', ['diff', '--name-only', opts.diffRange], {

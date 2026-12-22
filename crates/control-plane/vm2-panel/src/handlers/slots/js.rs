@@ -227,7 +227,7 @@ pub fn round(x: f64) -> f64 {
 /// date-only); anything else → `None` (NaN).
 pub fn date_parse(s: &str) -> Option<f64> {
     let s = trim(s);
-    if s.is_empty() {
+    if s.is_empty() || !s.is_ascii() {
         return None;
     }
     if let Some(ms) = vm2_slot::lifecycle::parse_iso_ms(s) {
@@ -235,11 +235,14 @@ pub fn date_parse(s: &str) -> Option<f64> {
     }
     // Local-time form without an offset: the production process runs with TZ=UTC.
     let b = s.as_bytes();
-    if b.len() >= 16 && b.get(10) == Some(&b'T') && !s.ends_with('Z') {
-        let tail = &s[16..];
-        if !tail.contains('+') && !tail.contains('-') {
-            return vm2_slot::lifecycle::parse_iso_ms(&format!("{s}Z")).map(|v| v as f64);
-        }
+    if b.len() >= 16
+        && matches!(b.get(10), Some(b'T' | b't'))
+        && !s.ends_with(['Z', 'z'])
+        && let Some(tail) = s.get(16..)
+        && !tail.contains('+')
+        && !tail.contains('-')
+    {
+        return vm2_slot::lifecycle::parse_iso_ms(&format!("{s}Z")).map(|v| v as f64);
     }
     None
 }

@@ -18,6 +18,10 @@ import {
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { PlatformChip } from '@/components/platform-chip'
 import { StatusMark } from '@/components/status-mark'
+import {
+  capabilitiesFor,
+  PanelCapabilitiesContext,
+} from '@/features/auth/capabilities'
 import { meQueryOptions } from '@/features/auth/queries'
 import type { GeminiEnvironment } from '@/features/import/gemini-environments'
 import {
@@ -109,6 +113,25 @@ export function OnceOpened({
   return opened ? <Suspense fallback={null}>{children}</Suspense> : null
 }
 
+// 只读布局不挂载弹窗，也不向行组件下发写请求或打开弹窗的回调。
+const ignoreAction = () => {}
+let readOnlyActionsCache: VmActions | undefined
+const readOnlyActions = (): VmActions =>
+  (readOnlyActionsCache ??= {
+    readOnly: true,
+    isAdmin: false,
+    perms: vmPermsFor(undefined),
+    openDetail: ignoreAction,
+    openTest: ignoreAction,
+    openStats: ignoreAction,
+    openReauth: ignoreAction,
+    openRecovery: ignoreAction,
+    refreshToken: ignoreAction,
+    recover: ignoreAction,
+    refreshingId: null,
+    recoveringId: null,
+  })
+
 /**
  * 持有 Gemini 环境与测试 / 统计 / 重新授权 / 恢复服务弹窗的开关，行与抽屉只发「打开哪台」。
  * 弹窗内的 Vm 始终从列表缓存里按 id 取，轮询刷新后卡面数据同步更新。
@@ -128,6 +151,10 @@ export function VmActionsProvider({
 }) {
   const qc = useQueryClient()
   const me = useQuery(meQueryOptions())
+  // 与布局的 PanelCapabilitiesProvider 同源（同一份 `/me`）。路由守卫保证页面渲染前
+  // `/me` 已返回；返回前 perms 本身就全部关闭，这里不再额外收成只读。
+  const caps = me.data != null ? capabilitiesFor(me.data) : null
+  const readOnly = caps?.readOnly === true
   const isAdmin = me.data?.role === 'admin'
   const isAfoMode =
     me.data?.backend_mode === 'afo' || me.data?.afo_mode?.enabled === true
@@ -449,6 +476,17 @@ export function VmActionsProvider({
   const liveGeminiTarget = geminiTarget
     ? (byId(geminiTarget.vm.id) ?? geminiTarget.vm)
     : null
+
+  if (readOnly) {
+    // 子树里读页面能力的共用组件（行展开明细、额度操作、调度开关）同样按只读渲染。
+    return (
+      <PanelCapabilitiesContext.Provider value={caps}>
+        <VmActionsContext.Provider value={readOnlyActions()}>
+          {children}
+        </VmActionsContext.Provider>
+      </PanelCapabilitiesContext.Provider>
+    )
+  }
 
   return (
     <VmActionsContext.Provider value={actions}>

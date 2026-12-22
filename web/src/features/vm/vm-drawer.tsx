@@ -64,6 +64,7 @@ import {
 } from '@/components/ui/sheet'
 import { StatusMark } from '@/components/status-mark'
 import { GeminiMockBadge, SupplierBadge } from '@/features/afo/supplier-badge'
+import { usePanelCapabilities } from '@/features/auth/capabilities'
 import { runPlugin } from '@/features/plugins/queries'
 import { NodePoolBadges } from '@/features/pools/node-pool-badges'
 import { ProxyChip } from '@/features/proxies/proxy-chip'
@@ -627,6 +628,7 @@ function OpenAiSection({ vm, now }: { vm: Vm; now: number }) {
 }
 
 function GeminiSection({ vm, now }: { vm: Vm; now: number }) {
+  const readOnly = useVmActions().readOnly === true
   const env = vm.gemini
   if (!env) return null
   const status = geminiAccountStatus(env, vm.unschedulable_text)
@@ -667,7 +669,7 @@ function GeminiSection({ vm, now }: { vm: Vm; now: number }) {
           ) : (
             status.authorization.text
           )}
-          {badge?.url && badge.urlLabel ? (
+          {!readOnly && badge?.url && badge.urlLabel ? (
             <a
               href={badge.url}
               target='_blank'
@@ -842,7 +844,8 @@ function geoText(geo: Geo | null | undefined): string | null {
 function ProxySection({ vm }: { vm: Vm }) {
   const actions = useVmActions()
   const perms = useVmPerms(actions.perms)
-  const fallback = useLocalProxyLabelOpts(vm.node_id)
+  const { revealNode } = usePanelCapabilities()
+  const fallback = useLocalProxyLabelOpts(vm.node_id, perms.proxy)
   const proxy = vm.proxy
   const host = proxyHostLabel(proxy, localProxyOptsFromProxy(proxy, fallback))
   const fails = Number(proxy?.consecutive_failures) || 0
@@ -870,7 +873,7 @@ function ProxySection({ vm }: { vm: Vm }) {
     <Section title='出口代理' extra={change ?? undefined}>
       <dl className='ve-defs'>
         <Item label='代理'>
-          <ProxyChip vm={vm} />
+          <ProxyChip vm={vm} perms={perms} />
         </Item>
         <Item label='地址'>
           <span className='font-mono text-[12.5px]'>{host}</span>
@@ -891,9 +894,11 @@ function ProxySection({ vm }: { vm: Vm }) {
           )}
         </Item>
         {v6 ? <Item label='IPv6 出口'>{v6}</Item> : null}
-        <Item label='所在节点'>
-          {vm.node_name || <NodeChip nodeId={vm.node_id} />}
-        </Item>
+        {revealNode ? (
+          <Item label='所在节点'>
+            {vm.node_name || <NodeChip nodeId={vm.node_id} />}
+          </Item>
+        ) : null}
         {vm.gemini || isCodexVm(vm) ? null : (
           <Item label='Anthropic 连通' title={reach?.error ?? undefined}>
             {!reach ? (
@@ -1163,8 +1168,10 @@ export function VmDrawerHead({
   const perms = useVmPerms(actions.perms)
   const state = vmListState(vm)
   const reason = slotReason(vm, now)
-  const action = allowedAction(vm, perms)
-  const canRecover = Boolean(perms.power || perms.admin)
+  const readOnly = actions.readOnly === true
+  const { revealNode } = usePanelCapabilities()
+  const action = allowedAction(vm, perms, readOnly)
+  const canRecover = !readOnly && (perms.power || perms.admin)
   const code = slotCodeOf(vm)
   const detail =
     state === 'normal' || vm.gemini ? '' : restrictionCopy(vm).trim()
@@ -1175,18 +1182,22 @@ export function VmDrawerHead({
         <TierBadge vm={vm} />
         <ActiveVmBadge vm={vm} />
         {vm.gemini ? null : <RuntimeChip vm={vm} />}
-        <NodeChip nodeId={vm.node_id} />
-        <GeminiMockBadge vm={vm} compact />
-        <SupplierBadge
-          vm={vm}
-          compact
-          showUntagged={Boolean(actions.openSupplierTag)}
-          onClick={
-            actions.openSupplierTag
-              ? () => actions.openSupplierTag?.(vm)
-              : undefined
-          }
-        />
+        {revealNode ? <NodeChip nodeId={vm.node_id} /> : null}
+        {readOnly ? null : (
+          <>
+            <GeminiMockBadge vm={vm} compact />
+            <SupplierBadge
+              vm={vm}
+              compact
+              showUntagged={Boolean(actions.openSupplierTag)}
+              onClick={
+                actions.openSupplierTag
+                  ? () => actions.openSupplierTag?.(vm)
+                  : undefined
+              }
+            />
+          </>
+        )}
       </div>
       <div className='ve-banner' data-state={state}>
         <StateMark state={state} />
@@ -1215,7 +1226,7 @@ export function VmDrawerHead({
           vm={vm}
           now={now}
           canRecover={canRecover}
-          canUnban={Boolean(perms.admin)}
+          canUnban={!readOnly && perms.admin}
         />
       </div>
     </>
@@ -1232,6 +1243,8 @@ export function VmDrawerBody({
   /** 打开后直接停在这一段。 */
   section?: SlotSection
 }) {
+  // 只读视图只看额度、平台诊断和成本，其余各段都是运维信息和写操作。
+  const readOnly = useVmActions().readOnly === true
   const ref = useRef<HTMLDivElement>(null)
   useEffect(() => {
     if (section)
@@ -1241,7 +1254,7 @@ export function VmDrawerBody({
   }, [section])
   return (
     <div ref={ref} className='ve-body'>
-      <HealthSection vm={vm} />
+      {readOnly ? null : <HealthSection vm={vm} />}
       <QuotaSection vm={vm} now={now} />
       {vm.gemini ? (
         <GeminiSection vm={vm} now={now} />
@@ -1250,11 +1263,17 @@ export function VmDrawerBody({
       ) : (
         <ClaudeSection vm={vm} now={now} />
       )}
-      <LoadSection vm={vm} />
-      <ProxySection vm={vm} />
-      <CostSection vm={vm} />
-      <AccountSection vm={vm} now={now} />
-      <ActionsSection vm={vm} />
+      {readOnly ? (
+        <CostSection vm={vm} />
+      ) : (
+        <>
+          <LoadSection vm={vm} />
+          <ProxySection vm={vm} />
+          <CostSection vm={vm} />
+          <AccountSection vm={vm} now={now} />
+          <ActionsSection vm={vm} />
+        </>
+      )}
     </div>
   )
 }
@@ -1262,6 +1281,7 @@ export function VmDrawerBody({
 function VmDrawerFoot({ vm }: { vm: Vm }) {
   const actions = useVmActions()
   const perms = useVmPerms(actions.perms)
+  if (actions.readOnly === true) return null
   const items = slotMenuGroups(vm, actions, perms).flat()
   const refresh = items.find((item) => item.key === 'refresh')
   const test = items.find((item) => item.key === 'test')

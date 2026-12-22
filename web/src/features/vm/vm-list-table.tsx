@@ -34,6 +34,7 @@ import {
   availabilityStateOf,
   isRestrictedSchedule,
   seatTitle,
+  slotNodeLabel,
   vmCredDead,
   vmManuallyOff,
   vmRequestingCount,
@@ -55,6 +56,7 @@ import {
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { GeminiMockBadge, SupplierBadge } from '@/features/afo/supplier-badge'
+import { usePanelCapabilities } from '@/features/auth/capabilities'
 import type { GeminiComputerGeo } from '@/features/import/gemini-environments'
 import {
   classifyGeoSource,
@@ -108,6 +110,7 @@ import {
   FIRST_COL_DEFAULT_MIN,
   FIRST_COL_MAX_WIDTH,
   FIRST_COL_MIN_WIDTH,
+  colAllowed,
   moveCol,
   nextDataColWidthForKey,
   nextFirstColWidthForKey,
@@ -341,10 +344,12 @@ function unavailableReasonDetail(
 function IdentityCell({
   vm,
   showSlotCode,
+  readOnly,
   onOpen,
 }: {
   vm: Vm
   showSlotCode: boolean
+  readOnly: boolean
   onOpen: OpenSlot
 }) {
   const state = vmListState(vm)
@@ -376,7 +381,7 @@ function IdentityCell({
             )}
           </span>
           <ActiveVmBadge vm={vm} />
-          <GeminiMockBadge vm={vm} compact />
+          {readOnly ? null : <GeminiMockBadge vm={vm} compact />}
           <VmRentedMark vm={vm} />
           {custom ? <span className='ve-ell'>{custom}</span> : null}
         </div>
@@ -389,7 +394,8 @@ function IdentityCell({
 function InstanceCell({ vm }: { vm: Vm }) {
   const crag = (vm.resolved_dataplane ?? vm.dataplane) === 'crag'
   const type = (vm.runtime as { type?: unknown } | undefined)?.type
-  const node = vm.node_name || vm.node_id || 'local'
+  const { revealNode } = usePanelCapabilities()
+  const node = slotNodeLabel(vm, revealNode)
   return (
     <div className='min-w-0'>
       <div>
@@ -410,6 +416,7 @@ function InstanceCell({ vm }: { vm: Vm }) {
 }
 
 function ExitCell({ vm }: { vm: Vm }) {
+  const { perms } = useVmActions()
   const egress = vm.gemini?.computer_profile?.egress
   const geo = egress?.geo ?? null
   const chip = formatGeminiGeoChip(geo)
@@ -423,6 +430,7 @@ function ExitCell({ vm }: { vm: Vm }) {
     <div className='min-w-0'>
       <ProxyChip
         vm={vm}
+        perms={perms}
         // 通畅是常态，不铺底色；有问题的才显眼。
         className={cn(
           'max-w-[190px]',
@@ -472,10 +480,11 @@ function SchedCell({ vm, now }: { vm: Vm; now: number }) {
       : base
   const deg = degradationKey(vm.openai_degradation ?? null)
   const google = vm.gemini ? geminiGoogleAccountBadge(vm.gemini) : null
-  const canRecover = Boolean(perms.power || perms.admin)
+  const readOnly = actions.readOnly === true
+  const canRecover = !readOnly && (perms.power || perms.admin)
   return (
     <>
-      <SchedulableSwitch {...vmSchedulableProps(vm)} />
+      <SchedulableSwitch {...vmSchedulableProps(vm)} readOnly={readOnly} />
       <div className='min-w-0'>
         <div className='flex items-center gap-1.5'>
           <PriorityText vm={vm} />
@@ -488,7 +497,7 @@ function SchedCell({ vm, now }: { vm: Vm; now: number }) {
             now={now}
             compact
             canRecover={canRecover}
-            canUnban={Boolean(perms.admin)}
+            canUnban={!readOnly && perms.admin}
           />
           {vm.auto_stop?.state === 'pending' ||
           vm.auto_stop?.state === 'completed' ? (
@@ -511,7 +520,7 @@ function SchedCell({ vm, now }: { vm: Vm; now: number }) {
           >
             {reason}
           </span>
-          {google?.url && google.urlLabel ? (
+          {!readOnly && google?.url && google.urlLabel ? (
             <a
               href={google.url}
               target='_blank'
@@ -864,6 +873,7 @@ const COLS: Record<string, Col> = {
 /** 手机上的详细运维：同一张卡片往下展开其余字段，不让表格横向滚。 */
 export function SlotExtra({ vm, now }: { vm: Vm; now: number }) {
   const r = rowData(vm, now)
+  const readOnly = useVmActions().readOnly === true
   const scope = vm.gemini ? 'gemini' : isCodexVm(vm) ? 'gpt' : 'claude'
   const item = (id: string, node: ReactNode = COLS[id].cell(r, now)) => (
     <div key={id}>
@@ -873,7 +883,7 @@ export function SlotExtra({ vm, now }: { vm: Vm; now: number }) {
   )
   return (
     <dl className='extra ve-extra'>
-      {item('exit')}
+      {readOnly ? null : item('exit')}
       {item('sched', <PriorityText vm={vm} />)}
       {['fable', 'spend', 'tokens', 'perReq', 'cache'].map((id) => item(id))}
       <div>
@@ -882,8 +892,8 @@ export function SlotExtra({ vm, now }: { vm: Vm; now: number }) {
           {r.inflight ?? '—'} / {r.queue ?? '—'}
         </dd>
       </div>
-      {item('expiry')}
-      {item('supplier')}
+      {readOnly ? null : item('expiry')}
+      {readOnly ? null : item('supplier')}
     </dl>
   )
 }
@@ -994,7 +1004,8 @@ const VmTableRow = memo(function VmTableRow({
   const { vm } = r
   const actions = useVmActions()
   const perms = useVmPerms(actions.perms)
-  const recoverable = allowedAction(vm, perms).kind === 'recover'
+  const readOnly = actions.readOnly === true
+  const recoverable = allowedAction(vm, perms, readOnly).kind === 'recover'
   return (
     <div
       role='row'
@@ -1023,7 +1034,12 @@ const VmTableRow = memo(function VmTableRow({
         </div>
       ) : null}
       <div role='cell' className='id'>
-        <IdentityCell vm={vm} showSlotCode={showSlotCode} onOpen={onOpen} />
+        <IdentityCell
+          vm={vm}
+          showSlotCode={showSlotCode}
+          readOnly={readOnly}
+          onOpen={onOpen}
+        />
       </div>
       {order.map((id) => (
         <div
@@ -1093,9 +1109,11 @@ export function VmTable({
 }) {
   const now = useNow()
   const { order, hidden, firstWidth, widths, setOrder, setFirstWidth } = columns
+  const readOnly = useVmActions().readOnly === true
   const shown = useMemo(
-    () => order.filter((id) => !hidden.includes(id)),
-    [order, hidden]
+    () =>
+      order.filter((id) => !hidden.includes(id) && colAllowed(id, readOnly)),
+    [order, hidden, readOnly]
   )
   const [dragging, setDragging] = useState<string | null>(null)
   const [drop, setDrop] = useState<{

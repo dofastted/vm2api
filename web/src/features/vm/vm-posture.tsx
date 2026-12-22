@@ -405,6 +405,8 @@ type PostureProps = {
   showGoogle: boolean
   onFilter: (next: VmZoneFilter) => void
   onPlatform: (next: VmPlatform) => void
+  /** 扩展插槽（`slots.vmSummary`）：传了就替换请求与费用那一块。 */
+  summary?: ReactNode
 }
 
 function Trend({ health }: { health: FleetSummary['health'] }) {
@@ -496,6 +498,7 @@ export function VmPosture({
   showGoogle,
   onFilter,
   onPlatform,
+  summary: slot,
 }: PostureProps) {
   const now = useNow()
   const summary = useMemo(() => fleetSummary(vms), [vms])
@@ -573,42 +576,53 @@ export function VmPosture({
           />
         )}
       </section>
-      <section aria-label='请求与费用'>
-        <Section
-          title='近 24 小时请求'
-          note={
-            <>
-              成功率{' '}
-              <b className={RATE_FG[health.tone]}>{fmtHealthPct(health.pct)}</b>
-            </>
-          }
-        />
-        <div className='ve-big'>
-          {summary.health ? count(health.req) : '—'}
-          <small>
-            {summary.health ? `次，失败 ${count(health.err)}` : '暂无请求数据'}
-          </small>
-        </div>
-        <Trend health={summary.health} />
-        <div className='ve-axis'>
-          <span>24 小时前</span>
-          <span>12 小时前</span>
-          <span>现在</span>
-        </div>
-        <div className='ve-split'>
-          <div className='ve-sh'>
-            <span title='北京时间'>今日费用</span>
-            <b>{summary.cost == null ? '—' : fmtUsd(summary.cost, 2)}</b>
+      {slot !== undefined ? (
+        slot
+      ) : (
+        <section aria-label='请求与费用'>
+          <Section
+            title='近 24 小时请求'
+            note={
+              <>
+                成功率{' '}
+                <b className={RATE_FG[health.tone]}>
+                  {fmtHealthPct(health.pct)}
+                </b>
+              </>
+            }
+          />
+          <div className='ve-big'>
+            {summary.health ? count(health.req) : '—'}
+            <small>
+              {summary.health
+                ? `次，失败 ${count(health.err)}`
+                : '暂无请求数据'}
+            </small>
           </div>
-          {kind === 'all' && costs.length ? (
-            <Distribution parts={costs} format={(value) => fmtUsd(value, 2)} />
-          ) : null}
-          <div className='ve-sh ve-life'>
-            <span title='各槽位凭证累计，同一账号只算一次'>全周期总消耗</span>
-            <span>{fmtUsd(lifetime, 2)}</span>
+          <Trend health={summary.health} />
+          <div className='ve-axis'>
+            <span>24 小时前</span>
+            <span>12 小时前</span>
+            <span>现在</span>
           </div>
-        </div>
-      </section>
+          <div className='ve-split'>
+            <div className='ve-sh'>
+              <span title='北京时间'>今日费用</span>
+              <b>{summary.cost == null ? '—' : fmtUsd(summary.cost, 2)}</b>
+            </div>
+            {kind === 'all' && costs.length ? (
+              <Distribution
+                parts={costs}
+                format={(value) => fmtUsd(value, 2)}
+              />
+            ) : null}
+            <div className='ve-sh ve-life'>
+              <span title='各槽位凭证累计，同一账号只算一次'>全周期总消耗</span>
+              <span>{fmtUsd(lifetime, 2)}</span>
+            </div>
+          </div>
+        </section>
+      )}
     </div>
   )
 }
@@ -619,7 +633,8 @@ export function VmKpiBand({
   kind,
   filter,
   onFilter,
-}: Pick<PostureProps, 'vms' | 'kind' | 'filter' | 'onFilter'>) {
+  summary: slot,
+}: Pick<PostureProps, 'vms' | 'kind' | 'filter' | 'onFilter' | 'summary'>) {
   const now = useNow()
   const summary = useMemo(() => fleetSummary(vms), [vms])
   const health = healthSummary(summary.health)
@@ -707,17 +722,21 @@ export function VmKpiBand({
           </button>
         ))}
       </div>
-      <dl>
-        {items.map(([label, value, note]) => (
-          <div key={label}>
-            <dt>{label}</dt>
-            <dd>
-              {value}
-              {note ? <small> {note}</small> : null}
-            </dd>
-          </div>
-        ))}
-      </dl>
+      {slot !== undefined ? (
+        slot
+      ) : (
+        <dl>
+          {items.map(([label, value, note]) => (
+            <div key={label}>
+              <dt>{label}</dt>
+              <dd>
+                {value}
+                {note ? <small> {note}</small> : null}
+              </dd>
+            </div>
+          ))}
+        </dl>
+      )}
     </div>
   )
 }

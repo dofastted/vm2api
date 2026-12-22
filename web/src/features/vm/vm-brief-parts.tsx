@@ -1,7 +1,7 @@
 import type { Vm } from '@/types/panel-vm'
 import { credTypeOf } from '@/lib/cred-type'
 import { expiresAtToMs } from '@/lib/fable-status'
-import { compactGeminiPlanBadge, geminiPlanLabel } from '@/lib/gemini-plan'
+import { compactGeminiPlanBadge, slotGeminiPlanLabel } from '@/lib/gemini-plan'
 import { tierVisual } from '@/lib/tier-visual'
 import {
   healthBuckets,
@@ -41,7 +41,7 @@ export const RATE_FG: Record<HealthTone, string> = {
 
 /** 套餐徽章。等级是分类，用淡底，颜色留给状态。 */
 export function TierBadge({ vm }: { vm: Vm }) {
-  const plan = vm.gemini ? geminiPlanLabel(vm.gemini.account) : null
+  const plan = slotGeminiPlanLabel(vm)
   const byKey = vm.gemini
     ? vm.gemini.auth_method === 'api_key'
     : credTypeOf(vm) === 'apikey'

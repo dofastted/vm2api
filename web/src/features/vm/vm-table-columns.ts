@@ -29,6 +29,13 @@ export const OPTIONAL_COLS: readonly string[] = [
   'supplier',
 ]
 
+/** 只读视图不出现的列：出口、订阅到期和供应商都是运维信息。 */
+const OPERATOR_COLS: readonly string[] = ['exit', 'expiry', 'supplier']
+
+export function colAllowed(id: string, readOnly: boolean): boolean {
+  return !readOnly || !OPERATOR_COLS.includes(id)
+}
+
 /** 丢弃未知项和重复项；新列按默认相对顺序补尾，兼容旧布局。 */
 export function sanitizeColOrder(raw: unknown): string[] {
   if (!Array.isArray(raw)) return [...DEFAULT_COL_ORDER]
