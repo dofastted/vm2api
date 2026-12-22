@@ -554,6 +554,13 @@ pub async fn gate(State(state): State<PanelState>, mut req: Request, next: Next)
                 u.log_stream.notify_key_ownership_changed();
             }
         }
+        // Pool writes have no mutation plan, but the key list shows each key's pools. A stale list
+        // would hand the key editor a pool that was just unbound.
+        if method != "GET" && path.starts_with("/api/panel/pools/") {
+            if let Some(d) = state.data.as_ref() {
+                d.key_list_cache.invalidate_namespace("panel");
+            }
+        }
         if let Ok(plan) = mutation_plan(&method, &path) {
             let sync = should_sync_scheduler(&method, &path);
             if plan.is_some() || sync {
