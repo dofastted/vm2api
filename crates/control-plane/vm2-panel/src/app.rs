@@ -570,37 +570,41 @@ pub async fn gate(State(state): State<PanelState>, mut req: Request, next: Next)
                 d.key_list_cache.invalidate_namespace("panel");
             }
         }
-        if let Ok(plan) = mutation_plan(&method, &path) {
-            let sync = should_sync_scheduler(&method, &path);
-            if let (Some(p), Some(d)) = (plan.as_ref(), state.data.as_ref()) {
-                if p.namespaces.contains(&"panel") {
-                    d.key_list_cache.invalidate_namespace("panel");
-                }
-            }
-            // P6: the slot list SWR lives in-process (`invalidateNamespaces(['panel', ...])`).
-            if let (Some(p), Some(slots)) = (plan.as_ref(), state.slots.as_ref()) {
-                if p.namespaces.contains(&"panel") {
-                    slots.list_cache.invalidate();
-                }
-            }
-            // So does the `/dashboard` + `/usage` SWR. The panel refetches the dashboard right
-            // after a write; answered from the 5 s / 15 s old entry, a slot just created or an
-            // exit just bound still reads as missing.
-            if let (Some(p), Some(d)) = (plan.as_ref(), state.p10.as_ref()) {
-                if p.namespaces.contains(&"panel") {
-                    d.pool_cache.invalidate_namespace("panel");
-                }
-            }
-            // A new outer generation must never be populated from a pre-write panel snapshot.
-            if plan.is_some() || sync || (method != "GET" && path.starts_with("/api/panel/pools")) {
-                state
-                    .mutations
-                    .on_mutation(&method, &path, plan.as_ref(), sync);
-            }
-        }
+        invalidate_mutation(&state, &method, &path);
     }
     let res = post_json(&state, &headers, &method, res).await;
     finish(res, false)
+}
+
+pub(crate) fn invalidate_mutation(state: &PanelState, method: &str, path: &str) {
+    if let Ok(plan) = mutation_plan(method, path) {
+        let sync = should_sync_scheduler(method, path);
+        if let (Some(p), Some(d)) = (plan.as_ref(), state.data.as_ref()) {
+            if p.namespaces.contains(&"panel") {
+                d.key_list_cache.invalidate_namespace("panel");
+            }
+        }
+        // P6: the slot list SWR lives in-process (`invalidateNamespaces(['panel', ...])`).
+        if let (Some(p), Some(slots)) = (plan.as_ref(), state.slots.as_ref()) {
+            if p.namespaces.contains(&"panel") {
+                slots.list_cache.invalidate();
+            }
+        }
+        // So does the `/dashboard` + `/usage` SWR. The panel refetches the dashboard right
+        // after a write; answered from the 5 s / 15 s old entry, a slot just created or an
+        // exit just bound still reads as missing.
+        if let (Some(p), Some(d)) = (plan.as_ref(), state.p10.as_ref()) {
+            if p.namespaces.contains(&"panel") {
+                d.pool_cache.invalidate_namespace("panel");
+            }
+        }
+        // A new outer generation must never be populated from a pre-write panel snapshot.
+        if plan.is_some() || sync || (method != "GET" && path.starts_with("/api/panel/pools")) {
+            state
+                .mutations
+                .on_mutation(method, path, plan.as_ref(), sync);
+        }
+    }
 }
 
 /// Merge `Origin` into `vary` and add the CORS headers (`corsHeadersForRequest`).
@@ -789,10 +793,11 @@ mod mutation_cache_tests {
     use crate::state::PanelStateBuilder;
     use crate::store::{MemorySessions, MemorySettings, MemoryUsers};
     use axum::routing::post;
+    use serde_json::Value;
     use std::sync::Arc;
     use tower::ServiceExt as _;
 
-    struct CheckInvalidated(Arc<P10Deps>);
+    struct CheckInvalidated(Arc<P10Deps>, Arc<std::sync::atomic::AtomicBool>);
 
     impl crate::services::MutationObserver for CheckInvalidated {
         fn on_mutation(
@@ -807,10 +812,11 @@ mod mutation_cache_tests {
                 0,
                 "outer invalidation ran before the dashboard was cleared"
             );
+            self.1.store(true, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
-    fn state() -> PanelState {
+    fn builder(observed: Arc<std::sync::atomic::AtomicBool>) -> PanelStateBuilder {
         let deps = Arc::new(P10Deps::new(&std::env::temp_dir()));
         PanelStateBuilder::new(
             PanelConfig::from_env(Env::from_pairs([
@@ -822,9 +828,107 @@ mod mutation_cache_tests {
             Arc::new(MemoryUsers::new()),
             Arc::new(MemorySessions::new()),
         )
-        .mutations(Arc::new(CheckInvalidated(deps.clone())))
+        .mutations(Arc::new(CheckInvalidated(deps.clone(), observed)))
         .p10(deps)
-        .build()
+    }
+
+    fn state() -> PanelState {
+        builder(Arc::default()).build()
+    }
+
+    struct FailedExit;
+
+    #[async_trait::async_trait]
+    impl crate::handlers::slots::SlotDataSource for FailedExit {
+        async fn records(&self) -> Vec<Value> {
+            Vec::new()
+        }
+        async fn inputs(&self, _: &[Value], _: bool) -> crate::handlers::slots::ListInputs {
+            Default::default()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::handlers::slots::patch::SlotPatchRuntime for FailedExit {
+        fn routing(&self) -> Value {
+            json!({})
+        }
+        fn account_limits_changed(&self, _: &Value) {}
+        fn resolve_model(&self, _: &str) -> Option<String> {
+            None
+        }
+        async fn sync_auth_scheme(&self, _: &Value, _: &str) -> Result<(), String> {
+            unreachable!()
+        }
+        async fn project_kernel_config(&self, _: &Value) -> bool {
+            unreachable!()
+        }
+        async fn push_live_timezone(&self, _: &Value) {
+            unreachable!()
+        }
+        async fn timezone_from_exit(&self, _: &str, _: bool) -> Result<(String, bool), String> {
+            unreachable!()
+        }
+        async fn raise_memory(&self, _: &Value, _: &Value) -> Value {
+            unreachable!()
+        }
+        fn proxy_row(&self, _: &str) -> Option<Value> {
+            Some(json!({"enabled":true}))
+        }
+        async fn rebind_exit(&self, _: &str, _: Option<&str>) -> Result<(), String> {
+            Err("rebind_failed".into())
+        }
+        fn user_exists(&self, _: &str) -> bool {
+            true
+        }
+        fn afo_config(&self) -> Value {
+            json!({})
+        }
+        fn apply_supplier(&self, _: &str, _: &Value, _: Option<&str>) {
+            unreachable!()
+        }
+        fn scheduler_changed(&self) {}
+    }
+
+    #[tokio::test]
+    async fn committed_owner_then_failed_proxy_invalidates_both_layers() {
+        use crate::handlers::slots::{
+            SlotsService, credw::refresh::admin_refresh_tests::test_lifecycle,
+        };
+        let root = std::env::temp_dir().join(format!("partial-patch-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("vms")).unwrap();
+        let file = root.join("vms/a.json");
+        std::fs::write(&file, r#"{"id":"a","owner_user_id":"old"}"#).unwrap();
+        let svc = SlotsService::new(Arc::new(FailedExit), Arc::new(|| 12345))
+            .with_lifecycle(test_lifecycle(&root))
+            .with_patch_runtime(Arc::new(FailedExit));
+        let observed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let app = panel_app(builder(observed.clone()).slots(Arc::new(svc)).build());
+        for path in ["/api/panel/dashboard", "/api/panel/vms"] {
+            for cache in ["miss", "hit"] {
+                let res = send(&app, "GET", path).await;
+                assert_eq!(res.headers()["x-snapshot-cache"], cache);
+            }
+        }
+        let req = Request::builder()
+            .method("PATCH")
+            .uri("/api/panel/vms/a")
+            .header("content-type", "application/json")
+            .extension(IntegrationDelegated)
+            .body(Body::from(r#"{"owner_user_id":"new","proxy_id":"p1"}"#))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        let persisted: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(persisted["owner_user_id"], "new");
+        assert!(observed.load(std::sync::atomic::Ordering::Relaxed));
+        for path in ["/api/panel/dashboard", "/api/panel/vms"] {
+            assert_eq!(
+                send(&app, "GET", path).await.headers()["x-snapshot-cache"],
+                "miss"
+            );
+        }
     }
 
     /// The panel app with stand-ins for the write handlers under test: the post-write hooks only
